@@ -69,6 +69,7 @@ pub struct ClimateState {
     pub target_temp_high: Option<f64>,
     pub min_temp: Option<f64>,
     pub max_temp: Option<f64>,
+    pub target_temp_step: Option<f64>,
     pub action: Option<String>,
     pub modes: Vec<String>,
 }
@@ -171,6 +172,7 @@ fn entity_state(value: &Value) -> Result<EntityState, ProtocolError> {
             target_temp_high: number("target_temp_high"),
             min_temp: number("min_temp"),
             max_temp: number("max_temp"),
+            target_temp_step: number("target_temp_step"),
             action,
             modes,
         })
@@ -452,13 +454,14 @@ mod tests {
 
     #[test]
     fn climate_state_and_commands_support_single_and_range_targets() {
-        let data = br#"{"entity_id":"climate.room","state":"heat","attributes":{"current_temperature":19.2,"temperature":21.5,"target_temp_low":18,"target_temp_high":24,"min_temp":5,"max_temp":30,"hvac_action":"heating","hvac_modes":["off","heat","cool"]}}"#;
+        let data = br#"{"entity_id":"climate.room","state":"heat","attributes":{"current_temperature":19.2,"temperature":21.5,"target_temp_low":18,"target_temp_high":24,"min_temp":5,"max_temp":30,"target_temp_step":1,"hvac_action":"heating","hvac_modes":["off","heat","cool"]}}"#;
         let state = parse_initial_state(data, "climate.room").unwrap();
         let climate = state.climate.unwrap();
         assert_eq!(climate.current_temperature, Some(19.2));
         assert_eq!(climate.temperature, Some(21.5));
         assert_eq!((climate.target_temp_low, climate.target_temp_high), (Some(18.0), Some(24.0)));
         assert_eq!((climate.min_temp, climate.max_temp), (Some(5.0), Some(30.0)));
+        assert_eq!(climate.target_temp_step, Some(1.0));
         assert_eq!(climate.action.as_deref(), Some("heating"));
         assert_eq!(climate.modes, ["off", "heat", "cool"]);
 

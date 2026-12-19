@@ -110,6 +110,7 @@ struct Prozess {
     argumente: String,
     /// M8 (Lecksuche): belegter System-Heap beim Start ([`crate::system_belegt`]).
     system_beim_start: isize,
+    natives_abbild: Option<crate::native::Executable>,
 }
 
 // SAFETY: Zeiger werden nur unter der Prozesstabellen-Sperre benutzt.
@@ -550,6 +551,7 @@ fn starte_mit_einmal(e: &'static ProgrammEintrag, argumente: &str, heap_kb: usiz
             ende: None,
             argumente: argumente.chars().take(256).collect(),
             system_beim_start: crate::system_belegt(),
+            natives_abbild: None,
         });
         let start = e.start;
         if starte_faden_fuer(pid, Some(pid), e.name, e.stapel_kb, Start::Programm(start)).is_none() {
@@ -565,6 +567,21 @@ fn starte_mit_einmal(e: &'static ProgrammEintrag, argumente: &str, heap_kb: usiz
             p.startet = false;
         }
         Ok(pid)
+    })
+}
+
+#[cfg(all(target_os = "espidf", target_arch = "riscv32"))]
+pub(crate) fn natives_abbild_setzen(abbild: crate::native::Executable) -> Result<(), crate::native::Executable> {
+    let Some(pid) = eigene_pid() else { return Err(abbild) };
+    kern_abschnitt(|| {
+        let mut l = sperre(&kern().prozesse);
+        match l.iter_mut().find(|p| p.pid == pid && p.natives_abbild.is_none()) {
+            Some(p) => {
+                p.natives_abbild = Some(abbild);
+                Ok(())
+            }
+            None => Err(abbild),
+        }
     })
 }
 
@@ -1101,9 +1118,10 @@ pub fn aufraeumen() {
             }
         }
         let mut neu_frei = Vec::new();
-        for p in fertig {
+        for mut p in fertig {
             // Offene Sockets des Programms schließen (W9)
             crate::netz::prozess_ende(p.pid);
+            drop(p.natives_abbild.take());
             region_austragen(p.heap);
             // M8 (Lecksuche am Board): wuchs der System-Heap seit dem Start
             // deutlich, Programm nennen (auch andere Fäden können belegt

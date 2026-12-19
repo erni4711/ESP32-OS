@@ -1,0 +1,5 @@
+[package]
+name = "esp32os-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true

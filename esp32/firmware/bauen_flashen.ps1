@@ -10,6 +10,8 @@
 #   powershell -File esp32\firmware\bauen_flashen.ps1 -Nur esp32os    # nur eines (esp32os/doomapp/quakeapp)
 #   powershell -File esp32\firmware\bauen_flashen.ps1 -Bin hwtest     # Hardware-Test
 #   powershell -File esp32\firmware\bauen_flashen.ps1 -NurBauen
+#   powershell -File esp32\firmware\bauen_flashen.ps1 -NativeApps -Nur esp32os -NurBauen
+#     Native Apps nur aus vertrauenswuerdiger Quelle; PSRAM-Heap wird ausfuehrbar.
 #   powershell -File esp32\firmware\bauen_flashen.ps1 -Monitor 60     # 60 s Log mitschreiben
 #   powershell -File esp32\firmware\bauen_flashen.ps1 -Daten abbild.bin # FAT-Abbild „daten“ aufspielen
 #     (Abbild aus werkzeuge\daten_abbild.py; enthält u. a. DOOM1.WAD). Die
@@ -57,6 +59,8 @@ param(
     [switch]$Wlan,
     # Unfertige HATi-Vorschau nur für experimentelle LCD-X-OS-Builds.
     [switch]$HatiPreview,
+    # Native Apps: PSRAM-Heap ausfuehrbar, interner RAM bleibt geschuetzt.
+    [switch]$NativeApps,
     # Experimentelle 12-MiB-Datenpartition: ausschließlich bauen, nie flashen.
     [switch]$HatiLayout12M,
     # Release-Firmware: ohne WLAN-Zugangsdaten, mit Prüfung (siehe Kopf)
@@ -64,18 +68,25 @@ param(
     # Board nach dem Aufspielen nicht starten (erster Start erst beim
     # Mitschnitt, z. B. bildschirmfoto.py --reset)
     [switch]$Anhalten,
-    [int]$Monitor = 0
+    [int]$Monitor = 0,
+    [ValidateSet('rev1_3', 'rev3_x')][string]$ChipRevision = 'rev1_3'
 )
 $danach = @()
 if ($Anhalten) { $danach = @('--after', 'no-reset') }
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 
+if ($NativeApps -and ($Bin -ne 'pudding-p4' -or $Nur -notin @('esp32os', 'factory'))) {
+    throw 'NativeApps requires -Nur esp32os (or factory)'
+}
 if ($HatiPreview -and ($Board -ne 'waveshare-lcd-x' -or $Bin -ne 'pudding-p4' -or $Release -or $Nur -notin @('alle', 'esp32os', 'factory'))) {
     throw 'HatiPreview requires an LCD-X OS build without -Release'
 }
 if ($HatiLayout12M -and (-not $HatiPreview -or -not $NurBauen -or $Daten -or $Monitor -or $Anhalten)) {
     throw 'HatiLayout12M requires -HatiPreview and -NurBauen; flashing, data upload and monitoring are disabled'
+}
+if ($ChipRevision -eq 'rev3_x' -and $Board -ne 'waveshare-lcd-x') {
+    throw 'ChipRevision rev3_x is supported by this script only for waveshare-lcd-x'
 }
 
 # Release (O8): nie mit WLAN-Zugangsdaten (Prüfungen 1 und 2, siehe Kopf)
@@ -160,13 +171,16 @@ $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' +
     [Environment]::GetEnvironmentVariable('Path', 'User') + ';C:\Program Files\LLVM\bin'
 $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
 # Jedes Board baut in einen eigenen Ordner (nie das Abbild des anderen)
-$eo = if ($HatiLayout12M) { 'C:\eh12' } elseif ($Board -eq 'guition') { 'C:\eo_guition' } elseif ($Board -eq 'waveshare-lcd-x') { 'C:\eo_lcd_x' } else { 'C:\eo' }
+$eo = if ($HatiLayout12M -and $ChipRevision -eq 'rev3_x') { 'C:\eh12_v3' } elseif ($HatiLayout12M) { 'C:\eh12' } elseif ($Board -eq 'guition') { 'C:\eo_guition' } elseif ($Board -eq 'waveshare-lcd-x' -and $ChipRevision -eq 'rev3_x') { 'C:\eo_lcd_x_v3' } elseif ($Board -eq 'waveshare-lcd-x') { 'C:\eo_lcd_x' } else { 'C:\eo' }
+# Kurzer, separater Build-Pfad: keine gemischten SDK-Konfigurationen.
+if ($NativeApps) { $eo += 'n' }
 $groesse = if ($Board -eq 'guition') { '16mb' } else { '32mb' }
+$chip_args = if ($ChipRevision -eq 'rev3_x') { @('--min-chip-rev', '3.0') } else { @() }
 $tabelle = if ($HatiLayout12M) { 'partitions_lcd_x_hati_12m.csv' } elseif ($Board -eq 'guition') { 'partitions_guition.csv' } else { 'partitions.csv' }
 if ($Board -eq 'guition') {
     $env:ESP_IDF_SDKCONFIG_DEFAULTS = 'sdkconfig.defaults;sdkconfig.defaults.rev1_3;sdkconfig.defaults.guition'
 } elseif ($Board -eq 'waveshare-lcd-x') {
-    $env:ESP_IDF_SDKCONFIG_DEFAULTS = 'O:\esp32\firmware\sdkconfig.defaults;O:\esp32\firmware\sdkconfig.defaults.rev1_3;O:\esp32\firmware\sdkconfig.defaults.lcd-x'
+    $env:ESP_IDF_SDKCONFIG_DEFAULTS = "O:\esp32\firmware\sdkconfig.defaults;O:\esp32\firmware\sdkconfig.defaults.$ChipRevision;O:\esp32\firmware\sdkconfig.defaults.lcd-x"
 } else {
     Remove-Item Env:ESP_IDF_SDKCONFIG_DEFAULTS -ErrorAction SilentlyContinue
 }
@@ -175,6 +189,13 @@ if ($HatiPreview) {
 }
 if ($HatiLayout12M) {
     $env:ESP_IDF_SDKCONFIG_DEFAULTS += ';O:\esp32\firmware\sdkconfig.defaults.hati_12m'
+}
+if ($NativeApps) {
+    if (-not $env:ESP_IDF_SDKCONFIG_DEFAULTS) {
+        $env:ESP_IDF_SDKCONFIG_DEFAULTS = 'O:\esp32\firmware\sdkconfig.defaults;O:\esp32\firmware\sdkconfig.defaults.rev1_3'
+    }
+    $env:ESP_IDF_SDKCONFIG_DEFAULTS += ';O:\esp32\firmware\sdkconfig.defaults.native_apps'
+    Write-Warning 'NativeApps enables execution from PSRAM heap; run trusted apps only'
 }
 if ($Board -eq 'waveshare-lcd-x') {
     $env:ESP_IDF_SYS_EXTRA_COMPONENTS_FILE = 'O:\esp32\firmware\extra_components_lcd_x.toml'
@@ -185,7 +206,7 @@ $env:CARGO_TARGET_DIR = $eo
 if ($Board -eq 'waveshare-lcd-x') {
     # esp-idf-sys writes its dependency lock in PROJECT_DIR (= workspace).
     # Keep the LCD-X lock separate from the existing boards' lock.
-    $env:CARGO_WORKSPACE_DIR = 'O:\esp32\firmware\target\lcd-x-project'
+    $env:CARGO_WORKSPACE_DIR = if ($ChipRevision -eq 'rev3_x') { 'O:\esp32\firmware\target\lcd-x-v3-project' } else { 'O:\esp32\firmware\target\lcd-x-project' }
     New-Item -ItemType Directory -Force $env:CARGO_WORKSPACE_DIR | Out-Null
 } else {
     $env:CARGO_WORKSPACE_DIR = 'O:\esp32\firmware'
@@ -255,7 +276,7 @@ try {
         }
         if ($LASTEXITCODE -ne 0) { throw "Build $($p.Name) fehlgeschlagen" }
         Copy-Item $elf "$eo\$($p.Name).elf" -Force
-        espflash save-image --chip esp32p4 --flash-size $groesse "$eo\$($p.Name).elf" "$eo\$($p.Name).bin"
+        espflash save-image --chip esp32p4 --flash-size $groesse @chip_args "$eo\$($p.Name).elf" "$eo\$($p.Name).bin"
         if ($LASTEXITCODE -ne 0) { throw "Abbild $($p.Name) fehlgeschlagen" }
         if ($HatiLayout12M) {
             $size = (Get-Item "$eo\$($p.Name).bin").Length
@@ -281,11 +302,18 @@ try {
             }
         }
     }
-    if ($HatiLayout12M) {
+    if ($HatiLayout12M -or $NativeApps) {
         $sdkconfig = Get-ChildItem "$eo\riscv32imafc-esp-espidf\release\build\esp-idf-sys" -Filter sdkconfig -Recurse |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        if (-not $sdkconfig) { throw 'Experimentelle ESP-IDF-Konfiguration nicht gefunden' }
+        if (-not $sdkconfig) { throw 'ESP-IDF-Konfiguration nicht gefunden' }
         $settings = Get-Content $sdkconfig.FullName
+    }
+    if ($NativeApps) {
+        foreach ($required in @('CONFIG_ESP_SYSTEM_PMP_IDRAM_SPLIT=y', '# CONFIG_SPIRAM_PRE_CONFIGURE_MEMORY_PROTECTION is not set')) {
+            if ($settings -cnotcontains $required) { throw "NativeApps ESP-IDF-Konfiguration fehlt: $required" }
+        }
+    }
+    if ($HatiLayout12M) {
         foreach ($required in @('CONFIG_IDF_EXPERIMENTAL_FEATURES=y', 'CONFIG_BOOTLOADER_CACHE_32BIT_ADDR_QUAD_FLASH=y', 'CONFIG_ESPTOOLPY_FLASHSIZE_32MB=y')) {
             if ($settings -cnotcontains $required) { throw "Experimentelle ESP-IDF-Konfiguration fehlt: $required" }
         }
@@ -303,7 +331,7 @@ try {
     foreach ($p in $programme) {
         if ($p.Name -eq 'esp32os') {
             # Mit Bootloader und Partitionstabelle; otadata löschen → Start in esp32os_a.
-            espflash flash --port $Port --baud 921600 --flash-size $groesse --bootloader $boot.FullName --partition-table $tabelle --target-app-partition esp32os_a --erase-parts otadata --non-interactive @danach "$eo\esp32os.elf"
+            espflash flash --port $Port --baud 921600 --flash-size $groesse @chip_args --bootloader $boot.FullName --partition-table $tabelle --target-app-partition esp32os_a --erase-parts otadata --non-interactive @danach "$eo\esp32os.elf"
         } else {
             espflash write-bin --port $Port --baud 921600 --non-interactive @danach $p.Adresse "$eo\$($p.Name).bin"
         }

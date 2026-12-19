@@ -6,10 +6,10 @@
 //!   dem neuesten GitHub-Release (HTTPS mit Zertifikatsprüfung, SHA-256 aus
 //!   `SHA256SUMS`) in ihre Partition, ohne den Startplatz zu ändern;
 //!   Entfernen löscht den Kopf des Abbilds ([`kern::aktualisierung`]).
-//! * **In die Firmware einkompiliert** (alle anderen): ein Download bräuchte
-//!   einen Lader für Programmcode zur Laufzeit (gibt es nicht, siehe PLAN
-//!   „D3 einkompilierte Programme“) – Installieren/Entfernen blendet sie in
-//!   Startmenü und Desktop ein bzw. aus.
+//! * **In die Firmware einkompiliert** (alle anderen Katalogeinträge):
+//!   Installieren/Entfernen blendet sie in Startmenü und Desktop ein bzw. aus.
+//!   Unabhängige `.eapp`-Programme verwenden den separaten Speicher-App-Lader
+//!   (`kern::native`, `crate::apps`), nicht diesen statischen Katalog.
 //!
 //! Der Zustand „ausgeblendet“ ist eine Bitmaske über [`KATALOG`] (keine
 //! Belegung, gespeichert in den Einstellungen als `hidden_apps`).

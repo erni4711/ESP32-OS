@@ -1,4 +1,4 @@
-"""Generate HATi bitmap fonts from locally supplied Roboto and Material Symbols TTFs."""
+"""Generate HATi bitmap fonts from locally supplied font files."""
 
 import argparse
 import struct
@@ -9,6 +9,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 
 ROOT = Path(__file__).resolve().parents[1]
+INTER_SIZES = (12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 72, 80, 96)
 
 
 def save_font(path, width, height, glyphs):
@@ -40,6 +41,42 @@ def generate_text(source, target):
     return len(glyphs)
 
 
+def generate_inter(source, target, size):
+    font = ImageFont.truetype(str(source), size)
+    with TTFont(source) as ttf:
+        available = ttf.getBestCmap()
+    wanted = set(range(0x20, 0x250)) | set(range(0x400, 0x530)) | set(range(0x2000, 0x2070)) | {0x20AC}
+    codes = sorted(wanted & available.keys())
+    if not all(code in codes for code in (32, 63, 65, 97)):
+        raise ValueError("Inter font does not contain required ASCII glyphs")
+    ascent, descent = font.getmetrics()
+    records = bytearray()
+    bitmaps = bytearray()
+    for code in codes:
+        character = chr(code)
+        left, top, right, bottom = font.getbbox(character, anchor="ls")
+        width, height = right - left, bottom - top
+        advance = round(font.getlength(character))
+        if not (0 <= width <= 255 and 0 <= height <= 255 and 0 <= advance <= 65535):
+            raise ValueError(f"invalid glyph metrics for U+{code:04X}")
+        image = Image.new("L", (width, height))
+        if width and height:
+            ImageDraw.Draw(image).text((-left, -top), character, font=font, fill=255, anchor="ls")
+        pixels = image.tobytes()
+        packed = bytearray()
+        for i in range(0, len(pixels), 2):
+            hi = (pixels[i] * 15 + 127) // 255
+            lo = (pixels[i + 1] * 15 + 127) // 255 if i + 1 < len(pixels) else 0
+            packed.append(hi << 4 | lo)
+        records.extend(struct.pack("<IIHBBhhI", code, len(bitmaps), advance, width, height, left, ascent + top, 0))
+        bitmaps.extend(packed)
+    data = struct.pack("<8sHHI", b"HATIFNT2", size, ascent + descent, len(codes)) + records + bitmaps
+    if len(data) > 1024 * 1024:
+        raise ValueError(f"Inter font at {size}px exceeds the 1 MiB limit")
+    target.write_bytes(data)
+    return len(codes)
+
+
 def generate_icons(source, target):
     font = ImageFont.truetype(str(source), 32)
     with TTFont(source) as ttf:
@@ -65,6 +102,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--roboto", required=True, type=Path, help="Roboto Mono Regular TTF")
     parser.add_argument("--symbols", required=True, type=Path, help="Material Symbols Sharp SemiBold TTF")
+    parser.add_argument("--inter", type=Path, help="Inter Regular TTF (generates native-size antialiased fonts)")
     parser.add_argument("--output", required=True, type=Path, help="Output directory (copy files to /daten/fonts)")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
@@ -75,6 +113,11 @@ def main():
         path = args.output / filename
         count = generate(source, path)
         print(f"{path}: {count} glyphs, {path.stat().st_size} bytes")
+    if args.inter:
+        for size in INTER_SIZES:
+            path = args.output / f"inter-{size}.hbf"
+            count = generate_inter(args.inter, path, size)
+            print(f"{path}: {count} glyphs, {path.stat().st_size} bytes")
 
 
 if __name__ == "__main__":

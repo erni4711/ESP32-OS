@@ -45,6 +45,15 @@ pub struct View {
     pub command_error_revision: u64,
 }
 
+#[cfg(test)]
+pub(crate) fn test_view(state: EntityState) -> View {
+    View {
+        connected: true,
+        entries: vec![Entry { entity: state.entity_id.clone(), state: Some(state), error: None, revision: 0 }],
+        ..View::default()
+    }
+}
+
 struct Shared {
     view: View,
     config: Option<(String, String)>,

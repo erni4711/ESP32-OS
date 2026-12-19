@@ -185,6 +185,28 @@ fn host(pfad: &str) -> Result<(PathBuf, bool), u32> {
     }
 }
 
+/// Namen und Ordner-Flag eines echten Verzeichnisses, mit fester Grenze
+/// bereits beim Lesen (App-Suche, ohne die vollständige 70.1-Liste anzulegen).
+pub fn ordner_namen_begrenzt(pfad: &str, max_entries: usize) -> Result<Vec<(String, bool)>, u32> {
+    pruefe_ende();
+    crate::prozess::ins_programm(kern_abschnitt(|| {
+        let (path, _) = host(pfad)?;
+        let entries = fs::read_dir(path).map_err(|error| fehler(&error))?;
+        let mut result = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| fehler(&error))?;
+            if result.len() == max_entries {
+                crate::sys::debug_text(&format!("Directory {pfad}: more than {max_entries} entries"));
+                return Err(FS_FEHLER);
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let directory = entry.file_type().map_err(|error| fehler(&error))?.is_dir();
+            result.push((name, directory));
+        }
+        Ok(result)
+    }))
+}
+
 /// Unterfunktion 0: Datei ab `offset` in `buf` lesen → (Code, gelesen).
 pub fn lesen(pfad: &str, offset: u64, buf: &mut [u8]) -> (u32, u32) {
     pruefe_ende();
@@ -442,10 +464,14 @@ pub fn attribute_setzen(pfad: &str, attr: &[u8]) -> u32 {
 }
 
 /// Unterfunktion 7: Programm starten. Der Dateiname (ohne Endung, Gross/Klein
-/// egal) wählt das eingelinkte Programm; Parameter abrufbar mit
+/// egal) wählt das eingelinkte Programm; `.eapp` lädt stattdessen eine native
+/// Programmdatei aus dem Dateisystem. Parameter abrufbar mit
 /// [`crate::prozess::argumente`]. Liefert PID oder −Fehlercode.
 pub fn starten(pfad: &str, parameter: &str) -> i32 {
     pruefe_ende();
+    if crate::native::ist_app(pfad) {
+        return crate::native::starten(pfad, parameter);
+    }
     let name = pfad.rsplit('/').next().unwrap_or("");
     let name = name.split('.').next().unwrap_or("").to_lowercase();
     let e = crate::prozess::programme().iter().find(|e| e.name.to_lowercase() == name);

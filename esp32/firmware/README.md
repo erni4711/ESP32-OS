@@ -39,6 +39,7 @@ Build and flash for Waveshare on Windows (PowerShell):
 powershell -File esp32\firmware\bauen_flashen.ps1 -NurBauen              # build all images
 powershell -File esp32\firmware\bauen_flashen.ps1 -Nur esp32os -Port COM3 # build and flash the OS only
 powershell -File esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os -NurBauen # experimental 10.1-inch OS
+powershell -File esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -ChipRevision rev3_x -Nur esp32os -NurBauen # LCD-X with chip revision v3.x
 powershell -File esp32\firmware\release_paket.ps1 -Version 1.0           # release package into release\
 ```
 
@@ -47,6 +48,9 @@ The experimental LCD-X 10.1-inch build uses the Waveshare BSP and JD9365
 been checked on one board; other functionality remains unverified. Default
 OTA and app-store downloads are disabled. The normal release images and
 previously installed images for other boards must not be used on it.
+The default chip profile is v1.x. Select `-ChipRevision rev3_x` for an
+LCD-X with a v3.x chip; this uses a separate build directory and does not
+change the default profile.
 Its onboard 200 kΩ / 100 kΩ divider connects the battery to GPIO20. Battery
 level is estimated from voltage, not measured by a fuel gauge; verify the
 reading against a multimeter. A plausible voltage alone does not prove that a
@@ -88,12 +92,21 @@ forecast presentation is approximate. Large weather tiles can show daily rain
 and an hourly temperature chart from `sensor.owm_onecall_daily` and
 `sensor.owm_onecall_hourly`; missing data is marked unavailable. Home Assistant
 state and WebSocket messages are limited to 32 KiB. Media artwork and controls
-are not yet shown, and the darts illustration is not a game.
+are not yet shown. Tapping a Dart tile launches `/sys/apps/hatidart.eapp`
+when installed and the firmware supports native apps (`-NativeApps`). HATi's
+interface pauses while Dart is open, but its Home Assistant workers continue;
+closing Dart returns to the same folder. Launch and startup failures are
+shown in HATi. This handoff still needs hardware validation.
 Scene tiles show their title or entity ID and run the configured `scene.*` or
 `script.*` entity on tap.
 Climate tiles show current and target temperatures, HVAC mode and a mode-dependent icon, plus
 the inferred `sensor.<climate-name>_battery` if available. Large tiles also
-show an approximate 5–35 °C gauge. Tapping a climate
+show an approximate 5–35 °C gauge. Drag its target knob to preview a single
+target using the entity's advertised step (or 0.5 °C if absent); releasing
+sends one command within its advertised limits. Range targets continue to use
+the controls dialog. Drag previews redraw only the climate tile; the
+experimental native display path still composes and presents full frames.
+Tapping a climate
 tile opens controls for a single target or a low/high range and cycles through
 the modes advertised by Home Assistant. Missing values and rejected commands
 are reported; the state remains authoritative. Climate rendering and controls
@@ -162,9 +175,13 @@ OS flashing path also writes the partition table and erases `otadata`.
 ### Optional HATi bitmap fonts
 
 The preview loads `/daten/fonts/roboto-mono-16.hbf` and
-`/daten/fonts/material-symbols-32.hbf` at startup. Tile text uses Roboto Mono
-at integer-scaled sizes; settings dialogs retain the system font. Tile icons
-use a 32-pixel Material Symbols glyph when there is enough room. Configured
+`/daten/fonts/material-symbols-32.hbf` at startup. When available, native
+anti-aliased Inter fonts (`/daten/fonts/inter-SIZE.hbf`) are loaded on demand
+for tile text; clock and text sizes follow the HATi settings. Font data is
+cached within a 1 MiB budget. Missing or invalid Inter files are logged and
+fall back to the existing scaled Roboto Mono or system font. Settings dialogs
+retain the system font. Tile icons use a 32-pixel Material Symbols glyph,
+downsampled to 16 pixels on smaller tiles. Configured
 icons work on any tile type; known tile types also have defaults. The icon
 field accepts MDI names (with an optional `mdi:` prefix), and `none` disables
 the icon. Folder navigation uses the target folder's icon when configured,
@@ -180,12 +197,18 @@ Generate the files on a PC with Python, Pillow and fontTools installed:
 python esp32\desktop\werkzeuge\hati_fonts.py `
   --roboto C:\path\to\RobotoMono-Regular.ttf `
   --symbols C:\path\to\MaterialSymbolsSharp-SemiBold.ttf `
+  --inter C:\path\to\Inter-Regular.ttf `
   --output C:\temp\hati-fonts
 ```
 
-Copy the two generated `.hbf` files to `fonts` on the data partition (visible
+The optional `--inter` argument generates sizes 12, 14, 16, 20, 24, 28, 32,
+40, 48, 56, 64, 72, 80 and 96 pixels. Supply a licensed Inter Regular TTF;
+its supported characters determine the generated glyph set. Missing glyphs
+use `?`.
+
+Copy the generated `.hbf` files to `fonts` on the data partition (visible
 as `/sys/fonts` in ESP32-OS), then reopen the preview. They are not bundled in
-the firmware or automatically installed. Retain the font license notices when
+the firmware or automatically installed. Retain the Inter and other font license notices when
 distributing the generated files; the Material Symbols Apache-2.0/GPL-2.0-only
 distribution question remains open as described in the
 [licensing review](../../docs/development/hati-panel-comparison.md).
@@ -220,7 +243,8 @@ $env:ESP32OS_DIRECT_LCD_X = '1'
 .\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -HatiPreview -HatiLayout12M -NurBauen
 ```
 
-Outputs are isolated in `C:\eh12`. The script checks image sizes
+Outputs are isolated in `C:\eh12` (`C:\eh12_v3` with `-ChipRevision rev3_x`).
+The script checks image sizes
 against the experimental table and checks that the 32-bit cache mapping
 configuration is enabled. It refuses to flash, upload data, or monitor when
 `-HatiLayout12M` is selected. This layout is **not ready to install**.
@@ -322,5 +346,20 @@ uploaded, renamed and deleted. Disabling FTP interrupts active transfers.
 FTP is unencrypted and anyone on the network can read, modify or delete
 internal and SD-card files: use it only on a trusted network, and turn it off
 afterwards.
+
+Native `.eapp` programs can be opened from File Manager or **Start → Storage
+apps**. The launcher scans internal `/sys/apps` and SD
+`/sd0/1/ESP32-OS/apps`; see the [native app SDK](../apps/README.md) for building,
+installation, the versioned window/event/file interface and current limits.
+Only run trusted apps: native code is not sandboxed. The framework needs a new
+firmware build with `-NativeApps -Nur esp32os`, but installing subsequent apps
+does not require reflashing. This opt-in profile permits execution from PSRAM
+heap while retaining internal-RAM PMP protection; normal builds retain PSRAM
+protection and reject native app execution. Its build output uses the normal
+directory with `n` appended, isolating the ESP-IDF configuration. No partition
+change is required. See the SDK's firmware prerequisite before building.
+The Rust counter has been verified from internal storage on an LCD-X 10.1-inch
+with ESP32-P4 revision 3.2, including touch interaction and saved-count restore
+after closing and reopening. SD-card execution remains unverified on hardware.
 
 `-Release` refuses Wi-Fi test credentials and development switches and checks the finished images. Flash layout: `partitions.csv`. Serial tools: `seriell_log.py` (log), `bildschirmfoto.py` (framebuffer screenshots); further helpers are in `werkzeuge/`.

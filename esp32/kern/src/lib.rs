@@ -27,6 +27,8 @@ pub mod fenster;
 pub mod grafik;
 pub mod heap;
 pub mod netz;
+pub mod native;
+pub mod native_image;
 mod plattform;
 pub mod prozess;
 pub mod schrift;

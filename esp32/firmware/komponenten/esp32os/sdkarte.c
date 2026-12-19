@@ -15,7 +15,7 @@ static sd_pwr_ctrl_handle_t versorgung;
 int esp32os_sd_einbinden(const char* ort, int mit_ldo)
 {
     esp_vfs_fat_sdmmc_mount_config_t cfg = {
-        .format_if_mount_failed = false,
+        .format_if_mount_failed = true,
         .max_files = 8,
         .allocation_unit_size = 16 * 1024,
     };

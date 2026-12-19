@@ -865,6 +865,20 @@ pub(crate) fn startfehler(prog: &str, r: i32) -> String {
             t("not enough memory - close other programs", "zu wenig Speicher - andere Programme schliessen")
         ),
         -32 => format!("{prog}: {}", t("too many programs", "zu viele Programme")),
+        native_error if native_error == kern::native::INVALID_APP => format!(
+            "{prog}: {}",
+            t(
+                "invalid or unsupported native app (see log)",
+                "Ungueltige oder nicht unterstuetzte native App (siehe Log)"
+            )
+        ),
+        native_error if native_error == kern::native::UNSUPPORTED => format!(
+            "{prog}: {}",
+            t(
+                "native apps require ESP32-P4 firmware built with -NativeApps",
+                "Native Apps benoetigen ESP32-P4-Firmware mit -NativeApps"
+            )
+        ),
         r if r == -(datei::NICHT_GEFUNDEN as i32) => format!("{prog} {}", t("missing", "fehlt")),
         r => format!("{prog}: {} ({})", t("start failed", "Start fehlgeschlagen"), -r),
     }
@@ -885,8 +899,13 @@ fn oeffnen(z: &mut Zustand, e: &Eintrag) {
         }
         None => {
             // Programmdatei? (Name = eingelinktes Programm)
-            if datei::starten(&p, "") < 0 {
-                z.meldung = t("No program for this", "Kein Programm dafür").to_string();
+            let result = datei::starten(&p, "");
+            if result < 0 {
+                z.meldung = if kern::native::ist_app(&p) {
+                    startfehler(&e.name, result)
+                } else {
+                    t("No program for this", "Kein Programm dafür").to_string()
+                };
             }
         }
     }

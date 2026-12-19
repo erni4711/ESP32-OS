@@ -1,4 +1,5 @@
 home e9b2 home
+hoop-house e587 cottage
 bed efdf bed
 chair-rolling efed chair
 party-popper ea65 celebration
@@ -6,13 +7,17 @@ power-socket-eu f1d4 outlet
 thermometer e1ff device_thermostat
 cog e8b8 settings
 lightbulb e90f lightbulb
+string-lights e28b light_group
 folder e2c7 folder
 clock-outline efd6 schedule
 play-circle e1c4 play_circle
 flash ec1c electric_bolt
 television e63b tv
 thermostat f076 thermostat
+radiator f16a mode_heat
 video e04b videocam
+cctv efea camera_outdoor
+weather-partly-cloudy f172 partly_cloudy_day
 window-shutter e286 blinds
 arrow-left e5c4 arrow_back
 animation-outline e71c animation

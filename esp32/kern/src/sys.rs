@@ -311,6 +311,10 @@ pub fn pixel(x: i32, y: i32, farbe: u32) {
     mit_fenster(|z| z.pixel(x, y, farbe));
 }
 
+pub fn maske4(data: &[u8], x: i32, y: i32, w: usize, h: usize, farbe: u32, clip: Option<(i32, i32, i32, i32)>) {
+    mit_fenster(|z| z.maske4(data, x, y, w, h, farbe, clip));
+}
+
 /// Funktion 13: `ebx` = x·65536 + Breite, `ecx` = y·65536 + Höhe.
 pub fn rechteck(ebx: u32, ecx: u32, farbe: u32) {
     mit_fenster(|z| z.rechteck(hoch(ebx), hoch(ecx), tief(ebx), tief(ecx), farbe));

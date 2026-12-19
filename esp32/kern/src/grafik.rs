@@ -185,6 +185,33 @@ impl Zeichner<'_> {
         self.index(x, y).map_or(0, |i| von565(self.p.px[i]))
     }
 
+    /// Blend a tightly packed, high-nibble-first 4-bit alpha mask.
+    pub fn maske4(&mut self, data: &[u8], x: i32, y: i32, w: usize, h: usize, farbe: u32, clip: Option<(i32, i32, i32, i32)>) {
+        let Some(pixels) = w.checked_mul(h) else { return };
+        if data.len() < pixels.div_ceil(2) { return; }
+        for row in 0..h {
+            for col in 0..w {
+                let offset = row * w + col;
+                let byte = data[offset / 2];
+                let alpha = u32::from(if offset % 2 == 0 { byte >> 4 } else { byte & 15 });
+                if alpha == 0 { continue; }
+                let (px, py) = (x + col as i32, y + row as i32);
+                if clip.is_some_and(|(cx, cy, cw, ch)| px < cx || py < cy || px >= cx + cw || py >= cy + ch) {
+                    continue;
+                }
+                let Some(index) = self.index(px, py) else { continue };
+                let background = von565(self.p.px[index]);
+                let blend = |shift: u32| -> u32 {
+                    let fg = (farbe >> shift) & 255u32;
+                    let bg = (background >> shift) & 255u32;
+                    ((fg * alpha + bg * (15 - alpha) + 7) / 15) << shift
+                };
+                self.p.px[index] = zu565(blend(16) | blend(8) | blend(0));
+            }
+        }
+        self.merke(x, y, w as i32, h as i32);
+    }
+
     /// Gefülltes Rechteck, Farbe direkt in RGB565.
     pub fn fuellen565(&mut self, x: i32, y: i32, w: i32, h: i32, c: u16) {
         let r = Clip { x0: x + self.ox, y0: y + self.oy, x1: x + self.ox + w, y1: y + self.oy + h }.schnitt(self.clip);
@@ -373,6 +400,21 @@ impl Zeichner<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maske4_blends_and_clips() {
+        let mut p = Puffer::neu(3, 1, 0x0000FF);
+        let mut z = Zeichner::neu(&mut p);
+        z.maske4(&[0x0F, 0x80], -1, 0, 3, 1, 0xFF0000, None);
+        assert_eq!(z.lesen(0, 0), 0xFF0000);
+        let mixed = z.lesen(1, 0);
+        assert!((mixed >> 16) > 100 && (mixed & 255) > 100);
+        assert_eq!(z.lesen(2, 0), 0x0000FF);
+        z.maske4(&[0xFF, 0xF0], 0, 0, 3, 1, 0x00FF00, Some((1, 0, 1, 1)));
+        assert_eq!(z.lesen(0, 0), 0xFF0000);
+        assert_eq!(z.lesen(1, 0), 0x00FF00);
+        assert_eq!(z.lesen(2, 0), 0x0000FF);
+    }
 
     #[test]
     fn bild_16bpp_zeilen_beschnitten() {

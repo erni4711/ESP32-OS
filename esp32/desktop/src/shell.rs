@@ -26,7 +26,7 @@ pub struct Anwendung {
     /// Titel englisch / deutsch (Sprache: [`Anwendung::name`]).
     pub titel: &'static str,
     pub titel_de: &'static str,
-    /// Index in icons32.png.
+    /// Index in the generated symbol table.
     pub symbol: usize,
     pub auf_desktop: bool,
 }
@@ -1322,10 +1322,17 @@ mod tests {
     #[test]
     fn symbole_wie_streifen() {
         let s = kolibri::dekoder::dekodieren(include_bytes!("../daten/icons32.png")).expect("PNG").1.pop().expect("Bild");
-        assert_eq!(s.h as usize / 32, erzeugt::SYMBOLE_ANZAHL);
-        for i in 0..erzeugt::SYMBOLE_ANZAHL {
+        let n = s.h as usize / 32;
+        assert_eq!(n + usize::from(cfg!(feature = "hati")), erzeugt::SYMBOLE_ANZAHL);
+        for i in 0..n {
             let k = symbol_entpacken(&erzeugt::SYMBOLE_32, i, 32);
             assert_eq!(k.px, s.px[i * 1024..(i + 1) * 1024], "Symbol {i} 32×32");
+        }
+        #[cfg(feature = "hati")]
+        {
+            let hati = kolibri::dekoder::dekodieren(include_bytes!("../daten/hati-icon.png")).unwrap().1.pop().unwrap();
+            let app = crate::anwendungen().into_iter().find(|app| app.programm == "hati").unwrap();
+            assert_eq!(symbol_entpacken(&erzeugt::SYMBOLE_32, app.symbol, 32).px, hati.px);
         }
     }
 }

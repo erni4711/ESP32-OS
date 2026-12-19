@@ -43,8 +43,10 @@ const ADMIN_PIN: u32 = 18;
 const CLIMATE_BACK: u32 = 19;
 const CLIMATE_TEMPERATURE: u32 = 20;
 const CLIMATE_MODE: u32 = 21;
+const DART_ERROR_CLOSE: u32 = 22;
 const TILE_BUTTON_BASE: u32 = 0x100;
 const LIGHT_BUTTON_BASE: u32 = 0x200;
+const CLIMATE_KNOB_BUTTON_BASE: u32 = 0x300;
 const GRID_PADDING: i32 = 8;
 const GRID_GAP: i32 = 6;
 const TILE_EMPTY: i64 = 0;
@@ -65,6 +67,7 @@ const TILE_CAMERA: i64 = 18;
 const TILE_COVER: i64 = 19;
 const TILE_DART: i64 = 20;
 const TILE_WLED: i64 = 21;
+const DART_APP: &str = "/sys/apps/hatidart.eapp";
 
 fn taskbar_state() -> Option<(u32, bool)> {
     let taskbar = kern::liste().into_iter().find(|p| p.name == "@taskbar" && !p.endet)?;
@@ -94,9 +97,9 @@ fn rounded_rect(rect: TileRect, radius: i32, color: u32) {
 }
 
 fn centered_text(fonts: &Fonts, rect: TileRect, value: &str, y: i32, color: u32, scale: u32) {
-    let max = (rect.width.max(0) as usize / (8 * scale as usize)).max(1);
-    let value = fit_text(value, max);
-    let width = value.chars().count() as i32 * 8 * scale as i32;
+    let size = Fonts::scale_size(scale);
+    let value = fonts.fit(value, size, rect.width);
+    let width = fonts.width(&value, size);
     fonts.text(rect.x + ((rect.width - width) / 2).max(0), y, &value, color, scale);
 }
 
@@ -174,6 +177,8 @@ fn draw(
     ha_view: Option<&HaView>,
     light_entity: Option<&str>,
     climate_entity: Option<&str>,
+    climate_drag: Option<&ClimateDrag>,
+    dart_error: Option<&str>,
 ) {
     let (width, height) = crate::shell::bildschirm();
     sys::neuzeichnen(1);
@@ -183,6 +188,20 @@ fn draw(
     sys::titel(title);
     if first {
         sys::fensterebene(2, u32::MAX, 1);
+    }
+
+    if let Some(error) = dart_error {
+        text(24, 24, t("Dart", "Dart"), 0xFFFFFF);
+        let line_length = ((width - 48) / 8).max(1) as usize;
+        let chars: Vec<char> = error.chars().collect();
+        for (index, line) in chars.chunks(line_length).enumerate() {
+            let y = 52 + index as i32 * 20;
+            if y + 16 >= height - 56 { break; }
+            text(24, y, &line.iter().collect::<String>(), 0xFF8888);
+        }
+        settings_button(DART_ERROR_CLOSE, 24, (height - 56).max(0), 156.min(width - 24).max(1), "OK");
+        sys::neuzeichnen(2);
+        return;
     }
 
     if settings_open {
@@ -204,7 +223,7 @@ fn draw(
     if let Some(error) = grid_error {
         text(24, 24, &fit_text(error, ((width - 48) / 8).max(1) as usize), 0xFF8888);
     } else if let Some(grid) = grid {
-        draw_grid(fonts, grid, width, height, folders, ha_view);
+        draw_grid(fonts, grid, width, height, folders, ha_view, climate_drag);
     } else {
         text(
             24,
@@ -439,71 +458,58 @@ fn fit_text(value: &str, max_chars: usize) -> String {
     value.chars().take_while(|character| !matches!(character, '\n' | '\r')).take(max_chars).collect()
 }
 
-fn wrap_text(value: &str, max_chars: usize, max_lines: usize) -> (Vec<String>, bool) {
-    let width = max_chars.clamp(1, 256);
-    let line_limit = max_lines.min(32);
-    let mut lines = Vec::with_capacity(line_limit);
-    let mut current = String::new();
-    let mut current_chars = 0;
+fn wrap_font_text(fonts: &Fonts, value: &str, size: u32, width: i32, max_lines: usize) -> Vec<String> {
+    let limit = max_lines.min(32);
+    let mut lines = Vec::new();
+    let mut line = String::new();
     let mut truncated = false;
-
     'paragraphs: for paragraph in value.split('\n') {
-        let mut has_word = false;
+        let mut had_word = false;
         for word in paragraph.split_whitespace() {
-            has_word = true;
-            let word_chars = word.chars().count();
-            if current_chars > 0 && current_chars + 1 + word_chars > width {
-                if lines.len() == line_limit {
-                    truncated = true;
-                    break 'paragraphs;
+            had_word = true;
+            if !line.is_empty() {
+                let candidate = format!("{line} {word}");
+                if fonts.width(&candidate, size) <= width {
+                    line = candidate;
+                    continue;
                 }
-                lines.push(std::mem::take(&mut current));
-                current_chars = 0;
-            } else if current_chars > 0 {
-                current.push(' ');
-                current_chars += 1;
-            } else if lines.len() == line_limit {
-                truncated = true;
-                break 'paragraphs;
+                lines.push(std::mem::take(&mut line));
+                if lines.len() > limit { truncated = true; break 'paragraphs; }
             }
-
             for character in word.chars() {
-                if current_chars == width {
-                    if lines.len() == line_limit {
-                        truncated = true;
-                        break 'paragraphs;
+                if line.chars().count() == 256 {
+                    lines.push(std::mem::take(&mut line));
+                    if lines.len() > limit { truncated = true; break 'paragraphs; }
+                }
+                line.push(character);
+                if fonts.width(&line, size) > width {
+                    line.pop();
+                    if !line.is_empty() {
+                        lines.push(std::mem::take(&mut line));
+                        if lines.len() > limit { truncated = true; break 'paragraphs; }
                     }
-                    lines.push(std::mem::take(&mut current));
-                    current_chars = 0;
-                    if lines.len() == line_limit {
+                    line.push(character);
+                    if fonts.width(&line, size) > width {
+                        line.clear();
                         truncated = true;
-                        break 'paragraphs;
                     }
                 }
-                current.push(character);
-                current_chars += 1;
             }
         }
-
-        if !current.is_empty() || !has_word {
-            if lines.len() == line_limit {
-                truncated = true;
-                break;
-            }
-            lines.push(std::mem::take(&mut current));
-            current_chars = 0;
+        if !line.is_empty() || !had_word {
+            lines.push(std::mem::take(&mut line));
+            if lines.len() > limit { truncated = true; break; }
         }
     }
-
+    lines.truncate(limit);
     if truncated && let Some(last) = lines.last_mut() {
-        let suffix = fit_text("...", width);
-        let prefix_limit = width - suffix.chars().count();
-        while last.chars().count() > prefix_limit {
+        let suffix = fonts.fit("...", size, width);
+        while !last.is_empty() && fonts.width(&format!("{last}{suffix}"), size) > width {
             last.pop();
         }
         last.push_str(&suffix);
     }
-    (lines, truncated)
+    lines
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -592,30 +598,30 @@ fn format_clock_date(year: i64, month: u32, day: u32, format: i64, weekday: Opti
     }
 }
 
-fn clock_scale(raw_size: i64, default_size: i64, chars: usize, rect: TileRect, has_date: bool) -> u32 {
-    let requested = (raw_size.max(default_size) / 16).clamp(1, 6);
-    let width_scale = (rect.width - 16).max(8) / (chars.max(1) as i32 * 8);
-    let vertical_space = if has_date { rect.height - 48 } else { rect.height - 16 };
-    let height_scale = vertical_space.max(16) / 16;
-    requested.min(i64::from(width_scale.max(1))).min(i64::from(height_scale.max(1))).clamp(1, 6) as u32
+fn clock_size(fonts: &Fonts, raw_size: i64, fallback: u32, value: &str, width: i32, height: i32) -> Option<u32> {
+    let requested = Fonts::selected_size(raw_size, fallback);
+    crate::hati_fonts::NATIVE_SIZES.iter().copied().rev()
+        .filter(|&size| size <= requested)
+        .find(|&size| fonts.width(value, size) <= width && fonts.height(size) <= height)
+        .or_else(|| crate::hati_fonts::NATIVE_SIZES.iter().copied()
+            .find(|&size| size <= requested && fonts.height(size) <= height))
 }
 
-fn draw_clock_text(fonts: &Fonts, rect: TileRect, value: &str, color: u32, scale: u32, alignment: i64, y: i32, shadow: bool) {
-    let max_chars = ((rect.width - 16) / (8 * scale as i32)).max(1) as usize;
-    let value = fit_text(value, max_chars);
-    let text_width = value.chars().count() as i32 * 8 * scale as i32;
+fn draw_clock_text(fonts: &Fonts, rect: TileRect, value: &str, color: u32, size: u32, alignment: i64, y: i32, shadow: bool) {
+    let value = fonts.fit(value, size, rect.width - 16);
+    let text_width = fonts.width(&value, size);
     let x = match alignment {
         0 => rect.x + 8,
         2 => rect.x + rect.width - text_width - 8,
         _ => rect.x + (rect.width - text_width) / 2,
     };
     if shadow {
-        fonts.text(x + 2, y + 2, &value, 0x000000, scale);
+        fonts.text_size(x + 2, y + 2, &value, 0x000000, size);
     }
-    fonts.text(x, y, &value, color, scale);
+    fonts.text_size(x, y, &value, color, size);
 }
 
-fn draw_clock(fonts: &Fonts, tile: &Value, rect: TileRect) {
+fn draw_clock(fonts: &Fonts, tile: &Value, rect: TileRect, compact_icon: Option<(i32, i32)>) {
     let options = clock_options(tile);
     let utc = kern::zeit::unix();
     let local = kern::zeit::lokal(utc);
@@ -638,24 +644,30 @@ fn draw_clock(fonts: &Fonts, tile: &Value, rect: TileRect) {
     let time =
         (options.flags & 1 != 0).then(|| format_clock_time(seconds / 3600, seconds / 60 % 60, options.time_format));
     let date = (options.flags & 2 != 0).then(|| format_clock_date(year, month, day, options.date_format, weekday));
-    let center_y = rect.y + rect.height / 2;
+    let top = if tile.get("title").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) { 26 } else { 8 };
+    let bottom = if options.battery { 26 } else { 8 };
+    let available = (rect.height - top - bottom).max(0);
+    let section = if time.is_some() && date.is_some() { available / 2 } else { available };
 
-    if let Some(time) = time.as_deref() {
-        let scale = clock_scale(options.time_font, 40, time.chars().count(), rect, date.is_some());
-        let text_height = 16 * scale as i32;
-        let y = if date.is_some() { center_y - 20 - text_height / 2 } else { center_y - text_height / 2 };
-        draw_clock_text(fonts, rect, time, 0xFFFFFF, scale, options.time_alignment, y, options.shadow);
+    let time_rect = compact_icon_line_rect(rect, compact_icon, rect.y + top, section);
+    if let Some(time) = time.as_deref()
+        && let Some(size) = clock_size(fonts, options.time_font, 40, time, time_rect.width - 16, section)
+    {
+        let y = rect.y + top + ((section - fonts.height(size)) / 2).max(0);
+        draw_clock_text(fonts, time_rect, time, 0xFFFFFF, size, options.time_alignment, y, options.shadow);
     }
-    if let Some(date) = date.as_deref() {
-        let scale = clock_scale(options.date_font, 20, date.chars().count(), rect, false);
-        let text_height = 16 * scale as i32;
-        let y = if time.is_some() { center_y + 22 - text_height / 2 } else { center_y - text_height / 2 };
-        draw_clock_text(fonts, rect, date, 0xCCCCCC, scale, options.date_alignment, y, options.shadow);
+    let date_top = rect.y + top + if time.is_some() { section } else { 0 };
+    let date_rect = compact_icon_line_rect(rect, compact_icon, date_top, section);
+    if let Some(date) = date.as_deref()
+        && let Some(size) = clock_size(fonts, options.date_font, 20, date, date_rect.width - 16, section)
+    {
+        let y = date_top + ((section - fonts.height(size)) / 2).max(0);
+        draw_clock_text(fonts, date_rect, date, 0xCCCCCC, size, options.date_alignment, y, options.shadow);
     }
     if options.battery {
         let battery = crate::konfig::AKKU.load(core::sync::atomic::Ordering::Relaxed);
         let value = if battery <= 100 { format!("{battery}%") } else { "--%".to_owned() };
-        let x = rect.x + (rect.width - value.chars().count() as i32 * 8) / 2;
+        let x = rect.x + (rect.width - fonts.width(&value, 14)) / 2;
         fonts.text(x, rect.y + rect.height - 22, &value, 0xCCCCCC, 1);
     }
 }
@@ -934,12 +946,12 @@ fn draw_weather_tile(fonts: &Fonts, tile: &Value, rect: TileRect, view: Option<&
     let inline = rect.width >= 800 && rect.height >= 480;
     if inline {
         let title = tile.get("title").and_then(Value::as_str).filter(|title| !title.is_empty()).unwrap_or("Weather");
-        let title = fit_text(title, (rect.width.max(0) as usize / 16).max(1));
-        fonts.text(rect.x + rect.width - 8 - title.chars().count() as i32 * 8, rect.y + 8, &title, 0xFFFFFF, 1);
+        let title = fonts.fit(title, 14, rect.width / 2);
+        fonts.text(rect.x + rect.width - 8 - fonts.width(&title, 14), rect.y + 8, &title, 0xFFFFFF, 1);
     }
     let entry = tile_entity(tile).and_then(|entity| view.and_then(|view| view.entries.iter().find(|entry| entry.entity == entity)));
     let Some(state) = entry.and_then(|entry| entry.state.as_ref()) else {
-        fonts.text(rect.x + 8, rect.y + 36, t("Weather unavailable", "Wetter nicht verfuegbar"), 0xE5C36A, 1);
+        fonts.text(rect.x + 8, rect.y + 36, &fonts.fit(t("Weather unavailable", "Wetter nicht verfuegbar"), 14, rect.width - 16), 0xE5C36A, 1);
         return;
     };
     if let Some(EntityDetail::Weather { temperature, condition }) = &state.detail {
@@ -956,8 +968,8 @@ fn draw_weather_tile(fonts: &Fonts, tile: &Value, rect: TileRect, view: Option<&
             };
             weather_icon(fonts, TileRect { x: rect.x - 24, width: 96, ..rect }, icon, rect.y + 10, 2);
         } else {
-            fonts.text(rect.x + 8, rect.y + 34, &format!("{value} {unit}"), 0x4DB3FF, 1);
-            fonts.text(rect.x + 8, rect.y + 54, &fit_text(condition, ((rect.width - 16) / 8).max(1) as usize), 0xFFFFFF, 1);
+            fonts.text(rect.x + 8, rect.y + 34, &fonts.fit(&format!("{value} {unit}"), 14, rect.width - 16), 0x4DB3FF, 1);
+            fonts.text(rect.x + 8, rect.y + 54, &fonts.fit(condition, 14, rect.width - 16), 0xFFFFFF, 1);
         }
     }
     let forecast = view.and_then(|view| view.entries.iter().find(|entry| entry.entity == "sensor.owm_onecall_daily"))
@@ -965,7 +977,7 @@ fn draw_weather_tile(fonts: &Fonts, tile: &Value, rect: TileRect, view: Option<&
         .and_then(|state| match &state.detail { Some(EntityDetail::DailyForecast(days)) => Some(days), _ => None });
     if rect.height < 120 || rect.width < 160 { return; }
     let Some(days) = forecast.filter(|days| !days.is_empty()) else {
-        fonts.text(rect.x + 8, weather_forecast_top(rect), t("Forecast unavailable", "Vorhersage nicht verfuegbar"), 0xA0A0A0, 1);
+        fonts.text(rect.x + 8, weather_forecast_top(rect), &fonts.fit(t("Forecast unavailable", "Vorhersage nicht verfuegbar"), 14, rect.width - 16), 0xA0A0A0, 1);
         return;
     };
     let count = if rect.width >= 900 { 8 } else { 4 }.min(days.len());
@@ -1044,9 +1056,9 @@ fn wled_brightness(state: Option<&crate::hati_ha::EntityState>) -> Option<u32> {
 }
 
 fn draw_wled_tile(fonts: &Fonts, tile: &Value, rect: TileRect, view: Option<&HaView>) {
-    let max = ((rect.width - 16) / 8).max(1) as usize;
+    let max = rect.width - 16;
     let Some(entity) = tile_entity(tile).filter(|entity| entity.starts_with("light.") && crate::hati_ha::valid_entity_id(entity)) else {
-        fonts.text(rect.x + 8, rect.y + 38, &fit_text(t("Invalid WLED entity", "Ungueltige WLED-Entitaet"), max), 0xFF8888, 1);
+        fonts.text(rect.x + 8, rect.y + 38, &fonts.fit(t("Invalid WLED entity", "Ungueltige WLED-Entitaet"), 14, max), 0xFF8888, 1);
         return;
     };
     let state = view.and_then(|view| view.entries.iter().find(|entry| entry.entity == entity))
@@ -1057,7 +1069,7 @@ fn draw_wled_tile(fonts: &Fonts, tile: &Value, rect: TileRect, view: Option<&HaV
         .map(|state| state.state.as_str())
         .filter(|state| !matches!(*state, "unknown" | "unavailable"));
     let label = format!("{}: {}", t("Preset", "Preset"), preset.unwrap_or("--"));
-    fonts.text(rect.x + 8, rect.y + 38, &fit_text(&label, max), 0xFFFFFF, 1);
+    fonts.text(rect.x + 8, rect.y + 38, &fonts.fit(&label, 14, max), 0xFFFFFF, 1);
     let brightness = wled_brightness(state);
     let label = brightness.map_or_else(|| t("Unavailable", "Nicht verfuegbar").to_owned(), |value| format!("{value}%"));
     centered_text(fonts, rect, &label, rect.y + rect.height / 2, 0xFFFFFF, 1);
@@ -1077,10 +1089,10 @@ fn draw_energy_tile(fonts: &Fonts, tile: &Value, rect: TileRect, view: Option<&H
         if entry.is_some_and(|entry| entry.error.is_some()) { t("Unavailable", "Nicht verfuegbar") } else { "--" }
     });
     let scale = if value.is_some() && rect.width >= 96 && rect.height >= 96 { 2 } else { 1 };
-    centered_text(fonts, rect, label, rect.y + (rect.height - 16 * scale as i32) / 2, 0xFFFFFF, scale);
+    centered_text(fonts, rect, label, rect.y + (rect.height - fonts.height(Fonts::scale_size(scale))) / 2, 0xFFFFFF, scale);
     if value.is_some() && let Some(unit) = tile.get("sensor_unit").and_then(Value::as_str).filter(|unit| !unit.is_empty()) {
-        let unit = fit_text(unit, ((rect.width - 16) / 8).max(1) as usize);
-        fonts.text(rect.x + (rect.width - 8 - unit.chars().count() as i32 * 8).max(0), rect.y + rect.height - 22, &unit, 0xA0A0A0, 1);
+        let unit = fonts.fit(unit, 14, rect.width - 16);
+        fonts.text(rect.x + (rect.width - 8 - fonts.width(&unit, 14)).max(0), rect.y + rect.height - 22, &unit, 0xA0A0A0, 1);
     }
 }
 
@@ -1096,6 +1108,164 @@ fn climate_gauge_point(rect: TileRect, temperature: f64) -> Option<(i32, i32)> {
     let angle = (140.0 + ratio * 260.0).to_radians();
     let radius = f64::from(radius - thickness / 2);
     Some((cx + (radius * angle.cos()).round() as i32, cy + (radius * angle.sin()).round() as i32))
+}
+
+fn climate_single_target<'a>(tile: &'a Value, view: &'a HaView) -> Option<(&'a str, &'a ClimateState)> {
+    if !view.connected || tile.get("type").and_then(Value::as_i64) != Some(TILE_CLIMATE) { return None; }
+    let entity = tile_entity(tile).filter(|entity| entity.starts_with("climate.") && crate::hati_ha::valid_entity_id(entity))?;
+    let state = view.entries.iter().find(|entry| entry.entity == entity)?.state.as_ref()?;
+    if matches!(state.state.as_str(), "unavailable" | "unknown") { return None; }
+    let climate = state.climate.as_ref()?;
+    if climate.target_temp_low.is_some() && climate.target_temp_high.is_some() { return None; }
+    climate.temperature.filter(|value| value.is_finite())?;
+    climate_drag_limits(climate)?;
+    Some((entity, climate))
+}
+
+fn climate_drag_limits(climate: &ClimateState) -> Option<(f64, f64, f64, f64)> {
+    let min = climate.min_temp.unwrap_or(5.0).max(5.0);
+    let max = climate.max_temp.unwrap_or(35.0).min(35.0);
+    let base = climate.min_temp.unwrap_or(5.0);
+    let step = climate.target_temp_step.unwrap_or(0.5);
+    if !base.is_finite() || !step.is_finite() || step <= 0.0 { return None; }
+    let low = ((min - base) / step - 0.000_000_1).ceil();
+    let high = ((max - base) / step + 0.000_000_1).floor();
+    (low.is_finite() && high.is_finite() && low <= high)
+        .then_some((base, step, low, high))
+}
+
+fn climate_knob_rect(rect: TileRect, target: f64) -> Option<TileRect> {
+    let (_, _, _, thickness) = climate_gauge_geometry(rect)?;
+    let (x, y) = climate_gauge_point(rect, target)?;
+    let radius = (thickness * 2 / 3).max(5) + 8;
+    let left = (x - radius).max(rect.x);
+    let top = (y - radius).max(rect.y);
+    let right = (x + radius + 1).min(rect.x + rect.width);
+    let bottom = (y + radius + 1).min(rect.y + rect.height);
+    Some(TileRect { x: left, y: top, width: right - left, height: bottom - top })
+}
+
+fn climate_drag_temperature(rect: TileRect, point: (i32, i32), climate: &ClimateState) -> Option<f64> {
+    let (cx, cy, _, _) = climate_gauge_geometry(rect)?;
+    let (dx, dy) = (point.0 - cx, point.1 - cy);
+    if dx == 0 && dy == 0 { return None; }
+    let angle = f64::from(dy).atan2(f64::from(dx)).to_degrees();
+    let progress = (angle - 140.0).rem_euclid(360.0);
+    let ratio = if progress <= 260.0 { progress / 260.0 } else if progress < 310.0 { 1.0 } else { 0.0 };
+    let (base, step, min, max) = climate_drag_limits(climate)?;
+    let value = base + (((5.0 + ratio * 30.0 - base) / step).round().clamp(min, max) * step);
+    Some((value * 1_000_000.0).round() / 1_000_000.0)
+}
+
+struct ClimateDrag {
+    index: usize,
+    entity: String,
+    rect: TileRect,
+    start: (i32, i32),
+    original: f64,
+    value: f64,
+    climate: ClimateState,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ClimateRedraw {
+    Full,
+    Tile(usize),
+}
+
+fn climate_redraw(changed: bool, previous: Option<usize>, current: Option<usize>) -> Option<ClimateRedraw> {
+    if !changed { return None; }
+    match (previous, current) {
+        (Some(a), Some(b)) if a != b => Some(ClimateRedraw::Full),
+        (Some(index), _) | (_, Some(index)) => Some(ClimateRedraw::Tile(index)),
+        (None, None) => Some(ClimateRedraw::Full),
+    }
+}
+
+impl ClimateDrag {
+    fn begin(grid: &Grid, view: &HaView, width: i32, height: i32, point: (i32, i32)) -> Option<Self> {
+        layout_tiles(grid, width, height).into_iter().find_map(|tile| {
+            let (entity, climate) = climate_single_target(tile.data, view)?;
+            let target = climate.temperature?;
+            let knob = climate_knob_rect(tile.rect, target)?;
+            if !(knob.x..knob.x + knob.width).contains(&point.0)
+                || !(knob.y..knob.y + knob.height).contains(&point.1) { return None; }
+            Some(Self {
+                index: tile.index, entity: entity.to_owned(), rect: tile.rect, start: point,
+                original: target, value: target, climate: climate.clone(),
+            })
+        })
+    }
+
+    fn update(&mut self, point: (i32, i32)) -> bool {
+        let value = if point == self.start {
+            self.original
+        } else {
+            let Some(value) = climate_drag_temperature(self.rect, point, &self.climate) else { return false };
+            value
+        };
+        if value == self.value { return false; }
+        self.value = value;
+        true
+    }
+
+    fn command(&self, grid: &Grid, view: &HaView) -> Result<Option<Command>, &'static str> {
+        if self.value == self.original { return Ok(None); }
+        let current = grid.tiles().get(self.index).and_then(|tile| climate_single_target(tile, view));
+        let Some((entity, climate)) = current else {
+            return Err(t("Climate state unavailable", "Klimastatus nicht verfuegbar"));
+        };
+        if entity != self.entity || climate.temperature != Some(self.original)
+            || !climate_temperature_valid(self.value, climate)
+            || climate_drag_limits(climate).is_none_or(|(base, step, low, high)| {
+                let index = ((self.value - base) / step).round();
+                index < low || index > high || (base + index * step - self.value).abs() > 0.000_001
+            })
+        {
+            return Err(t("Climate state changed; try again", "Klimastatus geaendert; bitte erneut versuchen"));
+        }
+        Ok(Some(Command::ClimateTemperature(self.value)))
+    }
+}
+
+fn climate_drag_event(
+    drag: &mut Option<ClimateDrag>,
+    grid: Option<&Grid>,
+    view: Option<&HaView>,
+    enabled: bool,
+    screen: (i32, i32),
+    buttons: u32,
+    press: Option<(i32, i32)>,
+    point: (i32, i32),
+) -> (bool, Option<Result<(String, Command), &'static str>>) {
+    let mut redraw = false;
+    if !enabled {
+        return (drag.take().is_some(), None);
+    }
+    if buttons & (1 << 8) != 0 {
+        redraw |= drag.take().is_some();
+        if let (Some(grid), Some(view), Some(press)) = (grid, view, press) {
+            *drag = ClimateDrag::begin(grid, view, screen.0, screen.1, press);
+        }
+    }
+    if let Some(active) = drag.as_mut() {
+        redraw |= active.update(point);
+    }
+    if buttons & (1 << 16) != 0 && buttons & 1 == 0
+        && let Some(active) = drag.take()
+    {
+        let command = match (grid, view) {
+            (Some(grid), Some(view)) => active.command(grid, view),
+            _ => Err(t("Climate state unavailable", "Klimastatus nicht verfuegbar")),
+        };
+        let result = match command {
+            Ok(Some(command)) => Some(Ok((active.entity, command))),
+            Ok(None) => None,
+            Err(error) => Some(Err(error)),
+        };
+        return (true, result);
+    }
+    (redraw, None)
 }
 
 fn climate_gauge_spans(rect: TileRect, target: Option<f64>, mut emit: impl FnMut(i32, i32, i32, u32)) {
@@ -1141,30 +1311,30 @@ fn climate_disk(cx: i32, cy: i32, radius: i32, color: u32) {
     }
 }
 
-fn draw_climate_tile(fonts: &Fonts, tile: &Value, rect: TileRect, view: Option<&HaView>) {
-    let max = ((rect.width - 16) / 8).max(1) as usize;
+fn draw_climate_tile(fonts: &Fonts, tile: &Value, rect: TileRect, view: Option<&HaView>, preview: Option<f64>) {
+    let max = rect.width - 16;
     let title = tile.get("title").and_then(Value::as_str).unwrap_or_default();
     if !title.is_empty() {
-        let title = fit_text(title, ((rect.width - 56) / 8).max(1) as usize);
-        fonts.text(rect.x + rect.width - 8 - title.chars().count() as i32 * 8, rect.y + 8, &title, 0xFFFFFF, 1);
+        let title = fonts.fit(title, 14, rect.width - 56);
+        fonts.text(rect.x + rect.width - 8 - fonts.width(&title, 14), rect.y + 8, &title, 0xFFFFFF, 1);
     }
     let Some(entity) = tile_entity(tile)
         .filter(|entity| entity.starts_with("climate.") && crate::hati_ha::valid_entity_id(entity))
     else {
-        fonts.text(rect.x + 8, rect.y + rect.height / 2 - 8, &fit_text(t("Invalid entity", "Ungueltige Entitaet"), max), 0xFF8888, 1);
+        fonts.text(rect.x + 8, rect.y + rect.height / 2 - 8, &fonts.fit(t("Invalid entity", "Ungueltige Entitaet"), 14, max), 0xFF8888, 1);
         return;
     };
     let state = view.and_then(|view| view.entries.iter().find(|entry| entry.entity == entity))
         .and_then(|entry| entry.state.as_ref());
     let Some(state) = state.filter(|state| !matches!(state.state.as_str(), "unavailable" | "unknown")) else {
-        fonts.text(rect.x + 8, rect.y + rect.height / 2 - 8, &fit_text(t("Unavailable", "Nicht verfuegbar"), max), 0xE5C36A, 1);
+        fonts.text(rect.x + 8, rect.y + rect.height / 2 - 8, &fonts.fit(t("Unavailable", "Nicht verfuegbar"), 14, max), 0xE5C36A, 1);
         return;
     };
     let Some(climate) = state.climate.as_ref() else { return };
     let active = state.state != "off";
     let color = if !active { 0x808080 } else if climate.action.as_deref() == Some("cooling") { 0x2196F3 } else { 0xFF6F22 };
-    fonts.icon("thermostat", rect.x + 8, rect.y + 8, color);
-    let single_target = if climate.target_temp_low.is_some() && climate.target_temp_high.is_some() { None } else { climate.temperature };
+    fonts.icon("thermostat", rect.x + 8, rect.y + 8, color, false);
+    let single_target = if climate.target_temp_low.is_some() && climate.target_temp_high.is_some() { None } else { preview.or(climate.temperature) };
     let large = climate_gauge_geometry(rect).is_some();
     if let Some((_, _, _, thickness)) = climate_gauge_geometry(rect) {
         climate_gauge_spans(rect, single_target.filter(|_| active), |x, y, width, color| fill_rect(x, y, width, 1, color));
@@ -1186,7 +1356,7 @@ fn draw_climate_tile(fonts: &Fonts, tile: &Value, rect: TileRect, view: Option<&
     let current = climate.current_temperature.map_or_else(|| "--".into(), |value| format!("{value:.1}"));
     let target = single_target.map_or_else(|| climate_target_label(climate), |value| format!("{value:.1}"));
     let scale = if large { 3 } else if rect.height >= 100 { 2 } else { 1 };
-    centered_text(fonts, rect, &current, rect.y + rect.height / 2 - 8 * scale as i32, 0xFFFFFF, scale);
+    centered_text(fonts, rect, &current, rect.y + (rect.height - fonts.height(Fonts::scale_size(scale))) / 2, 0xFFFFFF, scale);
     if rect.height >= 76 {
         centered_text(fonts, rect, &target, rect.y + rect.height / 2 + 22, 0x8A8A8A, 1);
     }
@@ -1203,7 +1373,7 @@ fn draw_climate_tile(fonts: &Fonts, tile: &Value, rect: TileRect, view: Option<&
             let percent = value.parse::<f64>().expect("validated battery percentage");
             let color = if percent < 20.0 { 0xF44336 } else { 0xFFFFFF };
             let label = format!("{percent:.0}%");
-            let x = rect.x + (rect.width - 8 - label.len() as i32 * 8).max(0);
+            let x = rect.x + (rect.width - 8 - fonts.width(&label, 14)).max(0);
             fonts.text(x, rect.y + if large { 66 } else { 26 }, &label, color, 1);
             if large {
                 let x = rect.x + rect.width - 32;
@@ -1220,17 +1390,17 @@ fn draw_climate_tile(fonts: &Fonts, tile: &Value, rect: TileRect, view: Option<&
 }
 
 fn draw_scene_tile(fonts: &Fonts, tile: &Value, rect: TileRect) {
-    let max = ((rect.width - 16) / 8).max(1) as usize;
+    let max = rect.width - 16;
     let Some(entity) = tile_entity(tile)
         .filter(|entity| (entity.starts_with("scene.") || entity.starts_with("script.")) && crate::hati_ha::valid_entity_id(entity))
     else {
-        fonts.text(rect.x + 8, rect.y + rect.height / 2 - 8, &fit_text(t("Invalid scene/script", "Ungueltige Szene/Skript"), max), 0xFF8888, 1);
+        fonts.text(rect.x + 8, rect.y + rect.height / 2 - 8, &fonts.fit(t("Invalid scene/script", "Ungueltige Szene/Skript"), 14, max), 0xFF8888, 1);
         return;
     };
     if tile.get("title").and_then(Value::as_str).is_none_or(str::is_empty) {
-        fonts.text(rect.x + 8, rect.y + 8, &fit_text(entity, max), 0x8A8A8A, 1);
+        fonts.text(rect.x + 8, rect.y + 8, &fonts.fit(entity, 14, max), 0x8A8A8A, 1);
     }
-    fonts.text(rect.x + 8, rect.y + rect.height / 2 - 8, &fit_text(t("Tap to run", "Zum Ausfuehren tippen"), max), 0xFFFFFF, 1);
+    fonts.text(rect.x + 8, rect.y + rect.height / 2 - 8, &fonts.fit(t("Tap to run", "Zum Ausfuehren tippen"), 14, max), 0xFFFFFF, 1);
 }
 
 fn configure_live(
@@ -1285,8 +1455,7 @@ fn draw_camera_tile(fonts: &Fonts, tile: &Value, rect: TileRect, view: Option<&H
         entry.and_then(|entry| entry.error.as_deref())
     };
     if let Some(error) = error {
-        let max = ((rect.width - 16) / 8).max(1) as usize;
-        fonts.text(rect.x + 8, rect.y + rect.height / 2, &fit_text(error, max), 0xFF8888, 1);
+        fonts.text(rect.x + 8, rect.y + rect.height / 2, &fonts.fit(error, 14, rect.width - 16), 0xFF8888, 1);
         return;
     }
     let Some(frame) = entry.and_then(|entry| entry.frame.as_ref()) else {
@@ -1302,7 +1471,7 @@ fn draw_camera_tile(fonts: &Fonts, tile: &Value, rect: TileRect, view: Option<&H
     let y = rect.y + 28 + (available_h - height) as i32 / 2;
     let mut row = Vec::new();
     if row.try_reserve_exact(width * 2).is_err() {
-        fonts.text(rect.x + 8, rect.y + rect.height / 2, t("Camera: out of memory", "Kamera: Speicher voll"), 0xFF8888, 1);
+        fonts.text(rect.x + 8, rect.y + rect.height / 2, &fonts.fit(t("Camera: out of memory", "Kamera: Speicher voll"), 14, rect.width - 16), 0xFF8888, 1);
         return;
     }
     row.resize(width * 2, 0);
@@ -1317,14 +1486,14 @@ fn draw_camera_tile(fonts: &Fonts, tile: &Value, rect: TileRect, view: Option<&H
 }
 
 fn draw_ha_tile(fonts: &Fonts, tile: &Value, rect: TileRect, view: Option<&HaView>) {
-    let max_chars = ((rect.width - 16) / 8).max(1) as usize;
+    let max = rect.width - 16;
     let Some(entity) = tile_entity(tile).filter(|entity| crate::hati_ha::valid_entity_id(entity)) else {
-        fonts.text(rect.x + 8, rect.y + rect.height / 2 - 8, &fit_text(t("Invalid entity", "Ungueltige Entitaet"), max_chars), 0xFF8888, 1);
+        fonts.text(rect.x + 8, rect.y + rect.height / 2 - 8, &fonts.fit(t("Invalid entity", "Ungueltige Entitaet"), 14, max), 0xFF8888, 1);
         return;
     };
     let entry = view.and_then(|view| view.entries.iter().find(|entry| entry.entity == entity));
     if tile.get("title").and_then(Value::as_str).is_none_or(str::is_empty) {
-        fonts.text(rect.x + 8, rect.y + 8, &fit_text(entity, max_chars), 0x8A8A8A, 1);
+        fonts.text(rect.x + 8, rect.y + 8, &fonts.fit(entity, 14, max), 0x8A8A8A, 1);
     }
     let Some(state) = entry.and_then(|entry| entry.state.as_ref()) else {
         let label = if entry.is_some_and(|entry| entry.error.is_some()) {
@@ -1332,7 +1501,7 @@ fn draw_ha_tile(fonts: &Fonts, tile: &Value, rect: TileRect, view: Option<&HaVie
         } else {
             t("Unavailable", "Nicht verfuegbar")
         };
-        fonts.text(rect.x + 8, rect.y + rect.height / 2 - 8, &fit_text(label, max_chars), 0xE5C36A, 1);
+        fonts.text(rect.x + 8, rect.y + rect.height / 2 - 8, &fonts.fit(label, 14, max), 0xE5C36A, 1);
         return;
     };
     let tile_type = tile.get("type").and_then(Value::as_i64);
@@ -1353,16 +1522,16 @@ fn draw_ha_tile(fonts: &Fonts, tile: &Value, rect: TileRect, view: Option<&HaVie
             height: rect.height * 44 / 100,
         };
         rounded_rect(button, button.height / 2, if value == "on" { 0x3B82F6 } else { 0x2A2A2A });
-        centered_text(fonts, button, if value == "on" { "ON" } else { "OFF" }, button.y + (button.height - 16) / 2, 0xFFFFFF, 1);
+        centered_text(fonts, button, if value == "on" { "ON" } else { "OFF" }, button.y + (button.height - fonts.height(14)) / 2, 0xFFFFFF, 1);
     } else if tile_type == Some(TILE_SENSOR) {
         let scale = if rect.width >= 96 && rect.height >= 96 { 2 } else { 1 };
-        centered_text(fonts, rect, &value, rect.y + (rect.height - 16 * scale as i32) / 2, 0xFFFFFF, scale);
+        centered_text(fonts, rect, &value, rect.y + (rect.height - fonts.height(Fonts::scale_size(scale))) / 2, 0xFFFFFF, scale);
         if !unit.is_empty() && rect.height >= 64 {
-            let unit = fit_text(unit, max_chars);
-            fonts.text(rect.x + (rect.width - 8 - unit.chars().count() as i32 * 8).max(0), rect.y + rect.height - 22, &unit, 0xA0A0A0, 1);
+            let unit = fonts.fit(unit, 14, max);
+            fonts.text(rect.x + (rect.width - 8 - fonts.width(&unit, 14)).max(0), rect.y + rect.height - 22, &unit, 0xA0A0A0, 1);
         }
     } else {
-        fonts.text(rect.x + 8, rect.y + rect.height / 2 - 8, &fit_text(&value, max_chars), 0xFFFFFF, 1);
+        fonts.text(rect.x + 8, rect.y + rect.height / 2 - 8, &fonts.fit(&value, 14, max), 0xFFFFFF, 1);
     }
     if tile_type == Some(TILE_SENSOR) && clock_integer(tile.get("sensor_display_mode"), 0) == 1
         && let Ok(value) = state.state.parse::<f64>()
@@ -1385,21 +1554,21 @@ fn draw_ha_tile(fonts: &Fonts, tile: &Value, rect: TileRect, view: Option<&HaVie
 
 fn draw_text_tile(fonts: &Fonts, tile: &Value, rect: TileRect, has_title: bool) {
     let raw_font = clock_integer(tile.get("text_value_font"), 0);
-    let scale = if matches!(raw_font, 1 | 2) { 2 } else { 1 };
+    let size = if matches!(raw_font, 1 | 2) { 28 } else { 20 };
     let value = tile.get("text_value").and_then(Value::as_str).filter(|value| !value.is_empty()).unwrap_or("--");
-    let max_chars = ((rect.width - 16) / (8 * scale)).max(1) as usize;
     let content_top = if has_title { 24 } else { 8 };
-    let line_height = 16 * scale + 2;
-    let content_height = (rect.height - content_top - 8).max(line_height);
-    let max_lines = (content_height / line_height).max(1) as usize;
-    let (lines, _) = wrap_text(value, max_chars, max_lines);
+    let line_height = fonts.height(size) + 2;
+    let content_height = (rect.height - content_top - 8).max(0);
+    let max_lines = (content_height / line_height) as usize;
+    if max_lines == 0 { return; }
+    let lines = wrap_font_text(fonts, value, size, (rect.width - 16).max(0), max_lines);
     let total_height = lines.len() as i32 * line_height;
     let y = rect.y + content_top + ((content_height - total_height) / 2).max(0);
 
     for (index, line) in lines.iter().enumerate() {
-        let text_width = line.chars().count() as i32 * 8 * scale;
+        let text_width = fonts.width(line, size);
         let x = rect.x + ((rect.width - text_width) / 2).max(8);
-        fonts.text(x, y + index as i32 * line_height, line, 0xFFFFFF, scale as u32);
+        fonts.text_size(x, y + index as i32 * line_height, line, 0xFFFFFF, size);
     }
 }
 
@@ -1438,48 +1607,98 @@ fn tile_icon_name<'a>(tile: &'a Value, folders: Option<&'a FolderList>) -> Optio
     }
 }
 
-fn draw_grid(fonts: &Fonts, grid: &Grid, width: i32, height: i32, folders: Option<&FolderList>, ha_view: Option<&HaView>) {
+fn tile_icon_position(rect: TileRect) -> Option<(i32, i32, bool)> {
+    if rect.width >= 96 && rect.height >= 112 {
+        Some((rect.x + rect.width - 40, rect.y + 12, false))
+    } else if rect.width >= 48 && rect.height >= 40 {
+        Some((rect.x + rect.width - 20, rect.y + 4, true))
+    } else {
+        None
+    }
+}
+
+fn tile_icon_content(rect: TileRect, tile_type: i64, icon_visible: bool, small: bool) -> TileRect {
+    if icon_visible && !small && !matches!(tile_type, TILE_SENSOR | TILE_SWITCH) {
+        TileRect { width: rect.width - 40, ..rect }
+    } else {
+        rect
+    }
+}
+
+fn compact_icon_line_rect(rect: TileRect, icon: Option<(i32, i32)>, y: i32, height: i32) -> TileRect {
+    if let Some((icon_x, icon_y)) = icon
+        && height > 0 && y < icon_y + 16 && y + height > icon_y
+    {
+        TileRect { width: (icon_x - rect.x + 8).clamp(0, rect.width), ..rect }
+    } else {
+        rect
+    }
+}
+
+fn settings_battery_y(rect: TileRect, icon_visible: bool) -> i32 {
+    if icon_visible { rect.y + rect.height - 22 } else { rect.y + 8 }
+}
+
+fn tile_background_color(tile: &Value, tile_type: i64) -> u32 {
+    tile.get("bg_color")
+        .and_then(Value::as_u64)
+        .filter(|value| *value <= 0xFF_FFFF)
+        .filter(|value| *value != 0)
+        .map_or_else(
+            || match tile_type {
+                TILE_NAVIGATE => 0x001A_2A3A,
+                TILE_SENSOR => 0x001E_3A5F,
+                TILE_SWITCH => 0x002E_4A1E,
+                TILE_SCENE => 0x003A_2E1E,
+                TILE_CLOCK => 0x001A_1A2E,
+                TILE_WEATHER => 0x001A_3A4A,
+                TILE_ENERGY => 0x003A_2A0A,
+                TILE_MEDIA => 0x002A_1A3A,
+                TILE_CLIMATE => 0x002A_1A1A,
+                TILE_DART => 0x003A_1E24,
+                TILE_WLED => 0x0020_2E3A,
+                _ => 0x0035_3535,
+            },
+            |value| value as u32,
+        )
+}
+
+fn redraw_climate_tile(fonts: &Fonts, grid: &Grid, index: usize, view: Option<&HaView>, drag: Option<&ClimateDrag>) -> bool {
+    let (width, height) = crate::shell::bildschirm();
+    let Some(tile) = layout_tiles(grid, width, height).into_iter().find(|tile| {
+        tile.index == index && tile.data.get("type").and_then(Value::as_i64) == Some(TILE_CLIMATE)
+    }) else { return false };
+    let rect = tile.rect;
+    sys::neuzeichnen(3);
+    fonts.set_clip(Some((rect.x, rect.y, rect.width, rect.height)));
+    rounded_rect(rect, 10, tile_background_color(tile.data, TILE_CLIMATE));
+    let preview = drag.filter(|drag| drag.index == index).map(|drag| drag.value);
+    draw_climate_tile(fonts, tile.data, rect, view, preview);
+    fonts.set_clip(None);
+    sys::neuzeichnen(2);
+    true
+}
+
+fn draw_grid(fonts: &Fonts, grid: &Grid, width: i32, height: i32, folders: Option<&FolderList>, ha_view: Option<&HaView>, climate_drag: Option<&ClimateDrag>) {
     for positioned in layout_tiles(grid, width, height) {
         let tile_type = positioned.data.get("type").and_then(Value::as_i64).unwrap_or(TILE_EMPTY);
         let rect = positioned.rect;
-        let color = positioned
-            .data
-            .get("bg_color")
-            .and_then(Value::as_u64)
-            .filter(|value| *value <= 0xFF_FFFF)
-            .filter(|value| *value != 0)
-            .map_or_else(
-                || match tile_type {
-                    TILE_NAVIGATE => 0x001A_2A3A,
-                    TILE_SENSOR => 0x001E_3A5F,
-                    TILE_SWITCH => 0x002E_4A1E,
-                    TILE_SCENE => 0x003A_2E1E,
-                    TILE_CLOCK => 0x001A_1A2E,
-                    TILE_WEATHER => 0x001A_3A4A,
-                    TILE_ENERGY => 0x003A_2A0A,
-                    TILE_MEDIA => 0x002A_1A3A,
-                    TILE_CLIMATE => 0x002A_1A1A,
-                    TILE_DART => 0x003A_1E24,
-                    TILE_WLED => 0x0020_2E3A,
-                    _ => 0x0035_3535,
-                },
-                |value| value as u32,
-            );
+        fonts.set_clip(Some((rect.x, rect.y, rect.width, rect.height)));
+        let color = tile_background_color(positioned.data, tile_type);
         rounded_rect(rect, 10, color);
 
+        let icon_position = tile_icon_position(rect);
         let icon_visible = !matches!(tile_type, TILE_WEATHER | TILE_ENERGY | TILE_MEDIA | TILE_DART | TILE_CAMERA | TILE_CLIMATE | TILE_WLED) && tile_icon_name(positioned.data, folders).is_some_and(|icon_name| {
-            rect.width >= 96 && rect.height >= 112
-                && fonts.icon(icon_name, rect.x + rect.width - 40, rect.y + 12, 0xFFFFFF)
+            icon_position.is_some_and(|(x, y, small)| fonts.icon(icon_name, x, y, 0xFFFFFF, small))
         });
-        let content = if matches!(tile_type, TILE_SENSOR | TILE_SWITCH) {
-            rect
-        } else {
-            TileRect { width: rect.width - if icon_visible { 40 } else { 0 }, ..rect }
-        };
-        let max_chars = ((content.width - 16) / 8).max(1) as usize;
+        let small_icon = icon_position.is_some_and(|(_, _, small)| small);
+        let compact_icon = icon_position.and_then(|(x, y, small)| (icon_visible && small).then_some((x, y)));
+        let icon_space = if icon_visible { if small_icon { 24 } else { 40 } } else { 0 };
+        let content = tile_icon_content(rect, tile_type, icon_visible, small_icon);
+        let max_width = content.width - 16;
         let title = positioned.data.get("title").and_then(Value::as_str).unwrap_or_default();
         if !title.is_empty() && !matches!(tile_type, TILE_DART | TILE_CLIMATE) && !(tile_type == TILE_WEATHER && rect.width >= 800 && rect.height >= 480) {
-            fonts.text(rect.x + 8, rect.y + 8, &fit_text(title, max_chars), if tile_type == TILE_SWITCH { 0xFFFFFF } else { 0x8A8A8A }, 1);
+            fonts.text(rect.x + 8, rect.y + 8, &fonts.fit(title, 14, rect.width - 16 - icon_space), if tile_type == TILE_SWITCH { 0xFFFFFF } else { 0x8A8A8A }, 1);
         }
 
         if tile_type == TILE_SENSOR || tile_type == TILE_SWITCH {
@@ -1487,7 +1706,8 @@ fn draw_grid(fonts: &Fonts, grid: &Grid, width: i32, height: i32, folders: Optio
         } else if tile_type == TILE_SCENE {
             draw_scene_tile(fonts, positioned.data, content);
         } else if tile_type == TILE_CLIMATE {
-            draw_climate_tile(fonts, positioned.data, content, ha_view);
+            let preview = climate_drag.filter(|drag| drag.index == positioned.index).map(|drag| drag.value);
+            draw_climate_tile(fonts, positioned.data, content, ha_view, preview);
         } else if tile_type == TILE_TEXT {
             draw_text_tile(fonts, positioned.data, content, !title.is_empty());
         } else if tile_type == TILE_DART {
@@ -1503,20 +1723,28 @@ fn draw_grid(fonts: &Fonts, grid: &Grid, width: i32, height: i32, folders: Optio
         } else if tile_type == TILE_CAMERA {
             draw_camera_tile(fonts, positioned.data, rect, ha_view);
         } else if tile_type == TILE_CLOCK {
-            draw_clock(fonts, positioned.data, content);
+            draw_clock(fonts, positioned.data, content, compact_icon);
         } else if tile_type == TILE_NAVIGATE {
             let label = navigation_label(positioned.data, folders);
-            let label = fit_text(&label, max_chars);
-            fonts.text(rect.x + 8, rect.y + rect.height / 2 - 16, &label, 0xFFFFFF, 1);
+            let hint_y = rect.y + rect.height / 2 + 8;
+            let mut label_y = rect.y + rect.height / 2 - 16;
+            if let Some((_, icon_y)) = compact_icon
+                && label_y < icon_y + 16 && icon_y + 16 + fonts.height(14) <= hint_y
+            {
+                label_y = icon_y + 16;
+            }
+            let label_rect = compact_icon_line_rect(content, compact_icon, label_y, fonts.height(14));
+            let label = fonts.fit(&label, 14, label_rect.width - 16);
+            fonts.text(rect.x + 8, label_y, &label, 0xFFFFFF, 1);
             let hint = if navigation_target(positioned.data).is_some() {
                 t("Tap to open", "Zum Oeffnen tippen")
             } else {
                 t("Invalid folder", "Ungueltiger Ordner")
             };
-            fonts.text(rect.x + 8, rect.y + rect.height / 2 + 8, &fit_text(hint, max_chars), 0x8A8A8A, 1);
+            fonts.text(rect.x + 8, hint_y, &fonts.fit(hint, 14, max_width), 0x8A8A8A, 1);
         } else if tile_type == TILE_SETTINGS {
             let label = if title.is_empty() { t("Settings", "Einstellungen") } else { title };
-            fonts.text(rect.x + 8, rect.y + rect.height / 2 - 8, &fit_text(label, max_chars), 0xFFFFFF, 1);
+            fonts.text(rect.x + 8, rect.y + rect.height / 2 - 8, &fonts.fit(label, 14, max_width), 0xFFFFFF, 1);
             let battery = crate::konfig::AKKU.load(core::sync::atomic::Ordering::Relaxed);
             let value = if battery <= 100 { format!("{battery}%") } else { "--%".to_owned() };
             let color = match battery {
@@ -1526,7 +1754,8 @@ fn draw_grid(fonts: &Fonts, grid: &Grid, width: i32, height: i32, folders: Optio
                 0..=9 => 0xFF8888,
                 _ => 0xFFFFFF,
             };
-            fonts.text(rect.x + (rect.width - 8 - value.len() as i32 * 8).max(0), rect.y + 8, &value, color, 1);
+            let battery_y = settings_battery_y(rect, icon_visible);
+            fonts.text(rect.x + (rect.width - 8 - fonts.width(&value, 14)).max(0), battery_y, &value, color, 1);
         } else if tile_type == TILE_BACK {
             let label = positioned
                 .data
@@ -1534,19 +1763,30 @@ fn draw_grid(fonts: &Fonts, grid: &Grid, width: i32, height: i32, folders: Optio
                 .and_then(Value::as_str)
                 .filter(|title| !title.is_empty())
                 .unwrap_or("Back");
-            let label = fit_text(label, max_chars);
+            let label = fonts.fit(label, 14, max_width);
             fonts.text(rect.x + 8, rect.y + rect.height / 2 - 8, &label, 0xFFFFFF, 1);
         } else {
             let label = format!("Type {tile_type} - not implemented");
-            fonts.text(rect.x + 8, rect.y + rect.height / 2 - 8, &fit_text(&label, max_chars), 0xC2CEDA, 1);
+            fonts.text(rect.x + 8, rect.y + rect.height / 2 - 8, &fonts.fit(&label, 14, max_width), 0xC2CEDA, 1);
         }
         if navigation_target(positioned.data).is_some()
-            || matches!(tile_type, TILE_SETTINGS | TILE_SWITCH | TILE_SCENE | TILE_CLIMATE)
+            || matches!(tile_type, TILE_SETTINGS | TILE_SWITCH | TILE_SCENE | TILE_CLIMATE | TILE_DART)
         {
             sys::knopf(
                 (rect.x as u32) << 16 | (rect.width - 1) as u32,
                 (rect.y as u32) << 16 | (rect.height - 1) as u32,
                 0x4000_0000 | (TILE_BUTTON_BASE + positioned.index as u32),
+                0,
+            );
+        }
+        if let Some((_, climate)) = ha_view.and_then(|view| climate_single_target(positioned.data, view))
+            && let Some(target) = climate_drag.filter(|drag| drag.index == positioned.index).map(|drag| drag.value).or(climate.temperature)
+            && let Some(knob) = climate_knob_rect(rect, target)
+        {
+            sys::knopf(
+                (knob.x as u32) << 16 | (knob.width - 1) as u32,
+                (knob.y as u32) << 16 | (knob.height - 1) as u32,
+                0x4000_0000 | (CLIMATE_KNOB_BUTTON_BASE + positioned.index as u32),
                 0,
             );
         }
@@ -1570,17 +1810,18 @@ fn draw_grid(fonts: &Fonts, grid: &Grid, width: i32, height: i32, folders: Optio
             );
         }
     }
+    fonts.set_clip(None);
 }
 
-fn load_device_grid(folder_id: u8) -> Result<Option<Grid>, String> {
-    let Some(data) = Store::device().read_grid_json(folder_id).map_err(|error| error.to_string())? else {
+fn load_device_grid(store: &Store, folder_id: u8) -> Result<Option<Grid>, String> {
+    let Some(data) = store.read_grid_json(folder_id).map_err(|error| error.to_string())? else {
         return Ok(None);
     };
     Grid::from_json(&data).map(Some).map_err(|error| error.to_string())
 }
 
-fn load_device_folders() -> Option<FolderList> {
-    let data = match Store::device().read_folder_list_json() {
+fn load_device_folders(store: &Store) -> Option<FolderList> {
+    let data = match store.read_folder_list_json() {
         Ok(Some(data)) => data,
         Ok(None) => return None,
         Err(error) => {
@@ -1676,7 +1917,52 @@ fn climate_command_dialog(id: u32, state: Option<&crate::hati_ha::EntityState>) 
     }
 }
 
+fn run_dart(start: fn(&str, &str) -> i32) -> Result<(), String> {
+    if sys::fensterebene(2, u32::MAX, 0) == 0 {
+        return Err(t("Could not suspend the HATi window", "HATi-Fenster konnte nicht angehalten werden").into());
+    }
+    let result = start(DART_APP, "");
+    let error = if result <= 0 {
+        Some(crate::dateimanager::startfehler("hatidart.eapp", result))
+    } else {
+        let pid = result as u32;
+        while kern::liste().iter().any(|process| process.pid == pid) {
+            sys::warten(5);
+        }
+        // Process removal and writing the exit record are separate cleanup steps.
+        let mut end = kern::ende_von(pid);
+        for _ in 0..20 {
+            if end.is_some() { break; }
+            sys::warten(1);
+            end = kern::ende_von(pid);
+        }
+        match end {
+            Some(kern::Ende::Normal | kern::Ende::Beendet) => None,
+            Some(reason) => {
+                sys::debug_text(&format!("HATi Dart ended: {reason:?}"));
+                Some(t("Dart failed or crashed; see the system log.", "Dart ist fehlgeschlagen oder abgestuerzt; siehe Systemprotokoll.").into())
+            }
+            None => {
+                sys::debug_text("HATi Dart: exit status unavailable");
+                Some(t("Dart exit status unavailable; see the system log.", "Dart-Endestatus nicht verfuegbar; siehe Systemprotokoll.").into())
+            }
+        }
+    };
+    while sys::knopf_id() != 1 {}
+    sys::maus(3);
+    sys::druck_lage_holen();
+    if sys::fensterebene(2, u32::MAX, 1) == 0 {
+        sys::debug_text("HATi: could not restore window level after Dart");
+        return Err(t("Could not restore the HATi window", "HATi-Fenster konnte nicht wiederhergestellt werden").into());
+    }
+    error.map_or(Ok(()), Err)
+}
+
 pub fn programm() {
+    programm_mit(&Store::device(), kern::datei::starten);
+}
+
+fn programm_mit(store: &Store, start_dart: fn(&str, &str) -> i32) {
     let fonts = Fonts::load(Path::new("/daten/fonts"));
     let start = sys::zeit_ns();
     let mut taskbar = loop {
@@ -1704,9 +1990,9 @@ pub fn programm() {
             (None, true)
         }
     };
-    let folders = load_device_folders();
+    let folders = load_device_folders(store);
     let mut current_folder = 0;
-    let (mut grid, mut grid_error) = match load_device_grid(current_folder) {
+    let (mut grid, mut grid_error) = match load_device_grid(store, current_folder) {
         Ok(grid) => (grid, None),
         Err(error) => {
             sys::debug_text(&format!("HATi preview: could not load folder-0 grid: {error}"));
@@ -1719,6 +2005,8 @@ pub fn programm() {
     let mut confirm_reboot = false;
     let mut light_entity: Option<String> = None;
     let mut climate_entity: Option<String> = None;
+    let mut climate_drag: Option<ClimateDrag> = None;
+    let mut dart_error: Option<String> = None;
     let mut ha_client = None;
     if let Err(error) = configure_live(&mut ha_client, grid.as_ref(), ha_config.as_ref()) {
         sys::debug_text(&format!("HATi: {error}"));
@@ -1727,7 +2015,7 @@ pub fn programm() {
     let mut ha_view = ha_client.as_ref().map(HaClient::view);
     let mut last_settings_refresh = sys::zeit_ns();
     let mut last_config_refresh = sys::zeit_ns();
-    sys::maske(0x07);
+    sys::maske(0x27);
     draw(
         &fonts,
         autostart,
@@ -1744,11 +2032,17 @@ pub fn programm() {
         ha_view.as_ref(),
         light_entity.as_deref(),
         climate_entity.as_deref(),
+        climate_drag.as_ref(),
+        dart_error.as_deref(),
     );
     loop {
         let mut redraw = false;
+        let mut tile_redraw = None;
         match sys::warte_ereignis_max(25) {
             0 => {
+                if climate_drag.is_some() && sys::maus(2) & 1 == 0 {
+                    tile_redraw = climate_drag.take().map(|drag| drag.index);
+                }
                 if sys::zeit_ns().saturating_sub(last_config_refresh) >= 2_000_000_000 {
                     last_config_refresh = sys::zeit_ns();
                     match crate::konfig::hati_home_assistant() {
@@ -1798,6 +2092,10 @@ pub fn programm() {
                     confirm_reboot = false;
                 }
                 match button_id {
+                    DART_ERROR_CLOSE if dart_error.is_some() => {
+                        dart_error = None;
+                        redraw = true;
+                    }
                     EXIT if settings_open => return,
                     SETTINGS_OPEN if !settings_open && light_entity.is_none() && climate_entity.is_none() => {
                         settings_open = true;
@@ -1944,12 +2242,21 @@ pub fn programm() {
                         }
                     }
                     button_id
-                        if !settings_open && light_entity.is_none() && climate_entity.is_none()
+                        if dart_error.is_none() && !settings_open && light_entity.is_none() && climate_entity.is_none()
                             && button_id >= TILE_BUTTON_BASE
                             && button_id < TILE_BUTTON_BASE + MAX_TILES as u32 =>
                     {
                         if grid.as_ref().is_some_and(|grid| settings_tile_for_button(grid, button_id)) {
                             settings_open = true;
+                            redraw = true;
+                        } else if let Some(tile) = grid.as_ref().and_then(|grid| grid.tiles().get((button_id - TILE_BUTTON_BASE) as usize))
+                            && tile.get("type").and_then(Value::as_i64) == Some(TILE_DART)
+                        {
+                            climate_drag = None;
+                            if let Err(error) = run_dart(start_dart) {
+                                sys::debug_text(&format!("HATi Dart: {error}"));
+                                dart_error = Some(error);
+                            }
                             redraw = true;
                         } else if let Some(tile) = grid.as_ref().and_then(|grid| grid.tiles().get((button_id - TILE_BUTTON_BASE) as usize))
                             && tile.get("type").and_then(Value::as_i64) == Some(TILE_CLIMATE)
@@ -1996,7 +2303,7 @@ pub fn programm() {
                             && target != current_folder
                         {
                             current_folder = target;
-                            match load_device_grid(current_folder) {
+                            match load_device_grid(store, current_folder) {
                                 Ok(next_grid) => {
                                     grid = next_grid;
                                     grid_error = None;
@@ -2021,6 +2328,39 @@ pub fn programm() {
                     _ => {}
                 }
             }
+            6 => {
+                let buttons = sys::maus(3);
+                let press = sys::druck_lage_holen();
+                let mouse = sys::maus(1);
+                let point = ((mouse >> 16) as i16 as i32, mouse as i16 as i32);
+                let previous = climate_drag.as_ref().map(|drag| drag.index);
+                let (changed, result) = climate_drag_event(
+                    &mut climate_drag,
+                    grid.as_ref(),
+                    ha_view.as_ref(),
+                    !settings_open && light_entity.is_none() && climate_entity.is_none(),
+                    crate::shell::bildschirm(),
+                    buttons,
+                    press,
+                    point,
+                );
+                match climate_redraw(changed, previous, climate_drag.as_ref().map(|drag| drag.index)) {
+                    Some(ClimateRedraw::Full) => redraw = true,
+                    Some(ClimateRedraw::Tile(index)) => tile_redraw = Some(index),
+                    None => {}
+                }
+                if let Some(result) = result {
+                    match result {
+                        Ok((entity, command)) => {
+                            let result = ha_client.as_ref()
+                                .ok_or_else(|| t("Home Assistant is not connected", "Home Assistant ist nicht verbunden").to_owned())
+                                .and_then(|client| client.command(&entity, command));
+                            if let Err(error) = result { crate::shell::melden(t("Home Assistant", "Home Assistant"), &error); }
+                        }
+                        Err(error) => crate::shell::melden(t("Climate", "Klima"), error),
+                    }
+                }
+            }
             _ => {}
         }
         let next_ha_view = ha_client.as_ref().map(HaClient::view);
@@ -2040,6 +2380,11 @@ pub fn programm() {
             redraw = true;
         }
         ha_view = next_ha_view;
+        if !redraw && let Some(index) = tile_redraw {
+            redraw = !grid.as_ref().is_some_and(|grid| {
+                redraw_climate_tile(&fonts, grid, index, ha_view.as_ref(), climate_drag.as_ref())
+            });
+        }
         if redraw {
             draw(
                 &fonts,
@@ -2057,6 +2402,8 @@ pub fn programm() {
                 ha_view.as_ref(),
                 light_entity.as_deref(),
                 climate_entity.as_deref(),
+                climate_drag.as_ref(),
+                dart_error.as_deref(),
             );
         }
     }
@@ -2966,6 +3313,146 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn dart_tile_handoff_restores_folder_and_reports_failures() {
+        use std::sync::OnceLock;
+        use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+        if std::env::var_os("ESP32OS_HATI_DART_TEST_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "hati::tests::dart_tile_handoff_restores_folder_and_reports_failures", "--nocapture"])
+                .env("ESP32OS_HATI_DART_TEST_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "Dart lifecycle subprocess failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+
+        static ROOT: OnceLock<PathBuf> = OnceLock::new();
+        static MODE: AtomicI32 = AtomicI32::new(0);
+        static STARTS: AtomicUsize = AtomicUsize::new(0);
+        static KEEP_OPEN: AtomicBool = AtomicBool::new(false);
+
+        fn start(path: &str, arguments: &str) -> i32 {
+            assert_eq!(path, DART_APP);
+            assert_eq!(arguments, "");
+            STARTS.fetch_add(1, Ordering::SeqCst);
+            match MODE.load(Ordering::SeqCst) {
+                0 => -(kern::datei::NICHT_GEFUNDEN as i32),
+                1 => kern::native::UNSUPPORTED,
+                _ => kern::starte_name("test-dart").unwrap() as i32,
+            }
+        }
+        fn panel() {
+            programm_mit(&Store::new(ROOT.get().unwrap()), start);
+        }
+        fn dart() {
+            match MODE.load(Ordering::SeqCst) {
+                3 => return,
+                4 => panic!("simulated Dart startup failure"),
+                5 => sys::warten(40),
+                _ => {}
+            }
+            sys::fenster(639, 359, 0x01_101820, 0, Some("Dart"));
+            sys::fensterebene(2, u32::MAX, 1);
+            while KEEP_OPEN.load(Ordering::SeqCst) {
+                sys::warten(2);
+            }
+        }
+        static PROGRAMS: &[kern::ProgrammEintrag] = &[
+            kern::ProgrammEintrag { name: "test-panel", heap_kb: 2048, stapel_kb: 128, start: panel },
+            kern::ProgrammEintrag { name: "test-dart", heap_kb: 512, stapel_kb: 64, start: dart },
+        ];
+        fn wait_for(description: &str, condition: impl Fn() -> bool) {
+            let start = Instant::now();
+            while !condition() {
+                assert!(start.elapsed() < Duration::from_secs(10), "timed out waiting for {description}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        fn button(pid: u32, id: u32) -> Option<(i32, i32)> {
+            kern::fenster::mit_welt(|world| {
+                let info = world.fenster_liste().into_iter().find(|f| f.pid == pid)?;
+                let window = world.slots[info.slot].as_ref()?.fenster.as_ref()?;
+                let button = window.knoepfe.iter().find(|button| !button.system && button.id == id)?;
+                Some((window.x + button.x + button.w / 2, window.y + button.y + button.h / 2))
+            })
+        }
+        fn tap(x: i32, y: i32) {
+            sys::eingabe::maus(x, y, 0);
+            sys::eingabe::maus(x, y, 1);
+            std::thread::sleep(Duration::from_millis(30));
+            sys::eingabe::maus(x, y, 0);
+        }
+        fn tap_button(pid: u32, id: u32) {
+            let (x, y) = button(pid, id).expect("button");
+            tap(x, y);
+        }
+        fn layer(pid: u32) -> Option<i32> {
+            sys::fenster_liste().iter().find(|f| f.pid == pid).map(|f| f.ebene)
+        }
+
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("esp32os-hati-dart-{}-{unique}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        ROOT.set(root.clone()).unwrap();
+        let store = Store::new(&root);
+        store.write_grid(0, &Grid::from_json(br#"[{"type":4,"navigate_target":1}]"#).unwrap()).unwrap();
+        store.write_grid(1, &Grid::from_json(br#"[{"type":8},{"type":20,"col":1}]"#).unwrap()).unwrap();
+        kern::init(&kern::PC, PROGRAMS);
+        kern::datei::einhaengen("/sys", &root);
+        kern::fenster::bildschirm(640, 360);
+        let pid = kern::starte_name("test-panel").unwrap();
+        wait_for("home tile", || button(pid, TILE_BUTTON_BASE).is_some());
+        tap_button(pid, TILE_BUTTON_BASE);
+        wait_for("Dart tile in folder 1", || button(pid, TILE_BUTTON_BASE + 1).is_some());
+
+        for mode in [0, 1] {
+            MODE.store(mode, Ordering::SeqCst);
+            tap_button(pid, TILE_BUTTON_BASE + 1);
+            wait_for("launch error", || button(pid, DART_ERROR_CLOSE).is_some());
+            assert_eq!(layer(pid), Some(1));
+            tap_button(pid, DART_ERROR_CLOSE);
+            wait_for("folder restored after launch error", || button(pid, TILE_BUTTON_BASE + 1).is_some());
+        }
+
+        MODE.store(5, Ordering::SeqCst);
+        KEEP_OPEN.store(true, Ordering::SeqCst);
+        let dart_tile = button(pid, TILE_BUTTON_BASE + 1).unwrap();
+        tap(dart_tile.0, dart_tile.1);
+        wait_for("Dart starting", || STARTS.load(Ordering::SeqCst) == 3 && layer(pid) == Some(0));
+        tap(dart_tile.0, dart_tile.1);
+        wait_for("Dart window", || sys::fenster_liste().iter().any(|f| f.pid != pid && f.ebene == 1));
+        assert_eq!(layer(pid), Some(0));
+        tap(dart_tile.0, dart_tile.1);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(STARTS.load(Ordering::SeqCst), 3, "a second tap must not start another Dart process");
+        KEEP_OPEN.store(false, Ordering::SeqCst);
+        wait_for("folder restored after Dart closes", || layer(pid) == Some(1) && button(pid, TILE_BUTTON_BASE + 1).is_some());
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(STARTS.load(Ordering::SeqCst), 3);
+
+        MODE.store(3, Ordering::SeqCst);
+        tap_button(pid, TILE_BUTTON_BASE + 1);
+        wait_for("immediate exit", || STARTS.load(Ordering::SeqCst) == 4 && layer(pid) == Some(1));
+        assert!(button(pid, TILE_BUTTON_BASE + 1).is_some());
+
+        MODE.store(4, Ordering::SeqCst);
+        tap_button(pid, TILE_BUTTON_BASE + 1);
+        wait_for("startup failure", || button(pid, DART_ERROR_CLOSE).is_some());
+        assert_eq!(layer(pid), Some(1));
+        tap_button(pid, DART_ERROR_CLOSE);
+        wait_for("folder restored after crash", || button(pid, TILE_BUTTON_BASE + 1).is_some());
+        assert!(kern::beende(pid));
+        wait_for("panel exit", || !kern::liste().iter().any(|p| p.pid == pid));
+        for name in ["t_f0.json", "t_f1.json"] {
+            std::fs::remove_file(root.join(name)).unwrap();
+        }
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn large_weather_forecast_starts_below_header_not_at_bottom() {
         let rect = TileRect { x: 8, y: 160, width: 1264, height: 600 };
         let top = weather_forecast_top(rect);
@@ -3060,6 +3547,195 @@ mod tests {
     }
 
     #[test]
+    fn climate_knob_drag_previews_and_sends_one_bounded_target() {
+        let grid = Grid::from_json(
+            br#"[{"type":17,"climate_entity":"climate.room","span_w":2,"span_h":2}]"#,
+        ).unwrap();
+        let state = crate::hati_ha::parse_initial_state(
+            br#"{"entity_id":"climate.room","state":"heat","attributes":{"temperature":20,"min_temp":10,"max_temp":25}}"#,
+            "climate.room",
+        ).unwrap();
+        let mut view = crate::hati_live::test_view(state);
+        let rect = layout_tiles(&grid, 1280, 800)[0].rect;
+        let start = climate_gauge_point(rect, 20.0).unwrap();
+        let mut drag = ClimateDrag::begin(&grid, &view, 1280, 800, start).expect("knob should accept a press");
+        assert_eq!(drag.command(&grid, &view).unwrap(), None);
+        assert!(drag.update(climate_gauge_point(rect, 22.5).unwrap()));
+        assert_eq!(drag.value, 22.5);
+        assert_eq!(drag.command(&grid, &view).unwrap(), Some(Command::ClimateTemperature(22.5)));
+        assert!(drag.update(start));
+        assert_eq!(drag.command(&grid, &view).unwrap(), None);
+        assert!(drag.update(climate_gauge_point(rect, 35.0).unwrap()));
+        assert_eq!(drag.value, 25.0);
+        assert_eq!(drag.command(&grid, &view).unwrap(), Some(Command::ClimateTemperature(25.0)));
+        view.entries[0].state.as_mut().unwrap().climate.as_mut().unwrap().target_temp_step = Some(2.0);
+        assert!(drag.command(&grid, &view).is_err());
+        view.entries[0].state.as_mut().unwrap().climate.as_mut().unwrap().target_temp_step = None;
+        view.entries[0].state.as_mut().unwrap().climate.as_mut().unwrap().temperature = Some(21.0);
+        assert!(drag.command(&grid, &view).is_err());
+        view.connected = false;
+        assert!(drag.command(&grid, &view).is_err());
+        assert!(ClimateDrag::begin(&grid, &view, 1280, 800, start).is_none());
+    }
+
+    #[test]
+    fn climate_knob_drag_rejects_non_knob_and_range_targets() {
+        let grid = Grid::from_json(
+            br#"[{"type":17,"climate_entity":"climate.room","span_w":2,"span_h":2}]"#,
+        ).unwrap();
+        let state = crate::hati_ha::parse_initial_state(
+            br#"{"entity_id":"climate.room","state":"heat","attributes":{"temperature":20}}"#,
+            "climate.room",
+        ).unwrap();
+        let mut view = crate::hati_live::test_view(state);
+        let rect = layout_tiles(&grid, 1280, 800)[0].rect;
+        let (cx, cy, _, _) = climate_gauge_geometry(rect).unwrap();
+        assert!(ClimateDrag::begin(&grid, &view, 1280, 800, (cx, cy)).is_none());
+        let climate = view.entries[0].state.as_mut().unwrap().climate.as_mut().unwrap();
+        assert_eq!(climate_drag_temperature(rect, (cx, cy), climate), None);
+        assert_eq!(climate_drag_temperature(rect, (cx + 100, cy + 100), climate), Some(35.0));
+        assert_eq!(climate_drag_temperature(rect, (cx - 100, cy + 100), climate), Some(5.0));
+        climate.target_temp_step = Some(1.0);
+        assert_eq!(climate_drag_temperature(rect, climate_gauge_point(rect, 22.5).unwrap(), climate), Some(23.0));
+        climate.target_temp_step = Some(0.0);
+        assert!(climate_drag_limits(climate).is_none());
+        climate.min_temp = Some(18.3);
+        climate.max_temp = Some(24.2);
+        climate.target_temp_step = Some(0.1);
+        assert_eq!(climate_drag_temperature(rect, climate_gauge_point(rect, 35.0).unwrap(), climate), Some(24.2));
+        assert_eq!(climate_drag_temperature(rect, climate_gauge_point(rect, 5.0).unwrap(), climate), Some(18.3));
+        climate.min_temp = None;
+        climate.max_temp = None;
+        climate.target_temp_step = None;
+        climate.target_temp_low = Some(18.0);
+        climate.target_temp_high = Some(24.0);
+        let start = climate_gauge_point(rect, 20.0).unwrap();
+        assert!(ClimateDrag::begin(&grid, &view, 1280, 800, start).is_none());
+    }
+
+    #[test]
+    fn climate_pointer_events_send_only_on_release() {
+        let grid = Grid::from_json(
+            br#"[{"type":17,"climate_entity":"climate.room","span_w":2,"span_h":2}]"#,
+        ).unwrap();
+        let state = crate::hati_ha::parse_initial_state(
+            br#"{"entity_id":"climate.room","state":"heat","attributes":{"temperature":20}}"#,
+            "climate.room",
+        ).unwrap();
+        let view = crate::hati_live::test_view(state);
+        let rect = layout_tiles(&grid, 1280, 800)[0].rect;
+        let start = climate_gauge_point(rect, 20.0).unwrap();
+        let end = climate_gauge_point(rect, 23.0).unwrap();
+        let mut drag = None;
+        let event = |drag: &mut Option<ClimateDrag>, buttons, press, point| {
+            climate_drag_event(drag, Some(&grid), Some(&view), true, (1280, 800), buttons, press, point)
+        };
+        assert!(event(&mut drag, 1 | (1 << 8), Some(start), start).1.is_none());
+        assert!(event(&mut drag, 1, None, end).1.is_none());
+        assert_eq!(drag.as_ref().unwrap().value, 23.0);
+        assert_eq!(event(&mut drag, 1 << 16, None, end).1.unwrap().unwrap(), ("climate.room".into(), Command::ClimateTemperature(23.0)));
+        assert!(drag.is_none());
+        assert!(event(&mut drag, 1 << 16, None, end).1.is_none());
+
+        assert_eq!(
+            event(&mut drag, (1 << 8) | (1 << 16), Some(start), end).1.unwrap().unwrap(),
+            ("climate.room".into(), Command::ClimateTemperature(23.0)),
+        );
+        assert!(event(&mut drag, 1 | (1 << 8) | (1 << 16), Some(start), start).1.is_none());
+        assert!(drag.is_some());
+        assert!(event(&mut drag, 1 << 16, None, start).1.is_none());
+    }
+
+    #[test]
+    fn climate_drag_redraw_is_limited_to_the_tile() {
+        assert_eq!(climate_redraw(true, Some(4), Some(4)), Some(ClimateRedraw::Tile(4)));
+        assert_eq!(climate_redraw(true, Some(4), None), Some(ClimateRedraw::Tile(4)));
+        assert_eq!(climate_redraw(false, Some(4), Some(4)), None);
+        assert_eq!(climate_redraw(true, Some(4), Some(5)), Some(ClimateRedraw::Full));
+    }
+
+    #[test]
+    fn climate_preview_dirties_only_its_tile_and_keeps_buttons() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use std::time::{Duration, Instant};
+
+        static STAGE: AtomicU8 = AtomicU8::new(0);
+        fn program() {
+            let grid = Grid::from_json(
+                br#"[{"type":17,"climate_entity":"climate.room","span_w":2,"span_h":2}]"#,
+            ).unwrap();
+            let state = crate::hati_ha::parse_initial_state(
+                br#"{"entity_id":"climate.room","state":"heat","attributes":{"temperature":20}}"#,
+                "climate.room",
+            ).unwrap();
+            let view = crate::hati_live::test_view(state);
+            let fonts = Fonts::test_fonts();
+            sys::fenster(1279, 799, 0x01_101820, 0, Some("Climate test"));
+            draw_grid(&fonts, &grid, 1280, 800, None, Some(&view), None);
+            STAGE.store(1, Ordering::SeqCst);
+            while STAGE.load(Ordering::SeqCst) != 2 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let rect = layout_tiles(&grid, 1280, 800)[0].rect;
+            let mut drag = ClimateDrag::begin(&grid, &view, 1280, 800, climate_gauge_point(rect, 20.0).unwrap()).unwrap();
+            assert!(drag.update(climate_gauge_point(rect, 24.0).unwrap()));
+            assert!(redraw_climate_tile(&fonts, &grid, 0, Some(&view), Some(&drag)));
+            STAGE.store(3, Ordering::SeqCst);
+            loop { sys::warte_ereignis_max(10); }
+        }
+        static PROGRAMS: &[kern::ProgrammEintrag] = &[
+            kern::ProgrammEintrag { name: "climate-redraw-test", heap_kb: 2048, stapel_kb: 128, start: program },
+        ];
+        let wait_for = |stage| {
+            let start = Instant::now();
+            while STAGE.load(Ordering::SeqCst) != stage {
+                assert!(start.elapsed() < Duration::from_secs(10), "climate test stage {stage}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let snapshot = || {
+            let mut image = kern::grafik::Puffer::neu(1280, 800, 0);
+            assert!(sys::foto_in(&mut image));
+            image.px
+        };
+        STAGE.store(0, Ordering::SeqCst);
+        kern::init(&kern::PC, PROGRAMS);
+        kern::fenster::bildschirm(1280, 800);
+        let pid = kern::starte_name("climate-redraw-test").unwrap();
+        wait_for(1);
+        let before = snapshot();
+        let buttons = kern::kern_abschnitt(|| kern::fenster::mit_welt(|world| {
+            world.schmutz_holen();
+            world.slots.iter().flatten().find(|f| f.pid == pid).unwrap().fenster.as_ref().unwrap()
+                .knoepfe.iter().map(|button| button.id).collect::<Vec<_>>()
+        }));
+        STAGE.store(2, Ordering::SeqCst);
+        wait_for(3);
+        let after = snapshot();
+        let grid = Grid::from_json(br#"[{"type":17,"span_w":2,"span_h":2}]"#).unwrap();
+        let rect = layout_tiles(&grid, 1280, 800)[0].rect;
+        let (dirty, after_buttons) = kern::kern_abschnitt(|| kern::fenster::mit_welt(|world| {
+            let dirty = world.schmutz_holen();
+            let buttons = world.slots.iter().flatten().find(|f| f.pid == pid).unwrap().fenster.as_ref().unwrap()
+                .knoepfe.iter().map(|button| button.id).collect::<Vec<_>>();
+            (dirty, buttons)
+        }));
+        assert!(!dirty.is_empty());
+        assert!(dirty.iter().all(|clip| clip.x0 >= rect.x && clip.y0 >= rect.y
+            && clip.x1 <= rect.x + rect.width && clip.y1 <= rect.y + rect.height));
+        assert_eq!(buttons, after_buttons);
+        assert!(before.iter().zip(&after).enumerate().any(|(i, (a, b))| {
+            let (x, y) = ((i % 1280) as i32, (i / 1280) as i32);
+            x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height && a != b
+        }));
+        assert!(before.iter().zip(&after).enumerate().all(|(i, (a, b))| {
+            let (x, y) = ((i % 1280) as i32, (i / 1280) as i32);
+            x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height || a == b
+        }));
+        assert!(kern::beende(pid));
+    }
+
+    #[test]
     fn scene_tiles_collect_legacy_and_canonical_entities_once() {
         let grid = Grid::from_json(
             br#"[{"type":2,"scene_alias":"scene.evening"},{"type":2,"col":1,"entity_id":"scene.evening"},{"type":2,"col":2,"scene_entity":"script.goodnight"}]"#,
@@ -3082,6 +3758,43 @@ mod tests {
         assert_eq!(tile_icon_name(&grid.tiles()[3], None), Some("television"));
         assert_eq!(tile_icon_name(&grid.tiles()[4], None), Some("help"));
         assert_eq!(tile_icon_name(&grid.tiles()[5], None), Some("none"));
+    }
+
+    #[test]
+    fn tile_icons_fit_a_640_by_360_display() {
+        let grid = Grid::from_json(br#"[{"type":4,"title":"Home","icon_name":"mdi:home"}]"#).unwrap();
+        let tiles = layout_tiles(&grid, 640, 360);
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tile_icon_name(tiles[0].data, None), Some("mdi:home"));
+        let rect = tiles[0].rect;
+        let (x, y, small) = tile_icon_position(rect).expect("Material icon hidden on a standard tile");
+        assert!(small);
+        assert!(x >= rect.x && x + 16 <= rect.x + rect.width);
+        assert!(y >= rect.y && y + 16 <= rect.y + rect.height);
+        assert_eq!(tile_icon_content(rect, TILE_TEXT, true, small).width, rect.width);
+        let large = layout_tiles(&grid, 1280, 800)[0].rect;
+        assert!(matches!(tile_icon_position(large), Some((_, _, false))));
+        assert_eq!(tile_icon_content(large, TILE_TEXT, true, false).width, large.width - 40);
+        assert!(settings_battery_y(large, true) >= large.y + 12 + 32);
+        assert_eq!(settings_battery_y(large, false), large.y + 8);
+        assert!(tile_icon_position(TileRect { x: 0, y: 0, width: 47, height: 39 }).is_none());
+    }
+
+    #[test]
+    fn compact_icon_preserves_text_and_clock_date_space() {
+        let fonts = Fonts::test_fonts();
+        let grid = Grid::from_json(br#"[{"type":10,"title":"Home","icon_name":"home"}]"#).unwrap();
+        let rect = layout_tiles(&grid, 640, 360)[0].rect;
+        let (x, y, small) = tile_icon_position(rect).unwrap();
+        let content = tile_icon_content(rect, TILE_TEXT, true, small);
+        assert_eq!(wrap_font_text(&fonts, "WWWWWW", 20, content.width - 16, 1), ["WWWWWW"]);
+
+        let clock = tile_icon_content(rect, TILE_CLOCK, true, small);
+        let top = compact_icon_line_rect(clock, Some((x, y)), rect.y + 8, 24);
+        let date = compact_icon_line_rect(clock, Some((x, y)), rect.y + 32, 24);
+        assert!(top.x + top.width - 8 <= x);
+        assert_eq!(date.width, rect.width);
+        assert_eq!(fonts.fit("11.11.1111", 14, date.width - 16), "11.11.1111");
     }
 
     struct TestDirectory(PathBuf);
@@ -3211,29 +3924,31 @@ mod tests {
     }
 
     #[test]
-    fn text_tiles_wrap_words_newlines_and_long_unicode_words() {
-        assert_eq!(
-            wrap_text("The quick brown fox", 10, 4),
-            (vec!["The quick", "brown fox"].into_iter().map(str::to_owned).collect(), false)
-        );
-        assert_eq!(wrap_text("one\ntwo", 10, 4), (vec!["one", "two"].into_iter().map(str::to_owned).collect(), false));
-        assert_eq!(
-            wrap_text("é🙂aé🙂aé", 2, 4),
-            (vec!["é🙂", "aé", "🙂a", "é"].into_iter().map(str::to_owned).collect(), false)
-        );
+    fn text_tiles_wrap_using_proportional_widths() {
+        let fonts = Fonts::test_fonts();
+        assert_eq!(wrap_font_text(&fonts, "Wii Wii", 20, 16, 2), ["Wii", "Wii"]);
+        assert_eq!(wrap_font_text(&fonts, "Wii\nWi", 20, 16, 2), ["Wii", "Wi"]);
+        assert_eq!(wrap_font_text(&fonts, "WW", 20, 10, 2), ["W", "W"]);
     }
 
     #[test]
     fn text_tiles_bound_visible_lines_and_mark_truncation() {
-        let (lines, truncated) = wrap_text("first second", 5, 2);
-        assert_eq!(lines, ["first", "se..."]);
-        assert!(truncated);
-
-        let long = "x".repeat(9_000);
-        let (lines, truncated) = wrap_text(&long, 300, 40);
+        let fonts = Fonts::test_fonts();
+        let lines = wrap_font_text(&fonts, "Wii Wii Wii", 20, 16, 2);
+        assert_eq!(lines, ["Wii", "W..."]);
+        let long = "i".repeat(9_000);
+        let lines = wrap_font_text(&fonts, &long, 20, 30, 40);
         assert_eq!(lines.len(), 32);
-        assert!(lines.iter().all(|line| line.chars().count() <= 256));
-        assert!(truncated);
+        assert!(lines.iter().all(|line| fonts.width(line, 20) <= 30));
+    }
+
+    #[test]
+    fn clock_uses_requested_size_and_fits_available_space() {
+        let fonts = Fonts::test_fonts();
+        assert_eq!(clock_size(&fonts, 40, 40, "Wi", 50, 40), Some(40));
+        assert_eq!(clock_size(&fonts, 40, 40, "Wi", 50, 28), Some(28));
+        assert_eq!(clock_size(&fonts, 20, 40, "Wi", 50, 40), Some(20));
+        assert_eq!(clock_size(&fonts, 20, 40, "Wi", 50, 8), None);
     }
 
     #[test]

@@ -69,6 +69,7 @@ Boards with chip revision v3.x and changes to the code: build from source, see [
 | KolibriOS programs | Original C programs, unchanged: PasswordGen, TinyHashView and the clayer samples; native box_lib, libimg, proc_lib, libini, network |
 | Desktop | Icons, taskbar with Wi-Fi signal, clock and optional memory indicator, start menu, tap, long press, swipe and pinch, on-screen keyboard (Swiss German, US), English and German interface, first-run wizard |
 | Programs | File manager (microSD and internal flash), image viewer (JPEG in hardware, PNG, GIF, BMP; phone photos up to 48 megapixels), PDF viewer, settings, notes, calculator, unit converter, paint, clock with alarm, timer and stopwatch, calendar, weather (Open-Meteo, 5-day forecast, no API key), music player (MP3, WAV), task manager, screenshot tool, console with the KolibriOS shell (pipes, redirection) |
+| Storage apps | Native `.eapp` windowed programs written in Rust (`no_std`) or C, loaded from internal storage or microSD, with touch events and app-local files; [SDKs and counter examples](esp32/apps/README.md). Trusted code only; requires opt-in `-NativeApps` firmware. Rust counter verified from internal storage on LCD-X revision 3.2; microSD execution is not yet hardware-verified. |
 | Wi-Fi 6 | Via the ESP32-C6: scan and connect by touch, remembered networks, time via NTP |
 | Browser | NetSurf 3.11, HTTPS with certificate check, tabs, bookmarks, history, downloads, zoom, forms, JavaScript (QuickJS-ng: DOM, events, timers, fetch, cookies, localStorage) |
 | Games | Pudding-Panik, Würfelwelt, Doom, Quake, started from the desktop; Number Slide, Mine Field, Sudoku, Four in a Row, Snake, Pairs and Solitaire (in a window) |
@@ -162,7 +163,7 @@ Requirements (Windows, PowerShell): Git, Python 3, [rustup](https://rustup.rs), 
    provides indoor readings in Weather, including offline. Power off before
    wiring; see the firmware README for electrical precautions. Sensor support
    has not yet been verified on hardware.
-   The default profile is for chip revision v1.x. For v3.x set `esp_idf_sdkconfig_defaults` in `esp32/firmware/Cargo.toml` to `sdkconfig.defaults.rev3_x` and run `cargo clean` once. The script maps the repository to drive `O:` for short paths.
+   The default profile is for chip revision v1.x. For an LCD-X with v3.x, add `-ChipRevision rev3_x` to its build command; this uses a separate build directory. For other boards, set `esp_idf_sdkconfig_defaults` in `esp32/firmware/Cargo.toml` to `sdkconfig.defaults.rev3_x` and run `cargo clean` once. The script maps the repository to drive `O:` for short paths.
 3. Flash (use your COM port):
    ```powershell
    powershell -File esp32\firmware\bauen_flashen.ps1 -Port COM3

@@ -1,0 +1,4 @@
+# Trusted native apps execute from PSRAM heap. Keep internal RAM protection,
+# but do not preconfigure PSRAM heap as non-executable at boot.
+CONFIG_ESP_SYSTEM_PMP_IDRAM_SPLIT=y
+CONFIG_SPIRAM_PRE_CONFIGURE_MEMORY_PROTECTION=n

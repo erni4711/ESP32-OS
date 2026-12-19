@@ -1,0 +1,18 @@
+[build]
+target = "riscv32imac-unknown-none-elf"
+target-dir = "../../target/native-rust-apps"
+
+[target.riscv32imac-unknown-none-elf]
+rustflags = [
+    "-C", "relocation-model=pic",
+    "-C", "link-arg=-shared",
+    "-C", "link-arg=-Bsymbolic",
+    "-C", "link-arg=--no-relax",
+    "-C", "link-arg=--no-undefined",
+    "-C", "link-arg=-e",
+    "-C", "link-arg=esp32os_app_main",
+    "-C", "link-arg=-z",
+    "-C", "link-arg=max-page-size=16",
+    "-C", "link-arg=-z",
+    "-C", "link-arg=common-page-size=16",
+]
