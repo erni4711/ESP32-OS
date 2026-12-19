@@ -253,14 +253,16 @@ pub fn wetter_lesen(s: &str) -> Option<Wetter> {
     let j = json(s)?;
     let c = j.feld("current")?;
     let d = j.feld("daily")?;
-    let zahlen = |k: &str| -> Vec<f64> { d.feld(k).map(|v| v.liste().iter().filter_map(J::zahl).collect()).unwrap_or_default() };
+    // `null` bleibt als None an seiner Stelle (gefiltert rutschten die
+    // folgenden Tage auf die Werte des Vortags); ein Tag mit null entfällt
+    let zahlen = |k: &str| -> Vec<Option<f64>> { d.feld(k).map(|v| v.liste().iter().map(J::zahl).collect()).unwrap_or_default() };
     let (codes, max, min) = (zahlen("weather_code"), zahlen("temperature_2m_max"), zahlen("temperature_2m_min"));
     let tage = d
         .feld("time")?
         .liste()
         .iter()
         .enumerate()
-        .filter_map(|(i, t)| Some(Tag { datum: t.text()?.to_string(), code: *codes.get(i)? as u32, max: *max.get(i)?, min: *min.get(i)? }))
+        .filter_map(|(i, t)| Some(Tag { datum: t.text()?.to_string(), code: (*codes.get(i)?)? as u32, max: (*max.get(i)?)?, min: (*min.get(i)?)? }))
         .collect();
     Some(Wetter {
         temp: c.feld("temperature_2m")?.zahl()?,
@@ -630,6 +632,11 @@ mod tests {
         assert_eq!((w.temp, w.code, w.feuchte), (4.6, 61, 81.0));
         assert_eq!(w.tage.len(), 3);
         assert_eq!(w.tage[1], Tag { datum: "2026-11-26".into(), code: 3, max: 5.0, min: -0.4 });
+        // null in der Vorhersage: dieser Tag entfällt, die anderen behalten
+        // ihre Werte (vorher rutschte 7,9 auf den 26.)
+        let n = s.replace("[6.1,5.0,7.9]", "[6.1,null,7.9]");
+        let w = wetter_lesen(&n).expect("lesbar");
+        assert_eq!(w.tage.iter().map(|t| (t.datum.as_str(), t.max)).collect::<Vec<_>>(), [("2026-11-25", 6.1), ("2026-11-27", 7.9)]);
         let o = orte_lesen(r#"{"results":[{"name":"Zürich","latitude":47.36667,"longitude":8.55,"country":"Schweiz","admin1":"Zürich"},{"name":"Zurich","latitude":43.4,"longitude":-79.0,"country":"Kanada","admin1":"Ontario"}],"generationtime_ms":0.5}"#).unwrap();
         assert_eq!(o[0].name, "Zürich, Schweiz");
         assert_eq!(o[1].name, "Zurich, Ontario, Kanada");

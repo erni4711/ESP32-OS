@@ -1,0 +1,23 @@
+I (17961) pudding_p4: [debug] EXTREM: malen start
+I (17962) pudding_p4: [debug] Autopilot: Start malen : 6
+I (17964) pudding_p4: [debug] Malen: ready
+I (21206) pudding_p4: [debug] Malen: color E53935
+I (23442) pudding_p4: [debug] Malen: stroke
+I (25162) pudding_p4: [debug] Malen: color 1E88E5
+I (26444) pudding_p4: [debug] Malen: stroke
+I (28199) pudding_p4: [debug] Malen: size 10
+I (29195) pudding_p4: [debug] Malen: color FDD835
+I (30293) pudding_p4: [debug] Malen: stroke
+I (46317) pudding_p4: [debug] Malen: saved Zeichnung_2026-12-18_13-34-31.png
+I (60756) pudding_p4: [debug] LISTE /sd0/1/Zeichnungen: ["Zeichnung_2026-12-18_13-34-31.png"]
+I (63741) pudding_p4: [debug] EXTREM: zahlenschieber start
+I (63742) pudding_p4: [debug] Autopilot: Start zahlenschieber : 8
+I (66771) pudding_p4: [debug] Zahlenschieber: Links → Punkte 0, grösster 2
+I (67973) pudding_p4: [debug] Zahlenschieber: Rechts → Punkte 0, grösster 4
+I (69171) pudding_p4: [debug] Zahlenschieber: Links → Punkte 0, grösster 4
+I (70374) pudding_p4: [debug] Zahlenschieber: Rechts → Punkte 0, grösster 4
+I (71573) pudding_p4: [debug] Zahlenschieber: Hoch → Punkte 8, grösster 4
+I (72772) pudding_p4: [debug] Zahlenschieber: Runter → Punkte 16, grösster 8
+I (73974) pudding_p4: [debug] Zahlenschieber: Hoch → Punkte 16, grösster 8
+I (75170) pudding_p4: [debug] Zahlenschieber: Runter → Punkte 20, grösster 8
+I (91226) pudding_p4: [debug] EXTREM: ablauf fertig

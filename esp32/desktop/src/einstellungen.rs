@@ -79,7 +79,7 @@ pub const KACHELN: [(Seite, &str, &str, usize); 12] = [
     (Seite::Energie, "Power", "Energie", 119),
     (Seite::Wlan, "Wi-Fi", "WLAN", 33),
     (Seite::System, "System", "System", 113),
-    (Seite::Wetter, "Weather place", "Wetter-Ort", 128),
+    (Seite::Wetter, "Weather", "Wetter-Ort", 128),
 ];
 
 /// Kachelgrösse und -lage (Arbeitsbereich 630×259, 6 × 2).
@@ -122,6 +122,9 @@ struct Zustand {
 }
 
 fn text(x: i32, y: i32, s: &str, farbe: u32) {
+    // nicht über den rechten Fensterrand (lange Fehlertexte beim Update)
+    let s: String = s.chars().take(((629 - x).max(0) / 8) as usize).collect();
+    let s = s.as_str();
     sys::text((x as u32) << 16 | y as u32 & 0xFFFF, 0x3000_0000 | farbe & 0xFF_FFFF, s.as_bytes(), s.chars().count() as u32, 0);
 }
 

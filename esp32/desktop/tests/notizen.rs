@@ -191,4 +191,59 @@ fn notizen_oeffnen_bearbeiten_speichern() {
     f.wischen((liste.0, liste.1 + 60), (liste.0, liste.1 - 60));
     f.tippen(AX + LISTE_X + 40, AY + LISTE_Y + 3 * ZEILE_H + ZEILE_H / 2);
     bis(|| hat("Notes - Z3.txt"), "nach dem Wischen: Z3 in der vierten Zeile");
+
+    // Review 19.12. (Z16): Datei in Windows-1252 („Käse“, 0xE4) – nur
+    // lesen, Speichern schreibt nichts zurück
+    let latin1 = b"K\xE4se\r\n".to_vec();
+    std::fs::write(wurzel.join("sd/Notizen/Z3.txt"), &latin1).unwrap();
+    f.tippen(AX + LISTE_X + 40, AY + LISTE_Y + 2 * ZEILE_H + ZEILE_H / 2);
+    bis(|| hat("Notes - Z2.txt"), "Z2 geöffnet");
+    f.tippen(AX + LISTE_X + 40, AY + LISTE_Y + 3 * ZEILE_H + ZEILE_H / 2);
+    bis(|| hat("Notes - Z3.txt"), "Windows-Datei geöffnet");
+    f.tippen(AX + TEXT_X + 200, AY + TEXT_Y + 60);
+    bis(|| sys::tastatur_soll().0, "Tastatur bei Fokus");
+    std::thread::sleep(Duration::from_millis(300));
+    tippe_text(&mut f, "a");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(hat("Notes - Z3.txt"), "kein UTF-8: nur lesen: {:?}", titel());
+    f.tippen(AX + SPEICHERN.0 + SPEICHERN.1 / 2, AY + 20);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(std::fs::read(wurzel.join("sd/Notizen/Z3.txt")).unwrap(), latin1, "Windows-Datei unverändert");
+
+    // CRLF-Datei: bearbeiten und speichern behält die Zeilenenden
+    std::fs::write(wurzel.join("sd/Notizen/Z2.txt"), "eins\r\nzwei").unwrap();
+    f.tippen(AX + LISTE_X + 40, AY + LISTE_Y + 2 * ZEILE_H + ZEILE_H / 2);
+    bis(|| hat("Notes - Z2.txt"), "CRLF-Datei geöffnet");
+    f.tippen(AX + TEXT_X + 200, AY + TEXT_Y + 60);
+    bis(|| sys::tastatur_soll().0, "Tastatur bei Fokus");
+    std::thread::sleep(Duration::from_millis(300));
+    tippe_text(&mut f, "\ndrei");
+    bis(|| hat("Notes - Z2.txt *"), "CRLF-Datei geändert");
+    f.tippen(AX + SPEICHERN.0 + SPEICHERN.1 / 2, AY + 20);
+    bis(|| hat("Notes - Z2.txt"), "CRLF-Datei gespeichert");
+    assert_eq!(std::fs::read_to_string(wurzel.join("sd/Notizen/Z2.txt")).unwrap(), "eins\r\nzwei\r\ndrei");
+
+    // Kreuz mit Ungespeichertem: erst warnen, beim zweiten Mal schliessen
+    f.tippen(AX + TEXT_X + 200, AY + TEXT_Y + 60);
+    bis(|| sys::tastatur_soll().0, "Tastatur bei Fokus");
+    std::thread::sleep(Duration::from_millis(300));
+    tippe_text(&mut f, "!");
+    bis(|| hat("Notes - Z2.txt *"), "geändert");
+    let kreuz = kern::fenster::mit_welt(|w| {
+        w.stapel.iter().rev().find_map(|&s| {
+            let fe = w.slots[s].as_ref()?.fenster.as_ref()?;
+            let k = fe.knoepfe.iter().find(|k| k.system && k.id == 1)?;
+            fe.titel.starts_with("Notes").then(|| (fe.x + k.x + k.w / 2, fe.y + k.y + k.h / 2))
+        })
+    })
+    .expect("Kreuz der Notizen");
+    f.tippen(kreuz.0, kreuz.1);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(hat("Notes - Z2.txt *"), "erstes Kreuz schliesst nicht: {:?}", titel());
+    bis(|| !sys::tastatur_soll().0, "Tastatur zu, Warnung sichtbar");
+    std::thread::sleep(Duration::from_millis(300));
+    foto("z16_notizen_kreuz");
+    f.tippen(kreuz.0, kreuz.1);
+    bis(|| !titel().iter().any(|t| t.starts_with("Notes")), "zweites Kreuz schliesst");
+    assert_eq!(std::fs::read_to_string(wurzel.join("sd/Notizen/Z2.txt")).unwrap(), "eins\r\nzwei\r\ndrei", "verworfen, Datei wie gespeichert");
 }

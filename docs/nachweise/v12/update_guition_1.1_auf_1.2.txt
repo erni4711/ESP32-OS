@@ -1,0 +1,27 @@
+Update über WLAN am Guition: 1.1 → 1.2 aus dem veröffentlichten GitHub-Release (18.12.2026)
+
+Ausgangslage: Testabbild mit VERSION "1.1" (sonst Code von 1.2, nur die Versionsnummer geändert, nicht committet), Platz esp32os_a.
+Ablauf per Touch (Autopilot): Einstellungen → System → „Check for updates“ (175,188) → „Install v1.2“ (480,188).
+
+Log (Auszug):
+  rst:0x17 (CHIP_USB_UART_RESET),boot:0xc (SPI_FAST_FLASH_BOOT)
+  I (1788) pudding_p4: Programm „esp32os_a“, Startziel Konsole
+  I (2223) pudding_fw::slots: Programm „esp32os_a“ als gültig markiert (schon gültig, Code 0)
+  I (8033) pudding_fw::wlan: WLAN: verbunden, IP (lokal), Signal -68 dBm, Kanal 6, PHY 802.11ax (HE) (ausgehandelt)
+  I (23795) pudding_fw::update: UPDATE: Abfrage https://api.github.com/repos/TheUnkn0wnC0DE/ESP32-OS/releases/latest: HTTP 200, 34262 Byte
+  I (23796) pudding_p4: [debug] Update: New version available: v1.2
+  I (45660) pudding_fw::update: UPDATE: v1.2 → esp32os_b (laufend esp32os_a)
+  I (102251) update: Abbild 5844816 Byte in esp32os_b geschrieben, geprüft, Startplatz gesetzt
+  I (102251) pudding_fw::update: UPDATE: v1.2 geschrieben und geprüft, Neustart in den neuen Platz
+  I (102252) pudding_p4: [debug] Update: Installed - restarting...
+  rst:0x3 (SW_SYS_RESET),boot:0xc (SPI_FAST_FLASH_BOOT)
+  I (1801) pudding_p4: Programm „esp32os_b“, Startziel Konsole
+  I (2263) pudding_fw::slots: Programm „esp32os_b“ als gültig markiert (war in Prüfung, Code 0)
+  I (8046) pudding_fw::wlan: WLAN: verbunden, IP (lokal), Signal -66 dBm, Kanal 6, PHY 802.11ax (HE) (ausgehandelt)
+
+Download, Schreiben und Prüfen 5 844 816 Byte: 56,6 s (45,7 s bis 102,3 s).
+
+Inhalt von esp32os_b danach (espflash read-flash 0x5F0000, 5 844 816 Byte):
+  SHA-256 0db399e3d5bc1ad5b3d4b6da8874aedc217aebe612226acfe74e9ed5132e9299
+  = guition-esp32os.bin des Releases v1.2 (guition-SHA256SUMS), bitgleich.
+Fotos: update_guition_1.1_auf_1.2.png (links: v1.2 gefunden, rechts: kurz nach dem Tipp auf „Install v1.2“, Download läuft).

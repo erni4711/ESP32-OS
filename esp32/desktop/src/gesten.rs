@@ -9,6 +9,8 @@
 //! * Titelleiste ziehen = Fenster verschieben; Doppeltipp auf die
 //!   Titelleiste = maximieren/wiederherstellen.
 //! * Zwei Finger auseinander/zusammen = Zoom (an das aktive Fenster).
+//! * In einer Zeichenfläche (`sys::zeichenflaeche_setzen`, Malen) zieht
+//!   der Finger sofort mit gedrückter linker Taste.
 //!
 //! Touchpad-Modus (zuschaltbar, für winzige Ziele in alten Programmen):
 //! Finger bewegt den Zeiger relativ (×1,5), Tippen klickt am Zeiger, Halten
@@ -133,6 +135,11 @@ impl Gesten {
                     // Titelleiste berühren aktiviert das Fenster (wie ein Klick darauf)
                     eingabe::aktivieren(slot);
                     Kopf { slot, start: q, letzt: q, bewegt: false }
+                }
+                // Zeichenfläche (Malprogramm): sofort mit gedrückter Taste ziehen
+                None if eingabe::zeichenflaeche_bei(q.0, q.1) => {
+                    eingabe::maus(q.0, q.1, 1);
+                    Ziehen { letzt: q }
                 }
                 None => {
                     eingabe::maus(q.0, q.1, 0);

@@ -228,6 +228,7 @@ fn streifen_mit_ueberlappenden_fenstern_und_zeiger() {
             unbeweglich: false,
             ebene: 0,
             zeiger: 0,
+            zeichenflaeche: None,
             versatz: 0,
         });
         welt.stapel.push(slot);

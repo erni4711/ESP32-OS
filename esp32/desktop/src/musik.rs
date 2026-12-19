@@ -298,7 +298,7 @@ impl Wiedergabe {
     /// Stapel verschoben sprengte das den Stapel am Board.
     #[inline(never)]
     fn oeffnen(pfad: &str) -> Result<Box<Wiedergabe>, String> {
-        let mut d = KDatei::oeffnen(pfad).ok_or_else(|| "nicht gefunden".to_string())?;
+        let mut d = KDatei::oeffnen(pfad).ok_or_else(|| t("not found", "nicht gefunden").to_string())?;
         let klein = pfad.to_lowercase();
         if klein.ends_with(".mid") || klein.ends_with(".midi") {
             // ganze Datei (MIDI ist klein), höchstens 512 KB: mit den

@@ -1,0 +1,69 @@
+I (17202) pudding_p4: [debug] EXTREM: startmenue
+I (29381) pudding_p4: [debug] EXTREM: sudoku start
+I (29382) pudding_p4: [debug] Autopilot: Start sudoku : 7
+I (29487) pudding_p4: [debug] Startmenü: Sudoku wurde ohne Tipp aktiv – Menü bleibt vorn
+I (43060) pudding_p4: [debug] EXTREM: sudoku stufe
+I (48081) pudding_p4: [debug] EXTREM: vier start
+I (48082) pudding_p4: [debug] Autopilot: Start vier : 9
+I (51480) pudding_p4: [debug] Vier: Zug → Zuege 1, du 0, Computer 0, Medium, ComputerDran
+I (51906) pudding_p4: [debug] Vier: Zug → Zuege 2, du 0, Computer 0, Medium, DuDran
+I (54016) pudding_p4: [debug] Vier: Zug → Zuege 3, du 0, Computer 0, Medium, ComputerDran
+I (54391) pudding_p4: [debug] Vier: Zug → Zuege 4, du 0, Computer 0, Medium, DuDran
+I (56540) pudding_p4: [debug] Vier: Zug → Zuege 5, du 0, Computer 0, Medium, ComputerDran
+I (56938) pudding_p4: [debug] Vier: Zug → Zuege 6, du 0, Computer 0, Medium, DuDran
+I (59072) pudding_p4: [debug] Vier: Zug → Zuege 7, du 0, Computer 0, Medium, ComputerDran
+I (59491) pudding_p4: [debug] Vier: Zug → Zuege 8, du 0, Computer 0, Medium, DuDran
+I (68796) pudding_p4: [debug] EXTREM: vier stufe
+I (69057) pudding_p4: [debug] Vier: neu → Zuege 0, du 0, Computer 0, Hard, ComputerDran
+I (69500) pudding_p4: [debug] Vier: Zug → Zuege 1, du 0, Computer 0, Hard, DuDran
+I (74813) pudding_p4: [debug] EXTREM: schlange start
+I (74814) pudding_p4: [debug] Autopilot: Start schlange : 10
+I (78008) pudding_p4: [debug] Schlange: Laenge 3, Punkte 0, Rekord 0, Kopf 8/6, Laeuft
+I (82816) pudding_p4: [debug] Schlange: vorbei → Laenge 3, Punkte 0, Rekord 0, Kopf 0/3, Vorbei
+I (94405) pudding_p4: [debug] EXTREM: paare start
+I (94406) pudding_p4: [debug] Autopilot: Start paare : 11
+I (98120) pudding_p4: [debug] Paare: Zuege 0, Paare 0, offen 1, Zeit 0, Laeuft
+I (99098) pudding_p4: [debug] Paare: Zuege 1, Paare 0, offen 2, Zeit 1, Laeuft
+I (99999) pudding_p4: [debug] Paare: Zuege 1, Paare 0, offen 0, Zeit 1, Laeuft
+I (100759) pudding_p4: [debug] Paare: Zuege 1, Paare 0, offen 1, Zeit 2, Laeuft
+I (101777) pudding_p4: [debug] Paare: Zuege 2, Paare 0, offen 2, Zeit 3, Laeuft
+I (102623) pudding_p4: [debug] Paare: Zuege 2, Paare 0, offen 0, Zeit 4, Laeuft
+I (103401) pudding_p4: [debug] Paare: Zuege 2, Paare 0, offen 1, Zeit 5, Laeuft
+I (104378) pudding_p4: [debug] Paare: Zuege 3, Paare 0, offen 2, Zeit 6, Laeuft
+I (105239) pudding_p4: [debug] Paare: Zuege 3, Paare 0, offen 0, Zeit 7, Laeuft
+I (106021) pudding_p4: [debug] Paare: Zuege 3, Paare 0, offen 1, Zeit 7, Laeuft
+I (107055) pudding_p4: [debug] Paare: Zuege 4, Paare 0, offen 2, Zeit 8, Laeuft
+I (107935) pudding_p4: [debug] Paare: Zuege 4, Paare 0, offen 0, Zeit 9, Laeuft
+I (118086) pudding_p4: [debug] EXTREM: minenfeld start
+I (118087) pudding_p4: [debug] Autopilot: Start minenfeld : 12
+I (121411) pudding_p4: [debug] Minenfeld: (7, 4) auf → offen 36, Fahnen 0, Zeit 0, Laeuft
+I (122760) pudding_p4: [debug] Minenfeld: (0, 0) Fahne → offen 36, Fahnen 1, Zeit 1, Laeuft
+I (124557) pudding_p4: [debug] Minenfeld: (13, 7) Fahne → offen 36, Fahnen 2, Zeit 3, Laeuft
+I (135333) pudding_p4: [debug] EXTREM: malen start
+I (135334) pudding_p4: [debug] Autopilot: Start malen : 13
+I (135336) pudding_p4: [debug] Malen: ready
+I (139054) pudding_p4: [debug] Malen: color 1E88E5
+I (140075) pudding_p4: [debug] Malen: fill on
+I (141031) pudding_p4: [debug] Malen: filled 129930
+I (152517) pudding_p4: [debug] EXTREM: uhr start
+I (152517) pudding_p4: [debug] Autopilot: Start uhr : 14
+I (156757) pudding_p4: [debug] Uhr: Stoppuhr 00:00.0 (0 Runden)
+I (159266) pudding_p4: [debug] Uhr: Stoppuhr 00:02.5 (1 Runden)
+I (161311) pudding_p4: [debug] Uhr: Stoppuhr 00:04.5 (1 Runden)
+I (171718) pudding_p4: [debug] EXTREM: absturz start
+I (171719) pudding_p4: [debug] Autopilot: Start absturz_test : 15
+I (171969) pudding_p4: [debug] ABSTURZ: Programm absturz_test: Store access fault bei 0x481e329a (Adresse 0x00000000, Rücksprung 0x481e3294)
+I (176721) pudding_p4: [debug] Autopilot: Start rechner : 17
+I (187360) pudding_p4: [debug] EXTREM: ablauf fertig
+I (17199) pudding_p4: [debug] EXTREM: sudoku start
+I (17200) pudding_p4: [debug] Autopilot: Start sudoku : 6
+I (20420) pudding_p4: [debug] Sudoku: Auswahl Some(40) → frei 43, Konflikte 0, Zeit 3, Easy, Laeuft
+I (21475) pudding_p4: [debug] Sudoku: Auswahl Some(40) → frei 42, Konflikte 2, Zeit 4, Easy, Laeuft
+I (22526) pudding_p4: [debug] Sudoku: Auswahl Some(40) → frei 42, Konflikte 0, Zeit 5, Easy, Laeuft
+I (30922) pudding_p4: [debug] EXTREM: sudoku stufe
+I (31189) pudding_p4: [debug] Sudoku: neu → frei 50, Konflikte 0, Zeit 0, Medium, Laeuft
+I (43607) pudding_p4: [debug] EXTREM: absturz start
+I (43608) pudding_p4: [debug] Autopilot: Start absturz_test : 7
+I (43962) pudding_p4: [debug] ABSTURZ: Programm absturz_test: Store access fault bei 0x481e329a (Adresse 0x00000000, Rücksprung 0x481e3294)
+I (49605) pudding_p4: [debug] Autopilot: Start rechner : 9
+I (60247) pudding_p4: [debug] EXTREM: ablauf fertig

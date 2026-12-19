@@ -155,6 +155,20 @@ fn app_store_entfernen_und_installieren() {
     f.tippen(knopf(4));
     bis(|| desktop::appstore::sichtbar("passwordgen"), "PasswordGen wieder installiert");
     assert_eq!(vorgaenge().len(), 2, "einkompilierte Programme laden nichts");
+
+    // Z17: Einstellungen nicht schreibbar (statt des Ordners „settings“
+    // liegt dort eine Datei) → der Store meldet es, statt „entfernt“ zu
+    // zeigen (nach dem Neustart wäre es wieder da)
+    let (ordner, beiseite) = (wurzel.join("settings"), wurzel.join("settings_beiseite"));
+    std::fs::rename(&ordner, &beiseite).unwrap();
+    std::fs::write(&ordner, "keine Einstellungen").unwrap();
+    f.tippen(knopf(4));
+    bis(|| desktop::appstore::status_zuletzt().contains("not saved"), "Meldung: nicht gespeichert");
+    std::fs::remove_file(&ordner).unwrap();
+    std::fs::rename(&beiseite, &ordner).unwrap();
+    f.tippen(knopf(4));
+    bis(|| desktop::appstore::status_zuletzt().ends_with("installed"), "wieder gespeichert");
+    assert!(desktop::appstore::sichtbar("passwordgen"));
     kern::zwangsbeenden(pid, 2000);
     let _ = std::fs::remove_dir_all(&wurzel);
 }

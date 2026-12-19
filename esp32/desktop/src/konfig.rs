@@ -368,6 +368,52 @@ pub fn lautstaerke_setzen(v: u8) -> bool {
     speichern("volume", &v.to_string())
 }
 
+/// Rekord im Zahlenschieber (0 ohne Eintrag).
+pub fn rekord_zahlenschieber() -> u32 {
+    zahl("best_number_slide").map_or(0, |v| v.clamp(0, u32::MAX as i64) as u32)
+}
+
+pub fn rekord_zahlenschieber_setzen(punkte: u32) -> bool {
+    speichern("best_number_slide", &punkte.to_string())
+}
+
+/// Z7: Rekord der Schlange (Äpfel).
+pub fn rekord_schlange() -> u32 {
+    zahl("best_snake").map_or(0, |v| v.clamp(0, u32::MAX as i64) as u32)
+}
+
+pub fn rekord_schlange_setzen(punkte: u32) -> bool {
+    speichern("best_snake", &punkte.to_string())
+}
+
+/// Z8: wenigste Züge bei „Paare“ (0 = noch keiner).
+pub fn bestwert_paare() -> u32 {
+    zahl("best_pairs").map_or(0, |v| v.clamp(0, u32::MAX as i64) as u32)
+}
+
+pub fn bestwert_paare_setzen(zuege: u32) -> bool {
+    speichern("best_pairs", &zuege.to_string())
+}
+
+/// Z11: kürzeste Zeit (Sekunden) bei „Solitär“ (0 = noch keine).
+pub fn bestzeit_solitaer() -> u32 {
+    zahl("best_solitaire").map_or(0, |v| v.clamp(0, u32::MAX as i64) as u32)
+}
+
+pub fn bestzeit_solitaer_setzen(sekunden: u32) -> bool {
+    speichern("best_solitaire", &sekunden.to_string())
+}
+
+/// Z14: Umrechner – zuletzt gewählter Bereich und Einheiten
+/// (`Umrechner::als_text`), `None` vor dem ersten Schliessen.
+pub fn umrechner() -> Option<String> {
+    lesen("converter")
+}
+
+pub fn umrechner_setzen(wert: &str) -> bool {
+    speichern("converter", wert)
+}
+
 /// Wecker stellen (Minute des Tages) und speichern.
 pub fn wecker_setzen(minute: u32, an: bool) -> bool {
     let minute = minute % (24 * 60);

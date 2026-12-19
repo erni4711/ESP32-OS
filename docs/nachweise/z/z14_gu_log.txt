@@ -1,0 +1,9 @@
+[debug] EXTREM: umrechner start
+[debug] Autopilot: Start umrechner : 6
+[debug] Umrechner: 2 1 °C = 33,8 °F
+[debug] Umrechner: 2 1 °F = -17,2222222222 °C
+[debug] EXTREM: kreuz
+[debug] EXTREM: neu gestartet
+[debug] Autopilot: Start umrechner : 7
+[debug] Umrechner: 2 15 °F = -9,4444444444 °C
+[debug] EXTREM: ablauf fertig

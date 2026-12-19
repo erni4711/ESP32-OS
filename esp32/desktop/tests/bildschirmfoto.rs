@@ -54,10 +54,20 @@ fn pruefen(datei: &Path) {
     let d = std::fs::read(datei).unwrap();
     let (_, v) = kolibri::dekoder::dekodieren(&d).expect("PNG lesbar");
     assert_eq!((v[0].w, v[0].h), (640, 360));
-    // Desktop oben rechts und die Taskleiste links sind im Bild wie am Schirm
-    let (w, _, px) = sys::foto();
-    for (x, y) in [(600usize, 40usize), (20, 340)] {
-        assert_eq!(v[0].px[y * w + x] & 0xFF_FFFF, px[y * w + x] & 0xFF_FFFF, "Pixel ({x}, {y})");
+    // Desktop oben rechts und die Taskleiste links sind im Bild wie am Schirm.
+    // Bis zu 2 s lang vergleichen: läuft gerade ein Neuzeichnen (z. B. die
+    // Meldung erscheint, Startknopf hell), stimmt ein einzelnes Foto nicht
+    // (einmal rot im Gesamtlauf 14.12.)
+    let punkte = [(600usize, 40usize), (20, 340)];
+    let t = Instant::now();
+    loop {
+        let (w, _, px) = sys::foto();
+        let abweichend: Vec<_> = punkte.iter().filter(|&&(x, y)| v[0].px[y * w + x] & 0xFF_FFFF != px[y * w + x] & 0xFF_FFFF).collect();
+        if abweichend.is_empty() {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(2), "Pixel {abweichend:?} weichen ab");
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 

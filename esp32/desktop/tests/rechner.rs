@@ -70,4 +70,14 @@ fn rechner_12_mal_3_5() {
     let (w, h, px) = sys::foto();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
     desktop::bild_schreiben(&dir.join("a2_rechner.png"), &spatz::image::encode_png(w, h, &px));
+
+    // Randfälle aus dem Review (19.12.): Rundungsrest, ± nach einer
+    // Rechenart, führende Null nach ±, Ziffer nach %
+    for (tasten, soll) in [("C0,3-0,1-0,2=", "0"), ("C5+n3=", "2"), ("C0n5", "-5"), ("C200+10%5=", "205")] {
+        for c in tasten.chars() {
+            let (x, y) = tastenmitte(c).unwrap();
+            f.tippen(AX + x, AY + y);
+        }
+        bis(|| anzeige_zuletzt() == soll, tasten);
+    }
 }

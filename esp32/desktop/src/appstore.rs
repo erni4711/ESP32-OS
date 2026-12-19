@@ -162,7 +162,15 @@ fn zeichnen(l: &Lage) {
     sys::neuzeichnen(2);
 }
 
+/// Zuletzt gezeigte Statuszeile (Tests, Board-Log).
+static STATUS: crate::Textmerker = crate::Textmerker::neu();
+
+pub fn status_zuletzt() -> String {
+    STATUS.holen()
+}
+
 fn status_zeichnen(l: &Lage) {
+    STATUS.setzen(l.status.as_ref().map_or("", |(s, _)| s.as_str()));
     let y = LISTE_Y + ZEILEN as i32 * ZEILE_H + 6;
     sys::rechteck(4 << 16 | (FW - 20) as u32, (y as u32) << 16 | 20, 0xF4F4F4);
     match &l.status {
@@ -171,8 +179,20 @@ fn status_zeichnen(l: &Lage) {
     }
 }
 
-fn speichern() {
-    let _ = crate::konfig::ausgeblendet_speichern(&text());
+/// Auswahl in die Einstellungen; false = nicht gespeichert (dann meldet
+/// der Store das, statt „installiert“/„entfernt“ zu zeigen, die nach dem
+/// Neustart nicht mehr stimmen).
+fn speichern() -> bool {
+    crate::konfig::ausgeblendet_speichern(&text())
+}
+
+fn ergebnis(name: &str, ok_en: &'static str, ok_de: &'static str) -> (String, u32) {
+    use kern::sprache::t;
+    if speichern() {
+        (format!("{name}: {}", t(ok_en, ok_de)), 0x207020)
+    } else {
+        (format!("{name}: {}", t("setting not saved (SD card?)", "Einstellung nicht gespeichert (SD-Karte?)")), 0xB03020)
+    }
 }
 
 /// Installieren bzw. Entfernen von KATALOG[i].
@@ -191,8 +211,7 @@ fn umschalten(l: &mut Lage, i: usize) {
             Ok(()) => {
                 l.abbilder[i] = Some(false);
                 setzen(e.programm, false);
-                speichern();
-                l.status = Some((format!("{name}: {}", t("removed", "entfernt")), 0x207020));
+                l.status = Some(ergebnis(name, "removed", "entfernt"));
             }
             Err(f) => l.status = Some((format!("{name}: {f}"), 0xB03020)),
         },
@@ -208,21 +227,18 @@ fn umschalten(l: &mut Lage, i: usize) {
                 Ok(()) => {
                     l.abbilder[i] = Some(true);
                     setzen(e.programm, true);
-                    speichern();
-                    l.status = Some((format!("{name}: {}", t("installed", "installiert")), 0x207020));
+                    l.status = Some(ergebnis(name, "installed", "installiert"));
                 }
                 Err(f) => l.status = Some((format!("{name}: {f}"), 0xB03020)),
             }
         }
         (None, true) => {
             setzen(e.programm, false);
-            speichern();
-            l.status = Some((format!("{name}: {}", t("removed", "entfernt")), 0x207020));
+            l.status = Some(ergebnis(name, "removed", "entfernt"));
         }
         (None, false) => {
             setzen(e.programm, true);
-            speichern();
-            l.status = Some((format!("{name}: {}", t("installed", "installiert")), 0x207020));
+            l.status = Some(ergebnis(name, "installed", "installiert"));
         }
     }
     // Startmenü und Desktop neu aufbauen

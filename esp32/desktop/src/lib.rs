@@ -27,18 +27,27 @@ pub mod hati_ha;
 #[cfg(feature = "hati")]
 pub mod hati_live;
 pub mod kalender;
+pub mod malen;
 pub mod konfig;
 pub mod midi;
+pub mod minenfeld;
 pub mod ogg;
 pub mod appstore;
 pub mod musik;
 pub mod notizen;
+pub mod paare;
 pub mod rechner;
+pub mod schlange;
+pub mod solitaer;
+pub mod umrechner;
 pub mod shell;
 pub mod taskmanager;
+pub mod sudoku;
 pub mod tastatur;
 pub mod uhr;
+pub mod vier;
 pub mod wetter;
+pub mod zahlenschieber;
 
 /// Test- und Erwartungsbild schreiben (Tests): unter Windows hält zuweilen
 /// ein anderer Prozess (Dateibeobachter) die eben geschriebene Datei kurz
@@ -719,7 +728,7 @@ macro_rules! eintrag {
 }
 
 /// Shell-Programme (ohne C-Programme).
-const SHELL: [kern::ProgrammEintrag; 24 + cfg!(feature = "hati") as usize] = [
+const SHELL: [kern::ProgrammEintrag; 33 + cfg!(feature = "hati") as usize] = [
     eintrag!("@meldung", shell::meldung, 256),
     // Dienste: Spitze am Board (M4, 24.11.) @tastatur 56 KB, @taskbar
     // 54 KB, @menu 56 KB – vorher 512/512/1024 KB; der Browser (10,6 MB am
@@ -764,6 +773,21 @@ const SHELL: [kern::ProgrammEintrag; 24 + cfg!(feature = "hati") as usize] = [
     eintrag!("@notify", notify::programm, 64),
     // D3: App-Store (Liste; Download der Spiele-Abbilder läuft in der Firmware)
     eintrag!("appstore", appstore::programm, 256),
+    // Malen: Leinwand 610 × 213 (390 KB), bis zu vier Stände zum Zurücknehmen
+    // (1,6 MB) und beim Speichern das PNG (Pixel 520 KB, Rohdaten 390 KB,
+    // zlib und Datei) – Spitze ~3,3 MB (Review 18.12.)
+    eintrag!("malen", malen::programm, 4096),
+    eintrag!("zahlenschieber", zahlenschieber::programm, 128),
+    eintrag!("minenfeld", minenfeld::programm, 128),
+    // Sudoku: Erzeugen und Prüfen rekursiv (Tiefe höchstens 81, kleine Rahmen)
+    eintrag!("sudoku", sudoku::programm, 128),
+    // Vier in einer Reihe: Suche rekursiv (Tiefe höchstens 6)
+    eintrag!("vier", vier::programm, 128),
+    eintrag!("schlange", schlange::programm, 128),
+    // Paare: zwölf Symbole 48 × 48 (je 9 KB) und die Kopie beim Zeichnen
+    eintrag!("paare", paare::programm, 512),
+    eintrag!("solitaer", solitaer::programm, 128),
+    eintrag!("umrechner", umrechner::programm, 128),
     #[cfg(feature = "hati")]
     eintrag!("hati", hati::programm, 2048),
 ];
@@ -771,9 +795,9 @@ const SHELL: [kern::ProgrammEintrag; 24 + cfg!(feature = "hati") as usize] = [
 /// Programme des Desktops (statisch eingelinkt): Shell + KolibriOS-C-Programme.
 #[cfg(target_pointer_width = "32")]
 pub static PROGRAMME: &[kern::ProgrammEintrag] = &[
-    SHELL[0], SHELL[1], SHELL[2], SHELL[3], SHELL[4], SHELL[5], SHELL[6], SHELL[7], SHELL[8], SHELL[9], SHELL[10], SHELL[11], SHELL[12], SHELL[13], SHELL[14], SHELL[15], SHELL[16], SHELL[17], SHELL[18], SHELL[19], SHELL[20], SHELL[21], SHELL[22], SHELL[23],
+    SHELL[0], SHELL[1], SHELL[2], SHELL[3], SHELL[4], SHELL[5], SHELL[6], SHELL[7], SHELL[8], SHELL[9], SHELL[10], SHELL[11], SHELL[12], SHELL[13], SHELL[14], SHELL[15], SHELL[16], SHELL[17], SHELL[18], SHELL[19], SHELL[20], SHELL[21], SHELL[22], SHELL[23], SHELL[24], SHELL[25], SHELL[26], SHELL[27], SHELL[28], SHELL[29], SHELL[30], SHELL[31], SHELL[32],
     #[cfg(feature = "hati")]
-    SHELL[24],
+    SHELL[33],
     eintrag!("absturz_test", kolibri::absturz_test, 128),
     eintrag!("basic_gui", kolibri::basic_gui, 512),
     eintrag!("boxlib_demo", kolibri::boxlib_demo, 512),
@@ -819,6 +843,10 @@ pub fn anwendungen() -> Vec<shell::Anwendung> {
             a("matrix", "Matrix", "Matrix", 70, false),
         ]);
     }
+    // Z1/Z2 (18.12.): Malen mit Desktop-Symbol (im Startmenü hinten, bei
+    // vollem Hauptmenü unter „Mehr Programme“), Zahlenschieber und Minenfeld
+    // (Z3) bei den Spielen
+    v.extend([a("umrechner", "Unit converter", "Umrechner", 121, false), a("malen", "Paint", "Malen", 59, true), a("zahlenschieber", "Number Slide", "Zahlenschieber", 53, false), a("minenfeld", "Mine Field", "Minenfeld", 14, false), a("sudoku", "Sudoku", "Sudoku", 25, false), a("vier", "Four in a Row", "Vier in einer Reihe", 13, false), a("schlange", "Snake", "Schlange", 32, false), a("paare", "Pairs", "Paare", 116, false), a("solitaer", "Solitaire", "Solitär", 68, false)]);
     // Spiele (S0, Auftrag 13.8): je ein Desktop-Symbol, im Startmenü im
     // Ordner „Spiele...“; Start per Neustart ins Spiel (alter Launcher weg)
     v.extend([

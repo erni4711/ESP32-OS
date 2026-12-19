@@ -1,0 +1,27 @@
+ESP32-OS startet …
+Start: intern frei 332 KB (größter Block 184 KB), DMA-fähig 293 KB
+Programm „esp32os_a“, Startziel Konsole
+Startziel Konsole, Spielstand geladen
+ESP32-OS-Desktop startet (@start)
+[debug] Startbild: Desktop bereit nach 510 ms
+[debug] System-Heap: @start endete, seit seinem Start +2542 KB
+PPA-Aufrufe je Bild: Kern 0 0.00 ms, Kern 1 0.00 ms; angeschubst seit Start: 0
+PPA-Aufrufe je Bild: Kern 0 0.00 ms, Kern 1 0.00 ms; angeschubst seit Start: 0
+[debug] Autopilot: Start umrechner : 6
+PPA-Aufrufe je Bild: Kern 0 0.00 ms, Kern 1 0.00 ms; angeschubst seit Start: 0
+PPA-Aufrufe je Bild: Kern 0 0.00 ms, Kern 1 0.00 ms; angeschubst seit Start: 0
+[debug] Umrechner: 0 0 m = 0 ft
+[debug] Umrechner: 0 1 m = 3,280839895 ft
+PPA-Aufrufe je Bild: Kern 0 0.00 ms, Kern 1 0.00 ms; angeschubst seit Start: 0
+[debug] Umrechner: 0 10 m = 32,8083989501 ft
+[debug] Umrechner: 0 100 m = 328,083989501 ft
+PPA-Aufrufe je Bild: Kern 0 0.00 ms, Kern 1 0.00 ms; angeschubst seit Start: 0
+[debug] Umrechner: 2 100 °C = 212 °F
+[debug] Umrechner: 2 100 °F = 37,7777777778 °C
+PPA-Aufrufe je Bild: Kern 0 0.00 ms, Kern 1 0.00 ms; angeschubst seit Start: 0
+[debug] Umrechner: 6 100 MB = 95,3674316406 MiB
+[debug] Umrechner: 6 100 MB = 0,0931322575 GiB
+PPA-Aufrufe je Bild: Kern 0 0.00 ms, Kern 1 0.00 ms; angeschubst seit Start: 0
+[debug] Umrechner: 6 100 MB = 100000000 B
+[debug] EXTREM: ablauf fertig
+PPA-Aufrufe je Bild: Kern 0 0.00 ms, Kern 1 0.00 ms; angeschubst seit Start: 0

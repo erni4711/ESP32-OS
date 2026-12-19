@@ -1,0 +1,1 @@
+15000:!log sudoku start,15000:!start sudoku,18000:140:177:1,18120:140:177:0,19020:375:138:1,19140:375:138:0,20040:554:118:1,20160:554:118:0,21060:!foto 1,27060:!log sudoku stufe,27060:554:158:1,27180:554:158:0,30080:!foto 2,36080:0:0:9,38080:!log absturz start,38080:!start absturz_test,44080:!start rechner,47080:!foto 3,53080:!log ablauf fertig,53580:0:0:9

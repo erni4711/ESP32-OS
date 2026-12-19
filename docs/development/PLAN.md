@@ -2510,7 +2510,7 @@ Die Punkt-Kürzel BR1/BR2 bleiben (B1/B2 sind im Plan schon vergeben).
   „rm neu“ auf der Bildschirmtastatur getippt, Kreuz; Matrix öffnen und
   schliessen; 0 Abstürze, 0 Neustarts. Fotos
   `docs/nachweise/c1/c1_board_shell.png`, `c1_board_matrix.png`.
-- [ ] **C2 WLAN 6** (vorher W2 und W5) – eigene C6-Firmware (Host/Slave
+- [x] ~~**C2 WLAN 6**~~ **gestrichen (Nutzer 19.12.: „Nein das lassen wir weg“)** (vorher W2 und W5) – eigene C6-Firmware (Host/Slave
   versionsgleich, Update vom P4 aus), iTWT. Vorher/Nachher: Durchsatz,
   Verbindungsaufbau, Stromverbrauch soweit messbar. Nachweis: Log mit
   gleichen Versionen, iTWT-Setup ok, Messwerte.
@@ -2575,7 +2575,8 @@ Die Punkt-Kürzel BR1/BR2 bleiben (B1/B2 sind im Plan schon vergeben).
   „Ruhezustand: aufgeweckt … WLAN verbunden“ –
   `docs/nachweise/sc/sc_auswertung.txt`, Fotos `sc_board_*min.png`.
   C2 (WLAN 6) ist nicht enthalten (wartet auf das OK zum C6-Flashen) –
-  nach C2 eine weitere Runde.
+  nach C2 eine weitere Runde. (19.12.: C2 gestrichen, die weitere Runde
+  entfällt.)
 - [x] **C4 v1.1 vorbereiten** – README, CHANGELOG, Release-Paket,
   Release-Check (Web-Flasher bleibt auf 1.0.1, Nutzer 24.11.); OK des
   Nutzers in STATUS erbitten, nicht warten.
@@ -2826,8 +2827,24 @@ und Verzeichnis auf GitHub).
   App-Store), `stabil_lauf.ps1 -Minuten 40` auf dem Stand mit D2/D3:
   0 CPU-Fehler, 0 abort, 0 Panik, 0 Programmabstürze, 0 „Speicher voll“,
   0 Neustarts (`docs/nachweise/sd/sd_auswertung.txt`).
-- [ ] **R12 v1.2 vorbereiten** – README, CHANGELOG, Paket, Release-Check;
+- [x] **R12 v1.2 vorbereiten** – README, CHANGELOG, Paket, Release-Check;
   OK in STATUS erbitten. Am Ende: Liste aller Punkte mit Nachweis.
+  Erledigt 18.12.: `VERSION` 1.2, CHANGELOG-Abschnitt „1.2 (not released
+  yet)“, Release-Text `docs/release/v1.2.md` (Inhalt Z1–Z11, Dateitabelle),
+  Paket `release_paket.ps1 -Version 1.2` mit Release-Prüfung (keine
+  WLAN-Daten, keine lokalen Pfade) – `docs/nachweise/v12/release_paket_v1.2.txt`;
+  Starttest beider Boards mit den Release-Dateien –
+  `docs/nachweise/v12/starttest_release_v1.2.txt`. README nennt erst beim
+  Veröffentlichen 1.2 als neueste Version (Zeilen „latest release“ und
+  Grösse). OK des Nutzers in STATUS erbeten. Nutzer-OK 18.12. („Ja pushe
+  es und mache weiter“): Paket neu gebaut, Starttest wiederholt, README
+  und CHANGELOG auf 1.2, Release `v1.2` veröffentlicht.
+  Danach Update über WLAN am Guition 1.1 → 1.2 aus dem Release geprüft,
+  bitgleich (`docs/nachweise/v12/update_guition_1.1_auf_1.2.txt`).
+  Punkte seit 1.1 mit Nachweis: Z1–Z3 (Malen, Zahlenschieber, Minenfeld),
+  Z4–Z8 (Sudoku, Vier, Stoppuhr, Schlange, Paare), Z9 (−165 KB), Z10
+  (Board-Test), Z11 (Solitär), Tastatur-Tests unter Last – je mit Nachweis
+  bei ihrem Punkt in Teil Z bzw. Q2.
 
 ## Q2. Qualität 1.0.6 (Nutzer 28.11.)
 
@@ -3045,13 +3062,19 @@ Nutzers.
   den Release-Dateien (`starttest_release_v1.1.txt`: Desktop nach 2,8 s
   bzw. 2,0 s, WLAN läuft), Y10-Spieletest (`y10_spiele_gedreht.png`),
   alle Tests grün (ein wackeliger Test, siehe unten).
-- [ ] **Tastatur-Tests unter Last robuster machen:** d8_tastatur und
+- [x] **Tastatur-Tests unter Last robuster machen:** d8_tastatur und
   gedrueckte_taste_kleiner_und_dunkler schlugen je einmal fehl, als
   parallel Firmware gebaut wurde (feste Wartezeit 150 ms); ohne Last
   6 × 79/79 grün (06.12.). Auf ein Ereignis warten statt auf eine Zeit.
   Ebenso `bildschirmfoto_per_uhr_und_menue` (14.12.): einmal rot im
   Gesamtlauf (Pixelvergleich während eines Neuzeichnens), danach allein
   3 × grün.
+  Erledigt 18.12.: d8_tastatur (`bild` wartet auf zwei gleiche Fotos) und
+  gedrueckte_taste_kleiner_und_dunkler (wartet auf Ruhe und auf das
+  Neuzeichnen der Taste) warten auf Ereignisse; der Bildschirmfoto-Test
+  vergleicht die Pixel bis zu 2 s lang. Nachweis: alle drei Testdateien
+  5 × hintereinander grün unter Volllast aller Kerne (Python-Lastschleifen
+  parallel), je `test result: ok`.
 
 ### X. Extremtest und WLAN-Update Guition (Nutzer 06.12.)
 
@@ -3498,7 +3521,325 @@ oder Messwert). Reihenfolge nach Nutzen pro Aufwand.
   unter „Known issues“, Quellcode am Tag, `THIRD_PARTY_NOTICES.md`,
   Angebot des vollständigen Quellcodes samt Patches.
 
+### Z. Freie Verbesserungen (Nutzer 18.12.: „du kannst frei das OS verbessern, füge ein paar coole Sachen hinzu“)
+
+- [x] **Z1 Malen** – Mal-App für den Finger: acht Farben, drei
+  Strichstärken, Radierer, Rückgängig (vier Schritte), neue Leinwand,
+  Speichern als PNG unter `/sd0/1/Zeichnungen` (ohne SD `/rd/1/…`).
+  Dafür neu im Kern: `sys::zeichenflaeche_setzen` – ein Fenster meldet eine
+  Fläche an, auf der ein Finger sofort mit gedrückter Taste zieht (sonst
+  würde die Bewegung in den ersten 300 ms als Wischen/Scrollen erkannt).
+  Desktop-Symbol (Palette, Symbol 59).
+  Startmenü: Das Hauptmenü hätte am Board damit 16 Einträge (6. Zeile bis
+  an den oberen Rand, `browser_menue` schlug fehl). Neu: höchstens 15
+  (`MENUE_MAX`), Programme mit Desktop-Symbol, die nicht mehr passen,
+  stehen vorne in „Mehr Programme“ (`hauptmenue_programme`, Test
+  `hauptmenue_hoechstens_15`) – am Board Malen.
+  Nachweis PC: `tests/malen.rs` (Rot antippen, Strich per Finger, Farbe
+  im Bildschirmfoto, Speichern, PNG zurückgelesen mit Strich),
+  Einheitstests `strich_und_rueckgaengig`, `rand_und_png`.
+  Nachweis Waveshare (18.12., Autopilot durch die Gestenerkennung): Rot,
+  Blau, Stärke „Dick“, Gelb gewählt, drei Striche gemalt (Foto
+  `docs/nachweise/z/z1_malen_waveshare.png`), gespeichert als
+  `/sd0/1/Zeichnungen/Zeichnung_….png` (Log `LISTE`), kein Absturz.
+- [x] **Z1b Malen: Füllen (Farbeimer)** – Knopf „Füllen“: Tippen füllt
+  die zusammenhängende Fläche gleicher Farbe (Zeilen-Flutfüllung ohne
+  Rekursion), Rückgängig wie beim Strich. Leiste dafür schmaler
+  (Farbfelder 28 px, Knöpfe 57 px).
+  Nachweis PC: `tests/malen.rs` (Blau, Füllen, Fläche blau, roter Strich
+  bleibt, gespeicherte PNG mit gefüllter Fläche, Bild
+  `malen_fuellen.png`), Einheitstest `fuellen_bleibt_in_der_flaeche`.
+  Board: noch nicht (kein Board angesteckt), siehe Abweichungen.
+- [x] **Z2 Zahlenschieber** – eigenes Schiebe-Puzzle 4 × 4 (Mechanik wie
+  2048, eigener Name und eigene Farben): Wischen oder Pfeiltasten, ein Zug
+  je Wisch, Punkte, Rekord in den Einstellungen (`best_number_slide`, nur
+  bei Spielende, neuem Spiel und Schliessen geschrieben – schont den
+  Flash). Startmenü → Spiele.
+  Nachweis PC: `tests/zahlenschieber.rs` (8 Wische per Finger → 8 Züge),
+  Einheitstests `verschmelzen`, `richtungen_und_ende`,
+  `neue_steine_nur_2_und_4`.
+  Nachweis Waveshare (18.12.): 8 Wische (links, rechts, hoch, runter) → 8
+  Züge, Punkte 20 (Log `docs/nachweise/z/z_board_log.txt`, Foto
+  `z2_zahlenschieber_waveshare.png`). Guition nicht geprüft (nicht
+  angesteckt), siehe Abweichungen.
+
+- **Review Z (18.12., Subagent, nur Diff):** behoben – (1) Malen: Loslassen
+  über der Taskleiste kommt nie an (dort gehört die Maus nur ihr), der
+  nächste Finger hätte eine Linie vom alten Ende gezogen → ein neuer Druck
+  beendet den alten Strich, Maske ohne „nur über dem Fenster“; Test in
+  `tests/malen.rs` (Strich über den Rand, keine Verbindungslinie).
+  (2) Speicherspitze beim Speichern nach vier Rückgängig-Ständen ~3,3 MB →
+  Heap 4 MB. (3) `tests/fenster_board.rs` (32 Bit, Board-Ablauf) sucht den
+  Menü-Ordner jetzt selbst wie `stabil.rs`. Füllen ohne Änderung gibt den
+  Rückgängig-Platz zurück.
+- [x] **Z3 Minenfeld** – eigenes Minensuch-Spiel 14 × 8, 18 Minen:
+  Tippen deckt auf (erster Tipp immer sicher, leere Flächen öffnen sich),
+  Halten setzt eine Fahne, Schalter „Tippen: Fahne“ für den Finger, Zeit
+  und verbleibende Minen, Startmenü → Spiele (Symbol 14).
+  Nachweis PC: `tests/minenfeld.rs` (erster Tipp öffnet 12 Felder, Fahne
+  per Halten und per Schalter, Fahnen decken nichts auf, Zeit läuft, Bild
+  `minenfeld.png`), Einheitstests `erster_tipp_sicher_und_flaeche_oeffnet`
+  (49 Saaten), `fahne_schuetzt_mine_verliert_alles_offen_gewinnt`,
+  `feld_lage`. Board: noch nicht, siehe Abweichungen.
+- [x] **Z4 Sudoku** – 9 × 9, drei Stufen (Leicht 38, Mittel 31, Schwer
+  ~25 Vorgaben). Jedes Rätsel wird neu erzeugt (volles Feld zufällig, dann
+  Felder leeren, solange die Lösung eindeutig bleibt – Prüfung mit
+  Rückverfolgung, Feld mit den wenigsten Möglichkeiten zuerst). Feld
+  antippen, Ziffer im Zahlenblock (gross), Löschen, Hinweis, Stufe, Neues
+  Spiel; Tasten 1–9, 0/Rücktaste, Pfeile. Widersprüche rot, gleiche Ziffern
+  und Zeile/Spalte/Block hell markiert, Zeit. Startmenü → Spiele (Symbol 25).
+  Nachweis PC: `tests/sudoku.rs` (leeres Feld im Bildschirmfoto gesucht und
+  angetippt, Ziffer 5, Löschen, Hinweis ohne Widerspruch, Vorgabe bleibt,
+  Tasten 0 und 7, Stufe → Mittel mit neuem Rätsel, Bild `sudoku.png`),
+  Einheitstests `raetsel_eindeutig_und_loesung_gueltig` (4 Saaten, alle
+  Stufen, genau eine Lösung), `eintragen_konflikt_und_loesen`,
+  `auswahl_und_lage`. Board: noch nicht, siehe Abweichungen.
+- [x] **Z5 Vier in einer Reihe** – 7 × 6 gegen den Computer (eigene
+  Umsetzung der bekannten Spielidee): Spalte antippen oder Taste 1–7, der
+  Computer antwortet nach einer kurzen Pause (Alpha-Beta-Suche, Tiefe 2/4/6
+  je Stufe, Mitte zuerst). Siegreihe markiert, Zähler Du/Computer, wer
+  beginnt, wechselt mit jedem Spiel. Startmenü → Spiele (Symbol 13).
+  Nachweis PC: `tests/vier.rs` (Spalten per Finger, Computer antwortet,
+  volle Spalte – im Bild geprüft – nimmt nichts, Spiel bis zum Ende, Zähler, Stufe → Schwer
+  mit Computer-Beginn, Bild `vier.png`), Einheitstests
+  `viererreihen_und_sieg` (69 Reihen, schräg), `computer_gewinnt_und_blockt`
+  (alle Tiefen), `ganzes_spiel_endet`. Board: noch nicht, siehe Abweichungen.
+- [x] **Z6 Uhr: Stoppuhr** – vierter Reiter „Stoppuhr“: Zehntelsekunden
+  (Anzeige ×4), Start/Stopp/Weiter, Runde (läuft) bzw. Zurück
+  (angehalten), die letzten acht Runden mit Rundenzeit. Die Reiter sind
+  dafür schmaler (92 px, Beschriftung einfach gross).
+  Nachweis PC: `tests/uhr.rs` erweitert (Reiter per Finger, Start, Runde,
+  Stopp – Zeit steht 0,7 s still, Zurück auf 00:00.0, Bild
+  `z6_stoppuhr.png`), Einheitstest `stoppuhr_runden_und_pause`.
+- [x] **Z7 Schlange** – eigenes Schlangenspiel 24 × 12: Äpfel machen die
+  Schlange länger und schneller (170 → 75 ms je Schritt), Rand oder eigener
+  Körper beenden das Spiel. Steuerung per Wisch, Tipp neben den Kopf
+  (biegt zur Seite ab, auf der getippt wurde) oder Pfeiltasten, bis zu zwei
+  Abbiegungen vorgemerkt; Pause (Knopf/Leertaste), Rekord in den
+  Einstellungen (`best_snake`, nur bei Verbesserung geschrieben).
+  Neu gezeichnet werden je Schritt nur die geänderten Felder. Startmenü →
+  Spiele (Symbol 32).
+  Nachweis PC: `tests/schlange.rs` (Tipp startet, Wisch nach oben lenkt,
+  Tipp links neben den Kopf biegt ab, Pause hält den Kopf 0,6 s an,
+  Weiter, linker Rand → vorbei, Neues Spiel,
+  Bild `schlange.png`), Einheitstests `laufen_fressen_wachsen`,
+  `wand_und_eigener_koerper` (Schwanzfeld erlaubt), `tippen_und_wuensche`.
+  Board: noch nicht, siehe Abweichungen.
+- [x] **Z8 Paare** – Gedächtnisspiel mit 24 Karten (12 Paare), Bilder
+  aus den Systemsymbolen (48 px, jedes Spiel zwölf aus zwanzig): zwei
+  Karten antippen, gleiche bleiben offen (grüner Rand), falsche drehen sich
+  nach 0,9 s um oder sofort beim nächsten Tipp. Züge, Paare, Zeit,
+  Bestwert (wenigste Züge, `best_pairs`). Startmenü → Spiele (Symbol 68).
+  Der Ordner „Spiele“ hat damit 10 Einträge (Test `spieleordner_passt`:
+  höchstens 15).
+  Nachweis PC: `tests/paare.rs` (Karte 0 und nacheinander andere per
+  Finger, falsche Paare decken sich selbst zu, bis das erste Paar gefunden
+  ist; Neues Spiel; Bild `paare.png`), Einheitstests
+  `je_motiv_zwei_karten`, `paar_falsch_und_gewonnen` (ganzes Spiel in 13
+  Zügen), `lage`. Board: noch nicht, siehe Abweichungen.
+  Grösse mit Z1–Z8 (Bau 18.12., beide Exit 0): Waveshare 5 983 504 Byte
+  (96,1 % von 6 225 920), Guition 5 986 432 Byte (98,2 % des Update-Slots
+  0x5D0000, ~108 KB frei) – keine weiteren grossen Programme ohne vorher
+  Platz zu sparen.
+
+- **Review Z4–Z8 (18.12., Subagent, nur Diff):** keine harten Fehler;
+  behoben – (1) Vier: die 69 Viererreihen werden beim Übersetzen berechnet,
+  die Wurzel der Suche bricht schlechtere Züge ab dem besten bisherigen ab;
+  gemessen am PC längster Zug „Schwer“ ~10 ms (Board ~20–40-mal langsamer,
+  also unter 0,5 s; Test `rechenzeit_schwer`). Sudoku „Schwer“ ~3 ms je
+  Rätsel am PC (Test `erzeugungszeit`). (2) Schlange: ein Wisch lenkt nur
+  einmal (schräge Wische merkten sonst eine zweite Abbiegung vor), Halten
+  zählt wie Tippen (auch bei Vier). (3) Tests schärfer: `tests/vier.rs`
+  prüft die volle Spalte im Bildschirmfoto und dass ein weiterer Tipp nichts
+  ändert; `tests/schlange.rs` prüft den Tipp neben den Kopf (biegt nach
+  links ab, linker Rand → vorbei).
+  Dazu aus dem vollen Testlauf: `leck_system` meldete Paare (je neues
+  Motiv eine 48-px-Kopie im gemeinsamen Symbol-Zwischenspeicher des
+  System-Heaps, bis ~180 KB) → Paare entpackt seine Bilder mit
+  `shell::symbol_eigen` nur im eigenen Heap.
+  Nicht per Touch getestet (nur Einheitstests): Sieg und Bestwert bei Paare,
+  Sudoku-Sieg per Finger, Rekord der Schlange. **Nachgeholt 18.12.:** mit
+  fester Saat (`SAAT`, nur Tests) – `tests/paare_gewinnen.rs` (12 Paare per
+  Finger, „Gewonnen“, `best_pairs=12` gespeichert), `tests/sudoku_loesen.rs`
+  (alle 43 freien Felder per Finger, „Geloest“, Zeit steht still),
+  `tests/schlange_rekord.rs` (Tipp in der Spalte des Apfels lenkt hin,
+  Apfel gefressen, Wand → `best_snake=1` gespeichert); je 3 × grün.
+- [x] **Z9 Platz im Flash: Stapelspuren ohne Namensauflösung** – Die
+  Firmware enthielt ~170 KB Code der Standardbibliothek, der Stapelspuren in
+  Funktionsnamen auflöst (gimli, addr2line, Entpacker; Messung mit
+  `riscv32-esp-elf-nm`). Am Board findet er nichts (Debug-Infos liegen nicht
+  im Flash), Panikmeldungen laufen über den eigenen Hook (nur Text). In
+  `esp32/firmware/.cargo/config.toml`: `build-std-features =
+  ["panic-unwind", "backtrace-trace-only"]` – Abwickeln (Programme fangen
+  ihre Panik) bleibt gleich.
+  Nachweis: Bau beider Boards Exit 0; Guition 5 986 432 → 5 818 752 Byte
+  (−167 680; 95,5 % des Update-Slots, ~276 KB frei), Waveshare 5 983 504 →
+  5 815 520 Byte (93,4 %); Auflösungscode danach 2 102 Byte.
+  Board-Start und Absturz geprüft (siehe Z10).
+- [x] **Z10 Board-Test Z1b, Z3–Z9 auf beiden Boards (18.12. abends)** –
+  Autopilot durch die Gestenerkennung (`docs/nachweise/z/z4_z9_ablauf1.txt`,
+  `…ablauf2.txt`), Waveshare (COM3) und Guition (COM6), Firmware mit Z9.
+  Ergebnisse (Logs `z4_z9_ws_log.txt`, `z4_z9_gu_log.txt`, Fotos
+  `z_*_waveshare.png` / `z_*_guition.png`): Startmenü 15 Einträge, Malen
+  unter „More programs“; Sudoku – Feld wählen, falsche Ziffer (2
+  Konflikte, rot), Hinweis (0 Konflikte), Stufe Mittel: neues Rätsel in
+  ~0,3 s; Vier – vier Züge, Computer antwortet in ~0,25 s (Mittel) bzw.
+  ~0,3 s (Schwer, erster Zug); Schlange – Start, Wisch nach oben, Tipp
+  links, linker Rand → vorbei; Paare – vier Züge, falsche Paare drehen
+  sich um; Minenfeld – erster Tipp öffnet 9 bzw. 36 Felder, zwei Fahnen per
+  Halten; Malen – Blau, Füllen (129 930 Pixel); Stoppuhr – Start, Runde
+  (00:02.5), Stopp bei 00:04.5; Z9 – `absturz_test` meldet „Store access
+  fault“, das Fenster „Program crashed“ erscheint, Rechner startet danach
+  normal (beide Boards). Kein Neustart, kein Hänger ausser den bekannten
+  „HÄNGT bei Bild“-Meldungen während der Foto-Übertragung.
+  Erste Runde: Sudoku lief nicht, weil mein Ablauf das Startmenü offen
+  liess (Taps landeten im Menü und öffneten Einstellungen → Datum/Zeit,
+  nichts gespeichert); zweite Runde ohne Menü, siehe oben. Danach wieder
+  normale Firmware auf beiden Boards.
+- [x] **Z11 Solitär (Klondike, eine Karte ziehen)** (`src/solitaer.rs`) –
+  sieben Spalten, Stapel/Ablage, vier Zielstapel; Karte antippen wählt
+  (gelber Rahmen), Ziel antippen legt; zweimal dieselbe Karte = selbst
+  ablegen (Zielstapel zuerst); Zurück (bis 300 Züge), Abräumen am Schluss,
+  Bestzeit (`best_solitaire`). Startmenü → Spiele (Symbol Spielkarten;
+  Paare bekommt das Kachel-Symbol).
+  Nachweis: 7 Einheitstests (Regeln, Umdrehen, Stapel/Ablage, Tippen,
+  Abräumen bis Sieg, Treffer/Lage, Textlänge) und Touch-Test
+  `tests/solitaer.rs` mit fester Saat (ziehen/zurück, Wahl mit gelbem
+  Rahmen im Foto, Zug Spalte→Spalte deckt die Karte darunter auf, Ass
+  zweimal → Zielstapel, Abwählen, Stapel durch und Ablage umdrehen, Neues
+  Spiel) 3 × grün; Review (Subagent) ohne Fehler, zwei Kleinigkeiten
+  behoben. Board (18.12.): beide Boards per Autopilot
+  (`docs/nachweise/z/z11_*`) – ziehen, zurück, wählen, selbst ablegen
+  (Waveshare: eine Karte auf Spalte 5), Neues Spiel; Grösse Waveshare
+  5 841 584 Byte (93,8 %), Guition 5 844 688 Byte (95,9 % des Update-Slots,
+  +26 KB).
+- [x] **Z12 Umrechner** (`src/umrechner.rs`) – Länge, Masse, Temperatur,
+  Volumen (US), Fläche, Geschwindigkeit, Daten (kB und KiB), Zeit; Wert
+  über ein grosses Tastenfeld (2 × 7 Tasten), Einheit antippen schaltet
+  weiter, „Tauschen“ dreht die Richtung, Hinweis „1 m = 3,28084 ft“
+  (sechs gültige Stellen), sehr kleine Werte mit Exponent. Startmenü →
+  „Mehr Programme“ (Symbol Messgerät). Nachweis: 6 Einheitstests
+  (Faktoren und Hin-/Rückweg aller Einheitenpaare, Eingabe, Tauschen,
+  kleine Werte, Textlänge, Lage im Fenster) und Touch-Test
+  `tests/umrechner.rs` (27 Tipps, nach jedem Tipp Stand gleich dem Modell;
+  Foto `tests/erwartet/umrechner.png`); Review (Subagent): kleine
+  Ergebnisse verloren gültige Stellen → Exponent ab unter 0,0001, Minus der
+  Tastatur ergänzt. Board (19.12.): beide Boards per Autopilot
+  (`docs/nachweise/z/z12_*`) – 100 m in ft, Temperatur, Tauschen, Daten,
+  Einheit zweimal weiter; Log gleich dem PC. Grösse Waveshare
+  5 850 768 Byte (94,0 %), Guition 5 854 000 Byte (96,05 % des
+  Update-Slots, +9 KB). Nebenbei: 15 Erwartungsbilder (Desktop, Menü,
+  Update-Dialog) waren seit Z1/v1.2 veraltet (Symbol „Malen“, Version) und
+  sind jetzt erneuert.
+- [x] **Z13 Solitär: Zurück beim Abräumen** – war am Schluss alles offen,
+  legte das selbsttätige Abräumen eine mit „Zurück“ genommene Karte sofort
+  wieder ab (Zurück wirkte nicht). Jetzt ruht das Abräumen nach „Zurück“
+  bis zum nächsten eigenen Zug. Nachweis: Einheitstest
+  `zurueck_beim_abraeumen` (zweimal zurück bleibt stehen, eigener Zug
+  setzt das Abräumen bis zum Sieg fort), alle 8 Solitär-Tests grün;
+  Touch-Test `tests/solitaer_abraeumen.rs` (Testschalter `FAST_GELOEST`:
+  erstes Spiel fast gelöst) – räumt selbst ab, Tipp auf „Zurück“, 1,5 s
+  bleibt der Stand stehen, oberste Karte zweimal antippen, Abräumen bis
+  „Gewonnen“ – 3 × grün; Gegenprobe ohne den Fix schlägt fehl
+  („Zi 6/6/5/5“ lief weiter).
+- [x] **Z14 Umrechner merkt sich die Auswahl** – beim Schliessen (Kreuz)
+  Bereich und Einheiten aller Bereiche in `esp32os.ini` (`converter=`,
+  nur bei Änderung), der nächste Start beginnt damit; der Wert selbst
+  bleibt 1. Ungültige Einträge fallen auf die Vorgabe zurück. Nachweis:
+  Einheitstest `auswahl_speichern_und_laden` (Hin und zurück, kaputte
+  Texte), Touch-Test `tests/umrechner.rs` erweitert (Kreuz → ini enthält
+  die Auswahl → neuer Start zeigt sie) 3 × grün. Board (19.12., Guition):
+  Temperatur, Tauschen, Kreuz, neu starten, Taste 5 → „2 15 °F =
+  -9,4444444444 °C“ (`docs/nachweise/z/z14_*`).
+- [x] **Z15 Befunde aus dem Review der Spiele (19.12.)** – Review
+  (Subagent, nur gelesen) von Malen, Zahlenschieber, Minenfeld, Sudoku,
+  Vier, Schlange, Paare und Stoppuhr: keine Abstürze, keine Regelfehler.
+  Behoben: (1) Malen – Füllen auf eine Fläche, die schon die Stiftfarbe
+  hat, kostete bei voller Liste den ältesten Rückgängig-Schritt; jetzt
+  merkt nur ein wirkendes Füllen (`Leinwand::ausfuellen`). (2) Stoppuhr –
+  ab Runde 100 stiess der Text an die nächste Spalte; höchstens 99 Runden.
+  Nicht geändert: der Board-Logtext beim Speicherfehler in Malen kann über
+  64 Byte gehen (nur Test-/Logtext gekürzt, die Meldung an den Nutzer ist
+  vollständig). Nachweis: Einheitstests
+  `wirkungsloses_fuellen_kostet_keinen_schritt`,
+  `stoppuhr_runden_und_pause` (99 Runden) grün; Touch-Test
+  `tests/malen.rs` erweitert (nochmals in die gefüllte Fläche → „gefüllt
+  0“, „Zurück“ nimmt das Füllen zurück, Fläche wieder weiss) 3 × grün.
+- [x] **Z16 Befunde aus dem Review der Alltagsprogramme (19.12.)** – Review
+  (Subagent, nur gelesen) von Notizen, Rechner, Kalender, Uhr, Wetter:
+  keine Abstürze. Behoben: Rechner – Rundungsrest bei + und − ist 0
+  (0,3−0,1−0,2 zeigte −2,775558e-17), „0 ± 5“ zeigt −5 statt −05, ± nach
+  einer Rechenart beginnt eine negative Zahl (5 + ± 3 = 2), nach „%“
+  beginnt die nächste Ziffer eine neue Zahl, „%“ zweimal oder ohne Zahl
+  wirkt nicht. Notizen – Datei ohne gültiges UTF-8 (z. B. Windows-1252)
+  nur lesen statt beim Speichern mit Ersatzzeichen zu überschreiben;
+  CRLF-Dateien behalten ihre Zeilenenden; Kreuz mit Ungespeichertem warnt
+  erst (zweites Kreuz schliesst; die Tastatur geht dabei zu, sonst verdeckte
+  sie die Warnung – Foto `z16_notizen_kreuz.png`); Antippen des Textes hebt die Warnung
+  auf; Sondertasten (hoch/runter, Pos1/Ende, Entf) fügen keine Zeichen
+  mehr ein; 64-KB-Grenze beim Tippen in Byte; Statuszeile passt ins Feld.
+  Wetter – `null` in der Vorhersage lässt nur diesen Tag weg (vorher
+  rutschten die folgenden Tage auf falsche Werte). Uhr – angehaltener
+  Timer behält beim Verstellen den Rest (03:20 +1 min → 04:20); Wecker
+  klingelt nicht, wenn man ihn über die laufende Minute stellt.
+  Geprüft und nicht geändert (Befund trifft nicht zu): leere Ortssuche
+  (der Eingabedialog nimmt leere Eingaben gar nicht an – jetzt im
+  Touch-Test belegt), doppeltes Klingeln beim Zurückstellen der Uhr im
+  Herbst (die lokale Minute wiederholt sich, `WECKER_MINUTE` verhindert
+  das zweite Klingeln). Nicht geändert: Wecker in der beim Vorstellen im
+  Frühjahr übersprungenen Stunde klingelt an diesem Tag nicht; Leerzeile
+  bei genau 51 Zeichen vor einem Zeilenumbruch (nur Anzeige); mehrere
+  Pfeiltasten in einem Tastenpuffer des Kalenders zählen einmal.
+  Nachweis: Einheitstests `randfaelle_aus_dem_review` (Rechner),
+  `kodierung_und_zeilenenden` (Notizen), `json_und_open_meteo` (null),
+  `timer_stellen_und_anzeigen` grün; Touch-Tests je 3 × grün: Rechner
+  (4 Randfälle getippt), Notizen (Windows-Datei bleibt unverändert,
+  CRLF-Datei gespeichert als „eins\r\nzwei\r\ndrei“, Kreuz zweimal),
+  Wetter (leere Eingabe: Dialog bleibt, keine Anfrage), Uhr (angehalten
+  +1 min, Wecker 07:00→07:06 bei 07:05 ohne Klingeln; Gegenprobe ohne
+  den Fix: „klingelt beim Stellen auf 07:05“).
+- [x] **Z17 Befunde aus dem Review der Systemprogramme (19.12.)** – Review
+  (Subagent, nur gelesen) von Dateimanager, Musik, Bildbetrachter,
+  Einstellungen, Taskmanager, App-Store, konfig: kein Datenverlust an
+  Nutzerdateien (Quelle bleibt bei Fehlern, nichts wird überschrieben).
+  Behoben: Dateimanager – schlägt Kopieren/Verschieben fehl (Speicher
+  voll, Lesefehler), wird das angefangene Ziel entfernt (vorher blieb eine
+  abgeschnittene „(Kopie)“ oder ein halber Ordner stehen); Herkunftsliste
+  des Papierkorbs wird ganz gelesen (vorher höchstens 64 KB – bei vielen
+  Einträgen ging die Herkunft der übrigen verloren); lässt sie sich nicht
+  schreiben, kommt die Datei an ihren Ort zurück. Bildbetrachter – „1:1“
+  wirkt auch bei kleinen Bildern (Fit vergrössert sie), Wischen blättert,
+  solange das Bild in den Bereich passt. App-Store – kann die Auswahl nicht
+  gespeichert werden, meldet er das statt „installiert/entfernt“.
+  Einstellungen – Texte enden am Fensterrand (lange Fehlertexte beim
+  Update), Kachel „Weather“ statt „Weather place“ (ragte 3 px hinaus).
+  Musik/Dateimanager – zwei fest deutsche Meldungen übersetzt.
+  Nicht geändert: Herkunftsliste und Hintergrundbild werden nicht atomar
+  geschrieben (Stromausfall genau beim Schreiben; kein Umbenennen über
+  eine bestehende Datei im Dateisystem); Wetter-Ort aus drei Schlüsseln
+  (Ausfall zwischen zwei Schreibvorgängen); Taskmanager kann ein Programm
+  beim Schreiben beenden (bewusst: Nutzer will es beenden).
+  Nachweis: Touch-Test `tests/dateimanager.rs` erweitert (Ordner mit
+  gesperrter zweiter Datei kopieren → kein Ziel, Quelle heil; ohne Sperre
+  vollständig unter dem freien Namen; Gegenprobe ohne den Fix: „halbe
+  Kopie entfernt“ schlägt fehl), `tests/papierkorb_herkunft.rs` (1500
+  Einträge ~110 KB erhalten, Herkunft schreibgeschützt → Datei zurück),
+  `tests/bildbetrachter.rs` (kleines PNG: „1:1“ → 100 %, Wischen
+  blättert), `tests/appstore.rs` (Einstellungen nicht schreibbar →
+  „not saved“), je 3 × grün.
+
 ## Abweichungen
+
+- **C2 WLAN 6 gestrichen (19.12.):** Der Nutzer will keine eigene
+  C6-Firmware („Nein das lassen wir weg“). Der C6 behält die
+  Werks-Firmware; das vorbereitete Projekt `esp32/c6_firmware` bleibt nur
+  als Vorarbeit im Repo, wird nicht gebaut oder geflasht. Ersatz: keiner
+  (WLAN läuft mit der Werks-Firmware, 802.11ax wird ausgehandelt).
+
+- **Z1–Z9 Board-Test (18.12.): erledigt** – zuerst ohne Board nur am PC
+  geprüft, am Abend auf beiden Boards nachgeholt (Z10). Z1/Z2 waren schon
+  am Waveshare geprüft; am Guition liefen Malen (Füllen) und alle neuen
+  Spiele, Zahlenschieber dort nicht eigens.
 
 - **Y2 (13.12.): Wikipedia „RISC-V“ nicht ganz.** Gemessen braucht die
   Seite auch ohne JS 29,9 MB Heap (PC i686), der Browser hat am Board

@@ -140,7 +140,19 @@ fn liegt_in(kind: &str, eltern: &str) -> bool {
 }
 
 /// Datei oder Ordner (rekursiv) kopieren. Fehlercode wie Funktion 70.
+/// Schlägt es fehl (Speicher voll, Lesefehler), wird das angefangene Ziel
+/// wieder entfernt – sonst stünde eine abgeschnittene Datei oder ein halber
+/// Ordner da, der wie eine echte Kopie aussieht.
 pub fn kopieren(q: &str, z: &str) -> Result<(), u32> {
+    let neu = art(z).is_none();
+    let r = kopieren_roh(q, z);
+    if r.is_err() && neu && art(z).is_some() {
+        let _ = loeschen(z);
+    }
+    r
+}
+
+fn kopieren_roh(q: &str, z: &str) -> Result<(), u32> {
     match art(q) {
         None => Err(datei::NICHT_GEFUNDEN),
         Some(true) => {
@@ -231,12 +243,24 @@ fn ist_korb(p: &str) -> bool {
     papierkorb_von(p).is_some_and(|k| liegt_in(p, &k) && liegt_in(&k, p))
 }
 
-/// Herkunftsliste (Name im Papierkorb, ursprünglicher Pfad).
+/// Herkunftsliste (Name im Papierkorb, ursprünglicher Pfad) – ganz, in
+/// Blöcken (vorher höchstens 64 KB: bei vielen Einträgen ging beim nächsten
+/// Schreiben die Herkunft der übrigen verloren).
 fn herkunft_lesen(korb: &str) -> Vec<(String, String)> {
-    let mut buf = vec![0u8; 64 * 1024];
-    let (_, n) = datei::lesen(&verbinden(korb, HERKUNFT), 0, &mut buf);
-    buf.truncate(n as usize);
-    String::from_utf8_lossy(&buf)
+    let pfad = verbinden(korb, HERKUNFT);
+    let mut v = Vec::new();
+    let mut buf = vec![0u8; BLOCK];
+    loop {
+        let (c, n) = datei::lesen(&pfad, v.len() as u64, &mut buf);
+        if c != datei::OK && c != datei::EOF {
+            break;
+        }
+        v.extend_from_slice(&buf[..n as usize]);
+        if c == datei::EOF || n == 0 {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&v)
         .lines()
         .filter_map(|z| z.split_once('\t').map(|(a, b)| (a.to_string(), b.to_string())))
         .collect()
@@ -274,7 +298,12 @@ pub fn in_papierkorb(p: &str, korb: &str) -> Result<String, u32> {
     let mut h = herkunft_lesen(korb);
     h.retain(|(n, _)| n != &name);
     h.push((name.clone(), p.to_string()));
-    herkunft_schreiben(korb, &h)?;
+    if let Err(c) = herkunft_schreiben(korb, &h) {
+        // ohne Herkunft liesse sich der Eintrag nicht wiederherstellen:
+        // zurück an den alten Ort, Löschen meldet den Fehler
+        let _ = verschieben(&verbinden(korb, &name), p);
+        return Err(c);
+    }
     Ok(name)
 }
 
@@ -1046,7 +1075,7 @@ fn neuer_ordner(z: &mut Zustand) {
         z.meldung = if n.contains('/') {
             t("Name without /", "Name ohne /").to_string()
         } else if art(&verbinden(&z.pfad, &n)).is_some() {
-            format!("{n} gibt es schon")
+            format!("{n} {}", t("already exists", "gibt es schon"))
         } else {
             match datei::ordner_erstellen(&verbinden(&z.pfad, &n)) {
                 datei::OK => format!("{}: {n}", t("Created", "Angelegt")),

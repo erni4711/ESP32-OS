@@ -92,8 +92,10 @@ fn alle_programme_fuer_das_board() {
     std::thread::sleep(Duration::from_millis(2500));
     let _ = kern::neue_abstuerze();
     let mut l = Lauf { g: Gesten::default(), t: 5000, board: Vec::new(), board_ms: BEGINN_MS, fotos: Vec::new() };
-    let mut liste: Vec<(&str, &str)> = anwendungen.iter().filter(|a| a.auf_desktop && !a.programm.starts_with('@')).map(|a| ("", a.programm)).collect();
-    liste.extend(anwendungen.iter().filter(|a| !a.auf_desktop && !OHNE_FENSTER.contains(&a.programm)).map(|a| ("mehr", a.programm)));
+    // Ordner aus dem Menü selbst (Überlauf in „Mehr“, Fenster-Spiele in „Spiele“)
+    let ordner_von = |p: &str| ["", "mehr", "spiele"].into_iter().find(|o| desktop::shell::menue_eintrag_mitte_in(o, p).is_some()).unwrap_or_else(|| panic!("{p} in keinem Ordner"));
+    let mut liste: Vec<(&str, &str)> = anwendungen.iter().filter(|a| a.auf_desktop && !a.programm.starts_with('@')).map(|a| (ordner_von(a.programm), a.programm)).collect();
+    liste.extend(anwendungen.iter().filter(|a| !a.auf_desktop && !OHNE_FENSTER.contains(&a.programm)).map(|a| (ordner_von(a.programm), a.programm)));
     liste.push(("system", "taskmanager"));
     let mut namen = Vec::new();
     for (ordner, programm) in liste {

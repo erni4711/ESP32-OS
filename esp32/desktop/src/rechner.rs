@@ -51,6 +51,8 @@ pub struct Rechner {
     /// angezeigter Wert, wenn keine Eingabe läuft
     anzeige: f64,
     fehler: bool,
+    /// Eingabe stammt aus „%“: die nächste Ziffer beginnt eine neue Zahl
+    ersetzen: bool,
 }
 
 fn als_zahl(s: &str) -> f64 {
@@ -110,6 +112,10 @@ impl Rechner {
             }
             _ => b,
         };
+        // Rundungsrest bei + und − (0,3 − 0,1 − 0,2 ergibt sonst
+        // −2,8e-17 statt 0): weit unter der Genauigkeit der Summanden = 0
+        let r = if matches!(self.op, Some('+') | Some('-')) && r.abs() < 1e-12 * self.wert.abs().max(b.abs()) { 0.0 } else { r };
+        self.ersetzen = false;
         self.wert = r;
         self.anzeige = r;
         self.eingabe.clear();
@@ -125,15 +131,22 @@ impl Rechner {
         }
         match c {
             '0'..='9' => {
+                if std::mem::take(&mut self.ersetzen) {
+                    self.eingabe.clear();
+                }
                 if self.eingabe.chars().filter(|c| c.is_ascii_digit()).count() < 12 {
-                    if self.eingabe == "0" {
-                        self.eingabe.clear();
+                    // führende Null ersetzen (auch nach ± : „-0“ → „-5“)
+                    if self.eingabe == "0" || self.eingabe == "-0" {
+                        self.eingabe.pop();
                     }
                     self.eingabe.push(c);
                 }
             }
             ',' | '.' => {
-                if self.eingabe.is_empty() {
+                if std::mem::take(&mut self.ersetzen) {
+                    self.eingabe.clear();
+                }
+                if self.eingabe.is_empty() || self.eingabe == "-" {
                     self.eingabe.push('0');
                 }
                 if !self.eingabe.contains(',') {
@@ -154,13 +167,22 @@ impl Rechner {
                 self.op = None;
             }
             '%' => {
+                // ohne eigene Zahl nach einer Rechenart oder zum zweiten Mal:
+                // nichts (sonst „200 + %“ = 400, „10 % %“ = 0,1)
+                if self.ersetzen || (self.eingabe.is_empty() && self.op.is_some()) {
+                    return;
+                }
                 // Prozent vom gespeicherten Wert (200 + 10 % = 220)
                 let b = if self.eingabe.is_empty() { self.anzeige } else { als_zahl(&self.eingabe) };
                 let p = if matches!(self.op, Some('+') | Some('-')) { self.wert * b / 100.0 } else { b / 100.0 };
                 self.eingabe = formatieren(p);
+                self.ersetzen = true;
             }
             'n' => {
-                if self.eingabe.is_empty() {
+                if self.eingabe.is_empty() && self.op.is_some() {
+                    // nach einer Rechenart: neue negative Zahl („5 + ± 3“ = 2)
+                    self.eingabe.push('-');
+                } else if self.eingabe.is_empty() {
                     self.anzeige = -self.anzeige;
                     self.wert = self.anzeige;
                 } else if let Some(rest) = self.eingabe.strip_prefix('-') {
@@ -170,6 +192,7 @@ impl Rechner {
                 }
             }
             '<' => {
+                self.ersetzen = false;
                 self.eingabe.pop();
                 if self.eingabe == "-" {
                     self.eingabe.clear();
@@ -297,5 +320,29 @@ mod tests {
         assert_eq!(rechne("5n*2="), "-10");
         assert_eq!(rechne("2+*3="), "6", "zweite Rechenart ersetzt die erste");
         assert_eq!(rechne("1/3="), "0,3333333333");
+    }
+
+    #[test]
+    fn randfaelle_aus_dem_review() {
+        // Rundungsrest bei + und − ist 0, echte kleine Werte bleiben
+        assert_eq!(rechne("0,3-0,1-0,2="), "0");
+        assert_eq!(rechne("0,1+0,2-0,3="), "0");
+        assert_eq!(rechne("0,000001-0,0000009="), "0,0000001");
+        // führende Null nach ±
+        assert_eq!(rechne("0n5"), "-5");
+        assert_eq!(rechne("0n,5"), "-0,5");
+        // ± nach einer Rechenart beginnt eine negative Zahl
+        assert_eq!(rechne("5+n3="), "2");
+        assert_eq!(rechne("5+n"), "-");
+        assert_eq!(rechne("5+n<3="), "8");
+        // nach % beginnt die nächste Ziffer eine neue Zahl; % zweimal oder
+        // ohne Zahl wirkt nicht
+        assert_eq!(rechne("200+10%"), "20");
+        assert_eq!(rechne("200+10%5="), "205");
+        assert_eq!(rechne("200+10%%="), "220");
+        assert_eq!(rechne("200+%="), "400", "ohne Zahl: = rechnet mit der Anzeige wie bisher");
+        assert_eq!(rechne("200+%"), "200");
+        assert_eq!(rechne("50%"), "0,5");
+        assert_eq!(rechne("200+10%<="), "202", "Rücktaste ändert die Prozentzahl");
     }
 }

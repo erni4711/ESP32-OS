@@ -9,6 +9,11 @@ rustflags = ["--cfg", "espidf_time64", "-C", "link-arg=-Wl,--wrap=esp_panic_hand
 
 [unstable]
 build-std = ["std", "panic_abort"]
+# Stapelspuren nur mit Adressen: Das Auflösen in Namen (gimli, addr2line,
+# Entpacker, ~170 KB im Flash) findet am Board ohnehin keine Debug-Infos
+# (die liegen nicht im Flash). Ohne „backtrace“ bleibt es weg; Panik und
+# Abwickeln (panic-unwind) bleiben wie vorher (18.12., Platz für Programme).
+build-std-features = ["panic-unwind", "backtrace-trace-only"]
 
 [env]
 # Where the trimmed components live (komponenten/esp32os/idf_component.yml);

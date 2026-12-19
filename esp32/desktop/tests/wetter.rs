@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 static A: KernAlloc = KernAlloc;
 
 static NETZ: AtomicBool = AtomicBool::new(true);
+/// Anfragen an die Ortssuche (leere Suche darf keine stellen)
+static SUCHEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 struct Fest;
 impl kern::abruf::Abrufer for Fest {
@@ -21,6 +23,7 @@ impl kern::abruf::Abrufer for Fest {
             return Err("ESP_ERR_HTTP_CONNECT".into());
         }
         if url.contains("geocoding-api.open-meteo.com") {
+            SUCHEN.fetch_add(1, Ordering::SeqCst);
             // wie Open-Meteo: „zuerich“ ohne Treffer, „zürich“ mit
             if url.contains("name=zuerich") {
                 return Ok((200, r#"{"generationtime_ms":0.4}"#.into()));
@@ -163,6 +166,33 @@ fn wetter_per_touch() {
     tipp(&mut g, &mut t, 25 + 470 + 55, 56 + 14);
     std::thread::sleep(Duration::from_millis(400));
     assert!(fenster(&sys::foto().2) == vorher, "nach Zurück wieder die Wetteranzeige");
+    assert_eq!(desktop::konfig::wetter_ort().map(|o| o.name), Some("Zürich, Schweiz".to_string()));
+
+    // Review 19.12. (Z16): leere Suche (nur Eingabe) fragt den Dienst nicht –
+    // der Eingabedialog nimmt sie gar nicht an
+    let anfragen = SUCHEN.load(Ordering::SeqCst);
+    tipp(&mut g, &mut t, 25 + 354 + 55, 56 + 4 + 16);
+    bis(|| sys::tastatur_soll().0, "Suchfeld mit Tastatur (3)");
+    std::thread::sleep(Duration::from_millis(300));
+    let oben = match sys::tastatur_soll().1 {
+        Some(c) if c.y1 > 360 - desktop::shell::LEISTE_H - HOEHE => (c.y1 + 2).min(360 - HOEHE),
+        _ => 360 - desktop::shell::LEISTE_H - HOEHE,
+    };
+    let (x, y) = sondertaste("enter", 640);
+    tipp(&mut g, &mut t, x, oben + y);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(titel_da("Search place"), "Eingabe bei leerem Feld: Dialog bleibt offen");
+    assert_eq!(SUCHEN.load(Ordering::SeqCst), anfragen, "leere Suche ohne Anfrage");
+    // „Abbrechen“ (Arbeitsbereich 476..586 × 3..45 des Dialogs)
+    let (dx, dy) = kern::fenster::mit_welt(|w| {
+        w.stapel.iter().find_map(|&s| {
+            let fe = w.slots[s].as_ref()?.fenster.as_ref()?;
+            (fe.titel == "Search place").then(|| (fe.x, fe.y))
+        })
+    })
+    .expect("Suchdialog");
+    tipp(&mut g, &mut t, dx + 5 + 531, dy + 48 + 24);
+    bis(|| !titel_da("Search place") && !sys::tastatur_soll().0, "Suche abgebrochen");
     assert_eq!(desktop::konfig::wetter_ort().map(|o| o.name), Some("Zürich, Schweiz".to_string()));
     kern::zwangsbeenden(pid, 2000);
     bis(|| !titel_da("Weather"), "Wetter zu");

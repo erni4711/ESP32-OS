@@ -128,6 +128,14 @@ fn bildbetrachter_per_touch() {
     f.wischen(mx + 120, my, -240);
     bis(|| titel().contains("transparent.png (5/5, 240x180"), "PNG");
     foto("p2_png");
+    // Z17: kleines Bild (Fit vergrössert) – „1:1“ zeigt die echte Grösse,
+    // Wischen blättert dann weiter (nichts zu verschieben), „Fit“ zurück
+    f.tippen(5 + aw + 4 + 28, 48 + 112 + 24);
+    bis(|| titel().contains("100%)"), "1:1 beim kleinen Bild");
+    f.wischen(mx + 120, my, -240);
+    bis(|| titel().contains("animation.gif (1/5"), "Wischen blättert bei 1:1");
+    f.wischen(mx - 120, my, 240);
+    bis(|| titel().contains("transparent.png (5/5"), "wieder PNG");
 
     // weiter → von vorn: animiertes GIF, Einzelbilder wechseln
     f.wischen(mx + 120, my, -240);

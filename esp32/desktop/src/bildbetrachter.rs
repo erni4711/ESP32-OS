@@ -219,6 +219,14 @@ impl Ansicht {
         (self.s - fit(w, h)).abs() < 1e-4
     }
 
+    /// Ragt das Bild über den Bereich hinaus (dann verschiebt Wischen den
+    /// Ausschnitt, sonst blättert es)?
+    fn kann_schwenken(&self) -> bool {
+        let (aw, ah) = bereich();
+        let (w, h) = self.wh();
+        w as f32 * self.s > aw as f32 + 0.5 || h as f32 * self.s > ah as f32 + 0.5
+    }
+
     fn fit_setzen(&mut self) {
         let (w, h) = self.wh();
         self.s = fit(w, h);
@@ -233,7 +241,9 @@ impl Ansicht {
     fn zoomen(&mut self, z: f32, mx: f32, my: f32) {
         let (w, h) = self.wh();
         let f = fit(w, h);
-        let neu = (self.s * z).clamp(f, (f * 8.0).max(4.0));
+        // kleinste Stufe: Fit, bei kleinen Bildern (Fit vergrössert) 1:1 –
+        // sonst wäre die echte Pixelgrösse nie erreichbar
+        let neu = (self.s * z).clamp(f.min(1.0), (f * 8.0).max(4.0));
         let (ix, iy) = (self.vx + mx / self.s, self.vy + my / self.s);
         self.s = neu;
         self.vx = ix - mx / neu;
@@ -440,7 +450,7 @@ pub fn programm() {
                     }
                     z.wisch_t = jetzt;
                     match z.ansicht.as_mut() {
-                        Some(a) if !a.ist_fit() => {
+                        Some(a) if a.kann_schwenken() => {
                             a.vx += (sx * SCROLL_SCHRITT) as f32 / a.s;
                             a.vy += (sy * SCROLL_SCHRITT) as f32 / a.s;
                             a.begrenzen();

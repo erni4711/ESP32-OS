@@ -309,4 +309,34 @@ fn dateimanager_per_touch() {
     namen.sort();
     assert_eq!(namen, ["Papierkorb", "bild.png", "bilder", "brief.txt"]);
     assert_eq!(std::fs::read_dir(&sd).unwrap().count(), 0, "SD leer");
+
+    // Review 19.12. (Z17): Kopieren schlägt mitten im Ordner fehl (zweite
+    // Datei gesperrt, wie ein Lesefehler) → keine halbe Kopie bleibt stehen
+    std::fs::create_dir_all(sd.join("kaputt")).unwrap();
+    std::fs::write(sd.join("kaputt/a.txt"), "a").unwrap();
+    std::fs::write(sd.join("kaputt/b.txt"), "b").unwrap();
+    let sperre = std::fs::File::open(sd.join("kaputt/b.txt")).unwrap();
+    sperre.lock().unwrap();
+    let (gx, gy) = geraet(0);
+    f.tippen(gx, gy);
+    bis(|| titel() == "File Manager - /sd0/1", "Gerät SD");
+    f.tippen(gx, gy);
+    std::thread::sleep(Duration::from_millis(300));
+    menue(&mut f, 0, 1, None);
+    let (gx, gy) = geraet(1);
+    f.tippen(gx, gy);
+    bis(|| titel() == "File Manager - /rd/1", "Gerät intern");
+    f.tippen(EINFUEGEN.0, EINFUEGEN.1);
+    std::thread::sleep(Duration::from_millis(1500));
+    foto("z17_kopie_fehler");
+    assert!(!intern.join("kaputt").exists(), "halbe Kopie entfernt");
+    assert!(sd.join("kaputt/a.txt").exists() && sd.join("kaputt/b.txt").exists(), "Quelle unverändert");
+    // ohne Sperre: dieselbe Ablage nochmals einfügen → vollständig, unter
+    // dem freien Namen „kaputt“ (nicht „kaputt (Copy)“)
+    sperre.unlock().unwrap();
+    drop(sperre);
+    f.tippen(EINFUEGEN.0, EINFUEGEN.1);
+    bis(|| intern.join("kaputt/b.txt").exists(), "Kopie vollständig");
+    assert_eq!(std::fs::read(intern.join("kaputt/b.txt")).unwrap(), b"b");
+    assert!(!intern.join("kaputt (Copy)").exists());
 }

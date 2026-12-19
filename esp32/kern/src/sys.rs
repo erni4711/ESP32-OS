@@ -167,6 +167,7 @@ pub fn fenster(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>) {
                 unbeweglich: esi >> 24 & 0xF == 1,
                 ebene: 0,
                 zeiger: 0,
+                zeichenflaeche: None,
                 versatz,
             });
             // aktivieren reiht ein und zeichnet den Kopf des bisher aktiven Fensters inaktiv
@@ -720,6 +721,19 @@ pub fn zeiger_setzen(griff: u32) -> u32 {
     })
     .flatten()
     .unwrap_or(0)
+}
+
+/// Zeichenfläche des eigenen Fensters setzen (Arbeitsbereich-Koordinaten
+/// x, y, w, h) oder mit `None` aufheben: Touch dort malt sofort (gedrückte
+/// linke Taste) statt zu wischen. Eigene Erweiterung, kein KolibriOS-Aufruf.
+pub fn zeichenflaeche_setzen(r: Option<(i32, i32, i32, i32)>) {
+    mit_faden(|w, s| {
+        let skin = w.skin.clone();
+        if let Some(f) = w.slots[s].as_mut().and_then(|f| f.fenster.as_mut()) {
+            let (ax, ay, _, _) = f.clientbox(&skin);
+            f.zeichenflaeche = r.map(|(x, y, bw, bh)| (ax + x, ay + y, bw, bh));
+        }
+    });
 }
 
 /// Funktion 37.6: eigenen Zeiger löschen.
@@ -1440,6 +1454,11 @@ pub mod eingabe {
     /// Fenster unter (x, y) am Kopf: Slot (Titelleiste ziehen).
     pub fn kopf_bei(x: i32, y: i32) -> Option<usize> {
         kern_abschnitt(|| fenster::mit_welt(|w| w.kopf_bei(x, y)))
+    }
+
+    /// Liegt (x, y) in einer Zeichenfläche (`zeichenflaeche_setzen`)?
+    pub fn zeichenflaeche_bei(x: i32, y: i32) -> bool {
+        kern_abschnitt(|| fenster::mit_welt(|w| w.zeichenflaeche_bei(x, y)))
     }
 
     /// Fenster nach vorne holen und aktivieren (Titelleiste berührt).

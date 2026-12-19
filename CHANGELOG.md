@@ -3,6 +3,32 @@
 ## Unreleased
 
 - **Taskbar:** Settings → Display can show free system PSRAM and free program-pool space. The values update once per second; `--` means unavailable. Free space can be fragmented, and the pool figure does not include free memory inside running programs.
+- **Unit converter:** length, mass, temperature, volume (US), area, speed, data (kB and KiB) and time. Type a value on the big keypad, tap a unit to switch to the next one, *Swap* turns the direction around; a line shows what one unit is worth. In *Start → More programs*. It remembers the last area and units.
+- **File manager:** a copy that fails (storage full, read error) no longer leaves a cut-off file or half a folder behind; the recycle bin keeps the origin of all entries, however many.
+- **Image viewer:** *1:1* now also shows small images at their real size.
+- **App store:** says so when the choice cannot be saved.
+- **Calculator:** rounding leftovers like 0.3 − 0.1 − 0.2 show 0; ± after an operator starts a negative number; a digit after % starts a new number.
+- **Notes:** files that are not UTF-8 open read-only instead of being damaged on save; Windows line endings are kept; closing with unsaved text asks first.
+- **Weather:** a missing value in the forecast no longer shifts the following days.
+- **Clock:** a paused timer keeps its remaining time when adjusted; setting the alarm past the current minute no longer rings at once.
+- **Paint:** filling an area that already has the colour no longer uses up an undo step.
+- **Clock:** the stopwatch keeps at most 99 laps (longer numbers did not fit the list).
+- **Solitaire:** *Undo* now also works while the game finishes itself at the end; finishing continues after your next move.
+
+## 1.2 (2026-12-18)
+
+- **Paint:** draw with your finger in eight colours and three brush sizes, with an eraser, a fill bucket, undo (four steps) and *Save* as PNG to `Zeichnungen` on the microSD card (internal flash without a card). The canvas starts drawing as soon as the finger touches it.
+- **Number Slide:** a 4 × 4 sliding number puzzle (swipe or arrow keys, best score kept), in *Start → Games*.
+- **Mine Field:** 14 × 8 fields with 18 mines; tap to open (the first tap is always safe), hold to place a flag, or switch *Tap: flag* on. In *Start → Games*.
+- **Sudoku:** a new puzzle every time with exactly one solution, three levels, a big number pad, hints, and conflicts shown in red. In *Start → Games*.
+- **Four in a Row:** 7 × 6 against the computer, three levels; who starts alternates. In *Start → Games*.
+- **Snake:** swipe, tap beside the head or use the arrow keys; the snake grows and speeds up with every apple, best score kept. In *Start → Games*.
+- **Pairs:** a memory game with 24 cards showing system icons; fewest moves kept. In *Start → Games*.
+- **Solitaire:** Klondike (draw one) for the finger: tap a card, then where it goes; tap it twice to place it automatically. Undo, auto-finish at the end, best time kept. In *Start → Games*.
+- **Clock:** new *Stopwatch* tab with tenths of a second and lap times.
+- The firmware is about 165 KB smaller: the standard library no longer carries code to turn stack traces into function names (the boards have no debug information to look them up).
+- The start menu keeps at most 15 entries; programs that do not fit move to the front of *More programs* (their desktop icon stays).
+- For programs: `sys::zeichenflaeche_setzen` marks a drawing area where a finger drags right away instead of scrolling.
 
 ## 1.1 (2026-12-14)
 

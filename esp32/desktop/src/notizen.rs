@@ -40,7 +40,7 @@ pub const KNOPF_H: i32 = 40;
 /// Grösste Datei, die sich bearbeiten lässt; grössere nur lesen (sonst
 /// würde „Speichern“ sie gekürzt zurückschreiben); der Text liegt als
 /// `Vec<char>` (4 Byte je Zeichen) im Heap des Programms, Tippen endet
-/// ebenfalls bei 64 K Zeichen.
+/// ebenfalls bei 64 KB (in UTF-8 gerechnet).
 const MAX_DATEI: usize = 64 * 1024;
 
 const K_NEU: u32 = 2;
@@ -68,8 +68,10 @@ struct Zustand {
     fokus: bool,
     /// erste sichtbare Notiz der Liste (Wischen blättert)
     oben: usize,
-    /// Datei zu gross: nur lesen
+    /// Datei zu gross oder kein UTF-8: nur lesen
     nur_lesen: bool,
+    /// Datei hatte Windows-Zeilenenden (CRLF): beim Speichern wieder so
+    crlf: bool,
     /// Ungespeichertes verwerfen: erst beim zweiten Antippen desselben Knopfs
     verwerfen: Option<u32>,
 }
@@ -112,8 +114,19 @@ fn notizen_lesen(ordner: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Wie eine Datei gelesen wurde.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Gelesen {
+    Ganz,
+    /// grösser als `MAX_DATEI`: abgeschnitten
+    Abgeschnitten,
+    /// kein gültiges UTF-8 (z. B. Windows-1252): Ersatzzeichen beim Lesen,
+    /// Speichern würde die Datei verändern
+    KeinUtf8,
+}
+
 /// Datei ganz lesen (UTF-8, Fehler ersetzt).
-fn datei_lesen(pfad: &str) -> Option<(String, bool)> {
+fn datei_lesen(pfad: &str) -> Option<(String, Gelesen)> {
     let mut v = Vec::new();
     let mut puffer = vec![0u8; 4096];
     loop {
@@ -128,10 +141,28 @@ fn datei_lesen(pfad: &str) -> Option<(String, bool)> {
         // grösser als MAX_DATEI: abgeschnitten (zweiter Wert), nur lesen
         if v.len() > MAX_DATEI {
             v.truncate(MAX_DATEI);
-            return Some((String::from_utf8_lossy(&v).into_owned(), true));
+            return Some((String::from_utf8_lossy(&v).into_owned(), Gelesen::Abgeschnitten));
         }
     }
-    Some((String::from_utf8_lossy(&v).into_owned(), false))
+    Some(text_aus_bytes(v))
+}
+
+fn text_aus_bytes(v: Vec<u8>) -> (String, Gelesen) {
+    match String::from_utf8(v) {
+        Ok(s) => (s, Gelesen::Ganz),
+        Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), Gelesen::KeinUtf8),
+    }
+}
+
+/// Inhalt zum Speichern (mit CRLF, wenn die Datei sie hatte).
+fn inhalt(text: &[char], crlf: bool) -> String {
+    let s: String = text.iter().collect();
+    if crlf { s.replace('\n', "\r\n") } else { s }
+}
+
+/// Grösse des Textes in Byte (UTF-8), wie er gespeichert würde.
+fn bytes(text: &[char]) -> usize {
+    text.iter().map(|c| c.len_utf8()).sum()
 }
 
 /// Name aus der ersten Zeile: höchstens 24 Zeichen, nur unbedenkliche.
@@ -213,7 +244,7 @@ fn zeichnen(z: &Zustand) {
     knopf(K_TEXT | 0x4000_0000, TEXT_X, TEXT_Y, TEXT_W, TEXT_H, 0xFFFFFF);
     text_zeichnen(z);
     if let Some((s, f)) = &z.status {
-        let s: String = s.chars().take(70).collect();
+        let s: String = s.chars().take((TEXT_W / ZEICHEN_B) as usize).collect();
         text(TEXT_X, TEXT_Y + TEXT_H + 8, &s, *f);
     }
     sys::neuzeichnen(2);
@@ -242,13 +273,18 @@ fn text_zeichnen(z: &Zustand) {
 
 fn oeffnen(z: &mut Zustand, name: &str) {
     match datei_lesen(&verbinden(&z.ordner, name)) {
-        Some((s, abgeschnitten)) => {
+        Some((s, gelesen)) => {
+            z.crlf = s.contains("\r\n");
             z.text = s.chars().filter(|&c| c != '\r').collect();
             z.marke = z.text.len();
             z.name = Some(name.into());
             z.geaendert = false;
-            z.nur_lesen = abgeschnitten;
-            z.status = abgeschnitten.then(|| (t("File too large (over 64 KB) - read only", "Datei zu gross (über 64 KB) - nur lesen").to_string(), 0xB03020));
+            z.nur_lesen = gelesen != Gelesen::Ganz;
+            z.status = match gelesen {
+                Gelesen::Ganz => None,
+                Gelesen::Abgeschnitten => Some((t("File too large (over 64 KB) - read only", "Datei zu gross (über 64 KB) - nur lesen").to_string(), 0xB03020)),
+                Gelesen::KeinUtf8 => Some((t("Not UTF-8 text - read only", "Kein UTF-8-Text - nur lesen").to_string(), 0xB03020)),
+            };
         }
         None => z.status = Some((format!("{} {name}", t("Cannot open", "Nicht zu öffnen:")), 0xB03020)),
     }
@@ -273,7 +309,7 @@ fn speichern(z: &mut Zustand) {
         }
     };
     let pfad = verbinden(&z.ordner, &name);
-    let inhalt: String = z.text.iter().collect();
+    let inhalt = inhalt(&z.text, z.crlf);
     let (c, _) = datei::erstellen(&pfad, inhalt.as_bytes());
     if c != datei::OK {
         z.status = Some((format!("{} ({})", t("Save failed", "Speichern fehlgeschlagen"), dateimanager::fehlertext(c)), 0xB03020));
@@ -314,12 +350,16 @@ fn taste(z: &mut Zustand, code: u32) -> bool {
                 z.marke = (z.marke + 1).min(z.text.len());
                 return true;
             }
+            // übrige Sondertasten (hoch/runter, Pos1/Ende, Entf …) sind
+            // keine Zeichen
+            0xB1..=0xB9 => return false,
             c if c >= 32 => char::from_u32(kern::schrift::cp866_zu_uni(c as u8)),
             _ => None,
         }
     };
     match zeichen {
-        Some(c) if z.text.len() < 64 * 1024 => {
+        // Grenze in Byte wie beim Öffnen (Umlaute zählen doppelt)
+        Some(c) if bytes(&z.text) + c.len_utf8() <= MAX_DATEI => {
             z.text.insert(z.marke, c);
             z.marke += 1;
             z.geaendert = true;
@@ -345,7 +385,7 @@ pub fn programm() {
     } else {
         (standard_ordner(), None)
     };
-    let mut z = Zustand { notizen: notizen_lesen(&ordner), ordner, name: None, text: Vec::new(), marke: 0, geaendert: false, status: None, fokus: false, oben: 0, nur_lesen: false, verwerfen: None };
+    let mut z = Zustand { notizen: notizen_lesen(&ordner), ordner, name: None, text: Vec::new(), marke: 0, geaendert: false, status: None, fokus: false, oben: 0, nur_lesen: false, crlf: false, verwerfen: None };
     // Ereignisse: Neuzeichnen, Tasten, Knöpfe, Maus (Wischen = Scrollen)
     sys::maske(0x27);
     if let Some(n) = datei_name {
@@ -380,6 +420,14 @@ pub fn programm() {
             3 => {
                 let id = sys::knopf_id() >> 8;
                 match id {
+                    1 if z.geaendert && !z.nur_lesen && z.verwerfen != Some(1) => {
+                        // Schliessen verwirft Ungespeichertes erst beim zweiten Tipp
+                        z.verwerfen = Some(1);
+                        z.status = Some((t("Not saved - tap X again to close", "Nicht gespeichert - nochmal X zum Schliessen").into(), 0xB03020));
+                        // Tastatur zu, sonst verdeckt sie die Warnung
+                        sys::textfeld_fokus(false);
+                        z.fokus = false;
+                    }
                     1 => {
                         sys::textfeld_fokus(false);
                         return;
@@ -388,10 +436,14 @@ pub fn programm() {
                         // Ungespeichertes nicht stillschweigend verwerfen
                         z.verwerfen = Some(id);
                         z.status = Some((t("Not saved - tap again to discard", "Nicht gespeichert - nochmal tippen zum Verwerfen").into(), 0xB03020));
+                        // Tastatur zu, sonst verdeckt sie die Warnung
+                        sys::textfeld_fokus(false);
+                        z.fokus = false;
                     }
                     K_NEU => {
                         z.verwerfen = None;
                         z.nur_lesen = false;
+                        z.crlf = false;
                         z.name = None;
                         z.text.clear();
                         z.marke = 0;
@@ -412,6 +464,7 @@ pub fn programm() {
                         z.fokus = false;
                     }
                     K_TEXT => {
+                        z.verwerfen = None;
                         // Tastatur auf, ohne den Text zu verdecken
                         sys::textfeld_fokus(true);
                         z.fokus = true;
@@ -442,5 +495,22 @@ pub fn programm() {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kodierung_und_zeilenenden() {
+        assert_eq!(text_aus_bytes("Grüsse\r\nZeile".into()), ("Grüsse\r\nZeile".to_string(), Gelesen::Ganz));
+        // „ä“ in Windows-1252 (0xE4) ist kein UTF-8: nur lesen
+        let (s, g) = text_aus_bytes(b"K\xE4se".to_vec());
+        assert_eq!((s.as_str(), g), ("K\u{FFFD}se", Gelesen::KeinUtf8));
+        let text: Vec<char> = "a\nb\n".chars().collect();
+        assert_eq!(inhalt(&text, true), "a\r\nb\r\n");
+        assert_eq!(inhalt(&text, false), "a\nb\n");
+        assert_eq!(bytes(&"aä€".chars().collect::<Vec<_>>()), 1 + 2 + 3);
     }
 }

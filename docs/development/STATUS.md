@@ -1,6 +1,6 @@
 # STATUS – ESP32-OS
 
-Stand: 13.12.2026 (neuester Eintrag direkt unten) – **Gesamtauftrag 24.11.** (ersetzt den vom 23.11.
+Stand: 19.12.2026 (neuester Eintrag direkt unten) – **Gesamtauftrag 24.11.** (ersetzt den vom 23.11.
 nachts): Teil A erledigt (v1.0.2 veröffentlicht), Teil B Browser, Teil C
 v1.1 (Konsole, WLAN 6, Standby), Teil D Vorsprung (Absturzschutz,
 Dateimanager, Shell, Medienplayer, App-Store); nach B, C, D je eine
@@ -8,6 +8,109 @@ Stabilitätsrunde und ein Release-Vorschlag. Plan: PLAN.md, „Gesamtauftrag
 24.11.“ und Abschnitte I–L.
 Repo: dieser Ordner, Branch `esp32-os`; öffentlich wird nur `main`
 gepflegt (eigener Anfangscommit, siehe CLAUDE.md).
+
+## 19.12. (Nacht) – Z12 Umrechner
+
+- Nutzer schläft („wähle einfach die logischste und beste Wahl“), Wunsch:
+  wenig Lärm → Builds und Tests nur noch mit 2 Kernen und niedrigster
+  Priorität (`CARGO_BUILD_JOBS=2`, Prozess „Idle“).
+- Z12 Umrechner neu (8 Bereiche), am PC und auf beiden Boards geprüft;
+  beide Boards laufen mit dieser Firmware (normal, ohne Autopilot).
+- Z13 Solitär: „Zurück“ wirkt jetzt auch beim selbsttätigen Abräumen
+  (Touch-Test mit Gegenprobe). Z14 Umrechner merkt sich Bereich und
+  Einheiten (Board-Test Guition). Beide Boards laufen mit dem Stand von
+  Z14 (Waveshare 94,0 %, Guition 96,1 % des Update-Slots).
+- Z15/Z16: Fehlersuche (Subagent, nur gelesen) in Spielen und
+  Alltagsprogrammen, Befunde behoben (Malen, Stoppuhr, Rechner, Notizen,
+  Wetter, Uhr), je mit Touch-Test; zwei Befunde trafen nicht zu (leere
+  Ortssuche, doppelter Wecker bei der Zeitumstellung). Beide Boards laufen
+  mit dem Stand von Z16 (Waveshare 94,1 %, Guition 96,1 %).
+- Z17: Fehlersuche in Dateimanager, Musik, Bildbetrachter, Einstellungen,
+  Taskmanager, App-Store, konfig – kein Datenverlust an Nutzerdateien;
+  behoben: halbe Kopie bei Fehler, Papierkorb-Herkunft über 64 KB,
+  „1:1“ bei kleinen Bildern, Speicherfehler im App-Store, Textbreiten.
+  Beide Boards laufen mit dem Stand von Z17.
+- PR 6: Antwortentwurf gegen den echten Diff geprüft (alle Aussagen
+  stimmen), aber **nicht gepostet** – öffentlicher Kommentar im Namen des
+  Nutzers mit meinem Wortlaut, wartet auf sein OK.
+
+## 19.12. – C2 gestrichen, PR 6 Antwort entworfen
+
+- **C2 WLAN 6 gestrichen** (Nutzer: „Nein das lassen wir weg“): keine
+  eigene C6-Firmware; Eintrag unter „Abweichungen“ in PLAN.md.
+- PR 6: Nutzer will eine Antwort an den Autor; Entwurf (Aufteilung,
+  Wirkung auf alle Boards, Absicherung, Lizenzen, Nachweise) liegt dem
+  Nutzer vor, gepostet wird erst nach seinem OK.
+- N1 (Cookie-Fix): noch keine Antwort von NetSurf; Veröffentlichung wie
+  geplant spätestens 23.12.
+
+## 18.12. (abends) – Z11 Solitär, PR 6 gelesen
+
+- **Release v1.2 veröffentlicht** (Nutzer 18.12.: „Ja pushe es und mache
+  weiter“): Paket nach den letzten Tests neu gebaut, Release-Prüfung
+  sauber, Starttest beider Boards mit genau diesen Dateien (beide laufen
+  jetzt damit), Tag `v1.2` auf dem Release-Commit von `main`, Web-Flasher
+  neu veröffentlicht.
+- Update über WLAN am Guition aus dem veröffentlichten Release geprüft:
+  Testabbild „1.1“ findet v1.2, lädt und prüft 5 844 816 Byte in 57 s,
+  startet aus esp32os_b; Inhalt bitgleich mit `guition-esp32os.bin`
+  (`docs/nachweise/v12/update_guition_1.1_auf_1.2.txt`). Das Guition läuft
+  jetzt mit 1.2 aus Platz B.
+- Touch-Tests nachgeholt: Paare gewinnen, Sudoku ganz lösen, Rekord der
+  Schlange (feste Saat, je 3 × grün).
+- Z11 Solitär (Klondike) neu, am PC und auf beiden Boards geprüft;
+  Guition jetzt 95,9 % des Update-Slots (~250 KB frei).
+- PR 6 (Waveshare LCD-X 10.1") nur lokal gelesen, nichts gepostet:
+  Board-Teil sauber hinter einem Feature, FTP-Server und Speicher-Seite
+  wirken aber auf alle Boards; offene Fragen zu Sicherheit und Lizenzen
+  (Einzelheiten nur lokal); Tests/Firmware-Bau nicht belegt. Empfehlung an
+  den Nutzer: aufteilen (Board / FTP / Sensor). Entscheidung beim Nutzer.
+
+## 18.12. (später) – Z4–Z8: Sudoku, Vier in einer Reihe, Stoppuhr, Schlange, Paare
+
+- Nutzer: „Mache weiter“, dann Ziel „weiter machen, bis dir nichts mehr
+  zur Verbesserung einfällt“.
+- Neu (alle Startmenü → Spiele, ausser der Stoppuhr): Z4 Sudoku (eindeutige
+  Rätsel, drei Stufen, Hinweis), Z5 Vier in einer Reihe gegen den Computer
+  (Alpha-Beta, drei Stufen), Z6 Stoppuhr als vierter Reiter der Uhr
+  (Runden), Z7 Schlange (Wischen/Tippen/Pfeile, Rekord), Z8 Paare
+  (Gedächtnisspiel mit Systemsymbolen, Bestwert).
+- Alle am PC per Finger getestet (eigene Touch-Tests), an keinem Board
+  (keins angesteckt) – Abweichung in PLAN.md.
+- Grösse mit Z1–Z8: Waveshare 5 983 504 Byte (96,1 %), Guition
+  5 986 432 Byte (98,2 % des Update-Slots, ~108 KB frei). Weitere grosse
+  Programme nur, wenn vorher Platz gespart wird.
+- Review (Subagent) ohne harte Fehler, Befunde behoben; voller Testlauf
+  FEHLER=0 (64 desktop 123 Tests).
+- Z9: Firmware ohne Namensauflösung der Stapelspuren (std-Feature
+  `backtrace-trace-only`): −168 KB, Guition 95,5 % (276 KB frei), Waveshare
+  93,4 %.
+- Abends beide Boards angesteckt (Waveshare COM3, Guition COM6): Board-Test
+  Z10 per Autopilot – alle neuen Programme und die Stoppuhr laufen auf
+  beiden Boards, `absturz_test` wird mit der Z9-Firmware sauber gemeldet,
+  System läuft weiter. Nachweise in `docs/nachweise/z/`. Danach normale
+  Firmware auf beiden Boards. Abweichungen zu Z1–Z9 damit erledigt.
+- Test `bildschirmfoto_per_uhr_und_menue` vergleicht die Pixel bis zu 2 s
+  lang statt einmal (war einmal rot während eines Neuzeichnens).
+
+## 18.12. – Z: Malen, Zahlenschieber, Minenfeld
+
+- Nutzer: frei das OS verbessern, „coole Sachen“ hinzufügen.
+- Z1 Malen (Desktop-Symbol) und Z2 Zahlenschieber (Startmenü → Spiele),
+  dazu im Kern `sys::zeichenflaeche_setzen` (Finger malt sofort statt zu
+  wischen). PC-Touch-Tests und Waveshare-Autopilot grün; Guition noch
+  nicht geprüft (nicht angesteckt, Abweichung).
+- Board-Test hat eine Datei auf der SD-Karte des Waveshare angelegt:
+  `/sd0/1/Zeichnungen/Zeichnung_2026-12-18_13-34-31.png` (nur neu
+  angelegt, nichts überschrieben). Waveshare läuft wieder mit normaler
+  Firmware (94,6 % der Partition).
+- Danach (Waveshare abgesteckt): Z1b Füllen in Malen, Z3 Minenfeld – am
+  PC per Finger geprüft, am Board noch offen. Startmenü höchstens 15
+  Einträge (Malen am Board unter „Mehr Programme“).
+- Grösse mit Z1–Z3: Waveshare 5 911 136 Byte (94,9 % von 6 225 920),
+  Guition 5 914 192 Byte (97,0 % des Update-Slots 0x5D0000, 180 KB
+  frei) – beim Guition wird es eng für weitere grosse Programme.
+- PR 6 (Waveshare LCD-X, fremder Beitrag) noch nicht geprüft.
 
 ## 14.12. – Y9, Y10 erledigt; Release 1.1
 

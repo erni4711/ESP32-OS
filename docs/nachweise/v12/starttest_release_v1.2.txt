@@ -1,0 +1,16 @@
+Starttest mit den Release-Dateien v1.2 (18.12.2026), aufgespielt per espflash write-bin nach manifest.json bzw. guition-manifest.json
+== Waveshare (COM3)
+I (1893) app_init: App version:      esp32os-waveshare
+I (2025) pudding_p4: Programm „esp32os_a“, Startziel Konsole
+I (2722) pudding_fw::slots: Programm „esp32os_a“ als gültig markiert (schon gültig, Code 0)
+I (2738) pudding_p4: [debug] Bildwächter: erstes Bild mit Fenster bei 16 ms (vorher nichts gezeigt)
+I (4258) pudding_fw::wlan: WLAN: Transport zum C6 bereit, WLAN gestartet in 2066 ms, interner RAM frei 297 → 217 KB
+I (11425) pudding_fw::wlan: WLAN: verbunden in 4538 ms, IP (lokal), Signal -41 dBm, Kanal 6, PHY 802.11ax (HE) (laut Zugangspunkt, C6 kann 802.11ax)
+== Guition (COM6)
+I (1603) pudding_p4: Programm „esp32os_a“, Startziel Konsole
+I (1545) app_init: App version:      esp32os-guition
+I (1557) pudding_p4: Programm „esp32os_a“, Startziel Konsole
+I (1990) pudding_fw::slots: Programm „esp32os_a“ als gültig markiert (schon gültig, Code 0)
+I (2003) pudding_p4: [debug] Bildwächter: erstes Bild mit Fenster bei 14 ms (vorher nichts gezeigt)
+I (3735) pudding_fw::wlan: WLAN: Transport zum C6 bereit, WLAN gestartet in 2066 ms, interner RAM frei 296 → 215 KB
+I (7899) pudding_fw::wlan: WLAN: verbunden, IP (lokal), Signal -68 dBm, Kanal 6, PHY 802.11ax (HE) (ausgehandelt)

@@ -1,9 +1,9 @@
 //! A3: Uhr mit Wecker und Timer (Auftrag Abschnitt 5).
 //!
-//! Drei Reiter: „Uhr“ (Uhrzeit gross, Datum, Wecker-Stand), „Wecker“
+//! Vier Reiter: „Uhr“ (Uhrzeit gross, Datum, Wecker-Stand), „Wecker“
 //! (Stunde/Minute mit grossen +/−-Tasten, an/aus – gespeichert in den
-//! Einstellungen) und „Timer“ (Minuten/Sekunden, Start/Pause,
-//! Zurücksetzen). Läuft der Timer ab oder ist die Weckzeit erreicht,
+//! Einstellungen), „Timer“ (Minuten/Sekunden, Start/Pause,
+//! Zurücksetzen) und „Stoppuhr“ (Zehntelsekunden, Runden; Z6 18.12.). Läuft der Timer ab oder ist die Weckzeit erreicht,
 //! klingelt die Uhr: grosser „Stopp“-Knopf, Signalton jede Sekunde
 //! (höchstens eine Minute lang).
 //!
@@ -23,7 +23,7 @@ pub const FH: i32 = 306;
 const IW: i32 = FW - 10;
 
 /// Knöpfe
-pub const K_REITER: u32 = 2; // 2, 3, 4
+pub const K_REITER: u32 = 2; // 2, 3, 4, 5
 pub const K_STOPP: u32 = 10;
 pub const K_STUNDE_PLUS: u32 = 11;
 pub const K_STUNDE_MINUS: u32 = 12;
@@ -36,8 +36,10 @@ pub const K_T_SEK_PLUS: u32 = 22;
 pub const K_T_SEK_MINUS: u32 = 23;
 pub const K_T_START: u32 = 24;
 pub const K_T_ZURUECK: u32 = 25;
+pub const K_S_START: u32 = 30;
+pub const K_S_RUNDE: u32 = 31;
 
-/// Reiter: x = 6 + i · 128, Breite 122.
+/// Reiter: x = 6 + i · 96, Breite 92.
 const REITER_Y: i32 = 6;
 const REITER_H: i32 = 36;
 /// Grosse Ziffern „HH:MM“ (Schrift ×4: 32 × 64 je Zeichen)
@@ -52,7 +54,10 @@ const RECHTS_W: i32 = 146;
 
 /// Was klingelt: 0 nichts, 1 Wecker, 2 Timer.
 pub static KLINGELN: AtomicU8 = AtomicU8::new(0);
-/// Minute (lokal, seit 1970), in der der Wecker zuletzt geklingelt hat.
+/// Minute (lokal, seit 1970), in der der Wecker zuletzt geklingelt hat –
+/// oder in der er gestellt wurde (die laufende Minute klingelt dann nicht).
+/// Beim Zurückstellen der Uhr im Herbst wiederholt sich die lokale Minute,
+/// der Wecker klingelt also auch dann nur einmal.
 static WECKER_MINUTE: AtomicU32 = AtomicU32::new(0);
 /// Zuletzt gezeichneter Haupttext (für Tests und das Board-Log).
 static ZULETZT: crate::Textmerker = crate::Textmerker::neu();
@@ -69,7 +74,7 @@ fn anzeige_merken(s: &str) {
 /// Lage eines Knopfs (x, y, Breite, Höhe; Arbeitsbereich des Fensters).
 pub fn knopf_lage(k: u32) -> (i32, i32, i32, i32) {
     match k {
-        2..=4 => (6 + (k - K_REITER) as i32 * 128, REITER_Y, 122, REITER_H),
+        2..=5 => (6 + (k - K_REITER) as i32 * 96, REITER_Y, 92, REITER_H),
         K_STOPP => (IW / 2 - 110, 130, 220, 80),
         K_STUNDE_PLUS | K_T_MIN_PLUS => (ZIFFERN_X, PLUS_Y, 64, PM_H),
         K_STUNDE_MINUS | K_T_MIN_MINUS => (ZIFFERN_X, MINUS_Y, 64, PM_H),
@@ -77,6 +82,8 @@ pub fn knopf_lage(k: u32) -> (i32, i32, i32, i32) {
         K_MINUTE_MINUS | K_T_SEK_MINUS => (ZIFFERN_X + 96, MINUS_Y, 64, PM_H),
         K_WECKER_AN | K_T_START => (RECHTS_X, 76, RECHTS_W, 56),
         K_T_ZURUECK => (RECHTS_X, 144, RECHTS_W, 56),
+        K_S_START => (IW / 2 - 186, 140, 180, 56),
+        K_S_RUNDE => (IW / 2 + 6, 140, 180, 56),
         _ => (0, 0, 0, 0),
     }
 }
@@ -193,14 +200,68 @@ impl Timer {
         if self.ende_ns.is_some() {
             return;
         }
+        let alt = self.soll_s;
         self.soll_s = (self.soll_s as i32 + delta_s).clamp(0, 99 * 60 + 59) as u32;
-        self.rest_ms = u64::from(self.soll_s) * 1000;
+        let voll = u64::from(alt) * 1000;
+        // angehalten (Rest unter der Dauer): der Rest ändert sich um dasselbe
+        // (03:20 von 05:00, +1 min → 04:20 statt neu 06:00); fällt er auf 0,
+        // beginnt er neu mit der ganzen Dauer
+        let rest = if self.rest_ms < voll {
+            (self.rest_ms as i64 + (i64::from(self.soll_s) - i64::from(alt)) * 1000).max(0) as u64
+        } else {
+            0
+        };
+        self.rest_ms = if rest > 0 { rest } else { u64::from(self.soll_s) * 1000 };
     }
+}
+
+/// Stoppuhr: Zeit bis zum letzten Anhalten, Start (läuft), Runden
+/// (Gesamtzeit beim Drücken von „Runde“).
+#[derive(Default)]
+struct Stoppuhr {
+    bisher_ns: u64,
+    seit_ns: Option<u64>,
+    runden: Vec<u64>,
+}
+
+impl Stoppuhr {
+    fn stand_ns(&self, jetzt_ns: u64) -> u64 {
+        self.bisher_ns + self.seit_ns.map_or(0, |s| jetzt_ns.saturating_sub(s))
+    }
+
+    fn start_stopp(&mut self, jetzt_ns: u64) {
+        match self.seit_ns.take() {
+            Some(s) => self.bisher_ns += jetzt_ns.saturating_sub(s),
+            None => self.seit_ns = Some(jetzt_ns),
+        }
+    }
+
+    /// Läuft sie: Runde merken (höchstens `RUNDEN_MAX`); steht sie: auf null.
+    fn runde_zurueck(&mut self, jetzt_ns: u64) {
+        if self.seit_ns.is_some() {
+            if self.runden.len() < RUNDEN_MAX {
+                self.runden.push(self.stand_ns(jetzt_ns));
+            }
+        } else {
+            *self = Stoppuhr::default();
+        }
+    }
+}
+
+/// Höchstens 99 Runden: „99. MM:SS.z“ (11 Zeichen) passt in eine Spalte
+/// der Rundenliste (96 px), eine dreistellige Nummer nicht mehr.
+const RUNDEN_MAX: usize = 99;
+
+/// „MM:SS.z“ (Zehntel abgeschnitten).
+fn stoppuhr_text(ns: u64) -> String {
+    let z = ns / 100_000_000;
+    format!("{:02}:{:02}.{}", z / 600, z / 10 % 60, z % 10)
 }
 
 struct Zustand {
     reiter: u32,
     timer: Timer,
+    stoppuhr: Stoppuhr,
     /// Klingeln: seit (zeit_ns) und letzter Ton
     klingeln_seit: Option<u64>,
     letzter_ton: u64,
@@ -236,7 +297,8 @@ fn anzeige_text(z: &Zustand, jetzt_ns: u64) -> String {
             let (m, _) = wecker();
             format!("{:02}:{:02}", m / 60, m % 60)
         }
-        _ => z.timer.text(jetzt_ns),
+        2 => z.timer.text(jetzt_ns),
+        _ => stoppuhr_text(z.stoppuhr.stand_ns(jetzt_ns)),
     }
 }
 
@@ -249,10 +311,11 @@ fn zeichnen(z: &mut Zustand) {
         sys::neuzeichnen(2);
         return;
     }
-    let namen = [kern::sprache::t("Clock", "Uhr"), kern::sprache::t("Alarm", "Wecker"), "Timer"];
+    // vier Reiter: Beschriftung einfach gross (zweifach passt „Stoppuhr“ nicht)
+    let namen = [kern::sprache::t("Clock", "Uhr"), kern::sprache::t("Alarm", "Wecker"), "Timer", kern::sprache::t("Stopwatch", "Stoppuhr")];
     for (i, n) in namen.iter().enumerate() {
         let aktiv = z.reiter == i as u32;
-        knopf(K_REITER + i as u32, n, if aktiv { 0x3A7BD5 } else { 0xD8D8D8 }, if aktiv { 0xFFFFFF } else { 0x202020 }, 2);
+        knopf(K_REITER + i as u32, n, if aktiv { 0x3A7BD5 } else { 0xD8D8D8 }, if aktiv { 0xFFFFFF } else { 0x202020 }, 1);
     }
     match z.reiter {
         0 => {}
@@ -264,6 +327,22 @@ fn zeichnen(z: &mut Zustand) {
             let (_, an) = wecker();
             let t = if an { kern::sprache::t("On", "An") } else { kern::sprache::t("Off", "Aus") };
             knopf(K_WECKER_AN, t, if an { 0x3A9D5A } else { 0xD8D8D8 }, if an { 0xFFFFFF } else { 0x202020 }, 2);
+        }
+        3 => {
+            let u = &z.stoppuhr;
+            let (a, b) = match (u.seit_ns.is_some(), u.bisher_ns > 0) {
+                (true, _) => (kern::sprache::t("Stop", "Stopp"), kern::sprache::t("Lap", "Runde")),
+                (false, true) => (kern::sprache::t("Resume", "Weiter"), kern::sprache::t("Reset", "Zurück")),
+                (false, false) => ("Start", kern::sprache::t("Reset", "Zurück")),
+            };
+            knopf(K_S_START, a, if u.seit_ns.is_some() { 0xD04030 } else { 0x3A9D5A }, 0xFFFFFF, 2);
+            knopf(K_S_RUNDE, b, 0xD8D8D8, 0x202020, 2);
+            // letzte acht Runden (neueste zuerst): Nummer und Rundenzeit
+            for (platz, (i, &gesamt)) in u.runden.iter().enumerate().rev().take(8).enumerate() {
+                let vorher = if i == 0 { 0 } else { u.runden[i - 1] };
+                let s = format!("{}. {}", i + 1, stoppuhr_text(gesamt - vorher));
+                text(8 + platz as i32 % 4 * 96, 206 + platz as i32 / 4 * 20, &s, 0x303030, 1);
+            }
         }
         _ => {
             knopf(K_T_MIN_PLUS, "+1m", 0xC9D6EA, 0x202020, 2);
@@ -307,6 +386,11 @@ fn anzeige_zeichnen(z: &mut Zustand, jetzt_ns: u64) {
             };
             text_mittig(0, IW, 210, &w, 0x505050, 1);
         }
+        3 => {
+            // Stoppuhr „MM:SS.z“ ×4 mittig über den Knöpfen
+            sys::rechteck(IW as u32, 56 << 16 | 72, 0xE8EAEE);
+            text_mittig(0, IW, 60, &s, 0x101010, 4);
+        }
         _ => {
             // „HH:MM“ bzw. „MM:SS“ ×4 zwischen den +/−-Tasten
             sys::rechteck((ZIFFERN_X as u32) << 16 | 160, (ZIFFERN_Y as u32) << 16 | 64, 0xE8EAEE);
@@ -333,7 +417,7 @@ fn nach_vorn() {
 
 /// Programm „uhr“.
 pub fn programm() {
-    let mut z = Zustand { reiter: 0, timer: Timer::default(), klingeln_seit: None, letzter_ton: 0, gezeichnet: String::new() };
+    let mut z = Zustand { reiter: 0, timer: Timer::default(), stoppuhr: Stoppuhr::default(), klingeln_seit: None, letzter_ton: 0, gezeichnet: String::new() };
     z.timer.stellen(5 * 60);
     loop {
         let e = sys::warte_ereignis_max(10);
@@ -348,7 +432,7 @@ pub fn programm() {
                         KLINGELN.store(0, Relaxed);
                         return;
                     }
-                    2..=4 => {
+                    2..=5 => {
                         z.reiter = id - K_REITER;
                         zeichnen(&mut z);
                     }
@@ -369,6 +453,11 @@ pub fn programm() {
                         };
                         if !konfig::wecker_setzen(m, an) {
                             sys::debug_text("Uhr: Wecker nicht gespeichert");
+                        }
+                        // beim Durchstellen über die aktuelle Uhrzeit nicht
+                        // sofort klingeln
+                        if let Some(l) = lokal_jetzt() {
+                            WECKER_MINUTE.store(l.div_euclid(60) as u32, Relaxed);
                         }
                         let (m, an) = wecker();
                         sys::debug_text(&format!("Uhr: Wecker {:02}:{:02} {}", m / 60, m % 60, if an { "an" } else { "aus" }));
@@ -400,6 +489,15 @@ pub fn programm() {
                             }
                             None => {}
                         }
+                        zeichnen(&mut z);
+                    }
+                    K_S_START | K_S_RUNDE => {
+                        if id == K_S_START {
+                            z.stoppuhr.start_stopp(jetzt);
+                        } else {
+                            z.stoppuhr.runde_zurueck(jetzt);
+                        }
+                        sys::debug_text(&format!("Uhr: Stoppuhr {} ({} Runden)", stoppuhr_text(z.stoppuhr.stand_ns(jetzt)), z.stoppuhr.runden.len()));
                         zeichnen(&mut z);
                     }
                     K_T_ZURUECK => {
@@ -468,5 +566,49 @@ mod tests {
         // während er läuft, lässt er sich nicht verstellen
         t.stellen(60);
         assert_eq!(t.soll_s, 10);
+        // angehalten bei 03:20 von 05:00: +1 min → 04:20 (Dauer 06:00)
+        let mut t = Timer::default();
+        t.stellen(5 * 60);
+        t.rest_ms = 200_000;
+        t.stellen(60);
+        assert_eq!((t.text(0), t.soll_s), ("04:20".to_string(), 360));
+        t.stellen(-10);
+        assert_eq!(t.text(0), "04:10");
+        // fällt der Rest auf 0: neu mit der ganzen Dauer
+        t.stellen(-5 * 60);
+        assert_eq!((t.text(0), t.soll_s), ("00:50".to_string(), 50));
+        let mut t = Timer::default();
+        t.stellen(60);
+        t.rest_ms = 5_000;
+        t.stellen(-10);
+        assert_eq!(t.text(0), "00:50", "Rest unter 0 → ganze Dauer");
+    }
+
+    #[test]
+    fn stoppuhr_runden_und_pause() {
+        let s = 1_000_000_000u64;
+        let mut u = Stoppuhr::default();
+        assert_eq!(stoppuhr_text(u.stand_ns(5 * s)), "00:00.0");
+        u.start_stopp(10 * s);
+        assert_eq!(stoppuhr_text(u.stand_ns(10 * s + 1_250_000_000)), "00:01.2");
+        u.runde_zurueck(13 * s);
+        u.runde_zurueck(20 * s);
+        assert_eq!(u.runden, [3 * s, 10 * s]);
+        // anhalten, 100 s Pause zählen nicht, weiter
+        u.start_stopp(20 * s);
+        assert_eq!(u.stand_ns(120 * s), 10 * s);
+        u.start_stopp(120 * s);
+        assert_eq!(stoppuhr_text(u.stand_ns(185 * s + 900_000_000)), "01:15.9");
+        // angehalten: „Zurück“ setzt alles auf null
+        u.start_stopp(130 * s);
+        u.runde_zurueck(131 * s);
+        assert_eq!((u.stand_ns(200 * s), u.runden.len()), (0, 0));
+        // höchstens 99 Runden
+        u.start_stopp(300 * s);
+        for i in 0..120 {
+            u.runde_zurueck(300 * s + i * s);
+        }
+        assert_eq!(u.runden.len(), RUNDEN_MAX);
+        assert!(format!("{}. {}", RUNDEN_MAX, stoppuhr_text(u.runden[RUNDEN_MAX - 1])).chars().count() * 8 < 96);
     }
 }

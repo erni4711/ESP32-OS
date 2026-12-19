@@ -1,0 +1,27 @@
+I (17968) pudding_p4: [debug] EXTREM: solitaer start
+I (21381) pudding_p4: [debug] Solitaer: Laeuft, Zuege 1, St 23, Ab 1, Zi 0/0/0/0, Wahl -
+I (22470) pudding_p4: [debug] Solitaer: Laeuft, Zuege 0, St 24, Ab 0, Zi 0/0/0/0, Wahl -
+I (23449) pudding_p4: [debug] Solitaer: Laeuft, Zuege 0, St 24, Ab 0, Zi 0/0/0/0, Wahl S3.3
+I (37391) pudding_p4: [debug] Solitaer: Laeuft, Zuege 0, St 24, Ab 0, Zi 0/0/0/0, Wahl -
+I (38348) pudding_p4: [debug] Solitaer: Laeuft, Zuege 1, St 23, Ab 1, Zi 0/0/0/0, Wahl -
+I (39428) pudding_p4: [debug] Solitaer: Laeuft, Zuege 2, St 22, Ab 2, Zi 0/0/0/0, Wahl -
+I (40411) pudding_p4: [debug] Solitaer: Laeuft, Zuege 3, St 21, Ab 3, Zi 0/0/0/0, Wahl -
+I (41495) pudding_p4: [debug] Solitaer: Laeuft, Zuege 3, St 21, Ab 3, Zi 0/0/0/0, Wahl A
+I (42423) pudding_p4: [debug] Solitaer: Laeuft, Zuege 3, St 21, Ab 3, Zi 0/0/0/0, Wahl -
+I (43460) pudding_p4: [debug] Solitaer: Laeuft, Zuege 3, St 21, Ab 3, Zi 0/0/0/0, Wahl S0.0
+I (44573) pudding_p4: [debug] Solitaer: Laeuft, Zuege 3, St 21, Ab 3, Zi 0/0/0/0, Wahl -
+I (45579) pudding_p4: [debug] Solitaer: Laeuft, Zuege 3, St 21, Ab 3, Zi 0/0/0/0, Wahl S1.1
+I (46443) pudding_p4: [debug] Solitaer: Laeuft, Zuege 3, St 21, Ab 3, Zi 0/0/0/0, Wahl -
+I (47626) pudding_p4: [debug] Solitaer: Laeuft, Zuege 3, St 21, Ab 3, Zi 0/0/0/0, Wahl S2.2
+I (48481) pudding_p4: [debug] Solitaer: Laeuft, Zuege 4, St 21, Ab 3, Zi 0/0/0/0, Wahl -
+I (49680) pudding_p4: [debug] Solitaer: Laeuft, Zuege 4, St 21, Ab 3, Zi 0/0/0/0, Wahl S3.3
+I (50621) pudding_p4: [debug] Solitaer: Laeuft, Zuege 4, St 21, Ab 3, Zi 0/0/0/0, Wahl -
+I (51682) pudding_p4: [debug] Solitaer: Laeuft, Zuege 4, St 21, Ab 3, Zi 0/0/0/0, Wahl S4.4
+I (52886) pudding_p4: [debug] Solitaer: Laeuft, Zuege 4, St 21, Ab 3, Zi 0/0/0/0, Wahl -
+I (53806) pudding_p4: [debug] Solitaer: Laeuft, Zuege 4, St 21, Ab 3, Zi 0/0/0/0, Wahl S5.6
+I (54921) pudding_p4: [debug] Solitaer: Laeuft, Zuege 4, St 21, Ab 3, Zi 0/0/0/0, Wahl -
+I (55761) pudding_p4: [debug] Solitaer: Laeuft, Zuege 4, St 21, Ab 3, Zi 0/0/0/0, Wahl S6.6
+I (56763) pudding_p4: [debug] Solitaer: Laeuft, Zuege 4, St 21, Ab 3, Zi 0/0/0/0, Wahl -
+I (70202) pudding_p4: [debug] EXTREM: solitaer neu
+I (70764) pudding_p4: [debug] Solitaer: Bereit, Zuege 0, St 24, Ab 0, Zi 0/0/0/0, Wahl -
+I (85608) pudding_p4: [debug] EXTREM: ablauf fertig

@@ -261,12 +261,15 @@ fn stabilitaetsrunde() {
     let _ = abstuerze();
     let mut l = Lauf { g: Gesten::default(), t: 5000, schritte: Vec::new() };
     menue_auf_zu(&mut l, 3);
+    // Ordner aus dem Menü selbst: Desktop-Programme stehen im Hauptmenü
+    // (bei vollem Menü vorne in „Mehr“), der Zahlenschieber bei den Spielen
+    let ordner_von = |p: &str| ["", "mehr", "spiele"].into_iter().find(|o| desktop::shell::menue_eintrag_mitte_in(o, p).is_some()).unwrap_or_else(|| panic!("{p} in keinem Ordner"));
     for a in anwendungen.iter().filter(|a| a.auf_desktop && !a.programm.starts_with('@')) {
-        programm(&mut l, "", a.programm);
+        programm(&mut l, ordner_von(a.programm), a.programm);
         menue_auf_zu(&mut l, 2);
     }
     for a in anwendungen.iter().filter(|a| !a.auf_desktop) {
-        programm(&mut l, "mehr", a.programm);
+        programm(&mut l, ordner_von(a.programm), a.programm);
         menue_auf_zu(&mut l, 1);
     }
     programm(&mut l, "system", "taskmanager");

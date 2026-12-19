@@ -116,6 +116,10 @@ pub struct Fenster {
     pub ebene: i32,
     /// Zeiger des Fensters (37.5); 0 = Standardpfeil.
     pub zeiger: u32,
+    /// Zeichenfläche (Fensterkoordinaten x, y, w, h): Ein Finger, der hier
+    /// aufsetzt, drückt sofort die linke Taste und zieht (kein Wischen/
+    /// Scrollen) – für Malprogramme (`sys::zeichenflaeche_setzen`).
+    pub zeichenflaeche: Option<(i32, i32, i32, i32)>,
     /// S5: Fenster mit Skin ohne Flag „relativ“ (KolibriOS-Programme, die in
     /// Fensterkoordinaten zeichnen und die Höhe der KolibriOS-Titelleiste
     /// annehmen): Inhalt um so viel nach unten, wie die Touch-Titelleiste
@@ -892,6 +896,15 @@ impl Welt {
         let im_kopf = matches!(f.stil, 3 | 4) && ly < self.skin.hoehe && f.ebene == 0;
         let auf_knopf = f.knoepfe.iter().any(|k| lx >= k.x && ly >= k.y && lx < k.x + k.w && ly < k.y + k.h);
         (im_kopf && !auf_knopf).then_some(s)
+    }
+
+    /// Liegt (x, y) in der Zeichenfläche des obersten Fensters an dieser
+    /// Stelle (und nicht auf einem Knopf)?
+    pub fn zeichenflaeche_bei(&self, x: i32, y: i32) -> bool {
+        let Some(f) = self.fenster_bei(x, y).and_then(|s| self.slots[s].as_ref()).and_then(|f| f.fenster.as_ref()) else { return false };
+        let (lx, ly) = (x - f.x, y - f.y);
+        let auf_knopf = f.knoepfe.iter().any(|k| lx >= k.x && ly >= k.y && lx < k.x + k.w && ly < k.y + k.h);
+        !f.minimiert && !auf_knopf && f.zeichenflaeche.is_some_and(|(zx, zy, zw, zh)| lx >= zx && ly >= zy && lx < zx + zw && ly < zy + zh)
     }
 
     /// Fenster um (dx, dy) verschieben (Titelleiste ziehen). Unbewegliche

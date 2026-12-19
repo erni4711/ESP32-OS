@@ -131,6 +131,36 @@ fn uhr_wecker_und_timer() {
     foto("a3_timer_klingelt");
     f.knopf(uhr::K_STOPP);
     bis(10, || uhr::KLINGELN.load(Relaxed) == 0 && anzeige_zuletzt() == "00:10", "Stopp → Timer wieder auf 00:10");
+    // Z16: angehalten, dann +1 min – der Rest wächst um 1 min (vorher
+    // sprang er auf die neue ganze Dauer 01:10)
+    f.knopf(uhr::K_T_START);
+    bis(10, || anzeige_zuletzt() == "00:07", "Timer läuft (2)");
+    f.knopf(uhr::K_T_START);
+    std::thread::sleep(Duration::from_millis(300));
+    let stand = anzeige_zuletzt();
+    assert!(stand.as_str() <= "00:07" && stand.as_str() >= "00:05", "angehalten bei {stand}");
+    f.knopf(uhr::K_T_MIN_PLUS);
+    let soll = format!("01:{}", &stand[3..]);
+    bis(10, || anzeige_zuletzt() == soll, "angehalten +1 min");
+    f.knopf(uhr::K_T_ZURUECK);
+    bis(10, || anzeige_zuletzt() == "01:10", "Zurücksetzen → ganze Dauer");
+
+    // Z6 Stoppuhr: Start, Runde, Stopp (Zeit steht), Weiter/Zurück
+    f.knopf(uhr::K_REITER + 3);
+    bis(10, || anzeige_zuletzt() == "00:00.0", "Stoppuhr-Reiter");
+    f.knopf(uhr::K_S_START);
+    bis(10, || anzeige_zuletzt().as_str() >= "00:01.0", "Stoppuhr läuft");
+    f.knopf(uhr::K_S_RUNDE);
+    std::thread::sleep(Duration::from_millis(500));
+    f.knopf(uhr::K_S_START);
+    std::thread::sleep(Duration::from_millis(300));
+    let stand = anzeige_zuletzt();
+    assert!(stand.as_str() >= "00:01.5", "Stand {stand}");
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(anzeige_zuletzt(), stand, "angehalten");
+    foto("z6_stoppuhr");
+    f.knopf(uhr::K_S_RUNDE);
+    bis(10, || anzeige_zuletzt() == "00:00.0", "Zurück auf null");
 
     // Wecker bei geschlossener Uhr: Fenster schliessen (Knopf 1)
     let schliessen = kern::kern_abschnitt(|| {
@@ -173,4 +203,23 @@ fn uhr_wecker_und_timer() {
     assert!(d.wach_halten());
     bis(10, || uhr::KLINGELN.load(Relaxed) == 0, "verwaistes Klingeln zurückgesetzt");
     assert!(!d.wach_halten());
+
+    // Z16: Wecker an, Minute über die aktuelle Uhrzeit (07:05) stellen –
+    // klingelt nicht sofort (vorher, sobald die Taskleiste prüfte)
+    uhr_stellen(7, 5, 5);
+    kern::starte_name("uhr").unwrap();
+    bis(10, || anzeige_zuletzt().starts_with("07:05:"), "Uhr wieder offen");
+    f.knopf(uhr::K_REITER + 1);
+    bis(10, || anzeige_zuletzt() == "07:00", "Wecker-Reiter (2)");
+    for i in 1..=6 {
+        f.knopf(uhr::K_MINUTE_PLUS);
+        let soll = format!("07:{i:02}");
+        bis(10, || anzeige_zuletzt() == soll, "Minute +");
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(uhr::KLINGELN.load(Relaxed), 0, "klingelt beim Stellen auf {soll}");
+    }
+    f.knopf(uhr::K_MINUTE_MINUS);
+    bis(10, || anzeige_zuletzt() == "07:05", "zurück auf 07:05");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(uhr::KLINGELN.load(Relaxed), 0, "gestellt auf die laufende Minute: klingelt erst morgen");
 }

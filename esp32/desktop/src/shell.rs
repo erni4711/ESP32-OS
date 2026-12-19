@@ -16,7 +16,7 @@ pub const MODUS_SCHLUESSEL: &str = "esp32os_modus";
 pub const LEISTE_H: i32 = 48;
 /// Name des Systems (Startbild, Info, Taskleiste).
 pub const NAME: &str = "ESP32-OS";
-pub const VERSION: &str = "1.1";
+pub const VERSION: &str = "1.2";
 
 /// Eintrag im Startmenü und auf dem Desktop.
 #[derive(Clone, Copy, Debug)]
@@ -149,6 +149,15 @@ pub fn symbol(i: usize, g: u32) -> Rgba {
         }
     });
     b
+}
+
+/// Symbol `i` in Grösse `g` nur im eigenen Heap, ohne den gemeinsamen
+/// Zwischenspeicher (für Programme wie „Paare“, die viele verschiedene
+/// Symbole zeigen – im System-Heap blieben sonst bis zu 20 Kopien liegen,
+/// Lecktest 18.12.).
+pub fn symbol_eigen(i: usize, g: u32) -> Rgba {
+    let b = symbol_entpacken(&erzeugt::SYMBOLE_32, i.min(erzeugt::SYMBOLE_ANZAHL - 1), 32);
+    if g == 32 { b } else { kolibri::libimg::skalieren(&b, g, g, true) }
 }
 
 /// Bild mit Alpha über einen bekannten Untergrund `hg(x, y)` mischen und
@@ -921,6 +930,12 @@ mod speicher_tests {
 
 const ZEILE_M: i32 = 44;
 
+/// Gehört ins Startmenü-Ordner „Spiele“: die Vollbild-Spiele (Start per
+/// Neustart) und die Fenster-Spiele Zahlenschieber und Minenfeld.
+fn ist_spiel(programm: &str) -> bool {
+    programm.starts_with("@spiel_") || matches!(programm, "zahlenschieber" | "minenfeld" | "sudoku" | "vier" | "schlange" | "paare" | "solitaer")
+}
+
 /// Einträge des Startmenüs (Name, Programm, Symbol). `ordner`: "" = das
 /// Hauptmenü, "mehr" = Programme ohne Desktop-Symbol (Beispiele), "system" =
 /// Task-Manager, Bildschirmfoto, Touchpad-Modus, "spiele" = die Spiele. Das
@@ -928,24 +943,27 @@ const ZEILE_M: i32 = 44;
 /// der Taskleiste).
 fn menue_eintraege(ordner: &str) -> Vec<(String, &'static str, usize)> {
     let alle = anwendungen();
+    let eintrag = |a: &Anwendung| (a.name().to_string(), a.programm, a.symbol);
+    // Programme mit Desktop-Symbol, die nicht mehr ins Hauptmenü passen,
+    // stehen vorne im Ordner „Mehr Programme“ (Desktop-Symbol bleibt)
+    let (haupt, ueberlauf) = hauptmenue_programme(&alle);
     match ordner {
-        "mehr" => alle.iter().filter(|a| !a.auf_desktop).map(|a| (a.name().to_string(), a.programm, a.symbol)).collect(),
-        "spiele" => alle.iter().filter(|a| a.programm.starts_with("@spiel_")).map(|a| (a.name().to_string(), a.programm, a.symbol)).collect(),
+        "mehr" => ueberlauf.iter().map(|a| eintrag(a)).chain(alle.iter().filter(|a| !a.auf_desktop && !ist_spiel(a.programm)).map(eintrag)).collect(),
+        "spiele" => alle.iter().filter(|a| ist_spiel(a.programm)).map(eintrag).collect(),
         "system" => vec![
             (kern::sprache::t("Task manager", "Task-Manager").into(), "taskmanager", 57),
             (kern::sprache::t("Screenshot", "Bildschirmfoto").into(), "@screenshot", 70),
             (if sys::eingabe::touchpad() { kern::sprache::t("Touchpad mode off", "Touchpad-Modus aus") } else { kern::sprache::t("Touchpad mode on", "Touchpad-Modus ein") }.into(), "@touchpad", 54),
         ],
         _ => {
-            let mut eintraege: Vec<(String, &'static str, usize)> =
-                alle.iter().filter(|a| a.auf_desktop && !a.programm.starts_with("@spiel_")).map(|a| (a.name().to_string(), a.programm, a.symbol)).collect();
-            if alle.iter().any(|a| a.programm.starts_with("@spiel_")) {
+            let mut eintraege: Vec<(String, &'static str, usize)> = haupt.iter().map(|a| eintrag(a)).collect();
+            if alle.iter().any(|a| ist_spiel(a.programm)) {
                 eintraege.push((kern::sprache::t("Games...", "Spiele...").into(), "@spiele", 35));
             }
             if !eintraege.iter().any(|e| e.1 == "info") {
                 eintraege.push((format!("{} {NAME}", kern::sprache::t("About", "Über")), "info", 113));
             }
-            if alle.iter().any(|a| !a.auf_desktop) {
+            if !ueberlauf.is_empty() || alle.iter().any(|a| !a.auf_desktop && !ist_spiel(a.programm)) {
                 eintraege.push((kern::sprache::t("More programs...", "Mehr Programme...").into(), "@mehr", 2));
             }
             eintraege.push((kern::sprache::t("System...", "System...").into(), "@system", 6));
@@ -954,6 +972,29 @@ fn menue_eintraege(ordner: &str) -> Vec<(String, &'static str, usize)> {
             eintraege
         }
     }
+}
+
+/// Höchstens so viele Einträge hat das Hauptmenü (3 Spalten × 5 Zeilen
+/// über der Taskleiste; mit einer sechsten Zeile reicht es bis an den
+/// oberen Rand und deckt alles zu).
+pub const MENUE_MAX: usize = 15;
+
+/// Programme mit Desktop-Symbol für das Hauptmenü und der Überlauf, der
+/// in „Mehr Programme“ wandert (feste Einträge: Spiele, Über, Mehr,
+/// System, Ruhezustand, Neustart).
+fn hauptmenue_programme(alle: &[Anwendung]) -> (Vec<&Anwendung>, Vec<&Anwendung>) {
+    let mut progs: Vec<&Anwendung> = alle.iter().filter(|a| a.auf_desktop && !ist_spiel(a.programm)).collect();
+    let fest = |progs: &[&Anwendung], ueberlauf: bool| {
+        3 + usize::from(alle.iter().any(|a| ist_spiel(a.programm)))
+            + usize::from(!progs.iter().any(|a| a.programm == "info"))
+            + usize::from(ueberlauf || alle.iter().any(|a| !a.auf_desktop && !ist_spiel(a.programm)))
+    };
+    if progs.len() + fest(&progs, false) <= MENUE_MAX {
+        return (progs, Vec::new());
+    }
+    let platz = MENUE_MAX.saturating_sub(fest(&progs, true)).min(progs.len());
+    let ueberlauf = progs.split_off(platz);
+    (progs, ueberlauf)
 }
 
 /// Aufbau des Startmenüs: (Zeilen, Spaltenbreite, Breite, Höhe, y des
@@ -1251,6 +1292,30 @@ pub fn info() {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn hauptmenue_hoechstens_15() {
+        let a = |programm, auf_desktop| Anwendung { programm, titel: programm, titel_de: programm, symbol: 0, auf_desktop };
+        let mut alle: Vec<Anwendung> = ["info", "a", "b", "c", "d", "e", "f", "g", "h", "browser"].into_iter().map(|p| a(p, true)).collect();
+        alle.push(a("appstore", false));
+        alle.push(a("@spiel_doom", true));
+        // 10 Programme + Spiele, Mehr, System, Ruhe, Neustart = 15: alles passt
+        let (h, u) = hauptmenue_programme(&alle);
+        assert_eq!((h.len(), u.len()), (10, 0));
+        // ein elftes Programm wandert nach „Mehr Programme“
+        alle.push(a("malen", true));
+        let (h, u) = hauptmenue_programme(&alle);
+        assert_eq!((h.len(), u.iter().map(|a| a.programm).collect::<Vec<_>>()), (10, vec!["malen"]));
+        assert_eq!(h.len() + 5, MENUE_MAX);
+    }
+
+    /// Z4–Z8: Der Ordner „Spiele“ passt ebenfalls (höchstens 15 Einträge).
+    #[test]
+    fn spieleordner_passt() {
+        let n = crate::anwendungen().iter().filter(|a| ist_spiel(a.programm)).count();
+        assert!((10..=MENUE_MAX).contains(&n), "{n} Spiele");
+    }
+
     use super::*;
 
     /// O1: Die beim Bauen zerlegten Symbole stimmen mit dem Streifen überein.
