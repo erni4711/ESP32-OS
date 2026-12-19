@@ -7,6 +7,7 @@
 // sauber, nimmt der Bootloader die alte (Rollback, B0).
 
 #include <stdbool.h>
+#include <stdlib.h>
 #include <string.h>
 #include "esp_crt_bundle.h"
 #include "esp_app_desc.h"
@@ -30,23 +31,36 @@ void esp32os_flash_freigeben(void);
 
 // Verbindung öffnen und Weiterleitungen folgen. Liefert den Griff (offen,
 // Kopf gelesen) oder NULL; *status = HTTP-Status bzw. negativer Fehler.
-static esp_http_client_handle_t oeffnen(const char *url, int json, int64_t *laenge, int *status) {
+static esp_http_client_handle_t oeffnen(
+    const char *url, int json, const char *authorization, const char *ca, int64_t *laenge, int *status) {
     esp_http_client_config_t c;
     memset(&c, 0, sizeof c);
     c.url = url;
-    c.crt_bundle_attach = esp_crt_bundle_attach;
+    if (ca) c.cert_pem = ca;
+    else c.crt_bundle_attach = esp_crt_bundle_attach;
     c.timeout_ms = 20000;
     c.user_agent = "ESP32-OS";
     c.buffer_size = 2048;
     c.buffer_size_tx = 1024;
-    c.max_redirection_count = 6;
+    c.max_redirection_count = authorization ? 0 : 6;
+    c.disable_auto_redirect = authorization != NULL;
     c.keep_alive_enable = false;
     esp_http_client_handle_t h = esp_http_client_init(&c);
     if (!h) {
         *status = -1;
         return NULL;
     }
-    if (json) esp_http_client_set_header(h, "Accept", "application/vnd.github+json");
+    if (authorization) {
+        esp_err_t r = esp_http_client_set_header(h, "Authorization", authorization);
+        if (r != ESP_OK) {
+            *status = -(int)r;
+            esp_http_client_cleanup(h);
+            return NULL;
+        }
+        esp_http_client_set_header(h, "Accept", json == 2 ? "image/jpeg, image/png" : "application/json");
+    } else if (json) {
+        esp_http_client_set_header(h, "Accept", "application/vnd.github+json");
+    }
     for (int i = 0; i < 7; i++) {
         esp_err_t r = esp_http_client_open(h, 0);
         if (r != ESP_OK) {
@@ -57,7 +71,7 @@ static esp_http_client_handle_t oeffnen(const char *url, int json, int64_t *laen
         }
         *laenge = esp_http_client_fetch_headers(h);
         *status = esp_http_client_get_status_code(h);
-        if (*status == 301 || *status == 302 || *status == 303 || *status == 307 || *status == 308) {
+        if (!authorization && (*status == 301 || *status == 302 || *status == 303 || *status == 307 || *status == 308)) {
             esp_http_client_set_redirection(h);
             esp_http_client_close(h);
             continue;
@@ -73,13 +87,67 @@ static esp_http_client_handle_t oeffnen(const char *url, int json, int64_t *laen
 // (≥ 0) oder negativer Fehler; *status = HTTP-Status.
 int esp32os_https_text(const char *url, int json, char *puffer, int max, int *status) {
     int64_t laenge = 0;
-    esp_http_client_handle_t h = oeffnen(url, json, &laenge, status);
+    esp_http_client_handle_t h = oeffnen(url, json, NULL, NULL, &laenge, status);
     if (!h) return *status < 0 ? *status : -1;
     int n = 0;
     while (n < max - 1) {
         int k = esp_http_client_read(h, puffer + n, max - 1 - n);
         if (k <= 0) break;
         n += k;
+    }
+    puffer[n] = 0;
+    esp_http_client_close(h);
+    esp_http_client_cleanup(h);
+    return n;
+}
+
+// Authenticated state requests never follow redirects, so an Authorization
+// header cannot be forwarded to a different host.
+int esp32os_https_bearer_text(
+    const char *url, const char *authorization, const char *ca, int allow_http, int binary, char *puffer, int max, int *status) {
+    if (!url || (strncmp(url, "https://", 8) != 0 && !(allow_http && strncmp(url, "http://", 7) == 0)) ||
+        !authorization || strncmp(authorization, "Bearer ", 7) != 0 ||
+        !authorization[7] || !puffer || max < 2 || !status)
+        return -1;
+    for (const unsigned char *token = (const unsigned char *)authorization + 7; *token; token++) {
+        if (*token <= 0x20 || *token > 0x7E) return -1;
+    }
+    int64_t laenge = 0;
+    esp_http_client_handle_t h = oeffnen(url, binary ? 2 : 0, authorization, ca, &laenge, status);
+    if (!h) return *status < 0 ? *status : -1;
+    if (laenge >= max) {
+        *status = -3;
+        esp_http_client_close(h);
+        esp_http_client_cleanup(h);
+        return -3;
+    }
+    int n = 0;
+    while (n < max - 1) {
+        int k = esp_http_client_read(h, puffer + n, max - 1 - n);
+        if (k < 0) {
+            *status = -1;
+            esp_http_client_close(h);
+            esp_http_client_cleanup(h);
+            return -1;
+        }
+        if (k == 0) break;
+        n += k;
+    }
+    if (n == max - 1) {
+        char extra;
+        int extra_read = esp_http_client_read(h, &extra, 1);
+        if (extra_read != 0) {
+            *status = extra_read > 0 ? -3 : -1;
+            esp_http_client_close(h);
+            esp_http_client_cleanup(h);
+            return *status;
+        }
+    }
+    if (!esp_http_client_is_complete_data_received(h)) {
+        *status = -1;
+        esp_http_client_close(h);
+        esp_http_client_cleanup(h);
+        return -1;
     }
     puffer[n] = 0;
     esp_http_client_close(h);
@@ -100,16 +168,22 @@ typedef struct {
     esp_ota_handle_t ota;
     esp_err_t ergebnis;
     int startplatz;      /* OTA_ENDE: auch Startplatz setzen (Firmware-Update) */
+    int startplatz_unveraendert; /* OTA push: don't override another boot request */
     unsigned char kopf;  /* OTA_KOPF_LESEN: erstes Byte */
 } ota_auftrag_t;
 static QueueHandle_t ota_schlange;
 static SemaphoreHandle_t ota_fertig;
 
-static int gleiches_board(const esp_partition_t *p) {
+static int gleiches_board(const esp_partition_t *p, int startplatz) {
     esp_app_desc_t neu;
     if (esp_ota_get_partition_description(p, &neu) != ESP_OK) return 0;
     const esp_app_desc_t *ich = esp_app_get_description();
     if (strncmp(neu.version, ich->version, sizeof neu.version) == 0) return 1;
+    /* Existing LCD-X game images used the old Waveshare identity. */
+    if (!startplatz
+        && (strcmp(p->label, "doomapp") == 0 || strcmp(p->label, "quakeapp") == 0)
+        && strncmp(ich->version, "esp32os-lcd-x-hati-12m", sizeof ich->version) == 0
+        && strncmp(neu.version, "esp32os-waveshare", sizeof neu.version) == 0) return 1;
     ESP_LOGW(TAG, "Abbild für ein anderes Board: „%.32s“, dieses Board „%.32s“", neu.version, ich->version);
     return 0;
 }
@@ -130,7 +204,13 @@ static void ota_schreiber(void *arg) {
             // „esp32os-waveshare“ bzw. „esp32os-guition“ (sdkconfig.defaults*)
             // – ein Abbild eines anderen Boards wird nie installiert, auch
             // wenn Name und Prüfsumme stimmen
-            if (a->ergebnis == ESP_OK && !gleiches_board(a->p)) a->ergebnis = ESP_ERR_INVALID_VERSION;
+            if (a->ergebnis == ESP_OK && !gleiches_board(a->p, a->startplatz)) a->ergebnis = ESP_ERR_INVALID_VERSION;
+            if (a->ergebnis == ESP_OK && a->startplatz_unveraendert) {
+                const esp_partition_t *boot = esp_ota_get_boot_partition();
+                const esp_partition_t *running = esp_ota_get_running_partition();
+                if (!boot || !running || boot->address != running->address)
+                    a->ergebnis = ESP_ERR_INVALID_STATE;
+            }
             // D3: Spiele-Abbilder (App-Store) werden nur geschrieben, nicht
             // zum Startplatz
             if (a->ergebnis == ESP_OK && a->startplatz) a->ergebnis = esp_ota_set_boot_partition(a->p);
@@ -184,6 +264,95 @@ static int ota_schreiber_starten(void) {
     return xTaskCreate(ota_schreiber, "ota_schreiber", 3072, NULL, 5, NULL) == pdPASS ? 0 : -1;
 }
 
+typedef struct {
+    ota_auftrag_t auftrag;
+} ota_push_t;
+
+/* The push receiver and release updater use the same writer and mutex. */
+void *esp32os_ota_push_begin(size_t size) {
+    if (size == 0 || !ota_sperren(0)) return NULL;
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    const char *target = NULL;
+    if (running && strcmp(running->label, "esp32os_a") == 0) target = "esp32os_b";
+    if (running && strcmp(running->label, "esp32os_b") == 0) target = "esp32os_a";
+    const esp_partition_t *partition = target
+        ? esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, target)
+        : NULL;
+    const esp_partition_t *otadata = esp_partition_find_first(
+        ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, NULL);
+    if (!partition || partition == running || size > partition->size
+        || !otadata || otadata->address != 0x10000 || otadata->size != 0x2000
+        || running->size != 0x7f0000 || partition->size != 0x7f0000
+        || (strcmp(running->label, "esp32os_a") == 0
+            ? running->address != 0x20000 || partition->address != 0x810000
+                || running->subtype != ESP_PARTITION_SUBTYPE_APP_OTA_0 || partition->subtype != ESP_PARTITION_SUBTYPE_APP_OTA_1
+            : running->address != 0x810000 || partition->address != 0x20000
+                || running->subtype != ESP_PARTITION_SUBTYPE_APP_OTA_1 || partition->subtype != ESP_PARTITION_SUBTYPE_APP_OTA_0)) {
+        ESP_LOGW(TAG, "OTA push: invalid running slot or image size");
+        ota_freigeben();
+        return NULL;
+    }
+    ota_push_t *push = calloc(1, sizeof(*push));
+    if (!push || ota_schreiber_starten() != 0) {
+        ESP_LOGE(TAG, "OTA push: could not start flash writer");
+        free(push);
+        ota_freigeben();
+        return NULL;
+    }
+    push->auftrag.befehl = OTA_ANFANG;
+    push->auftrag.p = partition;
+    push->auftrag.n = size;
+    push->auftrag.startplatz = 1;
+    push->auftrag.startplatz_unveraendert = 1;
+    esp_err_t result = ota_ausfuehren(&push->auftrag);
+    if (result != ESP_OK) {
+        ESP_LOGE(TAG, "OTA push: begin failed: %s", esp_err_to_name(result));
+        push->auftrag.befehl = OTA_STOPP;
+        ota_ausfuehren(&push->auftrag);
+        free(push);
+        ota_freigeben();
+        return NULL;
+    }
+    return push;
+}
+
+int esp32os_ota_push_write(void *handle, const void *data, size_t size) {
+    ota_push_t *push = handle;
+    if (!push || !data || size == 0) return -1;
+    push->auftrag.befehl = OTA_SCHREIBEN;
+    push->auftrag.daten = data;
+    push->auftrag.n = size;
+    esp_err_t result = ota_ausfuehren(&push->auftrag);
+    if (result != ESP_OK) ESP_LOGE(TAG, "OTA push: write failed: %s", esp_err_to_name(result));
+    return result;
+}
+
+static void ota_push_stop(ota_push_t *push) {
+    push->auftrag.befehl = OTA_STOPP;
+    ota_ausfuehren(&push->auftrag);
+    free(push);
+    ota_freigeben();
+}
+
+int esp32os_ota_push_finish(void *handle) {
+    ota_push_t *push = handle;
+    if (!push) return -1;
+    push->auftrag.befehl = OTA_ENDE;
+    esp_err_t result = ota_ausfuehren(&push->auftrag);
+    if (result != ESP_OK) ESP_LOGE(TAG, "OTA push: validation failed: %s", esp_err_to_name(result));
+    ota_push_stop(push);
+    return result;
+}
+
+void esp32os_ota_push_abort(void *handle) {
+    ota_push_t *push = handle;
+    if (!push) return;
+    push->auftrag.befehl = OTA_ABBRUCH;
+    esp_err_t result = ota_ausfuehren(&push->auftrag);
+    if (result != ESP_OK) ESP_LOGE(TAG, "OTA push: abort failed: %s", esp_err_to_name(result));
+    ota_push_stop(push);
+}
+
 // Abbild in den App-Platz `label` laden. `sha` = erwartete SHA-256 (32
 // Byte). fortschritt(prozent, kontext) wird alle paar Prozent gerufen.
 // Rückgabe 0 = geschrieben, geprüft, Startplatz gesetzt; sonst Fehler:
@@ -197,7 +366,7 @@ static int bild_von_url(const char *url, const char *label, const unsigned char 
     if (!startplatz && ist_startplatz(p)) return -1;
     int64_t laenge = 0;
     int status = 0;
-    esp_http_client_handle_t h = oeffnen(url, 0, &laenge, &status);
+    esp_http_client_handle_t h = oeffnen(url, 0, NULL, NULL, &laenge, &status);
     if (!h) return -2;
     if (status != 200 || laenge <= 0 || laenge > (int64_t)p->size) {
         ESP_LOGW(TAG, "Abbild: Status %d, Länge %lld (Platz %lu)", status, (long long)laenge, (unsigned long)p->size);

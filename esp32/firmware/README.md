@@ -2,6 +2,12 @@
 
 ESP-IDF firmware for the Waveshare ESP32-P4-WIFI6-Touch-LCD-5: display (MIPI-DSI, PPA scaling), touch, audio, Wi-Fi through the ESP32-C6 (`esp_hosted`), microSD, flash file systems, OTA slots and the hardware JPEG decoder. It hosts the ESP32-OS kernel (`../kern`) and desktop (`../desktop`); Doom and Quake are built as separate images (`doomapp`, `quakeapp`). This is its own Cargo workspace with a pinned toolchain (`rust-toolchain.toml`).
 
+When Wi-Fi is connected, `http://<device-ip>/screenshot` (also
+`/screenshot.png`) returns the current ESP32-OS screen as a PNG. **This
+endpoint is always enabled, unencrypted, and unauthenticated**: anyone who can
+reach the device can view sensitive screen contents. Use only on a trusted
+network; it is independent of the FTP and HATi admin access settings.
+
 ## Boards
 
 | | Waveshare ESP32-P4-WIFI6-Touch-LCD-5 (default) | Guition JC4880P443C_I_W (`--features guition`) |
@@ -56,6 +62,236 @@ $env:ESP32OS_DIRECT_LCD_X = '1'
 .\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os -NurBauen
 ```
 
+For the experimental HATi fullscreen preview, add `-HatiPreview` to that
+build-only command. Launch **HATi panel preview** from the app menu. A Settings
+tile (type 7) opens the dialog for Exit, autostart, HA setup, Web Admin,
+brightness, screen-off timeout and confirmed reboot. It shows screen, memory,
+Wi-Fi and HA configuration information. Experimental live HA connectivity is
+under development and has not been validated on hardware. Rejected or
+unconfirmed light or switch commands are reported on the panel. The WebSocket
+transport handles fragmented messages and ESP-IDF-consumed control frames; its
+host regression test uses mocked transport reads. Brightness and timeout use
+the system-wide settings; sleep can also turn the display off. A fallback Settings button appears when the current
+grid has no visible Settings tile, including when a grid is missing or invalid.
+The current source reads stored grids,
+uses stored folder names when available, supports empty/text/clock/settings tiles and
+folder navigation, and includes experimental sensor, scene, switch/light and climate support.
+The experimental dashboard also displays weather, Energy Dashboard statistics,
+media metadata, a darts illustration, and up to four camera snapshots. Camera
+snapshots are requested one at a time every two seconds from the configured
+Home Assistant host, limited to 256 KiB compressed, and downsampled; oversized,
+failed, or unsupported images are reported. Camera tiles beyond the first four
+show an error. The HATi program requests a 2 MiB heap and may fail to start if a
+sufficiently large contiguous block is unavailable. These additions, including
+their runtime memory requirements, have not been verified on hardware. Weather
+forecast presentation is approximate. Large weather tiles can show daily rain
+and an hourly temperature chart from `sensor.owm_onecall_daily` and
+`sensor.owm_onecall_hourly`; missing data is marked unavailable. Home Assistant
+state and WebSocket messages are limited to 32 KiB. Media artwork and controls
+are not yet shown, and the darts illustration is not a game.
+Scene tiles show their title or entity ID and run the configured `scene.*` or
+`script.*` entity on tap.
+Climate tiles show current and target temperatures, HVAC mode and a mode-dependent icon, plus
+the inferred `sensor.<climate-name>_battery` if available. Large tiles also
+show an approximate 5–35 °C gauge. Tapping a climate
+tile opens controls for a single target or a low/high range and cycles through
+the modes advertised by Home Assistant. Missing values and rejected commands
+are reported; the state remains authoritative. Climate rendering and controls
+have not been verified on hardware. WLED tiles display light brightness and
+the selected preset, or unavailable values; tapping opens the existing light
+controls. Preset selection and restart are not implemented. WLED tiles infer
+`select.<light-name>_preset` when no preset entity is configured, keeping a
+trailing numeric suffix after the preset name. WLED display and controls have
+not been verified on hardware. The panel's
+feature-gated HTTPS admin service is available at
+`https://<device-ip>/admin` on port 443 after Wi-Fi connects. The clean-room
+browser page provides settings for the Home Assistant HTTP or HTTPS
+base URL and long-lived token through `GET`/`PUT /admin/settings`; the saved
+token is never returned, blank leaves it unchanged, and an explicit action
+clears the configuration. HTTPS is recommended. Entering an `http://` URL
+explicitly enables unencrypted REST and WebSocket traffic: the token, states
+and commands can be observed or modified by anyone with network access. The
+panel and browser ask for confirmation; use HTTP only on a trusted network.
+Authenticated requests do not follow redirects. HTTPS connections retain
+certificate and hostname verification and never fall back to HTTP.
+
+For a private Home Assistant CA, install its **public CA certificate** in PEM
+format as `/sys/hati/ha-ca.pem` (FTP: `/hati/ha-ca.pem`, at most 8192 bytes).
+HTTPS WebSocket and authenticated state requests then trust that CA instead
+of the built-in public CA bundle. Without the file HTTPS uses the public bundle.
+Certificate chain and hostname verification remain enabled; the configured
+HTTPS host must match the server certificate. An unreadable or invalid file
+causes an error, not a fallback. The Home Assistant server must actually provide
+HTTPS when using the CA. Never copy the CA private
+key to the panel. Anonymous FTP can replace the CA file while enabled, allowing
+an attacker to impersonate Home Assistant and steal its token; enable FTP
+only briefly on a trusted network and disable it after provisioning.
+
+The tile editor can add and edit empty, sensor, scene, switch/light, climate, folder,
+settings, home, clock and text tiles, including their position and size. Select **Apply
+tile to JSON**, then **Save tiles**; reopen the preview or navigate away and
+back to reload a saved grid. Clock controls cover time/date formats,
+alignment, font sizes, weekday, shadow and battery; text tiles include a size
+selector. The preview approximates font sizes, and its automatic clock format uses
+24-hour time and DD.MM.YYYY. Folder metadata can be added or renamed in the
+browser: apply each edit, then **Save folders**. A new folder receives the
+first unused ID; adding its metadata does not create or erase its tile grid.
+Reopen the preview to reload folder names and icons. Advanced folder fields and other tile types remain
+editable as JSON. The device validates bounded JSON and preserves unknown
+fields; the editor requests `GET /admin/tiles?folder=<0-9>&document=1` to
+preserve legacy grid wrappers (`GET` without `document=1` still returns the
+tile array). This is not yet HATi's full visual, tile-specific editor, and
+live Home Assistant behavior remains incomplete and unverified.
+Each device generates a self-signed certificate and displays its SHA-256
+fingerprint in the preview's Web Admin action. Admin access is **unprotected
+by default**, including on upgrade from the old admin-token scheme. Use
+Settings → Admin PIN on the physical panel to enable a 4–8 digit PIN, or
+enter a blank PIN and confirm to disable it. When enabled the PIN protects
+the admin API, with a one-minute lockout after five incorrect attempts; the
+login page and certificate fingerprint remain public. A PIN is weak protection:
+restrict access to a trusted network. The admin PIN and Home Assistant token
+are stored unencrypted in system settings, and the certificate private key
+is stored unencrypted in NVS. Verify the displayed fingerprint before trusting the
+certificate in a browser. Builds without `-HatiPreview` do not start the
+service. The current source revision
+has not been verified on hardware. A prior preview image was flashed to the
+LCD-X app slot and matched on read-back; visual tile rendering and interaction
+remain unverified on hardware. Keep `-NurBauen` for build-only checks: the script's
+OS flashing path also writes the partition table and erases `otadata`.
+
+### Optional HATi bitmap fonts
+
+The preview loads `/daten/fonts/roboto-mono-16.hbf` and
+`/daten/fonts/material-symbols-32.hbf` at startup. Tile text uses Roboto Mono
+at integer-scaled sizes; settings dialogs retain the system font. Tile icons
+use a 32-pixel Material Symbols glyph when there is enough room. Configured
+icons work on any tile type; known tile types also have defaults. The icon
+field accepts MDI names (with an optional `mdi:` prefix), and `none` disables
+the icon. Folder navigation uses the target folder's icon when configured,
+otherwise its folder default. The mapping is
+limited to the names in [`hati-icons.txt`](../desktop/daten/hati-icons.txt);
+unmapped names display a question mark. Material Symbols are approximations,
+not the original MDI artwork. Missing or invalid font files are logged; text
+falls back to the system font and icons are omitted.
+
+Generate the files on a PC with Python, Pillow and fontTools installed:
+
+```powershell
+python esp32\desktop\werkzeuge\hati_fonts.py `
+  --roboto C:\path\to\RobotoMono-Regular.ttf `
+  --symbols C:\path\to\MaterialSymbolsSharp-SemiBold.ttf `
+  --output C:\temp\hati-fonts
+```
+
+Copy the two generated `.hbf` files to `fonts` on the data partition (visible
+as `/sys/fonts` in ESP32-OS), then reopen the preview. They are not bundled in
+the firmware or automatically installed. Retain the font license notices when
+distributing the generated files; the Material Symbols Apache-2.0/GPL-2.0-only
+distribution question remains open as described in the
+[licensing review](../../docs/development/hati-panel-comparison.md).
+Before flashing, verify that the generated OS image fits the selected OTA slot;
+the standard build-only script does not check the slot size.
+For example, the current LCD-X HATi preview can be built with Rust size
+optimization instead of the default speed optimization:
+
+```powershell
+$env:ESP32OS_NATIVE_LCD_X = '1'
+$env:ESP32OS_DIRECT_LCD_X = '1'
+$env:CARGO_PROFILE_RELEASE_OPT_LEVEL = 's'
+.\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -HatiPreview -Nur esp32os -NurBauen
+Remove-Item Env:CARGO_PROFILE_RELEASE_OPT_LEVEL
+```
+
+One such build produced 5,653,488 bytes, within the standard 6,225,920-byte
+OTA slot. This does not verify its performance or rendering on hardware;
+recheck the size for every build.
+
+### Experimental LCD-X 12 MiB data layout
+
+The separate [`partitions_lcd_x_hati_12m.csv`](partitions_lcd_x_hati_12m.csv)
+keeps NVS and `otadata` in place, provides two `0x7F0000`-byte OS slots,
+places Doom and Quake at `0x1000000` and `0x1200000`, and moves the 12 MiB
+`daten` partition to `0x1400000`. The existing table remains unchanged.
+To build all three images and the table without accessing a device:
+
+```powershell
+$env:ESP32OS_NATIVE_LCD_X = '1'
+$env:ESP32OS_DIRECT_LCD_X = '1'
+.\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -HatiPreview -HatiLayout12M -NurBauen
+```
+
+Outputs are isolated in `C:\eh12`. The script checks image sizes
+against the experimental table and checks that the 32-bit cache mapping
+configuration is enabled. It refuses to flash, upload data, or monitor when
+`-HatiLayout12M` is selected. This layout is **not ready to install**.
+The experimental bootloader logs warnings and errors, rather than normal
+informational messages, to fit before the existing partition-table offset.
+ESP-IDF calls execution above 16 MiB on Quad flash experimental; the exact
+flash chip and the behavior of this configuration on the target board remain
+unverified. Game startup, OS updates, rollback, and data access require device
+validation before it can be used.
+
+The old FAT filesystem cannot simply be copied or truncated to the new
+partition: its offset, size, and wear-levelling metadata change. Before any
+future migration, back up and verify the data and NVS, confirm that the files
+fit in 12 MiB including filesystem overhead, and prepare and verify a new
+wear-levelled image. The existing `werkzeuge/daten_abbild.py` creates a
+16 MiB image and is not suitable unchanged. Migration also needs a
+coordinated wired installation of the bootloader, table, OS, games and
+restored data; the old OTA rollback image will not be preserved. Experimental
+builds disable automatic formatting if the data volume cannot be mounted,
+but a verified backup and a tested recovery procedure are still required.
+No migration or restoration procedure has yet been validated.
+
+#### Experimental ESPHome-compatible push OTA
+
+The experimental LCD-X 12 MiB OS build includes a TCP listener on port 3232.
+It is disabled until a separate OTA password is configured under **Settings →
+System → OTA password** on the panel. Use 16–64 ASCII letters or digits;
+enter a blank password and confirm to disable it. Password changes also
+invalidate an upload that has not yet committed. The password is stored
+unencrypted in system settings, including possible backup copies.
+
+Use an ESPHome client supporting protocol v2 and SHA-256 password
+authentication. Upload only an uncompressed **OS** application image built
+for this exact board and layout. The board/layout identity does not
+distinguish OS images from game images built with the same configuration;
+the user must select the correct image. Partition-table, bootloader and
+compressed uploads are not supported. The inactive OS slot is written,
+validated and selected before the panel reboots. Bootloader rollback is
+configured but has not been validated on this layout.
+
+**Security:** authentication does not encrypt or authenticate the firmware
+stream. An active network attacker can tamper with an upload. Use only a
+trusted, isolated network. The existing unauthenticated screenshot service
+can expose the password if its entry dialog's **Show** button is used.
+The listener temporarily blocks connections after five failed sessions.
+
+For an ESPHome installation supporting prebuilt uploads, create the ignored
+`esp32/firmware/secrets.yaml` locally with the same password configured on
+the panel:
+
+```yaml
+esp32os_ota_password: "YOUR_PRIVATE_OTA_PASSWORD"
+```
+
+Keep this file private and never commit it. The example
+[`esphome-ota.yaml`](esphome-ota.yaml) is only a client configuration;
+do not use it to build ESPHome firmware for the panel. Upload an ESP32-OS
+image built for this layout (replace the address):
+
+```powershell
+python -m esphome upload esp32\firmware\esphome-ota.yaml --device 192.0.2.1 --file C:\eh12\esp32os.bin
+```
+
+The client configuration and protocol have passed a host interoperability
+test with the installed ESPHome client. An LCD-X device accepted an
+authenticated upload, rejected an incorrect password, and rebooted into the
+verified image in slot B. Rollback has not been tested.
+The experimental OS image has a distinct board/layout identity; older
+Waveshare-identity game images remain accepted in the game slots, but older
+OS images are rejected by push OTA.
+
 This skips the two full-screen compositor buffers, but windows still have
 their own pixel buffers. The saved memory is shared between the system heap
 and program pool. The back-buffer path is experimental; unset both variables
@@ -74,13 +310,17 @@ temperature and humidity without Wi-Fi or a configured location; it detects
 the sensor and retries after disconnection. Sensor operation is not yet
 verified on hardware.
 
-For anonymous FTP access to the SD card, connect to Wi-Fi and enable FTP in
-Settings → Storage. Connect an FTP client to the displayed address on port
-21 using username `anonymous` (any password). Active and passive FTP modes
-are supported. FTP is off
-after every reboot. It supports one client at a time; files can be read,
+For anonymous FTP access, connect to Wi-Fi and enable FTP in Settings → Storage.
+Connect to the displayed address on port 21 using username `anonymous` (any
+password). The FTP root is internal storage (`/sys` in File Manager); the SD
+card appears under `/sdcard` when mounted. This changes previous FTP paths:
+prefix existing SD-card paths with `/sdcard`. The name `sdcard` is reserved at
+the FTP root; an internal entry with that name is not accessible through FTP.
+FTP works without an SD card. Active and passive modes are supported, and FTP
+is off after every reboot. It supports one client at a time; files can be read,
 uploaded, renamed and deleted. Disabling FTP interrupts active transfers.
-FTP is unencrypted and anyone on the network can modify or delete SD-card
-files: use it only on a trusted network, and turn it off afterwards.
+FTP is unencrypted and anyone on the network can read, modify or delete
+internal and SD-card files: use it only on a trusted network, and turn it off
+afterwards.
 
 `-Release` refuses Wi-Fi test credentials and development switches and checks the finished images. Flash layout: `partitions.csv`. Serial tools: `seriell_log.py` (log), `bildschirmfoto.py` (framebuffer screenshots); further helpers are in `werkzeuge/`.

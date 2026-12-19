@@ -29,6 +29,16 @@ fn lesen_schreiben_aufzaehlen() {
     assert!(ini::sektion_loeschen(f, "WLAN"));
     assert_eq!(ini::lesen(f, "WLAN", "SSID"), None);
     assert_eq!(ini::zahl(f, "Fehlt", "x", -3), -3);
+    let protected = "/sys/pin.ini";
+    assert_eq!(ini::lesen_geprueft(protected, "system", "pin"), Ok(None));
+    assert!(ini::schreiben(protected, "system", "pin", "off"));
+    assert!(ini::schreiben(protected, "system", "pin", "0123"));
+    assert_eq!(ini::lesen_geprueft(protected, "system", "pin").unwrap().as_deref(), Some("0123"));
+    std::fs::write(dir.join("pin.ini"), "[system]\npin=0123\n; esp32os-pruefsumme=00000000 5\n").unwrap();
+    assert_eq!(ini::lesen(protected, "system", "pin").as_deref(), Some("off"));
+    assert!(ini::lesen_geprueft(protected, "system", "pin").is_err());
+    std::fs::remove_file(dir.join("pin.ini")).unwrap();
+    assert!(ini::lesen_geprueft(protected, "system", "pin").is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

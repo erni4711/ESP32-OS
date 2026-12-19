@@ -14,7 +14,7 @@ pub fn einbinden() -> bool {
         return true;
     }
     let mut cfg: sys::esp_vfs_fat_mount_config_t = zeroed();
-    cfg.format_if_mount_failed = true;
+    cfg.format_if_mount_failed = !cfg!(feature = "experimental-hati-layout-12m");
     cfg.max_files = 8;
     let mut wl: sys::wl_handle_t = 0;
     // SAFETY: gültige Zeichenketten und Konfiguration.

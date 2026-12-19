@@ -15,11 +15,20 @@ pub mod flash_sperre;
 pub mod doom_board;
 pub mod foto;
 pub mod hw;
+#[cfg(feature = "hati")]
+pub mod hati_admin;
+#[cfg(feature = "hati")]
+mod hati_ca;
+#[cfg(feature = "hati")]
+pub mod hati_websocket;
 pub mod i2c;
 pub mod jpeg;
 pub mod knopfsuche;
 pub mod kern_board;
+#[cfg(feature = "experimental-hati-layout-12m")]
+pub mod ota_push;
 pub mod serial;
+pub mod screenshot_http;
 #[cfg(all(feature = "waveshare-lcd-x", not(any(feature = "doom", feature = "quake"))))]
 pub mod sht3x;
 pub mod pipeline;

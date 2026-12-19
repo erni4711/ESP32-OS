@@ -1,0 +1,3 @@
+# HTTPS listener for the feature-gated HATi admin service.
+CONFIG_MBEDTLS_TLS_SERVER=y
+CONFIG_ESP_HTTPS_SERVER_ENABLE=y

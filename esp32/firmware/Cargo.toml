@@ -57,6 +57,10 @@ default = []
 # sdkconfig.defaults.guition and partitions_guition.csv (build_flash.sh).
 guition = ["desktop/guition"]
 waveshare-lcd-x = ["desktop/waveshare-lcd-x"]
+# Experimental HATi preview and configuration, not a functional panel.
+hati = ["desktop/hati"]
+# Build-only LCD-X layout: never autoformat a missing or invalid data volume.
+experimental-hati-layout-12m = ["desktop/esphome-ota", "kern/esphome-ota"]
 
 [build-dependencies]
 embuild = "0.33"

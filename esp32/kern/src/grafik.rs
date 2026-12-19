@@ -72,13 +72,13 @@ pub const VORBEHALT_DIENSTE: usize = 768 * 1024;
 ///   Extremtest 7.12., Lauf 4: zerstückelter Heap (grösster Block 544 KB,
 ///   gesamt 1347 KB), das Menü (298 KB) verlangte Puffer plus Reserve am
 ///   Stück und bekam kein Fenster.
-/// - gewöhnliche Programme: Puffer plus [`RESERVE`] am Stück, und vom
-///   gesamten freien Heap bleibt danach [`VORBEHALT_DIENSTE`] (plus Reserve).
+/// - gewöhnliche Programme: der Puffer passt in den grössten freien Block,
+///   und vom gesamten freien Heap bleiben [`VORBEHALT_DIENSTE`] und Reserve.
 pub fn fenster_grenze(dienst: bool, groesster_block: usize, gesamt: usize) -> usize {
     if dienst {
         groesster_block.saturating_add(RESERVE).min(gesamt)
     } else {
-        groesster_block.min(gesamt.saturating_sub(VORBEHALT_DIENSTE))
+        groesster_block.saturating_add(RESERVE).min(gesamt.saturating_sub(VORBEHALT_DIENSTE))
     }
 }
 

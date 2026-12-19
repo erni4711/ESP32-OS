@@ -401,6 +401,10 @@ pub fn start() {
         starten("ersteinrichtung");
     } else {
         sys::debug_text("Ersteinrichtung: schon erledigt\n");
+        #[cfg(feature = "hati")]
+        if crate::konfig::hati_autostart() {
+            starten("hati");
+        }
     }
 }
 

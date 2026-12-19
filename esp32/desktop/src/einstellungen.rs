@@ -42,6 +42,8 @@ pub const WLAN_ZEILEN: usize = 4;
 pub const UPDATE_SUCHEN: u32 = 160;
 pub const UPDATE_INSTALLIEREN: u32 = 161;
 pub const FTP: u32 = 162;
+#[cfg(feature = "esphome-ota")]
+pub const OTA_PASSWORD: u32 = 163;
 
 const HG: u32 = 0xF0F0F0;
 const BLAU: u32 = 0x3A7AC0;
@@ -330,12 +332,14 @@ fn zeichnen(z: &Zustand) {
                     format!("ftp://{a}.{b}.{c}.{d}:21")
                 }
                 crate::ftp::WAITING => t("Waiting for Wi-Fi", "Warte auf WLAN").to_string(),
-                crate::ftp::NO_CARD => t("No SD card", "Keine SD-Karte").to_string(),
+                crate::ftp::NO_STORAGE => t("Internal storage unavailable", "Interner Speicher nicht verfuegbar").to_string(),
                 crate::ftp::ERROR => t("FTP error; see log", "FTP-Fehler; siehe Log").to_string(),
                 _ => String::new(),
             };
             text(235, 214, &status, 0x202020);
-            text(235, 234, t("Anonymous read/write; trusted Wi-Fi only.", "Anonym lesen/schreiben; nur vertrautes WLAN."), 0xB03030);
+            text(235, 234, t("Anonymous read/write: internal and SD.",
+                "Anonym lesen/schreiben: intern und SD."), 0xB03030);
+            text(235, 254, t("Trusted Wi-Fi only.", "Nur vertrautes WLAN."), 0xB03030);
         }
         Seite::Energie => {
             text(20, 60, t("Screen off after (no touch):", "Bildschirm aus nach (ohne Berührung):"), 0x202020);
@@ -369,6 +373,15 @@ fn zeichnen(z: &Zustand) {
                 text(20, 176, t("Updates need Wi-Fi.", "Updates brauchen WLAN."), 0x808080);
             }
             text(20, 200, &z.update_text, 0x1A3A6A);
+            #[cfg(feature = "esphome-ota")]
+            {
+                let label = match konfig::ota_password() {
+                    Ok(Some(_)) => t("OTA password: set", "OTA-Passwort: gesetzt"),
+                    Ok(None) => t("OTA password: off", "OTA-Passwort: aus"),
+                    Err(_) => t("OTA password: error", "OTA-Passwort: Fehler"),
+                };
+                knopf(OTA_PASSWORD, 20, 220, 300, 32, 0xD8D8D8, label, 0x202020);
+            }
         }
         Seite::Sprache => {
             let s = kern::sprache::aktuell();
@@ -397,6 +410,38 @@ fn wlan_neu(z: &mut Zustand, l: &crate::wlan::Liste) {
 
 fn gespeichert(ok: bool) -> String {
     if ok { String::new() } else { t("Could not save the setting", "Einstellung nicht gespeichert").to_string() }
+}
+
+#[cfg(feature = "esphome-ota")]
+fn ota_password_einstellen() -> String {
+    let Some(password) = crate::dateimanager::passwort_dialog(
+        t("OTA password: 16-64 letters/digits; blank disables", "OTA-Passwort: 16-64 Buchstaben/Ziffern; leer schaltet aus"),
+        "",
+    ) else { return String::new() };
+    if password.is_empty() {
+        if !crate::dateimanager::frage(
+            t("Disable OTA", "OTA ausschalten"),
+            t("Disable network firmware uploads?", "Netzwerk-Firmwareupdates ausschalten?"),
+            t("Disable", "Ausschalten"),
+        ) { return String::new() }
+    } else {
+        if !konfig::ota_password_valid(&password) {
+            return t("Use 16-64 ASCII letters or digits.", "16-64 ASCII-Buchstaben oder Ziffern eingeben.").to_string();
+        }
+        let Some(confirm) = crate::dateimanager::passwort_dialog(t("Repeat OTA password", "OTA-Passwort wiederholen"), "") else {
+            return String::new();
+        };
+        if password != confirm {
+            return t("Passwords do not match.", "Passwoerter stimmen nicht ueberein.").to_string();
+        }
+    }
+    match konfig::ota_password_setzen((!password.is_empty()).then_some(password.as_str())) {
+        Ok(()) => String::new(),
+        Err(error) => {
+            sys::debug_text(&format!("OTA settings: {error}"));
+            t("Could not save OTA password.", "OTA-Passwort nicht gespeichert.").to_string()
+        }
+    }
 }
 
 /// Programm „einstellungen“ (Parameter: Seite, z. B. „language“).
@@ -551,6 +596,8 @@ pub fn programm() {
                         };
                         sys::debug_text(&format!("Update: {}\n", z.update_text));
                     }
+                    #[cfg(feature = "esphome-ota")]
+                    OTA_PASSWORD if z.seite == Seite::System => z.meldung = ota_password_einstellen(),
                     UPDATE_INSTALLIEREN => {
                         if let Some(f) = z.update.clone() {
                             let laden = t("Downloading", "Lade");

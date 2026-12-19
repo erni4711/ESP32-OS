@@ -1172,6 +1172,11 @@ pub fn system_belegung_moeglich(n: usize) -> bool {
     n.checked_add(crate::grafik::RESERVE).is_some_and(|b| prozess::system_frei() >= b)
 }
 
+/// Wie [`system_belegung_moeglich`], für mehrere getrennte Belegungen.
+pub fn system_belegung_gesamt_moeglich(n: usize) -> bool {
+    n.checked_add(crate::grafik::RESERVE).is_some_and(|b| prozess::system_frei_gesamt() >= b)
+}
+
 /// Freier Platz im Heap des eigenen Programms (ohne Blockköpfe und
 /// Zerstückelung zu rechnen); None ausserhalb eines Programms.
 pub fn programm_speicher_frei() -> Option<usize> {
@@ -1490,6 +1495,34 @@ pub fn foto_in(ziel: &mut Puffer) -> bool {
                 return false;
             }
             w.komponieren(ziel);
+            true
+        })
+    })
+}
+
+/// Compose one consistent snapshot into preallocated screen-width strips.
+/// Pending dirty regions are left untouched.
+pub fn foto_streifen(streifen: &mut [Puffer]) -> bool {
+    kern_abschnitt(|| {
+        fenster::mit_welt(|w| {
+            let mut hoehe = 0usize;
+            for bild in streifen.iter() {
+                if bild.w != w.w as usize || bild.h == 0
+                    || bild.w.checked_mul(bild.h) != Some(bild.px.len())
+                {
+                    return false;
+                }
+                let Some(neu) = hoehe.checked_add(bild.h) else { return false };
+                hoehe = neu;
+            }
+            if hoehe != w.h as usize {
+                return false;
+            }
+            let mut y = 0;
+            for bild in streifen {
+                w.komponieren_streifen(bild, y);
+                y += bild.h;
+            }
             true
         })
     })

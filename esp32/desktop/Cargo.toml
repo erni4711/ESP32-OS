@@ -22,6 +22,9 @@ cc = "1"
 guition = []
 # Waveshare ESP32-P4-WIFI6-Touch-LCD-10.1 (board name in the About dialog)
 waveshare-lcd-x = []
+# Work in progress: HATi preview and configuration, not a functional panel.
+hati = ["dep:serde_json"]
+esphome-ota = ["kern/esphome-ota"]
 
 [dependencies]
 kern = { path = "../kern" }
@@ -32,6 +35,7 @@ miniz_oxide = { version = "0.9", default-features = false, features = ["with-all
 # Musikplayer (A5): MP3-Decoder in reinem Rust (Port von minimp3, MIT/Apache-2.0);
 # ohne SIMD (`wide`) und ohne Layer I/II
 nanomp3 = { version = "0.2", default-features = false, features = ["std"] }
+serde_json = { version = "1", optional = true, features = ["arbitrary_precision"] }
 
 # 32 Bit (i686, Board): Browser (NetSurf, B1)
 [target.'cfg(target_pointer_width = "32")'.dependencies]

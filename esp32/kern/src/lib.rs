@@ -21,6 +21,8 @@ pub mod abruf;
 pub mod aktualisierung;
 mod alloc;
 pub mod datei;
+#[cfg(feature = "esphome-ota")]
+pub mod esphome_ota;
 pub mod fenster;
 pub mod grafik;
 pub mod heap;

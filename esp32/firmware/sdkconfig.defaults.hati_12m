@@ -1,0 +1,6 @@
+# Experimental: required to execute the game images above 16 MiB.
+CONFIG_IDF_EXPERIMENTAL_FEATURES=y
+CONFIG_BOOTLOADER_CACHE_32BIT_ADDR_QUAD_FLASH=y
+# Keep the 32-bit bootloader within the existing 0x8000 table offset.
+CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
+CONFIG_APP_PROJECT_VER="esp32os-lcd-x-hati-12m"

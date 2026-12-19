@@ -1,0 +1,11 @@
+# Experimental LCD-X HATi layout; requires 32-bit flash cache mapping.
+# Build-only: do not flash without a verified backup and migration procedure.
+# Name,     Type, SubType,   Offset,      Size
+nvs,        data, nvs,       0x9000,      0x6000
+phy_init,   data, phy,       0xf000,      0x1000
+otadata,    data, ota,       0x10000,     0x2000
+esp32os_a,  app,  ota_0,     0x20000,     0x7F0000
+esp32os_b,  app,  ota_1,     0x810000,    0x7F0000
+doomapp,    app,  ota_2,     0x1000000,   0x200000
+quakeapp,   app,  ota_3,     0x1200000,   0x200000
+daten,      data, fat,       0x1400000,   0xC00000

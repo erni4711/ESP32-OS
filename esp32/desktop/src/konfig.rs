@@ -107,6 +107,149 @@ fn speichern(schluessel: &str, wert: &str) -> bool {
     libini::schreiben(DATEI, SEKTION, schluessel, wert)
 }
 
+#[cfg(feature = "esphome-ota")]
+static OTA_PASSWORD: Mutex<Option<Option<String>>> = Mutex::new(None);
+
+#[cfg(feature = "esphome-ota")]
+pub fn ota_password_valid(password: &str) -> bool {
+    (16..=64).contains(&password.len()) && password.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+#[cfg(feature = "esphome-ota")]
+pub fn ota_password() -> Result<Option<String>, &'static str> {
+    crate::shell::sperre_vorbereiten(&OTA_PASSWORD);
+    kern::geschuetzt(|| {
+        let mut cached = OTA_PASSWORD.lock().unwrap_or_else(|error| error.into_inner());
+        if cached.is_none() {
+            let password = match libini::lesen_geprueft(DATEI, SEKTION, "ota_password").map_err(|_| "Could not read OTA settings")? {
+                None => None,
+                Some(password) if password == "off" => None,
+                Some(password) if ota_password_valid(&password) => Some(password),
+                Some(_) => return Err("Invalid stored OTA password"),
+            };
+            kern::kern_abschnitt(|| *cached = Some(password.as_deref().map(str::to_string)));
+        }
+        Ok(cached.as_ref().cloned().flatten())
+    })
+}
+
+#[cfg(feature = "esphome-ota")]
+pub fn ota_password_setzen(password: Option<&str>) -> Result<(), &'static str> {
+    if password.is_some_and(|value| !ota_password_valid(value)) {
+        return Err("OTA password must be 16-64 ASCII letters or digits");
+    }
+    crate::shell::sperre_vorbereiten(&OTA_PASSWORD);
+    kern::geschuetzt(|| {
+        let mut cached = OTA_PASSWORD.lock().unwrap_or_else(|error| error.into_inner());
+        if speichern("ota_password", password.unwrap_or("off")) {
+            kern::kern_abschnitt(|| *cached = Some(password.map(str::to_string)));
+            Ok(())
+        } else {
+            Err("Could not save OTA password")
+        }
+    })
+}
+
+#[cfg(feature = "esphome-ota")]
+pub fn ota_password_ausfuehren<R>(password: &str, action: impl FnOnce() -> R) -> Option<R> {
+    crate::shell::sperre_vorbereiten(&OTA_PASSWORD);
+    kern::geschuetzt(|| {
+        let cached = OTA_PASSWORD.lock().unwrap_or_else(|error| error.into_inner());
+        if cached.as_ref().and_then(Option::as_deref) == Some(password) {
+            Some(action())
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(feature = "hati")]
+pub fn hati_autostart() -> bool {
+    zahl("hati_autostart").is_some_and(|wert| wert != 0)
+}
+
+#[cfg(feature = "hati")]
+pub fn hati_autostart_setzen(an: bool) -> bool {
+    speichern("hati_autostart", if an { "1" } else { "0" })
+}
+
+#[cfg(feature = "hati")]
+pub fn hati_home_assistant() -> Result<Option<(String, String)>, serde_json::Error> {
+    let Some(value) = lesen("hati_home_assistant") else {
+        return Ok(None);
+    };
+    let (url, token): (String, String) = serde_json::from_str(&value)?;
+    if url.is_empty() || token.is_empty() { Ok(None) } else { Ok(Some((url, token))) }
+}
+
+#[cfg(feature = "hati")]
+pub fn hati_home_assistant_setzen(url: &str, token: &str) -> bool {
+    serde_json::to_string(&(url, token)).is_ok_and(|value| speichern("hati_home_assistant", &value))
+}
+
+#[cfg(feature = "hati")]
+static HATI_ADMIN_PIN: AtomicU32 = AtomicU32::new(u32::MAX);
+#[cfg(feature = "hati")]
+static HATI_ADMIN_PIN_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(feature = "hati")]
+pub fn hati_admin_pin_code(pin: &str) -> Option<u32> {
+    if !(4..=8).contains(&pin.len()) || !pin.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(((pin.len() as u32) << 27) | pin.parse::<u32>().ok()?)
+}
+
+#[cfg(feature = "hati")]
+pub fn hati_admin_pin() -> Result<Option<u32>, &'static str> {
+    kern::geschuetzt(|| {
+        let _guard = HATI_ADMIN_PIN_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut code = HATI_ADMIN_PIN.load(Ordering::Acquire);
+        if code == u32::MAX {
+            code = match libini::lesen_geprueft(DATEI, SEKTION, "hati_admin_pin")
+                .map_err(|_| "Could not read admin PIN settings")?
+            {
+                None => 0,
+                Some(pin) if pin == "off" => 0,
+                Some(pin) => hati_admin_pin_code(&pin).ok_or("Invalid stored admin PIN")?,
+            };
+            HATI_ADMIN_PIN.store(code, Ordering::Release);
+        }
+        Ok((code != 0).then_some(code))
+    })
+}
+
+#[cfg(feature = "hati")]
+pub fn hati_admin_pin_setzen(pin: Option<&str>) -> Result<(), &'static str> {
+    let code = match pin {
+        Some(pin) => hati_admin_pin_code(pin).ok_or("PIN must contain 4 to 8 digits")?,
+        None => 0,
+    };
+    kern::geschuetzt(|| {
+        let _guard = HATI_ADMIN_PIN_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        if !speichern("hati_admin_pin", pin.unwrap_or("off")) {
+            return Err("Could not save admin PIN");
+        }
+        HATI_ADMIN_PIN.store(code, Ordering::Release);
+        Ok(())
+    })
+}
+
+#[cfg(feature = "hati")]
+pub fn hati_admin_fingerprint() -> Option<String> {
+    lesen("hati_admin_fingerprint").filter(|fingerprint| ist_sha256_hex(fingerprint))
+}
+
+#[cfg(feature = "hati")]
+pub fn hati_admin_fingerprint_setzen(fingerprint: &str) -> bool {
+    ist_sha256_hex(fingerprint) && speichern("hati_admin_fingerprint", fingerprint)
+}
+
+#[cfg(feature = "hati")]
+fn ist_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// Q2: Ort der Wetter-App (Name, Breite, Länge), `None` ohne Auswahl.
 pub fn wetter_ort() -> Option<crate::wetter::Ort> {
     let name = lesen("wetter_ort")?;
@@ -117,7 +260,9 @@ pub fn wetter_ort() -> Option<crate::wetter::Ort> {
 
 /// Q2: Ort der Wetter-App speichern.
 pub fn wetter_ort_setzen(o: &crate::wetter::Ort) -> bool {
-    speichern("wetter_ort", &o.name) && speichern("wetter_lat", &format!("{:.4}", o.lat)) && speichern("wetter_lon", &format!("{:.4}", o.lon))
+    speichern("wetter_ort", &o.name)
+        && speichern("wetter_lat", &format!("{:.4}", o.lat))
+        && speichern("wetter_lon", &format!("{:.4}", o.lon))
 }
 
 /// Gespeicherte Einstellungen übernehmen (Standard: Englisch, Layout CH,
@@ -132,7 +277,8 @@ pub fn laden() {
         .or_else(|| lesen("language").and_then(|k| sprache::aus_kuerzel(&k)))
         .unwrap_or(Sprache::Englisch);
     sprache::setzen(s);
-    let l = lesen("keyboard").and_then(|k| crate::tastatur::Layout::aus_kuerzel(&k)).unwrap_or(crate::tastatur::Layout::Ch);
+    let l =
+        lesen("keyboard").and_then(|k| crate::tastatur::Layout::aus_kuerzel(&k)).unwrap_or(crate::tastatur::Layout::Ch);
     crate::tastatur::layout_setzen(l);
     if let Some(h) = zahl("brightness") {
         HELLIGKEIT.store(h.clamp(1, 10) as u8, Ordering::Relaxed);
@@ -226,7 +372,8 @@ pub fn lautstaerke_setzen(v: u8) -> bool {
 pub fn wecker_setzen(minute: u32, an: bool) -> bool {
     let minute = minute % (24 * 60);
     WECKER.store(minute | u32::from(an) << 16, Ordering::Relaxed);
-    speichern("alarm", &format!("{:02}:{:02}", minute / 60, minute % 60)) && speichern("alarm_on", if an { "1" } else { "0" })
+    speichern("alarm", &format!("{:02}:{:02}", minute / 60, minute % 60))
+        && speichern("alarm_on", if an { "1" } else { "0" })
 }
 
 pub fn bildschirm_aus_setzen(s: u32) -> bool {
@@ -249,7 +396,8 @@ pub fn hintergrund() -> Hintergrund {
     // zwangsweise angehaltenes Programm hält die Sperre nie)
     // Kopie im Heap des Aufrufers (M8, wie shell::symbol)
     crate::shell::sperre_vorbereiten(&HINTERGRUND);
-    kern::geschuetzt(|| HINTERGRUND.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap_or(Hintergrund::Verlauf(0))
+    kern::geschuetzt(|| HINTERGRUND.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        .unwrap_or(Hintergrund::Verlauf(0))
 }
 
 /// Vorbereitetes Hintergrundbild: halbe Bildschirmgrösse in RGB565 (Kopf:
@@ -327,7 +475,10 @@ impl HintergrundBild {
             (bw as f32, bw as f32 * h as f32 / w as f32)
         };
         Some(Self {
-            bw, bh, w, h,
+            bw,
+            bh,
+            w,
+            h,
             sx: crop_w / w as f32,
             sy: crop_h / h as f32,
             ox: (bw as f32 - crop_w) / 2.0,

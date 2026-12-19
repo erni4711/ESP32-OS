@@ -319,7 +319,7 @@ pub fn geschuetzt<R>(f: impl FnOnce() -> R) -> R {
 /// Soll der laufende Faden enden? Für Warteschleifen in [`geschuetzt`]en
 /// Abschnitten: Sie geben dann einen Fehler zurück, das Programm endet beim
 /// nächsten Systemaufruf.
-pub(crate) fn ende_angefordert() -> bool {
+pub fn ende_angefordert() -> bool {
     let fd = faden();
     if fd.is_null() {
         return false;

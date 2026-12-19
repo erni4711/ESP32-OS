@@ -1,4 +1,4 @@
-//! Anonymous FTP access to the SD card. Disabled until explicitly enabled.
+//! Anonymous FTP access to internal storage and the SD card. Disabled by default.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -12,26 +12,27 @@ pub static STATUS: AtomicU8 = AtomicU8::new(0);
 pub const OFF: u8 = 0;
 pub const WAITING: u8 = 1;
 pub const READY: u8 = 2;
-pub const NO_CARD: u8 = 3;
+pub const NO_STORAGE: u8 = 3;
 pub const ERROR: u8 = 4;
 
 const TICK: Duration = Duration::from_millis(250);
 
 /// Start once from the firmware after mounting storage.
-pub fn start(root: &'static str, card_available: fn() -> bool) {
+pub fn start(root: &'static str, sd_root: &'static str, card_available: fn() -> bool) {
     if let Err(e) = std::thread::Builder::new().name("ftp".into()).stack_size(8192).spawn(move || {
         loop {
             if !ENABLED.load(Ordering::Acquire) {
                 STATUS.store(OFF, Ordering::Release);
-            } else if !card_available() {
-                STATUS.store(NO_CARD, Ordering::Release);
+            } else if !Path::new(root).is_dir() {
+                STATUS.store(NO_STORAGE, Ordering::Release);
             } else if !kern::wlan::zustand().verbunden {
                 STATUS.store(WAITING, Ordering::Release);
             } else {
                 match TcpListener::bind((Ipv4Addr::UNSPECIFIED, 21)) {
                     Ok(listener) => {
                         STATUS.store(READY, Ordering::Release);
-                        if let Err(e) = serve(&listener, Path::new(root), &ENABLED, || kern::wlan::zustand().verbunden && card_available()) {
+                        if let Err(e) = serve(&listener, Path::new(root), Path::new(sd_root), &ENABLED,
+                            || kern::wlan::zustand().verbunden && Path::new(root).is_dir(), card_available) {
                             log_error(&format!("FTP: {e}"));
                             STATUS.store(ERROR, Ordering::Release);
                         }
@@ -54,12 +55,13 @@ fn log_error(message: &str) {
     kern::sys::debug_text(message);
 }
 
-fn serve(listener: &TcpListener, root: &Path, enabled: &AtomicBool, available: impl Fn() -> bool) -> io::Result<()> {
+fn serve(listener: &TcpListener, root: &Path, sd_root: &Path, enabled: &AtomicBool,
+    available: impl Fn() -> bool, card_available: impl Fn() -> bool) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     while enabled.load(Ordering::Acquire) && available() {
         match listener.accept() {
             Ok((stream, _)) => {
-                if let Err(e) = session(stream, root, enabled) {
+                if let Err(e) = session(stream, root, sd_root, enabled, &card_available) {
                     log_error(&format!("FTP session: {e}"));
                 }
             }
@@ -75,7 +77,7 @@ fn reply(s: &mut TcpStream, text: &str) -> io::Result<()> {
 }
 
 // Reject traversal above root, platform-specific separators, and symlinks.
-fn resolve(root: &Path, cwd: &str, input: &str) -> io::Result<(String, PathBuf)> {
+fn resolve(root: &Path, sd_root: &Path, cwd: &str, input: &str, card_available: bool) -> io::Result<(String, PathBuf)> {
     let mut parts = Vec::new();
     let combined = if input.starts_with('/') { input.to_string() } else { format!("{cwd}/{input}") };
     for part in combined.split('/') {
@@ -83,15 +85,22 @@ fn resolve(root: &Path, cwd: &str, input: &str) -> io::Result<(String, PathBuf)>
             "" | "." => {}
             ".." => {
                 if parts.pop().is_none() {
-                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "outside SD card"));
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "outside FTP root"));
                 }
             }
             p if p.contains(['\\', ':', '\0', '\r', '\n']) => return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid path")),
             p => parts.push(p),
         }
     }
-    let mut path = root.to_path_buf();
-    for part in &parts {
+    let is_sd = parts.first().is_some_and(|part| part.eq_ignore_ascii_case("sdcard"));
+    if is_sd && !card_available {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "SD card unavailable"));
+    }
+    if is_sd {
+        parts[0] = "sdcard";
+    }
+    let mut path = if is_sd { sd_root.to_path_buf() } else { root.to_path_buf() };
+    for part in parts.iter().skip(usize::from(is_sd)) {
         path.push(part);
         match fs::symlink_metadata(&path) {
             Ok(m) if m.file_type().is_symlink() => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "symlink")),
@@ -151,7 +160,8 @@ fn transfer(mut source: impl Read, mut target: impl Write, enabled: &AtomicBool)
     Err(io::Error::new(io::ErrorKind::Interrupted, "server disabled"))
 }
 
-fn session(mut control: TcpStream, root: &Path, enabled: &AtomicBool) -> io::Result<()> {
+fn session(mut control: TcpStream, root: &Path, sd_root: &Path, enabled: &AtomicBool,
+    card_available: &impl Fn() -> bool) -> io::Result<()> {
     control.set_read_timeout(Some(Duration::from_secs(1)))?;
     control.set_write_timeout(Some(Duration::from_secs(2)))?;
     let peer = control.peer_addr()?.ip();
@@ -209,7 +219,7 @@ fn session(mut control: TcpStream, root: &Path, enabled: &AtomicBool) -> io::Res
             "PWD" | "XPWD" => reply(&mut control, &format!("257 \"{}\"", cwd.replace('"', "\"\"")))?,
             "CWD" | "CDUP" => {
                 let path = if cmd == "CDUP" { ".." } else { arg };
-                match resolve(root, &cwd, path) {
+                match resolve(root, sd_root, &cwd, path, card_available()) {
                     Ok((name, p)) if p.is_dir() => { cwd = name; reply(&mut control, "250 Directory changed")?; }
                     _ => reply(&mut control, "550 Directory unavailable")?,
                 }
@@ -246,12 +256,12 @@ fn session(mut control: TcpStream, root: &Path, enabled: &AtomicBool) -> io::Res
                     reply(&mut control, "501 Invalid data address")?;
                 }
             }
-            "SIZE" => match resolve(root, &cwd, arg).and_then(|(_, p)| fs::metadata(p)) {
+            "SIZE" => match resolve(root, sd_root, &cwd, arg, card_available()).and_then(|(_, p)| fs::metadata(p)) {
                 Ok(m) if m.is_file() => reply(&mut control, &format!("213 {}", m.len()))?,
                 _ => reply(&mut control, "550 File unavailable")?,
             },
-            "RNFR" => match resolve(root, &cwd, arg) {
-                Ok((name, path)) if name != "/" && path.exists() => {
+            "RNFR" => match resolve(root, sd_root, &cwd, arg, card_available()) {
+                Ok((name, path)) if name != "/" && name != "/sdcard" && path.exists() => {
                     rename_from = Some(name);
                     reply(&mut control, "350 Send RNTO")?;
                 }
@@ -260,17 +270,22 @@ fn session(mut control: TcpStream, root: &Path, enabled: &AtomicBool) -> io::Res
             "RNTO" => {
                 let result = rename_from.take().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing RNFR"))
                     .and_then(|from| {
-                        let (_, source) = resolve(root, "/", &from)?;
-                        let (name, target) = resolve(root, &cwd, arg)?;
-                        if name == "/" { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "root")); }
+                        let (_, source) = resolve(root, sd_root, "/", &from, card_available())?;
+                        let (name, target) = resolve(root, sd_root, &cwd, arg, card_available())?;
+                        if name == "/" || name == "/sdcard" {
+                            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "storage root"));
+                        }
+                        if from.starts_with("/sdcard/") != name.starts_with("/sdcard/") {
+                            return Err(io::Error::new(io::ErrorKind::InvalidInput, "cross-storage rename"));
+                        }
                         fs::rename(source, target)
                     });
                 reply(&mut control, if result.is_ok() { "250 Renamed" } else { "550 Rename failed" })?;
             }
             "LIST" | "NLST" | "RETR" | "STOR" => {
                 let name = if matches!(cmd.as_str(), "LIST" | "NLST") && (arg.is_empty() || arg.starts_with('-')) { "." } else { arg };
-                match resolve(root, &cwd, name) {
-                    Ok((_, path)) => {
+                match resolve(root, sd_root, &cwd, name, card_available()) {
+                    Ok((virtual_path, path)) => {
                         if endpoint.is_none() {
                             reply(&mut control, "425 Set a data connection")?;
                         } else {
@@ -284,12 +299,20 @@ fn session(mut control: TcpStream, root: &Path, enabled: &AtomicBool) -> io::Res
                                             let entry = entry?;
                                             let name = entry.file_name().to_string_lossy().into_owned();
                                             if name.contains(['\r', '\n']) { continue; }
+                                            if virtual_path == "/" && name.eq_ignore_ascii_case("sdcard") { continue; }
                                             if entry.file_type()?.is_symlink() { continue; }
                                             let m = entry.metadata()?;
                                             if cmd == "NLST" {
                                                 write!(data, "{name}\r\n")?;
                                             } else {
                                                 write!(data, "{}rw-rw-rw- 1 ftp ftp {} Jan 01 00:00 {name}\r\n", if m.is_dir() { 'd' } else { '-' }, m.len())?;
+                                            }
+                                        }
+                                        if virtual_path == "/" && card_available() {
+                                            if cmd == "NLST" {
+                                                write!(data, "sdcard\r\n")?;
+                                            } else {
+                                                write!(data, "drw-rw-rw- 1 ftp ftp 0 Jan 01 00:00 sdcard\r\n")?;
                                             }
                                         }
                                         data.flush()
@@ -303,8 +326,10 @@ fn session(mut control: TcpStream, root: &Path, enabled: &AtomicBool) -> io::Res
                 }
             }
             "DELE" | "MKD" | "RMD" => {
-                let result = resolve(root, &cwd, arg).and_then(|(name, p)| {
-                    if name == "/" { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "root")); }
+                let result = resolve(root, sd_root, &cwd, arg, card_available()).and_then(|(name, p)| {
+                    if name == "/" || name == "/sdcard" {
+                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "storage root"));
+                    }
                     match cmd.as_str() { "DELE" => fs::remove_file(p), "MKD" => fs::create_dir(p), _ => fs::remove_dir(p) }?;
                     Ok(name)
                 });
@@ -346,15 +371,27 @@ mod tests {
     }
 
     #[test]
-    fn anonymous_read_write_and_root_boundary() {
-        let root = std::env::temp_dir().join(format!("esp32os-ftp-{}", std::process::id()));
+    fn anonymous_read_write_and_storage_boundaries() {
+        let base = std::env::temp_dir().join(format!("esp32os-ftp-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let root = base.join("internal");
+        let sd_root = base.join("card");
         fs::create_dir(&root).unwrap();
+        fs::create_dir(&sd_root).unwrap();
+        fs::create_dir(root.join("sdcard")).unwrap();
+        fs::write(root.join("sdcard").join("hidden.txt"), b"internal").unwrap();
         let enabled = Arc::new(AtomicBool::new(true));
+        let card = Arc::new(AtomicBool::new(true));
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let root_thread = root.clone();
+        let sd_thread = sd_root.clone();
         let enabled_thread = enabled.clone();
-        let thread = std::thread::spawn(move || serve(&listener, &root_thread, &enabled_thread, || true).unwrap());
+        let card_thread = card.clone();
+        let thread = std::thread::spawn(move || {
+            serve(&listener, &root_thread, &sd_thread, &enabled_thread, || true,
+                || card_thread.load(Ordering::Acquire)).unwrap()
+        });
         let stream = TcpStream::connect(addr).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut reader = BufReader::new(stream);
@@ -363,6 +400,9 @@ mod tests {
         command(&mut reader, "PASS test", "230");
         command(&mut reader, "CWD ..", "550");
         command(&mut reader, "STOR ../escape", "550");
+        command(&mut reader, "RMD /sdcard", "550");
+        command(&mut reader, "RNFR /SDCARD", "550");
+        command(&mut reader, "MKD /SdCaRd", "550");
         command(&mut reader, "MKD folder", "257");
         command(&mut reader, "CWD folder", "250");
         command(&mut reader, "CDUP", "250");
@@ -372,6 +412,18 @@ mod tests {
         data.write_all(b"hello").unwrap();
         drop(data);
         response(&mut reader, "226");
+        assert_eq!(fs::read(root.join("example.txt")).unwrap(), b"hello");
+        let mut data = passive(&mut reader);
+        command(&mut reader, "STOR /SDCARD/card.txt", "150");
+        data.write_all(b"card").unwrap();
+        drop(data);
+        response(&mut reader, "226");
+        assert_eq!(fs::read(sd_root.join("card.txt")).unwrap(), b"card");
+        command(&mut reader, "CWD /sdcard", "250");
+        assert!(command(&mut reader, "PWD", "257").contains("\"/sdcard\""));
+        command(&mut reader, "CDUP", "250");
+        command(&mut reader, "RNFR /sdcard/card.txt", "350");
+        command(&mut reader, "RNTO /card.txt", "550");
         command(&mut reader, "PORT 127,0,0,2,20,1", "501");
         command(&mut reader, "PORT 127,0,0,1,0,21", "501");
         let active = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -382,6 +434,8 @@ mod tests {
         let mut listing = String::new();
         data.read_to_string(&mut listing).unwrap();
         assert!(listing.contains("example.txt"));
+        assert!(listing.contains("sdcard"));
+        assert_eq!(listing.lines().filter(|line| line.ends_with(" sdcard")).count(), 1);
         response(&mut reader, "226");
         command(&mut reader, "SIZE example.txt", "213 5");
         let mut data = passive(&mut reader);
@@ -393,9 +447,25 @@ mod tests {
         command(&mut reader, "RNFR example.txt", "350");
         command(&mut reader, "RNTO renamed.txt", "250");
         command(&mut reader, "DELE renamed.txt", "250");
+        card.store(false, Ordering::Release);
+        command(&mut reader, "CWD /sdcard", "550");
+        let mut data = passive(&mut reader);
+        command(&mut reader, "NLST", "150");
+        let mut listing = String::new();
+        data.read_to_string(&mut listing).unwrap();
+        response(&mut reader, "226");
+        assert!(!listing.lines().any(|entry| entry == "sdcard"));
+        command(&mut reader, "DELE /sdcard/card.txt", "550");
+        card.store(true, Ordering::Release);
+        command(&mut reader, "DELE /sdcard/card.txt", "250");
+        assert_eq!(fs::read(root.join("sdcard").join("hidden.txt")).unwrap(), b"internal");
         command(&mut reader, "QUIT", "221");
         enabled.store(false, Ordering::Release);
         thread.join().unwrap();
+        fs::remove_dir(sd_root).unwrap();
+        fs::remove_file(root.join("sdcard").join("hidden.txt")).unwrap();
+        fs::remove_dir(root.join("sdcard")).unwrap();
         fs::remove_dir(root).unwrap();
+        fs::remove_dir(base).unwrap();
     }
 }

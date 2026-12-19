@@ -43,3 +43,9 @@ AUFTRAG-KolibriOS-P4.md
 esp32/desktop/tests/erwartet/s5/
 # Werbung/Kontakte (C5) – nur lokal
 promo.local/
+.vscode/settings.json
+.gitignore
+.gitignore
+secrets.yaml
+# Local password for the ESPHome-compatible OTA client.
+/esp32/firmware/secrets.yaml

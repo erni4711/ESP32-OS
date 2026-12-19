@@ -143,6 +143,11 @@ fn prog_oben() {
     }
 }
 
+fn prog_grosses_fenster() {
+    sys::fenster(1279, 799, 0x01_000000, 0, None);
+    sys::pruefe_ereignis();
+}
+
 fn prog_zeit() {
     let t0 = sys::zeitzaehler();
     let n0 = sys::zeit_ns();
@@ -226,6 +231,7 @@ static PROGRAMME: &[ProgrammEintrag] = &[
     ProgrammEintrag { name: "maus", heap_kb: 256, stapel_kb: 128, start: prog_maus },
     ProgrammEintrag { name: "maus_spaet", heap_kb: 256, stapel_kb: 128, start: prog_maus_spaet },
     ProgrammEintrag { name: "oben", heap_kb: 64, stapel_kb: 64, start: prog_oben },
+    ProgrammEintrag { name: "grosses_fenster", heap_kb: 64, stapel_kb: 64, start: prog_grosses_fenster },
     ProgrammEintrag { name: "zeit", heap_kb: 64, stapel_kb: 64, start: prog_zeit },
     ProgrammEintrag { name: "zeit2", heap_kb: 64, stapel_kb: 64, start: prog_zeit2 },
     ProgrammEintrag { name: "info", heap_kb: 256, stapel_kb: 128, start: prog_info },
@@ -301,6 +307,32 @@ fn bildvergleich(name: &str) {
 }
 
 // ------------------------------------------------------------ Tests
+
+#[test]
+fn grosses_fenster_bei_zerstueckeltem_system_heap() {
+    let _g = init();
+    kern::fenster::bildschirm(1280, 800);
+    let bytes = 1280 * 800 * 2;
+    let versuch = |block, gesamt| {
+        kern::grafik::TEST_SYSTEM_FREI.store(block, Ordering::SeqCst);
+        kern::grafik::TEST_SYSTEM_GESAMT.store(gesamt, Ordering::SeqCst);
+        let pid = kern::starte_name("grosses_fenster").unwrap();
+        let ergebnis = ende(pid);
+        kern::grafik::TEST_SYSTEM_FREI.store(usize::MAX, Ordering::SeqCst);
+        kern::grafik::TEST_SYSTEM_GESAMT.store(usize::MAX, Ordering::SeqCst);
+        ergebnis
+    };
+    assert_eq!(versuch(2016 * 1024, 5506 * 1024), Ende::Normal);
+    assert_eq!(versuch(bytes - 1, 5506 * 1024), Ende::SpeicherVoll);
+    assert_eq!(
+        versuch(bytes, bytes + kern::grafik::RESERVE + kern::grafik::VORBEHALT_DIENSTE - 1),
+        Ende::SpeicherVoll
+    );
+    assert_eq!(
+        versuch(bytes, bytes + kern::grafik::RESERVE + kern::grafik::VORBEHALT_DIENSTE),
+        Ende::Normal
+    );
+}
 
 #[test]
 fn zeichnen_text_bilder_erwartungsbild() {

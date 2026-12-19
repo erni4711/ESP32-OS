@@ -104,6 +104,37 @@ fn screenshot_fits_program_heap_at_native_resolution() {
         assert!(start.elapsed() < Duration::from_secs(8), "pattern did not render");
         std::thread::sleep(Duration::from_millis(10));
     }
+    let (w, h, expected) = sys::foto();
+    kern::grafik::TEST_SYSTEM_FREI.store(448 * 1024, Ordering::SeqCst);
+    kern::grafik::TEST_SYSTEM_GESAMT.store(2 * 1024 * 1024, Ordering::SeqCst);
+    assert!(desktop::bildschirmfoto::netz_aufnahme().is_err(), "capture must preserve the system memory reserve");
+    kern::grafik::TEST_SYSTEM_GESAMT.store(4 * 1024 * 1024, Ordering::SeqCst);
+    let snapshot = desktop::bildschirmfoto::netz_aufnahme();
+    kern::grafik::TEST_SYSTEM_FREI.store(usize::MAX, Ordering::SeqCst);
+    kern::grafik::TEST_SYSTEM_GESAMT.store(usize::MAX, Ordering::SeqCst);
+    let snapshot = snapshot.expect("network screenshot capture failed with fragmented memory");
+    let png = std::thread::scope(|scope| {
+        std::thread::Builder::new().stack_size(256 * 1024).spawn_scoped(scope, || {
+            let mut png = Vec::new();
+            desktop::bildschirmfoto::netz_png_ausgeben(&snapshot, |bytes| {
+                png.extend_from_slice(bytes);
+                Ok(())
+            }).unwrap();
+            png
+        }).unwrap().join().unwrap()
+    });
+    let (_, images) = kolibri::dekoder::dekodieren(&png).expect("invalid streamed PNG");
+    assert_eq!((images[0].w as usize, images[0].h as usize), (w, h));
+    assert!(images[0].px.iter().zip(&expected).all(|(&a, &b)| a & 0xFF_FFFF == b));
+    assert_eq!(
+        desktop::bildschirmfoto::netz_png_ausgeben(&snapshot, |_| Err("write failed".into())),
+        Err("write failed".into())
+    );
+    drop((snapshot, png, images, expected));
+    kern::grafik::TEST_SYSTEM_FREI.store(0, Ordering::SeqCst);
+    let low_memory = desktop::bildschirmfoto::netz_aufnahme();
+    kern::grafik::TEST_SYSTEM_FREI.store(usize::MAX, Ordering::SeqCst);
+    assert!(low_memory.is_err(), "network capture must reject insufficient memory");
     let (second, size) = capture(&root, 2);
     assert!(size > 1_000_000, "expected an incompressible image: {size} bytes");
     let folder = root.join("Screenshots");

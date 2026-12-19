@@ -128,7 +128,9 @@ pub fn freier_name(ordner: &str, name: &str) -> Option<String> {
         _ => (name, ""),
     };
     let kopie = t("Copy", "Kopie");
-    (1..=100).map(|n| if n == 1 { format!("{stamm} ({kopie}){endung}") } else { format!("{stamm} ({kopie} {n}){endung}") }).find(|k| art(&verbinden(ordner, k)).is_none())
+    (1..=100)
+        .map(|n| if n == 1 { format!("{stamm} ({kopie}){endung}") } else { format!("{stamm} ({kopie} {n}){endung}") })
+        .find(|k| art(&verbinden(ordner, k)).is_none())
 }
 
 fn liegt_in(kind: &str, eltern: &str) -> bool {
@@ -162,7 +164,11 @@ pub fn kopieren(q: &str, z: &str) -> Result<(), u32> {
                 if c != datei::OK && c != datei::EOF {
                     return Err(c);
                 }
-                let (w, _) = if off == 0 { datei::erstellen(z, &buf[..n as usize]) } else { datei::schreiben(z, off, &buf[..n as usize]) };
+                let (w, _) = if off == 0 {
+                    datei::erstellen(z, &buf[..n as usize])
+                } else {
+                    datei::schreiben(z, off, &buf[..n as usize])
+                };
                 if w != datei::OK {
                     return Err(w);
                 }
@@ -348,7 +354,13 @@ fn groesse_text(g: u64) -> String {
 }
 
 fn text(x: i32, y: i32, t: &str, farbe: u32) {
-    sys::text((x as u32) << 16 | y as u32 & 0xFFFF, 0x3000_0000 | farbe & 0xFF_FFFF, t.as_bytes(), t.chars().count() as u32, 0);
+    sys::text(
+        (x as u32) << 16 | y as u32 & 0xFFFF,
+        0x3000_0000 | farbe & 0xFF_FFFF,
+        t.as_bytes(),
+        t.chars().count() as u32,
+        0,
+    );
 }
 
 /// Text auf `max` Zeichen kürzen („…“ gibt es in der Schrift nicht: „..“).
@@ -367,7 +379,11 @@ fn zwei_zeilen(t: &str, max: usize) -> (String, String) {
 }
 
 fn kuerzen(t: &str, max: usize) -> String {
-    if t.chars().count() <= max { t.to_string() } else { format!("{}..", t.chars().take(max.saturating_sub(2)).collect::<String>()) }
+    if t.chars().count() <= max {
+        t.to_string()
+    } else {
+        format!("{}..", t.chars().take(max.saturating_sub(2)).collect::<String>())
+    }
 }
 
 fn knopf(id: u32, x: i32, y: i32, w: i32, h: i32, farbe: u32, beschriftung: &str, tf: u32) {
@@ -378,7 +394,10 @@ fn knopf(id: u32, x: i32, y: i32, w: i32, h: i32, farbe: u32, beschriftung: &str
 
 /// Liste der Dateiliste ins Protokoll (Nachweis am Board).
 fn protokoll(pfad: &str, liste: &[Eintrag]) {
-    let namen: Vec<String> = liste.iter().map(|e| if e.ordner { format!("{}/", e.name) } else { format!("{} ({})", e.name, e.groesse) }).collect();
+    let namen: Vec<String> = liste
+        .iter()
+        .map(|e| if e.ordner { format!("{}/", e.name) } else { format!("{} ({})", e.name, e.groesse) })
+        .collect();
     sys::debug_text(&format!("DM: {pfad}: {}\n", namen.join(", ")));
 }
 
@@ -411,17 +430,26 @@ fn im_faden<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option
 /// einer Zeile oben, damit die Bildschirmtastatur sie nicht verdeckt;
 /// „Enter“ der Tastatur bestätigt.
 pub fn name_dialog(titel: &str, vorgabe: &str) -> Option<String> {
-    eingabe_dialog(titel, vorgabe, false).map(|n| n.trim().to_string()).filter(|n| !n.is_empty())
+    let stem = match vorgabe.rfind('.') {
+        Some(i) if i > 0 => i,
+        _ => vorgabe.len(),
+    };
+    eingabe_dialog(titel, vorgabe, false, Some(stem)).map(|n| n.trim().to_string()).filter(|n| !n.is_empty())
+}
+
+/// Edit a text value with its existing contents selected.
+pub fn text_dialog(titel: &str, vorgabe: &str) -> Option<String> {
+    eingabe_dialog(titel, vorgabe, false, Some(vorgabe.len())).map(|n| n.trim().to_string()).filter(|n| !n.is_empty())
 }
 
 /// Passwort eingeben (WLAN): verdeckt (`*`), „Zeigen“ schaltet um; nicht
 /// gekürzt (Leerzeichen gehören zum Passwort). `None` = abgebrochen.
 pub fn passwort_dialog(titel: &str, vorgabe: &str) -> Option<String> {
-    eingabe_dialog(titel, vorgabe, true)
+    eingabe_dialog(titel, vorgabe, true, None)
 }
 
 /// Eingabefeld-Dialog (gemeinsam für Namen und Passwörter).
-fn eingabe_dialog(titel: &str, vorgabe: &str, passwort: bool) -> Option<String> {
+fn eingabe_dialog(titel: &str, vorgabe: &str, passwort: bool, selection_end: Option<usize>) -> Option<String> {
     let (titel, vorgabe) = (titel.to_string(), vorgabe.to_string());
     im_faden(move || {
         let mut puffer = vec![0u8; 256];
@@ -449,18 +477,14 @@ fn eingabe_dialog(titel: &str, vorgabe: &str, passwort: bool) -> Option<String> 
             char_width: 0,
         };
         edit_box_set_text(&mut feld, vorgabe.as_bytes());
-        if !passwort {
-            // Namensstamm markieren: Tippen ersetzt ihn, die Endung bleibt
-            let stamm = match vorgabe.rfind('.') {
-                Some(i) if i > 0 => i,
-                _ => vorgabe.len(),
-            };
+        if let Some(selection_end) = selection_end {
             feld.shift_old = 0;
-            feld.shift = stamm as u32;
-            feld.pos = stamm as u32;
+            feld.shift = selection_end as u32;
+            feld.pos = selection_end as u32;
         }
         sys::maske(0x27);
-        let ergebnis = |feld: &EditBox, puffer: &[u8]| String::from_utf8_lossy(&puffer[..feld.size as usize]).into_owned();
+        let ergebnis =
+            |feld: &EditBox, puffer: &[u8]| String::from_utf8_lossy(&puffer[..feld.size as usize]).into_owned();
         loop {
             match sys::warte_ereignis() {
                 1 => {
@@ -469,7 +493,16 @@ fn eingabe_dialog(titel: &str, vorgabe: &str, passwort: bool) -> Option<String> 
                     edit_box_draw(&mut feld);
                     if passwort {
                         let verdeckt = feld.flags & 1 != 0;
-                        knopf(4, 284, 3, 90, 42, 0xD8D8D8, if verdeckt { t("Show", "Zeigen") } else { t("Hide", "Verbergen") }, 0);
+                        knopf(
+                            4,
+                            284,
+                            3,
+                            90,
+                            42,
+                            0xD8D8D8,
+                            if verdeckt { t("Show", "Zeigen") } else { t("Hide", "Verbergen") },
+                            0,
+                        );
                     }
                     knopf(2, 380, 3, 90, 42, 0x3A7AC0, "OK", 0xFFFFFF);
                     knopf(3, 476, 3, 110, 42, 0xC8C8C8, t("Cancel", "Abbrechen"), 0);
@@ -498,7 +531,16 @@ fn eingabe_dialog(titel: &str, vorgabe: &str, passwort: bool) -> Option<String> 
                         feld.flags ^= 1;
                         edit_box_draw(&mut feld);
                         let verdeckt = feld.flags & 1 != 0;
-                        knopf(4, 284, 3, 90, 42, 0xD8D8D8, if verdeckt { t("Show", "Zeigen") } else { t("Hide", "Verbergen") }, 0);
+                        knopf(
+                            4,
+                            284,
+                            3,
+                            90,
+                            42,
+                            0xD8D8D8,
+                            if verdeckt { t("Show", "Zeigen") } else { t("Hide", "Verbergen") },
+                            0,
+                        );
                     }
                     1 | 3 => {
                         sys::textfeld_fokus(false);
@@ -526,7 +568,13 @@ pub fn frage(titel: &str, frage: &str, ja: &str) -> bool {
             match sys::warte_ereignis() {
                 1 => {
                     sys::neuzeichnen(1);
-                    sys::fenster((x as u32) << 16 | (w - 1) as u32, (y as u32) << 16 | (h - 1) as u32, 0x33 << 24 | HG, 0, Some(&titel));
+                    sys::fenster(
+                        (x as u32) << 16 | (w - 1) as u32,
+                        (y as u32) << 16 | (h - 1) as u32,
+                        0x33 << 24 | HG,
+                        0,
+                        Some(&titel),
+                    );
                     bild_auf(&symbol(14, 32), 10, 10, |_, _| HG);
                     // zwei Zeilen zu 42 Zeichen (lange Namen, D4-Texte)
                     let (z1, z2) = zwei_zeilen(&frage, 42);
@@ -563,7 +611,11 @@ fn geraete() -> Vec<Geraet> {
     let e = datei::einhaengungen();
     let mut v: Vec<Geraet> = Vec::new();
     let mut gesehen = Vec::new();
-    for (p, titel, sym) in [("/sd0/1", ("SD card", "SD-Karte"), 50), ("/rd/1", ("Internal", "Intern"), 37), ("/sys", ("System", "System"), 7)] {
+    for (p, titel, sym) in [
+        ("/sd0/1", ("SD card", "SD-Karte"), 50),
+        ("/rd/1", ("Internal", "Intern"), 37),
+        ("/sys", ("System", "System"), 7),
+    ] {
         if let Some((_, host)) = e.iter().find(|(k, _)| k == p.trim_matches('/'))
             && !gesehen.contains(host)
         {
@@ -668,7 +720,8 @@ fn zeichnen(z: &mut Zustand) {
     // Q1: im Papierkorb ist nur „Papierkorb“ hervorgehoben (vorher auch
     // das Gerät, auf dem er liegt)
     let im_korb = ist_korb(&z.pfad);
-    let geraete: Vec<(bool, usize, &'static str)> = z.geraete.iter().map(|g| (!im_korb && liegt_in(&z.pfad, &g.pfad), g.symbol, t(g.titel.0, g.titel.1))).collect();
+    let geraete: Vec<(bool, usize, &'static str)> =
+        z.geraete.iter().map(|g| (!im_korb && liegt_in(&z.pfad, &g.pfad), g.symbol, t(g.titel.0, g.titel.1))).collect();
     for (i, (aktiv, sym, titel)) in geraete.into_iter().enumerate() {
         let y = 4 + i as i32 * 48;
         let farbe = if aktiv { WAHL } else { 0xE2E6EC };
@@ -728,13 +781,29 @@ fn liste_zeichnen(z: &mut Zustand) {
         let farbe = if i % 2 == 0 { 0xFFFFFF } else { 0xF4F6F8 };
         let markiert = z.ablage.as_ref().is_some_and(|(p, aus)| *aus && p.contains(&verbinden(&z.pfad, &e.name)));
         let farbe = if markiert { 0xE8E8E8 } else { farbe };
-        sys::knopf((lx as u32) << 16 | (lw - 1) as u32, (y as u32) << 16 | (ZEILE - 1) as u32, (K_EINTRAG + (z.oben + i) as u32) | 0x4000_0000, farbe);
+        sys::knopf(
+            (lx as u32) << 16 | (lw - 1) as u32,
+            (y as u32) << 16 | (ZEILE - 1) as u32,
+            (K_EINTRAG + (z.oben + i) as u32) | 0x4000_0000,
+            farbe,
+        );
         sys::rechteck((lx as u32) << 16 | lw as u32, (y as u32) << 16 | ZEILE as u32, farbe);
         let b = z.sym_auf(symbol_fuer(e), farbe);
         kolibri::libimg::zeichnen(&b, lx + 6, y + (ZEILE - 32) / 2, b.w, b.h, 0, 0);
         let g = if e.ordner { String::new() } else { groesse_text(e.groesse) };
         let platz = ((lw - 46 - 90) / 8) as usize;
-        text(lx + 46, y + (ZEILE - 16) / 2, &kuerzen(&e.name, platz), if markiert { 0x808080 } else if e.ordner { 0x1A4A8A } else { 0x101010 });
+        text(
+            lx + 46,
+            y + (ZEILE - 16) / 2,
+            &kuerzen(&e.name, platz),
+            if markiert {
+                0x808080
+            } else if e.ordner {
+                0x1A4A8A
+            } else {
+                0x101010
+            },
+        );
         text(lx + lw - 8 - g.chars().count() as i32 * 8, y + (ZEILE - 16) / 2, &g, 0x606060);
     }
     // Bildlaufanzeige (Spur erst leeren: beim Blättern bleibt das Fenster
@@ -762,7 +831,10 @@ fn liste_blaettern(z: &mut Zustand) {
 /// Meldung, wenn ein Programm nicht startet (Rückgabe von `datei::starten`).
 pub(crate) fn startfehler(prog: &str, r: i32) -> String {
     match r {
-        -30 => format!("{prog}: {}", t("not enough memory - close other programs", "zu wenig Speicher - andere Programme schliessen")),
+        -30 => format!(
+            "{prog}: {}",
+            t("not enough memory - close other programs", "zu wenig Speicher - andere Programme schliessen")
+        ),
         -32 => format!("{prog}: {}", t("too many programs", "zu viele Programme")),
         r if r == -(datei::NICHT_GEFUNDEN as i32) => format!("{prog} {}", t("missing", "fehlt")),
         r => format!("{prog}: {} ({})", t("start failed", "Start fehlgeschlagen"), -r),
@@ -823,7 +895,11 @@ fn einfuegen(z: &mut Zustand) {
 /// Kontextmenü im Papierkorb: Wiederherstellen, Endgültig löschen.
 fn kontext_korb(z: &mut Zustand, e: &Eintrag) {
     let m = sys::maus(0);
-    let wahl = kontextmenue((m >> 16) as i32, (m & 0xFFFF) as i32, &[t("Restore", "Wiederherstellen"), t("Delete permanently", "Endgültig löschen")]);
+    let wahl = kontextmenue(
+        (m >> 16) as i32,
+        (m & 0xFFFF) as i32,
+        &[t("Restore", "Wiederherstellen"), t("Delete permanently", "Endgültig löschen")],
+    );
     let korb = z.pfad.clone();
     match wahl {
         Some(0) => {
@@ -852,7 +928,8 @@ fn kontext_korb(z: &mut Zustand, e: &Eintrag) {
 
 /// Papierkorb öffnen: der des aktuellen Geräts, sonst der interne.
 fn korb_oeffnen(z: &mut Zustand) {
-    let korb = papierkorb_von(&z.pfad).or_else(|| z.geraete.iter().find_map(|g| papierkorb_von(&g.pfad).filter(|_| !g.pfad.starts_with("/sd0"))));
+    let korb = papierkorb_von(&z.pfad)
+        .or_else(|| z.geraete.iter().find_map(|g| papierkorb_von(&g.pfad).filter(|_| !g.pfad.starts_with("/sd0"))));
     let Some(korb) = korb else {
         z.meldung = t("No recycle bin", "Kein Papierkorb").to_string();
         return;
@@ -889,7 +966,17 @@ fn kontext(z: &mut Zustand, i: usize) {
         return;
     }
     let m = sys::maus(0);
-    let wahl = kontextmenue((m >> 16) as i32, (m & 0xFFFF) as i32, &[t("Open", "Öffnen"), t("Copy", "Kopieren"), t("Cut", "Ausschneiden"), t("Rename", "Umbenennen"), t("Delete", "Löschen")]);
+    let wahl = kontextmenue(
+        (m >> 16) as i32,
+        (m & 0xFFFF) as i32,
+        &[
+            t("Open", "Öffnen"),
+            t("Copy", "Kopieren"),
+            t("Cut", "Ausschneiden"),
+            t("Rename", "Umbenennen"),
+            t("Delete", "Löschen"),
+        ],
+    );
     let p = verbinden(&z.pfad, &e.name);
     match wahl {
         Some(0) => oeffnen(z, &e),
@@ -1062,8 +1149,14 @@ mod tests {
 
     #[test]
     fn startfehler_nennt_den_grund() {
-        assert!(startfehler("bildbetrachter", -30).contains("Speicher") || startfehler("bildbetrachter", -30).contains("memory"));
-        assert!(startfehler("bildbetrachter", -(datei::NICHT_GEFUNDEN as i32)).ends_with("fehlt") || startfehler("bildbetrachter", -5).ends_with("missing"));
+        assert!(
+            startfehler("bildbetrachter", -30).contains("Speicher")
+                || startfehler("bildbetrachter", -30).contains("memory")
+        );
+        assert!(
+            startfehler("bildbetrachter", -(datei::NICHT_GEFUNDEN as i32)).ends_with("fehlt")
+                || startfehler("bildbetrachter", -5).ends_with("missing")
+        );
         assert!(!startfehler("bildbetrachter", -30).contains("fehlt"));
         assert!(startfehler("x", -31).contains("31"));
     }

@@ -1,0 +1,17 @@
+# Client configuration for uploading a prebuilt ESP32-OS image only.
+# Put esp32os_ota_password in secrets.yaml in this directory.
+esphome:
+  name: esp32os-ota
+
+esp32:
+  variant: esp32p4
+  engineering_sample: true
+  framework:
+    type: esp-idf
+
+network:
+
+ota:
+  - platform: esphome
+    port: 3232
+    password: !secret esp32os_ota_password

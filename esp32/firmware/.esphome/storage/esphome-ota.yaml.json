@@ -1,0 +1,35 @@
+{
+  "storage_version": 1,
+  "name": "esp32os-ota",
+  "friendly_name": null,
+  "comment": null,
+  "esphome_version": null,
+  "src_version": 1,
+  "address": null,
+  "web_port": null,
+  "esp_platform": "ESP32P4",
+  "build_path": "C:\\Users\\Bernd\\ESP32-OS\\esp32\\firmware\\.esphome\\build\\esp32os-ota",
+  "firmware_bin_path": null,
+  "loaded_integrations": [
+    "esp32",
+    "esphome",
+    "md5",
+    "mdns",
+    "network",
+    "ota",
+    "preferences",
+    "safe_mode",
+    "sha256",
+    "socket",
+    "watchdog"
+  ],
+  "loaded_platforms": [
+    "ota/esphome"
+  ],
+  "no_mdns": false,
+  "framework": "esp-idf",
+  "core_platform": "esp32",
+  "toolchain": "esp-idf",
+  "area": null,
+  "framework_version": "6.1.1"
+}

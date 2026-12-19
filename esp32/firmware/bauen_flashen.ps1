@@ -55,6 +55,10 @@ param(
     [switch]$NurBauen,
     [string]$Daten = '',
     [switch]$Wlan,
+    # Unfertige HATi-Vorschau nur für experimentelle LCD-X-OS-Builds.
+    [switch]$HatiPreview,
+    # Experimentelle 12-MiB-Datenpartition: ausschließlich bauen, nie flashen.
+    [switch]$HatiLayout12M,
     # Release-Firmware: ohne WLAN-Zugangsdaten, mit Prüfung (siehe Kopf)
     [switch]$Release,
     # Board nach dem Aufspielen nicht starten (erster Start erst beim
@@ -66,6 +70,13 @@ $danach = @()
 if ($Anhalten) { $danach = @('--after', 'no-reset') }
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+
+if ($HatiPreview -and ($Board -ne 'waveshare-lcd-x' -or $Bin -ne 'pudding-p4' -or $Release -or $Nur -notin @('alle', 'esp32os', 'factory'))) {
+    throw 'HatiPreview requires an LCD-X OS build without -Release'
+}
+if ($HatiLayout12M -and (-not $HatiPreview -or -not $NurBauen -or $Daten -or $Monitor -or $Anhalten)) {
+    throw 'HatiLayout12M requires -HatiPreview and -NurBauen; flashing, data upload and monitoring are disabled'
+}
 
 # Release (O8): nie mit WLAN-Zugangsdaten (Prüfungen 1 und 2, siehe Kopf)
 if ($Release) {
@@ -149,15 +160,21 @@ $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' +
     [Environment]::GetEnvironmentVariable('Path', 'User') + ';C:\Program Files\LLVM\bin'
 $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
 # Jedes Board baut in einen eigenen Ordner (nie das Abbild des anderen)
-$eo = if ($Board -eq 'guition') { 'C:\eo_guition' } elseif ($Board -eq 'waveshare-lcd-x') { 'C:\eo_lcd_x' } else { 'C:\eo' }
+$eo = if ($HatiLayout12M) { 'C:\eh12' } elseif ($Board -eq 'guition') { 'C:\eo_guition' } elseif ($Board -eq 'waveshare-lcd-x') { 'C:\eo_lcd_x' } else { 'C:\eo' }
 $groesse = if ($Board -eq 'guition') { '16mb' } else { '32mb' }
-$tabelle = if ($Board -eq 'guition') { 'partitions_guition.csv' } else { 'partitions.csv' }
+$tabelle = if ($HatiLayout12M) { 'partitions_lcd_x_hati_12m.csv' } elseif ($Board -eq 'guition') { 'partitions_guition.csv' } else { 'partitions.csv' }
 if ($Board -eq 'guition') {
     $env:ESP_IDF_SDKCONFIG_DEFAULTS = 'sdkconfig.defaults;sdkconfig.defaults.rev1_3;sdkconfig.defaults.guition'
 } elseif ($Board -eq 'waveshare-lcd-x') {
     $env:ESP_IDF_SDKCONFIG_DEFAULTS = 'O:\esp32\firmware\sdkconfig.defaults;O:\esp32\firmware\sdkconfig.defaults.rev1_3;O:\esp32\firmware\sdkconfig.defaults.lcd-x'
 } else {
     Remove-Item Env:ESP_IDF_SDKCONFIG_DEFAULTS -ErrorAction SilentlyContinue
+}
+if ($HatiPreview) {
+    $env:ESP_IDF_SDKCONFIG_DEFAULTS += ';O:\esp32\firmware\sdkconfig.defaults.hati'
+}
+if ($HatiLayout12M) {
+    $env:ESP_IDF_SDKCONFIG_DEFAULTS += ';O:\esp32\firmware\sdkconfig.defaults.hati_12m'
 }
 if ($Board -eq 'waveshare-lcd-x') {
     $env:ESP_IDF_SYS_EXTRA_COMPONENTS_FILE = 'O:\esp32\firmware\extra_components_lcd_x.toml'
@@ -200,6 +217,12 @@ if ($Board -eq 'guition') {
 } elseif ($Board -eq 'waveshare-lcd-x') {
     foreach ($p in $programme) { $p.Merkmal = (@('waveshare-lcd-x') + @($p.Merkmal | Where-Object { $_ })) -join ',' }
 }
+if ($HatiPreview) {
+    foreach ($p in $programme | Where-Object { $_.Name -eq 'esp32os' }) { $p.Merkmal += ',hati' }
+}
+if ($HatiLayout12M) {
+    foreach ($p in $programme) { $p.Merkmal += ',experimental-hati-layout-12m' }
+}
 if ($Nur -eq 'factory') { $Nur = 'esp32os' }
 if ($Bin -ne 'pudding-p4') { $programme = @($programme[0]) }
 elseif ($Nur -ne 'alle') { $programme = @($programme | Where-Object { $_.Name -eq $Nur }) }
@@ -234,6 +257,19 @@ try {
         Copy-Item $elf "$eo\$($p.Name).elf" -Force
         espflash save-image --chip esp32p4 --flash-size $groesse "$eo\$($p.Name).elf" "$eo\$($p.Name).bin"
         if ($LASTEXITCODE -ne 0) { throw "Abbild $($p.Name) fehlgeschlagen" }
+        if ($HatiLayout12M) {
+            $size = (Get-Item "$eo\$($p.Name).bin").Length
+            $labels = if ($p.Name -eq 'esp32os') { @('esp32os_a', 'esp32os_b') } else { @($p.Name) }
+            foreach ($label in $labels) {
+                $entry = @(Get-Content $tabelle | Where-Object { $_ -match "^\s*$label\s*," })
+                if ($entry.Count -ne 1) { throw "Partition $label fehlt oder ist mehrfach vorhanden" }
+                $fields = $entry[0].Split(',')
+                if ($fields.Count -lt 5) { throw "Ungültiger Partitionseintrag: $label" }
+                $limit = [Convert]::ToInt64($fields[4].Trim().Substring(2), 16)
+                if ($size -gt $limit) { throw "$($p.Name): $size bytes exceeds $label partition size $limit" }
+                Write-Host "$($p.Name) / ${label}: $size / $limit bytes; $($limit - $size) bytes free"
+            }
+        }
         if ($Release) {
             try {
                 Test-ReleaseAbbild "$eo\$($p.Name).elf"
@@ -244,6 +280,22 @@ try {
                 throw
             }
         }
+    }
+    if ($HatiLayout12M) {
+        $sdkconfig = Get-ChildItem "$eo\riscv32imafc-esp-espidf\release\build\esp-idf-sys" -Filter sdkconfig -Recurse |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if (-not $sdkconfig) { throw 'Experimentelle ESP-IDF-Konfiguration nicht gefunden' }
+        $settings = Get-Content $sdkconfig.FullName
+        foreach ($required in @('CONFIG_IDF_EXPERIMENTAL_FEATURES=y', 'CONFIG_BOOTLOADER_CACHE_32BIT_ADDR_QUAD_FLASH=y', 'CONFIG_ESPTOOLPY_FLASHSIZE_32MB=y')) {
+            if ($settings -cnotcontains $required) { throw "Experimentelle ESP-IDF-Konfiguration fehlt: $required" }
+        }
+        $boot = Get-ChildItem "$eo\riscv32imafc-esp-espidf\release\build\esp-idf-sys" -Filter bootloader.bin -Recurse |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if (-not $boot) { throw 'Experimenteller Bootloader nicht gefunden' }
+        Copy-Item $boot.FullName "$eo\bootloader.bin" -Force
+        espflash partition-table $tabelle --to-binary --output "$eo\partition-table.bin"
+        if ($LASTEXITCODE -ne 0) { throw 'Experimentelle Partitionstabelle ungültig' }
+        Write-Host "Experimental images and table: $eo (build only; do not flash)"
     }
     if ($NurBauen) { return }
     # Bootloader von ESP-IDF (mit Rollback, CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE)

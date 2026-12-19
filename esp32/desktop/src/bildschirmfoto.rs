@@ -91,15 +91,19 @@ impl PngDatei<'_> {
         self.pos += daten.len() as u64;
         Ok(())
     }
+}
 
-    fn block(&mut self, art: &[u8; 4], daten: &[u8]) -> Result<(), String> {
-        let mut block = Vec::with_capacity(daten.len() + 12);
-        block.extend_from_slice(&(daten.len() as u32).to_be_bytes());
-        block.extend_from_slice(art);
-        block.extend_from_slice(daten);
-        block.extend_from_slice(&kolibri::kodierer::crc32(&block[4..]).to_be_bytes());
-        self.schreiben(&block)
-    }
+fn png_block(
+    ausgabe: &mut impl FnMut(&[u8]) -> Result<(), String>,
+    art: &[u8; 4],
+    daten: &[u8],
+) -> Result<(), String> {
+    let mut block = Vec::with_capacity(daten.len() + 12);
+    block.extend_from_slice(&(daten.len() as u32).to_be_bytes());
+    block.extend_from_slice(art);
+    block.extend_from_slice(daten);
+    block.extend_from_slice(&kolibri::kodierer::crc32(&block[4..]).to_be_bytes());
+    ausgabe(&block)
 }
 
 struct PngPruefer<'a> {
@@ -141,60 +145,122 @@ impl PngPruefer<'_> {
     }
 }
 
-fn gross_speichern(bild: &kern::grafik::Puffer) -> Result<(String, usize), String> {
-    let pfad = zielpfad();
-    let result = (|| {
-        let mut datei = PngDatei { pfad: &pfad, pos: 0, pruef: Vec::new() };
-        datei.schreiben(b"\x89PNG\r\n\x1a\n")?;
-        let mut ihdr = Vec::with_capacity(13);
-        ihdr.extend_from_slice(&(bild.w as u32).to_be_bytes());
-        ihdr.extend_from_slice(&(bild.h as u32).to_be_bytes());
-        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
-        datei.block(b"IHDR", &ihdr)?;
-        let mut pruefer = PngPruefer {
-            state: InflateState::new_boxed(DataFormat::Zlib),
-            erwartet: Box::new(bild.px.chunks_exact(bild.w).flat_map(gefilterte_zeile)),
-            ausgabe: vec![0; 8192],
-            fertig: false,
-        };
-        let mut kompressor = Box::<CompressorOxide>::default();
-        let mut ausgabe = vec![0; 8192];
-        let mut roh = Vec::with_capacity(1 + bild.w * 3);
-        for zeile in bild.px.chunks_exact(bild.w) {
-            roh.clear();
-            roh.extend(gefilterte_zeile(zeile));
-            let mut eingabe = roh.as_slice();
-            while !eingabe.is_empty() {
-                let r = deflate(&mut kompressor, eingabe, &mut ausgabe, MZFlush::None);
-                r.status.map_err(|e| format!("PNG deflate: {e:?}"))?;
-                eingabe = &eingabe[r.bytes_consumed..];
-                if r.bytes_written != 0 {
-                    datei.block(b"IDAT", &ausgabe[..r.bytes_written])?;
-                    pruefer.pruefen(&ausgabe[..r.bytes_written])?;
-                }
-                if r.bytes_consumed == 0 && r.bytes_written == 0 {
-                    return Err(t("PNG encoder stalled", "PNG-Kodierer angehalten").to_string());
-                }
-            }
+/// A consistent snapshot in separately allocated screen-width strips.
+pub struct NetzAufnahme {
+    breite: usize,
+    hoehe: usize,
+    streifen: Vec<kern::grafik::Puffer>,
+}
+
+/// Snapshot the current screen without saving it or consuming pending display updates.
+pub fn netz_aufnahme() -> Result<NetzAufnahme, String> {
+    let g = sys::bildschirmgroesse();
+    let (w, h) = ((g >> 16) as usize + 1, (g & 0xFFFF) as usize + 1);
+    let bytes = w.checked_mul(h).and_then(|n| n.checked_mul(2))
+        .and_then(|n| n.checked_add(512 * 1024))
+        .ok_or_else(|| t("Image too large", "Bild zu gross").to_string())?;
+    if !sys::system_belegung_gesamt_moeglich(bytes) {
+        return Err(t("Not enough memory", "Zu wenig Speicher").to_string());
+    }
+    let mut streifen = Vec::new();
+    streifen.try_reserve_exact(h.div_ceil(64)).map_err(|_| t("Not enough memory", "Zu wenig Speicher").to_string())?;
+    for y in (0..h).step_by(64) {
+        let rows = (h - y).min(64);
+        let size = w.checked_mul(rows).and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| t("Image too large", "Bild zu gross").to_string())?;
+        if !sys::system_belegung_moeglich(size) {
+            return Err(t("Not enough memory", "Zu wenig Speicher").to_string());
         }
-        loop {
-            let r = deflate(&mut kompressor, &[], &mut ausgabe, MZFlush::Finish);
-            let status = r.status.map_err(|e| format!("PNG deflate: {e:?}"))?;
+        let bild = kern::grafik::Puffer::versuche(w, rows, 0, usize::MAX)
+            .ok_or_else(|| t("Not enough memory", "Zu wenig Speicher").to_string())?;
+        streifen.push(bild);
+    }
+    if !sys::foto_streifen(&mut streifen) {
+        return Err(t("Screen size changed", "Bildschirmgrösse geändert").to_string());
+    }
+    Ok(NetzAufnahme { breite: w, hoehe: h, streifen })
+}
+
+/// Stream a bounded-memory PNG from an RGB565 snapshot.
+pub fn png_ausgeben(
+    bild: &kern::grafik::Puffer,
+    ziel: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    png_streifen_ausgeben(bild.w, bild.h, std::slice::from_ref(bild), ziel)
+}
+
+/// Stream a PNG from a network snapshot.
+pub fn netz_png_ausgeben(
+    bild: &NetzAufnahme,
+    ziel: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    png_streifen_ausgeben(bild.breite, bild.hoehe, &bild.streifen, ziel)
+}
+
+fn png_streifen_ausgeben(
+    breite: usize,
+    hoehe: usize,
+    streifen: &[kern::grafik::Puffer],
+    mut ziel: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    ziel(b"\x89PNG\r\n\x1a\n")?;
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&(breite as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(hoehe as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    png_block(&mut ziel, b"IHDR", &ihdr)?;
+    let mut pruefer = PngPruefer {
+        state: InflateState::new_boxed(DataFormat::Zlib),
+        erwartet: Box::new(streifen.iter().flat_map(|bild| bild.px.chunks_exact(breite)).flat_map(gefilterte_zeile)),
+        ausgabe: vec![0; 8192],
+        fertig: false,
+    };
+    let mut kompressor = Box::<CompressorOxide>::default();
+    let mut ausgabe = vec![0; 8192];
+    let mut roh = Vec::with_capacity(1 + breite * 3);
+    for zeile in streifen.iter().flat_map(|bild| bild.px.chunks_exact(breite)) {
+        roh.clear();
+        roh.extend(gefilterte_zeile(zeile));
+        let mut eingabe = roh.as_slice();
+        while !eingabe.is_empty() {
+            let r = deflate(&mut kompressor, eingabe, &mut ausgabe, MZFlush::None);
+            r.status.map_err(|e| format!("PNG deflate: {e:?}"))?;
+            eingabe = &eingabe[r.bytes_consumed..];
             if r.bytes_written != 0 {
-                datei.block(b"IDAT", &ausgabe[..r.bytes_written])?;
+                png_block(&mut ziel, b"IDAT", &ausgabe[..r.bytes_written])?;
                 pruefer.pruefen(&ausgabe[..r.bytes_written])?;
             }
-            if status == MZStatus::StreamEnd {
-                break;
-            }
-            if r.bytes_written == 0 {
+            if r.bytes_consumed == 0 && r.bytes_written == 0 {
                 return Err(t("PNG encoder stalled", "PNG-Kodierer angehalten").to_string());
             }
         }
-        if !pruefer.fertig || pruefer.erwartet.next().is_some() {
-            return Err(t("PNG check failed", "PNG-Prüfung fehlgeschlagen").to_string());
+    }
+    loop {
+        let r = deflate(&mut kompressor, &[], &mut ausgabe, MZFlush::Finish);
+        let status = r.status.map_err(|e| format!("PNG deflate: {e:?}"))?;
+        if r.bytes_written != 0 {
+            png_block(&mut ziel, b"IDAT", &ausgabe[..r.bytes_written])?;
+            pruefer.pruefen(&ausgabe[..r.bytes_written])?;
         }
-        datei.block(b"IEND", &[])?;
+        if status == MZStatus::StreamEnd {
+            break;
+        }
+        if r.bytes_written == 0 {
+            return Err(t("PNG encoder stalled", "PNG-Kodierer angehalten").to_string());
+        }
+    }
+    if !pruefer.fertig || pruefer.erwartet.next().is_some() {
+        return Err(t("PNG check failed", "PNG-Prüfung fehlgeschlagen").to_string());
+    }
+    png_block(&mut ziel, b"IEND", &[])?;
+    Ok(())
+}
+
+fn gross_speichern(bild: &kern::grafik::Puffer) -> Result<(String, usize), String> {
+    let pfad = zielpfad();
+    let result: Result<usize, String> = (|| {
+        let mut datei = PngDatei { pfad: &pfad, pos: 0, pruef: Vec::new() };
+        png_ausgeben(bild, |daten| datei.schreiben(daten))?;
         Ok(datei.pos as usize)
     })();
     match result {

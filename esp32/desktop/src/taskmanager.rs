@@ -23,6 +23,10 @@ pub fn speicher_quelle_setzen(f: SpeicherQuelle) {
     let _ = SPEICHER.set(f);
 }
 
+pub fn speicher_status() -> Option<[(usize, usize); 2]> {
+    SPEICHER.get().map(|quelle| quelle())
+}
+
 // Fenster und Aufbau (Arbeitsbereich-Koordinaten)
 pub const FX: i32 = 20;
 pub const FY: i32 = 4;

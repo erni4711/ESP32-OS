@@ -371,7 +371,7 @@ fn main() {
         }
         // Sprache und Tastaturlayout (Auftrag 12.1) vor dem ersten Text laden
         desktop::konfig::laden();
-        desktop::ftp::start("/sdcard", || pudding_fw::speicher::sd_mb() != 0);
+        desktop::ftp::start("/daten", "/sdcard", || pudding_fw::speicher::sd_mb() != 0);
         // Extremtest: zu Beginn eines Laufs (nicht beim Wiederaufsetzen nach
         // einem Spiel) ist Doom installiert wie im Ablauf am PC – ein
         // abgebrochener Lauf liess es sonst ausgeblendet zurück (6.12.:
@@ -421,6 +421,14 @@ fn main() {
         // M2: Desktop – Bildstreifen der Anzeige in den PSRAM
         hw::PIXEL_INTERN.store(false, core::sync::atomic::Ordering::Relaxed);
         pudding_fw::wlan::im_hintergrund_starten();
+        pudding_fw::screenshot_http::start();
+        #[cfg(feature = "experimental-hati-layout-12m")]
+        pudding_fw::ota_push::start();
+        #[cfg(feature = "hati")]
+        {
+            pudding_fw::hati_websocket::register();
+            pudding_fw::hati_admin::start();
+        }
         // M1: Speicherwacht (Log alle 30 s, Stand für die Absturzmeldung)
         pudding_fw::speicherwacht::starten();
         // JPEG über die Hardware-Einheit (P2); progressiv → Software
