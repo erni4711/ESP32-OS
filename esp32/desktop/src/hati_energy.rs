@@ -1,63 +1,7 @@
 //! Bounded Home Assistant Energy Dashboard statistics.
 
-use serde_json::{Value, json};
-
-pub const MAX_SOURCES: usize = 70;
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Source {
-    pub id: String,
-    pub sign: i8,
-    pub electricity: bool,
-}
-
-pub fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 255 && id.bytes().all(|b| b.is_ascii_graphic())
-}
-
-pub fn sources(preferences: &Value) -> Result<Vec<Source>, String> {
-    let rows = preferences.get("energy_sources").and_then(Value::as_array).ok_or("Missing energy sources")?;
-    let mut result: Vec<Source> = Vec::new();
-    let mut add = |value: &Value, key: &str, sign, electricity| -> Result<(), String> {
-        let Some(id) = value.get(key).and_then(Value::as_str).filter(|id| !id.is_empty()) else { return Ok(()) };
-        if !valid_id(id) {
-            return Err("Invalid energy statistic ID".into());
-        }
-        if let Some(old) = result.iter().find(|source| source.id == id) {
-            if old.sign != sign || old.electricity != electricity {
-                return Err("Conflicting energy statistic configuration".into());
-            }
-        } else {
-            if result.len() >= MAX_SOURCES { return Err("Too many energy statistics".into()); }
-            result.push(Source { id: id.into(), sign, electricity });
-        }
-        Ok(())
-    };
-    for row in rows {
-        let category = row.get("type").and_then(Value::as_str).unwrap_or("");
-        let electricity = matches!(category, "grid" | "battery" | "solar");
-        if matches!(category, "grid" | "battery" | "solar" | "gas" | "water") {
-            add(row, "stat_energy_from", 1, electricity)?;
-        }
-        if matches!(category, "grid" | "battery") {
-            add(row, "stat_energy_to", -1, electricity)?;
-        }
-        if category == "grid" {
-            for flow in row.get("flow_from").and_then(Value::as_array).into_iter().flatten() {
-                add(flow, "stat_energy_from", 1, true)?;
-            }
-            for flow in row.get("flow_to").and_then(Value::as_array).into_iter().flatten() {
-                add(flow, "stat_energy_to", -1, true)?;
-            }
-        }
-    }
-    for field in ["device_consumption", "device_consumption_water"] {
-        for row in preferences.get(field).and_then(Value::as_array).into_iter().flatten() {
-            add(row, "stat_consumption", 1, false)?;
-        }
-    }
-    Ok(result)
-}
+use serde_json::json;
+pub use hati_core::energy::{Cycle, Entry, MAX_SOURCES, valid_id};
 
 fn utc_from_local(local: i64) -> i64 {
     let mut utc = local;
@@ -87,27 +31,11 @@ pub fn request(id: u64, statistic: &str, now: i64) -> Result<String, String> {
     }).to_string())
 }
 
-pub fn total(result: &Value, source: &Source) -> Result<f64, String> {
-    let rows = result.get(&source.id).and_then(Value::as_array).ok_or("Energy statistic unavailable")?;
-    if rows.len() > 25 { return Err("Too many hourly energy statistics".into()); }
-    let mut sum = 0.0;
-    let mut found = false;
-    for row in rows {
-        let change = row.get("change").and_then(Value::as_f64).filter(|v| v.is_finite())
-            .ok_or("Incomplete energy statistics")?;
-        if row.get("start").and_then(Value::as_i64).is_none_or(|start| start <= 0) {
-            return Err("Invalid energy statistic timestamp".into());
-        }
-        sum += change * f64::from(source.sign);
-        found = true;
-    }
-    if !found || !sum.is_finite() { return Err("No energy statistics available".into()); }
-    Ok(sum)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hati_core::energy::{sources, total};
+    use serde_json::Value;
 
     #[test]
     fn energy_preferences_and_signed_daily_changes() {

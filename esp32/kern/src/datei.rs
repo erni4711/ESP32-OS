@@ -26,6 +26,7 @@ pub const GERAET: u32 = 11;
 /// (KolibriOS-Präfix in Kleinbuchstaben ohne Schrägstrich, z. B. "sd0/1", Host-Ordner)
 static EINHAENGUNGEN: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
 static ORDNER: Mutex<Option<HashMap<u32, String>>> = Mutex::new(None);
+static ATOMIC_FILE_GATE: Mutex<()> = Mutex::new(());
 
 fn sperre<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -366,6 +367,64 @@ pub fn erstellen(pfad: &str, daten: &[u8]) -> (u32, u32) {
         match fs::File::create(&h).and_then(|mut f| f.write_all(daten)) {
             Ok(()) => (OK, daten.len() as u32),
             Err(e) => (fehler(&e), 0),
+        }
+    })
+}
+
+pub(crate) fn atomar_ersetzen(pfad: &str, daten: &[u8]) -> i32 {
+    pruefe_ende();
+    kern_abschnitt(|| {
+        let _guard = sperre(&ATOMIC_FILE_GATE);
+        let (path, root) = match host(pfad) {
+            Ok(path) => path,
+            Err(code) => return -(code as i32),
+        };
+        if root {
+            return -(VERWEIGERT as i32);
+        }
+        match crate::atomic_file::replace(&path, daten) {
+            Ok(()) => 0,
+            Err(crate::atomic_file::ReplaceError::Io { operation, source, .. }) => {
+                crate::sys::debug_text(&format!("Atomic file: {operation} failed ({source})"));
+                -(fehler(&source) as i32)
+            }
+            Err(crate::atomic_file::ReplaceError::RecoveryFailed { replacement, restore, .. }) => {
+                crate::sys::debug_text(&format!("Atomic file: replacement failed ({replacement}), restore failed ({restore})"));
+                -42
+            }
+            Err(crate::atomic_file::ReplaceError::CommittedCleanup { source, .. }) => {
+                crate::sys::debug_text(&format!("Atomic file: replacement committed but cleanup failed ({source})"));
+                -41
+            }
+        }
+    })
+}
+
+pub(crate) fn atomar_lesen(pfad: &str, offset: u64, buf: &mut [u8]) -> i32 {
+    pruefe_ende();
+    kern_abschnitt(|| {
+        let _guard = sperre(&ATOMIC_FILE_GATE);
+        let (path, root) = match host(pfad) {
+            Ok(path) => path,
+            Err(code) => return -(code as i32),
+        };
+        if root {
+            return -(VERWEIGERT as i32);
+        }
+        if let Err(error) = crate::atomic_file::recover(&path) {
+            crate::sys::debug_text(&format!("Atomic file: recovery failed ({error})"));
+            return -(fehler(&error) as i32);
+        }
+        let result = fs::File::open(&path).and_then(|mut file| {
+            file.seek(SeekFrom::Start(offset))?;
+            file.read(buf)
+        });
+        match result {
+            Ok(count) => count as i32,
+            Err(error) => {
+                crate::sys::debug_text(&format!("Atomic file: read failed ({error})"));
+                -(fehler(&error) as i32)
+            }
         }
     })
 }

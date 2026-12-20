@@ -1,0 +1,15 @@
+[package]
+name = "hati-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+desktop-preview = []
+gallery-png = ["dep:miniz_oxide"]
+
+[dependencies]
+serde_json = { version = "1", default-features = false, features = ["alloc", "arbitrary_precision"] }
+zmij = "1"
+miniz_oxide = { version = "0.8", default-features = false, optional = true }

@@ -177,10 +177,15 @@ const RUECKFALL_RESERVE: usize = 2 * 1024 * 1024;
 
 /// Stand des Pools (frei, grösstes Stück, Grösse) in KB, None ohne Pool.
 pub fn pool_stand() -> Option<(usize, usize, usize)> {
+    pool_stand_bytes().map(|(f, b, g)| (f / 1024, b / 1024, g / 1024))
+}
+
+/// Stand des reservierten Pools in Bytes.
+pub fn pool_stand_bytes() -> Option<(usize, usize, usize)> {
     let g = POOL.lock().unwrap_or_else(|e| e.into_inner());
     g.as_ref().map(|p| {
         let (f, b) = p.stand();
-        (f / 1024, b / 1024, POOL_GROESSE.load(core::sync::atomic::Ordering::Relaxed) / 1024)
+        (f, b, POOL_GROESSE.load(core::sync::atomic::Ordering::Relaxed))
     })
 }
 static POOL_GROESSE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -204,7 +209,8 @@ pub fn pool_anlegen() {
     } else {
         0
     };
-    let groesse = block.saturating_sub(POOL_RESERVE + extra_reserve) / 1024 * 1024;
+    let browser_an = desktop::konfig::BROWSER_AKTIV.load(core::sync::atomic::Ordering::Relaxed);
+    let groesse = kern::bereichspool::reservierung(block, POOL_RESERVE + extra_reserve, browser_an);
     if groesse < POOL_MIN {
         log::warn!("Programm-Pool: PSRAM-Block nur {} KB – ohne Pool", block / 1024);
         return;
@@ -215,6 +221,8 @@ pub fn pool_anlegen() {
         *g = Some(kern::bereichspool::Pool::neu(p as usize, groesse));
         POOL_GROESSE.store(groesse, core::sync::atomic::Ordering::Relaxed);
         log::info!("Programm-Pool: {} KB reserviert (PSRAM-Block war {} KB)", groesse / 1024, block / 1024);
+    } else {
+        log::error!("Programm-Pool: Reservierung von {} KB fehlgeschlagen", groesse / 1024);
     }
 }
 

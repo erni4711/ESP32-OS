@@ -16,7 +16,10 @@ fn wait_for(mut condition: impl FnMut() -> bool) {
 
 #[test]
 fn storage_toggle_enables_and_disables_ftp() {
+    let root = std::env::temp_dir().join(format!("esp32os-ftp-settings-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("settings")).unwrap();
     kern::init(&kern::PC, desktop::PROGRAMME);
+    kern::datei::einhaengen("/sys", &root);
     kern::fenster::bildschirm(640, 360);
     kern::skin::anwenden(kern::skin::STANDARD, 2).unwrap();
     assert!(!desktop::ftp::ENABLED.load(Ordering::Relaxed));
@@ -33,7 +36,9 @@ fn storage_toggle_enables_and_disables_ftp() {
         std::thread::sleep(Duration::from_millis(100));
         g.schritt(time + 200, [None, None]);
         wait_for(|| desktop::ftp::ENABLED.load(Ordering::Relaxed) == enabled);
+        assert_eq!(desktop::konfig::ftp_aktiv(), enabled);
         std::thread::sleep(Duration::from_millis(300));
     }
     kern::zwangsbeenden(pid, 2000);
+    std::fs::remove_dir_all(root).unwrap();
 }

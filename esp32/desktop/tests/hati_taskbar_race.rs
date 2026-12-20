@@ -1,4 +1,4 @@
-#![cfg(feature = "hati")]
+#![cfg(all(feature = "hati", not(feature = "experimental-hati-eapps")))]
 
 use kern::{KernAlloc, ProgrammEintrag, sys};
 use std::sync::atomic::{AtomicBool, Ordering};

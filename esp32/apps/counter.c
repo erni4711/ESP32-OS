@@ -44,7 +44,7 @@ int32_t esp32os_app_main(const esp32os_api *api, const char *arguments, uint32_t
 {
     (void)arguments;
     (void)arguments_len;
-    if (!api || api->abi_version != ESP32OS_APP_ABI || api->struct_size < sizeof(*api)) {
+    if (!api || api->abi_version != ESP32OS_APP_ABI || api->struct_size < ESP32OS_APP_BASE_API_SIZE) {
         return -33;
     }
     const char *status = "Tap Increment, then Save";

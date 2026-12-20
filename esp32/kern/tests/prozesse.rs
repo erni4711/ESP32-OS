@@ -122,6 +122,9 @@ static PROGRAMME: &[ProgrammEintrag] = &[
     ProgrammEintrag { name: "@dienst", heap_kb: 64, stapel_kb: 64, start: selbst_ende },
 ];
 
+static NATIVE_RUNNER: ProgrammEintrag =
+    ProgrammEintrag { name: "native-app", heap_kb: 64, stapel_kb: 64, start: endlos };
+
 fn init() -> std::sync::MutexGuard<'static, ()> {
     let g = SERIELL.lock().unwrap_or_else(|e| e.into_inner());
     kern::init(&kern::PC, PROGRAMME);
@@ -147,6 +150,23 @@ fn nichts_mehr_offen() {
         assert!(t.elapsed() < Duration::from_secs(10), "Reste: {:?}", kern::liste());
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[test]
+fn builtin_named_like_native_runner_keeps_its_name() {
+    let _g = init();
+    let services = kern::starte_mit(&NATIVE_RUNNER, "/sys/apps/hati-services.eapp\0private arguments").unwrap();
+    let admin = kern::starte_mit(&NATIVE_RUNNER, "/sd0/1/apps/hati-admin.EAPP\0").unwrap();
+    let processes = kern::liste();
+    let services_name = processes.iter().find(|p| p.pid == services).unwrap().anzeigename().to_owned();
+    let admin_name = processes.iter().find(|p| p.pid == admin).unwrap().anzeigename().to_owned();
+    assert!(kern::beende(services));
+    assert!(kern::beende(admin));
+    warte_ende(services);
+    warte_ende(admin);
+    nichts_mehr_offen();
+    assert_eq!(services_name, "native-app");
+    assert_eq!(admin_name, "native-app");
 }
 
 /// M8: unter `START_RESERVE` freiem System-Heap startet kein Programm

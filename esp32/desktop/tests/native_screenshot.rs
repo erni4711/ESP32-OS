@@ -98,6 +98,26 @@ fn screenshot_fits_program_heap_at_native_resolution() {
     }
     let (first, size) = capture(&root, 1);
     assert!(size < 300_000, "desktop screenshot was not compressed: {size} bytes");
+    let (w, h, expected) = sys::foto();
+    kern::grafik::TEST_SYSTEM_FREI.store(448 * 1024, Ordering::SeqCst);
+    kern::grafik::TEST_SYSTEM_GESAMT.store(1536 * 1024, Ordering::SeqCst);
+    let snapshot = std::thread::scope(|scope| {
+        std::thread::Builder::new().stack_size(256 * 1024).spawn_scoped(scope, || {
+            desktop::bildschirmfoto::netz_aufnahme()
+        }).unwrap().join().unwrap()
+    });
+    kern::grafik::TEST_SYSTEM_FREI.store(usize::MAX, Ordering::SeqCst);
+    kern::grafik::TEST_SYSTEM_GESAMT.store(usize::MAX, Ordering::SeqCst);
+    let snapshot = snapshot.expect("compressible screenshot should fit the low-memory budget");
+    let mut png = Vec::new();
+    desktop::bildschirmfoto::netz_png_ausgeben(&snapshot, |bytes| {
+        png.extend_from_slice(bytes);
+        Ok(())
+    }).unwrap();
+    let (_, images) = kolibri::dekoder::dekodieren(&png).expect("invalid low-memory screenshot PNG");
+    assert_eq!((images[0].w as usize, images[0].h as usize), (w, h));
+    assert!(images[0].px.iter().zip(&expected).all(|(&a, &b)| a & 0xFF_FFFF == b));
+    drop((snapshot, png, images, expected));
     kern::starte(&PATTERN).unwrap();
     let start = Instant::now();
     while !PATTERN_READY.load(Ordering::SeqCst) {
@@ -105,8 +125,15 @@ fn screenshot_fits_program_heap_at_native_resolution() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let (w, h, expected) = sys::foto();
+    kern::grafik::TEST_SYSTEM_FREI.store(768 * 1024, Ordering::SeqCst);
+    kern::grafik::TEST_SYSTEM_GESAMT.store(1536 * 1024, Ordering::SeqCst);
+    let complex = desktop::bildschirmfoto::netz_aufnahme();
+    kern::grafik::TEST_SYSTEM_FREI.store(usize::MAX, Ordering::SeqCst);
+    kern::grafik::TEST_SYSTEM_GESAMT.store(usize::MAX, Ordering::SeqCst);
+    assert!(matches!(complex, Err(ref error) if error.contains("complex")),
+        "complex images must report bounded-capture exhaustion");
     kern::grafik::TEST_SYSTEM_FREI.store(448 * 1024, Ordering::SeqCst);
-    kern::grafik::TEST_SYSTEM_GESAMT.store(2 * 1024 * 1024, Ordering::SeqCst);
+    kern::grafik::TEST_SYSTEM_GESAMT.store(1024 * 1024, Ordering::SeqCst);
     assert!(desktop::bildschirmfoto::netz_aufnahme().is_err(), "capture must preserve the system memory reserve");
     kern::grafik::TEST_SYSTEM_GESAMT.store(4 * 1024 * 1024, Ordering::SeqCst);
     let snapshot = desktop::bildschirmfoto::netz_aufnahme();

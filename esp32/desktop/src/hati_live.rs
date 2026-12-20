@@ -1,8 +1,9 @@
 //! Bounded Home Assistant state and command workers for the HATi preview.
 
-use crate::hati_energy::{self, Source};
+use crate::hati_energy;
 use crate::hati_camera::{self, Frame};
 use crate::hati_ha::{self, Command, EntityState, Message};
+use hati_core::ha_handshake::{Handshake, SUBSCRIPTION};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,7 +11,6 @@ use std::time::{Duration, Instant};
 
 const MAX_ENTITIES: usize = 70;
 const MAX_COMMANDS: usize = 8;
-const SUBSCRIPTION: u64 = 1;
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -155,7 +155,7 @@ impl Client {
 
     pub fn command(&self, entity: &str, command: impl Into<Command>) -> Result<(), String> {
         let command = command.into();
-        hati_ha::service_message(2, entity, command.clone()).map_err(|_| "Invalid Home Assistant command")?;
+        hati_ha::validate_service_command(entity, &command).map_err(|_| "Invalid Home Assistant command")?;
         lock(&self.shared, |shared| {
             if !shared.view.connected {
                 return Err("Home Assistant is not connected".into());
@@ -212,15 +212,13 @@ fn websocket_session(
 
 enum EnergyRequest {
     Preferences,
-    Statistic(Source),
+    Statistic,
 }
 
 struct EnergyCycle {
     ids: Vec<String>,
     now: i64,
-    sources: Vec<Source>,
-    queue: VecDeque<Source>,
-    values: Vec<(String, Result<f64, String>)>,
+    cycle: Option<hati_energy::Cycle>,
 }
 
 fn energy_error(shared: &Mutex<Shared>, generation: u64, message: &str) {
@@ -235,26 +233,21 @@ fn energy_error(shared: &Mutex<Shared>, generation: u64, message: &str) {
     });
 }
 
-fn energy_publish(shared: &Mutex<Shared>, generation: u64, cycle: EnergyCycle) {
+fn energy_publish(shared: &Mutex<Shared>, generation: u64, entries: Vec<hati_energy::Entry>) -> Result<(), String> {
     lock(shared, |shared| {
-        if shared.generation != generation { return; }
-        for entry in &mut shared.view.energy {
-            let sources: Vec<_> = cycle.sources.iter().filter(|source| {
-                if entry.id == "consumption_total" { source.electricity } else { source.id == entry.id }
-            }).collect();
-            let mut total = 0.0;
-            let mut valid = !sources.is_empty();
-            for source in sources {
-                match cycle.values.iter().find(|(id, _)| id == &source.id).map(|(_, value)| value) {
-                    Some(Ok(value)) => total += value,
-                    _ => valid = false,
-                }
-            }
-            entry.total = valid.then_some(total);
-            entry.error = (!valid).then(|| "Energy statistic unavailable".into());
+        if shared.generation != generation { return Ok(()); }
+        if shared.view.energy.len() != entries.len()
+            || !shared.view.energy.iter().zip(&entries).all(|(entry, result)| entry.id == result.id)
+        {
+            return Err("Energy cycle does not match the configured tiles".into());
+        }
+        for (entry, result) in shared.view.energy.iter_mut().zip(entries) {
+            entry.total = result.total;
+            entry.error = result.error;
         }
         shared.view.revision = shared.view.revision.wrapping_add(1);
-    });
+        Ok(())
+    })
 }
 
 fn run_session(
@@ -265,18 +258,12 @@ fn run_session(
     token: &str,
 ) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(15);
-    if receive_until(socket, shared, stop, generation, deadline)? != Message::AuthRequired {
-        return Err("Home Assistant did not request authentication".into());
-    }
-    socket.send(&hati_ha::auth_message(token).map_err(|_| "Invalid Home Assistant token")?)?;
-    if receive_until(socket, shared, stop, generation, deadline)? != Message::AuthOk {
-        return Err("Home Assistant authentication failed".into());
-    }
-    socket.send(&hati_ha::subscribe_message(SUBSCRIPTION).map_err(|_| "Invalid subscription")?)?;
-    if receive_until(socket, shared, stop, generation, deadline)?
-        != (Message::Result { id: SUBSCRIPTION, success: true })
-    {
-        return Err("Home Assistant subscription failed".into());
+    let mut handshake = Handshake::default();
+    while !handshake.ready() {
+        let message = receive_until(socket, shared, stop, generation, deadline)?;
+        if let Some(reply) = handshake.accept(&message.header(), token).map_err(|error| error.message())? {
+            socket.send(&reply)?;
+        }
     }
     lock(shared, |shared| {
         if shared.generation == generation {
@@ -318,20 +305,26 @@ fn run_session(
             if let Some((entity, command)) = command {
                 let id = next_id;
                 next_id = next_id.checked_add(1).ok_or("Home Assistant message ID exhausted")?;
-                let message = hati_ha::service_message(id, &entity, command).map_err(|_| "Invalid command")?;
+                let message = hati_ha::service_message(id, &entity, command).map_err(|error| match error {
+                    hati_ha::ProtocolError::NoMemory => "Not enough memory for Home Assistant command",
+                    _ => "Invalid command",
+                })?;
                 socket.send(&message)?;
                 pending = Some((id, Instant::now()));
             }
         }
         if pending.is_none() && energy_pending.is_none() {
             if let Some(cycle) = energy_cycle.as_mut() {
-                if let Some(source) = cycle.queue.pop_front() {
+                let plan = cycle.cycle.as_mut().ok_or("Energy preferences are not ready")?;
+                if let Some(source) = plan.next()? {
                     let id = next_id;
                     next_id = next_id.checked_add(1).ok_or("Home Assistant message ID exhausted")?;
                     socket.send(&hati_energy::request(id, &source.id, cycle.now)?)?;
-                    energy_pending = Some((id, Instant::now(), EnergyRequest::Statistic(source)));
+                    energy_pending = Some((id, Instant::now(), EnergyRequest::Statistic));
                 } else {
-                    energy_publish(shared, generation, energy_cycle.take().expect("energy cycle exists"));
+                    let cycle = energy_cycle.take().ok_or("Energy cycle unavailable")?;
+                    let entries = cycle.cycle.ok_or("Energy preferences are not ready")?.finish()?;
+                    energy_publish(shared, generation, entries)?;
                 }
             } else if last_energy.is_none_or(|last| last.elapsed() >= Duration::from_secs(60)) {
                 let ids = lock(shared, |shared| shared.view.energy.iter().map(|entry| entry.id.clone()).collect::<Vec<_>>());
@@ -344,7 +337,7 @@ fn run_session(
                         let id = next_id;
                         next_id = next_id.checked_add(1).ok_or("Home Assistant message ID exhausted")?;
                         socket.send(&serde_json::json!({"id": id, "type": "energy/get_prefs"}).to_string())?;
-                        energy_cycle = Some(EnergyCycle { ids, now, sources: Vec::new(), queue: VecDeque::new(), values: Vec::new() });
+                        energy_cycle = Some(EnergyCycle { ids, now, cycle: None });
                         energy_pending = Some((id, Instant::now(), EnergyRequest::Preferences));
                     }
                 }
@@ -371,14 +364,15 @@ fn run_session(
                 let result = value.get("result").unwrap_or(&serde_json::Value::Null);
                 match request {
                     EnergyRequest::Preferences => {
-                        let sources = if success { hati_energy::sources(result) } else { Err("Energy preferences unavailable".into()) };
-                        match sources {
-                            Ok(sources) => {
-                                let cycle = energy_cycle.as_mut().expect("energy cycle exists");
-                                cycle.queue = sources.iter().filter(|source| cycle.ids.iter().any(|id| {
-                                    id == &source.id || id == "consumption_total" && source.electricity
-                                })).cloned().collect();
-                                cycle.sources = sources;
+                        let cycle = energy_cycle.as_mut().ok_or("Energy cycle unavailable")?;
+                        let plan = if success {
+                            hati_energy::Cycle::from_preferences(core::mem::take(&mut cycle.ids), result)
+                        } else {
+                            Err("Energy preferences unavailable".into())
+                        };
+                        match plan {
+                            Ok(plan) => {
+                                cycle.cycle = Some(plan);
                             }
                             Err(error) => {
                                 energy_error(shared, generation, &error);
@@ -386,9 +380,9 @@ fn run_session(
                             }
                         }
                     }
-                    EnergyRequest::Statistic(source) => {
-                        let total = if success { hati_energy::total(result, &source) } else { Err("Energy statistic request failed".into()) };
-                        energy_cycle.as_mut().expect("energy cycle exists").values.push((source.id, total));
+                    EnergyRequest::Statistic => {
+                        energy_cycle.as_mut().and_then(|cycle| cycle.cycle.as_mut())
+                            .ok_or("Energy cycle unavailable")?.record(success, result)?;
                     }
                 }
                 continue;

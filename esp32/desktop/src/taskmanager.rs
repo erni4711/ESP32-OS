@@ -69,7 +69,7 @@ pub fn liste() -> Vec<kern::ProzessInfo> {
 
 /// Laufender Beenden-Auftrag (Hilfsfaden).
 struct Auftrag {
-    name: &'static str,
+    name: String,
     ergebnis: Arc<AtomicU32>,
 }
 
@@ -148,7 +148,7 @@ fn zeile_zeichnen(l: &Lage, i: usize, p: &kern::ProzessInfo) {
     let hg = if gewaehlt { 0xC8DCF4 } else if i % 2 == 0 { 0xFFFFFF } else { 0xECECEC };
     sys::rechteck((4u32) << 16 | LISTE_W as u32, (y as u32) << 16 | ZEILE_H as u32, hg);
     let farbe = if p.endet { 0x909090 } else if p.name.starts_with('@') { 0x505078 } else { 0x101010 };
-    let name: String = p.name.chars().take(24).collect();
+    let name: String = p.anzeigename().chars().take(24).collect();
     text(10, y + 4, &name, farbe);
     text(210, y + 4, &p.pid.to_string(), farbe);
     text(262, y + 4, &p.faeden.to_string(), farbe);
@@ -249,13 +249,13 @@ pub fn programm() {
                                 let pid = p.pid;
                                 let ergebnis = Arc::new(AtomicU32::new(LAEUFT));
                                 let e2 = ergebnis.clone();
-                                sys::debug_text(&format!("Taskmanager: beende \"{}\" (PID {pid})", p.name));
+                                sys::debug_text(&format!("Taskmanager: beende \"{}\" (PID {pid})", p.anzeigename()));
                                 let r = sys::faden(16, Box::new(move || e2.store(zwang_zahl(kern::zwangsbeenden(pid, WARTE_MS)), Ordering::Release)));
                                 if r < 0 {
                                     ergebnis.store(zwang_zahl(kern::zwangsbeenden(pid, WARTE_MS)), Ordering::Release);
                                 }
-                                l.status = Some(status_text(p.name, LAEUFT));
-                                l.auftrag = Some(Auftrag { name: p.name, ergebnis });
+                                l.status = Some(status_text(p.anzeigename(), LAEUFT));
+                                l.auftrag = Some(Auftrag { name: p.anzeigename().to_owned(), ergebnis });
                             }
                         }
                     }
@@ -275,7 +275,7 @@ pub fn programm() {
             let z = a.ergebnis.load(Ordering::Acquire);
             if z != LAEUFT {
                 sys::debug_text(&format!("Taskmanager: \"{}\" Ergebnis {z}", a.name));
-                l.status = Some(status_text(a.name, z));
+                l.status = Some(status_text(&a.name, z));
                 l.auftrag = None;
                 l.auswahl = None;
                 neu = true;

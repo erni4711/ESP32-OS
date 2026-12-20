@@ -17,6 +17,12 @@ pub const GRENZE_KLEIN: usize = 2 * 1024 * 1024;
 /// Ausrichtung der Bereiche.
 pub const AUSRICHTUNG: usize = 64;
 
+/// Reservierung nach dem Speicherbedarf der aktivierten Programme begrenzen.
+pub fn reservierung(block: usize, reserve: usize, browser_an: bool) -> usize {
+    let groesse = block.saturating_sub(reserve) / 1024 * 1024;
+    if browser_an { groesse } else { groesse.min(12 * 1024 * 1024) }
+}
+
 pub struct Pool {
     anfang: usize,
     ende: usize,
@@ -94,6 +100,14 @@ impl Pool {
 mod tests {
     use super::*;
     const MB: usize = 1024 * 1024;
+
+    #[test]
+    fn reservierung_ohne_browser_ist_begrenzt() {
+        assert_eq!(reservierung(21 * MB, 6 * MB, true), 15 * MB);
+        assert_eq!(reservierung(21 * MB, 6 * MB, false), 12 * MB);
+        assert_eq!(reservierung(16 * MB, 6 * MB, false), 10 * MB);
+        assert_eq!(reservierung(4 * MB, 6 * MB, false), 0);
+    }
 
     #[test]
     fn klein_oben_gross_unten_und_verschmelzen() {

@@ -47,14 +47,27 @@ rustup target add riscv32imac-unknown-none-elf
 .\esp32\apps\rust\build.ps1
 cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\rust-counter.eapp
 cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\hatidart.eapp
+cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\hati-desktop.eapp
 ```
 
-The installable apps are `esp32\target\native-rust-apps\rust-counter.eapp`
-and `esp32\target\native-rust-apps\hatidart.eapp`.
+The generated apps are `esp32\target\native-rust-apps\rust-counter.eapp`,
+`esp32\target\native-rust-apps\hatidart.eapp`, and
+`esp32\target\native-rust-apps\hati-desktop.eapp`. HATi Desktop remains an
+experimental live preview and is not installed by the script. Its optional
+autostart requires the experimental firmware mode described below.
 The script uses Cargo and the Rust toolchain's bundled linker, then copies
 the executable to its `.eapp` filename. It does not rebuild or flash the OS.
-The last two commands check and relocate the actual ELFs in host buffers;
+The last three commands check and relocate the actual ELFs in host buffers;
 they do not execute RISC-V code.
+
+The HATi dashboard and admin are still built into the HATi preview firmware.
+The experimental Services, Admin and Desktop targets described below are
+incomplete development images; Desktop currently provides a live preview with
+device Settings rather than the full HATi panel.
+Their shared `no_std` crate contains portable document and layout logic, admin
+authentication, energy statistics, tile and folder validation, and Home
+Assistant message and settings logic. It does not provide networking or the
+complete app lifecycle.
 
 The [Rust counter](rust/counter/src/main.rs) creates a window with Increment
 and Save buttons, restores its saved count, and shows storage failures.
@@ -150,6 +163,9 @@ directories are scanned. Each directory is limited to 256 entries (including
 non-app files); larger scans fail explicitly and log the limit.
 File Manager can also open a `.eapp` at another mounted path;
 `kern::datei::starten(path, arguments)` supports the same files.
+Task Manager identifies running eapps by their executable filename (up to
+24 characters in the list), rather than their shared native runner name;
+paths and launch arguments are not shown.
 The combined absolute path, separator and arguments must fit 256 characters.
 Do not remove the SD card while the app is reading or saving.
 
@@ -208,10 +224,54 @@ the original negative host error code. File operations return byte counts,
 so handle short reads/writes. The raw C-compatible table is also available
 as `esp32os_app::raw::Api`.
 
-Use core and fixed-size buffers; `std`, a global allocator and `alloc`
-collections are not provided. Panics execute an abort trap and may reset
-the entire device: use `Result` and visible error messages for recoverable
-errors. Native Rust is not memory-isolated from the firmware.
+`std` is not available. Apps may opt in to `alloc` collections with the
+process-heap allocator:
+
+```rust
+extern crate alloc;
+use esp32os_app::{App, AppAllocator, Result};
+
+#[global_allocator]
+static ALLOCATOR: AppAllocator = AppAllocator::new();
+
+fn run(app: &App<'_>, _arguments: &str) -> Result<()> {
+    // The host table remains valid for the duration of this app.
+    unsafe { ALLOCATOR.initialize(app)? };
+    let mut bytes = alloc::vec::Vec::<u8>::new();
+    bytes.try_reserve(256).map_err(|_| esp32os_app::Error(-30))?;
+    // Use bytes while the app is running.
+    Ok(())
+}
+```
+
+Initialize before any allocation and use the allocator only from the owning
+app process. Its host table must outlive all allocations and allocator calls;
+do not use it after the entry returns. It uses the existing bounded process
+heap, including the OS reserve, and supports Rust layout alignment. Allocation
+can fail; use fallible allocation for recoverable errors. Panics execute an
+abort trap and may reset the entire device. Native Rust is not memory-isolated
+from the firmware.
+
+For diagnostics, enable the SDK feature `allocation-stats` and call
+`ALLOCATOR.stats()` to read the current and peak ABI heap bytes requested by
+this allocator, including its header and maximum alignment padding. These are
+accounting counters, not a process heap limit: host allocation metadata,
+other heap users, stack and executable memory are excluded, and concurrent
+samples are not atomic snapshots. The feature is disabled by default.
+Build the allocator example with `--features allocation-stats` to log a
+sample; the formatting used to log it can itself affect subsequent counts.
+
+The [allocator example](rust/esp32os-app/examples/allocator.rs) can be built
+and checked without a device:
+
+```powershell
+Push-Location esp32\apps\rust
+cargo build --release -p esp32os-app --example allocator
+Pop-Location
+cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\riscv32imac-unknown-none-elf\release\examples\allocator
+```
+
+The loader check validates the ELF but does not execute its RISC-V code.
 
 To build your crate, run Cargo from `esp32\apps\rust` so its
 `.cargo\config.toml` is loaded:
@@ -223,10 +283,14 @@ Pop-Location
 Copy-Item esp32\target\native-rust-apps\riscv32imac-unknown-none-elf\release\my-app esp32\target\native-rust-apps\my-app.eapp
 ```
 
-The shipped build script builds the workspace and copies the Rust counter and
-HATi Dart to their `.eapp` output filenames. Add new output names to its copy
-list, or use the manual command above. The firmware does not need rebuilding
-for new apps.
+The Rust workspace release profile optimizes for size (`opt-level = "z"`) to
+stay within the native loader's 256 KiB loaded-image limit. Check each resulting
+app with `check_app`; runtime performance and memory still require device tests.
+
+The shipped build script builds the workspace and copies the Rust counter,
+HATi Dart and experimental HATi Desktop to their `.eapp` output filenames.
+Add new output names to its copy list, or use the manual command above. The
+firmware does not need rebuilding for new apps.
 
 ## Write a C app
 
@@ -238,15 +302,987 @@ int32_t esp32os_app_main(const esp32os_api *api,
                          const char *arguments, uint32_t arguments_len);
 ```
 
-Check `abi_version == ESP32OS_APP_ABI` and `struct_size >= sizeof(*api)`.
+Check `abi_version == ESP32OS_APP_ABI` and
+`struct_size >= ESP32OS_APP_BASE_API_SIZE` for the base callbacks.
 Arguments are UTF-8 bytes with an explicit length; they need not be
 NUL-terminated. Return zero on normal exit; other return codes are reported
 as an app failure. Add `esp32os_app(my_app my_app.c)` to the SDK's CMake file.
 
 ABI 1 has two `uint32_t` header fields followed by the function pointers in
-the header's exact order (52 bytes on RV32). `esp32os_event` is 20 bytes.
-Do not reorder fields or retain the interface after the program exits.
+the header's exact order. The base is 52 bytes on RV32; the existing optional
+font extension ends at 64 bytes, and capability discovery ends at 68 bytes.
+`esp32os_event` is 20 bytes. Check `struct_size` before accessing an
+extension. Do not reorder fields or retain the interface after the program
+exits.
 Only the app's main thread is exposed in this version.
+
+### Optional fonts and capabilities
+
+The ABI-1 font extension preserves the offsets used by
+`feature/native-resolution`. `font_load` loads a simple filename under
+`/sys/fonts`, and `font_draw` draws UTF-8 text and returns its horizontal
+advance; `font_free` releases the handle. The Rust equivalents are
+`App::load_font` and `Font::draw`, with automatic release on drop. These
+callbacks accept proportional `HATIFNT2` fonts and fixed-width `HATIFNT1`
+fonts, and clip to the window. Proportional fonts use the `?` fallback;
+missing fixed-width glyphs return `ESP32OS_NOT_FOUND` so the app can select
+its own fallback. A missing, invalid or oversized font or an exhausted
+process heap is reported as an error. Older firmware reports this extension
+as unavailable.
+
+On firmware advertising the full discovery extension, `get_interface` accepts
+an interface ID and exact version and writes a pointer to a host-owned,
+immutable table. Check `struct_size >= sizeof(esp32os_api)` first. On error
+the output is null; unknown IDs and versions return `ESP32OS_UNSUPPORTED`.
+Tables start with a version and size, must be checked before use and must not
+be retained after the app exits. Version 1 of `ESP32OS_CAP_CLOCK` provides
+monotonic nanoseconds since OS startup. Rust's `App::clock` checks the
+extension and table and returns `Error::UNSUPPORTED` on older firmware.
+`ESP32OS_CAP_WALL_CLOCK` version 1 provides UTC Unix seconds and conversion
+to local wall seconds using the current OS timezone and daylight-saving
+settings. `local_seconds` accepts UTC timestamps from year 1 through 9999
+and returns an error for other values or an invalid output pointer. The
+clock can be unset or adjusted; callers must validate time before using it
+for time-sensitive work. Rust exposes this table through `App::wall_clock`.
+`ESP32OS_CAP_FONT_METRICS` version 1 provides font size, height and format,
+text measurement and drawing with a caller-supplied clip rectangle; Rust
+exposes these as `Font::info`, `Font::measure` and `Font::draw_clipped`.
+Discovery and handles do not isolate native apps from firmware.
+
+`ESP32OS_CAP_ATOMIC_STORAGE` version 1 provides recoverable replacement and
+offset reads in the app's existing `.eapp.data` directory. Rust exposes it
+through `App::atomic_storage`. Names are single local filenames (1–64 bytes);
+`.tmp` and `.bak` suffixes are reserved, case-insensitively. Each replacement
+and read buffer is limited to 64 KiB; reads may use offsets to retrieve a
+larger existing file. Operations block and copy or access buffers only during
+the call. Recovery uses sibling `.tmp` and `.bak` files and runs before every
+operation. The OS serializes these operations with each other, not with ABI-1
+file calls or other filesystem access: do not mix those on the same files.
+
+Replacement syncs the temporary file before renaming, but filesystem and
+directory durability on power loss depend on the platform. Errors can occur
+after a change; `ESP32OS_STORAGE_COMMITTED_CLEANUP` explicitly means the new
+file was installed but backup cleanup failed, and
+`ESP32OS_STORAGE_RECOVERY_FAILED` means replacement and restoration both
+failed. Inspect or retry recovery rather than assuming old data remains.
+This interface does not expose the existing shared HATi data directory or
+provide migration, listing, or streaming writes.
+
+`ESP32OS_CAP_NAMED_STORAGE` version 1 provides exclusively claimed namespaces
+registered by firmware. None are registered by default: discovering this
+interface does not mean a particular namespace is available. Firmware must
+register a root only after excluding every other writer to it; registration
+alone does not coordinate built-in code, ABI-1 calls, filesystem aliases or
+malicious native apps. The default firmware does not register the HATi root.
+The experimental eapp-only firmware mode described below can register it.
+
+`claim` takes a namespace name and returns a positive process-owned handle;
+unknown namespaces return `ESP32OS_IPC_NO_PEER` and an already claimed
+namespace returns `ESP32OS_IPC_BUSY`. Names use 1–32 ASCII letters, digits,
+`.`, `_` or `-` and compare case-insensitively. A claim is released explicitly
+or when the owner process is reaped, including after a crash or forced exit.
+Rust exposes `App::claim_storage`; `NamedStorage::close` reports release
+errors and drop also attempts release. Host logs report failed releases.
+Handles cannot be reused after release. Namespace registration and claims
+are bounded; registration lasts until reboot.
+
+Named reads and replacements use single ASCII local filenames of 1–64 bytes
+containing only letters, digits, `.`, `_` or `-`. `.` and `..`, trailing
+periods, and `.tmp`/`.bak` suffixes (case-insensitive) are forbidden.
+The same 64 KiB per-call, recovery, serialization, durability and
+committed-cleanup rules as atomic app-local storage apply. Offset reads are
+available, but listing, streaming writes and migration are not implemented.
+Calls block; pointers are not retained.
+Exclusivity is a coordination mechanism, not a security sandbox.
+
+`ESP32OS_CAP_NAMED_SETTINGS` version 1 optionally adds bounded key/value
+settings to a claimed storage namespace. The namespace owner supplies the
+same handle; each value is at most 2,048 bytes and reads return `-5` for
+missing values, distinct from an empty value. Reads and writes are
+synchronous and serialized with namespace operations. A namespace must have
+an explicitly registered settings adapter; discovery alone does not ensure
+one exists. Settings adapters and callers must not log secrets or retain
+buffers. Rust obtains a settings view from `NamedStorage::settings`, whose
+lifetime is tied to the claim. The legacy HATi adapter is registered only in
+the experimental eapp-only firmware mode.
+
+`ESP32OS_CAP_DEVICE` version 1 provides synchronous device-state access once
+the desktop has initialized. Properties are language (0 English, 1 German),
+Wi-Fi connected (0/1), battery percentage (0–100; 255 unknown), brightness
+(1–10), screen timeout in seconds and Wi-Fi IPv4 as a network-order 32-bit
+value (0 when disconnected). Language, brightness and screen timeout are
+writable; supported timeout values are 0, 30, 60, 120, 300 and 600.
+Additional read-only properties expose Wi-Fi RSSI and channel while connected,
+and internal RAM and PSRAM free and total sizes in KiB when available.
+Writing `1` to the reboot property requests a restart; an unavailable platform
+restart hook is reported as an error. This capability is available to native
+apps generally, not just HATi Desktop, and native apps are trusted code.
+Writes use the existing desktop settings and persist to the same INI file.
+In experimental HATi eapp mode, the writable HATi Autostart property accepts
+0 or 1 and shares the existing `hati_autostart` setting; other firmware modes
+report it as unsupported.
+As with the built-in settings UI, a persistence failure is reported but the
+live value may already have changed. This interface does not provide Wi-Fi
+configuration or desktop-ready notifications.
+
+`ESP32OS_CAP_SD_MEDIA` version 1 provides read-only image access under the
+ESP-IDF FAT `/sdcard` mount. It is unavailable on host filesystems. Folder
+paths are relative and cannot contain traversal, and handles belong to the
+requesting process. A folder lists up to 128 JPEG, PNG or GIF files; individual
+files are limited to 10 MiB and reads to 64 KiB. Close handles when finished;
+there are at most four open folders, and process exit releases their handles.
+Oversized files report `ESP32OS_MEDIA_TOO_LARGE`. Rust exposes this through
+`App::open_sd_media`.
+The interface requires firmware containing this capability and has not been
+verified on a device.
+
+`ESP32OS_CAP_RGB565` version 1 draws packed little-endian RGB565 pixels into
+the current window with normal clipping. Positions are signed 16-bit values;
+width and height must be between 1 and 32767, the byte length must equal
+`width * height * 2`, and a call is limited to 64 KiB. Larger frames can be
+drawn in bounded row groups. The caller owns the
+buffer and may reuse it after the synchronous draw returns; image decoding and
+scaling remain the app's responsibility.
+
+### Experimental HATi document and settings service
+
+The `hati-services` Rust target is an **incomplete development image**, not
+the finished HATiServices app. The opt-in firmware feature
+`experimental-hati-eapps` registers the `hati` namespace and legacy settings
+adapter at boot. It maps `/sys/hati` to the existing `/daten/hati` directory,
+disables the built-in HATi launcher, autostart and admin server. When HATi
+Desktop's Settings Autostart is enabled and system setup is complete, boot starts
+`/sys/apps/hati-services.eapp`, waits up to 10 seconds for its endpoint, then
+starts `/sys/apps/hati-desktop.eapp`. It does not start Web Admin. Missing apps,
+startup failures, and readiness timeouts are reported in the system log and a
+dialog. Disabling Autostart does not stop running apps; it takes effect at the
+next boot. Return to OS exits Desktop, leaving Services running. Older firmware
+shows Autostart as unavailable. Registration failures are logged and leave the
+namespace unavailable. This mode is for controlled experiments only: back up
+HATi data first, and do not edit it concurrently through FTP, File Manager or
+other code. The built-in admin and dashboard are unavailable in this mode,
+and the eapp replacements are incomplete. Default firmware behavior is
+unchanged. Home Assistant
+configuration, admin PIN verification and an experimental WebSocket
+authentication/subscription handshake and bounded message delivery are
+implemented. An experimental typed command queue is also present. Initial
+state and energy are experimental; cameras, remaining settings, supervision,
+production HTTPS, migration and a functional HATiDesktop are not implemented.
+
+When `hati-admin.eapp` and its experimental HTTPS firmware support are
+installed, Settings > System offers Start HATi Admin. It ensures
+`/sys/apps/hati-services.eapp` is ready first, then launches `hati-admin.eapp`
+from either supported apps folder.
+The Services loop loads the existing
+optional CA file and validates its size and PEM envelope before connecting.
+An internal HTTPS request broker and experimental firmware adapter are under
+development. It is not registered in the standard eapp build; a separate
+experimental opt-in registers it for HATi Admin.
+
+For the LCD-X revision 1.3 experimental layout, build only with:
+
+```powershell
+.\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os -HatiPreview -HatiLayout12M -NativeApps -HatiEapps -NurBauen
+```
+
+This does not flash or activate the image.
+
+To opt in to the unverified HATi Admin HTTPS adapter, add `-HatiEappHttps`
+to that command. Its separate output directory is `C:\eh12neh` for revision
+1.3. Registration still refuses ESP-IDF debug logging, and the listener starts
+only when HATi Admin starts. Use only on a trusted network: stalled TLS I/O,
+shutdown, request framing and actual device behavior remain unverified. A
+stuck transport may prevent restarting the listener until it exits. This is
+not production-ready and does not enable the built-in admin server.
+
+For the LCD-X native-resolution desktop and the HTTPS opt-in together:
+
+```powershell
+$env:ESP32OS_NATIVE_LCD_X = '1'
+$env:ESP32OS_DIRECT_LCD_X = '1'
+.\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os -HatiPreview -HatiLayout12M -NativeApps -HatiEapps -HatiEappHttps -NurBauen
+```
+
+These are build-time settings; installing the image requires a separate
+firmware update. The 1280×800 desktop and direct output remain experimental.
+
+For the HATi Services live Home Assistant connection, additionally opt in
+with `-HatiEappWebSocket`. With both HTTPS and WebSocket options, revision 1.3
+builds go to `C:\eh12nehw`. The asynchronous WebSocket transport is
+experimental and not production-ready: cancellation, shutdown and transport
+deadlines are not guaranteed, and a stuck worker can prevent reconnection.
+Enabling it does not establish that the panel can connect to Home Assistant.
+
+HA Gallery image playback also requires the experimental streaming HTTP client:
+add `-HatiEappStreamHttp` to the firmware build command. It enables both
+authenticated and public streaming GET when their backends are registered;
+the option is build-only and does not install firmware. The transport remains
+experimental and requires hardware validation.
+
+Services enables `experimental-rest-snapshot` by default, preserving the
+experimental operations 46–49. A separate smaller development build can omit
+it with `cargo build --release -p hati-services --no-default-features` from
+`esp32\apps\rust`; those operations then return `-34` (unsupported). In the
+previously measured build, the default Services image loaded 128,208 bytes.
+The loader now allows 262,144 loaded bytes, but this does not establish a safe
+runtime memory budget or make either image production-ready. Older firmware
+still enforces the previous 128 KiB limit.
+
+The optional Services feature `experimental-gallery` provides an early
+owner-scoped Gallery lease sharing Desktop's serialized Home Assistant socket.
+An internal experimental catalog can scan Media folders and expose folder
+titles and opaque indexes. It can resolve an indexed image and stream its bytes
+through owner-scoped IPC, without exposing media URLs or credentials; consumers
+must discard partial data if the transfer fails. Raw browse/resolve requests
+remain disabled. The in-memory index can run out of memory before the
+protocol's image limit. Services requires WebSocket version 5 and temporarily
+grows its 32 KiB receive buffer for catalog requests. The feature is disabled
+by default. The standalone Gallery's experimental HA local-media choice uses
+this interface for PNG and baseline JPEG images.
+
+The Admin EApp's Gallery tile browser can enumerate all Home Assistant Media
+sources and choose a folder ID; it requires this feature and a connected Home
+Assistant instance. Build the matching Services EApp with
+`cargo build --release -p hati-services --features experimental-gallery` from
+`esp32\apps\rust`. Admin only receives the selected folder ID, not resolved
+image URLs or credentials. Browsing temporarily owns the Gallery lease;
+abandoned Admin browser sessions expire after two minutes. SD browsing also
+requires firmware SD Media capability version 2. These browser paths have not
+been verified on hardware and do not enable HA Gallery tile playback in Desktop.
+
+The `hati-gallery` workspace member is an unfinished experiment, not a
+deployable Gallery. It currently opens an SD folder and displays GIFs, PNGs,
+and baseline JPEGs up to 32 Mi pixels. EXIF orientation is applied; ICC
+profiles are not. Progressive, CMYK, and multiscan JPEGs are unsupported.
+JPEG files may contain trailing metadata, which is read within the byte limit.
+Desktop has an experimental SD preview worker and fullscreen handoff when
+`/sys/apps/hati-gallery.eapp` is present. The handoff has host tests but has not
+been verified on a device. Launching Gallery without arguments opens a source
+chooser; SD browses folders from the card root and plays the selected folder.
+During playback the selected folder is shown in the title. The image name is
+shown before loading and remains visible on playback errors. Navigation controls
+hide after five seconds of inactivity and reappear on touch; Close remains visible.
+Browsing requires SD media interface version 2 in the firmware and reports an
+error if a folder has more than 128 subfolders. HA media browses available
+Home Assistant media sources from `media-source://` and requires Services built with
+`experimental-gallery` and the matching on-demand browsing and image-title protocol. Browsing
+loads one folder at a time, with up to 127 immediate subfolders and 1 MiB per
+HA browse response. Playing the selected folder scans its subtree, limited to
+128 directories and 4096 images; large scans may be slow or exhaust the app
+heap before reaching those limits. A `--media media-source://...`
+argument plays a different HA Media root directly. `--entity camera.example` opens
+an HA image entity's PNG or JPEG artwork (512 KiB and 1920 × 1088 total pixels
+maximum). Both HA paths are experimental and have not been verified on a device.
+A folder argument without these options opens an SD folder directly. The chooser
+cannot select entities yet. HA GIF playback, HA previews and fullscreen handoff
+are not yet implemented.
+Gallery is not included in the eapp output list.
+Static RV32 inspection found substantial nested stack use on JPEG paths. The
+SD readers use heap buffers (8 KiB standalone and 1 KiB per preview decoder)
+to reduce stack pressure, but the 64 KiB app stack and concurrent memory use
+still require device verification before this experiment can be considered safe.
+
+The `hati-desktop` target is a separate **experimental live preview**.
+Its tile grid fills the screen without a title or close button. Status changes
+appear as text over the bottom-left of the grid for 10 seconds; if the monotonic clock is
+unavailable, timing falls back to idle waits and may take longer. Use a
+Settings tile's Return to OS control to exit; a grid without one provides no
+on-screen exit, including when the grid cannot be loaded.
+It acquires the Services Desktop lease, subscribes to entities used by visible
+tiles and displays each entity's current state alongside the tile title. It
+processes and acknowledges the Services inbox in order, and changes the
+subscription set when navigating folders. Tiles use configured or HATi-default
+background colors, rounded corners, text values and sensor units.
+Sensor values honor configured decimal precision and show a bounded gauge arc
+when configured and space permits; switch tiles display their live on/off state without adding
+controls. Text tiles wrap, and clock tiles use local wall time, configured
+time/date formats and optional battery percentage. These are not yet full
+HATi visual equivalents.
+Weather uses the subscribed daily forecast when available. Forecasts show
+temperature highs and lows and, when space permits, condition icons. Large
+weather tiles also show precipitation amounts, probabilities and bars;
+missing precipitation data is shown as unavailable. Large weather tiles
+subscribe to the hourly forecast and plot its temperature when a local clock
+and forecast are available. Oversized forecasts or allocation failures can
+still stop live updates. Climate shows
+temperature, target, mode and a valid associated battery value. Media shows
+track metadata and volume, and WLED shows brightness and its preset. Cover
+tiles subscribe to both current and legacy entity fields. Energy tiles request
+today's statistics through the shared Services cycle, serialize visible targets,
+and refresh every five minutes or on local-day rollover. They require a valid
+wall clock and Home Assistant connection; failures are logged and shown as
+unavailable until the next session or folder change. Camera previews are not
+yet connected and are labeled unavailable.
+Optional
+`inter-14.hbf`, `inter-28.hbf` and `material-symbols-32.hbf` files in
+`/sys/fonts` provide proportional text and mapped Material Symbols icons; font
+load failures are logged and fall back to system text or no icon. Icon names
+use the built-in HATi mapping; `none` disables an icon. A Settings tile shows
+the battery level and opens a device settings page with HA and Wi-Fi status,
+memory, brightness, screen timeout, Autostart and Return to OS controls, and a
+two-step reboot. Device
+settings use the OS's discrete brightness and timeout values; missing
+capabilities are shown as unavailable. SSID, BSSID and transmit power are not
+currently exposed by the OS device interface. Other tile controls and the
+full HATi renderers are not included. It reads grids through the experimental Services
+endpoint and navigates to folders only when the tile and folder metadata
+indicate no PIN. Missing, invalid or PIN-protected folder metadata blocks entry
+(return to the root needs no folder metadata); PIN entry is not implemented.
+This check is not atomic with the subsequent read and is not a security
+boundary. Desktop does not replace the built-in panel.
+Initial entity events may include Home Assistant context and timestamp
+metadata, which the preview accepts but does not display.
+The workspace build produces the binary but does not install it.
+The default firmware does not register the required Services storage namespace;
+the opt-in mode above is required for controlled experiments.
+
+The disconnected ordered entity-set prototype limits the combined serialized
+raw entity states to 64 KiB. Exceeding that limit invalidates the entire set
+and requires recreating its subscriptions. This is not a heap budget: parsed
+states, JSON allocation overhead, incoming messages and temporary copies use
+additional memory. The prototype also rejects matching messages and combined
+retained states exceeding 4,096 structural characters (`{`, `[`, `:`, `,`
+outside strings). This provisional compatibility limit may reject otherwise
+valid HA data; exceeding it invalidates the cache and requires a session
+reset. A synthetic 24,078-byte event with 12,000 numeric elements was rejected
+before full parsing, requesting 16 additional peak heap bytes on the host.
+An accepted 4,000-element event requested 344,792 peak additional bytes and
+retained 229,741 bytes in a Windows 64-bit host test. These figures exclude the input and
+existing allocations. These limits are not a proven device heap budget;
+peak device memory remains unmeasured. Desktop uses this cache only in the
+experimental preview; production use still requires device memory and live
+transport verification.
+Derived weather, forecast, climate and media state now uses fallible string
+and vector allocations, returning `NoMemory` if one fails. Matching entity
+messages use a bounded JSON representation with fallible string, array and
+object allocations. The parser limits nesting depth and rejects malformed or
+oversized messages before cache updates.
+The entity cache stores the entity ID, state and attributes separately rather
+than allocating a synthetic JSON object. Its serialized-size and structural
+limits retain the same accounting as that object. Retained top-level attributes
+use a fallibly grown sorted vector; allocation failure invalidates the set.
+Nested values and non-minimal matching events use the same bounded parser.
+Building the authentication handshake, filtered subscription, unsubscribe,
+energy and control requests also reports allocation failure without sending
+or queueing partial work.
+Typed command validation does not allocate, and decoding a climate mode
+reports allocation failure separately from malformed input.
+Unrelated inbox messages are validated and forwarded without expanding their
+bodies into JSON values. Envelope scanning decodes field names without
+allocating them and grows its nesting stack fallibly. If allocation fails,
+the cache is invalidated and the message is not acknowledged.
+Flat subscription and unsubscribe results containing only `id`, `type`,
+`success` and optional null `result` are processed without full JSON parsing;
+other result shapes use the bounded parser.
+Initial entity events with the exact `id`, `type`, `event`, `a`, entity ID and
+string-state shape, and no attributes, also bypass DOM construction. Their
+state and projection allocations are fallible; reordered, duplicate-key,
+attribute-bearing or otherwise extended events use the bounded parser. All
+matching message paths now report allocation failures without acknowledging
+or publishing partial cache state.
+In a separate host probe, a 24,051-byte unrelated
+result with 12,000 numeric elements requested 16 additional peak heap bytes
+for cache processing, excluding the message buffer and existing allocations.
+The prototype can track a queued unsubscribe by its request ID and removes
+the cached subscription only when the ordered success response arrives.
+Rejected or malformed responses invalidate the set; a failure to register an
+already queued request requires resetting the session. Its queue helpers
+register subscriptions and unsubscriptions immediately after their Services
+reply; an uncertain reply invalidates the set. The cache uses a fresh-subscribe
+request that rejects an existing subscription rather than reusing its ID; an
+older Services app that does not support this request also fails closed.
+Ordinary subscribe requests remain idempotent. A definite Services busy
+response leaves the cache intact and can be retried. Reconciliation queues at
+most one subscription change per call, waits for ordered unsubscription
+results before replacing entities and requires the caller to keep pumping the
+entire inbox between calls. The separate experimental entity driver owns the
+set and serializes changes, imposing a caller-configured monotonic deadline
+from the first queue attempt through initial subscription or unsubscribe
+completion, including explicit backpressure retries. If no change is needed,
+the backpressure deadline is cleared. Timeout, a backwards clock or inbox
+failure invalidates the set and requires a Services session reset; an already
+acknowledged message that cannot be dispatched also requires a reset.
+Desktop uses the driver with a 30-second monotonic deadline. Driver or inbox
+failures release the lease and stop live updates; a later app launch starts
+with a fresh Services session. This integration is experimental and does not
+establish a device heap budget.
+
+The experimental `ESP32OS_CAP_HTTPS_LISTENER` version 1 interface is exposed
+only when firmware registers a legacy listener transport; current firmware does not.
+It reserves the OS HTTPS identity and listener, polls for requests, reads
+request bytes, writes a bounded response, and stops the listener. It does not
+expose the private key. The Rust SDK provides `App::https_listener`; the C
+table is `esp32os_https_listener_v1`. This interface is not yet a compatibility
+promise or a replacement for the built-in HATi admin server.
+
+The experimental `hati-admin` target serves the existing embedded admin page
+and uses Services for status, PIN verification, settings and documents. It
+reads only the exact request head, checks the PIN and write header, then
+enforces route limits before accepting or allocating a request body. It
+requires the experimental version 2 listener described below. Host tests exercise
+the Admin request loop and SDK with simulated HTTPS and IPC callbacks; this is
+not device or network validation. Only activate it with the explicit experimental
+HTTPS firmware opt-in described above.
+
+Listener version 2 uses the same table prefix as version 1, plus `accept_body`.
+It is discoverable only with a streaming transport; version 1 is not advertised
+for that transport. The request length includes the declared body, but the
+transport queues only the head until the app explicitly accepts the body.
+Body reads are sequential from the head offset and may return `EMPTY` while
+waiting; the app must retry. The broker buffers at most 8 KiB per accepted
+request and applies backpressure. An app may reply without accepting a body.
+The opt-in ESP-IDF adapter uses this interface and attempts to stop HTTPD
+from draining rejected bodies. It rejects unsupported transfer encoding and
+requires the visible Content-Length to match HTTPD's parsed body length.
+It remains unregistered unless explicitly enabled: stalled TLS reads, response writes, TLS shutdown,
+complete parser framing and device behavior are not yet
+proven to have hard deadlines. Listener startup waits at most five seconds
+for readiness plus three for cleanup; stop waits at most three seconds. If
+the transport thread remains stuck, its slot stays reserved until it exits,
+and starting another eapp listener fails rather than overlapping it.
+
+The listener-start argument is a header block naming the request headers to
+forward, with every value empty. Requests are framed as `EH`, version byte
+`1`, method length `u8`, URI length `u16`, two reserved zero bytes, body
+length `u32`, method, URI, a header block, then body. Integers are
+little-endian. A header block is a `u16` count followed by entries containing
+name length `u8`, value length `u16`, and the ASCII name and value bytes.
+Methods and header names are HTTP tokens; URIs are ASCII origin-form without
+fragments. Header values contain printable ASCII or tab only. Request headers
+must be unique ignoring case; response headers must also be unique except
+`Set-Cookie`. Response headers cannot control HTTP framing or connection
+management.
+
+The method, URI, header count, header names, header values, header block and
+body limits are respectively 16, 2,048, 16, 64, 1,024, 4,096 and 65,536
+bytes. The encoded frame is at most 72 KiB; the maximum request head is 6,172
+bytes. Response bodies are at most 64 KiB, and read/write calls at most 8 KiB.
+Writes must be sequential and `finish_response` succeeds only after the
+declared body has been written. Statuses 204, 205 and 304 cannot carry a
+response body. Request IDs and listeners are process-owned;
+timeouts, cancellation (`ESP32OS_HTTPS_CANCELLED` / `Error::CANCELLED`) and
+process exit reject later replies. Closing a
+listener invalidates its handle even if the transport reports an error.
+The SDK's `http_wire` module validates this framing without allocation;
+`decode_request_head` supports reading the body separately in chunks.
+The inactive ESP-IDF adapter currently supports GET, POST, PUT, DELETE and
+PATCH. While waiting for an app response it checks the underlying socket for
+disconnects without consuming TLS data, but encrypted data already queued
+or a TLS close notification can prevent prompt detection. Its socket and
+server-stop operations do not yet guarantee a hard overall deadline. ESP-IDF
+also drains unread request bodies after the handler returns, so oversized or
+rejected uploads can keep the server busy. Registration also rejects an
+ESP-IDF maximum log level above INFO because debug logging can expose request
+headers; component log overrides must be reviewed before activation. It must
+not be registered for production until
+those limitations and the exclusive built-in/eapp selection are addressed.
+
+After claiming that namespace it publishes the explicitly experimental IPC
+endpoint `hati.documents.experimental`, protocol version 1. This endpoint
+requires IPC capability version 2 for peer watches and is not a compatibility
+promise for the final HATi protocol. Requests are
+little-endian bytes: version `1`, operation, followed by:
+
+| Operation | Request fields after operation | Successful response body |
+|---|---|---|
+| 1 begin read | document kind, folder ID | token `u32`, length `u32` |
+| 2 begin write | document kind, folder ID, length `u32` | token `u32` |
+| 3 read chunk | token `u32`, offset `u32`, capacity `u16` | EOF `u8`, bytes |
+| 4 write chunk | token `u32`, offset `u32`, bytes | empty |
+| 5 commit write | token `u32` | empty |
+| 6 finish read | token `u32` | empty |
+| 7 cancel | token `u32` | empty |
+| 32 get HA settings | empty | admin JSON with URL and token-configured flag |
+| 33 update HA settings | admin JSON, at most 1,024 bytes | `{"success":true}` |
+| 34 verify admin PIN | presence `u8`, authorization length `u16`, authorization bytes | `0` allowed, `1` unauthorized, `2` locked |
+| 35 PIN required | empty | `0` disabled, `1` configured |
+| 36 certificate fingerprint | empty | 64 ASCII hexadecimal characters |
+| 40 acquire Desktop lease | empty | empty |
+| 41 release Desktop lease | empty | empty |
+| 42 HA status | empty | connection `u8`, epoch `u64`, message ID `u32`, length `u32` |
+| 43 read HA message | ID `u32`, offset `u32`, capacity `u16` | total length `u32`, bytes |
+| 44 acknowledge HA message | ID `u32` | empty |
+| 45 queue HA command | kind `u8`, entity length `u8`, epoch `u64`, entity bytes, parameters | HA message ID `u64` |
+| 52 queue HA energy request | epoch `u64`, kind `u8`, optional statistics fields | HA message ID `u64` |
+| 53 start Energy cycle | same fields as operation 52 kind `1` | cycle token `u32` |
+| 54 inspect Energy cycle | epoch `u64`, cycle token `u32` | phase `u8`, error `i32`, total `f64` |
+| 55 release Energy cycle | epoch `u64`, cycle token `u32` | empty |
+
+Kind `0` is a grid (folder ID 0–9); kind `1` is folders (ID must be zero).
+Responses start with version, operation, and signed status `i32`, followed
+by the response body. Status zero means success; invalid settings requests
+may include a bounded, non-secret error message, while document errors have
+no body. A
+missing file returns `-5`, invalid input `-33`, a busy service `-35`,
+oversized data `-37`, and allocation exhaustion `-30`; storage errors,
+including committed-cleanup and recovery-failed, retain their host codes.
+Requests and responses must also be matched by the generic IPC request ID.
+The portable document client's `read_optional` returns no document only when
+begin-read reports `-5`; a not-found response during a transfer is an error
+and still triggers transfer cleanup. The Desktop preview visibly reports an
+unconfigured root grid instead of treating transfer failures as empty data.
+PIN verification reads the existing setting inside Services, fails closed if
+it cannot be read or is invalid, and preserves the five-attempt, one-minute
+lockout. A changed PIN resets the lockout. Neither the stored PIN nor the
+authorization value appears in replies or logs. Admin must still enforce the
+write-header policy after verification.
+
+The experimental Desktop lease does not report HA readiness. One Desktop endpoint may
+hold it; reacquiring and releasing an already vacant lease are idempotent.
+Another endpoint cannot acquire or release an active lease. Services watches
+the owner's endpoint and releases the lease if it exits; suspending the same
+Desktop for Dart does not release it. A lost acquire reply has an uncertain
+outcome, so the owner can safely retry. Services rolls back a newly acquired
+lease if it cannot watch the owner or deliver its reply. The portable
+`desktop_lease::Client` uses the existing bounded request/reply transport.
+
+With the separately enabled experimental asynchronous WebSocket capability,
+Services starts the HA handshake only while a Desktop lease is held, retries
+failures, and closes on lease loss or settings changes. It does not start a
+replacement until the previous worker has exited; a stuck worker blocks
+reconnection. Services also uses the experimental version 3 named WebSocket
+slot `hati.ha`, so a new Services process cannot reuse that slot until the old
+worker and socket destructor exit. This coordination applies only to clients
+using that slot; it does not prevent other trusted code or the built-in
+fallback from opening separate connections. The lease owner may poll status and read one queued raw UTF-8
+WebSocket message in chunks of at most 1,984 bytes, then acknowledge its ID.
+Reads and repeated acknowledgements are idempotent. Non-owners cannot inspect
+or acknowledge messages. The queue is bounded to one message of at most 32 KiB,
+in addition to the OS socket's own one-message queue; a slow reader applies
+backpressure and may delay WebSocket control frames. An epoch change invalidates
+pending messages and requires resynchronization. Epochs and IDs are scoped to
+one Services process, so clients must also resynchronize after its endpoint
+changes. Status is `0` offline, `1` connecting, `2` authenticated and subscribed;
+an absent message has ID and length zero. The portable `ha_events::Client`
+validates replies. This does not yet provide a functional Desktop. Firmware
+does not enable the capability; transport
+cancellation and shutdown remain unproven on hardware.
+
+The owner may queue up to eight typed commands using operation 45 and the epoch
+obtained from status. The `ha_commands::Client` encodes and validates supported
+light, switch, scene, script and climate actions. Kinds `0`/`1` are on/off,
+`2` brightness (`u8`), `3` color temperature (`u16`), `4` RGB (three bytes),
+`5` scene/script run, `6` climate temperature (`f64`), `7` climate range (two
+`f64` values), and `8` climate mode (UTF-8); integers and floats are
+little-endian. Services serializes commands, waits up to 15 seconds for each
+matching HA result, and forwards that result through the message inbox. A
+successful IPC reply means queued, not executed. A lost reply, disconnect or
+timeout leaves the outcome uncertain: do not automatically retry. Pair command
+IDs with the epoch and resynchronize when it changes.
+
+Operation 52 lets the Desktop lease owner queue `energy/get_prefs` (kind `0`)
+or hourly `recorder/statistics_during_period` (kind `1`) via
+`ha_energy::Client::send`. Kind `1` adds a statistic ID length `u8`, the
+ASCII graphic ID (1–255 bytes), then UTC start and end as 20-byte
+`YYYY-MM-DDTHH:MM:SSZ` timestamps. Dates must be valid and at least 2023;
+the interval must be positive and no longer than 25 hours. Clients must
+calculate the correct local-day interval, including daylight-saving changes.
+Requests share the eight-entry queue, single in-flight request, timeout and
+inbox with commands and subscriptions. The IPC reply means queued, not
+accepted. Read the matching successful HA result from the inbox and validate
+preferences with `energy::sources` or statistics with `energy::total`.
+Lost replies and disconnects leave the outcome uncertain; epoch or endpoint
+changes require resynchronization.
+
+Operations 53–55 run one owner-scoped Energy cycle for one configured
+statistic ID or `consumption_total`. Services obtains preferences and requests
+matching hourly statistics serially on the shared socket, retrying when the
+command queue is full. For `consumption_total` it adds signed electricity
+sources; missing or failed data produces a failed result rather than a partial
+total. The client supplies the local-day UTC interval in the same format as
+operation 52 and must drain and acknowledge **all** HA inbox messages while
+the cycle runs. Status phase is `1` running, `2` ready, or `3` failed; the
+signed error is nonzero only on failure and the finite total is valid only
+when ready. One cycle may exist at a time. Repeating an identical start returns
+the same token; release is idempotent until another cycle starts. Release
+discards the cycle but cannot cancel an already queued HA request. Lease loss,
+session reset or endpoint change invalidates the cycle. `ha_energy::Client`
+validates the wire replies. Automatic refresh, multiple simultaneous targets
+and Desktop integration are not implemented. The cycle is experimental;
+runtime memory usage and live HA behavior remain unverified. The 256 KiB
+loaded-image cap is not a runtime heap budget; both executable allocation and
+the system's PSRAM reserve still apply.
+
+For ordered initial state and updates, the lease owner may use operations 50
+and 51 to subscribe to or unsubscribe from one validated entity using the
+existing WebSocket. A subscribe request contains the current little-endian
+`u64` epoch, `u8` entity length and UTF-8 entity; unsubscribe contains the
+epoch and a `u64` subscription ID. Replies contain the assigned `u64` HA
+request ID. The IPC reply means queued, not accepted; HA results and compact
+entity events arrive in the ordinary inbox. At most 70 subscriptions are
+retained, sharing the eight-entry command queue. Repeating a subscribe for an
+already pending or active entity returns its existing ID, not a new initial
+event. A repeated pending unsubscribe returns the same request ID; the most
+recent successful unsubscribe can also be repeated. Subscription rejection
+and failed unsubscription are visible in HA result messages. Disconnects,
+timeouts and endpoint changes require resubscription.
+
+`hati_core::tile::visible_entities` shares the built-in panel's visible-tile
+selection, legacy entity fields and derived climate, WLED and weather entities
+with eapp renderers. Desktop subscribes to this list and reports a limit or
+queue failure instead of silently omitting entities.
+
+With IPC v3, Desktop enables event wake and negotiates the owner-only HA inbox
+watch (operation 100). Services sends a coalesced readiness hint when the
+connection, epoch or inbox head changes; Desktop still reads and acknowledges
+the inbox in order. A busy IPC queue is retried. Older firmware or Services
+fall back to timed Desktop polling, with a log message. While a subscription
+is pending, Desktop retains a timed retry and deadline check so backpressure
+or a missing HA reply cannot stall indefinitely. With IPC v4, Services uses a
+headless readiness wait, interruptible by IPC and WebSocket worker changes.
+It retains a 30 ms maintenance timer for deadlines and other asynchronous work;
+older firmware uses timed polling instead.
+
+`ha_entities::EntitySubscription` processes the HA result followed by the
+initial `subscribe_entities` event and compact diffs for one entity. It bounds
+each cached state to 32 KiB and invalidates on malformed data, gaps, reordering
+or epoch changes. Feed **every** inbox message to every active cache in inbox
+ID order, including unrelated messages; apply state only after the initial
+event. Repeated reads of the same inbox ID are ignored. Do not separately
+apply broad `state_changed` messages to those same caches; discard a cache
+after a successful unsubscribe. Entity filtering
+must be supported by the HA server; rejection is explicit. The first snapshot
+and subsequent changes use the same subscription as described by the
+[Home Assistant WebSocket documentation](https://contributors.home-assistant.io/core/internals/websocket-api/#subscribe-to-entities).
+This remains experimental and its peak memory, live transport and Desktop
+integration have not been verified.
+
+`ha_entity_set::EntitySet` applies each inbox message to all registered
+subscriptions after parsing it once. Gaps, epoch changes and invalid
+messages invalidate the entire set; remove a subscription only after its
+successful unsubscribe result has been ingested. `ha_entity_pump::poll`
+reads and rechecks one complete inbox message before applying and
+acknowledging it, then returns that message for command, Energy and
+unsubscribe tracking. A failure to dispatch a returned message also requires
+resetting the session, since it is already acknowledged. It invalidates the set on errors, disconnect with live
+state, or uncertain acknowledgement. The caller must release or reset the
+session after a failure, because an unacknowledged message may remain.
+Desktop now uses these helpers for its visible-entity subscriptions and live
+state preview. Although subscription count, message size and aggregate
+serialized cache size are bounded, aggregate runtime allocations and peak
+device memory are not yet budgeted, so the integration is not ready for
+production use.
+
+With the separately enabled experimental streaming GET capability, the lease
+owner can start one initial-state request with operation 46, inspect it with
+47, read a completed response in chunks with 48, and release it with 49.
+`ha_snapshot::Client` validates the replies. Requests require the current
+ready-session epoch. Start only after releasing any previous snapshot; if the
+start reply is lost, inspect status rather than starting another request. A
+successful response is at most 32 KiB, must
+be HTTP 200 and must contain a valid state for the requested entity. Partial
+or failed responses are never readable. Reads are idempotent; a successful
+release may be repeated until a new snapshot starts or the epoch changes.
+Lease loss, settings changes and session resets discard the
+snapshot; IDs and epochs are process-scoped. The 30-second logical deadline
+does not guarantee interruption of blocked backend calls.
+Start carries a little-endian `u64` epoch, `u8` entity length and UTF-8 entity;
+its reply contains a nonzero `u32` transfer ID. Status returns phase (`0` idle,
+`1` pending, `2` ready, `3` failed), `u64` epoch, `u32` ID, `u32` ready length,
+`u16` HTTP status (zero if unavailable) and `i32` error. Read takes a `u32`
+ID, `u32` offset and `u16` capacity (at most 1,984), and returns the total
+length followed by bytes. Release takes the `u32` ID. Integers are
+little-endian.
+
+These snapshots are an experimental transport, not yet a safe state-seeding
+protocol: REST and queued WebSocket events can race. A future Desktop must
+reconcile event ordering and entity revisions, including events still queued
+in the socket, before applying a snapshot. No such ordering barrier exists
+yet, so snapshot results must not be used as authoritative state.
+
+Only one transfer may be active at a time; other clients receive busy.
+Chunks are at most 1,984 bytes, write offsets must be sequential, and
+commits validate the entire document before atomic replacement. Read chunks
+come from a stable snapshot and may be requested again by offset. A transfer
+expires after 15 seconds without a successful chunk; clients must finish or
+cancel explicitly. The service watches the active client's endpoint and
+cancels its transfer on exit; the idle deadline also bounds abandoned
+transfers. Grid writes are limited to 64 KiB and folder writes to 8,191
+bytes. Memory use and behavior on hardware have not been measured.
+If a commit reply is lost, the write may already have succeeded; read the
+document before deciding whether to retry. The portable `document_client`
+module implements the chunk protocol over a caller-provided bounded
+request/reply transport. It reports failed cancellation separately and marks
+commit errors as potentially committed. The experimental `hati-ipc` adapter
+connects it to the native IPC capability, correlates replies, enforces a
+deadline and forwards unrelated IPC and UI events to its caller. The caller
+must publish an endpoint, reserve request IDs and dispatch those events without
+reentrant IPC receives. `RemoteDocuments` adapts this client to the existing
+admin document-route logic; it does not supply an HTTPS server or authentication.
+The portable `settings_client` reuses that transport. Settings reads never
+return the HA token; a token omitted from an update preserves the existing
+one. A failed update reply or storage error has an uncertain commit outcome.
+`admin_settings` maps this client to the existing settings route shapes and
+returns service failures explicitly. Its caller must authenticate requests and
+enforce the admin-header policy before dispatch; it is not an HTTPS server.
+The portable `admin_api` combines settings and document routes over one
+transport; it has the same authentication prerequisite.
+
+`ESP32OS_CAP_AUTHENTICATED_GET` version 2 is an experimental asynchronous
+GET interface. Firmware does not enable it, and the version 1 interface remains available.
+It copies URL, token and CA into OS-owned memory and starts a bounded worker;
+no worker retains eapp pointers. The C table is
+`esp32os_authenticated_get_v2`, and Rust uses `App::async_authenticated_get`.
+The maximum body is 256 KiB and reads are limited to 8 KiB. Up to two
+operations are retained, including completed handles awaiting release and
+released requests whose workers have not exited. Poll reports HTTP status
+and body length separately from transport errors, and reports whether the
+worker is still running. Deadlines are 1–120,000 ms; timeout or cancellation
+discard any later response but do **not** forcibly interrupt the backend.
+Before starting a worker, the broker checks free internal RAM against the
+network reserve plus the worker stack and input overhead. This is a
+best-effort check, not a reservation or a guarantee against concurrent
+allocations. The Rust SDK retries a failed explicit release once on drop;
+the original release error is still returned.
+The experimental firmware connector checks whether the request is still
+active before opening, between connection and headers, and between response
+reads, limiting each read to 8 KiB. Controlled body reads use a one-second
+transport timeout and retry ordinary read timeouts while the operation remains
+active; a slow trickle inside one IDF read can still delay cancellation. The
+controlled connector resolves names
+through two bounded lwIP callback slots, retaining an abandoned slot until
+its callback finishes. It connects to the resulting IP while retaining the
+original hostname for TLS validation and SNI and the original HTTP Host
+header. Cancellation, deadline expiry and process exit stop it at the next
+check; subsequent numeric-address lookup, TLS, socket or cleanup operations
+may still block. The resolver and hostname preservation have host tests but
+have not been verified against a live server or on hardware.
+The worker and its slot remain allocated until it really exits, even after
+release or process death. Current responses are buffered once in OS memory
+before chunked reads; this is not streaming while the response arrives.
+The connector does not guarantee prompt cancellation or a hard overall
+deadline across DNS, TLS and socket operations. Do not enable this prototype
+for production until that backend support and device memory tests exist.
+
+`ESP32OS_CAP_AUTHENTICATED_GET` version 3 is a separate streaming-GET
+prototype, disabled by default and not for production. It uses an 8 KiB
+bounded queue and backpressure, with a caller-selected limit up to 32 MiB.
+The non-streaming interfaces retain their 256 KiB limit. Rust uses `App::streaming_authenticated_get`;
+C uses `esp32os_authenticated_get_v3`. Poll reports response status when
+headers arrive, queued bytes, operation state and whether the worker still
+runs. Reads consume 1–8,192 bytes sequentially, return `BUSY` when waiting
+and return zero only after successful EOF. A failed, cancelled or timed-out
+transfer can have delivered partial bytes; discard them unless completion
+succeeds. Release and owner exit retain a slot until its worker exits. The
+connector shares the authenticated-GET concurrency limit and version 2's
+unresolved transport and live TLS-verification caveats; none of these calls
+guarantees a hard deadline.
+
+Version 4 adds `App::streaming_public_get` and the C
+`esp32os_authenticated_get_v4` interface for requests without an
+Authorization header. It is available only with the experimental streaming
+transport and a registered public backend. It does not follow redirects;
+callers must check the HTTP status and discard partial data on failure. HTTPS
+uses the trust bundle or the supplied CA. Signed URLs must be kept out of
+logs and IPC. This transport has host tests and a build-only firmware check,
+but no live-server or device verification.
+
+Clock capability version 2 adds cooperative `sleep_ms` for background apps
+that have no window. It accepts 0 through 1,000 ms and rounds up to the
+system's 10 ms scheduler unit. Version 1 remains available unchanged.
+`App::clock_with_sleep` exposes version 2 in Rust. Sleep does not receive GUI
+or IPC messages; the caller must poll and handle those explicitly.
+
+`ESP32OS_CAP_TEXT_WEBSOCKET` version 1 provides process-owned text sockets:
+connect, send, receive and close. URLs are at most 269 bytes; sends are at
+most 8 KiB and receives at most 32 KiB. Receive returns zero when no message
+is ready; empty text messages are indistinguishable from that condition.
+At most four native sockets are reserved system-wide. Handles are invalidated
+on normal exit, crash or forced termination. Operations on the same socket
+serialize, but blocked sockets do not hold the global registry or block
+unrelated sockets. Explicit close can block in the platform transport.
+Process cleanup schedules an OS-owned worker per socket instead of waiting;
+the socket's slot remains reserved until cleanup actually finishes. Worker
+creation failures are logged once per socket and retried by the process reaper
+at most once per second. Up to four
+cleanup workers may each require a 16 KiB stack. This does not bound the
+underlying transport or make the interface asynchronous or cancellable.
+In particular, an app thread blocked in connect, send, receive or explicit
+close can prevent the process from reaching cleanup in the first place.
+
+The experimental `ESP32OS_CAP_TEXT_WEBSOCKET` version 2 worker is disabled by
+default and must not be enabled for production. The opt-in firmware switch
+above enables the controlled connector and prototype worker. The Rust SDK
+exposes it as `App::async_text_websocket` when explicitly enabled.
+It copies connection and send data into OS-owned memory, buffers one received
+message and one pending send per socket, and invalidates handles on process
+exit. Poll reports connection status, send status, available receive length
+and whether the worker is still running. Consume a completed send result
+before sending again. A too-small receive buffer leaves the message queued.
+Connect and send deadlines accept 1 through 120,000 ms; expiration of either
+retires the socket. Close cancels a pending send with `ESP32OS_WS_CANCELLED`.
+Close and release return without waiting for a blocked connector, read,
+write or destructor; the slot remains reserved until that worker finishes.
+A timed-out send has an uncertain delivery outcome. Its reservations share
+the existing four-socket limit. It cannot guarantee transport cancellation,
+cleanup, or hard deadlines.
+Version 3 adds `start_exclusive` with a 1–48 byte lowercase ASCII key using
+letters, digits, `.`, `_` or `-`. Keys are shared across processes, and a
+running worker retains its key through owner exit and socket destruction;
+attempting the same key returns busy. Rust exposes
+`App::exclusive_async_text_websocket`; C uses `esp32os_text_websocket_v3`.
+This is coordination between cooperating trusted apps, not isolation or
+enforcement against unkeyed v1/v2 sockets. The capability is experimental and
+inherits all v2 transport and shutdown limitations.
+Version 4 adds an exclusive connection with a host-owned receive buffer of
+32 KiB through 1 MiB and bounded, non-consuming offset reads. Explicit
+acknowledgement releases each message; readers must discard it on errors,
+disconnect or epoch change. Rust exposes `App::bounded_async_text_websocket`;
+C uses `esp32os_text_websocket_v4`. The buffer is reserved for the connection's
+lifetime subject to the system-memory reserve. This version remains
+experimental and inherits the same shutdown and backpressure limitations.
+Version 5 adds `resize_receive`, which changes that buffer between 32 KiB and
+1 MiB without reconnecting. Retry after `BUSY`, consume any held message, and
+wait for success before sending a request that needs the new size. Allocation
+can fail while retaining the old buffer. Rust exposes
+`App::resizable_async_text_websocket`; C uses `esp32os_text_websocket_v5`.
+Resizing temporarily requires both buffers and remains experimental.
+The experimental firmware connector resolves hostnames through the shared
+two-slot callback-based DNS resolver. A transport adapter connects to the
+resolved address while passing the original hostname to the WebSocket
+upgrade and TLS certificate/SNI configuration. Cancellation is checked during
+DNS, around connection setup, between transport calls in the WebSocket
+handshake and between WebSocket I/O calls. Controlled transport readiness
+polls use at most 100 ms slices, but individual
+numeric-address lookup, TCP, TLS, WebSocket read/write, handshake and
+destruction calls can still block. Host tests and a
+firmware build do not establish live TLS or device behavior.
+
+The LCD-X HATi firmware registers the connector. `wss://` and `https://`
+verify certificates using the device trust bundle or the supplied PEM CA
+(at most 8 KiB). `ws://` and `http://` explicitly select plaintext and reject
+a CA. The URL is the full WebSocket endpoint, including its path; userinfo
+and fragments are rejected. The caller must not put credentials in the URL.
+`App::text_websocket` provides a Rust handle, whose `close` reports errors.
+This facility has host-adapter tests and a firmware build, but has not been
+verified against a live server or on hardware.
+
+`ESP32OS_CAP_AUTHENTICATED_GET` version 1 supplies a bounded synchronous
+Bearer-authenticated GET for JSON or images. It reports the HTTP status
+separately from transport errors, never follows redirects and requires one
+extra byte in the caller's output buffer. Bodies are limited to 256 KiB;
+at most two requests can run concurrently. HTTPS uses the device trust bundle
+or the caller's PEM CA, while an explicit `http://` URL uses plaintext. URLs
+are limited to 528 bytes; userinfo and fragments are rejected. Do not put
+credentials in the URL.
+Calls may block in the platform's network operations and cannot yet be
+cancelled or streamed. The interface does not provide other methods or
+arbitrary headers. Input and output buffers must not overlap. The connector
+is registered when Wi-Fi initializes and is not yet hardware-verified.
+Authenticated HTTP requests are refused when ESP-IDF's maximum log level is
+above INFO, because its debug logs can include authorization headers.
+
+`ESP32OS_CAP_PROCESS` version 1 launches an absolute `.eapp` path with up to
+255 UTF-8 bytes each for path and arguments. The normalized path, separator
+and arguments together must also fit 256 Unicode characters. It returns a
+positive PID or an explicit error. It also reports whether a PID is running, exited normally,
+was terminated, crashed, or exhausted its heap. `ESP32OS_IPC_NO_PEER` means
+unknown: it can also occur briefly between process removal and recording its
+exit, or after the bounded exit history has discarded an old record. Poll
+with a deadline and report an unknown result rather than treating it as a
+successful exit. The Rust equivalents are `App::process`, `Process::launch`
+and `Process::status`.
+
+`window_layer(false)` moves the caller's current window below the taskbar;
+`window_layer(true)` restores it above the taskbar. Both report errors, and
+neither launches, hides, or waits for another app. A caller implementing a
+handoff must restore the layer on every launch/exit error path. This
+interface does not provide child ownership, supervision, or isolation.
+
+`ESP32OS_CAP_IPC` version 1 provides nonblocking named process endpoints and
+byte-copy messages. Each process publishes at most one unique ASCII name
+(1–32 letters, digits, `.`, `_` or `-`) and a nonzero protocol version.
+Discovery requires an exact version match. Requests use a nonzero
+client-chosen ID unique among that client's outstanding requests, plus a
+nonzero timeout in milliseconds. A server may reply after receiving the
+request; clients may cancel queued or delivered requests, including a queued
+reply. Events carry no request ID or delivery acknowledgement. Neither
+messages nor endpoints retain caller buffers or code pointers.
+
+`receive` polls; `ESP32OS_IPC_EMPTY` means no message. The message kind is
+request, reply, event or failure; failure's `status` reports timeout or peer
+exit, and has no payload. Deadlines are checked during IPC operations and
+must be consumed with `receive` or cancelled. An undersized receive buffer
+returns `ESP32OS_IPC_TOO_SMALL` without removing the message; use a
+`ESP32OS_IPC_MAX_PAYLOAD` buffer when the size is unknown. A peer can exit
+after discovery, so requests and replies can still fail. Unpublishing or
+process cleanup removes the endpoint and outstanding messages and notifies
+clients with pending requests. A reply already queued remains deliverable
+after its sender exits.
+
+IPC version 2 extends version 1 with one-shot peer watches. After both
+processes publish, `watch` registers an endpoint by PID or returns an error
+if it is already gone. Unpublishing or process exit produces an
+`ESP32OS_IPC_PEER_EXIT` message with that PID, status `ESP32OS_IPC_PEER_GONE`,
+and no payload, even when the ordinary message queue is full. A delivered watch
+is removed; `unwatch` removes an active or pending watch. Duplicate watches
+return busy, and watcher exit reclaims its watches. At most 56 watches exist
+system-wide, with at most seven per watcher including pending exit messages.
+`App::ipc_with_peer_watch` exposes this in Rust; version 1
+remains available unchanged. A watch tracks the endpoint, not an isolated
+process or a durable identity, and must be re-established after reconnection.
+
+IPC version 3 extends v2 with `enable_event_wake`. In Rust, obtain it with
+`App::ipc_with_event_wake()`, publish the endpoint, then call
+`Ipc::enable_event_wake()`. In C, request `ESP32OS_CAP_IPC` version 3 as
+`esp32os_ipc_v3` and call `enable_event_wake` after `base.base.publish`.
+Requesting v3 alone does not enable wakeups. Enabling is idempotent and
+requires the caller's published endpoint; unpublish or process cleanup
+removes the opt-in. The v3 table also includes the v2 peer-watch operations.
+
+An opted-in process's `app.event()` / `api->event` reports
+`EVENT_IPC_READY` / `ESP32OS_EVENT_IPC_READY` (9) when a message,
+request failure or watched peer exit is available. Readiness is coalesced and
+level-triggered: drain `receive` until `IPC_EMPTY` before waiting again.
+Existing UI events take priority. Other threads of the same process can
+consume or cancel readiness, and kernel workers may signal a coalesced
+readiness hint, so a subsequent receive may be empty. As with
+v1/v2, deadline expiry is checked lazily; an event wait checks it at least
+every 50 ms. The wake does not increase IPC queue capacity or grant access to
+another process's endpoint. Existing v1/v2 callers are not opted in.
+
+IPC version 4 adds a headless-only wait without changing UI event handling.
+In Rust use `App::ipc_with_headless_wait()`, `publish`, then
+`enable_event_wake()`. `Ipc::wait_ready(timeout_ms)` returns `Ok(true)` for
+IPC readiness or a kernel-worker hint, `Ok(false)` on timeout, and an error
+if the endpoint is absent (`NO_PEER`) or wake is not enabled (`INVALID`).
+`0` checks immediately and `WAIT_FOREVER` waits indefinitely. In C, request
+`esp32os_ipc_v4`; `wait_ready` returns 1 for ready, 0 for timeout, or a
+negative error. The v4 table includes v3's operations. Versions 1–3 remain
+unchanged and do not provide this wait.
+
+The wait never consumes or prioritizes UI events, including a persistent
+redraw; it is intended for headless processes, not as a UI event loop. IPC
+messages remain level-triggered until received, while worker hints are
+coalesced and consumed by either this wait or `app.event()`. Poll the relevant
+worker state and drain IPC after a wake; an empty receive is possible. Request
+deadlines are checked at least every 50 ms, as with the v3 event path.
+Publish before starting asynchronous WebSocket work so early worker hints have
+an endpoint. WebSocket connect, receive, send completion, failure, resize
+completion and worker exit signal hints. WebSocket timeouts remain lazy: a
+backend blocked without a controlled callback cannot report its timeout until
+it returns or a caller polls. Use a finite wait and poll when that matters.
+
+Current conservative limits are eight endpoints, eight queued messages per
+endpoint, eight outstanding requests per client, 32 outstanding requests
+system-wide, and 2,048 bytes per message. Split larger documents into chunks.
+Full queues or request slots return `ESP32OS_IPC_BUSY`; allocation failures
+and OS memory reserves are reported explicitly. These preliminary limits are
+not yet validated against the HATi workload on hardware and may need revision.
+Rust exposes the same interface through `App::ipc`. Native code remains
+trusted and shares the firmware address space; IPC is not an isolation
+mechanism.
+
+The [IPC example](rust/esp32os-app/examples/ipc.rs) accepts `server` or
+`client` as its launch argument. Build and validate its ELF without executing
+it on a device:
+
+```powershell
+Push-Location esp32\apps\rust
+cargo build --release -p esp32os-app --example ipc
+Pop-Location
+cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\riscv32imac-unknown-none-elf\release\examples\ipc
+```
 
 ## Shared host interface and limits
 
@@ -262,7 +1298,7 @@ returns errors through `Result`.
   The equivalent C call is `window(0, 0, 0, 0, title, title_len)`, returning
   the actual dimensions packed as `(width << 16) | height`; normal window
   calls still return zero. Fullscreen covers the taskbar; closing the app
-  reveals it again. The ABI-1 table layout is unchanged. Earlier firmware
+  reveals it again. The ABI-1 base prefix is unchanged. Earlier firmware
   rejects the zero-size request explicitly rather than silently opening a
   framed window. One zero dimension or a nonzero fullscreen origin is invalid.
 - **Buttons and touch:** IDs start at 2; 1 is reserved for Close.
@@ -287,10 +1323,12 @@ returns errors through `Result`.
   Buffers must be valid and remain alive for the synchronous call.
 
 The app gets a 512 KiB heap and 64 KiB main stack in PSRAM, plus a separate
-PSRAM executable allocation. Images are limited to 256 KiB on disk and
-128 KiB loaded, including data, BSS and gaps. Normal system memory reserves
-still apply; an app may fail to start if memory is insufficient. Process and
-task-manager names are currently `native-app`; window titles identify apps.
+PSRAM executable allocation. Images are limited to 512 KiB on disk and
+256 KiB loaded, including data, BSS and gaps. The executable allocator requires
+512 KiB of PSRAM to remain free after 128-byte alignment. The file is buffered
+in the launching process, so the file limit does not guarantee enough heap;
+an app may fail to start if memory is insufficient. Task Manager displays the
+executable basename for native apps.
 
 ## Executable contract
 

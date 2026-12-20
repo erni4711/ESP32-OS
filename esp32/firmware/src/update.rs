@@ -54,6 +54,43 @@ unsafe extern "C" {
         max: c_int,
         status: *mut c_int,
     ) -> c_int;
+    fn esp32os_https_bearer_controlled(
+        url: *const c_char,
+        authorization: *const c_char,
+        ca: *const c_char,
+        allow_http: c_int,
+        binary: c_int,
+        puffer: *mut c_char,
+        max: c_int,
+        status: *mut c_int,
+        active: unsafe extern "C" fn(*mut c_void) -> c_int,
+        context: *mut c_void,
+    ) -> c_int;
+    fn esp32os_https_bearer_stream(
+        url: *const c_char,
+        authorization: *const c_char,
+        ca: *const c_char,
+        allow_http: c_int,
+        binary: c_int,
+        max: c_int,
+        status: *mut c_int,
+        active: unsafe extern "C" fn(*mut c_void) -> c_int,
+        headers: unsafe extern "C" fn(*mut c_void, c_int, i64) -> c_int,
+        data: unsafe extern "C" fn(*mut c_void, *const c_void, c_int) -> c_int,
+        context: *mut c_void,
+    ) -> c_int;
+    fn esp32os_https_public_stream(
+        url: *const c_char,
+        ca: *const c_char,
+        allow_http: c_int,
+        binary: c_int,
+        max: c_int,
+        status: *mut c_int,
+        active: unsafe extern "C" fn(*mut c_void) -> c_int,
+        headers: unsafe extern "C" fn(*mut c_void, c_int, i64) -> c_int,
+        data: unsafe extern "C" fn(*mut c_void, *const c_void, c_int) -> c_int,
+        context: *mut c_void,
+    ) -> c_int;
     fn esp32os_ota_von_url(
         url: *const c_char,
         label: *const c_char,
@@ -187,6 +224,138 @@ fn authenticated_bytes(url: &str, token: &str, max_bytes: usize, allow_http: boo
     }
     puffer.truncate(n as usize);
     Ok((status, puffer))
+}
+
+pub fn native_authenticated_get(
+    url: &str, token: &str, ca: Option<&[u8]>, image: bool, output: &mut [u8],
+) -> Result<(u16, usize), i32> {
+    native_authenticated_get_impl(url, token, ca, image, output, None)
+}
+
+pub fn native_authenticated_get_controlled(
+    url: &str, token: &str, ca: Option<&[u8]>, image: bool, output: &mut [u8], active: &dyn Fn() -> bool,
+) -> Result<(u16, usize), i32> {
+    native_authenticated_get_impl(url, token, ca, image, output, Some(active))
+}
+
+struct StreamContext<'a> {
+    active: &'a dyn Fn() -> bool,
+    event: &'a mut dyn FnMut(kern::native_stream_http::Event<'_>) -> Result<(), i32>,
+}
+
+unsafe extern "C" fn native_stream_active(context: *mut c_void) -> c_int {
+    let context = unsafe { &*context.cast::<StreamContext<'_>>() };
+    c_int::from((context.active)())
+}
+
+unsafe extern "C" fn native_stream_headers(context: *mut c_void, status: c_int, _: i64) -> c_int {
+    let context = unsafe { &mut *context.cast::<StreamContext<'_>>() };
+    let Ok(status) = u16::try_from(status) else { return -33 };
+    (context.event)(kern::native_stream_http::Event::Headers(status)).map_or_else(|error| error, |()| 0)
+}
+
+unsafe extern "C" fn native_stream_data(context: *mut c_void, bytes: *const c_void, len: c_int) -> c_int {
+    if bytes.is_null() || !(1..=2048).contains(&len) { return -33; }
+    let context = unsafe { &mut *context.cast::<StreamContext<'_>>() };
+    let bytes = unsafe { core::slice::from_raw_parts(bytes.cast::<u8>(), len as usize) };
+    (context.event)(kern::native_stream_http::Event::Data(bytes)).map_or_else(|error| error, |()| 0)
+}
+
+pub fn native_authenticated_get_streamed(
+    url: &str, token: &str, ca: &[u8], image: bool, limit: usize, active: &dyn Fn() -> bool,
+    event: &mut dyn FnMut(kern::native_stream_http::Event<'_>) -> Result<(), i32>,
+) -> Result<(), i32> {
+    if !kern::wlan::zustand().verbunden { return Err(-9); }
+    let url = CString::new(url).map_err(|_| -33)?;
+    let authorization = CString::new(format!("Bearer {token}")).map_err(|_| -33)?;
+    let ca = (!ca.is_empty()).then(|| CString::new(ca)).transpose().map_err(|_| -33)?;
+    let limit = c_int::try_from(limit).map_err(|_| -33)?;
+    let mut status = 0;
+    let mut context = StreamContext { active, event };
+    // The C adapter calls these callbacks synchronously and retains no references.
+    let result = unsafe {
+        esp32os_https_bearer_stream(
+            url.as_ptr(), authorization.as_ptr(), ca.as_ref().map_or(core::ptr::null(), |ca| ca.as_ptr()),
+            1, c_int::from(image), limit, &mut status, native_stream_active, native_stream_headers,
+            native_stream_data, (&mut context as *mut StreamContext<'_>).cast(),
+        )
+    };
+    native_stream_result(result)
+}
+
+fn native_stream_result(result: c_int) -> Result<(), i32> {
+    match result {
+        0 => Ok(()),
+        -3 => Err(-37),
+        -30 | -33 | -34 | -35 | -36 | -38 | -43 => Err(result),
+        _ => Err(-9),
+    }
+}
+
+fn fallible_cstring(bytes: &[u8]) -> Result<CString, i32> {
+    if bytes.contains(&0) { return Err(-33); }
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(bytes.len().checked_add(1).ok_or(-30)?).map_err(|_| -30)?;
+    buffer.extend_from_slice(bytes);
+    buffer.push(0);
+    CString::from_vec_with_nul(buffer).map_err(|_| -33)
+}
+
+pub fn native_public_get_streamed(
+    url: &str, ca: &[u8], image: bool, limit: usize, active: &dyn Fn() -> bool,
+    event: &mut dyn FnMut(kern::native_stream_http::Event<'_>) -> Result<(), i32>,
+) -> Result<(), i32> {
+    if !kern::wlan::zustand().verbunden { return Err(-9); }
+    let url = fallible_cstring(url.as_bytes())?;
+    let ca = if ca.is_empty() { None } else { Some(fallible_cstring(ca)?) };
+    let limit = c_int::try_from(limit).map_err(|_| -33)?;
+    let mut status = 0;
+    let mut context = StreamContext { active, event };
+    // The C adapter calls these callbacks synchronously and retains no references.
+    let result = unsafe {
+        esp32os_https_public_stream(
+            url.as_ptr(), ca.as_ref().map_or(core::ptr::null(), |ca| ca.as_ptr()),
+            1, c_int::from(image), limit, &mut status, native_stream_active, native_stream_headers,
+            native_stream_data, (&mut context as *mut StreamContext<'_>).cast(),
+        )
+    };
+    native_stream_result(result)
+}
+
+unsafe extern "C" fn native_get_active(context: *mut c_void) -> c_int {
+    // The C adapter calls this synchronously and never retains the reference.
+    let active = unsafe { &*(context.cast::<&dyn Fn() -> bool>()) };
+    c_int::from(active())
+}
+
+fn native_authenticated_get_impl(
+    url: &str, token: &str, ca: Option<&[u8]>, image: bool, output: &mut [u8],
+    mut active: Option<&dyn Fn() -> bool>,
+) -> Result<(u16, usize), i32> {
+    if !kern::wlan::zustand().verbunden { return Err(-9); }
+    let url = CString::new(url).map_err(|_| -33)?;
+    let authorization = CString::new(format!("Bearer {token}")).map_err(|_| -33)?;
+    let ca = ca.map(CString::new).transpose().map_err(|_| -33)?;
+    let mut status = 0;
+    let length = unsafe {
+        let ca_ptr = ca.as_ref().map_or(core::ptr::null(), |ca| ca.as_ptr());
+        match active.as_mut() {
+            Some(active) => esp32os_https_bearer_controlled(
+                url.as_ptr(), authorization.as_ptr(), ca_ptr, 1, c_int::from(image),
+                output.as_mut_ptr().cast(), output.len() as c_int, &mut status, native_get_active,
+                (active as *mut &dyn Fn() -> bool).cast(),
+            ),
+            None => esp32os_https_bearer_text(
+                url.as_ptr(), authorization.as_ptr(), ca_ptr, 1, c_int::from(image),
+                output.as_mut_ptr().cast(), output.len() as c_int, &mut status,
+            ),
+        }
+    };
+    if length == -3 { return Err(-37); }
+    if matches!(length, -33 | -34 | -35) || length == kern::native_https::CANCELLED { return Err(length); }
+    if length < 0 { return Err(-9); }
+    let status = u16::try_from(status).map_err(|_| -9)?;
+    Ok((status, length as usize))
 }
 
 unsafe extern "C" fn fortschritt_c(p: c_int, kontext: *mut c_void) {

@@ -19,6 +19,7 @@ const TICK: Duration = Duration::from_millis(250);
 
 /// Start once from the firmware after mounting storage.
 pub fn start(root: &'static str, sd_root: &'static str, card_available: fn() -> bool) {
+    lade_einstellung();
     if let Err(e) = std::thread::Builder::new().name("ftp".into()).stack_size(8192).spawn(move || {
         loop {
             if !ENABLED.load(Ordering::Acquire) {
@@ -49,6 +50,10 @@ pub fn start(root: &'static str, sd_root: &'static str, card_available: fn() -> 
         log_error(&format!("FTP: thread: {e}"));
         STATUS.store(ERROR, Ordering::Release);
     }
+}
+
+fn lade_einstellung() {
+    ENABLED.store(crate::konfig::ftp_aktiv(), Ordering::Release);
 }
 
 fn log_error(message: &str) {
@@ -351,6 +356,21 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::sync::Arc;
+
+    #[test]
+    fn enabled_state_is_restored_from_settings() {
+        let root = std::env::temp_dir().join(format!("esp32os-ftp-settings-{}", std::process::id()));
+        fs::create_dir_all(root.join("settings")).unwrap();
+        kern::init(&kern::PC, crate::PROGRAMME);
+        kern::datei::einhaengen("/sys", &root);
+        assert!(crate::konfig::ftp_aktiv_setzen(true));
+        ENABLED.store(false, Ordering::Release);
+
+        lade_einstellung();
+
+        assert!(ENABLED.load(Ordering::Acquire));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn response(reader: &mut BufReader<TcpStream>, code: &str) -> String {
         let mut line = String::new();

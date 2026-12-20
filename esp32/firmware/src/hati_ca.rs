@@ -5,7 +5,7 @@ use std::io::{self, Read};
 use std::path::Path;
 
 const PATH: &str = "/daten/hati/ha-ca.pem";
-const MAX_BYTES: u64 = 8192;
+const MAX_BYTES: u64 = desktop::hati_ha::MAX_CA_CERTIFICATE_BYTES as u64;
 
 pub fn load() -> Result<Option<CString>, String> {
     load_path(Path::new(PATH))
@@ -19,10 +19,7 @@ fn load_path(path: &Path) -> Result<Option<CString>, String> {
     };
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|_| "Cannot read Home Assistant CA certificate")?;
-    if bytes.len() as u64 > MAX_BYTES
-        || !bytes.starts_with(b"-----BEGIN CERTIFICATE-----")
-        || !bytes.windows(b"-----END CERTIFICATE-----".len()).any(|part| part == b"-----END CERTIFICATE-----")
-    {
+    if !desktop::hati_ha::valid_ca_certificate(&bytes) {
         return Err("Invalid Home Assistant CA certificate".into());
     }
     CString::new(bytes).map(Some).map_err(|_| "Invalid Home Assistant CA certificate".into())

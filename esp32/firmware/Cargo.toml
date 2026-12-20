@@ -39,6 +39,7 @@ konsole = { path = "../konsole" }
 doom = { path = "../doom", optional = true }
 wuerfelwelt = { path = "../wuerfelwelt" }
 kern = { path = "../kern" }
+esp32os-http-wire = { path = "../http-wire" }
 desktop = { path = "../desktop" }
 kolibri = { path = "../kolibri" }
 quake = { path = "../quake", optional = true }
@@ -59,6 +60,14 @@ guition = ["desktop/guition"]
 waveshare-lcd-x = ["desktop/waveshare-lcd-x"]
 # Experimental HATi preview and configuration, not a functional panel.
 hati = ["desktop/hati"]
+# Opt in to HATi eapp storage instead of the built-in panel and admin server.
+experimental-hati-eapps = ["hati", "desktop/experimental-hati-eapps"]
+# Explicit opt-in to the unverified streaming HTTPS transport for HATi Admin.
+experimental-hati-eapp-https = ["experimental-hati-eapps"]
+# Explicit opt-in to the unverified asynchronous WebSocket transport.
+experimental-hati-eapp-websocket = ["experimental-hati-eapps"]
+# Explicit opt-in to the unverified native-app streaming HTTP client.
+experimental-hati-eapp-stream-http = ["experimental-hati-eapps"]
 # Build-only LCD-X layout: never autoformat a missing or invalid data volume.
 experimental-hati-layout-12m = ["desktop/esphome-ota", "kern/esphome-ota"]
 

@@ -5,8 +5,8 @@
 
 use core::fmt;
 
-pub const MAX_FILE_SIZE: usize = 256 * 1024;
-pub const MAX_IMAGE_SIZE: usize = 128 * 1024;
+pub const MAX_FILE_SIZE: usize = 512 * 1024;
+pub const MAX_IMAGE_SIZE: usize = 256 * 1024;
 
 const MAX_SEGMENTS: usize = 16;
 const PT_LOAD: u32 = 1;
@@ -544,6 +544,23 @@ mod tests {
     }
 
     #[test]
+    fn accepts_256_kib_loaded_image_and_rejects_larger_images_and_files() {
+        let mut b = fixture();
+        put32(&mut b, 52 + 32 + 20, 256 * 1024 - 0x140);
+        b.resize(512 * 1024, 0);
+        let image = Image::parse(&b).unwrap();
+        assert_eq!(image.memory_size(), 256 * 1024);
+        let mut memory = vec![0; image.memory_size()];
+        image.load(&mut memory, 0x1000).unwrap();
+
+        put32(&mut b, 52 + 32 + 20, 256 * 1024 - 0x140 + 1);
+        assert!(Image::parse(&b).is_err());
+        put32(&mut b, 52 + 32 + 20, 256 * 1024 - 0x140);
+        b.push(0);
+        assert_eq!(Image::parse(&b).err(), Some(Error("ELF file too large")));
+    }
+
+    #[test]
     fn rejects_bad_headers_arch_flags_and_bounds() {
         let original = fixture();
         assert!(Image::parse(&original[..51]).is_err());
@@ -553,7 +570,7 @@ mod tests {
         let mut b = original.clone();
         put16(&mut b, 18, 40);
         assert!(Image::parse(&b).is_err());
-        for (offset, value) in [(36, 4), (28, u32::MAX), (52 + 16, u32::MAX), (52 + 20, 0x20001)] {
+        for (offset, value) in [(36, 4), (28, u32::MAX), (52 + 16, u32::MAX), (52 + 20, 0x40001)] {
             let mut b = original.clone();
             put32(&mut b, offset, value);
             assert!(Image::parse(&b).is_err());

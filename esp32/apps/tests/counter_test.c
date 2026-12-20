@@ -72,11 +72,13 @@ int main(void)
         .event = event, .file_read = read_file, .file_write = write_file
     };
     assert(sizeof(esp32os_event) == 20);
+    api.struct_size = ESP32OS_APP_BASE_API_SIZE;
     for (int run = 1; run <= 2; ++run) {
         step = 0;
         assert(esp32os_app_main(&api, "", 0) == 0);
         assert(saved_count == (uint32_t)run && number_seen == run);
     }
+    api.struct_size = sizeof(api);
     assert(frames == 6);
     save_error = 1;
     step = 0;

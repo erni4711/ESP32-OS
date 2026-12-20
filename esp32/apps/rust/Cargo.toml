@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["esp32os-app", "counter", "hatidart"]
+members = ["esp32os-app", "counter", "hatidart", "hati-services", "hati-ipc", "hati-admin", "hati-desktop", "hati-gallery", "hati-jpeg"]
 
 [workspace.package]
 version = "0.1.0"
@@ -8,7 +8,7 @@ edition = "2024"
 rust-version = "1.85"
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = true
 codegen-units = 1
 panic = "abort"

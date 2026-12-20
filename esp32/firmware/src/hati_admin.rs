@@ -4,11 +4,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use desktop::hati::{MAX_ADMIN_SETTINGS_BYTES, MAX_FOLDER_BYTES, MAX_STORED_GRID_BYTES, Store, admin_api_request};
-use desktop::hati_admin_auth::{Access, Auth, valid_request};
+use desktop::hati_admin_auth::{Auth, RequestAccess};
 use esp_idf_svc::http::Method;
 use esp_idf_svc::http::server::{Configuration, EspHttpConnection, EspHttpServer, Request};
 use esp_idf_svc::sys::EspError;
 use esp_idf_svc::tls::X509;
+
+mod eapp;
+pub use eapp::register_transport as register_eapp_transport;
 
 const CERTIFICATE_KEY: &str = "hati_cert";
 const PRIVATE_KEY_KEY: &str = "hati_key";
@@ -72,7 +75,7 @@ fn serve(ip: [u8; 4]) -> Result<(), String> {
         https_port: 443,
         max_sessions: 1,
         max_open_sockets: 2,
-        max_uri_handlers: 8,
+        max_uri_handlers: 10,
         session_timeout: Duration::from_secs(120),
         server_certificate: Some(server_pem(&identity.certificate)),
         private_key: Some(server_pem(&identity.private_key)),
@@ -178,6 +181,9 @@ fn register_handlers(
     server.fn_handler("/admin", Method::Get, |request| {
         respond(request, 200, "text/html; charset=utf-8", include_bytes!("hati_admin.html"))
     })?;
+    server.fn_handler("/hati_admin.js", Method::Get, |request| {
+        respond(request, 200, "text/javascript; charset=utf-8", include_bytes!("hati_admin.js"))
+    })?;
     server.fn_handler("/admin/status", Method::Get, move |request| {
         let pin_required = match desktop::konfig::hati_admin_pin() {
             Ok(pin) => pin.is_some(),
@@ -226,6 +232,11 @@ fn register_handlers(
     server.fn_handler("/admin/folders", Method::Put, move |request| {
         handle_api(request, "PUT", &api_store, &api_auth, MAX_FOLDER_BYTES)
     })?;
+    let api_auth = Arc::clone(&auth);
+    let api_store = Arc::clone(&store);
+    server.fn_handler("/admin/gallery/browse", Method::Put, move |request| {
+        handle_api(request, "PUT", &api_store, &api_auth, 4096)
+    })?;
     Ok(())
 }
 
@@ -243,15 +254,18 @@ fn handle_api(
             return respond(request, 503, "application/json; charset=utf-8", br#"{"error":"Admin PIN settings unavailable"}"#);
         }
     };
-    let access = auth.lock().unwrap_or_else(|error| error.into_inner())
-        .check(pin, request.header("Authorization"), Instant::now());
+    let access = auth.lock().unwrap_or_else(|error| error.into_inner()).authorize(
+        pin, request.header("Authorization"), method, request.header("X-HATi-Admin"), Instant::now(),
+    );
     match access {
-        Access::Unauthorized => return respond(request, 401, "application/json; charset=utf-8", br#"{"error":"Incorrect admin PIN"}"#),
-        Access::Locked => return respond(request, 429, "application/json; charset=utf-8", br#"{"error":"Too many attempts; try again in one minute"}"#),
-        Access::Allowed => {}
+        RequestAccess::Unauthorized => return respond(request, 401, "application/json; charset=utf-8", br#"{"error":"Incorrect admin PIN"}"#),
+        RequestAccess::Locked => return respond(request, 429, "application/json; charset=utf-8", br#"{"error":"Too many attempts; try again in one minute"}"#),
+        RequestAccess::MissingAdminHeader => return respond(request, 403, "application/json; charset=utf-8", br#"{"error":"Missing admin request header"}"#),
+        RequestAccess::Allowed => {}
     }
-    if !valid_request(method, request.header("X-HATi-Admin")) {
-        return respond(request, 403, "application/json; charset=utf-8", br#"{"error":"Missing admin request header"}"#);
+    if request.uri().split('?').next() == Some("/admin/gallery/browse") {
+        return respond(request, 503, "application/json; charset=utf-8",
+            br#"{"error":"Gallery folder browsing requires the HATi Admin EApp"}"#);
     }
 
     let uri = request.uri().to_owned();
@@ -310,7 +324,7 @@ fn respond(
         ("X-Frame-Options", "DENY"),
         (
             "Content-Security-Policy",
-            "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+            "default-src 'self'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
         ),
     ];
     let mut response =
@@ -339,6 +353,7 @@ fn status_text(status: u16) -> &'static str {
         429 => "Too Many Requests",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Error",
     }
 }

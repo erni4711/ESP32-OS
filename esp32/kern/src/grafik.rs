@@ -115,12 +115,39 @@ impl Clip {
 /// Zeichnet in einen Puffer: Koordinaten relativ zum Ursprung (`ox`, `oy`),
 /// beschnitten auf `clip`.
 pub struct Zeichner<'a> {
-    pub p: &'a mut Puffer,
+    pub p: Zeichenflaeche<'a>,
+    /// Fensterecke auf der Zeichenfläche, unabhängig vom Client-Ursprung.
+    pub bx: i32,
+    pub by: i32,
     pub ox: i32,
     pub oy: i32,
     pub clip: Clip,
     /// Umrandung aller geschriebenen Pixel (Pufferkoordinaten, Dirty-Rect).
     pub beruehrt: Clip,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ausrichtung {
+    Zeilen,
+    Gedreht { flip: bool },
+}
+
+/// Eine ausgeliehene RGB565-Zeichenfläche; die Pixeldaten bleiben beim Besitzer.
+pub struct Zeichenflaeche<'a> {
+    pub w: usize,
+    pub h: usize,
+    pub px: &'a mut [u16],
+    ausrichtung: Ausrichtung,
+}
+
+impl Zeichenflaeche<'_> {
+    fn index(&self, x: usize, y: usize) -> usize {
+        match self.ausrichtung {
+            Ausrichtung::Zeilen => y * self.w + x,
+            Ausrichtung::Gedreht { flip: false } => (self.w - 1 - x) * self.h + y,
+            Ausrichtung::Gedreht { flip: true } => x * self.h + self.h - 1 - y,
+        }
+    }
 }
 
 /// Leere Umrandung (für `beruehrt`).
@@ -146,6 +173,42 @@ impl Clip {
         }
         Clip { x0: self.x0 + dx, y0: self.y0 + dy, x1: self.x1 + dx, y1: self.y1 + dy }
     }
+
+    /// Nicht von undurchsichtigen Rechtecken verdeckte Teile ohne Pixelpuffer ausgeben.
+    pub fn sichtbare_teile<I: Iterator<Item = Clip> + Clone>(self, verdeckt: I, mut ausgabe: impl FnMut(Clip)) {
+        if self.leer() {
+            return;
+        }
+        let mut y = self.y0;
+        while y < self.y1 {
+            let mut naechstes_y = self.y1;
+            for r in verdeckt.clone().map(|r| r.schnitt(self)).filter(|r| !r.leer()) {
+                if r.y0 > y {
+                    naechstes_y = naechstes_y.min(r.y0);
+                } else if r.y1 > y {
+                    naechstes_y = naechstes_y.min(r.y1);
+                }
+            }
+            let mut x = self.x0;
+            while x < self.x1 {
+                let mut naechstes_x = self.x1;
+                let mut bedeckt = false;
+                for r in verdeckt.clone().map(|r| r.schnitt(self)).filter(|r| !r.leer() && r.y0 <= y && y < r.y1) {
+                    if r.x0 > x {
+                        naechstes_x = naechstes_x.min(r.x0);
+                    } else if r.x1 > x {
+                        naechstes_x = naechstes_x.min(r.x1);
+                        bedeckt = true;
+                    }
+                }
+                if !bedeckt {
+                    ausgabe(Clip { x0: x, y0: y, x1: naechstes_x, y1: naechstes_y });
+                }
+                x = naechstes_x;
+            }
+            y = naechstes_y;
+        }
+    }
 }
 
 /// Invertier-Bit für Pixel/Linien (0x01xxxxxx).
@@ -156,20 +219,36 @@ pub const VERLAUF: u32 = 0x8000_0000;
 impl Zeichner<'_> {
     pub fn neu(p: &mut Puffer) -> Zeichner<'_> {
         let clip = Clip { x0: 0, y0: 0, x1: p.w as i32, y1: p.h as i32 };
-        Zeichner { p, ox: 0, oy: 0, clip, beruehrt: LEER }
+        let p = Zeichenflaeche { w: p.w, h: p.h, px: &mut p.px, ausrichtung: Ausrichtung::Zeilen };
+        Zeichner { p, bx: 0, by: 0, ox: 0, oy: 0, clip, beruehrt: LEER }
+    }
+
+    /// Querformat-Koordinaten auf eine ausgeliehene, hochkant liegende Fläche abbilden.
+    pub fn neu_gedreht(px: &mut [u16], w: usize, h: usize, flip: bool) -> Result<Zeichner<'_>, &'static str> {
+        if w == 0 || h == 0 || w > i32::MAX as usize || h > i32::MAX as usize || w.checked_mul(h) != Some(px.len()) {
+            return Err("invalid rotated surface dimensions");
+        }
+        let clip = Clip { x0: 0, y0: 0, x1: w as i32, y1: h as i32 };
+        let p = Zeichenflaeche { w, h, px, ausrichtung: Ausrichtung::Gedreht { flip } };
+        Ok(Zeichner { p, bx: 0, by: 0, ox: 0, oy: 0, clip, beruehrt: LEER })
+    }
+
+    fn begrenzter_clip(&self) -> Clip {
+        self.clip.schnitt(Clip { x0: 0, y0: 0, x1: self.p.w as i32, y1: self.p.h as i32 })
     }
 
     /// Rechteck (Koordinaten wie Zeichenaufrufe) als berührt merken.
     fn merke(&mut self, x: i32, y: i32, w: i32, h: i32) {
-        let r = Clip { x0: x + self.ox, y0: y + self.oy, x1: x + self.ox + w, y1: y + self.oy + h }.schnitt(self.clip);
+        let r = Clip { x0: x + self.ox, y0: y + self.oy, x1: x + self.ox + w, y1: y + self.oy + h }.schnitt(self.begrenzter_clip());
         self.beruehrt = self.beruehrt.vereinigung(r);
     }
 
     #[inline]
     fn index(&self, x: i32, y: i32) -> Option<usize> {
         let (x, y) = (x + self.ox, y + self.oy);
-        (x >= self.clip.x0 && x < self.clip.x1 && y >= self.clip.y0 && y < self.clip.y1)
-            .then(|| y as usize * self.p.w + x as usize)
+        let clip = self.begrenzter_clip();
+        (x >= clip.x0 && x < clip.x1 && y >= clip.y0 && y < clip.y1)
+            .then(|| self.p.index(x as usize, y as usize))
     }
 
     /// Funktion 1: Pixel setzen (oder invertieren).
@@ -214,14 +293,21 @@ impl Zeichner<'_> {
 
     /// Gefülltes Rechteck, Farbe direkt in RGB565.
     pub fn fuellen565(&mut self, x: i32, y: i32, w: i32, h: i32, c: u16) {
-        let r = Clip { x0: x + self.ox, y0: y + self.oy, x1: x + self.ox + w, y1: y + self.oy + h }.schnitt(self.clip);
+        let r = Clip { x0: x + self.ox, y0: y + self.oy, x1: x + self.ox + w, y1: y + self.oy + h }.schnitt(self.begrenzter_clip());
         if r.leer() {
             return;
         }
         self.beruehrt = self.beruehrt.vereinigung(r);
         for yy in r.y0..r.y1 {
-            let a = yy as usize * self.p.w;
-            self.p.px[a + r.x0 as usize..a + r.x1 as usize].fill(c);
+            if self.p.ausrichtung == Ausrichtung::Zeilen {
+                let a = yy as usize * self.p.w;
+                self.p.px[a + r.x0 as usize..a + r.x1 as usize].fill(c);
+            } else {
+                for xx in r.x0..r.x1 {
+                    let i = self.p.index(xx as usize, yy as usize);
+                    self.p.px[i] = c;
+                }
+            }
         }
     }
 
@@ -322,7 +408,7 @@ impl Zeichner<'_> {
     /// Puffer, `abstand` Bytes von Zeile zu Zeile. Wie der allgemeine Weg:
     /// fehlt einer Zeile ein Teil der Daten, endet das Bild dort.
     fn bild565(&mut self, data: &[u8], w: i32, h: i32, x: i32, y: i32, abstand: usize) {
-        let r = Clip { x0: x + self.ox, y0: y + self.oy, x1: x + self.ox + w, y1: y + self.oy + h }.schnitt(self.clip);
+        let r = Clip { x0: x + self.ox, y0: y + self.oy, x1: x + self.ox + w, y1: y + self.oy + h }.schnitt(self.begrenzter_clip());
         if r.leer() {
             return;
         }
@@ -332,9 +418,16 @@ impl Zeichner<'_> {
         for zy in r.y0..r.y1 {
             let off = (zy - y - self.oy) as usize * abstand;
             let Some(z) = data.get(off..off + zeile) else { return };
-            let a = zy as usize * self.p.w + r.x0 as usize;
-            for (d, s) in self.p.px[a..a + n].iter_mut().zip(z[links..links + 2 * n].chunks_exact(2)) {
-                *d = u16::from_le_bytes([s[0], s[1]]);
+            if self.p.ausrichtung == Ausrichtung::Zeilen {
+                let a = zy as usize * self.p.w + r.x0 as usize;
+                for (d, s) in self.p.px[a..a + n].iter_mut().zip(z[links..links + 2 * n].chunks_exact(2)) {
+                    *d = u16::from_le_bytes([s[0], s[1]]);
+                }
+            } else {
+                for (x, s) in (r.x0..r.x1).zip(z[links..links + 2 * n].chunks_exact(2)) {
+                    let i = self.p.index(x as usize, zy as usize);
+                    self.p.px[i] = u16::from_le_bytes([s[0], s[1]]);
+                }
             }
         }
     }
@@ -381,7 +474,7 @@ impl Zeichner<'_> {
     /// Puffer `q` an (x, y) kopieren (Compositor).
     pub fn puffer(&mut self, q: &Puffer, x: i32, y: i32) {
         let r = Clip { x0: x + self.ox, y0: y + self.oy, x1: x + self.ox + q.w as i32, y1: y + self.oy + q.h as i32 }
-            .schnitt(self.clip);
+            .schnitt(self.begrenzter_clip());
         if r.leer() {
             return;
         }
@@ -390,9 +483,16 @@ impl Zeichner<'_> {
         let n = (r.x1 - r.x0) as usize;
         for yy in r.y0..r.y1 {
             let qy = (yy - y - self.oy) as usize;
-            let a = yy as usize * self.p.w + r.x0 as usize;
             let b = qy * q.w + qx0;
-            self.p.px[a..a + n].copy_from_slice(&q.px[b..b + n]);
+            if self.p.ausrichtung == Ausrichtung::Zeilen {
+                let a = yy as usize * self.p.w + r.x0 as usize;
+                self.p.px[a..a + n].copy_from_slice(&q.px[b..b + n]);
+            } else {
+                for (x, &pixel) in (r.x0..r.x1).zip(&q.px[b..b + n]) {
+                    let i = self.p.index(x as usize, yy as usize);
+                    self.p.px[i] = pixel;
+                }
+            }
         }
     }
 }
@@ -400,6 +500,163 @@ impl Zeichner<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clip_ausserhalb_der_flaeche_bleibt_begrenzt() {
+        let ausgabe = |z: &mut Zeichner<'_>| {
+            z.clip = Clip { x0: -20, y0: -20, x1: 20, y1: 20 };
+            z.pixel(-1, 0, 0xff0000);
+            z.pixel(4, 3, 0x00ff00);
+            z.fuellen565(-2, -2, 4, 4, zu565(0x0000ff));
+            z.bild(&[0x34, 0x12, 0x78, 0x56, 0xbc, 0x9a, 0xf0, 0xde], 2, 2, 3, 2, 16, &[], 0);
+            z.puffer(&Puffer::neu(2, 2, 0xabcdef), -1, 2);
+            assert_eq!(z.beruehrt, Clip { x0: 0, y0: 0, x1: 4, y1: 3 });
+        };
+        let mut referenz = Puffer::neu(4, 3, 0);
+        ausgabe(&mut Zeichner::neu(&mut referenz));
+        for flip in [false, true] {
+            let mut px = vec![0; 12];
+            ausgabe(&mut Zeichner::neu_gedreht(&mut px, 4, 3, flip).unwrap());
+            for y in 0..3 {
+                for x in 0..4 {
+                    let index = if flip { x * 3 + 2 - y } else { (3 - x) * 3 + y };
+                    assert_eq!(px[index], referenz.px[y * 4 + x]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sichtbare_teile_sind_lueckenlos_und_ueberlappen_nicht() {
+        let bereich = Clip { x0: 0, y0: 0, x1: 7, y1: 6 };
+        let verdeckt = [
+            Clip { x0: -2, y0: 1, x1: 3, y1: 4 },
+            Clip { x0: 2, y0: 2, x1: 6, y1: 5 },
+            Clip { x0: 4, y0: -1, x1: 8, y1: 3 },
+            Clip { x0: 4, y0: 4, x1: 4, y1: 6 },
+        ];
+        let mut gezeichnet = [0u8; 42];
+        bereich.sichtbare_teile(verdeckt.iter().copied(), |teil| {
+            for y in teil.y0..teil.y1 {
+                for x in teil.x0..teil.x1 {
+                    gezeichnet[y as usize * 7 + x as usize] += 1;
+                }
+            }
+        });
+        for y in 0..6 {
+            for x in 0..7 {
+                let soll = !verdeckt.iter().any(|r| !r.leer() && x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1);
+                assert_eq!(gezeichnet[y as usize * 7 + x as usize], u8::from(soll), "x={x}, y={y}");
+            }
+        }
+        let mut aufrufe = 0;
+        bereich.sichtbare_teile([bereich].into_iter(), |_| aufrufe += 1);
+        assert_eq!(aufrufe, 0);
+        LEER.sichtbare_teile([bereich].into_iter(), |_| aufrufe += 1);
+        assert_eq!(aufrufe, 0);
+    }
+
+    #[test]
+    fn sichtbare_teile_stimmen_fuer_verschiedene_ueberdeckungen() {
+        let basis = Clip { x0: 0, y0: 0, x1: 4, y1: 3 };
+        let rechtecke: Vec<_> = (-1..=4).flat_map(|x0| {
+            (-1..=3).flat_map(move |y0| {
+                (x0..=4).flat_map(move |x1| (y0..=3).map(move |y1| Clip { x0, y0, x1, y1 }))
+            })
+        }).collect();
+        for &a in &rechtecke {
+            for &b in &rechtecke {
+                let mut pixel = [0u8; 12];
+                basis.sichtbare_teile([a, b].into_iter(), |r| {
+                    for y in r.y0..r.y1 {
+                        for x in r.x0..r.x1 {
+                            pixel[y as usize * 4 + x as usize] += 1;
+                        }
+                    }
+                });
+                for y in 0..3 {
+                    for x in 0..4 {
+                        let verdeckt = [a, b].iter().any(|r| !r.leer() && r.x0 <= x && x < r.x1 && r.y0 <= y && y < r.y1);
+                        assert_eq!(pixel[y as usize * 4 + x as usize], u8::from(!verdeckt), "{a:?} {b:?} at {x},{y}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gedrehte_flaeche_ordnet_panelpixel_und_prueft_groesse() {
+        for (flip, erwartet) in [
+            (false, [2, 5, 1, 4, 0, 3]),
+            (true, [3, 0, 4, 1, 5, 2]),
+        ] {
+            let mut px = [0; 6];
+            let mut z = Zeichner::neu_gedreht(&mut px, 3, 2, flip).unwrap();
+            for y in 0..2 {
+                for x in 0..3 {
+                    z.fuellen565(x, y, 1, 1, (y * 3 + x) as u16);
+                }
+            }
+            assert_eq!(px, erwartet);
+        }
+        assert!(Zeichner::neu_gedreht(&mut [0; 5], 3, 2, false).is_err());
+        assert!(Zeichner::neu_gedreht(&mut [], 0, 0, false).is_err());
+    }
+
+    #[test]
+    fn gedrehte_flaeche_zeichnet_wie_zeilenpuffer() {
+        fn zeichnen(z: &mut Zeichner<'_>) {
+            z.ox = 1;
+            z.oy = 1;
+            z.clip = Clip { x0: 1, y0: 1, x1: 6, y1: 4 };
+            z.rechteck(0, 0, 5, 3, 0x385676);
+            z.linie(-1, 0, 4, 2, 0xFF0000);
+            z.pixel(1, 1, INVERT);
+            z.maske4(&[0xF8, 0x40], 1, 0, 3, 1, 0xFFFFFF, None);
+            z.bild(&[0x00, 0xF8, 0xE0, 0x07, 0x1F, 0x00, 0xFF, 0xFF], 2, 2, 2, 1, 16, &[], 0);
+            z.blit32((0, 2, 2, 1), (0, 0, 2, 1), &[0, 0, 255, 255, 255, 0, 0, 255], 8, false);
+            z.puffer(&Puffer::neu(2, 2, 0x00FFFF), -1, 1);
+        }
+        let (w, h) = (7, 5);
+        let mut reference = Puffer::neu(w, h, 0x102030);
+        zeichnen(&mut Zeichner::neu(&mut reference));
+        for flip in [false, true] {
+            let mut pixels = vec![zu565(0x102030); w * h];
+            let mut z = Zeichner::neu_gedreht(&mut pixels, w, h, flip).unwrap();
+            zeichnen(&mut z);
+            z.ox = 0;
+            z.oy = 0;
+            z.clip = Clip { x0: 0, y0: 0, x1: w as i32, y1: h as i32 };
+            for y in 0..h {
+                for x in 0..w {
+                    assert_eq!(z.lesen(x as i32, y as i32), von565(reference.px[y * w + x]), "flip={flip}, x={x}, y={y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gedrehte_flaeche_schont_ueberlappende_fenster() {
+        let (w, h) = (8usize, 5usize);
+        let ganz = Clip { x0: 0, y0: 0, x1: w as i32, y1: h as i32 };
+        let oben = Clip { x0: 2, y0: 1, x1: 6, y1: 4 };
+        for flip in [false, true] {
+            let mut px = vec![0; w * h];
+            let mut z = Zeichner::neu_gedreht(&mut px, w, h, flip).unwrap();
+            z.fuellen565(oben.x0, oben.y0, oben.x1 - oben.x0, oben.y1 - oben.y0, zu565(0x0000FF));
+            ganz.sichtbare_teile([oben].into_iter(), |clip| {
+                z.clip = clip;
+                z.fuellen565(0, 0, w as i32, h as i32, zu565(0xFF0000));
+            });
+            z.clip = ganz;
+            for y in 0..h as i32 {
+                for x in 0..w as i32 {
+                    let in_oben = x >= oben.x0 && x < oben.x1 && y >= oben.y0 && y < oben.y1;
+                    assert_eq!(z.lesen(x, y), if in_oben { 0x0000FF } else { 0xFF0000 }, "flip={flip}, x={x}, y={y}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn maske4_blends_and_clips() {

@@ -1,0 +1,11 @@
+[package]
+name = "hati-admin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+esp32os-app = { path = "../esp32os-app" }
+hati-core = { path = "../../../hati-core" }
+hati-ipc = { path = "../hati-ipc" }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }

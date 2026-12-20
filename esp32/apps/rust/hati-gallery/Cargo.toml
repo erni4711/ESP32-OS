@@ -1,0 +1,11 @@
+[package]
+name = "hati-gallery"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+esp32os-app = { path = "../esp32os-app" }
+hati-core = { path = "../../../hati-core", features = ["gallery-png"] }
+hati-jpeg = { path = "../hati-jpeg" }
+hati-ipc = { path = "../hati-ipc" }

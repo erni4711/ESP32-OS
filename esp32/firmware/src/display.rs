@@ -15,11 +15,19 @@ use crate::board::*;
 #[cfg(not(feature = "waveshare-lcd-x"))]
 use crate::hw::zeroed;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use esp_idf_svc::sys::{self, EspError, esp};
+use pudding_core::present::{FrameOwnershipError, FramePin, TripleFrames};
+use std::sync::{Arc, Mutex};
 
 pub const FB_COUNT: usize = 3;
 pub const FB_BYTES: usize = LCD_W * LCD_H * 2;
+static PSRAM_FRAMEBUFFER_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Pixel bytes in successfully initialized PSRAM display buffers.
+pub fn psram_framebuffer_bytes() -> usize {
+    PSRAM_FRAMEBUFFER_BYTES.load(Ordering::Acquire)
+}
 
 /// Fertig ausgelesene Bilder seit dem Start (Interrupt „refresh done“).
 static REFRESHES: AtomicU32 = AtomicU32::new(0);
@@ -79,6 +87,205 @@ pub struct Display {
     last_switch: u32,
     prev_switch: u32,
     brightness: u8,
+    legacy_used: bool,
+    direct: Option<Arc<DirectShared>>,
+}
+
+#[derive(Debug)]
+pub enum DirectDisplayError {
+    MixedMode,
+    Poisoned,
+    InvalidFramebuffer,
+    Ownership(FrameOwnershipError),
+    Driver(EspError),
+    Cursor(kern::fenster::DirektZeichenfehler),
+    CursorNotReady,
+}
+
+struct DirectTracking {
+    frames: TripleFrames,
+    flip: [bool; FB_COUNT],
+    zeiger: [Option<Arc<kern::fenster::DirektZeiger>>; FB_COUNT],
+    failed: bool,
+}
+
+struct DirectShared {
+    frames: Mutex<DirectTracking>,
+    fbs: [usize; FB_COUNT],
+}
+
+/// Shared metadata for direct render and snapshot leases; it owns no pixels.
+#[derive(Clone)]
+pub struct DirectDisplay {
+    shared: Arc<DirectShared>,
+}
+
+pub struct DirectFrame {
+    shared: Arc<DirectShared>,
+    index: usize,
+    active: bool,
+    zeiger: Option<Arc<kern::fenster::DirektZeiger>>,
+    zeiger_flip: Option<bool>,
+}
+
+pub struct DirectSnapshot {
+    shared: Arc<DirectShared>,
+    pin: FramePin,
+    flip: bool,
+}
+
+impl DirectDisplay {
+    /// Begin a new frame seeded from the newest coherent submitted frame.
+    pub fn acquire(&self) -> Result<DirectFrame, DirectDisplayError> {
+        let (target, source, zeiger) = {
+            let mut state = self.shared.frames.lock().map_err(|_| DirectDisplayError::Poisoned)?;
+            if state.failed { return Err(DirectDisplayError::Poisoned); }
+            state.frames.frame_complete(refreshes());
+            let (target, source) = state.frames.acquire().map_err(DirectDisplayError::Ownership)?;
+            (target, source, state.zeiger[source].clone())
+        };
+        // SAFETY: the tracker reserves target exclusively and keeps source
+        // read-only until this lease is submitted or dropped. Both are
+        // distinct, full-size framebuffers owned by the live panel driver.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                self.shared.fbs[source] as *const u16,
+                self.shared.fbs[target] as *mut u16,
+                LCD_W * LCD_H,
+            );
+        }
+        let mut frame = DirectFrame {
+            shared: Arc::clone(&self.shared), index: target, active: true, zeiger: None, zeiger_flip: None,
+        };
+        if let Some(zeiger) = zeiger {
+            zeiger.wiederherstellen(frame.pixels()).map_err(DirectDisplayError::Cursor)?;
+        }
+        Ok(frame)
+    }
+
+    /// Pin the most recently confirmed complete frame until the returned lease is dropped.
+    pub fn snapshot(&self) -> Result<DirectSnapshot, DirectDisplayError> {
+        let mut state = self.shared.frames.lock().map_err(|_| DirectDisplayError::Poisoned)?;
+        if state.failed { return Err(DirectDisplayError::Poisoned); }
+        state.frames.frame_complete(refreshes());
+        let pin = state.frames.pin_confirmed().map_err(DirectDisplayError::Ownership)?;
+        let flip = state.flip[pin.index()];
+        Ok(DirectSnapshot { shared: Arc::clone(&self.shared), pin, flip })
+    }
+}
+
+impl DirectFrame {
+    pub fn pixels(&mut self) -> &mut [u16] {
+        assert!(self.active, "direct framebuffer lease already submitted");
+        assert!(self.zeiger_flip.is_none(), "direct framebuffer cursor already drawn");
+        // SAFETY: active leases exclusively own this full framebuffer, and
+        // the mutable borrow cannot outlive this lease.
+        unsafe { core::slice::from_raw_parts_mut(self.shared.fbs[self.index] as *mut u16, LCD_W * LCD_H) }
+    }
+
+    pub fn zeiger_zeichnen(&mut self, flip: bool) -> Result<(), DirectDisplayError> {
+        if !self.active || self.zeiger_flip.is_some() {
+            return Err(DirectDisplayError::CursorNotReady);
+        }
+        let zeiger = kern::kern_abschnitt(|| {
+            kern::fenster::mit_welt(|w| w.direkt_zeiger_zeichnen(self.pixels(), flip))
+        }).map_err(DirectDisplayError::Cursor)?;
+        self.zeiger = zeiger.map(Arc::new);
+        self.zeiger_flip = Some(flip);
+        Ok(())
+    }
+
+    /// Submit only after all users of the mutable pixel slice have finished.
+    pub fn present(&mut self, display: &mut Display, flip: bool) -> Result<(), DirectDisplayError> {
+        if !self.active || !display.direct.as_ref().is_some_and(|s| Arc::ptr_eq(s, &self.shared)) {
+            return Err(DirectDisplayError::MixedMode);
+        }
+        if self.zeiger_flip != Some(flip) {
+            return Err(DirectDisplayError::CursorNotReady);
+        }
+        let mut state = self.shared.frames.lock().map_err(|_| DirectDisplayError::Poisoned)?;
+        if state.failed { return Err(DirectDisplayError::Poisoned); }
+        state.frames.frame_complete(refreshes());
+        state.frames.ready_to_submit(self.index).map_err(DirectDisplayError::Ownership)?;
+        let fb = self.shared.fbs[self.index] as *mut u16;
+        // SAFETY: the render lease owns this driver framebuffer and no mutable
+        // pixel reference survives this call.
+        unsafe {
+            esp!(sys::esp_cache_msync(fb.cast(), FB_BYTES, crate::hw::CACHE_MSYNC_DIR_C2M as _))
+                .map_err(DirectDisplayError::Driver)?;
+            if let Err(e) = esp!(sys::esp_lcd_panel_draw_bitmap(display.panel, 0, 0, LCD_W as i32, LCD_H as i32, fb.cast())) {
+                // The driver may have accepted the switch before failing.
+                state.failed = true;
+                return Err(DirectDisplayError::Driver(e));
+            }
+        }
+        if let Err(e) = state.frames.submitted(self.index, refreshes()) {
+            state.failed = true;
+            return Err(DirectDisplayError::Ownership(e));
+        }
+        state.flip[self.index] = flip;
+        state.zeiger[self.index] = self.zeiger.take();
+        self.active = false;
+        Ok(())
+    }
+}
+
+impl Drop for DirectFrame {
+    fn drop(&mut self) {
+        if !self.active { return; }
+        match self.shared.frames.lock() {
+            Ok(mut state) if !state.failed => {
+                if let Err(e) = state.frames.cancel(self.index) {
+                    state.failed = true;
+                    log::error!("LCD direct framebuffer cancellation failed: {e:?}");
+                }
+            }
+            _ => log::error!("LCD direct framebuffer tracking failed; restart required"),
+        }
+    }
+}
+
+impl DirectSnapshot {
+    pub fn pixels(&self) -> &[u16] {
+        // SAFETY: the snapshot pin prevents this framebuffer being rendered
+        // into until this lease is dropped.
+        unsafe { core::slice::from_raw_parts(self.shared.fbs[self.pin.index()] as *const u16, LCD_W * LCD_H) }
+    }
+
+    pub fn flip(&self) -> bool {
+        self.flip
+    }
+}
+
+impl kern::sys::DirektFoto for DirectSnapshot {
+    fn pixel(&self) -> &[u16] {
+        self.pixels()
+    }
+
+    fn flip(&self) -> bool {
+        self.flip
+    }
+}
+
+impl kern::sys::DirektFotoQuelle for DirectDisplay {
+    fn aufnehmen(&self) -> Result<Box<dyn kern::sys::DirektFoto>, String> {
+        self.snapshot().map(|bild| Box::new(bild) as Box<dyn kern::sys::DirektFoto>)
+            .map_err(|e| format!("{e:?}"))
+    }
+}
+
+impl Drop for DirectSnapshot {
+    fn drop(&mut self) {
+        match self.shared.frames.lock() {
+            Ok(mut state) => {
+                if let Err(e) = state.frames.unpin(self.pin) {
+                    state.failed = true;
+                    log::error!("LCD direct snapshot release failed: {e:?}");
+                }
+            }
+            Err(_) => log::error!("LCD direct snapshot tracking failed; restart required"),
+        }
+    }
 }
 
 impl Display {
@@ -171,13 +378,17 @@ impl Display {
             };
             esp!(sys::esp_lcd_dpi_panel_register_event_callbacks(panel, &cbs, core::ptr::null_mut()))?;
 
-            let d = Self { panel, io, fbs, shown: 0, target: 0, last_switch: 0, prev_switch: 0, brightness: 0 };
+            let d = Self {
+                panel, io, fbs, shown: 0, target: 0, last_switch: 0, prev_switch: 0, brightness: 0,
+                legacy_used: false, direct: None,
+            };
             #[cfg(not(feature = "waveshare-lcd-x"))]
             let d = {
                 let mut d = d;
                 d.backlight_init()?;
                 d
             };
+            PSRAM_FRAMEBUFFER_BYTES.store(FB_COUNT * FB_BYTES, Ordering::Release);
             Ok(d)
         }
     }
@@ -247,6 +458,8 @@ impl Display {
     }
 
     pub fn acquire(&mut self) -> *mut u16 {
+        assert!(self.direct.is_none(), "legacy acquire after direct mode");
+        self.legacy_used = true;
         self.target = (self.shown + 1) % FB_COUNT;
         let prev = self.prev_switch;
         warte_auf_bildwechsel(|| refreshes().wrapping_sub(prev) != 0);
@@ -268,10 +481,13 @@ impl Display {
 
     /// Der gerade angezeigte Bildspeicher (für Bildschirmfotos).
     pub fn gezeigt(&self) -> *const u16 {
+        assert!(self.direct.is_none(), "legacy snapshot after direct mode");
         self.fbs[self.shown]
     }
 
     pub fn present(&mut self) -> u32 {
+        assert!(self.direct.is_none(), "legacy present after direct mode");
+        self.legacy_used = true;
         // SAFETY: Der Zeiger ist ein Bildspeicher des Treibers → er schaltet
         // nur um (kein Kopieren, nur Cache-Abgleich).
         unsafe {
@@ -289,5 +505,31 @@ impl Display {
         self.last_switch = refreshes();
         // Umgeschaltet wird am Ende des laufenden Bildes.
         self.last_switch.wrapping_add(1)
+    }
+
+    /// Direct rendering must be selected before any legacy frame is acquired.
+    pub fn enable_direct(&mut self) -> Result<DirectDisplay, DirectDisplayError> {
+        if self.legacy_used {
+            return Err(DirectDisplayError::MixedMode);
+        }
+        let addresses = self.fbs.map(|p| p as usize);
+        for (i, &start) in addresses.iter().enumerate() {
+            let Some(end) = start.checked_add(FB_BYTES) else { return Err(DirectDisplayError::InvalidFramebuffer) };
+            if start == 0 || !start.is_multiple_of(core::mem::align_of::<u16>()) {
+                return Err(DirectDisplayError::InvalidFramebuffer);
+            }
+            if addresses[..i].iter().any(|&other| {
+                other.checked_add(FB_BYTES).is_none_or(|other_end| start < other_end && other < end)
+            }) {
+                return Err(DirectDisplayError::InvalidFramebuffer);
+            }
+        }
+        let shared = self.direct.get_or_insert_with(|| Arc::new(DirectShared {
+            frames: Mutex::new(DirectTracking {
+                frames: TripleFrames::default(), flip: [false; FB_COUNT], zeiger: std::array::from_fn(|_| None), failed: false,
+            }),
+            fbs: addresses,
+        }));
+        Ok(DirectDisplay { shared: Arc::clone(shared) })
     }
 }

@@ -58,16 +58,6 @@ fn bild565() -> Result<kern::grafik::Puffer, String> {
     Ok(bild)
 }
 
-fn gefilterte_zeile(zeile: &[u16]) -> impl Iterator<Item = u8> + '_ {
-    std::iter::once(1).chain(zeile.iter().scan([0u8; 3], |links, &pixel| {
-        let p = kern::grafik::von565(pixel);
-        let rgb = [(p >> 16) as u8, (p >> 8) as u8, p as u8];
-        let rest = [rgb[0].wrapping_sub(links[0]), rgb[1].wrapping_sub(links[1]), rgb[2].wrapping_sub(links[2])];
-        *links = rgb;
-        Some(rest)
-    }).flatten())
-}
-
 struct PngDatei<'a> {
     pfad: &'a str,
     pos: u64,
@@ -145,40 +135,127 @@ impl PngPruefer<'_> {
     }
 }
 
-/// A consistent snapshot in separately allocated screen-width strips.
+const KOMPAKT_MAX_BYTES: usize = 512 * 1024;
+const KOMPAKT_BLOCK_WORDS: usize = 16 * 1024;
+const KODIER_RESERVE: usize = 512 * 1024;
+
+enum NetzPixel {
+    Streifen(Vec<kern::grafik::Puffer>),
+    Kompakt(Vec<Vec<u16>>),
+}
+
+/// A consistent snapshot stored as screen-width strips or bounded pixel runs.
 pub struct NetzAufnahme {
     breite: usize,
     hoehe: usize,
-    streifen: Vec<kern::grafik::Puffer>,
+    pixel: NetzPixel,
 }
 
 /// Snapshot the current screen without saving it or consuming pending display updates.
 pub fn netz_aufnahme() -> Result<NetzAufnahme, String> {
     let g = sys::bildschirmgroesse();
     let (w, h) = ((g >> 16) as usize + 1, (g & 0xFFFF) as usize + 1);
+    match netz_streifen(w, h) {
+        Ok(Some(aufnahme)) => Ok(aufnahme),
+        Ok(None) => netz_kompakt(w, h),
+        Err(error) => Err(error),
+    }
+}
+
+fn netz_streifen(w: usize, h: usize) -> Result<Option<NetzAufnahme>, String> {
     let bytes = w.checked_mul(h).and_then(|n| n.checked_mul(2))
-        .and_then(|n| n.checked_add(512 * 1024))
+        .and_then(|n| n.checked_add(KODIER_RESERVE))
         .ok_or_else(|| t("Image too large", "Bild zu gross").to_string())?;
     if !sys::system_belegung_gesamt_moeglich(bytes) {
-        return Err(t("Not enough memory", "Zu wenig Speicher").to_string());
+        return Ok(None);
     }
     let mut streifen = Vec::new();
-    streifen.try_reserve_exact(h.div_ceil(64)).map_err(|_| t("Not enough memory", "Zu wenig Speicher").to_string())?;
+    if streifen.try_reserve_exact(h.div_ceil(64)).is_err() { return Ok(None); }
     for y in (0..h).step_by(64) {
         let rows = (h - y).min(64);
         let size = w.checked_mul(rows).and_then(|n| n.checked_mul(2))
             .ok_or_else(|| t("Image too large", "Bild zu gross").to_string())?;
         if !sys::system_belegung_moeglich(size) {
-            return Err(t("Not enough memory", "Zu wenig Speicher").to_string());
+            return Ok(None);
         }
-        let bild = kern::grafik::Puffer::versuche(w, rows, 0, usize::MAX)
-            .ok_or_else(|| t("Not enough memory", "Zu wenig Speicher").to_string())?;
+        let Some(bild) = kern::grafik::Puffer::versuche(w, rows, 0, usize::MAX) else { return Ok(None) };
         streifen.push(bild);
     }
     if !sys::foto_streifen(&mut streifen) {
         return Err(t("Screen size changed", "Bildschirmgrösse geändert").to_string());
     }
-    Ok(NetzAufnahme { breite: w, hoehe: h, streifen })
+    Ok(Some(NetzAufnahme { breite: w, hoehe: h, pixel: NetzPixel::Streifen(streifen) }))
+}
+
+fn netz_kompakt(w: usize, h: usize) -> Result<NetzAufnahme, String> {
+    let rows = h.min(16);
+    let strip_bytes = w.checked_mul(rows).and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| t("Image too large", "Bild zu gross").to_string())?;
+    let total = KOMPAKT_MAX_BYTES.checked_add(strip_bytes).and_then(|n| n.checked_add(KODIER_RESERVE))
+        .ok_or_else(|| t("Image too large", "Bild zu gross").to_string())?;
+    if !sys::system_belegung_gesamt_moeglich(total)
+        || !sys::system_belegung_moeglich((KOMPAKT_BLOCK_WORDS * 2).max(strip_bytes))
+    {
+        return Err(t("Not enough memory", "Zu wenig Speicher").to_string());
+    }
+    let mut runs = Vec::new();
+    let blocks = KOMPAKT_MAX_BYTES / (KOMPAKT_BLOCK_WORDS * 2);
+    runs.try_reserve_exact(blocks).map_err(|_| t("Not enough memory", "Zu wenig Speicher").to_string())?;
+    for _ in 0..blocks {
+        if !sys::system_belegung_moeglich(KOMPAKT_BLOCK_WORDS * 2) {
+            return Err(t("Not enough memory", "Zu wenig Speicher").to_string());
+        }
+        let mut block = Vec::new();
+        block.try_reserve_exact(KOMPAKT_BLOCK_WORDS)
+            .map_err(|_| t("Not enough memory", "Zu wenig Speicher").to_string())?;
+        block.resize(KOMPAKT_BLOCK_WORDS, 0);
+        runs.push(block);
+    }
+    if !sys::system_belegung_moeglich(strip_bytes) {
+        return Err(t("Not enough memory", "Zu wenig Speicher").to_string());
+    }
+    let mut strip = kern::grafik::Puffer::versuche(w, rows, 0, usize::MAX)
+        .ok_or_else(|| t("Not enough memory", "Zu wenig Speicher").to_string())?;
+    if !sys::system_belegung_gesamt_moeglich(KODIER_RESERVE) {
+        return Err(t("Not enough memory", "Zu wenig Speicher").to_string());
+    }
+    let mut last = None;
+    let mut count = 0u16;
+    let mut words = 0usize;
+    let captured = sys::foto_streifen_mit(&mut strip, h, |strip| {
+        for &pixel in &strip.px[..strip.w * strip.h] {
+            if last == Some(pixel) && count < u16::MAX {
+                count += 1;
+            } else {
+                if let Some(value) = last {
+                    if words + 2 > KOMPAKT_MAX_BYTES / 2 { return Err(()); }
+                    let block = &mut runs[words / KOMPAKT_BLOCK_WORDS];
+                    block[words % KOMPAKT_BLOCK_WORDS] = count;
+                    block[words % KOMPAKT_BLOCK_WORDS + 1] = value;
+                    words += 2;
+                }
+                last = Some(pixel);
+                count = 1;
+            }
+        }
+        Ok(())
+    }).map_err(|()| t("Screenshot too complex for available memory", "Bildschirmfoto benötigt zu viel Speicher").to_string())?;
+    if !captured { return Err(t("Screen size changed", "Bildschirmgrösse geändert").to_string()); }
+    if let Some(value) = last {
+        if words + 2 > KOMPAKT_MAX_BYTES / 2 {
+            return Err(t("Screenshot too complex for available memory", "Bildschirmfoto benötigt zu viel Speicher").to_string());
+        }
+        let block = &mut runs[words / KOMPAKT_BLOCK_WORDS];
+        block[words % KOMPAKT_BLOCK_WORDS] = count;
+        block[words % KOMPAKT_BLOCK_WORDS + 1] = value;
+        words += 2;
+    }
+    let used_blocks = words.div_ceil(KOMPAKT_BLOCK_WORDS);
+    runs.truncate(used_blocks);
+    if let Some(last) = runs.last_mut() {
+        last.truncate(words - (used_blocks - 1) * KOMPAKT_BLOCK_WORDS);
+    }
+    Ok(NetzAufnahme { breite: w, hoehe: h, pixel: NetzPixel::Kompakt(runs) })
 }
 
 /// Stream a bounded-memory PNG from an RGB565 snapshot.
@@ -194,15 +271,41 @@ pub fn netz_png_ausgeben(
     bild: &NetzAufnahme,
     ziel: impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
-    png_streifen_ausgeben(bild.breite, bild.hoehe, &bild.streifen, ziel)
+    match &bild.pixel {
+        NetzPixel::Streifen(streifen) => png_streifen_ausgeben(bild.breite, bild.hoehe, streifen, ziel),
+        NetzPixel::Kompakt(runs) => {
+            let pixels = runs.iter().flat_map(|block| block.chunks_exact(2))
+                .flat_map(|run| std::iter::repeat_n(run[1], usize::from(run[0])));
+            png_pixel_ausgeben(bild.breite, bild.hoehe, pixels, ziel)
+        }
+    }
 }
 
 fn png_streifen_ausgeben(
     breite: usize,
     hoehe: usize,
     streifen: &[kern::grafik::Puffer],
+    ziel: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let pixels = streifen.iter().flat_map(|bild| bild.px.iter().copied());
+    png_pixel_ausgeben(breite, hoehe, pixels, ziel)
+}
+
+fn png_pixel_ausgeben<'a>(
+    breite: usize,
+    hoehe: usize,
+    pixels: impl Iterator<Item = u16> + Clone + 'a,
     mut ziel: impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
+    let gefiltert = pixels.enumerate().scan([0u8; 3], move |links, (index, pixel)| {
+        let first = index % breite == 0;
+        if first { *links = [0; 3]; }
+        let p = kern::grafik::von565(pixel);
+        let rgb = [(p >> 16) as u8, (p >> 8) as u8, p as u8];
+        let filtered = [1, rgb[0].wrapping_sub(links[0]), rgb[1].wrapping_sub(links[1]), rgb[2].wrapping_sub(links[2])];
+        *links = rgb;
+        Some((first, filtered))
+    }).flat_map(|(first, bytes)| bytes.into_iter().skip(usize::from(!first)));
     ziel(b"\x89PNG\r\n\x1a\n")?;
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&(breite as u32).to_be_bytes());
@@ -211,16 +314,18 @@ fn png_streifen_ausgeben(
     png_block(&mut ziel, b"IHDR", &ihdr)?;
     let mut pruefer = PngPruefer {
         state: InflateState::new_boxed(DataFormat::Zlib),
-        erwartet: Box::new(streifen.iter().flat_map(|bild| bild.px.chunks_exact(breite)).flat_map(gefilterte_zeile)),
+        erwartet: Box::new(gefiltert.clone()),
         ausgabe: vec![0; 8192],
         fertig: false,
     };
     let mut kompressor = Box::<CompressorOxide>::default();
     let mut ausgabe = vec![0; 8192];
-    let mut roh = Vec::with_capacity(1 + breite * 3);
-    for zeile in streifen.iter().flat_map(|bild| bild.px.chunks_exact(breite)) {
+    let mut roh = Vec::with_capacity(8192);
+    let mut eingabe_pixel = gefiltert;
+    loop {
         roh.clear();
-        roh.extend(gefilterte_zeile(zeile));
+        roh.extend(eingabe_pixel.by_ref().take(8192));
+        if roh.is_empty() { break; }
         let mut eingabe = roh.as_slice();
         while !eingabe.is_empty() {
             let r = deflate(&mut kompressor, eingabe, &mut ausgabe, MZFlush::None);
@@ -309,6 +414,7 @@ pub fn programm() {
                 if !sys::foto_in(&mut bild) {
                     return Err(t("Screen size changed", "Bildschirmgrösse geändert").to_string());
                 }
+
                 let neu = checksum(&bild);
                 if neu == alt {
                     break;
@@ -339,5 +445,42 @@ pub fn programm() {
             sys::debug_text(&format!("Screenshot: Fehler {f}\n"));
             melden(t("Screenshot", "Bildschirmfoto"), &format!("{} {f}", t("Not saved:", "Nicht gespeichert:")));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_png_crosses_block_and_row_boundaries() {
+        let (w, h) = (257, 65);
+        let mut blocks = Vec::new();
+        let mut block = Vec::new();
+        let mut expected = Vec::new();
+        for index in 0..w * h {
+            let pixel = (index as u16).wrapping_mul(997);
+            block.extend_from_slice(&[1, pixel]);
+            expected.push(kern::grafik::von565(pixel));
+            if block.len() == KOMPAKT_BLOCK_WORDS {
+                blocks.push(std::mem::take(&mut block));
+            }
+        }
+        blocks.push(block);
+        assert!(blocks.len() >= 3);
+        let snapshot = NetzAufnahme { breite: w, hoehe: h, pixel: NetzPixel::Kompakt(blocks) };
+        let png = std::thread::scope(|scope| {
+            std::thread::Builder::new().stack_size(256 * 1024).spawn_scoped(scope, || {
+                let mut png = Vec::new();
+                netz_png_ausgeben(&snapshot, |bytes| {
+                    png.extend_from_slice(bytes);
+                    Ok(())
+                }).unwrap();
+                png
+            }).unwrap().join().unwrap()
+        });
+        let (_, images) = kolibri::dekoder::dekodieren(&png).unwrap();
+        assert_eq!((images[0].w as usize, images[0].h as usize), (w, h));
+        assert!(images[0].px.iter().zip(expected).all(|(&actual, expected)| actual & 0xFF_FFFF == expected));
     }
 }

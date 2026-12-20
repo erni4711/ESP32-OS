@@ -96,6 +96,7 @@ fn faeden_flaggen(p: &Prozess) {
 struct Prozess {
     pid: u32,
     name: &'static str,
+    anzeige_name: Option<String>,
     basis: *mut u8,
     laenge: usize,
     heap: *const Heap,
@@ -133,6 +134,7 @@ struct FadenEintrag {
 pub struct ProzessInfo {
     pub pid: u32,
     pub name: &'static str,
+    anzeige_name: Option<String>,
     pub faeden: u32,
     pub heap_belegt: usize,
     pub heap_spitze: usize,
@@ -140,9 +142,16 @@ pub struct ProzessInfo {
     pub endet: bool,
 }
 
+impl ProzessInfo {
+    /// Für die Anzeige: bei nativen Apps der Dateiname, sonst der Programmname.
+    pub fn anzeigename(&self) -> &str {
+        self.anzeige_name.as_deref().unwrap_or(self.name)
+    }
+}
+
 struct Kern {
     pl: &'static Plattform,
-    programme: &'static [ProgrammEintrag],
+    programme: Mutex<&'static [ProgrammEintrag]>,
     prozesse: Mutex<Vec<Prozess>>,
     protokoll: Mutex<Vec<(u32, &'static str, Ende)>>,
     /// Laufende Nummer des letzten Protokolleintrags / des zuletzt gemeldeten Absturzes.
@@ -367,7 +376,7 @@ pub fn init(pl: &'static Plattform, programme: &'static [ProgrammEintrag]) {
         neu = true;
         Kern {
             pl,
-            programme,
+            programme: Mutex::new(programme),
             prozesse: Mutex::new(Vec::new()),
             protokoll: Mutex::new(Vec::new()),
             protokoll_nr: AtomicU32::new(0),
@@ -425,12 +434,17 @@ pub fn init(pl: &'static Plattform, programme: &'static [ProgrammEintrag]) {
 
 /// Programmtabelle.
 pub fn programme() -> &'static [ProgrammEintrag] {
-    kern().programme
+    kern_abschnitt(|| *sperre(&kern().programme))
+}
+
+/// Programmtabelle nach dem Laden der Starteinstellungen auswählen.
+pub fn programme_setzen(programme: &'static [ProgrammEintrag]) {
+    kern_abschnitt(|| *sperre(&kern().programme) = programme);
 }
 
 /// Startet ein Programm aus der Tabelle nach Namen.
 pub fn starte_name(name: &str) -> Result<u32, StartFehler> {
-    let e = kern().programme.iter().find(|e| e.name == name).ok_or(StartFehler::Unbekannt)?;
+    let e = programme().iter().find(|e| e.name == name).ok_or(StartFehler::Unbekannt)?;
     starte(e)
 }
 
@@ -541,6 +555,7 @@ fn starte_mit_einmal(e: &'static ProgrammEintrag, argumente: &str, heap_kb: usiz
         sperre(&k.prozesse).push(Prozess {
             pid,
             name: e.name,
+            anzeige_name: crate::native::anzeigename(e, argumente).map(str::to_owned),
             basis,
             laenge,
             heap,
@@ -1019,6 +1034,7 @@ pub fn liste() -> Vec<ProzessInfo> {
                 ProzessInfo {
                     pid: p.pid,
                     name: p.name,
+                    anzeige_name: p.anzeige_name.clone(),
                     faeden: p.faeden,
                     heap_belegt: h.belegt(),
                     heap_spitze: h.spitze(),
@@ -1038,6 +1054,24 @@ pub fn ende_von(pid: u32) -> Option<Ende> {
             .rev()
             .find(|(p, _, _)| *p == pid)
             .map(|(_, _, e)| e.clone())
+    })
+}
+
+/// Native-app process state: 0 running, 1 normal, 2 terminated, 3 crash,
+/// 4 memory exhaustion, or -36 when unknown or cleanup has not recorded exit.
+pub(crate) fn nativer_status(pid: u32) -> i32 {
+    if pid == 0 { return -33; }
+    let Some(k) = KERN.get() else { return -36 };
+    kern_abschnitt(|| {
+        if let Some((_, _, end)) = sperre(&k.protokoll).iter().rev().find(|(id, _, _)| *id == pid) {
+            return match end {
+                Ende::Normal => 1,
+                Ende::Beendet => 2,
+                Ende::Absturz(_) => 3,
+                Ende::SpeicherVoll => 4,
+            };
+        }
+        if sperre(&k.prozesse).iter().any(|process| process.pid == pid) { 0 } else { -36 }
     })
 }
 
@@ -1066,6 +1100,7 @@ pub fn neue_abstuerze() -> Vec<(&'static str, Ende)> {
 /// Aufräum-Thread.
 pub fn aufraeumen() {
     kern_abschnitt(|| {
+        crate::native_websocket::retry_cleanup();
         let k = kern();
         let alt_frei = core::mem::take(&mut *sperre(&k.frei_spaeter));
         let mut fertig = Vec::new();
@@ -1121,6 +1156,14 @@ pub fn aufraeumen() {
         for mut p in fertig {
             // Offene Sockets des Programms schließen (W9)
             crate::netz::prozess_ende(p.pid);
+            crate::native_ipc::process_end(p.pid);
+            crate::native_storage::process_end(p.pid);
+            crate::native_sd_media::process_end(p.pid);
+            crate::native_https::process_end(p.pid);
+            crate::native_async_http::BROKER.process_end(p.pid);
+            crate::native_stream_http::BROKER.process_end(p.pid);
+            crate::native_async_websocket::BROKER.process_end(p.pid);
+            crate::native_websocket::process_end(p.pid);
             drop(p.natives_abbild.take());
             region_austragen(p.heap);
             // M8 (Lecksuche am Board): wuchs der System-Heap seit dem Start

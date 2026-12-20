@@ -17,8 +17,10 @@
 #[cfg(target_pointer_width = "32")]
 pub mod abi;
 pub mod bereichspool;
+pub mod atomic_file;
 pub mod abruf;
 pub mod aktualisierung;
+pub mod bitmap_font;
 mod alloc;
 pub mod datei;
 #[cfg(feature = "esphome-ota")]
@@ -26,9 +28,26 @@ pub mod esphome_ota;
 pub mod fenster;
 pub mod grafik;
 pub mod heap;
+pub mod memory_stats;
 pub mod netz;
 pub mod native;
+pub mod native_http;
+pub mod native_async_http;
+pub mod native_stream_http;
+pub mod native_async_websocket;
+pub mod native_https;
+pub mod native_device;
+pub mod native_sd_media;
+#[cfg(test)]
+mod native_temp_media;
 pub mod native_image;
+mod native_ipc;
+pub use native_ipc::{
+    discover as native_ipc_discover, BUSY as NATIVE_IPC_BUSY, NO_PEER as NATIVE_IPC_NO_PEER,
+    PEER_GONE as NATIVE_IPC_PEER_GONE, TIMEOUT as NATIVE_IPC_TIMEOUT,
+};
+pub mod native_storage;
+pub mod native_websocket;
 mod plattform;
 pub mod prozess;
 pub mod schrift;

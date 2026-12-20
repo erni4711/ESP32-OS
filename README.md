@@ -80,6 +80,12 @@ In Settings → Display, enable **Taskbar memory** to show free system PSRAM
 value is unavailable. The pool figure excludes free space inside running
 programs; fragmentation can prevent an allocation even when the total fits.
 
+In Settings → System, switch **Browser** off and restart to disable the
+built-in browser and cap the shared program pool at 12 MiB. This leaves more
+PSRAM available to the system, but less reserved space for other programs;
+the actual saving depends on the board and available memory. Turn it back on
+and restart to restore the normal pool. The browser remains in the firmware.
+
 ## Limitations
 
 - Wi-Fi passwords are stored unencrypted in flash (no flash encryption, no eFuses).

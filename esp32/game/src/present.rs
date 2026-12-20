@@ -409,6 +409,124 @@ impl Bildbilanz {
     }
 }
 
+/// Ownership model for three scanout buffers. The caller serializes access and
+/// advances it after observing the driver's frame-complete counter.
+pub struct TripleFrames {
+    owner: u32,
+    scanning: usize,
+    rendering: Option<usize>,
+    queued: Option<(usize, u32)>,
+    pins: [Option<u64>; 3],
+    next_pin: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FramePin {
+    owner: u32,
+    index: usize,
+    generation: u64,
+}
+
+impl FramePin {
+    pub fn index(self) -> usize {
+        self.index
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameOwnershipError {
+    Busy,
+    InvalidBuffer,
+    InvalidPin,
+    PinGenerationExhausted,
+}
+
+impl Default for TripleFrames {
+    fn default() -> Self {
+        static NEXT_OWNER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+        let owner = loop {
+            let current = NEXT_OWNER.load(core::sync::atomic::Ordering::Relaxed);
+            let next = current.checked_add(1).expect("frame ownership identifiers exhausted");
+            if NEXT_OWNER.compare_exchange_weak(current, next, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed).is_ok() {
+                break current;
+            }
+        };
+        Self { owner, scanning: 0, rendering: None, queued: None, pins: [None; 3], next_pin: 1 }
+    }
+}
+
+impl TripleFrames {
+    /// Begin rendering into a free buffer; returns (target, stable source).
+    pub fn acquire(&mut self) -> Result<(usize, usize), FrameOwnershipError> {
+        if self.rendering.is_some() {
+            return Err(FrameOwnershipError::Busy);
+        }
+        let queued = self.queued.map(|(index, _)| index);
+        let target = (0..3).find(|&i| i != self.scanning && Some(i) != queued && self.pins[i].is_none()).ok_or(FrameOwnershipError::Busy)?;
+        self.rendering = Some(target);
+        Ok((target, queued.unwrap_or(self.scanning)))
+    }
+
+    /// Check before touching the driver, without changing buffer ownership.
+    pub fn ready_to_submit(&self, index: usize) -> Result<(), FrameOwnershipError> {
+        if self.rendering != Some(index) {
+            return Err(FrameOwnershipError::InvalidBuffer);
+        }
+        if self.queued.is_some() {
+            return Err(FrameOwnershipError::Busy);
+        }
+        Ok(())
+    }
+
+    /// Record a successful driver submission with a counter sampled after it.
+    pub fn submitted(&mut self, index: usize, counter: u32) -> Result<(), FrameOwnershipError> {
+        self.ready_to_submit(index)?;
+        self.rendering = None;
+        self.queued = Some((index, counter));
+        Ok(())
+    }
+
+    pub fn cancel(&mut self, index: usize) -> Result<(), FrameOwnershipError> {
+        if self.rendering != Some(index) {
+            return Err(FrameOwnershipError::InvalidBuffer);
+        }
+        self.rendering = None;
+        Ok(())
+    }
+
+    /// Two callbacks after submission are required: the first may already
+    /// have selected the old buffer before its counter was incremented.
+    pub fn frame_complete(&mut self, counter: u32) -> bool {
+        if let Some((index, submitted)) = self.queued
+            && (counter.wrapping_sub(submitted) as i32) >= 2
+        {
+            self.scanning = index;
+            self.queued = None;
+            return true;
+        }
+        false
+    }
+
+    /// Pin the last frame whose scanout was confirmed by the caller.
+    pub fn pin_confirmed(&mut self) -> Result<FramePin, FrameOwnershipError> {
+        if self.pins[self.scanning].is_some() {
+            return Err(FrameOwnershipError::Busy);
+        }
+        let generation = self.next_pin;
+        self.next_pin = generation.checked_add(1).ok_or(FrameOwnershipError::PinGenerationExhausted)?;
+        self.pins[self.scanning] = Some(generation);
+        Ok(FramePin { owner: self.owner, index: self.scanning, generation })
+    }
+
+    pub fn unpin(&mut self, pin: FramePin) -> Result<(), FrameOwnershipError> {
+        if pin.owner != self.owner || self.pins.get(pin.index).copied().flatten() != Some(pin.generation) {
+            return Err(FrameOwnershipError::InvalidPin);
+        }
+        self.pins[pin.index] = None;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// S3: CPU-Ausgabe gleich dem Weg über den PPA (×2 vergrössern, 90°
@@ -447,6 +565,107 @@ mod tests {
 
     use super::*;
     use alloc::{vec, vec::Vec};
+
+    #[test]
+    fn triple_frames_wait_for_completion_and_preserve_pinned_snapshots() {
+        let mut frames = TripleFrames::default();
+        let snapshot = frames.pin_confirmed().unwrap();
+        assert_eq!(snapshot.index(), 0);
+        let (target, source) = frames.acquire().unwrap();
+        assert_eq!((target, source), (1, 0));
+        assert_eq!(frames.acquire(), Err(FrameOwnershipError::Busy));
+        frames.submitted(target, 7).unwrap();
+        let (next, source) = frames.acquire().unwrap();
+        assert_eq!((next, source), (2, 1));
+        assert_eq!(frames.submitted(next, 7), Err(FrameOwnershipError::Busy));
+        assert!(!frames.frame_complete(6));
+        assert!(!frames.frame_complete(7));
+        assert!(!frames.frame_complete(8));
+        assert_eq!(frames.acquire(), Err(FrameOwnershipError::Busy));
+        assert!(frames.frame_complete(9));
+        frames.submitted(next, u32::MAX).unwrap();
+        assert!(!frames.frame_complete(u32::MAX - 1));
+        assert!(!frames.frame_complete(0));
+        assert!(frames.frame_complete(1));
+        assert_eq!(frames.acquire().unwrap(), (1, 2));
+        assert_eq!(frames.cancel(0), Err(FrameOwnershipError::InvalidBuffer));
+        frames.cancel(1).unwrap();
+        frames.unpin(snapshot).unwrap();
+        assert_eq!(frames.unpin(snapshot), Err(FrameOwnershipError::InvalidPin));
+        assert_eq!(frames.acquire().unwrap(), (0, 2));
+    }
+
+    #[test]
+    fn triple_frames_reject_invalid_submissions_and_pins() {
+        let mut frames = TripleFrames::default();
+        assert_eq!(frames.submitted(1, 1), Err(FrameOwnershipError::InvalidBuffer));
+        let pin = frames.pin_confirmed().unwrap();
+        let mut other = TripleFrames::default();
+        let other_pin = other.pin_confirmed().unwrap();
+        assert_eq!(other.unpin(pin), Err(FrameOwnershipError::InvalidPin));
+        other.unpin(other_pin).unwrap();
+        assert_eq!(frames.pin_confirmed(), Err(FrameOwnershipError::Busy));
+        frames.unpin(pin).unwrap();
+        let later = frames.pin_confirmed().unwrap();
+        assert_eq!(frames.unpin(pin), Err(FrameOwnershipError::InvalidPin));
+        frames.unpin(later).unwrap();
+        frames.next_pin = u64::MAX;
+        assert_eq!(frames.pin_confirmed(), Err(FrameOwnershipError::PinGenerationExhausted));
+    }
+
+    #[test]
+    fn triple_frames_never_reuse_two_pinned_frames() {
+        let mut frames = TripleFrames::default();
+        let first = frames.pin_confirmed().unwrap();
+        let (target, _) = frames.acquire().unwrap();
+        frames.submitted(target, 10).unwrap();
+        let (next, source) = frames.acquire().unwrap();
+        assert_eq!((next, source), (2, 1));
+        assert!(frames.frame_complete(12));
+        let second = frames.pin_confirmed().unwrap();
+        frames.submitted(next, 12).unwrap();
+        assert!(frames.frame_complete(14));
+        assert_eq!(frames.acquire(), Err(FrameOwnershipError::Busy));
+        frames.unpin(first).unwrap();
+        assert_eq!(frames.acquire().unwrap(), (0, 2));
+        frames.cancel(0).unwrap();
+        frames.unpin(second).unwrap();
+    }
+
+    #[test]
+    fn triple_frames_seed_incremental_changes_and_keep_snapshots_stable() {
+        let mut frames = TripleFrames::default();
+        let mut pixels = [[0u32; 8]; 3];
+        let mut expected = [0u32; 8];
+        let mut counter = 0u32;
+
+        for step in 0..24 {
+            let snapshot = frames.pin_confirmed().unwrap();
+            let pinned = pixels[snapshot.index()];
+
+            let (target, source) = frames.acquire().unwrap();
+            assert_ne!(target, snapshot.index());
+            pixels[target] = pixels[source];
+            let index = step % expected.len();
+            expected[index] += 1;
+            pixels[target][index] += 1;
+            frames.submitted(target, counter).unwrap();
+
+            let (next, source) = frames.acquire().unwrap();
+            assert_ne!(next, snapshot.index());
+            assert_eq!(source, target);
+            pixels[next] = pixels[source];
+            pixels[next][(index + 1) % expected.len()] = u32::MAX;
+            frames.cancel(next).unwrap();
+
+            assert!(!frames.frame_complete(counter + 1));
+            counter += 2;
+            assert!(frames.frame_complete(counter));
+            assert_eq!(pixels[snapshot.index()], pinned);
+            assert_eq!(pixels[target], expected);
+            frames.unpin(snapshot).unwrap();
+        }
+    }
 
     #[test]
     fn pacer_steps_in_whole_refreshes() {

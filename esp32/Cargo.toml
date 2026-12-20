@@ -6,7 +6,7 @@
 
 [workspace]
 resolver = "3"
-members = ["game", "sim", "konsole", "doom", "wuerfelwelt", "quake", "kern", "kolibri", "desktop", "netsurf"]
+members = ["game", "sim", "konsole", "doom", "wuerfelwelt", "quake", "kern", "kolibri", "desktop", "netsurf", "hati-core", "http-wire"]
 exclude = ["firmware"]
 
 [workspace.package]

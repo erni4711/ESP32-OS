@@ -312,6 +312,18 @@ pub fn im_hintergrund_starten() {
         }
         // Q2: HTTPS-Abrufe der Programme (Wetter-App)
         kern::abruf::abrufer_setzen(Box::new(crate::update::Https));
+        if !kern::native_http::set_getter(crate::update::native_authenticated_get) {
+            log::error!("Native app: HTTP connector was already registered");
+        }
+        if !kern::native_http::set_controlled_getter(crate::update::native_authenticated_get_controlled) {
+            log::error!("Native app: controlled HTTP connector was already registered");
+        }
+        if !kern::native_http::set_streamer(crate::update::native_authenticated_get_streamed) {
+            log::error!("Native app: streaming HTTP connector was already registered");
+        }
+        if !kern::native_http::set_public_streamer(crate::update::native_public_get_streamed) {
+            log::error!("Native app: public streaming HTTP connector was already registered");
+        }
         // Entwicklung (W8): Durchsatz-Messung mit werkzeuge/durchsatz.py,
         // Testdateien mit werkzeuge/datei_senden.py
         if option_env!("ESP32OS_DURCHSATZ").is_some() || option_env!("ESP32OS_DATEI_EMPFANG").is_some() {

@@ -729,7 +729,8 @@ macro_rules! eintrag {
 }
 
 /// Shell-Programme (ohne C-Programme).
-const SHELL: [kern::ProgrammEintrag; 34 + cfg!(feature = "hati") as usize] = [
+const SHELL: [kern::ProgrammEintrag;
+    35 + cfg!(all(feature = "hati", not(feature = "experimental-hati-eapps"))) as usize] = [
     eintrag!("@meldung", shell::meldung, 256),
     // Dienste: Spitze am Board (M4, 24.11.) @tastatur 56 KB, @taskbar
     // 54 KB, @menu 56 KB – vorher 512/512/1024 KB; der Browser (10,6 MB am
@@ -747,10 +748,9 @@ const SHELL: [kern::ProgrammEintrag; 34 + cfg!(feature = "hati") as usize] = [
     // 8 MB: startet neben Dateimanager und Diensten (O4; mit 12 MB blieb
     // am Board zu wenig PSRAM), grössere Bilder meldet der Bildbetrachter
     eintrag!("bildbetrachter", bildbetrachter::programm, 8192),
-    // 6 MB am Stück: Hintergrundbilder lädt bildbetrachter::laden passend
-    // zum freien Speicher (grosse Fotos verkleinert). Mit 12 MB fand der
-    // Start kurz nach dem Hochfahren keinen so grossen PSRAM-Block (U1).
-    eintrag!("einstellungen", einstellungen::programm, 6144),
+    // Photo decoding uses a separate process, so ordinary Settings does not
+    // reserve its large temporary image heap.
+    eintrag!("einstellungen", einstellungen::programm, 512),
     eintrag!("ersteinrichtung", ersteinrichtung::programm, 512),
     // Streaming compression constructs large codec state on the stack.
     kern::ProgrammEintrag { name: "@screenshot", heap_kb: 4096, stapel_kb: 512, start: bildschirmfoto::programm },
@@ -790,7 +790,9 @@ const SHELL: [kern::ProgrammEintrag; 34 + cfg!(feature = "hati") as usize] = [
     eintrag!("solitaer", solitaer::programm, 128),
     eintrag!("umrechner", umrechner::programm, 128),
     eintrag!("apps", apps::programm, 512),
-    #[cfg(feature = "hati")]
+    // Allocate the photo decoder heap only while a wallpaper is being loaded.
+    eintrag!("hintergrundfoto", einstellungen::hintergrundfoto_programm, 6144),
+    #[cfg(all(feature = "hati", not(feature = "experimental-hati-eapps")))]
     eintrag!("hati", hati::programm, 2048),
 ];
 
@@ -798,9 +800,10 @@ const SHELL: [kern::ProgrammEintrag; 34 + cfg!(feature = "hati") as usize] = [
 #[cfg(target_pointer_width = "32")]
 pub static PROGRAMME: &[kern::ProgrammEintrag] = &[
     SHELL[0], SHELL[1], SHELL[2], SHELL[3], SHELL[4], SHELL[5], SHELL[6], SHELL[7], SHELL[8], SHELL[9], SHELL[10], SHELL[11], SHELL[12], SHELL[13], SHELL[14], SHELL[15], SHELL[16], SHELL[17], SHELL[18], SHELL[19], SHELL[20], SHELL[21], SHELL[22], SHELL[23], SHELL[24], SHELL[25], SHELL[26], SHELL[27], SHELL[28], SHELL[29], SHELL[30], SHELL[31], SHELL[32],
-    #[cfg(feature = "hati")]
-    SHELL[34],
+    #[cfg(all(feature = "hati", not(feature = "experimental-hati-eapps")))]
+    SHELL[35],
     SHELL[33],
+    SHELL[34],
     eintrag!("absturz_test", kolibri::absturz_test, 128),
     eintrag!("basic_gui", kolibri::basic_gui, 512),
     eintrag!("boxlib_demo", kolibri::boxlib_demo, 512),
@@ -824,17 +827,64 @@ pub static PROGRAMME: &[kern::ProgrammEintrag] = &[
 #[cfg(not(target_pointer_width = "32"))]
 pub static PROGRAMME: &[kern::ProgrammEintrag] = &SHELL;
 
+#[cfg(any(target_pointer_width = "32", test))]
+fn programmwahl(programme: &'static [kern::ProgrammEintrag], browser_an: bool) -> &'static [kern::ProgrammEintrag] {
+    if browser_an { return programme; }
+    let (browser, rest) = programme.split_last().expect("browser program missing");
+    assert_eq!(browser.name, "browser", "browser must be last in the program table");
+    rest
+}
+
+pub fn programme_fuer_browser(browser_an: bool) -> &'static [kern::ProgrammEintrag] {
+    #[cfg(target_pointer_width = "32")]
+    { programmwahl(PROGRAMME, browser_an) }
+    #[cfg(not(target_pointer_width = "32"))]
+    { let _ = browser_an; PROGRAMME }
+}
+
+#[cfg(test)]
+mod browser_programmwahl_tests {
+    use super::*;
+
+    fn programm() {}
+    static PROGRAMME_TEST: &[kern::ProgrammEintrag] = &[
+        kern::ProgrammEintrag { name: "other", heap_kb: 128, stapel_kb: 48, start: programm },
+        kern::ProgrammEintrag { name: "browser", heap_kb: 128, stapel_kb: 48, start: programm },
+    ];
+
+    #[test]
+    fn browser_is_removed_without_removing_other_programs() {
+        assert_eq!(programmwahl(PROGRAMME_TEST, true).len(), 2);
+        let disabled = programmwahl(PROGRAMME_TEST, false);
+        assert_eq!(disabled.len(), 1);
+        assert_eq!(disabled[0].name, "other");
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn actual_program_table_disables_only_browser() {
+        let enabled = programme_fuer_browser(true);
+        let disabled = programme_fuer_browser(false);
+        assert!(enabled.iter().any(|entry| entry.name == "browser"));
+        assert!(!disabled.iter().any(|entry| entry.name == "browser"));
+        assert_eq!(enabled.len(), disabled.len() + 1);
+        assert!(disabled.iter().any(|entry| entry.name == "einstellungen"));
+    }
+}
+
 /// Anwendungen im Startmenü / auf dem Desktop (Stand D1; Alltagsprogramme
 /// folgen mit P/A, Spiele mit S).
 pub fn anwendungen() -> Vec<shell::Anwendung> {
     let a = |programm, titel, titel_de, symbol, auf_desktop| shell::Anwendung { programm, titel, titel_de, symbol, auf_desktop };
     let mut v = vec![a("info", "Info", "Info", 113, true), a("dateimanager", "Files", "Dateien", 0, true), a("einstellungen", "Settings", "Einstellungen", 5, true), a("notizen", "Notes", "Notizen", 9, true), a("rechner", "Calculator", "Rechner", 4, true), a("uhr", "Clock", "Uhr", 119, true), a("kalender", "Calendar", "Kalender", 52, true), a("musik", "Music", "Musik", 65, true), a("wetter", "Weather", "Wetter", 128, true), a("appstore", "App store", "App-Store", 50, false)];
     v.push(a("apps", "Storage apps", "Apps vom Speicher", 50, false));
-    #[cfg(feature = "hati")]
+    #[cfg(all(feature = "hati", not(feature = "experimental-hati-eapps")))]
     v.push(a("hati", "HATi preview", "HATi-Vorschau", 131, false));
     if cfg!(target_pointer_width = "32") {
+        if konfig::BROWSER_AKTIV.load(core::sync::atomic::Ordering::Relaxed) {
+            v.push(a("browser", "Browser", "Browser", 125, true));
+        }
         v.extend([
-            a("browser", "Browser", "Browser", 125, true),
             a("pdfbetrachter", "PDF viewer", "PDF-Betrachter", 73, false),
             a("basic_gui", "Example GUI", "Beispiel GUI", 2, false),
             a("boxlib_demo", "Controls", "Steuerelemente", 6, false),

@@ -63,6 +63,14 @@ param(
     [switch]$NativeApps,
     # Experimentelle 12-MiB-Datenpartition: ausschließlich bauen, nie flashen.
     [switch]$HatiLayout12M,
+    # Experimenteller HATi-eapp-Modus: nur bauen, niemals automatisch flashen.
+    [switch]$HatiEapps,
+    # Unverifizierter HTTPS-Transport für HATi Admin; nur mit HatiEapps.
+    [switch]$HatiEappHttps,
+    # Unverifizierter asynchroner WebSocket-Transport; nur mit HatiEapps.
+    [switch]$HatiEappWebSocket,
+    # Unverifizierter HTTP-Streaming-Client; nur mit HatiEapps.
+    [switch]$HatiEappStreamHttp,
     # Release-Firmware: ohne WLAN-Zugangsdaten, mit Prüfung (siehe Kopf)
     [switch]$Release,
     # Board nach dem Aufspielen nicht starten (erster Start erst beim
@@ -84,6 +92,18 @@ if ($HatiPreview -and ($Board -ne 'waveshare-lcd-x' -or $Bin -ne 'pudding-p4' -o
 }
 if ($HatiLayout12M -and (-not $HatiPreview -or -not $NurBauen -or $Daten -or $Monitor -or $Anhalten)) {
     throw 'HatiLayout12M requires -HatiPreview and -NurBauen; flashing, data upload and monitoring are disabled'
+}
+if ($HatiEapps -and (-not $HatiPreview -or -not $HatiLayout12M -or -not $NativeApps -or -not $NurBauen)) {
+    throw 'HatiEapps requires -HatiPreview -HatiLayout12M -NativeApps and -NurBauen'
+}
+if ($HatiEappHttps -and -not $HatiEapps) {
+    throw 'HatiEappHttps requires -HatiEapps'
+}
+if ($HatiEappWebSocket -and -not $HatiEapps) {
+    throw 'HatiEappWebSocket requires -HatiEapps'
+}
+if ($HatiEappStreamHttp -and -not $HatiEapps) {
+    throw 'HatiEappStreamHttp requires -HatiEapps'
 }
 if ($ChipRevision -eq 'rev3_x' -and $Board -ne 'waveshare-lcd-x') {
     throw 'ChipRevision rev3_x is supported by this script only for waveshare-lcd-x'
@@ -174,6 +194,10 @@ $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
 $eo = if ($HatiLayout12M -and $ChipRevision -eq 'rev3_x') { 'C:\eh12_v3' } elseif ($HatiLayout12M) { 'C:\eh12' } elseif ($Board -eq 'guition') { 'C:\eo_guition' } elseif ($Board -eq 'waveshare-lcd-x' -and $ChipRevision -eq 'rev3_x') { 'C:\eo_lcd_x_v3' } elseif ($Board -eq 'waveshare-lcd-x') { 'C:\eo_lcd_x' } else { 'C:\eo' }
 # Kurzer, separater Build-Pfad: keine gemischten SDK-Konfigurationen.
 if ($NativeApps) { $eo += 'n' }
+if ($HatiEapps) { $eo += 'e' }
+if ($HatiEappHttps) { $eo += 'h' }
+if ($HatiEappWebSocket) { $eo += 'w' }
+if ($HatiEappStreamHttp) { $eo += 's' }
 $groesse = if ($Board -eq 'guition') { '16mb' } else { '32mb' }
 $chip_args = if ($ChipRevision -eq 'rev3_x') { @('--min-chip-rev', '3.0') } else { @() }
 $tabelle = if ($HatiLayout12M) { 'partitions_lcd_x_hati_12m.csv' } elseif ($Board -eq 'guition') { 'partitions_guition.csv' } else { 'partitions.csv' }
@@ -243,6 +267,18 @@ if ($HatiPreview) {
 }
 if ($HatiLayout12M) {
     foreach ($p in $programme) { $p.Merkmal += ',experimental-hati-layout-12m' }
+}
+if ($HatiEapps) {
+    foreach ($p in $programme | Where-Object { $_.Name -eq 'esp32os' }) { $p.Merkmal += ',experimental-hati-eapps' }
+}
+if ($HatiEappHttps) {
+    foreach ($p in $programme | Where-Object { $_.Name -eq 'esp32os' }) { $p.Merkmal += ',experimental-hati-eapp-https' }
+}
+if ($HatiEappWebSocket) {
+    foreach ($p in $programme | Where-Object { $_.Name -eq 'esp32os' }) { $p.Merkmal += ',experimental-hati-eapp-websocket' }
+}
+if ($HatiEappStreamHttp) {
+    foreach ($p in $programme | Where-Object { $_.Name -eq 'esp32os' }) { $p.Merkmal += ',experimental-hati-eapp-stream-http' }
 }
 if ($Nur -eq 'factory') { $Nur = 'esp32os' }
 if ($Bin -ne 'pudding-p4') { $programme = @($programme[0]) }

@@ -23,7 +23,9 @@ guition = []
 # Waveshare ESP32-P4-WIFI6-Touch-LCD-10.1 (board name in the About dialog)
 waveshare-lcd-x = []
 # Work in progress: HATi preview and configuration, not a functional panel.
-hati = ["dep:serde_json"]
+hati = ["dep:serde_json", "dep:hati-core"]
+# Mutually exclusive with the built-in HATi launcher and autostart.
+experimental-hati-eapps = ["hati"]
 esphome-ota = ["kern/esphome-ota"]
 
 [dependencies]
@@ -36,6 +38,7 @@ miniz_oxide = { version = "0.9", default-features = false, features = ["with-all
 # ohne SIMD (`wide`) und ohne Layer I/II
 nanomp3 = { version = "0.2", default-features = false, features = ["std"] }
 serde_json = { version = "1", optional = true, features = ["arbitrary_precision"] }
+hati-core = { path = "../hati-core", optional = true }
 
 # 32 Bit (i686, Board): Browser (NetSurf, B1)
 [target.'cfg(target_pointer_width = "32")'.dependencies]

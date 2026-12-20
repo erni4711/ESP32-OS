@@ -16,8 +16,33 @@
 #if CONFIG_HEAP_TASK_TRACKING
 #include "esp_heap_task_info.h"
 #endif
+#if CONFIG_SPIRAM_FETCH_INSTRUCTIONS || CONFIG_SPIRAM_RODATA
+#include "esp_private/mmu_psram_flash.h"
+#endif
 
 static const char *TAG = "speicher";
+
+bool esp32os_ptr_in_psram(const void *p)
+{
+    return esp_ptr_external_ram(p);
+}
+
+void esp32os_psram_segments(size_t *text, size_t *rodata, size_t *bss)
+{
+    *text = 0;
+    *rodata = 0;
+    *bss = 0;
+#if CONFIG_SPIRAM_FETCH_INSTRUCTIONS
+    *text = mmu_psram_get_text_segment_length();
+#endif
+#if CONFIG_SPIRAM_RODATA
+    *rodata = mmu_psram_get_rodata_segment_length();
+#endif
+#if CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY
+    extern char _ext_ram_bss_start, _ext_ram_bss_end;
+    *bss = (uintptr_t)&_ext_ram_bss_end - (uintptr_t)&_ext_ram_bss_start;
+#endif
+}
 
 void esp32os_speicherbericht(void)
 {

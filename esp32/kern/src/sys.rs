@@ -9,7 +9,63 @@ use crate::fenster::{self, Fenster, Knopf, Welt, fenster_zeichnen, knopf_zeichne
 use crate::grafik::{Clip, Puffer, Zeichner, zu565};
 use crate::prozess::{self, Ende, eigene_tid, kern_abschnitt, pruefe_ende};
 use crate::schrift::{self, Kodierung};
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+/// A pinned, coherent physical RGB565 panel frame. Pixels and orientation
+/// must stay unchanged until the snapshot is dropped.
+pub trait DirektFoto: Send {
+    fn pixel(&self) -> &[u16];
+    fn flip(&self) -> bool;
+}
+
+pub trait DirektFotoQuelle: Send + Sync {
+    fn aufnehmen(&self) -> Result<Box<dyn DirektFoto>, String>;
+}
+
+static DIREKT_FOTOQUELLE: OnceLock<Arc<dyn DirektFotoQuelle>> = OnceLock::new();
+
+/// Register the display-backed snapshot source before enabling direct mode.
+pub fn direkt_fotoquelle_setzen(quelle: Arc<dyn DirektFotoQuelle>) -> Result<(), Arc<dyn DirektFotoQuelle>> {
+    DIREKT_FOTOQUELLE.set(quelle)
+}
+
+struct DirektAufnahme {
+    breite: usize,
+    hoehe: usize,
+    bild: Box<dyn DirektFoto>,
+}
+
+impl DirektAufnahme {
+    fn kopiere(&self, ziel: &mut [u16], start_y: usize, zeilen: usize) {
+        let pixel = self.bild.pixel();
+        let flip = self.bild.flip();
+        for y in 0..zeilen {
+            for x in 0..self.breite {
+                let i = if flip {
+                    x * self.hoehe + self.hoehe - 1 - (start_y + y)
+                } else {
+                    (self.breite - 1 - x) * self.hoehe + start_y + y
+                };
+                ziel[y * self.breite + x] = pixel[i];
+            }
+        }
+    }
+}
+
+fn direkt_aufnahme() -> Result<Option<DirektAufnahme>, String> {
+    let (aktiv, w, h) = kern_abschnitt(|| fenster::mit_welt(|welt| (welt.direkt_redraw_aktiv, welt.w, welt.h)));
+    if !aktiv { return Ok(None); }
+    let breite = usize::try_from(w).map_err(|_| "invalid direct screen width".to_string())?;
+    let hoehe = usize::try_from(h).map_err(|_| "invalid direct screen height".to_string())?;
+    let bild = kern_abschnitt(|| {
+        DIREKT_FOTOQUELLE.get().ok_or_else(|| "direct screenshot source not registered".to_string())?.aufnehmen()
+    })?;
+    if breite == 0 || hoehe == 0 || breite.checked_mul(hoehe) != Some(bild.pixel().len()) {
+        return Err("invalid direct screenshot dimensions".to_string());
+    }
+    Ok(Some(DirektAufnahme { breite, hoehe, bild }))
+}
 
 fn hoch(v: u32) -> i32 {
     (v >> 16) as i16 as i32
@@ -42,19 +98,51 @@ pub fn zeichnen_messung_nehmen() -> (u32, u32, u32) {
     (ZEICHNEN_WARTEN_US.swap(0, Relaxed), ZEICHNEN_ARBEIT_US.swap(0, Relaxed), ZEICHNEN_AUFRUFE.swap(0, Relaxed))
 }
 
-fn mit_fenster<R>(f: impl FnOnce(&mut Zeichner<'_>) -> R) -> Option<R> {
+fn mit_fenster(mut f: impl FnMut(&mut Zeichner<'_>)) -> Option<()> {
+    enum Versuch {
+        Fertig(bool),
+        Warten,
+        Fehler(fenster::DirektZeichenfehler),
+    }
+
     pruefe_ende();
     let tid = eigene_tid()?;
     let t0 = std::time::Instant::now();
-    kern_abschnitt(|| {
-        fenster::mit_welt(|w| {
+    loop {
+        pruefe_ende();
+        let versuch = kern_abschnitt(|| {
+            let mut guard = fenster::welt();
+            let w = guard.get_or_insert_with(|| Welt::neu(640, 360));
+            let Some(s) = w.slot_von(tid) else { return Versuch::Fertig(false) };
+            if w.slots[s].as_ref().is_none_or(|fz| fz.fenster.is_none()) {
+                return Versuch::Fertig(false);
+            }
+            if w.direkt_redraw_aktiv && w.direkt_ziel.is_none() {
+                if !w.direkt_ziel_benoetigt {
+                    w.direkt_ziel_benoetigt = true;
+                    fenster::wecken();
+                }
+                drop(fenster::schlafen(guard, 4));
+                return Versuch::Warten;
+            }
             let t1 = std::time::Instant::now();
             ZEICHNEN_WARTEN_US.fetch_add((t1 - t0).as_micros() as u32, Relaxed);
             ZEICHNEN_AUFRUFE.fetch_add(1, Relaxed);
             let _messen = ArbeitMessen(t1);
+            if let Some(ziel) = w.direkt_ziel {
+                // SAFETY: the scoped target exclusively borrows these pixels;
+                // all access and target removal hold this same world mutex.
+                let pixel = unsafe { core::slice::from_raw_parts_mut(ziel.ptr.as_ptr(), ziel.len) };
+                return match w.direkt_zeichnen(s, pixel, ziel.flip, &mut f) {
+                    Ok(b) => {
+                        w.markiere(b);
+                        Versuch::Fertig(true)
+                    }
+                    Err(e) => Versuch::Fehler(e),
+                };
+            }
             let skin = w.skin.clone();
-            let fz = w.faden(tid)?;
-            let fe = fz.fenster.as_mut()?;
+            let Some(fe) = w.slots[s].as_mut().and_then(|fz| fz.fenster.as_mut()) else { return Versuch::Fertig(false) };
             let (ax, ay, aw, ah) = fe.arbeitsbereich(&skin);
             let relativ = fe.flags & 2 != 0;
             let (bw, bh) = (fe.w, fe.h);
@@ -75,16 +163,63 @@ fn mit_fenster<R>(f: impl FnOnce(&mut Zeichner<'_>) -> R) -> Option<R> {
             } else {
                 z.clip = Clip { x0: 0, y0: 0, x1: bw, y1: bh };
             }
-            let r = f(&mut z);
+            f(&mut z);
             let b = z.beruehrt;
             let (fx, fy) = (fe.x, fe.y);
             let sichtbar = !fe.minimiert;
             if sichtbar {
                 w.markiere(b.verschoben(fx, fy));
             }
-            Some(r)
-        })
-    })
+            Versuch::Fertig(true)
+        });
+        match versuch {
+            Versuch::Fertig(true) => return Some(()),
+            Versuch::Fertig(false) => return None,
+            Versuch::Warten => {}
+            Versuch::Fehler(e) => {
+                debug_text(&format!("Direct drawing failed: {e:?}"));
+                return None;
+            }
+        }
+    }
+}
+
+fn mit_faden_und_ziel<R>(f: impl FnOnce(&mut Welt, usize, Option<(&mut [u16], bool)>) -> R) -> Option<R> {
+    enum Versuch<R> {
+        Fertig(Option<R>),
+        Warten,
+    }
+
+    pruefe_ende();
+    let tid = eigene_tid()?;
+    let mut f = Some(f);
+    loop {
+        pruefe_ende();
+        let versuch = kern_abschnitt(|| {
+            let mut guard = fenster::welt();
+            let w = guard.get_or_insert_with(|| Welt::neu(640, 360));
+            let Some(s) = w.slot_von(tid) else { return Versuch::Fertig(None) };
+            if w.direkt_redraw_aktiv && w.direkt_ziel.is_none() {
+                if !w.direkt_ziel_benoetigt {
+                    w.direkt_ziel_benoetigt = true;
+                    fenster::wecken();
+                }
+                drop(fenster::schlafen(guard, 4));
+                return Versuch::Warten;
+            }
+            let ziel = w.direkt_ziel.map(|ziel| {
+                // SAFETY: the target remains exclusively borrowed and all
+                // access and removal are serialized by the world mutex.
+                let pixel = unsafe { core::slice::from_raw_parts_mut(ziel.ptr.as_ptr(), ziel.len) };
+                (pixel, ziel.flip)
+            });
+            Versuch::Fertig(Some(f.take().expect("drawing callback already used")(w, s, ziel)))
+        });
+        match versuch {
+            Versuch::Fertig(r) => return r,
+            Versuch::Warten => {}
+        }
+    }
 }
 
 fn mit_faden<R>(f: impl FnOnce(&mut Welt, usize) -> R) -> Option<R> {
@@ -109,7 +244,8 @@ pub fn fenster(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>) {
     // gewöhnliche Programme lassen den Diensten (Menü, Meldung) Platz
     let system_frei = crate::grafik::fenster_grenze(prozess::eigener_ist_dienst(), prozess::system_frei(), prozess::system_frei_gesamt());
     let mut kein_speicher = None;
-    mit_faden(|w, s| {
+    let mut direkt_fehler = None;
+    mit_faden_und_ziel(|w, s, ziel| {
         let (sw, sh) = (w.w, w.h);
         let skin = w.skin.clone();
         let titel_farbe = w.farben[4];
@@ -143,9 +279,14 @@ pub fn fenster(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>) {
             }
             let fw = fw.max(1);
             let fh = fh.max(1);
-            let Some(buf) = Puffer::versuche(fw as usize, fh as usize, edx & 0xFF_FFFF, system_frei) else {
-                kein_speicher = Some(fw as usize * fh as usize * 2);
-                return;
+            let buf = if ziel.is_some() {
+                Puffer::neu(0, 0, 0)
+            } else {
+                let Some(buf) = Puffer::versuche(fw as usize, fh as usize, edx & 0xFF_FFFF, system_frei) else {
+                    kein_speicher = Some(fw as usize * fh as usize * 2);
+                    return;
+                };
+                buf
             };
             let fz = w.slots[s].as_mut().unwrap_or_else(|| unreachable!());
             fz.fenster = Some(Fenster {
@@ -186,7 +327,9 @@ pub fn fenster(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>) {
         {
             f.titel = t.into();
         }
-        fenster_zeichnen(f, &skin, aktiv, titel_farbe);
+        if ziel.is_none() {
+            fenster_zeichnen(f, &skin, aktiv, titel_farbe);
+        }
         f.knoepfe.retain(|k| !k.system);
         if matches!(stil, 3 | 4) {
             let fw = f.w;
@@ -195,8 +338,18 @@ pub fn fenster(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>) {
                 f.knoepfe.push(Knopf { id, x, y: b.1, w: b.2, h: b.3, kein_rahmen: false, system: true });
             }
         }
-        w.markiere_fenster(s);
+        if let Some((pixel, flip)) = ziel {
+            match w.direkt_fenster_zeichnen(s, pixel, flip) {
+                Ok(b) => w.markiere(b),
+                Err(e) => direkt_fehler = Some(e),
+            }
+        } else {
+            w.markiere_fenster(s);
+        }
     });
+    if let Some(e) = direkt_fehler {
+        debug_text(&format!("Direct window decoration failed: {e:?}"));
+    }
     if let Some(n) = kein_speicher {
         // kein Fenster ohne Puffer: Programm endet mit „Speicher voll“ (bei
         // der nächsten Systemfunktion), das System läuft weiter
@@ -225,6 +378,7 @@ pub fn titel(t: &str) {
         // S1: Taskleiste zeigt den neuen Titel sofort
         if anders {
             w.liste_geaendert();
+            w.direkt_beschaedigt(w.fenster_rechteck(s));
         }
     });
 }
@@ -232,7 +386,8 @@ pub fn titel(t: &str) {
 /// Funktion 67: Fenster verschieben/Grösse ändern (−1 = unverändert).
 pub fn fenster_bewegen(x: i32, y: i32, bw: i32, bh: i32) {
     let system_frei = prozess::system_frei();
-    mit_faden(|w, s| {
+    let mut direkt_fehler = None;
+    mit_faden_und_ziel(|w, s, ziel| {
         let skin = w.skin.clone();
         let titel_farbe = w.farben[4];
         let aktiv = w.aktiv() == Some(s);
@@ -246,22 +401,39 @@ pub fn fenster_bewegen(x: i32, y: i32, bw: i32, bh: i32) {
         let nw = if bw == -1 { f.w } else { (bw + 1).clamp(1, sw) };
         let nh = if bh == -1 { f.h } else { (bh + 1 + f.versatz).clamp(1, sh) };
         let groesse = nw != f.w || nh != f.h;
-        // neue Grösse nur mit Puffer (System-Heap knapp: Grösse bleibt,
-        // Fehlerbericht 24.11.)
-        let buf = if groesse { Puffer::versuche(nw as usize, nh as usize, f.arbeit & 0xFF_FFFF, system_frei) } else { None };
+        let buf = if groesse {
+            if ziel.is_some() {
+                Some(Puffer::neu(0, 0, 0))
+            } else {
+                Puffer::versuche(nw as usize, nh as usize, f.arbeit & 0xFF_FFFF, system_frei)
+            }
+        } else { None };
         f.x = nx;
         f.y = ny;
         if let Some(buf) = buf {
             f.w = nw;
             f.h = nh;
             f.buf = buf;
-            fenster_zeichnen(f, &skin, aktiv, titel_farbe);
+            if ziel.is_none() {
+                fenster_zeichnen(f, &skin, aktiv, titel_farbe);
+            }
             fz.redraw = true;
         }
+        if groesse && let Some((pixel, flip)) = ziel {
+            match w.direkt_fenster_zeichnen(s, pixel, flip) {
+                Ok(b) => w.markiere(b),
+                Err(e) => direkt_fehler = Some(e),
+            }
+        }
         w.markiere_fenster(s);
+        let neu = w.fenster_rechteck(s);
+        if alt != neu { w.direkt_beschaedigt(alt.vereinigung(neu)); }
         fenster::wecken();
         Some(())
     });
+    if let Some(e) = direkt_fehler {
+        debug_text(&format!("Direct window resize failed: {e:?}"));
+    }
 }
 
 /// Funktion 12: 1 = Neuzeichnen beginnt (löscht Knöpfe), 2 = Ende.
@@ -272,8 +444,13 @@ pub fn fenster_bewegen(x: i32, y: i32, bw: i32, bh: i32) {
 pub fn neuzeichnen(sub: u32) {
     if sub == 1 || sub == 3 {
         let jetzt = crate::zeit::nanos();
+        let mut direkt_fehler = None;
         mit_faden(|w, s| {
+            let direkt = w.direkt_redraw_aktiv;
             if let Some(fz) = w.slots[s].as_mut() {
+                if direkt && let Err(e) = fz.direkt_redraw.beginnen(jetzt, sub == 1) {
+                    direkt_fehler = Some(e);
+                }
                 let schon = fz.neuzeichnen_seit.is_some();
                 fz.neuzeichnen_seit = Some(jetzt);
                 if sub == 1
@@ -290,10 +467,17 @@ pub fn neuzeichnen(sub: u32) {
                 }
             }
         });
+        if let Some(e) = direkt_fehler {
+            debug_text(&format!("Direct redraw: {e}"));
+        }
     } else {
         // Q2.2: fertig – zurückgehaltene Bereiche kommen beim nächsten Bild
         mit_faden(|w, s| {
+            let direkt = w.direkt_redraw_aktiv;
             if let Some(fz) = w.slots[s].as_mut() {
+                if direkt && fz.direkt_redraw.beenden() == fenster::DirektRedrawEnde::Erneut {
+                    fz.redraw = true;
+                }
                 fz.neuzeichnen_seit = None;
                 if let Some(f) = fz.fenster.as_mut() {
                     f.knoepfe_vorher.clear();
@@ -346,8 +530,8 @@ pub fn blit(ebx: u32, p: [i32; 8], data: &[u8], zeile: usize) {
         // CR: relativ zum Arbeitsbereich, sonst zum Fenster
         let (ox, oy) = (z.ox, z.oy);
         if !relativ {
-            z.ox = 0;
-            z.oy = 0;
+            z.ox = z.bx;
+            z.oy = z.by;
         }
         z.blit32((p[0], p[1], p[2], p[3]), (p[4], p[5], p[6], p[7]), data, zeile, transparent);
         z.ox = ox;
@@ -429,7 +613,8 @@ pub fn knopf(ebx: u32, ecx: u32, edx: u32, esi: u32) {
     }
     let zeichnen = edx & 0x4000_0000 == 0;
     let kein_rahmen = edx & 0x2000_0000 != 0;
-    mit_faden(|w, s| {
+    let mut direkt_fehler = None;
+    mit_faden_und_ziel(|w, s, ziel| {
         let skin = w.skin.clone();
         let Some(f) = w.slots[s].as_mut().and_then(|f| f.fenster.as_mut()) else { return };
         let (ox, oy) = f.ursprung(&skin);
@@ -446,21 +631,28 @@ pub fn knopf(ebx: u32, ecx: u32, edx: u32, esi: u32) {
             None => f.knoepfe.push(Knopf { id, x, y, w: bw, h: bh, kein_rahmen, system: false }),
         }
         if zeichnen {
-            // S5: Knöpfe in Fenstern mit Skin nur im Arbeitsbereich (Rahmen
-            // und Titelleiste bleiben ganz, auch bei zu breiten Programmen)
-            let innen = matches!(f.stil, 3 | 4).then(|| f.arbeitsbereich(&skin));
-            let mut z = Zeichner::neu(&mut f.buf);
-            if let Some((ax, ay, aw, ah)) = innen {
-                z.clip = Clip { x0: ax, y0: ay, x1: ax + aw, y1: ay + ah };
-            }
-            knopf_zeichnen(&mut z, x, y, bw, bh, esi & 0xFF_FFFF);
-            // nur der Knopf hat sich geändert (Tastatur: eine Taste neu)
-            let (fx, fy, sichtbar) = (f.x, f.y, !f.minimiert);
-            if sichtbar {
-                w.markiere(Clip { x0: fx + x, y0: fy + y, x1: fx + x + bw, y1: fy + y + bh });
+            if let Some((pixel, flip)) = ziel {
+                match w.direkt_knopf_zeichnen(s, pixel, flip, (x, y, bw, bh), esi & 0xFF_FFFF) {
+                    Ok(b) => w.markiere(b),
+                    Err(e) => direkt_fehler = Some(e),
+                }
+            } else {
+                let innen = matches!(f.stil, 3 | 4).then(|| f.arbeitsbereich(&skin));
+                let mut z = Zeichner::neu(&mut f.buf);
+                if let Some((ax, ay, aw, ah)) = innen {
+                    z.clip = Clip { x0: ax, y0: ay, x1: ax + aw, y1: ay + ah };
+                }
+                knopf_zeichnen(&mut z, x, y, bw, bh, esi & 0xFF_FFFF);
+                let (fx, fy, sichtbar) = (f.x, f.y, !f.minimiert);
+                if sichtbar {
+                    w.markiere(Clip { x0: fx + x, y0: fy + y, x1: fx + x + bw, y1: fy + y + bh });
+                }
             }
         }
     });
+    if let Some(e) = direkt_fehler {
+        debug_text(&format!("Direct button drawing failed: {e:?}"));
+    }
 }
 
 // --------------------------------------------------------- Ereignisse
@@ -498,7 +690,7 @@ fn ereignis_holen(w: &mut Welt, s: usize) -> u32 {
 }
 
 /// Wartet bis zu `ms` (None = unbegrenzt) auf ein Ereignis.
-fn warten_auf(ms: Option<u64>) -> u32 {
+fn warten_auf(ms: Option<u64>, native_ipc_pid: Option<u32>) -> u32 {
     let Some(tid) = eigene_tid() else { return 0 };
     let ende = ms.map(|m| std::time::Instant::now() + std::time::Duration::from_millis(m));
     loop {
@@ -510,6 +702,9 @@ fn warten_auf(ms: Option<u64>) -> u32 {
             let e = ereignis_holen(w, s);
             if e != 0 {
                 return Some(e);
+            }
+            if native_ipc_pid.is_some_and(|pid| crate::native_ipc::event_ready(pid, crate::zeit::nanos())) {
+                return Some(crate::native::EVENT_IPC_READY);
             }
             let rest = match ende {
                 Some(t) => {
@@ -532,7 +727,7 @@ fn warten_auf(ms: Option<u64>) -> u32 {
 
 /// Funktion 10.
 pub fn warte_ereignis() -> u32 {
-    warten_auf(None)
+    warten_auf(None, None)
 }
 
 /// Funktion 11.
@@ -546,7 +741,46 @@ pub fn warte_ereignis_max(hundertstel: u32) -> u32 {
         pruefe_ende();
         return 0;
     }
-    warten_auf(Some(u64::from(hundertstel) * 10))
+    warten_auf(Some(u64::from(hundertstel) * 10), None)
+}
+
+/// Native event wait additionally observes the calling process's opt-in IPC.
+pub(crate) fn natives_ereignis(timeout_ms: u32) -> u32 {
+    let ms = match timeout_ms {
+        u32::MAX => None,
+        0 => Some(0),
+        ms => Some(u64::from(ms.div_ceil(10)) * 10),
+    };
+    warten_auf(ms, prozess::eigene_pid())
+}
+
+/// Wait only for this process's native IPC readiness; do not inspect or
+/// consume window events. The window lock couples the predicate to sleep.
+pub(crate) fn natives_ipc_warten(pid: u32, timeout_ms: u32) -> Result<bool, i32> {
+    let ende = (timeout_ms != u32::MAX)
+        .then(|| std::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms)));
+    loop {
+        pruefe_ende();
+        let result = kern_abschnitt(|| {
+            let g = fenster::welt();
+            match crate::native_ipc::wait_ready(pid, crate::zeit::nanos()) {
+                Ok(true) => return Some(Ok(true)),
+                Err(code) => return Some(Err(code)),
+                Ok(false) => {}
+            }
+            let rest = match ende {
+                Some(t) => {
+                    let now = std::time::Instant::now();
+                    if now >= t { return Some(Ok(false)); }
+                    (t - now).as_millis() as u64
+                }
+                None => 50,
+            };
+            drop(fenster::schlafen(g, rest.clamp(1, 50)));
+            None
+        });
+        if let Some(result) = result { return result; }
+    }
 }
 
 /// Funktion 40: Ereignismaske setzen, liefert die alte.
@@ -859,14 +1093,39 @@ pub fn bildschirmgroesse() -> u32 {
 /// Funktion 35: Bildpunkt des Bildschirms (Versatz = y·Breite + x).
 pub fn bildpunkt(versatz: u32) -> u32 {
     pruefe_ende();
-    kern_abschnitt(|| {
+    match direkt_aufnahme() {
+        Ok(Some(aufnahme)) => {
+            let i = versatz as usize;
+            if i >= aufnahme.breite * aufnahme.hoehe { return 0; }
+            let (x, y) = (i % aufnahme.breite, i / aufnahme.breite);
+            let pos = if aufnahme.bild.flip() {
+                x * aufnahme.hoehe + aufnahme.hoehe - 1 - y
+            } else {
+                (aufnahme.breite - 1 - x) * aufnahme.hoehe + y
+            };
+            return crate::grafik::von565(aufnahme.bild.pixel()[pos]);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            debug_text(&format!("Direct pixel read failed: {e}"));
+            return 0;
+        }
+    }
+    let mut modus_gewechselt = false;
+    let farbe = kern_abschnitt(|| {
         fenster::mit_welt(|w| {
+            if w.direkt_redraw_aktiv {
+                modus_gewechselt = true;
+                return 0;
+            }
             // ganzer Bildschirm als Puffer – nur wenn der System-Heap reicht
             let Some(mut p) = Puffer::versuche(w.w as usize, w.h as usize, 0, prozess::system_frei()) else { return 0 };
             w.komponieren(&mut p);
             p.px.get(versatz as usize).map_or(0, |&c| crate::grafik::von565(c))
         })
-    })
+    });
+    if modus_gewechselt { return bildpunkt(versatz); }
+    farbe
 }
 
 /// Funktion 48 (Unterfunktionen 0, 2, 3, 4, 5, 6, 7). `buf` für 2/3 (Farbtabelle).
@@ -1027,6 +1286,7 @@ pub fn minimieren(ecx: u32, edx: u32) -> u32 {
             let s = if ecx & 1 == 0 { Some(edx as usize) } else { w.slots.iter().position(|f| f.as_ref().is_some_and(|f| f.pid == edx && f.fenster.is_some())) };
             let Some(s) = s.filter(|&s| w.slots.get(s).and_then(|f| f.as_ref()).is_some_and(|f| f.fenster.is_some())) else { return u32::MAX };
             if ecx < 2 {
+                let alt = w.fenster_rechteck(s);
                 w.markiere_fenster(s);
                 if let Some(f) = w.slots[s].as_mut().and_then(|f| f.fenster.as_mut()) {
                     f.minimiert = true;
@@ -1035,7 +1295,9 @@ pub fn minimieren(ecx: u32, edx: u32) -> u32 {
                 if let Some(a) = w.aktiv() {
                     w.kopf_neu(a);
                     w.markiere_fenster(a);
+                    w.direkt_beschaedigt(w.fenster_rechteck(a));
                 }
+                w.direkt_beschaedigt(alt);
             } else {
                 w.aktivieren(s);
             }
@@ -1494,8 +1756,13 @@ pub mod eingabe {
 /// Bildschirm zusammensetzen; liefert false, wenn sich nichts geändert hat
 /// und `immer` nicht gesetzt ist.
 pub fn komponieren(ziel: &mut Puffer, immer: bool) -> bool {
-    kern_abschnitt(|| {
+    let mut direkt = false;
+    let ergebnis = kern_abschnitt(|| {
         fenster::mit_welt(|w| {
+            if w.direkt_redraw_aktiv {
+                direkt = true;
+                return false;
+            }
             if w.schmutz.is_empty() && !immer {
                 return false;
             }
@@ -1506,28 +1773,84 @@ pub fn komponieren(ziel: &mut Puffer, immer: bool) -> bool {
             w.schmutz.clear();
             true
         })
-    })
+    });
+    if direkt { debug_text("Buffered composition requested in direct mode"); }
+    ergebnis
 }
 
 /// Compose a snapshot without consuming the display's pending dirty regions.
 /// Returns false if the supplied buffer does not match the screen.
 pub fn foto_in(ziel: &mut Puffer) -> bool {
-    kern_abschnitt(|| {
+    match direkt_aufnahme() {
+        Ok(Some(aufnahme)) => {
+            if ziel.w != aufnahme.breite || ziel.h != aufnahme.hoehe
+                || ziel.w.checked_mul(ziel.h) != Some(ziel.px.len())
+            {
+                return false;
+            }
+            aufnahme.kopiere(&mut ziel.px, 0, ziel.h);
+            return true;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            debug_text(&format!("Direct screenshot failed: {e}"));
+            return false;
+        }
+    }
+    let mut modus_gewechselt = false;
+    let ergebnis = kern_abschnitt(|| {
         fenster::mit_welt(|w| {
+            if w.direkt_redraw_aktiv {
+                modus_gewechselt = true;
+                return false;
+            }
             if ziel.w != w.w as usize || ziel.h != w.h as usize {
                 return false;
             }
             w.komponieren(ziel);
             true
         })
-    })
+    });
+    if modus_gewechselt { return foto_in(ziel); }
+    ergebnis
 }
 
 /// Compose one consistent snapshot into preallocated screen-width strips.
 /// Pending dirty regions are left untouched.
 pub fn foto_streifen(streifen: &mut [Puffer]) -> bool {
-    kern_abschnitt(|| {
+    match direkt_aufnahme() {
+        Ok(Some(aufnahme)) => {
+            let mut y = 0usize;
+            for bild in streifen.iter() {
+                if bild.w != aufnahme.breite || bild.h == 0
+                    || bild.w.checked_mul(bild.h) != Some(bild.px.len())
+                {
+                    return false;
+                }
+                let Some(neu) = y.checked_add(bild.h) else { return false };
+                y = neu;
+            }
+            if y != aufnahme.hoehe { return false; }
+            y = 0;
+            for bild in streifen {
+                aufnahme.kopiere(&mut bild.px, y, bild.h);
+                y += bild.h;
+            }
+            return true;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            debug_text(&format!("Direct screenshot failed: {e}"));
+            return false;
+        }
+    }
+    let mut modus_gewechselt = false;
+    let ergebnis = kern_abschnitt(|| {
         fenster::mit_welt(|w| {
+            if w.direkt_redraw_aktiv {
+                modus_gewechselt = true;
+                return false;
+            }
             let mut hoehe = 0usize;
             for bild in streifen.iter() {
                 if bild.w != w.w as usize || bild.h == 0
@@ -1542,13 +1865,75 @@ pub fn foto_streifen(streifen: &mut [Puffer]) -> bool {
                 return false;
             }
             let mut y = 0;
-            for bild in streifen {
+            for bild in &mut *streifen {
                 w.komponieren_streifen(bild, y);
                 y += bild.h;
             }
             true
         })
-    })
+    });
+    if modus_gewechselt { return foto_streifen(streifen); }
+    ergebnis
+}
+
+/// Compose one consistent snapshot through a reusable strip. The callback
+/// runs under the world lock in buffered mode and must not call kernel
+/// functions or block in that mode. Direct mode uses a pinned frame instead.
+pub fn foto_streifen_mit<E>(
+    streifen: &mut Puffer,
+    erwartete_hoehe: usize,
+    mut ausgabe: impl FnMut(&Puffer) -> Result<(), E>,
+) -> Result<bool, E> {
+    match direkt_aufnahme() {
+        Ok(Some(aufnahme)) => {
+            if streifen.w != aufnahme.breite || erwartete_hoehe != aufnahme.hoehe
+                || streifen.h == 0 || streifen.h > aufnahme.hoehe
+                || streifen.w.checked_mul(streifen.h) != Some(streifen.px.len())
+            {
+                return Ok(false);
+            }
+            let hoehe = streifen.h;
+            for y in (0..aufnahme.hoehe).step_by(hoehe) {
+                streifen.h = hoehe.min(aufnahme.hoehe - y);
+                aufnahme.kopiere(&mut streifen.px, y, streifen.h);
+                let result = ausgabe(streifen);
+                streifen.h = hoehe;
+                result?;
+            }
+            return Ok(true);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            debug_text(&format!("Direct screenshot failed: {e}"));
+            return Ok(false);
+        }
+    }
+    let mut modus_gewechselt = false;
+    let ergebnis = kern_abschnitt(|| {
+        fenster::mit_welt(|w| {
+            if w.direkt_redraw_aktiv {
+                modus_gewechselt = true;
+                return Ok(false);
+            }
+            if streifen.w != w.w as usize || erwartete_hoehe != w.h as usize
+                || streifen.h == 0 || streifen.h > w.h as usize
+                || streifen.w.checked_mul(streifen.h) != Some(streifen.px.len())
+            {
+                return Ok(false);
+            }
+            let hoehe = streifen.h;
+            for y in (0..w.h as usize).step_by(hoehe) {
+                streifen.h = hoehe.min(w.h as usize - y);
+                w.komponieren_streifen(streifen, y);
+                let result = ausgabe(streifen);
+                streifen.h = hoehe;
+                result?;
+            }
+            Ok(true)
+        })
+    });
+    if modus_gewechselt { debug_text("Screenshot interrupted by switch to direct mode"); }
+    ergebnis
 }
 
 /// Gibt ein vollständiges Bild in Streifen aus, ohne einen Vollbildpuffer
@@ -1728,8 +2113,31 @@ fn kopiere_bereiche(puffer: &mut [Puffer; 2], von: usize, bereiche: &[Clip]) {
 
 /// Bildschirmfoto als 0x00RRGGBB-Pixel (Tests, `bildschirmfoto.py`).
 pub fn foto() -> (usize, usize, Vec<u32>) {
+    match direkt_aufnahme() {
+        Ok(Some(aufnahme)) => {
+            let mut px = Vec::with_capacity(aufnahme.breite * aufnahme.hoehe);
+            let pixel = aufnahme.bild.pixel();
+            let flip = aufnahme.bild.flip();
+            for y in 0..aufnahme.hoehe {
+                for x in 0..aufnahme.breite {
+                    let i = if flip {
+                        x * aufnahme.hoehe + aufnahme.hoehe - 1 - y
+                    } else {
+                        (aufnahme.breite - 1 - x) * aufnahme.hoehe + y
+                    };
+                    px.push(crate::grafik::von565(pixel[i]));
+                }
+            }
+            return (aufnahme.breite, aufnahme.hoehe, px);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            debug_text(&format!("Direct screenshot failed: {e}"));
+            return (0, 0, Vec::new());
+        }
+    }
     let mut p = Puffer::neu(1, 1, 0);
-    komponieren(&mut p, true);
+    if !komponieren(&mut p, true) { return foto(); }
     let px = p.px.iter().map(|&c| crate::grafik::von565(c)).collect();
     (p.w, p.h, px)
 }

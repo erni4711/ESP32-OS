@@ -11,6 +11,44 @@ use std::time::Duration;
 unsafe extern "C" {
     fn esp32os_speicher_merken(intern: u32, intern_block: u32, psram: u32, psram_block: u32, sekunden: u32);
     fn esp32os_speicherbericht();
+    fn esp32os_ptr_in_psram(pointer: *const u8) -> bool;
+    fn esp32os_psram_segments(text: *mut usize, rodata: *mut usize, bss: *mut usize);
+}
+
+/// Snapshot fields are sampled independently while the system is running.
+pub fn psram_karte() -> String {
+    let caps = sys::MALLOC_CAP_SPIRAM;
+    // SAFETY: read-only ESP-IDF queries.
+    let (physical, heap, free, largest) = unsafe {
+        (
+            sys::esp_psram_get_size(),
+            sys::heap_caps_get_total_size(caps),
+            sys::heap_caps_get_free_size(caps),
+            sys::heap_caps_get_largest_free_block(caps),
+        )
+    };
+    let pool = crate::kern_board::pool_stand_bytes();
+    let display = crate::display::psram_framebuffer_bytes();
+    let (windows, window_count) = kern::fenster::fensterstatistik_wo(|pointer| {
+        // SAFETY: checks the address without dereferencing it.
+        unsafe { esp32os_ptr_in_psram(pointer) }
+    });
+    let native = kern::native::executable_psram_bytes();
+    let mut text = 0;
+    let mut rodata = 0;
+    let mut bss = 0;
+    // SAFETY: the C helper writes the three valid out-parameters.
+    unsafe { esp32os_psram_segments(&mut text, &mut rodata, &mut bss) };
+    let pool_bytes = pool.map_or(0, |(_, _, total)| total);
+    let other = kern::memory_stats::unattributed(heap, free, &[pool_bytes, display, windows, native])
+        .map_or_else(|| "unavailable".to_string(), |v| v.to_string());
+    let nonheap = physical.checked_sub(heap).map_or_else(|| "unavailable".to_string(), |v| v.to_string());
+    let pool_text = pool.map_or_else(|| "absent".to_string(), |(free, largest, total)| format!("{total}/{free}/{largest}"));
+    format!(
+        "PSRAM-MAP bytes physical={physical} heap_total={heap} heap_free={free} heap_largest={largest} nonheap={nonheap} \
+         pool_total/free/largest={pool_text} display_pixels={display} window_pixels={windows} windows={window_count} \
+         native_images={native} heap_other_est={other} xip_text_mapped={text} xip_rodata_mapped={rodata} ext_bss={bss}"
+    )
 }
 
 /// Speicherstand in KB: (intern frei, intern Block, PSRAM frei, PSRAM Block).
@@ -58,7 +96,7 @@ pub fn starten() {
     let berichte: Vec<u64> = option_env!("ESP32OS_SPEICHERBERICHT")
         .map(|s| s.split(',').filter_map(|t| t.trim().parse().ok()).collect())
         .unwrap_or_default();
-    let ok = crate::update::psram_faden(c"speicherwacht", 6 * 1024, move || {
+    let ok = crate::update::psram_faden(c"speicherwacht", 10 * 1024, move || {
         let beginn = crate::hw::now_us() as u64;
         let mut n: u64 = 0;
         #[cfg(esp32os_heap_trace)]
@@ -72,6 +110,7 @@ pub fn starten() {
             // (Desktop steht, WLAN da, Autopilot noch nicht begonnen)
             if n % 30 == 0 || s == 20 {
                 log::info!("{}", zeile(s));
+                log::info!("{}", psram_karte());
             }
             // M4-Lecksuche (Build `ESP32OS_HEAP_TRACE`): Spur ab 60 s (Desktop
             // ruht), Ausgabe nach `ESP32OS_HEAPSPUR_ENDE` s (Ende einer

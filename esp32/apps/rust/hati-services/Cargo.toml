@@ -1,0 +1,14 @@
+[package]
+name = "hati-services"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["experimental-rest-snapshot"]
+experimental-rest-snapshot = []
+experimental-gallery = []
+
+[dependencies]
+esp32os-app = { path = "../esp32os-app" }
+hati-core = { path = "../../../hati-core" }

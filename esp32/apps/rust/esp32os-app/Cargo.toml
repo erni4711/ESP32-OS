@@ -3,3 +3,9 @@ name = "esp32os-app"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+
+[features]
+allocation-stats = []
+
+[dependencies]
+esp32os-http-wire = { path = "../../../http-wire" }

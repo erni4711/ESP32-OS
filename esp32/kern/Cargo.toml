@@ -10,9 +10,11 @@ publish = false
 esphome-ota = ["dep:md-5", "dep:sha2", "dep:subtle"]
 
 [dependencies]
+esp32os-http-wire = { path = "../http-wire" }
 md-5 = { version = "0.10", optional = true }
 sha2 = { version = "0.10", optional = true }
 subtle = { version = "2", optional = true }
 
 [dev-dependencies]
+esp32os-app = { path = "../apps/rust/esp32os-app" }
 spatz = { path = "../../spatz" }

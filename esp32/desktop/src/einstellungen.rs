@@ -42,6 +42,9 @@ pub const WLAN_ZEILEN: usize = 4;
 pub const UPDATE_SUCHEN: u32 = 160;
 pub const UPDATE_INSTALLIEREN: u32 = 161;
 pub const FTP: u32 = 162;
+pub const BROWSER: u32 = 164;
+#[cfg(feature = "experimental-hati-eapps")]
+pub const HATI_ADMIN: u32 = 165;
 #[cfg(feature = "esphome-ota")]
 pub const OTA_PASSWORD: u32 = 163;
 
@@ -119,7 +122,10 @@ struct Zustand {
     /// System (U1): gefundene neuere Version, Stand der Suche/Installation.
     update: Option<kern::aktualisierung::Freigabe>,
     update_text: String,
+    foto_pid: Option<u32>,
 }
+
+static FOTO_STATUS: crate::Textmerker = crate::Textmerker::neu();
 
 fn text(x: i32, y: i32, s: &str, farbe: u32) {
     // nicht über den rechten Fensterrand (lange Fehlertexte beim Update)
@@ -327,8 +333,16 @@ fn zeichnen(z: &Zustand) {
                 }
             }
             let an = crate::ftp::ENABLED.load(Relaxed);
-            knopf(FTP, 20, 214, 200, 42, if an { BLAU } else { 0xD8D8D8 },
-                if an { t("FTP: on", "FTP: an") } else { t("FTP: off", "FTP: aus") }, if an { 0xFFFFFF } else { 0 });
+            knopf(
+                FTP,
+                20,
+                214,
+                200,
+                42,
+                if an { BLAU } else { 0xD8D8D8 },
+                if an { t("FTP: on (saved)", "FTP: an (gespeichert)") } else { t("FTP: off", "FTP: aus") },
+                if an { 0xFFFFFF } else { 0 },
+            );
             let status = match crate::ftp::STATUS.load(Relaxed) {
                 crate::ftp::READY => {
                     let [a, b, c, d] = kern::wlan::zustand().ip;
@@ -385,6 +399,15 @@ fn zeichnen(z: &Zustand) {
                 };
                 knopf(OTA_PASSWORD, 20, 220, 300, 32, 0xD8D8D8, label, 0x202020);
             }
+            let browser = konfig::BROWSER_NAECHSTER_START.load(Relaxed);
+            let label = if browser {
+                t("Browser: on (restart)", "Browser: an (Neustart)")
+            } else {
+                t("Browser: off (restart)", "Browser: aus (Neustart)")
+            };
+            knopf(BROWSER, 330, 220, 290, 32, if browser { BLAU } else { 0xD8D8D8 }, label, if browser { 0xFFFFFF } else { 0 });
+            #[cfg(feature = "experimental-hati-eapps")]
+            knopf(HATI_ADMIN, 20, 260, 300, 32, 0xD8D8D8, t("Start HATi Admin", "HATi Admin starten"), 0x202020);
         }
         Seite::Sprache => {
             let s = kern::sprache::aktuell();
@@ -413,6 +436,110 @@ fn wlan_neu(z: &mut Zustand, l: &crate::wlan::Liste) {
 
 fn gespeichert(ok: bool) -> String {
     if ok { String::new() } else { t("Could not save the setting", "Einstellung nicht gespeichert").to_string() }
+}
+
+#[cfg(feature = "experimental-hati-eapps")]
+fn hati_admin_starten() -> String {
+    const ENDPOINT: &str = "hati.admin.experimental";
+
+    match kern::native_ipc_discover(ENDPOINT, 1) {
+        Ok(_) => return t("HATi Admin is already running.", "HATi Admin läuft bereits.").to_string(),
+        Err(kern::NATIVE_IPC_NO_PEER) => {}
+        Err(error) => {
+            sys::debug_text(&format!("HATi Admin endpoint: {error}"));
+            return t("Could not check HATi Admin status; see log.", "HATi Admin-Status nicht lesbar; siehe Log.").to_string();
+        }
+    }
+
+    let apps = match crate::apps::discover() {
+        Ok(apps) => apps,
+        Err(error) => {
+            sys::debug_text(&format!("HATi Admin app scan: {error}"));
+            return format!("{}: {error}", t("Could not find HATi Admin", "HATi Admin nicht gefunden"));
+        }
+    };
+    let Some(app) = apps.iter().find(|app| app.name.eq_ignore_ascii_case("hati-admin.eapp")) else {
+        return t(
+            "Install hati-admin.eapp in /sys/apps or the SD apps folder.",
+            "hati-admin.eapp unter /sys/apps oder im SD-Apps-Ordner installieren.",
+        )
+        .to_string();
+    };
+
+    if let Err((stage, error)) = crate::shell::hati_eapps_services_sicherstellen() {
+        sys::debug_text(&format!("HATi Admin: {stage} failed ({error})"));
+        return format!("{}: {stage} ({error})", t("Could not start HATi Services", "HATi Services konnte nicht starten"));
+    }
+
+    let pid = kern::datei::starten(&app.path, "");
+    if pid <= 0 {
+        return crate::dateimanager::startfehler(&app.name, pid);
+    }
+    let pid = pid as u32;
+    for _ in 0..100 {
+        match kern::native_ipc_discover(ENDPOINT, 1) {
+            Ok(owner) if owner == pid => return t("HATi Admin started.", "HATi Admin gestartet.").to_string(),
+            Ok(_) => return t("HATi Admin is already running.", "HATi Admin läuft bereits.").to_string(),
+            Err(kern::NATIVE_IPC_NO_PEER) if kern::ende_von(pid).is_none() => sys::warten(10),
+            Err(kern::NATIVE_IPC_NO_PEER) => {
+                return t("HATi Admin stopped before becoming ready.", "HATi Admin wurde vor dem Start beendet.").to_string();
+            }
+            Err(error) => {
+                sys::debug_text(&format!("HATi Admin endpoint: {error}"));
+                return t("Could not start HATi Admin; see log.", "HATi Admin konnte nicht starten; siehe Log.").to_string();
+            }
+        }
+    }
+    t("HATi Admin startup timed out.", "Zeitüberschreitung beim Start von HATi Admin.").to_string()
+}
+
+fn hintergrundfoto_starten(z: &mut Zustand, pfad: &str) {
+    if pfad.chars().count() > 256 {
+        z.meldung = t("File path is too long.", "Dateipfad ist zu lang.").to_string();
+        return;
+    }
+    FOTO_STATUS.setzen("");
+    let pid = kern::datei::starten("/sys/hintergrundfoto", pfad);
+    if pid > 0 {
+        z.foto_pid = Some(pid as u32);
+        z.meldung = t("Loading wallpaper...", "Lade Hintergrundbild...").to_string();
+    } else {
+        z.meldung = crate::dateimanager::startfehler(t("Wallpaper", "Hintergrundbild"), pid);
+    }
+}
+
+fn hintergrundfoto_fertigstellen(z: &mut Zustand) {
+    let Some(pid) = z.foto_pid else { return };
+    if kern::ende_von(pid).is_none() {
+        return;
+    }
+    let status = FOTO_STATUS.holen();
+    if !status.is_empty() {
+        z.meldung = status;
+    } else {
+        z.meldung = t("Could not load wallpaper.", "Hintergrundbild konnte nicht geladen werden.").to_string();
+    }
+    z.foto_pid = None;
+}
+
+pub fn hintergrundfoto_programm() {
+    let pfad = kern::argumente();
+    let status = match crate::bildbetrachter::laden(&pfad) {
+        Ok(bilder) if !bilder.is_empty() => {
+            let (w, h) = crate::shell::bildschirm();
+            if konfig::hintergrund_vorbereiten(&bilder[0], w as u32, h as u32)
+                && konfig::hintergrund_setzen(Hintergrund::Bild(pfad))
+            {
+                t("Wallpaper saved", "Hintergrundbild gespeichert").to_string()
+            } else {
+                gespeichert(false)
+            }
+        }
+        Ok(_) => gespeichert(false),
+        Err(fehler) => fehler,
+    };
+    FOTO_STATUS.setzen(&status);
+    sys::ende()
 }
 
 #[cfg(feature = "esphome-ota")]
@@ -472,10 +599,12 @@ pub fn programm() {
         wlan: Default::default(),
         update: None,
         update_text: String::new(),
+        foto_pid: None,
     };
     sys::maske(0x07);
     let mut wlan_zustand = kern::wlan::zustand();
     loop {
+        hintergrundfoto_fertigstellen(&mut z);
         // WLAN: erstes Öffnen sucht Netze
         if z.seite == Seite::Wlan && !z.wlan.gesucht && kern::wlan::vorhanden() {
             zeichnen(&z);
@@ -486,11 +615,15 @@ pub fn programm() {
         }
         // Datum/Zeit-Seite: „Jetzt“ jede Sekunde aktuell halten; WLAN-Seite:
         // Zustand (Verbindung, Signal) alle 0,5 s prüfen
-        let e = match z.seite {
-            Seite::Zeit => sys::warte_ereignis_max(100),
-            Seite::Wlan => sys::warte_ereignis_max(50),
-            Seite::Speicher => sys::warte_ereignis_max(100),
-            _ => sys::warte_ereignis(),
+        let e = if z.foto_pid.is_some() {
+            sys::warte_ereignis_max(100)
+        } else {
+            match z.seite {
+                Seite::Zeit => sys::warte_ereignis_max(100),
+                Seite::Wlan => sys::warte_ereignis_max(50),
+                Seite::Speicher => sys::warte_ereignis_max(100),
+                _ => sys::warte_ereignis(),
+            }
         };
         match e {
             0 if z.seite == Seite::Wlan => {
@@ -547,7 +680,11 @@ pub fn programm() {
                     NTP => z.meldung = gespeichert(konfig::ntp_setzen(!kern::zeit::ntp_an())),
                     FTP if z.seite == Seite::Speicher => {
                         let an = !crate::ftp::ENABLED.load(Relaxed);
-                        crate::ftp::ENABLED.store(an, Relaxed);
+                        let ok = konfig::ftp_aktiv_setzen(an);
+                        if ok {
+                            crate::ftp::ENABLED.store(an, Relaxed);
+                        }
+                        z.meldung = gespeichert(ok);
                     }
                     DREHEN => z.meldung = gespeichert(konfig::gedreht_setzen(!konfig::GEDREHT.load(Relaxed))),
                     TASKLEISTE_SPEICHER => z.meldung = gespeichert(konfig::taskleiste_speicher_setzen(!konfig::TASKLEISTE_SPEICHER.load(Relaxed))),
@@ -562,15 +699,11 @@ pub fn programm() {
                     id if (VERLAUF..VERLAUF + VERLAEUFE.len() as u32).contains(&id) => {
                         z.meldung = gespeichert(konfig::hintergrund_setzen(Hintergrund::Verlauf((id - VERLAUF) as usize)));
                     }
+                    BILD if z.foto_pid.is_some() => {}
                     BILD => {
                         let start = if kern::datei::speicherplatz("/sd0/1").is_some() { "/sd0/1" } else { "/rd/1" };
                         if let Some(p) = kolibri::dialog::datei_dialog(kolibri::dialog::Modus::Oeffnen, start, "", (420, 300), (100, 10)) {
-                            let (sw, sh) = crate::shell::bildschirm();
-                            z.meldung = match crate::bildbetrachter::laden(&p) {
-                                Ok(v) if konfig::hintergrund_vorbereiten(&v[0], sw as u32, sh as u32) => gespeichert(konfig::hintergrund_setzen(Hintergrund::Bild(p))),
-                                Ok(_) => gespeichert(false),
-                                Err(f) => f,
-                            };
+                            hintergrundfoto_starten(&mut z, &p);
                         }
                     }
                     id if (AUS..AUS + konfig::AUS_WAHL.len() as u32).contains(&id) => {
@@ -601,6 +734,20 @@ pub fn programm() {
                     }
                     #[cfg(feature = "esphome-ota")]
                     OTA_PASSWORD if z.seite == Seite::System => z.meldung = ota_password_einstellen(),
+                    BROWSER if z.seite == Seite::System => {
+                        let an = !konfig::BROWSER_NAECHSTER_START.load(Relaxed);
+                        z.meldung = if konfig::browser_setzen(an) {
+                            t("Restart to apply the browser setting.", "Neustart für Browser-Einstellung nötig.").to_string()
+                        } else {
+                            gespeichert(false)
+                        };
+                    }
+                    #[cfg(feature = "experimental-hati-eapps")]
+                    HATI_ADMIN if z.seite == Seite::System => {
+                        z.meldung = t("Starting HATi Admin...", "Starte HATi Admin...").to_string();
+                        zeichnen(&z);
+                        z.meldung = hati_admin_starten();
+                    }
                     UPDATE_INSTALLIEREN => {
                         if let Some(f) = z.update.clone() {
                             let laden = t("Downloading", "Lade");

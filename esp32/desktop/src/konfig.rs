@@ -20,6 +20,9 @@ pub static HELLIGKEIT: AtomicU8 = AtomicU8::new(8);
 pub static GEDREHT: AtomicBool = AtomicBool::new(false);
 /// Freien PSRAM in der Taskleiste anzeigen.
 pub static TASKLEISTE_SPEICHER: AtomicBool = AtomicBool::new(false);
+/// Browser-Zustand für den aktuellen und den nächsten Start.
+pub static BROWSER_AKTIV: AtomicBool = AtomicBool::new(true);
+pub static BROWSER_NAECHSTER_START: AtomicBool = AtomicBool::new(true);
 /// Lautstärke 0..=10 (Desktop schickt sie an den Synth).
 pub static LAUTSTAERKE: AtomicU8 = AtomicU8::new(6);
 /// Probeton nach dem Ändern der Lautstärke.
@@ -173,6 +176,14 @@ pub fn hati_autostart_setzen(an: bool) -> bool {
     speichern("hati_autostart", if an { "1" } else { "0" })
 }
 
+#[cfg(feature = "experimental-hati-eapps")]
+pub(crate) fn hati_autostart_geprueft() -> Result<bool, i32> {
+    match libini::lesen_geprueft(DATEI, SEKTION, "hati_autostart").map_err(|_| -9)? {
+        None => Ok(false),
+        Some(value) => value.trim().parse::<i64>().map(|value| value != 0).map_err(|_| -33),
+    }
+}
+
 #[cfg(feature = "hati")]
 pub fn hati_home_assistant() -> Result<Option<(String, String)>, serde_json::Error> {
     let Some(value) = lesen("hati_home_assistant") else {
@@ -194,10 +205,7 @@ static HATI_ADMIN_PIN_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(feature = "hati")]
 pub fn hati_admin_pin_code(pin: &str) -> Option<u32> {
-    if !(4..=8).contains(&pin.len()) || !pin.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    Some(((pin.len() as u32) << 27) | pin.parse::<u32>().ok()?)
+    hati_core::admin::pin_code(pin)
 }
 
 #[cfg(feature = "hati")]
@@ -245,6 +253,66 @@ pub fn hati_admin_fingerprint_setzen(fingerprint: &str) -> bool {
     ist_sha256_hex(fingerprint) && speichern("hati_admin_fingerprint", fingerprint)
 }
 
+/// Call only after selecting the eapp implementation and stopping all other
+/// HATi readers and writers. The fallback must not run while it is registered.
+#[cfg(feature = "hati")]
+pub fn hati_eapp_storage_registrieren() -> Result<(), i32> {
+    if !cfg!(feature = "experimental-hati-eapps") {
+        return Err(kern::native::UNSUPPORTED);
+    }
+    kern::native_storage::register_with_settings(
+        "hati", "/sys/hati",
+        kern::native_storage::Settings { read: hati_eapp_setting_read, write: hati_eapp_setting_write },
+    )
+}
+
+#[cfg(feature = "hati")]
+fn hati_eapp_setting_read(name: &str, output: &mut [u8]) -> Result<Option<usize>, i32> {
+    if !matches!(name, "hati_autostart" | "hati_home_assistant" | "hati_admin_pin" | "hati_admin_fingerprint") {
+        return Err(-33);
+    }
+    let value = libini::lesen_geprueft(DATEI, SEKTION, name).map_err(|_| -9)?;
+    let Some(value) = value else { return Ok(None) };
+    if value.len() > output.len() { return Err(-37); }
+    output[..value.len()].copy_from_slice(value.as_bytes());
+    Ok(Some(value.len()))
+}
+
+#[cfg(feature = "hati")]
+fn hati_eapp_setting_write(name: &str, value: &[u8]) -> Result<(), i32> {
+    let value = core::str::from_utf8(value).map_err(|_| -33)?;
+    let saved = match name {
+        "hati_autostart" => match value {
+            "0" => hati_autostart_setzen(false),
+            "1" => hati_autostart_setzen(true),
+            _ => return Err(-33),
+        },
+        "hati_home_assistant" => {
+            let (url, token): (String, String) = serde_json::from_str(value).map_err(|_| -33)?;
+            if !(url.is_empty() && token.is_empty())
+                && (hati_core::settings::normalize_ha_base_url(&url).as_deref() != Some(&url)
+                    || token.is_empty() || !hati_core::settings::valid_ha_token(&token))
+            {
+                return Err(-33);
+            }
+            hati_home_assistant_setzen(&url, &token)
+        }
+        "hati_admin_pin" => {
+            let pin = if value == "off" { None } else {
+                if hati_admin_pin_code(value).is_none() { return Err(-33); }
+                Some(value)
+            };
+            return hati_admin_pin_setzen(pin).map_err(|_| -9);
+        }
+        "hati_admin_fingerprint" => {
+            if !ist_sha256_hex(value) { return Err(-33); }
+            hati_admin_fingerprint_setzen(value)
+        }
+        _ => return Err(-33),
+    };
+    if saved { Ok(()) } else { Err(-9) }
+}
+
 #[cfg(feature = "hati")]
 fn ist_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -285,6 +353,8 @@ pub fn laden() {
     }
     GEDREHT.store(zahl("rotate_180").is_some_and(|d| d != 0), Ordering::Relaxed);
     TASKLEISTE_SPEICHER.store(zahl("taskbar_memory").is_some_and(|d| d != 0), Ordering::Relaxed);
+    let browser = zahl("browser_enabled").is_none_or(|d| d != 0);
+    BROWSER_NAECHSTER_START.store(browser, Ordering::Relaxed);
     if let Some(v) = zahl("volume") {
         LAUTSTAERKE.store(v.clamp(0, 10) as u8, Ordering::Relaxed);
     }
@@ -361,6 +431,28 @@ pub fn taskleiste_speicher_setzen(an: bool) -> bool {
     speichern("taskbar_memory", if an { "1" } else { "0" })
 }
 
+pub fn browser_setzen(an: bool) -> bool {
+    if !speichern("browser_enabled", if an { "1" } else { "0" }) {
+        return false;
+    }
+    BROWSER_NAECHSTER_START.store(an, Ordering::Relaxed);
+    true
+}
+
+pub fn browser_beim_start_uebernehmen() {
+    BROWSER_AKTIV.store(BROWSER_NAECHSTER_START.load(Ordering::Relaxed), Ordering::Relaxed);
+}
+
+/// FTP-Server aktivieren; der Standard ist aus.
+pub fn ftp_aktiv() -> bool {
+    zahl("ftp_enabled").is_some_and(|wert| wert != 0)
+}
+
+/// FTP-Server dauerhaft aktivieren oder deaktivieren.
+pub fn ftp_aktiv_setzen(an: bool) -> bool {
+    speichern("ftp_enabled", if an { "1" } else { "0" })
+}
+
 pub fn lautstaerke_setzen(v: u8) -> bool {
     let v = v.min(10);
     LAUTSTAERKE.store(v, Ordering::Relaxed);
@@ -427,6 +519,72 @@ pub fn bildschirm_aus_setzen(s: u32) -> bool {
     speichern("screen_off", &s.to_string())
 }
 
+pub fn native_device_registrieren() {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        if !kern::native_device::register(kern::native_device::Adapter {
+            read: native_device_read, write: native_device_write,
+        }) {
+            kern::sys::debug_text("Native app: device adapter was already registered");
+        }
+    });
+}
+
+fn native_device_read(key: u32) -> Result<i32, i32> {
+    use kern::native_device as device;
+    Ok(match key {
+        device::LANGUAGE => i32::from(sprache::aktuell() == Sprache::Deutsch),
+        device::WIFI_CONNECTED => i32::from(kern::wlan::zustand().verbunden),
+        device::BATTERY_PERCENT => i32::from(AKKU.load(Ordering::Relaxed)),
+        device::BRIGHTNESS => i32::from(HELLIGKEIT.load(Ordering::Relaxed)),
+        device::SCREEN_TIMEOUT => i32::try_from(BILDSCHIRM_AUS.load(Ordering::Relaxed)).map_err(|_| -33)?,
+        #[cfg(feature = "experimental-hati-eapps")]
+        device::HATI_AUTOSTART => i32::from(hati_autostart_geprueft()?),
+        device::WIFI_IPV4 => {
+            let state = kern::wlan::zustand();
+            if state.verbunden { u32::from_be_bytes(state.ip) as i32 } else { 0 }
+        }
+        device::WIFI_RSSI | device::WIFI_CHANNEL => {
+            let state = kern::wlan::zustand();
+            if !state.verbunden { return Err(-5); }
+            if key == device::WIFI_RSSI { state.rssi } else { i32::from(state.kanal) }
+        }
+        device::INTERNAL_FREE_KIB | device::INTERNAL_TOTAL_KIB |
+        device::PSRAM_FREE_KIB | device::PSRAM_TOTAL_KIB => {
+            let memory = crate::taskmanager::speicher_status().ok_or(-34)?;
+            let bytes = match key {
+                device::INTERNAL_FREE_KIB => memory[0].0,
+                device::INTERNAL_TOTAL_KIB => memory[0].1,
+                device::PSRAM_FREE_KIB => memory[1].0,
+                _ => memory[1].1,
+            };
+            i32::try_from(bytes / 1024).map_err(|_| -33)?
+        }
+        _ => return Err(-33),
+    })
+}
+
+fn native_device_write(key: u32, value: i32) -> Result<(), i32> {
+    use kern::native_device as device;
+    let saved = match key {
+        device::LANGUAGE => match value {
+            0 => sprache_setzen(Sprache::Englisch),
+            1 => sprache_setzen(Sprache::Deutsch),
+            _ => return Err(-33),
+        },
+        device::BRIGHTNESS if (1..=10).contains(&value) => helligkeit_setzen(value as u8),
+        device::SCREEN_TIMEOUT if value >= 0 && AUS_WAHL.contains(&(value as u32)) =>
+            bildschirm_aus_setzen(value as u32),
+        #[cfg(feature = "experimental-hati-eapps")]
+        device::HATI_AUTOSTART if matches!(value, 0 | 1) => hati_autostart_setzen(value == 1),
+        device::REBOOT if value == 1 => {
+            return if crate::shell::neustart_anfordern() { Ok(()) } else { Err(-34) };
+        }
+        _ => return Err(-33),
+    };
+    if saved { Ok(()) } else { Err(-9) }
+}
+
 pub fn ruhe_nach_setzen(s: u32) -> bool {
     RUHE_NACH.store(s, Ordering::Relaxed);
     speichern("sleep_after", &s.to_string())
@@ -448,7 +606,7 @@ pub fn hintergrund() -> Hintergrund {
 
 /// Vorbereitetes Hintergrundbild: halbe Bildschirmgrösse in RGB565 (Kopf:
 /// Breite, Höhe als u32 LE). 320×180 = 115 KB – die interne Partition hat
-/// nur 1 MB (bis B0); `@icon` vergrössert es beim Zeichnen.
+/// nur 1 MB (bis B0); `@icon` skaliert es beim Zeichnen aus dieser Quelle.
 pub const HG_DATEI: &str = "/sys/settings/wallpaper.rgb";
 
 /// Bild füllend auf halbe Bildschirmgrösse bringen und speichern.

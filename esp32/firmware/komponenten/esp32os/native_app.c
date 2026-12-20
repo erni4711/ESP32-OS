@@ -22,11 +22,14 @@ int esp32os_app_supported(void)
 void *esp32os_app_alloc(size_t size)
 {
     const uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
-    if (size == 0 || size > 128 * 1024 ||
-        heap_caps_get_free_size(MALLOC_CAP_SPIRAM) < size + 512 * 1024) {
+    if (size == 0 || size > 256 * 1024) {
         return NULL;
     }
-    return heap_caps_aligned_alloc(128, (size + 127) & ~(size_t)127, caps);
+    const size_t aligned = (size + 127) & ~(size_t)127;
+    if (heap_caps_get_free_size(MALLOC_CAP_SPIRAM) < aligned + 512 * 1024) {
+        return NULL;
+    }
+    return heap_caps_aligned_alloc(128, aligned, caps);
 }
 
 void esp32os_app_free(void *pointer)

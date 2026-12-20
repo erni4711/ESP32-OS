@@ -7,6 +7,24 @@ When Wi-Fi is connected, `http://<device-ip>/screenshot` (also
 endpoint is always enabled, unencrypted, and unauthenticated**: anyone who can
 reach the device can view sensitive screen contents. Use only on a trusted
 network; it is independent of the FTP and HATi admin access settings.
+If a full RGB565 snapshot does not fit, capture falls back to a bounded
+512 KiB lossless run buffer in 32 KiB blocks and one 16-row strip. Screen updates pause while
+that consistent frame is captured; PNG encoding and network transfer happen
+afterward. The fallback retains the normal system and encoder reserves and
+returns HTTP 503 if memory is insufficient or the image exceeds the run buffer.
+It is not a guarantee that every complex image can be captured in low memory.
+
+The serial memory monitor also logs `PSRAM-MAP` in bytes every 30 seconds.
+It reports physical and heap sizes, the shared pool, display and PSRAM window
+pixel payloads, native executable image payloads, and an estimated remaining
+heap allocation. Samples are taken independently, so the estimate can be
+unavailable or change during concurrent allocations. It includes allocator
+overhead and unclassified allocations; when the pool is absent it also includes
+program allocations made directly from the heap. `nonheap` is physical PSRAM
+outside registered PSRAM heaps, not a measurement of firmware code alone.
+Mapped XIP segment sizes and external BSS are reported separately and may
+overlap the heap or `nonheap` due to alignment and mapping; do not add them to
+the other figures. No per-task heap tracking is enabled by this report.
 
 ## Boards
 
@@ -65,6 +83,14 @@ $env:ESP32OS_NATIVE_LCD_X = '1'
 $env:ESP32OS_DIRECT_LCD_X = '1'
 .\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os -NurBauen
 ```
+
+The separate `ESP32OS_BUFFERLOS_LCD_X=1` build flag selects an unfinished,
+host-tested direct-window renderer instead of the strip compositor. It removes
+window pixel buffers while retaining the three display buffers, but has not
+been validated on hardware and must not be deployed as a production build.
+Apps need to redraw their complete visible contents on a redraw event; older
+apps are best-effort and may leave artifacts. Without this flag the existing
+renderer is unchanged.
 
 For the experimental HATi fullscreen preview, add `-HatiPreview` to that
 build-only command. Launch **HATi panel preview** from the app menu. A Settings
@@ -138,19 +164,52 @@ causes an error, not a fallback. The Home Assistant server must actually provide
 HTTPS when using the CA. Never copy the CA private
 key to the panel. Anonymous FTP can replace the CA file while enabled, allowing
 an attacker to impersonate Home Assistant and steal its token; enable FTP
-only briefly on a trusted network and disable it after provisioning.
+only on a trusted network and disable it after provisioning.
 
+The admin page separates Tiles, Folders and Home Assistant into tabs. Selecting
+a named folder loads its grid automatically; unsaved tile edits require
+confirmation before switching. Select an existing or empty cell in the 7-by-5
+grid to edit it, or drag an existing tile to an unoccupied position. Position
+and size can also be edited with the form, including by keyboard. Save buttons
+are enabled when their settings change and apply the current form before saving.
+The background color picker updates the grid preview immediately; the change
+is persisted only when the tile grid is saved.
+The grid is schematic: colors follow the stored values and common icons use
+local approximations; other icon names are shown as text. Imported HATi colors
+with the explicit-color flag appear in the editor but are not yet rendered by
+ESP32-OS. Saving unrelated fields preserves those colors.
 The tile editor can add and edit empty, sensor, scene, switch/light, climate, folder,
-settings, home, clock and text tiles, including their position and size. Select **Apply
-tile to JSON**, then **Save tiles**; reopen the preview or navigate away and
-back to reload a saved grid. Clock controls cover time/date formats,
+settings, home, clock and text tiles, including their position and size. Select
+**Save tiles**; reopen the preview or navigate away and
+back to reload a saved grid. Folder tiles select their destination by folder
+name and ID, including unnamed folder slots. Clock controls cover time/date formats,
 alignment, font sizes, weekday, shadow and battery; text tiles include a size
 selector. The preview approximates font sizes, and its automatic clock format uses
-24-hour time and DD.MM.YYYY. Folder metadata can be added or renamed in the
-browser: apply each edit, then **Save folders**. A new folder receives the
+24-hour time and DD.MM.YYYY. Weather, media, camera and WLED tiles also expose
+their Home Assistant entity ID; other type-specific settings remain in advanced
+JSON. Gallery tiles expose the slideshow interval and three sources: an SD
+folder relative to the card root (blank uses `gallery`), a Home Assistant image
+entity, or a Home Assistant Media folder ID such as
+`media-source://media_source/local/photos`. In the HATi Admin EApp, **Browse SD
+folders** and **Browse Media folders** navigate from the card root or available
+Home Assistant media sources. Select a non-root folder with **Use this folder**,
+then apply and save the tile; manual entry remains available. SD browsing
+requires firmware SD Media capability version 2. Media browsing requires an
+active Home Assistant connection and HATi Services built with
+`experimental-gallery`; this feature is disabled by default. It temporarily
+holds the Gallery lease, so another Gallery session can prevent browsing. Close
+the browser when finished; abandoned sessions expire after two minutes. The
+built-in firmware Admin explicitly reports that browsing requires the EApp.
+HATi Desktop's experimental Gallery tile
+preview and fullscreen handoff currently support SD only and require
+`/sys/apps/hati-gallery.eapp`; Home Assistant Gallery tile sources cannot yet
+be opened from Desktop. Gallery and Services support is experimental and has
+not been verified on hardware. Folder metadata can be added or renamed in the
+browser, then saved with **Save folders**. A new folder receives the
 first unused ID; adding its metadata does not create or erase its tile grid.
-Reopen the preview to reload folder names and icons. Advanced folder fields and other tile types remain
-editable as JSON. The device validates bounded JSON and preserves unknown
+Reopen the preview to reload folder names and icons. Other tile types support
+common layout, title, icon and background fields; their type-specific fields
+and advanced folder fields remain editable as JSON. The device validates bounded JSON and preserves unknown
 fields; the editor requests `GET /admin/tiles?folder=<0-9>&document=1` to
 preserve legacy grid wrappers (`GET` without `document=1` still returns the
 tile array). This is not yet HATi's full visual, tile-specific editor, and
@@ -171,6 +230,22 @@ has not been verified on hardware. A prior preview image was flashed to the
 LCD-X app slot and matched on read-back; visual tile rendering and interaction
 remain unverified on hardware. Keep `-NurBauen` for build-only checks: the script's
 OS flashing path also writes the partition table and erases `otadata`.
+
+#### Admin editor screenshots
+
+These screenshots use illustrative data, not a live device configuration.
+
+**Tiles:** select and edit tiles in the visual grid.
+
+![HATi Admin Tiles tab](../../docs/images/hati-admin-tiles.png)
+
+**Folders:** add or rename folders.
+
+![HATi Admin Folders tab](../../docs/images/hati-admin-folders.png)
+
+**Home Assistant:** configure the connection and token.
+
+![HATi Admin Home Assistant tab](../../docs/images/hati-admin-home-assistant.png)
 
 ### Optional HATi bitmap fonts
 
@@ -335,6 +410,8 @@ the sensor and retries after disconnection. Sensor operation is not yet
 verified on hardware.
 
 For anonymous FTP access, connect to Wi-Fi and enable FTP in Settings → Storage.
+That choice is saved and FTP stays enabled across restarts until switched off;
+it is off by default. Keep it enabled only on a trusted development network.
 Connect to the displayed address on port 21 using username `anonymous` (any
 password). The FTP root is internal storage (`/sys` in File Manager); the SD
 card appears under `/sdcard` when mounted. This changes previous FTP paths:

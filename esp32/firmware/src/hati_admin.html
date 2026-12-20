@@ -6,7 +6,7 @@
   <title>HATi Panel Admin</title>
   <style>
     :root { color-scheme: dark; font: 16px system-ui, sans-serif; background: #101820; color: #e7edf3; }
-    body { max-width: 960px; margin: 2rem auto; padding: 0 1rem; }
+    body { max-width: 1100px; margin: 2rem auto; padding: 0 1rem; }
     h1, h2 { color: #fff; }
     section { margin: 1rem 0; padding: 1rem; border: 1px solid #536579; border-radius: .5rem; background: #18232d; }
     label { display: block; margin: .5rem 0; }
@@ -15,11 +15,36 @@
     textarea { min-height: 16rem; font: 14px ui-monospace, monospace; }
     button { margin: .4rem .4rem .4rem 0; padding: .6rem 1rem; color: #fff; background: #315d82; border: 0; border-radius: .25rem; cursor: pointer; }
     button:hover { background: #4178a5; }
+    button:disabled { opacity: .48; cursor: not-allowed; }
+    .tabs { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: 1.25rem; border-bottom: 1px solid #536579; }
+    .tabs button { margin: 0; border-radius: .4rem .4rem 0 0; background: #243543; }
+    .tabs button[aria-selected="true"] { background: #315d82; box-shadow: inset 0 -3px #8bd1f2; }
+    .editor-layout { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(18rem, 1fr); gap: 1.25rem; align-items: start; }
+    .tile-panel { min-width: 0; }
+    @media (max-width: 760px) { .editor-layout { grid-template-columns: 1fr; } }
     .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .5rem; }
     .fields label { margin: 0; }
     .check { display: flex; align-items: center; gap: .5rem; }
     .check input { width: auto; }
+    .tile-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); grid-template-rows: repeat(5, minmax(3.5rem, 1fr)); gap: .25rem; aspect-ratio: 7 / 4; }
+    .grid-cell, .grid-tile { margin: 0; min-width: 0; padding: .25rem; overflow: hidden; }
+    .grid-cell { background: #243543; border: 1px dashed #536579; }
+    .grid-cell[aria-pressed="true"] { border-color: #f0c674; }
+    .grid-tile { position: relative; z-index: 1; background: #353535; border: 2px solid #71869b; border-radius: .45rem; overflow-wrap: anywhere; }
+    .grid-tile[aria-pressed="true"] { border-color: #f0c674; }
+    .grid-icon { display: block; font-size: clamp(1.05rem, 2.4vw, 1.8rem); line-height: 1.15; }
+    .grid-title, .grid-icon-name { display: block; font-size: .75rem; line-height: 1.2; }
+    .grid-icon-name { opacity: .8; font-size: .65rem; }
+    .grid-tile:focus-visible, .grid-cell:focus-visible { outline: 2px solid #fff; outline-offset: -2px; }
+    #tile-color { width: min(100%, 12rem); height: 3rem; padding: .2rem; cursor: pointer; }
+    #tile-color::-webkit-color-swatch-wrapper { padding: 0; }
+    #tile-color::-webkit-color-swatch { border: 0; border-radius: .15rem; }
+    #tile-color::-moz-color-swatch { border: 0; border-radius: .15rem; }
     #tile-text { min-height: 5rem; }
+    .gallery-browser { margin: .7rem 0; padding: .8rem; border: 1px solid #71869b; border-radius: .35rem; background: #101820; }
+    .gallery-browser-list { max-height: 14rem; overflow-y: auto; }
+    .gallery-browser-list button { display: block; width: 100%; margin: .2rem 0; text-align: left; overflow-wrap: anywhere; }
+    #gallery-browser-location { overflow-wrap: anywhere; }
     #message { min-height: 1.5em; color: #f0c674; white-space: pre-wrap; }
     .hint { color: #b7c5d2; }
     [hidden] { display: none !important; }
@@ -41,7 +66,12 @@
   </section>
 
   <main id="editor" hidden>
-    <section>
+    <nav class="tabs" role="tablist" aria-label="Admin configuration">
+      <button id="tab-tiles" type="button" role="tab" aria-controls="panel-tiles" aria-selected="true">Tiles</button>
+      <button id="tab-folders" type="button" role="tab" aria-controls="panel-folders" aria-selected="false" tabindex="-1">Folders</button>
+      <button id="tab-home-assistant" type="button" role="tab" aria-controls="panel-home-assistant" aria-selected="false" tabindex="-1">Home Assistant</button>
+    </nav>
+    <section id="panel-home-assistant" role="tabpanel" aria-labelledby="tab-home-assistant" hidden>
       <h2>Home Assistant</h2>
       <p class="hint">HTTPS is recommended. HTTP exposes the token and commands to the network. The token is stored unencrypted on the device and is never sent back to this page. Leave it blank to keep the current token.</p>
       <p id="ha-status" class="hint">Settings not loaded.</p>
@@ -50,13 +80,13 @@
         <input id="ha-url" type="url" maxlength="255" placeholder="https://homeassistant.example:8123" required>
         <label for="ha-token">Long-lived access token</label>
         <input id="ha-token" type="password" maxlength="255" autocomplete="new-password">
-        <button type="submit">Save Home Assistant settings</button>
+        <button id="save-ha" type="submit" disabled>Save Home Assistant settings</button>
         <button id="clear-ha" type="button">Clear saved settings</button>
       </form>
     </section>
-    <section>
+    <section id="panel-folders" role="tabpanel" aria-labelledby="tab-folders" hidden>
       <h2>Folders</h2>
-      <p class="hint">Add or rename folder metadata, then apply and save it. Folder icons are stored but not yet shown by the preview.</p>
+      <p class="hint">Add or rename folder metadata, then save it. Folder icons are stored but not yet shown by the panel preview.</p>
       <label for="folder-list">Folder</label>
       <select id="folder-list"></select>
       <button id="add-folder" type="button">Add folder</button>
@@ -65,7 +95,7 @@
         <input id="folder-name" type="text">
         <label for="folder-icon">Icon name</label>
         <input id="folder-icon" type="text">
-        <button id="apply-folder" type="button">Apply folder to JSON</button>
+        <button id="apply-folder" type="button" disabled>Apply folder</button>
       </div>
       <p id="folder-hint" class="hint"></p>
       <details>
@@ -74,14 +104,20 @@
       <textarea id="folders" spellcheck="false"></textarea>
       <button id="refresh-folders" type="button">Refresh visual editor from folder JSON</button>
       </details>
-      <button id="save-folders" type="button">Save folders</button>
+      <button id="save-folders" type="button" disabled>Save folders</button>
     </section>
-    <section>
+    <section id="panel-tiles" role="tabpanel" aria-labelledby="tab-tiles">
       <h2>Tiles</h2>
-      <label for="folder">Folder ID</label>
+      <label for="folder">Folder</label>
       <select id="folder"></select>
       <button id="load-tiles" type="button">Load folder</button>
-      <p class="hint">Select a tile to edit. Other tile types remain available in the JSON editor. Apply changes before saving.</p>
+      <p class="hint">Select a tile to edit, or drag it to an empty grid cell. Position and size can also be edited below.</p>
+      <div class="editor-layout">
+      <div class="tile-panel">
+      <div id="tile-grid" class="tile-grid" aria-label="Tile layout"></div>
+      <p class="hint">Icons without a local preview show their configured name.</p>
+      </div>
+      <div class="tile-panel">
       <label for="tile-list">Tile</label>
       <select id="tile-list"></select>
       <button id="add-tile" type="button">Add tile</button>
@@ -91,7 +127,9 @@
             <select id="tile-type">
               <option value="0">Empty</option><option value="1">Sensor</option><option value="2">Scene</option><option value="4">Folder</option><option value="5">Switch / light</option>
               <option value="7">Settings</option><option value="8">Home</option><option value="9">Clock</option><option value="10">Text</option>
-              <option value="17">Climate</option>
+              <option value="12">Weather</option><option value="14">Energy</option><option value="15">Media</option>
+              <option value="16">Animation</option><option value="17">Climate</option><option value="18">Camera</option>
+              <option value="19">Cover</option><option value="20">Darts</option><option value="21">WLED</option><option value="22">Gallery</option>
             </select>
           </label>
           <label for="tile-col">Column (0–6)<input id="tile-col" type="number" min="0" max="6" required></label>
@@ -103,7 +141,42 @@
         <input id="tile-title" type="text">
         <label for="tile-icon">Icon name</label>
         <input id="tile-icon" type="text" placeholder="mdi:home; none disables">
+        <label class="check"><input id="tile-color-default" type="checkbox"> Use default background</label>
+        <label for="tile-color">Background color</label>
+        <input id="tile-color" type="color" value="#353535">
         <p class="hint">Mapped icons appear on supported tiles when the bitmap font is installed.</p>
+        <div id="tile-gallery-fields" hidden>
+          <label for="tile-gallery-source">Gallery source</label>
+          <select id="tile-gallery-source">
+            <option value="0">SD card folder</option>
+            <option value="1">Home Assistant image entity</option>
+            <option value="2">Home Assistant Media folder</option>
+          </select>
+          <div id="tile-gallery-sd-fields">
+            <label for="tile-gallery-path">SD folder (relative to SD root; blank uses gallery)</label>
+            <input id="tile-gallery-path" type="text" placeholder="gallery">
+            <button id="gallery-browse-sd" type="button">Browse SD folders</button>
+          </div>
+          <div id="tile-gallery-media-fields">
+            <label for="tile-gallery-media">Home Assistant Media folder ID</label>
+            <input id="tile-gallery-media" type="text" placeholder="media-source://media_source/local">
+            <button id="gallery-browse-media" type="button">Browse Media folders</button>
+            <p class="hint">Select or enter a Media folder ID; subfolders are included.</p>
+          </div>
+          <div id="gallery-browser" class="gallery-browser" aria-label="Gallery folder browser" hidden>
+            <strong id="gallery-browser-title"></strong>
+            <p id="gallery-browser-location" class="hint"></p>
+            <p id="gallery-browser-status" role="status" aria-live="polite"></p>
+            <div id="gallery-browser-list" class="gallery-browser-list"></div>
+            <button id="gallery-browser-sources" type="button">Sources</button>
+            <button id="gallery-browser-back" type="button">Back</button>
+            <button id="gallery-browser-use" type="button">Use this folder</button>
+            <button id="gallery-browser-close" type="button">Close</button>
+          </div>
+          <label for="tile-gallery-interval">Slideshow interval (seconds)</label>
+          <input id="tile-gallery-interval" type="number" min="1" max="86400">
+          <p id="tile-gallery-ha-hint" class="hint">Home Assistant gallery tiles cannot yet be opened from Desktop. Gallery and Services support is experimental.</p>
+        </div>
         <div id="tile-entity-fields" hidden>
           <label for="tile-entity">Home Assistant entity ID</label>
           <input id="tile-entity" type="text" maxlength="255" placeholder="sensor.temperature, light.living_room or climate.room">
@@ -121,8 +194,8 @@
           </div>
         </div>
         <div id="tile-folder-fields" hidden>
-          <label for="tile-target">Target folder (0–9)</label>
-          <input id="tile-target" type="number" min="0" max="9">
+          <label for="tile-target">Target folder</label>
+          <select id="tile-target"></select>
         </div>
         <div id="tile-text-fields" hidden>
           <label for="tile-text">Text</label>
@@ -175,648 +248,21 @@
           </div>
           <p class="hint">The preview approximates font sizes; Auto uses 24-hour time and DD.MM.YYYY.</p>
         </div>
-        <button id="apply-tile" type="button">Apply tile to JSON</button>
+        <button id="apply-tile" type="button" disabled>Apply tile</button>
       </div>
       <p id="tile-hint" class="hint"></p>
+      </div>
+      </div>
       <details>
       <summary>Advanced: tile grid JSON</summary>
       <label for="tiles">Tile grid JSON</label>
       <textarea id="tiles" spellcheck="false"></textarea>
       <button id="refresh-tiles" type="button">Refresh visual editor from JSON</button>
       </details>
-      <button id="save-tiles" type="button">Save tiles</button>
+      <button id="save-tiles" type="button" disabled>Save tiles</button>
     </section>
   </main>
 
-  <script>
-    (() => {
-      let token = "";
-      let loadedFolder = null;
-      let loadedTiles = "";
-      let visual = null;
-      let initialFields = null;
-      let selectedTile = 0;
-      let tileFormDirty = false;
-      let folderVisual = null;
-      let selectedFolder = 0;
-      let initialFolderFields = null;
-      let folderFormDirty = false;
-      const byId = id => document.getElementById(id);
-      const message = text => { byId("message").textContent = text; };
-
-      async function api(path, options = {}, raw = false) {
-        const headers = new Headers(options.headers || {});
-        headers.set("Authorization", `Bearer ${token}`);
-        if (options.method === "PUT") headers.set("X-HATi-Admin", "1");
-        if (options.body) headers.set("Content-Type", "application/json");
-        const response = await fetch(path, { ...options, headers, cache: "no-store" });
-        const text = await response.text();
-        if (!response.ok) {
-          if (response.status === 401) {
-            token = "";
-            byId("login").hidden = false;
-            byId("editor").hidden = true;
-          }
-          let reason = `Request failed (${response.status})`;
-          if (text) reason = JSON.parse(text).error || reason;
-          throw new Error(reason);
-        }
-        return raw ? text : text ? JSON.parse(text) : null;
-      }
-
-      async function loadFolders() {
-        const folders = await api("/admin/folders", {}, true);
-        byId("folders").value = folders;
-        refreshFolders();
-      }
-
-      async function loadTiles() {
-        const id = byId("folder").value;
-        if (loadedFolder !== null && (tileFormDirty || byId("tiles").value !== loadedTiles) &&
-            !window.confirm("Discard unsaved tile changes and load this folder?")) return false;
-        const tiles = await api(`/admin/tiles?folder=${encodeURIComponent(id)}&document=1`, {}, true);
-        byId("tiles").value = tiles;
-        loadedFolder = id;
-        loadedTiles = tiles;
-        refreshVisual();
-        return true;
-      }
-
-      function skipSpace(source, pos) {
-        while (/\s/.test(source[pos] || "") && pos < source.length) pos++;
-        return pos;
-      }
-
-      function valueEnd(source, start) {
-        const first = source[start];
-        if (first === '"') {
-          let pos = start + 1;
-          while (pos < source.length) {
-            if (source[pos] === "\\") pos += 2;
-            else if (source[pos++] === '"') return pos;
-          }
-        } else if (first === "{" || first === "[") {
-          const stack = [first];
-          for (let pos = start + 1; pos < source.length; pos++) {
-            if (source[pos] === '"') pos = valueEnd(source, pos) - 1;
-            else if (source[pos] === "{" || source[pos] === "[") stack.push(source[pos]);
-            else if (source[pos] === "}" || source[pos] === "]") {
-              stack.pop();
-              if (!stack.length) return pos + 1;
-            }
-          }
-        } else {
-          let pos = start;
-          while (pos < source.length && !/[\s,\]}]/.test(source[pos])) pos++;
-          return pos;
-        }
-        throw new Error("Invalid JSON.");
-      }
-
-      function objectMembers(source, start) {
-        const members = [];
-        let pos = skipSpace(source, start + 1);
-        while (source[pos] !== "}") {
-          const keyEnd = valueEnd(source, pos);
-          const key = JSON.parse(source.slice(pos, keyEnd));
-          pos = skipSpace(source, keyEnd);
-          if (source[pos++] !== ":") throw new Error("Invalid JSON object.");
-          const valueStart = skipSpace(source, pos);
-          const end = valueEnd(source, valueStart);
-          members.push({ key, start: valueStart, end });
-          pos = skipSpace(source, end);
-          if (source[pos] === ",") pos = skipSpace(source, pos + 1);
-        }
-        return members;
-      }
-
-      function documentRanges(source, key, limit) {
-        const parsed = JSON.parse(source);
-        const start = skipSpace(source, 0);
-        let arrayStart = start;
-        if (!Array.isArray(parsed)) {
-          if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed[key]))
-            throw new Error(`Expected an array or an object containing ${key}.`);
-          const member = objectMembers(source, start).filter(item => item.key === key).pop();
-          arrayStart = member.start;
-        }
-        const entries = Array.isArray(parsed) ? parsed : parsed[key];
-        if (entries.length > limit || entries.some(entry => !entry || typeof entry !== "object" || Array.isArray(entry)))
-          throw new Error(`Expected at most ${limit} ${key} objects.`);
-        const ranges = [];
-        let pos = skipSpace(source, arrayStart + 1);
-        while (source[pos] !== "]") {
-          const end = valueEnd(source, pos);
-          ranges.push({ start: pos, end });
-          pos = skipSpace(source, end);
-          if (source[pos] === ",") pos = skipSpace(source, pos + 1);
-        }
-        return { entries, ranges, arrayEnd: pos };
-      }
-
-      function gridRanges(source) {
-        const { entries, ranges, arrayEnd } = documentRanges(source, "tiles", 35);
-        return { tiles: entries, ranges, arrayEnd };
-      }
-
-      function folderRanges(source) {
-        const document = JSON.parse(source);
-        if (document && typeof document === "object" && !Array.isArray(document) &&
-            "success" in document && document.success !== true)
-          throw new Error("Invalid folder response.");
-        const result = documentRanges(source, "folders", 10);
-        const ids = new Set();
-        for (const folder of result.entries) {
-          if (!Number.isInteger(folder.id) || folder.id < 0 || folder.id > 9 || ids.has(folder.id))
-            throw new Error("Folder IDs must be unique integers from 0 to 9.");
-          if (folder.parent_id !== undefined &&
-              (!Number.isInteger(folder.parent_id) || folder.parent_id < 0 || folder.parent_id > 9))
-            throw new Error("Parent folder IDs must be integers from 0 to 9.");
-          if ((folder.name !== undefined && typeof folder.name !== "string") ||
-              (folder.icon_name !== undefined && typeof folder.icon_name !== "string") ||
-              (folder.pin_enabled !== undefined && typeof folder.pin_enabled !== "boolean"))
-            throw new Error("Invalid folder metadata.");
-          ids.add(folder.id);
-        }
-        return result;
-      }
-
-      function patchObject(source, range, changes) {
-        const members = objectMembers(source, range.start);
-        const edits = [];
-        const additions = [];
-        for (const [key, value] of Object.entries(changes)) {
-          const member = members.filter(item => item.key === key).pop();
-          if (member) edits.push({ start: member.start, end: member.end, text: JSON.stringify(value) });
-          else additions.push(`${JSON.stringify(key)}:${JSON.stringify(value)}`);
-        }
-        if (additions.length)
-          edits.push({ start: range.end - 1, end: range.end - 1, text: `${members.length ? "," : ""}${additions.join(",")}` });
-        edits.sort((a, b) => b.start - a.start);
-        for (const edit of edits)
-          source = source.slice(0, edit.start) + edit.text + source.slice(edit.end);
-        return source;
-      }
-
-      function selectFolder() {
-        const index = Number(byId("folder-list").value);
-        const folder = folderVisual && folderVisual.entries[index];
-        selectedFolder = index;
-        folderFormDirty = false;
-        if (!folder) {
-          initialFolderFields = null;
-          byId("folder-editor").hidden = true;
-          byId("folder-hint").textContent = "No folder metadata. Add a folder to create it.";
-          return;
-        }
-        initialFolderFields = { name: folder.name ?? "", icon_name: folder.icon_name ?? "" };
-        byId("folder-name").value = initialFolderFields.name;
-        byId("folder-icon").value = initialFolderFields.icon_name;
-        byId("folder-editor").hidden = false;
-        byId("folder-hint").textContent = `Editing folder ${folder.id}.`;
-      }
-
-      function refreshFolders(selected = 0) {
-        folderVisual = folderRanges(byId("folders").value);
-        const list = byId("folder-list");
-        list.replaceChildren();
-        folderVisual.entries.forEach((folder, index) => {
-          const option = document.createElement("option");
-          option.value = String(index);
-          option.textContent = `${folder.id}: ${folder.name || (folder.id === 0 ? "Home" : `Folder ${folder.id + 1}`)}`;
-          list.append(option);
-        });
-        if (folderVisual.entries.length) list.value = String(Math.min(selected, folderVisual.entries.length - 1));
-        selectFolder();
-      }
-
-      function applyFolder() {
-        if (!folderVisual || !initialFolderFields) throw new Error("Refresh the folder editor first.");
-        const fields = { name: byId("folder-name").value, icon_name: byId("folder-icon").value };
-        const changes = {};
-        for (const [key, value] of Object.entries(fields))
-          if (value !== initialFolderFields[key]) changes[key] = value;
-        byId("folders").value = patchObject(byId("folders").value, folderVisual.ranges[selectedFolder], changes);
-        refreshFolders(selectedFolder);
-      }
-
-      function addFolder() {
-        if (!folderVisual) throw new Error("Refresh the folder editor first.");
-        const used = new Set(folderVisual.entries.map(folder => folder.id));
-        const id = Array.from({ length: 10 }, (_, index) => index).find(index => !used.has(index));
-        if (id === undefined) throw new Error("The folder limit of 10 has been reached.");
-        const source = byId("folders").value;
-        const folder = { id, parent_id: 0, name: id === 0 ? "Home" : `Folder ${id + 1}`, icon_name: "" };
-        const addition = `${folderVisual.entries.length ? "," : ""}${JSON.stringify(folder)}`;
-        byId("folders").value = source.slice(0, folderVisual.arrayEnd) + addition + source.slice(folderVisual.arrayEnd);
-        refreshFolders(folderVisual.entries.length);
-      }
-
-      function number(value, fallback) {
-        return Number.isInteger(Number(value)) && value !== null && value !== "" && value !== undefined
-          ? Number(value) : fallback;
-      }
-
-      function clockBoolean(value, fallback) {
-        if (value === true || value === 1 || value === "1" || value === "true") return true;
-        if (value === false || value === 0 || value === "0" || value === "false") return false;
-        return fallback;
-      }
-
-      function clockNumber(value, fallback) {
-        if (typeof value === "number" && Number.isInteger(value)) return value;
-        if (typeof value === "string" && /^[+-]?\d+$/.test(value) && Number.isInteger(Number(value)))
-          return Number(value);
-        return fallback;
-      }
-
-      function clockEditorFields(tile) {
-        const flags = clockNumber(tile.clock_flags, clockNumber(tile.sensor_decimals, 1)) & 3;
-        let time = (flags & 1) !== 0;
-        let date = (flags & 2) !== 0;
-        if (tile.clock_show_time !== undefined || tile.clock_show_date !== undefined) {
-          time = clockBoolean(tile.clock_show_time, time);
-          date = clockBoolean(tile.clock_show_date, date);
-        }
-        if (!time && !date) time = true;
-        return {
-          clock_show_time: time, clock_show_date: date,
-          clock_show_weekday: clockBoolean(tile.clock_show_weekday, false),
-          clock_shadow: clockBoolean(tile.clock_shadow, false),
-          clock_show_battery: clockBoolean(tile.clock_show_battery, false),
-          clock_time_format: clockNumber(tile.clock_time_format, clockNumber(tile.sensor_gauge_min, 0)),
-          clock_date_format: clockNumber(tile.clock_date_format, clockNumber(tile.sensor_gauge_max, 0)),
-          clock_time_alignment: clockNumber(tile.clock_time_alignment, 1),
-          clock_date_alignment: clockNumber(tile.clock_date_alignment, 1),
-          key_code: clockNumber(tile.key_code, 40),
-          key_modifier: clockNumber(tile.key_modifier, 20)
-        };
-      }
-
-      function setChoice(id, value) {
-        const select = byId(id);
-        for (const option of Array.from(select.options))
-          if (option.dataset.unknown === "true") option.remove();
-        if (!Array.from(select.options).some(option => option.value === String(value))) {
-          const option = document.createElement("option");
-          option.value = String(value);
-          option.textContent = `Other (${value})`;
-          option.dataset.unknown = "true";
-          select.append(option);
-        }
-        select.value = String(value);
-      }
-
-      function tileChanges(tile, initial, fields) {
-        const changes = {};
-        for (const [key, value] of Object.entries(fields))
-          if (value !== initial[key]) changes[key] = value;
-        if (fields.type === 9 && ("clock_show_time" in changes || "clock_show_date" in changes)) {
-          changes.clock_show_time = fields.clock_show_time;
-          changes.clock_show_date = fields.clock_show_date;
-        }
-        if ("clock_time_format" in changes && Object.hasOwn(tile, "sensor_gauge_min"))
-          changes.sensor_gauge_min = fields.clock_time_format;
-        if ("clock_date_format" in changes && Object.hasOwn(tile, "sensor_gauge_max"))
-          changes.sensor_gauge_max = fields.clock_date_format;
-        return changes;
-      }
-
-      function showTileFields() {
-        const type = byId("tile-type").value;
-        byId("tile-folder-fields").hidden = type !== "4";
-        byId("tile-text-fields").hidden = type !== "10";
-        byId("tile-clock-fields").hidden = type !== "9";
-        byId("tile-entity-fields").hidden = type !== "1" && type !== "2" && type !== "5" && type !== "17";
-        byId("tile-sensor-fields").hidden = type !== "1";
-      }
-
-      function selectTile() {
-        const index = Number(byId("tile-list").value);
-        const tile = visual && visual.tiles[index];
-        selectedTile = index;
-        tileFormDirty = false;
-        const type = tile && Number.isInteger(tile.type) ? tile.type : 0;
-        if (!tile || ![0, 1, 2, 4, 5, 7, 8, 9, 10, 17].includes(type)) {
-          byId("tile-editor").hidden = true;
-          byId("tile-hint").textContent = tile ? `Type ${type} is not visually editable. Use JSON to edit it.` : "No tile selected.";
-          return;
-        }
-        initialFields = {
-          type, col: number(tile.col, index % 7), row: number(tile.row, Math.floor(index / 7)),
-          span_w: number(tile.span_w, 1), span_h: number(tile.span_h, 1),
-          title: typeof tile.title === "string" ? tile.title : "",
-          icon_name: typeof tile.icon_name === "string" ? tile.icon_name : "",
-          navigate_target: number(tile.navigate_target, 0),
-          text_value: typeof tile.text_value === "string" ? tile.text_value : "",
-          text_value_font: clockNumber(tile.text_value_font, 0),
-          entity_id: tile.entity_id ?? (type === 1 ? tile.sensor_entity : type === 2 ? tile.scene_alias : type === 17 ? tile.climate_entity : tile.switch_entity) ?? "",
-          sensor_unit: typeof tile.sensor_unit === "string" ? tile.sensor_unit : "",
-          sensor_decimals: clockNumber(tile.sensor_decimals, -1),
-          sensor_display_mode: clockNumber(tile.sensor_display_mode, 0),
-          sensor_gauge_min: tile.sensor_gauge_min ?? 0,
-          sensor_gauge_max: tile.sensor_gauge_max ?? 100,
-          ...clockEditorFields(tile)
-        };
-        for (const [id, key] of Object.entries({
-          "tile-type": "type", "tile-col": "col", "tile-row": "row", "tile-width": "span_w",
-          "tile-height": "span_h", "tile-title": "title", "tile-icon": "icon_name", "tile-target": "navigate_target", "tile-text": "text_value",
-          "tile-entity": "entity_id", "tile-sensor-unit": "sensor_unit", "tile-sensor-decimals": "sensor_decimals",
-          "tile-sensor-min": "sensor_gauge_min", "tile-sensor-max": "sensor_gauge_max"
-        })) byId(id).value = String(initialFields[key]);
-        for (const [id, key] of Object.entries({
-          "tile-text-font": "text_value_font", "tile-sensor-mode": "sensor_display_mode",
-          "tile-time-format": "clock_time_format", "tile-date-format": "clock_date_format",
-          "tile-time-align": "clock_time_alignment", "tile-date-align": "clock_date_alignment",
-          "tile-time-font": "key_code", "tile-date-font": "key_modifier"
-        })) setChoice(id, initialFields[key]);
-        byId("tile-time").checked = initialFields.clock_show_time;
-        byId("tile-date").checked = initialFields.clock_show_date;
-        byId("tile-weekday").checked = initialFields.clock_show_weekday;
-        byId("tile-shadow").checked = initialFields.clock_shadow;
-        byId("tile-battery").checked = initialFields.clock_show_battery;
-        byId("tile-editor").hidden = false;
-        byId("tile-hint").textContent = `Editing tile ${index + 1}.`;
-        showTileFields();
-      }
-
-      function refreshVisual(selected = 0) {
-        visual = gridRanges(byId("tiles").value);
-        const list = byId("tile-list");
-        list.replaceChildren();
-        visual.tiles.forEach((tile, index) => {
-          const option = document.createElement("option");
-          option.value = String(index);
-          option.textContent = `${index + 1}: ${tile.title || `Type ${tile.type ?? 0}`} (${number(tile.col, index % 7)}, ${number(tile.row, Math.floor(index / 7))})`;
-          list.append(option);
-        });
-        if (visual.tiles.length) list.value = String(Math.min(selected, visual.tiles.length - 1));
-        selectTile();
-      }
-
-      function readTileFields() {
-        const integer = (id, min, max) => {
-          const value = byId(id).value;
-          if (!/^\d+$/.test(value) || Number(value) < min || Number(value) > max)
-            throw new Error(`Invalid ${byId(id).parentElement.textContent.trim()}.`);
-          return Number(value);
-        };
-        const fields = {
-          type: integer("tile-type", 0, 17),
-          col: integer("tile-col", 0, 6), row: integer("tile-row", 0, 4),
-          span_w: integer("tile-width", 1, 7), span_h: integer("tile-height", 1, 5),
-          title: byId("tile-title").value,
-          icon_name: byId("tile-icon").value
-        };
-        if (fields.col + fields.span_w > 7 || fields.row + fields.span_h > 5)
-          throw new Error("Tile extends beyond the 7 × 5 grid.");
-        if (fields.type === 1 || fields.type === 2 || fields.type === 5 || fields.type === 17) {
-          fields.entity_id = byId("tile-entity").value.trim();
-          if (fields.entity_id.length > 255 || !/^[a-z0-9_]+\.[a-z0-9_]+$/.test(fields.entity_id))
-            throw new Error("Enter a valid Home Assistant entity ID.");
-          if (fields.type === 5 && !/^(switch|light)\./.test(fields.entity_id))
-            throw new Error("Switch tiles require a switch or light entity.");
-          if (fields.type === 2 && !/^(scene|script)\./.test(fields.entity_id))
-            throw new Error("Scene tiles require a scene or script entity.");
-          if (fields.type === 17 && !/^climate\./.test(fields.entity_id))
-            throw new Error("Climate tiles require a climate entity.");
-        }
-        if (fields.type === 1) {
-          fields.sensor_unit = byId("tile-sensor-unit").value;
-          const decimals = byId("tile-sensor-decimals").value;
-          if (!/^-?\d+$/.test(decimals) || Number(decimals) < -1 || Number(decimals) > 6)
-            throw new Error("Decimal places must be between -1 and 6.");
-          fields.sensor_decimals = Number(decimals);
-          fields.sensor_display_mode = Number(byId("tile-sensor-mode").value);
-          const min = byId("tile-sensor-min").value, max = byId("tile-sensor-max").value;
-          if (!min.trim() || !max.trim() || !Number.isFinite(Number(min)) || !Number.isFinite(Number(max)) || Number(max) <= Number(min))
-            throw new Error("Gauge maximum must be greater than its minimum.");
-          fields.sensor_gauge_min = Number(min);
-          fields.sensor_gauge_max = Number(max);
-        }
-        if (fields.type === 4) fields.navigate_target = integer("tile-target", 0, 9);
-        if (fields.type === 10) {
-          fields.text_value = byId("tile-text").value;
-          fields.text_value_font = Number(byId("tile-text-font").value);
-        }
-        if (fields.type === 9) {
-          fields.clock_show_time = byId("tile-time").checked;
-          fields.clock_show_date = byId("tile-date").checked;
-          fields.clock_show_weekday = byId("tile-weekday").checked;
-          fields.clock_shadow = byId("tile-shadow").checked;
-          fields.clock_show_battery = byId("tile-battery").checked;
-          fields.clock_time_format = Number(byId("tile-time-format").value);
-          fields.clock_date_format = Number(byId("tile-date-format").value);
-          fields.clock_time_alignment = Number(byId("tile-time-align").value);
-          fields.clock_date_alignment = Number(byId("tile-date-align").value);
-          fields.key_code = Number(byId("tile-time-font").value);
-          fields.key_modifier = Number(byId("tile-date-font").value);
-          if (!fields.clock_show_time && !fields.clock_show_date)
-            throw new Error("A clock must show time, date, or both.");
-        }
-        return fields;
-      }
-
-      function applyTile() {
-        if (!visual || !initialFields) throw new Error("Refresh the visual editor first.");
-        const fields = readTileFields();
-        if (fields.type !== 0 && visual.tiles.some((tile, index) => {
-          if (index === selectedTile || (tile.type ?? 0) === 0) return false;
-          const col = number(tile.col, index % 7), row = number(tile.row, Math.floor(index / 7));
-          const width = number(tile.span_w, 1), height = number(tile.span_h, 1);
-          return fields.col < col + width && fields.col + fields.span_w > col &&
-            fields.row < row + height && fields.row + fields.span_h > row;
-        })) throw new Error("Tile overlaps another tile.");
-        const changes = tileChanges(visual.tiles[selectedTile], initialFields, fields);
-        byId("tiles").value = patchObject(byId("tiles").value, visual.ranges[selectedTile], changes);
-        refreshVisual(selectedTile);
-      }
-
-      function addTile() {
-        if (!visual) throw new Error("Refresh the visual editor first.");
-        if (visual.tiles.length >= 35) throw new Error("The grid already contains 35 tile entries. Edit an empty tile instead.");
-        const occupied = Array.from({ length: 35 }, () => false);
-        visual.tiles.forEach((tile, index) => {
-          if ((tile.type ?? 0) === 0) return;
-          const col = number(tile.col, index % 7), row = number(tile.row, Math.floor(index / 7));
-          const width = number(tile.span_w, 1), height = number(tile.span_h, 1);
-          for (let y = row; y < Math.min(row + height, 5); y++)
-            for (let x = col; x < Math.min(col + width, 7); x++)
-              if (x >= 0 && y >= 0) occupied[y * 7 + x] = true;
-        });
-        const cell = occupied.indexOf(false);
-        if (cell < 0) throw new Error("There is no free cell in the grid.");
-        const source = byId("tiles").value;
-        const addition = `${visual.tiles.length ? "," : ""}${JSON.stringify({ type: 10, col: cell % 7, row: Math.floor(cell / 7) })}`;
-        byId("tiles").value = source.slice(0, visual.arrayEnd) + addition + source.slice(visual.arrayEnd);
-        refreshVisual(visual.tiles.length);
-      }
-
-      async function loadHomeAssistantSettings() {
-        const settings = await api("/admin/settings");
-        const configured = Boolean(settings.home_assistant_token_configured);
-        byId("ha-url").value = settings.home_assistant_url || "";
-        byId("ha-token").required = !configured;
-        byId("ha-status").textContent = configured
-          ? "A Home Assistant token is saved. Its value is hidden."
-          : "Home Assistant is not configured.";
-      }
-
-      async function connect() {
-        await loadFolders();
-        await loadTiles();
-        await loadHomeAssistantSettings();
-        byId("login").hidden = true;
-        byId("editor").hidden = false;
-        byId("token").value = "";
-        message("Connected.");
-      }
-
-      byId("login-form").addEventListener("submit", async event => {
-        event.preventDefault();
-        token = byId("token").value;
-        try { await connect(); }
-        catch (error) { token = ""; message(error.message); }
-      });
-
-      byId("load-tiles").addEventListener("click", async () => {
-        try { if (await loadTiles()) message("Folder loaded."); }
-        catch (error) { message(error.message); }
-      });
-
-      byId("tile-list").addEventListener("change", () => {
-        if (tileFormDirty && !window.confirm("Discard unapplied tile changes?")) {
-          byId("tile-list").value = String(selectedTile);
-          return;
-        }
-        selectTile();
-      });
-
-      byId("tile-editor").addEventListener("input", () => { tileFormDirty = true; });
-      byId("tile-editor").addEventListener("change", () => { tileFormDirty = true; });
-      byId("tile-type").addEventListener("change", showTileFields);
-      byId("apply-tile").addEventListener("click", () => {
-        try { applyTile(); message("Tile applied to JSON; save the folder to persist it."); }
-        catch (error) { message(error.message); }
-      });
-      byId("add-tile").addEventListener("click", () => {
-        if (tileFormDirty && !window.confirm("Discard unapplied tile changes?")) return;
-        try { addTile(); message("Tile added to JSON; save the folder to persist it."); }
-        catch (error) { message(error.message); }
-      });
-      byId("tiles").addEventListener("input", () => {
-        visual = null;
-        initialFields = null;
-        byId("tile-editor").hidden = true;
-        byId("tile-hint").textContent = "JSON changed; refresh the visual editor before editing tiles.";
-      });
-      byId("refresh-tiles").addEventListener("click", () => {
-        if (tileFormDirty && !window.confirm("Discard unapplied tile changes?")) return;
-        try { refreshVisual(); message("Visual editor refreshed."); }
-        catch (error) { visual = null; byId("tile-editor").hidden = true; message(error.message); }
-      });
-
-      byId("folder-list").addEventListener("change", () => {
-        if (folderFormDirty && !window.confirm("Discard unapplied folder changes?")) {
-          byId("folder-list").value = String(selectedFolder);
-          return;
-        }
-        selectFolder();
-      });
-      byId("folder-editor").addEventListener("input", () => { folderFormDirty = true; });
-      byId("folder-editor").addEventListener("change", () => { folderFormDirty = true; });
-      byId("apply-folder").addEventListener("click", () => {
-        try { applyFolder(); message("Folder applied to JSON; save folders to persist it."); }
-        catch (error) { message(error.message); }
-      });
-      byId("add-folder").addEventListener("click", () => {
-        if (folderFormDirty && !window.confirm("Discard unapplied folder changes?")) return;
-        try { addFolder(); message("Folder added to JSON; save folders to persist it."); }
-        catch (error) { message(error.message); }
-      });
-      byId("folders").addEventListener("input", () => {
-        folderVisual = null;
-        initialFolderFields = null;
-        byId("folder-editor").hidden = true;
-        byId("folder-hint").textContent = "JSON changed; refresh the visual editor before editing folders.";
-      });
-      byId("refresh-folders").addEventListener("click", () => {
-        if (folderFormDirty && !window.confirm("Discard unapplied folder changes?")) return;
-        try { refreshFolders(); message("Folder editor refreshed."); }
-        catch (error) { folderVisual = null; byId("folder-editor").hidden = true; message(error.message); }
-      });
-
-      byId("save-folders").addEventListener("click", async () => {
-        try {
-          if (folderFormDirty) throw new Error("Apply the current folder changes before saving.");
-          await api("/admin/folders", { method: "PUT", body: byId("folders").value });
-          message("Folders saved.");
-        } catch (error) { message(error.message); }
-      });
-
-      byId("save-tiles").addEventListener("click", async () => {
-        try {
-          const id = byId("folder").value;
-          if (id !== loadedFolder) throw new Error("Load the selected folder before saving.");
-          if (tileFormDirty) throw new Error("Apply the current tile changes before saving.");
-          const body = byId("tiles").value;
-          await api(`/admin/tiles?folder=${encodeURIComponent(id)}`, { method: "PUT", body });
-          loadedTiles = body;
-          message("Tiles saved.");
-        } catch (error) { message(error.message); }
-      });
-
-      byId("ha-settings-form").addEventListener("submit", async event => {
-        event.preventDefault();
-        try {
-          if (byId("ha-url").value.trim().startsWith("http://") &&
-              !window.confirm("HTTP sends the Home Assistant token and commands unencrypted. Continue only on a trusted network.")) return;
-          await api("/admin/settings", {
-            method: "PUT",
-            body: JSON.stringify({
-              home_assistant_url: byId("ha-url").value,
-              home_assistant_token: byId("ha-token").value
-            })
-          });
-          byId("ha-token").value = "";
-          await loadHomeAssistantSettings();
-          message("Home Assistant settings saved.");
-        } catch (error) { message(error.message); }
-      });
-
-      byId("clear-ha").addEventListener("click", async () => {
-        if (!window.confirm("Clear the saved Home Assistant URL and token?")) return;
-        try {
-          await api("/admin/settings", { method: "PUT", body: JSON.stringify({ clear: true }) });
-          byId("ha-token").value = "";
-          await loadHomeAssistantSettings();
-          message("Home Assistant settings cleared.");
-        } catch (error) { message(error.message); }
-      });
-
-      for (let id = 0; id < 10; id++) {
-        const option = document.createElement("option");
-        option.value = String(id);
-        option.textContent = `Folder ${id}`;
-        byId("folder").append(option);
-      }
-
-      fetch("/admin/status", { cache: "no-store" })
-        .then(response => {
-          if (!response.ok) throw new Error(`Device status failed (${response.status})`);
-          return response.json();
-        })
-        .then(async status => {
-          if (typeof status.pin_required !== "boolean") throw new Error("Invalid device status");
-          byId("status").textContent = `Device online · ${status.version} · certificate SHA-256: ${status.certificate_sha256}`;
-          if (status.pin_required) byId("login").hidden = false;
-          else {
-            byId("status").textContent += " · admin PIN disabled";
-            await connect();
-          }
-        })
-        .catch(error => { byId("status").textContent = `Admin unavailable: ${error.message}`; });
-    })();
-  </script>
+  <script src="hati_admin.js"></script>
 </body>
 </html>

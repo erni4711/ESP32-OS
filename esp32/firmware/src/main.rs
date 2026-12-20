@@ -371,6 +371,10 @@ fn main() {
         }
         // Sprache und Tastaturlayout (Auftrag 12.1) vor dem ersten Text laden
         desktop::konfig::laden();
+        desktop::konfig::browser_beim_start_uebernehmen();
+        kern::prozess::programme_setzen(desktop::programme_fuer_browser(
+            desktop::konfig::BROWSER_AKTIV.load(core::sync::atomic::Ordering::Relaxed),
+        ));
         desktop::ftp::start("/daten", "/sdcard", || pudding_fw::speicher::sd_mb() != 0);
         // Extremtest: zu Beginn eines Laufs (nicht beim Wiederaufsetzen nach
         // einem Spiel) ist Doom installiert wie im Ablauf am PC – ein
@@ -424,10 +428,33 @@ fn main() {
         pudding_fw::screenshot_http::start();
         #[cfg(feature = "experimental-hati-layout-12m")]
         pudding_fw::ota_push::start();
-        #[cfg(feature = "hati")]
+        #[cfg(all(feature = "hati", not(feature = "experimental-hati-eapps")))]
         {
             pudding_fw::hati_websocket::register();
             pudding_fw::hati_admin::start();
+        }
+        #[cfg(feature = "experimental-hati-eapps")]
+        match desktop::konfig::hati_eapp_storage_registrieren() {
+            Ok(()) => log::info!("Experimental HATi eapp storage registered"),
+            Err(error) => log::error!("Experimental HATi eapp storage registration failed: {error}"),
+        }
+        #[cfg(feature = "experimental-hati-eapp-https")]
+        if pudding_fw::hati_admin::register_eapp_transport() {
+            log::warn!("Experimental HATi eapp HTTPS transport registered; device behavior is unverified");
+        } else {
+            log::error!("Experimental HATi eapp HTTPS transport registration failed");
+        }
+        #[cfg(feature = "experimental-hati-eapp-websocket")]
+        if pudding_fw::hati_websocket::register_eapp_async() {
+            log::warn!("Experimental HATi eapp WebSocket transport registered; device behavior is unverified");
+        } else {
+            log::error!("Experimental HATi eapp WebSocket transport registration failed");
+        }
+        #[cfg(feature = "experimental-hati-eapp-stream-http")]
+        if kern::native_stream_http::enable_experimental() {
+            log::warn!("Experimental native-app streaming HTTP enabled; device behavior is unverified");
+        } else {
+            log::error!("Experimental native-app streaming HTTP activation failed");
         }
         // M1: Speicherwacht (Log alle 30 s, Stand für die Absturzmeldung)
         pudding_fw::speicherwacht::starten();
@@ -543,10 +570,11 @@ fn main() {
     const _: () = assert!(cfg!(any(feature = "guition", feature = "waveshare-lcd-x")) || pudding_fw::board::BOOT_COLOR == desktop::shell::START_GRUND);
     let mut disp = Display::new(hex(pudding_fw::board::BOOT_COLOR)).expect("Display");
     let mut pipeline = Pipeline::new().expect("PPA");
+    let bufferlos = desktop_start && desktop::NATIV_LCD_X_TEST && option_env!("ESP32OS_BUFFERLOS_LCD_X").is_some();
     let mut nativer_schirm = if desktop_start && desktop::NATIV_LCD_X_TEST {
         log::warn!("Experimenteller LCD-X-Desktop: {}x{}", desktop::BREITE, desktop::HOEHE);
         kern::fenster::bildschirm(desktop::BREITE as i32, desktop::HOEHE as i32);
-        if desktop::DIREKT_LCD_X_TEST {
+        if desktop::DIREKT_LCD_X_TEST || bufferlos {
             None
         } else {
             let mut schirm = kern::sys::Schirm::default();
@@ -559,9 +587,20 @@ fn main() {
     } else {
         None
     };
-    let mut direkt_streifen = if desktop_start && desktop::DIREKT_LCD_X_TEST {
+    let mut direkt_streifen = if desktop_start && desktop::DIREKT_LCD_X_TEST && !bufferlos {
         log::warn!("Experimentelle LCD-X-Streifenausgabe aktiviert");
         Some(kern::grafik::Puffer::versuche(desktop::BREITE, 8, 0, usize::MAX).expect("LCD-X-Streifenpuffer"))
+    } else {
+        None
+    };
+    let direkt_display = if bufferlos {
+        let direkt = disp.enable_direct().expect("LCD-X direct display");
+        if kern::sys::direkt_fotoquelle_setzen(std::sync::Arc::new(direkt.clone())).is_err() {
+            panic!("LCD-X direct screenshot source already registered");
+        }
+        kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.direkt_redraw_einschalten(kern::zeit::nanos())));
+        log::warn!("Experimental LCD-X bufferless renderer enabled");
+        Some(direkt)
     } else {
         None
     };
@@ -1042,6 +1081,104 @@ fn main() {
                 // ~alle 2 s
                 rahmen.akku(b.read_mv().and_then(pudding_core::battery::percent));
             }
+        }
+
+        if let Some(direkt) = direkt_display.as_ref() {
+            if foto_nr < foto_zeiten.len() && foto_uhr() - foto_start >= foto_zeiten[foto_nr] {
+                match direkt.snapshot() {
+                    Ok(bild) => pudding_fw::foto::senden(bild.pixels().as_ptr(), foto_nr as u32, bild.flip()),
+                    Err(e) => log::error!("LCD-X direct screenshot failed: {e:?}"),
+                }
+                foto_nr += 1;
+            }
+            if let Some(n) = desktop::konfig::FOTO_WUNSCH.swap(0, Ordering::Relaxed).checked_sub(1) {
+                match direkt.snapshot() {
+                    Ok(bild) => pudding_fw::foto::senden(bild.pixels().as_ptr(), n, bild.flip()),
+                    Err(e) => log::error!("LCD-X direct screenshot failed: {e:?}"),
+                }
+            }
+            if direkt_flip != Some(flip) {
+                kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.alles()));
+                direkt_flip = Some(flip);
+            }
+            let arbeit = kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.direkt_arbeit_offen(direkt_fenster_gesehen)));
+            if !arbeit {
+                std::thread::sleep(std::time::Duration::from_millis(4));
+                dt = pacer.period();
+                continue;
+            }
+            let mut frame = match direkt.acquire() {
+                Ok(frame) => frame,
+                Err(pudding_fw::display::DirectDisplayError::Ownership(pudding_core::present::FrameOwnershipError::Busy)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                }
+                Err(e) => {
+                    log::error!("LCD-X direct acquire failed: {e:?}");
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    continue;
+                }
+            };
+            let fertig = kern::fenster::mit_direkt_ziel(frame.pixels(), flip, |sitzung| {
+                // Give waiting app tasks a chance to start drawing.
+                std::thread::sleep(std::time::Duration::from_millis(4));
+                loop {
+                    match sitzung.abschliessen(kern::zeit::nanos(), direkt_fenster_gesehen)? {
+                        kern::fenster::DirektAbschluss::Warten(warnungen) => {
+                            for tid in warnungen { log::warn!("LCD-X: window thread {tid} did not finish its redraw within 100 ms"); }
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        kern::fenster::DirektAbschluss::Fertig { geaendert, fenster, warnungen } => {
+                            for tid in warnungen { log::warn!("LCD-X: window thread {tid} did not finish its redraw within 100 ms"); }
+                            return Ok::<_, kern::fenster::DirektZeichenfehler>((geaendert, fenster));
+                        }
+                    }
+                }
+            });
+            let (geaendert, fenster) = match fertig {
+                Ok(Ok(ergebnis)) => ergebnis,
+                Ok(Err(e)) => {
+                    log::error!("LCD-X direct frame failed: {e:?}");
+                    kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.alles()));
+                    continue;
+                }
+                Err(e) => {
+                    log::error!("LCD-X direct target failed: {e:?}");
+                    kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.alles()));
+                    continue;
+                }
+            };
+            direkt_fenster_gesehen |= fenster;
+            if !geaendert {
+                dt = pacer.period();
+                continue;
+            }
+            if let Err(e) = frame.zeiger_zeichnen(flip) {
+                log::error!("LCD-X direct cursor failed: {e:?}");
+                kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.alles()));
+                continue;
+            }
+            let ende = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            let angezeigt = loop {
+                match frame.present(&mut disp, flip) {
+                    Ok(()) => break true,
+                    Err(pudding_fw::display::DirectDisplayError::Ownership(pudding_core::present::FrameOwnershipError::Busy))
+                        if std::time::Instant::now() < ende =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    Err(e) => {
+                        log::error!("LCD-X direct present failed: {e:?}");
+                        break false;
+                    }
+                }
+            };
+            if !angezeigt {
+                kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.alles()));
+                continue;
+            }
+            dt = pacer.frame(pudding_fw::display::refreshes().wrapping_add(2), hw::now_us());
+            continue;
         }
 
         if let Some(streifen) = direkt_streifen.as_mut() {

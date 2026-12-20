@@ -21,8 +21,10 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "mbedtls/sha256.h"
+#include "native_dns.h"
 
 static const char *TAG = "update";
+enum { NATIVE_GET_CANCELLED = -43, NATIVE_GET_READ_CHUNK = 8192, NATIVE_GET_READ_TIMEOUT_MS = 1000 };
 
 // Flash-Sperre (flash_sperre.c): esp_ota_* lesen otadata bzw. das Abbild
 // über abgebildeten Flash – nie gleichzeitig mit Schreiben anderer Tasks
@@ -32,23 +34,35 @@ void esp32os_flash_freigeben(void);
 // Verbindung öffnen und Weiterleitungen folgen. Liefert den Griff (offen,
 // Kopf gelesen) oder NULL; *status = HTTP-Status bzw. negativer Fehler.
 static esp_http_client_handle_t oeffnen(
-    const char *url, int json, const char *authorization, const char *ca, int64_t *laenge, int *status) {
+    const char *url, int json, const char *authorization, const char *ca, int64_t *laenge, int *status,
+    int (*active)(void *), void *context, const char *hostname, const char *authority, bool no_redirect) {
     esp_http_client_config_t c;
     memset(&c, 0, sizeof c);
     c.url = url;
     if (ca) c.cert_pem = ca;
     else c.crt_bundle_attach = esp_crt_bundle_attach;
+    c.common_name = hostname;
     c.timeout_ms = 20000;
     c.user_agent = "ESP32-OS";
     c.buffer_size = 2048;
     c.buffer_size_tx = 1024;
-    c.max_redirection_count = authorization ? 0 : 6;
-    c.disable_auto_redirect = authorization != NULL;
+    c.max_redirection_count = no_redirect ? 0 : 6;
+    c.disable_auto_redirect = no_redirect;
     c.keep_alive_enable = false;
     esp_http_client_handle_t h = esp_http_client_init(&c);
     if (!h) {
         *status = -1;
         return NULL;
+    }
+    if (authority) {
+        esp_err_t r = esp_http_client_set_header(h, "Host", authority);
+        char *stored = NULL;
+        if (r == ESP_OK) r = esp_http_client_get_header(h, "Host", &stored);
+        if (r != ESP_OK || !stored || strcmp(stored, authority) != 0) {
+            *status = r == ESP_OK ? -1 : -(int)r;
+            esp_http_client_cleanup(h);
+            return NULL;
+        }
     }
     if (authorization) {
         esp_err_t r = esp_http_client_set_header(h, "Authorization", authorization);
@@ -57,11 +71,26 @@ static esp_http_client_handle_t oeffnen(
             esp_http_client_cleanup(h);
             return NULL;
         }
-        esp_http_client_set_header(h, "Accept", json == 2 ? "image/jpeg, image/png" : "application/json");
+    }
+    if (authorization || no_redirect) {
+        const char *accept = json == 2
+            ? (authorization ? "image/jpeg, image/png" : "image/jpeg, image/png, image/gif")
+            : "application/json";
+        esp_err_t r = esp_http_client_set_header(h, "Accept", accept);
+        if (r != ESP_OK) {
+            *status = -(int)r;
+            esp_http_client_cleanup(h);
+            return NULL;
+        }
     } else if (json) {
         esp_http_client_set_header(h, "Accept", "application/vnd.github+json");
     }
     for (int i = 0; i < 7; i++) {
+        if (active && !active(context)) {
+            *status = NATIVE_GET_CANCELLED;
+            esp_http_client_cleanup(h);
+            return NULL;
+        }
         esp_err_t r = esp_http_client_open(h, 0);
         if (r != ESP_OK) {
             ESP_LOGW(TAG, "Verbindung fehlgeschlagen: %s", esp_err_to_name(r));
@@ -69,9 +98,27 @@ static esp_http_client_handle_t oeffnen(
             esp_http_client_cleanup(h);
             return NULL;
         }
+        if (active && !active(context)) {
+            *status = NATIVE_GET_CANCELLED;
+            esp_http_client_close(h);
+            esp_http_client_cleanup(h);
+            return NULL;
+        }
         *laenge = esp_http_client_fetch_headers(h);
+        if (active && !active(context)) {
+            *status = NATIVE_GET_CANCELLED;
+            esp_http_client_close(h);
+            esp_http_client_cleanup(h);
+            return NULL;
+        }
+        if (*laenge < 0) {
+            *status = -1;
+            esp_http_client_close(h);
+            esp_http_client_cleanup(h);
+            return NULL;
+        }
         *status = esp_http_client_get_status_code(h);
-        if (!authorization && (*status == 301 || *status == 302 || *status == 303 || *status == 307 || *status == 308)) {
+        if (!no_redirect && (*status == 301 || *status == 302 || *status == 303 || *status == 307 || *status == 308)) {
             esp_http_client_set_redirection(h);
             esp_http_client_close(h);
             continue;
@@ -87,7 +134,7 @@ static esp_http_client_handle_t oeffnen(
 // (≥ 0) oder negativer Fehler; *status = HTTP-Status.
 int esp32os_https_text(const char *url, int json, char *puffer, int max, int *status) {
     int64_t laenge = 0;
-    esp_http_client_handle_t h = oeffnen(url, json, NULL, NULL, &laenge, status);
+    esp_http_client_handle_t h = oeffnen(url, json, NULL, NULL, &laenge, status, NULL, NULL, NULL, NULL, false);
     if (!h) return *status < 0 ? *status : -1;
     int n = 0;
     while (n < max - 1) {
@@ -101,20 +148,81 @@ int esp32os_https_text(const char *url, int json, char *puffer, int max, int *st
     return n;
 }
 
+// `target` remains alive until the returned client has been cleaned up.
+static esp_http_client_handle_t native_open(
+    const char *url, const char *authorization, const char *ca, int allow_http, int binary,
+    int *status, int64_t *length, native_http_target *target, int (*active)(void *), void *context,
+    bool authenticated) {
+    if (!url || (strncmp(url, "https://", 8) != 0 && !(allow_http && strncmp(url, "http://", 7) == 0)) ||
+        (authenticated && (!authorization || strncmp(authorization, "Bearer ", 7) != 0 || !authorization[7])) ||
+        (!authenticated && authorization) || !status || !length || !target)
+        return NULL;
+#if CONFIG_LOG_MAXIMUM_LEVEL > 3
+    ESP_LOGE(TAG, "Native HTTP disabled: ESP-IDF debug logging can expose request secrets");
+    *status = -34;
+    return NULL;
+#endif
+    if (authenticated) {
+        for (const unsigned char *token = (const unsigned char *)authorization + 7; *token; token++) {
+            if (*token <= 0x20 || *token > 0x7E) { *status = -1; return NULL; }
+        }
+    }
+    if (active && !active(context)) { *status = NATIVE_GET_CANCELLED; return NULL; }
+    const char *hostname = NULL;
+    const char *authority = NULL;
+    if (active) {
+        int result = native_http_resolve_target(url, target, active, context);
+        if (result != 0) { *status = result; return NULL; }
+        url = target->url;
+        hostname = target->hostname;
+        authority = target->authority;
+    }
+    esp_http_client_handle_t h = oeffnen(url, binary ? 2 : 0, authorization, ca, length, status,
+                                         active, context, hostname, authority, true);
+    if (h && active && esp_http_client_set_timeout_ms(h, NATIVE_GET_READ_TIMEOUT_MS) != ESP_OK) {
+        *status = -1;
+        esp_http_client_close(h);
+        esp_http_client_cleanup(h);
+        return NULL;
+    }
+    return h;
+}
+
+static esp_http_client_handle_t bearer_open(
+    const char *url, const char *authorization, const char *ca, int allow_http, int binary,
+    int *status, int64_t *length, native_http_target *target, int (*active)(void *), void *context) {
+    return native_open(url, authorization, ca, allow_http, binary, status, length, target, active, context, true);
+}
+
+static int bearer_read(esp_http_client_handle_t h, char *buffer, int length,
+                       int (*active)(void *), void *context) {
+    int result;
+    do {
+        if (active && !active(context)) return NATIVE_GET_CANCELLED;
+        result = esp_http_client_read(h, buffer, length);
+        if (active && !active(context)) return NATIVE_GET_CANCELLED;
+    } while (active && result == -ESP_ERR_HTTP_EAGAIN);
+    return result;
+}
+
 // Authenticated state requests never follow redirects, so an Authorization
 // header cannot be forwarded to a different host.
-int esp32os_https_bearer_text(
-    const char *url, const char *authorization, const char *ca, int allow_http, int binary, char *puffer, int max, int *status) {
-    if (!url || (strncmp(url, "https://", 8) != 0 && !(allow_http && strncmp(url, "http://", 7) == 0)) ||
-        !authorization || strncmp(authorization, "Bearer ", 7) != 0 ||
-        !authorization[7] || !puffer || max < 2 || !status)
-        return -1;
-    for (const unsigned char *token = (const unsigned char *)authorization + 7; *token; token++) {
-        if (*token <= 0x20 || *token > 0x7E) return -1;
-    }
+static int bearer_text(
+    const char *url, const char *authorization, const char *ca, int allow_http, int binary, char *puffer, int max,
+    int *status, int (*active)(void *), void *context) {
+    if (!puffer || max < 2 || !status) return -1;
+    *status = -1;
+    native_http_target target;
     int64_t laenge = 0;
-    esp_http_client_handle_t h = oeffnen(url, binary ? 2 : 0, authorization, ca, &laenge, status);
+    esp_http_client_handle_t h = bearer_open(url, authorization, ca, allow_http, binary,
+                                            status, &laenge, &target, active, context);
     if (!h) return *status < 0 ? *status : -1;
+    if (active && !active(context)) {
+        *status = NATIVE_GET_CANCELLED;
+        esp_http_client_close(h);
+        esp_http_client_cleanup(h);
+        return NATIVE_GET_CANCELLED;
+    }
     if (laenge >= max) {
         *status = -3;
         esp_http_client_close(h);
@@ -123,7 +231,21 @@ int esp32os_https_bearer_text(
     }
     int n = 0;
     while (n < max - 1) {
-        int k = esp_http_client_read(h, puffer + n, max - 1 - n);
+        if (active && !active(context)) {
+            *status = NATIVE_GET_CANCELLED;
+            esp_http_client_close(h);
+            esp_http_client_cleanup(h);
+            return NATIVE_GET_CANCELLED;
+        }
+        int capacity = max - 1 - n;
+        if (active && capacity > NATIVE_GET_READ_CHUNK) capacity = NATIVE_GET_READ_CHUNK;
+        int k = bearer_read(h, puffer + n, capacity, active, context);
+        if (k == NATIVE_GET_CANCELLED) {
+            *status = NATIVE_GET_CANCELLED;
+            esp_http_client_close(h);
+            esp_http_client_cleanup(h);
+            return NATIVE_GET_CANCELLED;
+        }
         if (k < 0) {
             *status = -1;
             esp_http_client_close(h);
@@ -135,7 +257,13 @@ int esp32os_https_bearer_text(
     }
     if (n == max - 1) {
         char extra;
-        int extra_read = esp_http_client_read(h, &extra, 1);
+        int extra_read = bearer_read(h, &extra, 1, active, context);
+        if (extra_read == NATIVE_GET_CANCELLED) {
+            *status = NATIVE_GET_CANCELLED;
+            esp_http_client_close(h);
+            esp_http_client_cleanup(h);
+            return NATIVE_GET_CANCELLED;
+        }
         if (extra_read != 0) {
             *status = extra_read > 0 ? -3 : -1;
             esp_http_client_close(h);
@@ -153,6 +281,82 @@ int esp32os_https_bearer_text(
     esp_http_client_close(h);
     esp_http_client_cleanup(h);
     return n;
+}
+
+int esp32os_https_bearer_text(
+    const char *url, const char *authorization, const char *ca, int allow_http, int binary, char *puffer, int max,
+    int *status) {
+    return bearer_text(url, authorization, ca, allow_http, binary, puffer, max, status, NULL, NULL);
+}
+
+int esp32os_https_bearer_controlled(
+    const char *url, const char *authorization, const char *ca, int allow_http, int binary, char *puffer, int max,
+    int *status, int (*active)(void *), void *context) {
+    if (!active) return -1;
+    return bearer_text(url, authorization, ca, allow_http, binary, puffer, max, status, active, context);
+}
+
+// Internal worker interface: callbacks are synchronous and must not retain
+// the buffer. Data already delivered may precede an error or cancellation.
+static int native_http_stream(
+    const char *url, const char *authorization, const char *ca, int allow_http, int binary, int max,
+    int *status, int (*active)(void *), int (*headers)(void *, int, int64_t),
+    int (*data)(void *, const void *, int), void *context, bool authenticated) {
+    if (!status || !active || !headers || !data || max < 1) return -1;
+    *status = -1;
+    native_http_target target;
+    int64_t length = 0;
+    esp_http_client_handle_t h = native_open(url, authorization, ca, allow_http, binary,
+                                            status, &length, &target, active, context, authenticated);
+    if (!h) return *status < 0 ? *status : -1;
+
+    int result = 0;
+    if (!active(context)) result = NATIVE_GET_CANCELLED;
+    else if (*status < 100 || *status > 599) result = -1;
+    else if (length > max) result = -3;
+    else {
+        result = headers(context, *status, length);
+        if (result > 0) result = -1;
+    }
+    char buffer[2048];
+    int total = 0;
+    while (result == 0) {
+        if (!active(context)) { result = NATIVE_GET_CANCELLED; break; }
+        int capacity = max - total;
+        if (capacity > (int)sizeof(buffer)) capacity = sizeof(buffer);
+        if (capacity == 0) capacity = 1;
+        int n = bearer_read(h, buffer, capacity, active, context);
+        if (n == NATIVE_GET_CANCELLED) { result = NATIVE_GET_CANCELLED; break; }
+        if (n < 0 || n > capacity) { result = -1; break; }
+        if (n == 0) {
+            if (!esp_http_client_is_complete_data_received(h)) result = -1;
+            break;
+        }
+        if (total == max) { result = -3; break; }
+        result = data(context, buffer, n);
+        if (result > 0) result = -1;
+        total += n;
+    }
+    if (result < 0) *status = result;
+    esp_http_client_close(h);
+    esp_http_client_cleanup(h);
+    return result;
+}
+
+int esp32os_https_bearer_stream(
+    const char *url, const char *authorization, const char *ca, int allow_http, int binary, int max,
+    int *status, int (*active)(void *), int (*headers)(void *, int, int64_t),
+    int (*data)(void *, const void *, int), void *context) {
+    return native_http_stream(url, authorization, ca, allow_http, binary, max, status,
+                              active, headers, data, context, true);
+}
+
+int esp32os_https_public_stream(
+    const char *url, const char *ca, int allow_http, int binary, int max,
+    int *status, int (*active)(void *), int (*headers)(void *, int, int64_t),
+    int (*data)(void *, const void *, int), void *context) {
+    return native_http_stream(url, NULL, ca, allow_http, binary, max, status,
+                              active, headers, data, context, false);
 }
 
 // ---- Schreib-Task: Flash löschen/schreiben verlangt einen Stapel im
@@ -366,7 +570,7 @@ static int bild_von_url(const char *url, const char *label, const unsigned char 
     if (!startplatz && ist_startplatz(p)) return -1;
     int64_t laenge = 0;
     int status = 0;
-    esp_http_client_handle_t h = oeffnen(url, 0, NULL, NULL, &laenge, &status);
+    esp_http_client_handle_t h = oeffnen(url, 0, NULL, NULL, &laenge, &status, NULL, NULL, NULL, NULL, false);
     if (!h) return -2;
     if (status != 200 || laenge <= 0 || laenge > (int64_t)p->size) {
         ESP_LOGW(TAG, "Abbild: Status %d, Länge %lld (Platz %lu)", status, (long long)laenge, (unsigned long)p->size);

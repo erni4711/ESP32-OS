@@ -394,6 +394,7 @@ name = "desktop"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "hati-core",
  "kern",
  "kolibri",
  "konsole",
@@ -660,6 +661,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "esp32os-http-wire"
+version = "0.1.0"
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -804,6 +809,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 
 [[package]]
+name = "hati-core"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "zmij",
+]
+
+[[package]]
 name = "heapless"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -920,6 +933,7 @@ dependencies = [
 name = "kern"
 version = "0.1.0"
 dependencies = [
+ "esp32os-http-wire",
  "md-5",
  "sha2",
  "subtle",
@@ -1177,6 +1191,7 @@ dependencies = [
  "doom",
  "embuild",
  "esp-idf-svc",
+ "esp32os-http-wire",
  "kern",
  "kolibri",
  "konsole",

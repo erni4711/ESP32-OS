@@ -7,22 +7,33 @@ use kern::{sprache::t, sys};
 use crate::hati_ha::{ClimateState, Command, EntityDetail, ForecastHour, LightCommand};
 use crate::hati_live::{Client as HaClient, View as HaView};
 use crate::hati_fonts::Fonts;
+use hati_core::documents::{DocumentError, Documents, Storage};
+use hati_core::grid::MAX_TILES;
+use hati_core::settings::{
+    AdminHomeAssistantChange, home_assistant_settings_json, normalize_ha_base_url,
+    parse_admin_home_assistant_settings, resolve_admin_home_assistant_settings, valid_ha_token,
+};
 use serde_json::Value;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::File;
+#[cfg(test)]
+use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const GRID_COLUMNS: usize = 7;
-pub const GRID_ROWS: usize = 5;
-pub const MAX_GRID_BYTES: usize = 128 * 1024;
-pub const MAX_STORED_GRID_BYTES: usize = 64 * 1024;
-pub const MAX_FOLDER_BYTES: usize = 8 * 1024 - 1;
-pub const MAX_BACKUP_BYTES: usize = MAX_GRID_BYTES * 12;
-pub const MAX_ADMIN_SETTINGS_BYTES: usize = 1024;
-const MAX_FOLDERS: usize = 10;
-const MAX_TILES: usize = GRID_COLUMNS * GRID_ROWS;
+pub use hati_core::grid::{GRID_COLUMNS, GRID_ROWS, Grid, GridError, MAX_GRID_BYTES};
+use hati_core::layout::{layout_tiles, TileRect};
+use hati_core::tile::{
+    navigation_target, tile_entity, visible_entities, wled_preset_entity, TILE_EMPTY, TILE_SENSOR, TILE_SCENE,
+    TILE_NAVIGATE, TILE_SWITCH, TILE_SETTINGS, TILE_BACK, TILE_CLOCK, TILE_TEXT, TILE_WEATHER,
+    TILE_ENERGY, TILE_MEDIA, TILE_ANIMATE, TILE_CLIMATE, TILE_CAMERA, TILE_COVER, TILE_DART, TILE_WLED,
+};
+pub use hati_core::folders::{FolderList, FolderListError, MAX_FOLDER_BYTES};
+pub use hati_core::backup::{Backup, BackupError, MAX_BACKUP_BYTES};
+pub use hati_core::documents::MAX_STORED_GRID_BYTES;
+pub use hati_core::admin_documents::Response as AdminApiResponse;
+pub use hati_core::settings::MAX_ADMIN_SETTINGS_BYTES;
 const EXIT: u32 = 2;
 const AUTOSTART: u32 = 3;
 const HA_CONFIG: u32 = 4;
@@ -47,26 +58,6 @@ const DART_ERROR_CLOSE: u32 = 22;
 const TILE_BUTTON_BASE: u32 = 0x100;
 const LIGHT_BUTTON_BASE: u32 = 0x200;
 const CLIMATE_KNOB_BUTTON_BASE: u32 = 0x300;
-const GRID_PADDING: i32 = 8;
-const GRID_GAP: i32 = 6;
-const TILE_EMPTY: i64 = 0;
-const TILE_SENSOR: i64 = 1;
-const TILE_SCENE: i64 = 2;
-const TILE_NAVIGATE: i64 = 4;
-const TILE_SWITCH: i64 = 5;
-const TILE_SETTINGS: i64 = 7;
-const TILE_BACK: i64 = 8;
-const TILE_CLOCK: i64 = 9;
-const TILE_TEXT: i64 = 10;
-const TILE_WEATHER: i64 = 12;
-const TILE_ENERGY: i64 = 14;
-const TILE_MEDIA: i64 = 15;
-const TILE_ANIMATE: i64 = 16;
-const TILE_CLIMATE: i64 = 17;
-const TILE_CAMERA: i64 = 18;
-const TILE_COVER: i64 = 19;
-const TILE_DART: i64 = 20;
-const TILE_WLED: i64 = 21;
 const DART_APP: &str = "/sys/apps/hatidart.eapp";
 
 fn taskbar_state() -> Option<(u32, bool)> {
@@ -395,65 +386,6 @@ fn climate_target_label(climate: &ClimateState) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TileRect {
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct PositionedTile<'a> {
-    index: usize,
-    data: &'a Value,
-    rect: TileRect,
-}
-
-fn layout_tiles(grid: &Grid, width: i32, height: i32) -> Vec<PositionedTile<'_>> {
-    let available_width = width - 2 * GRID_PADDING - (GRID_COLUMNS as i32 - 1) * GRID_GAP;
-    let available_height = height - 2 * GRID_PADDING - (GRID_ROWS as i32 - 1) * GRID_GAP;
-    if available_width < GRID_COLUMNS as i32 || available_height < GRID_ROWS as i32 {
-        return Vec::new();
-    }
-    let cell_width = available_width / GRID_COLUMNS as i32;
-    let cell_height = available_height / GRID_ROWS as i32;
-    let mut occupied = [[false; GRID_COLUMNS]; GRID_ROWS];
-    let mut positioned = Vec::with_capacity(grid.tiles().len());
-
-    for (index, tile) in grid.tiles().iter().enumerate() {
-        let tile_type = tile.get("type").and_then(Value::as_i64).unwrap_or(TILE_EMPTY);
-        if tile_type == TILE_EMPTY {
-            continue;
-        }
-        let col = tile.get("col").and_then(Value::as_u64).unwrap_or((index % GRID_COLUMNS) as u64) as usize;
-        let row = tile.get("row").and_then(Value::as_u64).unwrap_or((index / GRID_COLUMNS) as u64) as usize;
-        let span_width = tile.get("span_w").and_then(Value::as_u64).unwrap_or(1) as usize;
-        let span_height = tile.get("span_h").and_then(Value::as_u64).unwrap_or(1) as usize;
-
-        if (row..row + span_height).any(|r| (col..col + span_width).any(|c| occupied[r][c])) {
-            continue;
-        }
-        for r in row..row + span_height {
-            for c in col..col + span_width {
-                occupied[r][c] = true;
-            }
-        }
-
-        positioned.push(PositionedTile {
-            index,
-            data: tile,
-            rect: TileRect {
-                x: GRID_PADDING + col as i32 * (cell_width + GRID_GAP),
-                y: GRID_PADDING + row as i32 * (cell_height + GRID_GAP),
-                width: span_width as i32 * cell_width + (span_width as i32 - 1) * GRID_GAP,
-                height: span_height as i32 * cell_height + (span_height as i32 - 1) * GRID_GAP,
-            },
-        });
-    }
-    positioned
-}
-
 fn fit_text(value: &str, max_chars: usize) -> String {
     value.chars().take_while(|character| !matches!(character, '\n' | '\r')).take(max_chars).collect()
 }
@@ -682,18 +614,6 @@ fn clock_minute_key() -> i64 {
     kern::zeit::lokal(kern::zeit::unix()).div_euclid(60)
 }
 
-fn navigation_target(tile: &Value) -> Option<u8> {
-    match tile.get("type").and_then(Value::as_i64) {
-        Some(TILE_BACK) => Some(0),
-        Some(TILE_NAVIGATE) => tile
-            .get("navigate_target")
-            .and_then(|value| value.as_i64().or_else(|| value.as_str().and_then(|text| text.parse().ok())))
-            .filter(|target| (0..MAX_FOLDERS as i64).contains(target))
-            .map(|target| target as u8),
-        _ => None,
-    }
-}
-
 fn navigation_target_for_button(grid: &Grid, button_id: u32) -> Option<u8> {
     let index = button_id.checked_sub(TILE_BUTTON_BASE)? as usize;
     grid.tiles().get(index).and_then(navigation_target)
@@ -720,25 +640,6 @@ fn display_folder_name(folder_id: u8, folders: Option<&FolderList>) -> String {
             format!("{} {}", t("Folder", "Ordner"), folder_id + 1)
         }
     })
-}
-
-fn normalize_ha_base_url(input: &str) -> Option<String> {
-    let url = input.trim().trim_end_matches('/');
-    let authority_and_path = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
-    let authority = authority_and_path.split('/').next()?;
-    if url.len() > 255
-        || authority.is_empty()
-        || authority.contains('@')
-        || url.contains(['?', '#', '\\'])
-        || !url.bytes().all(|byte| byte.is_ascii_graphic())
-    {
-        return None;
-    }
-    Some(url.to_owned())
-}
-
-fn valid_ha_token(token: &str) -> bool {
-    token.len() <= 255 && token.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
 fn configure_home_assistant(existing_url: Option<&str>) -> Result<Option<(String, String)>, &'static str> {
@@ -840,82 +741,6 @@ fn navigation_label(tile: &Value, folders: Option<&FolderList>) -> String {
                 .unwrap_or_else(|| t("Folder", "Ordner").to_owned())
         },
     )
-}
-
-fn tile_entity(tile: &Value) -> Option<&str> {
-    let tile_type = tile.get("type").and_then(Value::as_i64)?;
-    let legacy = match tile_type {
-        TILE_SENSOR => "sensor_entity",
-        TILE_SCENE => "scene_alias",
-        TILE_SWITCH => "switch_entity",
-        TILE_CLIMATE => "climate_entity",
-        TILE_WEATHER => "weather_entity",
-        TILE_MEDIA => "media_entity",
-        TILE_CAMERA => "camera_entity",
-        TILE_WLED => "wled_entity",
-        _ => return None,
-    };
-    let entity = tile.get("entity_id").or_else(|| tile.get(legacy));
-    entity.or_else(|| if tile_type == TILE_SCENE { tile.get("scene_entity") } else { None })
-        .and_then(Value::as_str)
-}
-
-fn wled_preset_entity(tile: &Value) -> Option<String> {
-    if let Some(preset) = tile.get("wled_preset_entity").and_then(Value::as_str).filter(|value| !value.is_empty()) {
-        return (preset.starts_with("select.") && crate::hati_ha::valid_entity_id(preset)).then(|| preset.to_owned());
-    }
-    let light = tile_entity(tile).filter(|entity| crate::hati_ha::valid_entity_id(entity))?;
-    let name = light.strip_prefix("light.")?;
-    let digits = name.trim_end_matches(|character: char| character.is_ascii_digit()).len();
-    let (stem, suffix) = if digits < name.len() && digits > 0 && name.as_bytes()[digits - 1] == b'_' {
-        (&name[..digits - 1], &name[digits - 1..])
-    } else {
-        (name, "")
-    };
-    let preset = format!("select.{stem}_preset{suffix}");
-    crate::hati_ha::valid_entity_id(&preset).then_some(preset)
-}
-
-fn visible_entities(grid: Option<&Grid>, width: i32, height: i32) -> Vec<String> {
-    let mut entities = Vec::new();
-    if let Some(grid) = grid {
-        for tile in layout_tiles(grid, width, height) {
-            if let Some(entity) = tile_entity(tile.data)
-                && crate::hati_ha::valid_entity_id(entity)
-                && !entities.iter().any(|existing| existing == entity)
-            {
-                entities.push(entity.to_owned());
-            }
-            if tile.data.get("type").and_then(Value::as_i64) == Some(TILE_CLIMATE)
-                && let Some(climate) = tile_entity(tile.data).filter(|entity| crate::hati_ha::valid_entity_id(entity))
-                && let Some(entity) = climate.strip_prefix("climate.")
-            {
-                let battery = format!("sensor.{entity}_battery");
-                if crate::hati_ha::valid_entity_id(&battery) && !entities.contains(&battery) {
-                    entities.push(battery);
-                }
-            }
-            if tile.data.get("type").and_then(Value::as_i64) == Some(TILE_WLED)
-                && let Some(preset) = wled_preset_entity(tile.data)
-                && !entities.contains(&preset)
-            {
-                entities.push(preset);
-            }
-            if tile.data.get("type").and_then(Value::as_i64) == Some(TILE_WEATHER) {
-                let forecasts: &[&str] = if tile.rect.width >= 800 && tile.rect.height >= 480 {
-                    &["sensor.owm_onecall_daily", "sensor.owm_onecall_hourly"]
-                } else {
-                    &["sensor.owm_onecall_daily"]
-                };
-                for &forecast in forecasts {
-                    if !entities.iter().any(|entity| entity == forecast) {
-                        entities.push(forecast.into());
-                    }
-                }
-            }
-        }
-    }
-    entities
 }
 
 fn weather_forecast_top(rect: TileRect) -> i32 {
@@ -1959,6 +1784,10 @@ fn run_dart(start: fn(&str, &str) -> i32) -> Result<(), String> {
 }
 
 pub fn programm() {
+    if cfg!(feature = "experimental-hati-eapps") {
+        sys::debug_text("HATi preview disabled in experimental eapp mode");
+        return;
+    }
     programm_mit(&Store::device(), kern::datei::starten);
 }
 
@@ -2410,398 +2239,6 @@ fn programm_mit(store: &Store, start_dart: fn(&str, &str) -> i32) {
 }
 
 #[derive(Debug)]
-pub enum GridError {
-    TooLarge,
-    InvalidJson(serde_json::Error),
-    MissingTiles,
-    TooManyTiles,
-    InvalidTile { index: usize, field: &'static str },
-}
-
-impl fmt::Display for GridError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooLarge => write!(f, "tile JSON exceeds {MAX_GRID_BYTES} bytes"),
-            Self::InvalidJson(err) => write!(f, "invalid tile JSON: {err}"),
-            Self::MissingTiles => write!(f, "expected a tile array or an object containing a tiles array"),
-            Self::TooManyTiles => write!(f, "tile grid exceeds {MAX_TILES} entries"),
-            Self::InvalidTile { index, field } => write!(f, "invalid {field} in tile {index}"),
-        }
-    }
-}
-
-impl std::error::Error for GridError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::InvalidJson(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-/// A single grid. Unknown tile fields and numeric tile types are retained.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Grid {
-    document: Value,
-}
-
-impl Grid {
-    /// Reads a bare array or the legacy `{"tiles": [...]}` form.
-    ///
-    /// Folder exports and screensaver metadata are separate documents and
-    /// must not be discarded by treating them as a single grid.
-    pub fn from_json(data: &[u8]) -> Result<Self, GridError> {
-        if data.len() > MAX_GRID_BYTES {
-            return Err(GridError::TooLarge);
-        }
-        let document: Value = serde_json::from_slice(data).map_err(GridError::InvalidJson)?;
-        let tiles = match &document {
-            Value::Array(tiles) => tiles,
-            Value::Object(object) => object.get("tiles").and_then(Value::as_array).ok_or(GridError::MissingTiles)?,
-            _ => return Err(GridError::MissingTiles),
-        };
-        validate_tiles(tiles)?;
-        let grid = Self { document };
-        grid.to_json()?;
-        Ok(grid)
-    }
-
-    pub fn tiles(&self) -> &[Value] {
-        match &self.document {
-            Value::Array(tiles) => tiles,
-            Value::Object(object) => object["tiles"].as_array().expect("validated tile array"),
-            _ => unreachable!("validated grid document"),
-        }
-    }
-
-    fn tiles_mut(&mut self) -> &mut Vec<Value> {
-        match &mut self.document {
-            Value::Array(tiles) => tiles,
-            Value::Object(object) => {
-                object.get_mut("tiles").and_then(Value::as_array_mut).expect("validated tile array")
-            }
-            _ => unreachable!("validated grid document"),
-        }
-    }
-
-    /// Revalidates before replacing anything, so an invalid edit leaves the
-    /// original grid unchanged.
-    pub fn replace_tile(&mut self, index: usize, tile: Value) -> Result<(), GridError> {
-        if index >= self.tiles().len() {
-            return Err(GridError::InvalidTile { index, field: "index" });
-        }
-        validate_tile(index, &tile)?;
-        let previous = std::mem::replace(&mut self.tiles_mut()[index], tile);
-        if let Err(error) = self.to_json() {
-            self.tiles_mut()[index] = previous;
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    /// Preserves the input document shape and unknown wrapper fields.
-    pub fn to_json(&self) -> Result<Vec<u8>, GridError> {
-        bounded_json(&self.document, MAX_GRID_BYTES)
-    }
-
-    /// Serializes just the tile array, as returned by the tile API.
-    pub fn to_api_json(&self) -> Result<Vec<u8>, GridError> {
-        let value = match &self.document {
-            Value::Array(_) => &self.document,
-            Value::Object(object) => &object["tiles"],
-            _ => unreachable!("validated grid document"),
-        };
-        bounded_json(value, MAX_GRID_BYTES)
-    }
-}
-
-#[derive(Debug)]
-pub enum FolderListError {
-    TooLarge,
-    InvalidJson(serde_json::Error),
-    MissingFolders,
-    TooManyFolders,
-    InvalidFolder { index: usize, field: &'static str },
-    DuplicateFolder(u8),
-    InvalidDocument,
-}
-
-impl fmt::Display for FolderListError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooLarge => write!(f, "folder JSON exceeds {MAX_FOLDER_BYTES} bytes"),
-            Self::InvalidJson(err) => write!(f, "invalid folder JSON: {err}"),
-            Self::MissingFolders => write!(f, "expected a folder array or an object containing a folders array"),
-            Self::TooManyFolders => write!(f, "folder list exceeds {MAX_FOLDERS} entries"),
-            Self::InvalidFolder { index, field } => write!(f, "invalid {field} in folder {index}"),
-            Self::DuplicateFolder(id) => write!(f, "duplicate folder ID {id}"),
-            Self::InvalidDocument => write!(f, "invalid folder document"),
-        }
-    }
-}
-
-impl std::error::Error for FolderListError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::InvalidJson(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-/// Folder metadata in either the persisted array wrapper or API response form.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FolderList {
-    document: Value,
-}
-
-impl FolderList {
-    pub fn from_json(data: &[u8]) -> Result<Self, FolderListError> {
-        if data.len() > MAX_FOLDER_BYTES {
-            return Err(FolderListError::TooLarge);
-        }
-        let document: Value = serde_json::from_slice(data).map_err(FolderListError::InvalidJson)?;
-        validate_folder_document(&document)?;
-        let list = Self { document };
-        list.to_json()?;
-        Ok(list)
-    }
-
-    pub fn entries(&self) -> &[Value] {
-        folder_entries(&self.document).expect("validated folder document")
-    }
-
-    pub fn name(&self, folder_id: u8) -> Option<&str> {
-        self.entries()
-            .iter()
-            .find(|folder| folder.get("id").and_then(Value::as_u64) == Some(u64::from(folder_id)))
-            .and_then(|folder| folder.get("name"))
-            .and_then(Value::as_str)
-            .filter(|name| !name.trim().is_empty())
-    }
-
-    /// Preserves the original array/object response shape and unknown fields.
-    pub fn to_json(&self) -> Result<Vec<u8>, FolderListError> {
-        bounded_json(&self.document, MAX_FOLDER_BYTES).map_err(|error| match error {
-            GridError::TooLarge => FolderListError::TooLarge,
-            GridError::InvalidJson(error) => FolderListError::InvalidJson(error),
-            _ => FolderListError::InvalidDocument,
-        })
-    }
-}
-
-fn folder_entries(value: &Value) -> Option<&Vec<Value>> {
-    value.as_array().or_else(|| value.get("folders").and_then(Value::as_array))
-}
-
-fn validate_folder_document(document: &Value) -> Result<[bool; MAX_FOLDERS], FolderListError> {
-    let entries = folder_entries(document).ok_or(FolderListError::MissingFolders)?;
-    if entries.len() > MAX_FOLDERS {
-        return Err(FolderListError::TooManyFolders);
-    }
-    if document
-        .as_object()
-        .and_then(|object| object.get("success"))
-        .is_some_and(|success| success.as_bool() != Some(true))
-    {
-        return Err(FolderListError::InvalidDocument);
-    }
-    let mut ids = [false; MAX_FOLDERS];
-    for (index, folder) in entries.iter().enumerate() {
-        let folder = folder.as_object().ok_or(FolderListError::InvalidFolder { index, field: "object" })?;
-        let id = folder
-            .get("id")
-            .and_then(Value::as_u64)
-            .filter(|id| *id < MAX_FOLDERS as u64)
-            .ok_or(FolderListError::InvalidFolder { index, field: "id" })? as usize;
-        if ids[id] {
-            return Err(FolderListError::DuplicateFolder(id as u8));
-        }
-        ids[id] = true;
-        if let Some(parent_id) = folder.get("parent_id")
-            && parent_id.as_u64().is_none_or(|parent| parent >= MAX_FOLDERS as u64)
-        {
-            return Err(FolderListError::InvalidFolder { index, field: "parent_id" });
-        }
-        for field in ["name", "icon_name"] {
-            if folder.get(field).is_some_and(|value| !value.is_string()) {
-                return Err(FolderListError::InvalidFolder { index, field });
-            }
-        }
-        if folder.get("pin_enabled").is_some_and(|value| !value.is_boolean()) {
-            return Err(FolderListError::InvalidFolder { index, field: "pin_enabled" });
-        }
-    }
-    Ok(ids)
-}
-
-#[derive(Debug)]
-pub enum BackupError {
-    TooLarge,
-    InvalidJson(serde_json::Error),
-    MissingGrids,
-    FolderMetadata(FolderListError),
-    InvalidGridId(String),
-    GridMissingFolder(u8),
-    Grid { folder_id: u8, source: GridError },
-    GridNotInFolder(u8),
-    InvalidDocument,
-    InvalidScreensaver(&'static str),
-}
-
-impl fmt::Display for BackupError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooLarge => write!(f, "HATi backup exceeds {MAX_BACKUP_BYTES} bytes"),
-            Self::InvalidJson(err) => write!(f, "invalid HATi backup JSON: {err}"),
-            Self::MissingGrids => write!(f, "expected a HATi backup object containing a grids object"),
-            Self::FolderMetadata(err) => write!(f, "invalid folder metadata: {err}"),
-            Self::InvalidGridId(id) => write!(f, "invalid folder grid ID {id:?}"),
-            Self::GridMissingFolder(id) => write!(f, "grid {id} has no matching folder metadata"),
-            Self::Grid { folder_id, source } => write!(f, "invalid grid for folder {folder_id}: {source}"),
-            Self::GridNotInFolder(id) => write!(f, "folder {id} is not present in the backup"),
-            Self::InvalidDocument => write!(f, "invalid HATi backup document"),
-            Self::InvalidScreensaver(field) => write!(f, "invalid screensaver {field}"),
-        }
-    }
-}
-
-impl std::error::Error for BackupError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::InvalidJson(err) => Some(err),
-            Self::FolderMetadata(err) => Some(err),
-            Self::Grid { source, .. } => Some(source),
-            _ => None,
-        }
-    }
-}
-
-/// Full HATi export, including folder metadata and the separate screensaver.
-/// The JSON tree is bounded but its peak memory use has not been measured on
-/// the ESP32-P4; do not connect this parser to device input yet.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Backup {
-    document: Value,
-}
-
-impl Backup {
-    pub fn from_json(data: &[u8]) -> Result<Self, BackupError> {
-        if data.len() > MAX_BACKUP_BYTES {
-            return Err(BackupError::TooLarge);
-        }
-        let document: Value = serde_json::from_slice(data).map_err(BackupError::InvalidJson)?;
-        let object = document.as_object().ok_or(BackupError::MissingGrids)?;
-        let grids = object.get("grids").and_then(Value::as_object).ok_or(BackupError::MissingGrids)?;
-        let mut grid_ids = [false; MAX_FOLDERS];
-        for (key, grid) in grids {
-            let folder_id = key
-                .parse::<usize>()
-                .ok()
-                .filter(|id| *id < MAX_FOLDERS)
-                .ok_or_else(|| BackupError::InvalidGridId(key.clone()))?;
-            if grid_ids[folder_id] {
-                return Err(BackupError::InvalidGridId(key.clone()));
-            }
-            grid_ids[folder_id] = true;
-            validate_backup_grid(folder_id as u8, grid)?;
-        }
-
-        if let Some(folder_data) = object.get("folders") {
-            let folder_ids = validate_folder_document(folder_data).map_err(BackupError::FolderMetadata)?;
-            if let Some(id) =
-                grid_ids.iter().enumerate().find_map(|(id, present)| (*present && !folder_ids[id]).then_some(id))
-            {
-                return Err(BackupError::GridMissingFolder(id as u8));
-            }
-        }
-
-        if let Some(screensaver) = object.get("screensaver") {
-            let screensaver = screensaver.as_object().ok_or(BackupError::InvalidScreensaver("object"))?;
-            if let Some(config) = screensaver.get("config")
-                && !config.is_object()
-            {
-                return Err(BackupError::InvalidScreensaver("config"));
-            }
-            if let Some(grid) = screensaver.get("grid") {
-                validate_backup_grid(100, grid)?;
-            }
-            if screensaver.get("source_layout").is_some_and(|layout| !layout.is_object()) {
-                return Err(BackupError::InvalidScreensaver("source_layout"));
-            }
-        }
-        if let Some(config) = object.get("screensaver_config")
-            && !config.is_object()
-        {
-            return Err(BackupError::InvalidScreensaver("config"));
-        }
-        if let Some(grid) = object.get("screensaver_grid") {
-            validate_backup_grid(100, grid)?;
-        }
-
-        let backup = Self { document };
-        backup.to_json()?;
-        Ok(backup)
-    }
-
-    pub fn grid_tiles(&self, folder_id: u8) -> Option<&[Value]> {
-        if folder_id as usize >= MAX_FOLDERS {
-            return None;
-        }
-        self.document["grids"][folder_id.to_string()].as_array().map(Vec::as_slice)
-    }
-
-    pub fn folders(&self) -> Option<&[Value]> {
-        folder_entries(&self.document["folders"]).map(Vec::as_slice)
-    }
-
-    /// Revalidates before replacing a folder so a failed edit preserves it.
-    pub fn replace_grid(&mut self, folder_id: u8, tiles: Vec<Value>) -> Result<(), BackupError> {
-        if folder_id as usize >= MAX_FOLDERS
-            || self.folders().is_some_and(|folders| {
-                !folders.iter().any(|folder| folder["id"].as_u64() == Some(u64::from(folder_id)))
-            })
-        {
-            return Err(BackupError::GridNotInFolder(folder_id));
-        }
-        let grid = Value::Array(tiles);
-        validate_backup_grid(folder_id, &grid)?;
-        let key = folder_id.to_string();
-        let previous =
-            self.document["grids"].as_object_mut().expect("validated grids object").insert(key.clone(), grid);
-        if let Err(error) = self.to_json() {
-            let grids = self.document["grids"].as_object_mut().expect("validated grids object");
-            match previous {
-                Some(previous) => {
-                    grids.insert(key.clone(), previous);
-                }
-                None => {
-                    grids.remove(&key);
-                }
-            }
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    /// Serializes the full export without dropping unknown fields.
-    pub fn to_json(&self) -> Result<Vec<u8>, BackupError> {
-        bounded_json(&self.document, MAX_BACKUP_BYTES).map_err(|error| match error {
-            GridError::TooLarge => BackupError::TooLarge,
-            GridError::InvalidJson(error) => BackupError::InvalidJson(error),
-            _ => BackupError::InvalidDocument,
-        })
-    }
-}
-
-fn validate_backup_grid(folder_id: u8, grid: &Value) -> Result<(), BackupError> {
-    let tiles = grid.as_array().ok_or_else(|| BackupError::Grid { folder_id, source: GridError::MissingTiles })?;
-    validate_tiles(tiles).map_err(|source| BackupError::Grid { folder_id, source })?;
-    bounded_json(grid, MAX_GRID_BYTES).map_err(|source| BackupError::Grid { folder_id, source })?;
-    Ok(())
-}
-
-#[derive(Debug)]
 pub enum StoreError {
     InvalidGridId(u8),
     Grid(GridError),
@@ -2863,37 +2300,35 @@ impl Store {
 
     /// Reads bounded bytes; callers can validate them with `Grid::from_json`.
     pub fn read_grid_json(&self, folder_id: u8) -> Result<Option<Vec<u8>>, StoreError> {
-        if folder_id as usize >= MAX_FOLDERS {
-            return Err(StoreError::InvalidGridId(folder_id));
-        }
-        self.read_bounded(&format!("t_f{folder_id}.json"), MAX_STORED_GRID_BYTES)
+        Documents::new(self).read_grid_json(folder_id).map_err(|error| self.document_error(error))
     }
 
     pub fn write_grid(&self, folder_id: u8, grid: &Grid) -> Result<(), StoreError> {
-        if folder_id as usize >= MAX_FOLDERS {
-            return Err(StoreError::InvalidGridId(folder_id));
-        }
-        let data = grid.to_json().map_err(StoreError::Grid)?;
-        let path = self.root.join(format!("t_f{folder_id}.json"));
-        if data.len() > MAX_STORED_GRID_BYTES {
-            return Err(StoreError::TooLarge { path, limit: MAX_STORED_GRID_BYTES });
-        }
-        self.write_atomic(&format!("t_f{folder_id}.json"), &data)
+        Documents::new(self).write_grid(folder_id, grid).map_err(|error| self.document_error(error))
     }
 
     pub fn read_folder_list_json(&self) -> Result<Option<Vec<u8>>, StoreError> {
-        self.read_bounded("t_folders.json", MAX_FOLDER_BYTES)
+        Documents::new(self).read_folder_list_json().map_err(|error| self.document_error(error))
     }
 
     pub fn write_folder_list(&self, folders: &FolderList) -> Result<(), StoreError> {
-        let data = folders.to_json().map_err(StoreError::FolderList)?;
-        self.write_atomic("t_folders.json", &data)
+        Documents::new(self).write_folder_list(folders).map_err(|error| self.document_error(error))
+    }
+
+    fn document_error(&self, error: DocumentError<StoreError>) -> StoreError {
+        match error {
+            DocumentError::InvalidGridId(id) => StoreError::InvalidGridId(id),
+            DocumentError::Grid(error) => StoreError::Grid(error),
+            DocumentError::FolderList(error) => StoreError::FolderList(error),
+            DocumentError::TooLarge { name, limit } => StoreError::TooLarge { path: self.root.join(name), limit },
+            DocumentError::Storage(error) => error,
+        }
     }
 
     fn read_bounded(&self, name: &str, limit: usize) -> Result<Option<Vec<u8>>, StoreError> {
         let _guard = self.gate.lock().unwrap_or_else(|error| error.into_inner());
         let path = self.root.join(name);
-        recover_file(&path).map_err(|source| io_error("recover", &path, source))?;
+        kern::atomic_file::recover(&path).map_err(|source| io_error("recover", &path, source))?;
         let file = match File::open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -2914,44 +2349,28 @@ impl Store {
     fn write_atomic(&self, name: &str, data: &[u8]) -> Result<(), StoreError> {
         let _guard = self.gate.lock().unwrap_or_else(|error| error.into_inner());
         let path = self.root.join(name);
-        let parent = path.parent().expect("store file has a parent directory");
-        fs::create_dir_all(parent).map_err(|source| io_error("create storage directory", parent, source))?;
-        recover_file(&path).map_err(|source| io_error("recover", &path, source))?;
-        let temporary = sidecar_path(&path, "tmp");
-        let backup = sidecar_path(&path, "bak");
-
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .map_err(|source| io_error("create temporary file", &temporary, source))?;
-        file.write_all(data).map_err(|source| io_error("write temporary file", &temporary, source))?;
-        file.sync_all().map_err(|source| io_error("sync temporary file", &temporary, source))?;
-        drop(file);
-
-        if path_exists(&path).map_err(|source| io_error("inspect", &path, source))? {
-            fs::rename(&path, &backup).map_err(|source| io_error("back up existing file", &path, source))?;
-        }
-        if let Err(replacement) = fs::rename(&temporary, &path) {
-            if path_exists(&backup).map_err(|source| io_error("inspect backup", &backup, source))? {
-                if let Err(restore) = fs::rename(&backup, &path) {
-                    return Err(StoreError::RecoveryFailed { path, replacement, restore });
-                }
+        kern::atomic_file::replace(&path, data).map_err(|error| match error {
+            kern::atomic_file::ReplaceError::Io { operation, path, source } => StoreError::Io { operation, path, source },
+            kern::atomic_file::ReplaceError::RecoveryFailed { path, replacement, restore } => {
+                StoreError::RecoveryFailed { path, replacement, restore }
             }
-            return Err(io_error("install new file", &path, replacement));
-        }
-        if path_exists(&backup).map_err(|source| io_error("inspect backup", &backup, source))? {
-            fs::remove_file(&backup).map_err(|source| StoreError::CommittedCleanup { path, source })?;
-        }
-        Ok(())
+            kern::atomic_file::ReplaceError::CommittedCleanup { path, source } => {
+                StoreError::CommittedCleanup { path, source }
+            }
+        })
     }
 }
 
-/// JSON response produced by the HATi admin data API.
-#[derive(Debug, PartialEq, Eq)]
-pub struct AdminApiResponse {
-    pub status: u16,
-    pub body: Vec<u8>,
+impl Storage for Store {
+    type Error = StoreError;
+
+    fn read_bounded(&self, name: &str, limit: usize) -> Result<Option<Vec<u8>>, Self::Error> {
+        Store::read_bounded(self, name, limit)
+    }
+
+    fn replace(&self, name: &str, data: &[u8]) -> Result<(), Self::Error> {
+        self.write_atomic(name, data)
+    }
 }
 
 /// Handle storage-backed HATi data and Home Assistant settings routes.
@@ -2964,96 +2383,15 @@ pub fn admin_api_request(store: &Store, method: &str, uri: &str, body: &[u8]) ->
     match (method, path) {
         ("GET", "/admin/settings") => admin_get_home_assistant_settings(),
         ("PUT", "/admin/settings") => admin_put_home_assistant_settings(body),
-        ("GET", "/admin/tiles") => {
-            let Some(folder_id) = admin_folder_id(query) else {
-                return admin_error(400, "invalid folder ID");
-            };
-            match store.read_grid_json(folder_id) {
-                Ok(Some(data)) => match Grid::from_json(&data) {
-                    Ok(grid) => match if query.split('&').any(|pair| pair == "document=1") {
-                        grid.to_json()
-                    } else {
-                        grid.to_api_json()
-                    } {
-                        Ok(body) => admin_response(200, body),
-                        Err(error) => {
-                            log_admin_storage_error("serialize tile grid", &error);
-                            admin_error(500, "could not serialize tile grid")
-                        }
-                    },
-                    Err(error) => {
-                        log_admin_storage_error("read tile grid", &error);
-                        admin_error(500, "stored tile grid is invalid")
-                    }
-                },
-                Ok(None) => admin_response(200, b"[]".to_vec()),
-                Err(error) => {
-                    log_admin_storage_error("read tile grid", &error);
-                    admin_error(500, "could not read tile grid")
-                }
+        (_, "/admin/settings") => admin_error(405, "method not allowed"),
+        _ => match hati_core::admin_documents::request(store, method, path, query, body) {
+            Some(Ok(response)) => response,
+            Some(Err(fault)) => {
+                log_admin_storage_error(fault.action, &fault.cause);
+                admin_error(500, fault.message)
             }
-        }
-        ("PUT", "/admin/tiles") => {
-            let Some(folder_id) = admin_folder_id(query) else {
-                return admin_error(400, "invalid folder ID");
-            };
-            if body.len() > MAX_GRID_BYTES {
-                return admin_error(413, "tile JSON is too large");
-            }
-            let grid = match Grid::from_json(body) {
-                Ok(grid) => grid,
-                Err(GridError::TooLarge) => return admin_error(413, "tile JSON is too large"),
-                Err(_) => return admin_error(400, "invalid tile JSON"),
-            };
-            match store.write_grid(folder_id, &grid) {
-                Ok(()) => admin_response(200, b"{\"success\":true}".to_vec()),
-                Err(StoreError::TooLarge { .. }) => admin_error(413, "tile JSON exceeds storage limit"),
-                Err(error) => {
-                    log_admin_storage_error("save tile grid", &error);
-                    admin_error(500, "could not save tile grid")
-                }
-            }
-        }
-        ("GET", "/admin/folders") => match store.read_folder_list_json() {
-            Ok(Some(data)) => match FolderList::from_json(&data) {
-                Ok(folders) => match folders.to_json() {
-                    Ok(body) => admin_response(200, body),
-                    Err(error) => {
-                        log_admin_storage_error("serialize folder list", &error);
-                        admin_error(500, "could not serialize folder list")
-                    }
-                },
-                Err(error) => {
-                    log_admin_storage_error("read folder list", &error);
-                    admin_error(500, "stored folder list is invalid")
-                }
-            },
-            Ok(None) => admin_response(200, b"[]".to_vec()),
-            Err(error) => {
-                log_admin_storage_error("read folder list", &error);
-                admin_error(500, "could not read folder list")
-            }
+            None => admin_error(404, "not found"),
         },
-        ("PUT", "/admin/folders") => {
-            if body.len() > MAX_FOLDER_BYTES {
-                return admin_error(413, "folder JSON is too large");
-            }
-            let folders = match FolderList::from_json(body) {
-                Ok(folders) => folders,
-                Err(FolderListError::TooLarge) => return admin_error(413, "folder JSON is too large"),
-                Err(_) => return admin_error(400, "invalid folder JSON"),
-            };
-            match store.write_folder_list(&folders) {
-                Ok(()) => admin_response(200, b"{\"success\":true}".to_vec()),
-                Err(StoreError::TooLarge { .. }) => admin_error(413, "folder JSON exceeds storage limit"),
-                Err(error) => {
-                    log_admin_storage_error("save folder list", &error);
-                    admin_error(500, "could not save folder list")
-                }
-            }
-        }
-        (_, "/admin/settings" | "/admin/tiles" | "/admin/folders") => admin_error(405, "method not allowed"),
-        _ => admin_error(404, "not found"),
     }
 }
 
@@ -3107,81 +2445,12 @@ fn admin_put_home_assistant_settings(body: &[u8]) -> AdminApiResponse {
     }
 }
 
-enum AdminHomeAssistantChange {
-    Clear,
-    Set { url: String, token: Option<String> },
-}
-
-fn home_assistant_settings_json(settings: Option<&(String, String)>) -> Result<Vec<u8>, serde_json::Error> {
-    let (url, token_configured) = settings.map(|(url, _)| (url.as_str(), true)).unwrap_or(("", false));
-    serde_json::to_vec(&serde_json::json!({
-        "home_assistant_url": url,
-        "home_assistant_token_configured": token_configured
-    }))
-}
-
-fn parse_admin_home_assistant_settings(body: &[u8]) -> Result<AdminHomeAssistantChange, &'static str> {
-    let value: Value = serde_json::from_slice(body).map_err(|_| "invalid settings JSON")?;
-    let object = value.as_object().ok_or("invalid settings JSON")?;
-    if object.len() == 1 && object.get("clear") == Some(&Value::Bool(true)) {
-        return Ok(AdminHomeAssistantChange::Clear);
-    }
-    if object.contains_key("clear") {
-        return Err("invalid settings JSON");
-    }
-
-    let url = value
-        .get("home_assistant_url")
-        .and_then(Value::as_str)
-        .and_then(normalize_ha_base_url)
-        .ok_or("invalid Home Assistant HTTP or HTTPS URL")?;
-
-    let token = match value.get("home_assistant_token") {
-        Some(Value::String(token)) if !token.is_empty() => {
-            if !valid_ha_token(token) {
-                return Err("invalid Home Assistant token");
-            }
-            Some(token.clone())
-        }
-        Some(Value::String(_)) | None => None,
-        Some(_) => return Err("invalid Home Assistant token"),
-    };
-    Ok(AdminHomeAssistantChange::Set { url, token })
-}
-
-fn resolve_admin_home_assistant_settings(
-    change: AdminHomeAssistantChange,
-    current: Option<(String, String)>,
-) -> Result<Option<(String, String)>, &'static str> {
-    match change {
-        AdminHomeAssistantChange::Clear => Ok(None),
-        AdminHomeAssistantChange::Set { url, token: Some(token) } => Ok(Some((url, token))),
-        AdminHomeAssistantChange::Set { url, token: None } => {
-            let token = current.map(|(_, token)| token).filter(|token| !token.is_empty());
-            token.map(|token| Some((url, token))).ok_or("Home Assistant token is required")
-        }
-    }
-}
-
-fn admin_folder_id(query: &str) -> Option<u8> {
-    let mut folder_id = None;
-    for (key, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
-        if key == "folder" {
-            if folder_id.is_some() {
-                return None;
-            }
-            folder_id = Some(value.parse::<u8>().ok().filter(|id| usize::from(*id) < MAX_FOLDERS)?);
-        }
-    }
-    Some(folder_id.unwrap_or(0))
-}
-
 fn admin_response(status: u16, body: Vec<u8>) -> AdminApiResponse {
-    AdminApiResponse { status, body }
+    hati_core::admin_documents::response(status, body)
 }
 
 fn admin_error(status: u16, message: &str) -> AdminApiResponse {
-    admin_response(status, format!(r#"{{"error":"{message}"}}"#).into_bytes())
+    hati_core::admin_documents::error(status, message)
 }
 
 fn log_admin_storage_error(action: &str, error: &impl fmt::Display) {
@@ -3192,119 +2461,10 @@ fn io_error(operation: &'static str, path: &Path, source: io::Error) -> StoreErr
     StoreError::Io { operation, path: path.to_path_buf(), source }
 }
 
+#[cfg(test)]
 fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     let name = path.file_name().expect("store file has a name").to_string_lossy();
     path.with_file_name(format!("{name}.{suffix}"))
-}
-
-fn path_exists(path: &Path) -> io::Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-fn recover_file(path: &Path) -> io::Result<()> {
-    let backup = sidecar_path(path, "bak");
-    let temporary = sidecar_path(path, "tmp");
-    let target_exists = path_exists(path)?;
-    let backup_exists = path_exists(&backup)?;
-    if target_exists {
-        if !fs::symlink_metadata(path)?.is_file() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "storage target is not a file"));
-        }
-        if backup_exists {
-            if !fs::symlink_metadata(&backup)?.is_file() {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "storage backup is not a file"));
-            }
-            fs::remove_file(backup)?;
-        }
-    } else if backup_exists {
-        if !fs::symlink_metadata(&backup)?.is_file() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "storage backup is not a file"));
-        }
-        fs::rename(backup, path)?;
-    }
-    if path_exists(&temporary)? {
-        if !fs::symlink_metadata(&temporary)?.is_file() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "storage temporary path is not a file"));
-        }
-        fs::remove_file(temporary)?;
-    }
-    Ok(())
-}
-
-fn bounded_json(value: &Value, limit: usize) -> Result<Vec<u8>, GridError> {
-    let mut output = BoundedOutput { bytes: Vec::new(), limit, too_large: false };
-    let result = serde_json::to_writer(&mut output, value);
-    if output.too_large {
-        return Err(GridError::TooLarge);
-    }
-    result.map_err(GridError::InvalidJson)?;
-    Ok(output.bytes)
-}
-
-fn validate_tiles(tiles: &[Value]) -> Result<(), GridError> {
-    if tiles.len() > MAX_TILES {
-        return Err(GridError::TooManyTiles);
-    }
-    for (index, tile) in tiles.iter().enumerate() {
-        validate_tile(index, tile)?;
-    }
-    Ok(())
-}
-
-fn validate_tile(index: usize, tile: &Value) -> Result<(), GridError> {
-    let object = tile.as_object().ok_or(GridError::InvalidTile { index, field: "tile object" })?;
-    if let Some(value) = object.get("type")
-        && !value.is_null()
-        && value.as_i64().is_none()
-    {
-        return Err(GridError::InvalidTile { index, field: "type" });
-    }
-    let number = |field, default| match object.get(field) {
-        None | Some(Value::Null) => Ok(default),
-        Some(value) => value.as_u64().ok_or(GridError::InvalidTile { index, field }),
-    };
-    let col = number("col", (index % GRID_COLUMNS) as u64)?;
-    let row = number("row", (index / GRID_COLUMNS) as u64)?;
-    let width = number("span_w", 1)?;
-    let height = number("span_h", 1)?;
-    if col >= GRID_COLUMNS as u64 {
-        return Err(GridError::InvalidTile { index, field: "col" });
-    }
-    if row >= GRID_ROWS as u64 {
-        return Err(GridError::InvalidTile { index, field: "row" });
-    }
-    if width == 0 || width > GRID_COLUMNS as u64 - col {
-        return Err(GridError::InvalidTile { index, field: "span_w" });
-    }
-    if height == 0 || height > GRID_ROWS as u64 - row {
-        return Err(GridError::InvalidTile { index, field: "span_h" });
-    }
-    Ok(())
-}
-
-struct BoundedOutput {
-    bytes: Vec<u8>,
-    limit: usize,
-    too_large: bool,
-}
-
-impl Write for BoundedOutput {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.len() > self.limit.saturating_sub(self.bytes.len()) {
-            self.too_large = true;
-            return Err(io::Error::other("tile JSON exceeds size limit"));
-        }
-        self.bytes.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 #[cfg(test)]

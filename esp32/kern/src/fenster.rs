@@ -1,9 +1,9 @@
 //! Fenstersystem, Ereignisse und Eingabe nach KolibriOS-Vorbild.
 //!
-//! Jeder Faden (Slot) hat höchstens ein Fenster mit eigenem RGB565-Puffer.
-//! Programme zeichnen nur in ihren Puffer; der Compositor setzt Hintergrund
-//! und Fenster in Stapelreihenfolge zusammen. Aufdecken braucht deshalb kein
-//! Neuzeichnen durch das Programm. Rahmen und Kopf zeichnet der Kern.
+//! Jeder Faden (Slot) hat höchstens ein Fenster. Im gepufferten Modus setzt
+//! der Compositor dessen RGB565-Puffer zusammen. Im Direktmodus zeichnen
+//! Programme in eine ausgeliehene Panelfläche und müssen bei Aufdeckung
+//! ihren Inhalt neu zeichnen. Rahmen und Kopf zeichnet der Kern.
 //!
 //! Alles liegt in einer `Welt` unter einer Sperre; wartende Fäden schlafen an
 //! einer gemeinsamen Bedingungsvariable.
@@ -175,6 +175,60 @@ pub struct FensterInfo {
     pub ebene: i32,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum DirektZeichenfehler {
+    KeinFenster,
+    KeinZiel,
+    UngueltigeFlaeche,
+    UngueltigerZeiger,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DirektZielFehler {
+    NichtAktiv,
+    BereitsBelegt,
+    UngueltigeFlaeche,
+}
+
+#[derive(Clone)]
+pub struct DirektZeiger {
+    x: i32,
+    y: i32,
+    w: usize,
+    h: usize,
+    flip: bool,
+    pixel: [u16; 32 * 32],
+}
+
+impl DirektZeiger {
+    pub fn wiederherstellen(&self, ziel: &mut [u16]) -> Result<(), DirektZeichenfehler> {
+        if self.w.checked_mul(self.h) != Some(ziel.len()) {
+            return Err(DirektZeichenfehler::UngueltigeFlaeche);
+        }
+        for y in 0..32usize {
+            for x in 0..32usize {
+                let (px, py) = (self.x + x as i32, self.y + y as i32);
+                if px < 0 || py < 0 || px >= self.w as i32 || py >= self.h as i32 { continue; }
+                let (px, py) = (px as usize, py as usize);
+                let i = if self.flip { px * self.h + self.h - 1 - py } else { (self.w - 1 - px) * self.h + py };
+                ziel[i] = self.pixel[y * 32 + x];
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DirektZiel {
+    pub(crate) ptr: core::ptr::NonNull<u16>,
+    pub(crate) len: usize,
+    pub(crate) flip: bool,
+}
+
+// The pointer is borrowed for a scoped call and is only dereferenced while
+// holding the world mutex. Removing it also takes the same mutex.
+unsafe impl Send for DirektZiel {}
+
 /// Zustand eines Fadens (KolibriOS-Slot).
 pub struct FadenZ {
     pub tid: u32,
@@ -192,6 +246,7 @@ pub struct FadenZ {
     /// diesem Zeitpunkt (ns). Der Bildschirm übernimmt sein Fenster erst
     /// danach – sonst käme ein halb gezeichnetes Fenster auf den Schirm.
     pub neuzeichnen_seit: Option<u64>,
+    pub(crate) direkt_redraw: DirektRedraw,
     /// Seit wann der Bildschirm das Fenster am Stück zurückhält (ns).
     /// Höchstens [`NEUZEICHNEN_HALTEN_NS`], dann zeigt ein Bild den Stand –
     /// ein Programm, das ohne Pause neu zeichnet (12.2, gleich wieder
@@ -239,6 +294,10 @@ pub struct Welt {
     pub slots: Vec<Option<FadenZ>>,
     /// Slots mit Fenster, unten → oben.
     pub stapel: Vec<usize>,
+    pub(crate) direkt_redraw_aktiv: bool,
+    pub(crate) direkt_ziel: Option<DirektZiel>,
+    pub(crate) direkt_ziel_benoetigt: bool,
+    direkt_hintergrund_schaden: Vec<Clip>,
     pub maus: Maus,
     /// Gedrückter Knopf: (Slot, Kennung, Tasten, Rechteck im Fenster beim
     /// Drücken). Q2.3: Beim Loslassen zählt dieses Rechteck – nicht die
@@ -281,15 +340,122 @@ pub static LISTE_GEAENDERT_MS: core::sync::atomic::AtomicU32 = core::sync::atomi
 static WELT: Mutex<Option<Welt>> = Mutex::new(None);
 static WECKER: Condvar = Condvar::new();
 
+pub struct DirektZielSitzung {
+    offen: core::cell::Cell<bool>,
+    seit_ns: u64,
+}
+
+pub enum DirektAbschluss {
+    Warten(Vec<u32>),
+    Fertig { geaendert: bool, fenster: bool, warnungen: Vec<u32> },
+}
+
+impl DirektZielSitzung {
+    /// Prüft Redraws und trennt das Ziel unter derselben Sperre, bevor ein
+    /// vollständiges Bild zur Präsentation freigegeben wird.
+    pub fn abschliessen(&self, jetzt_ns: u64, fenster_gesehen: bool) -> Result<DirektAbschluss, DirektZeichenfehler> {
+        if !self.offen.get() { return Err(DirektZeichenfehler::KeinZiel); }
+        crate::prozess::kern_abschnitt(|| mit_welt(|w| {
+            let (warten, warnungen) = w.direkt_redraw_status(jetzt_ns);
+            if warten && jetzt_ns.saturating_sub(self.seit_ns) < NEUZEICHNEN_HALTEN_NS {
+                return Ok(DirektAbschluss::Warten(warnungen));
+            }
+            let fenster = w.slots.iter().flatten().any(|fz| fz.fenster.as_ref().is_some_and(|f| !f.minimiert));
+            let geaendert = !w.schmutz.is_empty() && (fenster_gesehen || fenster);
+            if geaendert {
+                let ziel = w.direkt_ziel.ok_or(DirektZeichenfehler::KeinZiel)?;
+                // SAFETY: this session's borrowed target is protected by the world mutex.
+                let pixel = unsafe { core::slice::from_raw_parts_mut(ziel.ptr.as_ptr(), ziel.len) };
+                w.direkt_hintergrund_erneuern(pixel, ziel.flip)?;
+                w.schmutz.clear();
+            }
+            w.direkt_ziel = None;
+            self.offen.set(false);
+            Ok(DirektAbschluss::Fertig { geaendert, fenster, warnungen })
+        }))
+    }
+}
+
+impl Drop for DirektZielSitzung {
+    fn drop(&mut self) {
+        if self.offen.get() {
+            crate::prozess::kern_abschnitt(|| mit_welt(|w| {
+                w.direkt_ziel = None;
+                w.alles();
+            }));
+        }
+        wecken();
+    }
+}
+
+/// Leihgabe einer exklusiven Panelfläche für die Dauer von `f`.
+/// `f` läuft ohne Welt-Sperre; wartende Zeichenaufrufe werden geweckt.
+pub fn mit_direkt_ziel<R>(pixel: &mut [u16], flip: bool, f: impl FnOnce(&DirektZielSitzung) -> R) -> Result<R, DirektZielFehler> {
+    let seit_ns = crate::zeit::nanos();
+    crate::prozess::kern_abschnitt(|| mit_welt(|w| {
+        if !w.direkt_redraw_aktiv { return Err(DirektZielFehler::NichtAktiv); }
+        if w.direkt_ziel.is_some() { return Err(DirektZielFehler::BereitsBelegt); }
+        let breite = usize::try_from(w.w).map_err(|_| DirektZielFehler::UngueltigeFlaeche)?;
+        let hoehe = usize::try_from(w.h).map_err(|_| DirektZielFehler::UngueltigeFlaeche)?;
+        if breite == 0 || hoehe == 0 || breite.checked_mul(hoehe) != Some(pixel.len()) {
+            return Err(DirektZielFehler::UngueltigeFlaeche);
+        }
+        let ptr = core::ptr::NonNull::new(pixel.as_mut_ptr()).ok_or(DirektZielFehler::UngueltigeFlaeche)?;
+        w.direkt_ziel = Some(DirektZiel { ptr, len: pixel.len(), flip });
+        w.direkt_ziel_benoetigt = false;
+        Ok(())
+    }))?;
+    let guard = DirektZielSitzung { offen: core::cell::Cell::new(true), seit_ns };
+    wecken();
+    let ergebnis = f(&guard);
+    drop(guard);
+    Ok(ergebnis)
+}
+
+/// Repariert Hintergrundschäden auf dem aktuell ausgeliehenen Ziel.
+pub fn direkt_hintergrund_aktualisieren() -> Result<Clip, DirektZeichenfehler> {
+    crate::prozess::kern_abschnitt(|| mit_welt(|w| {
+        let ziel = w.direkt_ziel.ok_or(DirektZeichenfehler::KeinZiel)?;
+        // SAFETY: the target is exclusively borrowed for the scoped call;
+        // access and removal are serialized by the world mutex.
+        let pixel = unsafe { core::slice::from_raw_parts_mut(ziel.ptr.as_ptr(), ziel.len) };
+        w.direkt_hintergrund_erneuern(pixel, ziel.flip)
+    }))
+}
+
 pub(crate) fn welt() -> MutexGuard<'static, Option<Welt>> {
     WELT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// M6 (Speicherwacht): Bytes aller Fensterpuffer und Zahl der Fenster.
 pub fn fensterpuffer() -> (usize, usize) {
-    mit_welt(|w| {
-        w.slots.iter().flatten().filter_map(|f| f.fenster.as_ref()).fold((0, 0), |(b, n), f| (b + f.buf.px.len() * 2, n + 1))
-    })
+    fensterpuffer_wo(|_| true)
+}
+
+/// Fensterpuffer nach Speicheradresse filtern (Nutzdaten, ohne Heap-Overhead).
+pub fn fensterpuffer_wo(zaehlen: impl Fn(*const u8) -> bool) -> (usize, usize) {
+    crate::prozess::kern_abschnitt(|| mit_welt(|w| {
+        w.slots.iter().flatten().filter_map(|f| f.fenster.as_ref())
+            .filter(|f| zaehlen(f.buf.px.as_ptr().cast()))
+            .fold((0, 0), |(b, n), f| (b + f.buf.px.len() * 2, n + 1))
+    }))
+}
+
+/// Gefilterte Pixelbytes und Gesamtzahl aller Fenster, auch ohne Pixelpuffer.
+pub fn fensterstatistik_wo(zaehlen: impl Fn(*const u8) -> bool) -> (usize, usize) {
+    crate::prozess::kern_abschnitt(|| mit_welt(|w| w.fensterstatistik_wo(zaehlen)))
+}
+
+impl Welt {
+    /// Gefilterte Pixelbytes und Gesamtzahl aller Fenster, auch ohne Pixelpuffer.
+    pub fn fensterstatistik_wo(&self, zaehlen: impl Fn(*const u8) -> bool) -> (usize, usize) {
+        self.slots.iter().flatten().filter_map(|f| f.fenster.as_ref())
+            .fold((0, 0), |(bytes, anzahl), f| {
+                let n = f.buf.px.len();
+                let pixels = if n != 0 && zaehlen(f.buf.px.as_ptr().cast()) { n * 2 } else { 0 };
+                (bytes + pixels, anzahl + 1)
+            })
+    }
 }
 
 /// Führt `f` mit der Welt aus (legt sie bei Bedarf mit 640×360 an).
@@ -336,6 +502,10 @@ impl Welt {
             farben: STANDARDFARBEN,
             slots,
             stapel: Vec::new(),
+            direkt_redraw_aktiv: false,
+            direkt_ziel: None,
+            direkt_ziel_benoetigt: false,
+            direkt_hintergrund_schaden: Vec::new(),
             maus: Maus::default(),
             druck: None,
             hintergrund: 0x3A6EA5,
@@ -371,7 +541,9 @@ impl Welt {
     /// Ganzen Bildschirm neu zusammensetzen.
     pub fn alles(&mut self) {
         self.schmutz.clear();
-        self.schmutz.push(Clip { x0: 0, y0: 0, x1: self.w, y1: self.h });
+        let bereich = Clip { x0: 0, y0: 0, x1: self.w, y1: self.h };
+        self.schmutz.push(bereich);
+        self.direkt_beschaedigt(bereich);
     }
 
     /// Bereich (Bildschirmkoordinaten) als geändert merken.
@@ -398,6 +570,226 @@ impl Welt {
             Some(f) if !f.minimiert => Clip { x0: f.x, y0: f.y, x1: f.x + f.w, y1: f.y + f.h },
             _ => crate::grafik::LEER,
         }
+    }
+
+    /// Bildschirmbereiche eines Fensters, die nicht von höheren Fenstern verdeckt sind.
+    pub fn sichtbare_fensterteile(&self, s: usize, bereich: Clip, ausgabe: impl FnMut(Clip)) {
+        let Some(position) = self.stapel.iter().position(|&slot| slot == s) else { return };
+        let bereich = bereich
+            .schnitt(self.fenster_rechteck(s))
+            .schnitt(Clip { x0: 0, y0: 0, x1: self.w, y1: self.h });
+        let verdeckt = self.stapel[position + 1..].iter().map(|&slot| self.fenster_rechteck(slot));
+        bereich.sichtbare_teile(verdeckt, ausgabe);
+    }
+
+    /// Aktiviert die vollständige Redraw-Koordination, ohne Pixel zu reservieren.
+    pub fn direkt_redraw_einschalten(&mut self, jetzt_ns: u64) {
+        self.direkt_redraw_aktiv = true;
+        for f in self.slots.iter_mut().flatten().filter_map(|fz| fz.fenster.as_mut()) {
+            f.buf = Puffer::neu(0, 0, 0);
+        }
+        let bereich = Clip { x0: 0, y0: 0, x1: self.w, y1: self.h };
+        self.markiere(bereich);
+        self.direkt_hintergrund_schaden = vec![bereich];
+        self.direkt_redraw_anfordern(bereich, jetzt_ns);
+    }
+
+    pub fn direkt_arbeit_offen(&self, fenster_gesehen: bool) -> bool {
+        self.direkt_redraw_aktiv && (self.direkt_ziel_benoetigt
+            || (!self.schmutz.is_empty()
+                && (fenster_gesehen || self.slots.iter().flatten().any(|fz| fz.fenster.as_ref().is_some_and(|f| !f.minimiert)))))
+    }
+
+    /// Strukturelle Änderung, die im Direktmodus ein Neuzeichnen benötigt.
+    pub fn direkt_beschaedigt(&mut self, bereich: Clip) {
+        if self.direkt_redraw_aktiv {
+            let bereich = bereich.schnitt(Clip { x0: 0, y0: 0, x1: self.w, y1: self.h });
+            if bereich.leer() { return; }
+            self.markiere(bereich);
+            if !self.direkt_hintergrund_schaden.iter().any(|r| r.schnitt(bereich) == bereich) {
+                self.direkt_hintergrund_schaden.push(bereich);
+                if self.direkt_hintergrund_schaden.len() > 16 {
+                    let gesamt = self.direkt_hintergrund_schaden.iter().fold(crate::grafik::LEER, |a, &b| a.vereinigung(b));
+                    self.direkt_hintergrund_schaden.clear();
+                    self.direkt_hintergrund_schaden.push(gesamt);
+                }
+            }
+            self.direkt_redraw_anfordern(bereich, crate::zeit::nanos());
+        }
+    }
+
+    /// Repariert ausstehende Hintergrundschäden; bei Fehler bleiben sie erhalten.
+    pub fn direkt_hintergrund_erneuern(&mut self, pixel: &mut [u16], flip: bool) -> Result<Clip, DirektZeichenfehler> {
+        let mut beruehrt = crate::grafik::LEER;
+        for &bereich in &self.direkt_hintergrund_schaden {
+            beruehrt = beruehrt.vereinigung(self.direkt_hintergrund_zeichnen(pixel, flip, bereich)?);
+        }
+        self.direkt_hintergrund_schaden.clear();
+        Ok(beruehrt)
+    }
+
+    /// Sichtbare Fenster im beschädigten Bereich um vollständiges Neuzeichnen bitten.
+    pub fn direkt_redraw_anfordern(&mut self, bereich: Clip, jetzt_ns: u64) {
+        if !self.direkt_redraw_aktiv { return; }
+        let mut angefordert = false;
+        for i in 0..self.stapel.len() {
+            let slot = self.stapel[i];
+            let mut sichtbar = false;
+            self.sichtbare_fensterteile(slot, bereich, |_| sichtbar = true);
+            if sichtbar && let Some(fz) = self.slots.get_mut(slot).and_then(Option::as_mut) {
+                fz.direkt_redraw.anfordern(jetzt_ns);
+                fz.redraw = true;
+                angefordert = true;
+            }
+        }
+        if angefordert { wecken(); }
+    }
+
+    /// Ob noch gewartet werden muss; enthält TIDs, für die einmal zu warnen ist.
+    pub fn direkt_redraw_status(&mut self, jetzt_ns: u64) -> (bool, Vec<u32>) {
+        if !self.direkt_redraw_aktiv { return (false, Vec::new()); }
+        let mut warten = false;
+        let mut warnungen = Vec::new();
+        for i in 0..self.stapel.len() {
+            let slot = self.stapel[i];
+            let mut sichtbar = false;
+            self.sichtbare_fensterteile(slot, self.fenster_rechteck(slot), |_| sichtbar = true);
+            if !sichtbar { continue; }
+            if let Some(fz) = self.slots.get_mut(slot).and_then(Option::as_mut) {
+                match fz.direkt_redraw.stand(jetzt_ns) {
+                    DirektRedrawStand::Warten => warten = true,
+                    DirektRedrawStand::Abgelaufen { warnen: true } => warnungen.push(fz.tid),
+                    _ => {}
+                }
+            }
+        }
+        (warten, warnungen)
+    }
+
+    fn direkt_flaeche<'a>(&self, pixel: &'a mut [u16], flip: bool) -> Result<Zeichner<'a>, DirektZeichenfehler> {
+        let w = usize::try_from(self.w).map_err(|_| DirektZeichenfehler::UngueltigeFlaeche)?;
+        let h = usize::try_from(self.h).map_err(|_| DirektZeichenfehler::UngueltigeFlaeche)?;
+        Zeichner::neu_gedreht(pixel, w, h, flip).map_err(|_| DirektZeichenfehler::UngueltigeFlaeche)
+    }
+
+    /// Hintergrund nur dort erneuern, wo kein Fenster darüber liegt.
+    pub fn direkt_hintergrund_zeichnen(
+        &self, pixel: &mut [u16], flip: bool, bereich: Clip,
+    ) -> Result<Clip, DirektZeichenfehler> {
+        let mut z = self.direkt_flaeche(pixel, flip)?;
+        let bereich = bereich.schnitt(Clip { x0: 0, y0: 0, x1: self.w, y1: self.h });
+        let verdeckt = self.stapel.iter().map(|&s| self.fenster_rechteck(s));
+        bereich.sichtbare_teile(verdeckt, |teil| {
+            z.clip = teil;
+            z.fuellen565(0, 0, self.w, self.h, zu565(self.hintergrund));
+            if let Some(bild) = &self.hintergrund_bild {
+                z.puffer(bild, 0, 0);
+            }
+        });
+        Ok(z.beruehrt)
+    }
+
+    /// Zeichnet den Zeiger zuletzt und merkt nur dessen überdeckte Pixel.
+    pub fn direkt_zeiger_zeichnen(&self, pixel: &mut [u16], flip: bool) -> Result<Option<DirektZeiger>, DirektZeichenfehler> {
+        let w = usize::try_from(self.w).map_err(|_| DirektZeichenfehler::UngueltigeFlaeche)?;
+        let h = usize::try_from(self.h).map_err(|_| DirektZeichenfehler::UngueltigeFlaeche)?;
+        if w == 0 || h == 0 || w.checked_mul(h) != Some(pixel.len()) {
+            return Err(DirektZeichenfehler::UngueltigeFlaeche);
+        }
+        if !self.touchpad { return Ok(None); }
+        let bild = self.zeigerbild();
+        if bild.px.len() != 32 * 32 { return Err(DirektZeichenfehler::UngueltigerZeiger); }
+        let (x0, y0) = (self.maus.x - bild.hot.0, self.maus.y - bild.hot.1);
+        let mut sicherung = DirektZeiger { x: x0, y: y0, w, h, flip, pixel: [0; 32 * 32] };
+        for y in 0..32usize {
+            for x in 0..32usize {
+                let (px, py) = (x0 + x as i32, y0 + y as i32);
+                if px < 0 || py < 0 || px >= self.w || py >= self.h { continue; }
+                let (px, py) = (px as usize, py as usize);
+                let i = if flip { px * h + h - 1 - py } else { (w - 1 - px) * h + py };
+                sicherung.pixel[y * 32 + x] = pixel[i];
+                let farbe = bild.px[y * 32 + x];
+                if farbe >> 24 >= 128 { pixel[i] = zu565(farbe); }
+            }
+        }
+        Ok(Some(sicherung))
+    }
+
+    /// Eine Zeichenoperation auf die sichtbaren Clientbereiche des Fensters anwenden.
+    /// Die Operation wird je sichtbarem, disjunktem Rechteck erneut aufgerufen.
+    pub fn direkt_zeichnen(
+        &self,
+        s: usize,
+        pixel: &mut [u16],
+        flip: bool,
+        mut zeichnen: impl FnMut(&mut Zeichner<'_>),
+    ) -> Result<Clip, DirektZeichenfehler> {
+        let f = self.slots.get(s).and_then(|fz| fz.as_ref()).and_then(|fz| fz.fenster.as_ref())
+            .ok_or(DirektZeichenfehler::KeinFenster)?;
+        let mut z = self.direkt_flaeche(pixel, flip)?;
+        let (ax, ay, aw, ah) = f.arbeitsbereich(&self.skin);
+        let relativ = f.flags & 2 != 0;
+        let mit_skin = matches!(f.stil, 3 | 4);
+        let (ox, oy) = if relativ { (ax, ay) } else { (0, if mit_skin { f.versatz } else { 0 }) };
+        let clip = if relativ || mit_skin {
+            Clip { x0: f.x + ax, y0: f.y + ay, x1: f.x + ax + aw, y1: f.y + ay + ah }
+        } else {
+            self.fenster_rechteck(s)
+        };
+        z.bx = f.x;
+        z.by = f.y;
+        z.ox = f.x + ox;
+        z.oy = f.y + oy;
+        self.sichtbare_fensterteile(s, clip, |teil| {
+            z.clip = teil;
+            zeichnen(&mut z);
+        });
+        Ok(z.beruehrt)
+    }
+
+    /// Fensterhintergrund und Dekoration auf seine sichtbaren Bereiche zeichnen.
+    pub fn direkt_fenster_zeichnen(&self, s: usize, pixel: &mut [u16], flip: bool) -> Result<Clip, DirektZeichenfehler> {
+        let f = self.slots.get(s).and_then(|fz| fz.as_ref()).and_then(|fz| fz.fenster.as_ref())
+            .ok_or(DirektZeichenfehler::KeinFenster)?;
+        let daten = FensterDekor {
+            w: f.w, h: f.h, stil: f.stil, flags: f.flags, arbeit: f.arbeit, kopf: f.kopf,
+            titel: &f.titel, arbeitsbereich: f.arbeitsbereich(&self.skin),
+        };
+        let mut z = self.direkt_flaeche(pixel, flip)?;
+        z.bx = f.x;
+        z.by = f.y;
+        z.ox = f.x;
+        z.oy = f.y;
+        let aktiv = self.aktiv() == Some(s);
+        self.sichtbare_fensterteile(s, self.fenster_rechteck(s), |teil| {
+            z.clip = teil;
+            fenster_auf(&mut z, &daten, &self.skin, aktiv, self.farben[4]);
+        });
+        Ok(z.beruehrt)
+    }
+
+    pub(crate) fn direkt_knopf_zeichnen(
+        &self, s: usize, pixel: &mut [u16], flip: bool, rechteck: (i32, i32, i32, i32), farbe: u32,
+    ) -> Result<Clip, DirektZeichenfehler> {
+        let f = self.slots.get(s).and_then(|fz| fz.as_ref()).and_then(|fz| fz.fenster.as_ref())
+            .ok_or(DirektZeichenfehler::KeinFenster)?;
+        let mut z = self.direkt_flaeche(pixel, flip)?;
+        z.bx = f.x;
+        z.by = f.y;
+        z.ox = f.x;
+        z.oy = f.y;
+        let clip = if matches!(f.stil, 3 | 4) {
+            let (ax, ay, aw, ah) = f.arbeitsbereich(&self.skin);
+            Clip { x0: f.x + ax, y0: f.y + ay, x1: f.x + ax + aw, y1: f.y + ay + ah }
+        } else {
+            self.fenster_rechteck(s)
+        };
+        let (x, y, w, h) = rechteck;
+        self.sichtbare_fensterteile(s, clip, |teil| {
+            z.clip = teil;
+            knopf_zeichnen(&mut z, x, y, w, h, farbe);
+        });
+        Ok(z.beruehrt)
     }
 
     /// Q2.2: Fenster, deren Programm gerade neu zeichnet (12.1 ohne 12.2,
@@ -476,7 +868,9 @@ impl Welt {
     /// Funktion 18.25.2: Ebene setzen.
     pub fn ebene_setzen(&mut self, s: usize, ebene: i32) -> bool {
         let alt_aktiv = self.aktiv();
+        let alt_position = self.stapel.iter().position(|&slot| slot == s);
         let Some(f) = self.slots.get_mut(s).and_then(|f| f.as_mut()).and_then(|f| f.fenster.as_mut()) else { return false };
+        let alt_ebene = f.ebene;
         f.ebene = ebene.clamp(-2, 1);
         f.immer_oben = f.ebene == 1;
         self.einreihen(s);
@@ -487,6 +881,9 @@ impl Welt {
                 self.kopf_neu(a);
                 self.markiere_fenster(a);
             }
+        }
+        if alt_ebene != self.ebene_von(s) || alt_position != self.stapel.iter().position(|&slot| slot == s) {
+            self.direkt_beschaedigt(self.fenster_rechteck(s));
         }
         true
     }
@@ -501,6 +898,7 @@ impl Welt {
             tasten: VecDeque::new(),
             gedrueckte_knoepfe: VecDeque::new(),
             neuzeichnen_seit: None,
+            direkt_redraw: DirektRedraw::default(),
             gehalten_seit: None,
             maus_ev: false,
             maus_ereignisse: 0,
@@ -524,6 +922,7 @@ impl Welt {
         self.fokus_weg(tid);
         if let Some(s) = self.slot_von(tid) {
             let alt_aktiv = self.aktiv();
+            let alt = self.fenster_rechteck(s);
             self.markiere_fenster(s);
             let hatte_fenster = self.slots[s].as_ref().is_some_and(|f| f.fenster.is_some());
             self.slots[s] = None;
@@ -531,6 +930,7 @@ impl Welt {
                 self.listen_beobachter = None;
             }
             self.nach_fenster_weg(s, hatte_fenster, alt_aktiv);
+            self.direkt_beschaedigt(alt);
         }
     }
 
@@ -546,12 +946,14 @@ impl Welt {
         }
         self.fokus_weg(tid);
         let alt_aktiv = self.aktiv();
+        let alt = self.fenster_rechteck(s);
         self.markiere_fenster(s);
         if let Some(f) = self.slots[s].as_mut() {
             f.fenster = None;
         }
         let beobachter = self.listen_beobachter == Some(tid);
         self.nach_fenster_weg(s, !beobachter, alt_aktiv);
+        self.direkt_beschaedigt(alt);
     }
 
     /// Zeiger (Touchpad) und Textfokus eines Fadens freigeben.
@@ -587,6 +989,7 @@ impl Welt {
         {
             self.kopf_neu(n);
             self.markiere_fenster(n);
+            self.direkt_beschaedigt(self.fenster_rechteck(n));
         }
     }
 
@@ -614,11 +1017,13 @@ impl Welt {
             if let Some(a) = alt {
                 self.kopf_neu(a);
                 self.markiere_fenster(a);
+                self.direkt_beschaedigt(self.fenster_rechteck(a));
             }
         }
         if !war_oben || alt != neu || war_minimiert {
             self.kopf_neu(s);
             self.markiere_fenster(s);
+            self.direkt_beschaedigt(self.fenster_rechteck(s));
         }
     }
 
@@ -630,6 +1035,7 @@ impl Welt {
                 fz.redraw = true;
             }
         }
+        self.direkt_beschaedigt(Clip { x0: 0, y0: 0, x1: self.w, y1: self.h });
         wecken();
     }
 
@@ -850,9 +1256,14 @@ impl Welt {
                 .is_some_and(|f| (kx..kx + kw).contains(&(x - f.x)) && (ky..ky + kh).contains(&(y - f.y)));
             if noch_drin {
                 if id == 0xFFFF {
+                    let alt = self.fenster_rechteck(s);
                     self.markiere_fenster(s);
                     if let Some(f) = self.slots[s].as_mut().and_then(|f| f.fenster.as_mut()) {
                         f.minimiert = true;
+                    }
+                    self.direkt_beschaedigt(alt);
+                    if let Some(aktiv) = self.aktiv() {
+                        self.direkt_beschaedigt(self.fenster_rechteck(aktiv));
                     }
                 } else if let Some(fz) = self.slots[s].as_mut()
                     && fz.gedrueckte_knoepfe.len() < KNOPF_PUFFER
@@ -921,12 +1332,15 @@ impl Welt {
         f.y = (f.y + dy).clamp(0, sh - hoehe);
         self.markiere(alt);
         self.markiere_fenster(s);
+        let neu = self.fenster_rechteck(s);
+        if alt != neu { self.direkt_beschaedigt(alt.vereinigung(neu)); }
     }
 
     /// Maximieren bzw. wiederherstellen (Doppeltipp auf die Titelleiste).
     /// Neue Grösse → Redraw-Ereignis an das Programm.
     pub fn maximieren_umschalten(&mut self, s: usize) {
         let (l, o, r, u) = self.arbeitsflaeche;
+        let direkt = self.direkt_redraw_aktiv;
         let skin = self.skin.clone();
         let titel_farbe = self.farben[4];
         let alt = self.fenster_rechteck(s);
@@ -944,21 +1358,27 @@ impl Welt {
                 (l, o, r - l + 1, u - o + 1)
             }
         };
-        // neuer Puffer nur, wenn der System-Heap reicht – sonst bleibt das
-        // Fenster, wie es ist (Fehlerbericht 24.11., grafik::Puffer::versuche)
-        let Some(buf) = Puffer::versuche(w as usize, h as usize, f.arbeit & 0xFF_FFFF, crate::prozess::system_frei()) else {
-            f.vor_max = vorher;
-            return;
+        let buf = if direkt {
+            Puffer::neu(0, 0, 0)
+        } else {
+            let Some(buf) = Puffer::versuche(w as usize, h as usize, f.arbeit & 0xFF_FFFF, crate::prozess::system_frei()) else {
+                f.vor_max = vorher;
+                return;
+            };
+            buf
         };
         f.x = x;
         f.y = y;
         f.w = w;
         f.h = h;
         f.buf = buf;
-        fenster_zeichnen(f, &skin, true, titel_farbe);
+        if !direkt {
+            fenster_zeichnen(f, &skin, true, titel_farbe);
+        }
         fz.redraw = true;
         self.markiere(alt);
         self.markiere_fenster(s);
+        self.direkt_beschaedigt(alt.vereinigung(self.fenster_rechteck(s)));
         wecken();
     }
 
@@ -998,6 +1418,110 @@ impl Welt {
 /// Q2.2: So lange hält der Bildschirm ein Fenster zurück, dessen Programm
 /// neu zeichnet (danach zeigt er es trotzdem).
 pub const NEUZEICHNEN_HALTEN_NS: u64 = 100_000_000;
+
+/// Zustand einer angeforderten vollständigen Neuzeichnung im Direktmodus.
+#[derive(Default)]
+pub struct DirektRedraw {
+    pending: bool,
+    depth: u32,
+    full_depth: Option<u32>,
+    again: bool,
+    since_ns: u64,
+    warned: bool,
+    transaction_since_ns: u64,
+    partial_hold_since_ns: Option<u64>,
+    partial_warned: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DirektRedrawStand {
+    Fertig,
+    Warten,
+    Abgelaufen { warnen: bool },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DirektRedrawEnde {
+    NichtBegonnen,
+    InArbeit,
+    Fertig,
+    Erneut,
+}
+
+impl DirektRedraw {
+    pub fn anfordern(&mut self, jetzt_ns: u64) {
+        if !self.pending || self.warned || (self.full_depth.is_some() && !self.again) {
+            self.since_ns = jetzt_ns;
+            self.warned = false;
+        }
+        self.pending = true;
+        if self.full_depth.is_some() {
+            self.again = true;
+        }
+    }
+
+    /// Beginnt eine vollständige oder partielle Transaktion.
+    pub fn beginnen(&mut self, jetzt_ns: u64, vollstaendig: bool) -> Result<(), &'static str> {
+        let depth = self.depth;
+        self.depth = depth.checked_add(1).ok_or("redraw nesting limit exceeded")?;
+        if depth == 0 {
+            self.transaction_since_ns = jetzt_ns;
+        }
+        if vollstaendig && self.full_depth.is_none() {
+            if !self.pending {
+                self.pending = true;
+                self.since_ns = jetzt_ns;
+                self.warned = false;
+            }
+            self.full_depth = Some(depth);
+            self.again = false;
+        }
+        Ok(())
+    }
+
+    pub fn beenden(&mut self) -> DirektRedrawEnde {
+        if self.depth == 0 {
+            return DirektRedrawEnde::NichtBegonnen;
+        }
+        self.depth -= 1;
+        if self.full_depth != Some(self.depth) {
+            return DirektRedrawEnde::InArbeit;
+        }
+        self.full_depth = None;
+        if self.again {
+            self.again = false;
+            DirektRedrawEnde::Erneut
+        } else {
+            self.pending = false;
+            DirektRedrawEnde::Fertig
+        }
+    }
+
+    pub fn stand(&mut self, jetzt_ns: u64) -> DirektRedrawStand {
+        if !self.pending {
+            if self.depth == 0 {
+                self.partial_hold_since_ns = None;
+                self.partial_warned = false;
+                DirektRedrawStand::Fertig
+            } else {
+                let seit = *self.partial_hold_since_ns.get_or_insert(self.transaction_since_ns);
+                if jetzt_ns.saturating_sub(seit) < NEUZEICHNEN_HALTEN_NS {
+                    DirektRedrawStand::Warten
+                } else {
+                    let warnen = !self.partial_warned;
+                    self.partial_warned = true;
+                    DirektRedrawStand::Abgelaufen { warnen }
+                }
+            }
+        } else if jetzt_ns.saturating_sub(self.since_ns) < NEUZEICHNEN_HALTEN_NS {
+            DirektRedrawStand::Warten
+        } else {
+            let warnen = !self.warned;
+            self.warned = true;
+            DirektRedrawStand::Abgelaufen { warnen }
+        }
+    }
+}
 
 /// Höchstens so viele gedrückte Knöpfe warten je Faden (wie die
 /// Tastenwarteschlange begrenzt, falls ein Programm nie abholt).
@@ -1045,22 +1569,29 @@ fn bitmap(z: &mut Zeichner<'_>, b: &crate::skin::Bild, x: i32) {
 /// `drawwindow_IV_caption` (links-Bitmap, Basis gekachelt, oper rechts) und
 /// `window._.draw_window_caption` (Titel 8×16 in Farbe `grab_text`).
 pub fn kopf_zeichnen(f: &mut Fenster, skin: &Skin, aktiv: bool, titel_farbe: u32) {
-    let (w, hoehe) = (f.w, skin.hoehe);
-    let titel = f.titel.clone();
-    let mit_titel = f.flags & 1 != 0;
+    let (w, h) = (f.w, f.h);
+    let titel = &f.titel;
+    let flags = f.flags;
     let mut z = Zeichner::neu(&mut f.buf);
-    z.clip = Clip { x0: 0, y0: 0, x1: w, y1: hoehe.min(z.p.h as i32) };
+    kopf_auf(&mut z, w, h, titel, flags, skin, aktiv, titel_farbe);
+}
+
+fn kopf_auf(z: &mut Zeichner<'_>, w: i32, h: i32, titel: &str, flags: u32, skin: &Skin, aktiv: bool, titel_farbe: u32) {
+    let hoehe = skin.hoehe;
+    let mit_titel = flags & 1 != 0;
+    let clip = z.clip;
+    z.clip = clip.schnitt(Clip { x0: z.ox, y0: z.oy, x1: z.ox + w, y1: z.oy + hoehe.min(h) });
     match &skin.bilder {
         Some(b) => {
             let [links, oper, basis] = if aktiv { &b.aktiv } else { &b.inaktiv };
-            bitmap(&mut z, links, 0);
+            bitmap(z, links, 0);
             let ende = w - oper.w;
             let mut x = links.w;
             while basis.w > 0 && x < ende {
-                bitmap(&mut z, basis, x);
+                bitmap(z, basis, x);
                 x += basis.w;
             }
-            bitmap(&mut z, oper, ende);
+            bitmap(z, oper, ende);
         }
         None => {
             let c = if aktiv { skin.kopf_aktiv } else { skin.kopf_inaktiv };
@@ -1073,7 +1604,7 @@ pub fn kopf_zeichnen(f: &mut Fenster, skin: &Skin, aktiv: bool, titel_farbe: u32
             z.fuellen565(w - 1, 0, 1, hoehe, zu565(aussen));
             for (b, zeichen) in [(skin.knopf_zu, b'x'), (skin.knopf_min, b'_')] {
                 let bx = if b.0 < 0 { w + b.0 } else { b.0 };
-                knopf_zeichnen(&mut z, bx, b.1, b.2, b.3, if zeichen == b'x' { 0xB03030 } else { c });
+                knopf_zeichnen(z, bx, b.1, b.2, b.3, if zeichen == b'x' { 0xB03030 } else { c });
                 let gl = [u32::from(zeichen)];
                 let cx = bx + (b.2 - 6) / 2;
                 let cy = b.1 + (b.3 - 9) / 2 - if zeichen == b'x' { 1 } else { 2 };
@@ -1092,6 +1623,7 @@ pub fn kopf_zeichnen(f: &mut Fenster, skin: &Skin, aktiv: bool, titel_farbe: u32
             z.fuellen565(x, y, w, h, farbe)
         }, None);
     }
+    z.clip = clip;
 }
 
 /// Rahmen eines Skin-Fensters unterhalb des Kopfes: aussen 1, rahmen 3,
@@ -1100,6 +1632,10 @@ pub fn rahmen_zeichnen(f: &mut Fenster, skin: &Skin, aktiv: bool) {
     let (w, h, k) = (f.w, f.h, skin.hoehe);
     let (innen, aussen, rahmen) = if aktiv { skin.rahmen_aktiv } else { skin.rahmen_inaktiv };
     let mut z = Zeichner::neu(&mut f.buf);
+    rahmen_auf(&mut z, w, h, k, innen, aussen, rahmen);
+}
+
+fn rahmen_auf(z: &mut Zeichner<'_>, w: i32, h: i32, k: i32, innen: u32, aussen: u32, rahmen: u32) {
     for (i, c) in [(0, aussen), (1, rahmen), (2, rahmen), (3, rahmen), (4, innen)] {
         let c = zu565(c);
         let oben = (k - 1).max(i);
@@ -1111,23 +1647,42 @@ pub fn rahmen_zeichnen(f: &mut Fenster, skin: &Skin, aktiv: bool) {
 
 /// Ganzes Fenster nach Funktion 0 zeichnen (Rahmen, Kopf, Arbeitsbereich).
 pub fn fenster_zeichnen(f: &mut Fenster, skin: &Skin, aktiv: bool, titel_farbe: u32) {
+    let daten = FensterDekor {
+        w: f.w, h: f.h, stil: f.stil, flags: f.flags, arbeit: f.arbeit, kopf: f.kopf,
+        titel: &f.titel, arbeitsbereich: f.arbeitsbereich(skin),
+    };
+    let mut z = Zeichner::neu(&mut f.buf);
+    fenster_auf(&mut z, &daten, skin, aktiv, titel_farbe);
+}
+
+struct FensterDekor<'a> {
+    w: i32,
+    h: i32,
+    stil: u32,
+    flags: u32,
+    arbeit: u32,
+    kopf: u32,
+    titel: &'a str,
+    arbeitsbereich: (i32, i32, i32, i32),
+}
+
+fn fenster_auf(z: &mut Zeichner<'_>, f: &FensterDekor<'_>, skin: &Skin, aktiv: bool, titel_farbe: u32) {
     let (w, h) = (f.w, f.h);
-    let (ax, ay, aw, ah) = f.arbeitsbereich(skin);
+    let (ax, ay, aw, ah) = f.arbeitsbereich;
     let fuellen = f.flags & 4 == 0;
-    let arbeit = f.arbeit;
     match f.stil {
         3 | 4 => {
-            rahmen_zeichnen(f, skin, aktiv);
-            kopf_zeichnen(f, skin, aktiv, titel_farbe);
+            let (innen, aussen, rahmen) = if aktiv { skin.rahmen_aktiv } else { skin.rahmen_inaktiv };
+            rahmen_auf(z, w, h, skin.hoehe, innen, aussen, rahmen);
+            kopf_auf(z, w, h, f.titel, f.flags, skin, aktiv, titel_farbe);
             if fuellen && h >= 26 {
-                Zeichner::neu(&mut f.buf).rechteck(ax, ay, aw, ah, arbeit);
+                z.rechteck(ax, ay, aw, ah, f.arbeit);
             }
         }
         0 | 2 => {
             let kopf = f.kopf & 0xFF_FFFF;
-            let mut z = Zeichner::neu(&mut f.buf);
             if fuellen {
-                z.rechteck(0, 0, w, h, arbeit);
+                z.rechteck(0, 0, w, h, f.arbeit);
             }
             if f.flags & 1 != 0 {
                 z.fuellen565(0, 0, w, 21, zu565(kopf));
@@ -1137,8 +1692,193 @@ pub fn fenster_zeichnen(f: &mut Fenster, skin: &Skin, aktiv: bool, titel_farbe: 
             z.fuellen565(0, h - 1, w, 1, c);
             z.fuellen565(0, 0, 1, h, c);
             z.fuellen565(w - 1, 0, 1, h, c);
-            let _ = (ax, ay, aw, ah);
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod direkt_tests {
+    use super::*;
+
+    #[test]
+    fn direktarbeit_wartet_vor_dem_ersten_fenster_auf_einen_zeichner() {
+        let mut welt = Welt::neu(640, 360);
+        welt.direkt_redraw_einschalten(0);
+        assert!(!welt.direkt_arbeit_offen(false));
+        assert!(welt.direkt_arbeit_offen(true));
+        welt.direkt_ziel_benoetigt = true;
+        assert!(welt.direkt_arbeit_offen(false));
+    }
+
+    #[test]
+    fn redraw_wartet_hoechstens_hundert_millisekunden_und_warnt_einmal() {
+        let mut r = DirektRedraw::default();
+        assert_eq!(r.beenden(), DirektRedrawEnde::NichtBegonnen);
+        r.anfordern(10);
+        assert_eq!(r.stand(10 + NEUZEICHNEN_HALTEN_NS - 1), DirektRedrawStand::Warten);
+        assert_eq!(r.stand(10 + NEUZEICHNEN_HALTEN_NS), DirektRedrawStand::Abgelaufen { warnen: true });
+        assert_eq!(r.stand(11 + NEUZEICHNEN_HALTEN_NS), DirektRedrawStand::Abgelaufen { warnen: false });
+        r.beginnen(12 + NEUZEICHNEN_HALTEN_NS, true).unwrap();
+        assert_eq!(r.beenden(), DirektRedrawEnde::Fertig);
+        assert_eq!(r.stand(u64::MAX), DirektRedrawStand::Fertig);
+    }
+
+    #[test]
+    fn neue_anforderung_waehrend_redraw_bleibt_nach_altem_ende_offen() {
+        let mut r = DirektRedraw::default();
+        r.anfordern(0);
+        r.beginnen(1, true).unwrap();
+        r.anfordern(20);
+        r.beginnen(21, false).unwrap();
+        assert_eq!(r.beenden(), DirektRedrawEnde::InArbeit);
+        assert_eq!(r.beenden(), DirektRedrawEnde::Erneut);
+        assert_eq!(r.stand(20 + NEUZEICHNEN_HALTEN_NS - 1), DirektRedrawStand::Warten);
+        r.beginnen(30, true).unwrap();
+        assert_eq!(r.beenden(), DirektRedrawEnde::Fertig);
+        assert_eq!(r.stand(30), DirektRedrawStand::Fertig);
+    }
+
+    #[test]
+    fn teilweises_redraw_erfuellt_keine_vollstaendige_anforderung() {
+        let mut r = DirektRedraw::default();
+        r.anfordern(0);
+        r.beginnen(1, false).unwrap();
+        assert_eq!(r.beenden(), DirektRedrawEnde::InArbeit);
+        assert_eq!(r.stand(2), DirektRedrawStand::Warten);
+        r.beginnen(3, false).unwrap();
+        r.beginnen(4, true).unwrap();
+        assert_eq!(r.beenden(), DirektRedrawEnde::Fertig);
+        assert_eq!(r.beenden(), DirektRedrawEnde::InArbeit);
+        assert_eq!(r.stand(5), DirektRedrawStand::Fertig);
+    }
+
+    #[test]
+    fn fortlaufende_teilredraws_blockieren_nicht_unbegrenzt() {
+        let mut r = DirektRedraw::default();
+        r.beginnen(0, false).unwrap();
+        assert_eq!(r.stand(NEUZEICHNEN_HALTEN_NS - 1), DirektRedrawStand::Warten);
+        assert_eq!(r.beenden(), DirektRedrawEnde::InArbeit);
+        r.beginnen(NEUZEICHNEN_HALTEN_NS, false).unwrap();
+        assert_eq!(r.stand(NEUZEICHNEN_HALTEN_NS), DirektRedrawStand::Abgelaufen { warnen: true });
+        assert_eq!(r.stand(NEUZEICHNEN_HALTEN_NS + 1), DirektRedrawStand::Abgelaufen { warnen: false });
+        assert_eq!(r.beenden(), DirektRedrawEnde::InArbeit);
+        assert_eq!(r.stand(NEUZEICHNEN_HALTEN_NS + 2), DirektRedrawStand::Fertig);
+        r.beginnen(NEUZEICHNEN_HALTEN_NS + 3, false).unwrap();
+        assert_eq!(r.stand(NEUZEICHNEN_HALTEN_NS + 3), DirektRedrawStand::Warten);
+    }
+
+    #[test]
+    fn fensterdekoration_bleibt_wie_der_gepufferte_weg() {
+        let skin = Skin::default();
+        let mut f = Fenster {
+            x: 0, y: 0, w: 40, h: 36, stil: 0, flags: 0, arbeit: 0xabcdef, kopf: 0x123456,
+            titel: "Test".into(), buf: Puffer::neu(40, 36, 0), knoepfe: Vec::new(), knoepfe_vorher: Vec::new(),
+            minimiert: false, vor_max: None, immer_oben: false, unbeweglich: false, ebene: 0,
+            zeiger: 0, zeichenflaeche: None, versatz: 0,
+        };
+        for stil in [0, 1, 2, 3, 4] {
+            for flags in [0, 1, 4] {
+                for aktiv in [false, true] {
+                    f.stil = stil;
+                    f.flags = flags;
+                    f.buf.px.fill(0x1234);
+                    fenster_zeichnen(&mut f, &skin, aktiv, 0xffffff);
+                    let ist = f.buf.px.clone();
+                    f.buf.px.fill(0x1234);
+                    let (w, h) = (f.w, f.h);
+                    let (ax, ay, aw, ah) = f.arbeitsbereich(&skin);
+                    match stil {
+                        3 | 4 => {
+                            rahmen_zeichnen(&mut f, &skin, aktiv);
+                            kopf_zeichnen(&mut f, &skin, aktiv, 0xffffff);
+                            if flags & 4 == 0 && h >= 26 {
+                                Zeichner::neu(&mut f.buf).rechteck(ax, ay, aw, ah, f.arbeit);
+                            }
+                        }
+                        0 | 2 => {
+                            let mut z = Zeichner::neu(&mut f.buf);
+                            if flags & 4 == 0 { z.rechteck(0, 0, w, h, f.arbeit); }
+                            if flags & 1 != 0 { z.fuellen565(0, 0, w, 21, zu565(f.kopf)); }
+                            let c = zu565(heller(f.kopf, -60));
+                            z.fuellen565(0, 0, w, 1, c);
+                            z.fuellen565(0, h - 1, w, 1, c);
+                            z.fuellen565(0, 0, 1, h, c);
+                            z.fuellen565(w - 1, 0, 1, h, c);
+                        }
+                        _ => {}
+                    }
+                    assert_eq!(ist, f.buf.px, "stil={stil}, flags={flags}, aktiv={aktiv}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ganzes_fenster_auf_gedrehter_flaeche() {
+        let skin = Skin::default();
+        let (w, h) = (24, 28);
+        for stil in [0, 1, 2, 3, 4] {
+            for flags in [0, 1, 4] {
+                for aktiv in [false, true] {
+                    let daten = FensterDekor {
+                        w, h, stil, flags, arbeit: 0x123456, kopf: 0xabcdef, titel: "Test",
+                        arbeitsbereich: (5, skin.hoehe, w - 10, h - skin.hoehe - 5),
+                    };
+                    let mut referenz = Puffer::neu(w as usize, h as usize, 0x654321);
+                    fenster_auf(&mut Zeichner::neu(&mut referenz), &daten, &skin, aktiv, 0xffffff);
+                    for flip in [false, true] {
+                        let mut px = vec![zu565(0x654321); (w * h) as usize];
+                        let mut z = Zeichner::neu_gedreht(&mut px, w as usize, h as usize, flip).unwrap();
+                        fenster_auf(&mut z, &daten, &skin, aktiv, 0xffffff);
+                        for y in 0..h as usize {
+                            for x in 0..w as usize {
+                                let index = if flip { x * h as usize + h as usize - 1 - y } else { (w as usize - 1 - x) * h as usize + y };
+                                assert_eq!(z.p.px[index], referenz.px[y * w as usize + x], "stil={stil}, flags={flags}, aktiv={aktiv}, flip={flip}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fensterdekoration_beachtet_versatz_und_ueberdeckung() {
+        let skin = Skin::default();
+        let (w, h) = (24, 28);
+        let mut referenz = Puffer::neu(w, h, 0x123456);
+        let mut z = Zeichner::neu(&mut referenz);
+        kopf_auf(&mut z, w as i32, h as i32, "Titel", 1, &skin, true, 0xffffff);
+        let (innen, aussen, rahmen) = skin.rahmen_aktiv;
+        rahmen_auf(&mut z, w as i32, h as i32, skin.hoehe, innen, aussen, rahmen);
+
+        let (sw, sh) = (32, 34);
+        let sichtbar = Clip { x0: 7, y0: 4, x1: 20, y1: 30 };
+        let leer = zu565(0x123456);
+        for flip in [false, true] {
+            let mut px = vec![leer; sw * sh];
+            let mut z = Zeichner::neu_gedreht(&mut px, sw, sh, flip).unwrap();
+            z.ox = 3;
+            z.oy = 2;
+            z.clip = sichtbar;
+            kopf_auf(&mut z, w as i32, h as i32, "Titel", 1, &skin, true, 0xffffff);
+            assert_eq!(z.clip, sichtbar);
+            rahmen_auf(&mut z, w as i32, h as i32, skin.hoehe, innen, aussen, rahmen);
+            for y in 0..sh {
+                for x in 0..sw {
+                    let erwartet = if x >= sichtbar.x0 as usize && x < sichtbar.x1 as usize
+                        && y >= sichtbar.y0 as usize && y < sichtbar.y1 as usize
+                        && x >= 3 && x < 3 + w && y >= 2 && y < 2 + h
+                    {
+                        referenz.px[(y - 2) * w + x - 3]
+                    } else {
+                        leer
+                    };
+                    let index = if flip { x * sh + sh - 1 - y } else { (sw - 1 - x) * sh + y };
+                    assert_eq!(z.p.px[index], erwartet, "flip={flip}, x={x}, y={y}");
+                }
+            }
+        }
     }
 }

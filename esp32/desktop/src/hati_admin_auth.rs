@@ -1,59 +1,12 @@
 //! Authentication and online guessing limits for the HATi admin API.
 
-use std::time::{Duration, Instant};
-
-const MAX_FAILURES: u8 = 5;
-const LOCKOUT: Duration = Duration::from_secs(60);
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Access {
-    Allowed,
-    Unauthorized,
-    Locked,
-}
-
-pub fn valid_request(method: &str, header: Option<&str>) -> bool {
-    method != "PUT" || header == Some("1")
-}
-
-#[derive(Default)]
-pub struct Auth {
-    pin: Option<Option<u32>>,
-    failures: u8,
-    locked_until: Option<Instant>,
-}
-
-impl Auth {
-    pub fn check(&mut self, pin: Option<u32>, header: Option<&str>, now: Instant) -> Access {
-        if self.pin != Some(pin) {
-            self.pin = Some(pin);
-            self.failures = 0;
-            self.locked_until = None;
-        }
-        let Some(expected) = pin else { return Access::Allowed };
-        if self.locked_until.is_some_and(|until| now < until) {
-            return Access::Locked;
-        }
-        if self.locked_until.take().is_some() {
-            self.failures = 0;
-        }
-        let candidate = header.and_then(|value| value.strip_prefix("Bearer "))
-            .and_then(crate::konfig::hati_admin_pin_code);
-        if candidate == Some(expected) {
-            self.failures = 0;
-            return Access::Allowed;
-        }
-        self.failures += 1;
-        if self.failures >= MAX_FAILURES {
-            self.locked_until = Some(now + LOCKOUT);
-        }
-        Access::Unauthorized
-    }
-}
+pub use hati_core::admin::{Access, RequestAccess, valid_request};
+pub type Auth = hati_core::admin::Auth<std::time::Instant>;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn optional_pin_validates_digits_and_leading_zeroes() {
@@ -77,7 +30,7 @@ mod tests {
             assert_eq!(auth.check(pin, Some("Bearer 0000"), now), Access::Unauthorized);
         }
         assert_eq!(auth.check(pin, Some("Bearer 1234"), now), Access::Locked);
-        assert_eq!(auth.check(pin, Some("Bearer 1234"), now + LOCKOUT), Access::Allowed);
+        assert_eq!(auth.check(pin, Some("Bearer 1234"), now + Duration::from_secs(60)), Access::Allowed);
         for _ in 0..5 {
             assert_eq!(auth.check(pin, None, now), Access::Unauthorized);
         }

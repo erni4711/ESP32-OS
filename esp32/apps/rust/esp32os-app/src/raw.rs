@@ -29,8 +29,348 @@ pub struct Api {
     pub log: unsafe extern "C" fn(*const u8, u32) -> i32,
 }
 
+#[repr(C)]
+pub struct FontExtension {
+    pub base: Api,
+    pub font_load: unsafe extern "C" fn(*const u8, u32, *mut *mut c_void) -> i32,
+    pub font_draw: unsafe extern "C" fn(*const c_void, i32, i32, u32, *const u8, u32) -> i32,
+    pub font_free: unsafe extern "C" fn(*mut c_void),
+}
+
+#[repr(C)]
+pub struct DiscoveryExtension {
+    pub font: FontExtension,
+    pub get_interface: unsafe extern "C" fn(u32, u32, *mut *const c_void) -> i32,
+}
+
+#[repr(C)]
+pub struct ClockV1 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub monotonic_ns: unsafe extern "C" fn() -> u64,
+}
+
+#[repr(C)]
+pub struct ClockV2 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub monotonic_ns: unsafe extern "C" fn() -> u64,
+    pub sleep_ms: unsafe extern "C" fn(u32) -> i32,
+}
+
+#[repr(C)]
+pub struct TextWebSocketV1 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub connect: unsafe extern "C" fn(*const u8, u32, *const u8, u32) -> i32,
+    pub send: unsafe extern "C" fn(u32, *const u8, u32) -> i32,
+    pub receive: unsafe extern "C" fn(u32, *mut u8, u32) -> i32,
+    pub close: unsafe extern "C" fn(u32) -> i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AsyncWebSocketInfo {
+    pub phase: u32,
+    pub error: i32,
+    pub send_phase: u32,
+    pub send_error: i32,
+    pub receive_length: u32,
+    pub worker_running: u32,
+}
+
+#[repr(C)]
+pub struct TextWebSocketV2 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub start: unsafe extern "C" fn(*const u8, u32, *const u8, u32, u32) -> i32,
+    pub poll: unsafe extern "C" fn(u32, *mut AsyncWebSocketInfo) -> i32,
+    pub send: unsafe extern "C" fn(u32, *const u8, u32, u32) -> i32,
+    pub take_send_result: unsafe extern "C" fn(u32) -> i32,
+    pub receive: unsafe extern "C" fn(u32, *mut u8, u32) -> i32,
+    pub close: unsafe extern "C" fn(u32) -> i32,
+    pub release: unsafe extern "C" fn(u32) -> i32,
+}
+
+#[repr(C)]
+pub struct TextWebSocketV3 {
+    pub base: TextWebSocketV2,
+    pub start_exclusive: unsafe extern "C" fn(*const u8, u32, *const u8, u32, *const u8, u32, u32) -> i32,
+}
+
+#[repr(C)]
+pub struct TextWebSocketV4 {
+    pub base: TextWebSocketV3,
+    pub start_bounded: unsafe extern "C" fn(*const u8, u32, *const u8, u32, *const u8, u32, u32, u32) -> i32,
+    pub receive_part: unsafe extern "C" fn(u32, u32, *mut u8, u32) -> i32,
+    pub acknowledge: unsafe extern "C" fn(u32) -> i32,
+}
+
+#[repr(C)]
+pub struct TextWebSocketV5 {
+    pub base: TextWebSocketV4,
+    pub resize_receive: unsafe extern "C" fn(u32, u32) -> i32,
+}
+
+#[repr(C)]
+pub struct AuthenticatedGetV1 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub get: unsafe extern "C" fn(
+        *const u8, u32, *const u8, u32, *const u8, u32, u32, *mut u8, u32, *mut u32,
+    ) -> i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AsyncHttpInfo {
+    pub phase: u32,
+    pub http_status: u32,
+    pub length: u32,
+    pub error: i32,
+    pub worker_running: u32,
+}
+
+#[repr(C)]
+pub struct AuthenticatedGetV2 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub start: unsafe extern "C" fn(*const u8, u32, *const u8, u32, *const u8, u32, u32, u32, u32) -> i32,
+    pub poll: unsafe extern "C" fn(u32, *mut AsyncHttpInfo) -> i32,
+    pub read: unsafe extern "C" fn(u32, u32, *mut u8, u32) -> i32,
+    pub cancel: unsafe extern "C" fn(u32) -> i32,
+    pub release: unsafe extern "C" fn(u32) -> i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamHttpInfo {
+    pub phase: u32,
+    pub http_status: u32,
+    pub available: u32,
+    pub error: i32,
+    pub worker_running: u32,
+}
+
+#[repr(C)]
+pub struct AuthenticatedGetV3 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub start: unsafe extern "C" fn(*const u8, u32, *const u8, u32, *const u8, u32, u32, u32, u32) -> i32,
+    pub poll: unsafe extern "C" fn(u32, *mut StreamHttpInfo) -> i32,
+    pub read: unsafe extern "C" fn(u32, *mut u8, u32) -> i32,
+    pub cancel: unsafe extern "C" fn(u32) -> i32,
+    pub release: unsafe extern "C" fn(u32) -> i32,
+}
+
+#[repr(C)]
+pub struct AuthenticatedGetV4 {
+    pub base: AuthenticatedGetV3,
+    pub start_public: unsafe extern "C" fn(*const u8, u32, *const u8, u32, u32, u32, u32) -> i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HttpsRequest {
+    pub id: u32,
+    pub length: u32,
+}
+
+#[repr(C)]
+pub struct HttpsListenerV1 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub start: unsafe extern "C" fn(*const u8, u32) -> i32,
+    pub stop: unsafe extern "C" fn(u32) -> i32,
+    pub claim: unsafe extern "C" fn(u32, *mut HttpsRequest) -> i32,
+    pub read: unsafe extern "C" fn(u32, u32, u32, *mut u8, u32) -> i32,
+    pub begin_response: unsafe extern "C" fn(u32, u32, u32, *const u8, u32, u32) -> i32,
+    pub write_response: unsafe extern "C" fn(u32, u32, u32, *const u8, u32) -> i32,
+    pub finish_response: unsafe extern "C" fn(u32, u32) -> i32,
+}
+
+#[repr(C)]
+pub struct HttpsListenerV2 {
+    pub base: HttpsListenerV1,
+    pub accept_body: unsafe extern "C" fn(u32, u32) -> i32,
+}
+
+#[repr(C)]
+pub struct WallClockV1 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub unix_seconds: unsafe extern "C" fn() -> i64,
+    pub local_seconds: unsafe extern "C" fn(i64, *mut i64) -> i32,
+}
+
+#[repr(C)]
+pub struct AtomicStorageV1 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub read: unsafe extern "C" fn(*const u8, u32, u32, *mut u8, u32) -> i32,
+    pub replace: unsafe extern "C" fn(*const u8, u32, *const u8, u32) -> i32,
+}
+
+#[repr(C)]
+pub struct SdMediaV1 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub open: unsafe extern "C" fn(*const u8, u32) -> i32,
+    pub count: unsafe extern "C" fn(u32) -> i32,
+    pub name: unsafe extern "C" fn(u32, u32, *mut u8, u32) -> i32,
+    pub read: unsafe extern "C" fn(u32, u32, u32, *mut u8, u32) -> i32,
+    pub close: unsafe extern "C" fn(u32) -> i32,
+}
+
+#[repr(C)]
+pub struct SdMediaV2 {
+    pub base: SdMediaV1,
+    pub open_directories: unsafe extern "C" fn(*const u8, u32) -> i32,
+}
+
+#[repr(C)]
+pub struct TempMediaV1 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub create: unsafe extern "C" fn(u32) -> i32,
+    pub append: unsafe extern "C" fn(u32, u32, *const u8, u32) -> i32,
+    pub seal: unsafe extern "C" fn(u32) -> i32,
+    pub read: unsafe extern "C" fn(u32, u32, *mut u8, u32) -> i32,
+    pub close: unsafe extern "C" fn(u32) -> i32,
+}
+
+#[repr(C)]
+pub struct NamedStorageV1 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub claim: unsafe extern "C" fn(*const u8, u32) -> i32,
+    pub release: unsafe extern "C" fn(u32) -> i32,
+    pub read: unsafe extern "C" fn(u32, *const u8, u32, u32, *mut u8, u32) -> i32,
+    pub replace: unsafe extern "C" fn(u32, *const u8, u32, *const u8, u32) -> i32,
+}
+
+#[repr(C)]
+pub struct NamedSettingsV1 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub read: unsafe extern "C" fn(u32, *const u8, u32, *mut u8, u32) -> i32,
+    pub write: unsafe extern "C" fn(u32, *const u8, u32, *const u8, u32) -> i32,
+}
+
+#[repr(C)]
+pub struct DeviceV1 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub read: unsafe extern "C" fn(u32, *mut i32) -> i32,
+    pub write: unsafe extern "C" fn(u32, i32) -> i32,
+}
+
+#[repr(C)]
+pub struct Rgb565V1 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub draw: unsafe extern "C" fn(i32, i32, u32, u32, *const u8, u32) -> i32,
+}
+
+#[repr(C)]
+pub struct ProcessV1 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub launch: unsafe extern "C" fn(*const u8, u32, *const u8, u32) -> i32,
+    pub status: unsafe extern "C" fn(u32) -> i32,
+    pub window_layer: unsafe extern "C" fn(u32) -> i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct FontInfo {
+    pub size: u32,
+    pub height: u32,
+    pub format: u32,
+}
+
+#[repr(C)]
+pub struct FontMetricsV1 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub measure: unsafe extern "C" fn(*const c_void, *const u8, u32) -> i32,
+    pub draw_clipped: unsafe extern "C" fn(*const c_void, i32, i32, u32, *const u8, u32, i32, i32, u32, u32) -> i32,
+    pub info: unsafe extern "C" fn(*const c_void, *mut FontInfo) -> i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct IpcMessage {
+    pub kind: u32,
+    pub peer: u32,
+    pub request_id: u32,
+    pub status: i32,
+    pub length: u32,
+}
+
+#[repr(C)]
+pub struct IpcV1 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub publish: unsafe extern "C" fn(*const u8, u32, u32) -> i32,
+    pub unpublish: unsafe extern "C" fn() -> i32,
+    pub discover: unsafe extern "C" fn(*const u8, u32, u32, *mut u32) -> i32,
+    pub request: unsafe extern "C" fn(u32, u32, u32, *const u8, u32) -> i32,
+    pub reply: unsafe extern "C" fn(u32, u32, *const u8, u32) -> i32,
+    pub event: unsafe extern "C" fn(u32, *const u8, u32) -> i32,
+    pub receive: unsafe extern "C" fn(*mut IpcMessage, *mut u8, u32) -> i32,
+    pub cancel: unsafe extern "C" fn(u32) -> i32,
+}
+
+#[repr(C)]
+pub struct IpcV2 {
+    pub base: IpcV1,
+    pub watch: unsafe extern "C" fn(u32) -> i32,
+    pub unwatch: unsafe extern "C" fn(u32) -> i32,
+}
+
+#[repr(C)]
+pub struct IpcV3 {
+    pub base: IpcV2,
+    pub enable_event_wake: unsafe extern "C" fn() -> i32,
+}
+
+#[repr(C)]
+pub struct IpcV4 {
+    pub base: IpcV3,
+    pub wait_ready: unsafe extern "C" fn(u32) -> i32,
+}
+
 #[cfg(target_pointer_width = "32")]
 const _: () = {
     assert!(core::mem::size_of::<Api>() == 52);
+    assert!(core::mem::size_of::<FontExtension>() == 64);
+    assert!(core::mem::size_of::<DiscoveryExtension>() == 68);
+    assert!(core::mem::size_of::<IpcMessage>() == 20);
+    assert!(core::mem::size_of::<IpcV1>() == 40);
+    assert!(core::mem::size_of::<IpcV2>() == 48);
+    assert!(core::mem::size_of::<IpcV3>() == 52);
+    assert!(core::mem::size_of::<IpcV4>() == 56);
+    assert!(core::mem::size_of::<WallClockV1>() == 16);
+    assert!(core::mem::size_of::<AtomicStorageV1>() == 16);
+    assert!(core::mem::size_of::<NamedStorageV1>() == 24);
+    assert!(core::mem::size_of::<ProcessV1>() == 20);
+    assert!(core::mem::size_of::<ClockV2>() == 16);
+    assert!(core::mem::size_of::<TextWebSocketV1>() == 24);
+    assert!(core::mem::size_of::<TextWebSocketV2>() == 36);
+    assert!(core::mem::size_of::<TextWebSocketV3>() == 40);
+    assert!(core::mem::size_of::<TextWebSocketV4>() == 52);
+    assert!(core::mem::size_of::<TextWebSocketV5>() == 56);
+    assert!(core::mem::size_of::<AsyncWebSocketInfo>() == 24);
+    assert!(core::mem::size_of::<HttpsRequest>() == 8);
+    assert!(core::mem::size_of::<HttpsListenerV1>() == 36);
+    assert!(core::mem::size_of::<HttpsListenerV2>() == 40);
+    assert!(core::mem::size_of::<AuthenticatedGetV1>() == 12);
+    assert!(core::mem::size_of::<AuthenticatedGetV2>() == 28);
+    assert!(core::mem::size_of::<AuthenticatedGetV3>() == 28);
+    assert!(core::mem::size_of::<StreamHttpInfo>() == 20);
+    assert!(core::mem::size_of::<AsyncHttpInfo>() == 20);
+    assert!(core::mem::offset_of!(FontExtension, font_load) == 52);
+    assert!(core::mem::offset_of!(DiscoveryExtension, get_interface) == 64);
     assert!(core::mem::size_of::<Event>() == 20);
 };

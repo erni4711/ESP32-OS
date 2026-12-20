@@ -75,6 +75,13 @@ fn haken() -> Option<Haken> {
     kern::kern_abschnitt(|| *HAKEN.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+pub(crate) fn neustart_anfordern() -> bool {
+    let Some(h) = haken() else { return false };
+    let _ = crate::konfig::uhr_sichern();
+    (h.neustart)();
+    true
+}
+
 // ------------------------------------------------------------ Symbole
 
 /// Symbole einzeln aus `daten/icons32.png`, beim Bauen zerlegt (build.rs,
@@ -343,10 +350,7 @@ pub fn starten(programm: &str) {
             menue_starten("system");
         }
         "@neustart" => {
-            let _ = crate::konfig::uhr_sichern();
-            if let Some(h) = haken() {
-                (h.neustart)();
-            }
+            neustart_anfordern();
         }
         p => {
             let r = kern::datei::starten(&format!("/sys/{p}"), "");
@@ -389,6 +393,7 @@ pub fn start() {
     bild_auf(&logo, (w - 128) / 2, h / 2 - 110, |_, _| hg);
     text_gross((w - 8 * 3 * NAME.len() as i32) / 2, h / 2 + 30, NAME, 0xFFFFFF, 3);
     crate::konfig::laden();
+    crate::konfig::native_device_registrieren();
     let unter = kern::sprache::t("KolibriOS native on ESP32-P4", "KolibriOS nativ auf ESP32-P4");
     text((w - 8 * unter.chars().count() as i32) / 2, h / 2 + 90, unter, 0x9FB4D0);
     // O7 (Startzeit): Desktop sofort starten, das Startbild bleibt nur, bis
@@ -410,10 +415,178 @@ pub fn start() {
         starten("ersteinrichtung");
     } else {
         sys::debug_text("Ersteinrichtung: schon erledigt\n");
-        #[cfg(feature = "hati")]
+        #[cfg(all(feature = "hati", not(feature = "experimental-hati-eapps")))]
         if crate::konfig::hati_autostart() {
             starten("hati");
         }
+        #[cfg(feature = "experimental-hati-eapps")]
+        match crate::konfig::hati_autostart_geprueft() {
+            Ok(true) => {
+                sys::fenster_entfernen();
+                if let Err((stage, error)) = hati_eapps_autostart(
+                    |path| kern::datei::starten(path, ""),
+                    |name| kern::native_ipc_discover(name, 1),
+                    |pid| kern::ende_von(pid).is_none(),
+                    || sys::warten(10),
+                ) {
+                    sys::debug_text(&format!("HATi autostart: {stage} failed ({error})"));
+                    melden("HATi autostart", &format!("{stage} failed ({error}); see log"));
+                }
+            }
+            Ok(false) => {}
+            Err(error) => {
+                sys::debug_text(&format!("HATi autostart: setting read failed ({error})"));
+                melden("HATi autostart", "Could not read setting; see log");
+            }
+        }
+    }
+}
+
+#[cfg(feature = "experimental-hati-eapps")]
+fn hati_eapps_services_ensure(
+    launch: &mut impl FnMut(&str) -> i32,
+    discover: &mut impl FnMut(&str) -> Result<u32, i32>,
+    alive: &mut impl FnMut(u32) -> bool,
+    wait: &mut impl FnMut(),
+) -> Result<(), (&'static str, i32)> {
+    const SERVICES: &str = "hati.documents.experimental";
+    match discover(SERVICES) {
+        Ok(_) => Ok(()),
+        Err(kern::NATIVE_IPC_NO_PEER) => {
+            let pid = launch("/sys/apps/hati-services.eapp");
+            if pid <= 0 { return Err(("Services launch", if pid == 0 { -33 } else { pid })); }
+            let pid = pid as u32;
+            let mut ready = false;
+            for _ in 0..100 {
+                match discover(SERVICES) {
+                    Ok(owner) if owner == pid => { ready = true; break; }
+                    Ok(_) => return Err(("Services endpoint", kern::NATIVE_IPC_BUSY)),
+                    Err(kern::NATIVE_IPC_NO_PEER) if alive(pid) => wait(),
+                    Err(kern::NATIVE_IPC_NO_PEER) => return Err(("Services exited", kern::NATIVE_IPC_PEER_GONE)),
+                    Err(error) => return Err(("Services endpoint", error)),
+                }
+            }
+            if !ready { return Err(("Services startup", kern::NATIVE_IPC_TIMEOUT)); }
+            Ok(())
+        }
+        Err(error) => return Err(("Services endpoint", error)),
+    }
+}
+
+#[cfg(feature = "experimental-hati-eapps")]
+pub(crate) fn hati_eapps_services_sicherstellen() -> Result<(), (&'static str, i32)> {
+    hati_eapps_services_ensure(
+        &mut |path| kern::datei::starten(path, ""),
+        &mut |name| kern::native_ipc_discover(name, 1),
+        &mut |pid| kern::ende_von(pid).is_none(),
+        &mut || sys::warten(10),
+    )
+}
+
+#[cfg(feature = "experimental-hati-eapps")]
+fn hati_eapps_autostart(
+    mut launch: impl FnMut(&str) -> i32,
+    mut discover: impl FnMut(&str) -> Result<u32, i32>,
+    mut alive: impl FnMut(u32) -> bool,
+    mut wait: impl FnMut(),
+) -> Result<(), (&'static str, i32)> {
+    const DESKTOP: &str = "hati.desktop.preview";
+    hati_eapps_services_ensure(&mut launch, &mut discover, &mut alive, &mut wait)?;
+    match discover(DESKTOP) {
+        Ok(_) => Ok(()),
+        Err(kern::NATIVE_IPC_NO_PEER) => {
+            let result = launch("/sys/apps/hati-desktop.eapp");
+            if result > 0 { Ok(()) } else { Err(("Desktop launch", if result == 0 { -33 } else { result })) }
+        }
+        Err(error) => Err(("Desktop endpoint", error)),
+    }
+}
+
+#[cfg(all(test, feature = "experimental-hati-eapps"))]
+mod hati_autostart_tests {
+    use super::{hati_eapps_autostart, hati_eapps_services_ensure};
+    use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn admin_service_request_starts_only_services() {
+        let launched = RefCell::new(Vec::new());
+        let polls = Cell::new(0);
+        let waits = Cell::new(0);
+        let result = hati_eapps_services_ensure(
+            &mut |path| { launched.borrow_mut().push(path.to_owned()); 42 },
+            &mut |_| {
+                polls.set(polls.get() + 1);
+                if polls.get() < 3 { Err(kern::NATIVE_IPC_NO_PEER) } else { Ok(42) }
+            },
+            &mut |_| true,
+            &mut || waits.set(waits.get() + 1),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(waits.get(), 1);
+        assert_eq!(*launched.borrow(), ["/sys/apps/hati-services.eapp"]);
+    }
+
+    #[test]
+    fn waits_for_services_before_starting_desktop() {
+        let launched = RefCell::new(Vec::new());
+        let polls = Cell::new(0);
+        let waits = Cell::new(0);
+        let result = hati_eapps_autostart(
+            |path| { launched.borrow_mut().push(path.to_owned()); if path.contains("services") { 42 } else { 43 } },
+            |name| {
+                if name == "hati.desktop.preview" { return Err(kern::NATIVE_IPC_NO_PEER); }
+                polls.set(polls.get() + 1);
+                if polls.get() >= 4 { Ok(42) } else { Err(kern::NATIVE_IPC_NO_PEER) }
+            },
+            |_| true,
+            || waits.set(waits.get() + 1),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(waits.get(), 2);
+        assert_eq!(*launched.borrow(), ["/sys/apps/hati-services.eapp", "/sys/apps/hati-desktop.eapp"]);
+    }
+
+    #[test]
+    fn reports_startup_errors_without_launching_desktop() {
+        for (service_pid, alive, expected) in [
+            (-5, true, ("Services launch", -5)),
+            (42, false, ("Services exited", kern::NATIVE_IPC_PEER_GONE)),
+            (42, true, ("Services startup", kern::NATIVE_IPC_TIMEOUT)),
+        ] {
+            let launched = RefCell::new(Vec::new());
+            let waits = Cell::new(0);
+            let result = hati_eapps_autostart(
+                |path| { launched.borrow_mut().push(path.to_owned()); service_pid },
+                |_| Err(kern::NATIVE_IPC_NO_PEER),
+                |_| alive,
+                || waits.set(waits.get() + 1),
+            );
+            assert_eq!(result, Err(expected));
+            assert_eq!(*launched.borrow(), ["/sys/apps/hati-services.eapp"]);
+            if alive && service_pid > 0 { assert_eq!(waits.get(), 100); }
+        }
+    }
+
+    #[test]
+    fn existing_endpoints_are_not_started_again() {
+        let result = hati_eapps_autostart(
+            |_| panic!("already running"),
+            |_| Ok(42),
+            |_| panic!("no wait needed"),
+            || panic!("no wait needed"),
+        );
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn reports_desktop_launch_failure_after_services_are_ready() {
+        let result = hati_eapps_autostart(
+            |_| -5,
+            |name| if name == "hati.documents.experimental" { Ok(42) } else { Err(kern::NATIVE_IPC_NO_PEER) },
+            |_| true,
+            || panic!("services already ready"),
+        );
+        assert_eq!(result, Err(("Desktop launch", -5)));
     }
 }
 
@@ -453,20 +626,17 @@ pub fn fuellend(b: &Rgba, w: u32, h: u32) -> Rgba {
 /// Fehlt das Bild → blauer Verlauf.
 pub enum Grund {
     Verlauf(u32, u32),
-    Bild(crate::konfig::Bild565),
     GrossesBild(crate::konfig::HintergrundBild),
 }
 
 pub fn hintergrund_grund(hg: &crate::konfig::Hintergrund, w: i32, h: i32) -> Grund {
     use crate::konfig::{Hintergrund, VERLAEUFE};
     let i = match hg {
-        // Keep the expanded cache on the existing screens; larger screens
-        // must not retain a full-size image in the service's limited heap.
-        Hintergrund::Bild(p) => match if w as i64 * h as i64 <= 640 * 360 {
-            crate::konfig::hintergrund_lesen(w as u32, h as u32).map(Grund::Bild)
-        } else {
-            crate::konfig::HintergrundBild::lesen(w as u32, h as u32).map(Grund::GrossesBild)
-        } {
+        // Always sample from the half-resolution source cache. Keeping a
+        // full-screen RGB565 copy would duplicate the desktop wallpaper.
+        Hintergrund::Bild(p) => match crate::konfig::HintergrundBild::lesen(w as u32, h as u32)
+            .map(Grund::GrossesBild)
+        {
             Some(b) => return b,
             None => {
                 sys::debug_text(&format!("Hintergrund {p}: vorbereitetes Bild fehlt\n"));
@@ -485,7 +655,6 @@ fn icon_zeichnen(w: i32, h: i32, grund: &Grund) {
     let (bw, bh) = (w.max(1) as usize, h.max(1) as usize);
     let hg_farbe = |x: i32, y: i32| match grund {
         Grund::Verlauf(oben, unten) => verlauf(*oben, *unten, y, h),
-        Grund::Bild(b) => kern::grafik::von565(b.px[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize]),
         Grund::GrossesBild(b) => kern::grafik::von565(b.pixel(x.clamp(0, w - 1) as u32, y.clamp(0, h - 1) as u32)),
     };
     let zeilen = ((h - LEISTE_H - 8) / ZELLE_H).max(1);
@@ -502,12 +671,6 @@ fn icon_zeichnen(w: i32, h: i32, grund: &Grund) {
                 for y in 0..rows {
                     let c = zu565(verlauf(*oben, *unten, (y0 + y) as i32, h));
                     p.px[y * bw..(y + 1) * bw].fill(c);
-                }
-            }
-            Grund::Bild(b) => {
-                let n = bw.min(b.w as usize);
-                for y in 0..rows.min((b.h as usize).saturating_sub(y0)) {
-                    p.px[y * bw..y * bw + n].copy_from_slice(&b.px[(y0 + y) * b.w as usize..(y0 + y) * b.w as usize + n]);
                 }
             }
             Grund::GrossesBild(b) => {
