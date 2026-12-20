@@ -49,3 +49,4 @@ promo.local/
 secrets.yaml
 # Local password for the ESPHome-compatible OTA client.
 /esp32/firmware/secrets.yaml
+ESP32-OS.code-workspace
