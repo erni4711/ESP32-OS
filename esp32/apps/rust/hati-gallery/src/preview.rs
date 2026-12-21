@@ -8,7 +8,6 @@ use hati_core::{
     gallery_worker::{self, Message},
 };
 
-const ENDPOINT: &str = "hati.gallery.worker";
 const DESKTOP: &str = "hati.desktop.preview";
 const MAX_PIXELS: usize = gallery_worker::MAX_PREVIEW_PIXELS;
 const RETRY_MS: u64 = 5_000;
@@ -199,8 +198,11 @@ impl<'a> Slot<'a> {
         };
         self.dimensions = dimensions;
         self.image = Some(image);
+        let refreshed = if matches!(self.source.as_source(), gallery::Source::ImageEntity(entity) if gallery_worker::valid_camera(entity)) {
+            app.clock()?.monotonic_ns() / 1_000_000
+        } else { now };
         self.refresh_at = matches!(self.source.as_source(), gallery::Source::ImageEntity(_))
-            .then_some(now.saturating_add(u64::from(interval) * 1_000));
+            .then_some(refreshed.saturating_add(u64::from(interval) * 1_000));
         self.prepare()
     }
 
@@ -434,15 +436,15 @@ fn add_slot<'a>(
 }
 
 #[inline(never)]
-pub fn run<'a>(app: &'a App<'a>) -> Result<()> {
+pub fn run<'a>(app: &'a App<'a>, kind: gallery_worker::AppKind) -> Result<()> {
     let ipc = app.ipc_with_peer_watch()?;
     let clock = app.clock_with_sleep()?;
-    ipc.publish(ENDPOINT, 1)?;
+    ipc.publish(kind.preview_endpoint(), 1)?;
     let desktop = ipc.discover(DESKTOP, 1)?;
     ipc.watch_peer(desktop)?;
     let mut pending = Some(Message::Ready);
     let mut slots: Vec<ManagedSlot<'a>> = Vec::new();
-    let mut remote = super::ha_preview::Remote::new();
+    let mut remote = super::ha_preview::Remote::new(kind);
     loop {
         if let Some(message) = pending {
             if notify(&ipc, desktop, message)? { pending = None; }
@@ -467,12 +469,16 @@ pub fn run<'a>(app: &'a App<'a>) -> Result<()> {
             if message.kind != IPC_EVENT { return Err(Error::INVALID); }
             match gallery_worker::decode(&data[..message.length as usize]).ok_or(Error::INVALID)? {
                 Message::StartSd { generation, width, height, interval, folder } => {
+                    if !kind.accepts(gallery::Source::SdFolder(folder)) { return Err(Error::INVALID); }
                     if let Err(error) = add_slot(&mut slots, generation, (width, height), interval, gallery::Source::SdFolder(folder)) {
                         pending = Some(Message::Failure { generation, error: error.0 });
                         break;
                     }
                 }
                 Message::StartHa { generation, width, height, interval, source } => {
+                    if !kind.accepts(source) || (kind == gallery_worker::AppKind::Camera && interval != 2) {
+                        return Err(Error::INVALID);
+                    }
                     if let Err(error) = add_slot(&mut slots, generation, (width, height), interval, source) {
                         pending = Some(Message::Failure { generation, error: error.0 });
                         break;

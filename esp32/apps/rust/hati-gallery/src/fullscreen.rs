@@ -1,7 +1,6 @@
 use esp32os_app::{App, ClockWithSleep, Error, Ipc, Result, IPC_EVENT, IPC_PEER_EXIT};
 use hati_core::{gallery::{OwnedSource, Source}, gallery_worker::{self, Message}};
 
-const ENDPOINT: &str = "hati.gallery.fullscreen";
 const DESKTOP: &str = "hati.desktop.preview";
 const TIMEOUT_NS: u64 = 5_000_000_000;
 
@@ -19,10 +18,10 @@ pub struct Link<'a> {
 }
 
 impl<'a> Link<'a> {
-    pub fn connect(app: &'a App<'a>) -> Result<(Self, Config)> {
+    pub fn connect_for(app: &'a App<'a>, kind: hati_core::gallery_worker::AppKind) -> Result<(Self, Config)> {
         let ipc = app.ipc_with_peer_watch()?;
         let clock = app.clock_with_sleep()?;
-        ipc.publish(ENDPOINT, 1)?;
+        ipc.publish(kind.fullscreen_endpoint(), 1)?;
         let desktop = ipc.discover(DESKTOP, 1)?;
         ipc.watch_peer(desktop)?;
         let mut link = Self { ipc, clock, desktop, generation: 0 };
@@ -41,6 +40,9 @@ impl<'a> Link<'a> {
                         Some(Message::FullscreenHa { generation, index, interval, source }) => (generation, index, interval, source),
                         _ => return Err(Error::INVALID),
                     };
+                    if !kind.accepts(source) || (kind == hati_core::gallery_worker::AppKind::Camera && interval != 2) {
+                        return Err(Error::INVALID);
+                    }
                     let source = OwnedSource::new(source).map_err(|_| Error(-30))?;
                     link.generation = generation;
                     return Ok((link, Config { source, index, interval }));

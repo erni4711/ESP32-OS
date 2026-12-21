@@ -30,6 +30,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hati-camera"
+version = "0.1.0"
+dependencies = [
+ "esp32os-app",
+ "hati-gallery",
+]
+
+[[package]]
 name = "hati-core"
 version = "0.1.0"
 dependencies = [

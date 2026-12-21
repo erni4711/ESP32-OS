@@ -1,4 +1,4 @@
-//! Bounded control messages between Desktop and its Gallery worker.
+//! Bounded control messages between Desktop and its Gallery/Camera workers.
 
 use crate::{document_wire, gallery};
 
@@ -17,6 +17,45 @@ const START_HA: u8 = 92;
 const FULLSCREEN_HA: u8 = 93;
 const SD_HEADER: usize = 22;
 pub const MAX_PREVIEW_PIXELS: usize = 30_000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AppKind { Gallery, Camera }
+
+impl AppKind {
+    pub fn path(self) -> &'static str {
+        match self { Self::Gallery => "/sys/apps/hati-gallery.eapp", Self::Camera => "/sys/apps/hati-camera.eapp" }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self { Self::Gallery => "HATi Gallery", Self::Camera => "HATi Camera" }
+    }
+
+    pub fn preview_endpoint(self) -> &'static str {
+        match self { Self::Gallery => "hati.gallery.worker", Self::Camera => "hati.camera.worker" }
+    }
+
+    pub fn fullscreen_endpoint(self) -> &'static str {
+        match self { Self::Gallery => "hati.gallery.fullscreen", Self::Camera => "hati.camera.fullscreen" }
+    }
+
+    pub fn settings(self, tile: &serde_json::Value) -> Result<gallery::Settings<'_>, gallery::Error> {
+        if self == Self::Gallery { return gallery::settings(tile); }
+        if tile.get("type").and_then(serde_json::Value::as_i64) != Some(crate::tile::TILE_CAMERA) {
+            return Err(gallery::Error::InvalidRequest);
+        }
+        let entity = crate::tile::tile_entity(tile).filter(|entity| valid_camera(entity))
+            .ok_or(gallery::Error::InvalidImageEntity)?;
+        Ok(gallery::Settings { source: gallery::Source::ImageEntity(entity), interval_seconds: 2 })
+    }
+
+    pub fn accepts(self, source: gallery::Source<'_>) -> bool {
+        self == Self::Gallery || matches!(source, gallery::Source::ImageEntity(entity) if valid_camera(entity))
+    }
+}
+
+pub fn valid_camera(entity: &str) -> bool {
+    entity.starts_with("camera.") && crate::ha::valid_entity_id(entity)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Message<'a> {
@@ -218,6 +257,29 @@ pub fn decode(bytes: &[u8]) -> Option<Message<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_settings_preserve_type_18_and_require_camera_entities() {
+        for tile in [
+            serde_json::json!({"type":18,"entity_id":"camera.front"}),
+            serde_json::json!({"type":18,"camera_entity":"camera.front"}),
+        ] {
+            let settings = AppKind::Camera.settings(&tile).unwrap();
+            assert_eq!(settings.source, gallery::Source::ImageEntity("camera.front"));
+            assert_eq!(settings.interval_seconds, 2);
+            assert!(AppKind::Gallery.settings(&tile).is_err());
+        }
+        for tile in [
+            serde_json::json!({"type":18,"entity_id":"sensor.front","camera_entity":"camera.front"}),
+            serde_json::json!({"type":18,"entity_id":"camera.front/other"}),
+            serde_json::json!({"type":22,"entity_id":"camera.front"}),
+            serde_json::json!({"type":18}),
+        ] {
+            assert!(AppKind::Camera.settings(&tile).is_err());
+        }
+        assert!(!AppKind::Camera.accepts(gallery::Source::MediaFolder("media-source://")));
+        assert!(!AppKind::Camera.accepts(gallery::Source::SdFolder("gallery")));
+    }
 
     #[test]
     fn messages_round_trip_and_reject_invalid_fields() {

@@ -48,16 +48,18 @@ rustup target add riscv32imac-unknown-none-elf
 cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\rust-counter.eapp
 cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\hatidart.eapp
 cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\hati-desktop.eapp
+cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\hati-camera.eapp
 ```
 
 The generated apps are `esp32\target\native-rust-apps\rust-counter.eapp`,
-`esp32\target\native-rust-apps\hatidart.eapp`, and
-`esp32\target\native-rust-apps\hati-desktop.eapp`. HATi Desktop remains an
+`esp32\target\native-rust-apps\hatidart.eapp`,
+`esp32\target\native-rust-apps\hati-desktop.eapp`, and
+`esp32\target\native-rust-apps\hati-camera.eapp`. HATi Desktop remains an
 experimental live preview and is not installed by the script. Its optional
 autostart requires the experimental firmware mode described below.
 The script uses Cargo and the Rust toolchain's bundled linker, then copies
 the executable to its `.eapp` filename. It does not rebuild or flash the OS.
-The last three commands check and relocate the actual ELFs in host buffers;
+The last four commands check and relocate the actual ELFs in host buffers;
 they do not execute RISC-V code.
 
 The old built-in HATi dashboard and admin server have been removed.
@@ -73,6 +75,58 @@ complete app lifecycle.
 
 The [Rust counter](rust/counter/src/main.rs) creates a window with Increment
 and Save buttons, restores its saved count, and shows storage failures.
+
+### HATi Camera
+
+`hati-camera.eapp` is a separate Rust snapshot app for persisted Camera tiles
+(type **18**). Desktop accepts both `entity_id` and the legacy `camera_entity`,
+requiring a valid `camera.*` entity. It starts the Camera preview worker only
+when a visible folder needs it; Gallery continues using its own worker.
+Tapping a camera opens a separate Camera fullscreen process. Closing it restores
+Desktop and resumes previews; leaving Desktop also ends its preview workers.
+Missing apps, invalid configuration, HTTP failures and unsupported images are
+shown rather than silently ignored.
+
+Build the apps and a compatible Services image from the repository root:
+
+```powershell
+.\esp32\apps\rust\build.ps1 -HatiCamera
+cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\hati-camera.eapp
+```
+
+Install the matching `hati-camera.eapp`, `hati-desktop.eapp` and
+`hati-services.eapp` from `esp32\target\native-rust-apps` into `/sys/apps`.
+The switch enables Services' existing `experimental-gallery` media transport
+and copies its image alongside the apps; normal builds leave that feature off.
+The installed OS needs native apps, HATi Eapp storage, asynchronous WebSocket
+and streaming HTTP (`-NativeApps -HatiEapps -HatiEappWebSocket -HatiEappStreamHttp`,
+with the existing HATi firmware prerequisites). The Camera-enabled Desktop also
+requires the updated OS loader with its 320 KiB loaded-image limit; older
+256 KiB loaders reject it. No new app ABI operation is needed.
+Building does not upload apps, change configuration or flash the device.
+
+Snapshots are authenticated HTTP GETs to Home Assistant's
+`/api/camera_proxy/<entity>`, mediated by Services using its existing HA
+configuration and certificate validation. Tokens and private image URLs never
+go to Desktop or Camera. The app reuses Gallery's bounded decoder, frame IPC
+and fullscreen handoff implementation as a library; it does not need a Gallery
+process for camera-only folders or create another HA WebSocket session.
+
+Successful snapshots refresh after **two seconds**, both in tiles and fullscreen.
+Transfers are serialized and bounded by existing Services timeouts; slow cameras,
+multiple tiles and contention can lengthen the effective interval. Failures use
+the existing five-second preview retry backoff. Camera and Gallery share the
+Services media lease, so an active fullscreen/browse session can temporarily
+make another preview busy. Camera fullscreen retains the displayed image while
+fetching its replacement rather than blanking between successful snapshots.
+
+Only baseline JPEG snapshots are supported, up to 512 KiB compressed and
+1920 x 1088 total source pixels. The shared decoder's progressive/CMYK/multiscan JPEG
+restrictions still apply. Each preview worker shares a 30,000-pixel output budget
+between its tiles; fullscreen retains the 40,000-pixel scaled-image budget.
+This is not MJPEG, RTSP, audio or continuous video. Direct launch with
+`--entity camera.example` is also supported. Host tests and native ELF validation
+do not replace a physical camera/device memory and playback check.
 
 ### HATi Dart
 
@@ -291,11 +345,12 @@ Copy-Item esp32\target\native-rust-apps\riscv32imac-unknown-none-elf\release\my-
 ```
 
 The Rust workspace release profile optimizes for size (`opt-level = "z"`) to
-stay within the native loader's 256 KiB loaded-image limit. Check each resulting
+stay within the native loader's 320 KiB loaded-image limit. Check each resulting
 app with `check_app`; runtime performance and memory still require device tests.
 
 The shipped build script builds the workspace and copies the Rust counter,
-HATi Dart and experimental HATi Desktop to their `.eapp` output filenames.
+HATi Dart, experimental HATi Desktop and HATi Camera to their `.eapp` output filenames.
+With `-HatiCamera`, it also enables and copies the media-capable Services image.
 Add new output names to its copy list, or use the manual command above. The
 firmware does not need rebuilding for new apps.
 
@@ -492,8 +547,9 @@ unchanged. Home Assistant
 configuration, admin PIN verification and an experimental WebSocket
 authentication/subscription handshake and bounded message delivery are
 implemented. An experimental typed command queue is also present. Initial
-state and energy are experimental; cameras, remaining settings, supervision,
-production HTTPS, migration and a functional HATiDesktop are not implemented.
+state, energy and Camera snapshots are experimental; Camera requires the optional
+media transport described above. Remaining settings, supervision, production
+HTTPS, migration and a complete HATiDesktop are not implemented.
 
 When `hati-admin.eapp` and its experimental HTTPS firmware support are
 installed, Settings > System offers Start HATi Admin. It ensures
@@ -721,8 +777,8 @@ and refresh every five minutes or on local-day rollover. They require a valid
 wall clock and Home Assistant connection; failures are logged and shown as
 unavailable until the next session or folder change. Energy values use larger
 text with the configured unit at bottom-right, or `--` when no unit is configured;
-Services does not yet supply Energy unit metadata. Camera previews are not
-yet connected and are labeled unavailable.
+Services does not yet supply Energy unit metadata. Camera tiles use the
+separate [HATi Camera](#hati-camera) snapshot app.
 Tapping an Energy tile plays the navigation knock and opens a full-screen
 Recorder bar chart with `24H` (today by local hour) and `7D` (today and the
 preceding six local days) selectors. Tap a bar for its interval and value;
@@ -1027,7 +1083,7 @@ discards the cycle but cannot cancel an already queued HA request. Lease loss,
 session reset or endpoint change invalidates the cycle. `ha_energy::Client`
 validates the wire replies. Automatic refresh, multiple simultaneous targets
 and Desktop integration are not implemented. The cycle is experimental;
-runtime memory usage and live HA behavior remain unverified. The 256 KiB
+runtime memory usage and live HA behavior remain unverified. The 320 KiB
 loaded-image cap is not a runtime heap budget; both executable allocation and
 the system's PSRAM reserve still apply.
 
@@ -1452,11 +1508,21 @@ returns errors through `Result`.
 
 By default, the app gets a 512 KiB heap and 64 KiB main stack in PSRAM, plus a separate
 PSRAM executable allocation. Images are limited to 512 KiB on disk and
-256 KiB loaded, including data, BSS and gaps. The executable allocator requires
+320 KiB loaded, including data, BSS and gaps. The cap is not a fixed allocation:
+the loader reserves only the actual aligned image size. Older OS images limit
+loaded apps to 256 KiB and need updating for larger apps. The executable allocator requires
 512 KiB of PSRAM to remain free after 128-byte alignment. The file is buffered
 in the launching process, so the file limit does not guarantee enough heap;
 an app may fail to start if memory is insufficient. Task Manager displays the
 executable basename for native apps.
+
+The Rust ELF parser and firmware C executable allocator enforce the same
+loaded-image cap. Validate both when changing it:
+
+```powershell
+cargo test --manifest-path esp32\kern\Cargo.toml native_image::tests --quiet
+node --test esp32\firmware\tests\native_app.test.cjs
+```
 
 ### Optional shared native heap
 

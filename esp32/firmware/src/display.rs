@@ -3,7 +3,8 @@
 //!
 //! Der DSI-Controller liest das Bild selbstständig aus einem Bildspeicher im
 //! PSRAM (bei den Waveshare-Zeitwerten rechnerisch 55-mal pro Sekunde; der
-//! Zähler [`refreshes`] misst den echten Wert). Drei Bildspeicher im Wechsel:
+//! Zähler [`refreshes`] misst den echten Wert). Zwei Bildspeicher beim LCD-X,
+//! drei bei den anderen Boards, jeweils im Wechsel:
 //!
 //! * [`Display::acquire`] liefert den ältesten, sobald das Display ihn nicht
 //!   mehr ausliest – dorthin schreibt der PPA das neue Bild (streifenweise).
@@ -11,7 +12,7 @@
 //!   Bildanfang (VSync) – kein Zerreißen. Damit ist die Bildrate auch auf die
 //!   Bildwiederholrate des Panels begrenzt.
 //!
-//! The LCD-X path retains the composed screen in three scanout buffers.
+//! The LCD-X path retains the composed screen in two scanout buffers.
 //! Application drawing is staged separately by the kernel.
 
 use crate::board::*;
@@ -23,7 +24,7 @@ use esp_idf_svc::sys::{self, EspError, esp};
 use pudding_core::present::{FrameOwnershipError, FramePin, ScanoutFrames};
 use std::sync::{Arc, Mutex};
 
-pub const FB_COUNT: usize = 3;
+pub const FB_COUNT: usize = if cfg!(feature = "waveshare-lcd-x") { 2 } else { 3 };
 pub const FB_BYTES: usize = LCD_W * LCD_H * 2;
 static PSRAM_FRAMEBUFFER_BYTES: AtomicUsize = AtomicUsize::new(0);
 
@@ -641,7 +642,7 @@ impl Display {
             fbs: addresses,
         });
         self.direct = Some(Arc::clone(&shared));
-        log::info!("LCD-X: three scanout framebuffers; no display backbuffer");
+        log::info!("LCD-X: {} scanout framebuffers; no display backbuffer", FB_COUNT);
         Ok(DirectDisplay { shared })
     }
 }

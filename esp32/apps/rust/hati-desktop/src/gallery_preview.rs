@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 use hati_core::gallery_frame::{self, Image, MemoryError, MemoryStage, Receiver, Request};
-use hati_core::{gallery, gallery_worker::{self, Message}, grid::Grid, layout::layout_tiles};
+use hati_core::{gallery, gallery_worker::{self, AppKind, Message}, grid::Grid, layout::layout_tiles};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -23,6 +23,7 @@ pub struct Previews {
     budget: usize,
     reserved: usize,
     global_error: Option<i32>,
+    tile_errors: [Option<i32>; hati_core::grid::MAX_TILES],
 }
 
 struct Start {
@@ -36,6 +37,7 @@ struct Start {
 
 pub struct Worker {
     pub pid: u32,
+    pub kind: AppKind,
     pub ready: bool,
     pub watched: bool,
     next_generation: u64,
@@ -47,14 +49,25 @@ pub struct Worker {
 }
 
 impl Worker {
+    #[cfg(test)]
     pub fn new(pid: u32) -> Self {
-        Self { pid, ready: false, watched: false, next_generation: 1, starts: Vec::new(), stops: Vec::new(),
+        Self::for_kind(pid, AppKind::Gallery)
+    }
+
+    pub fn for_kind(pid: u32, kind: AppKind) -> Self {
+        Self { pid, kind, ready: false, watched: false, next_generation: 1, starts: Vec::new(), stops: Vec::new(),
             opening: None, open_sent: false, resume: None }
     }
 
+    #[cfg(test)]
     pub fn configure(&mut self, previews: &mut Previews, grid: &Grid, width: i32, height: i32) -> Result<(), Error> {
+        previews.clear();
+        self.configure_append(previews, grid, width, height)
+    }
+
+    pub fn configure_append(&mut self, previews: &mut Previews, grid: &Grid, width: i32, height: i32) -> Result<(), Error> {
         let count = layout_tiles(grid, width, height).into_iter().filter(|tile| {
-            gallery::settings(tile.data).is_ok()
+            self.kind.settings(tile.data).is_ok()
         }).count();
         let mut starts = Vec::new();
         starts.try_reserve_exact(count).map_err(|_| Error::NoMemory)?;
@@ -64,7 +77,7 @@ impl Worker {
             if budget == 0 { return Err(Error::NoMemory); }
             for tile in layout_tiles(grid, width, height) {
                 let Ok(gallery::Settings { source, interval_seconds }) =
-                    gallery::settings(tile.data) else { continue };
+                    self.kind.settings(tile.data) else { continue };
                 let w = u32::try_from(tile.rect.width).map_err(|_| Error::Invalid)?;
                 let h = u32::try_from(tile.rect.height).map_err(|_| Error::Invalid)?;
                 if w == 0 || h == 0 { return Err(Error::Invalid); }
@@ -91,8 +104,13 @@ impl Worker {
             next_previews.register(self.pid, start.tile, start.generation, start.viewport, budget)?;
         }
         self.stops.try_reserve(self.starts.iter().filter(|start| start.sent).count()).map_err(|_| Error::NoMemory)?;
+        if previews.reserved.checked_add(next_previews.reserved).ok_or(Error::NoMemory)? > previews.budget {
+            return Err(Error::NoMemory);
+        }
+        previews.entries.try_reserve(next_previews.entries.len()).map_err(|_| Error::NoMemory)?;
         self.stops.extend(self.starts.iter().filter(|start| start.sent).map(|start| start.generation));
-        *previews = next_previews;
+        previews.reserved += next_previews.reserved;
+        previews.entries.append(&mut next_previews.entries);
         self.starts = starts;
         self.next_generation = generation;
         self.opening = None;
@@ -106,6 +124,34 @@ impl Worker {
         let start = self.starts.iter().find(|start| start.tile == tile && start.sent).ok_or(Error::Invalid)?;
         self.opening = Some(start.generation);
         self.open_sent = false;
+        Ok(())
+    }
+
+    pub fn has_tile(&self, tile: usize) -> bool { self.starts.iter().any(|start| start.tile == tile) }
+    pub fn busy(&self) -> bool { self.opening.is_some() || self.resume.is_some() }
+
+    pub fn poll(&mut self, app: &esp32os_app::App<'_>) -> esp32os_app::Result<()> {
+        use esp32os_app::{Error as AppError, ProcessState};
+        if !self.ready {
+            return match app.process()?.status(self.pid)? {
+                ProcessState::Running => Ok(()),
+                _ => Err(AppError::IO),
+            };
+        }
+        if !self.watched {
+            app.ipc_with_peer_watch()?.watch_peer(self.pid)?;
+            self.watched = true;
+        }
+        let ipc = app.ipc()?;
+        for _ in 0..8 {
+            let mut bytes = [0; esp32os_app::IPC_MAX_PAYLOAD];
+            let Some(length) = self.next(&mut bytes).map_err(|_| AppError::INVALID)? else { break };
+            match ipc.event(self.pid, &bytes[..length]) {
+                Ok(()) => self.accepted(),
+                Err(AppError::BUSY) => break,
+                Err(error) => return Err(error),
+            }
+        }
         Ok(())
     }
 
@@ -173,7 +219,8 @@ impl Worker {
 
 impl Previews {
     pub fn new(budget: usize) -> Self {
-        Self { entries: Vec::new(), budget, reserved: 0, global_error: None }
+        Self { entries: Vec::new(), budget, reserved: 0, global_error: None,
+            tile_errors: [None; hati_core::grid::MAX_TILES] }
     }
 
     pub fn register(
@@ -217,9 +264,23 @@ impl Previews {
     }
 
     pub fn error(&self, tile: usize) -> Option<i32> {
-        self.entries.iter().find(|entry| entry.tile == tile).and_then(|entry| entry.error).or(self.global_error)
+        self.entries.iter().find(|entry| entry.tile == tile).and_then(|entry| entry.error)
+            .or_else(|| self.tile_errors.get(tile).copied().flatten()).or(self.global_error)
     }
 
+    pub fn unavailable_tiles(&mut self, grid: &Grid, kind: AppKind, error: i32) {
+        for (index, tile) in grid.tiles().iter().enumerate() {
+            if kind.settings(tile).is_ok() { self.tile_errors[index] = Some(error); }
+        }
+    }
+
+    pub fn unavailable_owner(&mut self, owner: u32, error: i32) {
+        for entry in self.entries.iter().filter(|entry| entry.owner == owner) {
+            self.tile_errors[entry.tile] = Some(error);
+        }
+    }
+
+    #[cfg(test)]
     pub fn unavailable(&mut self, error: i32) {
         self.global_error = Some(error);
     }
@@ -246,6 +307,7 @@ impl Previews {
         self.entries.clear();
         self.reserved = 0;
         self.global_error = None;
+        self.tile_errors.fill(None);
     }
 }
 
@@ -253,6 +315,61 @@ impl Previews {
 mod tests {
     use super::*;
     use hati_core::gallery_frame::Frame;
+
+    #[test]
+    fn rejected_preview_merge_keeps_the_running_camera_generation() {
+        let grid = Grid::from_json(br#"[{"type":18,"entity_id":"camera.front","col":0,"row":0}]"#).unwrap();
+        let mut previews = Previews::new(120_000);
+        let mut worker = Worker::for_kind(8, AppKind::Camera);
+        worker.configure_append(&mut previews, &grid, 1280, 800).unwrap();
+        worker.ready = true;
+        let mut bytes = [0; esp32os_app::IPC_MAX_PAYLOAD];
+        assert!(worker.next(&mut bytes).unwrap().is_some());
+        worker.accepted();
+        let generation = worker.next_generation;
+        let reserved = previews.reserved;
+        assert_eq!(worker.configure_append(&mut previews, &grid, 1280, 800), Err(Error::NoMemory));
+        assert_eq!(worker.next(&mut bytes), Ok(None));
+        assert_eq!(worker.next_generation, generation);
+        assert_eq!(previews.reserved, reserved);
+        worker.open(0).unwrap();
+    }
+
+    #[test]
+    fn camera_and_gallery_workers_keep_independent_tiles_owners_and_fullscreen_sources() {
+        let grid = Grid::from_json(br#"[
+            {"type":22,"gallery_path":"photos","col":0,"row":0},
+            {"type":18,"camera_entity":"camera.front","col":1,"row":0},
+            {"type":18,"entity_id":"camera.back","col":2,"row":0},
+            {"type":18,"entity_id":"sensor.invalid","col":3,"row":0}
+        ]"#).unwrap();
+        let mut previews = Previews::new(256 * 1024);
+        let mut gallery = Worker::for_kind(7, AppKind::Gallery);
+        let mut camera = Worker::for_kind(8, AppKind::Camera);
+        gallery.configure_append(&mut previews, &grid, 1280, 800).unwrap();
+        camera.configure_append(&mut previews, &grid, 1280, 800).unwrap();
+        assert_eq!(previews.entries.len(), 3);
+        assert!(gallery.has_tile(0) && !gallery.has_tile(1));
+        assert!(!camera.has_tile(0) && camera.has_tile(1) && camera.has_tile(2) && !camera.has_tile(3));
+        let mut bytes = [0; esp32os_app::IPC_MAX_PAYLOAD];
+        camera.ready = true;
+        let size = camera.next(&mut bytes).unwrap().unwrap();
+        assert!(matches!(gallery_worker::decode(&bytes[..size]),
+            Some(Message::StartHa { interval: 2, source: gallery::Source::ImageEntity("camera.front"), .. })));
+        camera.accepted();
+        camera.open(1).unwrap();
+        camera.accepted();
+        camera.accepted();
+        let size = camera.fullscreen_start(1, 0, &mut bytes).unwrap();
+        assert!(matches!(gallery_worker::decode(&bytes[..size]),
+            Some(Message::FullscreenHa { interval: 2, source: gallery::Source::ImageEntity("camera.front"), .. })));
+        previews.unavailable_owner(8, -9);
+        assert_eq!(previews.error(0), None);
+        assert_eq!(previews.error(1), Some(-9));
+        previews.remove(8);
+        assert_eq!(previews.entries.len(), 1);
+        assert_eq!(previews.entries[0].owner, 7);
+    }
 
     fn send(previews: &mut Previews, owner: u32, request: Request<'_>) -> Result<bool, Error> {
         let mut bytes = [0; hati_core::document_wire::MAX_FRAME];

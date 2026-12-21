@@ -69,6 +69,8 @@ previously installed images for other boards must not be used on it.
 The default chip profile is v1.x. Select `-ChipRevision rev3_x` for an
 LCD-X with a v3.x chip; this uses a separate build directory and does not
 change the default profile.
+LCD-X uses two RGB565 scanout framebuffers (4,096,000 bytes at 800 by 1280),
+saving 2,048,000 bytes compared with three buffers. Other boards retain three.
 LCD-X reserves a fixed 2 MiB program pool when the existing system-memory
 reserve permits it. Further program allocations use the existing system-heap
 fallback, retaining its 2 MiB safety reserve. Other boards keep their existing
@@ -104,7 +106,7 @@ ESP-IDF's Windows path limit; the feature suffixes remain intact.
 ```
 
 It replaces per-window pixel allocations with one shared application drawing
-buffer and retains three LCD scanout framebuffers. There is no separate
+buffer and retains two LCD scanout framebuffers. There is no separate
 display backbuffer and no 100-ms copy limit. A free framebuffer is seeded from
 the newest coherent composed image, preserving inactive windows and dialogs.
 Application drawing is serialized through the shared, row-major pixel buffer;
@@ -114,8 +116,8 @@ framebuffer so inversion and alpha blending keep the existing image. Newly
 exposed background windows may use the same application buffer for redraw.
 Kernel decorations and the cursor compose into the reserved framebuffer.
 Neither scanning, queued nor screenshot-pinned framebuffers are modified.
-At 800 by 1280 RGB565, scanout storage is 6,144,000 bytes and the one application
-pixel buffer is 2,048,000 bytes, totaling 8,192,000 bytes. The latter is reported
+At 800 by 1280 RGB565, scanout storage is 4,096,000 bytes and the one application
+pixel buffer is 2,048,000 bytes, totaling 6,144,000 bytes. The latter is reported
 in `window_pixels`, counted once regardless of window count. Other renderer
 configurations are unchanged. This remains an experimental renderer.
 Apps need to redraw their complete visible contents on a redraw event; older

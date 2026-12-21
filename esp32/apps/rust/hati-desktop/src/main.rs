@@ -13,7 +13,7 @@ use hati_core::{
     folders::FolderList,
     grid::{Grid, MAX_TILES},
     gallery,
-    gallery_worker::{self, Message as GalleryMessage},
+    gallery_worker::{self, AppKind, Message as GalleryMessage},
     ha_entity_driver::{EntityDriver, Error as EntityDriverError},
     ha_entity_set::QueueError,
     ha_events::{self, Connection},
@@ -21,7 +21,7 @@ use hati_core::{
     ha::{Command, EntityState, LightCommand},
     ha_commands,
     layout::{PositionedTile, TileRect},
-    tile::{navigation_target, tile_entity, visible_entities, wled_preset_entity, TILE_CLIMATE, TILE_CLOCK, TILE_DART, TILE_ENERGY, TILE_SCENE, TILE_SETTINGS, TILE_SWITCH, TILE_WEATHER, TILE_WLED},
+    tile::{navigation_target, tile_entity, visible_entities, wled_preset_entity, TILE_CAMERA, TILE_CLIMATE, TILE_CLOCK, TILE_DART, TILE_ENERGY, TILE_SCENE, TILE_SETTINGS, TILE_SWITCH, TILE_WEATHER, TILE_WLED},
 };
 use hati_ipc::{DocumentTransport, Events};
 #[cfg(test)]
@@ -96,14 +96,16 @@ struct PendingEvents {
     previews: gallery_preview::Previews,
     preview_changed: bool,
     worker: Option<gallery_preview::Worker>,
+    camera_worker: Option<gallery_preview::Worker>,
     gallery_notice: Option<(u64, i32)>,
     worker_exited: Option<u32>,
-    selection: Option<(u64, u32)>,
+    selection: Option<(u32, u64, u32)>,
     fullscreen: Option<Fullscreen>,
 }
 
 struct Fullscreen {
     pid: u32,
+    worker_pid: u32,
     generation: u64,
     index: u32,
     ready: bool,
@@ -113,6 +115,44 @@ struct Fullscreen {
     exited: bool,
     failed: bool,
     status_error: bool,
+}
+
+impl PendingEvents {
+    fn configure_worker(&mut self, app: &App<'_>, kind: AppKind, grid: &Grid, width: i32, height: i32) -> Result<()> {
+        let has_tiles = grid.tiles().iter().any(|tile| kind.settings(tile).is_ok());
+        let slot = match kind { AppKind::Gallery => &mut self.worker, AppKind::Camera => &mut self.camera_worker };
+        if slot.is_none() && has_tiles {
+            match app.process().and_then(|process| process.launch(kind.path(), "--preview-worker")) {
+                Ok(pid) => *slot = Some(gallery_preview::Worker::for_kind(pid, kind)),
+                Err(error) => {
+                    app.log(&format!("HATi Desktop: {} worker launch failed ({})", kind.title(), error.0))?;
+                    self.previews.unavailable_tiles(grid, kind, error.0);
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(worker) = slot.as_mut()
+            && let Err(error) = worker.configure_append(&mut self.previews, grid, width, height)
+        {
+            app.log(&format!("HATi Desktop: {} configuration failed: {error:?}", kind.title()))?;
+            self.previews.unavailable_tiles(grid, kind, Error::INVALID.0);
+        }
+        Ok(())
+    }
+
+    fn worker_for(&self, pid: u32) -> Option<&gallery_preview::Worker> {
+        match self.worker.as_ref() {
+            Some(worker) if worker.pid == pid => Some(worker),
+            _ => self.camera_worker.as_ref().filter(|worker| worker.pid == pid),
+        }
+    }
+
+    fn worker_for_mut(&mut self, pid: u32) -> Option<&mut gallery_preview::Worker> {
+        match self.worker.as_mut() {
+            Some(worker) if worker.pid == pid => Some(worker),
+            _ => self.camera_worker.as_mut().filter(|worker| worker.pid == pid),
+        }
+    }
 }
 
 impl Events for PendingEvents {
@@ -140,13 +180,14 @@ impl Events for PendingEvents {
                     self.live_changed = true;
                     return Ok(());
                 }
-                if !self.worker.as_ref().is_some_and(|worker| worker.pid == message.peer)
+                if self.worker_for(message.peer).is_none()
                     && !self.fullscreen.as_ref().is_some_and(|full| full.pid == message.peer)
                 {
                     return Ok(());
                 }
                 if let Some(message_body) = gallery_worker::decode(data) {
-                    if let Some(worker) = self.worker.as_mut().filter(|worker| worker.pid == message.peer) {
+                    if let Some(worker) = self.worker.iter_mut().chain(self.camera_worker.iter_mut())
+                        .find(|worker| worker.pid == message.peer) {
                         match message_body {
                             GalleryMessage::Ready => worker.ready = true,
                             GalleryMessage::Failure { generation, error }
@@ -161,7 +202,7 @@ impl Events for PendingEvents {
                             }
                             GalleryMessage::Selection { generation, index } if worker.opening(generation)
                                 && self.fullscreen.is_none() => {
-                                self.selection = Some((generation, index));
+                                self.selection = Some((message.peer, generation, index));
                             }
                             GalleryMessage::Selection { .. } => {}
                             _ => return Err(Error::INVALID),
@@ -184,11 +225,16 @@ impl Events for PendingEvents {
                 Ok(())
             }
             esp32os_app::IPC_PEER_EXIT => {
+                self.previews.unavailable_owner(message.peer, Error::IO.0);
                 self.preview_changed |= self.previews.remove(message.peer);
                 if self.worker.as_ref().is_some_and(|worker| worker.pid == message.peer) {
                     self.worker = None;
                     self.worker_exited = Some(message.peer);
-                    self.previews.unavailable(Error::IO.0);
+                    self.preview_changed = true;
+                }
+                if self.camera_worker.as_ref().is_some_and(|worker| worker.pid == message.peer) {
+                    self.camera_worker = None;
+                    self.worker_exited = Some(message.peer);
                     self.preview_changed = true;
                 }
                 if let Some(fullscreen) = self.fullscreen.as_mut().filter(|full| full.pid == message.peer) {
@@ -230,27 +276,9 @@ impl DesktopTransport for DocumentTransport<'_, PendingEvents> {
     }
 
     fn configure_previews(&mut self, app: &App<'_>, grid: &Grid, width: i32, height: i32) -> Result<()> {
-        let has_gallery = grid.tiles().iter().any(|tile| gallery::settings(tile).is_ok());
-        if self.events().worker.is_none() && !has_gallery {
-            self.events_mut().previews.clear();
-            return Ok(());
-        }
-        if self.events().worker.is_none() && has_gallery {
-            match app.process().and_then(|process| process.launch("/sys/apps/hati-gallery.eapp", "--preview-worker")) {
-                Ok(pid) => self.events_mut().worker = Some(gallery_preview::Worker::new(pid)),
-                Err(error) => {
-                    app.log(&format!("HATi Desktop: Gallery worker launch failed ({})", error.0))?;
-                    self.events_mut().previews.unavailable(error.0);
-                    return Ok(());
-                }
-            }
-        }
-        let events = self.events_mut();
-        if let Some(worker) = events.worker.as_mut() {
-            if let Err(error) = worker.configure(&mut events.previews, grid, width, height) {
-                app.log(&format!("HATi Desktop: Gallery configuration failed: {error:?}"))?;
-                events.previews.unavailable(Error::INVALID.0);
-            }
+        self.events_mut().previews.clear();
+        for kind in [AppKind::Gallery, AppKind::Camera] {
+            self.events_mut().configure_worker(app, kind, grid, width, height)?;
         }
         Ok(())
     }
@@ -260,30 +288,31 @@ impl DesktopTransport for DocumentTransport<'_, PendingEvents> {
             if !self.dispatch_one()? { break; }
         }
         if let Some((generation, error)) = self.events_mut().gallery_notice.take() {
-            app.log(&format!("HATi Desktop: Gallery preview {generation} failed ({error}); retrying"))?;
+            app.log(&format!("HATi Desktop: media preview {generation} failed ({error}); retrying"))?;
         }
         if let Some(pid) = self.events_mut().worker_exited.take() {
-            app.log(&format!("HATi Desktop: Gallery worker {pid} exited"))?;
+            app.log(&format!("HATi Desktop: media worker {pid} exited"))?;
         }
-        if let Some((generation, index)) = self.events_mut().selection.take()
-            && self.events().worker.as_ref().is_some_and(|worker| worker.opening(generation))
+        if let Some((worker_pid, generation, index)) = self.events_mut().selection.take()
+            && self.events().worker_for(worker_pid).is_some_and(|worker| worker.opening(generation))
         {
+            let kind = self.events().worker_for(worker_pid).ok_or(Error::NO_PEER)?.kind;
             let result = app.process().and_then(|process| {
                 process.window_layer(false)?;
-                process.launch("/sys/apps/hati-gallery.eapp", "--fullscreen-worker")
+                process.launch(kind.path(), "--fullscreen-worker")
             });
             match result {
                 Ok(pid) => self.events_mut().fullscreen = Some(Fullscreen {
-                    pid, generation, index, ready: false, watched: false, started: false,
+                    pid, worker_pid, generation, index, ready: false, watched: false, started: false,
                     acknowledge: false, exited: false, failed: false, status_error: false,
                 }),
                 Err(error) => {
-                    app.log(&format!("HATi Desktop: Gallery fullscreen launch failed ({})", error.0))?;
+                    app.log(&format!("HATi Desktop: {} fullscreen launch failed ({})", kind.title(), error.0))?;
                     app.process()?.window_layer(true)?;
-                    if let Some(worker) = self.events_mut().worker.as_mut() {
+                    if let Some(worker) = self.events_mut().worker_for_mut(worker_pid) {
                         worker.resume(generation, index).map_err(|_| Error::INVALID)?;
                     }
-                    self.events_mut().previews.unavailable(error.0);
+                    self.events_mut().previews.unavailable_owner(worker_pid, error.0);
                     self.events_mut().preview_changed = true;
                 }
             }
@@ -296,7 +325,7 @@ impl DesktopTransport for DocumentTransport<'_, PendingEvents> {
                 }
                 Ok(_) => if let Some(full) = self.events_mut().fullscreen.as_mut() { full.exited = true; },
                 Err(error) if !self.events().fullscreen.as_ref().is_some_and(|full| full.status_error) => {
-                    app.log(&format!("HATi Desktop: Gallery fullscreen status failed ({})", error.0))?;
+                    app.log(&format!("HATi Desktop: media fullscreen status failed ({})", error.0))?;
                     if let Some(full) = self.events_mut().fullscreen.as_mut() { full.status_error = true; }
                 }
                 Err(_) => {}
@@ -306,7 +335,7 @@ impl DesktopTransport for DocumentTransport<'_, PendingEvents> {
         if exited {
             let full = self.events_mut().fullscreen.take().ok_or(Error::INVALID)?;
             app.process()?.window_layer(true)?;
-            if let Some(worker) = self.events_mut().worker.as_mut() {
+            if let Some(worker) = self.events_mut().worker_for_mut(full.worker_pid) {
                 worker.resume(full.generation, full.index).map_err(|_| Error::INVALID)?;
             }
             self.events_mut().preview_changed = true;
@@ -325,7 +354,7 @@ impl DesktopTransport for DocumentTransport<'_, PendingEvents> {
                     let mut bytes = [0; esp32os_app::IPC_MAX_PAYLOAD];
                     let full = self.events().fullscreen.as_ref().ok_or(Error::INVALID)?;
                     let length = if action == 1 {
-                        self.events().worker.as_ref().ok_or(Error::NO_PEER)?
+                        self.events().worker_for(full.worker_pid).ok_or(Error::NO_PEER)?
                             .fullscreen_start(full.generation, full.index, &mut bytes).map_err(|_| Error::INVALID)?
                     } else {
                         gallery_worker::encode(GalleryMessage::Acknowledge { generation: full.generation }, &mut bytes)
@@ -339,48 +368,26 @@ impl DesktopTransport for DocumentTransport<'_, PendingEvents> {
                     },
                     Err(Error::BUSY) => {}
                     Err(error) => {
-                        app.log(&format!("HATi Desktop: Gallery fullscreen IPC failed ({})", error.0))?;
+                        app.log(&format!("HATi Desktop: media fullscreen IPC failed ({})", error.0))?;
                         if let Some(full) = self.events_mut().fullscreen.as_mut() { full.failed = true; }
                     }
                 }
             }
         }
-        let starting = self.events().worker.as_ref().filter(|worker| !worker.ready).map(|worker| worker.pid);
-        let mut problem = if let Some(pid) = starting {
-            match app.process().and_then(|process| process.status(pid)) {
-                Ok(ProcessState::Running) => None,
-                Ok(_) => Some(Error::IO),
-                Err(error) => Some(error),
-            }
-        } else { None };
-        if problem.is_none() {
-            if let Some(worker) = self.events_mut().worker.as_mut() {
-                if worker.ready && !worker.watched {
-                    match app.ipc_with_peer_watch().and_then(|ipc| ipc.watch_peer(worker.pid)) {
-                        Ok(()) => worker.watched = true,
-                        Err(error) => problem = Some(error),
-                    }
-                }
-                if problem.is_none() {
-                    let ipc = app.ipc()?;
-                    for _ in 0..8 {
-                        let mut bytes = [0; esp32os_app::IPC_MAX_PAYLOAD];
-                        let Some(length) = worker.next(&mut bytes).map_err(|_| Error::INVALID)? else { break };
-                        match ipc.event(worker.pid, &bytes[..length]) {
-                            Ok(()) => worker.accepted(),
-                            Err(Error::BUSY) => break,
-                            Err(error) => { problem = Some(error); break; }
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(error) = problem {
-            app.log(&format!("HATi Desktop: Gallery worker unavailable ({})", error.0))?;
+        for kind in [AppKind::Gallery, AppKind::Camera] {
             let events = self.events_mut();
-            events.worker = None;
-            events.previews.unavailable(error.0);
-            events.preview_changed = true;
+            let slot = match kind { AppKind::Gallery => &mut events.worker, AppKind::Camera => &mut events.camera_worker };
+            let result = slot.as_mut().map_or(Ok(()), |worker| worker.poll(app));
+            if let Err(error) = result {
+                app.log(&format!("HATi Desktop: {} worker unavailable ({})", kind.title(), error.0))?;
+                let events = self.events_mut();
+                let slot = match kind { AppKind::Gallery => &mut events.worker, AppKind::Camera => &mut events.camera_worker };
+                if let Some(worker) = slot.take() {
+                    events.previews.unavailable_owner(worker.pid, error.0);
+                    events.previews.remove(worker.pid);
+                }
+                events.preview_changed = true;
+            }
         }
         Ok(core::mem::take(&mut self.events_mut().preview_changed))
     }
@@ -390,7 +397,11 @@ impl DesktopTransport for DocumentTransport<'_, PendingEvents> {
     }
 
     fn open_preview(&mut self, tile: usize) -> Result<()> {
-        self.events_mut().worker.as_mut().ok_or(Error::NO_PEER)?
+        let events = self.events_mut();
+        if events.fullscreen.is_some() || events.worker.iter().chain(events.camera_worker.iter()).any(|worker| worker.busy()) {
+            return Err(Error::BUSY);
+        }
+        events.worker.iter_mut().chain(events.camera_worker.iter_mut()).find(|worker| worker.has_tile(tile)).ok_or(Error::NO_PEER)?
             .open(tile).map_err(|_| Error::INVALID)
     }
 
@@ -526,14 +537,19 @@ fn draw_tile(
         draw_preview(app, rect, image)?;
     }
     if is_settings { visual::settings_battery(app, fonts, rect, tile.data, battery)?; }
-    if tile.data.get("type").and_then(serde_json::Value::as_i64) == Some(gallery::TILE_GALLERY) {
+    let kind = tile.data.get("type").and_then(serde_json::Value::as_i64);
+    if matches!(kind, Some(gallery::TILE_GALLERY | TILE_CAMERA)) {
+        let app_kind = if kind == Some(TILE_CAMERA) { AppKind::Camera } else { AppKind::Gallery };
+        let name = if app_kind == AppKind::Camera { "Camera" } else { "Gallery" };
         let error = previews.and_then(|previews| previews.error(tile.index));
-        let parsed = gallery::settings(tile.data);
+        let parsed = app_kind.settings(tile.data);
         let label = if let Some(error) = error {
             if error == Error::UNSUPPORTED.0 { Some(String::from("Unsupported image")) }
-            else { Some(format!("Gallery error ({error})")) }
+            else { Some(format!("{name} error ({error})")) }
         } else if parsed.is_err() {
-            Some(String::from("Invalid gallery settings"))
+            Some(String::from(if app_kind == AppKind::Camera { "Invalid camera settings" } else { "Invalid gallery settings" }))
+        } else if app_kind == AppKind::Camera && previews.and_then(|previews| previews.image(tile.index)).is_none() {
+            Some(String::from("Loading camera"))
         } else { None };
         if let Some(label) = label.filter(|_| rect.width >= 24 && rect.height >= 20) {
             let label = fit_text(&label, rect.width);
@@ -870,12 +886,13 @@ where T::Error: core::fmt::Debug {
                             redraw = true;
                         }
                     }
-                } else if tile.get("type").and_then(serde_json::Value::as_i64) == Some(gallery::TILE_GALLERY) {
+                } else if matches!(tile.get("type").and_then(serde_json::Value::as_i64), Some(gallery::TILE_GALLERY | TILE_CAMERA)) {
+                    let camera = tile.get("type").and_then(serde_json::Value::as_i64) == Some(TILE_CAMERA);
                     if let Err(error) = transport.open_preview(index) {
-                        app.log(&format!("HATi Desktop: Gallery fullscreen unavailable ({})", error.0))?;
-                        status = "Gallery fullscreen unavailable; see log";
+                        app.log(&format!("HATi Desktop: {} fullscreen unavailable ({})", if camera { "Camera" } else { "Gallery" }, error.0))?;
+                        status = if camera { "Camera fullscreen unavailable; see log" } else { "Gallery fullscreen unavailable; see log" };
                     } else {
-                        status = "Opening Gallery";
+                        status = if camera { "Opening Camera" } else { "Opening Gallery" };
                     }
                     redraw = true;
                 } else {
@@ -1216,6 +1233,7 @@ fn run(app: &App<'_>, arguments: &str) -> Result<()> {
         previews: gallery_preview::Previews::new(256 * 1024),
         preview_changed: false,
         worker: None,
+        camera_worker: None,
         gallery_notice: None,
         worker_exited: None,
         selection: None,

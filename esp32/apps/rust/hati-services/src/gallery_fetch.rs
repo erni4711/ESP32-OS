@@ -229,6 +229,21 @@ mod tests {
         }
 
         #[test]
+        fn camera_snapshots_use_the_authenticated_ha_proxy_not_external_artwork() {
+            let metadata = br#"{"entity_id":"camera.front","state":"idle","attributes":{"entity_picture":"https://external.example/image?private=token"}}"#;
+            let (state, transfer) = make_transfer(metadata);
+            let mut fetch = Fetch::new_entity("camera.front", || Ok(transfer)).unwrap();
+            while fetch.entity_metadata_pending() { fetch.advance_entity().unwrap(); }
+            assert!(state.borrow().released);
+            let (_, image) = make_transfer(b"\xff\xd8jpeg");
+            fetch.start_stream("https://ha.example", |url| {
+                assert!(matches!(url, MediaUrl::HomeAssistant(ref value)
+                    if value == "https://ha.example/api/camera_proxy/camera.front"));
+                Ok(image)
+            }).unwrap();
+        }
+
+        #[test]
         fn entity_metadata_enforces_its_limit_and_releases_on_cancel() {
             let bytes = vec![b' '; hati_core::ha::MAX_MESSAGE_BYTES + 1];
             let (state, transfer) = make_transfer(&bytes);
@@ -327,15 +342,13 @@ impl<T: Transfer> Fetch<T> {
                 gallery_media_json::Error::NoMemory => Error(-30),
                 _ => Error::INVALID,
             })?;
+            let picture = if hati_core::gallery_worker::valid_camera(entity) { None } else { picture };
             let url = match picture {
                 Some(url) => url,
-                None => {
-                    let mut url = String::new();
-                    url.try_reserve_exact("/api/image_proxy/".len() + entity.len()).map_err(|_| Error(-30))?;
-                    url.push_str("/api/image_proxy/");
-                    url.push_str(entity);
-                    url
-                }
+                None => gallery::image_entity_path(entity).map_err(|error| match error {
+                    gallery::Error::NoMemory => Error(-30),
+                    _ => Error::INVALID,
+                })?,
             };
             Ok(Some(gallery_media_json::Resolved { url, mime_type: None }))
         })();

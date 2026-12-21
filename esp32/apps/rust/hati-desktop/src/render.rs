@@ -109,7 +109,7 @@ impl Renderer {
                 auxiliary: auxiliary.as_deref().and_then(&version),
                 hourly: if kind == Some(TILE_WEATHER) { version("sensor.owm_onecall_hourly") } else { None },
                 preview: previews.and_then(|previews| previews.image(tile.index)).map(|image| image.frame),
-                preview_error: if kind == Some(hati_core::gallery::TILE_GALLERY) {
+                preview_error: if matches!(kind, Some(hati_core::gallery::TILE_GALLERY | hati_core::tile::TILE_CAMERA)) {
                     previews.and_then(|previews| previews.error(tile.index))
                 } else { None },
                 energy: if kind == Some(TILE_ENERGY) { energy.and_then(|energy| energy.get(tile.data)) } else { None },

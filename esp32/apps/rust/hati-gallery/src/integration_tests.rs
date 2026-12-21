@@ -537,6 +537,10 @@ fn launch() -> i32 {
 }
 
 fn launch_with_arguments(arguments: &str) -> i32 {
+    launch_kind(arguments, false)
+}
+
+fn launch_kind(arguments: &str, camera: bool) -> i32 {
     WATCHED_PEERS.lock().unwrap().clear();
     let extension = DiscoveryExtension {
         font: FontExtension {
@@ -549,7 +553,12 @@ fn launch_with_arguments(arguments: &str) -> i32 {
         },
         get_interface,
     };
-    unsafe { esp32os_app_main(&extension.font.base, arguments.as_ptr(), arguments.len() as u32) }
+    if camera {
+        let app = unsafe { App::from_raw(&extension.font.base) }.unwrap();
+        run_camera(&app, arguments).map_or_else(|error| error.0, |()| 0)
+    } else {
+        unsafe { esp32os_app_main(&extension.font.base, arguments.as_ptr(), arguments.len() as u32) }
+    }
 }
 
 fn button_event(value: u32) -> raw::Event {
@@ -1031,6 +1040,75 @@ fn worker_publishes_an_sd_png_after_ipc_backpressure() {
     assert!(!image.pixels.is_empty());
     assert_eq!(image.pixels.len(), usize::from(image.frame.width) * usize::from(image.frame.height) * 2);
     assert_eq!(STATE.lock().unwrap().as_ref().unwrap().closes, 1);
+}
+
+#[test]
+fn camera_worker_refreshes_jpeg_at_two_seconds_and_rejects_non_jpeg_without_pixels() {
+    use hati_core::{gallery::Source, gallery_frame::{self, MemoryStage, Receiver}, gallery_worker::{self, Message}};
+    let _guard = TEST_LOCK.lock().unwrap();
+    for (bytes, failure) in [(BASELINE_JPEG, false), (PNG, true)] {
+        let mut state = media_ui_state();
+        state.events.clear();
+        *STATE.lock().unwrap() = Some(state);
+        *MEDIA.lock().unwrap() = Some(media_state(bytes));
+        let mut command = vec![0; esp32os_app::IPC_MAX_PAYLOAD];
+        let length = gallery_worker::encode(Message::StartHa {
+            generation: 1, width: 20, height: 20, interval: 2, source: Source::ImageEntity("camera.garden"),
+        }, &mut command).unwrap();
+        command.truncate(length);
+        *WORKER.lock().unwrap() = Some(WorkerState {
+            incoming: VecDeque::from(vec![command]), outgoing: Vec::new(), busy_once: true, published: 0,
+            expected_published: 2, stop_on_failure: failure, fail_at_ms: None, read_indices: Vec::new(),
+            read_limit: 64, open_handles: 0, peak_handles: 0,
+        });
+        assert_eq!(launch_kind("--preview-worker", true), 0);
+        let worker = WORKER.lock().unwrap().take().unwrap();
+        let media = MEDIA.lock().unwrap().take().unwrap();
+        assert_eq!(worker.published, if failure { 0 } else { 2 });
+        assert_eq!(media.releases, if failure { 1 } else { 2 });
+        assert_eq!(media.stops, media.releases);
+        let state = STATE.lock().unwrap();
+        assert_eq!(state.as_ref().unwrap().draws, 0);
+        if !failure { assert!(state.as_ref().unwrap().now_ms >= 2_000); }
+        let mut receiver = Receiver::new(MemoryStage::new(20 * 20 * 4), 7, 1, (20, 20)).unwrap();
+        for wire in &worker.outgoing {
+            if gallery_frame::decode(wire).is_some() { receiver.receive(7, wire).unwrap(); }
+        }
+        assert_eq!(receiver.stage().visible().is_some(), !failure);
+        if failure {
+            assert!(worker.outgoing.iter().any(|wire| gallery_worker::decode(wire)
+                == Some(Message::Failure { generation: 1, error: Error::UNSUPPORTED.0 })));
+        }
+    }
+}
+
+#[test]
+fn camera_fullscreen_uses_a_camera_entity_and_closes_with_a_handoff_acknowledgement() {
+    use hati_core::{gallery::Source, gallery_worker::{self, Message}};
+    let _guard = TEST_LOCK.lock().unwrap();
+    let mut state = media_ui_state();
+    state.events = VecDeque::from(vec![(button_event(CLOSE), 0)]);
+    *STATE.lock().unwrap() = Some(state);
+    *MEDIA.lock().unwrap() = Some(media_state(BASELINE_JPEG));
+    let mut command = vec![0; esp32os_app::IPC_MAX_PAYLOAD];
+    let length = gallery_worker::encode(Message::FullscreenHa {
+        generation: 7, index: 0, interval: 2, source: Source::ImageEntity("camera.garden"),
+    }, &mut command).unwrap();
+    command.truncate(length);
+    *FULLSCREEN_TEST.lock().unwrap() = true;
+    *WORKER.lock().unwrap() = Some(WorkerState {
+        incoming: VecDeque::from(vec![command]), outgoing: Vec::new(), busy_once: false, published: 0,
+        expected_published: usize::MAX, stop_on_failure: false, fail_at_ms: None,
+        read_indices: Vec::new(), read_limit: 64, open_handles: 0, peak_handles: 0,
+    });
+    let result = launch_kind("--fullscreen-worker", true);
+    *FULLSCREEN_TEST.lock().unwrap() = false;
+    assert_eq!(result, 0);
+    let worker = WORKER.lock().unwrap().take().unwrap();
+    assert_eq!(gallery_worker::decode(worker.outgoing.last().unwrap()),
+        Some(Message::Selection { generation: 7, index: 0 }));
+    let media = MEDIA.lock().unwrap().take().unwrap();
+    assert_eq!((media.stops, media.releases), (1, 1));
 }
 
 #[test]

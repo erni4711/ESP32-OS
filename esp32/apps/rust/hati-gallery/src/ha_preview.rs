@@ -15,6 +15,7 @@ pub struct Remote {
     pub queue: RefCell<VecDeque<Queued>>,
     next_id: u32,
     watched_peer: Option<u32>,
+    camera: bool,
 }
 
 struct Handler<'a> {
@@ -74,7 +75,10 @@ fn client_error(app: &App<'_>, error: MediaClientError<ExchangeError>) -> Error 
 }
 
 impl Remote {
-    pub fn new() -> Self { Self { queue: RefCell::new(VecDeque::new()), next_id: 1, watched_peer: None } }
+    pub fn new(kind: hati_core::gallery_worker::AppKind) -> Self {
+        Self { queue: RefCell::new(VecDeque::new()), next_id: 1, watched_peer: None,
+            camera: kind == hati_core::gallery_worker::AppKind::Camera }
+    }
 
     pub fn fetch<'a>(
         &mut self, app: &'a App<'a>, desktop: u32, source: Source<'_>, index: usize, viewport: (u16, u16),
@@ -122,7 +126,10 @@ impl Remote {
                     }
                 }
                 Source::ImageEntity(entity) => {
-                    match media::fetch_entity_picture(app, &mut client, &mut wait, epoch, entity, viewport) {
+                    let result = if self.camera {
+                        media::fetch_camera_picture(app, &mut client, &mut wait, epoch, entity, viewport)
+                    } else { media::fetch_entity_picture(app, &mut client, &mut wait, epoch, entity, viewport) };
+                    match result {
                         Ok(picture) => Ok((1, picture)),
                         Err(error) => Err(crate::media_ui::log_fetch_error(app, error)?),
                     }

@@ -89,7 +89,7 @@ fn close_during_transfer_requests_cancellation() {
     let mut events = PendingEvents {
         close: false, ui: VecDeque::new(), service_peer: 9, live_changed: false, wake_enabled: false,
         previews: gallery_preview::Previews::new(0), preview_changed: false,
-        worker: None, gallery_notice: None, worker_exited: None, selection: None, fullscreen: None,
+        worker: None, camera_worker: None, gallery_notice: None, worker_exited: None, selection: None, fullscreen: None,
     };
     let event = Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() };
     assert_eq!(events.ui(event), Err(Error::CANCELLED));
@@ -101,7 +101,7 @@ fn desktop_preserves_ui_events_and_authenticates_live_notifications() {
     let mut events = PendingEvents {
         close: false, ui: VecDeque::new(), service_peer: 9, live_changed: false, wake_enabled: true,
         previews: gallery_preview::Previews::new(0), preview_changed: false,
-        worker: None, gallery_notice: None, worker_exited: None, selection: None, fullscreen: None,
+        worker: None, camera_worker: None, gallery_notice: None, worker_exited: None, selection: None, fullscreen: None,
     };
     let button = Event { kind: EVENT_BUTTON, value: TILE_BUTTON_BASE, ..Event::default() };
     events.ui(button).unwrap();
@@ -172,7 +172,7 @@ mod pending_ui_exchange {
         let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
             close: false, ui: VecDeque::new(), service_peer: 9, live_changed: false, wake_enabled: true,
             previews: gallery_preview::Previews::new(0), preview_changed: false,
-            worker: None, gallery_notice: None, worker_exited: None, selection: None, fullscreen: None,
+            worker: None, camera_worker: None, gallery_notice: None, worker_exited: None, selection: None, fullscreen: None,
         }).unwrap();
         let mut response = [0; esp32os_app::IPC_MAX_PAYLOAD];
         assert!(!transport.has_pending_ui());
@@ -190,7 +190,7 @@ fn desktop_ipc_only_exposes_complete_owned_preview_frames() {
     let mut events = PendingEvents {
         close: false, ui: VecDeque::new(), service_peer: 9, live_changed: false, wake_enabled: false,
         previews: gallery_preview::Previews::new(8), preview_changed: false,
-        worker: Some(gallery_preview::Worker::new(7)), gallery_notice: None, worker_exited: None, selection: None, fullscreen: None,
+        worker: Some(gallery_preview::Worker::new(7)), camera_worker: None, gallery_notice: None, worker_exited: None, selection: None, fullscreen: None,
     };
     events.previews.register(7, 0, 1, (2, 2), 8).unwrap();
     let frame = Frame { generation: 1, sequence: 1, width: 2, height: 1 };
@@ -221,7 +221,7 @@ fn desktop_authenticates_worker_control_and_displays_failures() {
     let mut events = PendingEvents {
         close: false, ui: VecDeque::new(), service_peer: 9, live_changed: false, wake_enabled: false,
         previews: gallery_preview::Previews::new(8), preview_changed: false,
-        worker: Some(gallery_preview::Worker::new(7)), gallery_notice: None, worker_exited: None, selection: None, fullscreen: None,
+        worker: Some(gallery_preview::Worker::new(7)), camera_worker: None, gallery_notice: None, worker_exited: None, selection: None, fullscreen: None,
     };
     events.previews.register(7, 0, 1, (2, 1), 8).unwrap();
     let mut bytes = [0; esp32os_app::IPC_MAX_PAYLOAD];
@@ -1615,8 +1615,7 @@ fn unavailable_data_is_explicit_for_data_dependent_tiles() {
     let app = unsafe { App::from_raw(&api.font.base) }.unwrap();
     let fonts = visual::Fonts::load(&app).unwrap();
     let rect = TileRect { x: 10, y: 20, width: 280, height: 120 };
-    for (kind, expected) in [(12, "Unavailable"), (14, "Energy statistics unavailable"),
-        (18, "Camera preview unavailable")] {
+    for (kind, expected) in [(12, "Unavailable"), (14, "Energy statistics unavailable")] {
         *DRAW.lock().unwrap() = DrawState::default();
         visual::tile_live(&app, &fonts, rect, &serde_json::json!({"type":kind}), None, None, None, None, None).unwrap();
         assert!(DRAW.lock().unwrap().clipped.iter().any(|draw| draw.0 == expected));
@@ -3676,6 +3675,51 @@ mod gallery_lifecycle {
     fn incoming(data: Vec<u8>) { incoming_from(42, data); }
 
     #[test]
+    fn camera_launches_its_own_workers_and_restores_the_desktop_and_preview_after_fullscreen() {
+        let _guard = DRAW_TEST.lock().unwrap();
+        *DRAW.lock().unwrap() = DrawState::default();
+        *STATE.lock().unwrap() = Some(State::default());
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, live_changed: false, wake_enabled: false,
+            previews: gallery_preview::Previews::new(256 * 1024), preview_changed: false,
+            worker: None, camera_worker: None, gallery_notice: None, worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        let grid = Grid::from_json(br#"[{"type":18,"entity_id":"camera.front","col":0,"row":0}]"#).unwrap();
+        transport.configure_previews(&app, &grid, 1280, 800).unwrap();
+        assert!(transport.events().worker.is_none());
+        assert_eq!(STATE.lock().unwrap().as_ref().unwrap().launches,
+            [("/sys/apps/hati-camera.eapp".into(), "--preview-worker".into())]);
+        let mut bytes = [0; esp32os_app::IPC_MAX_PAYLOAD];
+        let size = gallery_worker::encode(GalleryMessage::Ready, &mut bytes).unwrap();
+        incoming(bytes[..size].to_vec());
+        transport.poll_previews(&app).unwrap();
+        assert!(matches!(gallery_worker::decode(STATE.lock().unwrap().as_ref().unwrap().outgoing.last().unwrap()),
+            Some(GalleryMessage::StartHa { interval: 2, source: gallery::Source::ImageEntity("camera.front"), .. })));
+        transport.open_preview(0).unwrap();
+        transport.poll_previews(&app).unwrap();
+        let size = gallery_worker::encode(GalleryMessage::Selection { generation: 1, index: 0 }, &mut bytes).unwrap();
+        incoming(bytes[..size].to_vec());
+        transport.poll_previews(&app).unwrap();
+        assert_eq!(STATE.lock().unwrap().as_ref().unwrap().launches.last().unwrap(),
+            &("/sys/apps/hati-camera.eapp".into(), "--fullscreen-worker".into()));
+        let size = gallery_worker::encode(GalleryMessage::Ready, &mut bytes).unwrap();
+        incoming_from(43, bytes[..size].to_vec());
+        transport.poll_previews(&app).unwrap();
+        transport.poll_previews(&app).unwrap();
+        assert!(matches!(gallery_worker::decode(STATE.lock().unwrap().as_ref().unwrap().outgoing.last().unwrap()),
+            Some(GalleryMessage::FullscreenHa { interval: 2, source: gallery::Source::ImageEntity("camera.front"), .. })));
+        STATE.lock().unwrap().as_mut().unwrap().fullscreen_exited = true;
+        transport.poll_previews(&app).unwrap();
+        assert!(!transport.fullscreen_active());
+        assert_eq!(STATE.lock().unwrap().as_ref().unwrap().layers, [0, 1]);
+        assert_eq!(gallery_worker::decode(STATE.lock().unwrap().as_ref().unwrap().outgoing.last().unwrap()),
+            Some(GalleryMessage::Resume { generation: 1, index: 0 }));
+    }
+
+    #[test]
     fn launches_watches_configures_and_stops_the_worker() {
         let _guard = DRAW_TEST.lock().unwrap();
         *DRAW.lock().unwrap() = DrawState::default();
@@ -3686,7 +3730,7 @@ mod gallery_lifecycle {
         let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
             close: false, ui: VecDeque::new(), service_peer: 9, live_changed: false, wake_enabled: false,
             previews: gallery_preview::Previews::new(256 * 1024), preview_changed: false,
-            worker: None, gallery_notice: None, worker_exited: None, selection: None, fullscreen: None,
+            worker: None, camera_worker: None, gallery_notice: None, worker_exited: None, selection: None, fullscreen: None,
         }).unwrap();
         let grid = Grid::from_json(br#"[{"type":22,"gallery_path":"photos","col":0,"row":0}]"#).unwrap();
         transport.configure_previews(&app, &grid, 1280, 728).unwrap();
@@ -3816,8 +3860,8 @@ mod gallery_lifecycle {
         let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
             close: false, ui: VecDeque::new(), service_peer: 9, live_changed: false, wake_enabled: false,
             previews: gallery_preview::Previews::new(256 * 1024), preview_changed: false,
-            worker: None, gallery_notice: None, worker_exited: None, selection: None,
-            fullscreen: Some(Fullscreen { pid: 43, generation: 1, index: 0, ready: true, watched: true,
+            worker: None, camera_worker: None, gallery_notice: None, worker_exited: None, selection: None,
+            fullscreen: Some(Fullscreen { pid: 43, worker_pid: 7, generation: 1, index: 0, ready: true, watched: true,
                 started: false, acknowledge: false, exited: false, failed: false, status_error: false }),
         }).unwrap();
         transport.poll_previews(&app).unwrap();

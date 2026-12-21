@@ -774,7 +774,7 @@ pub fn tile_live(
     };
     tile(app, fonts, rect, data, button, generic)?;
     if kind == TILE_CAMERA {
-        return tile_line(app, fonts, rect, 8, 40, rect.width - 16, 20, "Camera preview unavailable", 0xE5C36A, false);
+        return Ok(());
     }
     if kind == TILE_ENERGY {
         let label = match energy {

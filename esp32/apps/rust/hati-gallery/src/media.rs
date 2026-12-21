@@ -114,10 +114,19 @@ pub fn fetch_entity_picture<'a, T: Transport, W: Wait<T::Error>>(
     fetch_source(client, wait, epoch, viewport, FetchSource::Entity(entity), Some(app))
 }
 
+pub fn fetch_camera_picture<'a, T: Transport, W: Wait<T::Error>>(
+    app: &'a App<'a>, client: &mut MediaClient<T>, wait: &mut W, epoch: u64,
+    entity: &str, viewport: (u32, u32),
+) -> Result<Picture<'a>, FetchError> {
+    if !hati_core::gallery_worker::valid_camera(entity) { return Err(FetchError::Operation(Error::INVALID)); }
+    fetch_source(client, wait, epoch, viewport, FetchSource::Camera(entity), Some(app))
+}
+
 #[derive(Clone, Copy)]
 enum FetchSource<'a> {
     Catalog(u32, u32),
     Entity(&'a str),
+    Camera(&'a str),
 }
 
 fn fetch_source<'a, T: Transport, W: Wait<T::Error>>(
@@ -127,7 +136,7 @@ fn fetch_source<'a, T: Transport, W: Wait<T::Error>>(
     let token = loop {
         let opened = match source {
             FetchSource::Catalog(catalog, index) => client.open_fetch(epoch, catalog, index),
-            FetchSource::Entity(entity) => client.open_entity_fetch(epoch, entity),
+            FetchSource::Entity(entity) | FetchSource::Camera(entity) => client.open_entity_fetch(epoch, entity),
         };
         match opened {
             Ok(token) => break token,
@@ -140,18 +149,24 @@ fn fetch_source<'a, T: Transport, W: Wait<T::Error>>(
     let result = (|| {
         let limit = match source {
             FetchSource::Catalog(..) => gallery::MAX_STREAMED_JPEG_BYTES,
-            FetchSource::Entity(_) => gallery::MAX_IMAGE_ENTITY_BYTES,
+            FetchSource::Entity(_) | FetchSource::Camera(_) => gallery::MAX_IMAGE_ENTITY_BYTES,
         };
         let mut input = Input::new_bounded(client, wait, epoch, token, limit)?;
-        match input.format()? {
+        let format = input.format()?;
+        if matches!(source, FetchSource::Camera(_))
+            && format != Some(ImageFormat::Jpeg)
+        {
+            return Err(Error::UNSUPPORTED);
+        }
+        match format {
             Some(ImageFormat::Png) => super::decode_png(input, viewport, match source {
                 FetchSource::Catalog(..) => u64::MAX,
-                FetchSource::Entity(_) => gallery::MAX_IMAGE_ENTITY_PIXELS as u64,
+                FetchSource::Entity(_) | FetchSource::Camera(_) => gallery::MAX_IMAGE_ENTITY_PIXELS as u64,
             }).map(Picture::Still),
             Some(ImageFormat::Jpeg) => {
                 let (bytes, pixels) = match source {
                     FetchSource::Catalog(..) => (gallery::MAX_STREAMED_JPEG_BYTES, super::MAX_SD_JPEG_PIXELS),
-                    FetchSource::Entity(_) => (gallery::MAX_IMAGE_ENTITY_BYTES, gallery::MAX_IMAGE_ENTITY_PIXELS as u64),
+                    FetchSource::Entity(_) | FetchSource::Camera(_) => (gallery::MAX_IMAGE_ENTITY_BYTES, gallery::MAX_IMAGE_ENTITY_PIXELS as u64),
                 };
                 super::decode_jpeg(input, viewport, bytes, pixels).map(Picture::Still)
             }
@@ -159,7 +174,7 @@ fn fetch_source<'a, T: Transport, W: Wait<T::Error>>(
                 let app = app.ok_or(Error::UNSUPPORTED)?;
                 let max = match source {
                     FetchSource::Catalog(..) => gallery::MAX_IMAGE_BYTES,
-                    FetchSource::Entity(_) => gallery::MAX_IMAGE_ENTITY_BYTES,
+                    FetchSource::Entity(_) | FetchSource::Camera(_) => gallery::MAX_IMAGE_ENTITY_BYTES,
                 };
                 let mut scratch = app.create_temp_media(u32::try_from(max).map_err(|_| Error::INVALID)?)?;
                 let result = (|| {

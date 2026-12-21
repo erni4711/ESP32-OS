@@ -392,11 +392,18 @@ pub fn image_entity_url(base: &str, entity: &str, picture: Option<&str>) -> Resu
     if let Some(picture) = picture.filter(|picture| !picture.is_empty()) {
         return authenticated_media_url(base, picture);
     }
-    let mut path = String::new();
-    path.try_reserve_exact("/api/image_proxy/".len() + entity.len()).map_err(|_| Error::NoMemory)?;
-    path.push_str("/api/image_proxy/");
-    path.push_str(entity);
+    let path = image_entity_path(entity)?;
     authenticated_media_url(base, &path)
+}
+
+pub fn image_entity_path(entity: &str) -> Result<String, Error> {
+    if !valid_entity_id(entity) { return Err(Error::InvalidImageEntity); }
+    let proxy = if entity.starts_with("camera.") { "/api/camera_proxy/" } else { "/api/image_proxy/" };
+    let mut path = String::new();
+    path.try_reserve_exact(proxy.len() + entity.len()).map_err(|_| Error::NoMemory)?;
+    path.push_str(proxy);
+    path.push_str(entity);
+    Ok(path)
 }
 
 pub(crate) fn valid_media_id(id: &str) -> bool {

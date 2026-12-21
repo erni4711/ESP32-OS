@@ -1,0 +1,9 @@
+[package]
+name = "hati-camera"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+esp32os-app = { path = "../esp32os-app" }
+hati-gallery = { path = "../hati-gallery" }

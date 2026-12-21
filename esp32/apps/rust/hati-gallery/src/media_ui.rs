@@ -16,6 +16,7 @@ pub enum Source<'a> {
     Media(&'a str),
     BrowseMedia(&'a str),
     Entity(&'a str),
+    Camera(&'a str),
 }
 
 fn wait_catalog<T: hati_core::document_client::Transport<Error = ExchangeError>>(
@@ -512,7 +513,7 @@ where
 
 fn playback_entity<'a, T>(
     app: &'a App<'a>, client: &mut MediaClient<T>, wait: &mut UiWait<'a, '_>,
-    epoch: u64, size: (u32, u32), entity: &str,
+    epoch: u64, size: (u32, u32), entity: &str, camera: bool,
 ) -> Result<()>
 where
     T: hati_core::document_client::Transport<Error = ExchangeError>,
@@ -521,15 +522,20 @@ where
     let mut slideshow = Slideshow::new(gallery::DEFAULT_INTERVAL_SECONDS);
     let mut overlay = crate::Controls::new(crate::now_ms(&clock));
     slideshow.replace(1, crate::now_ms(&clock)).ok_or(Error::INVALID)?;
+    let title = if camera { "HATi Camera" } else { "HA image" };
+    let mut displayed = false;
     loop {
-        crate::draw_loading_image(app, size, "HA image", entity, overlay.visible)?;
-        match media::fetch_entity_picture(app, client, wait, epoch, entity,
-            (size.0, size.1 - crate::HEADER - crate::FOOTER))
-        {
+        if !camera || !displayed { crate::draw_loading_image(app, size, title, entity, overlay.visible)?; }
+        let viewport = (size.0, size.1 - crate::HEADER - crate::FOOTER);
+        let picture = if camera {
+            media::fetch_camera_picture(app, client, wait, epoch, entity, viewport)
+        } else { media::fetch_entity_picture(app, client, wait, epoch, entity, viewport) };
+        match picture {
             Ok(picture) => {
+                displayed = true;
                 let refresh_at = crate::now_ms(&clock)
                     .saturating_add(u64::from(wait.interval()) * 1_000);
-                match show_picture(app, wait, &clock, size, picture, "HA image", entity, &mut slideshow, Some(refresh_at), &mut overlay) {
+                match show_picture(app, wait, &clock, size, picture, title, entity, &mut slideshow, Some(refresh_at), &mut overlay) {
                     Ok(false) => return Ok(()),
                     Ok(true) => {}
                     Err(Error::CANCELLED) => match pending_action(wait, &mut slideshow, &clock)? {
@@ -593,7 +599,8 @@ fn session<'a>(app: &'a App<'a>, peer: u32, size: (u32, u32), source: Source<'_>
         match source {
             Source::Media(root) => playback(app, &mut client, &mut wait, epoch, size, root, false),
             Source::BrowseMedia(root) => playback(app, &mut client, &mut wait, epoch, size, root, true),
-            Source::Entity(entity) => playback_entity(app, &mut client, &mut wait, epoch, size, entity),
+            Source::Entity(entity) => playback_entity(app, &mut client, &mut wait, epoch, size, entity, false),
+            Source::Camera(entity) => playback_entity(app, &mut client, &mut wait, epoch, size, entity, true),
         }
     })();
     let cleanup = MediaClient::new(&mut transport).release().map_err(|error| client_error(&mut wait, error));
@@ -610,6 +617,10 @@ pub fn run<'a>(app: &'a App<'a>, size: (u32, u32), source: Source<'_>) -> Result
     run_mode(app, size, source, 0, gallery::DEFAULT_INTERVAL_SECONDS, None).map(|_| ())
 }
 
+pub fn run_camera<'a>(app: &'a App<'a>, size: (u32, u32), entity: &str) -> Result<()> {
+    run_mode(app, size, Source::Camera(entity), 0, 2, None).map(|_| ())
+}
+
 pub fn run_linked<'a>(
     app: &'a App<'a>, size: (u32, u32), source: Source<'_>, index: u32, interval: u32, link: &crate::fullscreen::Link<'a>,
 ) -> Result<u32> {
@@ -621,7 +632,12 @@ fn run_mode<'a>(
 ) -> Result<u32> {
     loading(app, size)?;
     let ipc = app.ipc_with_peer_watch()?;
-    if link.is_none() { ipc.publish(ENDPOINT, 1)?; }
+    if link.is_none() {
+        let endpoint = if matches!(source, Source::Camera(_)) {
+            "hati.camera.media"
+        } else { ENDPOINT };
+        ipc.publish(endpoint, 1)?;
+    }
     let playback = Playback { index: Cell::new(index), interval, link };
     let result = (|| {
         let peer = ipc.discover(SERVICES, 1)?;
