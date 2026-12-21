@@ -27,7 +27,7 @@ use pudding_core::gfx::hex;
 use pudding_core::input::{Input, panel_to_raster};
 use pudding_core::present::FramePacer;
 use pudding_fw::board::{BATTERY, BUTTONS_ENABLED, I2C_PORT, I2C_SCL, I2C_SDA, LCD_H, LCD_W, PANEL_HZ};
-use pudding_fw::display::Display;
+use pudding_fw::display::{DirectTrace, Display};
 use pudding_fw::pipeline::{Frame, FrameStats, Pipeline};
 use pudding_fw::{audio, battery, codec, hw, i2c, slots, store, touch};
 #[cfg(feature = "doom")]
@@ -428,11 +428,6 @@ fn main() {
         pudding_fw::screenshot_http::start();
         #[cfg(feature = "experimental-hati-layout-12m")]
         pudding_fw::ota_push::start();
-        #[cfg(all(feature = "hati", not(feature = "experimental-hati-eapps")))]
-        {
-            pudding_fw::hati_websocket::register();
-            pudding_fw::hati_admin::start();
-        }
         #[cfg(feature = "experimental-hati-eapps")]
         match desktop::konfig::hati_eapp_storage_registrieren() {
             Ok(()) => log::info!("Experimental HATi eapp storage registered"),
@@ -598,8 +593,13 @@ fn main() {
         if kern::sys::direkt_fotoquelle_setzen(std::sync::Arc::new(direkt.clone())).is_err() {
             panic!("LCD-X direct screenshot source already registered");
         }
-        kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.direkt_redraw_einschalten(kern::zeit::nanos())));
+        kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| {
+            w.direkt_redraw_einschalten(kern::zeit::nanos());
+            w.app_zeichenpuffer_einschalten()
+                .expect("LCD-X shared application pixel buffer");
+        }));
         log::warn!("Experimental LCD-X bufferless renderer enabled");
+        log::info!("LCD-X: one shared application pixel buffer; no 100-ms copy limit");
         Some(direkt)
     } else {
         None
@@ -827,6 +827,7 @@ fn main() {
     let mut desktop_log = hw::now_us();
     let mut direkt_fenster_gesehen = false;
     let mut direkt_flip = None;
+    let mut direkt_trace = DirectTrace::new();
     log_heap("Spiel geladen");
     if slots::hier(SpielId::Konsole) {
         // ESP32-OS ist bis zur Anzeigeschleife gekommen: gültig, Platz merken
@@ -1084,6 +1085,7 @@ fn main() {
         }
 
         if let Some(direkt) = direkt_display.as_ref() {
+            direkt_trace.report();
             if foto_nr < foto_zeiten.len() && foto_uhr() - foto_start >= foto_zeiten[foto_nr] {
                 match direkt.snapshot() {
                     Ok(bild) => pudding_fw::foto::senden(bild.pixels().as_ptr(), foto_nr as u32, bild.flip()),
@@ -1107,6 +1109,7 @@ fn main() {
                 dt = pacer.period();
                 continue;
             }
+            let acquire_start = DirectTrace::clock();
             let mut frame = match direkt.acquire() {
                 Ok(frame) => frame,
                 Err(pudding_fw::display::DirectDisplayError::Ownership(pudding_core::present::FrameOwnershipError::Busy)) => {
@@ -1119,6 +1122,7 @@ fn main() {
                     continue;
                 }
             };
+            let redraw_start = DirectTrace::clock();
             let fertig = kern::fenster::mit_direkt_ziel(frame.pixels(), flip, |sitzung| {
                 // Give waiting app tasks a chance to start drawing.
                 std::thread::sleep(std::time::Duration::from_millis(4));
@@ -1148,8 +1152,10 @@ fn main() {
                     continue;
                 }
             };
+            let redraw_end = DirectTrace::clock();
             direkt_fenster_gesehen |= fenster;
             if !geaendert {
+                direkt_trace.record(redraw_start - acquire_start, redraw_end - redraw_start, 0, false);
                 dt = pacer.period();
                 continue;
             }
@@ -1159,6 +1165,7 @@ fn main() {
                 continue;
             }
             let ende = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            let present_start = DirectTrace::clock();
             let angezeigt = loop {
                 match frame.present(&mut disp, flip) {
                     Ok(()) => break true,
@@ -1173,6 +1180,10 @@ fn main() {
                     }
                 }
             };
+            direkt_trace.record(
+                redraw_start - acquire_start, redraw_end - redraw_start,
+                DirectTrace::clock() - present_start, angezeigt,
+            );
             if !angezeigt {
                 kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.alles()));
                 continue;

@@ -1,56 +1,12 @@
 //! Storage-loaded HATi bitmap fonts.
 
 use crate::{datei, sys};
-use core::ops::{Deref, DerefMut};
-use core::ptr::NonNull;
 
 const LIMIT: usize = 1024 * 1024;
 const INVALID: i32 = -33;
 
-enum FontData {
-    Process { pointer: NonNull<u8>, len: usize },
-    #[cfg(test)]
-    Test(Vec<u8>),
-}
-
-impl Deref for FontData {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        match self {
-            Self::Process { pointer, len } => unsafe { core::slice::from_raw_parts(pointer.as_ptr(), *len) },
-            #[cfg(test)]
-            Self::Test(data) => data,
-        }
-    }
-}
-
-impl DerefMut for FontData {
-    fn deref_mut(&mut self) -> &mut [u8] {
-        match self {
-            Self::Process { pointer, len } => unsafe { core::slice::from_raw_parts_mut(pointer.as_ptr(), *len) },
-            #[cfg(test)]
-            Self::Test(data) => data,
-        }
-    }
-}
-
-impl Drop for FontData {
-    fn drop(&mut self) {
-        match self {
-            Self::Process { pointer, .. } => {
-                if !unsafe { sys::speicher_frei(pointer.as_ptr()) } {
-                    sys::debug_text("Native app: could not free font data");
-                }
-            }
-            #[cfg(test)]
-            Self::Test(_) => {}
-        }
-    }
-}
-
 pub struct Font {
-    data: FontData,
+    data: Vec<u8>,
     count: usize,
     record_size: usize,
     proportional: bool,
@@ -63,26 +19,33 @@ impl Font {
         if self.proportional { 2 } else { 1 }
     }
 
-    pub fn load(path: &str) -> Result<Self, i32> {
+    pub(crate) fn file_size(path: &str) -> Result<usize, i32> {
         let mut info = [0; 40];
         let status = datei::info(path, &mut info);
         if status != datei::OK { return Err(-(status as i32)); }
         let size = u64::from_le_bytes(info[32..40].try_into().unwrap());
         if info[0] & 0x10 != 0 || size == 0 || size > LIMIT as u64 { return Err(INVALID); }
-        let pointer = NonNull::new(sys::speicher_holen(size as usize)).ok_or(-30)?;
-        unsafe { pointer.as_ptr().write_bytes(0, size as usize) };
-        let mut data = FontData::Process { pointer, len: size as usize };
+        Ok(size as usize)
+    }
+
+    /// Called in a kernel allocation section by the shared font cache.
+    pub(crate) fn load(path: &str, expected_size: usize) -> Result<Self, i32> {
+        let size = Self::file_size(path)?;
+        if size != expected_size { return Err(INVALID); }
+        if !sys::system_belegung_moeglich(size.saturating_add(1024)) { return Err(-30); }
+        let mut data = Vec::new();
+        data.try_reserve_exact(size).map_err(|_| -30)?;
+        data.resize(size, 0);
         let (status, count) = datei::lesen(path, 0, &mut data);
         if status != datei::OK || count as usize != data.len() { return Err(-(datei::FS_FEHLER as i32)); }
-        Self::parse_data(data)
+        Self::parse(data)
     }
 
-    #[cfg(test)]
-    fn parse(data: Vec<u8>) -> Result<Self, i32> {
-        Self::parse_data(FontData::Test(data))
+    pub(crate) fn byte_len(&self) -> usize {
+        self.data.len()
     }
 
-    fn parse_data(data: FontData) -> Result<Self, i32> {
+    pub(crate) fn parse(data: Vec<u8>) -> Result<Self, i32> {
         if data.len() < 16 || data.len() > LIMIT { return Err(INVALID); }
         let proportional = match &data[..8] {
             b"HATIFNT1" if data.len() <= 128 * 1024 => false,

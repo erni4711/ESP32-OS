@@ -21,7 +21,10 @@ pub mod atomic_file;
 pub mod abruf;
 pub mod aktualisierung;
 pub mod bitmap_font;
+mod native_font_cache;
 mod alloc;
+#[cfg(feature = "native-global-heap")]
+mod native_heap;
 pub mod datei;
 #[cfg(feature = "esphome-ota")]
 pub mod esphome_ota;

@@ -579,6 +579,8 @@ test("Media gallery browser navigates sources and selects the actual media ID", 
   });
   elements.get("gallery-browse-media").events.click();
   await flushGallery();
+  assert.equal(elements.get("gallery-browse-media").attributes["aria-expanded"], "true");
+  assert.equal(elements.get("gallery-browse-sd").attributes["aria-expanded"], "false");
   elements.get("gallery-browser-list").options[0].events.click();
   await flushGallery();
   assert.equal(elements.get("gallery-browser-list").options[0].textContent, "📁 <Family>");
@@ -593,6 +595,7 @@ test("Media gallery browser navigates sources and selects the actual media ID", 
   await flushGallery();
   assert.equal(elements.get("tile-gallery-media").value, "media-source://synology/photos");
   assert.equal(elements.get("gallery-browser").hidden, true);
+  assert.equal(elements.get("gallery-browse-media").attributes["aria-expanded"], "false");
   assert.equal(elements.get("save-tiles").disabled, false);
   assert.equal(calls.filter(action => action === "up").length, 2);
   assert.equal(calls.at(-1), "select");

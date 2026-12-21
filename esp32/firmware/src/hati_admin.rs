@@ -1,10 +1,7 @@
 use core::ffi::c_int;
 use konsole::start::Speicher;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use desktop::hati::{MAX_ADMIN_SETTINGS_BYTES, MAX_FOLDER_BYTES, MAX_STORED_GRID_BYTES, Store, admin_api_request};
-use desktop::hati_admin_auth::{Auth, RequestAccess};
 use esp_idf_svc::http::Method;
 use esp_idf_svc::http::server::{Configuration, EspHttpConnection, EspHttpServer, Request};
 use esp_idf_svc::sys::EspError;
@@ -19,8 +16,6 @@ const ADDRESS_KEY: &str = "hati_ip";
 const FINGERPRINT_KEY: &str = "hati_fp";
 const MAX_CERTIFICATE_BYTES: usize = 2048;
 const MAX_PRIVATE_KEY_BYTES: usize = 1024;
-const MAX_REQUEST_BODY_BYTES: usize = MAX_STORED_GRID_BYTES;
-const RETRY_DELAY: Duration = Duration::from_secs(30);
 
 unsafe extern "C" {
     fn esp32os_hati_generate_identity(
@@ -38,62 +33,6 @@ unsafe extern "C" {
 struct Identity {
     certificate: Vec<u8>,
     private_key: Vec<u8>,
-    fingerprint: String,
-}
-
-pub fn start() {
-    if let Err(error) = std::thread::Builder::new().name("hati_https".into()).stack_size(12 * 1024).spawn(service_loop)
-    {
-        log::error!("HATi admin: could not start service thread: {error}");
-    }
-}
-
-fn service_loop() {
-    loop {
-        let state = kern::wlan::zustand();
-        if !state.verbunden || state.ip == [0; 4] {
-            std::thread::sleep(Duration::from_secs(1));
-            continue;
-        }
-
-        match serve(state.ip) {
-            Ok(()) => {}
-            Err(error) => {
-                log::error!("HATi admin: service stopped: {error}");
-                std::thread::sleep(RETRY_DELAY);
-            }
-        }
-    }
-}
-
-fn serve(ip: [u8; 4]) -> Result<(), String> {
-    let identity = load_or_create_identity(ip)?;
-    desktop::konfig::hati_admin_pin().map_err(str::to_owned)?;
-    let fingerprint = identity.fingerprint.clone();
-
-    let configuration = Configuration {
-        https_port: 443,
-        max_sessions: 1,
-        max_open_sockets: 2,
-        max_uri_handlers: 10,
-        session_timeout: Duration::from_secs(120),
-        server_certificate: Some(server_pem(&identity.certificate)),
-        private_key: Some(server_pem(&identity.private_key)),
-        ..Default::default()
-    };
-    let mut server = EspHttpServer::new(&configuration).map_err(|error| error.to_string())?;
-    register_handlers(&mut server, Arc::new(Store::device()), Arc::new(Mutex::new(Auth::default())), Arc::new(fingerprint))
-        .map_err(|error| error.to_string())?;
-
-    log::info!("HATi admin HTTPS listening on {}.{}.{}.{}:443", ip[0], ip[1], ip[2], ip[3]);
-    loop {
-        std::thread::sleep(Duration::from_secs(2));
-        let state = kern::wlan::zustand();
-        if state.verbunden && state.ip != ip {
-            drop(server);
-            return Ok(());
-        }
-    }
 }
 
 fn load_or_create_identity(ip: [u8; 4]) -> Result<Identity, String> {
@@ -114,7 +53,7 @@ fn load_or_create_identity(ip: [u8; 4]) -> Result<Identity, String> {
         if !desktop::konfig::hati_admin_fingerprint_setzen(&configured_fingerprint) {
             return Err("could not save certificate fingerprint in system settings".to_owned());
         }
-        return Ok(Identity { certificate, private_key, fingerprint: configured_fingerprint });
+        return Ok(Identity { certificate, private_key });
     }
 
     let mut certificate = vec![0u8; MAX_CERTIFICATE_BYTES];
@@ -160,7 +99,7 @@ fn load_or_create_identity(ip: [u8; 4]) -> Result<Identity, String> {
         return Err("could not save certificate fingerprint in system settings".to_owned());
     }
 
-    Ok(Identity { certificate, private_key, fingerprint: fingerprint_text })
+    Ok(Identity { certificate, private_key })
 }
 
 fn server_pem(bytes: &[u8]) -> X509<'static> {
@@ -170,145 +109,6 @@ fn server_pem(bytes: &[u8]) -> X509<'static> {
 
 fn valid_pem(data: &[u8], prefix: &[u8]) -> bool {
     data.starts_with(prefix) && data.last() == Some(&0)
-}
-
-fn register_handlers(
-    server: &mut EspHttpServer<'static>,
-    store: Arc<Store>,
-    auth: Arc<Mutex<Auth>>,
-    fingerprint: Arc<String>,
-) -> Result<(), EspError> {
-    server.fn_handler("/admin", Method::Get, |request| {
-        respond(request, 200, "text/html; charset=utf-8", include_bytes!("hati_admin.html"))
-    })?;
-    server.fn_handler("/hati_admin.js", Method::Get, |request| {
-        respond(request, 200, "text/javascript; charset=utf-8", include_bytes!("hati_admin.js"))
-    })?;
-    server.fn_handler("/admin/status", Method::Get, move |request| {
-        let pin_required = match desktop::konfig::hati_admin_pin() {
-            Ok(pin) => pin.is_some(),
-            Err(error) => {
-                log::error!("HATi admin: {error}");
-                return respond(request, 503, "application/json; charset=utf-8", br#"{"error":"Admin PIN settings unavailable"}"#);
-            }
-        };
-        let body = format!(
-            "{{\"online\":true,\"version\":\"{}\",\"certificate_sha256\":\"{}\",\"pin_required\":{}}}",
-            env!("CARGO_PKG_VERSION"),
-            fingerprint,
-            pin_required
-        );
-        respond(request, 200, "application/json; charset=utf-8", body.as_bytes())
-    })?;
-
-    let api_auth = Arc::clone(&auth);
-    let api_store = Arc::clone(&store);
-    server.fn_handler("/admin/settings", Method::Get, move |request| {
-        handle_api(request, "GET", &api_store, &api_auth, MAX_ADMIN_SETTINGS_BYTES)
-    })?;
-    let api_auth = Arc::clone(&auth);
-    let api_store = Arc::clone(&store);
-    server.fn_handler("/admin/settings", Method::Put, move |request| {
-        handle_api(request, "PUT", &api_store, &api_auth, MAX_ADMIN_SETTINGS_BYTES)
-    })?;
-
-    let api_auth = Arc::clone(&auth);
-    let api_store = Arc::clone(&store);
-    server.fn_handler("/admin/tiles", Method::Get, move |request| {
-        handle_api(request, "GET", &api_store, &api_auth, MAX_REQUEST_BODY_BYTES)
-    })?;
-    let api_auth = Arc::clone(&auth);
-    let api_store = Arc::clone(&store);
-    server.fn_handler("/admin/tiles", Method::Put, move |request| {
-        handle_api(request, "PUT", &api_store, &api_auth, MAX_REQUEST_BODY_BYTES)
-    })?;
-    let api_auth = Arc::clone(&auth);
-    let api_store = Arc::clone(&store);
-    server.fn_handler("/admin/folders", Method::Get, move |request| {
-        handle_api(request, "GET", &api_store, &api_auth, MAX_FOLDER_BYTES)
-    })?;
-    let api_auth = Arc::clone(&auth);
-    let api_store = Arc::clone(&store);
-    server.fn_handler("/admin/folders", Method::Put, move |request| {
-        handle_api(request, "PUT", &api_store, &api_auth, MAX_FOLDER_BYTES)
-    })?;
-    let api_auth = Arc::clone(&auth);
-    let api_store = Arc::clone(&store);
-    server.fn_handler("/admin/gallery/browse", Method::Put, move |request| {
-        handle_api(request, "PUT", &api_store, &api_auth, 4096)
-    })?;
-    Ok(())
-}
-
-fn handle_api(
-    mut request: Request<&mut EspHttpConnection<'_>>,
-    method: &str,
-    store: &Store,
-    auth: &Mutex<Auth>,
-    body_limit: usize,
-) -> Result<(), String> {
-    let pin = match desktop::konfig::hati_admin_pin() {
-        Ok(pin) => pin,
-        Err(error) => {
-            log::error!("HATi admin: {error}");
-            return respond(request, 503, "application/json; charset=utf-8", br#"{"error":"Admin PIN settings unavailable"}"#);
-        }
-    };
-    let access = auth.lock().unwrap_or_else(|error| error.into_inner()).authorize(
-        pin, request.header("Authorization"), method, request.header("X-HATi-Admin"), Instant::now(),
-    );
-    match access {
-        RequestAccess::Unauthorized => return respond(request, 401, "application/json; charset=utf-8", br#"{"error":"Incorrect admin PIN"}"#),
-        RequestAccess::Locked => return respond(request, 429, "application/json; charset=utf-8", br#"{"error":"Too many attempts; try again in one minute"}"#),
-        RequestAccess::MissingAdminHeader => return respond(request, 403, "application/json; charset=utf-8", br#"{"error":"Missing admin request header"}"#),
-        RequestAccess::Allowed => {}
-    }
-    if request.uri().split('?').next() == Some("/admin/gallery/browse") {
-        return respond(request, 503, "application/json; charset=utf-8",
-            br#"{"error":"Gallery folder browsing requires the HATi Admin EApp"}"#);
-    }
-
-    let uri = request.uri().to_owned();
-    let body = if method == "PUT" {
-        match read_request_body(&mut request, body_limit) {
-            Ok(body) => body,
-            Err((status, message)) => {
-                return respond(
-                    request,
-                    status,
-                    "application/json; charset=utf-8",
-                    format!("{{\"error\":\"{message}\"}}").as_bytes(),
-                );
-            }
-        }
-    } else {
-        Vec::new()
-    };
-    let response = admin_api_request(store, method, &uri, &body);
-    respond(request, response.status, "application/json; charset=utf-8", &response.body)
-}
-
-fn read_request_body(
-    request: &mut Request<&mut EspHttpConnection<'_>>,
-    limit: usize,
-) -> Result<Vec<u8>, (u16, &'static str)> {
-    let length = request.header("Content-Length").ok_or((411, "Content-Length is required"))?;
-    let length = length.parse::<usize>().map_err(|_| (400, "invalid Content-Length"))?;
-    if length > limit {
-        return Err((413, "request body is too large"));
-    }
-
-    let mut body = Vec::with_capacity(length);
-    let mut chunk = [0u8; 512];
-    while body.len() < length {
-        let chunk_len = chunk.len().min(length - body.len());
-        let count = request.read(&mut chunk[..chunk_len]).map_err(|_| (400, "could not read request body"))?;
-        if count == 0 {
-            return Err((400, "request body ended early"));
-        }
-        body.extend_from_slice(&chunk[..count]);
-    }
-    Ok(body)
 }
 
 fn respond(

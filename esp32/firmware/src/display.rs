@@ -10,6 +10,9 @@
 //! * [`Display::present`] schaltet um; wirksam wird das mit dem nächsten
 //!   Bildanfang (VSync) – kein Zerreißen. Damit ist die Bildrate auch auf die
 //!   Bildwiederholrate des Panels begrenzt.
+//!
+//! The LCD-X path retains the composed screen in three scanout buffers.
+//! Application drawing is staged separately by the kernel.
 
 use crate::board::*;
 #[cfg(not(feature = "waveshare-lcd-x"))]
@@ -17,7 +20,7 @@ use crate::hw::zeroed;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use esp_idf_svc::sys::{self, EspError, esp};
-use pudding_core::present::{FrameOwnershipError, FramePin, TripleFrames};
+use pudding_core::present::{FrameOwnershipError, FramePin, ScanoutFrames};
 use std::sync::{Arc, Mutex};
 
 pub const FB_COUNT: usize = 3;
@@ -31,6 +34,13 @@ pub fn psram_framebuffer_bytes() -> usize {
 
 /// Fertig ausgelesene Bilder seit dem Start (Interrupt „refresh done“).
 static REFRESHES: AtomicU32 = AtomicU32::new(0);
+pub const BUFFERLESS_TRACE: bool =
+    cfg!(feature = "waveshare-lcd-x") && option_env!("ESP32OS_BUFFERLOS_TRACE").is_some();
+static TRACE_LAST_REFRESH_US: AtomicU32 = AtomicU32::new(0);
+static TRACE_MAX_REFRESH_GAP_US: AtomicU32 = AtomicU32::new(0);
+static TRACE_MAX_COPY_US: AtomicU32 = AtomicU32::new(0);
+static TRACE_MAX_FLUSH_US: AtomicU32 = AtomicU32::new(0);
+static TRACE_MAX_SUBMIT_US: AtomicU32 = AtomicU32::new(0);
 
 /// Zähler der Bildwechsel des Panels (zum Messen der Wiederholrate).
 pub fn refreshes() -> u32 {
@@ -45,6 +55,13 @@ unsafe extern "C" fn on_refresh_done(
     _edata: *mut sys::esp_lcd_dpi_panel_event_data_t,
     _ctx: *mut c_void,
 ) -> bool {
+    if BUFFERLESS_TRACE {
+        let now = crate::hw::now_us() as u32;
+        let previous = TRACE_LAST_REFRESH_US.swap(now, Ordering::Relaxed);
+        if previous != 0 {
+            TRACE_MAX_REFRESH_GAP_US.fetch_max(now.wrapping_sub(previous), Ordering::Relaxed);
+        }
+    }
     REFRESHES.fetch_add(1, Ordering::Release);
     // Wartende Task sofort wecken (statt 1-ms-Abfrage).
     let t = WARTET.swap(core::ptr::null_mut(), Ordering::AcqRel);
@@ -71,6 +88,85 @@ fn warte_auf_bildwechsel(fertig: impl Fn() -> bool) {
             sys::ulTaskGenericNotifyTake(0, 1, 2);
         }
     }
+}
+
+pub struct DirectTrace {
+    since_us: i64,
+    refreshes: u32,
+    frames: u32,
+    discarded: u32,
+    acquire_us: i64,
+    redraw_us: i64,
+    present_us: i64,
+    last_handoff_us: Option<i64>,
+    handoff_gaps: u32,
+    handoff_min_us: i64,
+    handoff_total_us: i64,
+    handoff_max_us: i64,
+}
+
+impl DirectTrace {
+    pub fn clock() -> i64 {
+        if BUFFERLESS_TRACE { crate::hw::now_us() } else { 0 }
+    }
+
+    pub fn new() -> Self {
+        if BUFFERLESS_TRACE {
+            log::warn!("[DEBUG-cyan] bufferless timing diagnostics enabled");
+        }
+        Self { since_us: Self::clock(), refreshes: refreshes(), frames: 0, discarded: 0,
+            acquire_us: 0, redraw_us: 0, present_us: 0, last_handoff_us: None,
+            handoff_gaps: 0, handoff_min_us: i64::MAX, handoff_total_us: 0, handoff_max_us: 0 }
+    }
+
+    pub fn record(&mut self, acquire_us: i64, redraw_us: i64, present_us: i64, submitted: bool) {
+        if !BUFFERLESS_TRACE { return; }
+        if submitted {
+            self.frames += 1;
+            let now = Self::clock();
+            if let Some(previous) = self.last_handoff_us {
+                let gap = now - previous;
+                self.handoff_gaps += 1;
+                self.handoff_min_us = self.handoff_min_us.min(gap);
+                self.handoff_total_us += gap;
+                self.handoff_max_us = self.handoff_max_us.max(gap);
+            }
+            self.last_handoff_us = Some(now);
+        } else {
+            self.discarded += 1;
+        }
+        self.acquire_us = self.acquire_us.max(acquire_us);
+        self.redraw_us = self.redraw_us.max(redraw_us);
+        self.present_us = self.present_us.max(present_us);
+    }
+
+    pub fn report(&mut self) {
+        if !BUFFERLESS_TRACE { return; }
+        let now = Self::clock();
+        let elapsed = now - self.since_us;
+        if elapsed < 10_000_000 { return; }
+        let counter = refreshes();
+        log::info!(
+            "[DEBUG-cyan] interval_us={} frames={} discarded={} refreshes={} acquire_max_us={} redraw_max_us={} present_max_us={} seed_copy_max_us={} flush_max_us={} submit_max_us={} refresh_gap_max_us={} handoff_gaps={} handoff_gap_min_us={} handoff_gap_avg_us={} handoff_gap_max_us={}",
+            elapsed, self.frames, self.discarded, counter.wrapping_sub(self.refreshes),
+            self.acquire_us, self.redraw_us, self.present_us,
+            TRACE_MAX_COPY_US.swap(0, Ordering::Relaxed),
+            TRACE_MAX_FLUSH_US.swap(0, Ordering::Relaxed),
+            TRACE_MAX_SUBMIT_US.swap(0, Ordering::Relaxed),
+            TRACE_MAX_REFRESH_GAP_US.swap(0, Ordering::Relaxed),
+            self.handoff_gaps,
+            if self.handoff_gaps == 0 { 0 } else { self.handoff_min_us },
+            self.handoff_total_us.checked_div(i64::from(self.handoff_gaps)).unwrap_or(0),
+            self.handoff_max_us,
+        );
+        *self = Self { since_us: now, refreshes: counter, frames: 0, discarded: 0,
+            acquire_us: 0, redraw_us: 0, present_us: 0, last_handoff_us: self.last_handoff_us,
+            handoff_gaps: 0, handoff_min_us: i64::MAX, handoff_total_us: 0, handoff_max_us: 0 };
+    }
+}
+
+fn trace_elapsed_us(start: i64) -> u32 {
+    u32::try_from(DirectTrace::clock().saturating_sub(start)).unwrap_or(u32::MAX)
 }
 
 pub struct Display {
@@ -103,7 +199,7 @@ pub enum DirectDisplayError {
 }
 
 struct DirectTracking {
-    frames: TripleFrames,
+    frames: ScanoutFrames<FB_COUNT>,
     flip: [bool; FB_COUNT],
     zeiger: [Option<Arc<kern::fenster::DirektZeiger>>; FB_COUNT],
     failed: bool,
@@ -114,7 +210,7 @@ struct DirectShared {
     fbs: [usize; FB_COUNT],
 }
 
-/// Shared metadata for direct render and snapshot leases; it owns no pixels.
+/// Shared scanout metadata; pixel storage belongs to the panel driver.
 #[derive(Clone)]
 pub struct DirectDisplay {
     shared: Arc<DirectShared>,
@@ -135,7 +231,7 @@ pub struct DirectSnapshot {
 }
 
 impl DirectDisplay {
-    /// Begin a new frame seeded from the newest coherent submitted frame.
+    /// Reserve a free framebuffer seeded from the newest coherent image.
     pub fn acquire(&self) -> Result<DirectFrame, DirectDisplayError> {
         let (target, source, zeiger) = {
             let mut state = self.shared.frames.lock().map_err(|_| DirectDisplayError::Poisoned)?;
@@ -144,15 +240,17 @@ impl DirectDisplay {
             let (target, source) = state.frames.acquire().map_err(DirectDisplayError::Ownership)?;
             (target, source, state.zeiger[source].clone())
         };
-        // SAFETY: the tracker reserves target exclusively and keeps source
-        // read-only until this lease is submitted or dropped. Both are
-        // distinct, full-size framebuffers owned by the live panel driver.
+        let copy_start = DirectTrace::clock();
+        // SAFETY: target is exclusively reserved; source remains read-only.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 self.shared.fbs[source] as *const u16,
                 self.shared.fbs[target] as *mut u16,
                 LCD_W * LCD_H,
             );
+        }
+        if BUFFERLESS_TRACE {
+            TRACE_MAX_COPY_US.fetch_max(trace_elapsed_us(copy_start), Ordering::Relaxed);
         }
         let mut frame = DirectFrame {
             shared: Arc::clone(&self.shared), index: target, active: true, zeiger: None, zeiger_flip: None,
@@ -178,7 +276,7 @@ impl DirectFrame {
     pub fn pixels(&mut self) -> &mut [u16] {
         assert!(self.active, "direct framebuffer lease already submitted");
         assert!(self.zeiger_flip.is_none(), "direct framebuffer cursor already drawn");
-        // SAFETY: active leases exclusively own this full framebuffer, and
+        // SAFETY: active leases exclusively own this free framebuffer, and
         // the mutable borrow cannot outlive this lease.
         unsafe { core::slice::from_raw_parts_mut(self.shared.fbs[self.index] as *mut u16, LCD_W * LCD_H) }
     }
@@ -208,15 +306,23 @@ impl DirectFrame {
         state.frames.frame_complete(refreshes());
         state.frames.ready_to_submit(self.index).map_err(DirectDisplayError::Ownership)?;
         let fb = self.shared.fbs[self.index] as *mut u16;
-        // SAFETY: the render lease owns this driver framebuffer and no mutable
-        // pixel reference survives this call.
+        let flush_start = DirectTrace::clock();
+        // SAFETY: the tracker reserves this driver framebuffer exclusively.
         unsafe {
-            esp!(sys::esp_cache_msync(fb.cast(), FB_BYTES, crate::hw::CACHE_MSYNC_DIR_C2M as _))
-                .map_err(DirectDisplayError::Driver)?;
+            if let Err(e) = esp!(sys::esp_cache_msync(fb.cast(), FB_BYTES, crate::hw::CACHE_MSYNC_DIR_C2M as _)) {
+                return Err(DirectDisplayError::Driver(e));
+            }
+            if BUFFERLESS_TRACE {
+                TRACE_MAX_FLUSH_US.fetch_max(trace_elapsed_us(flush_start), Ordering::Relaxed);
+            }
+            let submit_start = DirectTrace::clock();
             if let Err(e) = esp!(sys::esp_lcd_panel_draw_bitmap(display.panel, 0, 0, LCD_W as i32, LCD_H as i32, fb.cast())) {
                 // The driver may have accepted the switch before failing.
                 state.failed = true;
                 return Err(DirectDisplayError::Driver(e));
+            }
+            if BUFFERLESS_TRACE {
+                TRACE_MAX_SUBMIT_US.fetch_max(trace_elapsed_us(submit_start), Ordering::Relaxed);
             }
         }
         if let Err(e) = state.frames.submitted(self.index, refreshes()) {
@@ -353,7 +459,7 @@ impl Display {
             };
 
             // 5) Bildspeicher holen und mit der Hintergrundfarbe füllen.
-            let mut fb: [*mut c_void; FB_COUNT] = [core::ptr::null_mut(); FB_COUNT];
+            let mut fb: [*mut c_void; 3] = [core::ptr::null_mut(); 3];
             esp!(sys::esp_lcd_dpi_panel_get_frame_buffer(
                 panel,
                 FB_COUNT as u32,
@@ -361,7 +467,7 @@ impl Display {
                 &mut fb[1] as *mut *mut c_void,
                 &mut fb[2] as *mut *mut c_void,
             ))?;
-            let fbs = fb.map(|p| p as *mut u16);
+            let fbs: [*mut u16; FB_COUNT] = std::array::from_fn(|i| fb[i] as *mut u16);
             for &p in &fbs {
                 core::slice::from_raw_parts_mut(p, LCD_W * LCD_H).fill(fill);
                 esp!(sys::esp_cache_msync(p.cast(), FB_BYTES, crate::hw::CACHE_MSYNC_DIR_C2M as _))?;
@@ -512,6 +618,9 @@ impl Display {
         if self.legacy_used {
             return Err(DirectDisplayError::MixedMode);
         }
+        if let Some(shared) = self.direct.as_ref() {
+            return Ok(DirectDisplay { shared: Arc::clone(shared) });
+        }
         let addresses = self.fbs.map(|p| p as usize);
         for (i, &start) in addresses.iter().enumerate() {
             let Some(end) = start.checked_add(FB_BYTES) else { return Err(DirectDisplayError::InvalidFramebuffer) };
@@ -524,12 +633,15 @@ impl Display {
                 return Err(DirectDisplayError::InvalidFramebuffer);
             }
         }
-        let shared = self.direct.get_or_insert_with(|| Arc::new(DirectShared {
+        let shared = Arc::new(DirectShared {
             frames: Mutex::new(DirectTracking {
-                frames: TripleFrames::default(), flip: [false; FB_COUNT], zeiger: std::array::from_fn(|_| None), failed: false,
+                frames: ScanoutFrames::default(), flip: [false; FB_COUNT],
+                zeiger: std::array::from_fn(|_| None), failed: false,
             }),
             fbs: addresses,
-        }));
-        Ok(DirectDisplay { shared: Arc::clone(shared) })
+        });
+        self.direct = Some(Arc::clone(&shared));
+        log::info!("LCD-X: three scanout framebuffers; no display backbuffer");
+        Ok(DirectDisplay { shared })
     }
 }

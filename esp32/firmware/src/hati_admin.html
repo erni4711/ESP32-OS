@@ -44,6 +44,9 @@
     .gallery-browser { margin: .7rem 0; padding: .8rem; border: 1px solid #71869b; border-radius: .35rem; background: #101820; }
     .gallery-browser-list { max-height: 14rem; overflow-y: auto; }
     .gallery-browser-list button { display: block; width: 100%; margin: .2rem 0; text-align: left; overflow-wrap: anywhere; }
+    .gallery-source-row { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: .75rem; }
+    .gallery-browser-actions { display: flex; flex-wrap: wrap; gap: .3rem; }
+    .gallery-browser-actions button { margin: 0; padding: .4rem .6rem; }
     #gallery-browser-location { overflow-wrap: anywhere; }
     #message { min-height: 1.5em; color: #f0c674; white-space: pre-wrap; }
     .hint { color: #b7c5d2; }
@@ -146,32 +149,35 @@
         <input id="tile-color" type="color" value="#353535">
         <p class="hint">Mapped icons appear on supported tiles when the bitmap font is installed.</p>
         <div id="tile-gallery-fields" hidden>
-          <label for="tile-gallery-source">Gallery source</label>
-          <select id="tile-gallery-source">
-            <option value="0">SD card folder</option>
-            <option value="1">Home Assistant image entity</option>
-            <option value="2">Home Assistant Media folder</option>
-          </select>
+          <div class="gallery-source-row">
+            <label for="tile-gallery-source">Image Source</label>
+            <select id="tile-gallery-source">
+              <option value="0">SD card folder</option>
+              <option value="1">Home Assistant image entity</option>
+              <option value="2">Home Assistant Media Browser folder</option>
+            </select>
+          </div>
           <div id="tile-gallery-sd-fields">
             <label for="tile-gallery-path">SD folder (relative to SD root; blank uses gallery)</label>
             <input id="tile-gallery-path" type="text" placeholder="gallery">
-            <button id="gallery-browse-sd" type="button">Browse SD folders</button>
+            <button id="gallery-browse-sd" type="button" aria-controls="gallery-browser" aria-expanded="false">Browse SD folders</button>
           </div>
           <div id="tile-gallery-media-fields">
-            <label for="tile-gallery-media">Home Assistant Media folder ID</label>
+            <label for="tile-gallery-media">Media Browser Folder (includes subfolders)</label>
             <input id="tile-gallery-media" type="text" placeholder="media-source://media_source/local">
-            <button id="gallery-browse-media" type="button">Browse Media folders</button>
-            <p class="hint">Select or enter a Media folder ID; subfolders are included.</p>
+            <button id="gallery-browse-media" type="button" aria-label="Browse Media folders" aria-controls="gallery-browser" aria-expanded="false">Browse…</button>
           </div>
           <div id="gallery-browser" class="gallery-browser" aria-label="Gallery folder browser" hidden>
             <strong id="gallery-browser-title"></strong>
             <p id="gallery-browser-location" class="hint"></p>
             <p id="gallery-browser-status" role="status" aria-live="polite"></p>
+            <div class="gallery-browser-actions" role="group" aria-label="Folder navigation">
+              <button id="gallery-browser-sources" type="button">Sources</button>
+              <button id="gallery-browser-back" type="button">Back</button>
+              <button id="gallery-browser-use" type="button">Use this folder</button>
+              <button id="gallery-browser-close" type="button">Close</button>
+            </div>
             <div id="gallery-browser-list" class="gallery-browser-list"></div>
-            <button id="gallery-browser-sources" type="button">Sources</button>
-            <button id="gallery-browser-back" type="button">Back</button>
-            <button id="gallery-browser-use" type="button">Use this folder</button>
-            <button id="gallery-browser-close" type="button">Close</button>
           </div>
           <label for="tile-gallery-interval">Slideshow interval (seconds)</label>
           <input id="tile-gallery-interval" type="number" min="1" max="86400">

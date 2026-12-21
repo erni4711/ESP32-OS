@@ -13,19 +13,7 @@ pub mod ftp;
 pub mod ersteinrichtung;
 pub mod gesten;
 #[cfg(feature = "hati")]
-pub mod hati;
-#[cfg(feature = "hati")]
-mod hati_fonts;
-#[cfg(feature = "hati")]
-mod hati_energy;
-#[cfg(feature = "hati")]
-mod hati_camera;
-#[cfg(feature = "hati")]
-pub mod hati_admin_auth;
-#[cfg(feature = "hati")]
 pub mod hati_ha;
-#[cfg(feature = "hati")]
-pub mod hati_live;
 pub mod kalender;
 pub mod malen;
 pub mod konfig;
@@ -615,6 +603,7 @@ impl Spiel for Desktop {
         let v = konfig::LAUTSTAERKE.load(Relaxed);
         if self.lautstaerke != Some(v) {
             self.lautstaerke = Some(v);
+            kern::ton::klick_lautstaerke(v);
             f(AudioCmd::SfxVolume(v));
             f(AudioCmd::MusicVolume(v));
         }
@@ -729,8 +718,7 @@ macro_rules! eintrag {
 }
 
 /// Shell-Programme (ohne C-Programme).
-const SHELL: [kern::ProgrammEintrag;
-    35 + cfg!(all(feature = "hati", not(feature = "experimental-hati-eapps"))) as usize] = [
+const SHELL: [kern::ProgrammEintrag; 35] = [
     eintrag!("@meldung", shell::meldung, 256),
     // Dienste: Spitze am Board (M4, 24.11.) @tastatur 56 KB, @taskbar
     // 54 KB, @menu 56 KB – vorher 512/512/1024 KB; der Browser (10,6 MB am
@@ -792,16 +780,12 @@ const SHELL: [kern::ProgrammEintrag;
     eintrag!("apps", apps::programm, 512),
     // Allocate the photo decoder heap only while a wallpaper is being loaded.
     eintrag!("hintergrundfoto", einstellungen::hintergrundfoto_programm, 6144),
-    #[cfg(all(feature = "hati", not(feature = "experimental-hati-eapps")))]
-    eintrag!("hati", hati::programm, 2048),
 ];
 
 /// Programme des Desktops (statisch eingelinkt): Shell + KolibriOS-C-Programme.
 #[cfg(target_pointer_width = "32")]
 pub static PROGRAMME: &[kern::ProgrammEintrag] = &[
     SHELL[0], SHELL[1], SHELL[2], SHELL[3], SHELL[4], SHELL[5], SHELL[6], SHELL[7], SHELL[8], SHELL[9], SHELL[10], SHELL[11], SHELL[12], SHELL[13], SHELL[14], SHELL[15], SHELL[16], SHELL[17], SHELL[18], SHELL[19], SHELL[20], SHELL[21], SHELL[22], SHELL[23], SHELL[24], SHELL[25], SHELL[26], SHELL[27], SHELL[28], SHELL[29], SHELL[30], SHELL[31], SHELL[32],
-    #[cfg(all(feature = "hati", not(feature = "experimental-hati-eapps")))]
-    SHELL[35],
     SHELL[33],
     SHELL[34],
     eintrag!("absturz_test", kolibri::absturz_test, 128),
@@ -878,8 +862,8 @@ pub fn anwendungen() -> Vec<shell::Anwendung> {
     let a = |programm, titel, titel_de, symbol, auf_desktop| shell::Anwendung { programm, titel, titel_de, symbol, auf_desktop };
     let mut v = vec![a("info", "Info", "Info", 113, true), a("dateimanager", "Files", "Dateien", 0, true), a("einstellungen", "Settings", "Einstellungen", 5, true), a("notizen", "Notes", "Notizen", 9, true), a("rechner", "Calculator", "Rechner", 4, true), a("uhr", "Clock", "Uhr", 119, true), a("kalender", "Calendar", "Kalender", 52, true), a("musik", "Music", "Musik", 65, true), a("wetter", "Weather", "Wetter", 128, true), a("appstore", "App store", "App-Store", 50, false)];
     v.push(a("apps", "Storage apps", "Apps vom Speicher", 50, false));
-    #[cfg(all(feature = "hati", not(feature = "experimental-hati-eapps")))]
-    v.push(a("hati", "HATi preview", "HATi-Vorschau", 131, false));
+    #[cfg(feature = "experimental-hati-eapps")]
+    v.push(a("@hati-desktop", "HATi Desktop", "HATi Desktop", 131, true));
     if cfg!(target_pointer_width = "32") {
         if konfig::BROWSER_AKTIV.load(core::sync::atomic::Ordering::Relaxed) {
             v.push(a("browser", "Browser", "Browser", 125, true));

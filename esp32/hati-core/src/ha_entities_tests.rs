@@ -57,6 +57,22 @@ fn subscription_applies_initial_changes_removal_and_recreation_in_order() {
 }
 
 #[test]
+fn render_version_ignores_unrelated_and_duplicate_messages_but_tracks_removal() {
+    let mut cache = subscription();
+    subscribed(&mut cache);
+    let initial = br#"{"id":9,"type":"event","event":{"a":{"light.room":{"s":"on"}}}}"#;
+    cache.ingest(4, 2, initial).unwrap();
+    let version = cache.state_version();
+    cache.ingest(4, 2, initial).unwrap();
+    cache.ingest(4, 3, br#"{"id":15,"type":"result","success":true}"#).unwrap();
+    assert_eq!(cache.state_version(), version);
+    cache.ingest(4, 4, br#"{"id":9,"type":"event","event":{"r":["light.room"]}}"#).unwrap();
+    assert!(cache.state().is_none());
+    assert_ne!(cache.state_version(), version);
+    assert_ne!(cache.state_version(), EntitySubscription::new(5, 9, "light.room").unwrap().state_version());
+}
+
+#[test]
 fn raw_entity_accounting_matches_serialized_json() {
     let controls: String = (0u8..=31).map(char::from).collect();
     for state in ["", "on", "ü\n\u{0001}\"\\\t\r\u{0008}\u{000c}", &controls] {

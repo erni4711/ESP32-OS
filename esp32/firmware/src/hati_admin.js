@@ -94,6 +94,8 @@
         const old = galleryBrowser;
         galleryBrowser = null;
         byId("gallery-browser").hidden = true;
+        byId("gallery-browse-sd").setAttribute("aria-expanded", "false");
+        byId("gallery-browse-media").setAttribute("aria-expanded", "false");
         return old && !old.selecting ? releaseGalleryBrowser(old) : Promise.resolve();
       }
 
@@ -165,6 +167,7 @@
         const state = { source, token: null, stack: [], busy: true, failed: false, selecting: false };
         galleryBrowser = state;
         byId("gallery-browser").hidden = false;
+        byId(source === "sd" ? "gallery-browse-sd" : "gallery-browse-media").setAttribute("aria-expanded", "true");
         byId("gallery-browser-title").textContent = source === "sd" ? "SD card folders" : "Home Assistant Media sources";
         byId("gallery-browser-sources").textContent = source === "sd" ? "SD root" : "Sources";
         byId("gallery-browser-location").textContent = "/";

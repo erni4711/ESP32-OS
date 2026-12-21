@@ -218,6 +218,34 @@ pub enum Source<'a> {
     MediaFolder(&'a str),
 }
 
+pub enum OwnedSource {
+    SdFolder(String),
+    ImageEntity(String),
+    MediaFolder(String),
+}
+
+impl OwnedSource {
+    pub fn new(source: Source<'_>) -> Result<Self, Error> {
+        let value = match source { Source::SdFolder(s) | Source::ImageEntity(s) | Source::MediaFolder(s) => s };
+        let mut owned = String::new();
+        owned.try_reserve_exact(value.len()).map_err(|_| Error::NoMemory)?;
+        owned.push_str(value);
+        Ok(match source {
+            Source::SdFolder(_) => Self::SdFolder(owned),
+            Source::ImageEntity(_) => Self::ImageEntity(owned),
+            Source::MediaFolder(_) => Self::MediaFolder(owned),
+        })
+    }
+
+    pub fn as_source(&self) -> Source<'_> {
+        match self {
+            Self::SdFolder(s) => Source::SdFolder(s),
+            Self::ImageEntity(s) => Source::ImageEntity(s),
+            Self::MediaFolder(s) => Source::MediaFolder(s),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Settings<'a> {
     pub source: Source<'a>,

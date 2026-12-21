@@ -25,7 +25,6 @@ pub enum CatalogError {
 }
 
 /// Keep catalog ownership scoped, including when scanning or the consumer fails.
-#[cfg(test)]
 pub fn with_catalog<T, W, R>(
     client: &mut MediaClient<T>, wait: &mut W, epoch: u64, root: &str,
     consume: impl FnOnce(&mut MediaClient<T>, &mut W, u32, usize) -> Result<R, FetchError>,

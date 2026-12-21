@@ -1,7 +1,8 @@
 //! ESP32-OS: Board-Plattform des Kerns (FreeRTOS).
 //!
 //! * Faden-Kontext im FreeRTOS-TLS-Zeiger `TLS_INDEX` (pthread benutzt andere).
-//! * Programm-Tasks statisch erzeugt: Stapel im Heap des Programms (PSRAM),
+//! * Programm-Tasks statisch erzeugt: Stapel im Prozess-Heap (PSRAM; optional
+//!   PID-eigene Belegung im globalen Heap fuer native Apps),
 //!   Task-Kopf (TCB) im internen RAM. Ein Faden endet, indem er sich selbst
 //!   anhält (`vTaskSuspend(NULL)`); der Aufräumer löscht den angehaltenen
 //!   Task (`vTaskDelete` – sofort, weil er nicht läuft) und gibt danach TCB
@@ -45,7 +46,8 @@ extern "C" fn trampolin(arg: *mut c_void) {
 
 fn starten(name: &str, stapel: usize, heap: &Heap, fd: usize) -> Option<usize> {
     let stapel = stapel.max(8 * 1024) & !15;
-    let st = heap.alloc(stapel, 16);
+    // SAFETY: live context supplied by the kernel for this task.
+    let st = unsafe { kern::prozess::stapel_holen(fd, heap, stapel) };
     if st.is_null() {
         return None;
     }
@@ -58,8 +60,8 @@ fn starten(name: &str, stapel: usize, heap: &Heap, fd: usize) -> Option<usize> {
     }
     .cast::<sys::StaticTask_t>();
     if tcb.is_null() {
-        // SAFETY: st stammt aus diesem Heap.
-        unsafe { heap.free(st) };
+        // SAFETY: st stammt aus stapel_holen fuer diesen Prozess.
+        unsafe { kern::prozess::stapel_frei(heap, st) };
         return None;
     }
     let mut cname = [0u8; 16];
@@ -84,7 +86,7 @@ fn starten(name: &str, stapel: usize, heap: &Heap, fd: usize) -> Option<usize> {
         // SAFETY: Task wurde nicht erzeugt, alles wieder frei.
         unsafe {
             sys::heap_caps_free(tcb.cast());
-            heap.free(st);
+            kern::prozess::stapel_frei(heap, st);
         }
         return None;
     }
@@ -124,7 +126,7 @@ fn freigeben(g: usize) {
     unsafe {
         sys::vTaskDelete(g.handle);
         sys::heap_caps_free(g.tcb.cast());
-        (*g.heap).free(g.stapel);
+        kern::prozess::stapel_frei(&*g.heap, g.stapel);
     }
 }
 
@@ -170,7 +172,7 @@ fn fortsetzen(g: usize) {
 /// WLAN, Kern) – zu knapp für neue Fenster und Notzuteilungen.
 static POOL: std::sync::Mutex<Option<kern::bereichspool::Pool>> = std::sync::Mutex::new(None);
 const POOL_RESERVE: usize = 6 * 1024 * 1024;
-const POOL_MIN: usize = 8 * 1024 * 1024;
+const POOL_MIN: usize = if cfg!(feature = "waveshare-lcd-x") { 2 * 1024 * 1024 } else { 8 * 1024 * 1024 };
 /// So viel grösster freier PSRAM-Block bleibt dem System, wenn ein Bereich
 /// am Pool vorbei aus dem System-Heap kommt.
 const RUECKFALL_RESERVE: usize = 2 * 1024 * 1024;
@@ -211,6 +213,8 @@ pub fn pool_anlegen() {
     };
     let browser_an = desktop::konfig::BROWSER_AKTIV.load(core::sync::atomic::Ordering::Relaxed);
     let groesse = kern::bereichspool::reservierung(block, POOL_RESERVE + extra_reserve, browser_an);
+    // LCD-X reserviert genau 2 MiB; weitere Programmbereiche nutzen den System-Rueckfall.
+    let groesse = if cfg!(feature = "waveshare-lcd-x") { groesse.min(POOL_MIN) } else { groesse };
     if groesse < POOL_MIN {
         log::warn!("Programm-Pool: PSRAM-Block nur {} KB – ohne Pool", block / 1024);
         return;
@@ -277,6 +281,14 @@ pub static BOARD: Plattform = Plattform {
     panik_beendet_task: true,
     system_frei,
     system_frei_gesamt,
+    #[cfg(feature = "native-global-heap")]
+    native_heap_alloc: |layout| unsafe {
+        sys::heap_caps_aligned_alloc(
+            layout.align(), layout.size(), sys::MALLOC_CAP_SPIRAM | sys::MALLOC_CAP_8BIT,
+        ).cast()
+    },
+    #[cfg(feature = "native-global-heap")]
+    native_heap_free: |pointer, _| unsafe { sys::heap_caps_free(pointer.cast()) },
     intern_frei,
 };
 

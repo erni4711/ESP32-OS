@@ -163,7 +163,7 @@ pub fn system_belegt() -> isize {
     SYSTEM_BYTES.load(Ordering::Relaxed)
 }
 
-fn system_zaehlen(p: *mut u8, n: usize) -> *mut u8 {
+pub(crate) fn system_zaehlen(p: *mut u8, n: usize) -> *mut u8 {
     if !p.is_null() {
         SYSTEM_BYTES.fetch_add(n as isize, Ordering::Relaxed);
         #[cfg(not(target_os = "espidf"))]
@@ -172,6 +172,14 @@ fn system_zaehlen(p: *mut u8, n: usize) -> *mut u8 {
         spur::pc_belegt(p, n);
     }
     p
+}
+
+pub(crate) fn system_frei_zaehlen(_p: *mut u8, n: usize) {
+    SYSTEM_BYTES.fetch_sub(n as isize, Ordering::Relaxed);
+    #[cfg(not(target_os = "espidf"))]
+    spur::frei(_p);
+    #[cfg(not(target_os = "espidf"))]
+    spur::pc_frei(_p);
 }
 
 /// Q4 (nur PC-Tests): Belegungen im System-Heap mit Backtrace, um zu
@@ -270,6 +278,12 @@ pub struct KernAlloc;
 unsafe impl GlobalAlloc for KernAlloc {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         if let Some((h, f)) = programm_heap() {
+            #[cfg(feature = "native-global-heap")]
+            let p = match crate::prozess::eigener_global_heap() {
+                Some(heap) => heap.alloc(l),
+                None => h.alloc(l.size(), l.align()),
+            };
+            #[cfg(not(feature = "native-global-heap"))]
             let p = h.alloc(l.size(), l.align());
             if !p.is_null() {
                 return p;
@@ -346,12 +360,10 @@ unsafe impl GlobalAlloc for KernAlloc {
                 }
             }
             None => {
+                #[cfg(feature = "native-global-heap")]
+                if crate::native_heap::free(p, None) { return; }
                 not_austragen(p);
-                SYSTEM_BYTES.fetch_sub(l.size() as isize, Ordering::Relaxed);
-                #[cfg(not(target_os = "espidf"))]
-                spur::frei(p);
-                #[cfg(not(target_os = "espidf"))]
-                spur::pc_frei(p);
+                system_frei_zaehlen(p, l.size());
                 // SAFETY: p stammt aus dem System-Heap.
                 unsafe { System.dealloc(p, l) }
             }

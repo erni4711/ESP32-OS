@@ -1,4 +1,4 @@
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 use hati_core::gallery_frame::{self, Image, MemoryError, MemoryStage, Receiver, Request};
 use hati_core::{gallery, gallery_worker::{self, Message}, grid::Grid, layout::layout_tiles};
 
@@ -30,7 +30,7 @@ struct Start {
     generation: u64,
     viewport: (u16, u16),
     interval: u32,
-    folder: String,
+    source: gallery::OwnedSource,
     sent: bool,
 }
 
@@ -54,7 +54,7 @@ impl Worker {
 
     pub fn configure(&mut self, previews: &mut Previews, grid: &Grid, width: i32, height: i32) -> Result<(), Error> {
         let count = layout_tiles(grid, width, height).into_iter().filter(|tile| {
-            matches!(gallery::settings(tile.data), Ok(gallery::Settings { source: gallery::Source::SdFolder(_), .. }))
+            gallery::settings(tile.data).is_ok()
         }).count();
         let mut starts = Vec::new();
         starts.try_reserve_exact(count).map_err(|_| Error::NoMemory)?;
@@ -63,7 +63,7 @@ impl Worker {
             let budget = gallery_worker::MAX_PREVIEW_PIXELS / count;
             if budget == 0 { return Err(Error::NoMemory); }
             for tile in layout_tiles(grid, width, height) {
-                let Ok(gallery::Settings { source: gallery::Source::SdFolder(folder), interval_seconds }) =
+                let Ok(gallery::Settings { source, interval_seconds }) =
                     gallery::settings(tile.data) else { continue };
                 let w = u32::try_from(tile.rect.width).map_err(|_| Error::Invalid)?;
                 let h = u32::try_from(tile.rect.height).map_err(|_| Error::Invalid)?;
@@ -76,15 +76,12 @@ impl Worker {
                     u16::try_from(w.div_ceil(divisor)).map_err(|_| Error::Invalid)?,
                     u16::try_from(h.div_ceil(divisor)).map_err(|_| Error::Invalid)?,
                 );
-                let mut path = String::new();
-                path.try_reserve_exact(folder.len()).map_err(|_| Error::NoMemory)?;
-                path.push_str(folder);
-                let message = Message::StartSd { generation, width: viewport.0, height: viewport.1,
-                    interval: interval_seconds, folder: &path };
+                let source = gallery::OwnedSource::new(source).map_err(|_| Error::NoMemory)?;
+                let message = Self::start_message(generation, viewport, interval_seconds, source.as_source());
                 if gallery_worker::encode(message, &mut [0; esp32os_app::IPC_MAX_PAYLOAD]).is_none() {
                     return Err(Error::Invalid);
                 }
-                starts.push(Start { tile: tile.index, generation, viewport, interval: interval_seconds, folder: path, sent: false });
+                starts.push(Start { tile: tile.index, generation, viewport, interval: interval_seconds, source, sent: false });
                 generation = generation.checked_add(1).ok_or(Error::Invalid)?;
             }
         }
@@ -119,9 +116,11 @@ impl Worker {
     pub fn fullscreen_start(&self, generation: u64, index: u32, bytes: &mut [u8]) -> Result<usize, Error> {
         if !self.opening(generation) { return Err(Error::Invalid); }
         let start = self.starts.iter().find(|start| start.generation == generation).ok_or(Error::Invalid)?;
-        gallery_worker::encode(Message::FullscreenStart {
-            generation, index, interval: start.interval, folder: &start.folder,
-        }, bytes).ok_or(Error::Invalid)
+        let message = match start.source.as_source() {
+            gallery::Source::SdFolder(folder) => Message::FullscreenStart { generation, index, interval: start.interval, folder },
+            source => Message::FullscreenHa { generation, index, interval: start.interval, source },
+        };
+        gallery_worker::encode(message, bytes).ok_or(Error::Invalid)
     }
 
     pub fn resume(&mut self, generation: u64, index: u32) -> Result<(), Error> {
@@ -144,14 +143,18 @@ impl Worker {
         } else if let Some((generation, index)) = self.resume {
             Message::Resume { generation, index }
         } else if let Some(start) = self.starts.iter().find(|start| !start.sent) {
-            Message::StartSd {
-                generation: start.generation, width: start.viewport.0, height: start.viewport.1,
-                interval: start.interval, folder: &start.folder,
-            }
+            Self::start_message(start.generation, start.viewport, start.interval, start.source.as_source())
         } else if let Some(generation) = self.opening.filter(|_| !self.open_sent) {
             Message::Open { generation }
         } else { return Ok(None); };
         Ok(Some(gallery_worker::encode(message, bytes).ok_or(Error::Invalid)?))
+    }
+
+    fn start_message(generation: u64, viewport: (u16, u16), interval: u32, source: gallery::Source<'_>) -> Message<'_> {
+        match source {
+            gallery::Source::SdFolder(folder) => Message::StartSd { generation, width: viewport.0, height: viewport.1, interval, folder },
+            source => Message::StartHa { generation, width: viewport.0, height: viewport.1, interval, source },
+        }
     }
 
     pub fn accepted(&mut self) {
@@ -282,6 +285,26 @@ mod tests {
         assert_eq!(send(&mut previews, 9, Request::Begin(frame)), Ok(false));
         previews.clear();
         previews.register(10, 0, 5, (2, 2), 16).unwrap();
+    }
+
+    #[test]
+    fn worker_configures_sd_entity_and_media_tiles_with_one_shared_pixel_budget() {
+        let grid = Grid::from_json(br#"[
+            {"type":22,"gallery_path":"photos","col":0,"row":0},
+            {"type":22,"gallery_source":1,"entity_id":"camera.garden","col":1,"row":0},
+            {"type":22,"gallery_source":2,"gallery_media_folder":"media-source://photos","col":2,"row":0}
+        ]"#).unwrap();
+        let mut previews = Previews::new(256 * 1024);
+        let mut worker = Worker::new(7);
+        worker.configure(&mut previews, &grid, 1280, 800).unwrap();
+        worker.ready = true;
+        let mut bytes = [0; esp32os_app::IPC_MAX_PAYLOAD];
+        for _ in 0..3 {
+            assert!(worker.next(&mut bytes).unwrap().is_some(), "every Gallery source needs a preview");
+            worker.accepted();
+        }
+        assert_eq!(worker.next(&mut bytes), Ok(None));
+        assert!(previews.reserved <= gallery_worker::MAX_PREVIEW_PIXELS * 4);
     }
 
     #[test]

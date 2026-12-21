@@ -73,6 +73,7 @@ struct MediaState {
     has_folders: bool,
     folder_depth: usize,
     rebased_to: Option<u32>,
+    acquire_busy_once: bool,
 }
 
 static MEDIA: Mutex<Option<MediaState>> = Mutex::new(None);
@@ -105,6 +106,7 @@ static FULLSCREEN_TEST: Mutex<bool> = Mutex::new(false);
 static FOREIGN_MESSAGE: Mutex<bool> = Mutex::new(false);
 static DISCONNECT_ON_EVENT: Mutex<bool> = Mutex::new(false);
 static DESKTOP_DISCONNECTED: Mutex<bool> = Mutex::new(false);
+static WATCHED_PEERS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 unsafe extern "C" fn window(_: i32, _: i32, _: u32, _: u32, _: *const u8, _: u32) -> i32 {
     (320 << 16) | 240
@@ -287,8 +289,9 @@ unsafe extern "C" fn ipc_unpublish() -> i32 {
     if let Some(media) = MEDIA.lock().unwrap().as_mut() { media.unpublishes += 1; }
     0
 }
-unsafe extern "C" fn ipc_discover(_: *const u8, _: u32, _: u32, peer: *mut u32) -> i32 {
-    unsafe { peer.write(42); }
+unsafe extern "C" fn ipc_discover(name: *const u8, len: u32, _: u32, peer: *mut u32) -> i32 {
+    let name = unsafe { core::slice::from_raw_parts(name, len as usize) };
+    unsafe { peer.write(if name == b"hati.documents.experimental" { 43 } else { 42 }); }
     0
 }
 unsafe extern "C" fn ipc_request(peer: u32, id: u32, _: u32, data: *const u8, length: u32) -> i32 {
@@ -301,7 +304,9 @@ unsafe extern "C" fn ipc_request(peer: u32, id: u32, _: u32, data: *const u8, le
     let mut status = 0;
     let mut body = Vec::new();
     match op {
-        gallery::MEDIA_ACQUIRE => {}
+        gallery::MEDIA_ACQUIRE => {
+            if core::mem::take(&mut media.acquire_busy_once) { status = Error::BUSY.0; }
+        }
         gallery::MEDIA_RELEASE => media.releases += 1,
         gallery::MEDIA_STATUS => {
             body.extend_from_slice(&[2]);
@@ -411,6 +416,13 @@ unsafe extern "C" fn ipc_event(_: u32, bytes: *const u8, length: u32) -> i32 {
             worker.incoming.push_back(command);
         }
     }
+    if matches!(hati_core::gallery_worker::decode(&data), Some(hati_core::gallery_worker::Message::Failure { .. }))
+        && worker.published == 0 && *HANDOFF.lock().unwrap() {
+        let mut command = vec![0; esp32os_app::IPC_MAX_PAYLOAD];
+        let length = hati_core::gallery_worker::encode(hati_core::gallery_worker::Message::Open { generation: 1 }, &mut command).unwrap();
+        command.truncate(length);
+        worker.incoming.push_back(command);
+    }
     if matches!(hati_core::gallery_worker::decode(&data), Some(hati_core::gallery_worker::Message::Selection { generation: 1, index: 0 }))
         && core::mem::take(&mut *HANDOFF.lock().unwrap()) {
         let mut command = vec![0; esp32os_app::IPC_MAX_PAYLOAD];
@@ -437,12 +449,14 @@ unsafe extern "C" fn ipc_receive(message: *mut raw::IpcMessage, data: *mut u8, _
             media.expose_event = true;
             return Error::EMPTY.0;
         }
-        let Some((info, bytes)) = media.incoming.pop_front() else { return Error::EMPTY.0 };
-        unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
-            message.write(info);
+        if let Some((info, bytes)) = media.incoming.pop_front() {
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
+                message.write(info);
+            }
+            return 0;
         }
-        return 0;
+        if WORKER.lock().unwrap().is_none() { return Error::EMPTY.0; }
     }
     if core::mem::take(&mut *DESKTOP_DISCONNECTED.lock().unwrap()) {
         unsafe {
@@ -477,7 +491,18 @@ unsafe extern "C" fn ipc_receive(message: *mut raw::IpcMessage, data: *mut u8, _
     0
 }
 unsafe extern "C" fn ipc_cancel(_: u32) -> i32 { 0 }
-unsafe extern "C" fn ipc_watch(_: u32) -> i32 { 0 }
+unsafe extern "C" fn ipc_watch(peer: u32) -> i32 {
+    let mut peers = WATCHED_PEERS.lock().unwrap();
+    if peers.contains(&peer) { return Error::BUSY.0; }
+    peers.push(peer);
+    0
+}
+unsafe extern "C" fn ipc_unwatch(peer: u32) -> i32 {
+    let mut peers = WATCHED_PEERS.lock().unwrap();
+    let Some(index) = peers.iter().position(|watched| *watched == peer) else { return Error::NO_PEER.0 };
+    peers.remove(index);
+    0
+}
 static IPC_V1: IpcV1 = IpcV1 {
     version: 1, struct_size: core::mem::size_of::<IpcV1>() as u32,
     publish: ipc_publish, unpublish: ipc_unpublish, discover: ipc_discover,
@@ -489,7 +514,7 @@ static IPC: IpcV2 = IpcV2 {
         publish: ipc_publish, unpublish: ipc_unpublish, discover: ipc_discover,
         request: ipc_request, reply: ipc_reply, event: ipc_event, receive: ipc_receive, cancel: ipc_cancel,
     },
-    watch: ipc_watch, unwatch: ipc_watch,
+    watch: ipc_watch, unwatch: ipc_unwatch,
 };
 unsafe extern "C" fn get_interface(id: u32, version: u32, out: *mut *const c_void) -> i32 {
     let pointer = match (id, version) {
@@ -512,6 +537,7 @@ fn launch() -> i32 {
 }
 
 fn launch_with_arguments(arguments: &str) -> i32 {
+    WATCHED_PEERS.lock().unwrap().clear();
     let extension = DiscoveryExtension {
         font: FontExtension {
             base: Api {
@@ -622,6 +648,7 @@ fn media_state(bytes: &'static [u8]) -> MediaState {
         root: "media-source://media_source/local", offset: 0, stops: 0, catalog_stops: 0,
         releases: 0, unpublishes: 0, fail_eof: false, delay_read: false, delay_eof: false,
         eof_requested: false, expose_event: false, has_folders: false, folder_depth: 0, rebased_to: None,
+        acquire_busy_once: false,
     }
 }
 
@@ -1004,6 +1031,131 @@ fn worker_publishes_an_sd_png_after_ipc_backpressure() {
     assert!(!image.pixels.is_empty());
     assert_eq!(image.pixels.len(), usize::from(image.frame.width) * usize::from(image.frame.height) * 2);
     assert_eq!(STATE.lock().unwrap().as_ref().unwrap().closes, 1);
+}
+
+#[test]
+fn worker_fetches_ha_sources_without_a_window_and_resumes_the_fullscreen_selection() {
+    use hati_core::{gallery::Source, gallery_frame::{self, MemoryStage, Receiver}, gallery_worker::{self, Message}};
+    let _guard = TEST_LOCK.lock().unwrap();
+    for (source, bytes, handoff, fail_eof) in [
+        (Source::ImageEntity("camera.garden"), PNG, false, false),
+        (Source::MediaFolder("media-source://media_source/local"), BASELINE_JPEG, true, false),
+        (Source::ImageEntity("camera.garden"), ANIMATED_GIF, false, false),
+        (Source::MediaFolder("media-source://media_source/local"), PNG, false, true),
+    ] {
+        let mut state = media_ui_state();
+        state.events.clear();
+        *STATE.lock().unwrap() = Some(state);
+        let mut media = media_state(bytes);
+        media.fail_eof = fail_eof;
+        if handoff { media.second_bytes = Some(PNG); }
+        *MEDIA.lock().unwrap() = Some(media);
+        *TEMP.lock().unwrap() = None;
+        let mut start = vec![0; esp32os_app::IPC_MAX_PAYLOAD];
+        let size = gallery_worker::encode(Message::StartHa { generation: 1, width: 20, height: 20, interval: 60, source }, &mut start).unwrap();
+        start.truncate(size);
+        *HANDOFF.lock().unwrap() = handoff;
+        *WORKER.lock().unwrap() = Some(WorkerState {
+            incoming: VecDeque::from(vec![start]), outgoing: Vec::new(), busy_once: true,
+            published: 0, expected_published: if handoff || bytes == ANIMATED_GIF { 2 } else { 1 },
+            stop_on_failure: fail_eof, fail_at_ms: None, read_indices: Vec::new(), read_limit: 64,
+            open_handles: 0, peak_handles: 0,
+        });
+        assert_eq!(launch_with_arguments("--preview-worker"), 0);
+        let worker = WORKER.lock().unwrap().take().unwrap();
+        let media = MEDIA.lock().unwrap().take().unwrap();
+        assert_eq!(STATE.lock().unwrap().as_ref().unwrap().draws, 0, "previews must not draw fullscreen");
+        assert_eq!(media.releases, if handoff { 2 } else { 1 });
+        assert_eq!(media.stops, media.releases);
+        assert_eq!(media.catalog_stops, if matches!(source, Source::MediaFolder(_)) { media.releases } else { 0 });
+        let mut receiver = Receiver::new(MemoryStage::new(20 * 20 * 4), 7, 1, (20, 20)).unwrap();
+        for wire in &worker.outgoing {
+            if gallery_frame::decode(wire).is_some() { receiver.receive(7, wire).unwrap(); }
+        }
+        if fail_eof {
+            assert!(receiver.stage().visible().is_none());
+            assert_eq!(worker.published, 0);
+        } else {
+            assert!(receiver.stage().visible().is_some());
+        }
+        if handoff {
+            assert_eq!(media.fetch_indices, [0, 1]);
+            assert!(worker.outgoing.iter().any(|wire| gallery_worker::decode(wire)
+                == Some(Message::Selection { generation: 1, index: 0 })));
+        }
+        if bytes == ANIMATED_GIF { assert_eq!(TEMP.lock().unwrap().as_ref().unwrap().closes, 1); }
+        *TEMP.lock().unwrap() = None;
+    }
+}
+
+#[test]
+fn worker_opens_a_busy_preview_and_retries_after_fullscreen() {
+    use hati_core::{gallery::Source, gallery_worker::{self, Message}};
+    let _guard = TEST_LOCK.lock().unwrap();
+    let mut state = media_ui_state();
+    state.events.clear();
+    *STATE.lock().unwrap() = Some(state);
+    let mut media = media_state(PNG);
+    media.acquire_busy_once = true;
+    media.second_bytes = Some(PNG);
+    *MEDIA.lock().unwrap() = Some(media);
+    let mut start = vec![0; esp32os_app::IPC_MAX_PAYLOAD];
+    let size = gallery_worker::encode(Message::StartHa {
+        generation: 1, width: 20, height: 20, interval: 60,
+        source: Source::MediaFolder("media-source://media_source/local"),
+    }, &mut start).unwrap();
+    start.truncate(size);
+    *HANDOFF.lock().unwrap() = true;
+    *WORKER.lock().unwrap() = Some(WorkerState {
+        incoming: VecDeque::from(vec![start]), outgoing: Vec::new(), busy_once: false,
+        published: 0, expected_published: 1, stop_on_failure: false, fail_at_ms: None,
+        read_indices: Vec::new(), read_limit: 64, open_handles: 0, peak_handles: 0,
+    });
+    let result = launch_with_arguments("--preview-worker");
+    let worker = WORKER.lock().unwrap().take().unwrap();
+    let media = MEDIA.lock().unwrap().take().unwrap();
+    *HANDOFF.lock().unwrap() = false;
+    assert!(worker.outgoing.iter().any(|wire| gallery_worker::decode(wire)
+        == Some(Message::Failure { generation: 1, error: Error::BUSY.0 })));
+    assert!(worker.outgoing.iter().any(|wire| gallery_worker::decode(wire)
+        == Some(Message::Selection { generation: 1, index: 0 })),
+        "touch must open fullscreen even when the preview has not loaded");
+    assert_eq!(result, 0);
+    assert_eq!(worker.published, 1);
+    assert_eq!(media.fetch_indices, [1]);
+    assert_eq!(media.releases, 1);
+}
+
+#[test]
+fn ha_fullscreen_opens_the_preview_selection_and_reports_the_final_selection() {
+    use hati_core::{gallery::Source, gallery_worker::{self, Message}};
+    let _guard = TEST_LOCK.lock().unwrap();
+    let mut state = media_ui_state();
+    state.events = VecDeque::from(vec![(button_event(NEXT), 0), (button_event(CLOSE), 0)]);
+    *STATE.lock().unwrap() = Some(state);
+    let mut media = media_state(BASELINE_JPEG);
+    media.second_bytes = Some(PNG);
+    *MEDIA.lock().unwrap() = Some(media);
+    let mut start = vec![0; esp32os_app::IPC_MAX_PAYLOAD];
+    let size = gallery_worker::encode(Message::FullscreenHa {
+        generation: 7, index: 1, interval: 60, source: Source::MediaFolder("media-source://media_source/local"),
+    }, &mut start).unwrap();
+    start.truncate(size);
+    *FULLSCREEN_TEST.lock().unwrap() = true;
+    *WORKER.lock().unwrap() = Some(WorkerState {
+        incoming: VecDeque::from(vec![start]), outgoing: Vec::new(), busy_once: false,
+        published: 0, expected_published: usize::MAX, stop_on_failure: false, fail_at_ms: None,
+        read_indices: Vec::new(), read_limit: 64, open_handles: 0, peak_handles: 0,
+    });
+    assert_eq!(launch_with_arguments("--fullscreen-worker"), 0);
+    *FULLSCREEN_TEST.lock().unwrap() = false;
+    let worker = WORKER.lock().unwrap().take().unwrap();
+    let media = MEDIA.lock().unwrap().take().unwrap();
+    assert_eq!(media.fetch_indices, [1, 0]);
+    assert_eq!(media.releases, 1);
+    assert_eq!(media.catalog_stops, 1);
+    assert_eq!(media.unpublishes, 0, "fullscreen IPC endpoint belongs to the handoff link");
+    assert_eq!(gallery_worker::decode(worker.outgoing.last().unwrap()), Some(Message::Selection { generation: 7, index: 0 }));
 }
 
 #[test]

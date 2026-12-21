@@ -48,6 +48,8 @@ pub struct Faden {
     /// Faden-Kennung (KolibriOS TID); beim Hauptfaden = PID.
     pub tid: u32,
     pub heap: *const Heap,
+    #[cfg(feature = "native-global-heap")]
+    global_heap: Option<std::sync::Arc<crate::native_heap::Shared>>,
     /// > 0, solange Kern-Code auf diesem Faden läuft (belegt dann aus dem
     /// System). Atomar: das Zwangsbeenden liest es von einem anderen Faden.
     pub im_kern: AtomicU32,
@@ -100,6 +102,8 @@ struct Prozess {
     basis: *mut u8,
     laenge: usize,
     heap: *const Heap,
+    #[cfg(feature = "native-global-heap")]
+    global_heap: Option<crate::native_heap::Owned>,
     faeden: u32,
     soll_enden: bool,
     /// Fäden des Programms: Task-Griff (sobald erzeugt), schon beendet?
@@ -538,9 +542,16 @@ fn starte_kleiner(e: &'static ProgrammEintrag, argumente: &str) -> Option<Result
 pub const START_RESERVE: usize = 512 * 1024;
 
 fn starte_mit_einmal(e: &'static ProgrammEintrag, argumente: &str, heap_kb: usize) -> Result<u32, StartFehler> {
+    starte_mit_heapmodus(e, argumente, heap_kb, crate::native::global_heap(e))
+}
+
+fn starte_mit_heapmodus(
+    e: &'static ProgrammEintrag, argumente: &str, heap_kb: usize, global_heap: bool,
+) -> Result<u32, StartFehler> {
     kern_abschnitt(|| {
         let k = kern();
-        let laenge = (heap_kb + e.stapel_kb) * 1024 + MIN_BEREICH + 4096;
+        let arena_kb = if global_heap { 0 } else { heap_kb + e.stapel_kb };
+        let laenge = arena_kb * 1024 + MIN_BEREICH + 4096;
         let basis = (k.pl.bereich_holen)(laenge);
         if basis.is_null() {
             return Err(StartFehler::KeinSpeicher);
@@ -559,6 +570,8 @@ fn starte_mit_einmal(e: &'static ProgrammEintrag, argumente: &str, heap_kb: usiz
             basis,
             laenge,
             heap,
+            #[cfg(feature = "native-global-heap")]
+            global_heap: global_heap.then(crate::native_heap::Owned::new),
             faeden: 0,
             soll_enden: false,
             faeden_liste: Vec::new(),
@@ -626,23 +639,55 @@ pub(crate) enum Start {
     Faden(Box<dyn FnOnce() + Send>),
 }
 
+/// PSRAM stack allocation for a platform task.
+///
+/// # Safety
+/// `fd` is the live context passed to `Plattform::task_starten`.
+pub unsafe fn stapel_holen(_fd: usize, heap: &Heap, size: usize) -> *mut u8 {
+    #[cfg(feature = "native-global-heap")]
+    {
+        let context = unsafe { &*(_fd as *const Faden) };
+        if let Some(owner) = context.global_heap.as_ref() {
+            return core::alloc::Layout::from_size_align(size, 16)
+                .map_or(core::ptr::null_mut(), |layout| owner.alloc(layout));
+        }
+    }
+    heap.alloc(size, 16)
+}
+
+/// Return a platform task's stack after the task has stopped.
+///
+/// # Safety
+/// `pointer` was returned by `stapel_holen` with this process heap.
+pub unsafe fn stapel_frei(heap: &Heap, pointer: *mut u8) -> bool {
+    #[cfg(feature = "native-global-heap")]
+    if crate::native_heap::free(pointer, None) { return true; }
+    unsafe { heap.free(pointer) }
+}
+
 fn starte_faden_fuer(pid: u32, tid: Option<u32>, name: &str, stapel_kb: usize, start: Start) -> Option<u32> {
     let k = kern();
     let tid = tid.unwrap_or_else(|| k.naechste_pid.fetch_add(1, Ordering::Relaxed));
-    let heap = {
+    let (heap, _global_heap) = {
         let mut l = sperre(&k.prozesse);
         let p = l.iter_mut().find(|p| p.pid == pid)?;
         p.faeden += 1;
         // Eintrag vor dem Task: endet der Faden, bevor sein Griff da ist,
         // wartet der Aufräumer auf den Griff.
         p.faeden_liste.push(FadenEintrag { tid, griff: None, beendet: false, kontext: 0, zwang: false });
-        p.heap
+        #[cfg(feature = "native-global-heap")]
+        let global_heap = p.global_heap.as_ref().map(|owner| std::sync::Arc::clone(owner));
+        #[cfg(not(feature = "native-global-heap"))]
+        let global_heap = ();
+        (p.heap, global_heap)
     };
     crate::fenster::mit_welt(|w| w.faden_neu(tid, pid, name));
     let fd = Box::into_raw(Box::new(Faden {
         pid,
         tid,
         heap,
+        #[cfg(feature = "native-global-heap")]
+        global_heap: _global_heap,
         im_kern: AtomicU32::new(0),
         geschuetzt: AtomicU32::new(0),
         speicher_voll: Cell::new(false),
@@ -1023,6 +1068,13 @@ pub(crate) fn eigener_heap() -> Option<&'static Heap> {
     (!fd.is_null()).then(|| unsafe { &*(*fd).heap })
 }
 
+#[cfg(feature = "native-global-heap")]
+pub(crate) fn eigener_global_heap() -> Option<&'static std::sync::Arc<crate::native_heap::Shared>> {
+    let fd = faden();
+    // SAFETY: this thread's owner remains alive until all its tasks have stopped.
+    unsafe { fd.as_ref()?.global_heap.as_ref() }
+}
+
 /// Laufende Programme.
 pub fn liste() -> Vec<ProzessInfo> {
     ins_programm(kern_abschnitt(|| {
@@ -1031,14 +1083,18 @@ pub fn liste() -> Vec<ProzessInfo> {
             .map(|p| {
                 // SAFETY: Heap lebt, solange der Prozess in der Tabelle steht.
                 let h = unsafe { &*p.heap };
+                #[cfg(feature = "native-global-heap")]
+                let (shared, peak) = p.global_heap.as_ref().map_or((0, 0), |h| (h.used(), h.peak()));
+                #[cfg(not(feature = "native-global-heap"))]
+                let (shared, peak) = (0, 0);
                 ProzessInfo {
                     pid: p.pid,
                     name: p.name,
                     anzeige_name: p.anzeige_name.clone(),
                     faeden: p.faeden,
-                    heap_belegt: h.belegt(),
-                    heap_spitze: h.spitze(),
-                    heap_groesse: h.groesse(),
+                    heap_belegt: h.belegt().saturating_add(shared),
+                    heap_spitze: h.spitze().saturating_add(peak),
+                    heap_groesse: h.groesse().saturating_add(shared),
                     endet: p.soll_enden || p.faeden == 0,
                 }
             })
@@ -1101,6 +1157,7 @@ pub fn neue_abstuerze() -> Vec<(&'static str, Ende)> {
 pub fn aufraeumen() {
     kern_abschnitt(|| {
         crate::native_websocket::retry_cleanup();
+        crate::native_font_cache::maintain();
         let k = kern();
         let alt_frei = core::mem::take(&mut *sperre(&k.frei_spaeter));
         let mut fertig = Vec::new();
@@ -1157,6 +1214,7 @@ pub fn aufraeumen() {
             // Offene Sockets des Programms schließen (W9)
             crate::netz::prozess_ende(p.pid);
             crate::native_ipc::process_end(p.pid);
+            crate::native_font_cache::process_end(p.pid);
             crate::native_storage::process_end(p.pid);
             crate::native_sd_media::process_end(p.pid);
             crate::native_https::process_end(p.pid);
@@ -1165,6 +1223,8 @@ pub fn aufraeumen() {
             crate::native_async_websocket::BROKER.process_end(p.pid);
             crate::native_websocket::process_end(p.pid);
             drop(p.natives_abbild.take());
+            #[cfg(feature = "native-global-heap")]
+            drop(p.global_heap.take());
             region_austragen(p.heap);
             // M8 (Lecksuche am Board): wuchs der System-Heap seit dem Start
             // deutlich, Programm nennen (auch andere Fäden können belegt
@@ -1188,4 +1248,189 @@ pub fn aufraeumen() {
         }
         sperre(&k.frei_spaeter).extend(neu_frei);
     });
+}
+
+#[cfg(all(test, feature = "native-global-heap"))]
+mod native_heap_tests {
+    use super::*;
+    use crate::native_heap::{Owned, RESERVE};
+    use core::alloc::{GlobalAlloc, Layout};
+    use core::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+
+    static SERIAL: Mutex<()> = Mutex::new(());
+    static MODE: AtomicUsize = AtomicUsize::new(0);
+    static READY: AtomicBool = AtomicBool::new(false);
+    static CHILD: AtomicBool = AtomicBool::new(false);
+    static LEAK: AtomicUsize = AtomicUsize::new(0);
+    static ENTRY: ProgrammEintrag =
+        ProgrammEintrag { name: "shared-test", heap_kb: 512, stapel_kb: 64, start: entry };
+
+    fn setup() -> std::sync::MutexGuard<'static, ()> {
+        let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        init(&crate::PC, &[]);
+        guard
+    }
+
+    fn wait(mut predicate: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !predicate() {
+            aufraeumen();
+            assert!(start.elapsed() < Duration::from_secs(5), "shared heap test timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn entry() {
+        let owner = eigener_global_heap().unwrap();
+        let heap = eigener_heap().unwrap();
+        assert!(heap.groesse() < 16 * 1024, "must not reserve a fixed app heap/stack arena");
+        let layout = Layout::from_size_align(768 * 1024, 4096).unwrap();
+        // Exercise the real Rust GlobalAlloc path in a process context.
+        let p = unsafe { crate::KernAlloc.alloc_zeroed(layout) };
+        assert!(!p.is_null());
+        assert_eq!(p as usize % 4096, 0);
+        assert!(!heap.enthaelt(p));
+        assert!(unsafe { core::slice::from_raw_parts(p, layout.size()) }.iter().all(|&b| b == 0));
+        let grown = unsafe { crate::KernAlloc.realloc(p, layout, 1024 * 1024) };
+        assert!(!grown.is_null());
+        assert_eq!(grown as usize % 4096, 0);
+        assert!(unsafe { core::slice::from_raw_parts(grown, layout.size()) }.iter().all(|&b| b == 0));
+        unsafe { crate::KernAlloc.dealloc(grown, Layout::from_size_align(1024 * 1024, 4096).unwrap()) };
+        assert_eq!(owner.used(), 0);
+
+        // The firmware platform allocates all native task stacks through this path.
+        let stack = unsafe { stapel_holen(faden() as usize, heap, 64 * 1024) };
+        assert!(!stack.is_null());
+        assert!(owner.used() >= 64 * 1024);
+        assert!(unsafe { stapel_frei(heap, stack) });
+        assert_eq!(owner.used(), 0);
+        let native = (crate::native::API.alloc)(800 * 1024);
+        assert!(!native.is_null());
+        let resized = unsafe { crate::sys::speicher_neu(native.cast(), 800 * 1024, 900 * 1024) };
+        assert!(!resized.is_null());
+        assert!(unsafe { (crate::native::API.free)(resized.cast()) } == 0);
+        assert_eq!(owner.used(), 0);
+        // Leave an ABI block and a child-thread Rust allocation for exit cleanup.
+        let native = (crate::native::API.alloc)(800 * 1024);
+        LEAK.store(native as usize, Ordering::SeqCst);
+        assert!(!native.is_null());
+        faden_starten(64, Box::new(|| {
+            let owner = eigener_global_heap().unwrap();
+            let layout = Layout::from_size_align(900 * 1024, 256).unwrap();
+            let p = unsafe { crate::KernAlloc.alloc(layout) };
+            assert!(!p.is_null());
+            assert!(owner.used() >= 1700 * 1024);
+            CHILD.store(true, Ordering::SeqCst);
+        })).unwrap();
+        while !CHILD.load(Ordering::SeqCst) {
+            pruefe_ende();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let info = liste().into_iter().find(|p| p.pid == eigene_pid().unwrap()).unwrap();
+        assert!(info.heap_belegt >= 1700 * 1024);
+        assert!(info.heap_spitze >= info.heap_belegt);
+        assert!(info.heap_groesse >= info.heap_belegt);
+        assert!(crate::sys::programm_speicher_frei().unwrap() > 512 * 1024);
+        READY.store(true, Ordering::SeqCst);
+        match MODE.load(Ordering::SeqCst) {
+            1 => panic!("shared heap crash"),
+            2 => loop {
+                pruefe_ende();
+                std::thread::sleep(Duration::from_millis(1));
+            },
+            3 => beende_selbst(Ende::Normal),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn shared_process_routing_accounting_and_exit_cleanup() {
+        let _guard = setup();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) { crate::TEST_OHNE_ABWICKELN.store(false, Ordering::SeqCst); }
+        }
+        let _reset = Reset;
+        let baseline = crate::system_belegt();
+        for mode in 0..4 {
+            MODE.store(mode, Ordering::SeqCst);
+            READY.store(false, Ordering::SeqCst);
+            CHILD.store(false, Ordering::SeqCst);
+            crate::TEST_OHNE_ABWICKELN.store(mode == 3, Ordering::SeqCst);
+            let pid = starte_mit_heapmodus(&ENTRY, "", ENTRY.heap_kb, true).unwrap();
+            wait(|| READY.load(Ordering::SeqCst) || ende_von(pid).is_some());
+            assert!(READY.load(Ordering::SeqCst), "process failed before exercising shared allocation paths");
+            if mode == 2 { assert!(beende(pid)); }
+            wait(|| ende_von(pid).is_some());
+            crate::TEST_OHNE_ABWICKELN.store(false, Ordering::SeqCst);
+            let end = ende_von(pid).unwrap();
+            assert!(match mode {
+                1 => matches!(end, Ende::Absturz(_)),
+                2 => end == Ende::Beendet,
+                _ => end == Ende::Normal,
+            }, "{end:?}");
+            assert!(!crate::native_heap::free(LEAK.load(Ordering::SeqCst) as *mut u8, None));
+            assert_eq!(crate::system_belegt(), baseline, "all owned leaks must be reclaimed");
+            aufraeumen();
+        }
+    }
+
+    #[test]
+    fn shared_ownership_unbounded_tracking_and_cross_thread_free() {
+        let _guard = setup();
+        let baseline = crate::system_belegt();
+        let owner = Owned::new();
+        let other = Owned::new();
+        let layout = Layout::from_size_align(37, 256).unwrap();
+        let pointer = owner.alloc(layout);
+        assert!(!pointer.is_null());
+        assert_eq!(pointer as usize % 256, 0);
+        assert!(!other.free(pointer));
+        assert!(!owner.free(unsafe { pointer.add(1) }));
+        let address = pointer as usize;
+        std::thread::spawn(move || unsafe { crate::KernAlloc.dealloc(address as *mut u8, layout) }).join().unwrap();
+        assert_eq!(owner.used(), 0);
+        assert!(!owner.free(pointer));
+        assert!(owner.peak() >= layout.size());
+        let pointers: Vec<usize> = (0..512).map(|_| {
+            let pointer = owner.alloc(layout);
+            assert!(!pointer.is_null());
+            pointer as usize
+        }).collect();
+        assert!(owner.used() >= 512 * layout.size());
+        let worker = std::thread::spawn(move || {
+            for pointer in pointers { crate::native_heap::free(pointer as *mut u8, None); }
+        });
+        drop(owner);
+        worker.join().unwrap();
+        assert_eq!(crate::system_belegt(), baseline);
+    }
+
+    #[test]
+    fn shared_reserve_counts_headers_and_checks_contiguous_room() {
+        let _guard = setup();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::grafik::TEST_SYSTEM_FREI.store(usize::MAX, Ordering::SeqCst);
+                crate::grafik::TEST_SYSTEM_GESAMT.store(usize::MAX, Ordering::SeqCst);
+            }
+        }
+        let _reset = Reset;
+        let owner = Owned::new();
+        let layout = Layout::from_size_align(4096, 16).unwrap();
+        crate::grafik::TEST_SYSTEM_GESAMT.store(RESERVE + 4096, Ordering::SeqCst);
+        assert!(owner.alloc(layout).is_null());
+        crate::grafik::TEST_SYSTEM_GESAMT.store(RESERVE + 8192, Ordering::SeqCst);
+        crate::grafik::TEST_SYSTEM_FREI.store(4096, Ordering::SeqCst);
+        assert!(owner.alloc(layout).is_null());
+        crate::grafik::TEST_SYSTEM_FREI.store(8192, Ordering::SeqCst);
+        let pointer = owner.alloc(layout);
+        assert!(!pointer.is_null());
+        assert!(owner.used() > layout.size());
+        assert!(owner.free(pointer));
+        assert!(owner.alloc(Layout::from_size_align(isize::MAX as usize, 1).unwrap()).is_null());
+        assert_eq!(owner.used(), 0);
+    }
 }

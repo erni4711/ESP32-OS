@@ -8,7 +8,7 @@ use std::sync::{Arc, mpsc};
 
 static LIFECYCLE: kern::native_https::TransportLifecycle = kern::native_https::TransportLifecycle::new();
 
-/// Not called by the built-in HATi boot path.
+/// Register the native app's HTTPS transport without starting a listener.
 pub fn register_transport() -> bool {
     if esp_idf_svc::sys::CONFIG_LOG_MAXIMUM_LEVEL > 3 {
         log::error!("eapp HTTPS: refusing registration with ESP-IDF debug logging enabled");

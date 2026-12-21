@@ -188,6 +188,12 @@ pub enum DirektZielFehler {
     NichtAktiv,
     BereitsBelegt,
     UngueltigeFlaeche,
+    KeinSpeicher,
+}
+
+struct AppZeichenpuffer {
+    bild: Puffer,
+    besitzer: Option<(usize, usize, bool)>,
 }
 
 #[derive(Clone)]
@@ -295,6 +301,7 @@ pub struct Welt {
     /// Slots mit Fenster, unten → oben.
     pub stapel: Vec<usize>,
     pub(crate) direkt_redraw_aktiv: bool,
+    app_zeichenpuffer: Option<core::cell::RefCell<AppZeichenpuffer>>,
     pub(crate) direkt_ziel: Option<DirektZiel>,
     pub(crate) direkt_ziel_benoetigt: bool,
     direkt_hintergrund_schaden: Vec<Clip>,
@@ -401,6 +408,7 @@ pub fn mit_direkt_ziel<R>(pixel: &mut [u16], flip: bool, f: impl FnOnce(&DirektZ
             return Err(DirektZielFehler::UngueltigeFlaeche);
         }
         let ptr = core::ptr::NonNull::new(pixel.as_mut_ptr()).ok_or(DirektZielFehler::UngueltigeFlaeche)?;
+        w.app_zeichenpuffer_verwerfen();
         w.direkt_ziel = Some(DirektZiel { ptr, len: pixel.len(), flip });
         w.direkt_ziel_benoetigt = false;
         Ok(())
@@ -435,9 +443,10 @@ pub fn fensterpuffer() -> (usize, usize) {
 /// Fensterpuffer nach Speicheradresse filtern (Nutzdaten, ohne Heap-Overhead).
 pub fn fensterpuffer_wo(zaehlen: impl Fn(*const u8) -> bool) -> (usize, usize) {
     crate::prozess::kern_abschnitt(|| mit_welt(|w| {
-        w.slots.iter().flatten().filter_map(|f| f.fenster.as_ref())
+        let (bytes, count) = w.slots.iter().flatten().filter_map(|f| f.fenster.as_ref())
             .filter(|f| zaehlen(f.buf.px.as_ptr().cast()))
-            .fold((0, 0), |(b, n), f| (b + f.buf.px.len() * 2, n + 1))
+            .fold((0, 0), |(b, n), f| (b + f.buf.px.len() * 2, n + 1));
+        (bytes + w.app_zeichenpuffer_bytes(&zaehlen), count)
     }))
 }
 
@@ -449,12 +458,20 @@ pub fn fensterstatistik_wo(zaehlen: impl Fn(*const u8) -> bool) -> (usize, usize
 impl Welt {
     /// Gefilterte Pixelbytes und Gesamtzahl aller Fenster, auch ohne Pixelpuffer.
     pub fn fensterstatistik_wo(&self, zaehlen: impl Fn(*const u8) -> bool) -> (usize, usize) {
-        self.slots.iter().flatten().filter_map(|f| f.fenster.as_ref())
+        let (bytes, count) = self.slots.iter().flatten().filter_map(|f| f.fenster.as_ref())
             .fold((0, 0), |(bytes, anzahl), f| {
                 let n = f.buf.px.len();
                 let pixels = if n != 0 && zaehlen(f.buf.px.as_ptr().cast()) { n * 2 } else { 0 };
                 (bytes + pixels, anzahl + 1)
-            })
+            });
+        (bytes + self.app_zeichenpuffer_bytes(&zaehlen), count)
+    }
+
+    fn app_zeichenpuffer_bytes(&self, zaehlen: &impl Fn(*const u8) -> bool) -> usize {
+        self.app_zeichenpuffer.as_ref().map_or(0, |puffer| {
+            let puffer = puffer.borrow();
+            if zaehlen(puffer.bild.px.as_ptr().cast()) { puffer.bild.px.len() * 2 } else { 0 }
+        })
     }
 }
 
@@ -503,6 +520,7 @@ impl Welt {
             slots,
             stapel: Vec::new(),
             direkt_redraw_aktiv: false,
+            app_zeichenpuffer: None,
             direkt_ziel: None,
             direkt_ziel_benoetigt: false,
             direkt_hintergrund_schaden: Vec::new(),
@@ -594,6 +612,31 @@ impl Welt {
         self.direkt_redraw_anfordern(bereich, jetzt_ns);
     }
 
+    /// One application drawing allocation, serialized by the world mutex.
+    pub fn app_zeichenpuffer_einschalten(&mut self) -> Result<(), DirektZielFehler> {
+        if !self.direkt_redraw_aktiv { return Err(DirektZielFehler::NichtAktiv); }
+        let w = usize::try_from(self.w).map_err(|_| DirektZielFehler::UngueltigeFlaeche)?;
+        let h = usize::try_from(self.h).map_err(|_| DirektZielFehler::UngueltigeFlaeche)?;
+        if w == 0 || h == 0 { return Err(DirektZielFehler::UngueltigeFlaeche); }
+        if let Some(puffer) = self.app_zeichenpuffer.as_ref()
+            && (puffer.borrow().bild.w, puffer.borrow().bild.h) == (w, h)
+        {
+            return Ok(());
+        }
+        let grenze = crate::grafik::fenster_grenze(
+            true, crate::prozess::system_frei(), crate::prozess::system_frei_gesamt(),
+        );
+        let bild = Puffer::versuche(w, h, 0, grenze).ok_or(DirektZielFehler::KeinSpeicher)?;
+        self.app_zeichenpuffer = Some(core::cell::RefCell::new(AppZeichenpuffer { bild, besitzer: None }));
+        Ok(())
+    }
+
+    fn app_zeichenpuffer_verwerfen(&self) {
+        if let Some(puffer) = self.app_zeichenpuffer.as_ref() {
+            puffer.borrow_mut().besitzer = None;
+        }
+    }
+
     pub fn direkt_arbeit_offen(&self, fenster_gesehen: bool) -> bool {
         self.direkt_redraw_aktiv && (self.direkt_ziel_benoetigt
             || (!self.schmutz.is_empty()
@@ -603,6 +646,7 @@ impl Welt {
     /// Strukturelle Änderung, die im Direktmodus ein Neuzeichnen benötigt.
     pub fn direkt_beschaedigt(&mut self, bereich: Clip) {
         if self.direkt_redraw_aktiv {
+            self.app_zeichenpuffer_verwerfen();
             let bereich = bereich.schnitt(Clip { x0: 0, y0: 0, x1: self.w, y1: self.h });
             if bereich.leer() { return; }
             self.markiere(bereich);
@@ -736,6 +780,42 @@ impl Welt {
         } else {
             self.fenster_rechteck(s)
         };
+        if let Some(puffer) = self.app_zeichenpuffer.as_ref() {
+            let mut puffer = puffer.borrow_mut();
+            if (puffer.bild.w, puffer.bild.h) != (self.w as usize, self.h as usize) {
+                return Err(DirektZeichenfehler::UngueltigeFlaeche);
+            }
+            let besitzer = (s, z.p.px.as_ptr() as usize, flip);
+            if puffer.besitzer != Some(besitzer) {
+                let (w, h) = (puffer.bild.w, puffer.bild.h);
+                self.sichtbare_fensterteile(s, clip, |teil| {
+                    for y in teil.y0 as usize..teil.y1 as usize {
+                        for x in teil.x0 as usize..teil.x1 as usize {
+                            let i = if flip { x * h + h - 1 - y } else { (w - 1 - x) * h + y };
+                            puffer.bild.px[y * w + x] = z.p.px[i];
+                        }
+                    }
+                });
+                puffer.besitzer = Some(besitzer);
+            }
+            let mut beruehrt = crate::grafik::LEER;
+            self.sichtbare_fensterteile(s, clip, |teil| {
+                let aenderung = {
+                    let mut app = Zeichner::neu(&mut puffer.bild);
+                    app.bx = f.x;
+                    app.by = f.y;
+                    app.ox = f.x + ox;
+                    app.oy = f.y + oy;
+                    app.clip = teil;
+                    zeichnen(&mut app);
+                    app.beruehrt
+                };
+                z.clip = teil.schnitt(aenderung);
+                z.puffer(&puffer.bild, 0, 0);
+                beruehrt = beruehrt.vereinigung(aenderung);
+            });
+            return Ok(beruehrt);
+        }
         z.bx = f.x;
         z.by = f.y;
         z.ox = f.x + ox;
@@ -749,6 +829,7 @@ impl Welt {
 
     /// Fensterhintergrund und Dekoration auf seine sichtbaren Bereiche zeichnen.
     pub fn direkt_fenster_zeichnen(&self, s: usize, pixel: &mut [u16], flip: bool) -> Result<Clip, DirektZeichenfehler> {
+        self.app_zeichenpuffer_verwerfen();
         let f = self.slots.get(s).and_then(|fz| fz.as_ref()).and_then(|fz| fz.fenster.as_ref())
             .ok_or(DirektZeichenfehler::KeinFenster)?;
         let daten = FensterDekor {
@@ -771,6 +852,7 @@ impl Welt {
     pub(crate) fn direkt_knopf_zeichnen(
         &self, s: usize, pixel: &mut [u16], flip: bool, rechteck: (i32, i32, i32, i32), farbe: u32,
     ) -> Result<Clip, DirektZeichenfehler> {
+        self.app_zeichenpuffer_verwerfen();
         let f = self.slots.get(s).and_then(|fz| fz.as_ref()).and_then(|fz| fz.fenster.as_ref())
             .ok_or(DirektZeichenfehler::KeinFenster)?;
         let mut z = self.direkt_flaeche(pixel, flip)?;

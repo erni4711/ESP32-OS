@@ -56,6 +56,12 @@ pub struct Plattform {
     /// zusammen). Der Vorbehalt für die Dienste richtet sich danach, nicht
     /// nach dem grössten Block (der ist bei zerstückeltem Heap klein).
     pub system_frei_gesamt: fn() -> usize,
+    /// Raw shared-PSRAM allocation, without Rust allocator/tracing callbacks.
+    #[cfg(feature = "native-global-heap")]
+    pub native_heap_alloc: fn(std::alloc::Layout) -> *mut u8,
+    /// Return a block from native_heap_alloc using the same layout.
+    #[cfg(feature = "native-global-heap")]
+    pub native_heap_free: unsafe fn(*mut u8, std::alloc::Layout),
     /// Freier interner RAM in Bytes (Board: den brauchen WLAN, lwIP und TLS).
     /// M3: neue Netzverbindungen nur mit Reserve.
     pub intern_frei: fn() -> usize,
@@ -193,6 +199,10 @@ mod pc {
         task_freigeben: freigeben,
         system_frei,
         system_frei_gesamt,
+        #[cfg(feature = "native-global-heap")]
+        native_heap_alloc: |layout| unsafe { System.alloc(layout) },
+        #[cfg(feature = "native-global-heap")]
+        native_heap_free: |pointer, layout| unsafe { System.dealloc(pointer, layout) },
         intern_frei,
         // Std-Threads lassen sich nicht von aussen anhalten
         task_anhalten: None,

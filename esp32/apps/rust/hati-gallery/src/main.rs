@@ -23,6 +23,7 @@ esp32os_app::entry!(run);
 #[cfg(test)]
 mod integration_tests;
 mod preview;
+mod ha_preview;
 mod fullscreen;
 mod media;
 mod media_ui;
@@ -466,7 +467,22 @@ fn run(app: &App<'_>, arguments: &str) -> Result<()> {
         preview::run(app)
     } else if arguments == "--fullscreen-worker" {
         let (link, config) = fullscreen::Link::connect(app)?;
-        match run_standalone(app, &config.folder, config.index, config.interval, Some(&link)) {
+        let result = match config.source.as_source() {
+            gallery::Source::SdFolder(folder) => run_standalone(app, folder, config.index, config.interval, Some(&link)),
+            source => {
+                app.redraw(true)?;
+                let size = app.fullscreen("HATi Gallery")?;
+                if size.0 < 280 || size.1 < 216 { return Err(Error::INVALID); }
+                app.redraw(false)?;
+                let source = match source {
+                    gallery::Source::ImageEntity(entity) => media_ui::Source::Entity(entity),
+                    gallery::Source::MediaFolder(folder) => media_ui::Source::Media(folder),
+                    gallery::Source::SdFolder(_) => unreachable!(),
+                };
+                media_ui::run_linked(app, size, source, config.index, config.interval, &link)
+            }
+        };
+        match result {
             Ok(index) => link.finish(index),
             Err(Error::CANCELLED) => Ok(()),
             Err(error) => Err(error),

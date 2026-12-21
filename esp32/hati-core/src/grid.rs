@@ -34,7 +34,6 @@ impl fmt::Display for GridError {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn bounded_json_len(value: &Value, limit: usize) -> Result<usize, GridError> {
     struct Counter {
         len: usize,
@@ -118,7 +117,7 @@ impl Grid {
         };
         validate_tiles(tiles)?;
         let grid = Self { document };
-        grid.to_json()?;
+        bounded_json_len(&grid.document, MAX_GRID_BYTES)?;
         Ok(grid)
     }
 

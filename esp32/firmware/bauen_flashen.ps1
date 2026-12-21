@@ -12,6 +12,8 @@
 #   powershell -File esp32\firmware\bauen_flashen.ps1 -NurBauen
 #   powershell -File esp32\firmware\bauen_flashen.ps1 -NativeApps -Nur esp32os -NurBauen
 #     Native Apps nur aus vertrauenswuerdiger Quelle; PSRAM-Heap wird ausfuehrbar.
+#   powershell -File esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os -BufferlessLcdX -NurBauen
+#     Direkt in Display-Backbuffer zeichnen, ohne Pixelpuffer pro Fenster.
 #   powershell -File esp32\firmware\bauen_flashen.ps1 -Monitor 60     # 60 s Log mitschreiben
 #   powershell -File esp32\firmware\bauen_flashen.ps1 -Daten abbild.bin # FAT-Abbild „daten“ aufspielen
 #     (Abbild aus werkzeuge\daten_abbild.py; enthält u. a. DOOM1.WAD). Die
@@ -57,10 +59,14 @@ param(
     [switch]$NurBauen,
     [string]$Daten = '',
     [switch]$Wlan,
-    # Unfertige HATi-Vorschau nur für experimentelle LCD-X-OS-Builds.
+    # Gemeinsame HATi-Unterstuetzung fuer experimentelle LCD-X-Eapps.
     [switch]$HatiPreview,
     # Native Apps: PSRAM-Heap ausfuehrbar, interner RAM bleibt geschuetzt.
     [switch]$NativeApps,
+    # Native Apps ohne feste Prozess-Heap-Quote; gemeinsamer PSRAM-Heap.
+    [switch]$NativeGlobalHeap,
+    # Experimenteller LCD-X-Direktzeichner ohne Fenster-Pixelpuffer; nur bauen.
+    [switch]$BufferlessLcdX,
     # Experimentelle 12-MiB-Datenpartition: ausschließlich bauen, nie flashen.
     [switch]$HatiLayout12M,
     # Experimenteller HATi-eapp-Modus: nur bauen, niemals automatisch flashen.
@@ -84,8 +90,20 @@ if ($Anhalten) { $danach = @('--after', 'no-reset') }
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 
+if (Test-Path Env:ESP32OS_BUFFERLOS_LCD_X) { $BufferlessLcdX = $true }
+if ($BufferlessLcdX -and ($Board -ne 'waveshare-lcd-x' -or $Bin -ne 'pudding-p4' -or $Nur -notin @('esp32os', 'factory') -or -not $NurBauen -or $Release)) {
+    throw 'BufferlessLcdX requires -Board waveshare-lcd-x -Nur esp32os (or factory) -NurBauen without -Release'
+}
+if ($BufferlessLcdX) {
+    $env:ESP32OS_NATIVE_LCD_X = '1'
+    $env:ESP32OS_DIRECT_LCD_X = '1'
+    $env:ESP32OS_BUFFERLOS_LCD_X = '1'
+}
 if ($NativeApps -and ($Bin -ne 'pudding-p4' -or $Nur -notin @('esp32os', 'factory'))) {
     throw 'NativeApps requires -Nur esp32os (or factory)'
+}
+if ($NativeGlobalHeap -and -not $NativeApps) {
+    throw 'NativeGlobalHeap requires -NativeApps'
 }
 if ($HatiPreview -and ($Board -ne 'waveshare-lcd-x' -or $Bin -ne 'pudding-p4' -or $Release -or $Nur -notin @('alle', 'esp32os', 'factory'))) {
     throw 'HatiPreview requires an LCD-X OS build without -Release'
@@ -192,12 +210,21 @@ $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' +
 $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
 # Jedes Board baut in einen eigenen Ordner (nie das Abbild des anderen)
 $eo = if ($HatiLayout12M -and $ChipRevision -eq 'rev3_x') { 'C:\eh12_v3' } elseif ($HatiLayout12M) { 'C:\eh12' } elseif ($Board -eq 'guition') { 'C:\eo_guition' } elseif ($Board -eq 'waveshare-lcd-x' -and $ChipRevision -eq 'rev3_x') { 'C:\eo_lcd_x_v3' } elseif ($Board -eq 'waveshare-lcd-x') { 'C:\eo_lcd_x' } else { 'C:\eo' }
+$eoBasis = $eo
 # Kurzer, separater Build-Pfad: keine gemischten SDK-Konfigurationen.
 if ($NativeApps) { $eo += 'n' }
 if ($HatiEapps) { $eo += 'e' }
 if ($HatiEappHttps) { $eo += 'h' }
 if ($HatiEappWebSocket) { $eo += 'w' }
 if ($HatiEappStreamHttp) { $eo += 's' }
+if ($NativeGlobalHeap) { $eo += 'g' }
+if ($BufferlessLcdX) { $eo += 'b' }
+# ESP-IDF erlaubt unter Windows maximal zehn Zeichen im Build-Ordnernamen.
+if ((Split-Path $eo -Leaf).Length -gt 10) {
+    $kurzBoard = if ($HatiLayout12M) { 'h' } elseif ($Board -eq 'guition') { 'g' } elseif ($Board -eq 'waveshare-lcd-x') { 'x' } else { 'w' }
+    $kurzRevision = if ($ChipRevision -eq 'rev3_x') { '3' } else { '1' }
+    $eo = "C:\$kurzBoard$kurzRevision$($eo.Substring($eoBasis.Length))"
+}
 $groesse = if ($Board -eq 'guition') { '16mb' } else { '32mb' }
 $chip_args = if ($ChipRevision -eq 'rev3_x') { @('--min-chip-rev', '3.0') } else { @() }
 $tabelle = if ($HatiLayout12M) { 'partitions_lcd_x_hati_12m.csv' } elseif ($Board -eq 'guition') { 'partitions_guition.csv' } else { 'partitions.csv' }
@@ -264,6 +291,9 @@ if ($Board -eq 'guition') {
 }
 if ($HatiPreview) {
     foreach ($p in $programme | Where-Object { $_.Name -eq 'esp32os' }) { $p.Merkmal += ',hati' }
+}
+if ($NativeGlobalHeap) {
+    foreach ($p in $programme | Where-Object { $_.Name -eq 'esp32os' }) { $p.Merkmal += ',native-global-heap' }
 }
 if ($HatiLayout12M) {
     foreach ($p in $programme) { $p.Merkmal += ',experimental-hati-layout-12m' }

@@ -101,10 +101,11 @@ static PROGRAMS: &[ProgrammEintrag] = &[
 ];
 
 #[test]
-fn fallback_launchability_matches_selected_mode() {
-    let expected = !cfg!(feature = "experimental-hati-eapps");
-    assert_eq!(desktop::PROGRAMME.iter().any(|entry| entry.name == "hati"), expected);
-    assert_eq!(desktop::anwendungen().iter().any(|app| app.programm == "hati"), expected);
+fn only_the_native_hati_desktop_is_launchable() {
+    assert!(!desktop::PROGRAMME.iter().any(|entry| entry.name == "hati"));
+    let apps = desktop::anwendungen();
+    assert!(!apps.iter().any(|app| app.programm == "hati"));
+    assert_eq!(apps.iter().any(|app| app.programm == "@hati-desktop"), cfg!(feature = "experimental-hati-eapps"));
 }
 
 #[test]

@@ -29,7 +29,7 @@ fn main() {
     let streifen = kolibri::dekoder::dekodieren(&png).expect("icons32.png dekodieren").1.pop().expect("Bild");
     assert_eq!(streifen.w, 32, "Symbolstreifen 32 Bildpunkte breit");
     let streifen_n = (streifen.h / 32) as usize;
-    let hati = std::env::var_os("CARGO_FEATURE_HATI").is_some();
+    let hati = std::env::var_os("CARGO_FEATURE_EXPERIMENTAL_HATI_EAPPS").is_some();
     let n = streifen_n + usize::from(hati);
     let aus = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     let mut blob = Vec::new();

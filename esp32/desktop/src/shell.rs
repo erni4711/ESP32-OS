@@ -352,6 +352,13 @@ pub fn starten(programm: &str) {
         "@neustart" => {
             neustart_anfordern();
         }
+        #[cfg(feature = "experimental-hati-eapps")]
+        "@hati-desktop" => {
+            if let Err((stage, error)) = hati_eapps_desktop_sicherstellen() {
+                sys::debug_text(&format!("HATi Desktop: {stage} failed ({error})"));
+                melden("HATi Desktop", &format!("{stage} failed ({error}); see log"));
+            }
+        }
         p => {
             let r = kern::datei::starten(&format!("/sys/{p}"), "");
             if r < 0 {
@@ -415,20 +422,11 @@ pub fn start() {
         starten("ersteinrichtung");
     } else {
         sys::debug_text("Ersteinrichtung: schon erledigt\n");
-        #[cfg(all(feature = "hati", not(feature = "experimental-hati-eapps")))]
-        if crate::konfig::hati_autostart() {
-            starten("hati");
-        }
         #[cfg(feature = "experimental-hati-eapps")]
         match crate::konfig::hati_autostart_geprueft() {
             Ok(true) => {
                 sys::fenster_entfernen();
-                if let Err((stage, error)) = hati_eapps_autostart(
-                    |path| kern::datei::starten(path, ""),
-                    |name| kern::native_ipc_discover(name, 1),
-                    |pid| kern::ende_von(pid).is_none(),
-                    || sys::warten(10),
-                ) {
+                if let Err((stage, error)) = hati_eapps_desktop_sicherstellen() {
                     sys::debug_text(&format!("HATi autostart: {stage} failed ({error})"));
                     melden("HATi autostart", &format!("{stage} failed ({error}); see log"));
                 }
@@ -480,6 +478,16 @@ pub(crate) fn hati_eapps_services_sicherstellen() -> Result<(), (&'static str, i
         &mut |name| kern::native_ipc_discover(name, 1),
         &mut |pid| kern::ende_von(pid).is_none(),
         &mut || sys::warten(10),
+    )
+}
+
+#[cfg(feature = "experimental-hati-eapps")]
+fn hati_eapps_desktop_sicherstellen() -> Result<(), (&'static str, i32)> {
+    hati_eapps_autostart(
+        |path| kern::datei::starten(path, ""),
+        |name| kern::native_ipc_discover(name, 1),
+        |pid| kern::ende_von(pid).is_none(),
+        || sys::warten(10),
     )
 }
 
@@ -1486,15 +1494,15 @@ mod tests {
     fn symbole_wie_streifen() {
         let s = kolibri::dekoder::dekodieren(include_bytes!("../daten/icons32.png")).expect("PNG").1.pop().expect("Bild");
         let n = s.h as usize / 32;
-        assert_eq!(n + usize::from(cfg!(feature = "hati")), erzeugt::SYMBOLE_ANZAHL);
+        assert_eq!(n + usize::from(cfg!(feature = "experimental-hati-eapps")), erzeugt::SYMBOLE_ANZAHL);
         for i in 0..n {
             let k = symbol_entpacken(&erzeugt::SYMBOLE_32, i, 32);
             assert_eq!(k.px, s.px[i * 1024..(i + 1) * 1024], "Symbol {i} 32×32");
         }
-        #[cfg(feature = "hati")]
+        #[cfg(feature = "experimental-hati-eapps")]
         {
             let hati = kolibri::dekoder::dekodieren(include_bytes!("../daten/hati-icon.png")).unwrap().1.pop().unwrap();
-            let app = crate::anwendungen().into_iter().find(|app| app.programm == "hati").unwrap();
+            let app = crate::anwendungen().into_iter().find(|app| app.programm == "@hati-desktop").unwrap();
             assert_eq!(symbol_entpacken(&erzeugt::SYMBOLE_32, app.symbol, 32).px, hati.px);
         }
     }

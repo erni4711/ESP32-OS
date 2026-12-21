@@ -14,6 +14,11 @@ use std::sync::OnceLock;
 pub const RATE: u32 = 22_050;
 /// Platz im Ring: 16 384 Stereo-Frames ≈ 0,74 s.
 pub const FRAMES: usize = 1 << 14;
+const KLICK_FRAMES: u32 = 960;
+const KLICK_MASK: u32 = 1023;
+const SCHALTER_KLICK: u32 = 1024;
+const KLOPFEN: u32 = 2048;
+const KLICK_ZUSTAND_MASK: u32 = KLICK_MASK | SCHALTER_KLICK | KLOPFEN;
 
 /// Frames als `L | R << 16` (im Heap des Systems, am Board im PSRAM).
 static PUFFER: OnceLock<Box<[AtomicU32]>> = OnceLock::new();
@@ -24,6 +29,75 @@ static LESE: AtomicU32 = AtomicU32::new(0);
 static GESPIELT: AtomicU32 = AtomicU32::new(0);
 /// PID des Programms, das den Strom hält (0 = frei).
 static BESITZER: AtomicU32 = AtomicU32::new(0);
+static KLICK: AtomicU32 = AtomicU32::new(0);
+static KLICK_LAUTSTAERKE: AtomicU32 = AtomicU32::new(6);
+
+/// Lautstärke der UI-Töne (0 bis 10).
+pub fn klick_lautstaerke(wert: u8) {
+    KLICK_LAUTSTAERKE.store(u32::from(wert.min(10)), Ordering::Relaxed);
+}
+
+/// Kurzen UI-Ton unabhängig vom exklusiven PCM-Strom auslösen.
+pub fn klick() {
+    klick_starten(0);
+}
+
+/// Kurzes mechanisches Schaltgeräusch mit zwei gedämpften Impulsen.
+pub fn schalter_klick() {
+    klick_starten(SCHALTER_KLICK);
+}
+
+pub fn klopfen() {
+    klick_starten(KLOPFEN);
+}
+
+fn klick_starten(effekt: u32) {
+    let mut state = KLICK.load(Ordering::Acquire);
+    loop {
+        let next = (state.wrapping_add(KLICK_ZUSTAND_MASK + 1) & !KLICK_ZUSTAND_MASK) | effekt | KLICK_FRAMES;
+        match KLICK.compare_exchange_weak(state, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(current) => state = current,
+        }
+    }
+}
+
+fn klick_mischen(out: &mut [i16]) {
+    let state = KLICK.load(Ordering::Acquire);
+    let remaining = state & KLICK_MASK;
+    let count = (out.len() / 2).min(remaining as usize);
+    let volume = KLICK_LAUTSTAERKE.load(Ordering::Relaxed);
+    for (i, frame) in out.chunks_exact_mut(2).take(count).enumerate() {
+        let position = KLICK_FRAMES - remaining + i as u32;
+        let sample = if state & KLOPFEN != 0 {
+            let envelope = 640u32.saturating_sub(position);
+            let phase = (position * 11) % 1024;
+            let carrier = if phase < 512 { phase as i32 * 4 - 1024 } else { 3072 - phase as i32 * 4 };
+            let body = carrier * envelope as i32 * volume as i32 / 800;
+            let noise = position.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let attack = (noise ^ noise.rotate_left(13)) as i16 as i32
+                * 32u32.saturating_sub(position) as i32 * volume as i32 / 6400;
+            (body + attack).clamp(i16::MIN as i32, i16::MAX as i32) as i16
+        } else if state & SCHALTER_KLICK != 0 {
+            let envelope = if position < 160 { (160 - position) * 2 }
+                else if (220..620).contains(&position) { (620 - position) / 2 }
+                else { 0 };
+            let noise = position.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = (noise ^ noise.rotate_left(13)) as i16 as i32 / 4;
+            (noise * envelope as i32 * volume as i32 / 3200) as i16
+        } else {
+            let envelope = (remaining - i as u32).min(110);
+            let amplitude = (9000 * envelope * volume / 1100) as i16;
+            if position % 54 < 27 { amplitude } else { -amplitude }
+        };
+        frame[0] = frame[0].saturating_add(sample);
+        frame[1] = frame[1].saturating_add(sample);
+    }
+    // A concurrent touch restarts the effect; do not overwrite that newer request.
+    let _ = KLICK.compare_exchange(
+        state, (state & !KLICK_MASK) | (remaining - count as u32), Ordering::AcqRel, Ordering::Acquire,
+    );
+}
 
 fn puffer() -> &'static [AtomicU32] {
     PUFFER.get_or_init(|| crate::kern_abschnitt(|| (0..FRAMES).map(|_| AtomicU32::new(0)).collect()))
@@ -115,6 +189,7 @@ pub fn schreiben(frames: &[u32]) -> usize {
 /// zu `out` (Stereo, verschachtelt) dazumischen. Liefert die Zahl der
 /// gemischten Frames; fehlende bleiben Stille.
 pub fn dazumischen(out: &mut [i16]) -> usize {
+    klick_mischen(out);
     let Some(p) = PUFFER.get() else { return 0 };
     let l = LESE.load(Ordering::Acquire);
     let vorrat = SCHREIB.load(Ordering::Acquire).wrapping_sub(l) as usize;

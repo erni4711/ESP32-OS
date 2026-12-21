@@ -4,10 +4,11 @@ use hati_core::{ha::{EntityDetail, EntityState, ForecastDay, ForecastHour}, layo
 use serde_json::Value;
 
 const ICONS: &str = include_str!("../../../../desktop/daten/hati-icons.txt");
-const BACKGROUND: u32 = 0x101820;
+pub(super) const BACKGROUND: u32 = 0x0A0A0A;
 
 pub struct Fonts<'a> {
     small: Option<Font<'a>>,
+    medium: Option<Font<'a>>,
     large: Option<Font<'a>>,
     icons: Option<Font<'a>>,
 }
@@ -32,12 +33,13 @@ impl<'a> Fonts<'a> {
         }
         Ok(Self {
             small: load(app, "inter-14.hbf", false)?,
+            medium: load(app, "inter-20.hbf", false)?,
             large: load(app, "inter-28.hbf", false)?,
             icons: load(app, "material-symbols-32.hbf", true)?,
         })
     }
 
-    fn text(&self, app: &App<'_>, rect: TileRect, text: &str, color: u32, large: bool, centered: bool) -> Result<()> {
+    pub(super) fn text(&self, app: &App<'_>, rect: TileRect, text: &str, color: u32, large: bool, centered: bool) -> Result<()> {
         self.text_aligned(app, rect, text, color, large, centered, false)
     }
 
@@ -49,6 +51,20 @@ impl<'a> Fonts<'a> {
         } else {
             self.small.as_ref()
         };
+        self.draw_text(app, rect, text, color, font, centered, right)
+    }
+
+    pub(super) fn medium_text(&self, app: &App<'_>, rect: TileRect, text: &str, color: u32, centered: bool) -> Result<()> {
+        let font = match self.medium.as_ref() {
+            Some(font) if font.info()?.height as i32 <= rect.height => Some(font),
+            _ => self.small.as_ref(),
+        };
+        self.draw_text(app, rect, text, color, font, centered, false)
+    }
+
+    fn draw_text(&self, app: &App<'_>, rect: TileRect, text: &str, color: u32,
+        font: Option<&Font<'_>>, centered: bool, right: bool) -> Result<()> {
+        if rect.width <= 0 || rect.height <= 0 { return Ok(()); }
         let mut fitted = String::new();
         if let Some(font) = font {
             let height = font.info()?.height as i32;
@@ -82,12 +98,39 @@ impl<'a> Fonts<'a> {
     }
 
     fn icon(&self, app: &App<'_>, rect: TileRect, tile: &Value, kind: i64) -> Result<bool> {
-        let Some(font) = self.icons.as_ref() else { return Ok(false); };
         if rect.width < 64 || rect.height < 48 { return Ok(false); }
         let Some(code) = icon_code(tile, kind) else { return Ok(false); };
+        if matches!(code, '\u{f1d4}' | '\u{e28b}') && rect.width >= 80 && rect.height >= 80 {
+            let (x, y) = (rect.x + rect.width - 52, rect.y + 14);
+            if code == '\u{f1d4}' {
+                rounded_rect(app, TileRect { x, y, width: 40, height: 40 }, 0xFFFFFF, 6)?;
+                circle(app, x + 5, y + 5, 30, background(tile, kind))?;
+                for dx in [10, 25] { circle(app, x + dx, y + 18, 5, 0xFFFFFF)?; }
+            } else {
+                for column in 0i32..40 {
+                    let sag = (column * (39 - column)) / 130;
+                    app.rectangle(x + column, y + sag, 2, 3, 0xFFFFFF)?;
+                }
+                for dx in [4, 17, 30] {
+                    app.rectangle(x + dx + 3, y + 4, 3, 14, 0xFFFFFF)?;
+                    rounded_rect(app, TileRect { x: x + dx, y: y + 14, width: 10, height: 15 }, 0xFFFFFF, 5)?;
+                    rounded_rect(app, TileRect { x: x + dx + 3, y: y + 17, width: 4, height: 8 },
+                        background(tile, kind), 2)?;
+                }
+            }
+            return Ok(true);
+        }
+        self.icon_at(app, rect, rect.x + rect.width - 40, rect.y + 8, code, 0xFFFFFF)
+    }
+
+    fn icon_at(&self, app: &App<'_>, rect: TileRect, x: i32, y: i32, code: char, color: u32) -> Result<bool> {
+        let Some(font) = self.icons.as_ref() else { return Ok(false); };
+        if x < rect.x || y < rect.y || x + 32 > rect.x + rect.width || y + 32 > rect.y + rect.height {
+            return Ok(false);
+        }
         let mut buf = [0; 4];
         let glyph = code.encode_utf8(&mut buf);
-        let result = font.draw_clipped(rect.x + rect.width - 40, rect.y + 8, 0xFFFFFF, glyph,
+        let result = font.draw_clipped(x, y, color, glyph,
             (rect.x, rect.y, rect.width as u32, rect.height as u32));
         match result {
             Ok(_) => Ok(true),
@@ -99,7 +142,7 @@ impl<'a> Fonts<'a> {
         }
     }
 
-    fn multiline(&self, app: &App<'_>, rect: TileRect, text: &str, large: bool) -> Result<()> {
+    fn multiline(&self, app: &App<'_>, rect: TileRect, text: &str, large: bool, centered: bool, color: u32) -> Result<()> {
         if rect.width <= 0 || rect.height <= 0 { return Ok(()); }
         let font = if large && rect.height >= 28 { self.large.as_ref().or(self.small.as_ref()) }
             else { self.small.as_ref() };
@@ -135,17 +178,17 @@ impl<'a> Fonts<'a> {
             }
             if lines.len() == max_lines { break; }
         }
-        let start = rect.y + (rect.height - lines.len() as i32 * line_height) / 2;
+        let start = rect.y + if centered { (rect.height - lines.len() as i32 * line_height) / 2 } else { 0 };
         for (index, line) in lines.iter().enumerate() {
             self.text(app, TileRect { x: rect.x, y: start + index as i32 * line_height,
-                width: rect.width, height }, line, 0xFFFFFF, large, true)?;
+                width: rect.width, height }, line, color, large, centered)?;
         }
         Ok(())
     }
 }
 
 pub fn fallback() -> Fonts<'static> {
-    Fonts { small: None, large: None, icons: None }
+    Fonts { small: None, medium: None, large: None, icons: None }
 }
 
 fn icon_code(tile: &Value, kind: i64) -> Option<char> {
@@ -183,9 +226,17 @@ fn background(tile: &Value, kind: i64) -> u32 {
 
 fn rounded_tile(app: &App<'_>, rect: TileRect, color: u32) -> Result<()> {
     app.rectangle(rect.x, rect.y, rect.width as u32, rect.height as u32, BACKGROUND)?;
-    let radius = 6.min(rect.width / 2).min(rect.height / 2);
+    rounded_rect(app, rect, color, 12)
+}
+
+pub(super) fn rounded_rect(app: &App<'_>, rect: TileRect, color: u32, radius: i32) -> Result<()> {
+    let radius = radius.min(rect.width / 2).min(rect.height / 2).max(0);
     for row in 0..radius {
-        let inset = (radius - row + 1) / 2;
+        let dy = 2 * (radius - row) - 1;
+        let mut inset = 0;
+        while (2 * (radius - inset) - 1).pow(2) + dy * dy > 4 * radius * radius {
+            inset += 1;
+        }
         let width = (rect.width - inset * 2) as u32;
         if width != 0 {
             app.rectangle(rect.x + inset, rect.y + row, width, 1, color)?;
@@ -199,6 +250,10 @@ fn rounded_tile(app: &App<'_>, rect: TileRect, color: u32) -> Result<()> {
 }
 
 fn sensor_arc(app: &App<'_>, x: i32, y: i32, size: i32, ratio: Option<f64>) -> Result<()> {
+    gauge_arc(app, x, y, size, ratio, 0x333333, 0x26A69A)
+}
+
+fn gauge_arc(app: &App<'_>, x: i32, y: i32, size: i32, ratio: Option<f64>, track: u32, fill: u32) -> Result<()> {
     let thickness = (size / 10).max(2);
     let inner = size - 2 * thickness;
     let limit = ratio.map(|value| if value >= 1.0 { 6145 } else { (value * 6144.0) as i32 }).unwrap_or(0);
@@ -226,7 +281,7 @@ fn sensor_arc(app: &App<'_>, x: i32, y: i32, size: i32, ratio: Option<f64>) -> R
             } else {
                 None
             };
-            let color = angle.map(|angle| if angle < limit { 0x26A69A } else { 0x333333 });
+            let color = angle.map(|angle| if angle < limit { fill } else { track });
             if color != previous {
                 if let Some(color) = previous {
                     app.rectangle(x + start, y + row, (col - start) as u32, 1, color)?;
@@ -245,7 +300,7 @@ fn number(tile: &Value, name: &str, fallback: f64) -> f64 {
     }).filter(|value: &f64| value.is_finite()).unwrap_or(fallback)
 }
 
-fn integer(tile: &Value, name: &str, fallback: i64) -> i64 {
+pub(super) fn integer(tile: &Value, name: &str, fallback: i64) -> i64 {
     tile.get(name).and_then(|value| {
         value.as_i64().or_else(|| value.as_str().and_then(|text| text.parse().ok()))
     }).unwrap_or(fallback)
@@ -303,15 +358,17 @@ pub fn clock(app: &App<'_>, fonts: &Fonts<'_>, rect: TileRect, tile: &Value, bat
     let show_battery = boolean(tile, "clock_show_battery", false);
     let bottom = if show_battery { 28 } else { 8 };
     let available = (rect.height - top - bottom).max(0);
-    let section = if time.is_some() && date.is_some() { available / 2 } else { available };
+    let together = time.is_some() && date.is_some() && available >= 76;
+    let section = if together { 44 } else if time.is_some() && date.is_some() { available / 2 } else { available };
+    let top = if together { top + (available - 76) / 2 } else { top };
     let width = (rect.width - 16).max(0);
     if let Some(time) = time.as_deref() {
         fonts.text(app, TileRect { x: rect.x + 8, y: rect.y + top, width, height: section },
             time, 0xFFFFFF, available_clock, true)?;
     }
     if let Some(date) = date.as_deref() {
-        fonts.text(app, TileRect { x: rect.x + 8, y: rect.y + top + if time.is_some() { section } else { 0 },
-            width, height: section }, date, 0xCCCCCC, false, true)?;
+        fonts.medium_text(app, TileRect { x: rect.x + 8, y: rect.y + top + if time.is_some() { section } else { 0 },
+            width, height: if together { 32 } else { section } }, date, 0xCCCCCC, true)?;
     }
     if show_battery {
         let value = battery.filter(|value| (0..=100).contains(value))
@@ -328,48 +385,69 @@ pub fn tile(
 ) -> Result<()> {
     let kind = data.get("type").and_then(Value::as_i64).unwrap_or(TILE_EMPTY);
     let color = background(data, kind);
-    let inline_weather = kind == TILE_WEATHER && rect.width >= 800 && rect.height >= 480;
+    let inline_weather = kind == TILE_WEATHER && (weather_card(rect) || rect.width >= 800 && rect.height >= 480);
+    let custom_header = inline_weather || matches!(kind, TILE_SETTINGS | TILE_CLIMATE | TILE_MEDIA | TILE_DART | TILE_CLOCK | TILE_ENERGY);
     if let Some(id) = button {
         app.button(rect.x, rect.y, rect.width as u32, rect.height as u32, id, color)?;
     }
     rounded_tile(app, rect, color)?;
-    let icon = if kind == TILE_SETTINGS || inline_weather { false } else { fonts.icon(app, rect, data, kind)? };
+    let icon = !custom_header && fonts.icon(app, rect, data, kind)?;
+    if kind == TILE_NAVIGATE && rect.width >= 64 && rect.height >= 64 {
+        navigation_arrow(app, rect.x + rect.width - 42, rect.y + 16)?;
+    }
     let title = data.get("title").and_then(Value::as_str).filter(|text| !text.is_empty())
         .or_else(|| tile_entity(data).filter(|text| !text.is_empty()))
         .unwrap_or(match kind { TILE_NAVIGATE => "Folder", TILE_BACK => "Back", TILE_SETTINGS => "Settings", _ => "" });
     let inset = 8.min(rect.width / 4).min(rect.height / 4);
     let content_width = (rect.width - 2 * inset).max(0);
     let title_width = if icon { (rect.width - inset - 40).max(0) } else { content_width };
-    if inline_weather {
+    if inline_weather || matches!(kind, TILE_CLIMATE | TILE_MEDIA) && rect.width >= 220 && rect.height >= 180 {
         fonts.text_aligned(app, TileRect { x: rect.x + rect.width / 2, y: rect.y + inset,
-            width: rect.width / 2 - inset, height: 20 }, title, 0xFFFFFF, false, false, true)?;
-    } else if rect.height >= 32 {
+            width: rect.width / 2 - inset, height: 20 }, title,
+            if kind == TILE_MEDIA { 0xA7B2BD } else { 0xFFFFFF }, false, false, true)?;
+    } else if kind == TILE_ENERGY && rect.height >= 100 {
+        fonts.multiline(app, TileRect { x: rect.x + inset, y: rect.y + inset,
+            width: content_width, height: 40 }, title, false, false, 0xA7B2BD)?;
+    } else if kind != TILE_DART && rect.height >= 32 {
         let navigate = matches!(kind, TILE_NAVIGATE | TILE_SETTINGS) && rect.height >= 64;
         let title_rect = if navigate {
-            TileRect { x: rect.x + inset, y: rect.y + rect.height / 2 - 10,
+            TileRect { x: rect.x + inset, y: rect.y + rect.height / 2 + if kind == TILE_SETTINGS { 8 } else { -10 },
                 width: if icon && rect.height < 96 { title_width } else { content_width }, height: 20 }
         } else {
             TileRect { x: rect.x + inset, y: rect.y + inset, width: title_width, height: (rect.height - 2 * inset).min(20) }
         };
-        fonts.text(app, title_rect, title, if navigate { 0xFFFFFF } else { 0xA7B2BD }, false, navigate)?;
+        let title_color = if navigate || kind == TILE_SWITCH { 0xFFFFFF } else { 0xA7B2BD };
+        fonts.text(app, title_rect, title, title_color, false, kind == TILE_SETTINGS)?;
+    }
+    if kind == TILE_DART {
+        let size = 86.min(rect.width - 16).min(rect.height - 44).max(0);
+        for (diameter, color) in [(86, 0x161616), (72, 0xE8D086), (56, 0xC83232),
+            (42, 0x161616), (28, 0x288A55), (12, 0xC83232)]
+        {
+            let diameter = size * diameter / 86;
+            rounded_rect(app, TileRect { x: rect.x + (rect.width - diameter) / 2,
+                y: rect.y + (rect.height - diameter) / 2, width: diameter, height: diameter }, color, diameter / 2)?;
+        }
+        return tile_line(app, fonts, rect, 8, rect.height - 30, rect.width - 16, 22,
+            if title.is_empty() { "Darts" } else { title }, 0xFFFFFF, false);
     }
     if kind == TILE_TEXT {
         let value = data.get("text_value").and_then(Value::as_str).filter(|text| !text.is_empty()).unwrap_or("--");
         let top = if title.is_empty() { inset } else { inset + 22 };
         return fonts.multiline(app, TileRect { x: rect.x + inset, y: rect.y + top,
             width: content_width, height: (rect.height - top - inset).max(0) },
-            value, matches!(integer(data, "text_value_font", 0), 1 | 2));
+            value, matches!(integer(data, "text_value_font", 0), 1 | 2), true, 0xFFFFFF);
     }
     let value = state.map(|(value, _)| value);
     if let Some(value) = value {
-        if kind == TILE_SWITCH && matches!(value, "on" | "off") && rect.width >= 64 && rect.height >= 64 {
+        if kind == TILE_SWITCH && rect.width >= 64 && rect.height >= 64 {
             let track = TileRect {
                 x: rect.x + rect.width * 14 / 100, y: rect.y + rect.height / 2,
                 width: rect.width * 72 / 100, height: rect.height * 44 / 100,
             };
-            app.rectangle(track.x, track.y, track.width as u32, track.height as u32,
-                if value == "on" { 0x3B82F6 } else { 0x2A2A2A })?;
-            fonts.text(app, track, if value == "on" { "ON" } else { "OFF" }, 0xFFFFFF, false, true)?;
+            rounded_rect(app, track, if value == "on" { 0x3B82F6 } else { 0x2A2A2A }, track.height / 2)?;
+            let caption = match value { "on" => "ON", "off" => "OFF", _ => value };
+            fonts.text(app, track, caption, 0xFFFFFF, false, true)?;
             return Ok(());
         }
         let formatted = if kind == TILE_SENSOR {
@@ -409,8 +487,8 @@ pub fn tile(
         fonts.text(app, TileRect { x: rect.x + content_left, y: rect.y + top, width: text_width, height: value_height },
             value_text, 0xFFFFFF, large_value, true)?;
         if show_unit && let Some(unit) = unit {
-            fonts.text(app, TileRect { x: rect.x + content_left, y: rect.y + rect.height - inset - 20, width: text_width, height: 20 },
-                unit, 0xA7B2BD, false, true)?;
+            fonts.text_aligned(app, TileRect { x: rect.x + content_left, y: rect.y + rect.height - inset - 20, width: text_width, height: 20 },
+                unit, 0xA7B2BD, false, false, true)?;
         }
         if gauge_size > 0 && let Some(ratio) = gauge {
             sensor_arc(app, rect.x + inset, rect.y + rect.height - inset - gauge_size, gauge_size, ratio)?;
@@ -428,6 +506,19 @@ fn format_number(value: f64) -> String {
         text.truncate(text.len() - 2);
     }
     text
+}
+
+fn weather_card(rect: TileRect) -> bool {
+    rect.width >= 160 && rect.height >= 170 && !(rect.width >= 600 && rect.height >= 320)
+}
+
+fn navigation_arrow(app: &App<'_>, x: i32, y: i32) -> Result<()> {
+    app.rectangle(x + 2, y + 13, 28, 4, 0x26A69A)?;
+    for row in 0i32..30 {
+        let edge = 27 - (row - 15).abs();
+        app.rectangle(x + edge, y + row, 4, 1, 0x26A69A)?;
+    }
+    Ok(())
 }
 
 fn forecast_icon(app: &App<'_>, x: i32, y: i32, size: i32, icon: &str) -> Result<()> {
@@ -596,15 +687,19 @@ fn weather_forecast(
                 [(seconds.div_euclid(86_400) + 4).rem_euclid(7) as usize]);
         let fallback = format!("Day {}", index + 1);
         if !large {
-            let show_icon = rect.height >= 220 && width >= 16;
-            let y = rect.height - if show_icon { 92 } else { 70 };
+            let show_icon = rect.height >= 220 && width >= 24;
+            let icon_size = 48.min(width - 8);
+            let y = rect.height - if show_icon { 112 } else { 70 };
             tile_line(app, fonts, rect, x, y, width, 18, weekday.unwrap_or(&fallback), 0xFFFFFF, false)?;
-            if show_icon { forecast_icon(app, rect.x + x + (width - 16) / 2, rect.y + y + 20, 16, &day.icon)?; }
-            let offset = if show_icon { 20 } else { 0 };
-            tile_line(app, fonts, rect, x, y + 20 + offset, width, 18,
-                &format!("{}°", format_number(day.high)), temperature_color(day.high), false)?;
-            tile_line(app, fonts, rect, x, y + 40 + offset, width, 18,
-                &format!("{}°", format_number(day.low)), temperature_color(day.low), false)?;
+            if show_icon { forecast_icon(app, rect.x + x + (width - icon_size) / 2, rect.y + y + 20, icon_size, &day.icon)?; }
+            let temperature = |value| if weather_card(rect) {
+                format!("{value:.1}{}", unit.filter(|unit| !unit.is_empty()).unwrap_or("°"))
+            } else { format!("{}°", format_number(value)) };
+            let high_y = if show_icon { rect.height - 44 } else { y + 20 };
+            tile_line(app, fonts, rect, x, high_y, width, 18,
+                &temperature(day.high), temperature_color(day.high), false)?;
+            tile_line(app, fonts, rect, x, high_y + 20, width, 18,
+                &temperature(day.low), temperature_color(day.low), false)?;
             continue;
         }
         let day_y = if inline { 112 } else { 104 };
@@ -690,16 +785,23 @@ pub fn tile_live(
             }
             _ => String::from("Energy statistics unavailable"),
         };
-        tile_line(app, fonts, rect, 8, 40, rect.width - 16, 28, &label, 0xFFFFFF,
+        tile_line(app, fonts, rect, 8, (rect.height - 44) / 2, rect.width - 16, 44, &label, 0xFFFFFF,
             matches!(energy, Some(crate::energy::Display::Value(_))))?;
         if matches!(energy, Some(crate::energy::Display::Value(_))) && rect.height >= 90
-            && let Some(unit) = data.get("sensor_unit").and_then(Value::as_str).filter(|unit| !unit.is_empty())
         {
-            tile_line(app, fonts, rect, 8, rect.height - 25, rect.width - 16, 18, unit, 0xA7B2BD, false)?;
+            let unit = data.get("sensor_unit").and_then(Value::as_str).filter(|unit| !unit.is_empty()).unwrap_or("--");
+            fonts.text_aligned(app, TileRect { x: rect.x + 8, y: rect.y + rect.height - 26,
+                width: rect.width - 16, height: 18 }, unit, 0xA7B2BD, false, false, true)?;
         }
         return Ok(());
     }
     if !specialized { return Ok(()); }
+    if kind == TILE_MEDIA && rect.width >= 220 && rect.height >= 180 {
+        return media_tile(app, fonts, rect, data, state);
+    }
+    if kind == TILE_CLIMATE && rect.width >= 220 && rect.height >= 220 {
+        return climate_tile(app, fonts, rect, data, state, auxiliary);
+    }
     let Some(state) = state.filter(|state| !matches!(state.state.as_str(), "unavailable" | "unknown")) else {
         return tile_line(app, fonts, rect, 8, 40, rect.width - 16, 20, "Unavailable", 0xE5C36A, false);
     };
@@ -710,7 +812,18 @@ pub fn tile_live(
                 _ => (None, state.state.as_str()),
             };
             let inline = rect.width >= 800 && rect.height >= 480;
-            if inline {
+            if weather_card(rect) {
+                if icon_code(data, kind).is_some() {
+                    forecast_icon(app, rect.x + 8, rect.y + 12, 48, condition)?;
+                }
+                let value = temperature.map_or_else(|| String::from("--"), |value| {
+                    format!("{value:.1} {}", state.unit.as_deref().unwrap_or("°C"))
+                });
+                fonts.medium_text(app, TileRect { x: rect.x + 56, y: rect.y + 18,
+                    width: (rect.width / 2 - 56).max(0), height: 28 }, &value, 0x4DB3FF, false)?;
+                fonts.text(app, TileRect { x: rect.x + 56, y: rect.y + 42,
+                    width: rect.width - 64, height: 20 }, condition, 0xFFFFFF, false, false)?;
+            } else if inline {
                 if icon_code(data, kind).is_some() {
                     forecast_icon(app, rect.x + 8, rect.y + 10, 48, condition)?;
                 }
@@ -819,6 +932,134 @@ pub fn tile_live(
     Ok(())
 }
 
+fn circle(app: &App<'_>, x: i32, y: i32, diameter: i32, color: u32) -> Result<()> {
+    rounded_rect(app, TileRect { x, y, width: diameter, height: diameter }, color, diameter / 2)
+}
+
+fn battery_icon(app: &App<'_>, x: i32, y: i32, value: Option<i32>, color: u32, background: u32) -> Result<()> {
+    app.rectangle(x + 8, y, 10, 4, color)?;
+    app.rectangle(x + 2, y + 4, 22, 36, color)?;
+    app.rectangle(x + 5, y + 7, 16, 30, background)?;
+    if let Some(value) = value {
+        let fill = value.clamp(0, 100) as u32 * 30 / 100;
+        if fill > 0 { app.rectangle(x + 5, y + 37 - fill as i32, 16, fill, color)?; }
+    }
+    Ok(())
+}
+
+fn climate_tile(app: &App<'_>, fonts: &Fonts<'_>, rect: TileRect, data: &Value,
+    state: Option<&EntityState>, auxiliary: Option<&EntityState>) -> Result<()> {
+    let state = state.filter(|state| !matches!(state.state.as_str(), "unavailable" | "unknown"));
+    let climate = state.and_then(|state| state.climate.as_ref());
+    let off = state.is_none_or(|state| state.state == "off");
+    let color = if off { 0x777777 } else { 0xFFB84D };
+    if let Some(code) = icon_code(data, TILE_CLIMATE) {
+        fonts.icon_at(app, rect, rect.x + 8, rect.y + 12, code, color)?;
+    }
+    let size = (rect.width.min(rect.height) - 40).min(400);
+    let x = rect.x + (rect.width - size) / 2;
+    let y = rect.y + (rect.height - size) / 2 + 4;
+    let target = climate.and_then(|climate| climate.temperature).filter(|value| value.is_finite());
+    let ratio = target.map(|value| ((value - 5.0) / 30.0).clamp(0.0, 1.0));
+    gauge_arc(app, x, y, size, if off { None } else { ratio }, 0x777777, 0xFFB84D)?;
+    let thickness = (size / 10).max(2);
+    let radius = (size - thickness) / 2;
+    let diagonal = radius * 707 / 1000;
+    for sign in [-1, 1] {
+        circle(app, x + size / 2 + sign * diagonal - thickness / 2,
+            y + size / 2 + diagonal - thickness / 2, thickness, 0x777777)?;
+    }
+    if let Some(value) = climate.and_then(|climate| climate.current_temperature).filter(|value| value.is_finite()) {
+        fn sine(mut angle: f64) -> f64 {
+            if angle >= core::f64::consts::TAU { angle -= core::f64::consts::TAU; }
+            let sign = if angle > core::f64::consts::PI { angle -= core::f64::consts::PI; -1.0 } else { 1.0 };
+            let product = angle * (core::f64::consts::PI - angle);
+            sign * 16.0 * product / (5.0 * core::f64::consts::PI * core::f64::consts::PI - 4.0 * product)
+        }
+        let angle = (135.0 + ((value - 5.0) / 30.0).clamp(0.0, 1.0) * 270.0).to_radians();
+        let cx = x + size / 2 + (sine(angle + core::f64::consts::FRAC_PI_2) * radius as f64) as i32;
+        let cy = y + size / 2 + (sine(angle) * radius as f64) as i32;
+        circle(app, cx - thickness / 2, cy - thickness / 2, thickness, 0xF44336)?;
+        circle(app, cx - thickness / 2 + 5, cy - thickness / 2 + 5, (thickness - 10).max(2), 0xDDDDDD)?;
+    }
+    let current = climate.and_then(|climate| climate.current_temperature)
+        .map_or_else(|| String::from("--"), format_number);
+    fonts.draw_text(app, TileRect { x: rect.x + 8, y: rect.y + rect.height / 2 - 28,
+        width: rect.width - 16, height: 56 }, &current, 0xFFFFFF,
+        fonts.large.as_ref().or(fonts.small.as_ref()), true, false)?;
+    let target = target.map(format_number).or_else(|| {
+        let climate = climate?;
+        Some(format!("{}-{}", format_number(climate.target_temp_low?), format_number(climate.target_temp_high?)))
+    }).unwrap_or_else(|| String::from("--"));
+    tile_line(app, fonts, rect, 8, rect.height / 2 + 30, rect.width - 16, 20, &target, 0xA7B2BD, false)?;
+    if let Some(percent) = auxiliary.and_then(|state| state.state.parse::<i32>().ok()).filter(|value| (0..=100).contains(value)) {
+        let color = if percent < 20 { 0xF44336 } else { 0xFFFFFF };
+        battery_icon(app, rect.x + rect.width - 42, rect.y + 30, Some(percent), color, background(data, TILE_CLIMATE))?;
+        tile_line(app, fonts, rect, rect.width - 52, 72, 44, 18, &format!("{percent}%"), color, false)?;
+    }
+    for (x, caption, preset) in [(8, "-", "16°"), (rect.width - 42, "+", "21°")] {
+        circle(app, rect.x + x, rect.y + rect.height - 76, 34, 0x4A4A4A)?;
+        tile_line(app, fonts, rect, x, rect.height - 76, 34, 34, caption, 0xFFFFFF, false)?;
+        let left = if x == 8 { 8 } else { rect.width - 70 };
+        rounded_rect(app, TileRect { x: rect.x + left, y: rect.y + rect.height - 34, width: 62, height: 26 },
+            0x4A4A4A, 6)?;
+        tile_line(app, fonts, rect, left, rect.height - 34, 62, 26, preset, 0xFFFFFF, false)?;
+    }
+    Ok(())
+}
+
+fn media_tile(app: &App<'_>, fonts: &Fonts<'_>, rect: TileRect, data: &Value, state: Option<&EntityState>) -> Result<()> {
+    if let Some(code) = icon_code(data, TILE_MEDIA) {
+        fonts.icon_at(app, rect, rect.x + 8, rect.y + 12, code, 0x26A69A)?;
+    }
+    let detail = state.and_then(|state| match &state.detail {
+        Some(EntityDetail::Media { title, artist, volume }) => Some((title.as_str(), artist.as_str(), *volume)),
+        _ => None,
+    });
+    let title = detail.map(|detail| detail.0).filter(|text| !text.is_empty()).unwrap_or("--");
+    let artist = detail.map(|detail| detail.1).filter(|text| !text.is_empty()).unwrap_or("--");
+    tile_line(app, fonts, rect, 8, rect.height / 2 - 28, rect.width - 16, 24, title, 0xFFFFFF, false)?;
+    tile_line(app, fonts, rect, 8, rect.height / 2, rect.width - 16, 22, artist, 0xA7B2BD, false)?;
+    let status = state.map_or("unavailable", |state| state.state.as_str());
+    tile_line(app, fonts, rect, 8, rect.height - 100, rect.width - 16, 20, status, 0xA7B2BD, false)?;
+    let volume = detail.and_then(|detail| detail.2).filter(|value| value.is_finite()).map(|value| value.clamp(0.0, 1.0));
+    let track = TileRect { x: rect.x + 72, y: rect.y + rect.height - 64, width: rect.width - 148, height: 12 };
+    rounded_rect(app, track, 0x183B52, 6)?;
+    if let Some(volume) = volume {
+        let fill = (track.width as f64 * volume) as i32;
+        if fill > 0 {
+            rounded_rect(app, TileRect { width: fill, ..track }, 0x26A69A, 6)?;
+        }
+        circle(app, track.x + fill - 10, track.y - 4, 20, 0xFFFFFF)?;
+    }
+    let label = volume.map_or_else(|| String::from("--%"), |value| format!("{:.0}%", value * 100.0));
+    tile_line(app, fonts, rect, rect.width - 65, rect.height - 71, 57, 26, &label, 0xA7B2BD, false)?;
+    let speaker_y = rect.y + rect.height - 74;
+    app.rectangle(rect.x + 12, speaker_y + 10, 7, 12, 0xA7B2BD)?;
+    for row in 0i32..30 {
+        let width = 12 - (row - 15).abs().min(12);
+        if width > 0 { app.rectangle(rect.x + 18, speaker_y + row, width as u32, 1, 0xA7B2BD)?; }
+    }
+    for (index, direction) in [(0, -1), (1, 1), (2, 1)] {
+        let cx = rect.x + rect.width * (index + 1) / 4;
+        let cy = rect.y + rect.height - 25;
+        circle(app, cx - 18, cy - 17, 34, 0x333333)?;
+        if index == 1 && status == "playing" {
+            for dx in [-7, 3] { app.rectangle(cx + dx, cy - 10, 5, 20, 0xFFFFFF)?; }
+        } else {
+            for row in 0i32..24 {
+                let width = 15 - (row - 12).abs();
+                if width > 0 {
+                    let x = if direction < 0 { cx + 7 - width } else { cx - 7 };
+                    app.rectangle(x, cy - 12 + row, width as u32, 1, 0xFFFFFF)?;
+                }
+            }
+        }
+        if index != 1 { app.rectangle(cx + if direction < 0 { -10 } else { 10 }, cy - 12, 3, 24, 0xFFFFFF)?; }
+    }
+    Ok(())
+}
+
 fn tile_line(app: &App<'_>, fonts: &Fonts<'_>, rect: TileRect, x: i32, y: i32, width: i32, height: i32,
     text: &str, color: u32, large: bool) -> Result<()> {
     let left = x.clamp(0, rect.width);
@@ -839,16 +1080,17 @@ pub fn settings_battery(app: &App<'_>, fonts: &Fonts<'_>, rect: TileRect, data: 
         Some(_) => 0xE87070,
         None => 0xFFFFFF,
     };
-    let x = rect.x + rect.width - 30;
-    let y = rect.y + 7;
-    app.rectangle(x + 7, y, 6, 2, color)?;
-    app.rectangle(x, y + 2, 20, 12, color)?;
-    app.rectangle(x + 2, y + 4, 16, 8, background(data, TILE_SETTINGS))?;
-    if let Some(value) = value {
-        let fill = value as u32 * 16 / 100;
-        if fill > 0 { app.rectangle(x + 2, y + 4, fill, 8, color)?; }
+    if rect.height < 84 {
+        let x = rect.x + rect.width - 30;
+        app.rectangle(x, rect.y + 8, 20, 12, color)?;
+        let label = value.map_or_else(|| String::from("--%"), |value| format!("{value}%"));
+        return tile_line(app, fonts, rect, rect.width - 58, 24, 50, 18, &label, 0xFFFFFF, false);
     }
+    let x = rect.x + rect.width - 50;
+    let y = rect.y + 18;
+    battery_icon(app, x, y, value, color, background(data, TILE_SETTINGS))?;
     let label = value.map_or_else(|| String::from("--%"), |value| format!("{value}%"));
-    fonts.text(app, TileRect { x: rect.x + rect.width - 48, y: y + 16, width: 44, height: 16 },
-        &label, 0xFFFFFF, false, true)
+    let left = (rect.width - 66).max(0);
+    fonts.medium_text(app, TileRect { x: rect.x + left, y: y + 40, width: (rect.width - left).min(60), height: 26 },
+        &label, 0xFFFFFF, true)
 }

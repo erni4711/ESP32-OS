@@ -33,6 +33,8 @@ pub const CAP_AUTHENTICATED_GET: u32 = 9;
 pub const CAP_NAMED_SETTINGS: u32 = 10;
 pub const CAP_DEVICE: u32 = 11;
 pub const CAP_RGB565: u32 = 12;
+pub const CAP_AUDIO: u32 = 16;
+pub const CAP_PARTIAL_REDRAW: u32 = 17;
 pub const CAP_HTTPS_LISTENER: u32 = 13;
 pub const CAP_SD_MEDIA: u32 = 14;
 pub const CAP_TEMP_MEDIA: u32 = 15;
@@ -136,6 +138,14 @@ impl<'a> App<'a> {
 
     pub fn redraw(&self, begin: bool) -> Result<()> {
         checked(unsafe { (self.api.redraw)(u32::from(begin)) }).map(|_| ())
+    }
+
+    /// Begin a partial repaint without clearing existing touch targets.
+    /// Finish with `redraw(false)`. Older firmware returns `UNSUPPORTED`.
+    pub fn redraw_partial(&self) -> Result<()> {
+        let api: &raw::PartialRedrawV1 = interface(self.api, CAP_PARTIAL_REDRAW, 1)?;
+        if checked(unsafe { (api.begin)() })? != 0 { return Err(Error::INVALID); }
+        Ok(())
     }
 
     pub fn rectangle(&self, x: i32, y: i32, width: u32, height: u32, color: u32) -> Result<()> {
@@ -250,6 +260,19 @@ impl<'a> App<'a> {
         let status = checked(unsafe { (api.draw)(x, y, width, height, pixels.as_ptr(), length(pixels.len())?) })?;
         if status != 0 { return Err(Error::INVALID); }
         Ok(())
+    }
+
+    pub fn audio(&self) -> Result<Audio<'_>> {
+        match interface::<raw::AudioV4>(self.api, CAP_AUDIO, 4) {
+            Ok(api) => return Ok(Audio { api: &api.base.base, switch: Some(&api.base), knock: Some(api) }),
+            Err(Error::UNSUPPORTED) => {}
+            Err(error) => return Err(error),
+        }
+        match interface::<raw::AudioV3>(self.api, CAP_AUDIO, 3) {
+            Ok(api) => Ok(Audio { api: &api.base, switch: Some(api), knock: None }),
+            Err(Error::UNSUPPORTED) => Ok(Audio { api: interface(self.api, CAP_AUDIO, 2)?, switch: None, knock: None }),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn text_websocket(&self, url: &str, ca: &[u8]) -> Result<TextWebSocket<'_>> {
@@ -413,6 +436,10 @@ impl<'a> App<'a> {
     }
 }
 
+/// Process-owned opaque font handle. Updated kernels share bitmap data in a
+/// kernel cache and evict it after 10 idle seconds or under memory pressure.
+/// Handles survive eviction; subsequent operations reload the file and may
+/// return storage, format or memory errors even after a successful load.
 pub struct Font<'a> {
     api: &'a raw::FontExtension,
     handle: *mut core::ffi::c_void,
@@ -687,6 +714,33 @@ impl Device<'_> {
         if checked(unsafe { (self.api.write)(property as u32, value) })? != 0 {
             return Err(Error::INVALID);
         }
+        Ok(())
+    }
+}
+
+pub struct Audio<'a> {
+    api: &'a raw::AudioV2,
+    switch: Option<&'a raw::AudioV3>,
+    knock: Option<&'a raw::AudioV4>,
+}
+
+impl Audio<'_> {
+    pub fn click(&self) -> Result<()> {
+        if checked(unsafe { (self.api.click)() })? != 0 { return Err(Error::INVALID); }
+        Ok(())
+    }
+
+    /// Play a mechanical switch effect; requires native audio version 3.
+    pub fn switch_click(&self) -> Result<()> {
+        let api = self.switch.ok_or(Error::UNSUPPORTED)?;
+        if checked(unsafe { (api.switch_click)() })? != 0 { return Err(Error::INVALID); }
+        Ok(())
+    }
+
+    /// Play a short navigation knock; requires native audio version 4.
+    pub fn knock(&self) -> Result<()> {
+        let api = self.knock.ok_or(Error::UNSUPPORTED)?;
+        if checked(unsafe { (api.knock)() })? != 0 { return Err(Error::INVALID); }
         Ok(())
     }
 }

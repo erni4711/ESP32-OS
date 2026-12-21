@@ -225,6 +225,48 @@ fn driver_preserves_messages_and_waits_for_each_ordered_transition() {
 }
 
 #[test]
+fn driver_refresh_hides_old_state_and_requests_fresh_ids_without_waiting_for_initial_state() {
+    for initial in [false, true] {
+        let mut transport = Loopback::new();
+        let mut driver = EntityDriver::new(1, 10).unwrap();
+        let mut clock = || 0;
+        let desired = [String::from("light.room")];
+        driver.reconcile(&mut transport, &desired, &mut clock).unwrap();
+        transport.push(br#"{"id":2,"type":"result","success":true}"#);
+        driver.poll(&mut transport, &mut clock).unwrap();
+        if initial {
+            transport.push(br#"{"id":2,"type":"event","event":{"a":{"light.room":{"s":"on"}}}}"#);
+            driver.poll(&mut transport, &mut clock).unwrap();
+        }
+        driver.refresh();
+        assert!(driver.get("light.room").unwrap().is_none());
+        assert_eq!(driver.reconcile(&mut transport, &desired, &mut clock).unwrap(), Reconcile::Queued);
+        assert_eq!(transport.next_request, 4, "retire the accepted old subscription without awaiting its initial state");
+        driver.refresh();
+        assert_eq!(driver.reconcile(&mut transport, &desired, &mut clock).unwrap(), Reconcile::Waiting);
+        transport.push(if initial {
+            br#"{"id":2,"type":"event","event":{"c":{"light.room":{"+":{"s":"off"}}}}}"#
+        } else {
+            br#"{"id":2,"type":"event","event":{"a":{"light.room":{"s":"off"}}}}"#
+        });
+        assert!(!driver.poll(&mut transport, &mut clock).unwrap().changed);
+        assert!(driver.get("light.room").unwrap().is_none());
+        transport.push(br#"{"id":3,"type":"result","success":true}"#);
+        assert!(!driver.poll(&mut transport, &mut clock).unwrap().changed);
+        assert_eq!(driver.reconcile(&mut transport, &desired, &mut clock).unwrap(), Reconcile::Queued);
+        assert_eq!(transport.next_request, 5, "a shared entity must receive a fresh subscription");
+        transport.push(br#"{"id":4,"type":"result","success":true}"#);
+        driver.poll(&mut transport, &mut clock).unwrap();
+        transport.push(br#"{"id":2,"type":"event","event":{"c":{"light.room":{"+":{"s":"off"}}}}}"#);
+        assert!(!driver.poll(&mut transport, &mut clock).unwrap().changed);
+        assert!(driver.get("light.room").unwrap().unwrap().state().is_none());
+        transport.push(br#"{"id":4,"type":"event","event":{"a":{"light.room":{"s":"on"}}}}"#);
+        assert!(driver.poll(&mut transport, &mut clock).unwrap().changed);
+        assert_eq!(driver.get("light.room").unwrap().unwrap().state().unwrap().state, "on");
+    }
+}
+
+#[test]
 fn driver_rejects_late_acknowledged_results_and_clock_regressions() {
     let mut transport = Loopback::new();
     let mut driver = EntityDriver::new(1, 10).unwrap();

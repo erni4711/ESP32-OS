@@ -118,7 +118,7 @@ impl EntitySet {
                 && !self.unsubscribes.iter().any(|(subscription, _)| *subscription == entry.id())
         });
         if let Some(entry) = stale {
-            if !entry.ready() { return Ok(Reconcile::Waiting); }
+            if !entry.accepted() { return Ok(Reconcile::Waiting); }
             let id = entry.id();
             self.unsubscribe(transport, id)?;
             return Ok(Reconcile::Queued);
@@ -150,6 +150,10 @@ impl EntitySet {
 
     pub(crate) fn has_pending_operations(&self) -> bool {
         !self.unsubscribes.is_empty() || self.entries.iter().any(|entry| !entry.ready())
+    }
+
+    pub(crate) fn has_unconfirmed_operations(&self) -> bool {
+        !self.unsubscribes.is_empty() || self.entries.iter().any(|entry| !entry.accepted())
     }
 
     pub(crate) fn invalidate(&mut self) {

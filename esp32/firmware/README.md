@@ -69,6 +69,10 @@ previously installed images for other boards must not be used on it.
 The default chip profile is v1.x. Select `-ChipRevision rev3_x` for an
 LCD-X with a v3.x chip; this uses a separate build directory and does not
 change the default profile.
+LCD-X reserves a fixed 2 MiB program pool when the existing system-memory
+reserve permits it. Further program allocations use the existing system-heap
+fallback, retaining its 2 MiB safety reserve. Other boards keep their existing
+pool sizing.
 Its onboard 200 kΩ / 100 kΩ divider connects the battery to GPIO20. Battery
 level is estimated from voltage, not measured by a fuel gauge; verify the
 reading against a multimeter. A plausible voltage alone does not prove that a
@@ -84,66 +88,76 @@ $env:ESP32OS_DIRECT_LCD_X = '1'
 .\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os -NurBauen
 ```
 
-The separate `ESP32OS_BUFFERLOS_LCD_X=1` build flag selects an unfinished,
-host-tested direct-window renderer instead of the strip compositor. It removes
-window pixel buffers while retaining the three display buffers, but has not
-been validated on hardware and must not be deployed as a production build.
+Use `-BufferlessLcdX` for the experimental direct-window renderer instead of
+the strip compositor. This build-only switch enables
+`ESP32OS_NATIVE_LCD_X`, `ESP32OS_DIRECT_LCD_X` and `ESP32OS_BUFFERLOS_LCD_X`,
+and adds a `b` suffix to the output directory so buffered and bufferless
+images remain separate. The legacy `ESP32OS_BUFFERLOS_LCD_X` environment
+flag is also recognized by the script. Requires the LCD-X OS target,
+`-NurBauen`, and no `-Release`.
+When feature suffixes would make the build directory name longer than ten
+characters, the script shortens only the board/revision prefix to satisfy
+ESP-IDF's Windows path limit; the feature suffixes remain intact.
+
+```powershell
+.\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os -BufferlessLcdX -NurBauen
+```
+
+It replaces per-window pixel allocations with one shared application drawing
+buffer and retains three LCD scanout framebuffers. There is no separate
+display backbuffer and no 100-ms copy limit. A free framebuffer is seeded from
+the newest coherent composed image, preserving inactive windows and dialogs.
+Application drawing is serialized through the shared, row-major pixel buffer;
+only changed, visible parts of the drawing window are blitted into the reserved
+framebuffer. A window taking ownership seeds its visible pixels from that
+framebuffer so inversion and alpha blending keep the existing image. Newly
+exposed background windows may use the same application buffer for redraw.
+Kernel decorations and the cursor compose into the reserved framebuffer.
+Neither scanning, queued nor screenshot-pinned framebuffers are modified.
+At 800 by 1280 RGB565, scanout storage is 6,144,000 bytes and the one application
+pixel buffer is 2,048,000 bytes, totaling 8,192,000 bytes. The latter is reported
+in `window_pixels`, counted once regardless of window count. Other renderer
+configurations are unchanged. This remains an experimental renderer.
 Apps need to redraw their complete visible contents on a redraw event; older
 apps are best-effort and may leave artifacts. Without this flag the existing
 renderer is unchanged.
 
-For the experimental HATi fullscreen preview, add `-HatiPreview` to that
-build-only command. Launch **HATi panel preview** from the app menu. A Settings
-tile (type 7) opens the dialog for Exit, autostart, HA setup, Web Admin,
-brightness, screen-off timeout and confirmed reboot. It shows screen, memory,
-Wi-Fi and HA configuration information. Experimental live HA connectivity is
-under development and has not been validated on hardware. Rejected or
-unconfirmed light or switch commands are reported on the panel. The WebSocket
-transport handles fragmented messages and ESP-IDF-consumed control frames; its
-host regression test uses mocked transport reads. Brightness and timeout use
-the system-wide settings; sleep can also turn the display off. A fallback Settings button appears when the current
-grid has no visible Settings tile, including when a grid is missing or invalid.
-The current source reads stored grids,
-uses stored folder names when available, supports empty/text/clock/settings tiles and
-folder navigation, and includes experimental sensor, scene, switch/light and climate support.
-The experimental dashboard also displays weather, Energy Dashboard statistics,
-media metadata, a darts illustration, and up to four camera snapshots. Camera
-snapshots are requested one at a time every two seconds from the configured
-Home Assistant host, limited to 256 KiB compressed, and downsampled; oversized,
-failed, or unsupported images are reported. Camera tiles beyond the first four
-show an error. The HATi program requests a 2 MiB heap and may fail to start if a
-sufficiently large contiguous block is unavailable. These additions, including
-their runtime memory requirements, have not been verified on hardware. Weather
-forecast presentation is approximate. Large weather tiles can show daily rain
-and an hourly temperature chart from `sensor.owm_onecall_daily` and
-`sensor.owm_onecall_hourly`; missing data is marked unavailable. Home Assistant
-state and WebSocket messages are limited to 32 KiB. Media artwork and controls
-are not yet shown. Tapping a Dart tile launches `/sys/apps/hatidart.eapp`
-when installed and the firmware supports native apps (`-NativeApps`). HATi's
-interface pauses while Dart is open, but its Home Assistant workers continue;
-closing Dart returns to the same folder. Launch and startup failures are
-shown in HATi. This handoff still needs hardware validation.
-Scene tiles show their title or entity ID and run the configured `scene.*` or
-`script.*` entity on tap.
-Climate tiles show current and target temperatures, HVAC mode and a mode-dependent icon, plus
-the inferred `sensor.<climate-name>_battery` if available. Large tiles also
-show an approximate 5–35 °C gauge. Drag its target knob to preview a single
-target using the entity's advertised step (or 0.5 °C if absent); releasing
-sends one command within its advertised limits. Range targets continue to use
-the controls dialog. Drag previews redraw only the climate tile; the
-experimental native display path still composes and presents full frames.
-Tapping a climate
-tile opens controls for a single target or a low/high range and cycles through
-the modes advertised by Home Assistant. Missing values and rejected commands
-are reported; the state remains authoritative. Climate rendering and controls
-have not been verified on hardware. WLED tiles display light brightness and
-the selected preset, or unavailable values; tapping opens the existing light
-controls. Preset selection and restart are not implemented. WLED tiles infer
-`select.<light-name>_preset` when no preset entity is configured, keeping a
-trailing numeric suffix after the preset name. WLED display and controls have
-not been verified on hardware. The panel's
-feature-gated HTTPS admin service is available at
-`https://<device-ip>/admin` on port 443 after Wi-Fi connects. The clean-room
+For temporary bufferless display diagnostics, set
+`$env:ESP32OS_BUFFERLOS_TRACE = '1'` before the same `-BufferlessLcdX` build.
+Every ten seconds, `[DEBUG-cyan]` reports frame counts and maximum acquire,
+redraw, present, scanout-seeding copy (`seed_copy_max_us`), cache-flush, driver-submission and
+frame-completion-gap times in microseconds. `handoff_gaps` and
+`handoff_gap_min_us/avg_us/max_us` measure intervals between successful software
+framebuffer handoffs, including idle time between submissions. These are not
+physical LCD scanout-switch timestamps. The previous handoff timestamp survives
+each ten-second reporting boundary; zero gaps means no interval was sampled.
+It adds no pixel buffers and does not change buffer ownership.
+Remove the environment variable and rebuild to disable this instrumentation.
+
+HATi now runs only as separately installed native apps. The old built-in
+**HATi panel preview**, its launcher/autostart, dedicated HA workers and
+firmware-owned admin server have been removed. The historical `-HatiPreview`
+switch still enables shared HATi configuration and HTTPS support; it does not
+provide an application by itself. Use `-HatiEapps` for native-app storage,
+launching and autostart, and the explicit transport switches as needed:
+
+```powershell
+$env:ESP32OS_NATIVE_LCD_X = '1'
+$env:ESP32OS_DIRECT_LCD_X = '1'
+.\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os -HatiPreview -HatiLayout12M -NativeApps -HatiEapps -HatiEappHttps -HatiEappWebSocket -HatiEappStreamHttp -NurBauen
+```
+
+Install HATi Services and Desktop separately; Web Admin also requires the
+HATi Admin app. Missing apps and startup failures are reported rather than
+falling back to the removed built-in application. Existing grids, folders,
+HA settings, admin PIN, certificates and autostart settings are retained.
+See the [native HATi app documentation](../apps/README.md#experimental-hati-document-and-settings-service)
+for supported tiles, installation and remaining limitations.
+
+The kernel drawing/font interfaces, shared document and authentication logic,
+HTTPS identity management and native HTTPS/WebSocket transports remain.
+HATi Admin serves `https://<device-ip>/admin` on port 443 while its app is
+running with the HTTPS transport enabled. The clean-room
 browser page provides settings for the Home Assistant HTTP or HTTPS
 base URL and long-lived token through `GET`/`PUT /admin/settings`; the saved
 token is never returned, blank leaves it unchanged, and an explicit action
@@ -180,7 +194,7 @@ with the explicit-color flag appear in the editor but are not yet rendered by
 ESP32-OS. Saving unrelated fields preserves those colors.
 The tile editor can add and edit empty, sensor, scene, switch/light, climate, folder,
 settings, home, clock and text tiles, including their position and size. Select
-**Save tiles**; reopen the preview or navigate away and
+**Save tiles**; reopen HATi Desktop or navigate away and
 back to reload a saved grid. Folder tiles select their destination by folder
 name and ID, including unnamed folder slots. Clock controls cover time/date formats,
 alignment, font sizes, weekday, shadow and battery; text tiles include a size
@@ -190,16 +204,18 @@ their Home Assistant entity ID; other type-specific settings remain in advanced
 JSON. Gallery tiles expose the slideshow interval and three sources: an SD
 folder relative to the card root (blank uses `gallery`), a Home Assistant image
 entity, or a Home Assistant Media folder ID such as
-`media-source://media_source/local/photos`. In the HATi Admin EApp, **Browse SD
-folders** and **Browse Media folders** navigate from the card root or available
+`media-source://media_source/local/photos`. Select **Home Assistant Media Browser
+folder** under **Image Source** to show **Media Browser Folder (includes
+subfolders)** and its **Browse…** button. In the HATi Admin EApp, **Browse SD
+folders** and **Browse…** navigate from the card root or available
 Home Assistant media sources. Select a non-root folder with **Use this folder**,
-then apply and save the tile; manual entry remains available. SD browsing
+use **Back** or **Sources** to navigate, or **Close** to cancel. Then apply and
+save the tile; manual entry remains available. SD browsing
 requires firmware SD Media capability version 2. Media browsing requires an
 active Home Assistant connection and HATi Services built with
 `experimental-gallery`; this feature is disabled by default. It temporarily
 holds the Gallery lease, so another Gallery session can prevent browsing. Close
-the browser when finished; abandoned sessions expire after two minutes. The
-built-in firmware Admin explicitly reports that browsing requires the EApp.
+the browser when finished; abandoned sessions expire after two minutes.
 HATi Desktop's experimental Gallery tile
 preview and fullscreen handoff currently support SD only and require
 `/sys/apps/hati-gallery.eapp`; Home Assistant Gallery tile sources cannot yet
@@ -224,8 +240,8 @@ login page and certificate fingerprint remain public. A PIN is weak protection:
 restrict access to a trusted network. The admin PIN and Home Assistant token
 are stored unencrypted in system settings, and the certificate private key
 is stored unencrypted in NVS. Verify the displayed fingerprint before trusting the
-certificate in a browser. Builds without `-HatiPreview` do not start the
-service. The current source revision
+certificate in a browser. Firmware never starts a built-in admin server;
+the HATi Admin app owns the listener. The current source revision
 has not been verified on hardware. A prior preview image was flashed to the
 LCD-X app slot and matched on read-back; visual tile rendering and interaction
 remain unverified on hardware. Keep `-NurBauen` for build-only checks: the script's
@@ -249,11 +265,11 @@ These screenshots use illustrative data, not a live device configuration.
 
 ### Optional HATi bitmap fonts
 
-The preview loads `/daten/fonts/roboto-mono-16.hbf` and
-`/daten/fonts/material-symbols-32.hbf` at startup. When available, native
+HATi Desktop opens `/sys/fonts/roboto-mono-16.hbf` and
+`/sys/fonts/material-symbols-32.hbf` through the native font interface. When available, native
 anti-aliased Inter fonts (`/daten/fonts/inter-SIZE.hbf`) are loaded on demand
 for tile text; clock and text sizes follow the HATi settings. Font data is
-cached within a 1 MiB budget. Missing or invalid Inter files are logged and
+shared by the kernel cache within a 2 MiB budget. Missing or invalid Inter files are logged and
 fall back to the existing scaled Roboto Mono or system font. Settings dialogs
 retain the system font. Tile icons use a 32-pixel Material Symbols glyph,
 downsampled to 16 pixels on smaller tiles. Configured
@@ -282,21 +298,21 @@ its supported characters determine the generated glyph set. Missing glyphs
 use `?`.
 
 Copy the generated `.hbf` files to `fonts` on the data partition (visible
-as `/sys/fonts` in ESP32-OS), then reopen the preview. They are not bundled in
+as `/sys/fonts` in ESP32-OS), then reopen HATi Desktop. They are not bundled in
 the firmware or automatically installed. Retain the Inter and other font license notices when
 distributing the generated files; the Material Symbols Apache-2.0/GPL-2.0-only
 distribution question remains open as described in the
 [licensing review](../../docs/development/hati-panel-comparison.md).
 Before flashing, verify that the generated OS image fits the selected OTA slot;
 the standard build-only script does not check the slot size.
-For example, the current LCD-X HATi preview can be built with Rust size
+For example, the LCD-X HATi Eapp firmware can be built with Rust size
 optimization instead of the default speed optimization:
 
 ```powershell
 $env:ESP32OS_NATIVE_LCD_X = '1'
 $env:ESP32OS_DIRECT_LCD_X = '1'
 $env:CARGO_PROFILE_RELEASE_OPT_LEVEL = 's'
-.\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -HatiPreview -Nur esp32os -NurBauen
+.\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -HatiPreview -HatiLayout12M -NativeApps -HatiEapps -Nur esp32os -NurBauen
 Remove-Item Env:CARGO_PROFILE_RELEASE_OPT_LEVEL
 ```
 

@@ -163,6 +163,7 @@ pub struct EntitySubscription {
     entity: String,
     phase: Phase,
     last_message: u32,
+    state_message: u32,
     raw: Option<RawEntity>,
     raw_bytes: usize,
     raw_structure: usize,
@@ -183,6 +184,7 @@ impl EntitySubscription {
             entity: name,
             phase: Phase::Subscribing,
             last_message: 0,
+            state_message: 0,
             raw: None,
             raw_bytes: 0,
             raw_structure: 0,
@@ -193,8 +195,17 @@ impl EntitySubscription {
     pub fn ready(&self) -> bool {
         self.phase == Phase::Live
     }
+    pub(crate) fn accepted(&self) -> bool {
+        matches!(self.phase, Phase::Initial | Phase::Live)
+    }
     pub fn state(&self) -> Option<&EntityState> {
         self.state.as_ref()
+    }
+
+    /// State identity for render invalidation, including removals and new sessions.
+    /// Unrelated inbox messages and duplicate delivery do not change it.
+    pub fn state_version(&self) -> (u64, u64, u32) {
+        (self.epoch, self.id, self.state_message)
     }
 
     pub fn entity(&self) -> &str {
@@ -294,6 +305,9 @@ impl EntitySubscription {
         match result {
             Ok(update) => {
                 self.last_message = message_id;
+                if matches!(update, Update::Initial | Update::Changed) {
+                    self.state_message = message_id;
+                }
                 Ok(update)
             }
             Err(error) => {

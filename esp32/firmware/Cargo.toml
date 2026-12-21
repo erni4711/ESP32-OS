@@ -54,13 +54,14 @@ log = "0.4"
 # RAM eines anderen.
 [features]
 default = []
+native-global-heap = ["kern/native-global-heap"]
 # Guition JC4880P443C_I_W instead of Waveshare (src/board/). Goes with
 # sdkconfig.defaults.guition and partitions_guition.csv (build_flash.sh).
 guition = ["desktop/guition"]
 waveshare-lcd-x = ["desktop/waveshare-lcd-x"]
-# Experimental HATi preview and configuration, not a functional panel.
+# Shared HATi configuration and transports; no built-in panel.
 hati = ["desktop/hati"]
-# Opt in to HATi eapp storage instead of the built-in panel and admin server.
+# Opt in to native HATi app storage, launcher and autostart.
 experimental-hati-eapps = ["hati", "desktop/experimental-hati-eapps"]
 # Explicit opt-in to the unverified streaming HTTPS transport for HATi Admin.
 experimental-hati-eapp-https = ["experimental-hati-eapps"]

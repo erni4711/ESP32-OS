@@ -273,6 +273,32 @@ pub struct Rgb565V1 {
 }
 
 #[repr(C)]
+pub struct AudioV2 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub click: unsafe extern "C" fn() -> i32,
+}
+
+#[repr(C)]
+pub struct AudioV3 {
+    pub base: AudioV2,
+    pub switch_click: unsafe extern "C" fn() -> i32,
+}
+
+#[repr(C)]
+pub struct AudioV4 {
+    pub base: AudioV3,
+    pub knock: unsafe extern "C" fn() -> i32,
+}
+
+#[repr(C)]
+pub struct PartialRedrawV1 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub begin: unsafe extern "C" fn() -> i32,
+}
+
+#[repr(C)]
 pub struct ProcessV1 {
     pub version: u32,
     pub struct_size: u32,
@@ -354,6 +380,10 @@ const _: () = {
     assert!(core::mem::size_of::<WallClockV1>() == 16);
     assert!(core::mem::size_of::<AtomicStorageV1>() == 16);
     assert!(core::mem::size_of::<NamedStorageV1>() == 24);
+    assert!(core::mem::size_of::<AudioV2>() == 12);
+    assert!(core::mem::size_of::<AudioV3>() == 16);
+    assert!(core::mem::size_of::<AudioV4>() == 20);
+    assert!(core::mem::size_of::<PartialRedrawV1>() == 12);
     assert!(core::mem::size_of::<ProcessV1>() == 20);
     assert!(core::mem::size_of::<ClockV2>() == 16);
     assert!(core::mem::size_of::<TextWebSocketV1>() == 24);

@@ -158,6 +158,8 @@ fn builtin_named_like_native_runner_keeps_its_name() {
     let services = kern::starte_mit(&NATIVE_RUNNER, "/sys/apps/hati-services.eapp\0private arguments").unwrap();
     let admin = kern::starte_mit(&NATIVE_RUNNER, "/sd0/1/apps/hati-admin.EAPP\0").unwrap();
     let processes = kern::liste();
+    assert!(processes.iter().filter(|p| p.pid == services || p.pid == admin)
+        .all(|p| p.heap_groesse >= 128 * 1024));
     let services_name = processes.iter().find(|p| p.pid == services).unwrap().anzeigename().to_owned();
     let admin_name = processes.iter().find(|p| p.pid == admin).unwrap().anzeigename().to_owned();
     assert!(kern::beende(services));

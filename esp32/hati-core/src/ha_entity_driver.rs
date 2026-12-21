@@ -43,12 +43,13 @@ pub struct EntityDriver {
     timeout_ns: u64,
     pending: Option<Pending>,
     last_now: Option<u64>,
+    refreshing: bool,
 }
 
 impl EntityDriver {
     pub fn new(epoch: u64, timeout_ns: u64) -> Result<Self, ha_entities::Error> {
         if timeout_ns == 0 { return Err(ha_entities::Error::Invalid); }
-        Ok(Self { set: EntitySet::new(epoch)?, timeout_ns, pending: None, last_now: None })
+        Ok(Self { set: EntitySet::new(epoch)?, timeout_ns, pending: None, last_now: None, refreshing: false })
     }
 
     fn check_time<E>(&mut self, now: u64) -> Result<(), Error<E>> {
@@ -66,7 +67,18 @@ impl EntityDriver {
     }
 
     pub fn get(&self, entity: &str) -> Result<Option<&EntitySubscription>, ha_entities::Error> {
-        self.set.get(entity)
+        let entry = self.set.get(entity)?;
+        Ok(if self.refreshing { None } else { entry })
+    }
+
+    /// Hide old state immediately, then asynchronously retire all subscriptions.
+    /// Reconciliation requests fresh IDs even for entities shared with the old view.
+    /// Continue polling to acknowledge old messages and ordered unsubscribe results.
+    pub fn refresh(&mut self) {
+        self.refreshing = true;
+        if matches!(self.pending, Some(Pending::Backpressure(_))) {
+            self.pending = None;
+        }
     }
 
     /// Queue at most one change, then wait for its ordered completion.
@@ -76,6 +88,11 @@ impl EntityDriver {
         let now = clock();
         self.check_time(now)?;
         EntitySet::validate_desired(desired).map_err(Error::Cache)?;
+        if self.refreshing && !self.set.has_unconfirmed_operations()
+            && matches!(self.pending, Some(Pending::Queued(_)))
+        {
+            self.pending = None;
+        }
         let deadline = match self.pending {
             Some(Pending::Backpressure(deadline)) => deadline,
             Some(Pending::Queued(_)) => return Ok(Reconcile::Waiting),
@@ -87,7 +104,18 @@ impl EntityDriver {
                 }
             },
         };
-        let result = match self.set.reconcile(transport, desired) {
+        let result = if self.refreshing {
+            match self.set.reconcile(transport, &[]) {
+                Ok(Reconcile::Ready) => {
+                    self.refreshing = false;
+                    self.set.reconcile(transport, desired)
+                }
+                result => result,
+            }
+        } else {
+            self.set.reconcile(transport, desired)
+        };
+        let result = match result {
             Ok(result) => result,
             Err(error @ QueueError::Request(crate::ha_subscriptions::ClientError::Remote(BUSY))) => {
                 self.pending = Some(Pending::Backpressure(deadline));
@@ -110,11 +138,13 @@ impl EntityDriver {
         &mut self, transport: &mut T, clock: &mut impl FnMut() -> u64,
     ) -> Result<Outcome, Error<T::Error>> {
         self.check_time(clock())?;
-        let outcome = ha_entity_pump::poll(&mut self.set, transport).map_err(Error::Inbox)?;
+        let mut outcome = ha_entity_pump::poll(&mut self.set, transport).map_err(Error::Inbox)?;
         self.check_time(clock())?;
-        if matches!(self.pending, Some(Pending::Queued(_))) && !self.set.has_pending_operations() {
+        let pending = if self.refreshing { self.set.has_unconfirmed_operations() } else { self.set.has_pending_operations() };
+        if matches!(self.pending, Some(Pending::Queued(_))) && !pending {
             self.pending = None;
         }
+        if self.refreshing { outcome.changed = false; }
         Ok(outcome)
     }
 }

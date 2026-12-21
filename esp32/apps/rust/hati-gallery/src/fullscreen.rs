@@ -1,13 +1,12 @@
-use alloc::string::String;
 use esp32os_app::{App, ClockWithSleep, Error, Ipc, Result, IPC_EVENT, IPC_PEER_EXIT};
-use hati_core::gallery_worker::{self, Message};
+use hati_core::{gallery::{OwnedSource, Source}, gallery_worker::{self, Message}};
 
 const ENDPOINT: &str = "hati.gallery.fullscreen";
 const DESKTOP: &str = "hati.desktop.preview";
 const TIMEOUT_NS: u64 = 5_000_000_000;
 
 pub struct Config {
-    pub folder: String,
+    pub source: OwnedSource,
     pub index: u32,
     pub interval: u32,
 }
@@ -36,13 +35,15 @@ impl<'a> Link<'a> {
                 Ok(message) if message.peer != desktop => continue,
                 Ok(message) if message.peer == desktop && message.kind == IPC_PEER_EXIT => return Err(Error::CANCELLED),
                 Ok(message) if message.peer == desktop && message.kind == IPC_EVENT => {
-                    let Some(Message::FullscreenStart { generation, index, interval, folder }) =
-                        gallery_worker::decode(&bytes[..message.length as usize]) else { return Err(Error::INVALID) };
-                    let mut path = String::new();
-                    path.try_reserve_exact(folder.len()).map_err(|_| Error(-30))?;
-                    path.push_str(folder);
+                    let (generation, index, interval, source) = match gallery_worker::decode(&bytes[..message.length as usize]) {
+                        Some(Message::FullscreenStart { generation, index, interval, folder }) =>
+                            (generation, index, interval, Source::SdFolder(folder)),
+                        Some(Message::FullscreenHa { generation, index, interval, source }) => (generation, index, interval, source),
+                        _ => return Err(Error::INVALID),
+                    };
+                    let source = OwnedSource::new(source).map_err(|_| Error(-30))?;
                     link.generation = generation;
-                    return Ok((link, Config { folder: path, index, interval }));
+                    return Ok((link, Config { source, index, interval }));
                 }
                 Ok(_) => return Err(Error::INVALID),
                 Err(Error::EMPTY) if link.clock.monotonic_ns() < deadline => link.clock.sleep_ms(10)?,
@@ -51,6 +52,8 @@ impl<'a> Link<'a> {
             }
         }
     }
+
+    pub fn peer(&self) -> u32 { self.desktop }
 
     fn send(&self, message: Message<'_>) -> Result<()> {
         let mut bytes = [0; esp32os_app::IPC_MAX_PAYLOAD];

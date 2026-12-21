@@ -1,4 +1,4 @@
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 use esp32os_app::{App, Clock, Error, Event, IpcMessage, Result, TempMedia, EVENT_BUTTON, EVENT_POINTER, EVENT_REDRAW, EVENT_TIMEOUT, IPC_PEER_EXIT};
 use hati_core::{gallery::{self, MediaClient, MediaClientError}, gallery_gif::{self, CanvasError, Decoder, ScaledCanvas}, ha_events::{ClientError, Connection}};
@@ -164,13 +164,16 @@ impl Pending {
 struct EventHandler<'a> {
     pending: &'a RefCell<Pending>,
     peer: u32,
+    desktop: Option<u32>,
 }
 
 impl Events for EventHandler<'_> {
     fn ui(&mut self, event: Event) -> Result<()> { self.pending.borrow_mut().push(event) }
 
     fn ipc(&mut self, message: IpcMessage, _: &[u8]) -> Result<()> {
-        if message.peer == self.peer && message.kind == IPC_PEER_EXIT {
+        if self.desktop == Some(message.peer) && message.kind == IPC_PEER_EXIT {
+            Err(Error::CANCELLED)
+        } else if message.peer == self.peer && message.kind == IPC_PEER_EXIT {
             Err(Error::NO_PEER)
         } else {
             Err(Error::INVALID)
@@ -181,9 +184,26 @@ impl Events for EventHandler<'_> {
 struct UiWait<'a, 'b> {
     app: &'a App<'a>,
     pending: &'b RefCell<Pending>,
+    playback: Option<&'b Playback<'a, 'b>>,
+}
+
+struct Playback<'a, 'b> {
+    index: Cell<u32>,
+    interval: u32,
+    link: Option<&'b crate::fullscreen::Link<'a>>,
 }
 
 impl UiWait<'_, '_> {
+    fn interval(&self) -> u32 {
+        self.playback.map_or(gallery::DEFAULT_INTERVAL_SECONDS, |p| p.interval)
+    }
+
+    fn remember(&self, slideshow: &Slideshow) {
+        if let (Some(playback), Some(current)) = (self.playback, slideshow.current()) {
+            playback.index.set(current.index as u32);
+        }
+    }
+
     fn poll(&mut self, timeout: u32) -> Result<()> {
         if self.pending.borrow().has_button() { return Err(Error::CANCELLED); }
         let event = self.app.event(timeout)?;
@@ -192,6 +212,7 @@ impl UiWait<'_, '_> {
     }
 
     fn next(&mut self, timeout: u32) -> Result<Event> {
+        if let Some(link) = self.playback.and_then(|p| p.link) { link.check()?; }
         if let Some(event) = self.pending.borrow_mut().pop() { return Ok(event); }
         self.app.event(timeout)
     }
@@ -305,7 +326,7 @@ impl gallery_gif::Input for ScratchInput<'_, '_, '_> {
     type Error = Error;
 
     fn read(&mut self, output: &mut [u8]) -> Result<usize> {
-        UiWait { app: self.app, pending: self.pending }.progress()?;
+        UiWait { app: self.app, pending: self.pending, playback: None }.progress()?;
         let count = self.scratch.read(self.offset, output)?;
         self.offset = self.offset.checked_add(u32::try_from(count).map_err(|_| Error::INVALID)?)
             .ok_or(Error::MEDIA_TOO_LARGE)?;
@@ -388,7 +409,7 @@ fn show_picture<'a>(
     }
 }
 
-fn log_fetch_error(app: &App<'_>, error: FetchError) -> Result<Error> {
+pub(crate) fn log_fetch_error(app: &App<'_>, error: FetchError) -> Result<Error> {
     match error {
         FetchError::Operation(error) => Ok(error),
         FetchError::Cleanup { operation, cleanup } => {
@@ -398,7 +419,7 @@ fn log_fetch_error(app: &App<'_>, error: FetchError) -> Result<Error> {
     }
 }
 
-fn log_catalog_error(app: &App<'_>, error: CatalogError) -> Result<Error> {
+pub(crate) fn log_catalog_error(app: &App<'_>, error: CatalogError) -> Result<Error> {
     match error {
         CatalogError::Operation(error) => log_fetch_error(app, error),
         CatalogError::Cleanup { operation, cleanup } => {
@@ -426,7 +447,7 @@ where
             (wait_catalog(client, wait, epoch, catalog).map_err(FetchError::Operation)?, title)
         } else { (count, alloc::format!("HA media: {root}")) };
         let mut overlay = crate::Controls::new(crate::now_ms(&clock));
-        let mut slideshow = Slideshow::new(gallery::DEFAULT_INTERVAL_SECONDS);
+        let mut slideshow = Slideshow::new(wait.interval());
         if slideshow.replace(count, crate::now_ms(&clock)).is_none() {
             if wait_error(app, wait, &clock, size, &mut slideshow, Error::NOT_FOUND, &title, "", &mut overlay)
                 .map_err(FetchError::Operation)? {
@@ -434,7 +455,10 @@ where
             }
             return Ok(());
         }
+        let initial = wait.playback.map_or(0, |p| p.index.get() as usize).min(count - 1);
+        for _ in 0..initial { slideshow.next(crate::now_ms(&clock)); }
         loop {
+            wait.remember(&slideshow);
             let current = slideshow.current().ok_or(FetchError::Operation(Error::INVALID))?;
             let mut name = [0; 128];
             let name = client.catalog_image_title(epoch, catalog, current.index as u32, &mut name)
@@ -476,7 +500,7 @@ where
     match result {
         Ok(()) => Ok(()),
         Err(CatalogError::Operation(FetchError::Operation(Error::CANCELLED))) => {
-            let mut slideshow = Slideshow::new(gallery::DEFAULT_INTERVAL_SECONDS);
+            let mut slideshow = Slideshow::new(wait.interval());
             match pending_action(wait, &mut slideshow, &clock)? {
                 Action::Exit => Ok(()),
                 _ => Err(Error::CANCELLED),
@@ -504,7 +528,7 @@ where
         {
             Ok(picture) => {
                 let refresh_at = crate::now_ms(&clock)
-                    .saturating_add(u64::from(gallery::DEFAULT_INTERVAL_SECONDS) * 1_000);
+                    .saturating_add(u64::from(wait.interval()) * 1_000);
                 match show_picture(app, wait, &clock, size, picture, "HA image", entity, &mut slideshow, Some(refresh_at), &mut overlay) {
                     Ok(false) => return Ok(()),
                     Ok(true) => {}
@@ -530,10 +554,10 @@ where
     }
 }
 
-fn session<'a>(app: &'a App<'a>, peer: u32, size: (u32, u32), source: Source<'_>) -> Result<()> {
+fn session<'a>(app: &'a App<'a>, peer: u32, size: (u32, u32), source: Source<'_>, config: &Playback<'a, '_>) -> Result<()> {
     let pending = RefCell::new(Pending::new());
-    let mut wait = UiWait { app, pending: &pending };
-    let mut transport = DocumentTransport::new(app, peer, 1, 5_000, EventHandler { pending: &pending, peer })?;
+    let mut wait = UiWait { app, pending: &pending, playback: Some(config) };
+    let mut transport = DocumentTransport::new(app, peer, 1, 5_000, EventHandler { pending: &pending, peer, desktop: config.link.map(|l| l.peer()) })?;
     MediaClient::new(&mut transport).acquire().map_err(|error| client_error(&mut wait, error))?;
     let result = (|| {
         let clock = app.clock()?;
@@ -583,15 +607,28 @@ fn session<'a>(app: &'a App<'a>, peer: u32, size: (u32, u32), source: Source<'_>
 }
 
 pub fn run<'a>(app: &'a App<'a>, size: (u32, u32), source: Source<'_>) -> Result<()> {
+    run_mode(app, size, source, 0, gallery::DEFAULT_INTERVAL_SECONDS, None).map(|_| ())
+}
+
+pub fn run_linked<'a>(
+    app: &'a App<'a>, size: (u32, u32), source: Source<'_>, index: u32, interval: u32, link: &crate::fullscreen::Link<'a>,
+) -> Result<u32> {
+    run_mode(app, size, source, index, interval, Some(link))
+}
+
+fn run_mode<'a>(
+    app: &'a App<'a>, size: (u32, u32), source: Source<'_>, index: u32, interval: u32, link: Option<&crate::fullscreen::Link<'a>>,
+) -> Result<u32> {
     loading(app, size)?;
     let ipc = app.ipc_with_peer_watch()?;
-    ipc.publish(ENDPOINT, 1)?;
+    if link.is_none() { ipc.publish(ENDPOINT, 1)?; }
+    let playback = Playback { index: Cell::new(index), interval, link };
     let result = (|| {
         let peer = ipc.discover(SERVICES, 1)?;
         ipc.watch_peer(peer)?;
-        session(app, peer, size, source)
+        session(app, peer, size, source, &playback).map(|_| playback.index.get())
     })();
-    let cleanup = ipc.unpublish();
+    let cleanup = if link.is_none() { ipc.unpublish() } else { Ok(()) };
     match (result, cleanup) {
         (result, Ok(())) => result,
         (result, Err(error)) => {

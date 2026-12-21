@@ -157,9 +157,16 @@ impl Energy {
     }
 }
 
-fn day_range(now: i64, mut local: impl FnMut(i64) -> Result<i64, Error>) -> Result<(String, String), Error> {
+pub(super) fn day_range(now: i64, local: impl FnMut(i64) -> Result<i64, Error>) -> Result<(String, String), Error> {
+    day_range_offset(now, 0, local)
+}
+
+pub(super) fn day_range_offset(
+    now: i64, days_ago: i64, mut local: impl FnMut(i64) -> Result<i64, Error>,
+) -> Result<(String, String), Error> {
     if now < 1_700_000_000 { return Err(Error::INVALID); }
-    let midnight = local(now)?.div_euclid(86_400).checked_mul(86_400).ok_or(Error::INVALID)?;
+    let midnight = local(now)?.div_euclid(86_400).checked_sub(days_ago)
+        .and_then(|day| day.checked_mul(86_400)).ok_or(Error::INVALID)?;
     let mut utc_for = |target: i64| -> Result<i64, Error> {
         let mut utc = target;
         for _ in 0..4 {
@@ -203,6 +210,9 @@ mod tests {
             Ok(utc + if utc < 1_729_990_800 { 7200 } else { 3600 })
         }).unwrap();
         assert_eq!(autumn, ("2024-10-26T22:00:00Z".into(), "2024-10-27T23:00:00Z".into()));
+        assert_eq!(day_range_offset(1_730_203_200, 2, |utc| {
+            Ok(utc + if utc < 1_729_990_800 { 7200 } else { 3600 })
+        }).unwrap(), autumn);
         assert_eq!(day_range(0, Ok), Err(Error::INVALID));
         assert_eq!(day_range(1_704_110_400, Ok).unwrap(),
             ("2024-01-01T00:00:00Z".into(), "2024-01-02T00:00:00Z".into()));

@@ -173,6 +173,22 @@ fn legacy_font_fixture() -> Vec<u8> {
     font
 }
 
+fn large_font_fixture() -> Vec<u8> {
+    let mut font = b"HATIFNT2".to_vec();
+    font.extend(128u16.to_le_bytes());
+    font.extend(128u16.to_le_bytes());
+    font.extend(75u32.to_le_bytes());
+    for index in 0..75u32 {
+        font.extend((32 + index).to_le_bytes());
+        font.extend((index * 8192).to_le_bytes());
+        font.extend(128u16.to_le_bytes());
+        font.extend([128, 128]);
+        font.extend([0; 8]);
+    }
+    font.resize(font.len() + 75 * 8192, 0xff);
+    font
+}
+
 fn builtin() {}
 
 fn exercise() {
@@ -491,9 +507,19 @@ fn exercise() {
             "invalid font path is rejected and clears output");
         check((native::API.font_load)(name.as_ptr(), name.len() as u32, core::ptr::null_mut()) == native::INVALID_APP,
             "null font output rejected");
-        font = 1usize as *mut _;
-        check((native::API.font_load)(b"large.hbf".as_ptr(), 9, &mut font) == -30 && font.is_null(),
-            "font larger than the process heap reports exhaustion without ending the app");
+        let free_before = kern::sys::programm_speicher_frei().unwrap();
+        check((native::API.font_load)(b"large.hbf".as_ptr(), 9, &mut font) == 0 && !font.is_null(),
+            "shared font larger than the process heap loads from kernel memory");
+        check(kern::sys::programm_speicher_frei().unwrap() + 1024 >= free_before,
+            "cached font data does not consume the process heap");
+        if !font.is_null() {
+            check((native::API.font_draw)(font, 0, 0, 0xffffff, b"?".as_ptr(), 1) == 128,
+                "kernel-owned large font remains usable through the original ABI");
+            let released = font;
+            (native::API.font_free)(font);
+            check((native::API.font_draw)(released, 0, 0, 0xffffff, b"?".as_ptr(), 1) == native::INVALID_APP,
+                "released opaque font handle is rejected");
+        }
     }
     let title = b"Native fullscreen";
     // SAFETY: the title buffer is valid throughout each callback.
@@ -518,6 +544,30 @@ fn exercise() {
             u32::from_le_bytes(info[offset..offset + 4].try_into().unwrap()) == expected,
             "fullscreen has screen-sized bounds and no frame/client offset",
         );
+    }
+    unsafe {
+        let app = esp32os_app::App::from_raw(core::ptr::from_ref(&native::API).cast()).unwrap();
+        let buttons = || {
+            let tid = kern::eigene_tid().unwrap();
+            kern::fenster::mit_welt(|world| {
+                let slot = world.slot_von(tid).unwrap();
+                world.slots[slot].as_ref().unwrap().fenster.as_ref().unwrap().knoepfe.iter()
+                    .filter(|button| !button.system).map(|button| button.id).collect::<Vec<_>>()
+            })
+        };
+        app.redraw(true).unwrap();
+        app.button(10, 10, 30, 30, 100, 0).unwrap();
+        app.button(50, 10, 30, 30, 101, 0).unwrap();
+        app.redraw(false).unwrap();
+        check(buttons() == [100, 101], "full redraw registers both touch targets");
+        app.redraw_partial().unwrap();
+        app.rectangle(10, 10, 30, 30, 0x112233).unwrap();
+        app.redraw(false).unwrap();
+        check(buttons() == [100, 101], "partial redraw preserves untouched touch targets");
+        app.redraw(true).unwrap();
+        app.button(10, 10, 30, 30, 102, 0).unwrap();
+        app.redraw(false).unwrap();
+        check(buttons() == [102], "full redraw still replaces the touch-target list");
     }
     unsafe {
         let mut table = core::ptr::null();
@@ -818,7 +868,7 @@ fn stored_apps_and_persistent_files_on_both_media() {
         std::fs::create_dir_all(root.join("internal/fonts")).unwrap();
         std::fs::write(root.join("internal/fonts/fixture.hbf"), font_fixture()).unwrap();
         std::fs::write(root.join("internal/fonts/legacy.hbf"), legacy_font_fixture()).unwrap();
-        std::fs::write(root.join("internal/fonts/large.hbf"), vec![0u8; 600 * 1024]).unwrap();
+        std::fs::write(root.join("internal/fonts/large.hbf"), large_font_fixture()).unwrap();
     }
     kern::init(&kern::PC, PROGRAMS);
     assert!(kern::native_websocket::set_connector(connect_socket));

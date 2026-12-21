@@ -31,6 +31,8 @@ extern "C" {
 #define ESP32OS_CAP_NAMED_SETTINGS 10u
 #define ESP32OS_CAP_DEVICE 11u
 #define ESP32OS_CAP_RGB565 12u
+#define ESP32OS_CAP_AUDIO 16u
+#define ESP32OS_CAP_PARTIAL_REDRAW 17u
 #define ESP32OS_CAP_HTTPS_LISTENER 13u
 #define ESP32OS_CAP_SD_MEDIA 14u
 #define ESP32OS_CAP_TEMP_MEDIA 15u
@@ -317,6 +319,29 @@ typedef struct esp32os_rgb565_v1 {
                     const void *pixels, uint32_t length);
 } esp32os_rgb565_v1;
 
+typedef struct esp32os_audio_v2 {
+    uint32_t version;
+    uint32_t struct_size;
+    int32_t (*click)(void);
+} esp32os_audio_v2;
+
+typedef struct esp32os_audio_v3 {
+    esp32os_audio_v2 base;
+    int32_t (*switch_click)(void);
+} esp32os_audio_v3;
+
+typedef struct esp32os_audio_v4 {
+    esp32os_audio_v3 base;
+    int32_t (*knock)(void);
+} esp32os_audio_v4;
+
+/* Begin a partial repaint, preserving touch targets. Finish with redraw(0). */
+typedef struct esp32os_partial_redraw_v1 {
+    uint32_t version;
+    uint32_t struct_size;
+    int32_t (*begin)(void);
+} esp32os_partial_redraw_v1;
+
 typedef struct esp32os_process_v1 {
     uint32_t version;
     uint32_t struct_size;
@@ -392,7 +417,10 @@ typedef struct esp32os_api {
     void *(*alloc)(uint32_t size);
     int32_t (*free)(void *pointer);
     int32_t (*log)(const char *text, uint32_t len);
-    /* ABI-1 font extension from feature/native-resolution. */
+    /* ABI-1 font extension. Font pointers are opaque, process-owned handles.
+       Updated kernels share bitmap data and evict it after 10 idle seconds or
+       under memory pressure. Handles remain valid; later draw/metrics calls
+       reload the file and can return storage, format or memory errors. */
     int32_t (*font_load)(const char *name, uint32_t len, void **font);
     int32_t (*font_draw)(const void *font, int32_t x, int32_t y, uint32_t color, const char *text, uint32_t len);
     void (*font_free)(void *font);
@@ -413,6 +441,9 @@ static_assert(ESP32OS_APP_BASE_API_SIZE == 52 && ESP32OS_APP_FONT_API_SIZE == 64
               sizeof(esp32os_named_storage_v1) == 24 && sizeof(esp32os_named_settings_v1) == 16 &&
               sizeof(esp32os_sd_media_v1) == 28 && sizeof(esp32os_temp_media_v1) == 28 &&
               sizeof(esp32os_device_v1) == 16 && sizeof(esp32os_rgb565_v1) == 12 &&
+              sizeof(esp32os_audio_v2) == 12 &&
+              sizeof(esp32os_audio_v3) == 16 && sizeof(esp32os_audio_v4) == 20 &&
+              sizeof(esp32os_partial_redraw_v1) == 12 &&
               sizeof(esp32os_process_v1) == 20 &&
               sizeof(esp32os_clock_v2) == 16 && sizeof(esp32os_text_websocket_v1) == 24 &&
               sizeof(esp32os_text_websocket_v2) == 36 && sizeof(esp32os_text_websocket_v3) == 40 &&
@@ -432,6 +463,9 @@ _Static_assert(ESP32OS_APP_BASE_API_SIZE == 52 && ESP32OS_APP_FONT_API_SIZE == 6
                sizeof(esp32os_named_storage_v1) == 24 && sizeof(esp32os_named_settings_v1) == 16 &&
                sizeof(esp32os_sd_media_v1) == 28 && sizeof(esp32os_temp_media_v1) == 28 &&
                sizeof(esp32os_device_v1) == 16 && sizeof(esp32os_rgb565_v1) == 12 &&
+               sizeof(esp32os_audio_v2) == 12 &&
+               sizeof(esp32os_audio_v3) == 16 && sizeof(esp32os_audio_v4) == 20 &&
+               sizeof(esp32os_partial_redraw_v1) == 12 &&
                sizeof(esp32os_process_v1) == 20 &&
                sizeof(esp32os_clock_v2) == 16 && sizeof(esp32os_text_websocket_v1) == 24 &&
                sizeof(esp32os_text_websocket_v2) == 36 && sizeof(esp32os_text_websocket_v3) == 40 &&

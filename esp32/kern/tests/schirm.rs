@@ -662,6 +662,41 @@ fn streifen_mit_ueberlappenden_fenstern_und_zeiger() {
     assert_eq!(pixel[82 * 79], kern::grafik::zu565(0x00ff00));
     assert_eq!(pixel[(82 - 5) * 79 + 6], kern::grafik::zu565(0xff0000));
     assert_eq!(pixel[(82 - 22) * 79 + 35], kern::grafik::zu565(0xff0000));
+    welt.slots[unten].as_mut().unwrap().fenster.as_mut().unwrap().stil = 0;
+    welt.slots[oben].as_mut().unwrap().fenster.as_mut().unwrap().stil = 0;
+    let malen = |welt: &kern::fenster::Welt, pixel: &mut [u16], flip, puffer: &mut Vec<usize>| {
+        for slot in [oben, unten, unten, oben] {
+            welt.direkt_zeichnen(slot, pixel, flip, |z| {
+                puffer.push(z.p.px.as_ptr() as usize);
+                z.rechteck(2, 3, 10, 12, 0x123456);
+                z.pixel(6, 8, kern::grafik::INVERT);
+                z.maske4(&[0x8f], 7, 9, 2, 1, 0xffffff, None);
+            }).unwrap();
+        }
+        welt.direkt_fenster_zeichnen(oben, pixel, flip).unwrap();
+        welt.direkt_zeichnen(oben, pixel, flip, |z| {
+            puffer.push(z.p.px.as_ptr() as usize);
+            z.pixel(1, 1, kern::grafik::INVERT);
+        }).unwrap();
+    };
+    let mut erwartete_bilder = Vec::new();
+    for flip in [false, true] {
+        let mut pixel = (0..83 * 79).map(|i| (i as u16).wrapping_mul(7919)).collect::<Vec<_>>();
+        malen(&welt, &mut pixel, flip, &mut Vec::new());
+        erwartete_bilder.push(pixel);
+    }
+    welt.app_zeichenpuffer_einschalten().unwrap();
+    let mut puffer = Vec::new();
+    for (flip, erwartet) in [false, true].into_iter().zip(erwartete_bilder) {
+        let mut pixel = (0..83 * 79).map(|i| (i as u16).wrapping_mul(7919)).collect::<Vec<_>>();
+        let ziel = pixel.as_ptr() as usize;
+        malen(&welt, &mut pixel, flip, &mut puffer);
+        assert_eq!(pixel, erwartet, "shared application rendering, flip={flip}");
+        assert!(puffer.iter().all(|&p| p != ziel), "application drawing must not target scanout");
+        assert!(puffer.iter().all(|&p| p == puffer[0]), "all windows share one allocation");
+        assert_eq!(welt.fensterstatistik_wo(|_| true), (83 * 79 * 2, 2));
+        assert_eq!(welt.fensterstatistik_wo(|_| false), (0, 2));
+    }
     welt.slots[oben].as_mut().unwrap().redraw = false;
     welt.faden_weg(1);
     assert!(welt.slots[oben].as_ref().unwrap().redraw, "removing a window must redraw what it exposes");

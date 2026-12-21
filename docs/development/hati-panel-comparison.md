@@ -67,6 +67,11 @@ unverified. The native-resolution desktop remains experimental in
 
 ## Native implementation status and compatibility inventory
 
+Historical inventory: the built-in preview described below has since been
+removed in favor of the native HATi apps. Shared configuration, core logic,
+certificate handling and Eapp transports remain; see the current
+[app documentation](../../esp32/apps/README.md#experimental-hati-document-and-settings-service).
+
 The opt-in `hati` feature registers **HATi panel preview**, a fullscreen
 experimental app with a Settings dialog for exit and persisted autostart. It
 warns in that dialog when the display is not 1280×800; autostart defaults off and does not

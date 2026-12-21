@@ -23,11 +23,17 @@ pub const CAP_DEVICE: u32 = 11;
 pub const CAP_RGB565: u32 = 12;
 pub const CAP_HTTPS_LISTENER: u32 = 13;
 pub const CAP_SD_MEDIA: u32 = 14;
+pub const CAP_AUDIO: u32 = 16;
+pub const CAP_PARTIAL_REDRAW: u32 = 17;
 const MAX_IO: usize = 64 * 1024;
 const MAX_TEXT: usize = 4096;
 
 static RUNNER: crate::ProgrammEintrag =
     crate::ProgrammEintrag { name: "native-app", heap_kb: 512, stapel_kb: 64, start: programm };
+
+pub(crate) fn global_heap(entry: &crate::ProgrammEintrag) -> bool {
+    cfg!(feature = "native-global-heap") && core::ptr::eq(entry, &RUNNER)
+}
 
 pub(crate) fn anzeigename<'a>(entry: &crate::ProgrammEintrag, request: &'a str) -> Option<&'a str> {
     if !core::ptr::eq(entry, &RUNNER) {
@@ -148,6 +154,32 @@ pub struct Rgb565Interface {
     pub version: u32,
     pub struct_size: u32,
     pub draw: unsafe extern "C" fn(i32, i32, u32, u32, *const u8, u32) -> i32,
+}
+
+#[repr(C)]
+pub struct AudioInterface {
+    pub version: u32,
+    pub struct_size: u32,
+    pub click: extern "C" fn() -> i32,
+}
+
+#[repr(C)]
+pub struct AudioInterfaceV3 {
+    pub base: AudioInterface,
+    pub switch_click: extern "C" fn() -> i32,
+}
+
+#[repr(C)]
+pub struct AudioInterfaceV4 {
+    pub base: AudioInterfaceV3,
+    pub knock: extern "C" fn() -> i32,
+}
+
+#[repr(C)]
+pub struct PartialRedrawInterface {
+    pub version: u32,
+    pub struct_size: u32,
+    pub begin: extern "C" fn() -> i32,
 }
 
 #[repr(C)]
@@ -408,6 +440,33 @@ static RGB565: Rgb565Interface = Rgb565Interface {
     struct_size: core::mem::size_of::<Rgb565Interface>() as u32,
     draw: rgb565_draw,
 };
+static AUDIO: AudioInterface = AudioInterface {
+    version: 2,
+    struct_size: core::mem::size_of::<AudioInterface>() as u32,
+    click: audio_click,
+};
+static AUDIO_V3: AudioInterfaceV3 = AudioInterfaceV3 {
+    base: AudioInterface {
+        version: 3,
+        struct_size: core::mem::size_of::<AudioInterfaceV3>() as u32,
+        click: audio_click,
+    },
+    switch_click: audio_switch_click,
+};
+static AUDIO_V4: AudioInterfaceV4 = AudioInterfaceV4 {
+    base: AudioInterfaceV3 {
+        base: AudioInterface {
+            version: 4, struct_size: core::mem::size_of::<AudioInterfaceV4>() as u32, click: audio_click,
+        },
+        switch_click: audio_switch_click,
+    },
+    knock: audio_knock,
+};
+static PARTIAL_REDRAW: PartialRedrawInterface = PartialRedrawInterface {
+    version: 1,
+    struct_size: core::mem::size_of::<PartialRedrawInterface>() as u32,
+    begin: partial_redraw,
+};
 static PROCESS: ProcessInterface = ProcessInterface {
     version: 1,
     struct_size: core::mem::size_of::<ProcessInterface>() as u32,
@@ -657,6 +716,10 @@ const _: () = {
     assert!(core::mem::size_of::<AtomicStorageInterface>() == 16);
     assert!(core::mem::size_of::<NamedStorageInterface>() == 24);
     assert!(core::mem::size_of::<NamedSettingsInterface>() == 16);
+    assert!(core::mem::size_of::<AudioInterface>() == 12);
+    assert!(core::mem::size_of::<AudioInterfaceV3>() == 16);
+    assert!(core::mem::size_of::<AudioInterfaceV4>() == 20);
+    assert!(core::mem::size_of::<PartialRedrawInterface>() == 12);
     assert!(core::mem::size_of::<DeviceInterface>() == 16);
     assert!(core::mem::size_of::<Rgb565Interface>() == 12);
     assert!(core::mem::size_of::<ProcessInterface>() == 20);
@@ -896,6 +959,12 @@ extern "C" fn redraw(begin: u32) -> i32 {
         return invalid("redraw expects 0 or 1");
     }
     sys::neuzeichnen(if begin == 1 { 1 } else { 2 });
+    0
+}
+
+extern "C" fn partial_redraw() -> i32 {
+    if prozess::eigene_pid().is_none() { return invalid("partial redraw requires a process"); }
+    sys::neuzeichnen(3);
     0
 }
 
@@ -1203,6 +1272,24 @@ extern "C" fn device_write(key: u32, value: i32) -> i32 {
             error
         }
     }
+}
+
+extern "C" fn audio_click() -> i32 {
+    if prozess::eigene_pid().is_none() { return invalid("audio requires a process"); }
+    crate::ton::klick();
+    0
+}
+
+extern "C" fn audio_switch_click() -> i32 {
+    if prozess::eigene_pid().is_none() { return invalid("audio requires a process"); }
+    crate::ton::schalter_klick();
+    0
+}
+
+extern "C" fn audio_knock() -> i32 {
+    if prozess::eigene_pid().is_none() { return invalid("audio requires a process"); }
+    crate::ton::klopfen();
+    0
 }
 
 unsafe extern "C" fn rgb565_draw(
@@ -1622,39 +1709,33 @@ unsafe extern "C" fn font_load(name: *const u8, len: u32, output: *mut *mut c_vo
     }
     unsafe { output.write(core::ptr::null_mut()) };
     let Ok(name) = (unsafe { utf8(name, len, 64) }).and_then(local_name) else { return INVALID_APP };
-    let mut path = [0u8; 75];
-    let prefix = b"/sys/fonts/";
-    path[..prefix.len()].copy_from_slice(prefix);
-    path[prefix.len()..prefix.len() + name.len()].copy_from_slice(name.as_bytes());
-    let path = core::str::from_utf8(&path[..prefix.len() + name.len()]).expect("validated UTF-8");
-    let font = match crate::bitmap_font::Font::load(path) {
-        Ok(font) => font,
+    let Some(pid) = prozess::eigene_pid() else { return invalid("font loading requires a process"); };
+    let handle = match crate::native_font_cache::open(pid, name) {
+        Ok(handle) => handle,
         Err(code) => {
-            sys::debug_text("Native app: could not load font");
+            sys::debug_text(&format!("Native app: could not load cached font ({code})"));
             return code;
         }
     };
-    let pointer = sys::speicher_holen(core::mem::size_of::<crate::bitmap_font::Font>())
-        .cast::<crate::bitmap_font::Font>();
-    if pointer.is_null() {
-        sys::debug_text("Native app: font handle allocation failed");
-        return -30;
-    }
-    unsafe {
-        pointer.write(font);
-        output.write(pointer.cast());
-    }
+    unsafe { output.write(handle as usize as *mut c_void); }
     0
 }
 
+fn font_key(font: *const c_void) -> Result<(u32, u32), i32> {
+    let pid = prozess::eigene_pid().ok_or_else(|| invalid("font access requires a process"))?;
+    let id = u32::try_from(font as usize).ok().filter(|id| *id != 0)
+        .ok_or_else(|| invalid("invalid font handle"))?;
+    Ok((pid, id))
+}
+
 unsafe extern "C" fn font_draw(font: *const c_void, x: i32, y: i32, color: u32, text: *const u8, len: u32) -> i32 {
-    if font.is_null() || !font.cast::<crate::bitmap_font::Font>().is_aligned()
-        || !(-32768..=32767).contains(&x) || !(-32768..=32767).contains(&y)
+    if !(-32768..=32767).contains(&x) || !(-32768..=32767).contains(&y)
     {
         return invalid("invalid font or coordinates");
     }
+    let (pid, id) = match font_key(font) { Ok(key) => key, Err(code) => return code };
     let Ok(text) = (unsafe { utf8(text, len, MAX_TEXT) }) else { return INVALID_APP };
-    match unsafe { &*font.cast::<crate::bitmap_font::Font>() }.draw(x, y, text, color & 0xFFFFFF, None) {
+    match crate::native_font_cache::with_font(pid, id, |font| font.draw(x, y, text, color & 0xFFFFFF, None)) {
         Ok(width) => width,
         Err(code) => {
             sys::debug_text(&format!("Native app: font draw failed ({code})"));
@@ -1665,11 +1746,9 @@ unsafe extern "C" fn font_draw(font: *const c_void, x: i32, y: i32, color: u32, 
 
 unsafe extern "C" fn font_free(font: *mut c_void) {
     if !font.is_null() {
-        unsafe {
-            core::ptr::drop_in_place(font.cast::<crate::bitmap_font::Font>());
-            if !sys::speicher_frei(font.cast()) {
-                invalid("invalid font allocation");
-            }
+        let result = font_key(font).and_then(|(pid, id)| crate::native_font_cache::close(pid, id));
+        if let Err(code) = result {
+            sys::debug_text(&format!("Native app: font release failed ({code})"));
         }
     }
 }
@@ -1691,11 +1770,9 @@ unsafe extern "C" fn wall_clock_local_seconds(utc: i64, output: *mut i64) -> i32
 }
 
 unsafe extern "C" fn font_measure(font: *const c_void, text: *const u8, len: u32) -> i32 {
-    if font.is_null() || !font.cast::<crate::bitmap_font::Font>().is_aligned() {
-        return invalid("invalid font");
-    }
+    let (pid, id) = match font_key(font) { Ok(key) => key, Err(code) => return code };
     let Ok(text) = (unsafe { utf8(text, len, MAX_TEXT) }) else { return INVALID_APP };
-    match unsafe { &*font.cast::<crate::bitmap_font::Font>() }.measure(text) {
+    match crate::native_font_cache::with_font(pid, id, |font| font.measure(text)) {
         Ok(width) => width,
         Err(code) => {
             sys::debug_text(&format!("Native app: font measurement failed ({code})"));
@@ -1708,16 +1785,16 @@ unsafe extern "C" fn font_draw_clipped(
     font: *const c_void, x: i32, y: i32, color: u32, text: *const u8, len: u32,
     clip_x: i32, clip_y: i32, clip_width: u32, clip_height: u32,
 ) -> i32 {
-    if font.is_null() || !font.cast::<crate::bitmap_font::Font>().is_aligned()
-        || !(-32768..=32767).contains(&x) || !(-32768..=32767).contains(&y)
+    if !(-32768..=32767).contains(&x) || !(-32768..=32767).contains(&y)
         || !(-32768..=32767).contains(&clip_x) || !(-32768..=32767).contains(&clip_y)
         || clip_width == 0 || clip_width > 32767 || clip_height == 0 || clip_height > 32767
     {
         return invalid("invalid clipped font draw");
     }
+    let (pid, id) = match font_key(font) { Ok(key) => key, Err(code) => return code };
     let Ok(text) = (unsafe { utf8(text, len, MAX_TEXT) }) else { return INVALID_APP };
     let clip = Some((clip_x, clip_y, clip_width as i32, clip_height as i32));
-    match unsafe { &*font.cast::<crate::bitmap_font::Font>() }.draw(x, y, text, color & 0xFFFFFF, clip) {
+    match crate::native_font_cache::with_font(pid, id, |font| font.draw(x, y, text, color & 0xFFFFFF, clip)) {
         Ok(width) => width,
         Err(code) => {
             sys::debug_text(&format!("Native app: clipped font draw failed ({code})"));
@@ -1727,12 +1804,19 @@ unsafe extern "C" fn font_draw_clipped(
 }
 
 unsafe extern "C" fn font_info(font: *const c_void, output: *mut FontInfo) -> i32 {
-    if font.is_null() || !font.cast::<crate::bitmap_font::Font>().is_aligned() || output.is_null() || !output.is_aligned() {
+    if output.is_null() || !output.is_aligned() {
         return invalid("invalid font information output");
     }
-    let font = unsafe { &*font.cast::<crate::bitmap_font::Font>() };
-    unsafe { output.write(FontInfo { size: u32::from(font.size), height: u32::from(font.height), format: font.format() }) };
-    0
+    let (pid, id) = match font_key(font) { Ok(key) => key, Err(code) => return code };
+    match crate::native_font_cache::with_font(pid, id, |font|
+        Ok(FontInfo { size: u32::from(font.size), height: u32::from(font.height), format: font.format() }))
+    {
+        Ok(info) => { unsafe { output.write(info); } 0 }
+        Err(code) => {
+            sys::debug_text(&format!("Native app: font information failed ({code})"));
+            code
+        }
+    }
 }
 
 fn https_status(result: Result<(), i32>) -> i32 {
@@ -1946,6 +2030,10 @@ unsafe extern "C" fn get_interface(id: u32, version: u32, output: *mut *const c_
         (CAP_NAMED_SETTINGS, 1) => core::ptr::from_ref(&NAMED_SETTINGS).cast(),
         (CAP_DEVICE, 1) => core::ptr::from_ref(&DEVICE).cast(),
         (CAP_RGB565, 1) => core::ptr::from_ref(&RGB565).cast(),
+        (CAP_AUDIO, 2) => core::ptr::from_ref(&AUDIO).cast(),
+        (CAP_AUDIO, 3) => core::ptr::from_ref(&AUDIO_V3).cast(),
+        (CAP_AUDIO, 4) => core::ptr::from_ref(&AUDIO_V4).cast(),
+        (CAP_PARTIAL_REDRAW, 1) => core::ptr::from_ref(&PARTIAL_REDRAW).cast(),
         (CAP_PROCESS, 1) => core::ptr::from_ref(&PROCESS).cast(),
         (CAP_TEXT_WEBSOCKET, 1) => core::ptr::from_ref(&TEXT_WEBSOCKET).cast(),
         (CAP_TEXT_WEBSOCKET, 2) if crate::native_async_websocket::available() =>
@@ -1977,6 +2065,27 @@ unsafe extern "C" fn get_interface(id: u32, version: u32, output: *mut *const c_
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shared_heap_only_selects_the_real_native_runner() {
+        assert_eq!(super::global_heap(&super::RUNNER), cfg!(feature = "native-global-heap"));
+        let copy = crate::ProgrammEintrag { ..super::RUNNER };
+        assert!(!super::global_heap(&copy));
+    }
+
+    #[test]
+    fn audio_rejects_click_without_a_process() {
+        assert!(super::audio_click() < 0);
+        assert!(super::audio_switch_click() < 0);
+        assert!(super::audio_knock() < 0);
+    }
+
+    #[test]
+    fn retired_audio_interface_is_not_exposed() {
+        let mut output = core::ptr::null();
+        assert_eq!(unsafe { super::get_interface(super::CAP_AUDIO, 1, &mut output) }, super::UNSUPPORTED);
+        assert!(output.is_null());
+    }
+
     #[test]
     fn executable_accounting_tracks_aligned_lifetime() {
         let before = super::executable_psram_bytes();

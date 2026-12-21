@@ -60,7 +60,9 @@ the executable to its `.eapp` filename. It does not rebuild or flash the OS.
 The last three commands check and relocate the actual ELFs in host buffers;
 they do not execute RISC-V code.
 
-The HATi dashboard and admin are still built into the HATi preview firmware.
+The old built-in HATi dashboard and admin server have been removed.
+HATi now uses the separately installed native apps; firmware retains shared
+configuration, certificates and explicitly enabled transports.
 The experimental Services, Admin and Desktop targets described below are
 incomplete development images; Desktop currently provides a live preview with
 device Settings rather than the full HATi panel.
@@ -102,7 +104,7 @@ fixed-size font. Displays must be at least 690 x 668 pixels; smaller screens
 are rejected explicitly. **Close** returns to the desktop.
 The board is drawn using integer rectangle spans; there are no additional
 dependencies, floating-point runtime or allocator. Click/win audio is not
-ported because ABI 1 has no audio interface.
+ported.
 
 The [game rules](rust/hatidart/src/game.rs) preserve the intended 501 behavior,
 with two corrections to the original implementation: leaving one is a bust
@@ -116,6 +118,11 @@ SPIFFS JSON state. To launch from a HATi Dart tile, install it specifically at
 `/sys/apps/hatidart.eapp` and build firmware with `-NativeApps`. HATi resumes
 the same folder after Dart closes, keeping its Home Assistant connection running
 in the background. The tile handoff has not yet been verified on hardware.
+The native `hati-desktop.eapp` also launches this app from Darts tiles. It
+backgrounds its own window while Dart runs and keeps processing Home Assistant
+updates without repainting over the game. Closing Dart restores the same folder
+with fresh touch targets. Launch failures and abnormal exits are logged and
+shown in the panel's status overlay.
 The Dart app has host scoring, real-entry/event-loop,
 storage-error and touch-target tests and passes real ELF load/relocation
 validation. Fullscreen opening, closing back to the desktop and reopening
@@ -326,9 +333,22 @@ advance; `font_free` releases the handle. The Rust equivalents are
 callbacks accept proportional `HATIFNT2` fonts and fixed-width `HATIFNT1`
 fonts, and clip to the window. Proportional fonts use the `?` fallback;
 missing fixed-width glyphs return `ESP32OS_NOT_FOUND` so the app can select
-its own fallback. A missing, invalid or oversized font or an exhausted
-process heap is reported as an error. Older firmware reports this extension
-as unavailable.
+its own fallback. A missing, invalid or oversized font or insufficient cache
+memory is reported as an error. Older firmware reports this extension as
+unavailable.
+
+Font bitmap data is shared by filename in a kernel-owned cache, not charged to
+each app's heap. The existing ABI uses opaque, process-owned handles; apps must
+not dereference them. The cache holds at most 2 MiB of bitmap data across 32
+filenames and 128 open handles. The kernel cleanup loop evicts bitmap data after
+10 seconds without font access, or earlier in least-recently-used order under
+memory pressure while preserving the existing kernel reserve. An active draw
+holds the cache lock so its bitmap cannot be evicted. Handles survive eviction;
+the next draw, measurement or metrics request reloads the file and reports any
+storage, format or memory error. Font files replaced during eviction are
+revalidated on reload. `font_free` and process exit release handles; unreferenced
+bitmap data can remain warm until expiry or pressure eviction. No ABI version
+or app rebuild is required to use the cache on updated firmware.
 
 On firmware advertising the full discovery extension, `get_interface` accepts
 an interface ID and exact version and writes a pointer to a host-owned,
@@ -348,6 +368,13 @@ for time-sensitive work. Rust exposes this table through `App::wall_clock`.
 text measurement and drawing with a caller-supplied clip rectangle; Rust
 exposes these as `Font::info`, `Font::measure` and `Font::draw_clipped`.
 Discovery and handles do not isolate native apps from firmware.
+
+`ESP32OS_CAP_PARTIAL_REDRAW` (17), version 1, begins a partial repaint without
+clearing existing touch targets. Rust exposes this as `App::redraw_partial`;
+finish with the existing `App::redraw(false)` / C `redraw(0)`, including after
+a drawing error. Partial transactions do not satisfy a pending full-window
+redraw request: apps must still reconstruct the entire window on that event.
+Older firmware returns `ESP32OS_UNSUPPORTED`; use a full redraw there.
 
 `ESP32OS_CAP_ATOMIC_STORAGE` version 1 provides recoverable replacement and
 offset reads in the app's existing `.eapp.data` directory. Rust exposes it
@@ -450,7 +477,7 @@ The `hati-services` Rust target is an **incomplete development image**, not
 the finished HATiServices app. The opt-in firmware feature
 `experimental-hati-eapps` registers the `hati` namespace and legacy settings
 adapter at boot. It maps `/sys/hati` to the existing `/daten/hati` directory,
-disables the built-in HATi launcher, autostart and admin server. When HATi
+without a built-in HATi fallback. When HATi
 Desktop's Settings Autostart is enabled and system setup is complete, boot starts
 `/sys/apps/hati-services.eapp`, waits up to 10 seconds for its endpoint, then
 starts `/sys/apps/hati-desktop.eapp`. It does not start Web Admin. Missing apps,
@@ -460,8 +487,7 @@ next boot. Return to OS exits Desktop, leaving Services running. Older firmware
 shows Autostart as unavailable. Registration failures are logged and leave the
 namespace unavailable. This mode is for controlled experiments only: back up
 HATi data first, and do not edit it concurrently through FTP, File Manager or
-other code. The built-in admin and dashboard are unavailable in this mode,
-and the eapp replacements are incomplete. Default firmware behavior is
+other code. The native apps remain incomplete. Default firmware behavior is
 unchanged. Home Assistant
 configuration, admin PIN verification and an experimental WebSocket
 authentication/subscription handshake and bounded message delivery are
@@ -493,7 +519,7 @@ to that command. Its separate output directory is `C:\eh12neh` for revision
 only when HATi Admin starts. Use only on a trusted network: stalled TLS I/O,
 shutdown, request framing and actual device behavior remain unverified. A
 stuck transport may prevent restarting the listener until it exits. This is
-not production-ready and does not enable the built-in admin server.
+not production-ready; the separately installed HATi Admin app owns its listener.
 
 For the LCD-X native-resolution desktop and the HTTPS opt-in together:
 
@@ -548,15 +574,26 @@ Assistant instance. Build the matching Services EApp with
 image URLs or credentials. Browsing temporarily owns the Gallery lease;
 abandoned Admin browser sessions expire after two minutes. SD browsing also
 requires firmware SD Media capability version 2. These browser paths have not
-been verified on hardware and do not enable HA Gallery tile playback in Desktop.
+been verified on hardware.
 
 The `hati-gallery` workspace member is an unfinished experiment, not a
 deployable Gallery. It currently opens an SD folder and displays GIFs, PNGs,
 and baseline JPEGs up to 32 Mi pixels. EXIF orientation is applied; ICC
 profiles are not. Progressive, CMYK, and multiscan JPEGs are unsupported.
 JPEG files may contain trailing metadata, which is read within the byte limit.
-Desktop has an experimental SD preview worker and fullscreen handoff when
-`/sys/apps/hati-gallery.eapp` is present. The handoff has host tests but has not
+Desktop has an experimental preview worker and fullscreen handoff for SD folders,
+HA media folders and HA image entities when `/sys/apps/hati-gallery.eapp` is
+present. Gallery performs fetching and decoding; Desktop receives bounded,
+generation-checked image frames over IPC and draws them inside the configured
+tile. All preview tiles share a 30,000-pixel decoding budget. Only touching a
+Gallery tile opens its configured source fullscreen, starting at the preview's
+selected image. Closing fullscreen resumes that tile at the final selected image.
+Fullscreen can also open before a preview succeeds, using the first or last-known
+image selection. Transient HA preview failures are retried automatically.
+HA preview requests release their Services media lease and catalog after each
+fetch so fullscreen playback can acquire the same service. Desktop and Gallery
+must both be updated for HA preview messages; SD control messages remain
+compatible. The handoff has host tests but has not
 been verified on a device. Launching Gallery without arguments opens a source
 chooser; SD browses folders from the card root and plays the selected folder.
 During playback the selected folder is shown in the title. The image name is
@@ -574,8 +611,8 @@ argument plays a different HA Media root directly. `--entity camera.example` ope
 an HA image entity's PNG or JPEG artwork (512 KiB and 1920 × 1088 total pixels
 maximum). Both HA paths are experimental and have not been verified on a device.
 A folder argument without these options opens an SD folder directly. The chooser
-cannot select entities yet. HA GIF playback, HA previews and fullscreen handoff
-are not yet implemented.
+cannot select entities yet. HA GIFs use bounded temporary media storage for
+animation; previews use the same authenticated media-fetch path as fullscreen.
 Gallery is not included in the eapp output list.
 Static RV32 inspection found substantial nested stack use on JPEG paths. The
 SD readers use heap buffers (8 KiB standalone and 1 KiB per preview decoder)
@@ -588,35 +625,126 @@ appear as text over the bottom-left of the grid for 10 seconds; if the monotonic
 unavailable, timing falls back to idle waits and may take longer. Use a
 Settings tile's Return to OS control to exit; a grid without one provides no
 on-screen exit, including when the grid cannot be loaded.
+Firmware with `experimental-hati-eapps` provides a HATi Desktop icon on the OS
+desktop. It uses the same Services readiness check as Autostart before launching
+`/sys/apps/hati-desktop.eapp` and reports startup failures visibly.
 It acquires the Services Desktop lease, subscribes to entities used by visible
 tiles and displays each entity's current state alongside the tile title. It
 processes and acknowledges the Services inbox in order, and changes the
 subscription set when navigating folders. Tiles use configured or HATi-default
-background colors, rounded corners, text values and sensor units.
+background colors, rounded corners, text values and sensor units. Navigation
+tiles include a directional arrow; switches use capsule-shaped state indicators,
+and Dart tiles show bullseye artwork and launch `/sys/apps/hatidart.eapp` on touch.
+Touching a tile plays a short click mixed independently of the music stream
+and controlled by the system volume. Switch tiles use a distinct synthesized
+mechanical switch sound immediately on touch, not as confirmation that Home
+Assistant completed the command. No sound asset or additional app buffer is
+needed. Folder navigation uses a short, lower-pitched synthesized knock.
+Other tile clicks keep their existing tone.
+Older firmware without the native audio capability remains silent and logs
+that the sound is unavailable. `ESP32OS_CAP_AUDIO` version 3 extends version 2
+with `switch_click` (`Audio::switch_click` in Rust); version 2 remains available.
+On version-2-only firmware, Desktop logs that the switch effect is unavailable
+and uses the generic tile click instead. The earlier experimental PCM
+interface is not supported.
+`ESP32OS_CAP_AUDIO` version 4 extends version 3 with `knock`
+(`Audio::knock` in Rust); versions 2 and 3 remain available. On older
+firmware, navigation logs the missing knock and falls back to the generic
+click. Sound failures do not prevent navigation.
+UI events queued during live IPC take precedence over further background work
+and tile painting; deferred work resumes after that queue drains.
+A redraw or IPC operation already in progress still delays input handling.
+Desktop repaints only changed tiles for entity state, auxiliary battery or
+forecast state, energy results, Gallery frames/errors, clock-minute and device
+battery changes. It tracks bounded per-tile input versions rather than retaining
+duplicate entity documents or rendered images. Partial paints preserve the
+existing touch targets and do not clear the full-screen background. Status
+changes/expiry restore the underlying intersecting tiles and uncovered
+background; an unchanged overlay is redrawn only if a painted tile overlaps it.
+Initial load, folder navigation, window redraw requests, return from Gallery
+fullscreen and closing Settings still reconstruct the full folder. Firmware
+without partial-redraw support logs the limitation and uses full redraws.
+
+A folder navigation request immediately invalidates old button IDs, hides old
+entity state and blanks the screen before folder access checks or document
+loading. Pending paints are discarded and all new visible tiles start dirty.
+Old subscription messages are still acknowledged to preserve inbox ordering,
+but cannot update the display. Subscriptions are retired asynchronously and
+fresh subscriptions requested, including for entities shared by both folders;
+retirement need not wait for an old subscription's initial state.
+The new folder is then painted one dirty tile per event-loop turn, without
+waiting for all Home Assistant states. Tiles awaiting state show placeholders.
+Fresh updates coalesce to the latest state, and a tile's dirty flag is cleared
+only after its paint transaction succeeds. A rotating cursor prevents a busy
+tile from starving the remaining tiles. Each turn checks input before further
+background work or painting, and pending tiles do not introduce an idle wait.
+An access denial or load error restores the previous folder incrementally with
+fresh state and an explicit error message.
+
+Completed, uninterrupted folder reconstructions emit bounded `HATi timing:`
+diagnostics in microseconds: blanking, preparation until the first paint
+transaction (including document loading and intervening background work),
+first paint submission, cumulative tile drawing, paint-frame time and total
+elapsed time. Additional lines give each tile's numeric type and first-draw
+duration, grouped by seven tile slots. Updates coalesce as usual; there is no
+per-event log, pixel cache or retained entity payload for profiling. Measurements
+are recorded before summary logging and stop after all visible tiles have
+their first successful paint. A superseding navigation or window invalidation
+discards the incomplete sample. These are app-side wall timings, not measured
+LCD presentation times; begin/end redraw does not guarantee an unlimited atomic
+frame swap. Compare immediate navigation with navigation after the font cache's
+idle timeout to distinguish warm and cold rendering.
+
 Sensor values honor configured decimal precision and show a bounded gauge arc
-when configured and space permits; switch tiles display their live on/off state without adding
-controls. Text tiles wrap, and clock tiles use local wall time, configured
-time/date formats and optional battery percentage. These are not yet full
-HATi visual equivalents.
+when configured and space permits; switch tiles display their live on/off state.
+Text tiles wrap, and clock tiles use local wall time, configured
+time/date formats and optional battery percentage. The layouts follow HATi;
+typography and mapped icon artwork are not pixel-identical to the LVGL renderer.
 Weather uses the subscribed daily forecast when available. Forecasts show
-temperature highs and lows and, when space permits, condition icons. Large
+temperature highs and lows and, when space permits, condition icons. Two-row
+weather cards use a condition/temperature header and larger daily icons,
+including on full-width cards shorter than 320 pixels. Large
 weather tiles also show precipitation amounts, probabilities and bars;
 missing precipitation data is shown as unavailable. Large weather tiles
 subscribe to the hourly forecast and plot its temperature when a local clock
 and forecast are available. Oversized forecasts or allocation failures can
 still stop live updates. Climate shows
-temperature, target, mode and a valid associated battery value. Media shows
-track metadata and volume, and WLED shows brightness and its preset. Cover
+temperature, target, mode and a valid associated battery value. Large climate
+tiles include a dial, current-temperature marker and decorative adjustment/preset
+shapes. Media shows track metadata and volume, retaining its layout when
+unavailable; its volume and transport shapes are decorative. These visuals do
+not add control actions. Unknown volume displays `--%`. WLED shows brightness
+and its preset. Cover
 tiles subscribe to both current and legacy entity fields. Energy tiles request
 today's statistics through the shared Services cycle, serialize visible targets,
 and refresh every five minutes or on local-day rollover. They require a valid
 wall clock and Home Assistant connection; failures are logged and shown as
-unavailable until the next session or folder change. Camera previews are not
+unavailable until the next session or folder change. Energy values use larger
+text with the configured unit at bottom-right, or `--` when no unit is configured;
+Services does not yet supply Energy unit metadata. Camera previews are not
 yet connected and are labeled unavailable.
+Tapping an Energy tile plays the navigation knock and opens a full-screen
+Recorder bar chart with `24H` (today by local hour) and `7D` (today and the
+preceding six local days) selectors. Tap a bar for its interval and value;
+the close button restores the folder. Missing intervals remain empty rather
+than appearing as zero. The chart uses the tile's configured unit/precision,
+shows loading/offline/error states, and preserves signed changes. The repeated
+hour on a daylight-saving fall-back day is combined into its local-hour bar.
+Chart requests reuse the existing bounded hourly Energy protocol, one local
+day and one configured source at a time, through the shared HA command slot
+and acknowledged inbox. Daily tile-total polling pauses while the chart is
+open. Period changes and closing discard pending chart results; generation
+IDs reject stale touches. No Services or firmware interface upgrade is needed.
 Optional
-`inter-14.hbf`, `inter-28.hbf` and `material-symbols-32.hbf` files in
+`inter-14.hbf`, `inter-20.hbf`, `inter-28.hbf` and
+`material-symbols-32.hbf` files in
 `/sys/fonts` provide proportional text and mapped Material Symbols icons; font
-load failures are logged and fall back to system text or no icon. Icon names
+load failures are logged and fall back to system text or no icon. Updated firmware
+uses the shared kernel font cache described above; older firmware charges fonts
+to the native runner's 512 KiB process heap. Executable storage is separate.
+Grid reads validate serialized size without allocating a second serialized
+copy. Desktop uses 28px text for the climate reading to remain compatible with
+older firmware's font allocation. Icon names
 use the built-in HATi mapping; `none` disables an icon. A Settings tile shows
 the battery level and opens a device settings page with HA and Wi-Fi status,
 memory, brightness, screen timeout, Autostart and Return to OS controls, and a
@@ -629,7 +757,7 @@ endpoint and navigates to folders only when the tile and folder metadata
 indicate no PIN. Missing, invalid or PIN-protected folder metadata blocks entry
 (return to the root needs no folder metadata); PIN entry is not implemented.
 This check is not atomic with the subsequent read and is not a security
-boundary. Desktop does not replace the built-in panel.
+boundary. Desktop is the native HATi panel; the old built-in panel is no longer available.
 Initial entity events may include Home Assistant context and timestamp
 metadata, which the preview accepts but does not display.
 The workspace build produces the binary but does not install it.
@@ -713,7 +841,7 @@ It reserves the OS HTTPS identity and listener, polls for requests, reads
 request bytes, writes a bounded response, and stops the listener. It does not
 expose the private key. The Rust SDK provides `App::https_listener`; the C
 table is `esp32os_https_listener_v1`. This interface is not yet a compatibility
-promise or a replacement for the built-in HATi admin server.
+promise. HATi Admin uses the separately enabled streaming transport below.
 
 The experimental `hati-admin` target serves the existing embedded admin page
 and uses Services for status, PIN verification, settings and documents. It
@@ -775,7 +903,7 @@ rejected uploads can keep the server busy. Registration also rejects an
 ESP-IDF maximum log level above INFO because debug logging can expose request
 headers; component log overrides must be reviewed before activation. It must
 not be registered for production until
-those limitations and the exclusive built-in/eapp selection are addressed.
+those limitations are addressed.
 
 After claiming that namespace it publishes the explicitly experimental IPC
 endpoint `hati.documents.experimental`, protocol version 1. This endpoint
@@ -843,8 +971,8 @@ replacement until the previous worker has exited; a stuck worker blocks
 reconnection. Services also uses the experimental version 3 named WebSocket
 slot `hati.ha`, so a new Services process cannot reuse that slot until the old
 worker and socket destructor exit. This coordination applies only to clients
-using that slot; it does not prevent other trusted code or the built-in
-fallback from opening separate connections. The lease owner may poll status and read one queued raw UTF-8
+using that slot; it does not prevent other trusted code from opening separate
+connections. The lease owner may poll status and read one queued raw UTF-8
 WebSocket message in chunks of at most 1,984 bytes, then acknowledge its ID.
 Reads and repeated acknowledgements are idempotent. Non-owners cannot inspect
 or acknowledge messages. The queue is bounded to one message of at most 32 KiB,
@@ -917,9 +1045,9 @@ recent successful unsubscribe can also be repeated. Subscription rejection
 and failed unsubscription are visible in HA result messages. Disconnects,
 timeouts and endpoint changes require resubscription.
 
-`hati_core::tile::visible_entities` shares the built-in panel's visible-tile
-selection, legacy entity fields and derived climate, WLED and weather entities
-with eapp renderers. Desktop subscribes to this list and reports a limit or
+`hati_core::tile::visible_entities` supplies visible-tile selection, legacy
+entity fields and derived climate, WLED and weather entities to the native
+renderers. Desktop subscribes to this list and reports a limit or
 queue failure instead of silently omitting entities.
 
 With IPC v3, Desktop enables event wake and negotiates the owner-only HA inbox
@@ -1322,13 +1450,78 @@ returns errors through `Result`.
   unsupported execution platform -34. A failed operation is also logged.
   Buffers must be valid and remain alive for the synchronous call.
 
-The app gets a 512 KiB heap and 64 KiB main stack in PSRAM, plus a separate
+By default, the app gets a 512 KiB heap and 64 KiB main stack in PSRAM, plus a separate
 PSRAM executable allocation. Images are limited to 512 KiB on disk and
 256 KiB loaded, including data, BSS and gaps. The executable allocator requires
 512 KiB of PSRAM to remain free after 128-byte alignment. The file is buffered
 in the launching process, so the file limit does not guarantee enough heap;
 an app may fail to start if memory is insufficient. Task Manager displays the
 executable basename for native apps.
+
+### Optional shared native heap
+
+Build firmware with `-NativeApps -NativeGlobalHeap` to let **all native apps**
+allocate directly from the shared PSRAM heap instead of reserving a fixed
+512 KiB heap per app. This option is off by default and does not change
+built-in programs, the native ABI, or the executable-size limit. Existing
+`.eapp` files do not need rebuilding.
+
+The switch enables the firmware/kernel Cargo feature `native-global-heap`.
+For example, add `-NativeGlobalHeap` to the existing LCD-X build command:
+
+```powershell
+.\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os -HatiPreview -HatiLayout12M -NativeApps -NativeGlobalHeap -HatiEapps -HatiEappHttps -HatiEappWebSocket -NurBauen
+```
+
+The build directory gains a final `g` suffix (for that example,
+`C:\eh12nehwg`), keeping the default firmware output separate.
+
+There is no fixed per-app quota. Each allocation must fit a contiguous block
+while leaving at least 512 KiB of total free PSRAM, including allocation
+headers/alignment. This is an admission check, not an absolute guarantee
+against concurrent kernel allocations or PSRAM fragmentation. Small native
+allocations also stay in PSRAM rather than consuming internal RAM.
+
+ABI and Rust process allocations, plus main/child task stacks, remain
+process-owned and are reclaimed after all tasks stop, even without stack
+unwinding. The main stack remains 64 KiB; only a small private bookkeeping
+arena remains. Task Manager includes shared allocation/header bytes in
+current and peak usage. Its process-size column is the memory currently
+backed by PSRAM (bookkeeping arena plus live shared blocks), **not a quota**.
+The free-memory calls report currently available shared PSRAM less the
+reserve, rather than a private heap's remaining capacity.
+Existing kernel and built-in program-pool reservations still reduce the
+shared PSRAM available to native apps; this option does not resize them.
+
+### LCD-X bufferless drawing
+
+The shared-heap option does not itself change rendering. Add
+`-BufferlessLcdX` to an experimental LCD-X OS build to share one application
+pixel buffer instead of allocating an RGB565 pixel buffer for every window.
+The switch is build-only and not available with `-Release`. It uses the
+direct-display compositor, not the strip compositor.
+
+For the HATi/shared-heap configuration:
+
+```powershell
+.\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os -HatiPreview -HatiLayout12M -NativeApps -NativeGlobalHeap -BufferlessLcdX -HatiEapps -HatiEappHttps -HatiEappWebSocket -HatiEappStreamHttp -NurBauen
+```
+
+Streaming HTTP is enabled here for Gallery media requests; it is independent
+of bufferless drawing. The output is `C:\h1nehwsgb` (overlong build paths use
+a short board/revision prefix to stay within ESP-IDF's Windows limit).
+A 1280x800 window no longer needs its own 2,048,000-byte pixel allocation.
+Three panel scanout buffers (6,144,000 bytes) and one shared application pixel
+buffer (2,048,000 bytes) total 8,192,000 bytes. There is no separate display
+backbuffer or 100-ms copy limit. Only one window draws through the application
+buffer at a time; changed visible regions are blitted into a free framebuffer,
+seeded from the last coherent composed image. Inactive windows remain visible;
+exposed background windows also reuse the single buffer for redraw. Kernel
+decorations and the cursor compose directly into the reserved framebuffer.
+Scanning, queued and screenshot-pinned buffers remain read-only. Apps must
+honor redraw events; no native ABI or app rebuild is required. The boot log must say
+`Experimental LCD-X bufferless renderer enabled`; strip output alone does
+not confirm bufferless operation.
 
 ## Executable contract
 

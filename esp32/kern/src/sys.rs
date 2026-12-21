@@ -1460,12 +1460,21 @@ pub fn system_belegung_gesamt_moeglich(n: usize) -> bool {
 /// Freier Platz im Heap des eigenen Programms (ohne Blockköpfe und
 /// Zerstückelung zu rechnen); None ausserhalb eines Programms.
 pub fn programm_speicher_frei() -> Option<usize> {
+    #[cfg(feature = "native-global-heap")]
+    if prozess::eigener_global_heap().is_some() {
+        return Some(prozess::system_frei_gesamt().saturating_sub(crate::native_heap::RESERVE));
+    }
     prozess::eigener_heap().map(|h| h.groesse().saturating_sub(h.belegt()))
 }
 
 /// Grösster freie Block im Heap des eigenen Programms (None = kein eigener
 /// Heap): ob eine grosse Belegung am Stück gelingt.
 pub fn programm_speicher_groesster_block() -> Option<usize> {
+    #[cfg(feature = "native-global-heap")]
+    if prozess::eigener_global_heap().is_some() {
+        return Some(prozess::system_frei().min(
+            prozess::system_frei_gesamt().saturating_sub(crate::native_heap::RESERVE)));
+    }
     prozess::eigener_heap().map(|h| h.groesster_freier_block())
 }
 
@@ -1486,6 +1495,11 @@ pub fn notreserve_benutzt() -> usize {
 /// Funktion 68.12: Speicherblock im Heap des Programms.
 pub fn speicher_holen(groesse: usize) -> *mut u8 {
     pruefe_ende();
+    #[cfg(feature = "native-global-heap")]
+    if let Some(heap) = prozess::eigener_global_heap() {
+        return core::alloc::Layout::from_size_align(groesse.max(1), 16)
+            .map_or(core::ptr::null_mut(), |layout| heap.alloc(layout));
+    }
     prozess::eigener_heap().map_or(core::ptr::null_mut(), |h| {
         let frei = h.groesse().saturating_sub(h.belegt());
         if frei < groesse.saturating_add(heap_reserve(h.groesse())) {
@@ -1501,6 +1515,12 @@ pub fn speicher_holen(groesse: usize) -> *mut u8 {
 /// `p` stammt aus `speicher_holen` desselben Programms.
 pub unsafe fn speicher_frei(p: *mut u8) -> bool {
     pruefe_ende();
+    #[cfg(feature = "native-global-heap")]
+    if let Some(heap) = prozess::eigener_global_heap() {
+        let freed = heap.free(p);
+        if !freed { freigabe_abgelehnt(p); }
+        return freed;
+    }
     match prozess::eigener_heap() {
         // SAFETY: Vertrag des Aufrufers.
         Some(h) if h.enthaelt(p) => {

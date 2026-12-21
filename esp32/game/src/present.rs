@@ -409,14 +409,14 @@ impl Bildbilanz {
     }
 }
 
-/// Ownership model for three scanout buffers. The caller serializes access and
+/// Ownership model for scanout buffers. The caller serializes access and
 /// advances it after observing the driver's frame-complete counter.
-pub struct TripleFrames {
+pub struct ScanoutFrames<const N: usize> {
     owner: u32,
     scanning: usize,
     rendering: Option<usize>,
     queued: Option<(usize, u32)>,
-    pins: [Option<u64>; 3],
+    pins: [Option<u64>; N],
     next_pin: u64,
 }
 
@@ -441,8 +441,11 @@ pub enum FrameOwnershipError {
     PinGenerationExhausted,
 }
 
-impl Default for TripleFrames {
+pub type TripleFrames = ScanoutFrames<3>;
+
+impl<const N: usize> Default for ScanoutFrames<N> {
     fn default() -> Self {
+        assert!(N >= 2);
         static NEXT_OWNER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
         let owner = loop {
             let current = NEXT_OWNER.load(core::sync::atomic::Ordering::Relaxed);
@@ -451,20 +454,29 @@ impl Default for TripleFrames {
                 break current;
             }
         };
-        Self { owner, scanning: 0, rendering: None, queued: None, pins: [None; 3], next_pin: 1 }
+        Self { owner, scanning: 0, rendering: None, queued: None, pins: [None; N], next_pin: 1 }
     }
 }
 
-impl TripleFrames {
+impl<const N: usize> ScanoutFrames<N> {
     /// Begin rendering into a free buffer; returns (target, stable source).
     pub fn acquire(&mut self) -> Result<(usize, usize), FrameOwnershipError> {
         if self.rendering.is_some() {
             return Err(FrameOwnershipError::Busy);
         }
         let queued = self.queued.map(|(index, _)| index);
-        let target = (0..3).find(|&i| i != self.scanning && Some(i) != queued && self.pins[i].is_none()).ok_or(FrameOwnershipError::Busy)?;
+        let target = (1..N).map(|offset| (self.scanning + offset) % N)
+            .find(|&i| Some(i) != queued && self.pins[i].is_none()).ok_or(FrameOwnershipError::Busy)?;
         self.rendering = Some(target);
         Ok((target, queued.unwrap_or(self.scanning)))
+    }
+
+    /// Reserve a copy destination only when it can be submitted immediately.
+    pub fn acquire_for_submission(&mut self) -> Result<(usize, usize), FrameOwnershipError> {
+        if self.queued.is_some() {
+            return Err(FrameOwnershipError::Busy);
+        }
+        self.acquire()
     }
 
     /// Check before touching the driver, without changing buffer ownership.
@@ -665,6 +677,55 @@ mod tests {
             assert_eq!(pixels[target], expected);
             frames.unpin(snapshot).unwrap();
         }
+    }
+
+    #[test]
+    fn scanout_copy_waits_for_pending_submission_without_leaking_a_buffer() {
+        let mut frames = TripleFrames::default();
+        let snapshot = frames.pin_confirmed().unwrap();
+        let (target, _) = frames.acquire_for_submission().unwrap();
+        frames.submitted(target, 10).unwrap();
+        assert_eq!(frames.acquire_for_submission(), Err(FrameOwnershipError::Busy));
+        assert!(!frames.frame_complete(11));
+        assert_eq!(frames.acquire_for_submission(), Err(FrameOwnershipError::Busy));
+        assert!(frames.frame_complete(12));
+        let (next, source) = frames.acquire_for_submission().unwrap();
+        assert_eq!((next, source), (2, 1));
+        frames.ready_to_submit(next).unwrap();
+        frames.submitted(next, 12).unwrap();
+        assert!(frames.frame_complete(14));
+        let second = frames.pin_confirmed().unwrap();
+        let (free, _) = frames.acquire_for_submission().unwrap();
+        assert_eq!(free, 1);
+        frames.cancel(free).unwrap();
+        frames.unpin(snapshot).unwrap();
+        frames.unpin(second).unwrap();
+        let mut counter = 14;
+        for expected in [0, 1, 2, 0] {
+            let (target, _) = frames.acquire_for_submission().unwrap();
+            assert_eq!(target, expected);
+            frames.submitted(target, counter).unwrap();
+            counter += 2;
+            assert!(frames.frame_complete(counter));
+        }
+    }
+
+    #[test]
+    fn double_frames_wait_for_confirmed_scanout_and_snapshot_release() {
+        let mut frames = ScanoutFrames::<2>::default();
+        let snapshot = frames.pin_confirmed().unwrap();
+        let (target, source) = frames.acquire().unwrap();
+        assert_eq!((target, source), (1, 0));
+        frames.submitted(target, u32::MAX).unwrap();
+        assert_eq!(frames.acquire(), Err(FrameOwnershipError::Busy));
+        assert!(!frames.frame_complete(0));
+        assert_eq!(frames.acquire(), Err(FrameOwnershipError::Busy));
+        assert!(frames.frame_complete(1));
+        assert_eq!(frames.acquire(), Err(FrameOwnershipError::Busy));
+        frames.unpin(snapshot).unwrap();
+        assert_eq!(frames.acquire().unwrap(), (0, 1));
+        frames.cancel(0).unwrap();
+        assert_eq!(frames.acquire().unwrap(), (0, 1));
     }
 
     #[test]
