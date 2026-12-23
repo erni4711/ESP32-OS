@@ -151,14 +151,20 @@ updates still does not require reflashing. The original component is not modifie
   the user explicitly selects a new game.
 
 The app opens borderless fullscreen above the taskbar, using the display's
-actual dimensions. Its board, digits and touch targets scale uniformly and
-the layout is centered, preserving a circular board in both orientations.
-The entire display is painted, including any margins. ABI-1 text retains its
-fixed-size font. Displays must be at least 690 x 668 pixels; smaller screens
-are rejected explicitly. **Close** returns to the desktop.
-The board is drawn using integer rectangle spans; there are no additional
-dependencies, floating-point runtime or allocator. Click/win audio is not
-ported.
+actual dimensions. On wide landscape displays, a larger board is flanked by
+the score and controls; other displays retain the compact centered layout.
+The board remains circular in both orientations. Installed Inter fonts are
+used for large text when available, with built-in text as a logged fallback.
+Scoring updates repaint only the affected areas when partial redraw is available;
+when the multiplier highlight changes, only the scoring area and bull are
+redrawn, leaving the number controls intact. Displays must be at least
+690 x 668 pixels; smaller screens are rejected explicitly. **Close** returns to
+the desktop.
+The board and round touch controls use display-resolution, antialiased RGB565
+tiles when supported. Older firmware falls back to integer rectangle spans and
+logs the reduced rendering quality. Status and player text use Inter 20 when
+installed, with wrapping for longer messages. There are no additional
+dependencies, floating-point runtime or allocator. Click/win audio is not ported.
 
 The [game rules](rust/hatidart/src/game.rs) preserve the intended 501 behavior,
 with two corrections to the original implementation: leaving one is a bust
