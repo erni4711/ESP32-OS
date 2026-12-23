@@ -1,13 +1,13 @@
+use super::{button_base, draw_tile, energy, fit_text, gallery_preview, replace_preview, tile_aux_entity, visual};
 use alloc::string::String;
 use esp32os_app::{App, Error, Result};
 use hati_core::{
     gallery_frame::Frame,
     grid::{Grid, MAX_TILES},
     ha_entity_driver::EntityDriver,
-    layout::{layout_tiles, TileRect},
-    tile::{tile_entity, TILE_CLOCK, TILE_ENERGY, TILE_SETTINGS, TILE_WEATHER},
+    layout::{PositionedTile, TileRect, layout_tiles},
+    tile::{TILE_CLOCK, TILE_ENERGY, TILE_SETTINGS, TILE_WEATHER, tile_entity},
 };
-use super::{button_base, draw_tile, energy, fit_text, gallery_preview, tile_aux_entity, visual};
 
 #[derive(Clone, Copy, PartialEq)]
 struct TileVersion {
@@ -19,6 +19,37 @@ struct TileVersion {
     energy: Option<energy::Display>,
     battery: Option<i32>,
     minute: Option<i64>,
+}
+
+fn tile_version(
+    tile: PositionedTile<'_>,
+    live: Option<&EntityDriver>,
+    previews: Option<&dyn gallery_preview::PreviewAccess>,
+    energy: Option<&energy::Energy>,
+    battery: Option<i32>,
+    minute: Option<i64>,
+) -> TileVersion {
+    let version = |entity: &str| {
+        live.and_then(|live| live.get(entity).ok().flatten())
+            .filter(|subscription| subscription.ready())
+            .map(|subscription| subscription.state_version())
+    };
+    let kind = tile.data.get("type").and_then(serde_json::Value::as_i64);
+    let auxiliary = tile_aux_entity(tile.data);
+    TileVersion {
+        entity: tile_entity(tile.data).and_then(&version),
+        auxiliary: auxiliary.as_deref().and_then(&version),
+        hourly: if kind == Some(TILE_WEATHER) { version("sensor.owm_onecall_hourly") } else { None },
+        preview: previews.and_then(|previews| previews.image(tile.index)).map(|image| image.frame),
+        preview_error: if matches!(kind, Some(hati_core::gallery::TILE_GALLERY | hati_core::tile::TILE_CAMERA)) {
+            previews.and_then(|previews| previews.error(tile.index))
+        } else {
+            None
+        },
+        energy: if kind == Some(TILE_ENERGY) { energy.and_then(|energy| energy.get(tile.data)) } else { None },
+        battery: if matches!(kind, Some(TILE_CLOCK | TILE_SETTINGS)) { battery } else { None },
+        minute: if kind == Some(TILE_CLOCK) { minute } else { None },
+    }
 }
 
 struct Timings {
@@ -43,13 +74,26 @@ pub struct Renderer {
     progressive: bool,
     next_tile: usize,
     timings: Option<Timings>,
+    lvgl_status_dirty: bool,
+    lvgl_busy: bool,
 }
 
 impl Renderer {
     pub fn new() -> Self {
-        Self { versions: [None; MAX_TILES], size: (0, 0), generation: None,
-            status: String::new(), full: true, partial: None,
-            dirty: [false; MAX_TILES], progressive: false, next_tile: 0, timings: None }
+        Self {
+            versions: [None; MAX_TILES],
+            size: (0, 0),
+            generation: None,
+            status: String::new(),
+            full: true,
+            partial: None,
+            dirty: [false; MAX_TILES],
+            progressive: false,
+            next_tile: 0,
+            timings: None,
+            lvgl_status_dirty: false,
+            lvgl_busy: false,
+        }
     }
 
     pub fn invalidate(&mut self) {
@@ -58,7 +102,11 @@ impl Renderer {
     }
 
     pub fn has_pending(&self) -> bool {
-        self.dirty.iter().any(|dirty| *dirty)
+        self.lvgl_status_dirty || self.dirty.iter().any(|dirty| *dirty)
+    }
+
+    pub fn pending_wait_ms(&self) -> u32 {
+        if self.lvgl_busy { 50 } else { 0 }
     }
 
     pub fn blank(&mut self, app: &App<'_>, width: u32, height: u32) -> Result<()> {
@@ -76,8 +124,14 @@ impl Renderer {
             Err(error) => return Err(error),
         };
         self.timings = clock.as_ref().map(|clock| Timings {
-            start: clock.monotonic_ns(), blank_end: 0, prepare_us: None, first_paint_us: None,
-            frame_us: 0, tile_us: 0, draws: 0, tiles: [None; MAX_TILES],
+            start: clock.monotonic_ns(),
+            blank_end: 0,
+            prepare_us: None,
+            first_paint_us: None,
+            frame_us: 0,
+            tile_us: 0,
+            draws: 0,
+            tiles: [None; MAX_TILES],
         });
         app.redraw(true)?;
         finish(app, app.rectangle(0, 0, width, height, visual::BACKGROUND))?;
@@ -87,56 +141,257 @@ impl Renderer {
         Ok(())
     }
 
+    pub fn blank_lvgl(
+        &mut self,
+        app: &App<'_>,
+        transport: &mut hati_ipc::DocumentTransport<'_, super::PendingEvents<'_>>,
+    ) -> Result<()> {
+        self.invalidate();
+        self.dirty = [true; MAX_TILES];
+        self.versions = [None; MAX_TILES];
+        super::open_popup_scene(transport, app, "HATi Panel")?;
+        let (peer, scene) = transport.events_mut().popup_scene.take().ok_or(Error::INVALID)?;
+        let result = scene.clear_released(transport).map_err(|error| error.cause);
+        transport.events_mut().popup_scene = Some((peer, scene));
+        match result {
+            Err(Error::BUSY) => {
+                self.lvgl_busy = true;
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    pub fn draw_lvgl(
+        &mut self,
+        app: &App<'_>,
+        transport: &mut hati_ipc::DocumentTransport<'_, super::PendingEvents<'_>>,
+        grid: Option<&Grid>,
+        status: &str,
+        generation: u32,
+        live: Option<&EntityDriver>,
+        fonts: &visual::Fonts<'_>,
+        battery: Option<i32>,
+        energy: Option<&energy::Energy>,
+        minute: Option<i64>,
+    ) -> Result<()> {
+        if self.size == (0, 0) {
+            self.size = app.fullscreen("HATi Panel")?;
+        }
+        super::open_popup_scene(transport, app, "HATi Panel")?;
+        let (peer, scene) = transport.events_mut().popup_scene.take().ok_or(Error::INVALID)?;
+        let result =
+            self.draw_scene(app, transport, &scene, grid, status, generation, live, fonts, battery, energy, minute);
+        transport.events_mut().popup_scene = Some((peer, scene));
+        result
+    }
+
+    fn draw_scene(
+        &mut self,
+        app: &App<'_>,
+        transport: &mut hati_ipc::DocumentTransport<'_, super::PendingEvents<'_>>,
+        scene: &hati_ipc::LvglScene,
+        grid: Option<&Grid>,
+        status: &str,
+        generation: u32,
+        live: Option<&EntityDriver>,
+        fonts: &visual::Fonts<'_>,
+        battery: Option<i32>,
+        energy: Option<&energy::Energy>,
+        minute: Option<i64>,
+    ) -> Result<()> {
+        let full = self.full || self.generation != Some(generation);
+        self.lvgl_busy = false;
+        let (width, height) = self.size;
+        if width < 160 || height <= 48 {
+            return Err(Error::INVALID);
+        }
+        let tiles = grid.map(|grid| layout_tiles(grid, width as i32, height as i32)).unwrap_or_default();
+        if full {
+            match scene.clear_released(transport) {
+                Ok(()) => {}
+                Err(error) if error.cause == Error::BUSY => {
+                    self.lvgl_busy = true;
+                    self.dirty[0] = true;
+                    return Ok(());
+                }
+                Err(error) => return Err(error.cause),
+            }
+            scene
+                .rect(
+                    transport,
+                    0,
+                    0,
+                    u16::try_from(width).map_err(|_| Error::INVALID)?,
+                    u16::try_from(height).map_err(|_| Error::INVALID)?,
+                    0,
+                    visual::BACKGROUND,
+                )
+                .map_err(|error| error.cause)?;
+            self.versions = [None; MAX_TILES];
+            self.dirty = [false; MAX_TILES];
+            self.status.clear();
+            self.lvgl_status_dirty = true;
+            self.size = (width, height);
+            self.generation = Some(generation);
+            self.full = false;
+        }
+        let previews = &transport.events().previews;
+        let mut versions = [None; MAX_TILES];
+        for tile in &tiles {
+            let next = tile_version(*tile, live, Some(previews), energy, battery, minute);
+            self.dirty[tile.index] |= self.versions[tile.index] != Some(next);
+            versions[tile.index] = Some(next);
+        }
+        for (index, version) in versions.iter().enumerate() {
+            if version.is_none() {
+                self.dirty[index] = false;
+            }
+        }
+        let status = fit_text(status, width as i32 - 16);
+        self.lvgl_status_dirty |= self.status != status;
+        let base = button_base(generation)?;
+        for tile in &tiles {
+            if !self.dirty[tile.index] {
+                continue;
+            }
+            let preview = PreviewSnapshot::copy(app, &transport.events().previews, tile.index)?;
+            let rect = tile.rect;
+            scene
+                .begin_group(
+                    transport,
+                    u8::try_from(tile.index).map_err(|_| Error::INVALID)?,
+                    i16::try_from(rect.x).map_err(|_| Error::INVALID)?,
+                    i16::try_from(rect.y).map_err(|_| Error::INVALID)?,
+                    u16::try_from(rect.width).map_err(|_| Error::INVALID)?,
+                    u16::try_from(rect.height).map_err(|_| Error::INVALID)?,
+                )
+                .map_err(|error| error.cause)?;
+            let result = {
+                let surface = visual::LvglSurface::at(app, scene, transport, rect.x, rect.y);
+                draw_tile(&surface, *tile, Some(base + tile.index as u32), live, fonts, battery, Some(&preview), energy)
+                    .and_then(|()| surface.finish())
+            }
+            .and_then(|()| scene.present_group(transport).map_err(|error| error.cause));
+            if let Err(error) = result {
+                if error == Error::CANCELLED && transport.events().close {
+                    return Ok(());
+                }
+                if let Err(cleanup) = scene.abort_group(transport) {
+                    app.log(&alloc::format!(
+                        "HATi Panel: tile group failed ({}), abort failed ({})",
+                        error.0,
+                        cleanup.cause.0
+                    ))?;
+                    return Err(cleanup.cause);
+                }
+                if error == Error::BUSY {
+                    self.lvgl_busy = true;
+                    return Ok(());
+                }
+                return Err(error);
+            }
+            self.versions[tile.index] = versions[tile.index];
+            self.dirty[tile.index] = false;
+            if !transport.events().ui.is_empty() {
+                return Ok(());
+            }
+        }
+        if self.lvgl_status_dirty {
+            let y = height as i32 - 24;
+            scene
+                .begin_group(
+                    transport,
+                    MAX_TILES as u8,
+                    8,
+                    i16::try_from(y).map_err(|_| Error::INVALID)?,
+                    u16::try_from(width - 16).map_err(|_| Error::INVALID)?,
+                    16,
+                )
+                .map_err(|error| error.cause)?;
+            let result = if status.is_empty() {
+                Ok(())
+            } else {
+                scene.label(transport, 0, 0, 0xE2B96E, &status).map_err(|error| error.cause)
+            }
+            .and_then(|()| scene.present_group(transport).map_err(|error| error.cause));
+            if let Err(error) = result {
+                if error == Error::CANCELLED && transport.events().close {
+                    return Ok(());
+                }
+                if let Err(cleanup) = scene.abort_group(transport) {
+                    app.log(&alloc::format!(
+                        "HATi Panel: status group failed ({}), abort failed ({})",
+                        error.0,
+                        cleanup.cause.0
+                    ))?;
+                    return Err(cleanup.cause);
+                }
+                if error == Error::BUSY {
+                    self.lvgl_busy = true;
+                    return Ok(());
+                }
+                return Err(error);
+            }
+            self.status = status;
+            self.lvgl_status_dirty = false;
+        }
+        Ok(())
+    }
     pub fn draw(
-        &mut self, app: &App<'_>, grid: Option<&Grid>, status: &str, generation: u32,
-        live: Option<&EntityDriver>, fonts: &visual::Fonts<'_>, battery: Option<i32>,
-        previews: Option<&gallery_preview::Previews>, energy: Option<&energy::Energy>, minute: Option<i64>,
+        &mut self,
+        app: &App<'_>,
+        grid: Option<&Grid>,
+        status: &str,
+        generation: u32,
+        live: Option<&EntityDriver>,
+        fonts: &visual::Fonts<'_>,
+        battery: Option<i32>,
+        previews: Option<&dyn gallery_preview::PreviewAccess>,
+        energy: Option<&energy::Energy>,
+        minute: Option<i64>,
     ) -> Result<()> {
         let mut full = self.full || self.generation != Some(generation);
-        let (width, height) = if full { app.fullscreen("HATi Desktop preview")? } else { self.size };
-        if width < 160 || height <= 48 { return Err(Error::INVALID); }
+        let (width, height) = if full { app.fullscreen("HATi Panel")? } else { self.size };
+        if width < 160 || height <= 48 {
+            return Err(Error::INVALID);
+        }
         let tiles = grid.map(|grid| layout_tiles(grid, width as i32, height as i32)).unwrap_or_default();
         let mut versions = [None; MAX_TILES];
         let mut dirty = self.dirty;
-        let version = |entity: &str| live.and_then(|live| live.get(entity).ok().flatten())
-            .filter(|subscription| subscription.ready())
-            .map(|subscription| subscription.state_version());
         for tile in &tiles {
-            let kind = tile.data.get("type").and_then(serde_json::Value::as_i64);
-            let auxiliary = tile_aux_entity(tile.data);
-            let next = TileVersion {
-                entity: tile_entity(tile.data).and_then(&version),
-                auxiliary: auxiliary.as_deref().and_then(&version),
-                hourly: if kind == Some(TILE_WEATHER) { version("sensor.owm_onecall_hourly") } else { None },
-                preview: previews.and_then(|previews| previews.image(tile.index)).map(|image| image.frame),
-                preview_error: if matches!(kind, Some(hati_core::gallery::TILE_GALLERY | hati_core::tile::TILE_CAMERA)) {
-                    previews.and_then(|previews| previews.error(tile.index))
-                } else { None },
-                energy: if kind == Some(TILE_ENERGY) { energy.and_then(|energy| energy.get(tile.data)) } else { None },
-                battery: if matches!(kind, Some(TILE_CLOCK | TILE_SETTINGS)) { battery } else { None },
-                minute: if kind == Some(TILE_CLOCK) { minute } else { None },
-            };
+            let next = tile_version(*tile, live, previews, energy, battery, minute);
             dirty[tile.index] |= full || self.versions[tile.index] != Some(next);
             versions[tile.index] = Some(next);
         }
         for index in 0..MAX_TILES {
-            if versions[index].is_none() { dirty[index] = false; }
+            if versions[index].is_none() {
+                dirty[index] = false;
+            }
         }
         let status = fit_text(status, width as i32 - 16);
         let status_changed = self.status != status;
-        let overlay = TileRect { x: 8, y: height as i32 - 24,
-            width: (self.status.chars().count().max(status.chars().count()) * 8) as i32, height: 16 };
+        let overlay = TileRect {
+            x: 8,
+            y: height as i32 - 24,
+            width: (self.status.chars().count().max(status.chars().count()) * 8) as i32,
+            height: 16,
+        };
         if status_changed {
             for tile in &tiles {
                 dirty[tile.index] |= intersects(tile.rect, overlay);
             }
         }
         self.dirty = dirty;
-        if !full && !status_changed && !dirty.iter().any(|dirty| *dirty) { return Ok(()); }
+        if !full && !status_changed && !dirty.iter().any(|dirty| *dirty) {
+            return Ok(());
+        }
         let clock = if self.timings.is_some() { Some(app.clock()?) } else { None };
         let frame_start = clock.as_ref().map(|clock| clock.monotonic_ns());
         if let (Some(timings), Some(start)) = (self.timings.as_mut(), frame_start) {
-            if timings.prepare_us.is_none() { timings.prepare_us = Some(elapsed_us(timings.blank_end, start)?); }
+            if timings.prepare_us.is_none() {
+                timings.prepare_us = Some(elapsed_us(timings.blank_end, start)?);
+            }
         }
         let base = button_base(generation)?;
         if !full {
@@ -146,7 +401,7 @@ impl Renderer {
                 match app.redraw_partial() {
                     Ok(()) => self.partial = Some(true),
                     Err(Error::UNSUPPORTED) => {
-                        app.log("HATi Desktop: partial redraw unavailable; using full redraws")?;
+                        app.log("HATi Panel: partial redraw unavailable; using full redraws")?;
                         self.partial = Some(false);
                         full = true;
                     }
@@ -154,14 +409,18 @@ impl Renderer {
                 }
             }
         }
-        if full { app.redraw(true)?; }
+        if full {
+            app.redraw(true)?;
+        }
         let progressive = self.progressive && self.partial != Some(false);
         let start = if full { 0 } else { self.next_tile };
         let selected = if progressive {
             (0..MAX_TILES).map(|offset| (start + offset) % MAX_TILES).find(|index| dirty[*index])
-        } else { None };
-        let painted: [bool; MAX_TILES] = core::array::from_fn(|index|
-            (full || dirty[index]) && (!progressive || selected == Some(index)));
+        } else {
+            None
+        };
+        let painted: [bool; MAX_TILES] =
+            core::array::from_fn(|index| (full || dirty[index]) && (!progressive || selected == Some(index)));
         let mut tile_us = [0; MAX_TILES];
         let overlay_touched = tiles.iter().any(|tile| painted[tile.index] && intersects(tile.rect, overlay));
         let paint: Result<()> = (|| {
@@ -174,7 +433,21 @@ impl Renderer {
                 if painted[tile.index] {
                     let button = (full || self.versions[tile.index].is_none()).then_some(base + tile.index as u32);
                     let start = clock.as_ref().map(|clock| clock.monotonic_ns());
-                    draw_tile(app, *tile, button, live, fonts, battery, previews, energy)?;
+                    let preview_update = if !full && !(status_changed && intersects(tile.rect, overlay)) {
+                        self.versions[tile.index].zip(versions[tile.index]).and_then(|(old, mut next)| {
+                            let previous = old.preview?;
+                            let current = next.preview?;
+                            next.preview = old.preview;
+                            (old == next && previous != current).then_some(previous)
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some((old, image)) = preview_update.zip(previews.and_then(|p| p.image(tile.index))) {
+                        replace_preview(app, *tile, old, &image)?;
+                    } else {
+                        draw_tile(app, *tile, button, live, fonts, battery, previews, energy)?;
+                    }
                     if let (Some(start), Some(clock)) = (start, clock.as_ref()) {
                         tile_us[tile.index] = elapsed_us(start, clock.monotonic_ns())?;
                     }
@@ -198,13 +471,16 @@ impl Renderer {
                     timings.tile_us += tile_us[tile.index];
                     if self.versions[tile.index].is_none() {
                         timings.tiles[tile.index] = Some((
-                            tile.data.get("type").and_then(serde_json::Value::as_i64).unwrap_or(0), tile_us[tile.index],
+                            tile.data.get("type").and_then(serde_json::Value::as_i64).unwrap_or(0),
+                            tile_us[tile.index],
                         ));
                     }
                 }
             }
         }
-        if full { self.versions = [None; MAX_TILES]; }
+        if full {
+            self.versions = [None; MAX_TILES];
+        }
         for tile in &tiles {
             if painted[tile.index] {
                 self.versions[tile.index] = versions[tile.index];
@@ -212,7 +488,9 @@ impl Renderer {
             }
         }
         self.dirty = dirty;
-        if let Some(index) = selected { self.next_tile = (index + 1) % MAX_TILES; }
+        if let Some(index) = selected {
+            self.next_tile = (index + 1) % MAX_TILES;
+        }
         self.size = (width, height);
         self.generation = Some(generation);
         self.status = status;
@@ -227,11 +505,61 @@ impl Renderer {
             ))?;
             for (chunk, values) in timings.tiles.chunks(7).enumerate() {
                 if values.iter().any(Option::is_some) {
-                    app.log(&alloc::format!("HATi timing: tiles {}..{} (type, first_draw_us)={values:?}", chunk * 7, chunk * 7 + values.len()))?;
+                    app.log(&alloc::format!(
+                        "HATi timing: tiles {}..{} (type, first_draw_us)={values:?}",
+                        chunk * 7,
+                        chunk * 7 + values.len()
+                    ))?;
                 }
             }
         }
         Ok(())
+    }
+}
+
+struct PreviewSnapshot<'a> {
+    tile: usize,
+    image: Option<hati_core::gallery_frame::Image<gallery_preview::PreviewBuffer<'a>>>,
+    error: Option<i32>,
+    memory_error: bool,
+}
+
+impl<'a> PreviewSnapshot<'a> {
+    fn copy(app: &'a App<'_>, previews: &dyn gallery_preview::PreviewAccess, tile: usize) -> Result<Self> {
+        let image = if let Some(image) = previews.image(tile) {
+            let length = image.pixels.len();
+            let mut buffer = match app.image_buffer(length.checked_add(3).ok_or(Error::INVALID)? / 4) {
+                Ok(buffer) => gallery_preview::PreviewBuffer::Image { buffer, length },
+                Err(Error::UNSUPPORTED) => {
+                    app.log("HATi Panel: preview snapshots use heap; image buffer unavailable")?;
+                    let mut bytes = alloc::vec::Vec::new();
+                    bytes.try_reserve_exact(length).map_err(|_| Error(-30))?;
+                    bytes.resize(length, 0);
+                    gallery_preview::PreviewBuffer::Heap(bytes)
+                }
+                Err(error) => return Err(error),
+            };
+            buffer.copy_from_slice(image.pixels);
+            Some(hati_core::gallery_frame::Image { frame: image.frame, pixels: buffer })
+        } else {
+            None
+        };
+        Ok(Self { tile, image, error: previews.error(tile), memory_error: previews.memory_error(tile) })
+    }
+}
+
+impl gallery_preview::PreviewAccess for PreviewSnapshot<'_> {
+    fn image(&self, tile: usize) -> Option<hati_core::gallery_frame::Image<&[u8]>> {
+        let image = (tile == self.tile).then_some(self.image.as_ref()).flatten()?;
+        Some(hati_core::gallery_frame::Image { frame: image.frame, pixels: &image.pixels })
+    }
+
+    fn error(&self, tile: usize) -> Option<i32> {
+        (tile == self.tile).then_some(self.error).flatten()
+    }
+
+    fn memory_error(&self, tile: usize) -> bool {
+        tile == self.tile && self.memory_error
     }
 }
 
@@ -242,13 +570,19 @@ fn elapsed_us(start: u64, end: u64) -> Result<u64> {
 fn finish(app: &App<'_>, paint: Result<()>) -> Result<()> {
     let end = app.redraw(false);
     if let Err(error) = paint {
-        if let Err(end) = end { app.log(&alloc::format!("HATi Desktop: redraw cleanup failed ({})", end.0))?; }
+        if let Err(end) = end {
+            app.log(&alloc::format!("HATi Panel: redraw cleanup failed ({})", end.0))?;
+        }
         return Err(error);
     }
     end
 }
 
 fn intersects(a: TileRect, b: TileRect) -> bool {
-    b.width > 0 && b.height > 0 && a.x < b.x + b.width && b.x < a.x + a.width
-        && a.y < b.y + b.height && b.y < a.y + a.height
+    b.width > 0
+        && b.height > 0
+        && a.x < b.x + b.width
+        && b.x < a.x + a.width
+        && a.y < b.y + b.height
+        && b.y < a.y + a.height
 }

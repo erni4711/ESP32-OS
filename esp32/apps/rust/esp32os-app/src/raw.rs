@@ -51,6 +51,21 @@ pub struct ClockV1 {
 }
 
 #[repr(C)]
+pub struct ImageBufferV1 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub allocate: unsafe extern "C" fn(u32) -> *mut c_void,
+    pub release: unsafe extern "C" fn(*mut c_void) -> i32,
+}
+
+#[repr(C)]
+pub struct HardwareJpegV1 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub decode: unsafe extern "C" fn(*const u8, u32, *mut u32, u32, u32, u32) -> i32,
+}
+
+#[repr(C)]
 pub struct ClockV2 {
     pub version: u32,
     pub struct_size: u32,
@@ -116,9 +131,7 @@ pub struct TextWebSocketV5 {
 pub struct AuthenticatedGetV1 {
     pub version: u32,
     pub struct_size: u32,
-    pub get: unsafe extern "C" fn(
-        *const u8, u32, *const u8, u32, *const u8, u32, u32, *mut u8, u32, *mut u32,
-    ) -> i32,
+    pub get: unsafe extern "C" fn(*const u8, u32, *const u8, u32, *const u8, u32, u32, *mut u8, u32, *mut u32) -> i32,
 }
 
 #[repr(C)]
@@ -299,6 +312,13 @@ pub struct PartialRedrawV1 {
 }
 
 #[repr(C)]
+pub struct SingleFramebufferV1 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub enable: unsafe extern "C" fn() -> i32,
+}
+
+#[repr(C)]
 pub struct ProcessV1 {
     pub version: u32,
     pub struct_size: u32,
@@ -322,6 +342,22 @@ pub struct FontMetricsV1 {
     pub measure: unsafe extern "C" fn(*const c_void, *const u8, u32) -> i32,
     pub draw_clipped: unsafe extern "C" fn(*const c_void, i32, i32, u32, *const u8, u32, i32, i32, u32, u32) -> i32,
     pub info: unsafe extern "C" fn(*const c_void, *mut FontInfo) -> i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct FontGlyph {
+    pub advance: u32,
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
+}
+
+#[repr(C)]
+pub struct FontMetricsV2 {
+    pub base: FontMetricsV1,
+    pub glyph: unsafe extern "C" fn(*const c_void, u32, *mut FontGlyph, *mut u8, u32, u32) -> i32,
 }
 
 #[repr(C)]
@@ -384,6 +420,9 @@ const _: () = {
     assert!(core::mem::size_of::<AudioV3>() == 16);
     assert!(core::mem::size_of::<AudioV4>() == 20);
     assert!(core::mem::size_of::<PartialRedrawV1>() == 12);
+    assert!(core::mem::size_of::<SingleFramebufferV1>() == 12);
+    assert!(core::mem::size_of::<ImageBufferV1>() == 16);
+    assert!(core::mem::size_of::<HardwareJpegV1>() == 12);
     assert!(core::mem::size_of::<ProcessV1>() == 20);
     assert!(core::mem::size_of::<ClockV2>() == 16);
     assert!(core::mem::size_of::<TextWebSocketV1>() == 24);

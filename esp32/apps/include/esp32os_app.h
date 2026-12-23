@@ -33,6 +33,9 @@ extern "C" {
 #define ESP32OS_CAP_RGB565 12u
 #define ESP32OS_CAP_AUDIO 16u
 #define ESP32OS_CAP_PARTIAL_REDRAW 17u
+#define ESP32OS_CAP_IMAGE_BUFFER 18u
+#define ESP32OS_CAP_HARDWARE_JPEG 19u
+#define ESP32OS_CAP_SINGLE_FRAMEBUFFER 20u
 #define ESP32OS_CAP_HTTPS_LISTENER 13u
 #define ESP32OS_CAP_SD_MEDIA 14u
 #define ESP32OS_CAP_TEMP_MEDIA 15u
@@ -319,6 +322,21 @@ typedef struct esp32os_rgb565_v1 {
                     const void *pixels, uint32_t length);
 } esp32os_rgb565_v1;
 
+/* Process-owned image buffers; automatically reclaimed on process exit. */
+typedef struct esp32os_image_buffer_v1 {
+    uint32_t version;
+    uint32_t struct_size;
+    void *(*allocate)(uint32_t size);
+    int32_t (*release)(void *pointer);
+} esp32os_image_buffer_v1;
+
+typedef struct esp32os_hardware_jpeg_v1 {
+    uint32_t version;
+    uint32_t struct_size;
+    int32_t (*decode)(const void *bytes, uint32_t length, uint32_t *pixels,
+                      uint32_t count, uint32_t width, uint32_t height);
+} esp32os_hardware_jpeg_v1;
+
 typedef struct esp32os_audio_v2 {
     uint32_t version;
     uint32_t struct_size;
@@ -342,6 +360,12 @@ typedef struct esp32os_partial_redraw_v1 {
     int32_t (*begin)(void);
 } esp32os_partial_redraw_v1;
 
+typedef struct esp32os_single_framebuffer_v1 {
+    uint32_t version;
+    uint32_t struct_size;
+    int32_t (*enable)(void);
+} esp32os_single_framebuffer_v1;
+
 typedef struct esp32os_process_v1 {
     uint32_t version;
     uint32_t struct_size;
@@ -363,6 +387,17 @@ typedef struct esp32os_font_metrics_v1 {
                             uint32_t clip_width, uint32_t clip_height);
     int32_t (*info)(const void *font, esp32os_font_info *output);
 } esp32os_font_metrics_v1;
+
+typedef struct esp32os_font_glyph {
+    uint32_t advance, width, height;
+    int32_t x, y;
+} esp32os_font_glyph;
+
+typedef struct esp32os_font_metrics_v2 {
+    esp32os_font_metrics_v1 base;
+    int32_t (*glyph)(const void *font, uint32_t codepoint, esp32os_font_glyph *info,
+                     uint8_t *alpha, uint32_t capacity, uint32_t stride);
+} esp32os_font_metrics_v2;
 
 typedef struct esp32os_ipc_message {
     uint32_t kind, peer, request_id;
@@ -443,9 +478,10 @@ static_assert(ESP32OS_APP_BASE_API_SIZE == 52 && ESP32OS_APP_FONT_API_SIZE == 64
               sizeof(esp32os_device_v1) == 16 && sizeof(esp32os_rgb565_v1) == 12 &&
               sizeof(esp32os_audio_v2) == 12 &&
               sizeof(esp32os_audio_v3) == 16 && sizeof(esp32os_audio_v4) == 20 &&
-              sizeof(esp32os_partial_redraw_v1) == 12 &&
+              sizeof(esp32os_partial_redraw_v1) == 12 && sizeof(esp32os_single_framebuffer_v1) == 12 && sizeof(esp32os_image_buffer_v1) == 16 && sizeof(esp32os_hardware_jpeg_v1) == 12 &&
               sizeof(esp32os_process_v1) == 20 &&
               sizeof(esp32os_clock_v2) == 16 && sizeof(esp32os_text_websocket_v1) == 24 &&
+              sizeof(esp32os_font_glyph) == 20 && sizeof(esp32os_font_metrics_v2) == 24 &&
               sizeof(esp32os_text_websocket_v2) == 36 && sizeof(esp32os_text_websocket_v3) == 40 &&
               sizeof(esp32os_text_websocket_v4) == 52 && sizeof(esp32os_text_websocket_v5) == 56 &&
               sizeof(esp32os_async_websocket_info) == 24 &&
@@ -465,9 +501,10 @@ _Static_assert(ESP32OS_APP_BASE_API_SIZE == 52 && ESP32OS_APP_FONT_API_SIZE == 6
                sizeof(esp32os_device_v1) == 16 && sizeof(esp32os_rgb565_v1) == 12 &&
                sizeof(esp32os_audio_v2) == 12 &&
                sizeof(esp32os_audio_v3) == 16 && sizeof(esp32os_audio_v4) == 20 &&
-               sizeof(esp32os_partial_redraw_v1) == 12 &&
+               sizeof(esp32os_partial_redraw_v1) == 12 && sizeof(esp32os_single_framebuffer_v1) == 12 && sizeof(esp32os_image_buffer_v1) == 16 && sizeof(esp32os_hardware_jpeg_v1) == 12 &&
                sizeof(esp32os_process_v1) == 20 &&
                sizeof(esp32os_clock_v2) == 16 && sizeof(esp32os_text_websocket_v1) == 24 &&
+               sizeof(esp32os_font_glyph) == 20 && sizeof(esp32os_font_metrics_v2) == 24 &&
                sizeof(esp32os_text_websocket_v2) == 36 && sizeof(esp32os_text_websocket_v3) == 40 &&
                sizeof(esp32os_text_websocket_v4) == 52 && sizeof(esp32os_text_websocket_v5) == 56 &&
                sizeof(esp32os_async_websocket_info) == 24 &&

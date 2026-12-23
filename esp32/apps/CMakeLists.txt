@@ -20,3 +20,9 @@ function(esp32os_app name)
 endfunction()
 
 esp32os_app(counter counter.c)
+
+add_subdirectory(lvgl)
+esp32os_app(lvgl-demo lvgl/lvgl_demo.c)
+target_link_libraries(lvgl-demo PRIVATE esp32os_lvgl)
+target_compile_options(lvgl-demo PRIVATE -ffunction-sections -fdata-sections)
+target_link_options(lvgl-demo PRIVATE -Wl,--gc-sections)

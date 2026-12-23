@@ -1,5 +1,8 @@
-use esp32os_app::{App, ClockWithSleep, Error, Ipc, Result, IPC_EVENT, IPC_PEER_EXIT};
-use hati_core::{gallery::{OwnedSource, Source}, gallery_worker::{self, Message}};
+use esp32os_app::{App, ClockWithSleep, Error, IPC_EVENT, IPC_PEER_EXIT, Ipc, Result};
+use hati_core::{
+    gallery::{OwnedSource, Source},
+    gallery_worker::{self, Message},
+};
 
 const DESKTOP: &str = "hati.desktop.preview";
 const TIMEOUT_NS: u64 = 5_000_000_000;
@@ -28,18 +31,26 @@ impl<'a> Link<'a> {
         link.send(Message::Ready)?;
         let deadline = link.clock.monotonic_ns().saturating_add(TIMEOUT_NS);
         loop {
-            if link.clock.monotonic_ns() >= deadline { return Err(Error::TIMEOUT); }
+            if link.clock.monotonic_ns() >= deadline {
+                return Err(Error::TIMEOUT);
+            }
             let mut bytes = [0; esp32os_app::IPC_MAX_PAYLOAD];
             match link.ipc.receive(&mut bytes) {
                 Ok(message) if message.peer != desktop => continue,
-                Ok(message) if message.peer == desktop && message.kind == IPC_PEER_EXIT => return Err(Error::CANCELLED),
+                Ok(message) if message.peer == desktop && message.kind == IPC_PEER_EXIT => {
+                    return Err(Error::CANCELLED);
+                }
                 Ok(message) if message.peer == desktop && message.kind == IPC_EVENT => {
-                    let (generation, index, interval, source) = match gallery_worker::decode(&bytes[..message.length as usize]) {
-                        Some(Message::FullscreenStart { generation, index, interval, folder }) =>
-                            (generation, index, interval, Source::SdFolder(folder)),
-                        Some(Message::FullscreenHa { generation, index, interval, source }) => (generation, index, interval, source),
-                        _ => return Err(Error::INVALID),
-                    };
+                    let (generation, index, interval, source) =
+                        match gallery_worker::decode(&bytes[..message.length as usize]) {
+                            Some(Message::FullscreenStart { generation, index, interval, folder }) => {
+                                (generation, index, interval, Source::SdFolder(folder))
+                            }
+                            Some(Message::FullscreenHa { generation, index, interval, source }) => {
+                                (generation, index, interval, source)
+                            }
+                            _ => return Err(Error::INVALID),
+                        };
                     if !kind.accepts(source) || (kind == hati_core::gallery_worker::AppKind::Camera && interval != 2) {
                         return Err(Error::INVALID);
                     }
@@ -55,7 +66,9 @@ impl<'a> Link<'a> {
         }
     }
 
-    pub fn peer(&self) -> u32 { self.desktop }
+    pub fn peer(&self) -> u32 {
+        self.desktop
+    }
 
     fn send(&self, message: Message<'_>) -> Result<()> {
         let mut bytes = [0; esp32os_app::IPC_MAX_PAYLOAD];
@@ -85,14 +98,23 @@ impl<'a> Link<'a> {
         self.send(Message::Selection { generation: self.generation, index })?;
         let deadline = self.clock.monotonic_ns().saturating_add(TIMEOUT_NS);
         loop {
-            if self.clock.monotonic_ns() >= deadline { return Err(Error::TIMEOUT); }
+            if self.clock.monotonic_ns() >= deadline {
+                return Err(Error::TIMEOUT);
+            }
             let mut bytes = [0; esp32os_app::IPC_MAX_PAYLOAD];
             match self.ipc.receive(&mut bytes) {
                 Ok(message) if message.peer != self.desktop => continue,
-                Ok(message) if message.peer == self.desktop && message.kind == IPC_PEER_EXIT => return Err(Error::CANCELLED),
-                Ok(message) if message.peer == self.desktop && message.kind == IPC_EVENT
-                    && gallery_worker::decode(&bytes[..message.length as usize])
-                        == Some(Message::Acknowledge { generation: self.generation }) => return Ok(()),
+                Ok(message) if message.peer == self.desktop && message.kind == IPC_PEER_EXIT => {
+                    return Err(Error::CANCELLED);
+                }
+                Ok(message)
+                    if message.peer == self.desktop
+                        && message.kind == IPC_EVENT
+                        && gallery_worker::decode(&bytes[..message.length as usize])
+                            == Some(Message::Acknowledge { generation: self.generation }) =>
+                {
+                    return Ok(());
+                }
                 Ok(_) => return Err(Error::INVALID),
                 Err(Error::EMPTY) if self.clock.monotonic_ns() < deadline => self.clock.sleep_ms(10)?,
                 Err(Error::EMPTY) => return Err(Error::TIMEOUT),

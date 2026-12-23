@@ -1,6 +1,6 @@
 //! Incremental parsing of one Home Assistant media browse response.
 
-use alloc::string::String;
+use alloc::{string::String, vec::Vec};
 use crate::gallery::{MAX_MEDIA_BROWSE_MESSAGE_BYTES, MAX_MEDIA_ID_BYTES, MAX_REQUEST_URL_BYTES};
 use crate::gallery_scan::{self, Item, Scanner, Store};
 
@@ -363,6 +363,116 @@ pub fn result_header<I: Input>(input: &mut I) -> Result<(u64, bool), Error<I::Er
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct EntityChoice {
+    pub id: String,
+    pub name: String,
+}
+
+/// Extract camera IDs and display names without exposing unrelated entity state.
+pub fn cameras<I: Input>(input: &mut I, expected_id: u64) -> Result<Vec<EntityChoice>, Error<I::Error, ()>> {
+    entity_ids(input, expected_id, &["camera."], crate::gallery::MAX_CAMERAS)
+}
+
+/// Extract only switch/light IDs and friendly names; other attributes stay in Services.
+pub fn switches<I: Input>(input: &mut I, expected_id: u64) -> Result<Vec<EntityChoice>, Error<I::Error, ()>> {
+    entity_ids(input, expected_id, &["switch.", "light."], crate::gallery::MAX_SWITCHES)
+}
+
+pub fn climates<I: Input>(input: &mut I, expected_id: u64) -> Result<Vec<EntityChoice>, Error<I::Error, ()>> {
+    entity_ids(input, expected_id, &["climate."], crate::gallery::MAX_CLIMATES)
+}
+
+fn entity_ids<I: Input>(
+    input: &mut I, expected_id: u64, prefixes: &[&str], limit: usize,
+) -> Result<Vec<EntityChoice>, Error<I::Error, ()>> {
+    if expected_id == 0 { return Err(Error::Invalid); }
+    let mut parser = Parser { input, buffer: [0; BUFFER], offset: 0, length: 0, total: 0, limit: MAX_MEDIA_BROWSE_MESSAGE_BYTES, marker: core::marker::PhantomData };
+    let mut id = None;
+    let mut success = None;
+    let mut kind = None;
+    let mut result = None;
+    parser.object(|parser, key| match key {
+        "id" => {
+            if id.is_some() { return Err(Error::Invalid); }
+            id = Some(parser.request_id()?);
+            Ok(())
+        }
+        "success" => {
+            if success.is_some() { return Err(Error::Invalid); }
+            success = Some(parser.boolean()?);
+            Ok(())
+        }
+        "type" => {
+            if kind.is_some() { return Err(Error::Invalid); }
+            let mut value = String::new();
+            parser.string(Some((&mut value, false)))?;
+            kind = Some(value);
+            Ok(())
+        }
+        "result" => {
+            if result.is_some() { return Err(Error::Invalid); }
+            let mut entities = Vec::new();
+            parser.expect(b'[')?;
+            parser.whitespace()?;
+            if parser.peek()? != Some(b']') {
+                loop {
+                    let mut entity = None;
+                    let mut name = String::new();
+                    let mut attributes = false;
+                    parser.object(|parser, key| {
+                        if key == "entity_id" {
+                            if entity.is_some() { return Err(Error::Invalid); }
+                            let mut value = String::new();
+                            parser.string(Some((&mut value, false)))?;
+                            entity = Some(value);
+                            Ok(())
+                        } else if key == "attributes" {
+                            if attributes { return Err(Error::Invalid); }
+                            attributes = true;
+                            parser.whitespace()?;
+                            if parser.peek()? == Some(b'n') { return parser.literal(b"null"); }
+                            let mut named = false;
+                            parser.object(|parser, key| {
+                                if key != "friendly_name" { return parser.skip(4); }
+                                if named { return Err(Error::Invalid); }
+                                named = true;
+                                parser.whitespace()?;
+                                if parser.peek()? == Some(b'n') { parser.literal(b"null") }
+                                else { parser.string_with_prefix(None, Some(&mut name)) }
+                            })
+                        } else { parser.skip(3) }
+                    })?;
+                    let entity = entity.ok_or(Error::Invalid)?;
+                    if prefixes.iter().any(|prefix| entity.starts_with(prefix)) {
+                        if !crate::ha::valid_entity_id(&entity) { return Err(Error::Invalid); }
+                        if entities.len() == limit { return Err(Error::TooLarge); }
+                        entities.try_reserve(1).map_err(|_| Error::NoMemory)?;
+                        name.retain(|character| !character.is_control());
+                        entities.push(EntityChoice { id: entity, name });
+                    }
+                    parser.whitespace()?;
+                    match parser.peek()? {
+                        Some(b',') => { parser.take()?; }
+                        Some(b']') => break,
+                        _ => return Err(Error::Invalid),
+                    }
+                }
+            }
+            parser.expect(b']')?;
+            result = Some(entities);
+            Ok(())
+        }
+        _ => parser.skip(1),
+    })?;
+    parser.whitespace()?;
+    if parser.peek()?.is_some() || id != Some(expected_id) || kind.as_deref() != Some("result") || success.is_none() {
+        return Err(Error::Invalid);
+    }
+    if success != Some(true) { return Err(Error::RemoteFailure); }
+    result.ok_or(Error::Invalid)
+}
+
 /// The scanner must have an active directory. It is cancelled on every error,
 /// including a truncated response or one belonging to a different request.
 pub fn browse<I: Input, S: Store>(
@@ -603,6 +713,119 @@ mod tests {
 
     fn input(data: &[u8], chunk: usize) -> Bytes<'_> {
         Bytes { data, offset: 0, chunk, fail_after: None }
+    }
+
+    #[test]
+    fn entity_choices_extract_only_bounded_friendly_names_and_keep_ids() {
+        let data = br#"{"id":42,"type":"result","success":true,"result":[{"attributes":{"friendly_name":"Kitchen \u00e4","private":"secret"},"entity_id":"light.kitchen"},{"entity_id":"switch.fan","attributes":{"friendly_name":null}},{"entity_id":"switch.office"},{"entity_id":"camera.front","attributes":{"friendly_name":"Front door"}}]}"#;
+        for chunk in [1, 7, 512] {
+            let entries = switches(&mut input(data, chunk), 42).unwrap();
+            assert_eq!(entries[0].id, "light.kitchen");
+            assert_eq!(entries[0].name, "Kitchen \u{e4}");
+            assert_eq!(entries[1].name, "");
+            assert_eq!(entries[2].name, "");
+            assert_eq!(cameras(&mut input(data, chunk), 42).unwrap()[0].name, "Front door");
+        }
+        let name = "\u{e4}".repeat(200);
+        let data = alloc::format!(r#"{{"id":42,"type":"result","success":true,"result":[{{"entity_id":"switch.long","attributes":{{"friendly_name":"{name}"}}}}]}}"#);
+        let entries = switches(&mut input(data.as_bytes(), 7), 42).unwrap();
+        assert_eq!(entries[0].id, "switch.long");
+        assert!(!entries[0].name.is_empty() && entries[0].name.len() <= 128);
+        assert!(entries[0].name.chars().all(|character| character == '\u{e4}'));
+    }
+
+    #[test]
+    fn switch_catalog_accepts_512_entities_for_large_installations() {
+        let mut data = String::from(r#"{"id":42,"type":"result","success":true,"result":["#);
+        for index in 0..512 {
+            if index > 0 { data.push(','); }
+            data.push_str(&alloc::format!(r#"{{"entity_id":"switch.s{index}"}}"#));
+        }
+        data.push_str("]}");
+        let entities = switches(&mut input(data.as_bytes(), 7), 42).unwrap();
+        assert_eq!(entities.len(), 512);
+        assert_eq!(entities.last().map(|entity| entity.id.as_str()), Some("switch.s511"));
+    }
+
+    #[test]
+    fn switch_catalog_filters_fragmented_states_and_rejects_invalid_or_excess_results() {
+        let data = br#"{"id":42,"type":"result","success":true,"result":[{"entity_id":"sensor.private","state":"secret"},{"entity_id":"camera.front"},{"entity_id":"switch.fan","attributes":{"private":"not exposed"}},{"entity_id":"light.kitchen"}]}"#;
+        for chunk in [1, 7, 512] {
+            assert_eq!(switches(&mut input(data, chunk), 42).unwrap().iter().map(|entity| entity.id.as_str()).collect::<Vec<_>>(), ["switch.fan", "light.kitchen"]);
+        }
+        assert_eq!(switches(&mut input(data, 7), 43), Err(Error::Invalid));
+        for invalid in [
+            br#"{"id":42,"type":"result","success":true,"result":[{"entity_id":"switch.invalid name"}]}"#.as_slice(),
+            br#"{"id":42,"type":"result","success":true,"result":[{"entity_id":"light."}]}"#.as_slice(),
+            br#"{"id":42,"type":"result","success":true,"result":[{"entity_id":"light.ok","entity_id":"switch.x"}]}"#.as_slice(),
+            &data[..data.len() - 1],
+        ] {
+            assert_eq!(switches(&mut input(invalid, 3), 42), Err(Error::Invalid));
+        }
+        assert_eq!(switches(&mut input(br#"{"id":42,"type":"result","success":false,"error":{}}"#, 7), 42), Err(Error::RemoteFailure));
+        let mut data = String::from(r#"{"id":42,"type":"result","success":true,"result":["#);
+        for index in 0..crate::gallery::MAX_SWITCHES {
+            if index > 0 { data.push(','); }
+            data.push_str(&alloc::format!(r#"{{"entity_id":"switch.s{index}"}}"#));
+        }
+        let exact = alloc::format!("{data}]}}");
+        assert_eq!(switches(&mut input(exact.as_bytes(), 7), 42).unwrap().len(), crate::gallery::MAX_SWITCHES);
+        data.push_str(r#",{"entity_id":"light.extra"}]}"#);
+        assert_eq!(switches(&mut input(data.as_bytes(), 7), 42), Err(Error::TooLarge));
+    }
+
+    #[test]
+    fn climate_catalog_filters_fragmented_states_names_and_bounded_results() {
+        let data = br#"{"id":42,"type":"result","success":true,"result":[{"entity_id":"light.private","attributes":{"friendly_name":"Hidden"}},{"attributes":{"friendly_name":"Office"},"entity_id":"climate.office"},{"entity_id":"climate.bedroom"}]}"#;
+        for chunk in [1, 7, 512] {
+            let entries = climates(&mut input(data, chunk), 42).unwrap();
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0], EntityChoice { id: String::from("climate.office"), name: String::from("Office") });
+            assert_eq!(entries[1].id, "climate.bedroom");
+            assert_eq!(entries[1].name, "");
+        }
+        assert_eq!(climates(&mut input(data, 7), 43), Err(Error::Invalid));
+        let invalid = br#"{"id":42,"type":"result","success":true,"result":[{"entity_id":"climate.bad name"}]}"#;
+        assert_eq!(climates(&mut input(invalid, 7), 42), Err(Error::Invalid));
+        let mut data = String::from(r#"{"id":42,"type":"result","success":true,"result":["#);
+        for index in 0..512 {
+            if index > 0 { data.push(','); }
+            data.push_str(&alloc::format!(r#"{{"entity_id":"climate.c{index}"}}"#));
+        }
+        assert_eq!(climates(&mut input(alloc::format!("{data}]}}").as_bytes(), 7), 42).unwrap().len(), 512);
+        data.push_str(r#",{"entity_id":"climate.extra"}]}"#);
+        assert_eq!(climates(&mut input(data.as_bytes(), 7), 42), Err(Error::TooLarge));
+    }
+
+    #[test]
+    fn camera_catalog_filters_fragmented_states_and_rejects_bad_results() {
+        let data = br#"{"id":42,"type":"result","success":true,"result":[{"entity_id":"light.kitchen","attributes":{"secret":"not exposed"}},{"entity_id":"camera.front","attributes":{"entity_picture":"private"}},{"entity_id":"camera.garden"}]}"#;
+        for chunk in [1, 7, 512] {
+            assert_eq!(cameras(&mut input(data, chunk), 42).unwrap().iter().map(|entity| entity.id.as_str()).collect::<Vec<_>>(), ["camera.front", "camera.garden"]);
+        }
+        assert_eq!(cameras(&mut input(data, 7), 43), Err(Error::Invalid));
+        for data in [
+            br#"{"id":42,"type":"result","success":true,"result":[{"entity_id":"camera.ok"},{"entity_id":"camera.ok","entity_id":"camera.x"}]}"#.as_slice(),
+            br#"{"id":42,"type":"result","success":true,"result":[{"entity_id":"camera.invalid name"}]}"#.as_slice(),
+            br#"{"id":42,"type":"result","success":true,"result":[{"entity_id":"camera.front"}"#.as_slice(),
+        ] {
+            assert_eq!(cameras(&mut input(data, 3), 42), Err(Error::Invalid));
+        }
+        assert_eq!(cameras(&mut input(br#"{"id":42,"type":"result","success":false,"error":{"code":"unknown"}}"#, 7), 42), Err(Error::RemoteFailure));
+    }
+
+    #[test]
+    fn camera_catalog_rejects_more_than_the_limit_without_partial_results() {
+        let mut data = String::from(r#"{"id":42,"type":"result","success":true,"result":["#);
+        for index in 0..crate::gallery::MAX_CAMERAS {
+            if index > 0 { data.push(','); }
+            data.push_str(&alloc::format!(r#"{{"entity_id":"camera.c{index}"}}"#));
+        }
+        let mut exact = data.clone();
+        exact.push_str("]}");
+        assert_eq!(cameras(&mut input(exact.as_bytes(), 7), 42).unwrap().len(), crate::gallery::MAX_CAMERAS);
+        data.push_str(r#",{"entity_id":"camera.extra"}]}"#);
+        assert_eq!(cameras(&mut input(data.as_bytes(), 7), 42), Err(Error::TooLarge));
     }
 
     #[test]

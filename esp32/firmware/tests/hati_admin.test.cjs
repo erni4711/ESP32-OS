@@ -5,7 +5,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 test("embedded admin assets fit the 64 KiB HTTPS response limit", () => {
-  for (const name of ["hati_admin.html", "hati_admin.js"]) {
+  for (const name of ["hati_admin.html", "hati_admin.js", "hati_admin_camera.js"]) {
     const size = fs.statSync(path.join(__dirname, "..", "src", name)).size;
     assert.ok(size <= 64 * 1024, `${name} is ${size} bytes`);
   }
@@ -13,7 +13,7 @@ test("embedded admin assets fit the 64 KiB HTTPS response limit", () => {
 
 function editorHelpers() {
   const script = fs.readFileSync(path.join(__dirname, "..", "src", "hati_admin.js"), "utf8")
-    .replace("})();", "globalThis.helpers = { gridRanges, folderRanges, patchObject, clockEditorFields, tileChanges, tileColor, tileIcon, selectTile, readTileFields, refreshVisual, moveTile, chooseGridCell, applyTile, setVisual: value => { visual = value; }, initial: () => initialFields }; })();");
+    .replace("})();", "globalThis.helpers = { gridRanges, compactTiles, folderRanges, patchObject, clockEditorFields, tileChanges, tileColor, tileIcon, selectTile, readTileFields, refreshVisual, moveTile, chooseGridCell, applyTile, setVisual: value => { visual = value; }, initial: () => initialFields }; })();");
   const elements = new Map();
   const element = () => ({ value: "", dataset: {}, style: {}, options: [], addEventListener() {}, setAttribute() {}, querySelectorAll() { return []; }, remove() {}, append(option) { this.options.push(option); }, replaceChildren() { this.options = []; } });
   const context = {
@@ -27,6 +27,7 @@ function editorHelpers() {
     },
     fetch: async () => ({ json: async () => ({ version: "test", certificate_sha256: "test" }) })
   };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "..", "src", "hati_admin_camera.js"), "utf8"), context);
   vm.runInNewContext(script, context);
   return { ...context.helpers, elements };
 }
@@ -124,6 +125,37 @@ test("settings tiles are visually editable and retain unknown fields", () => {
   const fields = { ...initial(), title: "Panel" };
   assert.equal(patchObject(source, grid.ranges[0], tileChanges(grid.tiles[0], initial(), fields)),
     '[{"type":7,"title":"Panel","future":18446744073709551616}]');
+});
+
+test("clicking a stored empty cell opens fresh settings and replaces stale empty data only when applied", () => {
+  const { refreshVisual, chooseGridCell, applyTile, elements } = editorHelpers();
+  const source = '[{"type":0,"col":2,"row":1,"title":"Stale","span_w":2,"switch_entity":"switch.old"},{"type":10,"title":"Keep","future":18446744073709551616}]';
+  elements.get("tiles").value = source;
+  refreshVisual();
+  chooseGridCell(2, 1);
+  assert.equal(elements.get("tile-editor").hidden, false);
+  assert.equal(elements.get("tile-type").value, "0");
+  assert.equal(elements.get("tile-title").value, "");
+  assert.equal(elements.get("tile-entity").value, "");
+  assert.equal(elements.get("tile-width").value, "1");
+  assert.equal(elements.get("tiles").value, source);
+  elements.get("tile-type").value = "10";
+  elements.get("tile-title").value = "New";
+  applyTile();
+  assert.deepEqual(JSON.parse(elements.get("tiles").value)[0], { type: 10, col: 2, row: 1, title: "New" });
+  assert.match(elements.get("tiles").value, /"future":18446744073709551616/);
+});
+
+test("removing empty tiles preserves implicit grid positions, wrappers and unknown numeric values", () => {
+  const { compactTiles } = editorHelpers();
+  const source = '{"future":18446744073709551616,"tiles":[' + Array(8).fill('{"type":0}').join(",")
+    + ',{"type":10,"extra":18446744073709551616},{"type":0}]}';
+  const compact = compactTiles(source);
+  assert.match(compact, /"future":18446744073709551616/);
+  assert.match(compact, /"extra":18446744073709551616/);
+  assert.deepEqual(JSON.parse(compact).tiles.map(({ type, col, row }) => ({ type, col, row })), [{ type: 10, col: 1, row: 1 }]);
+  assert.equal(compactTiles('[{"type":0},{"type":0}]'), "[]");
+  assert.equal(compactTiles(compact), compact);
 });
 
 test("grid selection edits common fields of other and future tile types without losing their data", () => {
@@ -311,7 +343,8 @@ test("weather, media, camera and WLED editors preserve legacy data and validate 
     setVisual(grid);
     elements.get("tile-list").value = "0";
     selectTile();
-    assert.equal(elements.get("tile-entity-fields").hidden, false);
+    assert.equal(elements.get("tile-entity-fields").hidden, type === 18);
+    assert.equal(elements.get("tile-camera-fields").hidden, type !== 18);
     assert.equal(elements.get("tile-entity").value, original);
     assert.equal(patchObject(source, grid.ranges[0], tileChanges(grid.tiles[0], initial(), readTileFields())), source);
     elements.get("tile-entity").value = replacement;
@@ -434,11 +467,12 @@ async function adminPage(pinRequired, fixtures = {}) {
     setAttribute(name, value) { this.attributes[name] = value; },
     querySelector() { return this.options.find(child => child.className === "grid-tile" && child.attributes["aria-pressed"] === "true") || null; },
     querySelectorAll() { return []; },
-    append(option) { this.options.push(option); if (!this.value) this.value = option.value; },
+    append(option) { this.options.push(option); option.parent = this; if (!this.value) this.value = option.value; },
+    remove() { if (this.parent) this.parent.options = this.parent.options.filter(option => option !== this); },
     replaceChildren() { this.options = []; this.value = ""; }
   });
   const context = {
-    Headers, URLSearchParams, TextEncoder, setTimeout,
+    Headers, URLSearchParams, TextEncoder, setTimeout: fixtures.setTimeout || setTimeout,
     document: {
       getElementById(id) {
         if (!elements.has(id)) {
@@ -447,7 +481,7 @@ async function adminPage(pinRequired, fixtures = {}) {
           if (id === "tile-color-default") item.type = "checkbox";
           if (id === "tile-editor") item.querySelectorAll = () =>
             ["tile-type", "tile-title", "tile-color", "tile-color-default", "tile-target", "tile-gallery-source",
-              "tile-gallery-path", "tile-gallery-media"].map(key => context.document.getElementById(key));
+              "tile-gallery-path", "tile-gallery-media", "tile-entity"].map(key => context.document.getElementById(key));
         }
         return elements.get(id);
       },
@@ -466,11 +500,14 @@ async function adminPage(pinRequired, fixtures = {}) {
       }
       if (fixtures.failedFolder && url.startsWith(`/admin/tiles?folder=${fixtures.failedFolder}&`))
         return { ok: false, status: 503, text: async () => '{"error":"folder unavailable"}' };
+      if (fixtures.failTileSave && url.startsWith("/admin/tiles?") && options.method === "PUT")
+        return { ok: false, status: 503, text: async () => '{"error":"storage unavailable"}' };
       const body = url.startsWith("/admin/tiles") ? (fixtures.tiles?.[new URLSearchParams(url.split("?")[1]).get("folder")] || "[]")
         : url === "/admin/folders" ? (fixtures.folders || "[]") : "{}";
       return { ok: true, status: 200, text: async () => body };
     }
   };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "..", "src", "hati_admin_camera.js"), "utf8"), context);
   vm.runInNewContext(script, context);
   await new Promise(resolve => setImmediate(resolve));
   return {
@@ -532,6 +569,323 @@ test("HTTP Home Assistant settings require warning confirmation", async () => {
 });
 
 const flushGallery = () => new Promise(resolve => setImmediate(resolve));
+
+test("switch tiles select HA switches or lights without changing legacy or unknown data", async () => {
+  const { elements, requests } = await adminPage(false, {
+    tiles: { 0: '[{"type":5,"switch_entity":"switch.missing","future":18446744073709551616}]' },
+    gallery: async request => {
+      assert.equal(request.source, "switches");
+      return { body: request.action === "start" ? { token: 7 }
+        : { pending: false, entities: ["switch.fan", "light.kitchen"] } };
+    }
+  });
+  const select = elements.get("tile-switch");
+  assert.equal(elements.get("tile-switch-fields").hidden, false);
+  assert.equal(elements.get("tile-entity-fields").hidden, true);
+  assert.deepEqual(select.options.map(option => option.value), ["", "switch.fan", "light.kitchen", "switch.missing"]);
+  assert.equal(select.value, "switch.missing");
+  assert.equal(elements.get("save-tiles").disabled, true);
+  select.value = "light.kitchen";
+  select.events.change();
+  assert.equal(elements.get("save-tiles").disabled, false);
+  elements.get("apply-tile").events.click();
+  const source = elements.get("tiles").value;
+  assert.equal(JSON.parse(source)[0].entity_id, "light.kitchen");
+  assert.equal(JSON.parse(source)[0].switch_entity, "switch.missing");
+  assert.match(source, /"future":18446744073709551616/);
+  await elements.get("save-tiles").events.click();
+  const saved = requests.find(r => r.url === "/admin/tiles?folder=0" && r.options.method === "PUT");
+  assert.equal(JSON.parse(saved.options.body)[0].entity_id, "light.kitchen");
+  assert.ok(requests.filter(r => r.url === "/admin/gallery/browse")
+    .every(r => r.options.method === "PUT" && r.options.headers.get("X-HATi-Admin") === "1"));
+});
+
+test("entity pickers show friendly names safely, distinguish duplicates and save only IDs", async () => {
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":5,"entity_id":"switch.missing","future":18446744073709551616}]' },
+    gallery: async request => ({ body: request.action === "start" ? { token: 7 } : {
+      pending: false, entities: ["switch.a", "switch.b", "light.kitchen"],
+      names: ["Desk", "Desk", "Kitchen <b>"]
+    } })
+  });
+  const select = elements.get("tile-switch");
+  assert.equal(select.options.find(option => option.value === "light.kitchen").textContent, "Kitchen <b>");
+  assert.equal(select.options.find(option => option.value === "switch.a").textContent, "Desk (switch.a)");
+  assert.equal(select.options.find(option => option.value === "switch.b").textContent, "Desk (switch.b)");
+  assert.equal(select.value, "switch.missing");
+  assert.equal(elements.get("save-tiles").disabled, true);
+  select.value = "light.kitchen";
+  select.events.change();
+  elements.get("apply-tile").events.click();
+  const source = elements.get("tiles").value;
+  assert.equal(JSON.parse(source)[0].entity_id, "light.kitchen");
+  assert.ok(!source.includes("Kitchen <b>"));
+  assert.match(source, /"future":18446744073709551616/);
+});
+
+test("grid clicks select normal tiles and give stored Empty cells a unique fresh draft option", async () => {
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":10,"title":"First"},{"type":0,"title":"Stale"},{"type":10,"title":"Last"}]' }
+  });
+  elements.get("tile-grid").options.filter(button => button.className === "grid-tile")[1].events.click();
+  assert.equal(elements.get("tile-title").value, "Last");
+  elements.get("tile-grid").options.find(button => button.attributes["aria-label"] === "Empty column 2, row 1").events.click();
+  const choices = elements.get("tile-list").options.filter(option => option.value === "1");
+  assert.equal(choices.length, 1);
+  assert.equal(choices[0].textContent, "New tile (1, 0)");
+  assert.equal(elements.get("tile-title").value, "");
+  assert.equal(elements.get("tiles").value.includes('"title":"Stale"'), true);
+});
+
+test("saving removes Empty tiles from storage without moving the remaining implicit-position tile", async () => {
+  const { elements, requests } = await adminPage(false, {
+    tiles: { 0: '{"future":18446744073709551616,"tiles":[{"type":10,"title":"Remove"},{"type":0},{"type":10,"title":"Stay","extra":18446744073709551616}]}' }
+  });
+  elements.get("tile-type").value = "0";
+  elements.get("tile-type").events.change();
+  elements.get("tile-editor").events.change();
+  await elements.get("save-tiles").events.click();
+  const saved = requests.find(request => request.url === "/admin/tiles?folder=0" && request.options.method === "PUT");
+  const body = JSON.parse(saved.options.body);
+  assert.equal(body.tiles.length, 1);
+  assert.equal(body.tiles[0].title, "Stay");
+  assert.equal(body.tiles[0].col, 2);
+  assert.match(saved.options.body, /"extra":18446744073709551616/);
+  assert.match(saved.options.body, /"future":18446744073709551616/);
+  assert.equal(elements.get("tiles").value, saved.options.body);
+  assert.equal(elements.get("save-tiles").disabled, true);
+});
+
+test("saving the last tile as Empty stores an empty grid and clears the tile editor", async () => {
+  const { elements, requests } = await adminPage(false, { tiles: { 0: '[{"type":10,"title":"Remove"}]' } });
+  elements.get("tile-type").value = "0";
+  elements.get("tile-type").events.change();
+  elements.get("tile-editor").events.change();
+  await elements.get("save-tiles").events.click();
+  const saved = requests.find(request => request.url === "/admin/tiles?folder=0" && request.options.method === "PUT");
+  assert.equal(saved.options.body, "[]");
+  assert.equal(elements.get("tile-editor").hidden, true);
+  assert.equal(elements.get("save-tiles").disabled, true);
+});
+
+test("failed tile saves retain unsaved JSON instead of committing empty-tile cleanup locally", async () => {
+  const { elements, requests } = await adminPage(false, {
+    tiles: { 0: '[{"type":10,"title":"Remove"}]' }, failTileSave: true
+  });
+  elements.get("tile-type").value = "0";
+  elements.get("tile-type").events.change();
+  elements.get("tile-editor").events.change();
+  await elements.get("save-tiles").events.click();
+  const saved = requests.find(request => request.url === "/admin/tiles?folder=0" && request.options.method === "PUT");
+  assert.equal(saved.options.body, "[]");
+  assert.equal(JSON.parse(elements.get("tiles").value)[0].type, 0);
+  assert.equal(elements.get("save-tiles").disabled, false);
+  assert.equal(elements.get("message").textContent, "storage unavailable");
+});
+
+test("switch discovery accepts 512 entities and permits selecting beyond the old 128 limit", async () => {
+  const entities = Array.from({ length: 512 }, (_, index) => `switch.s${index}`);
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":5,"entity_id":"switch.missing"}]' },
+    gallery: async request => ({ body: request.action === "start" ? { token: 7 }
+      : { pending: false, entities } })
+  });
+  const select = elements.get("tile-switch");
+  assert.equal(select.options.length, 514);
+  assert.equal(select.value, "switch.missing");
+  assert.equal(elements.get("save-tiles").disabled, true);
+  select.value = "switch.s511";
+  select.events.change();
+  elements.get("apply-tile").events.click();
+  assert.equal(JSON.parse(elements.get("tiles").value)[0].entity_id, "switch.s511");
+});
+
+test("switch discovery errors can be retried, invalid domains are rejected, and empty lists preserve the selection", async () => {
+  let mode = "offline";
+  const calls = [];
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":5,"entity_id":"switch.fan"}]' },
+    gallery: async request => {
+      calls.push(request.action);
+      if (mode === "offline") return { status: 503, body: { error: "Home Assistant is offline" } };
+      return { body: request.action === "start" ? { token: 7 } : request.action === "close" ? { closed: true }
+        : { pending: false, entities: mode === "invalid" ? ["camera.front"] : [] } };
+    }
+  });
+  assert.equal(elements.get("switch-status").textContent, "Home Assistant is offline");
+  mode = "invalid";
+  elements.get("refresh-switches").events.click();
+  await flushGallery();
+  assert.equal(elements.get("switch-status").textContent, "Invalid switch entity list");
+  assert.equal(calls.at(-1), "close");
+  mode = "empty";
+  elements.get("refresh-switches").events.click();
+  await flushGallery();
+  assert.equal(elements.get("switch-status").textContent, "No switches and lights found.");
+  assert.equal(elements.get("tile-switch").value, "switch.fan");
+  assert.equal(elements.get("save-tiles").disabled, true);
+});
+
+test("late switch discovery preserves the newly selected tile and an edited entity", async () => {
+  let finishStatus;
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":5,"entity_id":"switch.fan"},{"type":5,"entity_id":"light.kitchen"}]' },
+    gallery: async request => request.action === "start" ? { body: { token: 7 } }
+      : await new Promise(resolve => { finishStatus = resolve; })
+  });
+  elements.get("tile-list").value = "1";
+  elements.get("tile-list").events.change();
+  finishStatus({ body: { pending: false, entities: ["switch.fan", "light.kitchen"] } });
+  await flushGallery();
+  assert.equal(elements.get("tile-switch").value, "light.kitchen");
+  assert.equal(elements.get("save-tiles").disabled, true);
+  elements.get("refresh-switches").events.click();
+  await flushGallery();
+  elements.get("tile-switch").value = "switch.fan";
+  elements.get("tile-switch").events.change();
+  finishStatus({ body: { pending: false, entities: ["light.kitchen"] } });
+  await flushGallery();
+  assert.equal(elements.get("tile-switch").value, "switch.fan");
+  assert.equal(elements.get("tile-entity").value, "switch.fan");
+  assert.equal(elements.get("save-tiles").disabled, false);
+});
+
+test("climate tiles offer friendly-name choices, preserve legacy fields and store the selected ID", async () => {
+  const { elements, requests } = await adminPage(false, {
+    tiles: { 0: '[{"type":17,"climate_entity":"climate.missing","future":18446744073709551616}]' },
+    gallery: async request => {
+      assert.equal(request.source, "climates");
+      return { body: request.action === "start" ? { token: 7 } : {
+        pending: false, entities: ["climate.office", "climate.bedroom"], names: ["Office", "Bedroom"]
+      } };
+    }
+  });
+  const select = elements.get("tile-climate");
+  assert.ok(select, "climate tiles must have an entity selector");
+  assert.equal(elements.get("tile-climate-fields").hidden, false);
+  assert.equal(elements.get("tile-entity-fields").hidden, true);
+  assert.deepEqual(select.options.map(option => option.textContent), ["Select a climate entity", "Bedroom", "climate.missing", "Office"]);
+  assert.equal(select.value, "climate.missing");
+  assert.equal(elements.get("save-tiles").disabled, true, "discovery must not make the tile dirty");
+  select.value = "climate.bedroom";
+  select.events.change();
+  await elements.get("save-tiles").events.click();
+  const saved = requests.find(request => request.url === "/admin/tiles?folder=0" && request.options.method === "PUT");
+  assert.equal(JSON.parse(saved.options.body)[0].entity_id, "climate.bedroom");
+  assert.equal(JSON.parse(saved.options.body)[0].climate_entity, "climate.missing");
+  assert.match(saved.options.body, /"future":18446744073709551616/);
+  assert.ok(!saved.options.body.includes("Bedroom"));
+});
+
+test("climate discovery rejects other domains and can refresh after an error", async () => {
+  let valid = false;
+  const calls = [];
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":17,"entity_id":"climate.office"}]' },
+    gallery: async request => {
+      calls.push(request.action);
+      return { body: request.action === "start" ? { token: 7 } : {
+        pending: false, entities: valid ? ["climate.office"] : ["light.office"], names: ["Office"]
+      } };
+    }
+  });
+  assert.equal(elements.get("climate-status").textContent, "Invalid climate entity list");
+  assert.equal(calls.at(-1), "close");
+  assert.equal(elements.get("tile-climate").value, "climate.office");
+  valid = true;
+  elements.get("refresh-climates").events.click();
+  await flushGallery();
+  assert.equal(elements.get("climate-status").textContent, "1 climate entities available.");
+  assert.equal(elements.get("tile-climate").options[1].textContent, "Office");
+  assert.equal(elements.get("save-tiles").disabled, true);
+});
+
+test("camera tiles discover HA cameras, preserve unavailable selections and save only selected IDs", async () => {
+  const { elements, requests } = await adminPage(false, {
+    tiles: { 0: '[{"type":18,"camera_entity":"camera.missing","future":18446744073709551616}]' },
+    gallery: async request => ({ body: request.action === "start" ? { token: 7 }
+      : { pending: false, cameras: ["camera.front", "camera.garden"] } })
+  });
+  const select = elements.get("tile-camera");
+  assert.deepEqual(select.options.map(option => option.value), ["", "camera.front", "camera.garden", "camera.missing"]);
+  assert.equal(select.value, "camera.missing");
+  assert.equal(elements.get("save-tiles").disabled, true, "discovery must not make the tile dirty");
+  assert.equal(elements.get("camera-status").textContent, "2 cameras available.");
+  select.value = "camera.garden";
+  select.events.change();
+  assert.equal(elements.get("save-tiles").disabled, false);
+  elements.get("apply-tile").events.click();
+  const source = elements.get("tiles").value;
+  assert.equal(JSON.parse(source)[0].entity_id, "camera.garden");
+  assert.match(source, /"future":18446744073709551616/);
+  assert.equal(JSON.parse(source)[0].camera_entity, "camera.missing");
+  await elements.get("save-tiles").events.click();
+  const saved = requests.find(r => r.url === "/admin/tiles?folder=0" && r.options.method === "PUT");
+  assert.equal(JSON.parse(saved.options.body)[0].entity_id, "camera.garden");
+  assert.ok(requests.filter(r => r.url === "/admin/gallery/browse")
+    .every(r => r.options.method === "PUT" && r.options.headers.get("X-HATi-Admin") === "1"));
+});
+
+test("camera discovery reports errors, permits retry and retains configured cameras on an empty list", async () => {
+  let fail = true;
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":18,"entity_id":"camera.front"}]' },
+    gallery: async request => fail ? { status: 503, body: { error: "Home Assistant is offline" } }
+      : { body: request.action === "start" ? { token: 7 } : { pending: false, cameras: [] } }
+  });
+  assert.equal(elements.get("camera-status").textContent, "Home Assistant is offline");
+  assert.equal(elements.get("tile-camera").value, "camera.front");
+  assert.equal(elements.get("save-tiles").disabled, true);
+  fail = false;
+  elements.get("refresh-cameras").events.click();
+  await flushGallery();
+  assert.equal(elements.get("camera-status").textContent, "No cameras found.");
+  assert.equal(elements.get("tile-camera").value, "camera.front");
+  assert.equal(elements.get("save-tiles").disabled, true);
+});
+
+test("late camera discovery does not overwrite another tile or an in-progress camera selection", async () => {
+  let finishStatus;
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":18,"entity_id":"camera.front"},{"type":18,"entity_id":"camera.back"},{"type":10,"title":"Other"}]' },
+    gallery: async request => request.action === "start" ? { body: { token: 7 } }
+      : await new Promise(resolve => { finishStatus = resolve; })
+  });
+  elements.get("tile-list").value = "1";
+  elements.get("tile-list").events.change();
+  finishStatus({ body: { pending: false, cameras: ["camera.front", "camera.back"] } });
+  await flushGallery();
+  assert.equal(elements.get("tile-camera").value, "camera.back");
+  assert.equal(elements.get("tile-entity").value, "camera.back");
+  assert.equal(elements.get("save-tiles").disabled, true);
+  elements.get("refresh-cameras").events.click();
+  await flushGallery();
+  elements.get("tile-camera").value = "camera.front";
+  elements.get("tile-camera").events.change();
+  finishStatus({ body: { pending: false, cameras: ["camera.front"] } });
+  await flushGallery();
+  assert.equal(elements.get("tile-camera").value, "camera.front");
+  assert.equal(elements.get("save-tiles").disabled, false);
+  elements.get("apply-tile").events.click();
+  elements.get("tile-list").value = "2";
+  elements.get("tile-list").events.change();
+  assert.equal(elements.get("tile-camera-fields").hidden, true);
+});
+
+test("invalid camera discovery data is rejected and its session is closed", async () => {
+  const calls = [];
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":18,"entity_id":"camera.front"}]' },
+    gallery: async request => {
+      calls.push(request.action);
+      return { body: request.action === "start" ? { token: 7 }
+        : request.action === "status" ? { pending: false, cameras: ["sensor.private"] } : { closed: true } };
+    }
+  });
+  assert.equal(elements.get("camera-status").textContent, "Invalid camera list");
+  assert.deepEqual(calls, ["start", "status", "close"]);
+  assert.equal(elements.get("tile-camera").value, "camera.front");
+});
 
 test("SD gallery browser navigates and applies a folder without losing tile data", async () => {
   const { elements, requests } = await adminPage(false, {
@@ -599,6 +953,55 @@ test("Media gallery browser navigates sources and selects the actual media ID", 
   assert.equal(elements.get("save-tiles").disabled, false);
   assert.equal(calls.filter(action => action === "up").length, 2);
   assert.equal(calls.at(-1), "select");
+});
+
+test("Media browser waits through connection and scan startup without restarting its session", async () => {
+  let resume, polls = 0, starts = 0;
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":22,"gallery_source":2,"gallery_media_folder":"media-source://synology_dsm"}]' },
+    setTimeout: resolve => { resume = resolve; },
+    gallery: async request => {
+      if (request.action === "start") { starts++; return { body: { token: 42 } }; }
+      polls++;
+      return { body: polls === 1 ? { pending: true, phase: "connecting" }
+        : polls === 2 ? { pending: true } : { pending: false, children: [{ id: 1, name: "Synology Photos" }] } };
+    }
+  });
+  elements.get("gallery-browse-media").events.click();
+  await flushGallery();
+  assert.equal(elements.get("gallery-browser-status").textContent, "Connecting to Home Assistant…");
+  assert.equal(elements.get("gallery-browser-use").disabled, true);
+  resume();
+  await flushGallery();
+  assert.equal(elements.get("gallery-browser-status").textContent, "Loading folders…");
+  resume();
+  await flushGallery();
+  assert.equal(elements.get("gallery-browser-list").options[0].textContent, "📁 Synology Photos");
+  assert.equal(starts, 1);
+  assert.equal(elements.get("tile-gallery-media").value, "media-source://synology_dsm");
+  assert.equal(elements.get("save-tiles").disabled, true);
+});
+
+test("permanently unavailable Media browsing times out and releases its session", async () => {
+  let closed, polls = 0;
+  const cleanup = new Promise(resolve => { closed = resolve; });
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":22,"gallery_source":2}]' },
+    setTimeout: resolve => setImmediate(resolve),
+    gallery: async request => {
+      if (request.action === "start") return { body: { token: 42 } };
+      if (request.action === "close") { closed(); return { body: { closed: true } }; }
+      polls++;
+      return { body: { pending: true, phase: "connecting" } };
+    }
+  });
+  elements.get("gallery-browse-media").events.click();
+  await cleanup;
+  await flushGallery();
+  assert.equal(polls, 120);
+  assert.equal(elements.get("gallery-browser-status").textContent, "Home Assistant Media folder browsing timed out");
+  assert.equal(elements.get("gallery-browser-use").disabled, true);
+  assert.equal(elements.get("save-tiles").disabled, true);
 });
 
 test("closing a pending Media browser releases a late lease and never changes the tile", async () => {

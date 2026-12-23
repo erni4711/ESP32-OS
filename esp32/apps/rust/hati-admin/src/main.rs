@@ -21,6 +21,7 @@ mod integration_tests;
 
 const HTML: &[u8] = include_bytes!("../../../../firmware/src/hati_admin.html");
 const SCRIPT: &[u8] = include_bytes!("../../../../firmware/src/hati_admin.js");
+const CAMERA_SCRIPT: &[u8] = include_bytes!("../../../../firmware/src/hati_admin_camera.js");
 const JSON: &str = "application/json; charset=utf-8";
 const HTML_TYPE: &str = "text/html; charset=utf-8";
 const CSP: &str = "default-src 'self'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
@@ -64,7 +65,14 @@ fn header<'a>(head: &RequestHead<'a>, name: &str) -> Option<&'a str> {
 fn static_route(method: &str, uri: &str) -> Option<Response> {
     match (method, path(uri)) {
         ("GET", "/admin") => Some(Response { status: 200, content_type: HTML_TYPE, body: Body::Static(HTML) }),
-        ("GET", "/hati_admin.js") => Some(Response { status: 200, content_type: "text/javascript; charset=utf-8", body: Body::Static(SCRIPT) }),
+        ("GET", "/hati_admin.js") => {
+            Some(Response { status: 200, content_type: "text/javascript; charset=utf-8", body: Body::Static(SCRIPT) })
+        }
+        ("GET", "/hati_admin_camera.js") => Some(Response {
+            status: 200,
+            content_type: "text/javascript; charset=utf-8",
+            body: Body::Static(CAMERA_SCRIPT),
+        }),
         (_, "/admin") => Some(error(404, br#"{"error":"not found"}"#)),
         (method, "/admin/status") if method != "GET" => Some(error(404, br#"{"error":"not found"}"#)),
         (method, "/admin/settings" | "/admin/tiles" | "/admin/folders") if matches!(method, "GET" | "PUT") => None,
@@ -149,19 +157,27 @@ fn send(listener: &HttpsListener<'_>, request: u32, response: &Response) -> Resu
 }
 
 fn read_body(
-    listener: &HttpsListener<'_>, clock: &ClockWithSleep<'_>, request: HttpsRequest, head: &RequestHead<'_>,
+    listener: &HttpsListener<'_>,
+    clock: &ClockWithSleep<'_>,
+    request: HttpsRequest,
+    head: &RequestHead<'_>,
 ) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     body.try_reserve_exact(head.body_length).map_err(|_| Error(-30))?;
     body.resize(head.body_length, 0);
-    if !body.is_empty() { listener.accept_body(request.id)?; }
+    if !body.is_empty() {
+        listener.accept_body(request.id)?;
+    }
     let mut at = 0;
     while at < body.len() {
         let end = (at + 8192).min(body.len());
         let offset = u32::try_from(head.body_offset + at).map_err(|_| Error::INVALID)?;
         let count = match listener.read(request.id, offset, &mut body[at..end]) {
             Ok(count) => count,
-            Err(Error::EMPTY) => { clock.sleep_ms(20)?; continue; }
+            Err(Error::EMPTY) => {
+                clock.sleep_ms(20)?;
+                continue;
+            }
             Err(error) => return Err(error),
         };
         if count == 0 {
@@ -172,14 +188,14 @@ fn read_body(
     Ok(body)
 }
 
-fn read_head_part(
-    listener: &HttpsListener<'_>, request: HttpsRequest, offset: usize, output: &mut [u8],
-) -> Result<()> {
+fn read_head_part(listener: &HttpsListener<'_>, request: HttpsRequest, offset: usize, output: &mut [u8]) -> Result<()> {
     let mut count = 0;
     while count < output.len() {
         let at = u32::try_from(offset + count).map_err(|_| Error::INVALID)?;
         let received = listener.read(request.id, at, &mut output[count..])?;
-        if received == 0 { return Err(Error::INVALID); }
+        if received == 0 {
+            return Err(Error::INVALID);
+        }
         count += received;
     }
     Ok(())
@@ -208,7 +224,8 @@ fn handle<'a>(
         Ok(length) => length,
         Err(_) => return send(listener, request.id, &error(400, br#"{"error":"Invalid request"}"#)),
     };
-    match read_head_part(listener, request, http_wire::REQUEST_PREFIX, &mut bytes[http_wire::REQUEST_PREFIX..head_len]) {
+    match read_head_part(listener, request, http_wire::REQUEST_PREFIX, &mut bytes[http_wire::REQUEST_PREFIX..head_len])
+    {
         Ok(()) => {}
         Err(Error::INVALID) => return send(listener, request.id, &error(400, br#"{"error":"Invalid request"}"#)),
         Err(error) => return Err(error),
@@ -290,9 +307,15 @@ fn run<'a>(app: &'a App<'a>, arguments: &str) -> Result<()> {
                         let released = browser.release(&mut transport).is_ok();
                         next_id = transport.next_request_id();
                         released
-                    } else { false }
-                } else { false };
-                if !released { app.log("HATi Admin: expired Gallery lease release failed")?; }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !released {
+                    app.log("HATi Admin: expired Gallery lease release failed")?;
+                }
             }
             match listener.claim() {
                 Ok(request) => {
@@ -367,12 +390,17 @@ mod tests {
         let mut mock = Mock { access: 0, fail: None, operations: vec![] };
         let page = request(&mut mock, "GET", "/admin", &[], &[]);
         assert_eq!(page.status, 200);
-        assert!(page.body.bytes().windows(b"src=\"hati_admin.js\"".len())
-            .any(|value| value == b"src=\"hati_admin.js\""));
+        assert!(
+            page.body.bytes().windows(b"src=\"hati_admin.js\"".len()).any(|value| value == b"src=\"hati_admin.js\"")
+        );
         let script = request(&mut mock, "GET", "/hati_admin.js", &[], &[]);
         assert_eq!(script.status, 200);
         assert_eq!(script.content_type, "text/javascript; charset=utf-8");
         assert_eq!(script.body.bytes(), SCRIPT);
+        let camera_script = request(&mut mock, "GET", "/hati_admin_camera.js", &[], &[]);
+        assert_eq!(camera_script.status, 200);
+        assert_eq!(camera_script.body.bytes(), CAMERA_SCRIPT);
+        assert_eq!(request(&mut mock, "POST", "/hati_admin_camera.js", &[], &[]).status, 404);
         assert_eq!(request(&mut mock, "POST", "/hati_admin.js", &[], &[]).status, 404);
         assert!(CSP.contains("script-src 'self'"));
         assert!(mock.operations.is_empty());

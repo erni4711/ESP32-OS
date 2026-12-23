@@ -39,16 +39,38 @@ pub struct Popup {
     confirm_reboot: bool,
     message: Option<String>,
     unsupported: [bool; 15],
+    drawn: Option<Drawn>,
 }
 
-fn read(app: &App<'_>, device: Option<&Device<'_>>, unsupported: &mut [bool; 15], property: DeviceProperty) -> Result<Option<i32>> {
+#[derive(PartialEq, Eq)]
+pub(super) struct Drawn {
+    size: (u32, u32),
+    button_base: u32,
+    rows: [String; 7],
+    brightness: String,
+    timeout: String,
+    message: Option<String>,
+    autostart: &'static str,
+    reboot: &'static str,
+}
+
+fn read(
+    app: &App<'_>,
+    device: Option<&Device<'_>>,
+    unsupported: &mut [bool; 15],
+    property: DeviceProperty,
+) -> Result<Option<i32>> {
     let Some(device) = device else { return Ok(None) };
-    if unsupported[property as usize] { return Ok(None); }
+    if unsupported[property as usize] {
+        return Ok(None);
+    }
     match device.read(property) {
         Ok(value) => Ok(Some(value)),
         Err(error) => {
-            app.log(&format!("HATi Desktop settings: {property:?} read failed ({})", error.0))?;
-            if matches!(error, Error::INVALID | Error::UNSUPPORTED) { unsupported[property as usize] = true; }
+            app.log(&format!("HATi Panel settings: {property:?} read failed ({})", error.0))?;
+            if matches!(error, Error::INVALID | Error::UNSUPPORTED) {
+                unsupported[property as usize] = true;
+            }
             Ok(None)
         }
     }
@@ -57,7 +79,11 @@ fn read(app: &App<'_>, device: Option<&Device<'_>>, unsupported: &mut [bool; 15]
 impl Popup {
     pub fn new(app: &App<'_>, device: Option<&Device<'_>>) -> Result<Self> {
         let mut popup = Self {
-            snapshot: Snapshot::default(), confirm_reboot: false, message: None, unsupported: [false; 15],
+            snapshot: Snapshot::default(),
+            confirm_reboot: false,
+            message: None,
+            unsupported: [false; 15],
+            drawn: None,
         };
         popup.refresh(app, device)?;
         Ok(popup)
@@ -69,9 +95,21 @@ impl Popup {
             brightness: read(app, device, &mut self.unsupported, DeviceProperty::Brightness)?,
             timeout: read(app, device, &mut self.unsupported, DeviceProperty::ScreenTimeout)?,
             wifi,
-            ip: if wifi == Some(1) { read(app, device, &mut self.unsupported, DeviceProperty::WifiIpv4)? } else { None },
-            rssi: if wifi == Some(1) { read(app, device, &mut self.unsupported, DeviceProperty::WifiRssi)? } else { None },
-            channel: if wifi == Some(1) { read(app, device, &mut self.unsupported, DeviceProperty::WifiChannel)? } else { None },
+            ip: if wifi == Some(1) {
+                read(app, device, &mut self.unsupported, DeviceProperty::WifiIpv4)?
+            } else {
+                None
+            },
+            rssi: if wifi == Some(1) {
+                read(app, device, &mut self.unsupported, DeviceProperty::WifiRssi)?
+            } else {
+                None
+            },
+            channel: if wifi == Some(1) {
+                read(app, device, &mut self.unsupported, DeviceProperty::WifiChannel)?
+            } else {
+                None
+            },
             internal_free: read(app, device, &mut self.unsupported, DeviceProperty::InternalFreeKib)?,
             internal_total: read(app, device, &mut self.unsupported, DeviceProperty::InternalTotalKib)?,
             psram_free: read(app, device, &mut self.unsupported, DeviceProperty::PsramFreeKib)?,
@@ -82,25 +120,37 @@ impl Popup {
     }
 
     pub fn action(&mut self, app: &App<'_>, device: Option<&Device<'_>>, id: u32) -> Result<Action> {
-        if id == BACK { return Ok(Action::Back); }
-        if id == EXIT { return Ok(Action::Exit); }
+        if id == BACK {
+            return Ok(Action::Back);
+        }
+        if id == EXIT {
+            return Ok(Action::Exit);
+        }
         let confirmed = self.confirm_reboot;
         self.confirm_reboot = false;
         self.message = None;
         let change = match id {
-            BRIGHTNESS_DOWN | BRIGHTNESS_UP => self.snapshot.brightness.filter(|v| (1..=10).contains(v))
+            BRIGHTNESS_DOWN | BRIGHTNESS_UP => self
+                .snapshot
+                .brightness
+                .filter(|v| (1..=10).contains(v))
                 .map(|v| (DeviceProperty::Brightness, (v + if id == BRIGHTNESS_UP { 1 } else { -1 }).clamp(1, 10))),
-            TIMEOUT_DOWN | TIMEOUT_UP => self.snapshot.timeout.and_then(|v| TIMEOUTS.iter().position(|&item| item == v))
-                .map(|index| {
-                    let index = if id == TIMEOUT_UP { (index + 1).min(TIMEOUTS.len() - 1) } else { index.saturating_sub(1) };
+            TIMEOUT_DOWN | TIMEOUT_UP => {
+                self.snapshot.timeout.and_then(|v| TIMEOUTS.iter().position(|&item| item == v)).map(|index| {
+                    let index =
+                        if id == TIMEOUT_UP { (index + 1).min(TIMEOUTS.len() - 1) } else { index.saturating_sub(1) };
                     (DeviceProperty::ScreenTimeout, TIMEOUTS[index])
-                }),
+                })
+            }
             REBOOT if !confirmed => {
                 self.confirm_reboot = true;
                 return Ok(Action::Stay);
             }
             REBOOT => Some((DeviceProperty::Reboot, 1)),
-            AUTOSTART => self.snapshot.autostart.filter(|value| matches!(value, 0 | 1))
+            AUTOSTART => self
+                .snapshot
+                .autostart
+                .filter(|value| matches!(value, 0 | 1))
                 .map(|value| (DeviceProperty::HatiAutostart, 1 - value)),
             _ => return Ok(Action::Stay),
         };
@@ -109,7 +159,7 @@ impl Popup {
             _ => Err(Error::UNSUPPORTED),
         };
         if let Err(error) = result {
-            app.log(&format!("HATi Desktop settings: action {id} failed ({})", error.0))?;
+            app.log(&format!("HATi Panel settings: action {id} failed ({})", error.0))?;
             self.message = Some(format!("Setting failed ({}); see log", error.0));
         } else if id == REBOOT {
             self.message = Some(String::from("Reboot requested"));
@@ -118,65 +168,218 @@ impl Popup {
         Ok(Action::Stay)
     }
 
-    pub fn draw(&self, app: &App<'_>, ha_status: &str, button_base: u32) -> Result<()> {
-        app.redraw(true)?;
-        let (width, height) = app.fullscreen("Settings")?;
-        app.rectangle(0, 0, width, height, 0x101820)?;
+    pub fn invalidate(&mut self) {
+        self.drawn = None;
+    }
+
+    pub(super) fn needs_lvgl_draw(&self, size: (u32, u32), status: &str, button_base: u32) -> bool {
+        self.drawn.as_ref() != Some(&self.snapshot_view(size.0, size.1, status, button_base))
+    }
+
+    pub(super) fn draw_lvgl(
+        &mut self,
+        transport: &mut hati_ipc::DocumentTransport<'_, super::PendingEvents<'_>>,
+        scene: &hati_ipc::LvglScene,
+        size: (u32, u32),
+        ha_status: &str,
+        button_base: u32,
+    ) -> Result<()> {
+        let next = self.snapshot_view(size.0, size.1, ha_status, button_base);
+        let width = i32::try_from(size.0).map_err(|_| Error::INVALID)?;
+        let height = i32::try_from(size.1).map_err(|_| Error::INVALID)?;
+        let panel_width = (width - 32).min(760);
+        let x = (width - panel_width) / 2;
+        let top = ((height - 480) / 2).max(0);
+        let exchange = |result: core::result::Result<(), hati_ipc::ExchangeError>| {
+            result.map_err(|error| error.cause)
+        };
+        let coord = |value| i16::try_from(value).map_err(|_| Error::INVALID);
+        exchange(scene.rect(
+            transport, 0, 0, u16::try_from(size.0).map_err(|_| Error::INVALID)?,
+            u16::try_from(size.1).map_err(|_| Error::INVALID)?, 0, 0x101820,
+        ))?;
+        exchange(scene.label(transport, coord(x + 8)?, coord(top + 8)?, 0xFFFFFF, "Settings"))?;
+        if width < 320 || height < 460 {
+            exchange(scene.label(transport, coord(x + 8)?, coord(top + 32)?, 0xFF8888, "Screen too small"))?;
+            exchange(scene.button(transport, coord(x + 8)?, coord(top + 56)?, 100, 40, button_base, 0x536579, "Back"))?;
+        } else {
+            for (index, row) in next.rows.iter().enumerate() {
+                exchange(scene.label(transport, coord(x + 8)?, coord(top + 40 + index as i32 * 24)?, 0xDCE8EF, row))?;
+            }
+            for (offset, text, color) in [
+                (208, Some(next.brightness.as_str()), 0xFFFFFF),
+                (280, Some(next.timeout.as_str()), 0xFFFFFF),
+                (352, next.message.as_deref(), 0xFF8888),
+            ] {
+                if let Some(text) = text {
+                    exchange(scene.label(transport, coord(x + 8)?, coord(top + offset)?, color, text))?;
+                }
+            }
+            let half = u16::try_from((panel_width - 24) / 2).map_err(|_| Error::INVALID)?;
+            for (id, bx, by, bw, label) in [
+                (BRIGHTNESS_DOWN, x + 8, top + 232, 72, "-"),
+                (BRIGHTNESS_UP, x + 88, top + 232, 72, "+"),
+                (TIMEOUT_DOWN, x + 8, top + 304, 72, "-"),
+                (TIMEOUT_UP, x + 88, top + 304, 72, "+"),
+                (AUTOSTART, x + 8, top + 376, half, next.autostart),
+                (EXIT, x + 16 + i32::from(half), top + 376, half, "Return to OS"),
+                (BACK, x + 8, top + 420, half, "Back"),
+                (REBOOT, x + 16 + i32::from(half), top + 420, half, next.reboot),
+            ] {
+                exchange(scene.button(transport, coord(bx)?, coord(by)?, bw, 40, button_base + id - BACK, 0x536579, label))?;
+            }
+        }
+        self.drawn = Some(next);
+        Ok(())
+    }
+
+    pub fn draw(&mut self, app: &App<'_>, ha_status: &str, button_base: u32) -> Result<()> {
+        let full = self.drawn.as_ref().is_none_or(|drawn| drawn.button_base != button_base);
+        let (width, height) = if full {
+            app.redraw(true)?;
+            let size = app.fullscreen("Settings")?;
+            app.rectangle(0, 0, size.0, size.1, 0x101820)?;
+            size
+        } else {
+            self.drawn.as_ref().ok_or(Error::INVALID)?.size
+        };
         let width = width as i32;
         let height = height as i32;
         let panel_width = (width - 32).min(760);
         let x = (width - panel_width) / 2;
         let top = ((height - 480) / 2).max(0);
-        app.text(x + 8, top + 8, 0xFFFFFF, "Settings")?;
         if width < 320 || height < 460 {
-            app.text(x + 8, top + 32, 0xFF8888, "Screen too small")?;
-            button(app, button_base, x + 8, top + 56, 100, "Back")?;
-            return app.redraw(false);
+            if full {
+                app.text(x + 8, top + 8, 0xFFFFFF, "Settings")?;
+                app.text(x + 8, top + 32, 0xFF8888, "Screen too small")?;
+                button(app, button_base, x + 8, top + 56, 100, "Back")?;
+                self.drawn = Some(Drawn {
+                    size: (width as u32, height as u32),
+                    button_base,
+                    rows: Default::default(),
+                    brightness: String::new(),
+                    timeout: String::new(),
+                    message: None,
+                    autostart: "",
+                    reboot: "",
+                });
+                app.redraw(false)?;
+            }
+            return Ok(());
         }
+        let next = self.snapshot_view(width as u32, height as u32, ha_status, button_base);
+        let previous = self.drawn.as_ref();
+        let changed = full || previous.is_some_and(|old| *old != next);
+        if !changed {
+            return Ok(());
+        }
+        let controls = if full {
+            app.text(x + 8, top + 8, 0xFFFFFF, "Settings")?;
+            true
+        } else {
+            match app.redraw_partial() {
+                Ok(()) => false,
+                Err(Error::UNSUPPORTED) => {
+                    app.redraw(true)?;
+                    true
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        for (index, row) in next.rows.iter().enumerate() {
+            if full || previous.is_some_and(|old| old.rows[index] != *row) {
+                line(app, x + 8, top + 40 + index as i32 * 24, panel_width - 16, 0xDCE8EF, Some(row), !full)?;
+            }
+        }
+        if full || previous.is_some_and(|old| old.brightness != next.brightness) {
+            line(app, x + 8, top + 208, panel_width - 16, 0xFFFFFF, Some(&next.brightness), !full)?;
+        }
+        if full || previous.is_some_and(|old| old.timeout != next.timeout) {
+            line(app, x + 8, top + 280, panel_width - 16, 0xFFFFFF, Some(&next.timeout), !full)?;
+        }
+        if full || previous.is_some_and(|old| old.message != next.message) {
+            line(app, x + 8, top + 352, panel_width - 16, 0xFF8888, next.message.as_deref(), !full)?;
+        }
+        let half = ((panel_width - 24) / 2) as u32;
+        if controls {
+            button(app, button_base + BRIGHTNESS_DOWN - BACK, x + 8, top + 232, 72, "-")?;
+            button(app, button_base + BRIGHTNESS_UP - BACK, x + 88, top + 232, 72, "+")?;
+            button(app, button_base + TIMEOUT_DOWN - BACK, x + 8, top + 304, 72, "-")?;
+            button(app, button_base + TIMEOUT_UP - BACK, x + 88, top + 304, 72, "+")?;
+            button(app, button_base + EXIT - BACK, x + 16 + half as i32, top + 376, half, "Return to OS")?;
+            button(app, button_base, x + 8, top + 420, half, "Back")?;
+        }
+        if controls || previous.is_some_and(|old| old.autostart != next.autostart) {
+            button(app, button_base + AUTOSTART - BACK, x + 8, top + 376, half, next.autostart)?;
+        }
+        if controls || previous.is_some_and(|old| old.reboot != next.reboot) {
+            button(app, button_base + REBOOT - BACK, x + 16 + half as i32, top + 420, half, next.reboot)?;
+        }
+        app.redraw(false)?;
+        self.drawn = Some(next);
+        Ok(())
+    }
+
+    fn snapshot_view(&self, width: u32, height: u32, ha_status: &str, button_base: u32) -> Drawn {
         let s = &self.snapshot;
         let rows = [
             format!("Home Assistant: {ha_status}"),
             format!("Screen: {width} x {height}"),
             memory("Internal RAM", s.internal_free, s.internal_total),
             memory("PSRAM", s.psram_free, s.psram_total),
-            match s.wifi { Some(1) => String::from("Wi-Fi: connected"), Some(0) => String::from("Wi-Fi: disconnected"), _ => String::from("Wi-Fi: unavailable") },
-            match (s.rssi, s.channel) { (Some(rssi), Some(channel)) => format!("Signal: {rssi} dBm  |  Channel: {channel}"), _ => String::from("Signal: unavailable") },
+            match s.wifi {
+                Some(1) => String::from("Wi-Fi: connected"),
+                Some(0) => String::from("Wi-Fi: disconnected"),
+                _ => String::from("Wi-Fi: unavailable"),
+            },
+            match (s.rssi, s.channel) {
+                (Some(rssi), Some(channel)) => format!("Signal: {rssi} dBm  |  Channel: {channel}"),
+                _ => String::from("Signal: unavailable"),
+            },
             match s.ip {
-                Some(ip) => { let ip = (ip as u32).to_be_bytes(); format!("IP: {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]) },
+                Some(ip) => {
+                    let ip = (ip as u32).to_be_bytes();
+                    format!("IP: {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
+                }
                 None => String::from("IP: unavailable"),
             },
         ];
-        for (index, row) in rows.iter().enumerate() {
-            let fitted: String = row.chars().take(((panel_width - 16) / 8).max(0) as usize).collect();
-            app.text(x + 8, top + 40 + index as i32 * 24, 0xDCE8EF, &fitted)?;
-        }
-        let brightness = s.brightness.filter(|v| (1..=10).contains(v))
-            .map_or_else(|| String::from("unavailable"), |v| format!("{}%", v * 10));
-        let timeout = s.timeout.filter(|v| TIMEOUTS.contains(v))
-            .map_or_else(|| String::from("unavailable"), |v| if v == 0 { String::from("Never") } else { format!("{v} s") });
-        app.text(x + 8, top + 208, 0xFFFFFF, &format!("Brightness: {brightness}"))?;
-        button(app, button_base + BRIGHTNESS_DOWN - BACK, x + 8, top + 232, 72, "-")?;
-        button(app, button_base + BRIGHTNESS_UP - BACK, x + 88, top + 232, 72, "+")?;
-        app.text(x + 8, top + 280, 0xFFFFFF, &format!("Screen timeout: {timeout}"))?;
-        button(app, button_base + TIMEOUT_DOWN - BACK, x + 8, top + 304, 72, "-")?;
-        button(app, button_base + TIMEOUT_UP - BACK, x + 88, top + 304, 72, "+")?;
-        if let Some(message) = &self.message {
-            let fitted: String = message.chars().take(((panel_width - 16) / 8).max(0) as usize).collect();
-            app.text(x + 8, top + 352, 0xFF8888, &fitted)?;
-        }
+        let brightness = s
+            .brightness
+            .filter(|v| (1..=10).contains(v))
+            .map_or_else(|| String::from("Brightness: unavailable"), |v| format!("Brightness: {}%", v * 10));
+        let timeout = s.timeout.filter(|v| TIMEOUTS.contains(v)).map_or_else(
+            || String::from("Screen timeout: unavailable"),
+            |v| if v == 0 { String::from("Screen timeout: Never") } else { format!("Screen timeout: {v} s") },
+        );
         let autostart = match s.autostart {
             Some(0) => "Autostart: off",
             Some(1) => "Autostart: on",
             _ => "Autostart: n/a",
         };
-        let half = ((panel_width - 24) / 2) as u32;
-        button(app, button_base + AUTOSTART - BACK, x + 8, top + 376, half, autostart)?;
-        button(app, button_base + EXIT - BACK, x + 16 + half as i32, top + 376, half, "Return to OS")?;
-        button(app, button_base, x + 8, top + 420, half, "Back")?;
-        button(app, button_base + REBOOT - BACK, x + 16 + half as i32, top + 420, half,
-            if self.confirm_reboot { "Confirm reboot" } else { "Reboot" })?;
-        app.redraw(false)
+        let reboot = if self.confirm_reboot { "Confirm reboot" } else { "Reboot" };
+        Drawn {
+            size: (width, height),
+            button_base,
+            rows,
+            brightness,
+            timeout,
+            message: self.message.clone(),
+            autostart,
+            reboot,
+        }
     }
+}
+
+fn line(app: &App<'_>, x: i32, y: i32, width: i32, color: u32, text: Option<&str>, clear: bool) -> Result<()> {
+    if clear {
+        app.rectangle(x, y, width as u32, 16, 0x101820)?;
+    }
+    if let Some(text) = text {
+        let fitted: String = text.chars().take((width / 8).max(0) as usize).collect();
+        app.text(x, y, color, &fitted)?;
+    }
+    Ok(())
 }
 
 fn button(app: &App<'_>, id: u32, x: i32, y: i32, width: u32, label: &str) -> Result<()> {

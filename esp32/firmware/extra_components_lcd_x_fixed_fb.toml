@@ -1,0 +1,13 @@
+[[extra_components]]
+remote_component = { name = "waveshare/esp_lcd_hx8394", version = "^2.1.0" }
+bindings_header = 'O:\esp32\firmware\bindings.h'
+
+[[extra_components]]
+remote_component = { name = "espressif/esp_lcd_touch_gt911", version = "^1.2.1" }
+
+[[extra_components]]
+remote_component = { name = "waveshare/esp32_p4_wifi6_touch_lcd_x", version = "=2.0.4" }
+bindings_header = 'O:\esp32\firmware\bindings_lcd_x.h'
+
+[[extra_components]]
+component_dirs = ['O:\esp32\doom\doomgeneric', 'O:\esp32\quake\quakegeneric', 'O:\esp32\firmware\komponenten\esp32os', 'O:\esp32\firmware\komponenten\esp_lcd_st7701', 'O:\esp32\kolibri\kolibri_c', 'O:\esp32\firmware\komponenten\netsurf', 'O:\esp32\firmware\komponenten\stb_vorbis', 'C:\p4fxc\esp_psram', 'C:\p4fxc\esp_lcd']

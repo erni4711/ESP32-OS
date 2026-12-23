@@ -1,6 +1,7 @@
 // ESP32-OS: Hardware-JPEG-Dekoder des ESP32-P4 (esp_driver_jpeg) für den
-// Bildbetrachter (P2). Ausgabe YUV444 (Graustufen: 1 Byte), die Umrechnung
-// nach RGB macht Rust mit vollem JFIF-Bereich – die Farbumrechnung der
+// Bildbetrachter (P2). Legacy-Ausgabe YUV444, native Apps RGB565
+// (Graustufen: 1 Byte). Bei YUV444 rechnet Rust nach RGB mit vollem
+// JFIF-Bereich um – die Farbumrechnung der
 // DMA2D-Einheit (BT.601/709) rechnet mit TV-Bereich und übersättigt.
 // Nur Baseline-JPEG: der Treiber lehnt progressive Bilder ab (kein SOF0).
 
@@ -12,20 +13,22 @@
 
 static jpeg_decoder_handle_t dekoder;
 static SemaphoreHandle_t sperre;
+static StaticSemaphore_t sperre_puffer;
+static portMUX_TYPE sperre_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static int ausrichten(int v, int a) { return (v + a - 1) / a * a; }
 
 // Dekodiert `daten` und ruft für das Ergebnis `fertig(ziel, bytes, breite,
-// hoehe, zeilenbreite, bytes_je_pixel)` auf (3 = YUV444 gepackt, 1 = grau;
+// hoehe, zeilenbreite, bytes_je_pixel)` auf (3 = YUV444, 2 = RGB565 LE, 1 = grau;
 // Zeilen mit `zeilenbreite` Pixeln). Rückgabe: 0 ok, sonst ESP-Fehlercode
 // (progressive JPEGs: kein SOF0 → ESP_ERR_NOT_FOUND/NOT_SUPPORTED).
-int esp32os_jpeg_dekodieren(const uint8_t *daten, uint32_t laenge, void *ziel,
-                            void (*fertig)(void *, const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t)) {
-    if (sperre == NULL) {
-        SemaphoreHandle_t s = xSemaphoreCreateMutex();
-        if (s == NULL) return ESP_ERR_NO_MEM;
-        sperre = s;
-    }
+static int dekodieren(const uint8_t *daten, uint32_t laenge, void *ziel,
+                     void (*fertig)(void *, const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t),
+                     int rgb565) {
+    taskENTER_CRITICAL(&sperre_mux);
+    if (sperre == NULL) sperre = xSemaphoreCreateMutexStatic(&sperre_puffer);
+    taskEXIT_CRITICAL(&sperre_mux);
+    if (sperre == NULL) return ESP_ERR_NO_MEM;
     xSemaphoreTake(sperre, portMAX_DELAY);
     int r = ESP_OK;
     uint8_t *ein = NULL, *aus = NULL;
@@ -43,7 +46,7 @@ int esp32os_jpeg_dekodieren(const uint8_t *daten, uint32_t laenge, void *ziel,
     else if (info.sample_method == JPEG_DOWN_SAMPLING_YUV422) { mw = 16; }
     int zb = ausrichten(info.width, mw), zh = ausrichten(info.height, mh);
     int grau = info.sample_method == JPEG_DOWN_SAMPLING_GRAY;
-    int bpp = grau ? 1 : 3;
+    int bpp = grau ? 1 : rgb565 ? 2 : 3;
     jpeg_decode_memory_alloc_cfg_t ein_cfg = {.buffer_direction = JPEG_DEC_ALLOC_INPUT_BUFFER};
     jpeg_decode_memory_alloc_cfg_t aus_cfg = {.buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER};
     size_t ein_n = 0, aus_n = 0;
@@ -52,7 +55,8 @@ int esp32os_jpeg_dekodieren(const uint8_t *daten, uint32_t laenge, void *ziel,
     if (ein == NULL || aus == NULL) { r = ESP_ERR_NO_MEM; goto ende; }
     memcpy(ein, daten, laenge);
     jpeg_decode_cfg_t dcfg = {
-        .output_format = grau ? JPEG_DECODE_OUT_FORMAT_GRAY : JPEG_DECODE_OUT_FORMAT_YUV444,
+        .output_format = grau ? JPEG_DECODE_OUT_FORMAT_GRAY
+            : rgb565 ? JPEG_DECODE_OUT_FORMAT_RGB565 : JPEG_DECODE_OUT_FORMAT_YUV444,
         .rgb_order = JPEG_DEC_RGB_ELEMENT_ORDER_BGR,
         .conv_std = JPEG_YUV_RGB_CONV_STD_BT601,
     };
@@ -65,4 +69,14 @@ ende:
     if (aus) heap_caps_free(aus);
     xSemaphoreGive(sperre);
     return r;
+}
+
+int esp32os_jpeg_dekodieren(const uint8_t *daten, uint32_t laenge, void *ziel,
+                            void (*fertig)(void *, const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t)) {
+    return dekodieren(daten, laenge, ziel, fertig, 0);
+}
+
+int esp32os_jpeg_dekodieren_rgb565(const uint8_t *daten, uint32_t laenge, void *ziel,
+                                 void (*fertig)(void *, const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t)) {
+    return dekodieren(daten, laenge, ziel, fertig, 1);
 }

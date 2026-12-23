@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = ["."]
+
+[package]
+name = "esp32os-lvgl"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+build = "build.rs"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+esp32os-app = { path = "../esp32os-app" }
+
+[features]
+compact = []
+hatidart-ui = []
+
+[[example]]
+name = "lvgl-demo"
+path = "examples/lvgl_demo.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

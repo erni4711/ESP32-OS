@@ -420,6 +420,21 @@ impl Zeichner<'_> {
             let Some(z) = data.get(off..off + zeile) else { return };
             if self.p.ausrichtung == Ausrichtung::Zeilen {
                 let a = zy as usize * self.p.w + r.x0 as usize;
+                #[cfg(target_endian = "little")]
+                {
+                    let source = &z[links..links + 2 * n];
+                    let destination = &mut self.p.px[a..a + n];
+                    // SAFETY: the source and destination rows are disjoint, and
+                    // little-endian RGB565 bytes match the row-major u16 buffer.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            source.as_ptr(),
+                            destination.as_mut_ptr().cast::<u8>(),
+                            source.len(),
+                        );
+                    }
+                }
+                #[cfg(target_endian = "big")]
                 for (d, s) in self.p.px[a..a + n].iter_mut().zip(z[links..links + 2 * n].chunks_exact(2)) {
                     *d = u16::from_le_bytes([s[0], s[1]]);
                 }
@@ -712,6 +727,20 @@ mod tests {
         z.bild(&[0xFF; 2 * 4 + 3], 4, 2, 0, 0, 16, &[], 0);
         assert_eq!(&p.px[..4], &[0xFFFF; 4]);
         assert_eq!(&p.px[4..8], &[0; 4]);
+    }
+
+    #[test]
+    fn bild_16bpp_zeilenkopie_behandelt_unaligned_source_und_padding() {
+        let mut storage = vec![0; 11];
+        let start = if (storage.as_ptr() as usize) & 1 == 0 { 1 } else { 2 };
+        let pixels = [0x34, 0x12, 0x78, 0x56, 0xBB, 0xEF, 0xCD, 0xCD, 0xAB];
+        storage[start..start + pixels.len()].copy_from_slice(&pixels);
+        let data = &storage[start..start + pixels.len()];
+        assert_eq!((data.as_ptr() as usize) & 1, 1);
+
+        let mut p = Puffer::neu(2, 2, 0);
+        Zeichner::neu(&mut p).bild(data, 2, 2, 0, 0, 16, &[], 1);
+        assert_eq!(p.px, [0x1234, 0x5678, 0xCDEF, 0xABCD]);
     }
 
     #[test]

@@ -11,7 +11,9 @@ impl Input for Bytes<'_> {
     type Error = &'static str;
 
     fn read(&mut self, out: &mut [u8]) -> Result<usize, Self::Error> {
-        if self.fail_at.is_some_and(|at| self.offset >= at) { return Err("read failed"); }
+        if self.fail_at.is_some_and(|at| self.offset >= at) {
+            return Err("read failed");
+        }
         let length = out.len().min(self.chunk).min(self.data.len() - self.offset);
         out[..length].copy_from_slice(&self.data[self.offset..self.offset + length]);
         self.offset += length;
@@ -115,6 +117,9 @@ fn corrupted_input_never_panics() {
         let mut bytes = COLOR.to_vec();
         bytes[index] ^= 0x80;
         let _ = decode(&bytes, 23, bytes.len());
+        if let Ok(mut decoder) = Decoder::new::<()>(input(&bytes, 23), bytes.len(), 10_000) {
+            let _ = decoder.decode_scaled((3, 2), |_, _, _| Ok::<(), ()>(()));
+        }
     }
 }
 
@@ -126,7 +131,9 @@ fn respects_gallery_stream_limits_at_the_exact_boundary() {
         let mut remaining = limit - GRAY.len();
         while remaining != 0 {
             let mut size = remaining.min(65_537);
-            if (1..=3).contains(&(remaining - size)) { size -= 4; }
+            if (1..=3).contains(&(remaining - size)) {
+                size -= 4;
+            }
             assert!(size >= 4);
             bytes.extend_from_slice(&[0xff, 0xe2]);
             bytes.extend_from_slice(&((size - 2) as u16).to_be_bytes());
@@ -187,6 +194,45 @@ fn with_orientation(jpeg: &[u8], orientation: u16, little_endian: bool) -> Vec<u
 }
 
 #[test]
+fn scaled_decode_matches_full_decode_for_every_orientation() {
+    for jpeg in [GRAY, COLOR, SUBSAMPLED] {
+        for orientation in 1..=8 {
+            let bytes = with_orientation(jpeg, orientation, true);
+            let (width, height, full) = decode(&bytes, 17, bytes.len()).unwrap();
+            for output in [(1u16, 1u16), (7, 5), (19, 13), (50, 40)] {
+                let mut decoder = Decoder::new::<()>(input(&bytes, 17), bytes.len(), 10_000).unwrap();
+                let mut scaled = vec![0u32; usize::from(output.0) * usize::from(output.1)];
+                decoder
+                    .decode_scaled(output, |x, y, pixels| {
+                        let map = |n: u32, dest: u16, src: u16| (n * u32::from(dest)).div_ceil(u32::from(src));
+                        for yy in map(u32::from(y), output.1, height)..map(u32::from(y) + 1, output.1, height) {
+                            for xx in map(u32::from(x), output.0, width)
+                                ..map(u32::from(x) + pixels.len() as u32, output.0, width)
+                            {
+                                let sx = xx * u32::from(width) / u32::from(output.0) - u32::from(x);
+                                scaled[(yy * u32::from(output.0) + xx) as usize] = pixels[sx as usize];
+                            }
+                        }
+                        Ok::<(), ()>(())
+                    })
+                    .unwrap();
+                let expected: Vec<_> = (0..u32::from(output.1))
+                    .flat_map(|y| {
+                        let full = &full;
+                        (0..u32::from(output.0)).map(move |x| {
+                            let sx = x * u32::from(width) / u32::from(output.0);
+                            let sy = y * u32::from(height) / u32::from(output.1);
+                            full[(sy * u32::from(width) + sx) as usize]
+                        })
+                    })
+                    .collect();
+                assert_eq!(scaled, expected, "orientation {orientation}, output {output:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn exif_orientations_transform_dimensions_and_pixels() {
     let (width, height, original) = decode(GRAY, 7, GRAY.len()).unwrap();
     let (w, h) = (usize::from(width), usize::from(height));
@@ -209,8 +255,11 @@ fn exif_orientations_transform_dimensions_and_pixels() {
                         8 => (y, w - 1 - x),
                         _ => unreachable!(),
                     };
-                    assert_eq!(pixels[dy * expected_size.0 + dx], original[y * w + x],
-                        "orientation {orientation}, pixel {x},{y}");
+                    assert_eq!(
+                        pixels[dy * expected_size.0 + dx],
+                        original[y * w + x],
+                        "orientation {orientation}, pixel {x},{y}"
+                    );
                 }
             }
         }

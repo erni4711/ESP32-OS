@@ -101,11 +101,11 @@ static PROGRAMS: &[ProgrammEintrag] = &[
 ];
 
 #[test]
-fn only_the_native_hati_desktop_is_launchable() {
+fn no_builtin_hati_panel_is_listed() {
     assert!(!desktop::PROGRAMME.iter().any(|entry| entry.name == "hati"));
     let apps = desktop::anwendungen();
     assert!(!apps.iter().any(|app| app.programm == "hati"));
-    assert_eq!(apps.iter().any(|app| app.programm == "@hati-desktop"), cfg!(feature = "experimental-hati-eapps"));
+    assert!(!apps.iter().any(|app| app.programm == "@hati-desktop"));
 }
 
 #[test]

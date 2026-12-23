@@ -5,6 +5,16 @@ use crate::{datei, sys};
 const LIMIT: usize = 1024 * 1024;
 const INVALID: i32 = -33;
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GlyphInfo {
+    pub advance: u32,
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
+}
+
 pub struct Font {
     data: Vec<u8>,
     count: usize,
@@ -106,6 +116,47 @@ impl Font {
         if self.proportional { i32::from(u16::from_le_bytes([record[8], record[9]])) } else { i32::from(self.size) }
     }
 
+    pub(crate) fn glyph_alpha(
+        &self, character: char, output: Option<(&mut [u8], usize)>,
+    ) -> Result<GlyphInfo, i32> {
+        let record = self.glyph_or_fallback(character)?;
+        let (width, height, x, y) = if self.proportional {
+            (
+                usize::from(record[10]), usize::from(record[11]),
+                i32::from(i16::from_le_bytes([record[12], record[13]])),
+                i32::from(i16::from_le_bytes([record[14], record[15]])),
+            )
+        } else {
+            (usize::from(self.size), usize::from(self.height), 0, 0)
+        };
+        let info = GlyphInfo { advance: self.advance(record) as u32, width: width as u32, height: height as u32, x, y };
+        if let Some((output, stride)) = output {
+            let required = stride.checked_mul(height).ok_or(INVALID)?;
+            if stride < width || output.len() < required { return Err(INVALID); }
+            if self.proportional {
+                let base = 16 + self.count * self.record_size;
+                let offset = u32::from_le_bytes(record[4..8].try_into().unwrap()) as usize;
+                let bitmap = &self.data[base + offset..];
+                for row in 0..height {
+                    for column in 0..width {
+                        let pixel = row * width + column;
+                        let byte = bitmap[pixel / 2];
+                        output[row * stride + column] = if pixel % 2 == 0 { byte >> 4 } else { byte & 15 } * 17;
+                    }
+                }
+            } else {
+                let row_bytes = width.div_ceil(8);
+                for row in 0..height {
+                    for column in 0..width {
+                        output[row * stride + column] = if record[4 + row * row_bytes + column / 8]
+                            & (0x80 >> (column % 8)) != 0 { 255 } else { 0 };
+                    }
+                }
+            }
+        }
+        Ok(info)
+    }
+
     pub fn measure(&self, text: &str) -> Result<i32, i32> {
         let mut width = 0i32;
         for character in text.chars().take_while(|c| !matches!(c, '\n' | '\r')) {
@@ -186,6 +237,11 @@ mod tests {
         let mut bad_offset = data;
         bad_offset[20] = 1;
         assert!(Font::parse(bad_offset).is_err());
+        let mut pixels = [0; 2];
+        let info = font.glyph_alpha('x', Some((&mut pixels, 2))).unwrap();
+        assert_eq!(info, GlyphInfo { advance: 6, width: 1, height: 1, x: 0, y: 0 });
+        assert_eq!(pixels, [255, 0]);
+        assert_eq!(font.glyph_alpha('?', Some((&mut [], 1))), Err(INVALID));
     }
 
     #[test]
@@ -199,8 +255,30 @@ mod tests {
         let font = Font::parse(data.clone()).unwrap();
         assert_eq!(font.measure("\u{e8fd}\u{e8fd}"), Ok(16));
         assert_eq!(font.measure("\u{e8fd}x"), Err(-5));
+        let mut pixels = [0; 20];
+        let info = font.glyph_alpha('\u{e8fd}', Some((&mut pixels, 10))).unwrap();
+        assert_eq!((info.width, info.height, info.advance), (8, 2, 8));
+        assert_eq!(&pixels[..10], &[255, 0, 0, 0, 0, 0, 0, 255, 0, 0]);
+        assert_eq!(&pixels[10..], &[0, 255, 255, 255, 255, 255, 255, 0, 0, 0]);
         assert!(Font::parse(data[..data.len() - 1].to_vec()).is_err());
         data[8..10].copy_from_slice(&257u16.to_le_bytes());
         assert!(Font::parse(data).is_err());
+    }
+
+    #[test]
+    fn proportional_glyph_alpha_preserves_offsets_and_odd_width_rows() {
+        let mut data = fixture();
+        data[24..26].copy_from_slice(&4u16.to_le_bytes());
+        data[26..28].copy_from_slice(&[3, 2]);
+        data[28..30].copy_from_slice(&(-2i16).to_le_bytes());
+        data[30..32].copy_from_slice(&3i16.to_le_bytes());
+        data.truncate(36);
+        data.extend([0x12, 0x3f, 0x80]);
+        let font = Font::parse(data).unwrap();
+        let mut pixels = [0; 8];
+        let info = font.glyph_alpha('?', Some((&mut pixels, 4))).unwrap();
+        assert_eq!(info, GlyphInfo { advance: 4, width: 3, height: 2, x: -2, y: 3 });
+        assert_eq!(pixels, [17, 34, 51, 0, 255, 136, 0, 0]);
+        assert_eq!(font.glyph_alpha('?', Some((&mut pixels, 2))), Err(INVALID));
     }
 }

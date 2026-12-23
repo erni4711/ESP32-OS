@@ -458,6 +458,58 @@ fn direkter_zeiger_laessst_sich_ohne_vollbildpuffer_wiederherstellen() {
 }
 
 #[test]
+fn einzelbild_zeichnet_nur_unverdecktes_fenster_und_erhaelt_den_fallback() {
+    use kern::fenster::{Fenster, Welt};
+    use kern::grafik::{Puffer, zu565};
+
+    for flip in [false, true] {
+        let mut welt = Welt::neu(8, 6);
+        for (tid, x, y, w, h, farbe) in [(1, 0, 0, 8, 6, 0x112233), (2, 2, 1, 3, 2, 0x00ff00)] {
+            welt.faden_neu(tid, tid, "test");
+            let slot = welt.slot_von(tid).unwrap();
+            welt.slots[slot].as_mut().unwrap().fenster = Some(Fenster {
+                x, y, w, h, stil: 1, flags: 0, arbeit: 0, kopf: 0, titel: String::new(),
+                buf: Puffer::neu(w as usize, h as usize, farbe),
+                knoepfe: Vec::new(), knoepfe_vorher: Vec::new(), minimiert: tid == 2,
+                vor_max: None, immer_oben: false, unbeweglich: false, ebene: 0,
+                zeiger: 0, zeichenflaeche: None, versatz: 0,
+            });
+            welt.stapel.push(slot);
+        }
+        let panel = welt.slot_von(1).unwrap();
+        let overlay = welt.slot_von(2).unwrap();
+        let mut framebuffer = vec![zu565(0x112233); 8 * 6];
+        welt.schmutz.clear();
+        assert!(welt.einzelbild_zeichnen(panel, &mut framebuffer, flip, |z| z.rechteck(1, 1, 2, 2, 0xff0000)).unwrap());
+        let pos = |x: usize, y: usize| if flip { x * 6 + 5 - y } else { (7 - x) * 6 + y };
+        assert_eq!(framebuffer[pos(1, 1)], zu565(0xff0000));
+        assert_eq!(welt.slots[panel].as_ref().unwrap().fenster.as_ref().unwrap().buf.px[9], zu565(0xff0000));
+        assert!(welt.schmutz.is_empty());
+
+        welt.slots[overlay].as_mut().unwrap().fenster.as_mut().unwrap().minimiert = false;
+        let before = framebuffer.clone();
+        assert!(!welt.einzelbild_zeichnen(panel, &mut framebuffer, flip, |z| z.rechteck(0, 0, 8, 6, 0x0000ff)).unwrap());
+        assert_eq!(framebuffer, before, "covered windows must use the compositor");
+        assert_eq!(welt.slots[panel].as_ref().unwrap().fenster.as_ref().unwrap().buf.px[0], zu565(0x0000ff));
+        assert!(!welt.schmutz.is_empty());
+        welt.slots[overlay].as_mut().unwrap().fenster.as_mut().unwrap().minimiert = true;
+        let mut composed = Puffer::neu(8, 6, 0);
+        welt.komponieren(&mut composed);
+        for y in 0..6 {
+            for x in 0..8 { framebuffer[pos(x, y)] = composed.px[y * 8 + x]; }
+        }
+        welt.schmutz.clear();
+        assert!(welt.einzelbild_zeichnen(panel, &mut framebuffer, flip, |z| z.rechteck(4, 3, 2, 2, 0xffffff)).unwrap());
+        welt.komponieren(&mut composed);
+        for y in 0..6 {
+            for x in 0..8 { assert_eq!(framebuffer[pos(x, y)], composed.px[y * 8 + x]); }
+        }
+        welt.touchpad = true;
+        assert!(!welt.einzelbild_zeichnen(panel, &mut framebuffer, flip, |z| z.rechteck(0, 0, 1, 1, 0)).unwrap());
+    }
+}
+
+#[test]
 fn streifen_mit_ueberlappenden_fenstern_und_zeiger() {
     use kern::fenster::{Fenster, Welt};
     use kern::grafik::{Clip, Puffer};

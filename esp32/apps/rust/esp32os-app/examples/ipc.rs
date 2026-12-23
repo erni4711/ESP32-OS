@@ -22,7 +22,9 @@ fn run(app: &App<'_>, arguments: &str) -> Result<()> {
         let peer = loop {
             match ipc.discover("ipc-example-server", 1) {
                 Ok(peer) => break peer,
-                Err(Error::NO_PEER) if clock.monotonic_ns() < deadline => { app.event(20)?; }
+                Err(Error::NO_PEER) if clock.monotonic_ns() < deadline => {
+                    app.event(20)?;
+                }
                 Err(error) => return Err(error),
             }
         };
@@ -35,10 +37,14 @@ fn run(app: &App<'_>, arguments: &str) -> Result<()> {
                 ipc.reply(message.peer, message.request_id, b"pong")?;
                 break;
             }
-            Ok(message) if !server && message.kind == IPC_REPLY && &buffer[..message.length as usize] == b"pong" => break,
+            Ok(message) if !server && message.kind == IPC_REPLY && &buffer[..message.length as usize] == b"pong" => {
+                break;
+            }
             Ok(message) if message.kind == IPC_FAILURE => return Err(Error(message.status)),
             Ok(_) => return Err(Error::INVALID),
-            Err(Error::EMPTY) if clock.monotonic_ns() < deadline => { app.event(20)?; }
+            Err(Error::EMPTY) if clock.monotonic_ns() < deadline => {
+                app.event(20)?;
+            }
             Err(Error::EMPTY) => return Err(Error::TIMEOUT),
             Err(error) => return Err(error),
         }

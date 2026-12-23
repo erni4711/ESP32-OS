@@ -1,6 +1,65 @@
 use alloc::vec::Vec;
-use hati_core::gallery_frame::{self, Image, MemoryError, MemoryStage, Receiver, Request};
-use hati_core::{gallery, gallery_worker::{self, AppKind, Message}, grid::Grid, layout::layout_tiles};
+use hati_core::gallery_frame::{self, Image, MemoryAllocator, MemoryError, MemoryStage, Receiver, Request};
+use hati_core::{
+    gallery,
+    gallery_worker::{self, AppKind, Message},
+    grid::Grid,
+    layout::layout_tiles,
+};
+
+pub enum PreviewBuffer<'a> {
+    Heap(Vec<u8>),
+    Image { buffer: esp32os_app::ImageBuffer<'a>, length: usize },
+}
+
+impl core::ops::Deref for PreviewBuffer<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Heap(bytes) => bytes,
+            // SAFETY: the initialized image buffer owns at least `length` bytes.
+            Self::Image { buffer, length } => unsafe { core::slice::from_raw_parts(buffer.as_ptr().cast(), *length) },
+        }
+    }
+}
+
+impl core::ops::DerefMut for PreviewBuffer<'_> {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match self {
+            Self::Heap(bytes) => bytes,
+            // SAFETY: this exclusive borrow covers the initialized allocation.
+            Self::Image { buffer, length } => unsafe {
+                core::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast(), *length)
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PreviewAllocator<'a>(Option<&'a esp32os_app::App<'a>>);
+
+impl<'a> MemoryAllocator for PreviewAllocator<'a> {
+    type Buffer = PreviewBuffer<'a>;
+    fn allocate(&self, length: usize) -> Result<Self::Buffer, MemoryError> {
+        if let Some(app) = self.0 {
+            let words = length.checked_add(3).ok_or(MemoryError::Invalid)? / 4;
+            let buffer = app.image_buffer(words).map_err(|error| MemoryError::Allocation(error.0))?;
+            Ok(PreviewBuffer::Image { buffer, length })
+        } else {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(length).map_err(|_| MemoryError::NoMemory)?;
+            bytes.resize(length, 0);
+            Ok(PreviewBuffer::Heap(bytes))
+        }
+    }
+
+    fn allocated_bytes(&self, buffer: &Self::Buffer) -> usize {
+        match buffer {
+            PreviewBuffer::Heap(bytes) => bytes.capacity(),
+            PreviewBuffer::Image { buffer, .. } => buffer.len() * 4,
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -9,21 +68,44 @@ pub enum Error {
     Frame(gallery_frame::Error<MemoryError>),
 }
 
-struct Entry {
+struct Entry<'a> {
     owner: u32,
     tile: usize,
     generation: u64,
     budget: usize,
-    receiver: Receiver<MemoryStage>,
+    receiver: Receiver<MemoryStage<PreviewAllocator<'a>>>,
     error: Option<i32>,
+    memory_error: bool,
+    rejected: Option<gallery_frame::Frame>,
 }
 
-pub struct Previews {
-    entries: Vec<Entry>,
+pub struct Previews<'a> {
+    entries: Vec<Entry<'a>>,
     budget: usize,
     reserved: usize,
+    allocator: PreviewAllocator<'a>,
     global_error: Option<i32>,
     tile_errors: [Option<i32>; hati_core::grid::MAX_TILES],
+}
+
+pub trait PreviewAccess {
+    fn image(&self, tile: usize) -> Option<Image<&[u8]>>;
+    fn error(&self, tile: usize) -> Option<i32>;
+    fn memory_error(&self, tile: usize) -> bool;
+}
+
+impl PreviewAccess for Previews<'_> {
+    fn image(&self, tile: usize) -> Option<Image<&[u8]>> {
+        let image = Previews::image(self, tile)?;
+        Some(Image { frame: image.frame, pixels: &image.pixels })
+    }
+
+    fn error(&self, tile: usize) -> Option<i32> {
+        Previews::error(self, tile)
+    }
+    fn memory_error(&self, tile: usize) -> bool {
+        self.entries.iter().find(|entry| entry.tile == tile).is_some_and(|entry| entry.memory_error)
+    }
 }
 
 struct Start {
@@ -55,8 +137,18 @@ impl Worker {
     }
 
     pub fn for_kind(pid: u32, kind: AppKind) -> Self {
-        Self { pid, kind, ready: false, watched: false, next_generation: 1, starts: Vec::new(), stops: Vec::new(),
-            opening: None, open_sent: false, resume: None }
+        Self {
+            pid,
+            kind,
+            ready: false,
+            watched: false,
+            next_generation: 1,
+            starts: Vec::new(),
+            stops: Vec::new(),
+            opening: None,
+            open_sent: false,
+            resume: None,
+        }
     }
 
     #[cfg(test)]
@@ -65,42 +157,57 @@ impl Worker {
         self.configure_append(previews, grid, width, height)
     }
 
-    pub fn configure_append(&mut self, previews: &mut Previews, grid: &Grid, width: i32, height: i32) -> Result<(), Error> {
-        let count = layout_tiles(grid, width, height).into_iter().filter(|tile| {
-            self.kind.settings(tile.data).is_ok()
-        }).count();
+    pub fn configure_append(
+        &mut self,
+        previews: &mut Previews<'_>,
+        grid: &Grid,
+        width: i32,
+        height: i32,
+    ) -> Result<(), Error> {
+        let count =
+            layout_tiles(grid, width, height).into_iter().filter(|tile| self.kind.settings(tile.data).is_ok()).count();
         let mut starts = Vec::new();
         starts.try_reserve_exact(count).map_err(|_| Error::NoMemory)?;
         let mut generation = self.next_generation;
         if count != 0 {
-            let budget = gallery_worker::MAX_PREVIEW_PIXELS / count;
-            if budget == 0 { return Err(Error::NoMemory); }
+            let mut pixels = 0usize;
             for tile in layout_tiles(grid, width, height) {
-                let Ok(gallery::Settings { source, interval_seconds }) =
-                    self.kind.settings(tile.data) else { continue };
+                let Ok(gallery::Settings { source, interval_seconds }) = self.kind.settings(tile.data) else {
+                    continue;
+                };
                 let w = u32::try_from(tile.rect.width).map_err(|_| Error::Invalid)?;
                 let h = u32::try_from(tile.rect.height).map_err(|_| Error::Invalid)?;
-                if w == 0 || h == 0 { return Err(Error::Invalid); }
-                let mut divisor = 1u32;
-                while u64::from(w.div_ceil(divisor)) * u64::from(h.div_ceil(divisor)) > budget as u64 {
-                    divisor = divisor.checked_add(1).ok_or(Error::Invalid)?;
+                if w == 0 || h == 0 {
+                    return Err(Error::Invalid);
                 }
-                let viewport = (
-                    u16::try_from(w.div_ceil(divisor)).map_err(|_| Error::Invalid)?,
-                    u16::try_from(h.div_ceil(divisor)).map_err(|_| Error::Invalid)?,
-                );
+                pixels = pixels
+                    .checked_add(usize::try_from(u64::from(w) * u64::from(h)).map_err(|_| Error::Invalid)?)
+                    .ok_or(Error::NoMemory)?;
+                if pixels > gallery_worker::MAX_PREVIEW_PIXELS {
+                    return Err(Error::NoMemory);
+                }
+                let viewport =
+                    (u16::try_from(w).map_err(|_| Error::Invalid)?, u16::try_from(h).map_err(|_| Error::Invalid)?);
                 let source = gallery::OwnedSource::new(source).map_err(|_| Error::NoMemory)?;
                 let message = Self::start_message(generation, viewport, interval_seconds, source.as_source());
                 if gallery_worker::encode(message, &mut [0; esp32os_app::IPC_MAX_PAYLOAD]).is_none() {
                     return Err(Error::Invalid);
                 }
-                starts.push(Start { tile: tile.index, generation, viewport, interval: interval_seconds, source, sent: false });
+                starts.push(Start {
+                    tile: tile.index,
+                    generation,
+                    viewport,
+                    interval: interval_seconds,
+                    source,
+                    sent: false,
+                });
                 generation = generation.checked_add(1).ok_or(Error::Invalid)?;
             }
         }
-        let mut next_previews = Previews::new(previews.budget);
+        let mut next_previews = Previews::with_allocator(previews.budget, previews.allocator);
         for start in &starts {
-            let budget = usize::from(start.viewport.0) * usize::from(start.viewport.1) * 4;
+            let bytes = usize::from(start.viewport.0) * usize::from(start.viewport.1) * 2;
+            let budget = bytes.div_ceil(4) * 8;
             next_previews.register(self.pid, start.tile, start.generation, start.viewport, budget)?;
         }
         self.stops.try_reserve(self.starts.iter().filter(|start| start.sent).count()).map_err(|_| Error::NoMemory)?;
@@ -120,15 +227,21 @@ impl Worker {
     }
 
     pub fn open(&mut self, tile: usize) -> Result<(), Error> {
-        if self.opening.is_some() || self.resume.is_some() { return Err(Error::Invalid); }
+        if self.opening.is_some() || self.resume.is_some() {
+            return Err(Error::Invalid);
+        }
         let start = self.starts.iter().find(|start| start.tile == tile && start.sent).ok_or(Error::Invalid)?;
         self.opening = Some(start.generation);
         self.open_sent = false;
         Ok(())
     }
 
-    pub fn has_tile(&self, tile: usize) -> bool { self.starts.iter().any(|start| start.tile == tile) }
-    pub fn busy(&self) -> bool { self.opening.is_some() || self.resume.is_some() }
+    pub fn has_tile(&self, tile: usize) -> bool {
+        self.starts.iter().any(|start| start.tile == tile)
+    }
+    pub fn busy(&self) -> bool {
+        self.opening.is_some() || self.resume.is_some()
+    }
 
     pub fn poll(&mut self, app: &esp32os_app::App<'_>) -> esp32os_app::Result<()> {
         use esp32os_app::{Error as AppError, ProcessState};
@@ -160,17 +273,23 @@ impl Worker {
     }
 
     pub fn fullscreen_start(&self, generation: u64, index: u32, bytes: &mut [u8]) -> Result<usize, Error> {
-        if !self.opening(generation) { return Err(Error::Invalid); }
+        if !self.opening(generation) {
+            return Err(Error::Invalid);
+        }
         let start = self.starts.iter().find(|start| start.generation == generation).ok_or(Error::Invalid)?;
         let message = match start.source.as_source() {
-            gallery::Source::SdFolder(folder) => Message::FullscreenStart { generation, index, interval: start.interval, folder },
+            gallery::Source::SdFolder(folder) => {
+                Message::FullscreenStart { generation, index, interval: start.interval, folder }
+            }
             source => Message::FullscreenHa { generation, index, interval: start.interval, source },
         };
         gallery_worker::encode(message, bytes).ok_or(Error::Invalid)
     }
 
     pub fn resume(&mut self, generation: u64, index: u32) -> Result<(), Error> {
-        if !self.opening(generation) { return Err(Error::Invalid); }
+        if !self.opening(generation) {
+            return Err(Error::Invalid);
+        }
         self.resume = Some((generation, index));
         Ok(())
     }
@@ -183,7 +302,9 @@ impl Worker {
     }
 
     pub fn next(&self, bytes: &mut [u8]) -> Result<Option<usize>, Error> {
-        if !self.ready { return Ok(None); }
+        if !self.ready {
+            return Ok(None);
+        }
         let message = if let Some(&generation) = self.stops.first() {
             Message::Stop { generation }
         } else if let Some((generation, index)) = self.resume {
@@ -192,13 +313,17 @@ impl Worker {
             Self::start_message(start.generation, start.viewport, start.interval, start.source.as_source())
         } else if let Some(generation) = self.opening.filter(|_| !self.open_sent) {
             Message::Open { generation }
-        } else { return Ok(None); };
+        } else {
+            return Ok(None);
+        };
         Ok(Some(gallery_worker::encode(message, bytes).ok_or(Error::Invalid)?))
     }
 
     fn start_message(generation: u64, viewport: (u16, u16), interval: u32, source: gallery::Source<'_>) -> Message<'_> {
         match source {
-            gallery::Source::SdFolder(folder) => Message::StartSd { generation, width: viewport.0, height: viewport.1, interval, folder },
+            gallery::Source::SdFolder(folder) => {
+                Message::StartSd { generation, width: viewport.0, height: viewport.1, interval, folder }
+            }
             source => Message::StartHa { generation, width: viewport.0, height: viewport.1, interval, source },
         }
     }
@@ -217,25 +342,61 @@ impl Worker {
     }
 }
 
-impl Previews {
+impl<'a> Previews<'a> {
+    #[cfg(test)]
     pub fn new(budget: usize) -> Self {
-        Self { entries: Vec::new(), budget, reserved: 0, global_error: None,
-            tile_errors: [None; hati_core::grid::MAX_TILES] }
+        Self::with_allocator(budget, PreviewAllocator(None))
+    }
+
+    pub fn with_app(budget: usize, app: &'a esp32os_app::App<'a>) -> Self {
+        Self::with_allocator(budget, PreviewAllocator(Some(app)))
+    }
+
+    fn with_allocator(budget: usize, allocator: PreviewAllocator<'a>) -> Self {
+        Self {
+            entries: Vec::new(),
+            budget,
+            reserved: 0,
+            allocator,
+            global_error: None,
+            tile_errors: [None; hati_core::grid::MAX_TILES],
+        }
     }
 
     pub fn register(
-        &mut self, owner: u32, tile: usize, generation: u64, viewport: (u16, u16), budget: usize,
+        &mut self,
+        owner: u32,
+        tile: usize,
+        generation: u64,
+        viewport: (u16, u16),
+        budget: usize,
     ) -> Result<(), Error> {
-        if budget == 0 || tile >= hati_core::grid::MAX_TILES
-            || self.entries.iter().any(|entry| entry.tile == tile || (entry.owner == owner && entry.generation == generation))
+        if budget == 0
+            || tile >= hati_core::grid::MAX_TILES
+            || self
+                .entries
+                .iter()
+                .any(|entry| entry.tile == tile || (entry.owner == owner && entry.generation == generation))
         {
             return Err(Error::Invalid);
         }
         let total = self.reserved.checked_add(budget).ok_or(Error::NoMemory)?;
-        if total > self.budget { return Err(Error::NoMemory); }
-        let receiver = Receiver::new(MemoryStage::new(budget), owner, generation, viewport).ok_or(Error::Invalid)?;
+        if total > self.budget {
+            return Err(Error::NoMemory);
+        }
+        let receiver = Receiver::new(MemoryStage::with_allocator(budget, self.allocator), owner, generation, viewport)
+            .ok_or(Error::Invalid)?;
         self.entries.try_reserve(1).map_err(|_| Error::NoMemory)?;
-        self.entries.push(Entry { owner, tile, generation, budget, receiver, error: None });
+        self.entries.push(Entry {
+            owner,
+            tile,
+            generation,
+            budget,
+            receiver,
+            error: None,
+            memory_error: false,
+            rejected: None,
+        });
         self.reserved = total;
         Ok(())
     }
@@ -243,34 +404,72 @@ impl Previews {
     pub fn receive(&mut self, owner: u32, bytes: &[u8]) -> Result<bool, Error> {
         let request = gallery_frame::decode(bytes).ok_or(Error::Invalid)?;
         let frame = match request {
-            Request::Begin(frame) | Request::Publish(frame) | Request::Cancel(frame) | Request::Write { frame, .. } => frame,
+            Request::Begin(frame) | Request::Publish(frame) | Request::Cancel(frame) | Request::Write { frame, .. } => {
+                frame
+            }
         };
-        let Some(entry) = self.entries.iter_mut()
-            .find(|entry| entry.owner == owner && entry.generation == frame.generation) else {
+        let Some(entry) =
+            self.entries.iter_mut().find(|entry| entry.owner == owner && entry.generation == frame.generation)
+        else {
             return Ok(false);
         };
-        entry.receiver.receive(owner, bytes).map_err(Error::Frame)?;
-        if matches!(request, Request::Publish(_)) { entry.error = None; }
+        if entry.rejected == Some(frame) {
+            if matches!(request, Request::Publish(_) | Request::Cancel(_)) {
+                entry.rejected = None;
+            }
+            return Ok(false);
+        }
+        match entry.receiver.receive(owner, bytes) {
+            Err(gallery_frame::Error::Stage(error @ (MemoryError::NoMemory | MemoryError::Allocation(_))))
+                if matches!(request, Request::Begin(_)) =>
+            {
+                entry.error = Some(match error {
+                    MemoryError::NoMemory => -30,
+                    MemoryError::Allocation(code) => code,
+                    _ => unreachable!(),
+                });
+                entry.memory_error = true;
+                entry.rejected = Some(frame);
+                return Ok(true);
+            }
+            Err(error) => return Err(Error::Frame(error)),
+            Ok(()) => {}
+        }
+        if matches!(request, Request::Publish(_)) {
+            entry.error = None;
+            entry.memory_error = false;
+        }
         Ok(matches!(request, Request::Publish(_)))
     }
 
     pub fn fail(&mut self, owner: u32, generation: u64, error: i32) -> Result<bool, Error> {
-        let Some(entry) = self.entries.iter_mut()
-            .find(|entry| entry.owner == owner && entry.generation == generation) else { return Ok(false); };
-        if error >= 0 { return Err(Error::Invalid); }
+        let Some(entry) = self.entries.iter_mut().find(|entry| entry.owner == owner && entry.generation == generation)
+        else {
+            return Ok(false);
+        };
+        if error >= 0 {
+            return Err(Error::Invalid);
+        }
         entry.receiver.discard_pending(owner).map_err(Error::Frame)?;
         entry.error = Some(error);
+        entry.memory_error = false;
         Ok(true)
     }
 
     pub fn error(&self, tile: usize) -> Option<i32> {
-        self.entries.iter().find(|entry| entry.tile == tile).and_then(|entry| entry.error)
-            .or_else(|| self.tile_errors.get(tile).copied().flatten()).or(self.global_error)
+        self.entries
+            .iter()
+            .find(|entry| entry.tile == tile)
+            .and_then(|entry| entry.error)
+            .or_else(|| self.tile_errors.get(tile).copied().flatten())
+            .or(self.global_error)
     }
 
     pub fn unavailable_tiles(&mut self, grid: &Grid, kind: AppKind, error: i32) {
         for (index, tile) in grid.tiles().iter().enumerate() {
-            if kind.settings(tile).is_ok() { self.tile_errors[index] = Some(error); }
+            if kind.settings(tile).is_ok() {
+                self.tile_errors[index] = Some(error);
+            }
         }
     }
 
@@ -285,7 +484,7 @@ impl Previews {
         self.global_error = Some(error);
     }
 
-    pub fn image(&self, tile: usize) -> Option<&Image> {
+    pub fn image(&self, tile: usize) -> Option<&Image<PreviewBuffer<'a>>> {
         self.entries.iter().find(|entry| entry.tile == tile)?.receiver.stage().visible()
     }
 
@@ -317,6 +516,23 @@ mod tests {
     use hati_core::gallery_frame::Frame;
 
     #[test]
+    fn gallery_preview_requests_the_full_tile_resolution() {
+        let grid =
+            Grid::from_json(br#"[{"type":22,"gallery_path":"photos","col":0,"row":0,"span_w":6,"span_h":5}]"#).unwrap();
+        let rect = layout_tiles(&grid, 1280, 800)[0].rect;
+        let mut previews = Previews::new(4 * 1280 * 800 + 4);
+        let mut worker = Worker::new(7);
+        worker.configure(&mut previews, &grid, 1280, 800).unwrap();
+        worker.ready = true;
+        let mut bytes = [0; esp32os_app::IPC_MAX_PAYLOAD];
+        let size = worker.next(&mut bytes).unwrap().unwrap();
+        let Some(Message::StartSd { width, height, .. }) = gallery_worker::decode(&bytes[..size]) else {
+            panic!("missing start")
+        };
+        assert_eq!((i32::from(width), i32::from(height)), (rect.width, rect.height));
+    }
+
+    #[test]
     fn rejected_preview_merge_keeps_the_running_camera_generation() {
         let grid = Grid::from_json(br#"[{"type":18,"entity_id":"camera.front","col":0,"row":0}]"#).unwrap();
         let mut previews = Previews::new(120_000);
@@ -337,13 +553,16 @@ mod tests {
 
     #[test]
     fn camera_and_gallery_workers_keep_independent_tiles_owners_and_fullscreen_sources() {
-        let grid = Grid::from_json(br#"[
+        let grid = Grid::from_json(
+            br#"[
             {"type":22,"gallery_path":"photos","col":0,"row":0},
             {"type":18,"camera_entity":"camera.front","col":1,"row":0},
             {"type":18,"entity_id":"camera.back","col":2,"row":0},
             {"type":18,"entity_id":"sensor.invalid","col":3,"row":0}
-        ]"#).unwrap();
-        let mut previews = Previews::new(256 * 1024);
+        ]"#,
+        )
+        .unwrap();
+        let mut previews = Previews::new(4 * 1280 * 800);
         let mut gallery = Worker::for_kind(7, AppKind::Gallery);
         let mut camera = Worker::for_kind(8, AppKind::Camera);
         gallery.configure_append(&mut previews, &grid, 1280, 800).unwrap();
@@ -354,15 +573,19 @@ mod tests {
         let mut bytes = [0; esp32os_app::IPC_MAX_PAYLOAD];
         camera.ready = true;
         let size = camera.next(&mut bytes).unwrap().unwrap();
-        assert!(matches!(gallery_worker::decode(&bytes[..size]),
-            Some(Message::StartHa { interval: 2, source: gallery::Source::ImageEntity("camera.front"), .. })));
+        assert!(matches!(
+            gallery_worker::decode(&bytes[..size]),
+            Some(Message::StartHa { interval: 2, source: gallery::Source::ImageEntity("camera.front"), .. })
+        ));
         camera.accepted();
         camera.open(1).unwrap();
         camera.accepted();
         camera.accepted();
         let size = camera.fullscreen_start(1, 0, &mut bytes).unwrap();
-        assert!(matches!(gallery_worker::decode(&bytes[..size]),
-            Some(Message::FullscreenHa { interval: 2, source: gallery::Source::ImageEntity("camera.front"), .. })));
+        assert!(matches!(
+            gallery_worker::decode(&bytes[..size]),
+            Some(Message::FullscreenHa { interval: 2, source: gallery::Source::ImageEntity("camera.front"), .. })
+        ));
         previews.unavailable_owner(8, -9);
         assert_eq!(previews.error(0), None);
         assert_eq!(previews.error(1), Some(-9));
@@ -393,8 +616,8 @@ mod tests {
         assert_eq!(send(&mut previews, 7, Request::Write { frame: other, offset: 0, data: &[5, 6, 7, 8] }), Ok(false));
         assert_eq!(send(&mut previews, 7, Request::Publish(other)), Ok(true));
         assert_eq!(send(&mut previews, 7, Request::Publish(frame)), Ok(true));
-        assert_eq!(previews.image(0).unwrap().pixels, [1, 2, 3, 4]);
-        assert_eq!(previews.image(1).unwrap().pixels, [5, 6, 7, 8]);
+        assert_eq!(&*previews.image(0).unwrap().pixels, &[1, 2, 3, 4]);
+        assert_eq!(&*previews.image(1).unwrap().pixels, &[5, 6, 7, 8]);
         assert!(previews.remove(7));
         assert!(previews.image(0).is_none());
         assert!(previews.image(1).is_none());
@@ -406,12 +629,15 @@ mod tests {
 
     #[test]
     fn worker_configures_sd_entity_and_media_tiles_with_one_shared_pixel_budget() {
-        let grid = Grid::from_json(br#"[
+        let grid = Grid::from_json(
+            br#"[
             {"type":22,"gallery_path":"photos","col":0,"row":0},
             {"type":22,"gallery_source":1,"entity_id":"camera.garden","col":1,"row":0},
             {"type":22,"gallery_source":2,"gallery_media_folder":"media-source://photos","col":2,"row":0}
-        ]"#).unwrap();
-        let mut previews = Previews::new(256 * 1024);
+        ]"#,
+        )
+        .unwrap();
+        let mut previews = Previews::new(4 * 1280 * 800);
         let mut worker = Worker::new(7);
         worker.configure(&mut previews, &grid, 1280, 800).unwrap();
         worker.ready = true;
@@ -445,7 +671,9 @@ mod tests {
         assert_eq!(gallery_worker::decode(&bytes[..len]), Some(Message::Stop { generation }));
         worker.accepted();
         let len = worker.next(&mut bytes).unwrap().unwrap();
-        assert!(matches!(gallery_worker::decode(&bytes[..len]), Some(Message::StartSd { generation: next, .. }) if next > generation));
+        assert!(
+            matches!(gallery_worker::decode(&bytes[..len]), Some(Message::StartSd { generation: next, .. }) if next > generation)
+        );
     }
 
     #[test]
@@ -461,12 +689,12 @@ mod tests {
         assert_eq!(previews.fail(8, 1, -3), Ok(false));
         assert_eq!(previews.fail(7, 1, -3), Ok(true));
         assert_eq!(previews.error(0), Some(-3));
-        assert_eq!(previews.image(0).unwrap().pixels, [1, 2, 3, 4]);
+        assert_eq!(&*previews.image(0).unwrap().pixels, &[1, 2, 3, 4]);
         let retry = Frame { sequence: 3, ..first };
         send(&mut previews, 7, Request::Begin(retry)).unwrap();
         send(&mut previews, 7, Request::Write { frame: retry, offset: 0, data: &[5, 6, 7, 8] }).unwrap();
         send(&mut previews, 7, Request::Publish(retry)).unwrap();
         assert_eq!(previews.error(0), None);
-        assert_eq!(previews.image(0).unwrap().pixels, [5, 6, 7, 8]);
+        assert_eq!(&*previews.image(0).unwrap().pixels, &[5, 6, 7, 8]);
     }
 }

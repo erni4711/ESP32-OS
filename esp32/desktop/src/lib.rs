@@ -862,8 +862,6 @@ pub fn anwendungen() -> Vec<shell::Anwendung> {
     let a = |programm, titel, titel_de, symbol, auf_desktop| shell::Anwendung { programm, titel, titel_de, symbol, auf_desktop };
     let mut v = vec![a("info", "Info", "Info", 113, true), a("dateimanager", "Files", "Dateien", 0, true), a("einstellungen", "Settings", "Einstellungen", 5, true), a("notizen", "Notes", "Notizen", 9, true), a("rechner", "Calculator", "Rechner", 4, true), a("uhr", "Clock", "Uhr", 119, true), a("kalender", "Calendar", "Kalender", 52, true), a("musik", "Music", "Musik", 65, true), a("wetter", "Weather", "Wetter", 128, true), a("appstore", "App store", "App-Store", 50, false)];
     v.push(a("apps", "Storage apps", "Apps vom Speicher", 50, false));
-    #[cfg(feature = "experimental-hati-eapps")]
-    v.push(a("@hati-desktop", "HATi Desktop", "HATi Desktop", 131, true));
     if cfg!(target_pointer_width = "32") {
         if konfig::BROWSER_AKTIV.load(core::sync::atomic::Ordering::Relaxed) {
             v.push(a("browser", "Browser", "Browser", 125, true));

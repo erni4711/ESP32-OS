@@ -16,7 +16,7 @@ const OPEN_FAILURE: u8 = 77;
 const START_HA: u8 = 92;
 const FULLSCREEN_HA: u8 = 93;
 const SD_HEADER: usize = 22;
-pub const MAX_PREVIEW_PIXELS: usize = 30_000;
+pub const MAX_PREVIEW_PIXELS: usize = 1280 * 800;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AppKind { Gallery, Camera }

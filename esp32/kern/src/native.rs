@@ -25,6 +25,9 @@ pub const CAP_HTTPS_LISTENER: u32 = 13;
 pub const CAP_SD_MEDIA: u32 = 14;
 pub const CAP_AUDIO: u32 = 16;
 pub const CAP_PARTIAL_REDRAW: u32 = 17;
+pub const CAP_IMAGE_BUFFER: u32 = 18;
+pub const CAP_HARDWARE_JPEG: u32 = 19;
+pub const CAP_SINGLE_FRAMEBUFFER: u32 = 20;
 const MAX_IO: usize = 64 * 1024;
 const MAX_TEXT: usize = 4096;
 
@@ -80,6 +83,21 @@ pub struct ClockInterface {
     pub version: u32,
     pub struct_size: u32,
     pub monotonic_ns: extern "C" fn() -> u64,
+}
+
+#[repr(C)]
+pub struct ImageBufferInterface {
+    pub version: u32,
+    pub struct_size: u32,
+    pub allocate: extern "C" fn(u32) -> *mut c_void,
+    pub release: unsafe extern "C" fn(*mut c_void) -> i32,
+}
+
+#[repr(C)]
+pub struct HardwareJpegInterface {
+    pub version: u32,
+    pub struct_size: u32,
+    pub decode: unsafe extern "C" fn(*const u8, u32, *mut u32, u32, u32, u32) -> i32,
 }
 
 #[repr(C)]
@@ -180,6 +198,13 @@ pub struct PartialRedrawInterface {
     pub version: u32,
     pub struct_size: u32,
     pub begin: extern "C" fn() -> i32,
+}
+
+#[repr(C)]
+pub struct SingleFramebufferInterface {
+    pub version: u32,
+    pub struct_size: u32,
+    pub enable: extern "C" fn() -> i32,
 }
 
 #[repr(C)]
@@ -331,6 +356,21 @@ pub struct FontMetricsInterface {
 }
 
 #[repr(C)]
+pub struct FontMetricsInterfaceV2 {
+    pub base: FontMetricsInterface,
+    pub glyph: unsafe extern "C" fn(*const c_void, u32, *mut FontGlyph, *mut u8, u32, u32) -> i32,
+}
+
+#[repr(C)]
+pub struct FontGlyph {
+    pub advance: u32,
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct FontInfo {
     pub size: u32,
@@ -466,6 +506,11 @@ static PARTIAL_REDRAW: PartialRedrawInterface = PartialRedrawInterface {
     version: 1,
     struct_size: core::mem::size_of::<PartialRedrawInterface>() as u32,
     begin: partial_redraw,
+};
+static SINGLE_FRAMEBUFFER: SingleFramebufferInterface = SingleFramebufferInterface {
+    version: 1,
+    struct_size: core::mem::size_of::<SingleFramebufferInterface>() as u32,
+    enable: single_framebuffer,
 };
 static PROCESS: ProcessInterface = ProcessInterface {
     version: 1,
@@ -615,6 +660,16 @@ static FONT_METRICS: FontMetricsInterface = FontMetricsInterface {
     draw_clipped: font_draw_clipped,
     info: font_info,
 };
+static FONT_METRICS_V2: FontMetricsInterfaceV2 = FontMetricsInterfaceV2 {
+    base: FontMetricsInterface {
+        version: 2,
+        struct_size: core::mem::size_of::<FontMetricsInterfaceV2>() as u32,
+        measure: font_measure,
+        draw_clipped: font_draw_clipped,
+        info: font_info,
+    },
+    glyph: font_glyph,
+};
 static IPC: IpcInterface = IpcInterface {
     version: 1,
     struct_size: core::mem::size_of::<IpcInterface>() as u32,
@@ -705,11 +760,60 @@ pub static API: Api = Api {
     get_interface,
 };
 
+static IMAGE_BUFFER: ImageBufferInterface = ImageBufferInterface {
+    version: 1,
+    struct_size: core::mem::size_of::<ImageBufferInterface>() as u32,
+    allocate: image_buffer_allocate,
+    release: image_buffer_release,
+};
+
+static HARDWARE_JPEG: HardwareJpegInterface = HardwareJpegInterface {
+    version: 1,
+    struct_size: core::mem::size_of::<HardwareJpegInterface>() as u32,
+    decode: hardware_jpeg_decode,
+};
+
+unsafe extern "C" fn hardware_jpeg_decode(
+    bytes: *const u8, length: u32, pixels: *mut u32, count: u32, width: u32, height: u32,
+) -> i32 {
+    if bytes.is_null() || pixels.is_null() || !pixels.is_aligned() || length == 0 || length > 512 * 1024
+        || width == 0 || height == 0 || width.checked_mul(height) != Some(count) || count > 1024 * 1024
+    {
+        return invalid("invalid hardware JPEG buffers");
+    }
+    prozess::geschuetzt(|| {
+        if prozess::eigene_pid().is_none() { return invalid("hardware JPEG requires a process"); }
+        // SAFETY: native applications must supply readable input and an exclusive output allocation.
+        let input = unsafe { core::slice::from_raw_parts(bytes, length as usize) };
+        let output = unsafe { core::slice::from_raw_parts_mut(pixels, count as usize) };
+        crate::native_jpeg::decode(input, output, width, height)
+    })
+}
+
+extern "C" fn image_buffer_allocate(size: u32) -> *mut c_void {
+    let pointer: *mut c_void = prozess::geschuetzt(|| {
+        let Some(pid) = prozess::eigene_pid() else { return core::ptr::null_mut() };
+        crate::native_image_buffer::allocate(pid, size as usize).cast()
+    });
+    if pointer.is_null() { sys::debug_text("Native app: image buffer allocation failed"); }
+    pointer
+}
+
+unsafe extern "C" fn image_buffer_release(pointer: *mut c_void) -> i32 {
+    prozess::geschuetzt(|| {
+        let Some(pid) = prozess::eigene_pid() else { return invalid("image buffer release requires a process") };
+        if crate::native_image_buffer::release(pid, pointer.cast()) { 0 }
+        else { invalid("invalid image buffer") }
+    })
+}
+
 #[cfg(target_pointer_width = "32")]
 const _: () = {
     assert!(core::mem::offset_of!(Api, font_load) == 52);
     assert!(core::mem::offset_of!(Api, get_interface) == 64);
     assert!(core::mem::size_of::<Api>() == 68);
+    assert!(core::mem::size_of::<FontGlyph>() == 20);
+    assert!(core::mem::size_of::<FontMetricsInterfaceV2>() == 24);
     assert!(core::mem::size_of::<IpcMessage>() == 20);
     assert!(core::mem::size_of::<IpcInterface>() == 40);
     assert!(core::mem::size_of::<WallClockInterface>() == 16);
@@ -720,6 +824,9 @@ const _: () = {
     assert!(core::mem::size_of::<AudioInterfaceV3>() == 16);
     assert!(core::mem::size_of::<AudioInterfaceV4>() == 20);
     assert!(core::mem::size_of::<PartialRedrawInterface>() == 12);
+    assert!(core::mem::size_of::<SingleFramebufferInterface>() == 12);
+    assert!(core::mem::size_of::<ImageBufferInterface>() == 16);
+    assert!(core::mem::size_of::<HardwareJpegInterface>() == 12);
     assert!(core::mem::size_of::<DeviceInterface>() == 16);
     assert!(core::mem::size_of::<Rgb565Interface>() == 12);
     assert!(core::mem::size_of::<ProcessInterface>() == 20);
@@ -966,6 +1073,15 @@ extern "C" fn partial_redraw() -> i32 {
     if prozess::eigene_pid().is_none() { return invalid("partial redraw requires a process"); }
     sys::neuzeichnen(3);
     0
+}
+
+extern "C" fn single_framebuffer() -> i32 {
+    match sys::einzelbild_anmelden() {
+        Ok(()) => 0,
+        Err(crate::fenster::DirektZielFehler::NichtAktiv) => UNSUPPORTED,
+        Err(crate::fenster::DirektZielFehler::BereitsBelegt) => crate::native_ipc::BUSY,
+        Err(_) => invalid("invalid single framebuffer"),
+    }
 }
 
 extern "C" fn rectangle(x: i32, y: i32, width: u32, height: u32, color: u32) -> i32 {
@@ -1819,6 +1935,35 @@ unsafe extern "C" fn font_info(font: *const c_void, output: *mut FontInfo) -> i3
     }
 }
 
+unsafe extern "C" fn font_glyph(
+    font: *const c_void, character: u32, info: *mut FontGlyph, pixels: *mut u8, capacity: u32, stride: u32,
+) -> i32 {
+    if info.is_null() || !info.is_aligned() || capacity > 65536
+        || (capacity != 0 && pixels.is_null()) || (pixels.is_null() && stride != 0)
+    {
+        return invalid("invalid font glyph output");
+    }
+    let Some(character) = char::from_u32(character) else { return invalid("invalid font glyph character") };
+    let (pid, id) = match font_key(font) { Ok(key) => key, Err(code) => return code };
+    let output = if pixels.is_null() {
+        None
+    } else {
+        Some((unsafe { core::slice::from_raw_parts_mut(pixels, capacity as usize) }, stride as usize))
+    };
+    match crate::native_font_cache::with_font(pid, id, |font| font.glyph_alpha(character, output)) {
+        Ok(glyph) => {
+            unsafe { info.write(FontGlyph {
+                advance: glyph.advance, width: glyph.width, height: glyph.height, x: glyph.x, y: glyph.y,
+            }) };
+            0
+        }
+        Err(code) => {
+            sys::debug_text(&format!("Native app: font glyph failed ({code})"));
+            code
+        }
+    }
+}
+
 fn https_status(result: Result<(), i32>) -> i32 {
     match result {
         Ok(()) => 0,
@@ -2018,6 +2163,7 @@ unsafe extern "C" fn get_interface(id: u32, version: u32, output: *mut *const c_
         (CAP_CLOCK, 1) => core::ptr::from_ref(&CLOCK).cast(),
         (CAP_CLOCK, 2) => core::ptr::from_ref(&CLOCK_V2).cast(),
         (CAP_FONT_METRICS, 1) => core::ptr::from_ref(&FONT_METRICS).cast(),
+        (CAP_FONT_METRICS, 2) => core::ptr::from_ref(&FONT_METRICS_V2).cast(),
         (CAP_IPC, 1) => core::ptr::from_ref(&IPC).cast(),
         (CAP_IPC, 2) => core::ptr::from_ref(&IPC_V2).cast(),
         (CAP_IPC, 3) => core::ptr::from_ref(&IPC_V3).cast(),
@@ -2034,6 +2180,9 @@ unsafe extern "C" fn get_interface(id: u32, version: u32, output: *mut *const c_
         (CAP_AUDIO, 3) => core::ptr::from_ref(&AUDIO_V3).cast(),
         (CAP_AUDIO, 4) => core::ptr::from_ref(&AUDIO_V4).cast(),
         (CAP_PARTIAL_REDRAW, 1) => core::ptr::from_ref(&PARTIAL_REDRAW).cast(),
+        (CAP_SINGLE_FRAMEBUFFER, 1) => core::ptr::from_ref(&SINGLE_FRAMEBUFFER).cast(),
+        (CAP_IMAGE_BUFFER, 1) => core::ptr::from_ref(&IMAGE_BUFFER).cast(),
+        (CAP_HARDWARE_JPEG, 1) if crate::native_jpeg::available() => core::ptr::from_ref(&HARDWARE_JPEG).cast(),
         (CAP_PROCESS, 1) => core::ptr::from_ref(&PROCESS).cast(),
         (CAP_TEXT_WEBSOCKET, 1) => core::ptr::from_ref(&TEXT_WEBSOCKET).cast(),
         (CAP_TEXT_WEBSOCKET, 2) if crate::native_async_websocket::available() =>
@@ -2084,6 +2233,18 @@ mod tests {
         let mut output = core::ptr::null();
         assert_eq!(unsafe { super::get_interface(super::CAP_AUDIO, 1, &mut output) }, super::UNSUPPORTED);
         assert!(output.is_null());
+    }
+
+    #[test]
+    fn glyph_interface_is_versioned_and_rejects_invalid_outputs() {
+        let mut output = core::ptr::null();
+        assert_eq!(unsafe { super::get_interface(super::CAP_FONT_METRICS, 2, &mut output) }, 0);
+        let table = unsafe { &*output.cast::<super::FontMetricsInterfaceV2>() };
+        assert_eq!(table.base.version, 2);
+        assert_eq!(table.base.struct_size as usize, core::mem::size_of::<super::FontMetricsInterfaceV2>());
+        let mut glyph = super::FontGlyph { advance: 0, width: 0, height: 0, x: 0, y: 0 };
+        assert_eq!(unsafe { (table.glyph)(core::ptr::null(), 0x110000, &mut glyph, core::ptr::null_mut(), 0, 0) }, super::INVALID_APP);
+        assert_eq!(unsafe { (table.glyph)(core::ptr::null(), 65, &mut glyph, core::ptr::null_mut(), 1, 0) }, super::INVALID_APP);
     }
 
     #[test]

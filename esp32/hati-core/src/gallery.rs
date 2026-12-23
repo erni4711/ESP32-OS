@@ -13,6 +13,9 @@ pub const MAX_MEDIA_ID_BYTES: usize = 1024;
 pub const MAX_SD_IMAGES: usize = 128;
 pub const MAX_MEDIA_DIRECTORIES: usize = 128;
 pub const MAX_MEDIA_IMAGES: usize = 4096;
+pub const MAX_CAMERAS: usize = 128;
+pub const MAX_SWITCHES: usize = 512;
+pub const MAX_CLIMATES: usize = 512;
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_STREAMED_JPEG_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_IMAGE_ENTITY_BYTES: usize = 512 * 1024;
@@ -39,6 +42,10 @@ pub const CATALOG_ENTER: u8 = 88;
 pub const CATALOG_UP: u8 = 89;
 pub const CATALOG_LOCATION: u8 = 90;
 pub const CATALOG_IMAGE_TITLE: u8 = 91;
+pub const CATALOG_CAMERA_START: u8 = 92;
+pub const CATALOG_SWITCH_START: u8 = 94;
+pub const CATALOG_ENTITY_NAME: u8 = 95;
+pub const CATALOG_CLIMATE_START: u8 = 96;
 const MEDIA_HEADER: usize = 13;
 
 pub fn encode_catalog_start(epoch: u64, root: &str, output: &mut [u8]) -> Option<usize> {
@@ -46,8 +53,8 @@ pub fn encode_catalog_start(epoch: u64, root: &str, output: &mut [u8]) -> Option
 }
 
 pub fn encode_catalog_start_op(op: u8, epoch: u64, root: &str, output: &mut [u8]) -> Option<usize> {
-    if !matches!(op, CATALOG_START | CATALOG_BROWSE_START) { return None; }
-    if epoch == 0 || !valid_media_id(root) { return None; }
+    if !matches!(op, CATALOG_START | CATALOG_BROWSE_START | CATALOG_CAMERA_START | CATALOG_SWITCH_START | CATALOG_CLIMATE_START) { return None; }
+    if epoch == 0 || if matches!(op, CATALOG_CAMERA_START | CATALOG_SWITCH_START | CATALOG_CLIMATE_START) { !root.is_empty() } else { !valid_media_id(root) } { return None; }
     let length = 12usize.checked_add(root.len())?;
     if length > crate::document_wire::MAX_FRAME { return None; }
     let out = output.get_mut(..length)?;
@@ -67,12 +74,13 @@ pub fn decode_catalog_start(frame: &[u8]) -> Option<(u64, &str)> {
 pub fn decode_catalog_start_op(frame: &[u8]) -> Option<(u8, u64, &str)> {
     if frame.len() < 12 || frame.len() > crate::document_wire::MAX_FRAME
         || frame[0] != crate::document_wire::VERSION
-        || !matches!(frame[1], CATALOG_START | CATALOG_BROWSE_START) { return None; }
+        || !matches!(frame[1], CATALOG_START | CATALOG_BROWSE_START | CATALOG_CAMERA_START | CATALOG_SWITCH_START | CATALOG_CLIMATE_START) { return None; }
     let epoch = u64::from_le_bytes(frame[2..10].try_into().ok()?);
     let length = usize::from(u16::from_le_bytes(frame[10..12].try_into().ok()?));
     if epoch == 0 || frame.len() != 12 + length { return None; }
     let root = core::str::from_utf8(&frame[12..]).ok()?;
-    valid_media_id(root).then_some((frame[1], epoch, root))
+    (if matches!(frame[1], CATALOG_CAMERA_START | CATALOG_SWITCH_START | CATALOG_CLIMATE_START) { root.is_empty() } else { valid_media_id(root) })
+        .then_some((frame[1], epoch, root))
 }
 
 pub fn encode_catalog_token(op: u8, epoch: u64, token: u32, output: &mut [u8]) -> Option<usize> {
@@ -132,7 +140,7 @@ pub fn encode_fetch_open(epoch: u64, catalog: u32, index: u32, output: &mut [u8]
 }
 
 pub fn encode_catalog_image_request(op: u8, epoch: u64, catalog: u32, index: u32, output: &mut [u8]) -> Option<usize> {
-    if !matches!(op, FETCH_OPEN | CATALOG_IMAGE_TITLE) { return None; }
+    if !matches!(op, FETCH_OPEN | CATALOG_IMAGE_TITLE | CATALOG_ENTITY_NAME) { return None; }
     if epoch == 0 || catalog == 0 || index as usize >= MAX_MEDIA_IMAGES { return None; }
     let out = output.get_mut(..18)?;
     out[..2].copy_from_slice(&[crate::document_wire::VERSION, op]);
@@ -149,7 +157,7 @@ pub fn decode_fetch_open(frame: &[u8]) -> Option<(u64, u32, u32)> {
 
 pub fn decode_catalog_image_request(frame: &[u8]) -> Option<(u8, u64, u32, u32)> {
     if frame.len() != 18 || frame[0] != crate::document_wire::VERSION
-        || !matches!(frame[1], FETCH_OPEN | CATALOG_IMAGE_TITLE) { return None; }
+        || !matches!(frame[1], FETCH_OPEN | CATALOG_IMAGE_TITLE | CATALOG_ENTITY_NAME) { return None; }
     let epoch = u64::from_le_bytes(frame[2..10].try_into().ok()?);
     let catalog = u32::from_le_bytes(frame[10..14].try_into().ok()?);
     let index = u32::from_le_bytes(frame[14..18].try_into().ok()?);
@@ -439,6 +447,15 @@ pub fn media_request(id: u64, request: MediaRequest, content_id: &str) -> Result
     Ok(output)
 }
 
+/// Services alone issues this request and filters the response before IPC.
+pub fn camera_states_request(id: u64) -> Result<String, Error> {
+    if id == 0 { return Err(Error::InvalidRequest); }
+    let mut output = String::new();
+    output.try_reserve_exact(48).map_err(|_| Error::NoMemory)?;
+    write!(output, r#"{{"id":{id},"type":"get_states"}}"#).map_err(|_| Error::InvalidRequest)?;
+    Ok(output)
+}
+
 /// Encode a media request for the current Desktop-owned HA inbox.
 pub fn encode_media(epoch: u64, request: MediaRequest, content_id: &str, output: &mut [u8]) -> Option<usize> {
     if epoch == 0 || !valid_request(request, content_id) {
@@ -498,6 +515,10 @@ impl<T: crate::document_client::Transport> MediaClient<T> {
 
     pub fn into_transport(self) -> T {
         self.transport
+    }
+
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
     }
 
     fn lease(&mut self, op: u8) -> Result<(), MediaClientError<T::Error>> {
@@ -581,6 +602,18 @@ impl<T: crate::document_client::Transport> MediaClient<T> {
         self.start_catalog_mode(CATALOG_BROWSE_START, epoch, root)
     }
 
+    pub fn start_cameras(&mut self, epoch: u64) -> Result<u32, MediaClientError<T::Error>> {
+        self.start_catalog_mode(CATALOG_CAMERA_START, epoch, "")
+    }
+
+    pub fn start_switches(&mut self, epoch: u64) -> Result<u32, MediaClientError<T::Error>> {
+        self.start_catalog_mode(CATALOG_SWITCH_START, epoch, "")
+    }
+
+    pub fn start_climates(&mut self, epoch: u64) -> Result<u32, MediaClientError<T::Error>> {
+        self.start_catalog_mode(CATALOG_CLIMATE_START, epoch, "")
+    }
+
     fn start_catalog_mode(&mut self, op: u8, epoch: u64, root: &str) -> Result<u32, MediaClientError<T::Error>> {
         let mut frame = [0; crate::document_wire::MAX_FRAME];
         let size = encode_catalog_start_op(op, epoch, root, &mut frame).ok_or(MediaClientError::Protocol)?;
@@ -643,14 +676,22 @@ impl<T: crate::document_client::Transport> MediaClient<T> {
     }
 
     pub fn catalog_image_title<'a>(&mut self, epoch: u64, token: u32, index: u32, name: &'a mut [u8]) -> Result<&'a str, MediaClientError<T::Error>> {
+        self.catalog_text(CATALOG_IMAGE_TITLE, epoch, token, index, name)
+    }
+
+    pub fn catalog_entity_name<'a>(&mut self, epoch: u64, token: u32, index: u32, name: &'a mut [u8]) -> Result<&'a str, MediaClientError<T::Error>> {
+        self.catalog_text(CATALOG_ENTITY_NAME, epoch, token, index, name)
+    }
+
+    fn catalog_text<'a>(&mut self, op: u8, epoch: u64, token: u32, index: u32, name: &'a mut [u8]) -> Result<&'a str, MediaClientError<T::Error>> {
         let mut frame = [0; 18];
-        let size = encode_catalog_image_request(CATALOG_IMAGE_TITLE, epoch, token, index, &mut frame).ok_or(MediaClientError::Protocol)?;
+        let size = encode_catalog_image_request(op, epoch, token, index, &mut frame).ok_or(MediaClientError::Protocol)?;
         let mut output = [0; crate::document_wire::MAX_FRAME];
         let size = self.transport.exchange(&frame[..size], &mut output).map_err(MediaClientError::Transport)?;
-        let (status, body) = crate::document_wire::decode_response(output.get(..size).ok_or(MediaClientError::Protocol)?, CATALOG_IMAGE_TITLE)
+        let (status, body) = crate::document_wire::decode_response(output.get(..size).ok_or(MediaClientError::Protocol)?, op)
             .ok_or(MediaClientError::Protocol)?;
         if status < 0 && body.is_empty() { return Err(MediaClientError::Remote(status)); }
-        if status != 0 || body.is_empty() || body.len() > 128 || body.len() > name.len() { return Err(MediaClientError::Protocol); }
+        if status != 0 || body.is_empty() || body.len() > 255 || body.len() > name.len() { return Err(MediaClientError::Protocol); }
         let title = core::str::from_utf8(body).map_err(|_| MediaClientError::Protocol)?;
         if title.chars().any(char::is_control) { return Err(MediaClientError::Protocol); }
         name[..body.len()].copy_from_slice(body);
@@ -1240,6 +1281,11 @@ mod tests {
             let mut client = MediaClient::new(Mock { status: 0, body: body.to_vec() });
             assert!(matches!(client.catalog_image_title(3, 5, 2, &mut output), Err(MediaClientError::Protocol)));
         }
+        let mut long_output = [0; 256];
+        let mut client = MediaClient::new(Mock { status: 0, body: alloc::vec![b'a'; 255] });
+        assert_eq!(client.catalog_image_title(3, 5, 2, &mut long_output).unwrap().len(), 255);
+        let mut client = MediaClient::new(Mock { status: 0, body: alloc::vec![b'a'; 256] });
+        assert!(matches!(client.catalog_image_title(3, 5, 2, &mut long_output), Err(MediaClientError::Protocol)));
         let mut client = MediaClient::new(Mock { status: -36, body: alloc::vec![] });
         assert!(matches!(client.catalog_image_title(3, 5, 2, &mut output), Err(MediaClientError::Remote(-36))));
     }

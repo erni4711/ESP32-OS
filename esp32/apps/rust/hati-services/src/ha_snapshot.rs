@@ -50,11 +50,7 @@ impl<T> Default for Snapshots<T> {
 
 impl<T: Transfer> Snapshots<T> {
     fn dispose(active: &mut Active<T>) -> Result<(), Error> {
-        if let Some(transfer) = active.transfer.take() {
-            transfer.release()
-        } else {
-            Ok(())
-        }
+        if let Some(transfer) = active.transfer.take() { transfer.release() } else { Ok(()) }
     }
 
     pub fn invalidate(&mut self, epoch: u64) -> Result<(), Error> {
@@ -107,7 +103,9 @@ impl<T: Transfer> Snapshots<T> {
             return Ok(());
         }
         if observation.status == StreamingHttpStatus::Complete {
-            if observation.http_status != Some(200) || ha::validate_initial_state(&active.bytes, &active.entity).is_err() {
+            if observation.http_status != Some(200)
+                || ha::validate_initial_state(&active.bytes, &active.entity).is_err()
+            {
                 return Err(Error::INVALID);
             }
             Self::dispose(active)?;

@@ -9,6 +9,8 @@ esp32os_app::entry!(run);
 
 fn run(app: &esp32os_app::App<'_>, arguments: &str) -> esp32os_app::Result<()> {
     #[cfg(not(test))]
-    unsafe { ALLOCATOR.initialize(app)?; }
+    unsafe {
+        ALLOCATOR.initialize(app)?;
+    }
     hati_gallery::run(app, arguments)
 }

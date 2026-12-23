@@ -2,18 +2,119 @@
 
 use crate::dateimanager::startfehler;
 use kern::{datei, native, sprache::t, sys};
+use kolibri::dekoder::{self, Rgba};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub const ROOTS: [&str; 2] = ["/sys/apps", "/sd0/1/ESP32-OS/apps"];
 const MAX_APPS: usize = 64;
 const ROWS: usize = 3;
 const ROW_HEIGHT: i32 = 42;
 const FIRST_APP: u32 = 100;
+const DESKTOP_MAGIC: &[u8; 8] = b"EAPPDESK";
+const DESKTOP_FOOTER: usize = 16;
+const MAX_ICON_BYTES: usize = 16 * 1024;
+static DESKTOP_REFRESH: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct App {
     pub name: String,
     pub path: String,
     pub sd: bool,
+}
+
+pub struct DesktopApp {
+    pub path: String,
+    pub title: String,
+    pub icon: Rgba,
+}
+
+pub fn desktop_generation() -> u32 {
+    DESKTOP_REFRESH.load(Ordering::Acquire)
+}
+
+fn read_exact(path: &str, offset: u64, buf: &mut [u8]) -> Result<(), String> {
+    let (status, count) = datei::lesen(path, offset, buf);
+    if status != datei::OK || count as usize != buf.len() {
+        return Err(format!("read failed ({status}, {count}/{})", buf.len()));
+    }
+    Ok(())
+}
+
+fn icon_png_valid(data: &[u8]) -> bool {
+    if !data.starts_with(b"\x89PNG\r\n\x1a\n") { return false; }
+    let mut offset = 8usize;
+    let mut header = false;
+    let mut pixels = false;
+    while let Some(chunk) = data.get(offset..offset.saturating_add(12)) {
+        let length = u32::from_be_bytes(chunk[..4].try_into().unwrap()) as usize;
+        let Some(end) = offset.checked_add(12).and_then(|n| n.checked_add(length)) else { return false };
+        let Some(body) = data.get(offset + 8..end.saturating_sub(4)) else { return false };
+        let Some(checksum) = data.get(end.saturating_sub(4)..end) else { return false };
+        if kolibri::kodierer::crc32(&data[offset + 4..end - 4])
+            != u32::from_be_bytes(checksum.try_into().unwrap()) { return false; }
+        let kind = &chunk[4..8];
+        if !header {
+            if kind != b"IHDR" || body.len() != 13 || body[..8] != [0, 0, 0, 32, 0, 0, 0, 32] { return false; }
+            header = true;
+        } else if kind == b"IHDR" {
+            return false;
+        }
+        if kind == b"IDAT" { pixels = true; }
+        if kind == b"IEND" { return body.is_empty() && pixels && end == data.len(); }
+        offset = end;
+    }
+    false
+}
+
+fn desktop_metadata(path: &str) -> Result<Option<DesktopApp>, String> {
+    let mut info = [0u8; 40];
+    let status = datei::info(path, &mut info);
+    if status != datei::OK { return Err(format!("stat failed ({status})")); }
+    let size = u64::from_le_bytes(info[32..40].try_into().unwrap());
+    if size < DESKTOP_FOOTER as u64 { return Ok(None); }
+    let mut footer = [0u8; DESKTOP_FOOTER];
+    read_exact(path, size - DESKTOP_FOOTER as u64, &mut footer)?;
+    if &footer[..8] != DESKTOP_MAGIC { return Ok(None); }
+    let version = u32::from_le_bytes(footer[8..12].try_into().unwrap());
+    let length = u32::from_le_bytes(footer[12..16].try_into().unwrap()) as usize;
+    if version != 1 || !(3..=2 + 64 + MAX_ICON_BYTES).contains(&length)
+        || size > kern::native_image::MAX_FILE_SIZE as u64
+        || (length as u64 + DESKTOP_FOOTER as u64) > size
+    {
+        return Err("invalid desktop metadata length or version".into());
+    }
+    let mut magic = [0u8; 4];
+    read_exact(path, 0, &mut magic)?;
+    if &magic != b"\x7fELF" { return Err("desktop metadata is not attached to an ELF".into()); }
+    let mut data = vec![0; length];
+    read_exact(path, size - DESKTOP_FOOTER as u64 - length as u64, &mut data)?;
+    let name_len = u16::from_le_bytes(data[..2].try_into().unwrap()) as usize;
+    if name_len == 0 || name_len > 64 || 2 + name_len >= data.len() {
+        return Err("invalid desktop title length".into());
+    }
+    let title = std::str::from_utf8(&data[2..2 + name_len]).map_err(|_| "invalid desktop title")?;
+    if title.chars().any(|c| c.is_control()) { return Err("invalid desktop title".into()); }
+    let png = &data[2 + name_len..];
+    if png.len() > MAX_ICON_BYTES || !icon_png_valid(png) { return Err("invalid 32x32 PNG icon".into()); }
+    let (_, mut images) = dekoder::dekodieren(png).map_err(|e| format!("icon decode failed ({e:?})"))?;
+    let image = images.pop().ok_or("icon has no image")?;
+    if image.w != 32 || image.h != 32 { return Err("invalid icon dimensions".into()); }
+    Ok(Some(DesktopApp {
+        path: path.into(), title: title.into(),
+        icon: kolibri::libimg::skalieren(&image, 48, 48, true),
+    }))
+}
+
+pub fn desktop_apps() -> Result<Vec<DesktopApp>, String> {
+    let mut result = Vec::new();
+    for app in discover()? {
+        match desktop_metadata(&app.path) {
+            Ok(Some(app)) => result.push(app),
+            Ok(None) => {}
+            Err(error) => sys::debug_text(&format!("Desktop app {}: {error}", app.path)),
+        }
+    }
+    Ok(result)
 }
 
 /// Missing roots are normal; unavailable media and incomplete scans are errors.
@@ -88,6 +189,7 @@ fn refresh(apps: &mut Vec<App>, status: &mut String) {
     match discover() {
         Ok(found) => {
             *apps = found;
+            DESKTOP_REFRESH.fetch_add(1, Ordering::Release);
             *status = if apps.is_empty() {
                 t(
                     "Copy .eapp files to the apps folders (see SDK docs)",

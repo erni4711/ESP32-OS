@@ -29,8 +29,7 @@ fn main() {
     let streifen = kolibri::dekoder::dekodieren(&png).expect("icons32.png dekodieren").1.pop().expect("Bild");
     assert_eq!(streifen.w, 32, "Symbolstreifen 32 Bildpunkte breit");
     let streifen_n = (streifen.h / 32) as usize;
-    let hati = std::env::var_os("CARGO_FEATURE_EXPERIMENTAL_HATI_EAPPS").is_some();
-    let n = streifen_n + usize::from(hati);
+    let n = streifen_n;
     let aus = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     let mut blob = Vec::new();
     let mut tabelle = format!(
@@ -42,18 +41,6 @@ fn main() {
         let d = miniz_oxide::deflate::compress_to_vec(&roh, 10);
         tabelle.push_str(&format!("({}, {}), ", blob.len(), d.len()));
         blob.extend_from_slice(&d);
-    }
-    if hati {
-        assert_eq!(streifen_n, 131, "HATi icon index must follow the original strip");
-        let path = "daten/hati-icon.png";
-        println!("cargo:rerun-if-changed={path}");
-        let png = std::fs::read(path).expect("HATi icon");
-        let icon = kolibri::dekoder::dekodieren(&png).expect("HATi icon PNG").1.pop().expect("HATi image");
-        assert_eq!((icon.w, icon.h), (32, 32), "HATi icon dimensions");
-        let raw: Vec<u8> = icon.px.iter().flat_map(|p| p.to_le_bytes()).collect();
-        let compressed = miniz_oxide::deflate::compress_to_vec(&raw, 10);
-        tabelle.push_str(&format!("({}, {}), ", blob.len(), compressed.len()));
-        blob.extend_from_slice(&compressed);
     }
     tabelle.push_str("];\n/// Alle Symbole (rohes Deflate).\npub static SYMBOLE_BLOB: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/symbole.bin\"));\n");
     std::fs::write(aus.join("symbole.bin"), &blob).expect("symbole.bin");

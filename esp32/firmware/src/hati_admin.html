@@ -24,6 +24,9 @@
     @media (max-width: 760px) { .editor-layout { grid-template-columns: 1fr; } }
     .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .5rem; }
     .fields label { margin: 0; }
+    .tile-geometry { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .5rem; max-width: 22rem; }
+    .tile-geometry label { display: grid; grid-template-rows: 1fr auto; gap: .2rem; min-width: 0; margin: .5rem 0; font-size: .875rem; }
+    .tile-geometry input { min-width: 0; padding: .35rem .4rem; }
     .check { display: flex; align-items: center; gap: .5rem; }
     .check input { width: auto; }
     .tile-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); grid-template-rows: repeat(5, minmax(3.5rem, 1fr)); gap: .25rem; aspect-ratio: 7 / 4; }
@@ -125,16 +128,16 @@
       <select id="tile-list"></select>
       <button id="add-tile" type="button">Add tile</button>
       <div id="tile-editor" hidden>
-        <div class="fields">
-          <label for="tile-type">Type
-            <select id="tile-type">
-              <option value="0">Empty</option><option value="1">Sensor</option><option value="2">Scene</option><option value="4">Folder</option><option value="5">Switch / light</option>
-              <option value="7">Settings</option><option value="8">Home</option><option value="9">Clock</option><option value="10">Text</option>
-              <option value="12">Weather</option><option value="14">Energy</option><option value="15">Media</option>
-              <option value="16">Animation</option><option value="17">Climate</option><option value="18">Camera</option>
-              <option value="19">Cover</option><option value="20">Darts</option><option value="21">WLED</option><option value="22">Gallery</option>
-            </select>
-          </label>
+        <label for="tile-type">Type
+          <select id="tile-type">
+            <option value="0">Empty</option><option value="1">Sensor</option><option value="2">Scene</option><option value="4">Folder</option><option value="5">Switch / light</option>
+            <option value="7">Settings</option><option value="8">Home</option><option value="9">Clock</option><option value="10">Text</option>
+            <option value="12">Weather</option><option value="14">Energy</option><option value="15">Media</option>
+            <option value="16">Animation</option><option value="17">Climate</option><option value="18">Camera</option>
+            <option value="19">Cover</option><option value="20">Darts</option><option value="21">WLED</option><option value="22">Gallery</option>
+          </select>
+        </label>
+        <div class="tile-geometry">
           <label for="tile-col">Column (0–6)<input id="tile-col" type="number" min="0" max="6" required></label>
           <label for="tile-row">Row (0–4)<input id="tile-row" type="number" min="0" max="4" required></label>
           <label for="tile-width">Width<input id="tile-width" type="number" min="1" max="7" required></label>
@@ -182,6 +185,24 @@
           <label for="tile-gallery-interval">Slideshow interval (seconds)</label>
           <input id="tile-gallery-interval" type="number" min="1" max="86400">
           <p id="tile-gallery-ha-hint" class="hint">Home Assistant gallery tiles cannot yet be opened from Desktop. Gallery and Services support is experimental.</p>
+        </div>
+        <div id="tile-switch-fields" hidden>
+          <label for="tile-switch">Home Assistant switch or light</label>
+          <select id="tile-switch"></select>
+          <button id="refresh-switches" type="button">Refresh entities</button>
+          <p id="switch-status" class="hint" role="status" aria-live="polite"></p>
+        </div>
+        <div id="tile-climate-fields" hidden>
+          <label for="tile-climate">Home Assistant climate entity</label>
+          <select id="tile-climate"></select>
+          <button id="refresh-climates" type="button">Refresh entities</button>
+          <p id="climate-status" class="hint" role="status" aria-live="polite"></p>
+        </div>
+        <div id="tile-camera-fields" hidden>
+          <label for="tile-camera">Home Assistant camera</label>
+          <select id="tile-camera"></select>
+          <button id="refresh-cameras" type="button">Refresh cameras</button>
+          <p id="camera-status" class="hint" role="status" aria-live="polite"></p>
         </div>
         <div id="tile-entity-fields" hidden>
           <label for="tile-entity">Home Assistant entity ID</label>
@@ -269,6 +290,7 @@
     </section>
   </main>
 
+  <script src="hati_admin_camera.js"></script>
   <script src="hati_admin.js"></script>
 </body>
 </html>

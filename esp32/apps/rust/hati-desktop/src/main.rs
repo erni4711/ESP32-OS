@@ -4,28 +4,32 @@
 extern crate alloc;
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use esp32os_app::{
-    App, BUTTON_CLOSE, DeviceProperty, Error, EVENT_BUTTON, EVENT_IPC_READY, EVENT_REDRAW, EVENT_TIMEOUT, Event, IpcMessage, ProcessState, Result, WAIT_FOREVER,
+    App, BUTTON_CLOSE, DeviceProperty, EVENT_BUTTON, EVENT_IPC_READY, EVENT_REDRAW, EVENT_TIMEOUT, Error, Event,
+    IpcMessage, ProcessState, Result, WAIT_FOREVER,
 };
+#[cfg(test)]
+use hati_core::layout::layout_tiles;
 use hati_core::{
     desktop_lease::Client as LeaseClient,
     document_client::{Client, Transport},
     document_service::Document,
     folders::FolderList,
-    grid::{Grid, MAX_TILES},
     gallery,
     gallery_worker::{self, AppKind, Message as GalleryMessage},
+    grid::{Grid, MAX_TILES},
+    ha::{Command, EntityState, LightCommand},
+    ha_commands,
     ha_entity_driver::{EntityDriver, Error as EntityDriverError},
     ha_entity_set::QueueError,
     ha_events::{self, Connection},
     ha_subscriptions::ClientError as SubscriptionClientError,
-    ha::{Command, EntityState, LightCommand},
-    ha_commands,
     layout::{PositionedTile, TileRect},
-    tile::{navigation_target, tile_entity, visible_entities, wled_preset_entity, TILE_CAMERA, TILE_CLIMATE, TILE_CLOCK, TILE_DART, TILE_ENERGY, TILE_SCENE, TILE_SETTINGS, TILE_SWITCH, TILE_WEATHER, TILE_WLED},
+    tile::{
+        TILE_CAMERA, TILE_CLIMATE, TILE_CLOCK, TILE_DART, TILE_ENERGY, TILE_SCENE, TILE_SETTINGS, TILE_SWITCH,
+        TILE_WEATHER, TILE_WLED, navigation_target, tile_entity, visible_entities, wled_preset_entity,
+    },
 };
-use hati_ipc::{DocumentTransport, Events};
-#[cfg(test)]
-use hati_core::layout::layout_tiles;
+use hati_ipc::{DocumentTransport, Events, LvglScene};
 
 #[cfg(not(test))]
 #[global_allocator]
@@ -33,15 +37,15 @@ static ALLOCATOR: esp32os_app::AppAllocator = esp32os_app::AppAllocator::new();
 
 esp32os_app::entry!(run);
 
-#[cfg(test)]
-mod tests;
-mod visual;
-mod settings;
-mod gallery_preview;
 mod datetime;
 mod energy;
 mod energy_popup;
+mod gallery_preview;
 mod render;
+mod settings;
+#[cfg(test)]
+mod tests;
+mod visual;
 
 const CLOSE_BUTTON: u32 = 2;
 const TILE_BUTTON_BASE: u32 = 0x100;
@@ -56,18 +60,26 @@ struct StatusOverlay<'a> {
 
 impl<'a> StatusOverlay<'a> {
     fn new(text: &'a str, now: Option<u64>) -> Self {
-        Self { text, deadline: now.map(|now| now.saturating_add(STATUS_DURATION_NS)),
-            remaining_ms: 10_000, visible: true }
+        Self {
+            text,
+            deadline: now.map(|now| now.saturating_add(STATUS_DURATION_NS)),
+            remaining_ms: 10_000,
+            visible: true,
+        }
     }
 
     fn set(&mut self, text: &'a str, now: Option<u64>) -> bool {
-        if self.text == text { return false; }
+        if self.text == text {
+            return false;
+        }
         *self = Self::new(text, now);
         true
     }
 
     fn advance(&mut self, now: Option<u64>, elapsed_ms: u32) -> bool {
-        if !self.visible { return false; }
+        if !self.visible {
+            return false;
+        }
         self.remaining_ms = self.remaining_ms.saturating_sub(elapsed_ms);
         if self.deadline.zip(now).is_some_and(|(deadline, now)| now >= deadline)
             || (self.deadline.is_none() && self.remaining_ms == 0)
@@ -87,13 +99,15 @@ fn close_event(event: Event) -> bool {
     event.kind == EVENT_BUTTON && matches!(event.value, BUTTON_CLOSE | CLOSE_BUTTON)
 }
 
-struct PendingEvents {
+struct PendingEvents<'a> {
     close: bool,
     ui: VecDeque<Event>,
     service_peer: u32,
+    lvgl_peer: Option<u32>,
+    popup_scene: Option<(u32, LvglScene)>,
     live_changed: bool,
     wake_enabled: bool,
-    previews: gallery_preview::Previews,
+    previews: gallery_preview::Previews<'a>,
     preview_changed: bool,
     worker: Option<gallery_preview::Worker>,
     camera_worker: Option<gallery_preview::Worker>,
@@ -117,15 +131,18 @@ struct Fullscreen {
     status_error: bool,
 }
 
-impl PendingEvents {
+impl PendingEvents<'_> {
     fn configure_worker(&mut self, app: &App<'_>, kind: AppKind, grid: &Grid, width: i32, height: i32) -> Result<()> {
         let has_tiles = grid.tiles().iter().any(|tile| kind.settings(tile).is_ok());
-        let slot = match kind { AppKind::Gallery => &mut self.worker, AppKind::Camera => &mut self.camera_worker };
+        let slot = match kind {
+            AppKind::Gallery => &mut self.worker,
+            AppKind::Camera => &mut self.camera_worker,
+        };
         if slot.is_none() && has_tiles {
             match app.process().and_then(|process| process.launch(kind.path(), "--preview-worker")) {
                 Ok(pid) => *slot = Some(gallery_preview::Worker::for_kind(pid, kind)),
                 Err(error) => {
-                    app.log(&format!("HATi Desktop: {} worker launch failed ({})", kind.title(), error.0))?;
+                    app.log(&format!("HATi Panel: {} worker launch failed ({})", kind.title(), error.0))?;
                     self.previews.unavailable_tiles(grid, kind, error.0);
                     return Ok(());
                 }
@@ -134,8 +151,15 @@ impl PendingEvents {
         if let Some(worker) = slot.as_mut()
             && let Err(error) = worker.configure_append(&mut self.previews, grid, width, height)
         {
-            app.log(&format!("HATi Desktop: {} configuration failed: {error:?}", kind.title()))?;
-            self.previews.unavailable_tiles(grid, kind, Error::INVALID.0);
+            app.log(&format!("HATi Panel: {} configuration failed: {error:?}", kind.title()))?;
+            self.previews.unavailable_tiles(
+                grid,
+                kind,
+                match error {
+                    gallery_preview::Error::NoMemory => -30,
+                    _ => Error::INVALID.0,
+                },
+            );
         }
         Ok(())
     }
@@ -155,7 +179,7 @@ impl PendingEvents {
     }
 }
 
-impl Events for PendingEvents {
+impl Events for PendingEvents<'_> {
     fn ui(&mut self, event: Event) -> Result<()> {
         if close_event(event) {
             self.close = true;
@@ -167,13 +191,21 @@ impl Events for PendingEvents {
         if event.kind == EVENT_REDRAW && self.ui.iter().any(|queued| queued.kind == EVENT_REDRAW) {
             return Ok(());
         }
-        if self.ui.len() == 32 { return Err(Error::BUSY); }
+        if self.ui.len() == 32 {
+            return Err(Error::BUSY);
+        }
         self.ui.try_reserve(1).map_err(|_| Error(-30))?;
         self.ui.push_back(event);
         Ok(())
     }
 
     fn ipc(&mut self, message: IpcMessage, data: &[u8]) -> Result<()> {
+        if let Some(peer) = self.lvgl_peer && message.peer == peer {
+            if let Some(event) = hati_ipc::lvgl_event(peer, message, data)? {
+                self.ui(event)?;
+            }
+            return Ok(());
+        }
         match message.kind {
             esp32os_app::IPC_EVENT => {
                 if message.peer == self.service_peer && data == ha_events::NOTIFY {
@@ -186,8 +218,12 @@ impl Events for PendingEvents {
                     return Ok(());
                 }
                 if let Some(message_body) = gallery_worker::decode(data) {
-                    if let Some(worker) = self.worker.iter_mut().chain(self.camera_worker.iter_mut())
-                        .find(|worker| worker.pid == message.peer) {
+                    if let Some(worker) = self
+                        .worker
+                        .iter_mut()
+                        .chain(self.camera_worker.iter_mut())
+                        .find(|worker| worker.pid == message.peer)
+                    {
                         match message_body {
                             GalleryMessage::Ready => worker.ready = true,
                             GalleryMessage::Failure { generation, error }
@@ -200,8 +236,9 @@ impl Events for PendingEvents {
                                     self.preview_changed = true;
                                 }
                             }
-                            GalleryMessage::Selection { generation, index } if worker.opening(generation)
-                                && self.fullscreen.is_none() => {
+                            GalleryMessage::Selection { generation, index }
+                                if worker.opening(generation) && self.fullscreen.is_none() =>
+                            {
                                 self.selection = Some((message.peer, generation, index));
                             }
                             GalleryMessage::Selection { .. } => {}
@@ -210,8 +247,9 @@ impl Events for PendingEvents {
                     } else if let Some(fullscreen) = self.fullscreen.as_mut().filter(|full| full.pid == message.peer) {
                         match message_body {
                             GalleryMessage::Ready => fullscreen.ready = true,
-                            GalleryMessage::Selection { generation, index } if fullscreen.started
-                                && generation == fullscreen.generation => {
+                            GalleryMessage::Selection { generation, index }
+                                if fullscreen.started && generation == fullscreen.generation =>
+                            {
                                 fullscreen.index = index;
                                 fullscreen.acknowledge = true;
                             }
@@ -248,19 +286,159 @@ impl Events for PendingEvents {
 }
 
 trait DesktopTransport: Transport {
-    fn next_ui_event(&mut self, app: &App<'_>, timeout: u32) -> Result<Event> { app.event(timeout) }
-    fn has_pending_ui(&self) -> bool { false }
-    fn event_driven_live(&self) -> bool { false }
-    fn take_live_notification(&mut self) -> bool { false }
-    fn configure_previews(&mut self, _: &App<'_>, _: &Grid, _: i32, _: i32) -> Result<()> { Ok(()) }
-    fn poll_previews(&mut self, _: &App<'_>) -> Result<bool> { Ok(false) }
-    fn previews(&self) -> Option<&gallery_preview::Previews> { None }
-    fn open_preview(&mut self, _: usize) -> Result<()> { Ok(()) }
-    fn fullscreen_active(&self) -> bool { false }
+    fn draw_panel(
+        &mut self, renderer: &mut render::Renderer, app: &App<'_>, grid: Option<&Grid>, status: &str,
+        generation: u32, live: Option<&EntityDriver>, fonts: &visual::Fonts<'_>, battery: Option<i32>,
+        energy: Option<&energy::Energy>, minute: Option<i64>,
+    ) -> Result<()> {
+        renderer.draw(app, grid, status, generation, live, fonts, battery, self.previews(), energy, minute)
+    }
+    fn blank_panel(&mut self, renderer: &mut render::Renderer, app: &App<'_>, width: u32, height: u32) -> Result<()> {
+        renderer.blank(app, width, height)
+    }
+    fn draw_settings(&mut self, app: &App<'_>, popup: &mut settings::Popup, _: (u32, u32), status: &str, base: u32) -> Result<()> {
+        popup.draw(app, status, base)
+    }
+    fn draw_energy(&mut self, app: &App<'_>, popup: &energy_popup::Popup, _: (u32, u32), fonts: &visual::Fonts<'_>, base: u32) -> Result<()> {
+        popup.draw(app, fonts, base)
+    }
+    fn close_popup_scene(&mut self, _: &App<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn next_ui_event(&mut self, app: &App<'_>, timeout: u32) -> Result<Event> {
+        app.event(timeout)
+    }
+    fn has_pending_ui(&self) -> bool {
+        false
+    }
+    fn event_driven_live(&self) -> bool {
+        false
+    }
+    fn take_live_notification(&mut self) -> bool {
+        false
+    }
+    fn configure_previews(&mut self, _: &App<'_>, _: &Grid, _: i32, _: i32) -> Result<()> {
+        Ok(())
+    }
+    fn poll_previews(&mut self, _: &App<'_>) -> Result<bool> {
+        Ok(false)
+    }
+    fn previews(&self) -> Option<&dyn gallery_preview::PreviewAccess> {
+        None
+    }
+    fn open_preview(&mut self, _: usize) -> Result<()> {
+        Ok(())
+    }
+    fn fullscreen_active(&self) -> bool {
+        false
+    }
 }
 
-impl DesktopTransport for DocumentTransport<'_, PendingEvents> {
-    fn has_pending_ui(&self) -> bool { !self.events().ui.is_empty() }
+fn open_popup_scene(transport: &mut DocumentTransport<'_, PendingEvents<'_>>, app: &App<'_>, title: &str) -> Result<()> {
+    if transport.events().popup_scene.is_some() {
+        return Ok(());
+    }
+    let peer = transport.watch_lvgl_service()?;
+    transport.events_mut().lvgl_peer = Some(peer);
+    match LvglScene::open(transport, peer, title) {
+        Ok(scene) => {
+            transport.events_mut().popup_scene = Some((peer, scene));
+            Ok(())
+        }
+        Err(error) => {
+            transport.events_mut().lvgl_peer = None;
+            if let Err(cleanup) = transport.unwatch_lvgl_service(peer) {
+                app.log(&format!("HATi Panel: {title} scene open failed ({}), unwatch failed ({})", error.cause.0, cleanup.0))?;
+                return Err(cleanup);
+            }
+            Err(error.cause)
+        }
+    }
+}
+
+fn render_popup_frame(
+    app: &App<'_>,
+    transport: &mut DocumentTransport<'_, PendingEvents<'_>>,
+    scene: &LvglScene,
+    draw: impl FnOnce(&mut DocumentTransport<'_, PendingEvents<'_>>, &LvglScene) -> Result<()>,
+) -> Result<()> {
+    scene.begin_frame(transport).map_err(|error| error.cause)?;
+    let result = draw(transport, scene).and_then(|()| scene.present_frame(transport).map_err(|error| error.cause));
+    if let Err(error) = result {
+        if error == Error::CANCELLED && transport.events().close {
+            return Ok(());
+        }
+        if let Err(cleanup) = scene.abort_frame(transport) {
+            app.log(&format!("HATi Panel: popup frame failed ({}), abort failed ({})", error.0, cleanup.cause.0))?;
+            return Err(cleanup.cause);
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+impl DesktopTransport for DocumentTransport<'_, PendingEvents<'_>> {
+    fn draw_panel(
+        &mut self, renderer: &mut render::Renderer, app: &App<'_>, grid: Option<&Grid>, status: &str,
+        generation: u32, live: Option<&EntityDriver>, fonts: &visual::Fonts<'_>, battery: Option<i32>,
+        energy: Option<&energy::Energy>, minute: Option<i64>,
+    ) -> Result<()> {
+        match renderer.draw_lvgl(app, self, grid, status, generation, live, fonts, battery, energy, minute) {
+            Err(Error::CANCELLED) if self.events().close => Ok(()),
+            result => result,
+        }
+    }
+
+    fn blank_panel(&mut self, renderer: &mut render::Renderer, app: &App<'_>, _: u32, _: u32) -> Result<()> {
+        match renderer.blank_lvgl(app, self) {
+            Err(Error::CANCELLED) if self.events().close => Ok(()),
+            result => result,
+        }
+    }
+
+    fn draw_settings(&mut self, app: &App<'_>, popup: &mut settings::Popup, size: (u32, u32), status: &str, base: u32) -> Result<()> {
+        if self.events().popup_scene.is_some() && !popup.needs_lvgl_draw(size, status, base) {
+            return Ok(());
+        }
+        open_popup_scene(self, app, "Settings")?;
+        let (peer, scene) = self.events_mut().popup_scene.take().ok_or(Error::INVALID)?;
+        let result = render_popup_frame(app, self, &scene, |transport, scene| {
+            popup.draw_lvgl(transport, scene, size, status, base)
+        });
+        if result.is_err() { popup.invalidate(); }
+        self.events_mut().popup_scene = Some((peer, scene));
+        match result {
+            Err(Error::CANCELLED) if self.events().close => Ok(()),
+            result => result,
+        }
+    }
+
+    fn draw_energy(&mut self, app: &App<'_>, popup: &energy_popup::Popup, size: (u32, u32), _: &visual::Fonts<'_>, base: u32) -> Result<()> {
+        open_popup_scene(self, app, "Energy")?;
+        let (peer, scene) = self.events_mut().popup_scene.take().ok_or(Error::INVALID)?;
+        let result = render_popup_frame(app, self, &scene, |transport, scene| popup.draw_lvgl(transport, scene, size, base));
+        self.events_mut().popup_scene = Some((peer, scene));
+        match result {
+            Err(Error::CANCELLED) if self.events().close => Ok(()),
+            result => result,
+        }
+    }
+
+    fn close_popup_scene(&mut self, app: &App<'_>) -> Result<()> {
+        let Some((peer, scene)) = self.events_mut().popup_scene.take() else { return Ok(()) };
+        let result = if self.events().close { Ok(()) } else { scene.close(self).map_err(|error| error.cause) };
+        self.events_mut().lvgl_peer = None;
+        let unwatch = self.unwatch_lvgl_service(peer);
+        if let Err(error) = unwatch {
+            app.log(&format!("HATi Panel: popup scene unwatch failed ({})", error.0))?;
+        }
+        result?;
+        unwatch
+    }
+
+    fn has_pending_ui(&self) -> bool {
+        !self.events().ui.is_empty()
+    }
 
     fn next_ui_event(&mut self, app: &App<'_>, timeout: u32) -> Result<Event> {
         match self.events_mut().ui.pop_front() {
@@ -269,7 +447,9 @@ impl DesktopTransport for DocumentTransport<'_, PendingEvents> {
         }
     }
 
-    fn event_driven_live(&self) -> bool { self.events().wake_enabled }
+    fn event_driven_live(&self) -> bool {
+        self.events().wake_enabled
+    }
 
     fn take_live_notification(&mut self) -> bool {
         core::mem::take(&mut self.events_mut().live_changed)
@@ -285,13 +465,18 @@ impl DesktopTransport for DocumentTransport<'_, PendingEvents> {
 
     fn poll_previews(&mut self, app: &App<'_>) -> Result<bool> {
         for _ in 0..8 {
-            if !self.dispatch_one()? { break; }
+            match self.dispatch_one() {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(Error::CANCELLED) if self.events().close => return Ok(false),
+                Err(error) => return Err(error),
+            }
         }
         if let Some((generation, error)) = self.events_mut().gallery_notice.take() {
-            app.log(&format!("HATi Desktop: media preview {generation} failed ({error}); retrying"))?;
+            app.log(&format!("HATi Panel: media preview {generation} failed ({error}); retrying"))?;
         }
         if let Some(pid) = self.events_mut().worker_exited.take() {
-            app.log(&format!("HATi Desktop: media worker {pid} exited"))?;
+            app.log(&format!("HATi Panel: media worker {pid} exited"))?;
         }
         if let Some((worker_pid, generation, index)) = self.events_mut().selection.take()
             && self.events().worker_for(worker_pid).is_some_and(|worker| worker.opening(generation))
@@ -299,15 +484,26 @@ impl DesktopTransport for DocumentTransport<'_, PendingEvents> {
             let kind = self.events().worker_for(worker_pid).ok_or(Error::NO_PEER)?.kind;
             let result = app.process().and_then(|process| {
                 process.window_layer(false)?;
-                process.launch(kind.path(), "--fullscreen-worker")
+                process.launch(kind.path(), "--lvgl-fullscreen-worker")
             });
             match result {
-                Ok(pid) => self.events_mut().fullscreen = Some(Fullscreen {
-                    pid, worker_pid, generation, index, ready: false, watched: false, started: false,
-                    acknowledge: false, exited: false, failed: false, status_error: false,
-                }),
+                Ok(pid) => {
+                    self.events_mut().fullscreen = Some(Fullscreen {
+                        pid,
+                        worker_pid,
+                        generation,
+                        index,
+                        ready: false,
+                        watched: false,
+                        started: false,
+                        acknowledge: false,
+                        exited: false,
+                        failed: false,
+                        status_error: false,
+                    })
+                }
                 Err(error) => {
-                    app.log(&format!("HATi Desktop: {} fullscreen launch failed ({})", kind.title(), error.0))?;
+                    app.log(&format!("HATi Panel: {} fullscreen launch failed ({})", kind.title(), error.0))?;
                     app.process()?.window_layer(true)?;
                     if let Some(worker) = self.events_mut().worker_for_mut(worker_pid) {
                         worker.resume(generation, index).map_err(|_| Error::INVALID)?;
@@ -321,12 +517,20 @@ impl DesktopTransport for DocumentTransport<'_, PendingEvents> {
         if let Some(pid) = full_pid {
             match app.process().and_then(|process| process.status(pid)) {
                 Ok(ProcessState::Running) => {
-                    if let Some(full) = self.events_mut().fullscreen.as_mut() { full.status_error = false; }
+                    if let Some(full) = self.events_mut().fullscreen.as_mut() {
+                        full.status_error = false;
+                    }
                 }
-                Ok(_) => if let Some(full) = self.events_mut().fullscreen.as_mut() { full.exited = true; },
+                Ok(_) => {
+                    if let Some(full) = self.events_mut().fullscreen.as_mut() {
+                        full.exited = true;
+                    }
+                }
                 Err(error) if !self.events().fullscreen.as_ref().is_some_and(|full| full.status_error) => {
-                    app.log(&format!("HATi Desktop: media fullscreen status failed ({})", error.0))?;
-                    if let Some(full) = self.events_mut().fullscreen.as_mut() { full.status_error = true; }
+                    app.log(&format!("HATi Panel: media fullscreen status failed ({})", error.0))?;
+                    if let Some(full) = self.events_mut().fullscreen.as_mut() {
+                        full.status_error = true;
+                    }
                 }
                 Err(_) => {}
             }
@@ -341,47 +545,75 @@ impl DesktopTransport for DocumentTransport<'_, PendingEvents> {
             self.events_mut().preview_changed = true;
         } else {
             let action = self.events().fullscreen.as_ref().and_then(|full| {
-                if !full.ready || full.failed { None }
-                else if !full.watched { Some((full.pid, 0)) }
-                else if !full.started { Some((full.pid, 1)) }
-                else if full.acknowledge { Some((full.pid, 2)) }
-                else { None }
+                if !full.ready || full.failed {
+                    None
+                } else if !full.watched {
+                    Some((full.pid, 0))
+                } else if !full.started {
+                    Some((full.pid, 1))
+                } else if full.acknowledge {
+                    Some((full.pid, 2))
+                } else {
+                    None
+                }
             });
             if let Some((pid, action)) = action {
-                let result = (|| -> Result<()> { if action == 0 {
-                    app.ipc_with_peer_watch().and_then(|ipc| ipc.watch_peer(pid))
-                } else {
-                    let mut bytes = [0; esp32os_app::IPC_MAX_PAYLOAD];
-                    let full = self.events().fullscreen.as_ref().ok_or(Error::INVALID)?;
-                    let length = if action == 1 {
-                        self.events().worker_for(full.worker_pid).ok_or(Error::NO_PEER)?
-                            .fullscreen_start(full.generation, full.index, &mut bytes).map_err(|_| Error::INVALID)?
+                let result = (|| -> Result<()> {
+                    if action == 0 {
+                        app.ipc_with_peer_watch().and_then(|ipc| ipc.watch_peer(pid))
                     } else {
-                        gallery_worker::encode(GalleryMessage::Acknowledge { generation: full.generation }, &mut bytes)
+                        let mut bytes = [0; esp32os_app::IPC_MAX_PAYLOAD];
+                        let full = self.events().fullscreen.as_ref().ok_or(Error::INVALID)?;
+                        let length = if action == 1 {
+                            self.events()
+                                .worker_for(full.worker_pid)
+                                .ok_or(Error::NO_PEER)?
+                                .fullscreen_start(full.generation, full.index, &mut bytes)
+                                .map_err(|_| Error::INVALID)?
+                        } else {
+                            gallery_worker::encode(
+                                GalleryMessage::Acknowledge { generation: full.generation },
+                                &mut bytes,
+                            )
                             .ok_or(Error::INVALID)?
-                    };
-                    app.ipc()?.event(pid, &bytes[..length])
-                } })();
+                        };
+                        app.ipc()?.event(pid, &bytes[..length])
+                    }
+                })();
                 match result {
-                    Ok(()) => if let Some(full) = self.events_mut().fullscreen.as_mut() {
-                        match action { 0 => full.watched = true, 1 => full.started = true, _ => full.acknowledge = false }
-                    },
+                    Ok(()) => {
+                        if let Some(full) = self.events_mut().fullscreen.as_mut() {
+                            match action {
+                                0 => full.watched = true,
+                                1 => full.started = true,
+                                _ => full.acknowledge = false,
+                            }
+                        }
+                    }
                     Err(Error::BUSY) => {}
                     Err(error) => {
-                        app.log(&format!("HATi Desktop: media fullscreen IPC failed ({})", error.0))?;
-                        if let Some(full) = self.events_mut().fullscreen.as_mut() { full.failed = true; }
+                        app.log(&format!("HATi Panel: media fullscreen IPC failed ({})", error.0))?;
+                        if let Some(full) = self.events_mut().fullscreen.as_mut() {
+                            full.failed = true;
+                        }
                     }
                 }
             }
         }
         for kind in [AppKind::Gallery, AppKind::Camera] {
             let events = self.events_mut();
-            let slot = match kind { AppKind::Gallery => &mut events.worker, AppKind::Camera => &mut events.camera_worker };
+            let slot = match kind {
+                AppKind::Gallery => &mut events.worker,
+                AppKind::Camera => &mut events.camera_worker,
+            };
             let result = slot.as_mut().map_or(Ok(()), |worker| worker.poll(app));
             if let Err(error) = result {
-                app.log(&format!("HATi Desktop: {} worker unavailable ({})", kind.title(), error.0))?;
+                app.log(&format!("HATi Panel: {} worker unavailable ({})", kind.title(), error.0))?;
                 let events = self.events_mut();
-                let slot = match kind { AppKind::Gallery => &mut events.worker, AppKind::Camera => &mut events.camera_worker };
+                let slot = match kind {
+                    AppKind::Gallery => &mut events.worker,
+                    AppKind::Camera => &mut events.camera_worker,
+                };
                 if let Some(worker) = slot.take() {
                     events.previews.unavailable_owner(worker.pid, error.0);
                     events.previews.remove(worker.pid);
@@ -392,20 +624,30 @@ impl DesktopTransport for DocumentTransport<'_, PendingEvents> {
         Ok(core::mem::take(&mut self.events_mut().preview_changed))
     }
 
-    fn previews(&self) -> Option<&gallery_preview::Previews> {
+    fn previews(&self) -> Option<&dyn gallery_preview::PreviewAccess> {
         Some(&self.events().previews)
     }
 
     fn open_preview(&mut self, tile: usize) -> Result<()> {
         let events = self.events_mut();
-        if events.fullscreen.is_some() || events.worker.iter().chain(events.camera_worker.iter()).any(|worker| worker.busy()) {
+        if events.fullscreen.is_some()
+            || events.worker.iter().chain(events.camera_worker.iter()).any(|worker| worker.busy())
+        {
             return Err(Error::BUSY);
         }
-        events.worker.iter_mut().chain(events.camera_worker.iter_mut()).find(|worker| worker.has_tile(tile)).ok_or(Error::NO_PEER)?
-            .open(tile).map_err(|_| Error::INVALID)
+        events
+            .worker
+            .iter_mut()
+            .chain(events.camera_worker.iter_mut())
+            .find(|worker| worker.has_tile(tile))
+            .ok_or(Error::NO_PEER)?
+            .open(tile)
+            .map_err(|_| Error::INVALID)
     }
 
-    fn fullscreen_active(&self) -> bool { self.events().fullscreen.is_some() }
+    fn fullscreen_active(&self) -> bool {
+        self.events().fullscreen.is_some()
+    }
 }
 
 #[derive(Debug)]
@@ -431,9 +673,9 @@ fn load_folders<T: Transport>(transport: &mut T) -> core::result::Result<Option<
 
 fn log_load_error<E: core::fmt::Debug>(app: &App<'_>, error: &LoadError<E>) -> Result<()> {
     match error {
-        LoadError::Transfer(error) => app.log(&format!("HATi Desktop preview: document transfer failed: {error:?}")),
-        LoadError::InvalidGrid(error) => app.log(&format!("HATi Desktop preview: invalid grid: {error}")),
-        LoadError::InvalidFolders(error) => app.log(&format!("HATi Desktop preview: invalid folders: {error}")),
+        LoadError::Transfer(error) => app.log(&format!("HATi Panel preview: document transfer failed: {error:?}")),
+        LoadError::InvalidGrid(error) => app.log(&format!("HATi Panel preview: invalid grid: {error}")),
+        LoadError::InvalidFolders(error) => app.log(&format!("HATi Panel preview: invalid folders: {error}")),
     }
 }
 
@@ -442,17 +684,28 @@ fn is_unprotected(value: Option<&serde_json::Value>) -> bool {
 }
 
 fn navigation_allowed(tile: &serde_json::Value, target: u8, folders: Option<&FolderList>) -> bool {
-    if !is_unprotected(tile.get("folder_pin_enabled")) { return false; }
-    if target == 0 { return true; }
-    folders.and_then(|folders| folders.entries().iter().find(|folder| {
-        folder.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(target))
-    })).is_some_and(|folder| is_unprotected(folder.get("pin_enabled")))
+    if !is_unprotected(tile.get("folder_pin_enabled")) {
+        return false;
+    }
+    if target == 0 {
+        return true;
+    }
+    folders
+        .and_then(|folders| {
+            folders
+                .entries()
+                .iter()
+                .find(|folder| folder.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(target)))
+        })
+        .is_some_and(|folder| is_unprotected(folder.get("pin_enabled")))
 }
 
 fn fit_text(value: &str, width: i32) -> String {
     let mut result = String::new();
     for character in value.chars().take(width.saturating_sub(16).max(0) as usize / 8) {
-        if result.len() + character.len_utf8() > 4096 { break; }
+        if result.len() + character.len_utf8() > 4096 {
+            break;
+        }
         result.push(character);
     }
     result
@@ -499,9 +752,11 @@ fn draw(app: &App<'_>, grid: Option<&Grid>, status: &str, generation: u32) -> Re
 
 fn button_base(generation: u32) -> Result<u32> {
     let stride = MAX_TILES as u32 + settings::BUTTON_COUNT;
-    let base = generation.checked_mul(stride).and_then(|offset| TILE_BUTTON_BASE.checked_add(offset))
-        .ok_or(Error::INVALID)?;
-    if base.checked_add(stride - 1).is_none_or(|last| last > 0xFFFFFF) { return Err(Error::INVALID); }
+    let base =
+        generation.checked_mul(stride).and_then(|offset| TILE_BUTTON_BASE.checked_add(offset)).ok_or(Error::INVALID)?;
+    if base.checked_add(stride - 1).is_none_or(|last| last > 0xFFFFFF) {
+        return Err(Error::INVALID);
+    }
     Ok(base)
 }
 
@@ -510,15 +765,27 @@ fn settings_button_base(generation: u32) -> Result<u32> {
 }
 
 fn draw_live(
-    app: &App<'_>, grid: Option<&Grid>, status: &str, generation: u32, live: Option<&EntityDriver>, fonts: &visual::Fonts<'_>,
-    battery: Option<i32>, previews: Option<&gallery_preview::Previews>, energy: Option<&energy::Energy>,
+    app: &App<'_>,
+    grid: Option<&Grid>,
+    status: &str,
+    generation: u32,
+    live: Option<&EntityDriver>,
+    fonts: &visual::Fonts<'_>,
+    battery: Option<i32>,
+    previews: Option<&dyn gallery_preview::PreviewAccess>,
+    energy: Option<&energy::Energy>,
 ) -> Result<()> {
     render::Renderer::new().draw(app, grid, status, generation, live, fonts, battery, previews, energy, None)
 }
 
 fn draw_tile(
-    app: &App<'_>, tile: PositionedTile<'_>, button: Option<u32>, live: Option<&EntityDriver>,
-    fonts: &visual::Fonts<'_>, battery: Option<i32>, previews: Option<&gallery_preview::Previews>,
+    app: &dyn visual::Surface,
+    tile: PositionedTile<'_>,
+    button: Option<u32>,
+    live: Option<&EntityDriver>,
+    fonts: &visual::Fonts<'_>,
+    battery: Option<i32>,
+    previews: Option<&dyn gallery_preview::PreviewAccess>,
     energy: Option<&energy::Energy>,
 ) -> Result<()> {
     let rect = tile.rect;
@@ -527,16 +794,29 @@ fn draw_tile(
     let auxiliary = live.and_then(|live| tile_aux_state(tile.data, live));
     let hourly = if tile.data.get("type").and_then(serde_json::Value::as_i64) == Some(TILE_WEATHER) {
         live.and_then(|live| live.get("sensor.owm_onecall_hourly").ok()??.state())
-    } else { None };
-    visual::tile_live(app, fonts, rect, tile.data, button, state, auxiliary, hourly,
-        energy.and_then(|energy| energy.get(tile.data)))?;
+    } else {
+        None
+    };
+    visual::tile_live(
+        app,
+        fonts,
+        rect,
+        tile.data,
+        button,
+        state,
+        auxiliary,
+        hourly,
+        energy.and_then(|energy| energy.get(tile.data)),
+    )?;
     if tile.data.get("type").and_then(serde_json::Value::as_i64) == Some(TILE_CLOCK) {
         visual::clock(app, fonts, rect, tile.data, battery)?;
     }
     if let Some(image) = previews.and_then(|previews| previews.image(tile.index)) {
-        draw_preview(app, rect, image)?;
+        app.image(rect, tile.index, &image)?;
     }
-    if is_settings { visual::settings_battery(app, fonts, rect, tile.data, battery)?; }
+    if is_settings {
+        visual::settings_battery(app, fonts, rect, tile.data, battery)?;
+    }
     let kind = tile.data.get("type").and_then(serde_json::Value::as_i64);
     if matches!(kind, Some(gallery::TILE_GALLERY | TILE_CAMERA)) {
         let app_kind = if kind == Some(TILE_CAMERA) { AppKind::Camera } else { AppKind::Gallery };
@@ -544,13 +824,24 @@ fn draw_tile(
         let error = previews.and_then(|previews| previews.error(tile.index));
         let parsed = app_kind.settings(tile.data);
         let label = if let Some(error) = error {
-            if error == Error::UNSUPPORTED.0 { Some(String::from("Unsupported image")) }
-            else { Some(format!("{name} error ({error})")) }
+            if previews.is_some_and(|previews| previews.memory_error(tile.index)) {
+                Some(format!("Preview memory error ({error})"))
+            } else if error == Error::UNSUPPORTED.0 {
+                Some(String::from("Unsupported image"))
+            } else {
+                Some(format!("{name} error ({error})"))
+            }
         } else if parsed.is_err() {
-            Some(String::from(if app_kind == AppKind::Camera { "Invalid camera settings" } else { "Invalid gallery settings" }))
+            Some(String::from(if app_kind == AppKind::Camera {
+                "Invalid camera settings"
+            } else {
+                "Invalid gallery settings"
+            }))
         } else if app_kind == AppKind::Camera && previews.and_then(|previews| previews.image(tile.index)).is_none() {
             Some(String::from("Loading camera"))
-        } else { None };
+        } else {
+            None
+        };
         if let Some(label) = label.filter(|_| rect.width >= 24 && rect.height >= 20) {
             let label = fit_text(&label, rect.width);
             app.text(rect.x + 4, rect.y + 4, 0xFFB0A0, &label)?;
@@ -559,37 +850,120 @@ fn draw_tile(
     Ok(())
 }
 
-fn draw_preview(app: &App<'_>, rect: TileRect, image: &hati_core::gallery_frame::Image) -> Result<()> {
-    let width = u32::from(image.frame.width);
-    let height = u32::from(image.frame.height);
-    if rect.width <= 0 || rect.height <= 0 || width > rect.width as u32 || height > rect.height as u32 {
+fn preview_bounds(rect: TileRect, frame: hati_core::gallery_frame::Frame) -> Result<TileRect> {
+    let width = u32::from(frame.width);
+    let height = u32::from(frame.height);
+    if rect.width <= 0
+        || rect.height <= 0
+        || width == 0
+        || height == 0
+        || width > rect.width as u32
+        || height > rect.height as u32
+    {
         return Err(Error::INVALID);
     }
-    let row_bytes = width as usize * 2;
-    if row_bytes == 0 || row_bytes > 65536 || image.pixels.len() != row_bytes * height as usize {
+    let (target_width, target_height) =
+        if u64::from(rect.width as u32) * u64::from(height) <= u64::from(rect.height as u32) * u64::from(width) {
+            (rect.width as u32, (u64::from(height) * rect.width as u64 / u64::from(width)).max(1) as u32)
+        } else {
+            ((u64::from(width) * rect.height as u64 / u64::from(height)).max(1) as u32, rect.height as u32)
+        };
+    Ok(TileRect {
+        x: rect.x + (rect.width - target_width as i32) / 2,
+        y: rect.y + (rect.height - target_height as i32) / 2,
+        width: target_width as i32,
+        height: target_height as i32,
+    })
+}
+
+fn replace_preview<B: core::ops::Deref<Target = [u8]>>(
+    app: &App<'_>,
+    tile: PositionedTile<'_>,
+    old: hati_core::gallery_frame::Frame,
+    image: &hati_core::gallery_frame::Image<B>,
+) -> Result<()> {
+    let before = preview_bounds(tile.rect, old)?;
+    let after = preview_bounds(tile.rect, image.frame)?;
+    let top = after.y.clamp(before.y, before.y + before.height);
+    let bottom = (after.y + after.height).clamp(before.y, before.y + before.height);
+    let left = after.x.clamp(before.x, before.x + before.width);
+    let right = (after.x + after.width).clamp(before.x, before.x + before.width);
+    for area in [
+        TileRect { x: before.x, y: before.y, width: before.width, height: top - before.y },
+        TileRect { x: before.x, y: bottom, width: before.width, height: before.y + before.height - bottom },
+        TileRect { x: before.x, y: top, width: left - before.x, height: bottom - top },
+        TileRect { x: right, y: top, width: before.x + before.width - right, height: bottom - top },
+    ] {
+        visual::restore_preview_area(app, tile.rect, area, tile.data)?;
+    }
+    draw_preview(app, tile.rect, image)
+}
+
+fn draw_preview<B: core::ops::Deref<Target = [u8]>>(
+    app: &App<'_>,
+    rect: TileRect,
+    image: &hati_core::gallery_frame::Image<B>,
+) -> Result<()> {
+    let width = u32::from(image.frame.width);
+    let height = u32::from(image.frame.height);
+    let target = preview_bounds(rect, image.frame)?;
+    let (target_width, target_height) = (target.width as u32, target.height as u32);
+    let source_row_bytes = width as usize * 2;
+    if source_row_bytes.checked_mul(height as usize) != Some(image.pixels.len()) {
+        return Err(Error::INVALID);
+    }
+    let row_bytes = target_width as usize * 2;
+    if row_bytes > 65536 {
         return Err(Error::INVALID);
     }
     let rows = (65536 / row_bytes).max(1);
-    let x = rect.x + (rect.width - width as i32) / 2;
-    let y = rect.y + (rect.height - height as i32) / 2;
-    for (index, chunk) in image.pixels.chunks(row_bytes * rows).enumerate() {
-        app.draw_rgb565(x, y + (index * rows) as i32, width, (chunk.len() / row_bytes) as u32, chunk)?;
+    let (x, y) = (target.x, target.y);
+    if (target_width, target_height) == (width, height) {
+        for (index, chunk) in image.pixels.chunks(row_bytes * rows).enumerate() {
+            app.draw_rgb565(x, y + (index * rows) as i32, width, (chunk.len() / row_bytes) as u32, chunk)?;
+        }
+        return Ok(());
+    }
+    let mut batch = Vec::new();
+    batch.try_reserve_exact(row_bytes * rows.min(target_height as usize)).map_err(|_| Error(-30))?;
+    for output_y in 0..target_height {
+        let source_y = (u64::from(output_y) * u64::from(height) / u64::from(target_height)) as usize;
+        let source = &image.pixels[source_y * source_row_bytes..(source_y + 1) * source_row_bytes];
+        let mut source_x = 0usize;
+        let mut remainder = 0u32;
+        for _ in 0..target_width {
+            batch.extend_from_slice(&source[source_x * 2..source_x * 2 + 2]);
+            remainder += width;
+            if remainder >= target_width {
+                remainder -= target_width;
+                source_x += 1;
+            }
+        }
+        if batch.len() == row_bytes * rows || output_y + 1 == target_height {
+            let batch_rows = batch.len() / row_bytes;
+            app.draw_rgb565(x, y + (output_y + 1 - batch_rows as u32) as i32, target_width, batch_rows as u32, &batch)?;
+            batch.clear();
+        }
     }
     Ok(())
 }
 
 fn release_live_lease<T: Transport>(app: &App<'_>, transport: &mut T) -> Result<()>
-where T::Error: core::fmt::Debug {
+where
+    T::Error: core::fmt::Debug,
+{
     if let Err(error) = LeaseClient::new(transport).release() {
-        app.log(&format!("HATi Desktop preview: live session lease release failed: {error:?}"))?;
+        app.log(&format!("HATi Panel preview: live session lease release failed: {error:?}"))?;
     }
     Ok(())
 }
 
 fn cancel_energy<T: Transport>(app: &App<'_>, energy: &mut energy::Energy, transport: &mut T) -> Result<()>
-where T::Error: core::fmt::Debug {
+where
+    T::Error: core::fmt::Debug,
+{
     if let Err(error) = energy.cancel(transport) {
-        app.log(&format!("HATi Desktop: energy cancellation failed: {error:?}"))?;
+        app.log(&format!("HATi Panel: energy cancellation failed: {error:?}"))?;
         return Err(Error::IO);
     }
     Ok(())
@@ -600,37 +974,59 @@ fn launch_dart(app: &App<'_>) -> Result<u32> {
     process.window_layer(false)?;
     let result = process.launch("/sys/apps/hatidart.eapp", "");
     if let Err(error) = result {
-        app.log(&format!("HATi Desktop: Dart launch failed ({})", error.0))?;
+        app.log(&format!("HATi Panel: Dart launch failed ({})", error.0))?;
         process.window_layer(true)?;
     }
     result
 }
 
 fn browse<T: DesktopTransport>(
-    app: &App<'_>, transport: &mut T, grid: Grid, live_enabled: bool,
+    app: &App<'_>,
+    transport: &mut T,
+    grid: Grid,
+    live_enabled: bool,
     close_requested: impl Fn(&T) -> bool,
 ) -> Result<()>
-where T::Error: core::fmt::Debug {
-    let (width, height) = app.fullscreen("HATi Desktop preview")?;
-    if width < 160 || height <= 48 { return Err(Error::INVALID); }
+where
+    T::Error: core::fmt::Debug,
+{
+    let (width, height) = app.fullscreen("HATi Panel")?;
+    if width < 160 || height <= 48 {
+        return Err(Error::INVALID);
+    }
     let mut energy = energy::Energy::new(&grid, width as i32, height as i32);
-    if !live_enabled { energy.disable(); }
+    if !live_enabled {
+        energy.disable();
+    }
     let result = browse_inner(app, transport, grid, live_enabled, close_requested, &mut energy);
+    let scene_cleanup = transport.close_popup_scene(app);
+    if let Err(error) = scene_cleanup {
+        app.log(&format!("HATi Panel: popup scene cleanup failed ({})", error.0))?;
+    }
     let cleanup = cancel_energy(app, &mut energy, transport);
-    if result.is_ok() { cleanup?; }
+    if result.is_ok() {
+        scene_cleanup?;
+        cleanup?;
+    }
     result
 }
 
 fn browse_inner<T: DesktopTransport>(
-    app: &App<'_>, transport: &mut T, mut grid: Grid, live_enabled: bool,
-    close_requested: impl Fn(&T) -> bool, energy: &mut energy::Energy,
+    app: &App<'_>,
+    transport: &mut T,
+    mut grid: Grid,
+    live_enabled: bool,
+    close_requested: impl Fn(&T) -> bool,
+    energy: &mut energy::Energy,
 ) -> Result<()>
-where T::Error: core::fmt::Debug {
+where
+    T::Error: core::fmt::Debug,
+{
     let fonts = visual::Fonts::load(app)?;
     let mut live_enabled = live_enabled;
     let mut folder = 0;
     let mut generation = 0;
-    let (screen_width, screen_height) = app.fullscreen("HATi Desktop preview")?;
+    let (screen_width, screen_height) = app.fullscreen("HATi Panel")?;
     if screen_width < 160 || screen_height <= 48 {
         return Err(Error::INVALID);
     }
@@ -639,7 +1035,8 @@ where T::Error: core::fmt::Debug {
     } else {
         Vec::new()
     };
-    let mut status = if live_enabled { "Waiting for Home Assistant" } else { "Live integration unavailable; navigation only" };
+    let mut status =
+        if live_enabled { "Waiting for Home Assistant" } else { "Live integration unavailable; navigation only" };
     let mut live_driver: Option<EntityDriver> = None;
     let mut live_dirty = true;
     let mut live_pending = false;
@@ -649,14 +1046,14 @@ where T::Error: core::fmt::Debug {
     let audio = match app.audio() {
         Ok(audio) => Some(audio),
         Err(error) => {
-            app.log(&format!("HATi Desktop: tile sound unavailable ({})", error.0))?;
+            app.log(&format!("HATi Panel: tile sound unavailable ({})", error.0))?;
             None
         }
     };
     let device = match app.device() {
         Ok(device) => Some(device),
         Err(error) => {
-            app.log(&format!("HATi Desktop: device settings unavailable ({})", error.0))?;
+            app.log(&format!("HATi Panel: device settings unavailable ({})", error.0))?;
             None
         }
     };
@@ -665,12 +1062,14 @@ where T::Error: core::fmt::Debug {
         match device.read(DeviceProperty::BatteryPercent) {
             Ok(value) => Some(value),
             Err(error) => {
-                app.log(&format!("HATi Desktop: battery unavailable ({})", error.0))?;
+                app.log(&format!("HATi Panel: battery unavailable ({})", error.0))?;
                 battery_unsupported = matches!(error, Error::INVALID | Error::UNSUPPORTED);
                 None
             }
         }
-    } else { None };
+    } else {
+        None
+    };
     let mut popup: Option<settings::Popup> = None;
     let mut energy_popup: Option<energy_popup::Popup> = None;
     let mut dart: Option<(u32, bool)> = None;
@@ -680,7 +1079,7 @@ where T::Error: core::fmt::Debug {
     let clock = match app.clock() {
         Ok(clock) => Some(clock),
         Err(error) => {
-            app.log(&format!("HATi Desktop: monotonic clock unavailable ({}); status timing uses idle waits", error.0))?;
+            app.log(&format!("HATi Panel: monotonic clock unavailable ({}); status timing uses idle waits", error.0))?;
             if live_enabled {
                 live_enabled = false;
                 status = "Live clock unavailable; see log";
@@ -688,17 +1087,38 @@ where T::Error: core::fmt::Debug {
             None
         }
     };
-    if !live_enabled { energy.disable(); }
+    if !live_enabled {
+        energy.disable();
+    }
     let now = || clock.as_ref().map(|clock| clock.monotonic_ns());
     let mut overlay = StatusOverlay::new(status, now());
     let mut renderer = render::Renderer::new();
     transport.configure_previews(app, &grid, screen_width as i32, screen_height as i32)?;
-    renderer.draw(app, Some(&grid), overlay.text(), generation, live_driver.as_ref(), &fonts, battery, transport.previews(), Some(energy), displayed_minute)?;
+    transport.draw_panel(
+        &mut renderer, app,
+        Some(&grid),
+        overlay.text(),
+        generation,
+        live_driver.as_ref(),
+        &fonts,
+        battery,
+        Some(energy),
+        displayed_minute,
+    )?;
     let mut pending_redraw = false;
     loop {
+        if close_requested(transport) { return Ok(()); }
         live_dirty |= transport.take_live_notification();
         let folder_pending = popup.is_none() && energy_popup.is_none() && dart.is_none() && renderer.has_pending();
-        let timeout = if (live_enabled && live_dirty || folder_pending) && !transport.fullscreen_active() { 0 } else { 250 };
+        let timeout = if transport.fullscreen_active() {
+            250
+        } else if live_enabled && live_dirty {
+            0
+        } else if folder_pending {
+            renderer.pending_wait_ms()
+        } else {
+            250
+        };
         let event = transport.next_ui_event(app, timeout)?;
         let overlay_expired = overlay.advance(now(), if event.kind == EVENT_TIMEOUT { timeout } else { 0 });
         if event.kind == EVENT_TIMEOUT && timeout != 0 && live_pending {
@@ -706,14 +1126,27 @@ where T::Error: core::fmt::Debug {
         }
         if transport.fullscreen_active() {
             transport.poll_previews(app)?;
+            if close_requested(transport) { return Ok(()); }
             live_dirty |= transport.take_live_notification();
             if !transport.fullscreen_active() {
                 renderer.invalidate();
-                renderer.draw(app, Some(&grid), overlay.text(), generation, live_driver.as_ref(), &fonts, battery, transport.previews(), Some(energy), displayed_minute)?;
+                transport.draw_panel(
+                    &mut renderer, app,
+                    Some(&grid),
+                    overlay.text(),
+                    generation,
+                    live_driver.as_ref(),
+                    &fonts,
+                    battery,
+                    Some(energy),
+                    displayed_minute,
+                )?;
             }
             continue;
         }
-        if close_event(event) { return Ok(()); }
+        if close_event(event) {
+            return Ok(());
+        }
         let mut dart_notice = None;
         if let Some((pid, status_error)) = dart {
             match app.process().and_then(|process| process.status(pid)) {
@@ -726,26 +1159,32 @@ where T::Error: core::fmt::Debug {
                     renderer.invalidate();
                     pending_redraw = true;
                     if exit != ProcessState::Normal {
-                        app.log(&format!("HATi Desktop: Dart exited: {exit:?}"))?;
+                        app.log(&format!("HATi Panel: Dart exited: {exit:?}"))?;
                         dart_notice = Some("HATi Dart stopped unexpectedly; see log");
                     }
                 }
                 Err(error) => {
                     if !status_error {
-                        app.log(&format!("HATi Desktop: Dart status failed ({})", error.0))?;
+                        app.log(&format!("HATi Panel: Dart status failed ({})", error.0))?;
                     }
                     dart = Some((pid, true));
                 }
             }
         }
-        if event.kind == EVENT_REDRAW { renderer.invalidate(); }
+        if event.kind == EVENT_REDRAW {
+            renderer.invalidate();
+            if let Some(open) = popup.as_mut() {
+                open.invalidate();
+            }
+        }
         let previous_status = status;
-        let mut redraw = pending_redraw || folder_pending
-            || event.kind == EVENT_REDRAW || overlay_expired;
-        if popup.is_none() && energy_popup.is_none() && grid.tiles().iter().any(|tile| {
-            tile.get("type").and_then(serde_json::Value::as_i64) == Some(TILE_CLOCK)
-        }) {
-            let minute = wall_clock.as_ref()
+        let mut redraw = pending_redraw || folder_pending || event.kind == EVENT_REDRAW || overlay_expired;
+        if popup.is_none()
+            && energy_popup.is_none()
+            && grid.tiles().iter().any(|tile| tile.get("type").and_then(serde_json::Value::as_i64) == Some(TILE_CLOCK))
+        {
+            let minute = wall_clock
+                .as_ref()
                 .and_then(|clock| clock.local_seconds(clock.unix_seconds()).ok())
                 .map(|seconds| seconds.div_euclid(60));
             if displayed_minute != minute {
@@ -758,11 +1197,15 @@ where T::Error: core::fmt::Debug {
         pending_redraw = redraw;
         if event.kind == EVENT_BUTTON && dart.is_none() {
             if let Some(open) = energy_popup.as_mut() {
-                let Some(action) = event.value.checked_sub(button_base(generation)?)
-                    .filter(|&offset| offset < MAX_TILES as u32) else { continue };
+                let Some(action) =
+                    event.value.checked_sub(button_base(generation)?).filter(|&offset| offset < MAX_TILES as u32)
+                else {
+                    continue;
+                };
                 match open.action(action) {
                     energy_popup::Action::Stay => {}
                     energy_popup::Action::Close => {
+                        transport.close_popup_scene(app)?;
                         energy_popup = None;
                         generation = generation.checked_add(1).ok_or(Error::INVALID)?;
                         button_base(generation)?;
@@ -770,12 +1213,13 @@ where T::Error: core::fmt::Debug {
                     }
                     energy_popup::Action::Reload => {
                         generation = generation.checked_add(1).ok_or(Error::INVALID)?;
-                        open.draw(app, &fonts, button_base(generation)?)?;
                     }
                 }
                 redraw = true;
             } else if let Some(open) = popup.as_mut() {
-                let action = event.value.checked_sub(settings_button_base(generation)?)
+                let action = event
+                    .value
+                    .checked_sub(settings_button_base(generation)?)
                     .filter(|offset| *offset < settings::BUTTON_COUNT)
                     .map(|offset| settings::BACK + offset);
                 if let Some(action) = action {
@@ -783,6 +1227,7 @@ where T::Error: core::fmt::Debug {
                         settings::Action::Stay => {}
                         settings::Action::Exit => return Ok(()),
                         settings::Action::Back => {
+                            transport.close_popup_scene(app)?;
                             popup = None;
                             generation = generation.checked_add(1).ok_or(Error::INVALID)?;
                             button_base(generation)?;
@@ -791,14 +1236,18 @@ where T::Error: core::fmt::Debug {
                 }
                 redraw = true;
             } else {
-                let Some(index) = event.value.checked_sub(button_base(generation)?).map(|id| id as usize) else { continue };
-                if index >= MAX_TILES { continue; }
+                let Some(index) = event.value.checked_sub(button_base(generation)?).map(|id| id as usize) else {
+                    continue;
+                };
+                if index >= MAX_TILES {
+                    continue;
+                }
                 let Some(tile) = grid.tiles().get(index) else { continue };
                 if let Some(audio) = audio.as_ref() {
                     let sound = if tile.get("type").and_then(serde_json::Value::as_i64) == Some(TILE_SWITCH) {
                         match audio.switch_click() {
                             Err(Error::UNSUPPORTED) => {
-                                app.log("HATi Desktop: switch sound unavailable; using tile click")?;
+                                app.log("HATi Panel: switch sound unavailable; using tile click")?;
                                 audio.click()
                             }
                             result => result,
@@ -809,9 +1258,13 @@ where T::Error: core::fmt::Debug {
                     {
                         match audio.knock() {
                             Err(Error::UNSUPPORTED) => {
-                                app.log(if tile.get("type").and_then(serde_json::Value::as_i64) == Some(TILE_ENERGY) {
-                                    "HATi Desktop: energy knock unavailable; using tile click"
-                                } else { "HATi Desktop: navigation knock unavailable; using tile click" })?;
+                                app.log(
+                                    if tile.get("type").and_then(serde_json::Value::as_i64) == Some(TILE_ENERGY) {
+                                        "HATi Panel: energy knock unavailable; using tile click"
+                                    } else {
+                                        "HATi Panel: navigation knock unavailable; using tile click"
+                                    },
+                                )?;
                                 audio.click()
                             }
                             result => result,
@@ -820,17 +1273,18 @@ where T::Error: core::fmt::Debug {
                         audio.click()
                     };
                     if let Err(error) = sound {
-                        app.log(&format!("HATi Desktop: tile sound failed ({})", error.0))?;
+                        app.log(&format!("HATi Panel: tile sound failed ({})", error.0))?;
                     }
                 }
                 if tile.get("type").and_then(serde_json::Value::as_i64) == Some(TILE_DART) {
                     generation = generation.checked_add(1).ok_or(Error::INVALID)?;
                     button_base(generation)?;
                     renderer.invalidate();
+                    transport.close_popup_scene(app)?;
                     match launch_dart(app) {
                         Ok(pid) => dart = Some((pid, false)),
                         Err(error) => {
-                            app.log(&format!("HATi Desktop: Dart unavailable ({})", error.0))?;
+                            app.log(&format!("HATi Panel: Dart unavailable ({})", error.0))?;
                             dart_notice = Some("Could not launch HATi Dart; see log");
                         }
                     }
@@ -839,14 +1293,12 @@ where T::Error: core::fmt::Debug {
                     generation = generation.checked_add(1).ok_or(Error::INVALID)?;
                     let open = energy_popup::Popup::new(tile);
                     if let Some(error) = open.error() {
-                        app.log(&format!("HATi Desktop: energy popup: {error}"))?;
+                        app.log(&format!("HATi Panel: energy popup: {error}"))?;
                     }
-                    open.draw(app, &fonts, button_base(generation)?)?;
                     energy_popup = Some(open);
                     renderer.invalidate();
                     cancel_energy(app, energy, transport)?;
-                    pending_redraw = false;
-                    redraw = false;
+                    redraw = true;
                 } else if tile.get("type").and_then(serde_json::Value::as_i64) == Some(TILE_SETTINGS) {
                     generation = generation.checked_add(1).ok_or(Error::INVALID)?;
                     button_base(generation)?;
@@ -873,7 +1325,7 @@ where T::Error: core::fmt::Debug {
                                     redraw = true;
                                 }
                                 Err(error) => {
-                                    app.log(&format!("HATi Desktop: tile command failed: {error:?}"))?;
+                                    app.log(&format!("HATi Panel: tile command failed: {error:?}"))?;
                                     status = "Tile command failed; see log";
                                     overlay.set(status, now());
                                     redraw = true;
@@ -886,30 +1338,49 @@ where T::Error: core::fmt::Debug {
                             redraw = true;
                         }
                     }
-                } else if matches!(tile.get("type").and_then(serde_json::Value::as_i64), Some(gallery::TILE_GALLERY | TILE_CAMERA)) {
+                } else if matches!(
+                    tile.get("type").and_then(serde_json::Value::as_i64),
+                    Some(gallery::TILE_GALLERY | TILE_CAMERA)
+                ) {
                     let camera = tile.get("type").and_then(serde_json::Value::as_i64) == Some(TILE_CAMERA);
                     if let Err(error) = transport.open_preview(index) {
-                        app.log(&format!("HATi Desktop: {} fullscreen unavailable ({})", if camera { "Camera" } else { "Gallery" }, error.0))?;
-                        status = if camera { "Camera fullscreen unavailable; see log" } else { "Gallery fullscreen unavailable; see log" };
+                        app.log(&format!(
+                            "HATi Panel: {} fullscreen unavailable ({})",
+                            if camera { "Camera" } else { "Gallery" },
+                            error.0
+                        ))?;
+                        status = if camera {
+                            "Camera fullscreen unavailable; see log"
+                        } else {
+                            "Gallery fullscreen unavailable; see log"
+                        };
                     } else {
                         status = if camera { "Opening Camera" } else { "Opening Gallery" };
                     }
                     redraw = true;
                 } else {
                     let Some(target) = navigation_target(tile) else { continue };
-                    if target == folder { continue; }
+                    if target == folder {
+                        continue;
+                    }
                     generation = generation.checked_add(1).ok_or(Error::INVALID)?;
                     button_base(generation)?;
-                    if let Some(driver) = live_driver.as_mut() { driver.refresh(); }
+                    if let Some(driver) = live_driver.as_mut() {
+                        driver.refresh();
+                    }
                     live_dirty = true;
                     live_pending = live_enabled;
-                    renderer.blank(app, screen_width, screen_height)?;
+                    transport.blank_panel(&mut renderer, app, screen_width, screen_height)?;
                     cancel_energy(app, energy, transport)?;
                     *energy = energy::Energy::new(&grid, screen_width as i32, screen_height as i32);
-                    if !live_enabled { energy.disable(); }
+                    if !live_enabled {
+                        energy.disable();
+                    }
                     let folders = if target == 0 { Ok(None) } else { load_folders(transport) };
                     if close_requested(transport) {
-                        if let Err(error) = folders { log_load_error(app, &error)?; }
+                        if let Err(error) = folders {
+                            log_load_error(app, &error)?;
+                        }
                         return Ok(());
                     }
                     let folders = match folders {
@@ -918,25 +1389,49 @@ where T::Error: core::fmt::Debug {
                             log_load_error(app, &error)?;
                             status = "Could not check folder access; see log";
                             overlay.set(status, now());
-                            renderer.draw(app, Some(&grid), overlay.text(), generation, live_driver.as_ref(), &fonts, battery, transport.previews(), Some(energy), displayed_minute)?;
+                            transport.draw_panel(
+                                &mut renderer, app,
+                                Some(&grid),
+                                overlay.text(),
+                                generation,
+                                live_driver.as_ref(),
+                                &fonts,
+                                battery,
+                                Some(energy),
+                                displayed_minute,
+                            )?;
                             continue;
                         }
                     };
                     if !navigation_allowed(tile, target, folders.as_ref()) {
                         status = "Protected or unknown folder; navigation unavailable";
                         overlay.set(status, now());
-                        renderer.draw(app, Some(&grid), overlay.text(), generation, live_driver.as_ref(), &fonts, battery, transport.previews(), Some(energy), displayed_minute)?;
+                        transport.draw_panel(
+                            &mut renderer, app,
+                            Some(&grid),
+                            overlay.text(),
+                            generation,
+                            live_driver.as_ref(),
+                            &fonts,
+                            battery,
+                            Some(energy),
+                            displayed_minute,
+                        )?;
                         continue;
                     }
                     let next = load_grid(transport, target);
                     if close_requested(transport) {
-                        if let Err(error) = next { log_load_error(app, &error)?; }
+                        if let Err(error) = next {
+                            log_load_error(app, &error)?;
+                        }
                         return Ok(());
                     }
                     match next {
                         Ok(Some(next)) => {
                             *energy = energy::Energy::new(&next, screen_width as i32, screen_height as i32);
-                            if !live_enabled { energy.disable(); }
+                            if !live_enabled {
+                                energy.disable();
+                            }
                             grid = next;
                             transport.configure_previews(app, &grid, screen_width as i32, screen_height as i32)?;
                             folder = target;
@@ -965,17 +1460,22 @@ where T::Error: core::fmt::Debug {
 
         if dart.is_none() && !transport.has_pending_ui() {
             redraw |= transport.poll_previews(app)?;
+            if close_requested(transport) { return Ok(()); }
             live_dirty |= transport.take_live_notification();
         }
-        if transport.fullscreen_active() { continue; }
+        if transport.fullscreen_active() {
+            continue;
+        }
 
         if live_enabled && !transport.has_pending_ui() && (live_dirty || !transport.event_driven_live()) {
             live_dirty = false;
             let live_status = ha_events::Client::new(&mut *transport).status();
-            if close_requested(transport) { return Ok(()); }
+            if close_requested(transport) {
+                return Ok(());
+            }
             match live_status {
                 Err(error) => {
-                    app.log(&format!("HATi Desktop preview: Home Assistant status failed: {error:?}"))?;
+                    app.log(&format!("HATi Panel preview: Home Assistant status failed: {error:?}"))?;
                     live_driver = None;
                     disabled_epoch = live_epoch;
                     status = "Live status unavailable; see log";
@@ -998,7 +1498,9 @@ where T::Error: core::fmt::Debug {
                             match EntityDriver::new(live_status.epoch, 30_000_000_000) {
                                 Ok(driver) => Some(driver),
                                 Err(error) => {
-                                    app.log(&format!("HATi Desktop preview: entity driver initialization failed: {error:?}"))?;
+                                    app.log(&format!(
+                                        "HATi Panel preview: entity driver initialization failed: {error:?}"
+                                    ))?;
                                     disabled_epoch = Some(live_status.epoch);
                                     status = "Live state unavailable; see log";
                                     None
@@ -1023,10 +1525,14 @@ where T::Error: core::fmt::Debug {
                         Connection::Ready if disabled_epoch == Some(live_status.epoch) => {}
                         Connection::Ready => {
                             was_ready = true;
-                            if !transport.has_pending_ui() && let Some(driver) = live_driver.as_mut() {
+                            if !transport.has_pending_ui()
+                                && let Some(driver) = live_driver.as_mut()
+                            {
                                 let mut now = || clock.as_ref().map_or(0, |clock| clock.monotonic_ns());
                                 let reconciliation = driver.reconcile(transport, &desired_entities, &mut now);
-                                if close_requested(transport) { return Ok(()); }
+                                if close_requested(transport) {
+                                    return Ok(());
+                                }
                                 match reconciliation {
                                     Ok(hati_core::ha_entity_set::Reconcile::Ready) => {
                                         live_pending = false;
@@ -1043,7 +1549,7 @@ where T::Error: core::fmt::Debug {
                                         status = "Waiting for the Home Assistant subscription queue";
                                     }
                                     Err(error) => {
-                                        app.log(&format!("HATi Desktop preview: entity subscription failed: {error:?}"))?;
+                                        app.log(&format!("HATi Panel preview: entity subscription failed: {error:?}"))?;
                                         live_driver = None;
                                         disabled_epoch = Some(live_status.epoch);
                                         status = "Live subscriptions stopped; see log";
@@ -1054,26 +1560,35 @@ where T::Error: core::fmt::Debug {
                                         redraw = true;
                                     }
                                 }
-                                if !transport.has_pending_ui() && let Some(driver) = live_driver.as_mut() {
+                                if !transport.has_pending_ui()
+                                    && let Some(driver) = live_driver.as_mut()
+                                {
                                     let mut now = || clock.as_ref().map_or(0, |clock| clock.monotonic_ns());
                                     let outcome = driver.poll(transport, &mut now);
-                                    if close_requested(transport) { return Ok(()); }
+                                    if close_requested(transport) {
+                                        return Ok(());
+                                    }
                                     match outcome {
                                         Ok(outcome) => {
                                             redraw |= outcome.changed;
                                             live_dirty |= outcome.message.is_some();
-                                            if let (Some(open), Some(message)) = (energy_popup.as_mut(), outcome.message.as_ref()) {
+                                            if let (Some(open), Some(message)) =
+                                                (energy_popup.as_mut(), outcome.message.as_ref())
+                                            {
                                                 match open.ingest(&message.data, wall_clock.as_ref()) {
                                                     Ok(changed) => redraw |= changed,
                                                     Err(error) => {
-                                                        app.log(&format!("HATi Desktop: energy popup result failed ({})", error.0))?;
+                                                        app.log(&format!(
+                                                            "HATi Panel: energy popup result failed ({})",
+                                                            error.0
+                                                        ))?;
                                                         redraw |= open.fail("Energy statistics unavailable; see log");
                                                     }
                                                 }
                                             }
                                         }
                                         Err(error) => {
-                                            app.log(&format!("HATi Desktop preview: entity inbox failed: {error:?}"))?;
+                                            app.log(&format!("HATi Panel preview: entity inbox failed: {error:?}"))?;
                                             live_driver = None;
                                             disabled_epoch = Some(live_status.epoch);
                                             status = "Live updates stopped; see log";
@@ -1096,7 +1611,7 @@ where T::Error: core::fmt::Debug {
         if let Some(open) = energy_popup.as_mut() {
             if !live_enabled || !was_ready || disabled_epoch == live_epoch {
                 if open.fail("Home Assistant unavailable; reopen to retry") {
-                    app.log("HATi Desktop: energy popup requires a live Home Assistant session")?;
+                    app.log("HATi Panel: energy popup requires a live Home Assistant session")?;
                     redraw = true;
                 }
             } else if !transport.has_pending_ui()
@@ -1105,30 +1620,39 @@ where T::Error: core::fmt::Debug {
                 match open.tick(transport, epoch, clock.monotonic_ns(), wall_clock.as_ref()) {
                     Ok(changed) => redraw |= changed,
                     Err(error) => {
-                        app.log(&format!("HATi Desktop: energy popup request failed: {error:?}"))?;
+                        app.log(&format!("HATi Panel: energy popup request failed: {error:?}"))?;
                         redraw |= open.fail("Energy statistics unavailable; see log");
                     }
                 }
-                if close_requested(transport) { return Ok(()); }
+                if close_requested(transport) {
+                    return Ok(());
+                }
             }
         }
 
-        if energy_popup.is_none() && live_enabled && was_ready && !transport.has_pending_ui()
+        if energy_popup.is_none()
+            && live_enabled
+            && was_ready
+            && !transport.has_pending_ui()
             && let (Some(epoch), Some(clock)) = (live_epoch.filter(|epoch| *epoch != 0), clock.as_ref())
         {
             match energy.tick(transport, epoch, clock.monotonic_ns(), wall_clock.as_ref()) {
                 Ok(changed) => redraw |= changed,
                 Err(error) => {
-                    app.log(&format!("HATi Desktop: energy statistics failed: {error:?}"))?;
+                    app.log(&format!("HATi Panel: energy statistics failed: {error:?}"))?;
                     cancel_energy(app, energy, transport)?;
                     energy.disable();
                     redraw = true;
                 }
             }
-            if close_requested(transport) { return Ok(()); }
+            if close_requested(transport) {
+                return Ok(());
+            }
         }
 
-        if event.kind == EVENT_TIMEOUT && timeout != 0 { refresh_ticks = refresh_ticks.saturating_add(1); }
+        if event.kind == EVENT_TIMEOUT && timeout != 0 {
+            refresh_ticks = refresh_ticks.saturating_add(1);
+        }
         if refresh_ticks >= 8 && !transport.has_pending_ui() {
             refresh_ticks = 0;
             if let Some(open) = popup.as_mut() {
@@ -1137,18 +1661,25 @@ where T::Error: core::fmt::Debug {
             }
             if let Some(device) = device.as_ref().filter(|_| !battery_unsupported) {
                 match device.read(DeviceProperty::BatteryPercent) {
-                    Ok(value) if battery != Some(value) => { battery = Some(value); redraw = true; }
+                    Ok(value) if battery != Some(value) => {
+                        battery = Some(value);
+                        redraw = true;
+                    }
                     Ok(_) => {}
                     Err(error) => {
-                        app.log(&format!("HATi Desktop: battery refresh failed ({})", error.0))?;
+                        app.log(&format!("HATi Panel: battery refresh failed ({})", error.0))?;
                         battery_unsupported = matches!(error, Error::INVALID | Error::UNSUPPORTED);
-                        if battery.take().is_some() { redraw = true; }
+                        if battery.take().is_some() {
+                            redraw = true;
+                        }
                     }
                 }
             }
         }
         let mut status_changed = status != previous_status && overlay.set(status, now());
-        if let Some(message) = dart_notice { status_changed |= overlay.set(message, now()); }
+        if let Some(message) = dart_notice {
+            status_changed |= overlay.set(message, now());
+        }
         if transport.has_pending_ui() {
             live_dirty |= live_enabled;
             pending_redraw |= redraw || status_changed;
@@ -1160,11 +1691,41 @@ where T::Error: core::fmt::Debug {
         }
         if redraw || status_changed {
             if let Some(open) = energy_popup.as_ref() {
-                open.draw(app, &fonts, button_base(generation)?)?;
-            } else if let Some(open) = popup.as_ref() {
-                open.draw(app, status, settings_button_base(generation)?)?;
+                match transport.draw_energy(app, open, (screen_width, screen_height), &fonts, button_base(generation)?) {
+                    Ok(()) => {}
+                    Err(Error::BUSY) => {
+                        pending_redraw = true;
+                        continue;
+                    }
+                    Err(error) => {
+                        app.log(&format!("HATi Panel: Energy LVGL rendering failed ({})", error.0))?;
+                        return Err(error);
+                    }
+                }
+            } else if let Some(open) = popup.as_mut() {
+                match transport.draw_settings(app, open, (screen_width, screen_height), status, settings_button_base(generation)?) {
+                    Ok(()) => {}
+                    Err(Error::BUSY) => {
+                        pending_redraw = true;
+                        continue;
+                    }
+                    Err(error) => {
+                        app.log(&format!("HATi Panel: Settings LVGL rendering failed ({})", error.0))?;
+                        return Err(error);
+                    }
+                }
             } else {
-                renderer.draw(app, Some(&grid), overlay.text(), generation, live_driver.as_ref(), &fonts, battery, transport.previews(), Some(energy), displayed_minute)?;
+                transport.draw_panel(
+                    &mut renderer, app,
+                    Some(&grid),
+                    overlay.text(),
+                    generation,
+                    live_driver.as_ref(),
+                    &fonts,
+                    battery,
+                    Some(energy),
+                    displayed_minute,
+                )?;
             }
             pending_redraw = false;
         }
@@ -1175,7 +1736,7 @@ fn wait_for_close(app: &App<'_>, grid: Option<&Grid>, status: &str) -> Result<()
     let clock = match app.clock() {
         Ok(clock) => Some(clock),
         Err(error) => {
-            app.log(&format!("HATi Desktop: monotonic clock unavailable ({}); status timing uses idle waits", error.0))?;
+            app.log(&format!("HATi Panel: monotonic clock unavailable ({}); status timing uses idle waits", error.0))?;
             None
         }
     };
@@ -1186,65 +1747,124 @@ fn wait_for_close(app: &App<'_>, grid: Option<&Grid>, status: &str) -> Result<()
         if close_event(event) {
             return Ok(());
         }
-        let expired = overlay.advance(clock.as_ref().map(|clock| clock.monotonic_ns()),
-            if event.kind == EVENT_TIMEOUT { 250 } else { 0 });
+        let expired = overlay.advance(
+            clock.as_ref().map(|clock| clock.monotonic_ns()),
+            if event.kind == EVENT_TIMEOUT { 250 } else { 0 },
+        );
         if event.kind == EVENT_REDRAW || expired {
             draw(app, grid, overlay.text(), 0)?;
         }
     }
 }
 
+fn wait_for_close_scene(
+    app: &App<'_>, transport: &mut DocumentTransport<'_, PendingEvents<'_>>,
+    renderer: &mut render::Renderer, status: &str,
+) -> Result<()> {
+    let clock = match app.clock() {
+        Ok(clock) => Some(clock),
+        Err(error) => {
+            app.log(&format!("HATi Panel: monotonic clock unavailable ({}); status timing uses idle waits", error.0))?;
+            None
+        }
+    };
+    let mut overlay = StatusOverlay::new(status, clock.as_ref().map(|clock| clock.monotonic_ns()));
+    transport.draw_panel(renderer, app, None, overlay.text(), 0, None, &visual::fallback(), None, None, None)?;
+    loop {
+        if transport.events().close { return Ok(()); }
+        let event = transport.next_ui_event(app, 250)?;
+        if close_event(event) { return Ok(()); }
+        transport.poll_previews(app)?;
+        if transport.events().close { return Ok(()); }
+        let expired = overlay.advance(clock.as_ref().map(|clock| clock.monotonic_ns()),
+                                      if event.kind == EVENT_TIMEOUT { 250 } else { 0 });
+        if event.kind == EVENT_REDRAW { renderer.invalidate(); }
+        if event.kind == EVENT_REDRAW || expired || renderer.has_pending() {
+            transport.draw_panel(renderer, app, None, overlay.text(), 0, None, &visual::fallback(), None, None, None)?;
+        }
+    }
+}
+
 fn run(app: &App<'_>, arguments: &str) -> Result<()> {
-    if !arguments.is_empty() { return Err(Error::INVALID); }
+    if !arguments.is_empty() {
+        return Err(Error::INVALID);
+    }
     #[cfg(not(test))]
-    unsafe { ALLOCATOR.initialize(app)?; }
-    draw(app, None, "Loading root grid; tile controls are unavailable", 0)?;
+    unsafe {
+        ALLOCATOR.initialize(app)?;
+    }
+    app.fullscreen("HATi Panel")?;
+    match app.single_framebuffer() {
+        Ok(()) => app.log("HATi Panel: experimental single-framebuffer drawing enabled")?,
+        Err(Error::UNSUPPORTED) => {}
+        Err(error) => app.log(&format!("HATi Panel: single-framebuffer drawing unavailable ({})", error.0))?,
+    }
     let ipc = match app.ipc() {
         Ok(ipc) => ipc,
         Err(error) => {
-            app.log(&format!("HATi Desktop preview: IPC unavailable ({})", error.0))?;
+            app.log(&format!("HATi Panel preview: IPC unavailable ({})", error.0))?;
             return wait_for_close(app, None, "IPC unavailable");
         }
     };
     if let Err(error) = ipc.publish("hati.desktop.preview", 1) {
-        app.log(&format!("HATi Desktop preview: endpoint publication failed ({})", error.0))?;
+        app.log(&format!("HATi Panel preview: endpoint publication failed ({})", error.0))?;
         return wait_for_close(app, None, "Cannot start preview endpoint");
     }
     let wake_available = match app.ipc_with_event_wake().and_then(|ipc| ipc.enable_event_wake()) {
         Ok(()) => true,
         Err(error) => {
-            app.log(&format!("HATi Desktop: IPC wake unavailable ({}); using polling", error.0))?;
+            app.log(&format!("HATi Panel: IPC wake unavailable ({}); using polling", error.0))?;
             false
         }
     };
     let peer = match ipc.discover("hati.documents.experimental", 1) {
         Ok(peer) => peer,
         Err(error) => {
-            app.log(&format!("HATi Desktop preview: Services unavailable ({})", error.0))?;
+            app.log(&format!("HATi Panel preview: Services unavailable ({})", error.0))?;
             return wait_for_close(app, None, "HATiServices unavailable");
         }
     };
-    let mut transport = match DocumentTransport::new(app, peer, 1, 5_000, PendingEvents {
-        close: false,
-        ui: VecDeque::new(),
-        service_peer: peer,
-        live_changed: false,
-        wake_enabled: false,
-        previews: gallery_preview::Previews::new(256 * 1024),
-        preview_changed: false,
-        worker: None,
-        camera_worker: None,
-        gallery_notice: None,
-        worker_exited: None,
-        selection: None,
-        fullscreen: None,
-    }) {
+    let mut transport = match DocumentTransport::new(
+        app,
+        peer,
+        1,
+        5_000,
+        PendingEvents {
+            close: false,
+            ui: VecDeque::new(),
+            service_peer: peer,
+            lvgl_peer: None,
+            popup_scene: None,
+            live_changed: false,
+            wake_enabled: false,
+            previews: gallery_preview::Previews::with_app(
+                gallery_worker::MAX_PREVIEW_PIXELS * 4 + 4 * hati_core::grid::MAX_TILES,
+                app,
+            ),
+            preview_changed: false,
+            worker: None,
+            camera_worker: None,
+            gallery_notice: None,
+            worker_exited: None,
+            selection: None,
+            fullscreen: None,
+        },
+    ) {
         Ok(transport) => transport,
         Err(error) => {
-            app.log(&format!("HATi Desktop preview: transport unavailable ({})", error.0))?;
+            app.log(&format!("HATi Panel preview: transport unavailable ({})", error.0))?;
             return wait_for_close(app, None, "HATiServices transport unavailable");
         }
     };
+    let mut loading_renderer = render::Renderer::new();
+    if let Err(error) = transport.draw_panel(
+        &mut loading_renderer, app, None, "Loading root grid; tile controls are unavailable",
+        0, None, &visual::fallback(), None, None, None,
+    ) {
+        app.log(&format!("HATi Panel: LVGL service unavailable ({})", error.0))?;
+        transport.close_popup_scene(app)?;
+        return wait_for_close(app, None, "LVGL service unavailable");
+    }
     let loaded = load_grid(&mut transport, 0);
     let mut live_enabled = false;
     let result = if transport.events().close {
@@ -1255,32 +1875,34 @@ fn run(app: &App<'_>, arguments: &str) -> Result<()> {
     } else {
         match loaded {
             Ok(Some(grid)) => {
+                transport.close_popup_scene(app)?;
                 live_enabled = match LeaseClient::new(&mut transport).acquire() {
                     Ok(()) => true,
                     Err(error) => {
-                        app.log(&format!("HATi Desktop preview: live session lease unavailable: {error:?}"))?;
+                        app.log(&format!("HATi Panel preview: live session lease unavailable: {error:?}"))?;
                         false
                     }
                 };
                 if live_enabled && wake_available {
                     match ha_events::Client::new(&mut transport).watch() {
                         Ok(()) => transport.events_mut().wake_enabled = true,
-                        Err(error) => app.log(&format!(
-                            "HATi Desktop: Services live watch unavailable: {error:?}; using polling"
-                        ))?,
+                        Err(error) => {
+                            app.log(&format!("HATi Panel: Services live watch unavailable: {error:?}; using polling"))?
+                        }
                     }
                 }
                 browse(app, &mut transport, grid, live_enabled, |transport| transport.events().close)
             }
-            Ok(None) => wait_for_close(app, None, "No root grid has been configured"),
+            Ok(None) => wait_for_close_scene(app, &mut transport, &mut loading_renderer, "No root grid has been configured"),
             Err(error) => {
                 log_load_error(app, &error)?;
-                wait_for_close(app, None, "Could not load root grid; see log")
+                wait_for_close_scene(app, &mut transport, &mut loading_renderer, "Could not load root grid; see log")
             }
         }
     };
     if live_enabled {
         release_live_lease(app, &mut transport)?;
     }
+    transport.close_popup_scene(app)?;
     result
 }

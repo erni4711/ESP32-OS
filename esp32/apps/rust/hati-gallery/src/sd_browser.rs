@@ -1,15 +1,15 @@
 use alloc::{format, string::String, vec::Vec};
-use esp32os_app::{App, Error, Result, BUTTON_CLOSE, EVENT_BUTTON, EVENT_REDRAW};
+use esp32os_app::{App, BUTTON_CLOSE, EVENT_BUTTON, EVENT_REDRAW, Error, Result};
 
 pub(crate) const SELECT: u32 = 100;
 pub(crate) const BACK: u32 = 101;
 pub(crate) const PAGE_PREVIOUS: u32 = 102;
 pub(crate) const PAGE_NEXT: u32 = 103;
 pub(crate) const ENTRY: u32 = 200;
-const MAX_PATH: usize = 1024;
+pub(crate) const MAX_PATH: usize = 1024;
 const MAX_ROWS: usize = 12;
 
-fn directories(app: &App<'_>, path: &str) -> Result<Vec<String>> {
+pub(crate) fn directories(app: &App<'_>, path: &str) -> Result<Vec<String>> {
     let folder = app.open_sd_directories(path)?;
     let result = (|| {
         let count = folder.count()?;
@@ -30,13 +30,24 @@ fn directories(app: &App<'_>, path: &str) -> Result<Vec<String>> {
         (Ok(names), Ok(())) => Ok(names),
         (Err(error), Ok(())) => Err(error),
         (result, Err(error)) => {
-            app.log(&format!("HATi Gallery: SD browse error {:?}, close {}", result.err().map(|e: Error| e.0), error.0))?;
+            app.log(&format!(
+                "HATi Gallery: SD browse error {:?}, close {}",
+                result.err().map(|e: Error| e.0),
+                error.0
+            ))?;
             Err(error)
         }
     }
 }
 
-pub(crate) fn draw(app: &App<'_>, size: (u32, u32), title: &str, names: &[String], page: usize, rows: usize) -> Result<()> {
+pub(crate) fn draw(
+    app: &App<'_>,
+    size: (u32, u32),
+    title: &str,
+    names: &[String],
+    page: usize,
+    rows: usize,
+) -> Result<()> {
     super::begin_page(app, size)?;
     app.text(8, 10, 0xffffff, title)?;
     app.button(size.0 as i32 - 56, 4, 48, 32, super::CLOSE, 0x7d3030)?;
@@ -94,13 +105,23 @@ pub fn run(app: &App<'_>, size: (u32, u32)) -> Result<()> {
                 match event.value {
                     BUTTON_CLOSE | super::CLOSE => return Ok(()),
                     BACK if !path.is_empty() => {
-                        if let Some(index) = path.rfind('/') { path.truncate(index); } else { path.clear(); }
+                        if let Some(index) = path.rfind('/') {
+                            path.truncate(index);
+                        } else {
+                            path.clear();
+                        }
                         page = 0;
                         break;
                     }
                     BACK => return Ok(()),
-                    PAGE_PREVIOUS if page > 0 => { page -= 1; break; }
-                    PAGE_NEXT if (page + 1) * rows < names.len() => { page += 1; break; }
+                    PAGE_PREVIOUS if page > 0 => {
+                        page -= 1;
+                        break;
+                    }
+                    PAGE_NEXT if (page + 1) * rows < names.len() => {
+                        page += 1;
+                        break;
+                    }
                     SELECT => {
                         super::run_standalone(app, &path, 0, super::gallery::DEFAULT_INTERVAL_SECONDS, None)?;
                         break;
@@ -112,7 +133,9 @@ pub fn run(app: &App<'_>, size: (u32, u32)) -> Result<()> {
                                 return Err(Error::INVALID);
                             }
                             path.try_reserve(extra).map_err(|_| Error(-30))?;
-                            if !path.is_empty() { path.push('/'); }
+                            if !path.is_empty() {
+                                path.push('/');
+                            }
                             path.push_str(name);
                             page = 0;
                             break;

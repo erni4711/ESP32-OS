@@ -56,10 +56,10 @@ void vSemaphoreDelete(SemaphoreHandle_t semaphore) { (void)semaphore; }
 void xSemaphoreTake(SemaphoreHandle_t semaphore, int timeout) { (void)semaphore; (void)timeout; }
 
 int main(void) {
-    available = 832 * 1024;
-    assert(esp32os_app_alloc(320 * 1024) != NULL);
-    assert(allocated == 320 * 1024 && alignment == 128);
-    assert(esp32os_app_alloc(320 * 1024 + 1) == NULL);
+    available = 896 * 1024;
+    assert(esp32os_app_alloc(384 * 1024) != NULL);
+    assert(allocated == 384 * 1024 && alignment == 128);
+    assert(esp32os_app_alloc(384 * 1024 + 1) == NULL);
     assert(esp32os_app_alloc(0) == NULL);
     available = 512 * 1024 + 129;
     assert(esp32os_app_alloc(129) == NULL);

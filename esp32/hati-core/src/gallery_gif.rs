@@ -141,11 +141,11 @@ pub enum OwnedCanvasError {
 }
 
 /// Owned canvas for schedulers that keep multiple GIF decoders between frames.
-pub struct OwnedScaledCanvas {
+pub struct OwnedScaledCanvas<B = Vec<u32>> {
     source: (u16, u16),
     output: (u16, u16),
-    pixels: Vec<u32>,
-    backup: Vec<u32>,
+    pixels: B,
+    backup: B,
     saved: Option<(Rect, (usize, usize, usize, usize))>,
     initialized: bool,
 }
@@ -162,6 +162,17 @@ impl OwnedScaledCanvas {
         backup.try_reserve_exact(length).map_err(|_| OwnedCanvasError::NoMemory)?;
         pixels.resize(length, 0);
         backup.resize(length, 0);
+        Self::with_buffers(source, output, max_pixels, pixels, backup)
+    }
+}
+
+impl<B: core::ops::DerefMut<Target = [u32]>> OwnedScaledCanvas<B> {
+    pub fn with_buffers(source: (u16, u16), output: (u16, u16), max_pixels: usize, pixels: B, backup: B) -> Result<Self, OwnedCanvasError> {
+        let length = usize::from(output.0).checked_mul(usize::from(output.1)).ok_or(OwnedCanvasError::Invalid)?;
+        if source.0 == 0 || source.1 == 0 || length == 0 || length > max_pixels
+            || pixels.len() != length || backup.len() != length {
+            return Err(OwnedCanvasError::Invalid);
+        }
         Ok(Self { source, output, pixels, backup, saved: None, initialized: false })
     }
 
@@ -179,7 +190,7 @@ impl OwnedScaledCanvas {
     }
 }
 
-impl Canvas for OwnedScaledCanvas {
+impl<B: core::ops::DerefMut<Target = [u32]>> Canvas for OwnedScaledCanvas<B> {
     type Error = CanvasError;
 
     fn initialize(&mut self, width: u16, height: u16, background: Option<u32>) -> Result<(), CanvasError> {

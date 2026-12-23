@@ -355,8 +355,8 @@ pub fn starten(programm: &str) {
         #[cfg(feature = "experimental-hati-eapps")]
         "@hati-desktop" => {
             if let Err((stage, error)) = hati_eapps_desktop_sicherstellen() {
-                sys::debug_text(&format!("HATi Desktop: {stage} failed ({error})"));
-                melden("HATi Desktop", &format!("{stage} failed ({error}); see log"));
+                sys::debug_text(&format!("HATi Panel: {stage} failed ({error})"));
+                melden("HATi Panel", &format!("{stage} failed ({error}); see log"));
             }
         }
         p => {
@@ -483,7 +483,13 @@ pub(crate) fn hati_eapps_services_sicherstellen() -> Result<(), (&'static str, i
 
 #[cfg(feature = "experimental-hati-eapps")]
 fn hati_eapps_desktop_sicherstellen() -> Result<(), (&'static str, i32)> {
+    hati_eapps_desktop_pfad_sicherstellen("/sys/apps/hati-desktop.eapp")
+}
+
+#[cfg(feature = "experimental-hati-eapps")]
+fn hati_eapps_desktop_pfad_sicherstellen(desktop_path: &str) -> Result<(), (&'static str, i32)> {
     hati_eapps_autostart(
+        desktop_path,
         |path| kern::datei::starten(path, ""),
         |name| kern::native_ipc_discover(name, 1),
         |pid| kern::ende_von(pid).is_none(),
@@ -491,8 +497,40 @@ fn hati_eapps_desktop_sicherstellen() -> Result<(), (&'static str, i32)> {
     )
 }
 
+fn native_desktop_starten(app: &crate::apps::DesktopApp) {
+    #[cfg(feature = "experimental-hati-eapps")]
+    {
+        let name = app.path.rsplit('/').next().unwrap_or("");
+        if name.eq_ignore_ascii_case("hati-desktop.eapp") {
+            if let Err((stage, error)) = hati_eapps_desktop_pfad_sicherstellen(&app.path) {
+                sys::debug_text(&format!("HATi Panel: {stage} failed ({error})"));
+                melden("HATi Panel", &format!("{stage} failed ({error}); see log"));
+            }
+            return;
+        }
+        if name.eq_ignore_ascii_case("hati-admin.eapp") {
+            let message = crate::einstellungen::hati_admin_starten(Some(&app.path));
+            melden("HATi Admin", &message);
+            return;
+        }
+        if name.eq_ignore_ascii_case("hati-gallery.eapp") || name.eq_ignore_ascii_case("hati-camera.eapp") {
+            if let Err((stage, error)) = hati_eapps_services_sicherstellen() {
+                sys::debug_text(&format!("{}: {stage} failed ({error})", app.title));
+                melden(&app.title, &format!("{stage} failed ({error}); see log"));
+                return;
+            }
+        }
+    }
+    let result = kern::datei::starten(&app.path, "");
+    if result <= 0 {
+        sys::debug_text(&format!("Start {}: Fehler {}", app.path, -result));
+        melden(kern::sprache::t("Program not started", "Programm nicht gestartet"), &crate::dateimanager::startfehler(&app.title, result));
+    }
+}
+
 #[cfg(feature = "experimental-hati-eapps")]
 fn hati_eapps_autostart(
+    desktop_path: &str,
     mut launch: impl FnMut(&str) -> i32,
     mut discover: impl FnMut(&str) -> Result<u32, i32>,
     mut alive: impl FnMut(u32) -> bool,
@@ -503,7 +541,7 @@ fn hati_eapps_autostart(
     match discover(DESKTOP) {
         Ok(_) => Ok(()),
         Err(kern::NATIVE_IPC_NO_PEER) => {
-            let result = launch("/sys/apps/hati-desktop.eapp");
+            let result = launch(desktop_path);
             if result > 0 { Ok(()) } else { Err(("Desktop launch", if result == 0 { -33 } else { result })) }
         }
         Err(error) => Err(("Desktop endpoint", error)),
@@ -540,6 +578,7 @@ mod hati_autostart_tests {
         let polls = Cell::new(0);
         let waits = Cell::new(0);
         let result = hati_eapps_autostart(
+            "/sys/apps/hati-desktop.eapp",
             |path| { launched.borrow_mut().push(path.to_owned()); if path.contains("services") { 42 } else { 43 } },
             |name| {
                 if name == "hati.desktop.preview" { return Err(kern::NATIVE_IPC_NO_PEER); }
@@ -564,6 +603,7 @@ mod hati_autostart_tests {
             let launched = RefCell::new(Vec::new());
             let waits = Cell::new(0);
             let result = hati_eapps_autostart(
+                "/sys/apps/hati-desktop.eapp",
                 |path| { launched.borrow_mut().push(path.to_owned()); service_pid },
                 |_| Err(kern::NATIVE_IPC_NO_PEER),
                 |_| alive,
@@ -578,6 +618,7 @@ mod hati_autostart_tests {
     #[test]
     fn existing_endpoints_are_not_started_again() {
         let result = hati_eapps_autostart(
+            "/sys/apps/hati-desktop.eapp",
             |_| panic!("already running"),
             |_| Ok(42),
             |_| panic!("no wait needed"),
@@ -589,6 +630,7 @@ mod hati_autostart_tests {
     #[test]
     fn reports_desktop_launch_failure_after_services_are_ready() {
         let result = hati_eapps_autostart(
+            "/sys/apps/hati-desktop.eapp",
             |_| -5,
             |name| if name == "hati.documents.experimental" { Ok(42) } else { Err(kern::NATIVE_IPC_NO_PEER) },
             |_| true,
@@ -596,6 +638,21 @@ mod hati_autostart_tests {
         );
         assert_eq!(result, Err(("Desktop launch", -5)));
     }
+
+    #[test]
+    fn desktop_shortcut_starts_the_selected_path_after_services() {
+        let launched = RefCell::new(Vec::new());
+        let result = hati_eapps_autostart(
+            "/sd0/1/ESP32-OS/apps/hati-desktop.eapp",
+            |path| { launched.borrow_mut().push(path.to_owned()); 43 },
+            |name| if name == "hati.documents.experimental" { Ok(42) } else { Err(kern::NATIVE_IPC_NO_PEER) },
+            |_| true,
+            || panic!("services already ready"),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(*launched.borrow(), ["/sd0/1/ESP32-OS/apps/hati-desktop.eapp"]);
+    }
+
 }
 
 // ------------------------------------------------------------ @icon
@@ -656,7 +713,7 @@ pub fn hintergrund_grund(hg: &crate::konfig::Hintergrund, w: i32, h: i32) -> Gru
     Grund::Verlauf(VERLAEUFE[i].2, VERLAEUFE[i].3)
 }
 
-fn icon_zeichnen(w: i32, h: i32, grund: &Grund) {
+fn icon_zeichnen(w: i32, h: i32, grund: &Grund, apps: &[Anwendung], native: &[crate::apps::DesktopApp], previous: usize) -> usize {
     use kern::grafik::zu565;
     let t0 = sys::zeit_ns();
     // Streifen begrenzen den temporären Speicher auch bei grossen Bildschirmen.
@@ -666,7 +723,13 @@ fn icon_zeichnen(w: i32, h: i32, grund: &Grund) {
         Grund::GrossesBild(b) => kern::grafik::von565(b.pixel(x.clamp(0, w - 1) as u32, y.clamp(0, h - 1) as u32)),
     };
     let zeilen = ((h - LEISTE_H - 8) / ZELLE_H).max(1);
-    let apps: Vec<_> = anwendungen().into_iter().filter(|a| a.auf_desktop).collect();
+    let columns = ((w - 8) / ZELLE_W).max(0) as usize;
+    let available = (columns * zeilen as usize).saturating_sub(apps.len());
+    let native_count = native.len().min(available);
+    if native_count < native.len() {
+        sys::debug_text(&format!("@icon: {} native shortcuts do not fit on the desktop", native.len() - native_count));
+    }
+    let count = apps.len() + native_count;
     let (mut t_grund, mut t_sym, mut t_misch, mut t_text, mut t_aus) = (0u64, 0u64, 0u64, 0u64, 0u64);
     sys::neuzeichnen(1);
     sys::fenster((w - 1) as u32, (h - 1) as u32, 0x41_000000, 0, None);
@@ -690,14 +753,21 @@ fn icon_zeichnen(w: i32, h: i32, grund: &Grund) {
             }
         }
         t_grund += sys::zeit_ns() - z_grund;
-        for (i, a) in apps.iter().enumerate() {
+        for i in 0..count {
             let (sp, ze) = (i as i32 / zeilen, i as i32 % zeilen);
             let (x, y) = (8 + sp * ZELLE_W, 8 + ze * ZELLE_H);
             if y + ZELLE_H <= y0 as i32 || y >= (y0 + rows) as i32 {
                 continue;
             }
             let z0 = sys::zeit_ns();
-            let s = symbol(a.symbol, SYM);
+            let builtin_icon;
+            let (title, s) = if let Some(app) = apps.get(i) {
+                builtin_icon = symbol(app.symbol, SYM);
+                (app.name(), &builtin_icon)
+            } else {
+                let app = &native[i - apps.len()];
+                (app.title.as_str(), &app.icon)
+            };
             let z1 = sys::zeit_ns();
             let (sx, sy) = (x + (ZELLE_W - SYM as i32) / 2, y + 4);
             for yy in 0..s.h as i32 {
@@ -714,7 +784,7 @@ fn icon_zeichnen(w: i32, h: i32, grund: &Grund) {
                 }
             }
             let z2 = sys::zeit_ns();
-            let t: String = a.name().chars().take(13).collect();
+            let t: String = title.chars().take(13).collect();
             let tw = 8 * t.chars().count() as i32;
             let zeichen = kern::schrift::zeichen(t.as_bytes(), kern::schrift::Kodierung::Utf8, false, t.chars().count());
             let mut z = kern::grafik::Zeichner::neu(&mut p);
@@ -739,7 +809,10 @@ fn icon_zeichnen(w: i32, h: i32, grund: &Grund) {
         sys::palettenbild(&roh, (bw as u32) << 16 | rows as u32, y0 as u32, 16, &[], 0);
         t_aus += sys::zeit_ns() - z_aus;
     }
-    for (i, _) in apps.iter().enumerate() {
+    for i in count..previous {
+        sys::knopf(0, 0, (10 + i as u32) | 0x8000_0000, 0);
+    }
+    for i in 0..count {
         let (sp, ze) = (i as i32 / zeilen, i as i32 % zeilen);
         let (x, y) = (8 + sp * ZELLE_W, 8 + ze * ZELLE_H);
         sys::knopf((x as u32) << 16 | (ZELLE_W - 1) as u32, (y as u32) << 16 | (ZELLE_H - 1) as u32, 0x4000_0000 | (10 + i as u32), 0);
@@ -755,6 +828,7 @@ fn icon_zeichnen(w: i32, h: i32, grund: &Grund) {
         t_text / 1_000_000,
         t_aus / 1_000_000
     ));
+    count
 }
 
 /// Bildschirm-Mitte des Desktop-Symbols von `programm` – für Tests und den
@@ -772,10 +846,20 @@ pub fn icon() {
     let (w, h) = bildschirm();
     sys::maske(0x05);
     let mut erst = true;
+    let mut generation = crate::apps::desktop_generation();
+    let mut native = match crate::apps::desktop_apps() {
+        Ok(apps) => apps,
+        Err(error) => {
+            sys::debug_text(&format!("@icon: native app scan failed: {error}"));
+            Vec::new()
+        }
+    };
+    let mut visible = Vec::new();
+    let mut count = 0;
     // Hintergrund nur neu berechnen, wenn er sich geändert hat
     let mut bild: Option<(crate::konfig::Hintergrund, Grund)> = None;
     loop {
-        match sys::warte_ereignis() {
+        match sys::warte_ereignis_max(100) {
             1 => {
                 let hg = crate::konfig::hintergrund();
                 if bild.as_ref().is_none_or(|(k, _)| *k != hg) {
@@ -785,7 +869,8 @@ pub fn icon() {
                     bild = Some((hg, b));
                 }
                 if let Some((_, b)) = &bild {
-                    icon_zeichnen(w, h, b);
+                    visible = anwendungen().into_iter().filter(|app| app.auf_desktop).collect();
+                    count = icon_zeichnen(w, h, b, &visible, &native, count);
                 }
                 if erst {
                     sys::fensterebene(2, u32::MAX, (-2i32) as u32);
@@ -795,21 +880,35 @@ pub fn icon() {
             3 => {
                 let k = sys::knopf_id();
                 let (id, rechts) = (k >> 8, k & 2 != 0);
-                let liste: Vec<Anwendung> = anwendungen().into_iter().filter(|a| a.auf_desktop).collect();
-                if let Some(a) = id.checked_sub(10).and_then(|i| liste.get(i as usize)) {
-                    if rechts {
-                        // Langer Druck (Rechtsklick): Kontextmenü
+                if let Some(index) = id.checked_sub(10).map(|i| i as usize).filter(|i| *i < count) {
+                    let open = if rechts {
                         let m = sys::maus(0);
-                        let wahl = kontextmenue((m >> 16) as i32, (m & 0xFFFF) as i32, &[kern::sprache::t("Open", "Öffnen"), kern::sprache::t("Cancel", "Abbrechen")]);
-                        if wahl == Some(0) {
-                            starten(a.programm);
+                        kontextmenue((m >> 16) as i32, (m & 0xFFFF) as i32, &[kern::sprache::t("Open", "Öffnen"), kern::sprache::t("Cancel", "Abbrechen")]) == Some(0)
+                    } else { true };
+                    if open {
+                        if let Some(app) = visible.get(index) {
+                            starten(app.programm);
+                        } else if let Some(app) = native.get(index - visible.len()) {
+                            native_desktop_starten(app);
                         }
-                    } else {
-                        starten(a.programm);
                     }
                 }
             }
             _ => {}
+        }
+        let next = crate::apps::desktop_generation();
+        if next != generation {
+            generation = next;
+            match crate::apps::desktop_apps() {
+                Ok(apps) => {
+                    native = apps;
+                    if let Some((_, b)) = &bild {
+                        visible = anwendungen().into_iter().filter(|app| app.auf_desktop).collect();
+                        count = icon_zeichnen(w, h, b, &visible, &native, count);
+                    }
+                }
+                Err(error) => sys::debug_text(&format!("@icon: native app scan failed: {error}")),
+            }
         }
     }
 }
@@ -1494,16 +1593,10 @@ mod tests {
     fn symbole_wie_streifen() {
         let s = kolibri::dekoder::dekodieren(include_bytes!("../daten/icons32.png")).expect("PNG").1.pop().expect("Bild");
         let n = s.h as usize / 32;
-        assert_eq!(n + usize::from(cfg!(feature = "experimental-hati-eapps")), erzeugt::SYMBOLE_ANZAHL);
+        assert_eq!(n, erzeugt::SYMBOLE_ANZAHL);
         for i in 0..n {
             let k = symbol_entpacken(&erzeugt::SYMBOLE_32, i, 32);
             assert_eq!(k.px, s.px[i * 1024..(i + 1) * 1024], "Symbol {i} 32×32");
-        }
-        #[cfg(feature = "experimental-hati-eapps")]
-        {
-            let hati = kolibri::dekoder::dekodieren(include_bytes!("../daten/hati-icon.png")).unwrap().1.pop().unwrap();
-            let app = crate::anwendungen().into_iter().find(|app| app.programm == "@hati-desktop").unwrap();
-            assert_eq!(symbol_entpacken(&erzeugt::SYMBOLE_32, app.symbol, 32).px, hati.px);
         }
     }
 }

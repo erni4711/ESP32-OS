@@ -291,7 +291,11 @@ fn opt_in_allocator_uses_process_heap_and_preserves_alignment() {
 
 #[test]
 fn optional_interfaces_are_size_checked_and_fonts_are_released() {
-    use esp32os_app::raw::{AtomicStorageV1, AuthenticatedGetV1, ClockV1, ClockV2, DeviceV1, DiscoveryExtension, FontExtension, FontInfo, FontMetricsV1, IpcMessage, IpcV1, IpcV2, NamedSettingsV1, NamedStorageV1, ProcessV1, Rgb565V1, TextWebSocketV1, WallClockV1};
+    use esp32os_app::raw::{
+        AtomicStorageV1, AuthenticatedGetV1, ClockV1, ClockV2, DeviceV1, DiscoveryExtension, FontExtension, FontInfo,
+        FontMetricsV1, IpcMessage, IpcV1, IpcV2, NamedSettingsV1, NamedStorageV1, ProcessV1, Rgb565V1, TextWebSocketV1,
+        WallClockV1,
+    };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static RELEASES: AtomicUsize = AtomicUsize::new(0);
@@ -308,19 +312,22 @@ fn optional_interfaces_are_size_checked_and_fonts_are_released() {
     unsafe extern "C" fn font_free(_: *mut c_void) {
         RELEASES.fetch_add(1, Ordering::SeqCst);
     }
-    unsafe extern "C" fn monotonic_ns() -> u64 { 123 }
-    static CLOCK: ClockV1 = ClockV1 {
-        version: 1,
-        struct_size: core::mem::size_of::<ClockV1>() as u32,
-        monotonic_ns,
-    };
-    unsafe extern "C" fn sleep_ms(ms: u32) -> i32 { if ms <= 1000 { 0 } else { -33 } }
-    static CLOCK_V2: ClockV2 = ClockV2 {
-        version: 2, struct_size: core::mem::size_of::<ClockV2>() as u32, monotonic_ns, sleep_ms,
-    };
-    unsafe extern "C" fn unix_seconds() -> i64 { 1_800_000_000 }
+    unsafe extern "C" fn monotonic_ns() -> u64 {
+        123
+    }
+    static CLOCK: ClockV1 = ClockV1 { version: 1, struct_size: core::mem::size_of::<ClockV1>() as u32, monotonic_ns };
+    unsafe extern "C" fn sleep_ms(ms: u32) -> i32 {
+        if ms <= 1000 { 0 } else { -33 }
+    }
+    static CLOCK_V2: ClockV2 =
+        ClockV2 { version: 2, struct_size: core::mem::size_of::<ClockV2>() as u32, monotonic_ns, sleep_ms };
+    unsafe extern "C" fn unix_seconds() -> i64 {
+        1_800_000_000
+    }
     unsafe extern "C" fn local_seconds(utc: i64, output: *mut i64) -> i32 {
-        if utc == i64::MAX { return -33; }
+        if utc == i64::MAX {
+            return -33;
+        }
         unsafe { output.write(utc + 3600) };
         0
     }
@@ -331,8 +338,13 @@ fn optional_interfaces_are_size_checked_and_fonts_are_released() {
         local_seconds,
     };
     unsafe extern "C" fn atomic_read(_: *const u8, _: u32, _: u32, buffer: *mut u8, capacity: u32) -> i32 {
-        if capacity < 2 { return -33; }
-        unsafe { buffer.write(b'o'); buffer.add(1).write(b'k'); }
+        if capacity < 2 {
+            return -33;
+        }
+        unsafe {
+            buffer.write(b'o');
+            buffer.add(1).write(b'k');
+        }
         2
     }
     unsafe extern "C" fn atomic_replace(_: *const u8, _: u32, _: *const u8, length: u32) -> i32 {
@@ -344,7 +356,9 @@ fn optional_interfaces_are_size_checked_and_fonts_are_released() {
         read: atomic_read,
         replace: atomic_replace,
     };
-    unsafe extern "C" fn named_claim(_: *const u8, len: u32) -> i32 { if len == 4 { 17 } else { -36 } }
+    unsafe extern "C" fn named_claim(_: *const u8, len: u32) -> i32 {
+        if len == 4 { 17 } else { -36 }
+    }
     unsafe extern "C" fn named_release(handle: u32) -> i32 {
         assert_eq!(handle, 17);
         STORAGE_RELEASES.fetch_add(1, Ordering::SeqCst);
@@ -359,12 +373,18 @@ fn optional_interfaces_are_size_checked_and_fonts_are_released() {
         if length == 4 { 0 } else { -41 }
     }
     static NAMED_STORAGE: NamedStorageV1 = NamedStorageV1 {
-        version: 1, struct_size: core::mem::size_of::<NamedStorageV1>() as u32,
-        claim: named_claim, release: named_release, read: named_read, replace: named_replace,
+        version: 1,
+        struct_size: core::mem::size_of::<NamedStorageV1>() as u32,
+        claim: named_claim,
+        release: named_release,
+        read: named_read,
+        replace: named_replace,
     };
     unsafe extern "C" fn setting_read(handle: u32, _: *const u8, len: u32, output: *mut u8, capacity: u32) -> i32 {
         assert_eq!(handle, 17);
-        if len != 3 { return -5; }
+        if len != 3 {
+            return -5;
+        }
         unsafe { atomic_read(core::ptr::null(), 0, 0, output, capacity) }
     }
     unsafe extern "C" fn setting_write(handle: u32, _: *const u8, _: u32, _: *const u8, len: u32) -> i32 {
@@ -372,36 +392,54 @@ fn optional_interfaces_are_size_checked_and_fonts_are_released() {
         if len == 3 { 0 } else { -33 }
     }
     static NAMED_SETTINGS: NamedSettingsV1 = NamedSettingsV1 {
-        version: 1, struct_size: core::mem::size_of::<NamedSettingsV1>() as u32,
-        read: setting_read, write: setting_write,
+        version: 1,
+        struct_size: core::mem::size_of::<NamedSettingsV1>() as u32,
+        read: setting_read,
+        write: setting_write,
     };
     unsafe extern "C" fn device_read(key: u32, output: *mut i32) -> i32 {
-        if key != 4 { return -33; }
-        unsafe { output.write(8); }
+        if key != 4 {
+            return -33;
+        }
+        unsafe {
+            output.write(8);
+        }
         0
     }
     unsafe extern "C" fn device_write(key: u32, value: i32) -> i32 {
         if key == 4 && (1..=10).contains(&value) { 0 } else { -33 }
     }
     static DEVICE: DeviceV1 = DeviceV1 {
-        version: 1, struct_size: core::mem::size_of::<DeviceV1>() as u32, read: device_read, write: device_write,
+        version: 1,
+        struct_size: core::mem::size_of::<DeviceV1>() as u32,
+        read: device_read,
+        write: device_write,
     };
     unsafe extern "C" fn draw_rgb565(x: i32, y: i32, w: u32, h: u32, _: *const u8, len: u32) -> i32 {
         if (x, y, w, h, len) == (-1, 2, 2, 2, 8) { 0 } else { -33 }
     }
-    static RGB565: Rgb565V1 = Rgb565V1 {
-        version: 1, struct_size: core::mem::size_of::<Rgb565V1>() as u32, draw: draw_rgb565,
-    };
+    static RGB565: Rgb565V1 =
+        Rgb565V1 { version: 1, struct_size: core::mem::size_of::<Rgb565V1>() as u32, draw: draw_rgb565 };
     unsafe extern "C" fn launch(_: *const u8, path_len: u32, _: *const u8, _: u32) -> i32 {
         if path_len == 10 { 42 } else { -5 }
     }
     unsafe extern "C" fn process_status(pid: u32) -> i32 {
-        match pid { 42 => 0, 43 => 3, 44 => 99, _ => -36 }
+        match pid {
+            42 => 0,
+            43 => 3,
+            44 => 99,
+            _ => -36,
+        }
     }
-    unsafe extern "C" fn window_layer(layer: u32) -> i32 { if layer <= 1 { 0 } else { -33 } }
+    unsafe extern "C" fn window_layer(layer: u32) -> i32 {
+        if layer <= 1 { 0 } else { -33 }
+    }
     static PROCESS: ProcessV1 = ProcessV1 {
-        version: 1, struct_size: core::mem::size_of::<ProcessV1>() as u32, launch,
-        status: process_status, window_layer,
+        version: 1,
+        struct_size: core::mem::size_of::<ProcessV1>() as u32,
+        launch,
+        status: process_status,
+        window_layer,
     };
     unsafe extern "C" fn ws_connect(_: *const u8, len: u32, _: *const u8, _: u32) -> i32 {
         if len > 0 { 23 } else { -33 }
@@ -410,8 +448,12 @@ fn optional_interfaces_are_size_checked_and_fonts_are_released() {
         if handle == 23 && len == 4 { 0 } else { -33 }
     }
     unsafe extern "C" fn ws_receive(handle: u32, output: *mut u8, cap: u32) -> i32 {
-        if handle != 23 || cap < 4 { return -37; }
-        unsafe { core::ptr::copy_nonoverlapping(b"pong".as_ptr(), output, 4); }
+        if handle != 23 || cap < 4 {
+            return -37;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(b"pong".as_ptr(), output, 4);
+        }
         4
     }
     unsafe extern "C" fn ws_close(handle: u32) -> i32 {
@@ -420,15 +462,31 @@ fn optional_interfaces_are_size_checked_and_fonts_are_released() {
         0
     }
     static WEBSOCKET: TextWebSocketV1 = TextWebSocketV1 {
-        version: 1, struct_size: core::mem::size_of::<TextWebSocketV1>() as u32,
-        connect: ws_connect, send: ws_send, receive: ws_receive, close: ws_close,
+        version: 1,
+        struct_size: core::mem::size_of::<TextWebSocketV1>() as u32,
+        connect: ws_connect,
+        send: ws_send,
+        receive: ws_receive,
+        close: ws_close,
     };
     unsafe extern "C" fn http_get(
-        _: *const u8, _: u32, _: *const u8, token_len: u32, _: *const u8, _: u32, _: u32,
-        output: *mut u8, capacity: u32, status: *mut u32,
+        _: *const u8,
+        _: u32,
+        _: *const u8,
+        token_len: u32,
+        _: *const u8,
+        _: u32,
+        _: u32,
+        output: *mut u8,
+        capacity: u32,
+        status: *mut u32,
     ) -> i32 {
-        if token_len == 0 { return -33; }
-        if capacity < 3 { return -37; }
+        if token_len == 0 {
+            return -33;
+        }
+        if capacity < 3 {
+            return -37;
+        }
         unsafe {
             core::ptr::copy_nonoverlapping(b"ok".as_ptr(), output, 2);
             status.write(200);
@@ -436,11 +494,24 @@ fn optional_interfaces_are_size_checked_and_fonts_are_released() {
         2
     }
     static HTTP: AuthenticatedGetV1 = AuthenticatedGetV1 {
-        version: 1, struct_size: core::mem::size_of::<AuthenticatedGetV1>() as u32, get: http_get,
+        version: 1,
+        struct_size: core::mem::size_of::<AuthenticatedGetV1>() as u32,
+        get: http_get,
     };
-    unsafe extern "C" fn measure(_: *const c_void, _: *const u8, len: u32) -> i32 { len as i32 }
+    unsafe extern "C" fn measure(_: *const c_void, _: *const u8, len: u32) -> i32 {
+        len as i32
+    }
     unsafe extern "C" fn draw_clipped(
-        _: *const c_void, _: i32, _: i32, _: u32, _: *const u8, len: u32, _: i32, _: i32, w: u32, h: u32,
+        _: *const c_void,
+        _: i32,
+        _: i32,
+        _: u32,
+        _: *const u8,
+        len: u32,
+        _: i32,
+        _: i32,
+        w: u32,
+        h: u32,
     ) -> i32 {
         assert_eq!((w, h), (10, 10));
         len as i32
@@ -459,7 +530,9 @@ fn optional_interfaces_are_size_checked_and_fonts_are_released() {
     unsafe extern "C" fn publish(_: *const u8, len: u32, version: u32) -> i32 {
         if len == 6 && version == 1 { 0 } else { -33 }
     }
-    unsafe extern "C" fn unpublish() -> i32 { 0 }
+    unsafe extern "C" fn unpublish() -> i32 {
+        0
+    }
     unsafe extern "C" fn discover(_: *const u8, _: u32, _: u32, output: *mut u32) -> i32 {
         unsafe { output.write(42) };
         0
@@ -467,10 +540,16 @@ fn optional_interfaces_are_size_checked_and_fonts_are_released() {
     unsafe extern "C" fn request(peer: u32, id: u32, timeout: u32, _: *const u8, len: u32) -> i32 {
         if (peer, id, timeout, len) == (42, 7, 100, 4) { 0 } else { -33 }
     }
-    unsafe extern "C" fn reply(_: u32, _: u32, _: *const u8, _: u32) -> i32 { 0 }
-    unsafe extern "C" fn event(_: u32, _: *const u8, _: u32) -> i32 { 0 }
+    unsafe extern "C" fn reply(_: u32, _: u32, _: *const u8, _: u32) -> i32 {
+        0
+    }
+    unsafe extern "C" fn event(_: u32, _: *const u8, _: u32) -> i32 {
+        0
+    }
     unsafe extern "C" fn receive(info: *mut IpcMessage, output: *mut u8, capacity: u32) -> i32 {
-        if capacity < 2 { return -37; }
+        if capacity < 2 {
+            return -37;
+        }
         unsafe {
             output.write(b'o');
             output.add(1).write(b'k');
@@ -478,18 +557,39 @@ fn optional_interfaces_are_size_checked_and_fonts_are_released() {
         }
         0
     }
-    unsafe extern "C" fn cancel(_: u32) -> i32 { 0 }
+    unsafe extern "C" fn cancel(_: u32) -> i32 {
+        0
+    }
     static IPC: IpcV1 = IpcV1 {
-        version: 1, struct_size: core::mem::size_of::<IpcV1>() as u32, publish, unpublish,
-        discover, request, reply, event, receive, cancel,
+        version: 1,
+        struct_size: core::mem::size_of::<IpcV1>() as u32,
+        publish,
+        unpublish,
+        discover,
+        request,
+        reply,
+        event,
+        receive,
+        cancel,
     };
-    unsafe extern "C" fn watch(peer: u32) -> i32 { if peer == 42 { 0 } else { -36 } }
+    unsafe extern "C" fn watch(peer: u32) -> i32 {
+        if peer == 42 { 0 } else { -36 }
+    }
     static IPC_V2: IpcV2 = IpcV2 {
         base: IpcV1 {
-            version: 2, struct_size: core::mem::size_of::<IpcV2>() as u32, publish, unpublish,
-            discover, request, reply, event, receive, cancel,
+            version: 2,
+            struct_size: core::mem::size_of::<IpcV2>() as u32,
+            publish,
+            unpublish,
+            discover,
+            request,
+            reply,
+            event,
+            receive,
+            cancel,
         },
-        watch, unwatch: watch,
+        watch,
+        unwatch: watch,
     };
     unsafe extern "C" fn query(id: u32, version: u32, output: *mut *const c_void) -> i32 {
         if id == esp32os_app::CAP_CLOCK && version == 2 {
@@ -538,8 +638,10 @@ fn optional_interfaces_are_size_checked_and_fonts_are_released() {
     assert_eq!(app.draw_rgb565(0, 0, 1, 1, &[0; 2]), Err(Error::UNSUPPORTED));
     assert!(matches!(app.process(), Err(Error::UNSUPPORTED)));
     assert!(matches!(app.text_websocket("wss://example.test", &[]), Err(Error::UNSUPPORTED)));
-    assert_eq!(app.authenticated_get("https://example.test", "token", &[], false, &mut [0; 8]),
-        Err(Error::UNSUPPORTED));
+    assert_eq!(
+        app.authenticated_get("https://example.test", "token", &[], false, &mut [0; 8]),
+        Err(Error::UNSUPPORTED)
+    );
     assert!(matches!(app.load_font("font.hbf"), Err(Error::UNSUPPORTED)));
     assert!(matches!(app.ipc(), Err(Error::UNSUPPORTED)));
 

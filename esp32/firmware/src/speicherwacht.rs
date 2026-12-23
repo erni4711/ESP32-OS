@@ -13,6 +13,8 @@ unsafe extern "C" {
     fn esp32os_speicherbericht();
     fn esp32os_ptr_in_psram(pointer: *const u8) -> bool;
     fn esp32os_psram_segments(text: *mut usize, rodata: *mut usize, bss: *mut usize);
+    #[cfg(feature = "waveshare-lcd-x")]
+    fn esp32os_psram_address_report(fb0: usize, fb1: usize, fb_bytes: usize);
 }
 
 /// Snapshot fields are sampled independently while the system is running.
@@ -40,7 +42,8 @@ pub fn psram_karte() -> String {
     // SAFETY: the C helper writes the three valid out-parameters.
     unsafe { esp32os_psram_segments(&mut text, &mut rodata, &mut bss) };
     let pool_bytes = pool.map_or(0, |(_, _, total)| total);
-    let other = kern::memory_stats::unattributed(heap, free, &[pool_bytes, display, windows, native])
+    let display_in_heap = if option_env!("ESP32OS_FIXED_FRAMEBUFFER").is_some() { 0 } else { display };
+    let other = kern::memory_stats::unattributed(heap, free, &[pool_bytes, display_in_heap, windows, native])
         .map_or_else(|| "unavailable".to_string(), |v| v.to_string());
     let nonheap = physical.checked_sub(heap).map_or_else(|| "unavailable".to_string(), |v| v.to_string());
     let pool_text = pool.map_or_else(|| "absent".to_string(), |(free, largest, total)| format!("{total}/{free}/{largest}"));
@@ -111,6 +114,14 @@ pub fn starten() {
             if n % 30 == 0 || s == 20 {
                 log::info!("{}", zeile(s));
                 log::info!("{}", psram_karte());
+                #[cfg(feature = "waveshare-lcd-x")]
+                if option_env!("ESP32OS_PSRAM_ADDRESSES").is_some() && s >= 20 {
+                    let [fb0, fb1] = crate::display::framebuffer_addresses();
+                    if fb0 != 0 {
+                        // SAFETY: the helper only examines addresses and registered heap metadata.
+                        unsafe { esp32os_psram_address_report(fb0, fb1, crate::display::FB_BYTES) };
+                    }
+                }
             }
             // M4-Lecksuche (Build `ESP32OS_HEAP_TRACE`): Spur ab 60 s (Desktop
             // ruht), Ausgabe nach `ESP32OS_HEAPSPUR_ENDE` s (Ende einer

@@ -15,6 +15,9 @@ returns HTTP 503 if memory is insufficient or the image exceeds the run buffer.
 It is not a guarantee that every complex image can be captured in low memory.
 
 The serial memory monitor also logs `PSRAM-MAP` in bytes every 30 seconds.
+For LCD-X diagnostic builds, `ESP32OS_PSRAM_ADDRESSES=1` additionally logs
+framebuffer virtual addresses, registered PSRAM heap ranges and their MMU
+physical offsets. These independently sampled ranges may change while running.
 It reports physical and heap sizes, the shared pool, display and PSRAM window
 pixel payloads, native executable image payloads, and an estimated remaining
 heap allocation. Samples are taken independently, so the estimate can be
@@ -25,6 +28,45 @@ outside registered PSRAM heaps, not a measurement of firmware code alone.
 Mapped XIP segment sizes and external BSS are reported separately and may
 overlap the heap or `nonheap` due to alignment and mapping; do not add them to
 the other figures. No per-task heap tracking is enabled by this report.
+
+### Experimental fixed LCD-X framebuffers
+
+`-FixedFramebuffers` is a build-only experiment for the LCD-X rev1.3 with
+32 MiB PSRAM. It reserves physical offsets `0x01C00000–0x02000000` before
+heap registration and maps them to `0x4BC00000–0x4C000000`. Two 2 MiB slots
+each hold a 2,048,000-byte framebuffer; the remaining 48 KiB per slot is
+reserved padding. XIP remains at the beginning of PSRAM.
+On the rev1.3 LCD-X, the MMU mappings, heap boundary, screenshot and physical
+display have been checked with this experimental layout.
+
+The option prepares isolated ESP-IDF 5.5.5 component overrides in
+`C:\p4fxc`, refusing to overwrite differing existing files. It aborts on an
+unexpected PSRAM layout and does not automatically flash a device. For the
+HATi configuration used on the test device:
+
+```powershell
+$env:ESP32OS_NATIVE_LCD_X = '1'
+$env:ESP32OS_DIRECT_LCD_X = '1'
+.\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -ChipRevision rev1_3 -Nur esp32os -HatiPreview -HatiLayout12M -NativeApps -HatiEapps -HatiEappHttps -HatiEappWebSocket -HatiEappStreamHttp -FixedFramebuffers -NurBauen
+```
+
+In this build, `display_pixels` is outside the registered heap and is not
+subtracted from `heap_other_est`; `nonheap` includes the 4 MiB reservation.
+
+### Experimental HATi single-framebuffer drawing
+
+Add `-HatiSingleFramebuffer` to the build command above and install a matching
+HATi Panel app. This profile allocates only one framebuffer, reserving physical
+offsets `0x01E00000–0x02000000` and mapping them to `0x4BC00000–0x4BE00000`.
+It returns the other 2 MiB slot to the contiguous PSRAM heap, whose upper
+boundary becomes `0x49E00000`. The remaining slot holds 2,048,000 pixel bytes
+plus 48 KiB padding. Overrides are isolated in `C:\p4fx1c`, and build output
+uses the `1f` suffix to avoid reusing the earlier two-allocation experiment.
+Only the displayed framebuffer is used for scanout updates. HATi Panel draws into that
+framebuffer when unobscured, while retaining its normal window backing store.
+Overlapping windows and the touchpad cursor use the compositor instead. Other
+applications always use the compositor. The experiment may tear and is not
+enabled in normal builds; rebuild without this option to revert.
 
 ## Boards
 
@@ -195,15 +237,45 @@ local approximations; other icon names are shown as text. Imported HATi colors
 with the explicit-color flag appear in the editor but are not yet rendered by
 ESP32-OS. Saving unrelated fields preserves those colors.
 The tile editor can add and edit empty, sensor, scene, switch/light, climate, folder,
-settings, home, clock and text tiles, including their position and size. Select
-**Save tiles**; reopen HATi Desktop or navigate away and
+settings, home, clock and text tiles, including their position and size.
+Column, row, width and height use compact number fields together in one row.
+Selecting an unused grid cell opens fresh Empty-tile settings, including when
+an older saved Empty entry occupied that cell. Applying a nonempty type creates
+the tile; saving omits all Empty entries while preserving other tiles' positions,
+unknown fields and document wrappers.
+Select
+**Save tiles**; reopen HATi Panel or navigate away and
 back to reload a saved grid. Folder tiles select their destination by folder
 name and ID, including unnamed folder slots. Clock controls cover time/date formats,
 alignment, font sizes, weekday, shadow and battery; text tiles include a size
 selector. The preview approximates font sizes, and its automatic clock format uses
-24-hour time and DD.MM.YYYY. Weather, media, camera and WLED tiles also expose
-their Home Assistant entity ID; other type-specific settings remain in advanced
-JSON. Gallery tiles expose the slideshow interval and three sources: an SD
+24-hour time and DD.MM.YYYY. Weather, media and WLED tiles also expose
+their Home Assistant entity ID. Switch/light tiles offer a **Home Assistant
+switch or light** dropdown containing `switch.*` and `light.*` entities, with
+**Refresh entities** to reload it. This requires updated Gallery-enabled HATi
+Services alongside the updated Admin EApp. Discovery uses Services' existing
+Home Assistant WebSocket and temporarily holds the Gallery lease; it returns
+up to 512 switch/light entity IDs and their display-only `friendly_name`, without
+exposing states or other attributes. Switch/light, climate and camera dropdowns display
+friendly names alphabetically, fall back to IDs when names are unavailable, and
+disambiguate duplicate names with IDs. Only the entity ID is stored in the tile.
+The Home Assistant discovery response remains limited to 1 MiB. Larger lists,
+connection failures and unavailable Services are reported explicitly. The
+configured entity remains selectable if missing from Home Assistant. Loading
+or refreshing the list does not change the tile; select an entity, apply the
+tile and save the grid to persist the choice.
+Climate tiles likewise offer a **Home Assistant climate entity** dropdown with
+**Refresh entities**, limited to 512 `climate.*` entities and using the same
+connection, display-name and ID-storage behavior.
+Camera tiles offer a **Home Assistant camera**
+dropdown populated through the same discovery API as HATi Camera, plus
+**Refresh cameras** to reload it. Discovery requires matching HATi Services
+built with `experimental-gallery` and configured Home Assistant access; it
+temporarily holds the Gallery lease and lists up to 128 camera entity IDs.
+Existing configured cameras remain selectable even if Home Assistant does not
+return them. Loading or refreshing the list does not change the tile; select a
+camera and save the tile grid to persist the choice. Other type-specific
+settings remain in advanced JSON. Gallery tiles expose the slideshow interval and three sources: an SD
 folder relative to the card root (blank uses `gallery`), a Home Assistant image
 entity, or a Home Assistant Media folder ID such as
 `media-source://media_source/local/photos`. Select **Home Assistant Media Browser
@@ -218,7 +290,12 @@ active Home Assistant connection and HATi Services built with
 `experimental-gallery`; this feature is disabled by default. It temporarily
 holds the Gallery lease, so another Gallery session can prevent browsing. Close
 the browser when finished; abandoned sessions expire after two minutes.
-HATi Desktop's experimental Gallery tile
+When the lease starts a Home Assistant connection, browsing displays
+**Connecting to Home Assistant…** and waits before requesting media sources.
+If the connection or folder listing does not finish within the browser's
+polling limit (120 attempts, 500 ms between pending responses), it reports a
+timeout and releases the lease.
+HATi Panel's experimental Gallery tile
 preview and fullscreen handoff currently support SD only and require
 `/sys/apps/hati-gallery.eapp`; Home Assistant Gallery tile sources cannot yet
 be opened from Desktop. Gallery and Services support is experimental and has
@@ -267,7 +344,7 @@ These screenshots use illustrative data, not a live device configuration.
 
 ### Optional HATi bitmap fonts
 
-HATi Desktop opens `/sys/fonts/roboto-mono-16.hbf` and
+HATi Panel opens `/sys/fonts/roboto-mono-16.hbf` and
 `/sys/fonts/material-symbols-32.hbf` through the native font interface. When available, native
 anti-aliased Inter fonts (`/daten/fonts/inter-SIZE.hbf`) are loaded on demand
 for tile text; clock and text sizes follow the HATi settings. Font data is
@@ -300,7 +377,7 @@ its supported characters determine the generated glyph set. Missing glyphs
 use `?`.
 
 Copy the generated `.hbf` files to `fonts` on the data partition (visible
-as `/sys/fonts` in ESP32-OS), then reopen HATi Desktop. They are not bundled in
+as `/sys/fonts` in ESP32-OS), then reopen HATi Panel. They are not bundled in
 the firmware or automatically installed. Retain the Inter and other font license notices when
 distributing the generated files; the Material Symbols Apache-2.0/GPL-2.0-only
 distribution question remains open as described in the

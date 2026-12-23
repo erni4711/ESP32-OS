@@ -1,0 +1,25 @@
+[package]
+name = "esp32os-lvgl-remote"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+esp32os-app = { path = "../esp32os-app" }
+esp32os-lvgl-protocol = { path = "../lvgl-protocol" }
+
+[workspace]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[[example]]
+name = "lvgl-demo"
+path = "examples/lvgl_demo.rs"

@@ -4,6 +4,18 @@ use std::time::{Duration, Instant};
 #[global_allocator]
 static ALLOCATOR: KernAlloc = KernAlloc;
 
+fn with_desktop_icon(title: &str, icon: &[u8]) -> Vec<u8> {
+    let mut image = b"\x7fELF test executable".to_vec();
+    let payload_len = 2 + title.len() + icon.len();
+    image.extend_from_slice(&(title.len() as u16).to_le_bytes());
+    image.extend_from_slice(title.as_bytes());
+    image.extend_from_slice(icon);
+    image.extend_from_slice(b"EAPPDESK");
+    image.extend_from_slice(&1u32.to_le_bytes());
+    image.extend_from_slice(&(payload_len as u32).to_le_bytes());
+    image
+}
+
 #[test]
 fn discovers_both_media_refreshes_and_opens_launcher() {
     let root = std::env::temp_dir().join(format!("esp32os-app-launcher-{}", std::process::id()));
@@ -23,6 +35,26 @@ fn discovers_both_media_refreshes_and_opens_launcher() {
     assert_eq!(apps.len(), 2);
     assert_eq!(apps[0].path, "/sys/apps/Counter.eapp");
     assert!(!apps[0].sd && apps[1].sd);
+    assert!(desktop::apps::desktop_apps().unwrap().is_empty(), "old apps are not desktop shortcuts");
+    let icon = include_bytes!("../daten/hati-icon.png");
+    std::fs::write(internal.join("Counter.eapp"), with_desktop_icon("Counter", icon)).unwrap();
+    std::fs::write(sd.join("Counter.EAPP"), with_desktop_icon("SD counter", icon)).unwrap();
+    let shortcuts = desktop::apps::desktop_apps().unwrap();
+    assert_eq!(shortcuts.len(), 2);
+    assert_eq!((&shortcuts[0].path[..], &shortcuts[0].title[..]), ("/sys/apps/Counter.eapp", "Counter"));
+    assert_eq!((&shortcuts[1].path[..], &shortcuts[1].title[..]), ("/sd0/1/ESP32-OS/apps/Counter.EAPP", "SD counter"));
+    assert_eq!((shortcuts[0].icon.w, shortcuts[0].icon.h), (48, 48));
+    assert!(shortcuts[0].icon.px.iter().any(|pixel| *pixel >> 24 != 0));
+    let mut invalid = with_desktop_icon("broken", icon);
+    let end = invalid.len();
+    invalid[end - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
+    std::fs::write(internal.join("broken.eapp"), invalid).unwrap();
+    assert_eq!(desktop::apps::desktop_apps().unwrap().len(), 2, "invalid metadata is not shown");
+    let mut broken_icon = icon.to_vec();
+    broken_icon[30] ^= 1;
+    std::fs::write(internal.join("broken.eapp"), with_desktop_icon("broken", &broken_icon)).unwrap();
+    assert_eq!(desktop::apps::desktop_apps().unwrap().len(), 2, "corrupt PNG is not shown");
+    std::fs::remove_file(internal.join("broken.eapp")).unwrap();
     std::fs::remove_file(sd.join("Counter.EAPP")).unwrap();
     assert_eq!(desktop::apps::discover().unwrap().len(), 1);
     assert!(desktop::anwendungen().iter().any(|a| a.programm == "apps"));

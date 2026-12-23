@@ -2,11 +2,14 @@
 
 use alloc::{collections::VecDeque, string::String, vec::Vec};
 use esp32os_app::{AsyncTextWebSocket, AsyncWebSocketObservation, AsyncWebSocketSend, AsyncWebSocketStatus, Error};
-use hati_core::{ha, ha_energy, ha_entities, ha_handshake::{Handshake, HandshakeError}};
 #[cfg(feature = "experimental-gallery")]
 use hati_core::gallery;
 #[cfg(feature = "experimental-gallery")]
 use hati_core::{gallery_media_json, ha_events::ExternalMessage};
+use hati_core::{
+    ha, ha_energy, ha_entities,
+    ha_handshake::{Handshake, HandshakeError},
+};
 
 const HANDSHAKE_TIMEOUT_NS: u64 = 20_000_000_000;
 const SEND_TIMEOUT_MS: u32 = 10_000;
@@ -23,28 +26,50 @@ pub trait Socket {
     fn receive(&self, output: &mut [u8]) -> Result<usize, Error>;
     fn close(&self) -> Result<(), Error>;
     #[cfg(feature = "experimental-gallery")]
-    fn receive_part(&self, _: u32, _: &mut [u8]) -> Result<usize, Error> { Err(Error::UNSUPPORTED) }
+    fn receive_part(&self, _: u32, _: &mut [u8]) -> Result<usize, Error> {
+        Err(Error::UNSUPPORTED)
+    }
     #[cfg(feature = "experimental-gallery")]
-    fn acknowledge(&self) -> Result<(), Error> { Err(Error::UNSUPPORTED) }
+    fn acknowledge(&self) -> Result<(), Error> {
+        Err(Error::UNSUPPORTED)
+    }
     #[cfg(feature = "experimental-gallery")]
-    fn resize_receive(&self, _: u32) -> Result<(), Error> { Err(Error::UNSUPPORTED) }
+    fn resize_receive(&self, _: u32) -> Result<(), Error> {
+        Err(Error::UNSUPPORTED)
+    }
 }
 
 #[cfg(feature = "experimental-gallery")]
 impl Socket for esp32os_app::BoundedAsyncTextWebSocket<'_> {
-    fn poll(&self) -> Result<AsyncWebSocketObservation, Error> { self.poll() }
-    fn send(&self, message: &str, timeout_ms: u32) -> Result<(), Error> { self.send(message, timeout_ms) }
-    fn take_send_result(&self) -> Result<(), Error> { self.take_send_result() }
+    fn poll(&self) -> Result<AsyncWebSocketObservation, Error> {
+        self.poll()
+    }
+    fn send(&self, message: &str, timeout_ms: u32) -> Result<(), Error> {
+        self.send(message, timeout_ms)
+    }
+    fn take_send_result(&self) -> Result<(), Error> {
+        self.take_send_result()
+    }
     fn receive(&self, output: &mut [u8]) -> Result<usize, Error> {
         let count = self.receive_part(0, output)?;
-        if count != output.len() { return Err(Error::INVALID); }
+        if count != output.len() {
+            return Err(Error::INVALID);
+        }
         self.acknowledge()?;
         Ok(count)
     }
-    fn close(&self) -> Result<(), Error> { self.close() }
-    fn receive_part(&self, offset: u32, output: &mut [u8]) -> Result<usize, Error> { self.receive_part(offset, output) }
-    fn acknowledge(&self) -> Result<(), Error> { self.acknowledge() }
-    fn resize_receive(&self, capacity: u32) -> Result<(), Error> { self.resize_receive(capacity) }
+    fn close(&self) -> Result<(), Error> {
+        self.close()
+    }
+    fn receive_part(&self, offset: u32, output: &mut [u8]) -> Result<usize, Error> {
+        self.receive_part(offset, output)
+    }
+    fn acknowledge(&self) -> Result<(), Error> {
+        self.acknowledge()
+    }
+    fn resize_receive(&self, capacity: u32) -> Result<(), Error> {
+        self.resize_receive(capacity)
+    }
 }
 
 impl Socket for AsyncTextWebSocket<'_> {
@@ -152,14 +177,22 @@ impl<S: Socket> Session<S> {
 
     #[cfg(feature = "experimental-gallery")]
     pub fn large_header(&mut self, length: usize) -> Result<(u64, bool), SessionError> {
-        struct Input<'a, S> { socket: &'a S, offset: usize, length: usize }
+        struct Input<'a, S> {
+            socket: &'a S,
+            offset: usize,
+            length: usize,
+        }
         impl<S: Socket> gallery_media_json::Input for Input<'_, S> {
             type Error = Error;
             fn read(&mut self, output: &mut [u8]) -> Result<usize, Error> {
-                if self.offset == self.length { return Ok(0); }
+                if self.offset == self.length {
+                    return Ok(0);
+                }
                 let count = output.len().min(self.length - self.offset);
                 let read = self.socket.receive_part(self.offset as u32, &mut output[..count])?;
-                if read != count { return Err(Error::INVALID); }
+                if read != count {
+                    return Err(Error::INVALID);
+                }
                 self.offset += read;
                 Ok(read)
             }
@@ -174,7 +207,9 @@ impl<S: Socket> Session<S> {
             _ => SessionError::Protocol,
         })?;
         if self.in_flight.is_some_and(|(pending, _, _)| pending == id) {
-            if let Some((_, _, kind)) = self.in_flight.take() { self.finish_work(kind, id, success); }
+            if let Some((_, _, kind)) = self.in_flight.take() {
+                self.finish_work(kind, id, success);
+            }
         }
         Ok((id, success))
     }
@@ -199,8 +234,12 @@ impl<S: Socket> Session<S> {
     }
 
     pub fn queue_energy(&mut self, request: &ha_energy::Request<'_>) -> Result<u64, i32> {
-        if !self.ready() { return Err(Error::NO_PEER.0); }
-        if self.commands.len() >= MAX_QUEUED_COMMANDS { return Err(Error::BUSY.0); }
+        if !self.ready() {
+            return Err(Error::NO_PEER.0);
+        }
+        if self.commands.len() >= MAX_QUEUED_COMMANDS {
+            return Err(Error::BUSY.0);
+        }
         let id = self.next_command;
         let next = id.checked_add(1).ok_or(-30)?;
         let message = ha_energy::message(id, request).map_err(|error| match error {
@@ -215,11 +254,28 @@ impl<S: Socket> Session<S> {
 
     #[cfg(feature = "experimental-gallery")]
     pub fn queue_media(&mut self, request: gallery::MediaRequest, content_id: &str) -> Result<u64, i32> {
-        if !self.ready() { return Err(Error::NO_PEER.0); }
-        if self.commands.len() >= MAX_QUEUED_COMMANDS { return Err(Error::BUSY.0); }
+        self.queue_media_work(|id| gallery::media_request(id, request, content_id))
+    }
+
+    #[cfg(feature = "experimental-gallery")]
+    pub fn queue_camera_states(&mut self) -> Result<u64, i32> {
+        self.queue_media_work(gallery::camera_states_request)
+    }
+
+    #[cfg(feature = "experimental-gallery")]
+    fn queue_media_work(
+        &mut self,
+        build: impl FnOnce(u64) -> Result<alloc::string::String, gallery::Error>,
+    ) -> Result<u64, i32> {
+        if !self.ready() {
+            return Err(Error::NO_PEER.0);
+        }
+        if self.commands.len() >= MAX_QUEUED_COMMANDS {
+            return Err(Error::BUSY.0);
+        }
         let id = self.next_command;
         let next = id.checked_add(1).ok_or(-30)?;
-        let message = gallery::media_request(id, request, content_id).map_err(|error| match error {
+        let message = build(id).map_err(|error| match error {
             gallery::Error::NoMemory => -30,
             _ => Error::INVALID.0,
         })?;
@@ -334,7 +390,9 @@ impl<S: Socket> Session<S> {
             let target = self.resize_target.unwrap_or(desired);
             if self.receive_capacity == target {
                 self.resize_target = None;
-                if target == desired { return Ok(true); }
+                if target == desired {
+                    return Ok(true);
+                }
                 continue;
             }
             match self.socket.resize_receive(target) {
@@ -454,7 +512,10 @@ mod tests {
     use super::*;
     use alloc::{collections::VecDeque, rc::Rc, string::ToString};
     use core::cell::RefCell;
-    use std::{alloc::{GlobalAlloc, Layout, System}, cell::Cell};
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        cell::Cell,
+    };
 
     std::thread_local! {
         static FAIL_NEXT_ALLOCATION: Cell<bool> = const { Cell::new(false) };
@@ -465,14 +526,16 @@ mod tests {
 
     unsafe impl GlobalAlloc for FailOnce {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            let fail_size = FAIL_ALLOCATION_SIZE.try_with(|size| {
-                if size.get() == Some(layout.size()) && layout.align() == 1 {
-                    size.set(None);
-                    true
-                } else {
-                    false
-                }
-            }).unwrap_or(false);
+            let fail_size = FAIL_ALLOCATION_SIZE
+                .try_with(|size| {
+                    if size.get() == Some(layout.size()) && layout.align() == 1 {
+                        size.set(None);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
             if fail_size || FAIL_NEXT_ALLOCATION.try_with(|fail| fail.replace(false)).unwrap_or(false) {
                 core::ptr::null_mut()
             } else {
@@ -539,7 +602,9 @@ mod tests {
         #[cfg(feature = "experimental-gallery")]
         fn resize_receive(&self, capacity: u32) -> Result<(), Error> {
             let mut state = self.0.borrow_mut();
-            if let Some(error) = state.resize_failure.take() { return Err(error); }
+            if let Some(error) = state.resize_failure.take() {
+                return Err(error);
+            }
             if state.resize_busy > 0 {
                 state.resize_busy -= 1;
                 return Err(Error::BUSY);
@@ -729,7 +794,10 @@ mod tests {
         state.borrow_mut().send = AsyncWebSocketSend::Complete(Ok(()));
         let delayed = 4 + COMMAND_TIMEOUT_NS;
         assert_eq!(session.tick(delayed, true), Ok(None));
-        incoming(&state, br#"{"type":"result","id":99,"success":true,"result":{"url":"https://private.test/?signature=secret"}}"#);
+        incoming(
+            &state,
+            br#"{"type":"result","id":99,"success":true,"result":{"url":"https://private.test/?signature=secret"}}"#,
+        );
         assert_eq!(session.tick(delayed + 1, true), Ok(None));
         assert_eq!(state.borrow().sent.len(), 3);
         let result = br#"{"type":"result","id":2,"success":true,"result":{"children":[]}}"#;
@@ -766,9 +834,10 @@ mod tests {
         session.tick(7, true).unwrap();
         session.tick(8, true).unwrap();
         assert!(state.borrow().sent[3].contains("energy/get_prefs"));
-        assert_eq!(state.borrow().resized, [
-            gallery::MAX_MEDIA_BROWSE_MESSAGE_BYTES as u32, ha::MAX_MESSAGE_BYTES as u32,
-        ]);
+        assert_eq!(
+            state.borrow().resized,
+            [gallery::MAX_MEDIA_BROWSE_MESSAGE_BYTES as u32, ha::MAX_MESSAGE_BYTES as u32,]
+        );
     }
 
     #[cfg(feature = "experimental-gallery")]

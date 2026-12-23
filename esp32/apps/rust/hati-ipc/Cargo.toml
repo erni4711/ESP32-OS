@@ -7,3 +7,5 @@ rust-version.workspace = true
 [dependencies]
 esp32os-app = { path = "../esp32os-app" }
 hati-core = { path = "../../../hati-core" }
+esp32os-lvgl-protocol = { path = "../lvgl-protocol" }
+esp32os-lvgl-remote = { path = "../lvgl-remote" }

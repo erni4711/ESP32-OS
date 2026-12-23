@@ -1,5 +1,7 @@
 use super::*;
 use alloc::{collections::VecDeque, format, vec::Vec};
+use core::ffi::c_void;
+use esp32os_app::raw::Api;
 use hati_core::{
     document_dispatch::{self, Fault},
     document_service::Service,
@@ -8,9 +10,578 @@ use hati_core::{
     ha_events::{Connection, Inbox},
     ha_subscriptions,
 };
-use core::ffi::c_void;
-use esp32os_app::raw::Api;
 use std::sync::Mutex;
+
+mod lvgl_settings {
+    use super::*;
+    use esp32os_app::raw::{ClockV2, IpcV1, IpcV2, IpcV3, IpcV4};
+    use esp32os_lvgl_protocol as wire;
+
+    #[derive(Default)]
+    struct State {
+        queue: VecDeque<(IpcMessage, Vec<u8>)>,
+        requests: Vec<Vec<u8>>,
+        watched: bool,
+        present_busy_once: bool,
+        group_busy_once: bool,
+        click_after_present: Option<u32>,
+        close_on_group_begin: bool,
+    }
+    static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+    unsafe extern "C" fn publish(_: *const u8, _: u32, _: u32) -> i32 { 0 }
+    unsafe extern "C" fn unpublish() -> i32 { 0 }
+    unsafe extern "C" fn discover(_: *const u8, _: u32, _: u32, out: *mut u32) -> i32 {
+        unsafe { out.write(73) };
+        0
+    }
+    unsafe extern "C" fn request(peer: u32, id: u32, _: u32, data: *const u8, len: u32) -> i32 {
+        let frame = unsafe { core::slice::from_raw_parts(data, len as usize) };
+        assert_eq!(peer, 73);
+        let decoded = wire::decode_request(frame).unwrap();
+        let mut state = STATE.lock().unwrap();
+        let state = state.as_mut().unwrap();
+        state.requests.push(frame.to_vec());
+        let mut reply = [0; 4];
+        let status = if decoded == wire::Request::ScenePresentFrame && core::mem::take(&mut state.present_busy_once)
+            || decoded == wire::Request::SceneGroupPresent && core::mem::take(&mut state.group_busy_once) {
+            Error::BUSY.0
+        } else {
+            0
+        };
+        let reply = wire::encode_reply(&mut reply, status).unwrap();
+        if matches!(decoded, wire::Request::SceneGroupBegin { .. }) && core::mem::take(&mut state.close_on_group_begin) {
+            let mut bytes = [0; 5];
+            let event = wire::encode_event(&mut bytes, wire::ServiceEvent::Closed).unwrap();
+            state.queue.push_back((IpcMessage {
+                kind: esp32os_app::IPC_EVENT, peer, request_id: 0, status: 0, length: event.len() as u32,
+            }, event.to_vec()));
+        }
+        state.queue.push_back((IpcMessage {
+            kind: esp32os_app::IPC_REPLY, peer, request_id: id, status: 0, length: reply.len() as u32,
+        }, reply.to_vec()));
+        if decoded == wire::Request::SceneGroupPresent && status == 0
+            && let Some(id) = state.click_after_present.take()
+        {
+            let mut bytes = [0; 5];
+            let event = wire::encode_event(&mut bytes, wire::ServiceEvent::Click(id)).unwrap();
+            state.queue.push_back((IpcMessage {
+                kind: esp32os_app::IPC_EVENT, peer, request_id: 0, status: 0, length: event.len() as u32,
+            }, event.to_vec()));
+        }
+        0
+    }
+    unsafe extern "C" fn reply(_: u32, _: u32, _: *const u8, _: u32) -> i32 { 0 }
+    unsafe extern "C" fn send(_: u32, _: *const u8, _: u32) -> i32 { 0 }
+    unsafe extern "C" fn receive(out: *mut IpcMessage, data: *mut u8, cap: u32) -> i32 {
+        let mut state = STATE.lock().unwrap();
+        let Some((message, bytes)) = state.as_mut().unwrap().queue.pop_front() else { return Error::EMPTY.0 };
+        assert!(bytes.len() <= cap as usize);
+        unsafe { out.write(message); core::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()); }
+        0
+    }
+    unsafe extern "C" fn cancel(_: u32) -> i32 { 0 }
+    unsafe extern "C" fn watch(_: u32) -> i32 { STATE.lock().unwrap().as_mut().unwrap().watched = true; 0 }
+    unsafe extern "C" fn unwatch(_: u32) -> i32 { STATE.lock().unwrap().as_mut().unwrap().watched = false; 0 }
+    unsafe extern "C" fn wake() -> i32 { 0 }
+    unsafe extern "C" fn wait(_: u32) -> i32 { 1 }
+    unsafe extern "C" fn sleep(_: u32) -> i32 { 0 }
+    static CLOCK_V2: ClockV2 = ClockV2 {
+        version: 2, struct_size: core::mem::size_of::<ClockV2>() as u32, monotonic_ns: live_monotonic_ns, sleep_ms: sleep,
+    };
+    static IPC1: IpcV1 = IpcV1 {
+        version: 1, struct_size: core::mem::size_of::<IpcV1>() as u32, publish, unpublish,
+        discover, request, reply, event: send, receive, cancel,
+    };
+    static IPC: IpcV4 = IpcV4 {
+        base: IpcV3 {
+            base: IpcV2 {
+                base: IpcV1 {
+                    version: 4, struct_size: core::mem::size_of::<IpcV4>() as u32, publish, unpublish,
+                    discover, request, reply, event: send, receive, cancel,
+                },
+                watch, unwatch,
+            },
+            enable_event_wake: wake,
+        },
+        wait_ready: wait,
+    };
+    unsafe extern "C" fn interface(id: u32, version: u32, out: *mut *const c_void) -> i32 {
+        if id == esp32os_app::CAP_CLOCK && version == 2 {
+            unsafe { out.write(core::ptr::from_ref(&CLOCK_V2).cast()) };
+            0
+        } else if id == esp32os_app::CAP_IPC && version == 1 {
+            unsafe { out.write(core::ptr::from_ref(&IPC1).cast()) };
+            0
+        } else if id == esp32os_app::CAP_IPC && version == 4 {
+            unsafe { out.write(core::ptr::from_ref(&IPC).cast()) };
+            0
+        } else if id == esp32os_app::CAP_FONT_METRICS && version == 1 {
+            unsafe { out.write(core::ptr::from_ref(&METRICS).cast()) };
+            0
+        } else {
+            unsafe { live_interface(id, version, out) }
+        }
+    }
+
+    pub(super) fn render_energy(popup: &energy_popup::Popup) -> Vec<Vec<u8>> {
+        *STATE.lock().unwrap() = Some(State::default());
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        transport.draw_energy(&app, popup, (1280, 800), &visual::fallback(), 200).unwrap();
+        transport.close_popup_scene(&app).unwrap();
+        STATE.lock().unwrap().as_ref().unwrap().requests.clone()
+    }
+
+    #[test]
+    fn tile_visuals_emit_lvgl_objects_without_row_by_row_rounded_rectangles() {
+        let _guard = DRAW_TEST.lock().unwrap();
+        *STATE.lock().unwrap() = Some(State::default());
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        let scene = LvglScene::open(&mut transport, 73, "Panel").unwrap();
+        {
+            let surface = visual::LvglSurface::new(&app, &scene, &mut transport);
+            let tile = serde_json::json!({"type": TILE_SWITCH, "title": "Lamp"});
+            visual::tile(&surface, &visual::fallback(), TileRect {
+                x: 10, y: 20, width: 120, height: 100,
+            }, &tile, Some(222), Some(("on", None))).unwrap();
+            surface.finish().unwrap();
+        }
+        scene.close(&mut transport).unwrap();
+        let state = STATE.lock().unwrap();
+        let requests: Vec<_> = state.as_ref().unwrap().requests.iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+        assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneButton { id: 222, .. })));
+        assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneLabel { text: "Lamp", .. })));
+        assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneLabel { text: "ON", .. })));
+        assert_eq!(requests.iter().filter(|request| matches!(request, wire::Request::SceneRect { .. })).count(), 2);
+        assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneRectBatch(_))));
+    }
+
+    #[test]
+    fn lvgl_surface_batches_and_orders_rectangles() {
+        use visual::Surface;
+        let _guard = DRAW_TEST.lock().unwrap();
+        *STATE.lock().unwrap() = Some(State::default());
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        let scene = LvglScene::open(&mut transport, 73, "Panel").unwrap();
+        {
+            let surface = visual::LvglSurface::new(&app, &scene, &mut transport);
+            for y in 0..200 { surface.rectangle(2, y, 4, 1, 0x123456).unwrap(); }
+            surface.text(0, 0, 0xffffff, "above").unwrap();
+            for y in 0..129 { surface.rectangle(y, y, 1, 1, 0xffffff).unwrap(); }
+            surface.finish().unwrap();
+        }
+        let state = STATE.lock().unwrap();
+        let requests: Vec<_> = state.as_ref().unwrap().requests.iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+        let batches: Vec<_> = requests.iter().filter_map(|request| match request {
+            wire::Request::SceneRectBatch(bytes) => Some(*bytes),
+            _ => None,
+        }).collect();
+        assert_eq!(batches.iter().map(|bytes| bytes.len() / wire::RECT_BYTES).collect::<Vec<_>>(), [1, 128, 1]);
+        assert_eq!(&batches[0][6..8], &200u16.to_le_bytes());
+        let first = requests.iter().position(|request| matches!(request, wire::Request::SceneRectBatch(_))).unwrap();
+        let label = requests.iter().position(|request| matches!(request, wire::Request::SceneLabel { text: "above", .. })).unwrap();
+        let second = requests.iter().rposition(|request| matches!(request, wire::Request::SceneRectBatch(_))).unwrap();
+        assert!(first < label && label < second);
+    }
+
+    #[test]
+    fn sensor_gauge_uses_bounded_lvgl_rectangle_batches() {
+        let _guard = DRAW_TEST.lock().unwrap();
+        *STATE.lock().unwrap() = Some(State::default());
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        let scene = LvglScene::open(&mut transport, 73, "Panel").unwrap();
+        {
+            let surface = visual::LvglSurface::new(&app, &scene, &mut transport);
+            let tile = serde_json::json!({"type": hati_core::tile::TILE_SENSOR, "title": "Temperature", "sensor_display_mode": 1});
+            visual::tile(&surface, &visual::fallback(), TileRect {
+                x: 10, y: 20, width: 200, height: 200,
+            }, &tile, Some(222), Some(("50", None))).unwrap();
+            surface.finish().unwrap();
+        }
+        let state = STATE.lock().unwrap();
+        let requests: Vec<_> = state.as_ref().unwrap().requests.iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+        let batches: Vec<_> = requests.iter().filter_map(|request| match request {
+            wire::Request::SceneRectBatch(bytes) => Some(bytes.len() / wire::RECT_BYTES),
+            _ => None,
+        }).collect();
+        assert!(batches.iter().sum::<usize>() > 20);
+        assert!(batches.len() <= 5, "unexpectedly many LVGL objects: {batches:?}");
+    }
+
+    #[test]
+    fn lvgl_surface_places_and_scales_preview_inside_tile_group() {
+        use visual::Surface;
+        let _guard = DRAW_TEST.lock().unwrap();
+        *STATE.lock().unwrap() = Some(State::default());
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        let scene = LvglScene::open(&mut transport, 73, "Panel").unwrap();
+        let frame = hati_core::gallery_frame::Frame { generation: 1, sequence: 1, width: 2, height: 1 };
+        let image = hati_core::gallery_frame::Image { frame, pixels: &[0, 0xf8, 0xe0, 7][..] };
+        {
+            let surface = visual::LvglSurface::at(&app, &scene, &mut transport, 10, 20);
+            surface.image(TileRect { x: 10, y: 20, width: 4, height: 4 }, 3, &image).unwrap();
+        }
+        let state = STATE.lock().unwrap();
+        let requests: Vec<_> = state.as_ref().unwrap().requests.iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+        assert!(requests.iter().any(|request| matches!(request,
+            wire::Request::ImageBeginSlot { slot: 3, x: 0, y: 1, width: 4, height: 2 })));
+        assert!(requests.iter().any(|request| matches!(request,
+            wire::Request::ImageWrite { offset: 0, bytes } if *bytes ==
+                [0, 0xf8, 0, 0xf8, 0xe0, 7, 0xe0, 7, 0, 0xf8, 0, 0xf8, 0xe0, 7, 0xe0, 7])));
+        assert!(requests.iter().any(|request| matches!(request, wire::Request::ImageCommit)));
+    }
+
+    #[test]
+    fn lvgl_surface_splits_utf8_hati_font_labels_on_character_boundaries() {
+        use visual::Surface;
+        let _guard = DRAW_TEST.lock().unwrap();
+        *STATE.lock().unwrap() = Some(State::default());
+        let mut api = live_api();
+        api.get_interface = interface;
+        api.font.font_load = visual_font_load;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let font = app.load_font("inter-14.hbf").unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        let scene = LvglScene::open(&mut transport, 73, "Panel").unwrap();
+        let text = "é".repeat(200);
+        {
+            let surface = visual::LvglSurface::at(&app, &scene, &mut transport, 100, 50);
+            assert_eq!(surface.font_text(&font, 110, 55, 0xffffff, &text, (100, 50, 3000, 40)).unwrap(), 1400);
+        }
+        let state = STATE.lock().unwrap();
+        let labels: Vec<_> = state.as_ref().unwrap().requests.iter().filter_map(|bytes| match wire::decode_request(bytes).unwrap() {
+            wire::Request::SceneLabelBox { bounds, text } => Some((bounds, text)),
+            _ => None,
+        }).collect();
+        assert_eq!(labels.len(), 2);
+        assert_eq!((labels[0].0.x, labels[1].0.x), (10, 899));
+        assert_eq!((labels[0].1.len(), labels[1].1.len()), (254, 146));
+        assert!(labels.iter().all(|(bounds, _)| bounds.font_size == wire::HATI_FONT | 14));
+    }
+
+    #[test]
+    fn panel_uses_incremental_lvgl_groups_and_retries_pointer_busy() {
+        let _guard = DRAW_TEST.lock().unwrap();
+        *DRAW.lock().unwrap() = DrawState::default();
+        *STATE.lock().unwrap() = Some(State { group_busy_once: true, ..State::default() });
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        let grid = Grid::from_json(br#"[{"type":10,"title":"First","col":0,"row":0},{"type":10,"title":"Second","col":1,"row":0}]"#).unwrap();
+        let mut renderer = render::Renderer::new();
+        transport.draw_panel(&mut renderer, &app, Some(&grid), "Offline", 0, None, &visual::fallback(), None, None, None).unwrap();
+        assert!(renderer.has_pending());
+        assert_eq!(renderer.pending_wait_ms(), 50);
+        transport.draw_panel(&mut renderer, &app, Some(&grid), "Offline", 0, None, &visual::fallback(), None, None, None).unwrap();
+        assert!(!renderer.has_pending());
+        assert_eq!(renderer.pending_wait_ms(), 0);
+        let count = STATE.lock().unwrap().as_ref().unwrap().requests.len();
+        transport.draw_panel(&mut renderer, &app, Some(&grid), "Offline", 0, None, &visual::fallback(), None, None, None).unwrap();
+        assert_eq!(STATE.lock().unwrap().as_ref().unwrap().requests.len(), count);
+        transport.draw_panel(&mut renderer, &app, Some(&grid), "Online", 0, None, &visual::fallback(), None, None, None).unwrap();
+        let state = STATE.lock().unwrap();
+        let requests: Vec<_> = state.as_ref().unwrap().requests.iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+        assert_eq!(requests.iter().filter(|request| matches!(request, wire::Request::SceneGroupAbort)).count(), 1);
+        let slots: Vec<_> = requests.iter().filter_map(|request| match request {
+            wire::Request::SceneGroupBegin { slot, .. } => Some(*slot),
+            _ => None,
+        }).collect();
+        assert_eq!(slots, [0, 0, 1, 35, 35]);
+        assert_eq!(DRAW.lock().unwrap().rectangles.len(), 0, "Panel must not use native drawing");
+    }
+
+    #[test]
+    fn panel_and_settings_share_one_session_and_restore_panel() {
+        let _guard = DRAW_TEST.lock().unwrap();
+        *DRAW.lock().unwrap() = DrawState::default();
+        *STATE.lock().unwrap() = Some(State::default());
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        let grid = Grid::from_json(br#"[{"type":10,"title":"Home"}]"#).unwrap();
+        let mut renderer = render::Renderer::new();
+        transport.draw_panel(&mut renderer, &app, Some(&grid), "", 0, None, &visual::fallback(), None, None, None).unwrap();
+        let mut popup = settings::Popup::new(&app, None).unwrap();
+        transport.draw_settings(&app, &mut popup, (1280, 800), "", settings_button_base(1).unwrap()).unwrap();
+        {
+            let state = STATE.lock().unwrap();
+            let requests: Vec<_> = state.as_ref().unwrap().requests.iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+            assert_eq!(requests.iter().filter(|request| matches!(request, wire::Request::OpenScene { .. })).count(), 1);
+            assert!(requests.iter().any(|request| matches!(request, wire::Request::ScenePresentFrame)));
+        }
+        transport.close_popup_scene(&app).unwrap();
+        renderer.invalidate();
+        transport.draw_panel(&mut renderer, &app, Some(&grid), "", 2, None, &visual::fallback(), None, None, None).unwrap();
+        let state = STATE.lock().unwrap();
+        let requests: Vec<_> = state.as_ref().unwrap().requests.iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+        assert_eq!(requests.iter().filter(|request| matches!(request, wire::Request::OpenScene { .. })).count(), 2);
+        assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneButton { id, .. } if *id == button_base(2).unwrap())));
+    }
+
+    #[test]
+    fn panel_preview_updates_only_its_lvgl_tile_group() {
+        use hati_core::gallery_frame::{self, Frame, Request};
+        let _guard = DRAW_TEST.lock().unwrap();
+        *DRAW.lock().unwrap() = DrawState::default();
+        *STATE.lock().unwrap() = Some(State::default());
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut previews = gallery_preview::Previews::new(8);
+        previews.register(7, 0, 1, (2, 1), 8).unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews,
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        let data = serde_json::json!([
+            {"type":gallery::TILE_GALLERY,"col":0,"row":0},
+            {"type":10,"title":"Unchanged","col":1,"row":0}
+        ]);
+        let grid = Grid::from_json(data.to_string().as_bytes()).unwrap();
+        let mut renderer = render::Renderer::new();
+        transport.draw_panel(&mut renderer, &app, Some(&grid), "", 0, None, &visual::fallback(), None, None, None).unwrap();
+        let before = STATE.lock().unwrap().as_ref().unwrap().requests.len();
+        let frame = Frame { generation: 1, sequence: 1, width: 2, height: 1 };
+        for request in [Request::Begin(frame), Request::Write { frame, offset: 0, data: &[0, 0xf8, 0xe0, 7] }, Request::Publish(frame)] {
+            let mut bytes = [0; 128];
+            let len = gallery_frame::encode(&request, &mut bytes).unwrap();
+            transport.events_mut().previews.receive(7, &bytes[..len]).unwrap();
+        }
+        transport.draw_panel(&mut renderer, &app, Some(&grid), "", 0, None, &visual::fallback(), None, None, None).unwrap();
+        let state = STATE.lock().unwrap();
+        let requests: Vec<_> = state.as_ref().unwrap().requests[before..].iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+        let slots: Vec<_> = requests.iter().filter_map(|request| match request {
+            wire::Request::SceneGroupBegin { slot, .. } => Some(*slot),
+            _ => None,
+        }).collect();
+        assert_eq!(slots, [0]);
+        assert!(requests.iter().any(|request| matches!(request, wire::Request::ImageBeginSlot { slot: 0, .. })));
+        assert!(requests.iter().any(|request| matches!(request, wire::Request::ImageCommit)));
+        assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneGroupPresent)));
+        assert!(DRAW.lock().unwrap().images.is_empty());
+    }
+
+    #[test]
+    fn panel_updates_only_the_battery_tile_and_handles_lvgl_close() {
+        let _guard = DRAW_TEST.lock().unwrap();
+        *DRAW.lock().unwrap() = DrawState::default();
+        *STATE.lock().unwrap() = Some(State::default());
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        let grid = Grid::from_json(br#"[{"type":7,"col":0,"row":0},{"type":10,"col":1,"row":0}]"#).unwrap();
+        let mut renderer = render::Renderer::new();
+        transport.draw_panel(&mut renderer, &app, Some(&grid), "", 0, None, &visual::fallback(), Some(50), None, None).unwrap();
+        let before = STATE.lock().unwrap().as_ref().unwrap().requests.len();
+        transport.draw_panel(&mut renderer, &app, Some(&grid), "", 0, None, &visual::fallback(), Some(51), None, None).unwrap();
+        {
+            let state = STATE.lock().unwrap();
+            let slots: Vec<_> = state.as_ref().unwrap().requests[before..].iter()
+                .filter_map(|bytes| match wire::decode_request(bytes).unwrap() {
+                    wire::Request::SceneGroupBegin { slot, .. } => Some(slot),
+                    _ => None,
+                }).collect();
+            assert_eq!(slots, [0]);
+        }
+        let mut bytes = [0; 5];
+        let event = wire::encode_event(&mut bytes, wire::ServiceEvent::Closed).unwrap().to_vec();
+        STATE.lock().unwrap().as_mut().unwrap().queue.push_back((IpcMessage {
+            kind: esp32os_app::IPC_EVENT, peer: 73, request_id: 0, status: 0, length: event.len() as u32,
+        }, event));
+        assert!(!transport.poll_previews(&app).unwrap());
+        assert!(transport.events().close);
+    }
+
+    #[test]
+    fn panel_event_loop_routes_lvgl_clicks_to_settings() {
+        let _guard = DRAW_TEST.lock().unwrap();
+        *DRAW.lock().unwrap() = DrawState::default();
+        *STATE.lock().unwrap() = Some(State { click_after_present: Some(button_base(0).unwrap()), ..State::default() });
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        let grid = Grid::from_json(br#"[{"type":7,"col":0,"row":0}]"#).unwrap();
+        browse(&app, &mut transport, grid, false, |transport| transport.events().close).unwrap();
+        let state = STATE.lock().unwrap();
+        let requests: Vec<_> = state.as_ref().unwrap().requests.iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+        assert!(requests.iter().any(|request| matches!(request, wire::Request::ScenePresentFrame)));
+        assert_eq!(requests.iter().filter(|request| matches!(request, wire::Request::OpenScene { .. })).count(), 1);
+        assert!(DRAW.lock().unwrap().rectangles.is_empty());
+    }
+
+    #[test]
+    fn panel_live_entity_changes_rebuild_only_its_lvgl_tile() {
+        let _guard = DRAW_TEST.lock().unwrap();
+        *DRAW.lock().unwrap() = DrawState::default();
+        *STATE.lock().unwrap() = Some(State::default());
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        let grid = Grid::from_json(br#"[{"type":1,"sensor_entity":"sensor.room","col":0,"row":0},{"type":10,"title":"Other","col":1,"row":0}]"#).unwrap();
+        let mut source = LiveTransport::new();
+        let mut driver = EntityDriver::new(1, 30_000_000_000).unwrap();
+        driver.reconcile(&mut source, &[String::from("sensor.room")], &mut || 0).unwrap();
+        let mut renderer = render::Renderer::new();
+        transport.draw_panel(&mut renderer, &app, Some(&grid), "", 0, Some(&driver), &visual::fallback(), None, None, None).unwrap();
+        driver.poll(&mut source, &mut || 0).unwrap();
+        let before = STATE.lock().unwrap().as_ref().unwrap().requests.len();
+        driver.poll(&mut source, &mut || 0).unwrap();
+        transport.draw_panel(&mut renderer, &app, Some(&grid), "", 0, Some(&driver), &visual::fallback(), None, None, None).unwrap();
+        let state = STATE.lock().unwrap();
+        let requests: Vec<_> = state.as_ref().unwrap().requests[before..].iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+        let slots: Vec<_> = requests.iter().filter_map(|request| match request {
+            wire::Request::SceneGroupBegin { slot, .. } => Some(*slot),
+            _ => None,
+        }).collect();
+        assert_eq!(slots, [0]);
+        assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneLabel { text: "23", .. })));
+    }
+
+    #[test]
+    fn panel_closes_cleanly_during_group_exchange() {
+        let _guard = DRAW_TEST.lock().unwrap();
+        *DRAW.lock().unwrap() = DrawState::default();
+        *STATE.lock().unwrap() = Some(State { close_on_group_begin: true, ..State::default() });
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        let grid = Grid::from_json(br#"[{"type":10,"title":"Home"}]"#).unwrap();
+        let mut renderer = render::Renderer::new();
+        transport.draw_panel(&mut renderer, &app, Some(&grid), "", 0, None, &visual::fallback(), None, None, None).unwrap();
+        assert!(transport.events().close);
+        transport.close_popup_scene(&app).unwrap();
+        let state = STATE.lock().unwrap();
+        let requests: Vec<_> = state.as_ref().unwrap().requests.iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+        assert!(!requests.iter().any(|request| matches!(request, wire::Request::SceneGroupAbort | wire::Request::Close)));
+    }
+
+    #[test]
+    fn settings_uses_shared_scene_and_closes_it_on_return() {
+        let _guard = DRAW_TEST.lock().unwrap();
+        *DRAW.lock().unwrap() = DrawState::default();
+        *STATE.lock().unwrap() = Some(State { present_busy_once: true, ..State::default() });
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        let mut popup = settings::Popup::new(&app, None).unwrap();
+        assert_eq!(transport.draw_settings(&app, &mut popup, (1280, 800), "Offline", 200), Err(Error::BUSY));
+        transport.draw_settings(&app, &mut popup, (1280, 800), "Offline", 200).unwrap();
+        let before = STATE.lock().unwrap().as_ref().unwrap().requests.len();
+        transport.draw_settings(&app, &mut popup, (1280, 800), "Offline", 200).unwrap();
+        assert_eq!(STATE.lock().unwrap().as_ref().unwrap().requests.len(), before);
+        assert!(matches!(popup.action(&app, None, settings::REBOOT), Ok(settings::Action::Stay)));
+        transport.draw_settings(&app, &mut popup, (1280, 800), "Offline", 200).unwrap();
+        let mut click = [0; 5];
+        let click = wire::encode_event(&mut click, wire::ServiceEvent::Click(200)).unwrap();
+        transport.events_mut().ipc(
+            IpcMessage { kind: esp32os_app::IPC_EVENT, peer: 73, length: click.len() as u32, ..IpcMessage::default() },
+            click,
+        ).unwrap();
+        assert_eq!(transport.next_ui_event(&app, 0).unwrap().value, 200);
+        transport.close_popup_scene(&app).unwrap();
+        let state = STATE.lock().unwrap();
+        let state = state.as_ref().unwrap();
+        let requests: Vec<_> = state.requests.iter().map(|request| wire::decode_request(request).unwrap()).collect();
+        assert!(matches!(requests.first(), Some(wire::Request::OpenScene { title: "Settings" })));
+        assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneAbortFrame)));
+        assert!(requests.iter().filter(|request| matches!(request, wire::Request::ScenePresentFrame)).count() >= 2);
+        assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneLabel { text: "Home Assistant: Offline", .. })));
+        assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneButton { id: 200, text: "Back", .. })));
+        assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneButton { id: 207, text: "Return to OS", .. })));
+        assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneButton { text: "Confirm reboot", .. })));
+        assert_eq!(requests.last(), Some(&wire::Request::Close));
+        assert!(!state.watched);
+    }
+}
 
 struct Memory(Option<Vec<u8>>);
 
@@ -37,11 +608,14 @@ impl Transport for LocalTransport {
     type Error = ();
 
     fn exchange(&mut self, request: &[u8], response: &mut [u8]) -> core::result::Result<usize, ()> {
-        if request[1] == 3 { self.chunks += 1; }
+        if request[1] == 3 {
+            self.chunks += 1;
+        }
         match document_dispatch::dispatch(&mut self.service, 1, 0, request, response) {
             Ok(length) => Ok(length),
-            Err(Fault::Service { op, error: hati_core::document_service::Error::NotFound }) =>
-                Ok(document_wire::encode_response(response, op, Error::NOT_FOUND.0, &[]).unwrap()),
+            Err(Fault::Service { op, error: hati_core::document_service::Error::NotFound }) => {
+                Ok(document_wire::encode_response(response, op, Error::NOT_FOUND.0, &[]).unwrap())
+            }
             Err(_) => Err(()),
         }
     }
@@ -87,9 +661,21 @@ fn navigation_refuses_protected_missing_or_invalid_access_metadata() {
 #[test]
 fn close_during_transfer_requests_cancellation() {
     let mut events = PendingEvents {
-        close: false, ui: VecDeque::new(), service_peer: 9, live_changed: false, wake_enabled: false,
-        previews: gallery_preview::Previews::new(0), preview_changed: false,
-        worker: None, camera_worker: None, gallery_notice: None, worker_exited: None, selection: None, fullscreen: None,
+        close: false,
+        ui: VecDeque::new(),
+        service_peer: 9,
+        lvgl_peer: None,
+        popup_scene: None,
+        live_changed: false,
+        wake_enabled: false,
+        previews: gallery_preview::Previews::new(0),
+        preview_changed: false,
+        worker: None,
+        camera_worker: None,
+        gallery_notice: None,
+        worker_exited: None,
+        selection: None,
+        fullscreen: None,
     };
     let event = Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() };
     assert_eq!(events.ui(event), Err(Error::CANCELLED));
@@ -99,9 +685,21 @@ fn close_during_transfer_requests_cancellation() {
 #[test]
 fn desktop_preserves_ui_events_and_authenticates_live_notifications() {
     let mut events = PendingEvents {
-        close: false, ui: VecDeque::new(), service_peer: 9, live_changed: false, wake_enabled: true,
-        previews: gallery_preview::Previews::new(0), preview_changed: false,
-        worker: None, camera_worker: None, gallery_notice: None, worker_exited: None, selection: None, fullscreen: None,
+        close: false,
+        ui: VecDeque::new(),
+        service_peer: 9,
+        lvgl_peer: None,
+        popup_scene: None,
+        live_changed: false,
+        wake_enabled: true,
+        previews: gallery_preview::Previews::new(0),
+        preview_changed: false,
+        worker: None,
+        camera_worker: None,
+        gallery_notice: None,
+        worker_exited: None,
+        selection: None,
+        fullscreen: None,
     };
     let button = Event { kind: EVENT_BUTTON, value: TILE_BUTTON_BASE, ..Event::default() };
     events.ui(button).unwrap();
@@ -114,6 +712,13 @@ fn desktop_preserves_ui_events_and_authenticates_live_notifications() {
     assert!(!events.live_changed);
     events.ipc(message(9), ha_events::NOTIFY).unwrap();
     assert!(events.live_changed);
+    events.lvgl_peer = Some(73);
+    let click = [1, 0, 1, 0, 0];
+    let message = IpcMessage { kind: esp32os_app::IPC_EVENT, peer: 73, length: 5, ..IpcMessage::default() };
+    events.ipc(message, &click).unwrap();
+    assert_eq!(events.ui.pop_back().unwrap().value, TILE_BUTTON_BASE);
+    let exit = IpcMessage { kind: esp32os_app::IPC_PEER_EXIT, peer: 73, ..IpcMessage::default() };
+    assert_eq!(events.ipc(exit, &[]), Err(Error::PEER_GONE));
 }
 
 mod pending_ui_exchange {
@@ -122,28 +727,56 @@ mod pending_ui_exchange {
     use esp32os_app::raw::{ClockV2, IpcV1};
 
     static RECEIVES: AtomicUsize = AtomicUsize::new(0);
-    unsafe extern "C" fn sleep(_: u32) -> i32 { 0 }
+    unsafe extern "C" fn sleep(_: u32) -> i32 {
+        0
+    }
     static CLOCK: ClockV2 = ClockV2 {
-        version: 2, struct_size: core::mem::size_of::<ClockV2>() as u32,
-        monotonic_ns: live_monotonic_ns, sleep_ms: sleep,
+        version: 2,
+        struct_size: core::mem::size_of::<ClockV2>() as u32,
+        monotonic_ns: live_monotonic_ns,
+        sleep_ms: sleep,
     };
-    unsafe extern "C" fn publish(_: *const u8, _: u32, _: u32) -> i32 { 0 }
-    unsafe extern "C" fn unpublish() -> i32 { 0 }
-    unsafe extern "C" fn discover(_: *const u8, _: u32, _: u32, _: *mut u32) -> i32 { Error::UNSUPPORTED.0 }
-    unsafe extern "C" fn request(_: u32, _: u32, _: u32, _: *const u8, _: u32) -> i32 { 0 }
-    unsafe extern "C" fn reply(_: u32, _: u32, _: *const u8, _: u32) -> i32 { 0 }
-    unsafe extern "C" fn send(_: u32, _: *const u8, _: u32) -> i32 { 0 }
+    unsafe extern "C" fn publish(_: *const u8, _: u32, _: u32) -> i32 {
+        0
+    }
+    unsafe extern "C" fn unpublish() -> i32 {
+        0
+    }
+    unsafe extern "C" fn discover(_: *const u8, _: u32, _: u32, _: *mut u32) -> i32 {
+        Error::UNSUPPORTED.0
+    }
+    unsafe extern "C" fn request(_: u32, _: u32, _: u32, _: *const u8, _: u32) -> i32 {
+        0
+    }
+    unsafe extern "C" fn reply(_: u32, _: u32, _: *const u8, _: u32) -> i32 {
+        0
+    }
+    unsafe extern "C" fn send(_: u32, _: *const u8, _: u32) -> i32 {
+        0
+    }
     unsafe extern "C" fn receive(out: *mut IpcMessage, _: *mut u8, _: u32) -> i32 {
-        if RECEIVES.fetch_add(1, Ordering::SeqCst) == 0 { return Error::EMPTY.0; }
+        if RECEIVES.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Error::EMPTY.0;
+        }
         unsafe {
             out.write(IpcMessage { kind: esp32os_app::IPC_REPLY, peer: 9, request_id: 1, ..IpcMessage::default() });
         }
         0
     }
-    unsafe extern "C" fn cancel(_: u32) -> i32 { 0 }
+    unsafe extern "C" fn cancel(_: u32) -> i32 {
+        0
+    }
     static IPC: IpcV1 = IpcV1 {
-        version: 1, struct_size: core::mem::size_of::<IpcV1>() as u32,
-        publish, unpublish, discover, request, reply, event: send, receive, cancel,
+        version: 1,
+        struct_size: core::mem::size_of::<IpcV1>() as u32,
+        publish,
+        unpublish,
+        discover,
+        request,
+        reply,
+        event: send,
+        receive,
+        cancel,
     };
     unsafe extern "C" fn interface(id: u32, version: u32, out: *mut *const c_void) -> i32 {
         let value = match (id, version) {
@@ -151,7 +784,9 @@ mod pending_ui_exchange {
             (esp32os_app::CAP_CLOCK, 2) => core::ptr::from_ref(&CLOCK).cast(),
             _ => return Error::UNSUPPORTED.0,
         };
-        unsafe { out.write(value); }
+        unsafe {
+            out.write(value);
+        }
         0
     }
 
@@ -169,11 +804,30 @@ mod pending_ui_exchange {
         let mut api = live_api();
         api.get_interface = interface;
         let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
-        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
-            close: false, ui: VecDeque::new(), service_peer: 9, live_changed: false, wake_enabled: true,
-            previews: gallery_preview::Previews::new(0), preview_changed: false,
-            worker: None, camera_worker: None, gallery_notice: None, worker_exited: None, selection: None, fullscreen: None,
-        }).unwrap();
+        let mut transport = DocumentTransport::new(
+            &app,
+            9,
+            1,
+            5_000,
+            PendingEvents {
+                close: false,
+                ui: VecDeque::new(),
+                service_peer: 9,
+                lvgl_peer: None,
+                popup_scene: None,
+                live_changed: false,
+                wake_enabled: true,
+                previews: gallery_preview::Previews::new(0),
+                preview_changed: false,
+                worker: None,
+                camera_worker: None,
+                gallery_notice: None,
+                worker_exited: None,
+                selection: None,
+                fullscreen: None,
+            },
+        )
+        .unwrap();
         let mut response = [0; esp32os_app::IPC_MAX_PAYLOAD];
         assert!(!transport.has_pending_ui());
         transport.exchange(&[0], &mut response).unwrap();
@@ -188,15 +842,31 @@ mod pending_ui_exchange {
 fn desktop_ipc_only_exposes_complete_owned_preview_frames() {
     use hati_core::gallery_frame::{self, Frame, Request};
     let mut events = PendingEvents {
-        close: false, ui: VecDeque::new(), service_peer: 9, live_changed: false, wake_enabled: false,
-        previews: gallery_preview::Previews::new(8), preview_changed: false,
-        worker: Some(gallery_preview::Worker::new(7)), camera_worker: None, gallery_notice: None, worker_exited: None, selection: None, fullscreen: None,
+        close: false,
+        ui: VecDeque::new(),
+        service_peer: 9,
+        lvgl_peer: None,
+        popup_scene: None,
+        live_changed: false,
+        wake_enabled: false,
+        previews: gallery_preview::Previews::new(8),
+        preview_changed: false,
+        worker: Some(gallery_preview::Worker::new(7)),
+        camera_worker: None,
+        gallery_notice: None,
+        worker_exited: None,
+        selection: None,
+        fullscreen: None,
     };
     events.previews.register(7, 0, 1, (2, 2), 8).unwrap();
     let frame = Frame { generation: 1, sequence: 1, width: 2, height: 1 };
     let mut bytes = [0; esp32os_app::IPC_MAX_PAYLOAD];
     let message = |peer, length| IpcMessage {
-        kind: esp32os_app::IPC_EVENT, peer, request_id: 0, status: 0, length: length as u32,
+        kind: esp32os_app::IPC_EVENT,
+        peer,
+        request_id: 0,
+        status: 0,
+        length: length as u32,
     };
     let len = gallery_frame::encode(&Request::Begin(frame), &mut bytes).unwrap();
     assert_eq!(events.ipc(message(8, len), &bytes[..len]), Ok(()));
@@ -209,7 +879,7 @@ fn desktop_ipc_only_exposes_complete_owned_preview_frames() {
     let len = gallery_frame::encode(&Request::Publish(frame), &mut bytes).unwrap();
     events.ipc(message(7, len), &bytes[..len]).unwrap();
     assert!(events.preview_changed);
-    assert_eq!(events.previews.image(0).unwrap().pixels, [1, 2, 3, 4]);
+    assert_eq!(&*events.previews.image(0).unwrap().pixels, &[1, 2, 3, 4]);
     events.preview_changed = false;
     events.ipc(IpcMessage { kind: esp32os_app::IPC_PEER_EXIT, peer: 7, ..IpcMessage::default() }, &[]).unwrap();
     assert!(events.preview_changed);
@@ -219,21 +889,38 @@ fn desktop_ipc_only_exposes_complete_owned_preview_frames() {
 #[test]
 fn desktop_authenticates_worker_control_and_displays_failures() {
     let mut events = PendingEvents {
-        close: false, ui: VecDeque::new(), service_peer: 9, live_changed: false, wake_enabled: false,
-        previews: gallery_preview::Previews::new(8), preview_changed: false,
-        worker: Some(gallery_preview::Worker::new(7)), camera_worker: None, gallery_notice: None, worker_exited: None, selection: None, fullscreen: None,
+        close: false,
+        ui: VecDeque::new(),
+        service_peer: 9,
+        lvgl_peer: None,
+        popup_scene: None,
+        live_changed: false,
+        wake_enabled: false,
+        previews: gallery_preview::Previews::new(8),
+        preview_changed: false,
+        worker: Some(gallery_preview::Worker::new(7)),
+        camera_worker: None,
+        gallery_notice: None,
+        worker_exited: None,
+        selection: None,
+        fullscreen: None,
     };
     events.previews.register(7, 0, 1, (2, 1), 8).unwrap();
     let mut bytes = [0; esp32os_app::IPC_MAX_PAYLOAD];
     let mut len = gallery_worker::encode(GalleryMessage::Ready, &mut bytes).unwrap();
     let message = |peer, length| IpcMessage {
-        kind: esp32os_app::IPC_EVENT, peer, request_id: 0, status: 0, length: length as u32,
+        kind: esp32os_app::IPC_EVENT,
+        peer,
+        request_id: 0,
+        status: 0,
+        length: length as u32,
     };
     events.ipc(message(8, len), &bytes[..len]).unwrap();
     assert!(!events.worker.as_ref().unwrap().ready);
     events.ipc(message(7, len), &bytes[..len]).unwrap();
     assert!(events.worker.as_ref().unwrap().ready);
-    len = gallery_worker::encode(GalleryMessage::Failure { generation: 1, error: Error::UNSUPPORTED.0 }, &mut bytes).unwrap();
+    len = gallery_worker::encode(GalleryMessage::Failure { generation: 1, error: Error::UNSUPPORTED.0 }, &mut bytes)
+        .unwrap();
     events.ipc(message(8, len), &bytes[..len]).unwrap();
     assert_eq!(events.previews.error(0), None);
     events.ipc(message(7, len), &bytes[..len]).unwrap();
@@ -271,11 +958,24 @@ struct DrawState {
 
 static DRAW: Mutex<DrawState> = Mutex::new(DrawState {
     paints: Vec::new(),
-    texts: Vec::new(), text_positions: Vec::new(), rectangles: Vec::new(), clipped: Vec::new(), logs: Vec::new(),
-    buttons: Vec::new(), images: Vec::new(), events: 0, frames: 0, partial_begins: 0, script: Vec::new(),
-    clicks: 0, switch_clicks: 0, knocks: 0, fail_audio: false,
+    texts: Vec::new(),
+    text_positions: Vec::new(),
+    rectangles: Vec::new(),
+    clipped: Vec::new(),
+    logs: Vec::new(),
+    buttons: Vec::new(),
+    images: Vec::new(),
+    events: 0,
+    frames: 0,
+    partial_begins: 0,
+    script: Vec::new(),
+    clicks: 0,
+    switch_clicks: 0,
+    knocks: 0,
+    fail_audio: false,
 });
 static DRAW_TEST: Mutex<()> = Mutex::new(());
+static IMAGE_DATA: Mutex<Option<Vec<Vec<u8>>>> = Mutex::new(None);
 
 #[derive(Default)]
 struct DeviceState {
@@ -288,12 +988,19 @@ struct DeviceState {
 }
 
 static DEVICE_STATE: Mutex<DeviceState> = Mutex::new(DeviceState {
-    brightness: 8, timeout: 60, autostart: 0, writes: Vec::new(), fail_write: false, old_firmware: false,
+    brightness: 8,
+    timeout: 60,
+    autostart: 0,
+    writes: Vec::new(),
+    fail_write: false,
+    old_firmware: false,
 });
 
 unsafe extern "C" fn device_read(key: u32, output: *mut i32) -> i32 {
     let state = DEVICE_STATE.lock().unwrap();
-    if state.old_firmware && key >= 7 { return -33; }
+    if state.old_firmware && key >= 7 {
+        return -33;
+    }
     let value = match key {
         2 => 1,
         3 => 42,
@@ -309,15 +1016,21 @@ unsafe extern "C" fn device_read(key: u32, output: *mut i32) -> i32 {
         14 => state.autostart,
         _ => return -33,
     };
-    unsafe { output.write(value); }
+    unsafe {
+        output.write(value);
+    }
     0
 }
 
 unsafe extern "C" fn device_write(key: u32, value: i32) -> i32 {
     let mut state = DEVICE_STATE.lock().unwrap();
     state.writes.push((key, value));
-    if state.old_firmware && key == 13 { return -33; }
-    if state.fail_write { return -9; }
+    if state.old_firmware && key == 13 {
+        return -33;
+    }
+    if state.fail_write {
+        return -9;
+    }
     match key {
         4 => state.brightness = value,
         5 => state.timeout = value,
@@ -329,8 +1042,10 @@ unsafe extern "C" fn device_write(key: u32, value: i32) -> i32 {
 }
 
 static DEVICE: esp32os_app::raw::DeviceV1 = esp32os_app::raw::DeviceV1 {
-    version: 1, struct_size: core::mem::size_of::<esp32os_app::raw::DeviceV1>() as u32,
-    read: device_read, write: device_write,
+    version: 1,
+    struct_size: core::mem::size_of::<esp32os_app::raw::DeviceV1>() as u32,
+    read: device_read,
+    write: device_write,
 };
 
 #[test]
@@ -341,13 +1056,145 @@ fn settings_shows_autostart_and_return_to_os() {
     let api = live_api();
     let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
     let device = app.device().unwrap();
-    let popup = settings::Popup::new(&app, Some(&device)).unwrap();
+    let mut popup = settings::Popup::new(&app, Some(&device)).unwrap();
     popup.draw(&app, "offline", settings_button_base(0).unwrap()).unwrap();
     let state = DRAW.lock().unwrap();
-    let missing: Vec<_> = ["Autostart", "Return to OS"].into_iter()
+    let missing: Vec<_> = ["Autostart", "Return to OS"]
+        .into_iter()
         .filter(|label| !state.texts.iter().any(|text| text.starts_with(label)))
         .collect();
     assert!(missing.is_empty(), "missing settings controls: {missing:?}");
+}
+
+#[test]
+fn settings_refresh_does_not_clear_the_whole_window() {
+    let _guard = DRAW_TEST.lock().unwrap();
+    *DEVICE_STATE.lock().unwrap() = DeviceState { brightness: 8, timeout: 60, ..DeviceState::default() };
+    *DRAW.lock().unwrap() = DrawState::default();
+    let api = live_api();
+    let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+    let device = app.device().unwrap();
+    let mut popup = settings::Popup::new(&app, Some(&device)).unwrap();
+    popup.draw(&app, "offline", settings_button_base(0).unwrap()).unwrap();
+    DRAW.lock().unwrap().rectangles.clear();
+    let frames = DRAW.lock().unwrap().frames;
+    popup.refresh(&app, Some(&device)).unwrap();
+    popup.draw(&app, "offline", settings_button_base(0).unwrap()).unwrap();
+    assert_eq!(DRAW.lock().unwrap().frames, frames);
+    popup.action(&app, Some(&device), settings::BRIGHTNESS_DOWN).unwrap();
+    popup.draw(&app, "offline", settings_button_base(0).unwrap()).unwrap();
+    let state = DRAW.lock().unwrap();
+    assert!(!state.rectangles.iter().any(|&(x, y, w, h, _)| (x, y, w, h) == (0, 0, 1280, 800)));
+    assert!(state.texts.iter().any(|text| text == "Brightness: 70%"));
+}
+
+#[test]
+fn settings_refresh_on_legacy_firmware_preserves_buttons_without_full_clear() {
+    unsafe extern "C" fn without_partial(id: u32, version: u32, out: *mut *const c_void) -> i32 {
+        if id == esp32os_app::CAP_PARTIAL_REDRAW {
+            return Error::UNSUPPORTED.0;
+        }
+        unsafe { live_interface(id, version, out) }
+    }
+    let _guard = DRAW_TEST.lock().unwrap();
+    *DEVICE_STATE.lock().unwrap() = DeviceState { brightness: 8, timeout: 60, ..DeviceState::default() };
+    *DRAW.lock().unwrap() = DrawState::default();
+    let mut api = live_api();
+    api.get_interface = without_partial;
+    let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+    let device = app.device().unwrap();
+    let mut popup = settings::Popup::new(&app, Some(&device)).unwrap();
+    let base = settings_button_base(0).unwrap();
+    popup.draw(&app, "offline", base).unwrap();
+    {
+        let mut state = DRAW.lock().unwrap();
+        state.rectangles.clear();
+        state.buttons.clear();
+    }
+    popup.action(&app, Some(&device), settings::BRIGHTNESS_DOWN).unwrap();
+    popup.draw(&app, "offline", base).unwrap();
+    let state = DRAW.lock().unwrap();
+    assert!(!state.rectangles.iter().any(|&(x, y, w, h, _)| (x, y, w, h) == (0, 0, 1280, 800)));
+    assert_eq!(state.buttons.len(), settings::BUTTON_COUNT as usize);
+}
+
+#[test]
+fn preview_allocation_failure_reports_error_and_ignores_the_rest_of_the_frame() {
+    use hati_core::gallery_frame::{self, Frame, Request};
+    let _guard = DRAW_TEST.lock().unwrap();
+    let api = live_api();
+    let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+    let mut previews = gallery_preview::Previews::with_app(16, &app);
+    previews.register(7, 0, 1, (2, 1), 8).unwrap();
+    let frame = Frame { generation: 1, sequence: 1, width: 2, height: 1 };
+    let mut bytes = [0; esp32os_app::IPC_MAX_PAYLOAD];
+    let length = gallery_frame::encode(&Request::Begin(frame), &mut bytes).unwrap();
+    assert_eq!(previews.receive(7, &bytes[..length]), Ok(true));
+    assert_eq!(previews.error(0), Some(Error::UNSUPPORTED.0));
+    let length = gallery_frame::encode(&Request::Write { frame, offset: 0, data: &[1, 2, 3, 4] }, &mut bytes).unwrap();
+    assert_eq!(previews.receive(7, &bytes[..length]), Ok(false));
+    let length = gallery_frame::encode(&Request::Publish(frame), &mut bytes).unwrap();
+    assert_eq!(previews.receive(7, &bytes[..length]), Ok(false));
+    assert!(previews.image(0).is_none());
+}
+
+#[test]
+fn preview_stages_odd_width_frames_in_psram_without_losing_the_previous_frame() {
+    use hati_core::gallery_frame::{self, Frame, Request};
+    static BUFFERS: Mutex<Vec<Box<[u32]>>> = Mutex::new(Vec::new());
+    unsafe extern "C" fn allocate(bytes: u32) -> *mut c_void {
+        let mut buffer = vec![0u32; bytes as usize / 4].into_boxed_slice();
+        let pointer = buffer.as_mut_ptr();
+        BUFFERS.lock().unwrap().push(buffer);
+        pointer.cast()
+    }
+    unsafe extern "C" fn release(pointer: *mut c_void) -> i32 {
+        let mut buffers = BUFFERS.lock().unwrap();
+        let Some(index) = buffers.iter().position(|buffer| core::ptr::eq(buffer.as_ptr(), pointer.cast())) else {
+            return -1;
+        };
+        buffers.swap_remove(index);
+        0
+    }
+    static API: esp32os_app::raw::ImageBufferV1 = esp32os_app::raw::ImageBufferV1 {
+        version: 1,
+        struct_size: core::mem::size_of::<esp32os_app::raw::ImageBufferV1>() as u32,
+        allocate,
+        release,
+    };
+    unsafe extern "C" fn interface(id: u32, version: u32, out: *mut *const c_void) -> i32 {
+        if id == esp32os_app::CAP_IMAGE_BUFFER && version == 1 {
+            unsafe {
+                out.write(core::ptr::from_ref(&API).cast());
+            }
+            0
+        } else {
+            unsafe { live_interface(id, version, out) }
+        }
+    }
+    let _guard = DRAW_TEST.lock().unwrap();
+    let mut api = live_api();
+    api.get_interface = interface;
+    let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+    let mut previews = gallery_preview::Previews::with_app(16, &app);
+    previews.register(7, 0, 1, (3, 1), 16).unwrap();
+    let mut bytes = [0; esp32os_app::IPC_MAX_PAYLOAD];
+    for (sequence, data) in [(1, [1, 2, 3, 4, 5, 6]), (2, [7, 8, 9, 10, 11, 12])] {
+        let frame = Frame { generation: 1, sequence, width: 3, height: 1 };
+        let length = gallery_frame::encode(&Request::Begin(frame), &mut bytes).unwrap();
+        previews.receive(7, &bytes[..length]).unwrap();
+        if sequence == 2 {
+            assert_eq!(&*previews.image(0).unwrap().pixels, &[1, 2, 3, 4, 5, 6]);
+            assert_eq!(BUFFERS.lock().unwrap().len(), 2);
+        }
+        let length = gallery_frame::encode(&Request::Write { frame, offset: 0, data: &data }, &mut bytes).unwrap();
+        previews.receive(7, &bytes[..length]).unwrap();
+        let length = gallery_frame::encode(&Request::Publish(frame), &mut bytes).unwrap();
+        previews.receive(7, &bytes[..length]).unwrap();
+        assert_eq!(&*previews.image(0).unwrap().pixels, &data);
+    }
+    drop(previews);
+    assert!(BUFFERS.lock().unwrap().is_empty());
 }
 
 unsafe extern "C" fn small_window(_: i32, _: i32, _: u32, _: u32, _: *const u8, _: u32) -> i32 {
@@ -363,7 +1210,7 @@ fn narrow_settings_shows_complete_unavailable_and_exit_labels() {
     api.font.base.window = small_window;
     let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
     let device = app.device().unwrap();
-    let popup = settings::Popup::new(&app, Some(&device)).unwrap();
+    let mut popup = settings::Popup::new(&app, Some(&device)).unwrap();
     popup.draw(&app, "offline", settings_button_base(0).unwrap()).unwrap();
     let state = DRAW.lock().unwrap();
     assert!(state.texts.iter().any(|text| text == "Autostart: n/a"));
@@ -399,8 +1246,16 @@ fn return_to_os_exits_settings_and_ignores_stale_exit() {
     *DRAW.lock().unwrap() = DrawState {
         script: vec![
             Event { kind: EVENT_BUTTON, value: TILE_BUTTON_BASE, ..Event::default() },
-            Event { kind: EVENT_BUTTON, value: settings_button_base(0).unwrap() + settings::EXIT - settings::BACK, ..Event::default() },
-            Event { kind: EVENT_BUTTON, value: settings_button_base(1).unwrap() + settings::EXIT - settings::BACK, ..Event::default() },
+            Event {
+                kind: EVENT_BUTTON,
+                value: settings_button_base(0).unwrap() + settings::EXIT - settings::BACK,
+                ..Event::default()
+            },
+            Event {
+                kind: EVENT_BUTTON,
+                value: settings_button_base(1).unwrap() + settings::EXIT - settings::BACK,
+                ..Event::default()
+            },
         ],
         ..DrawState::default()
     };
@@ -416,7 +1271,9 @@ unsafe extern "C" fn window(_: i32, _: i32, w: u32, h: u32, _: *const u8, _: u32
     (1280 << 16) | 800
 }
 unsafe extern "C" fn redraw(begin: u32) -> i32 {
-    if begin == 0 { DRAW.lock().unwrap().frames += 1; }
+    if begin == 0 {
+        DRAW.lock().unwrap().frames += 1;
+    }
     0
 }
 unsafe extern "C" fn rectangle(x: i32, y: i32, w: u32, h: u32, color: u32) -> i32 {
@@ -448,13 +1305,23 @@ unsafe extern "C" fn event(_: u32, out: *mut Event) -> i32 {
     } else {
         Event { kind: EVENT_BUTTON, value: BUTTON_CLOSE, ..Event::default() }
     };
-    unsafe { out.write(value); }
+    unsafe {
+        out.write(value);
+    }
     0
 }
-unsafe extern "C" fn read_file(_: *const u8, _: u32, _: u32, _: *mut u8, _: u32) -> i32 { -5 }
-unsafe extern "C" fn write_file(_: *const u8, _: u32, _: *const u8, _: u32) -> i32 { -9 }
-unsafe extern "C" fn alloc(_: u32) -> *mut c_void { core::ptr::null_mut() }
-unsafe extern "C" fn free(_: *mut c_void) -> i32 { 0 }
+unsafe extern "C" fn read_file(_: *const u8, _: u32, _: u32, _: *mut u8, _: u32) -> i32 {
+    -5
+}
+unsafe extern "C" fn write_file(_: *const u8, _: u32, _: *const u8, _: u32) -> i32 {
+    -9
+}
+unsafe extern "C" fn alloc(_: u32) -> *mut c_void {
+    core::ptr::null_mut()
+}
+unsafe extern "C" fn free(_: *mut c_void) -> i32 {
+    0
+}
 unsafe extern "C" fn log(value: *const u8, len: u32) -> i32 {
     let bytes = unsafe { core::slice::from_raw_parts(value, len as usize) };
     DRAW.lock().unwrap().logs.push(core::str::from_utf8(bytes).unwrap().into());
@@ -465,11 +1332,23 @@ fn api() -> Api {
     Api {
         abi_version: esp32os_app::ABI_VERSION,
         struct_size: core::mem::size_of::<Api>() as u32,
-        window, redraw, rectangle, text, button, event, file_read: read_file, file_write: write_file, alloc, free, log,
+        window,
+        redraw,
+        rectangle,
+        text,
+        button,
+        event,
+        file_read: read_file,
+        file_write: write_file,
+        alloc,
+        free,
+        log,
     }
 }
 
-unsafe extern "C" fn live_monotonic_ns() -> u64 { 0 }
+unsafe extern "C" fn live_monotonic_ns() -> u64 {
+    0
+}
 
 static CLOCK: esp32os_app::raw::ClockV1 = esp32os_app::raw::ClockV1 {
     version: 1,
@@ -477,12 +1356,17 @@ static CLOCK: esp32os_app::raw::ClockV1 = esp32os_app::raw::ClockV1 {
     monotonic_ns: live_monotonic_ns,
 };
 
-unsafe extern "C" fn image_draw(x: i32, y: i32, width: u32, height: u32, _: *const u8, len: u32) -> i32 {
+unsafe extern "C" fn image_draw(x: i32, y: i32, width: u32, height: u32, pixels: *const u8, len: u32) -> i32 {
     DRAW.lock().unwrap().images.push((x, y, width, height, len as usize));
+    if let Some(data) = IMAGE_DATA.lock().unwrap().as_mut() {
+        data.push(unsafe { core::slice::from_raw_parts(pixels, len as usize) }.to_vec());
+    }
     0
 }
 static RGB: esp32os_app::raw::Rgb565V1 = esp32os_app::raw::Rgb565V1 {
-    version: 1, struct_size: core::mem::size_of::<esp32os_app::raw::Rgb565V1>() as u32, draw: image_draw,
+    version: 1,
+    struct_size: core::mem::size_of::<esp32os_app::raw::Rgb565V1>() as u32,
+    draw: image_draw,
 };
 
 unsafe extern "C" fn audio_click() -> i32 {
@@ -491,7 +1375,9 @@ unsafe extern "C" fn audio_click() -> i32 {
     if draw.fail_audio { -9 } else { 0 }
 }
 static AUDIO: esp32os_app::raw::AudioV2 = esp32os_app::raw::AudioV2 {
-    version: 2, struct_size: core::mem::size_of::<esp32os_app::raw::AudioV2>() as u32, click: audio_click,
+    version: 2,
+    struct_size: core::mem::size_of::<esp32os_app::raw::AudioV2>() as u32,
+    click: audio_click,
 };
 
 unsafe extern "C" fn partial_redraw() -> i32 {
@@ -499,7 +1385,9 @@ unsafe extern "C" fn partial_redraw() -> i32 {
     0
 }
 static PARTIAL: esp32os_app::raw::PartialRedrawV1 = esp32os_app::raw::PartialRedrawV1 {
-    version: 1, struct_size: core::mem::size_of::<esp32os_app::raw::PartialRedrawV1>() as u32, begin: partial_redraw,
+    version: 1,
+    struct_size: core::mem::size_of::<esp32os_app::raw::PartialRedrawV1>() as u32,
+    begin: partial_redraw,
 };
 
 unsafe extern "C" fn audio_switch_click() -> i32 {
@@ -509,7 +1397,9 @@ unsafe extern "C" fn audio_switch_click() -> i32 {
 }
 static AUDIO_V3: esp32os_app::raw::AudioV3 = esp32os_app::raw::AudioV3 {
     base: esp32os_app::raw::AudioV2 {
-        version: 3, struct_size: core::mem::size_of::<esp32os_app::raw::AudioV3>() as u32, click: audio_click,
+        version: 3,
+        struct_size: core::mem::size_of::<esp32os_app::raw::AudioV3>() as u32,
+        click: audio_click,
     },
     switch_click: audio_switch_click,
 };
@@ -522,7 +1412,9 @@ unsafe extern "C" fn audio_knock() -> i32 {
 static AUDIO_V4: esp32os_app::raw::AudioV4 = esp32os_app::raw::AudioV4 {
     base: esp32os_app::raw::AudioV3 {
         base: esp32os_app::raw::AudioV2 {
-            version: 4, struct_size: core::mem::size_of::<esp32os_app::raw::AudioV4>() as u32, click: audio_click,
+            version: 4,
+            struct_size: core::mem::size_of::<esp32os_app::raw::AudioV4>() as u32,
+            click: audio_click,
         },
         switch_click: audio_switch_click,
     },
@@ -530,7 +1422,9 @@ static AUDIO_V4: esp32os_app::raw::AudioV4 = esp32os_app::raw::AudioV4 {
 };
 
 unsafe extern "C" fn live_interface(id: u32, version: u32, out: *mut *const c_void) -> i32 {
-    if version != if id == esp32os_app::CAP_AUDIO { 2 } else { 1 } { return -34; }
+    if version != if id == esp32os_app::CAP_AUDIO { 2 } else { 1 } {
+        return -34;
+    }
     let value = match id {
         esp32os_app::CAP_CLOCK => core::ptr::from_ref(&CLOCK).cast(),
         esp32os_app::CAP_DEVICE => core::ptr::from_ref(&DEVICE).cast(),
@@ -539,12 +1433,14 @@ unsafe extern "C" fn live_interface(id: u32, version: u32, out: *mut *const c_vo
         esp32os_app::CAP_PARTIAL_REDRAW => core::ptr::from_ref(&PARTIAL).cast(),
         _ => return -34,
     };
-    unsafe { out.write(value); }
+    unsafe {
+        out.write(value);
+    }
     0
 }
 
 #[test]
-fn published_preview_is_centered_and_drawn_in_bounded_row_groups() {
+fn published_preview_fits_tile_and_is_drawn_in_bounded_row_groups() {
     let _guard = DRAW_TEST.lock().unwrap();
     *DRAW.lock().unwrap() = DrawState::default();
     let api = live_api();
@@ -553,13 +1449,42 @@ fn published_preview_is_centered_and_drawn_in_bounded_row_groups() {
     let image = hati_core::gallery_frame::Image { frame, pixels: vec![0; 80_000] };
     let rect = TileRect { x: 5, y: 10, width: 220, height: 210 };
     draw_preview(&app, rect, &image).unwrap();
-    assert_eq!(DRAW.lock().unwrap().images, [(15, 15, 200, 163, 65_200), (15, 178, 200, 37, 14_800)]);
+    assert_eq!(DRAW.lock().unwrap().images, [(10, 10, 210, 156, 65_520), (10, 166, 210, 54, 22_680)]);
     assert_eq!(draw_preview(&app, TileRect { width: 199, ..rect }, &image), Err(Error::INVALID));
 }
 
-unsafe extern "C" fn font_load(_: *const u8, _: u32, _: *mut *mut c_void) -> i32 { -34 }
-unsafe extern "C" fn missing_font_load(_: *const u8, _: u32, _: *mut *mut c_void) -> i32 { -5 }
-unsafe extern "C" fn font_draw(_: *const c_void, _: i32, _: i32, _: u32, _: *const u8, _: u32) -> i32 { -34 }
+#[test]
+fn published_preview_scales_pixels_without_distorting_aspect_ratio() {
+    let _guard = DRAW_TEST.lock().unwrap();
+    *DRAW.lock().unwrap() = DrawState::default();
+    *IMAGE_DATA.lock().unwrap() = Some(Vec::new());
+    let api = live_api();
+    let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+    let frame = hati_core::gallery_frame::Frame { generation: 1, sequence: 1, width: 2, height: 1 };
+    let image = hati_core::gallery_frame::Image { frame, pixels: vec![0, 0xf8, 0x1f, 0] };
+    draw_preview(&app, TileRect { x: 10, y: 20, width: 6, height: 4 }, &image).unwrap();
+    assert_eq!(DRAW.lock().unwrap().images, [(10, 20, 6, 3, 36)]);
+    let data = IMAGE_DATA.lock().unwrap().take().unwrap();
+    assert_eq!(data[0], [0, 0xf8, 0, 0xf8, 0, 0xf8, 0x1f, 0, 0x1f, 0, 0x1f, 0].repeat(3));
+    *DRAW.lock().unwrap() = DrawState::default();
+    *IMAGE_DATA.lock().unwrap() = Some(Vec::new());
+    let frame = hati_core::gallery_frame::Frame { generation: 1, sequence: 2, width: 1, height: 2 };
+    let image = hati_core::gallery_frame::Image { frame, pixels: vec![0, 0xf8, 0x1f, 0] };
+    draw_preview(&app, TileRect { x: 10, y: 20, width: 6, height: 6 }, &image).unwrap();
+    assert_eq!(DRAW.lock().unwrap().images, [(11, 20, 3, 6, 36)]);
+    let data = IMAGE_DATA.lock().unwrap().take().unwrap();
+    assert_eq!(data[0], [vec![0, 0xf8].repeat(9), vec![0x1f, 0].repeat(9)].concat());
+}
+
+unsafe extern "C" fn font_load(_: *const u8, _: u32, _: *mut *mut c_void) -> i32 {
+    -34
+}
+unsafe extern "C" fn missing_font_load(_: *const u8, _: u32, _: *mut *mut c_void) -> i32 {
+    -5
+}
+unsafe extern "C" fn font_draw(_: *const c_void, _: i32, _: i32, _: u32, _: *const u8, _: u32) -> i32 {
+    -34
+}
 unsafe extern "C" fn font_free(_: *mut c_void) {}
 
 fn live_api() -> esp32os_app::raw::DiscoveryExtension {
@@ -581,24 +1506,55 @@ unsafe extern "C" fn visual_font_load(name: *const u8, len: u32, out: *mut *mut 
         "inter-40.hbf" => 5,
         _ => return -5,
     };
-    unsafe { out.write(handle as *mut c_void); }
+    unsafe {
+        out.write(handle as *mut c_void);
+    }
     0
 }
 
 unsafe extern "C" fn visual_measure(font: *const c_void, text: *const u8, len: u32) -> i32 {
     let value = core::str::from_utf8(unsafe { core::slice::from_raw_parts(text, len as usize) }).unwrap();
-    value.chars().count() as i32 * match font as usize { 2 => 12, 4 => 10, 5 => 19, _ => 7 }
+    value.chars().count() as i32
+        * match font as usize {
+            2 => 12,
+            4 => 10,
+            5 => 19,
+            _ => 7,
+        }
 }
 
 unsafe extern "C" fn visual_info(font: *const c_void, out: *mut esp32os_app::raw::FontInfo) -> i32 {
-    let size = match font as usize { 1 => 14, 2 => 28, 3 => 32, 4 => 20, 5 => 40, _ => return -33 };
-    let height = match size { 20 => 25, 28 => 35, 40 => 50, _ => size };
-    unsafe { out.write(esp32os_app::raw::FontInfo { size, height, format: if size == 32 { 1 } else { 2 } }); }
+    let size = match font as usize {
+        1 => 14,
+        2 => 28,
+        3 => 32,
+        4 => 20,
+        5 => 40,
+        _ => return -33,
+    };
+    let height = match size {
+        20 => 25,
+        28 => 35,
+        40 => 50,
+        _ => size,
+    };
+    unsafe {
+        out.write(esp32os_app::raw::FontInfo { size, height, format: if size == 32 { 1 } else { 2 } });
+    }
     0
 }
 
 unsafe extern "C" fn visual_draw(
-    font: *const c_void, x: i32, y: i32, color: u32, text: *const u8, len: u32, cx: i32, cy: i32, w: u32, h: u32,
+    font: *const c_void,
+    x: i32,
+    y: i32,
+    color: u32,
+    text: *const u8,
+    len: u32,
+    cx: i32,
+    cy: i32,
+    w: u32,
+    h: u32,
 ) -> i32 {
     let value = core::str::from_utf8(unsafe { core::slice::from_raw_parts(text, len as usize) }).unwrap();
     let mut draw = DRAW.lock().unwrap();
@@ -610,13 +1566,21 @@ unsafe extern "C" fn visual_draw(
 static METRICS: esp32os_app::raw::FontMetricsV1 = esp32os_app::raw::FontMetricsV1 {
     version: 1,
     struct_size: core::mem::size_of::<esp32os_app::raw::FontMetricsV1>() as u32,
-    measure: visual_measure, draw_clipped: visual_draw, info: visual_info,
+    measure: visual_measure,
+    draw_clipped: visual_draw,
+    info: visual_info,
 };
 
 unsafe extern "C" fn visual_interface(id: u32, version: u32, out: *mut *const c_void) -> i32 {
-    if id == esp32os_app::CAP_PARTIAL_REDRAW { return unsafe { live_interface(id, version, out) }; }
-    if id != esp32os_app::CAP_FONT_METRICS || version != 1 { return -34; }
-    unsafe { out.write(core::ptr::from_ref(&METRICS).cast()); }
+    if id == esp32os_app::CAP_PARTIAL_REDRAW {
+        return unsafe { live_interface(id, version, out) };
+    }
+    if id != esp32os_app::CAP_FONT_METRICS || version != 1 {
+        return -34;
+    }
+    unsafe {
+        out.write(core::ptr::from_ref(&METRICS).cast());
+    }
     0
 }
 
@@ -686,9 +1650,12 @@ fn sensor_gauge_clamps_and_rejects_invalid_values_and_ranges() {
     let rect = TileRect { x: 10, y: 20, width: 140, height: 120 };
     let mut previous = 0;
     for (value, min, max, expected_track, expect_fill) in [
-        ("-1", 0, 100, true, false), ("unknown", 0, 100, true, false),
-        ("25", 0, 100, true, true), ("50", 0, 100, true, true),
-        ("200", 0, 100, false, true), ("20", 20, 20, false, false),
+        ("-1", 0, 100, true, false),
+        ("unknown", 0, 100, true, false),
+        ("25", 0, 100, true, true),
+        ("50", 0, 100, true, true),
+        ("200", 0, 100, false, true),
+        ("20", 20, 20, false, false),
     ] {
         *DRAW.lock().unwrap() = DrawState::default();
         let tile = serde_json::json!({"type":1,"sensor_display_mode":1,
@@ -717,9 +1684,14 @@ fn sensor_arc_fills_clockwise_from_lower_left_and_stays_clear_of_text() {
     let tile = serde_json::json!({"type":1,"sensor_display_mode":1,"sensor_unit":"W"});
     visual::tile(&app, &fonts, rect, &tile, None, Some(("50", None))).unwrap();
     let state = DRAW.lock().unwrap();
-    let pixel = |x: i32, y: i32| state.rectangles.iter().rev()
-        .find(|draw| x >= draw.0 && x < draw.0 + draw.2 as i32 && y >= draw.1 && y < draw.1 + draw.3 as i32)
-        .map(|draw| draw.4);
+    let pixel = |x: i32, y: i32| {
+        state
+            .rectangles
+            .iter()
+            .rev()
+            .find(|draw| x >= draw.0 && x < draw.0 + draw.2 as i32 && y >= draw.1 && y < draw.1 + draw.3 as i32)
+            .map(|draw| draw.4)
+    };
     let (x, y) = (rect.x + 8, rect.y + rect.height - 68);
     assert_eq!(pixel(x + 10, y + 49), Some(0x26A69A));
     assert_eq!(pixel(x + 1, y + 29), Some(0x26A69A));
@@ -781,8 +1753,14 @@ fn clock_reports_unavailable_wall_clock() {
     let api = visual_api();
     let app = unsafe { App::from_raw(&api.font.base) }.unwrap();
     let fonts = visual::Fonts::load(&app).unwrap();
-    visual::clock(&app, &fonts, TileRect { x: 10, y: 20, width: 180, height: 100 },
-        &serde_json::json!({"type":9}), None).unwrap();
+    visual::clock(
+        &app,
+        &fonts,
+        TileRect { x: 10, y: 20, width: 180, height: 100 },
+        &serde_json::json!({"type":9}),
+        None,
+    )
+    .unwrap();
     assert!(DRAW.lock().unwrap().clipped.iter().any(|draw| draw.0.starts_with("Time unavailable")));
 }
 
@@ -790,18 +1768,26 @@ fn clock_reports_unavailable_wall_clock() {
 fn clock_refreshes_after_a_minute_even_with_continuous_events() {
     use core::sync::atomic::{AtomicI64, Ordering};
     static TIME: AtomicI64 = AtomicI64::new(1_704_067_200);
-    unsafe extern "C" fn now() -> i64 { TIME.load(Ordering::SeqCst) }
+    unsafe extern "C" fn now() -> i64 {
+        TIME.load(Ordering::SeqCst)
+    }
     unsafe extern "C" fn local(value: i64, output: *mut i64) -> i32 {
-        unsafe { output.write(value); }
+        unsafe {
+            output.write(value);
+        }
         0
     }
     static WALL: esp32os_app::raw::WallClockV1 = esp32os_app::raw::WallClockV1 {
-        version: 1, struct_size: core::mem::size_of::<esp32os_app::raw::WallClockV1>() as u32,
-        unix_seconds: now, local_seconds: local,
+        version: 1,
+        struct_size: core::mem::size_of::<esp32os_app::raw::WallClockV1>() as u32,
+        unix_seconds: now,
+        local_seconds: local,
     };
     unsafe extern "C" fn interface(id: u32, version: u32, output: *mut *const c_void) -> i32 {
         if id == esp32os_app::CAP_WALL_CLOCK && version == 1 {
-            unsafe { output.write(core::ptr::from_ref(&WALL).cast()); }
+            unsafe {
+                output.write(core::ptr::from_ref(&WALL).cast());
+            }
             0
         } else {
             unsafe { visual_interface(id, version, output) }
@@ -810,14 +1796,21 @@ fn clock_refreshes_after_a_minute_even_with_continuous_events() {
     struct T(usize);
     impl Transport for T {
         type Error = ();
-        fn exchange(&mut self, _: &[u8], _: &mut [u8]) -> core::result::Result<usize, ()> { Err(()) }
+        fn exchange(&mut self, _: &[u8], _: &mut [u8]) -> core::result::Result<usize, ()> {
+            Err(())
+        }
     }
     impl DesktopTransport for T {
         fn next_ui_event(&mut self, _: &App<'_>, _: u32) -> Result<Event> {
             self.0 += 1;
-            if self.0 == 2 { TIME.fetch_add(60, Ordering::SeqCst); }
-            if self.0 == 3 { Ok(Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() }) }
-            else { Ok(Event { kind: esp32os_app::EVENT_POINTER, ..Event::default() }) }
+            if self.0 == 2 {
+                TIME.fetch_add(60, Ordering::SeqCst);
+            }
+            if self.0 == 3 {
+                Ok(Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() })
+            } else {
+                Ok(Event { kind: esp32os_app::EVENT_POINTER, ..Event::default() })
+            }
         }
     }
     let _guard = DRAW_TEST.lock().unwrap();
@@ -948,7 +1941,8 @@ fn text_tiles_wrap_words_and_preserve_explicit_lines() {
     for expected in ["hello", "world", "again"] {
         assert!(state.clipped.iter().any(|draw| draw.0 == expected));
     }
-    assert!(state.clipped.iter().all(|draw| draw.3 >= rect.x && draw.4 >= rect.y
+    assert!(state.clipped.iter().all(|draw| draw.3 >= rect.x
+        && draw.4 >= rect.y
         && draw.3 + draw.5 as i32 <= rect.x + rect.width
         && draw.4 + draw.6 as i32 <= rect.y + rect.height));
 }
@@ -969,12 +1963,16 @@ fn controllable_tiles_select_toggle_or_scene_commands() {
         climate: None,
         detail: None,
     };
-    assert_eq!(tile_command(&switch, Some(&off)),
-        Some(hati_core::ha::Command::Light(hati_core::ha::LightCommand::TurnOn)));
+    assert_eq!(
+        tile_command(&switch, Some(&off)),
+        Some(hati_core::ha::Command::Light(hati_core::ha::LightCommand::TurnOn))
+    );
     let mut on = off.clone();
     on.state = "on".into();
-    assert_eq!(tile_command(&switch, Some(&on)),
-        Some(hati_core::ha::Command::Light(hati_core::ha::LightCommand::TurnOff)));
+    assert_eq!(
+        tile_command(&switch, Some(&on)),
+        Some(hati_core::ha::Command::Light(hati_core::ha::LightCommand::TurnOff))
+    );
 }
 
 #[test]
@@ -1006,8 +2004,18 @@ fn climate_and_weather_tiles_render_live_detail() {
         }),
         detail: None,
     };
-    visual::tile_live(&app, &fonts, TileRect { x: 10, y: 20, width: 140, height: 120 },
-        &climate, None, Some(&climate_state), None, None, None).unwrap();
+    visual::tile_live(
+        &app,
+        &fonts,
+        TileRect { x: 10, y: 20, width: 140, height: 120 },
+        &climate,
+        None,
+        Some(&climate_state),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     assert!(DRAW.lock().unwrap().clipped.iter().any(|draw| draw.0 == "19.2"));
     assert!(DRAW.lock().unwrap().clipped.iter().any(|draw| draw.0 == "Target 21.5°C"));
 
@@ -1021,13 +2029,20 @@ fn climate_and_weather_tiles_render_live_detail() {
         color_temperature: None,
         rgb: None,
         climate: None,
-        detail: Some(hati_core::ha::EntityDetail::Weather {
-            temperature: Some(12.5),
-            condition: "sunny".into(),
-        }),
+        detail: Some(hati_core::ha::EntityDetail::Weather { temperature: Some(12.5), condition: "sunny".into() }),
     };
-    visual::tile_live(&app, &fonts, TileRect { x: 10, y: 20, width: 140, height: 120 },
-        &weather, None, Some(&weather_state), None, None, None).unwrap();
+    visual::tile_live(
+        &app,
+        &fonts,
+        TileRect { x: 10, y: 20, width: 140, height: 120 },
+        &weather,
+        None,
+        Some(&weather_state),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     assert!(DRAW.lock().unwrap().clipped.iter().any(|draw| draw.0 == "12.5°C"));
     assert!(DRAW.lock().unwrap().clipped.iter().any(|draw| draw.0 == "sunny"));
 }
@@ -1040,16 +2055,30 @@ fn weather_uses_forecast_and_reports_missing_forecast() {
     let fonts = visual::Fonts::load(&app).unwrap();
     let rect = TileRect { x: 10, y: 20, width: 300, height: 200 };
     let weather = hati_core::ha::EntityState {
-        entity_id: "weather.home".into(), state: "sunny".into(), unit: Some("°C".into()),
-        brightness: None, color_temperature: None, rgb: None, climate: None,
+        entity_id: "weather.home".into(),
+        state: "sunny".into(),
+        unit: Some("°C".into()),
+        brightness: None,
+        color_temperature: None,
+        rgb: None,
+        climate: None,
         detail: Some(hati_core::ha::EntityDetail::Weather { temperature: Some(12.5), condition: "sunny".into() }),
     };
     let forecast = hati_core::ha::EntityState {
-        entity_id: "sensor.owm_onecall_daily".into(), state: "ok".into(), unit: None,
-        brightness: None, color_temperature: None, rgb: None, climate: None,
+        entity_id: "sensor.owm_onecall_daily".into(),
+        state: "ok".into(),
+        unit: None,
+        brightness: None,
+        color_temperature: None,
+        rgb: None,
+        climate: None,
         detail: Some(hati_core::ha::EntityDetail::DailyForecast(vec![hati_core::ha::ForecastDay {
-            timestamp: 1_704_067_200, low: 2.0, high: 12.0, icon: "01d".into(),
-            precipitation: None, probability: None,
+            timestamp: 1_704_067_200,
+            low: 2.0,
+            high: 12.0,
+            icon: "01d".into(),
+            precipitation: None,
+            probability: None,
         }])),
     };
     let tile = serde_json::json!({"type":12,"title":"Outside"});
@@ -1060,7 +2089,8 @@ fn weather_uses_forecast_and_reports_missing_forecast() {
         for expected in ["12.5 °C", "sunny", "Day 1", "12.0°C", "2.0°C"] {
             assert!(state.clipped.iter().any(|draw| draw.0 == expected), "missing {expected}");
         }
-        assert!(state.clipped.iter().all(|draw| draw.3 >= rect.x && draw.4 >= rect.y
+        assert!(state.clipped.iter().all(|draw| draw.3 >= rect.x
+            && draw.4 >= rect.y
             && draw.3 + draw.5 as i32 <= rect.x + rect.width
             && draw.4 + draw.6 as i32 <= rect.y + rect.height));
     }
@@ -1071,17 +2101,30 @@ fn weather_uses_forecast_and_reports_missing_forecast() {
 
 #[test]
 fn screenshot_reference_pages_stay_in_bounds() {
-    unsafe extern "C" fn now() -> i64 { 1_797_843_300 }
-    unsafe extern "C" fn local(value: i64, out: *mut i64) -> i32 { unsafe { out.write(value + 3600); } 0 }
+    unsafe extern "C" fn now() -> i64 {
+        1_797_843_300
+    }
+    unsafe extern "C" fn local(value: i64, out: *mut i64) -> i32 {
+        unsafe {
+            out.write(value + 3600);
+        }
+        0
+    }
     static WALL: esp32os_app::raw::WallClockV1 = esp32os_app::raw::WallClockV1 {
-        version: 1, struct_size: core::mem::size_of::<esp32os_app::raw::WallClockV1>() as u32,
-        unix_seconds: now, local_seconds: local,
+        version: 1,
+        struct_size: core::mem::size_of::<esp32os_app::raw::WallClockV1>() as u32,
+        unix_seconds: now,
+        local_seconds: local,
     };
     unsafe extern "C" fn interface(id: u32, version: u32, out: *mut *const c_void) -> i32 {
         if id == esp32os_app::CAP_WALL_CLOCK && version == 1 {
-            unsafe { out.write(core::ptr::from_ref(&WALL).cast()); }
+            unsafe {
+                out.write(core::ptr::from_ref(&WALL).cast());
+            }
             0
-        } else { unsafe { visual_interface(id, version, out) } }
+        } else {
+            unsafe { visual_interface(id, version, out) }
+        }
     }
     let _guard = DRAW_TEST.lock().unwrap();
     let mut api = visual_api();
@@ -1089,28 +2132,56 @@ fn screenshot_reference_pages_stay_in_bounds() {
     let app = unsafe { App::from_raw(&api.font.base) }.unwrap();
     let fonts = visual::Fonts::load(&app).unwrap();
     let weather = hati_core::ha::EntityState {
-        entity_id: "weather.home".into(), state: "cloudy".into(), unit: Some("°C".into()),
-        brightness: None, color_temperature: None, rgb: None, climate: None,
+        entity_id: "weather.home".into(),
+        state: "cloudy".into(),
+        unit: Some("°C".into()),
+        brightness: None,
+        color_temperature: None,
+        rgb: None,
+        climate: None,
         detail: Some(hati_core::ha::EntityDetail::Weather { temperature: Some(4.4), condition: "cloudy".into() }),
     };
     let forecast = hati_core::ha::EntityState {
-        detail: Some(hati_core::ha::EntityDetail::DailyForecast((0..8).map(|day| hati_core::ha::ForecastDay {
-            timestamp: 1_797_843_300 + day * 86_400, low: 2.9, high: 8.1,
-            icon: if day == 0 { "04d" } else if day == 1 { "02d" } else { "10d" }.into(),
-            precipitation: None, probability: None,
-        }).collect())),
+        detail: Some(hati_core::ha::EntityDetail::DailyForecast(
+            (0..8)
+                .map(|day| hati_core::ha::ForecastDay {
+                    timestamp: 1_797_843_300 + day * 86_400,
+                    low: 2.9,
+                    high: 8.1,
+                    icon: if day == 0 {
+                        "04d"
+                    } else if day == 1 {
+                        "02d"
+                    } else {
+                        "10d"
+                    }
+                    .into(),
+                    precipitation: None,
+                    probability: None,
+                })
+                .collect(),
+        )),
         ..weather.clone()
     };
     for page in [0, 1] {
         let mut tiles = Vec::new();
-        for (index, (title, icon)) in [("Home", "home"), ("Office", "chair-rolling"), ("Cellar", "party-popper"),
-            ("Bedroom", "bed"), ("Camera", "video"), ("Heating", "radiator")].iter().enumerate()
+        for (index, (title, icon)) in [
+            ("Home", "home"),
+            ("Office", "chair-rolling"),
+            ("Cellar", "party-popper"),
+            ("Bedroom", "bed"),
+            ("Camera", "video"),
+            ("Heating", "radiator"),
+        ]
+        .iter()
+        .enumerate()
         {
             tiles.push(serde_json::json!({"type":if index == page { 10 } else { 4 },
                 "title":title,"text_value":title,"text_value_font":1,"icon_name":icon,
                 "col":index,"row":0,"bg_color":if index == page { 0x35205D } else { 0x353535 }}));
         }
-        tiles.push(serde_json::json!({"type":9,"col":6,"row":0,"clock_flags":3,"bg_color":0x7D7070,"icon_name":"none"}));
+        tiles
+            .push(serde_json::json!({"type":9,"col":6,"row":0,"clock_flags":3,"bg_color":0x7D7070,"icon_name":"none"}));
         if page == 0 {
             tiles.extend(serde_json::from_str::<Vec<serde_json::Value>>(r#"[
                 {"type":12,"title":"Openweathermap","col":0,"row":1,"span_w":2,"span_h":2,"bg_color":3487029},
@@ -1124,13 +2195,22 @@ fn screenshot_reference_pages_stay_in_bounds() {
                 {"type":5,"title":"Terrace","col":1,"row":3,"icon_name":"string-lights"},
                 {"type":4,"title":"Home","col":2,"row":3,"icon_name":"home"}
             ]"#).unwrap());
-            for (col, title, color) in [(0,"Solar generated",0x999900),(1,"Grid Imported (kWh)",0xA36815),
-                (2,"Battery charged",0x24CE13),(3,"Battery discharged",0x2E8522),(4,"House consumed",0xBE252A),(6,"Grid Exported",0x808C29)]
-            {
-                tiles.push(serde_json::json!({"type":14,"col":col,"row":4,"title":title,"sensor_unit":"kWh","bg_color":color}));
+            for (col, title, color) in [
+                (0, "Solar generated", 0x999900),
+                (1, "Grid Imported (kWh)", 0xA36815),
+                (2, "Battery charged", 0x24CE13),
+                (3, "Battery discharged", 0x2E8522),
+                (4, "House consumed", 0xBE252A),
+                (6, "Grid Exported", 0x808C29),
+            ] {
+                tiles.push(
+                    serde_json::json!({"type":14,"col":col,"row":4,"title":title,"sensor_unit":"kWh","bg_color":color}),
+                );
             }
         } else {
-            tiles.extend(serde_json::from_str::<Vec<serde_json::Value>>(r#"[
+            tiles.extend(
+                serde_json::from_str::<Vec<serde_json::Value>>(
+                    r#"[
                 {"type":5,"title":"Monitors","col":0,"row":1,"icon_name":"power-socket-eu"},
                 {"type":5,"title":"Mf0","col":1,"row":1,"icon_name":"power-socket-eu"},
                 {"type":5,"title":"LCD Backlight","col":2,"row":1,"icon_name":"none"},
@@ -1140,7 +2220,10 @@ fn screenshot_reference_pages_stay_in_bounds() {
                 {"type":17,"title":"Office","col":3,"row":1,"span_w":2,"span_h":2},
                 {"type":15,"title":"Media player","col":5,"row":1,"span_w":2,"span_h":2},
                 {"type":12,"title":"Openweathermap","col":0,"row":3,"span_w":7,"span_h":2}
-            ]"#).unwrap());
+            ]"#,
+                )
+                .unwrap(),
+            );
         }
         let grid = Grid::from_json(&serde_json::to_vec(&tiles).unwrap()).unwrap();
         *DRAW.lock().unwrap() = DrawState::default();
@@ -1148,29 +2231,69 @@ fn screenshot_reference_pages_stay_in_bounds() {
             let first_rectangle = DRAW.lock().unwrap().rectangles.len();
             let kind = tile.data["type"].as_i64().unwrap();
             let mut state = weather.clone();
-            if kind != 12 { state.detail = None; }
-            state.state = match kind { 5 if tile.data["title"] == "Monitors" => "on", 5 | 17 => "off",
-                15 => "unavailable", 1 => "4.1", _ => "cloudy" }.into();
+            if kind != 12 {
+                state.detail = None;
+            }
+            state.state = match kind {
+                5 if tile.data["title"] == "Monitors" => "on",
+                5 | 17 => "off",
+                15 => "unavailable",
+                1 => "4.1",
+                _ => "cloudy",
+            }
+            .into();
             if kind == 17 {
                 state.climate = Some(hati_core::ha::ClimateState {
-                    current_temperature: Some(20.5), temperature: None, target_temp_low: None, target_temp_high: None,
-                    min_temp: None, max_temp: None, target_temp_step: None, action: None, modes: Vec::new(),
+                    current_temperature: Some(20.5),
+                    temperature: None,
+                    target_temp_low: None,
+                    target_temp_high: None,
+                    min_temp: None,
+                    max_temp: None,
+                    target_temp_step: None,
+                    action: None,
+                    modes: Vec::new(),
                 });
             }
             let battery = hati_core::ha::EntityState { state: "10".into(), ..state.clone() };
-            visual::tile_live(&app, &fonts, tile.rect, tile.data, None,
+            visual::tile_live(
+                &app,
+                &fonts,
+                tile.rect,
+                tile.data,
+                None,
                 if matches!(kind, 1 | 5 | 12 | 15 | 17) { Some(&state) } else { None },
-                if kind == 12 { Some(&forecast) } else if kind == 17 { Some(&battery) } else { None },
-                None, Some(energy::Display::Value(2.9))).unwrap();
-            if kind == 9 { visual::clock(&app, &fonts, tile.rect, tile.data, Some(100)).unwrap(); }
-            if kind == 7 { visual::settings_battery(&app, &fonts, tile.rect, tile.data, Some(100)).unwrap(); }
-            assert!(DRAW.lock().unwrap().rectangles[first_rectangle..].iter().all(|(x, y, w, h, _)|
-                *x >= tile.rect.x && *y >= tile.rect.y && *x + *w as i32 <= tile.rect.x + tile.rect.width
-                    && *y + *h as i32 <= tile.rect.y + tile.rect.height), "tile {kind} paints outside its bounds");
+                if kind == 12 {
+                    Some(&forecast)
+                } else if kind == 17 {
+                    Some(&battery)
+                } else {
+                    None
+                },
+                None,
+                Some(energy::Display::Value(2.9)),
+            )
+            .unwrap();
+            if kind == 9 {
+                visual::clock(&app, &fonts, tile.rect, tile.data, Some(100)).unwrap();
+            }
+            if kind == 7 {
+                visual::settings_battery(&app, &fonts, tile.rect, tile.data, Some(100)).unwrap();
+            }
+            assert!(
+                DRAW.lock().unwrap().rectangles[first_rectangle..].iter().all(|(x, y, w, h, _)| *x >= tile.rect.x
+                    && *y >= tile.rect.y
+                    && *x + *w as i32 <= tile.rect.x + tile.rect.width
+                    && *y + *h as i32 <= tile.rect.y + tile.rect.height),
+                "tile {kind} paints outside its bounds"
+            );
         }
         let draw = DRAW.lock().unwrap();
-        assert!(draw.rectangles.iter().all(|(x, y, w, h, _)| *x >= 0 && *y >= 0
-            && *x + *w as i32 <= 1280 && *y + *h as i32 <= 800));
+        assert!(
+            draw.rectangles
+                .iter()
+                .all(|(x, y, w, h, _)| *x >= 0 && *y >= 0 && *x + *w as i32 <= 1280 && *y + *h as i32 <= 800)
+        );
         assert!(draw.buttons.is_empty());
         if let Some(directory) = std::env::var_os("HATI_RENDER_OUTPUT") {
             let path = std::path::PathBuf::from(directory).join(format!("page-{page}.json"));
@@ -1187,9 +2310,20 @@ fn screenshot_energy_switch_and_dart_artwork_preserve_values_and_hit_targets() {
     let fonts = visual::Fonts::load(&app).unwrap();
     let rect = TileRect { x: 8, y: 8, width: 174, height: 152 };
     *DRAW.lock().unwrap() = DrawState::default();
-    visual::tile_live(&app, &fonts, rect, &serde_json::json!({
-        "type":14,"title":"Grid Imported (kWh)","sensor_unit":"kWh","sensor_decimals":1,
-    }), None, None, None, None, Some(energy::Display::Value(2.9))).unwrap();
+    visual::tile_live(
+        &app,
+        &fonts,
+        rect,
+        &serde_json::json!({
+            "type":14,"title":"Grid Imported (kWh)","sensor_unit":"kWh","sensor_decimals":1,
+        }),
+        None,
+        None,
+        None,
+        None,
+        Some(energy::Display::Value(2.9)),
+    )
+    .unwrap();
     {
         let state = DRAW.lock().unwrap();
         let value = state.paints.iter().find(|draw| draw[0] == "text" && draw[5] == "2.9").unwrap();
@@ -1198,15 +2332,24 @@ fn screenshot_energy_switch_and_dart_artwork_preserve_values_and_hit_targets() {
         assert!(unit.1 > rect.x + rect.width / 2 && unit.2 > rect.y + rect.height * 3 / 4);
     }
     *DRAW.lock().unwrap() = DrawState::default();
-    visual::tile(&app, &fonts, rect, &serde_json::json!({"type":5,"title":"Light"}),
-        Some(TILE_BUTTON_BASE), Some(("off", None))).unwrap();
+    visual::tile(
+        &app,
+        &fonts,
+        rect,
+        &serde_json::json!({"type":5,"title":"Light"}),
+        Some(TILE_BUTTON_BASE),
+        Some(("off", None)),
+    )
+    .unwrap();
     {
         let state = DRAW.lock().unwrap();
         assert_eq!(state.buttons, [TILE_BUTTON_BASE]);
         let rows: Vec<_> = state.rectangles.iter().filter(|draw| draw.4 == 0x2A2A2A).collect();
         assert!(rows.len() > 2);
-        assert!(rows.iter().map(|draw| draw.2).min() < rows.iter().map(|draw| draw.2).max(),
-            "the switch track must have rounded ends, not a rectangular fill");
+        assert!(
+            rows.iter().map(|draw| draw.2).min() < rows.iter().map(|draw| draw.2).max(),
+            "the switch track must have rounded ends, not a rectangular fill"
+        );
     }
     *DRAW.lock().unwrap() = DrawState::default();
     let rect = TileRect { width: 360, height: 310, ..rect };
@@ -1215,8 +2358,14 @@ fn screenshot_energy_switch_and_dart_artwork_preserve_values_and_hit_targets() {
     assert!(state.clipped.iter().any(|draw| draw.0 == "Darts"));
     let (cx, cy) = (rect.x + rect.width / 2, rect.y + rect.height / 2);
     for (offset, expected) in [(0, 0xC83232), (10, 0x288A55), (24, 0xC83232), (32, 0xE8D086), (40, 0x161616)] {
-        let pixel = state.rectangles.iter().rev().find(|(x, y, w, h, _)|
-            cx + offset >= *x && cx + offset < *x + *w as i32 && cy >= *y && cy < *y + *h as i32).unwrap();
+        let pixel = state
+            .rectangles
+            .iter()
+            .rev()
+            .find(|(x, y, w, h, _)| {
+                cx + offset >= *x && cx + offset < *x + *w as i32 && cy >= *y && cy < *y + *h as i32
+            })
+            .unwrap();
         assert_eq!(pixel.4, expected);
     }
     assert!(state.buttons.is_empty(), "Dart artwork must not introduce a new launch action");
@@ -1229,35 +2378,64 @@ fn screenshot_weather_cards_use_condition_header_and_readable_daily_icons() {
     let app = unsafe { App::from_raw(&api.font.base) }.unwrap();
     let fonts = visual::Fonts::load(&app).unwrap();
     let weather = hati_core::ha::EntityState {
-        entity_id: "weather.home".into(), state: "cloudy".into(), unit: Some("°C".into()),
-        brightness: None, color_temperature: None, rgb: None, climate: None,
+        entity_id: "weather.home".into(),
+        state: "cloudy".into(),
+        unit: Some("°C".into()),
+        brightness: None,
+        color_temperature: None,
+        rgb: None,
+        climate: None,
         detail: Some(hati_core::ha::EntityDetail::Weather { temperature: Some(4.4), condition: "cloudy".into() }),
     };
     let forecast = hati_core::ha::EntityState {
-        detail: Some(hati_core::ha::EntityDetail::DailyForecast((0..8).map(|day| hati_core::ha::ForecastDay {
-            timestamp: 1_704_067_200 + day * 86_400, low: 2.9, high: 8.1, icon: "04d".into(),
-            precipitation: None, probability: None,
-        }).collect())),
+        detail: Some(hati_core::ha::EntityDetail::DailyForecast(
+            (0..8)
+                .map(|day| hati_core::ha::ForecastDay {
+                    timestamp: 1_704_067_200 + day * 86_400,
+                    low: 2.9,
+                    high: 8.1,
+                    icon: "04d".into(),
+                    precipitation: None,
+                    probability: None,
+                })
+                .collect(),
+        )),
         ..weather.clone()
     };
     for (width, count) in [(360, 4), (1264, 8)] {
         *DRAW.lock().unwrap() = DrawState::default();
         let rect = TileRect { x: 8, y: 166, width, height: 310 };
-        visual::tile_live(&app, &fonts, rect, &serde_json::json!({"type":12,"title":"Openweathermap"}),
-            None, Some(&weather), Some(&forecast), None, None).unwrap();
+        visual::tile_live(
+            &app,
+            &fonts,
+            rect,
+            &serde_json::json!({"type":12,"title":"Openweathermap"}),
+            None,
+            Some(&weather),
+            Some(&forecast),
+            None,
+            None,
+        )
+        .unwrap();
         let state = DRAW.lock().unwrap();
         let title = state.clipped.iter().find(|draw| draw.0 == "Openweathermap").unwrap();
         let temperature = state.clipped.iter().find(|draw| draw.0 == "4.4 °C").unwrap();
         assert!(title.1 >= rect.x + rect.width / 2);
         assert!(temperature.1 < rect.x + rect.width / 2 && temperature.2 < rect.y + 48);
         assert_eq!(state.clipped.iter().filter(|draw| draw.0 == "8.1°C").count(), count);
-        assert!(state.rectangles.iter().any(|(x, y, _, _, color)|
-            *color == 0xFFFFFF && *x < rect.x + 56 && *y < rect.y + 56));
-        assert!(state.rectangles.iter().any(|(_, y, _, _, color)|
-            *color == 0xFFFFFF && *y >= rect.y + rect.height - 65 && *y < rect.y + rect.height - 48));
-        assert!(state.rectangles.iter().all(|(x, y, w, h, _)|
-            *x >= rect.x && *y >= rect.y && *x + *w as i32 <= rect.x + rect.width
-                && *y + *h as i32 <= rect.y + rect.height));
+        assert!(
+            state
+                .rectangles
+                .iter()
+                .any(|(x, y, _, _, color)| *color == 0xFFFFFF && *x < rect.x + 56 && *y < rect.y + 56)
+        );
+        assert!(state.rectangles.iter().any(|(_, y, _, _, color)| *color == 0xFFFFFF
+            && *y >= rect.y + rect.height - 65
+            && *y < rect.y + rect.height - 48));
+        assert!(state.rectangles.iter().all(|(x, y, w, h, _)| *x >= rect.x
+            && *y >= rect.y
+            && *x + *w as i32 <= rect.x + rect.width
+            && *y + *h as i32 <= rect.y + rect.height));
     }
 }
 
@@ -1269,16 +2447,38 @@ fn screenshot_climate_and_unavailable_media_keep_visual_structure_without_contro
     let fonts = visual::Fonts::load(&app).unwrap();
     let rect = TileRect { x: 550, y: 166, width: 360, height: 310 };
     let state = hati_core::ha::EntityState {
-        entity_id: "climate.room".into(), state: "off".into(), unit: Some("°C".into()),
-        brightness: None, color_temperature: None, rgb: None, detail: None,
+        entity_id: "climate.room".into(),
+        state: "off".into(),
+        unit: Some("°C".into()),
+        brightness: None,
+        color_temperature: None,
+        rgb: None,
+        detail: None,
         climate: Some(hati_core::ha::ClimateState {
-            current_temperature: Some(20.5), temperature: None, target_temp_low: None, target_temp_high: None,
-            min_temp: None, max_temp: None, target_temp_step: None, action: None, modes: Vec::new(),
+            current_temperature: Some(20.5),
+            temperature: None,
+            target_temp_low: None,
+            target_temp_high: None,
+            min_temp: None,
+            max_temp: None,
+            target_temp_step: None,
+            action: None,
+            modes: Vec::new(),
         }),
     };
     *DRAW.lock().unwrap() = DrawState::default();
-    visual::tile_live(&app, &fonts, rect, &serde_json::json!({"type":17,"title":"Office"}),
-        None, Some(&state), None, None, None).unwrap();
+    visual::tile_live(
+        &app,
+        &fonts,
+        rect,
+        &serde_json::json!({"type":17,"title":"Office"}),
+        None,
+        Some(&state),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     {
         let drawn = DRAW.lock().unwrap();
         let current = drawn.clipped.iter().find(|draw| draw.0 == "20.5").unwrap();
@@ -1291,14 +2491,26 @@ fn screenshot_climate_and_unavailable_media_keep_visual_structure_without_contro
     }
     *DRAW.lock().unwrap() = DrawState::default();
     let unavailable = hati_core::ha::EntityState { state: "unavailable".into(), climate: None, ..state };
-    visual::tile_live(&app, &fonts, rect, &serde_json::json!({"type":15,"title":"Media"}),
-        None, Some(&unavailable), None, None, None).unwrap();
+    visual::tile_live(
+        &app,
+        &fonts,
+        rect,
+        &serde_json::json!({"type":15,"title":"Media"}),
+        None,
+        Some(&unavailable),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     let drawn = DRAW.lock().unwrap();
     assert!(drawn.clipped.iter().any(|draw| draw.0 == "unavailable"));
     assert!(drawn.clipped.iter().any(|draw| draw.0 == "--%"));
     assert!(drawn.rectangles.iter().any(|draw| draw.4 == 0x183B52));
-    assert!(!drawn.rectangles.iter().any(|draw| draw.4 == 0x26A69A && draw.3 == 12),
-        "unknown volume must not be shown as a half-filled slider");
+    assert!(
+        !drawn.rectangles.iter().any(|draw| draw.4 == 0x26A69A && draw.3 == 12),
+        "unknown volume must not be shown as a half-filled slider"
+    );
     assert!(drawn.buttons.is_empty());
 }
 
@@ -1311,81 +2523,162 @@ fn large_weather_displays_daily_conditions_and_precipitation_without_faking_miss
     let fonts = visual::Fonts::load(&app).unwrap();
     let rect = TileRect { x: 10, y: 20, width: 1000, height: 500 };
     let weather = hati_core::ha::EntityState {
-        entity_id: "weather.home".into(), state: "sunny".into(), unit: Some("°C".into()),
-        brightness: None, color_temperature: None, rgb: None, climate: None,
+        entity_id: "weather.home".into(),
+        state: "sunny".into(),
+        unit: Some("°C".into()),
+        brightness: None,
+        color_temperature: None,
+        rgb: None,
+        climate: None,
         detail: Some(hati_core::ha::EntityDetail::Weather { temperature: Some(12.5), condition: "sunny".into() }),
     };
     let forecast = hati_core::ha::EntityState {
-        entity_id: "sensor.owm_onecall_daily".into(), state: "ok".into(), unit: None,
-        brightness: None, color_temperature: None, rgb: None, climate: None,
+        entity_id: "sensor.owm_onecall_daily".into(),
+        state: "ok".into(),
+        unit: None,
+        brightness: None,
+        color_temperature: None,
+        rgb: None,
+        climate: None,
         detail: Some(hati_core::ha::EntityDetail::DailyForecast(vec![
-            hati_core::ha::ForecastDay { timestamp: 1_704_067_200, low: 2.0, high: 12.0,
-                icon: "01d".into(), precipitation: Some(3.5), probability: Some(60.0) },
-            hati_core::ha::ForecastDay { timestamp: 1_704_153_600, low: -1.0, high: 5.0,
-                icon: "10d".into(), precipitation: None, probability: None },
+            hati_core::ha::ForecastDay {
+                timestamp: 1_704_067_200,
+                low: 2.0,
+                high: 12.0,
+                icon: "01d".into(),
+                precipitation: Some(3.5),
+                probability: Some(60.0),
+            },
+            hati_core::ha::ForecastDay {
+                timestamp: 1_704_153_600,
+                low: -1.0,
+                high: 5.0,
+                icon: "10d".into(),
+                precipitation: None,
+                probability: None,
+            },
         ])),
     };
     let hourly = hati_core::ha::EntityState {
-        entity_id: "sensor.owm_onecall_hourly".into(), state: "ok".into(), unit: None,
-        brightness: None, color_temperature: None, rgb: None, climate: None,
+        entity_id: "sensor.owm_onecall_hourly".into(),
+        state: "ok".into(),
+        unit: None,
+        brightness: None,
+        color_temperature: None,
+        rgb: None,
+        climate: None,
         detail: Some(hati_core::ha::EntityDetail::HourlyForecast(vec![
             hati_core::ha::ForecastHour { timestamp: 1_704_067_200, temperature: 2.0 },
             hati_core::ha::ForecastHour { timestamp: 1_704_070_800, temperature: 3.0 },
         ])),
     };
-    visual::tile_live(&app, &fonts, rect, &serde_json::json!({"type":12,"title":"Outside"}), None,
-        Some(&weather), Some(&forecast), Some(&hourly), None).unwrap();
+    visual::tile_live(
+        &app,
+        &fonts,
+        rect,
+        &serde_json::json!({"type":12,"title":"Outside"}),
+        None,
+        Some(&weather),
+        Some(&forecast),
+        Some(&hourly),
+        None,
+    )
+    .unwrap();
     let state = DRAW.lock().unwrap();
-    for expected in ["12.5 °C", "12.0 °C", "2.0 °C", "3.5 mm", "60 %", "-- mm", "-- %", "Hourly forecast unavailable"] {
+    for expected in ["12.5 °C", "12.0 °C", "2.0 °C", "3.5 mm", "60 %", "-- mm", "-- %", "Hourly forecast unavailable"]
+    {
         assert!(state.clipped.iter().any(|draw| draw.0 == expected), "missing {expected}");
     }
     let title = state.clipped.iter().find(|draw| draw.0 == "Outside").unwrap();
     assert!(title.1 >= rect.x + rect.width / 2);
-    assert!(state.rectangles.iter().any(|(x, y, _, _, color)|
-        *x >= rect.x + 8 && *x < rect.x + 56 && *y >= rect.y + 42 && *y < rect.y + 58 && *color == 0xFFFFFF));
+    assert!(state.rectangles.iter().any(|(x, y, _, _, color)| *x >= rect.x + 8
+        && *x < rect.x + 56
+        && *y >= rect.y + 42
+        && *y < rect.y + 58
+        && *color == 0xFFFFFF));
     for offset in [108, 225, 355, 445] {
         assert!(state.rectangles.iter().any(|entry| entry.1 == rect.y + offset && entry.4 == 0x3A4A5A));
     }
-    let icons: Vec<Vec<_>> = [8, 8 + (rect.width - 16) / 2].into_iter().map(|column| {
-        let left = rect.x + column + ((rect.width - 16) / 2 - 48) / 2;
-        state.rectangles.iter()
-            .filter(|(x, y, _, _, _)| *x >= left && *x < left + 48
-                && *y >= rect.y + 130 && *y < rect.y + 178)
-            .map(|(x, y, width, height, color)| (*x - left, *y - rect.y, *width, *height, *color))
-            .collect()
-    }).collect();
+    let icons: Vec<Vec<_>> = [8, 8 + (rect.width - 16) / 2]
+        .into_iter()
+        .map(|column| {
+            let left = rect.x + column + ((rect.width - 16) / 2 - 48) / 2;
+            state
+                .rectangles
+                .iter()
+                .filter(|(x, y, _, _, _)| *x >= left && *x < left + 48 && *y >= rect.y + 130 && *y < rect.y + 178)
+                .map(|(x, y, width, height, color)| (*x - left, *y - rect.y, *width, *height, *color))
+                .collect()
+        })
+        .collect();
     assert!(!icons[0].is_empty());
     assert!(!icons[1].is_empty());
     assert!(icons[0].iter().any(|(_, y, _, _, _)| *y >= 162));
     assert_ne!(icons[0], icons[1]);
     assert!(state.rectangles.iter().any(|entry| entry.4 == 0x2996F3));
     assert!(!state.rectangles.iter().any(|entry| entry.4 == 0xFFB73B));
-    assert!(state.rectangles.iter().all(|(x, y, width, height, _)| *x >= rect.x && *y >= rect.y
+    assert!(state.rectangles.iter().all(|(x, y, width, height, _)| *x >= rect.x
+        && *y >= rect.y
         && *x + *width as i32 <= rect.x + rect.width
         && *y + *height as i32 <= rect.y + rect.height));
     drop(state);
     *DRAW.lock().unwrap() = DrawState::default();
-    visual::tile_live(&app, &fonts, rect, &serde_json::json!({"type":12,"icon_name":"none"}), None,
-        Some(&weather), Some(&forecast), None, None).unwrap();
-    assert!(!DRAW.lock().unwrap().rectangles.iter().any(|(x, y, _, _, color)|
-        *x >= rect.x + 8 && *x < rect.x + 56 && *y >= rect.y + 10 && *y < rect.y + 58 && *color == 0xFFFFFF));
+    visual::tile_live(
+        &app,
+        &fonts,
+        rect,
+        &serde_json::json!({"type":12,"icon_name":"none"}),
+        None,
+        Some(&weather),
+        Some(&forecast),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(!DRAW.lock().unwrap().rectangles.iter().any(|(x, y, _, _, color)| *x >= rect.x + 8
+        && *x < rect.x + 56
+        && *y >= rect.y + 10
+        && *y < rect.y + 58
+        && *color == 0xFFFFFF));
     *DRAW.lock().unwrap() = DrawState::default();
     let compact = TileRect { x: 10, y: 20, width: 600, height: 320 };
-    visual::tile_live(&app, &fonts, compact, &serde_json::json!({"type":12}), None,
-        Some(&weather), Some(&forecast), None, None).unwrap();
+    visual::tile_live(
+        &app,
+        &fonts,
+        compact,
+        &serde_json::json!({"type":12}),
+        None,
+        Some(&weather),
+        Some(&forecast),
+        None,
+        None,
+    )
+    .unwrap();
     let state = DRAW.lock().unwrap();
     assert!(state.clipped.iter().any(|draw| draw.0 == "60%"));
-    assert!(state.rectangles.iter().all(|(x, y, width, height, _)| *x >= compact.x && *y >= compact.y
+    assert!(state.rectangles.iter().all(|(x, y, width, height, _)| *x >= compact.x
+        && *y >= compact.y
         && *x + *width as i32 <= compact.x + compact.width
         && *y + *height as i32 <= compact.y + compact.height));
     drop(state);
     *DRAW.lock().unwrap() = DrawState::default();
     let small = TileRect { x: 10, y: 20, width: 300, height: 220 };
-    visual::tile_live(&app, &fonts, small, &serde_json::json!({"type":12}), None,
-        Some(&weather), Some(&forecast), None, None).unwrap();
+    visual::tile_live(
+        &app,
+        &fonts,
+        small,
+        &serde_json::json!({"type":12}),
+        None,
+        Some(&weather),
+        Some(&forecast),
+        None,
+        None,
+    )
+    .unwrap();
     let state = DRAW.lock().unwrap();
-    assert!(state.rectangles.iter().any(|(_, y, _, _, color)|
-        *y >= small.y + small.height - 72 && *y < small.y + small.height - 56 && *color == 0xFFFFFF));
+    assert!(state.rectangles.iter().any(|(_, y, _, _, color)| *y >= small.y + small.height - 72
+        && *y < small.y + small.height - 56
+        && *color == 0xFFFFFF));
     for expected in ["12.0°C", "2.0°C"] {
         assert!(state.clipped.iter().any(|draw| draw.0 == expected), "missing {expected}");
     }
@@ -1393,32 +2686,46 @@ fn large_weather_displays_daily_conditions_and_precipitation_without_faking_miss
 
 #[test]
 fn desktop_subscribes_hourly_for_a_large_weather_tile() {
-    let grid = Grid::from_json(br#"[{"type":12,"entity_id":"weather.home","col":0,"row":0,"span_w":7,"span_h":5}]"#).unwrap();
-    assert_eq!(visible_entities(Some(&grid), 1280, 736),
-        ["weather.home", "sensor.owm_onecall_daily", "sensor.owm_onecall_hourly"]);
+    let grid =
+        Grid::from_json(br#"[{"type":12,"entity_id":"weather.home","col":0,"row":0,"span_w":7,"span_h":5}]"#).unwrap();
+    assert_eq!(
+        visible_entities(Some(&grid), 1280, 736),
+        ["weather.home", "sensor.owm_onecall_daily", "sensor.owm_onecall_hourly"]
+    );
     let grid = Grid::from_json(br#"[{"type":12,"entity_id":"weather.home","col":0,"row":0}]"#).unwrap();
     assert_eq!(visible_entities(Some(&grid), 1280, 736), ["weather.home", "sensor.owm_onecall_daily"]);
-    let grid = Grid::from_json(br#"[
+    let grid = Grid::from_json(
+        br#"[
         {"type":12,"entity_id":"weather.home","col":0,"row":0,"span_w":7,"span_h":4},
         {"type":1,"entity_id":"sensor.owm_onecall_hourly","col":0,"row":4}
-    ]"#).unwrap();
+    ]"#,
+    )
+    .unwrap();
     assert!(visible_entities(Some(&grid), 1280, 736).iter().any(|id| id == "sensor.owm_onecall_hourly"));
 }
 
 #[test]
 fn large_weather_tile_draws_hourly_forecast_and_keeps_live_updates() {
-    unsafe extern "C" fn now() -> i64 { 1_704_067_200 }
+    unsafe extern "C" fn now() -> i64 {
+        1_704_067_200
+    }
     unsafe extern "C" fn local(value: i64, output: *mut i64) -> i32 {
-        unsafe { output.write(value); }
+        unsafe {
+            output.write(value);
+        }
         0
     }
     static WALL: esp32os_app::raw::WallClockV1 = esp32os_app::raw::WallClockV1 {
-        version: 1, struct_size: core::mem::size_of::<esp32os_app::raw::WallClockV1>() as u32,
-        unix_seconds: now, local_seconds: local,
+        version: 1,
+        struct_size: core::mem::size_of::<esp32os_app::raw::WallClockV1>() as u32,
+        unix_seconds: now,
+        local_seconds: local,
     };
     unsafe extern "C" fn interface(id: u32, version: u32, output: *mut *const c_void) -> i32 {
         if id == esp32os_app::CAP_WALL_CLOCK && version == 1 {
-            unsafe { output.write(core::ptr::from_ref(&WALL).cast()); }
+            unsafe {
+                output.write(core::ptr::from_ref(&WALL).cast());
+            }
             0
         } else {
             unsafe { live_interface(id, version, output) }
@@ -1435,22 +2742,33 @@ fn large_weather_tile_draws_hourly_forecast_and_keeps_live_updates() {
         fn exchange(&mut self, request: &[u8], response: &mut [u8]) -> core::result::Result<usize, ()> {
             let op = *request.get(1).ok_or(())?;
             if op == ha_subscriptions::SUBSCRIBE_FRESH {
-                let Some(ha_subscriptions::Request::SubscribeFresh { entity, .. }) = ha_subscriptions::decode(request) else { return Err(()); };
+                let Some(ha_subscriptions::Request::SubscribeFresh { entity, .. }) = ha_subscriptions::decode(request)
+                else {
+                    return Err(());
+                };
                 let id = self.entities.len() as u64 + 2;
                 self.entities.push(entity.into());
-                self.inbox.push(format!(r#"{{"id":{id},"type":"result","success":true}}"#).into_bytes()).map_err(|_| ())?;
+                self.inbox
+                    .push(format!(r#"{{"id":{id},"type":"result","success":true}}"#).into_bytes())
+                    .map_err(|_| ())?;
                 let attributes = match entity {
                     "weather.home" => String::from(r#"{"temperature":12.5,"temperature_unit":"°C"}"#),
-                    "sensor.owm_onecall_daily" => String::from(r#"{"daily":[{"dt":1704067200,"temp":{"min":2,"max":12}}]}"#),
+                    "sensor.owm_onecall_daily" => {
+                        String::from(r#"{"daily":[{"dt":1704067200,"temp":{"min":2,"max":12}}]}"#)
+                    }
                     "sensor.owm_onecall_hourly" => {
-                        let hours: Vec<_> = (0..48).map(|index| serde_json::json!({
-                            "dt": 1_704_067_200i64 + index * 3600, "temp": 4.0 + index as f64 / 10.0,
-                            "feels_like": 11.0, "pressure": 1012, "humidity": 82, "dew_point": 8.3,
-                            "uvi": 0.1, "clouds": 64, "visibility": 10000, "wind_speed": 2.1,
-                            "wind_deg": 185, "wind_gust": 3.5, "weather": [{"id": 804,
-                                "main": "Clouds", "description": "overcast clouds", "icon": "04d"}],
-                            "pop": 0.15, "rain": {"1h": 0.25}
-                        })).collect();
+                        let hours: Vec<_> = (0..48)
+                            .map(|index| {
+                                serde_json::json!({
+                                    "dt": 1_704_067_200i64 + index * 3600, "temp": 4.0 + index as f64 / 10.0,
+                                    "feels_like": 11.0, "pressure": 1012, "humidity": 82, "dew_point": 8.3,
+                                    "uvi": 0.1, "clouds": 64, "visibility": 10000, "wind_speed": 2.1,
+                                    "wind_deg": 185, "wind_gust": 3.5, "weather": [{"id": 804,
+                                        "main": "Clouds", "description": "overcast clouds", "icon": "04d"}],
+                                    "pop": 0.15, "rain": {"1h": 0.25}
+                                })
+                            })
+                            .collect();
                         serde_json::json!({"hourly": hours}).to_string()
                     }
                     _ => return Err(()),
@@ -1462,7 +2780,9 @@ fn large_weather_tile_draws_hourly_forecast_and_keeps_live_updates() {
             }
             let size = self.inbox.dispatch(Some(1), 1, Connection::Ready, request, response).ok_or(())?;
             if op == ha_events::ACK && self.inbox.is_empty() {
-                if let Some(message) = self.following.pop_front() { self.inbox.push(message).map_err(|_| ())?; }
+                if let Some(message) = self.following.pop_front() {
+                    self.inbox.push(message).map_err(|_| ())?;
+                }
             }
             Ok(size)
         }
@@ -1470,8 +2790,11 @@ fn large_weather_tile_draws_hourly_forecast_and_keeps_live_updates() {
     impl DesktopTransport for WeatherTransport {
         fn next_ui_event(&mut self, _: &App<'_>, _: u32) -> Result<Event> {
             self.ticks += 1;
-            Ok(if self.ticks == 20 { Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() } }
-                else { Event::default() })
+            Ok(if self.ticks == 20 {
+                Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() }
+            } else {
+                Event::default()
+            })
         }
     }
     let _guard = DRAW_TEST.lock().unwrap();
@@ -1479,7 +2802,8 @@ fn large_weather_tile_draws_hourly_forecast_and_keeps_live_updates() {
     let mut api = live_api();
     api.get_interface = interface;
     let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
-    let grid = Grid::from_json(br#"[{"type":12,"entity_id":"weather.home","col":0,"row":1,"span_w":7,"span_h":4}]"#).unwrap();
+    let grid =
+        Grid::from_json(br#"[{"type":12,"entity_id":"weather.home","col":0,"row":1,"span_w":7,"span_h":4}]"#).unwrap();
     let tile = layout_tiles(&grid, 1280, 800)[0].rect;
     let mut inbox = Inbox::default();
     inbox.clear().unwrap();
@@ -1490,11 +2814,16 @@ fn large_weather_tile_draws_hourly_forecast_and_keeps_live_updates() {
     assert!(state.texts.iter().any(|text| text == "12.5 °C"), "drawn: {:?}; logs: {:?}", state.texts, state.logs);
     assert!(state.texts.iter().any(|text| text == "12.0 °C"), "drawn: {:?}; logs: {:?}", state.texts, state.logs);
     assert!(state.rectangles.iter().any(|rect| rect.4 == 0xFFB73B), "logs: {:?}", state.logs);
-    assert!(state.texts.iter().any(|text| text == "Home Assistant live state connected"),
-        "drawn: {:?}; logs: {:?}", state.texts, state.logs);
-    assert!(state.rectangles.iter().filter(|rect| rect.4 == 0xFFB73B).all(|(x, y, width, height, _)|
-        *x >= tile.x + 8 && *x + *width as i32 <= tile.x + tile.width - 8
-        && *y >= tile.y + 264 && *y + *height as i32 <= tile.y + 324));
+    assert!(
+        state.texts.iter().any(|text| text == "Home Assistant live state connected"),
+        "drawn: {:?}; logs: {:?}",
+        state.texts,
+        state.logs
+    );
+    assert!(state.rectangles.iter().filter(|rect| rect.4 == 0xFFB73B).all(|(x, y, width, height, _)| *x >= tile.x + 8
+        && *x + *width as i32 <= tile.x + tile.width - 8
+        && *y >= tile.y + 264
+        && *y + *height as i32 <= tile.y + 324));
     assert!(!state.logs.iter().any(|message| message.contains("Cache(TooLarge)")));
 }
 
@@ -1507,12 +2836,24 @@ fn wled_displays_live_brightness_preset_and_supports_controls() {
     let fonts = visual::Fonts::load(&app).unwrap();
     let rect = TileRect { x: 10, y: 20, width: 200, height: 140 };
     let light = hati_core::ha::EntityState {
-        entity_id: "light.strip".into(), state: "on".into(), unit: None,
-        brightness: Some(128), color_temperature: None, rgb: None, climate: None, detail: None,
+        entity_id: "light.strip".into(),
+        state: "on".into(),
+        unit: None,
+        brightness: Some(128),
+        color_temperature: None,
+        rgb: None,
+        climate: None,
+        detail: None,
     };
     let preset = hati_core::ha::EntityState {
-        entity_id: "select.strip_preset".into(), state: "Relax".into(), unit: None,
-        brightness: None, color_temperature: None, rgb: None, climate: None, detail: None,
+        entity_id: "select.strip_preset".into(),
+        state: "Relax".into(),
+        unit: None,
+        brightness: None,
+        color_temperature: None,
+        rgb: None,
+        climate: None,
+        detail: None,
     };
     let tile = serde_json::json!({"type":21,"entity_id":"light.strip"});
     visual::tile_live(&app, &fonts, rect, &tile, None, Some(&light), Some(&preset), None, None).unwrap();
@@ -1531,14 +2872,31 @@ fn media_displays_separate_title_artist_and_volume() {
     let app = unsafe { App::from_raw(&api.font.base) }.unwrap();
     let fonts = visual::Fonts::load(&app).unwrap();
     let media = hati_core::ha::EntityState {
-        entity_id: "media_player.room".into(), state: "playing".into(), unit: None,
-        brightness: None, color_temperature: None, rgb: None, climate: None,
+        entity_id: "media_player.room".into(),
+        state: "playing".into(),
+        unit: None,
+        brightness: None,
+        color_temperature: None,
+        rgb: None,
+        climate: None,
         detail: Some(hati_core::ha::EntityDetail::Media {
-            title: "Track".into(), artist: "Artist".into(), volume: Some(0.42),
+            title: "Track".into(),
+            artist: "Artist".into(),
+            volume: Some(0.42),
         }),
     };
-    visual::tile_live(&app, &fonts, TileRect { x: 10, y: 20, width: 200, height: 170 },
-        &serde_json::json!({"type":15,"title":"Music"}), None, Some(&media), None, None, None).unwrap();
+    visual::tile_live(
+        &app,
+        &fonts,
+        TileRect { x: 10, y: 20, width: 200, height: 170 },
+        &serde_json::json!({"type":15,"title":"Music"}),
+        None,
+        Some(&media),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     let state = DRAW.lock().unwrap();
     for expected in ["Track", "Artist", "playing", "Volume 42%"] {
         assert!(state.clipped.iter().any(|draw| draw.0 == expected));
@@ -1547,7 +2905,12 @@ fn media_displays_separate_title_artist_and_volume() {
 
 #[test]
 fn desktop_subscribes_and_draws_the_wled_preset_entity() {
-    struct T { inbox: Inbox, queued: VecDeque<Vec<u8>>, next_id: u64, ticks: usize }
+    struct T {
+        inbox: Inbox,
+        queued: VecDeque<Vec<u8>>,
+        next_id: u64,
+        ticks: usize,
+    }
     impl Transport for T {
         type Error = ();
         fn exchange(&mut self, request: &[u8], response: &mut [u8]) -> core::result::Result<usize, ()> {
@@ -1564,15 +2927,27 @@ fn desktop_subscribes_and_draws_the_wled_preset_entity() {
                 let id = self.next_id;
                 self.next_id += 1;
                 self.queued.push_back(format!(r#"{{"id":{id},"type":"result","success":true}}"#).into_bytes());
-                self.queued.push_back(format!(
-                    r#"{{"id":{id},"type":"event","event":{{"a":{{"{name}":{{"s":"{state}","a":{attrs}}}}}}}}}"#
-                ).into_bytes());
-                if self.inbox.is_empty() { self.inbox.push(self.queued.pop_front().unwrap()).map_err(|_| ())?; }
-                return Ok(document_wire::encode_response(response, ha_subscriptions::SUBSCRIBE_FRESH, 0, &id.to_le_bytes()).unwrap());
+                self.queued.push_back(
+                    format!(
+                        r#"{{"id":{id},"type":"event","event":{{"a":{{"{name}":{{"s":"{state}","a":{attrs}}}}}}}}}"#
+                    )
+                    .into_bytes(),
+                );
+                if self.inbox.is_empty() {
+                    self.inbox.push(self.queued.pop_front().unwrap()).map_err(|_| ())?;
+                }
+                return Ok(document_wire::encode_response(
+                    response,
+                    ha_subscriptions::SUBSCRIBE_FRESH,
+                    0,
+                    &id.to_le_bytes(),
+                )
+                .unwrap());
             }
             let op = *request.get(1).ok_or(())?;
             let size = self.inbox.dispatch(Some(1), 1, Connection::Ready, request, response).ok_or(())?;
-            if op == ha_events::ACK && self.inbox.is_empty()
+            if op == ha_events::ACK
+                && self.inbox.is_empty()
                 && let Some(message) = self.queued.pop_front()
             {
                 self.inbox.push(message).map_err(|_| ())?;
@@ -1585,7 +2960,9 @@ fn desktop_subscribes_and_draws_the_wled_preset_entity() {
             self.ticks += 1;
             Ok(if self.ticks == 16 {
                 Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() }
-            } else { Event::default() })
+            } else {
+                Event::default()
+            })
         }
     }
     unsafe extern "C" fn interface(id: u32, version: u32, out: *mut *const c_void) -> i32 {
@@ -1629,10 +3006,13 @@ fn clock_and_full_width_weather_remain_visible_when_live_data_is_unavailable() {
     let api = visual_api();
     let app = unsafe { App::from_raw(&api.font.base) }.unwrap();
     let fonts = visual::Fonts::load(&app).unwrap();
-    let grid = Grid::from_json(br#"[
+    let grid = Grid::from_json(
+        br#"[
         {"type":9,"col":5,"row":0,"span_w":2},
         {"type":12,"title":"OpenWeatherMap","col":0,"row":1,"span_w":7,"span_h":4}
-    ]"#).unwrap();
+    ]"#,
+    )
+    .unwrap();
     draw_live(&app, Some(&grid), "Live updates stopped; see log", 0, None, &fonts, None, None, None).unwrap();
     let state = DRAW.lock().unwrap();
     assert!(state.clipped.iter().any(|draw| draw.0 == "Time unavailable"));
@@ -1643,30 +3023,50 @@ fn clock_and_full_width_weather_remain_visible_when_live_data_is_unavailable() {
 fn desktop_fetches_renders_and_releases_energy_statistics() {
     use core::sync::atomic::{AtomicU64, Ordering};
     static TICKS: AtomicU64 = AtomicU64::new(0);
-    unsafe extern "C" fn monotonic() -> u64 { TICKS.load(Ordering::SeqCst) }
-    unsafe extern "C" fn unix() -> i64 { 1_704_067_200 }
+    unsafe extern "C" fn monotonic() -> u64 {
+        TICKS.load(Ordering::SeqCst)
+    }
+    unsafe extern "C" fn unix() -> i64 {
+        1_704_067_200
+    }
     unsafe extern "C" fn local(value: i64, out: *mut i64) -> i32 {
-        unsafe { out.write(value); }
+        unsafe {
+            out.write(value);
+        }
         0
     }
     static MONOTONIC: esp32os_app::raw::ClockV1 = esp32os_app::raw::ClockV1 {
-        version: 1, struct_size: core::mem::size_of::<esp32os_app::raw::ClockV1>() as u32, monotonic_ns: monotonic,
+        version: 1,
+        struct_size: core::mem::size_of::<esp32os_app::raw::ClockV1>() as u32,
+        monotonic_ns: monotonic,
     };
     static WALL: esp32os_app::raw::WallClockV1 = esp32os_app::raw::WallClockV1 {
-        version: 1, struct_size: core::mem::size_of::<esp32os_app::raw::WallClockV1>() as u32,
-        unix_seconds: unix, local_seconds: local,
+        version: 1,
+        struct_size: core::mem::size_of::<esp32os_app::raw::WallClockV1>() as u32,
+        unix_seconds: unix,
+        local_seconds: local,
     };
     unsafe extern "C" fn interface(id: u32, version: u32, out: *mut *const c_void) -> i32 {
-        if version != 1 { return -34; }
+        if version != 1 {
+            return -34;
+        }
         let value = match id {
             esp32os_app::CAP_CLOCK => core::ptr::from_ref(&MONOTONIC).cast(),
             esp32os_app::CAP_WALL_CLOCK => core::ptr::from_ref(&WALL).cast(),
             _ => return unsafe { visual_interface(id, version, out) },
         };
-        unsafe { out.write(value); }
+        unsafe {
+            out.write(value);
+        }
         0
     }
-    struct T { inbox: Inbox, starts: usize, releases: usize, ticks: usize, running: bool }
+    struct T {
+        inbox: Inbox,
+        starts: usize,
+        releases: usize,
+        ticks: usize,
+        running: bool,
+    }
     impl Transport for T {
         type Error = ();
         fn exchange(&mut self, request: &[u8], response: &mut [u8]) -> core::result::Result<usize, ()> {
@@ -1681,7 +3081,9 @@ fn desktop_fetches_renders_and_releases_energy_statistics() {
                 hati_core::ha_energy::CYCLE_STATUS => {
                     let mut body = [0; 13];
                     body[0] = if self.running { 1 } else { 2 };
-                    if !self.running { body[5..].copy_from_slice(&12.345f64.to_le_bytes()); }
+                    if !self.running {
+                        body[5..].copy_from_slice(&12.345f64.to_le_bytes());
+                    }
                     Ok(document_wire::encode_response(response, op, 0, &body).unwrap())
                 }
                 hati_core::ha_energy::RELEASE_CYCLE => {
@@ -1698,7 +3100,9 @@ fn desktop_fetches_renders_and_releases_energy_statistics() {
             TICKS.store(self.ticks as u64 * 1_000_000_000, Ordering::SeqCst);
             Ok(if self.ticks == 5 {
                 Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() }
-            } else { Event::default() })
+            } else {
+                Event::default()
+            })
         }
     }
     let _guard = DRAW_TEST.lock().unwrap();
@@ -1707,7 +3111,8 @@ fn desktop_fetches_renders_and_releases_energy_statistics() {
     let mut api = visual_api();
     api.get_interface = interface;
     let app = unsafe { App::from_raw(&api.font.base) }.unwrap();
-    let grid = Grid::from_json(br#"[{"type":14,"entity_id":"sensor.energy","sensor_decimals":2,"sensor_unit":"kWh"}]"#).unwrap();
+    let grid = Grid::from_json(br#"[{"type":14,"entity_id":"sensor.energy","sensor_decimals":2,"sensor_unit":"kWh"}]"#)
+        .unwrap();
     let mut inbox = Inbox::default();
     inbox.clear().unwrap();
     let mut transport = T { inbox, starts: 0, releases: 0, ticks: 0, running: false };
@@ -1728,22 +3133,31 @@ fn desktop_fetches_renders_and_releases_energy_statistics() {
 
 mod energy_popup_behavior {
     use super::*;
-    use hati_core::ha_energy;
     use core::sync::atomic::{AtomicBool, Ordering};
+    use hati_core::ha_energy;
 
     static AUTUMN: AtomicBool = AtomicBool::new(false);
     unsafe extern "C" fn unix() -> i64 {
         if AUTUMN.load(Ordering::SeqCst) { 1_730_030_400 } else { 1_704_110_400 }
     }
     unsafe extern "C" fn local(value: i64, out: *mut i64) -> i32 {
-        let offset = if !AUTUMN.load(Ordering::SeqCst) { 0 }
-            else if value < 1_729_990_800 { 7200 } else { 3600 };
-        unsafe { out.write(value + offset); }
+        let offset = if !AUTUMN.load(Ordering::SeqCst) {
+            0
+        } else if value < 1_729_990_800 {
+            7200
+        } else {
+            3600
+        };
+        unsafe {
+            out.write(value + offset);
+        }
         0
     }
     static WALL: esp32os_app::raw::WallClockV1 = esp32os_app::raw::WallClockV1 {
-        version: 1, struct_size: core::mem::size_of::<esp32os_app::raw::WallClockV1>() as u32,
-        unix_seconds: unix, local_seconds: local,
+        version: 1,
+        struct_size: core::mem::size_of::<esp32os_app::raw::WallClockV1>() as u32,
+        unix_seconds: unix,
+        local_seconds: local,
     };
     unsafe extern "C" fn interface(id: u32, version: u32, out: *mut *const c_void) -> i32 {
         let value: *const c_void = match (id, version) {
@@ -1752,7 +3166,9 @@ mod energy_popup_behavior {
             (esp32os_app::CAP_FONT_METRICS, 1) => core::ptr::from_ref(&METRICS).cast(),
             _ => return unsafe { live_interface(id, version, out) },
         };
-        unsafe { out.write(value); }
+        unsafe {
+            out.write(value);
+        }
         0
     }
     fn api() -> esp32os_app::raw::DiscoveryExtension {
@@ -1769,7 +3185,10 @@ mod energy_popup_behavior {
         serde_json::json!({"energy_sources":[{"type":"solar","stat_energy_from":"sensor.energy"}]})
     }
     #[derive(Default)]
-    struct T { sent: Vec<serde_json::Value>, busy: bool }
+    struct T {
+        sent: Vec<serde_json::Value>,
+        busy: bool,
+    }
     impl Transport for T {
         type Error = ();
         fn exchange(&mut self, request: &[u8], response: &mut [u8]) -> core::result::Result<usize, ()> {
@@ -1783,10 +3202,19 @@ mod energy_popup_behavior {
             Ok(document_wire::encode_response(response, ha_energy::SEND, 0, &id.to_le_bytes()).unwrap())
         }
     }
-    fn reply(popup: &mut energy_popup::Popup, wall: &esp32os_app::WallClock<'_>, id: u64, value: serde_json::Value) -> Result<bool> {
-        popup.ingest(&serde_json::to_vec(&serde_json::json!({
-            "id":id,"type":"result","success":true,"result":value,
-        })).unwrap(), Some(wall))
+    fn reply(
+        popup: &mut energy_popup::Popup,
+        wall: &esp32os_app::WallClock<'_>,
+        id: u64,
+        value: serde_json::Value,
+    ) -> Result<bool> {
+        popup.ingest(
+            &serde_json::to_vec(&serde_json::json!({
+                "id":id,"type":"result","success":true,"result":value,
+            }))
+            .unwrap(),
+            Some(wall),
+        )
     }
     fn paint(popup: &energy_popup::Popup, app: &App<'_>) -> Vec<String> {
         *DRAW.lock().unwrap() = DrawState::default();
@@ -1810,17 +3238,27 @@ mod energy_popup_behavior {
             {"type":"grid","flow_from":[{"stat_energy_from":"sensor.in"}],"flow_to":[{"stat_energy_to":"sensor.out"}]},
             {"type":"solar","stat_energy_from":"sensor.solar"}
         ]})).unwrap();
-        for (index, id, first, second) in [(0, "sensor.in", 3.0, 2.0), (1, "sensor.out", 0.5, 1.0), (2, "sensor.solar", 1.0, 1.0)] {
+        for (index, id, first, second) in
+            [(0, "sensor.in", 3.0, 2.0), (1, "sensor.out", 0.5, 1.0), (2, "sensor.solar", 1.0, 1.0)]
+        {
             popup.tick(&mut transport, 1, index + 1, Some(&wall)).unwrap();
             let request = transport.sent.last().unwrap();
             assert_eq!(request["statistic_ids"][0], id);
             assert_eq!(request["period"], "hour");
-            reply(&mut popup, &wall, 101 + index, serde_json::json!({id:[
-                {"start":1704067200000_i64,"change":first},
-                {"start":1704070800000_i64,"change":second},
-                {"start":1704074400000_i64,"change":0}
-            ]})).unwrap();
-            if index < 2 { assert!(!paint(&popup, &app).iter().any(|text| text == "5.50 kWh")); }
+            reply(
+                &mut popup,
+                &wall,
+                101 + index,
+                serde_json::json!({id:[
+                    {"start":1704067200000_i64,"change":first},
+                    {"start":1704070800000_i64,"change":second},
+                    {"start":1704074400000_i64,"change":0}
+                ]}),
+            )
+            .unwrap();
+            if index < 2 {
+                assert!(!paint(&popup, &app).iter().any(|text| text == "5.50 kWh"));
+            }
         }
         let texts = paint(&popup, &app);
         assert!(texts.iter().any(|text| text == "5.50 kWh"));
@@ -1830,6 +3268,13 @@ mod energy_popup_behavior {
         assert!(!DRAW.lock().unwrap().buttons.contains(&(base + 6)));
         popup.action(3);
         assert!(paint(&popup, &app).iter().any(|text| text == "00:00 - 01:00: 3.50 kWh"));
+        let requests = super::lvgl_settings::render_energy(&popup);
+        let requests: Vec<_> = requests.iter().map(|request| esp32os_lvgl_protocol::decode_request(request).unwrap()).collect();
+        assert!(requests.iter().any(|request| matches!(request, esp32os_lvgl_protocol::Request::OpenScene { title: "Energy" })));
+        assert!(requests.iter().any(|request| matches!(request, esp32os_lvgl_protocol::Request::SceneLabelBox { text: "5.50 kWh", .. })));
+        assert!(requests.iter().any(|request| matches!(request, esp32os_lvgl_protocol::Request::SceneButton { id: 203, .. })));
+        assert!(requests.iter().any(|request| matches!(request, esp32os_lvgl_protocol::Request::SceneLabelBox { text: "00:00 - 01:00: 3.50 kWh", .. })));
+        assert_eq!(requests.last(), Some(&esp32os_lvgl_protocol::Request::Close));
         popup.action(5);
         assert!(paint(&popup, &app).iter().any(|text| text == "02:00 - 03:00: 0.00 kWh"));
         assert_eq!(transport.sent.len(), 4);
@@ -1845,23 +3290,47 @@ mod energy_popup_behavior {
             let mut popup = energy_popup::Popup::new(&tile());
             let mut transport = T::default();
             popup.tick(&mut transport, 1, 0, Some(&wall)).unwrap();
-            reply(&mut popup, &wall, 100, serde_json::json!({"energy_sources":[
-                {"type":"grid","flow_to":[{"stat_energy_to":"sensor.energy"}]}
-            ]})).unwrap();
+            reply(
+                &mut popup,
+                &wall,
+                100,
+                serde_json::json!({"energy_sources":[
+                    {"type":"grid","flow_to":[{"stat_energy_to":"sensor.energy"}]}
+                ]}),
+            )
+            .unwrap();
             popup.tick(&mut transport, 1, 1, Some(&wall)).unwrap();
-            let rows = value.map_or(serde_json::json!([]), |change|
-                serde_json::json!([{"start":1704067200000_i64,"change":change}]));
+            let rows = value.map_or(
+                serde_json::json!([]),
+                |change| serde_json::json!([{"start":1704067200000_i64,"change":change}]),
+            );
             reply(&mut popup, &wall, 101, serde_json::json!({"sensor.energy":rows})).unwrap();
             let texts = paint(&popup, &app);
-            assert!(texts.iter().any(|text| text == match value {
-                None => "No energy statistics available",
-                Some(0) => "0.0 kWh",
-                _ => "-2.0 kWh",
-            }));
+            assert!(texts.iter().any(|text| text
+                == match value {
+                    None => "No energy statistics available",
+                    Some(0) => "0.0 kWh",
+                    _ => "-2.0 kWh",
+                }));
             let draw = DRAW.lock().unwrap();
             assert_eq!(draw.buttons.contains(&(button_base(1).unwrap() + 3)), value.is_some());
-            assert!(draw.rectangles.iter().all(|&(x, y, w, h, _)|
-                x >= 0 && y >= 0 && x as u32 + w <= 1280 && y as u32 + h <= 800));
+            assert!(
+                draw.rectangles
+                    .iter()
+                    .all(|&(x, y, w, h, _)| x >= 0 && y >= 0 && x as u32 + w <= 1280 && y as u32 + h <= 800)
+            );
+            drop(draw);
+            let requests = super::lvgl_settings::render_energy(&popup);
+            let requests: Vec<_> = requests.iter().map(|request| esp32os_lvgl_protocol::decode_request(request).unwrap()).collect();
+            assert_eq!(
+                requests.iter().any(|request| matches!(request, esp32os_lvgl_protocol::Request::SceneButton { id: 203, .. })),
+                value.is_some()
+            );
+            assert!(requests.iter().any(|request| matches!(
+                request,
+                esp32os_lvgl_protocol::Request::SceneLabelBox { text, .. }
+                    if *text == match value { None => "No energy statistics available", Some(0) => "0.0 kWh", _ => "-2.0 kWh" }
+            )));
         }
     }
 
@@ -1878,7 +3347,9 @@ mod energy_popup_behavior {
         reply(&mut popup, &wall, 100, prefs()).unwrap();
         for day in 0..7 {
             popup.tick(&mut transport, 1, day + 1, Some(&wall)).unwrap();
-            let rows = if day < 3 { serde_json::json!([]) } else {
+            let rows = if day < 3 {
+                serde_json::json!([])
+            } else {
                 serde_json::json!([{"start":(1_703_548_800_i64 + day as i64 * 86400) * 1000,"change":day - 2}])
             };
             reply(&mut popup, &wall, 101 + day, serde_json::json!({"sensor.energy":rows})).unwrap();
@@ -1892,6 +3363,11 @@ mod energy_popup_behavior {
         assert!(!DRAW.lock().unwrap().buttons.contains(&(base + 3)));
         popup.action(9);
         assert!(paint(&popup, &app).iter().any(|text| text == "2024-01-01: 4.0 kWh"));
+        let requests = super::lvgl_settings::render_energy(&popup);
+        assert!(requests.iter().any(|request| matches!(
+            esp32os_lvgl_protocol::decode_request(request),
+            Ok(esp32os_lvgl_protocol::Request::SceneLabelBox { text: "2024-01-01: 4.0 kWh", .. })
+        )));
         popup.tick(&mut transport, 1, 20, Some(&wall)).unwrap();
         assert_eq!(transport.sent.len(), 8);
     }
@@ -1943,9 +3419,15 @@ mod energy_popup_behavior {
         popup.tick(&mut transport, 1, 1, Some(&wall)).unwrap();
         assert_eq!(transport.sent[1]["start_time"], "2024-10-26T22:00:00Z");
         assert_eq!(transport.sent[1]["end_time"], "2024-10-27T23:00:00Z");
-        reply(&mut popup, &wall, 101, serde_json::json!({"sensor.energy":[
-            {"start":1729987200000_i64,"change":1}, {"start":1729990800000_i64,"change":2}
-        ]})).unwrap();
+        reply(
+            &mut popup,
+            &wall,
+            101,
+            serde_json::json!({"sensor.energy":[
+                {"start":1729987200000_i64,"change":1}, {"start":1729990800000_i64,"change":2}
+            ]}),
+        )
+        .unwrap();
         popup.action(5);
         assert!(paint(&popup, &app).iter().any(|text| text == "02:00 - 03:00: 3.0 kWh"));
         for rows in [
@@ -1969,39 +3451,58 @@ mod energy_popup_behavior {
         let _guard = DRAW_TEST.lock().unwrap();
         for legacy in [false, true] {
             let mut api = api();
-            if legacy { api.get_interface = live_interface; }
+            if legacy {
+                api.get_interface = live_interface;
+            }
             let app = unsafe { App::from_raw(&api.font.base) }.unwrap();
             *DRAW.lock().unwrap() = DrawState {
                 fail_audio: !legacy,
                 script: vec![
                     Event { kind: EVENT_BUTTON, value: button_base(0).unwrap(), ..Event::default() },
                     Event { kind: EVENT_BUTTON, value: button_base(0).unwrap(), ..Event::default() },
-                    Event { kind: EVENT_BUTTON, value: button_base(1).unwrap() + energy_popup::WEEK, ..Event::default() },
+                    Event {
+                        kind: EVENT_BUTTON,
+                        value: button_base(1).unwrap() + energy_popup::WEEK,
+                        ..Event::default()
+                    },
                     Event { kind: EVENT_BUTTON, value: button_base(1).unwrap(), ..Event::default() },
                     Event { kind: EVENT_BUTTON, value: button_base(2).unwrap(), ..Event::default() },
                     Event { kind: EVENT_BUTTON, value: button_base(0).unwrap(), ..Event::default() },
                     Event { kind: EVENT_BUTTON, value: button_base(3).unwrap(), ..Event::default() },
                     Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() },
-                ], ..DrawState::default()
+                ],
+                ..DrawState::default()
             };
             let grid = Grid::from_json(&serde_json::to_vec(&serde_json::json!([tile()])).unwrap()).unwrap();
             browse(&app, &mut LiveTransport::new(), grid, false, |_| false).unwrap();
             let draw = DRAW.lock().unwrap();
             assert_eq!(draw.knocks, if legacy { 0 } else { 2 });
             assert_eq!(draw.clicks, if legacy { 2 } else { 0 });
-            assert!(draw.clipped.iter().any(|text| text.0 == "Home Assistant unavailable; reopen to retry")
-                || draw.texts.iter().any(|text| text == "Home Assistant unavailable; reopen to retry"));
+            assert!(
+                draw.clipped.iter().any(|text| text.0 == "Home Assistant unavailable; reopen to retry")
+                    || draw.texts.iter().any(|text| text == "Home Assistant unavailable; reopen to retry")
+            );
             assert!(draw.buttons.contains(&button_base(3).unwrap()));
-            assert!(draw.clipped.iter().any(|text| text.0 == "Last 7 days")
-                || draw.texts.iter().any(|text| text == "Last 7 days"));
-            assert_eq!(draw.logs.iter().filter(|log| log.contains("tile sound failed")).count(), if legacy { 0 } else { 2 });
+            assert!(
+                draw.clipped.iter().any(|text| text.0 == "Last 7 days")
+                    || draw.texts.iter().any(|text| text == "Last 7 days")
+            );
+            assert_eq!(
+                draw.logs.iter().filter(|log| log.contains("tile sound failed")).count(),
+                if legacy { 0 } else { 2 }
+            );
         }
     }
 
     #[test]
     fn browse_dispatches_chart_replies_through_live_inbox_and_pauses_daily_cycles() {
         struct Live {
-            inbox: Inbox, query: T, steps: usize, phase: u8, starts: usize, releases: usize,
+            inbox: Inbox,
+            query: T,
+            steps: usize,
+            phase: u8,
+            starts: usize,
+            releases: usize,
         }
         impl Transport for Live {
             type Error = ();
@@ -2019,16 +3520,23 @@ mod energy_popup_behavior {
                     ha_energy::SEND => {
                         let size = self.query.exchange(request, response)?;
                         let query = self.query.sent.last().unwrap();
-                        let result = if query["type"] == "energy/get_prefs" { prefs() } else {
+                        let result = if query["type"] == "energy/get_prefs" {
+                            prefs()
+                        } else {
                             let start = query["start_time"].as_str().unwrap();
                             let day: i64 = start[8..10].parse().unwrap();
-                            let (date, change) = if day == 1 { (1_704_067_200, 4) }
-                                else { (1_703_548_800 + (day - 26) * 86400, 1) };
+                            let (date, change) =
+                                if day == 1 { (1_704_067_200, 4) } else { (1_703_548_800 + (day - 26) * 86400, 1) };
                             serde_json::json!({"sensor.energy":[{"start":date * 1000,"change":change}]})
                         };
-                        self.inbox.push(serde_json::to_vec(&serde_json::json!({
-                            "type":"result","id":query["id"],"success":true,"result":result,
-                        })).unwrap()).unwrap();
+                        self.inbox
+                            .push(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "type":"result","id":query["id"],"success":true,"result":result,
+                                }))
+                                .unwrap(),
+                            )
+                            .unwrap();
                         Ok(size)
                     }
                     _ => self.inbox.dispatch(Some(1), 1, Connection::Ready, request, response).ok_or(()),
@@ -2042,17 +3550,36 @@ mod energy_popup_behavior {
                 let drawn = DRAW.lock().unwrap();
                 let has_text = |label: &str| drawn.clipped.iter().any(|text| text.0 == label);
                 let value = match self.phase {
-                    0 => { self.phase = 1; None }
-                    1 => { self.phase = 2; Some(button_base(0)?) }
-                    2 if has_text("Touch a bar for details") => { self.phase = 3; Some(button_base(1)? + 3) }
-                    3 if has_text("00:00 - 01:00: 4.0 kWh") => { self.phase = 4; Some(button_base(1)? + energy_popup::WEEK) }
+                    0 => {
+                        self.phase = 1;
+                        None
+                    }
+                    1 => {
+                        self.phase = 2;
+                        Some(button_base(0)?)
+                    }
+                    2 if has_text("Touch a bar for details") => {
+                        self.phase = 3;
+                        Some(button_base(1)? + 3)
+                    }
+                    3 if has_text("00:00 - 01:00: 4.0 kWh") => {
+                        self.phase = 4;
+                        Some(button_base(1)? + energy_popup::WEEK)
+                    }
                     4 if has_text("10.0 kWh") => {
-                        assert_eq!((self.starts, self.releases), (1, 1), "daily cycle is released and remains paused in popup");
+                        assert_eq!(
+                            (self.starts, self.releases),
+                            (1, 1),
+                            "daily cycle is released and remains paused in popup"
+                        );
                         self.phase = 5;
                         Some(button_base(2)?)
                     }
                     5 => {
-                        assert!(drawn.buttons.contains(&button_base(3)?), "closing must restore new folder touch targets");
+                        assert!(
+                            drawn.buttons.contains(&button_base(3)?),
+                            "closing must restore new folder touch targets"
+                        );
                         self.phase = 6;
                         Some(CLOSE_BUTTON)
                     }
@@ -2084,23 +3611,39 @@ mod energy_lifecycle {
 
     static LOCK: Mutex<()> = Mutex::new(());
     static NOW: AtomicI64 = AtomicI64::new(1_704_110_400);
-    unsafe extern "C" fn unix() -> i64 { NOW.load(Ordering::SeqCst) }
+    unsafe extern "C" fn unix() -> i64 {
+        NOW.load(Ordering::SeqCst)
+    }
     unsafe extern "C" fn local(value: i64, out: *mut i64) -> i32 {
-        unsafe { out.write(value); }
+        unsafe {
+            out.write(value);
+        }
         0
     }
     static WALL: esp32os_app::raw::WallClockV1 = esp32os_app::raw::WallClockV1 {
-        version: 1, struct_size: core::mem::size_of::<esp32os_app::raw::WallClockV1>() as u32,
-        unix_seconds: unix, local_seconds: local,
+        version: 1,
+        struct_size: core::mem::size_of::<esp32os_app::raw::WallClockV1>() as u32,
+        unix_seconds: unix,
+        local_seconds: local,
     };
     unsafe extern "C" fn interface(id: u32, version: u32, out: *mut *const c_void) -> i32 {
         if id == esp32os_app::CAP_WALL_CLOCK && version == 1 {
-            unsafe { out.write(core::ptr::from_ref(&WALL).cast()); }
+            unsafe {
+                out.write(core::ptr::from_ref(&WALL).cast());
+            }
             0
-        } else { unsafe { visual_interface(id, version, out) } }
+        } else {
+            unsafe { visual_interface(id, version, out) }
+        }
     }
     #[derive(Default)]
-    struct T { starts: Vec<String>, releases: usize, running: bool, busy: bool, failed: bool }
+    struct T {
+        starts: Vec<String>,
+        releases: usize,
+        running: bool,
+        busy: bool,
+        failed: bool,
+    }
     impl Transport for T {
         type Error = ();
         fn exchange(&mut self, request: &[u8], response: &mut [u8]) -> core::result::Result<usize, ()> {
@@ -2115,7 +3658,13 @@ mod energy_lifecycle {
                     (0, 4)
                 }
                 hati_core::ha_energy::CYCLE_STATUS => {
-                    body[0] = if self.running { 1 } else if self.failed { 3 } else { 2 };
+                    body[0] = if self.running {
+                        1
+                    } else if self.failed {
+                        3
+                    } else {
+                        2
+                    };
                     if self.failed && !self.running {
                         body[1..5].copy_from_slice(&Error::IO.0.to_le_bytes());
                     } else if !self.running {
@@ -2123,18 +3672,24 @@ mod energy_lifecycle {
                     }
                     (0, 13)
                 }
-                hati_core::ha_energy::RELEASE_CYCLE => { self.releases += 1; (0, 0) }
+                hati_core::ha_energy::RELEASE_CYCLE => {
+                    self.releases += 1;
+                    (0, 0)
+                }
                 _ => return Err(()),
             };
             Ok(document_wire::encode_response(response, op, code, &body[..size]).unwrap())
         }
     }
     fn grid() -> Grid {
-        Grid::from_json(br#"[
+        Grid::from_json(
+            br#"[
             {"type":14,"entity_id":"sensor.a","col":0,"row":0},
             {"type":14,"energy_entity":"sensor.b","col":1,"row":0},
             {"type":14,"entity_id":"sensor.a","col":2,"row":0}
-        ]"#).unwrap()
+        ]"#,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -2187,7 +3742,10 @@ mod energy_lifecycle {
         transport.running = false;
         transport.failed = true;
         energy.tick(&mut transport, 3, 62_000_000_000, Some(&wall)).unwrap();
-        assert!(matches!(energy.tick(&mut transport, 3, 63_000_000_000, Some(&wall)), Err(energy::TickError::Client(_))));
+        assert!(matches!(
+            energy.tick(&mut transport, 3, 63_000_000_000, Some(&wall)),
+            Err(energy::TickError::Client(_))
+        ));
         assert_eq!(transport.releases, 2);
         transport.failed = false;
         energy.tick(&mut transport, 4, 64_000_000_000, Some(&wall)).unwrap();
@@ -2224,7 +3782,13 @@ impl Transport for LiveTransport {
                 ha_subscriptions::decode(request),
                 Some(ha_subscriptions::Request::SubscribeFresh { epoch: 1, entity: "sensor.room" })
             ));
-            return Ok(document_wire::encode_response(response, ha_subscriptions::SUBSCRIBE_FRESH, 0, &2u64.to_le_bytes()).unwrap());
+            return Ok(document_wire::encode_response(
+                response,
+                ha_subscriptions::SUBSCRIBE_FRESH,
+                0,
+                &2u64.to_le_bytes(),
+            )
+            .unwrap());
         }
         let op = *request.get(1).ok_or(())?;
         let size = self.inbox.dispatch(Some(1), 1, Connection::Ready, request, response).ok_or(())?;
@@ -2244,15 +3808,23 @@ mod incremental_rendering {
     fn navigation_timings_separate_blanking_preparation_and_tile_work() {
         use core::sync::atomic::{AtomicU64, Ordering};
         static TIME: AtomicU64 = AtomicU64::new(0);
-        unsafe extern "C" fn now() -> u64 { TIME.fetch_add(1000, Ordering::SeqCst) }
+        unsafe extern "C" fn now() -> u64 {
+            TIME.fetch_add(1000, Ordering::SeqCst)
+        }
         static CLOCK: esp32os_app::raw::ClockV1 = esp32os_app::raw::ClockV1 {
-            version: 1, struct_size: core::mem::size_of::<esp32os_app::raw::ClockV1>() as u32, monotonic_ns: now,
+            version: 1,
+            struct_size: core::mem::size_of::<esp32os_app::raw::ClockV1>() as u32,
+            monotonic_ns: now,
         };
         unsafe extern "C" fn interface(id: u32, version: u32, out: *mut *const c_void) -> i32 {
             if id == esp32os_app::CAP_CLOCK && version == 1 {
-                unsafe { out.write(core::ptr::from_ref(&CLOCK).cast()); }
+                unsafe {
+                    out.write(core::ptr::from_ref(&CLOCK).cast());
+                }
                 0
-            } else { unsafe { live_interface(id, version, out) } }
+            } else {
+                unsafe { live_interface(id, version, out) }
+            }
         }
         unsafe extern "C" fn timed_rectangle(x: i32, y: i32, w: u32, h: u32, color: u32) -> i32 {
             TIME.fetch_add(50_000, Ordering::SeqCst);
@@ -2285,10 +3857,13 @@ mod incremental_rendering {
     fn only_inside(state: &DrawState, regions: &[TileRect]) {
         assert!(!state.rectangles.is_empty());
         for &(x, y, width, height, _) in &state.rectangles {
-            assert!(regions.iter().any(|rect| x >= rect.x && y >= rect.y
-                && x + width as i32 <= rect.x + rect.width
-                && y + height as i32 <= rect.y + rect.height),
-                "repaint outside dirty tiles: {x},{y},{width},{height}");
+            assert!(
+                regions.iter().any(|rect| x >= rect.x
+                    && y >= rect.y
+                    && x + width as i32 <= rect.x + rect.width
+                    && y + height as i32 <= rect.y + rect.height),
+                "repaint outside dirty tiles: {x},{y},{width},{height}"
+            );
         }
         assert!(state.buttons.is_empty(), "partial repaint must not rebuild touch targets");
         assert_eq!(state.partial_begins, 1);
@@ -2336,15 +3911,27 @@ mod incremental_rendering {
 
     #[test]
     fn auxiliary_only_updates_repaint_weather_climate_and_wled_tiles() {
-        struct T { inner: LiveTransport, entity: &'static str }
+        struct T {
+            inner: LiveTransport,
+            entity: &'static str,
+        }
         impl Transport for T {
             type Error = ();
             fn exchange(&mut self, request: &[u8], response: &mut [u8]) -> core::result::Result<usize, ()> {
                 if request.get(1) == Some(&ha_subscriptions::SUBSCRIBE_FRESH) {
                     let Some(ha_subscriptions::Request::SubscribeFresh { epoch: 1, entity }) =
-                        ha_subscriptions::decode(request) else { panic!("unexpected subscription"); };
+                        ha_subscriptions::decode(request)
+                    else {
+                        panic!("unexpected subscription");
+                    };
                     assert_eq!(entity, self.entity);
-                    return Ok(document_wire::encode_response(response, ha_subscriptions::SUBSCRIBE_FRESH, 0, &2u64.to_le_bytes()).unwrap());
+                    return Ok(document_wire::encode_response(
+                        response,
+                        ha_subscriptions::SUBSCRIBE_FRESH,
+                        0,
+                        &2u64.to_le_bytes(),
+                    )
+                    .unwrap());
                 }
                 self.inner.exchange(request, response)
             }
@@ -2362,14 +3949,21 @@ mod incremental_rendering {
             let mut tile = tile;
             tile["col"] = 0.into();
             tile["row"] = 0.into();
-            let grid = Grid::from_json(serde_json::json!([
-                tile, {"type":10,"title":"Unchanged","col":1,"row":0}
-            ]).to_string().as_bytes()).unwrap();
+            let grid = Grid::from_json(
+                serde_json::json!([
+                    tile, {"type":10,"title":"Unchanged","col":1,"row":0}
+                ])
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
             let rect = layout_tiles(&grid, 1280, 800)[0].rect;
             let mut inner = LiveTransport::new();
             inner.following = VecDeque::from([serde_json::json!({
                 "id":2,"type":"event","event":{"a":{entity:{"s":"23","a":{}}}}
-            }).to_string().into_bytes()]);
+            })
+            .to_string()
+            .into_bytes()]);
             let mut transport = T { inner, entity };
             let mut driver = EntityDriver::new(1, 30_000_000_000).unwrap();
             driver.reconcile(&mut transport, &[String::from(entity)], &mut || 0).unwrap();
@@ -2406,14 +4000,25 @@ mod incremental_rendering {
             *DRAW.lock().unwrap() = DrawState::default();
             renderer.draw(&app, Some(&grid), "", 1, None, &fonts, None, None, None, None).unwrap();
             let state = DRAW.lock().unwrap();
-            assert_eq!(state.texts.iter().filter(|text| ["First", "Second", "Third"].contains(&text.as_str()))
-                .map(String::as_str).collect::<Vec<_>>(), [*title]);
+            assert_eq!(
+                state
+                    .texts
+                    .iter()
+                    .filter(|text| ["First", "Second", "Third"].contains(&text.as_str()))
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                [*title]
+            );
             assert_eq!(state.buttons, [button_base(1).unwrap() + index as u32]);
             if index != 0 {
                 for &(x, y, width, height, _) in &state.rectangles {
                     let rect = tiles[index].rect;
-                    assert!(x >= rect.x && y >= rect.y && x + width as i32 <= rect.x + rect.width
-                        && y + height as i32 <= rect.y + rect.height);
+                    assert!(
+                        x >= rect.x
+                            && y >= rect.y
+                            && x + width as i32 <= rect.x + rect.width
+                            && y + height as i32 <= rect.y + rect.height
+                    );
                 }
                 assert_eq!(state.partial_begins, 1);
             }
@@ -2432,7 +4037,9 @@ mod incremental_rendering {
         let app = unsafe { App::from_raw(&api.font.base) }.unwrap();
         let grid = Grid::from_json(br#"[{"type":1,"sensor_entity":"sensor.room","col":0,"row":0},{"type":10,"title":"Next","col":1,"row":0},{"type":10,"title":"Last","col":2,"row":0}]"#).unwrap();
         let mut transport = LiveTransport::new();
-        transport.following.push_back(br#"{"id":2,"type":"event","event":{"c":{"sensor.room":{"+":{"s":"24"}}}}}"#.to_vec());
+        transport
+            .following
+            .push_back(br#"{"id":2,"type":"event","event":{"c":{"sensor.room":{"+":{"s":"24"}}}}}"#.to_vec());
         let mut driver = EntityDriver::new(1, 30_000_000_000).unwrap();
         driver.reconcile(&mut transport, &[String::from("sensor.room")], &mut || 0).unwrap();
         let fonts = visual::fallback();
@@ -2507,7 +4114,9 @@ mod incremental_rendering {
         previews.register(7, 0, 1, (2, 1), 8).unwrap();
         renderer.draw(&app, Some(&grid), "", 0, None, &fonts, None, Some(&previews), Some(&energy), None).unwrap();
         let frame = Frame { generation: 1, sequence: 1, width: 2, height: 1 };
-        for request in [Request::Begin(frame), Request::Write { frame, offset: 0, data: &[1, 2, 3, 4] }, Request::Publish(frame)] {
+        for request in
+            [Request::Begin(frame), Request::Write { frame, offset: 0, data: &[1, 2, 3, 4] }, Request::Publish(frame)]
+        {
             let mut bytes = [0; 128];
             let len = gallery_frame::encode(&request, &mut bytes).unwrap();
             previews.receive(7, &bytes[..len]).unwrap();
@@ -2533,8 +4142,53 @@ mod incremental_rendering {
     }
 
     #[test]
+    fn replacing_gallery_and_camera_previews_never_clears_the_new_image() {
+        use hati_core::gallery_frame::{self, Frame, Request};
+        let _guard = DRAW_TEST.lock().unwrap();
+        let api = live_api();
+        let app = unsafe { App::from_raw(&api.font.base) }.unwrap();
+        let fonts = visual::fallback();
+        for kind in [gallery::TILE_GALLERY, TILE_CAMERA] {
+            *DRAW.lock().unwrap() = DrawState::default();
+            let grid = Grid::from_json(format!(r#"[{{"type":{kind}}}]"#).as_bytes()).unwrap();
+            let mut previews = gallery_preview::Previews::new(16);
+            previews.register(7, 0, 1, (2, 2), 16).unwrap();
+            let mut renderer = render::Renderer::new();
+            renderer.draw(&app, Some(&grid), "", 0, None, &fonts, None, Some(&previews), None, None).unwrap();
+            for (sequence, width, height) in [(1, 2, 1), (2, 1, 2), (3, 1, 2)] {
+                let frame = Frame { generation: 1, sequence, width, height };
+                for request in [
+                    Request::Begin(frame),
+                    Request::Write { frame, offset: 0, data: &[1, 2, 3, 4] },
+                    Request::Publish(frame),
+                ] {
+                    let mut bytes = [0; 128];
+                    let len = gallery_frame::encode(&request, &mut bytes).unwrap();
+                    previews.receive(7, &bytes[..len]).unwrap();
+                }
+                *DRAW.lock().unwrap() = DrawState::default();
+                renderer.draw(&app, Some(&grid), "", 0, None, &fonts, None, Some(&previews), None, None).unwrap();
+                if sequence == 2 {
+                    let state = DRAW.lock().unwrap();
+                    let &(x, y, w, h, _) = state.images.first().unwrap();
+                    for &(rx, ry, rw, rh, _) in &state.rectangles {
+                        assert!(rx + rw as i32 <= x || ry + rh as i32 <= y || rx >= x + w as i32 || ry >= y + h as i32);
+                    }
+                    assert!(!state.rectangles.is_empty());
+                } else if sequence == 3 {
+                    let state = DRAW.lock().unwrap();
+                    assert!(!state.images.is_empty());
+                    assert!(state.rectangles.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn legacy_fallback_and_failed_partial_paint_are_safe() {
-        unsafe extern "C" fn fail_rectangle(_: i32, _: i32, _: u32, _: u32, _: u32) -> i32 { -9 }
+        unsafe extern "C" fn fail_rectangle(_: i32, _: i32, _: u32, _: u32, _: u32) -> i32 {
+            -9
+        }
         let _guard = DRAW_TEST.lock().unwrap();
         let grid = Grid::from_json(br#"[{"type":7}]"#).unwrap();
         let fonts = visual::fallback();
@@ -2547,7 +4201,10 @@ mod incremental_rendering {
         failing.font.base.rectangle = fail_rectangle;
         let failing = unsafe { App::from_raw(&failing.font.base) }.unwrap();
         *DRAW.lock().unwrap() = DrawState::default();
-        assert_eq!(renderer.draw(&failing, Some(&grid), "", 0, None, &fonts, Some(51), None, None, None), Err(Error(-9)));
+        assert_eq!(
+            renderer.draw(&failing, Some(&grid), "", 0, None, &fonts, Some(51), None, None, None),
+            Err(Error(-9))
+        );
         assert_eq!(DRAW.lock().unwrap().frames, 1, "failed paint still ends its transaction");
         assert!(renderer.has_pending(), "failed paint must leave the tile dirty");
         renderer.draw(&app, Some(&grid), "", 0, None, &fonts, Some(51), None, None, None).unwrap();
@@ -2607,14 +4264,23 @@ fn event_driven_live_stops_idle_status_polling_and_processes_a_wake() {
         notified: bool,
     }
     impl DesktopTransport for WakeTransport {
-        fn event_driven_live(&self) -> bool { true }
-        fn take_live_notification(&mut self) -> bool { core::mem::take(&mut self.notified) }
+        fn event_driven_live(&self) -> bool {
+            true
+        }
+        fn take_live_notification(&mut self) -> bool {
+            core::mem::take(&mut self.notified)
+        }
         fn next_ui_event(&mut self, _: &App<'_>, _: u32) -> Result<Event> {
             let step = self.step;
             self.step += 1;
-            if (3..=5).contains(&step) { self.idle_statuses.push(self.statuses); }
+            if (3..=5).contains(&step) {
+                self.idle_statuses.push(self.statuses);
+            }
             if step == 5 {
-                self.live.inbox.push(br#"{"id":2,"type":"event","event":{"c":{"sensor.room":{"+":{"s":"24"}}}}}"#.to_vec()).unwrap();
+                self.live
+                    .inbox
+                    .push(br#"{"id":2,"type":"event","event":{"c":{"sensor.room":{"+":{"s":"24"}}}}}"#.to_vec())
+                    .unwrap();
                 self.notified = true;
                 Ok(Event { kind: EVENT_IPC_READY, ..Event::default() })
             } else if step == 7 {
@@ -2627,7 +4293,9 @@ fn event_driven_live_stops_idle_status_polling_and_processes_a_wake() {
     impl Transport for WakeTransport {
         type Error = ();
         fn exchange(&mut self, request: &[u8], response: &mut [u8]) -> core::result::Result<usize, ()> {
-            if request.get(1) == Some(&ha_events::STATUS) { self.statuses += 1; }
+            if request.get(1) == Some(&ha_events::STATUS) {
+                self.statuses += 1;
+            }
             self.live.exchange(request, response)
         }
     }
@@ -2636,7 +4304,8 @@ fn event_driven_live_stops_idle_status_polling_and_processes_a_wake() {
     let api = live_api();
     let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
     let grid = Grid::from_json(br#"[{"type":1,"title":"Room","sensor_entity":"sensor.room"}]"#).unwrap();
-    let mut transport = WakeTransport { live: LiveTransport::new(), step: 0, statuses: 0, idle_statuses: Vec::new(), notified: false };
+    let mut transport =
+        WakeTransport { live: LiveTransport::new(), step: 0, statuses: 0, idle_statuses: Vec::new(), notified: false };
     browse(&app, &mut transport, grid, true, |_| false).unwrap();
     assert_eq!(transport.idle_statuses.len(), 3);
     assert!(transport.idle_statuses.windows(2).all(|pair| pair[0] == pair[1]));
@@ -2652,11 +4321,15 @@ fn event_driven_live_retries_busy_subscriptions_on_timer() {
         step: usize,
     }
     impl DesktopTransport for BusyTransport {
-        fn event_driven_live(&self) -> bool { true }
+        fn event_driven_live(&self) -> bool {
+            true
+        }
         fn next_ui_event(&mut self, _: &App<'_>, timeout: u32) -> Result<Event> {
             let step = self.step;
             self.step += 1;
-            if step == 1 { assert_eq!(timeout, 250); }
+            if step == 1 {
+                assert_eq!(timeout, 250);
+            }
             if step == 5 {
                 Ok(Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() })
             } else {
@@ -2670,7 +4343,13 @@ fn event_driven_live_retries_busy_subscriptions_on_timer() {
             if request.get(1) == Some(&ha_subscriptions::SUBSCRIBE_FRESH) {
                 self.attempts += 1;
                 if self.attempts == 1 {
-                    return Ok(document_wire::encode_response(response, ha_subscriptions::SUBSCRIBE_FRESH, Error::BUSY.0, &[]).unwrap());
+                    return Ok(document_wire::encode_response(
+                        response,
+                        ha_subscriptions::SUBSCRIBE_FRESH,
+                        Error::BUSY.0,
+                        &[],
+                    )
+                    .unwrap());
                 }
                 self.live.inbox.push(br#"{"id":2,"type":"result","success":true}"#.to_vec()).unwrap();
             }
@@ -2698,8 +4377,16 @@ fn settings_tile_controls_device_and_back_preserves_live_updates() {
     *DRAW.lock().unwrap() = DrawState {
         script: vec![
             Event { kind: EVENT_BUTTON, value: TILE_BUTTON_BASE, ..Event::default() },
-            Event { kind: EVENT_BUTTON, value: settings_button_base(1).unwrap() + settings::BRIGHTNESS_DOWN - settings::BACK, ..Event::default() },
-            Event { kind: EVENT_BUTTON, value: settings_button_base(1).unwrap() + settings::TIMEOUT_UP - settings::BACK, ..Event::default() },
+            Event {
+                kind: EVENT_BUTTON,
+                value: settings_button_base(1).unwrap() + settings::BRIGHTNESS_DOWN - settings::BACK,
+                ..Event::default()
+            },
+            Event {
+                kind: EVENT_BUTTON,
+                value: settings_button_base(1).unwrap() + settings::TIMEOUT_UP - settings::BACK,
+                ..Event::default()
+            },
             Event { kind: EVENT_BUTTON, value: settings_button_base(1).unwrap(), ..Event::default() },
             Event::default(),
             Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() },
@@ -2708,7 +4395,9 @@ fn settings_tile_controls_device_and_back_preserves_live_updates() {
     };
     let api = live_api();
     let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
-    let grid = Grid::from_json(br#"[{"type":7,"title":"Settings"},{"type":1,"title":"Room","sensor_entity":"sensor.room"}]"#).unwrap();
+    let grid =
+        Grid::from_json(br#"[{"type":7,"title":"Settings"},{"type":1,"title":"Room","sensor_entity":"sensor.room"}]"#)
+            .unwrap();
     let mut transport = LiveTransport::new();
     browse(&app, &mut transport, grid, true, |_| false).unwrap();
     let state = DRAW.lock().unwrap();
@@ -2753,7 +4442,8 @@ fn older_device_interface_shows_unsupported_information_and_reboot_failure() {
     let api = live_api();
     let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
     let device = app.device().unwrap();
-    *DEVICE_STATE.lock().unwrap() = DeviceState { brightness: 8, timeout: 60, old_firmware: true, ..DeviceState::default() };
+    *DEVICE_STATE.lock().unwrap() =
+        DeviceState { brightness: 8, timeout: 60, old_firmware: true, ..DeviceState::default() };
     *DRAW.lock().unwrap() = DrawState::default();
     let mut popup = settings::Popup::new(&app, Some(&device)).unwrap();
     popup.refresh(&app, Some(&device)).unwrap();
@@ -2775,8 +4465,16 @@ fn settings_ignores_buttons_from_an_earlier_popup() {
             Event { kind: EVENT_BUTTON, value: TILE_BUTTON_BASE, ..Event::default() },
             Event { kind: EVENT_BUTTON, value: settings_button_base(1).unwrap(), ..Event::default() },
             Event { kind: EVENT_BUTTON, value: button_base(2).unwrap(), ..Event::default() },
-            Event { kind: EVENT_BUTTON, value: settings_button_base(1).unwrap() + settings::REBOOT - settings::BACK, ..Event::default() },
-            Event { kind: EVENT_BUTTON, value: settings_button_base(1).unwrap() + settings::REBOOT - settings::BACK, ..Event::default() },
+            Event {
+                kind: EVENT_BUTTON,
+                value: settings_button_base(1).unwrap() + settings::REBOOT - settings::BACK,
+                ..Event::default()
+            },
+            Event {
+                kind: EVENT_BUTTON,
+                value: settings_button_base(1).unwrap() + settings::REBOOT - settings::BACK,
+                ..Event::default()
+            },
             Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() },
         ],
         ..DrawState::default()
@@ -2796,12 +4494,14 @@ fn settings_tile_battery_is_colored_and_unknown_is_explicit() {
     let app = unsafe { App::from_raw(&api.font.base) }.unwrap();
     let fonts = [visual::fallback(), visual::Fonts::load(&app).unwrap()];
     let tile = serde_json::json!({"type":7});
-    for (width, height, fonts) in [(140, 120, &fonts[0]), (64, 84, &fonts[0]),
-        (64, 48, &fonts[0]), (64, 84, &fonts[1])] {
+    for (width, height, fonts) in [(140, 120, &fonts[0]), (64, 84, &fonts[0]), (64, 48, &fonts[0]), (64, 84, &fonts[1])]
+    {
         let rect = TileRect { x: 10, y: 20, width, height };
         for (battery, color, label) in [
-            (Some(81), 0x50D888, "81%"), (Some(30), 0xFFFFFF, "30%"),
-            (Some(10), 0xF5C85B, "10%"), (Some(9), 0xE87070, "9%"),
+            (Some(81), 0x50D888, "81%"),
+            (Some(30), 0xFFFFFF, "30%"),
+            (Some(10), 0xF5C85B, "10%"),
+            (Some(9), 0xE87070, "9%"),
             (Some(255), 0xFFFFFF, "--%"),
         ] {
             *DRAW.lock().unwrap() = DrawState::default();
@@ -2809,10 +4509,12 @@ fn settings_tile_battery_is_colored_and_unknown_is_explicit() {
             let state = DRAW.lock().unwrap();
             assert!(state.rectangles.iter().any(|rect| rect.4 == color));
             assert!(state.texts.iter().any(|text| text == label) || state.clipped.iter().any(|draw| draw.0 == label));
-            assert!(state.text_positions.iter().all(|(x, y, text)| *x >= rect.x && *y >= rect.y
+            assert!(state.text_positions.iter().all(|(x, y, text)| *x >= rect.x
+                && *y >= rect.y
                 && *x + text.chars().count() as i32 * 8 <= rect.x + rect.width
                 && *y + 16 <= rect.y + rect.height));
-            assert!(state.clipped.iter().all(|draw| draw.3 >= rect.x && draw.4 >= rect.y
+            assert!(state.clipped.iter().all(|draw| draw.3 >= rect.x
+                && draw.4 >= rect.y
                 && draw.3 + draw.5 as i32 <= rect.x + rect.width
                 && draw.4 + draw.6 as i32 <= rect.y + rect.height));
         }
@@ -2838,7 +4540,11 @@ fn tile_touch_plays_sound_but_stale_and_popup_buttons_do_not() {
             Event { kind: EVENT_BUTTON, value: TILE_BUTTON_BASE, ..Event::default() },
             Event { kind: EVENT_BUTTON, value: TILE_BUTTON_BASE + 1, ..Event::default() },
             Event { kind: EVENT_BUTTON, value: TILE_BUTTON_BASE, ..Event::default() },
-            Event { kind: EVENT_BUTTON, value: settings_button_base(1).unwrap() + settings::EXIT - settings::BACK, ..Event::default() },
+            Event {
+                kind: EVENT_BUTTON,
+                value: settings_button_base(1).unwrap() + settings::EXIT - settings::BACK,
+                ..Event::default()
+            },
         ],
         fail_audio: true,
         ..DrawState::default()
@@ -2856,7 +4562,9 @@ fn tile_touch_plays_sound_but_stale_and_popup_buttons_do_not() {
 fn switch_touch_uses_mechanical_sound_and_explicit_legacy_fallback() {
     unsafe extern "C" fn interface(id: u32, version: u32, output: *mut *const c_void) -> i32 {
         if id == esp32os_app::CAP_AUDIO && version == 3 {
-            unsafe { output.write(core::ptr::from_ref(&AUDIO_V3).cast()); }
+            unsafe {
+                output.write(core::ptr::from_ref(&AUDIO_V3).cast());
+            }
             0
         } else {
             unsafe { live_interface(id, version, output) }
@@ -2870,21 +4578,33 @@ fn switch_touch_uses_mechanical_sound_and_explicit_legacy_fallback() {
                 Event { kind: EVENT_BUTTON, value: TILE_BUTTON_BASE, ..Event::default() },
                 Event { kind: EVENT_BUTTON, value: TILE_BUTTON_BASE + 1, ..Event::default() },
                 Event { kind: EVENT_BUTTON, value: TILE_BUTTON_BASE, ..Event::default() },
-                Event { kind: EVENT_BUTTON, value: settings_button_base(1).unwrap() + settings::EXIT - settings::BACK, ..Event::default() },
+                Event {
+                    kind: EVENT_BUTTON,
+                    value: settings_button_base(1).unwrap() + settings::EXIT - settings::BACK,
+                    ..Event::default()
+                },
             ],
             fail_audio,
             ..DrawState::default()
         };
         let mut api = live_api();
-        if !legacy { api.get_interface = interface; }
+        if !legacy {
+            api.get_interface = interface;
+        }
         let app = unsafe { App::from_raw(&api.font.base) }.unwrap();
         let grid = Grid::from_json(br#"[{"type":5,"col":0,"row":0},{"type":7,"col":1,"row":0}]"#).unwrap();
         browse(&app, &mut LiveTransport::new(), grid, false, |_| false).unwrap();
         let state = DRAW.lock().unwrap();
         assert_eq!(state.switch_clicks, usize::from(!legacy));
         assert_eq!(state.clicks, if legacy { 2 } else { 1 });
-        assert_eq!(state.logs.iter().filter(|log| log.contains("switch sound unavailable; using tile click")).count(), usize::from(legacy));
-        assert_eq!(state.logs.iter().filter(|log| log.contains("tile sound failed (-9)")).count(), if fail_audio { 2 } else { 0 });
+        assert_eq!(
+            state.logs.iter().filter(|log| log.contains("switch sound unavailable; using tile click")).count(),
+            usize::from(legacy)
+        );
+        assert_eq!(
+            state.logs.iter().filter(|log| log.contains("tile sound failed (-9)")).count(),
+            if fail_audio { 2 } else { 0 }
+        );
     }
 }
 
@@ -2892,15 +4612,23 @@ fn switch_touch_uses_mechanical_sound_and_explicit_legacy_fallback() {
 fn navigation_uses_knock_and_preserves_legacy_fallback_and_loading_on_audio_error() {
     unsafe extern "C" fn v3(id: u32, version: u32, output: *mut *const c_void) -> i32 {
         if id == esp32os_app::CAP_AUDIO && version == 3 {
-            unsafe { output.write(core::ptr::from_ref(&AUDIO_V3).cast()); }
+            unsafe {
+                output.write(core::ptr::from_ref(&AUDIO_V3).cast());
+            }
             0
-        } else { unsafe { live_interface(id, version, output) } }
+        } else {
+            unsafe { live_interface(id, version, output) }
+        }
     }
     unsafe extern "C" fn v4(id: u32, version: u32, output: *mut *const c_void) -> i32 {
         if id == esp32os_app::CAP_AUDIO && version == 4 {
-            unsafe { output.write(core::ptr::from_ref(&AUDIO_V4).cast()); }
+            unsafe {
+                output.write(core::ptr::from_ref(&AUDIO_V4).cast());
+            }
             0
-        } else { unsafe { v3(id, version, output) } }
+        } else {
+            unsafe { v3(id, version, output) }
+        }
     }
     let _guard = DRAW_TEST.lock().unwrap();
     for (version, fail_audio) in [(4, false), (3, false), (2, false), (4, true)] {
@@ -2911,10 +4639,15 @@ fn navigation_uses_knock_and_preserves_legacy_fallback_and_loading_on_audio_erro
                 Event { kind: EVENT_BUTTON, value: TILE_BUTTON_BASE, ..Event::default() },
                 Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() },
             ],
-            fail_audio, ..DrawState::default()
+            fail_audio,
+            ..DrawState::default()
         };
         let mut api = live_api();
-        api.get_interface = match version { 4 => v4, 3 => v3, _ => live_interface };
+        api.get_interface = match version {
+            4 => v4,
+            3 => v3,
+            _ => live_interface,
+        };
         let app = unsafe { App::from_raw(&api.font.base) }.unwrap();
         let grid = Grid::from_json(br#"[{"type":4,"title":"Open","navigate_target":1}]"#).unwrap();
         let mut transport = FolderTransport(Service::new(FolderMemory { protected: false, nested: false }));
@@ -2922,8 +4655,14 @@ fn navigation_uses_knock_and_preserves_legacy_fallback_and_loading_on_audio_erro
         let state = DRAW.lock().unwrap();
         assert_eq!(state.knocks, usize::from(version == 4));
         assert_eq!(state.clicks, usize::from(version != 4));
-        assert_eq!(state.logs.iter().filter(|log| log.contains("navigation knock unavailable")).count(), usize::from(version != 4));
-        assert_eq!(state.logs.iter().filter(|log| log.contains("tile sound failed (-9)")).count(), usize::from(fail_audio));
+        assert_eq!(
+            state.logs.iter().filter(|log| log.contains("navigation knock unavailable")).count(),
+            usize::from(version != 4)
+        );
+        assert_eq!(
+            state.logs.iter().filter(|log| log.contains("tile sound failed (-9)")).count(),
+            usize::from(fail_audio)
+        );
         assert!(state.texts.iter().any(|text| text == "Child"));
     }
 }
@@ -2941,7 +4680,7 @@ fn redraws_the_full_screen_grid_without_a_close_button() {
     assert_eq!(state.buttons, [TILE_BUTTON_BASE, TILE_BUTTON_BASE]);
     assert_eq!(state.texts.iter().filter(|text| *text == "Home").count(), 2);
     assert_eq!(state.rectangles.iter().filter(|rect| rect.0 == 8 && rect.1 == 8).count(), 2);
-    assert!(!state.texts.iter().any(|text| text == "HATi Desktop - experimental live preview"));
+    assert!(!state.texts.iter().any(|text| text == "HATi Panel - experimental live preview"));
 }
 
 #[test]
@@ -2977,14 +4716,19 @@ fn status_overlay_expires_and_reappears_only_for_changes() {
 fn desktop_erases_status_at_ten_seconds_without_repainting_unrelated_tiles() {
     use core::sync::atomic::{AtomicU64, Ordering};
     static TIME: AtomicU64 = AtomicU64::new(0);
-    unsafe extern "C" fn now() -> u64 { TIME.load(Ordering::SeqCst) }
+    unsafe extern "C" fn now() -> u64 {
+        TIME.load(Ordering::SeqCst)
+    }
     static CLOCK: esp32os_app::raw::ClockV1 = esp32os_app::raw::ClockV1 {
-        version: 1, struct_size: core::mem::size_of::<esp32os_app::raw::ClockV1>() as u32,
+        version: 1,
+        struct_size: core::mem::size_of::<esp32os_app::raw::ClockV1>() as u32,
         monotonic_ns: now,
     };
     unsafe extern "C" fn interface(id: u32, version: u32, out: *mut *const c_void) -> i32 {
         if id == esp32os_app::CAP_CLOCK && version == 1 {
-            unsafe { out.write(core::ptr::from_ref(&CLOCK).cast()); }
+            unsafe {
+                out.write(core::ptr::from_ref(&CLOCK).cast());
+            }
             0
         } else {
             unsafe { live_interface(id, version, out) }
@@ -2993,7 +4737,9 @@ fn desktop_erases_status_at_ten_seconds_without_repainting_unrelated_tiles() {
     struct T(u8);
     impl Transport for T {
         type Error = ();
-        fn exchange(&mut self, _: &[u8], _: &mut [u8]) -> core::result::Result<usize, ()> { Err(()) }
+        fn exchange(&mut self, _: &[u8], _: &mut [u8]) -> core::result::Result<usize, ()> {
+            Err(())
+        }
     }
     impl DesktopTransport for T {
         fn next_ui_event(&mut self, _: &App<'_>, _: u32) -> Result<Event> {
@@ -3017,8 +4763,12 @@ fn desktop_erases_status_at_ten_seconds_without_repainting_unrelated_tiles() {
     let state = DRAW.lock().unwrap();
     assert_eq!(state.frames, 2);
     assert_eq!(state.texts.iter().filter(|text| *text == "Live integration unavailable; navigation only").count(), 1);
-    assert!(state.text_positions.iter().any(|(x, y, text)| *x == 8 && *y == 776
-        && text == "Live integration unavailable; navigation only"));
+    assert!(
+        state
+            .text_positions
+            .iter()
+            .any(|(x, y, text)| *x == 8 && *y == 776 && text == "Live integration unavailable; navigation only")
+    );
     assert_eq!(state.texts.iter().filter(|text| *text == "Home").count(), 1);
     assert_eq!(state.buttons, [TILE_BUTTON_BASE]);
     assert_eq!(state.partial_begins, 1);
@@ -3043,7 +4793,9 @@ impl Storage for FolderMemory {
         };
         Ok(Some(data.to_vec()))
     }
-    fn replace(&self, _: &str, _: &[u8]) -> core::result::Result<(), ()> { panic!("preview must not write") }
+    fn replace(&self, _: &str, _: &[u8]) -> core::result::Result<(), ()> {
+        panic!("preview must not write")
+    }
 }
 
 struct FolderTransport(Service<FolderMemory>);
@@ -3065,13 +4817,17 @@ fn event_driven_live_reconciles_after_folder_navigation() {
         statuses: usize,
     }
     impl DesktopTransport for LiveFolders {
-        fn event_driven_live(&self) -> bool { true }
+        fn event_driven_live(&self) -> bool {
+            true
+        }
     }
     impl Transport for LiveFolders {
         type Error = ();
         fn exchange(&mut self, request: &[u8], response: &mut [u8]) -> core::result::Result<usize, ()> {
             if matches!(request.get(1), Some(&ha_events::STATUS | &ha_events::READ | &ha_events::ACK)) {
-                if request[1] == ha_events::STATUS { self.statuses += 1; }
+                if request[1] == ha_events::STATUS {
+                    self.statuses += 1;
+                }
                 self.inbox.dispatch(Some(1), 1, Connection::Ready, request, response).ok_or(())
             } else {
                 self.folders.exchange(request, response)
@@ -3114,12 +4870,19 @@ fn queued_ui_precedes_background_work_and_retains_deferred_redraw() {
         navigate: bool,
     }
     impl DesktopTransport for LiveFolders {
-        fn event_driven_live(&self) -> bool { true }
-        fn has_pending_ui(&self) -> bool { !self.pending.is_empty() }
+        fn event_driven_live(&self) -> bool {
+            true
+        }
+        fn has_pending_ui(&self) -> bool {
+            !self.pending.is_empty()
+        }
         fn next_ui_event(&mut self, _: &App<'_>, _: u32) -> Result<Event> {
             Ok(self.pending.pop_front().unwrap_or_else(|| {
-                if self.frames_when_queued.is_none() { Event::default() }
-                else { Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() } }
+                if self.frames_when_queued.is_none() {
+                    Event::default()
+                } else {
+                    Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() }
+                }
             }))
         }
     }
@@ -3156,19 +4919,31 @@ fn queued_ui_precedes_background_work_and_retains_deferred_redraw() {
         inbox.clear().unwrap();
         let mut transport = LiveFolders {
             folders: FolderTransport(Service::new(FolderMemory { protected: false, nested: false })),
-            inbox, pending: VecDeque::new(), frames_when_queued: None, frames_when_loading: None,
-            background_calls_before_navigation: 0, navigate,
+            inbox,
+            pending: VecDeque::new(),
+            frames_when_queued: None,
+            frames_when_loading: None,
+            background_calls_before_navigation: 0,
+            navigate,
         };
         browse(&app, &mut transport, grid, true, |_| false).unwrap();
         if navigate {
-            assert_eq!(transport.frames_when_queued.map(|frames| frames + 1), transport.frames_when_loading,
-                "queued navigation must blank, not repaint the previous grid");
-            assert_eq!(transport.background_calls_before_navigation, 1,
-                "queued navigation must run before another background exchange");
+            assert_eq!(
+                transport.frames_when_queued.map(|frames| frames + 1),
+                transport.frames_when_loading,
+                "queued navigation must blank, not repaint the previous grid"
+            );
+            assert_eq!(
+                transport.background_calls_before_navigation, 1,
+                "queued navigation must run before another background exchange"
+            );
             assert!(DRAW.lock().unwrap().texts.iter().any(|text| text == "Child"));
         } else {
-            assert_eq!(DRAW.lock().unwrap().frames, transport.frames_when_queued.unwrap() + 1,
-                "the deferred redraw must still run after non-navigation input");
+            assert_eq!(
+                DRAW.lock().unwrap().frames,
+                transport.frames_when_queued.unwrap() + 1,
+                "the deferred redraw must still run after non-navigation input"
+            );
         }
     }
 }
@@ -3191,7 +4966,10 @@ fn navigation_loads_unprotected_folders_and_rejects_protected_ones() {
         browse(&app, &mut transport, grid, false, |_| false).unwrap();
         let state = DRAW.lock().unwrap();
         assert_eq!(state.texts.iter().any(|text| text == "Child"), !protected);
-        assert_eq!(state.texts.iter().any(|text| text == "Protected or unknown folder; navigation unavailable"), protected);
+        assert_eq!(
+            state.texts.iter().any(|text| text == "Protected or unknown folder; navigation unavailable"),
+            protected
+        );
     }
 }
 
@@ -3223,14 +5001,21 @@ fn navigation_blanks_before_loading_without_redrawing_the_previous_grid() {
     *DRAW.lock().unwrap() = DrawState::default();
     let api = api();
     let app = unsafe { App::from_raw(&api) }.unwrap();
-    let grid = Grid::from_json(br#"[{"type":4,"title":"Home","navigate_target":1},{"type":12,"col":0,"span_w":7,"span_h":4,"row":1}]"#).unwrap();
+    let grid = Grid::from_json(
+        br#"[{"type":4,"title":"Home","navigate_target":1},{"type":12,"col":0,"span_w":7,"span_h":4,"row":1}]"#,
+    )
+    .unwrap();
     let mut transport = TimedFolders {
         folders: FolderTransport(Service::new(FolderMemory { protected: false, nested: false })),
-        frames_at_tap: None, frames_at_request: None,
+        frames_at_tap: None,
+        frames_at_request: None,
     };
     browse(&app, &mut transport, grid, false, |_| false).unwrap();
-    assert_eq!(transport.frames_at_tap.map(|frames| frames + 1), transport.frames_at_request,
-        "navigation must blank before requesting the folder");
+    assert_eq!(
+        transport.frames_at_tap.map(|frames| frames + 1),
+        transport.frames_at_request,
+        "navigation must blank before requesting the folder"
+    );
     assert!(DRAW.lock().unwrap().texts.iter().any(|text| text == "Child"));
 }
 
@@ -3244,13 +5029,22 @@ fn navigation_preempts_preview_work_and_unpainted_tiles() {
                 if self.0 {
                     return Ok(Some(br#"[{"type":7},{"type":10,"title":"Must not paint"}]"#.to_vec()));
                 }
-                return Ok(Some(br#"[{"type":4,"title":"Next","navigate_target":2},{"type":10,"title":"Must not paint"}]"#.to_vec()));
+                return Ok(Some(
+                    br#"[{"type":4,"title":"Next","navigate_target":2},{"type":10,"title":"Must not paint"}]"#.to_vec(),
+                ));
             }
             FolderMemory { protected: false, nested: false }.read_bounded(name, limit)
         }
-        fn replace(&self, _: &str, _: &[u8]) -> core::result::Result<(), ()> { panic!("unexpected write") }
+        fn replace(&self, _: &str, _: &[u8]) -> core::result::Result<(), ()> {
+            panic!("unexpected write")
+        }
     }
-    struct T { documents: Service<Memory>, step: u8, awaiting_read: bool, popup: bool }
+    struct T {
+        documents: Service<Memory>,
+        step: u8,
+        awaiting_read: bool,
+        popup: bool,
+    }
     impl DesktopTransport for T {
         fn next_ui_event(&mut self, _: &App<'_>, timeout: u32) -> Result<Event> {
             self.step += 1;
@@ -3279,8 +5073,11 @@ fn navigation_preempts_preview_work_and_unpainted_tiles() {
         type Error = ();
         fn exchange(&mut self, request: &[u8], response: &mut [u8]) -> core::result::Result<usize, ()> {
             if self.awaiting_read {
-                assert_eq!(DRAW.lock().unwrap().rectangles.last(), Some(&(0, 0, 1280, 800, visual::BACKGROUND)),
-                    "the panel must already be blank when document loading starts");
+                assert_eq!(
+                    DRAW.lock().unwrap().rectangles.last(),
+                    Some(&(0, 0, 1280, 800, visual::BACKGROUND)),
+                    "the panel must already be blank when document loading starts"
+                );
                 self.awaiting_read = false;
             }
             document_dispatch::dispatch(&mut self.documents, 1, 0, request, response).map_err(|_| ())
@@ -3316,16 +5113,26 @@ fn folder_navigation_drops_old_shared_entity_updates() {
             }
             FolderMemory { protected: false, nested: false }.read_bounded(name, limit)
         }
-        fn replace(&self, _: &str, _: &[u8]) -> core::result::Result<(), ()> { panic!("unexpected write") }
+        fn replace(&self, _: &str, _: &[u8]) -> core::result::Result<(), ()> {
+            panic!("unexpected write")
+        }
     }
     struct T {
-        documents: Service<Memory>, inbox: Inbox, following: VecDeque<Vec<u8>>, next_request: u64,
-        navigated: bool, text_start: Option<usize>, steps: usize,
+        documents: Service<Memory>,
+        inbox: Inbox,
+        following: VecDeque<Vec<u8>>,
+        next_request: u64,
+        navigated: bool,
+        text_start: Option<usize>,
+        steps: usize,
     }
     impl T {
         fn push(&mut self, message: Vec<u8>) {
-            if self.inbox.is_empty() { self.inbox.push(message).unwrap(); }
-            else { self.following.push_back(message); }
+            if self.inbox.is_empty() {
+                self.inbox.push(message).unwrap();
+            } else {
+                self.following.push_back(message);
+            }
         }
     }
     impl DesktopTransport for T {
@@ -3338,7 +5145,9 @@ fn folder_navigation_drops_old_shared_entity_updates() {
                 Ok(Event { kind: EVENT_BUTTON, value: TILE_BUTTON_BASE, ..Event::default() })
             } else if self.navigated && texts.iter().any(|text| text == "99") {
                 Ok(Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() })
-            } else { Ok(Event { kind: EVENT_TIMEOUT, ..Event::default() }) }
+            } else {
+                Ok(Event { kind: EVENT_TIMEOUT, ..Event::default() })
+            }
         }
     }
     impl Transport for T {
@@ -3351,15 +5160,24 @@ fn folder_navigation_drops_old_shared_entity_updates() {
                     ha_subscriptions::Request::SubscribeFresh { entity: "sensor.room", .. } => {
                         if self.navigated {
                             assert_eq!(id, 4, "shared entities require retirement and a fresh subscription");
-                            self.push(br#"{"id":2,"type":"event","event":{"c":{"sensor.room":{"+":{"s":"19"}}}}}"#.to_vec());
+                            self.push(
+                                br#"{"id":2,"type":"event","event":{"c":{"sensor.room":{"+":{"s":"19"}}}}}"#.to_vec(),
+                            );
                         }
                         self.push(format!(r#"{{"id":{id},"type":"result","success":true}}"#).into_bytes());
                         let value = if self.navigated { "99" } else { "17" };
-                        self.push(format!(r#"{{"id":{id},"type":"event","event":{{"a":{{"sensor.room":{{"s":"{value}"}}}}}}}}"#).into_bytes());
+                        self.push(
+                            format!(
+                                r#"{{"id":{id},"type":"event","event":{{"a":{{"sensor.room":{{"s":"{value}"}}}}}}}}"#
+                            )
+                            .into_bytes(),
+                        );
                     }
                     ha_subscriptions::Request::Unsubscribe { subscription: 2, .. } => {
                         assert!(self.navigated);
-                        self.push(br#"{"id":2,"type":"event","event":{"c":{"sensor.room":{"+":{"s":"18"}}}}}"#.to_vec());
+                        self.push(
+                            br#"{"id":2,"type":"event","event":{"c":{"sensor.room":{"+":{"s":"18"}}}}}"#.to_vec(),
+                        );
                         self.push(format!(r#"{{"id":{id},"type":"result","success":true}}"#).into_bytes());
                     }
                     _ => panic!("unexpected subscription request"),
@@ -3368,7 +5186,8 @@ fn folder_navigation_drops_old_shared_entity_updates() {
             }
             if matches!(request.get(1), Some(&ha_events::STATUS | &ha_events::READ | &ha_events::ACK)) {
                 let result = self.inbox.dispatch(Some(1), 1, Connection::Ready, request, response).ok_or(());
-                if request[1] == ha_events::ACK && self.inbox.is_empty()
+                if request[1] == ha_events::ACK
+                    && self.inbox.is_empty()
                     && let Some(message) = self.following.pop_front()
                 {
                     self.inbox.push(message).unwrap();
@@ -3390,8 +5209,15 @@ fn folder_navigation_drops_old_shared_entity_updates() {
     let grid = Grid::from_json(br#"[{"type":4,"title":"Open","navigate_target":1},{"type":1,"title":"Old room","sensor_entity":"sensor.room"}]"#).unwrap();
     let mut inbox = Inbox::default();
     inbox.clear().unwrap();
-    let mut transport = T { documents: Service::new(Memory), inbox, following: VecDeque::new(), next_request: 2,
-        navigated: false, text_start: None, steps: 0 };
+    let mut transport = T {
+        documents: Service::new(Memory),
+        inbox,
+        following: VecDeque::new(),
+        next_request: 2,
+        navigated: false,
+        text_start: None,
+        steps: 0,
+    };
     browse(&app, &mut transport, grid, true, |_| false).unwrap();
     let state = DRAW.lock().unwrap();
     let fresh = &state.texts[transport.text_start.unwrap()..];
@@ -3443,7 +5269,9 @@ mod dart_handoff {
         let mut state = STATE.lock().unwrap();
         let state = state.as_mut().unwrap();
         state.launches.push(path.into());
-        if state.launch_error != 0 { return state.launch_error; }
+        if state.launch_error != 0 {
+            return state.launch_error;
+        }
         state.running = true;
         state.frames_at_launch = DRAW.lock().unwrap().frames;
         42
@@ -3452,33 +5280,51 @@ mod dart_handoff {
         assert_eq!(pid, 42);
         let state = STATE.lock().unwrap();
         let state = state.as_ref().unwrap();
-        if state.status_error { Error::IO.0 } else if state.running { 0 } else { state.exit }
+        if state.status_error {
+            Error::IO.0
+        } else if state.running {
+            0
+        } else {
+            state.exit
+        }
     }
     unsafe extern "C" fn layer(foreground: u32) -> i32 {
         STATE.lock().unwrap().as_mut().unwrap().layers.push(foreground);
         0
     }
     static PROCESS: esp32os_app::raw::ProcessV1 = esp32os_app::raw::ProcessV1 {
-        version: 1, struct_size: core::mem::size_of::<esp32os_app::raw::ProcessV1>() as u32,
-        launch, status, window_layer: layer,
+        version: 1,
+        struct_size: core::mem::size_of::<esp32os_app::raw::ProcessV1>() as u32,
+        launch,
+        status,
+        window_layer: layer,
     };
     unsafe extern "C" fn interface(id: u32, version: u32, out: *mut *const c_void) -> i32 {
         if id == esp32os_app::CAP_PROCESS && version == 1 {
-            unsafe { out.write(core::ptr::from_ref(&PROCESS).cast()); }
+            unsafe {
+                out.write(core::ptr::from_ref(&PROCESS).cast());
+            }
             0
-        } else { unsafe { live_interface(id, version, out) } }
+        } else {
+            unsafe { live_interface(id, version, out) }
+        }
     }
 
     #[test]
     fn dart_launch_keeps_live_updates_without_overpainting_and_restores_folder() {
-        struct T { live: LiveTransport, step: usize }
+        struct T {
+            live: LiveTransport,
+            step: usize,
+        }
         impl Transport for T {
             type Error = ();
             fn exchange(&mut self, request: &[u8], response: &mut [u8]) -> core::result::Result<usize, ()> {
                 {
                     let mut state = STATE.lock().unwrap();
                     let state = state.as_mut().unwrap();
-                    if state.running { state.background_exchanges += 1; }
+                    if state.running {
+                        state.background_exchanges += 1;
+                    }
                 }
                 self.live.exchange(request, response)
             }
@@ -3491,10 +5337,15 @@ mod dart_handoff {
                     2..=4 => {
                         let mut state = STATE.lock().unwrap();
                         let state = state.as_mut().unwrap();
-                        assert_eq!(DRAW.lock().unwrap().frames, state.frames_at_launch,
-                            "parent redraws must not cover the running game");
+                        assert_eq!(
+                            DRAW.lock().unwrap().frames,
+                            state.frames_at_launch,
+                            "parent redraws must not cover the running game"
+                        );
                         state.status_error = self.step < 4;
-                        if self.step == 3 { return Ok(Event { kind: EVENT_REDRAW, ..Event::default() }); }
+                        if self.step == 3 {
+                            return Ok(Event { kind: EVENT_REDRAW, ..Event::default() });
+                        }
                         Some(button_base(0)?)
                     }
                     5 => {
@@ -3521,10 +5372,13 @@ mod dart_handoff {
         let mut api = live_api();
         api.get_interface = interface;
         let app = unsafe { App::from_raw(&api.font.base) }.unwrap();
-        let grid = Grid::from_json(br#"[
+        let grid = Grid::from_json(
+            br#"[
             {"type":20,"title":"Darts","col":0,"row":0},
             {"type":1,"entity_id":"sensor.room","col":1,"row":0}
-        ]"#).unwrap();
+        ]"#,
+        )
+        .unwrap();
         let mut transport = T { live: LiveTransport::new(), step: 0 };
         browse(&app, &mut transport, grid, true, |_| false).unwrap();
         let state = STATE.lock().unwrap();
@@ -3550,10 +5404,13 @@ mod dart_handoff {
                     Event { kind: EVENT_BUTTON, value: button_base(0).unwrap(), ..Event::default() },
                     Event { kind: EVENT_BUTTON, value: button_base(0).unwrap(), ..Event::default() },
                     Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() },
-                ], ..DrawState::default()
+                ],
+                ..DrawState::default()
             };
             let mut api = live_api();
-            if supported { api.get_interface = interface; }
+            if supported {
+                api.get_interface = interface;
+            }
             let app = unsafe { App::from_raw(&api.font.base) }.unwrap();
             let grid = Grid::from_json(br#"[{"type":20,"title":"Darts"}]"#).unwrap();
             browse(&app, &mut LiveTransport::new(), grid, false, |_| false).unwrap();
@@ -3596,35 +5453,57 @@ mod gallery_lifecycle {
         let mut state = STATE.lock().unwrap();
         let state = state.as_mut().unwrap();
         state.launches.push((core::str::from_utf8(path).unwrap().into(), args.into()));
-        if args == "--fullscreen-worker" && state.fail_fullscreen_launch { return Error::IO.0; }
-        if args == "--fullscreen-worker" { 43 } else { 42 }
+        if matches!(args, "--fullscreen-worker" | "--lvgl-fullscreen-worker") && state.fail_fullscreen_launch {
+            return Error::IO.0;
+        }
+        if matches!(args, "--fullscreen-worker" | "--lvgl-fullscreen-worker") { 43 } else { 42 }
     }
     unsafe extern "C" fn status(pid: u32) -> i32 {
         let state = STATE.lock().unwrap();
         let state = state.as_ref().unwrap();
-        if pid == 43 && state.status_error { Error::IO.0 }
-        else { i32::from(pid == 43 && state.fullscreen_exited) }
+        if pid == 43 && state.status_error { Error::IO.0 } else { i32::from(pid == 43 && state.fullscreen_exited) }
     }
     unsafe extern "C" fn layer(foreground: u32) -> i32 {
         STATE.lock().unwrap().as_mut().unwrap().layers.push(foreground);
         0
     }
     static PROCESS: ProcessV1 = ProcessV1 {
-        version: 1, struct_size: core::mem::size_of::<ProcessV1>() as u32, launch, status, window_layer: layer,
+        version: 1,
+        struct_size: core::mem::size_of::<ProcessV1>() as u32,
+        launch,
+        status,
+        window_layer: layer,
     };
-    unsafe extern "C" fn sleep(_: u32) -> i32 { 0 }
+    unsafe extern "C" fn sleep(_: u32) -> i32 {
+        0
+    }
     static CLOCK_V2: ClockV2 = ClockV2 {
-        version: 2, struct_size: core::mem::size_of::<ClockV2>() as u32, monotonic_ns: live_monotonic_ns, sleep_ms: sleep,
+        version: 2,
+        struct_size: core::mem::size_of::<ClockV2>() as u32,
+        monotonic_ns: live_monotonic_ns,
+        sleep_ms: sleep,
     };
-    unsafe extern "C" fn publish(_: *const u8, _: u32, _: u32) -> i32 { 0 }
-    unsafe extern "C" fn unpublish() -> i32 { 0 }
-    unsafe extern "C" fn discover(_: *const u8, _: u32, _: u32, _: *mut u32) -> i32 { Error::UNSUPPORTED.0 }
-    unsafe extern "C" fn request(_: u32, _: u32, _: u32, _: *const u8, _: u32) -> i32 { Error::UNSUPPORTED.0 }
-    unsafe extern "C" fn reply(_: u32, _: u32, _: *const u8, _: u32) -> i32 { Error::UNSUPPORTED.0 }
+    unsafe extern "C" fn publish(_: *const u8, _: u32, _: u32) -> i32 {
+        0
+    }
+    unsafe extern "C" fn unpublish() -> i32 {
+        0
+    }
+    unsafe extern "C" fn discover(_: *const u8, _: u32, _: u32, _: *mut u32) -> i32 {
+        Error::UNSUPPORTED.0
+    }
+    unsafe extern "C" fn request(_: u32, _: u32, _: u32, _: *const u8, _: u32) -> i32 {
+        Error::UNSUPPORTED.0
+    }
+    unsafe extern "C" fn reply(_: u32, _: u32, _: *const u8, _: u32) -> i32 {
+        Error::UNSUPPORTED.0
+    }
     unsafe extern "C" fn send(peer: u32, data: *const u8, length: u32) -> i32 {
         let mut state = STATE.lock().unwrap();
         let state = state.as_mut().unwrap();
-        if core::mem::take(&mut state.busy_once) { return Error::BUSY.0; }
+        if core::mem::take(&mut state.busy_once) {
+            return Error::BUSY.0;
+        }
         state.destinations.push(peer);
         state.outgoing.push(unsafe { core::slice::from_raw_parts(data, length as usize) }.to_vec());
         0
@@ -3638,21 +5517,40 @@ mod gallery_lifecycle {
         }
         0
     }
-    unsafe extern "C" fn cancel(_: u32) -> i32 { 0 }
+    unsafe extern "C" fn cancel(_: u32) -> i32 {
+        0
+    }
     unsafe extern "C" fn watch(peer: u32) -> i32 {
         STATE.lock().unwrap().as_mut().unwrap().watched.push(peer);
         0
     }
     static IPC_V1: IpcV1 = IpcV1 {
-        version: 1, struct_size: core::mem::size_of::<IpcV1>() as u32,
-        publish, unpublish, discover, request, reply, event: send, receive, cancel,
+        version: 1,
+        struct_size: core::mem::size_of::<IpcV1>() as u32,
+        publish,
+        unpublish,
+        discover,
+        request,
+        reply,
+        event: send,
+        receive,
+        cancel,
     };
     static IPC_V2: IpcV2 = IpcV2 {
         base: IpcV1 {
-            version: 2, struct_size: core::mem::size_of::<IpcV2>() as u32,
-            publish, unpublish, discover, request, reply, event: send, receive, cancel,
+            version: 2,
+            struct_size: core::mem::size_of::<IpcV2>() as u32,
+            publish,
+            unpublish,
+            discover,
+            request,
+            reply,
+            event: send,
+            receive,
+            cancel,
         },
-        watch, unwatch: watch,
+        watch,
+        unwatch: watch,
     };
     unsafe extern "C" fn interface(id: u32, version: u32, out: *mut *const c_void) -> i32 {
         let value = match (id, version) {
@@ -3662,17 +5560,22 @@ mod gallery_lifecycle {
             (esp32os_app::CAP_PROCESS, 1) => core::ptr::from_ref(&PROCESS).cast(),
             _ => return Error::UNSUPPORTED.0,
         };
-        unsafe { out.write(value); }
+        unsafe {
+            out.write(value);
+        }
         0
     }
 
     fn incoming_from(peer: u32, data: Vec<u8>) {
         STATE.lock().unwrap().as_mut().unwrap().incoming.push_back((
-            IpcMessage { kind: esp32os_app::IPC_EVENT, peer, length: data.len() as u32, ..IpcMessage::default() }, data,
+            IpcMessage { kind: esp32os_app::IPC_EVENT, peer, length: data.len() as u32, ..IpcMessage::default() },
+            data,
         ));
     }
 
-    fn incoming(data: Vec<u8>) { incoming_from(42, data); }
+    fn incoming(data: Vec<u8>) {
+        incoming_from(42, data);
+    }
 
     #[test]
     fn camera_launches_its_own_workers_and_restores_the_desktop_and_preview_after_fullscreen() {
@@ -3682,41 +5585,93 @@ mod gallery_lifecycle {
         let mut api = live_api();
         api.get_interface = interface;
         let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
-        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
-            close: false, ui: VecDeque::new(), service_peer: 9, live_changed: false, wake_enabled: false,
-            previews: gallery_preview::Previews::new(256 * 1024), preview_changed: false,
-            worker: None, camera_worker: None, gallery_notice: None, worker_exited: None, selection: None, fullscreen: None,
-        }).unwrap();
+        let mut transport = DocumentTransport::new(
+            &app,
+            9,
+            1,
+            5_000,
+            PendingEvents {
+                close: false,
+                ui: VecDeque::new(),
+                service_peer: 9,
+                lvgl_peer: None,
+                popup_scene: None,
+                live_changed: false,
+                wake_enabled: false,
+                previews: gallery_preview::Previews::new(256 * 1024),
+                preview_changed: false,
+                worker: None,
+                camera_worker: None,
+                gallery_notice: None,
+                worker_exited: None,
+                selection: None,
+                fullscreen: None,
+            },
+        )
+        .unwrap();
         let grid = Grid::from_json(br#"[{"type":18,"entity_id":"camera.front","col":0,"row":0}]"#).unwrap();
         transport.configure_previews(&app, &grid, 1280, 800).unwrap();
         assert!(transport.events().worker.is_none());
-        assert_eq!(STATE.lock().unwrap().as_ref().unwrap().launches,
-            [("/sys/apps/hati-camera.eapp".into(), "--preview-worker".into())]);
+        assert_eq!(
+            STATE.lock().unwrap().as_ref().unwrap().launches,
+            [("/sys/apps/hati-camera.eapp".into(), "--preview-worker".into())]
+        );
         let mut bytes = [0; esp32os_app::IPC_MAX_PAYLOAD];
         let size = gallery_worker::encode(GalleryMessage::Ready, &mut bytes).unwrap();
         incoming(bytes[..size].to_vec());
         transport.poll_previews(&app).unwrap();
-        assert!(matches!(gallery_worker::decode(STATE.lock().unwrap().as_ref().unwrap().outgoing.last().unwrap()),
-            Some(GalleryMessage::StartHa { interval: 2, source: gallery::Source::ImageEntity("camera.front"), .. })));
+        assert!(matches!(
+            gallery_worker::decode(STATE.lock().unwrap().as_ref().unwrap().outgoing.last().unwrap()),
+            Some(GalleryMessage::StartHa { interval: 2, source: gallery::Source::ImageEntity("camera.front"), .. })
+        ));
         transport.open_preview(0).unwrap();
         transport.poll_previews(&app).unwrap();
         let size = gallery_worker::encode(GalleryMessage::Selection { generation: 1, index: 0 }, &mut bytes).unwrap();
         incoming(bytes[..size].to_vec());
         transport.poll_previews(&app).unwrap();
-        assert_eq!(STATE.lock().unwrap().as_ref().unwrap().launches.last().unwrap(),
-            &("/sys/apps/hati-camera.eapp".into(), "--fullscreen-worker".into()));
+        assert_eq!(
+            STATE.lock().unwrap().as_ref().unwrap().launches.last().unwrap(),
+            &("/sys/apps/hati-camera.eapp".into(), "--lvgl-fullscreen-worker".into())
+        );
         let size = gallery_worker::encode(GalleryMessage::Ready, &mut bytes).unwrap();
         incoming_from(43, bytes[..size].to_vec());
         transport.poll_previews(&app).unwrap();
         transport.poll_previews(&app).unwrap();
-        assert!(matches!(gallery_worker::decode(STATE.lock().unwrap().as_ref().unwrap().outgoing.last().unwrap()),
-            Some(GalleryMessage::FullscreenHa { interval: 2, source: gallery::Source::ImageEntity("camera.front"), .. })));
+        assert!(matches!(
+            gallery_worker::decode(STATE.lock().unwrap().as_ref().unwrap().outgoing.last().unwrap()),
+            Some(GalleryMessage::FullscreenHa {
+                interval: 2,
+                source: gallery::Source::ImageEntity("camera.front"),
+                ..
+            })
+        ));
         STATE.lock().unwrap().as_mut().unwrap().fullscreen_exited = true;
         transport.poll_previews(&app).unwrap();
         assert!(!transport.fullscreen_active());
         assert_eq!(STATE.lock().unwrap().as_ref().unwrap().layers, [0, 1]);
-        assert_eq!(gallery_worker::decode(STATE.lock().unwrap().as_ref().unwrap().outgoing.last().unwrap()),
-            Some(GalleryMessage::Resume { generation: 1, index: 0 }));
+        assert_eq!(
+            gallery_worker::decode(STATE.lock().unwrap().as_ref().unwrap().outgoing.last().unwrap()),
+            Some(GalleryMessage::Resume { generation: 1, index: 0 })
+        );
+        STATE.lock().unwrap().as_mut().unwrap().fullscreen_exited = false;
+        transport.open_preview(0).unwrap();
+        transport.poll_previews(&app).unwrap();
+        let size = gallery_worker::encode(GalleryMessage::Selection { generation: 1, index: 0 }, &mut bytes).unwrap();
+        incoming(bytes[..size].to_vec());
+        transport.poll_previews(&app).unwrap();
+        assert_eq!(
+            STATE.lock().unwrap().as_ref().unwrap().launches.last().unwrap(),
+            &("/sys/apps/hati-camera.eapp".into(), "--lvgl-fullscreen-worker".into())
+        );
+        assert!(transport.fullscreen_active());
+        let size = gallery_worker::encode(GalleryMessage::Ready, &mut bytes).unwrap();
+        incoming_from(43, bytes[..size].to_vec());
+        transport.poll_previews(&app).unwrap();
+        transport.poll_previews(&app).unwrap();
+        STATE.lock().unwrap().as_mut().unwrap().fullscreen_exited = true;
+        transport.poll_previews(&app).unwrap();
+        assert!(!transport.fullscreen_active());
+        assert_eq!(STATE.lock().unwrap().as_ref().unwrap().layers, [0, 1, 0, 1]);
     }
 
     #[test]
@@ -3727,15 +5682,36 @@ mod gallery_lifecycle {
         let mut api = live_api();
         api.get_interface = interface;
         let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
-        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
-            close: false, ui: VecDeque::new(), service_peer: 9, live_changed: false, wake_enabled: false,
-            previews: gallery_preview::Previews::new(256 * 1024), preview_changed: false,
-            worker: None, camera_worker: None, gallery_notice: None, worker_exited: None, selection: None, fullscreen: None,
-        }).unwrap();
+        let mut transport = DocumentTransport::new(
+            &app,
+            9,
+            1,
+            5_000,
+            PendingEvents {
+                close: false,
+                ui: VecDeque::new(),
+                service_peer: 9,
+                lvgl_peer: None,
+                popup_scene: None,
+                live_changed: false,
+                wake_enabled: false,
+                previews: gallery_preview::Previews::new(256 * 1024),
+                preview_changed: false,
+                worker: None,
+                camera_worker: None,
+                gallery_notice: None,
+                worker_exited: None,
+                selection: None,
+                fullscreen: None,
+            },
+        )
+        .unwrap();
         let grid = Grid::from_json(br#"[{"type":22,"gallery_path":"photos","col":0,"row":0}]"#).unwrap();
         transport.configure_previews(&app, &grid, 1280, 728).unwrap();
-        assert_eq!(STATE.lock().unwrap().as_ref().unwrap().launches,
-            [("/sys/apps/hati-gallery.eapp".into(), "--preview-worker".into())]);
+        assert_eq!(
+            STATE.lock().unwrap().as_ref().unwrap().launches,
+            [("/sys/apps/hati-gallery.eapp".into(), "--preview-worker".into())]
+        );
         incoming_from(99, vec![0xff]);
         transport.poll_previews(&app).unwrap();
         assert!(!transport.events().worker.as_ref().unwrap().ready);
@@ -3747,11 +5723,15 @@ mod gallery_lifecycle {
         assert!(STATE.lock().unwrap().as_ref().unwrap().outgoing.is_empty());
         assert!(!transport.poll_previews(&app).unwrap());
         let sent = STATE.lock().unwrap().as_ref().unwrap().outgoing[0].clone();
-        let GalleryMessage::StartSd { generation, folder, .. } = gallery_worker::decode(&sent).unwrap() else { panic!("missing start") };
+        let GalleryMessage::StartSd { generation, folder, .. } = gallery_worker::decode(&sent).unwrap() else {
+            panic!("missing start")
+        };
         assert_eq!(folder, "photos");
         assert_eq!(STATE.lock().unwrap().as_ref().unwrap().watched, [42]);
         let frame = Frame { generation, sequence: 1, width: 2, height: 1 };
-        for request in [Request::Begin(frame), Request::Write { frame, offset: 0, data: &[1, 2, 3, 4] }, Request::Publish(frame)] {
+        for request in
+            [Request::Begin(frame), Request::Write { frame, offset: 0, data: &[1, 2, 3, 4] }, Request::Publish(frame)]
+        {
             let mut bytes = vec![0; esp32os_app::IPC_MAX_PAYLOAD];
             let len = gallery_frame::encode(&request, &mut bytes).unwrap();
             bytes.truncate(len);
@@ -3764,7 +5744,8 @@ mod gallery_lifecycle {
         let sent = STATE.lock().unwrap().as_ref().unwrap().outgoing.last().unwrap().clone();
         assert_eq!(gallery_worker::decode(&sent), Some(GalleryMessage::Open { generation }));
         let mut bytes = vec![0; esp32os_app::IPC_MAX_PAYLOAD];
-        let len = gallery_worker::encode(GalleryMessage::Failure { generation, error: Error::IO.0 }, &mut bytes).unwrap();
+        let len =
+            gallery_worker::encode(GalleryMessage::Failure { generation, error: Error::IO.0 }, &mut bytes).unwrap();
         bytes.truncate(len);
         incoming(bytes);
         transport.poll_previews(&app).unwrap();
@@ -3775,6 +5756,10 @@ mod gallery_lifecycle {
         incoming(bytes);
         transport.poll_previews(&app).unwrap();
         assert!(transport.fullscreen_active());
+        assert_eq!(
+            STATE.lock().unwrap().as_ref().unwrap().launches.last().unwrap(),
+            &("/sys/apps/hati-gallery.eapp".into(), "--lvgl-fullscreen-worker".into())
+        );
         let mut bytes = vec![0; esp32os_app::IPC_MAX_PAYLOAD];
         let len = gallery_worker::encode(GalleryMessage::Ready, &mut bytes).unwrap();
         bytes.truncate(len);
@@ -3804,7 +5789,10 @@ mod gallery_lifecycle {
             let state = STATE.lock().unwrap();
             let state = state.as_ref().unwrap();
             assert_eq!(state.layers, [0, 1]);
-            assert_eq!(gallery_worker::decode(state.outgoing.last().unwrap()), Some(GalleryMessage::Resume { generation, index: 1 }));
+            assert_eq!(
+                gallery_worker::decode(state.outgoing.last().unwrap()),
+                Some(GalleryMessage::Resume { generation, index: 1 })
+            );
         }
         STATE.lock().unwrap().as_mut().unwrap().fail_fullscreen_launch = true;
         transport.open_preview(0).unwrap();
@@ -3819,22 +5807,30 @@ mod gallery_lifecycle {
             let state = STATE.lock().unwrap();
             let state = state.as_ref().unwrap();
             assert_eq!(state.layers, [0, 1, 0, 1]);
-            assert_eq!(gallery_worker::decode(state.outgoing.last().unwrap()), Some(GalleryMessage::Resume { generation, index: 1 }));
+            assert_eq!(
+                gallery_worker::decode(state.outgoing.last().unwrap()),
+                Some(GalleryMessage::Resume { generation, index: 1 })
+            );
         }
         transport.open_preview(0).unwrap();
         transport.poll_previews(&app).unwrap();
         let mut queued_selection = vec![0; esp32os_app::IPC_MAX_PAYLOAD];
-        let len = gallery_worker::encode(GalleryMessage::Selection { generation, index: 0 }, &mut queued_selection).unwrap();
+        let len =
+            gallery_worker::encode(GalleryMessage::Selection { generation, index: 0 }, &mut queued_selection).unwrap();
         queued_selection.truncate(len);
-        transport.events_mut().ipc(
-            IpcMessage { kind: esp32os_app::IPC_EVENT, peer: 42, length: len as u32, ..IpcMessage::default() },
-            &queued_selection,
-        ).unwrap();
+        transport
+            .events_mut()
+            .ipc(
+                IpcMessage { kind: esp32os_app::IPC_EVENT, peer: 42, length: len as u32, ..IpcMessage::default() },
+                &queued_selection,
+            )
+            .unwrap();
         assert!(transport.events().selection.is_some());
         let empty = Grid::from_json(br#"[]"#).unwrap();
         transport.configure_previews(&app, &empty, 1280, 728).unwrap();
         let mut stale_selection = vec![0; esp32os_app::IPC_MAX_PAYLOAD];
-        let len = gallery_worker::encode(GalleryMessage::Selection { generation, index: 0 }, &mut stale_selection).unwrap();
+        let len =
+            gallery_worker::encode(GalleryMessage::Selection { generation, index: 0 }, &mut stale_selection).unwrap();
         stale_selection.truncate(len);
         incoming(stale_selection);
         let mut stale = vec![0; esp32os_app::IPC_MAX_PAYLOAD];
@@ -3857,13 +5853,42 @@ mod gallery_lifecycle {
         let mut api = live_api();
         api.get_interface = interface;
         let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
-        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
-            close: false, ui: VecDeque::new(), service_peer: 9, live_changed: false, wake_enabled: false,
-            previews: gallery_preview::Previews::new(256 * 1024), preview_changed: false,
-            worker: None, camera_worker: None, gallery_notice: None, worker_exited: None, selection: None,
-            fullscreen: Some(Fullscreen { pid: 43, worker_pid: 7, generation: 1, index: 0, ready: true, watched: true,
-                started: false, acknowledge: false, exited: false, failed: false, status_error: false }),
-        }).unwrap();
+        let mut transport = DocumentTransport::new(
+            &app,
+            9,
+            1,
+            5_000,
+            PendingEvents {
+                close: false,
+                ui: VecDeque::new(),
+                service_peer: 9,
+                lvgl_peer: None,
+                popup_scene: None,
+                live_changed: false,
+                wake_enabled: false,
+                previews: gallery_preview::Previews::new(256 * 1024),
+                preview_changed: false,
+                worker: None,
+                camera_worker: None,
+                gallery_notice: None,
+                worker_exited: None,
+                selection: None,
+                fullscreen: Some(Fullscreen {
+                    pid: 43,
+                    worker_pid: 7,
+                    generation: 1,
+                    index: 0,
+                    ready: true,
+                    watched: true,
+                    started: false,
+                    acknowledge: false,
+                    exited: false,
+                    failed: false,
+                    status_error: false,
+                }),
+            },
+        )
+        .unwrap();
         transport.poll_previews(&app).unwrap();
         assert!(transport.events().fullscreen.as_ref().unwrap().failed);
         {

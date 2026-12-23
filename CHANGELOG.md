@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Native apps:** optional embedded PNG icons and titles add opt-in desktop shortcuts, with refresh through Storage apps; existing apps and background services remain unchanged.
+- **HATi shortcuts:** Panel (formerly Desktop), Gallery, Camera and Admin are packaged with desktop icons; the built-in HATi icon has been removed. Standalone Camera discovers Home Assistant camera entities through Services and opens a paginated picker.
 - **LCD-X display:** reduced scanout framebuffers from three to two, saving 2,048,000 bytes of PSRAM at native resolution. Other boards retain three framebuffers.
 - **HATi Camera:** separate Rust Eapp for Camera tile JPEG previews and fullscreen viewing, refreshed every two seconds through the shared Home Assistant Services connection. Reuses the bounded media engine; no MJPEG/RTSP streaming or automatic deployment.
 - **Native apps:** raised the loaded-image cap from 256 KiB to 320 KiB for the Camera-enabled Desktop. The 512 KiB file cap, PSRAM reserve and per-app heap defaults remain unchanged; only the actual image size is allocated.

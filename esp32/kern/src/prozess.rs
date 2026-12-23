@@ -1215,6 +1215,7 @@ pub fn aufraeumen() {
             crate::netz::prozess_ende(p.pid);
             crate::native_ipc::process_end(p.pid);
             crate::native_font_cache::process_end(p.pid);
+            crate::native_image_buffer::process_end(p.pid);
             crate::native_storage::process_end(p.pid);
             crate::native_sd_media::process_end(p.pid);
             crate::native_https::process_end(p.pid);

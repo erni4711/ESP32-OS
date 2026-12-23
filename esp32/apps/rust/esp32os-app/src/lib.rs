@@ -1,16 +1,16 @@
 //! Freestanding Rust apps for ESP32-OS's ABI-1 native loader.
 #![no_std]
 
-pub mod raw;
 mod allocator;
-pub use allocator::AppAllocator;
+pub mod raw;
 #[cfg(feature = "allocation-stats")]
 pub use allocator::AllocationStats;
+pub use allocator::AppAllocator;
 pub use esp32os_http_wire as http_wire;
 pub use raw::Event;
-pub use raw::IpcMessage;
 pub use raw::FontInfo;
 pub use raw::HttpsRequest;
+pub use raw::IpcMessage;
 
 pub const ABI_VERSION: u32 = 1;
 pub const WAIT_FOREVER: u32 = u32::MAX;
@@ -35,6 +35,9 @@ pub const CAP_DEVICE: u32 = 11;
 pub const CAP_RGB565: u32 = 12;
 pub const CAP_AUDIO: u32 = 16;
 pub const CAP_PARTIAL_REDRAW: u32 = 17;
+pub const CAP_IMAGE_BUFFER: u32 = 18;
+pub const CAP_HARDWARE_JPEG: u32 = 19;
+pub const CAP_SINGLE_FRAMEBUFFER: u32 = 20;
 pub const CAP_HTTPS_LISTENER: u32 = 13;
 pub const CAP_SD_MEDIA: u32 = 14;
 pub const CAP_TEMP_MEDIA: u32 = 15;
@@ -93,6 +96,53 @@ fn interface<T>(base: &raw::Api, id: u32, version: u32) -> Result<&T> {
     Ok(unsafe { &*pointer })
 }
 
+pub struct ImageBuffer<'a> {
+    api: &'a raw::ImageBufferV1,
+    pointer: *mut u32,
+    pixels: usize,
+}
+
+pub struct HardwareJpeg<'a> {
+    api: &'a raw::HardwareJpegV1,
+}
+
+impl HardwareJpeg<'_> {
+    pub fn decode(&self, bytes: &[u8], pixels: &mut [u32], width: u32, height: u32) -> Result<()> {
+        let count = width.checked_mul(height).ok_or(Error::INVALID)?;
+        if usize::try_from(count).ok() != Some(pixels.len()) {
+            return Err(Error::INVALID);
+        }
+        checked(unsafe {
+            (self.api.decode)(bytes.as_ptr(), length(bytes.len())?, pixels.as_mut_ptr(), count, width, height)
+        })
+        .map(|_| ())
+    }
+}
+
+impl core::ops::Deref for ImageBuffer<'_> {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        // SAFETY: the kernel owns this initialized allocation until release.
+        unsafe { core::slice::from_raw_parts(self.pointer, self.pixels) }
+    }
+}
+
+impl core::ops::DerefMut for ImageBuffer<'_> {
+    fn deref_mut(&mut self) -> &mut [u32] {
+        // SAFETY: the allocation is uniquely borrowed for this call.
+        unsafe { core::slice::from_raw_parts_mut(self.pointer, self.pixels) }
+    }
+}
+
+impl Drop for ImageBuffer<'_> {
+    fn drop(&mut self) {
+        // The kernel logs invalid releases and reclaims outstanding buffers on exit.
+        unsafe {
+            (self.api.release)(self.pointer.cast());
+        }
+    }
+}
+
 pub struct App<'a> {
     api: &'a raw::Api,
 }
@@ -122,6 +172,10 @@ impl<'a> App<'a> {
         Ok(Self { api: unsafe { &*api } })
     }
 
+    pub fn raw_api(&self) -> &raw::Api {
+        self.api
+    }
+
     pub fn window(&self, x: i32, y: i32, width: u32, height: u32, title: &str) -> Result<()> {
         checked(unsafe { (self.api.window)(x, y, width, height, title.as_ptr(), length(title.len())?) }).map(|_| ())
     }
@@ -144,8 +198,16 @@ impl<'a> App<'a> {
     /// Finish with `redraw(false)`. Older firmware returns `UNSUPPORTED`.
     pub fn redraw_partial(&self) -> Result<()> {
         let api: &raw::PartialRedrawV1 = interface(self.api, CAP_PARTIAL_REDRAW, 1)?;
-        if checked(unsafe { (api.begin)() })? != 0 { return Err(Error::INVALID); }
+        if checked(unsafe { (api.begin)() })? != 0 {
+            return Err(Error::INVALID);
+        }
         Ok(())
+    }
+
+    /// Opt this window into experimental single-framebuffer drawing.
+    pub fn single_framebuffer(&self) -> Result<()> {
+        let api: &raw::SingleFramebufferV1 = interface(self.api, CAP_SINGLE_FRAMEBUFFER, 1)?;
+        checked(unsafe { (api.enable)() }).map(|_| ())
     }
 
     pub fn rectangle(&self, x: i32, y: i32, width: u32, height: u32, color: u32) -> Result<()> {
@@ -219,31 +281,63 @@ impl<'a> App<'a> {
         Ok(AtomicStorage { api: interface(self.api, CAP_ATOMIC_STORAGE, 1)? })
     }
 
+    pub fn image_buffer(&self, pixels: usize) -> Result<ImageBuffer<'_>> {
+        let api: &raw::ImageBufferV1 = interface(self.api, CAP_IMAGE_BUFFER, 1)?;
+        let bytes = pixels.checked_mul(core::mem::size_of::<u32>()).ok_or(Error::MEDIA_TOO_LARGE)?;
+        let bytes = u32::try_from(bytes).map_err(|_| Error::MEDIA_TOO_LARGE)?;
+        if bytes == 0 {
+            return Err(Error::INVALID);
+        }
+        let pointer = unsafe { (api.allocate)(bytes) }.cast::<u32>();
+        if pointer.is_null() {
+            return Err(Error(-30));
+        }
+        if !pointer.is_aligned() {
+            unsafe {
+                (api.release)(pointer.cast());
+            }
+            return Err(Error::INVALID);
+        }
+        Ok(ImageBuffer { api, pointer, pixels })
+    }
+
+    pub fn hardware_jpeg(&self) -> Result<HardwareJpeg<'_>> {
+        Ok(HardwareJpeg { api: interface(self.api, CAP_HARDWARE_JPEG, 1)? })
+    }
+
     pub fn open_sd_media(&self, path: &str) -> Result<SdMediaFolder<'_>> {
         let api: &raw::SdMediaV1 = interface(self.api, CAP_SD_MEDIA, 1)?;
         let handle = checked(unsafe { (api.open)(path.as_ptr(), length(path.len())?) })?;
-        if handle == 0 { return Err(Error::INVALID); }
+        if handle == 0 {
+            return Err(Error::INVALID);
+        }
         Ok(SdMediaFolder { api, handle: handle as u32 })
     }
 
     pub fn open_sd_directories(&self, path: &str) -> Result<SdMediaFolder<'_>> {
         let api: &raw::SdMediaV2 = interface(self.api, CAP_SD_MEDIA, 2)?;
         let handle = checked(unsafe { (api.open_directories)(path.as_ptr(), length(path.len())?) })?;
-        if handle == 0 { return Err(Error::INVALID); }
+        if handle == 0 {
+            return Err(Error::INVALID);
+        }
         Ok(SdMediaFolder { api: &api.base, handle: handle as u32 })
     }
 
     pub fn create_temp_media(&self, max_bytes: u32) -> Result<TempMedia<'_>> {
         let api: &raw::TempMediaV1 = interface(self.api, CAP_TEMP_MEDIA, 1)?;
         let handle = checked(unsafe { (api.create)(max_bytes) })?;
-        if handle == 0 { return Err(Error::INVALID); }
+        if handle == 0 {
+            return Err(Error::INVALID);
+        }
         Ok(TempMedia { api, handle: handle as u32, offset: 0 })
     }
 
     pub fn claim_storage(&self, name: &str) -> Result<NamedStorage<'_>> {
         let api: &raw::NamedStorageV1 = interface(self.api, CAP_NAMED_STORAGE, 1)?;
         let handle = checked(unsafe { (api.claim)(name.as_ptr(), length(name.len())?) })?;
-        if handle == 0 { return Err(Error::INVALID); }
+        if handle == 0 {
+            return Err(Error::INVALID);
+        }
         Ok(NamedStorage { api, base: self.api, handle: handle as u32 })
     }
 
@@ -258,7 +352,9 @@ impl<'a> App<'a> {
     pub fn draw_rgb565(&self, x: i32, y: i32, width: u32, height: u32, pixels: &[u8]) -> Result<()> {
         let api: &raw::Rgb565V1 = interface(self.api, CAP_RGB565, 1)?;
         let status = checked(unsafe { (api.draw)(x, y, width, height, pixels.as_ptr(), length(pixels.len())?) })?;
-        if status != 0 { return Err(Error::INVALID); }
+        if status != 0 {
+            return Err(Error::INVALID);
+        }
         Ok(())
     }
 
@@ -277,8 +373,11 @@ impl<'a> App<'a> {
 
     pub fn text_websocket(&self, url: &str, ca: &[u8]) -> Result<TextWebSocket<'_>> {
         let api: &raw::TextWebSocketV1 = interface(self.api, CAP_TEXT_WEBSOCKET, 1)?;
-        let handle = checked(unsafe { (api.connect)(url.as_ptr(), length(url.len())?, ca.as_ptr(), length(ca.len())?) })?;
-        if handle == 0 { return Err(Error::INVALID); }
+        let handle =
+            checked(unsafe { (api.connect)(url.as_ptr(), length(url.len())?, ca.as_ptr(), length(ca.len())?) })?;
+        if handle == 0 {
+            return Err(Error::INVALID);
+        }
         Ok(TextWebSocket { api, handle: handle as u32 })
     }
 
@@ -289,53 +388,107 @@ impl<'a> App<'a> {
         let handle = checked(unsafe {
             (api.start)(url.as_ptr(), length(url.len())?, ca.as_ptr(), length(ca.len())?, timeout_ms)
         })?;
-        if handle == 0 { return Err(Error::INVALID); }
+        if handle == 0 {
+            return Err(Error::INVALID);
+        }
         Ok(AsyncTextWebSocket { api, handle: handle as u32 })
     }
 
     /// The named slot remains reserved until the OS worker and socket destructor exit.
     pub fn exclusive_async_text_websocket(
-        &self, key: &str, url: &str, ca: &[u8], timeout_ms: u32,
+        &self,
+        key: &str,
+        url: &str,
+        ca: &[u8],
+        timeout_ms: u32,
     ) -> Result<AsyncTextWebSocket<'_>> {
         let api: &raw::TextWebSocketV3 = interface(self.api, CAP_TEXT_WEBSOCKET, 3)?;
         let handle = checked(unsafe {
-            (api.start_exclusive)(key.as_ptr(), length(key.len())?, url.as_ptr(), length(url.len())?,
-                ca.as_ptr(), length(ca.len())?, timeout_ms)
+            (api.start_exclusive)(
+                key.as_ptr(),
+                length(key.len())?,
+                url.as_ptr(),
+                length(url.len())?,
+                ca.as_ptr(),
+                length(ca.len())?,
+                timeout_ms,
+            )
         })?;
-        if handle == 0 { return Err(Error::INVALID); }
+        if handle == 0 {
+            return Err(Error::INVALID);
+        }
         Ok(AsyncTextWebSocket { api: &api.base, handle: handle as u32 })
     }
 
     /// Experimental exclusive socket with a bounded host-owned receive buffer.
     pub fn bounded_async_text_websocket(
-        &self, key: &str, url: &str, ca: &[u8], timeout_ms: u32, capacity: u32,
+        &self,
+        key: &str,
+        url: &str,
+        ca: &[u8],
+        timeout_ms: u32,
+        capacity: u32,
     ) -> Result<BoundedAsyncTextWebSocket<'_>> {
-        if !(32 * 1024..=1024 * 1024).contains(&capacity) { return Err(Error::INVALID); }
+        if !(32 * 1024..=1024 * 1024).contains(&capacity) {
+            return Err(Error::INVALID);
+        }
         let api: &raw::TextWebSocketV4 = interface(self.api, CAP_TEXT_WEBSOCKET, 4)?;
         let handle = checked(unsafe {
-            (api.start_bounded)(key.as_ptr(), length(key.len())?, url.as_ptr(), length(url.len())?,
-                ca.as_ptr(), length(ca.len())?, timeout_ms, capacity)
+            (api.start_bounded)(
+                key.as_ptr(),
+                length(key.len())?,
+                url.as_ptr(),
+                length(url.len())?,
+                ca.as_ptr(),
+                length(ca.len())?,
+                timeout_ms,
+                capacity,
+            )
         })?;
-        if handle == 0 { return Err(Error::INVALID); }
+        if handle == 0 {
+            return Err(Error::INVALID);
+        }
         Ok(BoundedAsyncTextWebSocket {
-            socket: AsyncTextWebSocket { api: &api.base.base, handle: handle as u32 }, api, capacity, resize: None,
+            socket: AsyncTextWebSocket { api: &api.base.base, handle: handle as u32 },
+            api,
+            capacity,
+            resize: None,
         })
     }
 
     /// Experimental exclusive socket whose host receive buffer can be resized.
     pub fn resizable_async_text_websocket(
-        &self, key: &str, url: &str, ca: &[u8], timeout_ms: u32, capacity: u32,
+        &self,
+        key: &str,
+        url: &str,
+        ca: &[u8],
+        timeout_ms: u32,
+        capacity: u32,
     ) -> Result<BoundedAsyncTextWebSocket<'_>> {
-        if !(32 * 1024..=1024 * 1024).contains(&capacity) { return Err(Error::INVALID); }
+        if !(32 * 1024..=1024 * 1024).contains(&capacity) {
+            return Err(Error::INVALID);
+        }
         let api: &raw::TextWebSocketV5 = interface(self.api, CAP_TEXT_WEBSOCKET, 5)?;
         let handle = checked(unsafe {
-            (api.base.start_bounded)(key.as_ptr(), length(key.len())?, url.as_ptr(), length(url.len())?,
-                ca.as_ptr(), length(ca.len())?, timeout_ms, capacity)
+            (api.base.start_bounded)(
+                key.as_ptr(),
+                length(key.len())?,
+                url.as_ptr(),
+                length(url.len())?,
+                ca.as_ptr(),
+                length(ca.len())?,
+                timeout_ms,
+                capacity,
+            )
         })?;
-        if handle == 0 { return Err(Error::INVALID); }
+        if handle == 0 {
+            return Err(Error::INVALID);
+        }
         Ok(BoundedAsyncTextWebSocket {
             socket: AsyncTextWebSocket { api: &api.base.base.base, handle: handle as u32 },
-            api: &api.base, capacity: 1024 * 1024, resize: Some(api),
+            api: &api.base,
+            capacity: 1024 * 1024,
+            resize: Some(api),
         })
     }
 
@@ -343,7 +496,9 @@ impl<'a> App<'a> {
     pub fn https_listener(&self, headers: &[u8]) -> Result<HttpsListener<'_>> {
         let api: &raw::HttpsListenerV1 = interface(self.api, CAP_HTTPS_LISTENER, 1)?;
         let handle = checked(unsafe { (api.start)(headers.as_ptr(), length(headers.len())?) })?;
-        if handle == 0 { return Err(Error::INVALID); }
+        if handle == 0 {
+            return Err(Error::INVALID);
+        }
         Ok(HttpsListener { api, handle: handle as u32, accept_body: None })
     }
 
@@ -352,63 +507,130 @@ impl<'a> App<'a> {
     pub fn streaming_https_listener(&self, headers: &[u8]) -> Result<HttpsListener<'_>> {
         let api: &raw::HttpsListenerV2 = interface(self.api, CAP_HTTPS_LISTENER, 2)?;
         let handle = checked(unsafe { (api.base.start)(headers.as_ptr(), length(headers.len())?) })?;
-        if handle == 0 { return Err(Error::INVALID); }
+        if handle == 0 {
+            return Err(Error::INVALID);
+        }
         Ok(HttpsListener { api: &api.base, handle: handle as u32, accept_body: Some(api.accept_body) })
     }
 
     /// Performs a bounded authenticated GET; `output` reserves one trailing
     /// byte for the host, so the returned body is at most `output.len() - 1`.
     pub fn authenticated_get(
-        &self, url: &str, token: &str, ca: &[u8], image: bool, output: &mut [u8],
+        &self,
+        url: &str,
+        token: &str,
+        ca: &[u8],
+        image: bool,
+        output: &mut [u8],
     ) -> Result<(u16, usize)> {
         let api: &raw::AuthenticatedGetV1 = interface(self.api, CAP_AUTHENTICATED_GET, 1)?;
         let mut status = 0;
         let size = checked(unsafe {
-            (api.get)(url.as_ptr(), length(url.len())?, token.as_ptr(), length(token.len())?, ca.as_ptr(),
-                length(ca.len())?, u32::from(image), output.as_mut_ptr(), length(output.len())?, &mut status)
+            (api.get)(
+                url.as_ptr(),
+                length(url.len())?,
+                token.as_ptr(),
+                length(token.len())?,
+                ca.as_ptr(),
+                length(ca.len())?,
+                u32::from(image),
+                output.as_mut_ptr(),
+                length(output.len())?,
+                &mut status,
+            )
         })?;
-        if size >= output.len() || !(100..=599).contains(&status) { return Err(Error::INVALID); }
+        if size >= output.len() || !(100..=599).contains(&status) {
+            return Err(Error::INVALID);
+        }
         Ok((status as u16, size))
     }
 
     /// Experimental asynchronous GET. Timeout and cancellation do not
     /// guarantee that the backend worker has stopped.
     pub fn async_authenticated_get(
-        &self, url: &str, token: &str, ca: &[u8], image: bool, max_bytes: u32, timeout_ms: u32,
+        &self,
+        url: &str,
+        token: &str,
+        ca: &[u8],
+        image: bool,
+        max_bytes: u32,
+        timeout_ms: u32,
     ) -> Result<AsyncAuthenticatedGet<'_>> {
         let api: &raw::AuthenticatedGetV2 = interface(self.api, CAP_AUTHENTICATED_GET, 2)?;
         let handle = checked(unsafe {
-            (api.start)(url.as_ptr(), length(url.len())?, token.as_ptr(), length(token.len())?, ca.as_ptr(),
-                length(ca.len())?, u32::from(image), max_bytes, timeout_ms)
+            (api.start)(
+                url.as_ptr(),
+                length(url.len())?,
+                token.as_ptr(),
+                length(token.len())?,
+                ca.as_ptr(),
+                length(ca.len())?,
+                u32::from(image),
+                max_bytes,
+                timeout_ms,
+            )
         })?;
-        if handle == 0 { return Err(Error::INVALID); }
+        if handle == 0 {
+            return Err(Error::INVALID);
+        }
         Ok(AsyncAuthenticatedGet { api, handle: handle as u32 })
     }
 
     /// Experimental streaming GET. Discard partial data unless it completes.
     pub fn streaming_authenticated_get(
-        &self, url: &str, token: &str, ca: &[u8], image: bool, max_bytes: u32, timeout_ms: u32,
+        &self,
+        url: &str,
+        token: &str,
+        ca: &[u8],
+        image: bool,
+        max_bytes: u32,
+        timeout_ms: u32,
     ) -> Result<StreamingAuthenticatedGet<'_>> {
         let api: &raw::AuthenticatedGetV3 = interface(self.api, CAP_AUTHENTICATED_GET, 3)?;
         let handle = checked(unsafe {
-            (api.start)(url.as_ptr(), length(url.len())?, token.as_ptr(), length(token.len())?, ca.as_ptr(),
-                length(ca.len())?, u32::from(image), max_bytes, timeout_ms)
+            (api.start)(
+                url.as_ptr(),
+                length(url.len())?,
+                token.as_ptr(),
+                length(token.len())?,
+                ca.as_ptr(),
+                length(ca.len())?,
+                u32::from(image),
+                max_bytes,
+                timeout_ms,
+            )
         })?;
-        if handle == 0 { return Err(Error::INVALID); }
+        if handle == 0 {
+            return Err(Error::INVALID);
+        }
         Ok(StreamingAuthenticatedGet { api, handle: handle as u32 })
     }
 
     /// Experimental streaming GET without an Authorization header.
     /// Discard partial data unless it completes.
     pub fn streaming_public_get(
-        &self, url: &str, ca: &[u8], image: bool, max_bytes: u32, timeout_ms: u32,
+        &self,
+        url: &str,
+        ca: &[u8],
+        image: bool,
+        max_bytes: u32,
+        timeout_ms: u32,
     ) -> Result<StreamingGet<'_>> {
         let api: &raw::AuthenticatedGetV4 = interface(self.api, CAP_AUTHENTICATED_GET, 4)?;
         let handle = checked(unsafe {
-            (api.start_public)(url.as_ptr(), length(url.len())?, ca.as_ptr(), length(ca.len())?,
-                u32::from(image), max_bytes, timeout_ms)
+            (api.start_public)(
+                url.as_ptr(),
+                length(url.len())?,
+                ca.as_ptr(),
+                length(ca.len())?,
+                u32::from(image),
+                max_bytes,
+                timeout_ms,
+            )
         })?;
-        if handle == 0 { return Err(Error::INVALID); }
+        if handle == 0 {
+            return Err(Error::INVALID);
+        }
         Ok(StreamingAuthenticatedGet { api: &api.base, handle: handle as u32 })
     }
 
@@ -430,8 +652,10 @@ impl<'a> App<'a> {
     pub fn ipc_with_headless_wait(&self) -> Result<Ipc<'_>> {
         let api: &raw::IpcV4 = interface(self.api, CAP_IPC, 4)?;
         Ok(Ipc {
-            api: &api.base.base.base, watch: Some(&api.base.base),
-            event_wake: Some(&api.base), headless_wait: Some(api),
+            api: &api.base.base.base,
+            watch: Some(&api.base.base),
+            event_wake: Some(&api.base),
+            headless_wait: Some(api),
         })
     }
 }
@@ -468,7 +692,18 @@ impl Font<'_> {
     pub fn draw_clipped(&self, x: i32, y: i32, color: u32, text: &str, clip: (i32, i32, u32, u32)) -> Result<usize> {
         let metrics: &raw::FontMetricsV1 = interface(&self.api.base, CAP_FONT_METRICS, 1)?;
         checked(unsafe {
-            (metrics.draw_clipped)(self.handle, x, y, color, text.as_ptr(), length(text.len())?, clip.0, clip.1, clip.2, clip.3)
+            (metrics.draw_clipped)(
+                self.handle,
+                x,
+                y,
+                color,
+                text.as_ptr(),
+                length(text.len())?,
+                clip.0,
+                clip.1,
+                clip.2,
+                clip.3,
+            )
         })
     }
 }
@@ -546,18 +781,25 @@ impl TempMedia<'_> {
     }
 
     pub fn seal(&mut self) -> Result<()> {
-        if checked(unsafe { (self.api.seal)(self.handle) })? != 0 { return Err(Error::INVALID); }
+        if checked(unsafe { (self.api.seal)(self.handle) })? != 0 {
+            return Err(Error::INVALID);
+        }
         Ok(())
     }
 
     pub fn read(&self, offset: u32, output: &mut [u8]) -> Result<usize> {
-        let count = checked(unsafe { (self.api.read)(self.handle, offset, output.as_mut_ptr(), length(output.len())?) })?;
-        if count > output.len() { return Err(Error::INVALID); }
+        let count =
+            checked(unsafe { (self.api.read)(self.handle, offset, output.as_mut_ptr(), length(output.len())?) })?;
+        if count > output.len() {
+            return Err(Error::INVALID);
+        }
         Ok(count)
     }
 
     pub fn close(mut self) -> Result<()> {
-        if checked(unsafe { (self.api.close)(self.handle) })? != 0 { return Err(Error::INVALID); }
+        if checked(unsafe { (self.api.close)(self.handle) })? != 0 {
+            return Err(Error::INVALID);
+        }
         self.handle = 0;
         Ok(())
     }
@@ -565,31 +807,42 @@ impl TempMedia<'_> {
 
 impl Drop for TempMedia<'_> {
     fn drop(&mut self) {
-        if self.handle != 0 { unsafe { (self.api.close)(self.handle) }; }
+        if self.handle != 0 {
+            unsafe { (self.api.close)(self.handle) };
+        }
     }
 }
 
 impl SdMediaFolder<'_> {
     pub fn count(&self) -> Result<usize> {
         let count = checked(unsafe { (self.api.count)(self.handle) })?;
-        if count > 128 { return Err(Error::INVALID); }
+        if count > 128 {
+            return Err(Error::INVALID);
+        }
         Ok(count)
     }
 
     pub fn name<'a>(&self, index: u32, output: &'a mut [u8]) -> Result<&'a str> {
-        let count = checked(unsafe { (self.api.name)(self.handle, index, output.as_mut_ptr(), length(output.len())?) })?;
+        let count =
+            checked(unsafe { (self.api.name)(self.handle, index, output.as_mut_ptr(), length(output.len())?) })?;
         let bytes = output.get(..count).ok_or(Error::INVALID)?;
         core::str::from_utf8(bytes).map_err(|_| Error::INVALID)
     }
 
     pub fn read(&self, index: u32, offset: u32, output: &mut [u8]) -> Result<usize> {
-        let count = checked(unsafe { (self.api.read)(self.handle, index, offset, output.as_mut_ptr(), length(output.len())?) })?;
-        if count > output.len() { return Err(Error::INVALID); }
+        let count = checked(unsafe {
+            (self.api.read)(self.handle, index, offset, output.as_mut_ptr(), length(output.len())?)
+        })?;
+        if count > output.len() {
+            return Err(Error::INVALID);
+        }
         Ok(count)
     }
 
     pub fn close(mut self) -> Result<()> {
-        if checked(unsafe { (self.api.close)(self.handle) })? != 0 { return Err(Error::INVALID); }
+        if checked(unsafe { (self.api.close)(self.handle) })? != 0 {
+            return Err(Error::INVALID);
+        }
         self.handle = 0;
         Ok(())
     }
@@ -597,7 +850,9 @@ impl SdMediaFolder<'_> {
 
 impl Drop for SdMediaFolder<'_> {
     fn drop(&mut self) {
-        if self.handle != 0 { unsafe { (self.api.close)(self.handle) }; }
+        if self.handle != 0 {
+            unsafe { (self.api.close)(self.handle) };
+        }
     }
 }
 
@@ -606,14 +861,15 @@ impl AtomicStorage<'_> {
         let count = checked(unsafe {
             (self.api.read)(name.as_ptr(), length(name.len())?, offset, buffer.as_mut_ptr(), length(buffer.len())?)
         })?;
-        if count > buffer.len() { return Err(Error::INVALID); }
+        if count > buffer.len() {
+            return Err(Error::INVALID);
+        }
         Ok(count)
     }
 
     pub fn replace(&self, name: &str, data: &[u8]) -> Result<()> {
-        checked(unsafe {
-            (self.api.replace)(name.as_ptr(), length(name.len())?, data.as_ptr(), length(data.len())?)
-        }).map(|_| ())
+        checked(unsafe { (self.api.replace)(name.as_ptr(), length(name.len())?, data.as_ptr(), length(data.len())?) })
+            .map(|_| ())
     }
 }
 
@@ -630,16 +886,26 @@ impl NamedStorage<'_> {
 
     pub fn read(&self, name: &str, offset: u32, buffer: &mut [u8]) -> Result<usize> {
         let count = checked(unsafe {
-            (self.api.read)(self.handle, name.as_ptr(), length(name.len())?, offset, buffer.as_mut_ptr(), length(buffer.len())?)
+            (self.api.read)(
+                self.handle,
+                name.as_ptr(),
+                length(name.len())?,
+                offset,
+                buffer.as_mut_ptr(),
+                length(buffer.len())?,
+            )
         })?;
-        if count > buffer.len() { return Err(Error::INVALID); }
+        if count > buffer.len() {
+            return Err(Error::INVALID);
+        }
         Ok(count)
     }
 
     pub fn replace(&self, name: &str, data: &[u8]) -> Result<()> {
         checked(unsafe {
             (self.api.replace)(self.handle, name.as_ptr(), length(name.len())?, data.as_ptr(), length(data.len())?)
-        }).map(|_| ())
+        })
+        .map(|_| ())
     }
 
     pub fn close(mut self) -> Result<()> {
@@ -665,16 +931,31 @@ pub struct NamedSettings<'a> {
 impl NamedSettings<'_> {
     pub fn read(&self, name: &str, output: &mut [u8]) -> Result<usize> {
         let count = checked(unsafe {
-            (self.api.read)(self.storage.handle, name.as_ptr(), length(name.len())?, output.as_mut_ptr(), length(output.len())?)
+            (self.api.read)(
+                self.storage.handle,
+                name.as_ptr(),
+                length(name.len())?,
+                output.as_mut_ptr(),
+                length(output.len())?,
+            )
         })?;
-        if count > output.len() { return Err(Error::INVALID); }
+        if count > output.len() {
+            return Err(Error::INVALID);
+        }
         Ok(count)
     }
 
     pub fn write(&self, name: &str, value: &[u8]) -> Result<()> {
         checked(unsafe {
-            (self.api.write)(self.storage.handle, name.as_ptr(), length(name.len())?, value.as_ptr(), length(value.len())?)
-        }).and_then(|result| if result == 0 { Ok(()) } else { Err(Error::INVALID) })
+            (self.api.write)(
+                self.storage.handle,
+                name.as_ptr(),
+                length(name.len())?,
+                value.as_ptr(),
+                length(value.len())?,
+            )
+        })
+        .and_then(|result| if result == 0 { Ok(()) } else { Err(Error::INVALID) })
     }
 }
 
@@ -726,21 +1007,27 @@ pub struct Audio<'a> {
 
 impl Audio<'_> {
     pub fn click(&self) -> Result<()> {
-        if checked(unsafe { (self.api.click)() })? != 0 { return Err(Error::INVALID); }
+        if checked(unsafe { (self.api.click)() })? != 0 {
+            return Err(Error::INVALID);
+        }
         Ok(())
     }
 
     /// Play a mechanical switch effect; requires native audio version 3.
     pub fn switch_click(&self) -> Result<()> {
         let api = self.switch.ok_or(Error::UNSUPPORTED)?;
-        if checked(unsafe { (api.switch_click)() })? != 0 { return Err(Error::INVALID); }
+        if checked(unsafe { (api.switch_click)() })? != 0 {
+            return Err(Error::INVALID);
+        }
         Ok(())
     }
 
     /// Play a short navigation knock; requires native audio version 4.
     pub fn knock(&self) -> Result<()> {
         let api = self.knock.ok_or(Error::UNSUPPORTED)?;
-        if checked(unsafe { (api.knock)() })? != 0 { return Err(Error::INVALID); }
+        if checked(unsafe { (api.knock)() })? != 0 {
+            return Err(Error::INVALID);
+        }
         Ok(())
     }
 }
@@ -794,7 +1081,11 @@ impl AsyncTextWebSocket<'_> {
     fn poll_bounded(&self, capacity: u32) -> Result<AsyncWebSocketObservation> {
         let mut info = raw::AsyncWebSocketInfo::default();
         if checked(unsafe { (self.api.poll)(self.handle, &mut info) })? != 0
-            || info.worker_running > 1 || info.receive_length > capacity { return Err(Error::INVALID); }
+            || info.worker_running > 1
+            || info.receive_length > capacity
+        {
+            return Err(Error::INVALID);
+        }
         let status = match info.phase {
             0 if info.error == 0 && info.worker_running == 1 => AsyncWebSocketStatus::Connecting,
             1 if info.error == 0 && info.worker_running == 1 => AsyncWebSocketStatus::Connected,
@@ -806,13 +1097,23 @@ impl AsyncTextWebSocket<'_> {
         let send = match info.send_phase {
             0 if info.send_error == 0 => AsyncWebSocketSend::Idle,
             1 if info.send_error == 0 && status == AsyncWebSocketStatus::Connected => AsyncWebSocketSend::Pending,
-            2 if info.send_error == 0 && status != AsyncWebSocketStatus::Connecting => AsyncWebSocketSend::Complete(Ok(())),
-            2 if info.send_error < 0 && status != AsyncWebSocketStatus::Connecting =>
-                AsyncWebSocketSend::Complete(Err(Error(info.send_error))),
+            2 if info.send_error == 0 && status != AsyncWebSocketStatus::Connecting => {
+                AsyncWebSocketSend::Complete(Ok(()))
+            }
+            2 if info.send_error < 0 && status != AsyncWebSocketStatus::Connecting => {
+                AsyncWebSocketSend::Complete(Err(Error(info.send_error)))
+            }
             _ => return Err(Error::INVALID),
         };
-        if status != AsyncWebSocketStatus::Connected && info.receive_length != 0 { return Err(Error::INVALID); }
-        Ok(AsyncWebSocketObservation { status, send, receive_length: info.receive_length, worker_running: info.worker_running == 1 })
+        if status != AsyncWebSocketStatus::Connected && info.receive_length != 0 {
+            return Err(Error::INVALID);
+        }
+        Ok(AsyncWebSocketObservation {
+            status,
+            send,
+            receive_length: info.receive_length,
+            worker_running: info.worker_running == 1,
+        })
     }
 
     pub fn send(&self, text: &str, timeout_ms: u32) -> Result<()> {
@@ -823,23 +1124,31 @@ impl AsyncTextWebSocket<'_> {
     }
 
     pub fn take_send_result(&self) -> Result<()> {
-        if checked(unsafe { (self.api.take_send_result)(self.handle) })? != 0 { return Err(Error::INVALID); }
+        if checked(unsafe { (self.api.take_send_result)(self.handle) })? != 0 {
+            return Err(Error::INVALID);
+        }
         Ok(())
     }
 
     pub fn receive(&self, output: &mut [u8]) -> Result<usize> {
         let size = checked(unsafe { (self.api.receive)(self.handle, output.as_mut_ptr(), length(output.len())?) })?;
-        if size > output.len() { return Err(Error::INVALID); }
+        if size > output.len() {
+            return Err(Error::INVALID);
+        }
         Ok(size)
     }
 
     pub fn close(&self) -> Result<()> {
-        if checked(unsafe { (self.api.close)(self.handle) })? != 0 { return Err(Error::INVALID); }
+        if checked(unsafe { (self.api.close)(self.handle) })? != 0 {
+            return Err(Error::INVALID);
+        }
         Ok(())
     }
 
     pub fn release(mut self) -> Result<()> {
-        if checked(unsafe { (self.api.release)(self.handle) })? != 0 { return Err(Error::INVALID); }
+        if checked(unsafe { (self.api.release)(self.handle) })? != 0 {
+            return Err(Error::INVALID);
+        }
         self.handle = 0;
         Ok(())
     }
@@ -853,36 +1162,58 @@ pub struct BoundedAsyncTextWebSocket<'a> {
 }
 
 impl BoundedAsyncTextWebSocket<'_> {
-    pub fn poll(&self) -> Result<AsyncWebSocketObservation> { self.socket.poll_bounded(self.capacity) }
-    pub fn send(&self, text: &str, timeout_ms: u32) -> Result<()> { self.socket.send(text, timeout_ms) }
-    pub fn take_send_result(&self) -> Result<()> { self.socket.take_send_result() }
-    pub fn close(&self) -> Result<()> { self.socket.close() }
-    pub fn release(self) -> Result<()> { self.socket.release() }
+    pub fn poll(&self) -> Result<AsyncWebSocketObservation> {
+        self.socket.poll_bounded(self.capacity)
+    }
+    pub fn send(&self, text: &str, timeout_ms: u32) -> Result<()> {
+        self.socket.send(text, timeout_ms)
+    }
+    pub fn take_send_result(&self) -> Result<()> {
+        self.socket.take_send_result()
+    }
+    pub fn close(&self) -> Result<()> {
+        self.socket.close()
+    }
+    pub fn release(self) -> Result<()> {
+        self.socket.release()
+    }
 
     /// Reading does not consume the message; call `acknowledge` when finished.
     pub fn receive_part(&self, offset: u32, output: &mut [u8]) -> Result<usize> {
-        let size = checked(unsafe { (self.api.receive_part)(self.socket.handle, offset, output.as_mut_ptr(), length(output.len())?) })?;
-        if size > output.len() { return Err(Error::INVALID); }
+        let size = checked(unsafe {
+            (self.api.receive_part)(self.socket.handle, offset, output.as_mut_ptr(), length(output.len())?)
+        })?;
+        if size > output.len() {
+            return Err(Error::INVALID);
+        }
         Ok(size)
     }
 
     pub fn acknowledge(&self) -> Result<()> {
-        if checked(unsafe { (self.api.acknowledge)(self.socket.handle) })? != 0 { return Err(Error::INVALID); }
+        if checked(unsafe { (self.api.acknowledge)(self.socket.handle) })? != 0 {
+            return Err(Error::INVALID);
+        }
         Ok(())
     }
 
     /// Retry after BUSY; consume any held message before a resize can finish.
     pub fn resize_receive(&self, capacity: u32) -> Result<()> {
-        if !(32 * 1024..=1024 * 1024).contains(&capacity) { return Err(Error::INVALID); }
+        if !(32 * 1024..=1024 * 1024).contains(&capacity) {
+            return Err(Error::INVALID);
+        }
         let api = self.resize.ok_or(Error::UNSUPPORTED)?;
-        if checked(unsafe { (api.resize_receive)(self.socket.handle, capacity) })? != 0 { return Err(Error::INVALID); }
+        if checked(unsafe { (api.resize_receive)(self.socket.handle, capacity) })? != 0 {
+            return Err(Error::INVALID);
+        }
         Ok(())
     }
 }
 
 impl Drop for AsyncTextWebSocket<'_> {
     fn drop(&mut self) {
-        if self.handle != 0 { unsafe { (self.api.release)(self.handle) }; }
+        if self.handle != 0 {
+            unsafe { (self.api.release)(self.handle) };
+        }
     }
 }
 
@@ -909,16 +1240,26 @@ pub struct AsyncAuthenticatedGet<'a> {
 impl AsyncAuthenticatedGet<'_> {
     pub fn poll(&self) -> Result<AsyncHttpObservation> {
         let mut info = raw::AsyncHttpInfo::default();
-        if checked(unsafe { (self.api.poll)(self.handle, &mut info) })? != 0 { return Err(Error::INVALID); }
-        if info.worker_running > 1 { return Err(Error::INVALID); }
+        if checked(unsafe { (self.api.poll)(self.handle, &mut info) })? != 0 {
+            return Err(Error::INVALID);
+        }
+        if info.worker_running > 1 {
+            return Err(Error::INVALID);
+        }
         let status = match info.phase {
-            0 if info.http_status == 0 && info.length == 0 && info.error == 0 && info.worker_running == 1 =>
-                AsyncHttpStatus::Pending,
-            1 if (100..=599).contains(&info.http_status) && info.length <= 256 * 1024
-                && info.error == 0 && info.worker_running == 0 =>
-                AsyncHttpStatus::Ready { http_status: info.http_status as u16, length: info.length },
-            2 if info.http_status == 0 && info.length == 0 && info.error < 0 && info.worker_running == 0 =>
-                AsyncHttpStatus::Failed(Error(info.error)),
+            0 if info.http_status == 0 && info.length == 0 && info.error == 0 && info.worker_running == 1 => {
+                AsyncHttpStatus::Pending
+            }
+            1 if (100..=599).contains(&info.http_status)
+                && info.length <= 256 * 1024
+                && info.error == 0
+                && info.worker_running == 0 =>
+            {
+                AsyncHttpStatus::Ready { http_status: info.http_status as u16, length: info.length }
+            }
+            2 if info.http_status == 0 && info.length == 0 && info.error < 0 && info.worker_running == 0 => {
+                AsyncHttpStatus::Failed(Error(info.error))
+            }
             3 if info.http_status == 0 && info.length == 0 && info.error == 0 => AsyncHttpStatus::Cancelled,
             4 if info.http_status == 0 && info.length == 0 && info.error == 0 => AsyncHttpStatus::TimedOut,
             _ => return Err(Error::INVALID),
@@ -927,18 +1268,25 @@ impl AsyncAuthenticatedGet<'_> {
     }
 
     pub fn read(&self, offset: u32, output: &mut [u8]) -> Result<usize> {
-        let count = checked(unsafe { (self.api.read)(self.handle, offset, output.as_mut_ptr(), length(output.len())?) })?;
-        if count > output.len() { return Err(Error::INVALID); }
+        let count =
+            checked(unsafe { (self.api.read)(self.handle, offset, output.as_mut_ptr(), length(output.len())?) })?;
+        if count > output.len() {
+            return Err(Error::INVALID);
+        }
         Ok(count)
     }
 
     pub fn cancel(&self) -> Result<()> {
-        if checked(unsafe { (self.api.cancel)(self.handle) })? != 0 { return Err(Error::INVALID); }
+        if checked(unsafe { (self.api.cancel)(self.handle) })? != 0 {
+            return Err(Error::INVALID);
+        }
         Ok(())
     }
 
     pub fn release(mut self) -> Result<()> {
-        if checked(unsafe { (self.api.release)(self.handle) })? != 0 { return Err(Error::INVALID); }
+        if checked(unsafe { (self.api.release)(self.handle) })? != 0 {
+            return Err(Error::INVALID);
+        }
         self.handle = 0;
         Ok(())
     }
@@ -946,7 +1294,9 @@ impl AsyncAuthenticatedGet<'_> {
 
 impl Drop for AsyncAuthenticatedGet<'_> {
     fn drop(&mut self) {
-        if self.handle != 0 { unsafe { (self.api.release)(self.handle) }; }
+        if self.handle != 0 {
+            unsafe { (self.api.release)(self.handle) };
+        }
     }
 }
 
@@ -978,39 +1328,60 @@ impl StreamingAuthenticatedGet<'_> {
     pub fn poll(&self) -> Result<StreamingHttpObservation> {
         let mut info = raw::StreamHttpInfo::default();
         if checked(unsafe { (self.api.poll)(self.handle, &mut info) })? != 0
-            || info.worker_running > 1 || info.available > 8192 { return Err(Error::INVALID); }
+            || info.worker_running > 1
+            || info.available > 8192
+        {
+            return Err(Error::INVALID);
+        }
         let http_status = match info.http_status {
             0 => None,
             100..=599 => Some(info.http_status as u16),
             _ => return Err(Error::INVALID),
         };
-        if info.available != 0 && http_status.is_none() { return Err(Error::INVALID); }
+        if info.available != 0 && http_status.is_none() {
+            return Err(Error::INVALID);
+        }
         let status = match info.phase {
             0 if info.error == 0 && info.worker_running == 1 => StreamingHttpStatus::Pending,
             1 if info.error == 0 && info.worker_running == 0 && http_status.is_some() => StreamingHttpStatus::Complete,
-            2 if info.error < 0 && info.worker_running == 0 && info.available == 0 => StreamingHttpStatus::Failed(Error(info.error)),
+            2 if info.error < 0 && info.worker_running == 0 && info.available == 0 => {
+                StreamingHttpStatus::Failed(Error(info.error))
+            }
             3 if info.error == 0 && info.available == 0 => StreamingHttpStatus::Cancelled,
             4 if info.error == 0 && info.available == 0 => StreamingHttpStatus::TimedOut,
             _ => return Err(Error::INVALID),
         };
-        Ok(StreamingHttpObservation { status, http_status, available: info.available, worker_running: info.worker_running == 1 })
+        Ok(StreamingHttpObservation {
+            status,
+            http_status,
+            available: info.available,
+            worker_running: info.worker_running == 1,
+        })
     }
 
     /// Reads sequentially; BUSY means no data yet, and zero means successful EOF.
     pub fn read(&self, output: &mut [u8]) -> Result<usize> {
-        if output.is_empty() || output.len() > 8192 { return Err(Error::INVALID); }
+        if output.is_empty() || output.len() > 8192 {
+            return Err(Error::INVALID);
+        }
         let count = checked(unsafe { (self.api.read)(self.handle, output.as_mut_ptr(), length(output.len())?) })?;
-        if count > output.len() { return Err(Error::INVALID); }
+        if count > output.len() {
+            return Err(Error::INVALID);
+        }
         Ok(count)
     }
 
     pub fn cancel(&self) -> Result<()> {
-        if checked(unsafe { (self.api.cancel)(self.handle) })? != 0 { return Err(Error::INVALID); }
+        if checked(unsafe { (self.api.cancel)(self.handle) })? != 0 {
+            return Err(Error::INVALID);
+        }
         Ok(())
     }
 
     pub fn release(mut self) -> Result<()> {
-        if checked(unsafe { (self.api.release)(self.handle) })? != 0 { return Err(Error::INVALID); }
+        if checked(unsafe { (self.api.release)(self.handle) })? != 0 {
+            return Err(Error::INVALID);
+        }
         self.handle = 0;
         Ok(())
     }
@@ -1018,7 +1389,9 @@ impl StreamingAuthenticatedGet<'_> {
 
 impl Drop for StreamingAuthenticatedGet<'_> {
     fn drop(&mut self) {
-        if self.handle != 0 { unsafe { (self.api.release)(self.handle) }; }
+        if self.handle != 0 {
+            unsafe { (self.api.release)(self.handle) };
+        }
     }
 }
 
@@ -1032,7 +1405,9 @@ impl HttpsListener<'_> {
     pub fn claim(&self) -> Result<HttpsRequest> {
         let mut request = HttpsRequest::default();
         checked(unsafe { (self.api.claim)(self.handle, &mut request) })?;
-        if request.id == 0 { return Err(Error::INVALID); }
+        if request.id == 0 {
+            return Err(Error::INVALID);
+        }
         Ok(request)
     }
 
@@ -1040,7 +1415,9 @@ impl HttpsListener<'_> {
         let count = checked(unsafe {
             (self.api.read)(self.handle, request, offset, output.as_mut_ptr(), length(output.len())?)
         })?;
-        if count > output.len() { return Err(Error::INVALID); }
+        if count > output.len() {
+            return Err(Error::INVALID);
+        }
         Ok(count)
     }
 
@@ -1051,15 +1428,21 @@ impl HttpsListener<'_> {
 
     pub fn begin_response(&self, request: u32, status: u16, headers: &[u8], body_len: usize) -> Result<()> {
         checked(unsafe {
-            (self.api.begin_response)(self.handle, request, u32::from(status), headers.as_ptr(),
-                length(headers.len())?, length(body_len)?)
-        }).map(|_| ())
+            (self.api.begin_response)(
+                self.handle,
+                request,
+                u32::from(status),
+                headers.as_ptr(),
+                length(headers.len())?,
+                length(body_len)?,
+            )
+        })
+        .map(|_| ())
     }
 
     pub fn write_response(&self, request: u32, offset: u32, data: &[u8]) -> Result<()> {
-        checked(unsafe {
-            (self.api.write_response)(self.handle, request, offset, data.as_ptr(), length(data.len())?)
-        }).map(|_| ())
+        checked(unsafe { (self.api.write_response)(self.handle, request, offset, data.as_ptr(), length(data.len())?) })
+            .map(|_| ())
     }
 
     pub fn finish_response(&self, request: u32) -> Result<()> {
@@ -1075,7 +1458,9 @@ impl HttpsListener<'_> {
 
 impl Drop for HttpsListener<'_> {
     fn drop(&mut self) {
-        if self.handle != 0 { unsafe { (self.api.stop)(self.handle) }; }
+        if self.handle != 0 {
+            unsafe { (self.api.stop)(self.handle) };
+        }
     }
 }
 
@@ -1086,7 +1471,9 @@ impl TextWebSocket<'_> {
 
     pub fn receive(&self, output: &mut [u8]) -> Result<usize> {
         let size = checked(unsafe { (self.api.receive)(self.handle, output.as_mut_ptr(), length(output.len())?) })?;
-        if size > output.len() { return Err(Error::INVALID); }
+        if size > output.len() {
+            return Err(Error::INVALID);
+        }
         Ok(size)
     }
 
@@ -1099,7 +1486,9 @@ impl TextWebSocket<'_> {
 
 impl Drop for TextWebSocket<'_> {
     fn drop(&mut self) {
-        if self.handle != 0 { unsafe { (self.api.close)(self.handle) }; }
+        if self.handle != 0 {
+            unsafe { (self.api.close)(self.handle) };
+        }
     }
 }
 
@@ -1293,16 +1682,28 @@ mod tests {
     use core::sync::atomic::{AtomicU32, Ordering};
 
     static SD_CLOSES: AtomicU32 = AtomicU32::new(0);
-    unsafe extern "C" fn sd_open(_: *const u8, _: u32) -> i32 { 4 }
-    unsafe extern "C" fn sd_count(_: u32) -> i32 { 1 }
+    unsafe extern "C" fn sd_open(_: *const u8, _: u32) -> i32 {
+        4
+    }
+    unsafe extern "C" fn sd_count(_: u32) -> i32 {
+        1
+    }
     unsafe extern "C" fn sd_name(_: u32, _: u32, output: *mut u8, capacity: u32) -> i32 {
-        if capacity < 5 { return Error::TOO_SMALL.0; }
-        unsafe { core::ptr::copy_nonoverlapping(b"a.jpg".as_ptr(), output, 5); }
+        if capacity < 5 {
+            return Error::TOO_SMALL.0;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(b"a.jpg".as_ptr(), output, 5);
+        }
         5
     }
     unsafe extern "C" fn sd_read(_: u32, _: u32, offset: u32, output: *mut u8, capacity: u32) -> i32 {
-        if offset != 0 || capacity < 2 { return 0; }
-        unsafe { core::ptr::copy_nonoverlapping([0xff, 0xd8].as_ptr(), output, 2); }
+        if offset != 0 || capacity < 2 {
+            return 0;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping([0xff, 0xd8].as_ptr(), output, 2);
+        }
         2
     }
     unsafe extern "C" fn sd_close(_: u32) -> i32 {
@@ -1310,8 +1711,13 @@ mod tests {
         0
     }
     static SD_MEDIA: raw::SdMediaV1 = raw::SdMediaV1 {
-        version: 1, struct_size: core::mem::size_of::<raw::SdMediaV1>() as u32,
-        open: sd_open, count: sd_count, name: sd_name, read: sd_read, close: sd_close,
+        version: 1,
+        struct_size: core::mem::size_of::<raw::SdMediaV1>() as u32,
+        open: sd_open,
+        count: sd_count,
+        name: sd_name,
+        read: sd_read,
+        close: sd_close,
     };
 
     #[test]
@@ -1334,23 +1740,42 @@ mod tests {
     static TEMP_SEALED: AtomicU32 = AtomicU32::new(0);
     static TEMP_CLOSES: AtomicU32 = AtomicU32::new(0);
 
-    unsafe extern "C" fn temp_create(_: u32) -> i32 { 4 }
+    unsafe extern "C" fn temp_create(_: u32) -> i32 {
+        4
+    }
     unsafe extern "C" fn temp_append(_: u32, offset: u32, _: *const u8, size: u32) -> i32 {
-        if offset != TEMP_OFFSET.load(Ordering::SeqCst) || TEMP_SEALED.load(Ordering::SeqCst) != 0 { return Error::INVALID.0; }
+        if offset != TEMP_OFFSET.load(Ordering::SeqCst) || TEMP_SEALED.load(Ordering::SeqCst) != 0 {
+            return Error::INVALID.0;
+        }
         TEMP_OFFSET.fetch_add(size, Ordering::SeqCst);
         0
     }
-    unsafe extern "C" fn temp_seal(_: u32) -> i32 { TEMP_SEALED.store(1, Ordering::SeqCst); 0 }
+    unsafe extern "C" fn temp_seal(_: u32) -> i32 {
+        TEMP_SEALED.store(1, Ordering::SeqCst);
+        0
+    }
     unsafe extern "C" fn temp_read(_: u32, offset: u32, out: *mut u8, size: u32) -> i32 {
-        if TEMP_SEALED.load(Ordering::SeqCst) == 0 { return Error::INVALID.0; }
+        if TEMP_SEALED.load(Ordering::SeqCst) == 0 {
+            return Error::INVALID.0;
+        }
         let count = size.min(TEMP_OFFSET.load(Ordering::SeqCst).saturating_sub(offset));
-        unsafe { core::ptr::write_bytes(out, 42, count as usize); }
+        unsafe {
+            core::ptr::write_bytes(out, 42, count as usize);
+        }
         count as i32
     }
-    unsafe extern "C" fn temp_close(_: u32) -> i32 { TEMP_CLOSES.fetch_add(1, Ordering::SeqCst); 0 }
+    unsafe extern "C" fn temp_close(_: u32) -> i32 {
+        TEMP_CLOSES.fetch_add(1, Ordering::SeqCst);
+        0
+    }
     static TEMP_MEDIA: raw::TempMediaV1 = raw::TempMediaV1 {
-        version: 1, struct_size: core::mem::size_of::<raw::TempMediaV1>() as u32,
-        create: temp_create, append: temp_append, seal: temp_seal, read: temp_read, close: temp_close,
+        version: 1,
+        struct_size: core::mem::size_of::<raw::TempMediaV1>() as u32,
+        create: temp_create,
+        append: temp_append,
+        seal: temp_seal,
+        read: temp_read,
+        close: temp_close,
     };
 
     #[test]
@@ -1376,30 +1801,47 @@ mod tests {
     static RELEASE_FIRST_STATUS: AtomicU32 = AtomicU32::new(0);
     static STREAM_MODE: AtomicU32 = AtomicU32::new(0);
 
-    unsafe extern "C" fn start(_: *const u8, _: u32, _: *const u8, _: u32, _: u32) -> i32 { 1 }
+    unsafe extern "C" fn start(_: *const u8, _: u32, _: *const u8, _: u32, _: u32) -> i32 {
+        1
+    }
     unsafe extern "C" fn poll(_: u32, output: *mut raw::AsyncWebSocketInfo) -> i32 {
         let info = match MODE.load(Ordering::Acquire) {
             0 => raw::AsyncWebSocketInfo {
-                phase: 1, send_phase: 1, receive_length: 4, worker_running: 1, ..Default::default()
+                phase: 1,
+                send_phase: 1,
+                receive_length: 4,
+                worker_running: 1,
+                ..Default::default()
             },
             1 => raw::AsyncWebSocketInfo { phase: 1, worker_running: 2, ..Default::default() },
             2 => raw::AsyncWebSocketInfo { phase: 2, receive_length: 1, ..Default::default() },
             3 => raw::AsyncWebSocketInfo { phase: 1, send_phase: 7, worker_running: 1, ..Default::default() },
-            4 => raw::AsyncWebSocketInfo {
-                phase: 4, error: -9, send_phase: 2, send_error: -9, ..Default::default()
-            },
+            4 => raw::AsyncWebSocketInfo { phase: 4, error: -9, send_phase: 2, send_error: -9, ..Default::default() },
             _ => raw::AsyncWebSocketInfo { phase: 0, send_phase: 2, worker_running: 1, ..Default::default() },
         };
         unsafe { output.write(info) };
         0
     }
-    unsafe extern "C" fn send(_: u32, _: *const u8, _: u32, _: u32) -> i32 { 0 }
-    unsafe extern "C" fn result(_: u32) -> i32 { 0 }
-    unsafe extern "C" fn receive(_: u32, _: *mut u8, _: u32) -> i32 { 0 }
+    unsafe extern "C" fn send(_: u32, _: *const u8, _: u32, _: u32) -> i32 {
+        0
+    }
+    unsafe extern "C" fn result(_: u32) -> i32 {
+        0
+    }
+    unsafe extern "C" fn receive(_: u32, _: *mut u8, _: u32) -> i32 {
+        0
+    }
 
     static WEBSOCKET: raw::TextWebSocketV2 = raw::TextWebSocketV2 {
-        version: 2, struct_size: core::mem::size_of::<raw::TextWebSocketV2>() as u32,
-        start, poll, send, take_send_result: result, receive, close: result, release: result,
+        version: 2,
+        struct_size: core::mem::size_of::<raw::TextWebSocketV2>() as u32,
+        start,
+        poll,
+        send,
+        take_send_result: result,
+        receive,
+        close: result,
+        release: result,
     };
 
     unsafe extern "C" fn retry_release(_: u32) -> i32 {
@@ -1410,27 +1852,62 @@ mod tests {
                 2 => 1,
                 _ => 0,
             }
-        } else { 0 }
+        } else {
+            0
+        }
     }
 
     static RETRY_WEBSOCKET: raw::TextWebSocketV2 = raw::TextWebSocketV2 {
-        version: 2, struct_size: core::mem::size_of::<raw::TextWebSocketV2>() as u32,
-        start, poll, send, take_send_result: result, receive, close: result, release: retry_release,
+        version: 2,
+        struct_size: core::mem::size_of::<raw::TextWebSocketV2>() as u32,
+        start,
+        poll,
+        send,
+        take_send_result: result,
+        receive,
+        close: result,
+        release: retry_release,
     };
 
     static LARGE_ACKS: AtomicU32 = AtomicU32::new(0);
     unsafe extern "C" fn large_start(
-        _: *const u8, _: u32, _: *const u8, _: u32, _: *const u8, _: u32, _: u32, _: u32,
-    ) -> i32 { 1 }
+        _: *const u8,
+        _: u32,
+        _: *const u8,
+        _: u32,
+        _: *const u8,
+        _: u32,
+        _: u32,
+        _: u32,
+    ) -> i32 {
+        1
+    }
     unsafe extern "C" fn large_exclusive(
-        _: *const u8, _: u32, _: *const u8, _: u32, _: *const u8, _: u32, _: u32,
-    ) -> i32 { 1 }
+        _: *const u8,
+        _: u32,
+        _: *const u8,
+        _: u32,
+        _: *const u8,
+        _: u32,
+        _: u32,
+    ) -> i32 {
+        1
+    }
     unsafe extern "C" fn large_poll(_: u32, output: *mut raw::AsyncWebSocketInfo) -> i32 {
-        unsafe { output.write(raw::AsyncWebSocketInfo { phase: 1, receive_length: 1_048_576, worker_running: 1, ..Default::default() }) };
+        unsafe {
+            output.write(raw::AsyncWebSocketInfo {
+                phase: 1,
+                receive_length: 1_048_576,
+                worker_running: 1,
+                ..Default::default()
+            })
+        };
         0
     }
     unsafe extern "C" fn large_read(_: u32, offset: u32, output: *mut u8, capacity: u32) -> i32 {
-        if offset != 12 || capacity < 2 { return Error::INVALID.0; }
+        if offset != 12 || capacity < 2 {
+            return Error::INVALID.0;
+        }
         unsafe { core::ptr::copy_nonoverlapping(b"ok".as_ptr(), output, 2) };
         2
     }
@@ -1441,12 +1918,21 @@ mod tests {
     static LARGE_WEBSOCKET: raw::TextWebSocketV4 = raw::TextWebSocketV4 {
         base: raw::TextWebSocketV3 {
             base: raw::TextWebSocketV2 {
-                version: 4, struct_size: core::mem::size_of::<raw::TextWebSocketV4>() as u32,
-                start, poll: large_poll, send, take_send_result: result, receive, close: result, release: result,
+                version: 4,
+                struct_size: core::mem::size_of::<raw::TextWebSocketV4>() as u32,
+                start,
+                poll: large_poll,
+                send,
+                take_send_result: result,
+                receive,
+                close: result,
+                release: result,
             },
             start_exclusive: large_exclusive,
         },
-        start_bounded: large_start, receive_part: large_read, acknowledge: large_ack,
+        start_bounded: large_start,
+        receive_part: large_read,
+        acknowledge: large_ack,
     };
 
     #[test]
@@ -1454,7 +1940,9 @@ mod tests {
         LARGE_ACKS.store(0, Ordering::SeqCst);
         let socket = BoundedAsyncTextWebSocket {
             socket: AsyncTextWebSocket { api: &LARGE_WEBSOCKET.base.base, handle: 1 },
-            api: &LARGE_WEBSOCKET, capacity: 1_048_576, resize: None,
+            api: &LARGE_WEBSOCKET,
+            capacity: 1_048_576,
+            resize: None,
         };
         assert_eq!(socket.poll().unwrap().receive_length, 1_048_576);
         let mut bytes = [0; 4];
@@ -1467,17 +1955,36 @@ mod tests {
     }
 
     unsafe extern "C" fn http_start(
-        _: *const u8, _: u32, _: *const u8, _: u32, _: *const u8, _: u32, _: u32, _: u32, _: u32,
-    ) -> i32 { 1 }
+        _: *const u8,
+        _: u32,
+        _: *const u8,
+        _: u32,
+        _: *const u8,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+    ) -> i32 {
+        1
+    }
     unsafe extern "C" fn http_poll(_: u32, output: *mut raw::AsyncHttpInfo) -> i32 {
         unsafe { output.write(raw::AsyncHttpInfo { worker_running: 1, ..Default::default() }) };
         1
     }
-    unsafe extern "C" fn http_read(_: u32, _: u32, _: *mut u8, _: u32) -> i32 { 0 }
-    unsafe extern "C" fn positive_status(_: u32) -> i32 { 1 }
+    unsafe extern "C" fn http_read(_: u32, _: u32, _: *mut u8, _: u32) -> i32 {
+        0
+    }
+    unsafe extern "C" fn positive_status(_: u32) -> i32 {
+        1
+    }
     static HTTP: raw::AuthenticatedGetV2 = raw::AuthenticatedGetV2 {
-        version: 2, struct_size: core::mem::size_of::<raw::AuthenticatedGetV2>() as u32,
-        start: http_start, poll: http_poll, read: http_read, cancel: positive_status, release: retry_release,
+        version: 2,
+        struct_size: core::mem::size_of::<raw::AuthenticatedGetV2>() as u32,
+        start: http_start,
+        poll: http_poll,
+        read: http_read,
+        cancel: positive_status,
+        release: retry_release,
     };
 
     unsafe extern "C" fn stream_poll(_: u32, output: *mut raw::StreamHttpInfo) -> i32 {
@@ -1494,12 +2001,23 @@ mod tests {
     }
 
     static STREAM_HTTP: raw::AuthenticatedGetV3 = raw::AuthenticatedGetV3 {
-        version: 3, struct_size: core::mem::size_of::<raw::AuthenticatedGetV3>() as u32,
-        start: http_start, poll: stream_poll, read: receive, cancel: result, release: result,
+        version: 3,
+        struct_size: core::mem::size_of::<raw::AuthenticatedGetV3>() as u32,
+        start: http_start,
+        poll: stream_poll,
+        read: receive,
+        cancel: result,
+        release: result,
     };
 
     unsafe extern "C" fn public_start(
-        url: *const u8, url_len: u32, ca: *const u8, ca_len: u32, image: u32, limit: u32, timeout: u32,
+        url: *const u8,
+        url_len: u32,
+        ca: *const u8,
+        ca_len: u32,
+        image: u32,
+        limit: u32,
+        timeout: u32,
     ) -> i32 {
         assert_eq!(unsafe { core::slice::from_raw_parts(url, url_len as usize) }, b"https://media.test/image");
         assert_eq!(unsafe { core::slice::from_raw_parts(ca, ca_len as usize) }, b"ca");
@@ -1508,28 +2026,59 @@ mod tests {
     }
     static PUBLIC_HTTP: raw::AuthenticatedGetV4 = raw::AuthenticatedGetV4 {
         base: raw::AuthenticatedGetV3 {
-            version: 4, struct_size: core::mem::size_of::<raw::AuthenticatedGetV4>() as u32,
-            start: http_start, poll: stream_poll, read: receive, cancel: result, release: result,
+            version: 4,
+            struct_size: core::mem::size_of::<raw::AuthenticatedGetV4>() as u32,
+            start: http_start,
+            poll: stream_poll,
+            read: receive,
+            cancel: result,
+            release: result,
         },
         start_public: public_start,
     };
     unsafe extern "C" fn public_interface(id: u32, version: u32, output: *mut *const c_void) -> i32 {
-        if (id, version) != (CAP_AUTHENTICATED_GET, 4) { return Error::UNSUPPORTED.0; }
+        if (id, version) != (CAP_AUTHENTICATED_GET, 4) {
+            return Error::UNSUPPORTED.0;
+        }
         unsafe { output.write(core::ptr::from_ref(&PUBLIC_HTTP).cast()) };
         0
     }
-    unsafe extern "C" fn unused_window(_: i32, _: i32, _: u32, _: u32, _: *const u8, _: u32) -> i32 { 0 }
-    unsafe extern "C" fn unused_rectangle(_: i32, _: i32, _: u32, _: u32, _: u32) -> i32 { 0 }
-    unsafe extern "C" fn unused_text(_: i32, _: i32, _: u32, _: *const u8, _: u32) -> i32 { 0 }
-    unsafe extern "C" fn unused_button(_: i32, _: i32, _: u32, _: u32, _: u32, _: u32) -> i32 { 0 }
-    unsafe extern "C" fn unused_event(_: u32, _: *mut raw::Event) -> i32 { 0 }
-    unsafe extern "C" fn unused_file_read(_: *const u8, _: u32, _: u32, _: *mut u8, _: u32) -> i32 { 0 }
-    unsafe extern "C" fn unused_file_write(_: *const u8, _: u32, _: *const u8, _: u32) -> i32 { 0 }
-    unsafe extern "C" fn unused_alloc(_: u32) -> *mut c_void { core::ptr::null_mut() }
-    unsafe extern "C" fn unused_free(_: *mut c_void) -> i32 { 0 }
-    unsafe extern "C" fn unused_log(_: *const u8, _: u32) -> i32 { 0 }
-    unsafe extern "C" fn unused_font_load(_: *const u8, _: u32, _: *mut *mut c_void) -> i32 { 0 }
-    unsafe extern "C" fn unused_font_draw(_: *const c_void, _: i32, _: i32, _: u32, _: *const u8, _: u32) -> i32 { 0 }
+    unsafe extern "C" fn unused_window(_: i32, _: i32, _: u32, _: u32, _: *const u8, _: u32) -> i32 {
+        0
+    }
+    unsafe extern "C" fn unused_rectangle(_: i32, _: i32, _: u32, _: u32, _: u32) -> i32 {
+        0
+    }
+    unsafe extern "C" fn unused_text(_: i32, _: i32, _: u32, _: *const u8, _: u32) -> i32 {
+        0
+    }
+    unsafe extern "C" fn unused_button(_: i32, _: i32, _: u32, _: u32, _: u32, _: u32) -> i32 {
+        0
+    }
+    unsafe extern "C" fn unused_event(_: u32, _: *mut raw::Event) -> i32 {
+        0
+    }
+    unsafe extern "C" fn unused_file_read(_: *const u8, _: u32, _: u32, _: *mut u8, _: u32) -> i32 {
+        0
+    }
+    unsafe extern "C" fn unused_file_write(_: *const u8, _: u32, _: *const u8, _: u32) -> i32 {
+        0
+    }
+    unsafe extern "C" fn unused_alloc(_: u32) -> *mut c_void {
+        core::ptr::null_mut()
+    }
+    unsafe extern "C" fn unused_free(_: *mut c_void) -> i32 {
+        0
+    }
+    unsafe extern "C" fn unused_log(_: *const u8, _: u32) -> i32 {
+        0
+    }
+    unsafe extern "C" fn unused_font_load(_: *const u8, _: u32, _: *mut *mut c_void) -> i32 {
+        0
+    }
+    unsafe extern "C" fn unused_font_draw(_: *const c_void, _: i32, _: i32, _: u32, _: *const u8, _: u32) -> i32 {
+        0
+    }
     unsafe extern "C" fn unused_font_free(_: *mut c_void) {}
 
     #[test]
@@ -1537,12 +2086,23 @@ mod tests {
         let extension = raw::DiscoveryExtension {
             font: raw::FontExtension {
                 base: raw::Api {
-                    abi_version: ABI_VERSION, struct_size: core::mem::size_of::<raw::DiscoveryExtension>() as u32,
-                    window: unused_window, redraw: result, rectangle: unused_rectangle, text: unused_text,
-                    button: unused_button, event: unused_event, file_read: unused_file_read, file_write: unused_file_write,
-                    alloc: unused_alloc, free: unused_free, log: unused_log,
+                    abi_version: ABI_VERSION,
+                    struct_size: core::mem::size_of::<raw::DiscoveryExtension>() as u32,
+                    window: unused_window,
+                    redraw: result,
+                    rectangle: unused_rectangle,
+                    text: unused_text,
+                    button: unused_button,
+                    event: unused_event,
+                    file_read: unused_file_read,
+                    file_write: unused_file_write,
+                    alloc: unused_alloc,
+                    free: unused_free,
+                    log: unused_log,
                 },
-                font_load: unused_font_load, font_draw: unused_font_draw, font_free: unused_font_free,
+                font_load: unused_font_load,
+                font_draw: unused_font_draw,
+                font_free: unused_font_free,
             },
             get_interface: public_interface,
         };
@@ -1556,17 +2116,29 @@ mod tests {
     fn streaming_http_validates_status_shapes() {
         let request = StreamingAuthenticatedGet { api: &STREAM_HTTP, handle: 1 };
         STREAM_MODE.store(0, Ordering::Release);
-        assert_eq!(request.poll(), Ok(StreamingHttpObservation {
-            status: StreamingHttpStatus::Pending, http_status: Some(200), available: 4, worker_running: true,
-        }));
+        assert_eq!(
+            request.poll(),
+            Ok(StreamingHttpObservation {
+                status: StreamingHttpStatus::Pending,
+                http_status: Some(200),
+                available: 4,
+                worker_running: true,
+            })
+        );
         for mode in [1, 2, 3, 5] {
             STREAM_MODE.store(mode, Ordering::Release);
             assert_eq!(request.poll(), Err(Error::INVALID));
         }
         STREAM_MODE.store(4, Ordering::Release);
-        assert_eq!(request.poll(), Ok(StreamingHttpObservation {
-            status: StreamingHttpStatus::Complete, http_status: Some(200), available: 4, worker_running: false,
-        }));
+        assert_eq!(
+            request.poll(),
+            Ok(StreamingHttpObservation {
+                status: StreamingHttpStatus::Complete,
+                http_status: Some(200),
+                available: 4,
+                worker_running: false,
+            })
+        );
         assert_eq!(request.read(&mut []), Err(Error::INVALID));
         request.release().unwrap();
     }
@@ -1603,18 +2175,28 @@ mod tests {
     fn async_websocket_rejects_malformed_status_shapes() {
         let socket = AsyncTextWebSocket { api: &WEBSOCKET, handle: 1 };
         MODE.store(0, Ordering::Release);
-        assert_eq!(socket.poll(), Ok(AsyncWebSocketObservation {
-            status: AsyncWebSocketStatus::Connected, send: AsyncWebSocketSend::Pending,
-            receive_length: 4, worker_running: true,
-        }));
+        assert_eq!(
+            socket.poll(),
+            Ok(AsyncWebSocketObservation {
+                status: AsyncWebSocketStatus::Connected,
+                send: AsyncWebSocketSend::Pending,
+                receive_length: 4,
+                worker_running: true,
+            })
+        );
         for mode in [1, 2, 3, 5] {
             MODE.store(mode, Ordering::Release);
             assert_eq!(socket.poll(), Err(Error::INVALID));
         }
         MODE.store(4, Ordering::Release);
-        assert_eq!(socket.poll(), Ok(AsyncWebSocketObservation {
-            status: AsyncWebSocketStatus::Failed(Error::IO), send: AsyncWebSocketSend::Complete(Err(Error::IO)),
-            receive_length: 0, worker_running: false,
-        }));
+        assert_eq!(
+            socket.poll(),
+            Ok(AsyncWebSocketObservation {
+                status: AsyncWebSocketStatus::Failed(Error::IO),
+                send: AsyncWebSocketSend::Complete(Err(Error::IO)),
+                receive_length: 0,
+                worker_running: false,
+            })
+        );
     }
 }

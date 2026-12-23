@@ -35,7 +35,7 @@
       }
 
       function tileFormSnapshot() {
-        return JSON.stringify(Array.from(byId("tile-editor").querySelectorAll("input, select, textarea"),
+        return JSON.stringify(Array.from(byId("tile-editor").querySelectorAll("input, select:not(#tile-camera):not(#tile-switch):not(#tile-climate), textarea"),
           input => input.type === "checkbox" ? input.checked : input.value));
       }
 
@@ -81,6 +81,9 @@
       }
 
       const galleryApi = body => api("/admin/gallery/browse", { method: "PUT", body: JSON.stringify(body) });
+      const showCameraPicker = hatiEntityPicker(byId, galleryApi, updateTileFormDirty, message, "cameras");
+      const showSwitchPicker = hatiEntityPicker(byId, galleryApi, updateTileFormDirty, message, "switches");
+      const showClimatePicker = hatiEntityPicker(byId, galleryApi, updateTileFormDirty, message, "climates");
 
       async function releaseGalleryBrowser(state) {
         if (!state?.token) return;
@@ -149,6 +152,8 @@
             displayGalleryFolders(state, result.children);
             return;
           }
+          byId("gallery-browser-status").textContent = result.phase === "connecting"
+            ? "Connecting to Home Assistant…" : "Loading folders…";
           await new Promise(resolve => setTimeout(resolve, 500));
         }
         throw new Error("Home Assistant Media folder browsing timed out");
@@ -350,6 +355,21 @@
       function gridRanges(source) {
         const { entries, ranges, arrayEnd } = documentRanges(source, "tiles", 35);
         return { tiles: entries, ranges, arrayEnd };
+      }
+
+      function compactTiles(source) {
+        const grid = gridRanges(source);
+        if (!grid.tiles.some(tile => (tile.type ?? 0) === 0)) return source;
+        const kept = [];
+        grid.tiles.forEach((tile, index) => {
+          if ((tile.type ?? 0) === 0) return;
+          const pos = gridPosition(tile, index), changes = {};
+          if (number(tile.col, kept.length % 7) !== pos.col) changes.col = pos.col;
+          if (number(tile.row, Math.floor(kept.length / 7)) !== pos.row) changes.row = pos.row;
+          const raw = source.slice(grid.ranges[index].start, grid.ranges[index].end);
+          kept.push(patchObject(raw, { start: 0, end: raw.length }, changes));
+        });
+        return source.slice(0, grid.ranges[0].start) + kept.join(",") + source.slice(grid.arrayEnd);
       }
 
       function folderRanges(source) {
@@ -592,7 +612,10 @@
         byId("tile-gallery-sd-fields").hidden = gallerySource === "1" || gallerySource === "2";
         byId("tile-gallery-media-fields").hidden = gallerySource !== "2";
         byId("tile-gallery-ha-hint").hidden = gallerySource !== "1" && gallerySource !== "2";
-        byId("tile-entity-fields").hidden = !Object.hasOwn(entityKeys, type) || (type === "22" && gallerySource !== "1");
+        byId("tile-entity-fields").hidden = type === "18" || type === "5" || type === "17" || !Object.hasOwn(entityKeys, type) || (type === "22" && gallerySource !== "1");
+        showCameraPicker(type === "18");
+        showSwitchPicker(type === "5");
+        showClimatePicker(type === "17");
         byId("tile-entity").placeholder = type === "22"
           ? "image.family or camera.front_door" : "sensor.temperature, light.living_room or climate.room";
         byId("tile-sensor-fields").hidden = type !== "1";
@@ -601,7 +624,7 @@
       function selectTile() {
         closeGalleryBrowser();
         const index = Number(byId("tile-list").value);
-        const tile = visual && (index === visual.tiles.length && draftCell ? draftCell : visual.tiles[index]);
+        const tile = visual && (draftCell && index === draftCell.index ? draftCell : visual.tiles[index]);
         selectedTile = index;
         tileFormDirty = false;
         const type = tile && Number.isInteger(tile.type) ? tile.type : 0;
@@ -658,7 +681,7 @@
         byId("tile-color").value = colorHex(tileColor(tile));
         byId("tile-editor").hidden = false;
         byId("tile-hint").textContent = `Editing tile ${index + 1}.` +
-          (![0, 1, 2, 4, 5, 7, 8, 9, 10, 17, 22].includes(type)
+          (![0, 1, 2, 4, 5, 7, 8, 9, 10, 17, 18, 22].includes(type)
             ? " Type-specific settings remain available in advanced JSON." : "") +
           (initialFields.bg_color > 0xffffff
             ? " This imported background color is shown here, but ESP32-OS does not yet render its encoded format."
@@ -732,22 +755,18 @@
           const pos = gridPosition(tile, index);
           return (tile.type ?? 0) === 0 && pos.col === col && pos.row === row;
         });
-        if (existing >= 0) {
-          chooseGridTile(existing);
-          return;
-        }
         if (draftCell && draftCell.col === col && draftCell.row === row) return;
         if (tileFormDirty && !window.confirm("Discard unapplied tile changes?")) return;
-        if (visual.tiles.length >= 35) {
+        if (existing < 0 && visual.tiles.length >= 35) {
           message("The grid already contains 35 tile entries. Edit an empty tile instead.");
           return;
         }
-        draftCell = { type: 0, col, row };
+        draftCell = { type: 0, col, row, index: existing < 0 ? visual.tiles.length : existing };
         const list = byId("tile-list");
         for (const option of Array.from(list.options))
-          if (option.dataset.draft === "true") option.remove();
+          if (option.dataset.draft === "true" || option.value === String(draftCell.index)) option.remove();
         const option = document.createElement("option");
-        option.value = String(visual.tiles.length);
+        option.value = String(draftCell.index);
         option.textContent = `New tile (${col}, ${row})`;
         option.dataset.draft = "true";
         list.append(option);
@@ -958,13 +977,15 @@
           return fields.col < col + width && fields.col + fields.span_w > col &&
             fields.row < row + height && fields.row + fields.span_h > row;
         })) throw new Error("Tile overlaps another tile.");
-        const tile = draftCell && selectedTile === visual.tiles.length ? draftCell : visual.tiles[selectedTile];
+        const tile = draftCell && selectedTile === draftCell.index ? draftCell : visual.tiles[selectedTile];
         const changes = tileChanges(tile, initialFields, fields);
-        if (draftCell && selectedTile === visual.tiles.length) {
-          if (!Object.keys(changes).length) return;
+        if (draftCell && selectedTile === draftCell.index) {
+          if (fields.type === 0) { selectTile(); return; }
           const source = byId("tiles").value;
-          const addition = `${visual.tiles.length ? "," : ""}${JSON.stringify({ type: fields.type, col: fields.col, row: fields.row, ...changes })}`;
-          byId("tiles").value = source.slice(0, visual.arrayEnd) + addition + source.slice(visual.arrayEnd);
+          const value = JSON.stringify({ type: fields.type, col: fields.col, row: fields.row, ...changes });
+          const range = visual.ranges[selectedTile];
+          byId("tiles").value = range ? source.slice(0, range.start) + value + source.slice(range.end)
+            : source.slice(0, visual.arrayEnd) + (visual.tiles.length ? "," : "") + value + source.slice(visual.arrayEnd);
         } else {
           byId("tiles").value = patchObject(byId("tiles").value, visual.ranges[selectedTile], changes);
         }
@@ -1170,12 +1191,15 @@
           const id = byId("folder").value;
           if (id !== loadedFolder) throw new Error("Load the selected folder before saving.");
           if (tileFormDirty) applyTile();
-          const body = byId("tiles").value;
+          const body = compactTiles(byId("tiles").value);
+          const selected = visual ? visual.tiles.slice(0, selectedTile).filter(tile => (tile.type ?? 0) !== 0).length : 0;
           tileBusy = true;
           byId("panel-tiles").inert = true;
           updateSaveButtons();
           await api(`/admin/tiles?folder=${encodeURIComponent(id)}`, { method: "PUT", body });
           loadedTiles = body;
+          byId("tiles").value = body;
+          refreshVisual(selected);
           message("Tiles saved.");
         } catch (error) { message(error.message); }
         finally {

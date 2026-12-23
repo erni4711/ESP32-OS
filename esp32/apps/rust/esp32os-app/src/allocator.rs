@@ -1,9 +1,9 @@
 use crate::{App, Error, Result, raw};
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::{self, null_mut};
-use core::sync::atomic::{AtomicPtr, Ordering};
 #[cfg(feature = "allocation-stats")]
 use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 /// Requested ABI heap bytes, including this allocator's alignment overhead.
 #[cfg(feature = "allocation-stats")]

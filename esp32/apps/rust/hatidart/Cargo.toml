@@ -6,3 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 esp32os-app = { path = "../esp32os-app" }
+esp32os-lvgl-remote = { path = "../lvgl-remote" }
+
+[dev-dependencies]
+esp32os-lvgl-protocol = { path = "../lvgl-protocol" }

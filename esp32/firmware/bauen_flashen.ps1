@@ -67,6 +67,10 @@ param(
     [switch]$NativeGlobalHeap,
     # Experimenteller LCD-X-Direktzeichner ohne Fenster-Pixelpuffer; nur bauen.
     [switch]$BufferlessLcdX,
+    # Experimenteller HATi-Zeichner auf dem angezeigten LCD-X-Bildspeicher.
+    [switch]$HatiSingleFramebuffer,
+    # Experimentelle feste LCD-X-Bildspeicher am Ende des PSRAM; nur bauen.
+    [switch]$FixedFramebuffers,
     # Experimentelle 12-MiB-Datenpartition: ausschließlich bauen, nie flashen.
     [switch]$HatiLayout12M,
     # Experimenteller HATi-eapp-Modus: nur bauen, niemals automatisch flashen.
@@ -98,6 +102,23 @@ if ($BufferlessLcdX) {
     $env:ESP32OS_NATIVE_LCD_X = '1'
     $env:ESP32OS_DIRECT_LCD_X = '1'
     $env:ESP32OS_BUFFERLOS_LCD_X = '1'
+}
+if (Test-Path Env:ESP32OS_HATI_SINGLE_FRAME) {
+    throw 'Set -HatiSingleFramebuffer instead of ESP32OS_HATI_SINGLE_FRAME'
+}
+if ($HatiSingleFramebuffer -and ($BufferlessLcdX -or -not $HatiEapps -or -not $FixedFramebuffers -or $Board -ne 'waveshare-lcd-x' -or -not $NurBauen -or $Release)) {
+    throw 'HatiSingleFramebuffer requires -HatiEapps -FixedFramebuffers -Board waveshare-lcd-x -NurBauen without -BufferlessLcdX or -Release'
+}
+if ($HatiSingleFramebuffer) {
+    $env:ESP32OS_NATIVE_LCD_X = '1'
+    $env:ESP32OS_DIRECT_LCD_X = '1'
+    $env:ESP32OS_HATI_SINGLE_FRAME = '1'
+}
+if (Test-Path Env:ESP32OS_FIXED_FRAMEBUFFER) {
+    throw 'Set -FixedFramebuffers instead of ESP32OS_FIXED_FRAMEBUFFER'
+}
+if ($FixedFramebuffers -and ($Board -ne 'waveshare-lcd-x' -or $Bin -ne 'pudding-p4' -or $Nur -notin @('esp32os', 'factory') -or -not $NurBauen -or $Release -or $ChipRevision -ne 'rev1_3')) {
+    throw 'FixedFramebuffers requires LCD-X rev1_3, -Nur esp32os and -NurBauen without -Release'
 }
 if ($NativeApps -and ($Bin -ne 'pudding-p4' -or $Nur -notin @('esp32os', 'factory'))) {
     throw 'NativeApps requires -Nur esp32os (or factory)'
@@ -219,6 +240,8 @@ if ($HatiEappWebSocket) { $eo += 'w' }
 if ($HatiEappStreamHttp) { $eo += 's' }
 if ($NativeGlobalHeap) { $eo += 'g' }
 if ($BufferlessLcdX) { $eo += 'b' }
+if ($HatiSingleFramebuffer) { $eo += '1' }
+if ($FixedFramebuffers) { $eo += 'f' }
 # ESP-IDF erlaubt unter Windows maximal zehn Zeichen im Build-Ordnernamen.
 if ((Split-Path $eo -Leaf).Length -gt 10) {
     $kurzBoard = if ($HatiLayout12M) { 'h' } elseif ($Board -eq 'guition') { 'g' } elseif ($Board -eq 'waveshare-lcd-x') { 'x' } else { 'w' }
@@ -248,8 +271,25 @@ if ($NativeApps) {
     $env:ESP_IDF_SDKCONFIG_DEFAULTS += ';O:\esp32\firmware\sdkconfig.defaults.native_apps'
     Write-Warning 'NativeApps enables execution from PSRAM heap; run trusted apps only'
 }
+if ($HatiSingleFramebuffer) {
+    $env:ESP_IDF_SDKCONFIG_DEFAULTS += ';O:\esp32\firmware\sdkconfig.defaults.hati_single_fb'
+}
 if ($Board -eq 'waveshare-lcd-x') {
     $env:ESP_IDF_SYS_EXTRA_COMPONENTS_FILE = 'O:\esp32\firmware\extra_components_lcd_x.toml'
+    if ($FixedFramebuffers) {
+        $env:IDF_PATH = Join-Path $env:USERPROFILE '.espressif\esp-idf\v5.5.5'
+        $fbCount = if ($HatiSingleFramebuffer) { 1 } else { 2 }
+        $fbOverrides = if ($HatiSingleFramebuffer) { 'C:\p4fx1c' } else { 'C:\p4fxc' }
+        python (Join-Path $PSScriptRoot 'werkzeuge\fixed_lcd_x_idf.py') $env:IDF_PATH $fbOverrides --buffers $fbCount
+        if ($LASTEXITCODE -ne 0) { throw 'Fixed framebuffer ESP-IDF override preparation failed' }
+        $env:ESP_IDF_SYS_EXTRA_COMPONENTS_FILE = if ($HatiSingleFramebuffer) {
+            'O:\esp32\firmware\extra_components_lcd_x_single_fb.toml'
+        } else {
+            'O:\esp32\firmware\extra_components_lcd_x_fixed_fb.toml'
+        }
+        $env:ESP32OS_FIXED_FRAMEBUFFER = '1'
+        $env:ESP32OS_PSRAM_ADDRESSES = '1'
+    }
 } else {
     Remove-Item Env:ESP_IDF_SYS_EXTRA_COMPONENTS_FILE -ErrorAction SilentlyContinue
 }

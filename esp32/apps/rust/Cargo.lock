@@ -20,6 +20,18 @@ name = "esp32os-http-wire"
 version = "0.1.0"
 
 [[package]]
+name = "esp32os-lvgl-protocol"
+version = "0.1.0"
+
+[[package]]
+name = "esp32os-lvgl-remote"
+version = "0.1.0"
+dependencies = [
+ "esp32os-app",
+ "esp32os-lvgl-protocol",
+]
+
+[[package]]
 name = "hati-admin"
 version = "0.1.0"
 dependencies = [
@@ -51,6 +63,7 @@ name = "hati-desktop"
 version = "0.1.0"
 dependencies = [
  "esp32os-app",
+ "esp32os-lvgl-protocol",
  "hati-core",
  "hati-ipc",
  "serde_json",
@@ -61,6 +74,7 @@ name = "hati-gallery"
 version = "0.1.0"
 dependencies = [
  "esp32os-app",
+ "esp32os-lvgl-protocol",
  "hati-core",
  "hati-ipc",
  "hati-jpeg",
@@ -71,6 +85,8 @@ name = "hati-ipc"
 version = "0.1.0"
 dependencies = [
  "esp32os-app",
+ "esp32os-lvgl-protocol",
+ "esp32os-lvgl-remote",
  "hati-core",
 ]
 
@@ -91,6 +107,8 @@ name = "hatidart"
 version = "0.1.0"
 dependencies = [
  "esp32os-app",
+ "esp32os-lvgl-protocol",
+ "esp32os-lvgl-remote",
 ]
 
 [[package]]

@@ -7,7 +7,7 @@ use core::fmt;
 
 pub const MAX_FILE_SIZE: usize = 512 * 1024;
 // The firmware's esp32os_app_alloc must enforce the same image limit.
-pub const MAX_IMAGE_SIZE: usize = 320 * 1024;
+pub const MAX_IMAGE_SIZE: usize = 384 * 1024;
 
 const MAX_SEGMENTS: usize = 16;
 const PT_LOAD: u32 = 1;
@@ -545,18 +545,18 @@ mod tests {
     }
 
     #[test]
-    fn accepts_320_kib_loaded_image_and_rejects_larger_images_and_files() {
+    fn accepts_384_kib_loaded_image_and_rejects_larger_images_and_files() {
         let mut b = fixture();
-        put32(&mut b, 52 + 32 + 20, 320 * 1024 - 0x140);
+        put32(&mut b, 52 + 32 + 20, 384 * 1024 - 0x140);
         b.resize(512 * 1024, 0);
         let image = Image::parse(&b).unwrap();
-        assert_eq!(image.memory_size(), 320 * 1024);
+        assert_eq!(image.memory_size(), 384 * 1024);
         let mut memory = vec![0; image.memory_size()];
         image.load(&mut memory, 0x1000).unwrap();
 
-        put32(&mut b, 52 + 32 + 20, 320 * 1024 - 0x140 + 1);
+        put32(&mut b, 52 + 32 + 20, 384 * 1024 - 0x140 + 1);
         assert!(Image::parse(&b).is_err());
-        put32(&mut b, 52 + 32 + 20, 320 * 1024 - 0x140);
+        put32(&mut b, 52 + 32 + 20, 384 * 1024 - 0x140);
         b.push(0);
         assert_eq!(Image::parse(&b).err(), Some(Error("ELF file too large")));
     }

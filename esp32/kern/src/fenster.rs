@@ -231,9 +231,15 @@ pub(crate) struct DirektZiel {
     pub(crate) flip: bool,
 }
 
-// The pointer is borrowed for a scoped call and is only dereferenced while
-// holding the world mutex. Removing it also takes the same mutex.
+// The registered target is only dereferenced while holding the world mutex;
+// its scoped session or single-framebuffer guard controls its lifetime.
 unsafe impl Send for DirektZiel {}
+
+pub(crate) struct Einzelbild {
+    pub(crate) ziel: DirektZiel,
+    pub(crate) besitzer: Option<u32>,
+    pub(crate) geaendert: bool,
+}
 
 /// Zustand eines Fadens (KolibriOS-Slot).
 pub struct FadenZ {
@@ -304,6 +310,7 @@ pub struct Welt {
     app_zeichenpuffer: Option<core::cell::RefCell<AppZeichenpuffer>>,
     pub(crate) direkt_ziel: Option<DirektZiel>,
     pub(crate) direkt_ziel_benoetigt: bool,
+    pub(crate) einzelbild: Option<Einzelbild>,
     direkt_hintergrund_schaden: Vec<Clip>,
     pub maus: Maus,
     /// Gedrückter Knopf: (Slot, Kennung, Tasten, Rechteck im Fenster beim
@@ -420,6 +427,44 @@ pub fn mit_direkt_ziel<R>(pixel: &mut [u16], flip: bool, f: impl FnOnce(&DirektZ
     Ok(ergebnis)
 }
 
+/// Keeps an experimental single-framebuffer target registered until dropped.
+pub struct EinzelbildWache {
+    _privat: (),
+}
+
+impl Drop for EinzelbildWache {
+    fn drop(&mut self) {
+        crate::prozess::kern_abschnitt(|| mit_welt(|w| {
+            w.einzelbild = None;
+            w.alles();
+        }));
+    }
+}
+
+/// Register a panel framebuffer for targeted in-place drawing.
+///
+/// # Safety
+/// The framebuffer must stay allocated until the returned guard is dropped.
+/// All CPU access to its pixels must be serialized by the world mutex.
+pub unsafe fn einzelbild_installieren(
+    ptr: *mut u16, len: usize, flip: bool,
+) -> Result<EinzelbildWache, DirektZielFehler> {
+    crate::prozess::kern_abschnitt(|| mit_welt(|w| {
+        if w.einzelbild.is_some() || w.direkt_redraw_aktiv {
+            return Err(DirektZielFehler::BereitsBelegt);
+        }
+        let expected = usize::try_from(w.w).ok().and_then(|width|
+            usize::try_from(w.h).ok().and_then(|height| width.checked_mul(height)));
+        let ptr = core::ptr::NonNull::new(ptr).ok_or(DirektZielFehler::UngueltigeFlaeche)?;
+        if expected != Some(len) || len == 0 || !ptr.as_ptr().is_aligned() {
+            return Err(DirektZielFehler::UngueltigeFlaeche);
+        }
+        w.einzelbild = Some(Einzelbild { ziel: DirektZiel { ptr, len, flip }, besitzer: None, geaendert: false });
+        w.alles();
+        Ok(EinzelbildWache { _privat: () })
+    }))
+}
+
 /// Repariert Hintergrundschäden auf dem aktuell ausgeliehenen Ziel.
 pub fn direkt_hintergrund_aktualisieren() -> Result<Clip, DirektZeichenfehler> {
     crate::prozess::kern_abschnitt(|| mit_welt(|w| {
@@ -523,6 +568,7 @@ impl Welt {
             app_zeichenpuffer: None,
             direkt_ziel: None,
             direkt_ziel_benoetigt: false,
+            einzelbild: None,
             direkt_hintergrund_schaden: Vec::new(),
             maus: Maus::default(),
             druck: None,
@@ -757,6 +803,60 @@ impl Welt {
             }
         }
         Ok(Some(sicherung))
+    }
+
+    pub(crate) fn gepuffert_zeichnen(
+        &mut self, s: usize, mut zeichnen: impl FnMut(&mut Zeichner<'_>),
+    ) -> Result<Clip, DirektZeichenfehler> {
+        let skin = self.skin.clone();
+        let fe = self.slots.get_mut(s).and_then(Option::as_mut).and_then(|fz| fz.fenster.as_mut())
+            .ok_or(DirektZeichenfehler::KeinFenster)?;
+        let (ax, ay, aw, ah) = fe.arbeitsbereich(&skin);
+        let relativ = fe.flags & 2 != 0;
+        let mit_skin = matches!(fe.stil, 3 | 4);
+        let mut z = Zeichner::neu(&mut fe.buf);
+        if relativ {
+            z.ox = ax;
+            z.oy = ay;
+            z.clip = Clip { x0: ax, y0: ay, x1: ax + aw, y1: ay + ah };
+        } else if mit_skin {
+            z.oy = fe.versatz;
+            z.clip = Clip { x0: ax, y0: ay, x1: ax + aw, y1: ay + ah };
+        } else {
+            z.clip = Clip { x0: 0, y0: 0, x1: fe.w, y1: fe.h };
+        }
+        zeichnen(&mut z);
+        Ok(if fe.minimiert { crate::grafik::LEER } else { z.beruehrt.verschoben(fe.x, fe.y) })
+    }
+
+    /// Keep the window backing store current while drawing an unobscured window
+    /// to a single panel framebuffer. Covered windows remain compositor-owned.
+    pub fn einzelbild_zeichnen(
+        &mut self, s: usize, pixel: &mut [u16], flip: bool,
+        mut zeichnen: impl FnMut(&mut Zeichner<'_>),
+    ) -> Result<bool, DirektZeichenfehler> {
+        if usize::try_from(self.w).ok().and_then(|w| usize::try_from(self.h).ok().and_then(|h| w.checked_mul(h)))
+            != Some(pixel.len())
+        {
+            return Err(DirektZeichenfehler::UngueltigeFlaeche);
+        }
+        let rechteck = self.fenster_rechteck(s);
+        let bildschirm = Clip { x0: 0, y0: 0, x1: self.w, y1: self.h };
+        let direkt = !self.touchpad && !rechteck.leer() && rechteck.schnitt(bildschirm) == rechteck
+            && self.stapel.iter().position(|&slot| slot == s).is_some_and(|position|
+                self.stapel[position + 1..].iter().all(|&slot| self.fenster_rechteck(slot).schnitt(rechteck).leer()));
+        let bereich = self.gepuffert_zeichnen(s, &mut zeichnen)?;
+        if direkt {
+            match self.direkt_zeichnen(s, pixel, flip, &mut zeichnen) {
+                Ok(_) => return Ok(true),
+                Err(error) => {
+                    self.markiere(bereich);
+                    return Err(error);
+                }
+            }
+        }
+        self.markiere(bereich);
+        Ok(false)
     }
 
     /// Eine Zeichenoperation auf die sichtbaren Clientbereiche des Fensters anwenden.
@@ -1002,6 +1102,11 @@ impl Welt {
 
     pub fn faden_weg(&mut self, tid: u32) {
         self.fokus_weg(tid);
+        if let Some(einzelbild) = self.einzelbild.as_mut()
+            && einzelbild.besitzer == Some(tid)
+        {
+            einzelbild.besitzer = None;
+        }
         if let Some(s) = self.slot_von(tid) {
             let alt_aktiv = self.aktiv();
             let alt = self.fenster_rechteck(s);
@@ -1059,6 +1164,12 @@ impl Welt {
     /// Nach dem Entfernen des Fensters in Slot `s`: Stapel, Taskleiste,
     /// gehaltener Druck, neues aktives Fenster.
     fn nach_fenster_weg(&mut self, s: usize, liste_melden: bool, alt_aktiv: Option<usize>) {
+        let tid = self.slots.get(s).and_then(Option::as_ref).map(|f| f.tid);
+        if let Some(einzelbild) = self.einzelbild.as_mut()
+            && tid.is_some() && einzelbild.besitzer == tid
+        {
+            einzelbild.besitzer = None;
+        }
         self.stapel.retain(|&x| x != s);
         if liste_melden {
             self.liste_geaendert();

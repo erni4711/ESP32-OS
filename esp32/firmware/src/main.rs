@@ -455,6 +455,9 @@ fn main() {
         pudding_fw::speicherwacht::starten();
         // JPEG über die Hardware-Einheit (P2); progressiv → Software
         kolibri::dekoder::jpeg_hw_setzen(pudding_fw::jpeg::dekodieren);
+        if !kern::native_jpeg::register(pudding_fw::jpeg::native_dekodieren) {
+            log::error!("Native JPEG decoder registration failed");
+        }
         #[cfg(esp32os_testbilder)]
         pudding_fw::testbilder::ablegen_und_messen();
         desktop::shell::anwendungen_setzen(&desktop::anwendungen());
@@ -604,6 +607,22 @@ fn main() {
     } else {
         None
     };
+    let einzelbild = if desktop_start && desktop::DIREKT_LCD_X_TEST
+        && !bufferlos && option_env!("ESP32OS_HATI_SINGLE_FRAME").is_some()
+    {
+        // SAFETY: Display outlives the guard. App rendering and compositor
+        // access to this framebuffer are serialized by the world mutex.
+        let wache = unsafe {
+            kern::fenster::einzelbild_installieren(
+                disp.gezeigt().cast_mut(), LCD_W * LCD_H, false,
+            )
+        }.expect("experimental HATi framebuffer");
+        log::warn!("Experimental HATi single-framebuffer drawing enabled; tearing is possible");
+        Some(wache)
+    } else {
+        None
+    };
+    let mut einzelbild_bestaetigt = false;
     // M4: Programm-Pool erst jetzt (Bildspeicher von Anzeige und Pipeline
     // liegen schon) – nur im Desktop (Spiele haben ihre eigenen Abbilder)
     if ziel == SpielId::Konsole {
@@ -1204,8 +1223,49 @@ fn main() {
                 kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.alles()));
                 direkt_flip = Some(flip);
             }
-            let fb = disp.acquire();
             let layout = pudding_core::present::Layout::new(desktop::BREITE, desktop::HOEHE, LCD_W, LCD_H, flip);
+            if einzelbild.is_some() {
+                if !einzelbild_bestaetigt && kern::sys::einzelbild_aufrufe() != 0 {
+                    einzelbild_bestaetigt = true;
+                    log::info!("HATi single-framebuffer direct drawing observed");
+                }
+                let result = kern::sys::einzelbild_ausgeben(streifen, flip, |y, p, fb| {
+                    // SAFETY: the target has native panel dimensions and is
+                    // exclusively borrowed under the world mutex.
+                    unsafe { pudding_core::present::drehen_skaliert(&p.px, p.h, fb.as_mut_ptr(), y, &layout) };
+                    Ok::<(), i32>(())
+                }, |fb| {
+                    // SAFETY: the world lock excludes CPU framebuffer writes.
+                    let code = unsafe {
+                        esp_idf_svc::sys::esp_cache_msync(
+                            fb.as_mut_ptr().cast(), pudding_fw::display::FB_BYTES,
+                            hw::CACHE_MSYNC_DIR_C2M as _,
+                        )
+                    };
+                    if code == 0 { Ok(()) } else { Err(code) }
+                });
+                match result {
+                    Ok(true) => dt = pacer.frame(pudding_fw::display::refreshes().wrapping_add(1), hw::now_us()),
+                    Ok(false) => {
+                        std::thread::sleep(std::time::Duration::from_millis(4));
+                        dt = pacer.period();
+                    }
+                    Err(code) => {
+                        log::error!("LCD-X single-framebuffer cache flush failed ({code})");
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                }
+                if foto_nr < foto_zeiten.len() && foto_uhr() - foto_start >= foto_zeiten[foto_nr] {
+                    einzelbild_foto(disp.gezeigt(), foto_nr as u32, flip);
+                    foto_nr += 1;
+                }
+                if let Some(n) = desktop::konfig::FOTO_WUNSCH.swap(0, Ordering::Relaxed).checked_sub(1) {
+                    einzelbild_foto(disp.gezeigt(), n, flip);
+                }
+                continue;
+            }
+            let fb = disp.acquire();
             let gezeichnet = kern::sys::streifen_ausgeben(streifen, |y, p| {
                 // SAFETY: acquire liefert einen freien Panelpuffer; Layout und
                 // Streifen stimmen mit den nativen Panelmassen überein.
@@ -1481,6 +1541,23 @@ enum Daten {
     Doom(&'static [u8]),
     #[cfg(feature = "quake")]
     Quake(quake::Pak),
+}
+
+fn einzelbild_foto(fb: *const u16, nummer: u32, flip: bool) {
+    kern::kern_abschnitt(|| kern::fenster::mit_welt(|_| {
+        // SAFETY: the world lock excludes all CPU writes to this framebuffer.
+        let code = unsafe {
+            esp_idf_svc::sys::esp_cache_msync(
+                fb.cast_mut().cast(), pudding_fw::display::FB_BYTES,
+                hw::CACHE_MSYNC_DIR_C2M as _,
+            )
+        };
+        if code != 0 {
+            log::error!("LCD-X single-framebuffer screenshot flush failed ({code})");
+            return;
+        }
+        pudding_fw::foto::senden(fb, nummer, flip);
+    }));
 }
 
 fn daten_laden(ziel: SpielId) -> Daten {

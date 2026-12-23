@@ -1,14 +1,26 @@
 //! Independent Gallery lease and result inbox on the shared HA session.
 
+use crate::{
+    gallery_catalog::{Catalog, Request, Status},
+    gallery_fetch::Fetch,
+    ha_session::{Session, Socket},
+};
 use alloc::vec::Vec;
 use esp32os_app::{Error, StreamingGet};
-use hati_core::{desktop_lease::{Lease, LeaseError}, document_wire, gallery, gallery_media_json, ha, ha_events::{self, Connection, ExternalMessage, Inbox}};
-use crate::{gallery_catalog::{Catalog, Status}, gallery_fetch::Fetch, ha_session::{Session, Socket}};
+use hati_core::{
+    desktop_lease::{Lease, LeaseError},
+    document_wire, gallery, gallery_media_json, ha,
+    ha_events::{self, Connection, ExternalMessage, Inbox},
+};
 
 pub struct MissingSocket;
 impl ExternalMessage for MissingSocket {
-    fn read(&mut self, _: u32, _: &mut [u8]) -> Result<usize, i32> { Err(Error::NO_PEER.0) }
-    fn acknowledge(&mut self) -> Result<(), i32> { Err(Error::NO_PEER.0) }
+    fn read(&mut self, _: u32, _: &mut [u8]) -> Result<usize, i32> {
+        Err(Error::NO_PEER.0)
+    }
+    fn acknowledge(&mut self) -> Result<(), i32> {
+        Err(Error::NO_PEER.0)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -32,8 +44,12 @@ pub struct Gallery<'a> {
 }
 
 impl<'a> Gallery<'a> {
-    pub fn owner(&self) -> Option<u32> { self.lease.owner() }
-    pub fn has_external(&self) -> bool { self.inbox.has_external() }
+    pub fn owner(&self) -> Option<u32> {
+        self.lease.owner()
+    }
+    pub fn has_external(&self) -> bool {
+        self.inbox.has_external()
+    }
     pub fn external_expired(&self, now: u64) -> bool {
         self.has_external() && now >= self.external_deadline
     }
@@ -101,9 +117,45 @@ impl<'a> Gallery<'a> {
         self.start_catalog_mode(peer, root, true)
     }
 
+    pub fn start_cameras(&mut self, peer: u32) -> Result<u32, i32> {
+        self.start_entities(peer, Catalog::cameras)
+    }
+
+    pub fn start_switches(&mut self, peer: u32) -> Result<u32, i32> {
+        self.start_entities(peer, Catalog::switches)
+    }
+
+    pub fn start_climates(&mut self, peer: u32) -> Result<u32, i32> {
+        self.start_entities(peer, Catalog::climates)
+    }
+
+    fn start_entities(&mut self, peer: u32, create: fn() -> Result<Catalog, Error>) -> Result<u32, i32> {
+        if peer == 0 || self.owner() != Some(peer) {
+            return Err(Error::NO_PEER.0);
+        }
+        if self.catalog.is_some()
+            || self.catalog_orphan.is_some()
+            || self.fetch.is_some()
+            || self.fetch_orphan.is_some()
+        {
+            return Err(Error::BUSY.0);
+        }
+        let token = self.next_catalog.checked_add(1).ok_or(Error::INVALID.0)?;
+        let catalog = create().map_err(|error| error.0)?;
+        self.next_catalog = token;
+        self.catalog = Some((token, catalog));
+        Ok(token)
+    }
+
     fn start_catalog_mode(&mut self, peer: u32, root: &str, browsing: bool) -> Result<u32, i32> {
-        if peer == 0 || self.owner() != Some(peer) { return Err(Error::NO_PEER.0); }
-        if self.catalog.is_some() || self.catalog_orphan.is_some() || self.fetch.is_some() || self.fetch_orphan.is_some() {
+        if peer == 0 || self.owner() != Some(peer) {
+            return Err(Error::NO_PEER.0);
+        }
+        if self.catalog.is_some()
+            || self.catalog_orphan.is_some()
+            || self.fetch.is_some()
+            || self.fetch_orphan.is_some()
+        {
             return Err(Error::BUSY.0);
         }
         let token = self.next_catalog.checked_add(1).ok_or(Error::INVALID.0)?;
@@ -114,9 +166,14 @@ impl<'a> Gallery<'a> {
     }
 
     pub fn catalog_status(&self, peer: u32, token: u32) -> Result<Status, i32> {
-        if peer == 0 || self.owner() != Some(peer) { return Err(Error::NO_PEER.0); }
-        self.catalog.as_ref().filter(|(current, _)| *current == token)
-            .map(|(_, catalog)| catalog.status()).ok_or(Error::NO_PEER.0)
+        if peer == 0 || self.owner() != Some(peer) {
+            return Err(Error::NO_PEER.0);
+        }
+        self.catalog
+            .as_ref()
+            .filter(|(current, _)| *current == token)
+            .map(|(_, catalog)| catalog.status())
+            .ok_or(Error::NO_PEER.0)
     }
 
     pub fn stop_catalog(&mut self, peer: u32, token: u32) -> Result<(), i32> {
@@ -124,44 +181,76 @@ impl<'a> Gallery<'a> {
         self.discard_catalog()
     }
 
-    pub fn catalog_child(&self, peer: u32, token: u32, directory: usize, index: usize) -> Result<Option<(usize, &str)>, i32> {
-        if peer == 0 || self.owner() != Some(peer) { return Err(Error::NO_PEER.0); }
+    pub fn catalog_child(
+        &self,
+        peer: u32,
+        token: u32,
+        directory: usize,
+        index: usize,
+    ) -> Result<Option<(usize, &str)>, i32> {
+        if peer == 0 || self.owner() != Some(peer) {
+            return Err(Error::NO_PEER.0);
+        }
         let (_, catalog) = self.catalog.as_ref().filter(|(current, _)| *current == token).ok_or(Error::NO_PEER.0)?;
         catalog.child(directory, index).map_err(|error| error.0)
     }
 
     pub fn catalog_location(&self, peer: u32, token: u32) -> Result<&str, i32> {
-        if peer == 0 || self.owner() != Some(peer) { return Err(Error::NO_PEER.0); }
+        if peer == 0 || self.owner() != Some(peer) {
+            return Err(Error::NO_PEER.0);
+        }
         let (_, catalog) = self.catalog.as_ref().filter(|(current, _)| *current == token).ok_or(Error::NO_PEER.0)?;
         catalog.location().map_err(|error| error.0)
     }
 
     pub fn catalog_image_title(&self, peer: u32, token: u32, index: usize) -> Result<&str, i32> {
-        if peer == 0 || self.owner() != Some(peer) { return Err(Error::NO_PEER.0); }
+        self.catalog_text(peer, token, index, false)
+    }
+
+    pub fn catalog_entity_name(&self, peer: u32, token: u32, index: usize) -> Result<&str, i32> {
+        self.catalog_text(peer, token, index, true)
+    }
+
+    fn catalog_text(&self, peer: u32, token: u32, index: usize, friendly_name: bool) -> Result<&str, i32> {
+        if peer == 0 || self.owner() != Some(peer) {
+            return Err(Error::NO_PEER.0);
+        }
         let (_, catalog) = self.catalog.as_ref().filter(|(current, _)| *current == token).ok_or(Error::NO_PEER.0)?;
-        catalog.image_title(index).map_err(|error| error.0)
+        if friendly_name { catalog.entity_name(index) } else { catalog.image_title(index) }.map_err(|error| error.0)
     }
 
     pub fn rebase_catalog(&mut self, peer: u32, token: u32, directory: usize) -> Result<(), i32> {
-        if peer == 0 || self.owner() != Some(peer) { return Err(Error::NO_PEER.0); }
-        if self.fetch.is_some() || self.fetch_orphan.is_some() { return Err(Error::BUSY.0); }
+        if peer == 0 || self.owner() != Some(peer) {
+            return Err(Error::NO_PEER.0);
+        }
+        if self.fetch.is_some() || self.fetch_orphan.is_some() {
+            return Err(Error::BUSY.0);
+        }
         let (_, catalog) = self.catalog.as_mut().filter(|(current, _)| *current == token).ok_or(Error::NO_PEER.0)?;
         catalog.rebase(directory).map_err(|error| error.0)
     }
 
     pub fn navigate_catalog(&mut self, peer: u32, token: u32, directory: Option<usize>) -> Result<(), i32> {
-        if peer == 0 || self.owner() != Some(peer) { return Err(Error::NO_PEER.0); }
-        if self.fetch.is_some() || self.fetch_orphan.is_some() { return Err(Error::BUSY.0); }
+        if peer == 0 || self.owner() != Some(peer) {
+            return Err(Error::NO_PEER.0);
+        }
+        if self.fetch.is_some() || self.fetch_orphan.is_some() {
+            return Err(Error::BUSY.0);
+        }
         let (_, catalog) = self.catalog.as_mut().filter(|(current, _)| *current == token).ok_or(Error::NO_PEER.0)?;
         match directory {
             Some(directory) => catalog.enter(directory),
             None => catalog.up(),
-        }.map_err(|error| error.0)
+        }
+        .map_err(|error| error.0)
     }
 
     pub fn advance_catalog<S: Socket>(&mut self, session: &mut Session<S>) {
         if let Some((_, catalog)) = self.catalog.as_mut() {
-            catalog.advance(|directory| session.queue_media(gallery::MediaRequest::Browse, directory));
+            catalog.advance(|request| match request {
+                Request::Browse(directory) => session.queue_media(gallery::MediaRequest::Browse, directory),
+                Request::Cameras => session.queue_camera_states(),
+            });
         }
     }
 
@@ -172,7 +261,11 @@ impl<'a> Gallery<'a> {
             || self.catalog.as_ref().is_some_and(|(_, catalog)| catalog.owns_reply(id))
     }
 
-    fn consume_catalog<I: gallery_media_json::Input<Error = Error>>(&mut self, id: u64, input: &mut I) -> Result<(), i32> {
+    fn consume_catalog<I: gallery_media_json::Input<Error = Error>>(
+        &mut self,
+        id: u64,
+        input: &mut I,
+    ) -> Result<(), i32> {
         if self.catalog_orphan == Some(id) {
             self.catalog_orphan = None;
             return Ok(());
@@ -188,7 +281,8 @@ impl<'a> Gallery<'a> {
                 Err(error) => Err(error.0),
             };
         }
-        let (_, catalog) = self.catalog.as_mut().filter(|(_, catalog)| catalog.owns_reply(id)).ok_or(Error::INVALID.0)?;
+        let (_, catalog) =
+            self.catalog.as_mut().filter(|(_, catalog)| catalog.owns_reply(id)).ok_or(Error::INVALID.0)?;
         match catalog.ingest(id, input) {
             Ok(()) => Ok(()),
             Err(error) if catalog.status() == Status::Failed(error) => Ok(()),
@@ -196,88 +290,132 @@ impl<'a> Gallery<'a> {
         }
     }
 
-        pub fn open_fetch<S: Socket>(&mut self, peer: u32, token: u32, index: usize, session: &mut Session<S>) -> Result<u32, i32> {
-            if peer == 0 || self.owner() != Some(peer) { return Err(Error::NO_PEER.0); }
-            if self.fetch.is_some() || self.fetch_orphan.is_some() { return Err(Error::BUSY.0); }
-            let catalog = self.catalog.as_ref().filter(|(current, _)| *current == token)
-                .map(|(_, catalog)| catalog).ok_or(Error::NO_PEER.0)?;
-            match catalog.status() {
-                Status::Scanning => return Err(Error::BUSY.0),
-                Status::Failed(error) => return Err(error.0),
-                Status::Ready(_) => {}
+    pub fn open_fetch<S: Socket>(
+        &mut self,
+        peer: u32,
+        token: u32,
+        index: usize,
+        session: &mut Session<S>,
+    ) -> Result<u32, i32> {
+        if peer == 0 || self.owner() != Some(peer) {
+            return Err(Error::NO_PEER.0);
+        }
+        if self.fetch.is_some() || self.fetch_orphan.is_some() {
+            return Err(Error::BUSY.0);
+        }
+        let catalog = self
+            .catalog
+            .as_ref()
+            .filter(|(current, _)| *current == token)
+            .map(|(_, catalog)| catalog)
+            .ok_or(Error::NO_PEER.0)?;
+        match catalog.status() {
+            Status::Scanning => return Err(Error::BUSY.0),
+            Status::Failed(error) => return Err(error.0),
+            Status::Ready(_) => {}
+        }
+        let image = catalog.image(index).ok_or(Error::INVALID.0)?;
+        let next = self.next_fetch.checked_add(1).ok_or(Error::INVALID.0)?;
+        let request = session.queue_media(gallery::MediaRequest::Resolve, image)?;
+        let fetch = Fetch::new(request).map_err(|error| error.0)?;
+        self.next_fetch = next;
+        self.fetch = Some((next, fetch));
+        Ok(next)
+    }
+
+    pub fn open_entity_fetch(
+        &mut self,
+        peer: u32,
+        entity: &str,
+        start: impl FnOnce() -> Result<StreamingGet<'a>, Error>,
+    ) -> Result<u32, i32> {
+        if peer == 0 || self.owner() != Some(peer) {
+            return Err(Error::NO_PEER.0);
+        }
+        if self.catalog.is_some()
+            || self.catalog_orphan.is_some()
+            || self.fetch.is_some()
+            || self.fetch_orphan.is_some()
+        {
+            return Err(Error::BUSY.0);
+        }
+        let next = self.next_fetch.checked_add(1).ok_or(Error::INVALID.0)?;
+        let fetch = Fetch::new_entity(entity, start).map_err(|error| error.0)?;
+        self.next_fetch = next;
+        self.fetch = Some((next, fetch));
+        Ok(next)
+    }
+
+    pub fn advance_entity_fetch(&mut self) -> Result<(), i32> {
+        if let Some((_, fetch)) = &mut self.fetch {
+            if fetch.entity_metadata_pending() {
+                return fetch.advance_entity().map_err(|error| error.0);
             }
-            let image = catalog.image(index).ok_or(Error::INVALID.0)?;
-            let next = self.next_fetch.checked_add(1).ok_or(Error::INVALID.0)?;
-            let request = session.queue_media(gallery::MediaRequest::Resolve, image)?;
-            let fetch = Fetch::new(request).map_err(|error| error.0)?;
-            self.next_fetch = next;
-            self.fetch = Some((next, fetch));
-            Ok(next)
         }
+        Ok(())
+    }
 
-        pub fn open_entity_fetch(
-            &mut self, peer: u32, entity: &str,
-            start: impl FnOnce() -> Result<StreamingGet<'a>, Error>,
-        ) -> Result<u32, i32> {
-            if peer == 0 || self.owner() != Some(peer) { return Err(Error::NO_PEER.0); }
-            if self.catalog.is_some() || self.catalog_orphan.is_some() || self.fetch.is_some() || self.fetch_orphan.is_some() {
-                return Err(Error::BUSY.0);
-            }
-            let next = self.next_fetch.checked_add(1).ok_or(Error::INVALID.0)?;
-            let fetch = Fetch::new_entity(entity, start).map_err(|error| error.0)?;
-            self.next_fetch = next;
-            self.fetch = Some((next, fetch));
-            Ok(next)
-        }
+    pub fn fetch_stream_limit(&self) -> Result<u32, i32> {
+        let (_, fetch) = self.fetch.as_ref().ok_or(Error::NO_PEER.0)?;
+        u32::try_from(fetch.stream_limit()).map_err(|_| Error::INVALID.0)
+    }
 
-        pub fn advance_entity_fetch(&mut self) -> Result<(), i32> {
-            if let Some((_, fetch)) = &mut self.fetch {
-                if fetch.entity_metadata_pending() {
-                    return fetch.advance_entity().map_err(|error| error.0);
-                }
-            }
-            Ok(())
-        }
+    pub fn fetch_resolved(&self) -> bool {
+        self.fetch.as_ref().is_some_and(|(_, fetch)| fetch.resolved())
+    }
 
-        pub fn fetch_stream_limit(&self) -> Result<u32, i32> {
-            let (_, fetch) = self.fetch.as_ref().ok_or(Error::NO_PEER.0)?;
-            u32::try_from(fetch.stream_limit()).map_err(|_| Error::INVALID.0)
+    pub fn fail_fetch(&mut self, error: Error) {
+        if let Some((_, fetch)) = &mut self.fetch {
+            fetch.reject(error);
         }
+    }
 
-        pub fn fetch_resolved(&self) -> bool {
-            self.fetch.as_ref().is_some_and(|(_, fetch)| fetch.resolved())
-        }
+    pub fn start_fetch_stream(
+        &mut self,
+        base: &str,
+        start: impl FnOnce(gallery::MediaUrl) -> Result<StreamingGet<'a>, Error>,
+    ) -> Result<(), i32> {
+        let (_, fetch) = self.fetch.as_mut().ok_or(Error::NO_PEER.0)?;
+        fetch.start_stream(base, start).map_err(|error| error.0)
+    }
 
-        pub fn fail_fetch(&mut self, error: Error) {
-            if let Some((_, fetch)) = &mut self.fetch { fetch.reject(error); }
+    pub fn read_fetch(&mut self, peer: u32, token: u32, offset: usize, output: &mut [u8]) -> Result<usize, i32> {
+        if peer == 0 || self.owner() != Some(peer) {
+            return Err(Error::NO_PEER.0);
         }
+        let (_, fetch) = self.fetch.as_mut().filter(|(current, _)| *current == token).ok_or(Error::NO_PEER.0)?;
+        if fetch.offset() != offset {
+            return Err(Error::INVALID.0);
+        }
+        fetch.read(output).map_err(|error| error.0)
+    }
 
-        pub fn start_fetch_stream(&mut self, base: &str, start: impl FnOnce(gallery::MediaUrl) -> Result<StreamingGet<'a>, Error>) -> Result<(), i32> {
-            let (_, fetch) = self.fetch.as_mut().ok_or(Error::NO_PEER.0)?;
-            fetch.start_stream(base, start).map_err(|error| error.0)
+    pub fn stop_fetch(&mut self, peer: u32, token: u32) -> Result<(), i32> {
+        if peer == 0 || self.owner() != Some(peer) {
+            return Err(Error::NO_PEER.0);
         }
-
-        pub fn read_fetch(&mut self, peer: u32, token: u32, offset: usize, output: &mut [u8]) -> Result<usize, i32> {
-            if peer == 0 || self.owner() != Some(peer) { return Err(Error::NO_PEER.0); }
-            let (_, fetch) = self.fetch.as_mut().filter(|(current, _)| *current == token).ok_or(Error::NO_PEER.0)?;
-            if fetch.offset() != offset { return Err(Error::INVALID.0); }
-            fetch.read(output).map_err(|error| error.0)
+        if !self.fetch.as_ref().is_some_and(|(current, _)| *current == token) {
+            return Err(Error::NO_PEER.0);
         }
-
-        pub fn stop_fetch(&mut self, peer: u32, token: u32) -> Result<(), i32> {
-            if peer == 0 || self.owner() != Some(peer) { return Err(Error::NO_PEER.0); }
-            if !self.fetch.as_ref().is_some_and(|(current, _)| *current == token) { return Err(Error::NO_PEER.0); }
-            self.discard_fetch()
-        }
+        self.discard_fetch()
+    }
     pub fn consume_large<S: Socket>(&mut self, id: u64, length: usize, session: &mut Session<S>) -> Result<(), i32> {
-        struct Input<'a, S> { session: &'a mut Session<S>, offset: usize, length: usize }
+        struct Input<'a, S> {
+            session: &'a mut Session<S>,
+            offset: usize,
+            length: usize,
+        }
         impl<S: Socket> gallery_media_json::Input for Input<'_, S> {
             type Error = Error;
             fn read(&mut self, output: &mut [u8]) -> Result<usize, Error> {
-                if self.offset == self.length { return Ok(0); }
+                if self.offset == self.length {
+                    return Ok(0);
+                }
                 let count = output.len().min(self.length - self.offset);
                 let read = self.session.read(self.offset as u32, &mut output[..count]).map_err(Error)?;
-                if read != count { return Err(Error::INVALID); }
+                if read != count {
+                    return Err(Error::INVALID);
+                }
                 self.offset += read;
                 Ok(read)
             }
@@ -288,7 +426,9 @@ impl<'a> Gallery<'a> {
     }
 
     pub fn slot(&self, peer: u32) -> Result<usize, i32> {
-        if peer == 0 || self.owner() != Some(peer) { return Err(Error::NO_PEER.0); }
+        if peer == 0 || self.owner() != Some(peer) {
+            return Err(Error::NO_PEER.0);
+        }
         if !self.inbox.is_empty() || self.pending.iter().flatten().any(|item| item.owner == peer) {
             return Err(Error::BUSY.0);
         }
@@ -329,7 +469,8 @@ impl<'a> Gallery<'a> {
 
     /// False means the reply belonged to a client that has since exited.
     pub fn route_large(&mut self, id: u64, length: u32, now: u64) -> Result<bool, i32> {
-        let index = self.pending.iter().position(|item| item.is_some_and(|item| item.id == id)).ok_or(Error::INVALID.0)?;
+        let index =
+            self.pending.iter().position(|item| item.is_some_and(|item| item.id == id)).ok_or(Error::INVALID.0)?;
         let pending = self.pending[index].ok_or(Error::INVALID.0)?;
         if pending.owner != 0 && self.owner() == Some(pending.owner) {
             self.inbox.push_external(length)?;
@@ -342,7 +483,14 @@ impl<'a> Gallery<'a> {
         }
     }
 
-    pub fn dispatch(&mut self, peer: u32, connection: Connection, request: &[u8], output: &mut [u8], external: &mut (impl ExternalMessage + ?Sized)) -> Option<usize> {
+    pub fn dispatch(
+        &mut self,
+        peer: u32,
+        connection: Connection,
+        request: &[u8],
+        output: &mut [u8],
+        external: &mut (impl ExternalMessage + ?Sized),
+    ) -> Option<usize> {
         let op = *request.get(1)?;
         let mapped = match op {
             gallery::MEDIA_STATUS => ha_events::STATUS,
@@ -350,12 +498,15 @@ impl<'a> Gallery<'a> {
             gallery::MEDIA_ACK => ha_events::ACK,
             _ => return None,
         };
-        if request.len() > document_wire::MAX_FRAME { return None; }
+        if request.len() > document_wire::MAX_FRAME {
+            return None;
+        }
         let mut frame = [0; document_wire::MAX_FRAME];
         frame[..request.len()].copy_from_slice(request);
         frame[1] = mapped;
         let owner = self.owner();
-        let length = self.inbox.dispatch_external(owner, peer, connection, &frame[..request.len()], output, external)?;
+        let length =
+            self.inbox.dispatch_external(owner, peer, connection, &frame[..request.len()], output, external)?;
         output[1] = op;
         Some(length)
     }
@@ -390,7 +541,7 @@ mod tests {
         assert_eq!(gallery.rebase_catalog(8, token, 1), Ok(()));
         assert_eq!(gallery.catalog_status(8, token), Ok(Status::Scanning));
         gallery.catalog.as_mut().unwrap().1.advance(|id| {
-            assert_eq!(id, "media-source://private-folder");
+            assert_eq!(id, Request::Browse("media-source://private-folder"));
             Ok(4)
         });
     }
@@ -413,12 +564,21 @@ mod tests {
         assert_eq!(gallery.navigate_catalog(8, token + 1, Some(1)), Err(Error::NO_PEER.0));
         assert_eq!(gallery.navigate_catalog(8, token, Some(1)), Ok(()));
         assert_eq!(gallery.catalog_location(8, token), Err(Error::BUSY.0));
-        gallery.catalog.as_mut().unwrap().1.advance(|id| { assert_eq!(id, "media-source://private-folder"); Ok(3) });
+        gallery.catalog.as_mut().unwrap().1.advance(|id| {
+            assert_eq!(id, Request::Browse("media-source://private-folder"));
+            Ok(3)
+        });
         assert_eq!(gallery.navigate_catalog(8, token, None), Err(Error::BUSY.0));
-        assert_eq!(gallery.route(br#"{"type":"result","id":3,"success":true,"result":{"children":[]}}"#.to_vec()), Ok(None));
+        assert_eq!(
+            gallery.route(br#"{"type":"result","id":3,"success":true,"result":{"children":[]}}"#.to_vec()),
+            Ok(None)
+        );
         assert_eq!(gallery.catalog_location(8, token), Ok("media-source://private-folder"));
         assert_eq!(gallery.navigate_catalog(8, token, None), Ok(()));
-        gallery.catalog.as_mut().unwrap().1.advance(|id| { assert_eq!(id, "media-source://private-root"); Ok(4) });
+        gallery.catalog.as_mut().unwrap().1.advance(|id| {
+            assert_eq!(id, Request::Browse("media-source://private-root"));
+            Ok(4)
+        });
     }
 
     #[test]
@@ -426,15 +586,24 @@ mod tests {
         let mut gallery = Gallery::default();
         gallery.acquire(8).unwrap();
         let token = gallery.start_catalog(8, "media-source://root").unwrap();
-        assert_eq!(gallery.open_entity_fetch(8, "camera.garden", || panic!("must not start transfer")), Err(Error::BUSY.0));
+        assert_eq!(
+            gallery.open_entity_fetch(8, "camera.garden", || panic!("must not start transfer")),
+            Err(Error::BUSY.0)
+        );
         gallery.catalog.as_mut().unwrap().1.advance(|_| Ok(2));
         gallery.stop_catalog(8, token).unwrap();
-        assert_eq!(gallery.open_entity_fetch(8, "camera.garden", || panic!("must not start transfer")), Err(Error::BUSY.0));
+        assert_eq!(
+            gallery.open_entity_fetch(8, "camera.garden", || panic!("must not start transfer")),
+            Err(Error::BUSY.0)
+        );
         gallery.route(br#"{"type":"result","id":2,"success":true,"result":{"children":[]}}"#.to_vec()).unwrap();
 
         gallery.fetch = Some((1, Fetch::new(3).unwrap()));
         assert_eq!(gallery.start_catalog(8, "media-source://root"), Err(Error::BUSY.0));
-        assert_eq!(gallery.open_entity_fetch(8, "camera.garden", || panic!("must not start transfer")), Err(Error::BUSY.0));
+        assert_eq!(
+            gallery.open_entity_fetch(8, "camera.garden", || panic!("must not start transfer")),
+            Err(Error::BUSY.0)
+        );
         gallery.stop_fetch(8, 1).unwrap();
         assert_eq!(gallery.start_catalog(8, "media-source://root"), Err(Error::BUSY.0));
         gallery.route(br#"{"type":"result","id":3,"success":true,"result":{"url":"/image"}}"#.to_vec()).unwrap();
@@ -455,9 +624,16 @@ mod tests {
         assert_eq!(gallery.route(reply), Ok(None));
         assert_eq!(gallery.slot(8), Err(Error::BUSY.0));
         let mut output = [0; document_wire::MAX_FRAME];
-        let length = gallery.dispatch(9, Connection::Ready, &[1, gallery::MEDIA_STATUS], &mut output, &mut MissingSocket).unwrap();
-        assert_eq!(document_wire::decode_response(&output[..length], gallery::MEDIA_STATUS).unwrap().0, Error::NO_PEER.0);
-        let length = gallery.dispatch(8, Connection::Ready, &[1, gallery::MEDIA_STATUS], &mut output, &mut MissingSocket).unwrap();
+        let length = gallery
+            .dispatch(9, Connection::Ready, &[1, gallery::MEDIA_STATUS], &mut output, &mut MissingSocket)
+            .unwrap();
+        assert_eq!(
+            document_wire::decode_response(&output[..length], gallery::MEDIA_STATUS).unwrap().0,
+            Error::NO_PEER.0
+        );
+        let length = gallery
+            .dispatch(8, Connection::Ready, &[1, gallery::MEDIA_STATUS], &mut output, &mut MissingSocket)
+            .unwrap();
         let (_, body) = document_wire::decode_response(&output[..length], gallery::MEDIA_STATUS).unwrap();
         assert_eq!(u32::from_le_bytes(body[9..13].try_into().unwrap()), 1);
         let mut ack = vec![1, gallery::MEDIA_ACK];
@@ -483,7 +659,9 @@ mod tests {
         gallery.release(8).unwrap();
         gallery.acquire(9).unwrap();
         assert_eq!(gallery.start_catalog(9, "media-source://root"), Err(Error::BUSY.0));
-        let reply = br#"{"type":"result","id":2,"success":true,"result":{"url":"https://example.test/?secret=signed"}}"#.to_vec();
+        let reply =
+            br#"{"type":"result","id":2,"success":true,"result":{"url":"https://example.test/?secret=signed"}}"#
+                .to_vec();
         assert_eq!(gallery.route(reply), Ok(None));
         let next = gallery.start_catalog(9, "media-source://root").unwrap();
         assert_ne!(token, next);
@@ -496,7 +674,8 @@ mod tests {
         gallery.acquire(8).unwrap();
         let token = gallery.start_catalog(8, "media-source://root").unwrap();
         gallery.catalog.as_mut().unwrap().1.advance(|_| Ok(2));
-        let reply = br#"{"type":"result","id":2,"success":true,"result":{"children":"media-source://private"}}"#.to_vec();
+        let reply =
+            br#"{"type":"result","id":2,"success":true,"result":{"children":"media-source://private"}}"#.to_vec();
         assert_eq!(gallery.route(reply), Ok(None));
         assert_eq!(gallery.catalog_status(8, token), Ok(Status::Failed(Error::INVALID)));
         gallery.stop_catalog(8, token).unwrap();
@@ -524,7 +703,9 @@ mod tests {
         gallery.peer_exit(8).unwrap();
         gallery.acquire(9).unwrap();
         assert_eq!(gallery.start_catalog(9, "media-source://root"), Err(Error::BUSY.0));
-        let reply = br#"{"type":"result","id":3,"success":true,"result":{"url":"https://example.test/?signature=secret"}}"#.to_vec();
+        let reply =
+            br#"{"type":"result","id":3,"success":true,"result":{"url":"https://example.test/?signature=secret"}}"#
+                .to_vec();
         assert_eq!(gallery.route(reply), Ok(None));
         assert!(gallery.start_catalog(9, "media-source://root").is_ok());
     }

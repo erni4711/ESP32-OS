@@ -160,32 +160,61 @@ pub trait Stage {
 pub enum MemoryError {
     Invalid,
     NoMemory,
+    Allocation(i32),
 }
 
-pub struct Image {
+pub struct Image<B = Vec<u8>> {
     pub frame: Frame,
-    pub pixels: Vec<u8>,
+    pub pixels: B,
+}
+
+pub trait MemoryAllocator {
+    type Buffer: core::ops::DerefMut<Target = [u8]>;
+    fn allocate(&self, length: usize) -> Result<Self::Buffer, MemoryError>;
+    fn allocated_bytes(&self, buffer: &Self::Buffer) -> usize;
+}
+
+pub struct HeapAllocator;
+
+impl MemoryAllocator for HeapAllocator {
+    type Buffer = Vec<u8>;
+
+    fn allocate(&self, length: usize) -> Result<Vec<u8>, MemoryError> {
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(length).map_err(|_| MemoryError::NoMemory)?;
+        pixels.resize(length, 0);
+        Ok(pixels)
+    }
+
+    fn allocated_bytes(&self, buffer: &Vec<u8>) -> usize { buffer.capacity() }
 }
 
 /// Keeps the published image while the next image is staged. The budget
 /// includes both allocations, so a failed replacement cannot hide the old one.
-pub struct MemoryStage {
+pub struct MemoryStage<A: MemoryAllocator = HeapAllocator> {
     limit: usize,
-    visible: Option<Image>,
-    staged: Option<Image>,
+    allocator: A,
+    visible: Option<Image<A::Buffer>>,
+    staged: Option<Image<A::Buffer>>,
 }
 
-impl MemoryStage {
+impl MemoryStage<HeapAllocator> {
     pub fn new(limit: usize) -> Self {
-        Self { limit, visible: None, staged: None }
+        Self::with_allocator(limit, HeapAllocator)
+    }
+}
+
+impl<A: MemoryAllocator> MemoryStage<A> {
+    pub fn with_allocator(limit: usize, allocator: A) -> Self {
+        Self { limit, allocator, visible: None, staged: None }
     }
 
-    pub fn visible(&self) -> Option<&Image> {
+    pub fn visible(&self) -> Option<&Image<A::Buffer>> {
         self.visible.as_ref()
     }
 }
 
-impl Stage for MemoryStage {
+impl<A: MemoryAllocator> Stage for MemoryStage<A> {
     type Error = MemoryError;
 
     fn begin(&mut self, frame: Frame, bytes: u32) -> Result<(), MemoryError> {
@@ -195,12 +224,12 @@ impl Stage for MemoryStage {
         if self.staged.is_some() || length == 0 || length != expected {
             return Err(MemoryError::Invalid);
         }
-        let occupied = self.visible.as_ref().map_or(0, |image| image.pixels.capacity());
+        let occupied = self.visible.as_ref().map_or(0, |image| self.allocator.allocated_bytes(&image.pixels));
         if length > self.limit.saturating_sub(occupied) { return Err(MemoryError::NoMemory); }
-        let mut pixels = Vec::new();
-        pixels.try_reserve_exact(length).map_err(|_| MemoryError::NoMemory)?;
-        if pixels.capacity() > self.limit.saturating_sub(occupied) { return Err(MemoryError::NoMemory); }
-        pixels.resize(length, 0);
+        let pixels = self.allocator.allocate(length)?;
+        if pixels.len() != length || self.allocator.allocated_bytes(&pixels) > self.limit.saturating_sub(occupied) {
+            return Err(MemoryError::NoMemory);
+        }
         self.staged = Some(Image { frame, pixels });
         Ok(())
     }

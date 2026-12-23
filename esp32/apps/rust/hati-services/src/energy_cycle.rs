@@ -1,8 +1,11 @@
 //! Owner-scoped, bounded Energy cycle using the shared HA command queue.
-use alloc::{string::{String, ToString}, vec};
+use crate::ha_session::{Session, Socket};
+use alloc::{
+    string::{String, ToString},
+    vec,
+};
 use esp32os_app::Error;
 use hati_core::{energy, ha_energy};
-use crate::ha_session::{Session, Socket};
 
 trait Queue {
     fn queue(&mut self, request: &ha_energy::Request<'_>) -> Result<u64, i32>;
@@ -63,8 +66,13 @@ impl Cycles {
         }
         let token = self.next_token.checked_add(1).ok_or(-30)?;
         let active = Active {
-            epoch, token, target: copy(target)?, start: copy(start)?, end: copy(end)?,
-            phase: Phase::Preferences, pending: None,
+            epoch,
+            token,
+            target: copy(target)?,
+            start: copy(start)?,
+            end: copy(end)?,
+            phase: Phase::Preferences,
+            pending: None,
         };
         self.next_token = token;
         self.active = Some(active);
@@ -108,7 +116,9 @@ impl Cycles {
     #[inline(never)]
     fn schedule(&mut self, queue: &mut impl Queue) {
         let Some(active) = &mut self.active else { return };
-        if active.pending.is_some() { return; }
+        if active.pending.is_some() {
+            return;
+        }
         let result = match &mut active.phase {
             Phase::Preferences => queue.queue(&ha_energy::Request::Preferences),
             Phase::Statistics(cycle) => {
@@ -120,13 +130,19 @@ impl Cycles {
                 }
                 if let Some(source) = cycle.pending_source() {
                     queue.queue(&ha_energy::Request::Statistics {
-                        statistic: &source.id, start: &active.start, end: &active.end,
+                        statistic: &source.id,
+                        start: &active.start,
+                        end: &active.end,
                     })
                 } else {
                     let phase = core::mem::replace(&mut active.phase, Phase::Complete(Err(Error::INVALID.0)));
                     if let Phase::Statistics(cycle) = phase {
-                        let result = cycle.finish().ok().and_then(|entries| entries.into_iter().next())
-                            .and_then(|entry| entry.total).ok_or(-9);
+                        let result = cycle
+                            .finish()
+                            .ok()
+                            .and_then(|entries| entries.into_iter().next())
+                            .and_then(|entry| entry.total)
+                            .ok_or(-9);
                         active.phase = Phase::Complete(result);
                     }
                     return;
@@ -181,7 +197,9 @@ mod tests {
     }
     impl Queue for Mock {
         fn queue(&mut self, request: &ha_energy::Request<'_>) -> Result<u64, i32> {
-            if self.busy { return Err(Error::BUSY.0); }
+            if self.busy {
+                return Err(Error::BUSY.0);
+            }
             let id = self.sent.len() as u64 + 2;
             self.sent.push(ha_energy::message(id, request).unwrap());
             Ok(id)
@@ -206,9 +224,13 @@ mod tests {
         cycles.schedule(&mut queue);
         queue.busy = false;
         cycles.schedule(&mut queue);
-        cycles.ingest(br#"{"type":"result","id":3,"success":true,"result":{"sensor.in":[{"start":1,"change":4}]}}"#).unwrap();
+        cycles
+            .ingest(br#"{"type":"result","id":3,"success":true,"result":{"sensor.in":[{"start":1,"change":4}]}}"#)
+            .unwrap();
         cycles.schedule(&mut queue);
-        cycles.ingest(br#"{"type":"result","id":4,"success":true,"result":{"sensor.out":[{"start":1,"change":1.5}]}}"#).unwrap();
+        cycles
+            .ingest(br#"{"type":"result","id":4,"success":true,"result":{"sensor.out":[{"start":1,"change":1.5}]}}"#)
+            .unwrap();
         cycles.schedule(&mut queue);
         let status = cycles.status(1, token).unwrap();
         assert_eq!(status[0], 2);
@@ -258,7 +280,9 @@ mod tests {
         cycles.schedule(&mut queue);
         cycles.ingest(br#"{"type":"result","id":2,"success":true,"result":{"energy_sources":[{"type":"solar","stat_energy_from":"sensor.a"},{"type":"solar","stat_energy_from":"sensor.b"}]}}"#).unwrap();
         cycles.schedule(&mut queue);
-        cycles.ingest(br#"{"type":"result","id":3,"success":true,"result":{"sensor.a":[{"start":1,"change":1}]}}"#).unwrap();
+        cycles
+            .ingest(br#"{"type":"result","id":3,"success":true,"result":{"sensor.a":[{"start":1,"change":1}]}}"#)
+            .unwrap();
         cycles.schedule(&mut queue);
         cycles.ingest(br#"{"type":"result","id":4,"success":false}"#).unwrap();
         cycles.schedule(&mut queue);

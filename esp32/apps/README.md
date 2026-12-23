@@ -39,8 +39,10 @@ partition table just to install apps.
 ## Build the Rust apps
 
 Rust is supported through the local `esp32os-app` SDK. Apps use `no_std` and
-the stable `riscv32imac-unknown-none-elf` target; no ESP-IDF or C compiler is
-needed for Rust apps. From the repository root in PowerShell:
+the stable `riscv32imac-unknown-none-elf` target. Most Rust apps need no
+ESP-IDF or C compiler; the optional LVGL Rust app builds the C LVGL core and
+requires CMake, Ninja, and the RISC-V C compiler on `PATH`. From the repository
+root in PowerShell:
 
 ```powershell
 rustup target add riscv32imac-unknown-none-elf
@@ -54,7 +56,7 @@ cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\tar
 The generated apps are `esp32\target\native-rust-apps\rust-counter.eapp`,
 `esp32\target\native-rust-apps\hatidart.eapp`,
 `esp32\target\native-rust-apps\hati-desktop.eapp`, and
-`esp32\target\native-rust-apps\hati-camera.eapp`. HATi Desktop remains an
+`esp32\target\native-rust-apps\hati-camera.eapp`. HATi Panel remains an
 experimental live preview and is not installed by the script. Its optional
 autostart requires the experimental firmware mode described below.
 The script uses Cargo and the Rust toolchain's bundled linker, then copies
@@ -65,8 +67,8 @@ they do not execute RISC-V code.
 The old built-in HATi dashboard and admin server have been removed.
 HATi now uses the separately installed native apps; firmware retains shared
 configuration, certificates and explicitly enabled transports.
-The experimental Services, Admin and Desktop targets described below are
-incomplete development images; Desktop currently provides a live preview with
+The experimental Services, Admin and Panel targets described below are
+incomplete development images; Panel currently provides a live preview with
 device Settings rather than the full HATi panel.
 Their shared `no_std` crate contains portable document and layout logic, admin
 authentication, energy statistics, tile and folder validation, and Home
@@ -87,6 +89,19 @@ Desktop and resumes previews; leaving Desktop also ends its preview workers.
 Missing apps, invalid configuration, HTTP failures and unsupported images are
 shown rather than silently ignored.
 
+When launched without arguments, Camera lists the Home Assistant camera entities
+visible to the configured account. Select one to view it; close the image to
+return to the list. An empty list is shown explicitly. Services discovers entities
+using `get_states` on its existing authenticated WebSocket, and sends only
+camera IDs to Camera. Discovery is limited to 128 cameras and a 1 MiB HA response;
+larger installations report an error rather than showing a partial list. A
+direct launch with `--entity camera.example` remains available.
+An experimental standalone LVGL view can be launched with `--lvgl` (picker) or
+`--lvgl --entity camera.example`. It requires the shared LVGL service and uses
+the same snapshot source and refresh interval. The default Panel-launched and
+standalone views still use the native renderer; the LVGL view has not
+been verified on hardware and does not yet support timed control hiding.
+
 Build the apps and a compatible Services image from the repository root:
 
 ```powershell
@@ -96,12 +111,13 @@ cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\tar
 
 Install the matching `hati-camera.eapp`, `hati-desktop.eapp` and
 `hati-services.eapp` from `esp32\target\native-rust-apps` into `/sys/apps`.
-The switch enables Services' existing `experimental-gallery` media transport
-and copies its image alongside the apps; normal builds leave that feature off.
+The build script enables Services' existing `experimental-gallery` media transport
+and copies its image alongside the apps. `-HatiCamera` remains accepted for
+compatibility.
 The installed OS needs native apps, HATi Eapp storage, asynchronous WebSocket
 and streaming HTTP (`-NativeApps -HatiEapps -HatiEappWebSocket -HatiEappStreamHttp`,
 with the existing HATi firmware prerequisites). The Camera-enabled Desktop also
-requires the updated OS loader with its 320 KiB loaded-image limit; older
+requires an OS loader with at least a 320 KiB loaded-image limit; older
 256 KiB loaders reject it. No new app ABI operation is needed.
 Building does not upload apps, change configuration or flash the device.
 
@@ -117,13 +133,20 @@ Transfers are serialized and bounded by existing Services timeouts; slow cameras
 multiple tiles and contention can lengthen the effective interval. Failures use
 the existing five-second preview retry backoff. Camera and Gallery share the
 Services media lease, so an active fullscreen/browse session can temporarily
-make another preview busy. Camera fullscreen retains the displayed image while
-fetching its replacement rather than blanking between successful snapshots.
+make another preview busy. Camera and Gallery fullscreen retain the displayed
+image while loading its replacement rather than blanking between successful images.
 
 Only baseline JPEG snapshots are supported, up to 512 KiB compressed and
 1920 x 1088 total source pixels. The shared decoder's progressive/CMYK/multiscan JPEG
-restrictions still apply. Each preview worker shares a 30,000-pixel output budget
-between its tiles; fullscreen retains the 40,000-pixel scaled-image budget.
+restrictions still apply. Camera and Gallery request tile-resolution previews,
+preserving image aspect ratio. Each worker permits up to 1,024,000 output
+pixels across its tiles. The Panel stages preview frames in process-owned PSRAM;
+large decoder canvases also use PSRAM. Insufficient memory or an unsupported
+image-buffer capability is shown as a preview error instead of reducing resolution.
+Full-resolution previews require the updated Panel, Gallery/Camera workers and
+firmware image-buffer limits.
+On frame replacement, only previously covered areas outside the new preview are
+cleared. Fullscreen image updates clear only the margins outside the new image.
 This is not MJPEG, RTSP, audio or continuous video. Direct launch with
 `--entity camera.example` is also supported. Host tests and native ELF validation
 do not replace a physical camera/device memory and playback check.
@@ -131,10 +154,9 @@ do not replace a physical camera/device memory and playback check.
 ### HATi Dart
 
 [HATi Dart](rust/hatidart/src/main.rs) is a standalone Rust port of
-MyESPhome's `hatidart.cpp`, using the native SDK rather than LVGL or ESPHome.
-It requires a `-NativeApps` OS with the fullscreen window extension described
-below. Older native-app firmware must be updated once; installing later app
-updates still does not require reflashing. The original component is not modified.
+MyESPhome's `hatidart.cpp`, using the shared LVGL service without ESPHome.
+It requires a `-NativeApps` OS with IPC v4 and the matching `lvgl-service.eapp`.
+The original component is not modified.
 
 - 501 scoring for 1-6 players, with a touch dartboard in standard number order.
 - Select x1/x2/x3, then a board number. The multiplier returns to x1 after
@@ -150,21 +172,10 @@ updates still does not require reflashing. The original component is not modifie
   successful save. An invalid or unreadable save is not overwritten until
   the user explicitly selects a new game.
 
-The app opens borderless fullscreen above the taskbar, using the display's
-actual dimensions. On wide landscape displays, a larger board is flanked by
-the score and controls; other displays retain the compact centered layout.
-The board remains circular in both orientations. Installed Inter fonts are
-used for large text when available, with built-in text as a logged fallback.
-Scoring updates repaint only the affected areas when partial redraw is available;
-when the multiplier highlight changes, only the scoring area and bull are
-redrawn, leaving the number controls intact. Displays must be at least
-690 x 668 pixels; smaller screens are rejected explicitly. **Close** returns to
-the desktop.
-The board and round touch controls use display-resolution, antialiased RGB565
-tiles when supported. Older firmware falls back to integer rectangle spans and
-logs the reduced rendering quality. Status and player text use Inter 20 when
-installed, with wrapping for longer messages. There are no additional
-dependencies, floating-point runtime or allocator. Click/win audio is not ported.
+The service opens a fullscreen LVGL screen using the display's actual dimensions.
+On wide landscape displays, the board is flanked by the score and controls;
+other displays use a compact centered layout. **Close** returns to the desktop.
+Click/win audio is not ported.
 
 The [game rules](rust/hatidart/src/game.rs) preserve the intended 501 behavior,
 with two corrections to the original implementation: leaving one is a bust
@@ -208,6 +219,133 @@ host buffer. It does not execute the app.
 saved counter on reopening, reports read/write failures in the window, and
 returns when the window's Close button is pressed.
 
+## Shared LVGL service
+
+LVGL v9.3.0 is hosted by one user-space `/sys/apps/lvgl-service.eapp`, not
+linked into each client or the privileged kernel. The service owns the LVGL
+runtime, display, touch input, and HATi Dart renderer. Rust clients use the
+bounded `esp32os.lvgl` IPC endpoint; opening a client launches the service if
+it is not already running. Up to four clients can have sessions open, subject
+to available LVGL memory and IPC endpoints. Each session has a separate screen;
+the most recently opened screen receives touch input. Closing it restores the
+previous screen. Background sessions can update their own UI but do not receive
+touch input. Opening a session raises the service window above native windows;
+after the last session closes, the service backgrounds its window and releases
+its display and LVGL heap. Window-layer failures are reported.
+
+The current Rust client SDK publishes an endpoint for each process and watches
+the service. An app that already publishes an IPC endpoint cannot use this SDK
+without integrating and multiplexing its existing endpoint; the kernel permits
+one published endpoint per process. `hati-ipc` provides `LvglScene` for apps
+using `DocumentTransport`: the caller discovers and watches the service and
+routes its events through the transport's existing event handler. Scenes
+support labels, clipped text boxes (14, 20 and 28 pixels), buttons, rounded
+rectangles and staged RGB565 images. Image writes must be ordered
+and complete before commit; a failed transfer leaves the prior image visible.
+Clients can also submit up to 128 solid rectangles as one non-interactive
+LVGL object; each batch preserves its rectangles' drawing order.
+Scenes can stage and atomically replace up to 36 bounded groups, including
+their images. Group replacement returns busy while touch is held; abort discards
+the staged group without removing the current one. During replacement, old and new
+images coexist and require additional PSRAM.
+Each scene can retain up to 35 independently replaceable images, subject to
+available memory; the original single-image request addresses slot zero.
+An off-screen frame can contain its own images while the current scene remains
+visible. Presenting the frame requires all its image transfers to be committed;
+aborting it releases only the staged images. Both sets occupy memory until the
+frame is presented or aborted.
+Clients can rebuild scene controls without removing committed images and opt in
+to touch notifications. A notification is sent on release, after any click
+generated by that touch.
+Scene exchanges use IPC readiness wakeups rather than a fixed delay per chunk;
+the endpoint handler must process LVGL events and peer-exit notifications.
+Experimental standalone Gallery modes use it with `--lvgl --sd-browse`,
+`--lvgl --sd <folder>`, `--lvgl --browse` (HA media folders),
+`--lvgl --media <root>`, or `--lvgl --entity <entity>`. They support JPEG,
+PNG and GIF playback, but have not been verified on hardware. They do not yet
+match every native-view feature. Playback navigation controls hide after five
+seconds and reappear on touch; the title and close button remain visible.
+Install the matching service build with these clients; older
+service builds do not support their scene-control requests.
+Panel uses the shared LVGL service for its tiles, previews, Settings and Energy.
+Tile updates replace bounded groups atomically; Camera and Gallery fullscreen
+workers also use LVGL by default. Panel requires the matching service and firmware
+with the version 2 font-metrics interface. If the service cannot start, an
+explicit native error screen remains available. Default standalone Gallery still
+uses the native renderer. The service's window uses the first session's title
+until all sessions close.
+
+The demo client and the LVGL HATi Dart build use this service. The standalone C
+example below remains a statically linked reference adapter. LVGL v9.3.0 is
+pinned as a source submodule; initialize it before building:
+
+```powershell
+git submodule update --init esp32/apps/third_party/lvgl
+```
+
+The service's adapter uses the existing fullscreen window, pointer-event,
+monotonic-clock and RGB565 interfaces. It reports unsupported capabilities
+explicitly, handles LVGL timers and touch on its event loop, and chunks flushes
+to the ABI's 64 KiB per-call limit. C apps can include
+[`lvgl/esp32os_lvgl.h`](lvgl/esp32os_lvgl.h) and link `esp32os_lvgl`; after
+creating the adapter, they can use LVGL's configured public API. The
+`esp32os-lvgl-remote` Rust crate in `rust/lvgl-remote` wraps the versioned IPC
+protocol for service clients.
+
+The service keeps a 256 KiB LVGL heap and the display draw buffer in its PSRAM
+heap. Its default draw buffer is 16 RGB565 rows (40 KiB at 1280 pixels wide);
+a requested buffer is limited to 32 rows and 64 KiB per flush. Invalid buffer
+sizes return an error. These allocations use the service's native heap; its
+compiled code, fonts and other static data count against the native loader's
+384 KiB image limit. Firmware with the earlier 320 KiB limit cannot load larger
+images. New sessions are rejected when the LVGL pool lacks
+headroom, rather than displacing an existing session.
+
+The C example is built by the regular CMake build and checked with the native
+ELF loader:
+
+```powershell
+$toolchain = (Resolve-Path esp32\apps\toolchain.cmake).Path
+cmake -S esp32\apps -B esp32\target\native-apps -G Ninja "-DCMAKE_TOOLCHAIN_FILE=$toolchain"
+cmake --build esp32\target\native-apps --target lvgl-demo
+cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-apps\lvgl-demo.eapp
+```
+
+Build the service, its Rust demo client, and HATi Dart with
+`.\esp32\apps\rust\build.ps1 -Lvgl`. It writes `lvgl-service.eapp`,
+`lvgl-demo.eapp`, and `hatidart.eapp` to
+`esp32\target\native-rust-apps`. Install `lvgl-service.eapp` and the client EApp in
+`/sys/apps`; the clients start the shared service as needed. Validate them with:
+
+```powershell
+cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\lvgl-demo.eapp
+cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\lvgl-service.eapp
+cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\hatidart.eapp
+```
+
+The Rust EApp demo shows a counter with Increment and Close buttons. Rendering
+and touch run in the shared service; the client sends count updates and receives
+button events over IPC. Close tears down the LVGL session.
+
+HATi Dart preserves the existing scoring and `game.bin` format. Saves are
+associated with the installed EApp filename; install the shared-LVGL build
+as `hatidart.eapp` to retain an existing save. Its compact LVGL configuration uses
+the RGB565 renderer, the simple theme, and Montserrat fonts. Normal scoring
+updates are applied by the shared renderer; full redraws remain necessary when
+the OS requests them or the new-game screen opens.
+
+Every LVGL render with display flushes logs one `LVGL timing:` line. Times are
+microseconds: `timer_us` is the complete LVGL timer handler (including
+`flush_us`), `draw_us` is the RGB565 draw calls within those flushes, and
+`begin_us` and `present_us` measure the redraw begin/end calls. The line also
+reports the longest flush, flush and draw counts, and flushed pixels. Idle
+iterations do not log; logging and clock reads add some measurement overhead.
+
+Both build paths require `riscv32-esp-elf-gcc` on `PATH`; the Rust path also
+requires CMake and Ninja. ELF validation checks loading and relocations, not
+display operation. Physical-device touch, redraw and performance validation is
+still required.
+
 ## Install and launch
 
 Copy the file to either location (create the directories if absent).
@@ -235,6 +373,52 @@ Task Manager identifies running eapps by their executable filename (up to
 paths and launch arguments are not shown.
 The combined absolute path, separator and arguments must fit 256 characters.
 Do not remove the SD card while the app is reading or saving.
+
+### Optional desktop shortcut
+
+Apps can opt into a desktop shortcut by appending an optional title and custom
+32×32 PNG icon to the ELF `.eapp`. Existing apps without metadata remain
+unchanged and do not appear automatically; background services should not opt in.
+The icon can include transparency, must be at most 16 KiB, and the UTF-8 title
+must be 1–64 bytes without control characters. The complete file, including
+metadata, must stay within the existing 512 KiB Eapp file limit.
+
+For example, after building the counter, create a **new** file using Python:
+
+```powershell
+python esp32\apps\desktop_icon.py esp32\target\native-rust-apps\rust-counter.eapp --name "Counter" --icon C:\path\counter.png --output esp32\target\native-rust-apps\counter-desktop.eapp
+cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\counter-desktop.eapp
+```
+
+The tool refuses to overwrite an existing output or add metadata twice. Copy
+the new file into either apps directory above. Shortcuts are scanned when the
+desktop starts; to refresh after installing, replacing or removing an app, open
+**Start → Storage apps** and press **Refresh**. Each shortcut launches its exact
+internal or SD path; the two copies are separate. HATi Dart, Panel, Gallery,
+Camera and Admin are packaged with shortcuts by the Rust build script. They use
+the shared HATi icon. Panel, Gallery, Camera and Admin ensure Services is ready
+before starting. Panel retains its existing single-instance behavior, and Admin starts its background server
+and reports readiness. ESP32-OS no longer provides a built-in HATi icon; install
+the packaged Panel Eapp to display its shortcut. Its filename remains
+`hati-desktop.eapp` for compatibility. If more shortcuts exist than fit on the
+screen, the remainder are reported in the system log and remain
+available in Storage apps. Invalid metadata or icon images are logged and do
+not produce a shortcut.
+
+When deploying by FTP, use the packaged files in
+`esp32\target\native-rust-apps\*.eapp`, not the raw executables under
+`riscv32imac-unknown-none-elf\release`. Uploading a raw executable removes its
+desktop title and icon even though the app still launches from Storage apps.
+
+This needs firmware with desktop-shortcut support. Older loaders still execute
+the unchanged ELF and ignore the appended metadata, but do not show its icon.
+Renaming an app also changes its associated `.eapp.data` storage directory.
+
+For other build tools, the optional trailer is a little-endian `u16` title
+length, the UTF-8 title, the PNG bytes, and a 16-byte footer: `EAPPDESK`,
+little-endian `u32` version `1`, and little-endian `u32` payload length
+(everything before the footer in the trailer). The ELF itself is unmodified;
+the normal loader still validates it when the shortcut is launched.
 
 Each executable has its own adjacent data directory, created on first write:
 `rust-counter.eapp.data/count.bin` in the Rust example. Internal and SD copies keep
@@ -351,14 +535,19 @@ Copy-Item esp32\target\native-rust-apps\riscv32imac-unknown-none-elf\release\my-
 ```
 
 The Rust workspace release profile optimizes for size (`opt-level = "z"`) to
-stay within the native loader's 320 KiB loaded-image limit. Check each resulting
+stay within the native loader's 384 KiB loaded-image limit. Check each resulting
 app with `check_app`; runtime performance and memory still require device tests.
 
 The shipped build script builds the workspace and copies the Rust counter,
-HATi Dart, experimental HATi Desktop and HATi Camera to their `.eapp` output filenames.
-With `-HatiCamera`, it also enables and copies the media-capable Services image.
+HATi Dart, Services, Desktop, Gallery, Camera and Admin to their `.eapp` output
+filenames. Services includes its experimental media transport; the five
+user-facing HATi apps receive desktop shortcut metadata.
 Add new output names to its copy list, or use the manual command above. The
 firmware does not need rebuilding for new apps.
+
+HATi Panel can opt into the firmware's experimental single-framebuffer mode;
+on ordinary firmware it continues to use the compositor. See the firmware
+README for build requirements and the tearing trade-off.
 
 ## Write a C app
 
@@ -428,6 +617,11 @@ for time-sensitive work. Rust exposes this table through `App::wall_clock`.
 `ESP32OS_CAP_FONT_METRICS` version 1 provides font size, height and format,
 text measurement and drawing with a caller-supplied clip rectangle; Rust
 exposes these as `Font::info`, `Font::measure` and `Font::draw_clipped`.
+Version 2 additionally copies a glyph as an A8 alpha mask with caller-supplied
+stride and returns its advance, dimensions and offsets. A null pixel buffer
+queries only the glyph metrics. Handles remain process-owned, and errors such as
+missing fonts or insufficient buffers are reported. The LVGL service uses this
+version for HATi font and icon labels; older firmware does not provide it.
 Discovery and handles do not isolate native apps from firmware.
 
 `ESP32OS_CAP_PARTIAL_REDRAW` (17), version 1, begins a partial repaint without
@@ -504,7 +698,7 @@ Additional read-only properties expose Wi-Fi RSSI and channel while connected,
 and internal RAM and PSRAM free and total sizes in KiB when available.
 Writing `1` to the reboot property requests a restart; an unavailable platform
 restart hook is reported as an error. This capability is available to native
-apps generally, not just HATi Desktop, and native apps are trusted code.
+apps generally, not just HATi Panel, and native apps are trusted code.
 Writes use the existing desktop settings and persist to the same INI file.
 In experimental HATi eapp mode, the writable HATi Autostart property accepts
 0 or 1 and shares the existing `hati_autostart` setting; other firmware modes
@@ -643,11 +837,30 @@ deployable Gallery. It currently opens an SD folder and displays GIFs, PNGs,
 and baseline JPEGs up to 32 Mi pixels. EXIF orientation is applied; ICC
 profiles are not. Progressive, CMYK, and multiscan JPEGs are unsupported.
 JPEG files may contain trailing metadata, which is read within the byte limit.
+Fullscreen decoding uses the display viewport rather than the preview pixel
+budget. Firmware image-buffer capability 18 supplies process-owned PSRAM:
+at most 72 buffers and 8 MiB total per process, reclaimed on exit. Older
+firmware falls back to the app heap, so large images may fail to allocate.
+Optional hardware JPEG capability 19 accepts baseline JPEGs up to 512 KiB
+and 1920 × 1088 total source pixels. The native P4 decoder uses a separate
+full-source-resolution RGB565 buffer (two bytes per pixel, plus MCU padding;
+grayscale stays at one byte per pixel), then scales into the existing ARGB8888
+app image buffer. This avoids software YUV-to-RGB conversion but does not yet
+provide an end-to-end RGB565 path to the framebuffer. Hardware BT.601 color
+conversion may differ from the legacy viewer's full-range YUV conversion;
+color accuracy and actual speedup require device verification.
+Unsupported orientations, sizes, decoder errors, or unavailable
+hardware fall back to software decoding. The software decoder skips color and
+inverse-transform calculations for pixels the output will not sample, but
+large original photographs can still take significant time. Both capabilities
+require matching firmware and remain experimental.
 Desktop has an experimental preview worker and fullscreen handoff for SD folders,
 HA media folders and HA image entities when `/sys/apps/hati-gallery.eapp` is
 present. Gallery performs fetching and decoding; Desktop receives bounded,
 generation-checked image frames over IPC and draws them inside the configured
-tile. All preview tiles share a 30,000-pixel decoding budget. Only touching a
+tile. Each worker supports up to 1,024,000 preview pixels across its tiles;
+allocation failures are displayed rather than silently reducing resolution.
+Only touching a
 Gallery tile opens its configured source fullscreen, starting at the preview's
 selected image. Closing fullscreen resumes that tile at the final selected image.
 Fullscreen can also open before a preview succeeds, using the first or last-known
@@ -687,9 +900,11 @@ appear as text over the bottom-left of the grid for 10 seconds; if the monotonic
 unavailable, timing falls back to idle waits and may take longer. Use a
 Settings tile's Return to OS control to exit; a grid without one provides no
 on-screen exit, including when the grid cannot be loaded.
-Firmware with `experimental-hati-eapps` provides a HATi Desktop icon on the OS
-desktop. It uses the same Services readiness check as Autostart before launching
-`/sys/apps/hati-desktop.eapp` and reports startup failures visibly.
+Installing the packaged Eapp provides the HATi Panel shortcut on firmware with
+desktop-shortcut support. With `experimental-hati-eapps`, the shortcut uses
+the same Services readiness check as Autostart and reports startup failures
+visibly. The compatible filename and IPC endpoint retain their original
+`hati-desktop` and `hati.desktop.preview` identifiers.
 It acquires the Services Desktop lease, subscribes to entities used by visible
 tiles and displays each entity's current state alongside the tile title. It
 processes and acknowledges the Services inbox in order, and changes the
@@ -1089,7 +1304,7 @@ discards the cycle but cannot cancel an already queued HA request. Lease loss,
 session reset or endpoint change invalidates the cycle. `ha_energy::Client`
 validates the wire replies. Automatic refresh, multiple simultaneous targets
 and Desktop integration are not implemented. The cycle is experimental;
-runtime memory usage and live HA behavior remain unverified. The 320 KiB
+runtime memory usage and live HA behavior remain unverified. The 384 KiB
 loaded-image cap is not a runtime heap budget; both executable allocation and
 the system's PSRAM reserve still apply.
 
@@ -1514,9 +1729,9 @@ returns errors through `Result`.
 
 By default, the app gets a 512 KiB heap and 64 KiB main stack in PSRAM, plus a separate
 PSRAM executable allocation. Images are limited to 512 KiB on disk and
-320 KiB loaded, including data, BSS and gaps. The cap is not a fixed allocation:
+384 KiB loaded, including data, BSS and gaps. The cap is not a fixed allocation:
 the loader reserves only the actual aligned image size. Older OS images limit
-loaded apps to 256 KiB and need updating for larger apps. The executable allocator requires
+loaded apps to 320 KiB or 256 KiB and need updating for larger apps. The executable allocator requires
 512 KiB of PSRAM to remain free after 128-byte alignment. The file is buffered
 in the launching process, so the file limit does not guarantee enough heap;
 an app may fail to start if memory is insufficient. Task Manager displays the

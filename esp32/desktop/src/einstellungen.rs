@@ -439,7 +439,7 @@ fn gespeichert(ok: bool) -> String {
 }
 
 #[cfg(feature = "experimental-hati-eapps")]
-fn hati_admin_starten() -> String {
+pub(crate) fn hati_admin_starten(pfad: Option<&str>) -> String {
     const ENDPOINT: &str = "hati.admin.experimental";
 
     match kern::native_ipc_discover(ENDPOINT, 1) {
@@ -451,19 +451,23 @@ fn hati_admin_starten() -> String {
         }
     }
 
-    let apps = match crate::apps::discover() {
-        Ok(apps) => apps,
-        Err(error) => {
-            sys::debug_text(&format!("HATi Admin app scan: {error}"));
-            return format!("{}: {error}", t("Could not find HATi Admin", "HATi Admin nicht gefunden"));
+    let apps = if pfad.is_none() {
+        match crate::apps::discover() {
+            Ok(apps) => apps,
+            Err(error) => {
+                sys::debug_text(&format!("HATi Admin app scan: {error}"));
+                return format!("{}: {error}", t("Could not find HATi Admin", "HATi Admin nicht gefunden"));
+            }
         }
+    } else {
+        Vec::new()
     };
-    let Some(app) = apps.iter().find(|app| app.name.eq_ignore_ascii_case("hati-admin.eapp")) else {
-        return t(
+    let path = match pfad.or_else(|| apps.iter().find(|app| app.name.eq_ignore_ascii_case("hati-admin.eapp")).map(|app| app.path.as_str())) {
+        Some(path) => path,
+        None => return t(
             "Install hati-admin.eapp in /sys/apps or the SD apps folder.",
             "hati-admin.eapp unter /sys/apps oder im SD-Apps-Ordner installieren.",
-        )
-        .to_string();
+        ).to_string(),
     };
 
     if let Err((stage, error)) = crate::shell::hati_eapps_services_sicherstellen() {
@@ -471,9 +475,9 @@ fn hati_admin_starten() -> String {
         return format!("{}: {stage} ({error})", t("Could not start HATi Services", "HATi Services konnte nicht starten"));
     }
 
-    let pid = kern::datei::starten(&app.path, "");
+    let pid = kern::datei::starten(path, "");
     if pid <= 0 {
-        return crate::dateimanager::startfehler(&app.name, pid);
+        return crate::dateimanager::startfehler("HATi Admin", pid);
     }
     let pid = pid as u32;
     for _ in 0..100 {
@@ -746,7 +750,7 @@ pub fn programm() {
                     HATI_ADMIN if z.seite == Seite::System => {
                         z.meldung = t("Starting HATi Admin...", "Starte HATi Admin...").to_string();
                         zeichnen(&z);
-                        z.meldung = hati_admin_starten();
+                        z.meldung = hati_admin_starten(None);
                     }
                     UPDATE_INSTALLIEREN => {
                         if let Some(f) = z.update.clone() {

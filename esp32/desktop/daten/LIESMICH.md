@@ -5,7 +5,8 @@
 Copyright (C) KolibriOS team, GPL-2.0. Siehe `LICENSE` im Repo-Hauptordner.
 
 `hati.svg` is the HATi project icon; `hati-icon.png` is its 32×32
-rasterization for the HATi app, separate from the KolibriOS icon strip.
+rasterization for packaged HATi app shortcuts, separate from the KolibriOS
+icon strip and not embedded as a built-in desktop symbol.
 To regenerate it with ImageMagick:
 
 ```powershell

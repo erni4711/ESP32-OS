@@ -1,4 +1,4 @@
-//! Service-owned media traversal. Only a selected browser directory may leave this module.
+//! Service-owned media traversal and bounded entity discovery.
 
 use alloc::{string::String, vec::Vec};
 use esp32os_app::Error;
@@ -16,6 +16,18 @@ pub enum Status {
     Failed(Error),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Request<'a> {
+    Browse(&'a str),
+    Cameras,
+}
+
+enum EntityKind {
+    Cameras,
+    Switches,
+    Climates,
+}
+
 pub struct Catalog {
     index: gallery_index::Index,
     scanner: Scanner,
@@ -24,11 +36,14 @@ pub struct Catalog {
     status: Status,
     browsing: bool,
     ancestors: Vec<String>,
+    entities: Option<Vec<gallery_media_json::EntityChoice>>,
+    entity_kind: EntityKind,
 }
 
 fn scan_error(error: gallery_scan::Error<gallery_index::Error>) -> Error {
     match error {
-        gallery_scan::Error::TooManyDirectories | gallery_scan::Error::TooManyImages
+        gallery_scan::Error::TooManyDirectories
+        | gallery_scan::Error::TooManyImages
         | gallery_scan::Error::Store(gallery_index::Error::TooMany) => Error::MEDIA_TOO_LARGE,
         gallery_scan::Error::Store(gallery_index::Error::NoMemory) => Error(-30),
         _ => Error::INVALID,
@@ -39,20 +54,64 @@ impl Catalog {
     pub fn start(root: &str) -> Result<Self, Error> {
         let mut index = gallery_index::Index::default();
         let scanner = Scanner::start(&mut index, root).map_err(scan_error)?;
-        Ok(Self { index, scanner, directory: None, pending: None, status: Status::Scanning, browsing: false, ancestors: Vec::new() })
+        Ok(Self {
+            index,
+            scanner,
+            directory: None,
+            pending: None,
+            status: Status::Scanning,
+            browsing: false,
+            ancestors: Vec::new(),
+            entities: None,
+            entity_kind: EntityKind::Cameras,
+        })
     }
 
     pub fn browse(root: &str) -> Result<Self, Error> {
         let mut index = gallery_index::Index::default();
         let scanner = Scanner::start_folders(&mut index, root).map_err(scan_error)?;
-        Ok(Self { index, scanner, directory: None, pending: None, status: Status::Scanning, browsing: true, ancestors: Vec::new() })
+        Ok(Self {
+            index,
+            scanner,
+            directory: None,
+            pending: None,
+            status: Status::Scanning,
+            browsing: true,
+            ancestors: Vec::new(),
+            entities: None,
+            entity_kind: EntityKind::Cameras,
+        })
     }
 
-    pub fn status(&self) -> Status { self.status }
+    pub fn cameras() -> Result<Self, Error> {
+        let mut catalog = Self::start("media-source://")?;
+        catalog.entities = Some(Vec::new());
+        Ok(catalog)
+    }
 
-    pub fn owns_reply(&self, id: u64) -> bool { self.pending == Some(id) }
+    pub fn switches() -> Result<Self, Error> {
+        let mut catalog = Self::cameras()?;
+        catalog.entity_kind = EntityKind::Switches;
+        Ok(catalog)
+    }
 
-    pub fn pending(&self) -> Option<u64> { self.pending }
+    pub fn climates() -> Result<Self, Error> {
+        let mut catalog = Self::cameras()?;
+        catalog.entity_kind = EntityKind::Climates;
+        Ok(catalog)
+    }
+
+    pub fn status(&self) -> Status {
+        self.status
+    }
+
+    pub fn owns_reply(&self, id: u64) -> bool {
+        self.pending == Some(id)
+    }
+
+    pub fn pending(&self) -> Option<u64> {
+        self.pending
+    }
 
     fn fail(&mut self, error: Error) {
         self.scanner.cancel();
@@ -63,8 +122,19 @@ impl Catalog {
     }
 
     /// Queue at most one directory. A busy shared socket is retried.
-    pub fn advance(&mut self, mut queue: impl FnMut(&str) -> Result<u64, i32>) {
-        if self.status != Status::Scanning || self.pending.is_some() { return; }
+    pub fn advance(&mut self, mut queue: impl FnMut(Request<'_>) -> Result<u64, i32>) {
+        if self.status != Status::Scanning || self.pending.is_some() {
+            return;
+        }
+        if self.entities.is_some() {
+            match queue(Request::Cameras) {
+                Ok(id) if id >= 2 => self.pending = Some(id),
+                Ok(_) => self.fail(Error::INVALID),
+                Err(code) if code == Error::BUSY.0 => {}
+                Err(code) => self.fail(Error(code)),
+            }
+            return;
+        }
         if self.directory.is_none() {
             let mut bytes = [0; MAX_MEDIA_ID_BYTES];
             let length = match self.scanner.next_directory(&mut self.index, &mut bytes) {
@@ -76,7 +146,10 @@ impl Catalog {
                     };
                     return;
                 }
-                Err(error) => { self.fail(scan_error(error)); return; }
+                Err(error) => {
+                    self.fail(scan_error(error));
+                    return;
+                }
             };
             let Ok(value) = core::str::from_utf8(&bytes[..length]) else {
                 self.fail(Error::INVALID);
@@ -95,8 +168,11 @@ impl Catalog {
             return;
         };
         let request_id = if self.browsing && directory == "media-source://" { "" } else { directory };
-        match queue(request_id) {
-            Ok(id) if id >= 2 => { self.pending = Some(id); self.directory = None; }
+        match queue(Request::Browse(request_id)) {
+            Ok(id) if id >= 2 => {
+                self.pending = Some(id);
+                self.directory = None;
+            }
             Ok(_) => self.fail(Error::INVALID),
             Err(code) if code == Error::BUSY.0 => {}
             Err(code) => self.fail(Error(code)),
@@ -104,7 +180,35 @@ impl Catalog {
     }
 
     pub fn ingest<I: Input<Error = Error>>(&mut self, id: u64, input: &mut I) -> Result<(), Error> {
-        if !self.owns_reply(id) { return Err(Error::INVALID); }
+        if !self.owns_reply(id) {
+            return Err(Error::INVALID);
+        }
+        if self.entities.is_some() {
+            self.pending = None;
+            let entities = match self.entity_kind {
+                EntityKind::Cameras => gallery_media_json::cameras(input, id),
+                EntityKind::Switches => gallery_media_json::switches(input, id),
+                EntityKind::Climates => gallery_media_json::climates(input, id),
+            };
+            return match entities {
+                Ok(entities) => {
+                    self.status = Status::Ready(entities.len());
+                    self.entities = Some(entities);
+                    Ok(())
+                }
+                Err(error) => {
+                    let error = match error {
+                        gallery_media_json::Error::Input(error) => error,
+                        gallery_media_json::Error::TooLarge => Error::MEDIA_TOO_LARGE,
+                        gallery_media_json::Error::NoMemory => Error(-30),
+                        gallery_media_json::Error::RemoteFailure => Error::IO,
+                        _ => Error::INVALID,
+                    };
+                    self.fail(error);
+                    Err(error)
+                }
+            };
+        }
         let result = gallery_media_json::browse(input, &mut self.scanner, &mut self.index, id);
         self.pending = None;
         match result {
@@ -139,16 +243,29 @@ impl Catalog {
             Status::Failed(error) => return Err(error),
             Status::Ready(_) => {}
         }
-        self.index.image_title(index).ok_or(Error::INVALID)
+        if let Some(entities) = &self.entities {
+            entities.get(index).map(|entity| entity.id.as_str()).ok_or(Error::INVALID)
+        } else {
+            self.index.image_title(index).ok_or(Error::INVALID)
+        }
+    }
+
+    pub fn entity_name(&self, index: usize) -> Result<&str, Error> {
+        self.image_title(index)?;
+        let entity = self.entities.as_ref().and_then(|entities| entities.get(index)).ok_or(Error::INVALID)?;
+        Ok(if entity.name.trim().is_empty() { &entity.id } else { entity.name.trim() })
     }
 
     pub fn location(&self) -> Result<&str, Error> {
-        if !self.browsing { return Err(Error::INVALID); }
+        if !self.browsing {
+            return Err(Error::INVALID);
+        }
         match self.status {
             Status::Scanning => return Err(Error::BUSY),
             Status::Failed(error) => return Err(error),
             Status::Ready(_) => {}
         }
+
         self.index.directory(0).ok_or(Error::INVALID)
     }
 
@@ -174,14 +291,20 @@ impl Catalog {
     }
 
     pub fn enter(&mut self, directory: usize) -> Result<(), Error> {
-        if !self.browsing { return Err(Error::INVALID); }
+        if !self.browsing {
+            return Err(Error::INVALID);
+        }
         match self.status {
             Status::Scanning => return Err(Error::BUSY),
             Status::Failed(error) => return Err(error),
             Status::Ready(_) => {}
         }
-        if directory == 0 { return Err(Error::INVALID); }
-        if self.ancestors.len() >= hati_core::gallery::MAX_MEDIA_DIRECTORIES - 1 { return Err(Error::MEDIA_TOO_LARGE); }
+        if directory == 0 {
+            return Err(Error::INVALID);
+        }
+        if self.ancestors.len() >= hati_core::gallery::MAX_MEDIA_DIRECTORIES - 1 {
+            return Err(Error::MEDIA_TOO_LARGE);
+        }
         let child = self.index.directory(directory).ok_or(Error::INVALID)?;
         let mut next = Self::browse(child)?;
         let root = self.index.directory(0).ok_or(Error::INVALID)?;
@@ -196,7 +319,9 @@ impl Catalog {
     }
 
     pub fn up(&mut self) -> Result<(), Error> {
-        if !self.browsing { return Err(Error::INVALID); }
+        if !self.browsing {
+            return Err(Error::INVALID);
+        }
         match self.status {
             Status::Scanning => return Err(Error::BUSY),
             Status::Failed(error) => return Err(error),
@@ -239,15 +364,50 @@ mod tests {
     }
 
     #[test]
+    fn camera_catalog_publishes_only_camera_ids_after_a_complete_matching_reply() {
+        let mut catalog = Catalog::cameras().unwrap();
+        catalog.advance(|request| {
+            assert_eq!(request, Request::Cameras);
+            Ok(9)
+        });
+        assert_eq!(catalog.image_title(0), Err(Error::BUSY));
+        let states = br#"{"id":9,"type":"result","success":true,"result":[{"entity_id":"sensor.private","state":"secret"},{"entity_id":"camera.front"},{"entity_id":"camera.back"}]}"#;
+        catalog.ingest(9, &mut Bytes(states)).unwrap();
+        assert_eq!(catalog.status(), Status::Ready(2));
+        assert_eq!(catalog.image_title(0), Ok("camera.front"));
+        assert_eq!(catalog.image_title(1), Ok("camera.back"));
+        assert_eq!(catalog.image_title(2), Err(Error::INVALID));
+        assert_eq!(catalog.image(0), None);
+
+        let mut failed = Catalog::cameras().unwrap();
+        failed.advance(|_| Ok(10));
+        assert_eq!(
+            failed.ingest(
+                10,
+                &mut Bytes(br#"{"id":10,"type":"result","success":true,"result":[{"entity_id":"camera.front"}"#)
+            ),
+            Err(Error::INVALID)
+        );
+        assert_eq!(failed.status(), Status::Failed(Error::INVALID));
+        assert_eq!(failed.image_title(0), Err(Error::INVALID));
+    }
+
+    #[test]
     fn browser_lists_home_assistant_media_sources_at_root() {
         let mut catalog = Catalog::browse("media-source://").unwrap();
-        catalog.advance(|root| { assert_eq!(root, ""); Ok(2) });
+        catalog.advance(|root| {
+            assert_eq!(root, Request::Browse(""));
+            Ok(2)
+        });
         let root = br#"{"type":"result","id":2,"success":true,"result":{"children":[{"media_content_id":"media-source://media_source","title":"My media","media_content_type":"app","can_expand":true},{"media_content_id":"media-source://synology_photos","title":"Synology Photos","media_content_type":"app","can_expand":true}]}}"#;
         catalog.ingest(2, &mut Bytes(root)).unwrap();
         assert_eq!(catalog.child(0, 0), Ok(Some((1, "My media"))));
         assert_eq!(catalog.child(0, 1), Ok(Some((2, "Synology Photos"))));
         catalog.enter(2).unwrap();
-        catalog.advance(|id| { assert_eq!(id, "media-source://synology_photos"); Ok(3) });
+        catalog.advance(|id| {
+            assert_eq!(id, Request::Browse("media-source://synology_photos"));
+            Ok(3)
+        });
     }
 
     #[test]
@@ -255,8 +415,8 @@ mod tests {
         let mut catalog = Catalog::browse("media-source://").unwrap();
         assert_eq!(catalog.location(), Err(Error::BUSY));
         catalog.advance(|id| {
-            assert_eq!(id, "");
-            let request = hati_core::gallery::media_request(2, hati_core::gallery::MediaRequest::Browse, id).unwrap();
+            assert_eq!(id, Request::Browse(""));
+            let request = hati_core::gallery::media_request(2, hati_core::gallery::MediaRequest::Browse, "").unwrap();
             assert!(request.contains(r#""media_content_id":"""#));
             Ok(2)
         });
@@ -265,17 +425,26 @@ mod tests {
         assert_eq!(catalog.location(), Ok("media-source://"));
         catalog.enter(1).unwrap();
         assert_eq!(catalog.location(), Err(Error::BUSY));
-        catalog.advance(|id| { assert_eq!(id, "media-source://source/folder"); Ok(3) });
+        catalog.advance(|id| {
+            assert_eq!(id, Request::Browse("media-source://source/folder"));
+            Ok(3)
+        });
         catalog.ingest(3, &mut Bytes(br#"{"id":3,"type":"result","success":true,"result":{"children":[]}}"#)).unwrap();
         assert_eq!(catalog.location(), Ok("media-source://source/folder"));
         catalog.up().unwrap();
         assert_eq!(catalog.location(), Err(Error::BUSY));
-        catalog.advance(|id| { assert_eq!(id, ""); Ok(4) });
+        catalog.advance(|id| {
+            assert_eq!(id, Request::Browse(""));
+            Ok(4)
+        });
         catalog.ingest(4, &mut Bytes(br#"{"id":4,"type":"result","success":true,"result":{"children":[]}}"#)).unwrap();
         assert_eq!(catalog.location(), Ok("media-source://"));
         let mut recursive = Catalog::start("media-source://").unwrap();
         assert_eq!(recursive.location(), Err(Error::INVALID));
-        recursive.advance(|id| { assert_eq!(id, "media-source://"); Ok(5) });
+        recursive.advance(|id| {
+            assert_eq!(id, Request::Browse("media-source://"));
+            Ok(5)
+        });
     }
 
     #[test]
@@ -284,7 +453,9 @@ mod tests {
         catalog.advance(|_| Ok(2));
         let mut root = String::from(r#"{"id":2,"type":"result","success":true,"result":{"children":["#);
         for index in 0..127 {
-            if index != 0 { root.push(','); }
+            if index != 0 {
+                root.push(',');
+            }
             root.push_str(&format!(r#"{{"media_content_id":"media-source://dir{index}","title":"Folder {index}","media_content_type":"directory","can_expand":true,"can_play":false}}"#));
         }
         for index in 0..4100 {
@@ -297,12 +468,19 @@ mod tests {
         assert_eq!(catalog.child(0, 127), Ok(None));
         catalog.enter(127).unwrap();
         let mut requested = String::new();
-        catalog.advance(|id| { requested.push_str(id); Ok(3) });
+        catalog.advance(|id| {
+            let Request::Browse(id) = id else { panic!("expected browse") };
+            requested.push_str(id);
+            Ok(3)
+        });
         assert_eq!(requested, "media-source://dir126");
         catalog.ingest(3, &mut Bytes(br#"{"id":3,"type":"result","success":true,"result":{"children":[]}}"#)).unwrap();
         assert_eq!(catalog.child(0, 0), Ok(None));
         catalog.up().unwrap();
-        catalog.advance(|id| { assert_eq!(id, "media-source://root"); Ok(4) });
+        catalog.advance(|id| {
+            assert_eq!(id, Request::Browse("media-source://root"));
+            Ok(4)
+        });
         let empty = br#"{"id":4,"type":"result","success":true,"result":{"children":[]}}"#;
         catalog.ingest(4, &mut Bytes(empty)).unwrap();
         assert_eq!(catalog.up(), Err(Error::INVALID));
@@ -317,12 +495,20 @@ mod tests {
         catalog.advance(|_| Err(Error::BUSY.0));
         assert_eq!(catalog.status(), Status::Scanning);
         let mut requested = Vec::new();
-        catalog.advance(|id| { requested.push(String::from(id)); Ok(2) });
+        catalog.advance(|id| {
+            let Request::Browse(id) = id else { panic!("expected browse") };
+            requested.push(String::from(id));
+            Ok(2)
+        });
         assert_eq!(requested, ["media-source://root"]);
         let result = br#"{"id":2,"type":"result","success":true,"result":{"children":[{"media_content_id":"media-source://dir","title":"dir","media_content_type":"directory","can_expand":true,"can_play":false},{"media_content_id":"media-source://one","title":"one.jpg","media_content_type":"image/jpeg","can_expand":false,"can_play":true}]}}"#;
         catalog.ingest(2, &mut Bytes(result)).unwrap();
         assert_eq!(catalog.image(0), None);
-        catalog.advance(|id| { requested.push(String::from(id)); Ok(3) });
+        catalog.advance(|id| {
+            let Request::Browse(id) = id else { panic!("expected browse") };
+            requested.push(String::from(id));
+            Ok(3)
+        });
         assert_eq!(requested[1], "media-source://dir");
         let result = br#"{"id":3,"type":"result","success":true,"result":{"children":[{"media_content_id":"media-source://one","title":"one.jpg","media_content_type":"image/jpeg","can_expand":false,"can_play":true}]}}"#;
         catalog.ingest(3, &mut Bytes(result)).unwrap();

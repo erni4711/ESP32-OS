@@ -1,5 +1,8 @@
 /target
 /esp32/target
+/esp32/apps/rust/lvgl-sdk/target
+/esp32/apps/rust/target
+/esp32/apps/rust/**/target
 /esp32/firmware/target
 /esp32/firmware/.embuild
 *.png.tmp

@@ -83,6 +83,7 @@ fn tief(v: u32) -> i32 {
 static ZEICHNEN_WARTEN_US: AtomicU32 = AtomicU32::new(0);
 static ZEICHNEN_ARBEIT_US: AtomicU32 = AtomicU32::new(0);
 static ZEICHNEN_AUFRUFE: AtomicU32 = AtomicU32::new(0);
+static EINZELBILD_AUFRUFE: AtomicU32 = AtomicU32::new(0);
 
 /// Misst beim Verlassen der Sperre die Arbeitszeit (auch bei frühem `?`).
 struct ArbeitMessen(std::time::Instant);
@@ -96,6 +97,10 @@ impl Drop for ArbeitMessen {
 /// (Warten µs, Arbeit µs, Aufrufe) seit dem letzten Abholen.
 pub fn zeichnen_messung_nehmen() -> (u32, u32, u32) {
     (ZEICHNEN_WARTEN_US.swap(0, Relaxed), ZEICHNEN_ARBEIT_US.swap(0, Relaxed), ZEICHNEN_AUFRUFE.swap(0, Relaxed))
+}
+
+pub fn einzelbild_aufrufe() -> u32 {
+    EINZELBILD_AUFRUFE.load(Relaxed)
 }
 
 fn mit_fenster(mut f: impl FnMut(&mut Zeichner<'_>)) -> Option<()> {
@@ -141,36 +146,31 @@ fn mit_fenster(mut f: impl FnMut(&mut Zeichner<'_>)) -> Option<()> {
                     Err(e) => Versuch::Fehler(e),
                 };
             }
-            let skin = w.skin.clone();
-            let Some(fe) = w.slots[s].as_mut().and_then(|fz| fz.fenster.as_mut()) else { return Versuch::Fertig(false) };
-            let (ax, ay, aw, ah) = fe.arbeitsbereich(&skin);
-            let relativ = fe.flags & 2 != 0;
-            let (bw, bh) = (fe.w, fe.h);
-            let versatz = fe.versatz;
-            let mit_skin = matches!(fe.stil, 3 | 4);
-            let mut z = Zeichner::neu(&mut fe.buf);
-            if relativ {
-                z.ox = ax;
-                z.oy = ay;
-                z.clip = Clip { x0: ax, y0: ay, x1: ax + aw, y1: ay + ah };
-            } else if mit_skin {
-                // S5: Inhalt unter die (höhere) Touch-Titelleiste und nur in
-                // den Arbeitsbereich – Titelleiste und Rahmen bleiben ganz
-                // (TinyHashView ist breiter als der Bildschirm und zeichnete
-                // über den rechten Rand)
-                z.oy = versatz;
-                z.clip = Clip { x0: ax, y0: ay, x1: ax + aw, y1: ay + ah };
-            } else {
-                z.clip = Clip { x0: 0, y0: 0, x1: bw, y1: bh };
+            if let Some(ziel) = w.einzelbild.as_ref()
+                .filter(|einzel| einzel.besitzer == Some(tid))
+                .map(|einzel| einzel.ziel)
+            {
+                // SAFETY: the installed target stays alive for its guard's
+                // lifetime and every CPU access holds the world mutex.
+                let pixel = unsafe { core::slice::from_raw_parts_mut(ziel.ptr.as_ptr(), ziel.len) };
+                return match w.einzelbild_zeichnen(s, pixel, ziel.flip, &mut f) {
+                    Ok(direkt) => {
+                        if direkt {
+                            w.einzelbild.as_mut().expect("single framebuffer registered").geaendert = true;
+                            EINZELBILD_AUFRUFE.fetch_add(1, Relaxed);
+                        }
+                        Versuch::Fertig(true)
+                    }
+                    Err(e) => Versuch::Fehler(e),
+                };
             }
-            f(&mut z);
-            let b = z.beruehrt;
-            let (fx, fy) = (fe.x, fe.y);
-            let sichtbar = !fe.minimiert;
-            if sichtbar {
-                w.markiere(b.verschoben(fx, fy));
+            match w.gepuffert_zeichnen(s, &mut f) {
+                Ok(b) => {
+                    w.markiere(b);
+                    Versuch::Fertig(true)
+                }
+                Err(e) => Versuch::Fehler(e),
             }
-            Versuch::Fertig(true)
         });
         match versuch {
             Versuch::Fertig(true) => return Some(()),
@@ -182,6 +182,22 @@ fn mit_fenster(mut f: impl FnMut(&mut Zeichner<'_>)) -> Option<()> {
             }
         }
     }
+}
+
+pub fn einzelbild_anmelden() -> Result<(), fenster::DirektZielFehler> {
+    let tid = eigene_tid().ok_or(fenster::DirektZielFehler::NichtAktiv)?;
+    kern_abschnitt(|| fenster::mit_welt(|w| {
+        let slot = w.slot_von(tid).ok_or(fenster::DirektZielFehler::NichtAktiv)?;
+        if w.slots[slot].as_ref().is_none_or(|f| f.fenster.is_none()) {
+            return Err(fenster::DirektZielFehler::NichtAktiv);
+        }
+        let einzel = w.einzelbild.as_mut().ok_or(fenster::DirektZielFehler::NichtAktiv)?;
+        if einzel.besitzer.is_some_and(|besitzer| besitzer != tid) {
+            return Err(fenster::DirektZielFehler::BereitsBelegt);
+        }
+        einzel.besitzer = Some(tid);
+        Ok(())
+    }))
 }
 
 fn mit_faden_und_ziel<R>(f: impl FnOnce(&mut Welt, usize, Option<(&mut [u16], bool)>) -> R) -> Option<R> {
@@ -1960,6 +1976,45 @@ pub fn foto_streifen_mit<E>(
 /// anzulegen. `ausgabe` läuft unter der Welt-Sperre und darf keine
 /// Kernel-Funktionen aufrufen. Bei einem Ausgabefehler bleiben Änderungen
 /// für einen erneuten Versuch vorgemerkt.
+pub fn einzelbild_ausgeben<E>(
+    streifen: &mut Puffer,
+    flip: bool,
+    mut ausgabe: impl FnMut(usize, &Puffer, &mut [u16]) -> Result<(), E>,
+    flush: impl FnOnce(&mut [u16]) -> Result<(), E>,
+) -> Result<bool, E> {
+    kern_abschnitt(|| fenster::mit_welt(|w| {
+        assert_eq!(streifen.w, w.w as usize, "Streifenbreite");
+        assert!(streifen.h > 0 && streifen.h <= w.h as usize, "Streifenhöhe");
+        let einzel = w.einzelbild.as_mut().expect("single framebuffer not registered");
+        if einzel.ziel.flip != flip {
+            einzel.ziel.flip = flip;
+            w.alles();
+        }
+        let einzel = w.einzelbild.as_ref().expect("single framebuffer not registered");
+        let (ziel, geaendert) = (einzel.ziel, einzel.geaendert);
+        if (w.schmutz.is_empty() && !geaendert) || !w.in_arbeit(crate::zeit::nanos()).is_empty() {
+            return Ok(false);
+        }
+        // SAFETY: the target guard keeps it allocated, and the world lock
+        // excludes app drawing and every other registered CPU framebuffer user.
+        let pixel = unsafe { core::slice::from_raw_parts_mut(ziel.ptr.as_ptr(), ziel.len) };
+        if !w.schmutz.is_empty() {
+            let hoehe = streifen.h;
+            for y in (0..w.h as usize).step_by(hoehe) {
+                streifen.h = hoehe.min(w.h as usize - y);
+                w.komponieren_streifen(streifen, y);
+                let result = ausgabe(y, streifen, pixel);
+                streifen.h = hoehe;
+                result?;
+            }
+        }
+        flush(pixel)?;
+        w.schmutz.clear();
+        w.einzelbild.as_mut().expect("single framebuffer not registered").geaendert = false;
+        Ok(true)
+    }))
+}
+
 pub fn streifen_ausgeben<E>(
     streifen: &mut Puffer,
     mut ausgabe: impl FnMut(usize, &Puffer) -> Result<(), E>,

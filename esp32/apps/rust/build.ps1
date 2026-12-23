@@ -1,18 +1,55 @@
-param([switch]$HatiCamera)
+param([switch]$HatiCamera, [switch]$Lvgl)
 
 $ErrorActionPreference = 'Stop'
 $targetDir = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\target\native-rust-apps'))
 Push-Location $PSScriptRoot
 try {
-    $features = if ($HatiCamera) { @('--features', 'hati-services/experimental-gallery') } else { @() }
-    cargo build --workspace --release --target riscv32imac-unknown-none-elf --target-dir $targetDir @features
+    cargo build --workspace --release --target riscv32imac-unknown-none-elf --target-dir $targetDir --features hati-services/experimental-gallery
     if ($LASTEXITCODE -ne 0) { throw 'Rust app build failed' }
-    $apps = @('rust-counter', 'hatidart', 'hati-desktop', 'hati-camera')
-    if ($HatiCamera) { $apps += 'hati-services' }
+    $apps = @('rust-counter', 'hatidart', 'hati-services', 'hati-desktop', 'hati-gallery', 'hati-camera', 'hati-admin')
+    $titles = @{
+        'hatidart' = 'HATi Dart'
+        'hati-desktop' = 'HATi Panel'
+        'hati-gallery' = 'HATi Gallery'
+        'hati-camera' = 'HATi Camera'
+        'hati-admin' = 'HATi Admin'
+    }
+    $packer = Join-Path $PSScriptRoot '..\desktop_icon.py'
+    $icon = Join-Path $PSScriptRoot '..\..\desktop\daten\hati-icon.png'
     foreach ($name in $apps) {
         $image = Join-Path $targetDir "$name.eapp"
-        Copy-Item -LiteralPath (Join-Path $targetDir "riscv32imac-unknown-none-elf\release\$name") -Destination $image
+        $inputImage = Join-Path $targetDir "riscv32imac-unknown-none-elf\release\$name"
+        if ($titles.ContainsKey($name)) {
+            $temporary = "$image.new"
+            python $packer $inputImage --name $titles[$name] --icon $icon --output $temporary
+            if ($LASTEXITCODE -ne 0) { throw "Desktop shortcut packaging failed for $name" }
+            Move-Item -LiteralPath $temporary -Destination $image -Force
+        } else {
+            Copy-Item -LiteralPath $inputImage -Destination $image -Force
+        }
         Write-Output "Rust app: $image"
+    }
+    if ($Lvgl) {
+        cargo build --manifest-path (Join-Path $PSScriptRoot 'lvgl-service\Cargo.toml') --release --bin lvgl-service --target riscv32imac-unknown-none-elf --target-dir $targetDir
+        if ($LASTEXITCODE -ne 0) { throw 'Shared LVGL service build failed' }
+        $image = Join-Path $targetDir 'lvgl-service.eapp'
+        $inputImage = Join-Path $targetDir 'riscv32imac-unknown-none-elf\release\lvgl-service'
+        $temporary = "$image.new"
+        python $packer $inputImage --name 'Shared LVGL Service' --icon $icon --output $temporary
+        if ($LASTEXITCODE -ne 0) { throw 'Shared LVGL service packaging failed' }
+        Move-Item -LiteralPath $temporary -Destination $image -Force
+        Write-Output "Shared LVGL service: $image"
+
+        cargo build --manifest-path (Join-Path $PSScriptRoot 'lvgl-remote\Cargo.toml') --release --example lvgl-demo --target riscv32imac-unknown-none-elf --target-dir $targetDir
+        if ($LASTEXITCODE -ne 0) { throw 'Shared LVGL demo client build failed' }
+        $image = Join-Path $targetDir 'lvgl-demo.eapp'
+        $inputImage = Join-Path $targetDir 'riscv32imac-unknown-none-elf\release\examples\lvgl-demo'
+        $temporary = "$image.new"
+        python $packer $inputImage --name 'LVGL Shared-Service Demo' --icon $icon --output $temporary
+        if ($LASTEXITCODE -ne 0) { throw 'Shared LVGL demo packaging failed' }
+        Move-Item -LiteralPath $temporary -Destination $image -Force
+        Write-Output "Shared LVGL demo client: $image"
+
     }
 } finally {
     Pop-Location
