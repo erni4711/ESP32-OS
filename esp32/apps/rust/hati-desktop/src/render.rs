@@ -101,6 +101,13 @@ impl Renderer {
         self.timings = None;
     }
 
+    pub fn invalidate_tile(&mut self, index: usize) {
+        if index < MAX_TILES {
+            self.versions[index] = None;
+            self.dirty[index] = true;
+        }
+    }
+
     pub fn has_pending(&self) -> bool {
         self.lvgl_status_dirty || self.dirty.iter().any(|dirty| *dirty)
     }

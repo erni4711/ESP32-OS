@@ -32,6 +32,13 @@ const SCENE_RECT_BATCH: u8 = 22;
 const SCENE_GROUP_BEGIN: u8 = 23;
 const SCENE_GROUP_PRESENT: u8 = 24;
 const SCENE_GROUP_ABORT: u8 = 25;
+const SCENE_POINTER_EVENTS: u8 = 26;
+const SCENE_LABEL_TEXT: u8 = 27;
+const SCENE_VALUE_CONTROL: u8 = 28;
+const SCENE_CONTROL_PREVIEW: u8 = 29;
+pub const CONTROL_ARC: u8 = 0;
+pub const CONTROL_SLIDER: u8 = 1;
+pub const SCENE_ROOT: u8 = 255;
 pub const RECT_BYTES: usize = 12;
 pub const MAX_RECT_BATCH: usize = 128;
 pub const MAX_SCENE_GROUPS: u8 = 36;
@@ -43,6 +50,16 @@ pub const HATI_FONT: u8 = 0x80;
 pub const EVENT_CLICK: u8 = 1;
 pub const EVENT_CLOSED: u8 = 2;
 pub const EVENT_TOUCH: u8 = 3;
+pub const EVENT_POINTER: u8 = 4;
+pub const MAX_EVENT_BYTES: usize = 14;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PointerPhase {
+    Press = 1,
+    Move = 2,
+    Release = 3,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WireError {
@@ -86,6 +103,37 @@ pub struct Rect {
     pub color: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValueControl {
+    pub x: i16,
+    pub y: i16,
+    pub width: u16,
+    pub height: u16,
+    pub kind: u8,
+    pub color: u32,
+    pub track: u32,
+    pub value: i16,
+}
+
+impl ValueControl {
+    fn valid(self) -> bool {
+        self.width >= 12 && self.width <= 32767 && self.height >= 2 && self.height <= 32767
+            && matches!(self.value, -1..=1000)
+            && (self.kind == CONTROL_SLIDER || self.kind == CONTROL_ARC && self.width == self.height)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ControlPreview<'a> {
+    pub slot: u8,
+    pub x: i16,
+    pub y: i16,
+    pub value: i16,
+    pub label_x: i16,
+    pub label_y: i16,
+    pub text: &'a str,
+}
+
 impl LabelBox {
     fn valid(self) -> bool {
         self.width > 0
@@ -111,6 +159,10 @@ pub enum Request<'a> {
     SceneAbortFrame,
     SceneClearWidgets,
     SceneEnableTouch,
+    ScenePointerEvents { enabled: bool },
+    SceneLabelText { slot: u8, x: i16, y: i16, text: &'a str },
+    SceneValueControl(ValueControl),
+    SceneControlPreview(ControlPreview<'a>),
     SceneRect { x: i16, y: i16, width: u16, height: u16, radius: u16, color: u32 },
     SceneRectBatch(&'a [u8]),
     SceneGroupBegin { slot: u8, x: i16, y: i16, width: u16, height: u16 },
@@ -131,6 +183,7 @@ pub enum ServiceEvent {
     Click(u32),
     Closed,
     Touch,
+    Pointer { phase: PointerPhase, x: i32, y: i32, buttons: u32 },
 }
 
 pub fn encode_open<'a>(output: &'a mut [u8], dart: bool, title: &str) -> Result<&'a [u8], WireError> {
@@ -191,6 +244,62 @@ pub fn encode_scene_enable_touch(output: &mut [u8]) -> Result<&[u8], WireError> 
     let first = output.first_mut().ok_or(WireError::Invalid)?;
     *first = SCENE_ENABLE_TOUCH;
     Ok(&output[..1])
+}
+
+pub fn encode_scene_pointer_events(output: &mut [u8], enabled: bool) -> Result<&[u8], WireError> {
+    let output = output.get_mut(..2).ok_or(WireError::Invalid)?;
+    output.copy_from_slice(&[SCENE_POINTER_EVENTS, u8::from(enabled)]);
+    Ok(output)
+}
+
+pub fn encode_scene_label_text<'a>(
+    output: &'a mut [u8], slot: u8, x: i16, y: i16, text: &str,
+) -> Result<&'a [u8], WireError> {
+    if slot != SCENE_ROOT && slot >= MAX_SCENE_GROUPS {
+        return Err(WireError::Invalid);
+    }
+    let length = scene_text_length(output.len(), 7, text)?;
+    output[0] = SCENE_LABEL_TEXT;
+    output[1] = slot;
+    output[2..4].copy_from_slice(&x.to_le_bytes());
+    output[4..6].copy_from_slice(&y.to_le_bytes());
+    output[6] = text.len() as u8;
+    output[7..length].copy_from_slice(text.as_bytes());
+    Ok(&output[..length])
+}
+
+pub fn encode_scene_value_control(output: &mut [u8], control: ValueControl) -> Result<&[u8], WireError> {
+    if !control.valid() { return Err(WireError::Invalid); }
+    let output = output.get_mut(..20).ok_or(WireError::Invalid)?;
+    output[0] = SCENE_VALUE_CONTROL;
+    output[1] = control.kind;
+    output[2..4].copy_from_slice(&control.x.to_le_bytes());
+    output[4..6].copy_from_slice(&control.y.to_le_bytes());
+    output[6..8].copy_from_slice(&control.width.to_le_bytes());
+    output[8..10].copy_from_slice(&control.height.to_le_bytes());
+    output[10..14].copy_from_slice(&control.color.to_le_bytes());
+    output[14..18].copy_from_slice(&control.track.to_le_bytes());
+    output[18..20].copy_from_slice(&control.value.to_le_bytes());
+    Ok(output)
+}
+
+pub fn encode_scene_control_preview<'a>(
+    output: &'a mut [u8], preview: ControlPreview<'_>,
+) -> Result<&'a [u8], WireError> {
+    if (preview.slot != SCENE_ROOT && preview.slot >= MAX_SCENE_GROUPS) || !(0..=1000).contains(&preview.value) {
+        return Err(WireError::Invalid);
+    }
+    let length = scene_text_length(output.len(), 13, preview.text)?;
+    output[0] = SCENE_CONTROL_PREVIEW;
+    output[1] = preview.slot;
+    output[2..4].copy_from_slice(&preview.x.to_le_bytes());
+    output[4..6].copy_from_slice(&preview.y.to_le_bytes());
+    output[6..8].copy_from_slice(&preview.value.to_le_bytes());
+    output[8..10].copy_from_slice(&preview.label_x.to_le_bytes());
+    output[10..12].copy_from_slice(&preview.label_y.to_le_bytes());
+    output[12] = preview.text.len() as u8;
+    output[13..length].copy_from_slice(preview.text.as_bytes());
+    Ok(&output[..length])
 }
 
 pub fn encode_scene_rect(
@@ -486,6 +595,44 @@ pub fn decode_request(data: &[u8]) -> Result<Request<'_>, WireError> {
         SCENE_ABORT_FRAME if body.is_empty() => Ok(Request::SceneAbortFrame),
         SCENE_CLEAR_WIDGETS if body.is_empty() => Ok(Request::SceneClearWidgets),
         SCENE_ENABLE_TOUCH if body.is_empty() => Ok(Request::SceneEnableTouch),
+        SCENE_POINTER_EVENTS if body.len() == 1 => {
+            Ok(Request::ScenePointerEvents { enabled: bool_byte(body[0])? })
+        }
+        SCENE_LABEL_TEXT if body.len() >= 6 && (body[0] == SCENE_ROOT || body[0] < MAX_SCENE_GROUPS) => {
+            Ok(Request::SceneLabelText {
+                slot: body[0],
+                x: i16::from_le_bytes([body[1], body[2]]),
+                y: i16::from_le_bytes([body[3], body[4]]),
+                text: scene_text(body, 5)?,
+            })
+        }
+        SCENE_VALUE_CONTROL if body.len() == 19 => {
+            let control = ValueControl {
+                kind: body[0],
+                x: i16::from_le_bytes([body[1], body[2]]),
+                y: i16::from_le_bytes([body[3], body[4]]),
+                width: u16::from_le_bytes([body[5], body[6]]),
+                height: u16::from_le_bytes([body[7], body[8]]),
+                color: u32::from_le_bytes(body[9..13].try_into().map_err(|_| WireError::Invalid)?),
+                track: u32::from_le_bytes(body[13..17].try_into().map_err(|_| WireError::Invalid)?),
+                value: i16::from_le_bytes([body[17], body[18]]),
+            };
+            if !control.valid() { return Err(WireError::Invalid); }
+            Ok(Request::SceneValueControl(control))
+        }
+        SCENE_CONTROL_PREVIEW if body.len() >= 12 && (body[0] == SCENE_ROOT || body[0] < MAX_SCENE_GROUPS) => {
+            let value = i16::from_le_bytes([body[5], body[6]]);
+            if !(0..=1000).contains(&value) { return Err(WireError::Invalid); }
+            Ok(Request::SceneControlPreview(ControlPreview {
+                slot: body[0],
+                x: i16::from_le_bytes([body[1], body[2]]),
+                y: i16::from_le_bytes([body[3], body[4]]),
+                value,
+                label_x: i16::from_le_bytes([body[7], body[8]]),
+                label_y: i16::from_le_bytes([body[9], body[10]]),
+                text: scene_text(body, 11)?,
+            }))
+        }
         SCENE_GROUP_BEGIN if body.len() == 9 => {
             let slot = body[0];
             let width = u16::from_le_bytes([body[5], body[6]]);
@@ -694,6 +841,17 @@ pub fn decode_reply(data: &[u8]) -> Result<i32, WireError> {
 }
 
 pub fn encode_event(output: &mut [u8], event: ServiceEvent) -> Result<&[u8], WireError> {
+    if let ServiceEvent::Pointer { phase, x, y, buttons } = event {
+        if (phase == PointerPhase::Release) != (buttons == 0) {
+            return Err(WireError::Invalid);
+        }
+        let output = output.get_mut(..MAX_EVENT_BYTES).ok_or(WireError::Invalid)?;
+        output[..2].copy_from_slice(&[EVENT_POINTER, phase as u8]);
+        output[2..6].copy_from_slice(&x.to_le_bytes());
+        output[6..10].copy_from_slice(&y.to_le_bytes());
+        output[10..14].copy_from_slice(&buttons.to_le_bytes());
+        return Ok(output);
+    }
     if output.len() < 5 {
         return Err(WireError::Invalid);
     }
@@ -701,6 +859,7 @@ pub fn encode_event(output: &mut [u8], event: ServiceEvent) -> Result<&[u8], Wir
         ServiceEvent::Click(id) => (EVENT_CLICK, id),
         ServiceEvent::Closed => (EVENT_CLOSED, 0),
         ServiceEvent::Touch => (EVENT_TOUCH, 0),
+        ServiceEvent::Pointer { .. } => return Err(WireError::Invalid),
     };
     output[0] = kind;
     output[1..5].copy_from_slice(&value.to_le_bytes());
@@ -708,6 +867,24 @@ pub fn encode_event(output: &mut [u8], event: ServiceEvent) -> Result<&[u8], Wir
 }
 
 pub fn decode_event(data: &[u8]) -> Result<ServiceEvent, WireError> {
+    if data.first() == Some(&EVENT_POINTER) {
+        if data.len() != MAX_EVENT_BYTES {
+            return Err(WireError::Invalid);
+        }
+        let phase = match data[1] {
+            1 => PointerPhase::Press,
+            2 => PointerPhase::Move,
+            3 => PointerPhase::Release,
+            _ => return Err(WireError::Invalid),
+        };
+        let x = i32::from_le_bytes(data[2..6].try_into().map_err(|_| WireError::Invalid)?);
+        let y = i32::from_le_bytes(data[6..10].try_into().map_err(|_| WireError::Invalid)?);
+        let buttons = u32::from_le_bytes(data[10..14].try_into().map_err(|_| WireError::Invalid)?);
+        if (phase == PointerPhase::Release) != (buttons == 0) {
+            return Err(WireError::Invalid);
+        }
+        return Ok(ServiceEvent::Pointer { phase, x, y, buttons });
+    }
     if data.len() != 5 {
         return Err(WireError::Invalid);
     }
@@ -723,6 +900,76 @@ pub fn decode_event(data: &[u8]) -> Result<ServiceEvent, WireError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn value_controls_and_atomic_previews_validate_geometry_and_payload() {
+        let mut bytes = [0; 300];
+        for kind in [CONTROL_ARC, CONTROL_SLIDER] {
+            let control = ValueControl {
+                kind, x: -20, y: 30, width: 200, height: if kind == CONTROL_ARC { 200 } else { 12 },
+                color: 0xffb84d, track: 0x777777, value: -1,
+            };
+            let frame = encode_scene_value_control(&mut bytes, control).unwrap();
+            assert_eq!(decode_request(frame), Ok(Request::SceneValueControl(control)));
+            assert_eq!(decode_request(&frame[..frame.len() - 1]), Err(WireError::Invalid));
+            for invalid in [ValueControl { value: 1001, ..control }, ValueControl { kind: 2, ..control },
+                ValueControl { width: 0, ..control }] {
+                assert_eq!(encode_scene_value_control(&mut bytes, invalid), Err(WireError::Invalid));
+            }
+        }
+        let preview = ControlPreview { slot: SCENE_ROOT, x: 12, y: 20, value: 500,
+            label_x: -8, label_y: 120, text: "Preview 21.50" };
+        let frame = encode_scene_control_preview(&mut bytes, preview).unwrap();
+        assert_eq!(decode_request(frame), Ok(Request::SceneControlPreview(preview)));
+        assert_eq!(decode_request(&frame[..frame.len() - 1]), Err(WireError::Invalid));
+        for invalid in [ControlPreview { value: -1, ..preview }, ControlPreview { slot: MAX_SCENE_GROUPS, ..preview },
+            ControlPreview { text: "a\0b", ..preview }] {
+            assert_eq!(encode_scene_control_preview(&mut bytes, invalid), Err(WireError::Invalid));
+        }
+    }
+
+    #[test]
+    fn label_text_updates_validate_address_and_payload() {
+        let mut bytes = [0; 300];
+        for slot in [0, MAX_SCENE_GROUPS - 1, SCENE_ROOT] {
+            let frame = encode_scene_label_text(&mut bytes, slot, -20, 42, "21.5").unwrap();
+            assert_eq!(decode_request(frame), Ok(Request::SceneLabelText { slot, x: -20, y: 42, text: "21.5" }));
+            assert_eq!(decode_request(&frame[..frame.len() - 1]), Err(WireError::Invalid));
+        }
+        assert_eq!(encode_scene_label_text(&mut bytes, MAX_SCENE_GROUPS, 0, 0, ""), Err(WireError::Invalid));
+        assert_eq!(encode_scene_label_text(&mut bytes, 0, 0, 0, "a\0b"), Err(WireError::Invalid));
+        assert_eq!(encode_scene_label_text(&mut [0; 7], 0, 0, 0, "1"), Err(WireError::Invalid));
+    }
+
+    #[test]
+    fn pointer_subscription_and_coordinate_events_are_accepted() {
+        let mut bytes = [0; MAX_EVENT_BYTES];
+        for enabled in [true, false] {
+            let request = encode_scene_pointer_events(&mut bytes, enabled).unwrap();
+            assert_eq!(decode_request(request), Ok(Request::ScenePointerEvents { enabled }));
+        }
+        for request in [&[26][..], &[26, 2], &[26, 1, 0]] {
+            assert_eq!(decode_request(request), Err(WireError::Invalid));
+        }
+        for (phase, buttons) in [(PointerPhase::Press, 1), (PointerPhase::Move, 3), (PointerPhase::Release, 0)] {
+            let event = ServiceEvent::Pointer { phase, x: i32::MIN, y: i32::MAX, buttons };
+            let encoded = encode_event(&mut bytes, event).unwrap();
+            assert_eq!(encoded.len(), 14);
+            assert_eq!(decode_event(encoded), Ok(event));
+            assert_eq!(decode_event(&encoded[..13]), Err(WireError::Invalid));
+            assert_eq!(encode_event(&mut [0; 5], event), Err(WireError::Invalid));
+        }
+        let press = ServiceEvent::Pointer { phase: PointerPhase::Press, x: 0, y: 0, buttons: 1 };
+        encode_event(&mut bytes, press).unwrap();
+        bytes[1] = 99;
+        assert_eq!(decode_event(&bytes), Err(WireError::Invalid));
+        bytes[1] = PointerPhase::Release as u8;
+        assert_eq!(decode_event(&bytes), Err(WireError::Invalid));
+        for phase in [PointerPhase::Press, PointerPhase::Move] {
+            let invalid = ServiceEvent::Pointer { phase, x: 0, y: 0, buttons: 0 };
+            assert_eq!(encode_event(&mut bytes, invalid), Err(WireError::Invalid));
+        }
+    }
 
     #[test]
     fn open_request_round_trips_utf8_title() {

@@ -17,6 +17,8 @@
 #include "esp_adc/adc_oneshot.h"
 #include "esp_adc/adc_cali_scheme.h"
 #include "esp_cache.h"
+#include "esp_async_memcpy.h"
+#include "frame_copy.h"
 #include "esp_chip_info.h"
 #include "esp_heap_caps.h"
 #include "esp_psram.h"

@@ -28,6 +28,7 @@ pub const CAP_PARTIAL_REDRAW: u32 = 17;
 pub const CAP_IMAGE_BUFFER: u32 = 18;
 pub const CAP_HARDWARE_JPEG: u32 = 19;
 pub const CAP_SINGLE_FRAMEBUFFER: u32 = 20;
+pub const CAP_FRAME_COPY_BENCHMARK: u32 = 21;
 const MAX_IO: usize = 64 * 1024;
 const MAX_TEXT: usize = 4096;
 
@@ -98,6 +99,38 @@ pub struct HardwareJpegInterface {
     pub version: u32,
     pub struct_size: u32,
     pub decode: unsafe extern "C" fn(*const u8, u32, *mut u32, u32, u32, u32) -> i32,
+}
+
+#[repr(C)]
+pub struct FrameCopyBenchmarkInterface {
+    pub version: u32,
+    pub struct_size: u32,
+    pub measure: unsafe extern "C" fn(u32, *mut crate::native_frame_copy::Timings) -> i32,
+}
+
+static FRAME_COPY_BENCHMARK: FrameCopyBenchmarkInterface = FrameCopyBenchmarkInterface {
+    version: 1,
+    struct_size: core::mem::size_of::<FrameCopyBenchmarkInterface>() as u32,
+    measure: frame_copy_measure,
+};
+
+unsafe extern "C" fn frame_copy_measure(method: u32, output: *mut crate::native_frame_copy::Timings) -> i32 {
+    if method >= 4 || output.is_null() || !output.is_aligned() {
+        return invalid("invalid framebuffer benchmark request");
+    }
+    prozess::geschuetzt(|| {
+        if prozess::eigene_pid().is_none() { return invalid("framebuffer benchmark requires a process"); }
+        match crate::native_frame_copy::measure(method) {
+            Ok(timings) => {
+                unsafe { output.write(timings) };
+                0
+            }
+            Err(error) => {
+                sys::debug_text(&format!("Framebuffer benchmark method {method} failed: {error}"));
+                error
+            }
+        }
+    })
 }
 
 #[repr(C)]
@@ -175,6 +208,12 @@ pub struct Rgb565Interface {
 }
 
 #[repr(C)]
+pub struct Rgb565InterfaceV2 {
+    pub base: Rgb565Interface,
+    pub present: unsafe extern "C" fn(u32, u32, *const u8, u32, i32, i32, u32, u32) -> i32,
+}
+
+#[repr(C)]
 pub struct AudioInterface {
     pub version: u32,
     pub struct_size: u32,
@@ -214,6 +253,12 @@ pub struct ProcessInterface {
     pub launch: unsafe extern "C" fn(*const u8, u32, *const u8, u32) -> i32,
     pub status: extern "C" fn(u32) -> i32,
     pub window_layer: extern "C" fn(u32) -> i32,
+}
+
+#[repr(C)]
+pub struct ProcessInterfaceV2 {
+    pub base: ProcessInterface,
+    pub close_window: extern "C" fn() -> i32,
 }
 
 #[repr(C)]
@@ -480,6 +525,14 @@ static RGB565: Rgb565Interface = Rgb565Interface {
     struct_size: core::mem::size_of::<Rgb565Interface>() as u32,
     draw: rgb565_draw,
 };
+static RGB565_V2: Rgb565InterfaceV2 = Rgb565InterfaceV2 {
+    base: Rgb565Interface {
+        version: 2,
+        struct_size: core::mem::size_of::<Rgb565InterfaceV2>() as u32,
+        draw: rgb565_draw,
+    },
+    present: rgb565_present,
+};
 static AUDIO: AudioInterface = AudioInterface {
     version: 2,
     struct_size: core::mem::size_of::<AudioInterface>() as u32,
@@ -518,6 +571,16 @@ static PROCESS: ProcessInterface = ProcessInterface {
     launch: process_launch,
     status: process_status,
     window_layer: process_window_layer,
+};
+static PROCESS_V2: ProcessInterfaceV2 = ProcessInterfaceV2 {
+    base: ProcessInterface {
+        version: 2,
+        struct_size: core::mem::size_of::<ProcessInterfaceV2>() as u32,
+        launch: process_launch,
+        status: process_status,
+        window_layer: process_window_layer,
+    },
+    close_window: process_close_window,
 };
 static TEXT_WEBSOCKET: TextWebSocketInterface = TextWebSocketInterface {
     version: 1,
@@ -827,9 +890,13 @@ const _: () = {
     assert!(core::mem::size_of::<SingleFramebufferInterface>() == 12);
     assert!(core::mem::size_of::<ImageBufferInterface>() == 16);
     assert!(core::mem::size_of::<HardwareJpegInterface>() == 12);
+    assert!(core::mem::size_of::<FrameCopyBenchmarkInterface>() == 12);
+    assert!(core::mem::size_of::<crate::native_frame_copy::Timings>() == 56);
     assert!(core::mem::size_of::<DeviceInterface>() == 16);
     assert!(core::mem::size_of::<Rgb565Interface>() == 12);
+    assert!(core::mem::size_of::<Rgb565InterfaceV2>() == 16);
     assert!(core::mem::size_of::<ProcessInterface>() == 20);
+    assert!(core::mem::size_of::<ProcessInterfaceV2>() == 24);
     assert!(core::mem::size_of::<ClockInterfaceV2>() == 16);
     assert!(core::mem::size_of::<TextWebSocketInterface>() == 24);
     assert!(core::mem::size_of::<AsyncTextWebSocketInterface>() == 36);
@@ -1425,6 +1492,33 @@ unsafe extern "C" fn rgb565_draw(
     0
 }
 
+unsafe extern "C" fn rgb565_present(
+    width: u32, height: u32, pixels: *const u8, length: u32,
+    x: i32, y: i32, dirty_width: u32, dirty_height: u32,
+) -> i32 {
+    if geometry(0, 0, width, height).is_err() || geometry(x, y, dirty_width, dirty_height).is_err()
+        || x < 0 || y < 0 || x as u32 + dirty_width > width || y as u32 + dirty_height > height
+        || width.checked_mul(height).and_then(|size| size.checked_mul(2)) != Some(length)
+    {
+        return invalid("invalid RGB565 frame bounds");
+    }
+    let Some(pid) = prozess::eigene_pid() else { return invalid("frame presentation requires a process") };
+    if !crate::native_image_buffer::owns(pid, pixels, length as usize) {
+        return invalid("RGB565 frame must be a process-owned image buffer");
+    }
+    // SAFETY: the owner supplies a registered, stable image allocation for this synchronous call.
+    let data = unsafe { core::slice::from_raw_parts(pixels, length as usize) };
+    match sys::rgb565_present(data, width as i32, height as i32, crate::grafik::Clip {
+        x0: x, y0: y, x1: x + dirty_width as i32, y1: y + dirty_height as i32,
+    }) {
+        Ok(()) => 0,
+        Err(error) => {
+            sys::debug_text(&format!("Native app: frame presentation failed ({error})"));
+            error
+        }
+    }
+}
+
 unsafe extern "C" fn authenticated_get(
     url: *const u8, url_len: u32, token: *const u8, token_len: u32, ca: *const u8, ca_len: u32,
     image: u32, output: *mut u8, capacity: u32, status: *mut u32,
@@ -1790,6 +1884,14 @@ extern "C" fn process_window_layer(foreground: u32) -> i32 {
     if sys::fensterebene(2, u32::MAX, foreground) == 0 {
         return invalid("could not change current window layer");
     }
+    0
+}
+
+extern "C" fn process_close_window() -> i32 {
+    if prozess::eigene_pid().is_none() {
+        return invalid("closing a window requires a process");
+    }
+    sys::fenster_entfernen();
     0
 }
 
@@ -2176,6 +2278,7 @@ unsafe extern "C" fn get_interface(id: u32, version: u32, output: *mut *const c_
         (CAP_NAMED_SETTINGS, 1) => core::ptr::from_ref(&NAMED_SETTINGS).cast(),
         (CAP_DEVICE, 1) => core::ptr::from_ref(&DEVICE).cast(),
         (CAP_RGB565, 1) => core::ptr::from_ref(&RGB565).cast(),
+        (CAP_RGB565, 2) => core::ptr::from_ref(&RGB565_V2).cast(),
         (CAP_AUDIO, 2) => core::ptr::from_ref(&AUDIO).cast(),
         (CAP_AUDIO, 3) => core::ptr::from_ref(&AUDIO_V3).cast(),
         (CAP_AUDIO, 4) => core::ptr::from_ref(&AUDIO_V4).cast(),
@@ -2183,7 +2286,10 @@ unsafe extern "C" fn get_interface(id: u32, version: u32, output: *mut *const c_
         (CAP_SINGLE_FRAMEBUFFER, 1) => core::ptr::from_ref(&SINGLE_FRAMEBUFFER).cast(),
         (CAP_IMAGE_BUFFER, 1) => core::ptr::from_ref(&IMAGE_BUFFER).cast(),
         (CAP_HARDWARE_JPEG, 1) if crate::native_jpeg::available() => core::ptr::from_ref(&HARDWARE_JPEG).cast(),
+        (CAP_FRAME_COPY_BENCHMARK, 1) if crate::native_frame_copy::available() =>
+            core::ptr::from_ref(&FRAME_COPY_BENCHMARK).cast(),
         (CAP_PROCESS, 1) => core::ptr::from_ref(&PROCESS).cast(),
+        (CAP_PROCESS, 2) => core::ptr::from_ref(&PROCESS_V2).cast(),
         (CAP_TEXT_WEBSOCKET, 1) => core::ptr::from_ref(&TEXT_WEBSOCKET).cast(),
         (CAP_TEXT_WEBSOCKET, 2) if crate::native_async_websocket::available() =>
             core::ptr::from_ref(&ASYNC_TEXT_WEBSOCKET).cast(),

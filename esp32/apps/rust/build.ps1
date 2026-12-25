@@ -6,7 +6,7 @@ Push-Location $PSScriptRoot
 try {
     cargo build --workspace --release --target riscv32imac-unknown-none-elf --target-dir $targetDir --features hati-services/experimental-gallery
     if ($LASTEXITCODE -ne 0) { throw 'Rust app build failed' }
-    $apps = @('rust-counter', 'hatidart', 'hati-services', 'hati-desktop', 'hati-gallery', 'hati-camera', 'hati-admin')
+    $apps = @('rust-counter', 'fb-timings', 'hatidart', 'hati-services', 'hati-desktop', 'hati-gallery', 'hati-camera', 'hati-admin')
     $titles = @{
         'hatidart' = 'HATi Dart'
         'hati-desktop' = 'HATi Panel'
@@ -28,6 +28,11 @@ try {
             Copy-Item -LiteralPath $inputImage -Destination $image -Force
         }
         Write-Output "Rust app: $image"
+        if ($name -eq 'hatidart') {
+            $sharedImage = Join-Path $targetDir 'hatidart-lvgl.eapp'
+            Copy-Item -LiteralPath $image -Destination $sharedImage -Force
+            Write-Output "Shared LVGL Dart app: $sharedImage"
+        }
     }
     if ($Lvgl) {
         cargo build --manifest-path (Join-Path $PSScriptRoot 'lvgl-service\Cargo.toml') --release --bin lvgl-service --target riscv32imac-unknown-none-elf --target-dir $targetDir

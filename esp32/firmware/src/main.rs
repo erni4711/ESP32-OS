@@ -567,8 +567,15 @@ fn main() {
     // beim Guition schwarz wie die Ränder um das skalierte Bild
     const _: () = assert!(cfg!(any(feature = "guition", feature = "waveshare-lcd-x")) || pudding_fw::board::BOOT_COLOR == desktop::shell::START_GRUND);
     let mut disp = Display::new(hex(pudding_fw::board::BOOT_COLOR)).expect("Display");
+    if pudding_fw::display::COPY_BENCHMARK {
+        disp.benchmark_copy();
+    }
     let mut pipeline = Pipeline::new().expect("PPA");
     let bufferlos = desktop_start && desktop::NATIV_LCD_X_TEST && option_env!("ESP32OS_BUFFERLOS_LCD_X").is_some();
+    let doppelpuffer = desktop_start && desktop::DIREKT_LCD_X_TEST
+        && option_env!("ESP32OS_ATOMIC_FRAMEBUFFERS").is_some()
+        && option_env!("ESP32OS_HATI_SINGLE_FRAME").is_none();
+    let direkt_zeichnen = bufferlos || doppelpuffer;
     let mut nativer_schirm = if desktop_start && desktop::NATIV_LCD_X_TEST {
         log::warn!("Experimenteller LCD-X-Desktop: {}x{}", desktop::BREITE, desktop::HOEHE);
         kern::fenster::bildschirm(desktop::BREITE as i32, desktop::HOEHE as i32);
@@ -585,30 +592,41 @@ fn main() {
     } else {
         None
     };
-    let mut direkt_streifen = if desktop_start && desktop::DIREKT_LCD_X_TEST && !bufferlos {
+    let mut direkt_streifen = if desktop_start && desktop::DIREKT_LCD_X_TEST && !direkt_zeichnen {
         log::warn!("Experimentelle LCD-X-Streifenausgabe aktiviert");
         Some(kern::grafik::Puffer::versuche(desktop::BREITE, 8, 0, usize::MAX).expect("LCD-X-Streifenpuffer"))
     } else {
         None
     };
-    let direkt_display = if bufferlos {
+    let direkt_display = if direkt_zeichnen {
         let direkt = disp.enable_direct().expect("LCD-X direct display");
         if kern::sys::direkt_fotoquelle_setzen(std::sync::Arc::new(direkt.clone())).is_err() {
             panic!("LCD-X direct screenshot source already registered");
         }
         kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| {
             w.direkt_redraw_einschalten(kern::zeit::nanos());
-            w.app_zeichenpuffer_einschalten()
-                .expect("LCD-X shared application pixel buffer");
+            if bufferlos {
+                w.app_zeichenpuffer_einschalten()
+                    .expect("LCD-X shared application pixel buffer");
+            }
         }));
-        log::warn!("Experimental LCD-X bufferless renderer enabled");
-        log::info!("LCD-X: one shared application pixel buffer; no 100-ms copy limit");
+        log::warn!("LCD-X atomic two-framebuffer renderer enabled (DMA2D seed)");
+        if bufferlos {
+            log::info!("LCD-X: legacy shared application pixel buffer enabled");
+        } else {
+            log::info!("LCD-X: drawing directly into the backbuffer; no kernel application pixel buffer");
+        }
         Some(direkt)
     } else {
         None
     };
+    if desktop_start && desktop::DIREKT_LCD_X_TEST
+        && !kern::native_frame_copy::register(pudding_fw::display::measure_app_copy)
+    {
+        panic!("LCD-X framebuffer benchmark already registered");
+    }
     let einzelbild = if desktop_start && desktop::DIREKT_LCD_X_TEST
-        && !bufferlos && option_env!("ESP32OS_HATI_SINGLE_FRAME").is_some()
+        && !direkt_zeichnen && option_env!("ESP32OS_HATI_SINGLE_FRAME").is_some()
     {
         // SAFETY: Display outlives the guard. App rendering and compositor
         // access to this framebuffer are serialized by the world mutex.
@@ -623,6 +641,12 @@ fn main() {
         None
     };
     let mut einzelbild_bestaetigt = false;
+    let streifen_dma2d = direkt_streifen.is_some() && einzelbild.is_none();
+    if streifen_dma2d {
+        disp.enable_seeded_strips().expect("LCD-X strip framebuffer copier");
+        log::info!("LCD-X: dirty strips with confirmed VSync and DMA2D backbuffer seeding");
+    }
+    let mut streifen_grundiert = false;
     // M4: Programm-Pool erst jetzt (Bildspeicher von Anzeige und Pipeline
     // liegen schon) – nur im Desktop (Spiele haben ihre eigenen Abbilder)
     if ziel == SpielId::Konsole {
@@ -1207,7 +1231,7 @@ fn main() {
                 kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.alles()));
                 continue;
             }
-            dt = pacer.frame(pudding_fw::display::refreshes().wrapping_add(2), hw::now_us());
+            dt = pacer.frame(pudding_fw::display::refreshes(), hw::now_us());
             continue;
         }
 
@@ -1266,7 +1290,7 @@ fn main() {
                 continue;
             }
             let fb = disp.acquire();
-            let gezeichnet = kern::sys::streifen_ausgeben(streifen, |y, p| {
+            let gezeichnet = kern::sys::streifen_ausgeben(streifen, streifen_grundiert, |y, p| {
                 // SAFETY: acquire liefert einen freien Panelpuffer; Layout und
                 // Streifen stimmen mit den nativen Panelmassen überein.
                 unsafe { pudding_core::present::drehen_skaliert(&p.px, p.h, fb, y, &layout) };
@@ -1284,11 +1308,25 @@ fn main() {
                 };
                 if fehler != 0 {
                     log::error!("LCD-X-Streifenausgabe: Cache-Abgleich fehlgeschlagen ({fehler})");
+                    streifen_grundiert = false;
                     kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.alles()));
                     std::thread::sleep(std::time::Duration::from_millis(10));
                     continue;
                 }
-                let shown_at = disp.present_nach(rahmen.bildrate_teiler());
+                let shown_at = if streifen_dma2d {
+                    match disp.present_seeded_strips_nach(rahmen.bildrate_teiler()) {
+                        Ok(counter) => {
+                            streifen_grundiert = true;
+                            counter
+                        }
+                        Err(error) => {
+                            log::error!("LCD-X strip handoff/seed failed: {error}; restarting before framebuffer reuse");
+                            unsafe { esp_idf_svc::sys::esp_restart() };
+                        }
+                    }
+                } else {
+                    disp.present_nach(rahmen.bildrate_teiler())
+                };
                 dt = pacer.frame(shown_at, hw::now_us());
             } else {
                 std::thread::sleep(std::time::Duration::from_millis(4));

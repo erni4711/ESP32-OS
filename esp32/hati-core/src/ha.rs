@@ -559,6 +559,7 @@ pub enum Command {
     ClimateTemperature(f64),
     ClimateRange { low: f64, high: f64 },
     ClimateMode(String),
+    MediaVolume(u8),
 }
 
 impl From<LightCommand> for Command {
@@ -584,6 +585,7 @@ fn command_service(entity_id: &str, command: &Command) -> Result<&'static str, P
             "set_temperature"
         }
         Command::ClimateMode(mode) if domain == "climate" && valid_hvac_mode(mode) => "set_hvac_mode",
+        Command::MediaVolume(value) if domain == "media_player" && *value <= 100 => "volume_set",
         _ => return Err(ProtocolError::InvalidCommand),
     })
 }
@@ -618,6 +620,10 @@ pub fn service_message(id: u64, entity_id: &str, command: impl Into<Command>) ->
         Command::ClimateTemperature(value) => {
             let mut buffer = zmij::Buffer::new();
             write!(output, r#","temperature":{}"#, buffer.format_finite(value))
+        }
+        Command::MediaVolume(value) => {
+            let mut buffer = zmij::Buffer::new();
+            write!(output, r#","volume_level":{}"#, buffer.format_finite(f64::from(value) / 100.0))
         }
         Command::ClimateRange { low, high } => {
             let mut low_buffer = zmij::Buffer::new();
@@ -831,6 +837,19 @@ mod tests {
         assert!(service_message(4, "light.room", LightCommand::Brightness(101)).is_err());
         assert!(service_message(4, "light.room", LightCommand::ColorTemperature(0)).is_err());
         assert!(service_message(4, "light.room/other", LightCommand::TurnOn).is_err());
+    }
+
+    #[test]
+    fn volume_commands_use_normalized_levels_and_only_target_media_players() {
+        for percent in [0, 35, 100] {
+            let message: Value = serde_json::from_str(
+                &service_message(2, "media_player.room", Command::MediaVolume(percent)).unwrap()).unwrap();
+            assert_eq!(message["domain"], "media_player");
+            assert_eq!(message["service"], "volume_set");
+            assert_eq!(message["service_data"]["volume_level"].as_f64(), Some(f64::from(percent) / 100.0));
+        }
+        assert!(service_message(2, "media_player.room", Command::MediaVolume(101)).is_err());
+        assert!(service_message(2, "light.room", Command::MediaVolume(50)).is_err());
     }
 
     #[test]

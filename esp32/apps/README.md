@@ -51,6 +51,7 @@ cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\tar
 cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\hatidart.eapp
 cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\hati-desktop.eapp
 cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\hati-camera.eapp
+cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\fb-timings.eapp
 ```
 
 The generated apps are `esp32\target\native-rust-apps\rust-counter.eapp`,
@@ -61,7 +62,7 @@ experimental live preview and is not installed by the script. Its optional
 autostart requires the experimental firmware mode described below.
 The script uses Cargo and the Rust toolchain's bundled linker, then copies
 the executable to its `.eapp` filename. It does not rebuild or flash the OS.
-The last four commands check and relocate the actual ELFs in host buffers;
+The last five commands check and relocate the actual ELFs in host buffers;
 they do not execute RISC-V code.
 
 The old built-in HATi dashboard and admin server have been removed.
@@ -77,6 +78,46 @@ complete app lifecycle.
 
 The [Rust counter](rust/counter/src/main.rs) creates a window with Increment
 and Save buttons, restores its saved count, and shows storage failures.
+
+### Framebuffer timing EApp
+
+The [framebuffer timings app](rust/fb-timings/src/main.rs) is built as
+`esp32\target\native-rust-apps\fb-timings.eapp`. Open it from the file manager
+and press **Measure again / start**. It runs fresh CPU `memcpy`, PPA SRM,
+AXI-GDMA and DMA2D measurements, displaying minimum/median/maximum copy,
+post-copy cache and combined times in milliseconds. There is no automatic
+measurement, installation, flashing, or desktop shortcut metadata.
+
+It requires **native/direct LCD-X firmware** exposing optional
+capability 21, version 1 (`App::frame_copy_benchmark()`). This is independent of
+the renderer: the working strip-based profile supports fresh measurements,
+without enabling the experimental atomic renderer. Firmware predating this
+capability still needs an update; the app does not substitute stored boot-time
+results. Older or unsupported firmware displays an explicit unavailable
+message. Each synchronous `measure`
+call selects method 0–3 in the order above and returns a 56-byte timing record:
+physical width/height, RGB565 byte count, measured/verified full-copy counts,
+and three `[min, median, max]` microsecond arrays for copy/cache/combined time.
+Invalid requests return `-33`, unavailable platforms `-34`, concurrent
+measurements `-35`, insufficient PSRAM `-30`, and driver/verification errors `-9`.
+
+Two private, 128-byte-aligned full-frame PSRAM buffers are allocated and freed
+per method: 4,096,000 pixel bytes on LCD-X, with an additional 2 MiB free-memory
+reserve checked before allocation. No scanout pixels are modified. A nonuniform
+RGB565/tail check and all 34 full copies (2 warmups + 32 samples) must verify.
+The kernel framebuffer exclusion serializes driver setup, measurement and
+cleanup against drawing and the renderer's DMA2D handoff; LCD scanout continues.
+Drawing pauses for several
+seconds per method; progress is shown between methods. Close is checked between
+methods. A stalled DMA operation has a two-second deadline and restarts the
+device before freeing memory that DMA might still access.
+
+DMA copy time includes driver cache preparation and 1-ms completion polling.
+The separate cache column is only final destination invalidation for DMA,
+or destination writeback for CPU copies. Setup, buffer preparation,
+verification, lock waiting and VSync are excluded. Results are scratch-buffer
+measurements, not the physical-scanout startup baseline or complete atomic-swap
+latency; see the [firmware timing documentation](../firmware/README.md#measured-copycache-timings).
 
 ### HATi Camera
 
@@ -175,6 +216,15 @@ The original component is not modified.
 The service opens a fullscreen LVGL screen using the display's actual dimensions.
 On wide landscape displays, the board is flanked by the score and controls;
 other displays use a compact centered layout. **Close** returns to the desktop.
+**THIS VISIT** shows three numbered dart slots, each marked **Empty** until a
+dart is entered. Entered slots show the score and a **D** for a double. The
+slots clear when the visit ends; ordinary scoring updates do not clear the screen.
+The last entered number is highlighted in gold on the board: both single
+areas for x1, the double ring for x2, or the triple ring for x3. Bull is
+highlighted for an entered bull. The highlight retains the throw's multiplier
+until another dart is entered, the visit ends, or that dart is corrected.
+Double and triple rings alternate red and green, with red under 20; normal
+single-score fields retain their cream/dark colors.
 Click/win audio is not ported.
 
 The [game rules](rust/hatidart/src/game.rs) preserve the intended 501 behavior,
@@ -186,7 +236,7 @@ Install `hatidart.eapp` using the paths below, substituting it for
 `rust-counter.eapp`. Its versioned binary save is
 `hatidart.eapp.data/game.bin`; it does not import or overwrite the original
 SPIFFS JSON state. To launch from a HATi Dart tile, install it specifically at
-`/sys/apps/hatidart.eapp` and build firmware with `-NativeApps`. HATi resumes
+`/sys/apps/hatidart-lvgl.eapp` and build firmware with `-NativeApps`. HATi resumes
 the same folder after Dart closes, keeping its Home Assistant connection running
 in the background. The tile handoff has not yet been verified on hardware.
 The native `hati-desktop.eapp` also launches this app from Darts tiles. It
@@ -230,8 +280,36 @@ to available LVGL memory and IPC endpoints. Each session has a separate screen;
 the most recently opened screen receives touch input. Closing it restores the
 previous screen. Background sessions can update their own UI but do not receive
 touch input. Opening a session raises the service window above native windows;
-after the last session closes, the service backgrounds its window and releases
-its display and LVGL heap. Window-layer failures are reported.
+after the last session closes or its client exits, the service removes its
+window and releases its display and LVGL heap. It stays running without covering
+the OS desktop; the next client creates a fresh window. Window-control failures
+are reported.
+
+All enabled LVGL controls receive local touch-down feedback through a noninteractive
+LVGL top-layer highlight, so decorative tile drawing cannot hide it. Releasing,
+losing the press, deleting the control or switching screens removes the highlight;
+commands and click events still occur only on release. Native button captions
+are explicitly styled with light text, including Settings controls.
+
+The service retains one window-sized, row-major RGB565 backbuffer, allocated
+through the process-owned image-buffer interface (2,048,000 bytes at 1280x800).
+LVGL still renders through its small partial buffer, but flushes only copy into
+that backbuffer. After the refresh completes, RGB565 interface v2 submits its
+dirty bounding rectangle in one kernel drawing operation. On the normal
+double-scanout LCD-X profile, no partially assembled LVGL frame is presented.
+Small label updates keep their bounded damage; an idle refresh submits nothing.
+The backbuffer counts against the process's 8 MiB image-buffer budget and is
+released with the display.
+
+This LVGL service requires firmware providing RGB565 v2 and Process v2 and fails explicitly
+on older firmware; install matching firmware before updating the service.
+Existing applications using RGB565 v1 keep their bounded strip-drawing behavior.
+RGB565 v2 retains the v1 table prefix and adds
+`present(width, height, pixels, length, x, y, dirty_width, dirty_height)`.
+The source must be a complete, stable image-buffer allocation owned by the
+calling process, matching its borderless window's dimensions. Invalid geometry,
+foreign/released buffers and single-scanout mode are rejected rather than
+silently falling back to visible strip updates.
 
 The current Rust client SDK publishes an endpoint for each process and watches
 the service. An app that already publishes an IPC endpoint cannot use this SDK
@@ -248,6 +326,10 @@ Scenes can stage and atomically replace up to 36 bounded groups, including
 their images. Group replacement returns busy while touch is held; abort discards
 the staged group without removing the current one. During replacement, old and new
 images coexist and require additional PSRAM.
+Restoring a replacement group's stacking order does not invalidate the entire
+screen; otherwise small live tile updates can block input and exceed IPC deadlines.
+Deferred group coordinates are resolved while hidden, so revealing a replacement
+does not also damage its stale position at the screen origin.
 Each scene can retain up to 35 independently replaceable images, subject to
 available memory; the original single-image request addresses slot zero.
 An off-screen frame can contain its own images while the current scene remains
@@ -257,6 +339,42 @@ frame is presented or aborted.
 Clients can rebuild scene controls without removing committed images and opt in
 to touch notifications. A notification is sent on release, after any click
 generated by that touch.
+Scenes can separately opt in to coordinate events using
+`LvglScene::pointer_events(transport, true)`; pass `false` to unsubscribe.
+The new request is opcode 26 with one canonical boolean byte. Existing
+five-byte click, close and touch messages are unchanged, and clients that
+do not subscribe receive no new events. Older services reject this request
+explicitly; clients must handle that error rather than assuming drag support.
+
+Pointer messages have 14 bytes: event kind 4, a one-byte `PointerPhase`
+(`Press` = 1, `Move` = 2, `Release` = 3), then little-endian `i32` x, `i32` y
+and `u32` buttons. Coordinates are relative to the service window's content
+area, not to an individual tile or group. Press/move have nonzero buttons;
+release has zero. `hati_ipc::lvgl_event` maps them to SDK `EVENT_POINTER`
+with the phase in `Event::value`, retaining coordinates and buttons.
+Clients can use the re-exported `hati_ipc::PointerPhase` to interpret that value.
+For numeric drag previews, `LvglScene::label_text` updates an existing label
+without deleting any objects while touch is held. Opcode 27 contains a group
+slot (0-35, or 255 for the screen root), little-endian `i16` x/y, a one-byte
+UTF-8 length and that many text bytes (at most 255, without NUL). The label is
+addressed by its configured position relative to that parent. Missing or
+ambiguous labels and updates during a staged frame return an explicit error;
+the operation does not create labels or modify pending groups.
+`LvglScene::value_control` (opcode 28) creates a retained arc or slider with
+an initial normalized value (0-1000, or -1 when unavailable).
+`LvglScene::control_preview` (opcode 29) updates that existing control and
+its numeric label in one service request, using parent-relative positions.
+Missing/ambiguous objects, invalid values and staged frames are rejected
+before any visual mutation. No control or touch target is replaced during
+a preview, and the update itself does not send a Home Assistant command.
+Only the active subscribed scene receives the stream; stationary samples
+and hover are omitted. Subscribing during a held touch waits for the next
+press. A held gesture is not transferred across focus changes or subscription
+changes; clients must discard unfinished drags when leaving a scene and
+start fresh on every press. Pointer release precedes a click generated in
+the same service iteration; legacy touch notification still follows it.
+Event delivery uses the existing bounded IPC queue; delivery failure is logged
+and closes the affected session rather than silently dropping a release.
 Scene exchanges use IPC readiness wakeups rather than a fixed delay per chunk;
 the endpoint handler must process LVGL events and peer-exit notifications.
 Experimental standalone Gallery modes use it with `--lvgl --sd-browse`,
@@ -911,7 +1029,12 @@ processes and acknowledges the Services inbox in order, and changes the
 subscription set when navigating folders. Tiles use configured or HATi-default
 background colors, rounded corners, text values and sensor units. Navigation
 tiles include a directional arrow; switches use capsule-shaped state indicators,
-and Dart tiles show bullseye artwork and launch `/sys/apps/hatidart.eapp` on touch.
+and Dart tiles show bullseye artwork and launch `/sys/apps/hatidart-lvgl.eapp` on touch.
+The Rust build also packages this shared-service client under that filename.
+Keep only the desired Dart shortcut installed: an older separately bundled
+`hatidart.eapp` can be renamed to `hatidart.eapp.disabled` for reversible removal.
+Do not remove either app's `.data` directory or rename the retained app when
+preserving its saved game.
 Touching a tile plays a short click mixed independently of the music stream
 and controlled by the system volume. Switch tiles use a distinct synthesized
 mechanical switch sound immediately on touch, not as confirmation that Home
@@ -987,10 +1110,47 @@ subscribe to the hourly forecast and plot its temperature when a local clock
 and forecast are available. Oversized forecasts or allocation failures can
 still stop live updates. Climate shows
 temperature, target, mode and a valid associated battery value. Large climate
-tiles include a dial, current-temperature marker and decorative adjustment/preset
-shapes. Media shows track metadata and volume, retaining its layout when
-unavailable; its volume and transport shapes are decorative. These visuals do
-not add control actions. Unknown volume displays `--%`. WLED shows brightness
+tiles include a dial, a white target drag handle with an orange border
+(gray when off), and a separate red current-temperature marker. Climate tiles now have
+touch controls:
+
+- Compact tiles open a full-screen editor. Large single-target tiles (at least
+  220 by 180 pixels) also accept direct minus/plus, preset, icon and arc touches;
+  touching their remaining area opens the editor.
+- Minus/plus use the reported target step (0.5 degrees when absent), snap to
+  the minimum-anchored grid and stay within the thermostat's bounds. Missing
+  minimum/maximum bounds default to 5/35 degrees; invalid reported bounds or
+  steps disable adjustment with an explanation.
+- The 16/21 degree presets are sent only when valid for the bounds, step and
+  selected range endpoint. The icon toggles heat/off only from those modes
+  and only when both are advertised by the entity.
+- Arc dragging previews the numeric target, filled arc and knob in place and
+  sends one command on release. The LVGL arc and label are changed together
+  without replacing objects under the active touch. A target/limits change during a drag cancels
+  submission; a new press or redraw discards any unfinished gesture.
+- Range thermostats open the editor with separate Low/High selection. Each
+  adjustment preserves the other endpoint and never crosses it.
+- Home Assistant remains authoritative for displayed target/mode state.
+  At most one climate command is awaiting a result. Offline/unavailable,
+  unsupported, queue/transport, HA rejection and 30-second timeout failures
+  are surfaced; uncertain commands are never retried automatically.
+- The LVGL editor skips unchanged live views. Thermostat changes use bounded
+  groups, while command notices update only the status strip;
+  neither replaces the full-screen frame. After a drag, the preview is restored
+  from authoritative state, including when the command fails.
+
+Install the updated Panel and LVGL service together; older services explicitly
+reject pointer subscription or in-place preview requests. Restart the device
+after replacing the service binaries: merely reopening Panel can reuse an old
+LVGL service still held by another client, causing new control requests to return
+`-33` even though the updated file is installed.
+
+Media shows track metadata and volume, retaining its layout when
+unavailable. Its volume slider follows held pointer moves, updating the fill,
+knob and percentage together. Release sends one `media_player.volume_set`
+command; unavailable or changed live volume cancels submission. Live state
+restores the displayed volume after release. Transport shapes remain decorative.
+Unknown volume displays `--%`. WLED shows brightness
 and its preset. Cover
 tiles subscribe to both current and legacy entity fields. Energy tiles request
 today's statistics through the shared Services cycle, serialize visible targets,
@@ -1268,7 +1428,7 @@ obtained from status. The `ha_commands::Client` encodes and validates supported
 light, switch, scene, script and climate actions. Kinds `0`/`1` are on/off,
 `2` brightness (`u8`), `3` color temperature (`u16`), `4` RGB (three bytes),
 `5` scene/script run, `6` climate temperature (`f64`), `7` climate range (two
-`f64` values), and `8` climate mode (UTF-8); integers and floats are
+`f64` values), `8` climate mode (UTF-8), and `9` media volume (0-100 `u8`); integers and floats are
 little-endian. Services serializes commands, waits up to 15 seconds for each
 matching HA result, and forwards that result through the message inbox. A
 successful IPC reply means queued, not executed. A lost reply, disconnect or
@@ -1594,6 +1754,12 @@ neither launches, hides, or waits for another app. A caller implementing a
 handoff must restore the layer on every launch/exit error path. This
 interface does not provide child ownership, supervision, or isolation.
 
+Process version 2 preserves the v1 prefix and adds `close_window()` (Rust:
+`Process::close_window`). It removes only the calling process's window, releases
+its input focus and invalidates the exposed area for repaint, without ending
+the process or unpublishing its IPC endpoint. Closing an absent window succeeds.
+Drawing a new window opens it again. The v1 interface remains unchanged.
+
 `ESP32OS_CAP_IPC` version 1 provides nonblocking named process endpoints and
 byte-copy messages. Each process publishes at most one unique ASCII name
 (1–32 letters, digits, `.`, `_` or `-`) and a nonzero protocol version.
@@ -1863,6 +2029,18 @@ clang -std=c11 -Wall -Wextra -Werror -I esp32\apps\include esp32\apps\counter.c 
 
 The C test executes the example against a simulated host interface, covering
 GUI calls, button events, persistent state, a failed save and ABI rejection.
+The native LVGL adapter can also be tested with CMake, Ninja and a host C
+compiler (use `-DCMAKE_C_COMPILER=gcc` when GCC is not CMake's default):
+
+```powershell
+cmake -S esp32\apps\lvgl\tests -B esp32\target\lvgl-native-tests -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build esp32\target\lvgl-native-tests --parallel 2 --target scene_test
+ctest --test-dir esp32\target\lvgl-native-tests --output-on-failure
+```
+
+This runs the real bundled LVGL and C adapter with a simulated display/input
+interface. It checks click delivery, overlapping group order, and a 20,000-pixel
+flush limit when replacing a 100x100 group on a 1280x800 screen.
 Before relying on this on hardware, verify launch from each medium,
 Increment/Save/Close/reopen, both copies running concurrently, forced
 termination with memory recovery, and a missing/removed card. No device

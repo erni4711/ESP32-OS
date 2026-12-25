@@ -135,6 +135,7 @@ fn fullscreen_apps_use_native_screen_space() {
             assert_eq!(pixels, snapshot.px, "native desktop frame differs from the compositor");
             let mut streifen = kern::grafik::Puffer::neu(1280, 8, 0);
             for flip in [false, true] {
+                assert!(sys::foto_in(&mut snapshot));
                 let layout = pudding_core::present::Layout::new(1280, 800, 800, 1280, flip);
                 let mut panel = vec![0u16; 1280 * 800];
                 kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.alles()));
@@ -142,7 +143,7 @@ fn fullscreen_apps_use_native_screen_space() {
                 kern::grafik::TEST_SYSTEM_GESAMT.store(2874 * 1024, std::sync::atomic::Ordering::SeqCst);
                 let start = Instant::now();
                 loop {
-                    let gezeichnet = sys::streifen_ausgeben(&mut streifen, |y, p| {
+                    let gezeichnet = sys::streifen_ausgeben(&mut streifen, false, |y, p| {
                         // SAFETY: panel has exactly the dimensions of layout.
                         unsafe { pudding_core::present::drehen_skaliert(&p.px, p.h, panel.as_mut_ptr(), y, &layout) };
                         Ok::<(), ()>(())
@@ -160,6 +161,35 @@ fn fullscreen_apps_use_native_screen_space() {
                         let (px, py) = if flip { (799 - y, x) } else { (y, 1279 - x) };
                         assert_eq!(panel[py * 800 + px], snapshot.px[y * 1280 + x], "panel pixel ({x}, {y}), flip {flip}");
                     }
+                }
+                let mut back = panel.clone();
+                for (x, y, color) in [(7, 9, 0xf800), (1260, 799, 0x07e0), (31, 401, 0x001f)] {
+                    kern::fenster::mit_welt(|world| {
+                        let slot = world.fenster_liste().into_iter().find(|f| f.pid == pid).unwrap().slot;
+                        let f = world.slots[slot].as_mut().unwrap().fenster.as_mut().unwrap();
+                        f.buf.px[y * 1280 + x] = color;
+                        world.markiere(kern::grafik::Clip {
+                            x0: x as i32, y0: y as i32, x1: x as i32 + 1, y1: y as i32 + 1,
+                        });
+                    });
+                    let mut strips = 0;
+                    assert!(sys::streifen_ausgeben(&mut streifen, true, |row, p| {
+                        strips += 1;
+                        // SAFETY: back retains the complete prior physical frame.
+                        unsafe { pudding_core::present::drehen_skaliert(&p.px, p.h, back.as_mut_ptr(), row, &layout) };
+                        Ok::<(), ()>(())
+                    }).unwrap());
+                    assert_eq!(strips, 1, "one changed pixel must rotate only one 8-row strip");
+                    assert!(sys::foto_in(&mut snapshot));
+                    for y in 0..800 {
+                        for x in 0..1280 {
+                            let (px, py) = if flip { (799 - y, x) } else { (y, 1279 - x) };
+                            assert_eq!(back[py * 800 + px], snapshot.px[y * 1280 + x],
+                                "seeded partial pixel ({x}, {y}), flip {flip}");
+                        }
+                    }
+                    std::mem::swap(&mut panel, &mut back);
+                    back.copy_from_slice(&panel);
                 }
             }
         }

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["esp32os-app", "counter", "hatidart", "hati-services", "hati-ipc", "hati-admin", "hati-desktop", "hati-gallery", "hati-camera", "hati-jpeg"]
+members = ["esp32os-app", "counter", "fb-timings", "hatidart", "hati-services", "hati-ipc", "hati-admin", "hati-desktop", "hati-gallery", "hati-camera", "hati-jpeg"]
 exclude = ["lvgl-sdk", "lvgl-protocol", "lvgl-remote", "lvgl-service"]
 
 [workspace.package]

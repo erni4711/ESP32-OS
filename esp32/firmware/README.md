@@ -14,6 +14,125 @@ afterward. The fallback retains the normal system and encoder reserves and
 returns HTTP 503 if memory is insufficient or the image exceeds the run buffer.
 It is not a guarantee that every complex image can be captured in low memory.
 
+### LCD-X framebuffer copy measurement
+
+For a measurement-only build, set `ESP32OS_FRAME_COPY_BENCH=1` alongside the
+existing build flags and use `-Board waveshare-lcd-x -Nur esp32os -NurBauen`.
+Keep the normal renderer, native/direct settings and flash layout unchanged.
+This option rejects release and single-framebuffer builds.
+
+Before any framebuffer is acquired, it benchmarks copies from the initial
+scanout buffer into the inactive DMA buffer. LCD scanout continues; no other
+CPU framebuffer users have been given access yet. Every destination is first
+filled with a different sentinel, then copied and compared byte-for-byte.
+It compares CPU `memcpy`, PPA SRM (no rotation/scaling), public AXI-GDMA
+async memcpy with 128-byte bursts, and the pinned IDF framebuffer-copy DMA2D
+implementation. The latter is isolated behind a C adapter because its IDF
+header is private. Each method first passes an untimed,
+nonuniform 16-by-16 RGB565 tile test, including untouched-tail checks.
+Two warmups precede 32 timed full-frame samples per method.
+The read-only, unauthenticated
+`http://<device-ip>/framebuffer-copy-benchmark` endpoint returns JSON with
+copy, cache synchronization and combined min/median/max microseconds, raw samples,
+frame size and MMU page offsets. HTTP 503 means pending; HTTP 500 means failed.
+Schema v2 stores results in `methods`. CPU synchronization writes back the
+destination; DMA synchronization invalidates it. DMA copy timings include
+driver submission, driver-managed cache preparation and completion waiting
+(1-ms sleep polling), not just bus transfer time. Driver installation/removal,
+sentinel preparation and byte verification are excluded. DMA completion has
+a two-second deadline; expiry restarts before any rendering buffer is published.
+
+These are startup measurements with LCD DMA active, not a loaded-application
+latency guarantee. Combined timings exclude VSync waiting and lock contention.
+No renderer, page mappings or swap logic are changed. Remove the environment
+variable and rebuild to disable both the measurement and its endpoint.
+
+#### Measured copy/cache timings
+
+LCD-X startup measurement on 2026-12-24, device `.26`: physical 800-by-1280
+RGB565, **2,048,000 bytes per copy**, 200-MHz HEX PSRAM, 256-KiB L2 cache
+with 128-byte cache lines, SMP. LCD DMA continued scanning throughout.
+Each method passed two warmups, 32 measured copies and a nonuniform
+RGB565 tile/untouched-tail test: 136 full-frame copies verified byte-for-byte.
+
+All entries below are **minimum / median / maximum in milliseconds**:
+
+| Method | Copy/completion | Post-copy cache synchronization | Copy + cache, ready for CPU |
+| --- | --- | --- | --- |
+| CPU `memcpy` | 33.131 / 33.474 / 34.365 | 0.281 / 0.438 / 0.526 | 33.572 / 33.917 / 34.802 |
+| PPA SRM | 53.092 / 54.210 / 54.488 | 0.009 / 0.010 / 0.011 | 53.102 / 54.220 / 54.497 |
+| AXI-GDMA | 18.153 / 19.874 / 20.415 | 0.009 / 0.010 / 0.011 | 18.163 / 19.885 / 20.424 |
+| DMA2D framebuffer copy | 17.048 / 18.199 / 18.732 | 0.009 / 0.010 / 0.010 | 17.058 / 18.209 / 18.742 |
+
+- **CPU `memcpy`:** the CPU copies through its cache, then writes dirty
+  destination lines back to PSRAM so LCD DMA can see the new pixels (C2M).
+- **PPA SRM:** the scale/rotate/mirror engine performs an unscaled, unrotated
+  RGB565 transfer. Its general image-processing path was slower than CPU copy.
+- **AXI-GDMA:** the public asynchronous memory-copy driver transfers the
+  bytes using linked DMA descriptors and 128-byte bursts, leaving the CPU free.
+- **DMA2D framebuffer copy:** a framebuffer-specific, two-dimensional DMA
+  transfer without PPA processing. It uses the pinned IDF LCD copy implementation
+  behind the C adapter and is selected for backbuffer seeding.
+
+For DMA methods, the copy column includes source writeback, destination
+pre-invalidation, submission and completion waiting. The cache column is only
+the final destination invalidation for CPU reads (M2C); **it is not the total
+DMA cache-maintenance cost**. These measurements used 1-ms completion polling.
+The renderer instead uses a completion semaphore; its complete swap latency
+has not been measured. Combined statistics are calculated per sample, so
+independently reported medians need not add exactly.
+
+DMA2D reduced median copy-plus-cache time by **46.3% (1.86x throughput)**.
+These numbers exclude VSync, lock contention, driver installation/removal,
+sentinel preparation and verification. They are a startup baseline, not a
+worst-case loaded-application or complete atomic-handoff latency guarantee.
+
+#### On-demand timing EApp
+
+Matching native/direct LCD-X builds expose the optional framebuffer benchmark
+capability without `ESP32OS_FRAME_COPY_BENCH`, independently of the renderer.
+The normal strip-based profile supports it; do not enable
+`ESP32OS_ATOMIC_FRAMEBUFFERS` just to run measurements. The
+[`fb-timings.eapp`](../apps/README.md#framebuffer-timing-eapp) app calculates fresh
+measurements using the same four engines, warmup/sample counts, verification
+and polling-based timing method, but uses two private full-frame-sized PSRAM
+scratch buffers, not the displayed buffers. Results therefore need not match
+the startup baseline above. Driver setup and buffer allocation are excluded.
+The framebuffer exclusion covers driver setup, measurement and cleanup,
+pauses drawing and prevents simultaneous renderer DMA2D submission for each
+method; LCD scanout stays active. Allocation/copy
+failures are shown explicitly. About 6 MiB free PSRAM is needed on LCD-X.
+The app and this firmware must be built and installed separately; building
+does not deploy either. Hardware timeout handling remains fail-safe restart.
+
+Fresh measurements were verified on `.26` on 2026-12-24 with the strip-based
+renderer and the timing EApp. Each method verified 34 full copies (2 warmups
+and 32 measured samples), using two private 2,048,000-byte buffers:
+
+| Method | Median copy/completion (ms) | Median post-copy cache (ms) | Median copy + cache (ms) |
+| --- | ---: | ---: | ---: |
+| CPU memcpy | 33.596 | 0.434 | 34.015 |
+| PPA SRM | 54.487 | 0.009 | 54.498 |
+| AXI-GDMA | 19.199 | 0.010 | 19.209 |
+| DMA2D | 17.706 | 0.009 | 17.716 |
+
+On the LCD-X ESP32-P4 **rev3.2** board `.73`, the timing EApp reported the
+following runtime scratch-buffer measurements on 2026-12-24. Each successful
+method verified 34 full 2,048,000-byte copies, including two warmups and
+32 measured samples. Values are **minimum / median / maximum in milliseconds**:
+
+| Method | Copy/completion | Post-copy cache | Copy + cache |
+| --- | --- | --- | --- |
+| CPU memcpy | 26.488 / 26.862 / 27.516 | 0.326 / 0.337 / 0.401 | 26.820 / 27.192 / 27.879 |
+| PPA SRM | 22.165 / 22.386 / 23.468 | 0.007 / 0.008 / 0.009 | 22.172 / 22.394 / 23.476 |
+| AXI-GDMA | 14.718 / 16.473 / 16.796 | 0.007 / 0.008 / 0.009 | 14.726 / 16.482 / 16.804 |
+| DMA2D | 13.336 / 14.276 / 14.546 | 0.007 / 0.008 / 0.010 | 13.344 / 14.284 / 14.554 |
+
+These are runtime scratch-buffer measurements, not the startup baseline.
+Combined medians are calculated from combined samples, not by adding medians.
+PPA was unscaled and unrotated; these results do not measure landscape-to-portrait
+rotation, VSync or complete presentation latency.
+
 The serial memory monitor also logs `PSRAM-MAP` in bytes every 30 seconds.
 For LCD-X diagnostic builds, `ESP32OS_PSRAM_ADDRESSES=1` additionally logs
 framebuffer virtual addresses, registered PSRAM heap ranges and their MMU
@@ -38,6 +157,10 @@ each hold a 2,048,000-byte framebuffer; the remaining 48 KiB per slot is
 reserved padding. XIP remains at the beginning of PSRAM.
 On the rev1.3 LCD-X, the MMU mappings, heap boundary, screenshot and physical
 display have been checked with this experimental layout.
+This is a static boot-time mapping, not a runtime swap of fixed scanout/drawing
+addresses. Such a swap would also need synchronized cache/MMU updates on both
+cores and coordinated LCD DMA ownership. Ordinary heap framebuffer pages must
+not be remapped: they are not isolated, page-aligned slots.
 
 The option prepares isolated ESP-IDF 5.5.5 component overrides in
 `C:\p4fxc`, refusing to overwrite differing existing files. It aborts on an
@@ -113,7 +236,7 @@ LCD-X with a v3.x chip; this uses a separate build directory and does not
 change the default profile.
 LCD-X uses two RGB565 scanout framebuffers (4,096,000 bytes at 800 by 1280),
 saving 2,048,000 bytes compared with three buffers. Other boards retain three.
-LCD-X reserves a fixed 2 MiB program pool when the existing system-memory
+LCD-X reserves a fixed 4 MiB program pool when the existing system-memory
 reserve permits it. Further program allocations use the existing system-heap
 fallback, retaining its 2 MiB safety reserve. Other boards keep their existing
 pool sizing.
@@ -122,9 +245,8 @@ level is estimated from voltage, not measured by a fuel gauge; verify the
 reading against a multimeter. A plausible voltage alone does not prove that a
 battery is connected.
 
-For an experimental native-resolution desktop that composes strips directly
-into an LCD-X display back buffer, set both build-time variables before the
-LCD-X build:
+For the native-resolution LCD-X desktop with the working strip-based renderer,
+set both build-time variables before the LCD-X build:
 
 ```powershell
 $env:ESP32OS_NATIVE_LCD_X = '1'
@@ -132,8 +254,57 @@ $env:ESP32OS_DIRECT_LCD_X = '1'
 .\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os -NurBauen
 ```
 
-Use `-BufferlessLcdX` for the experimental direct-window renderer instead of
-the strip compositor. This build-only switch enables
+For experimental atomic two-framebuffer drawing, additionally set
+`ESP32OS_ATOMIC_FRAMEBUFFERS=1`. This is not needed for the timing EApp.
+
+The retained-window strip profile first composes a complete landscape image
+in 8-row strips, rotating them into the inactive portrait LCD buffer.
+Presentation selects that registered buffer, waits for two frame-complete
+callbacks to confirm scanout, then uses DMA2D to copy the new front into the
+retired front buffer. The world mutex excludes rendering and benchmark
+submission across submission, confirmation and seeding; interrupts stay enabled.
+Only after DMA completion and destination-cache invalidation can the seeded
+backbuffer be acquired again.
+
+Subsequent frames compose and rotate only strips intersecting dirty rectangles.
+Unchanged areas survive through the DMA2D seed; moving the cursor invalidates
+both its old and new areas. Initial frames and full invalidations still compose
+the whole image. Retained window pixels remain allocated: this does not enable
+the separate direct-drawing experiment below. A submission, VSync-confirmation
+or DMA-copy failure restarts before any potentially active buffer is reused.
+
+Both physical LCD buffers are 800 x 1280 portrait RGB565; the logical UI is
+1280 x 800 landscape. The strip rotation still runs on the CPU because the
+pinned DMA2D copy interface cannot rotate. Full-frame seeding uses the same
+DMA2D engine measured by the timing EApp, but semaphore completion rather than
+its 1-ms polling; VSync waiting is additional handoff latency.
+
+**Atomic renderer deployment blocked:** the 2026-12-24 test on `.26` reached
+live frame submission and DMA2D copies, but its captured output remained a
+uniform dark background. Do not deploy this experimental renderer until that
+regression is resolved; passing builds and ownership tests alone do not
+validate its output.
+
+The atomic profile draws kernel/window operations directly into the inactive
+portrait framebuffer using landscape coordinates. It has exactly two physical
+RGB565 framebuffers (4,096,000 pixel bytes total), without per-window backing
+stores, a strip compositor or a shared full-screen kernel application buffer.
+Application-owned buffers, such as LVGL's completed-frame storage, are separate
+and unchanged.
+
+Before presentation, the scoped draw target is withdrawn and existing
+screenshot pins must drain. The world and display-metadata mutexes then
+exclude CPU framebuffer users across cache writeback, driver submission,
+confirmed VSync handoff and DMA2D copying of the new scanout into the old front
+buffer. Cursor-underlay restoration removes the copied cursor from the next
+draw buffer. Only the initialized buffer can be borrowed for drawing again.
+Interrupts remain enabled while waiting/copying. Copy or scanout-completion
+failure blocks further framebuffer access and is reported; there is no silent
+CPU-copy fallback. Buffer roles use ownership/indices, not runtime MMU remapping.
+The separate single-framebuffer experiment and other board profiles are unchanged.
+
+`-BufferlessLcdX` retains the older shared-application-buffer variant on top
+of the same atomic two-framebuffer handoff. This build-only switch enables
 `ESP32OS_NATIVE_LCD_X`, `ESP32OS_DIRECT_LCD_X` and `ESP32OS_BUFFERLOS_LCD_X`,
 and adds a `b` suffix to the output directory so buffered and bufferless
 images remain separate. The legacy `ESP32OS_BUFFERLOS_LCD_X` environment
@@ -149,8 +320,8 @@ ESP-IDF's Windows path limit; the feature suffixes remain intact.
 
 It replaces per-window pixel allocations with one shared application drawing
 buffer and retains two LCD scanout framebuffers. There is no separate
-display backbuffer and no 100-ms copy limit. A free framebuffer is seeded from
-the newest coherent composed image, preserving inactive windows and dialogs.
+display backbuffer and no 100-ms copy limit. The next drawing framebuffer is
+seeded during handoff from the confirmed scanout image, preserving inactive windows and dialogs.
 Application drawing is serialized through the shared, row-major pixel buffer;
 only changed, visible parts of the drawing window are blitted into the reserved
 framebuffer. A window taking ownership seeds its visible pixels from that
@@ -163,8 +334,8 @@ pixel buffer is 2,048,000 bytes, totaling 6,144,000 bytes. The latter is reporte
 in `window_pixels`, counted once regardless of window count. Other renderer
 configurations are unchanged. This remains an experimental renderer.
 Apps need to redraw their complete visible contents on a redraw event; older
-apps are best-effort and may leave artifacts. Without this flag the existing
-renderer is unchanged.
+apps are best-effort and may leave artifacts. Without this flag, the
+native/direct profile draws straight into the inactive framebuffer instead.
 
 For temporary bufferless display diagnostics, set
 `$env:ESP32OS_BUFFERLOS_TRACE = '1'` before the same `-BufferlessLcdX` build.

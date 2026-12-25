@@ -11,6 +11,8 @@ const ICONS: &str = include_str!("../../../../desktop/daten/hati-icons.txt");
 pub(super) const BACKGROUND: u32 = 0x0A0A0A;
 
 pub(super) trait Surface {
+    fn fixed_label(&self, _: TileRect, _: &str, _: u32) -> Result<bool> { Ok(false) }
+    fn value_control(&self, _: u8, _: TileRect, _: Option<f64>, _: u32, _: u32) -> Result<bool> { Ok(false) }
     fn rectangle(&self, x: i32, y: i32, width: u32, height: u32, color: u32) -> Result<()>;
     fn rounded(&self, rect: TileRect, color: u32, radius: i32) -> Result<()>;
     fn button(&self, x: i32, y: i32, width: u32, height: u32, id: u32, color: u32) -> Result<()>;
@@ -135,6 +137,28 @@ impl<'a, 'app, 'ipc, E: hati_ipc::Events> LvglSurface<'a, 'app, 'ipc, E> {
 }
 
 impl<E: hati_ipc::Events> Surface for LvglSurface<'_, '_, '_, E> {
+    fn value_control(&self, kind: u8, rect: TileRect, ratio: Option<f64>, track: u32, color: u32) -> Result<bool> {
+        self.finish()?;
+        let (x, y) = self.position(rect.x, rect.y)?;
+        self.scene.value_control(&mut self.transport.borrow_mut(), hati_ipc::ValueControl {
+            x, y, width: u16::try_from(rect.width).map_err(|_| Error::INVALID)?,
+            height: u16::try_from(rect.height).map_err(|_| Error::INVALID)?,
+            kind, color, track, value: ratio.map_or(-1, |value| (value.clamp(0.0, 1.0) * 1000.0 + 0.5) as i16),
+        }).map_err(|error| error.cause)?;
+        Ok(true)
+    }
+
+    fn fixed_label(&self, rect: TileRect, text: &str, color: u32) -> Result<bool> {
+        self.finish()?;
+        let (x, y) = self.position(rect.x, rect.y)?;
+        self.scene.label_box(&mut self.transport.borrow_mut(), hati_ipc::LvglLabelBox {
+            x, y, width: u16::try_from(rect.width).map_err(|_| Error::INVALID)?,
+            height: u16::try_from(rect.height).map_err(|_| Error::INVALID)?,
+            color, font_size: 14, alignment: 1, center_y: true,
+        }, text).map_err(|error| error.cause)?;
+        Ok(true)
+    }
+
     fn rectangle(&self, x: i32, y: i32, width: u32, height: u32, color: u32) -> Result<()> {
         if width == 0 || height == 0 {
             return Ok(());
@@ -715,6 +739,22 @@ fn sensor_arc(app: &dyn Surface, x: i32, y: i32, size: i32, ratio: Option<f64>) 
     gauge_arc(app, x, y, size, ratio, 0x333333, 0x26A69A)
 }
 
+pub(super) fn arc_angle(dx: i32, dy: i32) -> Option<i32> {
+    if dx < 0 && dy >= 0 && -dx >= dy {
+        Some(1024 * (-dx - dy) / -dx)
+    } else if dx < 0 && dy < 0 && -dx >= -dy {
+        Some(1024 + 1024 * -dy / -dx)
+    } else if dx < 0 && dy < 0 {
+        Some(2048 + 1024 * (-dy + dx) / -dy)
+    } else if dx >= 0 && dy < 0 && -dy >= dx {
+        Some(3072 + 1024 * dx / -dy)
+    } else if dx >= 0 && dy < 0 {
+        Some(4096 + 1024 * (dx + dy) / dx)
+    } else if dx > 0 && dy >= 0 && dx >= dy {
+        Some(5120 + 1024 * dy / dx)
+    } else { None }
+}
+
 fn gauge_arc(app: &dyn Surface, x: i32, y: i32, size: i32, ratio: Option<f64>, track: u32, fill: u32) -> Result<()> {
     let thickness = (size / 10).max(2);
     let inner = size - 2 * thickness;
@@ -728,20 +768,8 @@ fn gauge_arc(app: &dyn Surface, x: i32, y: i32, size: i32, ratio: Option<f64>, t
             let distance = dx * dx + dy * dy;
             let angle = if col == size || distance > size * size || distance <= inner * inner {
                 None
-            } else if dx < 0 && dy >= 0 && -dx >= dy {
-                Some(1024 * (-dx - dy) / -dx)
-            } else if dx < 0 && dy < 0 && -dx >= -dy {
-                Some(1024 + 1024 * -dy / -dx)
-            } else if dx < 0 && dy < 0 {
-                Some(2048 + 1024 * (-dy + dx) / -dy)
-            } else if dx >= 0 && dy < 0 && -dy >= dx {
-                Some(3072 + 1024 * dx / -dy)
-            } else if dx >= 0 && dy < 0 {
-                Some(4096 + 1024 * (dx + dy) / dx)
-            } else if dx > 0 && dy >= 0 && dx >= dy {
-                Some(5120 + 1024 * dy / dx)
             } else {
-                None
+                arc_angle(dx, dy)
             };
             let color = angle.map(|angle| if angle < limit { fill } else { track });
             if color != previous {
@@ -1857,7 +1885,30 @@ fn battery_icon(app: &dyn Surface, x: i32, y: i32, value: Option<i32>, color: u3
     Ok(())
 }
 
-fn climate_tile(
+fn climate_arc_position(arc: TileRect, ratio: f64) -> (i32, i32) {
+    fn sine(mut angle: f64) -> f64 {
+        if angle >= core::f64::consts::TAU {
+            angle -= core::f64::consts::TAU;
+        }
+        let sign = if angle > core::f64::consts::PI {
+            angle -= core::f64::consts::PI;
+            -1.0
+        } else {
+            1.0
+        };
+        let product = angle * (core::f64::consts::PI - angle);
+        sign * 16.0 * product / (5.0 * core::f64::consts::PI * core::f64::consts::PI - 4.0 * product)
+    }
+    let thickness = (arc.width / 10).max(2);
+    let radius = (arc.width - thickness) / 2;
+    let angle = (135.0 + ratio.clamp(0.0, 1.0) * 270.0).to_radians();
+    (
+        arc.x + arc.width / 2 + (sine(angle + core::f64::consts::FRAC_PI_2) * radius as f64) as i32,
+        arc.y + arc.height / 2 + (sine(angle) * radius as f64) as i32,
+    )
+}
+
+pub(super) fn climate_tile(
     app: &dyn Surface,
     fonts: &Fonts<'_>,
     rect: TileRect,
@@ -1872,16 +1923,19 @@ fn climate_tile(
     if let Some(code) = icon_code(data, TILE_CLIMATE) {
         fonts.icon_at(app, rect, rect.x + 8, rect.y + 12, code, color)?;
     }
-    let size = (rect.width.min(rect.height) - 40).min(400);
-    let x = rect.x + (rect.width - size) / 2;
-    let y = rect.y + (rect.height - size) / 2 + 4;
+    let arc = crate::climate::Layout { rect }.arc();
+    let (x, y, size) = (arc.x, arc.y, arc.width);
+    let limits = climate.and_then(|climate| crate::climate::Limits::from_state(climate).ok());
     let target = climate.and_then(|climate| climate.temperature).filter(|value| value.is_finite());
-    let ratio = target.map(|value| ((value - 5.0) / 30.0).clamp(0.0, 1.0));
-    gauge_arc(app, x, y, size, if off { None } else { ratio }, 0x777777, 0xFFB84D)?;
+    let ratio = target.zip(limits).map(|(value, limits)| ((value - limits.min) / (limits.max - limits.min)).clamp(0.0, 1.0));
+    let native_control = app.value_control(hati_ipc::CONTROL_ARC, arc, ratio, 0x777777, color)?;
+    if !native_control {
+        gauge_arc(app, x, y, size, if off { None } else { ratio }, 0x777777, 0xFFB84D)?;
+    }
     let thickness = (size / 10).max(2);
     let radius = (size - thickness) / 2;
     let diagonal = radius * 707 / 1000;
-    for sign in [-1, 1] {
+    for sign in if native_control { &[][..] } else { &[-1, 1][..] } {
         circle(
             app,
             x + size / 2 + sign * diagonal - thickness / 2,
@@ -1890,25 +1944,17 @@ fn climate_tile(
             0x777777,
         )?;
     }
-    if let Some(value) = climate.and_then(|climate| climate.current_temperature).filter(|value| value.is_finite()) {
-        fn sine(mut angle: f64) -> f64 {
-            if angle >= core::f64::consts::TAU {
-                angle -= core::f64::consts::TAU;
-            }
-            let sign = if angle > core::f64::consts::PI {
-                angle -= core::f64::consts::PI;
-                -1.0
-            } else {
-                1.0
-            };
-            let product = angle * (core::f64::consts::PI - angle);
-            sign * 16.0 * product / (5.0 * core::f64::consts::PI * core::f64::consts::PI - 4.0 * product)
-        }
-        let angle = (135.0 + ((value - 5.0) / 30.0).clamp(0.0, 1.0) * 270.0).to_radians();
-        let cx = x + size / 2 + (sine(angle + core::f64::consts::FRAC_PI_2) * radius as f64) as i32;
-        let cy = y + size / 2 + (sine(angle) * radius as f64) as i32;
+    if let Some((value, limits)) = climate.and_then(|climate| climate.current_temperature)
+        .filter(|value| value.is_finite()).zip(limits) {
+        let (cx, cy) = climate_arc_position(arc, (value - limits.min) / (limits.max - limits.min));
         circle(app, cx - thickness / 2, cy - thickness / 2, thickness, 0xF44336)?;
         circle(app, cx - thickness / 2 + 5, cy - thickness / 2 + 5, (thickness - 10).max(2), 0xDDDDDD)?;
+    }
+    if let Some(ratio) = ratio.filter(|_| !native_control) {
+        let (cx, cy) = climate_arc_position(arc, ratio);
+        let diameter = thickness + 10;
+        circle(app, cx - diameter / 2, cy - diameter / 2, diameter, color)?;
+        circle(app, cx - diameter / 2 + 5, cy - diameter / 2 + 5, thickness, 0xFFFFFF)?;
     }
     let current =
         climate.and_then(|climate| climate.current_temperature).map_or_else(|| String::from("--"), format_number);
@@ -1928,7 +1974,10 @@ fn climate_tile(
             Some(format!("{}-{}", format_number(climate.target_temp_low?), format_number(climate.target_temp_high?)))
         })
         .unwrap_or_else(|| String::from("--"));
-    tile_line(app, fonts, rect, 8, rect.height / 2 + 30, rect.width - 16, 20, &target, 0xA7B2BD, false)?;
+    let (target_x, target_y) = crate::climate::Layout { rect }.target();
+    if !app.fixed_label(TileRect { x: target_x, y: target_y, width: rect.width - 16, height: 20 }, &target, 0xA7B2BD)? {
+        tile_line(app, fonts, rect, 8, rect.height / 2 + 30, rect.width - 16, 20, &target, 0xA7B2BD, false)?;
+    }
     if let Some(percent) =
         auxiliary.and_then(|state| state.state.parse::<i32>().ok()).filter(|value| (0..=100).contains(value))
     {
@@ -1946,7 +1995,9 @@ fn climate_tile(
             0x4A4A4A,
             6,
         )?;
-        tile_line(app, fonts, rect, left, rect.height - 34, 62, 26, preset, 0xFFFFFF, false)?;
+        let enabled = limits.is_some_and(|limits| limits.preset(if x == 8 { 16.0 } else { 21.0 }));
+        tile_line(app, fonts, rect, left, rect.height - 34, 62, 26, preset,
+            if enabled { 0xFFFFFF } else { 0x888888 }, false)?;
     }
     Ok(())
 }
@@ -1973,17 +2024,21 @@ fn media_tile(
     tile_line(app, fonts, rect, 8, rect.height - 100, rect.width - 16, 20, status, 0xA7B2BD, false)?;
     let volume =
         detail.and_then(|detail| detail.2).filter(|value| value.is_finite()).map(|value| value.clamp(0.0, 1.0));
-    let track = TileRect { x: rect.x + 72, y: rect.y + rect.height - 64, width: rect.width - 148, height: 12 };
-    rounded_rect(app, track, 0x183B52, 6)?;
-    if let Some(volume) = volume {
-        let fill = (track.width as f64 * volume) as i32;
-        if fill > 0 {
-            rounded_rect(app, TileRect { width: fill, ..track }, 0x26A69A, 6)?;
+    let track = crate::media::track(rect);
+    if track.width >= 12 && !app.value_control(hati_ipc::CONTROL_SLIDER, track, volume, 0x183B52, 0x26A69A)? {
+        rounded_rect(app, track, 0x183B52, 6)?;
+        if let Some(volume) = volume {
+            let fill = (track.width as f64 * volume) as i32;
+            if fill > 0 {
+                rounded_rect(app, TileRect { width: fill, ..track }, 0x26A69A, 6)?;
+            }
+            circle(app, track.x + fill - 10, track.y - 4, 20, 0xFFFFFF)?;
         }
-        circle(app, track.x + fill - 10, track.y - 4, 20, 0xFFFFFF)?;
     }
     let label = volume.map_or_else(|| String::from("--%"), |value| format!("{:.0}%", value * 100.0));
-    tile_line(app, fonts, rect, rect.width - 65, rect.height - 71, 57, 26, &label, 0xA7B2BD, false)?;
+    if !app.fixed_label(crate::media::label(rect), &label, 0xA7B2BD)? {
+        tile_line(app, fonts, rect, rect.width - 65, rect.height - 71, 57, 26, &label, 0xA7B2BD, false)?;
+    }
     let speaker_y = rect.y + rect.height - 74;
     app.rectangle(rect.x + 12, speaker_y + 10, 7, 12, 0xA7B2BD)?;
     for row in 0i32..30 {

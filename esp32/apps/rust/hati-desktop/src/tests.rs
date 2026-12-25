@@ -141,6 +141,85 @@ mod lvgl_settings {
     }
 
     #[test]
+    fn climate_drag_preview_updates_the_knob_and_label_without_replacing_the_frame() {
+        let _guard = DRAW_TEST.lock().unwrap();
+        *STATE.lock().unwrap() = Some(State::default());
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        let tile = serde_json::json!({"type":17,"title":"Room","entity_id":"climate.room"});
+        let mut popup = climate::Popup::new(0, &tile);
+        transport.draw_climate(&app, &mut popup, (1280, 800), &visual::fallback(), None, 200).unwrap();
+        let unchanged = STATE.lock().unwrap().as_ref().unwrap().requests.len();
+        transport.draw_climate(&app, &mut popup, (1280, 800), &visual::fallback(), None, 200).unwrap();
+        assert_eq!(STATE.lock().unwrap().as_ref().unwrap().requests.len(), unchanged,
+            "unrelated live updates must not repaint the climate editor");
+        let layout = climate::Popup::layout((1280, 800));
+        let (x, y) = layout.target();
+        let before = STATE.lock().unwrap().as_ref().unwrap().requests.len();
+        transport.preview_climate(&app, climate::BODY_SLOT, layout, 21.5, 550).unwrap();
+        popup.invalidate_preview();
+        {
+            let state = STATE.lock().unwrap();
+            let requests: Vec<_> = state.as_ref().unwrap().requests.iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+            assert!(requests[before..].iter().any(|request| matches!(request,
+                wire::Request::SceneControlPreview(_))), "held moves must update knob geometry, not only its label");
+            assert!(requests.iter().any(|request| matches!(request, wire::Request::ScenePointerEvents { enabled:true })));
+            assert!(requests[..before].iter().any(|request| matches!(request,
+                wire::Request::SceneLabelBox { bounds, .. }
+                    if (i32::from(bounds.x),i32::from(bounds.y)) == (x-layout.rect.x,y-layout.rect.y))));
+            assert!(requests[..before].iter().any(|request| matches!(request,
+                wire::Request::SceneValueControl(control) if control.kind == wire::CONTROL_ARC)));
+            let arc = layout.arc();
+            assert_eq!(requests[before..], [wire::Request::SceneControlPreview(wire::ControlPreview {
+                slot:climate::BODY_SLOT, x:(arc.x-layout.rect.x) as i16, y:(arc.y-layout.rect.y) as i16,
+                value:550, label_x:(x-layout.rect.x) as i16, label_y:(y-layout.rect.y) as i16, text:"Preview 21.50",
+            })]);
+        }
+        let before = STATE.lock().unwrap().as_ref().unwrap().requests.len();
+        transport.draw_climate(&app, &mut popup, (1280, 800), &visual::fallback(), None, 200).unwrap();
+        {
+            let state = STATE.lock().unwrap();
+            let requests: Vec<_> = state.as_ref().unwrap().requests[before..].iter()
+                .map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+            assert!(!requests.iter().any(|request| matches!(request,
+                wire::Request::SceneBeginFrame | wire::Request::ScenePresentFrame)));
+            assert!(requests.iter().any(|request| matches!(request,
+                wire::Request::SceneGroupBegin { slot:climate::BODY_SLOT, .. })));
+            assert!(requests.iter().filter_map(|request|
+                if let wire::Request::SceneGroupBegin { width, height, .. } = request {
+                    Some(u32::from(*width) * u32::from(*height))
+                } else { None }).all(|pixels| pixels < 400_000),
+                "restoring the authoritative target must never replace a full-screen frame");
+        }
+        popup.message("Command queued");
+        STATE.lock().unwrap().as_mut().unwrap().group_busy_once = true;
+        assert_eq!(transport.draw_climate(&app, &mut popup, (1280, 800), &visual::fallback(), None, 200),
+            Err(Error::BUSY));
+        let before = STATE.lock().unwrap().as_ref().unwrap().requests.len();
+        transport.draw_climate(&app, &mut popup, (1280, 800), &visual::fallback(), None, 200).unwrap();
+        {
+            let state = STATE.lock().unwrap();
+            let requests: Vec<_> = state.as_ref().unwrap().requests[before..].iter()
+                .map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+            assert!(!requests.iter().any(|request| matches!(request,
+                wire::Request::SceneBeginFrame | wire::Request::ScenePresentFrame)));
+            let groups: Vec<_> = requests.iter().filter_map(|request|
+                if let wire::Request::SceneGroupBegin { slot, width, height, .. } = request {
+                    Some((*slot, *width, *height))
+                } else { None }).collect();
+            assert_eq!(groups, [(2, 1280, 30)], "a command notice must update only the status strip");
+        }
+        transport.close_popup_scene(&app).unwrap();
+    }
+
+    #[test]
     fn tile_visuals_emit_lvgl_objects_without_row_by_row_rounded_rectangles() {
         let _guard = DRAW_TEST.lock().unwrap();
         *STATE.lock().unwrap() = Some(State::default());
@@ -719,6 +798,19 @@ fn desktop_preserves_ui_events_and_authenticates_live_notifications() {
     assert_eq!(events.ui.pop_back().unwrap().value, TILE_BUTTON_BASE);
     let exit = IpcMessage { kind: esp32os_app::IPC_PEER_EXIT, peer: 73, ..IpcMessage::default() };
     assert_eq!(events.ipc(exit, &[]), Err(Error::PEER_GONE));
+    events.ui.clear();
+    for (phase,x,buttons) in [(1,10,1),(2,20,1),(2,30,1),(3,30,0)] {
+        let event = esp32os_lvgl_protocol::ServiceEvent::Pointer {
+            phase: match phase {
+                1 => hati_ipc::PointerPhase::Press, 2 => hati_ipc::PointerPhase::Move,
+                _ => hati_ipc::PointerPhase::Release,
+            }, x, y:80, buttons,
+        };
+        let mut bytes = [0; esp32os_lvgl_protocol::MAX_EVENT_BYTES];
+        let frame = esp32os_lvgl_protocol::encode_event(&mut bytes,event).unwrap();
+        events.ipc(IpcMessage { length:frame.len() as u32, ..message }, frame).unwrap();
+    }
+    assert_eq!(events.ui.iter().map(|event| (event.value,event.x)).collect::<Vec<_>>(), [(1,10),(2,30),(3,30)]);
 }
 
 mod pending_ui_exchange {
@@ -1976,6 +2068,378 @@ fn controllable_tiles_select_toggle_or_scene_commands() {
 }
 
 #[test]
+fn compact_climate_touch_opens_controls_even_when_offline() {
+    struct T { step: u8 }
+    impl Transport for T {
+        type Error = ();
+        fn exchange(&mut self, _: &[u8], _: &mut [u8]) -> core::result::Result<usize, ()> { Err(()) }
+    }
+    impl DesktopTransport for T {
+        fn next_ui_event(&mut self, _: &App<'_>, _: u32) -> Result<Event> {
+            self.step += 1;
+            if self.step == 2 {
+                assert!(DRAW.lock().unwrap().texts.iter().any(|text| text == "Climate controls"),
+                    "climate controls did not open");
+            }
+            Ok(Event { kind: EVENT_BUTTON, value: if self.step == 1 { button_base(0)? } else { CLOSE_BUTTON },
+                ..Event::default() })
+        }
+    }
+    let _guard = DRAW_TEST.lock().unwrap();
+    *DRAW.lock().unwrap() = DrawState::default();
+    let api = live_api();
+    let app = unsafe { App::from_raw(&api.font.base) }.unwrap();
+    let grid = Grid::from_json(br#"[{"type":17,"title":"Room","entity_id":"climate.room"}]"#).unwrap();
+    browse(&app, &mut T { step: 0 }, grid, false, |_| false).unwrap();
+}
+
+mod media_controls {
+    use super::*;
+    use hati_ipc::PointerPhase;
+
+    fn state(volume: f64) -> EntityState {
+        hati_core::ha::parse_initial_state(&serde_json::to_vec(&serde_json::json!({
+            "entity_id":"media_player.room", "state":"playing", "attributes":{"volume_level":volume},
+        })).unwrap(), "media_player.room").unwrap()
+    }
+
+    fn pointer(phase: PointerPhase, x: i32, y: i32) -> Event {
+        Event { kind: EVENT_POINTER, value: phase as u32, x, y,
+            buttons: if phase == PointerPhase::Release { 0 } else { 1 } }
+    }
+
+    #[test]
+    fn volume_previews_follow_moves_and_send_only_once_on_release() {
+        let rect = TileRect { x: 100, y: 100, width: 348, height: 240 };
+        let track = media::track(rect);
+        let state = state(0.25);
+        let mut controls = media::Controls::default();
+        assert!(controls.pointer(pointer(PointerPhase::Move, track.x, track.y), rect, Some(&state)).is_none());
+        assert!(matches!(controls.pointer(pointer(PointerPhase::Press, track.x, track.y), rect, Some(&state)),
+            Some(media::Action::Preview(0))));
+        assert!(matches!(controls.pointer(pointer(PointerPhase::Move, track.x + track.width / 2, track.y),
+            rect, Some(&state)), Some(media::Action::Preview(50))));
+        assert!(controls.dragging());
+        assert!(matches!(controls.pointer(pointer(PointerPhase::Move, i32::MAX, track.y),
+            rect, Some(&state)), Some(media::Action::Preview(100))));
+        assert!(matches!(controls.pointer(pointer(PointerPhase::Release, track.x + track.width, track.y),
+            rect, Some(&state)), Some(media::Action::Command(Command::MediaVolume(100)))));
+        assert!(!controls.dragging());
+        assert!(controls.pointer(pointer(PointerPhase::Release, track.x, track.y), rect, Some(&state)).is_none());
+    }
+
+    #[test]
+    fn volume_rejects_stale_unavailable_and_uncaptured_gestures() {
+        let rect = TileRect { x: 100, y: 100, width: 348, height: 240 };
+        let track = media::track(rect);
+        let original = state(0.25);
+        let mut controls = media::Controls::default();
+        assert!(controls.pointer(pointer(PointerPhase::Press, rect.x, rect.y), rect, Some(&original)).is_none());
+        assert!(matches!(controls.pointer(pointer(PointerPhase::Press, track.x, track.y), rect, None),
+            Some(media::Action::Message(_))));
+        assert!(!controls.dragging());
+        controls.pointer(pointer(PointerPhase::Press, track.x, track.y), rect, Some(&original));
+        assert!(matches!(controls.pointer(pointer(PointerPhase::Release, track.x, track.y),
+            rect, Some(&state(0.5))), Some(media::Action::Message(_))));
+        assert!(!controls.dragging());
+    }
+}
+
+mod climate_controls {
+    use super::*;
+    use climate::{Action, Controls, Layout, HIGH, LOW, MINUS, PLUS, PRESET16, PRESET21, MODE};
+    use hati_ipc::PointerPhase;
+
+    fn state(attributes: serde_json::Value) -> EntityState {
+        hati_core::ha::parse_initial_state(&serde_json::to_vec(&serde_json::json!({
+            "entity_id":"climate.room", "state":"heat", "attributes":attributes,
+        })).unwrap(), "climate.room").unwrap()
+    }
+
+    fn single() -> EntityState {
+        state(serde_json::json!({
+            "temperature":20, "current_temperature":19, "min_temp":5, "max_temp":30,
+            "hvac_modes":["heat","off"],
+        }))
+    }
+    fn command(action: Action) -> Command {
+        match action { Action::Command(command) => command, other => panic!("expected climate command, got {other:?}") }
+    }
+    fn pointer(phase: PointerPhase, x: i32, y: i32) -> Event {
+        Event { kind: EVENT_POINTER, value: phase as u32, x, y,
+            buttons: if phase == PointerPhase::Release { 0 } else { 1 } }
+    }
+
+    #[test]
+    fn buttons_respect_reported_steps_limits_presets_and_advertised_modes() {
+        let mut state = single();
+        let mut controls = Controls::default();
+        assert_eq!(command(controls.action(PLUS, Some(&state))), Command::ClimateTemperature(20.5));
+        assert_eq!(command(controls.action(PRESET16, Some(&state))), Command::ClimateTemperature(16.0));
+        state.climate.as_mut().unwrap().target_temp_step = Some(2.0);
+        assert_eq!(command(controls.action(PLUS, Some(&state))), Command::ClimateTemperature(23.0));
+        assert!(matches!(controls.action(PRESET16, Some(&state)), Action::Message(_)));
+        assert_eq!(command(controls.action(PRESET21, Some(&state))), Command::ClimateTemperature(21.0));
+        state.climate.as_mut().unwrap().temperature = Some(29.0);
+        assert!(matches!(controls.action(PLUS, Some(&state)), Action::Message(_)));
+        assert_eq!(command(controls.action(MODE, Some(&state))), Command::ClimateMode("off".into()));
+        state.state = "off".into();
+        assert_eq!(command(controls.action(MODE, Some(&state))), Command::ClimateMode("heat".into()));
+        state.climate.as_mut().unwrap().modes.clear();
+        assert!(matches!(controls.action(MODE, Some(&state)), Action::Message(_)));
+        state.climate.as_mut().unwrap().target_temp_step = Some(0.0);
+        assert!(matches!(controls.action(MINUS, Some(&state)), Action::Message(_)));
+        assert!(matches!(controls.action(PLUS, None), Action::Message(_)));
+    }
+
+    #[test]
+    fn range_controls_keep_the_other_endpoint_and_never_cross_it() {
+        let state = state(serde_json::json!({
+            "target_temp_low":18, "target_temp_high":21, "min_temp":5, "max_temp":30, "target_temp_step":0.5,
+        }));
+        let mut controls = Controls::default();
+        assert_eq!(command(controls.action(PLUS, Some(&state))), Command::ClimateRange { low:18.5, high:21.0 });
+        controls.action(HIGH, Some(&state));
+        assert_eq!(command(controls.action(MINUS, Some(&state))), Command::ClimateRange { low:18.0, high:20.5 });
+        assert!(matches!(controls.action(PRESET16, Some(&state)), Action::Message(_)));
+        controls.action(LOW, Some(&state));
+        let layout = Layout { rect: TileRect { x:20, y:30, width:400, height:400 } };
+        let arc = layout.arc();
+        let x = arc.x + arc.width;
+        let y = arc.y + arc.height / 2;
+        assert!(matches!(controls.pointer(pointer(PointerPhase::Press, x, y), layout, Some(&state), false),
+            Some(Action::Preview(21.0))));
+        assert_eq!(command(controls.pointer(pointer(PointerPhase::Release, x, y), layout, Some(&state), false).unwrap()),
+            Command::ClimateRange { low:21.0, high:21.0 });
+    }
+
+    #[test]
+    fn arc_previews_but_submits_once_on_release_and_rejects_stale_or_cancelled_drags() {
+        let mut controls = Controls::default();
+        let mut state = single();
+        let layout = Layout { rect: TileRect { x:20, y:30, width:400, height:400 } };
+        let arc = layout.arc();
+        let (left, top, cx, cy) = (arc.x, arc.y, arc.x + arc.width/2, arc.y + arc.height/2);
+        assert!(matches!(controls.pointer(pointer(PointerPhase::Press, left, cy), layout, Some(&state), false),
+            Some(Action::Preview(_))));
+        assert!(matches!(controls.pointer(pointer(PointerPhase::Move, cx, top), layout, Some(&state), false),
+            Some(Action::Preview(17.5))));
+        assert_eq!(command(controls.pointer(pointer(PointerPhase::Release, cx, top), layout, Some(&state), false).unwrap()),
+            Command::ClimateTemperature(17.5));
+        assert!(controls.pointer(pointer(PointerPhase::Release, cx, top), layout, Some(&state), false).is_none());
+        controls.pointer(pointer(PointerPhase::Press, left, cy), layout, Some(&state), false);
+        assert!(controls.pointer(Event {kind:EVENT_POINTER, ..Event::default()},layout,Some(&state),false).is_none());
+        assert!(controls.dragging(), "legacy touch notifications do not interrupt coordinate gestures");
+        state.climate.as_mut().unwrap().temperature = Some(21.0);
+        assert!(matches!(controls.pointer(pointer(PointerPhase::Release, cx, top), layout, Some(&state), false),
+            Some(Action::Message(_))));
+        controls.pointer(pointer(PointerPhase::Press, left, cy), layout, Some(&state), false);
+        controls.cancel();
+        assert!(controls.pointer(pointer(PointerPhase::Release, cx, top), layout, Some(&state), false).is_none());
+        assert!(controls.pointer(pointer(PointerPhase::Press, cx, cy), layout, Some(&state), false).is_none());
+    }
+
+    #[test]
+    fn pending_commands_report_rejection_timeout_and_reconnect_without_retrying() {
+        struct T { sends: usize }
+        impl Transport for T {
+            type Error = ();
+            fn exchange(&mut self, request: &[u8], response: &mut [u8]) -> core::result::Result<usize, ()> {
+                assert_eq!(request[1], ha_commands::SEND);
+                self.sends += 1;
+                Ok(document_wire::encode_response(response, request[1], 0, &9u64.to_le_bytes()).unwrap())
+            }
+        }
+        let _guard = DRAW_TEST.lock().unwrap();
+        *DRAW.lock().unwrap() = DrawState::default();
+        let api = live_api();
+        let app = unsafe { App::from_raw(&api.font.base) }.unwrap();
+        let mut pending = climate::Commands::default();
+        let mut transport = T { sends:0 };
+        let cmd = Command::ClimateTemperature(21.0);
+        pending.send(&app, &mut transport, Some(1), Some("climate.room"), &cmd, Some(0)).unwrap();
+        pending.send(&app, &mut transport, Some(1), Some("climate.room"), &cmd, Some(1)).unwrap();
+        assert_eq!(transport.sends, 1);
+        assert_eq!(pending.ingest(br#"{"type":"result","id":8,"success":false}"#).unwrap(), None);
+        assert!(pending.ingest(br#"{"type":"result","id":9,"success":false}"#).unwrap().unwrap().contains("rejected"));
+        pending.send(&app, &mut transport, Some(1), Some("climate.room"), &cmd, Some(0)).unwrap();
+        assert!(pending.tick(Some(1), Some(30_000_000_000)).unwrap().contains("timed out"));
+        assert_eq!(pending.tick(Some(1), Some(60_000_000_000)), None);
+        pending.send(&app, &mut transport, Some(1), Some("climate.room"), &cmd, Some(0)).unwrap();
+        assert!(pending.tick(Some(2), Some(1)).unwrap().contains("outcome unknown"));
+        assert_eq!(transport.sends, 3);
+    }
+
+    #[test]
+    fn actual_browse_dispatches_climate_commands_and_waits_for_authoritative_state() {
+        struct T {
+            inbox: Inbox, next_sub: u64, climate_sub: u64, sent: Vec<Command>,
+            rendered: Vec<f64>, phase: u8, steps: u32, reject: bool, following: VecDeque<Vec<u8>>,
+            drag: bool, inline: bool, gesture_step: u8, layout: Layout, previews: Vec<f64>, duplicate: bool,
+        }
+        impl T {
+            fn queue(&mut self, data: Vec<u8>) {
+                if self.inbox.is_empty() { self.inbox.push(data).unwrap(); }
+                else { self.following.push_back(data); }
+            }
+        }
+        impl Transport for T {
+            type Error = ();
+            fn exchange(&mut self, request: &[u8], response: &mut [u8]) -> core::result::Result<usize, ()> {
+                let op = request[1];
+                if op == ha_subscriptions::SUBSCRIBE_FRESH {
+                    let Some(ha_subscriptions::Request::SubscribeFresh { entity, .. }) = ha_subscriptions::decode(request)
+                        else { panic!("unexpected subscription") };
+                    self.next_sub += 1;
+                    let id = self.next_sub;
+                    self.queue(serde_json::to_vec(&serde_json::json!({"id":id,"type":"result","success":true})).unwrap());
+                    let mut entities = serde_json::Map::new();
+                    entities.insert(entity.into(), if entity == "climate.room" {
+                        self.climate_sub = id;
+                        serde_json::json!({"s":"heat","a":{"temperature":20,"current_temperature":19,"min_temp":5,"max_temp":30}})
+                    } else { serde_json::json!({"s":"80","a":{}}) });
+                    self.queue(serde_json::to_vec(&serde_json::json!({
+                        "type":"event","id":id,"event":{"a":entities},
+                    })).unwrap());
+                    return Ok(document_wire::encode_response(response, op, 0, &id.to_le_bytes()).unwrap());
+                }
+                if op == ha_commands::SEND {
+                    let (_, entity, command) = ha_commands::decode(request).unwrap();
+                    assert_eq!(entity, "climate.room");
+                    self.sent.push(command);
+                    self.queue(serde_json::to_vec(&serde_json::json!({
+                        "type":"result","id":100,"success":!self.reject,
+                    })).unwrap());
+                    return Ok(document_wire::encode_response(response, op, 0, &100u64.to_le_bytes()).unwrap());
+                }
+                let size = self.inbox.dispatch(Some(1), 1, Connection::Ready, request, response).ok_or(())?;
+                if op == ha_events::ACK && self.inbox.is_empty() && let Some(data) = self.following.pop_front() {
+                    self.inbox.push(data).unwrap();
+                }
+                Ok(size)
+            }
+        }
+        impl DesktopTransport for T {
+            fn draw_panel(&mut self, renderer: &mut render::Renderer, app: &App<'_>, grid: Option<&Grid>,
+                status: &str, generation: u32, live: Option<&EntityDriver>, fonts: &visual::Fonts<'_>,
+                battery: Option<i32>, energy: Option<&energy::Energy>, minute: Option<i64>) -> Result<()> {
+                if let Some(value) = live.and_then(|driver| driver.get("climate.room").ok().flatten())
+                    .and_then(|sub| sub.state()).and_then(|state| state.climate.as_ref()).and_then(|state| state.temperature)
+                {
+                    self.rendered.push(value);
+                }
+                renderer.draw(app, grid, status, generation, live, fonts, battery, None, energy, minute)
+            }
+            fn preview_climate(&mut self, app: &App<'_>, slot: u8, layout: climate::Layout, value: f64, ratio: i16) -> Result<()> {
+                assert!(self.sent.is_empty(), "drag preview must not send commands");
+                assert_eq!(slot, climate::BODY_SLOT);
+                assert_eq!(layout.rect, self.layout.rect);
+                assert!((0..=1000).contains(&ratio));
+                self.previews.push(value);
+                let (x, y) = layout.target();
+                app.text(x,y,0xA7B2BD,&climate::preview_text(value))
+            }
+            fn draw_climate(&mut self, app: &App<'_>, popup: &mut climate::Popup, size: (u32,u32),
+                fonts: &visual::Fonts<'_>, state: Option<&EntityState>, base: u32) -> Result<()> {
+                if let Some(value) = state.and_then(|state| state.climate.as_ref()).and_then(|state| state.temperature) {
+                    self.rendered.push(value);
+                }
+                popup.draw(app, fonts, size, state, base)
+            }
+            fn next_ui_event(&mut self, _: &App<'_>, _: u32) -> Result<Event> {
+                self.steps += 1;
+                assert!(self.steps < 60, "climate interactions must progress through browse");
+                let has_text = |text: &str| DRAW.lock().unwrap().texts.iter().any(|value| value.contains(text));
+                let id = match self.phase {
+                    0 if !self.rendered.is_empty() => {
+                        self.phase = 1;
+                        if self.inline { None } else { Some(button_base(0)?) }
+                    }
+                    1 if !self.rendered.is_empty() => {
+                        if self.drag || self.inline {
+                            let arc = self.layout.arc();
+                            let (phase,x,y) = if self.drag {
+                                match self.gesture_step {
+                                    0 => (PointerPhase::Press,arc.x,arc.y+arc.height/2),
+                                    1 => (PointerPhase::Move,arc.x+arc.width/2,arc.y),
+                                    _ => (PointerPhase::Release,arc.x+arc.width/2,arc.y),
+                                }
+                            } else {
+                                let button = self.layout.button(PLUS);
+                                (if self.gesture_step == 0 {PointerPhase::Press} else {PointerPhase::Release},
+                                    button.x + button.width/2, button.y + button.height/2)
+                            };
+                            self.gesture_step += 1;
+                            if phase == PointerPhase::Release {
+                                assert_eq!(self.previews.len(),if self.drag {2} else {0});
+                                self.phase = 2;
+                            }
+                            return Ok(pointer(phase,x,y));
+                        }
+                        self.phase = 2;
+                        Some(button_base(1)? + PLUS)
+                    }
+                    2 if self.inline && !self.duplicate => {
+                        self.duplicate = true;
+                        Some(button_base(0)?)
+                    }
+                    2 if has_text(if self.reject { "rejected" } else { "accepted" }) => {
+                        assert!(self.rendered.iter().all(|&value| value == 20.0), "no optimistic target updates");
+                        assert_eq!(self.sent, [Command::ClimateTemperature(if self.drag {17.5} else {20.5})]);
+                        self.phase = 3;
+                        if !self.reject {
+                            self.queue(serde_json::to_vec(&serde_json::json!({
+                                "type":"event","id":self.climate_sub,
+                                "event":{"c":{"climate.room":{"+":{"a":{"temperature":20.5}}}}},
+                            })).unwrap());
+                        }
+                        None
+                    }
+                    3 if self.reject || self.rendered.last() == Some(&20.5) => {
+                        if self.inline {
+                            assert!(!has_text("Climate controls"), "release click must not open a popup");
+                            self.phase = 5;
+                            return Ok(Event { kind:EVENT_BUTTON, value:CLOSE_BUTTON, ..Event::default() });
+                        }
+                        self.phase = 4;
+                        Some(button_base(1)? + climate::CLOSE)
+                    }
+                    4 => {
+                        self.phase = 5;
+                        Some(button_base(1)? + PLUS)
+                    }
+                    5 => Some(CLOSE_BUTTON),
+                    _ => None,
+                };
+                Ok(id.map_or(Event::default(), |value| Event {kind:EVENT_BUTTON, value, ..Event::default()}))
+            }
+        }
+        let _guard = DRAW_TEST.lock().unwrap();
+        for (reject,drag,inline) in [(false,false,false),(true,false,false),(false,true,false),(false,true,true),(false,false,true)] {
+            *DRAW.lock().unwrap() = DrawState::default();
+            let api = live_api();
+            let app = unsafe { App::from_raw(&api.font.base) }.unwrap();
+            let grid = Grid::from_json(&serde_json::to_vec(&serde_json::json!([{
+                "type":17,"title":"Room","entity_id":"climate.room",
+                "span_w":if inline {3} else {1},"span_h":if inline {3} else {1},
+            }])).unwrap()).unwrap();
+            let layout = if inline { Layout {rect:layout_tiles(&grid,1280,800)[0].rect} } else {
+                climate::Popup::layout((1280,800))
+            };
+            let mut inbox = Inbox::default();
+            inbox.clear().unwrap();
+            let mut transport = T { inbox, next_sub:1, climate_sub:0, sent:Vec::new(), rendered:Vec::new(),
+                phase:0, steps:0, reject, following:VecDeque::new(), drag, inline, gesture_step:0,
+                layout, previews:Vec::new(), duplicate:false };
+            browse(&app, &mut transport, grid, true, |_| false).unwrap();
+            assert_eq!(transport.sent, [Command::ClimateTemperature(if drag {17.5} else {20.5})],
+                "stale popup clicks and release-generated tile clicks are ignored");
+            assert_eq!(transport.phase, 5);
+        }
+    }
+}
+
+#[test]
 fn climate_and_weather_tiles_render_live_detail() {
     let _guard = DRAW_TEST.lock().unwrap();
     let api = visual_api();
@@ -2488,6 +2952,28 @@ fn screenshot_climate_and_unavailable_media_keep_visual_structure_without_contro
             assert!(drawn.clipped.iter().any(|draw| draw.0 == caption), "missing {caption}");
         }
         assert!(drawn.buttons.is_empty());
+    }
+    let arc = climate::Layout { rect }.arc();
+    let thickness = arc.width / 10;
+    let radius = (arc.width - thickness) / 2;
+    let diagonal = radius * 707 / 1000;
+    let mut adjustable = state.clone();
+    adjustable.state = "heat".into();
+    let climate = adjustable.climate.as_mut().unwrap();
+    climate.current_temperature = None;
+    climate.min_temp = Some(5.0);
+    climate.max_temp = Some(35.0);
+    for (target, dx, dy) in [(5.0, -diagonal, diagonal), (20.0, 0, -radius), (35.0, diagonal, diagonal)] {
+        adjustable.climate.as_mut().unwrap().temperature = Some(target);
+        *DRAW.lock().unwrap() = DrawState::default();
+        visual::climate_tile(&app, &fonts, rect, &serde_json::Value::Null, Some(&adjustable), None).unwrap();
+        let drawn = DRAW.lock().unwrap();
+        let color_at = |px, py| drawn.rectangles.iter().rev().find(|(x, y, w, h, _)|
+            px >= *x && py >= *y && px < *x + *w as i32 && py < *y + *h as i32).map(|draw| draw.4);
+        let (cx, cy) = (arc.x + arc.width / 2 + dx, arc.y + arc.height / 2 + dy);
+        assert_eq!(color_at(cx, cy), Some(0xFFFFFF), "target {target} needs a white drag handle");
+        assert_eq!(color_at(cx + (thickness + 10) / 2 - 2, cy), Some(0xFFB84D),
+            "the drag handle needs an orange border at target {target}");
     }
     *DRAW.lock().unwrap() = DrawState::default();
     let unavailable = hati_core::ha::EntityState { state: "unavailable".into(), climate: None, ..state };
@@ -5383,7 +5869,7 @@ mod dart_handoff {
         browse(&app, &mut transport, grid, true, |_| false).unwrap();
         let state = STATE.lock().unwrap();
         let state = state.as_ref().unwrap();
-        assert_eq!(state.launches, ["/sys/apps/hatidart.eapp", "/sys/apps/hatidart.eapp"]);
+        assert_eq!(state.launches, ["/sys/apps/hatidart-lvgl.eapp", "/sys/apps/hatidart-lvgl.eapp"]);
         assert_eq!(state.layers, [0, 1, 0, 1]);
         assert!(state.background_exchanges > 0);
         let drawn = DRAW.lock().unwrap();

@@ -22,9 +22,14 @@ typedef struct {
     lv_obj_t *root, *board, *bull, *modal;
     lv_obj_t *multipliers[3], *double_out;
     lv_obj_t *player, *score, *visit, *notice, *warning, *players[6];
+    lv_obj_t *dart_slots[3];
     uint32_t queue[8];
     uint8_t queue_head, queue_count, overflow;
     uint8_t multiplier, double_enabled, choosing;
+    uint8_t dart_count, current_player;
+    uint8_t selected_number, selected_multiplier;
+    uint32_t dispatched[8];
+    uint8_t dispatched_head, dispatched_count;
 } dart_ui;
 
 static int32_t min32(int32_t a, int32_t b) { return a < b ? a : b; }
@@ -134,13 +139,29 @@ static void draw_board(lv_event_t *event)
         int32_t start = (261 + i * 18) % 360;
         int32_t end = start + 18;
         uint32_t light = i % 2 ? 0xD6C8A8 : 0x252A2D;
-        uint32_t ring = i % 2 ? 0xB02F36 : 0x278057;
-        uint32_t dim = i % 2 ? 0x67272B : 0x20533B;
+        uint32_t ring = i % 2 ? 0x278057 : 0xB02F36;
+        uint32_t dim = i % 2 ? 0x20533B : 0x67272B;
         arc(layer, center, face, face, start, end, light);
         arc(layer, center, face, max32(2, r * 8 / 100), start, end,
             ui->multiplier == 2 ? ring : dim);
         arc(layer, center, r * 47 / 100, max32(2, r * 8 / 100), start, end,
             ui->multiplier == 3 ? ring : dim);
+        uint32_t number_id = (uint32_t) (uintptr_t)
+            lv_obj_get_user_data(lv_obj_get_child(ui->board, i));
+        if (number_id == 100u + ui->selected_number) {
+            int32_t ring_width = max32(2, r * 8 / 100);
+            int32_t triple_radius = r * 47 / 100;
+            if (ui->selected_multiplier == 1) {
+                int32_t outer_single = face - ring_width;
+                int32_t inner_single = triple_radius - ring_width;
+                arc(layer, center, outer_single, outer_single - triple_radius, start, end, GOLD);
+                arc(layer, center, inner_single, inner_single - r * 11 / 100, start, end, GOLD);
+            } else if (ui->selected_multiplier == 2) {
+                arc(layer, center, face, ring_width, start, end, GOLD);
+            } else if (ui->selected_multiplier == 3) {
+                arc(layer, center, triple_radius, ring_width, start, end, GOLD);
+            }
+        }
     }
 }
 
@@ -204,9 +225,21 @@ static int make_info(dart_ui *ui, int32_t x, int32_t y, int32_t width, int32_t h
     int32_t small = wide ? 20 : 14;
     ui->player = label(ui->root, x, y, width, small, GOLD, "");
     ui->score = label(ui->root, x, y + (wide ? 26 : 20), width, wide ? 40 : 28, WHITE, "");
-    ui->visit = label(ui->root, x, y + (wide ? 98 : 56), width, small, WHITE, "");
-    ui->notice = label(ui->root, x, y + (wide ? 190 : 84), width, small, GOLD, "");
-    ui->warning = label(ui->root, x, y + (wide ? 320 : 112), width, small, 0xFF9A9A, "");
+    int32_t visit_x = wide ? x : x + 160;
+    int32_t visit_width = wide ? width : width - 160;
+    ui->visit = label(ui->root, visit_x, y + (wide ? 98 : 0), visit_width, small, WHITE, "THIS VISIT");
+    for (int i = 0; i < 3; ++i) {
+        int32_t slot_width = wide ? width : (visit_width - 16) / 3;
+        int32_t slot_x = wide ? x : visit_x + i * (slot_width + 8);
+        int32_t slot_y = y + (wide ? 126 + i * 42 : 24);
+        lv_obj_t *slot = container(ui->root, slot_x, slot_y, slot_width, 34);
+        if (!slot) return NO_MEMORY;
+        background(slot, PANEL, 6);
+        ui->dart_slots[i] = label(slot, 8, 7, slot_width - 16, small, MUTED, "");
+        if (!ui->dart_slots[i]) return NO_MEMORY;
+    }
+    ui->notice = label(ui->root, x, y + (wide ? 266 : 84), width, small, GOLD, "");
+    ui->warning = label(ui->root, x, y + (wide ? 396 : 112), width, small, 0xFF9A9A, "");
     if (!ui->player || !ui->score || !ui->visit || !ui->notice || !ui->warning) return NO_MEMORY;
     for (int i = 0; i < 6; ++i) {
         int32_t px = wide ? x : x + (i % 3) * (width / 3);
@@ -298,21 +331,51 @@ int32_t hatidart_ui_update(void *pointer, const view_state *state)
     if (!ui || !state || !state->notice || !state->warning || state->players < 1 ||
         state->players > 6 || state->current >= state->players || state->multiplier > 3 ||
         state->dart_count > 3 || state->choosing > 1) return INVALID;
+    uint8_t selected_number = ui->selected_number;
+    uint8_t selected_multiplier = ui->selected_multiplier;
+    uint32_t dispatched_id = 0;
+    if (ui->dispatched_count) {
+        dispatched_id = ui->dispatched[ui->dispatched_head];
+        ui->dispatched_head = (ui->dispatched_head + 1u) % 8u;
+        --ui->dispatched_count;
+    }
+    uint8_t pending_number = (dispatched_id >= 101 && dispatched_id <= 120) || dispatched_id == 125
+                             ? (uint8_t) (dispatched_id - 100) : 0;
+    uint8_t pending_multiplier = ui->multiplier;
+    if (state->dart_count == 0 || state->dart_count < ui->dart_count ||
+        state->current != ui->current_player) {
+        selected_number = selected_multiplier = 0;
+    } else if (pending_number && pending_multiplier >= 1 && pending_multiplier <= 3 &&
+               state->dart_count == ui->dart_count + 1 &&
+               state->darts[state->dart_count - 1] == pending_number * pending_multiplier &&
+               state->doubles[state->dart_count - 1] == (pending_multiplier == 2)) {
+        selected_number = pending_number;
+        selected_multiplier = pending_multiplier;
+    }
+    bool selection_changed = selected_number != ui->selected_number ||
+                             selected_multiplier != ui->selected_multiplier;
+    ui->selected_number = selected_number;
+    ui->selected_multiplier = selected_multiplier;
+    ui->dart_count = state->dart_count;
+    ui->current_player = state->current;
+    if (selection_changed) lv_obj_invalidate(ui->board);
     char text[96];
     lv_snprintf(text, sizeof(text), "PLAYER %u / %u", state->current + 1u, state->players);
     set_text(ui->player, text);
     lv_snprintf(text, sizeof(text), "%u", state->scores[state->current]);
     set_text(ui->score, text);
-    lv_snprintf(text, sizeof(text), "THIS VISIT\n");
     for (int i = 0; i < 3; ++i) {
-        size_t used = lv_strlen(text);
         if (i < state->dart_count)
-            lv_snprintf(text + used, sizeof(text) - used, "%s%u%s", i ? "  " : "",
+            lv_snprintf(text, sizeof(text), "%d: %u%s", i + 1,
                         state->darts[i], state->doubles[i] ? " D" : "");
         else
-            lv_snprintf(text + used, sizeof(text) - used, "%s--", i ? "  " : "");
+            lv_snprintf(text, sizeof(text), "%d: Empty", i + 1);
+        if (lv_strcmp(lv_label_get_text(ui->dart_slots[i]), text) != 0) {
+            set_text(ui->dart_slots[i], text);
+            lv_obj_set_style_text_color(ui->dart_slots[i],
+                                        lv_color_hex(i < state->dart_count ? WHITE : MUTED), 0);
+        }
     }
-    set_text(ui->visit, text);
     set_text(ui->notice, state->notice);
     set_text(ui->warning, state->warning);
     for (int i = 0; i < 6; ++i) {
@@ -322,16 +385,20 @@ int32_t hatidart_ui_update(void *pointer, const view_state *state)
         else text[0] = '\0';
         set_text(ui->players[i], text);
     }
-    if (ui->multiplier != state->multiplier) {
+    bool multiplier_changed = ui->multiplier != state->multiplier;
+    if (multiplier_changed) {
         ui->multiplier = state->multiplier;
         lv_obj_invalidate(ui->board);
         for (int i = 0; i < 3; ++i)
             lv_obj_set_style_bg_color(ui->multipliers[i],
                                       lv_color_hex(state->multiplier == i + 1 ? BLUE : PANEL), 0);
-        lv_obj_set_style_bg_color(ui->bull, lv_color_hex(state->multiplier == 2 ? 0xB02F36 : 0x278057), 0);
         set_text(lv_obj_get_child(ui->bull, 0), state->multiplier == 2 ? "50" :
                  state->multiplier == 1 ? "25" : "--");
         lv_obj_center(lv_obj_get_child(ui->bull, 0));
+    }
+    if (selection_changed || multiplier_changed) {
+        lv_obj_set_style_bg_color(ui->bull, lv_color_hex(ui->selected_number == 25 ? GOLD :
+                                  state->multiplier == 2 ? 0xB02F36 : 0x278057), 0);
     }
     if (ui->double_enabled != state->double_out) {
         ui->double_enabled = state->double_out;
@@ -353,8 +420,11 @@ int32_t hatidart_ui_take_click(void *pointer, uint32_t *id)
     if (!ui || !id) return INVALID;
     if (ui->overflow) { ui->overflow = 0; return QUEUE_OVERFLOW; }
     if (!ui->queue_count) return 0;
+    if (ui->dispatched_count == 8) return QUEUE_OVERFLOW;
     *id = ui->queue[ui->queue_head];
     ui->queue_head = (ui->queue_head + 1u) % 8u;
     --ui->queue_count;
+    ui->dispatched[(ui->dispatched_head + ui->dispatched_count) % 8u] = *id;
+    ++ui->dispatched_count;
     return 1;
 }

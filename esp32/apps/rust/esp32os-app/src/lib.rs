@@ -11,6 +11,7 @@ pub use raw::Event;
 pub use raw::FontInfo;
 pub use raw::HttpsRequest;
 pub use raw::IpcMessage;
+pub use raw::FrameCopyTimings;
 
 pub const ABI_VERSION: u32 = 1;
 pub const WAIT_FOREVER: u32 = u32::MAX;
@@ -38,6 +39,7 @@ pub const CAP_PARTIAL_REDRAW: u32 = 17;
 pub const CAP_IMAGE_BUFFER: u32 = 18;
 pub const CAP_HARDWARE_JPEG: u32 = 19;
 pub const CAP_SINGLE_FRAMEBUFFER: u32 = 20;
+pub const CAP_FRAME_COPY_BENCHMARK: u32 = 21;
 pub const CAP_HTTPS_LISTENER: u32 = 13;
 pub const CAP_SD_MEDIA: u32 = 14;
 pub const CAP_TEMP_MEDIA: u32 = 15;
@@ -104,6 +106,27 @@ pub struct ImageBuffer<'a> {
 
 pub struct HardwareJpeg<'a> {
     api: &'a raw::HardwareJpegV1,
+}
+
+#[derive(Clone, Copy)]
+#[repr(u32)]
+pub enum FrameCopyMethod {
+    Cpu = 0,
+    Ppa = 1,
+    AxiGdma = 2,
+    Dma2d = 3,
+}
+
+pub struct FrameCopyBenchmark<'a> {
+    api: &'a raw::FrameCopyBenchmarkV1,
+}
+
+impl FrameCopyBenchmark<'_> {
+    pub fn measure(&self, method: FrameCopyMethod) -> Result<FrameCopyTimings> {
+        let mut timings = FrameCopyTimings::default();
+        checked(unsafe { (self.api.measure)(method as u32, &mut timings) })?;
+        Ok(timings)
+    }
 }
 
 impl HardwareJpeg<'_> {
@@ -305,6 +328,10 @@ impl<'a> App<'a> {
         Ok(HardwareJpeg { api: interface(self.api, CAP_HARDWARE_JPEG, 1)? })
     }
 
+    pub fn frame_copy_benchmark(&self) -> Result<FrameCopyBenchmark<'_>> {
+        Ok(FrameCopyBenchmark { api: interface(self.api, CAP_FRAME_COPY_BENCHMARK, 1)? })
+    }
+
     pub fn open_sd_media(&self, path: &str) -> Result<SdMediaFolder<'_>> {
         let api: &raw::SdMediaV1 = interface(self.api, CAP_SD_MEDIA, 1)?;
         let handle = checked(unsafe { (api.open)(path.as_ptr(), length(path.len())?) })?;
@@ -342,7 +369,7 @@ impl<'a> App<'a> {
     }
 
     pub fn process(&self) -> Result<Process<'_>> {
-        Ok(Process { api: interface(self.api, CAP_PROCESS, 1)? })
+        Ok(Process { api: interface(self.api, CAP_PROCESS, 1)?, base: self.api })
     }
 
     pub fn device(&self) -> Result<Device<'_>> {
@@ -1503,6 +1530,7 @@ pub enum ProcessState {
 
 pub struct Process<'a> {
     api: &'a raw::ProcessV1,
+    base: &'a raw::Api,
 }
 
 impl Process<'_> {
@@ -1526,6 +1554,11 @@ impl Process<'_> {
 
     pub fn window_layer(&self, foreground: bool) -> Result<()> {
         checked(unsafe { (self.api.window_layer)(u32::from(foreground)) }).map(|_| ())
+    }
+
+    pub fn close_window(&self) -> Result<()> {
+        let api: &raw::ProcessV2 = interface(self.base, CAP_PROCESS, 2)?;
+        checked(unsafe { (api.close_window)() }).map(|_| ())
     }
 }
 

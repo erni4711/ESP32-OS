@@ -32,10 +32,18 @@ int32_t esp32os_lvgl_scene_rect(esp32os_lvgl *context, lv_obj_t *screen, int32_t
                                uint32_t width, uint32_t height, uint32_t radius, uint32_t color);
 int32_t esp32os_lvgl_scene_rect_batch(esp32os_lvgl *context, lv_obj_t *screen,
                                      const uint8_t *rects, uint32_t length);
+int32_t esp32os_lvgl_scene_value_control(esp32os_lvgl *context, lv_obj_t *screen, uint32_t kind,
+                                        int32_t x, int32_t y, uint32_t width, uint32_t height,
+                                        uint32_t color, uint32_t track, int32_t value);
+int32_t esp32os_lvgl_scene_control_preview(esp32os_lvgl *context, lv_obj_t *screen, uint32_t slot,
+                                          int32_t x, int32_t y, int32_t value, int32_t label_x, int32_t label_y,
+                                          const char *text, uint32_t text_len);
 int32_t esp32os_lvgl_scene_group_begin(esp32os_lvgl *context, lv_obj_t *screen, uint32_t slot,
                                       int32_t x, int32_t y, uint32_t width, uint32_t height);
 int32_t esp32os_lvgl_scene_group_present(esp32os_lvgl *context, lv_obj_t *screen);
 int32_t esp32os_lvgl_scene_group_abort(esp32os_lvgl *context, lv_obj_t *screen);
+int32_t esp32os_lvgl_scene_label_text(esp32os_lvgl *context, lv_obj_t *screen, uint32_t slot,
+                                     int32_t x, int32_t y, const char *text, uint32_t text_len);
 int32_t esp32os_lvgl_scene_label(esp32os_lvgl *context, lv_obj_t *screen, int32_t x, int32_t y,
                                 uint32_t color, const char *text, uint32_t text_len);
 int32_t esp32os_lvgl_scene_label_box(esp32os_lvgl *context, lv_obj_t *screen, int32_t x, int32_t y,

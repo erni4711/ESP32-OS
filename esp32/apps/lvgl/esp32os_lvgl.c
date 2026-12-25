@@ -16,13 +16,6 @@ typedef struct {
 } esp32os_lvgl_clock_v1;
 
 typedef struct {
-    uint32_t version;
-    uint32_t struct_size;
-    int32_t (*draw)(int32_t x, int32_t y, uint32_t width, uint32_t height,
-                    const void *pixels, uint32_t length);
-} esp32os_lvgl_rgb565_v1;
-
-typedef struct {
     lv_font_t font;
     const esp32os_api *api;
     const esp32os_font_metrics_v2 *metrics;
@@ -32,23 +25,30 @@ typedef struct {
 struct esp32os_lvgl {
     const esp32os_api *api;
     const esp32os_lvgl_clock_v1 *clock;
-    const esp32os_lvgl_rgb565_v1 *rgb565;
+    const esp32os_rgb565_v2 *rgb565;
+    const esp32os_image_buffer_v1 *images;
     lv_display_t *display;
     lv_indev_t *pointer;
     lv_obj_t *base_screen;
+    lv_obj_t *press_overlay;
+    lv_obj_t *pressed_control;
     esp32os_lvgl_hati_font fonts[4];
     void *draw_buffer;
+    uint8_t *frame_buffer;
+    lv_area_t dirty;
     void *lvgl_pool;
     uint32_t draw_buffer_size;
     uint32_t width;
     uint32_t height;
     int32_t flush_error;
+    int32_t input_error;
     uint64_t flush_ns;
     uint64_t draw_ns;
     uint64_t flush_max_ns;
     uint64_t flush_pixels;
     uint32_t flush_count;
     uint32_t draw_count;
+    uint32_t diagnostic_max_us;
     int32_t pointer_x;
     int32_t pointer_y;
     uint32_t clicks[ESP32OS_LVGL_CLICK_QUEUE_SIZE];
@@ -61,6 +61,62 @@ struct esp32os_lvgl {
 };
 
 static esp32os_lvgl *active_context;
+
+static void pressed_control_event(lv_event_t *event);
+
+static void clear_pressed_feedback(esp32os_lvgl *context)
+{
+    lv_obj_t *control = context->pressed_control;
+    context->pressed_control = NULL;
+    if (control != NULL)
+        lv_obj_remove_event_cb_with_user_data(control, pressed_control_event, context);
+    if (context->press_overlay != NULL)
+        lv_obj_add_flag(context->press_overlay, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void pressed_control_event(lv_event_t *event)
+{
+    esp32os_lvgl *context = lv_event_get_user_data(event);
+    if (lv_event_get_target(event) != context->pressed_control) return;
+    const lv_event_code_t code = lv_event_get_code(event);
+    if (code == LV_EVENT_DELETE || code == LV_EVENT_PRESS_LOST) {
+        if (code == LV_EVENT_DELETE) context->pressed_control = NULL;
+        clear_pressed_feedback(context);
+    }
+}
+
+static void press_overlay_deleted(lv_event_t *event)
+{
+    esp32os_lvgl *context = lv_event_get_user_data(event);
+    context->press_overlay = NULL;
+    clear_pressed_feedback(context);
+}
+
+static void pointer_feedback(lv_event_t *event)
+{
+    esp32os_lvgl *context = lv_event_get_user_data(event);
+    const lv_event_code_t code = lv_event_get_code(event);
+    if (code == LV_EVENT_RELEASED || code == LV_EVENT_INDEV_RESET) {
+        clear_pressed_feedback(context);
+    } else if (code == LV_EVENT_PRESSED) {
+        clear_pressed_feedback(context);
+        lv_obj_t *control = lv_event_get_param(event);
+        if (control == NULL || lv_obj_get_parent(control) == NULL || context->press_overlay == NULL) return;
+        lv_area_t bounds;
+        lv_obj_get_coords(control, &bounds);
+        if (lv_obj_add_event_cb(control, pressed_control_event, LV_EVENT_ALL, context) == NULL) {
+            context->input_error = ESP32OS_LVGL_NO_MEMORY;
+            return;
+        }
+        context->pressed_control = control;
+        lv_obj_set_pos(context->press_overlay, bounds.x1, bounds.y1);
+        lv_obj_set_size(context->press_overlay, lv_area_get_width(&bounds), lv_area_get_height(&bounds));
+        lv_display_enable_invalidation(context->display, false);
+        lv_obj_move_foreground(context->press_overlay);
+        lv_display_enable_invalidation(context->display, true);
+        lv_obj_remove_flag(context->press_overlay, LV_OBJ_FLAG_HIDDEN);
+    }
+}
 
 void *esp32os_lvgl_memory_pool_allocate(size_t size)
 {
@@ -113,34 +169,25 @@ static void flush_display(lv_display_t *display, const lv_area_t *area, uint8_t 
     }
 
     const uint32_t width = (uint32_t) width_signed;
-    ++context->flush_count;
-    context->flush_pixels += (uint64_t) width * (uint32_t) height_signed;
     const uint32_t row_bytes = width * 2u;
-    const uint32_t rows_per_flush = context->draw_buffer_size / row_bytes;
-    if (rows_per_flush == 0) {
+    if ((uint64_t)row_bytes * (uint32_t)height_signed > context->draw_buffer_size) {
         context->flush_error = ESP32OS_LVGL_INVALID;
         lv_display_flush_ready(display);
         return;
     }
-
-    uint32_t row = 0;
-    while (row < (uint32_t) height_signed) {
-        uint32_t rows = (uint32_t) height_signed - row;
-        if (rows > rows_per_flush) rows = rows_per_flush;
-        const uint32_t length = rows * row_bytes;
-        const uint64_t draw_start = context->clock->monotonic_ns();
-        const int32_t result = context->rgb565->draw(
-            area->x1, area->y1 + (int32_t) row, width, rows, pixels + row * row_bytes, length);
-        const uint64_t draw_end = context->clock->monotonic_ns();
-        context->draw_ns += draw_end >= draw_start ? draw_end - draw_start : 0;
-        ++context->draw_count;
-        if (result != 0) {
-            context->flush_error = result < 0 ? result : ESP32OS_LVGL_INVALID;
-            break;
-        }
-        row += rows;
+    for (uint32_t row = 0; row < (uint32_t)height_signed; ++row) {
+        memcpy(context->frame_buffer + (((uint32_t)area->y1 + row) * context->width + (uint32_t)area->x1) * 2u,
+               pixels + row * row_bytes, row_bytes);
     }
-
+    if (context->flush_count == 0) context->dirty = *area;
+    else {
+        if (area->x1 < context->dirty.x1) context->dirty.x1 = area->x1;
+        if (area->y1 < context->dirty.y1) context->dirty.y1 = area->y1;
+        if (area->x2 > context->dirty.x2) context->dirty.x2 = area->x2;
+        if (area->y2 > context->dirty.y2) context->dirty.y2 = area->y2;
+    }
+    ++context->flush_count;
+    context->flush_pixels += (uint64_t)width * (uint32_t)height_signed;
     lv_display_flush_ready(display);
     const uint64_t flush_end = context->clock->monotonic_ns();
     const uint64_t elapsed = flush_end >= flush_start ? flush_end - flush_start : 0;
@@ -187,10 +234,22 @@ static int32_t render(esp32os_lvgl *context, bool invalidate, bool acknowledge, 
     const uint64_t timer_start = context->clock->monotonic_ns();
     *next_delay = lv_timer_handler();
     const uint64_t timer_end = context->clock->monotonic_ns();
+    if (context->flush_error == 0 && context->flush_count != 0) {
+        const uint64_t draw_start = context->clock->monotonic_ns();
+        const int32_t presented = context->rgb565->present(
+            context->width, context->height, context->frame_buffer, context->width * context->height * 2u,
+            context->dirty.x1, context->dirty.y1,
+            (uint32_t)(context->dirty.x2 - context->dirty.x1 + 1),
+            (uint32_t)(context->dirty.y2 - context->dirty.y1 + 1));
+        context->draw_ns = context->clock->monotonic_ns() - draw_start;
+        context->draw_count = 1;
+        if (presented != 0) context->flush_error = presented < 0 ? presented : ESP32OS_LVGL_INVALID;
+    }
     const int32_t end_status = context->api->redraw(0);
     const uint64_t end_end = context->clock->monotonic_ns();
     int32_t log_status = 0;
-    if (context->flush_count != 0) {
+    const uint32_t render_us = elapsed_us(begin_start, end_end);
+    if (context->flush_count != 0 || render_us >= 100000u) {
         char message[256];
         const int length = lv_snprintf(
             message, sizeof(message),
@@ -202,7 +261,18 @@ static int32_t render(esp32os_lvgl *context, bool invalidate, bool acknowledge, 
             (unsigned) context->draw_count, (unsigned) bounded_u32(context->flush_pixels),
             (unsigned) elapsed_us(begin_start, begin_end), (unsigned) elapsed_us(timer_end, end_end));
         if (length < 0 || (size_t) length >= sizeof(message)) log_status = ESP32OS_LVGL_INVALID;
-        else log_status = context->api->log(message, (uint32_t) length);
+        else {
+            log_status = context->api->log(message, (uint32_t) length);
+            /* [DEBUG-26touch] Preserve the slowest render without serial access. */
+            if (render_us >= 100000u && render_us > context->diagnostic_max_us) {
+                context->diagnostic_max_us = render_us;
+                const int32_t written = context->api->file_write(
+                    "render-diagnostic.txt", sizeof("render-diagnostic.txt") - 1u,
+                    message, (uint32_t) length);
+                if (written != length)
+                    return written < 0 ? written : ESP32OS_LVGL_INVALID;
+            }
+        }
     }
     if (context->flush_error != 0) return context->flush_error;
     if (end_status != 0) return end_status < 0 ? end_status : ESP32OS_LVGL_INVALID;
@@ -222,12 +292,24 @@ int32_t esp32os_lvgl_create(const esp32os_api *api, const char *title, uint32_t 
     if (active_context != NULL) return ESP32OS_LVGL_BUSY;
 
     const void *table = NULL;
-    int32_t status = api->get_interface(ESP32OS_CAP_RGB565, 1, &table);
-    if (status != 0) return status;
-    if (table == NULL || ((const uint32_t *) table)[0] != 1u ||
-        ((const uint32_t *) table)[1] < sizeof(esp32os_lvgl_rgb565_v1))
+    int32_t status = api->get_interface(ESP32OS_CAP_RGB565, 2, &table);
+    if (status != 0) {
+        static const char message[] = "LVGL requires RGB565 v2 frame presentation; update ESP32-OS firmware";
+        api->log(message, sizeof(message) - 1u);
+        return status;
+    }
+    if (table == NULL || ((const uint32_t *) table)[0] != 2u ||
+        ((const uint32_t *) table)[1] < sizeof(esp32os_rgb565_v2) ||
+        ((const esp32os_rgb565_v2 *)table)->present == NULL)
         return ESP32OS_LVGL_INVALID;
-    const esp32os_lvgl_rgb565_v1 *rgb565 = (const esp32os_lvgl_rgb565_v1 *) table;
+    const esp32os_rgb565_v2 *rgb565 = table;
+
+    table = NULL;
+    status = api->get_interface(ESP32OS_CAP_IMAGE_BUFFER, 1, &table);
+    if (status != 0) return status;
+    const esp32os_image_buffer_v1 *images = table;
+    if (images == NULL || images->version != 1 || images->struct_size < sizeof(*images) ||
+        images->allocate == NULL || images->release == NULL) return ESP32OS_LVGL_INVALID;
 
     table = NULL;
     status = api->get_interface(ESP32OS_CAP_CLOCK, 1, &table);
@@ -243,6 +325,7 @@ int32_t esp32os_lvgl_create(const esp32os_api *api, const char *title, uint32_t 
     context->api = api;
     context->clock = clock;
     context->rgb565 = rgb565;
+    context->images = images;
     context->needs_full_redraw = true;
 
     status = api->redraw(1);
@@ -285,6 +368,13 @@ int32_t esp32os_lvgl_create(const esp32os_api *api, const char *title, uint32_t 
         return ESP32OS_LVGL_NO_MEMORY;
     }
 
+    context->frame_buffer = images->allocate(context->width * context->height * 2u);
+    if (context->frame_buffer == NULL) {
+        api->free(context->lvgl_pool);
+        api->free(context->draw_buffer);
+        api->free(context);
+        return ESP32OS_LVGL_NO_MEMORY;
+    }
     active_context = context;
     lv_init();
     if (!context->lvgl_pool_requested) {
@@ -313,6 +403,28 @@ int32_t esp32os_lvgl_create(const esp32os_api *api, const char *title, uint32_t 
     lv_indev_set_display(context->pointer, context->display);
     lv_indev_set_read_cb(context->pointer, pointer_read);
     lv_indev_set_user_data(context->pointer, context);
+    context->press_overlay = lv_obj_create(lv_display_get_layer_top(context->display));
+    if (context->press_overlay == NULL) {
+        esp32os_lvgl_destroy(context);
+        return ESP32OS_LVGL_NO_MEMORY;
+    }
+    lv_obj_remove_style_all(context->press_overlay);
+    lv_obj_remove_flag(context->press_overlay, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(context->press_overlay, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_bg_color(context->press_overlay, lv_color_hex(0xffffff), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(context->press_overlay, LV_OPA_20, LV_PART_MAIN);
+    lv_obj_set_style_border_color(context->press_overlay, lv_color_hex(0xffffff), LV_PART_MAIN);
+    lv_obj_set_style_border_opa(context->press_overlay, LV_OPA_80, LV_PART_MAIN);
+    lv_obj_set_style_border_width(context->press_overlay, 3, LV_PART_MAIN);
+    lv_obj_set_style_radius(context->press_overlay, 12, LV_PART_MAIN);
+    if (lv_obj_add_event_cb(context->press_overlay, press_overlay_deleted, LV_EVENT_DELETE, context) == NULL) {
+        lv_obj_t *overlay = context->press_overlay;
+        context->press_overlay = NULL;
+        lv_obj_delete(overlay);
+        esp32os_lvgl_destroy(context);
+        return ESP32OS_LVGL_NO_MEMORY;
+    }
+    lv_indev_add_event_cb(context->pointer, pointer_feedback, LV_EVENT_ALL, context);
 
     *output = context;
     return 0;
@@ -331,6 +443,10 @@ void esp32os_lvgl_destroy(esp32os_lvgl *context)
         active_context = NULL;
     }
     if (context->draw_buffer != NULL) context->api->free(context->draw_buffer);
+    if (context->frame_buffer != NULL && context->images->release(context->frame_buffer) != 0) {
+        static const char message[] = "LVGL: frame buffer release failed";
+        context->api->log(message, sizeof(message) - 1u);
+    }
     if (context->lvgl_pool != NULL) context->api->free(context->lvgl_pool);
     context->api->free(context);
 }
@@ -341,6 +457,7 @@ int32_t esp32os_lvgl_run_once(esp32os_lvgl *context, uint32_t max_wait_ms, esp32
     uint32_t next_delay = 0;
     int32_t status = render(context, context->needs_full_redraw, false, &next_delay);
     if (status != 0) return status;
+    if (context->input_error != 0) return context->input_error;
     context->needs_full_redraw = false;
 
     uint32_t timeout = max_wait_ms;
@@ -354,10 +471,11 @@ int32_t esp32os_lvgl_run_once(esp32os_lvgl *context, uint32_t max_wait_ms, esp32
         context->pointer_y = output->y;
         context->pointer_pressed = output->buttons != 0;
         lv_indev_read(context->pointer);
+        if (context->input_error != 0) return context->input_error;
     }
     status = render(context, context->needs_full_redraw, context->needs_full_redraw, &next_delay);
     if (status == 0) context->needs_full_redraw = false;
-    return status;
+    return status != 0 ? status : context->input_error;
 }
 
 int32_t esp32os_lvgl_screen_create(esp32os_lvgl *context, lv_obj_t **output)
@@ -372,6 +490,7 @@ int32_t esp32os_lvgl_screen_show(esp32os_lvgl *context, lv_obj_t *screen)
     if (context == NULL || screen == NULL || lv_obj_get_display(screen) != context->display ||
         lv_obj_get_parent(screen) != NULL) return ESP32OS_LVGL_INVALID;
     context->pointer_pressed = false;
+    clear_pressed_feedback(context);
     lv_indev_reset(context->pointer, NULL);
     context->click_head = 0;
     context->click_count = 0;
@@ -479,13 +598,19 @@ int32_t esp32os_lvgl_scene_group_present(esp32os_lvgl *context, lv_obj_t *screen
     scene_groups *groups = scene_groups_get(screen);
     if (groups == NULL || groups->pending == NULL) return ESP32OS_LVGL_INVALID;
     uint32_t slot = groups->slot;
+    /* Resolve deferred coordinates before revealing invalidates the group. */
+    lv_obj_update_layout(groups->pending);
     if (groups->groups[slot] != NULL) lv_obj_delete(groups->groups[slot]);
     groups->groups[slot] = groups->pending;
     groups->pending = NULL;
     lv_obj_clear_flag(groups->groups[slot], LV_OBJ_FLAG_HIDDEN);
     for (uint32_t i = slot + 1; i < SCENE_GROUPS; ++i) {
         if (groups->groups[i] != NULL) {
+            /* Reordering invalidates the whole parent; only this group's pixels change. */
+            lv_display_enable_invalidation(context->display, false);
             lv_obj_move_to_index(groups->groups[slot], lv_obj_get_index(groups->groups[i]));
+            lv_display_enable_invalidation(context->display, true);
+            lv_obj_invalidate(groups->groups[slot]);
             break;
         }
     }
@@ -808,6 +933,130 @@ int32_t esp32os_lvgl_scene_rect_batch(esp32os_lvgl *context, lv_obj_t *screen,
     return 0;
 }
 
+int32_t esp32os_lvgl_scene_value_control(esp32os_lvgl *context, lv_obj_t *screen, uint32_t kind,
+                                        int32_t x, int32_t y, uint32_t width, uint32_t height,
+                                        uint32_t color, uint32_t track, int32_t value)
+{
+    if (!valid_screen(context, screen) || kind > 1 || width < 12 || height < 2 ||
+        width > 32767 || height > 32767 || (kind == 0 && width != height) || value < -1 || value > 1000)
+        return ESP32OS_LVGL_INVALID;
+    if (esp32os_lvgl_largest_free(context) < 8192u) return ESP32OS_LVGL_NO_MEMORY;
+    lv_obj_t *control = kind == 0 ? lv_arc_create(scene_target(screen)) : lv_slider_create(scene_target(screen));
+    if (control == NULL) return ESP32OS_LVGL_NO_MEMORY;
+    lv_obj_remove_style_all(control);
+    lv_obj_clear_flag(control, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_pos(control, x, y);
+    lv_obj_set_size(control, (int32_t) width, (int32_t) height);
+    lv_obj_set_style_bg_color(control, lv_color_white(), LV_PART_KNOB);
+    lv_obj_set_style_bg_opa(control, value < 0 ? LV_OPA_TRANSP : LV_OPA_COVER, LV_PART_KNOB);
+    lv_obj_set_style_radius(control, LV_RADIUS_CIRCLE, LV_PART_KNOB);
+    lv_obj_set_style_pad_all(control, kind == 0 ? 5 : 4, LV_PART_KNOB);
+    if (kind == 0) {
+        int32_t thickness = (int32_t) width / 10;
+        if (thickness < 2) thickness = 2;
+        lv_arc_set_bg_angles(control, 135, 45);
+        lv_arc_set_range(control, 0, 1000);
+        lv_arc_set_value(control, value < 0 ? 0 : value);
+        lv_obj_set_style_arc_width(control, thickness, LV_PART_MAIN);
+        lv_obj_set_style_arc_width(control, thickness, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_color(control, lv_color_hex(track), LV_PART_MAIN);
+        lv_obj_set_style_arc_color(control, lv_color_hex(color), LV_PART_INDICATOR);
+        lv_obj_set_style_arc_opa(control, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_arc_opa(control, value < 0 ? LV_OPA_TRANSP : LV_OPA_COVER, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_rounded(control, true, LV_PART_MAIN);
+        lv_obj_set_style_arc_rounded(control, true, LV_PART_INDICATOR);
+        lv_obj_set_style_border_width(control, 5, LV_PART_KNOB);
+        lv_obj_set_style_border_color(control, lv_color_hex(color), LV_PART_KNOB);
+        lv_obj_set_style_border_opa(control, value < 0 ? LV_OPA_TRANSP : LV_OPA_COVER, LV_PART_KNOB);
+    } else {
+        lv_slider_set_range(control, 0, 1000);
+        lv_slider_set_value(control, value < 0 ? 0 : value, LV_ANIM_OFF);
+        lv_obj_set_style_bg_color(control, lv_color_hex(track), LV_PART_MAIN);
+        lv_obj_set_style_bg_color(control, lv_color_hex(color), LV_PART_INDICATOR);
+        lv_obj_set_style_bg_opa(control, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(control, value < 0 ? LV_OPA_TRANSP : LV_OPA_COVER, LV_PART_INDICATOR);
+        lv_obj_set_style_radius(control, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+        lv_obj_set_style_radius(control, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
+    }
+    return 0;
+}
+
+int32_t esp32os_lvgl_scene_control_preview(esp32os_lvgl *context, lv_obj_t *screen, uint32_t slot,
+                                          int32_t x, int32_t y, int32_t value, int32_t label_x, int32_t label_y,
+                                          const char *text, uint32_t text_len)
+{
+    if (!valid_screen(context, screen) || (slot != 255u && slot >= SCENE_GROUPS) || value < 0 || value > 1000)
+        return ESP32OS_LVGL_INVALID;
+    lv_obj_t *parent = screen;
+    if (slot != 255u) {
+        scene_groups *groups = scene_groups_get(screen);
+        if (groups == NULL || groups->groups[slot] == NULL) return ESP32OS_LVGL_INVALID;
+        parent = groups->groups[slot];
+    }
+    lv_obj_t *control = NULL, *label = NULL;
+    uint32_t count = lv_obj_get_child_count(parent);
+    for (uint32_t i = 0; i < count; ++i) {
+        lv_obj_t *child = lv_obj_get_child(parent, (int32_t) i);
+        int32_t child_x = lv_obj_get_style_x(child, LV_PART_MAIN);
+        int32_t child_y = lv_obj_get_style_y(child, LV_PART_MAIN);
+        if (child_x == x && child_y == y &&
+            (lv_obj_check_type(child, &lv_arc_class) || lv_obj_check_type(child, &lv_slider_class))) {
+            if (control != NULL) return ESP32OS_LVGL_INVALID;
+            control = child;
+        }
+        if (child_x == label_x && child_y == label_y && lv_obj_check_type(child, &lv_label_class)) {
+            if (label != NULL) return ESP32OS_LVGL_INVALID;
+            label = child;
+        }
+    }
+    if (control == NULL || label == NULL) return ESP32OS_LVGL_INVALID;
+    char *copy = NULL;
+    int32_t status = copy_text(text, text_len, &copy);
+    if (status != 0) return status;
+    if (lv_obj_check_type(control, &lv_arc_class)) {
+        lv_arc_set_value(control, value);
+        lv_obj_set_style_arc_opa(control, LV_OPA_COVER, LV_PART_INDICATOR);
+    } else {
+        lv_slider_set_value(control, value, LV_ANIM_OFF);
+        lv_obj_set_style_bg_opa(control, LV_OPA_COVER, LV_PART_INDICATOR);
+    }
+    lv_obj_set_style_bg_opa(control, LV_OPA_COVER, LV_PART_KNOB);
+    lv_obj_set_style_border_opa(control, LV_OPA_COVER, LV_PART_KNOB);
+    lv_label_set_text(label, copy);
+    lv_free(copy);
+    return 0;
+}
+
+int32_t esp32os_lvgl_scene_label_text(esp32os_lvgl *context, lv_obj_t *screen, uint32_t slot,
+                                     int32_t x, int32_t y, const char *text, uint32_t text_len)
+{
+    if (!valid_screen(context, screen) || (slot != 255u && slot >= SCENE_GROUPS))
+        return ESP32OS_LVGL_INVALID;
+    lv_obj_t *parent = screen;
+    if (slot != 255u) {
+        scene_groups *groups = scene_groups_get(screen);
+        if (groups == NULL || groups->groups[slot] == NULL) return ESP32OS_LVGL_INVALID;
+        parent = groups->groups[slot];
+    }
+    lv_obj_t *found = NULL;
+    uint32_t count = lv_obj_get_child_count(parent);
+    for (uint32_t i = 0; i < count; ++i) {
+        lv_obj_t *child = lv_obj_get_child(parent, (int32_t) i);
+        if (lv_obj_check_type(child, &lv_label_class) &&
+            lv_obj_get_style_x(child, LV_PART_MAIN) == x && lv_obj_get_style_y(child, LV_PART_MAIN) == y) {
+            if (found != NULL) return ESP32OS_LVGL_INVALID;
+            found = child;
+        }
+    }
+    if (found == NULL) return ESP32OS_LVGL_INVALID;
+    char *copy = NULL;
+    int32_t status = copy_text(text, text_len, &copy);
+    if (status != 0) return status;
+    lv_label_set_text(found, copy);
+    lv_free(copy);
+    return 0;
+}
+
 int32_t esp32os_lvgl_scene_label(esp32os_lvgl *context, lv_obj_t *screen, int32_t x, int32_t y,
                                 uint32_t color, const char *text, uint32_t text_len)
 {
@@ -892,6 +1141,7 @@ int32_t esp32os_lvgl_scene_button(esp32os_lvgl *context, lv_obj_t *screen, int32
         return ESP32OS_LVGL_NO_MEMORY;
     }
     lv_label_set_text(label, copy);
+    lv_obj_set_style_text_color(label, lv_color_hex(0xffffff), LV_PART_MAIN);
     lv_obj_center(label);
     lv_obj_add_event_cb(button, queue_button_click, LV_EVENT_CLICKED, (void *) (uintptr_t) id);
     lv_free(copy);
@@ -955,6 +1205,7 @@ int32_t esp32os_lvgl_button_create(esp32os_lvgl *context, int32_t x, int32_t y,
         return ESP32OS_LVGL_NO_MEMORY;
     }
     lv_label_set_text(label, copy);
+    lv_obj_set_style_text_color(label, lv_color_hex(0xffffff), LV_PART_MAIN);
     lv_obj_center(label);
     lv_obj_add_event_cb(button, queue_button_click, LV_EVENT_CLICKED, (void *) (uintptr_t) id);
     lv_free(copy);

@@ -94,6 +94,12 @@ if ($Anhalten) { $danach = @('--after', 'no-reset') }
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 
+if ((Test-Path Env:ESP32OS_FRAME_COPY_BENCH) -and
+    ($Board -ne 'waveshare-lcd-x' -or $Bin -ne 'pudding-p4' -or
+     $Nur -notin @('esp32os', 'factory') -or -not $NurBauen -or $Release -or $HatiSingleFramebuffer)) {
+    throw 'ESP32OS_FRAME_COPY_BENCH requires a two-framebuffer LCD-X OS build with -NurBauen and without -Release'
+}
+
 if (Test-Path Env:ESP32OS_BUFFERLOS_LCD_X) { $BufferlessLcdX = $true }
 if ($BufferlessLcdX -and ($Board -ne 'waveshare-lcd-x' -or $Bin -ne 'pudding-p4' -or $Nur -notin @('esp32os', 'factory') -or -not $NurBauen -or $Release)) {
     throw 'BufferlessLcdX requires -Board waveshare-lcd-x -Nur esp32os (or factory) -NurBauen without -Release'

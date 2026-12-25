@@ -23,12 +23,27 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use esp_idf_svc::sys::{self, EspError, esp};
 use pudding_core::present::{FrameOwnershipError, FramePin, ScanoutFrames};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+mod copy_benchmark;
+mod frame_copy;
 
 pub const FB_COUNT: usize = if cfg!(feature = "waveshare-lcd-x") {
     if option_env!("ESP32OS_HATI_SINGLE_FRAME").is_some() { 1 } else { 2 }
 } else { 3 };
 pub const FB_BYTES: usize = LCD_W * LCD_H * 2;
+pub const COPY_BENCHMARK: bool =
+    cfg!(feature = "waveshare-lcd-x") && option_env!("ESP32OS_FRAME_COPY_BENCH").is_some();
+static COPY_BENCHMARK_REPORT: OnceLock<Result<String, String>> = OnceLock::new();
+
+pub fn copy_benchmark_report() -> Option<&'static Result<String, String>> {
+    COPY_BENCHMARK_REPORT.get()
+}
+
+pub fn measure_app_copy(method: u32) -> Result<kern::native_frame_copy::Timings, i32> {
+    copy_benchmark::measure_app(method)
+}
+
 static PSRAM_FRAMEBUFFER_BYTES: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "waveshare-lcd-x")]
 static FRAMEBUFFER_ADDRESSES: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
@@ -52,7 +67,6 @@ static TRACE_MAX_REFRESH_GAP_US: AtomicU32 = AtomicU32::new(0);
 static TRACE_MAX_COPY_US: AtomicU32 = AtomicU32::new(0);
 static TRACE_MAX_FLUSH_US: AtomicU32 = AtomicU32::new(0);
 static TRACE_MAX_SUBMIT_US: AtomicU32 = AtomicU32::new(0);
-
 /// Zähler der Bildwechsel des Panels (zum Messen der Wiederholrate).
 pub fn refreshes() -> u32 {
     REFRESHES.load(Ordering::Acquire)
@@ -85,7 +99,7 @@ unsafe extern "C" fn on_refresh_done(
 }
 
 /// Wartet, bis `fertig()` gilt – geweckt vom Bildwechsel-Interrupt.
-fn warte_auf_bildwechsel(fertig: impl Fn() -> bool) {
+fn warte_auf_bildwechsel(mut fertig: impl FnMut() -> bool) {
     while !fertig() {
         // SAFETY: eigener Task-Handle; die Benachrichtigung zählt, auch wenn
         // der Interrupt zwischen Eintragen und Warten kommt. Höchstens 2 ms
@@ -196,6 +210,8 @@ pub struct Display {
     brightness: u8,
     legacy_used: bool,
     direct: Option<Arc<DirectShared>>,
+    strip_copier: Option<frame_copy::FrameCopy>,
+    strip_failed: bool,
 }
 
 #[derive(Debug)]
@@ -207,6 +223,7 @@ pub enum DirectDisplayError {
     Driver(EspError),
     Cursor(kern::fenster::DirektZeichenfehler),
     CursorNotReady,
+    Target(kern::fenster::DirektZielFehler),
 }
 
 struct DirectTracking {
@@ -214,6 +231,8 @@ struct DirectTracking {
     flip: [bool; FB_COUNT],
     zeiger: [Option<Arc<kern::fenster::DirektZeiger>>; FB_COUNT],
     failed: bool,
+    seeded: Option<usize>,
+    copier: frame_copy::FrameCopy,
 }
 
 struct DirectShared {
@@ -242,34 +261,20 @@ pub struct DirectSnapshot {
 }
 
 impl DirectDisplay {
-    /// Reserve a free framebuffer seeded from the newest coherent image.
+    /// Borrow the seeded draw framebuffer; only initialization or cancellation
+    /// needs another copy. All handoffs use the kernel's framebuffer exclusion.
     pub fn acquire(&self) -> Result<DirectFrame, DirectDisplayError> {
-        let (target, source, zeiger) = {
+        kern::fenster::mit_direkt_wechsel(|| {
             let mut state = self.shared.frames.lock().map_err(|_| DirectDisplayError::Poisoned)?;
             if state.failed { return Err(DirectDisplayError::Poisoned); }
-            state.frames.frame_complete(refreshes());
-            let (target, source) = state.frames.acquire().map_err(DirectDisplayError::Ownership)?;
-            (target, source, state.zeiger[source].clone())
-        };
-        let copy_start = DirectTrace::clock();
-        // SAFETY: target is exclusively reserved; source remains read-only.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                self.shared.fbs[source] as *const u16,
-                self.shared.fbs[target] as *mut u16,
-                LCD_W * LCD_H,
-            );
-        }
-        if BUFFERLESS_TRACE {
-            TRACE_MAX_COPY_US.fetch_max(trace_elapsed_us(copy_start), Ordering::Relaxed);
-        }
-        let mut frame = DirectFrame {
-            shared: Arc::clone(&self.shared), index: target, active: true, zeiger: None, zeiger_flip: None,
-        };
-        if let Some(zeiger) = zeiger {
-            zeiger.wiederherstellen(frame.pixels()).map_err(DirectDisplayError::Cursor)?;
-        }
-        Ok(frame)
+            if state.seeded.is_none() {
+                self.shared.seed_next(&mut state)?;
+            }
+            let target = state.seeded.take().expect("draw buffer seeded");
+            Ok(DirectFrame {
+                shared: Arc::clone(&self.shared), index: target, active: true, zeiger: None, zeiger_flip: None,
+            })
+        }).map_err(DirectDisplayError::Target)?
     }
 
     /// Pin the most recently confirmed complete frame until the returned lease is dropped.
@@ -280,6 +285,36 @@ impl DirectDisplay {
         let pin = state.frames.pin_confirmed().map_err(DirectDisplayError::Ownership)?;
         let flip = state.flip[pin.index()];
         Ok(DirectSnapshot { shared: Arc::clone(&self.shared), pin, flip })
+    }
+}
+
+impl DirectShared {
+    fn seed_next(&self, state: &mut DirectTracking) -> Result<(), DirectDisplayError> {
+        let (target, source) = state.frames.acquire_for_submission().map_err(DirectDisplayError::Ownership)?;
+        if let Err(error) = state.frames.ready_to_handoff(target) {
+            state.frames.cancel(target).map_err(DirectDisplayError::Ownership)?;
+            return Err(DirectDisplayError::Ownership(error));
+        }
+        let started = DirectTrace::clock();
+        // SAFETY: the tracker owns the distinct target exclusively. Readers
+        // have drained, and both the world and metadata mutexes remain held.
+        let source_pixels = unsafe { core::slice::from_raw_parts(self.fbs[source] as *const u16, LCD_W * LCD_H) };
+        let target_pixels = unsafe { core::slice::from_raw_parts_mut(self.fbs[target] as *mut u16, LCD_W * LCD_H) };
+        if let Err(error) = state.copier.copy(source_pixels, target_pixels) {
+            state.failed = true;
+            return Err(DirectDisplayError::Driver(error));
+        }
+        if BUFFERLESS_TRACE {
+            TRACE_MAX_COPY_US.fetch_max(trace_elapsed_us(started), Ordering::Relaxed);
+        }
+        if let Some(zeiger) = state.zeiger[source].as_ref()
+            && let Err(error) = zeiger.wiederherstellen(target_pixels)
+        {
+            state.failed = true;
+            return Err(DirectDisplayError::Cursor(error));
+        }
+        state.seeded = Some(target);
+        Ok(())
     }
 }
 
@@ -312,10 +347,14 @@ impl DirectFrame {
         if self.zeiger_flip != Some(flip) {
             return Err(DirectDisplayError::CursorNotReady);
         }
+        kern::fenster::mit_direkt_wechsel(|| self.present_locked(display, flip))
+            .map_err(DirectDisplayError::Target)?
+    }
+
+    fn present_locked(&mut self, display: &mut Display, flip: bool) -> Result<(), DirectDisplayError> {
         let mut state = self.shared.frames.lock().map_err(|_| DirectDisplayError::Poisoned)?;
         if state.failed { return Err(DirectDisplayError::Poisoned); }
-        state.frames.frame_complete(refreshes());
-        state.frames.ready_to_submit(self.index).map_err(DirectDisplayError::Ownership)?;
+        state.frames.ready_to_handoff(self.index).map_err(DirectDisplayError::Ownership)?;
         let fb = self.shared.fbs[self.index] as *mut u16;
         let flush_start = DirectTrace::clock();
         // SAFETY: the tracker reserves this driver framebuffer exclusively.
@@ -343,6 +382,18 @@ impl DirectFrame {
         state.flip[self.index] = flip;
         state.zeiger[self.index] = self.zeiger.take();
         self.active = false;
+        let deadline = crate::hw::now_us() + 250_000;
+        let mut timed_out = false;
+        warte_auf_bildwechsel(|| {
+            if state.frames.frame_complete(refreshes()) { return true; }
+            timed_out = crate::hw::now_us() >= deadline;
+            timed_out
+        });
+        if timed_out {
+            state.failed = true;
+            return Err(DirectDisplayError::Driver(EspError::from_infallible::<{ sys::ESP_ERR_TIMEOUT }>()));
+        }
+        self.shared.seed_next(&mut state)?;
         Ok(())
     }
 }
@@ -406,6 +457,26 @@ impl Drop for DirectSnapshot {
 }
 
 impl Display {
+    pub fn benchmark_copy(&mut self) {
+        let report = self.measure_copy().map_err(|error| error.to_string());
+        match &report {
+            Ok(report) => log::info!("LCD framebuffer copy benchmark: {report}"),
+            Err(error) => log::error!("LCD framebuffer copy benchmark failed: {error}"),
+        }
+        if COPY_BENCHMARK_REPORT.set(report).is_err() {
+            log::error!("LCD framebuffer copy benchmark already recorded");
+        }
+    }
+
+    fn measure_copy(&mut self) -> Result<String, EspError> {
+        if FB_COUNT < 2 || self.legacy_used || self.direct.is_some() {
+            return Err(EspError::from_infallible::<{ sys::ESP_ERR_INVALID_STATE }>());
+        }
+        // The DPI driver starts on fb0. Before first acquire, fb1 is private
+        // to this startup measurement; only LCD DMA reads fb0.
+        unsafe { copy_benchmark::measure(self.fbs[0], self.fbs[1]) }
+    }
+
     pub fn new(fill: u16) -> Result<Self, EspError> {
         // SAFETY: Reihenfolge und Werte wie im Board-Support-Paket von
         // Waveshare; Konfigurationen leben bis zum Ende der Aufrufe, Handles
@@ -497,7 +568,7 @@ impl Display {
 
             let d = Self {
                 panel, io, fbs, shown: 0, target: 0, last_switch: 0, prev_switch: 0, brightness: 0,
-                legacy_used: false, direct: None,
+                legacy_used: false, direct: None, strip_copier: None, strip_failed: false,
             };
             #[cfg(not(feature = "waveshare-lcd-x"))]
             let d = {
@@ -580,6 +651,7 @@ impl Display {
 
     pub fn acquire(&mut self) -> *mut u16 {
         assert!(self.direct.is_none(), "legacy acquire after direct mode");
+        assert!(!self.strip_failed, "seeded strip display failed; restart required");
         self.legacy_used = true;
         self.target = (self.shown + 1) % FB_COUNT;
         let prev = self.prev_switch;
@@ -608,6 +680,7 @@ impl Display {
 
     pub fn present(&mut self) -> u32 {
         assert!(self.direct.is_none(), "legacy present after direct mode");
+        assert!(self.strip_copier.is_none(), "seeded strips require confirmed handoff");
         self.legacy_used = true;
         // SAFETY: Der Zeiger ist ein Bildspeicher des Treibers → er schaltet
         // nur um (kein Kopieren, nur Cache-Abgleich).
@@ -628,12 +701,64 @@ impl Display {
         self.last_switch.wrapping_add(1)
     }
 
+    pub fn enable_seeded_strips(&mut self) -> Result<(), EspError> {
+        if FB_COUNT != 2 || self.direct.is_some() || self.legacy_used || self.strip_copier.is_some() {
+            return Err(EspError::from_infallible::<{ sys::ESP_ERR_INVALID_STATE }>());
+        }
+        self.strip_copier = Some(frame_copy::FrameCopy::new()?);
+        Ok(())
+    }
+
+    /// Confirm scanout before copying into the retired front buffer. Drawing
+    /// and benchmark DMA stay excluded until the next backbuffer is initialized.
+    pub fn present_seeded_strips_nach(&mut self, n: u32) -> Result<u32, EspError> {
+        if self.strip_failed || self.strip_copier.is_none() || self.direct.is_some() {
+            return Err(EspError::from_infallible::<{ sys::ESP_ERR_INVALID_STATE }>());
+        }
+        let result = kern::kern_abschnitt(|| kern::fenster::mit_welt(|_| {
+            if n > 1 {
+                let last = self.last_switch;
+                warte_auf_bildwechsel(|| refreshes().wrapping_sub(last) >= n);
+            }
+            let retired = self.shown;
+            if retired == self.target {
+                return Err(EspError::from_infallible::<{ sys::ESP_ERR_INVALID_STATE }>());
+            }
+            // SAFETY: acquire reserved this complete driver-owned framebuffer.
+            unsafe {
+                esp!(sys::esp_lcd_panel_draw_bitmap(
+                    self.panel, 0, 0, LCD_W as i32, LCD_H as i32,
+                    self.fbs[self.target].cast(),
+                ))?;
+            }
+            let submitted = refreshes();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            warte_auf_bildwechsel(|| refreshes().wrapping_sub(submitted) >= 2
+                || std::time::Instant::now() >= deadline);
+            if refreshes().wrapping_sub(submitted) < 2 {
+                return Err(EspError::from_infallible::<{ sys::ESP_ERR_TIMEOUT }>());
+            }
+            self.shown = self.target;
+            self.prev_switch = self.last_switch;
+            self.last_switch = submitted;
+            // SAFETY: two completion callbacks retired the distinct old front.
+            // The main thread owns physical writes; the world lock excludes
+            // rendering and benchmark submission across the complete handoff.
+            let source = unsafe { core::slice::from_raw_parts(self.fbs[self.shown], LCD_W * LCD_H) };
+            let target = unsafe { core::slice::from_raw_parts_mut(self.fbs[retired], LCD_W * LCD_H) };
+            self.strip_copier.as_mut().expect("strip copier enabled").copy(source, target)?;
+            Ok(submitted.wrapping_add(1))
+        }));
+        if result.is_err() { self.strip_failed = true; }
+        result
+    }
+
     /// Direct rendering must be selected before any legacy frame is acquired.
     pub fn enable_direct(&mut self) -> Result<DirectDisplay, DirectDisplayError> {
         if FB_COUNT < 2 {
             return Err(DirectDisplayError::InvalidFramebuffer);
         }
-        if self.legacy_used {
+        if self.legacy_used || self.strip_copier.is_some() {
             return Err(DirectDisplayError::MixedMode);
         }
         if let Some(shared) = self.direct.as_ref() {
@@ -654,7 +779,8 @@ impl Display {
         let shared = Arc::new(DirectShared {
             frames: Mutex::new(DirectTracking {
                 frames: ScanoutFrames::default(), flip: [false; FB_COUNT],
-                zeiger: std::array::from_fn(|_| None), failed: false,
+                zeiger: std::array::from_fn(|_| None), failed: false, seeded: None,
+                copier: frame_copy::FrameCopy::new().map_err(DirectDisplayError::Driver)?,
             }),
             fbs: addresses,
         });

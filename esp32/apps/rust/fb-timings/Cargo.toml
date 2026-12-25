@@ -1,0 +1,8 @@
+[package]
+name = "fb-timings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+esp32os-app = { path = "../esp32os-app" }

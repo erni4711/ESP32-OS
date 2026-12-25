@@ -59,6 +59,12 @@ pub(crate) fn release(owner: u32, pointer: *mut u8) -> bool {
     })
 }
 
+pub(crate) fn owns(owner: u32, pointer: *const u8, length: usize) -> bool {
+    let buffers = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+    buffers.iter().any(|buffer|
+        buffer.owner == owner && buffer.address == pointer as usize && buffer.length == length)
+}
+
 pub(crate) fn process_end(owner: u32) {
     loop {
         let address = {

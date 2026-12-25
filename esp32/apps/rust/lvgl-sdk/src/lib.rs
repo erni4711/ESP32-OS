@@ -56,8 +56,20 @@ unsafe extern "C" {
         width: u32,
         height: u32,
     ) -> i32;
+    fn esp32os_lvgl_scene_value_control(
+        context: *mut NativeContext, screen: *mut c_void, kind: u32,
+        x: i32, y: i32, width: u32, height: u32, color: u32, track: u32, value: i32,
+    ) -> i32;
+    fn esp32os_lvgl_scene_control_preview(
+        context: *mut NativeContext, screen: *mut c_void, slot: u32,
+        x: i32, y: i32, value: i32, label_x: i32, label_y: i32, text: *const u8, text_len: u32,
+    ) -> i32;
     fn esp32os_lvgl_scene_group_present(context: *mut NativeContext, screen: *mut c_void) -> i32;
     fn esp32os_lvgl_scene_group_abort(context: *mut NativeContext, screen: *mut c_void) -> i32;
+    fn esp32os_lvgl_scene_label_text(
+        context: *mut NativeContext, screen: *mut c_void, slot: u32,
+        x: i32, y: i32, text: *const u8, text_len: u32,
+    ) -> i32;
     fn esp32os_lvgl_scene_label(
         context: *mut NativeContext,
         screen: *mut c_void,
@@ -267,6 +279,27 @@ pub struct Screen<'lvgl> {
     _owner: PhantomData<&'lvgl ()>,
 }
 
+pub struct ValueControl {
+    pub x: i16,
+    pub y: i16,
+    pub width: u16,
+    pub height: u16,
+    pub kind: u8,
+    pub color: u32,
+    pub track: u32,
+    pub value: i16,
+}
+
+pub struct ControlPreview<'a> {
+    pub slot: u8,
+    pub x: i16,
+    pub y: i16,
+    pub value: i16,
+    pub label_x: i16,
+    pub label_y: i16,
+    pub text: &'a str,
+}
+
 pub struct LabelBox {
     pub x: i16,
     pub y: i16,
@@ -306,6 +339,26 @@ impl Screen<'_> {
         })
     }
 
+    pub fn scene_value_control(&self, control: ValueControl) -> Result<()> {
+        status(unsafe {
+            esp32os_lvgl_scene_value_control(
+                self.context.as_ptr(), self.object.as_ptr(), u32::from(control.kind),
+                i32::from(control.x), i32::from(control.y), u32::from(control.width), u32::from(control.height),
+                control.color, control.track, i32::from(control.value),
+            )
+        })
+    }
+
+    pub fn scene_control_preview(&self, preview: ControlPreview<'_>) -> Result<()> {
+        status(unsafe {
+            esp32os_lvgl_scene_control_preview(
+                self.context.as_ptr(), self.object.as_ptr(), u32::from(preview.slot),
+                i32::from(preview.x), i32::from(preview.y), i32::from(preview.value),
+                i32::from(preview.label_x), i32::from(preview.label_y), preview.text.as_ptr(), text_length(preview.text)?,
+            )
+        })
+    }
+
     pub fn scene_rect_batch(&self, rects: &[u8]) -> Result<()> {
         let length = u32::try_from(rects.len()).map_err(|_| Error::INVALID)?;
         status(unsafe {
@@ -333,6 +386,15 @@ impl Screen<'_> {
 
     pub fn abort_group(&self) -> Result<()> {
         status(unsafe { esp32os_lvgl_scene_group_abort(self.context.as_ptr(), self.object.as_ptr()) })
+    }
+
+    pub fn scene_label_text(&self, slot: u8, x: i16, y: i16, text: &str) -> Result<()> {
+        status(unsafe {
+            esp32os_lvgl_scene_label_text(
+                self.context.as_ptr(), self.object.as_ptr(), u32::from(slot),
+                i32::from(x), i32::from(y), text.as_ptr(), text_length(text)?,
+            )
+        })
     }
 
     pub fn scene_label(&self, x: i16, y: i16, color: u32, text: &str) -> Result<()> {

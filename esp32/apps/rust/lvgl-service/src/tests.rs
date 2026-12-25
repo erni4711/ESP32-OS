@@ -25,11 +25,15 @@ struct Mock {
     rectangles: Vec<(usize, i32, i32, u32, u32, u32, u32)>,
     rect_batches: Vec<(usize, Vec<u8>)>,
     group_ops: Vec<(usize, u32, u32)>,
+    label_updates: Vec<(usize, u32, i32, i32, std::string::String)>,
+    control_updates: Vec<(usize, u32, i32, i32, i32)>,
     next_image: usize,
     active: usize,
     next_screen: usize,
     layers: Vec<u32>,
     layer_results: VecDeque<i32>,
+    window_closes: u32,
+    close_status: i32,
     create_status: i32,
 }
 
@@ -53,11 +57,15 @@ static MOCK: Mutex<Mock> = Mutex::new(Mock {
     rectangles: Vec::new(),
     rect_batches: Vec::new(),
     group_ops: Vec::new(),
+    label_updates: Vec::new(),
+    control_updates: Vec::new(),
     next_image: 0,
     active: 0,
     next_screen: 0,
     layers: Vec::new(),
     layer_results: VecDeque::new(),
+    window_closes: 0,
+    close_status: 0,
     create_status: 0,
 });
 
@@ -138,6 +146,7 @@ unsafe extern "C" fn interface(id: u32, version: u32, output: *mut *const c_void
     let pointer = match (id, version) {
         (esp32os_app::CAP_IPC, 4) => core::ptr::from_ref(&IPC).cast(),
         (esp32os_app::CAP_PROCESS, 1) => core::ptr::from_ref(&PROCESS).cast(),
+        (esp32os_app::CAP_PROCESS, 2) => core::ptr::from_ref(&PROCESS_V2).cast(),
         _ => return Error::UNSUPPORTED.0,
     };
     unsafe { output.write(pointer) };
@@ -156,6 +165,21 @@ static PROCESS: raw::ProcessV1 = raw::ProcessV1 {
     launch,
     status,
     window_layer,
+};
+unsafe extern "C" fn close_window() -> i32 {
+    let mut mock = MOCK.lock().unwrap();
+    mock.window_closes += 1;
+    mock.close_status
+}
+static PROCESS_V2: raw::ProcessV2 = raw::ProcessV2 {
+    base: raw::ProcessV1 {
+        version: 2,
+        struct_size: core::mem::size_of::<raw::ProcessV2>() as u32,
+        launch,
+        status,
+        window_layer,
+    },
+    close_window,
 };
 unsafe extern "C" fn window(_: i32, _: i32, _: u32, _: u32, _: *const u8, _: u32) -> i32 {
     0
@@ -336,6 +360,26 @@ unsafe extern "C" fn esp32os_lvgl_scene_label_box(
     0
 }
 #[unsafe(no_mangle)]
+unsafe extern "C" fn esp32os_lvgl_scene_label_text(
+    _: *mut c_void, screen: *mut c_void, slot: u32, x: i32, y: i32, text: *const u8, len: u32,
+) -> i32 {
+    let text = unsafe { core::slice::from_raw_parts(text, len as usize) };
+    MOCK.lock().unwrap().label_updates.push((screen as usize, slot, x, y, std::str::from_utf8(text).unwrap().into()));
+    0
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn esp32os_lvgl_scene_value_control(
+    _: *mut c_void, _: *mut c_void, _: u32, _: i32, _: i32, _: u32, _: u32, _: u32, _: u32, _: i32,
+) -> i32 { 0 }
+#[unsafe(no_mangle)]
+unsafe extern "C" fn esp32os_lvgl_scene_control_preview(
+    context: *mut c_void, screen: *mut c_void, slot: u32, x: i32, y: i32, value: i32,
+    label_x: i32, label_y: i32, text: *const u8, len: u32,
+) -> i32 {
+    MOCK.lock().unwrap().control_updates.push((screen as usize, slot, x, y, value));
+    unsafe { esp32os_lvgl_scene_label_text(context, screen, slot, label_x, label_y, text, len) }
+}
+#[unsafe(no_mangle)]
 unsafe extern "C" fn esp32os_lvgl_scene_button(
     _: *mut c_void,
     _: *mut c_void,
@@ -450,6 +494,29 @@ fn message(peer: u32, request_id: u32, payload: &[u8]) -> (IpcMessage, Vec<u8>) 
 }
 
 #[test]
+fn pointer_stream_suppresses_idle_samples_and_never_transfers_a_held_gesture() {
+    let mut tracker = PointerTracker::default();
+    let sample = |x, buttons| raw::Event { kind: EVENT_POINTER, x, y: -7, buttons, ..raw::Event::default() };
+    let expected = |phase, x, buttons| Some(ServiceEvent::Pointer { phase, x, y: -7, buttons });
+    assert_eq!(tracker.next(sample(10, 0), Some(1)), None);
+    assert_eq!(tracker.next(sample(10, 1), Some(1)), expected(wire::PointerPhase::Press, 10, 1));
+    assert_eq!(tracker.next(sample(10, 1), Some(1)), None);
+    assert_eq!(tracker.next(raw::Event::default(), Some(1)), None);
+    assert_eq!(tracker.next(sample(20, 1), Some(1)), expected(wire::PointerPhase::Move, 20, 1));
+    assert_eq!(tracker.next(sample(21, 0), Some(1)), expected(wire::PointerPhase::Release, 21, 0));
+    assert_eq!(tracker.next(sample(21, 0), Some(1)), None);
+    assert_eq!(tracker.next(sample(10, 1), Some(1)), expected(wire::PointerPhase::Press, 10, 1));
+    assert_eq!(tracker.next(sample(20, 1), Some(2)), None);
+    assert_eq!(tracker.next(sample(21, 0), Some(1)), None);
+    assert_eq!(tracker.next(sample(30, 1), None), None);
+    assert_eq!(tracker.next(sample(31, 1), Some(1)), None);
+    assert_eq!(tracker.next(sample(32, 0), Some(1)), None);
+    assert_eq!(tracker.next(sample(40, 1), Some(1)), expected(wire::PointerPhase::Press, 40, 1));
+    assert_eq!(tracker.next(raw::Event::default(), None), None);
+    assert_eq!(tracker.next(sample(41, 0), Some(1)), None);
+}
+
+#[test]
 fn clients_keep_independent_screens_and_restore_focus_after_exit() {
     *MOCK.lock().unwrap() = Mock::default();
     let app = unsafe { App::from_raw(&API.font.base) }.unwrap();
@@ -475,10 +542,21 @@ fn clients_keep_independent_screens_and_restore_focus_after_exit() {
     assert_eq!(mock.watched, [1, 2]);
     assert_eq!(mock.unwatched, [1]);
     assert_eq!(mock.screens, [1, 2, 1]);
-    assert_eq!(mock.layers, [1, 1, 0]);
+    assert_eq!(mock.layers, [1, 1]);
+    assert_eq!(mock.window_closes, 1);
     assert_eq!(mock.text, [(1, "42".into()), (2, "77".into())]);
     assert_eq!(mock.events, [(2, wire::ServiceEvent::Click(99))]);
     assert_eq!(mock.replies, [(1, 1, 0), (2, 1, 0), (1, 2, 0), (2, 2, 0), (3, 1, INVALID), (1, 3, 0)]);
+    drop(mock);
+
+    *MOCK.lock().unwrap() = Mock::default();
+    MOCK.lock().unwrap().messages.push_back((
+        IpcMessage { kind: IPC_PEER_EXIT, peer: 1, ..IpcMessage::default() }, Vec::new(),
+    ));
+    serve_sessions(&app, &ipc, first, UiKind::Demo, "Demo").unwrap();
+    let mock = MOCK.lock().unwrap();
+    assert_eq!(mock.window_closes, 1);
+    assert!(mock.unwatched.is_empty());
     drop(mock);
 
     *MOCK.lock().unwrap() = Mock::default();
@@ -761,7 +839,8 @@ fn clients_keep_independent_screens_and_restore_focus_after_exit() {
     }
     serve_sessions(&app, &ipc, first, UiKind::Demo, "Demo").unwrap();
     let mock = MOCK.lock().unwrap();
-    assert_eq!(mock.layers, [1, 1, 0]);
+    assert_eq!(mock.layers, [1, 1]);
+    assert_eq!(mock.window_closes, 1);
     assert_eq!(mock.screens, [1, 2, 1]);
     assert_eq!(mock.unwatched, [2, 1]);
     assert_eq!(mock.replies, [(1, 1, 0), (2, 1, Error::INVALID.0), (1, 2, 0)]);
@@ -771,7 +850,8 @@ fn clients_keep_independent_screens_and_restore_focus_after_exit() {
     MOCK.lock().unwrap().layer_results.extend([Error::INVALID.0, 0]);
     serve_sessions(&app, &ipc, first, UiKind::Demo, "Demo").unwrap();
     let mock = MOCK.lock().unwrap();
-    assert_eq!(mock.layers, [1, 0]);
+    assert_eq!(mock.layers, [1]);
+    assert_eq!(mock.window_closes, 1);
     assert_eq!(mock.unwatched, [1]);
     assert_eq!(mock.replies, [(1, 1, Error::INVALID.0)]);
     drop(mock);
@@ -814,19 +894,54 @@ fn clients_keep_independent_screens_and_restore_focus_after_exit() {
     drop(mock);
 
     *MOCK.lock().unwrap() = Mock::default();
+    let enable_pointer = wire::encode_scene_pointer_events(&mut bytes, true).unwrap().to_vec();
+    let disable_pointer = wire::encode_scene_pointer_events(&mut bytes, false).unwrap().to_vec();
+    let update_control = wire::encode_scene_control_preview(&mut bytes, wire::ControlPreview {
+        slot: wire::SCENE_ROOT, x: 40, y: 20, value: 500, label_x: 8, label_y: 150, text: "Preview 21",
+    }).unwrap().to_vec();
+    {
+        let mut mock = MOCK.lock().unwrap();
+        let sample = |x, buttons| raw::Event { kind: EVENT_POINTER, x, y: 80, buttons, ..raw::Event::default() };
+        mock.ui_events.extend([
+            raw::Event::default(), sample(10, 1), sample(20, 1), sample(20, 1), sample(30, 0),
+            sample(40, 1), sample(40, 0),
+        ]);
+        mock.clicks.extend([None, None, None, None, Some(99), None, None, None]);
+        mock.messages.extend([
+            message(1, 2, &enable_pointer), message(1, 3, &update_control), message(1, 4, &label),
+            message(1, 5, &label), message(1, 6, &disable_pointer), message(1, 7, &label), message(1, 8, &close),
+        ]);
+    }
+    serve_sessions(&app, &ipc, first, UiKind::Scene, "Scene").unwrap();
+    let mock = MOCK.lock().unwrap();
+    assert_eq!(mock.events, [
+        (1, ServiceEvent::Pointer { phase: wire::PointerPhase::Press, x: 10, y: 80, buttons: 1 }),
+        (1, ServiceEvent::Pointer { phase: wire::PointerPhase::Move, x: 20, y: 80, buttons: 1 }),
+        (1, ServiceEvent::Pointer { phase: wire::PointerPhase::Release, x: 30, y: 80, buttons: 0 }),
+        (1, ServiceEvent::Click(99)),
+    ]);
+    assert!(mock.replies.iter().all(|(_, _, status)| *status == 0));
+    assert_eq!(mock.label_updates, [(1, u32::from(wire::SCENE_ROOT), 8, 150, "Preview 21".into())]);
+    assert_eq!(mock.control_updates, [(1, u32::from(wire::SCENE_ROOT), 40, 20, 500)]);
+    drop(mock);
+
+    *MOCK.lock().unwrap() = Mock::default();
     MOCK.lock().unwrap().create_status = Error::INVALID.0;
     serve_sessions(&app, &ipc, first, UiKind::Demo, "Demo").unwrap();
     let mock = MOCK.lock().unwrap();
-    assert_eq!(mock.layers, [0]);
+    assert!(mock.layers.is_empty());
+    assert_eq!(mock.window_closes, 1);
     assert_eq!(mock.replies, [(1, 1, Error::INVALID.0)]);
     drop(mock);
 
     *MOCK.lock().unwrap() = Mock::default();
     {
         let mut mock = MOCK.lock().unwrap();
-        mock.layer_results.extend([0, Error::INVALID.0]);
+        mock.close_status = Error::INVALID.0;
         mock.messages.push_back(message(1, 2, &close));
     }
     assert_eq!(serve_sessions(&app, &ipc, first, UiKind::Demo, "Demo"), Err(Error::INVALID));
-    assert_eq!(MOCK.lock().unwrap().layers, [1, 0]);
+    let mock = MOCK.lock().unwrap();
+    assert_eq!(mock.layers, [1]);
+    assert_eq!(mock.window_closes, 1);
 }

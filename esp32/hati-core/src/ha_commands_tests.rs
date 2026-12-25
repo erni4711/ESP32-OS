@@ -23,6 +23,9 @@ fn typed_commands_round_trip_and_client_returns_assigned_id() {
         ("climate.room", Command::ClimateTemperature(21.5)),
         ("climate.room", Command::ClimateRange { low: 18.0, high: 22.0 }),
         ("climate.room", Command::ClimateMode("heat_cool".to_string())),
+        ("media_player.room", Command::MediaVolume(0)),
+        ("media_player.room", Command::MediaVolume(55)),
+        ("media_player.room", Command::MediaVolume(100)),
     ];
     for (entity, command) in commands {
         let mut frame = [0; MAX_FRAME];
@@ -41,6 +44,8 @@ fn rejects_malformed_parameters_and_incompatible_entities() {
     let mut frame = [0; MAX_FRAME];
     assert_eq!(encode(1, "switch.room", &Command::Light(LightCommand::Brightness(50)), &mut frame), None);
     assert_eq!(encode(1, "climate.room", &Command::ClimateTemperature(f64::NAN), &mut frame), None);
+    assert_eq!(encode(1, "media_player.room", &Command::MediaVolume(101), &mut frame), None);
+    assert_eq!(encode(1, "light.room", &Command::MediaVolume(50), &mut frame), None);
     assert_eq!(encode(1, "light.room", &Command::Light(LightCommand::Brightness(0)), &mut frame), None);
     assert_eq!(encode(0, "light.room", &Command::Light(LightCommand::TurnOn), &mut frame), None);
     assert_eq!(decode(&[VERSION, SEND, 0, 20]), Err(DecodeError::Invalid));

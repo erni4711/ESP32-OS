@@ -22,6 +22,7 @@ pub fn encode(epoch: u64, entity: &str, command: &Command, output: &mut [u8]) ->
         Command::ClimateTemperature(_) => (6, 8),
         Command::ClimateRange { .. } => (7, 16),
         Command::ClimateMode(mode) => (8, mode.len()),
+        Command::MediaVolume(_) => (9, 1),
     };
     let length = 12usize.checked_add(entity.len())?.checked_add(parameter_len)?;
     if length > MAX_FRAME {
@@ -42,6 +43,7 @@ pub fn encode(epoch: u64, entity: &str, command: &Command, output: &mut [u8]) ->
             parameters[8..].copy_from_slice(&high.to_le_bytes());
         }
         Command::ClimateMode(mode) => parameters.copy_from_slice(mode.as_bytes()),
+        Command::MediaVolume(value) => parameters[0] = *value,
         _ => {}
     }
     Some(length)
@@ -76,6 +78,7 @@ pub fn decode(frame: &[u8]) -> Result<(u64, &str, Command), DecodeError> {
         }
         4 if parameter.len() == 3 => Command::Light(LightCommand::Rgb(parameter[0], parameter[1], parameter[2])),
         5 if parameter.is_empty() => Command::SceneRun,
+        9 if parameter.len() == 1 => Command::MediaVolume(parameter[0]),
         6 if parameter.len() == 8 => Command::ClimateTemperature(f64::from_le_bytes(parameter.try_into().map_err(|_| DecodeError::Invalid)?)),
         7 if parameter.len() == 16 => Command::ClimateRange {
             low: f64::from_le_bytes(parameter[..8].try_into().map_err(|_| DecodeError::Invalid)?),

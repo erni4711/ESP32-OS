@@ -32,6 +32,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fb-timings"
+version = "0.1.0"
+dependencies = [
+ "esp32os-app",
+]
+
+[[package]]
 name = "hati-admin"
 version = "0.1.0"
 dependencies = [

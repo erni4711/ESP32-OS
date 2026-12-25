@@ -427,6 +427,18 @@ pub fn mit_direkt_ziel<R>(pixel: &mut [u16], flip: bool, f: impl FnOnce(&DirektZ
     Ok(ergebnis)
 }
 
+/// Serializes a display handoff against kernel framebuffer users. No drawing
+/// target may be exposed; `f` must not reenter the world mutex. Interrupts stay enabled.
+pub fn mit_direkt_wechsel<R>(f: impl FnOnce() -> R) -> Result<R, DirektZielFehler> {
+    crate::prozess::kern_abschnitt(|| {
+        let guard = welt();
+        let w = guard.as_ref().ok_or(DirektZielFehler::NichtAktiv)?;
+        if !w.direkt_redraw_aktiv { return Err(DirektZielFehler::NichtAktiv); }
+        if w.direkt_ziel.is_some() { return Err(DirektZielFehler::BereitsBelegt); }
+        Ok(f())
+    })
+}
+
 /// Keeps an experimental single-framebuffer target registered until dropped.
 pub struct EinzelbildWache {
     _privat: (),

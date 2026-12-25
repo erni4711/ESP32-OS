@@ -535,6 +535,30 @@ pub fn palettenbild(data: &[u8], ecx: u32, edx: u32, bpp: u32, palette: &[u32], 
     mit_fenster(|z| z.bild(data, hoch(ecx), tief(ecx), hoch(edx), tief(edx), bpp, palette, ebp));
 }
 
+pub(crate) fn rgb565_present(data: &[u8], width: i32, height: i32, dirty: Clip) -> Result<(), i32> {
+    mit_faden(|world, slot| {
+        if world.einzelbild.is_some() {
+            return Err(crate::native::UNSUPPORTED);
+        }
+        let window = world.slots[slot].as_ref().and_then(|thread| thread.fenster.as_ref())
+            .ok_or(crate::native::INVALID_APP)?;
+        if (window.w, window.h) != (width, height) || window.stil != 1 {
+            return Err(crate::native::INVALID_APP);
+        }
+        Ok(())
+    }).ok_or(crate::native::INVALID_APP)??;
+    // One world-lock acquisition keeps all dirty pixels in the same scanout target.
+    mit_fenster(|drawing| {
+        let clip = drawing.clip;
+        drawing.clip = clip.schnitt(Clip {
+            x0: drawing.ox + dirty.x0, y0: drawing.oy + dirty.y0,
+            x1: drawing.ox + dirty.x1, y1: drawing.oy + dirty.y1,
+        });
+        drawing.bild(data, width, height, 0, 0, 16, &[], 0);
+        drawing.clip = clip;
+    }).ok_or(crate::native::INVALID_APP)
+}
+
 /// Funktion 73 (ROP 0): `p` = [zx, zy, zw, zh, qx, qy, qw, qh], Quelle 32 bpp.
 pub fn blit(ebx: u32, p: [i32; 8], data: &[u8], zeile: usize) {
     let transparent = ebx & 0x20 != 0;
@@ -2015,8 +2039,11 @@ pub fn einzelbild_ausgeben<E>(
     }))
 }
 
+/// With `grundiert`, the destination must contain the last complete frame.
+/// Only strips intersecting dirty rectangles are then recomposed.
 pub fn streifen_ausgeben<E>(
     streifen: &mut Puffer,
+    grundiert: bool,
     mut ausgabe: impl FnMut(usize, &Puffer) -> Result<(), E>,
 ) -> Result<bool, E> {
     kern_abschnitt(|| {
@@ -2027,15 +2054,23 @@ pub fn streifen_ausgeben<E>(
                 return Ok(false);
             }
             let hoehe = streifen.h;
+            let mut gezeichnet = false;
             for y in (0..w.h as usize).step_by(hoehe) {
+                if grundiert && !w.schmutz.iter().any(|r| {
+                    !r.leer() && r.x0 < w.w && r.x1 > 0
+                        && r.y0 < (y + hoehe).min(w.h as usize) as i32 && r.y1 > y as i32
+                }) {
+                    continue;
+                }
                 streifen.h = hoehe.min(w.h as usize - y);
                 w.komponieren_streifen(streifen, y);
                 let ergebnis = ausgabe(y, streifen);
                 streifen.h = hoehe;
                 ergebnis?;
+                gezeichnet = true;
             }
             w.schmutz.clear();
-            Ok(true)
+            Ok(gezeichnet)
         })
     })
 }

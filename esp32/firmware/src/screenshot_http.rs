@@ -31,7 +31,7 @@ fn serve(ip: [u8; 4]) -> Result<(), String> {
         ctrl_port: 32769,
         max_sessions: 1,
         max_open_sockets: 2,
-        max_uri_handlers: 2,
+        max_uri_handlers: if crate::display::COPY_BENCHMARK { 3 } else { 2 },
         stack_size: 16 * 1024,
         task_caps: esp_idf_svc::sys::MALLOC_CAP_SPIRAM | esp_idf_svc::sys::MALLOC_CAP_8BIT,
         session_timeout: Duration::from_secs(30),
@@ -40,6 +40,10 @@ fn serve(ip: [u8; 4]) -> Result<(), String> {
     let mut server = EspHttpServer::new(&configuration).map_err(|error| error.to_string())?;
     server.fn_handler("/screenshot", Method::Get, screenshot).map_err(|error| error.to_string())?;
     server.fn_handler("/screenshot.png", Method::Get, screenshot).map_err(|error| error.to_string())?;
+    if crate::display::COPY_BENCHMARK {
+        server.fn_handler("/framebuffer-copy-benchmark", Method::Get, copy_benchmark)
+            .map_err(|error| error.to_string())?;
+    }
     log::warn!("Screenshot HTTP: unauthenticated screenshots enabled on port 80");
     loop {
         std::thread::sleep(Duration::from_secs(2));
@@ -49,6 +53,26 @@ fn serve(ip: [u8; 4]) -> Result<(), String> {
             return Ok(());
         }
     }
+}
+
+fn copy_benchmark(request: Request<&mut EspHttpConnection<'_>>) -> Result<(), String> {
+    let (status, reason, content_type, report) = match crate::display::copy_benchmark_report() {
+        Some(Ok(report)) => (200, "OK", "application/json", report.as_str()),
+        Some(Err(error)) => (500, "Internal Server Error", "text/plain", error.as_str()),
+        None => (503, "Service Unavailable", "text/plain", "Framebuffer copy benchmark has not completed"),
+    };
+    let mut response = request
+        .into_response(status, Some(reason), &[("Content-Type", content_type), ("Cache-Control", "no-store")])
+        .map_err(|error| error.to_string())?;
+    let mut data = report.as_bytes();
+    while !data.is_empty() {
+        let written = response.write(data).map_err(|error| error.to_string())?;
+        if written == 0 {
+            return Err("Framebuffer benchmark HTTP: zero-byte write".into());
+        }
+        data = &data[written..];
+    }
+    Ok(())
 }
 
 fn screenshot(request: Request<&mut EspHttpConnection<'_>>) -> Result<(), String> {

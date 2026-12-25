@@ -58,7 +58,7 @@ pub fn run(app: &App<'_>, _arguments: &str) -> Result<()> {
                 return Ok(());
             }
             Some(Event::Click(id)) => id,
-            Some(Event::Touch) | None => continue,
+            Some(Event::Touch | Event::Pointer { .. }) | None => continue,
         };
         if !choosing && event == CLOSE {
             ui.service.close()?;

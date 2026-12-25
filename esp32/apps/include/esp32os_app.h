@@ -36,6 +36,7 @@ extern "C" {
 #define ESP32OS_CAP_IMAGE_BUFFER 18u
 #define ESP32OS_CAP_HARDWARE_JPEG 19u
 #define ESP32OS_CAP_SINGLE_FRAMEBUFFER 20u
+#define ESP32OS_CAP_FRAME_COPY_BENCHMARK 21u
 #define ESP32OS_CAP_HTTPS_LISTENER 13u
 #define ESP32OS_CAP_SD_MEDIA 14u
 #define ESP32OS_CAP_TEMP_MEDIA 15u
@@ -322,6 +323,15 @@ typedef struct esp32os_rgb565_v1 {
                     const void *pixels, uint32_t length);
 } esp32os_rgb565_v1;
 
+/* Commit dirty pixels from a complete, window-sized process-owned image buffer.
+ * The buffer must remain unchanged until present returns. Single-scanout mode
+ * is unsupported; v1 strip drawing remains available to existing applications. */
+typedef struct esp32os_rgb565_v2 {
+    esp32os_rgb565_v1 base;
+    int32_t (*present)(uint32_t width, uint32_t height, const void *pixels, uint32_t length,
+                      int32_t x, int32_t y, uint32_t dirty_width, uint32_t dirty_height);
+} esp32os_rgb565_v2;
+
 /* Process-owned image buffers; automatically reclaimed on process exit. */
 typedef struct esp32os_image_buffer_v1 {
     uint32_t version;
@@ -336,6 +346,17 @@ typedef struct esp32os_hardware_jpeg_v1 {
     int32_t (*decode)(const void *bytes, uint32_t length, uint32_t *pixels,
                       uint32_t count, uint32_t width, uint32_t height);
 } esp32os_hardware_jpeg_v1;
+
+typedef struct esp32os_frame_copy_timings {
+    uint32_t width, height, bytes, samples, verified_copies;
+    uint32_t copy_us[3], cache_us[3], ready_us[3];
+} esp32os_frame_copy_timings;
+
+typedef struct esp32os_frame_copy_benchmark_v1 {
+    uint32_t version, struct_size;
+    /* Methods: 0 CPU, 1 PPA SRM, 2 AXI-GDMA, 3 DMA2D. Statistics: min/median/max. */
+    int32_t (*measure)(uint32_t method, esp32os_frame_copy_timings *timings);
+} esp32os_frame_copy_benchmark_v1;
 
 typedef struct esp32os_audio_v2 {
     uint32_t version;
@@ -373,6 +394,11 @@ typedef struct esp32os_process_v1 {
     int32_t (*status)(uint32_t pid);
     int32_t (*window_layer)(uint32_t foreground);
 } esp32os_process_v1;
+
+typedef struct esp32os_process_v2 {
+    esp32os_process_v1 base;
+    int32_t (*close_window)(void);
+} esp32os_process_v2;
 
 typedef struct esp32os_font_info {
     uint32_t size, height, format;
@@ -476,10 +502,13 @@ static_assert(ESP32OS_APP_BASE_API_SIZE == 52 && ESP32OS_APP_FONT_API_SIZE == 64
               sizeof(esp32os_named_storage_v1) == 24 && sizeof(esp32os_named_settings_v1) == 16 &&
               sizeof(esp32os_sd_media_v1) == 28 && sizeof(esp32os_temp_media_v1) == 28 &&
               sizeof(esp32os_device_v1) == 16 && sizeof(esp32os_rgb565_v1) == 12 &&
+              sizeof(esp32os_rgb565_v2) == 16 &&
               sizeof(esp32os_audio_v2) == 12 &&
               sizeof(esp32os_audio_v3) == 16 && sizeof(esp32os_audio_v4) == 20 &&
               sizeof(esp32os_partial_redraw_v1) == 12 && sizeof(esp32os_single_framebuffer_v1) == 12 && sizeof(esp32os_image_buffer_v1) == 16 && sizeof(esp32os_hardware_jpeg_v1) == 12 &&
+              sizeof(esp32os_frame_copy_benchmark_v1) == 12 && sizeof(esp32os_frame_copy_timings) == 56 &&
               sizeof(esp32os_process_v1) == 20 &&
+              sizeof(esp32os_process_v2) == 24 &&
               sizeof(esp32os_clock_v2) == 16 && sizeof(esp32os_text_websocket_v1) == 24 &&
               sizeof(esp32os_font_glyph) == 20 && sizeof(esp32os_font_metrics_v2) == 24 &&
               sizeof(esp32os_text_websocket_v2) == 36 && sizeof(esp32os_text_websocket_v3) == 40 &&
@@ -499,10 +528,13 @@ _Static_assert(ESP32OS_APP_BASE_API_SIZE == 52 && ESP32OS_APP_FONT_API_SIZE == 6
                sizeof(esp32os_named_storage_v1) == 24 && sizeof(esp32os_named_settings_v1) == 16 &&
                sizeof(esp32os_sd_media_v1) == 28 && sizeof(esp32os_temp_media_v1) == 28 &&
                sizeof(esp32os_device_v1) == 16 && sizeof(esp32os_rgb565_v1) == 12 &&
+               sizeof(esp32os_rgb565_v2) == 16 &&
                sizeof(esp32os_audio_v2) == 12 &&
                sizeof(esp32os_audio_v3) == 16 && sizeof(esp32os_audio_v4) == 20 &&
                sizeof(esp32os_partial_redraw_v1) == 12 && sizeof(esp32os_single_framebuffer_v1) == 12 && sizeof(esp32os_image_buffer_v1) == 16 && sizeof(esp32os_hardware_jpeg_v1) == 12 &&
+               sizeof(esp32os_frame_copy_benchmark_v1) == 12 && sizeof(esp32os_frame_copy_timings) == 56 &&
                sizeof(esp32os_process_v1) == 20 &&
+               sizeof(esp32os_process_v2) == 24 &&
                sizeof(esp32os_clock_v2) == 16 && sizeof(esp32os_text_websocket_v1) == 24 &&
                sizeof(esp32os_font_glyph) == 20 && sizeof(esp32os_font_metrics_v2) == 24 &&
                sizeof(esp32os_text_websocket_v2) == 36 && sizeof(esp32os_text_websocket_v3) == 40 &&

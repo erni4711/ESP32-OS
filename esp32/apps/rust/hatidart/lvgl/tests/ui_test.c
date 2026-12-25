@@ -101,6 +101,42 @@ static void test_display(int32_t width, int32_t height, const char *image)
     lv_mem_monitor_t memory;
     lv_mem_monitor(&memory);
     assert(memory.free_size > 0);
+    lv_area_t board_area;
+    lv_obj_get_coords(ui->board, &board_area);
+    int32_t board_radius = lv_area_get_width(&board_area) / 2;
+    int32_t board_cx = board_area.x1 + board_radius;
+    int32_t board_cy = board_area.y1 + board_radius;
+    for (int multiplier = 1; multiplier <= 3; ++multiplier) {
+        state.multiplier = (uint8_t) multiplier;
+        assert(hatidart_ui_update(ui, &state) == 0);
+        render();
+        for (int ring = 2; ring <= 3; ++ring) {
+            int32_t radius = board_radius * (ring == 2 ? 72 : 43) / 100;
+            uint32_t red = multiplier == ring ? 0xB02F36 : 0x67272B;
+            uint32_t green = multiplier == ring ? 0x278057 : 0x20533B;
+            uint16_t red565 = (uint16_t) (((red >> 19) << 11) |
+                                          (((red >> 10) & 63) << 5) | ((red >> 3) & 31));
+            uint16_t green565 = (uint16_t) (((green >> 19) << 11) |
+                                            (((green >> 10) & 63) << 5) | ((green >> 3) & 31));
+            assert(pixels[(board_cy - radius) * width + board_cx] == red565);
+            assert(pixels[(board_cy - radius * 951 / 1000) * width +
+                          board_cx + radius * 309 / 1000] == green565);
+        }
+        int32_t radius = board_radius * 60 / 100;
+        uint32_t dark = 0x252A2D;
+        uint16_t dark565 = (uint16_t) (((dark >> 19) << 11) |
+                                       (((dark >> 10) & 63) << 5) | ((dark >> 3) & 31));
+        assert(pixels[(board_cy - radius) * width + board_cx] == dark565);
+    }
+    state.multiplier = 1;
+    assert(hatidart_ui_update(ui, &state) == 0);
+    render();
+    assert(strcmp(lv_label_get_text(ui->visit), "THIS VISIT") == 0);
+    for (int i = 0; i < 3; ++i) {
+        char expected[16];
+        snprintf(expected, sizeof(expected), "%d: Empty", i + 1);
+        assert(strcmp(lv_label_get_text(ui->dart_slots[i]), expected) == 0);
+    }
     if (image) {
         FILE *file = fopen(image, "wb");
         assert(file);
@@ -123,7 +159,31 @@ static void test_display(int32_t width, int32_t height, const char *image)
     render();
     assert(flush_count > 0);
     assert(flushed_pixels < (unsigned) (width * height / 2));
-    assert(strcmp(lv_label_get_text(ui->visit), "THIS VISIT\n20  --  --") == 0);
+    assert(strcmp(lv_label_get_text(ui->dart_slots[0]), "1: 20") == 0);
+    assert(strcmp(lv_label_get_text(ui->dart_slots[1]), "2: Empty") == 0);
+    state.dart_count = 3;
+    state.darts[0] = 40;
+    state.darts[1] = 50;
+    state.darts[2] = 60;
+    state.doubles[0] = state.doubles[1] = 1;
+    assert(hatidart_ui_update(ui, &state) == 0);
+    render();
+    assert(strcmp(lv_label_get_text(ui->dart_slots[0]), "1: 40 D") == 0);
+    assert(strcmp(lv_label_get_text(ui->dart_slots[1]), "2: 50 D") == 0);
+    assert(strcmp(lv_label_get_text(ui->dart_slots[2]), "3: 60") == 0);
+    for (int i = 0; i < 3; ++i) {
+        lv_area_t slot, value, notice;
+        lv_obj_get_coords(lv_obj_get_parent(ui->dart_slots[i]), &slot);
+        lv_obj_get_coords(ui->dart_slots[i], &value);
+        lv_obj_get_coords(ui->notice, &notice);
+        assert(value.x1 >= slot.x1 && value.x2 <= slot.x2);
+        assert(value.y1 >= slot.y1 && value.y2 <= slot.y2);
+        assert(slot.y2 < notice.y1);
+    }
+    state.dart_count = 0;
+    assert(hatidart_ui_update(ui, &state) == 0);
+    render();
+    assert(strcmp(lv_label_get_text(ui->dart_slots[0]), "1: Empty") == 0);
 
     uint32_t id = 0;
     const uint32_t values[] = {20, 1, 18, 4, 13, 6, 10, 15, 2, 17,
@@ -131,6 +191,7 @@ static void test_display(int32_t width, int32_t height, const char *image)
     for (int i = 0; i < 20; ++i) {
         tap(indev, lv_obj_get_child(ui->board, i));
         assert(hatidart_ui_take_click(ui, &id) == 1 && id == 100 + values[i]);
+        assert(hatidart_ui_update(ui, &state) == 0);
     }
     tap(indev, ui->bull);
     assert(hatidart_ui_take_click(ui, &id) == 1 && id == 125);
@@ -141,6 +202,95 @@ static void test_display(int32_t width, int32_t height, const char *image)
     render();
     assert(flush_count > 0 && flushed_pixels < (unsigned) (width * height * 9 / 10));
     assert(strcmp(lv_label_get_text(lv_obj_get_child(ui->bull, 0)), "50") == 0);
+
+    const uint16_t gold565 = (uint16_t) (((GOLD >> 19) << 11) |
+                                         (((GOLD >> 10) & 63) << 5) | ((GOLD >> 3) & 31));
+    for (int multiplier = 1; multiplier <= 3; ++multiplier) {
+        state.dart_count = 0;
+        state.multiplier = (uint8_t) multiplier;
+        assert(hatidart_ui_update(ui, &state) == 0);
+        render();
+        tap(indev, lv_obj_get_child(ui->board, 0));
+        assert(hatidart_ui_take_click(ui, &id) == 1 && id == 120);
+        state.dart_count = 1;
+        state.darts[0] = (uint8_t) (20 * multiplier);
+        state.doubles[0] = multiplier == 2;
+        state.multiplier = 1;
+        assert(hatidart_ui_update(ui, &state) == 0);
+        render();
+        assert(ui->selected_number == 20 && ui->selected_multiplier == multiplier);
+        lv_area_t area;
+        lv_obj_get_coords(ui->board, &area);
+        int32_t r = lv_area_get_width(&area) / 2;
+        int32_t cx = area.x1 + r;
+        int32_t cy = area.y1 + r;
+        const int radii[] = {25, 60, 72, 43};
+        for (int band = 0; band < 4; ++band) {
+            uint16_t pixel = pixels[(cy - r * radii[band] / 100) * width + cx];
+            assert((pixel == gold565) == (multiplier == (band < 2 ? 1 : band)));
+        }
+        state.multiplier = 3;
+        assert(hatidart_ui_update(ui, &state) == 0);
+        render();
+        assert(ui->selected_number == 20 && ui->selected_multiplier == multiplier);
+        tap(indev, ui->bull);
+        assert(hatidart_ui_take_click(ui, &id) == 1 && id == 125);
+        assert(hatidart_ui_update(ui, &state) == 0);
+        render();
+        assert(ui->selected_number == 20 && ui->selected_multiplier == multiplier);
+        state.multiplier = 1;
+        assert(hatidart_ui_update(ui, &state) == 0);
+        render();
+        tap(indev, lv_obj_get_child(ui->board, 1));
+        assert(hatidart_ui_take_click(ui, &id) == 1 && id == 101);
+        state.dart_count = 2;
+        state.darts[1] = 1;
+        state.doubles[1] = 0;
+        assert(hatidart_ui_update(ui, &state) == 0);
+        render();
+        assert(ui->selected_number == 1 && ui->selected_multiplier == 1);
+        state.dart_count = 1;
+        assert(hatidart_ui_update(ui, &state) == 0);
+        render();
+        assert(ui->selected_number == 0);
+        state.dart_count = 0;
+        assert(hatidart_ui_update(ui, &state) == 0);
+        render();
+        assert(ui->selected_number == 0);
+    }
+    state.multiplier = 2;
+    assert(hatidart_ui_update(ui, &state) == 0);
+    render();
+    tap(indev, ui->bull);
+    assert(hatidart_ui_take_click(ui, &id) == 1 && id == 125);
+    state.dart_count = 1;
+    state.darts[0] = 50;
+    state.doubles[0] = 1;
+    state.multiplier = 1;
+    assert(hatidart_ui_update(ui, &state) == 0);
+    render();
+    assert(ui->selected_number == 25 && ui->selected_multiplier == 2);
+    state.dart_count = 0;
+    assert(hatidart_ui_update(ui, &state) == 0);
+    render();
+    assert(ui->selected_number == 0);
+
+    tap(indev, ui->multipliers[1]);
+    tap(indev, lv_obj_get_child(ui->board, 0));
+    assert(hatidart_ui_take_click(ui, &id) == 1 && id == 12);
+    assert(hatidart_ui_take_click(ui, &id) == 1 && id == 120);
+    state.multiplier = 2;
+    assert(hatidart_ui_update(ui, &state) == 0);
+    state.multiplier = 1;
+    state.dart_count = 1;
+    state.darts[0] = 40;
+    state.doubles[0] = 1;
+    assert(hatidart_ui_update(ui, &state) == 0);
+    render();
+    assert(ui->selected_number == 20 && ui->selected_multiplier == 2);
+    state.dart_count = 0;
+    assert(hatidart_ui_update(ui, &state) == 0);
+    render();
 
     state.choosing = 1;
     assert(hatidart_ui_update(ui, &state) == 0);

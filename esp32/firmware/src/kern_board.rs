@@ -172,7 +172,7 @@ fn fortsetzen(g: usize) {
 /// WLAN, Kern) – zu knapp für neue Fenster und Notzuteilungen.
 static POOL: std::sync::Mutex<Option<kern::bereichspool::Pool>> = std::sync::Mutex::new(None);
 const POOL_RESERVE: usize = 6 * 1024 * 1024;
-const POOL_MIN: usize = if cfg!(feature = "waveshare-lcd-x") { 2 * 1024 * 1024 } else { 8 * 1024 * 1024 };
+const POOL_MIN: usize = if cfg!(feature = "waveshare-lcd-x") { 4 * 1024 * 1024 } else { 8 * 1024 * 1024 };
 /// So viel grösster freier PSRAM-Block bleibt dem System, wenn ein Bereich
 /// am Pool vorbei aus dem System-Heap kommt.
 const RUECKFALL_RESERVE: usize = 2 * 1024 * 1024;
@@ -213,7 +213,7 @@ pub fn pool_anlegen() {
     };
     let browser_an = desktop::konfig::BROWSER_AKTIV.load(core::sync::atomic::Ordering::Relaxed);
     let groesse = kern::bereichspool::reservierung(block, POOL_RESERVE + extra_reserve, browser_an);
-    // LCD-X reserviert genau 2 MiB; weitere Programmbereiche nutzen den System-Rueckfall.
+    // LCD-X reserviert genau 4 MiB; weitere Programmbereiche nutzen den System-Rueckfall.
     let groesse = if cfg!(feature = "waveshare-lcd-x") { groesse.min(POOL_MIN) } else { groesse };
     if groesse < POOL_MIN {
         log::warn!("Programm-Pool: PSRAM-Block nur {} KB – ohne Pool", block / 1024);

@@ -3,7 +3,9 @@
 
 use esp32os_app::{App, ClockWithSleep, Error, Event, IPC_FAILURE, IPC_REPLY, Ipc, IpcMessage};
 pub use esp32os_lvgl_protocol::LabelBox as LvglLabelBox;
-pub use esp32os_lvgl_protocol::{MAX_RECT_BATCH as LVGL_MAX_RECT_BATCH, Rect as LvglRect};
+pub use esp32os_lvgl_protocol::{MAX_RECT_BATCH as LVGL_MAX_RECT_BATCH, PointerPhase, Rect as LvglRect};
+pub use esp32os_lvgl_protocol::SCENE_ROOT as LVGL_SCENE_ROOT;
+pub use esp32os_lvgl_protocol::{CONTROL_ARC, CONTROL_SLIDER, ControlPreview, ValueControl};
 use hati_core::document_client::Transport;
 
 /// Dispatch other events while a document exchange is pending. Implementations
@@ -121,6 +123,37 @@ impl<'a, E: Events> DocumentTransport<'a, E> {
         request: &[u8],
         response: &mut [u8],
     ) -> Result<usize, ExchangeError> {
+        let id = self.next_id;
+        let result = self.exchange_inner(peer, request, response);
+        // [DEBUG-26touch] Temporary device probe; no request payload is persisted.
+        if let Err(error) = &result
+            && error.cause == Error::TIMEOUT
+        {
+            let words = [
+                peer, id, request.first().copied().map_or(u32::MAX, u32::from),
+                error.cause.0 as u32, error.cancellation.map_or(0, |error| error.0 as u32),
+            ];
+            let mut record = [0; 24];
+            record[..4].copy_from_slice(b"IPT1");
+            for (chunk, word) in record[4..].chunks_exact_mut(4).zip(words) {
+                chunk.copy_from_slice(&word.to_le_bytes());
+            }
+            self.app.log("[DEBUG-26touch] IPC timeout; writing ipc-diagnostic.bin")
+                .map_err(|cause| ExchangeError { cause, cancellation: None })?;
+            if self.app.file_write("ipc-diagnostic.bin", &record) != Ok(record.len()) {
+                self.app.log("[DEBUG-26touch] Failed to save timeout diagnostic; retaining original timeout")
+                    .map_err(|cause| ExchangeError { cause, cancellation: None })?;
+            }
+        }
+        result
+    }
+
+    fn exchange_inner(
+        &mut self,
+        peer: u32,
+        request: &[u8],
+        response: &mut [u8],
+    ) -> Result<usize, ExchangeError> {
         if peer == 0 || response.len() < esp32os_app::IPC_MAX_PAYLOAD || self.next_id == 0 {
             return Err(ExchangeError { cause: Error::INVALID, cancellation: None });
         }
@@ -219,6 +252,9 @@ pub fn lvgl_event(peer: u32, message: IpcMessage, data: &[u8]) -> Result<Option<
         esp32os_lvgl_protocol::ServiceEvent::Touch => {
             Event { kind: esp32os_app::EVENT_POINTER, buttons: 1, ..Event::default() }
         }
+        esp32os_lvgl_protocol::ServiceEvent::Pointer { phase, x, y, buttons } => {
+            Event { kind: esp32os_app::EVENT_POINTER, value: phase as u32, x, y, buttons }
+        }
     };
     Ok(Some(event))
 }
@@ -276,6 +312,45 @@ impl LvglScene {
     pub fn enable_touch<E: Events>(&self, transport: &mut DocumentTransport<'_, E>) -> Result<(), ExchangeError> {
         let mut bytes = [0; 1];
         let request = esp32os_lvgl_protocol::encode_scene_enable_touch(&mut bytes).map_err(|_| invalid_exchange())?;
+        lvgl_exchange(transport, self.peer, request)
+    }
+
+    /// Subscribe to screen-coordinate pointer events. `Event::value` carries
+    /// [`PointerPhase`]; clicks and legacy touch are unchanged.
+    pub fn pointer_events<E: Events>(
+        &self, transport: &mut DocumentTransport<'_, E>, enabled: bool,
+    ) -> Result<(), ExchangeError> {
+        let mut bytes = [0; 2];
+        let request =
+            esp32os_lvgl_protocol::encode_scene_pointer_events(&mut bytes, enabled).map_err(|_| invalid_exchange())?;
+        lvgl_exchange(transport, self.peer, request)
+    }
+
+    pub fn value_control<E: Events>(
+        &self, transport: &mut DocumentTransport<'_, E>, control: ValueControl,
+    ) -> Result<(), ExchangeError> {
+        let mut bytes = [0; 20];
+        let request = esp32os_lvgl_protocol::encode_scene_value_control(&mut bytes, control)
+            .map_err(|_| invalid_exchange())?;
+        lvgl_exchange(transport, self.peer, request)
+    }
+
+    pub fn control_preview<E: Events>(
+        &self, transport: &mut DocumentTransport<'_, E>, preview: ControlPreview<'_>,
+    ) -> Result<(), ExchangeError> {
+        let mut bytes = [0; 268];
+        let request = esp32os_lvgl_protocol::encode_scene_control_preview(&mut bytes, preview)
+            .map_err(|_| invalid_exchange())?;
+        lvgl_exchange(transport, self.peer, request)
+    }
+
+    /// Change one existing label without replacing objects during a held touch.
+    pub fn label_text<E: Events>(
+        &self, transport: &mut DocumentTransport<'_, E>, slot: u8, x: i16, y: i16, text: &str,
+    ) -> Result<(), ExchangeError> {
+        let mut bytes = [0; 262];
+        let request = esp32os_lvgl_protocol::encode_scene_label_text(&mut bytes, slot, x, y, text)
+            .map_err(|_| invalid_exchange())?;
         lvgl_exchange(transport, self.peer, request)
     }
 
@@ -869,6 +944,8 @@ mod tests {
         scene.image_commit(&mut transport).unwrap();
         scene.clear(&mut transport).unwrap();
         scene.rect(&mut transport, -2, 4, 80, 40, 8, 0x123456).unwrap();
+        scene.pointer_events(&mut transport, true).unwrap();
+        scene.pointer_events(&mut transport, false).unwrap();
         scene.close(&mut transport).unwrap();
         transport.unwatch_lvgl_service(lvgl_peer).unwrap();
         assert!(!MOCK.lock().unwrap().as_ref().unwrap().watched_lvgl);
@@ -886,6 +963,21 @@ mod tests {
         assert_eq!(lvgl_event(42, message, event).unwrap(), None);
         let exited = IpcMessage { kind: esp32os_app::IPC_PEER_EXIT, peer: lvgl_peer, ..IpcMessage::default() };
         assert_eq!(lvgl_event(lvgl_peer, exited, &[]), Err(Error::PEER_GONE));
+        for (phase, buttons) in [
+            (esp32os_lvgl_protocol::PointerPhase::Press, 1),
+            (esp32os_lvgl_protocol::PointerPhase::Move, 1),
+            (esp32os_lvgl_protocol::PointerPhase::Release, 0),
+        ] {
+            let mut bytes = [0; esp32os_lvgl_protocol::MAX_EVENT_BYTES];
+            let event = esp32os_lvgl_protocol::ServiceEvent::Pointer { phase, x: -12, y: 799, buttons };
+            let bytes = esp32os_lvgl_protocol::encode_event(&mut bytes, event).unwrap();
+            let message = IpcMessage { length: bytes.len() as u32, ..message };
+            assert_eq!(
+                lvgl_event(lvgl_peer, message, bytes),
+                Ok(Some(Event { kind: esp32os_app::EVENT_POINTER, value: phase as u32, x: -12, y: 799, buttons })),
+            );
+            assert_eq!(lvgl_event(42, message, bytes), Ok(None));
+        }
         {
             use esp32os_lvgl_protocol::{Request, decode_request};
             let state = MOCK.lock().unwrap();
@@ -907,7 +999,9 @@ mod tests {
                 decode_request(&requests[8]),
                 Ok(Request::SceneRect { x: -2, y: 4, width: 80, height: 40, radius: 8, color: 0x123456 })
             );
-            assert_eq!(decode_request(&requests[9]), Ok(Request::Close));
+            assert_eq!(decode_request(&requests[9]), Ok(Request::ScenePointerEvents { enabled: true }));
+            assert_eq!(decode_request(&requests[10]), Ok(Request::ScenePointerEvents { enabled: false }));
+            assert_eq!(decode_request(&requests[11]), Ok(Request::Close));
         }
         assert!(matches!(
             transport.exchange_with_peer(0, b"invalid", &mut response),

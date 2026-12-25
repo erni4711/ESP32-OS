@@ -24,6 +24,7 @@ pub mod bitmap_font;
 mod native_font_cache;
 mod native_image_buffer;
 pub mod native_jpeg;
+pub mod native_frame_copy;
 mod alloc;
 #[cfg(feature = "native-global-heap")]
 mod native_heap;

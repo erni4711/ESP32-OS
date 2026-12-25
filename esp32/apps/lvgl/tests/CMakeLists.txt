@@ -1,0 +1,18 @@
+cmake_minimum_required(VERSION 3.20)
+project(esp32os_lvgl_tests LANGUAGES C)
+
+set(ADAPTER "${CMAKE_CURRENT_LIST_DIR}/..")
+set(LVGL_ROOT "${ADAPTER}/../third_party/lvgl")
+file(GLOB_RECURSE LVGL_SOURCES CONFIGURE_DEPENDS "${LVGL_ROOT}/src/*.c")
+add_library(lvgl STATIC ${LVGL_SOURCES})
+target_compile_definitions(lvgl PUBLIC
+    LV_CONF_INCLUDE_SIMPLE LV_KCONFIG_IGNORE LV_LVGL_H_INCLUDE_SIMPLE ESP32OS_LVGL_COMPACT)
+target_include_directories(lvgl PUBLIC "${LVGL_ROOT}" "${LVGL_ROOT}/src" "${ADAPTER}")
+add_executable(scene_test scene_test.c "${ADAPTER}/esp32os_lvgl.c")
+target_include_directories(scene_test PRIVATE "${ADAPTER}/../include")
+target_link_libraries(scene_test PRIVATE lvgl)
+if(NOT MSVC)
+    target_link_libraries(scene_test PRIVATE m)
+endif()
+enable_testing()
+add_test(NAME scene_test COMMAND scene_test)

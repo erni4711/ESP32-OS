@@ -1,4 +1,4 @@
-use kern::{KernAlloc, ProgrammEintrag, fenster, grafik::Puffer, sys};
+use kern::{KernAlloc, ProgrammEintrag, fenster, grafik::Puffer, native, sys};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -9,6 +9,17 @@ static STEP: AtomicU32 = AtomicU32::new(0);
 fn panel() {
     sys::fenster(7, 5, 0x01000000, 0, Some("panel"));
     sys::einzelbild_anmelden().unwrap();
+    unsafe {
+        let mut table = core::ptr::null();
+        assert_eq!((native::API.get_interface)(native::CAP_RGB565, 2, &mut table), 0);
+        let rgb = &*table.cast::<native::Rgb565InterfaceV2>();
+        assert_eq!((native::API.get_interface)(native::CAP_IMAGE_BUFFER, 1, &mut table), 0);
+        let images = &*table.cast::<native::ImageBufferInterface>();
+        let buffer = (images.allocate)(96);
+        assert!(!buffer.is_null());
+        assert_eq!((rgb.present)(8, 6, buffer.cast(), 96, 0, 0, 8, 6), native::UNSUPPORTED);
+        assert_eq!((images.release)(buffer), 0);
+    }
     STEP.store(1, Ordering::SeqCst);
     while STEP.load(Ordering::SeqCst) != 2 { sys::warte_ereignis_max(1); }
     sys::pixel(1, 2, 0xff0000);

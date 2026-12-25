@@ -125,6 +125,7 @@ enum UiKind {
 struct Session<'a> {
     peer: u32,
     touch: bool,
+    pointer: bool,
     ui: Ui<'a>,
     screen: Screen<'a>,
     frame: Option<Screen<'a>>,
@@ -196,7 +197,7 @@ impl<'a> Sessions<'a> {
         };
         match ui {
             Ok(ui) => {
-                self.items[self.len] = Some(Session { peer, touch: false, ui, screen, frame: None });
+                self.items[self.len] = Some(Session { peer, touch: false, pointer: false, ui, screen, frame: None });
                 self.len += 1;
                 Ok(())
             }
@@ -230,6 +231,45 @@ impl<'a> Sessions<'a> {
     }
 }
 
+#[derive(Default)]
+struct PointerTracker {
+    held: bool,
+    owner: Option<u32>,
+    last: Option<(i32, i32, u32)>,
+}
+
+impl PointerTracker {
+    fn next(&mut self, event: esp32os_app::Event, subscriber: Option<u32>) -> Option<ServiceEvent> {
+        if self.owner != subscriber {
+            self.owner = None;
+        }
+        if event.kind != EVENT_POINTER {
+            return None;
+        }
+        let sample = (event.x, event.y, event.buttons);
+        let down = event.buttons != 0;
+        let phase = if down && !self.held {
+            self.owner = subscriber;
+            Some(wire::PointerPhase::Press)
+        } else if down && self.held && self.last != Some(sample) {
+            Some(wire::PointerPhase::Move)
+        } else if !down && self.held {
+            Some(wire::PointerPhase::Release)
+        } else {
+            None
+        };
+        let output = phase.filter(|_| self.owner.is_some()).map(|phase| ServiceEvent::Pointer {
+            phase, x: event.x, y: event.y, buttons: event.buttons,
+        });
+        self.held = down;
+        self.last = Some(sample);
+        if !down {
+            self.owner = None;
+        }
+        output
+    }
+}
+
 fn serve_sessions(app: &App<'_>, ipc: &Ipc<'_>, first: IpcMessage, kind: UiKind, title: &str) -> Result<()> {
     let process = match app.process() {
         Ok(process) => process,
@@ -241,18 +281,18 @@ fn serve_sessions(app: &App<'_>, ipc: &Ipc<'_>, first: IpcMessage, kind: UiKind,
     let lvgl = match Lvgl::new(app, title, 0) {
         Ok(lvgl) => lvgl,
         Err(error) => {
-            if process.window_layer(false).is_err() {
-                app.log("LVGL service: unable to background window after initialization failed")?;
+            if process.close_window().is_err() {
+                app.log("LVGL service: unable to close window after initialization failed")?;
             }
             reply_status(ipc, first.peer, first.request_id, error.0)?;
             return Ok(());
         }
     };
     let outcome = serve_attached(app, ipc, &lvgl, &process, first, kind);
-    match (outcome, process.window_layer(false)) {
+    match (outcome, process.close_window()) {
         (result, Ok(())) => result,
         (result, Err(error)) => {
-            app.log("LVGL service: unable to background its window")?;
+            app.log("LVGL service: unable to close its window")?;
             Err(result.err().unwrap_or(error))
         }
     }
@@ -280,8 +320,17 @@ fn serve_attached(
     }
 
     let mut pointer_down = false;
+    let mut pointer = PointerTracker::default();
+    #[cfg(not(test))]
+    let mut probe = InputProbe::new(app)?;
     while sessions.len != 0 {
-        let event = lvgl.run_once(20)?;
+        #[cfg(not(test))]
+        let run_start = probe.clock.monotonic_ns();
+        let result = lvgl.run_once(20);
+        #[cfg(not(test))]
+        probe.observe(app, run_start, &result, sessions.len)?;
+        let event = result?;
+        let pointer_event = pointer.next(event, sessions.active().filter(|session| session.pointer).map(|s| s.peer));
         let touch = event.kind == EVENT_POINTER && event.buttons == 0 && pointer_down;
         if event.kind == EVENT_POINTER {
             pointer_down = event.buttons != 0;
@@ -298,10 +347,13 @@ fn serve_attached(
         }
         if let Some(active) = sessions.active() {
             let peer = active.peer;
-            let event_result = match &active.ui {
+            let event_result = pointer_event.map_or(Ok(()), |event| send_event(ipc, peer, event))
+                .and_then(|()| match &active.ui {
                 Ui::Demo(_) | Ui::Scene(_) => loop {
                     match lvgl.take_click()? {
                         Some(id) => {
+                            #[cfg(not(test))]
+                            { probe.words[7] = probe.words[7].wrapping_add(1); }
                             if let Err(error) = send_event(ipc, peer, ServiceEvent::Click(id)) {
                                 break Err(error);
                             }
@@ -321,7 +373,7 @@ fn serve_attached(
                         code => return Err(Error(code)),
                     }
                 },
-            }
+            })
             .and_then(|()| if touch && active.touch { send_event(ipc, peer, ServiceEvent::Touch) } else { Ok(()) });
             if event_result.is_err() {
                 app.log("LVGL service: client event delivery failed; closing its session")?;
@@ -348,6 +400,13 @@ fn serve_attached(
         if message.kind != IPC_REQUEST {
             continue;
         }
+        #[cfg(not(test))]
+        let request_start = {
+            probe.words[10] = probe.words[10].wrapping_add(1);
+            probe.words[11] = data.first().copied().map_or(u32::MAX, u32::from);
+            probe.words[12] = message.request_id;
+            probe.clock.monotonic_ns()
+        };
         let request = match wire::decode_request(&data[..message.length as usize]) {
             Ok(request) => request,
             Err(_) => {
@@ -470,6 +529,13 @@ fn serve_attached(
                 }
                 _ => INVALID,
             },
+            Request::ScenePointerEvents { enabled } => match index.and_then(|i| sessions.items[i].as_mut()) {
+                Some(Session { ui: Ui::Scene(_), pointer, .. }) => {
+                    *pointer = enabled;
+                    0
+                }
+                _ => INVALID,
+            },
             Request::SceneGroupBegin { slot, x, y, width, height } => {
                 match index.and_then(|i| sessions.items[i].as_mut()) {
                     Some(Session { ui: Ui::Scene(scene), screen, frame, .. }) => match scene.target(frame.is_some()) {
@@ -541,9 +607,33 @@ fn serve_attached(
                     _ => INVALID,
                 }
             }
+            Request::SceneValueControl(control) => match index.and_then(|i| sessions.items[i].as_ref()) {
+                Some(Session { ui: Ui::Scene(_), screen, frame, .. }) => {
+                    frame.as_ref().unwrap_or(screen).scene_value_control(esp32os_lvgl::ValueControl {
+                        x: control.x, y: control.y, width: control.width, height: control.height,
+                        kind: control.kind, color: control.color, track: control.track, value: control.value,
+                    }).err().map_or(0, |e| e.0)
+                }
+                _ => INVALID,
+            },
+            Request::SceneControlPreview(preview) => match index.and_then(|i| sessions.items[i].as_ref()) {
+                Some(Session { ui: Ui::Scene(_), screen, frame: None, .. }) => {
+                    screen.scene_control_preview(esp32os_lvgl::ControlPreview {
+                        slot: preview.slot, x: preview.x, y: preview.y, value: preview.value,
+                        label_x: preview.label_x, label_y: preview.label_y, text: preview.text,
+                    }).err().map_or(0, |e| e.0)
+                }
+                _ => INVALID,
+            },
             Request::SceneRectBatch(rects) => match index.and_then(|i| sessions.items[i].as_ref()) {
                 Some(Session { ui: Ui::Scene(_), screen, frame, .. }) => {
                     frame.as_ref().unwrap_or(screen).scene_rect_batch(rects).err().map_or(0, |e| e.0)
+                }
+                _ => INVALID,
+            },
+            Request::SceneLabelText { slot, x, y, text } => match index.and_then(|i| sessions.items[i].as_ref()) {
+                Some(Session { ui: Ui::Scene(_), screen, frame: None, .. }) => {
+                    screen.scene_label_text(slot, x, y, text).err().map_or(0, |e| e.0)
                 }
                 _ => INVALID,
             },
@@ -638,6 +728,16 @@ fn serve_attached(
             }
             Request::Close => INVALID,
         };
+        #[cfg(not(test))]
+        {
+            let elapsed = ((probe.clock.monotonic_ns() - request_start) / 1_000_000) as u32;
+            probe.words[13] = elapsed;
+            if elapsed > probe.words[14] {
+                probe.words[14] = elapsed;
+                probe.words[15] = probe.words[11];
+            }
+            probe.words[16] = status as u32;
+        }
         if reply_status(ipc, message.peer, message.request_id, status).is_err() {
             app.log("LVGL service: client reply failed; closing its session")?;
             if let Some(index) = sessions.find(message.peer) {
@@ -647,6 +747,55 @@ fn serve_attached(
         }
     }
     Ok(())
+}
+
+// [DEBUG-26touch] Temporary bounded, payload-free device instrumentation.
+#[cfg(not(test))]
+struct InputProbe<'a> {
+    clock: esp32os_app::Clock<'a>,
+    next_save: u64,
+    words: [u32; 18],
+}
+
+#[cfg(not(test))]
+impl<'a> InputProbe<'a> {
+    fn new(app: &'a App<'_>) -> Result<Self> {
+        Ok(Self { clock: app.clock()?, next_save: 0, words: [0; 18] })
+    }
+
+    fn observe(&mut self, app: &App<'_>, start: u64, event: &Result<esp32os_app::Event>, sessions: usize) -> Result<()> {
+        let now = self.clock.monotonic_ns();
+        let elapsed = ((now - start) / 1_000_000) as u32;
+        self.words[0] = (now / 1_000_000) as u32;
+        self.words[1] = self.words[1].wrapping_add(1);
+        self.words[2] = elapsed;
+        self.words[3] = self.words[3].max(elapsed);
+        self.words[17] = sessions as u32;
+        let mut pointer = false;
+        if let Ok(event) = event {
+            pointer = event.kind == EVENT_POINTER
+                && (event.buttons != 0) != (self.words[9] != 0);
+            self.words[8] = event.kind;
+            self.words[9] = event.buttons;
+            if event.kind == EVENT_POINTER {
+                self.words[4] = self.words[4].wrapping_add(1);
+                let counter = if event.buttons == 0 { 6 } else { 5 };
+                self.words[counter] = self.words[counter].wrapping_add(1);
+            }
+        }
+        if now >= self.next_save || pointer || event.is_err() || elapsed >= 1_000 {
+            let mut record = [0; 76];
+            record[..4].copy_from_slice(b"LVD1");
+            for (chunk, word) in record[4..].chunks_exact_mut(4).zip(self.words) {
+                chunk.copy_from_slice(&word.to_le_bytes());
+            }
+            if app.file_write("input-diagnostic.bin", &record)? != record.len() {
+                return Err(Error::INVALID);
+            }
+            self.next_save = now.saturating_add(5_000_000_000);
+        }
+        Ok(())
+    }
 }
 
 struct DartUi(NonNull<c_void>);
@@ -686,7 +835,7 @@ fn reply_status(ipc: &Ipc<'_>, peer: u32, request_id: u32, status: i32) -> Resul
 }
 
 fn send_event(ipc: &Ipc<'_>, peer: u32, event: ServiceEvent) -> Result<()> {
-    let mut data = [0; 5];
+    let mut data = [0; wire::MAX_EVENT_BYTES];
     let event = wire::encode_event(&mut data, event).map_err(|_| Error::INVALID)?;
     ipc.event(peer, event)
 }

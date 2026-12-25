@@ -61,6 +61,11 @@ fn prog() {
                 17 => sys::neuzeichnen(2),
                 18 => sys::pixel(30, 30, 0x0000FF),
                 19 => { sys::neuzeichnen(1); sys::neuzeichnen(2); }
+                20 => sys::pixel(10, 80, 0xCC0088),
+                21 => {
+                    sys::pixel(11, 10, 0x0088CC);
+                    sys::pixel(11, 90, 0x88CC00);
+                }
                 _ => {}
             }
             zuletzt = s;
@@ -180,7 +185,7 @@ fn dirty_rects_gleich_vollbild_und_klein() {
     }));
     let mut streifen = kern::grafik::Puffer::neu(640, 37, 0);
     assert_eq!(
-        sys::streifen_ausgeben(&mut streifen, |_, _| -> Result<(), ()> { panic!("halb gezeichnetes Fenster") }),
+        sys::streifen_ausgeben(&mut streifen, false, |_, _| -> Result<(), ()> { panic!("halb gezeichnetes Fenster") }),
         Ok(false)
     );
     kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| {
@@ -207,14 +212,14 @@ fn dirty_rects_gleich_vollbild_und_klein() {
     assert_eq!(sys::foto_streifen_mit(&mut wrong, 360, |_| Ok::<(), ()>(())), Ok(false));
     assert_eq!(sys::foto_streifen_mit(&mut streifen, 361, |_| Ok::<(), ()>(())), Ok(false));
     let mut aufrufe = 0;
-    let fehlgeschlagen = sys::streifen_ausgeben(&mut streifen, |_, _| {
+    let fehlgeschlagen = sys::streifen_ausgeben(&mut streifen, false, |_, _| {
         aufrufe += 1;
         if aufrufe == 2 { Err("Ausgabe fehlgeschlagen") } else { Ok(()) }
     });
     assert_eq!(fehlgeschlagen, Err("Ausgabe fehlgeschlagen"));
     assert_eq!(streifen.h, 37);
     let mut bild = vec![0u32; 640 * 360];
-    let gezeichnet = sys::streifen_ausgeben(&mut streifen, |y, p| {
+    let gezeichnet = sys::streifen_ausgeben(&mut streifen, false, |y, p| {
         for (ziel, &quelle) in bild[y * 640..(y + p.h) * 640].iter_mut().zip(&p.px) {
             *ziel = kern::grafik::von565(quelle);
         }
@@ -223,7 +228,7 @@ fn dirty_rects_gleich_vollbild_und_klein() {
     assert_eq!(gezeichnet, Ok(true));
     assert_eq!(bild, erwartet, "Streifenausgabe weicht vom Vollbild ab");
     assert_eq!(streifen.h, 37);
-    assert_eq!(sys::streifen_ausgeben(&mut streifen, |_, _| Ok::<(), ()>(())), Ok(false));
+    assert_eq!(sys::streifen_ausgeben(&mut streifen, true, |_, _| Ok::<(), ()>(())), Ok(false));
     // ohne Änderung: nichts zu tun
     assert!(schirm.aktualisieren().unwrap().is_none() && schirm.aktualisieren().unwrap().is_none());
     // Pixel und kleines Rechteck setzen nur winzige Flächen neu
@@ -233,6 +238,57 @@ fn dirty_rects_gleich_vollbild_und_klein() {
     // Verschieben: alter + neuer Platz (2 × 200×150), weniger als halber Schirm
     assert!(flaechen[3] <= 2 * 200 * 150 && flaechen[3] < 640 * 360 / 2, "Verschieben: {}", flaechen[3]);
     eprintln!("Flächen je Schritt: {flaechen:?}");
+
+    let zeichne_schritt = |s| {
+        SCHRITT.store(s, Ordering::SeqCst);
+        let bis = Instant::now() + Duration::from_secs(2);
+        while FERTIG.load(Ordering::SeqCst) != s + 1 {
+            assert!(Instant::now() < bis, "Streifen-Schritt {s}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let mut teilbild = |fehler_bei: Option<usize>| {
+        let mut zeilen = Vec::new();
+        let result = sys::streifen_ausgeben(&mut streifen, true, |y, p| {
+            zeilen.push((y, p.h));
+            if fehler_bei == Some(zeilen.len()) { return Err("Streifenfehler"); }
+            for (ziel, &quelle) in bild[y * 640..(y + p.h) * 640].iter_mut().zip(&p.px) {
+                *ziel = kern::grafik::von565(quelle);
+            }
+            Ok(())
+        });
+        if result == Ok(true) {
+            assert_eq!(bild, sys::foto().2, "grundiertes Teilbild muss dem Vollbild entsprechen");
+        }
+        assert_eq!(streifen.h, 37);
+        (result, zeilen)
+    };
+    zeichne_schritt(20);
+    let (result, zeilen) = teilbild(None);
+    assert_eq!(result, Ok(true));
+    assert_eq!(zeilen.len(), 1, "ein Pixel darf nur einen Streifen neu zusammensetzen");
+    zeichne_schritt(21);
+    assert_eq!(teilbild(Some(2)).0, Err("Streifenfehler"));
+    let (result, zeilen) = teilbild(None);
+    assert_eq!(result, Ok(true));
+    assert_eq!(zeilen.len(), 2, "fehlgeschlagene Ausgabe muss beide Dirty-Streifen behalten");
+    let alte_maus = kern::fenster::mit_welt(|w| {
+        let alt = (w.touchpad, w.maus.x, w.maus.y);
+        w.touchpad = true;
+        w.markiere(w.zeiger_rechteck());
+        w.maus(630, 350, 0);
+        alt
+    });
+    let (result, zeilen) = teilbild(None);
+    assert_eq!(result, Ok(true));
+    assert!(zeilen.contains(&(333, 27)), "letzter Streifen muss am Bildschirmrand enden");
+    kern::fenster::mit_welt(|w| {
+        w.markiere(w.zeiger_rechteck());
+        w.maus(alte_maus.1, alte_maus.2, 0);
+        w.touchpad = alte_maus.0;
+    });
+    assert_eq!(teilbild(None).0, Ok(true));
+    assert_eq!(teilbild(None).0, Ok(false));
 
     let jetzt = kern::zeit::nanos();
     kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.direkt_redraw_einschalten(jetzt)));

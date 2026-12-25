@@ -4,10 +4,9 @@
 extern crate alloc;
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use esp32os_app::{
-    App, BUTTON_CLOSE, DeviceProperty, EVENT_BUTTON, EVENT_IPC_READY, EVENT_REDRAW, EVENT_TIMEOUT, Error, Event,
+    App, BUTTON_CLOSE, DeviceProperty, EVENT_BUTTON, EVENT_IPC_READY, EVENT_POINTER, EVENT_REDRAW, EVENT_TIMEOUT, Error, Event,
     IpcMessage, ProcessState, Result, WAIT_FOREVER,
 };
-#[cfg(test)]
 use hati_core::layout::layout_tiles;
 use hati_core::{
     desktop_lease::Client as LeaseClient,
@@ -25,7 +24,7 @@ use hati_core::{
     ha_subscriptions::ClientError as SubscriptionClientError,
     layout::{PositionedTile, TileRect},
     tile::{
-        TILE_CAMERA, TILE_CLIMATE, TILE_CLOCK, TILE_DART, TILE_ENERGY, TILE_SCENE, TILE_SETTINGS, TILE_SWITCH,
+        TILE_CAMERA, TILE_CLIMATE, TILE_CLOCK, TILE_DART, TILE_ENERGY, TILE_MEDIA, TILE_SCENE, TILE_SETTINGS, TILE_SWITCH,
         TILE_WEATHER, TILE_WLED, navigation_target, tile_entity, visible_entities, wled_preset_entity,
     },
 };
@@ -38,9 +37,11 @@ static ALLOCATOR: esp32os_app::AppAllocator = esp32os_app::AppAllocator::new();
 esp32os_app::entry!(run);
 
 mod datetime;
+mod climate;
 mod energy;
 mod energy_popup;
 mod gallery_preview;
+mod media;
 mod render;
 mod settings;
 #[cfg(test)]
@@ -191,6 +192,13 @@ impl Events for PendingEvents<'_> {
         if event.kind == EVENT_REDRAW && self.ui.iter().any(|queued| queued.kind == EVENT_REDRAW) {
             return Ok(());
         }
+        if event.kind == EVENT_POINTER && event.value == hati_ipc::PointerPhase::Move as u32
+            && let Some(last) = self.ui.back_mut()
+            && last.kind == event.kind && last.value == event.value
+        {
+            *last = event;
+            return Ok(());
+        }
         if self.ui.len() == 32 {
             return Err(Error::BUSY);
         }
@@ -286,6 +294,20 @@ impl Events for PendingEvents<'_> {
 }
 
 trait DesktopTransport: Transport {
+    fn draw_climate(
+        &mut self, app: &App<'_>, popup: &mut climate::Popup, size: (u32, u32), fonts: &visual::Fonts<'_>,
+        state: Option<&EntityState>, base: u32,
+    ) -> Result<()> {
+        popup.draw(app, fonts, size, state, base)
+    }
+    fn preview_climate(&mut self, app: &App<'_>, _: u8, layout: climate::Layout, value: f64, _: i16) -> Result<()> {
+        let (x, y) = layout.target();
+        app.rectangle(x, y, (layout.rect.width - 16) as u32, 20, visual::BACKGROUND)?;
+        app.text(x, y, 0xA7B2BD, &climate::preview_text(value))
+    }
+    fn preview_media(&mut self, _: &App<'_>, _: u8, _: TileRect, _: u8) -> Result<()> {
+        Err(Error::UNSUPPORTED)
+    }
     fn draw_panel(
         &mut self, renderer: &mut render::Renderer, app: &App<'_>, grid: Option<&Grid>, status: &str,
         generation: u32, live: Option<&EntityDriver>, fonts: &visual::Fonts<'_>, battery: Option<i32>,
@@ -340,7 +362,19 @@ fn open_popup_scene(transport: &mut DocumentTransport<'_, PendingEvents<'_>>, ap
     }
     let peer = transport.watch_lvgl_service()?;
     transport.events_mut().lvgl_peer = Some(peer);
-    match LvglScene::open(transport, peer, title) {
+    let opened = LvglScene::open(transport, peer, title).and_then(|scene| {
+        if let Err(error) = scene.pointer_events(transport, true) {
+            if let Err(cleanup) = scene.close(transport) {
+                app.log(&format!("HATi Panel: pointer subscription failed ({}), cleanup failed ({})",
+                    error.cause.0, cleanup.cause.0))
+                    .map_err(|cause| hati_ipc::ExchangeError { cause, cancellation: Some(cleanup.cause) })?;
+                return Err(cleanup);
+            }
+            return Err(error);
+        }
+        Ok(scene)
+    });
+    match opened {
         Ok(scene) => {
             transport.events_mut().popup_scene = Some((peer, scene));
             Ok(())
@@ -378,6 +412,65 @@ fn render_popup_frame(
 }
 
 impl DesktopTransport for DocumentTransport<'_, PendingEvents<'_>> {
+    fn draw_climate(
+        &mut self, app: &App<'_>, popup: &mut climate::Popup, size: (u32, u32), fonts: &visual::Fonts<'_>,
+        state: Option<&EntityState>, base: u32,
+    ) -> Result<()> {
+        if self.events().popup_scene.is_some() && !popup.needs_lvgl_draw(size, state, base) {
+            return Ok(());
+        }
+        open_popup_scene(self, app, "Climate")?;
+        let (peer, scene) = self.events_mut().popup_scene.take().ok_or(Error::INVALID)?;
+        let result = if popup.needs_full_draw(size, base) {
+            render_popup_frame(app, self, &scene, |transport, scene| {
+                popup.draw_lvgl(app, transport, scene, size, fonts, state, base)
+            })
+        } else {
+            popup.draw_lvgl(app, self, &scene, size, fonts, state, base)
+        };
+        if result.is_ok() {
+            popup.mark_drawn(size, state, base);
+        }
+        self.events_mut().popup_scene = Some((peer, scene));
+        match result {
+            Err(Error::CANCELLED) if self.events().close => Ok(()),
+            result => result,
+        }
+    }
+
+    fn preview_climate(&mut self, _: &App<'_>, slot: u8, layout: climate::Layout, value: f64, ratio: i16) -> Result<()> {
+        let arc = layout.arc();
+        let (label_x, label_y) = layout.target();
+        let text = climate::preview_text(value);
+        let preview = hati_ipc::ControlPreview {
+            slot, x: i16::try_from(arc.x - layout.rect.x).map_err(|_| Error::INVALID)?,
+            y: i16::try_from(arc.y - layout.rect.y).map_err(|_| Error::INVALID)?, value: ratio,
+            label_x: i16::try_from(label_x - layout.rect.x).map_err(|_| Error::INVALID)?,
+            label_y: i16::try_from(label_y - layout.rect.y).map_err(|_| Error::INVALID)?,
+            text: &text,
+        };
+        let (peer, scene) = self.events_mut().popup_scene.take().ok_or(Error::INVALID)?;
+        let result = scene.control_preview(self, preview);
+        self.events_mut().popup_scene = Some((peer, scene));
+        result.map_err(|error| error.cause)
+    }
+
+    fn preview_media(&mut self, _: &App<'_>, slot: u8, rect: TileRect, value: u8) -> Result<()> {
+        let track = media::track(rect);
+        let label = media::label(rect);
+        let text = format!("{value}%");
+        let preview = hati_ipc::ControlPreview {
+            slot, x: i16::try_from(track.x - rect.x).map_err(|_| Error::INVALID)?,
+            y: i16::try_from(track.y - rect.y).map_err(|_| Error::INVALID)?, value: i16::from(value) * 10,
+            label_x: i16::try_from(label.x - rect.x).map_err(|_| Error::INVALID)?,
+            label_y: i16::try_from(label.y - rect.y).map_err(|_| Error::INVALID)?, text: &text,
+        };
+        let (peer, scene) = self.events_mut().popup_scene.take().ok_or(Error::INVALID)?;
+        let result = scene.control_preview(self, preview);
+        self.events_mut().popup_scene = Some((peer, scene));
+        result.map_err(|error| error.cause)
+    }
+
     fn draw_panel(
         &mut self, renderer: &mut render::Renderer, app: &App<'_>, grid: Option<&Grid>, status: &str,
         generation: u32, live: Option<&EntityDriver>, fonts: &visual::Fonts<'_>, battery: Option<i32>,
@@ -972,7 +1065,7 @@ where
 fn launch_dart(app: &App<'_>) -> Result<u32> {
     let process = app.process()?;
     process.window_layer(false)?;
-    let result = process.launch("/sys/apps/hatidart.eapp", "");
+    let result = process.launch("/sys/apps/hatidart-lvgl.eapp", "");
     if let Err(error) = result {
         app.log(&format!("HATi Panel: Dart launch failed ({})", error.0))?;
         process.window_layer(true)?;
@@ -1072,6 +1165,12 @@ where
     };
     let mut popup: Option<settings::Popup> = None;
     let mut energy_popup: Option<energy_popup::Popup> = None;
+    let mut climate_popup: Option<climate::Popup> = None;
+    let mut inline_climate: Option<(usize, climate::Controls)> = None;
+    let mut inline_media: Option<(usize, media::Controls)> = None;
+    let mut climate_click = None;
+    let mut media_click = None;
+    let mut climate_commands = climate::Commands::default();
     let mut dart: Option<(u32, bool)> = None;
     let mut refresh_ticks = 0u8;
     let wall_clock = app.wall_clock().ok();
@@ -1109,7 +1208,8 @@ where
     loop {
         if close_requested(transport) { return Ok(()); }
         live_dirty |= transport.take_live_notification();
-        let folder_pending = popup.is_none() && energy_popup.is_none() && dart.is_none() && renderer.has_pending();
+        let folder_pending = popup.is_none() && energy_popup.is_none() && climate_popup.is_none()
+            && dart.is_none() && renderer.has_pending();
         let timeout = if transport.fullscreen_active() {
             250
         } else if live_enabled && live_dirty {
@@ -1148,6 +1248,7 @@ where
             return Ok(());
         }
         let mut dart_notice = None;
+        let mut climate_notice = None;
         if let Some((pid, status_error)) = dart {
             match app.process().and_then(|process| process.status(pid)) {
                 Ok(ProcessState::Running) => dart = Some((pid, false)),
@@ -1173,6 +1274,9 @@ where
         }
         if event.kind == EVENT_REDRAW {
             renderer.invalidate();
+            inline_climate = None;
+            inline_media = None;
+            if let Some(open) = climate_popup.as_mut() { open.controls.cancel(); }
             if let Some(open) = popup.as_mut() {
                 open.invalidate();
             }
@@ -1181,6 +1285,7 @@ where
         let mut redraw = pending_redraw || folder_pending || event.kind == EVENT_REDRAW || overlay_expired;
         if popup.is_none()
             && energy_popup.is_none()
+            && climate_popup.is_none()
             && grid.tiles().iter().any(|tile| tile.get("type").and_then(serde_json::Value::as_i64) == Some(TILE_CLOCK))
         {
             let minute = wall_clock
@@ -1195,8 +1300,75 @@ where
             displayed_minute = None;
         }
         pending_redraw = redraw;
+        let climate_ready = live_enabled && was_ready && disabled_epoch != live_epoch;
+        let mut climate_action = None;
+        let mut media_action = None;
+        if event.kind == EVENT_POINTER && dart.is_none() {
+            if event.value == hati_ipc::PointerPhase::Press as u32 {
+                climate_click = None;
+                media_click = None;
+            }
+            if let Some(open) = climate_popup.as_mut() {
+                let state = climate_ready.then(|| grid.tiles().get(open.index)
+                    .and_then(|tile| live_driver.as_ref().and_then(|driver| tile_state(tile, driver)))).flatten();
+                if climate::Layout::inline(climate::Popup::layout((screen_width, screen_height)).rect)
+                    && let Some(action) = open.controls.pointer(event,
+                        climate::Popup::layout((screen_width, screen_height)), state, false)
+                {
+                    climate_action = Some((open.index, action));
+                }
+            } else if popup.is_none() && energy_popup.is_none() {
+                let tiles = layout_tiles(&grid, screen_width as i32, screen_height as i32);
+                if event.value == hati_ipc::PointerPhase::Press as u32 {
+                    inline_media = tiles.iter().find(|tile| {
+                        tile.data.get("type").and_then(serde_json::Value::as_i64) == Some(TILE_MEDIA)
+                            && event.x >= tile.rect.x && event.y >= tile.rect.y
+                            && event.x < tile.rect.x + tile.rect.width && event.y < tile.rect.y + tile.rect.height
+                    }).map(|tile| (tile.index, media::Controls::default()));
+                    inline_climate = tiles.iter().find(|tile| {
+                        tile.data.get("type").and_then(serde_json::Value::as_i64) == Some(TILE_CLIMATE)
+                            && climate::Layout::inline(tile.rect)
+                            && event.x >= tile.rect.x && event.y >= tile.rect.y
+                            && event.x < tile.rect.x + tile.rect.width && event.y < tile.rect.y + tile.rect.height
+                            && !climate::range(live_driver.as_ref().and_then(|driver| tile_state(tile.data, driver)))
+                    }).map(|tile| (tile.index, climate::Controls::default()));
+                }
+                if let Some((index, controls)) = inline_climate.as_mut()
+                    && let Some(tile) = tiles.iter().find(|tile| tile.index == *index)
+                {
+                    let state = climate_ready.then(|| live_driver.as_ref()
+                        .and_then(|driver| tile_state(tile.data, driver))).flatten();
+                    if let Some(action) = controls.pointer(event, climate::Layout { rect: tile.rect }, state, true) {
+                        climate_click = Some((generation, *index));
+                        climate_action = Some((*index, action));
+                    }
+                }
+                if event.value == hati_ipc::PointerPhase::Release as u32 {
+                    inline_climate = None;
+                }
+                if let Some((index, controls)) = inline_media.as_mut()
+                    && let Some(tile) = tiles.iter().find(|tile| tile.index == *index)
+                {
+                    let state = climate_ready.then(|| live_driver.as_ref()
+                        .and_then(|driver| tile_state(tile.data, driver))).flatten();
+                    if let Some(action) = controls.pointer(event, tile.rect, state) {
+                        media_click = Some((generation, *index));
+                        media_action = Some((*index, action));
+                    }
+                }
+                if event.value == hati_ipc::PointerPhase::Release as u32 { inline_media = None; }
+            }
+        }
         if event.kind == EVENT_BUTTON && dart.is_none() {
-            if let Some(open) = energy_popup.as_mut() {
+            if let Some(open) = climate_popup.as_mut() {
+                if let Some(action) = event.value.checked_sub(button_base(generation)?)
+                    .filter(|&id| id < climate::BUTTON_COUNT)
+                {
+                    let state = climate_ready.then(|| grid.tiles().get(open.index)
+                        .and_then(|tile| live_driver.as_ref().and_then(|driver| tile_state(tile, driver)))).flatten();
+                    climate_action = Some((open.index, open.controls.action(action, state)));
+                }
+            } else if let Some(open) = energy_popup.as_mut() {
                 let Some(action) =
                     event.value.checked_sub(button_base(generation)?).filter(|&offset| offset < MAX_TILES as u32)
                 else {
@@ -1240,6 +1412,14 @@ where
                     continue;
                 };
                 if index >= MAX_TILES {
+                    continue;
+                }
+                if climate_click == Some((generation, index)) {
+                    climate_click = None;
+                    continue;
+                }
+                if media_click == Some((generation, index)) {
+                    media_click = None;
                     continue;
                 }
                 let Some(tile) = grid.tiles().get(index) else { continue };
@@ -1288,6 +1468,13 @@ where
                             dart_notice = Some("Could not launch HATi Dart; see log");
                         }
                     }
+                    redraw = true;
+                } else if tile.get("type").and_then(serde_json::Value::as_i64) == Some(TILE_CLIMATE) {
+                    generation = generation.checked_add(1).ok_or(Error::INVALID)?;
+                    button_base(generation)?;
+                    climate_popup = Some(climate::Popup::new(index, tile));
+                    inline_climate = None;
+                    renderer.invalidate();
                     redraw = true;
                 } else if tile.get("type").and_then(serde_json::Value::as_i64) == Some(TILE_ENERGY) {
                     generation = generation.checked_add(1).ok_or(Error::INVALID)?;
@@ -1458,6 +1645,104 @@ where
             }
         }
 
+        if let Some((index, action)) = climate_action {
+            let mut notice = None;
+            match action {
+                climate::Action::Stay => {}
+                climate::Action::Close => {
+                    transport.close_popup_scene(app)?;
+                    climate_popup = None;
+                    generation = generation.checked_add(1).ok_or(Error::INVALID)?;
+                    button_base(generation)?;
+                    renderer.invalidate();
+                    redraw = true;
+                }
+                climate::Action::Redraw => redraw = true,
+                climate::Action::Message(message) => {
+                    app.log(&format!("HATi Panel: climate control: {message}"))?;
+                    notice = Some(message);
+                    redraw = true;
+                }
+                climate::Action::Preview(value) => {
+                    let (slot, rect, ratio) = if let Some(open) = climate_popup.as_mut() {
+                        open.invalidate_preview();
+                        (climate::BODY_SLOT, climate::Popup::layout((screen_width, screen_height)).rect,
+                            open.controls.preview_ratio(value).ok_or(Error::INVALID)?)
+                    } else {
+                        let tile = layout_tiles(&grid, screen_width as i32, screen_height as i32)
+                            .into_iter().find(|tile| tile.index == index).ok_or(Error::INVALID)?;
+                        (u8::try_from(index).map_err(|_| Error::INVALID)?, tile.rect,
+                            inline_climate.as_ref().and_then(|(_, controls)| controls.preview_ratio(value))
+                                .ok_or(Error::INVALID)?)
+                    };
+                    if let Err(error) = transport.preview_climate(app, slot, climate::Layout { rect }, value, ratio)
+                    {
+                        app.log(&format!("HATi Panel: climate preview failed ({}); gesture cancelled", error.0))?;
+                        if let Some(open) = climate_popup.as_mut() { open.controls.cancel(); }
+                        inline_climate = None;
+                        notice = Some("Climate preview unavailable; gesture cancelled");
+                        redraw = true;
+                    }
+                }
+                climate::Action::Command(command) => {
+                    if let Some(audio) = audio.as_ref() && let Err(error) = audio.click() {
+                        app.log(&format!("HATi Panel: climate sound failed ({})", error.0))?;
+                    }
+                    notice = Some(climate_commands.send(app, transport,
+                        live_epoch.filter(|_| climate_ready),
+                        grid.tiles().get(index).and_then(tile_entity), &command, now())?);
+                    renderer.invalidate_tile(index);
+                    redraw = true;
+                }
+            }
+            if let Some(message) = notice {
+                if let Some(open) = climate_popup.as_mut() { open.message(message); }
+                status = message;
+                overlay.set(status, now());
+                climate_notice = Some(message);
+            }
+            if event.value == hati_ipc::PointerPhase::Release as u32 && event.kind == EVENT_POINTER {
+                redraw = true;
+                renderer.invalidate_tile(index);
+            }
+        }
+
+        if let Some((index, action)) = media_action {
+            let mut notice = None;
+            match action {
+                media::Action::Preview(value) => {
+                    let tile = layout_tiles(&grid, screen_width as i32, screen_height as i32)
+                        .into_iter().find(|tile| tile.index == index).ok_or(Error::INVALID)?;
+                    if let Err(error) = transport.preview_media(app, u8::try_from(index).map_err(|_| Error::INVALID)?,
+                        tile.rect, value)
+                    {
+                        app.log(&format!("HATi Panel: volume preview failed ({}); gesture cancelled", error.0))?;
+                        inline_media = None;
+                        notice = Some("Volume preview unavailable; gesture cancelled");
+                        renderer.invalidate_tile(index);
+                        redraw = true;
+                    }
+                }
+                media::Action::Command(command) => {
+                    notice = Some(climate_commands.send(app, transport, live_epoch.filter(|_| climate_ready),
+                        grid.tiles().get(index).and_then(tile_entity), &command, now())?);
+                }
+                media::Action::Message(message) => {
+                    app.log(&format!("HATi Panel: volume control: {message}"))?;
+                    notice = Some(message);
+                }
+            }
+            if let Some(message) = notice {
+                status = message;
+                overlay.set(status, now());
+                redraw = true;
+            }
+            if event.value == hati_ipc::PointerPhase::Release as u32 {
+                renderer.invalidate_tile(index);
+                redraw = true;
+            }
+        }
+
         if dart.is_none() && !transport.has_pending_ui() {
             redraw |= transport.poll_previews(app)?;
             if close_requested(transport) { return Ok(()); }
@@ -1572,6 +1857,23 @@ where
                                         Ok(outcome) => {
                                             redraw |= outcome.changed;
                                             live_dirty |= outcome.message.is_some();
+                                            if let Some(message) = outcome.message.as_ref() {
+                                                let notice = match climate_commands.ingest(&message.data) {
+                                                    Ok(notice) => notice,
+                                                    Err(error) => {
+                                                        app.log(&format!("HATi Panel: invalid climate command result ({})", error.0))?;
+                                                        return Err(error);
+                                                    }
+                                                };
+                                                if let Some(notice) = notice {
+                                                    app.log(&format!("HATi Panel: {notice}"))?;
+                                                    if let Some(open) = climate_popup.as_mut() { open.message(notice); }
+                                                    status = notice;
+                                                    overlay.set(status, Some(now()));
+                                                    climate_notice = Some(notice);
+                                                    redraw = true;
+                                                }
+                                            }
                                             if let (Some(open), Some(message)) =
                                                 (energy_popup.as_mut(), outcome.message.as_ref())
                                             {
@@ -1606,6 +1908,17 @@ where
                     }
                 }
             }
+        }
+
+        if let Some(notice) = climate_commands.tick(
+            live_epoch.filter(|_| live_enabled && was_ready && disabled_epoch != live_epoch), now(),
+        ) {
+            app.log(&format!("HATi Panel: {notice}"))?;
+            if let Some(open) = climate_popup.as_mut() { open.message(notice); }
+            status = notice;
+            overlay.set(status, now());
+            climate_notice = Some(notice);
+            redraw = true;
         }
 
         if let Some(open) = energy_popup.as_mut() {
@@ -1680,6 +1993,9 @@ where
         if let Some(message) = dart_notice {
             status_changed |= overlay.set(message, now());
         }
+        if let Some(message) = climate_notice {
+            status_changed |= overlay.set(message, now());
+        }
         if transport.has_pending_ui() {
             live_dirty |= live_enabled;
             pending_redraw |= redraw || status_changed;
@@ -1689,8 +2005,30 @@ where
             pending_redraw |= redraw || status_changed;
             continue;
         }
+        if climate_popup.as_ref().is_some_and(|open| open.controls.dragging())
+            || inline_climate.as_ref().is_some_and(|(_, controls)| controls.dragging())
+            || inline_media.as_ref().is_some_and(|(_, controls)| controls.dragging())
+        {
+            pending_redraw |= redraw || status_changed;
+            continue;
+        }
         if redraw || status_changed {
-            if let Some(open) = energy_popup.as_ref() {
+            if let Some(open) = climate_popup.as_mut() {
+                let state = (live_enabled && was_ready && disabled_epoch != live_epoch)
+                    .then(|| grid.tiles().get(open.index).and_then(|tile| live_driver.as_ref()
+                        .and_then(|driver| tile_state(tile, driver)))).flatten();
+                match transport.draw_climate(app, open, (screen_width, screen_height), &fonts, state, button_base(generation)?) {
+                    Ok(()) => {}
+                    Err(Error::BUSY) => {
+                        pending_redraw = true;
+                        continue;
+                    }
+                    Err(error) => {
+                        app.log(&format!("HATi Panel: climate rendering failed ({})", error.0))?;
+                        return Err(error);
+                    }
+                }
+            } else if let Some(open) = energy_popup.as_ref() {
                 match transport.draw_energy(app, open, (screen_width, screen_height), &fonts, button_base(generation)?) {
                     Ok(()) => {}
                     Err(Error::BUSY) => {

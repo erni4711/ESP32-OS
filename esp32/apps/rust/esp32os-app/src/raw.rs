@@ -66,6 +66,26 @@ pub struct HardwareJpegV1 {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameCopyTimings {
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u32,
+    pub samples: u32,
+    pub verified_copies: u32,
+    pub copy_us: [u32; 3],
+    pub cache_us: [u32; 3],
+    pub ready_us: [u32; 3],
+}
+
+#[repr(C)]
+pub struct FrameCopyBenchmarkV1 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub measure: unsafe extern "C" fn(u32, *mut FrameCopyTimings) -> i32,
+}
+
+#[repr(C)]
 pub struct ClockV2 {
     pub version: u32,
     pub struct_size: u32,
@@ -286,6 +306,12 @@ pub struct Rgb565V1 {
 }
 
 #[repr(C)]
+pub struct Rgb565V2 {
+    pub base: Rgb565V1,
+    pub present: unsafe extern "C" fn(u32, u32, *const u8, u32, i32, i32, u32, u32) -> i32,
+}
+
+#[repr(C)]
 pub struct AudioV2 {
     pub version: u32,
     pub struct_size: u32,
@@ -325,6 +351,12 @@ pub struct ProcessV1 {
     pub launch: unsafe extern "C" fn(*const u8, u32, *const u8, u32) -> i32,
     pub status: unsafe extern "C" fn(u32) -> i32,
     pub window_layer: unsafe extern "C" fn(u32) -> i32,
+}
+
+#[repr(C)]
+pub struct ProcessV2 {
+    pub base: ProcessV1,
+    pub close_window: unsafe extern "C" fn() -> i32,
 }
 
 #[repr(C)]
@@ -423,6 +455,8 @@ const _: () = {
     assert!(core::mem::size_of::<SingleFramebufferV1>() == 12);
     assert!(core::mem::size_of::<ImageBufferV1>() == 16);
     assert!(core::mem::size_of::<HardwareJpegV1>() == 12);
+    assert!(core::mem::size_of::<FrameCopyBenchmarkV1>() == 12);
+    assert!(core::mem::size_of::<FrameCopyTimings>() == 56);
     assert!(core::mem::size_of::<ProcessV1>() == 20);
     assert!(core::mem::size_of::<ClockV2>() == 16);
     assert!(core::mem::size_of::<TextWebSocketV1>() == 24);

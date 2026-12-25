@@ -490,6 +490,15 @@ impl<const N: usize> ScanoutFrames<N> {
         Ok(())
     }
 
+    /// An atomic switch-and-seed transaction also excludes existing readers.
+    pub fn ready_to_handoff(&self, index: usize) -> Result<(), FrameOwnershipError> {
+        self.ready_to_submit(index)?;
+        if self.pins.iter().any(Option::is_some) {
+            return Err(FrameOwnershipError::Busy);
+        }
+        Ok(())
+    }
+
     /// Record a successful driver submission with a counter sampled after it.
     pub fn submitted(&mut self, index: usize, counter: u32) -> Result<(), FrameOwnershipError> {
         self.ready_to_submit(index)?;
@@ -726,6 +735,22 @@ mod tests {
         assert_eq!(frames.acquire().unwrap(), (0, 1));
         frames.cancel(0).unwrap();
         assert_eq!(frames.acquire().unwrap(), (0, 1));
+    }
+
+    #[test]
+    fn atomic_handoff_waits_for_all_readers_before_switching_and_seeding() {
+        let mut frames = ScanoutFrames::<2>::default();
+        let snapshot = frames.pin_confirmed().unwrap();
+        let (target, _) = frames.acquire().unwrap();
+        assert_eq!(frames.ready_to_handoff(target), Err(FrameOwnershipError::Busy));
+        frames.unpin(snapshot).unwrap();
+        frames.ready_to_handoff(target).unwrap();
+        frames.submitted(target, u32::MAX).unwrap();
+        assert_eq!(frames.acquire_for_submission(), Err(FrameOwnershipError::Busy));
+        assert!(!frames.frame_complete(0));
+        assert!(frames.frame_complete(1));
+        assert_eq!(frames.acquire_for_submission().unwrap(), (0, 1));
+        frames.ready_to_handoff(0).unwrap();
     }
 
     #[test]
