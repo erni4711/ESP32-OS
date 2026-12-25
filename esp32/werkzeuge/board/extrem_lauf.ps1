@@ -54,6 +54,9 @@ if (-not $OhneBau) {
     Umgebung-Leeren
     # Ablauf von der SD-Karte (im Guition-Abbild ist dafür kein Platz),
     # unten per WLAN in den Testordner geschickt
+    # Die Tipps gelten für den Stil „KolibriOS“ (Vorgabe am Gerät) – im Testbuild
+    # fest, ohne die Wahl am Board zu ändern
+    $env:ESP32OS_STIL_TEST = '2'
     $env:ESP32OS_AUTOPILOT_SD = '/sdcard/ESP32-OS/Bild_Test/extrem_autopilot.txt'
     $env:ESP32OS_EXTREM = '1'
     # Testdateien per WLAN annehmen (datei_senden.py, nur Testordner Bild_Test):

@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include "esp_crt_bundle.h"
 #include "esp_app_desc.h"
 #include "esp_http_client.h"
@@ -31,6 +32,26 @@ enum { NATIVE_GET_CANCELLED = -43, NATIVE_GET_READ_CHUNK = 8192, NATIVE_GET_READ
 void esp32os_flash_sperren(void);
 void esp32os_flash_freigeben(void);
 
+// Z59: Ziel einer Weiterleitung („Location“). ESP-IDF 5.5 lehnt relative
+// Ziele („/xml/rss2“) bei HTTPS ab (nur „https://“ gilt) – die setzen wir
+// selbst; ein Wechsel auf http:// bleibt verboten.
+typedef struct {
+    char ort[384];
+} weiter_t;
+
+static esp_err_t kopf_merken(esp_http_client_event_t *e) {
+    if (e->event_id == HTTP_EVENT_ON_HEADER && e->user_data && e->header_key && e->header_value && strcasecmp(e->header_key, "Location") == 0) {
+        weiter_t *w = e->user_data;
+        // zu lang: nicht abgeschnitten folgen, sondern sauber scheitern
+        if (strlen(e->header_value) >= sizeof w->ort) {
+            w->ort[0] = 0;
+        } else {
+            strlcpy(w->ort, e->header_value, sizeof w->ort);
+        }
+    }
+    return ESP_OK;
+}
+
 // Verbindung öffnen und Weiterleitungen folgen. Liefert den Griff (offen,
 // Kopf gelesen) oder NULL; *status = HTTP-Status bzw. negativer Fehler.
 static esp_http_client_handle_t oeffnen(
@@ -49,6 +70,10 @@ static esp_http_client_handle_t oeffnen(
     c.max_redirection_count = no_redirect ? 0 : 6;
     c.disable_auto_redirect = no_redirect;
     c.keep_alive_enable = false;
+    weiter_t w;
+    w.ort[0] = 0;
+    c.event_handler = kopf_merken;
+    c.user_data = &w;
     esp_http_client_handle_t h = esp_http_client_init(&c);
     if (!h) {
         *status = -1;
@@ -119,10 +144,22 @@ static esp_http_client_handle_t oeffnen(
         }
         *status = esp_http_client_get_status_code(h);
         if (!no_redirect && (*status == 301 || *status == 302 || *status == 303 || *status == 307 || *status == 308)) {
-            esp_http_client_set_redirection(h);
+            esp_err_t r = esp_http_client_set_redirection(h);
+            if (r != ESP_OK && w.ort[0] == '/' && w.ort[1] != '/') {
+                r = esp_http_client_set_url(h, w.ort);
+            }
+            if (r != ESP_OK) {
+                ESP_LOGW(TAG, "Weiterleitung nicht möglich: %s", esp_err_to_name(r));
+                *status = -(int)r;
+                esp_http_client_cleanup(h);
+                return NULL;
+            }
+            w.ort[0] = 0;
             esp_http_client_close(h);
             continue;
         }
+        // w liegt auf diesem Stapel: danach keine Kopf-Ereignisse mehr dorthin
+        esp_http_client_set_user_data(h, NULL);
         return h;
     }
     *status = -2;
@@ -131,7 +168,10 @@ static esp_http_client_handle_t oeffnen(
 }
 
 // Text holen (JSON der Release-Abfrage, Prüfsummendatei). Rückgabe: Länge
-// (≥ 0) oder negativer Fehler; *status = HTTP-Status.
+// (≥ 0) oder negativer Fehler; *status = HTTP-Status. Z21: passt die Antwort
+// nicht in den Puffer, kommt ESP32OS_ZU_GROSS statt eines still
+// abgeschnittenen Textes.
+#define ESP32OS_ZU_GROSS (-0x7F01)
 int esp32os_https_text(const char *url, int json, char *puffer, int max, int *status) {
     int64_t laenge = 0;
     esp_http_client_handle_t h = oeffnen(url, json, NULL, NULL, &laenge, status, NULL, NULL, NULL, NULL, false);
@@ -143,6 +183,10 @@ int esp32os_https_text(const char *url, int json, char *puffer, int max, int *st
         n += k;
     }
     puffer[n] = 0;
+    if (n >= max - 1) {
+        char rest;
+        if (esp_http_client_read(h, &rest, 1) > 0) n = ESP32OS_ZU_GROSS;
+    }
     esp_http_client_close(h);
     esp_http_client_cleanup(h);
     return n;
@@ -400,7 +444,10 @@ static void ota_schreiber(void *arg) {
         int stopp = a->befehl == OTA_STOPP;
         esp32os_flash_sperren();
         switch (a->befehl) {
-        case OTA_ANFANG: a->ergebnis = esp_ota_begin(a->p, a->n, &a->ota); break;
+        /* Z21: stückweise löschen (je Schreibauftrag) statt den ganzen
+         * Bildbereich am Stück – die Flash-Sperre hielt sonst NVS, /daten
+         * und mmap-Leser 10–30 s an */
+        case OTA_ANFANG: a->ergebnis = esp_ota_begin(a->p, OTA_WITH_SEQUENTIAL_WRITES, &a->ota); break;
         case OTA_SCHREIBEN: a->ergebnis = esp_ota_write(a->ota, a->daten, a->n); break;
         case OTA_ENDE:
             a->ergebnis = esp_ota_end(a->ota);

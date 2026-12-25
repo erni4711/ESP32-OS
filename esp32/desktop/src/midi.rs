@@ -186,6 +186,14 @@ impl MidiLeser {
         (self.ende / u64::from(RATE)) as u32
     }
 
+    /// Z138: ab `sek` weiter; was dort schon klang, fehlt bis zum nächsten
+    /// Anschlag.
+    pub fn springen(&mut self, sek: u32) {
+        self.zeit = (u64::from(sek) * u64::from(RATE)).min(self.ende);
+        self.naechstes = self.ereignisse.partition_point(|e| u64::from(e.0) < self.zeit);
+        self.stimmen.clear();
+    }
+
     fn anschlagen(&mut self, kanal: u8, note: u8, staerke: u8) {
         let frequenz = 440.0 * 2f32.powf((f32::from(note) - 69.0) / 12.0);
         let s = Stimme {

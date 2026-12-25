@@ -32,9 +32,6 @@ entries:
     # B2: Transport (Anfragen laufen in eigenen Tasks über das Programmende
     # hinaus, ihre statischen Daten gehören dem System)
     transport_esp (default)
-    # utils/idna_props.h (in idna.c): Unicode-Eigenschaften für IDNA
-    idna:idna_derived (netsurf_nur_lesen)
-    idna:idna_joiningtype (netsurf_nur_lesen)
     # libparserutils src/charset/aliases.inc: Zeichensatz-Namen
     aliases:charset_aliases (netsurf_nur_lesen)
     aliases:canonical_charset_names (netsurf_nur_lesen)

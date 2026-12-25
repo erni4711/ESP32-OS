@@ -73,6 +73,20 @@ CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 # Verbindung; ihre Verwaltungsdaten liegen im knappen internen RAM und
 # häuften sich über mehrere Seiten bis 0 KB (danach Abbruch der Firmware).
 CONFIG_LWIP_TCP_MSL=5000
+# ESP32-OS (Z127): Empfangsfenster je Verbindung 32 KB statt 5,6 KB. Mehr als
+# ein Fenster ist nie unterwegs; bei 10 ms Laufzeit waren das höchstens
+# 4–5 Mbit/s, egal wie schnell das WLAN ist. Die Daten liegen im PSRAM
+# (CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP). Der Briefkasten muss ein ganzes Fenster
+# fassen (32768 / 1440 + 2), der des TCP/IP-Fadens mehr als eine Verbindung.
+# SACK: Geht ein Paket verloren, wird nur dieses wiederholt.
+# Senden nur 10 Pakete: Die Firmware des C6 verwirft grössere Stösse. Gemessen
+# (Guition, Tempotest, Mbit/s laden/senden): 5,6 KB 4,0/4,0; 32 KB laden und
+# 8,4 KB senden 13,6/5,2; 14 KB 13,5/8,9; 32 KB 13,4/2,0.
+CONFIG_LWIP_TCP_WND_DEFAULT=32768
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=14400
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=32
+CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64
+CONFIG_LWIP_TCP_SACK_OUT=y
 # ESP32-OS (U1): TLS-Speicher (mbedTLS) im PSRAM – der interne RAM reicht
 # neben Anzeige und WLAN nicht für einen TLS-Handshake. Zertifikatsbündel an
 # (Prüfung der Server-Zertifikate, nie abschalten).

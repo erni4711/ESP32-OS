@@ -13,7 +13,7 @@ fn pdf_probe() {
     let d = std::fs::read(&datei).expect("Datei");
     let p = desktop::pdf::Pdf::oeffnen(d).expect("PDF");
     let t = std::time::Instant::now();
-    let (l, texte) = desktop::pdf::seite_zeichnen(&p, seite.saturating_sub(1), skala, &kern::schrift::glyphe).expect("Seite");
+    let (l, texte) = desktop::pdf::seite_zeichnen(&p, seite.saturating_sub(1), skala, &desktop::pdf::systemschrift).expect("Seite");
     println!("Seite {seite}/{}: {}x{} in {:?}, {} Textstücke", p.seiten.len(), l.w, l.h, t.elapsed(), texte.len());
     let ziel = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/pdf_probe.png");
     std::fs::write(&ziel, spatz::image::encode_png(l.w, l.h, &l.px)).expect("PNG");

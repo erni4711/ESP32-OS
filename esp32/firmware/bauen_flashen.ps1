@@ -164,7 +164,7 @@ if ($Release) {
             # WLAN-Zugangsdaten und alle Entwicklungs-Schalter (Autopilot,
             # Testordner, Spiel-Tippen, Selbsttests, Fotos …) – sie wirken
             # zur Übersetzungszeit und gehören nie in ein Release
-            if ($k -like 'ESP32OS_*' -or $k -like 'KERN_*TEST' -or $k -in 'KONSOLE_AUTOPILOT', 'KONSOLE_BILDER', 'KONSOLE_RUNDGANG', 'KONSOLE_START', 'KONSOLE_WEICH') { $gesetzt += "$k ($ziel)" }
+            if ($k -like 'ESP32OS_*' -or $k -like 'KERN_*TEST' -or $k -like 'DOOM_*' -or $k -in 'KONSOLE_AUTOPILOT', 'KONSOLE_BILDER', 'KONSOLE_RUNDGANG', 'KONSOLE_START', 'KONSOLE_WEICH') { $gesetzt += "$k ($ziel)" }
         }
     }
     if ($gesetzt.Count -gt 0) {
@@ -235,6 +235,13 @@ if ($o_ziel) {
 $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' +
     [Environment]::GetEnvironmentVariable('Path', 'User') + ';C:\Program Files\LLVM\bin'
 $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
+# Bauprofil nur aus Cargo.toml: Stehen in der Umgebung noch die Werte für
+# schnelle Zwischenbauten der Tests (opt-level 1), entstünde still eine
+# Firmware, deren Bildausgabe 2,5-mal so lange braucht (22.12.).
+Get-ChildItem Env: | Where-Object { $_.Name -like 'CARGO_PROFILE_*' -or $_.Name -eq 'RUSTFLAGS' } | ForEach-Object {
+    Write-Warning "$($_.Name)=$($_.Value) gilt für die Firmware nicht"
+    Remove-Item "Env:$($_.Name)"
+}
 # Jedes Board baut in einen eigenen Ordner (nie das Abbild des anderen)
 $eo = if ($HatiLayout12M -and $ChipRevision -eq 'rev3_x') { 'C:\eh12_v3' } elseif ($HatiLayout12M) { 'C:\eh12' } elseif ($Board -eq 'guition') { 'C:\eo_guition' } elseif ($Board -eq 'waveshare-lcd-x' -and $ChipRevision -eq 'rev3_x') { 'C:\eo_lcd_x_v3' } elseif ($Board -eq 'waveshare-lcd-x') { 'C:\eo_lcd_x' } else { 'C:\eo' }
 $eoBasis = $eo
@@ -305,6 +312,12 @@ if ($Board -eq 'waveshare-lcd-x') {
     # Keep the LCD-X lock separate from the existing boards' lock.
     $env:CARGO_WORKSPACE_DIR = if ($ChipRevision -eq 'rev3_x') { 'O:\esp32\firmware\target\lcd-x-v3-project' } else { 'O:\esp32\firmware\target\lcd-x-project' }
     New-Item -ItemType Directory -Force $env:CARGO_WORKSPACE_DIR | Out-Null
+    # immer dieselben Fassungen der Komponenten
+    $sperre = "$env:CARGO_WORKSPACE_DIR\components_esp32p4.lock"
+    $soll = 'O:\esp32\firmware\components_lcd_x.lock'
+    # (nur bei anderem Inhalt: eine neue Datei liesse ESP-IDF ganz neu bauen)
+    $inhalt = { param($p) if (Test-Path $p) { (Get-Content -Raw $p) -replace "`r", '' } }
+    if ((& $inhalt $sperre) -ne (& $inhalt $soll)) { Copy-Item $soll $sperre -Force }
 } else {
     $env:CARGO_WORKSPACE_DIR = 'O:\esp32\firmware'
 }
@@ -450,7 +463,10 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "Aufspielen $($p.Name) fehlgeschlagen (Board an `"USB TO UART`"? Sonst BOOT halten + RESET)" }
     }
     if ($Daten) {
-        # Partition „daten“ (FAT mit Verschleißausgleich, siehe partitions.csv)
+        # Partition „daten“ (FAT mit Verschleißausgleich, siehe partitions.csv).
+        # Das Journal davor löschen: es gehört zum alten Inhalt (Z77)
+        espflash erase-region --port $Port --baud 921600 --non-interactive --after no-reset 0x12000 0xE000
+        if ($LASTEXITCODE -ne 0) { throw 'Journal löschen fehlgeschlagen' }
         espflash write-bin --port $Port --baud 921600 --non-interactive $(if ($Board -eq 'guition') { '0xF40000' } else { '0x1000000' }) $Daten
         if ($LASTEXITCODE -ne 0) { throw 'Daten-Abbild aufspielen fehlgeschlagen' }
     }

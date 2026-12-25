@@ -48,6 +48,7 @@ unsafe extern "C" {
     fn esp32os_wlan_verbinden(ssid: *const c_char, passwort: *const c_char) -> c_int;
     fn esp32os_wlan_trennen() -> c_int;
     fn esp32os_wlan_zustand(z: *mut ZustandRoh) -> c_int;
+    static mut esp32os_signal_alter: c_int;
     fn esp32os_wlan_suchen(liste: *mut NetzRoh, max: c_int) -> c_int;
     fn esp32os_wlan_versionen(host: *mut u32, cp: *mut u32, cp_ziel: *mut c_char, ziel_len: c_int) -> c_int;
     #[cfg(esp32os_c6_ota)]
@@ -57,6 +58,10 @@ unsafe extern "C" {
     fn esp32os_ntp_stopp();
     fn esp32os_ntp_gestellt() -> c_int;
 }
+
+/// Z21: angezeigter Name → echte SSID-Bytes (nur Namen, die kein UTF-8
+/// sind), aus der letzten Suche.
+static ROH_NAMEN: std::sync::Mutex<Vec<(String, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
 
 /// Versionen von esp_hosted (Host) und C6-Firmware als (Haupt, Neben, Fix).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,8 +168,11 @@ pub struct C6;
 impl kern::wlan::Treiber for C6 {
     fn zustand(&self) -> kern::wlan::Zustand {
         let mut z = ZustandRoh::default();
-        // SAFETY: Ausgabe in lokale Struktur.
-        unsafe { esp32os_wlan_zustand(&mut z) };
+        // SAFETY: einfache Zahl; Ausgabe in lokale Struktur.
+        unsafe {
+            esp32os_signal_alter = kern::wlan::signal_alter_ms() as c_int * 1000;
+            esp32os_wlan_zustand(&mut z);
+        }
         kern::wlan::Zustand {
             bereit: z.bereit != 0,
             verbindet: z.verbindet != 0,
@@ -182,29 +190,49 @@ impl kern::wlan::Treiber for C6 {
     }
 
     fn suchen(&self) -> Result<Vec<kern::wlan::Netz>, i32> {
+        let mut roh_namen = Vec::new();
         let mut roh = vec![NetzRoh { ssid: [0; 33], rssi: 0, kanal: 0, sicherheit: 0, ax: 0 }; 32];
         // SAFETY: Puffer für 32 Einträge.
         let n = unsafe { esp32os_wlan_suchen(roh.as_mut_ptr(), roh.len() as c_int) };
         if n < 0 {
             return Err(-n);
         }
-        Ok(roh[..n as usize]
+        let netze = roh[..n as usize]
             .iter()
             .map(|r| {
                 let b: Vec<u8> = r.ssid.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+                let ssid = String::from_utf8_lossy(&b).into_owned();
+                if ssid.as_bytes() != b.as_slice() {
+                    roh_namen.push((ssid.clone(), b));
+                }
                 kern::wlan::Netz {
-                    ssid: String::from_utf8_lossy(&b).into_owned(),
+                    ssid,
                     rssi: r.rssi,
                     kanal: r.kanal.clamp(0, 255) as u8,
                     sicherheit: kern::wlan::Sicherheit::aus_authmode(r.sicherheit),
                     ax: r.ax != 0,
                 }
             })
-            .collect())
+            .collect();
+        // im Kern-Abschnitt: Sperrobjekt und Liste in den System-Heap. Hier
+        // läuft das suchende Programm – sein Heap ist nach dem Ende weg, die
+        // nächste Suche griff ins Leere (Dauerprobe 22.12.: WLAN-Seite der
+        // Einstellungen, danach WLAN-Analyse → Absturz des Systems)
+        kern::kern_abschnitt(|| {
+            if let Ok(mut r) = ROH_NAMEN.lock() {
+                *r = roh_namen.clone();
+            }
+        });
+        Ok(netze)
     }
 
     fn verbinden(&self, ssid: &str, passwort: &str) -> Result<(), i32> {
-        let (Ok(s), Ok(p)) = (CString::new(ssid), CString::new(passwort)) else { return Err(-1) };
+        // Z21: Namen, die kein UTF-8 sind (etwa Latin-1-Umlaute älterer
+        // Router), mit den echten Bytes aus der letzten Suche – der
+        // angezeigte Name mit Ersatzzeichen passte nie
+        let bytes = kern::kern_abschnitt(|| ROH_NAMEN.lock().ok().and_then(|r| r.iter().find(|(n, _)| n == ssid).map(|(_, b)| b.clone())));
+        let bytes = bytes.unwrap_or_else(|| ssid.as_bytes().to_vec());
+        let (Ok(s), Ok(p)) = (CString::new(bytes), CString::new(passwort)) else { return Err(-1) };
         // SAFETY: gültige C-Zeichenketten während des Aufrufs.
         match unsafe { esp32os_wlan_verbinden(s.as_ptr(), p.as_ptr()) } {
             0 => Ok(()),

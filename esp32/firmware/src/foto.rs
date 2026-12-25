@@ -28,7 +28,7 @@ pub fn pause_us() -> u64 {
 pub fn senden(fb: *const u16, nummer: u32, gedreht: bool) {
     let beginn = crate::hw::now_us();
     log::info!("BILD {nummer} {LCD_W} {LCD_H} {SCREENSHOT_BAUD} {}", gedreht as u8);
-    crate::hw::LOG_STUMM.store(true, core::sync::atomic::Ordering::Release);
+    crate::hw::log_leise();
     // SAFETY: `fb` is a whole frame buffer that the PPA is not writing to (it
     // is on screen). The PPA wrote it by DMA, so drop stale cache lines.
     let data = unsafe {

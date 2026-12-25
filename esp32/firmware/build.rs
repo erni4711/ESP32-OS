@@ -26,6 +26,15 @@ fn main() {
         println!("cargo:rustc-env=ESP32OS_OGG_PFAD={p}");
         println!("cargo:rustc-cfg=esp32os_ogg_test");
     }
+    // Z137: MP3 mit Cover (`werkzeuge/test_cover.py`), auch ohne SD-Karte
+    println!("cargo:rustc-check-cfg=cfg(esp32os_cover_test)");
+    println!("cargo:rerun-if-env-changed=ESP32OS_COVER_TEST");
+    if let Ok(p) = std::env::var("ESP32OS_COVER_TEST") {
+        assert!(std::path::Path::new(&p).exists(), "MP3-Datei {p} fehlt");
+        println!("cargo:rerun-if-changed={p}");
+        println!("cargo:rustc-env=ESP32OS_COVER_PFAD={p}");
+        println!("cargo:rustc-cfg=esp32os_cover_test");
+    }
     // Entwicklungs-Build mit Heap-Tracing des Systemheaps (BR1: Leck im
     // internen RAM); braucht CONFIG_HEAP_TRACING_STANDALONE im sdkconfig
     println!("cargo:rustc-check-cfg=cfg(esp32os_heap_trace)");

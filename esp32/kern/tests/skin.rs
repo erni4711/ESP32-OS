@@ -53,6 +53,7 @@ fn fnv(px: &[u32]) -> u64 {
 
 #[test]
 fn shkvorka_mit_touch_faktor() {
+    kern::thema::STIL.store(kern::thema::OLDSCHOOL, std::sync::atomic::Ordering::Relaxed);
     kern::init(&kern::PC, P);
     kern::fenster::bildschirm(640, 360);
     kern::skin::anwenden(kern::skin::STANDARD, 2).unwrap();

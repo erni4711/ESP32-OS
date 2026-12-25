@@ -72,6 +72,35 @@ fn prog() {
         .collect();
     pruefe(namen == ["bilder", "c.txt", "Grüße.txt", "notiz.txt"], &format!("Liste UTF-8: {namen:?}"));
     pruefe(u32::from_le_bytes(b8[8..12].try_into().unwrap()) == 4, "Gesamtzahl");
+    // Z19: Puffer für 2 von 4 Einträgen – noch nicht EOF; Rest → EOF
+    let mut klein = vec![0u8; 32 + 2 * 560];
+    let (c, n) = d::ordner_lesen("/sd0/1", 0, 10, 3, &mut klein);
+    pruefe(c == d::OK && n == 2, &format!("70.1 Puffer voll ist kein EOF: {c} {n}"));
+    let (c, n) = d::ordner_lesen("/sd0/1", 2, 10, 3, &mut b8);
+    pruefe(c == d::EOF && n == 2, &format!("70.1 Rest → EOF: {c} {n}"));
+    // Z19: kein Ausbruch aus der Einhängung über '\\' oder ein Laufwerk
+    let mut g = [0u8; 16];
+    pruefe(d::lesen("/sd0/1/..\\geheim.txt", 0, &mut g).0 == d::NICHT_GEFUNDEN, "..\\ verlässt /sd0/1 nicht");
+    pruefe(d::lesen("/sd0/1/bilder/..\\..\\geheim.txt", 0, &mut g).0 == d::NICHT_GEFUNDEN, "..\\..\\");
+    let laufwerk = std::env::temp_dir().join("geheim.txt").to_string_lossy().replace('/', "\\");
+    pruefe(d::lesen(&format!("/sd0/1/{laufwerk}"), 0, &mut g).0 == d::NICHT_GEFUNDEN, "Laufwerk C: ersetzt den Pfad nicht");
+    pruefe(d::erstellen("/sd0/1/x:y", b"1").0 == d::NICHT_GEFUNDEN, "':' im Namen");
+    // Z19: 70.6 Schreibschutz und Datum zusammen, auch auf schreibgeschützter Datei
+    let mut a2 = [0u8; 32];
+    a2[0] = 1;
+    a2[24..28].copy_from_slice(&[5, 4, 3, 0]); // 03:04:05
+    a2[28..32].copy_from_slice(&[6, 5, 0xE4, 0x07]); // 6.5.2020
+    pruefe(d::attribute_setzen("/sd0/1/notiz.txt", &a2) == 0, "70.6 Schutz + Datum");
+    d::info("/sd0/1/notiz.txt", &mut info);
+    pruefe(info[0] & 1 == 1 && u16::from_le_bytes([info[30], info[31]]) == 2020 && info[28] == 6, &format!("70.6 Datum gesetzt: {:?}", &info[24..32]));
+    a2[30..32].copy_from_slice(&2021u16.to_le_bytes());
+    pruefe(d::attribute_setzen("/sd0/1/notiz.txt", &a2) == 0, "70.6 auf schreibgeschützter Datei");
+    d::info("/sd0/1/notiz.txt", &mut info);
+    pruefe(info[0] & 1 == 1 && u16::from_le_bytes([info[30], info[31]]) == 2021, "70.6 Datum 2021, Schutz bleibt");
+    a2[0] = 0;
+    pruefe(d::attribute_setzen("/sd0/1/notiz.txt", &a2) == 0, "70.6 Schutz weg");
+    d::info("/sd0/1/notiz.txt", &mut info);
+    pruefe(info[0] & 1 == 0, "70.6 nicht mehr geschützt");
     let mut attr = [0u8; 32];
     attr[0] = 1;
     pruefe(d::attribute_setzen("/sd0/1/c.txt", &attr) == 0, "70.6");
@@ -105,6 +134,9 @@ fn funktion_70_auf_eingehaengten_ordnern() {
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("sd")).unwrap();
     std::fs::create_dir_all(wurzel.join("sys")).unwrap();
+    // Z19: Dateien ausserhalb der Einhängungen, die kein Pfad erreichen darf
+    std::fs::write(wurzel.join("geheim.txt"), b"geheim").unwrap();
+    std::fs::write(std::env::temp_dir().join("geheim.txt"), b"geheim").unwrap();
     kern::init(&kern::PC, P);
     d::einhaengen("/sys", wurzel.join("sys"));
     d::einhaengen("/rd/1", wurzel.join("sys"));

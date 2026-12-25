@@ -17,6 +17,8 @@ use konsole::start::Speicher;
 const OS: [&core::ffi::CStr; 2] = [c"esp32os_a", c"esp32os_b"];
 /// NVS-Schlüssel: zuletzt gestarteter ESP32-OS-Platz (0 = a, 1 = b).
 const OS_SCHLUESSEL: &str = "os_platz";
+/// NVS-Schlüssel (Z21): frisch installiertes Update, das noch nie lief.
+const NEU_SCHLUESSEL: &str = "os_neu";
 
 fn finden(name: &core::ffi::CStr) -> *const sys::esp_partition_t {
     // SAFETY: Suche in der (statischen) Partitionstabelle.
@@ -41,10 +43,64 @@ fn brauchbar(p: *const sys::esp_partition_t) -> bool {
     }
 }
 
+/// Zustand im otadata (None: kein Eintrag bzw. nicht lesbar).
+fn zustand(p: *const sys::esp_partition_t) -> Option<sys::esp_ota_img_states_t> {
+    let mut z: sys::esp_ota_img_states_t = 0;
+    // SAFETY: gültige Partition; otadata über mmap – unter der Flash-Sperre.
+    (crate::flash_sperre::gesperrt(|| unsafe { sys::esp_ota_get_state_partition(p, &mut z) }) == 0).then_some(z)
+}
+
+/// Enthält der Platz ein Programm mit lesbarem Kopf?
+fn kopf_da(p: *const sys::esp_partition_t) -> bool {
+    if p.is_null() {
+        return false;
+    }
+    // SAFETY: gültige Partition; liest den Kopf.
+    unsafe {
+        let mut d: sys::esp_app_desc_t = core::mem::zeroed();
+        sys::esp_ota_get_partition_description(p, &mut d) == 0
+    }
+}
+
 /// Der ESP32-OS-Platz, in den Doom/Quake zurückkehren.
+///
+/// Z21: Der gemerkte Platz lief schon einmal sauber. Wird er beim Start
+/// unterbrochen (Reset, schwacher Akku, Absturz in den ersten Sekunden),
+/// markiert der Bootloader ihn als abgebrochen und startet wieder das Spiel –
+/// er bleibt trotzdem das Ziel, solange sein Abbild da ist (vorher ging es
+/// dann in den anderen Platz: leer → Neustart-Schleife, alt → stiller
+/// Rückfall). Ein frisch installiertes Update, das noch nie lief, geht vor –
+/// ausser es brach schon einmal ab (dann gilt wieder der gemerkte Platz).
 pub fn os_platz() -> &'static core::ffi::CStr {
-    let i = crate::store::Nvs::open().ok().and_then(|n| n.lesen(OS_SCHLUESSEL)).and_then(|b| b.first().copied()).map_or(0, |b| usize::from(b & 1));
-    if brauchbar(finden(OS[i])) { OS[i] } else { OS[1 - i] }
+    let nvs = crate::store::Nvs::open().ok();
+    let platz = |k: &str| nvs.as_ref().and_then(|n| n.lesen(k)).and_then(|b| b.first().copied()).map(|b| usize::from(b & 1));
+    let i = platz(OS_SCHLUESSEL).unwrap_or(0);
+    let ungueltig = |p| matches!(zustand(p), Some(z) if z == sys::esp_ota_img_states_t_ESP_OTA_IMG_INVALID);
+    let abgebrochen = |p| matches!(zustand(p), Some(z) if z == sys::esp_ota_img_states_t_ESP_OTA_IMG_ABORTED);
+    if let Some(neu) = platz(NEU_SCHLUESSEL)
+        && neu != i
+    {
+        let p = finden(OS[neu]);
+        if kopf_da(p) && !ungueltig(p) && !abgebrochen(p) {
+            return OS[neu];
+        }
+    }
+    let gemerkt = finden(OS[i]);
+    if kopf_da(gemerkt) && !ungueltig(gemerkt) {
+        return OS[i];
+    }
+    if brauchbar(finden(OS[1 - i])) { OS[1 - i] } else { OS[i] }
+}
+
+/// Z21: Nach einem installierten Update den neuen Platz vormerken – startet
+/// vorher ein Spiel, kehrt es in die neue Version zurück (sonst setzte es
+/// den alten Platz, und das Update ging still verloren).
+pub fn update_vormerken() {
+    if let Some(i) = OS.iter().position(|o| *o == update_platz())
+        && let Ok(n) = crate::store::Nvs::open()
+    {
+        n.schreiben(NEU_SCHLUESSEL, &[i as u8]);
+    }
 }
 
 /// Partition des Programms, das `id` enthält.
@@ -87,9 +143,14 @@ pub fn os_platz_merken() {
     let l = laufend();
     if let Some(i) = OS.iter().position(|o| o.to_str().ok() == Some(l))
         && let Ok(n) = crate::store::Nvs::open()
-        && n.lesen(OS_SCHLUESSEL).as_deref() != Some(&[i as u8])
     {
-        n.schreiben(OS_SCHLUESSEL, &[i as u8]);
+        if n.lesen(OS_SCHLUESSEL).as_deref() != Some(&[i as u8]) {
+            n.schreiben(OS_SCHLUESSEL, &[i as u8]);
+        }
+        // Z21: das vorgemerkte Update lief (oder ein anderer Platz läuft)
+        if n.lesen(NEU_SCHLUESSEL).is_some() {
+            n.loeschen(NEU_SCHLUESSEL);
+        }
     }
 }
 

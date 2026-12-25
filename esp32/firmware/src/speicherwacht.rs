@@ -84,7 +84,7 @@ pub fn zeile(sekunden: u64) -> String {
         .collect();
     // M6: Anteil der Fensterpuffer am Kern-System
     let fenster = kern::fenster::fensterpuffer();
-    let pool = crate::kern_board::pool_stand().map_or(String::new(), |(f, b, g)| format!(" Pool {f}/{g} KB (Block {b})"));
+    let pool = crate::kern_board::pool_stand().map_or(String::new(), |(f, b, g, s)| format!(" Pool {f}/{g} KB (Block {b}, System {s})"));
     format!(
         "SPEICHER t={sekunden}s intern frei {i} KB (Block {ib}, Min {imin}) PSRAM frei {p} KB (Block {pb}, Min {pmin}){pool} Kern-System {} KB (Fenster {} KB in {}) | {}",
         kern::system_belegt() / 1024,
@@ -144,6 +144,8 @@ pub fn starten() {
                 unsafe { esp32os_speicherbericht() };
             }
             n += 1;
+            // Z77: Journal des internen Speichers nebenher aufräumen
+            crate::daten::journal_vorbereiten();
             std::thread::sleep(Duration::from_secs(1));
         }
     });

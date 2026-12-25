@@ -75,7 +75,7 @@ fn beenden() -> (i32, i32) {
     (AX + BEENDEN.0 + BEENDEN.2 / 2, AY + BEENDEN.1 + BEENDEN.3 / 2)
 }
 
-/// Statuszeile (links vom Knopf) zeigt roten Text (Hinweis/Fehler)?
+/// Statuszeile (links vom Knopf) zeigt das Warnzeichen (orange)?
 fn status_rot() -> bool {
     let (w, _, px) = sys::foto();
     let y0 = (AY + BEENDEN.1) as usize;
@@ -83,7 +83,7 @@ fn status_rot() -> bool {
         (AX as usize + 8..AX as usize + 420).any(|x| {
             let p = px[y * w as usize + x];
             let (r, g, b) = ((p >> 16 & 255) as i32, (p >> 8 & 255) as i32, (p & 255) as i32);
-            r > g + 80 && r > b + 80
+            r > g + 50 && r > b + 80
         })
     })
 }
@@ -163,4 +163,55 @@ fn taskmanager_beendet_haengendes_programm() {
     std::thread::sleep(Duration::from_millis(1200));
     foto("a6_liste_nachher");
     assert_eq!(desktop::taskmanager::liste()[0].name, "taskmanager");
+
+    // Mehr Programme als Zeilen: die Liste rollt unter dem Finger, ein Tipp
+    // trifft danach die Zeile, die jetzt dort steht
+    for p in ["rechner", "uhr", "kalender", "sudoku"] {
+        kern::starte_name(p).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    let slot = sys::fenster_liste().iter().find(|f| f.titel == "Task manager").unwrap().slot;
+    sys::eingabe::aktivieren(slot);
+    std::thread::sleep(Duration::from_millis(1500));
+    foto("a6_viele");
+    let v = desktop::taskmanager::liste();
+    let (x, y) = zeile(4);
+    for i in 0..=10 {
+        f.g.schritt(f.t, [Some((x, y - i * 7)), None]);
+        f.t += 30;
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    f.t += 200; // kein Schwung
+    f.g.schritt(f.t, [Some((x, y - 70)), None]);
+    f.t += 50;
+    f.g.schritt(f.t, [None, None]);
+    f.t += 600;
+    std::thread::sleep(Duration::from_millis(500));
+    foto("a6_gerollt");
+    // zwei Zeilen weiter: dort, wo vorher Zeile 2 stand, steht Zeile 4
+    let hier = desktop::ui::knopf_mitte("taskmanager", desktop::taskmanager::K_ZEILE | v[4].pid).expect("Zeile 4 im Bild");
+    assert!((hier.1 - zeile(2).1).abs() <= 14, "um den Fingerweg gerollt: {hier:?} statt {:?}", zeile(2));
+    f.tippen(hier.0, hier.1);
+    f.tippen(bx, by);
+    let name = v[4].name;
+    assert!(!name.starts_with('@'), "{name}");
+    bis(|| !laeuft(name), "gewähltes Programm beendet");
+
+    // Direkt nach dem Rollen gehen auch die Knöpfe daneben: „Beenden“ und
+    // das × der Titelleiste (Prüfung 23.12.: beide waren weg)
+    std::thread::sleep(Duration::from_millis(600));
+    let knopf = || desktop::ui::knopf_mitte("taskmanager", desktop::taskmanager::K_BEENDEN).is_some();
+    assert!(knopf());
+    f.t += 1000;
+    for i in 0..=10 {
+        f.g.schritt(f.t, [Some((x, y - 60 + i * 7)), None]);
+        f.t += 30;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    f.g.schritt(f.t, [None, None]);
+    f.t += 600;
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(knopf(), "„Beenden“ nach dem Rollen");
+    f.tippen(FX + desktop::taskmanager::FW - 30, FY + 24);
+    bis(|| !laeuft("taskmanager"), "× nach dem Rollen");
 }

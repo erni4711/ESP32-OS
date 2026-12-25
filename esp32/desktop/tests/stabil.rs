@@ -104,8 +104,9 @@ fn programm(l: &mut Lauf, ordner: &str, programm: &str) {
     let vorher = fenster_slots();
     l.tipp(START.0, START.1);
     l.warte(1200);
-    if !ordner.is_empty() {
-        let (x, y) = desktop::shell::menue_eintrag_mitte(&format!("@{ordner}")).unwrap_or_else(|| panic!("Ordner {ordner}"));
+    // Z58: „Netzwerk...“ liegt in „Mehr Programme“
+    for (in_ordner, eintrag) in desktop::shell::ordner_weg(ordner) {
+        let (x, y) = desktop::shell::menue_eintrag_mitte_in(in_ordner, eintrag).unwrap_or_else(|| panic!("Ordner {eintrag}"));
         l.tipp(x, y);
         l.warte(1200);
     }
@@ -249,6 +250,8 @@ fn stabilitaetsrunde() {
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(&wurzel).unwrap();
     std::fs::copy(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../kolibri/daten/logo.png"), wurzel.join("logo.png")).unwrap();
+    // wie am Gerät ohne eigene Wahl; Lagen und Abläufe gelten für diesen Stil
+    kern::thema::vorgabe_setzen(kern::thema::OLDSCHOOL);
     kern::init(&kern::PC, desktop::PROGRAMME);
     kern::datei::einhaengen("/sys", &wurzel);
     kern::datei::einhaengen("/rd/1", &wurzel);
@@ -263,7 +266,7 @@ fn stabilitaetsrunde() {
     menue_auf_zu(&mut l, 3);
     // Ordner aus dem Menü selbst: Desktop-Programme stehen im Hauptmenü
     // (bei vollem Menü vorne in „Mehr“), der Zahlenschieber bei den Spielen
-    let ordner_von = |p: &str| ["", "mehr", "spiele"].into_iter().find(|o| desktop::shell::menue_eintrag_mitte_in(o, p).is_some()).unwrap_or_else(|| panic!("{p} in keinem Ordner"));
+    let ordner_von = |p: &str| desktop::shell::ORDNER.into_iter().find(|o| desktop::shell::menue_eintrag_mitte_in(o, p).is_some()).unwrap_or_else(|| panic!("{p} in keinem Ordner"));
     for a in anwendungen.iter().filter(|a| a.auf_desktop && !a.programm.starts_with('@')) {
         programm(&mut l, ordner_von(a.programm), a.programm);
         menue_auf_zu(&mut l, 2);

@@ -1,0 +1,56 @@
+Dauerlauf mit Z111–Z123 (auszuliefernder Stand), Guition, 23.12.2026, 40 min (stabil_lauf.ps1 mit stil_dauer.py)
+Fünf Aussehen (Liquid Glass hell/dunkel, Schlicht, KolibriOS hell/dunkel) reihum, je Runde alle Programme,
+dazu Timer in der Glas-Insel, Karte, App-Übersicht, alle schliessen, Mitteilung.
+Programmstarts: 475   Runden: 11
+Gezählt werden auch „ABSTURZ: Programm …“, „zu wenig Systemspeicher“ und „kein Start“:
+Stabilitätsrunde 2026-12-23, 40 min
+Guru Meditation (CPU-Fehler)   0
+abort()                        0
+Rust-Panik                     0
+Programm abgestürzt            0
+Speicher voll                  0
+Neustart (Boot-ROM)            0
+Summe: 0
+
+Speicher alle zwei Minuten (Pool System = Blöcke des Systems im Bereich der Programme):
+  SPEICHER t=0s intern frei 281 KB (Block 160, Min 216) PSRAM frei 26268 KB (Block 26112, Min 26268) Kern-System 449 KB (Fenster 0 KB in 0)
+  SPEICHER t=30s intern frei 182 KB (Block 62, Min 109) PSRAM frei 1446 KB (Block 1344, Min 1356) Pool 8750/17408 KB (Block 8185, System 0) Kern-System 5398 KB (Fenster 900 KB in 3)
+  SPEICHER t=90s intern frei 178 KB (Block 62, Min 105) PSRAM frei 1266 KB (Block 592, Min 628) Pool 10408/17408 KB (Block 10233, System 390) Kern-System 5961 KB (Fenster 1192 KB in 4)
+  SPEICHER t=150s intern frei 180 KB (Block 62, Min 105) PSRAM frei 1037 KB (Block 640, Min 628) Pool 14376/17408 KB (Block 13992, System 390) Kern-System 6184 KB (Fenster 1192 KB in 4)
+  SPEICHER t=210s intern frei 178 KB (Block 62, Min 105) PSRAM frei 702 KB (Block 384, Min 576) Pool 14527/17408 KB (Block 14382, System 239) Kern-System 6079 KB (Fenster 1041 KB in 4)
+  SPEICHER t=271s intern frei 178 KB (Block 62, Min 103) PSRAM frei 1671 KB (Block 528, Min 570) Pool 12970/17408 KB (Block 12405, System 900) Kern-System 5787 KB (Fenster 1192 KB in 4)
+  SPEICHER t=331s intern frei 177 KB (Block 62, Min 103) PSRAM frei 1262 KB (Block 528, Min 570) Pool 13738/17408 KB (Block 13482, System 900) Kern-System 6191 KB (Fenster 1192 KB in 4)
+  SPEICHER t=391s intern frei 179 KB (Block 62, Min 103) PSRAM frei 1300 KB (Block 928, Min 570) Pool 13866/17408 KB (Block 13482, System 900) Kern-System 6150 KB (Fenster 1065 KB in 4)
+  SPEICHER t=451s intern frei 180 KB (Block 62, Min 103) PSRAM frei 1523 KB (Block 928, Min 570) Pool 14046/17408 KB (Block 13482, System 900) Kern-System 5927 KB (Fenster 802 KB in 3)
+  SPEICHER t=511s intern frei 178 KB (Block 62, Min 103) PSRAM frei 1933 KB (Block 528, Min 570) Pool 13932/17408 KB (Block 13032, System 450) Kern-System 5077 KB (Fenster 1317 KB in 5)
+  SPEICHER t=572s intern frei 180 KB (Block 62, Min 103) PSRAM frei 1883 KB (Block 528, Min 570) Pool 14188/17408 KB (Block 13032, System 450) Kern-System 5123 KB (Fenster 1192 KB in 4)
+  SPEICHER t=632s intern frei 180 KB (Block 62, Min 103) PSRAM frei 1778 KB (Block 528, Min 570) Pool 13932/17408 KB (Block 13032, System 450) Kern-System 5196 KB (Fenster 1192 KB in 4)
+  SPEICHER t=692s intern frei 178 KB (Block 62, Min 103) PSRAM frei 2446 KB (Block 928, Min 570) Pool 8300/17408 KB (Block 7735, System 450) Kern-System 4571 KB (Fenster 1192 KB in 4)
+  SPEICHER t=752s intern frei 180 KB (Block 62, Min 103) PSRAM frei 2821 KB (Block 928, Min 570) Pool 14496/17408 KB (Block 13932, System 450) Kern-System 4196 KB (Fenster 802 KB in 3)
+  SPEICHER t=812s intern frei 179 KB (Block 62, Min 103) PSRAM frei 2368 KB (Block 928, Min 570) Pool 14316/17408 KB (Block 13932, System 450) Kern-System 4647 KB (Fenster 1175 KB in 4)
+  SPEICHER t=873s intern frei 178 KB (Block 62, Min 103) PSRAM frei 2504 KB (Block 928, Min 570) Pool 14316/17408 KB (Block 13932, System 450) Kern-System 4513 KB (Fenster 1041 KB in 4)
+  SPEICHER t=933s intern frei 180 KB (Block 62, Min 103) PSRAM frei 2389 KB (Block 928, Min 570) Pool 13420/17408 KB (Block 12855, System 450) Kern-System 4626 KB (Fenster 1161 KB in 4)
+  SPEICHER t=993s intern frei 180 KB (Block 62, Min 103) PSRAM frei 2312 KB (Block 928, Min 570) Pool 14188/17408 KB (Block 13932, System 450) Kern-System 4698 KB (Fenster 1173 KB in 4)
+  SPEICHER t=1053s intern frei 182 KB (Block 62, Min 103) PSRAM frei 2672 KB (Block 928, Min 570) Pool 14496/17408 KB (Block 13932, System 450) Kern-System 4343 KB (Fenster 802 KB in 3)
+  SPEICHER t=1114s intern frei 181 KB (Block 62, Min 103) PSRAM frei 2280 KB (Block 928, Min 570) Pool 8300/17408 KB (Block 7735, System 450) Kern-System 4734 KB (Fenster 1192 KB in 4)
+  SPEICHER t=1174s intern frei 182 KB (Block 62, Min 103) PSRAM frei 1719 KB (Block 928, Min 570) Pool 14046/17408 KB (Block 13482, System 900) Kern-System 5733 KB (Fenster 802 KB in 3)
+  SPEICHER t=1234s intern frei 183 KB (Block 62, Min 103) PSRAM frei 1522 KB (Block 928, Min 570) Pool 14046/17408 KB (Block 13482, System 900) Kern-System 5926 KB (Fenster 802 KB in 3)
+  SPEICHER t=1294s intern frei 183 KB (Block 62, Min 103) PSRAM frei 1117 KB (Block 528, Min 570) Pool 13482/17408 KB (Block 13482, System 900) Kern-System 6326 KB (Fenster 1192 KB in 4)
+  SPEICHER t=1355s intern frei 182 KB (Block 62, Min 103) PSRAM frei 1731 KB (Block 528, Min 570) Pool 7850/17408 KB (Block 6835, System 900) Kern-System 5723 KB (Fenster 1192 KB in 4)
+  SPEICHER t=1415s intern frei 181 KB (Block 62, Min 103) PSRAM frei 1350 KB (Block 528, Min 570) Pool 5802/17408 KB (Block 4787, System 900) Kern-System 6098 KB (Fenster 1192 KB in 4)
+  SPEICHER t=1475s intern frei 182 KB (Block 62, Min 103) PSRAM frei 1181 KB (Block 528, Min 570) Pool 13866/17408 KB (Block 13032, System 900) Kern-System 6265 KB (Fenster 1192 KB in 4)
+  SPEICHER t=1535s intern frei 182 KB (Block 62, Min 103) PSRAM frei 1287 KB (Block 928, Min 570) Pool 13717/17408 KB (Block 13032, System 900) Kern-System 6158 KB (Fenster 1041 KB in 4)
+  SPEICHER t=1596s intern frei 184 KB (Block 62, Min 103) PSRAM frei 2079 KB (Block 928, Min 570) Pool 13420/17408 KB (Block 12405, System 450) Kern-System 4925 KB (Fenster 1192 KB in 4)
+  SPEICHER t=1656s intern frei 184 KB (Block 62, Min 103) PSRAM frei 1940 KB (Block 928, Min 570) Pool 14188/17408 KB (Block 13482, System 450) Kern-System 5060 KB (Fenster 1192 KB in 4)
+  SPEICHER t=1716s intern frei 184 KB (Block 62, Min 103) PSRAM frei 1979 KB (Block 928, Min 570) Pool 14188/17408 KB (Block 13482, System 450) Kern-System 5019 KB (Fenster 1044 KB in 4)
+  SPEICHER t=1776s intern frei 186 KB (Block 62, Min 103) PSRAM frei 2188 KB (Block 928, Min 570) Pool 14496/17408 KB (Block 13482, System 450) Kern-System 4811 KB (Fenster 802 KB in 3)
+  SPEICHER t=1837s intern frei 182 KB (Block 62, Min 103) PSRAM frei 2327 KB (Block 928, Min 570) Pool 13932/17408 KB (Block 13932, System 450) Kern-System 4678 KB (Fenster 1288 KB in 5)
+  SPEICHER t=1897s intern frei 184 KB (Block 62, Min 103) PSRAM frei 2384 KB (Block 928, Min 570) Pool 14188/17408 KB (Block 13932, System 450) Kern-System 4626 KB (Fenster 1161 KB in 4)
+  SPEICHER t=1957s intern frei 184 KB (Block 62, Min 103) PSRAM frei 2368 KB (Block 928, Min 570) Pool 13932/17408 KB (Block 13932, System 450) Kern-System 4638 KB (Fenster 1173 KB in 4)
+  SPEICHER t=2017s intern frei 184 KB (Block 62, Min 103) PSRAM frei 2373 KB (Block 928, Min 570) Pool 8300/17408 KB (Block 7735, System 450) Kern-System 4636 KB (Fenster 1192 KB in 4)
+  SPEICHER t=2077s intern frei 184 KB (Block 62, Min 103) PSRAM frei 2357 KB (Block 928, Min 570) Pool 6252/17408 KB (Block 5687, System 450) Kern-System 4651 KB (Fenster 1192 KB in 4)
+  SPEICHER t=2137s intern frei 185 KB (Block 62, Min 103) PSRAM frei 2296 KB (Block 928, Min 570) Pool 14316/17408 KB (Block 13932, System 450) Kern-System 4711 KB (Fenster 1175 KB in 4)
+  SPEICHER t=2198s intern frei 183 KB (Block 62, Min 103) PSRAM frei 2126 KB (Block 928, Min 570) Pool 14007/17408 KB (Block 13932, System 450) Kern-System 4880 KB (Fenster 1342 KB in 5)
+  SPEICHER t=2258s intern frei 187 KB (Block 62, Min 103) PSRAM frei 1580 KB (Block 928, Min 570) Pool 12970/17408 KB (Block 12405, System 900) Kern-System 5865 KB (Fenster 1192 KB in 4)
+  SPEICHER t=2318s intern frei 183 KB (Block 62, Min 103) PSRAM frei 1354 KB (Block 928, Min 570) Pool 13738/17408 KB (Block 13482, System 900) Kern-System 6087 KB (Fenster 1069 KB in 4)
+  SPEICHER t=2378s intern frei 187 KB (Block 62, Min 103) PSRAM frei 1291 KB (Block 928, Min 570) Pool 13738/17408 KB (Block 13482, System 900) Kern-System 6147 KB (Fenster 1044 KB in 4)

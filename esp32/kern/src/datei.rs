@@ -147,6 +147,12 @@ fn aufloesen(pfad: &str) -> Result<Ziel, u32> {
         if klein.len() >= pt.len() && klein[..pt.len()].iter().zip(&pt).all(|(a, b)| a == b) {
             let mut h = host.clone();
             for t in &teile[pt.len()..] {
+                // Z19: nur echte Namen – mit '\' (Trenner unter Windows und in
+                // FatFs) oder ':' (Laufwerk) verliess „..\..“ bzw. „C:\x“ die
+                // Einhängung, `push` ersetzt bei „C:“ sogar den ganzen Pfad
+                if t.contains(['\\', ':', '\0']) {
+                    return Err(NICHT_GEFUNDEN);
+                }
                 h.push(t);
             }
             return Ok(Ziel::Host(h, teile.len() == pt.len()));
@@ -352,8 +358,36 @@ pub fn ordner_lesen(pfad: &str, start: u32, anzahl: u32, kod: u32, buf: &mut [u8
         buf[0..4].copy_from_slice(&1u32.to_le_bytes());
         buf[4..8].copy_from_slice(&n.to_le_bytes());
         buf[8..12].copy_from_slice(&gesamt.to_le_bytes());
-        (if n < anzahl { EOF } else { OK }, n)
+        // EOF nur am Ende der Liste – Z19: vorher auch, wenn nur der Puffer
+        // voll war (ein Programm, das bei EOF aufhört, zeigte zu wenig)
+        (if n < anzahl && u64::from(start) + u64::from(n) >= u64::from(gesamt) { EOF } else { OK }, n)
     })
+}
+
+/// Namen in einem Ordner und ob es selbst einer ist, höchstens `max`, in der
+/// Reihenfolge des Dateisystems. Ohne Grösse und Datum: Die kosten auf einer
+/// Karte je Datei eine Suche durch den ganzen Ordner.
+pub fn namen(pfad: &str, max: usize) -> Vec<(String, bool)> {
+    pruefe_ende();
+    crate::prozess::ins_programm(kern_abschnitt(|| match aufloesen(pfad) {
+        Ok(Ziel::Host(h, _)) => fs::read_dir(&h).map_or_else(|_| Vec::new(), |r| r.flatten().take(max).map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().is_ok_and(|t| t.is_dir()))).collect()),
+        _ => Vec::new(),
+    }))
+}
+
+/// Schreiben bis alles drin ist; Z19: bei Fehler (Speicher voll) mit der
+/// Zahl der schon geschriebenen Bytes wie KolibriOS (vorher immer 0).
+fn alles_schreiben(f: &mut fs::File, daten: &[u8]) -> (u32, u32) {
+    let mut n = 0;
+    while n < daten.len() {
+        match f.write(&daten[n..]) {
+            Ok(0) => return (VOLL, n as u32),
+            Ok(k) => n += k,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return (fehler(&e), n as u32),
+        }
+    }
+    (OK, n as u32)
 }
 
 /// Unterfunktion 2: Datei anlegen/überschreiben → (Code, geschrieben).
@@ -364,8 +398,8 @@ pub fn erstellen(pfad: &str, daten: &[u8]) -> (u32, u32) {
             Ok(h) => h,
             Err(c) => return (c, 0),
         };
-        match fs::File::create(&h).and_then(|mut f| f.write_all(daten)) {
-            Ok(()) => (OK, daten.len() as u32),
+        match fs::File::create(&h) {
+            Ok(mut f) => alles_schreiben(&mut f, daten),
             Err(e) => (fehler(&e), 0),
         }
     })
@@ -445,10 +479,10 @@ pub fn schreiben(pfad: &str, offset: u64, daten: &[u8]) -> (u32, u32) {
                 f.set_len(offset)?;
             }
             f.seek(SeekFrom::Start(offset))?;
-            f.write_all(daten)
+            Ok(f)
         });
         match r {
-            Ok(()) => (OK, daten.len() as u32),
+            Ok(mut f) => alles_schreiben(&mut f, daten),
             Err(e) => (fehler(&e), 0),
         }
     })
@@ -504,18 +538,25 @@ pub fn attribute_setzen(pfad: &str, attr: &[u8]) -> u32 {
             return VERWEIGERT;
         }
         let r = (|| -> std::io::Result<()> {
+            // Z19: erst die Zeit (braucht Schreibzugriff), dann der
+            // Schreibschutz – vorher scheiterte die Zeit an einer eben
+            // schreibgeschützten Datei, der Schutz blieb trotzdem gesetzt
             let mut p = fs::metadata(&h)?.permissions();
-            p.set_readonly(attr[0] & 1 != 0);
-            fs::set_permissions(&h, p)?;
+            if p.readonly() {
+                p.set_readonly(false);
+                fs::set_permissions(&h, p.clone())?;
+            }
             let (z, d) = (&attr[24..28], &attr[28..32]);
             let jahr = u16::from_le_bytes([d[2], d[3]]);
             if jahr >= 1970 && h.is_file() {
                 let tage = crate::zeit::tage_aus_datum(i64::from(jahr), u32::from(d[1]), u32::from(d[0]));
                 let lokal = tage * 86_400 + i64::from(z[2]) * 3600 + i64::from(z[1]) * 60 + i64::from(z[0]);
-                let utc = lokal - (crate::zeit::lokal(lokal) - lokal);
+                let utc = crate::zeit::utc_aus_lokal(lokal);
                 let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(utc.max(0) as u64);
                 fs::OpenOptions::new().write(true).open(&h)?.set_modified(t)?;
             }
+            p.set_readonly(attr[0] & 1 != 0);
+            fs::set_permissions(&h, p)?;
             Ok(())
         })();
         r.map_or_else(|e| fehler(&e), |()| OK)

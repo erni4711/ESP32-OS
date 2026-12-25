@@ -535,6 +535,11 @@ void G_BuildTiccmd (ticcmd_t* cmd, int maketic)
     }
 
     forward += mousey; 
+    {
+        // ESP32-OS (Z21): Laufen per Knüppel, unabhängig vom Maus-Regler
+        extern int dg_lauf;
+        forward += dg_lauf;
+    }
 
     if (strafe) 
 	side += mousex*2; 

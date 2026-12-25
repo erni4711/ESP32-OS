@@ -1,6 +1,7 @@
 //! P6-Nachweis (PC): Bildschirmfoto per langem Druck auf die Uhr der
 //! Taskleiste und über das Startmenü – PNG im Ordner Screenshots der
-//! SD-Karte, gelesen und mit dem Bildschirm verglichen.
+//! SD-Karte, gelesen und mit dem Bildschirm verglichen. Z35: ein kurzer
+//! Tipp auf die Uhr öffnet den Kalender (offen: nach vorne, kein zweiter).
 
 use desktop::gesten::Gesten;
 use kern::{KernAlloc, sys};
@@ -44,6 +45,12 @@ impl Finger {
     }
 }
 
+fn foto(name: &str) {
+    let (w, h, px) = sys::foto();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
+    desktop::bild_schreiben(&dir.join(format!("{name}.png")), &spatz::image::encode_png(w, h, &px));
+}
+
 fn dateien(o: &Path) -> Vec<std::path::PathBuf> {
     let mut v: Vec<_> = std::fs::read_dir(o).map(|d| d.map(|e| e.unwrap().path()).collect()).unwrap_or_default();
     v.sort();
@@ -54,11 +61,11 @@ fn pruefen(datei: &Path) {
     let d = std::fs::read(datei).unwrap();
     let (_, v) = kolibri::dekoder::dekodieren(&d).expect("PNG lesbar");
     assert_eq!((v[0].w, v[0].h), (640, 360));
-    // Desktop oben rechts und die Taskleiste links sind im Bild wie am Schirm.
+    // Desktop rechts (unter dem Hinweis) und die Taskleiste links sind im Bild wie am Schirm.
     // Bis zu 2 s lang vergleichen: läuft gerade ein Neuzeichnen (z. B. die
     // Meldung erscheint, Startknopf hell), stimmt ein einzelnes Foto nicht
     // (einmal rot im Gesamtlauf 14.12.)
-    let punkte = [(600usize, 40usize), (20, 340)];
+    let punkte = [(600usize, 150usize), (20, 340)];
     let t = Instant::now();
     loop {
         let (w, _, px) = sys::foto();
@@ -92,14 +99,30 @@ fn bildschirmfoto_per_uhr_und_menue() {
     f.halten(640 - 30, 360 - 24, 700);
     bis(|| dateien(&ordner).len() == 1, "Bildschirmfoto über die Uhr");
     pruefen(&dateien(&ordner)[0]);
-    bis(|| sys::fenster_liste().iter().any(|w| w.titel == "Screenshot"), "Meldung");
+    // Z107: der Hinweis nennt den Ordner und öffnet das Bild beim Antippen
+    let hinweis = || kern::liste().iter().any(|p| p.name == "@notify" && !p.endet);
+    // (das Programm trägt sich erst nach dem Start in den Verlauf ein)
+    bis(|| hinweis() && !desktop::notify::verlauf().is_empty(), "Hinweis");
+    let m = desktop::notify::verlauf().into_iter().next().unwrap();
+    assert_eq!((m.titel.as_str(), m.text.as_str()), ("Screenshot saved", "SD card / Screenshots"));
+    assert!(m.ziel.starts_with("/sd0/1/Screenshots/") && m.ziel.ends_with(".png"), "{}", m.ziel);
     let n = std::fs::metadata(&dateien(&ordner)[0]).unwrap().len();
-    assert!(n < 60_000, "PNG klein: {n} Bytes");
-    // Meldung schliessen (OK), dann über das Startmenü
-    let ok = sys::fenster_liste().into_iter().find(|w| w.titel == "Screenshot").unwrap();
-    let (mx, my, mw, mh) = kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.slots[ok.slot].as_ref().and_then(|s| s.fenster.as_ref()).map(|f| (f.x, f.y, f.w, f.h)).unwrap()));
-    f.tippen(mx + mw - 10 - 55 - 10, my + mh - 50);
-    bis(|| !sys::fenster_liste().iter().any(|w| w.titel == "Screenshot"), "Meldung zu");
+    // mit dem weichen Hintergrundbild rund 190 KB
+    assert!(n < 260_000, "PNG klein: {n} Bytes");
+    bis(|| desktop::ui::knopf_holen("@notify", 2).is_some(), "Hinweis antippbar");
+    std::thread::sleep(Duration::from_millis(400));
+    foto("z107_hinweis");
+    f.tippen(500, 36);
+    let betrachter = || kern::liste().iter().any(|p| p.name == "bildbetrachter" && !p.endet);
+    bis(|| betrachter() && !hinweis(), "Bild offen, Hinweis weg");
+    std::thread::sleep(Duration::from_millis(800));
+    foto("z107_geoeffnet");
+    for p in kern::liste().iter().filter(|p| p.name == "bildbetrachter") {
+        kern::beende(p.pid);
+    }
+    bis(|| !betrachter(), "Betrachter zu");
+    assert_eq!(desktop::notify::UNGELESEN.load(std::sync::atomic::Ordering::Relaxed), 0, "eigene Handlung");
+    // dann über das Startmenü
     f.tippen(40, 360 - 20);
     bis(|| sys::fenster_liste().iter().any(|w| w.titel == "ESP32-OS"), "Startmenü");
     // Ordner „System“ im Startmenü, darin der Eintrag
@@ -114,7 +137,23 @@ fn bildschirmfoto_per_uhr_und_menue() {
     // Das Menü ist auf dem Foto nicht mehr zu sehen (vor der Aufnahme geschlossen)
     let d = std::fs::read(&zweites).unwrap();
     let (_, v) = kolibri::dekoder::dekodieren(&d).unwrap();
-    assert!(v[0].px[(my as usize + 60) * 640 + 100] & 0xFF_FFFF != 0xF4F4F4, "Menü nicht im Bild");
+    assert!(v[0].px[160 * 640 + 100] & 0xFF_FFFF != 0xF4F4F4, "Menü nicht im Bild");
     let ziel = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet/p6_screenshot.png");
     std::fs::copy(&zweites, ziel).unwrap();
+
+    // Z35: kurzer Tipp auf die Uhr → Kalender
+    let kalender = || sys::fenster_liste().into_iter().filter(|w| w.titel == "Calendar" || w.titel == "Kalender").collect::<Vec<_>>();
+    f.tippen(640 - 30, 360 - 24);
+    bis(|| kalender().len() == 1, "Kalender über die Uhr");
+    assert_eq!(dateien(&ordner).len(), 2, "kurzer Tipp macht kein Bildschirmfoto");
+    // minimiert, dann wieder Tipp auf die Uhr: derselbe Kalender kommt nach vorne
+    sys::minimieren(0, kalender()[0].slot as u32);
+    bis(|| kalender().first().is_some_and(|w| w.minimiert), "Kalender minimiert");
+    // Z37: Sprache gewechselt – das Fenster heisst noch „Calendar“, wird
+    // aber am Programm erkannt (kein zweiter Kalender)
+    kern::sprache::setzen(kern::sprache::Sprache::Deutsch);
+    f.tippen(640 - 30, 360 - 24);
+    bis(|| kalender().first().is_some_and(|w| !w.minimiert && w.aktiv), "Kalender wieder vorne");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(kalender().len(), 1, "kein zweiter Kalender");
 }

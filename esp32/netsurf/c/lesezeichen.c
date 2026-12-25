@@ -22,6 +22,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <stdint.h>
 #ifdef _WIN32
 #include <direct.h>
 #endif
@@ -31,8 +32,11 @@
 #include "utils/nsoption.h"
 #include "utils/nsurl.h"
 #include "netsurf/browser_window.h"
+
+#include "aussehen.h"
 #include "netsurf/content.h"
 #include "netsurf/url_db.h"
+#include "netsurf/cookie_db.h"
 #include "content/hlcache.h"
 #include "desktop/browser_private.h"
 #include "desktop/hotlist.h"
@@ -51,7 +55,7 @@ static char ordner[200];
 static bool bereit;
 
 /* gui.c-Kopie: Beschriftung des Knopfs „Merken“ */
-void ns_merken_knopf_text(const char *text);
+void ns_merken_knopf_neu(void);
 
 static bool deutsch(void)
 {
@@ -105,6 +109,104 @@ const char *ns_download_ordner(void)
 	return dl;
 }
 
+/* Z24: Datei atomar ersetzen. Erst „<ziel>.neu“ ganz schreiben, dann die
+ * alte Datei weg und umbenennen (FAT ersetzt beim Umbenennen nicht). Strom
+ * weg beim Schreiben: die alte Datei bleibt; zwischen Löschen und
+ * Umbenennen: beim Start gilt „.neu“ (wiederherstellen). */
+static void neu_pfad(char *neu, size_t n, const char *ziel)
+{
+	snprintf(neu, n, "%s.neu", ziel);
+}
+
+/* Freier Platz auf dem Datenträger von `pfad` in Bytes (UINT64_MAX =
+ * unbekannt); Tests setzen NS_TEST_PLATZ_FREI */
+#ifdef ESP_PLATFORM
+int esp32os_fat_info(const char *ort, uint64_t *gesamt, uint64_t *frei); /* firmware, sdkarte.c */
+#endif
+static uint64_t platz_frei(const char *pfad)
+{
+	const char *e = getenv("NS_TEST_PLATZ_FREI");
+	if (e != NULL && e[0] != '\0')
+		return strtoull(e, NULL, 10);
+#ifdef ESP_PLATFORM
+	{
+		/* Einhängepunkt: erster Pfadteil („/daten“, „/sd“) */
+		char ort[32];
+		const char *sl = pfad[0] == '/' ? strchr(pfad + 1, '/') : NULL;
+		uint64_t gesamt = 0, frei = 0;
+		size_t l = sl != NULL ? (size_t)(sl - pfad) : strlen(pfad);
+		if (l == 0 || l >= sizeof ort)
+			return UINT64_MAX;
+		memcpy(ort, pfad, l);
+		ort[l] = '\0';
+		return esp32os_fat_info(ort, &gesamt, &frei) == 0 ? frei : UINT64_MAX;
+	}
+#else
+	/* PC (Tests): unbekannt, nur NS_TEST_PLATZ_FREI */
+	(void)pfad;
+	return UINT64_MAX;
+#endif
+}
+
+/* Review Z24: NetSurf prüft beim Schreiben keine Fehler – bei vollem
+ * Speicher wäre die .neu-Datei abgeschnitten, aber nicht leer. Ganz gilt
+ * sie nur, wenn sie mit einem Zeilenende schliesst und danach noch
+ * PLATZ_RESERVE frei ist. */
+#define PLATZ_RESERVE (16u * 1024u)
+static bool ganz_geschrieben(const char *neu)
+{
+	FILE *f;
+	int c = EOF;
+	if (platz_frei(neu) < PLATZ_RESERVE)
+		return false;
+	f = fopen(neu, "rb");
+	if (f == NULL)
+		return false;
+	if (fseek(f, -1, SEEK_END) == 0)
+		c = fgetc(f);
+	fclose(f);
+	return c == '\n';
+}
+
+static void ersetzen(const char *ziel)
+{
+	char neu[280];
+	struct stat st;
+	neu_pfad(neu, sizeof neu, ziel);
+	if (stat(neu, &st) != 0 || st.st_size == 0 || !ganz_geschrieben(neu)) {
+		MELDEN("%s nicht ersetzt (Speicher voll oder unvollständig)", ziel);
+		remove(neu);
+		return;
+	}
+	remove(ziel);
+	if (rename(neu, ziel) != 0)
+		MELDEN("%s nicht ersetzt (errno %d)", ziel, errno);
+}
+
+static void wiederherstellen(const char *ziel)
+{
+	char neu[280];
+	struct stat st;
+	neu_pfad(neu, sizeof neu, ziel);
+	if (stat(neu, &st) != 0)
+		return;
+	if (stat(ziel, &st) != 0) {
+		/* zwischen Löschen und Umbenennen unterbrochen: „.neu“ ist ganz */
+		if (rename(neu, ziel) == 0)
+			MELDEN("%s aus .neu wiederhergestellt", ziel);
+	} else {
+		/* beim Schreiben unterbrochen: halbe Datei weg */
+		remove(neu);
+	}
+}
+
+/* Test (Z24): Beenden ohne Speichern wie nach einem Absturz */
+static bool test_ohne_speichern(void)
+{
+	const char *e = getenv("NS_TEST_ENDE_OHNE_SPEICHERN");
+	return e != NULL && e[0] != '\0';
+}
+
 /* Vor netsurf_init (gui.c-Kopie): Datenordner bestimmen, Cookie-Dateien */
 void ns_daten_optionen(void)
 {
@@ -120,6 +222,7 @@ void ns_daten_optionen(void)
 		return;
 	ordner_anlegen(ordner);
 	if (pfad(p, sizeof p, "Cookies")) {
+		wiederherstellen(p);
 		nsoption_set_charp(cookie_file, strdup(p));
 		nsoption_set_charp(cookie_jar, strdup(p));
 	}
@@ -131,6 +234,8 @@ void ns_daten_start(void)
 	char p[256];
 	struct stat st;
 	nserror e;
+	if (pfad(p, sizeof p, "Adressen"))
+		wiederherstellen(p);
 	if (pfad(p, sizeof p, "Adressen") && stat(p, &st) == 0)
 		urldb_load(p);
 	if (pfad(p, sizeof p, "Lesezeichen")) {
@@ -153,15 +258,63 @@ void ns_daten_start(void)
 
 static void adressen_speichern(void)
 {
-	char p[256];
-	if (pfad(p, sizeof p, "Adressen"))
-		urldb_save(p);
+	char p[256], neu[280];
+	if (!pfad(p, sizeof p, "Adressen"))
+		return;
+	neu_pfad(neu, sizeof neu, p);
+	if (urldb_save(neu) == NSERROR_OK)
+		ersetzen(p);
+	else
+		remove(neu);
+}
+
+/* Beim Beenden (gui.c-Kopie, statt urldb_save_cookies) und zwischendurch:
+ * Cookies atomar in den Datenordner; ohne Ordner wie bisher nach
+ * cookie_jar */
+static void cookies_speichern(void)
+{
+	char p[256], neu[280];
+	if (!pfad(p, sizeof p, "Cookies")) {
+		if (nsoption_charp(cookie_jar) != NULL)
+			urldb_save_cookies(nsoption_charp(cookie_jar));
+		return;
+	}
+	neu_pfad(neu, sizeof neu, p);
+	urldb_save_cookies(neu);
+	ersetzen(p);
+}
+
+void ns_cookies_speichern(void)
+{
+	if (!test_ohne_speichern())
+		cookies_speichern();
+}
+
+/* Z24: Nach dem Ende eines Ladens (c/meldung.c), höchstens alle
+ * SPEICHERN_ALLE_S Sekunden: Verlauf und Cookies sichern – vorher nur beim
+ * sauberen Beenden; nach „Speicher voll“, Zwangsbeenden oder Stromausfall
+ * war die Sitzung weg. */
+#ifndef SPEICHERN_ALLE_S
+#define SPEICHERN_ALLE_S 60
+#endif
+void ns_daten_zwischenspeichern(void)
+{
+	static time_t zuletzt;
+	time_t jetzt = time(NULL);
+	if (ordner[0] == '\0')
+		return;
+	if (zuletzt != 0 && jetzt >= zuletzt && jetzt - zuletzt < SPEICHERN_ALLE_S)
+		return;
+	zuletzt = jetzt;
+	adressen_speichern();
+	cookies_speichern();
 }
 
 /* Beim Beenden (gui_quit der gui.c-Kopie) */
 void ns_daten_ende(void)
 {
-	adressen_speichern();
+	if (!test_ohne_speichern())
+		adressen_speichern();
 	if (bereit) {
 		hotlist_fini();
 		bereit = false;
@@ -182,12 +335,11 @@ static bool merkbar(nsurl *u)
 	return strncmp(a, "http://", 7) == 0 || strncmp(a, "https://", 8) == 0;
 }
 
-const char *ns_merken_knopftext(struct nsurl *url)
+/* Ist die gezeigte Seite gemerkt? (Stern in der Werkzeugleiste) */
+bool ns_gemerkt(struct browser_window *bw)
 {
-	bool gemerkt = bereit && url != NULL && merkbar(url) && hotlist_has_url(url);
-	if (deutsch())
-		return gemerkt ? "Gemerkt" : "Merken";
-	return gemerkt ? "Saved" : "Save";
+	nsurl *u = bw != NULL ? seite(bw) : NULL;
+	return bereit && u != NULL && merkbar(u) && hotlist_has_url(u);
 }
 
 /* Knopf „Merken“: Seite in die Lesezeichen bzw. wieder heraus */
@@ -205,7 +357,7 @@ void ns_lesezeichen_umschalten(struct browser_window *bw)
 		nserror e = hotlist_add_url(u);
 		MELDEN("Lesezeichen gemerkt: %s (%d)", nsurl_access(u), (int)e);
 	}
-	ns_merken_knopf_text(ns_merken_knopftext(u));
+	ns_merken_knopf_neu();
 }
 
 /* --------------------------------------------------- Seite „Liste“ */
@@ -326,14 +478,22 @@ static bool liste_schreiben(char *datei, size_t n)
 		return false;
 	fputs("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>", f);
 	fputs(de ? "Lesezeichen und Verlauf" : "Bookmarks and history", f);
-	fputs("</title><style>\n"
-	      "body { margin: 0; background: #eef2f7; font-family: sans-serif; color: #223; }\n"
-	      "h1 { margin: 0; padding: 10px 14px; background: #3a6ea5; color: white; font-size: 1.4em; }\n"
-	      "h2 { margin: 16px 14px 6px 14px; font-size: 1.2em; }\n"
-	      "a.e { display: block; margin: 4px 10px; padding: 10px 12px; background: white; "
-	      "border: 1px solid #c8d2e0; color: #1a4a8a; text-decoration: none; font-size: 1.15em; }\n"
-	      "span.u { display: block; color: #667; font-size: 0.8em; }\n"
-	      "p.leer { margin: 6px 14px; color: #667; }\n"
+	/* Farben der Oberfläche (hell oder dunkel) */
+	fputs("</title><style>\n", f);
+	fputs(ns_dunkel() ? "body { background: #121a2a; color: #f4f6fa; }\n"
+			    "a.e { background: #1c2638; border-color: #2d394f; color: #8fb9ff; }\n"
+			    "span.u, p.leer { color: #b4bccb; }\n"
+			  : "body { background: #f3f6fb; color: #101624; }\n"
+			    "a.e { background: white; border-color: #dbe1eb; color: #1364e0; }\n"
+			    "span.u, p.leer { color: #4c5464; }\n",
+	      f);
+	fputs("body { margin: 0; padding: 0 14px 14px 14px; font-family: sans-serif; }\n"
+	      "h1 { margin: 14px 0 0 0; font-size: 1.5em; }\n"
+	      "h2 { margin: 16px 0 6px 0; font-size: 1.1em; }\n"
+	      "a.e { display: block; margin: 6px 0; padding: 9px 14px; border-width: 1px; border-style: solid; border-radius: 12px; "
+	      "text-decoration: none; font-weight: bold; }\n"
+	      "span.u { display: block; font-size: 0.85em; font-weight: normal; }\n"
+	      "p.leer { margin: 6px 0; }\n"
 	      "</style></head><body>\n<h1>",
 	      f);
 	fputs(de ? "Lesezeichen und Verlauf" : "Bookmarks and history", f);
@@ -346,8 +506,8 @@ static bool liste_schreiben(char *datei, size_t n)
 		hotlist_iterate(&l, lz_ordner_rein, lz_adresse, lz_ordner_raus);
 	if (l.n == 0) {
 		fputs("<p class=\"leer\">", f);
-		fputs(de ? "Noch keine – „Merken“ in der Werkzeugleiste fügt die angezeigte Seite hinzu."
-			 : "None yet – “Save” in the toolbar adds the page you are viewing.", f);
+		fputs(de ? "Noch keine. Der Stern in der Werkzeugleiste merkt die angezeigte Seite."
+			 : "None yet. The star in the toolbar saves the page you are viewing.", f);
 		fputs("</p>\n", f);
 	}
 	fputs("<h2>", f);

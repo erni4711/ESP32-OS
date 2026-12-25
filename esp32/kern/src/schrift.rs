@@ -181,6 +181,28 @@ pub fn zeichnen(
     px - x
 }
 
+/// Z81: wie [`zeichnen`], aber geglättet in einen [`Zeichner`]: JetBrains Mono im
+/// selben Raster. Zeichen, die sie nicht hat (Rahmen, Pfeile, Kyrillisch in
+/// gross), und die kleine Schrift 6×9 kommen aus der alten Bitmap-Schrift.
+pub fn glatt_zeichnen(z: &mut crate::grafik::Zeichner<'_>, zeichen: &[u32], k: Kodierung, mult: i32, x: i32, y: i32, farbe: u16) -> i32 {
+    let (zw, _) = k.zelle();
+    let mut px = x;
+    for c in zeichen {
+        let uni = if k == Kodierung::Cp866 { cp866_zu_uni(*c as u8) } else { *c };
+        // 5- bis 8-fach kommt nicht vor, ausser bei C-Programmen: Bitmap
+        // (Stil „KolibriOS“: immer Bitmap)
+        let g = (k != Kodierung::Cp866Klein && (1..=4).contains(&mult) && !crate::thema::oldschool()).then(|| crate::glatt::glyphe(mult as u8, uni)).flatten();
+        match g {
+            Some(g) => z.deckung(px + g.dx, y + g.dy, g.b, g.h, g.px, farbe),
+            None => {
+                zeichnen(core::slice::from_ref(c), k, mult, px, y, &mut |x, y, w, h| z.fuellen565(x, y, w, h, farbe), None);
+            }
+        }
+        px += zw * mult;
+    }
+    px - x
+}
+
 /// Funktion 47: Zahl in Text umsetzen. `ebx` wie im Systemaufruf (Basis in
 /// bh, Stellen in Bits 16–21, Bit 31 = führende Nullen weglassen).
 pub fn zahl_text(wert: u64, ebx: u32) -> Vec<u8> {

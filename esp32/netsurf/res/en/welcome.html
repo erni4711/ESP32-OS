@@ -4,29 +4,23 @@
 <meta charset="utf-8">
 <title>Start page</title>
 <style>
-body { margin: 0; background: #eef2f7; font-family: sans-serif; color: #223; }
-.kopf { background: #3a6ea5; color: white; padding: 18px 0 14px 0; text-align: center; }
-.kopf h1 { margin: 0; font-size: 2em; }
-form { margin: 40px auto 0 auto; width: 86%; text-align: center; }
-input.feld { width: 96%; font-size: 2em; padding: 10px; border: 3px solid #3a6ea5; background: white; }
-input.knopf { margin-top: 18px; font-size: 1.6em; padding: 8px 40px; background: #3a6ea5; color: white; border: 2px solid #2a5080; }
-p.hinweis { text-align: center; color: #556; margin-top: 18px; }
-ul.links { margin: 30px auto; width: 86%; padding: 0; text-align: center; }
-ul.links li { display: inline; margin: 0 14px; font-size: 1.3em; }
+body { margin: 0; background: #f3f6fb; font-family: sans-serif; color: #101624; }
+form { margin: 52px auto 0 auto; width: 90%; text-align: center; }
+input.feld { width: 62%; font-size: 1.1em; padding: 10px 16px; border: 1px solid #c9d1de; border-radius: 21px; background: white; }
+input.knopf { margin-left: 6px; font-size: 1.1em; padding: 10px 22px; border: 1px solid #1364e0; border-radius: 21px; background: #1364e0; color: white; font-weight: bold; }
+p.hinweis { text-align: center; color: #4c5464; font-size: 0.85em; margin: 12px 0 18px 0; }
+p.links { text-align: center; margin: 0; }
+p.links a { display: inline-block; margin: 0 4px; padding: 9px 16px; background: white; border: 1px solid #dbe1eb; border-radius: 12px; color: #1364e0; text-decoration: none; }
 </style>
 </head>
 <body>
-<div class="kopf"><h1>ESP32-OS Browser</h1></div>
 <form action="https://html.duckduckgo.com/html/" method="get">
 <input class="feld" type="text" name="q" placeholder="Search or enter address">
-<br>
 <input class="knopf" type="submit" value="Search">
 </form>
 <p class="hinweis">Search with DuckDuckGo. Words typed into the address bar search too.</p>
-<ul class="links">
-<li><a href="https://en.wikipedia.org/">Wikipedia</a></li>
-<li><a href="https://lite.duckduckgo.com/lite/">DuckDuckGo Lite</a></li>
-<li><a href="https://www.bbc.com/news">BBC News</a></li>
-</ul>
+<p class="links"><a href="https://en.wikipedia.org/">Wikipedia</a>
+<a href="https://lite.duckduckgo.com/lite/">DuckDuckGo Lite</a>
+<a href="https://www.bbc.com/news">BBC News</a></p>
 </body>
 </html>

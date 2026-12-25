@@ -134,26 +134,30 @@ fn verbindungsfehler(n: c_int) -> &'static str {
         // ESP_ERR_HTTP_CONNECTING / ESP_ERR_HTTP_EAGAIN
         -0x7006 | -0x7007 => t("Server not answering (timeout)", "Server antwortet nicht (Zeitüberschreitung)"),
         -0x7001 | -2 => t("Too many redirects", "Zu viele Weiterleitungen"),
+        ZU_GROSS => t("Server answer too large", "Antwort des Servers zu gross"),
         _ => t("Connection failed", "Verbindung fehlgeschlagen"),
     }
 }
 
+/// Antwort passte nicht in den Puffer (update.c, ESP32OS_ZU_GROSS).
+const ZU_GROSS: c_int = -0x7F01;
+
 /// Text über HTTPS holen: (HTTP-Status, Inhalt).
 pub fn https_text(url: &str, json: bool) -> Result<(i32, String), String> {
     let u = CString::new(url).map_err(|_| "URL".to_string())?;
-    // Über 16 KB: im PSRAM (Release-JSON mit Dateiliste wird gross)
-    let mut puffer = vec![0u8; 64 * 1024];
+    // Über 16 KB: im PSRAM (Release-JSON mit Dateiliste wird gross). Z21:
+    // passt die Antwort nicht, einmal mit 512 KB – nie still abgeschnitten
+    let mut puffer = Vec::new();
     let mut status = 0;
-    // SAFETY: Puffer und Länge passen, Zeichenkette gültig.
-    let n = unsafe {
-        esp32os_https_text(
-            u.as_ptr(),
-            c_int::from(json),
-            puffer.as_mut_ptr().cast(),
-            puffer.len() as c_int,
-            &mut status,
-        )
-    };
+    let mut n = ZU_GROSS;
+    for groesse in [64 * 1024, 512 * 1024] {
+        puffer = vec![0u8; groesse];
+        // SAFETY: Puffer und Länge passen, Zeichenkette gültig.
+        n = unsafe { esp32os_https_text(u.as_ptr(), c_int::from(json), puffer.as_mut_ptr().cast(), puffer.len() as c_int, &mut status) };
+        if n != ZU_GROSS {
+            break;
+        }
+    }
     if n < 0 {
         return Err(format!("{} ({n})", verbindungsfehler(n)));
     }
@@ -428,6 +432,7 @@ impl kern::aktualisierung::Quelle for GitHub {
             crate::slots::laufend()
         );
         installieren_mit_sha(f, &sha, fortschritt)?;
+        crate::slots::update_vormerken();
         log::info!("UPDATE: {} geschrieben und geprüft, Neustart in den neuen Platz", f.version);
         Ok(())
     }

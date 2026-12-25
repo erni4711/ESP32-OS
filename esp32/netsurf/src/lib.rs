@@ -5,6 +5,8 @@
 //! Kern-Fenster (c/flaeche_esp32os.c, Neustart c/programm_daten.c).
 //! Quellen: `werkzeuge/quellen_holen.py` (festgelegte Archive, SHA-256).
 
+pub mod aussehen;
+
 #[cfg(target_os = "espidf")]
 mod ressourcen {
     include!(concat!(env!("OUT_DIR"), "/ressourcen.rs"));
@@ -21,10 +23,14 @@ mod ressourcen {
 fn ressourcen_anmelden() -> bool {
     use std::sync::atomic::{AtomicBool, Ordering};
     unsafe extern "C" {
+        fn esp32os_eingebettet_leeren();
         fn esp32os_eingebettet_anmelden(basis: *const core::ffi::c_char, dateien: *const ressourcen::Datei, n: usize) -> i32;
     }
     static ANGEMELDET: AtomicBool = AtomicBool::new(false);
     if ANGEMELDET.load(Ordering::Acquire) {
+        // SAFETY: Nur der Browser öffnet hier Dateien, und es läuft kein
+        // zweiter (prüft der Aufrufer).
+        unsafe { esp32os_eingebettet_leeren() };
         return true;
     }
     // SAFETY: Tabelle und Namen sind statisch im Abbild.
@@ -74,10 +80,16 @@ pub fn programm() {
         kern::sys::debug_text("browser: statische Daten nicht gesichert (Rahmen leer oder kein Speicher)\n");
         return;
     }
+    // Seiten rollen nach einem Wisch aus (eigene Bildlaufleisten)
+    kern::sys::schwung(true);
     // „--daten=<ordner> [adresse]“: eigener Datenordner für Lesezeichen,
     // Verlauf und Cookies (Board-Tests schreiben so nie in die echten
     // Daten des Nutzers; c/lesezeichen.c liest NS_DATEN_ORDNER)
     let mut argumente = kern::argumente();
+    // Z24: ohne „--daten=“ die echten Daten – ein Ordner aus einem
+    // früheren Lauf (Umgebung des Systems) gilt nicht weiter
+    // SAFETY: wie oben, NetSurf läuft noch nicht.
+    unsafe { std::env::remove_var("NS_DATEN_ORDNER") };
     if let Some(rest) = argumente.strip_prefix("--daten=") {
         let (ordner, adresse) = rest.split_once(' ').unwrap_or((rest, ""));
         // SAFETY: wie oben, NetSurf läuft noch nicht.
@@ -95,7 +107,7 @@ pub fn programm() {
 /// im 32-Bit-Programm an den Kern (Bildschirmtastatur erscheint und
 /// verdeckt das Feld nicht), am PC (64 Bit) für die Tests festgehalten.
 #[unsafe(no_mangle)]
-pub extern "C" fn ns_tastatur_fokus(an: i32, x: i32, y: i32, hoehe: i32) {
+pub extern "C-unwind" fn ns_tastatur_fokus(an: i32, x: i32, y: i32, hoehe: i32) {
     #[cfg(target_pointer_width = "32")]
     {
         kern::sys::textfeld_fokus(an != 0);
@@ -144,7 +156,7 @@ static TASTATUR: std::sync::Mutex<Vec<(bool, i32, i32, i32)>> = std::sync::Mutex
 /// (Arbeitsbereich), damit Markieren dort beginnt, wo der Finger aufsetzte.
 #[cfg(target_pointer_width = "32")]
 #[unsafe(no_mangle)]
-pub extern "C" fn ns_druck_lage_holen(x: *mut i32, y: *mut i32) -> bool {
+pub extern "C-unwind" fn ns_druck_lage_holen(x: *mut i32, y: *mut i32) -> bool {
     match kern::sys::druck_lage_holen() {
         Some((dx, dy)) => {
             // SAFETY: Zeiger vom Aufrufer (lokale Variablen).
@@ -162,7 +174,7 @@ pub extern "C" fn ns_druck_lage_holen(x: *mut i32, y: *mut i32) -> bool {
 /// Unicode (Umlaute u. a.).
 #[cfg(target_pointer_width = "32")]
 #[unsafe(no_mangle)]
-pub extern "C" fn ns_cp866_zu_uni(c: u8) -> u32 {
+pub extern "C-unwind" fn ns_cp866_zu_uni(c: u8) -> u32 {
     kern::schrift::cp866_zu_uni(c)
 }
 
@@ -171,7 +183,7 @@ pub extern "C" fn ns_cp866_zu_uni(c: u8) -> u32 {
 /// (dauerte beim Laden bis 4,7 s, Extremtest 7.12.).
 #[cfg(target_pointer_width = "32")]
 #[unsafe(no_mangle)]
-pub extern "C" fn ns_fenster_entfernen() {
+pub extern "C-unwind" fn ns_fenster_entfernen() {
     kern::sys::fenster_entfernen();
 }
 
@@ -179,7 +191,7 @@ pub extern "C" fn ns_fenster_entfernen() {
 /// Abholen, Mittelpunkt) für die Fläche des Browsers (c/flaeche_esp32os.c).
 #[cfg(target_pointer_width = "32")]
 #[unsafe(no_mangle)]
-pub extern "C" fn ns_zoom_holen(faktor: *mut u32, x: *mut i32, y: *mut i32) {
+pub extern "C-unwind" fn ns_zoom_holen(faktor: *mut u32, x: *mut i32, y: *mut i32) {
     let (f, mx, my) = kern::sys::zoom_holen();
     // SAFETY: Zeiger vom Aufrufer (lokale Variablen).
     unsafe {
@@ -193,7 +205,7 @@ pub extern "C" fn ns_zoom_holen(faktor: *mut u32, x: *mut i32, y: *mut i32) {
 /// des Kerns – Warten auf die Sperre und Arbeit (µs), Anzahl.
 #[cfg(target_os = "espidf")]
 #[unsafe(no_mangle)]
-pub extern "C" fn ns_kern_zeichnen_messung(warten: *mut u32, arbeit: *mut u32, aufrufe: *mut u32) {
+pub extern "C-unwind" fn ns_kern_zeichnen_messung(warten: *mut u32, arbeit: *mut u32, aufrufe: *mut u32) {
     let (w, a, n) = kern::sys::zeichnen_messung_nehmen();
     // SAFETY: Zeiger vom Aufrufer (lokale Variablen).
     unsafe {
@@ -207,7 +219,7 @@ pub extern "C" fn ns_kern_zeichnen_messung(warten: *mut u32, arbeit: *mut u32, a
 /// Byte – JavaScript darf ihn nur bis auf eine Reserve für die Seite
 /// verbrauchen. Ausserhalb eines Programms (64-Bit-Tests): unbegrenzt.
 #[unsafe(no_mangle)]
-pub extern "C" fn ns_programm_frei() -> usize {
+pub extern "C-unwind" fn ns_programm_frei() -> usize {
     #[cfg(target_pointer_width = "32")]
     return kern::sys::programm_speicher_frei().unwrap_or(usize::MAX);
     #[cfg(not(target_pointer_width = "32"))]
@@ -218,7 +230,7 @@ pub extern "C" fn ns_programm_frei() -> usize {
 /// i686-Tests: im Heap des Programms; 64 Bit ohne Programm-Heap: nichts zu
 /// tun, gilt als vorhanden).
 #[unsafe(no_mangle)]
-pub extern "C" fn ns_notreserve_anlegen(groesse: usize) -> bool {
+pub extern "C-unwind" fn ns_notreserve_anlegen(groesse: usize) -> bool {
     #[cfg(target_pointer_width = "32")]
     return kern::sys::notreserve_anlegen(groesse) || kern::sys::programm_speicher_frei().is_none();
     #[cfg(not(target_pointer_width = "32"))]
@@ -230,7 +242,7 @@ pub extern "C" fn ns_notreserve_anlegen(groesse: usize) -> bool {
 
 /// Y2 (c/spaet.c): wie oft der Kern die Notreserve schon freigab.
 #[unsafe(no_mangle)]
-pub extern "C" fn ns_notreserve_benutzt() -> u32 {
+pub extern "C-unwind" fn ns_notreserve_benutzt() -> u32 {
     #[cfg(target_pointer_width = "32")]
     return kern::sys::notreserve_benutzt() as u32;
     #[cfg(not(target_pointer_width = "32"))]
@@ -241,7 +253,7 @@ pub extern "C" fn ns_notreserve_benutzt() -> u32 {
 /// des Browsers und Höchststand in KB.
 #[cfg(target_os = "espidf")]
 #[unsafe(no_mangle)]
-pub extern "C" fn ns_heap_stand_kb(belegt: *mut u32, spitze: *mut u32) {
+pub extern "C-unwind" fn ns_heap_stand_kb(belegt: *mut u32, spitze: *mut u32) {
     let (b, s) = kern::prozess::liste()
         .iter()
         .find(|p| p.name == "browser")
@@ -258,17 +270,48 @@ pub extern "C" fn ns_heap_stand_kb(belegt: *mut u32, spitze: *mut u32) {
 #[cfg(not(target_pointer_width = "32"))]
 static ABLAGE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
-/// Text in die Zwischenablage (aus NetSurfs Kopieren).
+/// Z24: längster Text für Kopieren und Einfügen (Bytes). Der ganze Text
+/// liegt dabei bis zu dreimal im Heap des Browsers; ist der zu knapp,
+/// beendete der Kern den Browser.
+pub const ABLAGE_MAX: usize = 256 * 1024;
+/// Z24: so viel Heap bleibt beim Kopieren/Einfügen mindestens frei.
+const ABLAGE_RESERVE: usize = 1024 * 1024;
+
+/// Reicht der Heap des Browsers für `n` Bytes Zwischenablage (3 Kopien und
+/// Reserve)?
+fn ablage_passt(n: usize) -> bool {
+    ns_programm_frei() >= n.saturating_mul(3).saturating_add(ABLAGE_RESERVE)
+}
+
+/// Text in die Zwischenablage (aus NetSurfs Kopieren). Z24: höchstens
+/// ABLAGE_MAX Bytes (an einer Zeichengrenze gekürzt), nichts bei knappem
+/// Heap.
 ///
 /// # Safety
 /// `text` zeigt auf `laenge` lesbare Bytes (UTF-8).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ns_ablage_setzen(text: *const u8, laenge: usize) {
+pub unsafe extern "C-unwind" fn ns_ablage_setzen(text: *const u8, laenge: usize) {
     if text.is_null() {
         return;
     }
     // SAFETY: laut Aufrufer.
-    let t = String::from_utf8_lossy(unsafe { core::slice::from_raw_parts(text, laenge) }).into_owned();
+    let mut roh = unsafe { core::slice::from_raw_parts(text, laenge) };
+    if roh.len() > ABLAGE_MAX {
+        let mut n = ABLAGE_MAX;
+        // nicht mitten in einem UTF-8-Zeichen kürzen
+        while n > 0 && roh[n] & 0xC0 == 0x80 {
+            n -= 1;
+        }
+        #[cfg(target_pointer_width = "32")]
+        kern::sys::debug_text(&format!("browser: Kopieren auf {n} von {} Bytes gekürzt\n", roh.len()));
+        roh = &roh[..n];
+    }
+    if !ablage_passt(roh.len()) {
+        #[cfg(target_pointer_width = "32")]
+        kern::sys::debug_text(&format!("browser: Kopieren ({} Bytes) – zu wenig Speicher, nicht kopiert\n", roh.len()));
+        return;
+    }
+    let t = String::from_utf8_lossy(roh).into_owned();
     #[cfg(target_pointer_width = "32")]
     {
         kern::sys::ablage_text_setzen(&t);
@@ -288,7 +331,7 @@ static ABLAGE_ZAEHLER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU
 /// Wie oft der Browser schon etwas in die Zwischenablage gelegt hat (die
 /// gui.c-Kopie meldet „Text kopiert“ nur, wenn es mehr geworden sind).
 #[unsafe(no_mangle)]
-pub extern "C" fn ns_ablage_zaehler() -> u32 {
+pub extern "C-unwind" fn ns_ablage_zaehler() -> u32 {
     ABLAGE_ZAEHLER.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -304,10 +347,33 @@ pub fn ablage_inhalt() -> String {
     }
 }
 
-/// Länge des Textes in der Zwischenablage in Byte.
+/// Rohlänge des Textes in der Zwischenablage, ohne ihn zu kopieren.
+fn ablage_rohlaenge() -> usize {
+    #[cfg(target_pointer_width = "32")]
+    {
+        kern::sys::ablage_text_laenge().unwrap_or(0)
+    }
+    #[cfg(not(target_pointer_width = "32"))]
+    {
+        ABLAGE.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+/// Länge des Textes in der Zwischenablage in Byte. Z24: 0 (nichts
+/// einfügen) über ABLAGE_MAX oder bei knappem Heap – erst die Länge, dann
+/// die Kopie.
 #[unsafe(no_mangle)]
-pub extern "C" fn ns_ablage_laenge() -> usize {
-    ablage_inhalt().len()
+pub extern "C-unwind" fn ns_ablage_laenge() -> usize {
+    let roh = ablage_rohlaenge();
+    // die Umwandlung (CP866/CP1251, ungültiges UTF-8) macht aus einem Byte
+    // bis zu 3: vorher dafür Platz, danach die Grenze prüfen
+    if roh > ABLAGE_MAX || !ablage_passt(roh.saturating_mul(3)) {
+        #[cfg(target_pointer_width = "32")]
+        kern::sys::debug_text(&format!("browser: Einfügen ({roh} Bytes) – zu gross bzw. zu wenig Speicher\n"));
+        return 0;
+    }
+    let n = ablage_inhalt().len();
+    if n > ABLAGE_MAX { 0 } else { n }
 }
 
 /// Text der Zwischenablage nach `ziel` kopieren (höchstens `max` Byte, ohne
@@ -316,7 +382,7 @@ pub extern "C" fn ns_ablage_laenge() -> usize {
 /// # Safety
 /// `ziel` zeigt auf `max` beschreibbare Bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ns_ablage_kopieren(ziel: *mut u8, max: usize) -> usize {
+pub unsafe extern "C-unwind" fn ns_ablage_kopieren(ziel: *mut u8, max: usize) -> usize {
     if ziel.is_null() {
         return 0;
     }
@@ -332,7 +398,7 @@ pub unsafe extern "C" fn ns_ablage_kopieren(ziel: *mut u8, max: usize) -> usize 
 /// # Safety
 /// `daten` zeigt auf `laenge` lesbare Bytes, `breite`/`hoehe` sind gültig.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ns_bild_masse(daten: *const u8, laenge: usize, breite: *mut u32, hoehe: *mut u32) -> bool {
+pub unsafe extern "C-unwind" fn ns_bild_masse(daten: *const u8, laenge: usize, breite: *mut u32, hoehe: *mut u32) -> bool {
     if daten.is_null() || laenge == 0 {
         return false;
     }
@@ -399,7 +465,7 @@ fn bild_budget() -> u64 {
 /// beschreibbare Bytes (`zeile` ≥ 4 · `breite`).
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn ns_bild_dekodieren(
+pub unsafe extern "C-unwind" fn ns_bild_dekodieren(
     daten: *const u8,
     laenge: usize,
     ziel: *mut u8,
@@ -1076,6 +1142,54 @@ fetch('/setzen').then(r => r.text()).then(() => {{
         assert_eq!(px, 0x00_FF00, "Block nach fetch grün");
     }
 
+    /// 22.12.: Ein Skript baut die Seite um, während der Server auf ein Bild
+    /// noch gar nicht geantwortet hat – danach ist die Seite trotzdem fertig,
+    /// „Lädt …“ verschwindet. Einmal bleibt das Bild, einmal entfernt es das
+    /// Skript.
+    #[test]
+    fn umbau_mit_wartendem_bild() {
+        if !im_eigenen_prozess("umbau_mit_wartendem_bild") {
+            c(umbau_mit_bild::<false>);
+        }
+    }
+
+    #[test]
+    fn umbau_entfernt_wartendes_bild() {
+        if !im_eigenen_prozess("umbau_entfernt_wartendes_bild") {
+            c(umbau_mit_bild::<true>);
+        }
+    }
+
+    fn umbau_mit_bild<const ENTFERNEN: bool>() {
+        ressourcen();
+        let port = pruefserver(|pfad| match pfad {
+            "/langsam.png" => {
+                // die Antwort beginnt erst nach dem Umbau der Seite
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+                (200, "Content-Type: image/png\r\n", "x".into())
+            }
+            _ => {
+                let weg = if pfad == "/weg" { "document.getElementById('b').remove();" } else { "" };
+                (
+                    200,
+                    "Content-Type: text/html; charset=utf-8\r\n",
+                    format!(
+                        r#"<html><body style="margin:0;background:white"><div id="z" style="width:200px;height:100px;background:red"></div>
+<img id="b" src="/langsam.png" width="10" height="10">
+<script>setTimeout(() => {{ document.getElementById('z').style.background = 'lime'; {weg} }}, 400);</script></body></html>"#
+                    ),
+                )
+            }
+        });
+        let vorher = neu_layouts();
+        let (r, bild) = lauf_mit(&format!("http://127.0.0.1:{port}/{}", if ENTFERNEN { "weg" } else { "" }), 480, 320, 2600, true).expect("Bild");
+        assert_eq!(r, 0, "Frontend endet normal");
+        assert!(neu_layouts() > vorher, "Seite umgebaut");
+        let px = |x: usize, y: usize| bild.px[y * bild.breite as usize + x] & 0xFF_FFFF;
+        // die Leiste „Lädt …“ läge unter der Werkzeugleiste (y 40–60)
+        assert_eq!((px(100, 50), px(400, 50)), (0x00_FF00, 0xFF_FFFF), "Leiste weg (Bild entfernt: {ENTFERNEN})");
+    }
+
     // Cookie-Fix in urldb.c: Test nur lokal (build.rs, urldb_kopie)
     #[cfg(ns_cookie_fix)]
     include!("cookie_fix_test.local.rs");
@@ -1459,8 +1573,8 @@ setTimeout(() => console.log('lebt', n > 0, q.value.length >= 0, t.value.length 
         };
         let mut schritte = Vec::new();
         let mut t = 1200;
-        // Ziele: Adressleiste, Textfeld (Seite ab y 30: 30–70), mehrzeilig (70–130)
-        let ziele = [(300, 15, false), (100, 50, false), (100, 100, true)];
+        // Ziele: Adressleiste, Textfeld (Seite ab y 40: 40–80), mehrzeilig (80–140)
+        let ziele = [(300, 15, false), (100, 60, false), (100, 110, true)];
         for runde in 0..60 {
             let (x, y, enter) = ziele[runde % 3];
             schritte.push(format!("{t}:{x}:{y}"));
@@ -1561,10 +1675,10 @@ setTimeout(() => f.submit(), 3000);
                     .into(),
             )
         });
-        // Seite ab y 30 (Werkzeugleiste): q 30–70, k 70–110, t ab 110
-        // (NetSurf nimmt die Höhe aus rows: 37), Link 147–187. Tippen ohne Antippen (Fokus vom Skript), Eingabe,
+        // Seite ab y 40 (Werkzeugleiste): q 40–80, k 80–120, t ab 120
+        // (NetSurf nimmt die Höhe aus rows: 37), Link 157–197. Tippen ohne Antippen (Fokus vom Skript), Eingabe,
         // „z“ ersetzt die Auswahl, Link antippen, Kästchen antippen.
-        assert!(c_umgebung("NS_TEST_EINGABE", "1000:T:abc\\n;1600:T:z\\n;2200:100:167;2600:20:90"));
+        assert!(c_umgebung("NS_TEST_EINGABE", "1000:T:abc\\n;1600:T:z\\n;2200:100:177;2600:20:100"));
         let (r, _bild) = lauf_mit(&format!("http://127.0.0.1:{port}/"), 800, 480, 4500, true).expect("Bild");
         assert_eq!(r, 0, "Frontend endet normal");
         let k = js_konsole(true);
@@ -1739,9 +1853,9 @@ s.addEventListener('change', () => console.log('auswahl change', s.value, s.sele
 setTimeout(() => { s.value = '3'; console.log('gesetzt', s.value, s.selectedIndex, s.options[2].selected); }, 300);
 setTimeout(() => { s.selectedIndex = 2; console.log('index', s.value); }, 1800);
 </script></body></html>"#;
-        // Liste ab y 30: Menü öffnet darunter, Einträge bei y 69/88/108
+        // Liste ab y 40: Menü öffnet darunter, Einträge bei y 79/98/118
         // (Bild beim Erkunden). „eins“ wählen, später Menü offen lassen.
-        assert!(c_umgebung("NS_TEST_EINGABE", "1000:50:42;1400:40:69;2200:50:42"));
+        assert!(c_umgebung("NS_TEST_EINGABE", "1000:50:52;1400:40:79;2200:50:52"));
         let (r, bild) = lauf_mit(&data_url(html), 800, 480, 2700, true).expect("Bild");
         assert_eq!(r, 0, "Frontend endet normal");
         let k = js_konsole(true);
@@ -1752,8 +1866,456 @@ setTimeout(() => { s.selectedIndex = 2; console.log('index', s.value); }, 1800);
         // Menü offen: die markierte Zeile (blau) ist „drei“ (vom Skript), nicht „eins“
         let px = |x: usize, y: usize| bild.px[y * bild.breite as usize + x] & 0xFF_FFFF;
         let blau = |c: u32| (c & 0xFF) > 0xC0 && ((c >> 16) & 0xFF) < 0xA0;
-        assert!(blau(px(150, 108)), "„drei“ markiert: {:06x}", px(150, 108));
-        assert!(!blau(px(150, 69)), "„eins“ nicht markiert: {:06x}", px(150, 69));
+        assert!(blau(px(150, 118)), "„drei“ markiert: {:06x}", px(150, 118));
+        assert!(!blau(px(150, 79)), "„eins“ nicht markiert: {:06x}", px(150, 79));
+    }
+
+    /// Z25: Auswahlliste in einem Formular nach einem Neu-Layout – NetSurf
+    /// verwendet das Feld des Formulars weiter und hängt die Optionen beim
+    /// Neuaufbau ein zweites Mal an (Menü mit doppelten Zeilen, Einträge auf
+    /// alte Knoten). Erwartet: das Menü zeigt genau die drei Optionen des
+    /// aktuellen DOM, auch nachdem das Skript eine Option ersetzt hat.
+    #[test]
+    fn javascript_auswahl_formular_neu_layout() {
+        c(javascript_auswahl_formular_neu_layout_innen);
+    }
+
+    fn javascript_auswahl_formular_neu_layout_innen() {
+        if im_eigenen_prozess("javascript_auswahl_formular_neu_layout") {
+            return;
+        }
+        ressourcen();
+        struct Zuruecksetzen;
+        impl Drop for Zuruecksetzen {
+            fn drop(&mut self) {
+                c_umgebung("NS_TEST_EINGABE", "");
+            }
+        }
+        let _z = Zuruecksetzen;
+        js_konsole(true);
+        let html = r#"<html><body style="margin:0;background:white"><form>
+<select id="s" style="display:block;width:200px"><option value="1">eins<option value="2" selected>zwei<option value="3">drei</select>
+</form><div id="d"></div>
+<script>
+const s = document.getElementById('s');
+setTimeout(() => { document.getElementById('d').appendChild(document.createElement('span')); }, 200);
+setTimeout(() => {
+  const o = document.createElement('option'); o.value = '4'; o.textContent = 'vier';
+  s.replaceChild(o, s.options[0]);
+  document.getElementById('d').appendChild(document.createElement('span'));
+}, 700);
+setTimeout(() => { s.value = '4'; console.log('wert', s.value, s.options.length); }, 1300);
+</script></body></html>"#;
+        // Menü öffnen, nachdem beide Neu-Layouts durch sind
+        assert!(c_umgebung("NS_TEST_EINGABE", "1700:50:52"));
+        let (r, bild) = lauf_mit(&data_url(html), 800, 480, 2200, true).expect("Bild");
+        assert_eq!(r, 0, "Frontend endet normal");
+        let k = js_konsole(true);
+        println!("{k}");
+        assert!(k.contains("log: wert 4 3\n"), "{k}");
+        let px = |x: usize, y: usize| bild.px[y * bild.breite as usize + x] & 0xFF_FFFF;
+        let dunkel = |c: u32| ((c >> 16) & 0xFF) < 0x60 && ((c >> 8) & 0xFF) < 0x60 && (c & 0xFF) < 0x60;
+        let zeile = |y0: usize, y1: usize| (y0..y1).flat_map(|y| (8..190).map(move |x| (x, y))).filter(|&(x, y)| dunkel(px(x, y))).count();
+        let baender: Vec<usize> = (0..12).map(|i| zeile(60 + i * 10, 70 + i * 10)).collect();
+        println!("dunkle Punkte je 10 Zeilen ab y 60: {baender:?}");
+        // drei Zeilen Text im Menü (y 70–125), darunter nichts mehr
+        assert!(zeile(70, 127) > 0, "Menü mit drei Zeilen: {baender:?}");
+        assert_eq!(zeile(132, 185), 0, "keine weiteren Zeilen im Menü: {baender:?}");
+    }
+
+    /// Z25 (Review): Auch eine ausgeblendete Auswahlliste eines Formulars
+    /// bekommt beim Neu-Layout keine doppelten Optionen (box_select läuft
+    /// auch für display:none) – eingeblendet zeigt das Menü genau die drei
+    /// Optionen. Eine zweite Liste verliert alle Optionen: kein Absturz,
+    /// Formular sendet weiter.
+    #[test]
+    fn javascript_auswahl_formular_versteckt() {
+        c(javascript_auswahl_formular_versteckt_innen);
+    }
+
+    fn javascript_auswahl_formular_versteckt_innen() {
+        if im_eigenen_prozess("javascript_auswahl_formular_versteckt") {
+            return;
+        }
+        ressourcen();
+        struct Zuruecksetzen;
+        impl Drop for Zuruecksetzen {
+            fn drop(&mut self) {
+                c_umgebung("NS_TEST_EINGABE", "");
+            }
+        }
+        let _z = Zuruecksetzen;
+        js_konsole(true);
+        let html = r#"<html><body style="margin:0;background:white"><form>
+<select id="s" style="display:none;width:200px"><option value="1">eins<option value="2" selected>zwei<option value="3">drei</select>
+<select id="t" style="display:block;width:200px;margin-top:200px"><option>a<option>b</select>
+</form><div id="d"></div>
+<script>
+const s = document.getElementById('s'), d = document.getElementById('d');
+setTimeout(() => { d.appendChild(document.createElement('span')); }, 200);
+setTimeout(() => { d.appendChild(document.createElement('span')); }, 800);
+setTimeout(() => { document.getElementById('t').innerHTML = ''; s.style.display = 'block'; }, 1400);
+setTimeout(() => { console.log('sichtbar', s.value, s.options.length, document.getElementById('t').options.length); }, 2100);
+</script></body></html>"#;
+        // Menü öffnen, nachdem die Liste eingeblendet ist
+        assert!(c_umgebung("NS_TEST_EINGABE", "2300:50:52"));
+        let (r, bild) = lauf_mit(&data_url(html), 800, 480, 2800, true).expect("Bild");
+        assert_eq!(r, 0, "Frontend endet normal");
+        let k = js_konsole(true);
+        println!("{k}");
+        assert!(k.contains("log: sichtbar 2 3 0\n"), "{k}");
+        let px = |x: usize, y: usize| bild.px[y * bild.breite as usize + x] & 0xFF_FFFF;
+        let dunkel = |c: u32| ((c >> 16) & 0xFF) < 0x60 && ((c >> 8) & 0xFF) < 0x60 && (c & 0xFF) < 0x60;
+        let zeile = |y0: usize, y1: usize| (y0..y1).flat_map(|y| (8..190).map(move |x| (x, y))).filter(|&(x, y)| dunkel(px(x, y))).count();
+        let baender: Vec<usize> = (0..14).map(|i| zeile(60 + i * 10, 70 + i * 10)).collect();
+        println!("dunkle Punkte je 10 Zeilen ab y 60: {baender:?}");
+        // Menü unter der Liste (wie javascript_auswahl): drei Zeilen y 70–127,
+        // darunter nichts (die zweite Liste steht tiefer)
+        assert!(zeile(70, 127) > 0, "Menü mit Zeilen: {baender:?}");
+        assert_eq!(zeile(132, 185), 0, "keine weiteren Zeilen im Menü: {baender:?}");
+    }
+
+    /// Z25: Grundfunktionen prüfen die Art des Knotens – Attribute an einem
+    /// Nicht-Element, replaceChild ohne alten Knoten: Ausnahme bzw. null,
+    /// kein Zugriff auf falsche Strukturen.
+    #[test]
+    fn javascript_dom_robust() {
+        c(javascript_dom_robust_innen);
+    }
+
+    fn javascript_dom_robust_innen() {
+        if im_eigenen_prozess("javascript_dom_robust") {
+            return;
+        }
+        ressourcen();
+        js_konsole(true);
+        let html = r#"<html><body><p id="x">Text</p><script>
+const r = [];
+const versuch = (f) => { try { f(); r.push('ok'); } catch (e) { r.push(e.name); } };
+versuch(() => Element.prototype.setAttribute.call(document, 'a', 'b'));
+versuch(() => Element.prototype.removeAttribute.call(document.createTextNode('t'), 'a'));
+r.push(String(Element.prototype.getAttribute.call(document.createTextNode('t'), 'a')));
+r.push(String(Element.prototype.getAttribute.call(document, 'a')));
+versuch(() => document.body.replaceChild(document.createElement('i')));
+versuch(() => document.body.replaceChild(document.createElement('i'), null));
+versuch(() => document.body.replaceChild(document.createElement('i'), document.getElementById('x')));
+console.log('robust', r.join(' '), document.getElementsByTagName('i').length);
+</script></body></html>"#;
+        let (r, _bild) = lauf_mit(&data_url(html), 480, 320, 800, true).expect("Bild");
+        assert_eq!(r, 0, "Frontend endet normal");
+        let k = js_konsole(true);
+        println!("{k}");
+        assert!(k.contains("log: robust TypeError TypeError null null TypeError TypeError ok 1\n"), "{k}");
+    }
+
+    /// Z25: Ersetzt eine Seite `__ns_proto` und legt darin selbst eine Hülle
+    /// für denselben Knoten an, bleibt es bei einer Hülle je Knoten.
+    #[test]
+    fn javascript_huelle_wiedereintritt() {
+        c(javascript_huelle_wiedereintritt_innen);
+    }
+
+    fn javascript_huelle_wiedereintritt_innen() {
+        if im_eigenen_prozess("javascript_huelle_wiedereintritt") {
+            return;
+        }
+        ressourcen();
+        js_konsole(true);
+        let html = r#"<html><body><p id="x">Text</p><script>
+const alt = globalThis.__ns_proto;
+let innen = null, tiefe = 0;
+globalThis.__ns_proto = (typ, name) => { if (tiefe++ === 0) innen = document.getElementById('x'); return alt(typ, name); };
+const aussen = document.getElementById('x');
+globalThis.__ns_proto = alt;
+console.log('huelle', innen === aussen, aussen === document.getElementById('x'), aussen.textContent);
+</script></body></html>"#;
+        let (r, _bild) = lauf_mit(&data_url(html), 480, 320, 800, true).expect("Bild");
+        assert_eq!(r, 0, "Frontend endet normal");
+        let k = js_konsole(true);
+        println!("{k}");
+        assert!(k.contains("log: huelle true true Text\n"), "{k}");
+    }
+
+    /// Z25: Promise-Aufträge, die sich ständig neu anlegen, halten den
+    /// Browser nicht fest – nach der Zeitgrenze geht es weiter (Zeitgeber,
+    /// Ende des Laufs), der Rest läuft beim nächsten Eintritt.
+    #[test]
+    fn javascript_auftraege_zeitgrenze() {
+        c(javascript_auftraege_zeitgrenze_innen);
+    }
+
+    fn javascript_auftraege_zeitgrenze_innen() {
+        if im_eigenen_prozess("javascript_auftraege_zeitgrenze") {
+            return;
+        }
+        ressourcen();
+        struct Zuruecksetzen;
+        impl Drop for Zuruecksetzen {
+            fn drop(&mut self) {
+                c_umgebung("NS_JS_ZEIT_MS_TEST", "");
+            }
+        }
+        let _z = Zuruecksetzen;
+        assert!(c_umgebung("NS_JS_ZEIT_MS_TEST", "300"));
+        js_konsole(true);
+        let html = r#"<html><body><p>Text</p><script>
+let n = 0;
+function f() { n++; Promise.resolve().then(f); }
+for (let i = 0; i < 100; i++) Promise.resolve().then(f);
+setTimeout(() => console.log('weiter', n > 1000), 50);
+</script></body></html>"#;
+        let t0 = std::time::Instant::now();
+        let (r, _bild) = lauf_mit(&data_url(html), 480, 320, 1500, true).expect("Bild");
+        let dauer = t0.elapsed();
+        assert_eq!(r, 0, "Frontend endet normal");
+        let k = js_konsole(true);
+        println!("{k}\nDauer {dauer:?}");
+        assert!(k.contains("log: weiter true\n"), "{k}");
+        assert!(k.contains("Zeitgrenze erreicht"), "{k}");
+        assert!(dauer < std::time::Duration::from_millis(6000), "Lauf dauerte {dauer:?}");
+    }
+
+    /// Z25 (Review): Eine lange, aber endliche Promise-Kette läuft in
+    /// Runden (höchstens 500 ms am Stück) bis zum Ende weiter, auch ohne
+    /// weitere Ereignisse – und Zeitgeber kommen zwischendurch dran.
+    #[test]
+    fn javascript_auftraege_runden() {
+        c(javascript_auftraege_runden_innen);
+    }
+
+    fn javascript_auftraege_runden_innen() {
+        if im_eigenen_prozess("javascript_auftraege_runden") {
+            return;
+        }
+        ressourcen();
+        js_konsole(true);
+        let html = r#"<html><body><p>Text</p><script>
+const N = 6000000, t0 = Date.now();
+let i = 0;
+function g() { if (++i < N) Promise.resolve().then(g); else console.log('kette fertig', i, Date.now() - t0 > 500); }
+Promise.resolve().then(g);
+setTimeout(() => console.log('zwischendurch', i > 0 && i < N), 10);
+</script></body></html>"#;
+        let (r, _bild) = lauf_mit(&data_url(html), 480, 320, 8000, true).expect("Bild");
+        assert_eq!(r, 0, "Frontend endet normal");
+        let k = js_konsole(true);
+        println!("{k}");
+        for z in ["log: zwischendurch true\n", "log: kette fertig 6000000 true\n"] {
+            assert!(k.contains(z), "fehlt in der Konsole: {z:?}\n{k}");
+        }
+    }
+
+    /// Z25: Ein entfernter Knoten verliert beim Neu-Layout den Zeiger auf
+    /// seine Box im alten Baum – wieder eingefügt hat er bis zum nächsten
+    /// Neu-Layout keine Masse (statt Werten aus freigegebenem Speicher),
+    /// danach die richtigen.
+    #[test]
+    fn javascript_box_nach_entfernen() {
+        c(javascript_box_nach_entfernen_innen);
+    }
+
+    fn javascript_box_nach_entfernen_innen() {
+        if im_eigenen_prozess("javascript_box_nach_entfernen") {
+            return;
+        }
+        ressourcen();
+        js_konsole(true);
+        let html = r#"<html><body style="margin:0"><div id="p" style="width:300px;height:40px;background:red"></div><div id="d">x</div><script>
+const p = document.getElementById('p');
+setTimeout(() => { p.remove(); }, 200);
+setTimeout(() => { document.body.appendChild(p); const r = p.getBoundingClientRect(); console.log('masse', r.width, r.height); }, 1500);
+setTimeout(() => { const r = p.getBoundingClientRect(); console.log('spaeter', r.width, r.height); }, 2600);
+</script></body></html>"#;
+        let (r, _bild) = lauf_mit(&data_url(html), 480, 320, 3000, true).expect("Bild");
+        assert_eq!(r, 0, "Frontend endet normal");
+        let k = js_konsole(true);
+        println!("{k}");
+        for z in ["log: masse 0 0\n", "log: spaeter 300 40\n"] {
+            assert!(k.contains(z), "fehlt in der Konsole: {z:?}\n{k}");
+        }
+    }
+
+    /// Z25: localStorage-Datei mit der Herkunft im Kopf – eine Datei mit
+    /// gleichem Namen, aber fremder Herkunft wird weder gelesen noch
+    /// überschrieben; die Seite bekommt den nächsten Platz.
+    #[test]
+    fn javascript_localstorage_herkunft() {
+        c(javascript_localstorage_herkunft_innen);
+    }
+
+    fn javascript_localstorage_herkunft_innen() {
+        use std::sync::Mutex;
+        static ORDNER: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+        static ERSTE: Mutex<String> = Mutex::new(String::new());
+        if im_eigenen_prozess("javascript_localstorage_herkunft") {
+            return;
+        }
+        ressourcen();
+        js_konsole(true);
+        let ordner = std::env::temp_dir().join(format!("ns_lsh_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ordner);
+        std::fs::create_dir_all(&ordner).unwrap();
+        struct Zuruecksetzen;
+        impl Drop for Zuruecksetzen {
+            fn drop(&mut self) {
+                c_umgebung("NS_DATEN_ORDNER", "");
+            }
+        }
+        let _z = Zuruecksetzen;
+        assert!(c_umgebung("NS_DATEN_ORDNER", &ordner.to_string_lossy().replace('\\', "/")));
+        *ORDNER.lock().unwrap() = Some(ordner.join("speicher"));
+        let port = pruefserver(|pfad| match pfad {
+            "/a" => (
+                200,
+                "Content-Type: text/html\r\n",
+                "<html><body><script>localStorage.setItem('k', '1'); setTimeout(() => { location.href = '/b'; }, 300);</script></body></html>".into(),
+            ),
+            "/b" => {
+                // Datei der ersten Seite merken und durch eine mit fremder
+                // Herkunft (gleicher Name) ersetzen
+                let o = ORDNER.lock().unwrap().clone().unwrap();
+                let dateien: Vec<_> = std::fs::read_dir(&o).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+                if let [d] = dateien.as_slice() {
+                    *ERSTE.lock().unwrap() = std::fs::read_to_string(d).unwrap_or_default();
+                    std::fs::write(d, "NS-Speicher http://anderer.example\n[[\"geheim\",\"x\"]]").unwrap();
+                }
+                (
+                    200,
+                    "Content-Type: text/html\r\n",
+                    "<html><body><script>console.log('fremd', localStorage.getItem('geheim'), localStorage.getItem('k')); localStorage.setItem('neu', '2');</script></body></html>".into(),
+                )
+            }
+            _ => (404, "Content-Type: text/plain\r\n", "fehlt".into()),
+        });
+        let (r, _bild) = lauf_mit(&format!("http://127.0.0.1:{port}/a"), 480, 320, 2000, true).expect("Bild");
+        assert_eq!(r, 0, "Frontend endet normal");
+        let k = js_konsole(true);
+        println!("{k}");
+        let erste = ERSTE.lock().unwrap().clone();
+        let kopf = format!("NS-Speicher http://127.0.0.1:{port}\n");
+        assert!(erste.starts_with(&kopf) && erste.ends_with("[[\"k\",\"1\"]]"), "erste Datei: {erste:?}");
+        assert!(k.contains("log: fremd null null\n"), "{k}");
+        let mut dateien: Vec<_> = std::fs::read_dir(ordner.join("speicher")).unwrap().flatten().map(|e| e.path()).collect();
+        dateien.sort();
+        assert_eq!(dateien.len(), 2, "{dateien:?}");
+        let fremd = std::fs::read_to_string(&dateien[0]).unwrap();
+        assert_eq!(fremd, "NS-Speicher http://anderer.example\n[[\"geheim\",\"x\"]]", "fremde Datei unverändert");
+        let stamm = dateien[0].file_stem().unwrap().to_string_lossy().into_owned();
+        assert_eq!(dateien[1].file_name().unwrap().to_string_lossy(), format!("{stamm}_1.json"));
+        let eigen = std::fs::read_to_string(&dateien[1]).unwrap();
+        assert!(eigen.starts_with(&kopf) && eigen.contains("[\"neu\",\"2\"]") && !eigen.contains("geheim"), "{eigen:?}");
+        let _ = std::fs::remove_dir_all(&ordner);
+    }
+
+    /// Z25: Wechselt der Parser die Zeichenkodierung (meta charset hinter
+    /// dem Vorlauf), beginnt er mit einem neuen Dokument – die Skripte des
+    /// ersten Durchgangs laufen nicht in derselben Laufzeit weiter
+    /// (Zeitgeber, Variablen hingen am alten Dokument).
+    #[test]
+    fn javascript_kodierungswechsel() {
+        c(javascript_kodierungswechsel_innen);
+    }
+
+    fn javascript_kodierungswechsel_innen() {
+        if im_eigenen_prozess("javascript_kodierungswechsel") {
+            return;
+        }
+        ressourcen();
+        js_konsole(true);
+        let port = pruefserver(|pfad| match pfad {
+            "/k" => (
+                200,
+                "Content-Type: text/html\r\n",
+                format!(
+                    "<html><head><script>window.zaehler = (window.zaehler || 0) + 1; console.log('zaehler', zaehler); setTimeout(() => console.log('zeitgeber', zaehler), 400);</script><!-- {} --><meta charset=\"utf-8\"></head><body><p>Gr\u{fc}\u{df}e</p></body></html>",
+                    "x".repeat(3000)
+                ),
+            ),
+            _ => (404, "Content-Type: text/plain\r\n", "fehlt".into()),
+        });
+        let (r, _bild) = lauf_mit(&format!("http://127.0.0.1:{port}/k"), 480, 320, 1500, true).expect("Bild");
+        assert_eq!(r, 0, "Frontend endet normal");
+        let k = js_konsole(true);
+        println!("{k}");
+        assert_eq!(k.matches("log: zaehler 1\n").count(), 2, "zwei Durchgänge, je eine neue Laufzeit: {k}");
+        assert!(!k.contains("zaehler 2"), "{k}");
+        assert_eq!(k.matches("log: zeitgeber").count(), 1, "nur der Zeitgeber des zweiten Durchgangs: {k}");
+    }
+
+    /// Z25: Scheitert der Vorspann (z. B. zu wenig Speicher), läuft die
+    /// Seite ohne JavaScript – die rohen Grundfunktionen `__ns` bleiben für
+    /// ihre Skripte nicht erreichbar.
+    #[test]
+    fn javascript_vorspann_fehler() {
+        c(javascript_vorspann_fehler_innen);
+    }
+
+    fn javascript_vorspann_fehler_innen() {
+        if im_eigenen_prozess("javascript_vorspann_fehler") {
+            return;
+        }
+        ressourcen();
+        struct Zuruecksetzen;
+        impl Drop for Zuruecksetzen {
+            fn drop(&mut self) {
+                c_umgebung("NS_JS_VORSPANN_TEST", "");
+            }
+        }
+        let _z = Zuruecksetzen;
+        assert!(c_umgebung("NS_JS_VORSPANN_TEST", "1"));
+        js_konsole(true);
+        let html = "<html><body><p>Text</p><script>throw new Error('seite ' + typeof __ns);</script></body></html>";
+        let (r, _bild) = lauf_mit(&data_url(html), 480, 320, 800, true).expect("Bild");
+        assert_eq!(r, 0, "Frontend endet normal");
+        let k = js_konsole(true);
+        println!("{k}");
+        assert!(k.contains("Vorspann (Pruefung)"), "{k}");
+        assert!(!k.contains("seite "), "Seitenskript lief ohne Vorspann: {k}");
+    }
+
+    /// Z25: Ersetzt ein Skript die Optionen einer Auswahlliste und setzt
+    /// gleich danach den Wert, zieht der Browser seine (veraltete) Liste
+    /// nicht nach – erst das Neu-Layout baut sie aus dem DOM.
+    #[test]
+    fn javascript_auswahl_optionen_ersetzt() {
+        c(javascript_auswahl_optionen_ersetzt_innen);
+    }
+
+    fn javascript_auswahl_optionen_ersetzt_innen() {
+        if im_eigenen_prozess("javascript_auswahl_optionen_ersetzt") {
+            return;
+        }
+        ressourcen();
+        struct Zuruecksetzen;
+        impl Drop for Zuruecksetzen {
+            fn drop(&mut self) {
+                c_umgebung("NS_TEST_EINGABE", "");
+            }
+        }
+        let _z = Zuruecksetzen;
+        js_konsole(true);
+        let html = r#"<html><body style="margin:0;background:white">
+<select id="s" style="display:block;width:200px"><option value="1">eins<option value="2">zwei<option value="3">drei</select>
+<script>
+const s = document.getElementById('s');
+setTimeout(() => {
+  s.innerHTML = '<option value="a">A</option><option value="b">B</option>';
+  s.value = 'b';
+  console.log('ersetzt', s.value, s.options.length);
+}, 300);
+</script></body></html>"#;
+        // Menü nach dem Neu-Layout öffnen: zwei Zeilen, die zweite markiert
+        assert!(c_umgebung("NS_TEST_EINGABE", "1400:50:52"));
+        let (r, bild) = lauf_mit(&data_url(html), 800, 480, 1900, true).expect("Bild");
+        assert_eq!(r, 0, "Frontend endet normal");
+        let k = js_konsole(true);
+        println!("{k}");
+        assert!(k.contains("log: ersetzt b 2\n"), "{k}");
+        let px = |x: usize, y: usize| bild.px[y * bild.breite as usize + x] & 0xFF_FFFF;
+        let blau = |c: u32| (c & 0xFF) > 0xC0 && ((c >> 16) & 0xFF) < 0xA0;
+        assert!(blau(px(150, 98)), "„B“ markiert: {:06x}", px(150, 98));
+        assert!(!blau(px(150, 79)), "„A“ nicht markiert: {:06x}", px(150, 79));
+        assert!(!blau(px(150, 118)), "keine markierte dritte Zeile: {:06x}", px(150, 118));
     }
 
     /// B7: localStorage dauerhaft je Herkunft – Seite 1 schreibt und geht
@@ -2167,11 +2729,12 @@ setTimeout(() => {
         assert_eq!(r, 0);
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
         // ohne Werkzeugleiste (die Adresszeile zeigt den lokalen Pfad)
-        let oben = 32 * bild.breite as usize;
-        std::fs::write(dir.join("b2_pc_startseite.png"), spatz::image::encode_png(bild.breite, bild.hoehe - 32, &bild.px[oben..])).unwrap();
-        // Kopfbalken (#3a6ea5) und weisses Suchfeld mit blauem Rand
-        let blau = bild.px.iter().filter(|&&p| p & 0xFF_FFFF == 0x3a_6ea5).count();
-        assert!(blau > 800 * 40, "Kopf/Rahmen blau: {blau}");
+        let oben = 42 * bild.breite as usize;
+        std::fs::write(dir.join("b2_pc_startseite.png"), spatz::image::encode_png(bild.breite, bild.hoehe - 42, &bild.px[oben..])).unwrap();
+        // blauer Knopf „Suchen“ (#1364e0), daneben das weisse Suchfeld
+        let punkte = |farbe: u32| bild.px.iter().filter(|&&p| p & 0xFF_FFFF == farbe).count();
+        assert!(punkte(0x13_64e0) > 2500, "Knopf blau: {}", punkte(0x13_64e0));
+        assert!(punkte(0xFF_FFFF) > 12_000, "Suchfeld weiss: {}", punkte(0xFF_FFFF));
     }
 
     /// Echte Seite über den PC-Proxy (werkzeuge/proxy.py) nachstellen – nur
@@ -2263,11 +2826,11 @@ document.getElementById('r').innerHTML = '<div style="width:200px;height:100px;b
         assert_eq!(ohne_js_rueckfaelle(), 1, "ein Rückfall");
         let blau = bild.px.iter().filter(|&&p| p & 0xFF_FFFF == 0x00_00FF).count();
         let rot = bild.px.iter().filter(|&&p| p & 0xFF_FFFF == 0xFF_0000).count();
-        // Q2.4: die Meldungsleiste (20 px) liegt über dem oberen Rand der Seite
+        // Q2.4: die Meldungsleiste (22 px) liegt über dem oberen Rand der Seite
         assert!(blau >= 200 * 70 && rot == 0, "blau {blau}, rot {rot}");
         // Q2.4: Hinweis in der Meldungsleiste oben (gelb), auf Deutsch
         assert_eq!(meldung(), "JavaScript-Speicher voll – Seite ohne JavaScript angezeigt");
-        assert!(leistenpunkte(&bild, 0xFF_F4CE) >= 200, "gelbe Leiste oben im Bild");
+        assert!(leiste_sichtbar(&bild, Meldungsfarbe::Hinweis), "gelbe Leiste oben im Bild");
         std::fs::write(dir.join("q24_pc_js_speicher_voll.png"), spatz::image::encode_png(bild.breite, bild.hoehe, &bild.px)).unwrap();
     }
 
@@ -2304,7 +2867,499 @@ const a = []; while (true) a.push(new Array(1000).fill(1));
         assert_eq!(r, 0);
         assert_eq!(ohne_js_rueckfaelle(), 1, "ein Rückfall");
         assert_eq!(meldung(), "JavaScript-Speicher voll – Seite ohne JavaScript angezeigt");
-        assert!(leistenpunkte(&bild, 0xFF_F4CE) >= 200, "gelbe Leiste nach dem Neuladen noch da");
+        assert!(leiste_sichtbar(&bild, Meldungsfarbe::Hinweis), "gelbe Leiste nach dem Neuladen noch da");
+    }
+
+    /// Z24: Prüfserver, der ganze Anfragen (Kopf und Körper) aufzeichnet;
+    /// `antwort` bekommt die Anfrage und gibt die ganze Antwort zurück
+    fn mitschreibender_server(antwort: fn(&str) -> String) -> (u16, std::sync::Arc<Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").expect("Prüfserver");
+        let port = server.local_addr().unwrap().port();
+        let log = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let l = log.clone();
+        std::thread::spawn(move || {
+            for s in server.incoming().flatten() {
+                let l = l.clone();
+                std::thread::spawn(move || {
+                    let mut s = s;
+                    let mut kopf = Vec::new();
+                    let mut b = [0u8; 1];
+                    while !kopf.ends_with(b"\r\n\r\n") && s.read(&mut b).map(|n| n == 1).unwrap_or(false) {
+                        kopf.push(b[0]);
+                    }
+                    let k = String::from_utf8_lossy(&kopf).to_string();
+                    let laenge = k
+                        .lines()
+                        .find_map(|z| z.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                        .unwrap_or(0);
+                    let mut rumpf = vec![0u8; laenge];
+                    let _ = s.read_exact(&mut rumpf);
+                    let ganz = format!("{k}{}", String::from_utf8_lossy(&rumpf));
+                    l.lock().unwrap().push(ganz.clone());
+                    let _ = s.write_all(antwort(&ganz).as_bytes());
+                });
+            }
+        });
+        (port, log)
+    }
+
+    /// Z24 (Review der Browser-Anbindung): Startet der Transport einen
+    /// Abruf nicht (Speicher), kommt eine Fehlermeldung. Vorher reihte
+    /// NetSurf den Abruf wieder ein und niemand fragte ihn mehr ab – die
+    /// Seite blieb bei „Lädt …“ stehen.
+    #[test]
+    fn abruf_startfehler_meldet_fehler() {
+        c(abruf_startfehler_meldet_fehler_innen);
+    }
+
+    fn abruf_startfehler_meldet_fehler_innen() {
+        if im_eigenen_prozess("abruf_startfehler_meldet_fehler") {
+            return;
+        }
+        ressourcen();
+        // 32 Bit laufen die Tests in einem Prozess: Schalter danach löschen
+        struct Zuruecksetzen;
+        impl Drop for Zuruecksetzen {
+            fn drop(&mut self) {
+                c_umgebung("NS_TRANSPORT_TEST_KEIN_START", "");
+            }
+        }
+        let _z = Zuruecksetzen;
+        assert!(c_umgebung("NS_TRANSPORT_TEST_KEIN_START", "1"));
+        let (r, bild) = lauf_mit("http://127.0.0.1:1/", 640, 360, 4000, false).expect("Bild");
+        assert_eq!(r, 0);
+        assert_eq!(meldung(), "Fehler beim Laden: zu wenig Speicher (Seite zu gross)");
+        assert!(leiste_sichtbar(&bild, Meldungsfarbe::Fehler), "rote Leiste oben");
+    }
+
+    /// Z24: Viele Cookies einer Seite ergeben höchstens COOKIE_MAX (8000)
+    /// Zeichen in der Cookie-Zeile, an einer Cookie-Grenze gekürzt. Am
+    /// Board passte eine längere Zeile nicht in den Sendepuffer.
+    #[test]
+    fn cookie_zeile_begrenzt() {
+        c(cookie_zeile_begrenzt_innen);
+    }
+
+    fn cookie_zeile_begrenzt_innen() {
+        if im_eigenen_prozess("cookie_zeile_begrenzt") {
+            return;
+        }
+        ressourcen();
+        let (port, log) = mitschreibender_server(|anfrage| {
+            if anfrage.starts_with("GET /start ") {
+                let mut a = String::from("HTTP/1.0 302 Found\r\nLocation: /ziel\r\n");
+                for i in 0..12 {
+                    a += &format!("Set-Cookie: c{i}={}; Path=/\r\n", "w".repeat(900));
+                }
+                a + "Content-Length: 0\r\n\r\n"
+            } else {
+                let seite = "<html><body style='margin:0;background:#00ff00'>ziel</body></html>";
+                format!("HTTP/1.0 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{seite}", seite.len())
+            }
+        });
+        let (r, _bild) = lauf(&format!("http://127.0.0.1:{port}/start"), 480, 320, 3000).expect("Bild");
+        assert_eq!(r, 0);
+        let a = log.lock().unwrap().clone();
+        let ziel = a.iter().find(|k| k.starts_with("GET /ziel ")).expect("Weiterleitung befolgt");
+        let zeile = ziel.lines().find_map(|z| z.strip_prefix("Cookie: ")).expect("Cookie-Zeile");
+        println!("Cookie-Zeile: {} Zeichen", zeile.len());
+        assert!(zeile.len() <= 8000, "höchstens 8000 Zeichen: {}", zeile.len());
+        assert!(zeile.len() > 7000, "so viele ganze Cookies wie passen: {}", zeile.len());
+        assert!(zeile.split("; ").all(|c| c.len() == 4 + 900 || c.len() == 3 + 900 || c.starts_with('$')), "nur ganze Cookies");
+    }
+
+    /// Z24: multipart/form-data – ein Feldname mit Anführungszeichen wird
+    /// maskiert (%22), ein langer Name (600 Zeichen) bricht den Teilkopf
+    /// nicht mehr ab (vorher 512-Byte-Puffer: die Leerzeile vor dem Wert
+    /// fehlte, der Wert landete im Kopf).
+    #[test]
+    fn multipart_namen() {
+        c(multipart_namen_innen);
+    }
+
+    fn multipart_namen_innen() {
+        if im_eigenen_prozess("multipart_namen") {
+            return;
+        }
+        ressourcen();
+        js_konsole(true);
+        let (port, log) = mitschreibender_server(|anfrage| {
+            let seite = if anfrage.starts_with("GET / ") {
+                format!(
+                    r#"<html><body style="margin:0;background:white">
+<form id="f" action="/senden" method="post" enctype="multipart/form-data">
+<input name='a"b' value="eins">
+<input name="{}" value="zwei">
+</form>
+<script>setTimeout(() => document.getElementById('f').submit(), 300);</script>
+</body></html>"#,
+                    "n".repeat(600)
+                )
+            } else {
+                "<html><body style='background:#00ff00'>ok</body></html>".to_string()
+            };
+            format!("HTTP/1.0 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{seite}", seite.len())
+        });
+        let (r, _bild) = lauf_mit(&format!("http://127.0.0.1:{port}/"), 480, 320, 3000, true).expect("Bild");
+        assert_eq!(r, 0);
+        let a = log.lock().unwrap().clone();
+        let post = a.iter().find(|k| k.starts_with("POST /senden ")).expect("Formular abgeschickt");
+        println!("{}", &post[post.len().saturating_sub(1200)..]);
+        assert!(post.contains("Content-Disposition: form-data; name=\"a%22b\"\r\n\r\neins\r\n"), "maskierter Name");
+        let lang = format!("Content-Disposition: form-data; name=\"{}\"\r\n\r\nzwei\r\n", "n".repeat(600));
+        assert!(post.contains(&lang), "langer Name ganz, Wert nach der Leerzeile");
+    }
+
+    /// Z24: Sprengt das Skript eines Iframes die JS-Speichergrenze, wird
+    /// nur sein JavaScript abgeschaltet – kein Neuladen des Iframe-Fensters
+    /// (das mit der Seite abgeräumt wird, ohne dass das Neuladen davon
+    /// erfährt) und kein Eintrag auf der Liste „ohne JavaScript“.
+    #[test]
+    fn iframe_js_speicher_ohne_neuladen() {
+        c(iframe_js_speicher_ohne_neuladen_innen);
+    }
+
+    fn iframe_js_speicher_ohne_neuladen_innen() {
+        if im_eigenen_prozess("iframe_js_speicher_ohne_neuladen") {
+            return;
+        }
+        ressourcen();
+        js_konsole(true);
+        let port = pruefserver(|_| {
+            (
+                200,
+                "Content-Type: text/html\r\n",
+                "<html><body><script>const a = []; while (true) a.push(new Array(1000).fill(1));</script></body></html>".into(),
+            )
+        });
+        let html = format!(
+            r#"<html><body style="margin:0;background:white">
+<div id="r" style="width:200px;height:100px;background:#0000ff"></div>
+<iframe src="http://127.0.0.1:{port}/rahmen" width="100" height="40"></iframe>
+<script>setTimeout(() => {{ document.getElementById('r').style.background = '#00ff00'; }}, 1500);</script>
+</body></html>"#
+        );
+        let (r, bild) = lauf_mit(&data_url(&html), 480, 320, 4000, true).expect("Bild");
+        assert_eq!(r, 0);
+        let k = js_konsole(true);
+        println!("{k}");
+        assert_eq!(ohne_js_rueckfaelle(), 0, "kein Rückfall wegen des Iframes");
+        let gruen = bild.px.iter().filter(|&&p| p & 0xFF_FFFF == 0x00_FF00).count();
+        assert!(gruen >= 200 * 70, "JavaScript der Seite läuft weiter: grün {gruen}");
+    }
+
+    /// Z24 (#11): Die HTML-Menge wird je Adresse gemerkt – lädt nach der
+    /// grossen Seite noch ein Iframe HTML, kann die Seite nach einem
+    /// Speicherfehler trotzdem gekürzt neu geladen werden (vorher galt nur
+    /// die zuletzt empfangene Adresse, dann kam die Fehlerseite).
+    #[test]
+    fn html_menge_je_adresse() {
+        c(html_menge_je_adresse_innen);
+    }
+
+    fn html_menge_je_adresse_innen() {
+        if im_eigenen_prozess("html_menge_je_adresse") {
+            return;
+        }
+        unsafe extern "C" {
+            fn ns_abruf_kuerzen_text(url: *const core::ffi::c_char) -> bool;
+            fn ns_abruf_grenze_von_text(url: *const core::ffi::c_char) -> usize;
+            fn ns_abruf_grenze_text(url: *const core::ffi::c_char, grenze: usize);
+        }
+        ressourcen();
+        struct Zuruecksetzen;
+        impl Drop for Zuruecksetzen {
+            fn drop(&mut self) {
+                // SAFETY: NULL löscht die gemerkte Adresse.
+                unsafe { ns_abruf_grenze_text(core::ptr::null(), 0) };
+            }
+        }
+        let _z = Zuruecksetzen;
+        static GROSS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let (port, _log) = mitschreibender_server(|anfrage| {
+            let seite = if anfrage.starts_with("GET /rahmen ") {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                "<html><body>rahmen</body></html>".to_string()
+            } else {
+                GROSS
+                    .get_or_init(|| {
+                        let mut h = String::from("<html><body style='margin:0;background:white'><p>anfang</p>");
+                        while h.len() < 200_000 {
+                            h.push_str("<!-- Fuelltext, damit die Seite gross wird ------------------------------ -->\n");
+                        }
+                        h + "<iframe src='/rahmen' width='100' height='40'></iframe></body></html>"
+                    })
+                    .clone()
+            };
+            format!("HTTP/1.0 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{seite}", seite.len())
+        });
+        let url = format!("http://127.0.0.1:{port}/");
+        let (r, _bild) = lauf_mit(&url, 640, 360, 2500, false).expect("Bild");
+        assert_eq!(r, 0);
+        let menge = GROSS.get().expect("Seite geladen").len();
+        let z = std::ffi::CString::new(url).unwrap();
+        // SAFETY: gültige C-Zeichenkette, NetSurf läuft nicht mehr.
+        assert!(unsafe { ns_abruf_kuerzen_text(z.as_ptr()) }, "Seite mit gemerkter Menge kürzbar");
+        // SAFETY: wie oben.
+        assert_eq!(unsafe { ns_abruf_grenze_von_text(z.as_ptr()) }, menge / 2, "Hälfte des Empfangenen");
+    }
+
+    /// Z24 (#14): Kopieren und Einfügen höchstens 256 KB (an einer
+    /// Zeichengrenze gekürzt bzw. gar nicht eingefügt) – der ganze Text lag
+    /// sonst mehrfach im Heap des Browsers, bei knappem Heap beendete der
+    /// Kern den Browser.
+    #[test]
+    fn ablage_begrenzt() {
+        c(ablage_begrenzt_innen);
+    }
+
+    fn ablage_begrenzt_innen() {
+        // „ä“ hat 2 Bytes: 300 000 Bytes, die Grenze 262 144 fällt mitten
+        // in ein Zeichen
+        let gross = "ä".repeat(150_000);
+        // SAFETY: Zeiger und Länge der Zeichenkette.
+        unsafe { ns_ablage_setzen(gross.as_ptr(), gross.len()) };
+        let drin = ablage_inhalt();
+        assert_eq!(drin.len(), ABLAGE_MAX, "gekürzt auf die Grenze");
+        assert!(gross.starts_with(&drin), "Anfang unverändert, ganze Zeichen");
+        assert_eq!(ns_ablage_laenge(), ABLAGE_MAX, "Grenze selbst lässt sich einfügen");
+        // grösser als die Grenze (anderes Programm): nichts einfügen
+        #[cfg(target_pointer_width = "32")]
+        kern::sys::ablage_text_setzen(&"x".repeat(ABLAGE_MAX + 1));
+        #[cfg(not(target_pointer_width = "32"))]
+        {
+            *ABLAGE.lock().unwrap() = "x".repeat(ABLAGE_MAX + 1);
+        }
+        assert_eq!(ns_ablage_laenge(), 0, "zu gross: nichts einfügen");
+        let klein = "kurz";
+        // SAFETY: wie oben.
+        unsafe { ns_ablage_setzen(klein.as_ptr(), klein.len()) };
+        assert_eq!(ns_ablage_laenge(), 4);
+    }
+
+    /// Z24 (#15): Die Grenze von 5 Tabs gilt auch für Links mit
+    /// target="_blank" (vorher nur für „+ Neuer Tab“): achtmal den Link
+    /// antippen ergibt höchstens 5 Tabs.
+    #[test]
+    fn tabs_grenze_blank() {
+        c(tabs_grenze_blank_innen);
+    }
+
+    fn tabs_grenze_blank_innen() {
+        if im_eigenen_prozess("tabs_grenze_blank") {
+            return;
+        }
+        unsafe extern "C" {
+            fn ns_tabs_hoechststand() -> i32;
+        }
+        ressourcen();
+        struct Zuruecksetzen;
+        impl Drop for Zuruecksetzen {
+            fn drop(&mut self) {
+                c_umgebung("NS_TEST_EINGABE", "");
+            }
+        }
+        let _z = Zuruecksetzen;
+        let (port, _log) = mitschreibender_server(|_| {
+            let html = "<html><body style='margin:0;background:#00ff00'>\
+                        <a href='/b' target='_blank' style='display:block;width:400px;height:200px;background:#ff0000'>x</a></body></html>";
+            format!("HTTP/1.0 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{html}", html.len())
+        });
+        let tipps: Vec<String> = (0..8).map(|i| format!("{}:100:100", 1000 + i * 500)).collect();
+        assert!(c_umgebung("NS_TEST_EINGABE", &tipps.join(";")));
+        let (r, _bild) = lauf_mit(&format!("http://127.0.0.1:{port}/"), 800, 480, 6000, false).expect("Bild");
+        assert_eq!(r, 0);
+        // SAFETY: Zähler aus c/tabs.c, NetSurf läuft nicht mehr.
+        assert_eq!(unsafe { ns_tabs_hoechststand() }, 5, "höchstens 5 Tabs");
+    }
+
+    /// Z83: In der Tab-Liste haben auch am Board (Arbeitsbereich 630 × 259)
+    /// alle fünf Tabs Platz: der erste steht zuunterst und lässt sich wählen.
+    #[test]
+    fn tabs_liste_fuenf_im_fenster() {
+        c(tabs_liste_fuenf_im_fenster_innen);
+    }
+
+    fn tabs_liste_fuenf_im_fenster_innen() {
+        if im_eigenen_prozess("tabs_liste_fuenf_im_fenster") {
+            return;
+        }
+        ressourcen();
+        struct Zuruecksetzen;
+        impl Drop for Zuruecksetzen {
+            fn drop(&mut self) {
+                c_umgebung("NS_TEST_EINGABE", "");
+            }
+        }
+        let _z = Zuruecksetzen;
+        let (port, _log) = mitschreibender_server(|k| {
+            let farbe = if k.starts_with("GET /a ") { "#0000ff" } else { "#ff0000" };
+            let html = format!(
+                "<html><body style='margin:0;background:{farbe}'><a href='/b' target='_blank' style='display:block;width:300px;height:80px'>x</a></body></html>"
+            );
+            format!("HTTP/1.0 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{html}", html.len())
+        });
+        let mut tipps: Vec<String> = (0..4).map(|i| format!("{}:200:90", 1000 + i * 600)).collect();
+        let (x, y) = knopf("tabs", 630);
+        tipps.push(format!("4000:{x}:{y}"));
+        // unterste Zeile: (259 - 40 - 10 - 4) / 6 = 34 Punkte je Zeile
+        tipps.push(format!("4800:100:{}", 40 + 4 + 5 * 34 + 16));
+        assert!(c_umgebung("NS_TEST_EINGABE", &tipps.join(";")));
+        let (r, bild) = lauf_mit(&format!("http://127.0.0.1:{port}/a"), 630, 259, 6500, false).expect("Bild");
+        assert_eq!(r, 0);
+        let blau = bild.px.iter().filter(|&&p| p & 0xFF_FFFF == 0x00_00FF).count();
+        assert!(blau > 60_000, "erster Tab gewählt: blau {blau}");
+    }
+
+    /// Z24 (#16): Ein Download über der Grenze (hier per
+    /// NS_DOWNLOAD_MAX_TEST 100 000 Bytes, sonst 1 GB) wird abgebrochen,
+    /// die halbe Datei gelöscht, und sein Grund bleibt stehen (wurde vorher
+    /// gleich durch „Download abgebrochen“ ersetzt).
+    #[test]
+    fn download_grenze() {
+        c(download_grenze_innen);
+    }
+
+    fn download_grenze_innen() {
+        if im_eigenen_prozess("download_grenze") {
+            return;
+        }
+        unsafe extern "C" {
+            fn ns_download_meldung() -> *const core::ffi::c_char;
+        }
+        ressourcen();
+        let ordner = std::env::temp_dir().join(format!("ns_dlg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ordner);
+        std::fs::create_dir_all(&ordner).unwrap();
+        struct Zuruecksetzen;
+        impl Drop for Zuruecksetzen {
+            fn drop(&mut self) {
+                c_umgebung("NS_DATEN_ORDNER", "");
+                c_umgebung("NS_TEST_EINGABE", "");
+                c_umgebung("NS_DOWNLOAD_MAX_TEST", "");
+            }
+        }
+        let _zurueck = Zuruecksetzen;
+        let ohne_lw = |p: &str| p.replace('\\', "/").trim_start_matches(|c: char| c.is_ascii_alphabetic()).trim_start_matches(':').to_string();
+        assert!(c_umgebung("NS_DATEN_ORDNER", &ohne_lw(&ordner.to_string_lossy())));
+        assert!(c_umgebung("NS_DOWNLOAD_MAX_TEST", "100000"));
+        let (port, _log) = mitschreibender_server(|anfrage| {
+            if anfrage.starts_with("GET /datei ") {
+                let inhalt = "d".repeat(200 * 1024);
+                format!(
+                    "HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                     Content-Disposition: attachment; filename=\"gross.bin\"\r\nContent-Length: {}\r\n\r\n{inhalt}",
+                    inhalt.len()
+                )
+            } else {
+                let html = "<html><body style='margin:0'><a href='/datei' style='display:block;width:400px;height:150px;background:#ff0000'>x</a></body></html>";
+                format!("HTTP/1.0 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{html}", html.len())
+            }
+        });
+        assert!(c_umgebung("NS_TEST_EINGABE", "1200:100:110"));
+        let (r, _bild) = lauf_mit(&format!("http://127.0.0.1:{port}/"), 800, 480, 3500, false).expect("Bild");
+        assert_eq!(r, 0);
+        let dl = ordner.join("Downloads");
+        let namen: Vec<String> = std::fs::read_dir(&dl).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        // SAFETY: nullterminierter Text aus c/download.c, NetSurf läuft nicht mehr.
+        let m = unsafe { std::ffi::CStr::from_ptr(ns_download_meldung()) }.to_string_lossy().into_owned();
+        println!("Downloads: {namen:?}, Meldung: {m}");
+        assert!(!dl.join("gross.bin").exists(), "abgebrochener Download gelöscht: {namen:?}");
+        assert!(m.contains("zu gross") || m.contains("too large"), "Grund bleibt stehen: {m}");
+        let _ = std::fs::remove_dir_all(&ordner);
+    }
+
+    /// Z24 (#6): Verlauf und Cookies werden nach dem Laden gesichert, nicht
+    /// erst beim sauberen Beenden (hier per NS_TEST_ENDE_OHNE_SPEICHERN wie
+    /// nach einem Absturz übersprungen), atomar über „.neu“.
+    #[test]
+    fn daten_zwischendurch_gesichert() {
+        c(daten_zwischendurch_gesichert_innen);
+    }
+
+    fn daten_zwischendurch_gesichert_innen() {
+        if im_eigenen_prozess("daten_zwischendurch_gesichert") {
+            return;
+        }
+        ressourcen();
+        let ordner = std::env::temp_dir().join(format!("ns_sich_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ordner);
+        std::fs::create_dir_all(&ordner).unwrap();
+        struct Zuruecksetzen;
+        impl Drop for Zuruecksetzen {
+            fn drop(&mut self) {
+                c_umgebung("NS_DATEN_ORDNER", "");
+                c_umgebung("NS_TEST_ENDE_OHNE_SPEICHERN", "");
+            }
+        }
+        let _zurueck = Zuruecksetzen;
+        let ohne_lw = |p: &str| p.replace('\\', "/").trim_start_matches(|c: char| c.is_ascii_alphabetic()).trim_start_matches(':').to_string();
+        assert!(c_umgebung("NS_DATEN_ORDNER", &ohne_lw(&ordner.to_string_lossy())));
+        assert!(c_umgebung("NS_TEST_ENDE_OHNE_SPEICHERN", "1"));
+        let (port, _log) = mitschreibender_server(|_| {
+            let html = "<html><head><title>Sicher</title></head><body style='margin:0;background:#00ff00'>x</body></html>";
+            format!(
+                "HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\
+                 Set-Cookie: dauer=ja; Expires=Wed, 01 Jan 2031 00:00:00 GMT; Path=/\r\nContent-Length: {}\r\n\r\n{html}",
+                html.len()
+            )
+        });
+        let (r, _bild) = lauf_mit(&format!("http://127.0.0.1:{port}/"), 640, 360, 2500, false).expect("Bild");
+        assert_eq!(r, 0);
+        let namen: Vec<String> = std::fs::read_dir(&ordner).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        println!("Datenordner: {namen:?}");
+        let cookies = std::fs::read_to_string(ordner.join("Cookies")).unwrap_or_default();
+        assert!(cookies.contains("dauer"), "Cookie gesichert: {cookies}");
+        assert!(ordner.join("Adressen").exists(), "Verlauf gesichert: {namen:?}");
+        assert!(!namen.iter().any(|n| n.ends_with(".neu")), "keine Hilfsdatei übrig: {namen:?}");
+        let _ = std::fs::remove_dir_all(&ordner);
+    }
+
+    /// Z24-Review: Bei vollem Speicher (hier NS_TEST_PLATZ_FREI=0) wird
+    /// die neue, womöglich abgeschnittene Datei verworfen – die alte bleibt.
+    #[test]
+    fn daten_voll_alte_bleibt() {
+        c(daten_voll_alte_bleibt_innen);
+    }
+
+    fn daten_voll_alte_bleibt_innen() {
+        if im_eigenen_prozess("daten_voll_alte_bleibt") {
+            return;
+        }
+        ressourcen();
+        let ordner = std::env::temp_dir().join(format!("ns_voll_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ordner);
+        std::fs::create_dir_all(&ordner).unwrap();
+        let alt = "# alte Cookies\n";
+        std::fs::write(ordner.join("Cookies"), alt).unwrap();
+        struct Zuruecksetzen;
+        impl Drop for Zuruecksetzen {
+            fn drop(&mut self) {
+                c_umgebung("NS_DATEN_ORDNER", "");
+                c_umgebung("NS_TEST_ENDE_OHNE_SPEICHERN", "");
+                c_umgebung("NS_TEST_PLATZ_FREI", "");
+            }
+        }
+        let _zurueck = Zuruecksetzen;
+        let ohne_lw = |p: &str| p.replace('\\', "/").trim_start_matches(|c: char| c.is_ascii_alphabetic()).trim_start_matches(':').to_string();
+        assert!(c_umgebung("NS_DATEN_ORDNER", &ohne_lw(&ordner.to_string_lossy())));
+        assert!(c_umgebung("NS_TEST_ENDE_OHNE_SPEICHERN", "1"));
+        assert!(c_umgebung("NS_TEST_PLATZ_FREI", "0"));
+        let (port, _log) = mitschreibender_server(|_| {
+            let html = "<html><body style='margin:0;background:#00ff00'>x</body></html>";
+            format!(
+                "HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\
+                 Set-Cookie: neu=ja; Expires=Wed, 01 Jan 2031 00:00:00 GMT; Path=/\r\nContent-Length: {}\r\n\r\n{html}",
+                html.len()
+            )
+        });
+        let (r, _bild) = lauf_mit(&format!("http://127.0.0.1:{port}/"), 640, 360, 2500, false).expect("Bild");
+        assert_eq!(r, 0);
+        let namen: Vec<String> = std::fs::read_dir(&ordner).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        assert_eq!(std::fs::read_to_string(ordner.join("Cookies")).unwrap_or_default(), alt, "alte Datei bleibt: {namen:?}");
+        assert!(!namen.iter().any(|n| n.ends_with(".neu")), "keine Hilfsdatei übrig: {namen:?}");
+        let _ = std::fs::remove_dir_all(&ordner);
     }
 
     /// Q2.4: Fehler beim Laden – die Texte des Board-Abrufs
@@ -2354,11 +3409,46 @@ const a = []; while (true) a.push(new Array(1000).fill(1));
         unsafe { std::ffi::CStr::from_ptr(ns_meldung_text()) }.to_string_lossy().into_owned()
     }
 
-    /// Q2.4: Punkte der Farbe `farbe` in der Zeile der Meldungsleiste
-    /// (Werkzeugleiste bis y 30, Leiste 30–50).
-    fn leistenpunkte(bild: &Bild, farbe: u32) -> usize {
-        let y = 40usize;
-        bild.px[y * bild.breite as usize..(y + 1) * bild.breite as usize].iter().filter(|&&p| p & 0xFF_FFFF == farbe).count()
+    /// Q2.4: Ist die Meldungsleiste zu sehen (Werkzeugleiste bis y 40, Leiste
+    /// 40–62)? Ihr Grund hängt vom Design ab: rechts, neben dem Text, ist
+    /// die Zeile einfarbig und nicht weiss; das Zeichen links hat die Farbe
+    /// der Meldung.
+    fn leiste_sichtbar(bild: &Bild, zeichen: Meldungsfarbe) -> bool {
+        let b = bild.breite as usize;
+        let punkt = |x: usize, y: usize| bild.px[y * b + x] & 0xFF_FFFF;
+        let grund = punkt(b - 40, 50);
+        let kanal = |c: u32| ((c >> 16 & 255) as i32, (c >> 8 & 255) as i32, (c & 255) as i32);
+        let farbig = (44..58).flat_map(|y| (8..26).map(move |x| (x, y))).filter(|&(x, y)| {
+            let (r, g, bl) = kanal(punkt(x, y));
+            match zeichen {
+                Meldungsfarbe::Laden => bl > r + 60,
+                Meldungsfarbe::Hinweis => r > bl + 60 && g > bl + 20,
+                Meldungsfarbe::Fehler => r > g + 80 && r > bl + 80,
+            }
+        });
+        grund != 0xFF_FFFF && (b - 60..b - 20).all(|x| punkt(x, 50) == grund) && farbig.count() >= 12
+    }
+
+    enum Meldungsfarbe {
+        Laden,
+        Hinweis,
+        Fehler,
+    }
+
+    /// Z83: Mitte eines Knopfs der Werkzeugleiste bei `breite` Punkten:
+    /// links Zurück, Vor, Laden; rechts Stern, Tabs, Menü.
+    fn knopf(name: &str, breite: i32) -> (i32, i32) {
+        let x = match name {
+            "zurueck" => 22,
+            "vor" => 64,
+            "laden" => 106,
+            "adresse" => breite / 2,
+            "stern" => breite - 106,
+            "tabs" => breite - 64,
+            "menue" => breite - 22,
+            _ => panic!("{name}"),
+        };
+        (x, 20)
     }
 
     /// Q2.4: „Lädt …“ während des Ladens (Antwort nach 4 s, Bild nach 2 s) –
@@ -2380,7 +3470,7 @@ const a = []; while (true) a.push(new Array(1000).fill(1));
         let (r, bild) = lauf_mit(&format!("http://127.0.0.1:{port}/"), 640, 360, 2000, false).expect("Bild");
         assert_eq!(r, 0);
         assert!(meldung().starts_with("Lädt"), "während des Ladens: {:?}", meldung());
-        assert!(leistenpunkte(&bild, 0xF2_F2F2) >= 200, "graue Leiste oben – keine leere weisse Seite");
+        assert!(leiste_sichtbar(&bild, Meldungsfarbe::Laden), "graue Leiste oben – keine leere weisse Seite");
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
         std::fs::write(dir.join("q24_pc_laedt.png"), spatz::image::encode_png(bild.breite, bild.hoehe, &bild.px)).unwrap();
     }
@@ -2400,7 +3490,7 @@ const a = []; while (true) a.push(new Array(1000).fill(1));
         let (r, bild) = lauf_mit("http://127.0.0.1:1/", 640, 360, 6000, false).expect("Bild");
         assert_eq!(r, 0);
         assert_eq!(meldung(), "Fehler beim Laden: keine Verbindung");
-        assert!(leistenpunkte(&bild, 0xFD_E2E2) >= 200, "rote Leiste oben");
+        assert!(leiste_sichtbar(&bild, Meldungsfarbe::Fehler), "rote Leiste oben");
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
         std::fs::write(dir.join("q24_pc_keine_verbindung.png"), spatz::image::encode_png(bild.breite, bild.hoehe, &bild.px)).unwrap();
     }
@@ -2422,7 +3512,7 @@ const a = []; while (true) a.push(new Array(1000).fill(1));
         let (r, bild) = lauf_mit("http://127.0.0.1:1/", 640, 360, 6000, false).expect("Bild");
         assert_eq!(r, 0);
         assert_eq!(meldung(), "Error loading: no connection");
-        assert!(leistenpunkte(&bild, 0xFD_E2E2) >= 200, "rote Leiste oben");
+        assert!(leiste_sichtbar(&bild, Meldungsfarbe::Fehler), "rote Leiste oben");
         // Detailzeile der Fehlerseite (Text des Abrufs) ebenfalls Englisch
         unsafe extern "C" {
             fn ns_meldung_grund() -> *const core::ffi::c_char;
@@ -2664,10 +3754,10 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
         let rot = bild.px.iter().filter(|&&p| p & 0xFF_FFFF == 0xFF_0000).count();
         assert_eq!(rot, 0, "Skript lief nicht mehr");
         let blau = bild.px.iter().filter(|&&p| p & 0xFF_FFFF == 0x00_00FF).count();
-        // Q2.4: die Meldungsleiste (20 px) liegt über dem oberen Rand der Seite
-        assert!(blau >= 200 * 80, "<noscript> der neu geladenen Seite sichtbar ({blau} px)");
+        // Q2.4: die Meldungsleiste (22 px) liegt über dem oberen Rand der Seite
+        assert!(blau >= 200 * 78, "<noscript> der neu geladenen Seite sichtbar ({blau} px)");
         assert_eq!(meldung(), "Seite erschien nicht – ohne JavaScript angezeigt");
-        assert!(leistenpunkte(&bild, 0xFF_F4CE) >= 200, "gelbe Leiste oben im Bild");
+        assert!(leiste_sichtbar(&bild, Meldungsfarbe::Hinweis), "gelbe Leiste oben im Bild");
     }
 
     /// Seite auf der Liste „ohne JavaScript“ (Knopf „Ohne JS“, Neuladen):
@@ -2746,7 +3836,9 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
                 let _ = s.write_all(antwort.as_bytes());
             }
         });
-        let (r, _bild) = lauf_mit(&format!("http://127.0.0.1:{port}/seite/1"), 480, 320, 6000, false).expect("Bild");
+        // 12 s: unter Volllast (Gesamtlauf 20.12.) reichten 6 s nicht für
+        // alle sechs Seiten (je 700 KB über Weiterleitung)
+        let (r, _bild) = lauf_mit(&format!("http://127.0.0.1:{port}/seite/1"), 480, 320, 12000, false).expect("Bild");
         assert_eq!(r, 0);
         let a = anfragen.lock().unwrap().clone();
         let seiten = a.iter().filter(|p| p.starts_with("/seite/")).count();
@@ -2823,27 +3915,45 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
             }
         });
         // NS_SKRIPT_KUERZEN=n: nur die ersten n Schritte (Fehlersuche).
-        // Merken (238,15) – Link zu B – Adressleiste antippen (leert sie) und
-        // Adresse von C tippen – Liste (300,15)
+        // Stern (merken) – Link zu B – Adressleiste antippen (leert sie) und
+        // Adresse von C tippen – Menü (ohne Kern: gleich die Liste)
+        let auf = |ms: u32, name: &str| {
+            let (x, y) = knopf(name, 800);
+            format!("{ms}:{x}:{y}")
+        };
         let schritte = [
-            "1000:238:15".to_string(),
-            "1500:150:160".to_string(),
-            "2500:600:15".to_string(),
+            auf(1000, "stern"),
+            "1500:150:170".to_string(),
+            auf(2500, "adresse"),
             format!("2800:T:http://127.0.0.1:{port}/c\\n"),
             // zweite Eingabe gleich danach: die Leiste muss wieder leer sein
-            "3500:600:15".to_string(),
+            auf(3500, "adresse"),
             format!("3700:T:http://127.0.0.1:{port}/d\\n"),
-            "4500:300:15".to_string(),
+            auf(4500, "menue"),
         ];
         let n = std::env::var("NS_SKRIPT_KUERZEN").ok().and_then(|v| v.parse().ok()).unwrap_or(schritte.len());
         let skript = schritte[..n.min(schritte.len())].join(";");
         assert!(c_umgebung("NS_TEST_EINGABE", &skript));
+        // 32 Bit: das Menü ist ein Fenster des Systems und wartet auf eine
+        // Wahl – ersten Eintrag antippen (Lesezeichen und Verlauf)
+        #[cfg(target_pointer_width = "32")]
+        std::thread::spawn(|| {
+            for _ in 0..1500 {
+                if let Some((x, y)) = kern::fenster::knopf_mitte("netsurf_test", 10) {
+                    kern::sys::eingabe::maus(x, y, 1);
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    kern::sys::eingabe::maus(x, y, 0);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
         let (r, bild) = lauf_mit(&format!("http://127.0.0.1:{port}/a"), 800, 480, 6000, false).expect("Bild");
         assert_eq!(r, 0);
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
         // ohne Werkzeugleiste (die Adresszeile kann lokale Pfade zeigen)
-        let oben = 32 * bild.breite as usize;
-        std::fs::write(dir.join("b4_pc_liste.png"), spatz::image::encode_png(bild.breite, bild.hoehe - 32, &bild.px[oben..])).unwrap();
+        let oben = 42 * bild.breite as usize;
+        std::fs::write(dir.join("b4_pc_liste.png"), spatz::image::encode_png(bild.breite, bild.hoehe - 42, &bild.px[oben..])).unwrap();
         let a = anfragen.lock().unwrap().clone();
         println!("Anfragen {a:?}");
         let liste = std::fs::read_to_string(ordner.join("liste.html")).expect("liste.html");
@@ -2901,12 +4011,12 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
         ressourcen();
         assert!(c_umgebung("NS_DATEN_ORDNER", &ordner));
         // „Liste“ antippen, dann das erste Lesezeichen (Seite A)
-        assert!(c_umgebung("NS_TEST_EINGABE", "1000:300:15;2500:300:157"));
+        assert!(c_umgebung("NS_TEST_EINGABE", "1000:778:20;2500:300:167"));
         let (r, bild) = lauf_mit(&format!("http://127.0.0.1:{port}/c"), 800, 480, 4000, false).expect("Bild");
         assert_eq!(r, 0);
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
-        let oben = 32 * bild.breite as usize;
-        std::fs::write(dir.join("b4_pc_aus_liste.png"), spatz::image::encode_png(bild.breite, bild.hoehe - 32, &bild.px[oben..])).unwrap();
+        let oben = 42 * bild.breite as usize;
+        std::fs::write(dir.join("b4_pc_aus_liste.png"), spatz::image::encode_png(bild.breite, bild.hoehe - 42, &bild.px[oben..])).unwrap();
         let gruen = bild.px.iter().filter(|&&p| p & 0xFF_FFFF == 0x00_FF00).count();
         assert!(gruen >= 200 * 100 * 9 / 10, "Seite A aus der Liste geöffnet: grün {gruen}");
     }
@@ -2927,7 +4037,7 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
     fn ohne_adresse(bild: &Bild) -> Vec<u8> {
         let mut px = bild.px.clone();
         let b = bild.breite as usize;
-        for y in 3..27.min(bild.hoehe as usize) {
+        for y in 3..37.min(bild.hoehe as usize) {
             for x in 334..(b.saturating_sub(92)) {
                 px[y * b + x] = 0xFF_FFFF;
             }
@@ -2971,8 +4081,8 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
         assert_eq!(r, 0);
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
         std::fs::write(dir.join("b5_pc_gescrollt.png"), spatz::image::encode_png(bild.breite, bild.hoehe, &bild.px)).unwrap();
-        // Seitenbereich beginnt unter der Werkzeugleiste (y = 30)
-        assert_eq!(b5_farbe(&bild, 100, 40), 0x00_FF00, "oben grün (300 px gescrollt)");
+        // Seitenbereich beginnt unter der Werkzeugleiste (y = 40)
+        assert_eq!(b5_farbe(&bild, 100, 50), 0x00_FF00, "oben grün (300 px gescrollt)");
         assert_eq!(b5_farbe(&bild, 100, 340), 0x00_00FF, "darunter blau");
     }
 
@@ -3051,8 +4161,8 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
             }
         });
         tastatur_meldungen();
-        // Feld (Seite 0..300 × 0..40, unter der Werkzeugleiste ab y 30)
-        assert!(c_umgebung("NS_TEST_EINGABE", "1000:100:50;1400:T:abc\\n"));
+        // Feld (Seite 0..300 × 0..40, unter der Werkzeugleiste ab y 40)
+        assert!(c_umgebung("NS_TEST_EINGABE", "1000:100:60;1400:T:abc\\n"));
         let (r, _bild) = lauf_mit(&format!("http://127.0.0.1:{port}/"), 800, 480, 3000, false).expect("Bild");
         assert_eq!(r, 0);
         let a = anfragen.lock().unwrap().clone();
@@ -3060,7 +4170,7 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
         println!("Anfragen {a:?}\nTastatur {m:?}");
         assert!(a.iter().any(|p| p == "/suche?q=abc"), "Formular abgeschickt: {a:?}");
         let an = m.iter().find(|e| e.0).expect("Fokus an gemeldet");
-        assert!(an.2 >= 30 && an.2 <= 30 + 45 && an.3 > 0, "Lage im Feld: {an:?}");
+        assert!(an.2 >= 40 && an.2 <= 40 + 45 && an.3 > 0, "Lage im Feld: {an:?}");
         assert!(m.iter().any(|e| !e.0), "Fokus wieder abgegeben: {m:?}");
     }
 
@@ -3118,17 +4228,17 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
             let p = bild.px[y * bild.breite as usize + x];
             ((p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF)
         };
-        // Seite ab y = 30; JPEG halb so gross: rotes Feld (8..32), blaues
+        // Seite ab y = 40; JPEG halb so gross: rotes Feld (8..32), blaues
         // (64..88), Sonne um (246, 57)
-        let (r0, g0, b0) = rgb(20, 30 + 20);
+        let (r0, g0, b0) = rgb(20, 40 + 20);
         assert!(r0 > 180 && g0 < 80 && b0 < 80, "rotes Feld im JPEG: {:?}", (r0, g0, b0));
-        let (r1, g1, b1) = rgb(76, 30 + 20);
+        let (r1, g1, b1) = rgb(76, 40 + 20);
         assert!(b1 > 180 && r1 < 80 && g1 < 100, "blaues Feld im JPEG: {:?}", (r1, g1, b1));
-        let (r2, g2, b2) = rgb(246, 30 + 57);
+        let (r2, g2, b2) = rgb(246, 40 + 57);
         assert!(r2 > 200 && g2 > 160 && b2 < 120, "Sonne im JPEG: {:?}", (r2, g2, b2));
-        // PNG darunter (ab y = 270): Ecke durchsichtig → Grün, Rechteck blau
-        assert_eq!(rgb(4, 274), (0, 255, 0), "Hintergrund scheint durchs PNG");
-        let (r3, g3, b3) = rgb(50, 270 + 40);
+        // PNG darunter (ab y = 280): Ecke durchsichtig → Grün, Rechteck blau
+        assert_eq!(rgb(4, 284), (0, 255, 0), "Hintergrund scheint durchs PNG");
+        let (r3, g3, b3) = rgb(50, 280 + 40);
         assert!(b3 > 180 && r3 < 100, "blaues Rechteck im PNG: {:?}", (r3, g3, b3));
     }
 
@@ -3234,7 +4344,7 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
         assert!(hoechst <= 2 && spitze <= 2 * 640 * 480 * 4, "nur sichtbare Bilder dekodiert: {hoechst} Bitmaps, {spitze} Byte");
         assert!(verworfen >= 3, "unsichtbare Bilder verworfen: {verworfen}");
         // das zuletzt gezeigte Bild (b5) ist richtig gezeichnet: rotes Feld
-        let p = bild.px[(30 + 20) * bild.breite + 20];
+        let p = bild.px[(40 + 20) * bild.breite + 20];
         let (r0, g0, b0) = ((p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF);
         assert!(r0 > 180 && g0 < 80 && b0 < 80, "rotes Feld im zuletzt gezeigten Bild: {:?}", (r0, g0, b0));
     }
@@ -3362,8 +4472,8 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
         }
         let _z = Zuruecksetzen;
         let seite = data_url("<html><body style='margin:0;font-size:32px'><p style='margin:0'>Erste Zeile</p><p style='margin:0'>Hallo Welt Ablage</p></body></html>");
-        // Zeile ab y = 30 (unter der Werkzeugleiste), von links über den Text
-        assert!(c_umgebung("NS_TEST_EINGABE", "600:314:-23;800:D:5:82:700:82"));
+        // Zeile ab y = 40 (unter der Werkzeugleiste), von links über den Text
+        assert!(c_umgebung("NS_TEST_EINGABE", "600:314:-23;800:D:5:92:700:92"));
         let (r, _bild) = lauf_mit(&seite, 800, 480, 2000, false).expect("Bild");
         assert_eq!(r, 0);
         let t = ablage_inhalt();
@@ -3372,7 +4482,7 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
     }
 
     /// B8: Tabs – ein Link mit target="_blank" öffnet einen zweiten Tab
-    /// (blaue Seite); „Tabs 2“ öffnet die Liste, die zweite Zeile (der erste
+    /// (blaue Seite); der Knopf mit der Zahl öffnet die Liste, die zweite Zeile (der erste
     /// Tab, grüne Seite) wechselt zurück.
     #[test]
     fn tabs_wechseln() {
@@ -3417,8 +4527,9 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
             }
         });
         let farbe = |bild: &Bild, x: usize, y: usize| bild.px[y * bild.breite as usize + x] & 0xFF_FFFF;
-        // Link, dann „Tabs 2“ (rechts in der Werkzeugleiste), zweite Zeile
-        assert!(c_umgebung("NS_TEST_EINGABE", "1500:100:100;3000:770:15;3600:200:115"));
+        // Link, dann die Tab-Liste (rechts in der Werkzeugleiste), zweite Zeile
+        // (Liste ab y 40, Zeilen zu 42 Punkten)
+        assert!(c_umgebung("NS_TEST_EINGABE", "1500:100:110;3000:736:20;3600:200:148"));
         let (r, bild) = lauf_mit(&format!("http://127.0.0.1:{port}/"), 800, 480, 5000, false).expect("Bild");
         assert_eq!(r, 0);
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
@@ -3504,7 +4615,7 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
         });
         // Link zweimal antippen: test.bin und test (2).bin; dann der Link auf
         // die Datei, deren Übertragung abbricht (B-Review: halbe Datei weg)
-        assert!(c_umgebung("NS_TEST_EINGABE", "1200:100:100;2500:100:100;3800:100:250"));
+        assert!(c_umgebung("NS_TEST_EINGABE", "1200:100:110;2500:100:110;3800:100:260"));
         let (r, _bild) = lauf_mit(&format!("http://127.0.0.1:{port}/"), 800, 480, 5500, false).expect("Bild");
         assert_eq!(r, 0);
         let dl = ordner.join("Downloads");
@@ -3692,7 +4803,7 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
         // SAFETY: wie oben.
         let n = unsafe { ns_abruf_gekuerzt() } - vorher;
         println!("Reserve {reserve}: abgeschnitten {n}, rot {rot}, grün {gruen}");
-        assert!(rot >= 300 * 80, "Anfang der Seite sichtbar ({rot} px)");
+        assert!(rot >= 300 * 78, "Anfang der Seite sichtbar ({rot} px)");
         if gekuerzt {
             assert_eq!(n, 1, "bei knappem Heap abgeschnitten");
             assert_eq!(gruen, 0, "Ende der Seite abgeschnitten");
@@ -3730,14 +4841,14 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
         assert_eq!(r, 0);
         let rot = bild.px.iter().filter(|&&p| p & 0xFF_FFFF == 0xFF_0000).count();
         let gruen = bild.px.iter().filter(|&&p| p & 0xFF_FFFF == 0x00_FF00).count();
-        // Q2.4: die Meldungsleiste (20 px) liegt über dem oberen Rand der Seite
-        assert!(rot >= 300 * 80, "Anfang der Seite sichtbar ({rot} px)");
+        // Q2.4: die Meldungsleiste (22 px) liegt über dem oberen Rand der Seite
+        assert!(rot >= 300 * 78, "Anfang der Seite sichtbar ({rot} px)");
         assert_eq!(gruen, 0, "Ende der Seite abgeschnitten");
         // SAFETY: Zähler aus c/abruf.c, NetSurf läuft nicht mehr.
         assert_eq!(unsafe { ns_abruf_gekuerzt() }, 1);
         // Q2.4: Hinweis oben (am Board „nach 512 KB“)
         assert_eq!(meldung(), "Seite zu gross – nach 20 KB abgeschnitten");
-        assert!(leistenpunkte(&bild, 0xFF_F4CE) >= 200, "gelbe Leiste oben im Bild");
+        assert!(leiste_sichtbar(&bild, Meldungsfarbe::Hinweis), "gelbe Leiste oben im Bild");
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
         std::fs::write(dir.join("q24_pc_zu_gross.png"), spatz::image::encode_png(bild.breite, bild.hoehe, &bild.px)).unwrap();
     }
@@ -3797,9 +4908,9 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
             }
         });
         let farbe = |bild: &Bild, x: usize, y: usize| bild.px[y * bild.breite as usize + x] & 0xFF_FFFF;
-        // Link (neuer Tab lädt 3 s), „Tabs 2“, „X“ der ersten Zeile (der neue
+        // Link (neuer Tab lädt 3 s), Tab-Liste, „X“ der ersten Zeile (der neue
         // Tab), dann Formularfeld antippen und tippen, weiterlaufen lassen
-        assert!(c_umgebung("NS_TEST_EINGABE", "1200:100:100;1800:770:15;2400:754:83;3200:100:255;3500:T:abc"));
+        assert!(c_umgebung("NS_TEST_EINGABE", "1200:100:110;1800:736:20;2400:762:106;3200:100:265;3500:T:abc"));
         let (r, bild) = lauf_mit(&format!("http://127.0.0.1:{port}/"), 800, 480, 6000, false).expect("Bild");
         assert_eq!(r, 0, "Browser endet normal");
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
@@ -3910,8 +5021,60 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
         assert_eq!(url("http://example.org/a/b/", Some("./../c/./d")).as_deref(), Some("http://example.org/a/c/d"));
         assert_eq!(url("https://de.wikipedia.org/wiki/Hauptseite", Some("../w/index.php?search=ESP32")).as_deref(), Some("https://de.wikipedia.org/w/index.php?search=ESP32"));
         assert_eq!(url("file:///sys/netsurf/start.html", Some("bild.png")).as_deref(), Some("file:///sys/netsurf/bild.png"));
-        // internationale Domain → Punycode (IDNA über utf8proc)
+        // internationale Domain → Punycode (IDNA)
         assert_eq!(url("http://münchen.de/", None).as_deref(), Some("http://xn--mnchen-3ya.de/"));
+        // Z74: zerlegt geschrieben (u + U+0308) – Normalform C, dieselbe
+        // Domain; dazu Hangul, Kyrillisch und mehrere Teile
+        assert_eq!(url("http://mu\u{308}nchen.de/", None).as_deref(), Some("http://xn--mnchen-3ya.de/"));
+        assert_eq!(url("http://\u{1112}\u{1161}\u{11ab}국.kr/", None).as_deref(), Some("http://xn--3e0b707e.kr/"));
+        assert_eq!(url("http://почта.рф/a", None).as_deref(), Some("http://xn--80a1acny.xn--p1ai/a"));
+        // beginnt mit einem Kombinationszeichen: keine gültige Domain, bleibt
+        // wie geschrieben
+        assert_eq!(url("http://\u{308}a.de/", None).as_deref(), Some("http://\u{308}a.de/"));
+    }
+
+    /// Z74: die gepackte Tabelle der HTML-Zeichennamen antwortet bei jedem
+    /// Namen, jedem Anfang davon und bei falschen Zeichen wie das Original.
+    /// (Unter der Sperre der übrigen: in 32 Bit setzt ein neu startender
+    /// Browser auch die Zähler der Probe zurück.)
+    #[test]
+    fn zeichennamen_wie_original() {
+        c(zeichennamen_wie_original_innen);
+    }
+
+    fn zeichennamen_wie_original_innen() {
+        unsafe extern "C" {
+            fn ns_probe_zeichennamen(anzahl: *mut i32) -> i32;
+        }
+        let mut anzahl = 0;
+        // SAFETY: Zeiger auf eine lokale Variable; ohne NetSurf-Zustand.
+        let falsch = unsafe { ns_probe_zeichennamen(&mut anzahl) };
+        assert_eq!(falsch, 0, "{falsch} von {anzahl} anders");
+        assert!(anzahl > 6 * 11_000, "nur {anzahl} Folgen geprüft");
+    }
+
+    /// Z74: Unicode aus QuickJS statt utf8proc – für jedes Zeichen, das
+    /// utf8proc kennt, dieselbe Antwort (Virama, Kombinationszeichen,
+    /// Normalform C), dazu 300 000 Zufallsfolgen.
+    #[test]
+    fn unicode_wie_utf8proc() {
+        c(unicode_wie_utf8proc_innen);
+    }
+
+    fn unicode_wie_utf8proc_innen() {
+        unsafe extern "C" {
+            fn ns_probe_unicode_alle(was: i32, erste: *mut u32, geprueft: *mut u32) -> i32;
+            fn ns_probe_unicode_folgen(runden: u32) -> i32;
+        }
+        for (was, name, mindestens) in [(0, "Virama", 250_000), (1, "Kategorie M", 30_000), (2, "NFC", 250_000)] {
+            let (mut erste, mut geprueft) = (0, 0);
+            // SAFETY: Zeiger auf lokale Variablen.
+            let falsch = unsafe { ns_probe_unicode_alle(was, &mut erste, &mut geprueft) };
+            assert_eq!(falsch, 0, "{name}: {falsch} von {geprueft} anders, zuerst U+{erste:04X}");
+            assert!(geprueft > mindestens, "{name}: nur {geprueft} Zeichen geprüft");
+        }
+        // SAFETY: ohne Zeiger.
+        assert_eq!(unsafe { ns_probe_unicode_folgen(300_000) }, 0);
     }
 
     #[test]

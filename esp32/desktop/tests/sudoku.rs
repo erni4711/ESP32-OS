@@ -4,7 +4,7 @@
 //! (neues Rätsel), Bildschirmfoto.
 
 use desktop::gesten::Gesten;
-use desktop::sudoku::{BX, BY, FX, FY, K_HINWEIS, K_LOESCHEN, K_STUFE, K_ZIFFER, ZELLE, feld_mitte, knopf_mitte, zuletzt};
+use desktop::sudoku::{BX, BY, FX, FY, K_HINWEIS, K_LOESCHEN, K_STUFE, K_ZIFFER, K_ZURUECK, ZELLE, feld_mitte, zuletzt};
 use kern::{KernAlloc, sys};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -22,6 +22,12 @@ fn bis(mut f: impl FnMut() -> bool, was: &str) {
 
 const AX: i32 = FX + 5;
 const AY: i32 = FY + 48;
+
+/// Mitte eines Knopfs im Arbeitsbereich.
+fn knopf(id: u32) -> (i32, i32) {
+    let (x, y) = desktop::ui::knopf_holen("sudoku", id).unwrap_or_else(|| panic!("Knopf {id}; zuletzt {:?}", zuletzt()));
+    (x - AX, y - AY)
+}
 
 /// Kurzer Fingertipp auf (x, y) im Arbeitsbereich.
 fn tippen(g: &mut Gesten, t: &mut u64, (x, y): (i32, i32)) {
@@ -44,7 +50,8 @@ fn zahl(wort: &str) -> usize {
     z.split(", ").find_map(|t| t.strip_prefix(wort)).and_then(|n| n.trim().parse().ok()).unwrap_or(usize::MAX)
 }
 
-/// Felder ohne Ziffer laut Bildschirmfoto (Inneres der Zelle einfarbig).
+/// Felder ohne Ziffer laut Bildschirmfoto: im Inneren der Zelle hebt sich
+/// nichts ab (das Glas darunter verläuft nur leicht).
 fn leere_felder() -> Vec<(usize, usize)> {
     let (w, _, px) = sys::foto();
     let mut v = Vec::new();
@@ -52,7 +59,8 @@ fn leere_felder() -> Vec<(usize, usize)> {
         for fx in 0..9 {
             let (x0, y0) = (AX + BX + fx as i32 * ZELLE, AY + BY + fy as i32 * ZELLE);
             let hg = px[((y0 + 3) * w as i32 + x0 + 3) as usize];
-            if (y0 + 3..y0 + ZELLE - 4).all(|y| (x0 + 3..x0 + ZELLE - 4).all(|x| px[(y * w as i32 + x) as usize] == hg)) {
+            let gleich = |p: u32| [16, 8, 0].iter().all(|s| (p >> s & 255).abs_diff(hg >> s & 255) < 48);
+            if (y0 + 3..y0 + ZELLE - 4).all(|y| (x0 + 3..x0 + ZELLE - 4).all(|x| gleich(px[(y * w as i32 + x) as usize]))) {
                 v.push((fx, fy));
             }
         }
@@ -85,17 +93,17 @@ fn sudoku_tippen_ziffern_hinweis() {
     // leeres Feld antippen, Ziffer 5 → ein Feld weniger frei
     let (lx, ly) = leer[0];
     tippen(&mut g, &mut t, feld_mitte(lx, ly));
-    tippen(&mut g, &mut t, knopf_mitte(K_ZIFFER + 4));
+    tippen(&mut g, &mut t, knopf(K_ZIFFER + 4));
     bis(|| zahl("frei ") == frei - 1, "Ziffer eingetragen");
     // Löschen → wieder frei, Hinweis → richtige Ziffer, kein Widerspruch
-    tippen(&mut g, &mut t, knopf_mitte(K_LOESCHEN));
+    tippen(&mut g, &mut t, knopf(K_LOESCHEN));
     bis(|| zahl("frei ") == frei, "gelöscht");
-    tippen(&mut g, &mut t, knopf_mitte(K_HINWEIS));
+    tippen(&mut g, &mut t, knopf(K_HINWEIS));
     bis(|| zahl("frei ") == frei - 1 && zahl("Konflikte ") == 0, "Hinweis");
     // Vorgabe antippen und überschreiben wollen → bleibt
     let vorgabe = (0..81).map(|i| (i % 9, i / 9)).find(|p| !leer.contains(p)).unwrap();
     tippen(&mut g, &mut t, feld_mitte(vorgabe.0, vorgabe.1));
-    tippen(&mut g, &mut t, knopf_mitte(K_LOESCHEN));
+    tippen(&mut g, &mut t, knopf(K_LOESCHEN));
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(zahl("frei "), frei - 1, "Vorgabe fest: {}", zuletzt());
     // Tastatur: zurück aufs leere Feld (antippen), Taste 0 löscht den Hinweis
@@ -108,8 +116,22 @@ fn sudoku_tippen_ziffern_hinweis() {
     let (w, h, px) = sys::foto();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
     desktop::bild_schreiben(&dir.join("sudoku.png"), &spatz::image::encode_png(w, h, &px));
+    // Z39: Zurück nimmt Taste 7 zurück, dann Taste 0 (der Hinweis ist wieder da)
+    tippen(&mut g, &mut t, knopf(K_ZURUECK));
+    bis(|| zahl("frei ") == frei, "Zurück: 7 weg");
+    tippen(&mut g, &mut t, knopf(K_ZURUECK));
+    bis(|| zahl("frei ") == frei - 1 && zahl("Konflikte ") == 0, "Zurück: Hinweis wieder da");
+    // bis zum Anfang: Hinweis, Löschen, Ziffer 5 – dann bleibt alles
+    for _ in 0..3 {
+        tippen(&mut g, &mut t, knopf(K_ZURUECK));
+    }
+    bis(|| zahl("frei ") == frei, "Zurück bis zum Anfang");
+    assert_eq!(leere_felder().len(), frei, "Bild wie am Anfang");
+    tippen(&mut g, &mut t, knopf(K_ZURUECK));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(zahl("frei "), frei, "nichts mehr zurückzunehmen: {}", zuletzt());
     // Stufe wechseln → neues Rätsel „Mittel“
-    tippen(&mut g, &mut t, knopf_mitte(K_STUFE));
+    tippen(&mut g, &mut t, knopf(K_STUFE));
     bis(|| zuletzt().contains("Mittel") && zahl("frei ") > frei, "Stufe Mittel");
     eprintln!("Sudoku: {}", zuletzt());
 }

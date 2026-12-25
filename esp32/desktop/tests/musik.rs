@@ -4,12 +4,14 @@
 //! Strom in Echtzeit ab) und prüft, dass wirklich die Töne der Dateien
 //! ankommen: Titel 1 beginnt mit ~382 Hz, Titel 2 mit ~1916 Hz. Pause hält
 //! den Ton an, Weiter spielt an derselben Stelle weiter, nach dem Ende von
-//! Titel 1 kommt Titel 2, „nächster“/„zurück“ wechseln.
+//! Titel 1 kommt Titel 2, „nächster“/„zurück“ wechseln, der Regler stellt
+//! die Lautstärke.
 
 use desktop::gesten::Gesten;
-use desktop::musik::{self, FX, FY, knopf_mitte, titel_mitte, zustand};
+use desktop::musik::{self, zustand};
 use kern::{KernAlloc, sys};
 use std::path::Path;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -46,9 +48,21 @@ impl Finger {
         std::thread::sleep(Duration::from_millis(150));
     }
 
+    fn ziehen(&mut self, von: (i32, i32), nach: (i32, i32)) {
+        for i in 0..=10 {
+            let p = (von.0 + (nach.0 - von.0) * i / 10, von.1 + (nach.1 - von.1) * i / 10);
+            self.g.schritt(self.t, [Some(p), None]);
+            self.t += 20;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.g.schritt(self.t, [None, None]);
+        self.t += 700;
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
     fn knopf(&mut self, k: u32) {
-        let (x, y) = knopf_mitte(k);
-        self.tippen(FX + 5 + x, FY + 48 + y);
+        let (x, y) = desktop::ui::knopf_holen("musik", k).unwrap_or_else(|| panic!("Knopf {k} fehlt; {:?}", zustand()));
+        self.tippen(x, y);
     }
 }
 
@@ -100,6 +114,7 @@ fn musik_spielt_pause_weiter_naechster() {
     std::fs::write(sys_dir.join("settings/esp32os.ini"), "[system]\nsetup=1\n").unwrap();
     let musik_dir = sd.join("ESP32-OS/Musik");
     std::fs::create_dir_all(&musik_dir).unwrap();
+    let ini = || desktop::konfig::nachsehen(&sys_dir.join("settings/esp32os.ini")).unwrap_or_default();
     let daten = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/daten");
     for n in ["Testton 1.mp3", "Testton 2.mp3"] {
         std::fs::copy(daten.join(n), musik_dir.join(n)).unwrap();
@@ -123,14 +138,23 @@ fn musik_spielt_pause_weiter_naechster() {
     f.tippen(x, y);
     bis(10, || sys::fenster_liste().iter().any(|w| w.titel == "Music"), "Musik offen");
     // Titel 1 antippen: Ton ~382 Hz kommt an
-    let (x, y) = titel_mitte(0);
-    f.tippen(FX + 5 + x, FY + 48 + y);
+    f.knopf(musik::K_TITEL);
     bis(10, || zustand().0 == "Testton 1.mp3" && zustand().1, "Titel 1 spielt");
-    std::thread::sleep(Duration::from_millis(350));
+    std::thread::sleep(Duration::from_millis(250));
     let (rms, hz) = messen(&m, 250);
     assert!(rms > 1000.0 && (340.0..430.0).contains(&hz), "Titel 1: RMS {rms:.0}, {hz:.0} Hz");
     bis(10, || zustand().2 >= 1, "Position 0:01");
     foto("a5_spielt");
+    // Lautstärke am Regler: antippen, dann ziehen – wirkt sofort, gespeichert
+    // beim Loslassen, ohne Probeton
+    let laut = || desktop::konfig::LAUTSTAERKE.load(Relaxed);
+    let (x, y) = musik::regler_punkt(3);
+    f.tippen(x, y);
+    bis(5, || laut() == 3 && ini().contains("volume=3"), "Lautstärke 30 %");
+    f.ziehen(musik::regler_punkt(3), musik::regler_punkt(6));
+    bis(5, || laut() == 6 && ini().contains("volume=6"), "Lautstärke 60 %");
+    assert!(!desktop::konfig::TON_PROBE.load(Relaxed), "kein Probeton");
+    assert!(zustand().1, "spielt weiter");
 
     // Pause: Ton weg, Position bleibt
     f.knopf(musik::K_SPIELEN);
@@ -165,4 +189,25 @@ fn musik_spielt_pause_weiter_naechster() {
     std::thread::sleep(Duration::from_millis(300));
     let (rms, _) = messen(&m, 200);
     assert!(rms < 1.0, "danach still: RMS {rms:.1}");
+
+    // Z33: „Wdh. alle“ – nach dem letzten Titel wieder der erste
+    f.knopf(musik::K_WIEDERHOLEN);
+    bis(5, || musik::modi() == (false, 1), "Wiederholen: alle");
+    f.knopf(musik::K_TITEL + 1);
+    bis(10, || zustand().0 == "Testton 2.mp3" && zustand().1, "Titel 2 spielt");
+    bis(15, || zustand().0 == "Testton 1.mp3" && zustand().1, "nach dem letzten wieder Titel 1");
+    // „Wdh. Titel“ – Titel 1 beginnt nach seinem Ende von vorn
+    f.knopf(musik::K_WIEDERHOLEN);
+    bis(5, || musik::modi() == (false, 2), "Wiederholen: Titel");
+    bis(15, || zustand().2 >= 6, "Titel 1 kurz vor dem Ende");
+    bis(10, || zustand().0 == "Testton 1.mp3" && zustand().1 && zustand().2 <= 1, "Titel 1 von vorn");
+    // Zufall an (jeder Titel einmal); Bildschirmfoto mit beiden Schaltern
+    f.knopf(musik::K_ZUFALL);
+    bis(5, || musik::modi() == (true, 2), "Zufall an");
+    foto("a5_zufall");
+    f.knopf(musik::K_WIEDERHOLEN);
+    f.knopf(musik::K_ZUFALL);
+    bis(5, || musik::modi() == (false, 0), "beides wieder aus");
+    f.knopf(musik::K_SPIELEN);
+    bis(10, || !zustand().1, "Pause am Schluss");
 }

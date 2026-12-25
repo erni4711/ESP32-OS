@@ -45,7 +45,9 @@ pub fn vorhanden() -> bool {
 fn teile(v: &str) -> (Vec<u32>, bool) {
     let v = v.trim().trim_start_matches(['v', 'V']);
     let kern_teil: String = v.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-    let zahlen: Vec<u32> = kern_teil.split('.').filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect();
+    // Z19: zu grosse Stellen zählen als u32::MAX – vorher fielen sie weg und
+    // die folgenden Stellen rutschten nach vorn
+    let zahlen: Vec<u32> = kern_teil.split('.').filter(|s| !s.is_empty()).map(|s| s.parse().unwrap_or(u32::MAX)).collect();
     let rest = &v[kern_teil.len()..];
     let vorab = rest.starts_with('-');
     (zahlen, vorab)
@@ -72,7 +74,7 @@ pub fn neuer(aktuell: &str, kandidat: &str) -> bool {
 /// aktuell.
 fn pruefen_innen(aktuell: &str) -> Result<Option<Freigabe>, String> {
     let q = QUELLE.get().ok_or_else(|| "keine Update-Quelle".to_string())?;
-    let _b = crate::kern_abschnitt(|| BETRIEB.lock().unwrap_or_else(|e| e.into_inner()));
+    let _b = betrieb_sperren()?;
     let f = q.neueste()?;
     Ok(neuer(aktuell, &f.version).then_some(f))
 }
@@ -80,8 +82,19 @@ fn pruefen_innen(aktuell: &str) -> Result<Option<Freigabe>, String> {
 /// Freigabe installieren (Firmware startet danach neu).
 fn installieren_innen(f: &Freigabe, fortschritt: &mut dyn FnMut(u32)) -> Result<(), String> {
     let q = QUELLE.get().ok_or_else(|| "keine Update-Quelle".to_string())?;
-    let _b = crate::kern_abschnitt(|| BETRIEB.lock().unwrap_or_else(|e| e.into_inner()));
+    let _b = betrieb_sperren()?;
     q.installieren(f, fortschritt)
+}
+
+/// Z19: nicht im Kern-Abschnitt auf einen laufenden Download warten (dort
+/// wäre das Programm nicht zu beenden) – wie bei den Abbildern sofort melden.
+fn betrieb_sperren() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    crate::kern_abschnitt(|| match BETRIEB.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    })
+    .ok_or_else(|| crate::sprache::t("Another download is running", "Ein anderer Download läuft").to_string())
 }
 
 /// Werte eines Schlüssels im JSON (nur einfache Zeichenketten, wie die
@@ -187,8 +200,11 @@ pub fn sha256_fuer(summen: &str, datei: &str) -> Option<[u8; 32]> {
 
 /// Prüfsummendatei (`sha256sum`-Format: 64 Hex-Ziffern, dann Name) → Bytes.
 pub fn sha256_aus_text(t: &str) -> Option<[u8; 32]> {
-    let hex: Vec<u8> = t.trim().bytes().take(64).collect();
-    if hex.len() != 64 {
+    // Z19: genau 64 Hex-Ziffern, danach Ende oder Leerraum (vorher ging
+    // „+a“ als 0x0a durch und ein 65. Zeichen fiel nicht auf)
+    let t = t.trim().as_bytes();
+    let hex = t.get(..64)?;
+    if !hex.iter().all(u8::is_ascii_hexdigit) || t.get(64).is_some_and(|c| !c.is_ascii_whitespace()) {
         return None;
     }
     let mut sha = [0u8; 32];
@@ -261,6 +277,10 @@ mod tests {
         assert_eq!(sha[31], 0xbb);
         assert!(sha256_aus_text("zu kurz").is_none());
         assert!(sha256_aus_text(&"zz".repeat(32)).is_none());
+        // Z19: kein Vorzeichen als Ziffer, keine 65. Ziffer
+        assert!(sha256_aus_text(&format!("+a{}", "00".repeat(31))).is_none());
+        assert!(sha256_aus_text(&format!("{}0  esp32os.bin", "00".repeat(32))).is_none());
+        assert!(sha256_aus_text(&"00".repeat(32)).is_some());
     }
 
     #[test]
@@ -276,6 +296,10 @@ mod tests {
         assert!(!neuer("2.0", "v1.99"));
         assert!(!neuer("1.0", "kaputt"), "kein Tag");
         assert!(!neuer("1.0", ""));
+        // Z19: übergrosse Stelle bleibt an ihrem Platz (vorher wurde
+        // „1.99999999999.0“ zu [1, 0] und war älter als 1.5.0)
+        assert!(neuer("1.5.0", "v1.99999999999.0"), "grosse Stelle zählt als sehr gross");
+        assert!(!neuer("2.0.0", "v1.99999999999.9"));
     }
 }
 

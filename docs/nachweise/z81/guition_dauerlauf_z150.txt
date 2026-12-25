@@ -1,0 +1,8 @@
+﻿Stabilitätsrunde 2026-12-23T19:41:20, 40 min, Port COM6
+Guru Meditation (CPU-Fehler)   0
+abort()                        0
+Rust-Panik                     0
+Programm abgestürzt            0
+Speicher voll                  0
+Neustart (Boot-ROM)            0
+Summe: 0

@@ -122,6 +122,11 @@ fn gruppen(q: &Path, aus: &Path, board: bool) -> Vec<Gruppe> {
             if f.ends_with("html/html_text_area_element.c") || f.ends_with("html/html_document.c") || f.ends_with("core/element.c") {
                 continue;
             }
+            // Z74: Zeichentabelle gepackt (hubbub_zeichen_kopie)
+            if f.ends_with("src/tokeniser/entities.c") {
+                g.f(hubbub_zeichen_kopie(q, &aus.join("dom")));
+                continue;
+            }
             g.f(f);
         }
     }
@@ -130,6 +135,7 @@ fn gruppen(q: &Path, aus: &Path, board: bool) -> Vec<Gruppe> {
     g.f(dom_dokument_kopie(q, &aus.join("dom")));
     g.f(dom_element_kopie(q, &aus.join("dom")));
     g.proben.push(c("probe.c"));
+    g.proben.push(c("probe_zeichen.c"));
     v.push(g);
 
     // libcss eigens: gleichnamige Dateien wie libhubbub (charset/detect.c …)
@@ -185,7 +191,9 @@ fn gruppen(q: &Path, aus: &Path, board: bool) -> Vec<Gruppe> {
     // B-Review: ohne NDEBUG bräche assert(gc_obj_list leer) in
     // JS_FreeRuntime das ganze Programm ab, wenn eine JS-Hülle verloren ging
     // (Laufzeit je Dokument seit B10) – lieber ein kleines Leck
-    g.p(&qjs).d("NDEBUG", None).f(qjs.join("quickjs-amalgam.c"));
+    // Z74: über c/qjs/quickjs-amalgam.c (bindet das Amalgam ein und reicht
+    // dessen Unicode-Tabellen an utils/idna.c durch)
+    g.p(&qjs).d("NDEBUG", None).f(c("qjs/quickjs-amalgam.c"));
     g.proben.push(c("probe_js.c"));
     v.push(g);
 
@@ -198,10 +206,15 @@ fn gruppen(q: &Path, aus: &Path, board: bool) -> Vec<Gruppe> {
     }
     v.push(g);
 
-    let mut g = Gruppe::neu("netsurf_utf8proc", Modus::Voll);
-    g.p(bib("libutf8proc").join("include/libutf8proc")).standard().d("UTF8PROC_STATIC", None);
-    g.f(bib("libutf8proc").join("src/utf8proc.c"));
-    v.push(g);
+    // Z74: utf8proc nur noch am PC, als Gegenprobe zu den Unicode-Tabellen
+    // von QuickJS (295 KB weniger im Abbild)
+    if !board {
+        let mut g = Gruppe::neu("netsurf_utf8proc", Modus::Voll);
+        g.p(bib("libutf8proc").join("include/libutf8proc")).standard().d("UTF8PROC_STATIC", None);
+        g.f(bib("libutf8proc").join("src/utf8proc.c"));
+        g.proben.push(c("probe_unicode.c"));
+        v.push(g);
+    }
 
     // NetSurf-Kern: S_COMMON + S_IMAGE + S_BROWSER der Upstream-Makefiles,
     // kein curl, JavaScript über QuickJS (c/js_quickjs.c), Bilder BMP/ICO/GIF,
@@ -212,8 +225,8 @@ fn gruppen(q: &Path, aus: &Path, board: bool) -> Vec<Gruppe> {
     for n in ["libwapcaplet", "libparserutils", "libhubbub", "libcss", "libdom", "libnsutils", "libnsbmp", "libnsgif"] {
         g.p(bib(n).join("include"));
     }
-    g.p(bib("libutf8proc").join("include")).p(&zlib).p(ns.join("frontends")).p(&qjs).p(aus);
-    g.standard().d("UTF8PROC_STATIC", None);
+    g.p(&zlib).p(ns.join("frontends")).p(&qjs).p(aus);
+    g.standard();
     for d in ["WITH_BMP", "WITH_GIF", "WITH_JPEG", "WITH_PNG", "WITH_UTF8PROC", "nsframebuffer"] {
         g.d(d, None);
     }
@@ -235,6 +248,11 @@ fn gruppen(q: &Path, aus: &Path, board: bool) -> Vec<Gruppe> {
             // Q3: CSS-Text vorbereiten (c/css_vorbereitung.c)
             if *dir == "content/handlers/css" && f == "css.c" {
                 g.f(css_inhalt_kopie(q, aus));
+                continue;
+            }
+            // Z74: internationale Domains ohne utf8proc
+            if *dir == "utils" && f == "idna.c" {
+                g.f(idna_kopie(q, aus));
                 continue;
             }
             if *dir == "content/handlers/css" && f == "select.c" {
@@ -366,9 +384,12 @@ fn gruppen(q: &Path, aus: &Path, board: bool) -> Vec<Gruppe> {
     }
     // gui.c als geprüfte Kopie (Suche aus der Adressleiste, Suchanbieter)
     g.f(gui_kopie(q, aus));
-    for f in "framebuffer.c bitmap.c fetch.c findfile.c corewindow.c local_history.c clipboard.c font_internal.c".split_whitespace() {
+    for f in "bitmap.c fetch.c findfile.c corewindow.c local_history.c clipboard.c".split_whitespace() {
         g.f(fe.join(f));
     }
+    // Z83: Schrift und Bedienelemente der Oberfläche
+    g.p(hier.join("c"));
+    g.f(framebuffer_kopie(q, aus)).f(schrift_kopie(q, aus)).f(rollen_kopie(q, aus)).f(c("aussehen.c"));
     // schedule.c als geprüfte Kopie (BR2: calloc ohne Prüfung)
     g.f(schedule_kopie(q, aus));
     // fbtk.c als geprüfte Kopie (B6: Schreibmarke → Bildschirmtastatur);
@@ -382,13 +403,16 @@ fn gruppen(q: &Path, aus: &Path, board: bool) -> Vec<Gruppe> {
     // event.c und text.c als geprüfte Kopien (B8: Zeichen der
     // Bildschirmtastatur als Unicode, Textfeld in UTF-8)
     g.f(event_kopie(q, aus)).f(text_kopie(q, aus));
-    for f in "fill.c bitmap.c user.c window.c scroll.c osk.c".split_whitespace() {
+    // bitmap.c als geprüfte Kopie (Z27: Symbole mittig in höheren Knöpfen)
+    g.f(fbtk_bild_kopie(q, aus));
+    for f in "fill.c user.c window.c osk.c".split_whitespace() {
         g.f(fe.join("fbtk").join(f));
     }
     g.f(c("getopt.c"));
     let mut erz: Vec<PathBuf> =
-        std::fs::read_dir(&erzeugt).expect("erzeugt").flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "c")).collect();
+        std::fs::read_dir(&erzeugt).expect("erzeugt").flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "c") && !p.ends_with("font-ns-sans.c")).filter(|p| !LEERE_BILDER.iter().any(|b| p.ends_with(format!("image-{b}.c")))).collect();
     erz.sort();
+    g.f(leere_bilder(aus));
     for f in erz {
         g.f(f);
     }
@@ -487,22 +511,46 @@ fn main() {
 /// Ressourcen fürs Board (CSS, Messages de/en, Willkommensseiten, Symbole)
 /// als `OUT_DIR/ressourcen.rs`: `DATEIEN`, eine Tabelle im Format von
 /// firmware/komponenten/esp32os/eingebettet.c (Name, Zeiger, Länge) mit den
-/// eingebetteten Inhalten; das Programm meldet sie als /nsres an.
+/// eingebetteten Inhalten; das Programm meldet sie als /nsres an. Texte
+/// liegen gepackt im Abbild (Z136: 102 KB weniger); beim Öffnen entpackt sie
+/// eingebettet.c.
 fn ressourcen_liste(q: &Path) {
     let res = q.join("netsurf/frontends/framebuffer/res");
     let mut liste: Vec<(String, PathBuf)> = Vec::new();
-    for f in ["adblock.css", "credits.html", "default.css", "favicon.png", "internal.css", "licence.html", "netsurf.png", "quirks.css"] {
+    for f in ["adblock.css", "credits.html", "default.css", "favicon.png", "licence.html", "netsurf.png", "quirks.css"] {
         liste.push((f.into(), res.join(f)));
     }
+    // Meldungen; auf den Fehlerseiten fehlt NetSurf das Deutsche, und die
+    // englischen Sätze gehen kürzer (Z83)
+    let texte = [
+        ("de", "Backtoprevious", "Zurück"),
+        ("de", "TryAgain", "Nochmals"),
+        ("de", "FetchErrorTitle", "Seite nicht erreichbar"),
+        ("de", "FetchErrorDescription", "Keine Verbindung zu %s"),
+        ("de", "FetchFailedToFinish", "Der Abruf wurde nicht fertig"),
+        ("en", "FetchErrorTitle", "Page not available"),
+        ("en", "FetchErrorDescription", "No connection to %s"),
+        ("en", "FetchFailedToFinish", "The request did not finish"),
+    ];
+    let aus = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     for s in ["de", "en"] {
-        liste.push((format!("{s}/Messages"), q.join("erzeugt/res").join(s).join("Messages")));
+        let quelle = q.join("erzeugt/res").join(s).join("Messages");
+        println!("cargo:rerun-if-changed={}", quelle.display());
+        let mut t = std::fs::read_to_string(&quelle).expect("Messages").replace("\r\n", "\n");
+        for (_, name, text) in texte.iter().filter(|x| x.0 == s) {
+            let zeile = t.lines().find(|z| z.split_once(':').is_some_and(|(n, _)| n == *name)).unwrap_or_else(|| panic!("Messages {s}: {name}")).to_string();
+            t = t.replacen(&format!("\n{zeile}\n"), &format!("\n{name}:{text}\n"), 1);
+        }
+        let ziel = aus.join(format!("Messages_{s}"));
+        std::fs::write(&ziel, t).expect("Messages");
+        liste.push((format!("{s}/Messages"), ziel));
     }
     // eigene Ressourcen (netsurf/res): Startseite mit Suchfeld (ersetzt die
     // welcome.html des Frontends – resource: kennt nur feste Namen),
     // Suchanbieter
     let eigen = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR")).join("res");
     println!("cargo:rerun-if-changed={}", eigen.display());
-    for f in ["SearchEngines", "welcome.html", "de/welcome.html", "en/welcome.html"] {
+    for f in ["SearchEngines", "internal.css", "welcome.html", "de/welcome.html", "en/welcome.html"] {
         liste.push((f.into(), eigen.join(f)));
     }
     let icons = q.join("netsurf/resources/icons");
@@ -517,22 +565,33 @@ fn ressourcen_liste(q: &Path) {
         "// Erzeugt von build.rs (ressourcen_liste).\n\
          /// Eintrag wie `struct eingebettet` in eingebettet.c.\n\
          #[repr(C)]\n\
-         pub struct Datei {\n    pub name: *const core::ffi::c_char,\n    pub daten: *const u8,\n    pub laenge: usize,\n}\n\
+         pub struct Datei {\n    pub name: *const core::ffi::c_char,\n    pub daten: *const u8,\n    pub laenge: usize,\n    /// 0 = liegt unverändert im Abbild\n    pub gepackt: usize,\n}\n\
          // SAFETY: zeigt nur auf unveränderliche Daten des Abbilds.\n\
          unsafe impl Sync for Datei {}\n",
     );
     // je Datei eine Konstante (einmal eingebettet), dann die Tabelle
+    let aus = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    let mut laengen = Vec::new();
     for (i, (_, quelle)) in liste.iter().enumerate() {
-        assert!(quelle.exists(), "Ressource fehlt: {}", quelle.display());
         println!("cargo:rerun-if-changed={}", quelle.display());
+        let roh = std::fs::read(quelle).unwrap_or_else(|e| panic!("Ressource {}: {e}", quelle.display()));
+        // PNG ist schon gepackt; der Rest nur, wenn es sich lohnt
+        let z = miniz_oxide::deflate::compress_to_vec(&roh, 10);
+        if z.len() * 10 < roh.len() * 9 {
+            std::fs::write(aus.join(format!("res{i}.z")), &z).expect("res.z");
+            t.push_str(&format!("const D{i}: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/res{i}.z\"));\n"));
+            laengen.push((roh.len(), z.len()));
+            continue;
+        }
+        laengen.push((roh.len(), 0));
         t.push_str(&format!("const D{i}: &[u8] = include_bytes!({:?});\n", quelle.to_string_lossy().replace('\\', "/")));
     }
     t.push_str(&format!("pub static DATEIEN: [Datei; {}] = [\n", liste.len()));
     for (i, (ziel, _)) in liste.iter().enumerate() {
-        t.push_str(&format!("    Datei {{ name: c{ziel:?}.as_ptr(), daten: D{i}.as_ptr(), laenge: D{i}.len() }},\n"));
+        let (laenge, gepackt) = laengen[i];
+        t.push_str(&format!("    Datei {{ name: c{ziel:?}.as_ptr(), daten: D{i}.as_ptr(), laenge: {laenge}, gepackt: {gepackt} }},\n"));
     }
     t.push_str("];\n");
-    let aus = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     std::fs::write(aus.join("ressourcen.rs"), t).expect("ressourcen.rs");
 }
 
@@ -563,14 +622,19 @@ fn gui_kopie(q: &Path, ziel: &Path) -> PathBuf {
              extern struct gui_clipboard_table ns_ablage_tabelle;\n\
              unsigned ns_ablage_zaehler(void);\n\
              /* ESP32-OS (B8): Tabs (c/tabs.c) */\n\
-             void ns_tab_knopf_setzen(struct gui_window *gw, char art, fbtk_widget_t *knopf);\n\
-             fbtk_widget_t *ns_tab_knopf(struct gui_window *gw, char art);\n\
+             void ns_tab_stern_setzen(struct gui_window *gw, fbtk_widget_t *knopf);\n\
+             void ns_merken_knopf_neu(void);\n\
              struct gui_window *ns_tab_aktiv(void);\n\
              struct browser_window *ns_tab_bw(void);\n\
              void ns_tab_neu(struct gui_window *gw);\n\
+             int ns_tab_voll(void);\n\
+             void ns_cookies_speichern(void);\n\
              void ns_tab_weg(struct gui_window *gw);\n\
              int ns_tabs_klick(fbtk_widget_t *widget, fbtk_callback_info *cbi);\n\
-             #define NS_TABS_BREITE 60\n\
+             /* ESP32-OS (Z83): Schrift und Bedienelemente (c/aussehen.c) */\n\
+             #include \"aussehen.h\"\n\
+             void ns_meldung_kurz(struct gui_window *gw, const char *text);\n\
+             #define NS_X(b) ((xdir == 1) ? xpos : xpos - (b))\n\
              /* ESP32-OS (B8-Review): beim Schliessen eines Tabs geplante Aufrufe streichen */\n\
              static void throbber_advance(void *pw);\n\
              void ns_ohne_js_fenster_weg(struct browser_window *bw);\n\
@@ -578,21 +642,22 @@ fn gui_kopie(q: &Path, ziel: &Path) -> PathBuf {
              extern struct gui_download_table ns_download_tabelle;\n",
         ),
         // B8: Tabs – NetSurfs Knopf „Fenster schliessen“ (das Fenster hat
-        // einen eigenen) wird zum Knopf „Tabs n“ mit der Tab-Liste (c/tabs.c)
+        // einen eigenen) wird zum Knopf mit der Tab-Liste (c/tabs.c)
         (
             "\t\t\twidget = fbtk_create_button(toolbar,\n\t\t\t\t\t\t    (xdir == 1)?xpos : \n\t\t\t\t\t\t     xpos - stop_image_g.width,\n\t\t\t\t\t\t    padding,\n\t\t\t\t\t\t    stop_image_g.width,\n\t\t\t\t\t\t    -padding,\n\t\t\t\t\t\t    frame_col,\n\t\t\t\t\t\t    &stop_image_g,\n\t\t\t\t\t\t    fb_close_click,\n\t\t\t\t\t\t    gw->bw);\n\t\t\tgw->close = widget;\n",
-            "\t\t\t/* ESP32-OS (B8): Knopf „Tabs n“ (c/tabs.c) */\n\
-             \t\t\twidget = fbtk_create_text_button(toolbar,\n\
-             \t\t\t\t\t\t(xdir == 1) ? xpos : xpos - NS_TABS_BREITE,\n\
-             \t\t\t\t\t\tpadding, NS_TABS_BREITE, -padding,\n\
-             \t\t\t\t\t\tframe_col, FB_COLOUR_BLACK,\n\
-             \t\t\t\t\t\tns_tabs_klick, gw);\n\
-             \t\t\tfbtk_set_text(widget, \"Tabs 1\");\n\
-             \t\t\tgw->close = widget;\n",
+            "\t\t\t/* ESP32-OS (B8): Zahl der Tabs, öffnet ihre Liste (c/tabs.c) */\n\t\t\twidget = ns_knopf_anlegen(toolbar, NS_X(NS_KNOPF_BREITE), padding, NS_KNOPF_BREITE, -padding,\n\t\t\t\t\t\t  NS_ART_TABS, NS_Z_KEINS, NULL, 0, ns_tabs_klick, gw, gw);\n\t\t\tgw->close = widget;\n",
         ),
         (
             "\t\t\twidget = gw->close;\n\t\t\tx = (xdir == 1) ? xpos : xpos - stop_image_g.width;\n\t\t\ty = padding;\n\t\t\tw = stop_image_g.width;\n",
-            "\t\t\twidget = gw->close;\n\t\t\tx = (xdir == 1) ? xpos : xpos - NS_TABS_BREITE;\n\t\t\ty = padding;\n\t\t\tw = NS_TABS_BREITE;\n",
+            "\t\t\twidget = gw->close;\n\t\t\tx = (xdir == 1) ? xpos : xpos - NS_KNOPF_BREITE;\n\t\t\ty = padding;\n\t\t\tw = NS_KNOPF_BREITE;\n",
+        ),
+        // Z24: Tab-Grenze für jedes neue Fenster (c/tabs.c ns_tab_voll);
+        // das erste Fenster entsteht immer
+        (
+            "\tgw = calloc(1, sizeof(struct gui_window));\n\n\tif (gw == NULL)\n\t\treturn NULL;\n",
+            "\t/* ESP32-OS (Z24): höchstens 5 Tabs, auch für target=_blank/window.open */\n\
+             \tif (ns_tab_voll())\n\t\treturn NULL;\n\n\
+             \tgw = calloc(1, sizeof(struct gui_window));\n\n\tif (gw == NULL)\n\t\treturn NULL;\n",
         ),
         (
             "\t/* Add it to the window list */\n\tgui_window_add_to_window_list(gw);\n",
@@ -628,7 +693,7 @@ fn gui_kopie(q: &Path, ziel: &Path) -> PathBuf {
              \t\t\t\t{\n\t\t\t\t\tunsigned vorher = ns_ablage_zaehler();\n\
              \t\t\t\t\tbrowser_window_key_press(gw->bw, NS_KEY_COPY_SELECTION);\n\
              \t\t\t\t\tif (ns_ablage_zaehler() != vorher)\n\
-             \t\t\t\t\t\tfbtk_set_text(gw->status, getenv(\"LANGUAGE\") != NULL && strncmp(getenv(\"LANGUAGE\"), \"de\", 2) == 0 ? \"Text kopiert\" : \"Text copied\");\n\
+             \t\t\t\t\t\tns_meldung_kurz(gw, getenv(\"LANGUAGE\") != NULL && strncmp(getenv(\"LANGUAGE\"), \"de\", 2) == 0 ? \"Text kopiert\" : \"Text copied\");\n\
              \t\t\t\t}\n\
              \t\t\t\tbreak;\n\t\t\t}\n\
              \t\t\t/* This is a click;\n\t\t\t * clear PRESSED state and pass to core */\n\
@@ -705,100 +770,42 @@ fn gui_kopie(q: &Path, ziel: &Path) -> PathBuf {
              \t{\n\t\tconst char *grenze = getenv(\"NS_CACHE_GRENZE\");\n\
              \t\tif (grenze != NULL && grenze[0] != '\\0')\n\
              \t\t\tnsoption_set_int(memory_cache_size, atoi(grenze));\n\t}\n\
+             \t/* ESP32-OS (Z27): Werkzeugleiste 40 px (Tippflaechen, vorher 30) */\n\
+             \tnsoption_set_int(fb_toolbar_size, 40);\n\
+             \t/* ESP32-OS (Z83): schmale Bildlaufleisten */\n\
+             \tnsoption_set_int(fb_furniture_size, 10);\n\
              \t/* ESP32-OS (B4): Datenordner, Cookie-Dateien */\n\
              \tns_daten_optionen();\n",
         ),
-        // Knopf „Ohne JS“/„Mit JS“ (c/ohne_js.c) in der Werkzeugleiste
-        ("#define NSFB_TOOLBAR_DEFAULT_LAYOUT \"blfsrutc\"", "#define NSFB_TOOLBAR_DEFAULT_LAYOUT \"blfsrjmvutc\""),
+        // Z83: Zurück, Vor, Laden/Anhalten, Adresse, Merken, Tabs, Menü
+        ("#define NSFB_TOOLBAR_DEFAULT_LAYOUT \"blfsrutc\"", "#define NSFB_TOOLBAR_DEFAULT_LAYOUT \"bfrumcv\""),
         (
             "\tbrowser_window_reload(bw, true);\n\treturn 1;\n}\n",
-            "\tbrowser_window_reload(bw, true);\n\treturn 1;\n}\n\n\
-             /* ESP32-OS: Seite ohne bzw. wieder mit JavaScript laden (c/ohne_js.c) */\n\
-             void ns_ohne_js_umschalten(struct browser_window *bw);\n\
-             const char *ns_ohne_js_knopftext(struct nsurl *url);\n\
-             void ns_ohne_js_ladestart(struct browser_window *bw);\n\
-             #define NS_JS_KNOPF_BREITE 70\n\
-             static fbtk_widget_t *ns_js_knopf;\n\nvoid ns_js_knopf_text(const char *text)\n{\n\tfbtk_widget_t *k = ns_tab_knopf(ns_tab_aktiv(), 'j');\n\tif (k != NULL)\n\t\tfbtk_set_text(k, text);\n}\n\n\
-             /* ESP32-OS (B4): Lesezeichen und Verlauf (c/lesezeichen.c) */\n\
-             void ns_lesezeichen_umschalten(struct browser_window *bw);\n\
-             const char *ns_merken_knopftext(struct nsurl *url);\n\
-             void ns_liste_oeffnen(struct browser_window *bw);\n\
-             void ns_daten_optionen(void);\n\
-             void ns_daten_start(void);\n\
-             void ns_daten_ende(void);\n\
-             #define NS_MERKEN_BREITE 70\n\
-             #define NS_LISTE_BREITE 54\n\
-             static fbtk_widget_t *ns_merken_knopf;\n\n\
-             void ns_merken_knopf_text(const char *text)\n{\n\
-             \tfbtk_widget_t *k = ns_tab_knopf(ns_tab_aktiv(), 'm');\n\
-             \tif (k != NULL)\n\t\tfbtk_set_text(k, text);\n}\n\n\
-             static int\nns_merken_klick(fbtk_widget_t *widget, fbtk_callback_info *cbi)\n{\n\
-             \tif (cbi->event->type != NSFB_EVENT_KEY_UP)\n\t\treturn 0;\n\
-             \tns_lesezeichen_umschalten(cbi->context);\n\treturn 1;\n}\n\n\
-             static int\nns_liste_klick(fbtk_widget_t *widget, fbtk_callback_info *cbi)\n{\n\
-             \tif (cbi->event->type != NSFB_EVENT_KEY_UP)\n\t\treturn 0;\n\
-             \tns_liste_oeffnen(cbi->context);\n\treturn 1;\n}\n\n\
-             static int\nns_js_knopf_klick(fbtk_widget_t *widget, fbtk_callback_info *cbi)\n{\n\
-             \tif (cbi->event->type != NSFB_EVENT_KEY_UP)\n\t\treturn 0;\n\
-             \tns_ohne_js_umschalten(cbi->context);\n\treturn 1;\n}\n",
+            "\tbrowser_window_reload(bw, true);\n\treturn 1;\n}\n\n/* ESP32-OS (B4): Lesezeichen und Verlauf (c/lesezeichen.c) */\nvoid ns_lesezeichen_umschalten(struct browser_window *bw);\nvoid ns_daten_optionen(void);\nvoid ns_daten_start(void);\nvoid ns_daten_ende(void);\nvoid ns_ohne_js_ladestart(struct browser_window *bw);\n\nstatic int\nns_merken_klick(fbtk_widget_t *widget, fbtk_callback_info *cbi)\n{\n\tif (cbi->event->type != NSFB_EVENT_KEY_UP)\n\t\treturn 0;\n\tns_lesezeichen_umschalten(cbi->context);\n\treturn 1;\n}\n",
+        ),
+        (
+            "\t\t\twidget = fbtk_create_button(toolbar, \n\t\t\t\t\t\t    (xdir == 1) ? xpos : \n\t\t\t\t\t\t     xpos - left_arrow.width, \n\t\t\t\t\t\t    padding, \n\t\t\t\t\t\t    left_arrow.width, \n\t\t\t\t\t\t    -padding, \n\t\t\t\t\t\t    frame_col, \n\t\t\t\t\t\t    &left_arrow, \n\t\t\t\t\t\t    fb_leftarrow_click, \n\t\t\t\t\t\t    gw);\n",
+            "\t\t\twidget = ns_knopf_anlegen(toolbar, NS_X(NS_KNOPF_BREITE), padding, NS_KNOPF_BREITE, -padding,\n\t\t\t\t\t\t  NS_ART_RUND, NS_Z_ZURUECK, NULL, 0, fb_leftarrow_click, gw, gw);\n",
+        ),
+        (
+            "\t\t\twidget = fbtk_create_button(toolbar,\n\t\t\t\t\t\t    (xdir == 1)?xpos : \n\t\t\t\t\t\t     xpos - right_arrow.width,\n\t\t\t\t\t\t    padding,\n\t\t\t\t\t\t    right_arrow.width,\n\t\t\t\t\t\t    -padding,\n\t\t\t\t\t\t    frame_col,\n\t\t\t\t\t\t    &right_arrow,\n\t\t\t\t\t\t    fb_rightarrow_click,\n\t\t\t\t\t\t    gw);\n",
+            "\t\t\twidget = ns_knopf_anlegen(toolbar, NS_X(NS_KNOPF_BREITE), padding, NS_KNOPF_BREITE, -padding,\n\t\t\t\t\t\t  NS_ART_RUND, NS_Z_VOR, NULL, 0, fb_rightarrow_click, gw, gw);\n",
+        ),
+        (
+            "\t\t\twidget = fbtk_create_button(toolbar,\n\t\t\t\t\t\t    (xdir == 1)?xpos : \n\t\t\t\t\t\t     xpos - reload.width,\n\t\t\t\t\t\t    padding,\n\t\t\t\t\t\t    reload.width,\n\t\t\t\t\t\t    -padding,\n\t\t\t\t\t\t    frame_col,\n\t\t\t\t\t\t    &reload,\n\t\t\t\t\t\t    fb_reload_click,\n\t\t\t\t\t\t    gw->bw);\n",
+            "\t\t\twidget = ns_knopf_anlegen(toolbar, NS_X(NS_KNOPF_BREITE), padding, NS_KNOPF_BREITE, -padding,\n\t\t\t\t\t\t  NS_ART_RUND, NS_Z_LADEN, NULL, 0, ns_laden_klick, gw, gw);\n",
         ),
         (
             "\t\tcase 't': /* throbber/activity indicator */\n\t\t\twidget = fbtk_create_bitmap(",
-            "\t\tcase 'j': /* ESP32-OS: ohne/mit JavaScript */\n\
-             \t\t\twidget = fbtk_create_text_button(toolbar,\n\
-             \t\t\t\t\t\t(xdir == 1) ? xpos : xpos - NS_JS_KNOPF_BREITE,\n\
-             \t\t\t\t\t\tpadding, NS_JS_KNOPF_BREITE, -padding,\n\
-             \t\t\t\t\t\tframe_col, FB_COLOUR_BLACK,\n\
-             \t\t\t\t\t\tns_js_knopf_klick, gw->bw);\n\
-             \t\t\tfbtk_set_text(widget, getenv(\"LANGUAGE\") != NULL && strncmp(getenv(\"LANGUAGE\"), \"de\", 2) == 0 ? \"Ohne JS\" : \"No JS\");\n\
-             \t\t\tns_js_knopf = widget;\n\t\t\tns_tab_knopf_setzen(gw, 'j', widget);\n\t\t\tbreak;\n\n\
-             \t\tcase 't': /* throbber/activity indicator */\n\t\t\twidget = fbtk_create_bitmap(",
-        ),
-        (
-            "\t\tcase 't': /* throbber/activity indicator */\n\t\t\twidget = fbtk_create_bitmap(",
-            "\t\tcase 'm': /* ESP32-OS (B4): Lesezeichen merken */\n\
-             \t\t\twidget = fbtk_create_text_button(toolbar,\n\
-             \t\t\t\t\t\t(xdir == 1) ? xpos : xpos - NS_MERKEN_BREITE,\n\
-             \t\t\t\t\t\tpadding, NS_MERKEN_BREITE, -padding,\n\
-             \t\t\t\t\t\tframe_col, FB_COLOUR_BLACK,\n\
-             \t\t\t\t\t\tns_merken_klick, gw->bw);\n\
-             \t\t\tfbtk_set_text(widget, ns_merken_knopftext(NULL));\n\
-             \t\t\tns_merken_knopf = widget;\n\t\t\tns_tab_knopf_setzen(gw, 'm', widget);\n\t\t\tbreak;\n\n\
-             \t\tcase 'v': /* ESP32-OS (B4): Lesezeichen und Verlauf */\n\
-             \t\t\twidget = fbtk_create_text_button(toolbar,\n\
-             \t\t\t\t\t\t(xdir == 1) ? xpos : xpos - NS_LISTE_BREITE,\n\
-             \t\t\t\t\t\tpadding, NS_LISTE_BREITE, -padding,\n\
-             \t\t\t\t\t\tframe_col, FB_COLOUR_BLACK,\n\
-             \t\t\t\t\t\tns_liste_klick, gw->bw);\n\
-             \t\t\tfbtk_set_text(widget, getenv(\"LANGUAGE\") != NULL && strncmp(getenv(\"LANGUAGE\"), \"de\", 2) == 0 ? \"Liste\" : \"List\");\n\
-             \t\t\tbreak;\n\n\
-             \t\tcase 't': /* throbber/activity indicator */\n\t\t\twidget = fbtk_create_bitmap(",
+            "\t\tcase 'm': /* ESP32-OS (B4): Lesezeichen merken */\n\t\t\twidget = ns_knopf_anlegen(toolbar, NS_X(NS_KNOPF_BREITE), padding, NS_KNOPF_BREITE, -padding,\n\t\t\t\t\t\t  NS_ART_RUND, NS_Z_STERN, NULL, 0, ns_merken_klick, gw->bw, gw);\n\t\t\tns_tab_stern_setzen(gw, widget);\n\t\t\tbreak;\n\n\t\tcase 'v': /* ESP32-OS (Z83): Menü */\n\t\t\twidget = ns_knopf_anlegen(toolbar, NS_X(NS_KNOPF_BREITE), padding, NS_KNOPF_BREITE, -padding,\n\t\t\t\t\t\t  NS_ART_RUND, NS_Z_MENUE, NULL, 0, ns_menue_klick, gw, gw);\n\t\t\tbreak;\n\n\t\tcase 't': /* throbber/activity indicator */\n\t\t\twidget = fbtk_create_bitmap(",
         ),
         (
             "\t\tcase 't': /* throbber/activity indicator */\n\t\t\twidget = gw->throbber;\n",
-            "\t\tcase 'j': /* ESP32-OS: ohne/mit JavaScript */\n\
-             \t\t\twidget = ns_tab_knopf(gw, 'j');\n\
-             \t\t\tx = (xdir == 1) ? xpos : xpos - NS_JS_KNOPF_BREITE;\n\
-             \t\t\ty = padding;\n\t\t\tw = NS_JS_KNOPF_BREITE;\n\t\t\th = -padding;\n\t\t\tbreak;\n\n\
-             \t\tcase 't': /* throbber/activity indicator */\n\t\t\twidget = gw->throbber;\n",
-        ),
-        (
-            "\t\tcase 'j': /* ESP32-OS: ohne/mit JavaScript */\n\t\t\twidget = ns_tab_knopf(gw, 'j');\n",
-            "\t\tcase 'm': /* ESP32-OS (B4) */\n\
-             \t\t\twidget = ns_tab_knopf(gw, 'm');\n\
-             \t\t\tx = (xdir == 1) ? xpos : xpos - NS_MERKEN_BREITE;\n\
-             \t\t\ty = padding;\n\t\t\tw = NS_MERKEN_BREITE;\n\t\t\th = -padding;\n\t\t\tbreak;\n\n\
-             \t\tcase 'v': /* ESP32-OS (B4): Knopf ohne Merker – nicht verschieben */\n\
-             \t\t\twidget = NULL;\n\
-             \t\t\tw = NS_LISTE_BREITE;\n\t\t\tbreak;\n\n\
-             \t\tcase 'j': /* ESP32-OS: ohne/mit JavaScript */\n\t\t\twidget = ns_tab_knopf(gw, 'j');\n",
+            "\t\tcase 'm': /* ESP32-OS: Stern und Menü bleiben, wo sie sind (die\n\t\t\t   * Fläche ändert ihre Grösse nicht) */\n\t\tcase 'v':\n\t\t\twidget = NULL;\n\t\t\tw = NS_KNOPF_BREITE;\n\t\t\tbreak;\n\n\t\tcase 't': /* throbber/activity indicator */\n\t\t\twidget = gw->throbber;\n",
         ),
         (
             "\tfbtk_set_text(g->url, nsurl_access(url));\n\treturn NSERROR_OK;\n",
-            "\tfbtk_set_text(g->url, nsurl_access(url));\n\
-             \tif (ns_tab_knopf(g, 'j') != NULL)\n\t\tfbtk_set_text(ns_tab_knopf(g, 'j'), ns_ohne_js_knopftext(url));\n\
-             \tif (ns_tab_knopf(g, 'm') != NULL)\n\t\tfbtk_set_text(ns_tab_knopf(g, 'm'), ns_merken_knopftext(url));\n\
-             \treturn NSERROR_OK;\n",
+            "\tfbtk_set_text(g->url, nsurl_access(url));\n\t/* ESP32-OS (B4): Stern: gemerkt? */\n\tns_merken_knopf_neu();\n\treturn NSERROR_OK;\n",
         ),
         (
             "\tg->throbber_index = 0;\n\tframebuffer_schedule(100, throbber_advance, g);\n",
@@ -821,7 +828,7 @@ fn gui_kopie(q: &Path, ziel: &Path) -> PathBuf {
             "\t/* ESP32-OS (B4): Verlauf und Lesezeichen speichern */\n\
              \tns_daten_ende();\n\
              \tns_ende_schritt(\"Verlauf und Lesezeichen gespeichert\");\n\
-             \turldb_save_cookies(nsoption_charp(cookie_jar));\n\
+             \tns_cookies_speichern();\n\
              \tns_ende_schritt(\"Cookies gespeichert\");\n\n\tframebuffer_finalise();\n",
         ),
         // Extremtest 7.12.: Schliessen beim Laden dauerte Sekunden – jeder
@@ -836,8 +843,8 @@ fn gui_kopie(q: &Path, ziel: &Path) -> PathBuf {
         // ab – das nächste Antippen leert sie wieder (sonst landete neuer Text
         // mitten in der alten Adresse)
         (
-            "\tif (ns_tab_knopf(g, 'm') != NULL)\n\t\tfbtk_set_text(ns_tab_knopf(g, 'm'), ns_merken_knopftext(url));\n",
-            "\tif (ns_tab_knopf(g, 'm') != NULL)\n\t\tfbtk_set_text(ns_tab_knopf(g, 'm'), ns_merken_knopftext(url));\n\
+            "\t/* ESP32-OS (B4): Stern: gemerkt? */\n\tns_merken_knopf_neu();\n",
+            "\t/* ESP32-OS (B4): Stern: gemerkt? */\n\tns_merken_knopf_neu();\n\
              \t{\n\t\tint cx, cy, ch;\n\
              \t\tif (fbtk_get_caret(g->url, &cx, &cy, &ch))\n\
              \t\t\tfbtk_set_caret(g->url, false, 0, 0, 0, NULL);\n\t}\n",
@@ -927,11 +934,40 @@ fn gui_kopie(q: &Path, ziel: &Path) -> PathBuf {
         ),
         (
             "\tns_ohne_js_ladestart(g->bw);\n",
-            "\tns_ohne_js_ladestart(g->bw);\n\t/* ESP32-OS (Q2.4): „Lädt …“ */\n\tns_meldung_laden(g, g->bw, true);\n",
+            "\tns_ohne_js_ladestart(g->bw);\n\t/* ESP32-OS (Q2.4): „Lädt …“ */\n\tns_meldung_laden(g, g->bw, true);\n\tif (g->reload != NULL)\n\t\tfbtk_request_redraw(g->reload);\n",
         ),
         (
             "\tgw->throbber_index = -1;\n\tfbtk_set_bitmap(gw->throbber, &throbber0);\n",
-            "\tgw->throbber_index = -1;\n\tfbtk_set_bitmap(gw->throbber, &throbber0);\n\t/* ESP32-OS (Q2.4): Laden fertig (Hinweis oder weg) */\n\tns_meldung_laden(gw, gw->bw, false);\n",
+            "\tgw->throbber_index = -1;\n\tfbtk_set_bitmap(gw->throbber, &throbber0);\n\t/* ESP32-OS (Q2.4): Laden fertig (Hinweis oder weg) */\n\tns_meldung_laden(gw, gw->bw, false);\n\tif (gw->reload != NULL)\n\t\tfbtk_request_redraw(gw->reload);\n",
+        ),
+        // Z83: Aussehen (c/aussehen.c)
+        (
+            "\tfbtk_set_bitmap(gw->back,\n\t\t\t(browser_window_back_available(bw)) ?\n\t\t\t&left_arrow : &left_arrow_g);\n\tfbtk_set_bitmap(gw->forward,\n\t\t\t(browser_window_forward_available(bw)) ?\n\t\t\t&right_arrow : &right_arrow_g);\n",
+            "\t/* ESP32-OS (Z83): die Knöpfe fragen selbst, ob es zurück oder vor geht */\n\t(void)bw;\n\tif (gw->back != NULL)\n\t\tfbtk_request_redraw(gw->back);\n\tif (gw->forward != NULL)\n\t\tfbtk_request_redraw(gw->forward);\n",
+        ),
+        (
+            "\tfbtk_set_handler(toolbar, \n\t\t\t FBTK_CBT_POINTERENTER, \n",
+            "\t/* ESP32-OS (Z83): Grund = Glas des Fensters */\n\tfbtk_set_handler(toolbar, FBTK_CBT_REDRAW, ns_grund_malen, NULL);\n\tfbtk_set_handler(toolbar, \n\t\t\t FBTK_CBT_POINTERENTER, \n",
+        ),
+        (
+            "\tstatusbar_width = nsoption_int(toolbar_status_size) *\n\t\tfbtk_get_width(gw->window) / 10000;\n",
+            "\t/* ESP32-OS (Z83): keine Statuszeile (Laden, Fehler und Hinweise zeigt\n\t * die Meldungsleiste, c/meldung.c) */\n\tstatusbar_width = 0;\n",
+        ),
+        (
+            "\t\t\t\t      statusbar_width, furniture_width,\n\t\t\t\t      FB_FRAME_COLOUR, FB_COLOUR_BLACK,\n\t\t\t\t      false);\n",
+            "\t\t\t\t      1, furniture_width,\n\t\t\t\t      FB_FRAME_COLOUR, FB_COLOUR_BLACK,\n\t\t\t\t      false);\n\tfbtk_set_mapping(gw->status, false);\n",
+        ),
+        (
+            "\tstatusbar_width = nsoption_int(toolbar_status_size) * width / 10000;\n",
+            "\tstatusbar_width = 0;\n",
+        ),
+        (
+            "\t\t\tstatusbar_width, furniture_width);\n\tfbtk_reposition_hscroll(",
+            "\t\t\t1, furniture_width);\n\tfbtk_reposition_hscroll(",
+        ),
+        (
+            "\tgw->bottom_right = widget;\n",
+            "\tfbtk_set_handler(widget, FBTK_CBT_REDRAW, ns_grund_malen, NULL);\n\tgw->bottom_right = widget;\n",
         ),
         (
             "\tns_ohne_js_fenster_weg(gw->bw);\n",
@@ -964,6 +1000,19 @@ fn html_kopie(q: &Path, ziel: &Path) -> PathBuf {
             "#include \"html/layout.h\"\n\
              /* ESP32-OS: Seiten ohne JavaScript (c/ohne_js.c) */\n\
              bool ns_ohne_js(struct nsurl *url);\n",
+        ),
+        (
+            // Z25: Wechselt der Parser die Zeichenkodierung, beginnt er mit
+            // einem neuen Dokument – die JS-Laufzeit des ersten Durchgangs
+            // (Zeitgeber, Hörer, Hüllen) hinge sonst am alten
+            "\t/* Destroy binding */\n\tdom_hubbub_parser_destroy(html->parser);\n",
+            "\t/* ESP32-OS (Z25): JS-Laufzeit des ersten Durchgangs verwerfen, der\n\
+             \t * neue Durchgang legt sie für das neue Dokument an */\n\
+             \tif (html->jsthread != NULL) {\n\
+             \t\tjs_destroythread(html->jsthread);\n\
+             \t\thtml->jsthread = NULL;\n\
+             \t}\n\n\
+             \t/* Destroy binding */\n\tdom_hubbub_parser_destroy(html->parser);\n",
         ),
         (
             "\tc->enable_scripting = nsoption_bool(enable_javascript);\n",
@@ -1079,6 +1128,27 @@ fn fbtk_kopie(q: &Path, ziel: &Path) -> PathBuf {
 /// `ziel/name` – jeder Originaltext muss genau einmal vorkommen.
 fn kopie_mit(q: &Path, ziel: &Path, rel: &str, name: &str, ersetzungen: &[(&str, &str)]) -> PathBuf {
     kopie_aus(&q.join("netsurf"), ziel, rel, name, ersetzungen)
+}
+
+/// Bilder von NetSurf, die nur noch im Quelltext vorkommen: Die Knöpfe der
+/// Werkzeugleiste zeichnet c/aussehen.c, die Ladeanzeige ist die
+/// Meldungsleiste (Z83). Je ein leerer Punkt statt 2–3 KB.
+const LEERE_BILDER: [&str; 22] = [
+    "throbber0", "throbber1", "throbber2", "throbber3", "throbber4", "throbber5", "throbber6", "throbber7", "throbber8", "history_image", "history_image_g", "stop_image", "stop_image_g", "left_arrow",
+    "left_arrow_g", "right_arrow", "right_arrow_g", "reload", "reload_g", "menu_image", "progress_image", "move_image",
+];
+
+fn leere_bilder(ziel: &Path) -> PathBuf {
+    let mut t = String::from("/* Erzeugt von esp32/netsurf/build.rs (leere_bilder) */\n#include <stdbool.h>\n#include <stdint.h>\n#include <sys/types.h>\n#include <libnsfb.h>\n#include \"netsurf/plot_style.h\"\n#include \"framebuffer/gui.h\"\n#include \"framebuffer/fbtk.h\"\n\nstatic uint8_t leer[4];\n\n");
+    for b in LEERE_BILDER {
+        t += &format!("struct fbtk_bitmap {b} = {{ .width = 1, .height = 1, .pixdata = leer }};\n");
+    }
+    let datei = ziel.join("leere_bilder.c");
+    std::fs::create_dir_all(ziel).expect("Ordner");
+    if std::fs::read_to_string(&datei).ok().as_deref() != Some(t.as_str()) {
+        std::fs::write(&datei, t).expect("leere_bilder.c");
+    }
+    datei
 }
 
 /// Wie `kopie_mit`, Datei `rel` unter dem Ordner `wurzel` (z. B. libcss).
@@ -1496,6 +1566,159 @@ fn event_kopie(q: &Path, ziel: &Path) -> PathBuf {
     )
 }
 
+/// `frontends/framebuffer/fbtk/bitmap.c` als geprüfte Kopie (Z27): Die
+/// Werkzeugleiste ist 40 statt 30 px hoch (Vorschlag 15: grössere
+/// Tippflächen). Ein Bild wurde auf die ganze Knopffläche gestreckt – jetzt
+/// steht es in Originalgrösse mittig darin (Fläche gleich gross wie das Bild:
+/// unverändert, z. B. Rollbalkenpfeile).
+fn fbtk_bild_kopie(q: &Path, ziel: &Path) -> PathBuf {
+    kopie_mit(
+        q,
+        ziel,
+        "frontends/framebuffer/fbtk/bitmap.c",
+        "fbtk_bitmap.c",
+        &[(
+            "\t/* plot the image */\n\tnsfb_plot_bitmap(nsfb,\n\t\t\t &rect,\n",
+            "\t/* ESP32-OS (Z27): Bild in Originalgrösse mittig, nicht gestreckt */\n\
+             \t{\n\
+             \t\tint bw = widget->u.bitmap.bitmap->width;\n\
+             \t\tint bh = widget->u.bitmap.bitmap->height;\n\
+             \t\tif (rect.x1 - rect.x0 > bw) {\n\
+             \t\t\trect.x0 += (rect.x1 - rect.x0 - bw) / 2;\n\
+             \t\t\trect.x1 = rect.x0 + bw;\n\
+             \t\t}\n\
+             \t\tif (rect.y1 - rect.y0 > bh) {\n\
+             \t\t\trect.y0 += (rect.y1 - rect.y0 - bh) / 2;\n\
+             \t\t\trect.y1 = rect.y0 + bh;\n\
+             \t\t}\n\
+             \t}\n\n\
+             \t/* plot the image */\n\tnsfb_plot_bitmap(nsfb,\n\t\t\t &rect,\n",
+        )],
+    )
+}
+
+/// `frontends/framebuffer/framebuffer.c` und `font_internal.c` als geprüfte
+/// Kopien (Z83): Text in der geglätteten Schrift des Systems (c/aussehen.c);
+/// die Pixelschrift bleibt für den Stil „KolibriOS“ und fehlende Zeichen.
+fn framebuffer_kopie(q: &Path, ziel: &Path) -> PathBuf {
+    kopie_mit(
+        q,
+        ziel,
+        "frontends/framebuffer/framebuffer.c",
+        "framebuffer.c",
+        &[
+            (
+                "#include \"framebuffer/font.h\"\n",
+                "#include \"framebuffer/font.h\"\n#include \"aussehen.h\"\n",
+            ),
+            (
+                "    int h = FB_FONT_HEIGHT * size;\n\n",
+                "    int h = FB_FONT_HEIGHT * size;\n\n    /* ESP32-OS (Z83) */\n    if (ns_schrift_glatt()) {\n\tns_schrift_zeichnen(nsfb, fstyle, x, y, text, length);\n\treturn NSERROR_OK;\n    }\n\n",
+            ),
+        ],
+    )
+}
+
+fn schrift_kopie(q: &Path, ziel: &Path) -> PathBuf {
+    kopie_mit(
+        q,
+        ziel,
+        "frontends/framebuffer/font_internal.c",
+        "font_internal.c",
+        &[
+            (
+                "#include <font-ns-sans.h>\n",
+                "",
+            ),
+            (
+                "\tconst uint8_t *glyph_data;\n\tunsigned int section;\n\tunsigned int offset;\n\tuint16_t g_offset;\n\n\t/* Internal font has no glyphs beyond U+FFFF and there isn't\n\t * space to render a >4 digit codepoint; just show replacement\n\t * character. */\n\tif (ucs4 > 0xffff)\n\t\tucs4 = 0xfffd;\n\n\tswitch (style) {\n\tcase FB_BOLD_ITALIC:\n\t\tsection = fb_bold_italic_section_table[ucs4 / 256];\n\t\tif (section != 0 || ucs4 / 256 == 0) {\n\t\t\toffset = section * 256 + (ucs4 & 0xff);\n\t\t\tg_offset = fb_bold_italic_sections[offset] * 16;\n\t\t\tif (g_offset != 0) {\n\t\t\t\tglyph_data = &font_glyph_data[g_offset];\n\t\t\t\tbreak;\n\t\t\t}\n\t\t}\n\t\t/* Fall through. */\n\tcase FB_BOLD:\n\t\tsection = fb_bold_section_table[ucs4 / 256];\n\t\tif (section != 0 || ucs4 / 256 == 0) {\n\t\t\toffset = section * 256 + (ucs4 & 0xff);\n\t\t\tg_offset = fb_bold_sections[offset] * 16;\n\t\t\tif (g_offset != 0) {\n\t\t\t\tglyph_data = &font_glyph_data[g_offset];\n\t\t\t\tbreak;\n\t\t\t}\n\t\t}\n\t\t/* Fall through. */\n\tcase FB_ITALIC:\n\t\tsection = fb_italic_section_table[ucs4 / 256];\n\t\tif (section != 0 || ucs4 / 256 == 0) {\n\t\t\toffset = section * 256 + (ucs4 & 0xff);\n\t\t\tg_offset = fb_italic_sections[offset] * 16;\n\t\t\tif (g_offset != 0) {\n\t\t\t\tglyph_data = &font_glyph_data[g_offset];\n\t\t\t\tbreak;\n\t\t\t}\n\t\t}\n\t\t/* Fall through. */\n\tcase FB_REGULAR:\n\t\tsection = fb_regular_section_table[ucs4 / 256];\n\t\tif (section != 0 || ucs4 / 256 == 0) {\n\t\t\toffset = section * 256 + (ucs4 & 0xff);\n\t\t\tg_offset = fb_regular_sections[offset] * 16;\n\t\t\tif (g_offset != 0) {\n\t\t\t\tglyph_data = &font_glyph_data[g_offset];\n\t\t\t\tbreak;\n\t\t\t}\n\t\t}\n\t\t/* Fall through. */\n\tdefault:\n\t\tglyph_data = get_codepoint(ucs4, style & FB_ITALIC);\n\t\tbreak;\n\t}\n\n",
+                "\tconst uint8_t *glyph_data;\n\n\t/* ESP32-OS (Z83): Pixelschrift des Systems statt der eigenen (spart\n\t * 49 KB); fett = doppelt gezeichnet, fehlende Zeichen als Nummer */\n\tif (ucs4 > 0xffff)\n\t\tucs4 = 0xfffd;\n\tif (ns_pixel_glyphe(ucs4, (style & FB_BOLD) != 0, code_point))\n\t\tglyph_data = code_point;\n\telse\n\t\tglyph_data = get_codepoint(ucs4, style & FB_ITALIC);\n\n",
+            ),
+            (
+                "#include \"framebuffer/font.h\"\n",
+                "#include \"framebuffer/font.h\"\n#include \"aussehen.h\"\n",
+            ),
+            (
+                "bool fb_font_init(void)\n{\n",
+                "bool fb_font_init(void)\n{\n\tns_schrift_start(); /* ESP32-OS (Z83) */\n",
+            ),
+            (
+                "        size_t nxtchr = 0;\n\n\t*width = 0;\n",
+                "        size_t nxtchr = 0;\n\n\tif (ns_schrift_glatt())\n\t\treturn ns_schrift_breite(fstyle, string, length, width);\n\n\t*width = 0;\n",
+            ),
+            (
+                "        size_t nxtchr = 0;\n\tint x_pos = 0;\n",
+                "        size_t nxtchr = 0;\n\tint x_pos = 0;\n\n\tif (ns_schrift_glatt())\n\t\treturn ns_schrift_stelle(fstyle, string, length, x, char_offset, actual_x);\n",
+            ),
+            (
+                "        int last_space_idx = 0;\n\n",
+                "        int last_space_idx = 0;\n\n\tif (ns_schrift_glatt())\n\t\treturn ns_schrift_umbruch(fstyle, string, length, x, char_offset, actual_x);\n\n",
+            ),
+        ],
+    )
+}
+
+/// `frontends/framebuffer/fbtk/scroll.c` als geprüfte Kopie (Z83): schmale
+/// Bildlaufleisten ohne Pfeilknöpfe, nur mit dem Schieber.
+fn rollen_kopie(q: &Path, ziel: &Path) -> PathBuf {
+    kopie_mit(
+        q,
+        ziel,
+        "frontends/framebuffer/fbtk/scroll.c",
+        "fbtk_scroll.c",
+        &[
+            (
+                "#include \"widget.h\"\n",
+                "#include \"widget.h\"\n#include \"aussehen.h\"\n",
+            ),
+            (
+                "\tint vscroll;\n\tint vpos;\n\n\tnsfb_bbox_t bbox;\n\tnsfb_bbox_t rect;\n\tfbtk_widget_t *root = fbtk_get_root_widget(widget);\n\n\tfbtk_get_bbox(widget, &bbox);\n\n\tnsfb_claim(root->u.root.fb, &bbox);\n\n\trect = bbox;\n\n\t/* background */\n\tnsfb_plot_rectangle_fill(root->u.root.fb, &rect, widget->bg);\n\n\t/* scroll well */\n\trect.x0 = bbox.x0 + 2;\n\trect.y0 = bbox.y0 + 1;\n\trect.x1 = bbox.x1 - 3;\n\trect.y1 = bbox.y1 - 2;\n\n\tnsfb_plot_rectangle_fill(root->u.root.fb, &rect, widget->fg);\n\tnsfb_plot_rectangle(root->u.root.fb, &rect, 1, 0xFF999999, false, false);\n\n",
+                "\tint vscroll;\n\tint vpos;\n\n",
+            ),
+            (
+                "\trect.x0 = bbox.x0 + 5;\n\trect.y0 = bbox.y0 + 3 + vpos;\n\trect.x1 = bbox.x0 + widget->width - 5;\n\trect.y1 = bbox.y0 + vscroll + vpos;\n\n\tnsfb_plot_rectangle_fill(root->u.root.fb, &rect, widget->bg);\n\n\tnsfb_update(root->u.root.fb, &bbox);\n\n",
+                "\tns_flaeche_malen(widget, NS_ART_ROLLEN_V, NS_Z_KEINS, 0, NULL, vpos, vscroll);\n\n",
+            ),
+            (
+                "\tint hscroll;\n\tint hpos;\n\tnsfb_bbox_t bbox;\n\tnsfb_bbox_t rect;\n\tfbtk_widget_t *root = fbtk_get_root_widget(widget);\n\n\tfbtk_get_bbox(widget, &bbox);\n\n\tnsfb_claim(root->u.root.fb, &bbox);\n\n\trect = bbox;\n\n\t/* background */\n\tnsfb_plot_rectangle_fill(root->u.root.fb, &rect, widget->bg);\n\n\t/* scroll well */\n\trect.x0 = bbox.x0 + 1;\n\trect.y0 = bbox.y0 + 2;\n\trect.x1 = bbox.x1 - 2;\n\trect.y1 = bbox.y1 - 3;\n\tnsfb_plot_rectangle_fill(root->u.root.fb, &rect, widget->fg);\n\n\t/* scroll well outline */\n\tnsfb_plot_rectangle(root->u.root.fb, &rect, 1, 0xFF999999, false, false);\n\n",
+                "\tint hscroll;\n\tint hpos;\n\n",
+            ),
+            (
+                "\trect.x0 = bbox.x0 + 3 + hpos;\n\trect.y0 = bbox.y0 + 5;\n\trect.x1 = bbox.x0 + hscroll + hpos;\n\trect.y1 = bbox.y0 + widget->height - 5;\n\n\tnsfb_plot_rectangle_fill(root->u.root.fb, &rect, widget->bg);\n\n\tnsfb_update(root->u.root.fb, &bbox);\n\n",
+                "\t/* passt die Seite in die Breite, bleibt der Streifen leer */\n\tif (hscroll >= widget->width - 4)\n\t\tns_grund_malen(widget, cbi);\n\telse\n\t\tns_flaeche_malen(widget, NS_ART_ROLLEN_H, NS_Z_KEINS, 0, NULL, hpos, hscroll);\n\n",
+            ),
+            (
+                "\t\t\t       y + scrollu.height,\n\t\t\t       width,\n\t\t\t       height  - scrollu.height - scrolld.height);\n",
+                "\t\t\t       y,\n\t\t\t       width,\n\t\t\t       height);\n",
+            ),
+            (
+                "\tneww->u.scroll.btnul = fbtk_create_button(parent,\n\t\t\t\t\t\t  x,\n\t\t\t\t\t\t  y,\n\t\t\t\t\t\t  width,\n\t\t\t\t\t\t  scrollu.height,\n\t\t\t\t\t\t  fg,\n\t\t\t\t\t\t  &scrollu,\n\t\t\t\t\t\t  vscrollu_click,\n\t\t\t\t\t\t  neww);\n\n\tneww->u.scroll.btndr = fbtk_create_button(parent,\n\t\t\t\t\t\t  x,\n\t\t\t\t\t\t  y + height - scrolld.height,\n\t\t\t\t\t\t  width,\n\t\t\t\t\t\t  scrolld.height,\n\t\t\t\t\t\t  fg,\n\t\t\t\t\t\t  &scrolld,\n\t\t\t\t\t\t  vscrolld_click,\n\t\t\t\t\t\t  neww);\n\n",
+                "",
+            ),
+            (
+                "\tfbtk_set_pos_and_size(vscroll, x, y + scrollu.height,\n\t\t\twidth, height  - scrollu.height - scrolld.height);\n\tfbtk_set_pos_and_size(vscroll->u.scroll.btnul,\n\t\t\tx, y, width, scrollu.height);\n\tfbtk_set_pos_and_size(vscroll->u.scroll.btndr,\n\t\t\tx, y + height - scrolld.height,\n\t\t\twidth, scrolld.height);\n",
+                "\tfbtk_set_pos_and_size(vscroll, x, y, width, height);\n",
+            ),
+            (
+                "\t\t\t       x + scrolll.width,\n",
+                "\t\t\t       x,\n",
+            ),
+            (
+                "\t\t\t       width - scrolll.width - scrollr.width,\n",
+                "\t\t\t       width,\n",
+            ),
+            (
+                "\tneww->u.scroll.btnul = fbtk_create_button(parent,\n\t\t\t\t\t\t  x,\n\t\t\t\t\t\t  y,\n\t\t\t\t\t\t  scrolll.width,\n\t\t\t\t\t\t  height,\n\t\t\t\t\t\t  fg,\n\t\t\t\t\t\t  &scrolll,\n\t\t\t\t\t\t  hscrolll_click,\n\t\t\t\t\t\t  neww);\n\n\tneww->u.scroll.btndr = fbtk_create_button(parent,\n\t\t\t\t\t\t  x + width - scrollr.width,\n\t\t\t\t\t\t  y,\n\t\t\t\t\t\t  scrollr.width,\n\t\t\t\t\t\t  height,\n\t\t\t\t\t\t  fg,\n\t\t\t\t\t\t  &scrollr,\n\t\t\t\t\t\t  hscrollr_click,\n\t\t\t\t\t\t  neww);\n",
+                "",
+            ),
+            (
+                "\tfbtk_set_pos_and_size(scrollh, x + scrolll.width, y,\n\t\t\twidth - scrolll.width - scrollr.width, height);\n\tfbtk_set_pos_and_size(scrollh->u.scroll.btnul,\n\t\t\tx, y, scrolll.width, height);\n\tfbtk_set_pos_and_size(scrollh->u.scroll.btndr,\n\t\t\tx + width - scrollr.width, y,\n\t\t\tscrollr.width, height);\n",
+                "\tfbtk_set_pos_and_size(scrollh, x, y, width, height);\n",
+            ),
+        ],
+    )
+}
+
 /// `frontends/framebuffer/fbtk/text.c` als geprüfte Kopie (B8): Textfelder
 /// des Frontends (Adressleiste) speichern UTF-8 – Einfügen schreibt das
 /// Zeichen als 1–4 Byte (vorher ein Byte, unbekannte Tasten als 0xFF),
@@ -1507,6 +1730,27 @@ fn text_kopie(q: &Path, ziel: &Path) -> PathBuf {
         "frontends/framebuffer/fbtk/text.c",
         "fbtk_text.c",
         &[
+            // Z83: Feld aus den Bausteinen der Oberfläche
+            (
+                "\t\tint y = bbox.y0 + ((fh * 3 + 2) / 4) + padding;\n",
+                "\t\tint y = bbox.y0 + ((fh * 3 + 2) / 4) + padding + (widget->u.text.outline && ns_schrift_glatt() ? 2 : 0);\n",
+            ),
+            (
+                "#include \"widget.h\"\n",
+                "#include \"widget.h\"\n#include \"aussehen.h\"\n",
+            ),
+            (
+                "\t\tnsfb_plot_rectangle_fill(root->u.root.fb, &bbox, widget->bg);\n\t}\n",
+                "\t\tif (widget->u.text.outline)\n\t\t\t/* ESP32-OS (Z83): Eingabefeld (Adresse) */\n\t\t\tns_flaeche_malen(widget, NS_ART_FELD, NS_Z_KEINS, 0, NULL, 0, 0);\n\t\telse\n\t\t\tnsfb_plot_rectangle_fill(root->u.root.fb, &bbox, widget->bg);\n\t}\n",
+            ),
+            (
+                "\t\tnsfb_plot_rectangle(root->u.root.fb, &rect, 1,\n\t\t\t\t0x00000000, false, false);\n",
+                "\t\tfont_style.foreground = ns_farbe(0);\n",
+            ),
+            (
+                "\t\tpen.stroke_colour = 0xFF0000FF;\n",
+                "\t\tpen.stroke_colour = ns_farbe(1);\n",
+            ),
             (
                 "\tcase NSFB_KEY_BACKSPACE:\n\t\tif (widget->u.text.idx <= 0)\n\t\t\tbreak;\n\
                  \t\tmemmove(widget->u.text.text + widget->u.text.idx - 1,\n\
@@ -1806,6 +2050,380 @@ fn dom_textarea_kopie(q: &Path, ziel: &Path) -> PathBuf {
 /// Datei `urldb_fix.local.txt` da (nicht im Repo; Zeilen: Originaltext,
 /// Ersatz, erwartete Anzahl), wird sie angewandt und `cfg(ns_cookie_fix)`
 /// gesetzt (zugehöriger Test lokal); sonst unverändert wie bei NetSurf.
+/// libhubbub `src/tokeniser/entities.c` als geprüfte Kopie (Z74, Z81): der
+/// Suchbaum der HTML-Zeichennamen (`&auml;` …) hatte 11 631 Knoten zu 20,
+/// dann 10 Byte (116 KB). Jetzt stehen die 2231 Namen sortiert hintereinander
+/// und der Stand der Suche ist der Bereich der Namen, die noch passen
+/// (27 KB). Der Test `zeichennamen_wie_original` vergleicht mit dem Original.
+fn hubbub_zeichen_kopie(q: &Path, ziel: &Path) -> PathBuf {
+    let inc = q.join("libhubbub/src/tokeniser/entities.inc");
+    println!("cargo:rerun-if-changed={}", inc.display());
+    let mut knoten: Vec<[i64; 5]> = Vec::new();
+    for z in std::fs::read_to_string(&inc).expect("entities.inc").lines() {
+        let Some(z) = z.trim().strip_prefix('{').and_then(|z| z.split('}').next()) else { continue };
+        let w: Vec<i64> = z.split(',').map(|w| w.trim()).map(|w| w.strip_prefix("0x").map_or_else(|| w.parse(), |h| i64::from_str_radix(h, 16)).expect("entities.inc: Zahl")).collect();
+        knoten.push(w.try_into().expect("entities.inc: fünf Zahlen"));
+    }
+    assert!(knoten.len() > 10_000, "entities.inc: nur {} Knoten gelesen", knoten.len());
+    // Baum ablaufen: ein Name endet, wo „eq“ auf einen Knoten mit 0 zeigt
+    let mut namen: Vec<(Vec<u8>, i64)> = Vec::new();
+    let mut offen: Vec<(i64, Vec<u8>)> = vec![(0, Vec::new())];
+    while let Some((p, name)) = offen.pop() {
+        if p < 0 {
+            continue;
+        }
+        let [c, lt, eq, gt, wert] = knoten[p as usize];
+        offen.push((lt, name.clone()));
+        offen.push((gt, name.clone()));
+        if c == 0 {
+            namen.push((name, wert));
+        } else {
+            let mut n = name;
+            n.push(u8::try_from(c).expect("Zeichen"));
+            offen.push((eq, n));
+        }
+    }
+    namen.sort();
+    assert!(namen.len() > 2000 && namen.len() < 4096 && namen.iter().all(|n| (1..127).contains(&n.0.len()) && n.0.is_ascii()));
+    let zahlen = |v: &mut dyn Iterator<Item = i64>| {
+        let v: Vec<String> = v.map(|z| z.to_string()).collect();
+        v.chunks(24).map(|z| format!("\t{},\n", z.join(","))).collect::<String>()
+    };
+    let mut ort = 0;
+    let mut orte = vec![0i64];
+    for (n, _) in &namen {
+        ort += n.len() as i64;
+        orte.push(ort);
+    }
+    assert!(ort < 65536);
+    // Zeichen über 0xFFFF (mathematische Buchstaben, U+1Dxxx) stehen als
+    // 0xExxx: dort liegt sonst nichts
+    let wert = |w: i64| match w {
+        0x1D000..=0x1DFFF => w - 0x1D000 + 0xE000,
+        0..0xE000 | 0xF000..=0xFFFF => w,
+        _ => panic!("entities.inc: Zeichen {w:#x}"),
+    };
+    let texte: String = namen.iter().map(|(n, _)| format!("\t\"{}\"\n", String::from_utf8_lossy(n))).collect();
+    let tabellen = format!(
+        "/* {} Namen, sortiert und ohne Trenner hintereinander; Name i steht in\n * zeichen_text[zeichen_ort[i] .. zeichen_ort[i + 1]] */\n#define NS_ZEICHEN_ZAHL {}\nstatic const char zeichen_text[] =\n{texte};\nstatic const uint16_t zeichen_ort[] = {{\n{}}};\nstatic const uint16_t zeichen_wert[] = {{\n{}}};\n",
+        namen.len(),
+        namen.len(),
+        zahlen(&mut orte.iter().copied()),
+        zahlen(&mut namen.iter().map(|n| wert(n.1))),
+    );
+    let quelle = std::fs::read_to_string(q.join("libhubbub/src/tokeniser/entities.c")).expect("entities.c").replace("\r\n", "\n");
+    let teil = |von: &str, bis: &str| {
+        let a = quelle.find(von).unwrap_or_else(|| panic!("entities.c: {von:?} fehlt"));
+        let b = quelle[a..].find(bis).unwrap_or_else(|| panic!("entities.c: {bis:?} fehlt")) + a;
+        quelle[a..b].to_string()
+    };
+    let typ = teil("/** Node in our entity tree */\n", "#include \"entities.inc\"\n");
+    let suche = teil("\tbool match = false;\n\tint32_t p;\n", "}\n\n/**\n * Step-wise search for an entity in the dictionary\n");
+    kopie_aus(
+        &q.join("libhubbub"),
+        ziel,
+        "src/tokeniser/entities.c",
+        "entities.c",
+        &[(&typ, ""), ("#include \"entities.inc\"\n", &tabellen), (&suche, ZEICHEN_SUCHE)],
+    )
+}
+
+/// Rumpf von `hubbub_entity_tree_search_step` über die sortierten Namen.
+const ZEICHEN_SUCHE: &str = "\t/* ESP32-OS (Z81): Stand = erster Name (12 Bit), Ende (12 Bit), Tiefe:
+\t * diese Namen beginnen mit den bisherigen Zeichen */
+\tuint32_t von = 0, bis = NS_ZEICHEN_ZAHL, tiefe = 0, a, b, m;
+
+\tif (result == NULL || context == NULL)
+\t\treturn HUBBUB_BADPARM;
+
+\tif (*context != -1) {
+\t\tvon = *context & 0xfff;
+\t\tbis = *context >> 12 & 0xfff;
+\t\ttiefe = *context >> 24;
+\t}
+#define NS_LAENGE(i) (uint32_t)(zeichen_ort[(i) + 1] - zeichen_ort[i])
+#define NS_BEI(i) (tiefe < NS_LAENGE(i) ? (uint8_t)zeichen_text[zeichen_ort[i] + tiefe] : 0)
+\tif (c == 0) {
+\t\t/* wie bisher: 0 nach einem ganzen Namen trifft */
+\t\t*context = -1;
+\t\treturn NS_LAENGE(von) == tiefe ? HUBBUB_OK : HUBBUB_INVALID;
+\t}
+\t/* erster Name mit einem Zeichen >= c, dann der erste danach mit > c */
+\tfor (a = von, b = bis; a < b; ) {
+\t\tm = (a + b) / 2;
+\t\tif (NS_BEI(m) < c)
+\t\t\ta = m + 1;
+\t\telse
+\t\t\tb = m;
+\t}
+\tvon = a;
+\tfor (b = bis; a < b; ) {
+\t\tm = (a + b) / 2;
+\t\tif (NS_BEI(m) <= c)
+\t\t\ta = m + 1;
+\t\telse
+\t\t\tb = m;
+\t}
+\tif (von == a) {
+\t\t*context = -1;
+\t\treturn HUBBUB_INVALID;
+\t}
+\ttiefe++;
+\t*context = (int32_t)(von | a << 12 | tiefe << 24);
+\tif (NS_LAENGE(von) != tiefe)
+\t\treturn HUBBUB_NEEDDATA;
+\tm = zeichen_wert[von];
+\t*result = m >= 0xe000 && m < 0xf000 ? m - 0xe000 + 0x1d000 : m;
+\treturn HUBBUB_OK;
+#undef NS_BEI
+#undef NS_LAENGE
+";
+
+/// `utils/idna.c` als geprüfte Kopie (Z74): internationale Domains mit den
+/// Unicode-Tabellen von QuickJS (c/qjs/quickjs-amalgam.c) statt utf8proc.
+/// Regeln und Tabellen von IDNA 2008 bleiben wie upstream; dazu – falls
+/// vorhanden – lokale Änderungen (`idna_fix.local.txt`, siehe
+/// [`lokale_aenderungen`]).
+fn idna_kopie(q: &Path, ziel: &Path) -> PathBuf {
+    let datei = kopie_mit(
+        q,
+        ziel,
+        "utils/idna.c",
+        "idna.c",
+        &[
+            ("#include <libutf8proc/utf8proc.h>\n", IDNA_UNICODE),
+            ("#include \"utils/idna_props.h\"\n", &format!("/* aus utils/idna_props.h, gepackt */\n{}\n", idna_tabellen(q))),
+            (
+                "\tconst idna_table *t;\n\n\tt = idna_derived;\n\twhile (t->p.property) {\n\t\tif ((cp >= t->start) && (cp <= t->end)) {\n\t\t\treturn t->p.property;\n\t\t}\n\t\tt++;\n\t};\n\n\treturn IDNA_P_DISALLOWED;\n",
+                "\tint e = cp < 0 ? 0 : idna__bereich(idna_derived, sizeof(idna_derived), cp);\n\n\treturn e ? (idna_property)e : IDNA_P_DISALLOWED;\n",
+            ),
+            (
+                "\tconst idna_table *t;\n\n\tt = idna_joiningtype;\n\twhile (t->p.jt) {\n\t\tif ((cp >= t->start) && (cp <= t->end)) {\n\t\t\treturn t->p.jt;\n\t\t}\n\t\tt++;\n\t};\n\n\treturn IDNA_UNICODE_JT_U;\n",
+                "\treturn cp < 0 ? IDNA_UNICODE_JT_U : (idna_unicode_jt)idna__bereich(idna_joiningtype, sizeof(idna_joiningtype), cp);\n",
+            ),
+            ("\tconst utf8proc_property_t *unicode_props;\n\tidna_unicode_jt joining_type;\n", "\tidna_unicode_jt joining_type;\n"),
+            ("\tconst utf8proc_property_t *unicode_props;\n\tidna_property idna_prop;\n", "\tidna_property idna_prop;\n"),
+            (
+                "\t\tunicode_props = utf8proc_get_property(label[index - 1]);\n\t\tif (unicode_props->combining_class == IDNA_UNICODE_CCC_VIRAMA) {\n\t\t\treturn true;\n\t\t}\n\n\t\tmatch = false;\n",
+                "\t\tif (ns_unicode_klasse(label[index - 1]) == IDNA_UNICODE_CCC_VIRAMA) {\n\t\t\treturn true;\n\t\t}\n\n\t\tmatch = false;\n",
+            ),
+            (
+                "\t\tunicode_props = utf8proc_get_property(label[index - 1]);\n\t\tif (unicode_props->combining_class == IDNA_UNICODE_CCC_VIRAMA) {\n\t\t\treturn true;\n\t\t}\n\t\treturn false;\n",
+                "\t\tif (ns_unicode_klasse(label[index - 1]) == IDNA_UNICODE_CCC_VIRAMA) {\n\t\t\treturn true;\n\t\t}\n\t\treturn false;\n",
+            ),
+            (
+                "\tint32_t *nfc_label;\n\tssize_t nfc_size;\n\n\tnfc_label = malloc(len * 4);\n\tif (nfc_label == NULL) {\n\t\treturn NSERROR_NOMEM;\n\t}\n\n\tnfc_size = utf8proc_decompose((const uint8_t *)utf8_label, len,\n\t\tnfc_label, len * 4, UTF8PROC_STABLE | UTF8PROC_COMPOSE);\n\tif (nfc_size < 0) {\n\t\treturn NSERROR_NOMEM;\n\t}\n\n\tnfc_size = utf8proc_normalize_utf32(nfc_label, nfc_size,\n\t\tUTF8PROC_STABLE | UTF8PROC_COMPOSE);\n\tif (nfc_size < 0) {\n\t\treturn NSERROR_NOMEM;\n\t}\n",
+                "\tint32_t *nfc_label;\n\tssize_t nfc_size;\n\n\tnfc_label = malloc(len * 4);\n\tif (nfc_label == NULL) {\n\t\treturn NSERROR_NOMEM;\n\t}\n\n\tnfc_size = ns_utf8_lesen((const uint8_t *)utf8_label, len, nfc_label);\n\tif (nfc_size >= 0) {\n\t\tnfc_size = ns_nfc(&nfc_label, nfc_size);\n\t}\n\tif (nfc_size < 0) {\n\t\tfree(nfc_label);\n\t\treturn NSERROR_NOMEM;\n\t}\n",
+            ),
+            (
+                "\tnfc_label = malloc(1 + ucs4_len * 4);\n\tif (nfc_label == NULL) {\n\t\treturn NSERROR_NOMEM;\n\t}\n\tmemcpy(nfc_label, ucs4_label, ucs4_len * 4);\n\n\tnfc_size = utf8proc_reencode(nfc_label, ucs4_len,\n\t\tUTF8PROC_STABLE | UTF8PROC_COMPOSE);\n\tif (nfc_size < 0) {\n\t\treturn NSERROR_NOMEM;\n\t}\n",
+                "\tnfc_label = malloc(1 + ucs4_len * 4);\n\tif (nfc_label == NULL) {\n\t\treturn NSERROR_NOMEM;\n\t}\n\tmemcpy(nfc_label, ucs4_label, ucs4_len * 4);\n\n\tnfc_size = ns_nfc(&nfc_label, nfc_size);\n\tif (nfc_size < 0) {\n\t\tfree(nfc_label);\n\t\treturn NSERROR_NOMEM;\n\t}\n\tnfc_size = ns_utf8_schreiben(nfc_label, nfc_size);\n",
+            ),
+            (
+                "\tunicode_props = utf8proc_get_property(label[0]);\n\n\tif ((unicode_props->category == UTF8PROC_CATEGORY_MN) ||\n\t\t(unicode_props->category == UTF8PROC_CATEGORY_MC) ||\n\t\t(unicode_props->category == UTF8PROC_CATEGORY_ME)) {\n",
+                "\tif (len > 0 && ns_unicode_kombinierend(label[0], ns_neu)) {\n",
+            ),
+            (
+                "\tucs4_len = utf8proc_normalize_utf32(ucs4, u_ucs4_len,\n\t\tUTF8PROC_STABLE | UTF8PROC_COMPOSE);\n",
+                "\tucs4_len = ns_nfc(&ucs4, u_ucs4_len);\n",
+            ),
+        ],
+    );
+    lokale_aenderungen(&datei, "idna_fix.local.txt");
+    datei
+}
+
+/// Die Unicode-Tabellen von IDNA 2008 (`utils/idna_props.h`, 2838 und 460
+/// Bereiche zu 12 Byte) als Folge von Bereichen: Eigenschaft in den oberen
+/// drei Bits, Länge − 1 in den unteren fünf (31 = drei Byte folgen). Lücken
+/// haben die Eigenschaft 0, wie „nicht gefunden“ (Z81: 40 KB → 5 KB).
+fn idna_tabellen(q: &Path) -> String {
+    let h = q.join("netsurf/utils/idna_props.h");
+    println!("cargo:rerun-if-changed={}", h.display());
+    let h = std::fs::read_to_string(&h).expect("idna_props.h").replace("\r\n", "\n");
+    let typen = &h[h.find("typedef enum idna_property {").expect("idna_property")..h.find("typedef struct idna_table {").expect("idna_table")];
+    let nummer = |name: &str| -> u8 {
+        let z = typen.lines().find(|z| z.split_whitespace().next() == Some(name)).unwrap_or_else(|| panic!("{name}"));
+        z.split('=').nth(1).and_then(|z| z.trim().trim_end_matches(',').parse().ok()).expect("Nummer")
+    };
+    let mut t = typen.to_string();
+    for tabelle in ["idna_derived", "idna_joiningtype"] {
+        let a = h.find(&format!("idna_table {tabelle}[] = {{\n")).expect("Tabelle");
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut dazu = |e: u8, n: u32| {
+            assert!(e < 8 && n > 0 && n < 1 << 24);
+            if n < 32 {
+                bytes.push(e << 5 | (n - 1) as u8);
+            } else {
+                bytes.push(e << 5 | 31);
+                bytes.extend_from_slice(&n.to_le_bytes()[..3]);
+            }
+        };
+        let mut bereiche: Vec<(u32, u32, u8)> = Vec::new();
+        for z in h[a..].lines().skip(1).take_while(|z| !z.starts_with("};")) {
+            let z = z.trim().trim_start_matches('{');
+            let w: Vec<&str> = z.split(',').map(str::trim).collect();
+            let zahl = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).expect("idna_props.h: Zahl");
+            let (von, bis) = (zahl(w[0]), zahl(w[1]));
+            let e = w[2].split('=').nth(1).expect("Eigenschaft").trim().trim_end_matches('}').trim();
+            if e == "0" {
+                break;
+            }
+            bereiche.push((von, bis, nummer(e)));
+        }
+        // die zweite Tabelle ist nach Eigenschaft geordnet
+        bereiche.sort_unstable();
+        let mut naechstes = 0u32;
+        for (von, bis, e) in bereiche {
+            assert!(von >= naechstes && bis >= von, "idna_props.h: Bereiche ab {von:#x} überschneiden sich");
+            if von > naechstes {
+                dazu(0, von - naechstes);
+            }
+            dazu(e, bis - von + 1);
+            naechstes = bis + 1;
+        }
+        assert!(bytes.len() > 300, "{tabelle}");
+        let b: Vec<String> = bytes.iter().map(u8::to_string).collect();
+        t += &format!("static const uint8_t {tabelle}[] = {{\n{}}};\n\n", b.chunks(32).map(|z| format!("\t{},\n", z.join(","))).collect::<String>());
+    }
+    t + "/* Eigenschaft von `cp` in einer gepackten Tabelle (0 = keine) */
+static int idna__bereich(const uint8_t *t, size_t n, int32_t cp)
+{
+\tint32_t ende = 0;
+\tsize_t i = 0;
+
+\twhile (i < n) {
+\t\tint e = t[i] >> 5;
+\t\tint32_t l = (t[i++] & 31) + 1;
+\t\tif (l == 32) {
+\t\t\tl = t[i] | t[i + 1] << 8 | t[i + 2] << 16;
+\t\t\ti += 3;
+\t\t}
+\t\tende += l;
+\t\tif (cp < ende)
+\t\t\treturn e;
+\t}
+\treturn 0;
+}
+"
+}
+
+/// Ersatz für utf8proc in `utils/idna.c`: UTF-8 streng lesen und schreiben,
+/// Normalform C über QuickJS.
+const IDNA_UNICODE: &str = "/* ESP32-OS Z74: c/qjs/quickjs-amalgam.c */
+typedef void *ns_neu_fn(void *egal, void *alt, size_t n);
+int ns_unicode_klasse(uint32_t c);
+int ns_unicode_kombinierend(uint32_t c, ns_neu_fn *neu);
+int ns_unicode_nfc(const uint32_t *src, int n, uint32_t *ziel, int platz, ns_neu_fn *neu);
+
+static void *ns_neu(void *egal, void *alt, size_t n)
+{
+	if (n == 0) {
+		free(alt);
+		return NULL;
+	}
+	return realloc(alt, n);
+}
+
+/* `*s` (mit malloc angelegt, n Zeichen) durch seine Normalform C ersetzen;
+ * liefert die neue Länge, negativ = Fehler (`*s` bleibt). Sie ist höchstens
+ * dreimal so lang. Der Platz reicht danach auch für UTF-8 samt Nullbyte. */
+static ssize_t ns_nfc(int32_t **s, size_t n)
+{
+	int32_t *z;
+	int k;
+	if (n > 4096)
+		return -1;
+	z = malloc(n * 16 + 4);
+	if (z == NULL)
+		return -1;
+	k = ns_unicode_nfc((const uint32_t *)*s, (int)n, (uint32_t *)z, (int)(n * 4), ns_neu);
+	if (k < 0) {
+		free(z);
+		return -1;
+	}
+	free(*s);
+	*s = z;
+	return k;
+}
+
+/* UTF-8 nach UCS-4 (höchstens `len` Zeichen), negativ = ungültig: zu lange
+ * Formen, Ersatzzeichen, über U+10FFFF, abgeschnitten */
+static ssize_t ns_utf8_lesen(const uint8_t *s, size_t len, int32_t *aus)
+{
+	static const int32_t kleinste[] = { 0, 0, 0x80, 0x800, 0x10000 };
+	size_t i = 0;
+	ssize_t n = 0;
+	while (i < len) {
+		uint8_t b = s[i];
+		int k = b < 0x80 ? 1 : (b & 0xE0) == 0xC0 ? 2 : (b & 0xF0) == 0xE0 ? 3 : (b & 0xF8) == 0xF0 ? 4 : 0;
+		int32_t c;
+		int j;
+		if (k == 0 || (size_t)k > len - i)
+			return -1;
+		c = k == 1 ? b : b & (0x7F >> k);
+		for (j = 1; j < k; j++) {
+			if ((s[i + j] & 0xC0) != 0x80)
+				return -1;
+			c = c << 6 | (s[i + j] & 0x3F);
+		}
+		if (c < kleinste[k] || c > 0x10FFFF || (c >= 0xD800 && c < 0xE000))
+			return -1;
+		aus[n++] = c;
+		i += (size_t)k;
+	}
+	return n;
+}
+
+/* `n` Zeichen an Ort und Stelle nach UTF-8 (nie länger als 4 Byte je
+ * Zeichen, der Schreibzeiger überholt also nicht) mit Nullbyte; was es
+ * nicht gibt, fällt weg */
+static ssize_t ns_utf8_schreiben(int32_t *p, ssize_t n)
+{
+	uint8_t *z = (uint8_t *)p;
+	size_t l = 0;
+	ssize_t i;
+	for (i = 0; i < n; i++) {
+		uint32_t c = (uint32_t)p[i];
+		if (c < 0x80) {
+			z[l++] = c;
+		} else if (c < 0x800) {
+			z[l++] = 0xC0 | c >> 6;
+			z[l++] = 0x80 | (c & 0x3F);
+		} else if (c < 0x10000) {
+			z[l++] = 0xE0 | c >> 12;
+			z[l++] = 0x80 | (c >> 6 & 0x3F);
+			z[l++] = 0x80 | (c & 0x3F);
+		} else if (c < 0x110000) {
+			z[l++] = 0xF0 | c >> 18;
+			z[l++] = 0x80 | (c >> 12 & 0x3F);
+			z[l++] = 0x80 | (c >> 6 & 0x3F);
+			z[l++] = 0x80 | (c & 0x3F);
+		}
+	}
+	z[l] = 0;
+	return (ssize_t)l;
+}
+";
+
+/// Lokale Änderungen an einer erzeugten Kopie (Dateien `*.local.txt`, nicht
+/// im Repo; siehe [`urldb_kopie`]): je drei Zeilen – alter Text, neuer
+/// Text, erwartete Anzahl. Ohne die Datei geschieht nichts.
+fn lokale_aenderungen(datei: &Path, name: &str) {
+    let fix = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
+    println!("cargo:rerun-if-changed={}", fix.display());
+    let Ok(f) = std::fs::read_to_string(&fix) else { return };
+    let mut t = std::fs::read_to_string(datei).expect("Kopie");
+    let z: Vec<&str> = f.lines().collect();
+    assert!(!z.is_empty() && z.len() % 3 == 0, "{name}: je drei Zeilen erwartet");
+    for a in z.chunks(3) {
+        let anzahl: usize = a[2].trim().parse().unwrap_or_else(|_| panic!("{name}: Anzahl"));
+        assert_eq!(t.matches(a[0]).count(), anzahl, "{name}: Stellen nicht wie erwartet");
+        t = t.replace(a[0], a[1]);
+    }
+    std::fs::write(datei, t).expect("Kopie");
+}
+
 fn urldb_kopie(q: &Path, ziel: &Path) -> PathBuf {
     let quelle = q.join("netsurf/content/urldb.c");
     println!("cargo:rerun-if-changed={}", quelle.display());
@@ -2013,6 +2631,18 @@ fn spaet_kopie(q: &Path, ziel: &Path, datei: &str) -> PathBuf {
                      bool ns_spaet_attribut(dom_node *n);\n\
                      bool ns_spaet_merken(html_content *c, struct box *box, nsurl *url, content_type typen);\n",
                 ),
+                (
+                    // Z25: box_select gibt das Feld bei Fehler oder ohne
+                    // Optionen frei – auch ein Feld eines Formulars, das in
+                    // dessen Liste und beim Neu-Layout in den gemerkten
+                    // Feldern steht (c/neu_layout.c, ns_auswahl_aufgeben)
+                    "static bool\nbox_select(dom_node *n,\n",
+                    "/* ESP32-OS (Z25): c/neu_layout.c */\n\
+                     void ns_auswahl_aufgeben(struct form_control *g);\n\
+                     #define form_free_control(g) ns_auswahl_aufgeben(g)\n\
+                     static bool\nbox_select(dom_node *n,\n",
+                ),
+                ("static bool box_textarea(dom_node *n,\n", "#undef form_free_control\nstatic bool box_textarea(dom_node *n,\n"),
                 (
                     "\t/* start fetch */\n\tbox->flags |= IS_REPLACED;\n\tok = html_fetch_object(content, url, box, image_types, false);\n\tnsurl_unref(url);\n",
                     "\t/* start fetch */\n\
@@ -2323,7 +2953,7 @@ const KERN: &[(&str, &str)] = &[
          query_privacy.c query_timeout.c testament.c",
     ),
     ("content/fetchers/file", "dirlist.c file.c"),
-    ("content/handlers/css", "css.c dump.c internal.c hints.c select.c"),
+    ("content/handlers/css", "css.c internal.c hints.c select.c"),
     // JavaScript: QuickJS-ng statt Duktape (c/js_quickjs.c, STATUS
     // „Browser-Architektur“); content.c = Inhaltstyp für externe Skripte
     ("content/handlers/javascript", "fetcher.c content.c"),
@@ -2358,18 +2988,19 @@ const KERN: &[(&str, &str)] = &[
     ),
 ];
 
-/// `js/vorspann.js` als nullterminiertes C-Feld (QuickJS verlangt das
-/// Nullbyte; `sizeof - 1` ist die Länge).
+/// `js/vorspann.js` komprimiert (zlib) als C-Feld – Z74: 24 statt 82 KB im
+/// Abbild; `vorspann_laden` in c/js_quickjs.c packt es aus.
 fn vorspann_erzeugen(ziel: &Path) {
     let js = std::fs::read("js/vorspann.js").expect("js/vorspann.js");
-    let mut t = String::from("/* erzeugt von build.rs aus js/vorspann.js */\nstatic const char ns_vorspann[] = {\n");
-    for z in js.chunks(24) {
+    let z = miniz_oxide::deflate::compress_to_vec_zlib(&js, 10);
+    let mut t = format!("/* erzeugt von build.rs aus js/vorspann.js (zlib) */\n#define NS_VORSPANN_LAENGE {}u\nstatic const unsigned char ns_vorspann_z[] = {{\n", js.len());
+    for z in z.chunks(24) {
         for b in z {
             t.push_str(&format!("{b},"));
         }
         t.push('\n');
     }
-    t.push_str("0};\n");
+    t.push_str("};\n");
     if std::fs::read_to_string(ziel).ok().as_deref() != Some(t.as_str()) {
         std::fs::write(ziel, t).expect("vorspann.h");
     }

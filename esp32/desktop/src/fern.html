@@ -1,0 +1,46 @@
+<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1,user-scalable=no"><title>ESP32-OS</title><style>
+:root{color-scheme:light dark;--g:#e6ecf6;--k:#ffffffb0;--t:#101624;--u:#4c5464;--l:#0a11201f}
+@media(prefers-color-scheme:dark){:root{--g:#0e1524;--k:#ffffff14;--t:#f4f6fa;--u:#b4bccb;--l:#ffffff20}}
+html,body{margin:0;height:100%;background:var(--g);color:var(--t);font:15px system-ui,sans-serif;overflow:hidden}
+#l{height:52px;display:flex;align-items:center;gap:8px;padding:0 12px}
+#s{flex:1;min-width:0;color:var(--u);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+button{height:40px;padding:0 16px;border:1px solid var(--l);border-radius:13px;background:var(--k);color:inherit;font:600 15px system-ui,sans-serif}button:active{opacity:.6}
+#b{position:absolute;top:52px;left:0;right:0;bottom:0;display:flex;align-items:center;justify-content:center}
+canvas{touch-action:none;outline:none;border-radius:8px;box-shadow:0 4px 24px #0004}
+#t{position:fixed;left:-99px;top:0;width:10px;opacity:0;font-size:16px}
+</style></head><body><div id=l><b>ESP32-OS</b><span id=s></span><button id=n hidden>@NEU@</button><button id=k>@TASTATUR@</button></div>
+<div id=b><canvas id=c tabindex=0></canvas></div><input id=t autocapitalize=off autocomplete=off autocorrect=off spellcheck=false>
+<script>
+const $=i=>document.getElementById(i),c=$('c'),x=c.getContext('2d',{alpha:false}),t=$('t');
+let w,B=0,H=0,unten=0,fid=0,rad=0,letzt=0,rest=null,zahl=0,byte=0;
+const F=new Uint32Array(65536);
+for(let i=0;i<65536;i++){const r=i>>11,g=i>>5&63,b=i&31;F[i]=(255<<24|(b<<3|b>>2)<<16|(g<<2|g>>4)<<8|(r<<3|r>>2))>>>0}
+function passen(){if(!B)return;const f=Math.min((innerWidth-8)/B,(innerHeight-60)/H),d=devicePixelRatio||1,z=f*d>=2,g=z?Math.floor(f*d)/d:f;c.style.width=B*g+'px';c.style.height=H*g+'px';c.style.imageRendering=z?'pixelated':'auto'}
+function bild(a){const d=new DataView(a),u=new Uint8Array(a);let i=1;
+while(i<u.length){const X=d.getUint16(i,1),Y=d.getUint16(i+2,1),b=d.getUint16(i+4,1),h=d.getUint16(i+6,1);i+=8;
+const n=b*h,p=new Uint16Array(n);let k=0,v=0;
+while(k<n){const o=u[i++];let l,m=o>>6;if(m==3){l=((o&31)<<8|u[i++])+1;m=o>>5&1}else l=(o&63)+1;
+if(m==0)while(l--)p[k++]=v;else if(m==1){while(l--){p[k]=p[k-b];k++}v=p[k-1]}else{while(l--){p[k++]=u[i]|u[i+1]<<8;i+=2}v=p[k-1]}}
+const im=x.createImageData(b,h),q=new Uint32Array(im.data.buffer);for(k=0;k<n;k++)q[k]=F[p[k]];x.putImageData(im,X,Y)}}
+function s(m){if(w&&w.readyState==1)w.send(m)}
+function auf(){$('n').hidden=true;$('s').textContent='...';w=new WebSocket('ws://'+location.host+location.pathname+'ws');w.binaryType='arraybuffer';
+w.onmessage=e=>{const u=new Uint8Array(e.data),d=new DataView(e.data);if(u[0]==2){B=d.getUint16(1,1);H=d.getUint16(3,1);c.width=B;c.height=H;passen();$('s').textContent=''}else{bild(e.data);zahl++;byte+=u.length;s('z')}};
+w.onclose=()=>{$('s').textContent='@GETRENNT@';$('n').hidden=false}}
+setInterval(()=>{if(w&&w.readyState==1)$('s').textContent=zahl?zahl+' /s, '+Math.round(byte/1024)+' KB/s':'';zahl=byte=0},1000);
+function ort(e){const r=c.getBoundingClientRect(),g=(v,m)=>Math.max(0,Math.min(m-1,Math.floor(v*m)));return g((e.clientX-r.left)/r.width,B)+','+g((e.clientY-r.top)/r.height,H)}
+c.onpointerdown=e=>{if(e.button)return;e.preventDefault();if(e.pointerType=='mouse')t.focus({preventScroll:true});if(unten)return;c.setPointerCapture(e.pointerId);unten=1;fid=e.pointerId;s('d'+ort(e))};
+c.onpointermove=e=>{if(!unten||e.pointerId!=fid)return;const j=performance.now();rest=null;if(j-letzt<25){rest=ort(e);return}letzt=j;s('m'+ort(e))};
+setInterval(()=>{if(unten)s('p')},500);
+c.onpointerup=c.onpointercancel=e=>{if(!unten||e.pointerId!=fid)return;unten=0;if(rest)s('m'+rest);rest=null;s('u')};
+c.oncontextmenu=e=>e.preventDefault();
+c.addEventListener('wheel',e=>{e.preventDefault();rad+=e.deltaMode?e.deltaY*40:e.deltaY;for(let i=0;i<5&&Math.abs(rad)>=80;i++){s('w'+ort(e)+','+Math.sign(rad));rad-=80*Math.sign(rad)}if(Math.abs(rad)>=80)rad=0},{passive:false});
+const T={Enter:1,Backspace:1,Tab:1,Escape:1,ArrowLeft:1,ArrowRight:1,ArrowUp:1,ArrowDown:1,Home:1,End:1,Delete:1,PageUp:1,PageDown:1};
+addEventListener('keydown',e=>{if(e.isComposing||e.key=='Unidentified'||e.ctrlKey&&!e.altKey||e.metaKey)return;
+if(T[e.key]){s('k'+e.key);e.preventDefault()}else if([...e.key].length==1&&e.target!=t){s('t'+e.key);e.preventDefault()}});
+// ein Leerzeichen steht immer im Feld: Handy-Tastaturen melden Löschen nur, wenn etwas da ist
+function leeren(){t.value=' ';t.setSelectionRange(1,1)}
+function tippen(){const v=t.value;if(!v)s('kBackspace');else for(const z of v[0]==' '?v.slice(1):v)s('t'+z);leeren()}
+t.addEventListener('input',e=>{if(!e.isComposing)tippen()});t.addEventListener('compositionend',tippen);
+addEventListener('paste',e=>{for(const z of e.clipboardData.getData('text').slice(0,500))if(z!='\r')s(z=='\n'?'kEnter':z=='\t'?'kTab':'t'+z);e.preventDefault()});
+$('k').onclick=()=>t.focus();$('n').onclick=auf;addEventListener('resize',passen);if(matchMedia('(pointer:fine)').matches)t.focus();leeren();auf()
+</script></body></html>

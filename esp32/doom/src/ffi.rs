@@ -17,6 +17,8 @@ unsafe extern "C" {
     pub fn M_SaveDefaults();
     // dg_konsole.c
     pub fn DG_Maus(dx: c_int, dy: c_int);
+    pub fn DG_Lauf(dy: c_int);
+    pub fn DG_LetzterVorwaerts() -> c_int;
     pub fn DG_Modus() -> c_int;
     pub fn DG_MenueTipp(x: c_int, y: c_int) -> c_int;
     pub fn DG_SpeicherNameLeer() -> c_int;

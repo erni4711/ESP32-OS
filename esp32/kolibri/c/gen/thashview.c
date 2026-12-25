@@ -1,5 +1,5 @@
 /* Erzeugt von werkzeuge/praefix.py – nicht von Hand ändern.
- * Programm „thashview“: c/thashview.c (KolibriOS, GPL-2.0, unverändert). */
+ * Programm „thashview“: c/thashview.c (KolibriOS, GPL-2.0, Fenster angepasst). */
 #define calc_and_cmp thashview_calc_and_cmp
 #define check_sum thashview_check_sum
 #define copy_to_clipboard thashview_copy_to_clipboard

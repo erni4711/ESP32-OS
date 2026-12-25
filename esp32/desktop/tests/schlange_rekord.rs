@@ -87,7 +87,7 @@ fn schlange_rekord_per_finger() {
     // weiter bis in die Wand: vorbei, Rekord 1 gespeichert
     bis(|| zuletzt().ends_with("Vorbei"), "Wand");
     assert_eq!(zahl("Rekord "), 1);
-    let ini = || std::fs::read_to_string(wurzel.join("settings/esp32os.ini")).unwrap_or_default();
+    let ini = || desktop::konfig::nachsehen(&wurzel.join("settings/esp32os.ini")).unwrap_or_default();
     bis(|| ini().contains("best_snake=1"), "Rekord gespeichert");
     eprintln!("Schlange: Saat {saat}, Apfel {ax}/{ay}: {}", zuletzt());
 }

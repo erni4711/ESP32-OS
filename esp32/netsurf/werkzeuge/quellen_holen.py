@@ -16,7 +16,8 @@
   übersetzen und je Eigenschaft ausführen).
 * Merker `C:\\ns\\3.11\\.fertig` mit SHA und Regelstand: Zweiter Aufruf tut
   nichts; ein neuer Regelstand erzeugt nur neu (die Generatoren
-  überschreiben). Gelöscht wird nie etwas.
+  überschreiben). Gelöscht wird nichts ausser einem kaputten Link, an
+  dessen Stelle die Kopie kommt (`links_aufloesen`).
 
 Das entpackte Archiv sind fremde Daten: Ausgeführt werden nur die beiden
 perl-Skripte und der C-Generator aus dem geprüften Archiv, sonst nichts.
@@ -113,8 +114,8 @@ def zlib_entpacken():
 
 
 def entpacken():
-    """Nur, wenn es den Ordner noch nicht gibt – das Skript löscht nichts
-    (ein angefangener Ordner `.teil` muss dann von Hand weg)."""
+    """Nur, wenn es den Ordner noch nicht gibt – das Skript löscht keine
+    Ordner (ein angefangener Ordner `.teil` muss dann von Hand weg)."""
     if os.path.exists(os.path.join(ZIEL, "netsurf")):
         return
     tmp = ZIEL + ".teil"
@@ -183,7 +184,9 @@ def links_aufloesen():
     Datei-Links Kopien an, Ordner-Links (z. B. framebuffer/res/throbber →
     gtk/res/throbber) fehlen. Hier als Kopie nachholen (nur, was fehlt und
     dessen Ziel existiert; Links auf erst beim Bauen erzeugte Dateien wie
-    Messages bleiben offen)."""
+    Messages bleiben offen). Mit dem Entwicklermodus von Windows legt tarfile
+    echte Links an, die sich nicht auflösen lassen (Ordner als Datei-Link):
+    Ein solcher Link weicht der Kopie (gefunden und behoben von erni4711)."""
     n = 0
     with tarfile.open(ARCHIV) as t:
         for m in t.getmembers():
@@ -201,7 +204,8 @@ def links_aufloesen():
                     continue
                 os.unlink(pfad)
             if os.path.isdir(ziel):
-                shutil.copytree(ziel, pfad)
+                # (darin kann ein Link auf etwas zeigen, das erst der Bau erzeugt)
+                shutil.copytree(ziel, pfad, ignore_dangling_symlinks=True)
             else:
                 shutil.copy2(ziel, pfad)
             n += 1

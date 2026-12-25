@@ -3,7 +3,7 @@
 //! Ende, Stufe wechseln (neues Spiel, Computer beginnt), Bildschirmfoto.
 
 use desktop::gesten::Gesten;
-use desktop::vier::{FX, FY, K_STUFE, feld_mitte, knopf_mitte, zuletzt};
+use desktop::vier::{FX, FY, K_NEU, K_STUFE, feld_mitte, zuletzt};
 use kern::{KernAlloc, sys};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -22,9 +22,20 @@ fn bis(mut f: impl FnMut() -> bool, was: &str) {
 const AX: i32 = FX + 5;
 const AY: i32 = FY + 48;
 
+/// Feld (Arbeitsbereich) antippen.
 fn tippen(g: &mut Gesten, t: &mut u64, (x, y): (i32, i32)) {
+    tippen_bei(g, t, (AX + x, AY + y));
+}
+
+fn knopf(g: &mut Gesten, t: &mut u64, id: u32) {
+    let p = desktop::ui::knopf_mitte("vier", id).unwrap_or_else(|| panic!("Knopf {id}"));
+    tippen_bei(g, t, p);
+}
+
+/// Bildschirmpunkt antippen.
+fn tippen_bei(g: &mut Gesten, t: &mut u64, (x, y): (i32, i32)) {
     for d in [0, 50] {
-        g.schritt(*t + d, [Some((AX + x, AY + y)), None]);
+        g.schritt(*t + d, [Some((x, y)), None]);
         std::thread::sleep(Duration::from_millis(5));
     }
     *t += 100;
@@ -111,7 +122,84 @@ fn vier_tippen_bis_zum_ende() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
     desktop::bild_schreiben(&dir.join("vier.png"), &spatz::image::encode_png(w, h, &px));
     // Stufe wechseln: neues Spiel auf „Schwer“, jetzt beginnt der Computer
-    tippen(&mut g, &mut t, knopf_mitte(K_STUFE));
+    knopf(&mut g, &mut t, K_STUFE + 2);
     bis(|| zuletzt().contains("Schwer") && zahl("Zuege ") == 1 && zuletzt().contains("DuDran"), "Computer beginnt");
+    // die gewählte Stufe nochmals: das Spiel bleibt
+    knopf(&mut g, &mut t, K_STUFE + 2);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(zahl("Zuege "), 1, "gleiche Stufe: {}", zuletzt());
+    // Neues Spiel: gleiche Stufe, jetzt beginnst du
+    knopf(&mut g, &mut t, K_NEU);
+    bis(|| zuletzt().contains("Schwer") && zahl("Zuege ") == 0 && zuletzt().contains("DuDran"), "neues Spiel");
     eprintln!("Vier: {}", zuletzt());
+
+    // Z134: mit Animationen fällt der Stein; unterwegs ist er nur durch die
+    // Löcher zu sehen, danach sieht alles aus wie ohne
+    kern::fenster::BEWEGUNG.store(true, std::sync::atomic::Ordering::Relaxed);
+    let spalte = |px: &[u32], w: usize| -> Vec<bool> {
+        (0..6).map(|y| {
+            let (x0, y0) = feld_mitte(5, y);
+            let c = px[(AY + y0) as usize * w + (AX + x0) as usize];
+            (c >> 16 & 255) > 200 && (c & 255) < 80
+        }).collect()
+    };
+    let (sx, sy) = feld_mitte(5, 0);
+    g.schritt(t, [Some((AX + sx, AY + sy)), None]);
+    g.schritt(t + 50, [None, None]);
+    g.schritt(t + 400, [None, None]);
+    t += 1000;
+    let mut unterwegs = 0;
+    let ab = Instant::now();
+    let mut bild = 0;
+    while ab.elapsed() < Duration::from_millis(1500) {
+        let (w, h, px) = sys::foto();
+        let v = spalte(&px, w as usize);
+        unterwegs += u32::from(v[..5].contains(&true));
+        // über dem Loch bleibt das Brett blau
+        let (x0, y0) = feld_mitte(5, 3);
+        for dy in [-19, 19] {
+            let c = px[(AY + y0 + dy) as usize * w as usize + (AX + x0) as usize];
+            assert!((c & 255) > 120 && (c >> 16 & 255) < 100, "Brett vor dem Stein: {c:06X}");
+        }
+        if std::env::var("BILDER").is_ok() && bild < 60 {
+            let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+            desktop::bild_schreiben(&dir.join(format!("vier_{bild:02}.png")), &spatz::image::encode_png(w, h, &px));
+            bild += 1;
+        }
+        if v[5] && zuletzt().contains("DuDran") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    assert!(unterwegs > 2, "Stein fällt: {unterwegs} Bilder unterwegs");
+    bis(|| zahl("Zuege ") == 2, "Computer antwortet");
+    std::thread::sleep(Duration::from_millis(900));
+    let vorher = sys::foto().2;
+    kern::fenster::BEWEGUNG.store(false, std::sync::atomic::Ordering::Relaxed);
+    kern::kern_abschnitt(|| kern::fenster::mit_welt(kern::fenster::Welt::alle_neu_zeichnen));
+    std::thread::sleep(Duration::from_millis(500));
+    let nachher = sys::foto().2;
+    assert!(brett_gleich(&vorher, &nachher), "nach dem Fall wie frisch gezeichnet");
+
+    // Tipp, während der Stein des Computers noch fällt: gilt danach
+    kern::fenster::BEWEGUNG.store(true, std::sync::atomic::Ordering::Relaxed);
+    let tipp = |g: &mut Gesten, t: &mut u64, sp: usize| {
+        let (sx, sy) = feld_mitte(sp, 0);
+        g.schritt(*t, [Some((AX + sx, AY + sy)), None]);
+        g.schritt(*t + 50, [None, None]);
+        g.schritt(*t + 400, [None, None]);
+        *t += 1000;
+    };
+    tipp(&mut g, &mut t, 5);
+    bis(|| zahl("Zuege ") == 3, "dein Stein liegt");
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(zahl("Zuege "), 3, "der des Computers fällt noch");
+    tipp(&mut g, &mut t, 6);
+    bis(|| zahl("Zuege ") >= 5, "Tipp während des Falls zählt");
+    kern::fenster::BEWEGUNG.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn brett_gleich(a: &[u32], b: &[u32]) -> bool {
+    let ((x0, y0), (x1, y1)) = (feld_mitte(0, 0), feld_mitte(6, 5));
+    (AY + y0 - 24..AY + y1 + 24).all(|y| (AX + x0 - 24..AX + x1 + 24).all(|x| a[(y * 640 + x) as usize] == b[(y * 640 + x) as usize]))
 }

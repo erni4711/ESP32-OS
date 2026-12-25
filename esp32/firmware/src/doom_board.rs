@@ -42,8 +42,9 @@ pub fn wad_laden() -> Option<&'static [u8]> {
 
 /// WAD-Kopf prüfen und die Daten für die ganze Laufzeit behalten.
 fn pruefen(v: Vec<u8>, t0: i64) -> Option<&'static [u8]> {
-    if v.len() < 12 || &v[..4] != b"IWAD" {
-        log::error!("Doom: DOOM1.WAD ist keine WAD");
+    // Z21: auch Verzeichnis und Lumps (abgeschnitten kopierte Datei)
+    if !konsole::spieldaten::wad_gueltig(&v) {
+        log::error!("Doom: DOOM1.WAD ist keine vollständige WAD");
         return None;
     }
     log::info!("Doom: WAD {} KB in {} ms geladen", v.len() / 1024, (crate::hw::now_us() - t0) / 1000);

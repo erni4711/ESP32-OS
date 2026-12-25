@@ -111,21 +111,81 @@ impl Layout {
     }
 }
 
+/// Z95: Was sich in einem Bild (bis 640×360) geändert hat, je Gruppe von
+/// [`Geaendert::ZEILEN`] Zeilen die Spalten von–bis. Ein Knopf, der aufleuchtet,
+/// kostet so seine Breite, nicht die des Bildschirms; Uhr unten und Liste oben
+/// ziehen nicht alles dazwischen mit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Geaendert {
+    spalten: [(u16, u16); Geaendert::GRUPPEN],
+}
+
+impl Geaendert {
+    pub const ZEILEN: usize = 8;
+    const GRUPPEN: usize = 360 / Self::ZEILEN;
+    const LEER: (u16, u16) = (u16::MAX, 0);
+
+    /// Nichts geändert.
+    pub const fn nichts() -> Geaendert {
+        Geaendert { spalten: [Self::LEER; Self::GRUPPEN] }
+    }
+
+    /// Alles geändert.
+    pub const fn alles() -> Geaendert {
+        Geaendert { spalten: [(0, u16::MAX); Self::GRUPPEN] }
+    }
+
+    /// Wie viele Punkte eines `w` breiten Bilds das sind.
+    pub fn flaeche(&self, w: usize) -> usize {
+        self.spalten.iter().map(|s| usize::from(s.1).min(w).saturating_sub(usize::from(s.0)) * Self::ZEILEN).sum()
+    }
+
+    /// Rechteck `x0..x1` × `y0..y1` dazu (Teile ausserhalb zählen nicht).
+    pub fn dazu(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
+        let (x0, y0, x1) = (x0.clamp(0, 0xFFFF), y0.max(0) as usize, x1.clamp(0, 0xFFFF));
+        if x0 >= x1 || y1 <= y0 as i32 {
+            return;
+        }
+        let bis = (y1 as usize).div_ceil(Self::ZEILEN).min(Self::GRUPPEN);
+        for s in self.spalten.iter_mut().take(bis).skip(y0 / Self::ZEILEN) {
+            *s = (s.0.min(x0 as u16), s.1.max(x1 as u16));
+        }
+    }
+
+    /// Was sich in `self` oder `o` geändert hat.
+    pub fn vereint(mut self, o: &Geaendert) -> Geaendert {
+        for (s, o) in self.spalten.iter_mut().zip(&o.spalten) {
+            *s = (s.0.min(o.0), s.1.max(o.1));
+        }
+        self
+    }
+
+    /// Geänderte Spalten der Zeilen `y0..y1` eines `w` breiten Bilds, auf
+    /// Vierergruppen erweitert (Faktor 1,25 rechnet mit vier Punkten).
+    pub fn in_zeilen(&self, y0: usize, y1: usize, w: usize) -> Option<(usize, usize)> {
+        let gruppen = self.spalten.iter().take(y1.div_ceil(Self::ZEILEN)).skip(y0 / Self::ZEILEN);
+        let (a, b) = gruppen.fold(Self::LEER, |g, s| (g.0.min(s.0), g.1.max(s.1)));
+        (a < b && usize::from(a) < w).then(|| (usize::from(a) & !3, usize::from(b).next_multiple_of(4).min(w)))
+    }
+}
+
 /// S3: Quellzeilen `y0..y0+rows` (je `w` Pixel, quer) verdoppeln und wie
 /// der PPA gedreht in den Bildspeicher `fb` (hochkant, `panel_w` breit,
 /// 2·w hoch) schreiben. 90° gegen den Uhrzeigersinn: Quellpixel (x, y) →
 /// Panelspalten 2y, 2y+1 und Panelzeilen 2w−1−2x, 2w−2−2x; gedreht (270°):
 /// Spalten panel_w−2−2y, panel_w−1−2y und Zeilen 2x, 2x+1. Je Panelzeile
-/// entstehen 2·rows Pixel am Stück (als u32-Paare geschrieben).
+/// entstehen 2·rows Pixel am Stück (als u32-Paare geschrieben). Nur die
+/// Quellspalten `spalten` (von, bis).
 ///
 /// # Safety
 /// `fb` zeigt auf panel_w × 2w Pixel, 4-Byte-ausgerichtet; 2·(y0+rows) ≤
 /// panel_w; `src` hat mindestens w·rows Pixel.
 #[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1.pudding"))]
 #[inline(never)]
-pub unsafe fn drehen_verdoppelt(src: &[u16], w: usize, rows: usize, fb: *mut u16, y0: usize, panel_w: usize, flip: bool) {
-    assert!(src.len() >= w * rows && 2 * (y0 + rows) <= panel_w, "Streifen ausserhalb");
-    for x in 0..w {
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn drehen_verdoppelt(src: &[u16], w: usize, rows: usize, spalten: (usize, usize), fb: *mut u16, y0: usize, panel_w: usize, flip: bool) {
+    assert!(spalten.1 <= w && src.len() >= w * rows && 2 * (y0 + rows) <= panel_w, "Streifen ausserhalb");
+    for x in spalten.0..spalten.1 {
         // zwei Panelzeilen je Quellspalte
         let (za, zb) = if flip { (2 * x, 2 * x + 1) } else { (2 * w - 1 - 2 * x, 2 * w - 2 - 2 * x) };
         // SAFETY: za, zb < 2w; Spalten im Bereich laut Vorbedingung; gerade
@@ -144,13 +204,145 @@ pub unsafe fn drehen_verdoppelt(src: &[u16], w: usize, rows: usize, fb: *mut u16
     }
 }
 
+/// Eine der vier Ecken des Punkts `c`; `a`, `b` = die Nachbarn an ihren beiden
+/// Seiten. Sind die einander ähnlich und `c` anders, läuft eine schräge Kante
+/// durch die Ecke: halb mischen. Sonst bleibt sie hart. (Verglichen wird das
+/// Grün, es trägt fast die ganze Helligkeit.)
+#[inline(always)]
+fn ecke(c: u32, a: u32, b: u32) -> u32 {
+    let gruen = |p: u32| p >> 5 & 63;
+    let (gc, ga, gb) = (gruen(c), gruen(a), gruen(b));
+    let anders = ga.abs_diff(gc).min(gb.abs_diff(gc));
+    if ga.abs_diff(gb) + 2 < anders { mittel_ab(c, mittel_auf(a, b)) } else { c }
+}
+
+/// Zwei Punktepaare vergleichen: 0, wenn sich das Grün je um höchstens 3–4
+/// Stufen unterscheidet (Verläufe und Raster sind keine Kanten); sonst steht in
+/// der Hälfte des betroffenen Punkts etwas.
+#[inline(always)]
+fn kante(a: u32, b: u32) -> u32 {
+    const GRUEN: u32 = 0x07E0_07E0;
+    const EINS: u32 = 0x0800_0800;
+    ((((a & GRUEN) | EINS) - (b & GRUEN) + 0x0060_0060) & 0x0F00_0F00) ^ EINS
+}
+
+/// Z98: wie [`drehen_verdoppelt`], danach schräge Kanten geglättet: Schrift
+/// und Rundungen verlieren die Treppen, gerade Kanten und Flächen bleiben
+/// scharf. Gesucht werden die Kanten zeilenweise, zwei Punkte auf einmal;
+/// gerechnet wird nur an ihnen.
+///
+/// `bild` = das ganze Quellbild (`w` breit, gerade), denn die Zeilen über und
+/// unter dem Streifen zählen mit: Ändert sich ein Punkt, ändern sich auch
+/// seine Nachbarn.
+///
+/// # Safety
+/// Wie [`drehen_verdoppelt`]; `y0 + rows` Zeilen liegen im Bild.
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1.pudding"))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn drehen_verdoppelt_glatt(bild: &[u16], w: usize, rows: usize, spalten: (usize, usize), fb: *mut u16, y0: usize, panel_w: usize, flip: bool) {
+    /// Zeilen eines Streifens und Punkte einer Zeile höchstens.
+    const H: usize = 16;
+    const W: usize = 640;
+    let hoch = bild.len() / w.max(1);
+    assert!(w.is_multiple_of(2) && w <= W && rows <= H && spalten.1 <= w && y0 + rows <= hoch && 2 * (y0 + rows) <= panel_w, "Streifen ausserhalb");
+    if spalten.0 >= spalten.1 {
+        return;
+    }
+    // SAFETY: vom Aufrufer.
+    unsafe { drehen_verdoppelt(&bild[y0 * w..(y0 + rows) * w], w, rows, spalten, fb, y0, panel_w, flip) };
+    // Je Zeile ein Bit je Punkt: hat er eine Kante zu einem Nachbarn?
+    let mut marken = [[0u32; W / 32 + 1]; H];
+    let mut merken = |zeile: usize, x: usize, k: u32, breit: u32| {
+        // Bit 0: Punkt x, Bit 1: Punkt x + 1
+        let bits = u32::from(k & 0xFFFF != 0) * breit | u32::from(k >> 16 != 0) * (breit << 1);
+        let (wort, b) = (x / 32, x % 32);
+        marken[zeile][wort] |= bits << b;
+        if b >= 30 {
+            marken[zeile][wort + 1] |= bits >> (32 - b);
+        }
+    };
+    let (von, bis) = (spalten.0.saturating_sub(2) & !1, (spalten.1 + 2).next_multiple_of(2).min(w));
+    // Zwei Punkte auf einmal: Das Bild beginnt auf 4 Byte ausgerichtet (Vec im
+    // Heap), `w` und `x` sind gerade. `read_unaligned` übersetzt Rust für den
+    // P4 in vier einzelne Bytes.
+    let ausgerichtet = bild.as_ptr().align_offset(4) == 0;
+    // SAFETY: x + 1 < w, y < hoch, also beide Punkte im Bild; ausgerichtet
+    // gelesen nur, wenn es das Bild ist.
+    let paar = |y: usize, x: usize| unsafe {
+        let p = bild.as_ptr().add(y * w + x);
+        if ausgerichtet { p.cast::<u32>().read() } else { u32::from(p.read()) | u32::from(p.add(1).read()) << 16 }
+    };
+    if y0 > 0 {
+        // die Zeile über dem Streifen: nur ihre Kanten zur ersten darin
+        for x in (von..bis).step_by(2) {
+            let k = kante(paar(y0 - 1, x), paar(y0, x));
+            if k != 0 {
+                merken(0, x, k, 1);
+            }
+        }
+    }
+    for y in y0..y0 + rows {
+        let mut c = paar(y, von);
+        for x in (von..bis).step_by(2) {
+            // rechter Nachbar beider Punkte; am Rand der letzte selbst
+            let danach = if x + 2 < w { paar(y, x + 2) } else { c >> 16 };
+            let k = kante(c, c >> 16 | danach << 16);
+            if k != 0 {
+                // beide Seiten der Kante: der Punkt und der rechts davon
+                merken(y - y0, x, k, 0b11);
+            }
+            if y + 1 < hoch {
+                let k = kante(c, paar(y + 1, x));
+                if k != 0 {
+                    merken(y - y0, x, k, 1);
+                    if y + 1 < y0 + rows {
+                        merken(y + 1 - y0, x, k, 1);
+                    }
+                }
+            }
+            c = danach;
+        }
+    }
+    for (k, zeile) in marken.iter().enumerate().take(rows) {
+        let y = y0 + k;
+        let (oben, unten) = (y.saturating_sub(1), (y + 1).min(hoch - 1));
+        for (wort, &bits) in zeile.iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                let x = wort * 32 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if x < spalten.0 || x >= spalten.1 {
+                    continue;
+                }
+                // SAFETY: Stellen im Bild; Ziele wie in `drehen_verdoppelt`.
+                unsafe {
+                    let p = |y: usize, x: usize| u32::from(*bild.get_unchecked(y * w + x));
+                    let (m, o, u, li, re) = (p(y, x), p(oben, x), p(unten, x), p(y, x.saturating_sub(1)), p(y, (x + 1).min(w - 1)));
+                    let (lo, lu, ro, ru) = (ecke(m, li, o), ecke(m, li, u), ecke(m, re, o), ecke(m, re, u));
+                    if (lo ^ m) | (lu ^ m) | (ro ^ m) | (ru ^ m) == 0 {
+                        continue;
+                    }
+                    let (za, zb) = if flip { (2 * x, 2 * x + 1) } else { (2 * w - 1 - 2 * x, 2 * w - 2 - 2 * x) };
+                    let s = if flip { (panel_w - 2 - 2 * y) / 2 } else { y };
+                    let (va, vb) = if flip { (lu | lo << 16, ru | ro << 16) } else { (lo | lu << 16, ro | ru << 16) };
+                    fb.add(za * panel_w).cast::<u32>().add(s).write(va);
+                    fb.add(zb * panel_w).cast::<u32>().add(s).write(vb);
+                }
+            }
+        }
+    }
+}
+
 /// Quellzeilen `y0..y0+rows` (je `l.w` Pixel, quer) nach dem Layout `l`
-/// (beliebiger Faktor in Sechzehnteln, Nearest Neighbor) gedreht in den
+/// (beliebiger Faktor in Sechzehnteln, Nearest Neighbor; 1,25 mit `glatt`
+/// geglättet, [`drehen_fuenfviertel`]) gedreht in den
 /// Bildspeicher `fb` schreiben – Lage und Drehung wie der PPA
 /// ([`Layout::block_offset`]): 90° gegen den Uhrzeigersinn: Blockpixel
 /// (X, Y) → Panel (ox + Y, oy + B − 1 − X), B = skalierte Breite; gedreht
 /// (270°): (ox + H − 1 − Y, oy + X), H = skalierte Blockhöhe. Die Ränder
-/// bleiben unberührt. Für den Guition (×1,25): dort blieb der PPA beim
+/// bleiben unberührt, ebenso alles ausserhalb der Quellspalten `spalten`
+/// (von, bis; bei 1,25 mit `glatt` Vielfache von 4). Für den Guition (×1,25): dort blieb der PPA beim
 /// Laden von Seiten im Browser stehen (Auftrag kam nie zurück).
 ///
 /// # Safety
@@ -158,18 +350,26 @@ pub unsafe fn drehen_verdoppelt(src: &[u16], w: usize, rows: usize, fb: *mut u16
 /// `l.w`·`rows` Pixel; `y0 + rows` ≤ `l.h`.
 #[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1.pudding"))]
 #[inline(never)]
-pub unsafe fn drehen_skaliert(src: &[u16], rows: usize, fb: *mut u16, y0: usize, l: &Layout) {
+pub unsafe fn drehen_skaliert(src: &[u16], rows: usize, spalten: (usize, usize), fb: *mut u16, y0: usize, l: &Layout, glatt: bool) {
     let w = l.w;
-    assert!(src.len() >= w * rows && y0 + rows <= l.h, "Streifen ausserhalb");
+    assert!(spalten.1 <= w && src.len() >= w * rows && y0 + rows <= l.h, "Streifen ausserhalb");
     // Ausgabe des Blocks quer: B × H, ganzzahlig (Layout::new prüft Streifen)
     let (bb, bh) = (l.scaled(w), l.scaled(y0 + rows) - l.scaled(y0));
     let (ox, oy) = l.block_offset(y0, y0 + rows);
     assert!(ox + bh <= l.panel_w && oy + bb <= l.panel_h, "Block ausserhalb des Panels");
+    if glatt && l.scale16 == 20 && y0.is_multiple_of(4) && rows.is_multiple_of(4) && w.is_multiple_of(4) {
+        // SAFETY: Grössen eben geprüft.
+        unsafe { drehen_fuenfviertel(src, rows, (spalten.0 / 4, spalten.1.div_ceil(4)), fb.add(oy * l.panel_w + ox), l.panel_w, w, l.flip) };
+        return;
+    }
     // Quellzeile je Ausgabezeile des Blocks (wie die Zeilen des ganzen
     // Bildes, damit Streifengrenzen nahtlos bleiben)
     let a = l.scaled(y0);
     for xs in 0..bb {
         let x = xs * 16 / l.scale16;
+        if x < spalten.0 || x >= spalten.1 {
+            continue;
+        }
         let zeile = if l.flip { oy + xs } else { oy + bb - 1 - xs };
         // SAFETY: zeile < panel_h, Spalten ox..ox+bh < panel_w (geprüft).
         let z = unsafe { fb.add(zeile * l.panel_w + ox) };
@@ -178,6 +378,75 @@ pub unsafe fn drehen_skaliert(src: &[u16], rows: usize, fb: *mut u16, y0: usize,
             let spalte = if l.flip { bh - 1 - ys } else { ys };
             // SAFETY: r < rows, x < w; Zielspalte innerhalb des Blocks.
             unsafe { z.add(spalte).write(*src.get_unchecked(r * w + x)) };
+        }
+    }
+}
+
+/// Je Farbkanal das Mittel zweier (u32: von zwei Paaren) RGB565-Punkte, ab-
+/// bzw. aufgerundet.
+#[inline(always)]
+fn mittel_ab(a: u32, b: u32) -> u32 {
+    (a & b) + (((a ^ b) & 0xF7DE_F7DE) >> 1)
+}
+#[inline(always)]
+fn mittel_auf(a: u32, b: u32) -> u32 {
+    (a | b) - (((a ^ b) & 0xF7DE_F7DE) >> 1)
+}
+
+/// Vier Punkte auf fünf strecken: Der erste und der letzte bleiben, dazwischen
+/// wird gemischt (Lagen 0; 0,75; 1,5; 2,25; 3). Jeder Quellpunkt nimmt so
+/// gleich viel Platz ein. Vorher stand jeder vierte doppelt da – Buchstaben
+/// mit geglätteten Kanten wirkten ungleich dick. Benachbarte Vierergruppen
+/// brauchen einander nicht, Streifen passen nahtlos zusammen.
+#[inline(always)]
+fn fuenf_aus_vier(q: [u32; 4]) -> [u32; 5] {
+    let [a, b, c, d] = q;
+    [a, mittel_auf(mittel_ab(a, b), b), mittel_ab(b, c), mittel_auf(mittel_ab(c, d), c), d]
+}
+
+/// Faktor 1,25 (Guition), geglättet und gedreht: Block aus `w` × `rows`
+/// Quellpunkten (beide durch 4 teilbar) nach `ziel` = Panelpunkt der oberen
+/// linken Ecke des Blocks; `zeile` = Breite des Panels; nur die Vierergruppen
+/// `gruppen` (von, bis) der Quellspalten.
+///
+/// # Safety
+/// `ziel` hat Platz für den Block (rows · 5/4 breit, w · 5/4 hoch).
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1.pudding"))]
+#[inline(never)]
+unsafe fn drehen_fuenfviertel(src: &[u16], rows: usize, gruppen: (usize, usize), ziel: *mut u16, zeile: usize, w: usize, flip: bool) {
+    let (bb, bh) = (w / 4 * 5, rows / 4 * 5);
+    for gx in gruppen.0..gruppen.1.min(w / 4) {
+        for gy in 0..rows / 4 {
+            // erst quer: je Quellzeile fünf Punkte; zwei Panelzeilen teilen
+            // sich ein u32
+            let mut paare = [[0u32; 4]; 3];
+            for r in 0..4 {
+                let i = (gy * 4 + r) * w + gx * 4;
+                // SAFETY: gx * 4 + 3 < w, Zeile < rows (Länge vom Aufrufer geprüft).
+                let q = unsafe { [0, 1, 2, 3].map(|k| u32::from(*src.get_unchecked(i + k))) };
+                let h = fuenf_aus_vier(q);
+                paare[0][r] = h[0] | h[1] << 16;
+                paare[1][r] = h[2] | h[3] << 16;
+                paare[2][r] = h[4];
+            }
+            // dann längs
+            let y = gy * 5;
+            for (k, p) in paare.iter().enumerate() {
+                let v = fuenf_aus_vier(*p);
+                let xs = gx * 5 + 2 * k;
+                let (za, zb) = if flip { (xs, xs + 1) } else { (bb - 1 - xs, (bb - 1 - xs).wrapping_sub(1)) };
+                for (d, v) in v.iter().enumerate() {
+                    let s = if flip { bh - 1 - y - d } else { y + d };
+                    // SAFETY: Zeilen < bb, Spalten < bh; die zweite Zeile nur
+                    // bei vollen Paaren.
+                    unsafe {
+                        ziel.add(za * zeile + s).write(*v as u16);
+                        if k < 2 {
+                            ziel.add(zb * zeile + s).write((*v >> 16) as u16);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -577,7 +846,7 @@ mod tests {
             let mut fb = vec![0u32; pw * ph / 2];
             for (y0, y1) in [(0usize, 4usize), (4, 8), (8, 10)] {
                 // SAFETY: fb hat pw × ph Pixel, u32-ausgerichtet; 2·y1 ≤ pw.
-                unsafe { drehen_verdoppelt(&bild[y0 * w..y1 * w], w, y1 - y0, fb.as_mut_ptr().cast(), y0, pw, flip) };
+                unsafe { drehen_verdoppelt(&bild[y0 * w..y1 * w], w, y1 - y0, (0, w), fb.as_mut_ptr().cast(), y0, pw, flip) };
             }
             let ist: Vec<u16> = fb.iter().flat_map(|v| [*v as u16, (*v >> 16) as u16]).collect();
             assert_eq!(ist, erwartet, "flip {flip}");
@@ -884,7 +1153,6 @@ mod tests {
             }
         }
     }
-
     /// Der schnelle ×2-Weg (32-Bit-Wörter, beide Zeilen) stimmt mit der
     /// einfachen Verdopplung überein – ausgerichtet und versetzt.
     #[test]

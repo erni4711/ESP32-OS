@@ -77,3 +77,9 @@ pub unsafe fn create_panel(
     esp!(unsafe { sys::esp_lcd_new_panel_st7701(io, &dev, &mut panel) })?;
     Ok(panel)
 }
+
+/// Akkuanzeige: beim Guition nicht bekannt, ob und wo der Akku gemessen wird.
+pub const BATTERY: Option<super::BatterySense> = None;
+
+/// Z47: kein LoRa-Anschluss vorgesehen.
+pub const LORA: Option<super::LoraPins> = None;

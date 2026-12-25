@@ -5,6 +5,7 @@
 // DMA2D-Einheit (BT.601/709) rechnet mit TV-Bereich und übersättigt.
 // Nur Baseline-JPEG: der Treiber lehnt progressive Bilder ab (kein SOF0).
 
+#include <stdbool.h>
 #include <string.h>
 #include "driver/jpeg_decode.h"
 #include "esp_heap_caps.h"

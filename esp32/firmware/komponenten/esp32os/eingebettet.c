@@ -5,7 +5,9 @@
  * Start in den Flash zu schreiben (≈200 KB – am Board brachte dieses lange
  * Schreiben zusammen mit Programmen, deren Stapel im PSRAM liegen, das
  * System zum Absturz), liegen sie im Firmware-Abbild und werden von hier
- * aus direkt gelesen. Sie passen damit immer zur Firmware.
+ * aus direkt gelesen. Sie passen damit immer zur Firmware. Texte liegen
+ * gepackt (DEFLATE) im Abbild; open entpackt sie ins PSRAM, close gibt sie
+ * wieder frei.
  *
  * Die Dateitabelle kommt vom Aufrufer (statisch im Abbild, z. B. vom
  * netsurf-Crate erzeugt) und muss für die Laufzeit gültig bleiben.
@@ -18,13 +20,16 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "esp_heap_caps.h"
 #include "esp_vfs.h"
 #include "freertos/FreeRTOS.h"
+#include "miniz.h" /* Entpacker im ROM des Chips */
 
 struct eingebettet {
 	const char *name; /* relativ zur Basis, z. B. "de/Messages" */
 	const uint8_t *daten;
-	size_t laenge;
+	size_t laenge;  /* der Datei, also entpackt */
+	size_t gepackt; /* Bytes im Abbild; 0 = unverändert */
 };
 
 #define OFFEN_MAX 16
@@ -34,6 +39,7 @@ static size_t anzahl;
 static struct {
 	const struct eingebettet *d;
 	size_t pos;
+	uint8_t *entpackt; /* gehört diesem Platz, sonst NULL */
 } offen[OFFEN_MAX];
 static portMUX_TYPE sperre = portMUX_INITIALIZER_UNLOCKED;
 
@@ -81,9 +87,30 @@ static void datei_stat(const struct eingebettet *d, struct stat *st)
 	}
 }
 
+/* Inhalt einer gepackten Datei (heap_caps_free) oder NULL. */
+static uint8_t *entpacken(const struct eingebettet *d)
+{
+	uint8_t *aus = heap_caps_malloc(d->laenge, MALLOC_CAP_SPIRAM);
+	/* 11 KB: nicht auf den Stapel */
+	tinfl_decompressor *t = heap_caps_malloc(sizeof *t, MALLOC_CAP_SPIRAM);
+	size_t ein = d->gepackt, n = d->laenge;
+	bool ok = false;
+	if (aus != NULL && t != NULL) {
+		tinfl_init(t);
+		ok = tinfl_decompress(t, d->daten, &ein, aus, aus, &n, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF) == TINFL_STATUS_DONE && n == d->laenge;
+	}
+	heap_caps_free(t);
+	if (!ok) {
+		heap_caps_free(aus);
+		aus = NULL;
+	}
+	return aus;
+}
+
 static int e_open(const char *pfad, int flags, int mode)
 {
 	const struct eingebettet *d;
+	uint8_t *entpackt = NULL;
 	int fd;
 	(void)mode;
 	if ((flags & O_ACCMODE) != O_RDONLY) {
@@ -95,20 +122,42 @@ static int e_open(const char *pfad, int flags, int mode)
 		errno = ist_ordner(pfad) ? EISDIR : ENOENT;
 		return -1;
 	}
+	if (d->gepackt != 0 && (entpackt = entpacken(d)) == NULL) {
+		errno = ENOMEM;
+		return -1;
+	}
 	taskENTER_CRITICAL(&sperre);
 	for (fd = 0; fd < OFFEN_MAX; fd++) {
 		if (offen[fd].d == NULL) {
 			offen[fd].d = d;
 			offen[fd].pos = 0;
+			offen[fd].entpackt = entpackt;
 			break;
 		}
 	}
 	taskEXIT_CRITICAL(&sperre);
 	if (fd == OFFEN_MAX) {
+		heap_caps_free(entpackt);
 		errno = ENFILE;
 		return -1;
 	}
 	return fd;
+}
+
+/* Der Browser ist beendet worden, ohne zu schliessen (Programme enden am
+ * Board ohne Abwickeln): seine Plätze samt entpackten Dateien freigeben. */
+void esp32os_eingebettet_leeren(void)
+{
+	int fd;
+	for (fd = 0; fd < OFFEN_MAX; fd++) {
+		uint8_t *entpackt;
+		taskENTER_CRITICAL(&sperre);
+		entpackt = offen[fd].entpackt;
+		offen[fd].entpackt = NULL;
+		offen[fd].d = NULL;
+		taskEXIT_CRITICAL(&sperre);
+		heap_caps_free(entpackt);
+	}
 }
 
 static bool gueltig(int fd)
@@ -126,7 +175,7 @@ static ssize_t e_read(int fd, void *ziel, size_t n)
 	rest = offen[fd].d->laenge - offen[fd].pos;
 	if (n > rest)
 		n = rest;
-	memcpy(ziel, offen[fd].d->daten + offen[fd].pos, n);
+	memcpy(ziel, (offen[fd].entpackt != NULL ? offen[fd].entpackt : offen[fd].d->daten) + offen[fd].pos, n);
 	offen[fd].pos += n;
 	return (ssize_t)n;
 }
@@ -165,13 +214,17 @@ static off_t e_lseek(int fd, off_t weit, int woher)
 
 static int e_close(int fd)
 {
+	uint8_t *entpackt;
 	if (!gueltig(fd)) {
 		errno = EBADF;
 		return -1;
 	}
 	taskENTER_CRITICAL(&sperre);
+	entpackt = offen[fd].entpackt;
+	offen[fd].entpackt = NULL;
 	offen[fd].d = NULL;
 	taskEXIT_CRITICAL(&sperre);
+	heap_caps_free(entpackt);
 	return 0;
 }
 

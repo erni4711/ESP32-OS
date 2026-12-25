@@ -9,6 +9,8 @@ pub const TOUCH_INT_CANDIDATE: i32 = 2;
 pub const PA_EN: i32 = 53;
 /// Onboard divider: BAT → R92 200 kΩ → GPIO20 → R93 100 kΩ → GND.
 pub const BATTERY: Option<super::BatterySense> = Some(super::BatterySense { gpio: 20, divider: 3.0 });
+/// No LoRa module has been tried on this board's header.
+pub const LORA: Option<super::LoraPins> = None;
 pub const LCD_BACKLIGHT: i32 = 26;
 pub const LCD_W: usize = 800;
 pub const LCD_H: usize = 1280;

@@ -64,24 +64,56 @@ fn pruefen(text: &str) -> Option<String> {
             (u32::from_str_radix(c, 16).ok()? == crc32(inhalt.as_bytes()) && l.parse::<usize>().ok()? == inhalt.len())
                 .then(|| inhalt.to_string())
         }
-        None => (!text.trim().is_empty()).then(|| text.to_string()),
+        None => (!text.trim().is_empty() && !angeschlagen(text)).then(|| text.to_string()),
     }
 }
 
-/// Datei roh laden.
-fn laden_roh(datei_pfad: &str) -> Option<String> {
+/// Z78: Ohne Prüfzeile, aber mit Nullen oder unlesbaren Zeichen: ein (teils)
+/// gelöschter Flash-Sektor, keine alte Datei. Sie darf eine heile `.bak`
+/// nicht verdecken.
+fn angeschlagen(text: &str) -> bool {
+    !text.contains(PRUEF) && text.contains(['\0', '\u{FFFD}'])
+}
+
+/// Z21: grösste Einstellungsdatei (darüber gilt sie als beschädigt – ein
+/// kaputter Verzeichniseintrag mit riesiger Grösse belegte sonst den Heap).
+const MAX_DATEI: usize = 256 * 1024;
+
+/// Ergebnis von [`lesen_roh`]: Datei gibt es nicht, oder sie liess sich
+/// nicht (ganz) lesen.
+enum Lesefehler {
+    Fehlt,
+    Unlesbar,
+}
+
+/// Datei roh laden. Z21: nur „nicht gefunden“ heisst „fehlt“ – vorher
+/// galt jeder Lesefehler so, und das nächste Speichern baute die Datei aus
+/// leerem Inhalt neu (alle Einstellungen weg).
+fn lesen_roh(datei_pfad: &str) -> Result<String, Lesefehler> {
     let mut info = [0u8; 40];
-    if datei::info(datei_pfad, &mut info) != 0 {
-        return None;
+    match datei::info(datei_pfad, &mut info) {
+        0 => {}
+        datei::NICHT_GEFUNDEN => return Err(Lesefehler::Fehlt),
+        _ => return Err(Lesefehler::Unlesbar),
     }
-    let n = u64::from_le_bytes(info[32..40].try_into().ok()?) as usize;
-    let mut buf = vec![0u8; n];
+    let n = u64::from_le_bytes(info[32..40].try_into().map_err(|_| Lesefehler::Unlesbar)?) as usize;
+    if n > MAX_DATEI {
+        return Err(Lesefehler::Unlesbar);
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(n).map_err(|_| Lesefehler::Unlesbar)?;
+    buf.resize(n, 0);
     let (c, k) = datei::lesen(datei_pfad, 0, &mut buf);
-    if c != 0 && c != datei::EOF {
-        return None;
+    // Z21: nur ganz gelesen gilt die Datei
+    if (c != 0 && c != datei::EOF) || k as usize != n {
+        return Err(Lesefehler::Unlesbar);
     }
-    buf.truncate(k as usize);
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Datei roh laden (None: fehlt oder unlesbar).
+fn laden_roh(datei_pfad: &str) -> Option<String> {
+    lesen_roh(datei_pfad).ok()
 }
 
 /// Ergebnis des Ladens: gültiger Inhalt, gar keine Datei, oder nur
@@ -94,13 +126,33 @@ enum Stand {
 
 fn stand(datei_pfad: &str) -> Stand {
     let mut irgendeine = false;
-    for kandidat in [datei_pfad.to_string(), format!("{datei_pfad}.neu"), format!("{datei_pfad}.bak")] {
-        if let Some(t) = laden_roh(&kandidat) {
-            irgendeine = true;
-            if let Some(g) = pruefen(&t) {
-                return Stand::Gueltig(g);
+    let mut notfall = None;
+    for (i, kandidat) in [datei_pfad.to_string(), format!("{datei_pfad}.neu"), format!("{datei_pfad}.bak")].into_iter().enumerate() {
+        match lesen_roh(&kandidat) {
+            Ok(t) if angeschlagen(&t) => {
+                // ganz ohne Sektion ist nichts zu retten: gilt als „fehlt“
+                if notfall.is_none() && i != 1 && t.lines().any(|z| sektion_von(z).is_some()) {
+                    notfall = Some(t);
+                }
             }
+            Ok(t) => {
+                irgendeine = true;
+                // Z21: `.neu` nur mit Prüfzeile (eine halb geschriebene
+                // neue Fassung hat keine und galt sonst abgeschnitten)
+                if i == 1 && !t.contains(PRUEF) {
+                    continue;
+                }
+                if let Some(g) = pruefen(&t) {
+                    return Stand::Gueltig(g);
+                }
+            }
+            Err(Lesefehler::Unlesbar) => irgendeine = true,
+            Err(Lesefehler::Fehlt) => {}
         }
+    }
+    // sonst gibt es nur eine angeschlagene: was darin lesbar ist
+    if let Some(t) = notfall {
+        return Stand::Gueltig(t.lines().filter(|z| !z.contains(['\0', '\u{FFFD}'])).map(|z| format!("{z}\r\n")).collect());
     }
     if irgendeine { Stand::Beschaedigt } else { Stand::Keine }
 }
@@ -110,6 +162,19 @@ fn laden(datei_pfad: &str) -> Option<String> {
         Stand::Gueltig(t) => Some(t),
         _ => None,
     }
+}
+
+/// Z78: ganzer gültiger Inhalt (ohne Prüfzeile), für die Sicherung.
+pub fn inhalt(datei_pfad: &str) -> Option<String> {
+    kern::geschuetzt(|| laden(datei_pfad))
+}
+
+/// Z78: ganzen Inhalt ersetzen (Zurückholen einer Sicherung). `f` bekommt den
+/// jetzigen Inhalt (leer, wenn keiner gültig ist). Anders als [`schreiben`]
+/// auch dann, wenn alle Fassungen beschädigt sind – genau dafür ist die
+/// Sicherung da. Die beschädigte Datei bleibt als `.kaputt` liegen.
+pub fn ersetzen(datei_pfad: &str, f: impl FnOnce(&str) -> Option<String>) -> bool {
+    aendern_mit(datei_pfad, true, f)
 }
 
 /// Prüf-Haken (V2): wird nach jedem Schritt des Speicherns mit der
@@ -143,12 +208,14 @@ fn sicher_speichern(datei_pfad: &str, inhalt: &str) -> bool {
     let bak = format!("{datei_pfad}.bak");
     let name = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
     let b = daten.as_bytes();
-    let haelfte = b.len() / 2;
+    // Zwei Hälften nur für den Prüf-Haken: jedes Schreiben erneuert auch
+    // Ordner und Dateitabelle (Z77, Flash-Verschleiss)
+    let haelfte = if HAKEN.load(Ordering::Acquire) != 0 { b.len() / 2 } else { b.len() };
     if datei::erstellen(&neu, &b[..haelfte]).0 != 0 {
         return false;
     }
     schritt(1);
-    if datei::schreiben(&neu, haelfte as u64, &b[haelfte..]).0 != 0 {
+    if haelfte < b.len() && datei::schreiben(&neu, haelfte as u64, &b[haelfte..]).0 != 0 {
         return false;
     }
     schritt(2);
@@ -177,15 +244,38 @@ fn sicher_speichern(datei_pfad: &str, inhalt: &str) -> bool {
 /// Lesen–Ändern–Schreiben unter der Sperre. `f` bekommt den gültigen Inhalt
 /// (leer, wenn es noch keine Datei gibt) und liefert den neuen oder None.
 fn aendern(datei_pfad: &str, f: impl FnOnce(&str) -> Option<String>) -> bool {
+    aendern_mit(datei_pfad, false, f)
+}
+
+fn aendern_mit(datei_pfad: &str, erzwingen: bool, f: impl FnOnce(&str) -> Option<String>) -> bool {
     kern::kern_abschnitt(|| {
         let _g = SPERRE.lock().unwrap_or_else(|e| e.into_inner());
         let alt = match stand(datei_pfad) {
             Stand::Gueltig(t) => t,
             Stand::Keine => String::new(),
             // nichts überschreiben, was vielleicht noch zu retten ist
-            Stand::Beschaedigt => return false,
+            Stand::Beschaedigt if !erzwingen => return false,
+            Stand::Beschaedigt => {
+                let weg = format!("{datei_pfad}.kaputt");
+                let _ = datei::loeschen(&weg);
+                let _ = datei::umbenennen(datei_pfad, weg.rsplit('/').next().unwrap_or(&weg));
+                String::new()
+            }
         };
+        // Z77: Liegt nach einem Abbruch die neueste Fassung noch in `.neu`
+        // (zwischen den beiden Umbenennungen), erst die Umbenennung
+        // nachholen – sonst überschriebe das Speichern sie zuerst, und beim
+        // nächsten Abbruch bliebe nur die vorletzte
+        let zwischen = format!("{datei_pfad}.neu");
+        if lesen_roh(datei_pfad).ok().and_then(|t| pruefen(&t)).is_none() && lesen_roh(&zwischen).is_ok_and(|t| t.contains(PRUEF) && pruefen(&t).is_some()) {
+            let _ = datei::loeschen(datei_pfad);
+            if datei::umbenennen(&zwischen, datei_pfad.rsplit('/').next().unwrap_or(datei_pfad)) != 0 {
+                return false;
+            }
+        }
         match f(&alt) {
+            // steht schon so in der Datei selbst (nicht nur in einer Sicherung)
+            Some(neu) if neu == alt && laden_roh(datei_pfad).is_some_and(|t| t == mit_pruefsumme(&neu)) => true,
             Some(neu) => sicher_speichern(datei_pfad, &neu),
             None => false,
         }
@@ -250,7 +340,31 @@ fn wert_lesen(text: &str, sektion: &str, schluessel: &str) -> Option<String> {
 
 /// Wert schreiben (Datei/Sektion werden bei Bedarf angelegt).
 pub fn schreiben(datei_pfad: &str, sektion: &str, schluessel: &str, wert: &str) -> bool {
-    aendern(datei_pfad, |text| Some(wert_setzen(text, sektion, schluessel, wert)))
+    schreiben_alle(datei_pfad, sektion, &[(schluessel, wert)])
+}
+
+/// Mehrere Werte in einem Zug schreiben – am Gerät dauert jedes Speichern
+/// gegen eine Sekunde. Stehen alle schon so da, bleibt die Datei, wie sie ist.
+pub fn schreiben_alle(datei_pfad: &str, sektion: &str, werte: &[(&str, &str)]) -> bool {
+    // Z21: Schlüssel und Sektionen, die sich nie wiederfinden liessen (mit
+    // „=“, Zeilenumbruch, „]“ oder als Kommentar/Sektion beginnend), lehnt
+    // es ab – sie wurden bei jedem Schreiben neu angehängt; Zeilenumbrüche im
+    // Wert werden zu Leerzeichen (sonst fremde Zeilen in der Datei)
+    let zeile = |t: &str| t.contains(['\r', '\n']);
+    let geht = |k: &str| !(k.is_empty() || k != k.trim() || k.contains(['=', ']']) || k.starts_with([';', '#', '[']) || zeile(k));
+    if !werte.iter().all(|w| geht(w.0)) {
+        return false;
+    }
+    if sektion.trim().is_empty() || sektion.contains(']') || zeile(sektion) {
+        return false;
+    }
+    aendern(datei_pfad, |text| {
+        let mut neu = text.to_string();
+        for (k, wert) in werte {
+            neu = wert_setzen(&neu, sektion, k, &wert.replace(['\r', '\n'], " "));
+        }
+        Some(neu)
+    })
 }
 
 fn wert_setzen(text: &str, sektion: &str, schluessel: &str, wert: &str) -> String {
@@ -393,7 +507,7 @@ mod c {
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn ini_get_str(
+    pub unsafe extern "system-unwind" fn ini_get_str(
         f: *const c_char,
         sek: *const c_char,
         key: *const c_char,
@@ -416,7 +530,7 @@ mod c {
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn ini_set_str(f: *const c_char, sek: *const c_char, key: *const c_char, buf: *const u8, len: u32) -> i32 {
+    pub unsafe extern "system-unwind" fn ini_set_str(f: *const c_char, sek: *const c_char, key: *const c_char, buf: *const u8, len: u32) -> i32 {
         // SAFETY: len Bytes vom Programm.
         let w = unsafe { core::slice::from_raw_parts(buf, len as usize) };
         let w = datei::pfad_text(w, 0);
@@ -424,32 +538,32 @@ mod c {
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn ini_get_int(f: *const c_char, sek: *const c_char, key: *const c_char, def: i32) -> i32 {
+    pub unsafe extern "system-unwind" fn ini_get_int(f: *const c_char, sek: *const c_char, key: *const c_char, def: i32) -> i32 {
         unsafe { zahl(&s(f), &s(sek), &s(key), def) }
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn ini_set_int(f: *const c_char, sek: *const c_char, key: *const c_char, v: i32) -> i32 {
+    pub unsafe extern "system-unwind" fn ini_set_int(f: *const c_char, sek: *const c_char, key: *const c_char, v: i32) -> i32 {
         if unsafe { zahl_setzen(&s(f), &s(sek), &s(key), v) } { 0 } else { -1 }
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn ini_get_color(f: *const c_char, sek: *const c_char, key: *const c_char, def: u32) -> u32 {
+    pub unsafe extern "system-unwind" fn ini_get_color(f: *const c_char, sek: *const c_char, key: *const c_char, def: u32) -> u32 {
         unsafe { farbe(&s(f), &s(sek), &s(key), def) }
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn ini_set_color(f: *const c_char, sek: *const c_char, key: *const c_char, v: u32) -> i32 {
+    pub unsafe extern "system-unwind" fn ini_set_color(f: *const c_char, sek: *const c_char, key: *const c_char, v: u32) -> i32 {
         if unsafe { farbe_setzen(&s(f), &s(sek), &s(key), v) } { 0 } else { -1 }
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn ini_del_section(f: *const c_char, sek: *const c_char) -> i32 {
+    pub unsafe extern "system-unwind" fn ini_del_section(f: *const c_char, sek: *const c_char) -> i32 {
         if unsafe { sektion_loeschen(&s(f), &s(sek)) } { 0 } else { -1 }
     }
 
-    type SekRueckruf = unsafe extern "system" fn(*const c_char, *const c_char) -> i32;
-    type KeyRueckruf = unsafe extern "system" fn(*const c_char, *const c_char, *const c_char, *const c_char) -> i32;
+    type SekRueckruf = unsafe extern "system-unwind" fn(*const c_char, *const c_char) -> i32;
+    type KeyRueckruf = unsafe extern "system-unwind" fn(*const c_char, *const c_char, *const c_char, *const c_char) -> i32;
 
     fn cstr(t: &str) -> Vec<u8> {
         t.chars().map(kern::schrift::uni_zu_cp866).chain([0]).collect()
@@ -457,7 +571,7 @@ mod c {
 
     /// Ruft `cb(datei, sektion)` je Sektion; Rückgabe 0 beendet.
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn ini_enum_sections(f: *const c_char, cb: SekRueckruf) -> i32 {
+    pub unsafe extern "system-unwind" fn ini_enum_sections(f: *const c_char, cb: SekRueckruf) -> i32 {
         for sek in sektionen(&unsafe { s(f) }) {
             let c = cstr(&sek);
             if unsafe { cb(f, c.as_ptr().cast()) } == 0 {
@@ -469,7 +583,7 @@ mod c {
 
     /// Ruft `cb(datei, sektion, schlüssel, wert)` je Eintrag; Rückgabe 0 beendet.
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn ini_enum_keys(f: *const c_char, sek: *const c_char, cb: KeyRueckruf) -> i32 {
+    pub unsafe extern "system-unwind" fn ini_enum_keys(f: *const c_char, sek: *const c_char, cb: KeyRueckruf) -> i32 {
         for (k, v) in eintraege(&unsafe { s(f) }, &unsafe { s(sek) }) {
             let (ck, cv) = (cstr(&k), cstr(&v));
             if unsafe { cb(f, sek, ck.as_ptr().cast(), cv.as_ptr().cast()) } == 0 {

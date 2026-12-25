@@ -65,12 +65,20 @@ fn sauber(slot: usize) -> bool {
         if !matches!(f.stil, 3 | 4) {
             return true;
         }
-        let ist = f.buf.clone();
-        kern::fenster::rahmen_zeichnen(f, &skin, aktiv);
-        kern::fenster::kopf_zeichnen(f, &skin, aktiv, farbe);
-        let soll = std::mem::replace(&mut f.buf, ist);
+        let ist = f.bild().clone();
+        kern::fenster::rahmen_zeichnen(f, &mut f.bild(), &skin, aktiv);
+        kern::fenster::kopf_zeichnen(f, &mut f.bild(), &skin, aktiv, farbe);
+        let soll = std::mem::replace(&mut *f.bild(), ist.clone());
         let (bw, bh, k, r) = (f.w as usize, f.h as usize, skin.hoehe as usize, kern::fenster::RAHMEN as usize);
-        (0..bh).all(|y| (0..bw).all(|x| (y >= k && x >= r && x < bw - r && y < bh - r) || f.buf.px[y * bw + x] == soll.px[y * bw + x]))
+        // Runde Ecken mischen weich mit dem, was darunter liegt – zweimal
+        // gezeichnet sind sie anders, ohne dass etwas übermalt wäre
+        let e = (f.umriss(640).ecken.max() + f.umriss(640).luft) as usize;
+        let ecke = |x: usize, y: usize| x.min(bw - 1 - x) < e && y.min(bh - 1 - y) < e;
+        let anders: Vec<(usize, usize)> = (0..bh).flat_map(|y| (0..bw).map(move |x| (x, y))).filter(|&(x, y)| !(y >= k && x >= r && x < bw - r && y < bh - r) && !ecke(x, y) && ist.px[y * bw + x] != soll.px[y * bw + x]).collect();
+        if !anders.is_empty() {
+            eprintln!("{}: {bw}x{bh}, {} Punkte anders: {:?}", f.titel, anders.len(), &anders[..anders.len().min(24)]);
+        }
+        anders.is_empty()
     })
 }
 
@@ -93,7 +101,7 @@ fn alle_programme_fuer_das_board() {
     let _ = kern::neue_abstuerze();
     let mut l = Lauf { g: Gesten::default(), t: 5000, board: Vec::new(), board_ms: BEGINN_MS, fotos: Vec::new() };
     // Ordner aus dem Menü selbst (Überlauf in „Mehr“, Fenster-Spiele in „Spiele“)
-    let ordner_von = |p: &str| ["", "mehr", "spiele"].into_iter().find(|o| desktop::shell::menue_eintrag_mitte_in(o, p).is_some()).unwrap_or_else(|| panic!("{p} in keinem Ordner"));
+    let ordner_von = |p: &str| desktop::shell::ORDNER.into_iter().find(|o| desktop::shell::menue_eintrag_mitte_in(o, p).is_some()).unwrap_or_else(|| panic!("{p} in keinem Ordner"));
     let mut liste: Vec<(&str, &str)> = anwendungen.iter().filter(|a| a.auf_desktop && !a.programm.starts_with('@')).map(|a| (ordner_von(a.programm), a.programm)).collect();
     liste.extend(anwendungen.iter().filter(|a| !a.auf_desktop && !OHNE_FENSTER.contains(&a.programm)).map(|a| (ordner_von(a.programm), a.programm)));
     liste.push(("system", "taskmanager"));
@@ -101,8 +109,8 @@ fn alle_programme_fuer_das_board() {
     for (ordner, programm) in liste {
         let vorher: Vec<usize> = sys::fenster_liste().iter().map(|f| f.slot).collect();
         l.tipp(START.0, START.1, 1200);
-        if !ordner.is_empty() {
-            let (x, y) = desktop::shell::menue_eintrag_mitte(&format!("@{ordner}")).unwrap_or_else(|| panic!("Ordner {ordner}"));
+        for (in_ordner, eintrag) in desktop::shell::ordner_weg(ordner) {
+            let (x, y) = desktop::shell::menue_eintrag_mitte_in(in_ordner, eintrag).unwrap_or_else(|| panic!("Ordner {eintrag}"));
             l.tipp(x, y, 1200);
         }
         let (x, y) = desktop::shell::menue_eintrag_mitte_in(ordner, programm).unwrap_or_else(|| panic!("{programm} im Menü"));

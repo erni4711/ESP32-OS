@@ -24,6 +24,9 @@ function Umgebung-Leeren {
 
 Umgebung-Leeren
 # als Datei (eine Umgebungsvariable wäre zu lang, max. 32767 Zeichen)
+# Die Tipps gelten für den Stil „KolibriOS“ (Vorgabe am Gerät) – im Testbuild
+# fest, ohne die Wahl am Board zu ändern
+$env:ESP32OS_STIL_TEST = '2'
 $env:ESP32OS_AUTOPILOT_DATEI = (Resolve-Path "$PSScriptRoot\dauertest_autopilot.txt").Path
 $sek = $Minuten * 60
 $env:KONSOLE_BILDER = ((1..([int]($Minuten / 10))) | ForEach-Object { $_ * 600 }) -join ','
@@ -41,8 +44,8 @@ $muster = [ordered]@{
     'Guru Meditation (CPU-Fehler)' = 'Guru Meditation'
     'abort()'                     = 'abort\(\) was called'
     'Rust-Panik'                  = 'PANIK:'
-    'Programm abgestürzt'         = 'abgestürzt|Absturz von'
-    'Speicher voll'               = 'Speicher voll|SpeicherVoll'
+    'Programm abgestürzt'         = 'ABSTURZ: Programm|abgestürzt|Absturz von'
+    'Speicher voll'               = 'Speicher voll|SpeicherVoll|zu wenig Systemspeicher|kein Start'
     'Neustart (Boot-ROM)'         = '^rst:0x'
 }
 $zeilen = @("M4 Dauertest $(Get-Date -Format s), $Minuten min, Port $Port")

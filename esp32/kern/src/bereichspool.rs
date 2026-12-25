@@ -9,8 +9,16 @@
 //! Dienste (Taskleiste, Tastatur, Menü) den Platz der grossen nicht. Freie
 //! Stücke werden beim Zurückgeben mit den Nachbarn verschmolzen.
 //!
+//! Z119: Auch grosse Blöcke des Systems (Fensterbilder, Glas) kommen von
+//! hier, sobald sein eigener Heap zerstückelt oder knapp ist
+//! ([`gross_holen`]). Dauerlauf 23.12.: 2,6 MB frei, grösster Block 488 KB –
+//! kein Programm startete mehr, während im Pool 14 MB leer standen.
+//!
 //! Reine Buchhaltung über Adressen (kein Zugriff auf den Speicher selbst):
 //! am PC prüfbar.
+
+use core::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 /// Bereiche darunter gelten als klein (vom oberen Ende).
 pub const GRENZE_KLEIN: usize = 2 * 1024 * 1024;
@@ -39,7 +47,10 @@ impl Pool {
     pub fn neu(anfang: usize, laenge: usize) -> Pool {
         let a = aufrunden(anfang);
         let l = (laenge - (a - anfang)) / AUSRICHTUNG * AUSRICHTUNG;
-        Pool { anfang: a, ende: a + l, frei: vec![(a, l)] }
+        // wächst nie: gerufen wird auch aus dem Allokator
+        let mut frei = Vec::with_capacity(MAX_STUECKE);
+        frei.push((a, l));
+        Pool { anfang: a, ende: a + l, frei }
     }
 
     /// Liegt `p` im Pool?
@@ -51,15 +62,7 @@ impl Pool {
     pub fn holen(&mut self, n: usize) -> Option<usize> {
         let n = aufrunden(n.max(1));
         if n < GRENZE_KLEIN {
-            // klein: höchstes passendes Stück, vom oberen Ende
-            let i = self.frei.iter().rposition(|&(_, l)| l >= n)?;
-            let (a, l) = self.frei[i];
-            if l == n {
-                self.frei.remove(i);
-            } else {
-                self.frei[i] = (a, l - n);
-            }
-            Some(a + l - n)
+            self.von_oben(n)
         } else {
             // gross: niedrigstes passendes Stück, vom unteren Ende
             let i = self.frei.iter().position(|&(_, l)| l >= n)?;
@@ -71,6 +74,19 @@ impl Pool {
             }
             Some(a)
         }
+    }
+
+    /// Vom oberen Ende des höchsten passenden Stücks.
+    fn von_oben(&mut self, n: usize) -> Option<usize> {
+        let n = aufrunden(n.max(1));
+        let i = self.frei.iter().rposition(|&(_, l)| l >= n)?;
+        let (a, l) = self.frei[i];
+        if l == n {
+            self.frei.remove(i);
+        } else {
+            self.frei[i] = (a, l - n);
+        }
+        Some(a + l - n)
     }
 
     /// Bereich zurückgeben (mit den Nachbarn verschmelzen).
@@ -94,6 +110,101 @@ impl Pool {
     pub fn stand(&self) -> (usize, usize) {
         (self.frei.iter().map(|&(_, l)| l).sum(), self.frei.iter().map(|&(_, l)| l).max().unwrap_or(0))
     }
+}
+
+/// So viele Blöcke des Systems liegen höchstens im Pool.
+const MAX_GROSS: usize = 256;
+/// Freie Stücke: höchstens eines mehr als Belegungen (Programme und System).
+const MAX_STUECKE: usize = MAX_GROSS + 128;
+
+struct Gemeinsam {
+    pool: Pool,
+    /// Blöcke des Systems (Adresse, Länge): nur sie nimmt [`gross_frei`]
+    gross: Vec<(usize, usize)>,
+}
+
+/// Der Pool des Boards; am PC nur in Tests angelegt. Die Sperre ist ein
+/// Blatt: Unter ihr wird nichts belegt und keine andere genommen.
+static POOL: Mutex<Option<Gemeinsam>> = Mutex::new(None);
+/// Grenzen des Pools für die Prüfung ohne Sperre (0, 0 = keiner).
+static VON: AtomicUsize = AtomicUsize::new(0);
+static BIS: AtomicUsize = AtomicUsize::new(0);
+
+fn pool() -> MutexGuard<'static, Option<Gemeinsam>> {
+    POOL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Den Pool anlegen (einmal; der Speicher gehört ihm für immer).
+pub fn anlegen(anfang: usize, laenge: usize) {
+    crate::kern_abschnitt(|| {
+        let neu = Gemeinsam { pool: Pool::neu(anfang, laenge), gross: Vec::with_capacity(MAX_GROSS) };
+        let mut g = pool();
+        if g.is_none() {
+            VON.store(neu.pool.anfang, Ordering::Release);
+            BIS.store(neu.pool.ende, Ordering::Release);
+            *g = Some(neu);
+        }
+    });
+}
+
+pub fn angelegt() -> bool {
+    BIS.load(Ordering::Acquire) != 0
+}
+
+/// Bereich für ein Programm; None: kein Pool oder kein Platz.
+pub fn bereich_holen(n: usize) -> Option<usize> {
+    crate::kern_abschnitt(|| pool().as_mut()?.pool.holen(n))
+}
+
+/// Bereich zurückgeben; false: er stammt nicht aus dem Pool.
+pub fn bereich_frei(p: usize, n: usize) -> bool {
+    crate::kern_abschnitt(|| match pool().as_mut() {
+        Some(g) if g.pool.enthaelt(p) => {
+            g.pool.frei(p, n);
+            true
+        }
+        _ => false,
+    })
+}
+
+/// Freie Bytes, grösstes freies Stück und Bytes in Blöcken des Systems.
+pub fn stand() -> Option<(usize, usize, usize)> {
+    if !angelegt() {
+        return None;
+    }
+    crate::kern_abschnitt(|| pool().as_ref().map(|g| (g.pool.stand().0, g.pool.stand().1, g.gross.iter().map(|&(_, l)| l).sum())))
+}
+
+/// Block für das System; null: kein Pool oder kein Platz.
+pub(crate) fn gross_holen(n: usize) -> *mut u8 {
+    if !angelegt() {
+        return core::ptr::null_mut();
+    }
+    let p = crate::kern_abschnitt(|| {
+        let mut g = pool();
+        let g = g.as_mut().filter(|g| g.gross.len() < MAX_GROSS)?;
+        let p = g.pool.von_oben(n)?;
+        g.gross.push((p, n));
+        Some(p)
+    });
+    p.map_or(core::ptr::null_mut(), |p| p as *mut u8)
+}
+
+/// Block des Systems zurückgeben; None: Die Adresse liegt nicht im Pool.
+/// Some(false): Sie liegt darin, ist aber kein Block des Systems (doppelt
+/// freigegeben, oder das Programm, dem er gehörte, ist beendet).
+pub(crate) fn gross_frei(p: usize) -> Option<bool> {
+    if !(VON.load(Ordering::Acquire)..BIS.load(Ordering::Acquire)).contains(&p) {
+        return None;
+    }
+    crate::kern_abschnitt(|| {
+        let mut g = pool();
+        let g = g.as_mut()?;
+        let Some(i) = g.gross.iter().position(|&(a, _)| a == p) else { return Some(false) };
+        let (a, l) = g.gross.swap_remove(i);
+        g.pool.frei(a, l);
+        Some(true)
+    })
 }
 
 #[cfg(test)]

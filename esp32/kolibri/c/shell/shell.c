@@ -1,6 +1,9 @@
 
 #include "all.h"
 
+/* ESP32-OS (kolibri/src/konsole.rs): Name wie im Startmenue */
+extern void __stdcall kos_con_name(const char *englisch, const char *deutsch);
+
 int dir_check(char dir[])
 /// just checks, if dir[] is really a directory
 {
@@ -122,6 +125,7 @@ int main(int argc, char **argv)
     strcpy(title, "SHELL ");
     strcat(title, SHELL_VERSION);
     con_init_opt(-1, -1, -1, -1, title);
+    kos_con_name("Console", "Konsole");
 
     //printf("argc = %d\ncmdline = '%s'\n", argc, cmdline);
 

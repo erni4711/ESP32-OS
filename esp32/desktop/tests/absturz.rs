@@ -33,7 +33,7 @@ fn dienst() {
 static P: &[ProgrammEintrag] = &[
     ProgrammEintrag { name: "@icon", heap_kb: 128, stapel_kb: 128, start: dienst },
     ProgrammEintrag { name: "wackelig", heap_kb: 128, stapel_kb: 128, start: wackelig },
-    ProgrammEintrag { name: "@taskbar", heap_kb: 512, stapel_kb: 128, start: desktop::shell::taskbar },
+    ProgrammEintrag { name: "@taskbar", heap_kb: 512, stapel_kb: 128, start: desktop::leiste::taskbar },
     ProgrammEintrag { name: "@meldung", heap_kb: 256, stapel_kb: 128, start: desktop::shell::meldung },
 ];
 

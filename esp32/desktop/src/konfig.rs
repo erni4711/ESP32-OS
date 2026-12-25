@@ -32,6 +32,9 @@ pub static TON_PROBE: AtomicBool = AtomicBool::new(false);
 pub static SIGNAL: AtomicU32 = AtomicU32::new(0);
 /// Wecker (A3): Minute des Tages (0..1440), Bit 16 = an. Standard 07:00 aus.
 pub static WECKER: AtomicU32 = AtomicU32::new(7 * 60);
+/// Z133: Tage, an denen der Wecker klingelt (Bit 0 = Montag); 0 = einmal,
+/// danach geht er aus.
+pub static WECKER_TAGE: AtomicU8 = AtomicU8::new(127);
 /// Sekunden ohne Eingabe bis Bildschirm aus (0 = nie).
 pub static BILDSCHIRM_AUS: AtomicU32 = AtomicU32::new(120);
 /// Sekunden nach „Bildschirm aus“ bis zum Ruhezustand (0 = nie).
@@ -59,6 +62,8 @@ pub static AUTOPILOT_SPIELE: AtomicBool = AtomicBool::new(false);
 
 /// Auswahl „Bildschirm aus nach“ (Sekunden, 0 = nie).
 pub const AUS_WAHL: [u32; 6] = [30, 60, 120, 300, 600, 0];
+/// Z67: Auswahl „Sperren nach“ (Sekunden; 0 = Sperrbildschirm aus).
+pub const SPERREN_WAHL: [u32; 6] = [0, 60, 180, 300, 600, 1800];
 /// Auswahl „Ruhezustand nach“ (Sekunden nach dem Abschalten, 0 = nie).
 pub const RUHE_WAHL: [u32; 5] = [60, 300, 900, 1800, 0];
 
@@ -76,6 +81,173 @@ pub enum Hintergrund {
     Verlauf(usize),
     /// Bilddatei (KolibriOS-Pfad), auf den Bildschirm skaliert.
     Bild(String),
+    /// Mitgeliefertes Bild aus `shell::MOTIVE` (Z81), hell und dunkel.
+    Motiv(usize),
+}
+
+/// Design der Oberfläche (Z81): fest oder nach der Uhrzeit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Design {
+    Hell = 0,
+    Dunkel = 1,
+    /// abends und nachts dunkel
+    Auto = 2,
+}
+
+static DESIGN: AtomicU8 = AtomicU8::new(0);
+
+/// Dunkel von 19 bis 7 Uhr (Design „Automatisch“).
+pub const NACHT: (u32, u32) = (19, 7);
+
+pub fn design() -> Design {
+    match DESIGN.load(Ordering::Relaxed) {
+        0 => Design::Hell,
+        1 => Design::Dunkel,
+        _ => Design::Auto,
+    }
+}
+
+/// Soll das Design jetzt dunkel sein?
+pub fn dunkel_soll() -> bool {
+    match design() {
+        Design::Hell => false,
+        Design::Dunkel => true,
+        Design::Auto => {
+            let t = kern::zeit::unix();
+            let stunde = (kern::zeit::lokal(t).rem_euclid(86_400) / 3600) as u32;
+            t >= UHR_GUELTIG_AB && (stunde >= NACHT.0 || stunde < NACHT.1)
+        }
+    }
+}
+
+/// Design einstellen und anwenden.
+pub fn design_setzen(d: Design) -> bool {
+    kern::sys::vorhang(false);
+    DESIGN.store(d as u8, Ordering::Relaxed);
+    let ok = speichern("dark", &(d as u8).to_string());
+    crate::shell::aussehen_anwenden();
+    ok
+}
+
+/// Symbolsatz der neuen Stile (`symbole::GLAS_AKZENT`).
+const GLAS_AKZENT: u8 = 5;
+
+/// Hintergrund, solange keiner gewählt ist: im Stil „KolibriOS“ der blaue
+/// Verlauf, sonst das erste Bild.
+fn hintergrund_vorgabe() -> Hintergrund {
+    if kern::thema::oldschool() { Hintergrund::Verlauf(0) } else { Hintergrund::Motiv(0) }
+}
+
+/// Wert von `wallpaper` in der ini.
+fn hintergrund_wert(h: &Hintergrund) -> String {
+    match h {
+        Hintergrund::Verlauf(i) => i.to_string(),
+        Hintergrund::Bild(p) => p.clone(),
+        Hintergrund::Motiv(i) => format!("m{i}"),
+    }
+}
+
+fn hintergrund_aus(w: String) -> Hintergrund {
+    if w.starts_with('/') {
+        Hintergrund::Bild(w)
+    } else if let Some(m) = w.strip_prefix('m') {
+        Hintergrund::Motiv(m.trim().parse::<usize>().unwrap_or(0).min(crate::shell::MOTIVE.len() - 1))
+    } else {
+        Hintergrund::Verlauf(w.trim().parse::<usize>().unwrap_or(0).min(VERLAEUFE.len() - 1))
+    }
+}
+
+/// Symbole, solange keine gewählt sind.
+fn symbole_vorgabe() -> u8 {
+    if kern::thema::oldschool() { crate::symbole::KLASSISCH } else { GLAS_AKZENT }
+}
+
+/// Z81: Stil (`thema::GLAS`, `SCHLICHT`, `OLDSCHOOL`). Zum KolibriOS-Aussehen
+/// gehören der blaue Verlauf und die klassischen Symbole, zu den übrigen das
+/// erste Bild und die Glas-Symbole. Beides lässt sich frei wählen; die Wahl
+/// merkt sich jede Seite für sich (`wallpaper_0`, `icons_0` bzw. `…_1`), wer
+/// hin- und zurückschaltet, verliert nichts.
+pub fn stil_setzen(s: u8) -> bool {
+    let s = s.min(kern::thema::OLDSCHOOL);
+    if s != kern::thema::OLDSCHOOL {
+        // vor dem Vorhang, der selbst ein ganzes Bild belegt
+        kern::glatt::laden();
+    }
+    kern::sys::vorhang(true);
+    let seite = |s: u8| u8::from(s != kern::thema::OLDSCHOOL);
+    let (hg, art) = (hintergrund(), crate::symbole::ART.load(Ordering::Relaxed));
+    let vorher = kern::thema::STIL.swap(s, Ordering::Relaxed);
+    let mut ok = speichern("style", &s.to_string());
+    if seite(vorher) != seite(s) {
+        let (von, nach) = (seite(vorher), seite(s));
+        ok &= speichern(&format!("wallpaper_{von}"), &hintergrund_wert(&hg))
+            && speichern(&format!("icons_{von}"), &art.to_string());
+        let neu = match lesen(&format!("wallpaper_{nach}")) {
+            Some(w) => hintergrund_aus(w),
+            // ein eigenes Bild bleibt beim ersten Wechsel
+            None if matches!(hg, Hintergrund::Bild(_)) => hg,
+            None => hintergrund_vorgabe(),
+        };
+        ok &= hintergrund_merken(neu);
+        let art = zahl(&format!("icons_{nach}"))
+            .map_or(symbole_vorgabe(), |v| v.clamp(0, crate::symbole::NAMEN.len() as i64 - 1) as u8);
+        crate::symbole::ART.store(art, Ordering::Relaxed);
+        ok &= speichern("icons", &art.to_string());
+    }
+    crate::shell::aussehen_anwenden();
+    ok
+}
+
+/// Z81: Klarheit des Glases (0 klar, 1 mittel, 2 matt).
+pub fn klarheit_setzen(k: u8) -> bool {
+    kern::sys::vorhang(false);
+    kern::thema::KLARHEIT.store(k.min(2), Ordering::Relaxed);
+    let ok = speichern("glass", &k.to_string());
+    crate::shell::aussehen_anwenden();
+    ok
+}
+
+/// Z81: Neue Fenster blenden ein (`kern::fenster::BEWEGUNG`).
+pub fn bewegung_setzen(an: bool) -> bool {
+    kern::fenster::BEWEGUNG.store(an, Ordering::Relaxed);
+    speichern("motion", if an { "1" } else { "0" })
+}
+
+/// Z85: Glas-Insel in der Taskleiste.
+pub fn insel_setzen(an: bool) -> bool {
+    crate::insel::AN.store(an, Ordering::Relaxed);
+    speichern("island", if an { "1" } else { "0" })
+}
+
+/// Z161: freier Arbeitsspeicher in der Taskleiste.
+pub fn leiste_speicher_setzen(an: bool) -> bool {
+    crate::leiste::SPEICHER.store(an, Ordering::Relaxed);
+    speichern("taskbar_memory", if an { "1" } else { "0" })
+}
+
+/// Z81: Akzentfarbe (Index in `thema::AKZENTE`); eins dahinter =
+/// automatisch, passend zum Hintergrund (Z94).
+pub fn akzent_setzen(i: u8) -> bool {
+    let auto = usize::from(i) >= kern::thema::AKZENTE.len();
+    kern::sys::vorhang(false);
+    crate::akzent::WAHL.store(if auto { crate::akzent::AUTO } else { crate::akzent::FEST }, Ordering::Relaxed);
+    if auto {
+        crate::akzent::nachfuehren();
+    } else {
+        kern::thema::AKZENT.store(i, Ordering::Relaxed);
+    }
+    let ok = speichern("accent", &if auto { "auto".to_string() } else { i.to_string() });
+    crate::shell::aussehen_anwenden();
+    ok
+}
+
+/// Z81: Darstellung der Programmsymbole (`symbole::NAMEN`).
+pub fn symbole_setzen(a: u8) -> bool {
+    kern::sys::vorhang(false);
+    crate::symbole::ART.store(a.min(crate::symbole::NAMEN.len() as u8 - 1), Ordering::Relaxed);
+    let ok = speichern("icons", &a.to_string());
+    crate::shell::aussehen_anwenden();
+    ok
 }
 
 /// Verläufe: (englisch, deutsch, oben, unten).
@@ -92,12 +264,156 @@ static HINTERGRUND: Mutex<Option<Hintergrund>> = Mutex::new(None);
 /// 2020-01-01: davor gilt die Uhr als nicht gestellt.
 pub const UHR_GUELTIG_AB: i64 = 1_577_836_800;
 
+/// Z115: Geänderte Werte, die schon gelten, aber noch nicht in der Datei
+/// stehen. Ein Speichern dauert am Gerät gegen eine Sekunde (Journal,
+/// Gegenlesen, Flash): Jeder Schalter wartete darauf, ein Stilwechsel sechsmal
+/// (7 s). Jetzt schreibt der Schreibtisch sie gesammelt, wenn es kurz ruhig ist.
+static WARTEND: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+/// Zeit der letzten und der ältesten wartenden Änderung (Hundertstel).
+static WARTEND_T: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+/// Nur einer schreibt; sonst könnte ein älterer Wert den neueren ersetzen.
+static SCHREIBT: Mutex<()> = Mutex::new(());
+/// Der Faden dazu läuft.
+static FADEN_LAEUFT: AtomicBool = AtomicBool::new(false);
+/// Das letzte Schreiben ging nicht (Hinweis nur einmal).
+static GESCHEITERT: AtomicBool = AtomicBool::new(false);
+
+/// So lange muss es ruhig sein; spätestens dann wird geschrieben (Hundertstel).
+const RUHIG: u32 = 120;
+const SPAETESTENS: u32 = 800;
+
+fn wartend<R>(f: impl FnOnce(&mut Vec<(String, String)>) -> R) -> R {
+    kern::kern_abschnitt(|| f(&mut WARTEND.lock().unwrap_or_else(|e| e.into_inner())))
+}
+
+/// Ist es Zeit zu schreiben?
+fn faellig() -> bool {
+    let jetzt = kern::sys::zeitzaehler();
+    let seit = |i: usize| jetzt.wrapping_sub(WARTEND_T[i].load(Ordering::Relaxed));
+    let ruhig = if GESCHEITERT.load(Ordering::Relaxed) { 3000 } else { RUHIG };
+    // `seit` als vorzeichenlose Zahl: eine eben erst gesetzte Zeit ist 0
+    wartend(|v| !v.is_empty()) && (seit(0) >= ruhig || seit(1) >= SPAETESTENS.max(ruhig))
+}
+
+/// Aus dem Takt des Schreibtischs: wartende Änderungen in einem eigenen Faden
+/// schreiben, damit er weiter auf Tipps reagiert.
+pub fn sichern_wenn_ruhig() {
+    if !faellig() || FADEN_LAEUFT.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let lauf = || {
+        let ok = sichern();
+        FADEN_LAEUFT.store(false, Ordering::Relaxed);
+        if ok {
+            GESCHEITERT.store(false, Ordering::Relaxed);
+        } else {
+            WARTEND_T.iter().for_each(|t| t.store(kern::sys::zeitzaehler(), Ordering::Relaxed));
+            if !GESCHEITERT.swap(true, Ordering::Relaxed) {
+                crate::notify::erledigt(
+                    sprache::t("Settings could not be saved", "Einstellungen nicht gespeichert"),
+                    "",
+                );
+            }
+        }
+    };
+    if kern::sys::faden(48, Box::new(lauf)) < 0 {
+        lauf();
+    }
+}
+
+/// Der Schreibtisch beginnt (auch nach einem Absturz von vorn): Ein Faden zum
+/// Schreiben läuft noch nicht.
+pub fn schreiber_neu() {
+    FADEN_LAEUFT.store(false, Ordering::Relaxed);
+}
+
+/// Alles Wartende jetzt schreiben (vor einem Neustart, vor einer Sicherung).
+pub fn sichern() -> bool {
+    kern::kern_abschnitt(|| {
+        let _g = SCHREIBT.lock().unwrap_or_else(|e| e.into_inner());
+        let v = WARTEND.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if v.is_empty() {
+            return true;
+        }
+        let t0 = kern::sys::zeit_ns();
+        let paare: Vec<(&str, &str)> = v.iter().map(|(k, w)| (k.as_str(), w.as_str())).collect();
+        let _ = kern::datei::ordner_erstellen(ORDNER);
+        let ok = libini::schreiben_alle(DATEI, SEKTION, &paare);
+        if ok {
+            // was sich inzwischen wieder geändert hat, bleibt für das nächste Mal
+            WARTEND.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| !v.contains(e));
+        }
+        kern::sys::debug_text(&format!(
+            "Einstellungen: {} Werte in {} ms geschrieben ({ok})",
+            v.len(),
+            kern::sys::zeit_ns().wrapping_sub(t0) / 1_000_000
+        ));
+        ok
+    })
+}
+
+/// Für Tests: was in der Datei steht, sobald nichts mehr wartet.
+pub fn nachsehen(pfad: &std::path::Path) -> std::io::Result<String> {
+    sichern();
+    std::fs::read_to_string(pfad)
+}
+
 fn lesen(schluessel: &str) -> Option<String> {
-    libini::lesen(DATEI, SEKTION, schluessel)
+    match wartend(|v| v.iter().find(|e| e.0 == schluessel).map(|e| e.1.clone())) {
+        Some(w) => Some(kern::ins_programm(w)),
+        None => libini::lesen(DATEI, SEKTION, schluessel),
+    }
 }
 
 fn zahl(schluessel: &str) -> Option<i64> {
     lesen(schluessel)?.trim().parse().ok()
+}
+
+/// Z50: Werte der Widgets (z. B. letzter Wetterstand) speichern/lesen.
+pub fn widget_speichern(schluessel: &str, wert: &str) -> bool {
+    speichern(schluessel, wert)
+}
+
+pub fn widget_lesen(schluessel: &str) -> Option<String> {
+    lesen(schluessel)
+}
+
+/// Z51: Sperrbildschirm (Bits `sperre::SPERRE_AN`, `sperre::ALWAYS_ON`).
+pub fn sperre_setzen(bits: u8) -> bool {
+    crate::sperre::MODUS.store(bits & 7, Ordering::Relaxed);
+    speichern("lock", &(bits & 7).to_string())
+}
+
+/// Z91: Uhr auf dem Sperrbildschirm (Stelle in `uhrstile::NAMEN`).
+pub fn uhrstil_setzen(i: u8) -> bool {
+    crate::uhrstile::UHR.store(i, Ordering::Relaxed);
+    speichern("lock_clock", &i.to_string())
+}
+
+/// Z67: „Sperren nach“ (0 = Sperrbildschirm aus, sonst an und Zeit).
+pub fn sperren_nach_setzen(s: u32) -> bool {
+    let m = crate::sperre::MODUS.load(Ordering::Relaxed);
+    if s == 0 {
+        // ohne Sperre auch kein Always-on (das gilt nur gesperrt)
+        return sperre_setzen(m & !(crate::sperre::SPERRE_AN | crate::sperre::ALWAYS_ON | crate::sperre::FOTOS));
+    }
+    crate::sperre::SPERREN_NACH.store(s, Ordering::Relaxed);
+    speichern("lock_after", &s.to_string()) && sperre_setzen(m | crate::sperre::SPERRE_AN)
+}
+
+/// Z51: PIN setzen (nur die Prüfsumme wird gespeichert) oder entfernen.
+pub fn pin_setzen(pin: Option<&str>) -> bool {
+    let s = pin.map_or(0, crate::sperre::pin_pruefsumme);
+    crate::sperre::PIN.store(s, Ordering::Relaxed);
+    speichern("pin", &format!("{s:08x}"))
+}
+
+/// Z50: eingeschaltete Widgets (Bits, siehe `widgets::Kachel::bit`).
+pub fn widgets_setzen(bits: u16) -> bool {
+    crate::widgets::AN.store(bits, Ordering::Relaxed);
+    // In der Datei heisst 0x20: diese Fassung kennt auch den Termin (Bit 4);
+    // alles ab dem Monatsblatt (Bit 5) steht darum eine Stelle weiter
+    speichern("widgets", &(u32::from(bits & 0x1F) | 0x20 | u32::from(bits & !0x1F) << 1).to_string())
 }
 
 /// D3: im App-Store entfernte Programme speichern.
@@ -106,8 +422,36 @@ pub fn ausgeblendet_speichern(wert: &str) -> bool {
 }
 
 fn speichern(schluessel: &str, wert: &str) -> bool {
-    let _ = kern::datei::ordner_erstellen(ORDNER);
-    libini::schreiben(DATEI, SEKTION, schluessel, wert)
+    // Zeilenumbrüche macht die Datei zu Leerzeichen: gleich hier, damit das
+    // Zurücklesen vorher und nachher dasselbe liefert
+    let wert = wert.replace(['\r', '\n'], " ");
+    if crate::shell::schreibtisch_da()
+        && wert.len() <= 8 * 1024
+        && kern::sys::system_belegung_moeglich(wert.len() + 1024)
+    {
+        let jetzt = kern::sys::zeitzaehler();
+        wartend(|v| {
+            WARTEND_T[0].store(jetzt, Ordering::Relaxed);
+            if v.is_empty() {
+                WARTEND_T[1].store(jetzt, Ordering::Relaxed);
+            }
+            match v.iter_mut().find(|e| e.0 == schluessel) {
+                Some(e) => e.1 = wert.as_str().to_string(),
+                None => v.push((schluessel.to_string(), wert.as_str().to_string())),
+            }
+        });
+        return true;
+    }
+    // ohne Schreibtisch (Tests einzelner Programme) oder Platz: gleich
+    kern::kern_abschnitt(|| {
+        let _g = SCHREIBT.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = kern::datei::ordner_erstellen(ORDNER);
+        let ok = libini::schreiben(DATEI, SEKTION, schluessel, &wert);
+        if ok {
+            WARTEND.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.0 != schluessel);
+        }
+        ok
+    })
 }
 
 #[cfg(feature = "esphome-ota")]
@@ -124,7 +468,9 @@ pub fn ota_password() -> Result<Option<String>, &'static str> {
     kern::geschuetzt(|| {
         let mut cached = OTA_PASSWORD.lock().unwrap_or_else(|error| error.into_inner());
         if cached.is_none() {
-            let password = match libini::lesen_geprueft(DATEI, SEKTION, "ota_password").map_err(|_| "Could not read OTA settings")? {
+            let password = match libini::lesen_geprueft(DATEI, SEKTION, "ota_password")
+                .map_err(|_| "Could not read OTA settings")?
+            {
                 None => None,
                 Some(password) if password == "off" => None,
                 Some(password) if ota_password_valid(&password) => Some(password),
@@ -158,11 +504,7 @@ pub fn ota_password_ausfuehren<R>(password: &str, action: impl FnOnce() -> R) ->
     crate::shell::sperre_vorbereiten(&OTA_PASSWORD);
     kern::geschuetzt(|| {
         let cached = OTA_PASSWORD.lock().unwrap_or_else(|error| error.into_inner());
-        if cached.as_ref().and_then(Option::as_deref) == Some(password) {
-            Some(action())
-        } else {
-            None
-        }
+        if cached.as_ref().and_then(Option::as_deref) == Some(password) { Some(action()) } else { None }
     })
 }
 
@@ -261,7 +603,8 @@ pub fn hati_eapp_storage_registrieren() -> Result<(), i32> {
         return Err(kern::native::UNSUPPORTED);
     }
     kern::native_storage::register_with_settings(
-        "hati", "/sys/hati",
+        "hati",
+        "/sys/hati",
         kern::native_storage::Settings { read: hati_eapp_setting_read, write: hati_eapp_setting_write },
     )
 }
@@ -273,7 +616,9 @@ fn hati_eapp_setting_read(name: &str, output: &mut [u8]) -> Result<Option<usize>
     }
     let value = libini::lesen_geprueft(DATEI, SEKTION, name).map_err(|_| -9)?;
     let Some(value) = value else { return Ok(None) };
-    if value.len() > output.len() { return Err(-37); }
+    if value.len() > output.len() {
+        return Err(-37);
+    }
     output[..value.len()].copy_from_slice(value.as_bytes());
     Ok(Some(value.len()))
 }
@@ -291,21 +636,28 @@ fn hati_eapp_setting_write(name: &str, value: &[u8]) -> Result<(), i32> {
             let (url, token): (String, String) = serde_json::from_str(value).map_err(|_| -33)?;
             if !(url.is_empty() && token.is_empty())
                 && (hati_core::settings::normalize_ha_base_url(&url).as_deref() != Some(&url)
-                    || token.is_empty() || !hati_core::settings::valid_ha_token(&token))
+                    || token.is_empty()
+                    || !hati_core::settings::valid_ha_token(&token))
             {
                 return Err(-33);
             }
             hati_home_assistant_setzen(&url, &token)
         }
         "hati_admin_pin" => {
-            let pin = if value == "off" { None } else {
-                if hati_admin_pin_code(value).is_none() { return Err(-33); }
+            let pin = if value == "off" {
+                None
+            } else {
+                if hati_admin_pin_code(value).is_none() {
+                    return Err(-33);
+                }
                 Some(value)
             };
             return hati_admin_pin_setzen(pin).map_err(|_| -9);
         }
         "hati_admin_fingerprint" => {
-            if !ist_sha256_hex(value) { return Err(-33); }
+            if !ist_sha256_hex(value) {
+                return Err(-33);
+            }
             hati_admin_fingerprint_setzen(value)
         }
         _ => return Err(-33),
@@ -328,9 +680,11 @@ pub fn wetter_ort() -> Option<crate::wetter::Ort> {
 
 /// Q2: Ort der Wetter-App speichern.
 pub fn wetter_ort_setzen(o: &crate::wetter::Ort) -> bool {
-    speichern("wetter_ort", &o.name)
+    let ok = speichern("wetter_ort", &o.name)
         && speichern("wetter_lat", &format!("{:.4}", o.lat))
-        && speichern("wetter_lon", &format!("{:.4}", o.lon))
+        && speichern("wetter_lon", &format!("{:.4}", o.lon));
+    crate::widgets::ort_geaendert();
+    ok
 }
 
 /// Gespeicherte Einstellungen übernehmen (Standard: Englisch, Layout CH,
@@ -355,6 +709,38 @@ pub fn laden() {
     TASKLEISTE_SPEICHER.store(zahl("taskbar_memory").is_some_and(|d| d != 0), Ordering::Relaxed);
     let browser = zahl("browser_enabled").is_none_or(|d| d != 0);
     BROWSER_NAECHSTER_START.store(browser, Ordering::Relaxed);
+    // Z53: dunkles Design (Standard: aus)
+    // (Entwicklungs-Build `ESP32OS_DUNKEL_TEST=1`: an, ohne zu speichern)
+    let oder = |s: &str, max: u8, sonst: u8| zahl(s).map_or(sonst, |v| v.clamp(0, i64::from(max)) as u8);
+    let z = |s: &str, max: u8| oder(s, max, 0);
+    DESIGN.store(if option_env!("ESP32OS_DUNKEL_TEST").is_some() { 1 } else { z("dark", 2) }, Ordering::Relaxed);
+    // Z81: Stil, Glas, Akzentfarbe, Symbole – vor dem ersten Fenster
+    // (Entwicklungs-Build `ESP32OS_STIL_TEST=2`: KolibriOS, ohne zu speichern)
+    let stil = option_env!("ESP32OS_STIL_TEST").and_then(|s| s.parse().ok()).unwrap_or(oder(
+        "style",
+        kern::thema::OLDSCHOOL,
+        kern::thema::vorgabe(),
+    ));
+    let stil_neu = kern::thema::STIL.swap(stil, Ordering::Relaxed) != stil;
+    kern::thema::KLARHEIT.store(z("glass", 2), Ordering::Relaxed);
+    kern::fenster::BEWEGUNG.store(oder("motion", 1, u8::from(cfg!(target_os = "espidf"))) == 1, Ordering::Relaxed);
+    crate::insel::AN.store(oder("island", 1, 1) == 1, Ordering::Relaxed);
+    crate::leiste::SPEICHER.store(oder("taskbar_memory", 1, 0) == 1, Ordering::Relaxed);
+    let wahl = match lesen("accent") {
+        None => crate::akzent::OFFEN,
+        Some(a) if a.trim() == "auto" => crate::akzent::AUTO,
+        _ => crate::akzent::FEST,
+    };
+    crate::akzent::WAHL.store(wahl, Ordering::Relaxed);
+    kern::thema::AKZENT.store(z("accent", kern::thema::AKZENTE.len() as u8 - 1), Ordering::Relaxed);
+    crate::symbole::ART
+        .store(oder("icons", crate::symbole::NAMEN.len() as u8 - 1, symbole_vorgabe()), Ordering::Relaxed);
+    // die geglättete Schrift braucht nur, wer sie zeigt (370 KB)
+    kern::glatt::vorbereiten();
+    if stil_neu {
+        kern::skin::neu_anwenden();
+    }
+    kern::dunkel::setzen(dunkel_soll());
     if let Some(v) = zahl("volume") {
         LAUTSTAERKE.store(v.clamp(0, 10) as u8, Ordering::Relaxed);
     }
@@ -374,24 +760,65 @@ pub fn laden() {
         let an = zahl("alarm_on").is_some_and(|a| a != 0);
         WECKER.store(h * 60 + m | u32::from(an) << 16, Ordering::Relaxed);
     }
+    // Z133: „12345“ = Montag bis Freitag, „0“ = einmal; fehlt es: jeden Tag
+    if let Some(s) = lesen("alarm_days") {
+        WECKER_TAGE.store(
+            s.bytes().filter(|c| (b'1'..=b'7').contains(c)).fold(0, |m, c| m | 1 << (c - b'1')),
+            Ordering::Relaxed,
+        );
+    }
+    // Z140: Töne
+    if let Some(i) = zahl("alarm_sound").filter(|i| (0..crate::toene::NAMEN.len() as i64).contains(i)) {
+        crate::toene::WECKTON.store(i as u8, Ordering::Relaxed);
+    }
+    for (name, wo) in TOENE {
+        wo.store(zahl(name) == Some(1), Ordering::Relaxed);
+    }
+    // Z51: Sperrbildschirm (Standard: aus) und PIN-Prüfsumme
+    if let Some(b) = zahl("lock") {
+        crate::sperre::MODUS.store((b & 7) as u8, Ordering::Relaxed);
+    }
+    if let Some(i) = zahl("lock_clock").filter(|i| (0..crate::uhrstile::NAMEN.len() as i64).contains(i)) {
+        crate::uhrstile::UHR.store(i as u8, Ordering::Relaxed);
+    }
+    if let Some(s) = zahl("lock_after").filter(|&s| s > 0) {
+        crate::sperre::SPERREN_NACH.store(s.clamp(10, 86_400) as u32, Ordering::Relaxed);
+    }
+    if let Some(p) = lesen("pin").and_then(|p| u32::from_str_radix(p.trim(), 16).ok()) {
+        crate::sperre::PIN.store(p, Ordering::Relaxed);
+    }
+    // Z50: Widgets (Standard: alle an)
+    if let Some(b) = zahl("widgets") {
+        // (Z89: ältere Fassungen kannten den Termin noch nicht – dann an, ausser es waren alle aus)
+        let b = if b & 0x20 == 0 && b != 0 { b | 0x10 } else { b };
+        crate::widgets::AN.store((b & 0x1F | b >> 1 & 0xFFE0) as u16, Ordering::Relaxed);
+    }
+    // Z78: automatisch auf die SD-Karte sichern (Standard: aus)
+    crate::sicherung::AUTOMATISCH.store(zahl("backup_auto").is_some_and(|a| a != 0), Ordering::Relaxed);
     // Internetzeit (W3b), Standard an
     kern::zeit::ntp_an_setzen(zahl("ntp").is_none_or(|n| n != 0));
     if let Some(t) = zahl("touchpad") {
         kern::sys::eingabe::touchpad_setzen(t != 0 && !TOUCHPAD_GESPERRT.load(Ordering::Relaxed));
     }
-    let hg = match lesen("wallpaper") {
-        Some(w) if w.starts_with('/') => Hintergrund::Bild(w),
-        Some(w) => Hintergrund::Verlauf(w.trim().parse::<usize>().unwrap_or(0).min(VERLAEUFE.len() - 1)),
-        None => Hintergrund::Verlauf(0),
-    };
+    let hg = lesen("wallpaper").map_or_else(hintergrund_vorgabe, hintergrund_aus);
     kern::kern_abschnitt(|| *HINTERGRUND.lock().unwrap_or_else(|e| e.into_inner()) = Some(hg));
     // Uhr nach dem Ausschalten (1970) → zuletzt gesicherte Zeit
     if kern::zeit::unix() < UHR_GUELTIG_AB
-        && let Some(t) = zahl("clock")
+        // „clock“ nur als Rückfall: Ältere Versionen schrieben es, seit Z77
+        // ändert es niemand mehr
+        && let Some(t) = UHR_ABLAGE.get().and_then(|(_, lesen)| lesen()).or_else(|| zahl("clock"))
         && t >= UHR_GUELTIG_AB
     {
         kern::zeit::unix_setzen(t);
     }
+}
+
+/// Z78: automatisch sichern ein/aus; nach dem Einschalten bald zum ersten Mal.
+pub fn sicherung_automatisch_setzen(an: bool) -> bool {
+    crate::sicherung::AUTOMATISCH.store(an, Ordering::Relaxed);
+    let ok = speichern("backup_auto", if an { "1" } else { "0" });
+    crate::sicherung::automatisch_in(10);
+    ok
 }
 
 /// Internetzeit (NTP) ein/aus und speichern.
@@ -453,10 +880,35 @@ pub fn ftp_aktiv_setzen(an: bool) -> bool {
     speichern("ftp_enabled", if an { "1" } else { "0" })
 }
 
+/// Z54: zuletzt gestartete Programme (neueste zuerst, höchstens 8).
+pub fn zuletzt_benutzt() -> Vec<String> {
+    lesen("recent")
+        .map(|s| s.split(',').map(str::trim).filter(|p| !p.is_empty()).map(String::from).take(8).collect())
+        .unwrap_or_default()
+}
+
+/// Z54: Programm als zuletzt benutzt merken (schreibt nur, wenn sich die
+/// Reihenfolge ändert).
+pub fn zuletzt_merken(programm: &str) {
+    let mut v = zuletzt_benutzt();
+    if v.first().is_some_and(|p| p == programm) {
+        return;
+    }
+    v.retain(|p| p != programm);
+    v.insert(0, programm.to_string());
+    v.truncate(8);
+    let _ = speichern("recent", &v.join(","));
+}
+
 pub fn lautstaerke_setzen(v: u8) -> bool {
+    TON_PROBE.store(true, Ordering::Relaxed);
+    lautstaerke_still_setzen(v)
+}
+
+/// Z72: Lautstärke ohne Probeton (im Radio hört man sie sofort).
+pub fn lautstaerke_still_setzen(v: u8) -> bool {
     let v = v.min(10);
     LAUTSTAERKE.store(v, Ordering::Relaxed);
-    TON_PROBE.store(true, Ordering::Relaxed);
     speichern("volume", &v.to_string())
 }
 
@@ -487,6 +939,15 @@ pub fn bestwert_paare_setzen(zuege: u32) -> bool {
     speichern("best_pairs", &zuege.to_string())
 }
 
+/// Z34: kürzeste Zeit (Sekunden) im Minenfeld (0 = noch keine).
+pub fn bestzeit_minenfeld() -> u32 {
+    zahl("best_minefield").map_or(0, |v| v.clamp(0, u32::MAX as i64) as u32)
+}
+
+pub fn bestzeit_minenfeld_setzen(sekunden: u32) -> bool {
+    speichern("best_minefield", &sekunden.to_string())
+}
+
 /// Z11: kürzeste Zeit (Sekunden) bei „Solitär“ (0 = noch keine).
 pub fn bestzeit_solitaer() -> u32 {
     zahl("best_solitaire").map_or(0, |v| v.clamp(0, u32::MAX as i64) as u32)
@@ -514,6 +975,34 @@ pub fn wecker_setzen(minute: u32, an: bool) -> bool {
         && speichern("alarm_on", if an { "1" } else { "0" })
 }
 
+/// Z140: schaltbare Töne (Name in der Datei, Merker).
+const TOENE: [(&str, &AtomicBool); 3] = [
+    ("alarm_fade", &crate::toene::ANSCHWELLEN),
+    ("key_sound", &crate::toene::TASTENTON),
+    ("notify_sound", &crate::toene::HINWEISTON),
+];
+
+/// Einen der Töne umschalten (`i` in [`TOENE`]).
+pub fn ton_umschalten(i: usize) -> bool {
+    let (name, wo) = TOENE[i];
+    let an = !wo.fetch_xor(true, Ordering::Relaxed);
+    speichern(name, if an { "1" } else { "0" })
+}
+
+/// Weckton wählen, speichern und einmal vorspielen.
+pub fn weckton_setzen(i: u8) -> bool {
+    crate::toene::WECKTON.store(i.min(crate::toene::NAMEN.len() as u8 - 1), Ordering::Relaxed);
+    crate::toene::weckton_probe();
+    speichern("alarm_sound", &i.to_string())
+}
+
+/// Z133: Tage des Weckers setzen und speichern.
+pub fn wecker_tage_setzen(tage: u8) -> bool {
+    WECKER_TAGE.store(tage & 127, Ordering::Relaxed);
+    let s: String = (0..7u8).filter(|i| tage >> i & 1 != 0).map(|i| char::from(b'1' + i)).collect();
+    speichern("alarm_days", if s.is_empty() { "0" } else { &s })
+}
+
 pub fn bildschirm_aus_setzen(s: u32) -> bool {
     BILDSCHIRM_AUS.store(s, Ordering::Relaxed);
     speichern("screen_off", &s.to_string())
@@ -523,7 +1012,8 @@ pub fn native_device_registrieren() {
     static REGISTER: std::sync::Once = std::sync::Once::new();
     REGISTER.call_once(|| {
         if !kern::native_device::register(kern::native_device::Adapter {
-            read: native_device_read, write: native_device_write,
+            read: native_device_read,
+            write: native_device_write,
         }) {
             kern::sys::debug_text("Native app: device adapter was already registered");
         }
@@ -546,11 +1036,12 @@ fn native_device_read(key: u32) -> Result<i32, i32> {
         }
         device::WIFI_RSSI | device::WIFI_CHANNEL => {
             let state = kern::wlan::zustand();
-            if !state.verbunden { return Err(-5); }
+            if !state.verbunden {
+                return Err(-5);
+            }
             if key == device::WIFI_RSSI { state.rssi } else { i32::from(state.kanal) }
         }
-        device::INTERNAL_FREE_KIB | device::INTERNAL_TOTAL_KIB |
-        device::PSRAM_FREE_KIB | device::PSRAM_TOTAL_KIB => {
+        device::INTERNAL_FREE_KIB | device::INTERNAL_TOTAL_KIB | device::PSRAM_FREE_KIB | device::PSRAM_TOTAL_KIB => {
             let memory = crate::taskmanager::speicher_status().ok_or(-34)?;
             let bytes = match key {
                 device::INTERNAL_FREE_KIB => memory[0].0,
@@ -573,8 +1064,9 @@ fn native_device_write(key: u32, value: i32) -> Result<(), i32> {
             _ => return Err(-33),
         },
         device::BRIGHTNESS if (1..=10).contains(&value) => helligkeit_setzen(value as u8),
-        device::SCREEN_TIMEOUT if value >= 0 && AUS_WAHL.contains(&(value as u32)) =>
-            bildschirm_aus_setzen(value as u32),
+        device::SCREEN_TIMEOUT if value >= 0 && AUS_WAHL.contains(&(value as u32)) => {
+            bildschirm_aus_setzen(value as u32)
+        }
         #[cfg(feature = "experimental-hati-eapps")]
         device::HATI_AUTOSTART if matches!(value, 0 | 1) => hati_autostart_setzen(value == 1),
         device::REBOOT if value == 1 => {
@@ -601,26 +1093,39 @@ pub fn hintergrund() -> Hintergrund {
     // Kopie im Heap des Aufrufers (M8, wie shell::symbol)
     crate::shell::sperre_vorbereiten(&HINTERGRUND);
     kern::geschuetzt(|| HINTERGRUND.lock().unwrap_or_else(|e| e.into_inner()).clone())
-        .unwrap_or(Hintergrund::Verlauf(0))
+        .unwrap_or_else(hintergrund_vorgabe)
 }
 
-/// Vorbereitetes Hintergrundbild: halbe Bildschirmgrösse in RGB565 (Kopf:
-/// Breite, Höhe als u32 LE). 320×180 = 115 KB – die interne Partition hat
-/// nur 1 MB (bis B0); `@icon` skaliert es beim Zeichnen aus dieser Quelle.
+/// Vorbereitetes Hintergrundbild: JPEG in Bildschirmgrösse (Z113, meist unter
+/// 100 KB: Schreiben in den Flash hält das System auf). Bis 1.3 stand hier
+/// ein Rohbild halber Grösse ([`hintergrund_lesen`]); der Name bleibt, damit
+/// Sicherungen beider Fassungen passen.
 pub const HG_DATEI: &str = "/sys/settings/wallpaper.rgb";
 
-/// Bild füllend auf halbe Bildschirmgrösse bringen und speichern.
+/// Bild füllend auf Bildschirmgrösse bringen und speichern.
 pub fn hintergrund_vorbereiten(b: &kolibri::dekoder::Rgba, w: u32, h: u32) -> bool {
-    let (w, h) = (w / 2, h / 2);
-    let g = crate::shell::fuellend(b, w, h);
-    let mut d = Vec::with_capacity(8 + (w * h * 2) as usize);
-    d.extend_from_slice(&w.to_le_bytes());
-    d.extend_from_slice(&h.to_le_bytes());
-    for p in &g.px {
-        d.extend_from_slice(&kern::grafik::zu565(*p).to_le_bytes());
-    }
+    let d = kolibri::jpegschreiber::schreiben(w as u16, h as u16, 90, &mut |y, z| {
+        crate::shell::fuellend_zeile(b, w, h, y, z)
+    });
     let _ = kern::datei::ordner_erstellen(ORDNER);
     kern::datei::erstellen(HG_DATEI, &d).0 == kern::datei::OK
+}
+
+/// Das vorbereitete Hintergrundbild als JPEG (`None`: fehlt oder noch das
+/// Rohbild von früher).
+pub fn hintergrund_jpeg() -> Option<Vec<u8>> {
+    let mut info = [0u8; 40];
+    if kern::datei::info(HG_DATEI, &mut info) != kern::datei::OK {
+        return None;
+    }
+    let n = u64::from_le_bytes(info[32..40].try_into().ok()?);
+    if n > 1 << 20 {
+        return None;
+    }
+    let mut d = vec![0u8; n as usize];
+    let (c, gelesen) = kern::datei::lesen(HG_DATEI, 0, &mut d);
+    ((c == kern::datei::OK || c == kern::datei::EOF) && gelesen as usize == d.len() && d.starts_with(&[0xFF, 0xD8]))
+        .then_some(d)
 }
 
 /// Hintergrundbild in Bildschirmgrösse, RGB565 (wie der Fensterpuffer).
@@ -731,14 +1236,17 @@ pub fn hintergrund_lesen(w: u32, h: u32) -> Option<Bild565> {
 
 /// Hintergrund setzen, speichern, Desktop neu zeichnen.
 pub fn hintergrund_setzen(h: Hintergrund) -> bool {
-    let wert = match &h {
-        Hintergrund::Verlauf(i) => i.to_string(),
-        Hintergrund::Bild(p) => p.clone(),
-    };
-    kern::kern_abschnitt(|| *HINTERGRUND.lock().unwrap_or_else(|e| e.into_inner()) = Some(h.clone()));
-    let ok = speichern("wallpaper", &wert);
-    kern::sys::alle_neu_zeichnen();
+    kern::sys::vorhang(false);
+    let ok = hintergrund_merken(h);
+    crate::shell::aussehen_anwenden();
     ok
+}
+
+/// Hintergrund speichern, ohne ihn schon anzuwenden.
+fn hintergrund_merken(h: Hintergrund) -> bool {
+    let wert = hintergrund_wert(&h);
+    kern::kern_abschnitt(|| *HINTERGRUND.lock().unwrap_or_else(|e| e.into_inner()) = Some(h.clone()));
+    speichern("wallpaper", &wert)
 }
 
 /// Ist die Ersteinrichtung (P4) schon abgeschlossen?
@@ -754,6 +1262,8 @@ pub fn einrichtung_noetig() -> bool {
 
 /// Ersteinrichtung abschliessen (nicht mehr beim Start zeigen).
 pub fn einrichtung_abschliessen() -> bool {
+    // den Stil hat man eben gewählt: kein Hinweis darauf
+    speichern("hint_styles", "1");
     speichern("setup", "1")
 }
 
@@ -763,8 +1273,104 @@ pub fn uhr_setzen(utc: i64) -> bool {
     uhr_sichern()
 }
 
+/// Z77: Ablage der Uhrzeit ausserhalb der Einstellungsdatei (Firmware: NVS):
+/// (speichern, lesen). Alle 10 Minuten die ganze Datei neu zu schreiben
+/// nutzt den Flash ab und öffnet jedes Mal ein Fenster für Stromausfälle.
+pub type UhrAblage = (fn(i64) -> bool, fn() -> Option<i64>);
+static UHR_ABLAGE: std::sync::OnceLock<UhrAblage> = std::sync::OnceLock::new();
+
+pub fn uhr_ablage_setzen(a: UhrAblage) {
+    let _ = UHR_ABLAGE.set(a);
+}
+
 /// Aktuelle Zeit sichern (nur wenn gestellt).
 pub fn uhr_sichern() -> bool {
     let t = kern::zeit::unix();
-    t >= UHR_GUELTIG_AB && speichern("clock", &t.to_string())
+    t >= UHR_GUELTIG_AB
+        && match UHR_ABLAGE.get() {
+            Some((speichern, _)) => speichern(t),
+            None => speichern("clock", &t.to_string()),
+        }
+}
+
+/// Z55: Gespeicherte Anordnung des Desktops (`schluessel@spalte,zeile;…`,
+/// siehe `anordnung`); leer = keine.
+pub fn anordnung() -> String {
+    lesen("layout").unwrap_or_default()
+}
+
+/// Z55: Anordnung des Desktops speichern.
+pub fn anordnung_setzen(text: &str) -> bool {
+    speichern("layout", text)
+}
+
+/// Z125: Programme, die der Nutzer auf den Desktop gelegt oder von dort
+/// genommen hat (siehe `ordner`).
+pub fn desktop_apps() -> String {
+    lesen("desktop_apps").unwrap_or_default()
+}
+
+pub fn desktop_apps_setzen(text: &str) -> bool {
+    speichern("desktop_apps", text)
+}
+
+/// Z125: Ordner auf dem Desktop (siehe `ordner`).
+pub fn ordner() -> String {
+    lesen("folders").unwrap_or_default()
+}
+
+pub fn ordner_setzen(text: &str) -> bool {
+    speichern("folders", text)
+}
+
+/// Z58: Geräte für Wake-on-LAN (`Name=MAC;…`, siehe `wol`).
+pub fn wol() -> String {
+    lesen("wol").unwrap_or_default()
+}
+
+/// Z58: Geräte für Wake-on-LAN speichern.
+pub fn wol_setzen(text: &str) -> bool {
+    speichern("wol", text)
+}
+
+/// Z59: Feeds der Nachrichten-App (`Name=URL;…`); `None` = nie gespeichert
+/// (dann die Vorgaben).
+pub fn rss() -> Option<String> {
+    lesen("rss")
+}
+
+/// Z59: Feeds speichern.
+pub fn rss_setzen(text: &str) -> bool {
+    speichern("rss", text)
+}
+
+/// Z47: eigener Meshtastic-Knoten (`Nummer hex;langer Name;Kurzname`).
+pub fn mesh() -> Option<String> {
+    lesen("mesh")
+}
+
+/// Z47: eigenen Meshtastic-Knoten speichern.
+pub fn mesh_setzen(text: &str) -> bool {
+    speichern("mesh", text)
+}
+
+/// Z72: Sender des Internetradios (`Name=URL;…`); `None` = nie gespeichert
+/// (dann die Vorgaben).
+pub fn radio() -> Option<String> {
+    lesen("radio")
+}
+
+/// Z72: Sender speichern.
+pub fn radio_setzen(text: &str) -> bool {
+    speichern("radio", text)
+}
+
+/// Z63: laufende Schachpartie (`Stufe;Farbe w|b;FEN`).
+pub fn schach() -> Option<String> {
+    lesen("schach")
+}
+
+/// Z63: Schachpartie speichern.
+pub fn schach_setzen(text: &str) -> bool {
+    speichern("schach", text)
 }

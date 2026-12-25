@@ -2,11 +2,16 @@
 //! wird neu erzeugt und hat genau eine Lösung. Feld antippen wählt es aus,
 //! eine Ziffer aus dem Zahlenblock trägt sie ein (auch Tasten 1–9, 0 oder
 //! Rücktaste löscht, Pfeiltasten bewegen die Auswahl). Widersprüche in
-//! Zeile, Spalte oder Block sind rot, gleiche Ziffern hell markiert.
-//! „Hinweis“ trägt die richtige Ziffer ins gewählte Feld ein.
+//! Zeile, Spalte oder Block sind rot, gleiche Ziffern getönt.
+//! „Hinweis“ trägt die richtige Ziffer ins gewählte Feld ein. Z39:
+//! „Zurück“ (neben „Löschen“) nimmt die letzten Einträge der Reihe nach
+//! zurück (auch Hinweise und Löschen).
 
+use crate::ui::{self, Art, Lage, Schrift, Zeichen};
+use kern::grafik::{Ecken, Zeichner, zu565};
 use kern::sprache::t;
 use kern::sys;
+use kern::thema::{Grundart, Schleier, akzent, akzent_text, misch};
 
 // Fenster (Bildschirmkoordinaten) – Arbeitsbereich 610 × 253
 pub const FX: i32 = 10;
@@ -16,23 +21,30 @@ pub const FH: i32 = 306;
 
 /// Spielfeld (Arbeitsbereich-Koordinaten)
 pub const BX: i32 = 8;
-pub const BY: i32 = 8;
-pub const ZELLE: i32 = 26;
-/// Zahlenblock 3 × 3 rechts vom Feld
-const SX: i32 = BX + 9 * ZELLE + 16;
-const PW: i32 = 64;
-const PH: i32 = 48;
+pub const BY: i32 = 2;
+pub const ZELLE: i32 = 27;
+const SEITE: i32 = 9 * ZELLE;
+/// Rechts daneben: Zeit und Stand, Zahlenblock 3 × 3 mit den Werkzeugen,
+/// unten Stufe und Neues Spiel
+const SX: i32 = BX + SEITE + 16;
+const SW: i32 = FW - 10 - SX - 8;
+const STAND: Lage = (SX, BY, SW, 40);
+const PY: i32 = 48;
+const PW: i32 = 60;
+const PH: i32 = 44;
 const PL: i32 = 6;
-/// Knopfspalte rechts vom Zahlenblock
-const KX: i32 = SX + 3 * PW + 2 * PL + 12;
-const KW: i32 = FW - 10 - KX - 6;
-const KH: i32 = 36;
-const KL: i32 = 4;
+const BLOCK_W: i32 = 3 * PW + 2 * PL;
+/// Spalte der Werkzeuge rechts vom Zahlenblock
+const KX: i32 = SX + BLOCK_W + 12;
+const KW: i32 = SX + SW - KX;
+const UNTEN_Y: i32 = BY + SEITE - PH;
 pub const K_ZIFFER: u32 = 20;
 pub const K_LOESCHEN: u32 = 30;
 pub const K_HINWEIS: u32 = 31;
 pub const K_STUFE: u32 = 32;
 pub const K_NEU: u32 = 33;
+/// Z39: Rückgängig
+pub const K_ZURUECK: u32 = 34;
 
 /// Vorgegebene Ziffern je Stufe (Ziel; bei „Schwer“ bleiben es mehr, wenn
 /// sich keine weitere entfernen lässt, ohne dass die Lösung mehrdeutig wird)
@@ -105,6 +117,8 @@ pub struct Spiel {
     pub hinweise: u32,
     pub zustand: Zustand,
     zufall: u32,
+    /// Z39: (Feld, Ziffer vorher) je Änderung, für „Zurück“
+    verlauf: Vec<(usize, u8)>,
 }
 
 impl Spiel {
@@ -118,6 +132,7 @@ impl Spiel {
             hinweise: 0,
             zustand: Zustand::Laeuft,
             zufall: saat.max(1),
+            verlauf: Vec::new(),
         };
         s.erzeugen();
         s
@@ -210,6 +225,7 @@ impl Spiel {
         if self.zustand == Zustand::Geloest || self.vorgabe[i] || self.feld[i] == z || z > 9 {
             return false;
         }
+        self.verlauf.push((i, self.feld[i]));
         self.feld[i] = z;
         if self.frei() == 0 && self.konflikte() == 0 {
             self.zustand = Zustand::Geloest;
@@ -234,6 +250,18 @@ impl Spiel {
         self.setzen(self.loesung[i])
     }
 
+    /// Z39: letzte Änderung zurücknehmen (wählt das Feld aus); gelöst ist
+    /// gelöst.
+    pub fn rueckgaengig(&mut self) -> bool {
+        if self.zustand == Zustand::Geloest {
+            return false;
+        }
+        let Some((i, z)) = self.verlauf.pop() else { return false };
+        self.feld[i] = z;
+        self.auswahl = Some(i);
+        true
+    }
+
     /// Auswahl mit den Pfeiltasten bewegen.
     pub fn bewegen(&mut self, dx: i32, dy: i32) {
         let i = self.auswahl.unwrap_or(40) as i32;
@@ -252,22 +280,23 @@ pub fn zuletzt() -> String {
     ZULETZT.holen()
 }
 
-/// Mitte des Felds (Spalte, Zeile) bzw. eines Knopfs – für Tests.
+/// Mitte des Felds (Spalte, Zeile) im Arbeitsbereich – für Tests.
 pub fn feld_mitte(x: usize, y: usize) -> (i32, i32) {
     (BX + x as i32 * ZELLE + ZELLE / 2, BY + y as i32 * ZELLE + ZELLE / 2)
 }
 
-pub fn knopf_mitte(id: u32) -> (i32, i32) {
-    let (x, y, w, h) = knopf_lage(id);
-    (x + w / 2, y + h / 2)
-}
-
-fn knopf_lage(id: u32) -> (i32, i32, i32, i32) {
-    if (K_ZIFFER..K_ZIFFER + 9).contains(&id) {
-        let n = (id - K_ZIFFER) as i32;
-        (SX + n % 3 * (PW + PL), BY + n / 3 * (PH + PL), PW, PH)
-    } else {
-        (KX, BY + (id - K_LOESCHEN) as i32 * (KH + KL), KW, KH)
+fn knopf_lage(id: u32) -> Lage {
+    let reihe = |n: i32| PY + n * (PH + PL);
+    match id {
+        K_LOESCHEN => (KX, reihe(0), KW, PH),
+        K_ZURUECK => (KX, reihe(1), KW, PH),
+        K_HINWEIS => (KX, reihe(2), KW, PH),
+        K_STUFE => (SX, UNTEN_Y, BLOCK_W, PH),
+        K_NEU => (KX, UNTEN_Y, KW, PH),
+        _ => {
+            let n = (id - K_ZIFFER) as i32;
+            (SX + n % 3 * (PW + PL), reihe(n / 3), PW, PH)
+        }
     }
 }
 
@@ -276,96 +305,215 @@ fn feld_bei(x: i32, y: i32) -> Option<usize> {
     (x >= BX && y >= BY && fx < 9 && fy < 9).then_some((fy * 9 + fx) as usize)
 }
 
-fn text(x: i32, y: i32, s: &str, farbe: u32) {
-    sys::text((x as u32) << 16 | y as u32 & 0xFFFF, 0x3000_0000 | farbe & 0xFF_FFFF, s.as_bytes(), s.chars().count() as u32, 0);
+/// Tönung eines Felds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ton {
+    Keiner,
+    /// Zeile, Spalte oder Block der Auswahl
+    Nachbar,
+    /// dieselbe Ziffer wie in der Auswahl
+    Gleich,
+    Auswahl,
+    /// Ziffer doppelt
+    Doppelt,
 }
 
-fn rechteck(x: i32, y: i32, w: i32, h: i32, farbe: u32) {
-    sys::rechteck((x as u32) << 16 | w as u32, (y as u32) << 16 | h as u32, farbe);
+/// Farbe einer Ziffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tinte {
+    Vorgabe,
+    Eigen,
+    Falsch,
 }
 
-fn brett_zeichnen(s: &Spiel) {
-    let seite = 9 * ZELLE;
-    rechteck(BX - 2, BY - 2, seite + 3, seite + 3, 0xB4C0CC);
-    let gewaehlt = s.auswahl.map(|i| (i % 9, i / 9, s.feld[i]));
-    for i in 0..81 {
-        let (x, y) = (i % 9, i / 9);
-        let z = s.feld[i];
-        let hg = match gewaehlt {
-            Some((gx, gy, _)) if (gx, gy) == (x, y) => 0x90CAF9,
-            Some((_, _, gz)) if gz != 0 && gz == z => 0xCFE5FB,
-            Some((gx, gy, _)) if gx == x || gy == y || (gx / 3, gy / 3) == (x / 3, y / 3) => 0xEDF2F7,
-            _ => 0xFFFFFF,
-        };
-        let (x0, y0) = (BX + x as i32 * ZELLE, BY + y as i32 * ZELLE);
-        rechteck(x0, y0, ZELLE - 1, ZELLE - 1, hg);
-        if z != 0 {
-            let farbe = if s.konflikt(i) {
-                0xD32F2F
-            } else if s.vorgabe[i] {
-                0x1A2530
-            } else {
-                0x1E66D0
-            };
-            let ziffer = (b'0' + z) as char;
-            let (tx, ty) = (x0 + (ZELLE - 1) / 2 - 4, y0 + (ZELLE - 1) / 2 - 8);
-            // doppelt, um einen Pixel versetzt: kräftigere Ziffer
-            text(tx, ty, ziffer.encode_utf8(&mut [0; 4]), farbe);
-            text(tx + 1, ty, ziffer.encode_utf8(&mut [0; 4]), farbe);
-        }
-    }
-    // Blockgrenzen
-    for k in 0..4 {
-        rechteck(BX - 2 + k * 3 * ZELLE, BY - 2, 2, seite + 3, 0x30404F);
-        rechteck(BX - 2, BY - 2 + k * 3 * ZELLE, seite + 3, 2, 0x30404F);
-    }
-}
+/// Was auf einem Feld zu sehen ist: Ziffer, Tönung, Farbe.
+type Bild = (u8, Ton, Tinte);
 
-fn leiste_zeichnen(s: &Spiel, sekunden: u32) {
-    let y = BY + 3 * PH + 2 * PL + 12;
-    rechteck(SX, y, FW - 10 - SX - 6, 64, 0xE8EAEE);
-    text(SX, y, &format!("{}: {}   {} {}:{:02}", t("Level", "Stufe"), stufe_name(s.stufe), t("Time", "Zeit"), sekunden / 60, sekunden % 60), 0x10202F);
-    let frei = s.frei();
-    let (z, f) = match s.zustand {
-        Zustand::Geloest if s.hinweise == 0 => (t("Solved!", "Gelöst!").to_string(), 0x2E9E6F),
-        Zustand::Geloest => (format!("{} ({} {})", t("Solved!", "Gelöst!"), s.hinweise, t("hints", "Hinweise")), 0x2E9E6F),
-        Zustand::Laeuft if s.konflikte() > 0 => (t("Red: digit twice", "Rot: Ziffer doppelt").to_string(), 0xC62828),
-        Zustand::Laeuft => (format!("{} {frei}", t("Empty fields:", "Freie Felder:")), 0x50606F),
+fn bild(s: &Spiel, i: usize) -> Bild {
+    let (x, y, z) = (i % 9, i / 9, s.feld[i]);
+    let falsch = s.konflikt(i);
+    let ton = match s.auswahl.map(|a| (a % 9, a / 9, s.feld[a])) {
+        Some((gx, gy, _)) if (gx, gy) == (x, y) => Ton::Auswahl,
+        _ if falsch => Ton::Doppelt,
+        Some((_, _, gz)) if gz != 0 && gz == z => Ton::Gleich,
+        Some((gx, gy, _)) if gx == x || gy == y || (gx / 3, gy / 3) == (x / 3, y / 3) => Ton::Nachbar,
+        _ => Ton::Keiner,
     };
-    text(SX, y + 22, &z, f);
-    if s.auswahl.is_none() && s.zustand == Zustand::Laeuft {
-        text(SX, y + 44, t("Tap a field, then a digit", "Feld antippen, dann Ziffer"), 0x50606F);
-    }
-    ZULETZT.setzen(&format!("frei {frei}, Konflikte {}, Zeit {sekunden}, {}, {:?}", s.konflikte(), stufe_name(s.stufe), s.zustand));
+    (z, ton, if falsch { Tinte::Falsch } else if s.vorgabe[i] { Tinte::Vorgabe } else { Tinte::Eigen })
 }
 
-fn zeichnen(s: &Spiel, sekunden: u32) {
-    sys::neuzeichnen(1);
-    sys::fenster((FX as u32) << 16 | (FW - 1) as u32, (FY as u32) << 16 | (FH - 1) as u32, 0x33 << 24 | 0xE8EAEE, 0, Some("Sudoku"));
-    let stufe = format!("{}: {}", t("Level", "Stufe"), stufe_name(s.stufe));
-    let knoepfe: [(u32, String); 13] = core::array::from_fn(|i| match i {
-        0..=8 => (K_ZIFFER + i as u32, ((b'1' + i as u8) as char).to_string()),
-        9 => (K_LOESCHEN, t("Erase", "Löschen").to_string()),
-        10 => (K_HINWEIS, t("Hint", "Hinweis").to_string()),
-        11 => (K_STUFE, stufe.clone()),
-        _ => (K_NEU, t("New game", "Neues Spiel").to_string()),
+/// Radius der Ecken des Spielfelds.
+const RADIUS: i32 = 10;
+
+/// Fläche von Feld `i` zwischen den Linien (rechts und unten von jedem Feld
+/// ein Punkt, zwischen den Blöcken zwei).
+fn feld_lage(i: usize) -> Lage {
+    let kante = |k: i32| k * ZELLE + i32::from(k > 0 && k % 3 == 0);
+    let ende = |k: i32| (k + 1) * ZELLE - i32::from(k < 8);
+    let (x, y) = (i as i32 % 9, i as i32 / 9);
+    (BX + kante(x), BY + kante(y), ende(x) - kante(x), ende(y) - kante(y))
+}
+
+fn z_feld(z: &mut Zeichner<'_>, i: usize, (ziffer, ton, tinte): Bild) {
+    let f = ui::farben();
+    let alt = kern::thema::oldschool();
+    let (x0, y0, w, h) = feld_lage(i);
+    let mut ecken = Ecken::default();
+    match i {
+        _ if alt => {}
+        0 => ecken.ol = RADIUS,
+        8 => ecken.or = RADIUS,
+        80 => ecken.ur = RADIUS,
+        72 => ecken.ul = RADIUS,
+        _ => {}
+    }
+    let mut flaeche = |(c, a): Schleier| {
+        let c = zu565(c);
+        z.rund_mit(x0, y0, w, h, ecken, ((a + 4) / 8).clamp(1, 32) as u32, &|_| c);
+    };
+    flaeche(if alt { (f.flaeche, 256) } else { (0xFFFFFF, if f.dunkel { 20 } else { 168 }) });
+    match ton {
+        Ton::Keiner => {}
+        Ton::Nachbar => flaeche((akzent(), if f.dunkel { 56 } else { 26 })),
+        Ton::Gleich => flaeche((akzent(), if f.dunkel { 128 } else { 80 })),
+        Ton::Auswahl => flaeche((if tinte == Tinte::Falsch { f.rot } else { akzent() }, 256)),
+        Ton::Doppelt => flaeche((f.rot, if f.dunkel { 72 } else { 40 })),
+    }
+    if ziffer == 0 {
+        return;
+    }
+    let farbe = match tinte {
+        _ if ton == Ton::Auswahl => 0xFFFFFF,
+        Tinte::Falsch => if f.dunkel { misch(f.rot, 0xFFFFFF, 120) } else { f.rot },
+        Tinte::Vorgabe => f.text,
+        Tinte::Eigen => akzent_text(),
+    };
+    if tinte == Tinte::Falsch {
+        // auch ohne Farbe zu erkennen: Strich unter der Ziffer
+        z.rund(x0 + w / 2 - 6, y0 + h - 4, 12, 2, Ecken::default(), farbe);
+    }
+    let t = (b'0' + ziffer) as char;
+    ui::z_mitte(z, x0, y0 + h / 2, w, Schrift::Titel, t.encode_utf8(&mut [0; 4]), farbe);
+}
+
+/// Linien zwischen den Feldern, dicker zwischen den Blöcken.
+fn z_linien(z: &mut Zeichner<'_>) {
+    let f = ui::farben();
+    for k in 1..9 {
+        let (dick, a) = if k % 3 == 0 { (2, 21) } else { (1, (f.linie.1 / 8 + 1) as u32) };
+        z.schleier(BX + k * ZELLE - 1, BY, dick, SEITE, f.text, a);
+        z.schleier(BX, BY + k * ZELLE - 1, SEITE, dick, f.text, a);
+    }
+}
+
+/// Felder zeichnen, die seit `alt` anders aussehen; `ganz` = mit Grund und
+/// Linien.
+fn brett_zeichnen(s: &Spiel, alt: &mut [Option<Bild>; 81], ganz: bool) {
+    if ganz {
+        *alt = [None; 81];
+    }
+    let neu: [Bild; 81] = core::array::from_fn(|i| bild(s, i));
+    sys::malen(|z| {
+        for (i, (a, n)) in alt.iter_mut().zip(neu).enumerate() {
+            if *a == Some(n) {
+                continue;
+            }
+            if !ganz {
+                kern::fenster::grund_malen(z, feld_lage(i), Grundart::Grund);
+            }
+            *a = Some(n);
+            z_feld(z, i, n);
+        }
+        if ganz {
+            z_linien(z);
+        }
     });
-    for (id, name) in &knoepfe {
-        let (x, y, w, h) = knopf_lage(*id);
-        let ziffer = *id < K_LOESCHEN;
-        let farbe = if *id == K_NEU { 0x3A7BD5 } else { 0xFFFFFF };
-        sys::knopf((x as u32) << 16 | (w - 1) as u32, (y as u32) << 16 | (h - 1) as u32, *id, farbe);
-        let tf = if *id == K_NEU { 0xFFFFFF } else { 0x202020 };
-        let n = name.chars().count() as i32;
-        if ziffer {
-            // Ziffern gross (16 × 32)
-            sys::text(((x + (w - 16) / 2) as u32) << 16 | (y + (h - 32) / 2) as u32, 0x3100_0000 | tf, name.as_bytes(), 1, 0);
+}
+
+fn zeit_text(s: u32) -> String {
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// Zeit und Stand über dem Zahlenblock; nach dem Lösen steht hier und
+/// darunter das Ergebnis.
+fn leiste_zeichnen(s: &Spiel, sekunden: u32) {
+    let f = ui::farben();
+    let (frei, konflikte) = (s.frei(), s.konflikte());
+    ZULETZT.setzen(&format!("frei {frei}, Konflikte {konflikte}, Zeit {sekunden}, {}, {:?}", stufe_name(s.stufe), s.zustand));
+    if s.zustand == Zustand::Geloest {
+        return;
+    }
+    let zeit = zeit_text(sekunden);
+    let (stand, farbe) = if konflikte > 0 {
+        (t("Red: digit twice", "Rot: Ziffer doppelt").to_string(), if f.dunkel { misch(f.rot, 0xFFFFFF, 120) } else { f.rot })
+    } else {
+        (format!("{} {frei}", t("Empty fields:", "Freie Felder:")), f.text)
+    };
+    let (x, y, w, h) = STAND;
+    sys::malen(|z| {
+        kern::fenster::grund_malen(z, STAND, Grundart::Grund);
+        let tx = x + 84;
+        ui::z_text(z, x + 2, y + h / 2, 80, Schrift::Gross, &zeit, f.text);
+        if s.auswahl.is_none() {
+            ui::z_text(z, tx, y + 10, x + w - tx, Schrift::Text, &stand, farbe);
+            ui::z_text(z, tx, y + 29, x + w - tx, Schrift::Klein, t("Tap a field, then a digit", "Feld antippen, dann Ziffer"), f.text2);
         } else {
-            text(x + (w - n * 8) / 2, y + (h - 16) / 2, name, tf);
+            ui::z_text(z, tx, y + h / 2, x + w - tx, Schrift::Text, &stand, farbe);
+        }
+    });
+}
+
+/// Gelöst: Ergebnis statt Zahlenblock und Werkzeugen.
+fn ergebnis_zeichnen(s: &Spiel, sekunden: u32) {
+    let f = ui::farben();
+    let l = (SX, BY, SW, PY + 3 * PH + 2 * PL - BY);
+    let zeit = format!("{} {}", t("Time", "Zeit"), zeit_text(sekunden));
+    let hinweise = if s.hinweise > 0 { format!("{} {}", s.hinweise, if s.hinweise == 1 { t("hint", "Hinweis") } else { t("hints", "Hinweise") }) } else { String::new() };
+    let mitte = l.0 + l.2 / 2;
+    let y0 = l.1 + if hinweise.is_empty() { 10 } else { 0 };
+    sys::malen(|z| {
+        ui::z_schleier(z, l, 16, (f.gruen, if f.dunkel { 56 } else { 34 }));
+        ui::z_schleier(z, (mitte - 26, y0 + 18, 52, 52), 26, (f.gruen, if f.dunkel { 90 } else { 56 }));
+        ui::z_zeichen(z, mitte, y0 + 44, 30, Zeichen::SternVoll, f.gruen);
+        ui::z_mitte(z, l.0 + 8, y0 + 96, l.2 - 16, Schrift::Gross, t("Solved!", "Gelöst!"), f.text);
+        ui::z_mitte(z, l.0 + 8, y0 + 126, l.2 - 16, Schrift::Text, &zeit, f.text);
+        ui::z_mitte(z, l.0 + 8, y0 + 150, l.2 - 16, Schrift::Text, &hinweise, f.text2);
+    });
+}
+
+fn zeichnen(s: &Spiel, sekunden: u32, alt: &mut [Option<Bild>; 81]) {
+    let geloest = s.zustand == Zustand::Geloest;
+    sys::neuzeichnen(1);
+    sys::fenster_fuellend((FX, FY, FW, FH), 0xF0F0F0, "Sudoku");
+    ui::seite();
+    brett_zeichnen(s, alt, true);
+    if geloest {
+        ergebnis_zeichnen(s, sekunden);
+    } else {
+        let f = ui::farben();
+        // „KolibriOS“: Pixelschrift doppelt so gross
+        let stil = if kern::thema::oldschool() { Schrift::Riesig } else { Schrift::Gross };
+        sys::malen(|z| {
+            for n in 0..9u8 {
+                let l = knopf_lage(K_ZIFFER + u32::from(n));
+                ui::z_perle(z, l, 13, f.perle);
+                ui::z_mitte(z, l.0, l.1 + l.3 / 2, l.2, stil, ((b'1' + n) as char).encode_utf8(&mut [0; 4]), f.text);
+            }
+        });
+        for id in K_ZIFFER..K_ZIFFER + 9 {
+            ui::ziel(id, knopf_lage(id));
+        }
+        for (id, was, name) in [
+            (K_LOESCHEN, Zeichen::Radierer, t("Erase", "Löschen")),
+            (K_ZURUECK, Zeichen::Rueckgaengig, t("Undo", "Zurück")),
+            (K_HINWEIS, Zeichen::Info, t("Hint", "Hinweis")),
+        ] {
+            ui::knopf_mit(id, knopf_lage(id), Art::Normal, Some(was), name);
         }
     }
-    brett_zeichnen(s);
     leiste_zeichnen(s, sekunden);
+    ui::knopf(K_STUFE, knopf_lage(K_STUFE), Art::Normal, &format!("{}: {}", t("Level", "Stufe"), stufe_name(s.stufe)));
+    ui::knopf_mit(K_NEU, knopf_lage(K_NEU), if geloest { Art::Haupt } else { Art::Normal }, Some(Zeichen::Neustart), t("New game", "Neues Spiel"));
     sys::neuzeichnen(2);
 }
 
@@ -376,19 +524,22 @@ pub fn programm() {
     let mut s = Spiel::neu(if saat != 0 { saat } else { sys::zeitzaehler() ^ 0x2545_F491 }, stufe);
     let mut start = sys::zeitzaehler();
     let mut ende: Option<u32> = None;
+    let mut alt = [None; 81];
+    let mut gezeigt = 0;
     let sekunden = |start: u32, ende: Option<u32>| ende.unwrap_or_else(sys::zeitzaehler).wrapping_sub(start) / 100;
     sys::maske(0xC000_0027);
     loop {
         let ereignis = sys::warte_ereignis_max(50);
         let geaendert = match ereignis {
             0 => {
-                if ende.is_none() {
-                    leiste_zeichnen(&s, sekunden(start, ende));
+                if ende.is_none() && sekunden(start, ende) != gezeigt {
+                    gezeigt = sekunden(start, ende);
+                    leiste_zeichnen(&s, gezeigt);
                 }
                 false
             }
             1 => {
-                zeichnen(&s, sekunden(start, ende));
+                zeichnen(&s, sekunden(start, ende), &mut alt);
                 false
             }
             2 => {
@@ -427,13 +578,15 @@ pub fn programm() {
                 id @ K_ZIFFER..=28 => s.setzen((id - K_ZIFFER + 1) as u8),
                 K_LOESCHEN => s.setzen(0),
                 K_HINWEIS => s.hinweis(),
+                K_ZURUECK => s.rueckgaengig(),
                 id @ (K_STUFE | K_NEU) => {
                     if id == K_STUFE {
                         stufe = (stufe + 1) % 3;
                     }
                     s = Spiel::neu(sys::zeitzaehler() ^ s.zufall, stufe);
                     (start, ende) = (sys::zeitzaehler(), None);
-                    zeichnen(&s, 0);
+                    gezeigt = 0;
+                    zeichnen(&s, 0, &mut alt);
                     sys::debug_text(&format!("Sudoku: neu → {}", zuletzt()));
                     false
                 }
@@ -454,9 +607,11 @@ pub fn programm() {
         if geaendert {
             if s.zustand == Zustand::Geloest && ende.is_none() {
                 ende = Some(sys::zeitzaehler());
+                zeichnen(&s, sekunden(start, ende), &mut alt);
+            } else {
+                brett_zeichnen(&s, &mut alt, false);
+                leiste_zeichnen(&s, sekunden(start, ende));
             }
-            brett_zeichnen(&s);
-            leiste_zeichnen(&s, sekunden(start, ende));
             sys::debug_text(&format!("Sudoku: Auswahl {:?} → {}", s.auswahl, zuletzt()));
         }
     }
@@ -499,6 +654,27 @@ mod tests {
     }
 
     #[test]
+    fn zurueck_der_reihe_nach() {
+        let mut s = Spiel::neu(11, 0);
+        let i = (0..81).find(|&i| !s.vorgabe[i]).unwrap();
+        s.auswahl = Some(i);
+        assert!(s.setzen(3));
+        assert!(s.setzen(4));
+        assert!(s.setzen(0));
+        assert!(s.rueckgaengig());
+        assert_eq!(s.feld[i], 4);
+        assert!(s.rueckgaengig());
+        assert_eq!(s.feld[i], 3);
+        assert!(s.rueckgaengig());
+        assert_eq!(s.feld[i], 0);
+        assert!(!s.rueckgaengig(), "Verlauf leer");
+        // Vorgabe bleibt fest (kein Eintrag im Verlauf)
+        s.auswahl = (0..81).find(|&i| s.vorgabe[i]);
+        assert!(!s.setzen(0));
+        assert!(!s.rueckgaengig());
+    }
+
+    #[test]
     fn eintragen_konflikt_und_loesen() {
         let mut s = Spiel::neu(5, 0);
         let leer: Vec<usize> = (0..81).filter(|&i| s.feld[i] == 0).collect();
@@ -538,9 +714,27 @@ mod tests {
         assert_eq!(feld_bei(feld_mitte(4, 7).0, feld_mitte(4, 7).1), Some(7 * 9 + 4));
         assert_eq!(feld_bei(BX - 1, BY), None);
         assert_eq!(feld_bei(BX + 9 * ZELLE, BY), None);
-        let (x, y) = knopf_mitte(K_ZIFFER + 4);
-        assert_eq!((x, y), (SX + PW + PL + PW / 2, BY + PH + PL + PH / 2));
-        let (_, ky, _, kh) = knopf_lage(K_NEU);
-        assert!(ky + kh <= BY + 3 * PH + 2 * PL);
+        // Ziffer 5 in der Mitte des Zahlenblocks, nichts überlappt, alles im
+        // Arbeitsbereich
+        assert_eq!(knopf_lage(K_ZIFFER + 4), (SX + PW + PL, PY + PH + PL, PW, PH));
+        let alle: Vec<Lage> = (K_ZIFFER..K_ZIFFER + 9).chain(K_LOESCHEN..=K_ZURUECK).map(knopf_lage).collect();
+        for (i, a) in alle.iter().enumerate() {
+            assert!(a.0 >= SX && a.0 + a.2 <= 602 && a.1 + a.3 <= BY + SEITE && a.2 >= ui::FINGER && a.3 >= ui::FINGER, "{a:?}");
+            assert!(alle[..i].iter().all(|b| a.0 + a.2 + 4 <= b.0 || b.0 + b.2 + 4 <= a.0 || a.1 + a.3 + 4 <= b.1 || b.1 + b.3 + 4 <= a.1), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn feld_bilder() {
+        let mut s = Spiel::neu(5, 0);
+        let i = (0..81).find(|&i| !s.vorgabe[i]).unwrap();
+        assert_eq!(bild(&s, i), (0, Ton::Keiner, Tinte::Eigen));
+        s.auswahl = Some(i);
+        assert_eq!(bild(&s, i).1, Ton::Auswahl);
+        assert_eq!(bild(&s, i / 9 * 9 + (i + 1) % 9).1, Ton::Nachbar);
+        // Ziffer, die in der Zeile schon steht: beide rot
+        let k = (0..9).map(|k| i / 9 * 9 + k).find(|&k| s.vorgabe[k]).unwrap();
+        assert!(s.setzen(s.feld[k]));
+        assert_eq!((bild(&s, i).2, bild(&s, k)), (Tinte::Falsch, (s.feld[k], Ton::Doppelt, Tinte::Falsch)));
     }
 }

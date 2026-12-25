@@ -3,7 +3,8 @@
 //! gespeichert; ohne Netz eine verständliche Meldung. Der Abrufer liefert
 //! feste Open-Meteo-Antworten (kein Netz im Test).
 use desktop::gesten::Gesten;
-use desktop::tastatur::{HOEHE, sondertaste, tastenmitte};
+use desktop::tastatur::{sondertaste, tastenmitte};
+use desktop::wetter::{K_NAECHSTER, K_NEU, K_ORT, K_TAG, K_TREFFER, K_VORIGER, K_WLAN, K_ZURUECK};
 use kern::{KernAlloc, sys};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,6 +16,28 @@ static A: KernAlloc = KernAlloc;
 static NETZ: AtomicBool = AtomicBool::new(true);
 /// Anfragen an die Ortssuche (leere Suche darf keine stellen)
 static SUCHEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Z118: Stunden für vier Tage (der fünfte kommt ohne) wie von Open-Meteo:
+/// nachmittags am wärmsten, gegen Abend Regen, nachts klar.
+fn stunden() -> String {
+    let (mut zeit, mut temp, mut code, mut regen, mut hell) = (vec![], vec![], vec![], vec![], vec![]);
+    for (tag, (min, max)) in [(1.2, 6.1), (-0.4, 5.0), (-2.0, 7.9), (-3.5, 1.0)].into_iter().enumerate() {
+        for h in 0..24 {
+            zeit.push(format!("\"2026-11-{}T{h:02}:00\"", 25 + tag));
+            let hoch: f64 = 0.5 - 0.5 * ((f64::from(h) - 3.0) / 24.0 * std::f64::consts::TAU).cos();
+            temp.push(format!("{:.1}", min + (max - min) * hoch));
+            let nass = if (13..21).contains(&h) { 90 - 15 * (17i32 - h).abs() } else { 0 };
+            regen.push(nass.to_string());
+            code.push(if nass > 40 { 61 } else if h > 9 { 2 } else { 0 }.to_string());
+            hell.push(u8::from((8..17).contains(&h)).to_string());
+        }
+    }
+    let l = |v: Vec<String>| v.join(",");
+    format!(r#""hourly":{{"time":[{}],"temperature_2m":[{}],"weather_code":[{}],"precipitation_probability":[{}],"is_day":[{}]}}"#, l(zeit), l(temp), l(code), l(regen), l(hell))
+}
+
+/// Geladene Vorhersagen
+static VORHERSAGEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 struct Fest;
 impl kern::abruf::Abrufer for Fest {
@@ -33,7 +56,9 @@ impl kern::abruf::Abrufer for Fest {
         }
         if url.contains("api.open-meteo.com/v1/forecast") {
             assert!(url.contains("latitude=47.3667") && url.contains("longitude=8.5500"), "Vorhersage: {url}");
-            return Ok((200, r#"{"current":{"temperature_2m":4.6,"relative_humidity_2m":81,"weather_code":61,"wind_speed_10m":12.3},"daily":{"time":["2026-11-25","2026-11-26","2026-11-27","2026-11-28","2026-11-29"],"weather_code":[61,3,0,71,95],"temperature_2m_max":[6.1,5.0,7.9,1.0,9.4],"temperature_2m_min":[1.2,-0.4,-2.0,-3.5,4.0]}}"#.into()));
+            assert!(url.contains("&hourly="), "mit Stunden: {url}");
+            VORHERSAGEN.fetch_add(1, Ordering::SeqCst);
+            return Ok((200, r#"{HOURLY,"current":{"time":"2026-11-25T14:30","temperature_2m":4.6,"relative_humidity_2m":81,"weather_code":61,"wind_speed_10m":12.3},"daily":{"time":["2026-11-25","2026-11-26","2026-11-27","2026-11-28","2026-11-29"],"weather_code":[61,3,0,71,95],"temperature_2m_max":[6.1,5.0,7.9,1.0,9.4],"temperature_2m_min":[1.2,-0.4,-2.0,-3.5,4.0]}}"#.replace("HOURLY", &stunden())));
         }
         Ok((404, String::new()))
     }
@@ -110,10 +135,7 @@ fn wetter_per_touch() {
     let pid = kern::starte_name("wetter").unwrap();
     bis(|| sys::tastatur_soll().0, "Suchfeld mit Tastatur");
     std::thread::sleep(Duration::from_millis(300));
-    let oben = match sys::tastatur_soll().1 {
-        Some(c) if c.y1 > 360 - desktop::shell::LEISTE_H - HOEHE => (c.y1 + 2).min(360 - HOEHE),
-        _ => 360 - desktop::shell::LEISTE_H - HOEHE,
-    };
+    let oben = desktop::tastatur::oben();
     for c in "zuerich".chars() {
         let (_, x, y) = tastenmitte(c, 640).unwrap();
         tipp(&mut g, &mut t, x, oben + y);
@@ -124,10 +146,21 @@ fn wetter_per_touch() {
     bis(|| titel_da("Weather") && !sys::tastatur_soll().0, "Trefferliste");
     std::thread::sleep(Duration::from_millis(400));
     foto("q2_treffer");
-    // erster Treffer (Fenster 20,8 + Arbeitsbereich 5,48; Zeile 32..72)
-    tipp(&mut g, &mut t, 20 + 5 + 200, 8 + 48 + 32 + 20);
+    // erster Treffer
+    let knopf = |id: u32| desktop::ui::knopf_holen("wetter", id).unwrap_or_else(|| panic!("Knopf {id}"));
+    let (x, y) = knopf(K_TREFFER);
+    tipp(&mut g, &mut t, x, y);
     std::thread::sleep(Duration::from_millis(600));
     foto("q2_wetter");
+    // Z163: ein Fühler im Raum – seine Werte stehen rechts und gehen wieder
+    let ohne = sys::foto().2;
+    let raum = |z: i32, p: u32| desktop::fuehler::setzen(Some(desktop::fuehler::Messung { zehntelgrad: z, prozent: p }));
+    raum(214, 48);
+    bis(|| sys::foto().2 != ohne, "Werte im Raum");
+    foto("z163_raum");
+    desktop::fuehler::setzen(None);
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(desktop::ui::knopf_mitte("wetter", K_ORT).is_some());
     if std::env::var_os("Q2_AUTOPILOT_NEU").is_some() {
         // Board: 8 s auf die Vorhersage warten, dann Foto
         let foto_s = (BOARD_MS.fetch_add(20_000, Ordering::SeqCst) + 8000) / 1000;
@@ -139,19 +172,46 @@ fn wetter_per_touch() {
     let ort = desktop::konfig::wetter_ort().expect("Ort gespeichert");
     assert_eq!(ort.name, "Zürich, Schweiz");
 
-    // Trefferliste verlassen mit „Zurück“ (Review Q4): Knopf „Ort“
-    // (Arbeitsbereich 354..464 × 4..36), suchen, Zurück (470..580 × 0..28)
-    // → wieder die Wetteranzeige wie vorher, Ort unverändert
+    // Z118: Tipp auf einen Tag zeigt seinen Verlauf, die Pfeile und Wischen
+    // blättern, Zurück führt in die Übersicht
+    let gibt = |id: u32| desktop::ui::knopf_mitte("wetter", id).is_some();
+    let (x, y) = knopf(K_TAG);
+    tipp(&mut g, &mut t, x, y);
+    bis(|| gibt(K_NAECHSTER), "Verlauf von heute");
+    assert!(!gibt(K_VORIGER) && !gibt(K_ORT), "heute ist der erste Tag");
+    foto("z118_verlauf");
+    let (x, y) = knopf(K_NAECHSTER);
+    tipp(&mut g, &mut t, x, y);
+    bis(|| gibt(K_VORIGER), "nächster Tag");
+    foto("z118_morgen");
+    // nach links wischen: noch einen weiter, dann ist beim vierten Schluss
+    // (für den fünften fehlen die Stunden)
+    for _ in 0..3 {
+        for i in 0..=12 {
+            g.schritt(t, [Some((500 - i * 25, 200)), None]);
+            t += 16;
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        g.schritt(t, [None, None]);
+        t += 600;
+        std::thread::sleep(Duration::from_millis(700));
+    }
+    assert!(gibt(K_VORIGER) && !gibt(K_NAECHSTER), "beim letzten Tag mit Stunden");
+    let (x, y) = knopf(K_ZURUECK);
+    tipp(&mut g, &mut t, x, y);
+    bis(|| gibt(K_ORT), "wieder die Übersicht");
+    assert!(gibt(K_TAG + 3) && !gibt(K_TAG + 4), "nur Tage mit Stunden");
+
+    // Trefferliste verlassen mit „Zurück“ (Review Q4): Knopf „Ort“, suchen,
+    // Zurück → wieder die Wetteranzeige wie vorher, Ort unverändert
     let fenster = |px: &[u32]| -> Vec<u32> { (8..308).flat_map(|y| px[y * 640 + 20..y * 640 + 620].to_vec()).collect() };
     std::thread::sleep(Duration::from_millis(300));
     let vorher = fenster(&sys::foto().2);
-    tipp(&mut g, &mut t, 25 + 354 + 55, 56 + 4 + 16);
+    let (x, y) = knopf(K_ORT);
+    tipp(&mut g, &mut t, x, y);
     bis(|| sys::tastatur_soll().0, "Suchfeld mit Tastatur (2)");
     std::thread::sleep(Duration::from_millis(300));
-    let oben = match sys::tastatur_soll().1 {
-        Some(c) if c.y1 > 360 - desktop::shell::LEISTE_H - HOEHE => (c.y1 + 2).min(360 - HOEHE),
-        _ => 360 - desktop::shell::LEISTE_H - HOEHE,
-    };
+    let oben = desktop::tastatur::oben();
     for c in "zuerich".chars() {
         let (_, x, y) = tastenmitte(c, 640).unwrap();
         tipp(&mut g, &mut t, x, oben + y);
@@ -163,7 +223,8 @@ fn wetter_per_touch() {
     let liste = fenster(&sys::foto().2);
     assert_ne!(liste, vorher, "Trefferliste sichtbar");
     foto("q2_treffer_zurueck");
-    tipp(&mut g, &mut t, 25 + 470 + 55, 56 + 14);
+    let (x, y) = knopf(K_ZURUECK);
+    tipp(&mut g, &mut t, x, y);
     std::thread::sleep(Duration::from_millis(400));
     assert!(fenster(&sys::foto().2) == vorher, "nach Zurück wieder die Wetteranzeige");
     assert_eq!(desktop::konfig::wetter_ort().map(|o| o.name), Some("Zürich, Schweiz".to_string()));
@@ -171,38 +232,114 @@ fn wetter_per_touch() {
     // Review 19.12. (Z16): leere Suche (nur Eingabe) fragt den Dienst nicht –
     // der Eingabedialog nimmt sie gar nicht an
     let anfragen = SUCHEN.load(Ordering::SeqCst);
-    tipp(&mut g, &mut t, 25 + 354 + 55, 56 + 4 + 16);
+    let (x, y) = knopf(K_ORT);
+    tipp(&mut g, &mut t, x, y);
     bis(|| sys::tastatur_soll().0, "Suchfeld mit Tastatur (3)");
     std::thread::sleep(Duration::from_millis(300));
-    let oben = match sys::tastatur_soll().1 {
-        Some(c) if c.y1 > 360 - desktop::shell::LEISTE_H - HOEHE => (c.y1 + 2).min(360 - HOEHE),
-        _ => 360 - desktop::shell::LEISTE_H - HOEHE,
-    };
+    let oben = desktop::tastatur::oben();
     let (x, y) = sondertaste("enter", 640);
     tipp(&mut g, &mut t, x, oben + y);
     std::thread::sleep(Duration::from_millis(400));
     assert!(titel_da("Search place"), "Eingabe bei leerem Feld: Dialog bleibt offen");
     assert_eq!(SUCHEN.load(Ordering::SeqCst), anfragen, "leere Suche ohne Anfrage");
-    // „Abbrechen“ (Arbeitsbereich 476..586 × 3..45 des Dialogs)
-    let (dx, dy) = kern::fenster::mit_welt(|w| {
-        w.stapel.iter().find_map(|&s| {
-            let fe = w.slots[s].as_ref()?.fenster.as_ref()?;
-            (fe.titel == "Search place").then(|| (fe.x, fe.y))
-        })
-    })
-    .expect("Suchdialog");
-    tipp(&mut g, &mut t, dx + 5 + 531, dy + 48 + 24);
+    // „Abbrechen“
+    let (x, y) = knopf(3);
+    tipp(&mut g, &mut t, x, y);
     bis(|| !titel_da("Search place") && !sys::tastatur_soll().0, "Suche abgebrochen");
     assert_eq!(desktop::konfig::wetter_ort().map(|o| o.name), Some("Zürich, Schweiz".to_string()));
     kern::zwangsbeenden(pid, 2000);
     bis(|| !titel_da("Weather"), "Wetter zu");
 
-    // Neustart: Ort aus den Einstellungen, ohne Netz → Meldung
+    // Neustart: Ort aus den Einstellungen, ohne Netz → der letzte Stand
+    // bleibt sichtbar, daneben steht, dass das WLAN fehlt (Z124)
     NETZ.store(false, Ordering::SeqCst);
     let pid = kern::starte_name("wetter").unwrap();
     bis(|| titel_da("Weather"), "Wetter offen");
     std::thread::sleep(Duration::from_millis(800));
-    foto("q2_ohne_wlan");
+    assert!(gibt(K_TAG) && !gibt(K_WLAN), "letzter Stand mit Verlauf");
+    foto("z124_letzter_stand");
     kern::zwangsbeenden(pid, 2000);
+    bis(|| !titel_da("Weather"), "Wetter zu (2)");
+
+    // Ort ohne letzten Stand: Hinweis mit Knopf zum WLAN
+    desktop::konfig::wetter_ort_setzen(&desktop::wetter::Ort { name: "Zürich Nord".into(), ..ort });
+    let pid = kern::starte_name("wetter").unwrap();
+    bis(|| gibt(K_WLAN), "Hinweis mit Knopf");
+    assert!(!gibt(K_TAG));
+    foto("q2_ohne_wlan");
+    let (x, y) = knopf(K_WLAN);
+    tipp(&mut g, &mut t, x, y);
+    bis(|| kern::liste().iter().any(|p| p.name == "einstellungen"), "Einstellungen offen");
+    std::thread::sleep(Duration::from_millis(400));
+    let e = kern::liste().iter().find(|p| p.name == "einstellungen").unwrap().pid;
+    kern::zwangsbeenden(e, 2000);
+
+    // das WLAN kommt: die Vorhersage lädt ohne weiteres Zutun
+    let sim = kern::wlan::Simulation::neu(vec![(
+        kern::wlan::Netz { ssid: "Test".into(), rssi: -50, kanal: 6, sicherheit: kern::wlan::Sicherheit::Wpa2, ax: false },
+        "geheim123".into(),
+    )]);
+    assert!(kern::wlan::treiber_setzen(Box::new(sim)));
+    NETZ.store(true, Ordering::SeqCst);
+    kern::wlan::verbinden("Test", "geheim123", false).unwrap();
+    let t0 = Instant::now();
+    bis(
+        || {
+            let _ = kern::wlan::wache(t0.elapsed().as_millis() as u64);
+            gibt(K_TAG)
+        },
+        "Vorhersage nach dem Verbinden",
+    );
+    assert!(!gibt(K_WLAN));
+
+    // Das WLAN fällt aus, während das Wetter offen ist, „Neu laden“ geht
+    // daneben – und es lädt von selbst, sobald das WLAN wieder da ist
+    NETZ.store(false, Ordering::SeqCst);
+    kern::wlan::trennen();
+    std::thread::sleep(Duration::from_millis(1500));
+    let (x, y) = knopf(K_NEU);
+    tipp(&mut g, &mut t, x, y);
+    std::thread::sleep(Duration::from_millis(1200));
+    let bisher = VORHERSAGEN.load(Ordering::SeqCst);
+    NETZ.store(true, Ordering::SeqCst);
+    kern::wlan::verbinden("Test", "geheim123", false).unwrap();
+    bis(
+        || {
+            let _ = kern::wlan::wache(t0.elapsed().as_millis() as u64);
+            VORHERSAGEN.load(Ordering::SeqCst) > bisher
+        },
+        "lädt nach dem Ausfall von selbst",
+    );
+
+    // Z128: das grosse Symbol bewegt sich, alles andere steht; ohne
+    // „Animationen“ steht auch das Symbol
+    std::thread::sleep(Duration::from_millis(600));
+    let bewegt = || -> (usize, usize) {
+        let (a, b) = (sys::foto().2, { std::thread::sleep(Duration::from_millis(400)); sys::foto().2 });
+        let anders = (0..a.len()).filter(|&i| a[i] != b[i] && i / 640 < 310).map(|i| (43..127).contains(&(i % 640)) && (88..182).contains(&(i / 640)));
+        anders.fold((0, 0), |(im, sonst), drin| if drin { (im + 1, sonst) } else { (im, sonst + 1) })
+    };
+    assert_eq!(bewegt(), (0, 0), "ohne Animationen steht alles");
+    kern::fenster::BEWEGUNG.store(true, Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(1200));
+    let (im, sonst) = bewegt();
+    kern::fenster::BEWEGUNG.store(false, Ordering::Relaxed);
+    assert!(im > 100 && sonst == 0, "Bewegung nur im Symbol: {im} Punkte darin, {sonst} daneben");
+    kern::zwangsbeenden(pid, 2000);
+
+    // alle Arten zu festen Zeiten, die letzten vier Spalten nachts
+    let arten = [(0, false), (2, false), (3, false), (45, false), (51, false), (61, false), (71, false), (95, false), (0, true), (2, true), (61, true)];
+    let (sb, zeiten) = (72, [None, Some(0.1), Some(1.3), Some(2.7)]);
+    let (w, h) = (sb * arten.len(), sb * zeiten.len());
+    let mut p = kern::grafik::Puffer::neu(w, h, 0xDCE9F8);
+    for (j, zeit) in zeiten.into_iter().enumerate() {
+        for (i, (code, nacht)) in arten.into_iter().enumerate() {
+            let l = ((i * sb) as i32 + 4, (j * sb) as i32 + 4, 64);
+            desktop::wetterbild::malen(&mut kern::grafik::Zeichner::neu(&mut p), l, code, nacht, zeit);
+        }
+    }
+    let px: Vec<u32> = p.px.iter().map(|&c| kern::grafik::von565(c)).collect();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
+    desktop::bild_schreiben(&dir.join("z128_arten.png"), &spatz::image::encode_png(w, h, &px));
     let _ = std::fs::remove_dir_all(&wurzel);
 }

@@ -110,6 +110,19 @@ pub struct Netz {
     pub ax: bool,
 }
 
+/// Z88: Bis dahin (`zeit::nanos`, in 0,1 s) soll das Signal frisch sein.
+static SCHNELL_BIS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Das Signal in den nächsten zwei Sekunden öfter abfragen (WLAN-Karte).
+pub fn signal_schnell() {
+    SCHNELL_BIS.store((crate::zeit::nanos() / 100_000_000) as u32 + 20, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Für den Treiber: höchstens so alt (ms) darf [`Zustand::rssi`] sein.
+pub fn signal_alter_ms() -> u32 {
+    if ((crate::zeit::nanos() / 100_000_000) as u32) < SCHNELL_BIS.load(core::sync::atomic::Ordering::Relaxed) { 350 } else { 3000 }
+}
+
 /// Signalstärke in Balken 0..=4.
 pub fn balken(rssi: i32) -> u8 {
     match rssi {
@@ -274,13 +287,7 @@ pub fn verbunden_mit() -> Option<String> {
 /// Läuft gerade ein Verbindungsaufbau, wird erst dessen Ende abgewartet
 /// (höchstens 15 s) – der Funkteil lehnt eine Suche währenddessen ab.
 fn suchen_innen() -> Result<Vec<Netz>, i32> {
-    let t = treiber().ok_or(-1)?;
-    let start = std::time::Instant::now();
-    while zustand().verbindet && start.elapsed() < std::time::Duration::from_secs(15) {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
-    let _b = crate::kern_abschnitt(|| BETRIEB.lock().unwrap_or_else(|e| e.into_inner()));
-    let mut n = t.suchen()?;
+    let mut n = suchen_roh()?;
     n.retain(|x| !x.ssid.is_empty());
     n.sort_by(|a, b| b.rssi.cmp(&a.rssi));
     let mut gesehen: Vec<String> = Vec::new();
@@ -505,6 +512,8 @@ pub fn wache(jetzt_ms: u64) -> Vec<Ereignis> {
 pub struct Simulation {
     netze: Vec<(Netz, String)>,
     innen: Mutex<SimInnen>,
+    /// So lange braucht eine Suche (am Gerät einige Sekunden).
+    suchdauer: std::time::Duration,
 }
 
 #[derive(Default)]
@@ -521,7 +530,12 @@ struct SimInnen {
 impl Simulation {
     /// `netze`: (Netz, Passwort).
     pub fn neu(netze: Vec<(Netz, String)>) -> Simulation {
-        Simulation { netze, innen: Mutex::new(SimInnen::default()) }
+        Simulation { netze, innen: Mutex::new(SimInnen::default()), suchdauer: std::time::Duration::ZERO }
+    }
+
+    /// Z95: mit einer Suche, die dauert wie am Gerät.
+    pub fn mit_suchdauer(self, suchdauer: std::time::Duration) -> Simulation {
+        Simulation { suchdauer, ..self }
     }
 
     /// Mit gespeicherten bekannten Netzen (wie nach einem Neustart).
@@ -584,6 +598,7 @@ impl Treiber for Simulation {
 
     fn suchen(&self) -> Result<Vec<Netz>, i32> {
         self.sperre().suchen_zahl += 1;
+        std::thread::sleep(self.suchdauer);
         Ok(self.netze.iter().map(|(n, _)| n.clone()).collect())
     }
 
@@ -614,7 +629,72 @@ impl Treiber for Simulation {
     }
 }
 
+/// Alle Funde des Funkteils, ungefiltert (auch versteckte Netze und jeder
+/// Zugangspunkt einzeln) – für die WLAN-Analyse (Z45).
+fn suchen_roh() -> Result<Vec<Netz>, i32> {
+    let t = treiber().ok_or(-1)?;
+    let start = std::time::Instant::now();
+    while zustand().verbindet && start.elapsed() < std::time::Duration::from_secs(15) {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let _b = crate::kern_abschnitt(|| BETRIEB.lock().unwrap_or_else(|e| e.into_inner()));
+    t.suchen()
+}
+
 // ---- Öffentliche Einstiege: geschützt (Zwangsbeenden, A6)
+
+/// [`suchen_roh`] im geschützten Abschnitt: alle Funde, nicht nach Namen
+/// zusammengefasst (Z45 WLAN-Analyse).
+pub fn suchen_alle() -> Result<Vec<Netz>, i32> {
+    crate::geschuetzt(|| suchen_roh())
+}
+
+/// Suche im Hintergrund: Nummer der laufenden oder letzten, läuft sie noch,
+/// und was sie fand.
+struct Hintergrund {
+    nr: u32,
+    laeuft: bool,
+    fund: Option<Result<Vec<Netz>, i32>>,
+}
+
+static HINTERGRUND: Mutex<Hintergrund> = Mutex::new(Hintergrund { nr: 0, laeuft: false, fund: None });
+
+/// Z95: Suche beginnen, ohne zu warten; das Ergebnis holt [`suche_ergebnis`]
+/// mit der gelieferten Nummer. Sie läuft in einem Faden des Systems, nicht des
+/// Programms: Schliesst man es mitten darin, ist sein Speicher sofort frei
+/// (Einstellungen: 6 MB – der Browser fände sonst keinen Platz).
+pub fn suche_beginnen() -> u32 {
+    let sperren = || HINTERGRUND.lock().unwrap_or_else(|e| e.into_inner());
+    let arbeit = move || {
+        let r = suchen_innen();
+        let mut h = sperren();
+        (h.laeuft, h.fund) = (false, Some(r));
+    };
+    crate::kern_abschnitt(|| {
+        let mut h = sperren();
+        if h.laeuft {
+            return h.nr;
+        }
+        (h.nr, h.laeuft, h.fund) = (h.nr.wrapping_add(1).max(1), true, None);
+        let nr = h.nr;
+        drop(h);
+        if std::thread::Builder::new().name("wlansuche".into()).stack_size(8 * 1024).spawn(arbeit).is_err() {
+            // kein Platz für den Faden: hier suchen
+            arbeit();
+        }
+        nr
+    })
+}
+
+/// Ergebnis der Suche `nr` im Heap des Aufrufers; None = läuft noch. Eine
+/// inzwischen von anderer Seite begonnene Suche liefert dasselbe.
+pub fn suche_ergebnis(nr: u32) -> Option<Result<Vec<Netz>, i32>> {
+    let fund = crate::kern_abschnitt(|| {
+        let h = HINTERGRUND.lock().unwrap_or_else(|e| e.into_inner());
+        if h.laeuft || nr == 0 { None } else { h.fund.clone() }
+    });
+    fund.map(crate::prozess::ins_programm)
+}
 
 /// [`suchen_innen`] im geschützten Abschnitt (`BETRIEB` und Treiber).
 pub fn suchen() -> Result<Vec<Netz>, i32> {

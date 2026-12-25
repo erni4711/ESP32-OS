@@ -1,10 +1,11 @@
 //! Schlange per Touch (PC): Tipp vor den Kopf startet, Wisch nach oben
 //! lenkt, Tipp links neben den Kopf biegt ab, Pause hält an, Weiter, gegen
-//! den linken Rand → vorbei,
-//! Bildschirmfoto, Neues Spiel.
+//! den linken Rand → vorbei, Bildschirmfoto, „Nochmal“ auf der Karte. Dann
+//! das Steuerkreuz: lenkt beim Aufsetzen und beim Hinüberrutschen, ohne den
+//! Finger zu heben; „Neu“ mitten im Lauf.
 
 use desktop::gesten::Gesten;
-use desktop::schlange::{FX, FY, K_NEU, K_PAUSE, feld_mitte, knopf_mitte, zuletzt};
+use desktop::schlange::{FX, FY, K_NEU, K_PAUSE, Richtung, feld_mitte, kreuz_mitte, zuletzt};
 use kern::{KernAlloc, sys};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -34,6 +35,24 @@ fn tippen(g: &mut Gesten, t: &mut u64, (x, y): (i32, i32)) {
     *t += 100;
     g.schritt(*t, [None, None]);
     *t += 600;
+}
+
+/// Alle Knöpfe mit der Kennung `id` (Bildschirm-Mitte), zuletzt der auf der
+/// Karte über dem Spielfeld.
+fn knoepfe(programm: &str, id: u32) -> Vec<(i32, i32)> {
+    let pids: Vec<u32> = kern::liste().iter().filter(|p| p.name == programm && !p.endet).map(|p| p.pid).collect();
+    kern::kern_abschnitt(|| {
+        kern::fenster::mit_welt(|w| {
+            let f = w.slots.iter().flatten().filter(|s| pids.contains(&s.pid)).find_map(|s| s.fenster.as_ref());
+            f.map_or(Vec::new(), |f| f.knoepfe.iter().filter(|k| !k.system && k.id == id).map(|k| (f.x + k.x + k.w / 2, f.y + k.y + k.h / 2)).collect())
+        })
+    })
+}
+
+/// Tipp auf den letzten Knopf mit der Kennung `id`.
+fn knopf(g: &mut Gesten, t: &mut u64, id: u32) {
+    let (x, y) = *knoepfe("schlange", id).last().unwrap_or_else(|| panic!("kein Knopf {id}"));
+    tippen(g, t, (x - AX, y - AY));
 }
 
 /// Schneller Wisch über 90 px nach (dx, dy) ab (x, y).
@@ -87,12 +106,13 @@ fn schlange_tippen_wischen_pause() {
     bis(|| kopf().0 < x_oben, "nach links");
     let y_links = kopf().1;
     // Pause: der Kopf bleibt stehen
-    tippen(&mut g, &mut t, knopf_mitte(K_PAUSE));
+    knopf(&mut g, &mut t, K_PAUSE);
     bis(|| zuletzt().contains("Pause"), "Pause");
     let stand = kopf();
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(kopf(), stand, "steht in der Pause");
-    tippen(&mut g, &mut t, knopf_mitte(K_PAUSE));
+    bis(|| knoepfe("schlange", K_PAUSE).len() == 2, "„Weiter“ auf der Karte");
+    knopf(&mut g, &mut t, K_PAUSE);
     // weiter nach links bis an den Rand → vorbei
     bis(|| zuletzt().contains("Vorbei"), "Rand links");
     assert_eq!(kopf(), (0, y_links), "am linken Rand: {}", zuletzt());
@@ -100,7 +120,28 @@ fn schlange_tippen_wischen_pause() {
     let (w, h, px) = sys::foto();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
     desktop::bild_schreiben(&dir.join("schlange.png"), &spatz::image::encode_png(w, h, &px));
-    tippen(&mut g, &mut t, knopf_mitte(K_NEU));
+    bis(|| knoepfe("schlange", K_NEU).len() == 2, "„Nochmal“ auf der Karte");
+    knopf(&mut g, &mut t, K_NEU);
     bis(|| zuletzt().contains("Bereit") && zuletzt().starts_with("Laenge 3"), "neues Spiel");
+    bis(|| knoepfe("schlange", K_NEU).len() == 1, "Karte weg");
+
+    // Steuerkreuz: Aufsetzen auf „hoch“ startet und lenkt sofort
+    let (kx, ky) = kopf();
+    let mut finger = |r: Richtung| {
+        let (x, y) = kreuz_mitte(r);
+        g.schritt(t, [Some((AX + x, AY + y)), None]);
+        t += 50;
+    };
+    finger(Richtung::Hoch);
+    bis(|| kopf().1 < ky, "Kreuz: nach oben, Finger liegt noch");
+    // auf „links“ rutschen, ohne loszulassen
+    finger(Richtung::Links);
+    bis(|| kopf().0 < kx, "Kreuz: nach links");
+    g.schritt(t, [None, None]);
+    t += 600;
+    assert!(zuletzt().contains("Laeuft"), "{}", zuletzt());
+    // „Neu“ mitten im Lauf
+    knopf(&mut g, &mut t, K_NEU);
+    bis(|| zuletzt().contains("Bereit"), "Neu im Lauf");
     eprintln!("Schlange: {}", zuletzt());
 }

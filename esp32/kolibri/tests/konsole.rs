@@ -70,6 +70,7 @@ fn shell_in_der_konsole() {
     std::fs::create_dir_all(sysdir.join("ordner")).unwrap();
     std::fs::write(sysdir.join("a.txt"), b"Hallo").unwrap();
     std::fs::write(sysdir.join("b.txt"), b"Welt!!").unwrap();
+    kern::thema::STIL.store(kern::thema::OLDSCHOOL, std::sync::atomic::Ordering::Relaxed);
     kern::init(&kern::PC, kolibri::PROGRAMME);
     kern::fenster::bildschirm(640, 360);
     kern::skin::anwenden(kern::skin::STANDARD, 2).unwrap();

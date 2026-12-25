@@ -125,20 +125,32 @@ pub struct LevelDef {
     pub defs: Vec<Def>,
 }
 
-/// Eingebaute Kapitel in Spielreihenfolge: (Name, Leveltext).
-pub const LEVELS: [(&str, &str); 8] = [
-    ("DER KÜCHENTISCH", include_str!("../levels/level1.txt")),
-    ("DER HERD", include_str!("../levels/level2_herd.txt")),
-    ("IM KÜHLSCHRANK", include_str!("../levels/level3_kuehlschrank.txt")),
-    ("DIE KÜHLSCHRANKTÜR", include_str!("../levels/level4_kuehlschranktuer.txt")),
-    ("DAS GEFRIERFACH", include_str!("../levels/level5_gefrierfach.txt")),
-    ("DIE EISHÖHLE", include_str!("../levels/level6_eishoehle.txt")),
-    ("AUF DEM KÜHLSCHRANK", include_str!("../levels/level7_kuehlschrankdach.txt")),
-    ("DAS DESSERT-BUFFET", include_str!("../levels/level8_buffet.txt")),
+/// Eingebaute Kapitel in Spielreihenfolge.
+pub const LEVELS: [&str; 8] = [
+    "DER KÜCHENTISCH",
+    "DER HERD",
+    "IM KÜHLSCHRANK",
+    "DIE KÜHLSCHRANKTÜR",
+    "DAS GEFRIERFACH",
+    "DIE EISHÖHLE",
+    "AUF DEM KÜHLSCHRANK",
+    "DAS DESSERT-BUFFET",
 ];
+const LEVELS_EN: [&str; 8] =
+    ["THE KITCHEN TABLE", "THE STOVE", "IN THE FRIDGE", "THE FRIDGE DOOR", "THE FREEZER", "THE ICE CAVE", "ON TOP OF THE FRIDGE", "THE DESSERT BUFFET"];
 
-/// Das erste Level (für Tests).
-pub const BUILTIN: &str = LEVELS[0].1;
+/// Name von Kapitel `i` in der gewählten Sprache.
+pub fn name(i: usize) -> &'static str {
+    crate::sprache::t(LEVELS_EN[i], LEVELS[i])
+}
+
+// `GEPACKT`: je Kapitel der Text ohne Kommentare (`packen::eingebaut`)
+include!(concat!(env!("OUT_DIR"), "/levels.rs"));
+
+/// Leveltext von Kapitel `i`.
+pub fn text(i: usize) -> String {
+    crate::packen::eingebaut(GEPACKT[i]).and_then(|v| String::from_utf8(v).ok()).expect("eingebautes Level ist gültig")
+}
 
 struct Args<'a> {
     parts: Vec<&'a str>,
@@ -271,7 +283,10 @@ pub fn parse(text: &str) -> Result<LevelDef, String> {
                     rest = rest.trim_start();
                     rest = &rest[rest.find(char::is_whitespace).unwrap_or(rest.len())..];
                 }
-                Def::Hint { pos: a.v3(1)?, r: a.f(4)?, text: rest.trim().to_string() }
+                // „Deutsch | Englisch“; ohne Strich gilt der Text für beide
+                let (de, en) = rest.split_once('|').unwrap_or((rest, rest));
+                let text = if crate::sprache::deutsch() { de } else { en };
+                Def::Hint { pos: a.v3(1)?, r: a.f(4)?, text: text.trim().to_string() }
             }
             "route" => Def::Route(match a.parts.get(1).copied().unwrap_or("") {
                 "walk" => RouteStep::Walk(Vec2::new(a.f(2)?, a.f(3)?)),
@@ -292,9 +307,28 @@ pub fn parse(text: &str) -> Result<LevelDef, String> {
 mod tests {
     use super::*;
 
+    /// Z136: gepackt eingebaut, aber dieselben Levels wie in den Dateien.
+    #[test]
+    fn gepackte_levels_wie_die_dateien() {
+        let dateien = [
+            include_str!("../levels/level1.txt"),
+            include_str!("../levels/level2_herd.txt"),
+            include_str!("../levels/level3_kuehlschrank.txt"),
+            include_str!("../levels/level4_kuehlschranktuer.txt"),
+            include_str!("../levels/level5_gefrierfach.txt"),
+            include_str!("../levels/level6_eishoehle.txt"),
+            include_str!("../levels/level7_kuehlschrankdach.txt"),
+            include_str!("../levels/level8_buffet.txt"),
+        ];
+        for (i, d) in dateien.iter().enumerate() {
+            let bild = |t: &str| format!("{:?}", parse(t).unwrap().defs);
+            assert_eq!(bild(&text(i)), bild(d), "{}", LEVELS[i]);
+        }
+    }
+
     #[test]
     fn parses_builtin_level() {
-        let l = parse(BUILTIN).expect("eingebautes Level muss parsen");
+        let l = parse(&text(0)).expect("eingebautes Level muss parsen");
         assert!(l.defs.iter().any(|d| matches!(d, Def::Spawn { .. })));
         assert!(l.defs.iter().any(|d| matches!(d, Def::Fridge { .. })));
         assert!(l.defs.iter().filter(|d| matches!(d, Def::Cherry(_))).count() >= 20);

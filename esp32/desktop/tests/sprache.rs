@@ -3,9 +3,8 @@
 //! Bildschirmtastatur auf US. Getippt wird über die US-Belegung; die Taste
 //! „US“/„CH“ schaltet um und speichert das Layout.
 
-use desktop::dateimanager::{LEISTE, SEITE_W};
 use desktop::gesten::Gesten;
-use desktop::tastatur::{HOEHE, Layout, layout, sondertaste, tastenmitte};
+use desktop::tastatur::{Layout, layout, sondertaste, tastenmitte};
 use kern::{KernAlloc, sys};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -66,6 +65,8 @@ fn deutsch_und_us_tastatur_aus_den_einstellungen() {
     kern::skin::anwenden(kern::skin::STANDARD, 2).unwrap();
     kern::datei::einhaengen("/sys", &wurzel);
     // @start liest die Einstellungen und startet Symbole, Taskleiste, Tastatur
+    // Z50: ohne Widgets (keine Symbole → Platz, sie zeigten die echte Uhrzeit)
+    desktop::widgets::AN.store(0, core::sync::atomic::Ordering::Relaxed);
     kern::starte_name("@start").unwrap();
     bis(|| kern::sprache::aktuell() == kern::sprache::Sprache::Deutsch, "Sprache aus der ini");
     assert_eq!(layout(), Layout::Us, "Layout aus der ini");
@@ -80,19 +81,15 @@ fn deutsch_und_us_tastatur_aus_den_einstellungen() {
 
     // Dateimanager auf Deutsch (nur /sys eingehängt → Gerät „System“)
     kern::starte_name("dateimanager").unwrap();
-    bis(|| da("Dateimanager - /sys"), "Dateimanager deutsch");
+    bis(|| da("Dateien"), "Dateimanager deutsch");
     foto("p1b_de_dateimanager");
 
     // „Neuer Ordner“ → Dialog mit Bildschirmtastatur (US-Belegung)
-    f.tippen(5 + SEITE_W + 4 + 86 + 65, 48 + 2 + 21);
+    let (x, y) = desktop::ui::knopf_mitte("dateimanager", desktop::dateimanager::K_NEU).expect("Neuer Ordner");
+    f.tippen(x, y);
     bis(|| sys::tastatur_soll().0, "Tastatur");
     std::thread::sleep(Duration::from_millis(300));
-    let y_unten = 360 - desktop::shell::LEISTE_H - HOEHE;
-    let oben = match sys::tastatur_soll().1 {
-        Some(c) if c.y1 > y_unten && c.y0 >= HOEHE => 0,
-        Some(c) if c.y1 > y_unten => (c.y1 + 2).min(360 - HOEHE),
-        _ => y_unten,
-    };
+    let oben = desktop::tastatur::oben();
     // „y“ und „z“ liegen auf US anders als auf CH
     for c in "yz".chars() {
         let (ebene, x, y) = tastenmitte(c, 640).unwrap();
@@ -104,10 +101,9 @@ fn deutsch_und_us_tastatur_aus_den_einstellungen() {
     let (lx, ly) = sondertaste("layout", 640);
     f.tippen(lx, oben + ly);
     bis(|| layout() == Layout::Ch, "Layout CH");
-    let ini = std::fs::read_to_string(wurzel.join("settings/esp32os.ini")).unwrap();
+    let ini = desktop::konfig::nachsehen(&wurzel.join("settings/esp32os.ini")).unwrap();
     assert!(ini.contains("keyboard=ch") && ini.contains("language=de"), "gespeichert: {ini}");
     // OK → Ordner „yz“ (über die US-Belegung getippt)
     f.tippen(20 + 5 + 380 + 45, 48 + 3 + 21);
     bis(|| wurzel.join("yz").is_dir(), "Ordner yz angelegt");
-    let _ = LEISTE;
 }

@@ -4,7 +4,7 @@
 //! derselben Stelle entspricht – auch das Teilbild aus den Dirty-Rects
 //! (wie am Board) – und dass die Knöpfe der neuen Zeilen stimmen.
 
-use desktop::dateimanager::{LEISTE, SEITE_W, ZEILE};
+use desktop::dateimanager::{LISTE, ZEILE};
 use desktop::gesten::Gesten;
 use kern::{KernAlloc, sys};
 use std::time::{Duration, Instant};
@@ -38,7 +38,7 @@ fn folge(g: &mut Gesten, t0: &mut u64, schritte: &[(u64, [Option<(i32, i32)>; 2]
 }
 
 fn titel() -> String {
-    sys::fenster_liste().into_iter().find(|f| f.titel.starts_with("File Manager")).map(|f| f.titel).unwrap_or_default()
+    sys::fenster_liste().into_iter().find(|f| f.titel == "Files").map(|_| format!("Files - {}", desktop::dateimanager::pfad_zuletzt())).unwrap_or_default()
 }
 
 /// Bild, sobald es sich 150 ms nicht mehr ändert; das Teilbild aus den
@@ -66,9 +66,9 @@ fn ruhiges_bild(s: &mut kern::sys::Schirm) -> Vec<u32> {
 }
 
 // Fenster (0, 0), Arbeitsbereich ab (5, 48)
-const LX: i32 = 5 + SEITE_W + 4 + 100;
+const LX: i32 = 5 + LISTE.0 + 100;
 fn zeile(i: i32) -> i32 {
-    48 + LEISTE + i * ZEILE + ZEILE / 2
+    48 + LISTE.1 + i * ZEILE + ZEILE / 2
 }
 
 #[test]
@@ -92,7 +92,7 @@ fn blaettern_zeichnet_nur_die_liste_und_gleicht_dem_vollbild() {
     for p in ["@taskbar", "dateimanager"] {
         kern::starte_name(p).unwrap();
     }
-    bis(|| titel() == "File Manager - /sd0/1", "Start auf der SD-Karte");
+    bis(|| titel() == "Files - /sd0/1", "Start auf der SD-Karte");
     let mut schirm = kern::sys::Schirm::default();
     let start = ruhiges_bild(&mut schirm);
 
@@ -129,7 +129,7 @@ fn blaettern_zeichnet_nur_die_liste_und_gleicht_dem_vollbild() {
     let mut tt = 900_000u64;
     folge(&mut f, &mut tt, &[(0, AUF(LX, zeile(0))), (60, LOS)]);
     bis(|| kern::liste().iter().any(|p| !vorher.contains(&p.pid)), "Programm für die Datei der obersten Zeile");
-    assert_eq!(titel(), "File Manager - /sd0/1", "alter Knopf (Ordner vom Listenanfang) noch aktiv");
+    assert_eq!(titel(), "Files - /sd0/1", "alter Knopf (Ordner vom Listenanfang) noch aktiv");
     for p in kern::liste().into_iter().filter(|p| !vorher.contains(&p.pid)) {
         kern::zwangsbeenden(p.pid, 2000);
     }
@@ -144,6 +144,6 @@ fn blaettern_zeichnet_nur_die_liste_und_gleicht_dem_vollbild() {
     }
     let _ = ruhiges_bild(&mut schirm);
     folge(&mut f, &mut tt, &[(0, AUF(LX, zeile(0))), (60, LOS)]);
-    bis(|| titel() == "File Manager - /sd0/1/ordner_0", "erster Ordner nach dem Zurückblättern");
+    bis(|| titel() == "Files - /sd0/1/ordner_0", "erster Ordner nach dem Zurückblättern");
     let _ = std::fs::remove_dir_all(&wurzel);
 }

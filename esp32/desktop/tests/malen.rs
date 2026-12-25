@@ -1,9 +1,10 @@
 //! Malen per Touch (PC): Farbe Rot antippen, mit dem Finger einen Strich
 //! über die Leinwand ziehen (die Zeichenfläche malt sofort, ohne Wischen),
-//! Bildschirmfoto prüfen, dann speichern und die PNG-Datei zurücklesen.
+//! Bildschirmfoto prüfen, Farbe aus der Palette, Werkzeuge wechseln, dann
+//! speichern und die PNG-Datei zurücklesen.
 
 use desktop::gesten::Gesten;
-use desktop::malen::{FX, FY, K_FUELLEN, K_SPEICHERN, K_ZURUECK, LX, LY, farbe_mitte, knopf_mitte, zuletzt};
+use desktop::malen::{FX, FY, K_FARBE, K_FUELLEN, K_NEU, K_PALETTE, K_RADIERER, K_SPEICHERN, K_STAERKE, K_STIFT, K_ZURUECK, LX, LY, STAERKEN, zuletzt};
 use kern::{KernAlloc, sys};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -39,6 +40,11 @@ fn tippen(g: &mut Gesten, t: &mut u64, x: i32, y: i32) {
     std::thread::sleep(Duration::from_millis(150));
 }
 
+fn knopf(g: &mut Gesten, t: &mut u64, id: u32) {
+    let (x, y) = desktop::ui::knopf_mitte("malen", id).unwrap_or_else(|| panic!("Knopf {id}"));
+    tippen(g, t, x, y);
+}
+
 #[test]
 fn malen_strich_und_speichern() {
     let wurzel = std::env::temp_dir().join("esp32os_malen_test");
@@ -59,8 +65,7 @@ fn malen_strich_und_speichern() {
     let mut g = Gesten::default();
     let mut t = 1000u64;
     // Farbe Rot
-    let (x, y) = farbe_mitte(2);
-    tippen(&mut g, &mut t, AX + x, AY + y);
+    knopf(&mut g, &mut t, K_FARBE + 2);
     bis(|| zuletzt().contains("E53935"), "Rot gewählt");
     // Strich: Finger setzt auf und zieht sofort (kein Wischen)
     let y0 = AY + LY + 100;
@@ -85,10 +90,27 @@ fn malen_strich_und_speichern() {
     assert!(nah(AX + LX + 250, y0 + 20, 0xFFFFFF), "neben dem Strich weiss");
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
     desktop::bild_schreiben(&dir.join("malen.png"), &spatz::image::encode_png(w, h, &px));
+    // Nur die Leiste neu gezeichnet: dasselbe Bild wie das ganze Fenster
+    // neu (Palette auf und wieder zu)
+    knopf(&mut g, &mut t, K_STAERKE);
+    std::thread::sleep(Duration::from_millis(300));
+    let teil = sys::foto().2;
+    knopf(&mut g, &mut t, K_PALETTE);
+    std::thread::sleep(Duration::from_millis(300));
+    let offen = sys::foto().2;
+    knopf(&mut g, &mut t, K_PALETTE);
+    std::thread::sleep(Duration::from_millis(300));
+    let ganz = sys::foto().2;
+    // (nur der Inhalt: der gemerkte Rahmen weicht um eine Farbstufe ab)
+    let anders = |a: &[u32]| (AY..AY + LY + desktop::malen::LH).flat_map(|y| (AX..AX + desktop::malen::LW).map(move |x| (x, y))).filter(|(x, y)| a[(y * w as i32 + x) as usize] != ganz[(y * w as i32 + x) as usize]).count();
+    assert!(anders(&offen) > 1000, "Palette war zu sehen");
+    assert_eq!(anders(&teil), 0, "Leiste allein anders als das ganze Fenster");
+    for _ in 1..STAERKEN.len() {
+        knopf(&mut g, &mut t, K_STAERKE);
+    }
     // Strich über den unteren Rand hinaus (Loslassen über der Taskleiste,
     // kommt bei Malen nicht an – Review 18.12.)
-    let (x, y) = farbe_mitte(5);
-    tippen(&mut g, &mut t, AX + x, AY + y);
+    knopf(&mut g, &mut t, K_FARBE + 5);
     bis(|| zuletzt().contains("43A047"), "Grün gewählt");
     for i in 0..=12 {
         g.schritt(t, [Some((AX + LX + 520, AY + LY + 150 + i * 15)), None]);
@@ -113,10 +135,8 @@ fn malen_strich_und_speichern() {
     assert!(c & 0xF8F8F8 == 0xF8F8F8, "keine Linie vom Rand zum neuen Strich: {c:06X}");
     // Füllen: Blau wählen, Farbeimer an, Leinwand oben links antippen –
     // die weisse Fläche wird blau, der rote Strich bleibt
-    let (x, y) = farbe_mitte(6);
-    tippen(&mut g, &mut t, AX + x, AY + y);
-    let (x, y) = knopf_mitte(K_FUELLEN);
-    tippen(&mut g, &mut t, AX + x, AY + y);
+    knopf(&mut g, &mut t, K_FARBE + 6);
+    knopf(&mut g, &mut t, K_FUELLEN);
     bis(|| zuletzt() == "Füllen an" || zuletzt() == "fill on", "Füllen an");
     tippen(&mut g, &mut t, AX + LX + 30, AY + LY + 20);
     bis(|| zuletzt().starts_with("gefüllt") || zuletzt().starts_with("filled"), "gefüllt");
@@ -130,8 +150,7 @@ fn malen_strich_und_speichern() {
     assert!(nah(AX + LX + 250, y0, 0xE53935), "Strich bleibt rot");
     desktop::bild_schreiben(&dir.join("malen_fuellen.png"), &spatz::image::encode_png(w, h, &px));
     // Speichern und Datei prüfen
-    let (x, y) = knopf_mitte(K_SPEICHERN);
-    tippen(&mut g, &mut t, AX + x, AY + y);
+    knopf(&mut g, &mut t, K_SPEICHERN);
     bis(|| zuletzt().starts_with("gespeichert") || zuletzt().starts_with("saved"), "gespeichert");
     let datei = std::fs::read_dir(wurzel.join("Zeichnungen")).unwrap().next().expect("Zeichnung").unwrap().path();
     let (_, bilder) = kolibri::dekoder::dekodieren(&std::fs::read(&datei).unwrap()).expect("PNG");
@@ -144,11 +163,54 @@ fn malen_strich_und_speichern() {
     // keinen Rückgängig-Schritt – „Zurück“ nimmt danach das Füllen zurück
     tippen(&mut g, &mut t, AX + LX + 30, AY + LY + 20);
     bis(|| zuletzt() == "gefüllt 0" || zuletzt() == "filled 0", "Füllen ohne Wirkung");
-    let (x, y) = knopf_mitte(K_ZURUECK);
-    tippen(&mut g, &mut t, AX + x, AY + y);
+    knopf(&mut g, &mut t, K_ZURUECK);
     bis(|| zuletzt() == "zurückgenommen" || zuletzt() == "undone", "zurückgenommen");
     std::thread::sleep(Duration::from_millis(200));
     let (w, _, px) = sys::foto();
     let c = px[((AY + LY + 180) * w as i32 + AX + LX + 300) as usize] & 0xFF_FFFF;
     assert!(c & 0xF8F8F8 == 0xF8F8F8, "Füllen zurückgenommen, Fläche wieder weiss: {c:06X}");
+
+    // Palette: Violett gibt es nur dort; ein Druck neben die offene Palette
+    // schliesst sie und malt nicht
+    let punkt = |x: i32, y: i32| {
+        let (w, _, px) = sys::foto();
+        px[((AY + LY + y) * w as i32 + AX + LX + x) as usize] & 0xFF_FFFF
+    };
+    knopf(&mut g, &mut t, K_STIFT);
+    bis(|| zuletzt() == "Stift" || zuletzt() == "pen", "Stift");
+    assert!(desktop::ui::knopf_mitte("malen", K_FARBE + 7).is_none(), "Palette zu");
+    knopf(&mut g, &mut t, K_PALETTE);
+    bis(|| desktop::ui::knopf_mitte("malen", K_FARBE + 7).is_some(), "Palette offen");
+    std::thread::sleep(Duration::from_millis(200));
+    let (w, h, px) = sys::foto();
+    desktop::bild_schreiben(&dir.join("malen_palette.png"), &spatz::image::encode_png(w, h, &px));
+    tippen(&mut g, &mut t, AX + LX + 60, AY + LY + 180);
+    bis(|| desktop::ui::knopf_mitte("malen", K_FARBE + 7).is_none(), "daneben getippt: Palette zu");
+    assert!(punkt(60, 180) & 0xF8F8F8 == 0xF8F8F8, "kein Punkt auf der Leinwand");
+    knopf(&mut g, &mut t, K_PALETTE);
+    knopf(&mut g, &mut t, K_FARBE + 7);
+    bis(|| zuletzt().contains("8E24AA"), "Violett gewählt");
+    assert!(desktop::ui::knopf_mitte("malen", K_FARBE + 7).is_none(), "Palette nach der Wahl zu");
+    knopf(&mut g, &mut t, K_STAERKE);
+    bis(|| zuletzt() == "Stärke 10" || zuletzt() == "size 10", "Stärke");
+    tippen(&mut g, &mut t, AX + LX + 60, AY + LY + 180);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(nah_farbe(punkt(60, 180), 0x8E24AA), "violetter Punkt: {:06X}", punkt(60, 180));
+    // Radierer an (nochmals antippen: wieder Stift)
+    knopf(&mut g, &mut t, K_RADIERER);
+    bis(|| zuletzt() == "Radierer an" || zuletzt() == "eraser on", "Radierer an");
+    tippen(&mut g, &mut t, AX + LX + 60, AY + LY + 180);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(punkt(60, 180) & 0xF8F8F8 == 0xF8F8F8, "wegradiert: {:06X}", punkt(60, 180));
+    knopf(&mut g, &mut t, K_RADIERER);
+    bis(|| zuletzt() == "Radierer aus" || zuletzt() == "eraser off", "Radierer aus");
+    knopf(&mut g, &mut t, K_NEU);
+    bis(|| zuletzt() == "neue Leinwand" || zuletzt() == "new canvas", "neue Leinwand");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(punkt(250, 100) & 0xF8F8F8 == 0xF8F8F8, "Leinwand leer: {:06X}", punkt(250, 100));
+}
+
+/// Gleich bis auf die Rundung des Bildspeichers (RGB565).
+fn nah_farbe(a: u32, b: u32) -> bool {
+    (0..3).all(|k| ((a >> (k * 8)) as u8).abs_diff((b >> (k * 8)) as u8) <= 8)
 }

@@ -307,7 +307,7 @@ mod tests {
     /// sein Volumen und schwingt sichtbar, aber nicht übertrieben.
     #[test]
     fn jelly_stays_sane_over_a_full_run() {
-        let def = level::parse(level::BUILTIN).unwrap();
+        let def = level::parse(&level::text(0)).unwrap();
         let mut game = PuddingGame::new(&def, true);
         let (mut max_side, mut max_down, mut max_up, mut max_vol) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
         let mut sum_side = 0.0f32;

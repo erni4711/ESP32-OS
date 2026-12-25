@@ -19,7 +19,7 @@ sea -10
 
 # === 1. Unterstes Türfach: Flaschenfach (nach rechts) ======================
 block  -1 0 0        8 5 0.6    5aa0d0 9cd4f0
-hint   -2 0 0  4  DIE TÜR! KLETTERE BIS GANZ NACH OBEN!
+hint   -2 0 0  4  DIE TÜR! KLETTERE BIS GANZ NACH OBEN! | THE DOOR! CLIMB ALL THE WAY UP!
 cherry  0.5 0.8 0
 # Wasserflasche
 cyl     6.4 -0.6 0     1.3 7      8fd0f0 a8e0f8
@@ -33,7 +33,7 @@ cherry 10.4  3.2 -1.0
 cyl    14.4  1.4 0.4   1.3 9      c8dcec eef6fc
 cyl    14.4  3.2 0.4   0.8 1.8    eef6fc 3a7bd5
 cherry 14.4  4.2 0.4
-hint    3.5 0 0  1.4  FLASCHENDECKEL: GENAU ZIELEN!
+hint    3.5 0 0  1.4  FLASCHENDECKEL: GENAU ZIELEN! | BOTTLE CAPS: AIM WELL!
 # Ende des Fachs
 block  20.4 3.2 0      6 5 0.6    5aa0d0 9cd4f0
 cherry 18.8 4.1 1.6
@@ -44,7 +44,7 @@ cherry 20.4 5.6 -5.4
 
 # === 3. Hinteres Fach: Eierkarton (nach links) ============================
 block  19.6 6.0 -10    3 5 0.6    a07a4a b8946a
-hint   19.6 6.0 -10  1.6  EIERKARTON: VON EI ZU EI!
+hint   19.6 6.0 -10  1.6  EIERKARTON: VON EI ZU EI! | EGG BOX: FROM EGG TO EGG!
 block  10.6 5.2 -10    15 5 1.2   a07a4a b8946a
 cyl    15.4 6.8 -9.2   0.8 1.8    f0e6d2 fffaf0
 cyl    12.0 6.8 -10.8  0.8 1.8    c89060 dca070
@@ -57,13 +57,13 @@ checkpoint -0.5 6.8 -10
 
 # === 4. Aufzug (nach vorn) ==================================================
 mblock -0.5 6.8 -5.0   3 3 0.5    7a9ab8 b8d0e4   0 4.6 0   4.6 0.5
-hint   -0.5 6.8 -9  1.4  AUF DEN AUFZUG WARTEN ...
+hint   -0.5 6.8 -9  1.4  AUF DEN AUFZUG WARTEN ... | WAIT FOR THE LIFT ...
 cherry -0.5 12.4 -5.0
 
 # === 5. Zweites Fach vorn: Donuts und Dose mit Quirl (nach rechts) ======
 block   0 11.4 0       6 5 0.6    5aa0d0 9cd4f0
 block  10.5 11.4 0     11 5 0.6   5aa0d0 9cd4f0
-hint    1.5 11.4 0  2.5  VORSICHT, DONUTS IM TÜRFACH!
+hint    1.5 11.4 0  2.5  VORSICHT, DONUTS IM TÜRFACH! | WATCH OUT, DONUTS IN THE DOOR SHELF!
 donut   5.6 11.4 1.4    9.8 0  2.6
 donut  15.4 11.4 1.4   -9.8 0  2.0
 cherry  8   12.4 1.4
@@ -71,13 +71,13 @@ cherry 13   12.3 -1.6
 ice    10.5 12.2 -1.6
 cyl    21.0 11.4 0     3.4 4      98a4b0 c8d2dc
 spinner 21.0 11.4 0    3.8 1.6
-hint   17.0 11.4 -1.6  1.4  ERST AUF DIE MITTE DES QUIRLS!
+hint   17.0 11.4 -1.6  1.4  ERST AUF DIE MITTE DES QUIRLS! | FIRST ONTO THE MIDDLE OF THE WHISK!
 cherry 21.0 12.4 2.9
 
 # === 6. Butterfach mit Klappe (nach hinten) ================================
 block  21.0 12.2 -5.6   4 3 1.6   f4f6fa fff0a8
 checkpoint 21.0 12.2 -5.6
-hint   21.0 12.2 -5.6  1.8  DIE KLAPPE DES BUTTERFACHS HEBT DICH!
+hint   21.0 12.2 -5.6  1.8  DIE KLAPPE DES BUTTERFACHS HEBT DICH! | THE LID OF THE BUTTER SHELF LIFTS YOU!
 mblock 21.0 12.2 -9.6   3.4 3 0.4  d8c890 f2d36a   0 4.4 0   5 0.5
 
 # === 7. Tubenfach mit Frischkäse-Fähre (nach links) =====================
@@ -88,11 +88,11 @@ cyl     7.4 18.2 -10.8  0.9 4      e8b818 f6d040
 cherry  7.4 19.2 -10.8
 ice    11.0 18.2 -9.0
 mblock  3.0 17.4 -10    3 3 0.6    f4f6fa 9ad0ff   -5.5 0 0   5.5 0
-hint    7.4 18.2 -10.8  1.4  WARTE AUF DIE FRISCHKÄSE-FÄHRE!
+hint    7.4 18.2 -10.8  1.4  WARTE AUF DIE FRISCHKÄSE-FÄHRE! | WAIT FOR THE CREAM CHEESE FERRY!
 cherry  0.2 18.5 -10
 block  -8.2 17.4 -10    4.4 5 0.6  5aa0d0 9cd4f0
 mallow -8.2 17.4 -7.9
-hint   -8.2 17.4 -10.5  1.8  MARSHMALLOW = TRAMPOLIN!
+hint   -8.2 17.4 -10.5  1.8  MARSHMALLOW = TRAMPOLIN! | MARSHMALLOW = TRAMPOLINE!
 cherry -8.2 18.3 -11.6
 
 # === 8. Oberes Getränkefach: Dosen und Quirl (nach rechts) =============
@@ -117,7 +117,7 @@ cyl    20.6 26.6 -8.8   1.1 5      f4f6fa ffe066
 
 # === 10. Hinteres Fach: rutschige Butter (nach links) ===================
 block  16.4 26.6 -10    4 5 0.6    5aa0d0 9cd4f0
-hint   16.4 26.6 -10  2  BUTTER IST GLATT! SCHÖN GERADEAUS!
+hint   16.4 26.6 -10  2  BUTTER IST GLATT! SCHÖN GERADEAUS! | BUTTER IS SLIPPERY! STRAIGHT AHEAD!
 block   8.4 26.6 -10    12 2.4 0.6  f2d36a fff0a8  glatt
 cherry 11.0 27.5 -10
 cherry  5.0 27.5 -10
@@ -126,7 +126,7 @@ checkpoint -0.6 26.6 -10
 
 # === 11. Schräger Saftkarton-Aufzug (nach vorn) ===========================
 mblock -0.6 26.6 -5.0   3 3 0.5    f0a030 ffc860   0 7.0 3.0   5 0.5
-hint   -0.6 26.6 -8.6  1.4  SCHRÄGER AUFZUG ... WARTEN!
+hint   -0.6 26.6 -8.6  1.4  SCHRÄGER AUFZUG ... WARTEN! | A SLANTED LIFT ... WAIT!
 cherry -0.6 34.6 -2.0
 
 # === 12. Oberstes Fach vorn: Donuts und Saftflaschen (nach rechts) =====
@@ -149,7 +149,7 @@ checkpoint 31.0 36.0 -0.9
 
 # === 13. Letzter Aufzug, Eiswürfel, Quirl, Gefrierfach-Klappe (nach hinten)
 mblock 31.4 36.0 -5.0   3 3 0.5    7a9ab8 b8d0e4   0 4.6 -4.0   5 0.5
-hint   31.4 36.0 -1.6  1.4  DER LETZTE AUFZUG!
+hint   31.4 36.0 -1.6  1.4  DER LETZTE AUFZUG! | THE LAST LIFT!
 # Eiswürfel aus dem Gefrierfach
 block  31.4 41.4 -13.2  2.6 2.6 2.6  bfe8ff f2fcff
 block  33.4 42.2 -17.0  2.6 2.6 2.6  bfe8ff f2fcff
@@ -158,7 +158,7 @@ block  31.4 43.0 -20.8  2.6 2.6 2.6  bfe8ff f2fcff
 # Eisscheibe mit Quirl vor der Klappe
 cyl     31.4 43.0 -27.0  3.4 0.6    7cc4e4 b4e4f6
 spinner 31.4 43.0 -27.0  3.6 1.8
-hint    31.4 43.0 -21.5  1.6  AUF DIE MITTE, DANN ZUR KLAPPE!
+hint    31.4 43.0 -21.5  1.6  AUF DIE MITTE, DANN ZUR KLAPPE! | ONTO THE MIDDLE, THEN TO THE FLAP!
 cherry  28.4 44.0 -27.0
 # Ziel
 block  31.4 43.0 -34.2  8 5 0.6    7cc4e4 b4e4f6

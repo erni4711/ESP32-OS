@@ -82,6 +82,12 @@ struct abruf {
 #ifndef NS_HTML_MIN
 #define NS_HTML_MIN (512u * 1024u)
 #endif
+/* Z24: längste Cookie-Zeile einer Anfrage (passt mit den übrigen Kopfzeilen
+ * in den Sendepuffer des Transports, c/transport_esp.c PUFFER_TX) */
+bool ns_deutsch(void); /* c/meldung.c */
+#ifndef COOKIE_MAX
+#define COOKIE_MAX 8000u
+#endif
 /* Reserve aus Board-Messungen (13.12., Waveshare): nach dem HTML kommen
  * für CSS und Layout noch rund 2,5 MB dazu, danach braucht Scrollen Platz
  * (Wikipedia „RISC-V“ ohne JavaScript: 776 KB HTML angenommen bei 4 MB
@@ -127,9 +133,16 @@ static bool html_nach_heap(void)
 #endif
 static nsurl *streng_url;
 static size_t streng_grenze;
-/* zuletzt empfangenes HTML (Adresse, Menge) */
-static nsurl *letzte_url;
-static size_t letzte_menge;
+/* empfangenes HTML je Adresse (Menge). Z24: die letzten MENGEN Adressen
+ * statt nur der letzten – empfing dazwischen ein anderer Tab oder ein
+ * Iframe HTML, fand ns_abruf_kuerzen keine Menge (Fehlerseite statt
+ * gekürztem Neuladen) */
+#define MENGEN 8
+static struct {
+	nsurl *url;
+	size_t menge;
+} mengen[MENGEN];
+static unsigned mengen_naechste;
 
 bool ns_abruf_kuerzen(nsurl *u);
 size_t ns_abruf_grenze(nsurl *u);
@@ -146,6 +159,28 @@ static bool gleich(nsurl *a, nsurl *b)
 	return a != NULL && b != NULL && nsurl_compare(a, b, NSURL_COMPLETE);
 }
 
+static void menge_merken(nsurl *u, size_t menge)
+{
+	unsigned i;
+	for (i = 0; i < MENGEN; i++) {
+		if (gleich(mengen[i].url, u)) {
+			mengen[i].menge = menge;
+			return;
+		}
+	}
+	i = mengen_naechste++ % MENGEN;
+	merken(&mengen[i].url, u);
+	mengen[i].menge = menge;
+}
+
+static size_t menge_von(nsurl *u)
+{
+	for (unsigned i = 0; i < MENGEN; i++)
+		if (gleich(mengen[i].url, u))
+			return mengen[i].menge;
+	return 0;
+}
+
 /* feste Grenze für `u` aus einem früheren Speicherfehler (0 = keine) */
 size_t ns_abruf_grenze(nsurl *u)
 {
@@ -158,7 +193,7 @@ bool ns_abruf_kuerzen(nsurl *u)
 {
 	size_t basis = ns_abruf_grenze(u);
 	if (basis == 0)
-		basis = gleich(letzte_url, u) ? letzte_menge : 0;
+		basis = menge_von(u);
 	if (basis / 2 < NS_HTML_KUERZEN_MIN)
 		return false;
 	merken(&streng_url, u);
@@ -178,6 +213,33 @@ void ns_abruf_grenze_text(const char *url, size_t grenze)
 	streng_grenze = grenze;
 	if (u != NULL)
 		nsurl_unref(u);
+}
+
+/* für Tests (Z24): ns_abruf_kuerzen bzw. ns_abruf_grenze für eine
+ * Adresse als Text */
+bool ns_abruf_kuerzen_text(const char *url);
+size_t ns_abruf_grenze_von_text(const char *url);
+
+bool ns_abruf_kuerzen_text(const char *url)
+{
+	nsurl *u;
+	bool r;
+	if (nsurl_create(url, &u) != NSERROR_OK)
+		return false;
+	r = ns_abruf_kuerzen(u);
+	nsurl_unref(u);
+	return r;
+}
+
+size_t ns_abruf_grenze_von_text(const char *url)
+{
+	nsurl *u;
+	size_t r;
+	if (nsurl_create(url, &u) != NSERROR_OK)
+		return 0;
+	r = ns_abruf_grenze(u);
+	nsurl_unref(u);
+	return r;
 }
 
 bool ns_notreserve_da(void); /* c/spaet.c */
@@ -240,22 +302,37 @@ static bool datei_anhaengen(char **s, size_t *n, const char *pfad)
 	return ok;
 }
 
-/* multipart/form-data: Körper und Typ mit Grenze */
+/* Z24: Feld- bzw. Dateiname im Teilkopf maskiert anhängen (wie die
+ * Browser: " → %22, CR → %0D, LF → %0A), sonst bricht ein Name mit
+ * Anführungszeichen oder Zeilenende den Kopf */
+static bool name_anhaengen(char **s, size_t *n, const char *name)
+{
+	for (; name != NULL && *name != '\0'; name++) {
+		const char *ersatz = *name == '"' ? "%22" : *name == '\r' ? "%0D" : *name == '\n' ? "%0A" : NULL;
+		if (!(ersatz != NULL ? anhaengen_s(s, n, ersatz) : anhaengen(s, n, name, 1)))
+			return false;
+	}
+	return true;
+}
+
+/* multipart/form-data: Körper und Typ mit Grenze. Z24: Teilkopf stückweise
+ * (vorher in einem 512-Byte-Puffer: ein langer Name schnitt das
+ * abschliessende Leerzeilenpaar ab, der Wert landete im Kopf) */
 static bool multipart(const struct fetch_multipart_data *teil, char **koerper, size_t *n, char *kopf, size_t kopf_max)
 {
 	const char *grenze = "----esp32os-netsurf-7d3a91f0";
-	char z[512];
+	char z[128];
 	for (; teil != NULL; teil = teil->next) {
+		snprintf(z, sizeof z, "--%s\r\nContent-Disposition: form-data; name=\"", grenze);
+		if (!anhaengen_s(koerper, n, z) || !name_anhaengen(koerper, n, teil->name))
+			return false;
 		if (teil->file) {
-			snprintf(z, sizeof z,
-				 "--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\n"
-				 "Content-Type: application/octet-stream\r\n\r\n",
-				 grenze, teil->name, teil->value);
-			if (!anhaengen_s(koerper, n, z) || !datei_anhaengen(koerper, n, teil->rawfile))
+			if (!anhaengen_s(koerper, n, "\"; filename=\"") || !name_anhaengen(koerper, n, teil->value) ||
+			    !anhaengen_s(koerper, n, "\"\r\nContent-Type: application/octet-stream\r\n\r\n") ||
+			    !datei_anhaengen(koerper, n, teil->rawfile))
 				return false;
 		} else {
-			snprintf(z, sizeof z, "--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n", grenze, teil->name);
-			if (!anhaengen_s(koerper, n, z) || !anhaengen_s(koerper, n, teil->value))
+			if (!anhaengen_s(koerper, n, "\"\r\n\r\n") || !anhaengen_s(koerper, n, teil->value))
 				return false;
 		}
 		if (!anhaengen_s(koerper, n, "\r\n"))
@@ -309,9 +386,21 @@ static void *abruf_setup(struct fetch *griff, struct nsurl *url, bool nur_2xx, b
 		goto fehler;
 	/* Cookies aus der Ablage von NetSurf */
 	cookie = urldb_get_cookie(url, true);
+	/* Z24: höchstens COOKIE_MAX Zeichen (an einer Cookie-Grenze „; “
+	 * gekürzt) – Kopfzeilen über den Sendepuffer des Transports liessen die
+	 * Anfrage am Board ohne Ende der Kopfzeilen abgehen */
+	if (cookie != NULL && strlen(cookie) > COOKIE_MAX) {
+		char *g = cookie + COOKIE_MAX;
+		while (g > cookie && !(g[0] == ';' && g[1] == ' '))
+			g--;
+		*g = '\0';
+		NSLOG(netsurf, WARNING, "Cookie-Zeile auf %zu Zeichen gekürzt: %s", strlen(cookie), nsurl_access(url));
+	}
 	if (cookie != NULL) {
-		bool ok = anhaengen_s(&a->kopfzeilen, &kn, "Cookie: ") && anhaengen_s(&a->kopfzeilen, &kn, cookie) &&
-			  anhaengen_s(&a->kopfzeilen, &kn, "\r\n");
+		/* ganz weggekürzt (ein Cookie über COOKIE_MAX): keine Zeile */
+		bool ok = cookie[0] == '\0' ||
+			  (anhaengen_s(&a->kopfzeilen, &kn, "Cookie: ") && anhaengen_s(&a->kopfzeilen, &kn, cookie) &&
+			   anhaengen_s(&a->kopfzeilen, &kn, "\r\n"));
 		free(cookie);
 		if (!ok)
 			goto fehler;
@@ -352,10 +441,14 @@ unsigned ns_abruf_aktiv(void)
 static bool abruf_start(void *p)
 {
 	struct abruf *a = p;
-	a->t = ns_transport_starten(nsurl_access(a->url), a->post ? "POST" : "GET", a->kopfzeilen, a->koerper,
-				    a->koerper_n, user_agent_string());
-	if (a->t == NULL)
-		return false;
+	/* Z24: schon abgebrochen (Seite verlassen, solange der Abruf wartete):
+	 * keine Verbindung aufbauen – das Abfragen räumt ihn ab (a->t bleibt
+	 * NULL). Scheitert der Start (Speicher), meldet das Abfragen einen
+	 * Fehler; „false“ reihte den Abruf wieder ein und, lief sonst nichts,
+	 * fragte ihn niemand mehr ab („Lädt …“ ohne Ende). */
+	if (!a->abgebrochen)
+		a->t = ns_transport_starten(nsurl_access(a->url), a->post ? "POST" : "GET", a->kopfzeilen, a->koerper,
+					    a->koerper_n, user_agent_string());
 	a->next = alle;
 	alle = a;
 	return true;
@@ -459,6 +552,14 @@ static bool verarbeiten(struct abruf *a)
 	fetch_msg m;
 	char statuszeile[48];
 	int runden = 0;
+	if (a->t == NULL) {
+		if (a->abgebrochen)
+			return true;
+		m.type = FETCH_ERROR;
+		m.data.error = ns_deutsch() ? "Abruf nicht gestartet (zu wenig Speicher)" : "Request not started (not enough memory)";
+		melden(a, &m);
+		return true;
+	}
 	/* je Abfragen höchstens einige Ereignisse: andere Abrufe und das
 	 * Zeichnen kommen auch dran */
 	while (runden++ < 64 && !a->abgebrochen) {
@@ -500,11 +601,8 @@ static bool verarbeiten(struct abruf *a)
 					 (unsigned)(ns_programm_frei() / 1024));
 #endif
 			a->menge += n;
-			if (a->html) {
-				if (!gleich(letzte_url, a->url))
-					merken(&letzte_url, a->url);
-				letzte_menge = a->menge;
-			}
+			if (a->html)
+				menge_merken(a->url, a->menge);
 			/* Q2.4: geladene Menge für „Lädt …“ */
 			ns_meldung_bytes(n);
 			if (n > 0) {
@@ -523,8 +621,12 @@ static bool verarbeiten(struct abruf *a)
 				ESP_LOGW("ns_abruf", "HTML nach %u KB abgeschnitten (Speicher): %s", (unsigned)(grenze / 1024),
 					 nsurl_access(a->url));
 #endif
-				m.type = FETCH_FINISHED;
-				melden(a, &m);
+				/* Z24: hat NetSurf im Daten-Rückruf abgebrochen (z. B.
+				 * Speicher), kein „fertig“ hinterher */
+				if (!a->abgebrochen) {
+					m.type = FETCH_FINISHED;
+					melden(a, &m);
+				}
 				return true;
 			}
 			break;
@@ -562,6 +664,10 @@ static void abruf_abfragen(lwc_string *schema)
 			next = a->next;
 			fetch_remove_from_queues(a->griff);
 			fetch_free(a->griff);
+		} else {
+			/* Z24: ein Rückruf kann den bisher nächsten Abruf freigegeben
+			 * (aus der Liste genommen) haben – neu lesen */
+			next = a->next;
 		}
 	}
 }

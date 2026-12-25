@@ -23,6 +23,11 @@ static const char *TAG = "wlan";
 static esp_netif_t *netz;
 static volatile int verbunden;     // 1 = IP erhalten
 static volatile int verbindet;     // Verbindungsaufbau läuft
+// Z21: Beginn des Verbindungsaufbaus – ohne Ergebnis nach VERBINDET_MAX gilt
+// er als gescheitert (ging ein Ereignis verloren, blieb „verbindet“ stehen,
+// und der Kern verband nie wieder von selbst)
+static int64_t verbindet_seit;
+#define VERBINDET_MAX_US 45000000
 static volatile int letzter_grund; // Grund der letzten Trennung
 static volatile int gestartet;
 // iTWT (W5): 1 = vereinbart, -1 = abgelehnt, 0 = keine
@@ -35,6 +40,8 @@ static volatile int64_t eigene_trennung_zeit;
 // Signal/Kanal/PHY zwischengespeichert (Abfrage geht über SDIO zum C6)
 static int64_t ap_zeit;
 static int ap_rssi, ap_kanal, ap_phy;
+// Z88: so alt darf das Signal höchstens sein (µs); die WLAN-Karte misst öfter
+volatile int esp32os_signal_alter = 3000000;
 // Ältere C6-Firmware kennt die Abfrage des ausgehandelten PHY-Modus nicht
 // (wartet 5 s auf eine Antwort). Erst fragen, wenn die Versionsabfrage
 // beantwortet wurde (gleiche RPC-Generation); bis dahin gilt, was der
@@ -45,7 +52,11 @@ static volatile int phymode_geht;
 static void ereignis(void *arg, esp_event_base_t basis, int32_t id, void *daten) {
     if (basis == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *d = daten;
-        if (eigene_trennung && esp_timer_get_time() - eigene_trennung_zeit < 3000000) {
+        // Z21: nur die Abmeldung selbst (Grund 8) verschlucken – war das alte
+        // Netz schon weg, kam sie nie, und das Fehlerereignis des neuen
+        // Versuchs ging verloren
+        if (eigene_trennung && d->reason == WIFI_REASON_ASSOC_LEAVE
+            && esp_timer_get_time() - eigene_trennung_zeit < 3000000) {
             eigene_trennung = 0;
             ESP_LOGI(TAG, "alte Verbindung beendet (Grund %d)", d->reason);
             return;
@@ -208,6 +219,7 @@ int esp32os_wlan_verbinden(const char *ssid, const char *passwort) {
     // Zustand zuerst umstellen: wer währenddessen fragt, sieht den neuen
     // Auftrag („verbindet“) und nicht mehr die alte Verbindung
     int vorher = verbunden || verbindet;
+    verbindet_seit = esp_timer_get_time();
     verbindet = 1;
     verbunden = 0;
     letzter_grund = 0;
@@ -258,6 +270,10 @@ static int sta_mac_da;
 
 int esp32os_wlan_zustand(esp32os_wlan_zustand_t *z) {
     memset(z, 0, sizeof *z);
+    if (verbindet && !verbunden && esp_timer_get_time() - verbindet_seit > VERBINDET_MAX_US) {
+        ESP_LOGW(TAG, "Verbindungsaufbau ohne Ergebnis nach %d s – abgebrochen", VERBINDET_MAX_US / 1000000);
+        verbindet = 0;
+    }
     z->bereit = gestartet;
     z->verbindet = verbindet;
     z->verbunden = verbunden;
@@ -268,7 +284,7 @@ int esp32os_wlan_zustand(esp32os_wlan_zustand_t *z) {
     if (!verbunden) return 0;
     // Signal höchstens alle 3 s beim C6 abfragen
     int64_t jetzt = esp_timer_get_time();
-    if (ap_zeit == 0 || jetzt - ap_zeit > 3000000) {
+    if (ap_zeit == 0 || jetzt - ap_zeit > esp32os_signal_alter) {
         wifi_ap_record_t ap;
         if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
             ap_rssi = ap.rssi;

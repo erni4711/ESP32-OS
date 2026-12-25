@@ -197,12 +197,16 @@ enabled in normal builds; rebuild without this option to revert.
 |---|---|---|
 | Panel | HX8394, 720×1280; desktop ×2 | ST7701, 480×800; desktop ×1.25 with black bars |
 | Console | UART (“USB TO UART”) | USB Serial/JTAG |
-| Flash | 32 MB, `partitions.csv` | 16 MB, `partitions_guition.csv`: one OS slot, about 5.9 MB `daten` |
-| Updates over Wi-Fi | from GitHub releases | off, because the releases are built for the Waveshare board. `ESP32OS_UPDATE_REPO` enables them for your own repository, which also needs a second OTA slot |
+| Flash | 32 MB, `partitions.csv` | 16 MB, `partitions_guition.csv`: two OS slots of 5.8 MB, 768 KB `daten` |
+| Updates over Wi-Fi | from GitHub releases | from GitHub releases (files starting with `guition-`); `ESP32OS_UPDATE_REPO` selects your own repository for either board |
 
 Board differences live in `src/board/` and `src/serial/`. The Guition build also needs `sdkconfig.defaults.guition`; a mismatch with the Cargo feature is a compile error.
 
-Build and flash on macOS or Linux (either board; needs rustup, `cargo install ldproxy espflash --locked`, LLVM, perl and Python 3 with Pillow):
+**Waveshare ESP32-P4-WIFI6-Touch-LCD-10.1** (experimental, contributed by erni4711): JD9365 panel, 800×1280, 32 MB flash. The desktop is drawn ×2 with 40-pixel bars. It builds only with `bauen_flashen.ps1 -Board waveshare-lcd-x` (Cargo feature `waveshare-lcd-x`, `sdkconfig.defaults.lcd-x`, `extra_components_lcd_x.toml`) into its own folder and uses Waveshare's board package for the display. The contributor checked display and touch on one board; the maintainer has only built it. The battery level is estimated from the voltage at GPIO 20 (divider 200 kΩ / 100 kΩ); a plausible value does not prove that a battery is connected. There are no release files, and updates over Wi-Fi are off. Never flash the images of another board. A printable stand is in [`../gehaeuse/lcd-x-stand`](../gehaeuse/lcd-x-stand).
+
+**Room sensor (optional, all boards):** an SHT3x (SHT30/31/35 module) on the I²C pins (GPIO 7 SDA, GPIO 8 SCL, 3.3 V, address 0x44) shows the temperature and humidity of the room in Weather. It is looked for once at start-up; without it nothing runs. Contributed by erni4711.
+
+Build and flash on macOS or Linux (the first two boards; needs rustup, `cargo install ldproxy espflash --locked`, LLVM, perl and Python 3 with Pillow):
 
 ```sh
 ./build_flash.sh --board guition                                # build all images

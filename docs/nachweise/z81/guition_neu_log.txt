@@ -1,0 +1,66 @@
+Guition, 22.12.2026, Liquid Glass; Szenen neu, tempo, bewegung (presse_lauf.ps1): 0 Abstürze
+  Übergang: 13 Stufen in 122 ms
+  Übergang: 13 Stufen in 129 ms
+  Übergang: 10 Stufen in 223 ms
+  Autopilot: Start uhr : 6
+  Fenster eingeblendet: 6 Stufen in 183 ms
+  Übergang: 4 Stufen in 136 ms
+  Autopilot: Knopf uhr 4: Some((366, 72))
+  Übergang: 5 Stufen in 147 ms
+  Autopilot: Knopf uhr 24: Some((229, 279))
+  Übergang: 5 Stufen in 145 ms
+  Übergang: 4 Stufen in 128 ms
+  Fenster eingeblendet: 5 Stufen in 166 ms
+  Autopilot: Knopf @inselkarte 101: Some((417, 269))
+  Übergang: 14 Stufen in 123 ms
+  Übergang: 4 Stufen in 123 ms
+  Fenster eingeblendet: 5 Stufen in 154 ms
+  Fenster eingeblendet: 5 Stufen in 168 ms
+  Übergang: 5 Stufen in 135 ms
+  Autopilot: Start kalender : 11
+  Fenster eingeblendet: 4 Stufen in 158 ms
+  Übergang: 3 Stufen in 150 ms
+  Übergang: 10 Stufen in 122 ms
+  Autopilot: Start rechner : 12
+  Fenster eingeblendet: 3 Stufen in 160 ms
+  Übergang: 15 Stufen in 131 ms
+  Übergang: 6 Stufen in 140 ms
+  Autopilot: Start einstellungen : 13
+  Fenster eingeblendet: 3 Stufen in 208 ms
+  Übergang: 12 Stufen in 121 ms
+  Übergang: 3 Stufen in 192 ms
+  Fenster eingeblendet: 3 Stufen in 151 ms
+  Übergang: 5 Stufen in 172 ms
+  Autopilot: Start wlananalyse : 18
+  Übergang: 3 Stufen in 137 ms
+  Fenster eingeblendet: 4 Stufen in 185 ms
+  Autopilot: Knopf wlananalyse 13: Some((326, 80))
+  Übergang: 4 Stufen in 130 ms
+  WLAN-Karte: -73 dBm bei 145,50
+  WLAN-Karte: -73 dBm bei 385,80
+  Autopilot: Knopf wlananalyse 40: Some((491, 80))
+  Übergang: 5 Stufen in 130 ms
+  Autopilot: Knopf wlananalyse 40: Some((491, 80))
+  Übergang: 4 Stufen in 123 ms
+  Übergang: 4 Stufen in 124 ms
+  Übergang: 6 Stufen in 160 ms
+  Übergang: 10 Stufen in 124 ms
+  Autopilot: Start @notify Probe vom Autopilot: 19
+  Fenster eingeblendet: 6 Stufen in 154 ms
+
+Tempo:
+  Startmenü: Untergrund 46 ms, gezeichnet 373 ms, davon gewartet 10 ms
+  Startmenü: Untergrund 45 ms, gezeichnet 323 ms, davon gewartet 182 ms
+  Startmenü: Untergrund 46 ms, gezeichnet 363 ms, davon gewartet 46 ms
+  MESSEN (us): Puffer neu 2058; Bild einsetzen 5683; Fenstergrund 28830; Titelleiste 17936; Rahmen seitlich 1733; Menüplatte 74795; Leiste 140x40 10658; Schatten Fenster 3646; Symbolkachel 1405; Text 40 Zeichen 265; Weichzeichnen 43932;
+  MESSEN (us): Puffer neu 2172; Bild einsetzen 5306; Fenstergrund 28834; Titelleiste 18006; Rahmen seitlich 1750; Menüplatte 74750; Leiste 140x40 10629; Schatten Fenster 3655; Symbolkachel 1398; Text 40 Zeichen 265; Weichzeichnen 43781;
+
+Startmenü nach dem Vorladen und reihenweisen Malen (Szene tempo):
+vorher:
+  Startmenü: 46+468 ms, gewartet 249, Teile [117, 88, 227, 34]
+  Startmenü: 46+371 ms, gewartet 106, Teile [105, 2, 258, 3]
+  Startmenü: 45+309 ms, gewartet 126, Teile [62, 6, 192, 37]
+nachher:
+  Startmenü: 46+330 ms, gewartet 72, Teile [128, 73, 128]
+  Startmenü: 46+316 ms, gewartet 91, Teile [141, 69, 104]
+  Startmenü: 46+346 ms, gewartet 151, Teile [123, 59, 162]

@@ -32,6 +32,23 @@ struct gui_download_window {
 };
 
 static int anzahl_fertig;
+/* Z24: zuletzt gezeigter Text (Tests) */
+static char letzte_meldung[360];
+
+/* Z24: grösster Download (Endlos-Strom füllte sonst /daten); Tests setzen
+ * NS_DOWNLOAD_MAX_TEST */
+#define DOWNLOAD_MAX (1024ull * 1024ull * 1024ull)
+
+static unsigned long long download_max(void)
+{
+	const char *e = getenv("NS_DOWNLOAD_MAX_TEST");
+	return e != NULL && e[0] != '\0' ? strtoull(e, NULL, 10) : DOWNLOAD_MAX;
+}
+
+const char *ns_download_meldung(void)
+{
+	return letzte_meldung;
+}
 
 static bool deutsch(void)
 {
@@ -53,6 +70,7 @@ static bool lebt(struct gui_window *gw)
 
 static void status(struct gui_download_window *dw, const char *text)
 {
+	snprintf(letzte_meldung, sizeof letzte_meldung, "%s", text);
 	if (dw->gw != NULL && lebt(dw->gw) && dw->gw->status != NULL)
 		fbtk_set_text(dw->gw->status, text);
 	NSLOG(netsurf, INFO, "%s", text);
@@ -125,20 +143,38 @@ static struct gui_download_window *dl_create(struct download_context *ctx, struc
 	return dw;
 }
 
+/* Z24: Download beenden (halbe Datei weg); NetSurf bricht den Abruf nach
+ * NSERROR_SAVE_FAILED ab */
+static nserror abbrechen(struct gui_download_window *dw, const char *text)
+{
+	dw->fehler = true;
+	if (dw->f != NULL) {
+		fclose(dw->f);
+		dw->f = NULL;
+		remove(dw->pfad);
+	}
+	status(dw, text);
+	return NSERROR_SAVE_FAILED;
+}
+
 static nserror dl_data(struct gui_download_window *dw, const char *data, unsigned int size)
 {
 	if (dw->fehler)
 		return NSERROR_SAVE_FAILED;
+	/* Z24: Tab geschlossen – sonst gab es keinen Weg, den Download zu
+	 * beenden (nur das Ende des Browsers) */
+	if (dw->gw != NULL && !lebt(dw->gw))
+		return abbrechen(dw, deutsch() ? "Download abgebrochen (Tab geschlossen)" : "Download aborted (tab closed)");
+	if (dw->geschrieben + size > download_max()) {
+		char t[120];
+		snprintf(t, sizeof t, deutsch() ? "Download zu gross (über %llu MB) – abgebrochen" : "Download too large (over %llu MB) – aborted",
+			 download_max() / (1024ull * 1024ull));
+		return abbrechen(dw, t);
+	}
 	if (fwrite(data, 1, size, dw->f) != size) {
-		/* NetSurf bricht den Abruf ab und meldet sich danach nicht mehr:
-		 * halbe Datei gleich weg (der kleine Kontext bleibt liegen) */
-		dw->fehler = true;
-		fclose(dw->f);
-		dw->f = NULL;
-		remove(dw->pfad);
-		status(dw, deutsch() ? "Download: Schreiben fehlgeschlagen (Speicher voll?)"
-				     : "Download: write failed (storage full?)");
-		return NSERROR_SAVE_FAILED;
+		/* NetSurf bricht den Abruf ab: halbe Datei gleich weg */
+		return abbrechen(dw, deutsch() ? "Download: Schreiben fehlgeschlagen (Speicher voll?)"
+					       : "Download: write failed (storage full?)");
 	}
 	dw->geschrieben += size;
 	/* Fortschritt höchstens alle 64 KB */
@@ -164,7 +200,9 @@ static void dl_error(struct gui_download_window *dw, const char *error_msg)
 	}
 	snprintf(t, sizeof t, deutsch() ? "Download fehlgeschlagen: %s" : "Download failed: %s",
 		 error_msg != NULL ? error_msg : "");
-	status(dw, t);
+	/* Z24: nach eigenem Abbruch dessen Grund stehen lassen */
+	if (!dw->fehler)
+		status(dw, t);
 	download_context_destroy(dw->ctx);
 	free(dw);
 }
@@ -183,11 +221,16 @@ static void dl_done(struct gui_download_window *dw)
 		snprintf(t, sizeof t, deutsch() ? "Gespeichert: %s (%llu KB)" : "Saved: %s (%llu KB)", dw->pfad,
 			 (dw->geschrieben + 1023) / 1024);
 	} else {
-		/* halbe Datei nicht liegen lassen */
-		remove(dw->pfad);
+		/* halbe Datei nicht liegen lassen (nach eigenem Abbruch schon
+		 * weg – ein neuer Download gleichen Namens bleibt) */
+		if (!dw->fehler)
+			remove(dw->pfad);
 		snprintf(t, sizeof t, deutsch() ? "Download abgebrochen" : "Download aborted");
 	}
-	status(dw, t);
+	/* Z24: llcache meldet nach einem Schreibfehler doch noch „fertig“ –
+	 * den Grund (z. B. Speicher voll) nicht durch „abgebrochen“ ersetzen */
+	if (!dw->fehler)
+		status(dw, t);
 	download_context_destroy(dw->ctx);
 	free(dw);
 }

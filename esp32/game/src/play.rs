@@ -13,6 +13,7 @@ use crate::level::{GoalStyle, LevelDef, Theme};
 use crate::particles::{Burst, Particles};
 use crate::player::{Controls, Player, STOMP_VEL};
 use crate::save::Progress;
+use crate::sprache::t;
 use crate::world::{ItemKind, Spinner, World};
 use alloc::vec::Vec;
 use spatz::math::{Vec2, abs, round, sign, sin, smoothstep};
@@ -426,14 +427,14 @@ impl PuddingGame {
                         },
                     );
                     if p.cherries.is_multiple_of(10) {
-                        let t = spatz::render::overlay::fmt::<48>(format_args!("{} KIRSCHEN!", p.cherries));
+                        let t = spatz::render::overlay::fmt::<48>(format_args!("{} {}!", p.cherries, t("CHERRIES", "KIRSCHEN")));
                         self.messages.push(t.as_str(), 0xFF6080);
                     }
                 }
                 ItemKind::Ice => {
                     p.melt = (p.melt - 0.45).max(0.0);
                     self.events.push(Sfx::Ice);
-                    self.messages.push("BRRR! SCHÖN KÜHL!", 0x9EE0FF);
+                    self.messages.push(t("BRRR! NICE AND COOL!", "BRRR! SCHÖN KÜHL!"), 0x9EE0FF);
                     self.particles.burst(
                         it.pos,
                         Burst {
@@ -451,7 +452,7 @@ impl PuddingGame {
                 ItemKind::Cocoa => {
                     p.melt = (p.melt - 0.5).max(0.0);
                     self.events.push(Sfx::Ice);
-                    self.messages.push(pick(&mut self.rng, &["MMH, WARMER KAKAO!", "SCHÖN WARM!", "AAAH, KAKAO!"]), 0xFFB070);
+                    self.messages.push(pick(&mut self.rng, &[t("MMH, WARM COCOA!", "MMH, WARMER KAKAO!"), t("NICE AND WARM!", "SCHÖN WARM!"), t("AAAH, COCOA!", "AAAH, KAKAO!")]), 0xFFB070);
                     self.particles.burst(
                         it.pos,
                         Burst {
@@ -481,7 +482,7 @@ impl PuddingGame {
                     p.launch(Vec3::new(v.x, STOMP_VEL, v.z));
                     self.events.push(Sfx::Stomp);
                     self.messages
-                        .push(pick(&mut self.rng, &["PLOPP!", "ZERMATSCHT!", "MAMPF!", "DONUT-PÜREE!"]), 0xFF7EB6);
+                        .push(pick(&mut self.rng, &[t("PLOP!", "PLOPP!"), t("SQUASHED!", "ZERMATSCHT!"), t("MUNCH!", "MAMPF!"), t("DONUT PUREE!", "DONUT-PÜREE!")]), 0xFF7EB6);
                     self.particles.burst(
                         d.pos + Vec3::new(0.0, 0.3, 0.0),
                         Burst {
@@ -501,7 +502,7 @@ impl PuddingGame {
                     p.invuln = 1.2;
                     p.melt = (p.melt + 0.08).min(0.99);
                     self.events.push(Sfx::Hit);
-                    self.messages.push(pick(&mut self.rng, &["AUTSCH!", "AUA!", "HEY, DAS KLEBT!"]), 0xFF5050);
+                    self.messages.push(pick(&mut self.rng, &[t("OUCH!", "AUTSCH!"), t("OW!", "AUA!"), t("HEY, THAT IS STICKY!", "HEY, DAS KLEBT!")]), 0xFF5050);
                     self.particles.burst(
                         pos + Vec3::new(0.0, 0.5, 0.0),
                         Burst { count: 6, colors: &[pal::VANILLA], speed: 4.0, ..Burst::default() },
@@ -525,7 +526,7 @@ impl PuddingGame {
                 p.invuln = 1.0;
                 p.melt = (p.melt + 0.05).min(0.99);
                 self.events.push(Sfx::Whoosh);
-                self.messages.push(pick(&mut self.rng, &["WUSCH!", "ZACK!", "HOMERUN!"]), 0xFF5050);
+                self.messages.push(pick(&mut self.rng, &[t("WHOOSH!", "WUSCH!"), t("ZAP!", "ZACK!"), t("HOME RUN!", "HOMERUN!")]), 0xFF5050);
             }
         }
 
@@ -541,7 +542,7 @@ impl PuddingGame {
                 self.checkpoint_reached = true;
                 p.melt = 0.0;
                 self.events.push(Sfx::Checkpoint);
-                self.messages.push("CHECKPOINT! GESPEICHERT", 0x7CFF7C);
+                self.messages.push(t("CHECKPOINT! SAVED", "CHECKPOINT! GESPEICHERT"), 0x7CFF7C);
                 self.particles.burst(
                     cp.pos + Vec3::new(0.0, 1.5, 0.0),
                     Burst {
@@ -578,7 +579,7 @@ impl PuddingGame {
             if self.world.is_hot(g) {
                 if self.hot_t == 0.0 {
                     self.events.push(Sfx::Hit);
-                    self.messages.push(pick(&mut self.rng, &["AUTSCH, HEISS!", "HEISSE PLATTE!", "AUA, RUNTER DA!"]), 0xFF7030);
+                    self.messages.push(pick(&mut self.rng, &[t("OUCH, HOT!", "AUTSCH, HEISS!"), t("HOT PLATE!", "HEISSE PLATTE!"), t("OW, GET OFF THERE!", "AUA, RUNTER DA!")]), 0xFF7030);
                 }
                 self.hot_t += dt;
                 p.melt += dt * 0.5;
@@ -631,9 +632,9 @@ impl PuddingGame {
         if p.melt >= 1.0 {
             self.events.push(Sfx::Melt);
             if p.frost {
-                self.messages.push(pick(&mut self.rng, &["EINGEFROREN!", "PUDDING-EIS!", "ZU KALT!"]), 0x9EE0FF);
+                self.messages.push(pick(&mut self.rng, &[t("FROZEN!", "EINGEFROREN!"), t("PUDDING ICE CREAM!", "PUDDING-EIS!"), t("TOO COLD!", "ZU KALT!")]), 0x9EE0FF);
             } else {
-                self.messages.push(pick(&mut self.rng, &["GESCHMOLZEN!", "PUDDING-SUPPE!", "ZU HEISS!"]), 0xFFB040);
+                self.messages.push(pick(&mut self.rng, &[t("MELTED!", "GESCHMOLZEN!"), t("PUDDING SOUP!", "PUDDING-SUPPE!"), t("TOO HOT!", "ZU HEISS!")]), 0xFFB040);
             }
             self.particles.burst(
                 pos,
@@ -652,13 +653,13 @@ impl PuddingGame {
         }
         if pos.y < self.world.sea_y + 0.2 {
             self.events.push(Sfx::Splash);
-            let words: &[&str] = match self.theme {
-                Theme::Kitchen => &["PLATSCH!", "BLUBB!", "SCHOKO-BAD!"],
-                Theme::Fridge => &["PLATSCH!", "MILCHBAD!", "BLUBB!"],
-                Theme::Freezer => &["PLATSCH!", "EISKALT!", "BIBBER!"],
-                Theme::Buffet => &["PLATSCH!", "SAHNE-BAD!", "BLUBB!"],
+            let words = match self.theme {
+                Theme::Kitchen => [t("SPLASH!", "PLATSCH!"), t("BLUB!", "BLUBB!"), t("CHOCOLATE BATH!", "SCHOKO-BAD!")],
+                Theme::Fridge => [t("SPLASH!", "PLATSCH!"), t("MILK BATH!", "MILCHBAD!"), t("BLUB!", "BLUBB!")],
+                Theme::Freezer => [t("SPLASH!", "PLATSCH!"), t("ICE COLD!", "EISKALT!"), t("SHIVER!", "BIBBER!")],
+                Theme::Buffet => [t("SPLASH!", "PLATSCH!"), t("CREAM BATH!", "SAHNE-BAD!"), t("BLUB!", "BLUBB!")],
             };
-            self.messages.push(pick(&mut self.rng, words), 0xD08040);
+            self.messages.push(pick(&mut self.rng, &words), 0xD08040);
             let at = Vec3::new(pos.x, self.world.sea_y + 0.3, pos.z);
             self.particles.burst(
                 at,
@@ -865,7 +866,8 @@ mod tests {
     /// schaffbar sind – auch nach Änderungen an Physik oder Leveln).
     #[test]
     fn autopilot_beats_every_level() {
-        for (i, (name, text)) in LEVELS.iter().enumerate() {
+        for (i, name) in LEVELS.iter().enumerate() {
+            let text = &level::text(i);
             let def = level::parse(text).unwrap();
             let mut g = PuddingGame::new(&def, true);
             let dt = 1.0 / 120.0;
@@ -893,7 +895,7 @@ mod tests {
 
     #[test]
     fn progress_roundtrip_restores_cherries_and_checkpoint() {
-        let def = level::parse(LEVELS[0].1).unwrap();
+        let def = level::parse(&level::text(0)).unwrap();
         let mut g = PuddingGame::new(&def, true);
         let dt = 1.0 / 120.0;
         while g.checkpoint_idx.is_none() {

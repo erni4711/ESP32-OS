@@ -31,6 +31,26 @@ fn herkunft_gross_und_nicht_schreibbar() {
     std::fs::write(korb.join("eintrag1499.txt"), "x").unwrap();
     assert_eq!(wiederherstellen("/rd/1/Papierkorb", "eintrag1499.txt"), Ok("/rd/1/ein/langer/pfad/zum/ordner/mit/vielen/teilen/eintrag1499.txt".to_string()));
 
+    // SD-Karte: Eine Datei, die wie die Liste heisst, wird nicht zur Liste
+    let sd = wurzel.join("sd");
+    std::fs::create_dir_all(sd.join("ESP32-OS")).unwrap();
+    std::fs::create_dir_all(sd.join("a")).unwrap();
+    std::fs::write(sd.join("a/.herkunft"), "x.txt\t/rd/1/falsch.txt\n").unwrap();
+    kern::datei::einhaengen("/sd0/1", &sd);
+    let sdkorb = desktop::dateimanager::papierkorb_von("/sd0/1/a").unwrap();
+    let name = in_papierkorb("/sd0/1/a/.herkunft", &sdkorb).unwrap();
+    assert_ne!(name, ".herkunft");
+    let liste = std::fs::read_to_string(sd.join("ESP32-OS/Papierkorb/.herkunft")).unwrap();
+    assert_eq!(liste, format!("{name}\t/sd0/1/a/.herkunft\n"));
+    assert_eq!(wiederherstellen(&sdkorb, &name), Ok("/sd0/1/a/.herkunft".to_string()));
+    // Eine gefälschte Liste auf der Karte führt nicht in den internen Speicher
+    std::fs::write(sd.join("ESP32-OS/Papierkorb/.herkunft"), "x.txt\t/rd/1/boese.ini\ny.txt\t/sd0/1/../../rd/1/boese.ini\n").unwrap();
+    for n in ["x.txt", "y.txt"] {
+        std::fs::write(sd.join("ESP32-OS/Papierkorb").join(n), "x").unwrap();
+        assert!(wiederherstellen(&sdkorb, n).is_err());
+        assert!(!wurzel.join("boese.ini").exists() && sd.join("ESP32-OS/Papierkorb").join(n).exists());
+    }
+
     // Herkunftsliste schreibgeschützt: Löschen meldet den Fehler, die Datei
     // bleibt an ihrem Ort
     std::fs::write(wurzel.join("bleibt.txt"), "bleibt").unwrap();

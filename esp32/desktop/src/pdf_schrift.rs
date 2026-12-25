@@ -235,7 +235,14 @@ struct Zug {
     x: f32,
     y: f32,
     offen: bool,
+    /// Z20: Punkte bisher (Obergrenze MAX_ZUG_PUNKTE)
+    n: usize,
 }
+
+/// Z20: höchstens so viele Punkte je Glyphe. Eine präparierte Schrift
+/// (20 000 Kurven zu je 24 Punkten, mal Teilglyphen) belegte sonst
+/// Megabytes und Sekunden je Zeichen; darüber bleibt die Glyphe gekürzt.
+const MAX_ZUG_PUNKTE: usize = 50_000;
 
 impl Zug {
     fn bewegen(&mut self, x: f32, y: f32) {
@@ -251,8 +258,11 @@ impl Zug {
     }
     fn linie(&mut self, x: f32, y: f32) {
         self.anfangen();
-        if let Some(t) = self.z.last_mut() {
+        if self.n < MAX_ZUG_PUNKTE
+            && let Some(t) = self.z.last_mut()
+        {
             t.push((x, y));
+            self.n += 1;
         }
         self.x = x;
         self.y = y;
@@ -262,7 +272,10 @@ impl Zug {
         let (x0, y0) = (self.x, self.y);
         let laenge = ((x1 - x0).hypot(y1 - y0) + (x2 - x1).hypot(y2 - y1) + (x3 - x2).hypot(y3 - y2)) / 40.0;
         let n = (laenge.ceil() as usize).clamp(2, 24);
-        if let Some(t) = self.z.last_mut() {
+        if self.n < MAX_ZUG_PUNKTE
+            && let Some(t) = self.z.last_mut()
+        {
+            self.n += n;
             for i in 1..=n {
                 let s = i as f32 / n as f32;
                 let r = 1.0 - s;
@@ -519,6 +532,8 @@ impl TrueType {
         let f2 = |i: usize| i16_an(d, i).map(|v| f32::from(v) / 16384.0);
         let mut p = 10;
         let mut aus = Vec::new();
+        // Z20: Punkte aller Teile zusammen (Obergrenze MAX_ZUG_PUNKTE)
+        let mut punkte = 0usize;
         for _ in 0..64 {
             let flags = u16_an(d, p)?;
             let gid = u32::from(u16_an(d, p + 2)?);
@@ -552,10 +567,11 @@ impl TrueType {
             }
             if let Some(teil) = self.glyphe(gid, tiefe + 1, budget) {
                 for z in teil {
+                    punkte += z.len();
                     aus.push(z.into_iter().map(|(x, y)| (a * x + c * y + e, b * x + dd * y + f)).collect());
                 }
             }
-            if flags & 0x20 == 0 {
+            if flags & 0x20 == 0 || punkte > MAX_ZUG_PUNKTE {
                 break;
             }
         }
@@ -839,10 +855,17 @@ impl Cff {
                     }
                     3 => {
                         let r = usize::from(u16_an(&d, o + 1)?);
+                        // Z20: die Bereiche müssen aufsteigen – sonst füllten
+                        // 65 535 Bereiche je 65 535 Einträge (Milliarden Schritte)
+                        let mut ende = 0usize;
                         for k in 0..r {
                             let p = o + 3 + k * 3;
                             let (a, fd) = (usize::from(u16_an(&d, p)?), *d.get(p + 2)?);
                             let b = usize::from(u16_an(&d, p + 3)?);
+                            if a < ende || b <= a {
+                                break;
+                            }
+                            ende = b;
                             for w in fd_wahl.iter_mut().take(b.min(n)).skip(a) {
                                 *w = fd;
                             }
@@ -1668,5 +1691,23 @@ mod tests {
         assert_eq!(name_zeichen(b"adieresis"), Some('ä'));
         assert_eq!(name_zeichen(b"uni20AC"), Some('€'));
         assert_eq!(name_zeichen(b"a.sc"), Some('a'));
+    }
+}
+
+#[cfg(test)]
+mod z20_tests {
+    use super::*;
+
+    #[test]
+    fn zug_begrenzt_die_punkte() {
+        let mut z = Zug::default();
+        z.bewegen(0.0, 0.0);
+        for i in 0..200_000 {
+            z.linie(i as f32, 1.0);
+            z.kubisch(0.0, 0.0, 1000.0, 1000.0, i as f32, 0.0);
+        }
+        let n: usize = z.fertig().iter().map(Vec::len).sum();
+        assert!(n >= MAX_ZUG_PUNKTE, "bis zur Grenze wird gezeichnet: {n}");
+        assert!(n <= MAX_ZUG_PUNKTE + 30, "darüber nicht: {n}");
     }
 }

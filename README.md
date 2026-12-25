@@ -2,13 +2,14 @@
 
 A KolibriOS-compatible OS running natively on an ESP32-P4 touch console.
 
-![ESP32-OS on the board: desktop, browser, App store, music player, PDF viewer, weather, Quake and file manager (screenshots from the framebuffer)](docs/images/esp32-os.gif)
+![Desktop with widgets, start menu, music player, notes, calendar, timer, settings in dark and the lock screen, all in the Liquid Glass style](docs/images/esp32-os.gif)
+
+*The Liquid Glass style from the current source code, rendered on a PC from the same code that runs on the board. The default style looks like KolibriOS, see [the three styles](docs/images/styles.png).*
 
 | | |
 |---|---|
-| ![Web browser](docs/images/browser.png) | ![PDF viewer](docs/images/pdf-viewer.png) |
-| ![Notes with on-screen keyboard](docs/images/notes-keyboard.png) | ![Würfelwelt](docs/images/wuerfelwelt.png) |
-| ![Weather](docs/images/weather.png) | |
+| ![Web browser on the board](docs/images/browser.png) | ![Cube World, a block world to explore and build in](docs/images/wuerfelwelt.png) |
+| ![Chess against the computer](docs/images/chess.png) | ![Settings in the dark Liquid Glass style](docs/images/settings-dark.png) |
 
 ESP32-OS re-implements the KolibriOS system functions in Rust instead of emulating x86. Original KolibriOS C programs are compiled for the RISC-V CPU and run unchanged. On top of that run a touch desktop, system programs, the NetSurf web browser and four games.
 
@@ -20,13 +21,13 @@ Measured on the board (Waveshare ESP32-P4-WIFI6-Touch-LCD-5, chip revision v1.x,
 
 | | Value | Evidence |
 |---|---|---|
-| OS image | 5.6 MiB (5,841,584 bytes), 93.8 % of its 5.9 MiB flash slot (Waveshare) | [release_paket_v1.2.txt](docs/nachweise/v12/release_paket_v1.2.txt) |
-| Power-on to desktop | 3.5 s | [o4_1_apps_log.txt](docs/nachweise/o4/o4_1_apps_log.txt) |
+| OS image | 5.2 MiB (5,450,096 bytes) in release 1.3, 87.5 % of its 5.9 MiB flash slot; current source code 5.7 MiB, 96.3 % (Waveshare) | [release_paket_v1.3.txt](docs/nachweise/v13/release_paket_v1.3.txt), [release_paket_v1.4.txt](docs/nachweise/v14/release_paket_v1.4.txt) |
+| Power-on to desktop | 3.5 s with a microSD card, about 6.5 s without (the Waveshare waits 3 s for one) | [o4_1_apps_log.txt](docs/nachweise/o4/o4_1_apps_log.txt), [starttest_release_v1.3.txt](docs/nachweise/v13/starttest_release_v1.3.txt) |
 | Browser scrolling | 32 frames/s (Wikipedia article) | [o1_scroll_log.txt](docs/nachweise/o1/o1_scroll_log.txt) |
 | PDF page (A4 with photo, text, shapes) | 0.24 s | [z1_board_log.txt](docs/nachweise/z1/z1_board_log.txt) |
-| Games | Pudding-Panik 55, Doom 55, Würfelwelt 27.6, Quake 27.5 frames/s | [o4/](docs/nachweise/o4/) |
+| Games | Pudding Panic 55, Doom 55, Cube World 27.6, Quake 27.5 frames/s | [o4/](docs/nachweise/o4/) |
 | Wi-Fi throughput (TCP) | 11.6 Mbit/s to the board, 9.8 Mbit/s from the board | [w8_durchsatz.txt](docs/nachweise/w8_durchsatz.txt) |
-| Endurance | two 75 min endurance runs during the 1.0.6 work, no new run for 1.0.7 (all programs, menu, browser, sleep mode): 0 crashes, 0 resets, internal RAM stable (218 → 214 KB) | [dauertest_75min_2.txt](docs/nachweise/q2_5/dauertest_75min_2.txt) |
+| Endurance | 40 + 35 min with release 1.3 on the Guition (34 programs, menu, browser; 928 program starts): 0 crashes, 0 resets, internal RAM stable (197 → 204 KB) | [dauerlauf_guition_v1.3.txt](docs/nachweise/v13/dauerlauf_guition_v1.3.txt) |
 
 ## Supported boards
 
@@ -35,12 +36,13 @@ Measured on the board (Waveshare ESP32-P4-WIFI6-Touch-LCD-5, chip revision v1.x,
 | Waveshare ESP32-P4-WIFI6-Touch-LCD-5 (default) | 5" 720×1280 | 32 MB | releases or build from source |
 | Waveshare ESP32-P4-WIFI6-Touch-LCD-X | 10.1" 800×1280 | 32 MB |  build from source |
 | Guition JC4880P443C_I_W | 4.3" 480×800 | 16 MB | release files starting with `guition-` and the web flasher (choose the board); or build from source ([Building](#building)) |
+| Waveshare ESP32-P4-WIFI6-Touch-LCD-10.1 (experimental, by erni4711) | 10.1" 800×1280 | 32 MB | build from source on Windows ([firmware README](esp32/firmware/README.md)); no release files, no updates over Wi-Fi |
 
-The screenshots and measurements above are from the Waveshare board.
+The measurements above are from the Waveshare board unless noted otherwise. Pictures marked as rendered on a PC come from the same code that runs on the boards.
 
 ## Quick start
 
-Install the latest release (1.2, chip revision v1.x). In the web flasher, choose your board first. Release files without a prefix are for the Waveshare, files starting with `guition-` are for the Guition; never flash one board's files on the other. The steps below describe the Waveshare; on the Guition use its USB port ("USB JTAG/serial debug unit").
+Install the latest release (1.3, chip revision v1.x). In the web flasher, choose your board first. Release files without a prefix are for the Waveshare, files starting with `guition-` are for the Guition; never flash one board's files on the other. The steps below describe the Waveshare; on the Guition use its USB port ("USB JTAG/serial debug unit").
 
 **Web flasher** (Chrome or Edge on a desktop computer): open the [ESP32-OS web flasher](https://theunkn0wnc0de.github.io/ESP32-OS/), connect the board's USB TO UART port, click *Connect*, choose the board's serial port and click *Install*. Without *Erase device*, settings and saved Wi-Fi networks are kept ([o8_webflasher.txt](docs/nachweise/o8/o8_webflasher.txt)).
 
@@ -66,13 +68,12 @@ Boards with chip revision v3.x and changes to the code: build from source, see [
 | Area | What works |
 |---|---|
 | Kernel | KolibriOS system functions in Rust, one heap per program, crash isolation with error dialog, compositor with dirty rectangles, two firmware slots with automatic rollback |
-| KolibriOS programs | Original C programs, unchanged: PasswordGen, TinyHashView and the clayer samples; native box_lib, libimg, proc_lib, libini, network |
-| Desktop | Icons, taskbar with Wi-Fi signal, clock and optional memory indicator, start menu, tap, long press, swipe and pinch, on-screen keyboard (Swiss German, US), English and German interface, first-run wizard |
-| Programs | File manager (microSD and internal flash), image viewer (JPEG in hardware, PNG, GIF, BMP; phone photos up to 48 megapixels), PDF viewer, settings, notes, calculator, unit converter, paint, clock with alarm, timer and stopwatch, calendar, weather (Open-Meteo, 5-day forecast, no API key), music player (MP3, WAV), task manager, screenshot tool, console with the KolibriOS shell (pipes, redirection) |
-| Storage apps | Native `.eapp` windowed programs written in Rust (`no_std`) or C, loaded from internal storage or microSD, with touch events and app-local files; [SDKs and counter examples](esp32/apps/README.md). Trusted code only; requires opt-in `-NativeApps` firmware. Rust counter verified from internal storage on LCD-X revision 3.2; microSD execution is not yet hardware-verified. |
-| Wi-Fi 6 | Via the ESP32-C6: scan and connect by touch, remembered networks, time via NTP |
+| KolibriOS programs | Original C programs: the clayer samples unchanged, PasswordGen and TinyHashView with an adapted window layout; native box_lib, libimg, proc_lib, libini, network |
+| Desktop | Icons, taskbar with Wi-Fi signal and clock, optional memory indicator, start menu, tap, long press, swipe and pinch, on-screen keyboard (Swiss German, US; accents on hold, cursor by swiping the space bar), English and German interface, first-run wizard |
+| Programs | File manager (microSD and internal flash), image viewer (JPEG in hardware, PNG, GIF, BMP; phone photos up to 48 megapixels), PDF viewer, settings, notes, calculator, unit converter, paint, clock with alarm (by weekday), timer and stopwatch, calendar, weather (Open-Meteo, 5-day forecast with hourly curve, no API key), music player (MP3, WAV, Ogg, MIDI), task manager, screenshot tool, console with the KolibriOS shell (pipes, redirection) |
+| Storage apps | Native `.eapp` windowed programs written in Rust (`no_std`) or C, loaded from internal storage or microSD, with touch events and app-local files; [SDKs and counter examples](esp32/apps/README.md). Trusted code only; requires opt-in `-NativeApps` firmware. Rust counter verified from internal storage on LCD-X revision 3.2; microSD execution is not yet hardware-verified. || Wi-Fi 6 | Via the ESP32-C6: scan and connect by touch, remembered networks, time via NTP |
 | Browser | NetSurf 3.11, HTTPS with certificate check, tabs, bookmarks, history, downloads, zoom, forms, JavaScript (QuickJS-ng: DOM, events, timers, fetch, cookies, localStorage) |
-| Games | Pudding-Panik, Würfelwelt, Doom, Quake, started from the desktop; Number Slide, Mine Field, Sudoku, Four in a Row, Snake, Pairs and Solitaire (in a window) |
+| Games | Pudding Panic, Cube World, Doom, Quake, started from the desktop; Number Slide, Mine Field, Sudoku, Four in a Row, Snake, Pairs, Solitaire and Chess (in a window) |
 | Updates | Firmware update over Wi-Fi from GitHub releases with SHA-256 check and rollback; tested on the board from 0.9 to 1.0 ([u1_update.txt](docs/nachweise/u1/u1_update.txt)) |
 
 In Settings → Display, enable **Taskbar memory** to show free system PSRAM
@@ -86,6 +87,52 @@ PSRAM available to the system, but less reserved space for other programs;
 the actual saving depends on the board and available memory. Turn it back on
 and restart to restore the normal pool. The browser remains in the firmware.
 
+### New in 1.4
+
+In the source code, not in a release yet ([Building](#building)). Most of this needs the style *Liquid Glass* or *Plain* (Settings > Personalise); the default style *KolibriOS* stays as it was. All details are in the [changelog](CHANGELOG.md).
+
+- **New look, your choice:** *Liquid Glass* (clear glass panels over the wallpaper, smooth fonts), *Plain*, or *KolibriOS* as before (the default); light or dark, accent colours (or automatic, matching the wallpaper), wallpapers, seven icon sets and animations in Settings > Personalise
+
+  ![Three looks: KolibriOS (default), Liquid Glass light and dark, each with desktop and start menu (rendered on a PC from the same code)](docs/images/styles.png)
+
+- **Readable on any wallpaper**, your own photos too: over dark places the glass turns dark and the text white
+- **Glass island:** music, radio, a running timer or a file transfer in the background shows as a pill in the taskbar; tap it for pause, next and stop
+- **Clock:** a timer with a ring, quick choice from 1 to 30 minutes and repeat; an alarm by weekday or just once
+- **App overview:** swipe up from the taskbar to see all open windows side by side
+
+  ![App overview with four windows, and the glass island as a card with a running timer (rendered on a PC from the same code)](docs/images/overview_island.png)
+
+- **One window per program:** tapping an open program brings it to the front; press and hold it in the taskbar for a second window or to close it
+- **Wi-Fi map:** draw your walls, walk around and tap where you stand; the map shows where the signal is good or weak
+- **More widgets:** the next appointment, a month sheet, your last note and a photo; when there is no room they form a stack, swipe on it to see the next one
+- **Folders on the desktop:** when arranging, drag one icon onto the middle of another; press and hold a program in the start menu to put it on the desktop or take it off
+- **Gallery** in the Image Viewer: thumbnails of all photos, drawings and screenshots; set any of them as wallpaper from its menu. Files shows small previews too
+
+  ![Desktop with note, clock and month widgets, two of them stacked, and the gallery with sample pictures (rendered on a PC from the same code)](docs/images/widgets_gallery.png)
+
+- **Notifications** stay in a list in the quick settings, with a dot at the clock while something is unread
+- **Lock screen clocks:** six to choose from, including hands, a ring of minutes and the time in words
+- **Swipe back:** in from the left edge, one level back, also in the browser
+- **Speed test** in the network tools: download, upload and response time of your internet connection
+- **Music** with title, artist and cover, a bar to skip within a track, and a widget for the desktop
+- **Notes** that save themselves, with the first words of every note in the list
+- **Search** for programs, settings, notes, appointments and files, and it calculates too
+- **Files over Wi-Fi** also creates folders in the browser, and renames and deletes (into the recycle bin if the card has a folder `ESP32-OS`) once you allow it on the device
+- **Room temperature** and humidity in Weather, with an SHT3x sensor on the I²C pins (not tried with a real sensor yet); free memory in the taskbar as an option (both ideas by erni4711)
+
+### New in 1.3
+
+- **Remote control:** a browser on a PC or phone in the same Wi-Fi shows the screen and controls the device with mouse, finger and keyboard (random key in the address, QR code; not encrypted, so for your own Wi-Fi only)
+- **Files over Wi-Fi:** upload to and download from the microSD card in the browser, with progress and QR code
+- **Backup on the microSD card:** settings, appointments, bookmarks and saved games; restore from the settings or the first-run setup (never included: Wi-Fi passwords, PIN, cookies, browser history)
+- **Photo frame:** the always-on display can show photos from the microSD card
+- **Settings survive** a reset or power cut in the middle of a save (journal for the internal storage)
+- **Internet radio:** MP3 stations over HTTP with title display and automatic reconnect
+- **Lock screen** with PIN, always-on clock and lock after a set time; **dark mode**; **desktop widgets** and free arrangement of the icons; search in the start menu
+- **News** (RSS and Atom), calendar appointments with reminder, Wake-on-LAN, Wi-Fi analyzer, network tools, chess
+- **Meshtastic (beta):** needs an SX1262 LoRa module; tested against an emulated chip only, not over the air
+- **Battery level** on the Waveshare without soldering
+- The OS image is about 390 KB smaller than 1.2 (Guition: 89 % instead of 96 % of its slot)
 ## Limitations
 
 - Wi-Fi passwords are stored unencrypted in flash (no flash encryption, no eFuses).
@@ -94,8 +141,7 @@ and restart to restore the normal pool. The browser remains in the firmware.
 - The browser draws rounded corners, shadows and grid columns in a simplified way: no `gap`, no animations (transitions jump to their end state), only the first outer shadow.
 - The image viewer scales large JPEG and PNG photos down while decoding (JPEG by 1/2, 1/4 or 1/8). A 12-megapixel phone photo opens in 5.9 s, a 48-megapixel image in 11.4 s; 39 to 45 % of that is reading the microSD card ([p2g_messung.txt](docs/nachweise/p2_gross/p2g_messung.txt)). Progressive JPEGs need more memory: 12 megapixels open, 48 megapixels are refused. GIF and BMP open up to about 0.85 megapixels.
 - All programs share one address space. A faulty program is stopped and reported, but can still disturb the system.
-- No battery gauge chip or camera module is fitted. The LCD-X 10.1" has an onboard battery voltage divider; the default board needs an optional external divider.
-- Release images combine GPL-2.0 code (NetSurf, KolibriOS) with Apache-2.0 code (ESP-IDF). Whether binaries may be distributed in this combination has not been settled; the source code is not affected.
+- No battery gauge chip or camera module is fitted. The Waveshare boards measure battery voltage through their onboard dividers (charging state is not visible to software); the default board needs an optional external divider.- Release images combine GPL-2.0 code (NetSurf, KolibriOS) with Apache-2.0 code (ESP-IDF). Whether binaries may be distributed in this combination has not been settled; the source code is not affected.
 - Both build scripts build both boards: `build_flash.sh --board guition` (macOS/Linux) and `bauen_flashen.ps1 -Board guition` (Windows).
 - Guition: from 1.1 on there are two firmware slots and updates over Wi-Fi (only `guition-esp32os.bin`, SHA-256 check, rollback). Install 1.1 once over USB, because the partition layout changed; Guition settings are lost once. Sound, the microSD slot, Doom and Quake were tested by the contributor on his board.
 

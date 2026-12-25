@@ -129,6 +129,12 @@ fn meer_netze() -> (Mesh, Mesh) {
     (boden, oben)
 }
 
+/// Z21: lassen sich diese Bytes als Spielstand laden? (Wahl zwischen der
+/// Datei und ihrer Sicherung beim Start)
+pub fn stand_gueltig(bytes: &[u8]) -> bool {
+    welt::Welt::laden(bytes).is_some()
+}
+
 impl Wuerfelwelt {
     /// Neue Welt oder gespeicherter Stand (Bytes aus `speichern`).
     pub fn neu(spielstand: Option<&[u8]>) -> Self {
@@ -193,7 +199,15 @@ impl Wuerfelwelt {
 
     fn spieler_laden(&mut self, r: &[u8]) {
         let f = |i: usize| r.get(i * 4..i * 4 + 4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-        if let (Some(x), Some(y), Some(z), Some(yaw), Some(pitch), Some(zeit)) = (f(0), f(1), f(2), f(3), f(4), f(5)) {
+        if let (Some(x), Some(y), Some(z), Some(yaw), Some(pitch), Some(zeit)) = (f(0), f(1), f(2), f(3), f(4), f(5))
+            // Z21: nur endliche Werte in der Welt (NaN oder Riesenwerte ergaben
+            // einen Spieler ohne Kollision, der so wieder gespeichert wurde);
+            // sonst bleibt die Startposition
+            && [x, y, z, yaw, pitch, zeit].iter().all(|v| v.is_finite())
+            && (0.0..welt::GX as f32).contains(&x)
+            && (0.0..welt::GZ as f32).contains(&z)
+            && (-16.0..welt::GY as f32 + 64.0).contains(&y)
+        {
             self.spieler.pos = Vec3::new(x, y, z);
             self.spieler.yaw = yaw;
             self.spieler.pitch = pitch;
@@ -601,6 +615,33 @@ mod tests {
     use super::*;
 
     const DT: f32 = 1.0 / 55.0;
+
+    #[test]
+    fn z21_kaputter_spielstand_laedt_nichts_unsinniges() {
+        let frisch = Wuerfelwelt::neu(None);
+        let start = frisch.spieler.pos;
+        let mut gut = frisch.spielstand();
+        let n = u32::from_le_bytes(gut[8..12].try_into().unwrap()) as usize;
+        let rest = 12 + 4 * n;
+        // NaN und Riesenwerte als Position: die Startposition bleibt
+        for wert in [f32::NAN, f32::INFINITY, 1e30, -5000.0] {
+            let mut d = gut.clone();
+            d[rest..rest + 4].copy_from_slice(&wert.to_le_bytes());
+            let w = Wuerfelwelt::neu(Some(&d));
+            assert_eq!(w.spieler.pos, start, "x = {wert}");
+            assert!(stand_gueltig(&d));
+        }
+        // unbekannte Blockart in den Änderungen: ignoriert
+        gut[8..12].copy_from_slice(&1u32.to_le_bytes());
+        gut.truncate(12);
+        gut.extend_from_slice(&[5, 0, 0, 200]);
+        let (w, _) = Welt::laden(&gut).expect("lädt");
+        assert!(w.aenderungen_bytes().len() == 12, "keine Änderung übernommen");
+        // Anzahl, die mal 4 über 32 Bit hinausläuft: kein Stand
+        let mut d = gut.clone();
+        d[8..12].copy_from_slice(&0x4000_0001u32.to_le_bytes());
+        assert!(!stand_gueltig(&d));
+    }
 
     #[test]
     fn startet_auf_der_insel_und_zeichnet() {

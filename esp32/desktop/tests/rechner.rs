@@ -80,4 +80,12 @@ fn rechner_12_mal_3_5() {
         }
         bis(|| anzeige_zuletzt() == soll, tasten);
     }
+
+    // Z44: Tipp auf die Anzeige kopiert die Zahl in die Zwischenablage
+    let (x, y, w, h) = desktop::rechner::ANZEIGE;
+    f.tippen(AX + x + w / 2, AY + y + h / 2);
+    bis(|| sys::ablage_text().as_deref() == Some("205"), "Anzeige kopiert");
+    std::thread::sleep(Duration::from_millis(200));
+    let (w, h, px) = sys::foto();
+    desktop::bild_schreiben(&dir.join("z44_rechner_kopiert.png"), &spatz::image::encode_png(w, h, &px));
 }

@@ -19,6 +19,9 @@ function Umgebung-Leeren {
 }
 
 Umgebung-Leeren
+# Die Tipps gelten für den Stil „KolibriOS“ (Vorgabe am Gerät) – im Testbuild
+# fest, ohne die Wahl am Board zu ändern
+$env:ESP32OS_STIL_TEST = '2'
 $env:ESP32OS_AUTOPILOT = (Get-Content "$PSScriptRoot\d4_autopilot.txt" -Raw).Trim()
 $env:KONSOLE_BILDER = (Get-Content "$PSScriptRoot\d4_fotos.txt" -Raw).Trim()
 $sek = 60
@@ -38,8 +41,8 @@ $muster = [ordered]@{
     'Guru Meditation (CPU-Fehler)' = 'Guru Meditation'
     'abort()'                     = 'abort\(\) was called'
     'Rust-Panik'                  = 'PANIK:'
-    'Programm abgestürzt'         = 'abgestürzt|Absturz von'
-    'Speicher voll'               = 'Speicher voll|SpeicherVoll'
+    'Programm abgestürzt'         = 'ABSTURZ: Programm|abgestürzt|Absturz von'
+    'Speicher voll'               = 'Speicher voll|SpeicherVoll|zu wenig Systemspeicher|kein Start'
     'Neustart (Boot-ROM)'         = '^rst:0x'
 }
 $zeilen = @("D4 Papierkorb am Board $(Get-Date -Format s), Port $Port")

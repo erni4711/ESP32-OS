@@ -6,6 +6,7 @@ use core::ffi::c_char;
 
 unsafe extern "C" {
     fn esp32os_sd_einbinden(ort: *const c_char, mit_ldo: i32) -> i32;
+    fn esp32os_sd_ldo_fehlte() -> i32;
     fn esp32os_sd_mb() -> u32;
     fn esp32os_sd_versorgung_aus(ms: i32);
 }
@@ -44,8 +45,11 @@ pub fn sd_einbinden() -> i32 {
     // Erst mit LDO-Versorgung (P4-Referenzschaltung), sonst ohne.
     // SAFETY: einmal beim Start, Pfad lebt statisch.
     let mut r = unsafe { esp32os_sd_einbinden(c"/sdcard".as_ptr(), 1) };
-    if r != 0 {
-        log::warn!("SD-Karte mit LDO 4: Fehler 0x{r:x} – zweiter Versuch ohne LDO");
+    // Z21: zweiter Versuch nur, wenn der LDO-Kanal selbst fehlte – sonst
+    // war es derselbe Versuch, und ohne Karte wartete jeder Start doppelt
+    // SAFETY: reine Abfrage.
+    if r != 0 && unsafe { esp32os_sd_ldo_fehlte() } != 0 {
+        log::warn!("SD-Karte: LDO 4 nicht verfügbar (0x{r:x}) – Versuch ohne LDO");
         // SAFETY: wie oben.
         r = unsafe { esp32os_sd_einbinden(c"/sdcard".as_ptr(), 0) };
     }
@@ -175,6 +179,23 @@ pub fn einhaengen() {
         log::info!("SD-Karte eingehängt: {} MB als /sd0/1", sd_mb());
     } else {
         log::warn!("Keine SD-Karte (Fehler 0x{r:x}) – /sd0/1 fehlt");
+        // Entwicklung (Z78/Z79): `ESP32OS_KARTE_TEST=1` – ein Ordner im
+        // internen Speicher als Karte, mit zwei Bildern und zwei PDFs
+        if option_env!("ESP32OS_KARTE_TEST").is_some() {
+            for o in ["/daten/karte", "/daten/karte/ESP32-OS", "/daten/karte/ESP32-OS/Fotos"] {
+                let _ = std::fs::create_dir(o);
+            }
+            let ok = [
+                ("ESP32-OS/Fotos/a.jpg", &include_bytes!("../../desktop/tests/bilder/foto.jpg")[..]),
+                ("ESP32-OS/Fotos/b.jpg", include_bytes!("../../desktop/tests/bilder/progressiv.jpg")),
+                ("bericht.pdf", include_bytes!("../../desktop/tests/pdf/bericht.pdf")),
+                ("quickstart.pdf", include_bytes!("../../desktop/tests/pdf/quickstart.pdf")),
+            ]
+            .iter()
+            .all(|(n, d)| std::fs::write(format!("/daten/karte/{n}"), d).is_ok());
+            kern::datei::einhaengen("/sd0/1", "/daten/karte");
+            log::warn!("Testbuild: /daten/karte als SD-Karte (Dateien {ok})");
+        }
     }
 }
 
@@ -310,6 +331,20 @@ pub fn musik_testdaten() {
     // D2: Ogg-Datei aus `ESP32OS_OGG_TEST` (bleibt lokal)
     #[cfg(esp32os_ogg_test)]
     testdaten_ablegen("Musik-Test", "Musik_Test", &[("Test.ogg", include_bytes!(env!("ESP32OS_OGG_PFAD")))]);
+}
+
+/// Entwicklungs-Build (Z137): MP3 mit Cover nach `/sys/Musik_Test`, dazu
+/// dieselbe ohne Angaben, der Ton je dreimal hintereinander.
+#[cfg(esp32os_cover_test)]
+pub fn cover_testdaten() {
+    const DATEI: &[u8] = include_bytes!(env!("ESP32OS_COVER_PFAD"));
+    const ORDNER: &str = "/daten/Musik_Test";
+    let ton = desktop::musikinfo::id3_laenge(DATEI) as usize;
+    let _ = std::fs::create_dir_all(ORDNER);
+    for (n, kopf) in [("01.mp3", &DATEI[..ton]), ("02 - Night Trio - Headlights.mp3", &[])] {
+        let d = [kopf, &DATEI[ton..], &DATEI[ton..], &DATEI[ton..]].concat();
+        log::warn!("Cover-Test: {n} ({} Byte): {:?}", d.len(), std::fs::write(format!("{ORDNER}/{n}"), d).map_err(|e| e.to_string()));
+    }
 }
 
 /// Entwicklungs-Build (Z1): die Test-PDFs des PDF-Betrachters

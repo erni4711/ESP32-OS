@@ -274,6 +274,8 @@ fn annehmen_innen(nr: u32) -> Result<(u32, SocketAddrV4), u32> {
         match l.accept() {
             Ok((t, von)) => {
                 let _ = t.set_nonblocking(false);
+                // wie beim Verbinden: kleine Antworten sofort schicken (Z75)
+                let _ = t.set_nodelay(true);
                 let von = match von {
                     std::net::SocketAddr::V4(v) => v,
                     _ => SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
@@ -317,8 +319,24 @@ fn senden_innen(nr: u32, daten: &[u8], flags: u32) -> Result<usize, u32> {
         let _ = t.set_nonblocking(inhalt(&s).nichtblockierend);
         return r;
     }
-    (&*t).write_all(daten).map_err(|e| code(&e))?;
-    Ok(daten.len())
+    // Z19: blockierend in Häppchen wie Empfangen – `write_all` ohne Zeitlimit
+    // hing für immer, wenn die Gegenstelle nicht las (Programm nicht mehr
+    // zu beenden)
+    let _ = t.set_write_timeout(Some(HAEPPCHEN));
+    let mut n = 0;
+    while n < daten.len() {
+        match (&*t).write(&daten[n..]) {
+            Ok(0) => return Err(code(&ErrorKind::WriteZero.into())),
+            Ok(k) => n += k,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
+                if crate::prozess::ende_angefordert() {
+                    return if n > 0 { Ok(n) } else { Err(ECONNABORTED) };
+                }
+            }
+            Err(e) => return if n > 0 { Ok(n) } else { Err(code(&e)) },
+        }
+    }
+    Ok(n)
 }
 
 /// 75.7 Empfangen: Anzahl Bytes, 0 = Gegenseite hat geschlossen.

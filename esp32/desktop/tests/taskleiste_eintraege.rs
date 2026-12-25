@@ -5,20 +5,19 @@
 //! haben einen Eintrag, die Reihenfolge bleibt (nach dem Start), das Menü
 //! hat keinen.
 use kern::{KernAlloc, sys};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 #[global_allocator]
 static A: KernAlloc = KernAlloc;
 static SYSTEM_FREI: AtomicUsize = AtomicUsize::new(4 * 1024 * 1024);
-static POOL_FREI: AtomicUsize = AtomicUsize::new(8 * 1024 * 1024);
-static POOL_VORHANDEN: AtomicBool = AtomicBool::new(true);
+const POOL_GESAMT: usize = 8 * 1024 * 1024;
 
 fn speicherbereich() -> Vec<u32> {
     let (w, h, px) = sys::foto();
     let mut bild = Vec::new();
     for y in h as usize - desktop::shell::LEISTE_H as usize..h as usize {
-        bild.extend_from_slice(&px[y * w as usize + 440..y * w as usize + 528]);
+        bild.extend_from_slice(&px[y * w as usize + 520..y * w as usize + 580]);
     }
     bild
 }
@@ -61,23 +60,15 @@ fn alle_fenster_feste_reihenfolge_ohne_menue() {
     kern::fenster::bildschirm(640, 360);
     kern::skin::anwenden(kern::skin::STANDARD, 2).unwrap();
     desktop::shell::anwendungen_setzen(&desktop::anwendungen());
-    desktop::shell::taskleisten_speicher_quelle_setzen(|| {
-        (SYSTEM_FREI.load(Relaxed), POOL_VORHANDEN.load(Relaxed).then(|| POOL_FREI.load(Relaxed)))
-    });
+    desktop::taskmanager::speicher_quelle_setzen(|| [(0, 0), (SYSTEM_FREI.load(Relaxed), POOL_GESAMT)]);
     let leiste = kern::starte_name("@taskbar").unwrap();
     std::thread::sleep(Duration::from_millis(1000));
     let ohne = speicherbereich();
-    desktop::konfig::TASKLEISTE_SPEICHER.store(true, Relaxed);
+    desktop::leiste::SPEICHER.store(true, Relaxed);
     bis(|| speicherbereich() != ohne, "Speicheranzeige erscheint");
     let vorher = speicherbereich();
     SYSTEM_FREI.store(2 * 1024 * 1024, Relaxed);
     bis(|| speicherbereich() != vorher, "Systemspeicher aktualisiert");
-    let vorher = speicherbereich();
-    POOL_FREI.store(6 * 1024 * 1024, Relaxed);
-    bis(|| speicherbereich() != vorher, "Poolspeicher aktualisiert");
-    let vorher = speicherbereich();
-    POOL_VORHANDEN.store(false, Relaxed);
-    bis(|| speicherbereich() != vorher, "fehlender Pool angezeigt");
     let pids: Vec<u32> = ["rechner", "uhr", "kalender", "info"].iter().map(|p| kern::starte_name(p).unwrap()).collect();
     for &p in &pids {
         bis(|| sys::fenster_liste().iter().any(|f| f.pid == p), "Fenster");

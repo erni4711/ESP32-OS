@@ -33,9 +33,10 @@ for arg in sys.argv[1:]:
                         str(q), "-o", str(o)], check=True)
         aus = subprocess.run([nm, "--defined-only", "-g", str(o)], check=True, capture_output=True, text=True).stdout
     syms = sorted({z.split()[-1] for z in aus.splitlines() if z.split() and z.split()[-2] in "TDBCRVW"} - FREMD)
+    stand = "Fenster angepasst" if name in ("passwordgen", "thashview") else "unverändert"
     zeilen = [
         f"/* Erzeugt von werkzeuge/praefix.py – nicht von Hand ändern.",
-        f" * Programm „{name}“: {quelle} (KolibriOS, GPL-2.0, unverändert). */",
+        f" * Programm „{name}“: {quelle} (KolibriOS, GPL-2.0, {stand}). */",
     ]
     for s in syms:
         zeilen.append(f"#define {s} {name}_{s}")

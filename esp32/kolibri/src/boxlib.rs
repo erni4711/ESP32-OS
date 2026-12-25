@@ -22,6 +22,8 @@ const ED_MOUSE_ON: u32 = 0x100;
 const ED_INSERT: u32 = 0x80;
 /// ESP32-OS: Rechte Taste (langer Druck) schon behandelt.
 const ED_RECHTS: u32 = 0x1_0000;
+/// ESP32-OS (Z81): hohes Feld wie die Knöpfe der Oberfläche (40 Punkte).
+pub const ED_HOCH: u32 = 0x2_0000;
 
 #[repr(C, packed)]
 pub struct EditBox {
@@ -48,6 +50,9 @@ pub struct EditBox {
     pub char_width: u32,
 }
 
+/// Schrift der hohen Felder.
+const STIL: kern::glatt::Stil = kern::glatt::Stil::Text;
+
 fn klein(text_color: u32) -> bool {
     text_color & 0x3000_0000 == 0
 }
@@ -73,13 +78,19 @@ impl EditBox {
         if self.text.is_null() {
             return;
         }
-        let n = neu.len().min(self.max as usize);
-        // Nicht mitten in einem UTF-8-Zeichen abschneiden
-        let n = if utf8(self.text_color) {
-            (0..=n).rev().find(|&i| core::str::from_utf8(&neu[..i]).is_ok()).unwrap_or(0)
-        } else {
-            n
-        };
+        let mut n = neu.len().min(self.max as usize);
+        // Nicht mitten in einem UTF-8-Zeichen abschneiden (Z21: nur an der
+        // Schnittstelle zurückgehen – vorher endete der Text am ersten
+        // ungültigen Byte irgendwo davor)
+        if utf8(self.text_color) && n < neu.len() && neu[n] & 0xC0 == 0x80 {
+            let mut k = n;
+            while k > 0 && n - k < 3 && neu[k] & 0xC0 == 0x80 {
+                k -= 1;
+            }
+            if neu[k] >= 0xC0 {
+                n = k;
+            }
+        }
         // SAFETY: Puffer hat max+1 Bytes.
         unsafe {
             core::ptr::copy_nonoverlapping(neu.as_ptr(), self.text, n);
@@ -88,10 +99,23 @@ impl EditBox {
         self.size = n as u32;
         self.pos = self.pos.min(self.size);
     }
+    /// Z21: Werte, die das C-Programm gesetzt hat, in den Text zwingen
+    /// (kürzt es `size`, standen Cursor und Auswahl hinter dem Ende →
+    /// Panik bei der nächsten Taste).
+    fn ordnen(&mut self) {
+        self.size = self.size.min(self.max);
+        self.pos = self.pos.min(self.size);
+        self.shift = self.shift.min(self.size);
+        self.shift_old = self.shift_old.min(self.size);
+    }
     fn masse(&mut self) {
         let (cw, ch) = if klein(self.text_color) { (6, 9) } else { (8, 16) };
         self.char_width = cw;
-        self.height = ch + 6;
+        self.height = if self.flags & ED_HOCH != 0 { 40 } else { ch + 6 };
+    }
+    /// Abstand des Textes vom linken und rechten Rand.
+    fn innen(&self) -> i32 {
+        if self.flags & ED_HOCH != 0 { 12 } else { 3 }
     }
     fn dekodiere(&self, b: &[u8]) -> Vec<char> {
         if utf8(self.text_color) {
@@ -103,14 +127,49 @@ impl EditBox {
     fn zeichen(&self) -> Vec<char> {
         self.dekodiere(self.bytes())
     }
+    /// Zeichen, wie sie zu sehen sind (Passwort verdeckt), ihre Breiten, und
+    /// ob in der glatten Schrift (Z97): hohe Felder der eigenen Oberfläche,
+    /// solange sie jedes Zeichen kennt. Felder der C-Programme behalten die
+    /// Schrift, die das Programm verlangt.
+    fn sichtbar(&self) -> (Vec<char>, Vec<i32>, bool) {
+        let mut z = self.zeichen();
+        let glatt = self.flags & ED_HOCH != 0 && !kern::thema::oldschool() && z.iter().all(|&c| kern::glatt::kennt(STIL, c));
+        if self.flags & ED_PASS != 0 {
+            z.fill(if glatt && kern::glatt::kennt(STIL, '•') { '•' } else { '*' });
+        }
+        let breite = |c: char| if glatt { kern::glatt::breite(STIL, c.encode_utf8(&mut [0; 4])) } else { self.char_width as i32 };
+        let b = z.iter().map(|&c| breite(c)).collect();
+        (z, b, glatt)
+    }
     fn zeichen_pos(&self) -> usize {
         self.dekodiere(&self.bytes()[..(self.pos as usize).min(self.size as usize)]).len()
     }
-    fn laenge(&self, c: char) -> usize {
-        if utf8(self.text_color) { c.len_utf8() } else { 1 }
-    }
+    /// Byte-Stelle vor dem Zeichen `z`. Z21: aus den echten Bytes – ein
+    /// ungültiges Byte zählte sonst als Ersatzzeichen mit 3 Byte.
     fn byte_pos(&self, z: usize) -> u32 {
-        self.zeichen().iter().take(z).map(|&c| self.laenge(c)).sum::<usize>() as u32
+        let b = self.bytes();
+        if !utf8(self.text_color) {
+            return z.min(b.len()) as u32;
+        }
+        let mut n = 0usize;
+        let mut pos = 0usize;
+        for stueck in b.utf8_chunks() {
+            for c in stueck.valid().chars() {
+                if n == z {
+                    return pos as u32;
+                }
+                n += 1;
+                pos += c.len_utf8();
+            }
+            if !stueck.invalid().is_empty() {
+                if n == z {
+                    return pos as u32;
+                }
+                n += 1;
+                pos += stueck.invalid().len();
+            }
+        }
+        pos as u32
     }
     /// Zeichen in der Kodierung des Puffers (None = nicht darstellbar).
     fn kodiere(&self, c: char) -> Option<Vec<u8>> {
@@ -150,6 +209,24 @@ fn rahmen(x: i32, y: i32, w: i32, h: i32, c: u32) {
     rect(x + w - 1, y, 1, h, c);
 }
 
+/// Grund und Rand eines Eingabefelds: runde Ecken, im Stil „KolibriOS“ das
+/// Rechteck des Originals.
+fn feld_malen((x, y, w, h): (i32, i32, i32, i32), grund: u32, rand: u32) {
+    if kern::thema::oldschool() {
+        rahmen(x, y, w, h, rand);
+        rect(x + 1, y + 1, w - 2, h - 2, grund);
+        return;
+    }
+    let r = (h * 3 / 10).clamp(5, 12);
+    // `malen` rechnet Farben nicht um: hier wie die übrigen Aufrufe
+    let welt = sys::farbwelt();
+    let (rand, grund) = (kern::thema::umrechnen(rand, welt), kern::thema::umrechnen(grund, welt));
+    sys::malen(|z| {
+        crate::ui::z_schleier(z, (x, y, w, h), r, (rand, 256));
+        crate::ui::z_schleier(z, (x + 1, y + 1, w - 2, h - 2), r - 1, (grund, 256));
+    });
+}
+
 /// Mausposition relativ zum Fenster bzw. Arbeitsbereich (wie Funktion 37.1).
 fn maus() -> (i32, i32, bool) {
     let m = sys::maus(1);
@@ -157,36 +234,42 @@ fn maus() -> (i32, i32, bool) {
 }
 
 pub fn edit_box_draw(ed: &mut EditBox) {
+    ed.ordnen();
     ed.masse();
     let (x, y, w, h) = (ed.left as i32, ed.top as i32, ed.width as i32, ed.height as i32);
     let fokus = ed.flags & (ED_FOCUS | ED_ALWAYS_FOCUS) != 0;
-    rahmen(x, y, w, h, if fokus { ed.focus_border_color } else { ed.blur_border_color });
-    rect(x + 1, y + 1, w - 2, h - 2, if ed.flags & ED_DISABLED != 0 { 0xCACACA } else { ed.color });
-    let cw = ed.char_width as i32;
-    let platz = ((w - 6) / cw).max(1) as usize;
-    let zeichen: Vec<char> = if ed.flags & ED_PASS != 0 { vec!['*'; ed.zeichen().len()] } else { ed.zeichen() };
-    let zp = ed.zeichen_pos();
-    let mut off = ed.offset as usize;
-    if zp < off {
-        off = zp;
-    }
-    if zp > off + platz {
-        off = zp - platz;
+    let innen = ed.innen();
+    feld_malen((x, y, w, h), if ed.flags & ED_DISABLED != 0 { 0xCACACA } else { ed.color }, if fokus { ed.focus_border_color } else { ed.blur_border_color });
+    let platz = w - 2 * innen;
+    let (zeichen, breiten, glatt) = ed.sichtbar();
+    let weite = |a: usize, b: usize| breiten[a.min(b)..b].iter().sum::<i32>();
+    let zp = ed.zeichen_pos().min(zeichen.len());
+    // so weit nach links geschoben, dass der Cursor zu sehen ist
+    let mut off = (ed.offset as usize).min(zp);
+    while weite(off, zp) > platz && off < zp {
+        off += 1;
     }
     ed.offset = off as u32;
+    let bis = (off..zeichen.len()).find(|&i| weite(off, i + 1) > platz).unwrap_or(zeichen.len());
     let ty = y + (h - if klein(ed.text_color) { 9 } else { 16 }) / 2;
     // Auswahl
     if ed.shift != ed.shift_old && fokus {
         let (a, b) = (ed.shift.min(ed.shift_old) as usize, ed.shift.max(ed.shift_old) as usize);
-        let za = String::from_utf8_lossy(&ed.bytes()[..a.min(ed.size as usize)]).chars().count();
-        let zb = String::from_utf8_lossy(&ed.bytes()[..b.min(ed.size as usize)]).chars().count();
-        let (va, vb) = (za.max(off), zb.min(off + platz));
+        // Z21: in der Kodierung des Feldes (cp866-Felder zählten sonst falsch)
+        let za = ed.dekodiere(&ed.bytes()[..a.min(ed.size as usize)]).len();
+        let zb = ed.dekodiere(&ed.bytes()[..b.min(ed.size as usize)]).len();
+        let (va, vb) = (za.max(off), zb.min(bis));
         if vb > va {
-            rect(x + 3 + (va - off) as i32 * cw, ty - 1, (vb - va) as i32 * cw, h - 4, ed.shift_color);
+            rect(x + innen + weite(off, va), ty - 1, weite(va, vb), 18.min(h - 4), ed.shift_color);
         }
     }
-    let sichtbar: String = zeichen.iter().skip(off).take(platz).collect();
-    text_feld(x + 3, ty, &sichtbar, ed.text_color);
+    let text: String = zeichen[off..bis].iter().collect();
+    if glatt {
+        let farbe = kern::thema::umrechnen(ed.text_color & 0xFF_FFFF, sys::farbwelt());
+        sys::malen(|z| kern::glatt::zeichnen(z, STIL, x + innen, y + h / 2 - kern::glatt::grundlinie(STIL) + kern::glatt::versal(STIL) / 2, &text, farbe));
+    } else {
+        text_feld(x + innen, ty, &text, ed.text_color);
+    }
     if fokus && ed.flags & ED_DISABLED == 0 {
         // Auch ein von Anfang an fokussiertes Feld meldet sich (Bildschirmtastatur),
         // samt Lage, damit die Tastatur es nicht verdeckt.
@@ -194,8 +277,13 @@ pub fn edit_box_draw(ed: &mut EditBox) {
             sys::textfeld_fokus(true);
             sys::textfeld_lage(x, y, w, h);
         }
-        let cx = x + 3 + (zp - off) as i32 * cw;
-        rect(cx, y + 2, 1, h - 4, ed.text_color & 0xFF_FFFF);
+        let cx = x + innen + weite(off, zp);
+        let hoch = (h - 4).min(22);
+        if glatt {
+            sys::malen(|z| z.fuellen565(cx, y + (h - hoch) / 2, 2, hoch, kern::grafik::zu565(kern::thema::akzent())));
+        } else {
+            rect(cx, y + (h - hoch) / 2, 1, hoch, ed.text_color & 0xFF_FFFF);
+        }
         ed.cl_curs_x = cx as u32;
         ed.cl_curs_y = (y + 2) as u32;
     }
@@ -264,6 +352,7 @@ pub fn edit_box_mouse(ed: &mut EditBox) {
     if ed.flags & ED_DISABLED != 0 {
         return;
     }
+    ed.ordnen();
     ed.masse();
     let (mx, my, links) = maus();
     let (x, y, w, h) = (ed.left as i32, ed.top as i32, ed.width as i32, ed.height as i32);
@@ -273,6 +362,12 @@ pub fn edit_box_mouse(ed: &mut EditBox) {
         ed.flags |= ED_RECHTS;
         fokus_setzen(ed, true);
         kontext(ed);
+        // Der Finger, der das Menü mit einem Tipp daneben schloss, ist noch
+        // unten: Er gilt nicht als Tipp neben das Feld, die Tastatur bleibt
+        let (mx, my, links) = maus();
+        if links && !(mx >= x && my >= y && mx < x + w && my < y + h) {
+            ed.flags |= ED_MOUSE_ON;
+        }
         return;
     }
     if !rechts {
@@ -280,13 +375,22 @@ pub fn edit_box_mouse(ed: &mut EditBox) {
     }
     if links {
         if drin {
-            let z = (((mx - x - 3) + ed.char_width as i32 / 2) / ed.char_width as i32).max(0) as usize + ed.offset as usize;
-            let z = z.min(ed.zeichen().len());
+            // vor oder nach dem Zeichen, je nach getroffener Hälfte
+            let (_, breiten, _) = ed.sichtbar();
+            let mut px = mx - x - ed.innen();
+            let mut z = (ed.offset as usize).min(breiten.len());
+            while z < breiten.len() && px >= breiten[z] - breiten[z] / 2 {
+                px -= breiten[z];
+                z += 1;
+            }
             let p = ed.byte_pos(z);
             if ed.flags & ED_MOUSE_ON == 0 {
                 // Druck beginnt: Cursor setzen, Auswahl leeren
                 ed.flags |= ED_MOUSE_ON;
                 ed.shift_old = p;
+                // Tipp ins Feld zeigt eine mit „Weg“ ausgeblendete
+                // Bildschirmtastatur wieder
+                sys::textfeld_angetippt();
             }
             ed.pos = p;
             ed.shift = p;
@@ -323,6 +427,7 @@ pub fn edit_box_key(ed: &mut EditBox, key_val: u32) {
     if key_val & 0xFF == 1 {
         return; // Puffer war leer
     }
+    ed.ordnen();
     if key_val & 0xFF == 3 {
         if let Some(c) = char::from_u32(key_val >> 16) {
             edit_box_einfuegen(ed, &c.to_string());
@@ -391,6 +496,7 @@ pub fn edit_box_einfuegen(ed: &mut EditBox, text: &str) {
     if ed.flags & ED_FIGURE_ONLY != 0 && !text.chars().all(|c| c.is_ascii_digit()) {
         return;
     }
+    ed.ordnen();
     auswahl_loeschen(ed);
     let mut v = ed.bytes().to_vec();
     let p = ed.pos as usize;
@@ -462,14 +568,40 @@ pub fn init_checkbox2(cb: &mut CheckBox) {
 pub fn check_box_draw2(cb: &mut CheckBox) {
     let (x, w) = ((cb.left_s >> 16) as i32, (cb.left_s & 0xFFFF) as i32);
     let (y, h) = ((cb.top_s >> 16) as i32, (cb.top_s & 0xFFFF) as i32);
-    rect(x, y, w, h, cb.color);
-    rahmen(x, y, w, h, cb.border_color);
-    if cb.flags & CH_AN != 0 {
-        rect(x + 3, y + 3, w - 6, h - 6, cb.border_color);
+    let an = cb.flags & CH_AN != 0;
+    if kern::thema::oldschool() || w < 12 || h < 12 {
+        rect(x, y, w, h, cb.color);
+        rahmen(x, y, w, h, cb.border_color);
+        if an {
+            rect(x + 3, y + 3, w - 6, h - 6, cb.border_color);
+        }
+    } else {
+        // Z81: rundes Kästchen, gewählt in der Akzentfarbe mit Haken
+        let akzent = kern::thema::akzent();
+        let grund = kern::thema::umrechnen(cb.color, sys::farbwelt());
+        sys::malen(|z| {
+            crate::ui::z_schleier(z, (x, y, w, h), 5, if an { (akzent, 256) } else { (kern::thema::farben().text2, 200) });
+            if an {
+                crate::ui::z_zeichen(z, x + w / 2, y + h / 2, 16, crate::ui::Zeichen::Haken, 0xFFFFFF);
+            } else {
+                crate::ui::z_schleier(z, (x + 1, y + 1, w - 2, h - 2), 4, (grund, 256));
+            }
+        });
     }
     let th = if klein(cb.text_color) { 9 } else { 16 };
     let t = als_text(ctext(cb.text), cb.text_color);
-    text_feld(x + w + cb.ch_text_margin as i32, y + (h - th) / 2, &t, cb.text_color);
+    let tx = x + w + cb.ch_text_margin as i32;
+    let breite = cb.size_of_str as i32;
+    // glatt, wenn der Text in seinen Platz passt (das Programm rechnet mit 8
+    // Punkten je Zeichen)
+    if kern::thema::oldschool() || klein(cb.text_color) || kern::glatt::breite(crate::ui::Schrift::Text, &t) > breite + 6 {
+        text_feld(tx, y + (h - th) / 2, &t, cb.text_color);
+    } else {
+        sys::malen(|z| {
+            let farbe = z.textfarbe(cb.text_color & 0xFF_FFFF, tx, y + h / 2);
+            crate::ui::z_text(z, tx, y + h / 2, breite + 6, crate::ui::Schrift::Text, &t, farbe);
+        });
+    }
 }
 
 pub fn check_box_mouse2(cb: &mut CheckBox) {
@@ -529,12 +661,14 @@ pub struct Scrollbar {
 fn bahn(s: &Scrollbar, laenge: i32, anfang: i32) -> (i32, i32, i32, i32) {
     let btn = s.btn_height as i32;
     let (b0, bl) = (anfang + btn, (laenge - 2 * btn).max(1));
-    let max = s.max_area.max(1) as i32;
-    let cur = (s.cur_area as i32).clamp(0, max);
-    let gl = (bl * cur / max).max(8.min(bl));
+    // Z21: in i64 – Bereiche ab 2^31 liessen `clamp` mit verkehrten Grenzen
+    // in Panik geraten, grosse Bereiche liefen bei `bl * cur` über
+    let max = i64::from(s.max_area.max(1));
+    let cur = i64::from(s.cur_area).min(max);
+    let gl = ((i64::from(bl) * cur / max) as i32).max(8.min(bl));
     let spiel = (max - cur).max(1);
-    let pos = (s.position as i32).clamp(0, spiel);
-    let g0 = b0 + (bl - gl) * pos / spiel;
+    let pos = i64::from(s.position).min(spiel);
+    let g0 = b0 + (i64::from(bl - gl) * pos / spiel) as i32;
     (b0, bl, g0, gl)
 }
 
@@ -584,7 +718,7 @@ fn scroll_maus(s: &mut Scrollbar, vertikal: bool) {
             s.position = s.position.saturating_sub(1);
             s.m_keys = 2;
         } else if btn > 0 && m >= anfang + laenge - btn {
-            s.position = (s.position + 1).min(spiel);
+            s.position = s.position.saturating_add(1).min(spiel);
             s.m_keys = 2;
         } else if m >= g0 && m < g0 + gl {
             s.m_pos = (m - g0) as u32;
@@ -635,7 +769,8 @@ pub fn progressbar_draw(p: &mut Progressbar) {
     let (x, y, w, h) = (p.left as i32, p.top as i32, p.width as i32, p.height as i32);
     rahmen(x, y, w, h, p.frame_color);
     let span = p.max.saturating_sub(p.min).max(1);
-    let v = p.value.clamp(p.min, p.max) - p.min;
+    // Z21: kein `clamp` – mit min > max geriet es in Panik
+    let v = p.value.max(p.min).min(p.max.max(p.min)) - p.min;
     let fw = ((w - 2) as i64 * i64::from(v) / i64::from(span)) as i32;
     rect(x + 1, y + 1, fw, h - 2, p.progress_color);
     rect(x + 1 + fw, y + 1, w - 2 - fw, h - 2, p.back_color);
@@ -767,7 +902,7 @@ mod c {
     macro_rules! export {
         ($name:ident, $typ:ty, $f:path) => {
             #[unsafe(no_mangle)]
-            pub unsafe extern "system" fn $name(p: *mut $typ) {
+            pub unsafe extern "system-unwind" fn $name(p: *mut $typ) {
                 if let Some(p) = unsafe { p.as_mut() } {
                     $f(p);
                 }
@@ -788,7 +923,7 @@ mod c {
     export!(frame_draw, Frame, super::frame_draw);
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn edit_box_key(p: *mut EditBox, key: u32) {
+    pub unsafe extern "system-unwind" fn edit_box_key(p: *mut EditBox, key: u32) {
         if let Some(p) = unsafe { p.as_mut() } {
             super::edit_box_key(p, key);
         }
@@ -796,26 +931,27 @@ mod c {
 
     /// `ksys_oskey_t` ist ein 32-Bit-Wert wie Funktion 2.
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn edit_box_key_safe(p: *mut EditBox, key: u32) {
+    pub unsafe extern "system-unwind" fn edit_box_key_safe(p: *mut EditBox, key: u32) {
         if let Some(p) = unsafe { p.as_mut() } {
             super::edit_box_key(p, key);
         }
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn edit_box_set_text(p: *mut EditBox, t: *const u8) {
+    pub unsafe extern "system-unwind" fn edit_box_set_text(p: *mut EditBox, t: *const u8) {
         if let Some(p) = unsafe { p.as_mut() } {
-            super::edit_box_set_text(p, ctext(t));
+            // eigene Kopie: „Prüfsummen“ übergibt den Puffer des Felds selbst
+            super::edit_box_set_text(p, &ctext(t).to_vec());
         }
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn option_box_draw(l: *mut *mut OptionBox) {
+    pub unsafe extern "system-unwind" fn option_box_draw(l: *mut *mut OptionBox) {
         unsafe { super::option_box_draw(l) }
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn option_box_mouse(l: *mut *mut OptionBox) {
+    pub unsafe extern "system-unwind" fn option_box_mouse(l: *mut *mut OptionBox) {
         unsafe { super::option_box_mouse(l) }
     }
 }

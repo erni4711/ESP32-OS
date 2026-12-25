@@ -10,6 +10,8 @@
 
 static sdmmc_card_t* karte;
 static sd_pwr_ctrl_handle_t versorgung;
+/* Z21: LDO-Kanal liess sich nicht belegen (nur dann lohnt ein Versuch ohne) */
+static int ldo_fehlte;
 
 /* Liefert ESP_OK (0) oder einen esp_err_t. */
 int esp32os_sd_einbinden(const char* ort, int mit_ldo)
@@ -26,13 +28,23 @@ int esp32os_sd_einbinden(const char* ort, int mit_ldo)
         sd_pwr_ctrl_ldo_config_t ldo = { .ldo_chan_id = 4 };
         esp_err_t e = sd_pwr_ctrl_new_on_chip_ldo(&ldo, &versorgung);
         if (e != ESP_OK) {
+            versorgung = NULL;
+            ldo_fehlte = 1;
             return e;
         }
     }
-    host.pwr_ctrl_handle = versorgung;
+    /* Z21: ohne LDO wirklich ohne Versorgungssteuerung (vorher war der
+     * zweite Versuch derselbe wie der erste) */
+    host.pwr_ctrl_handle = mit_ldo ? versorgung : NULL;
     sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
     slot.width = 4;
     return esp_vfs_fat_sdmmc_mount(ort, &host, &slot, &cfg, &karte);
+}
+
+/* 1, wenn der letzte Versuch mit LDO schon am Belegen des Kanals scheiterte. */
+int esp32os_sd_ldo_fehlte(void)
+{
+    return ldo_fehlte;
 }
 
 /* SD-Versorgung über LDO-Kanal 4 für `ms` Millisekunden ausschalten

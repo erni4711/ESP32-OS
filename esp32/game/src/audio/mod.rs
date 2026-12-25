@@ -50,10 +50,16 @@ pub enum Sfx {
     Abbauen,
     Setzen,
     Schritt,
+    /// Desktop: Wecktöne, Bildschirmtastatur, Mitteilung.
+    Glocken,
+    Harfe,
+    Digital,
+    Taste,
+    Hinweis,
 }
 
 impl Sfx {
-    pub const ALL: [Sfx; 24] = [
+    pub const ALL: [Sfx; 29] = [
         Sfx::Jump,
         Sfx::Land,
         Sfx::LandHard,
@@ -78,6 +84,11 @@ impl Sfx {
         Sfx::Abbauen,
         Sfx::Setzen,
         Sfx::Schritt,
+        Sfx::Glocken,
+        Sfx::Harfe,
+        Sfx::Digital,
+        Sfx::Taste,
+        Sfx::Hinweis,
     ];
 
     fn from_u8(v: u8) -> Option<Sfx> {

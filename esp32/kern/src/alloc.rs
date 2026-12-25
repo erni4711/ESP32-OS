@@ -270,6 +270,47 @@ pub mod spur {
     }
 }
 
+/// Z119: Ab dieser Grösse darf ein Block des Systems im Pool der Programme
+/// liegen (kleinere blieben dort als Krümel zwischen den Bereichen).
+const IM_POOL_AB: usize = 8 * 1024;
+/// Ab dieser Grösse zählt, ob der System-Heap danach noch einen grossen
+/// Block hat; darunter genügt der gesamte freie Platz.
+const GROSS_AB: usize = 128 * 1024;
+/// So viel behält der System-Heap, solange der Pool Platz hat.
+const HEAP_SCHONEN: usize = 512 * 1024;
+
+/// Block für das System: aus seinem Heap, solange der gesund ist; sonst aus
+/// dem Pool der Programme. Hat der keinen Platz, doch aus dem Heap.
+///
+/// # Safety
+/// Gültiges Layout (Grösse > 0).
+unsafe fn system_holen(l: Layout, null: bool) -> *mut u8 {
+    use crate::bereichspool as pool;
+    let darf = l.size() >= IM_POOL_AB && l.align() <= pool::AUSRICHTUNG && pool::angelegt();
+    let aus_pool = || {
+        let p = pool::gross_holen(l.size());
+        if null && !p.is_null() {
+            // SAFETY: frischer Block dieser Grösse.
+            unsafe { p.write_bytes(0, l.size()) };
+        }
+        p
+    };
+    let knapp = darf && {
+        let pl = PL.load(Ordering::Acquire);
+        // SAFETY: PL zeigt auf eine `'static`-Plattform.
+        !pl.is_null() && unsafe { if l.size() >= GROSS_AB { ((*pl).system_frei)() } else { ((*pl).system_frei_gesamt)() } } < l.size() + HEAP_SCHONEN
+    };
+    if knapp {
+        let p = aus_pool();
+        if !p.is_null() {
+            return p;
+        }
+    }
+    // SAFETY: gültiges Layout laut Vertrag.
+    let p = unsafe { if null { System.alloc_zeroed(l) } else { System.alloc(l) } };
+    if p.is_null() && darf && !knapp { aus_pool() } else { p }
+}
+
 /// `#[global_allocator]` des Systems (Board und PC).
 pub struct KernAlloc;
 
@@ -334,7 +375,7 @@ unsafe impl GlobalAlloc for KernAlloc {
             return p;
         }
         // SAFETY: gültiges Layout laut Vertrag.
-        system_zaehlen(unsafe { System.alloc(l) }, l.size())
+        system_zaehlen(unsafe { system_holen(l, false) }, l.size())
     }
 
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
@@ -348,7 +389,7 @@ unsafe impl GlobalAlloc for KernAlloc {
             return p;
         }
         // SAFETY: gültiges Layout.
-        system_zaehlen(unsafe { System.alloc_zeroed(l) }, l.size())
+        system_zaehlen(unsafe { system_holen(l, true) }, l.size())
     }
 
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
@@ -362,10 +403,21 @@ unsafe impl GlobalAlloc for KernAlloc {
             None => {
                 #[cfg(feature = "native-global-heap")]
                 if crate::native_heap::free(p, None) { return; }
+                let im_pool = crate::bereichspool::gross_frei(p as usize);
+                if im_pool == Some(false) {
+                    crate::sys::freigabe_abgelehnt(p);
+                    return;
+                }
                 not_austragen(p);
-                system_frei_zaehlen(p, l.size());
-                // SAFETY: p stammt aus dem System-Heap.
-                unsafe { System.dealloc(p, l) }
+                SYSTEM_BYTES.fetch_sub(l.size() as isize, Ordering::Relaxed);
+                #[cfg(not(target_os = "espidf"))]
+                spur::frei(p);
+                #[cfg(not(target_os = "espidf"))]
+                spur::pc_frei(p);
+                if im_pool.is_none() {
+                    // SAFETY: p stammt aus dem System-Heap.
+                    unsafe { System.dealloc(p, l) }
+                }
             }
         }
     }

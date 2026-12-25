@@ -1,12 +1,13 @@
 //! Dateimanager (P1) – nativ im KolibriOS-Stil (Vorbild Eolite; KolibriOS
 //! hat keinen Dateimanager in C: KFM/KFar sind FASM, Eolite ist C--).
 //!
-//! Touch: links die Geräte (SD-Karte, interner Speicher), rechts die Liste.
-//! Tippen auf einen Ordner öffnet ihn, auf eine Datei öffnet sie mit dem
-//! zugehörigen Programm. Langer Druck auf einen Eintrag = Kontextmenü
-//! (Öffnen, Kopieren, Ausschneiden, Umbenennen, Löschen); oben die Knöpfe
-//! „Hoch“, „Neuer Ordner“, „Einfügen“. Wischen blättert. Namen werden in
-//! einem Dialog mit Eingabefeld eingegeben (Bildschirmtastatur öffnet sich).
+//! Touch: links die Geräte (SD-Karte, interner Speicher) mit dem freien
+//! Platz, rechts die Liste zum Wischen. Tippen auf einen Ordner öffnet ihn,
+//! auf eine Datei öffnet sie mit dem zugehörigen Programm. Der Knopf mit den
+//! drei Punkten (oder langer Druck) zeigt das Menü eines Eintrags (Öffnen,
+//! Kopieren, Ausschneiden, Umbenennen, Löschen); oben „Zurück“, „Neuer
+//! Ordner“, „Einfügen“. Namen werden in einem Dialog mit Eingabefeld
+//! eingegeben (Bildschirmtastatur öffnet sich).
 //!
 //! D4 Papierkorb: „Löschen“ verschiebt in den Papierkorb des Geräts (SD:
 //! `ESP32-OS/Papierkorb` – auf der SD-Karte schreibt ESP32-OS nur in seinen
@@ -16,35 +17,42 @@
 //! Ohne Papierkorb (SD ohne Ordner ESP32-OS) wird wie bisher endgültig
 //! gelöscht.
 //! Jede Änderung schreibt die Dateiliste ins Systemprotokoll (`DM:`).
+//! Z38: links unten steht der freie Speicher des Geräts (bei jedem Neulesen
+//! bestimmt, nicht bei jedem Zeichnen).
 
+use crate::kleinbild::{self, Listenbilder};
 use crate::shell::{LEISTE_H, bild_auf, bildschirm, kontextmenue, symbol};
+use crate::ui::{self, Art, Bildlauf, Lage, Schrift, Zeichen};
 use kern::sprache::t;
 use kern::{datei, sys};
 use kolibri::boxlib::{EditBox, edit_box_draw, edit_box_key, edit_box_mouse, edit_box_set_text};
 use kolibri::dekoder::Rgba;
 use std::sync::{Arc, Mutex};
 
-/// Breite der Geräteleiste, Höhe der Knopfleiste, Zeilenhöhe (42 px ≈ 7,3 mm).
-pub const SEITE_W: i32 = 150;
-pub const LEISTE: i32 = 46;
+/// Zeilenhöhe der Liste (42 px ≈ 7,3 mm), Geräteleiste, Kopf und Liste.
 pub const ZEILE: i32 = 42;
+pub(crate) const SEITE: Lage = (2, 0, 158, 258);
+const X: i32 = 172;
+const B: i32 = 450;
+const KOPF: i32 = 46;
+/// Sicht der Dateiliste.
+pub const LISTE: Lage = (X - 6, KOPF, B + 10, 258 - KOPF);
+/// Lage der Liste im Stil „KolibriOS“ (gleich hoch).
+const ALT_LISTE: Lage = (154, KOPF, 466, 258 - KOPF);
 const BLOCK: usize = 32 * 1024;
 
-const K_HOCH: u32 = 2;
-const K_NEU: u32 = 3;
-const K_EINFUEGEN: u32 = 4;
-const K_KORB: u32 = 5;
-const K_LEEREN: u32 = 6;
+pub const K_HOCH: u32 = 2;
+pub const K_NEU: u32 = 3;
+pub const K_EINFUEGEN: u32 = 4;
+pub const K_KORB: u32 = 5;
+pub const K_LEEREN: u32 = 6;
 /// Name des Papierkorbs und der Herkunftsliste darin.
 pub const KORB: &str = "Papierkorb";
 const HERKUNFT: &str = ".herkunft";
-const K_GERAET: u32 = 10;
-const K_EINTRAG: u32 = 100;
-
-const HG: u32 = 0xF0F0F0;
-/// Symbol des Papierkorbs (KolibriOS-Symbolsatz).
-const SYMBOL_KORB: usize = 39;
-const WAHL: u32 = 0xCFE0F5;
+pub const K_GERAET: u32 = 10;
+pub const K_EINTRAG: u32 = 100;
+/// Menü eines Eintrags (drei Punkte).
+pub const K_MEHR: u32 = 100_000;
 
 /// Eintrag eines Ordners.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +60,10 @@ pub struct Eintrag {
     pub name: String,
     pub ordner: bool,
     pub groesse: u64,
+    /// geändert am (Tag, Monat, Jahr); 0 = unbekannt
+    pub datum: (u8, u8, u16),
+    /// … um (Sekunde, Minute, Stunde)
+    pub zeit: (u8, u8, u8),
 }
 
 /// Ordner lesen (ohne „.“/„..“), Ordner zuerst, dann nach Namen.
@@ -72,7 +84,13 @@ pub fn lesen(pfad: &str) -> Result<Vec<Eintrag>, u32> {
             let z = &b[o + 40..o + 560];
             let name = String::from_utf8_lossy(&z[..z.iter().position(|&c| c == 0).unwrap_or(0)]).into_owned();
             if name != "." && name != ".." && !name.is_empty() {
-                v.push(Eintrag { name, ordner: attr & 0x10 != 0, groesse: u64::from_le_bytes(g) });
+                v.push(Eintrag {
+                    name,
+                    ordner: attr & 0x10 != 0,
+                    groesse: u64::from_le_bytes(g),
+                    datum: (b[o + 28], b[o + 29], u16::from_le_bytes([b[o + 30], b[o + 31]])),
+                    zeit: (b[o + 24], b[o + 25], b[o + 26]),
+                });
             }
         }
         if c != datei::OK || n < 64 {
@@ -84,16 +102,16 @@ pub fn lesen(pfad: &str) -> Result<Vec<Eintrag>, u32> {
     Ok(v)
 }
 
-fn verbinden(ordner: &str, name: &str) -> String {
+pub(crate) fn verbinden(ordner: &str, name: &str) -> String {
     format!("{}/{}", ordner.trim_end_matches('/'), name)
 }
 
-fn eltern(p: &str) -> String {
+pub(crate) fn eltern(p: &str) -> String {
     let t = datei::normalisieren(p, "/");
     format!("/{}", t[..t.len().saturating_sub(1)].join("/"))
 }
 
-fn name_von(p: &str) -> &str {
+pub(crate) fn name_von(p: &str) -> &str {
     p.trim_end_matches('/').rsplit('/').next().unwrap_or("")
 }
 
@@ -120,6 +138,16 @@ fn einhaengung(p: &str) -> Option<String> {
 /// Höchstens 100 Versuche (ein Dateisystem ohne lange Namen bildet alle
 /// Varianten auf denselben Kurznamen ab – dann `None` statt Endlosschleife).
 pub fn freier_name(ordner: &str, name: &str) -> Option<String> {
+    let kopie = t("Copy", "Kopie");
+    frei(ordner, name, |stamm, n| if n == 1 { format!("{stamm} ({kopie})") } else { format!("{stamm} ({kopie} {n})") })
+}
+
+/// Für Neues, das keine Kopie ist: „x.txt“, sonst „x 2.txt“, „x 3.txt“ …
+pub fn neuer_name(ordner: &str, name: &str) -> Option<String> {
+    frei(ordner, name, |stamm, n| format!("{stamm} {}", n + 1))
+}
+
+fn frei(ordner: &str, name: &str, bauen: impl Fn(&str, u32) -> String) -> Option<String> {
     if art(&verbinden(ordner, name)).is_none() {
         return Some(name.to_string());
     }
@@ -127,10 +155,7 @@ pub fn freier_name(ordner: &str, name: &str) -> Option<String> {
         Some(i) if i > 0 => (&name[..i], &name[i..]),
         _ => (name, ""),
     };
-    let kopie = t("Copy", "Kopie");
-    (1..=100)
-        .map(|n| if n == 1 { format!("{stamm} ({kopie}){endung}") } else { format!("{stamm} ({kopie} {n}){endung}") })
-        .find(|k| art(&verbinden(ordner, k)).is_none())
+    (1..=100).map(|n| bauen(stamm, n) + endung).find(|k| art(&verbinden(ordner, k)).is_none())
 }
 
 fn liegt_in(kind: &str, eltern: &str) -> bool {
@@ -206,6 +231,34 @@ pub fn loeschen(p: &str) -> Result<(), u32> {
     }
 }
 
+/// Datei anlegen oder ersetzen, ohne den alten Stand zu gefährden: erst die
+/// neue daneben („…~“), dann die alte weg und umbenennen (FAT benennt nicht
+/// über eine bestehende Datei). Reicht der Platz nicht, bleibt die alte.
+/// Fällt mittendrin der Strom aus, liegt der neue Stand in „…~“.
+pub fn ersetzen(p: &str, daten: &[u8]) -> u32 {
+    let neu = art(p).is_none();
+    let ziel = if neu { p.to_string() } else { format!("{p}~") };
+    let (c, _) = datei::erstellen(&ziel, daten);
+    if c != datei::OK {
+        // kein halber Rest
+        datei::loeschen(&ziel);
+        return c;
+    }
+    if neu {
+        return c;
+    }
+    let c = datei::loeschen(p);
+    if c != datei::OK {
+        datei::loeschen(&ziel);
+        return c;
+    }
+    match datei::umbenennen(&ziel, name_von(p)) {
+        // (schon da: Ein anderes Fenster hat es beim Lesen nachgeholt)
+        c if c != datei::OK && art(p) != Some(false) => datei::erstellen(p, daten).0,
+        _ => datei::OK,
+    }
+}
+
 /// Verschieben: auf derselben Partition umbenennen, sonst kopieren + löschen.
 pub fn verschieben(q: &str, z: &str) -> Result<(), u32> {
     if liegt_in(z, q) {
@@ -236,6 +289,15 @@ pub fn papierkorb_von(p: &str) -> Option<String> {
     } else {
         Some(verbinden(&wurzel, KORB))
     }
+}
+
+/// Liegt `p` im Papierkorb, oder enthält es ihn?
+pub(crate) fn beim_korb(p: &str) -> bool {
+    papierkorb_von(p).is_some_and(|k| beruehrt(p, &k))
+}
+
+pub(crate) fn beruehrt(p: &str, korb: &str) -> bool {
+    liegt_in(p, korb) || liegt_in(korb, p)
 }
 
 /// Ist `p` selbst ein Papierkorb?
@@ -275,7 +337,7 @@ fn herkunft_schreiben(korb: &str, liste: &[(String, String)]) -> Result<(), u32>
 }
 
 /// Ordner samt fehlenden Elternordnern anlegen.
-fn ordner_pfad_anlegen(p: &str) -> Result<(), u32> {
+pub(crate) fn ordner_pfad_anlegen(p: &str) -> Result<(), u32> {
     if art(p) == Some(true) {
         return Ok(());
     }
@@ -293,7 +355,10 @@ fn ordner_pfad_anlegen(p: &str) -> Result<(), u32> {
 /// Liefert den Namen im Papierkorb.
 pub fn in_papierkorb(p: &str, korb: &str) -> Result<String, u32> {
     ordner_pfad_anlegen(korb)?;
-    let name = freier_name(korb, name_von(p)).ok_or(datei::VERWEIGERT)?;
+    // (eine Datei, die heisst wie die Herkunftsliste, würde sonst zu ihr)
+    let name = name_von(p);
+    let name = if name.eq_ignore_ascii_case(HERKUNFT) { &name[1..] } else { name };
+    let name = freier_name(korb, name).ok_or(datei::VERWEIGERT)?;
     verschieben(p, &verbinden(korb, &name))?;
     let mut h = herkunft_lesen(korb);
     h.retain(|(n, _)| n != &name);
@@ -312,6 +377,11 @@ pub fn in_papierkorb(p: &str, korb: &str) -> Result<String, u32> {
 pub fn wiederherstellen(korb: &str, name: &str) -> Result<String, u32> {
     let mut h = herkunft_lesen(korb);
     let orig = h.iter().find(|(n, _)| n == name).map(|(_, p)| p.clone()).ok_or(datei::NICHT_GEFUNDEN)?;
+    // Die Liste auf der Karte kann von irgendwo stammen: nie von dort in den
+    // internen Speicher
+    if liegt_in(&orig, "/sd0/1") != liegt_in(korb, "/sd0/1") {
+        return Err(datei::VERWEIGERT);
+    }
     let ordner = eltern(&orig);
     ordner_pfad_anlegen(&ordner)?;
     let ziel = verbinden(&ordner, &freier_name(&ordner, name_von(&orig)).ok_or(datei::VERWEIGERT)?);
@@ -378,50 +448,10 @@ fn groesse_text(g: u64) -> String {
     match g {
         g if g < 1024 => format!("{g} B"),
         g if g < 1024 * 1024 => format!("{} KB", g.div_ceil(1024)),
-        g => format!("{:.1} MB", g as f64 / (1024.0 * 1024.0)),
+        g => format!("{} MB", kern::sprache::zahl(g as f64 / (1024.0 * 1024.0), 1)),
     }
 }
 
-fn text(x: i32, y: i32, t: &str, farbe: u32) {
-    sys::text(
-        (x as u32) << 16 | y as u32 & 0xFFFF,
-        0x3000_0000 | farbe & 0xFF_FFFF,
-        t.as_bytes(),
-        t.chars().count() as u32,
-        0,
-    );
-}
-
-/// Text auf `max` Zeichen kürzen („…“ gibt es in der Schrift nicht: „..“).
-/// Text auf höchstens zwei Zeilen zu `max` Zeichen umbrechen (an einem
-/// Leerzeichen, sonst hart); die zweite Zeile kann länger sein (kürzt der
-/// Aufrufer).
-fn zwei_zeilen(t: &str, max: usize) -> (String, String) {
-    let z: Vec<char> = t.chars().collect();
-    if z.len() <= max {
-        return (t.to_string(), String::new());
-    }
-    let schnitt = z[..=max].iter().rposition(|&c| c == ' ').filter(|&i| i > 0).unwrap_or(max);
-    let erste: String = z[..schnitt].iter().collect();
-    let zweite: String = z[schnitt..].iter().collect::<String>().trim_start().to_string();
-    (erste, zweite)
-}
-
-fn kuerzen(t: &str, max: usize) -> String {
-    if t.chars().count() <= max {
-        t.to_string()
-    } else {
-        format!("{}..", t.chars().take(max.saturating_sub(2)).collect::<String>())
-    }
-}
-
-fn knopf(id: u32, x: i32, y: i32, w: i32, h: i32, farbe: u32, beschriftung: &str, tf: u32) {
-    sys::knopf((x as u32) << 16 | (w - 1) as u32, (y as u32) << 16 | (h - 1) as u32, id, farbe);
-    let n = beschriftung.chars().count() as i32 * 8;
-    text(x + (w - n) / 2, y + (h - 16) / 2, beschriftung, tf);
-}
-
-/// Liste der Dateiliste ins Protokoll (Nachweis am Board).
 fn protokoll(pfad: &str, liste: &[Eintrag]) {
     let namen: Vec<String> = liste
         .iter()
@@ -441,6 +471,7 @@ fn im_faden<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option
     if sys::faden(
         96,
         Box::new(move || {
+            sys::rueckfrage();
             let r = f();
             *e2.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
             *f2.lock().unwrap_or_else(|e| e.into_inner()) = true;
@@ -459,42 +490,34 @@ fn im_faden<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option
 /// einer Zeile oben, damit die Bildschirmtastatur sie nicht verdeckt;
 /// „Enter“ der Tastatur bestätigt.
 pub fn name_dialog(titel: &str, vorgabe: &str) -> Option<String> {
-    let stem = match vorgabe.rfind('.') {
-        Some(i) if i > 0 => i,
-        _ => vorgabe.len(),
-    };
-    eingabe_dialog(titel, vorgabe, false, Some(stem)).map(|n| n.trim().to_string()).filter(|n| !n.is_empty())
-}
-
-/// Edit a text value with its existing contents selected.
-pub fn text_dialog(titel: &str, vorgabe: &str) -> Option<String> {
-    eingabe_dialog(titel, vorgabe, false, Some(vorgabe.len())).map(|n| n.trim().to_string()).filter(|n| !n.is_empty())
+    eingabe_dialog(titel, vorgabe, false).map(|n| n.trim().to_string()).filter(|n| !n.is_empty())
 }
 
 /// Passwort eingeben (WLAN): verdeckt (`*`), „Zeigen“ schaltet um; nicht
 /// gekürzt (Leerzeichen gehören zum Passwort). `None` = abgebrochen.
 pub fn passwort_dialog(titel: &str, vorgabe: &str) -> Option<String> {
-    eingabe_dialog(titel, vorgabe, true, None)
+    eingabe_dialog(titel, vorgabe, true)
 }
 
 /// Eingabefeld-Dialog (gemeinsam für Namen und Passwörter).
-fn eingabe_dialog(titel: &str, vorgabe: &str, passwort: bool, selection_end: Option<usize>) -> Option<String> {
+fn eingabe_dialog(titel: &str, vorgabe: &str, passwort: bool) -> Option<String> {
     let (titel, vorgabe) = (titel.to_string(), vorgabe.to_string());
     im_faden(move || {
         let mut puffer = vec![0u8; 256];
         let mut feld = EditBox {
-            width: if passwort { 268 } else { 360 },
-            left: 8,
-            top: 22,
-            color: 0xFFFFFF,
-            shift_color: 0x94AECE,
-            focus_border_color: 0x3A7AC0,
-            blur_border_color: 0x8A8A8A,
-            text_color: 0x3000_0000,
+            width: if passwort { 262 } else { 352 },
+            left: 10,
+            top: 4,
+            // (die Farben vor jedem Zeichnen, `feldfarben`)
+            color: 0,
+            shift_color: 0,
+            focus_border_color: 0,
+            blur_border_color: 0,
+            text_color: 0,
             max: 255,
             text: puffer.as_mut_ptr(),
             mouse_variable: core::ptr::null_mut(),
-            flags: if passwort { 2 | 1 } else { 2 },
+            flags: kolibri::boxlib::ED_HOCH | if passwort { 2 | 1 } else { 2 },
             size: 0,
             pos: 0,
             offset: 0,
@@ -506,35 +529,42 @@ fn eingabe_dialog(titel: &str, vorgabe: &str, passwort: bool, selection_end: Opt
             char_width: 0,
         };
         edit_box_set_text(&mut feld, vorgabe.as_bytes());
-        if let Some(selection_end) = selection_end {
+        if !passwort {
+            // Namensstamm markieren: Tippen ersetzt ihn, die Endung bleibt
+            let stamm = match vorgabe.rfind('.') {
+                Some(i) if i > 0 => i,
+                _ => vorgabe.len(),
+            };
             feld.shift_old = 0;
-            feld.shift = selection_end as u32;
-            feld.pos = selection_end as u32;
+            feld.shift = stamm as u32;
+            feld.pos = stamm as u32;
         }
         sys::maske(0x27);
+        // eigene Farben für das Eingabefeld (schon passend zum Design)
+        sys::hell_bleiben();
+        let zeigen = |verdeckt: bool| {
+            ui::knopf(
+                4,
+                (282, 3, 92, 42),
+                Art::Normal,
+                if verdeckt { t("Show", "Zeigen") } else { t("Hide", "Verbergen") },
+            )
+        };
         let ergebnis =
             |feld: &EditBox, puffer: &[u8]| String::from_utf8_lossy(&puffer[..feld.size as usize]).into_owned();
         loop {
             match sys::warte_ereignis() {
                 1 => {
                     sys::neuzeichnen(1);
-                    sys::fenster(20 << 16 | 599, 48 + 5 + 50 - 1, 0x33 << 24 | HG, 0, Some(&titel));
+                    sys::fenster(20 << 16 | 599, 48 + 5 + 54 - 1, 0x33 << 24 | ui::dialoggrund(), 0, Some(&titel));
+                    ui::seite();
+                    kolibri::dialog::feldfarben(&mut feld);
                     edit_box_draw(&mut feld);
                     if passwort {
-                        let verdeckt = feld.flags & 1 != 0;
-                        knopf(
-                            4,
-                            284,
-                            3,
-                            90,
-                            42,
-                            0xD8D8D8,
-                            if verdeckt { t("Show", "Zeigen") } else { t("Hide", "Verbergen") },
-                            0,
-                        );
+                        zeigen(feld.flags & 1 != 0);
                     }
-                    knopf(2, 380, 3, 90, 42, 0x3A7AC0, "OK", 0xFFFFFF);
-                    knopf(3, 476, 3, 110, 42, 0xC8C8C8, t("Cancel", "Abbrechen"), 0);
+                    ui::knopf(2, (380, 3, 90, 42), Art::Haupt, "OK");
+                    ui::knopf(3, (476, 3, 108, 42), Art::Normal, t("Cancel", "Abbrechen"));
                     sys::neuzeichnen(2);
                 }
                 2 => {
@@ -559,17 +589,8 @@ fn eingabe_dialog(titel: &str, vorgabe: &str, passwort: bool, selection_end: Opt
                     4 if passwort => {
                         feld.flags ^= 1;
                         edit_box_draw(&mut feld);
-                        let verdeckt = feld.flags & 1 != 0;
-                        knopf(
-                            4,
-                            284,
-                            3,
-                            90,
-                            42,
-                            0xD8D8D8,
-                            if verdeckt { t("Show", "Zeigen") } else { t("Hide", "Verbergen") },
-                            0,
-                        );
+                        ui::grund((282, 3, 92, 42));
+                        zeigen(feld.flags & 1 != 0);
                     }
                     1 | 3 => {
                         sys::textfeld_fokus(false);
@@ -589,30 +610,46 @@ fn eingabe_dialog(titel: &str, vorgabe: &str, passwort: bool, selection_end: Opt
 pub fn frage(titel: &str, frage: &str, ja: &str) -> bool {
     let (titel, frage, ja) = (titel.to_string(), frage.to_string(), ja.to_string());
     im_faden(move || {
-        let (w, h) = (420, 48 + 5 + 110);
+        let w = 430;
+        let zeilen = kern::glatt::umbrechen(Schrift::Text, &frage, w - 10 - 80);
+        let text_h = (zeilen.len() as i32 * 21).max(44);
+        let h = 48 + 5 + 8 + text_h + 10 + 42 + 10;
         let (sw, sh) = bildschirm();
-        let (x, y) = ((sw - w) / 2, (sh - LEISTE_H - h) / 2);
+        let (x, y) = ((sw - w) / 2, ((sh - LEISTE_H - h) / 2).max(0));
         sys::maske(0x07);
         loop {
             match sys::warte_ereignis() {
                 1 => {
+                    let f = ui::farben();
                     sys::neuzeichnen(1);
                     sys::fenster(
                         (x as u32) << 16 | (w - 1) as u32,
                         (y as u32) << 16 | (h - 1) as u32,
-                        0x33 << 24 | HG,
+                        0x33 << 24 | 0xF0F0F0,
                         0,
                         Some(&titel),
                     );
-                    bild_auf(&symbol(14, 32), 10, 10, |_, _| HG);
-                    // zwei Zeilen zu 42 Zeichen (lange Namen, D4-Texte)
-                    let (z1, z2) = zwei_zeilen(&frage, 42);
-                    text(54, if z2.is_empty() { 18 } else { 10 }, &z1, 0x202020);
-                    if !z2.is_empty() {
-                        text(54, 28, &kuerzen(&z2, 42), 0x202020);
+                    ui::seite();
+                    let alt = kern::thema::oldschool();
+                    if alt {
+                        bild_auf(&symbol(14, 32), 14, 14, |_, _| 0);
                     }
-                    knopf(2, w - 10 - 110 - 10 - 120 - 10, 56, 120, 42, 0xC03030, &ja, 0xFFFFFF);
-                    knopf(3, w - 10 - 110 - 10, 56, 110, 42, 0xC8C8C8, t("Cancel", "Abbrechen"), 0);
+                    sys::malen(|m| {
+                        if !alt {
+                            ui::z_schleier(m, (12, 6, 44, 44), 22, (f.rot, if f.dunkel { 90 } else { 36 }));
+                            ui::z_zeichen(m, 34, 28, 24, Zeichen::Warnung, if f.dunkel { 0xFF8A80 } else { f.rot });
+                        }
+                        for (i, s) in zeilen.iter().enumerate() {
+                            let dy = if zeilen.len() == 1 { 12 } else { 0 };
+                            ui::z_text(m, 70, 18 + dy + i as i32 * 21, w - 86, Schrift::Text, s, f.text);
+                        }
+                    });
+                    let by = 8 + text_h + 10;
+                    // früher stand „Abbrechen“ rechts
+                    let (links, rechts) = ((w - 18 - 2 * 124 - 8, by, 124, 42), (w - 18 - 124, by, 124, 42));
+                    let (nein, tun) = if alt { (rechts, links) } else { (links, rechts) };
+                    ui::knopf(3, nein, Art::Normal, t("Cancel", "Abbrechen"));
+                    ui::knopf(2, tun, Art::Gefahr, &ja);
                     sys::neuzeichnen(2);
                 }
                 3 => match sys::knopf_id() >> 8 {
@@ -633,7 +670,7 @@ struct Geraet {
     pfad: String,
     /// Titel englisch / deutsch.
     titel: (&'static str, &'static str),
-    symbol: usize,
+    zeichen: Zeichen,
 }
 
 fn geraete() -> Vec<Geraet> {
@@ -641,15 +678,15 @@ fn geraete() -> Vec<Geraet> {
     let mut v: Vec<Geraet> = Vec::new();
     let mut gesehen = Vec::new();
     for (p, titel, sym) in [
-        ("/sd0/1", ("SD card", "SD-Karte"), 50),
-        ("/rd/1", ("Internal", "Intern"), 37),
-        ("/sys", ("System", "System"), 7),
+        ("/sd0/1", ("SD card", "SD-Karte"), Zeichen::Sd),
+        ("/rd/1", ("Internal", "Intern"), Zeichen::Chip),
+        ("/sys", ("System", "System"), Zeichen::Monitor),
     ] {
         if let Some((_, host)) = e.iter().find(|(k, _)| k == p.trim_matches('/'))
             && !gesehen.contains(host)
         {
             gesehen.push(host.clone());
-            v.push(Geraet { pfad: p.to_string(), titel, symbol: sym });
+            v.push(Geraet { pfad: p.to_string(), titel, zeichen: sym });
         }
     }
     v
@@ -661,16 +698,31 @@ type Ablage = Option<(Vec<String>, bool)>;
 struct Zustand {
     pfad: String,
     liste: Vec<Eintrag>,
-    oben: usize,
+    lauf: Bildlauf,
     meldung: String,
     ablage: Ablage,
     geraete: Vec<Geraet>,
     symbole: Vec<(usize, Rgba)>,
-    /// S2: Symbole fertig auf eine Hintergrundfarbe gemischt (Symbol, Farbe)
-    gemischt: Vec<((usize, u32), Rgba)>,
-    /// S2: oberste sichtbare Zeile beim letzten Zeichnen der Liste (deren
-    /// Knöpfe werden beim Blättern entfernt)
-    gezeichnet_oben: usize,
+    /// Kennungen der zuletzt gezeichneten Zeilen (S2: beim Blättern werden
+    /// nur sie ersetzt, nicht das ganze Fenster)
+    gezeichnet: (usize, usize),
+    /// Z38: freier Speicher des Geräts beim letzten Neulesen
+    frei: Option<(u64, u64)>,
+    /// Vorschau der Bilddateien in der Liste
+    klein: Listenbilder,
+}
+
+/// „1 Objekt“, „3 Objekte“.
+fn anzahl_text(n: usize) -> String {
+    format!("{n} {}", if n == 1 { t("item", "Objekt") } else { t("items", "Objekte") })
+}
+
+/// Z38: Zahl der Objekte und freier Speicher bzw. Meldung, wie zuletzt
+/// gezeichnet (Tests).
+static INFO: crate::Textmerker = crate::Textmerker::neu();
+
+pub fn info_zeile() -> String {
+    INFO.holen()
 }
 
 impl Zustand {
@@ -679,6 +731,9 @@ impl Zustand {
             Ok(mut l) => {
                 if ist_korb(&self.pfad) {
                     l.retain(|e| e.name != HERKUNFT);
+                } else {
+                    // der Papierkorb steht links unter den Orten
+                    l.retain(|e| !e.ordner || !ist_korb(&verbinden(&self.pfad, &e.name)));
                 }
                 self.liste = l;
             }
@@ -687,33 +742,49 @@ impl Zustand {
                 self.meldung = format!("{}: {}", t("Read", "Lesen"), fehlertext(c));
             }
         }
-        self.oben = self.oben.min(self.liste.len().saturating_sub(1));
+        self.lauf.setzen(self.lauf.oben, self.liste.len() as i32 * ZEILE, LISTE.3);
+        // freier Speicher des Geräts (im Papierkorb: des Geräts darunter)
+        self.frei = self
+            .geraete
+            .iter()
+            .find(|g| liegt_in(&self.pfad, &g.pfad))
+            .and_then(|g| datei::speicherplatz(&g.pfad))
+            .filter(|p| p.0 > 0);
         protokoll(&self.pfad, &self.liste);
     }
 
     fn oeffne_ordner(&mut self, p: String) {
         self.pfad = p;
-        self.oben = 0;
+        self.lauf = Bildlauf::default();
         self.meldung.clear();
         self.neu_lesen();
     }
 
-    /// S2: Symbol `i` auf die einfarbige Fläche `farbe` gemischt – einmal,
-    /// danach aus dem Zwischenspeicher (vorher je Bild und Zeile neu gemischt
-    /// und kopiert: Blättern ruckelte).
-    fn sym_auf(&mut self, i: usize, farbe: u32) -> Rgba {
-        if let Some((_, b)) = self.gemischt.iter().find(|(k, _)| *k == (i, farbe)) {
-            return b.clone();
+    /// Bild eines Eintrags im gewählten Symbolsatz; None: keins dafür, dann
+    /// ein einfaches Blatt.
+    fn listenbild(&mut self, e: &Eintrag) -> Option<Rgba> {
+        use crate::symbole::{ART, AUF_GLAS, KLASSISCH};
+        if matches!(ART.load(core::sync::atomic::Ordering::Relaxed), KLASSISCH | AUF_GLAS) {
+            return Some(self.sym(symbol_fuer(e)));
         }
-        let roh = self.sym(i);
-        let mut m = roh.clone();
-        for (z, &p) in m.px.iter_mut().zip(&roh.px) {
-            let a = p >> 24;
-            let k = |s: u32| ((p >> s & 255) * a + (farbe >> s & 255) * (255 - a)) / 255;
-            *z = 0xFF00_0000 | k(16) << 16 | k(8) << 8 | k(0);
+        // dieselben Zeichen wie die Programme, die sie öffnen
+        let i = match programm_fuer(&e.name) {
+            _ if e.ordner => 0,
+            Some("bildbetrachter") => 70,
+            Some("notizen") => 9,
+            Some("musik") => 65,
+            Some("pdfbetrachter") => 73,
+            _ => return None,
+        };
+        // (je Stil, Design und Akzentfarbe ein eigenes)
+        let schluessel = (crate::leiste::aussehen_stand() as usize) << 8 | 0x80 | i;
+        if let Some((_, b)) = self.symbole.iter().find(|(k, _)| *k == schluessel) {
+            return Some(b.clone());
         }
-        self.gemischt.push(((i, farbe), m.clone()));
-        m
+        let b = crate::symbole::ohne_platte(ui::farben(), i, 32);
+        self.symbole.retain(|(k, _)| k >> 8 == schluessel >> 8 || k >> 8 == 0);
+        self.symbole.push((schluessel, b.clone()));
+        Some(b)
     }
 
     fn sym(&mut self, i: usize) -> Rgba {
@@ -726,105 +797,220 @@ impl Zustand {
     }
 }
 
-fn masse() -> (i32, i32) {
-    let skin = sys::stil(4, 0, 0, &mut []).0 as i32;
-    let (w, h) = bildschirm();
-    (w - 10, h - LEISTE_H - skin - 5)
+/// Gezeigter Ordner (Tests; im Titel steht er nur im Stil „KolibriOS“).
+static PFAD: crate::Textmerker = crate::Textmerker::neu();
+
+pub fn pfad_zuletzt() -> String {
+    PFAD.holen()
 }
 
-fn sichtbar(h: i32) -> usize {
-    ((h - LEISTE) / ZEILE).max(1) as usize
+/// Weg dorthin, ohne den Ordner selbst: „SD-Karte / ESP32-OS“; leer auf der
+/// obersten Ebene eines Geräts.
+fn weg_dorthin(z: &Zustand) -> String {
+    if ist_korb(&z.pfad) {
+        return String::new();
+    }
+    let Some(g) = z.geraete.iter().find(|g| liegt_in(&z.pfad, &g.pfad)) else { return String::new() };
+    let rest = z.pfad[g.pfad.len()..].trim_matches('/');
+    match rest.rsplit_once('/') {
+        _ if rest.is_empty() => String::new(),
+        Some((davor, _)) => format!("{} / {}", t(g.titel.0, g.titel.1), davor.replace('/', " / ")),
+        None => t(g.titel.0, g.titel.1).into(),
+    }
+}
+
+/// Name des Ordners für die Überschrift (Gerät, Papierkorb oder Ordner).
+fn ueberschrift(z: &Zustand) -> String {
+    if ist_korb(&z.pfad) {
+        return t("Recycle bin", "Papierkorb").into();
+    }
+    match z.geraete.iter().find(|g| liegt_in(&z.pfad, &g.pfad) && liegt_in(&g.pfad, &z.pfad)) {
+        Some(g) => t(g.titel.0, g.titel.1).into(),
+        None => name_von(&z.pfad).to_string(),
+    }
 }
 
 fn zeichnen(z: &mut Zustand) {
-    let (w, h) = masse();
-    let (sw, sh) = bildschirm();
+    let f = ui::farben();
     sys::neuzeichnen(1);
-    let titel = format!("{} - {}", t("File Manager", "Dateimanager"), z.pfad);
-    sys::fenster((sw - 1) as u32, (sh - LEISTE_H - 1) as u32, 0x33 << 24 | HG, 0, Some(&titel));
+    PFAD.setzen(&z.pfad);
+    // (wo man ist, steht als Überschrift über der Liste)
+    let titel = if kern::thema::oldschool() {
+        format!("{} - {}", t("File Manager", "Dateimanager"), z.pfad)
+    } else {
+        t("Files", "Dateien").to_string()
+    };
+    let (sw, sh) = bildschirm();
+    sys::fenster((sw - 1) as u32, (sh - LEISTE_H - 1) as u32, 0x33 << 24 | 0xF0F0F0, 0, Some(&titel));
     // Titel folgt dem Ordner (Funktion 0 übernimmt ihn nur beim ersten Mal)
     sys::titel(&titel);
-    // Geräte
-    sys::rechteck((SEITE_W - 2) as u32, h as u32, 0xE2E6EC);
-    // Q1: im Papierkorb ist nur „Papierkorb“ hervorgehoben (vorher auch
-    // das Gerät, auf dem er liegt)
+    ui::seite();
+    // Q1: im Papierkorb ist nur „Papierkorb“ hervorgehoben (nicht auch das
+    // Gerät, auf dem er liegt)
     let im_korb = ist_korb(&z.pfad);
-    let geraete: Vec<(bool, usize, &'static str)> =
-        z.geraete.iter().map(|g| (!im_korb && liegt_in(&z.pfad, &g.pfad), g.symbol, t(g.titel.0, g.titel.1))).collect();
-    for (i, (aktiv, sym, titel)) in geraete.into_iter().enumerate() {
-        let y = 4 + i as i32 * 48;
-        let farbe = if aktiv { WAHL } else { 0xE2E6EC };
-        sys::knopf(2 << 16 | (SEITE_W - 9) as u32, (y as u32) << 16 | 43, (K_GERAET + i as u32) | 0x4000_0000, farbe);
-        sys::rechteck(2 << 16 | (SEITE_W - 8) as u32, (y as u32) << 16 | 44, farbe);
-        let b = z.sym(sym);
-        bild_auf(&b, 8, y + 6, |_, _| farbe);
-        text(46, y + 14, titel, 0x202020);
+    if kern::thema::oldschool() {
+        alt_zeichnen(z, im_korb);
+        liste_zeichnen(z);
+        sys::neuzeichnen(2);
+        return;
     }
+    let n = z.geraete.len();
+    let gewaehlt =
+        if im_korb { n } else { z.geraete.iter().position(|g| liegt_in(&z.pfad, &g.pfad)).unwrap_or(usize::MAX) };
+    let mut namen: Vec<ui::Seite> =
+        z.geraete.iter().map(|g| ui::Seite { was: g.zeichen, name: t(g.titel.0, g.titel.1) }).collect();
     // D4: Papierkorb unter den Geräten
-    let y = 4 + z.geraete.len() as i32 * 48;
-    let farbe = if im_korb { WAHL } else { 0xE2E6EC };
-    sys::knopf(2 << 16 | (SEITE_W - 9) as u32, (y as u32) << 16 | 43, K_KORB | 0x4000_0000, farbe);
-    sys::rechteck(2 << 16 | (SEITE_W - 8) as u32, (y as u32) << 16 | 44, farbe);
-    let b = z.sym(SYMBOL_KORB);
-    bild_auf(&b, 8, y + 6, |_, _| farbe);
-    text(46, y + 14, t("Recycle bin", "Papierkorb"), 0x202020);
-    // Knopfleiste
-    let x0 = SEITE_W + 4;
-    knopf(K_HOCH, x0, 2, 80, 42, 0xD8D8D8, t("Up", "Hoch"), 0);
+    namen.push(ui::Seite { was: Zeichen::Papierkorb, name: t("Recycle bin", "Papierkorb") });
+    let frei = z.frei.map(|(ges, frei)| {
+        (
+            format!("{} {}", crate::einstellungen::mb(frei), t("free", "frei")),
+            (ges.saturating_sub(frei) * 1000 / ges.max(1)) as i32,
+        )
+    });
+    let mut ziele = Vec::with_capacity(namen.len());
+    let mut kanten = ui::leisten_kanten(SEITE, namen.len(), 0);
+    sys::malen(|m| {
+        ui::z_seitenleiste(m, SEITE, &namen, gewaehlt, 0, &mut kanten, &mut ziele);
+        if let Some((text, belegt)) = &frei {
+            let (x, y) = (SEITE.0 + 16, SEITE.1 + SEITE.3 - 32);
+            ui::z_text(m, x, y, SEITE.2 - 30, Schrift::Klein, text, f.text2);
+            ui::z_balken(m, f, (x, y + 13, SEITE.2 - 32, 5), *belegt);
+        }
+    });
+    for (i, l) in ziele {
+        ui::ziel(if i == n { K_KORB } else { K_GERAET + i as u32 }, l);
+    }
+    // Kopf: Zurück, Ordner mit Zahl der Objekte, rechts die Knöpfe
+    let hoch = z.geraete.iter().any(|g| liegt_in(&eltern(&z.pfad), &g.pfad));
+    if hoch {
+        ui::knopf_mit(K_HOCH, (X - 4, 2, 44, 40), Art::Normal, Some(Zeichen::Zurueck), "");
+        sys::zurueck_setzen(K_HOCH);
+    }
+    let mut rechts = X + B;
+    let mut knopf = |id: u32, was: Zeichen, text: &str, art: Art| {
+        let b = if text.is_empty() { 44 } else { kern::glatt::breite(Schrift::TextFett, text) + 44 };
+        rechts -= b;
+        ui::knopf_mit(id, (rechts, 2, b, 40), art, Some(was), text);
+        rechts -= 6;
+    };
     if im_korb {
-        knopf(K_LEEREN, x0 + 86, 2, 130, 42, 0xD8D8D8, t("Empty", "Leeren"), 0);
+        knopf(
+            K_LEEREN,
+            Zeichen::Papierkorb,
+            t("Empty", "Leeren"),
+            if z.liste.is_empty() { Art::Aus } else { Art::Normal },
+        );
     } else {
-        knopf(K_NEU, x0 + 86, 2, 130, 42, 0xD8D8D8, t("New folder", "Neuer Ordner"), 0);
+        knopf(K_NEU, Zeichen::OrdnerNeu, "", Art::Normal);
     }
     let ab = z.ablage.as_ref().map_or(0, |a| a.0.len());
     if ab > 0 {
-        knopf(K_EINFUEGEN, x0 + 222, 2, 100, 42, 0x3A7AC0, t("Paste", "Einfügen"), 0xFFFFFF);
+        knopf(K_EINFUEGEN, Zeichen::Einfuegen, t("Paste", "Einfügen"), Art::Haupt);
     }
-    let info = if z.meldung.is_empty() {
-        match ab {
-            0 => format!("{} {}", z.liste.len(), t("objects", "Objekte")),
-            n => format!("{}: {n}", t("Clipboard", "Ablage")),
+    let info = match (z.meldung.is_empty(), ab, &frei) {
+        (false, ..) => z.meldung.clone(),
+        (true, 1.., _) => format!("{}: {ab}", t("Clipboard", "Ablage")),
+        (true, 0, Some((s, _))) => format!("{}, {s}", anzahl_text(z.liste.len())),
+        _ => anzahl_text(z.liste.len()),
+    };
+    INFO.setzen(&info);
+    let x = if hoch { X + 50 } else { X + 4 };
+    let name = ueberschrift(z);
+    // Der freie Platz steht schon links: hier nur die Zahl der Objekte
+    let unten = if z.meldung.is_empty() && ab == 0 {
+        match weg_dorthin(z).as_str() {
+            "" => anzahl_text(z.liste.len()),
+            weg => format!("{weg} · {}", anzahl_text(z.liste.len())),
         }
     } else {
-        z.meldung.clone()
+        info
     };
-    let ix = x0 + if ab > 0 { 330 } else { 224 };
-    text(ix, 15, &kuerzen(&info, ((w - ix - 4) / 8).max(0) as usize), 0x404040);
+    sys::malen(|m| {
+        ui::z_text(m, x, 13, rechts - x, Schrift::TextFett, &name, f.text);
+        ui::z_text(m, x, 32, rechts - x, Schrift::Klein, &unten, f.text2);
+    });
     liste_zeichnen(z);
     sys::neuzeichnen(2);
 }
 
-/// Dateiliste und Bildlaufanzeige (S2: beim Blättern nur dieser Teil).
-fn liste_zeichnen(z: &mut Zustand) {
-    let (w, h) = masse();
-    let lx = SEITE_W + 4;
-    let lw = w - lx - 10;
-    let n = sichtbar(h);
-    sys::rechteck((lx as u32) << 16 | lw as u32, (LEISTE as u32) << 16 | (h - LEISTE) as u32, 0xFFFFFF);
-    if z.liste.is_empty() {
-        text(lx + 12, LEISTE + 12, t("(empty)", "(leer)"), 0x808080);
+/// Orte und Knopfleiste im Stil „KolibriOS“: Orte mit Symbolen, Knöpfe mit
+/// Text, daneben die Zahl der Objekte oder die Meldung.
+fn alt_zeichnen(z: &mut Zustand, im_korb: bool) {
+    use crate::alt::{breit, kuerzen, rechteck, text, wahl};
+    let rand = 0xE2E6EC;
+    rechteck((0, 0, 148, 259), rand);
+    let mut orte: Vec<(u32, bool, usize, &str)> = Vec::new();
+    for (i, g) in z.geraete.iter().enumerate() {
+        let bild = match g.zeichen {
+            Zeichen::Sd => 50,
+            Zeichen::Chip => 37,
+            _ => 7,
+        };
+        orte.push((K_GERAET + i as u32, !im_korb && liegt_in(&z.pfad, &g.pfad), bild, t(g.titel.0, g.titel.1)));
     }
-    let eintraege: Vec<Eintrag> = z.liste.iter().skip(z.oben).take(n).cloned().collect();
-    for (i, e) in eintraege.iter().enumerate() {
-        let y = LEISTE + i as i32 * ZEILE;
-        let farbe = if i % 2 == 0 { 0xFFFFFF } else { 0xF4F6F8 };
+    orte.push((K_KORB, im_korb, 39, t("Recycle bin", "Papierkorb")));
+    for (i, (id, an, bild, name)) in orte.into_iter().enumerate() {
+        let l = (2, 4 + i as i32 * 48, 142, 44);
+        rechteck(l, if an { 0xCFE0F5 } else { rand });
+        bild_auf(&z.sym(bild), 8, l.1 + 6, |_, _| 0);
+        text(46, l.1 + 14, name, 0x202020);
+        ui::ziel(id, l);
+    }
+    let x0 = ALT_LISTE.0;
+    wahl(K_HOCH, (x0, 2, 80, 42), false, t("Up", "Hoch"));
+    let (id, s) = if im_korb { (K_LEEREN, t("Empty", "Leeren")) } else { (K_NEU, t("New folder", "Neuer Ordner")) };
+    wahl(id, (x0 + 86, 2, 130, 42), false, s);
+    let ab = z.ablage.as_ref().map_or(0, |a| a.0.len());
+    if ab > 0 {
+        wahl(K_EINFUEGEN, (x0 + 222, 2, 100, 42), true, t("Paste", "Einfügen"));
+    }
+    let info = match (z.meldung.is_empty(), ab, z.frei) {
+        (false, ..) => z.meldung.clone(),
+        (true, 1.., _) => format!("{}: {ab}", t("Clipboard", "Ablage")),
+        (true, 0, Some((_, frei))) => {
+            format!("{}, {} {}", anzahl_text(z.liste.len()), crate::einstellungen::mb(frei), t("free", "frei"))
+        }
+        _ => anzahl_text(z.liste.len()),
+    };
+    let x = x0 + if ab > 0 { 330 } else { 224 };
+    let info = kuerzen(&info, ((626 - x) / 8) as usize);
+    debug_assert!(breit(&info) <= 626 - x);
+    text(x, 15, &info, 0x404040);
+    INFO.setzen(&info);
+}
+
+/// Dateiliste im Stil „KolibriOS“: weisse Zeilen abwechselnd getönt, Ordner
+/// blau, rechts die Grösse. Mehr zu einer Datei: länger halten.
+fn alte_liste(z: &mut Zustand) {
+    use crate::alt::{breit, kuerzen, rechteck, text};
+    let (lx, ly, lw, lh) = ALT_LISTE;
+    rechteck((lx, ly, lw, lh + 1), 0xFFFFFF);
+    rechteck((lx + lw, ly, 10, lh + 1), 0xF0F0F0);
+    if z.liste.is_empty() {
+        text(lx + 12, ly + 12, t("(empty)", "(leer)"), 0x808080);
+    }
+    let zeilen: Vec<(usize, i32)> = z.lauf.zeilen(z.liste.len(), ZEILE, lh).collect();
+    sys::malbereich(Some(ALT_LISTE));
+    for &(i, y) in &zeilen {
+        let e = z.liste[i].clone();
+        let y = ly + y;
         let markiert = z.ablage.as_ref().is_some_and(|(p, aus)| *aus && p.contains(&verbinden(&z.pfad, &e.name)));
-        let farbe = if markiert { 0xE8E8E8 } else { farbe };
-        sys::knopf(
-            (lx as u32) << 16 | (lw - 1) as u32,
-            (y as u32) << 16 | (ZEILE - 1) as u32,
-            (K_EINTRAG + (z.oben + i) as u32) | 0x4000_0000,
-            farbe,
+        rechteck(
+            (lx, y, lw, ZEILE),
+            if markiert {
+                0xE8E8E8
+            } else if i % 2 == 0 {
+                0xFFFFFF
+            } else {
+                0xF4F6F8
+            },
         );
-        sys::rechteck((lx as u32) << 16 | lw as u32, (y as u32) << 16 | ZEILE as u32, farbe);
-        let b = z.sym_auf(symbol_fuer(e), farbe);
-        kolibri::libimg::zeichnen(&b, lx + 6, y + (ZEILE - 32) / 2, b.w, b.h, 0, 0);
-        let g = if e.ordner { String::new() } else { groesse_text(e.groesse) };
-        let platz = ((lw - 46 - 90) / 8) as usize;
+        bild_auf(&z.sym(symbol_fuer(&e)), lx + 6, y + (ZEILE - 32) / 2, |_, _| 0);
+        let ty = y + (ZEILE - 16) / 2;
         text(
             lx + 46,
-            y + (ZEILE - 16) / 2,
-            &kuerzen(&e.name, platz),
+            ty,
+            &kuerzen(&e.name, 41),
             if markiert {
                 0x808080
             } else if e.ordner {
@@ -833,28 +1019,117 @@ fn liste_zeichnen(z: &mut Zustand) {
                 0x101010
             },
         );
-        text(lx + lw - 8 - g.chars().count() as i32 * 8, y + (ZEILE - 16) / 2, &g, 0x606060);
+        if !e.ordner {
+            let g = groesse_text(e.groesse);
+            text(lx + lw - 8 - breit(&g), ty, &g, 0x606060);
+        }
     }
-    // Bildlaufanzeige (Spur erst leeren: beim Blättern bleibt das Fenster
-    // sonst stehen und der alte Schieber sichtbar)
-    sys::rechteck(((lx + lw) as u32) << 16 | 10, (LEISTE as u32) << 16 | (h - LEISTE) as u32, HG);
-    if z.liste.len() > n {
-        let bh = h - LEISTE;
-        let dh = (bh * n as i32 / z.liste.len() as i32).max(12);
-        let dy = LEISTE + (bh - dh) * z.oben as i32 / (z.liste.len() - n) as i32;
-        sys::rechteck(((lx + lw + 2) as u32) << 16 | 6, (dy as u32) << 16 | dh as u32, 0x9AA4B0);
+    sys::malbereich(None);
+    let inhalt = z.liste.len() as i32 * ZEILE;
+    if inhalt > lh {
+        let h = (lh * lh / inhalt).max(12);
+        rechteck((lx + lw + 2, ly + (lh - h) * z.lauf.oben / (inhalt - lh), 6, h), 0x9AA4B0);
     }
-    z.gezeichnet_oben = z.oben;
+    for &(i, y) in &zeilen {
+        ui::ziel_in(K_EINTRAG + i as u32, (lx, ly + y, lw, ZEILE), ALT_LISTE);
+    }
+    z.gezeichnet = zeilen.first().map_or((0, 0), |a| (a.0, a.0 + zeilen.len()));
+}
+
+/// Dateiliste mit Bildlauf (S2: beim Blättern nur dieser Teil).
+fn liste_zeichnen(z: &mut Zustand) {
+    if kern::thema::oldschool() {
+        return alte_liste(z);
+    }
+    let zeilen = liste_malen(z);
+    let ly = LISTE.1;
+    sys::malbereich(Some(LISTE));
+    for &(i, y) in &zeilen {
+        ui::ziel_in(K_EINTRAG + i as u32, (X - 4, ly + y, B - 36, ZEILE - 1), LISTE);
+        ui::ziel_in(K_MEHR + i as u32, (X + B - 40, ly + y, 40, ZEILE - 1), LISTE);
+    }
+    sys::malbereich(None);
+    z.gezeichnet = zeilen.first().map_or((0, 0), |a| (a.0, a.0 + zeilen.len()));
+}
+
+/// Schlüssel der Vorschau: Wird die Datei ersetzt, ändern sich Grösse oder
+/// Zeit.
+fn vorschau_schluessel(ordner: &str, e: &Eintrag) -> String {
+    format!("{}/{}|{}|{:?}{:?}", ordner.trim_end_matches('/'), e.name, e.groesse, e.datum, e.zeit)
+}
+
+/// Nur das Bild der Liste, ohne ihre Knöpfe; liefert die sichtbaren Zeilen.
+fn liste_malen(z: &mut Zustand) -> Vec<(usize, i32)> {
+    let f = ui::farben();
+    let (_, ly, _, lh) = LISTE;
+    ui::grund(LISTE);
+    if z.liste.is_empty() {
+        let s = if ist_korb(&z.pfad) {
+            t("The recycle bin is empty", "Der Papierkorb ist leer")
+        } else {
+            t("Empty folder", "Leerer Ordner")
+        };
+        ui::mitte(X, ly + lh / 2 - 10, B, Schrift::Text, s, f.text2);
+    }
+    let zeilen: Vec<(usize, i32)> = z.lauf.zeilen(z.liste.len(), ZEILE, lh).collect();
+    let bilder = zeilen.iter().map(|&(i, _)| &z.liste[i]).filter(|e| {
+        !e.ordner
+            && (programm_fuer(&e.name) == Some("bildbetrachter")
+                || kleinbild::mit_cover(&e.name) && !kern::thema::oldschool())
+    });
+    z.klein.zeigen(bilder.map(|e| (vorschau_schluessel(&z.pfad, e), verbinden(&z.pfad, &e.name))).collect());
+    let inhalt = z.liste.len() as i32 * ZEILE;
+    let kanten = ui::Kanten::merken(LISTE, z.lauf.oben, inhalt);
+    sys::malbereich(Some(LISTE));
+    for &(i, y) in &zeilen {
+        let e = z.liste[i].clone();
+        let y = ly + y;
+        let markiert = z.ablage.as_ref().is_some_and(|(p, aus)| *aus && p.contains(&verbinden(&z.pfad, &e.name)));
+        let b = z.listenbild(&e);
+        let vorschau = z.klein.bild(&vorschau_schluessel(&z.pfad, &e));
+        let g = if e.ordner { String::new() } else { groesse_text(e.groesse) };
+        let name = kern::glatt::kuerzen_mitte(Schrift::Text, &e.name, B - 46 - 176);
+        let (tag, monat, jahr) = e.datum;
+        let d = if tag > 0 && jahr > 1980 { format!("{tag:02}.{monat:02}.{:02}", jahr % 100) } else { String::new() };
+        sys::malen(|m| {
+            let cy = y + ZEILE / 2;
+            match (vorschau, &b) {
+                (Some(px), _) => {
+                    // feiner Rand: Eine weisse Zeichnung hat sonst keinen
+                    const S: i32 = kleinbild::SEITE;
+                    let (x, y) = (X + 20 - S / 2, cy - S / 2);
+                    ui::z_schleier(m, (x - 1, y - 1, S + 2, S + 2), 8, (f.text, 44));
+                    m.bild_rund(x, y, S, px, 7);
+                }
+                (None, Some(b)) => ui::z_symbol(m, b, X + 20 - b.w as i32 / 2, cy - b.h as i32 / 2),
+                (None, None) => ui::z_zeichen(m, X + 20, cy, 24, Zeichen::Datei, f.text2),
+            }
+            ui::z_text(m, X + 46, cy, B - 46 - 176, Schrift::Text, &name, if markiert { f.text3 } else { f.text });
+            ui::z_rechts(m, X + B - 110, cy, 80, Schrift::Klein, &d, f.text2);
+            ui::z_rechts(m, X + B - 42, cy, 66, Schrift::Klein, &g, f.text2);
+            ui::z_zeichen(m, X + B - 20, cy, 16, Zeichen::Mehr, f.text2);
+            if i + 1 < z.liste.len() {
+                ui::z_linie(m, f, X + 46, y + ZEILE - 1, B - 50);
+            }
+        });
+    }
+    kanten.malen();
+    sys::malen(|m| ui::z_bildlauf(m, f, (X + B + 1, ly + 4, 3, lh - 8), inhalt, lh, z.lauf.oben));
+    sys::malbereich(None);
+    zeilen
 }
 
 /// S2: Blättern – Knöpfe der bisher sichtbaren Zeilen entfernen, dann nur
-/// die Liste neu zeichnen (nicht das ganze Fenster mit Geräten und Leiste).
+/// die Liste neu zeichnen (nicht das ganze Fenster mit Geräten und Kopf).
 fn liste_blaettern(z: &mut Zustand) {
-    let (_, h) = masse();
-    for i in z.gezeichnet_oben..z.gezeichnet_oben + sichtbar(h) {
-        sys::knopf(0, 0, (K_EINTRAG + i as u32) | 0x8000_0000, 0);
+    sys::neuzeichnen(3);
+    for i in z.gezeichnet.0..z.gezeichnet.1 {
+        for k in [K_EINTRAG, K_MEHR] {
+            sys::knopf(0, 0, (k + i as u32) | 0x8000_0000, 0);
+        }
     }
     liste_zeichnen(z);
+    sys::neuzeichnen(2);
 }
 
 /// Meldung, wenn ein Programm nicht startet (Rückgabe von `datei::starten`).
@@ -862,7 +1137,7 @@ pub(crate) fn startfehler(prog: &str, r: i32) -> String {
     match r {
         -30 => format!(
             "{prog}: {}",
-            t("not enough memory - close other programs", "zu wenig Speicher - andere Programme schliessen")
+            t("not enough memory, close other programs", "zu wenig Speicher, andere Programme schliessen")
         ),
         -32 => format!("{prog}: {}", t("too many programs", "zu viele Programme")),
         native_error if native_error == kern::native::INVALID_APP => format!(
@@ -888,6 +1163,7 @@ fn oeffnen(z: &mut Zustand, e: &Eintrag) {
     let p = verbinden(&z.pfad, &e.name);
     if e.ordner {
         z.oeffne_ordner(p);
+        sys::uebergang(-20);
         return;
     }
     match programm_fuer(&e.name) {
@@ -1007,6 +1283,35 @@ fn leeren(z: &mut Zustand) {
     }
 }
 
+/// Nach Rückfrage `p` in den Papierkorb legen, ohne Papierkorb löschen (auch
+/// aus dem Bildbetrachter). `None`: abgelehnt; sonst der Satz dazu (`Err`:
+/// nicht gelungen).
+pub(crate) fn loeschen_fragen(p: &str, name: &str, ordner: bool) -> Option<Result<String, String>> {
+    use kern::sprache::Sprache;
+    let titel = t("Delete", "Löschen");
+    let gescheitert = |c| format!("{titel}: {}", fehlertext(c));
+    // D4: in den Papierkorb (Rückfrage bleibt: langer Druck aus Versehen)
+    if let Some(korb) = papierkorb_von(p).filter(|k| !liegt_in(p, k) && !liegt_in(k, p)) {
+        let f = match kern::sprache::aktuell() {
+            Sprache::Englisch => format!("Move \"{name}\" to the recycle bin?"),
+            Sprache::Deutsch => format!("\"{name}\" in den Papierkorb?"),
+        };
+        return frage(titel, &f, titel).then(|| {
+            in_papierkorb(p, &korb)
+                .map(|_| format!("{}: {name}", t("In the recycle bin", "Im Papierkorb")))
+                .map_err(gescheitert)
+        });
+    }
+    let f = match (kern::sprache::aktuell(), ordner) {
+        (Sprache::Englisch, true) => format!("Delete the folder \"{name}\" permanently?"),
+        (Sprache::Englisch, false) => format!("Delete \"{name}\" permanently?"),
+        (Sprache::Deutsch, true) => format!("Ordner \"{name}\" endgültig löschen?"),
+        (Sprache::Deutsch, false) => format!("\"{name}\" endgültig löschen?"),
+    };
+    frage(titel, &f, titel)
+        .then(|| loeschen(p).map(|()| format!("{}: {name}", t("Deleted", "Gelöscht"))).map_err(gescheitert))
+}
+
 fn kontext(z: &mut Zustand, i: usize) {
     let Some(e) = z.liste.get(i).cloned() else { return };
     if ist_korb(&z.pfad) {
@@ -1054,33 +1359,8 @@ fn kontext(z: &mut Zustand, i: usize) {
             }
         }
         Some(4) => {
-            let korb = papierkorb_von(&p).filter(|k| !liegt_in(&p, k) && !liegt_in(k, &p));
-            if let Some(korb) = korb {
-                // D4: in den Papierkorb (Rückfrage bleibt: langer Druck aus Versehen)
-                let f = match kern::sprache::aktuell() {
-                    kern::sprache::Sprache::Englisch => format!("Move \"{}\" to the recycle bin?", e.name),
-                    kern::sprache::Sprache::Deutsch => format!("\"{}\" in den Papierkorb?", e.name),
-                };
-                if frage(t("Delete", "Löschen"), &f, t("Delete", "Löschen")) {
-                    z.meldung = match in_papierkorb(&p, &korb) {
-                        Ok(_) => format!("{}: {}", t("In the recycle bin", "Im Papierkorb"), e.name),
-                        Err(c) => format!("{}: {}", t("Delete", "Löschen"), fehlertext(c)),
-                    };
-                    z.neu_lesen();
-                }
-                return;
-            }
-            let f = match (kern::sprache::aktuell(), e.ordner) {
-                (kern::sprache::Sprache::Englisch, true) => format!("Delete folder \"{}\"?", e.name),
-                (kern::sprache::Sprache::Englisch, false) => format!("Delete file \"{}\"?", e.name),
-                (kern::sprache::Sprache::Deutsch, true) => format!("Ordner \"{}\" löschen?", e.name),
-                (kern::sprache::Sprache::Deutsch, false) => format!("Datei \"{}\" löschen?", e.name),
-            };
-            if frage(t("Delete", "Löschen"), &f, t("Delete", "Löschen")) {
-                z.meldung = match loeschen(&p) {
-                    Ok(()) => format!("{}: {}", t("Deleted", "Gelöscht"), e.name),
-                    Err(c) => format!("{}: {}", t("Delete", "Löschen"), fehlertext(c)),
-                };
+            if let Some(r) = loeschen_fragen(&p, &e.name, e.ordner) {
+                z.meldung = r.unwrap_or_else(|f| f);
                 z.neu_lesen();
             }
         }
@@ -1089,7 +1369,7 @@ fn kontext(z: &mut Zustand, i: usize) {
 }
 
 fn neuer_ordner(z: &mut Zustand) {
-    let vorschlag = freier_name(&z.pfad, t("New folder", "Neuer Ordner")).unwrap_or_default();
+    let vorschlag = neuer_name(&z.pfad, t("New folder", "Neuer Ordner")).unwrap_or_default();
     if let Some(n) = name_dialog(t("New folder", "Neuer Ordner"), &vorschlag) {
         z.meldung = if n.contains('/') {
             t("Name without /", "Name ohne /").to_string()
@@ -1117,18 +1397,19 @@ pub fn programm() {
     let mut z = Zustand {
         pfad: String::new(),
         liste: Vec::new(),
-        oben: 0,
+        lauf: Bildlauf::default(),
         meldung: String::new(),
         ablage: None,
         geraete,
         symbole: Vec::new(),
-        gemischt: Vec::new(),
-        gezeichnet_oben: 0,
+        gezeichnet: (0, 0),
+        frei: None,
+        klein: Listenbilder::default(),
     };
     z.oeffne_ordner(start);
     sys::maske(0x27);
     loop {
-        match sys::warte_ereignis() {
+        match if z.klein.laedt() { sys::warte_ereignis_max(5) } else { sys::warte_ereignis() } {
             1 => zeichnen(&mut z),
             3 => {
                 let k = sys::knopf_id();
@@ -1140,6 +1421,7 @@ pub fn programm() {
                         // nicht über die Wurzel des Geräts hinaus
                         if z.geraete.iter().any(|g| liegt_in(&e, &g.pfad)) {
                             z.oeffne_ordner(e);
+                            sys::uebergang(20);
                         }
                     }
                     K_NEU => neuer_ordner(&mut z),
@@ -1152,6 +1434,7 @@ pub fn programm() {
                             z.oeffne_ordner(p);
                         }
                     }
+                    id if id >= K_MEHR => kontext(&mut z, (id - K_MEHR) as usize),
                     id if id >= K_EINTRAG => {
                         let i = (id - K_EINTRAG) as usize;
                         if rechts {
@@ -1165,18 +1448,18 @@ pub fn programm() {
                 zeichnen(&mut z);
             }
             6 => {
-                let s = sys::maus(7) as i16 as i32;
-                if s != 0 {
-                    let (_, h) = masse();
-                    let max = z.liste.len().saturating_sub(sichtbar(h));
-                    let neu = (z.oben as i32 + s.signum() * (s.abs() / 3).max(1)).clamp(0, max as i32) as usize;
-                    if neu != z.oben {
-                        z.oben = neu;
-                        liste_blaettern(&mut z);
-                    }
+                let s = sys::rollen().1;
+                if s != 0 && z.lauf.schieben(s, z.liste.len() as i32 * ZEILE, LISTE.3) {
+                    liste_blaettern(&mut z);
                 }
             }
             _ => {}
+        }
+        // Vorschaubilder sind da: nur das Bild der Liste neu
+        if z.klein.abholen() && !kern::thema::oldschool() {
+            sys::neuzeichnen(3);
+            liste_malen(&mut z);
+            sys::neuzeichnen(2);
         }
     }
 }
@@ -1187,14 +1470,6 @@ mod tests {
 
     /// O4: Startet ein Programm nicht, nennt der Dateimanager den Grund
     /// (vorher hiess jeder Fehler „fehlt“, auch „zu wenig Speicher“).
-    #[test]
-    fn zwei_zeilen_bricht_am_leerzeichen() {
-        let (a, b) = zwei_zeilen("Move \"notiz (Copy).txt\" to the recycle bin?", 42);
-        assert_eq!(a, "Move \"notiz (Copy).txt\" to the recycle");
-        assert_eq!(b, "bin?");
-        assert_eq!(zwei_zeilen("kurz", 42), ("kurz".to_string(), String::new()));
-    }
-
     #[test]
     fn startfehler_nennt_den_grund() {
         assert!(

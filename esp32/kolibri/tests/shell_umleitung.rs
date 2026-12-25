@@ -58,6 +58,7 @@ fn umleitung_pipes_befehle_skript() {
     std::fs::create_dir_all(d.join("ordner")).unwrap();
     std::fs::write(d.join("obst.txt"), "Birne\napfel\nKirsche\nApfelsaft\nbanane\n").unwrap();
     std::fs::write(d.join("test.shs"), "#SHS\necho aus dem Skript > skript.txt\nls -1 | grep obst >> skript.txt\n").unwrap();
+    kern::thema::STIL.store(kern::thema::OLDSCHOOL, std::sync::atomic::Ordering::Relaxed);
     kern::init(&kern::PC, kolibri::PROGRAMME);
     kern::fenster::bildschirm(640, 360);
     kern::skin::anwenden(kern::skin::STANDARD, 2).unwrap();

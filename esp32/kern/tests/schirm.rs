@@ -109,6 +109,7 @@ fn vergleiche_streifen() {
 
 #[test]
 fn dirty_rects_gleich_vollbild_und_klein() {
+    kern::thema::STIL.store(kern::thema::OLDSCHOOL, std::sync::atomic::Ordering::Relaxed);
     kern::init(&kern::PC, P);
     kern::fenster::bildschirm(1280, 800);
     let mut begrenzt = Schirm::default();
@@ -161,9 +162,9 @@ fn dirty_rects_gleich_vollbild_und_klein() {
         std::thread::sleep(Duration::from_millis(5));
         flaechen.push(vergleiche(&mut schirm));
         if s == 1 {
-            // O1: nur die Zeile des Pixels hat sich geändert
-            let z = schirm.letzte_zeilen.expect("Zeilen");
-            assert!(z.1 - z.0 <= 2 && z.0 > 0, "Zeilen nach dem Pixel: {z:?}");
+            // O1: nur die Stelle des Pixels hat sich geändert
+            let [b] = schirm.letzte_bereiche[..] else { panic!("{:?}", schirm.letzte_bereiche) };
+            assert!(b.y1 - b.y0 <= 2 && b.y0 > 0 && b.x1 - b.x0 <= 2 && b.x0 > 0, "nach dem Pixel: {b:?}");
         }
         if s == 0 {
             let alle = kern::fenster::fensterpuffer();

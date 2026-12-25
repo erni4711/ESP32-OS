@@ -32,23 +32,17 @@
 #include "framebuffer/fbtk.h"
 #include "framebuffer/schedule.h"
 
+#include "aussehen.h"
 #include "meldung.h"
 
-/* Höhe der Leiste (Schrift 16 px + Rand) */
-#define HOEHE 20
+/* Höhe der Leiste (Schrift 13 px + Rand) */
+#define HOEHE 22
 /* Hinweise (abgeschnitten, ohne JavaScript) so lange zeigen */
 #define HINWEIS_MS 8000
 /* Lädt-Anzeige so oft auffrischen */
 #define TAKT_MS 300
 
-/* Arten und ihre Farben (fbtk: 0xAABBGGRR) */
-enum art { LADEN, HINWEIS, FEHLER, ARTEN };
-static const colour GRUND[ARTEN] = {
-	0xFFF2F2F2, /* hellgrau */
-	0xFFCEF4FF, /* hellgelb (RGB ff f4 ce) */
-	0xFFE2E2FD, /* hellrot (RGB fd e2 e2) */
-};
-#define SCHRIFT 0xFF202020
+enum art { LADEN, HINWEIS, FEHLER };
 
 #define MAX_FENSTER 16
 
@@ -135,16 +129,20 @@ static void zeigen(struct leiste *l, const char *text, enum art a)
 		l->w = NULL;
 	}
 	if (l->w == NULL) {
-		l->w = fbtk_create_text(l->fenster, 0, l->y, l->breite, HOEHE, GRUND[a], SCHRIFT, false);
+		static const unsigned zustand[] = { 0, NS_ZU_HINWEIS, NS_ZU_FEHLER };
+		l->w = ns_knopf_anlegen(l->fenster, 0, l->y, l->breite, HOEHE, NS_ART_MELDUNG, NS_Z_KEINS, text, zustand[a], NULL, NULL,
+					NULL);
 		if (l->w == NULL)
 			return;
 		l->sichtbar = (int)a;
 		l->text[0] = 0;
 	}
 	if (strcmp(l->text, text) != 0) {
+		/* beim Laden wandert unten ein Strich (Länge unbekannt) */
+		int t0 = a == LADEN ? (int)(l->takt * 90 % 1200) - 200 : -1;
 		snprintf(l->text, sizeof l->text, "%s", text);
 		snprintf(letzter_text, sizeof letzter_text, "%s", text);
-		fbtk_set_text(l->w, l->text);
+		ns_knopf_text(l->w, l->text, t0 < 0 && a == LADEN ? 0 : t0, t0 < 0 ? 200 + t0 : 200);
 	}
 }
 
@@ -169,6 +167,17 @@ static void laden_takt(void *p)
 		snprintf(t, sizeof t, TEXT("Lädt %s", "Loading %s"), punkte[l->takt % 3]);
 	zeigen(l, t, LADEN);
 	framebuffer_schedule(TAKT_MS, laden_takt, p);
+}
+
+/* Kurzer Hinweis (z. B. „Text kopiert“), wenn sonst nichts zu melden ist */
+void ns_meldung_kurz(struct gui_window *gw, const char *text)
+{
+	struct leiste *l = finden(gw);
+	if (l == NULL || l->laedt || l->fehler)
+		return;
+	zeigen(l, text, HINWEIS);
+	framebuffer_schedule(-1, hinweis_weg, gw);
+	framebuffer_schedule(2000, hinweis_weg, gw);
 }
 
 void ns_meldung_anlegen(struct gui_window *gw, fbtk_widget_t *fenster, int y, int breite)
@@ -207,6 +216,8 @@ void ns_meldung_weg(struct gui_window *gw)
 	/* die Felder gehören zum Fenster und gehen mit ihm */
 	memset(l, 0, sizeof *l);
 }
+
+void ns_daten_zwischenspeichern(void); /* c/lesezeichen.c */
 
 void ns_meldung_laden(struct gui_window *gw, struct browser_window *bw, bool an)
 {
@@ -251,6 +262,9 @@ void ns_meldung_laden(struct gui_window *gw, struct browser_window *bw, bool an)
 		return;
 	}
 	l->laedt = false;
+	/* Z24: Verlauf und Cookies zwischendurch sichern (c/lesezeichen.c,
+	 * höchstens jede Minute) */
+	ns_daten_zwischenspeichern();
 	/* der Griff kann nach dem Ende freigegeben werden; ein neuer an
 	 * derselben Adresse ist ein neues Laden */
 	l->inhalt = NULL;

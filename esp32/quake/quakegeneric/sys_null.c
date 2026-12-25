@@ -219,9 +219,13 @@ void Sys_Printf (char *fmt, ...)
 	va_end (argptr);
 }
 
+void Host_WriteConfiguration (void);
+
 void Sys_Quit (void)
 {
 	// Konsole: zurück ins Menü der Konsole (Neustart bzw. Ende am PC).
+	// Z21: Einstellungen aus dem Optionsmenü sichern
+	Host_WriteConfiguration();
 	QG_Beenden();
 	exit (0);
 }

@@ -804,7 +804,7 @@ mod tests {
 
     #[test]
     fn builtin_level_builds() {
-        let def = level::parse(level::BUILTIN).unwrap();
+        let def = level::parse(&level::text(0)).unwrap();
         let mut store = MeshStore::new();
         let a = Assets::build(&mut store);
         let mut w = World::build(&def, &mut store, &a);

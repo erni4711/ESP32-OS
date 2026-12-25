@@ -5,7 +5,7 @@
 //! Das Abschalten/Aufwachen selbst prüft der Board-Lauf.
 
 use core::sync::atomic::Ordering::Relaxed;
-use desktop::einstellungen::{KH, KW, kachel_lage};
+use desktop::einstellungen::{AUS, JETZT_SPERREN, RUHE, SPERREN, Seite, seiten_knopf};
 use desktop::gesten::Gesten;
 use desktop::konfig;
 use kern::{KernAlloc, sys};
@@ -55,8 +55,13 @@ fn foto(name: &str) -> Vec<u32> {
     px
 }
 
+/// Knopf der Einstellungen (rollt dorthin).
+fn e(id: u32) -> (i32, i32) {
+    desktop::ui::knopf_holen("einstellungen", id).unwrap_or_else(|| panic!("Knopf {id}"))
+}
+
 fn ini(w: &Path) -> String {
-    std::fs::read_to_string(w.join("settings/esp32os.ini")).unwrap_or_default()
+    desktop::konfig::nachsehen(&w.join("settings/esp32os.ini")).unwrap_or_default()
 }
 
 #[test]
@@ -80,19 +85,58 @@ fn energie_ruhezustand_akku() {
     // Energie-Seite: Bildschirm aus nach 30 s, Ruhezustand nach 1 min
     kern::starte_name("einstellungen").unwrap();
     bis(|| sys::fenster_liste().iter().any(|f| f.titel == "Settings"), "Einstellungen");
-    let (x, y) = kachel_lage(8);
-    f.tippen(5 + x + KW / 2, 48 + y + KH / 2);
-    f.tippen(5 + 10 + 48, 48 + 82 + 22);
-    f.tippen(5 + 10 + 48, 48 + 164 + 22);
+    let (x, y) = e(seiten_knopf(Seite::Energie));
+    f.tippen(x, y);
+    let (x, y) = e(AUS);
+    f.tippen(x, y);
+    let (x, y) = e(RUHE);
+    f.tippen(x, y);
     bis(|| ini(&wurzel).contains("screen_off=30") && ini(&wurzel).contains("sleep_after=60"), "gespeichert");
     foto("p5_energie");
     assert_eq!(d.bildschirm_aus_s(), Some(30));
     assert_eq!(d.ruhe_nach_s(), Some(60));
     // „Nie“ = keine Zeit
-    f.tippen(5 + 10 + 5 * 102 + 48, 48 + 82 + 22);
+    let (x, y) = e(AUS + 5);
+    f.tippen(x, y);
     bis(|| d.bildschirm_aus_s().is_none(), "nie");
-    f.tippen(5 + 10 + 48, 48 + 82 + 22);
+    let (x, y) = e(AUS);
+    f.tippen(x, y);
     bis(|| d.bildschirm_aus_s() == Some(30), "wieder 30 s");
+
+    // Z67: „Sperren nach 3 min“ (wie Windows): Sperre an, nach 179 s ohne
+    // Berührung noch nicht, nach 180 s gesperrt (Bildschirm bleibt an)
+    let gesperrt = || kern::liste().iter().any(|p| p.name == "@sperre" && !p.endet);
+    let (x, y) = e(SPERREN + 2);
+    f.tippen(x, y);
+    bis(|| ini(&wurzel).contains("lock_after=180") && ini(&wurzel).contains("lock=1"), "Sperren nach 3 min");
+    foto("z67_energie");
+    d.leerlauf(179);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!gesperrt(), "nach 179 s noch nicht");
+    d.leerlauf(180);
+    bis(gesperrt, "nach 3 min gesperrt");
+    foto("z67_gesperrt");
+    let entsperren = || {
+        let (x, y) = desktop::sperre::knopf_mitte(desktop::sperre::ENTSPERREN);
+        (x, y)
+    };
+    let (x, y) = entsperren();
+    f.tippen(x, y);
+    bis(|| !gesperrt() && !desktop::sperre::GESPERRT.load(Relaxed), "entsperrt");
+    // „Jetzt sperren“ auf der Seite
+    let (x, y) = e(JETZT_SPERREN);
+    f.tippen(x, y);
+    bis(gesperrt, "jetzt gesperrt");
+    let (x, y) = entsperren();
+    f.tippen(x, y);
+    bis(|| !gesperrt(), "wieder entsperrt");
+    // „Aus“: keine Sperre nach Zeit mehr
+    let (x, y) = e(SPERREN);
+    f.tippen(x, y);
+    bis(|| ini(&wurzel).contains("lock=0"), "Sperre aus");
+    d.leerlauf(10_000);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!gesperrt(), "aus: nie gesperrt");
     f.tippen(640 - 5 - 30, 24);
     bis(|| !sys::fenster_liste().iter().any(|f| f.titel == "Settings"), "zu");
 
@@ -111,6 +155,21 @@ fn energie_ruhezustand_akku() {
     bis(|| konfig::RUHE_JETZT.load(Relaxed), "Ruhe gewünscht");
     assert!(d.ruhe_jetzt(), "einmal true");
     assert!(!d.ruhe_jetzt(), "danach false");
+
+    // Z67: Startmenü → System... → „Sperren“ (auch mit Sperre aus)
+    let gesperrt = || kern::liste().iter().any(|p| p.name == "@sperre" && !p.endet);
+    f.tippen(40, 360 - 20);
+    bis(|| sys::fenster_liste().iter().any(|f| f.titel == "ESP32-OS"), "Startmenü");
+    let (x, y) = desktop::shell::menue_eintrag_mitte("@system").unwrap();
+    f.tippen(x, y);
+    std::thread::sleep(Duration::from_millis(500));
+    foto("z67_menue");
+    let (x, y) = desktop::shell::menue_eintrag_mitte_in("system", "@sperren").expect("Sperren im Menü");
+    f.tippen(x, y);
+    bis(gesperrt, "über das Startmenü gesperrt");
+    let (x, y) = desktop::sperre::knopf_mitte(desktop::sperre::ENTSPERREN);
+    f.tippen(x, y);
+    bis(|| !gesperrt(), "entsperrt");
 
     // Akkustand in der Taskleiste (Firmware mit Spannungsteiler)
     let ohne = foto("p5_leiste_ohne_akku");

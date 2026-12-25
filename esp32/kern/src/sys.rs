@@ -5,6 +5,7 @@
 //! Rust-Programme dieselbe Logik nutzen. Jede Funktion prüft zuerst, ob der
 //! Faden beendet werden soll (`pruefe_ende`).
 
+use crate::pinsel;
 use crate::fenster::{self, Fenster, Knopf, Welt, fenster_zeichnen, knopf_zeichnen};
 use crate::grafik::{Clip, Puffer, Zeichner, zu565};
 use crate::prozess::{self, Ende, eigene_tid, kern_abschnitt, pruefe_ende};
@@ -80,6 +81,10 @@ fn tief(v: u32) -> i32 {
 /// Messung der Zeichenaufrufe (B5): Summe Warten auf die Welt-Sperre,
 /// Summe Arbeit darin (µs) und Anzahl Aufrufe – abgeholt mit
 /// [`zeichnen_messung_nehmen`].
+/// Bisher aufs Zeichnen gewartet (µs, alle Programme; für Messwerte im Log).
+pub fn zeichnen_gewartet_us() -> u32 {
+    ZEICHNEN_WARTEN_US.load(Relaxed)
+}
 static ZEICHNEN_WARTEN_US: AtomicU32 = AtomicU32::new(0);
 static ZEICHNEN_ARBEIT_US: AtomicU32 = AtomicU32::new(0);
 static ZEICHNEN_AUFRUFE: AtomicU32 = AtomicU32::new(0);
@@ -104,6 +109,14 @@ pub fn einzelbild_aufrufe() -> u32 {
 }
 
 fn mit_fenster(mut f: impl FnMut(&mut Zeichner<'_>)) -> Option<()> {
+    mit_fenster_dyn(false, &mut f)
+}
+
+fn mit_fenster_frei(mut f: impl FnMut(&mut Zeichner<'_>)) -> Option<()> {
+    mit_fenster_dyn(true, &mut f)
+}
+
+fn mit_fenster_dyn(_frei: bool, mut f: &mut dyn FnMut(&mut Zeichner<'_>)) -> Option<()> {
     enum Versuch {
         Fertig(bool),
         Warten,
@@ -112,6 +125,7 @@ fn mit_fenster(mut f: impl FnMut(&mut Zeichner<'_>)) -> Option<()> {
 
     pruefe_ende();
     let tid = eigene_tid()?;
+    ZEICHNEN_AUFRUFE.fetch_add(1, Relaxed);
     let t0 = std::time::Instant::now();
     loop {
         pruefe_ende();
@@ -238,21 +252,46 @@ fn mit_faden_und_ziel<R>(f: impl FnOnce(&mut Welt, usize, Option<(&mut [u16], bo
     }
 }
 
+#[inline]
 fn mit_faden<R>(f: impl FnOnce(&mut Welt, usize) -> R) -> Option<R> {
+    let (mut f, mut r) = (Some(f), None);
+    mit_faden_dyn(&mut |w, s| r = f.take().map(|f| f(w, s)));
+    r
+}
+
+#[inline(never)]
+fn mit_faden_dyn(f: &mut dyn FnMut(&mut Welt, usize)) {
     pruefe_ende();
-    let tid = eigene_tid()?;
+    let Some(tid) = eigene_tid() else { return };
     kern_abschnitt(|| {
         fenster::mit_welt(|w| {
-            let s = w.slot_von(tid)?;
-            Some(f(w, s))
-        })
-    })
+            if let Some(s) = w.slot_von(tid) {
+                f(w, s);
+            }
+        });
+    });
+}
+
+/// Wie [`mit_faden`] für andere Teile des Kerns; None ohne Fenster.
+pub(crate) fn mit_eigenem<R>(f: impl FnOnce(&mut Welt, usize) -> Option<R>) -> Option<R> {
+    mit_faden(f).flatten()
 }
 
 // ------------------------------------------------------------ Fenster (0)
 
 /// Funktion 0: Fenster definieren und zeichnen.
+#[track_caller]
 pub fn fenster(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>) {
+    let messen = fenster::MESSEN.load(Relaxed);
+    let t0 = if messen { crate::zeit::nanos() } else { 0 };
+    fenster_setzen(ebx, ecx, edx, esi, titel);
+    if messen {
+        profil_merken(core::panic::Location::caller(), t0, crate::zeit::nanos());
+    }
+}
+
+fn fenster_setzen(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>) {
+    pinsel::weg();
     let stil = edx >> 24 & 0xF;
     if (5..=15).contains(&stil) {
         return;
@@ -262,9 +301,17 @@ pub fn fenster(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>) {
     let mut kein_speicher = None;
     let mut direkt_fehler = None;
     mit_faden_und_ziel(|w, s, ziel| {
+        // Farbe des Arbeitsbereichs umrechnen (normale Fenster; ein neues
+        // Fenster ist normal)
+        let farbwelt = w.slots[s].as_ref().map_or(crate::grafik::Farbwelt::Echt, |fz| fenster::farbwelt(fz.fenster.as_ref().map_or(0, |f| f.ebene), fz.hell));
+        let grund = if edx & 0x8000_0000 == 0 { crate::thema::grund_art(edx, farbwelt) } else { crate::thema::Grundart::Farbe };
+        let edx = match w.slots[s].as_ref() {
+            Some(fz) => edx & 0xFF00_0000 | crate::thema::umrechnen(edx & 0xFF_FFFF, fenster::farbwelt(fz.fenster.as_ref().map_or(0, |f| f.ebene), fz.hell)),
+            _ => edx,
+        };
         let (sw, sh) = (w.w, w.h);
         let skin = w.skin.clone();
-        let titel_farbe = w.farben[4];
+        let titel_farbe = w.titel_farbe();
         let neu = w.slots[s].as_ref().is_some_and(|f| f.fenster.is_none());
         if neu {
             let (mut x, mut y) = (hoch(ebx), hoch(ecx));
@@ -304,6 +351,9 @@ pub fn fenster(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>) {
                 };
                 buf
             };
+            // Z116: hat das Programm schon ein Fenster, gehört dieses dazu
+            let pid = w.slots[s].as_ref().map(|f| f.pid);
+            let zugehoerig = w.slots.iter().flatten().any(|f| Some(f.pid) == pid && f.fenster.as_ref().is_some_and(|f| f.ebene == 0 && matches!(f.stil, 3 | 4)));
             let fz = w.slots[s].as_mut().unwrap_or_else(|| unreachable!());
             fz.fenster = Some(Fenster {
                 x,
@@ -315,20 +365,30 @@ pub fn fenster(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>) {
                 arbeit: edx & 0x80FF_FFFF,
                 kopf: esi,
                 titel: titel.unwrap_or("").into(),
-                buf,
+                titel_zuletzt: titel.unwrap_or("").into(),
+                buf: fenster::bild_aus(buf),
+                rahmen_offen: false,
                 knoepfe: Vec::new(),
                 knoepfe_vorher: Vec::new(),
                 minimiert: false,
                 vor_max: None,
+                innenrand: fz.innenrand,
                 immer_oben: false,
                 unbeweglich: esi >> 24 & 0xF == 1,
+                zugehoerig,
                 ebene: 0,
                 zeiger: 0,
                 zeichenflaeche: None,
+                zeichenflaeche2: None,
                 versatz,
+                umriss_rahmen: Default::default(),
+                grund,
+                malbereich: None,
+                grund_frisch: false,
             });
             // aktivieren reiht ein und zeichnet den Kopf des bisher aktiven Fensters inaktiv
-            w.aktivieren(s);
+            w.aktivieren_mit(s, false);
+            w.einblenden_beginnen(s, crate::zeit::nanos());
         }
         let aktiv = w.aktiv() == Some(s);
         let fz = w.slots[s].as_mut().unwrap_or_else(|| unreachable!());
@@ -338,18 +398,28 @@ pub fn fenster(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>) {
         f.flags = edx >> 28;
         f.arbeit = if edx & 0x8000_0000 != 0 { edx & 0xFF_FFFF | 0x8000_0000 } else { edx & 0xFF_FFFF };
         f.kopf = esi;
-        if f.titel.is_empty()
-            && let Some(t) = titel
+        f.umriss_rahmen = f.umriss(sw);
+        f.grund = grund;
+        f.innenrand = fz.innenrand;
+        fenster::lage_neu();
+        // Z159: Ein anderer Titel als beim letzten Mal gilt (die Sprache hat
+        // gewechselt); derselbe überschreibt keinen, den das Programm
+        // inzwischen mit Funktion 71 gesetzt hat
+        let mut titel_neu = false;
+        if let Some(t) = titel
+            && (f.titel.is_empty() || f.titel_zuletzt != t)
         {
-            f.titel = t.into();
+            titel_neu = f.titel != t;
+            (f.titel, f.titel_zuletzt) = (t.into(), t.into());
         }
         if ziel.is_none() {
-            fenster_zeichnen(f, &skin, aktiv, titel_farbe);
+            fenster_zeichnen(f, &mut f.bild(), &skin, aktiv, titel_farbe);
         }
         f.knoepfe.retain(|k| !k.system);
         if matches!(stil, 3 | 4) {
             let fw = f.w;
-            for (b, id) in [(skin.knopf_zu, 1), (skin.knopf_min, 0xFFFF)] {
+            let min = !(skin.modern && f.zugehoerig);
+            for (b, id) in [Some((skin.knopf_zu, 1)), min.then_some((skin.knopf_min, 0xFFFF))].into_iter().flatten() {
                 let x = if b.0 < 0 { fw + b.0 } else { b.0 };
                 f.knoepfe.push(Knopf { id, x, y: b.1, w: b.2, h: b.3, kein_rahmen: false, system: true });
             }
@@ -362,9 +432,17 @@ pub fn fenster(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>) {
         } else {
             w.markiere_fenster(s);
         }
+        w.rahmen_nachholen(s);
+        if titel_neu {
+            w.liste_geaendert();
+        }
     });
     if let Some(e) = direkt_fehler {
         debug_text(&format!("Direct window decoration failed: {e:?}"));
+    }
+    if kein_speicher.is_some() && crate::glas::speicher_schaffen() {
+        // ein Zwischenspeicher (Glas, Symbole) war im Weg: noch einmal
+        return fenster_setzen(ebx, ecx, edx, esi, titel);
     }
     if let Some(n) = kein_speicher {
         // kein Fenster ohne Puffer: Programm endet mit „Speicher voll“ (bei
@@ -379,6 +457,124 @@ pub fn fenster(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>) {
     }
 }
 
+/// ESP32-OS (Z116): Das Fenster des eigenen Fadens ist eine Rückfrage, auf
+/// deren Antwort das Programm wartet. Es bleibt vor den übrigen Fenstern des
+/// Programms, und Tipps daneben gelten nicht. Vor [`fenster`] rufen.
+pub fn rueckfrage() {
+    mit_faden(|we, s| {
+        if let Some(fz) = we.slots[s].as_mut() {
+            fz.rueckfrage = true;
+        }
+    });
+}
+
+/// ESP32-OS (Z125): Das Fenster des eigenen Fadens ist ein Menü, das ein Tipp
+/// daneben schliesst. Dieser Tipp gilt dann nur ihm und nichts darunter. Vor
+/// [`fenster`] rufen.
+pub fn klappe() {
+    mit_faden(|we, s| {
+        if let Some(fz) = we.slots[s].as_mut() {
+            fz.klappe = true;
+        }
+    });
+}
+
+/// ESP32-OS (Z129): Das eigene Fenster nimmt die Finger einzeln entgegen, bis
+/// zu zwei zugleich, statt Klicks zu bekommen: Tippen, Wischen und Halten
+/// deutet es selbst. Ereignis 6 meldet, dass welche da sind – danach
+/// [`finger_holen`] rufen, bis nichts mehr kommt. Klicks von Maus, Touchpad-
+/// Modus und Fernbedienung kommen weiter als Knopf an.
+pub fn finger_selbst() {
+    mit_faden(|we, s| {
+        if let Some(fz) = we.slots[s].as_mut() {
+            fz.finger_selbst = true;
+        }
+    });
+}
+
+/// Nächstes Fingerereignis (siehe [`finger_selbst`]).
+pub fn finger_holen() -> Option<fenster::Finger> {
+    mit_faden(|w, s| w.slots[s].as_mut().and_then(|f| f.finger.pop_front())).flatten()
+}
+
+/// ESP32-OS (Z102): Funktion 0 für ein Programm, das fast den ganzen Schirm
+/// braucht: Das Fenster füllt die Arbeitsfläche, der Inhalt bleibt, wo er im
+/// Fenster `l` (x, y, w, h) läge. So stehen am Rand keine Reste des Desktops
+/// daneben, und alle grossen Fenster sind gleich gross. Im Stil „KolibriOS“
+/// bleibt es beim Fenster `l`.
+#[track_caller]
+pub fn fenster_fuellend((x, y, w, h): (i32, i32, i32, i32), farbe: u32, titel: &str) {
+    let mut neu = (x, y, w, h);
+    mit_faden(|we, s| {
+        let (l, o, r, u) = we.arbeitsflaeche;
+        let voll = (l, o, r - l + 1, u - o + 1);
+        let platz = x >= l && y >= o && x + w <= l + voll.2 && y + h <= o + voll.3;
+        let rand = if platz && !crate::thema::oldschool() {
+            neu = voll;
+            (x - l, y - o, l + voll.2 - x - w, o + voll.3 - y - h)
+        } else {
+            (0, 0, 0, 0)
+        };
+        if let Some(fz) = we.slots[s].as_mut() {
+            fz.innenrand = rand;
+        }
+    });
+    // der Stil hat gewechselt, während das Fenster offen ist
+    let anders = mit_faden(|we, s| we.slots[s].as_ref().and_then(|f| f.fenster.as_ref()).is_some_and(|f| f.innenrand != we.slots[s].as_ref().map_or(f.innenrand, |z| z.innenrand)));
+    if anders == Some(true) {
+        fenster_bewegen(neu.0, neu.1, neu.2 - 1, neu.3 - 1);
+    }
+    fenster((neu.0 as u32) << 16 | (neu.2 - 1) as u32, (neu.1 as u32) << 16 | (neu.3 - 1) as u32, 0x33 << 24 | farbe, 0, Some(titel));
+}
+
+/// ESP32-OS: Farbwelt des eigenen Fensters ([`crate::thema`]). Für Bilder,
+/// die ein Programm selbst mit dem Grund mischt.
+pub fn farbwelt() -> crate::grafik::Farbwelt {
+    mit_faden(|w, s| w.slots[s].as_ref().map(|f| fenster::farbwelt(f.fenster.as_ref().map_or(0, |fe| fe.ebene), f.hell))).flatten().unwrap_or(crate::grafik::Farbwelt::Echt)
+}
+
+/// ESP32-OS (Z81): Hat [`fenster`] den eigenen Arbeitsbereich eben mit dem
+/// Grund gefüllt und seither niemand darin gezeichnet? Dann ist ihn noch
+/// einmal zu füllen vergeudet (am Board rund 170 000 Punkte Glas).
+pub fn grund_frisch() -> bool {
+    if pinsel::mit(|p| p.gemalt()).unwrap_or(false) {
+        return false;
+    }
+    mit_faden(|w, s| w.slots[s].as_ref().and_then(|f| f.fenster.as_ref()).is_some_and(|f| f.grund_frisch && f.malbereich.is_none())).unwrap_or(false)
+}
+
+/// ESP32-OS: Ist vom eigenen Fenster etwas zu sehen (nicht in der Taskleiste,
+/// nicht ganz unter einem anderen)? Für Bewegtes, das sonst niemand sähe.
+pub fn sichtbar() -> bool {
+    mit_faden(|w, s| {
+        let r = w.fenster_rechteck(s);
+        let darueber = w.stapel.iter().skip_while(|&&x| x != s).skip(1);
+        !r.leer() && !darueber.copied().any(|x| w.fenster_rechteck(x).schnitt(r) == r)
+    })
+    .unwrap_or(false)
+}
+
+/// ESP32-OS (Z100): Knopf, der eine Ebene zurück führt – vom linken Rand
+/// hereinwischen drückt ihn. Nach jedem 12.1 neu zu melden; 0 = keiner.
+pub fn zurueck_setzen(id: u32) {
+    mit_faden(|w, s| {
+        if let Some(fz) = w.slots[s].as_mut() {
+            fz.zurueck = id;
+        }
+    });
+}
+
+/// ESP32-OS: Programm bleibt im dunklen Design hell (Spiele und Bilder
+/// mit festen Farben, z. B. Karten, Spielfelder).
+pub fn hell_bleiben() {
+    mit_faden(|w, s| {
+        if let Some(fz) = w.slots[s].as_mut() {
+            fz.hell = true;
+            fenster::lage_neu();
+        }
+    });
+}
+
 /// Funktion 71.1: Fenstertitel setzen.
 pub fn titel(t: &str) {
     mit_faden(|w, s| {
@@ -389,7 +585,11 @@ pub fn titel(t: &str) {
             f.titel = t.into();
             anders = true;
         }
-        w.kopf_neu(s);
+        // (viele Programme setzen ihn bei jedem Zeichnen: gleich → nichts tun)
+        if !anders {
+            return;
+        }
+        w.titel_neu(s);
         w.markiere_fenster(s);
         // S1: Taskleiste zeigt den neuen Titel sofort
         if anders {
@@ -401,21 +601,25 @@ pub fn titel(t: &str) {
 
 /// Funktion 67: Fenster verschieben/Grösse ändern (−1 = unverändert).
 pub fn fenster_bewegen(x: i32, y: i32, bw: i32, bh: i32) {
+    pinsel::weg();
     let system_frei = prozess::system_frei();
     let mut direkt_fehler = None;
     mit_faden_und_ziel(|w, s, ziel| {
         let skin = w.skin.clone();
-        let titel_farbe = w.farben[4];
+        let titel_farbe = w.titel_farbe();
         let aktiv = w.aktiv() == Some(s);
         let (sw, sh) = (w.w, w.h);
-        let alt = w.fenster_rechteck(s);
+        let alt = w.fenster_huelle(s);
         w.markiere(alt);
         let fz = w.slots[s].as_mut()?;
         let f = fz.fenster.as_mut()?;
-        let nx = if x == -1 { f.x } else { x };
-        let ny = if y == -1 { f.y } else { y };
-        let nw = if bw == -1 { f.w } else { (bw + 1).clamp(1, sw) };
-        let nh = if bh == -1 { f.h } else { (bh + 1 + f.versatz).clamp(1, sh) };
+        // Z19: ohne Überlauf auch bei i32::MAX (Lage weit ausserhalb bleibt
+        // erlaubt, aber so, dass `x + w` nicht überläuft)
+        const WEIT: i32 = 1 << 20;
+        let nx = if x == -1 { f.x } else { x.clamp(-WEIT, WEIT) };
+        let ny = if y == -1 { f.y } else { y.clamp(-WEIT, WEIT) };
+        let nw = if bw == -1 { f.w } else { bw.saturating_add(1).clamp(1, sw) };
+        let nh = if bh == -1 { f.h } else { bh.saturating_add(1).saturating_add(f.versatz).clamp(1, sh) };
         let groesse = nw != f.w || nh != f.h;
         let buf = if groesse {
             if ziel.is_some() {
@@ -426,12 +630,14 @@ pub fn fenster_bewegen(x: i32, y: i32, bw: i32, bh: i32) {
         } else { None };
         f.x = nx;
         f.y = ny;
+        fenster::lage_neu();
         if let Some(buf) = buf {
             f.w = nw;
             f.h = nh;
-            f.buf = buf;
+            f.buf = fenster::bild_aus(buf);
+            f.umriss_rahmen = f.umriss(sw);
             if ziel.is_none() {
-                fenster_zeichnen(f, &skin, aktiv, titel_farbe);
+                fenster_zeichnen(f, &mut f.bild(), &skin, aktiv, titel_farbe);
             }
             fz.redraw = true;
         }
@@ -458,27 +664,46 @@ pub fn fenster_bewegen(x: i32, y: i32, bw: i32, bh: i32) {
 /// Programme, die nur übermalen (Bildschirmtastatur beim Ebenenwechsel): der
 /// Bildschirm zeigt den Wechsel erst ganz (wie bei 1), Tippen geht weiter.
 pub fn neuzeichnen(sub: u32) {
+    pinsel::weg();
     if sub == 1 || sub == 3 {
         let jetzt = crate::zeit::nanos();
+        if fenster::MESSEN.load(Relaxed) {
+            // „davor“ des ersten Malens zählt ab hier
+            PROFIL_ZULETZT.0.store((jetzt / 1000) as u32, Relaxed);
+            PROFIL_ZULETZT.1.store(eigene_tid().unwrap_or(0), Relaxed);
+        }
         let mut direkt_fehler = None;
         mit_faden(|w, s| {
             let direkt = w.direkt_redraw_aktiv;
+            if sub == 1 {
+                w.abgang_neuzeichnen(s, jetzt);
+            }
             if let Some(fz) = w.slots[s].as_mut() {
                 if direkt && let Err(e) = fz.direkt_redraw.beginnen(jetzt, sub == 1) {
                     direkt_fehler = Some(e);
                 }
+                if sub == 1 {
+                    fz.zurueck = 0;
+                }
                 let schon = fz.neuzeichnen_seit.is_some();
                 fz.neuzeichnen_seit = Some(jetzt);
+                // (bei 3 bleibt stehen, was nicht neu gezeichnet wird)
+                fz.rollt.1 = sub == 3 && fz.rollt.0;
+                fz.teilweise = sub == 3;
                 if sub == 1
                     && let Some(f) = fz.fenster.as_mut()
                 {
                     // die alten Knöpfe bis 12.2 für einen Druck merken; ein
                     // zweites 12.1 ohne 12.2 behält die letzte ganze Liste
-                    // (Review Q2: sonst die halb angelegte)
+                    // (Review Q2: sonst die halb angelegte). Schliessen und
+                    // Minimieren bleiben gültig: Nur Funktion 0 legt sie neu
+                    // an, und wer bloss einen Teil neu malt, ruft sie nicht
                     if schon {
-                        f.knoepfe.clear();
+                        f.knoepfe.retain(|k| k.system);
                     } else {
-                        f.knoepfe_vorher = std::mem::take(&mut f.knoepfe);
+                        let alle = std::mem::take(&mut f.knoepfe);
+                        f.knoepfe.extend(alle.iter().filter(|k| k.system).cloned());
+                        f.knoepfe_vorher = alle;
                     }
                 }
             }
@@ -490,11 +715,14 @@ pub fn neuzeichnen(sub: u32) {
         // Q2.2: fertig – zurückgehaltene Bereiche kommen beim nächsten Bild
         mit_faden(|w, s| {
             let direkt = w.direkt_redraw_aktiv;
+            let (ab, teil) = w.slots[s].as_ref().map_or((None, false), |f| (f.neuzeichnen_seit, f.teilweise));
+            w.dauer_merken(s, ab, teil, crate::zeit::nanos());
             if let Some(fz) = w.slots[s].as_mut() {
                 if direkt && fz.direkt_redraw.beenden() == fenster::DirektRedrawEnde::Erneut {
                     fz.redraw = true;
                 }
                 fz.neuzeichnen_seit = None;
+                fz.rollt.0 = fz.rollt.1;
                 if let Some(f) = fz.fenster.as_mut() {
                     f.knoepfe_vorher.clear();
                 }
@@ -508,7 +736,7 @@ pub fn neuzeichnen(sub: u32) {
 
 /// Funktion 1.
 pub fn pixel(x: i32, y: i32, farbe: u32) {
-    mit_fenster(|z| z.pixel(x, y, farbe));
+    mit_fenster(|z| z.pixel(x, y, z.farbe(farbe)));
 }
 
 pub fn maske4(data: &[u8], x: i32, y: i32, w: usize, h: usize, farbe: u32, clip: Option<(i32, i32, i32, i32)>) {
@@ -517,17 +745,24 @@ pub fn maske4(data: &[u8], x: i32, y: i32, w: usize, h: usize, farbe: u32, clip:
 
 /// Funktion 13: `ebx` = x·65536 + Breite, `ecx` = y·65536 + Höhe.
 pub fn rechteck(ebx: u32, ecx: u32, farbe: u32) {
-    mit_fenster(|z| z.rechteck(hoch(ebx), hoch(ecx), tief(ebx), tief(ecx), farbe));
+    mit_fenster_frei(|z| {
+        let (x, y, w, h) = (hoch(ebx), hoch(ecx), tief(ebx), tief(ecx));
+        // Z81: Grundfarben älterer Programme sind Glas
+        match crate::thema::grund_art(farbe, z.welt) {
+            art @ (crate::thema::Grundart::Grund | crate::thema::Grundart::Flaeche) if farbe & 0xFF00_0000 == 0 => fenster::grund_malen(z, (x, y, w, h), art),
+            _ => z.rechteck(x, y, w, h, z.farbe(farbe)),
+        }
+    });
 }
 
 /// Funktion 38: `ebx` = x0·65536 + x1, `ecx` = y0·65536 + y1.
 pub fn linie(ebx: u32, ecx: u32, farbe: u32) {
-    mit_fenster(|z| z.linie(hoch(ebx), hoch(ecx), tief(ebx), tief(ecx), farbe));
+    mit_fenster(|z| z.linie(hoch(ebx), hoch(ecx), tief(ebx), tief(ecx), z.farbe(farbe)));
 }
 
 /// Funktion 7: Bild BGR (3 Byte/Pixel), `ecx` = w·65536 + h, `edx` = x·65536 + y.
 pub fn bild(data: &[u8], ecx: u32, edx: u32) {
-    mit_fenster(|z| z.bild(data, hoch(ecx), tief(ecx), hoch(edx), tief(edx), 24, &[], 0));
+    mit_fenster_frei(|z| z.bild(data, hoch(ecx), tief(ecx), hoch(edx), tief(edx), 24, &[], 0));
 }
 
 /// Funktion 65: Bild mit `bpp` (1,2,4,8,9,15,16,24,32), Palette, Zeilen-Zusatz `ebp`.
@@ -597,15 +832,139 @@ pub fn text(ebx: u32, ecx: u32, t: &[u8], esi: u32, edi: u32) {
     let max = if null { usize::MAX } else { esi as usize };
     let mult = (ecx >> 24 & 7) as i32 + 1;
     let zeichen = schrift::zeichen(t, k, null, max);
-    let farbe = zu565(ecx);
-    let hg = (ecx & 0x4000_0000 != 0).then(|| zu565(edi));
+    let mit_hg = ecx & 0x4000_0000 != 0;
     mit_fenster(|z| {
-        if let Some(h) = hg {
+        if mit_hg {
             let (zw, zh) = k.zelle();
-            z.fuellen565(hoch(ebx), tief(ebx), zw * mult * zeichen.len() as i32, zh * mult, h);
+            z.fuellen565(hoch(ebx), tief(ebx), zw * mult * zeichen.len() as i32, zh * mult, zu565(z.farbe(edi)));
         }
-        schrift::zeichnen(&zeichen, k, mult, hoch(ebx), tief(ebx), &mut |x, y, w, h| z.fuellen565(x, y, w, h, farbe), None);
+        // dunkles Design: Farbe, die sich vom Grund unter dem Text abhebt
+        let farbe = zu565(z.textfarbe(ecx & 0xFF_FFFF, hoch(ebx), tief(ebx)));
+        schrift::glatt_zeichnen(z, &zeichen, k, mult, hoch(ebx), tief(ebx), farbe);
     });
+}
+
+/// ESP32-OS (Z81): Grösse des eigenen Arbeitsbereichs (ohne Titelleiste und
+/// Rand); (0, 0) ohne Fenster.
+pub fn arbeitsbereich() -> (i32, i32) {
+    mit_faden(|w, s| {
+        let skin = w.skin.clone();
+        w.slots[s].as_ref()?.fenster.as_ref().map(|f| {
+            let (_, _, b, h) = f.arbeitsbereich(&skin);
+            (b, h)
+        })
+    })
+    .flatten()
+    .unwrap_or((0, 0))
+}
+
+/// ESP32-OS (Z81): Untergrund für Glas: was im Rechteck des Bildschirms gerade
+/// zu sehen ist, ohne das eigene Fenster, weichgezeichnet mit `radius`. Alles
+/// im Heap des Aufrufers; None, wenn er nicht reicht.
+pub fn unterlage(x: i32, y: i32, w: i32, h: i32, radius: i32) -> Option<crate::glas::Kulisse> {
+    crate::glas::Kulisse::neu(untergrund(x, y, w, h)?, x, y, radius)
+}
+
+/// Nur das Bild dafür, noch nicht weichgezeichnet ([`crate::glas::Kulisse::neu`]).
+pub fn untergrund(x: i32, y: i32, w: i32, h: i32) -> Option<Puffer> {
+    pruefe_ende();
+    // Die Reserve von `versuche` gilt dem System-Heap; im eigenen Heap genügt
+    // der Platz fürs Weichzeichnen (0,375 + 0,19 Byte je Punkt) und ein Rest
+    let (w, h) = (w.max(1), h.max(1));
+    let braucht = (w * h) as usize * 21 / 8 + 24 * 1024;
+    if programm_speicher_frei().is_some_and(|f| f < braucht) {
+        return None;
+    }
+    let mut p = Puffer::versuche(w as usize, h as usize, 0, programm_speicher_groesster_block().map_or(usize::MAX, |b| b.saturating_add(crate::grafik::RESERVE)))?;
+    let tid = eigene_tid();
+    prozess::geschuetzt(|| {
+        fenster::mit_welt(|welt| {
+            let ohne = tid.and_then(|t| welt.slot_von(t));
+            welt.untergrund(&mut p, x, y, ohne);
+        })
+    });
+    Some(p)
+}
+
+/// ESP32-OS (Z81): Zeichnen auf ein Rechteck (x, y, w, h) des Arbeitsbereichs
+/// beschränken – für Listen, die halbe Zeilen zeigen; None hebt es auf.
+pub fn malbereich(l: Option<(i32, i32, i32, i32)>) {
+    if pinsel::mit(|p| p.malbereich = l).is_some() {
+        return;
+    }
+    // (ein ungültiger brächte beim Melden den alten Bereich zurück)
+    pinsel::weg();
+    mit_faden(|w, s| {
+        if let Some(f) = w.slots[s].as_mut().and_then(|f| f.fenster.as_mut()) {
+            f.malbereich = l;
+        }
+    });
+}
+
+/// ESP32-OS (Z81): im eigenen Fenster zeichnen, Koordinaten wie bei Funktion 4.
+/// Alles in einem Zug unter der Kernsperre: `f` soll nichts belegen und kurz
+/// sein. Farben gelten, wie sie sind (kein Umrechnen für das dunkle Design).
+#[inline]
+#[track_caller]
+pub fn malen<R>(f: impl FnOnce(&mut Zeichner<'_>) -> R) -> Option<R> {
+    let (mut f, mut r) = (Some(f), None);
+    malen_dyn(core::panic::Location::caller(), &mut |z| r = f.take().map(|f| f(z)));
+    r
+}
+
+#[inline(never)]
+fn malen_dyn(ort: &'static core::panic::Location<'static>, f: &mut dyn FnMut(&mut Zeichner<'_>)) {
+    let messen = fenster::MESSEN.load(Relaxed);
+    let t0 = if messen { crate::zeit::nanos() } else { 0 };
+    mit_fenster_dyn(true, &mut |z| {
+        z.welt = crate::grafik::Farbwelt::Echt;
+        f(z);
+    });
+    if messen {
+        profil_merken(ort, t0, crate::zeit::nanos());
+    }
+}
+
+/// Messung (`!zeiten`): je Zeile im Quelltext, die malt, wie oft, wie lange
+/// (µs) und wie lange davor nichts gemalt wurde (Rechnen, Warten).
+struct Profil {
+    ort: &'static core::panic::Location<'static>,
+    n: u32,
+    arbeit: u32,
+    davor: u32,
+}
+
+static PROFIL: std::sync::Mutex<Vec<Profil>> = std::sync::Mutex::new(Vec::new());
+/// Ende des letzten Malens (µs, Überlauf egal) und sein Faden.
+static PROFIL_ZULETZT: (AtomicU32, AtomicU32) = (AtomicU32::new(0), AtomicU32::new(0));
+
+fn profil_merken(ort: &'static core::panic::Location<'static>, von: u64, bis: u64) {
+    let tid = eigene_tid().unwrap_or(0);
+    let (vor, war) = (PROFIL_ZULETZT.0.swap((bis / 1000) as u32, Relaxed), PROFIL_ZULETZT.1.swap(tid, Relaxed));
+    let luecke = ((von / 1000) as u32).wrapping_sub(vor);
+    // nur zwischen zwei Aufrufen desselben Programms, und keine Pausen
+    let davor = if war == tid && luecke < 400_000 { luecke } else { 0 };
+    let arbeit = ((bis - von) / 1000) as u32;
+    kern_abschnitt(|| {
+        let mut v = PROFIL.lock().unwrap_or_else(|e| e.into_inner());
+        match v.iter().position(|p| core::ptr::eq(p.ort, ort) || p.ort == ort) {
+            Some(i) => (v[i].n, v[i].arbeit, v[i].davor) = (v[i].n + 1, v[i].arbeit + arbeit, v[i].davor + davor),
+            None if v.len() < 256 => v.push(Profil { ort, n: 1, arbeit, davor }),
+            None => {}
+        }
+    });
+}
+
+/// Die teuersten Zeilen seit dem letzten Aufruf.
+pub fn profil_nehmen() -> Vec<String> {
+    prozess::ins_programm(kern_abschnitt(|| {
+        let mut v = core::mem::take(&mut *PROFIL.lock().unwrap_or_else(|e| e.into_inner()));
+        v.sort_by_key(|p| core::cmp::Reverse(p.arbeit + p.davor));
+        v.iter().take(14).map(|p| {
+            let datei = p.ort.file().rsplit(['/', '\\']).next().unwrap_or("");
+            format!("{datei}:{} {}x, malt {} ms, davor {} ms", p.ort.line(), p.n, p.arbeit / 1000, p.davor / 1000)
+        }).collect()
+    }))
 }
 
 /// Funktion 4 mit C=1: Text in Nutzerpuffer `[Xsize: u32, Ysize: u32, 32-bpp-Pixel…]`.
@@ -643,6 +1002,11 @@ pub fn zahl(ebx: u32, wert: u64, edx: u32, esi: u32, edi: u32) {
 /// Funktion 8: Knopf definieren (`edx` Bit 31 = löschen).
 pub fn knopf(ebx: u32, ecx: u32, edx: u32, esi: u32) {
     let id = edx & 0xFF_FFFF;
+    // unsichtbare Knöpfe sammelt der Pinsel und meldet sie am Ende
+    if edx & 0xC000_0000 == 0x4000_0000 && pinsel::mit(|p| p.knopf(ebx, ecx, id, edx & 0x2000_0000 != 0)).is_some() {
+        return;
+    }
+    pinsel::weg();
     if edx & 0x8000_0000 != 0 {
         mit_faden(|w, s| {
             if let Some(f) = w.slots[s].as_mut().and_then(|f| f.fenster.as_mut()) {
@@ -656,20 +1020,15 @@ pub fn knopf(ebx: u32, ecx: u32, edx: u32, esi: u32) {
     let mut direkt_fehler = None;
     mit_faden_und_ziel(|w, s, ziel| {
         let skin = w.skin.clone();
+        let hell = w.slots[s].as_ref().is_some_and(|f| f.hell);
         let Some(f) = w.slots[s].as_mut().and_then(|f| f.fenster.as_mut()) else { return };
+        let welt = fenster::farbwelt(f.ebene, hell);
         let (ox, oy) = f.ursprung(&skin);
         let (x, y, bw, bh) = (hoch(ebx) + ox, hoch(ecx) + oy, tief(ebx) + 1, tief(ecx) + 1);
         if bw <= 0 || bh <= 0 || bw >= 0x8000 || bh >= 0x8000 {
             return;
         }
-        // Gleicher Knopf (Kennung und Rechteck) noch einmal: ersetzen statt
-        // doppelt anlegen – so zeichnet ein Programm einen Knopf neu, ohne ihn
-        // vorher zu löschen (sonst träfe ein Klick dazwischen ins Leere).
-        // Gleiche Kennung an anderer Stelle bleibt ein weiterer Knopf (KolibriOS).
-        match f.knoepfe.iter_mut().find(|k| !k.system && k.id == id && (k.x, k.y, k.w, k.h) == (x, y, bw, bh)) {
-            Some(k) => k.kein_rahmen = kein_rahmen,
-            None => f.knoepfe.push(Knopf { id, x, y, w: bw, h: bh, kein_rahmen, system: false }),
-        }
+        f.knopf_eintragen(Knopf { id, x, y, w: bw, h: bh, kein_rahmen, system: false });
         if zeichnen {
             if let Some((pixel, flip)) = ziel {
                 match w.direkt_knopf_zeichnen(s, pixel, flip, (x, y, bw, bh), esi & 0xFF_FFFF) {
@@ -677,12 +1036,17 @@ pub fn knopf(ebx: u32, ecx: u32, edx: u32, esi: u32) {
                     Err(e) => direkt_fehler = Some(e),
                 }
             } else {
+                // Knöpfe in Skin-Fenstern bleiben im Arbeitsbereich.
                 let innen = matches!(f.stil, 3 | 4).then(|| f.arbeitsbereich(&skin));
-                let mut z = Zeichner::neu(&mut f.buf);
+                let mut p = f.bild();
+                let mut z = Zeichner::neu(&mut p);
                 if let Some((ax, ay, aw, ah)) = innen {
                     z.clip = Clip { x0: ax, y0: ay, x1: ax + aw, y1: ay + ah };
                 }
-                knopf_zeichnen(&mut z, x, y, bw, bh, esi & 0xFF_FFFF);
+                z.welt = welt;
+                z.schirm = (f.x, f.y);
+                knopf_zeichnen(&mut z, x, y, bw, bh, esi);
+                drop(p);
                 let (fx, fy, sichtbar) = (f.x, f.y, !f.minimiert);
                 if sichtbar {
                     w.markiere(Clip { x0: fx + x, y0: fy + y, x1: fx + x + bw, y1: fy + y + bh });
@@ -693,6 +1057,20 @@ pub fn knopf(ebx: u32, ecx: u32, edx: u32, esi: u32) {
     if let Some(e) = direkt_fehler {
         debug_text(&format!("Direct button drawing failed: {e:?}"));
     }
+}
+
+/// ESP32-OS (Z95): alle Knöpfe des eigenen Fensters löschen, deren Mitte im
+/// Bereich (x, y, w, h) des Arbeitsbereichs liegt – vor dem Neuzeichnen
+/// eines Teils (12.3).
+pub fn knoepfe_weg((x, y, w, h): (i32, i32, i32, i32)) {
+    pinsel::weg();
+    mit_faden(|we, s| {
+        let skin = we.skin.clone();
+        let Some(f) = we.slots[s].as_mut().and_then(|f| f.fenster.as_mut()) else { return };
+        let (ox, oy) = f.ursprung(&skin);
+        let (x, y) = (x + ox, y + oy);
+        f.knoepfe.retain(|k| k.system || !((x..x + w).contains(&(k.x + k.w / 2)) && (y..y + h).contains(&(k.y + k.h / 2))));
+    });
 }
 
 // --------------------------------------------------------- Ereignisse
@@ -707,14 +1085,18 @@ fn ereignis_holen(w: &mut Welt, s: usize) -> u32 {
     if m & 2 != 0 && aktiv && !fz.tasten.is_empty() {
         return 2;
     }
-    if m & 4 != 0 && !fz.gedrueckte_knoepfe.is_empty() {
+    // Z95: Ein Tipp auf einen Knopf kommt als Druck und Knopf auf einmal an.
+    // Der Druck zuerst, wie wenn der Finger noch läge: Die Schlange nahm sonst
+    // den Tipp auf „Weiter“ auch als Richtung.
+    let druck_offen = m & 32 != 0 && fz.maus_ev && fz.maus_ereignisse & 0x700 != 0;
+    if m & 4 != 0 && !fz.gedrueckte_knoepfe.is_empty() && !druck_offen {
         return 3;
     }
     if m & 16 != 0 && fz.hg_ev {
         fz.hg_ev = false;
         return 5;
     }
-    if m & 32 != 0 && fz.maus_ev {
+    if m & 32 != 0 && (fz.maus_ev || !fz.finger.is_empty()) {
         fz.maus_ev = false;
         return 6;
     }
@@ -731,6 +1113,7 @@ fn ereignis_holen(w: &mut Welt, s: usize) -> u32 {
 
 /// Wartet bis zu `ms` (None = unbegrenzt) auf ein Ereignis.
 fn warten_auf(ms: Option<u64>, native_ipc_pid: Option<u32>) -> u32 {
+    pinsel::weg();
     let Some(tid) = eigene_tid() else { return 0 };
     let ende = ms.map(|m| std::time::Instant::now() + std::time::Duration::from_millis(m));
     loop {
@@ -772,6 +1155,7 @@ pub fn warte_ereignis() -> u32 {
 
 /// Funktion 11.
 pub fn pruefe_ereignis() -> u32 {
+    pinsel::weg();
     mit_faden(ereignis_holen).unwrap_or(0)
 }
 
@@ -853,6 +1237,17 @@ pub fn textfeld_fokus(an: bool) {
     fenster::wecken();
 }
 
+/// Der Nutzer hat ins Textfeld getippt: Fokus wie `textfeld_fokus(true)`,
+/// dazu eine von Hand ausgeblendete Bildschirmtastatur („Weg“) wieder
+/// zeigen. `textfeld_fokus(true)` allein tut das nicht, weil Textfelder es
+/// bei jedem Neuzeichnen melden – sonst käme die Tastatur nach „Weg“ beim
+/// nächsten Neuzeichnen zurück.
+pub fn textfeld_angetippt() {
+    textfeld_fokus(true);
+    kern_abschnitt(|| fenster::mit_welt(|w| w.tastatur_manuell = None));
+    fenster::wecken();
+}
+
 /// Lage des fokussierten Textfelds (Koordinaten wie die Zeichenfunktionen
 /// des Fensters), damit die Bildschirmtastatur es nicht verdeckt.
 pub fn textfeld_lage(x: i32, y: i32, w: i32, h: i32) {
@@ -873,6 +1268,32 @@ pub fn textfeld_lage(x: i32, y: i32, w: i32, h: i32) {
             wl.textfeld = Some(Clip { x0: sx, y0: sy, x1: sx + w, y1: sy + h });
         })
     });
+}
+
+static TASTATUR_HOEHE: AtomicU32 = AtomicU32::new(0);
+
+/// Höhe der Bildschirmtastatur (setzt ihr Dienst).
+pub fn tastatur_hoehe_setzen(h: u32) {
+    TASTATUR_HOEHE.store(h, Relaxed);
+}
+
+/// Z170: So viele Bildpunkte bleiben dem Fenster des Fadens über der
+/// Bildschirmtastatur, wenn sie ganz unten steht (ab dem Ursprung seiner
+/// Zeichenfunktionen). Ob sie gerade zu sehen ist, sagt [`tastatur_soll`].
+pub fn platz_ueber_tastatur() -> Option<i32> {
+    let tid = eigene_tid()?;
+    let hoehe = TASTATUR_HOEHE.load(Relaxed) as i32;
+    if hoehe == 0 {
+        return None;
+    }
+    let unten = (bildschirmgroesse() & 0xFFFF) as i32 + 1 - hoehe;
+    kern_abschnitt(|| {
+        fenster::mit_welt(|w| {
+            let skin = w.skin.clone();
+            let f = w.faden(tid)?.fenster.as_ref()?;
+            Some(unten - f.y - f.ursprung(&skin).1)
+        })
+    })
 }
 
 /// Bildschirmtastatur von Hand ein- bzw. ausblenden (Taskleiste).
@@ -917,6 +1338,7 @@ pub fn knopf_id() -> u32 {
 /// Programm, das nach dem Schliessen noch Daten sichert, verschwindet gleich
 /// vom Schirm. Zeichnet es danach wieder (Funktion 0), erscheint es neu.
 pub fn fenster_entfernen() {
+    pinsel::weg();
     if mit_faden(|w, s| {
         let tid = w.slots[s].as_ref().map_or(0, |f| f.tid);
         w.fenster_entfernen(tid);
@@ -1001,6 +1423,60 @@ pub fn zeiger_setzen(griff: u32) -> u32 {
     .unwrap_or(0)
 }
 
+/// ESP32-OS (Z81): Richtung des nächsten Übergangs ([`crate::abgang`]): Das
+/// alte Bild weicht um `dx` Punkte zur Seite – negativ beim Öffnen einer
+/// Unterseite, positiv beim Zurückgehen. Vor dem Neuzeichnen rufen; gilt auch
+/// ohne Tipp (Wischen zum nächsten Monat).
+pub fn uebergang(dx: i32) {
+    let jetzt = crate::zeit::nanos();
+    mit_faden(|w, s| {
+        if let Some(fz) = w.slots[s].as_mut() {
+            (fz.uebergang, fz.knopf_um) = (dx, Some(jetzt));
+        }
+    });
+}
+
+/// ESP32-OS (Z81): Stil, Design oder Hintergrund wechseln gleich – der jetzige
+/// Bildschirm deckt das Umzeichnen zu und blendet dann über.
+pub fn vorhang(stilwechsel: bool) {
+    kern_abschnitt(|| fenster::mit_welt(|w| w.abgang_vorhang(stilwechsel)));
+}
+
+/// ESP32-OS (Z115): Liegt ein anderes Fenster über dem grössten Teil des
+/// eigenen? Dann eilt das Zeichnen nicht.
+pub fn verdeckt() -> bool {
+    mit_faden(|w, s| {
+        let ganz = |s: usize| w.slots.get(s)?.as_ref()?.fenster.as_ref().filter(|f| !f.minimiert).map(|f| (f.x, f.y, f.w, f.h));
+        let Some((x, y, b, h)) = ganz(s) else { return false };
+        let davor = w.stapel.iter().rev().take_while(|&&t| t != s);
+        davor.filter_map(|&t| ganz(t)).any(|(fx, fy, fb, fh)| {
+            let (u, v) = ((x + b).min(fx + fb) - x.max(fx), (y + h).min(fy + fh) - y.max(fy));
+            u > 0 && v > 0 && u * v >= b * h * 3 / 4
+        })
+    })
+    .unwrap_or(false)
+}
+
+/// ESP32-OS (Z115): Sind alle anderen sichtbaren Fenster gezeichnet und der
+/// Vorhang ([`vorhang`]) auf?
+pub fn andere_fertig() -> bool {
+    mit_faden(|w, s| {
+        let zeichnet = |f: &fenster::FadenZ| f.neuzeichnen_seit.is_some() || f.redraw;
+        !w.vorhang_wartet() && !w.slots.iter().enumerate().any(|(i, f)| i != s && f.as_ref().is_some_and(|f| f.fenster.as_ref().is_some_and(|w| !w.minimiert) && zeichnet(f)))
+    })
+    .unwrap_or(true)
+}
+
+/// ESP32-OS (Z81): Der Inhalt des eigenen Fensters rollt nach einem
+/// schnellen Wisch aus, auch ohne gezeichneten Bildlauf.
+pub fn schwung(an: bool) {
+    mit_faden(|w, s| {
+        if let Some(fz) = w.slots[s].as_mut() {
+            fz.schwung = an;
+        }
+    });
+}
+
 /// Zeichenfläche des eigenen Fensters setzen (Arbeitsbereich-Koordinaten
 /// x, y, w, h) oder mit `None` aufheben: Touch dort malt sofort (gedrückte
 /// linke Taste) statt zu wischen. Eigene Erweiterung, kein KolibriOS-Aufruf.
@@ -1010,6 +1486,18 @@ pub fn zeichenflaeche_setzen(r: Option<(i32, i32, i32, i32)>) {
         if let Some(f) = w.slots[s].as_mut().and_then(|f| f.fenster.as_mut()) {
             let (ax, ay, _, _) = f.clientbox(&skin);
             f.zeichenflaeche = r.map(|(x, y, bw, bh)| (ax + x, ay + y, bw, bh));
+        }
+    });
+}
+
+/// Z138: zweite Zeichenfläche neben [`zeichenflaeche_setzen`] (zwei Regler in
+/// einem Fenster).
+pub fn zeichenflaeche_zweite(r: Option<(i32, i32, i32, i32)>) {
+    mit_faden(|w, s| {
+        let skin = w.skin.clone();
+        if let Some(f) = w.slots[s].as_mut().and_then(|f| f.fenster.as_mut()) {
+            let (ax, ay, _, _) = f.clientbox(&skin);
+            f.zeichenflaeche2 = r.map(|(x, y, bw, bh)| (ax + x, ay + y, bw, bh));
         }
     });
 }
@@ -1068,7 +1556,9 @@ pub fn maus(sub: u32) -> u32 {
                     let (ax, ay, _, _) = f.clientbox(&skin);
                     (f.x + ax, f.y + ay)
                 });
-                (((m.x - fx) as u32) << 16).wrapping_add((m.y - fy) as u32)
+                // Z19: y als 16 Bit einfügen – vorher zog ein negatives y
+                // (Zeiger über dem Fenster) 1 vom x-Feld ab
+                ((m.x - fx) as u32) << 16 | (m.y - fy) as u32 & 0xFFFF
             }
             2 => m.tasten & 0x1F,
             3 => {
@@ -1084,6 +1574,28 @@ pub fn maus(sub: u32) -> u32 {
         }
     })
     .unwrap_or(0)
+}
+
+/// ESP32-OS (Z95): Weg des Wischens in Bildpunkten seit dem letzten Aufruf
+/// (positiv = Inhalt weiter), statt Funktion 37.7. Wer das einmal ruft,
+/// bekommt jede Bewegung des Fingers und nicht nur ganze Schritte.
+pub fn rollen() -> (i32, i32) {
+    mit_faden(|w, s| {
+        let fz = w.slots[s].as_mut().unwrap_or_else(|| unreachable!());
+        if !core::mem::replace(&mut fz.px_rollen, true) {
+            // bisher nur der Rest bis zum nächsten Schritt
+            fz.scroll_px = (0, 0);
+        }
+        let ((x, y), (sx, sy)) = (core::mem::take(&mut fz.scroll_px), core::mem::take(&mut fz.scroll));
+        (x + sx * fenster::SCROLL_SCHRITT, y + sy * fenster::SCROLL_SCHRITT)
+    })
+    .unwrap_or((0, 0))
+}
+
+/// ESP32-OS (Z110): Nummer des Wischs, zu dem [`rollen`] gehört: Sie ändert
+/// sich mit jedem neu aufgesetzten Finger.
+pub fn wisch_nr() -> u32 {
+    mit_faden(|w, s| w.slots[s].as_ref().map_or(0, |f| f.wisch_nr)).unwrap_or(0)
 }
 
 // ------------------------------------------------------- Zeit, System
@@ -1114,6 +1626,7 @@ pub fn zeit_ns() -> u64 {
 
 /// Funktion 5: warten (1/100 s); 0 tut nichts.
 pub fn warten(hundertstel: u32) {
+    pinsel::weg();
     pruefe_ende();
     let mut rest = u64::from(hundertstel) * 10;
     while rest > 0 {
@@ -1189,7 +1702,13 @@ pub fn stil(sub: u32, ecx: u32, edx: u32, buf: &mut [u8]) -> (u32, u32) {
             3 => {
                 let n = (edx as usize).min(buf.len()).min(40);
                 let mut b = [0u8; 40];
-                for (i, c) in w.farben.iter().enumerate() {
+                let mut farben = w.farben;
+                if !crate::thema::oldschool() {
+                    // Z81: Farben, die der Kern als Fenstergrund, Knopf und
+                    // Schrift erkennt und ins eingestellte Design umrechnet
+                    farben[5..9].copy_from_slice(&[0xF0F0F0, 0xD8D8D8, 0x202020, 0x101010]);
+                }
+                for (i, c) in farben.iter().enumerate() {
                     b[i * 4..i * 4 + 4].copy_from_slice(&c.to_le_bytes());
                 }
                 buf[..n].copy_from_slice(&b[..n]);
@@ -1328,6 +1847,7 @@ pub fn minimieren(ecx: u32, edx: u32) -> u32 {
             if ecx < 2 {
                 let alt = w.fenster_rechteck(s);
                 w.markiere_fenster(s);
+                w.abgang_minimieren(s);
                 if let Some(f) = w.slots[s].as_mut().and_then(|f| f.fenster.as_mut()) {
                     f.minimiert = true;
                 }
@@ -1414,9 +1934,10 @@ pub fn hintergrund(sub: u32, ecx: u32, edx: u32, daten: &[u8]) -> (u32, u32) {
                 (0, 0)
             }
             2 => {
-                let o = ecx as usize;
-                if o + 3 <= w.hg_daten.len() {
-                    w.hg_daten[o..o + 3].copy_from_slice(&edx.to_le_bytes()[..3]);
+                // Z19: `o + 3` lief auf 32 Bit bei ecx nahe 0xFFFF_FFFF über
+                // (Slice-Panik im Kern = ganzes System)
+                if let Some(z) = (ecx as usize).checked_add(3).and_then(|e| w.hg_daten.get_mut(ecx as usize..e)) {
+                    z.copy_from_slice(&edx.to_le_bytes()[..3]);
                 }
                 (0, 0)
             }
@@ -1495,6 +2016,13 @@ pub fn system_belegung_moeglich(n: usize) -> bool {
 /// Wie [`system_belegung_moeglich`], für mehrere getrennte Belegungen.
 pub fn system_belegung_gesamt_moeglich(n: usize) -> bool {
     n.checked_add(crate::grafik::RESERVE).is_some_and(|b| prozess::system_frei_gesamt() >= b)
+}
+
+/// Z81: Passt ein grosser Block von `block` Bytes in den System-Heap und
+/// bleibt nach insgesamt `alles` Bytes dessen Reserve? Für Bilder: verlangt
+/// die Reserve nicht am Stück (der Heap ist am Board oft zerstückelt).
+pub fn system_platz_fuer(block: usize, alles: usize) -> bool {
+    prozess::system_frei() > block && prozess::system_frei_gesamt() >= alles.saturating_add(crate::grafik::RESERVE)
 }
 
 /// Freier Platz im Heap des eigenen Programms (ohne Blockköpfe und
@@ -1594,6 +2122,12 @@ pub fn freigabe_abgelehnt(p: *mut u8) {
 /// # Safety
 /// `p` stammt aus `speicher_holen` (oder ist null), `alt` ist seine Grösse.
 pub unsafe fn speicher_neu(p: *mut u8, alt: usize, neu: usize) -> *mut u8 {
+    // Z19: verkleinern behält den Block – vorher scheiterte es (null, alter
+    // Block bleibt) bei knappem Speicher, und `p = realloc(p, kleiner)`
+    // verlor den Zeiger
+    if !p.is_null() && neu <= alt && neu > 0 {
+        return p;
+    }
     let q = speicher_holen(neu);
     if !q.is_null() && !p.is_null() {
         // SAFETY: beide Blöcke gültig, Länge = Minimum.
@@ -1634,6 +2168,32 @@ pub fn debug_zeichen(b: u8) {
 static ABLAGE: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
 /// Grösster Eintrag der Zwischenablage (System-Heap schützen).
 const ABLAGE_MAX: usize = 1 << 20;
+/// Z19: alle Einträge zusammen höchstens so viel – vorher 32 × 1 MiB, das
+/// leerte den System-Heap (die Firmware bricht dann ab); die ältesten gehen.
+const ABLAGE_SUMME: usize = 4 << 20;
+/// Höchstens so viele Knöpfe je Fenster (Z19: ein Programm, das in jedem
+/// Bild neue Knöpfe anlegt, ohne sie zu löschen, füllte den System-Heap).
+pub const KNOEPFE_MAX: usize = 4096;
+
+/// Länge des letzten Eintrags der Zwischenablage ohne den 12-Byte-Kopf –
+/// ohne ihn zu kopieren (Z24: der Browser prüft vor dem Einfügen, ob der
+/// Text in seinen Heap passt).
+pub fn ablage_text_laenge() -> Option<usize> {
+    pruefe_ende();
+    kern_abschnitt(|| ABLAGE.lock().unwrap_or_else(|e| e.into_inner()).last().map(|b| b.len().saturating_sub(12)))
+}
+
+/// Kopie von Eintrag `i` (None: fehlt oder kein Platz im System-Heap).
+fn ablage_kopie(i: Option<usize>) -> Option<Vec<u8>> {
+    kern_abschnitt(|| {
+        let a = ABLAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let b = match i {
+            Some(i) => a.get(i)?,
+            None => a.last()?,
+        };
+        system_belegung_moeglich(b.len()).then(|| b.clone())
+    })
+}
 
 /// Funktion 54: Zwischenablage. 0 Anzahl, 1 Slot lesen (Kopie im Heap des
 /// Programms, Zeiger), 2 schreiben, 3 letzten löschen, 4 Sperre lösen.
@@ -1643,7 +2203,7 @@ pub fn ablage(sub: u32, ecx: u32, daten: &[u8]) -> u32 {
     match sub {
         0 => kern_abschnitt(|| ABLAGE.lock().unwrap_or_else(|e| e.into_inner()).len() as u32),
         1 => {
-            let Some(blob) = kern_abschnitt(|| ABLAGE.lock().unwrap_or_else(|e| e.into_inner()).get(ecx as usize).cloned()) else { return 1 };
+            let Some(blob) = ablage_kopie(Some(ecx as usize)) else { return 1 };
             let p = speicher_holen(blob.len().max(1));
             if p.is_null() {
                 return 1;
@@ -1657,6 +2217,12 @@ pub fn ablage(sub: u32, ecx: u32, daten: &[u8]) -> u32 {
             let mut a = ABLAGE.lock().unwrap_or_else(|e| e.into_inner());
             if a.len() >= 32 {
                 a.remove(0);
+            }
+            while !a.is_empty() && a.iter().map(Vec::len).sum::<usize>() + daten.len() > ABLAGE_SUMME {
+                a.remove(0);
+            }
+            if !system_belegung_moeglich(daten.len()) {
+                return 1;
             }
             // Wie der KolibriOS-Kern (core/clipboard.inc, „store size of
             // slot“): das erste Doppelwort ist immer die Grösse – Programme
@@ -1690,7 +2256,7 @@ pub fn ablage_text_setzen(t: &str) {
 /// Letzter Text der Zwischenablage (UTF-8 oder cp866).
 pub fn ablage_text() -> Option<String> {
     pruefe_ende();
-    let blob = kern_abschnitt(|| ABLAGE.lock().unwrap_or_else(|e| e.into_inner()).last().cloned())?;
+    let blob = ablage_kopie(None)?;
     if blob.len() < 12 || u32::from_le_bytes([blob[4], blob[5], blob[6], blob[7]]) > 1 {
         return None;
     }
@@ -1736,6 +2302,27 @@ pub mod eingabe {
         kern_abschnitt(|| fenster::mit_welt(|w| w.scroll(dx, dy)));
     }
 
+    /// Wischen um (dx, dy) Bildpunkte; `neu` = der Finger beginnt eben.
+    pub fn scroll_px(dx: i32, dy: i32, neu: bool) {
+        kern_abschnitt(|| fenster::mit_welt(|w| w.scroll_px(dx, dy, neu)));
+    }
+
+    /// Hat der letzte Druck einen Knopf getroffen?
+    pub fn knopf_gedrueckt() -> bool {
+        kern_abschnitt(|| fenster::mit_welt(|w| w.druck.is_some()))
+    }
+
+    /// Z81: Rollt der Inhalt des aktiven Fensters nach einem Wisch aus?
+    pub fn rollt_aus() -> bool {
+        kern_abschnitt(|| fenster::mit_welt(|w| w.aktiv().and_then(|s| w.slots[s].as_ref()).is_some_and(|f| f.schwung || f.rollt.0)))
+    }
+
+    /// Z81: Liegt (x, y) im aktiven Fenster, in dem der Inhalt rollt? (Ein
+    /// Finger hält ihn dort an; anderswo ist es ein gewöhnlicher Tipp.)
+    pub fn im_aktiven(x: i32, y: i32) -> bool {
+        kern_abschnitt(|| fenster::mit_welt(|w| w.aktiv().is_some_and(|s| w.fenster_bei(x, y) == Some(s)) && w.kopf_bei(x, y).is_none() && !w.zeichenflaeche_bei(x, y)))
+    }
+
     /// Touchpad-Modus ein/aus (Einstellungen).
     pub fn touchpad_setzen(an: bool) {
         kern_abschnitt(|| {
@@ -1759,6 +2346,23 @@ pub mod eingabe {
     pub fn beruehrung_setzen(p: Option<(i32, i32)>) {
         let v = p.map_or(0, |(x, y)| 1 << 31 | (x.clamp(0, 0x7FFF) as u32) << 16 | y.clamp(0, 0xFFFF) as u32);
         BERUEHRUNG.store(v, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Z81: Knopf unter dem Finger hervorheben (`None` = kein Finger, oder er
+    /// wischt). Bei jedem Abtasten rufen.
+    pub fn leuchten(p: Option<(i32, i32)>) {
+        kern_abschnitt(|| fenster::mit_welt(|w| w.leuchten_setzen(p, crate::zeit::nanos())));
+    }
+
+    /// Z100: Lässt sich vom Rand her zurückgehen? Blase zeigen; zurückgehen.
+    pub fn zurueck_da() -> bool {
+        kern_abschnitt(|| fenster::mit_welt(|w| w.zurueck_da()))
+    }
+    pub fn zurueck_zeigen(p: Option<(i32, i32)>) {
+        kern_abschnitt(|| fenster::mit_welt(|w| w.zurueck_zeigen(p)));
+    }
+    pub fn zurueck() {
+        kern_abschnitt(|| fenster::mit_welt(|w| w.zurueck()));
     }
 
     /// Liegt gerade ein Finger auf? Lage in Bildschirmkoordinaten.
@@ -1787,6 +2391,15 @@ pub mod eingabe {
         kern_abschnitt(|| fenster::mit_welt(|w| w.zeichenflaeche_bei(x, y)))
     }
 
+    /// Z129: Fenster bei (x, y), das die Finger selbst nimmt
+    /// ([`super::finger_selbst`]), und Finger dorthin melden.
+    pub fn finger_fenster(x: i32, y: i32) -> Option<usize> {
+        kern_abschnitt(|| fenster::mit_welt(|w| w.finger_fenster(x, y)))
+    }
+    pub fn finger(slot: usize, nr: usize, was: fenster::FingerArt, (x, y): (i32, i32)) {
+        kern_abschnitt(|| fenster::mit_welt(|w| w.finger(slot, nr, was, x, y)));
+    }
+
     /// Fenster nach vorne holen und aktivieren (Titelleiste berührt).
     pub fn aktivieren(slot: usize) {
         kern_abschnitt(|| fenster::mit_welt(|w| w.aktivieren(slot)));
@@ -1808,6 +2421,16 @@ pub mod eingabe {
     }
 
     /// Taste (Rückgabewert-Format von Funktion 2).
+    /// Platz in der Tastenschlange des aktiven Fensters.
+    pub fn tasten_frei() -> usize {
+        kern_abschnitt(|| fenster::mit_welt(|w| w.tasten_frei()))
+    }
+
+    /// Z129: Hat das aktive Fenster alle Tasten abgeholt?
+    pub fn tasten_geholt() -> bool {
+        kern_abschnitt(|| fenster::mit_welt(|w| w.aktiv().and_then(|s| w.slots[s].as_ref()).is_none_or(|f| f.tasten.is_empty())))
+    }
+
     pub fn taste(code: u32) {
         kern_abschnitt(|| fenster::mit_welt(|w| w.taste(code)));
     }
@@ -1819,6 +2442,9 @@ pub fn komponieren(ziel: &mut Puffer, immer: bool) -> bool {
     let mut direkt = false;
     let ergebnis = kern_abschnitt(|| {
         fenster::mit_welt(|w| {
+            w.leuchten_takt(crate::zeit::nanos());
+            w.einblenden_takt(crate::zeit::nanos());
+            w.abgang_takt(crate::zeit::nanos());
             if w.direkt_redraw_aktiv {
                 direkt = true;
                 return false;
@@ -2075,6 +2701,24 @@ pub fn streifen_ausgeben<E>(
     })
 }
 
+/// Z75: Bildschirm in den Puffer `ziel` eines Programms mitlesen
+/// (Fernbedienung), ohne der Anzeige ihre geänderten Bereiche wegzunehmen.
+/// `gesehen` ist der Stand vom letzten Mal; liefert den neuen oder None,
+/// wenn sich nichts geändert hat, ein Fenster gerade halb gezeichnet ist
+/// (gleich noch einmal fragen) oder `ziel` nicht so gross ist wie der
+/// Bildschirm.
+pub fn mitlesen(ziel: &mut Puffer, gesehen: Option<u32>) -> Option<u32> {
+    kern_abschnitt(|| {
+        fenster::mit_welt(|w| {
+            if gesehen == Some(w.aenderungen) || ziel.w != w.w as usize || ziel.h != w.h as usize || w.zeichnet_gerade(crate::zeit::nanos()) {
+                return None;
+            }
+            w.komponieren(ziel);
+            Some(w.aenderungen)
+        })
+    })
+}
+
 /// Zusammenzusetzende Rechtecke eines Bildes (aktuelle und die des vorigen
 /// Bildes, siehe [`Schirm`]): Rechtecke, die in einem anderen liegen,
 /// entfallen (beim Scrollen kommt dasselbe Feld aus beiden Bildern); ist
@@ -2111,9 +2755,9 @@ pub struct Schirm {
     naechster: usize,
     /// Zusammengesetzte Fläche im letzten Aufruf (Messung).
     pub letzte_flaeche: i64,
-    /// Zeilen (von, bis), die der letzte Aufruf zusammengesetzt hat – das
-    /// neue Bild unterscheidet sich vom vorigen nur darin (O1).
-    pub letzte_zeilen: Option<(usize, usize)>,
+    /// Bereiche, die der letzte Aufruf zusammengesetzt hat – das neue Bild
+    /// unterscheidet sich vom vorigen nur darin (O1).
+    pub letzte_bereiche: Vec<Clip>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2128,7 +2772,7 @@ impl Default for Schirm {
             vorige: Vec::new(),
             naechster: 0,
             letzte_flaeche: 0,
-            letzte_zeilen: None,
+            letzte_bereiche: Vec::new(),
         }
     }
 }
@@ -2138,6 +2782,16 @@ impl Schirm {
     pub fn aktualisieren(&mut self) -> Result<Option<usize>, SchirmFehler> {
         kern_abschnitt(|| {
             fenster::mit_welt(|w| {
+                w.leuchten_takt(crate::zeit::nanos());
+                w.einblenden_takt(crate::zeit::nanos());
+                w.abgang_takt(crate::zeit::nanos());
+                // Z115: Der Vorhang zeigt, was schon auf dem Bildschirm steht.
+                // Dahinter unsichtbar weiterzumischen nahm den Fenstern, auf
+                // die er wartet, Speicherzugriffe und die Sperre weg. Geht er
+                // auf, ist ohnehin alles neu.
+                if w.vorhang_wartet() && self.puffer.iter().all(|p| (p.w, p.h) == (w.w as usize, w.h as usize)) {
+                    return Ok(None);
+                }
                 let i = self.naechster;
                 let ganz = Clip { x0: 0, y0: 0, x1: w.w, y1: w.h };
                 let neuer_puffer = if self.puffer[i].w != w.w as usize || self.puffer[i].h != w.h as usize {
@@ -2184,13 +2838,10 @@ impl Schirm {
                 alle.extend_from_slice(&self.vorige);
                 let alle = rechtecke_zusammenfassen(alle);
                 self.letzte_flaeche = alle.iter().map(|r| r.flaeche()).sum();
-                self.letzte_zeilen = alle
-                    .iter()
-                    .map(|r| (r.y0.max(0) as usize, r.y1.clamp(0, w.h) as usize))
-                    .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
                 for r in &alle {
-                    w.komponieren_teil(&mut self.puffer[i], *r);
+                    w.komponieren_bereich(&mut self.puffer[i], *r);
                 }
+                self.letzte_bereiche = alle;
                 self.vorige = rects;
                 self.naechster = 1 - i;
                 Ok(Some(i))

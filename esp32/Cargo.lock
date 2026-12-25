@@ -221,6 +221,7 @@ dependencies = [
  "cc",
  "kern",
  "kolibri",
+ "miniz_oxide 0.9.1",
  "spatz",
 ]
 
@@ -237,6 +238,7 @@ dependencies = [
 name = "pudding-core"
 version = "0.1.0"
 dependencies = [
+ "miniz_oxide 0.9.1",
  "spatz",
 ]
 

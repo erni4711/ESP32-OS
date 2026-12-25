@@ -39,7 +39,6 @@ fn hintergrundfoto_bekommt_grossen_heap_nur_waehrend_des_ladens() {
     eprintln!("Settings heap {settings_heap_kb} KB; wallpaper helper heap {photo_heap_kb} KB");
     assert!(!kern::liste().iter().any(|process| process.pid == pid), "photo helper should release its heap on exit");
     assert_eq!(desktop::konfig::hintergrund(), desktop::konfig::Hintergrund::Bild("/sd0/1/foto_12mp.jpg".into()));
-    assert!(desktop::konfig::hintergrund_lesen(640, 360).is_some());
-    assert!(wurzel.join("settings/wallpaper.rgb").exists());
+    assert!(desktop::konfig::hintergrund_jpeg().is_some());
     std::fs::remove_dir_all(&wurzel).ok();
 }

@@ -1,2 +1,6 @@
 CONFIG_BSP_LCD_TYPE_800_1280_10_1_INCH=y
 CONFIG_BSP_LCD_DPI_BUFFER_NUMS=2
+
+# Board ID in the image: update.c only installs images with the same ID
+CONFIG_APP_PROJECT_VER_FROM_CONFIG=y
+CONFIG_APP_PROJECT_VER="esp32os-lcd-x"

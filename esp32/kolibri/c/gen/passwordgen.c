@@ -1,5 +1,5 @@
 /* Erzeugt von werkzeuge/praefix.py – nicht von Hand ändern.
- * Programm „passwordgen“: c/passwordgen.c (KolibriOS, GPL-2.0, unverändert). */
+ * Programm „passwordgen“: c/passwordgen.c (KolibriOS, GPL-2.0, Fenster angepasst). */
 #define DRAWTEXT_FLAG_DEFAULT passwordgen_DRAWTEXT_FLAG_DEFAULT
 #define WINDOW_TITLE passwordgen_WINDOW_TITLE
 #define char_set_09 passwordgen_char_set_09

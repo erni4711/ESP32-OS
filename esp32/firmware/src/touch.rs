@@ -46,6 +46,8 @@ pub struct Touch {
     treiber_alt: Points,
     /// Zuletzt gemeldete Punkte und Zeitpunkt der letzten GT911-Meldung
     stand: Points,
+    /// Z21: GT911-Kennung des Fingers je Platz
+    ids: [Option<u8>; MAX_TOUCH],
     letzte_meldung: i64,
     pub addr: u8,
     pub interrupt: bool,
@@ -92,7 +94,7 @@ impl Touch {
         let mut tp = core::ptr::null_mut();
         // SAFETY: wie oben; `gt911` wird nur während des Aufrufs gelesen.
         esp!(unsafe { sys::esp_lcd_touch_new_i2c_gt911(io, &cfg, &mut tp) })?;
-        let t = Self { _tp: tp, io, roh_alt: Vec::new(), treiber_alt: [None; MAX_TOUCH], stand: [None; MAX_TOUCH], letzte_meldung: 0, addr, interrupt: TOUCH_INT.is_some() };
+        let t = Self { _tp: tp, io, roh_alt: Vec::new(), treiber_alt: [None; MAX_TOUCH], stand: [None; MAX_TOUCH], ids: [None; MAX_TOUCH], letzte_meldung: 0, addr, interrupt: TOUCH_INT.is_some() };
         if ROH {
             t.konfig_protokollieren();
         }
@@ -175,6 +177,12 @@ impl Touch {
         let mut b = [0u8; 41];
         let jetzt = hw::now_us();
         if !self.reg(0x814E, &mut b[..1]) {
+            // Z21: auch ohne Antwort gilt die Freigabe nach LOSGELASSEN_US –
+            // sonst blieb ein Finger, der lag, als der GT911 verstummte, für
+            // immer gedrückt (Dauerziehen, kein Bildschirmschoner, kein Schlaf)
+            if self.stand.iter().any(Option::is_some) && jetzt - self.letzte_meldung > LOSGELASSEN_US {
+                self.stand = [None; MAX_TOUCH];
+            }
             return self.stand;
         }
         if b[0] & 0x80 != 0 {
@@ -182,14 +190,17 @@ impl Touch {
             let gueltig = n <= 5 && (n == 0 || self.reg(0x814F, &mut b[1..1 + n * 8]));
             self.reg_schreiben(0x814E, 0);
             if gueltig {
-                let mut neu = [None; MAX_TOUCH];
-                for (slot, i) in neu.iter_mut().zip(0..n) {
+                let mut punkte = [(0u8, (0u16, 0u16)); 5];
+                for (slot, i) in punkte.iter_mut().zip(0..n) {
                     let p = &b[1 + i * 8..9 + i * 8];
                     let x = u16::from_le_bytes([p[1], p[2]]).min(LCD_W as u16 - 1);
                     let y = u16::from_le_bytes([p[3], p[4]]).min(LCD_H as u16 - 1);
-                    *slot = Some((x, y));
+                    *slot = (p[0], (x, y));
                 }
-                self.stand = neu;
+                // Z21: Plätze über die Kennung (frei gewordene Plätze zählen
+                // nicht mehr – nach der Freigabe per Zeitgrenze ist alles neu)
+                let alt = core::array::from_fn(|k| self.ids[k].filter(|_| self.stand[k].is_some()));
+                (self.stand, self.ids) = pudding_core::input::finger_zuordnen(alt, &punkte[..n]);
                 self.letzte_meldung = jetzt;
             }
         } else if self.stand.iter().any(Option::is_some) && jetzt - self.letzte_meldung > LOSGELASSEN_US {
@@ -218,9 +229,7 @@ impl Touch {
 
 #[derive(Default)]
 struct Shared {
-    now: Points,
-    /// Finger, die seit dem letzten Abholen aufgesetzt haben.
-    pressed: Points,
+    finger: pudding_core::input::Fingerstand,
     reads: u32,
     watch_changes: u32,
 }
@@ -265,13 +274,7 @@ impl TouchReader {
                     now != old
                 });
                 let Ok(mut sh) = s.lock() else { return };
-                let sh = &mut *sh;
-                for ((p, now), pressed) in pts.iter().zip(&sh.now).zip(&mut sh.pressed) {
-                    if p.is_some() && now.is_none() {
-                        *pressed = *p;
-                    }
-                }
-                sh.now = pts;
+                sh.finger.melden(pts, touch.ids);
                 sh.reads = sh.reads.wrapping_add(1);
                 if changed == Some(true) {
                     sh.watch_changes = sh.watch_changes.wrapping_add(1);
@@ -281,19 +284,10 @@ impl TouchReader {
         Self { shared, addr }
     }
 
-    /// Finger für dieses Bild: der aktuelle Stand; ein Finger, der seit dem
-    /// letzten Abruf aufgesetzt und schon wieder losgelassen hat, wird einmal
-    /// nachgereicht (kurzes Antippen geht nicht verloren).
+    /// Finger für dieses Bild, jeder auf seinem festen Platz; kurzes Antippen
+    /// geht nicht verloren (`Fingerstand::holen`).
     pub fn take(&self) -> Points {
-        let Ok(mut sh) = self.shared.lock() else { return [None; MAX_TOUCH] };
-        let mut out = sh.now;
-        for (o, p) in out.iter_mut().zip(sh.pressed.iter_mut()) {
-            if o.is_none() {
-                *o = *p;
-            }
-            *p = None;
-        }
-        out
+        self.shared.lock().map_or([None; MAX_TOUCH], |mut sh| sh.finger.holen())
     }
 
     /// Zähler seit dem Start: (Abfragen, Pegelwechsel am beobachteten Pin).

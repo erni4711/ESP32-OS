@@ -77,13 +77,27 @@ pub struct BatterySense {
     pub divider: f32,
 }
 
-/// Vorschlag (siehe README, „Akkuanzeige“): GPIO 21 = Leisten-Pin 15,
-/// ADC1 Kanal 5; Akku+ → 200 kΩ → Pin 15 → 100 kΩ → GND (Pin 13),
-/// 100 nF parallel zu den 100 kΩ. Bei 4,2 V liegen am Pin 1,4 V.
-pub const BATTERY_SUGGESTED: BatterySense = BatterySense { gpio: 21, divider: 3.0 };
+/// Z47: SX1262-Modul (LoRa) an der Stiftleiste – GPIO-Nummern.
+#[derive(Clone, Copy, Debug)]
+pub struct LoraPins {
+    pub nss: i32,
+    pub miso: i32,
+    pub sck: i32,
+    pub mosi: i32,
+    pub busy: i32,
+    pub dio1: i32,
+    pub nreset: i32,
+    /// Zweiter RF-Schalter des Moduls (Pico-LoRa „RF switch B“), dauernd hoch.
+    pub rf: i32,
+}
 
 /// Akkuanzeige – **aus**, bis der Spannungsteiler eingelötet ist. Danach:
 /// `Some(BATTERY_SUGGESTED)` (und `divider` ggf. mit einem Multimeter
 /// nachjustieren: 3,0 × gemessene Akkuspannung ÷ angezeigte Spannung).
 #[cfg(not(feature = "waveshare-lcd-x"))]
 pub const BATTERY: Option<BatterySense> = None;
+
+// LoRa: `LORA` steht je Board in seiner Datei.
+
+// Akkuanzeige: `BATTERY` steht je Board in seiner Datei (Z48: beide Waveshare
+// messen den Akku selbst an GPIO 20).

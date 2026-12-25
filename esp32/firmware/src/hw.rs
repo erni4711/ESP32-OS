@@ -174,6 +174,16 @@ const NACHHOLEN_MAX: usize = 16 * 1024;
 /// Ausgaben, die nicht mehr in den Puffer passten.
 static VERWORFEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
+/// Vor dem Foto: Logausgabe in den Puffer. Sperrobjekt und Platz entstehen
+/// hier, im Faden des Systems – schriebe zuerst ein Programm, lägen sie in
+/// dessen Heap und wären mit seinem Ende weg.
+pub fn log_leise() {
+    if let Ok(mut v) = NACHHOLEN.lock() {
+        v.reserve_exact(NACHHOLEN_MAX);
+    }
+    LOG_STUMM.store(true, core::sync::atomic::Ordering::Release);
+}
+
 /// Bytes auf die Konsole – während eines Fotos in den Puffer.
 fn ausgeben(b: &[u8]) {
     use core::sync::atomic::Ordering;
@@ -181,7 +191,7 @@ fn ausgeben(b: &[u8]) {
         if let Ok(mut v) = NACHHOLEN.lock() {
             // erneut prüfen: log_laut setzt den Schalter unter der Sperre zurück
             if LOG_STUMM.load(Ordering::Acquire) {
-                if v.len() + b.len() <= NACHHOLEN_MAX {
+                if v.len() + b.len() <= v.capacity().min(NACHHOLEN_MAX) {
                     v.extend_from_slice(b);
                 } else {
                     VERWORFEN.fetch_add(1, Ordering::Relaxed);

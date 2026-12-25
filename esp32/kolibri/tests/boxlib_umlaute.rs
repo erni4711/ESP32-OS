@@ -2,7 +2,7 @@
 //! (Bildschirmtastatur) an; cp866-Feld nimmt Kyrillisch, lehnt ü ab.
 
 use kern::{KernAlloc, ProgrammEintrag, sys};
-use kolibri::boxlib::{EditBox, edit_box_draw, edit_box_key, unicode_taste};
+use kolibri::boxlib::{EditBox, Progressbar, Scrollbar, edit_box_draw, edit_box_key, edit_box_set_text, progressbar_draw, scrollbar_v_draw, unicode_taste};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -37,7 +37,39 @@ fn prog() {
         edit_box_key(&mut c, unicode_taste(ch));
     }
     let s2: String = p2[..c.size as usize].iter().map(|&b| char::from_u32(kern::schrift::cp866_zu_uni(b)).unwrap()).collect();
-    *ERGEBNIS.lock().unwrap() = vec![s1, s2];
+    // Z21: das C-Programm kürzt den Text, Cursor und Auswahl stehen dahinter
+    let mut p3 = [0u8; 16];
+    let mut k = feld(&mut p3, 0x3000_0000);
+    edit_box_set_text(&mut k, b"Hallo");
+    k.shift_old = 2;
+    k.shift = 5;
+    k.size = 0;
+    edit_box_key(&mut k, 8 << 8);
+    edit_box_key(&mut k, u32::from(b'x') << 8);
+    edit_box_draw(&mut k);
+    let s3 = String::from_utf8_lossy(&p3[..k.size as usize]).into_owned();
+    // Z21: ungültiges UTF-8 im Feld: Rücktaste löscht Byte für Byte richtig,
+    // Kürzen auf `max` schneidet nicht am ungültigen Byte ab
+    let mut p4 = [0u8; 6];
+    let mut u = feld(&mut p4, 0x3000_0000);
+    edit_box_set_text(&mut u, b"a\xFFbcdefg");
+    let gekuerzt = p4[..u.size as usize].to_vec();
+    edit_box_set_text(&mut u, b"ab\xFFc");
+    edit_box_key(&mut u, 8 << 8);
+    edit_box_key(&mut u, 8 << 8);
+    let s4 = format!("{gekuerzt:?} {:?}", &p4[..u.size as usize]);
+    // Z21: Fortschrittsbalken mit min > max, Rollbalken mit Bereichen ab 2^31
+    // (vorher Panik in `clamp` bzw. Überlauf)
+    // SAFETY: beide Strukturen bestehen nur aus Zahlen.
+    let mut pb: Progressbar = unsafe { core::mem::zeroed() };
+    (pb.left, pb.top, pb.width, pb.height, pb.min, pb.max, pb.value) = (10, 60, 100, 12, 10, 5, 7);
+    progressbar_draw(&mut pb);
+    // SAFETY: wie oben.
+    let mut sb: Scrollbar = unsafe { core::mem::zeroed() };
+    (sb.xpos, sb.ypos, sb.xsize, sb.ysize, sb.btn_height) = (350, 10, 16, 150, 16);
+    (sb.max_area, sb.cur_area, sb.position) = (0x8000_0000, 0x4000_0000, u32::MAX);
+    scrollbar_v_draw(&mut sb);
+    *ERGEBNIS.lock().unwrap() = vec![s1, s2, s3, s4];
 }
 
 static P: &[ProgrammEintrag] = &[ProgrammEintrag { name: "umlaute", heap_kb: 256, stapel_kb: 128, start: prog }];
@@ -53,5 +85,5 @@ fn umlaute_ueber_unicode_taste() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let e = ERGEBNIS.lock().unwrap().clone();
-    assert_eq!(e, ["Grüezi äöü ", "ЖA"]);
+    assert_eq!(e, ["Grüezi äöü ", "ЖA", "x", "[97, 255, 98, 99, 100] [97, 98]"]);
 }

@@ -60,6 +60,8 @@ pub struct Faden {
     pub panik: RefCell<Option<String>>,
     /// Startfunktion bis zum Start des Fadens ([`faden_eintritt`]).
     start: Cell<Option<Start>>,
+    /// Z95: womit der Faden gerade in sein Fenster zeichnet.
+    pub(crate) pinsel: RefCell<Option<crate::pinsel::Pinsel>>,
     /// Das Programm soll enden (gesetzt, wenn `soll_enden` des Prozesses
     /// gesetzt wird): `pruefe_ende` liest das ohne Kernsperre – sie läuft
     /// bei jeder Systemfunktion, auch bei jedem malloc/free (68.12/68.13),
@@ -182,14 +184,28 @@ pub(crate) fn intern_frei() -> usize {
     KERN.get().map_or(usize::MAX, |k| (k.pl.intern_frei)())
 }
 
-/// Grösster freier Block des System-Heaps (Plattform).
-pub(crate) fn system_frei() -> usize {
-    KERN.get().map_or(usize::MAX, |k| (k.pl.system_frei)())
+/// Grösster freier Block für das System: in seinem Heap oder (Z119) im Pool
+/// der Programme, in den grosse Blöcke ausweichen.
+pub fn system_frei() -> usize {
+    KERN.get().map_or(usize::MAX, |k| (k.pl.system_frei)().max(crate::bereichspool::stand().map_or(0, |s| s.1)))
 }
 
-/// Gesamter freier System-Heap (alle Blöcke).
+/// Gesamter freier Platz für das System (alle Blöcke); der Pool zählt mit,
+/// solange noch ein ganzes Fenster hineinpasst.
 pub(crate) fn system_frei_gesamt() -> usize {
+    let pool = crate::bereichspool::stand().filter(|s| s.1 >= START_RESERVE).map_or(0, |s| s.0);
+    system_heap_frei().saturating_add(pool)
+}
+
+/// Freier Platz im eigenen Heap des Systems, ohne den Pool: Dort liegen alle
+/// kleinen Belegungen.
+fn system_heap_frei() -> usize {
     KERN.get().map_or(usize::MAX, |k| (k.pl.system_frei_gesamt)())
+}
+
+/// Ist für ein weiteres Programm zu wenig Platz im System?
+fn start_zu_knapp() -> bool {
+    system_frei() < START_RESERVE || system_heap_frei() < HEAP_RESERVE
 }
 
 /// M3: Puffer aus dem System-Heap für eine Anforderung eines Programms –
@@ -466,9 +482,12 @@ pub fn starte(e: &'static ProgrammEintrag) -> Result<u32, StartFehler> {
 pub fn starte_mit(e: &'static ProgrammEintrag, argumente: &str) -> Result<u32, StartFehler> {
     // M8: unter der Start-Reserve einmal aufräumen und erneut prüfen – nicht
     // 20-mal wiederholen (Review 27.11.: ~1 s blockiert, 21 Protokollzeilen)
-    if !e.name.starts_with('@') && system_frei() < START_RESERVE {
+    if !e.name.starts_with('@') && start_zu_knapp() {
         aufraeumen();
-        if system_frei() < START_RESERVE {
+        // fertiges Glas und Symbole sind nur Zwischenspeicher (zusammen über
+        // 1 MB)
+        while start_zu_knapp() && crate::glas::speicher_schaffen() {}
+        if start_zu_knapp() {
             crate::sys::debug_text(&format!("Start {}: System-Heap unter {} KB – kein Start", e.name, START_RESERVE / 1024));
             return Err(StartFehler::KeinSpeicher);
         }
@@ -486,6 +505,10 @@ pub fn starte_mit(e: &'static ProgrammEintrag, argumente: &str) -> Result<u32, S
         // mindestens 150 ms warten: ein gerade geschlossenes Programm ist
         // erst nach seinem eigenen exit zum Aufräumen markiert (M4, Review X4)
         if i == 20 || (i >= 3 && !aufraeumen_ausstehend()) {
+            // Z119: fertiges Glas und Symbole können im Pool liegen, wo der
+            // Bereich des Programms fehlt
+            let laenge = bereich_laenge(e, e.heap_kb);
+            while crate::bereichspool::stand().is_some_and(|s| s.2 > 0 && s.1 < laenge) && crate::glas::speicher_schaffen() {}
             match starte_mit_einmal(e, argumente, e.heap_kb) {
                 Err(StartFehler::KeinSpeicher) => {}
                 r => return r,
@@ -540,6 +563,14 @@ fn starte_kleiner(e: &'static ProgrammEintrag, argumente: &str) -> Option<Result
 /// das ganze System ab; im normalen Dauertest-Betrieb lag der Tiefstwert bei
 /// 835 KB.
 pub const START_RESERVE: usize = 512 * 1024;
+/// Z119: … und unter so viel freiem Platz im eigenen Heap des Systems, auch
+/// wenn der Pool noch grosse Blöcke aufnimmt.
+const HEAP_RESERVE: usize = 256 * 1024;
+
+/// Bereich, den ein Programm mit `heap_kb` Heap braucht.
+fn bereich_laenge(e: &ProgrammEintrag, heap_kb: usize) -> usize {
+    (heap_kb + e.stapel_kb) * 1024 + MIN_BEREICH + 4096
+}
 
 fn starte_mit_einmal(e: &'static ProgrammEintrag, argumente: &str, heap_kb: usize) -> Result<u32, StartFehler> {
     starte_mit_heapmodus(e, argumente, heap_kb, crate::native::global_heap(e))
@@ -554,6 +585,12 @@ fn starte_mit_heapmodus(
         let laenge = arena_kb * 1024 + MIN_BEREICH + 4096;
         let basis = (k.pl.bereich_holen)(laenge);
         if basis.is_null() {
+            return Err(StartFehler::KeinSpeicher);
+        }
+        // Z119: `system_frei` zählte den Block mit, den das Programm eben
+        // bekam – ohne ihn muss noch ein Fenster Platz haben
+        if !e.name.starts_with('@') && start_zu_knapp() {
+            (k.pl.bereich_frei)(basis, laenge);
             return Err(StartFehler::KeinSpeicher);
         }
         // SAFETY: frischer, exklusiver Bereich.
@@ -693,6 +730,7 @@ fn starte_faden_fuer(pid: u32, tid: Option<u32>, name: &str, stapel_kb: usize, s
         speicher_voll: Cell::new(false),
         panik: RefCell::new(None),
         start: Cell::new(Some(start)),
+        pinsel: RefCell::new(None),
         ende_flag: AtomicBool::new(false),
         pruef_zaehler: Cell::new(0),
         bibliothek: Cell::new(0),
@@ -809,9 +847,11 @@ pub fn pruefe_ende() {
     }
     // In einem geschützten Abschnitt (Treiber, Update) nicht: Am Board
     // bliebe der Faden dort mit Sperren stehen. Er endet beim nächsten
-    // Systemaufruf danach.
+    // Systemaufruf danach. Im Kern-Abschnitt ebenso (Prüfung 23.12.): Wer
+    // dort eine Sperre des Systems hält und nur die Zeit abfragt, liesse sie
+    // für immer zu.
     // SAFETY: eigener Faden.
-    if unsafe { (*fd).geschuetzt.load(Relaxed) } > 0 {
+    if unsafe { (*fd).geschuetzt.load(Relaxed) > 0 || (*fd).im_kern.load(Relaxed) > 0 } {
         return;
     }
     // SAFETY: eigener Faden.

@@ -18,6 +18,8 @@ struct fbtk_widget_s;
 void ns_meldung_anlegen(struct gui_window *gw, struct fbtk_widget_s *fenster, int y, int breite);
 void ns_meldung_lage(struct gui_window *gw, int y, int breite);
 void ns_meldung_weg(struct gui_window *gw);
+/* kurzer Hinweis, wenn sonst nichts zu melden ist */
+void ns_meldung_kurz(struct gui_window *gw, const char *text);
 /* gui.c-Kopie (Throbber): Laden beginnt/endet */
 void ns_meldung_laden(struct gui_window *gw, struct browser_window *bw, bool an);
 /* abruf.c, ohne_js.c: Grund merken; abruf.c: geladene Bytes */

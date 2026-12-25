@@ -14,6 +14,7 @@
 //!   Netzwerk der Funktionen 74/75/76 ([`netz`], auf `std::net`).
 //! * K3: C-Schnittstelle `kos_syscall` (`abi`, nur 32 Bit) für die native ksys.h.
 
+pub mod abgang;
 #[cfg(target_pointer_width = "32")]
 pub mod abi;
 pub mod bereichspool;
@@ -31,8 +32,13 @@ mod native_heap;
 pub mod datei;
 #[cfg(feature = "esphome-ota")]
 pub mod esphome_ota;
+pub mod dunkel;
+pub mod fat_verlorene;
 pub mod fenster;
+pub mod glas;
+pub mod glatt;
 pub mod grafik;
+pub(crate) mod pinsel;
 pub mod heap;
 pub mod memory_stats;
 pub mod netz;
@@ -54,13 +60,18 @@ pub use native_ipc::{
 };
 pub mod native_storage;
 pub mod native_websocket;
+pub mod journal;
+mod packen;
 mod plattform;
 pub mod prozess;
 pub mod schrift;
+pub mod sicher;
 pub mod skin;
 pub mod sprache;
 pub mod sys;
+pub mod thema;
 pub mod ton;
+pub mod vorschau;
 pub mod wlan;
 pub mod zeit;
 pub mod zeiger;
@@ -76,7 +87,8 @@ pub static TEST_OHNE_ABWICKELN: core::sync::atomic::AtomicBool = core::sync::ato
 #[cfg(not(target_os = "espidf"))]
 pub use plattform::PC;
 pub use plattform::{Lauf, Plattform, ProzessEnde};
+pub use prozess::system_frei;
 pub use prozess::{
     Ende, Faden, ProgrammEintrag, ProzessInfo, StartFehler, Zwang, aufraeumen, beende, beende_selbst, eigene_pid, geschuetzt, zwangsbeenden,
-    argumente, bibliothek, bibliothek_setzen, eigene_tid, hw_fehler_abfangen, hw_fehler_beenden, ende_von, neue_abstuerze, starte_mit, faden_starten, init, kern_abschnitt, liste, programme, pruefe_ende, starte, starte_name,
+    argumente, bibliothek, bibliothek_setzen, eigene_tid, hw_fehler_abfangen, hw_fehler_beenden, ende_von, ins_programm, neue_abstuerze, starte_mit, faden_starten, init, kern_abschnitt, liste, programme, pruefe_ende, starte, starte_name,
 };

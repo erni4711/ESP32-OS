@@ -48,6 +48,7 @@
 #include "content/llcache.h"
 #include "content/urldb.h"
 
+#include <zlib.h>
 #include "vorspann.h"
 
 /* Speichergrenze je Browserfenster (Laufzeit) und Stapelgrenze; am Board
@@ -104,6 +105,9 @@ struct jsthread {
 	/* laufende fetch/XHR-Abrufe (B7) */
 	struct abruf *abrufe;
 	bool geschlossen;
+	/* Z25: Promise-Aufträge über die Zeit einer Runde hinaus: Rest geplant,
+	 * Meldung schon ausgegeben */
+	bool auftraege_geplant, auftraege_gemeldet;
 	unsigned aenderungen;
 	/* Neu-Layout (c/neu_layout.c): Stand der Änderungen und fertig
 	 * geladenen Stylesheets beim letzten Aufbau, Prüfung geplant, erstes
@@ -314,11 +318,35 @@ static void ausnahme_melden(JSContext *cx)
 
 static void layout_pruefen(jsthread *t);
 
+/* Z25: Promise-Aufträge höchstens so lange am Stück (dann kommen Eingaben
+ * und Zeichnen dran, der Rest folgt geplant) */
+#define AUFTRAEGE_MS 500
+
+static void auftraege_faellig(void *p);
+
+static void auftraege_planen(jsthread *t)
+{
+	if (t->auftraege_geplant || t->geschlossen)
+		return;
+	t->auftraege_geplant = true;
+	guit->misc->schedule(10, auftraege_faellig, t);
+}
+
+static void auftraege_stoppen(jsthread *t)
+{
+	if (t->auftraege_geplant) {
+		guit->misc->schedule(-1, auftraege_faellig, t);
+		t->auftraege_geplant = false;
+	}
+}
+
 /* Nach jedem Eintritt: beim äussersten Promise-Aufträge abarbeiten */
 static void austreten(jsthread *t)
 {
+	int64_t runde;
 	if (--t->heap->tiefe > 0)
 		return;
+	runde = jetzt_ms() + AUFTRAEGE_MS;
 	for (;;) {
 		JSContext *c2;
 		int r = JS_ExecutePendingJob(t->rt, &c2);
@@ -326,9 +354,31 @@ static void austreten(jsthread *t)
 			break;
 		if (r < 0)
 			ausnahme_melden(c2);
+		/* Z25: Aufträge, die sich ständig neue Aufträge anlegen, liefen
+		 * sonst ohne Ende (die Unterbrechung prüft nur in Schleifen) – nach
+		 * der Zeitgrenze bzw. der Runde aufhören, der Rest folgt geplant */
+		if ((t->heap->ende_ms != 0 && jetzt_ms() > t->heap->ende_ms) || jetzt_ms() > runde) {
+			if (!t->auftraege_gemeldet) {
+				protokoll("Fehler", "Promise-Aufträge: Zeitgrenze erreicht, Rest später");
+				t->auftraege_gemeldet = true;
+			}
+			auftraege_planen(t);
+			break;
+		}
 	}
 	t->heap->ende_ms = 0;
 	layout_pruefen(t);
+}
+
+/* Geplanter Rest der Promise-Aufträge (Z25) */
+static void auftraege_faellig(void *p)
+{
+	jsthread *t = p;
+	t->auftraege_geplant = false;
+	if (t->geschlossen || t->cx == NULL)
+		return;
+	eintreten(t);
+	austreten(t);
 }
 
 /* --- Neu-Layout nach DOM-Änderungen (Ausführung in c/neu_layout.c) */
@@ -464,6 +514,14 @@ static JSValue huelle(jsthread *t, dom_node *n)
 		dom_string_unref(name);
 	proto = rufen(t, "__ns_proto", 2, arg);
 	JS_FreeValue(t->cx, arg[1]);
+	/* Z25: __ns_proto ist Skript (eine Seite kann es ersetzen) – hat es
+	 * für diesen Knoten selbst schon eine Hülle angelegt, diese nehmen
+	 * (sonst überschriebe die zweite den Tabelleneintrag der ersten) */
+	da = tabelle_finden(&t->knoten, n);
+	if (da != NULL) {
+		JS_FreeValue(t->cx, proto);
+		return JS_DupValue(t->cx, *da);
+	}
 	if (!JS_IsObject(proto)) {
 		JS_FreeValue(t->cx, proto);
 		return JS_NULL;
@@ -473,7 +531,9 @@ static JSValue huelle(jsthread *t, dom_node *n)
 	if (JS_IsException(o))
 		return o;
 	JS_SetOpaque(o, dom_node_ref(n));
-	tabelle_setzen(&t->knoten, n, JS_DupValue(t->cx, o));
+	/* Z25: ohne Platz in der Tabelle bleibt die Hülle ungemerkt */
+	if (!tabelle_setzen(&t->knoten, n, JS_DupValue(t->cx, o)))
+		JS_FreeValue(t->cx, o);
 	return o;
 }
 
@@ -486,13 +546,24 @@ static JSValue ereignis_huelle(jsthread *t, dom_event *e)
 	if (da != NULL)
 		return JS_DupValue(t->cx, *da);
 	proto = rufen(t, "__ns_ereignis_proto", 0, NULL);
+	/* Z25: wie bei huelle – Wiedereintritt und Rückgabe prüfen */
+	da = tabelle_finden(&t->ereignisse, e);
+	if (da != NULL) {
+		JS_FreeValue(t->cx, proto);
+		return JS_DupValue(t->cx, *da);
+	}
+	if (!JS_IsObject(proto)) {
+		JS_FreeValue(t->cx, proto);
+		return JS_NULL;
+	}
 	o = JS_NewObjectProtoClass(t->cx, proto, t->heap->ereignis_klasse);
 	JS_FreeValue(t->cx, proto);
 	if (JS_IsException(o))
 		return o;
 	dom_event_ref(e);
 	JS_SetOpaque(o, e);
-	tabelle_setzen(&t->ereignisse, e, JS_DupValue(t->cx, o));
+	if (!tabelle_setzen(&t->ereignisse, e, JS_DupValue(t->cx, o)))
+		JS_FreeValue(t->cx, o);
 	return o;
 }
 
@@ -526,8 +597,13 @@ static dom_string *zu_dom(JSContext *cx, JSValueConst v)
 	dom_string *d = NULL;
 	if (s == NULL)
 		return NULL;
-	dom_string_create((const uint8_t *)s, l, &d);
+	/* Z25: ohne Speicher eine Ausnahme setzen – die Aufrufer geben dann
+	 * JS_EXCEPTION zurück (vorher galt der Aufruf als gelungen) */
+	if (dom_string_create((const uint8_t *)s, l, &d) != DOM_NO_ERR)
+		d = NULL;
 	JS_FreeCString(cx, s);
+	if (d == NULL)
+		JS_ThrowOutOfMemory(cx);
 	return d;
 }
 
@@ -584,8 +660,12 @@ static JSValue g_wert_setzen(ARGS)
 	dom_string *s = zu_dom(cx, argv[1]);
 	dom_exception e;
 	UNBENUTZT;
-	if (n == NULL || s == NULL)
+	if (s == NULL)
+		return JS_EXCEPTION;
+	if (n == NULL) {
+		dom_string_unref(s);
 		return JS_UNDEFINED;
+	}
 	e = dom_node_set_node_value(n, s);
 	dom_string_unref(s);
 	geaendert(thread_von(cx));
@@ -608,8 +688,12 @@ static JSValue g_text_setzen(ARGS)
 	dom_string *s = zu_dom(cx, argv[1]);
 	dom_exception e;
 	UNBENUTZT;
-	if (n == NULL || s == NULL)
+	if (s == NULL)
+		return JS_EXCEPTION;
+	if (n == NULL) {
+		dom_string_unref(s);
 		return JS_UNDEFINED;
+	}
 	e = dom_node_set_text_content(n, s);
 	dom_string_unref(s);
 	geaendert(thread_von(cx));
@@ -654,6 +738,9 @@ static JSValue g_baum(ARGS)
 		return JS_ThrowTypeError(cx, "Knoten erwartet");
 	if (argc > 3)
 		x = knoten(cx, argv[3]);
+	/* Z25: Ersetzen braucht den alten Knoten (libdom prüft das nicht) */
+	if ((op < 0 || op > 2) && x == NULL)
+		return JS_ThrowTypeError(cx, "Knoten erwartet");
 	switch (op) {
 	case 0: e = dom_node_append_child(p, c, &r); break;
 	case 1: e = dom_node_insert_before(p, c, x, &r); break;
@@ -678,17 +765,25 @@ static JSValue g_klonen(ARGS)
 	return v;
 }
 
+/* Z25: Attribute nur an Elementen – libdom prüft die Art des Knotens
+ * nicht, ein Text- oder Dokumentknoten würde als Element gelesen */
+static bool ist_element(dom_node *n)
+{
+	dom_node_type typ;
+	return n != NULL && dom_node_get_node_type(n, &typ) == DOM_NO_ERR && typ == DOM_ELEMENT_NODE;
+}
+
 static JSValue g_attr(ARGS)
 {
 	dom_node *n = knoten(cx, argv[0]);
-	dom_string *k = zu_dom(cx, argv[1]), *w = NULL;
+	dom_string *k, *w = NULL;
 	dom_exception e;
 	UNBENUTZT;
-	if (n == NULL || k == NULL) {
-		if (k)
-			dom_string_unref(k);
+	if (!ist_element(n))
 		return JS_NULL;
-	}
+	k = zu_dom(cx, argv[1]);
+	if (k == NULL)
+		return JS_EXCEPTION;
 	e = dom_element_get_attribute((dom_element *)n, k, &w);
 	dom_string_unref(k);
 	if (e != DOM_NO_ERR || w == NULL)
@@ -699,20 +794,24 @@ static JSValue g_attr(ARGS)
 static JSValue g_attr_setzen(ARGS)
 {
 	dom_node *n = knoten(cx, argv[0]);
-	dom_string *k = zu_dom(cx, argv[1]), *w = NULL;
+	dom_string *k, *w = NULL;
 	dom_exception e = DOM_NO_ERR;
 	UNBENUTZT;
-	if (n == NULL || k == NULL) {
-		if (k)
-			dom_string_unref(k);
+	if (n == NULL)
 		return JS_UNDEFINED;
-	}
+	if (!ist_element(n))
+		return JS_ThrowTypeError(cx, "Element erwartet");
+	k = zu_dom(cx, argv[1]);
+	if (k == NULL)
+		return JS_EXCEPTION;
 	if (argc > 2 && !JS_IsUndefined(argv[2])) {
 		w = zu_dom(cx, argv[2]);
-		if (w != NULL) {
-			e = dom_element_set_attribute((dom_element *)n, k, w);
-			dom_string_unref(w);
+		if (w == NULL) {
+			dom_string_unref(k);
+			return JS_EXCEPTION;
 		}
+		e = dom_element_set_attribute((dom_element *)n, k, w);
+		dom_string_unref(w);
 	} else {
 		e = dom_element_remove_attribute((dom_element *)n, k);
 	}
@@ -796,7 +895,7 @@ static JSValue g_nach_id(ARGS)
 	JSValue v;
 	UNBENUTZT;
 	if (s == NULL)
-		return JS_NULL;
+		return JS_EXCEPTION;
 	dom_document_get_element_by_id(t->doc, s, &el);
 	dom_string_unref(s);
 	if (el == NULL)
@@ -972,9 +1071,10 @@ static JSValue g_anmelden(ARGS)
 	dom_string *typ = zu_dom(cx, argv[1]);
 	dom_exception e;
 	UNBENUTZT;
-	if (n == NULL || typ == NULL) {
-		if (typ)
-			dom_string_unref(typ);
+	if (typ == NULL)
+		return JS_EXCEPTION;
+	if (n == NULL) {
+		dom_string_unref(typ);
 		return JS_FALSE;
 	}
 	e = dom_event_target_add_event_listener(n, typ, t->hoerer, JS_ToBool(cx, argv[2]));
@@ -995,9 +1095,10 @@ static JSValue g_ausloesen(ARGS)
 	bool ok = true;
 	JSValue h, aus_tabelle;
 	UNBENUTZT;
-	if (n == NULL || typ == NULL || dom_event_create(&evt) != DOM_NO_ERR) {
-		if (typ)
-			dom_string_unref(typ);
+	if (typ == NULL)
+		return JS_EXCEPTION;
+	if (n == NULL || dom_event_create(&evt) != DOM_NO_ERR) {
+		dom_string_unref(typ);
 		return JS_TRUE;
 	}
 	dom_event_init(evt, typ, JS_ToBool(cx, argv[2]), JS_ToBool(cx, argv[3]));
@@ -1455,40 +1556,89 @@ static JSValue g_cookie_setzen(ARGS)
 #define SPEICHER_MAX (512u * 1024u)
 const char *ns_speicher_ordner(void);
 
-static bool speicher_datei(jsthread *t, char *buf, size_t n)
+/* Z25: Die Datei beginnt mit „NS-Speicher <Herkunft>\n“. Haben zwei
+ * Herkünfte denselben Streuwert, bekommt die zweite den nächsten Platz
+ * (<wert>_<k>.json) – vorher las und überschrieb sie die Ablage der
+ * ersten. Dateien ohne Kopf (ältere Fassung) sind keiner Herkunft sicher
+ * zuzuordnen: nicht gelesen, beim Schreiben als frei behandelt. */
+#define SPEICHER_KOPF "NS-Speicher "
+#define SPEICHER_PLAETZE 8
+
+/* Herkunft der Seite (mit free freigeben) und ihr Streuwert (FNV-1a);
+ * false ohne Ablage */
+static bool speicher_herkunft(jsthread *t, char **herkunft, uint64_t *h)
 {
 	nsurl *u = seiten_url_http(t);
-	const char *o = ns_speicher_ordner();
-	char *herkunft = NULL;
 	size_t l = 0;
-	uint64_t h = 0xcbf29ce484222325ull;
-	if (u == NULL || o == NULL || nsurl_get(u, NSURL_SCHEME | NSURL_HOST | NSURL_PORT, &herkunft, &l) != NSERROR_OK)
+	*herkunft = NULL;
+	if (u == NULL || ns_speicher_ordner() == NULL ||
+	    nsurl_get(u, NSURL_SCHEME | NSURL_HOST | NSURL_PORT, herkunft, &l) != NSERROR_OK)
 		return false;
+	*h = 0xcbf29ce484222325ull;
 	for (size_t i = 0; i < l; i++)
-		h = (h ^ (uint8_t)herkunft[i]) * 0x100000001b3ull;
-	free(herkunft);
-	snprintf(buf, n, "%s/%016llx.json", o, (unsigned long long)h);
+		*h = (*h ^ (uint8_t)(*herkunft)[i]) * 0x100000001b3ull;
 	return true;
+}
+
+static void speicher_pfad(char *buf, size_t n, uint64_t h, int k)
+{
+	if (k == 0)
+		snprintf(buf, n, "%s/%016llx.json", ns_speicher_ordner(), (unsigned long long)h);
+	else
+		snprintf(buf, n, "%s/%016llx_%d.json", ns_speicher_ordner(), (unsigned long long)h, k);
+}
+
+/* Platz prüfen: 1 eigene Datei (*f offen, hinter dem Kopf), 0 keine Datei,
+ * 2 Datei ohne Kopf, -1 Datei einer anderen Herkunft */
+static int speicher_platz(const char *pfad, const char *herkunft, FILE **f_aus)
+{
+	char kopf[512];
+	size_t lk = strlen(SPEICHER_KOPF), lh = strlen(herkunft);
+	FILE *f = fopen(pfad, "rb");
+	*f_aus = NULL;
+	if (f == NULL)
+		return 0;
+	if (fgets(kopf, sizeof kopf, f) == NULL || strncmp(kopf, SPEICHER_KOPF, lk) != 0) {
+		fclose(f);
+		return 2;
+	}
+	if (strlen(kopf) == lk + lh + 1 && memcmp(kopf + lk, herkunft, lh) == 0 && kopf[lk + lh] == '\n') {
+		*f_aus = f;
+		return 1;
+	}
+	fclose(f);
+	return -1;
 }
 
 static JSValue g_speicher_lesen(ARGS)
 {
 	jsthread *t = thread_von(cx);
 	char pfad[300];
-	FILE *f;
-	long n;
+	char *herkunft;
+	uint64_t h = 0;
+	FILE *f = NULL;
+	long anfang, n;
+	int k;
 	char *d;
 	JSValue r;
 	(void)this_val; (void)argc; (void)argv;
-	if (!speicher_datei(t, pfad, sizeof pfad))
+	if (!speicher_herkunft(t, &herkunft, &h)) {
+		free(herkunft);
 		return JS_NULL;
-	f = fopen(pfad, "rb");
+	}
+	/* alle Plätze: ein früherer kann inzwischen gelöscht sein */
+	for (k = 0; k < SPEICHER_PLAETZE && f == NULL; k++) {
+		speicher_pfad(pfad, sizeof pfad, h, k);
+		speicher_platz(pfad, herkunft, &f);
+	}
+	free(herkunft);
 	if (f == NULL)
 		return JS_NewString(cx, "");
+	anfang = ftell(f);
 	fseek(f, 0, SEEK_END);
-	n = ftell(f);
-	fseek(f, 0, SEEK_SET);
-	if (n < 0 || n > (long)SPEICHER_MAX) {
+	n = ftell(f) - anfang;
+	fseek(f, anfang, SEEK_SET);
+	if (anfang < 0 || n < 0 || n > (long)SPEICHER_MAX) {
 		fclose(f);
 		return JS_NewString(cx, "");
 	}
@@ -1509,30 +1659,61 @@ static JSValue g_speicher_schreiben(ARGS)
 {
 	jsthread *t = thread_von(cx);
 	char pfad[300], neu[310];
+	char *herkunft;
+	uint64_t h = 0;
 	size_t n = 0;
 	const char *s;
 	FILE *f;
+	int k, frei = -1;
 	bool ok;
 	UNBENUTZT;
-	if (!speicher_datei(t, pfad, sizeof pfad))
+	if (!speicher_herkunft(t, &herkunft, &h)) {
+		free(herkunft);
 		return JS_NULL;
+	}
 	s = JS_ToCStringLen(cx, &n, argv[0]);
-	if (s == NULL)
+	if (s == NULL) {
+		free(herkunft);
 		return JS_EXCEPTION;
+	}
 	if (n > SPEICHER_MAX) {
 		JS_FreeCString(cx, s);
+		free(herkunft);
 		return JS_FALSE;
 	}
+	/* eigener Platz (alle prüfen), sonst der erste freie */
+	for (k = 0; k < SPEICHER_PLAETZE; k++) {
+		int art;
+		speicher_pfad(pfad, sizeof pfad, h, k);
+		art = speicher_platz(pfad, herkunft, &f);
+		if (f != NULL)
+			fclose(f);
+		if (art == 1) {
+			frei = k;
+			break;
+		}
+		if (art != -1 && frei < 0)
+			frei = k;
+	}
+	if (frei < 0) {
+		JS_FreeCString(cx, s);
+		free(herkunft);
+		return JS_FALSE;
+	}
+	speicher_pfad(pfad, sizeof pfad, h, frei);
 	/* erst neben die alte Datei schreiben, dann tauschen (Stromausfall) */
 	snprintf(neu, sizeof neu, "%s.neu", pfad);
 	f = fopen(neu, "wb");
-	ok = f != NULL && fwrite(s, 1, n, f) == n;
+	ok = f != NULL && fprintf(f, "%s%s\n", SPEICHER_KOPF, herkunft) > 0 && fwrite(s, 1, n, f) == n;
 	if (f != NULL)
 		ok = (fclose(f) == 0) && ok;
 	JS_FreeCString(cx, s);
+	free(herkunft);
 	if (ok) {
 		remove(pfad);
 		ok = rename(neu, pfad) == 0;
+	} else {
+		remove(neu);
 	}
 	return JS_NewBool(cx, ok);
 }
@@ -1951,6 +2132,47 @@ static JSValue g_anhaken(ARGS)
 /* N.auswahlNachziehen(select, zuruecksetzen): NetSurfs Auswahlliste nach
  * dem DOM richten (selected der option-Elemente, von Skripten gesetzt);
  * mit zuruecksetzen vorher jede Option auf ihre Vorgabe (reset()) */
+/* Z25: Zeigt NetSurfs Optionsliste noch auf die Optionen im DOM (gleiche
+ * Knoten in gleicher Reihenfolge, wie box_select sie sammelt: option und
+ * optgroup > option)? Hat ein Skript Optionen entfernt, hängen an der
+ * Liste womöglich schon freigegebene Knoten – dann erst nach dem
+ * Neu-Layout nachziehen. Vergleicht nur Zeiger. */
+static bool optionen_aktuell(dom_node *sel, struct form_option *o)
+{
+	dom_node *c = NULL, *x;
+	bool ok = true;
+	if (dom_node_get_first_child(sel, &c) != DOM_NO_ERR)
+		return false;
+	while (c != NULL) {
+		dom_html_element_type art = ok ? elementart(c) : DOM_HTML_ELEMENT_TYPE__UNKNOWN;
+		if (art == DOM_HTML_ELEMENT_TYPE_OPTION) {
+			ok = o != NULL && o->node == (void *)c;
+			if (ok)
+				o = o->next;
+		} else if (art == DOM_HTML_ELEMENT_TYPE_OPTGROUP) {
+			dom_node *c2 = NULL, *x2;
+			if (dom_node_get_first_child(c, &c2) != DOM_NO_ERR)
+				ok = false;
+			while (c2 != NULL) {
+				if (ok && elementart(c2) == DOM_HTML_ELEMENT_TYPE_OPTION) {
+					ok = o != NULL && o->node == (void *)c2;
+					if (ok)
+						o = o->next;
+				}
+				x2 = NULL;
+				dom_node_get_next_sibling(c2, &x2);
+				dom_node_unref(c2);
+				c2 = x2;
+			}
+		}
+		x = NULL;
+		dom_node_get_next_sibling(c, &x);
+		dom_node_unref(c);
+		c = x;
+	}
+	return ok && o == NULL;
+}
+
 static JSValue g_auswahl_nachziehen(ARGS)
 {
 	jsthread *t = thread_von(cx);
@@ -1964,6 +2186,8 @@ static JSValue g_auswahl_nachziehen(ARGS)
 		return JS_UNDEFINED;
 	g = bedienelement(t, n);
 	if (g == NULL || g->type != GADGET_SELECT || g->box == NULL)
+		return JS_UNDEFINED;
+	if (!optionen_aktuell(n, g->data.select.items))
 		return JS_UNDEFINED;
 	for (i = 0, o = g->data.select.items; o != NULL; i++, o = o->next) {
 		bool im_dom = false;
@@ -2314,6 +2538,12 @@ nserror js_newheap(int timeout, jsheap **heap)
 	JS_SetMemoryLimit(h->rt, NS_JS_SPEICHER);
 	JS_SetMaxStackSize(h->rt, NS_JS_STAPEL);
 	h->timeout_ms = (timeout > 0 ? timeout : 10) * 1000;
+	/* Prüfhaken (PC-Tests): Zeitgrenze in Millisekunden */
+	{
+		const char *z = getenv("NS_JS_ZEIT_MS_TEST");
+		if (z != NULL && atoi(z) > 0)
+			h->timeout_ms = atoi(z);
+	}
 	JS_SetInterruptHandler(h->rt, unterbrechen, h);
 	/* Klassennummern einmal je Fenster; angemeldet werden die Klassen in
 	 * der Laufzeit jedes Dokuments (laufzeit_neu) */
@@ -2340,10 +2570,29 @@ void js_destroyheap(jsheap *heap)
 		heap->weg = true;
 }
 
+/* Z74: js/vorspann.js liegt komprimiert im Abbild. Ausgepackt mit Nullbyte
+ * (das verlangt QuickJS); NULL = kein Speicher. */
+static char *vorspann_laden(void)
+{
+	uLongf n = NS_VORSPANN_LAENGE;
+	char *s = malloc(NS_VORSPANN_LAENGE + 1);
+	if (s == NULL)
+		return NULL;
+	if (uncompress((Bytef *)s, &n, ns_vorspann_z, sizeof ns_vorspann_z) != Z_OK || n != NS_VORSPANN_LAENGE) {
+		free(s);
+		return NULL;
+	}
+	s[n] = '\0';
+	return s;
+}
+
 nserror js_newthread(jsheap *heap, void *win_priv, void *doc_priv, jsthread **thread)
 {
+	static const char vorspann_test[] = "throw new Error('Vorspann (Pruefung)');";
+	const char *vt = getenv("NS_JS_VORSPANN_TEST");
 	jsthread *t;
 	JSValue g, ns, r;
+	bool ok;
 	if (heap == NULL)
 		return NSERROR_BAD_PARAMETER;
 	t = calloc(1, sizeof *t);
@@ -2371,11 +2620,30 @@ nserror js_newthread(jsheap *heap, void *win_priv, void *doc_priv, jsthread **th
 	JS_SetPropertyStr(t->cx, g, "__ns", ns);
 	JS_FreeValue(t->cx, g);
 	eintreten(t);
-	r = JS_Eval(t->cx, ns_vorspann, sizeof(ns_vorspann) - 1, "vorspann.js", JS_EVAL_TYPE_GLOBAL);
-	if (JS_IsException(r))
+	/* Prüfhaken (PC-Tests): Vorspann scheitern lassen */
+	if (vt != NULL && vt[0] != '\0')
+		r = JS_Eval(t->cx, vorspann_test, sizeof(vorspann_test) - 1, "vorspann.js", JS_EVAL_TYPE_GLOBAL);
+	else {
+		char *v = vorspann_laden();
+		r = v != NULL ? JS_Eval(t->cx, v, NS_VORSPANN_LAENGE, "vorspann.js", JS_EVAL_TYPE_GLOBAL) : JS_ThrowOutOfMemory(t->cx);
+		free(v);
+	}
+	ok = !JS_IsException(r);
+	if (!ok)
 		ausnahme_melden(t->cx);
 	JS_FreeValue(t->cx, r);
 	austreten(t);
+	/* Z25: Ohne Vorspann (z. B. zu wenig Speicher) keine Laufzeit – die
+	 * rohen Grundfunktionen `__ns` blieben sonst für die Seite erreichbar.
+	 * Die Seite läuft dann ohne JavaScript. */
+	if (!ok) {
+		/* nicht für jedes weitere Element neu versuchen (dom_event.c
+		 * fordert sonst je eingefügtem Knoten eine Laufzeit an) */
+		if (t->htmlc != NULL)
+			t->htmlc->enable_scripting = false;
+		js_destroythread(t);
+		return NSERROR_INIT_FAILED;
+	}
 	*thread = t;
 	return NSERROR_OK;
 }
@@ -2404,6 +2672,7 @@ nserror js_closethread(jsthread *thread)
 	zeitgeber_stoppen(thread);
 	layout_stoppen(thread);
 	abrufe_stoppen(thread);
+	auftraege_stoppen(thread);
 	return NSERROR_OK;
 }
 
@@ -2417,6 +2686,7 @@ void js_destroythread(jsthread *thread)
 	zeitgeber_stoppen(thread);
 	layout_stoppen(thread);
 	abrufe_stoppen(thread);
+	auftraege_stoppen(thread);
 	tabelle_freigeben(thread->cx, &thread->ereignisse);
 	tabelle_freigeben(thread->cx, &thread->knoten);
 	JS_FreeContext(thread->cx);

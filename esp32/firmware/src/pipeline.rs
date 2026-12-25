@@ -32,7 +32,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use esp_idf_svc::sys::{self, EspError, esp};
 use pudding_core::app::{App, FrameData, MAX_MESH_VERTICES};
-use pudding_core::present::{CHUNK_PX, Layout, STRIP_PX, drehen_verdoppelt, upscale_nearest};
+use pudding_core::present::{CHUNK_PX, Geaendert, Layout, STRIP_PX, drehen_verdoppelt, drehen_verdoppelt_glatt, upscale_nearest};
 use pudding_core::render::{Scratch, Target};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
@@ -97,6 +97,10 @@ pub static SUBMIT_US: [core::sync::atomic::AtomicU32; 2] = [const { core::sync::
 /// `Sync`, weil beide Kerne gleichzeitig daraus lesen.
 pub trait StripSource: Sync {
     fn render_strip(&self, scratch: &mut Scratch, t: &mut Target);
+    /// Zeilen `y0..y1`, wenn sie schon fertig im Speicher stehen (`w` breit).
+    fn direkt(&self, _y0: usize, _y1: usize, _w: usize) -> Option<&[u16]> {
+        None
+    }
 }
 
 impl StripSource for App {
@@ -109,6 +113,9 @@ impl StripSource for FrameData {
     fn render_strip(&self, scratch: &mut Scratch, t: &mut Target) {
         self.render_band(scratch, t);
     }
+    fn direkt(&self, y0: usize, y1: usize, w: usize) -> Option<&[u16]> {
+        self.streifen_direkt(y0, y1, w)
+    }
 }
 
 /// Ein Frame: Renderauflösung, Vergrößerungsart, Drehung, Ziel-Bildspeicher.
@@ -119,21 +126,26 @@ pub struct Frame {
     pub smooth: bool,
     pub flip: bool,
     pub fb: *mut u16,
-    /// Nur Streifen in diesen Zeilen ausgeben (von, bis); die übrigen stehen
-    /// im Bildspeicher `fb` schon richtig (O1, siehe main.rs). None = alle.
-    pub zeilen: Option<(usize, usize)>,
+    /// Nur ausgeben, was sich geändert hat; das Übrige steht im Bildspeicher
+    /// `fb` schon richtig (O1, siehe main.rs). None = alles.
+    pub geaendert: Option<Geaendert>,
     /// S3: Scharf ×2 ohne PPA – die CPU verdoppelt und dreht direkt in den
     /// Bildspeicher ([`pudding_core::present::drehen_verdoppelt`]). Nur, wenn in diesen Bildspeicher
     /// nie der PPA schreibt (Desktop): jeder PPA-Auftrag verwirft vorher den
     /// Cache über den ganzen Bildspeicher (ppa_srm.c, M2C), noch nicht
     /// zurückgeschriebene Pixel der CPU gingen verloren.
     pub cpu: bool,
+    /// Z98: beim Verdoppeln schräge Kanten glätten (kostet etwa die Hälfte
+    /// mehr; siehe main.rs, wann).
+    pub glatt: bool,
 }
 
 impl Frame {
-    /// Muss der Streifen mit den Zeilen `y0..y1` ausgegeben werden?
-    fn noetig(&self, y0: usize, y1: usize) -> bool {
-        self.zeilen.is_none_or(|(a, b)| y0 < b && a < y1)
+    /// Spalten, die vom Streifen mit den Zeilen `y0..y1` auszugeben sind;
+    /// None: keine. (Nur die CPU gibt einzelne Spalten aus, der PPA den
+    /// ganzen Streifen.)
+    fn noetig(&self, y0: usize, y1: usize) -> Option<(usize, usize)> {
+        self.geaendert.as_ref().map_or(Some((0, self.w)), |g| g.in_zeilen(y0, y1, self.w))
     }
 }
 
@@ -408,7 +420,7 @@ impl CoreCtx {
                 // einer Gruppe liegen lückenlos hintereinander in einem Platz.
                 let (k0, k1) = (u * GRUPPE, ((u + 1) * GRUPPE).min(l.strips()));
                 let (y0, y1) = (l.strip(k0).0, l.strip(k1 - 1).1);
-                if !f.noetig(y0, y1) {
+                if f.noetig(y0, y1).is_none() {
                     continue;
                 }
                 let ci = gruppen % slots;
@@ -448,17 +460,17 @@ impl CoreCtx {
             }
             // Scharf: Streifen einzeln; die CPU vergrößert, der PPA dreht.
             let (y0, y1) = l.strip(u);
-            if !f.noetig(y0, y1) {
-                continue;
-            }
+            let Some(spalten) = f.noetig(y0, y1) else { continue };
             let n = (y1 - y0) * f.w;
             strips += 1;
             let t1 = now_us();
             STAGE[self.core.min(1)].store(1, Ordering::Relaxed);
-            {
+            let direkt = if f.cpu { src.direkt(y0, y1, f.w) } else { None };
+            if direkt.is_none() {
                 let mut t = Target { color: &mut self.color[..n], depth: &mut self.depth[..n], w: f.w, h: f.h, row0: y0 };
                 src.render_strip(&mut self.scratch, &mut t);
             }
+            let quelle = direkt.unwrap_or(&self.color[..n]);
             STRIPS_DONE[self.core.min(1)].fetch_add(1, Ordering::Relaxed);
             STAGE[self.core.min(1)].store(3, Ordering::Relaxed);
             st.render_us += (now_us() - t1) as u32;
@@ -468,10 +480,17 @@ impl CoreCtx {
             // (esp_lcd_panel_draw_bitmap, C2M über den Bildspeicher).
             if f.cpu && l.scale16 == 32 && l.cpu_scale() == 2 && l.panel_w == 2 * f.h && l.panel_h == 2 * f.w {
                 let t4 = now_us();
+                // (geglättet braucht es das ganze Bild)
+                let ganz = if f.glatt { src.direkt(0, f.h, f.w) } else { None };
                 // SAFETY: `fb` ist ein ganzer Bildspeicher (panel_w × panel_h),
                 // der gerade nicht angezeigt wird (Display::acquire); jeder
                 // Kern schreibt nur die Spalten seiner Streifen.
-                unsafe { drehen_verdoppelt(&self.color[..n], f.w, y1 - y0, f.fb, y0, l.panel_w, f.flip) };
+                unsafe {
+                    match ganz {
+                        Some(b) => drehen_verdoppelt_glatt(b, f.w, y1 - y0, spalten, f.fb, y0, l.panel_w, f.flip),
+                        None => drehen_verdoppelt(quelle, f.w, y1 - y0, spalten, f.fb, y0, l.panel_w, f.flip),
+                    }
+                }
                 st.scale_us += (now_us() - t4) as u32;
                 continue;
             }
@@ -481,8 +500,9 @@ impl CoreCtx {
             // „exceed maximum pending transactions“, 05.12.).
             if f.cpu {
                 let t4 = now_us();
+                // Im Stil „KolibriOS“ bleibt es bei harten Bildpunkten (Pixelschrift).
                 // SAFETY: wie oben; drehen_skaliert prüft Streifen und Block.
-                unsafe { pudding_core::present::drehen_skaliert(&self.color[..n], y1 - y0, f.fb, y0, &l) };
+                unsafe { pudding_core::present::drehen_skaliert(quelle, y1 - y0, spalten, f.fb, y0, &l, !kern::thema::oldschool()) };
                 st.scale_us += (now_us() - t4) as u32;
                 continue;
             }

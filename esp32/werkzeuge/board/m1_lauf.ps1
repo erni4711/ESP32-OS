@@ -39,6 +39,9 @@ try {
     $env:ESP32OS_SPEICHERBERICHT = $Berichte
     if (-not $NurBauen) {
         # als Datei (eine Umgebungsvariable wäre zu lang, max. 32767 Zeichen)
+# Die Tipps gelten für den Stil „KolibriOS“ (Vorgabe am Gerät) – im Testbuild
+# fest, ohne die Wahl am Board zu ändern
+$env:ESP32OS_STIL_TEST = '2'
 $env:ESP32OS_AUTOPILOT_DATEI = (Resolve-Path "$PSScriptRoot\stabil_autopilot.txt").Path
         & powershell -NoProfile -File "$esp32\firmware\bauen_flashen.ps1" -Nur esp32os -Port $Port -Anhalten *> "$Ziel\bau.log"
     } else {

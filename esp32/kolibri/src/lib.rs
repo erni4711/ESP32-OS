@@ -7,9 +7,13 @@
 use kern::ProgrammEintrag;
 
 pub mod boxlib;
+#[cfg(target_pointer_width = "32")]
+mod ctext;
 pub mod dekoder;
+pub mod jpegschreiber;
 pub mod kodierer;
 pub mod konsole;
+pub mod ui;
 pub mod dialog;
 pub mod libimg;
 pub mod libini;

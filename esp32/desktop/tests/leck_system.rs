@@ -24,6 +24,9 @@ const DURCHGAENGE: usize = 4;
 const ERLAUBT: isize = 512;
 
 fn ruhig() -> isize {
+    // Z90: die Liste der Mitteilungen wächst gewollt (höchstens 20 Einträge) –
+    // TinyHashView meldet sich ohne Datei bei jedem Start
+    desktop::notify::verlauf_leeren();
     // Bereiche beendeter Programme gehen beim Aufräumen frei (zweimal:
     // frei_spaeter wird erst beim nächsten Aufräumen zurückgegeben)
     for _ in 0..4 {
@@ -81,6 +84,8 @@ fn kein_leck_im_system_heap() {
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(&wurzel).unwrap();
     std::fs::copy(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../kolibri/daten/logo.png"), wurzel.join("logo.png")).unwrap();
+    // wie am Gerät ohne eigene Wahl; Lagen und Abläufe gelten für diesen Stil
+    kern::thema::vorgabe_setzen(kern::thema::OLDSCHOOL);
     kern::init(&kern::PC, desktop::PROGRAMME);
     // wie am Board: Programme enden ohne Abwickeln (keine Destruktoren)
     kern::TEST_OHNE_ABWICKELN.store(true, std::sync::atomic::Ordering::Relaxed);

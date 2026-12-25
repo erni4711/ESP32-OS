@@ -117,7 +117,14 @@ pub struct Konsole {
     /// wartet (Matrix u. a. schreiben nur – sonst wanderte die Tastatur mit
     /// der Schreibmarke und deckte die Taskleiste zu)
     tastatur: bool,
+    /// Z170: so viele Zeilen oben ausgelassen, damit die Zeile der
+    /// Schreibmarke über der Bildschirmtastatur steht (sie ist höher als der
+    /// halbe Schirm: In der Mitte käme sie weder oben noch unten vorbei)
+    schub: usize,
     titel: String,
+    /// Z169: Name im Startmenü (englisch, deutsch); gilt ausser im Stil
+    /// „KolibriOS“, bis das Programm einen anderen Titel setzt
+    name: Option<(String, String)>,
     fertig: bool,
     /// Fensterlage (Pixel) beim Anlegen
     fx: i32,
@@ -154,7 +161,9 @@ impl Konsole {
             vorrat: VecDeque::new(),
             gerollt: 0,
             tastatur: false,
+            schub: 0,
             titel,
+            name: None,
             fertig: false,
             fx: 0,
             fy: 0,
@@ -257,6 +266,7 @@ impl Konsole {
                         if let Some(t) = v.get(1..).filter(|_| matches!(v.first(), Some(b'0' | b'2'))) {
                             let t = t.strip_prefix(b";").unwrap_or(t);
                             self.titel = String::from_utf8_lossy(t).into_owned();
+                            self.name = None;
                             sys::titel(&self.titel);
                         }
                     } else if v.len() < 256 {
@@ -422,19 +432,45 @@ impl Konsole {
         let skin = sys::stil(4, 0, 0, &mut []).0 as i32;
         let (cw, ch) = (self.w as i32 * ZB, self.h as i32 * ZH);
         sys::neuzeichnen(1);
-        let titel = if self.fertig { format!("{} [Finished]", self.titel) } else { self.titel.clone() };
+        let titel = match &self.name {
+            Some((en, de)) if !kern::thema::oldschool() => if kern::sprache::aktuell() == kern::sprache::Sprache::Deutsch { de } else { en },
+            _ => &self.titel,
+        };
+        let titel = if self.fertig { format!("{titel} [Finished]") } else { titel.to_string() };
         sys::fenster((self.fx as u32) << 16 | (cw + 9) as u32, (self.fy as u32) << 16 | (ch + skin + 4) as u32, 0x34 << 24, 0, Some(&titel));
         sys::neuzeichnen(2);
-        // Funktion 0 setzt den Titel nur beim ersten Mal („[Finished]“)
-        if self.fertig {
+        // Funktion 0 setzt den Titel nur beim ersten Mal („[Finished]“, andere
+        // Sprache)
+        if self.fertig || self.name.is_some() {
             sys::titel(&titel);
         }
         self.alles_markieren();
         self.marke = None;
     }
 
+    /// Nötiger [`Self::schub`]: so wenig rücken wie möglich.
+    fn schub_soll(&self) -> usize {
+        let platz = if self.tastatur && sys::tastatur_soll().0 { sys::platz_ueber_tastatur() } else { None };
+        let sichtbar = platz.map_or(self.h, |p| (p / ZH).max(0) as usize);
+        if sichtbar == 0 || sichtbar >= self.h {
+            return 0;
+        }
+        self.schub.min(self.y).max((self.y + 1).saturating_sub(sichtbar))
+    }
+
     /// Geänderte Zellen zeichnen (je Zeile ein Bild), dann die Schreibmarke.
     fn zeichnen(&mut self) {
+        let schub = self.schub_soll();
+        if schub != self.schub {
+            self.schub = schub;
+            self.marke = None;
+            self.alles_markieren();
+        }
+        // unter der letzten Zeile (nach dem Schub, hinter der Tastatur) leer
+        if schub > 0 && self.schmutz[self.h - 1].is_some() {
+            let oben = (self.h - schub) as i32 * ZH;
+            sys::rechteck((self.w as i32 * ZB) as u32, (oben as u32) << 16 | (schub as i32 * ZH) as u32, 0);
+        }
         // alte Schreibmarke entfernen
         if let Some((mx, my)) = self.marke.take() {
             self.markiere(my, mx, mx + 1);
@@ -442,6 +478,9 @@ impl Konsole {
         let mut puffer = Vec::new();
         for y in 0..self.h {
             let Some((x0, x1)) = self.schmutz[y].take() else { continue };
+            if y < schub {
+                continue;
+            }
             let x1 = x1.min(self.w);
             let bw = (x1 - x0) * ZB as usize;
             puffer.clear();
@@ -458,20 +497,27 @@ impl Konsole {
                     }
                 }
             }
-            sys::bild(&puffer, (bw as u32) << 16 | ZH as u32, ((x0 as i32 * ZB) as u32) << 16 | (y as i32 * ZH) as u32);
+            sys::bild(&puffer, (bw as u32) << 16 | ZH as u32, ((x0 as i32 * ZB) as u32) << 16 | ((y - schub) as i32 * ZH) as u32);
         }
+        let zeile = (self.y - schub) as i32 * ZH;
         if self.cursor_an && self.cursor_h > 0 && self.x < self.w && self.y < self.h && !self.fertig {
             let c = self.zellen[self.y * self.w + self.x];
             let px = self.x as i32 * ZB;
-            let py = self.y as i32 * ZH + ZH - self.cursor_h;
+            let py = zeile + ZH - self.cursor_h;
             let f = FARBEN[(c.a & 0x0F) as usize];
             let farbe = u32::from(f[2]) << 16 | u32::from(f[1]) << 8 | u32::from(f[0]);
             sys::rechteck((px as u32) << 16 | ZB as u32, (py as u32) << 16 | self.cursor_h as u32, farbe);
             self.marke = Some((self.x, self.y));
         }
-        // Bildschirmtastatur: Zeile der Schreibmarke frei halten
+        // Bildschirmtastatur: alles frei halten, was über sie passt – nicht
+        // nur die Zeile der Schreibmarke. Sonst rutscht die Tastatur nach
+        // einer langen Ausgabe tiefer, während man schon weitertippt
         if self.tastatur {
-            sys::textfeld_lage(0, self.y as i32 * ZH, self.w as i32 * ZB, ZH);
+            let breite = self.w as i32 * ZB;
+            match sys::platz_ueber_tastatur().map(|p| (p / ZH).min(self.h as i32)) {
+                Some(n) if n >= 3 => sys::textfeld_lage(0, 0, breite, n * ZH),
+                _ => sys::textfeld_lage(0, zeile, breite, ZH),
+            }
         }
     }
 
@@ -479,8 +525,18 @@ impl Konsole {
     /// Taste (Funktion 2: ASCII in Bits 8–15) oder None.
     fn ereignisse(&mut self, warten: bool) -> Option<u32> {
         loop {
-            let e = if warten { sys::warte_ereignis() } else { sys::pruefe_ereignis() };
+            let e = match warten {
+                true if self.tastatur => sys::warte_ereignis_max(20),
+                true => sys::warte_ereignis(),
+                false => sys::pruefe_ereignis(),
+            };
             match e {
+                // die Tastatur kam, ging oder das Fenster wurde verschoben
+                0 if warten => {
+                    if self.schub_soll() != self.schub {
+                        self.zeichnen();
+                    }
+                }
                 0 => return None,
                 1 => {
                     self.rahmen();
@@ -508,7 +564,7 @@ impl Konsole {
                     // Antippen ins Fenster: Bildschirmtastatur wieder zeigen
                     // (nur bei Programmen, die Eingaben lesen)
                     if self.tastatur && sys::maus(2) & 1 != 0 {
-                        sys::textfeld_fokus(true);
+                        sys::textfeld_angetippt();
                         self.zeichnen();
                     }
                 }
@@ -527,7 +583,7 @@ impl Konsole {
         if !self.tastatur {
             self.tastatur = true;
             sys::textfeld_fokus(true);
-            sys::textfeld_lage(0, self.y as i32 * ZH, self.w as i32 * ZB, ZH);
+            self.zeichnen();
         }
         getch2_aus(self.ereignisse(true).unwrap_or(0))
     }
@@ -642,7 +698,23 @@ pub unsafe fn kos_con_set_title(t: *const c_char) {
     let Some(k) = faden_konsole() else { return };
     // SAFETY: Vertrag des Aufrufers.
     k.titel = String::from_utf8_lossy(unsafe { c_text(t) }).into_owned();
+    k.name = None;
     sys::titel(&k.titel);
+}
+}
+
+ffi_fn! {
+/// Z169: Name des Programms in beiden Sprachen (nach con_init).
+///
+/// # Safety
+/// nullterminierte Zeichenketten.
+#[unsafe(no_mangle)]
+pub unsafe fn kos_con_name(en: *const c_char, de: *const c_char) {
+    let Some(k) = faden_konsole() else { return };
+    // SAFETY: Vertrag des Aufrufers.
+    k.name = Some(unsafe { (String::from_utf8_lossy(c_text(en)).into_owned(), String::from_utf8_lossy(c_text(de)).into_owned()) });
+    k.rahmen();
+    k.zeichnen();
 }
 }
 

@@ -62,9 +62,14 @@ fn uhr_laeuft() -> bool {
     kern::liste().iter().any(|p| p.name == "uhr")
 }
 
-/// Uhr auf die lokale Zeit `h:m:s` am 23.11.2026 stellen.
+/// Uhr auf die lokale Zeit `h:m:s` am 23.11.2026 (Montag) stellen.
 fn uhr_stellen(h: i64, m: i64, s: i64) {
-    let tag = kern::zeit::tage_aus_datum(2026, 11, 23) * 86_400;
+    uhr_stellen_am(23, h, m, s);
+}
+
+/// … an einem anderen Tag im November.
+fn uhr_stellen_am(t: u32, h: i64, m: i64, s: i64) {
+    let tag = kern::zeit::tage_aus_datum(2026, 11, t) * 86_400;
     let versatz = kern::zeit::lokal(tag) - tag;
     kern::zeit::unix_setzen(tag + h * 3600 + m * 60 + s - versatz);
 }
@@ -103,12 +108,18 @@ fn uhr_wecker_und_timer() {
     f.knopf(uhr::K_MINUTE_MINUS);
     bis(10, || anzeige_zuletzt() == "07:59", "Stunde −, Minute −");
     f.knopf(uhr::K_MINUTE_PLUS);
-    f.knopf(uhr::K_WECKER_AN);
+    f.knopf(uhr::K_WECKER_SCHALTER);
     bis(10, || desktop::konfig::WECKER.load(Relaxed) == 7 * 60 | 1 << 16, "Wecker 07:00 an");
-    let ini = std::fs::read_to_string(wurzel.join("settings/esp32os.ini")).unwrap();
-    assert!(ini.contains("alarm=07:00") && ini.contains("alarm_on=1"), "gespeichert: {ini}");
+    // (der Wert gilt schon, bevor er in der Datei steht)
+    let ini = || desktop::konfig::nachsehen(&wurzel.join("settings/esp32os.ini")).unwrap_or_default();
+    bis(10, || ini().contains("alarm=07:00") && ini().contains("alarm_on=1"), "gespeichert");
     assert_eq!(anzeige_zuletzt(), "07:00");
     foto("a3_wecker");
+    // Z133: ohne Samstag und Sonntag (gespeichert)
+    f.knopf(uhr::K_TAG + 5);
+    f.knopf(uhr::K_TAG + 6);
+    bis(10, || desktop::konfig::WECKER_TAGE.load(Relaxed) == 31 && ini().contains("alarm_days=12345"), "Montag bis Freitag");
+    foto("z133_wochentage");
 
     // Timer: 5 min → −1 min ×5 → +10 s → Start → klingelt nach 10 s
     f.knopf(uhr::K_REITER + 2);
@@ -129,6 +140,11 @@ fn uhr_wecker_und_timer() {
     bis(10, || anzeige_zuletzt() == "Timer done", "Anzeige klingelt");
     bis(10, || desktop::konfig::SIGNAL.load(Relaxed) >= 2, "Signalton jede Sekunde");
     foto("a3_timer_klingelt");
+    // Z132: „Nochmal“ beginnt von vorn
+    f.knopf(uhr::K_T_NOCHMAL);
+    bis(10, || uhr::KLINGELN.load(Relaxed) == 0 && anzeige_zuletzt() == "00:08", "nochmal");
+    bis(15, || uhr::KLINGELN.load(Relaxed) == 2, "wieder abgelaufen");
+    std::thread::sleep(Duration::from_millis(300));
     f.knopf(uhr::K_STOPP);
     bis(10, || uhr::KLINGELN.load(Relaxed) == 0 && anzeige_zuletzt() == "00:10", "Stopp → Timer wieder auf 00:10");
     // Z16: angehalten, dann +1 min – der Rest wächst um 1 min (vorher
@@ -139,11 +155,29 @@ fn uhr_wecker_und_timer() {
     std::thread::sleep(Duration::from_millis(300));
     let stand = anzeige_zuletzt();
     assert!(stand.as_str() <= "00:07" && stand.as_str() >= "00:05", "angehalten bei {stand}");
-    f.knopf(uhr::K_T_MIN_PLUS);
+    f.knopf(uhr::K_T_PLUS);
     let soll = format!("01:{}", &stand[3..]);
     bis(10, || anzeige_zuletzt() == soll, "angehalten +1 min");
+    foto("z132_angehalten");
+    f.knopf(uhr::K_T_MINUS);
+    bis(10, || anzeige_zuletzt() == stand, "angehalten −1 min");
+    // die letzte Minute lässt sich nicht wegnehmen
+    f.knopf(uhr::K_T_MINUS);
+    assert_eq!(anzeige_zuletzt(), stand);
+    f.knopf(uhr::K_T_PLUS);
     f.knopf(uhr::K_T_ZURUECK);
     bis(10, || anzeige_zuletzt() == "01:10", "Zurücksetzen → ganze Dauer");
+    // Schnellwahl, dann im Lauf eine Minute mehr
+    f.knopf(uhr::K_T_WAHL + 1);
+    bis(10, || anzeige_zuletzt() == "03:00", "3 min gewählt");
+    foto("z132_wahl");
+    f.knopf(uhr::K_T_START);
+    bis(10, || anzeige_zuletzt() == "02:58", "läuft");
+    f.knopf(uhr::K_T_PLUS);
+    bis(10, || anzeige_zuletzt().starts_with("03:5"), "im Lauf +1 min");
+    foto("z132_laeuft");
+    f.knopf(uhr::K_T_ZURUECK);
+    bis(10, || anzeige_zuletzt() == "04:00", "zurückgesetzt");
 
     // Z6 Stoppuhr: Start, Runde, Stopp (Zeit steht), Weiter/Zurück
     f.knopf(uhr::K_REITER + 3);
@@ -203,6 +237,25 @@ fn uhr_wecker_und_timer() {
     assert!(d.wach_halten());
     bis(10, || uhr::KLINGELN.load(Relaxed) == 0, "verwaistes Klingeln zurückgesetzt");
     assert!(!d.wach_halten());
+
+    // Z133: am Sonntag klingelt der Wecker von Montag bis Freitag nicht, am
+    // Montag wieder; „einmal“ geht danach aus
+    uhr_stellen_am(29, 6, 59, 58);
+    std::thread::sleep(Duration::from_millis(4000));
+    assert_eq!(uhr::KLINGELN.load(Relaxed), 0, "Sonntag");
+    desktop::konfig::wecker_tage_setzen(0);
+    uhr_stellen_am(29, 6, 59, 58);
+    bis(10, || uhr::KLINGELN.load(Relaxed) == 1 && uhr_laeuft(), "einmal, am Sonntag");
+    bis(10, || desktop::konfig::WECKER.load(Relaxed) == 7 * 60, "danach aus");
+    std::thread::sleep(Duration::from_millis(500));
+    f.knopf(uhr::K_STOPP);
+    bis(10, || uhr::KLINGELN.load(Relaxed) == 0, "gestoppt");
+    foto("z133_einmal");
+    f.knopf(uhr::K_WECKER_SCHALTER);
+    bis(10, || desktop::konfig::WECKER.load(Relaxed) == 7 * 60 | 1 << 16, "wieder an");
+    desktop::konfig::wecker_tage_setzen(127);
+    f.tippen(schliessen.0, schliessen.1);
+    bis(10, || !uhr_laeuft(), "Uhr geschlossen (2)");
 
     // Z16: Wecker an, Minute über die aktuelle Uhrzeit (07:05) stellen –
     // klingelt nicht sofort (vorher, sobald die Taskleiste prüfte)

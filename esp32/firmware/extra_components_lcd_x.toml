@@ -1,9 +1,11 @@
+# Components of the Waveshare 10.1-inch board (feature `waveshare-lcd-x`).
+# bauen_flashen.ps1 maps the repository to O: – these paths need it.
 [[extra_components]]
-remote_component = { name = "waveshare/esp_lcd_hx8394", version = "^2.1.0" }
+remote_component = { name = "waveshare/esp_lcd_hx8394", version = "=2.1.0" }
 bindings_header = 'O:\esp32\firmware\bindings.h'
 
 [[extra_components]]
-remote_component = { name = "espressif/esp_lcd_touch_gt911", version = "^1.2.1" }
+remote_component = { name = "espressif/esp_lcd_touch_gt911", version = "=1.2.1" }
 
 [[extra_components]]
 remote_component = { name = "waveshare/esp32_p4_wifi6_touch_lcd_x", version = "=2.0.4" }

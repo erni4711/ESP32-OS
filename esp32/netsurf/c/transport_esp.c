@@ -20,6 +20,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
@@ -54,7 +55,11 @@ extern _Bool ns_deutsch(void);
  * „Out of buffer“). Ab 1 KB legt malloc sie in den PSRAM
  * (CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL). */
 #define PUFFER_RX 8192
-#define PUFFER_TX 4096
+/* Z24: 16 KB statt 4 KB – Anfragezeile und Kopfzeilen (Cookies bis 8000
+ * Zeichen, c/abruf.c COOKIE_MAX) müssen ganz hinein; mit 4 KB brach IDF das
+ * Senden der Kopfzeilen ohne Leerzeile ab und meldete OK. Liegt wie
+ * PUFFER_RX im PSRAM. */
+#define PUFFER_TX 16384
 /* Fehlerbericht 24.11.: Empfangene Daten warten als 4-KB-Blöcke im PSRAM
  * (System-Heap), bis NetSurf sie abholt – ohne Grenze füllte ein grosser
  * Abruf den PSRAM, dann scheiterten Belegungen anderer Programme (Startmenü)
@@ -62,6 +67,17 @@ extern _Bool ns_deutsch(void);
  * höchstens WARTEND_MAX Bytes warten und im PSRAM noch PSRAM_RESERVE frei
  * sind. */
 #define WARTEND_MAX (512 * 1024)
+/* Z24: Mindestrate beim Lesen – ein Server, der in MIN_FENSTER_US
+ * Lesezeit (Wartezeit in esp_http_client_read, nicht das Warten auf
+ * NetSurf) weniger als MIN_BYTES schickt, hielt einen der zwei Arbeiter
+ * sonst unbegrenzt (die 20 s gelten je Lesen). Grosse Downloads mit
+ * gewöhnlicher Rate laufen weiter. */
+#define MIN_FENSTER_US (60 * 1000 * 1000)
+#define MIN_BYTES 4096
+/* Z24: Ein Rechner, zu dem gerade keine Verbindung zustande kam, gilt so
+ * lange als nicht erreichbar (seine übrigen Bilder und Skripte scheitern
+ * sofort statt je bis 20 s); ein Neuladen danach versucht es neu */
+#define TOT_US (10 * 1000 * 1000)
 #define PSRAM_RESERVE (1536 * 1024)
 
 static const char *TAG = "ns_abruf";
@@ -87,6 +103,9 @@ struct ns_transport {
 	 * (unter `sperre`) */
 	unsigned sitzung;
 	bool besitzer_weg;
+	/* Z24: Antwort mit „Transfer-Encoding: chunked“ (dann zählt nur ein
+	 * vollständig empfangener letzter Chunk als Ende) */
+	bool chunked;
 	/* Liste aller lebenden Abrufe (unter `sperre`), für den Sitzungswechsel */
 	struct ns_transport *alle_vor, *alle_nach;
 };
@@ -274,6 +293,8 @@ static esp_err_t ereignis(esp_http_client_event_t *ev)
 		if (z == NULL)
 			return ESP_OK;
 		snprintf(z, l, "%s: %s", ev->header_key, ev->header_value);
+		if (strcasecmp(ev->header_key, "Transfer-Encoding") == 0 && strcasestr(ev->header_value, "chunked") != NULL)
+			t->chunked = true;
 		k = knoten_neu(NS_T_KOPF, 0, z, NULL, 0);
 		heap_caps_free(z);
 		if (k == NULL)
@@ -372,6 +393,9 @@ static struct {
 	char rechner[128];
 	char meldung[384];
 	int64_t zeit;
+	/* Z24-Review: DNS bzw. TCP scheiterte (nicht TLS o. ä.) */
+	bool unerreichbar;
+	int port;
 } zuletzt_erklaert;
 
 static void verbindung_erklaeren(struct ns_transport *t, char *m, size_t n)
@@ -420,7 +444,8 @@ static void verbindung_erklaeren(struct ns_transport *t, char *m, size_t n)
 				 "Address %s not found (DNS error): the name server does not answer or does not know the name%s. "
 				 "Does this Wi-Fi have internet access?"),
 			 rechner, wlan);
-		return;
+		fehler = -1;
+		goto merken;
 	}
 	memcpy(&ziel, ai->ai_addr, sizeof ziel);
 	lwip_freeaddrinfo(ai);
@@ -472,10 +497,13 @@ static void verbindung_erklaeren(struct ns_transport *t, char *m, size_t n)
 	} else {
 		snprintf(m, n, SPRACHE("Der Server %s antwortet nicht wie erwartet.", "The server %s does not answer as expected."), rechner);
 	}
+merken:
 	taskENTER_CRITICAL(&sperre);
 	snprintf(zuletzt_erklaert.rechner, sizeof zuletzt_erklaert.rechner, "%s", rechner);
 	snprintf(zuletzt_erklaert.meldung, sizeof zuletzt_erklaert.meldung, "%s", m);
 	zuletzt_erklaert.zeit = esp_timer_get_time();
+	zuletzt_erklaert.unerreichbar = fehler != 0;
+	zuletzt_erklaert.port = port;
 	taskEXIT_CRITICAL(&sperre);
 }
 
@@ -486,8 +514,8 @@ static void ablauf(struct ns_transport *t)
 	esp_err_t r;
 	char meldung[384];
 	uint8_t *puffer;
-	size_t geschrieben = 0, gesamt = 0;
-	int64_t beginn = esp_timer_get_time();
+	size_t geschrieben = 0, gesamt = 0, fenster_bytes = 0;
+	int64_t beginn = esp_timer_get_time(), lesezeit = 0;
 	int status;
 	while (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < RESERVE_INTERN) {
 		if (t->abgebrochen || verwaist(t))
@@ -499,6 +527,27 @@ static void ablauf(struct ns_transport *t)
 			return;
 		}
 		vTaskDelay(pdMS_TO_TICKS(100));
+	}
+	/* Z24: Rechner, der eben nicht erreichbar war: gleich scheitern */
+	{
+		char rechner[128];
+		int port;
+		bool tot = false;
+		if (url_rechner(t->url, rechner, sizeof rechner, &port)) {
+			taskENTER_CRITICAL(&sperre);
+			if (zuletzt_erklaert.zeit != 0 && esp_timer_get_time() - zuletzt_erklaert.zeit < TOT_US &&
+			    zuletzt_erklaert.unerreichbar && zuletzt_erklaert.port == port &&
+			    strcmp(zuletzt_erklaert.rechner, rechner) == 0) {
+				snprintf(meldung, sizeof meldung, "%s", zuletzt_erklaert.meldung);
+				tot = true;
+			}
+			taskEXIT_CRITICAL(&sperre);
+		}
+		if (tot) {
+			ESP_LOGW(TAG, "nicht erreichbar (eben gescheitert): %.100s", t->url);
+			melden(t, NS_T_FEHLER, 0, meldung, NULL, 0);
+			return;
+		}
 	}
 	memset(&c, 0, sizeof c);
 	c.url = t->url;
@@ -562,14 +611,38 @@ static void ablauf(struct ns_transport *t)
 	}
 	for (;;) {
 		int n;
+		int64_t vor;
 		if (!platz_abwarten(t))
 			break;
+		vor = esp_timer_get_time();
 		n = esp_http_client_read(cl, (char *)puffer, BLOCK);
+		lesezeit += esp_timer_get_time() - vor;
+		if (n > 0)
+			fenster_bytes += (size_t)n;
+		if (lesezeit >= MIN_FENSTER_US) {
+			if (fenster_bytes < MIN_BYTES) {
+				ESP_LOGW(TAG, "Server zu langsam (%u Byte in %d s): %.100s", (unsigned)fenster_bytes,
+					 (int)(MIN_FENSTER_US / 1000000), t->url);
+				melden(t, NS_T_FEHLER, 0,
+				       SPRACHE("Verbindung abgebrochen (Server sendet zu langsam)", "Connection aborted (server sends too slowly)"),
+				       NULL, 0);
+				heap_caps_free(puffer);
+				esp_http_client_cleanup(cl);
+				return;
+			}
+			lesezeit = 0;
+			fenster_bytes = 0;
+		}
 		if (n > 0) {
 			gesamt += (size_t)n;
 			melden(t, NS_T_DATEN, 0, NULL, puffer, (size_t)n);
 		} else if (n == 0) {
-			if (esp_http_client_is_complete_data_received(cl) || esp_http_client_get_content_length(cl) <= 0)
+			/* Ende: alles laut Länge bzw. letzter Chunk da, oder ohne
+			 * Länge und ohne Chunks bis zum Schliessen der Verbindung.
+			 * Z24: eine mitten im Chunk geschlossene Verbindung galt
+			 * vorher als vollständig (abgeschnittene Seite im Cache). */
+			if (esp_http_client_is_complete_data_received(cl) ||
+			    (esp_http_client_get_content_length(cl) <= 0 && !t->chunked))
 				break;
 			/* Zeitüberschreitung beim Lesen */
 			ESP_LOGW(TAG, "Lesen: Zeitüberschreitung nach %u Byte: %.100s", (unsigned)gesamt, t->url);
@@ -655,7 +728,9 @@ struct ns_transport *ns_transport_starten(const char *url, const char *methode, 
 			memcpy(t->koerper, koerper, koerper_n);
 	}
 	t->koerper_n = t->koerper ? koerper_n : 0;
-	if (!t->url || !t->methode || !t->kopfzeilen || !t->agent) {
+	/* Z24: scheitert die Kopie des POST-Körpers, nicht mit leerem Körper
+	 * absenden */
+	if (!t->url || !t->methode || !t->kopfzeilen || !t->agent || (koerper_n > 0 && t->koerper == NULL)) {
 		ESP_LOGE(TAG, "Abruf %s nicht gestartet (Speicher)", url);
 		zerstoeren(t); /* noch in keiner Liste */
 		return NULL;
@@ -677,9 +752,11 @@ struct ns_transport *ns_transport_starten(const char *url, const char *methode, 
 
 enum ns_transport_art ns_transport_holen(struct ns_transport *t, struct ns_transport_ereignis *e)
 {
-	struct knoten *k;
-	knoten_frei(t->zuletzt);
+	struct knoten *k = t->zuletzt;
+	/* Z24: erst abhängen, dann freigeben (Zwangsbeenden dazwischen gab
+	 * sonst beim nächsten Start ein zweites Mal frei) */
 	t->zuletzt = NULL;
+	knoten_frei(k);
 	taskENTER_CRITICAL(&sperre);
 	k = t->erster;
 	if (k != NULL) {

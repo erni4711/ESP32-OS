@@ -16,14 +16,14 @@ sea -10
 
 # --- 1. Buffet-Eingang und Pralinen-Treppe -----------------------------------
 cake    0 0 0      10 10 5   mint
-hint    0 0 2   4  DAS GROSSE DESSERT-BUFFET! DIE PARTY-TORTE WARTET GANZ OBEN.
+hint    0 0 2   4  DESSERT-BUFFET! DIE PARTY-TORTE WARTET GANZ OBEN. | DESSERT BUFFET! THE PARTY CAKE IS AT THE TOP.
 cherry -2 0.8 -2
 cherry  2 0.8 -2
 cupcake -3.6 0  3.6 0.9
 lolly   3.8 0  3.8  2.4  7ad0ff
 cane   -3.8 0 -3.8  2.8
 
-hint    0 0 -3.6  1.8  PRALINEN-TREPPE!
+hint    0 0 -3.6  1.8  PRALINEN-TREPPE! | CHOCOLATE STAIRS!
 cyl     0   0.8 -8.6   1.5 4    4a2414 6a3a22
 cherry  0   1.7 -8.6
 cyl     2.0 1.6 -12.4  1.5 5    8a5a3a b07850
@@ -34,7 +34,7 @@ cyl    -2.0 3.2 -20.0  1.5 7    4a2414 6a3a22
 
 # --- Donut-Insel -------------------------------------------------------------------
 cake    0 3.2 -27      10 9 5    pink
-hint   -1.2 3.2 -24.4  2.5  DONUTS ÜBERALL! NICHT TRÖDELN!
+hint   -1.2 3.2 -24.4  2.5  DONUTS ÜBERALL! NICHT TRÖDELN! | DONUTS EVERYWHERE! NO DAWDLING!
 donut   2.5 3.2 -23.6   0 -6.4  2.2
 donut  -1.5 3.2 -30.6   5 0     1.8
 cherry  2.5 4.1 -27
@@ -42,7 +42,7 @@ cherry  1.0 4.1 -30.6
 lolly   4.2 3.2 -31.0  2.2 ffd23c
 
 # --- 2. Wackelpudding im Takt -----------------------------------------------------
-hint   -4.2 3.2 -27  2  WACKELPUDDING! IM TAKT SPRINGEN.
+hint   -4.2 3.2 -27  2  WACKELPUDDING! IM TAKT SPRINGEN. | JELLY! JUMP TO THE BEAT.
 mblock  -9.0 3.2 -27     3.2 3.2 1.6   2ec84a 8af09a   0 1.2 0   2.6 0
 mblock -13.0 3.2 -28.4   3.2 3.2 1.6   e83a4a ff8a9a   0 1.2 0   2.6 0.615
 cherry -13.0 5.4 -28.4
@@ -57,7 +57,7 @@ checkpoint -30.4 4.4 -27
 cake   -30.4 5.2 -40     16 14 8   pink
 cake   -30.4 6.8 -41.5   10 8 3    lemon
 cake   -30.4 8.4 -42.5    5 4 3    mint
-hint   -30.4 5.2 -34.4  2.5  TORTEN-ETAGEN: STUFE UM STUFE HINAUF!
+hint   -30.4 5.2 -34.4  2.5  TORTEN-ETAGEN: STUFE UM STUFE HINAUF! | CAKE TIERS: UP STEP BY STEP!
 donut  -36.9 5.2 -34    0 -12  2.0
 donut  -23.9 5.2 -46    0  12  2.4
 donut  -34.2 6.8 -38    0 -7   1.6
@@ -83,7 +83,7 @@ cherry -46.2 15.1 -51.2
 cyl    -50.4 13.4 -51    2.4 10   c84a8a ffb0d0
 spinner -50.4 13.4 -51   4.0 1.8
 ice    -50.4 15.3 -51
-hint   -46.2 14.2 -51.2  1.6  SCHNEEBESEN! AUF DER MITTE IST ES SICHER.
+hint   -46.2 14.2 -51.2  1.6  SCHNEEBESEN! AUF DER MITTE IST ES SICHER. | WHISKS! THE MIDDLE IS SAFE.
 
 # --- 4. Waffel-Fähre und Waffel-Aufzug -------------------------------------------------------
 wafer  -50.4 14.2 -55.4  3 3 0.6    0 0 -8   5 0
@@ -91,14 +91,14 @@ cherry -50.4 15.3 -59.4
 cake   -50.4 14.2 -67.6  5 5 6     lemon
 checkpoint -50.4 14.2 -67.6
 wafer  -50.4 14.2 -72.6  3 3 0.6    0 5.2 0   4.5 0
-hint   -50.4 14.2 -69.4  1.6  AUF DEN WAFFEL-AUFZUG WARTEN ...
+hint   -50.4 14.2 -69.4  1.6  AUF DEN WAFFEL-AUFZUG WARTEN ... | WAIT FOR THE WAFER LIFT ...
 cherry -50.4 20.3 -72.6
 cake   -50.4 19.4 -79.2  8 7 6     choco
 ice    -48.0 20.2 -79.2
 
 # --- Donut-Parade auf dem Schoko-Steg -------------------------------------------------
 choco  -50.4 19.4 -92.7  2.2 18 1
-hint   -50.4 19.4 -82.0  2.5  DONUT-PARADE! ALLE PLATTMACHEN!
+hint   -50.4 19.4 -82.0  2.5  DONUT-PARADE! ALLE PLATTMACHEN! | DONUT PARADE! SQUASH THEM ALL!
 donut  -50.4 19.4 -86.6  0 0.6  0.5
 donut  -50.4 19.4 -90.8  0 -0.6 0.5
 donut  -50.4 19.4 -95.0  0 0.6  0.5
@@ -106,7 +106,7 @@ cherry -50.4 20.4 -98.4
 checkpoint -50.4 19.4 -100.6
 
 # --- 5. Pralinen-Fluss (die Pralinen treiben hin und her) ---------------------------------
-hint   -50.4 19.4 -100.6  1.6  PRALINEN-FLUSS: WARTEN, BIS SIE IN EINER REIHE STEHEN!
+hint   -50.4 19.4 -100.6  1.6  PRALINEN-FLUSS: WARTEN, BIS SIE IN EINER REIHE SIND! | CHOCOLATE RIVER: WAIT UNTIL THEY LINE UP!
 mblock -50.4 19.4 -104.4  4.4 3.0 0.8   4a2414 6a3a22    4.5 0 0   4 0
 mblock -50.4 19.4 -108.4  4.4 3.0 0.8   e0c8a4 f6e6c8   -4.5 0 0   4 0
 mblock -50.4 19.4 -112.4  4.4 3.0 0.8   8a5a3a b07850    4.5 0 0   4 0
@@ -126,7 +126,7 @@ cherry -50.4 21.1 -132.2
 cyl    -50.4 19.4 -136.6   2.6 12   f4f4f4 7ad0ff
 spinner -50.4 19.4 -136.6  4.4 -2.2
 cookie -50.4 20.2 -141.0   1.4 12
-hint   -50.4 20.2 -123.4  1.6  SPRING AUF DIE MITTE DER KARUSSELLS!
+hint   -50.4 20.2 -123.4  1.6  SPRING AUF DIE MITTE DER KARUSSELLS! | JUMP ONTO THE MIDDLE OF THE CAROUSELS!
 
 # --- Eiskugeln und Sahne-Rutsche (spiegelglatt) -------------------------------------------
 cyl    -46.2 20.6 -141.0   1.5 12   ffb0c8 ffd0e0  glatt
@@ -136,7 +136,7 @@ ice    -42.2 22.0 -142.4
 cyl    -38.2 21.8 -141.0   1.5 12   98d8a0 c8f8d0  glatt
 cherry -38.2 22.7 -141.0
 cyl    -34.2 22.4 -142.4   1.5 12   7a4a2a a87850  glatt
-hint   -46.2 20.6 -141.0  1.6  EISKUGELN SIND GLATT!
+hint   -46.2 20.6 -141.0  1.6  EISKUGELN SIND GLATT! | SCOOPS OF ICE CREAM ARE SLIPPERY!
 block  -27.2 22.4 -142.0   8 4 1    d8b8e8 f4e4ff  glatt
 donut  -30.6 22.4 -140.6   6.6 0  2.0
 cherry -27.2 23.3 -140.6
@@ -145,7 +145,7 @@ checkpoint -19.0 22.4 -142.4
 cherry -17.0 23.3 -141.2
 
 # --- 6. Baiser-Stufen und Marshmallows zum Gipfel ------------------------------------------
-hint     -19.0 22.4 -144.2  1.8  BAISER BRÖSELT! SCHNELL HINAUF!
+hint     -19.0 22.4 -144.2  1.8  BAISER BRÖSELT! SCHNELL HINAUF! | MERINGUE CRUMBLES! QUICK, UP!
 crumble  -19.0 23.2 -148.6   2.6 2.6 1.2   f0c0d8 ffe0ee
 crumble  -17.2 24.0 -152.4   2.6 2.6 1.2   f0c0d8 ffe0ee
 cherry   -17.2 24.9 -152.4
@@ -159,14 +159,14 @@ block    -19.6 31.4 -174.4   7 6 1.6   f8c8e0 ffe0f0
 cherry   -19.6 29.7 -170.6
 mallow   -19.6 31.4 -176.0
 cherry   -21.6 32.3 -173.4
-hint     -19.6 31.4 -173.2  1.6  NOCH EIN MARSHMALLOW!
+hint     -19.6 31.4 -173.2  1.6  NOCH EIN MARSHMALLOW! | ANOTHER MARSHMALLOW!
 
 # --- Gipfel: die Party-Torte ----------------------------------------------------------------
 cake   -19.6 37.2 -185.0   14 12 6   pink
 donut  -24.6 37.2 -180.0   0 -9  2.2
 donut  -14.6 37.2 -189.0   0  9  2.6
 donut  -19.6 37.2 -184.2   0.8 0  0.5
-hint   -19.6 37.2 -181.0  2.5  DER TÜRSTEHER-DONUT! DRAUFSPRINGEN!
+hint   -19.6 37.2 -181.0  2.5  DER TÜRSTEHER-DONUT! DRAUFSPRINGEN! | THE BOUNCER DONUT! JUMP ON IT!
 cherry -24.6 38.1 -184.6
 cherry -14.6 38.1 -184.6
 fridge -19.6 37.2 -188.8   0  party

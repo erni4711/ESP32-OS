@@ -1,10 +1,11 @@
 //! Solitär per Touch (PC): am Schluss räumt das Spiel selbst ab; ein Tipp
 //! auf „Zurück“ nimmt eine Karte zurück, und das Abräumen ruht (legt sie
 //! nicht gleich wieder hin). Ein eigener Zug (oberste Karte einer Spalte
-//! zweimal antippen) setzt es fort bis zum Sieg.
+//! zweimal antippen) setzt es fort bis zum Sieg; „Neues Spiel“ im Ergebnis
+//! teilt neu aus.
 
 use desktop::gesten::Gesten;
-use desktop::solitaer::{FAST_GELOEST, FX, FY, Spiel, spalte_karte, zurueck_mitte, zuletzt};
+use desktop::solitaer::{FAST_GELOEST, FX, FY, K_NOCHMAL, K_ZURUECK, Spiel, spalte_karte, zuletzt};
 use kern::KernAlloc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -22,6 +23,12 @@ fn bis(mut f: impl FnMut() -> bool, was: &str) {
 
 const AX: i32 = FX + 5;
 const AY: i32 = FY + 48;
+
+/// Mitte eines Knopfs im Arbeitsbereich.
+fn knopf(id: u32) -> (i32, i32) {
+    let (x, y) = desktop::ui::knopf_holen("solitaer", id).unwrap_or_else(|| panic!("Knopf {id}; zuletzt {:?}", zuletzt()));
+    (x - AX, y - AY)
+}
 
 fn tippen(g: &mut Gesten, t: &mut u64, (x, y): (i32, i32)) {
     for d in [0, 50] {
@@ -68,7 +75,7 @@ fn zurueck_haelt_das_abraeumen_an() {
 
     // es räumt selbst ab; dann „Zurück“
     bis(|| (3..40).contains(&abgelegt()), "räumt selbst ab");
-    tippen(&mut g, &mut t, zurueck_mitte());
+    tippen(&mut g, &mut t, knopf(K_ZURUECK));
     std::thread::sleep(Duration::from_millis(300));
     let stand = abgelegt();
     assert!(stand < 52, "{}", zuletzt());
@@ -90,4 +97,31 @@ fn zurueck_haelt_das_abraeumen_an() {
     tippen(&mut g, &mut t, wo);
     bis(|| zuletzt().starts_with("Gewonnen") && abgelegt() == 52, "bis zum Sieg abgeräumt");
     eprintln!("Solitär: nach Zurück {stand} abgelegt, dann {}", zuletzt());
+    // Ergebnis mit „Neues Spiel“: teilt neu aus, der Knopf ist wieder weg
+    tippen(&mut g, &mut t, knopf(K_NOCHMAL));
+    bis(|| zuletzt().starts_with("Bereit") && abgelegt() == 0, "neues Spiel");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(desktop::ui::knopf_mitte("solitaer", K_NOCHMAL).is_none(), "Ergebnis weg");
+
+    // Z135: mit Animationen fliegen die Karten beim Abräumen; es dauert nicht
+    // länger und endet genauso
+    for p in kern::liste().iter().filter(|p| p.name == "solitaer").map(|p| p.pid).collect::<Vec<_>>() {
+        kern::zwangsbeenden(p, 2000);
+    }
+    let mut dauer = Vec::new();
+    for an in [false, true] {
+        kern::fenster::BEWEGUNG.store(an, Ordering::Relaxed);
+        FAST_GELOEST.store(true, Ordering::Relaxed);
+        kern::starte_name("solitaer").unwrap();
+        bis(|| (1..40).contains(&abgelegt()), "räumt selbst ab");
+        let (t0, n0) = (Instant::now(), abgelegt());
+        bis(|| zuletzt().starts_with("Gewonnen") && abgelegt() == 52, "abgeräumt");
+        dauer.push(t0.elapsed().as_millis() as usize / (52 - n0));
+        for p in kern::liste().iter().filter(|p| p.name == "solitaer").map(|p| p.pid).collect::<Vec<_>>() {
+            kern::zwangsbeenden(p, 2000);
+        }
+    }
+    kern::fenster::BEWEGUNG.store(false, Ordering::Relaxed);
+    eprintln!("ms je Karte ohne/mit Bewegung: {dauer:?}");
+    assert!(dauer[1] < dauer[0] * 2, "Abräumen bleibt flott: {dauer:?}");
 }

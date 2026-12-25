@@ -3043,6 +3043,9 @@ Nutzers.
 - [ ] **Später: drittes Board (Issue #4, Ratty7198)** – ESP32-P4-Core-DEV-KIT
   mit 6,25"-Panel (720×1560) und eigenen Korrekturen; nach PR #3 prüfen, ob
   es sich als weitere Board-Wahl wie beim Guition einfügen lässt.
+  20.12.: Issue auf Wunsch des Nutzers geschlossen (der Melder hat die
+  Anpassung für sein Panel selbst in seinen Stand übernommen). Bleibt offen,
+  falls er sie als Pull Request schickt.
 
 - [x] **Fehler 05.12.** Guition-Hänger im Browser (PPA) und „no connection“
   bei 20min.ch (eigentlich Speicher voll) behoben, Build-Lücke bei
@@ -3827,9 +3830,2177 @@ oder Messwert). Reihenfolge nach Nutzen pro Aufwand.
   `tests/bildbetrachter.rs` (kleines PNG: „1:1“ → 100 %, Wischen
   blättert), `tests/appstore.rs` (Einstellungen nicht schreibbar →
   „not saved“), je 3 × grün.
+- [x] **Z18 Befunde aus dem Review der Desktop-Kernteile (19.12.)** –
+  Review (Subagent, nur gelesen) von shell, tastatur, gesten, notify, wlan,
+  ersteinrichtung, taskmanager, lib: Gesten, Tastatur, WLAN, Task-Manager
+  ohne Befund. Behoben: Ersteinrichtung – der Uhr-Schritt zeigte die beim
+  Start gelesene Zeit und setzte sie beim Weiter (auch ohne Änderung):
+  die eben per WLAN (NTP) gestellte Uhr ging zurück; jetzt liest er beim
+  Betreten neu und setzt nur, wenn man die Zeit geändert hat. Taskleiste –
+  passten nicht alle Fenster, hatten die übrigen keinen Eintrag
+  (minimiert unerreichbar); jetzt wird der letzte Platz „+N“, jeder Tipp
+  holt das nächste verdeckte Fenster (reihum). Akkuanzeige 62 px (das „%“
+  von „100%“ lag unter dem Tastaturknopf). Systemmeldung – Wörter über 38
+  Zeichen (Pfade) werden geteilt, zu viele Zeilen enden mit „..“.
+  Benachrichtigungen – Plätze mit der pid belegt; Plätze beendeter
+  Meldungen werden frei (vorher konnten zwei Meldungen kurz nacheinander
+  auf demselben Platz liegen). Nachweis: Touch-Test
+  `tests/ersteinrichtung.rs` (NTP-Zeit 5.5.2031 vor dem Uhr-Schritt:
+  „Uhr stellen“ ohne Änderung lässt sie stehen, Jahr + 1 → 2032) 3 × grün;
+  `tests/taskleiste_ueberlauf.rs` (9 Fenster: 6 Einträge + „+3“, die drei
+  minimiert, „+N“ holt sie reihum zweimal, nach dem Schliessen zweier
+  wieder 7 Einträge ohne „+N“; Foto `z18_taskleiste_plus.png`);
+  `tests/notify_plaetze.rs` (zwei Meldungen sofort nacheinander, 3 Runden
+  mit Zwangsbeenden: eigene Plätze; der alte Code fiel 2 von 3 Läufen
+  durch); Einheitstest `meldung_bricht_lange_woerter_und_zeilen`.
+- [x] **Z19 Befunde aus dem Review der Kernschicht (19.12.)** – Review
+  (Subagent, nur gelesen) von `esp32/kern/src`. Behoben: 15.2 mit Versatz
+  nahe 0xFFFF_FFFF lief auf 32 Bit über (Panik im Kern = Systemabsturz);
+  65/73 mit riesigen Massen liefen bis 2^62 Mal unter der Weltsperre
+  (System eingefroren) und lasen vor dem Beschnitt – jetzt nur der
+  sichtbare Teil, alle Rechnungen ohne Überlauf; Zwischenablage höchstens
+  4 MiB zusammen und Kopien nur mit Platz im System-Heap; höchstens 4096
+  Knöpfe je Fenster; Pfade mit '\' oder ':' (Ausbruch aus der Einhängung
+  über „..\“ oder ein Laufwerk) abgelehnt; 37.1 mit Zeiger über dem
+  Fenster (x um 1 zu klein); 70.6 setzt erst die Zeit, dann den
+  Schreibschutz (vorher VERWEIGERT, Schutz trotzdem gesetzt), Ortszeit →
+  UTC auch in der Stunde vor der Umstellung; 70.2/70.3 melden bei Fehler
+  die schon geschriebenen Bytes; 70.1 meldet EOF nur am Listenende;
+  75.6 blockierendes Senden in Häppchen mit Prüfung des Programmendes
+  (vorher nicht zu beenden); 68.20 Verkleinern behält den Block; 67 ohne
+  Überlauf; Minimieren-Knopf meldet die Fensterliste sofort; Fenster
+  ziehen mit Skin höher als der Schirm ohne Panik; Skin-Bitmap-Masse
+  geprüft; Update: übergrosse Versionsstellen bleiben an ihrem Platz,
+  SHA-256 genau 64 Hex-Ziffern, kein Warten auf einen laufenden Download
+  im Kern-Abschnitt; Ton-Ring: Schreibstelle per compare_exchange.
+  Nachweis: `kern/tests/kern_grenzen.rs` (15.2, 65/73 in < 1 s, 8 × 1 MiB
+  → ≤ 4 Einträge, 5000 Knöpfe → 4096, 37.1, 68.20, 67, Minimieren) und
+  `kern/tests/netz_senden_abbruch.rs` (Gegenstelle liest nicht →
+  Zwangsbeenden beendet den Sender) je 3 × grün; `tests/datei.rs`
+  erweitert (EOF, „..\“, Laufwerk, 70.6 mit Datum auf geschützter Datei);
+  Einheitstests `riesige_masse_nur_sichtbarer_teil`, Sommerzeit
+  (`utc_aus_lokal`), Versionen und SHA-256. Gegenprobe ohne die Fixes:
+  alle neuen Prüfungen schlagen fehl (Sender „Verwaist“, 5002 Knöpfe,
+  8 Einträge, x 0x4b → 0x4a, Laufwerkspfad gelesen …). Nicht eigens
+  geprüft (kein voller Speicher am PC): Bytezahl bei teilweisem
+  Schreiben.
+  Boards (19.12.): beide mit diesem Stand geflasht (normale Firmware);
+  Start bis „Desktop bereit“ 521 ms (Waveshare) bzw. 509 ms (Guition),
+  kein Autopilot, keine Panik im Startprotokoll.
+- [x] **Z20 Befunde aus dem Review des PDF-Betrachters (19.12.)** – Review
+  (Subagent, nur gelesen) von `pdf.rs`, `pdf_schrift.rs`, `pdf_ccitt.rs`,
+  `pdfbetrachter.rs`. Behoben: Zeichnen ohne Zeitgrenze (lauter
+  ganzseitige Füllungen, Formulare, die sich vervielfachen, liessen den
+  Betrachter ohne Ende rechnen) → 30 s je Seite, danach wird das Fertige
+  gezeigt und der Titel sagt „incomplete/unvollständig“ (auch bei
+  2 Mio. Operatoren, zu grossem oder unlesbarem Inhalt); Formular, das
+  sich selbst aufruft, nur einmal je Kette; Operanden ohne Operator,
+  Felder (höchstens 70 000 Elemente), Pfadpunkte (60 000), Textstücke
+  (20 000), Text je `Tj` (64 KB), Seiteninhalt (Entpackgrenze) und
+  Strichmuster (Punkte) begrenzt; `Tj`/`TJ` ohne Kopie; Schriften je Seite
+  nur einmal geladen (Rc, höchstens 16), XObject-Wörterbuch je Inhalt nur
+  einmal aufgelöst; `bfchar` höchstens 70 000 Einträge; Indexed-Tabelle
+  ≤ 256×32, DeviceN ≤ 32 Farbstoffe, Bildzeile ohne Überlauf auf 32 Bit;
+  ASCII85 begrenzt und mit Vorspann `<~`; Querverweis auf ein anderes
+  Objekt gilt nicht mehr, Wurzel/Seiten nicht gefunden → einmal aus den
+  Objekten neu aufbauen; Ressourcen je Seite als Verweis statt tiefer
+  Kopie, Kästen ohne Fläche ignoriert, über 5000 Seiten „5000+“ im Titel;
+  `s`, `b`, `b*` schliessen den Pfad vor dem Strich; TrueType/CFF-Glyphen
+  höchstens 50 000 Punkte (auch über Teilglyphen); FDSelect Format 3 nur
+  mit aufsteigenden Bereichen; Zoom an der Speichergrenze zeichnet nicht
+  bei jedem Tipp neu.
+  Bewusst nicht geändert: freie xref-Einträge bleiben überschreibbar
+  (Hybrid-Dateien mit XRefStm markieren Objekte in Objektströmen in der
+  Tabelle als frei); Type 1 ohne /Encoding bleibt WinAnsi (viele Dateien
+  schreiben WinAnsi-Bytes ohne /Encoding, Umlaute fielen sonst weg);
+  Wischen nach einem Zeichenfehler (Knöpfe blättern weiter, am PC kein per
+  Touch auslösbarer Zeichenfehler); `xref_suchen` ohne Zeitgrenze (nur
+  kaputte Riesendateien, endet von selbst), cmap Format 12 linear und
+  kein Zwischenspeicher für Formulare/Bilder (fängt die Zeitgrenze ab).
+  Nachweis: 7 neue Einheitstests (`cargo test --release --lib z20`) grün,
+  ohne die Fixes schlagen alle 7 fehl; Touch-Test `pdfbetrachter`
+  erweitert (präparierte Seite → „incomplete“, rote Fläche sichtbar,
+  Bild `z20_pdf_gekuerzt.png`; „+“ an der Speichergrenze zeichnet nicht
+  neu, „−“ geht weiter), ohne Hinweis bzw. ohne Zoomgrenze schlägt er
+  fehl. Voller Testlauf (`alle_tests.sh`): FEHLER=0 (64 desktop 158 ok,
+  i686 netsurf 63 ok …); geänderte Erwartungsbilder nur in der Uhr.
+- [x] **Z21 Befunde aus den Reviews von kolibri-Bibliotheken, Spielen und Firmware (19.12.)** – Reviews
+  (Subagenten, nur gelesen) von `kolibri` (Dekoder, boxlib, libini,
+  libimg, Dialog), den Spielen (Doom, Quake, Würfelwelt, Pudding-Panik)
+  und der Firmware. Behoben:
+  Dekoder – GIF: Einzelbilder nur im sichtbaren Teil der Leinwand, alle
+  Bilder zusammen höchstens ein Drittel des freien Speichers (max. 32 MB),
+  ungeprüfte Grafik-Erweiterung am Dateiende, Füllbytes nach vorhandenen
+  Bildern; PNG: IHDR nur einmal und als erster Block, Nullen nach dem Bild
+  werden nicht mehr entpackt; JPEG: zweites SOF abgelehnt, höchstens 100
+  Scans, abgeschnittene progressive Bilder zeigen das Vorhandene,
+  Baseline mit getrennten Scans je Komponente (auch Graustufen mit
+  Abtastung 2×2), CMYK/YCCK mit Adobe-Marker in richtigen Farben.
+  boxlib: Cursor/Auswahl hinter dem Text (C-Programm kürzt `size`),
+  ungültiges UTF-8 (Rücktaste, Abschneiden), Auswahl im cp866-Feld,
+  Fortschrittsbalken mit min > max, Rollbalken ab 2^31. libini: „fehlt“
+  nur bei „nicht gefunden“ (unlesbare Datei wird nicht aus leerem Inhalt
+  neu gebaut), höchstens 256 KB, halbe `.neu` ohne Prüfzeile gilt nicht,
+  Schlüssel, die sich nie wiederfinden liessen, abgelehnt, Zeilenumbrüche
+  im Wert zu Leerzeichen. libimg: Mischen auf 8-Bit-Ziel, Masse begrenzt,
+  `img_convert`/`img_scale` legen das Ergebnis in `dst` ab (vorher
+  freigegeben). Dateidialog: Namensfeld UTF-8 (Umlaute).
+  Spiele – Quake: „New Game“ im laufenden Spiel fragt in einem eigenen
+  Menü nach (vorher Endlosschleife in `SCR_ModalMessage`), Einstellungen
+  aus dem Optionsmenü werden beim Beenden gesichert und beim Start nicht
+  mehr überschrieben; Doom: Lauftempo hängt nicht mehr am Maus-Regler und
+  gilt in jedem nachgeholten Tic, abgeschnittene WAD wird erkannt
+  (Verzeichnis und Lumps), Speichertest nur in Plätzen 6/7 und danach
+  weggeräumt, Release-Bau lehnt `DOOM_*` ab; Würfelwelt: Spielstand über
+  `.neu`/`.alt` (Strom weg beim Speichern), kaputte Werte laden nicht;
+  Pudding-Panik: Pause per zweitem Finger, auch mit dem Daumen auf dem
+  Knüppel; Messläufe rufen `beenden()` nicht (schrieb Doom-Einstellungen).
+  Firmware – Rückkehr aus Doom/Quake: gemerkter OS-Platz gilt auch nach
+  abgebrochenem Start (vorher Neustart-Schleife bzw. stiller Rückfall auf
+  die alte Version), frisch installiertes Update wird vorgemerkt, ohne
+  OS-Platz kein Neustart in dieselbe Fehlerschleife; Touch: Freigabe auch
+  bei I2C-Fehlern, Finger behalten ihren Platz (GT911-Kennung); USB-Serial
+  wartet nicht mehr, wenn niemand liest; WLAN: „verbindet“ höchstens 45 s,
+  nur die eigene Abmeldung (Grund 8) wird verschluckt, SSIDs, die kein
+  UTF-8 sind, verbinden mit den echten Bytes; SD: zweiter Versuch nur ohne
+  LDO-Kanal (vorher doppelte Wartezeit ohne Karte); JPEG-Sperre atomar
+  angelegt; Update: zu grosse Antwort wird gemeldet bzw. mit 512 KB
+  geholt, OTA löscht stückweise (Flash-Sperre nicht 10–30 s am Stück);
+  NVS-Griffe werden geschlossen, neu angelegter NVS-Bereich wird im
+  Desktop gemeldet.
+  Bewusst nicht geändert: Neustart bei SDIO-Ausfall des C6 (ohne ihn
+  liefe die Lese-Task von esp_hosted 3.1.0 bei totem C6 ohne Pause weiter,
+  einen Wiederaufbau ohne Neustart bietet die Komponente nicht); Wachhund
+  startet bei hängender Anzeige nicht neu (Programme rechnen im Bildtakt
+  bis 30 s, z. B. PDF-Seiten – ein Fehlauslöser verlöre offene Daten);
+  NVS-Bereich wird bei vollem Speicher/neuem Format weiter neu angelegt
+  (ohne ihn kein WLAN, keine Einstellungen, kein Programmplatz), jetzt mit
+  Hinweis; SSIDs mit Nullbyte; SD-Einhängen bleibt vor dem ersten Bild.
+  Nachweis: neue Tests `kolibri/tests/dekoder_grenzen.rs` (8, auch
+  i686), `libimg_grenzen.rs` (i686), erweitert `libini.rs`,
+  `boxlib_umlaute.rs`, Testbild `jpg_cmyk` (mit Schwarzanteil, Vergleich
+  mit Pillow); `kern` `sicher` (Abbruch an jeder Stelle), Würfelwelt
+  `z21_kaputter_spielstand…`, Pudding `finger_behalten_ihren_platz` und
+  `touch_only_play` (zweiter Finger pausiert), Doom
+  `z21_abgeschnittene_wad…`, Lauftempo bei Maus-Regler 0 und 9 im
+  Touch-Test, `doom/tests/speichertest.rs` (mit `DOOM_SPEICHERTEST=1`),
+  Quake `tests/neues_spiel.rs` und `tests/einstellungen.rs` (zweiter Start
+  als eigener Prozess). Gegenprobe ohne den jeweiligen Fix: alle 20 Fälle
+  schlagen fehl (GIF auf i686 mit Kapazitätsüberlauf, PNG-Nullen 0,1 s
+  statt < 40 ms, Quake mit alter `menu.c` bricht ab, Doom-Tempo [0, 50],
+  Speichertest überschreibt Platz 0 …). Firmware (alle drei Abbilder)
+  baut für beide Boards (OS Waveshare 5 884 688, Guition 5 887 968 Byte);
+  dabei gefunden: `wad_gueltig` lag im Crate `doom`, das das OS-Abbild
+  nicht hat → nach `konsole::spieldaten` verschoben; `sys_null.c` brauchte
+  die Deklaration von `Host_WriteConfiguration` (GCC). Beide Boards
+  geflasht (normale Firmware, 19:42/19:47): „Desktop bereit“ nach 502 bzw.
+  509 ms, kein Autopilot, keine Panik.
+
+- [x] **Z22 UI-Verbesserungen, Runde 1 und 2 (19.12.)** – aus der Durchsicht
+  der Bildschirmfotos (Nutzer 11:35: „Mache auch UI-Verbesserungen“):
+  Blätterknöpfe in Aufgabenmanager, App-Store und WLAN-Liste mit
+  gezeichneten Dreiecken statt der Textzeichen „^“/„v“ (`desktop::pfeil`);
+  Aufgabenmanager mit 30 px hohen Zeilen (5 statt 6) und lesbarem
+  inaktivem „Beenden“ (grau auf hellgrau statt weiss auf 0xB0A8A8);
+  Ordner im Startmenü (Spiele, Mehr Programme, System) mit Pfeil nach
+  rechts (`desktop::pfeil_rechts`); Minenfeld und Vier in einer Reihe mit
+  dunkleren Hinweistexten und grauen statt weisser Wahlknöpfe; Musik mit
+  14 px hohem Fortschrittsbalken mit Rand und dunklerer Gesamtlänge;
+  App-Store mit grünem Punkt vor „installiert“ und rotem „Entfernen“.
+  Nachweis: Erwartungsbilder a6_*, d1/p5/s0_menue, p1b_de_menue, d3_*,
+  w3_*, w6_wlan_aus_leiste, minenfeld, vier, a5_* erneuert und einzeln
+  angesehen (nur die beabsichtigten Stellen und die Uhr geändert); die
+  Touch-Tests (Aufgabenmanager tippt Zeilen über `ZEILE_H`, App-Store,
+  WLAN blättern, Startmenü-Ordner) laufen unverändert durch.
+  Bewusst nicht: Taskleiste (Vorschlag 4/11, ändert fast alle ~150
+  Bilder), Notizen mit Tastatur (10, Programmlogik), Browser-Leiste (15,
+  NetSurf-C-Code) – später eigene Punkte.
+
+- [x] **Z23 UI-Runde 3 und Tastatur nach „Weg“ (19.12.)** – Datum und Zeit:
+  die Werte zwischen „+“ und „−“ stehen in weissen Feldern mit Rahmen
+  (p3_zeit, w3b_zeit*); Solitär: deutscher Knopf „Rückgängig“ statt
+  „Zurück“ (war Rückgängig, nicht Schliessen – der Vorschlag 7 hatte das
+  verwechselt; in Malen passt „Rückgängig“ nicht in 57 px, bleibt
+  „Zurück“). Dabei gefunden und behoben: Nach „Weg“ auf der
+  Bildschirmtastatur kam sie beim erneuten Antippen des Textfelds nicht
+  wieder (Notizen, boxlib-Felder wie Umbenennen im Dateimanager,
+  Konsole), weil der Fokus schon gesetzt war und `textfeld_fokus(true)`
+  das manuelle Ausblenden nicht aufhebt (darf es nicht: boxlib meldet den
+  Fokus bei jedem Neuzeichnen). Neu `sys::textfeld_angetippt()` für echte
+  Tipps; Tastaturname `"weg"` in `tastatur::sondertaste`. Nachweis:
+  `tests/notizen.rs` und `tests/dateimanager.rs` blenden per Touch mit
+  „Weg“ aus und tippen ins Feld – Tastatur wieder da; Gegenprobe ohne den
+  Aufruf: „Zeitüberschreitung: Tastatur nach Tipp ins Feld wieder da“
+  (Notizen ebenso vor dem Fix). Browser (NetSurf meldet den Fokus bei jeder
+  Schreibmarke) bewusst unverändert, sonst käme die Tastatur nach „Weg“ bei
+  jeder Schreibmarke zurück.
+  Bewusst nicht: Sudoku mit 28-px-Zellen (Vorschlag 12) – das Feld endet
+  schon bei Bildschirm-y ≈ 294 von ≈ 304, 9 × 28 px passen nicht;
+  Notizen mit mehr sichtbaren Zeilen beim Tippen (10) – die Tastatur legt
+  sich nur unter ein Feld oberhalb y 127 bzw. über eines unterhalb y 233,
+  mehr Zeilen bräuchten einen eigenen Schreibmodus ohne Knopfleiste
+  (eigener Punkt, später).
+  Voller Lauf `alle_tests.sh`: FEHLER=0 (20.12.). Im ersten Lauf schlug
+  `taskleiste_ueberlauf` einmal fehl (Knöpfe nach dem Minimieren noch
+  nicht neu aufgebaut, „+N“ sofort gelesen); der Test wartet jetzt darauf,
+  5 Einzelläufe davor grün. Firmware Waveshare 5 887 136, Guition
+  5 890 416 Bytes.
+- [x] **Z24 Befunde aus dem Review der Browser-Anbindung (19./20.12.)** –
+  18 Befunde zu c/abruf.c, c/transport_esp.c, c/transport_pc.c,
+  c/ohne_js.c, c/tabs.c, c/download.c, c/lesezeichen.c, src/lib.rs, alle
+  behoben: Iframe sprengt die JS-Grenze → nur sein JavaScript aus, kein
+  Neuladen des Iframe-Fensters (1); nach dem Ende des Browsers die Abrufe
+  der Sitzung verwerfen (2); abgebrochene Abrufe nicht mehr starten (3),
+  Startfehler meldet einen Fehler statt endlos „Lädt …“ (9); POST ohne
+  Körperkopie nicht absenden (4); Cookie-Zeile höchstens 8000 Zeichen,
+  Sendepuffer 16 KB (5); Verlauf und Cookies atomar über „.neu“ und nach
+  dem Laden höchstens jede Minute gesichert (6); Mindestrate beim Lesen
+  (4 KB je 60 s Lesezeit) und eben unerreichbare Rechner (DNS/TCP, gleicher
+  Port) 10 s sofort abgelehnt (7); mitten im Chunk geschlossene Antwort
+  gilt als Fehler (8); kein „fertig“ nach Abbruch (10); HTML-Menge je
+  Adresse (8 Einträge) (11); multipart-Teilkopf stückweise, Namen maskiert
+  (12); `NS_DATEN_ORDNER` ohne `--daten=` gelöscht (13); Zwischenablage
+  höchstens 256 KB mit Heap-Prüfung, Kern `sys::ablage_text_laenge` (14);
+  höchstens 5 Tabs auch für target=_blank/window.open – NetSurf öffnet den
+  Link dann im eigenen Tab (15); Downloads höchstens 1 GB, Abbruch beim
+  Schliessen des Tabs, Grund bleibt stehen (16); `next` nach dem
+  Verarbeiten neu gelesen (17); Zeiger vor dem Freigeben genullt (18).
+  Review-Subagent über den Diff: 1 mittlerer Befund (voller Speicher –
+  abgeschnittene .neu-Datei hätte die gute ersetzt; jetzt nur mit
+  Zeilenende am Schluss und 16 KB frei, `esp32os_fat_info`) und 6 kleine
+  (Leck bei ganz weggekürzter Cookie-Zeile, schnelles Scheitern auch nach
+  TLS-Fehler, Knopf „Ohne JS“ beim Iframe, Kommentar Tab-Grenze,
+  Zwischenablage-Länge nach der Umwandlung, doppeltes Löschen beim
+  Download), alle behoben. Nachweis: neue Tests in src/lib.rs
+  (abruf_startfehler_meldet_fehler, cookie_zeile_begrenzt,
+  multipart_namen, iframe_js_speicher_ohne_neuladen,
+  html_menge_je_adresse, ablage_begrenzt, tabs_grenze_blank,
+  download_grenze, daten_zwischendurch_gesichert, daten_voll_alte_bleibt),
+  64 Bit und i686 grün; 12 Gegenproben (Fix entfernt → Test scheitert)
+  alle wie erwartet. Nur am Board (2, 7, 8, 18): Firmware baut ohne
+  Warnungen, Waveshare 5 892 368, Guition 5 895 520 Bytes. Voller Lauf
+  `alle_tests.sh`: FEHLER=0 (netsurf 64 Bit 63, i686 73 Tests).
+- [x] **Z25 Robustheit der JavaScript-Anbindung (20.12.)** – Prüfung von
+  c/js_quickjs.c und c/neu_layout.c, 14 Punkte plus ein neu gefundener
+  Fehler, alle behoben: Attribute nur an Elementen (1); Box-Zeiger
+  entfernter Knoten vor dem Freigeben des alten Baums gelöscht (2);
+  replaceChild ohne alten Knoten → TypeError (3); iframe-Fenster nur bei
+  gleicher Anzahl umgehängt (4); Promise-Aufträge in Runden (höchstens
+  500 ms am Stück bzw. bis zur Zeitgrenze, Rest geplant) (5);
+  Zeichenkette bei fehlendem Knoten freigegeben (6); Auswahlliste nur
+  nachgezogen, wenn NetSurfs Liste noch auf die Optionen im DOM zeigt
+  (Zeigervergleich) (7); Felder der Formulare nach gescheitertem Umbau
+  nicht mehr mit Box im freigegebenen Teilbaum (8); voller
+  Hüllen-Tabelle ohne Leck (9); Wiedereintritt über `__ns_proto` gibt
+  dieselbe Hülle (10); ohne Vorspann keine Laufzeit, Seite ohne
+  JavaScript (11); Kodierungswechsel verwirft die Laufzeit des ersten
+  Durchgangs (12, build.rs html.c); Speicherfehler in zu_dom als
+  Ausnahme (13); localStorage-Datei mit Herkunft im Kopf, gleicher
+  Streuwert → nächster Platz (14). Neu gefunden: eine Auswahlliste in
+  einem Formular bekam bei jedem Neu-Layout ihre Optionen erneut
+  angehängt (NetSurf verwendet das Feld weiter) – alte Liste wird jetzt
+  abgetrennt, auch für ausgeblendete Listen; box_select gibt Felder eines
+  Formulars nicht mehr frei (build.rs, `ns_auswahl_aufgeben`).
+  Review-Subagent über den Diff: 1 hoher Befund (ausgeblendete Listen
+  weiter doppelt), 3 mittlere (Optionsknoten mitten im Umbau entfernt,
+  gescheiterter Vorspann je Element neu versucht, leere Liste mit altem
+  Text) und 2 kleine (Rest der Aufträge ohne weiteres Ereignis nie,
+  localStorage-Plätze nur bis zur ersten Lücke), alle behoben. Nachweis:
+  neue Tests in src/lib.rs (javascript_dom_robust,
+  javascript_huelle_wiedereintritt, javascript_auftraege_zeitgrenze,
+  javascript_auftraege_runden, javascript_box_nach_entfernen,
+  javascript_localstorage_herkunft, javascript_kodierungswechsel,
+  javascript_vorspann_fehler, javascript_auswahl_formular_neu_layout,
+  javascript_auswahl_formular_versteckt,
+  javascript_auswahl_optionen_ersetzt), 64 Bit grün; Gegenproben (Fix
+  entfernt → Test scheitert) für 1/3, 2, 5, 10, 11, 12, 14 und beide
+  Auswahllisten-Fehler wie erwartet. Nur im Code belegt (kein PC-Test
+  möglich bzw. Speicherfehler am PC unsichtbar): 4, 6, 7, 8, 9, 13 –
+  javascript_auswahl_optionen_ersetzt durchläuft 7, besteht aber auch
+  ohne den Fix. Firmware baut ohne Warnungen in den geänderten Dateien,
+  Waveshare 5 896 032, Guition 5 899 312 Bytes. Voller Lauf
+  `alle_tests.sh`: FEHLER=0 (netsurf 64 Bit 74, i686 84 Tests).
+
+- [x] **Z26 UI-Runde 4: Malen, Notizen-Schreibmodus, Taskleiste (20.12.)** –
+  die drei offenen Vorschläge aus der UI-Durchsicht (5, 10, 4/11).
+  Malen (5): die gewählte Farbe hat einen kräftigen blauen Rahmen um das
+  ganze Feld (vorher ein kleines Quadrat innen); der Stärke-Knopf zeigt
+  statt „Mittel“ einen Musterstrich in Dicke und Farbe des Pinsels
+  (Radierer grau). Notizen (10): solange die Bildschirmtastatur offen ist,
+  gilt ein Schreibmodus – Text oben mit drei Zeilen (vorher nur die Zeile
+  der Schreibmarke), keine Liste, „Neu“/„Speichern“ klein links; als Feld
+  meldet das Programm den ganzen Textbereich, die Tastatur steht fest
+  darunter. Nach „Weg“ (oder über die Taskleiste) kommt die volle Ansicht
+  zurück: mit Textfokus prüft das Programm alle 0,2 s, ob die Tastatur
+  noch so steht wie gezeichnet (das Ein-/Ausblenden meldet sich nicht).
+  Taskleiste (4/11): WLAN-Knopf 36 statt 32 px; schmale Einträge (unter
+  80 px, ab etwa 7 Fenstern) zeigen das Programmsymbol (20 px, im eigenen
+  Heap) und die ersten Buchstaben statt „Cal..“/„Cal..“; der aktive
+  Eintrag ist heller (0x7E93C0) mit weissem Streifen unten, minimierte
+  haben gedämpfte Schrift.
+  Nachweis: `malen.png`, `malen_fuellen.png` (Rahmen, Musterstrich rot
+  bzw. blau); `a1_getippt` (beide Zeilen über der Tastatur, Test prüft:
+  Tastatur beginnt nicht über dem gemeldeten Textbereich),
+  `a1_tastatur_weg` (neu: nach „Weg“ wieder Liste und volle Ansicht –
+  ohne die Prüfung alle 0,2 s blieb der Schreibmodus stehen und der Tipp
+  in den Text ging ins Leere: „Zeitüberschreitung: Tastatur nach erneutem
+  Antippen wieder da“); `z18_taskleiste_plus` (Symbole + 2 Buchstaben),
+  `w3_liste` (aktiver Eintrag mit Streifen, WLAN-Anzeige). Übrige
+  geänderte Bilder (144) nur in der Taskleiste bzw. Uhr/Zeit geändert,
+  per Pixelvergleich geprüft, Stichproben angesehen. Voller Lauf
+  `alle_tests.sh`: FEHLER=0. Firmware Waveshare 5 896 832, Guition
+  5 900 096 Bytes.
+
+- [x] **Z27 Browser-Werkzeugleiste 40 px (Vorschlag 15, 20.12.)** – die
+  Leiste war mit 30 px die kleinste Tippfläche im System (Symbole 22–26 px
+  hoch). Jetzt `fb_toolbar_size` 40 (gesetzt nach `nsoption_commandline`),
+  Knöpfe damit 36 px hoch. `fbtk/bitmap.c` als geprüfte Kopie
+  (`fbtk_bitmap.c`): ein Bild wurde bisher auf die ganze Knopffläche
+  gestreckt, jetzt steht es in Originalgrösse mittig (gleich grosse
+  Flächen wie Rollbalkenpfeile unverändert). Text in Knöpfen und
+  Adressleiste war schon senkrecht mittig (interne Schrift). Die
+  Seitenfläche beginnt bei y 40 statt 30: PC-Tests mit Seitenkoordinaten
+  um 10 px verschoben (Tipps, Pixelprüfungen, Menüzeilen, Bildausschnitt
+  ohne Leiste 42 statt 32, Maske der Adresszeile y 3–37).
+  Nachweis: erster Lauf nach der Änderung: 4 Tests rot (bilder_jpeg_png,
+  zwei Formular-Auswahllisten, lesezeichen_verlauf_adressleiste – alle
+  mit festen Koordinaten), nach dem Verschieben 74/74 grün;
+  `b1_pc_seite`, `b8_pc_tabs` (Leiste 40 px, Symbole mittig). Voller Lauf FEHLER=0
+  (netsurf 64 Bit 74, i686 84). Firmware Waveshare 5 896 960, Guition
+  5 900 096 Bytes, ohne Warnungen in den geänderten Dateien.
+
+- [x] **Z28 Review-Befunde zu Z26/Z27 (20.12.)** – Review-Subagent über
+  den Diff 4d5e686..f58c26e: kein hoher Befund. Behoben: (1) Notizen-
+  Schreibmodus nur mit dem eigenen Textfokus (vorher genügte das eigene
+  `fokus`: nahm der Browser den Fokus, sprang Notizen im Hintergrund in
+  den Schreibmodus); (2) Tastendruck nach einem Moduswechsel zeichnet das
+  ganze Fenster statt nur den Text (sonst gemischtes Bild); (3) nach
+  Ereignis 1 auch die Feldlage melden. Test-Hilfe `leistenpunkte` misst
+  in der Mitte der Meldungsleiste (y 50, vorher die Randzeile 40).
+  Zwischenspeicher für die 20-px-Symbole der Taskleiste: nachgeholt in Z30.
+  Nachweis: `tests/notizen.rs` und die Meldungsleisten-Tests grün; voller
+  Lauf `alle_tests.sh` FEHLER=0; Firmware beider Boards gebaut.
+
+- [x] **Z29 Rechner zeigt die laufende Rechnung (20.12.)** – links in der
+  Anzeige steht klein die ausstehende Rechenart („12 ×“), nach „=“ die
+  ganze Rechnung („12 × 3,5 =“) bis zur nächsten Taste; bei Fehler nichts;
+  nur wenn sie neben die Zahl passt. Nachweis: Test `vorgang_zeile`
+  (Rechenart, zweite Zahl, „=“, neue Zahl, Division durch 0, Wechsel der
+  Rechenart), `a2_rechner.png` zeigt „12 × 3,5 =“ neben „42“. Voller Lauf
+  FEHLER=0; Firmware Waveshare 5 898 688, Guition 5 901 840 Bytes.
+
+- [x] **Z30 Symbole der Taskleiste zwischengespeichert (20.12.)** – aus dem
+  Review zu Z26 (niedrig): schmale Einträge entpackten und skalierten ihr
+  20-px-Symbol bei jedem Neuzeichnen. Jetzt hält die Taskleiste die
+  entpackten Symbole in ihrem eigenen Heap (höchstens eines je Programm,
+  1,6 KB, kein System-Heap). Nachweis: `taskleiste_ueberlauf` grün
+  (Bild unverändert). Voller Lauf FEHLER=0 (auch Lecktest
+  i686); Firmware Waveshare 5 898 944, Guition 5 902 096 Bytes.
+
+- [x] **Z31 Kalenderwochen im Kalender (20.12.)** – links eine Spalte
+  „KW“/„Wk“ mit der ISO-8601-Woche je Zeile (Woche ab Montag, Woche 1
+  enthält den ersten Donnerstag); Tageszellen 48 statt 54 px breit (nur
+  Anzeige, keine Tippflächen). Nachweis: Test `kalenderwochen`
+  (20./21.12.2026 = 51/52, 1.1.2027 = 53, 30.12.2024 = 1, 3.1.2021 = 53),
+  Bilder `a4_dezember` (49–53), `a4_januar` (53, 1–4), `a4_november`. Voller
+  Lauf FEHLER=0; Firmware Waveshare 5 900 752, Guition 5 904 016 Bytes.
+
+- [x] **Z32 Laufzeit im Info-Fenster (20.12.)** – „Läuft seit 2 h 05 min“
+  (ab einem Tag „1 Tag 3 h“) unter den bisherigen Zeilen, beim Zeichnen
+  bestimmt. Nachweis: Test `laufzeit` (Minuten, Stunden, Tage, sprach-
+  neutral geprüft), `d1_info.png`/`.fnv` erneuert („Running for 0 min“). Voller
+  Lauf FEHLER=0; Firmware Waveshare 5 902 736, Guition 5 906 000 Bytes.
+
+- [x] **Z33 Musik: Zufall und Wiederholen (20.12.)** – zwei Schalter unter
+  den grossen Knöpfen: „Zufall“ mischt die Reihenfolge (laufender Titel
+  vorn, jeder Titel genau einmal; nach dem letzten mit „Wdh. alle“ neu
+  gemischt), „Wdh.“ schaltet aus → alle → Titel. Vor/Zurück folgen der
+  Reihenfolge und laufen um; das Ende eines Titels folgt ihr (ohne
+  Wiederholen endet die Wiedergabe nach dem letzten). Meldungen stehen
+  mit Titeln unter den Schaltern. Nachweis: Test `reihenfolge`
+  (Nachbarn, Umlauf, Mischen ist Permutation mit laufendem Titel vorn);
+  Touch-Test `musik_spielt_pause_weiter_naechster` erweitert: „Wdh. alle“
+  spielt nach Titel 2 wieder Titel 1, „Wdh. Titel“ beginnt Titel 1 von
+  vorn, Zufall an/aus über die Schalter; Bild `a5_zufall`. Voller Lauf
+  FEHLER=0; Firmware Waveshare 5 907 536, Guition 5 910 800 Bytes.
+
+- [x] **Z34 Minenfeld: Bestzeit (20.12.)** – die kürzeste Zeit eines
+  gewonnenen Spiels bleibt in den Einstellungen (`best_minefield`,
+  mindestens 1 s) und steht als „Bestzeit 42 s“ in der Leiste; ein neuer
+  Rekord zeigt „Neue Bestzeit!“. Nachweis: Touch-Test
+  `minenfeld_gewinnen_bestzeit` (feste Saat, alle Felder ohne Mine
+  angetippt → gewonnen, Wert in der ini, bleibt nach „Neues Spiel“),
+  Bild `minenfeld_bestzeit.png`; `minenfeld.png` unverändert bis auf die
+  engere Zeilenhöhe der Leiste. Voller Lauf FEHLER=0; Firmware
+  Waveshare 5 908 912, Guition 5 912 176 Bytes.
+
+- [x] **Z35 Uhr der Taskleiste öffnet den Kalender (20.12.)** – kurzer
+  Tipp auf die Uhr startet den Kalender; ist er schon offen (auch
+  minimiert), kommt dasselbe Fenster nach vorne. Langer Druck bleibt
+  Bildschirmfoto (P6). Nachweis: Touch-Test `bildschirmfoto_per_uhr_und_menue`
+  erweitert (Tipp → ein Kalender, kein Bildschirmfoto; minimiert, Tipp →
+  wieder vorne und aktiv, weiter genau ein Kalender). Voller Lauf FEHLER=0;
+  Firmware Waveshare 5 910 448, Guition 5 913 712 Bytes.
+
+- [x] **Z36 Minenfeld: Fahnen nach dem Sieg (20.12.)** – ist ein Spiel
+  gewonnen, tragen alle Minen eine Fahne (Leiste „Minen 0“). Nachweis:
+  Test `gewonnen_setzt_fahnen` (Fahnen genau auf den Minen), Touch-Test
+  `minenfeld_gewinnen_bestzeit` prüft „Fahnen 18“, Bild
+  `minenfeld_bestzeit.png` erneuert. Nebenbei: NetSurf-Test `zwischenspeicher_grenze`
+  lief im Gesamtlauf (i686, Volllast) einmal rot – 6 s reichten nicht für
+  alle sechs Seiten; Laufzeit auf 12 s, einzeln und im Gesamtlauf grün. Voller
+  Lauf FEHLER=0; Firmware Waveshare 5 910 576, Guition 5 913 712 Bytes.
+
+- [x] **Z37 Befunde aus dem Review von Z29–Z36 (20.12.)** – Review-Subagent
+  (nur Diff gegen PLAN und Abschnitt 9): nichts Hohes, behoben:
+  Musik – mit Zufall vor dem ersten Titel startet „Spielen“/„Vor“ beim
+  ersten der Reihenfolge (vorher Titel 0, dahinter Gemischtes übersprungen),
+  Antippen eines Titels mischt ab ihm neu; „Wdh. alle“ mit Zufall mischt
+  so, dass der eben gelaufene Titel nicht gleich wieder kommt; ein Titel
+  unter 1 s (defekt) wird nie wiederholt (vorher endlos). Info – Laufzeit
+  aus `zeit_ns` (u64; die u32-Hundertstel liefen nach 497 Tagen über).
+  Uhr-Tipp – Kalender am Programm erkannt, nicht am Titel (nach
+  Sprachwechsel öffnete sich ein zweiter). Tests: `nach_dem_ende`
+  (Wiederholen, Neu-Mischen, defekte Titel), `laufzeit` mit 600 Tagen,
+  `bildschirmfoto_per_uhr_und_menue` mit Sprachwechsel vor dem zweiten
+  Tipp (weiter genau ein Kalender), `minenfeld_gewinnen_bestzeit` prüft
+  „Rekord“ und gewinnt dasselbe Spiel danach langsamer (Bestzeit und ini
+  bleiben). Voller Lauf FEHLER=0; Firmware Waveshare 5 914 000, Guition 5 917 152 Bytes.
+
+- [x] **Z38 Dateimanager: freier Speicher (20.12.)** – oben neben der Zahl
+  der Objekte steht der freie Speicher des Geräts („3 objects, 14.8 GB
+  free“, Format wie Einstellungen → Speicher), bestimmt bei jedem Neulesen
+  (Ordnerwechsel, jede Änderung), nicht bei jedem Zeichnen; ohne Angabe
+  des Geräts wie bisher nur die Zahl. Nachweis: Touch-Test
+  `dateimanager_per_touch` mit festen Werten je Gerät (SD „14.8 GB free“,
+  nach Tipp auf „Internal“ „0 objects, 3072 KB free“), Bilder `p1_liste`,
+  `p1_kontextmenue`, `p1_ergebnis`. Voller Lauf FEHLER=0; Firmware
+  Waveshare 5 914 400, Guition 5 917 664 Bytes.
+
+- [x] **Z39 Sudoku: Zurück (20.12.)** – „Zurück“ neben „Löschen“ (die Zeile
+  ist geteilt) nimmt Einträge der Reihe nach zurück (Ziffern, Löschen,
+  Hinweise) und wählt das Feld aus; Vorgaben bleiben fest, ein gelöstes
+  Rätsel bleibt gelöst. Nachweis: Test `zurueck_der_reihe_nach`, Touch-Test
+  `sudoku_tippen_ziffern_hinweis` erweitert (fünfmal Zurück bis zum
+  Anfangszustand, Bild wie am Anfang, danach ändert Zurück nichts mehr),
+  Bild `sudoku.png`. Voller Lauf FEHLER=0; Firmware Waveshare 5 915 312,
+  Guition 5 918 576 Bytes.
+
+- [x] **Z40 Bildbetrachter: Diashow (20.12.)** – neuer Knopf „Dias“
+  rechts unter „Fit“: alle 5 s das nächste Bild des Ordners (am Ende von
+  vorn), der Knopf wird blau „Stopp“ und beendet sie; Blättern von Hand
+  beginnt die 5 s neu, GIF-Animationen laufen weiter. Nachweis: Touch-Test
+  `bildbetrachter_per_touch` erweitert (Tipp „Dias“ → frühestens nach
+  4,5 s das nächste, dann das übernächste Bild; „Stopp“ → 6 s kein Wechsel),
+  Bild `p2_diashow` (übrige `p2_*` mit dem neuen Knopf erneuert). Voller
+  Lauf FEHLER=0; Firmware Waveshare 5 926 144, Guition 5 929 424 Bytes.
+
+- [x] **Z41 Notizen: Löschen (20.12.)** – Knopf „Löschen“ neben
+  „Speichern“ (nur bei einer gespeicherten Notiz, nicht im Schreibmodus):
+  erster Tipp färbt ihn rot und fragt in der Statuszeile nach, der zweite
+  verschiebt die Notiz in den Papierkorb des Geräts (D4; ohne Papierkorb
+  endgültig), danach eine leere neue Notiz. Nachweis: Touch-Test
+  `notizen_oeffnen_bearbeiten_speichern` erweitert (erster Tipp: Datei
+  bleibt, zweiter: Datei weg und in `ESP32-OS/Papierkorb`, Titel „neu“),
+  Bild `z41_notiz_loeschen` (`a1_*`, `z16_*` mit dem neuen Knopf erneuert).
+  Voller Lauf FEHLER=0; Firmware Waveshare 5 927 760, Guition 5 931 040 Bytes.
+
+- [x] **Z42 Wetter: Stand der Messung (20.12.)** – unter „Ort“/„Neu
+  laden“ steht, von wann die Messung ist („Stand 14:30“, Ortszeit aus
+  `current.time` von Open-Meteo); ohne Zeit in den Daten entfällt die
+  Zeile. Nachweis: Test `json_und_open_meteo` (Zeit gelesen, ohne Zeit
+  None), Touch-Test `wetter_per_touch` mit Zeit in den Prüfdaten, Bild
+  `q2_wetter` („As of 14:30“). Voller Lauf FEHLER=0; Firmware Waveshare
+  5 928 544, Guition 5 931 680 Bytes.
+
+- [x] **Z43 Zahlenschieber: Zug zurück (20.12.)** – Knopf „Zug zurück“
+  unter „Neues Spiel“ nimmt den letzten Zug zurück (Feld, Punkte, „2048
+  erreicht“; ein Schritt, wie bei diesem Spiel üblich); der Hinweis lautet
+  jetzt „Wischen oder Pfeile“. Nachweis: Test `zug_zurueck`, Touch-Test
+  `zahlenschieber_wischen` erweitert (Wisch → Zug, Tipp → Stand wie
+  vorher samt Feld, zweiter Tipp ändert nichts), Bild `zahlenschieber.png`.
+  Voller Lauf FEHLER=0; Firmware Waveshare 5 930 752, Guition 5 934 032 Bytes.
+
+- [x] **Z44 Rechner: Ergebnis kopieren (20.12.)** – ein Tipp auf die
+  Anzeige kopiert die Zahl in die Zwischenablage (unsichtbarer Knopf über
+  der Anzeige); links steht dann grün „Kopiert“ statt der laufenden
+  Rechnung. Bei „Fehler“ wird nichts kopiert. Nachweis: Touch-Test
+  `rechner_12_mal_3_5` erweitert (Tipp → Zwischenablage „205“), Bild
+  `z44_rechner_kopiert`. Voller Lauf FEHLER=0; Firmware Waveshare 5 931 680,
+  Guition 5 934 944 Bytes.
+
+- [x] **Z45 WLAN-Analyse (Nutzer 20.12.: „wifi und Bluetooth tools … wie
+  meshtastic und espargos“)** – neues Programm „WLAN-Analyse“ (Startmenü),
+  sendet selbst nichts, nutzt nur die Suche des Funkteils (neu
+  `kern::wlan::suchen_alle`: alle Funde, auch versteckte Netze und jeder
+  Zugangspunkt einzeln). Reiter „Kanäle“ (Trapez je Netz über ±2 Kanälen,
+  Höhe in dBm, Tipp: ruhigster der Kanäle 1/6/11 nach Belegung ±4 Kanäle),
+  „Liste“ (Name, Kanal, dBm, Balken, Sicherheit – unsichere rot –, Wi-Fi 6,
+  verbundenes Netz markiert, ▲/▼ ab sieben Netzen), „Verlauf“ (Signal der
+  sechs stärksten über die letzten 40 Suchen, Legende). Suche alle 5 s,
+  Knopf hält an/startet sofort neu. Farben je Netz in der Reihenfolge des
+  ersten Funds. Nachweis: Tests `kanaele_und_tipp`, `verlauf`, Touch-Test
+  `wlananalyse_per_touch` (8 simulierte Funde inkl. versteckt/doppelt,
+  Tipp 1, Liste blättern, ≥ 3 Suchen im Verlauf, Pause: 6 s keine Suche,
+  wieder an: sucht sofort), Bilder `z45_kanaele`, `z45_liste`,
+  `z45_verlauf`. Voller Lauf FEHLER=0; Firmware Waveshare 5 961 008, Guition 5 964 272
+  Bytes.
+  Board (Guition, `presse_lauf.ps1 -Szenen wlananalyse`): echte Netze
+  über ihren Kanälen, Tipp, 0 Abstürze; Fotos nur lokal (fremde
+  WLAN-Namen). Dabei gefunden und behoben: (1) gleich nach dem Start ist
+  der Funkteil noch nicht bereit – die App meldete „Kein WLAN-Chip“ und
+  gab auf; jetzt wartet sie und sucht, sobald er da ist (Touch-Test startet
+  die App vor dem Funkteil). (2) `presse_lauf.ps1` gab das Board nicht
+  weiter (baute immer für das Waveshare) – neu `-Board`; der Lauf am
+  Guition-Port wurde vor dem Aufspielen abgebrochen. Voller Lauf FEHLER=0;
+  Firmware Waveshare 5 961 024, Guition 5 964 288 Bytes (Waveshare-App-Partition
+  6 225 920 Bytes: 96 % belegt – vor grösseren Teilen wie Z47 prüfen).
+- [x] **Z46 Netzwerk-Werkzeuge (20.12.)** – Ping, Namen auflösen,
+  Geräte im eigenen Netz, offene Ports eines eigenen Geräts, Geschwindigkeit.
+  Entwurf: neues Programm `netzwerk` („Netzwerk-Werkzeuge“), Reiter
+  „Info“ (IP, Maske, Gateway, DNS, MAC, Netz, Signal, Kanal; Internet
+  erreichbar? = TCP 1.1.1.1:443 mit Zeit), „Ping“ (Ziel per Namensdialog,
+  Standard Gateway; Name → IP über `kern::netz::aufloesen`; 10 Versuche
+  TCP-Verbindungszeit auf Port 80, „abgelehnt“ zählt als erreichbar;
+  min/Mittel/max, Verlust), „Geräte“ (eigenes /24: TCP 80 mit kurzer
+  Wartezeit, abgelehnt = Gerät da; Fortschritt; gefundene Geräte dann
+  Ports 22/443/445/8080 prüfen), „Ports“ (Liste üblicher Ports eines
+  Ziels). Geräte- und Portsuche nur für private Adressen (10/8,
+  172.16/12, 192.168/16, 127/8, 169.254/16) – keine fremden Rechner.
+  lwIP-Aufrufe in `kern::geschuetzt`. Testhaken: Zusatzport und
+  Suchbereich (127.0.0.x am PC, nie das echte Netz im Test).
+  Abweichung: echter ICMP-Ping geht über `std::net` nicht (bräuchte
+  `esp_ping` in der Firmware) – TCP-Verbindungszeit als Ersatz, so
+  beschriftet. Geschwindigkeit: gibt es als „Download-Test“ (`netz_laden`).
+  Umgesetzt wie entworfen; Nachweis: Test `auswertung_und_privat`,
+  Touch-Test `netzwerk_per_touch` (eigener Dienst auf 127.0.0.1: Ping
+  10/10, Gerätesuche 127.0.0.1–3 findet genau 127.0.0.1, Antippen → Ports
+  mit dem eigenen Port offen), Bilder `z46_info`, `z46_ping`,
+  `z46_geraete`, `z46_ports`. Dabei: „…“ und „ “ fehlen in der
+  Systemschrift (Kästchen) – in WLAN-Analyse, Netzwerk und „Vier in einer
+  Reihe“ durch „...“ ersetzt. Firmware-Bau fand `AtomicU64` (RISC-V-32
+  hat keine 64-Bit-Atomics) – Testhaken auf zwei `AtomicU32`. Voller Lauf
+  FEHLER=0; Firmware Waveshare 5 978 768, Guition 5 982 032 Bytes.
+- [ ] **Z47 Meshtastic mit LoRa-Modul (Nutzer 20.12.: „LoRa-Modul an
+  Stiftleiste“)** – Planung, Pins, Modul und Protokoll in
+  `docs/development/LORA.md`. Schritte: (a) Protokoll am PC (Kopf,
+  AES-CTR mit Standardschlüssel, Kanal-Hash 0x08, Protobuf Data/User/
+  Position, Weiterleiten, Sendezeit 10 %), (b) SX1262-Treiber gegen eine
+  SPI-Nachbildung, (c) App „Meshtastic“ (Nachrichten, Knoten), (d) Funk am
+  Board – erst mit dem Modul (Nutzer kauft es).
+  **Stand 21.12. (Beta, a–c erledigt, d wartet auf das Modul):** Protokoll
+  gegen Firmware/protobufs v2.7.26 geprüft (Hilfsagent, Quellen in
+  LORA.md). Nachweise: Einheitstests `aes` (FIPS-197, SP 800-38A),
+  `mesh` (Kopf, Kanal-Hash 0x08, Protobuf, **echtes LongFast-Paket**
+  „TestingCLU1234“ entschlüsselt, CTR-Vektoren, Weiterleiten/Verzichten,
+  Knoteninfo-Antwort, 10-%-Grenze ≈ 188 × 200 Byte/h), `sx1262`
+  (Frequenzwort 869,525 MHz = 911 763 046, Sync 0x2B → 0x24/0xB4,
+  Sendezeit nach AN1200.13); Touch-Test `tests/meshtastic.rs` gegen die
+  Nachbildung (ohne Modul → Hinweis mit Verdrahtung, „Erneut prüfen“,
+  Knoteninfo mit SF11/250 kHz/4/5/Präambel 16/22 dBm, drei Weiterleitungen
+  mit hop_limit − 1 und relay 0x56, Nachricht über die Bildschirmtastatur,
+  „weitergeleitet“, Name ändern, beim Schliessen SetSleep und Bus zu;
+  z47_*). Firmware: `lora.rs` (Waveshare, SPI per GPIO). Board
+  (Waveshare, Szene `meshtastic`, ohne Modul): „Stiftleiste eingerichtet“ →
+  „freigegeben“ → „Funk Err(KeinModul)“, Hinweis mit Verdrahtung im Bild,
+  0 Abstürze; Firmware 5 763 760 B (94,6 %). Guition: Desktop bereit 507 ms.
+  Suite FEHLER=0 (64 desktop 209). Offen bleibt (d): Funk mit echtem Modul.
+
+- [x] **Z48 Akkuanzeige Waveshare (20.12.)** – laut Schaltplan BAT
+  (Akku direkt) → 200 kΩ/100 kΩ (Faktor 3,0, immer angeschlossen) →
+  GPIO20 (BAT_ADC); `BATTERY` je Board (Waveshare an, Guition aus), am
+  Board mit Akku nachmessen. Umgesetzt (`board/waveshare.rs`,
+  `board/guition.rs`; der alte Vorschlag „eigener Teiler an GPIO21“
+  entfällt); die Firmware schreibt den Wert jede Minute ins Log. Nachweis
+  am Waveshare (Akku dran, USB): „Akku: Some(4200) mV, Some(100) %“ nach
+  3 s und „4203 mV“ nach 21 s (Ladeschluss 4,2 V). Anzeige in der
+  Taskleiste wie im Test `p5_leiste_akku`. Firmware Waveshare 5 984 896
+  Bytes (96,1 % der App-Partition), Guition 5 982 432 (98,2 % von
+  6 094 848 – auch dort knapp, Z49).
+- [ ] **Z49 Mehr Platz für die Firmware** – Waveshare-App-Partition zu 96 %
+  voll (32 MB Flash); Partitionstabelle prüfen, ohne Spielstände/Daten zu
+  verlieren.
+  Teil (a) erledigt (21.12., ohne Datenrisiko): `opt-level = "s"` nur für
+  das Crate `desktop` (firmware/Cargo.toml). Gemessen am Guition: 6 020 272
+  → 5 616 224 Bytes (−404 KB, 92,1 % statt 98,8 %); Desktop bereit 502/505
+  ms (vorher 507), @icon zeichnet in 74/75 statt 70 ms; Waveshare: Musik in
+  Echtzeit (88 832 Frames nach 4 s wie vorher 88 576), PDF-Seite 122 ms.
+  Teil (b) – doom/quake-Plätze verkleinern, Partitionstabelle ändern (OTA
+  einmal über USB) – bleibt offen und braucht die Entscheidung des Nutzers.
+- [x] **Z50 Widgets auf dem Desktop** – Kachelspalte (232 px) rechts
+  neben den Symbolen, nur wenn dort Platz ist (Guition 800×480, Waveshare
+  1280×720; nicht im 640×360-Testbild): Uhr mit Datum, Wetter (Symbol,
+  Temperatur, Ort, „Stand“; `@icon` holt es alle 30 min, nach Fehler nach
+  5 min, nur mit WLAN und Ort; letzter Stand in der Konfiguration, auch
+  von der Wetter-App), Akku (nur wenn gemessen), nächster Wecker (nur wenn
+  an). Gezeichnet in den Desktop-Puffer (kein Flackern), `@icon` prüft jede
+  Sekunde und zeichnet bei Änderung neu. Tipp öffnet Uhr/Wetter/
+  Einstellungen (Akku). Einstellungen → Anzeige → „Widgets:“ je Kachel
+  an/aus. Ladezustand („lädt“) nicht anzeigbar: STAT des Ladechips geht
+  nur an einen Testpunkt (Abweichung). Test `widgets_per_touch` (800×480).
+  Umgesetzt (`desktop/src/widgets.rs`, `shell.rs`, Einstellungen Anzeige;
+  Wettersymbol der App über `symbol_mit` geteilt). Nachweis: Test
+  `widgets_per_touch` grün – Bilder z50_widgets (14:35, „Sunday, December
+  20“, −2° Schnee Bern „As of 14:30“, Akku 76 %, Wecker 06:45),
+  z50_akku_seite (Tipp auf Akku öffnet Einstellungen/Akku), Tipp auf die
+  Uhr öffnet die Uhr, z50_einstellungen (Schalter „Widgets:“),
+  z50_ohne_wetter (Wetter aus, Akku rückt nach, `widgets=13` gespeichert);
+  4 Einheitentests. Tests mit wenigen Symbolen (gesten, sprache) schalten
+  die Widgets aus (echte Uhrzeit im Bild). Voller Lauf FEHLER=0 (Desktop
+  64 Bit nach dem Abbruch an `gesten` vollständig wiederholt, 177 ok).
+  Board: Waveshare 6 009 632 Bytes (96,5 %), Guition 6 006 928 (98,6 % von
+  6 094 848 – Z49 wird dringend); beide gebootet, Desktop bereit 521/515
+  ms, `@icon` zeichnet in 70/67 ms, 0 panic.
+  **Nachtrag (Board-Foto):** Der Desktop ist am Board logisch 640×360
+  (×2) – die Spalte (232 px) passte dort nie neben fünf Symbolspalten,
+  die Widgets fehlten auf beiden Boards. Behoben: Spalte 180 px, Kacheln
+  niedriger (88/72/44/36), mit Widgets Symbolraster 108×76 (vier Zeilen,
+  vier Spalten), Datum kurz („Monday, Dec 21“ / „Montag, 21.12.“); Test
+  jetzt in 640×360. Auf dem PC sind die Widgets standardmässig aus (sonst
+  echte Uhrzeit in jedem Desktop-Bild der Tests), am Board an. Voller
+  Lauf FEHLER=0. Board-Fotos (`presse_lauf.ps1 -Szenen desktop`, bleiben
+  lokal): Waveshare mit Uhr, echtem Wetter über WLAN und Akku 100 %;
+  Guition mit Uhr und „Tap: choose place“ (kein Ort gewählt). Firmware
+  Waveshare 6 009 232, Guition 6 006 672 Bytes; beide wieder mit normaler Firmware.
+- [x] **Z51 Sperrbildschirm mit Always-on und PIN** – Einstellungen →
+  Energie: „Sperrbildschirm“, „Always-on“ (schaltet die Sperre mit ein),
+  „PIN“ (4–8 Ziffern, zweimal eingeben; gespeichert nur als Prüfsumme).
+  Die Firmware meldet den Schoner (neue Rahmen-Funktionen `schoner`,
+  `schoner_helligkeit`): mit Sperre startet `@sperre` über allem; mit
+  Always-on bleibt das Licht auf Stufe 1, Uhr/Datum/Akku/Wecker grau auf
+  Schwarz, der Block wandert jede Minute; kein automatischer Ruhezustand.
+  Erste Berührung weckt nur, dann Wisch oder „Entsperren“ (mit PIN:
+  Ziffernfeld, nach 5 Fehlern 30 s warten). Standard: aus.
+  Umgesetzt (`desktop/src/sperre.rs`, Einstellungen Energie, Rahmen in
+  `konsole`, Firmware `main.rs`). Nachweis: Test `sperrbildschirm_per_touch`
+  grün – ohne Sperre sperrt der Schoner nicht; Always-on per Touch
+  (`lock=3`); Schoner → gesperrt, Helligkeit 1, kein Ruhezustand
+  (z51_always_on), Aufwecken (z51_gesperrt), Tipp daneben entsperrt nicht,
+  Wisch entsperrt; PIN 2580: 1111 abgewiesen (z51_pin_falsch), 2580
+  entsperrt, in der Konfiguration nur die Prüfsumme; Sperre per Touch aus →
+  Schoner sperrt nicht mehr, Licht 0. Voller Lauf FEHLER=0 (p5_energie neu).
+  Board (Waveshare, `presse_lauf.ps1 -Szenen sperre`: Schoner nach 15 s,
+  Sperre nur im Testbuild): Log „Bildschirmschoner: Hintergrundlicht aus“ →
+  „Sperre: gesperrt“ → „aufgeweckt“ → „Sperre: entsperrt“; Fotos
+  Always-on (Block verschoben) und Sperrbild. Erster Bau scheiterte:
+  `konsole::Rahmen` reichte die neuen Funktionen nicht weiter – ergänzt.
+  Firmware Waveshare 6 022 848 (96,7 %), Guition 6 020 272 (98,8 %, noch
+  ~74 KB); beide mit normaler Firmware, Desktop bereit 500/507 ms.
+- [x] **Z52 Befunde aus dem Review von Z38–Z51 behoben** – Review-Subagent
+  (nur Diff, Korrektheit/Anforderungen), 11 Befunde:
+  (1) Widgets: Wetter/Ort lagen als `String` aus dem Heap der Wetter-App
+  in einem `static` (nach deren Ende freigegebener Speicher) → setzen im
+  Kern-Abschnitt, lesen als Kopie wie `konfig::hintergrund`.
+  (2) Sperre über einer offenen App: Wischen ging an die App darunter, das
+  Sperrbild bekam nichts → Kern: Ebene 2 (Sperre) ist immer das aktive
+  Fenster; die Sperre geht erst, wenn der Wisch zu Ende ist.
+  (3) Wecker klingelt bei Sperre: „Wecker stoppen“ auf dem Sperrbild.
+  (4) Neustart umging die PIN → mit PIN und Sperre an startet der Desktop
+  gesperrt. (5) Meldungen (`@notify`, Ebene 1) lagen über dem Sperrbild →
+  durch Ebene 2 behoben. (6) `GESPERRT` blieb nach einem Absturz von
+  `@sperre` stehen → `sperren()` prüft, ob `@sperre` läuft.
+  (7) Wartezeit nach Fehlversuchen als `Option` (kein Dauer-Warten nach
+  248 Tagen). (8) Sperrbild zeichnet beim Aufwecken sofort neu und nach
+  der Wartezeit wieder normal. (9) `@icon` prüft den Stand auch, wenn
+  gerade keine Kachel sichtbar ist. (10) Wetterabruf der Kachel in einem
+  eigenen Faden (ohne Internet hing `@icon` bis zum Zeitlimit).
+  (11) WLAN-Analyse: verpasste Frist → sofort suchen statt 5 s warten.
+  Nachweis: Test `sperrbildschirm_per_touch` erweitert und grün –
+  Zahlenschieber offen, zwei Wische auf dem Sperrbild: entsperrt, Züge
+  unverändert (vor der Korrektur: 1 Zug, Test rot); Wecker klingelt bei
+  offener Uhr → „Wecker stoppen“ (Foto z51_wecker), bleibt gesperrt;
+  `beim_start` mit PIN sperrt, PIN entsperrt; alte Marke `GESPERRT` ohne
+  `@sperre` → `sperren()` sperrt neu. Voller Lauf FEHLER=0. Board: beide
+  geflasht (mit Z49a), Desktop bereit 507/503 ms; Waveshare holt das Wetter
+  der Kachel im eigenen Faden („Widget Wetter: Some((6.0, 61))“ 9 s nach
+  dem Start). Firmware Waveshare 5 620 496 (90,3 %), Guition 5 618 032
+  (92,2 %).
+- [x] **Z53 Dunkles Design** – Einstellungen → Anzeige → „Dunkel“ (Standard
+  aus, Schlüssel `dark`). Der Kern rechnet beim Zeichnen die Farben
+  normaler Fenster (Ebene 0) um (`kern/src/dunkel.rs`): Grautöne werden in
+  der Helligkeit umgekehrt (Farbstich bleibt), kräftige Farben und Bilder
+  (Funktionen 7/65/73) bleiben; Text nimmt die Farbe, die sich vom Grund
+  unter ihm am besten abhebt (weiss auf blauem Knopf bleibt weiss, dunkle
+  Schrift wird hell, dunkelblaue aufgehellt). Titelleisten: Skin-Bilder und
+  Rahmen umgerechnet. Gilt damit auch für die C-Programme aus KolibriOS.
+  Programme mit festen Farben bleiben hell (`sys::hell_bleiben`, Solitär).
+  Taskleiste, Desktop und Tastatur (Ebenen −2/1) sind schon dunkel bzw.
+  bleiben unverändert; das Startmenü (Ebene 0) wird dunkel, Symbole werden
+  mit dem dunklen Grund gemischt (`sys::dunkel_aktiv`, kein heller Saum).
+  Nachweis: Unit-Tests `kern::dunkel` (Grau umgekehrt, Farben bleiben,
+  Text hebt sich ab); Test `dunkles_design_per_touch` – Tipp auf „Dunkel“:
+  mittlere Helligkeit der Einstellungen hell >150 → dunkel <90, `dark=1`;
+  Dateimanager, Rechner, Notizen, Kalender, Task-Manager, Uhr, Umrechner
+  dunkel (<110), Fotos z53_*; Startmenü (z53_menue), Spiele (Solitär bleibt
+  hell, Minenfeld/Paare/Vier/Malen); Tipp wieder → hell, `dark=0`. Voller
+  Lauf FEHLER=0 (p3_anzeige, z50_einstellungen mit neuem Knopf erneuert).
+  Board: beide geflasht, Desktop bereit 507/500 ms; Guition-Foto im
+  Testbuild (`presse_lauf.ps1 -Szenen dunkel`, nicht gespeichert):
+  Einstellungen dunkel, Titelleiste dunkel, Knöpfe lesbar. Firmware
+  Waveshare 5 631 152 (90,5 %), Guition 5 628 832 (92,4 %).
+- [x] **Z54 Suche im Startmenü und zuletzt benutzt** – „Suchen...“ steht
+  zuerst im Startmenü (eigenes Lupen-Symbol 131, an `icons32.png`
+  angehängt; „Neustart“ steht dafür im Ordner „System...“, damit kein
+  Programm aus dem Hauptmenü fällt – am Board sonst der Browser).
+  `@suche` öffnet oben
+  ein Suchfeld (78 px hoch, über der Bildschirmtastatur): ohne Eingabe die
+  zuletzt gestarteten Programme (Schlüssel `recent`, höchstens 8, neueste
+  zuerst; ergänzt mit Desktop-Programmen), mit Eingabe die passenden –
+  englischer und deutscher Name, Anfang vor Wortanfang vor Teil; Eingabe-
+  Taste startet den ersten Treffer, Tipp startet den Treffer.
+  Nachweis: `tests/suche.rs` per Touch (Startmenü → Suchen, ohne Eingabe
+  uhr,rechner zuerst, „kal“ über die Bildschirmtastatur → Kalender, Tipp
+  startet ihn, `recent=kalender,uhr,rechner`; „rechn“ → Rechner, „…q“ →
+  „Nothing found“, Schliessen), Bilder z54_*; Einheitstest
+  `suche_nach_rang_und_sprachen`; Suite FEHLER=0 (64 desktop alle grün nach
+  Erneuern von d1_menue); beide Boards geflasht, Start 503/504 ms, Grösse
+  WS 5 641 888 (90,6 %), GU 5 639 552 (92,5 %).
+- [x] **Z55 Desktop anordnen (wie bei Android)** – Langer Druck auf ein
+  Symbol oder Widget → „Desktop anordnen“. Der Desktop ist dann ein Raster
+  aus 6 × 4 Zellen (104 × 76; Widgets 2 Zellen breit): leere Zellen
+  gestrichelt, Teile gerahmt, unten der Hinweis „Ziehen: verschieben –
+  Tippen: fertig“. Der Finger zieht (ganzer Desktop ist Zeichenfläche,
+  Gestenerkennung unverändert); Symbol auf Symbol tauscht die beiden, ein
+  Widget auf Symbole schiebt sie in die nächsten freien Zellen – schon
+  während des Ziehens (Vorschau). Über den Rand oder auf ein anderes Widget
+  geht nicht. Lage in der Konfiguration (`layout`), neue Programme in freie
+  Zellen; passen nicht alle Programme, fallen Widgets weg, nie Symbole.
+  Ohne Widgets und ohne gespeicherte Lage bleibt der alte Desktop
+  (108 × 84). Mit Widgets ersetzt das Raster die Widget-Spalte (Uhr-Kachel
+  dafür 72 statt 88 hoch; Akku und Wecker senkrecht mittig).
+  Nachweis: `tests/anordnen.rs` per Touch (langer Druck auf Info →
+  Kontextmenü → „Desktop anordnen“; Info auf Rechner gezogen → getauscht;
+  Uhr-Widget nach links unten → Notizen und Musik rücken in freie Zellen,
+  keine Zelle doppelt; Widget an den rechten Rand bleibt in Spalten 4–5;
+  Tippen beendet ohne Programmstart; `layout` mit `rechner@0,0`, `info@1,0`,
+  `w:clock@4,3`, auch `@spiel_doom` richtig gelesen), Bilder z55_*;
+  Einheitstests `anordnung::tests` (3); Suite FEHLER=0 (64 desktop 187);
+  Board-Fotos (Szene desktop) Guition und Waveshare zeigen das Raster mit
+  Widgets, Start 507/514 ms; Guition 5 652 128 Bytes (92,7 %).
+- [x] **Z56 Sperrbildschirm schöner** (Nutzerwunsch 21.12.) – ganzes Bild
+  in einem Puffer (`sperrbild.rs`): Hintergrund des Desktops abgedunkelt
+  (Verlauf oder eigenes Bild), grosse Uhr in Segmentziffern mit Schatten
+  statt vergrösserter 8×16-Schrift, Datum doppelt gross, Akku und Wecker
+  als Symbolzeile in einer Pille oben, „Entsperren“ als halbdurchsichtige
+  Pille mit Schloss. PIN: runde Tasten (Pillen), Ziffern doppelt gross,
+  Punkte statt Sternen (gefüllt je Ziffer, Ringe bis 4). Always-on:
+  Segmentuhr grau auf Schwarz, Symbolzeile. Klingelt der Wecker, rückt die
+  Uhr unter den Stopp-Knopf. `@sperre` bekommt 1536 KB (Bild + Hintergrund).
+  Nachweis: `tests/sperre.rs` unverändert grün (Wisch, PIN, Stopp per
+  Touch), neue Bilder z51_*; Einheitstest `sperrbild::tests`; Waveshare
+  Szene „sperre“: Always-on und Sperrbild fotografiert, gesperrt →
+  entsperrt im Log, keine Abstürze; Guition 5 656 432 Bytes (92,8 %).
+- [x] **Z57 Review Z53–Z55** – Befunde (nur Korrektheit/Anforderungen):
+  1. Dunkles Design: Taskleiste und Sperre setzen ihre Ebene erst nach dem
+     ersten Zeichnen – das erste Bild war umgefärbt. Der Kern verlangt beim
+     Wechsel von/zu Ebene 0 (dunkel an) ein Neuzeichnen.
+  2. Anordnen: Loslassen über der Taskleiste kam nie an, der nächste Tipp
+     verschob das alte Teil. Ein neuer Druck schliesst den alten Zug ab.
+  3. Anordnen: ein Finger, der aus einem Fenster herüberzog, griff Symbole.
+     Nur ein neuer Druck beginnt einen Zug.
+  4. Malen im dunklen Design: Farbfelder umgefärbt, Leinwand nicht –
+     Malen bleibt hell (`hell_bleiben`).
+  5. Suche zeichnete bei jedem Ereignis neu (und las die Konfiguration):
+     gezeichneten Stand merken.
+  Nachweis: neuer Kern-Test `dunkel_ebene` (ohne die Änderung kein
+  zweites Bild, mit ihr Ebene-1-Fenster nicht umgefärbt); `tests/anordnen.rs`
+  erweitert (Zug bis über die Taskleiste, nächster Tipp schliesst ab und
+  beendet); Bild z53_malen hell; Suite FEHLER=0 (64 kern 65, desktop 188).
+- [x] **Z58 Wake-on-LAN** – neues Programm „Wake-on-LAN“ (Mehr
+  Programme, auch über die Suche): bis 5 Geräte mit Name und MAC
+  (Schlüssel `wol`), „Neues Gerät“ fragt beides ab (MAC mit „:“, „-“ oder
+  ohne Trenner), „Wecken“ schickt das Magic Packet (6 × FF + 16 × MAC) per
+  UDP an Port 9 – an 255.255.255.255 und die Rundsendeadresse des eigenen
+  Netzes; ohne WLAN eine Meldung. „Löschen“ will zwei Tipps.
+  Netzwerk-Programme (WLAN-Analyse, Netzwerk-Werkzeuge, Wake-on-LAN,
+  Netzwerk-/Download-Test) stehen jetzt im Unterordner „Netzwerk...“ von
+  „Mehr Programme“ – sonst bekam der Ordner eine sechste Zeile und deckte
+  den Bildschirm bis oben zu (i686-Test `browser_menue` schlug fehl).
+  Nachweis: `tests/wol.rs` per Touch (Start → Mehr → Netzwerk → Wake-on-LAN,
+  Gerät anlegen, Magic Packet kommt beim UDP-Empfänger an, falsche MAC
+  abgelehnt, Löschen mit zwei Tipps; z58_*), Suite FEHLER=0 (64 desktop 190);
+  Guition 5.664.384 B (92,9 %), Desktop bereit nach 509 ms.
+- [x] **Z59 Nachrichten (RSS)** – neues Programm „Nachrichten (RSS)“ (Mehr
+  Programme): bis 4 Feeds als Reiter (Schlüssel `rss`, ohne Eintrag
+  Tagesschau, SRF News, heise), liest RSS 2.0 und Atom (CDATA, Entitäten,
+  HTML im Text entfernt, Datum kurz), Liste mit Titel und Datum, Meldung
+  mit umbrochenem Text, Blättern per Pfeil oder Wischen, „Im Browser“
+  öffnet den Link. „+“ legt einen Feed an („https://“ wird ergänzt), Tipp
+  auf den offenen Reiter: neu laden oder entfernen. Fehler in Worten (HTTP,
+  kein WLAN).
+  Firmware: relative Weiterleitungen (`Location: /pfad`) lehnt ESP-IDF 5.5
+  bei HTTPS ab – Tagesschau leitet so um; `update.c` merkt sich das Ziel und
+  setzt es selbst (http:// bleibt verboten). Zeichen ausserhalb der
+  Systemschrift (Gedankenstrich, „“, …, €) werden ersetzt. Wetter und RSS
+  prüfen „kein WLAN“ über den Zustand (das gemerkte Ziel fehlte nach dem
+  Verbinden beim Start).
+  Nachweis: `tests/rss.rs` per Touch (Start → Mehr → Nachrichten, 12
+  Meldungen, blättern, Meldung + Text blättern, ohne Browser Meldung, HTTP
+  404 als Fehler, Feed über Reiter-Menü entfernt, Atom-Feed über die
+  Tastatur angelegt; z59_*), Suite FEHLER=0 (64 desktop 193); Guition mit
+  echten Feeds (Szene `rss`): Tagesschau 40, SRF 60, heise 60 Meldungen,
+  Meldung geöffnet, 0 Abstürze, Desktop bereit nach 518 ms.
+- [x] **Z60 Kalender-Termine mit Erinnerung** – Tage mit Terminen tragen
+  einen Punkt; Tipp auf einen Tag zeigt seine Termine (Zeit, Titel,
+  Erinnerung), „+“ legt einen an (Titel, Uhrzeit „14:30“/„1430“/„9“,
+  Erinnerung keine/zur Startzeit/15 min/1 h/1 Tag vorher), „X“ löscht nach
+  einem zweiten Tipp. Gespeichert in `/sys/settings/termine.txt`. Die
+  Taskleiste prüft je Minute einmal (verpasste Minuten bis 10 zurück), zeigt
+  die Meldung (`@notify`) und hält den Bildschirm 20 s wach.
+  Nachweis: `tests/termine.rs` per Touch (Tag 21 → „+“ → „zahnarzt“, „0845“,
+  „15 Minuten vorher“ → Datei `2026-12-21;08:45;15;zahnarzt`, Punkte im
+  Monat; Uhr auf 08:29:58 → Meldung „Termin – Heute 08:45“, einmal;
+  Löschen mit zwei Tipps, anderer Termin bleibt; z60_*), `tests/kalender.rs`
+  (Wischen über die Tage) grün, Suite FEHLER=0 (64 desktop 195); Guition
+  5.705.424 B (93,6 % – der Platz wird knapp, siehe Z49b), Desktop bereit
+  nach 519 ms.
+- [x] **Z61 Dateien über WLAN** – Programm „Dateien über WLAN“ (Mehr →
+  Netzwerk): solange das Fenster offen ist, Webserver auf Port 8080; die
+  Adresse `http://IP:8080/schlüssel/` steht gross im Fenster (zufälliger
+  Schlüssel aus 8 Zeichen, andere Pfade 403). Ordnerseite der SD-Karte,
+  Herunterladen in 16-KB-Blöcken, Hochladen per Knopf auf der Seite (PUT,
+  vorhandener Name → „ (1)“, Abbruch löscht den Rest). Nur SD-Karte, kein
+  „..“, nie `/sys` (Einstellungen, WLAN-Passwörter); Löschen gibt es nicht.
+  Nachweis: `tests/dateiserver.rs` (Start → Mehr → Netzwerk → Dateien über
+  WLAN, Ordnerseite, 70-KB-Datei herunter, 2 × hoch mit „ (1)“, Abbruch
+  hinterlässt nichts, 403/400/404/411, „Beenden“ schliesst den Port; z61_*);
+  Waveshare mit SD (Szene `dateiserver`, Testbuild mit festem Schlüssel,
+  `werkzeuge/board/dateiserver_pruefen.py` vom PC übers WLAN, nur lesend):
+  Ordnerseite 200, 3,8 MB zweimal gleich mit 550 KB/s, falscher Schlüssel
+  403, „..“ 400; Guition ohne SD: verständliche 404. 0 Abstürze.
+- [x] **Z62 Review Z58–Z60** – Befunde des Review-Subagenten: RSS-Datum ohne
+  Absturz bei Nicht-ASCII, „<“ im Text bleibt (nur echte Tags weg), Scroll
+  und alte Fehlermeldung beim Reiterwechsel/Entfernen zurückgesetzt;
+  Erinnerungen holen bis 10 verpasste Minuten nach, Gemeldetes wird je
+  Termin gemerkt (neuer Termin in derselben Minute, Uhr zurückgestellt),
+  ungültige Tage (30.2.) fallen weg; zu lange `Location` wird nicht
+  abgeschnitten befolgt.
+  Nachweis: neue Fälle in den Einheitstests (`rss`, `termine`), Touch-Tests
+  rss/termine grün, Suite FEHLER=0 (64 desktop 197); Guition 5.728.128 B
+  (94,0 %), Desktop bereit nach 506 ms.
+- [x] **Z63 Schach** – Programm „Schach“ (Spiele): eigene Engine (Brett
+  als 64 Felder, alle Regeln: Rochade, en passant, Umwandlung, Matt, Patt,
+  50 Züge, dreifache Wiederholung, zu wenig Material), Alpha-Beta mit
+  Ruhesuche, Tiefe für Tiefe mit Knotengrenze (die UI hängt nie lange);
+  Stufen Leicht/Mittel/Schwer (Tiefe 1/2/3), Spielen als Weiss oder
+  Schwarz (Brett gedreht), „Zurück“ nimmt eigenen Zug samt Antwort zurück,
+  Umwandlung per Menü (Dame/Turm/Läufer/Springer), gewählte Figur grün mit
+  Zielpunkten, letzter Zug gelb, König im Schach rot; die Partie bleibt in
+  der Konfiguration (`schach=Stufe;Farbe;FEN`).
+  Nachweis: Einheitstests (Perft Startstellung 20/400/8 902/197 281,
+  Kiwipete 48/2 039/97 862, Stellung 3 bis 43 238, Stellung 5 bis 62 379;
+  Schäfermatt auf allen Stufen gefunden, Patt, 50 Züge, Wiederholung,
+  hängende Dame wird geschlagen), `tests/schach.rs` per Touch (Start →
+  Spiele → Schach, gespeicherte Partie Dh5xf7# → „Matt“, danach keine
+  Züge mehr; Neues Spiel, e2 grün mit Punkt auf e4, e2–e4 und
+  Computer-Antwort, gespeichert; Zurück → Startstellung; Umwandlung a7–a8
+  per Menü „Springer“; „Schwarz spielen“ dreht das Brett, der Computer
+  eröffnet; z63_*). Zeit am PC: Tiefe 3 höchstens 5 ms (Kiwipete).
+  Board (Guition, Szene `schach`, Testbuild ohne Speichern): Stufe
+  Schwer, „Schwarz spielen“ → Computer Sb1–c3 in 30 ms, e7–e5 per
+  Autopilot → Sg1–f3 in 60 ms, Bild mit gedrehtem Brett, 0 Abstürze.
+  Suite FEHLER=0 (64 desktop 216); Guition 5 790 128 B (95,0 %), Desktop
+  bereit nach 505 ms.
+- [x] **Z64 Review Z61 + Z47** – Befunde des Review-Subagenten, alle
+  behoben: SX1262 Datenblatt 15.1 war vertauscht (Bit 2 von 0x0889 jetzt
+  nur bei 500 kHz aus; die Nachbildung prüft das bei jedem SetTx);
+  Sperre des LoRa-Busses wurde am Guition (ohne `bus_setzen`) zuerst im
+  Programm-Heap angelegt → jetzt im Kern-Abschnitt; Dateiserver über die
+  Socket-Schicht des Kerns (Zwangsbeenden schliesst Port und
+  Verbindungen), Frist 10 s für den Anfragekopf, 15 s ohne Fortschritt,
+  „Beenden“/Schliessen wirken auch mitten in einer Übertragung (Test: eine
+  Gegenstelle, die nur „GET /“ schickt, hält „Beenden“ nicht auf), ein
+  Lesefehler beim Herunterladen zählt nicht als gesendet; Meshtastic:
+  Sendeliste höchstens 32, Knoteninfo-Antwort je Knoten höchstens alle 5
+  Minuten und nur mit freier Sendezeit, `next_hop` beachtet und beim
+  Weiterleiten auf 0, Routing-ACK für Direktnachrichten mit `want_ack`,
+  Namen in Bytes begrenzt (39/4, an Zeichengrenzen), nach Funkfehler
+  hängt das Senden nicht mehr; Firmware wartet nach NSS hoch 1 µs auf
+  BUSY. Nachweis: neuer Einheitstest `mesh::regeln_aus_dem_review`,
+  Touch-Tests meshtastic und dateiserver grün (Suite FEHLER=0, s. Z63).
+- [x] **Z65 Review Z63 (Schach)** – Befunde des Review-Subagenten, alle
+  behoben: eine Taste liess das Programm hängen (Tastenereignis nie
+  abgeholt) → Tasten werden gelesen; Matt am Suchhorizont übersehen (Stufe
+  Mittel schlug eine Dame und wurde matt gesetzt) → die Ruhesuche spielt im
+  Schach alle Ausweichzüge und erkennt Matt; Knotengrenze schon in Tiefe 1
+  → der halb gesuchte Zug zählt nicht; kaputte gespeicherte Stellungen
+  (Gegner im Schach, Bauer auf Reihe 1/8, falsches e.p.-Feld, Rochade ohne
+  Turm, kein ASCII) werden abgelehnt; „Zurück“ ohne eigenen Zug meldet
+  „Nichts zurückzunehmen“ (sonst spielte der Computer denselben Zug
+  wieder); e.p. zählt bei der Wiederholung nur, wenn der Schlag möglich
+  ist; gleichfarbige Läufer sind Remis; der Verlauf wird mitgespeichert
+  (`Stufe;Farbe;FEN;Anfang;Züge`, nachgespielt und gegen die FEN
+  geprüft), „Zurück“ und Wiederholungen gelten auch nach dem Neustart.
+  Nachweis: Einheitstest `schach::regeln_aus_dem_review`, Touch-Test
+  erweitert (Schliessen/Öffnen mit Verlauf, „Zurück“ ohne eigenen Zug,
+  e7–e5 auf dem gedrehten Brett getippt, Umwandlung zum Springer → Remis
+  wegen Material); Suite FEHLER=0 (64 desktop 217); Guition 5 792 832 B
+  (95,0 %), Desktop bereit nach 506 ms.
+- [x] **Z66 Fortschritt beim Hochladen über WLAN (Nutzer 21.12.)** –
+  „Dateien über WLAN“: im Fenster am Gerät Balken mit Prozent, Bytes und
+  Tempo während Hoch- und Herunterladen; auf der Webseite im Browser ein
+  Fortschrittsbalken je Datei (XHR `upload.onprogress`, „Datei i von n“).
+  Nachweis: `tests/dateiserver.rs` – Seite enthält Balken und
+  `upload.onprogress`; 400 KB langsam in 20 Stücken hochgeladen, der
+  Fortschritt steht zwischendurch bei 30–80 % (Bild z66_fortschritt:
+  „Receiving: gross.bin“, Balken, „49 % - 191.8 KB / 390.6 KB - 166 KB/s“),
+  Datei danach vollständig, Anzeige wieder weg.
+- [x] **Z67 Sperre wie bei Windows (Nutzer 21.12.: „nach z. B. 3 min
+  ausgeloggt, nach 5 min Always-on, konfigurierbar“)** – Einstellungen →
+  Energie: „Sperren nach“ (Aus, 1, 3, 5, 10, 30 min ohne Berührung; der
+  Bildschirm bleibt dabei an und zeigt den Sperrbildschirm), „Bildschirm
+  aus / Always-on nach“ (wie bisher), Ruhezustand; Always-on und PIN wie
+  bisher. Dazu „Sperren“ im Startmenü (System...), damit man jederzeit in
+  den Sperrbildschirm kommt. Die Firmware meldet die Zeit ohne Eingabe
+  (`leerlauf`), der Desktop sperrt.
+  Nachweis: `tests/energie.rs` – „3 min“ getippt → ini `lock_after=180`,
+  `lock=1`; `leerlauf(179)` nicht gesperrt, `leerlauf(180)` gesperrt (Bild
+  z67_gesperrt), Entsperren getippt; „Jetzt sperren“ getippt → gesperrt;
+  „Aus“ → `lock=0`, `leerlauf(10000)` sperrt nicht; Startmenü → System... →
+  „Lock“ (neues Schloss-Symbol 132) getippt → gesperrt (Bilder z67_energie,
+  z67_menue, p5_energie, z51_einstellungen neu: drei Zeilen mit
+  Beschriftung, Ruhezustand blass bei Always-on). Guition, Szene
+  `sperre_zeit` (sperren nach 20 s, Always-on nach 45 s, nur Testbuild):
+  „20 s ohne Berührung – gesperrt“ bei 22,2 s, Hintergrundlicht aus /
+  Always-on bei 47,2 s, Bilder gesperrt + Always-on, 0 Abstürze; danach
+  normale Firmware, Desktop bereit 518 ms. Suite FEHLER=0 (desktop 217).
+- [x] **Z69 Review Z66 + Z67** – Subagent prüfte den Diff (nur Korrektheit
+  und Anforderungen): keine blockierenden Fehler. Behoben: Leerlauf-Sperre
+  versucht nur einmal je Leerlauf-Phase (kein Wiederholen jedes Bild,
+  wenn `@sperre` nicht startet) und sperrt auch nach einem Absturz von
+  `@sperre` wieder (prüft, ob es läuft, statt nur `GESPERRT`);
+  Fortschrittsfeld überdeckt den Stop-Knopf nicht mehr und räumt die alte
+  Fehlerzeile weg; Prozent höchstens 100, wenn eine Datei beim Senden
+  wächst; Browser: kein NaN bei 0-Byte-Dateien, Hochladen-Knopf während
+  des Hochladens gesperrt, Text „Datei i/n“ sofort. Nachweis: Tests
+  dateiserver, energie, sperre grün, Bild z66_fortschritt neu
+  (Stop-Knopf frei).
+- [x] **Z70 QR-Code für „Dateien über WLAN“ (Idee aus der Liste vom
+  21.12., „logischste Wahl“ laut Nutzer-Ziel)** – Knopf „QR-Code“ neben
+  „Beenden“ (nur mit WLAN): grosser QR-Code der Adresse zum Scannen mit
+  der Handy-Kamera, daneben Adresse und Zähler; „Adresse“ schaltet
+  zurück. Eigener Encoder `desktop/src/qr.rs` (ISO/IEC 18004, Byte-Modus,
+  Fehlerkorrektur L, Versionen 1–5, Maske nach Strafpunkten), keine neue
+  Abhängigkeit. Nachweis: Unit-Tests – Formatbits = Normtabelle (L, Masken
+  0/1/4/6/7), Reed-Solomon = bekanntes Beispiel „HELLO WORLD“ 1-M,
+  Aufbau und Versionsgrenzen (17/18/106/107 Byte); `tests/dateiserver.rs`
+  tippt „QR-Code“ und vergleicht jedes Modul samt Ruhezone im
+  Bildschirmfoto mit dem Encoder. Unabhängig geprüft: Im Review schrieb
+  ein Prüfer nur nach der Norm einen Decoder in Python; er liest aus den
+  Bildschirmfotos (hell, dunkles Design, während einer Übertragung) die
+  richtige Adresse. Scan mit einer echten Handy-Kamera: steht aus.
+- [x] **Z71 Benachrichtigungen lagen aufeinander** – beim Lauf für Z70 fiel
+  `tests/notify_plaetze.rs` einmal durch. Nachgestellt (300 statt 3
+  Durchgänge): dreimal rot nach 0,06–0,45 s, beide Meldungen bei y = 256.
+  Ursache: `kern::liste()` führt beendete Programme weiter, bis der Kern
+  sie aufräumt; `@notify` hielt ihre Plätze deshalb für belegt, neue
+  Meldungen rutschten bis an den unteren Rand und lagen dort aufeinander.
+  Ausserdem las es die Liste vor der Sperre (eine eben belegte Meldung
+  konnte ihren Platz verlieren). Behoben: `endet` zählt als frei, Liste
+  erst unter der Sperre. Nachweis: Test mit 300 Durchgängen (prüft auch,
+  dass es die obersten beiden Plätze sind) fünfmal grün.
+- [x] **Z72 Internetradio (Idee aus der Liste vom 21.12.)** – MP3-Sender
+  (Icecast/Shoutcast) über HTTP mit Titelanzeige aus dem Strom, Puffer,
+  automatischem Neuverbinden; Sender hinzufügen/entfernen, Lautstärke;
+  läuft minimiert und bei dunklem Bildschirm weiter. Der Umrechner auf die
+  Ausgaberate ist mit dem Musikplayer gemeinsam (`musik::Wandler`).
+  Nachweis: Unit-Tests (Adressen, Umleitung, Senderlisten, Antwortkopf,
+  Titel in UTF-8/Latin-1, Metadaten und HTTP-Stücke in jeder Häppchengrösse,
+  Versuche); `tests/radio.rs` per Touch gegen einen eigenen Sender:
+  Startmenü → Netzwerk → Radio, Umleitung, Titel, Ton gemessen, Abriss
+  und neu verbunden, .m3u, Fehler (AAC, MP2, 404, Umleitung im Kreis, Kopf
+  ohne Ton), Sender entfernen und hinzufügen, Fenster zu (Bilder z72_*).
+  Guition, Szene `radio` (SRF 3, WLAN mit einem Balken): erster Lauf mit
+  zwei Aussetzern (Vorrat zu knapp), nach grösserem Vorlauf 85 s ohne
+  Aussetzer, 22 051 Frames/s (Soll 22 050), Vorrat 89–111 KB auch bei
+  dunklem Bildschirm, 0 Abstürze. Firmware Guition 5 851 904 B (96,01 %).
+- [x] **Z73 Review Z70–Z72** – Subagent, nur Korrektheit und Anforderungen.
+  Behoben: QR-Code war im dunklen Design hell auf dunkel (jetzt als Bild
+  gezeichnet); der Fortschritt aus Z66 übermalte QR-Code und Knopf (steht
+  jetzt daneben), der Knopf wirkt nach der Übertragung; Fehlerzeile lag
+  unter den Knöpfen. Radio: MP2-Sender pufferten endlos (jetzt Fehler);
+  Server, die nur kurz Ton schicken, wurden ohne Ende neu verbunden (jetzt
+  fünf Versuche mit 0/2/4/8/16 s, zurückgesetzt erst nach 10 s Ton); ohne
+  WLAN wartet das Radio, statt aufzugeben; Senderliste blättert per
+  Wischen; „Abbrechen“ beim Namen bricht ab (auch bei den Nachrichten);
+  Senderliste eines Servers, der offen hält; Umleitung mit Adresse in der
+  Abfrage; Längengrenze für Adressen. Dabei gefundene ältere Fehler im
+  Musikplayer: Wischen über der Titelliste tat nichts (Ereignismaske
+  fehlte, `tests/musik_blaettern.rs` vorher rot), WAV mit 96/192 kHz
+  konnte abstürzen (Unit-Test `wandler_alle_raten`).
+  Suite Z70–Z73: FEHLER=0 (64 Bit: kern 65, kolibri 24, desktop 229,
+  pudding-core 56, netsurf 74; i686: kern 65, kolibri 29, desktop 14,
+  netsurf 84).
+- [x] **Z74 Platz im Abbild ohne neue Partitionen** – die OS-Plätze sind zu
+  96 % voll (Guition 5 851 904 von 6 094 848 B), Z49b (neu partitionieren)
+  braucht den Nutzer. Gemessen mit `nm` am fertigen Abbild: `utf8proc`
+  295 KB (nur für internationale Domains; QuickJS hat dieselben
+  Unicode-Tabellen), Zeichennamen von HTML 232 KB (Knoten zu 20 statt 10
+  Byte), JS-Vorspann 82 KB als Klartext. Umbau: `utils/idna.c` über QuickJS
+  (`c/qjs/quickjs-amalgam.c`; Gegenprobe zu utf8proc für jedes Zeichen am
+  PC), Zeichentabelle gepackt, Vorspann mit zlib.
+  Nachweis: Guition 5 851 904 → 5 366 032 B (−485 872 B, 96,01 % →
+  88,04 %). Gegenproben am PC: Virama, Kategorie M und Normalform C für
+  jedes in utf8proc zugeteilte Zeichen gleich, dazu 300 000 Zufallsfolgen
+  (`unicode_wie_utf8proc`); alle Namen, Anfänge und falschen Zeichen der
+  Zeichentabelle gleich (`zeichennamen_wie_original`); Domains mit
+  zerlegten Umlauten, Hangul, Kyrillisch (`urls_wie_im_browser`). netsurf
+  77 (64 Bit) und 87 (i686) grün. Board: en.m.wikipedia.org in 11,3 s,
+  0 Abstürze; Szene `browser_js` zeigt „JS/7/14/21/x/1“ (Vorspann und
+  normalize() am Gerät), Hacker News mit JavaScript 6,4 s. Suite
+  FEHLER=0. Weitere Reserve, nicht genutzt: `-Os` für die übrigen
+  NetSurf-Dateien (gemessen an 479 davon: −110 KB).
+- [x] **Z75 Fernbedienung (Idee, 22.12.)** – Programm unter Netzwerk:
+  Solange es läuft (auch minimiert), zeigt ein Browser im selben WLAN den
+  Bildschirm des Geräts und bedient ihn mit Maus, Finger und Tastatur.
+  Adresse mit Zufallsschlüssel und QR-Code wie „Dateien über WLAN“, neu bei
+  jedem Start; Sperrbildschirm und PIN gelten auch dort. WebSocket,
+  übertragen werden nur geänderte Streifen (`desktop/src/fern.rs`,
+  `fern.html`); ferne Tipps laufen durch dieselbe Gestenerkennung.
+  Nachweis: Unit-Tests (Handschlag und Rahmen nach RFC 6455, 400
+  Zufallsänderungen kodiert und dekodiert, Klick kürzer als ein Bild);
+  `tests/fern.rs` spielt den Browser (Bild gleich dem Bildschirm, Startmenü
+  und Rechner per Fernklick und Ferntastatur, zweiter Browser löst ab,
+  Abriss mit gehaltenem Finger, falscher Schlüssel 403, Beenden). Mit einem
+  echten Browser (Chromium) am PC: Fenster minimiert und verschoben,
+  „Hallo vom PC! Grüezi äöü“ in die Notizen getippt, Handy-Ansicht; dabei
+  gefunden: Text aus IME, toten Tasten und Handy-Tastaturen kam nicht an
+  (jetzt über ein Eingabefeld). Guition (Szene `fern`, `fern_pruefen.py`):
+  ganzer Bildschirm 14 KB, Startmenü 18 KB, Klick bis Bild im Mittel
+  387 ms, höchstens 457 ms (davon je Bild lesen 27, vergleichen 29, senden
+  26 ms), in Ruhe 0 Bytes, 0 Abstürze; Firmware 5 383 792 B (88,33 %).
+  Waveshare: Klick bis Bild 475 ms, 0 Abstürze, 5 391 952 B (86,60 %);
+  Radio dort ohne Aussetzer (Pausen nur, während das Bildschirmfoto über
+  die serielle Leitung geht).
+- [x] **Z76 Review Z75** – Subagent mit Schwerpunkt Sicherheit: Zugriff nur
+  mit Schlüssel, Handschlag, Rahmen und Bildformat (Seitencode gegen 1560
+  Zufallsbilder) in Ordnung. Behoben: Verschwand der Browser mit
+  gehaltenem Finger (WLAN weg, Programm beendet), blieb der Finger liegen
+  und das Gerät war per Touch nicht mehr bedienbar (jetzt Lebenszeichen
+  alle 0,5 s, nach 2,5 s losgelassen; wer am Gerät tippt, hat Vorrang);
+  Heap reichte beim Browserwechsel mit Foto nicht sicher; langer
+  eingefügter Text verlor Zeichen; Fernklicks im Touchpad-Modus trafen
+  daneben; halb gezeichnete Fenster; stumme Verbindungen hielten das Bild
+  3 s auf; kleine Pakete verzögert (Nagle); Rad und zweiter Finger;
+  Löschen auf Handy-Tastaturen. Dazu älter, auch „Dateien über WLAN“:
+  „Beenden“ wirkte während einer Übertragung nicht, solange ein
+  Neuzeichnen anstand. Alle Fälle in `tests/fern.rs`. Suite FEHLER=0
+  (64 Bit: kern 65, kolibri 24, desktop 234, pudding-core 56, netsurf 77;
+  i686: kern 65, kolibri 29, desktop 14, netsurf 87).
+- [x] **Z77 Interner Speicher übersteht Reset und Stromausfall** – am
+  22.12. war auf dem Waveshare die Ersteinrichtung wieder offen. Abbild der
+  Partition `daten` ausgewertet (nur gelesen): Ordner `SETTINGS` und beide
+  FAT-Kopien bestehen aus gelöschten Sektoren (0xFF), 16 gültige alte
+  Fassungen der Einstellungen liegen noch im Flash (neueste kurz vor einem
+  Flash-Vorgang). Ursache: FATFS überschreibt einen 4-KB-Sektor durch
+  Löschen und Schreiben; ein Reset dazwischen (espflash, Stecker) lässt ihn
+  leer. FATFS liest nur FAT 1 und spiegelt sie nach FAT 2 – eine leere FAT 1
+  zerstört so auch die zweite. Meldung „No space left“ im Log war die Folge.
+  (a) Gerät reparieren (FAT und Ordner am PC aus dem Abbild
+  rekonstruieren, nur diese Sektoren schreiben, Sicherung liegt lokal) –
+  **erledigt 22.12.**: 5 Sektoren geschrieben und zurückgelesen, alle
+  Dateien heil (Doom-WAD mit bekannter SHA-1, Einstellungen mit gültiger
+  Prüfsumme), 11,9 MB frei statt 0; Log „Ersteinrichtung: schon erledigt“,
+  Lautstärke 10 wie vorher.
+  (b) Jeder einzelne Sektor wird über ein Journal geschrieben (freie
+  Sektoren zwischen `otadata` und `esp32os_a`), beim Start nachgeholt;
+  Logik als Rust-Modul mit PC-Test, der nach jedem Schritt den Strom
+  abschaltet. (c) leere FAT-1-Sektoren beim Start aus FAT 2 holen.
+  (d) Uhrzeit alle 10 min ins NVS statt in die Einstellungsdatei (weniger
+  Schreiben). (e) Board-Lauf mit harten Resets während des Speicherns
+  (Testbau `ESP32OS_SCHREIBLAST`, `werkzeuge/board/reset_lauf.py`).
+  **Stand 22.12.:** (b) `kern/src/journal.rs` + `daten_journal.c`; PC-Test
+  mit Stromausfall nach jedem Schritt, auch ein zweites Mal beim Nachholen,
+  Gegenprobe ohne Journal geht kaputt. (c), (d) umgesetzt.
+  (e) Guition, harte Resets zu zufälligen Zeiten, laufendes Speichern:
+
+  | Lauf | Resets | Journal nachgeholt | Fehler |
+  |---|---|---|---|
+  | vor den Korrekturen | 6 + 75 + 75 | 6 + 41 + 38 | 2 (Stand um 1 zurück) |
+  | libini korrigiert | 90 + 90 | 43 + 38 | 0 |
+  | mit Freigabe verlorener Cluster | 60 | 30 | 0 |
+
+  | nach der Prüfung überarbeitet, 29 davon beim Start | 150 | 43 | 0 |
+  | endgültiger Code, 21 davon beim Start | 120 | 41 | 0 |
+
+  Danach beide FATs gleich, alle Dateien heil, Ersteinrichtung blieb
+  erledigt. Zwei Funde daraus: (f) Brach der Strom zwischen den beiden
+  Umbenennungen ab, überschrieb das nächste Speichern die neueste Fassung
+  (`.neu`) zuerst – jetzt wird die Umbenennung nachgeholt (Test in
+  `kolibri/tests/libini.rs`). (g) Abbrüche liessen Cluster belegt zurück,
+  die zu keiner Datei gehören (nach 156 Resets 36 von 181, nach 336 dann
+  114) – `kern/src/fat_verlorene.rs` gibt sie beim Start frei, bei jeder
+  Unstimmigkeit ändert es nichts (am Guition 86 freigegeben; Abbilder
+  gegengeprüft: gleiche Zahl wie `fat_lesen.py`, das beschädigte Abbild
+  des Waveshare bleibt unberührt).
+  (h) Zwei Prüfungen durch Subagenten. Behoben, erste: `freigeben` hätte bei
+  einer nur halb geschriebenen Dateitabelle Cluster echter Dateien
+  freigegeben (jetzt: Kette gegen Dateigrösse, beide Kopien gleich, Ordner
+  beginnt mit „.“, nichts hinter dem Ordnerende; Test bricht das Schreiben
+  der Tabelle an 512 Stellen ab); ein offener Satz konnte nach einem
+  Zwischenspiel einer älteren Version über Neueres geschrieben werden
+  (jetzt mit dem Umzugszähler des Verschleissausgleichs, nur der neueste
+  Satz je Ziel, Journal vor dem Umschalten zu Doom/Quake nachgeholt, beim
+  Aufspielen von `daten` gelöscht); Heilen und Freigeben selbst über das
+  Journal; Plätze werden gegengelesen und bleiben, solange ihr Satz offen
+  ist; nur noch Dateitabelle 1 und Ordner über das Journal (Verschleiss);
+  Uhr im NVS vor dem alten Wert, Speicherfehler gemeldet. Zweite: Heilen
+  prüft die Übereinstimmung mit der Kopie. Dabei gefunden:
+  `build_flash.sh` schrieb Doom und Quake am Guition an Adressen der alten
+  Partitionstabelle (behoben).
+  Verschleiss: gemessen rund 7,6 Journal-Sektoren je Speichern einer
+  Einstellung (2293 bei 303 Ständen und 150 Resets), danach die Datei in
+  einem Zug statt in zwei Hälften geschrieben. 13 Plätze zu 100 000
+  Löschungen reichen so für über 170 000 Speichervorgänge; ein abgenutzter
+  Platz fällt beim Gegenlesen auf und wird übersprungen.
+- [x] **Z78 Sicherung auf die SD-Karte** (22.12., Folge aus Z77: gegen
+  Verlust hilft nur eine Kopie ausserhalb des Geräts) – Einstellungen →
+  Speicher: „Jetzt sichern“, „Zurückholen...“ (zweiter Tipp bestätigt, dann
+  Neustart), „Automatisch“ (Standard aus; nur bei Änderungen, alle 6 h);
+  die Ersteinrichtung bietet eine vorhandene Sicherung an. Eine Datei
+  `ESP32-OS/Sicherung/einstellungen.esb` mit Prüfsummen, die vorige als
+  `.alt`. Drin: Einstellungen, Termine, Hintergrund, Lesezeichen,
+  Spielstände. Nicht drin: WLAN-Passwörter, PIN, Cookies, Verlauf. Dazu
+  gilt eine gelöschte (0xFF) Einstellungsdatei nicht mehr als „alte Datei
+  ohne Prüfzeile“ (verdeckte die heile `.bak`).
+  Nachweis: `desktop/tests/sicherung.rs` (Touch, Sicherung an jeder 997.
+  Stelle beschädigt, PIN bleibt, gescheiterte Datei, zu wenig Platz,
+  ärmere Fassung verdrängt die gute nicht); Guition-Szene `sicherung`
+  22.12.: gesichert, zurückgeholt, Neustart, 0 Abstürze (keine SD-Karte im
+  Gerät – ein Ordner im internen Speicher spielt die Karte).
+- [x] **Z79 Bilderrahmen** (22.12.) – Always-on hat drei Stufen: aus, Uhr,
+  Fotos. Fotos: jede Minute das nächste Bild aus `ESP32-OS/Fotos` (sonst
+  `Fotos`, `Bilder`, `Pictures`, `DCIM`) der SD-Karte, Uhr klein unten
+  links, Licht auf halber Helligkeit; ohne Bilder bleibt die Uhr auf
+  Schwarz. Laden in einem eigenen Programm (`@fotos`), damit das Sperrbild
+  klein bleibt. Nachweis: `desktop/tests/fotorahmen.rs`; Guition-Szene
+  `bilderrahmen` 22.12.: zwei Fotos im Minutenwechsel, Aufwecken zeigt das
+  Sperrbild, 2,8 MB PSRAM frei, 0 Abstürze.
+- [x] **Z80 Sperrbild mit Wetter und nächstem Termin** (22.12.; der Wunsch
+  vom 20.12. nannte „nächster Wecker/Termin“, der Termin fehlte noch) –
+  Termin von heute oder morgen unter Uhr und Datum, auch im Always-on und im
+  Bilderrahmen; mit PIN nur die Uhrzeit, ohne Titel. Wetter in der
+  Statuszeile, wenn das Widget an ist. Nachweis: `termine.rs`
+  (`naechster_fuers_sperrbild`), Bilder `z51_*`, `z79_*`.
+- [x] **Z82 Browser: „Lädt …“ blieb stehen** (22.12., gefunden durch einen
+  wackligen Test, 1 von 90 Läufen) – Baute ein Skript die Seite um, während
+  ein Bild noch auf die erste Antwort seines Servers wartete, zählte das
+  alte Bild für immer als offen: Die Seite wurde nie fertig gemeldet, die
+  Leiste oben blieb (`c/neu_layout.c`, `objekte_freigeben`). Jetzt zählt
+  alles ausser fertigen Bildern ab, und nach dem Umbau wird geprüft, ob die
+  Seite damit fertig ist. Nachweis: `umbau_mit_wartendem_bild` und
+  `umbau_entfernt_wartendes_bild` (ohne Behebung schlägt der erste jedes
+  Mal fehl), NetSurf-Suiten 79 (64 Bit) und 89 (i686) grün.
+- [x] **Z81 Neue Oberfläche (Nutzer 22.12.: „Setze mehr Fokus auf das UI.
+  Ich möchte wirklich ein sehr gutes UI haben.“)** – Verlauf der
+  Entscheide: drei erste Entwürfe „zu vibecoded“ → **Liquid Glass**;
+  Symbole „Klarglas“ verworfen → einfache Formen (Material Icons) auf dünner
+  klarer Kachel; alles soll frei wählbar sein, auch „oldschool, so wie es
+  früher war“; und am Schluss klar getrennt: der alte Stil heisst
+  **„KolibriOS“** (Kolibri, Name, alte Symbole, Vorgabe am Gerät), alle
+  anderen Stile tragen Logo und Namen von **ESP32-OS**.
+  - Kern: geglättete Schrift (Inter, JetBrains Mono; `glatt.rs`,
+    `packen.rs`, `werkzeuge/schrift_bauen.py`), Glas mit Brechung am Rand
+    (`glas.rs`), Farben je Stil und Design (`thema.rs`), runde Fenster mit
+    Schatten, Aufleuchten beim Antippen, Einblenden neuer Fenster
+    (abschaltbar), Schwung beim Wischen.
+  - Desktop: Startmenü als Raster mit Ordnern, schwebende Taskleiste,
+    Schnelleinstellungen (`schnell.rs`), Sperrbild, Tastatur, Einstellungen
+    mit Seitenleiste und „Personalisieren“ (Stil, Design, Glas,
+    Animationen, 9 Akzentfarben, 7 Symbolsätze, 5 neue Hintergründe je hell
+    und dunkel, Verläufe, eigenes Bild, Widgets).
+  - Alle Programme auf gemeinsame Bausteine umgestellt (`kolibri/src/ui.rs`),
+    auch PasswordGen und TinyHashView. Minenfeld hat neu die Stufe „Leicht“.
+  - Stil „KolibriOS“: `desktop/src/alt.rs`, `alt/` – Oberfläche, Fenster,
+    Dialoge, Einstellungen, Sperrbild wie in 11b3ca2; nur das
+    Wetter-Symbol ist neu.
+  - Umfang: Bilder und Schriften gepackt, NetSurf mit -Os übersetzt (Layout,
+    Zeichnen und Zerleger bleiben -O2), Zeichennamen (116 → 27 KB) und
+    IDNA-Tabellen (40 → 5 KB) dichter gepackt.
+  - Nachweis: alle Tests (787 ok, FEHLER=0), rund 240 erneuerte
+    Erwartungsbilder einzeln angesehen; Guition 36 + 16 min durch alle fünf
+    Aussehen und alle Programme, 591 Programmstarts, kein Neustart
+    (`docs/nachweise/z81/guition_dauerlauf.txt`). **Berichtigung 23.12.:**
+    Hier stand „0 Abstürze“, das war falsch. Die Auswertung suchte
+    „abgestürzt“, im Protokoll steht „ABSTURZ: Programm …“: In den beiden
+    Läufen endeten 23 Programme mit vollem Speicher (Einstellungen 11,
+    Taskleiste 9, Rechner 2, Kalender 1) – behoben in Z112. Fotos vom Gerät
+    `docs/nachweise/z81/guition_stile.jpg`. Umfang: Waveshare 5.932.800 B,
+    Guition 5.928.112 B (97,3 % seines Platzes).
+  - Übergänge (Nutzer 22.12.: „animationen hatt es keine oder ?“,
+    `kern/src/abgang.rs`): Das alte Bild liegt über dem neuen und blendet
+    aus – beim Schliessen, Minimieren, nach einem Tipp, der die Seite ändert
+    (halb gezeichnete Seiten sind nie zu sehen), und beim Wechsel von Stil,
+    Design oder Hintergrund über den ganzen Schirm. Die Programme selbst
+    kennen das nicht. Am Guition 3–15 Stufen je Übergang, im Mittel 46
+    Bilder/s (vor dem Beschränken auf den geänderten Teil 40). Schneller
+    gezeichnet: Fensterschatten 13,7 → 3,7 ms, Fenstergrund 44 → 29 ms.
+- [x] **Z85 Glas-Insel** (Idee nach „meh, finde ich nicht so cool“ zur
+  ersten Liste: Game Boy, zweiter Bildschirm usw.) – Musik, Radio, Timer
+  und Übertragungen im Hintergrund als Pille in der Taskleiste; ein
+  Tipp öffnet eine Karte mit Tasten (Wischen zeigt auch hier die
+  Übersicht; am Gerät ging je nach Fingerlage mal das eine, mal das andere auf) (`desktop/src/insel.rs`,
+  `kern::fenster::knopf_druecken`). Test `desktop/tests/insel.rs`.
+  Nachweis Board (Guition, 22.12.): Timer als Pille, Karte per Tipp, Pause
+  hält den Timer an (`docs/nachweise/z81/guition_insel_uebersicht_karte.jpg`,
+  `guition_neu_log.txt`).
+- [x] **Z86 App-Übersicht** – Wischen von der Taskleiste nach oben oder „+N“:
+  alle Fenster als Karten, antippen, wegwischen, alle schliessen
+  (`desktop/src/uebersicht.rs`, `kern/src/vorschau.rs`). Test
+  `desktop/tests/uebersicht.rs`. Nachweis Board: fünf Fenster als Karten,
+  Karte angetippt, alle geschlossen (dieselben Dateien).
+- [x] **Z87 Musik und Radio auf dem Sperrbildschirm** bedienen
+  (`sperre.rs`). Test in `insel.rs`. Nachweis Board (Szene
+  `sperrradio`): SRF 3 spielt gesperrt, Pause, weiter, nächster Sender,
+  nach dem Entsperren läuft es weiter; 0 Abstürze
+  (`docs/nachweise/z81/guition_sperre_radio.jpg`).
+- [x] **Z88 WLAN-Karte** – Reiter „Karte“ der WLAN-Analyse: Wände mit dem
+  Finger, Tipp misst das Signal an der Stelle, Farben dazwischen, gespeichert
+  (`desktop/src/wlankarte.rs`). Während der Messung fragt der Treiber den C6
+  alle 0,35 s statt alle 3 s. Test `desktop/tests/wlananalyse.rs`.
+  Nachweis Board: zwei Messungen mit −73 dBm eingezeichnet, danach
+  zurückgenommen (dieselben Dateien).
+- [x] **Z89 Widget „Nächster Termin“** auf dem Desktop (heute oder morgen,
+  Tipp öffnet den Kalender) und einmaliger Hinweis auf die App-Übersicht
+  beim zweiten Fenster. Tests `widgets.rs`, `uebersicht.rs`. Die
+  Glas-Insel lässt sich unter „Personalisieren“ abschalten.
+- [x] **Z90 Mitteilungen** – Meldungen verschwanden nach 4 s für immer. Die
+  letzten 20 stehen jetzt in den Schnelleinstellungen (blättern, löschen),
+  ein Punkt bei der Uhr zeigt Ungelesenes (`notify.rs`, `schnell.rs`).
+  Test `desktop/tests/mitteilungen.rs`. Nachweis Board: Meldung und Punkt
+  bei der Uhr (dieselben Dateien).
+- [x] **Z91 Uhren für den Sperrbildschirm** – sechs zur Wahl (Sperre &
+  Energie): Kräftig (wie bisher), Schlank, Zeiger, Ring, Gestapelt, In
+  Worten; auch in der Always-on-Anzeige. Die runden und gestapelten stehen
+  gross links, Datum, Karte und Knopf rechts daneben
+  (`desktop/src/uhrstile.rs`, ini `lock_clock`). Test `uhrstile.rs`.
+  Nachweis Board: `docs/nachweise/z81/guition_uhren_monatsblatt.jpg`
+  (Auswahl, Zeiger, Ring, Gestapelt, In Worten; 0 Abstürze).
+- [x] **Z92 Monatsblatt als Widget** – zwei Zeilen hoch, heute hinterlegt,
+  Tage mit Terminen farbig, Tipp öffnet den Kalender; aus, bis man es
+  einschaltet (`widgets.rs`, `anordnung.rs`). Test `widgets.rs`,
+  `monatsblatt_zwei_zeilen`. Nachweis Board: dieselbe Datei (einschalten,
+  Desktop, Tipp öffnet den Kalender).
+- [x] **Z93 Platz auf dem Guition** – das Abbild füllte 97,3 % seines
+  Platzes. Versucht: Desktop-Programme mit `opt-level = "z"` (−250 KB) –
+  verworfen, das Auspacken der Symbole dauerte 598 statt 323 ms. Stattdessen
+  steht der gemeinsame Teil der Zeichenaufrufe nur noch einmal im Abbild
+  (`mit_fenster_dyn`, `mit_faden_dyn`, `malen_dyn` in `kern/src/sys.rs`).
+  Nachweis: 5.813.088 B = 95,4 % mit Z91–Z95 und den Messhilfen.
+- [x] **Z94 Akzentfarbe automatisch** – die der neun festen Farben, die am
+  besten zum Hintergrund passt, auch zum eigenen Bild
+  (`desktop/src/akzent.rs`, ini `accent=auto`); Vorgabe in den neuen
+  Stilen, solange niemand eine Farbe gewählt hat. Tests `farbe_zum_bild`,
+  `motive`, `einstellungen.rs`. Nachweis Board:
+  `docs/nachweise/z81/guition_akzent.jpg` (drei Bilder, hell und dunkel).
+- [x] **Z95 Tempo** (Nutzer 22.12.: „es fühlt sich sehr laggy an, kannst
+  du das noch optimieren?“) – gemessen am Guition mit der Szene `bedienen`
+  und neu `oeffnen` (Autopilot `!zeiten`: Dauer je Fenster, je Zeile im
+  Quelltext, und wer auf wen wartet).
+  - Ursachen: Jeder Rollschritt zeichnete das ganze Fenster in Sprüngen von
+    12 Punkten; jeder Tipp Titelleiste und Taskleiste; ein Tipp wartete
+    80 ms aufs Loslassen; Glas und Symbole entstanden jedes Mal neu; und
+    solange ein Programm zeichnete, war die ganze Fensterwelt gesperrt –
+    Bild und Finger standen still.
+  - Behoben: Rollen punktgenau und nur im rollenden Teil (`sys::rollen`),
+    Fensterglas, Glasflächen, Fensterrahmen, Symbole und Startmenü fertig
+    gemerkt (`kern/src/glas.rs`), kürzere Übergänge. Jedes Fensterbild hat
+    seine eigene Sperre (`Fenster::buf`): `malen` und das Anlegen eines
+    Fensters laufen ohne die der Welt. Die Netzsuche läuft nebenher, die
+    Einstellungen bleiben bedienbar. Ausgegeben werden nur die geänderten
+    Spalten jedes Streifens (`present::Geaendert`), vorher die ganze Breite.
+  - Messfalle: Drei Läufe waren mit den Testeinstellungen der Shell
+    (`CARGO_PROFILE_RELEASE_OPT_LEVEL=1`) gebaut, die Bildausgabe brauchte
+    30 statt 12 ms; ihre Werte zählen nicht. `bauen_flashen.ps1` entfernt
+    diese Variablen jetzt selbst.
+  - Tests: `kern/tests/eigene_sperre.rs` (mit der alten Sperre wartete der
+    Finger 397 ms, jetzt nicht mehr), `desktop/tests/wlan_suche.rs`,
+    `game/tests/cpu_drehen.rs` (nur geänderte Spalten = ganzes Bild).
+  - Review-Subagent über den Diff: keine gegenseitige Blockade, keine
+    vertauschte Reihenfolge der Sperren, keine Bildfehler; zehn kleinere
+    Befunde, alle behoben (Raster der Pixelschrift in Notizen, Speicher der
+    Netzsuche, aufgeschobene Titelleiste in der App-Übersicht, verdecktes
+    Klangbild, Kante der runden Marke, Schreibmarke bei Fernbedienung,
+    verlorener Bereich des Pinsels, Leeren der Verzögerung, Semaphor,
+    Glasspeicher frei, bevor ein Programm abgelehnt wird).
+  - Nachweis Guition (je Schritt im Mittel, vorher → jetzt): Einstellungen
+    rollen 164 → 28 ms, Seite wechseln 151 → 20 ms, Rechnertaste 68 → 1 ms,
+    Startmenü wieder öffnen rund 380 → 65–71 ms, Dateiliste rollen 21 →
+    5–9 ms, Einstellungen öffnen 363 → 97 ms, Dateien öffnen 332 → 150 ms.
+    Nur die eigene Sperre je Fenster: Bild wartet zusammen 2383 → 665 ms,
+    längster Stillstand 69 → 35 ms; ein ganz neues Bild 15,7 → 13,6 ms.
+    0 Abstürze in allen Läufen. Das erste (kalte) Öffnen eines Programms
+    dauert weiter 125–140 ms.
+  - Nachtrag 23.12.: Malen zeichnete bei jedem Tipp auf Farbe oder Werkzeug
+    das ganze Fenster samt Bild neu; jetzt nur die Leiste, 243 → 4 ms.
+    Farbbilder werden zeilenweise statt punktweise gemalt
+    (`grafik::Zeichner::bild`).
+- [x] **Z96 Klangbild** – in Musik und Radio laufen Wellen vom Startknopf
+  nach aussen, aus dem echten Ton: `kern::ton::lauschen` liest, was gleich
+  gespielt wird, 1024 Werte, schnelle Fourier-Transformation, 12 Bänder von
+  60 Hz bis 9 kHz, höchstens 25 Bilder je Sekunde und nur, solange man das
+  Fenster sieht (`desktop/src/klangbild.rs`). In der Glas-Insel bewegt sich
+  statt der Note die Marke. Aus, wenn Animationen aus sind, und im Stil
+  „KolibriOS“. Test `ton_im_richtigen_band`. Nachweis Board:
+  `docs/nachweise/z81/guition_klangbild.jpg` (Radio, Insel, Karte).
+- [x] **Z97 Schreiben in glatter Schrift** – Notizen: glatte Schrift,
+  Umbruch an Wortgrenzen, ein Tipp setzt die Schreibmarke dorthin (vorher
+  stand sie immer am Ende), Wischen rollt lange Texte (vorher ging das gar
+  nicht) (`desktop/src/textsatz.rs`). Suche, Namen und Passwörter ebenso
+  (`boxlib.rs`, hohe Felder); ein Passwort verrät auch seine Breite nicht.
+  Zeichen, die die glatte Schrift nicht hat (Kyrillisch), und der Stil
+  „KolibriOS“ behalten die Pixelschrift. Tests `umbruch_und_stelle`,
+  `feld_glatt.rs`, `notizen.rs`. Nachweis Board: Notiz über die
+  Bildschirmtastatur getippt und gespeichert
+  (`docs/nachweise/z81/guition_schreiben_zurueck_menue.jpg`).
+- [ ] **Z98 Waveshare: geglättetes Verdoppeln** – das Bild (640 × 360) kam
+  hart verdoppelt aufs Panel (1280 × 720), Schrift und Rundungen treppig.
+  `present::drehen_verdoppelt_glatt` mischt nur schräge Kanten, gerade
+  Kanten und Flächen bleiben scharf; im Stil „KolibriOS“ wie bisher. Test
+  `glatt_verdoppelt`. Nachweis: Zeit je halbes Bild gemessen, hart 9,1 ms,
+  glatt 19,6 ms auf einem Kern (beide Kerne teilen sich das Bild, und nur
+  geänderte Streifen werden gerechnet), nach einer schnelleren Kantensuche
+  18,8 ms bei gleichem Ergebnis. Auf dem Waveshare seit 23.12.;
+  Bild am Gerät: der Nutzer sieht es sich an.
+- [x] **Z99 Aussehen, Kleinigkeiten** – gewählte Zeilen als helle Pille wie
+  bei den Reitern (der dunkle Schleier wirkte über warmen Stellen des
+  Hintergrunds schmutzig), Knöpfe mit einem Hauch der Akzentfarbe statt
+  Grau (`thema::HELL_JE`); Dateien: lesbarer Weg („SD-Karte / ESP32-OS“)
+  statt des Pfads im Titel, Einträge im gewählten Symbolsatz.
+- [x] **Z100 Zurück-Geste** – vom linken Rand hereinwischen führt eine Ebene
+  zurück wie bei Android: Eine Glasblase folgt dem Finger und wird blau,
+  sobald Loslassen etwas auslöst (`gesten.rs`, `fenster::ZURUECK_WEG`,
+  `sys::zurueck_setzen`). In Dateien, Dialogen, Nachrichten, Wetter,
+  Kalender, Startmenü, Ersteinrichtung und im Browser; ganz vorn schliesst
+  sie nichts. Einmaliger Hinweis und ein Tipp in der Ersteinrichtung. Nicht
+  im Stil „KolibriOS“. Tests `zurueck.rs`, `browser_zurueck.rs` (der echte
+  Browser: Link antippen, zurückwischen, die vorige Seite steht wieder da;
+  ohne Verlauf geschieht nichts). Nachweis Board: Dateien, vom Rand zurück
+  aus „Zeichnungen“, samt einmaligem Hinweis (dieselbe Datei wie Z97).
+- [x] **Z101 Weiche Kanten beim Rollen** – was oben oder unten weitergeht,
+  läuft über 12 Punkte in den Grund aus, statt mitten in der Zeile
+  abgeschnitten zu sein (`ui::Kanten`): Einstellungen samt Seitenleiste,
+  Dateien, App-Store, Musik, Radio, Nachrichten, Notizen, Meshtastic,
+  Dateidialog. Dazu endet die Lichtbrechung der Titelleiste am Fensterrand
+  nicht mehr mit einer Stufe (`fenster::kopf_auslauf`). Test
+  `weiche_kanten`. Nachweis Board: Einstellungen und Seitenleiste in
+  `docs/nachweise/z81/guition_akzent.jpg`.
+- [x] **Z102 Grosse Fenster füllen den Schirm** – zehn Programme waren 600
+  oder 620 von 640 Punkten breit, daneben standen Reste der
+  Desktop-Beschriftung. Jetzt füllt das Fenster die Arbeitsfläche, der Inhalt
+  bleibt an seiner Stelle (`sys::fenster_fuellend`, Innenrand im Kern); der
+  vorgerechnete Rahmen passt damit für alle. Im Stil „KolibriOS“ wie bisher.
+  Danach auch zehn weitere (Spiele, Malen, Umrechner, Task-Manager, Dateien
+  über WLAN, Fernbedienung). Nachweis Board: Malen und Sudoku in
+  `docs/nachweise/z81/guition_schreiben_zurueck_menue.jpg`.
+- [x] **Z103 Notiz und Foto als Widget** – zwei grosse Kacheln: Die eine
+  zeigt den Anfang der zuletzt benutzten Notiz (`notizkachel.rs`), die
+  andere ein Foto, alle zehn Minuten ein neues (`fotorahmen.rs`, eigener
+  kurzer Dienst `@fotokachel`; auch aus dem internen Speicher und
+  „Zeichnungen“). Ein Tipp öffnet genau diese Notiz oder dieses Bild. Aus,
+  bis man sie einschaltet; nicht im Stil „KolibriOS“. Test
+  `notiz_foto_widget.rs` (alles per Touch). Nachweis Board: beide Kacheln
+  in `docs/nachweise/z81/guition_stapel_galerie.jpg`.
+- [x] **Z104 Menü auf freier Stelle** – langer Druck auf eine freie Stelle
+  des Desktops tat nichts; jetzt: Hintergrund ändern, Widgets wählen (beide
+  rollen in den Einstellungen gleich zur richtigen Stelle), Desktop
+  anordnen. Test `desktop_menue.rs` (per Touch). Nachweis Board: Menü und
+  „Widgets wählen“ (dieselbe Datei wie Z97).
+- [x] **Z105 Task-Manager** – neu gestaltet: Symbol und Name wie im
+  Startmenü, Speicher als Balken, Liste rollt unter dem Finger, das Ende
+  eines Programms steht als Satz da (`taskmanager.rs`). Im Stil „KolibriOS“
+  wie bisher. Test `taskmanager.rs`.
+- [x] **Z106 Dateidialog und Info-Fenster** – der Dialog steht mittig auf
+  der Arbeitsfläche, nennt den Ort in Worten („SD-Karte / Fotos“) und zeigt
+  nur passende Dateien (Bilder, PDF); ohne Karte beginnt er im internen
+  Speicher (`kolibri/src/dialog.rs`). Tests `weg_statt_geraetepfad`,
+  `nur_passende_dateien`, `shell.rs`.
+- [x] **Z107 Hinweise** – die Meldung ist so breit wie ihr Text, wächst aus
+  dem Zeichen auf, trägt „Öffnen“, wo es etwas zu öffnen gibt (empfangene
+  Dateien, Bildschirmfoto, Zeichnung, Termin), und lässt sich zur Seite
+  wegwischen; auch die Liste in den Schnelleinstellungen öffnet das Ziel.
+  „Zeichnung gespeichert“ ist kein Fenster mit OK mehr (`notify.rs`,
+  `schnell.rs`). Tests `mitteilungen.rs`, `bildschirmfoto.rs`,
+  `dateiserver.rs`. Nachweis Board: Szene `kacheln`, 11 Fotos, 0 Abstürze –
+  die Meldung verdeckt die folgenden Programme nicht mehr.
+- [x] **Z108 Lange Dateinamen** – in der Mitte gekürzt
+  („Zeichnung_2026-…38-46.png“): Der unterscheidende Teil bleibt lesbar
+  (`glatt::kuerzen_mitte`, Dateien und Dateidialog). Test `kuerzen_mitte`.
+- [x] **Z109 Galerie** – der Bildbetrachter ohne Datei zeigte nur einen
+  Dateidialog. Jetzt: Vorschaubilder aus allen üblichen Ordnern (Fotos,
+  Kamera, Zeichnungen, Bildschirmfotos), die neusten zuerst; Tipp öffnet,
+  Blättern geht durch die ganze Galerie, der Knopf mit den vier Kacheln und
+  die Zurück-Geste führen an dieselbe Stelle zurück (`galerie.rs`). Ein
+  eigener Faden sucht und lädt, zuerst das Sichtbare; Handyfotos bringen ihr
+  kleines Bild im EXIF-Kopf mit (`dekoder::exif_vorschau`). Die Vorschau
+  liegt an einem Stück (48 Bilder, 1,3 MB) und schrumpft, solange ein Bild
+  offen ist. Im Stil „KolibriOS“ bleibt der Dialog. Tests `galerie.rs` (per
+  Touch, mit kaputter Datei und ohne Bilder), `exif_vorschau.rs`
+  (beschädigte Köpfe, alle acht Lagen). Nachweis Board: Szene `stapel`
+  zweimal, 19 Fotos, 0 Abstürze (dieselbe Datei wie Z103); offen nach
+  162 ms, Rollen 15 ms je Schritt, Bild öffnen 71 ms.
+- [x] **Z110 Widget-Stapel** – die Spalte fasst vier Zeilen; ein Widget, das
+  keinen Platz fand, war „an“ und nirgends zu sehen. Jetzt liegt es hinter
+  dem letzten gleich grossen: Punkte am Rand, Wischen nach oben oder unten
+  blättert (je Wisch eines, im Kreis), ein Tipp öffnet, was oben liegt
+  (`shell.rs`, `anordnung.rs`; `sys::wisch_nr`). Ausserdem füllt ein kleines
+  Widget die Lücke, die für ein grosses nicht reicht. Satz in den
+  Einstellungen und einmaliger Hinweis. Im Stil „KolibriOS“ wie bisher.
+  Tests `widget_stapel.rs` (per Touch), `kleines_widget_fuellt_die_luecke`.
+  Nachweis Board: Monat → Notiz → Foto geblättert (dieselbe Datei wie Z103),
+  4 ms je Bild. Auf Fotos stehen die Punkte auf einer dunklen Pille.
+- [x] **Z111 Vorschaubilder in „Dateien“** – vor Fotos, Zeichnungen und
+  Bildschirmfotos steht in der Liste ein kleines Bild statt des Zeichens
+  (`kleinbild.rs`, gemeinsam mit der Galerie; geladen wird im Hintergrund, nur
+  was zu sehen ist). Im Stil „KolibriOS“ wie bisher. Test
+  `dateien_vorschau.rs` (auch: gleich grosse, neuere Datei bekommt ein neues
+  Bild). Dazu merkt sich der Widget-Stapel über einen Neustart, was oben
+  liegt (`widget_top`, Test `widget_stapel.rs`).
+  Nachweis Board (Guition 23.12., Szene `bilder`): kleine Bilder in der
+  Liste, „Dateien“ offen nach 103 ms, Rollen 9 ms je Bild; Foto
+  `docs/nachweise/z81/guition_bilder_menue.jpg`.
+- [x] **Z112 Speicher im Dauerbetrieb** – Fund des Dauerlaufs vom 23.12.: Nach
+  rund 35 verschiedenen Programmen stürzte die Taskleiste ab und startete neu
+  (sie hob jedes Programmsymbol auf), und neben drei offenen Fenstern bekam
+  „Einstellungen“ oft keines mehr. Jetzt behält die Leiste höchstens zwölf
+  Symbole, und fehlt Speicher für ein Fenster oder einen Start, weichen
+  zuerst das fertige Glas und dann die gemerkten Symbole
+  (`kern::glas::speicher_schaffen`). Tests `speicher_dauer.rs` (ohne die
+  Korrektur 163 statt 38 KB), `kern/tests/speicher_knapp.rs`. Alle
+  Auswertungen der Board-Läufe zählen jetzt auch „ABSTURZ: Programm …“,
+  „zu wenig Systemspeicher“ und „kein Start“. Nachweis: Dauerlauf bei Z119.
+- [x] **Z113 Eigenes Hintergrundbild in voller Schärfe** – gespeichert wurde
+  ein Rohbild in halber Auflösung (115 KB), auf dem Schirm sah das weich aus.
+  Jetzt liegt es als JPEG in Schirmgrösse da (eigener kleiner Schreiber,
+  `kolibri/src/jpegschreiber.rs`, das Testfoto 14 KB), und Handyfotos
+  werden halb so stark verkleinert. Ein altes Rohbild bleibt lesbar. Tests
+  `jpegschreiber`, `einstellungen.rs`, `hintergrund_gross.rs`. Nachweis
+  Board: dasselbe Foto, viertes Bild (Hintergrund aus dem Bildbetrachter).
+- [x] **Z114 Menü zum Bild** – im Bildbetrachter oben rechts auf dem Bild ein
+  Knopf mit drei Punkten: „Als Hintergrund“ (gleich übernommen, Glas und
+  Akzentfarbe ziehen mit) und „Löschen“ (Rückfrage, Papierkorb, das nächste
+  Bild rückt nach, die Galerie stimmt danach). Ein kaputtes Bild lässt sich
+  nur löschen. Nicht im Stil „KolibriOS“. Test `bild_menue.rs` (per Touch).
+  Nachweis Board: dasselbe Foto (Menü, neuer Hintergrund, Rückfrage, danach
+  „1 von 13“ und der Hinweis).
+- [x] **Z115 Einstellungen wirken sofort** – jeder Schalter schrieb gleich in
+  den Flash, und das Programm wartete darauf (rund 0,6 s je Wert; ein
+  Stilwechsel schreibt fünf Werte).
+  Jetzt gilt eine Änderung sofort, geschrieben wird gesammelt, sobald 1,2 s
+  Ruhe ist, spätestens nach 8 s, und vor Neustart, Spielstart und Sicherung
+  (`konfig.rs`: `sichern_wenn_ruhig`, `sichern`). Wechselt das Aussehen,
+  zeichnet zuerst das Fenster vorn und danach der verdeckte Schreibtisch, und
+  hinter dem Vorhang setzt die Anzeige nichts mehr zusammen. Nachweis Board
+  (Guition 23.12., Szene `stil_tipp`, Tipp bis zum fertigen Bild, vorher →
+  nachher): zu „KolibriOS“ 4,6 → 0,5 s, zu Liquid Glass rund 5,0 → 0,7 s, zu
+  Dunkel 1,6–1,8 → 0,7 s, zu Hell rund 1,1 → 0,7 s. Geschrieben wird
+  einmal (rund 0,6 s, im Hintergrund, ohne Ruckler). Tests
+  `einstellungen_sammeln.rs`, `vorne_zuerst.rs`.
+  Bekannt: Geht der Strom in den ersten Sekunden nach einer Änderung weg,
+  gilt nach dem Start die alte Einstellung (die Datei selbst bleibt heil).
+- [x] **Z116 Ein Eintrag je Programm** – eine Rückfrage („Löschen?“) stand als
+  zweites Fenster in Taskleiste und Übersicht. Jetzt hat ein Programm einen
+  Eintrag; Antippen minimiert und holt beide Fenster, Wegwischen in der
+  Übersicht schliesst erst die Rückfrage, dann das Programm. Rückfragen haben
+  keinen Knopf zum Minimieren mehr (er liess das Programm dahinter ohne
+  Antwort stehen). Im Stil „KolibriOS“ wie bisher. Test
+  `taskleiste_dialog.rs`. Nachweis am Guition 23.12., Szene `frage`: ein
+  Eintrag, Tipp neben die Rückfrage ändert nichts, Verkleinern und Zurück
+  nehmen beide mit, Schliessen beantwortet zuerst die Rückfrage
+  (`docs/nachweise/z81/guition_frage_schnell_wetter.jpg`).
+- [x] **Z117 Schnelleinstellungen auf einer Glasplatte** – Kacheln und Regler
+  schwebten einzeln über dem Schreibtisch und waren über Widgets oder einem
+  Fenster schlecht zu lesen. Jetzt liegen sie auf einer Platte wie die
+  Mitteilungen daneben. Behoben: Nach dem Wechsel auf „Dunkel“ blieb ein
+  heller Rand stehen. Listen, die zu einem Eintrag springen
+  (Einstellungen, Store, Musik, Radio), zeigen vom Nachbarn ein Stück, statt
+  den gewählten am Rand auszublenden. Schieberegler tragen jetzt die gewählte
+  Akzentfarbe. Test `schnell_platte.rs`. Nachweis: selbes Foto.
+- [x] **Z118 Wetter: Verlauf eines Tages** – Tipp auf einen Tag der Vorschau:
+  Temperatur als Kurve mit den Werten, Regenwahrscheinlichkeit als Balken,
+  alle drei Stunden ein Symbol (nachts der Mond), heute ein Punkt bei jetzt.
+  Blättern mit den Pfeilen oder durch Wischen. Die Stunden kommen mit
+  derselben Abfrage von Open-Meteo. Nicht im Stil „KolibriOS“. Test
+  `wetter.rs` (per Touch, auch ein Tag ohne Stunden). Nachweis am Guition
+  23.12., Szene `verlauf` mit echten Werten: Tipp, Pfeil, Wischen (selbes
+  Foto); eine Seite in 32 ms gezeichnet.
+- [x] **Z119 Zerstückelter Speicher sperrt nichts mehr** – Fund des zweiten
+  Dauerlaufs vom 23.12. (Guition, acht Minuten): 2,6 MB frei, aber in
+  Stücken bis 488 KB; ab da lehnte das System jeden Start ab („kein Start“),
+  bis zum Neustart. Gleichzeitig standen im Bereich für Programme 14 MB leer.
+  Jetzt weichen grosse Blöcke des Systems (Fensterbilder, Glas) dorthin aus,
+  sobald sein eigener Speicher knapp oder zerstückelt ist, und kommen beim
+  Schliessen zurück (`kern::bereichspool::gross_holen`, `kern/src/alloc.rs`).
+  Test `kern/tests/gross_im_pool.rs` mit den Werten aus dem Lauf (ohne die
+  Korrektur kein Start), auch mit acht Fäden zugleich. Nachweis: Dauerlauf
+  am Guition 23.12., 40 min, 475 Programmstarts in allen fünf Aussehen: kein
+  Absturz, kein „Speicher voll“, kein abgelehnter Start, Speicher am Ende jeder
+  Runde wieder gleich (`docs/nachweise/z81/guition_dauerlauf_z119.txt`).
+  Derselbe Lauf mit Z120–Z123 am gleichen Tag: wieder 475 Starts, kein Absturz
+  (`docs/nachweise/z81/guition_dauerlauf_z123.txt`).
+- [x] **Z120 PDF: Text ohne eigene Schrift** – Rechnungen und Formulare nennen
+  oft nur „Helvetica“ oder „Times“, ohne die Schrift mitzuliefern. Dieser
+  Text erschien in der Pixelschrift, und fehlten auch die Breiten, war jeder
+  Buchstabe gleich breit. Jetzt zeichnet der Betrachter ihn mit der glatten
+  Systemschrift (fett, wenn der Name es sagt; Courier mit fester Breite) auf
+  die Breiten der 14 Standardschriften. Am PC mit MuPDF verglichen: die
+  Zeilen enden an derselben Stelle. Im Stil „KolibriOS“ bleibt die
+  Pixelschrift, die Breiten stimmen auch dort. Tests in `pdf.rs`,
+  `pdfbetrachter.rs`. Nachweis am Guition 23.12., Szene `pdf_wlan`, zwei
+  PDFs ohne eigene Schrift (`docs/nachweise/z81/guition_pdf_schrift.jpg`).
+- [x] **Z121 WLAN-Liste rollt** – die Netze standen auf Seiten mit
+  zwei Pfeilen; jetzt rollt die Liste unter dem Finger wie alle anderen, in
+  den Einstellungen und bei der Ersteinrichtung. Bekannte Netze stehen nach
+  einer Suche oben, eine Meldung deckt keine halbe Zeile mehr an. Im
+  Startmenü stehen lange Namen in zwei Zeilen, statt mit „…“ zu enden. Im
+  Stil „KolibriOS“ bleiben die Pfeile. Tests `wlan.rs`,
+  `ersteinrichtung.rs`, `wlan_suche.rs` (mit dem Finger gerollt, fünftes Netz
+  gewählt), `wol.rs`. Am Guition 23.12. geprüft: Seite, Suche und
+  Zustandszeile. Das Rollen selbst nur am PC mit eingespielten Berührungen:
+  Am Standort findet das Gerät ein einziges Netz.
+- [x] **Z122 Startmenü liegt bereit** – das fertige Bild des Menüs (Z95) passte
+  nur bis zur nächsten Minute, weil die Uhr des Schreibtischs unter dem Glas
+  liegt: Im Alltag rechnete es fast jedes Öffnen neu, am Guition 190–415 ms.
+  Jetzt zeichnet ein kurzer Dienst (`@menubild`) es vor, sobald 0,4 s lang
+  nichts geschieht und sich darunter etwas geändert hat (Schreibtisch mit
+  Uhr, Fenster, Aussehen, ein Tipp); nicht gesperrt, nicht bei dunklem
+  Bildschirm, nicht wenn der Speicher knapp ist, und ein Tipp bricht es ab.
+  Test `menue_vorab.rs`: Bild Punkt für Punkt gleich dem selbst gezeichneten,
+  auch nach der Minute, über einem Fenster und nach dem Wechsel auf dunkel.
+  Nachweis am Guition 23.12., Szene `tempo`: erstes Öffnen nach dem Start
+  und nach anderen Programmen 30–64 ms (vorher 190–415 ms). Öffnet man es
+  schneller, als das Vorzeichnen braucht, zeichnet es wie bisher selbst.
+- [x] **Z123 Übergänge flüssiger** – ein Übergang über den ganzen Schirm
+  zeigte am Guition nur drei Bilder in 99 ms. Jeder Punkt wurde dabei in zwei
+  Durchgängen aus dem langsamen Speicher geholt (Fenster einsetzen, altes
+  Bild darüber mischen). Jetzt in Streifen, die in den Zwischenspeicher
+  passen, zwei Punkte in einem Zug, grosse Flächen in Viertelstufen (ohne
+  Multiplikation); und er beginnt gleich mit der ersten Stufe, statt das alte
+  Bild noch einmal ganz zu zeigen. Tests: Streifen und ganzes Bild stimmen
+  überein (`kern/tests/abgang.rs`), Mischen wie Punkt für Punkt
+  (`grafik.rs`). Am Guition 23.12.: Mischen einer Fensterfläche (640 × 312)
+  10–12 ms statt rund 17 ms, Fenster erscheinen in 112–129 ms (vorher
+  157–181 ms), Seitenwechsel 80–102 ms (vorher 99–125 ms). Schneller geht es
+  dort kaum: Die Ausgabe eines ganzen Bilds braucht selbst rund 26 ms.
+  Nebenbei: Eingabefelder folgen dem Design, wenn es bei offenem Dialog
+  wechselt, und die Zustandszeile des WLAN kürzt an den Kommas.
+- [x] **Z124 Wetter und Nachrichten ohne WLAN** – das Wetter zeigt beim Öffnen
+  sofort den letzten Stand (Zeile „Stand 14:30 · Kein WLAN“ in Orange) statt
+  einer leeren Seite; ohne Daten und ohne WLAN führt ein Knopf zu den
+  Einstellungen. Kommt das WLAN, laden Wetter und Nachrichten von selbst.
+  Tests `wetter.rs`, `rss.rs` (Tipp auf den Knopf, Nachladen).
+- [x] **Z125 Ordner auf dem Desktop** – beim Anordnen ein Symbol mitten auf ein
+  anderes ziehen ergibt einen Ordner (blau hinterlegt, Hinweis „Loslassen legt
+  es in den Ordner“); am Rand der Zelle tauschen die beiden wie bisher. Er
+  heisst nach dem Inhalt (Spiele, Netzwerk, Medien, Werkzeuge), bis man ihn
+  umbenennt, und öffnet sich als Glasfeld über seiner Stelle. Langer Druck:
+  umbenennen, auflösen, ein Programm herausnehmen. Im Startmenü legt ein langer
+  Druck ein Programm auf den Desktop oder nimmt es weg. Ein Tipp neben ein
+  offenes Menü (Startmenü, Kontextmenü, Ordner, Karte, Schnelleinstellungen)
+  schliesst jetzt nur dieses: Bisher ging er auch an das darunter – ein
+  Programm startete, oder „Malen“ bekam einen Punkt. Reicht der Platz nicht,
+  sagt es ein Hinweis, statt dass ein Widget still verschwindet. Im Stil
+  „KolibriOS“ bleibt alles wie früher, ohne Ordner. Test `ordner.rs`. Fund am
+  Guition: Ein Ordner am linken Rand hatte einen schwarzen Streifen und
+  verschobene Symbole an der Kante – sein Fenster ragte mit dem Schatten über
+  den Bildschirm hinaus; jetzt passt auch der Schatten. Nachweis: am Guition
+  per Touch angelegt, geöffnet, Programm gestartet, Menü, aufgelöst, kein
+  Absturz (`docs/nachweise/z81/guition_ordner.jpg`).
+- [x] **Z126 Tempotest** – fünfter Reiter der Netzwerk-Werkzeuge: Laden, Senden
+  und Reaktionszeit der Internet-Verbindung mit Bogen und Verlauf, gemessen
+  gegen den offenen Messdienst von Cloudflare (7 s je Richtung, höchstens
+  60 MB). Übertragen werden nur Nullen, nichts vom Nutzer. „Stopp“ bricht ab.
+  Test `tempo.rs` mit eigenem Messdienst am PC (ganze Messung, Stopp,
+  Ablehnung, Kreuz mittendrin). Nachweis: am Guition im echten WLAN gemessen
+  (`docs/nachweise/z81/guition_tempotest.jpg`, Werte bei Z127).
+- [x] **Z127 Schneller laden** – Fund des Tempotests: 4,0 Mbit/s laden und
+  senden, obwohl das WLAN mehr als 20 schafft (W8). Grund: lwIP lässt je
+  Verbindung nur 5,6 KB unterwegs sein. Empfangsfenster jetzt 32 KB im PSRAM
+  (`sdkconfig.defaults`), freier Speicher gleich. Beim Senden verwirft die
+  Firmware des C6 zu grosse Stösse, darum dort 14 KB. Nachweis: je zwei
+  Messungen mit dem Tempotest am Guition, vorher 4,0 laden und 4,0 senden,
+  jetzt 13,5 und 8,9 Mbit/s (`docs/nachweise/z81/guition_tempotest.txt`).
+- [x] **Z128 Wettersymbol bewegt sich** – Regen und Schnee fallen, Wolken und
+  Nebel ziehen, die Sonne dreht sich, bei Gewitter blitzt es; nachts Mond und
+  Sterne (Tag oder Nacht am Ort sagt der Wetterdienst). Gezeichnet wird nur
+  das Symbol, 20-mal je Sekunde; ohne Animationen steht es still, im Stil
+  „KolibriOS“ bleibt das alte. Test `wetter.rs` (Bewegung nur im Symbol,
+  Stillstand ohne Animationen, Bild `z128_arten`). Nachweis: Guition, 0
+  Abstürze, 2 ms je Bild (`docs/nachweise/z81/guition_wetter_glas.jpg`).
+- [x] **Z129 Bildschirmtastatur für zwei Daumen** – Fund: Wer den nächsten
+  Buchstaben drückte, bevor der vorige Finger weg war, bekam gar keinen (zwei
+  Finger galten als Zoom), und „Löschen“ wiederholte beim Halten nicht. Die
+  Tastatur bekommt jeden Finger jetzt einzeln: Der nächste Druck schreibt den
+  vorigen Buchstaben, ein Tipp in die Lücke gilt der näheren Taste. Halten
+  wiederholt „Löschen“ und die Pfeile (nur so schnell, wie das Programm
+  mitkommt), Halten auf einem Buchstaben zeigt Akzente, Wischen auf der
+  Leertaste bewegt die Schreibmarke, zweimal Umschalten stellt fest. Test
+  `tastatur_finger.rs` (schlägt mit dem alten Code fehl: kein einziger
+  Buchstabe). Nachweis: am Guition eingespielt – „schnell mit zwei daumen“ mit
+  überlappenden Fingern, Akzent gewählt, durch Halten alles gelöscht
+  (`docs/nachweise/z81/guition_tastatur.jpg`).
+- [x] **Z130 Tipps mit zwei Fingern** – dieselbe Ursache bei allen anderen
+  Knöpfen: Zwei Tipps, die sich überlappen (Rechner, Spiele), gingen beide
+  verloren. Zwei ruhende Finger sind jetzt zwei Tipps in ihrer Reihenfolge,
+  erst Bewegung macht daraus einen Zoom; ein ruhender Daumen am Rand hindert
+  den anderen Finger nicht. Test in `gesten.rs` (schlägt mit dem alten Code
+  fehl). Nachweis: Guition, „123 + 456 =“ mit überlappenden Fingern ergibt
+  579, zwei schnelle Tipps decken bei „Paare“ beide Karten auf, 0 Abstürze
+  (`docs/nachweise/z81/guition_zweifinger.jpg`).
+- [x] **Z131 Wettersymbol auf dem Sperrbildschirm** – neben Temperatur und
+  Wort, in hellen Farben für Fotos und Glas, im Always-on-Bild gedämpft. Test
+  `sperre.rs`. Nachweis: Guition (dasselbe Bild wie Z130, rechts).
+- [x] **Z132 Timer mit Ring** – läuft der Timer, zeigt ein Ring den Rest,
+  darin die Zeit und wann er endet; daneben „−1 min“ und „+1 min“. Vor dem
+  Start Schnellwahl von 1 bis 30 Minuten, nach dem Ende „Nochmal“. Bisher
+  standen auch im Lauf die Pfeile zum Stellen da. Neu gezeichnet wird nur der
+  Ring, wenn er um einen Punkt kürzer ist. Im Stil „KolibriOS“ unverändert.
+  Test `uhr.rs`. Nachweis: Guition, Schnellwahl, +1 min und Pause bedient, 12
+  ms je Bild, 0 Abstürze (`docs/nachweise/z81/guition_uhr.jpg`).
+- [x] **Z133 Wecker mit Wochentagen** – bisher klingelte er jeden Tag. Jetzt
+  wählbar (`alarm_days` in der Einstellungsdatei; fehlt es, wie bisher jeden
+  Tag); ohne Tag klingelt er einmal und geht dann aus. Darunter steht, wann er
+  das nächste Mal klingelt, das Widget nennt den Tag, der Sperrbildschirm zeigt
+  ihn nur, wenn es in den nächsten 24 Stunden ist. Test `uhr.rs` (Sonntag
+  still, einmal, danach aus). Nachweis: Guition, Samstag und Sonntag
+  abgewählt (dasselbe Bild).
+- [x] **Z135 Solitär: Karten fliegen** – Beim Ziehen, Ablegen, Zurücknehmen und
+  beim Abräumen am Schluss fliegen die Karten an ihren Platz (0,17 s, beim
+  Abräumen 0,08 s je Karte und damit nicht langsamer als vorher). Neu
+  gezeichnet wird je Bild nur, was die Karte verdeckt hat. Ohne Animationen und
+  im Stil „KolibriOS“ wie bisher. Tests `solitaer.rs`, `solitaer_abraeumen.rs`,
+  `fluege_je_zug`. Nachweis: Guition, sechsmal gezogen, Ass per Doppeltipp
+  abgelegt, 1 ms je Bild, höchstens 15, 0 Abstürze
+  (`docs/nachweise/z81/guition_solitaer.jpg`).
+- [x] **Z134 Bewegung in Spielen** – „Vier in einer Reihe“: Der Stein fällt
+  hinter dem Brett (zu sehen nur durch die Löcher) und springt einmal kurz.
+  Zahlenschieber: Die Steine gleiten, verschmolzene blähen sich kurz auf, der
+  neue wächst. Schach: Die Figur gleitet an ihren Platz (bei der Rochade auch
+  der Turm), eine geschlagene steht, bis sie da ist. Paare: Die Karten drehen
+  sich um. Ohne Animationen und im Stil „KolibriOS“ wie bisher. Schnelles
+  Spielen leidet nicht: Ein neuer Wisch bricht das Gleiten ab, ein Tipp
+  während der Bewegung gilt danach. Dabei gefunden: Der Zahlenschieber verlor
+  Wische, die weniger als 0,3 s auseinander lagen; jetzt zählt jeder neu
+  aufgesetzte Finger. Tests `vier.rs`, `zahlenschieber.rs`, `schach.rs`,
+  `paare.rs` (unterwegs sichtbar, danach Punkt für Punkt dasselbe Bild wie
+  ohne Bewegung). Nachweis: Guition, 0 Abstürze; je Bild 2 ms (Stein fällt),
+  11 ms (Steine gleiten), 2 ms (Schach), 1,4 ms (Karten drehen)
+  (`docs/nachweise/z81/guition_spiele.jpg`, `guition_zweifinger.jpg`).
+- [x] **Z136 Platz im Abbild** – Levels von „Pudding Panic“ und die Texte des
+  Browsers gepackt abgelegt (das Abbild des Guition war zu 99,5 % voll).
+  Nachweis: Guition, Startseite, Lizenzseite und Spiel mit 60 FPS
+  (`nachweise/z81/guition_gepackt.jpg`), Abbild 5 936 512 Byte = 97,4 %.
+- [x] **Z137 Musik mit Titel, Interpret und Cover** – aus ID3 und Ogg gelesen,
+  auch auf Insel und Sperrbildschirm; Radio mit demselben Kopf. Behebt: Bei
+  Dateien mit grossem Cover fehlte die Länge. Nachweis: Guition, Szene
+  `cover` (`nachweise/z81/guition_musik.jpg`: Player, Insel-Karte, Sperrbildschirm).
+- [x] **Z138 Im Titel spulen** – am Balken ziehen, für MP3, WAV, Ogg und MIDI;
+  Ogg bekommt eine Länge. Nachweis: Test `musik_spulen`; Guition: am Balken
+  gezogen, Log „gespult nach 0:24“, Vorrat dabei nie unter 510 ms.
+- [x] **Z139 Titelliste und „Dateien“ mit Angaben** – Liste mit Titel und
+  Interpret, Cover als kleine Vorschau. Nachweis: wie Z137 (Titelliste links
+  im Player); „Dateien“ auf dem PC (`musik_cover`).
+- [x] **Z140 Seite „Ton“** – Weckton wählen (Klassisch, Glocken, Harfe,
+  Digital) und anhören, leise beginnen, Tastatur klickt, Ton bei Mitteilungen
+  (alles ausser dem Weckton zuerst aus; Stil „KolibriOS“ unverändert). PC:
+  Tests `toene`, `einstellungen`, `uhr`, `tastatur_finger` grün. Nachweis:
+  Guition, Harfe gewählt (`nachweise/z81/guition_musik.jpg`, unten rechts).
+- Sechstes Review (23.12., Subagent, Z127–Z131): acht Befunde, alle im Code
+  nachgeprüft und behoben. (1) Schwer: `main.rs` rückte den zweiten Finger auf
+  den ersten Platz, sobald der erste losliess – mit zwei Daumen wäre aus „abc“
+  am Gerät „abb“ geworden, und die Korrektur Z21 (Steuerknüppel in „Pudding
+  Panic“) war damit wirkungslos. Weder Tests noch Autopilot gehen durch diese
+  Stelle; der Test bildet jetzt den Weg vom Touch-Chip an nach und schlägt mit
+  dem alten Aufrücken fehl („abbdem“ statt „abcdem“). (2) Wechselte zwischen
+  zwei Bildern der Finger, ging ein Tipp verloren (`Fingerstand`, Test in
+  `input.rs`). (3) Zwei ruhende Finger, einer hebt ab: Es öffnete sich ein
+  Menü. (4) Übernahm das Touchpad mitten im Halten, löschte die Tastatur
+  weiter. (5) „Löschen“ 0,42 s gehalten tat nichts. (6) Lag noch ein Finger auf
+  der Tastatur, ging ein Tipp daneben (etwa „OK“) verloren. (7) Das Rollen der
+  Fernbedienung über der Tastatur kam nicht an. (8) Tippen zählte nicht als
+  Berührung (Vorzeichnen des Startmenüs).
+- Fünftes Review (23.12., Subagent, Z124–Z126): neun Befunde, alle im Code
+  nachgeprüft und behoben. (1) Schwer, seit Z116: Ein langer Druck ins Textfeld
+  eines Dialogs (Umbenennen, WLAN-Passwort) öffnete das Menü mit „Einfügen“,
+  das keinen Tipp annahm; das Programm hing. Test in `ordner.rs` (schlägt mit
+  dem alten Code fehl), am Guition per Touch geprüft
+  (`docs/nachweise/z81/guition_textfeld_menue.jpg`). (2) Das Wetter lud nach einem Ausfall des WLANs nicht
+  von selbst, wenn es mit WLAN geöffnet worden war (`wetter.rs`). (3) Der offene
+  Ordner blieb hinter einem anderen Fenster stehen und schluckte dort einen
+  Tipp; ein Doppeltipp öffnete zwei. (4) Ein langer Druck neben ein Menü tat
+  nichts, jetzt schliesst er es. (5) Kontextmenü neben offener Insel-Karte war
+  tot. (6) Stil „KolibriOS“: Mit mehr als 15 Programmen lagen die letzten
+  ausserhalb des Bildschirms. (7) Titelleiste ziehen und Wischen wirkten unter
+  einem offenen Menü. (8) Im Stil „KolibriOS“ sind Wetter und Nachrichten wieder
+  genau wie früher. (9) Ein Ordner behält seine Stelle, wenn eines seiner zwei
+  Programme im App-Store entfernt wird.
+- Viertes Review (23.12., Subagent, Z111–Z119): sieben Befunde, alle im Code
+  nachgeprüft und behoben, vor der Auslieferung. (1, 2) Schwer: Ein Programm
+  mit vollem Speicher konnte enden, während es eine Sperre des Systems hielt
+  (Symbolspeicher, Einstellungen) – danach wartete alles auf sie. Jetzt endet
+  es erst nach dem Kern-Abschnitt; `kern/tests/ende_im_kern.rs` schlägt mit
+  dem alten Code fehl. (3) Beim Wechsel des Hintergrunds lag das alte
+  Ersatzbild noch im Speicher, während das neue entpackt wurde. (4)
+  Zwischenspeicher im Pool wichen einem Programm nicht, dem dort der Platz
+  fehlte. (5) Ein Start rechnete den Block als frei, den das Programm selbst
+  bekam; zu 4 und 5 `kern/tests/start_im_pool.rs` (schlägt mit dem alten Code
+  fehl). (6) Ein Tipp neben eine Rückfrage legte das Programm über sie,
+  Verkleinern liess sie allein stehen: Sie bleibt jetzt vorn, Tipps daneben
+  gelten nicht, Schliessen beantwortet zuerst sie
+  (`taskleiste_dialog.rs`). (7) Einstellungen wurden bei dauernder Bedienung
+  erst spät gesichert, und nach einem Neustart des Schreibtischs gar nicht im
+  Hintergrund.
+- Drittes Review (23.12., Subagent, Z99–Z110): zehn Befunde, alle im Code
+  nachgeprüft und behoben. Schwer: Nach dem Rollen in Galerie und
+  Task-Manager waren ×, Verkleinern und „Beenden“ tot (12.1 nimmt alle Knöpfe
+  weg; jetzt nur die des gerollten Teils) – die neuen Tests schlagen mit dem
+  alten Code fehl. Dazu: Foto-Widget prüft den System-Heap und fragt ohne
+  Bilder immer seltener nach; ein halb geladenes Vorschaubild gilt nicht als
+  fertig; in der Liste der Mitteilungen öffnet eine Zeile immer das Ihre, und
+  eine neue erscheint gleich; der Tipp aufs Notiz-Widget holt offene Notizen
+  nach vorn, statt ein zweites Fenster auf dieselbe Datei zu öffnen; im Stil
+  „KolibriOS“ wieder wie früher: kein Menü auf freier Stelle, Tipp auf einen
+  Hinweis schliesst nur, Dateidialog zeigt alles; lange Dateinamen in der
+  Mitteilung gekürzt.
+- Review Z85–Z88 (22.12., Subagent): elf Befunde, alle behoben – u. a. lief
+  die Pille leer, solange das Programm vorn war; ein Tipp auf die
+  Taskleiste verdeckte sie; die Übersicht bemerkte „Start“ nicht.
+- Zweites Review Z85–Z90 (22.12., Subagent): vier Befunde, alle behoben und
+  mit Test. (1) Schwer: „Entsperren“ liegt genau über „Alle schliessen“ der
+  Übersicht darunter, der Tipp schloss alle Programme; jetzt erfährt sie nur
+  noch Drücke auf die Taskleiste und endet mit der Sperre. (2) Die
+  Schnelleinstellungen blieben hinter dem Kalender stehen. (3) Mehrere
+  empfangene Dateien ergeben eine Mitteilung statt je eine. (4) Lange
+  Dateinamen stehen in der Liste an einem Stück.
+  Dabei gefunden: Mitteilungen lagen nie über den anderen Fenstern, weil sie
+  das verlangten, bevor es ihr Fenster gab; und ein sehr kurzer Tipp
+  schloss sie nicht. Beides behoben (`notify.rs`).
+- Startmenü beim ersten Öffnen: 100–120 ms gingen fürs Auspacken der Symbole
+  weg. Die Taskleiste holt sie jetzt vorab (`startmenue::vorrat`), und das
+  Menü malt seine Zellen reihenweise statt einzeln (jedes `sys::malen`
+  wartet auf die Fensterwelt). Am Guition erstes Öffnen 468 → 330 ms, im
+  Mittel über drei 383 → 331 ms.
+- [x] **Z83 Browser im neuen Aussehen** – Werkzeugleiste (Zurück, Vor,
+  Neu laden/Anhalten, Adresse, Stern, Tabs, Menü), schmale Bildlaufleisten,
+  geglättete Schrift, neue Startseite, kurze deutsche Fehlermeldungen; im
+  Stil „KolibriOS“ die Pixelschrift. Nachweis: NetSurf-Suiten (64 Bit und
+  i686) grün, `browser_menue`; in jeder Runde der Dauerläufe zu Z81 offen.
+- [x] **Z84 Absturz nach zwei WLAN-Suchen** (22.12., steckt auch in 1.2) –
+  Die Liste der Netznamen im WLAN-Treiber (`firmware/src/wlan.rs`,
+  `ROH_NAMEN`) legte ihr Sperrobjekt im Heap des Programms an, das zuerst
+  sucht. Nach dessen Ende griff die nächste Suche ins Leere: Einstellungen →
+  WLAN, schliessen, WLAN-Analyse öffnen → ganzes System neu gestartet (nur,
+  wenn beim Start kein bekanntes Netz da war). Jetzt im Kern-Abschnitt.
+  Dieselbe Falle beim Puffer für die Logausgabe während eines
+  Bildschirmfotos (`hw.rs`). Nachweis: Die Dauerprobe
+  stürzte vorher an dieser Stelle ab, danach nicht mehr; Dauerlauf zu 1.3
+  (R13) mit beiden Programmen in jeder Runde, 0 Abstürze.
+- [x] **R13 Release 1.3** (Nutzer 22.12.: „Mache auch mal einen Github
+  Release, … einfach mit denen sachen die sicher schonmal fehlerfrei
+  laufen“) – der gepushte Stand (Z12–Z80, Z82) und Z84, ohne die neue
+  Oberfläche (Z81, Z83 in Arbeit). Gebaut in einem
+  eigenen Arbeitsbaum mit eigener Kopie der NetSurf-Quellen. Nachweis: alle
+  683 Tests (FEHLER=0); Paket `docs/nachweise/v13/release_paket_v1.3.txt`;
+  Dauerlauf am Guition 40 und 35 min, 26 Runden über 34 Programme,
+  928 Programmstarts, 0 Abstürze, interner RAM 197 → 204 KB
+  (`dauerlauf_guition_v1.3.txt`); Starttest beider Boards
+  (`starttest_release_v1.3.txt`); Update über WLAN 1.2 → 1.3 am Guition mit
+  der Release-Datei, bitgleich (`update_guition_1.2_auf_1.3.txt`).
+  Fund des ersten Dauerlaufs: Radio und Fernbedienung starteten am Gerät
+  nicht mehr – die Programmtabelle für 32 Bit zählte `SHELL[0]…[43]` von
+  Hand auf und war seit Z78/Z79 zu kurz. Jetzt zusammengesetzt; Test
+  `jeder_eintrag_hat_sein_programm` (i686).
+- [ ] **Z68 Antwort auf die Pull Requests von erni4711 (Nutzer 21.12.)** –
+  er hat den grossen PR wie vorgeschlagen aufgeteilt (#6 Board, #7 native
+  Auflösung, #8 FTP, #9 Quellen-Downloader, #10 SHT3x, #11
+  Speicheranzeige, #12 Speicher-Apps, #13 Doku/Lizenzen, #14 ESPHome-OTA)
+  und fragt in #6 nach der Lizenz seiner Bilder und Ständer-Dateien
+  (Apache 2.0). Antwort entwerfen, mit dem Nutzer abstimmen, posten.
+  Stand 21.12.: alle neun PRs gelesen (zwei Prüfer, schwere Befunde selbst
+  nachgesehen), neun Antworten entworfen, noch nichts gepostet. Reihenfolge:
+  #9 (nur Kommentare), #6 (Rebase, `LORA`), dann #11, #10, #7; #13
+  auf die anderen aufteilen. Entscheid des Nutzers nötig: #8 (FTP neben
+  „Dateien über WLAN“?), #12 (nativer Code von der SD-Karte?), #14
+  (Firmware ohne Prüfung der Herkunft übers WLAN?). #14 nimmt ausserdem die
+  Z21-Absicherung in `libini.rs` zurück, #12 baut für das Board nicht
+  (`natives_abbild_setzen` fehlt).
+  Stand 24.12. („arbeite alle Pull Requests durch“): übernommen #9, #11
+  (Z161), #6 (Z162), #10 (Z163); für #8 gibt es Z164. #7 wartet auf eine
+  Fassung über dem neuen `main`, #13 ist erledigt (Texte gehören zu #14 bzw.
+  #12), Entscheid des Nutzers zu #12 und #14. Antworten angepasst, nichts
+  gepostet.
+- Nutzerwünsche 20.12. (Reihenfolge nach Rücksprache): **Widgets auf dem
+  Desktop** (Uhr, Wetter, Akku), **Sperrbildschirm** mit Always-on-Anzeige
+  (gedimmt: Uhr, Datum, Akku, nächster Wecker/Termin) und **PIN**,
+  **dunkles Design**, **Suche im Startmenü** und zuletzt benutzte
+  Programme, **Wake-on-LAN**, **Nachrichtenleser (RSS)**, **Termine im
+  Kalender** mit Erinnerung, **Dateien über WLAN** (Browser am PC/Handy),
+  **Meshtastic als Beta** (Z47, ohne Modul am PC getestet), **Schach**.
+  Nicht gewünscht: Stimmgerät, Lautstärkemesser.
+  Nachträge 21.12.: **Widgets und Apps auf dem Desktop verschieben** (wie
+  Android: Raster, Widgets über mehrere Zellen, Apps rücken nach; eigener
+  Modus „Anordnen“ aus dem Kontextmenü, damit die Touch-Erkennung bleibt)
+  – nach der Startmenü-Suche. **Sperrbildschirm schöner gestalten**
+  (Nutzer: „sieht nicht so schön aus, wie ich es erwartet habe“) – in der
+  Reihenfolge, nicht dringend.
+- [x] **Z141 Notizen auf Glas** – Liste mit Name und Textanfang, runder
+  Plus-Knopf, höheres Textfeld auf klarem Glas; beim Tippen fast die ganze
+  Breite und nur ein Haken. Eigene Notizen speichern sich von selbst (Tastatur
+  zu, andere Notiz, Schliessen, 4 s Pause); Dateien anderer Ordner behalten
+  „Speichern“ und die Warnung. Stil „KolibriOS“ unverändert. PC:
+  `notizen.rs` (64 Bit), `extrem`, `fps_lauf` (32 Bit) grün, Bilder
+  `z141_*.png` angesehen. Nachweis: Guition, getippt, Haken, Log „gespeichert
+  …/iruo (Copy 2).txt“ (`nachweise/z81/guition_notizen_suche.jpg`).
+- [x] **Z142 Zeichen in den Kontextmenüs** – alle Menüs des Systems (Dateien,
+  Desktop, Ordner, Textfelder, Browser) mit Zeichen, „Löschen“ und „Entfernen“
+  rot. PC: `ablage`, `bild_menue`, `desktop_menue`, `ordner`, `radio`, `rss`
+  grün, Bilder angesehen. Nachweis: Guition, langer Druck auf ein Symbol
+  (wie Z141, unten rechts).
+- [x] **Z143 Suche findet auch Inhalte** – im Startmenü ab zwei Buchstaben
+  Notizen (Name, ab drei Buchstaben auch der Text), Termine ab heute und
+  Dateien der Karte, die sich öffnen lassen; ein Termin öffnet den Kalender am
+  richtigen Tag. Ein eigener Faden liest einmal beim Öffnen der Suche. Eine
+  offene Notiz zeigt den neuen Stand, wenn ein anderes Fenster sie geändert
+  hat. Suchfeld in glatter Schrift mit Hinweis. Stil „KolibriOS“ unverändert.
+  PC: `suche.rs` (64 und 32 Bit) grün, `z143_*.png` angesehen. Nachweis:
+  Guition, „iru“ findet drei Notizen (wie Z141).
+- [x] **Z144 Musik-Widget** – zwei Zeilen hoch: Cover, Titel, Interpret und
+  drei Tasten; dieselbe Kachel zeigt das Radio. Die Tasten wirken, ohne das
+  Programm zu öffnen, ein Tipp daneben holt es nach vorn. Aus, bis man es in
+  den Einstellungen einschaltet (neuntes Widget, `AN` darum 16 Bit). Stil
+  „KolibriOS“ unverändert. PC: `musik_cover`, `notiz_foto_widget`,
+  `widget_stapel` (64 und 32 Bit) grün, `z144_*.png` angesehen. Nachweis:
+  Guition, spielt / Pause / nächster Titel
+  (`nachweise/z81/guition_musikwidget.jpg`).
+- [x] **Z145 Hinweis „Speicher fast voll“** – unter 24 KB freiem internem
+  Speicher kommt einmal eine Mitteilung, ein Tipp öffnet die Seite
+  „Speicher“. Anlass: Beim Lauf am Guition waren nur noch 8 KB frei, der
+  Browser konnte Verlauf und Cookies nicht speichern, und man merkte nichts.
+  PC: `tests/platz.rs` grün, `z145_platz.png` angesehen. Dazu drei kleine
+  Verbesserungen: „100 %“ im Player wird nicht mehr gekürzt, das Klangbild
+  zeigt in Ruhe keine Punktreihe mehr, und der Titel einer Mitteilung bleibt
+  auch über zwei Zeilen ein Titel. Nachweis: Guition (wie Z141, oben links).
+- [x] **Z146 Spiele in der Sprache des Systems** – „Pudding Panic“ und die
+  Blocknamen der Würfelwelt waren immer deutsch. Jetzt englisch oder deutsch
+  wie der Desktop (er merkt die Sprache beim Wechsel ins Spiel im NVS): Menüs,
+  Geschichte, Meldungen und alle Tipps der acht Kapitel. Der neue Test
+  `texte_passen_in_beiden_sprachen` fand zwei deutsche Tipps in Kapitel 8, die
+  breiter als das Bild waren – gekürzt. Nachweis: Guition, Kapitel 1 auf
+  Englisch mit 60 FPS (`nachweise/z81/guition_gepackt.jpg`, unten).
+- [x] **Z147 Schliessen und Minimieren gehen nach dem Blättern wieder** –
+  Musik, Radio und Nachrichten malen beim Blättern nur die Liste neu
+  (Funktion 12.1 ohne Funktion 0). Der Kern warf dabei auch die Knöpfe der
+  Titelleiste weg: Man sah sie, aber ein Tipp tat nichts, bis das Fenster ganz
+  neu gezeichnet wurde. Der Fehler steckt schon in 7721a0f. Gefunden am
+  Guition (Szene `cover`: das Musikfenster liess sich nicht minimieren), mit
+  einem Messlauf belegt (Knopfliste des Fensters ohne Systemknöpfe). Der Kern
+  behält sie jetzt; Tests in `kern_grenzen`, `radio` und `rss` waren vorher
+  rot. Nachweis: Guition, dieselbe Szene minimiert das Fenster, die Karte der
+  Insel erscheint (`nachweise/z81/guition_musik.jpg`, oben rechts).
+- [x] **Z148 Neue Notizen und Ordner mit Zahl** – eine neue Notiz mit gleichem
+  Anfang hiess „iruo (Copy 2)“, obwohl sie keine Kopie ist (am Guition
+  gesehen). Jetzt „iruo 2“, neue Ordner ebenso; echte Kopien heissen weiter
+  „(Copy)“. Nachweis: neuer Schritt in `tests/notizen.rs`, grün.
+- [x] **Z149 Riesige Bildbreite aus einem C-Programm** – Funktion 65 mit z. B.
+  0x40000001 Punkten Breite: Auf 32 Bit lief „Breite mal 4“ über und wurde
+  klein, der Griff in die Zeile ging daneben (Panik im Kern). Gerechnet wird
+  jetzt sättigend. Nachweis: `riesige_masse_nur_sichtbarer_teil` auf i686
+  ohne Überlaufprüfung (wie am Gerät) vorher rot, jetzt grün. Dazu laufen
+  `rss` und `radio` in der Testreihe auch auf 32 Bit.
+- [x] **Z150 Offene Menüs gehen mit** – Startmenü, Schnelleinstellungen und
+  Ordner merken sich beim Öffnen, was unter ihrem Glas liegt, samt dem
+  Schatten rings um die Platte. Änderte sich dahinter ein Widget (neue Minute,
+  neuer Titel), blieb dort ein Streifen mit dem alten Text stehen (auf dem
+  README-Bild gesehen). Jetzt holen sie es neu, sobald kein Finger aufliegt.
+  Nachweis: `tests/menue_vorab.rs` vergleicht Punkt für Punkt mit einem frisch
+  geöffneten Menü; vorher rot, für beide Fenster einzeln geprüft. Dazu zeigt
+  das Klangbild einen einzelnen Ton als Hügel statt als Pfahl hinter den
+  Tasten (Test `ein_ton_ist_ein_huegel`).
+- [x] **Z151 Lesbar auf jedem Hintergrund** – Der Kontrast jedes Textes gegen
+  seinen echten Untergrund, gemessen über alle Hintergründe in Hell und Dunkel
+  (31 Ansichten je Hintergrund, rund 10 000 Texte): Im hellen Design stand
+  über den dunklen Verläufen dunkle Schrift auf dunklem Glas, in Widgets,
+  Taskleiste, Seitenleisten und bei den Kalenderwochen bis 1,2 : 1. Mit einem
+  eigenen dunklen Foto ebenso.
+  - Widgets, Taskleiste, Insel und App-Übersicht nehmen über einer dunklen
+    Stelle dunkles Glas mit heller Schrift, auch im hellen Design. Weisses
+    Glas müsste dort so stark decken, dass es milchig würde.
+  - Fenster, Menüs und Seitenleisten decken örtlich nur so viel mehr, wie die
+    Schrift braucht (`Material::lesbar`). Über den mitgelieferten hellen
+    Bildern bleibt das Glas so klar wie bisher.
+  - Nebentext etwas kräftiger, nicht gewählte Reiter, Kalenderwochen und
+    Rechenzeichen des Taschenrechners auch. Sperrbildschirm: über hellen
+    Bildern dunkler, die Farben bleiben.
+  - Namen unter den Symbolen haben einen dunklen Saum, wenn darunter Hell und
+    Dunkel aneinanderstossen.
+  - Symbole auf dem Desktop wählen Kachel und Zeichen nach ihrer Stelle:
+    „Glas, schlicht“ und „Einfarbig“ standen dunkel auf dunkel.
+  - Der Sperrbildschirm zeigt Wetter nur noch mit gewähltem Ort, wie das
+    Widget (am Guition gesehen).
+  - Nachweis: `tests/glas_lesbar.rs` (Widget, Leiste, Symbol und Name über
+    hellem, dunklem und gestreiftem Bild; ohne den Saum rot) und
+    `schrift_auf_glas_hat_kontrast` im Kern (216 Farben: Text ab 6,5 : 1,
+    Nebentext ab 3,7 : 1, über Grau ab 4,3 : 1). Guition, Szene `lesbar`:
+    `nachweise/z81/guition_lesbar.jpg`. Das Tempo blieb (Startmenü 53 ms,
+    Dateien 105 ms bis zum fertigen Bild).
+  - Dabei geprüft, ohne Befund: abgeschnittene oder gekürzte Texte in allen
+    Programmen (rund 6000 Texte) und Tippflächen unter 34 Punkten (nur die
+    Kalendertage mit 62 × 32).
+- [x] **Z152 Beim Malen nie nach der Fensterwelt fragen** – Fund der Prüfung
+  zu Z151: Die Insel fragte beim Zeichnen nach der Bildschirmgrösse. Wer
+  malt, hält das Bild seines Fensters; wer den Bildschirm zusammensetzt, hält
+  die Fensterwelt und wartet auf dieses Bild. Beide zugleich: Das ganze
+  System steht. Sehr selten, aber ohne Ausweg; an einer zweiten Stelle (Karte
+  der Insel) schon länger so. Beide behoben. Am PC bricht jetzt jeder Test
+  ab, der beim Malen nach der Fensterwelt fragt. Nachweis: Die Testreihe
+  läuft mit dieser Prüfung durch, keine dritte Stelle. Auch fünf weitere
+  Funde sind behoben: dunkle Symbole in der Taskleiste, Punkte gestapelter
+  Widgets, rote Akkuanzeige, Logo und Karte der Insel auf dunklem Glas.
+- **Achtes Review (23.12., Z141–Z144):** acht Befunde, alle behoben.
+  Notizen: Schreiben ohne Tipp in den Text (Tastatur aus der Taskleiste,
+  Fernbedienung) speichert jetzt auch, eine einzeilige Notiz nach einer
+  langen Pause; geht Speichern nicht, bleibt der alte Stand (erst daneben
+  schreiben, dann umbenennen) und die Tastatur gibt die Meldung einmal frei;
+  hat ein anderes Fenster dieselbe Notiz geändert, bleiben beide Stände; ein
+  Tipp in die Liste öffnet auch dann die angetippte Notiz, wenn das Speichern
+  sie neu ordnet; der Haken schreibt fremde Dateien nur bei Änderungen.
+  Widget: „Öffnen“ aus dem Menü löst keine Musiktaste aus. Suche: ein Ordner
+  wird in einem Zug gelesen, Treffer wechseln nicht unter dem Finger, und die
+  Tastatur liegt richtig, während die Suche noch endet. Neue Schritte in
+  `tests/notizen.rs` und `tests/musik_cover.rs`, PC grün.
+- **Siebtes Review (23.12., Musik-Runde Z136–Z140):** 21 Befunde, alle
+  bestätigt und behoben, zwei davon schwer: Ein grosses Cover konnte
+  „Dateien“ wegen Speichermangel beenden (jetzt liest der Leser nur, was er
+  braucht, und nimmt ein Cover nur, wenn es passt). Ein Tipp in einem anderen
+  Fenster spulte die Musik dahinter. Derselbe Fehler steckte seit längerem im
+  Lautstärkeregler des Radios und in den Reglern der Einstellungen; er ist
+  überall behoben. Jeder der drei neuen Testschritte (`musik_spulen`,
+  `einstellungen`) ist ohne die Korrektur rot.
+- [x] **Z153 Automatisch dunkel ohne halb gewechselte Fenster:** Schaltet das
+  Design abends um, während ein Programm auf eine Antwort wartet („Datei
+  öffnen“, „Löschen?“), konnte sich dessen Fenster erst nach der Antwort neu
+  zeichnen. Der Wechsel wartet jetzt so lange. Nachweis: `tests/dunkel.rs`
+  (vorher rot).
+- [x] **Z154 Ein Fenster je Programm:** Ein Doppeltipp auf ein Symbol öffnete
+  das Programm zweimal, und ein Tipp auf ein schon offenes Programm noch
+  einmal; auf dem kleinen Bildschirm verdeckte das zweite nur das erste. Jetzt
+  kommt das offene nach vorn, auch verkleinert, vom Desktop, aus Startmenü,
+  Ordner und Suche. Ein weiteres Fenster öffnet „Neues Fenster“ im Menü des
+  langen Drucks. Im Stil „KolibriOS“ wie früher. Schliesst sich das Programm
+  gerade noch (es speichert), öffnet der Tipp es neu, statt das verschwindende
+  Fenster zu holen. Nachweis: `tests/einmal_offen.rs` (vorher rot).
+- [x] **Z155 Affentest:** tippt, wischt, hält, zieht und trommelt zufällig in
+  allen Programmen, Menüs, Einstellungen und auf der Tastatur
+  (`tests/affe.rs`, 64 und 32 Bit, bei jeder Testreihe 250 Schritte). Zum
+  Einstand 32 Läufe mit verschiedener Saat in allen drei Stilen, hell und
+  dunkel, 31 800 Schritte: kein Absturz, kein Hänger; Bilder daraus
+  durchgesehen (Z154 und Z157 fielen dabei auf).
+- [x] **Z156 Menü in der Taskleiste:** Langer Druck auf ein Programm in der
+  Taskleiste zeigt seinen Namen, „Neues Fenster“ und „Schliessen“ (vorher wie
+  ein Tipp; die Symbole stehen dort ohne Namen). Im Stil „KolibriOS“ wie
+  früher. Nachweis: `tests/einmal_offen.rs`, Bild `z156_leistenmenue`;
+  Z154 und Z156 am Guition getippt: `nachweise/z81/guition_einmal.jpg`.
+- [x] **Z157 Name der Notiz folgt der ersten Zeile:** Eine neue Notiz speichert
+  sich in einer Pause oder beim Zuklappen der Tastatur; war das mitten im
+  Wort, hiess sie danach für immer „Ein“ statt „Einkauf“. Jetzt benennt das
+  Speichern die Datei mit um, solange ihr Name aus der ersten Zeile stammt
+  (auch „Einkauf 2“). Wer der Datei selbst einen Namen gibt, behält ihn. Im
+  Stil „KolibriOS“ wie früher. Nachweis: `tests/notizen.rs` (vorher rot); am
+  Guition im internen Speicher getippt, Log: `gespeichert …/zei.txt (3 Byte)`,
+  dann `…/zeit.txt (4 Byte)`, sieben Notizen vorher und nachher.
+- [x] **Z158 Offene Notiz in der Liste:** Bei mehr als vier Notizen stand die
+  eben geschriebene oder über Widget und Suche geöffnete Notiz oft ausserhalb
+  der Liste. Die Liste rollt jetzt zu ihr. Nachweis: `tests/notizen.rs`
+  (vorher rot), Bild `z158_liste`.
+- [x] **Z159 Offene Fenster wechseln ganz mit:** Nach einem Wechsel der Sprache
+  behielten 19 von 23 Programmen den alten Titel („Clock“ über deutschem
+  Inhalt): Der Kern nahm einen Titel nur an, solange das Fenster keinen hatte.
+  Jetzt gilt ein neuer Titel; einer aus Funktion 71 bleibt. Der App-Store
+  zeigte seine Symbole nach einem Wechsel der Akzentfarbe weiter in der alten.
+  Nachweis: `tests/umschalten.rs` vergleicht jedes Programm nach dem Wechsel
+  von Sprache, Design, Akzentfarbe und Symbolen mit einem frisch geöffneten
+  (beides vorher rot). Offen: Die Meldung vom letzten Laden in Nachrichten
+  und WLAN-Analyse bleibt bis zum nächsten Laden in der alten Sprache (behoben mit Z165).
+- [x] **Z160 Warnungen im dunklen Stil „KolibriOS“ lesbar:** „Nicht
+  gespeichert“ stand dunkelrot auf Dunkelgrau (Kontrast 2,5); jetzt hellrot
+  (6,3). Sonst ist der Stil unverändert.
+- [x] **Z161 Freier Speicher in der Taskleiste (PR 11, geändert):** Schalter
+  in Personalisieren, zuerst aus; zwei Zeilen „5.0 MB / frei“ zwischen
+  Tastatur und WLAN, ein Tipp öffnet den Task-Manager, nie im Stil
+  „KolibriOS“. Nicht übernommen: zwei Zahlen SYS und POOL. Nachweis:
+  `tests/speicheranzeige.rs` (Finger), Bild `z161_speicher`.
+- [x] **Z162 Drittes Board, Waveshare 10.1 Zoll (PR 6):** auf den heutigen
+  Stand gebracht (Akku und LoRa je Board, alle Komponenten fest in
+  `components_lcd_x.lock`), Ständer mit Lizenzangabe in
+  `esp32/gehaeuse/lcd-x-stand/`. Nur aus dem Quelltext, keine Release-Dateien.
+  Nachweis: baut, 5 968 096 von 6 225 920 Byte; die beiden anderen Boards
+  bauen weiter (Waveshare 5 984 080, Guition 5 975 312 von 6 094 848 Byte);
+  Tests zu Bildlage und Touch in `pudding-core`. Nicht am Gerät geprüft: das
+  Board ist nicht hier, erni4711 soll es nachsehen.
+- [x] **Z163 Temperatur und Feuchte im Raum (PR 10):** Fühler SHT3x am
+  I²C-Bus, einmal beim Start gesucht; ohne ihn läuft kein Faden. Das Wetter
+  zeigt die Werte rechts neben dem Wetter von draussen, auch ohne Ort und
+  WLAN. Nachweis: Prüfsumme und Umrechnung mit den Werten des Datenblatts,
+  `tests/wetter.rs`, `tests/wetter_raum.rs`, Bilder `z163_*`. Mit einem
+  echten Fühler nicht geprüft (keiner da).
+- [x] **Z164 Dateien über WLAN: Ordner anlegen, umbenennen, löschen (statt
+  FTP, PR 8):** Umbenennen und Löschen erst nach dem Schalter am Gerät, beim
+  nächsten Öffnen wieder aus; Gelöschtes liegt im Papierkorb der Karte, der
+  von aussen gesperrt ist. Nachweis: `tests/dateiserver_aendern.rs`, Seite im
+  Browser bedient (Rückfrage, Fehlertext), Bilder `z164_*`. Am Board nicht
+  geprüft (keine SD-Karte da).
+- Review (24.12., Subagent, Z161–Z164): sechs Befunde, alle im Code
+  nachgesehen und behoben. Der Papierkorb war von aussen noch zu füllen und
+  liess sich durch eine Datei ersetzen; eine gefälschte Herkunftsliste auf der
+  Karte konnte beim Wiederherstellen in den internen Speicher führen (jetzt
+  nie von der Karte dorthin); der Schalter verlor Tipps, solange ein Browser
+  eine Verbindung auf Vorrat offen hielt (Test vorher rot); das dritte Board
+  trug die Kennung des ersten (jetzt `esp32os-lcd-x`); das Quellen-Skript
+  brach mit Entwicklermodus an einem Link im Link ab; die Schnelleinstellungen
+  blieben offen, wenn man auf den rechten Teil der Speicheranzeige tippte.
+- [x] **Z165 Freier Speicher überall gleich:** Am Guition stand in der
+  Taskleiste „15 MB free“ und daneben im Task-Manager „PSRAM free: 1.3 MB“:
+  Er zählte den Pool der Programme nicht mit. Dazu folgen die Meldungen in
+  den Nachrichten und im WLAN-Analyzer jetzt einem Sprachwechsel. Nachweis:
+  Tests vorher rot, jetzt grün (`taskmanager_speicher`, `rss`; `umschalten`
+  prüft beide Programme mit).
+
+- [x] **Z166 Passwörter und Prüfsummen wie der Rest:** Beide schrieben noch in
+  der Pixelschrift, immer englisch, mit Titeln wie „/rd/1/x.bin - thashview
+  2.6.2“. Jetzt glatte Schrift, die Sprache des Systems (auch im offenen
+  Fenster) und Titel wie im Startmenü. Im Stil „KolibriOS“ bleibt jeder
+  Bildpunkt wie vorher (Bilder mit altem und neuem Code verglichen: nur die
+  Uhr anders). Dabei gefunden: „Einfügen“ in den Prüfsummen kopierte einen
+  Puffer auf sich selbst (im Debug-Bau ein Abbruch, behoben). Nachweis:
+  `thashview`, `c_programme`, `umschalten` (jetzt auch in 32 Bit in der
+  Testreihe), Bild `z166_pruefsummen`.
+- [x] **Z167 Paare mit den neuen Symbolen:** Mit neuen Symbolen zeigen auch die
+  Karten zwanzig farbige Formen statt der alten KolibriOS-Bilder. Nachweis:
+  Test `formen_verschieden`, Bild `paare_gewonnen`.
+- [x] **Z168 Vorschaubilder in „Datei öffnen“:** Bilder zeigen, was darin ist,
+  im Hintergrund geladen wie in „Dateien“. Der Titel des Dialogs folgt jetzt
+  einem Sprachwechsel. Nachweis: Test `einstellungen` (alle drei sichtbaren
+  Bilder haben eine Vorschau), Bild `z81_dateidialog`.
+
+- [x] **Z169 Fenster heissen wie ihr Symbol:** Fünf Programme hiessen im
+  Fenster anders als im Startmenü („Vier in einer Reihe“ statt „Viererreihe“,
+  „Nachrichten (RSS)“, „Internetradio“, „Netzwerk-Werkzeuge“, die Konsole
+  „SHELL 0.8.4“; diese im Stil „KolibriOS“ weiterhin). Nachweis: `umschalten`
+  prüft den Namen aller Programme in beiden Sprachen (vorher rot).
+
+- [x] **Z170 Konsole: Eingabezeile bleibt sichtbar:** Nach einer längeren
+  Ausgabe stand die Eingabe hinter der Bildschirmtastatur, man tippte blind.
+  Ursache: Die Tastatur ist höher als der halbe Schirm; eine Zeile im
+  mittleren Streifen kommt weder oben noch unten an ihr vorbei. Jetzt rückt
+  die Konsole ihre Zeilen darüber und zeigt ohne Tastatur wieder alles. In
+  allen Stilen. Nachweis: Test `konsole_sicht` (vorher rot: Zeile bei 205,
+  Tastatur ab 126), Bilder `z170_konsole`, `z170_konsole_ganz`. Alle anderen
+  Textfelder in 29 Tests mit Eingaben nachgemessen: Nur ein Beispielprogramm
+  (4 Punkte) liegt noch teilweise dahinter.
+  Beim Ansehen am Guition gefunden: Nach der Ausgabe rutschte die Tastatur
+  48 Punkte tiefer, der nächste Buchstabe traf die falsche Taste („u3p“ statt
+  „help“). Die Konsole meldet jetzt wie die Notizen den ganzen Bereich über
+  der Tastatur; sie steht von Anfang an fest. Test vorher rot (78 → 126).
+
+- [x] **Z171 Beenden mitten im Dialog (nur PC):** Der Affentest brach etwa in
+  einem von zwanzig Läufen ab. Am PC beendet der Kern ein Programm, indem er
+  dessen Stapel zurückrollt; die C-Schnittstellen von Dialogen, Feldern,
+  Dateien, Netz und Browser liessen das nicht durch. Am Gerät endet ein
+  Programm anders, dort trat es nicht auf. Nachweis: Test `c_beenden`
+  (Prüfsummen im Datei-Dialog und Browser mit offenem Menü beenden; vorher
+  rot), Affentest 32 Läufe grün.
+
+  Gemeinsamer Nachweis Z166–Z171 (24.12.): volle Testreihe, 1195 Tests grün
+  (die beiden Kern-Teile nach einer Korrektur an einem Kern-Test einzeln
+  wiederholt), drei Boards gebaut (5 983 808 von 6 094 848 Byte am Guition),
+  Szenen `c_programme` und `konsole` am Guition: 8 Bilder, 0 Abstürze.
+
+## Prüfung von 1.4 (24.12.; auf Wunsch des Nutzers vorerst kein Release)
+
+- [x] **Z172 Prüfung vor dem Release:** Fünf unabhängige Prüfer lasen den
+  Unterschied zu 1.3 (Update und Einstellungen, Kern, Netz und fremde Dateien,
+  Daten und Sperre, Texte), ein zweiter Durchgang zweifelte jeden Befund an.
+  Behoben:
+  - Stopp und Schlummern auf dem Sperrbild liessen die Uhr weiter klingeln,
+    bis zu eine Minute; für einen Timer stand dort „Schlummern“, das nichts
+    tat (jetzt nur ein breites „Stoppen“). Test `sperre`, vorher rot.
+  - Zwei Kalenderfenster überschrieben sich gegenseitig die Termine; jetzt
+    liest der Kalender vor jeder Änderung frisch und zeigt fremde sofort. Ein
+    Lesefehler überschreibt die Datei nicht mehr. Test `termine`.
+  - Die eingebettete Vorschau mancher Handyfotos (512 × 384) sprengte den
+    Speicher von „Dateien“; sie wird jetzt schon beim Dekodieren verkleinert.
+    Test `dateien_vorschau`, vorher rot.
+  - „Dateien über WLAN“ baute die Seite am Stück; ab etwa 350 Dateien mit
+    erlaubtem Löschen endete das Programm. Jetzt geht sie in Stücken hinaus.
+    Test mit 1500 Dateien in `dateiserver_aendern`, vorher rot.
+  - Titel in einer Schrift, die fehlt (Japanisch …), standen leer in der
+    Musikliste; jetzt steht der Dateiname da.
+  - Fehlte beim Wechsel aus „KolibriOS“ der Speicher für die glatte Schrift,
+    startete das Gerät neu; jetzt zeichnet bis dahin die alte Schrift.
+  - Texte: Hinweis, dass das meiste Neue „Liquid Glass“ oder „Schlicht“
+    braucht; Papierkorb nur mit Ordner `ESP32-OS`; was nur am PC geprüft ist.
+  Bekannt und selten: Zwei Fenster von Radio, Nachrichten, Wake-on-LAN oder
+  WLAN-Karte (nur über „Neues Fenster“) speichern ihre Liste noch jeweils
+  ganz; das zuletzt gespeicherte gilt.
+  Nachweis: volle Testreihe, 1197 Tests grün (das Bild des Info-Fensters mit
+  der neuen Versionsnummer danach erneuert und wiederholt); Release-Dateien
+  beider Boards gebaut und geprüft (`docs/nachweise/v14/`), Update 1.3 → 1.4
+  über WLAN am Guition, bitgleich. Der Text für das Release liegt lokal.
+
+## Höchstleistung (Ziel des Nutzers vom 24.12. abends)
+
+Beide Boards fühlen sich an wie ein High-End-Gerät: alles in der nativen
+Auflösung des Displays gezeichnet, höchste Bildrate des Displays, kein
+ausgelassenes Bild, Reaktion auf eine Berührung in zwei Bildern. Kein Release,
+keine C6-Firmware, keine eFuses; weder Auflösung, Funktionen, Effekte noch
+Tests kürzen. Reihenfolge: messen, suchen, beheben, nachprüfen.
+
+- [ ] **H1 Displays:** native Auflösung und höchste erlaubte Bildrate je
+  Board aus Datenblatt, Treiber und Pixeltakt; am echten Bildwechsel messen.
+- [ ] **H2 Messwerkzeug:** je Ablauf Zahl der Bilder, ausgelassene Bilder,
+  längste Bildzeit, Verzögerung vom Touch bis zum Bild; abschaltbar.
+- [ ] **H3 Ausgangswerte** beider Boards: alle Programme öffnen, scrollen,
+  schliessen; Start, Speicher; auch unter Last (Download, Browser).
+- [ ] **H4 Native Auflösung:** Heute zeichnet der Kern 640 × 360 Punkte und
+  rechnet das Bild auf 1280 × 720 (Waveshare) bzw. 800 × 480 (Guition) hoch.
+  Künftig zeichnet er jeden Punkt des Displays selbst: Glas, Schrift,
+  Symbole, Bilder, auch während Animationen.
+- [ ] **H5 Bildrate:** jedes Bild rechtzeitig fertig, kein Tearing.
+- [ ] **H6 Berührung:** sichtbare Reaktion nach höchstens zwei Bildern;
+  Inhalte kleben am Finger, jede Animation lässt sich unterbrechen.
+- [ ] **H7 Durchgang** durch jedes Programm und jede Einstellung (Abstände,
+  Schrift, Farben, Texte, Ladezustände, Fehlermeldungen); Funde hier darunter.
+- [ ] **H8 Abschluss:** Tabelle vorher/nachher, Bilder aller Bildschirme beider
+  Boards, zwei Suchrunden ohne Fund, Dauerlauf, Daten auf beiden Boards da.
 
 ## Abweichungen
 
+- **Z70 QR-Code noch nicht mit einem Handy gescannt** (21.12.): geprüft
+  mit einem eigenen, nach der Norm geschriebenen Decoder; das Scannen mit
+  einer Kamera kann nur der Nutzer (Startmenü → Mehr Programme → Netzwerk →
+  „Dateien über WLAN“ → „QR-Code“).
+- **Z72 Internetradio nur MP3 über HTTP** (21.12.): kein AAC, kein Ogg,
+  kein HLS (kein Decoder; Flash knapp), kein HTTPS (die Abruf-Schicht
+  `kern::abruf` liefert nur ganze Antworten). `https://` wird als
+  `http://` versucht. Ein Verbindungsaufbau blockiert bis 10 s je Adresse;
+  bei offenem Dialog setzt der Ton aus.
+- **Z45 (20.12.): Meshtastic, ESPARGOS, Bluetooth nicht möglich.** Meshtastic
+  braucht ein LoRa-Funkteil (SX1262), das keines der Boards hat; ESPARGOS
+  ist ein Antennenfeld aus mehreren ESP32 mit CSI-Daten, die der C6 mit
+  seiner Werks-Firmware nicht an den P4 weitergibt; Bluetooth ginge nur mit
+  neuer C6-Firmware (C6 wird nicht geflasht) und ist im Auftrag Nicht-Ziel.
+  Ersatz: WLAN-Analyse (Z45) und Netzwerk-Werkzeuge; ein Meshtastic-Client
+  über WLAN (HTTP-API eines vorhandenen Geräts) nur, wenn der Nutzer ein
+  Gerät hat (gefragt).
+
+- **Z24 Befund 7, Kopfphase (20.12.):** In der Kopfphase einer Antwort
+  lässt sich ein Abruf am Board nicht abbrechen: esp_http_client wertet
+  die Rückgabe seines Ereignis-Handlers nicht aus, und
+  `esp_http_client_cancel_request` baut nur eine neue Verbindung auf.
+  Ein Server, der Kopfzeilen mit weniger als 20 s Abstand tröpfelt, hält
+  einen Arbeiter weiter fest. Ersatz: Mindestrate in der Lesephase und
+  sofortiges Scheitern bei eben unerreichbaren Rechnern; eine feste
+  Gesamtfrist wurde verworfen, weil sie grosse Downloads abbräche.
 - **C2 WLAN 6 gestrichen (19.12.):** Der Nutzer will keine eigene
   C6-Firmware („Nein das lassen wir weg“). Der C6 behält die
   Werks-Firmware; das vorbereitete Projekt `esp32/c6_firmware` bleibt nur

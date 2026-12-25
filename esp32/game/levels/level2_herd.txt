@@ -15,7 +15,7 @@ sea -10
 
 # --- Herdrand (Start) -----------------------------------------------------------
 block   0 0 0       10 12 1.5   a8a8b0 d8d8e0
-hint    0 0 3   5  DER HERD IST AN! SCHNELL ZUM KÜHLSCHRANK!
+hint    0 0 3   5  DER HERD IST AN! SCHNELL ZUM KÜHLSCHRANK! | THE STOVE IS ON! QUICK, TO THE FRIDGE!
 cherry -2   0.8 -2
 cherry  2   0.8 -2
 deko cyl -3.8 0 -4.2   0.45 1.4  f4f4f4
@@ -30,7 +30,7 @@ block   0 0 -11.5    1.4 11 0.5   b07a44 d8a060
 cyl     0 0 -19.2    2.2 0.5      b07a44 d8a060
 cherry  0 0.9 -9
 cherry  0 0.9 -13
-hint    0 0 -18.5  3  ROTE PLATTEN SIND HEISS: SCHNELL WEITERHÜPFEN!
+hint    0 0 -18.5  3  ROTE PLATTEN SIND HEISS: SCHNELL WEITERHÜPFEN! | RED PLATES ARE HOT: HOP ON QUICKLY!
 
 # --- Herdplatten-Rhythmus -------------------------------------------------------
 hotplate 0 0.3 -24.3   1.5 3 0
@@ -49,14 +49,14 @@ cyl     0 1.5 -41.4    2.6 1    3a3a40 202024
 deko box -4.6 0.7 -41.4  4 0.8 0.5  2a2a2e
 checkpoint 0 1.5 -41.4
 cherry -1.5 2.4 -42.6
-hint    0 1.5 -41.4  2.5  AUF DAS BACKBLECH WARTEN ...
+hint    0 1.5 -41.4  2.5  AUF DAS BACKBLECH WARTEN ... | WAIT FOR THE BAKING TRAY ...
 
 # --- Backblech-Fähre und Dreiertakt ------------------------------------------
 mblock  4.7 1.5 -41.4   3 3 0.3   8a8a92 c0c4cc   8 0 0   5 0
 cherry  8.7 2.6 -41.4
 cyl    17.2 1.5 -41.4   1.8 1.5   c8ccd4 e8ecf0
 ice    17.2 2.3 -41.4
-hint   17.2 1.5 -41.4  1.8  DREIERTAKT: IMMER IN BEWEGUNG BLEIBEN!
+hint   17.2 1.5 -41.4  1.8  DREIERTAKT: IMMER IN BEWEGUNG BLEIBEN! | THREE BEATS: KEEP MOVING!
 hotplate 21.2 1.8 -39.6  1.4 2.4 0
 deko cyl 21.2 -1.6 -39.6 1.15 3  2e2e34
 hotplate 25.2 2.1 -41.4  1.4 2.4 0.333
@@ -66,7 +66,7 @@ hotplate 29.2 2.4 -39.6  1.4 2.4 0.667
 deko cyl 29.2 -1.0 -39.6 1.15 3  2e2e34
 block   34.5 2.4 -40.5   3.4 4 1.5   a8a8b0 d8d8e0
 cherry  34.0 3.3 -42
-hint    34.5 2.4 -40.5  2  DONUTS IN DER PFANNE: DRÜBERSPRINGEN!
+hint    34.5 2.4 -40.5  2  DONUTS IN DER PFANNE: DRÜBERSPRINGEN! | DONUTS IN THE PAN: JUMP OVER THEM!
 
 # --- Donut-Pfanne ------------------------------------------------------------------
 cyl     43 2.4 -40.5   6 1.2   3a3a40 202024
@@ -80,7 +80,7 @@ cherry  43   3.3 -45.5
 # --- Topfdeckel (Checkpoint) und Topf-Turm --------------------------------------
 cyl     52.2 2.4 -40.5   2.2 1.5   c8ccd4 e8ecf0
 checkpoint 52.2 2.4 -40.5
-hint    52.2 2.4 -40.5  2.4  DER TOPF-TURM: HOCH HINAUS!
+hint    52.2 2.4 -40.5  2.4  DER TOPF-TURM: HOCH HINAUS! | THE TOWER OF POTS: ALL THE WAY UP!
 hotplate 52.2 3.3 -45.6  1.4 3 0
 deko cyl 52.2 -0.1 -45.6 1.15 3  2e2e34
 cyl     55.0 4.2 -48.4   1.4 5     b8bcc4 e8ecf0
@@ -93,7 +93,7 @@ hotplate 52.2 6.9 -56.8  1.4 3 0
 deko cyl 52.2 3.5 -56.8  1.15 3  2e2e34
 cyl     55.2 7.8 -59.8   1.5 7     b8bcc4 e8ecf0
 cherry  55.2 8.8 -59.8
-hint    55.2 7.8 -59.8  1.6  IN DER MITTE BIST DU SICHER!
+hint    55.2 7.8 -59.8  1.6  IN DER MITTE BIST DU SICHER! | YOU ARE SAFE IN THE MIDDLE!
 
 # --- Zuckerstange auf dem Topfdeckel --------------------------------------------
 cyl     55.2 6.8 -64.8   3.0 1.2   c8ccd4 e8ecf0
@@ -104,7 +104,7 @@ cherry  52.6 7.7 -64.8
 block   55.2 6.3 -71.5   4 6 1.5   a8a8b0 d8d8e0
 cherry  56.6 7.2 -70
 ice     55.2 7.1 -70.6
-hint    55.2 6.3 -72.5  2.5  AUF DEN PFANNENWENDER WARTEN ...
+hint    55.2 6.3 -72.5  2.5  AUF DEN PFANNENWENDER WARTEN ... | WAIT FOR THE SPATULA ...
 mblock  55.2 6.3 -76.5   3 3 0.3   2a2a2e 505058   0 0 -8   5 0
 cherry  55.2 7.4 -80.5
 
@@ -119,7 +119,7 @@ deko cyl 55.2 3.8 -96.4  1.15 3  2e2e34
 cherry   55.2 8.2 -96.4
 cyl     55.2 7.5 -100.6  1.6 1.5   c8ccd4 e8ecf0
 ice     55.2 8.3 -100.6
-hint    55.2 7.5 -100.6  1.8  VERKOHLTER TOAST BRÖCKELT, BUTTER RUTSCHT!
+hint    55.2 7.5 -100.6  1.8  VERKOHLTER TOAST BRÖCKELT, BUTTER RUTSCHT! | BURNT TOAST CRUMBLES, BUTTER IS SLIPPERY!
 
 # --- Zweite Fähre, verkohlter Toast, Butterpfanne --------------------------------
 mblock  51.4 7.5 -100.6   3 3 0.3   2a2a2e 505058   -8 0 0   5 0.5
@@ -139,7 +139,7 @@ cherry  19   8.4 -100.6
 cherry  13   8.4 -100.6
 cyl      8   7.5 -100.6   2.2 0.5   b07a44 d8a060
 ice      8   8.3 -100.6
-hint     8   7.5 -100.6  2  ZWEI ZUCKERSTANGEN: IN DER MITTE BIST DU SICHER!
+hint     8   7.5 -100.6  2  ZWEI ZUCKERSTANGEN: IN DER MITTE BIST DU SICHER! | TWO CANDY CANES: THE MIDDLE IS SAFE!
 
 # --- Doppel-Karussell auf zwei Topfdeckeln ---------------------------------------
 cyl      2.3 6.5 -100.6   3.0 1.2   c8ccd4 e8ecf0
@@ -154,7 +154,7 @@ cherry  -7.5 7.4 -103.2
 block  -13.2 6.0 -100.6   4 4 1.5   a8a8b0 d8d8e0
 deko cyl -14.6 6.0 -99.0  0.4 0.6  d8dce4
 deko cyl -11.8 6.0 -99.0  0.4 0.6  d8dce4
-hint   -13.2 6.0 -100.6  2.2  JETZT GEHT DER TAKT SCHNELLER!
+hint   -13.2 6.0 -100.6  2.2  JETZT GEHT DER TAKT SCHNELLER! | NOW THE BEAT GETS FASTER!
 hotplate -13.2 6.3 -105.6  1.4 2 0
 deko cyl -13.2 2.9 -105.6  1.15 3  2e2e34
 hotplate -13.2 6.6 -109.8  1.4 2 0.5
@@ -170,7 +170,7 @@ cherry   -13.2 8.2 -118.2
 cyl    -13.2 7.5 -123.2   2.6 1   3a3a40 202024
 checkpoint -13.2 7.5 -123.2
 deko box -17.8 6.7 -123.2  4 0.8 0.5  2a2a2e
-hint   -13.2 7.5 -123.2  2.2  AUF DEN WAFFEL-AUFZUG WARTEN ...
+hint   -13.2 7.5 -123.2  2.2  AUF DEN WAFFEL-AUFZUG WARTEN ... | WAIT FOR THE WAFER LIFT ...
 wafer  -13.2 7.5 -127.9   3 3 0.6   0 4.5 0   4 0.5
 cherry -13.2 10.0 -127.9
 cyl    -13.2 12 -132.2    1.6 1.5   c8ccd4 e8ecf0
@@ -180,7 +180,7 @@ cherry -13.2 14.5 -136.4
 
 # --- Arbeitsplatte mit Donut-Wache und Kühlschrank -------------------------------
 block  -13.2 16.5 -152    12 26 3   5a5a64 9a9aa6
-hint   -13.2 16.5 -139.9  2.5  DONUT-WACHE! DAHINTER WARTET DER KÜHLSCHRANK!
+hint   -13.2 16.5 -139.9  2.5  DONUT-WACHE! DAHINTER WARTET DER KÜHLSCHRANK! | DONUT GUARDS! THE FRIDGE IS BEHIND THEM!
 donut  -17.9 16.5 -144.0   9.4 0  2.6
 donut   -8.5 16.5 -150.5  -9.4 0  2.2
 donut  -17.9 16.5 -157.0   9.4 0  3.0

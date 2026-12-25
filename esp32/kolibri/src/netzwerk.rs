@@ -63,7 +63,7 @@ fn port(dienst: &str) -> Option<u16> {
 /// # Safety
 /// Zeiger wie bei `getaddrinfo` (C-Zeichenketten oder null, `erg` gültig).
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn kos_getaddrinfo(
+pub unsafe extern "system-unwind" fn kos_getaddrinfo(
     name: *const c_char,
     dienst: *const c_char,
     hinweise: *const AddrInfo,
@@ -140,7 +140,7 @@ pub unsafe extern "system" fn kos_getaddrinfo(
 /// # Safety
 /// `ai` stammt aus `kos_getaddrinfo` (oder ist null).
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn kos_freeaddrinfo(mut ai: *mut AddrInfo) {
+pub unsafe extern "system-unwind" fn kos_freeaddrinfo(mut ai: *mut AddrInfo) {
     while !ai.is_null() {
         // SAFETY: Block aus kos_getaddrinfo (Kopf am Anfang).
         let naechster = unsafe { (*ai).ai_next };
@@ -154,7 +154,7 @@ pub unsafe extern "system" fn kos_freeaddrinfo(mut ai: *mut AddrInfo) {
 /// # Safety
 /// `name` ist eine C-Zeichenkette oder null.
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn kos_inet_addr(name: *const c_char) -> c_int {
+pub unsafe extern "system-unwind" fn kos_inet_addr(name: *const c_char) -> c_int {
     if name.is_null() {
         return -1;
     }
@@ -174,7 +174,7 @@ static NTOA: Puffer = Puffer(core::cell::UnsafeCell::new([0; 16]));
 
 /// Adresse → „a.b.c.d“ (gemeinsamer Puffer wie im Original).
 #[unsafe(no_mangle)]
-pub extern "system" fn kos_inet_ntoa(ip: c_int) -> *mut c_char {
+pub extern "system-unwind" fn kos_inet_ntoa(ip: c_int) -> *mut c_char {
     let b = (ip as u32).to_le_bytes();
     let s = format!("{}.{}.{}.{}\0", b[0], b[1], b[2], b[3]);
     let p = NTOA.0.get();

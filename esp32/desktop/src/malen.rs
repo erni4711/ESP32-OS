@@ -1,51 +1,93 @@
-//! Malen: mit dem Finger auf einer weissen Leinwand zeichnen. Acht Farben,
-//! drei Strichstärken, Radierer, Füllen (Farbeimer), Rückgängig (bis zu vier Schritte), neue
-//! Leinwand und Speichern als PNG unter `/sd0/1/Zeichnungen` (ohne SD-Karte
-//! `/rd/1/Zeichnungen`; öffnen lässt sich das Bild im Bildbetrachter).
+//! Malen: mit dem Finger auf einer weissen Leinwand zeichnen. Stift,
+//! Radierer und Füllen (Farbeimer), drei Strichstärken, fünf Farben direkt in
+//! der Leiste und alle sechzehn in der Palette, Rückgängig (bis zu vier
+//! Schritte), neue Leinwand und Speichern als PNG unter
+//! `/sd0/1/Zeichnungen` (ohne SD-Karte `/rd/1/Zeichnungen`; öffnen lässt sich
+//! das Bild im Bildbetrachter).
 //!
 //! Die Leinwand ist eine Zeichenfläche im Sinn von
 //! `sys::zeichenflaeche_setzen`: Ein Finger malt dort sofort, ohne dass die
 //! Geste erst als Wischen (Scrollen) erkannt wird.
 
+use crate::ui::{self, Art, Lage, Zeichen};
+use kern::grafik::{Zeichner, eckendeckung, mischen565, zu565};
 use kern::sprache::t;
 use kern::{datei, sys};
 use kolibri::dekoder::Rgba;
 
-// Fenster (Bildschirmkoordinaten) – Arbeitsbereich 610 × 253
-pub const FX: i32 = 10;
-pub const FY: i32 = 4;
-pub const FW: i32 = 620;
-pub const FH: i32 = 306;
-
-/// Werkzeugleiste: Farbfelder und Knöpfe (Arbeitsbereich-Koordinaten)
-const LEISTE_Y: i32 = 3;
-const LEISTE_H: i32 = 34;
-const FARBE_X: i32 = 3;
-const FARBE_W: i32 = 28;
-const FARBE_SCHRITT: i32 = 31;
-const KNOPF_X: i32 = FARBE_X + 8 * FARBE_SCHRITT;
-const KNOPF_W: i32 = 57;
-const KNOPF_SCHRITT: i32 = 59;
+// Fenster (Bildschirmkoordinaten) – Arbeitsbereich 622 × 255
+pub const FX: i32 = 4;
+pub const FY: i32 = 2;
+pub const FW: i32 = 632;
+pub const FH: i32 = 308;
 
 /// Leinwand (Arbeitsbereich-Koordinaten)
 pub const LX: i32 = 0;
-pub const LY: i32 = 40;
+pub const LY: i32 = 42;
 pub const LW: i32 = FW - 10;
 pub const LH: i32 = FH - 48 - 5 - LY;
+/// Eckenradius der Leinwand (wie die Fensterecke innen)
+const LR: i32 = 12;
+/// Deckung der feinen Kante um die Leinwand (von 32)
+const KANTE: u32 = 5;
 
-/// Farben der Palette (0xRRGGBB).
-pub const FARBEN: [u32; 8] = [0x000000, 0xFFFFFF, 0xE53935, 0xFB8C00, 0xFDD835, 0x43A047, 0x1E88E5, 0x8E24AA];
+/// Farben (0xRRGGBB).
+pub const FARBEN: [u32; 16] = [
+    0x000000, 0xFFFFFF, 0xE53935, 0xFB8C00, 0xFDD835, 0x43A047, 0x1E88E5, 0x8E24AA, // seit der ersten Fassung
+    0x5F6B7A, 0xB8C0CC, 0x795548, 0xF2C49B, 0x9CCC65, 0x29B6F6, 0x1A3A8A, 0xEC6BA0,
+];
+/// Farben direkt in der Leiste (Index in [`FARBEN`]).
+const SCHNELL: [usize; 5] = [0, 2, 4, 5, 6];
+/// Reihenfolge in der Palette: unbunt und Hauttöne, dann der Farbkreis.
+const PALETTE: [usize; 16] = [0, 8, 9, 1, 10, 11, 2, 15, 3, 4, 12, 5, 13, 6, 14, 7];
 /// Strichstärken (Radius in Pixeln).
 pub const STAERKEN: [i32; 3] = [2, 5, 10];
 const RUECKGAENGIG_MAX: usize = 4;
 
-const K_FARBE: u32 = 10;
+/// Farbe `i` aus [`FARBEN`]: Kennung `K_FARBE + i` (Leiste und Palette).
+pub const K_FARBE: u32 = 100;
 pub const K_STAERKE: u32 = 20;
 pub const K_RADIERER: u32 = 21;
 pub const K_FUELLEN: u32 = 22;
 pub const K_ZURUECK: u32 = 23;
 pub const K_NEU: u32 = 24;
 pub const K_SPEICHERN: u32 = 25;
+pub const K_STIFT: u32 = 26;
+pub const K_PALETTE: u32 = 27;
+
+/// Werkzeugleiste (Arbeitsbereich): Finger treffen 40 × 40, gezeichnet ist
+/// jede Taste oben und unten etwas kleiner.
+const TASTE: i32 = 40;
+const SCHRITT: i32 = TASTE + 4;
+const WERKZEUG_X: i32 = 10;
+const STAERKE_X: i32 = WERKZEUG_X + 3 * SCHRITT + 9;
+const STAERKE_W: i32 = 56;
+const FARBE_X: i32 = STAERKE_X + STAERKE_W + 9;
+const AKTION_X: i32 = LW - 8 - 3 * SCHRITT + 4;
+
+/// Lage einer Taste der Leiste.
+fn taste(id: u32) -> Lage {
+    let reihe = |x: i32, i: i32| (x + i * SCHRITT, 0, TASTE, TASTE);
+    match id {
+        K_STIFT => reihe(WERKZEUG_X, 0),
+        K_RADIERER => reihe(WERKZEUG_X, 1),
+        K_FUELLEN => reihe(WERKZEUG_X, 2),
+        K_STAERKE => (STAERKE_X, 0, STAERKE_W, TASTE),
+        K_PALETTE => reihe(FARBE_X, SCHNELL.len() as i32),
+        K_ZURUECK => reihe(AKTION_X, 0),
+        K_SPEICHERN => reihe(AKTION_X, 1),
+        K_NEU => reihe(AKTION_X, 2),
+        _ => reihe(FARBE_X, (id - K_FARBE) as i32),
+    }
+}
+
+/// Offene Palette über der Leinwand, rechtsbündig mit der Leiste.
+const PAL_FELD: i32 = 44;
+const PAL: Lage = (LW - 8 - 8 * PAL_FELD - 16, LY + 8, 8 * PAL_FELD + 16, 2 * PAL_FELD + 16);
+
+fn palette_feld(platz: usize) -> Lage {
+    (PAL.0 + 8 + platz as i32 % 8 * PAL_FELD, PAL.1 + 8 + platz as i32 / 8 * PAL_FELD, PAL_FELD, PAL_FELD)
+}
 
 static ZULETZT: crate::Textmerker = crate::Textmerker::neu();
 
@@ -57,16 +99,6 @@ pub fn zuletzt() -> String {
 fn melden(s: &str) {
     ZULETZT.setzen(s);
     sys::debug_text(&format!("Malen: {s}"));
-}
-
-/// Mitte des Farbfelds `i` (Arbeitsbereich) – für Tests/Autopilot.
-pub fn farbe_mitte(i: usize) -> (i32, i32) {
-    (FARBE_X + i as i32 * FARBE_SCHRITT + FARBE_W / 2, LEISTE_Y + LEISTE_H / 2)
-}
-
-/// Mitte des Knopfs mit Kennung `id` (K_STAERKE … K_SPEICHERN).
-pub fn knopf_mitte(id: u32) -> (i32, i32) {
-    (KNOPF_X + (id - K_STAERKE) as i32 * KNOPF_SCHRITT + KNOPF_W / 2, LEISTE_Y + LEISTE_H / 2)
 }
 
 /// Leinwand mit Werkzeugzustand (ohne Oberfläche – auch für Tests).
@@ -109,6 +141,11 @@ impl Leinwand {
             self.zurueck.remove(0);
         }
         self.zurueck.push(self.px.clone());
+    }
+
+    /// Lässt sich etwas zurücknehmen?
+    pub fn kann_zurueck(&self) -> bool {
+        !self.zurueck.is_empty()
     }
 
     /// Letzte Änderung zurücknehmen; false, wenn nichts mehr da ist.
@@ -221,16 +258,6 @@ impl Leinwand {
         n
     }
 
-    /// Ausschnitt als BGR-Daten für Funktion 7.
-    fn ausschnitt(&self, x: i32, y: i32, w: i32, h: i32) -> Vec<u8> {
-        let mut v = Vec::with_capacity((w * h * 3) as usize);
-        for zy in y..y + h {
-            let i = ((zy * self.w + x) * 3) as usize;
-            v.extend_from_slice(&self.px[i..i + (w * 3) as usize]);
-        }
-        v
-    }
-
     /// Als PNG (undurchsichtig).
     pub fn png(&self) -> Vec<u8> {
         let px = (0..self.w * self.h).map(|i| 0xFF00_0000 | self.pixel(i % self.w, i / self.w)).collect();
@@ -262,52 +289,173 @@ pub fn speichern(l: &Leinwand) -> Result<String, String> {
     Ok(pfad)
 }
 
-fn text(x: i32, y: i32, s: &str, farbe: u32) {
-    sys::text((x as u32) << 16 | y as u32 & 0xFFFF, 0x3000_0000 | farbe & 0xFF_FFFF, s.as_bytes(), s.chars().count() as u32, 0);
+/// Farbpunkt mit feinem Rand (damit Weiss auf hellem und Schwarz auf dunklem
+/// Glas zu sehen ist); gewählt mit Ring in der Akzentfarbe.
+fn farbpunkt(z: &mut Zeichner<'_>, (x, y, w, h): Lage, farbe: u32, gewaehlt: bool) {
+    let f = ui::farben();
+    let (cx, cy) = (x + w / 2, y + h / 2);
+    if gewaehlt {
+        z.scheibe(cx, cy, 36, kern::thema::akzent());
+        z.scheibe(cx, cy, 30, f.flaeche);
+    }
+    z.scheibe(cx, cy, 26, kern::thema::misch(farbe, if f.dunkel { 0xFFFFFF } else { 0x101624 }, 72));
+    z.scheibe(cx, cy, 24, farbe);
 }
 
-fn rahmen(x: i32, y: i32, w: i32, h: i32, farbe: u32) {
-    sys::rechteck((x as u32) << 16 | w as u32, (y as u32) << 16 | 2, farbe);
-    sys::rechteck((x as u32) << 16 | w as u32, ((y + h - 2) as u32) << 16 | 2, farbe);
-    sys::rechteck((x as u32) << 16 | 2, (y as u32) << 16 | h as u32, farbe);
-    sys::rechteck(((x + w - 2) as u32) << 16 | 2, (y as u32) << 16 | h as u32, farbe);
+/// Gewählte Farbe (beim Radieren keine).
+fn farbe_an(l: &Leinwand, i: usize) -> bool {
+    i == l.farbe && !l.radierer
+}
+
+fn zurueck_zeichnen(z: &mut Zeichner<'_>, l: &Leinwand) {
+    let f = ui::farben();
+    let (x, y, w, h) = taste(K_ZURUECK);
+    ui::z_knopf(z, f, (x, y + 1, w, h - 4), if l.kann_zurueck() { Art::Normal } else { Art::Aus }, Some(Zeichen::Rueckgaengig), "");
+}
+
+/// Nur „Rückgängig“ neu (nach dem ersten Strich, nach der Rücktaste).
+fn zurueck_zeigen(l: &Leinwand) {
+    sys::malen(|z| {
+        kern::fenster::grund_malen(z, taste(K_ZURUECK), kern::thema::Grundart::Grund);
+        zurueck_zeichnen(z, l);
+    });
 }
 
 fn leiste_zeichnen(l: &Leinwand) {
-    for (i, &f) in FARBEN.iter().enumerate() {
-        let x = FARBE_X + i as i32 * FARBE_SCHRITT;
-        sys::knopf((x as u32) << 16 | (FARBE_W - 1) as u32, (LEISTE_Y as u32) << 16 | (LEISTE_H - 1) as u32, K_FARBE + i as u32, f);
-        if i == l.farbe && !l.radierer {
-            rahmen(x + 6, LEISTE_Y + 7, FARBE_W - 12, LEISTE_H - 14, if f == 0x000000 { 0xFFFFFF } else { 0x000000 });
+    let f = ui::farben();
+    sys::malen(|z| {
+        // Stift, Radierer, Eimer: eine Schiene, immer eines gewählt
+        let schiene = (WERKZEUG_X - 2, 1, 3 * SCHRITT, TASTE - 4);
+        ui::z_schleier(z, schiene, 12, f.fuellung);
+        for (id, was, an) in [
+            (K_STIFT, Zeichen::Stift, !l.radierer && !l.fuellen),
+            (K_RADIERER, Zeichen::Radierer, l.radierer),
+            (K_FUELLEN, Zeichen::Eimer, l.fuellen),
+        ] {
+            let (x, y, w, h) = taste(id);
+            if an {
+                ui::z_schleier(z, (x, y + 3, w, h - 8), 10, (kern::thema::akzent(), 256));
+            }
+            ui::z_zeichen(z, x + w / 2, y + h / 2 - 1, 20, was, if an { 0xFFFFFF } else { f.text });
         }
-    }
-    let staerke = [t("Thin", "Dünn"), t("Medium", "Mittel"), t("Thick", "Dick")][l.staerke];
-    let knoepfe = [
-        (K_STAERKE, staerke, false),
-        (K_RADIERER, t("Eraser", "Gummi"), l.radierer),
-        (K_FUELLEN, t("Fill", "Füllen"), l.fuellen),
-        (K_ZURUECK, t("Undo", "Zurück"), false),
-        (K_NEU, t("New", "Neu"), false),
-        (K_SPEICHERN, t("Save", "Sichern"), false),
-    ];
-    for (id, name, an) in knoepfe {
-        let x = KNOPF_X + (id - K_STAERKE) as i32 * KNOPF_SCHRITT;
-        sys::knopf((x as u32) << 16 | (KNOPF_W - 1) as u32, (LEISTE_Y as u32) << 16 | (LEISTE_H - 1) as u32, id, if an { 0x3A7BD5 } else { 0xFFFFFF });
-        let breite = name.chars().count() as i32 * 8;
-        text(x + (KNOPF_W - breite) / 2, LEISTE_Y + (LEISTE_H - 16) / 2, name, if an { 0xFFFFFF } else { 0x202020 });
-    }
+        // Strichstärke: die drei Punkte in echter Grösse, der gewählte kräftig
+        let (x, y, w, h) = taste(K_STAERKE);
+        ui::z_schleier(z, (x, y + 1, w, h - 4), 11, f.fuellung);
+        for (i, (dx, d)) in [(9, 4), (20, 10), (39, 20)].into_iter().enumerate() {
+            z.scheibe(x + dx, y + h / 2 - 1, d, if i == l.staerke { f.text } else { kern::thema::misch(f.grund, f.text, 72) });
+        }
+        for i in SCHNELL {
+            farbpunkt(z, schnell_lage(i), FARBEN[i], farbe_an(l, i));
+        }
+        // Palette: Zeichen, oder die Farbe, die nur dort zu haben ist
+        let p = taste(K_PALETTE);
+        let p = (p.0, p.1, p.2, p.3 - 2);
+        let eigen = !SCHNELL.contains(&l.farbe) && !l.radierer;
+        if eigen {
+            farbpunkt(z, p, FARBEN[l.farbe], true);
+        } else {
+            ui::z_schleier(z, (p.0 + 2, p.1 + 1, p.2 - 4, p.3 - 2), 18, f.fuellung);
+        }
+        let hell = kern::dunkel::helligkeit(FARBEN[l.farbe]) > 140;
+        ui::z_zeichen(z, p.0 + p.2 / 2, p.1 + p.3 / 2, if eigen { 16 } else { 20 }, Zeichen::Palette, if !eigen { f.text } else if hell { 0x101624 } else { 0xFFFFFF });
+        zurueck_zeichnen(z, l);
+        for (id, was) in [(K_SPEICHERN, Zeichen::Speichern), (K_NEU, Zeichen::Papierkorb)] {
+            let (x, y, w, h) = taste(id);
+            ui::z_knopf(z, f, (x, y + 1, w, h - 4), Art::Normal, Some(was), "");
+        }
+    });
 }
 
-fn leinwand_zeigen(l: &Leinwand, x: i32, y: i32, w: i32, h: i32) {
-    sys::bild(&l.ausschnitt(x, y, w, h), (w as u32) << 16 | h as u32, ((LX + x) as u32) << 16 | (LY + y) as u32);
-}
-
-fn zeichnen(l: &Leinwand) {
-    sys::neuzeichnen(1);
-    sys::fenster((FX as u32) << 16 | (FW - 1) as u32, (FY as u32) << 16 | (FH - 1) as u32, 0x33 << 24 | 0xE8EAEE, 0, Some(t("Paint", "Malen")));
+/// Nach einem Tipp in der Leiste: nur sie neu, die Knöpfe bleiben – die
+/// Leinwand (`bild`) nur, wenn sich dort etwas geändert hat.
+fn leiste_erneuern(l: &Leinwand, bild: bool) {
+    sys::neuzeichnen(3);
+    sys::malen(|z| kern::fenster::grund_malen(z, (0, 0, l.w, LY), kern::thema::Grundart::Grund));
     leiste_zeichnen(l);
+    if bild {
+        leinwand_zeigen(l, 0, 0, l.w, l.h);
+    }
+    sys::neuzeichnen(2);
+}
+
+/// Lage der Farbe `i` in der Leiste (gezeichnet).
+fn schnell_lage(i: usize) -> Lage {
+    let platz = SCHNELL.iter().position(|&s| s == i).unwrap_or(0) as i32;
+    (FARBE_X + platz * SCHRITT, 0, TASTE, TASTE - 2)
+}
+
+fn palette_zeichnen(l: &Leinwand) {
+    let f = ui::farben();
+    sys::malen(|z| {
+        // feste Fläche: darunter liegt die Leinwand, kein Glas
+        ui::z_glas(z, PAL, 18, &f.feld, None, (0, 0), true);
+        for (platz, &i) in PALETTE.iter().enumerate() {
+            farbpunkt(z, palette_feld(platz), FARBEN[i], farbe_an(l, i));
+        }
+    });
+    for (platz, &i) in PALETTE.iter().enumerate() {
+        ui::ziel(K_FARBE + i as u32, palette_feld(platz));
+    }
+}
+
+/// Teil der Leinwand zeigen (Koordinaten der Leinwand). Runde Ecken und im
+/// hellen Design eine feine Kante (Weiss auf hellem Grund) entstehen nur in
+/// der Anzeige, die Zeichnung selbst bleibt ganz.
+fn leinwand_zeigen(l: &Leinwand, x: i32, y: i32, w: i32, h: i32) {
+    let r = if kern::thema::oldschool() { 0 } else { LR };
+    let kante = if ui::farben().dunkel { 0 } else { KANTE };
+    let grau = zu565(ui::farben().linie.0);
+    sys::malen(|z| {
+        z.bild(&l.px[((y * l.w + x) * 3) as usize..], w, h, LX + x, LY + y, 24, &[], (l.w - w) * 3);
+        // gerade Teile der Kante, soweit sie im neuen Teil liegen
+        let (x0, x1) = (x.max(r), (x + w).min(l.w - r));
+        let (y0, y1) = (y.max(r), (y + h).min(l.h - r));
+        for ky in [0, l.h - 1] {
+            if (y..y + h).contains(&ky) {
+                z.schleier(LX + x0, LY + ky, x1 - x0, 1, ui::farben().linie.0, kante);
+            }
+        }
+        for kx in [0, l.w - 1] {
+            if (x..x + w).contains(&kx) {
+                z.schleier(LX + kx, LY + y0, 1, y1 - y0, ui::farben().linie.0, kante);
+            }
+        }
+        // Ecken: das Glas des Fensters, darüber die Leinwand mit runder Kante
+        for (ex, ey) in [(0, 0), (l.w - r, 0), (0, l.h - r), (l.w - r, l.h - r)] {
+            if x >= ex + r || y >= ey + r || x + w <= ex || y + h <= ey {
+                continue;
+            }
+            kern::fenster::grund_malen(z, (LX + ex, LY + ey, r, r), kern::thema::Grundart::Grund);
+            for py in ey..ey + r {
+                for px in ex..ex + r {
+                    let (dx, dy) = (px.min(l.w - 1 - px), py.min(l.h - 1 - py));
+                    let aussen = eckendeckung(dx, dy, r);
+                    let innen = if dx == 0 || dy == 0 { 0 } else { eckendeckung(dx - 1, dy - 1, r - 1) };
+                    let c = mischen565(zu565(l.pixel(px, py)), grau, kante * (32 - innen) / 32);
+                    z.mischen565_bei(LX + px, LY + py, c, aussen);
+                }
+            }
+        }
+    });
+}
+
+fn zeichnen(l: &Leinwand, palette: bool) {
+    sys::neuzeichnen(1);
+    sys::fenster_fuellend((FX, FY, FW, FH), 0xF0F0F0, t("Paint", "Malen"));
+    ui::seite();
+    leiste_zeichnen(l);
+    for id in [K_STIFT, K_RADIERER, K_FUELLEN, K_STAERKE, K_PALETTE, K_ZURUECK, K_SPEICHERN, K_NEU] {
+        ui::ziel(id, taste(id));
+    }
     leinwand_zeigen(l, 0, 0, l.w, l.h);
     sys::zeichenflaeche_setzen(Some((LX, LY, l.w, l.h)));
+    for i in SCHNELL {
+        let (x, y, w, _) = schnell_lage(i);
+        ui::ziel(K_FARBE + i as u32, (x, y, w, TASTE));
+    }
+    if palette {
+        palette_zeichnen(l);
+    }
     sys::neuzeichnen(2);
 }
 
@@ -319,10 +467,12 @@ pub fn programm() {
     sys::maske(0x8000_0027);
     // laufender Strich: letzte Lage auf der Leinwand
     let mut letzt: Option<(i32, i32)> = None;
+    // Farbauswahl offen (liegt über der Leinwand)
+    let mut palette = false;
     melden(t("ready", "bereit"));
     loop {
         match sys::warte_ereignis() {
-            1 => zeichnen(&l),
+            1 => zeichnen(&l, palette),
             2 => {
                 // Rücktaste = Rückgängig
                 loop {
@@ -331,15 +481,23 @@ pub fn programm() {
                         break;
                     }
                     if (c >> 8) & 0xFF == 8 && l.rueckgaengig() {
-                        leinwand_zeigen(&l, 0, 0, l.w, l.h);
+                        palette = false;
+                        zeichnen(&l, palette);
                         melden(t("undone", "zurückgenommen"));
                     }
                 }
             }
             3 => {
                 let id = sys::knopf_id() >> 8;
+                let offen = std::mem::take(&mut palette);
                 match id {
                     1 => return,
+                    K_PALETTE => palette = !offen,
+                    K_STIFT => {
+                        l.radierer = false;
+                        l.fuellen = false;
+                        melden(t("pen", "Stift"));
+                    }
                     K_STAERKE => {
                         l.staerke = (l.staerke + 1) % STAERKEN.len();
                         melden(&format!("{} {}", t("size", "Stärke"), STAERKEN[l.staerke]));
@@ -356,7 +514,6 @@ pub fn programm() {
                     }
                     K_ZURUECK => {
                         if l.rueckgaengig() {
-                            leinwand_zeigen(&l, 0, 0, l.w, l.h);
                             melden(t("undone", "zurückgenommen"));
                         } else {
                             melden(t("nothing to undo", "nichts zurückzunehmen"));
@@ -364,13 +521,12 @@ pub fn programm() {
                     }
                     K_NEU => {
                         l.leeren();
-                        leinwand_zeigen(&l, 0, 0, l.w, l.h);
                         melden(t("new canvas", "neue Leinwand"));
                     }
                     K_SPEICHERN => match speichern(&l) {
                         Ok(p) => {
                             melden(&format!("{} {}", t("saved", "gespeichert"), p.rsplit('/').next().unwrap_or(&p)));
-                            crate::shell::melden(t("Paint", "Malen"), &format!("{}\n{p}", t("Drawing saved:", "Zeichnung gespeichert:")));
+                            crate::notify::gespeichert(t("Paint", "Malen"), t("Drawing saved", "Zeichnung gespeichert"), &p);
                         }
                         Err(e) => {
                             melden(&format!("{} {e}", t("error", "Fehler")));
@@ -384,10 +540,11 @@ pub fn programm() {
                     }
                     _ => {}
                 }
-                // Leiste neu (Auswahl, Beschriftung): ganzes Fenster, damit
-                // die Knöpfe nicht doppelt angemeldet werden
-                if id != 1 {
-                    zeichnen(&l);
+                match id {
+                    // die Palette kommt oder geht: mit ihren Knöpfen
+                    _ if offen || palette => zeichnen(&l, palette),
+                    K_SPEICHERN => {}
+                    _ => leiste_erneuern(&l, matches!(id, K_ZURUECK | K_NEU)),
                 }
             }
             6 => {
@@ -408,18 +565,35 @@ pub fn programm() {
                 let p = ((m >> 16) as i16 as i32 - LX, m as i16 as i32 - LY);
                 let drin = p.0 >= 0 && p.1 >= 0 && p.0 < l.w && p.1 < l.h;
                 match (gedrueckt, letzt) {
+                    // Palette offen: ein Druck daneben schliesst sie nur
+                    (true, None) if palette => {
+                        let (x, y, w, h) = (PAL.0 - LX, PAL.1 - LY, PAL.2, PAL.3);
+                        if drin && !(p.0 >= x && p.1 >= y && p.0 < x + w && p.1 < y + h) {
+                            palette = false;
+                            zeichnen(&l, palette);
+                        }
+                        letzt = Some((-1, -1));
+                    }
                     (true, None) if drin && l.fuellen => {
+                        let erster = !l.kann_zurueck();
                         let n = l.ausfuellen(p.0, p.1);
                         leinwand_zeigen(&l, 0, 0, l.w, l.h);
+                        if erster && l.kann_zurueck() {
+                            zurueck_zeigen(&l);
+                        }
                         // kein Strich: erst nach dem Loslassen wieder bereit
                         letzt = Some((-1, -1));
                         melden(&format!("{} {n}", t("filled", "gefüllt")));
                     }
                     (true, Some((-1, -1))) => {}
                     (true, None) if drin => {
+                        let erster = !l.kann_zurueck();
                         l.merken();
                         if let Some((x, y, w, h)) = l.strich(p, p) {
                             leinwand_zeigen(&l, x, y, w, h);
+                        }
+                        if erster {
+                            zurueck_zeigen(&l);
                         }
                         letzt = Some(p);
                     }

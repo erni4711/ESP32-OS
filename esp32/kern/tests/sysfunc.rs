@@ -243,6 +243,7 @@ static PROGRAMME: &[ProgrammEintrag] = &[
 
 fn init() -> std::sync::MutexGuard<'static, ()> {
     let g = SERIELL.lock().unwrap_or_else(|e| e.into_inner());
+    kern::thema::STIL.store(kern::thema::OLDSCHOOL, std::sync::atomic::Ordering::Relaxed);
     kern::init(&kern::PC, PROGRAMME);
     kern::fenster::bildschirm(640, 360);
     BEREIT.store(false, Ordering::SeqCst);

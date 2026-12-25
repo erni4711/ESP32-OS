@@ -1,0 +1,13 @@
+Z126/Z127: Tempotest (Netzwerk-Werkzeuge) am Guition, 23.12.2026
+Gegen speed.cloudflare.com, 7 s je Richtung, zwei Messungen je Einstellung.
+Fenster = TCP-Empfangs-/Sendefenster je Verbindung (sdkconfig.defaults).
+
+Fenster (laden / senden)   laden Mbit/s    senden Mbit/s   Reaktion ms
+ 5760 /  5760 (vorher)      4,0   4,0       4,0   3,2       27  27
+32768 / 32768              13,5  13,3       1,7   2,3       27  26
+32768 /  8640              13,6  13,6       4,7   5,7       12  27
+32768 / 14400 (gewählt)    13,6  13,3       8,8   8,9       26  28
+
+Freier Speicher im Betrieb (SPEICHER-Zeilen im Log), vorher / 32 KB:
+intern 203 / 202 KB (Tiefststand 129 / 129), PSRAM 1589 / 1582 KB.
+Beim Senden mit 32 KB verwirft die Firmware des Funkchips (C6) Pakete.

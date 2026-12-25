@@ -634,7 +634,8 @@ fn mem() {
     let s = Scratch::with_capacity(MAX_MESH_VERTICES);
     println!("Renderer-Arbeitsspeicher je Kern: {:.1} KB", (CUR.load(Ordering::Relaxed) - base) as f64 / 1024.0);
     drop(s);
-    for (n, (name, text)) in LEVELS.iter().enumerate() {
+    for (n, name) in LEVELS.iter().enumerate() {
+        let text = &level::text(n);
         let before = CUR.load(Ordering::Relaxed);
         PEAK.store(before, Ordering::Relaxed);
         let def = level::parse(text).unwrap();
@@ -840,7 +841,7 @@ fn profil(n: usize) {
     use pudding_core::level::{self, LEVELS};
     use pudding_core::play::PuddingGame;
     use pudding_core::player::Controls;
-    let def = level::parse(LEVELS[n.clamp(1, LEVELS.len()) - 1].1).unwrap();
+    let def = level::parse(&level::text(n.clamp(1, LEVELS.len()) - 1)).unwrap();
     let mut g = PuddingGame::new(&def, true);
     let dt = 1.0 / 120.0;
     let mut t = [0.0f64; 6];

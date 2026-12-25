@@ -47,7 +47,7 @@ fn editor() {
 static P: &[ProgrammEintrag] = &[
     ProgrammEintrag { name: "editor", heap_kb: 256, stapel_kb: 128, start: editor },
     ProgrammEintrag { name: "@tastatur", heap_kb: 512, stapel_kb: 128, start: desktop::tastatur::dienst },
-    ProgrammEintrag { name: "@taskbar", heap_kb: 512, stapel_kb: 128, start: desktop::shell::taskbar },
+    ProgrammEintrag { name: "@taskbar", heap_kb: 512, stapel_kb: 128, start: desktop::leiste::taskbar },
 ];
 
 fn bis(mut f: impl FnMut() -> bool, was: &str) {
@@ -92,12 +92,7 @@ fn schnelltippen_ohne_absturz() {
     t += 200;
     bis(|| sys::tastatur_soll().0, "Tastatur erscheint");
     std::thread::sleep(Duration::from_millis(300));
-    let y_unten = 360 - desktop::shell::LEISTE_H - HOEHE;
-    let oben = match sys::tastatur_soll().1 {
-        Some(f) if f.y1 > y_unten && f.y0 >= HOEHE => 0,
-        Some(f) if f.y1 > y_unten => (f.y1 + 2).min(360 - HOEHE),
-        _ => y_unten,
-    };
+    let oben = desktop::tastatur::oben();
     let auf = |(x, y): (i32, i32)| (x, oben + y);
     let buchstaben: Vec<(i32, i32)> =
         "qwertzuiopasdfghjklyxcvbnm1234567890".chars().filter_map(|c| tastenmitte(c, 640)).map(|(_, x, y)| auf((x, y))).collect();
@@ -161,40 +156,40 @@ fn schnelltippen_ohne_absturz() {
     let soll = "hallo";
     // Zustand unbekannt (gross/123): so lange „a“ tippen und löschen, bis „a“ kommt
     let a = auf(tastenmitte('a', 640).map(|(_, x, y)| (x, y)).unwrap());
-    let mut tippe = |g: &mut Gesten, p: (i32, i32)| {
-        g.schritt(t, [Some(p), None]);
-        t += 80;
+    let tippe = |g: &mut Gesten, t: &mut u64, p: (i32, i32)| {
+        g.schritt(*t, [Some(p), None]);
+        *t += 80;
         std::thread::sleep(Duration::from_millis(10));
-        g.schritt(t, [None, None]);
-        t += 200;
+        g.schritt(*t, [None, None]);
+        *t += 200;
         std::thread::sleep(Duration::from_millis(30));
         // Klick loslassen (Gesten lässt ihn erst im nächsten Schritt los)
-        g.schritt(t, [None, None]);
-        t += 100;
+        g.schritt(*t, [None, None]);
+        *t += 100;
         std::thread::sleep(Duration::from_millis(150));
     };
     for versuch in 0..4 {
         let vorher = TEXT.lock().unwrap().len();
-        tippe(&mut g, a);
+        tippe(&mut g, &mut t, a);
         let nachher = TEXT.lock().unwrap().clone();
         if nachher.len() > vorher && *nachher.last().unwrap() == b'a' {
             break;
         }
         // falsche Ebene: weiterschalten (123 → abc, Gross → normal per Shift)
-        tippe(&mut g, if versuch % 2 == 0 { zahlen } else { shift });
+        tippe(&mut g, &mut t, if versuch % 2 == 0 { zahlen } else { shift });
     }
-    // alles löschen (Rück, bis der Editor leer ist)
-    let n = TEXT.lock().unwrap().len();
-    for _ in 0..n + 5 {
-        if TEXT.lock().unwrap().is_empty() {
-            break;
-        }
-        tippe(&mut g, rueck);
+    // alles löschen (Rück halten, bis der Editor leer ist, Z129)
+    g.schritt(t, [Some(rueck), None]);
+    let ab = Instant::now();
+    while !TEXT.lock().unwrap().is_empty() && ab.elapsed() < Duration::from_secs(40) {
+        std::thread::sleep(Duration::from_millis(20));
     }
+    t += 1000;
+    g.schritt(t, [None, None]);
     std::thread::sleep(Duration::from_millis(200));
     assert!(TEXT.lock().unwrap().is_empty(), "Text gelöscht: {:?}", String::from_utf8_lossy(&TEXT.lock().unwrap()));
     for c in soll.chars() {
-        tippe(&mut g, auf(tastenmitte(c, 640).map(|(_, x, y)| (x, y)).unwrap()));
+        tippe(&mut g, &mut t, auf(tastenmitte(c, 640).map(|(_, x, y)| (x, y)).unwrap()));
     }
     assert_eq!(String::from_utf8_lossy(&TEXT.lock().unwrap()), soll);
     assert!(kern::neue_abstuerze().is_empty());

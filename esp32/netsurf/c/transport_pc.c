@@ -280,6 +280,19 @@ struct ns_transport *ns_transport_starten(const char *url, const char *methode, 
 			memcpy(t->koerper, koerper, koerper_n);
 	}
 	t->koerper_n = t->koerper != NULL ? koerper_n : 0;
+	/* Z24: Speicher knapp (Kopie des POST-Körpers) bzw. Testschalter
+	 * NS_TRANSPORT_TEST_KEIN_START: nicht starten */
+	const char *test_kein_start = getenv("NS_TRANSPORT_TEST_KEIN_START");
+	if ((koerper_n > 0 && t->koerper == NULL) || t->url == NULL || t->methode == NULL ||
+	    (test_kein_start != NULL && test_kein_start[0] != '\0')) {
+		free(t->url);
+		free(t->methode);
+		free(t->kopfzeilen);
+		free(t->agent);
+		free(t->koerper);
+		free(t);
+		return NULL;
+	}
 	t->besitzer = 2;
 	t->faden = CreateThread(NULL, 0, faden_lauf, t, 0, NULL);
 	if (t->faden == NULL)

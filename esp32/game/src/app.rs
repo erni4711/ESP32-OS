@@ -5,16 +5,17 @@
 //! Spielstand ab.
 
 use crate::audio::{AudioCmd, Sfx, SongId};
-use crate::campaign::{self, Difficulty, STORY};
+use crate::campaign::{self, Difficulty};
 use crate::level::Theme;
 use crate::gfx::{Canvas, Overlay, hex, logical_h, logical_w, text_width};
 use crate::hud::{self, HudData, clock};
 use crate::input::{Input, btn};
-use crate::level::{self, LEVELS};
+use crate::level;
 use crate::play::{Phase, PuddingGame};
 use crate::player::Controls;
 use crate::render::{Renderer, Scratch, Target};
 use crate::save::{LEVEL_COUNT, Progress, SAVE_SIZE, SaveData, Settings};
+use crate::sprache::t;
 use crate::touchpad::{self, TouchPad};
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -287,6 +288,15 @@ impl FrameData {
         self.vollbild = Some((px as usize, w, h));
     }
 
+    /// Z95: Zeilen `y0..y1` eines fertigen Bilds ([`FrameData::vollbild565`]),
+    /// wenn es `w` breit ist und nichts darüber liegt: Die Ausgabe liest dann
+    /// ohne Umweg über einen Streifen daraus.
+    pub fn streifen_direkt(&self, y0: usize, y1: usize, w: usize) -> Option<&[u16]> {
+        let (p, bw, bh) = self.vollbild.filter(|_| self.overlay.is_empty())?;
+        // SAFETY: Vertrag von `vollbild565` (Bild bleibt gültig und unverändert).
+        (bw == w && y0 <= y1 && y1 <= bh).then(|| unsafe { core::slice::from_raw_parts((p as *const u16).add(y0 * w), (y1 - y0) * w) })
+    }
+
     /// Zeichnet die Zeilen des Streifens `t`: Himmel, 3D-Szene, HUD bzw.
     /// Menü. Nur lesend – beide Kerne zeichnen gleichzeitig.
     pub fn render_band(&self, s: &mut Scratch, t: &mut Target) {
@@ -425,6 +435,8 @@ pub struct App {
     prev_held: u8,
     prev_buttons: u8,
     prev_touch: bool,
+    /// Z21: Finger je Platz im vorigen Bild (neu aufgesetzte Finger erkennen)
+    prev_slots: [bool; crate::input::MAX_TOUCH],
     /// Springen-Taste erst nach dem Loslassen wieder als Sprung werten.
     jump_block: bool,
     jump_latch: bool,
@@ -466,7 +478,7 @@ pub struct App {
 }
 
 fn parse_level(i: usize) -> level::LevelDef {
-    level::parse(LEVELS[i].1).expect("eingebautes Level ist gültig")
+    level::parse(&level::text(i)).expect("eingebautes Level ist gültig")
 }
 
 impl App {
@@ -490,6 +502,7 @@ impl App {
             prev_held: 0,
             prev_buttons: 0,
             prev_touch: false,
+            prev_slots: [false; crate::input::MAX_TOUCH],
             jump_block: false,
             jump_latch: false,
             jump_hold: 0.0,
@@ -608,6 +621,13 @@ impl App {
         }
         let tap = if self.prev_touch { None } else { input.first_touch() };
         self.prev_touch = touching;
+        // Z21: im Spiel zählt jeder neu aufgesetzte Finger für das
+        // Pause-Feld, nicht nur der erste auf leerem Schirm – mit dem Daumen
+        // auf dem Knüppel liess sich sonst nicht pausieren (auf der Konsole
+        // der einzige Weg ins Menü)
+        let neue_finger: [Option<(u16, u16)>; crate::input::MAX_TOUCH] =
+            core::array::from_fn(|i| input.touch[i].filter(|_| !self.prev_slots[i]));
+        self.prev_slots = core::array::from_fn(|i| input.touch[i].is_some());
 
         // Touch-Steuerung im Spiel: wird zu (virtuellen) Knöpfen.
         let mut held = input.held;
@@ -676,7 +696,7 @@ impl App {
             Screen::Playing => {
                 let lr = btn::LEFT | btn::RIGHT;
                 let pause_combo = held & lr == lr && pressed & lr != 0;
-                let tap_pause = tap.is_some_and(|(x, y)| touchpad::in_pause(x, y));
+                let tap_pause = neue_finger.iter().flatten().any(|&(x, y)| touchpad::in_pause(x, y));
                 if pressed & btn::MENU != 0 || pause_combo || tap_pause {
                     self.sfx(Sfx::MenuBack);
                     self.goto(Screen::Paused);
@@ -751,7 +771,7 @@ impl App {
             && self.game.phase == Phase::Playing
         {
             self.start_level(self.game_level);
-            self.show_toast("KEINE LEBEN MEHR - KAPITEL VON VORN!");
+            self.show_toast(t("OUT OF LIVES - CHAPTER STARTS OVER!", "KEINE LEBEN MEHR - KAPITEL VON VORN!"));
             return;
         }
         if self.screen == Screen::Playing {
@@ -813,7 +833,7 @@ impl App {
             self.save.settings.music = on;
             self.audio.push(AudioCmd::MusicEnabled(on));
             self.sfx(if on { Sfx::MusicOn } else { Sfx::MusicOff });
-            self.show_toast(if on { "MUSIK AN" } else { "MUSIK AUS" });
+            self.show_toast(if on { t("MUSIC ON", "MUSIK AN") } else { t("MUSIC OFF", "MUSIK AUS") });
             self.request_save();
         }
     }
@@ -914,7 +934,7 @@ impl App {
     /// Story-Karte `i` zeigen (Kapitel `i` als Kulisse; nach dem letzten
     /// Kapitel der Abspann).
     fn show_story(&mut self, i: usize) {
-        self.story = i.min(STORY.len() - 1);
+        self.story = i.min(campaign::STORY_LEN - 1);
         self.story_t = 0.0;
         self.load_level(self.story.min(LEVEL_COUNT - 1));
         self.game.autopilot = None;
@@ -1033,7 +1053,7 @@ impl App {
 
     fn label(&self, it: Item) -> Label {
         let s = &self.save.settings;
-        let onoff = |b: bool| if b { "AN" } else { "AUS" };
+        let onoff = |b: bool| if b { t("ON", "AN") } else { t("OFF", "AUS") };
         let bar = |v: u8| {
             let mut t = TextBuf::<12>::new();
             for i in 0..10 {
@@ -1044,48 +1064,48 @@ impl App {
         match it {
             Item::Continue => {
                 let p = self.save.progress.unwrap_or_default();
-                fmt(format_args!("WEITERSPIELEN: KAPITEL {}", (p.level as usize).min(LEVEL_COUNT - 1) + 1))
+                fmt(format_args!("{} {}", t("CONTINUE: CHAPTER", "WEITERSPIELEN: KAPITEL"), (p.level as usize).min(LEVEL_COUNT - 1) + 1))
             }
-            Item::NewGame => fmt(format_args!("NEUES SPIEL")),
+            Item::NewGame => fmt(format_args!("{}", t("NEW GAME", "NEUES SPIEL"))),
             Item::Diff(d) => fmt(format_args!("{}", d.name())),
-            Item::Options => fmt(format_args!("OPTIONEN")),
-            Item::Records => fmt(format_args!("REKORDE")),
-            Item::Music => fmt(format_args!("MUSIK: {}", onoff(s.music))),
-            Item::MusicVol => fmt(format_args!("MUSIK      {}", bar(s.music_vol).as_str())),
-            Item::SfxVol => fmt(format_args!("EFFEKTE    {}", bar(s.sfx_vol).as_str())),
-            Item::Fps => fmt(format_args!("FPS-ANZEIGE: {}", onoff(s.show_fps))),
+            Item::Options => fmt(format_args!("{}", t("OPTIONS", "OPTIONEN"))),
+            Item::Records => fmt(format_args!("{}", t("RECORDS", "REKORDE"))),
+            Item::Music => fmt(format_args!("{}: {}", t("MUSIC", "MUSIK"), onoff(s.music))),
+            Item::MusicVol => fmt(format_args!("{}      {}", t("MUSIC", "MUSIK"), bar(s.music_vol).as_str())),
+            Item::SfxVol => fmt(format_args!("{} {}", t("EFFECTS   ", "EFFEKTE   "), bar(s.sfx_vol).as_str())),
+            Item::Fps => fmt(format_args!("{}: {}", t("SHOW FPS", "FPS-ANZEIGE"), onoff(s.show_fps))),
             Item::Graphics if self.native_scale > 0 => {
                 let (w, h) = self.render_size();
-                fmt(format_args!("GRAFIK: {} {w}X{h}", if s.hires { "VOLL" } else { "SPARSAM" }))
+                fmt(format_args!("{}: {} {w}X{h}", t("GRAPHICS", "GRAFIK"), if s.hires { t("FULL", "VOLL") } else { t("SAVING", "SPARSAM") }))
             }
-            Item::Graphics => fmt(format_args!("GRAFIK: {}", if s.hires { "640X360" } else { "PERFORMANCE 320X180" })),
-            Item::Brightness => fmt(format_args!("HELLIGKEIT {}", bar(s.brightness).as_str())),
-            Item::Flip => fmt(format_args!("BILD DREHEN: {}", onoff(s.flip))),
-            Item::Scaling => fmt(format_args!("VERGRÖSSERN: {}", if s.smooth { "WEICH (BILINEAR)" } else { "SCHARF" })),
-            Item::Controls => fmt(format_args!("TOUCH-STEUERUNG >")),
-            Item::TouchSize => fmt(format_args!("GRÖSSE: {}", touchpad::SIZE_NAMES[(s.touch_size as usize).min(2)])),
+            Item::Graphics => fmt(format_args!("{}: {}", t("GRAPHICS", "GRAFIK"), if s.hires { "640X360" } else { "PERFORMANCE 320X180" })),
+            Item::Brightness => fmt(format_args!("{} {}", t("BRIGHTNESS", "HELLIGKEIT"), bar(s.brightness).as_str())),
+            Item::Flip => fmt(format_args!("{}: {}", t("FLIP PICTURE", "BILD DREHEN"), onoff(s.flip))),
+            Item::Scaling => fmt(format_args!("{}: {}", t("SCALING", "VERGRÖSSERN"), if s.smooth { t("SMOOTH (BILINEAR)", "WEICH (BILINEAR)") } else { t("SHARP", "SCHARF") })),
+            Item::Controls => fmt(format_args!("{}", t("TOUCH CONTROLS >", "TOUCH-STEUERUNG >"))),
+            Item::TouchSize => fmt(format_args!("{}: {}", t("SIZE", "GRÖSSE"), touchpad::size_name(s.touch_size as usize))),
             Item::TouchAlpha => {
                 let mut b = TextBuf::<8>::new();
                 for i in 1..=5 {
                     let _ = b.write_char(if i <= s.touch_alpha { '#' } else { '-' });
                 }
-                fmt(format_args!("DECKKRAFT  {}", b.as_str()))
+                fmt(format_args!("{} {}", t("OPACITY   ", "DECKKRAFT "), b.as_str()))
             }
-            Item::StickMode => fmt(format_args!("JOYSTICK: {}", if s.stick_fixed { "FEST" } else { "SCHWEBEND" })),
-            Item::Hand => fmt(format_args!("HAND: {}", if s.left_handed { "LINKSHÄNDER" } else { "RECHTSHÄNDER" })),
-            Item::Erase => fmt(format_args!("SPIELSTAND LÖSCHEN")),
-            Item::Back => fmt(format_args!("ZURÜCK")),
-            Item::Resume => fmt(format_args!("WEITER")),
-            Item::ToCheckpoint => fmt(format_args!("ZUM CHECKPOINT")),
-            Item::Restart => fmt(format_args!("KAPITEL NEU STARTEN")),
-            Item::SaveQuit => fmt(format_args!("SPEICHERN + MENÜ")),
-            Item::NextLevel if self.game_level + 1 >= LEVEL_COUNT => fmt(format_args!("WEITER")),
-            Item::NextLevel => fmt(format_args!("WEITER ZU KAPITEL {}", self.game_level + 2)),
-            Item::Again => fmt(format_args!("NOCHMAL")),
-            Item::MainMenu => fmt(format_args!("HAUPTMENÜ")),
-            Item::Yes => fmt(format_args!("JA, ALLES LÖSCHEN")),
-            Item::No => fmt(format_args!("NEIN")),
-            Item::ZurKonsole => fmt(format_args!("ZUM DESKTOP")),
+            Item::StickMode => fmt(format_args!("JOYSTICK: {}", if s.stick_fixed { t("FIXED", "FEST") } else { t("FLOATING", "SCHWEBEND") })),
+            Item::Hand => fmt(format_args!("HAND: {}", if s.left_handed { t("LEFT-HANDED", "LINKSHÄNDER") } else { t("RIGHT-HANDED", "RECHTSHÄNDER") })),
+            Item::Erase => fmt(format_args!("{}", t("ERASE SAVED GAME", "SPIELSTAND LÖSCHEN"))),
+            Item::Back => fmt(format_args!("{}", t("BACK", "ZURÜCK"))),
+            Item::Resume => fmt(format_args!("{}", t("CONTINUE", "WEITER"))),
+            Item::ToCheckpoint => fmt(format_args!("{}", t("TO CHECKPOINT", "ZUM CHECKPOINT"))),
+            Item::Restart => fmt(format_args!("{}", t("RESTART CHAPTER", "KAPITEL NEU STARTEN"))),
+            Item::SaveQuit => fmt(format_args!("{}", t("SAVE + MENU", "SPEICHERN + MENÜ"))),
+            Item::NextLevel if self.game_level + 1 >= LEVEL_COUNT => fmt(format_args!("{}", t("CONTINUE", "WEITER"))),
+            Item::NextLevel => fmt(format_args!("{} {}", t("GO TO CHAPTER", "WEITER ZU KAPITEL"), self.game_level + 2)),
+            Item::Again => fmt(format_args!("{}", t("PLAY AGAIN", "NOCHMAL"))),
+            Item::MainMenu => fmt(format_args!("{}", t("MAIN MENU", "HAUPTMENÜ"))),
+            Item::Yes => fmt(format_args!("{}", t("YES, ERASE EVERYTHING", "JA, ALLES LÖSCHEN"))),
+            Item::No => fmt(format_args!("{}", t("NO", "NEIN"))),
+            Item::ZurKonsole => fmt(format_args!("{}", t("TO THE DESKTOP", "ZUM DESKTOP"))),
         }
     }
 
@@ -1238,7 +1258,7 @@ impl App {
                 let seq = self.save.seq;
                 self.save = SaveData { seq, settings, ..SaveData::default() };
                 self.request_save();
-                self.show_toast("SPIELSTAND GELÖSCHT");
+                self.show_toast(t("SAVED GAME ERASED", "SPIELSTAND GELÖSCHT"));
                 self.goto(Screen::Options);
             }
             Item::No => self.goto(Screen::Options),
@@ -1259,7 +1279,7 @@ impl App {
             Item::SaveQuit => {
                 self.save.progress = Some(self.game.progress(self.game_level as u8));
                 self.request_save();
-                self.show_toast("GESPEICHERT");
+                self.show_toast(t("SAVED", "GESPEICHERT"));
                 self.back_to_menu();
             }
             Item::NextLevel => self.show_story(self.game_level + 1),
@@ -1382,13 +1402,13 @@ impl App {
                 self.draw_hud(c);
             }
             Screen::Title => {
-                c.text_centered(w / 2, 30, "PUDDING-PANIK", hex(0xFFE14D), hex(0x80203A), 3);
-                c.text_centered(w / 2, 58, "EIN WACKELPUDDING AUF DER FLUCHT", hex(0xFFFFFF), hex(0x401020), 1);
+                c.text_centered(w / 2, 30, t("PUDDING PANIC", "PUDDING-PANIK"), hex(0xFFE14D), hex(0x80203A), 3);
+                c.text_centered(w / 2, 58, t("A JELLY ON THE RUN", "EIN WACKELPUDDING AUF DER FLUCHT"), hex(0xFFFFFF), hex(0x401020), 1);
                 if (self.orbit * 2.4) as i32 % 2 == 0 {
-                    c.text_centered(w / 2, 140, "ZUM STARTEN TIPPEN", hex(0xFFF2A0), hex(0x401020), 1);
+                    c.text_centered(w / 2, 140, t("TAP TO START", "ZUM STARTEN TIPPEN"), hex(0xFFF2A0), hex(0x401020), 1);
                 }
                 if !self.phone {
-                    c.text_centered(w / 2, 164, "MUSIK AN/AUS: SPRUNG 5 S HALTEN", hex(0xC8C8FF), hex(0x201030), 1);
+                    c.text_centered(w / 2, 164, t("MUSIC ON/OFF: HOLD JUMP FOR 5 S", "MUSIK AN/AUS: SPRUNG 5 S HALTEN"), hex(0xC8C8FF), hex(0x201030), 1);
                 }
             }
             Screen::Main
@@ -1401,7 +1421,7 @@ impl App {
             Screen::Paused => {
                 self.draw_hud(c);
                 c.tint_rect(0, 0, w, h, 0, 16);
-                c.text_centered(w / 2, 34, "PAUSE", hex(0xFFFFFF), hex(0x301020), 2);
+                c.text_centered(w / 2, 34, t("PAUSED", "PAUSE"), hex(0xFFFFFF), hex(0x301020), 2);
                 self.draw_items(c);
             }
             Screen::Results => self.draw_results(c),
@@ -1417,7 +1437,7 @@ impl App {
             let k = ((self.jump_hold - 1.0) / (MUSIC_HOLD - 1.0)).clamp(0.0, 1.0);
             let (x, y) = (w - 66, 4 + 2 * 13 + 12);
             c.darken_rect(x - 2, y - 2, 66, 11);
-            c.tiny(x, y, "MUSIK", hex(0xFFFFFF));
+            c.tiny(x, y, t("MUSIC", "MUSIK"), hex(0xFFFFFF));
             c.frame(x + 22, y - 1, 38, 7, hex(0xFFFFFF));
             c.fill_rect(x + 23, y, (36.0 * k) as i32, 5, hex(0xFFE14D));
         }
@@ -1432,7 +1452,7 @@ impl App {
             melt: g.player.melt,
             hint: g.hint.map(|i| g.world.hints[i].text.as_str()),
             title_t: g.title_t,
-            level_name: LEVELS[self.game_level].0,
+            level_name: level::name(self.game_level),
             demo: self.screen == Screen::Demo,
             dead_t: if let Phase::Dead { t } = g.phase { Some(t) } else { None },
             frost: g.theme == Theme::Freezer,
@@ -1480,21 +1500,21 @@ impl App {
         c.tint_rect(0, 0, w, h, hex(0x2A1030), 14);
         match self.screen {
             Screen::Main => {
-                c.text_centered(w / 2, 16, "PUDDING-PANIK", hex(0xFFE14D), hex(0x80203A), 2);
+                c.text_centered(w / 2, 16, t("PUDDING PANIC", "PUDDING-PANIK"), hex(0xFFE14D), hex(0x80203A), 2);
                 if let Some(b) = self.battery {
-                    let t = fmt::<16>(format_args!("AKKU {}%", b));
+                    let t = fmt::<16>(format_args!("{} {}%", t("BATTERY", "AKKU"), b));
                     c.tiny(w - 4 - crate::gfx::tiny_width(t.as_str()), 2, t.as_str(), hex(0xC0FFC0));
                 }
                 if let Some(p) = self.save.progress {
                     let i = (p.level as usize).min(LEVEL_COUNT - 1);
                     let d = Difficulty::from_u8(p.difficulty).name();
-                    let t = fmt::<48>(format_args!("KAPITEL {}: {} ({})", i + 1, LEVELS[i].0, d));
+                    let t = fmt::<48>(format_args!("{} {}: {} ({})", t("CHAPTER", "KAPITEL"), i + 1, level::name(i), d));
                     hud::centered_fit(c, 42, t.as_str(), hex(0xC8FFC8), 1);
                 }
             }
-            Screen::Options => c.text_centered(w / 2, 6, "OPTIONEN", hex(0xFFE14D), hex(0x80203A), 2),
+            Screen::Options => c.text_centered(w / 2, 6, t("OPTIONS", "OPTIONEN"), hex(0xFFE14D), hex(0x80203A), 2),
             Screen::Difficulty => {
-                c.text_centered(w / 2, 14, "WIE HART SOLL ES SEIN?", hex(0xFFE14D), hex(0x80203A), 2);
+                c.text_centered(w / 2, 14, t("HOW HARD SHOULD IT BE?", "WIE HART SOLL ES SEIN?"), hex(0xFFE14D), hex(0x80203A), 2);
                 if let Some(Item::Diff(d)) = self.items().0.get(self.cursor).copied() {
                     let [a, b] = d.info();
                     c.text_centered(w / 2, 36, a, hex(0xFFFFFF), hex(0x301020), 1);
@@ -1505,20 +1525,20 @@ impl App {
                 // Vorschau mit den aktuellen Einstellungen (Knüppel in Ruhe).
                 let l = touchpad::Layout::new(&self.save.settings);
                 TouchPad::default().draw(c, &l, false);
-                c.text_centered(w / 2, 8, "TOUCH-STEUERUNG", hex(0xFFE14D), hex(0x80203A), 2);
+                c.text_centered(w / 2, 8, t("TOUCH CONTROLS", "TOUCH-STEUERUNG"), hex(0xFFE14D), hex(0x80203A), 2);
             }
             Screen::ConfirmErase => {
-                c.text_centered(w / 2, 40, "SPIELSTAND LÖSCHEN?", hex(0xFF8080), hex(0x401010), 1);
-                c.text_centered(w / 2, 56, "REKORDE UND FORTSCHRITT", hex(0xFFFFFF), 0, 1);
-                c.text_centered(w / 2, 66, "GEHEN VERLOREN.", hex(0xFFFFFF), 0, 1);
+                c.text_centered(w / 2, 40, t("ERASE THE SAVED GAME?", "SPIELSTAND LÖSCHEN?"), hex(0xFF8080), hex(0x401010), 1);
+                c.text_centered(w / 2, 56, t("RECORDS AND PROGRESS", "REKORDE UND FORTSCHRITT"), hex(0xFFFFFF), 0, 1);
+                c.text_centered(w / 2, 66, t("WILL BE LOST.", "GEHEN VERLOREN."), hex(0xFFFFFF), 0, 1);
             }
             Screen::Records => {
-                c.text_centered(w / 2, 12, "REKORDE", hex(0xFFE14D), hex(0x80203A), 2);
+                c.text_centered(w / 2, 12, t("RECORDS", "REKORDE"), hex(0xFFE14D), hex(0x80203A), 2);
                 // Eine Zeile pro Kapitel: Name links, Bestzeit und Kirschen rechts.
                 let mut y = 32;
-                for (i, (name, _)) in LEVELS.iter().enumerate() {
+                for i in 0..LEVEL_COUNT {
                     let r = &self.save.records[i];
-                    let t = fmt::<40>(format_args!("{} {}", i + 1, name));
+                    let t = fmt::<40>(format_args!("{} {}", i + 1, level::name(i)));
                     c.text_shadow(20, y, t.as_str(), hex(0xFFD0E0), 0, 1);
                     let line = if r.best_time_ms == 0 {
                         fmt::<40>(format_args!("--:--.-"))
@@ -1530,16 +1550,16 @@ impl App {
                     y += 12;
                 }
                 let total = self.save.play_time_s + self.play_time as u32;
-                let t = fmt::<40>(format_args!("SPIELZEIT GESAMT {}:{:02} H", total / 3600, (total / 60) % 60));
+                let t = fmt::<40>(format_args!("{} {}:{:02} H", t("TOTAL PLAYING TIME", "SPIELZEIT GESAMT"), total / 3600, (total / 60) % 60));
                 c.text_centered(w / 2, y + 2, t.as_str(), hex(0xC8C8FF), 0, 1);
             }
             _ => {}
         }
         self.draw_items(c);
         let hint = if matches!(self.screen, Screen::Options | Screen::Controls) {
-            "ANTIPPEN ZUM WÄHLEN, AM RAND: WERT ÄNDERN"
+            t("TAP TO SELECT, AT THE EDGE: CHANGE VALUE", "ANTIPPEN ZUM WÄHLEN, AM RAND: WERT ÄNDERN")
         } else {
-            "ZUM AUSWÄHLEN ANTIPPEN"
+            t("TAP TO SELECT", "ZUM AUSWÄHLEN ANTIPPEN")
         };
         c.darken_rect(0, h - 11, w, 11);
         c.text_centered(w / 2, h - 9, hint, hex(0xC8C8FF), 0, 1);
@@ -1548,7 +1568,7 @@ impl App {
     fn draw_story(&self, c: &mut Canvas) {
         let (w, h) = (logical_w() as i32, logical_h() as i32);
         c.tint_rect(0, 0, w, h, hex(0x120818), 22);
-        let card = &STORY[self.story];
+        let card = campaign::story(self.story);
         hud::centered_fit(c, 18, card.title, hex(0xFFE14D), 2);
         let mut y = 48;
         for (i, line) in card.lines.iter().enumerate() {
@@ -1558,7 +1578,7 @@ impl App {
             y += 12;
         }
         if self.story_t > 0.8 && (self.story_t * 2.0) as i32 % 2 == 0 {
-            c.text_centered(w / 2, h - 18, "ZUM WEITERSPIELEN TIPPEN", hex(0xFFF2A0), hex(0x401020), 1);
+            c.text_centered(w / 2, h - 18, t("TAP TO GO ON", "ZUM WEITERSPIELEN TIPPEN"), hex(0xFFF2A0), hex(0x401020), 1);
         }
     }
 
@@ -1566,17 +1586,17 @@ impl App {
         let w = logical_w() as i32;
         let Some(r) = self.results else { return };
         c.tint_rect(0, 0, w, logical_h() as i32, hex(0x200818), 16);
-        c.text_centered(w / 2, 28, "GESCHAFFT!", hex(0x7CFF7C), hex(0x103010), 3);
+        c.text_centered(w / 2, 28, t("WELL DONE!", "GESCHAFFT!"), hex(0x7CFF7C), hex(0x103010), 3);
         let (m, s, ds) = clock(r.time);
-        let l1 = fmt::<40>(format_args!("ZEIT {:02}:{:02}.{}", m, s, ds));
+        let l1 = fmt::<40>(format_args!("{} {:02}:{:02}.{}", t("TIME", "ZEIT"), m, s, ds));
         c.text_centered(w / 2, 56, l1.as_str(), hex(0xFFFFFF), 0, 1);
-        let l2 = fmt::<40>(format_args!("KIRSCHEN {}/{}   PLATSCHER {}", r.cherries, r.total, r.deaths));
+        let l2 = fmt::<40>(format_args!("{} {}/{}   {} {}", t("CHERRIES", "KIRSCHEN"), r.cherries, r.total, t("SPLATS", "PLATSCHER"), r.deaths));
         c.text_centered(w / 2, 67, l2.as_str(), hex(0xFFFFFF), 0, 1);
         let rating = match (r.cherries == r.total, r.deaths) {
-            (true, 0) => "PERFEKTER PUDDING!",
-            (true, _) => "KIRSCHEN-KÖNIG!",
-            (false, 0) => "OHNE PLATSCHER!",
-            _ => "LECKER!",
+            (true, 0) => t("PERFECT PUDDING!", "PERFEKTER PUDDING!"),
+            (true, _) => t("KING OF CHERRIES!", "KIRSCHEN-KÖNIG!"),
+            (false, 0) => t("NOT A SINGLE SPLAT!", "OHNE PLATSCHER!"),
+            _ => t("YUMMY!", "LECKER!"),
         };
         c.text_centered(w / 2, 80, rating, hex(0xFFE14D), hex(0x402010), 1);
         // Sterne: Ziel, alle Kirschen, ohne Platscher.
@@ -1586,7 +1606,7 @@ impl App {
             c.text_centered(w / 2 - 20 + i * 20, 92, "*", col, 0, 2);
         }
         if r.new_record && ((self.orbit * 6.0) as i32) % 2 == 0 {
-            c.text_centered(w / 2, 111, "NEUER REKORD!", hex(0xFF5C8A), hex(0x401020), 1);
+            c.text_centered(w / 2, 111, t("NEW RECORD!", "NEUER REKORD!"), hex(0xFF5C8A), hex(0x401020), 1);
         }
         self.draw_items(c);
     }
@@ -1704,6 +1724,14 @@ mod tests {
         let y0 = app.game.player.body.pos.y;
         touch(&mut app, &[(60, 100), (260, 120)], 8);
         assert!(app.game.player.body.pos.y > y0 + 0.2, "Sprung per Touch");
+        touch(&mut app, &[], 40);
+        // Z21: Daumen bleibt auf dem Knüppel, zweiter Finger oben links: Pause
+        touch(&mut app, &[(60, 100)], 3);
+        touch(&mut app, &[(60, 100), (10, 30)], 1);
+        assert_eq!(app.screen, Screen::Paused, "Pause mit dem Daumen auf dem Knüppel");
+        touch(&mut app, &[], 1);
+        touch(&mut app, &[(160, 72)], 1); // WEITER
+        assert_eq!(app.screen, Screen::Playing);
         touch(&mut app, &[], 40);
         // Oben links: Pause.
         touch(&mut app, &[(10, 30)], 1);

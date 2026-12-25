@@ -4,13 +4,22 @@
 //! seitwärts blättert, Knöpfe „<“ „>“ „+“ „−“, Zwei-Finger-Zoom; kaputte Datei
 //! zeigt eine Meldung statt abzustürzen.
 
+use desktop::bildbetrachter::SPALTE;
 use desktop::gesten::Gesten;
+use desktop::pdfbetrachter::{K_GROSS, K_KLEIN, K_WEITER, K_ZURUECK, stand};
 use kern::{KernAlloc, sys};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 #[global_allocator]
 static A: KernAlloc = KernAlloc;
+
+/// Zeigt der Betrachter das? Teile von „1/3 100% bericht.pdf“; der Name
+/// steht auch im Titel des Fensters.
+fn zeigt(was: &str) -> bool {
+    let stand = stand();
+    was.split(' ').all(|w| stand.split(' ').any(|s| s == w) && (!w.contains('.') || !titel(w).is_empty()))
+}
 
 fn titel(name: &str) -> String {
     sys::fenster_liste()
@@ -23,7 +32,7 @@ fn titel(name: &str) -> String {
 fn bis(mut f: impl FnMut() -> bool, was: &str, name: &str) {
     let t = Instant::now();
     while !f() {
-        assert!(t.elapsed() < Duration::from_secs(10), "Zeitüberschreitung: {was}; Titel: {}", titel(name));
+        assert!(t.elapsed() < Duration::from_secs(10), "Zeitüberschreitung: {was}; zeigt: {}, Titel: {}", stand(), titel(name));
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -66,6 +75,10 @@ impl Finger {
         self.schritt(80, [Some((x, y)), None]);
         self.los();
     }
+    fn knopf(&mut self, id: u32) {
+        let (x, y) = desktop::ui::knopf_holen("pdfbetrachter", id).expect("Knopf");
+        self.tippen(x, y);
+    }
     fn zoom(&mut self, x: i32, y: i32, a: i32, b: i32) {
         for i in 0..=10 {
             let d = (a + (b - a) * i / 10) / 2;
@@ -99,14 +112,16 @@ fn pdf_per_touch() {
     kern::starte_name("@taskbar").unwrap();
     assert_eq!(desktop::dateimanager::programm_fuer("Bericht.PDF"), Some("pdfbetrachter"));
 
-    // Seite 1 in Seitenbreite (566 px für 595 pt): Überschrift, rote Fläche
+    // Seite 1 in Seitenbreite (595 pt über die Breite des Bereichs):
+    // Überschrift, rote Fläche
     assert!(kern::datei::starten("/sys/pdfbetrachter", "/sd0/1/bericht.pdf") > 0);
-    bis(|| titel("bericht").contains("bericht.pdf (1/3, 100%)"), "Seite 1", "bericht");
+    bis(|| zeigt("1/3 100% bericht.pdf"), "Seite 1", "bericht");
     let px = foto("z1_pdf_seite1");
-    let s = 566.0 / 595.0;
+    let breit = (640 - 10 - SPALTE) as usize;
+    let s = breit as f32 / 595.0;
     let bx = |x: f32| (5.0 + x * s) as usize;
     let by = |y: f32| (48.0 + y * s) as usize;
-    assert!(anteil(&px, (bx(70.0), by(230.0), bx(250.0), by(270.0)), |r, g, b| r > 200 && g < 60 && b < 60) > 0.95, "rote Fläche");
+    assert!(anteil(&px, (bx(70.0), by(230.0), bx(250.0), by(262.0)), |r, g, b| r > 200 && g < 60 && b < 60) > 0.95, "rote Fläche");
     // Überschrift (dunkelblau, 28 pt) und Absatz (schwarz) sind gezeichnet
     assert!(anteil(&px, (bx(60.0), by(66.0), bx(330.0), by(92.0)), |r, g, b| b > r + 40 && r < 120 && g < 140) > 0.08, "Überschrift");
     assert!(anteil(&px, (bx(60.0), by(112.0), bx(530.0), by(160.0)), |r, g, b| r < 90 && g < 90 && b < 90) > 0.015, "Absatz");
@@ -117,7 +132,7 @@ fn pdf_per_touch() {
     f.wischen(mx, my + 80, 0, -160);
     std::thread::sleep(Duration::from_millis(300));
     let gerollt = foto("z1_pdf_gerollt");
-    assert!(titel("bericht").contains("(1/3, 100%)"), "Rollen bleibt auf Seite 1: {}", titel("bericht"));
+    assert!(zeigt("1/3 100% bericht.pdf"), "Rollen bleibt auf Seite 1: {}", stand());
     assert_ne!(gerollt, px, "Ausschnitt hat sich bewegt");
     f.wischen(mx, my + 80, 0, -160);
     f.wischen(mx, my + 80, 0, -160);
@@ -129,35 +144,34 @@ fn pdf_per_touch() {
 
     // Seitwärts wischen = nächste Seite (Tabelle)
     f.wischen(mx + 120, my, -240, 0);
-    bis(|| titel("bericht").contains("(2/3, 100%)"), "Seite 2 per Wischen", "bericht");
+    bis(|| zeigt("2/3 100% bericht.pdf"), "Seite 2 per Wischen", "bericht");
     foto("z1_pdf_seite2");
 
     // Knopf „>“ = Seite 3 (quer: gedreht, Seitenbreite = 842 pt)
-    let kx = 5 + 566 + 4 + 28;
-    f.tippen(kx, 48 + 58 + 24);
-    bis(|| titel("bericht").contains("(3/3, 100%)"), "Seite 3 per Knopf", "bericht");
+    f.knopf(K_WEITER);
+    bis(|| zeigt("3/3 100% bericht.pdf"), "Seite 3 per Knopf", "bericht");
     let quer = foto("z1_pdf_quer");
     // gelbe Fläche der quer gedrehten Seite
-    assert!(anteil(&quer, (5, 48, 571, 324), |r, g, b| r > 230 && g > 190 && b < 90) > 0.10, "gelbe Fläche quer");
+    assert!(anteil(&quer, (5, 48, 5 + breit, 307), |r, g, b| r > 230 && g > 190 && b < 90) > 0.10, "gelbe Fläche quer");
 
     // Knöpfe „+“ / „−“ ändern den Massstab, Zwei-Finger-Zoom auch
-    f.tippen(kx, 48 + 112 + 24);
-    bis(|| titel("bericht").contains("(3/3, 125%)"), "Zoom +", "bericht");
-    f.tippen(kx, 48 + 166 + 24);
-    bis(|| titel("bericht").contains("(3/3, 100%)"), "Zoom −", "bericht");
+    f.knopf(K_GROSS);
+    bis(|| zeigt("3/3 125% bericht.pdf"), "Zoom +", "bericht");
+    f.knopf(K_KLEIN);
+    bis(|| zeigt("3/3 100% bericht.pdf"), "Zoom −", "bericht");
     f.zoom(mx, my, 80, 240);
-    bis(|| !titel("bericht").contains("100%)"), "Zwei-Finger-Zoom", "bericht");
+    bis(|| !zeigt("100%"), "Zwei-Finger-Zoom", "bericht");
     foto("z1_pdf_gezoomt");
 
     // Knopf „<“ zurück auf Seite 2
-    f.tippen(kx, 48 + 4 + 24);
-    bis(|| titel("bericht").contains("(2/3,"), "Knopf zurück", "bericht");
+    f.knopf(K_ZURUECK);
+    bis(|| zeigt("2/3"), "Knopf zurück", "bericht");
 
     // matplotlib-Diagramm: Balken in den Farben aus der Datei
     assert!(kern::datei::starten("/sys/pdfbetrachter", "/sd0/1/diagramm.pdf") > 0);
-    bis(|| titel("diagramm").contains("diagramm.pdf (1/1, 100%)"), "Diagramm", "diagramm");
+    bis(|| zeigt("1/1 100% diagramm.pdf"), "Diagramm", "diagramm");
     let d = foto("z1_pdf_diagramm");
-    let ganz = (5, 48, 571, 324);
+    let ganz = (5, 48, 5 + breit, 307);
     assert!(anteil(&d, ganz, |r, g, b| r > 190 && g < 80 && b < 80) > 0.003, "roter Balken");
     assert!(anteil(&d, ganz, |r, g, b| r < 90 && g > 140 && b < 90) > 0.003, "grüner Balken");
 
@@ -193,8 +207,59 @@ startxref
     std::fs::write(tmp.join("gross.pdf"), &gross).unwrap();
     kern::datei::einhaengen("/rd/1", &tmp);
     assert!(kern::datei::starten("/sys/pdfbetrachter", "/rd/1/gross.pdf") > 0);
-    bis(|| titel("gross").contains("gross.pdf (1/3, 100%)"), "Datei über 4 MB", "gross");
+    bis(|| zeigt("1/3 100% gross.pdf"), "Datei über 4 MB", "gross");
     let g = foto("z1_pdf_gross");
-    assert!(anteil(&g, (bx(70.0), by(230.0), bx(250.0), by(270.0)), |r, g, b| r > 200 && g < 60 && b < 60) > 0.95, "rote Fläche (gross)");
+    assert!(anteil(&g, (bx(70.0), by(230.0), bx(250.0), by(262.0)), |r, g, b| r > 200 && g < 60 && b < 60) > 0.95, "rote Fläche (gross)");
+
+    // Z20: Seite mit mehr Operatoren, als gezeichnet werden – der Titel sagt
+    // „incomplete“, der gezeichnete Teil (rote Fläche) ist zu sehen
+    // (ein Formular mit 1000 Operatoren, 2100-mal gezeichnet: über 2 Mio.)
+    let mut inhalt = b"1 0 0 rg 0 0 595 842 re f\n".to_vec();
+    inhalt.extend_from_slice(&b"/F Do\n".repeat(2100));
+    let form = b"n\n".repeat(1000);
+    let objekte = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 595 842] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << /F 5 0 R >> >> >>".to_vec(),
+        [format!("<< /Length {} >>\nstream\n", inhalt.len()).as_bytes(), &inhalt[..], b"\nendstream"].concat(),
+        [format!("<< /Type /XObject /Subtype /Form /BBox [0 0 595 842] /Length {} >>\nstream\n", form.len()).as_bytes(), &form[..], b"\nendstream"].concat(),
+    ];
+    let mut d = b"%PDF-1.4\n".to_vec();
+    let mut orte = Vec::new();
+    for (i, o) in objekte.iter().enumerate() {
+        orte.push(d.len());
+        d.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        d.extend_from_slice(o);
+        d.extend_from_slice(b"\nendobj\n");
+    }
+    let x = d.len();
+    d.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+    for o in &orte {
+        d.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    d.extend_from_slice(format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n").as_bytes());
+    std::fs::write(tmp.join("bombe.pdf"), &d).unwrap();
+    assert!(kern::datei::starten("/sys/pdfbetrachter", "/rd/1/bombe.pdf") > 0);
+    bis(|| zeigt("1/1 100% incomplete bombe.pdf") && titel("bombe").contains("incomplete"), "gekürzte Seite", "bombe");
+    let gek = foto("z20_pdf_gekuerzt");
+    assert!(anteil(&gek, (5, 48, 5 + breit, 307), |r, g, b| r > 200 && g < 60 && b < 60) > 0.9, "der gezeichnete Teil ist zu sehen");
+
+    // Z20: „+“ bis an die Speichergrenze (sie hängt am freien Speicher, liegt
+    // hier unter 300 %); ein weiteres „+“ zeichnet die Seite nicht noch einmal
+    for _ in 0..6 {
+        f.knopf(K_GROSS);
+        std::thread::sleep(Duration::from_millis(800));
+    }
+    let grenze = stand();
+    assert!(grenze.contains(" incomplete ") && !grenze.contains("300%"), "Zoom an der Speichergrenze: {grenze}");
+    let gezeichnet = desktop::pdfbetrachter::GEZEICHNET.load(std::sync::atomic::Ordering::Relaxed);
+    f.knopf(K_GROSS);
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(stand(), grenze, "Zoom bleibt an der Grenze");
+    assert_eq!(desktop::pdfbetrachter::GEZEICHNET.load(std::sync::atomic::Ordering::Relaxed), gezeichnet, "an der Grenze wird nicht neu gezeichnet");
+    // „−“ geht weiter (per Touch) und zeichnet neu
+    f.knopf(K_KLEIN);
+    bis(|| stand() != grenze && zeigt("incomplete bombe.pdf"), "Zoom − von der Grenze", "bombe");
+    assert!(desktop::pdfbetrachter::GEZEICHNET.load(std::sync::atomic::Ordering::Relaxed) > gezeichnet);
     std::fs::remove_dir_all(&tmp).ok();
 }

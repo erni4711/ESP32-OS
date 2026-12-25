@@ -34,6 +34,9 @@ function Umgebung-Leeren {
 Umgebung-Leeren
 $name = if ($Name) { $Name } elseif ($Browser) { 'q21_browser' } else { 'q21' }
 if ($Browser) { $env:ESP32OS_START_NACH_WLAN = "browser $Seite" }
+# Die Tipps gelten für den Stil „KolibriOS“ (Vorgabe am Gerät) – im Testbuild
+# fest, ohne die Wahl am Board zu ändern
+$env:ESP32OS_STIL_TEST = '2'
 $env:ESP32OS_AUTOPILOT_DATEI = (Resolve-Path "$PSScriptRoot\${name}_autopilot.txt").Path
 $ende = [int](Get-Content "$PSScriptRoot\${name}_ende_ms.txt" -Raw).Trim()
 # Schlussfoto nach dem Ende des Autopiloten
@@ -58,8 +61,8 @@ $muster = [ordered]@{
     'Guru Meditation (CPU-Fehler)' = 'Guru Meditation'
     'abort()'                     = 'abort\(\) was called'
     'Rust-Panik'                  = 'PANIK:'
-    'Programm abgestürzt'         = 'abgestürzt|Absturz von'
-    'Speicher voll'               = 'Speicher voll|SpeicherVoll'
+    'Programm abgestürzt'         = 'ABSTURZ: Programm|abgestürzt|Absturz von'
+    'Speicher voll'               = 'Speicher voll|SpeicherVoll|zu wenig Systemspeicher|kein Start'
     'Neustart (Boot-ROM)'         = '^rst:0x'
     'Stapelüberlauf/Wächter'      = 'stack overflow|Stack canary|Task watchdog|Interrupt wdt|task_wdt'
 }

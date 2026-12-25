@@ -1,6 +1,12 @@
 //! The P4's USB Serial/JTAG port (Guition).
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use esp_idf_svc::sys::{self, EspError, esp};
+
+/// Z21: the last write timed out (nobody reads). Until there is room again,
+/// writes do not wait – otherwise every log line held the caller for up to
+/// 20 ms, and the statistics every 2 s stalled the main loop ~150 ms.
+static STUMM: AtomicBool = AtomicBool::new(false);
 
 /// USB ignores the baud rate; the screenshot header names one only because
 /// `bildschirmfoto.py` expects it.
@@ -26,17 +32,25 @@ pub fn write(buf: *const u8, n: usize) {
     // with a PC reading (review of PR #3).
     // SAFETY: `buf` is valid for `n` bytes.
     let daten = unsafe { core::slice::from_raw_parts(buf, n) };
+    // SAFETY: plain query (SOF frames from a host seen recently).
+    let host = unsafe { sys::usb_serial_jtag_is_connected() };
+    let warten = if host && !STUMM.load(Ordering::Relaxed) { 20 } else { 0 };
     for stueck in daten.chunks(4096) {
         // SAFETY: valid piece; the driver copies it.
-        let w = unsafe { sys::usb_serial_jtag_write_bytes(stueck.as_ptr().cast(), stueck.len() as _, 20) };
+        let w = unsafe { sys::usb_serial_jtag_write_bytes(stueck.as_ptr().cast(), stueck.len() as _, warten) };
         if w <= 0 {
-            break; // nobody reads: drop the rest instead of stalling
+            STUMM.store(true, Ordering::Relaxed);
+            return; // nobody reads: drop the rest instead of stalling
         }
     }
+    STUMM.store(false, Ordering::Relaxed);
 }
 
 /// Wait briefly until everything has been sent.
 pub fn flush() {
+    if STUMM.load(Ordering::Relaxed) {
+        return;
+    }
     // SAFETY: the driver is installed.
     unsafe { sys::usb_serial_jtag_wait_tx_done(10) };
 }

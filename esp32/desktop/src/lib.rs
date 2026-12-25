@@ -2,45 +2,115 @@
 //! Compositor (Dirty-Rects, Doppelpuffer) → Anzeige-Pipeline (Streifen auf
 //! zwei Kernen, PPA vergrössert ×2). Ohne Änderung wird kein Bild gezeichnet.
 
+pub mod apps;
+pub mod appstore;
 pub mod bildbetrachter;
-pub mod notify;
-pub mod pdf;
-pub mod pdfbetrachter;
 pub mod bildschirmfoto;
 pub mod dateimanager;
 pub mod einstellungen;
-pub mod ftp;
 pub mod ersteinrichtung;
+pub mod fern;
+pub mod ftp;
+/// Z79: Always-on mit Fotos von der SD-Karte
+pub mod fotorahmen;
+pub mod fuehler;
+mod fundus;
+pub mod galerie;
 pub mod gesten;
+pub mod glassymbole;
 #[cfg(feature = "hati")]
 pub mod hati_ha;
+pub mod insel;
 pub mod kalender;
-pub mod malen;
+pub mod klangbild;
+pub mod kleinbild;
 pub mod konfig;
+pub mod logo;
+pub mod malen;
 pub mod midi;
 pub mod minenfeld;
-pub mod ogg;
-pub mod appstore;
-pub mod apps;
 pub mod musik;
+pub mod musikinfo;
+pub mod notify;
 pub mod notizen;
+pub mod notizkachel;
+pub mod ogg;
+pub mod ordner;
 pub mod paare;
+pub mod pdf;
+pub mod pdfbetrachter;
+pub mod qr;
+pub mod radio;
 pub mod rechner;
 pub mod schlange;
-pub mod solitaer;
-pub mod umrechner;
+/// Z78: Einstellungen und Spielstände auf die SD-Karte sichern
+pub mod sicherung;
+/// Z81: Symbole und Bausteine der Oberfläche, Taskleiste, Startmenü und
+/// Schnelleinstellungen
+pub mod symbole;
+pub mod textsatz;
+pub use kolibri::ui;
+pub mod aes;
+/// Stil „KolibriOS“: die Oberfläche wie vor Z81
+pub mod akzent;
+pub mod alt;
+pub mod anordnung;
+pub mod dateiserver;
+pub mod leiste;
+pub mod mesh;
+pub mod meshtastic;
+pub mod netzwerk;
+pub mod rss;
+pub mod schach;
+pub mod schnell;
 pub mod shell;
-pub mod taskmanager;
+pub mod solitaer;
+pub mod sperre;
+pub mod spulen;
+pub mod startmenue;
+pub mod suche;
 pub mod sudoku;
+pub mod sx1262;
+pub mod taskmanager;
 pub mod tastatur;
+pub mod tempo;
+pub mod termine;
+pub mod toene;
+pub mod uebersicht;
 pub mod uhr;
+pub mod uhrstile;
+pub mod umrechner;
 pub mod vier;
 pub mod wetter;
+pub mod wetterbild;
+pub mod widgets;
+pub mod wlananalyse;
+pub mod wlankarte;
+pub mod wol;
 pub mod zahlenschieber;
 
 /// Test- und Erwartungsbild schreiben (Tests): unter Windows hält zuweilen
 /// ein anderer Prozess (Dateibeobachter) die eben geschriebene Datei kurz
 /// offen – dann bis 2 s erneut versuchen.
+/// Gefülltes Dreieck als Pfeil (13 px breit, 7 px hoch) mit der Mitte bei
+/// (cx, cy), nach oben bzw. unten – statt der kleinen Textzeichen „^“/„v“
+/// auf den Blätterknöpfen.
+pub fn pfeil(cx: i32, cy: i32, hoch: bool, farbe: u32) {
+    for k in 0..7 {
+        let b = if hoch { k } else { 6 - k };
+        kern::sys::rechteck(((cx - b) as u32) << 16 | (2 * b + 1) as u32, ((cy - 3 + k) as u32) << 16 | 1, farbe);
+    }
+}
+
+/// Pfeil nach rechts (7 px breit, 13 px hoch), Mitte bei (cx, cy): Ordner im
+/// Startmenü.
+pub fn pfeil_rechts(cx: i32, cy: i32, farbe: u32) {
+    for k in 0..7 {
+        let b = 6 - k;
+        kern::sys::rechteck(((cx - 3 + k) as u32) << 16 | 1, ((cy - b) as u32) << 16 | (2 * b + 1) as u32, farbe);
+    }
+}
+
 #[doc(hidden)]
 pub fn bild_schreiben(pfad: &std::path::Path, daten: &[u8]) {
     for i in 0..40 {
@@ -55,6 +125,20 @@ pub fn bild_schreiben(pfad: &std::path::Path, daten: &[u8]) {
             Err(e) => panic!("{}: {e}", pfad.display()),
         }
     }
+}
+
+/// Zahl für die Anzeige: Minuszeichen statt Bindestrich (so breit wie „+“).
+/// Die Pixelschrift des Stils „KolibriOS“ hat nur diesen.
+pub(crate) fn minus(zahl: &str) -> String {
+    if kern::thema::oldschool() { zahl.into() } else { zahl.replace('-', "−") }
+}
+
+/// Z134: Bewegung in Spielen zeigen? Nur mit Animationen, nicht im Stil
+/// „KolibriOS“ und nicht, wenn das Fenster verdeckt ist.
+pub(crate) fn bewegt() -> bool {
+    kern::fenster::BEWEGUNG.load(core::sync::atomic::Ordering::Relaxed)
+        && !kern::thema::oldschool()
+        && kern::sys::sichtbar()
 }
 
 /// Zuletzt angezeigter Text eines Programms (Tests, Board-Log) – fester
@@ -86,17 +170,41 @@ impl Textmerker {
 }
 pub mod wlan;
 
+/// Meldung, die stehen bleibt: übersetzt wird erst beim Zeichnen, damit sie
+/// einem Wechsel der Sprache folgt. `rest` (Name, Fehler) steht dahinter.
+pub(crate) struct Satz {
+    en: &'static str,
+    de: &'static str,
+    rest: String,
+}
+
+impl Satz {
+    pub(crate) fn neu(en: &'static str, de: &'static str) -> Satz {
+        Satz { en, de, rest: String::new() }
+    }
+
+    pub(crate) fn mit(en: &'static str, de: &'static str, rest: String) -> Satz {
+        Satz { en, de, rest }
+    }
+
+    pub(crate) fn text(&self) -> String {
+        let satz = kern::sprache::t(self.en, self.de);
+        if self.rest.is_empty() { satz.into() } else { format!("{satz} {}", self.rest) }
+    }
+}
+
 use kern::sys::Schirm;
 use konsole::{Spiel, Wechsel};
 use pudding_core::app::{FrameData, Perf};
 use pudding_core::audio::AudioCmd;
 use pudding_core::input::Input;
 
-/// Experimenteller LCD-X-Test; normale Builds behalten 640×360.
+/// Logische Auflösung (quer). Das Panel (1280×720 quer) zeigt sie ×2.
+/// Experimental LCD-X path; normal builds retain 640×360.
 pub const NATIV_LCD_X_TEST: bool = cfg!(feature = "waveshare-lcd-x") && option_env!("ESP32OS_NATIVE_LCD_X").is_some();
-/// Zusätzlich experimentelle Ausgabe direkt in einen LCD-X-Bildspeicher.
+/// Direct LCD-X framebuffer output for the experimental path.
 pub const DIREKT_LCD_X_TEST: bool = NATIV_LCD_X_TEST && option_env!("ESP32OS_DIRECT_LCD_X").is_some();
-/// Logische Auflösung (quer).
+/// Logical landscape resolution.
 pub const BREITE: usize = if NATIV_LCD_X_TEST { 1280 } else { 640 };
 pub const HOEHE: usize = if NATIV_LCD_X_TEST { 800 } else { 360 };
 
@@ -175,15 +283,15 @@ pub struct Desktop {
     /// Zuletzt gesehener NTP-Abgleich (danach Uhr sichern).
     ntp_gesehen: Option<i64>,
     /// Zuletzt an den Synth geschickte Lautstärke.
-    lautstaerke: Option<u8>,
+    toene: toene::Toene,
     start_us: u64,
     /// Vorlauf der Autopilot-Uhr nach einem Spiel (Wiederaufsetzpunkt): die
     /// Uhr des Boards beginnt nach dem Neustart bei 0, der Ablauf nicht.
     ap_vorlauf_us: u64,
     schirm: Schirm,
-    schirm_speicherfehler: bool,
     aktuell: Option<usize>,
     unveraendert: bool,
+    schirm_fehler: bool,
     /// Bildwächter (Q2.2): Das zuletzt gezeigte Bild bestand zu einem grossen
     /// Teil aus dem nackten Kern-Hintergrund (kein Fenster darüber).
     leeres_bild: bool,
@@ -196,11 +304,6 @@ pub struct Desktop {
 impl Desktop {
     /// `uhr`: Mikrosekunden (Board: esp_timer, PC: Instant).
     pub fn neu(uhr: fn() -> u64) -> Desktop {
-        Self::mit_schirm(uhr, Schirm::default())
-    }
-
-    /// Übernimmt bei Bedarf die vor dem Programm-Pool angelegten Bildpuffer.
-    pub fn mit_schirm(uhr: fn() -> u64, schirm: Schirm) -> Desktop {
         Desktop {
             autopilot: Vec::new(),
             ap_aufraeumen: Vec::new(),
@@ -215,13 +318,13 @@ impl Desktop {
             waechter_ms: 0,
             uhr_ms: 600_000,
             ntp_gesehen: None,
-            lautstaerke: None,
+            toene: Default::default(),
             start_us: uhr(),
             ap_vorlauf_us: 0,
-            schirm,
-            schirm_speicherfehler: false,
+            schirm: Schirm::default(),
             aktuell: None,
             unveraendert: false,
+            schirm_fehler: false,
             leeres_bild: false,
             fenster_gesehen: false,
             uhr,
@@ -242,13 +345,22 @@ impl Desktop {
                     frei += usize::from(w.fenster_bei(x, y).is_none());
                 }
             }
-            (frei, if frei * 4 >= 32 * 18 { w.fenster_liste().into_iter().map(|f| f.titel).collect::<Vec<_>>() } else { Vec::new() })
+            (
+                frei,
+                if frei * 4 >= 32 * 18 {
+                    w.fenster_liste().into_iter().map(|f| f.titel).collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                },
+            )
         });
         let anteil = frei * 100 / (32 * 18);
         let ms = self.autopilot_ms();
         if anteil >= 25 && !self.leeres_bild {
             self.leeres_bild = true;
-            kern::sys::debug_text(&format!("Bildwächter: leeres Bild ({anteil} % ohne Fenster) bei {ms} ms, Fenster {fenster:?}"));
+            kern::sys::debug_text(&format!(
+                "Bildwächter: leeres Bild ({anteil} % ohne Fenster) bei {ms} ms, Fenster {fenster:?}"
+            ));
         } else if anteil < 25 && self.leeres_bild {
             self.leeres_bild = false;
             kern::sys::debug_text(&format!("Bildwächter: leeres Bild vorbei bei {ms} ms"));
@@ -296,7 +408,7 @@ impl Desktop {
     ///
     /// Extremtest (06.12.): `ms:!befehl text` – `!pruef n` (Prüfpunkt:
     /// offene Programme ins Log), `!foto n` (Bildschirmfoto Nummer n),
-    /// `!start programm parameter`, `!wlan aus|an`, `!log text`, `!ls ordner`,
+    /// `!start programm parameter`, `!stil stil design`, `!bild motiv`, `!zeiten text`, `!messen`, `!wlan aus|an`, `!log text`, `!ls ordner`,
     /// `!weiter`
     /// (Wiederaufsetzpunkt nach einem Spiel).
     pub fn autopilot(&mut self, skript: &str) {
@@ -334,10 +446,12 @@ impl Desktop {
                 if v.len() == 4 && (v[3] == 9 || v[3] == 7) {
                     return None;
                 }
+                // negativ: Auf diesem Platz liegt keiner
+                let finger = |i: usize| (v[i] >= 0).then(|| (v[i] as i32, v[i + 1] as i32));
                 let f = match v.len() {
-                    4 if v[3] != 0 => [Some((v[1] as i32, v[2] as i32)), None],
+                    4 if v[3] != 0 => [finger(1), None],
                     4 => [None, None],
-                    5 => [Some((v[1] as i32, v[2] as i32)), Some((v[3] as i32, v[4] as i32))],
+                    5 => [finger(1), finger(3)],
                     _ => return None,
                 };
                 Some((v[0] as u64, f))
@@ -350,7 +464,8 @@ impl Desktop {
         });
         if let Some((a, b, n)) = wdh {
             let periode = b - a;
-            let block: Vec<_> = self.autopilot.iter().filter(|e| (a..b).contains(&e.0)).map(|&(t, f)| (t - a, f)).collect();
+            let block: Vec<_> =
+                self.autopilot.iter().filter(|e| (a..b).contains(&e.0)).map(|&(t, f)| (t - a, f)).collect();
             let spaeter = u64::from(n - 1) * periode;
             self.autopilot.retain(|e| !(a..b).contains(&e.0));
             for e in self.autopilot.iter_mut().filter(|e| e.0 >= b) {
@@ -376,7 +491,12 @@ impl Desktop {
     /// sieben Szenarien bis zum nächsten Spiel). Darum der nächstgelegene
     /// Punkt bis 10 s Abstand, sonst der erste danach.
     pub fn autopilot_ab(&mut self, abfahrt_ms: u64) {
-        let nah = self.ap_weiter.iter().copied().min_by_key(|&t| t.abs_diff(abfahrt_ms)).filter(|&t| t.abs_diff(abfahrt_ms) <= 10_000);
+        let nah = self
+            .ap_weiter
+            .iter()
+            .copied()
+            .min_by_key(|&t| t.abs_diff(abfahrt_ms))
+            .filter(|&t| t.abs_diff(abfahrt_ms) <= 10_000);
         let Some(punkt) = nah.or_else(|| self.ap_weiter.iter().copied().find(|&t| t >= abfahrt_ms)) else {
             kern::sys::debug_text(&format!("Autopilot: kein Wiederaufsetzpunkt nach {abfahrt_ms} ms – Ende"));
             self.autopilot.clear();
@@ -411,11 +531,14 @@ impl Desktop {
                 // „hintergrund“ – die Auswertung verlangt dort am Ende nichts
                 let liste = kern::liste();
                 let fenster = kern::sys::fenster_liste();
-                let gezaehlt = |p: &&kern::ProzessInfo| !p.name.starts_with('@') || p.name == "@menu" || p.name == "@meldung";
+                let gezaehlt =
+                    |p: &&kern::ProzessInfo| !p.name.starts_with('@') || p.name == "@menu" || p.name == "@meldung";
                 let mit_fenster = |pid: u32| fenster.iter().any(|f| f.pid == pid);
-                let mut programme: Vec<&str> = liste.iter().filter(gezaehlt).filter(|p| mit_fenster(p.pid)).map(|p| p.name).collect();
+                let mut programme: Vec<&str> =
+                    liste.iter().filter(gezaehlt).filter(|p| mit_fenster(p.pid)).map(|p| p.name).collect();
                 programme.sort_unstable();
-                let mut hintergrund: Vec<&str> = liste.iter().filter(gezaehlt).filter(|p| !mit_fenster(p.pid)).map(|p| p.name).collect();
+                let mut hintergrund: Vec<&str> =
+                    liste.iter().filter(gezaehlt).filter(|p| !mit_fenster(p.pid)).map(|p| p.name).collect();
                 hintergrund.sort_unstable();
                 let tastatur: Vec<u32> = liste.iter().filter(|p| p.name == "@tastatur").map(|p| p.pid).collect();
                 let sichtbar = fenster.iter().any(|f| tastatur.contains(&f.pid) && !f.minimiert);
@@ -428,7 +551,10 @@ impl Desktop {
             // Y10: Tipp in Panel-Koordinaten (wie vom Touch-Chip) – die
             // Firmware rechnet ihn mit der aktuellen Drehung ins Raster um
             "panel" => {
-                if let Some((x, y)) = arg.split_once(' ').and_then(|(x, y)| Some((x.trim().parse::<u32>().ok()?, y.trim().parse::<u32>().ok()?))) {
+                if let Some((x, y)) = arg
+                    .split_once(' ')
+                    .and_then(|(x, y)| Some((x.trim().parse::<u32>().ok()?, y.trim().parse::<u32>().ok()?)))
+                {
                     konfig::PANEL_TIPP.store(1 << 31 | (x & 0x7FFF) << 16 | (y & 0xFFFF), Relaxed);
                 }
             }
@@ -437,6 +563,33 @@ impl Desktop {
             "drehen" => {
                 let ok = konfig::gedreht_setzen(arg.trim() == "1");
                 kern::sys::debug_text(&format!("Autopilot: Drehung {arg} (gespeichert {ok})"));
+            }
+            // Z81: Stil (0 Glas, 1 Schlicht, 2 KolibriOS) und Design (0 hell,
+            // 1 dunkel) – gespeichert wie in den Einstellungen
+            "stil" => {
+                let (s, d) = arg.split_once(' ').unwrap_or((arg, "0"));
+                let ok = konfig::stil_setzen(s.trim().parse().unwrap_or(0));
+                let _ =
+                    konfig::design_setzen(if d.trim() == "1" { konfig::Design::Dunkel } else { konfig::Design::Hell });
+                kern::sys::debug_text(&format!("Autopilot: Stil {arg} (gespeichert {ok})"));
+            }
+            // Übergänge an (1) oder aus (0), nur bis zum Neustart
+            "bewegung" => kern::fenster::BEWEGUNG.store(arg.trim() == "1", Relaxed),
+            // Z110: Widgets auf dem Desktop (Bits wie `widgets::AN`), gespeichert
+            "widgets" => {
+                let ok = konfig::widgets_setzen(arg.trim().parse().unwrap_or(0));
+                kern::sys::debug_text(&format!("Autopilot: Widgets {arg} (gespeichert {ok})"));
+            }
+            // Hintergrund (Stelle in `shell::MOTIVE`; -1, -2, … = Verlauf
+            // aus `konfig::VERLAEUFE`), gespeichert
+            "bild" => {
+                let n: isize = arg.trim().parse().unwrap_or(0);
+                let ok = konfig::hintergrund_setzen(if n < 0 {
+                    konfig::Hintergrund::Verlauf(n.unsigned_abs() - 1)
+                } else {
+                    konfig::Hintergrund::Motiv(n as usize)
+                });
+                kern::sys::debug_text(&format!("Autopilot: Bild {arg} (gespeichert {ok})"));
             }
             "start" => {
                 let (prog, param) = arg.split_once(' ').unwrap_or((arg, ""));
@@ -463,26 +616,49 @@ impl Desktop {
                 let r: Vec<bool> = pids.iter().map(|&p| kern::beende(p)).collect();
                 kern::sys::debug_text(&format!("Autopilot: Ende {arg}: {r:?}"));
             }
+            // Z81: Zeiten der Bausteine einer Glasoberfläche ins Log
+            "messen" => messung::glas(),
+            // Wie lange zeichnen die Fenster, wie lange braucht ein Tipp?
+            // Der erste Aufruf schaltet ein, jeder weitere meldet und leert
+            "zeiten" => {
+                if kern::fenster::MESSEN.swap(true, Relaxed) {
+                    for z in kern::fenster::zeiten_nehmen() {
+                        kern::sys::debug_text(&format!("ZEIT {arg} {z}"));
+                    }
+                    for z in kern::fenster::gewartet_nehmen() {
+                        kern::sys::debug_text(&format!("WARTET {arg} {z}"));
+                    }
+                    for z in kern::sys::profil_nehmen() {
+                        kern::sys::debug_text(&format!("PROFIL {arg} {z}"));
+                    }
+                }
+            }
             "log" => kern::sys::debug_text(&format!("EXTREM: {arg}")),
             // Inhalt eines Ordners (Ergebnis der Datei-Szenarien)
             "ls" => {
-                let namen: Vec<String> = dateimanager::lesen(arg).map(|v| v.into_iter().map(|e| e.name).collect()).unwrap_or_default();
+                let namen: Vec<String> =
+                    dateimanager::lesen(arg).map(|v| v.into_iter().map(|e| e.name).collect()).unwrap_or_default();
                 kern::sys::debug_text(&format!("LISTE {arg}: {namen:?}"));
+            }
+            // Eigene Testdateien wieder löschen (nur Ordner „…_Test“)
+            "weg" if arg.ends_with("_Test") => {
+                let ok = dateimanager::loeschen(arg).is_ok();
+                kern::sys::debug_text(&format!("Autopilot: {arg} gelöscht: {ok}"));
             }
             // Knopf `id` im obersten Fenster des Programms `name` antippen –
             // die Lage wird erst jetzt bestimmt (wie ein Finger, der den
             // Knopf dort trifft, wo er gerade ist): Update-Tests am Board
-            "knopf" => {
+            // („holen“ rollt das Fenster vorher zu ihm)
+            "knopf" | "holen" => {
                 let (prog, id) = arg.split_once(' ').unwrap_or((arg, ""));
                 let id: u32 = id.trim().parse().unwrap_or(u32::MAX);
-                let pids: Vec<u32> = kern::liste().iter().filter(|p| p.name == prog).map(|p| p.pid).collect();
-                let fenster = kern::sys::fenster_liste();
-                let lage = kern::fenster::mit_welt(|w| {
-                    let slot = w.stapel.iter().rev().find(|s| fenster.iter().any(|f| f.slot == **s && pids.contains(&f.pid)))?;
-                    let f = w.slots.get(*slot)?.as_ref()?.fenster.as_ref()?;
-                    let k = f.knoepfe.iter().find(|k| !k.system && k.id == id)?;
-                    Some((f.x + k.x + k.w / 2, f.y + k.y + k.h / 2))
-                });
+                let lage = match prog {
+                    // Z144: Taste des Musik-Widgets auf dem Desktop
+                    "widget" => shell::widget_mitte(widgets::Kachel::Musik)
+                        .map(|(x, y)| widgets::musik_taste((x - widgets::BREITE / 2, y - 76), id as i32)),
+                    _ if name == "holen" => ui::knopf_holen(prog, id),
+                    _ => ui::knopf_mitte(prog, id),
+                };
                 kern::sys::debug_text(&format!("Autopilot: Knopf {prog} {id}: {lage:?}"));
                 if let Some(p) = lage {
                     // `autopilot` ist absteigend sortiert (der nächste Schritt hinten)
@@ -515,15 +691,41 @@ impl Spiel for Desktop {
             // eine offene Meldung mitten im Bild lenkt sonst alle weiteren
             // Tipps der Runde um (Dauertest 27.11.: ein Startfehler zog so
             // weitere nach sich); im Protokoll stehen sie trotzdem
-            let offen: Vec<(u32, &str)> = kern::liste().iter().filter(|p| !p.name.starts_with('@') || p.name == "@meldung").map(|p| (p.pid, p.name)).collect();
+            let offen: Vec<(u32, &str)> = kern::liste()
+                .iter()
+                .filter(|p| !p.name.starts_with('@') || p.name == "@meldung")
+                .map(|p| (p.pid, p.name))
+                .collect();
             for &(pid, _) in &offen {
                 kern::beende(pid);
             }
-            kern::sys::debug_text(&format!("Autopilot: Runde beginnt, {} Programme offen geblieben {:?}", offen.len(), offen.iter().map(|o| o.1).collect::<Vec<_>>()));
+            kern::sys::debug_text(&format!(
+                "Autopilot: Runde beginnt, {} Programme offen geblieben {:?}",
+                offen.len(),
+                offen.iter().map(|o| o.1).collect::<Vec<_>>()
+            ));
         }
-        let echt = [input.touch[0], input.touch.get(1).copied().flatten()].map(|t| t.map(|(x, y)| (i32::from(x), i32::from(y))));
-        let ap = if self.gesperrt { [None, None] } else { self.ap_finger };
-        let finger = if echt.iter().any(Option::is_some) { echt } else { ap };
+        let echt = [input.touch[0], input.touch.get(1).copied().flatten()]
+            .map(|t| t.map(|(x, y)| (i32::from(x), i32::from(y))));
+        // Z75: ferner Finger (immer abholen, auch wenn er nur weckt). Wer am
+        // Gerät tippt, hat Vorrang und beendet eine ferne Berührung.
+        let am_geraet = echt.iter().any(Option::is_some);
+        if am_geraet {
+            fern::loslassen();
+        }
+        let fern = fern::finger(ms);
+        if am_geraet || fern.is_some() {
+            self.gesten.direkt = !am_geraet;
+            // Z81: Ausrollen nur für echte Finger – Autopilot-Abläufe
+            // rechnen mit genau so viel Weg, wie sie wischen
+            self.gesten.mit_schwung = !konfig::AUTOPILOT_AKTIV.load(Relaxed);
+        }
+        let ap = match fern {
+            _ if self.gesperrt => [None, None],
+            Some(_) => [fern, None],
+            None => self.ap_finger,
+        };
+        let finger = if am_geraet { echt } else { ap };
         self.gesten.schritt(ms, finger);
         if ms >= self.waechter_ms {
             self.waechter_ms = ms + 500;
@@ -552,16 +754,13 @@ impl Spiel for Desktop {
         let t0 = (self.uhr)();
         let neu = match self.schirm.aktualisieren() {
             Ok(neu) => {
-                if self.schirm_speicherfehler {
-                    kern::sys::debug_text("Compositor: Bildspeicher wieder verfügbar\n");
-                    self.schirm_speicherfehler = false;
-                }
+                self.schirm_fehler = false;
                 neu
             }
-            Err(kern::sys::SchirmFehler::SpeicherVoll) => {
-                if !self.schirm_speicherfehler {
-                    kern::sys::debug_text("Compositor: zu wenig System-Speicher für den Bildpuffer; versuche erneut\n");
-                    self.schirm_speicherfehler = true;
+            Err(e) => {
+                if !self.schirm_fehler {
+                    kern::sys::debug_text(&format!("Bildpuffer konnte nicht aktualisiert werden: {e:?}; erneut beim nächsten Bild"));
+                    self.schirm_fehler = true;
                 }
                 self.unveraendert = true;
                 return;
@@ -578,6 +777,14 @@ impl Spiel for Desktop {
             self.fenster_gesehen = true;
             let ms = self.autopilot_ms();
             kern::sys::debug_text(&format!("Bildwächter: erstes Bild mit Fenster bei {ms} ms (vorher nichts gezeigt)"));
+        }
+        match kern::fenster::EINBLENDEN_MESSUNG.swap(0, Relaxed) {
+            0 => {}
+            m => kern::sys::debug_text(&format!("Fenster eingeblendet: {} Stufen in {} ms", m >> 16, m & 0xFFFF)),
+        }
+        match kern::abgang::MESSUNG.swap(0, Relaxed) {
+            0 => {}
+            m => kern::sys::debug_text(&format!("Übergang: {} Stufen in {} ms", m >> 16, m & 0xFFFF)),
         }
         self.unveraendert = neu.is_none() && self.aktuell.is_some();
         if self.unveraendert {
@@ -598,24 +805,9 @@ impl Spiel for Desktop {
         unsafe { fd.vollbild565(p.px.as_ptr(), p.w, p.h) };
     }
 
-    /// Lautstärke (Einstellungen) an den Synth; Probeton nach dem Ändern.
+    /// Lautstärke (Einstellungen) und angeforderte Töne an den Synth.
     fn ton(&mut self, f: &mut dyn FnMut(AudioCmd)) {
-        let v = konfig::LAUTSTAERKE.load(Relaxed);
-        if self.lautstaerke != Some(v) {
-            self.lautstaerke = Some(v);
-            kern::ton::klick_lautstaerke(v);
-            f(AudioCmd::SfxVolume(v));
-            f(AudioCmd::MusicVolume(v));
-        }
-        if konfig::TON_PROBE.swap(false, Relaxed) {
-            f(AudioCmd::Sfx(pudding_core::audio::Sfx::Cherry));
-        }
-        // Signalton der Uhr (Wecker/Timer, A3)
-        let n = konfig::SIGNAL.swap(0, Relaxed);
-        if n > 0 {
-            f(AudioCmd::Sfx(pudding_core::audio::Sfx::Checkpoint));
-            kern::sys::debug_text(&format!("Ton: Signal der Uhr an den Synth (Lautstärke {v})"));
-        }
+        self.toene.schritt(f);
     }
 
     /// Akkustand von der Firmware (nur mit Spannungsteiler, siehe board.rs).
@@ -627,8 +819,18 @@ impl Spiel for Desktop {
         Some(konfig::BILDSCHIRM_AUS.load(Relaxed)).filter(|&s| s > 0)
     }
 
+    /// Z51: mit Always-on kein automatischer Ruhezustand (Panel bleibt an).
     fn ruhe_nach_s(&self) -> Option<u32> {
-        Some(konfig::RUHE_NACH.load(Relaxed)).filter(|&s| s > 0)
+        Some(konfig::RUHE_NACH.load(Relaxed)).filter(|&s| s > 0 && sperre::ruhe_erlaubt())
+    }
+
+    /// Z51: Schoner an → sperren (wenn eingeschaltet), aus → Sperrbild wach.
+    fn schoner(&mut self, an: bool) {
+        sperre::schoner_meldung(an);
+    }
+
+    fn schoner_helligkeit(&self) -> u8 {
+        sperre::schoner_helligkeit()
     }
 
     fn ruhe_jetzt(&mut self) -> bool {
@@ -637,17 +839,23 @@ impl Spiel for Desktop {
 
     /// Wecker/Timer klingelt (A3): Bildschirm an, auch aus dem Ruhezustand.
     fn wach_halten(&mut self) -> bool {
-        uhr::KLINGELN.load(Relaxed) != 0
+        // Z60: auch kurz nach einer Termin-Erinnerung
+        uhr::KLINGELN.load(Relaxed) != 0 || termine::wach()
     }
 
     fn fremde_eingabe(&mut self) -> bool {
         self.ap_extern = true;
         self.ap_vorruecken();
-        self.ap_finger.iter().any(Option::is_some)
+        self.ap_finger.iter().any(Option::is_some) || fern::aktiv()
     }
 
     fn eingabe_sperren(&mut self, an: bool) {
         self.gesperrt = an;
+    }
+
+    /// Z67: nach der eingestellten Zeit ohne Berührung sperren.
+    fn leerlauf(&mut self, sekunden: u32) {
+        sperre::leerlauf(sekunden);
     }
 
     /// Helligkeit aus den Einstellungen (1..=10).
@@ -681,14 +889,118 @@ impl Spiel for Desktop {
         self.unveraendert
     }
 
-    fn geaenderte_zeilen(&self) -> Option<(usize, usize)> {
-        self.schirm.letzte_zeilen
+    fn geaendert(&self) -> Option<pudding_core::present::Geaendert> {
+        let mut g = pudding_core::present::Geaendert::nichts();
+        // Z98: Das geglättete Verdoppeln (Waveshare) zieht den Rand mit: ein
+        // geänderter Punkt wirkt auf seine Nachbarn
+        let rand = i32::from(!cfg!(feature = "guition"));
+        self.schirm.letzte_bereiche.iter().for_each(|r| g.dazu(r.x0 - rand, r.y0 - rand, r.x1 + rand, r.y1 + rand));
+        Some(g)
     }
 }
 
 /// Messprogramm K5: 10 s ruhig, dann Fenster im Kreis verschieben.
 pub mod messung {
     use kern::sys;
+
+    /// Z81: Was die Bausteine einer Glasoberfläche kosten (Autopilot
+    /// `!messen`), ohne Fenster und ohne Sperre, je dreimal: kleinster Wert.
+    pub fn glas() {
+        use kern::grafik::{Clip, Ecken, Puffer, Zeichner};
+        let Some(k) = kern::glas::desktop() else { return };
+        let f = kern::thema::farben();
+        let m = f.fenster;
+        let (w, h) = (640, 312);
+        let mut p = Puffer::neu(w as usize, h as usize, 0);
+        let mut aus = String::from("MESSEN (us):");
+        let mut zeit = |name: &str, f: &mut dyn FnMut()| {
+            let us = (0..3)
+                .map(|_| {
+                    let t = kern::zeit::nanos();
+                    f();
+                    (kern::zeit::nanos() - t) / 1000
+                })
+                .min()
+                .unwrap_or(0);
+            aus += &format!(" {name} {us};");
+        };
+        zeit("Puffer neu", &mut || drop(core::hint::black_box(Puffer::neu(w as usize, h as usize, 0))));
+        zeit("Bild einsetzen", &mut || k.einsetzen(&mut Zeichner::neu(&mut p), (0, 0, w, h), (0, 0)));
+        zeit("Fenstergrund", &mut || {
+            kern::glas::innen(&mut Zeichner::neu(&mut p), (5, 48, 630, 259), &m, (0, 0), &k, (0, 0))
+        });
+        zeit("Titelleiste", &mut || {
+            let mut z = Zeichner::neu(&mut p);
+            z.clip = Clip { x0: 0, y0: 0, x1: w, y1: 48 };
+            kern::glas::flaeche(&mut z, (3, 3, w - 6, h - 6), Ecken::rund(20), &m, &k, (0, 0));
+        });
+        zeit("Rahmen seitlich", &mut || {
+            let mut z = Zeichner::neu(&mut p);
+            z.clip = Clip { x0: 0, y0: 48, x1: 5, y1: h };
+            kern::glas::flaeche(&mut z, (3, 3, w - 6, h - 6), Ecken::rund(20), &m, &k, (0, 0));
+        });
+        zeit("Menüplatte", &mut || {
+            kern::glas::flaeche(&mut Zeichner::neu(&mut p), (4, 4, 552, 300), Ecken::rund(24), &f.feld, &k, (0, 0))
+        });
+        zeit("Leiste 140x40", &mut || {
+            kern::glas::flaeche(&mut Zeichner::neu(&mut p), (4, 4, 140, 40), Ecken::rund(20), &f.leiste, &k, (0, 0))
+        });
+        zeit("Schatten Fenster", &mut || Zeichner::neu(&mut p).schatten(20, 20, 600, 270, 16, 18, 6, f.schatten));
+        zeit("Symbolkachel", &mut || {
+            crate::glassymbole::kachel(&mut Zeichner::neu(&mut p), kern::thema::farben(), (100, 100), 48)
+        });
+        zeit("Text 40 Zeichen", &mut || {
+            crate::ui::z_text(
+                &mut Zeichner::neu(&mut p),
+                20,
+                200,
+                600,
+                crate::ui::Schrift::Text,
+                "Einstellungen Personalisieren Hintergrund",
+                f.text,
+            );
+        });
+        zeit("Weichzeichnen", &mut || {
+            drop(core::hint::black_box(kern::glas::Kulisse::neu(Puffer { w: p.w, h: p.h, px: p.px.clone() }, 0, 0, 18)))
+        });
+        // Z98: Ausgabe des Waveshare (×2, gedreht) auf einem Kern, linke Hälfte
+        // des Bildschirms: hart und mit geglätteten Schrägen
+        let (bw, bh) = (320usize, 312usize);
+        let halb: Vec<u16> = p.px.chunks_exact(p.w).flat_map(|z| &z[..bw]).copied().collect();
+        let mut fb: Vec<u32> = Vec::new();
+        if fb.try_reserve_exact(2 * bw * bh).is_ok() {
+            fb.resize(2 * bw * bh, 0);
+            use pudding_core::present::{drehen_verdoppelt, drehen_verdoppelt_glatt};
+            let streifen = |y0: usize| (y0, &halb[y0 * bw..(y0 + 8) * bw]);
+            // SAFETY: fb hat 2·bh × 2·bw Pixel, u32-ausgerichtet.
+            zeit("halb x2 hart", &mut || {
+                (0..bh).step_by(8).map(streifen).for_each(|(y0, s)| unsafe {
+                    drehen_verdoppelt(s, bw, 8, (0, bw), fb.as_mut_ptr().cast(), y0, 2 * bh, false)
+                })
+            });
+            // SAFETY: wie oben.
+            zeit("halb x2 glatt", &mut || {
+                (0..bh).step_by(8).for_each(|y0| unsafe {
+                    drehen_verdoppelt_glatt(&halb, bw, 8, (0, bw), fb.as_mut_ptr().cast(), y0, 2 * bh, false)
+                })
+            });
+        }
+        // Z123: Was ein Übergang kostet: Fenster einsetzen, altes Bild darüber
+        // mischen – am Stück und in Streifen
+        let (mut ziel, alt) = (Puffer::neu(w as usize, h as usize, 0), Puffer::neu(w as usize, h as usize, 0x1234));
+        let n = w as usize;
+        let mischen = kern::grafik::mischen_zeile;
+        zeit("Kopie", &mut || core::hint::black_box(&mut ziel).px.copy_from_slice(&p.px));
+        for a in [11, 8, 16] {
+            zeit(&format!("Übergang {a}/32"), &mut || {
+                for ((d, q), o) in ziel.px.chunks_mut(n * 24).zip(p.px.chunks(n * 24)).zip(alt.px.chunks(n * 24)) {
+                    d.copy_from_slice(q);
+                    mischen(d, o, a);
+                }
+            });
+        }
+        sys::debug_text(&aus);
+    }
 
     pub fn fenster_kreisen() {
         sys::pruefe_ereignis();
@@ -718,7 +1030,7 @@ macro_rules! eintrag {
 }
 
 /// Shell-Programme (ohne C-Programme).
-const SHELL: [kern::ProgrammEintrag; 35] = [
+const SHELL: [kern::ProgrammEintrag; 56] = [
     eintrag!("@meldung", shell::meldung, 256),
     // Dienste: Spitze am Board (M4, 24.11.) @tastatur 56 KB, @taskbar
     // 54 KB, @menu 56 KB – vorher 512/512/1024 KB; der Browser (10,6 MB am
@@ -728,20 +1040,24 @@ const SHELL: [kern::ProgrammEintrag; 35] = [
     // 1,75 MB: Spitze mit Hintergrundbild 1350 KB (PC-Test einstellungen,
     // M6 27.11.: Bild direkt in RGB565 statt RGBA – vorher 1800 KB und
     // 2,5 MB Reserve; davor 4 MB, die im Programm-Pool fehlten, M4)
-    eintrag!("@icon", shell::icon, 1792),
-    eintrag!("@taskbar", shell::taskbar, 256),
-    eintrag!("@menu", shell::menu, 256),
+    eintrag!("@icon", shell::icon, 3584),
+    eintrag!("@taskbar", leiste::taskbar, 256),
+    eintrag!("@leistenmenue", leiste::eintrag_menue, 512),
+    // Z81: Bild unter dem Glas (560 × 312 × 2 = 350 KB), Symbole einzeln
+    eintrag!("@menu", startmenue::menu, 640),
+    // Z122: zeichnet dessen Bild vor (dasselbe ohne Fenster)
+    eintrag!("@menubild", startmenue::vorzeichnen, 640),
     eintrag!("info", shell::info, 256),
     eintrag!("dateimanager", dateimanager::programm, 1024),
     // 8 MB: startet neben Dateimanager und Diensten (O4; mit 12 MB blieb
     // am Board zu wenig PSRAM), grössere Bilder meldet der Bildbetrachter
     eintrag!("bildbetrachter", bildbetrachter::programm, 8192),
-    // Photo decoding uses a separate process, so ordinary Settings does not
-    // reserve its large temporary image heap.
-    eintrag!("einstellungen", einstellungen::programm, 512),
+    // 6 MB am Stück: Hintergrundbilder lädt bildbetrachter::laden passend
+    // zum freien Speicher (grosse Fotos verkleinert). Mit 12 MB fand der
+    // Start kurz nach dem Hochfahren keinen so grossen PSRAM-Block (U1).
+    eintrag!("einstellungen", einstellungen::programm, 6144),
     eintrag!("ersteinrichtung", ersteinrichtung::programm, 512),
-    // Streaming compression constructs large codec state on the stack.
-    kern::ProgrammEintrag { name: "@screenshot", heap_kb: 4096, stapel_kb: 512, start: bildschirmfoto::programm },
+    eintrag!("@screenshot", bildschirmfoto::programm, 4096),
     eintrag!("messung", messung::fenster_kreisen, 128),
     eintrag!("taskmanager", taskmanager::programm, 256),
     eintrag!("notizen", notizen::programm, 1024),
@@ -749,7 +1065,7 @@ const SHELL: [kern::ProgrammEintrag; 35] = [
     eintrag!("uhr", uhr::programm, 128),
     // Q2: Wetter (Open-Meteo); JSON der Vorhersage ~10 KB, Abruf 64 KB
     eintrag!("wetter", wetter::programm, 512),
-    eintrag!("kalender", kalender::programm, 128),
+    eintrag!("kalender", kalender::programm, 256),
     // Musik: Lesepuffer des Decoders (256 KB), Ausgabe, Dateiliste; der
     // Decoder braucht viel Stapel (am PC ~80 KB, am Board mehr; mit 48 KB
     // Stack-Überlauf), Stapel liegt im Heap des Programms (PSRAM)
@@ -759,9 +1075,16 @@ const SHELL: [kern::ProgrammEintrag; 35] = [
     // PDF-Betrachter: Datei (bis 4 MB ganz, grössere blockweise) und gezeichnete Seite (bis 1,2 MP, je nach freiem Speicher)
     eintrag!("pdfbetrachter", pdfbetrachter::programm, 8192),
     // Benachrichtigung wie KolibriOS notify3 (für C-Programme, Z3)
-    eintrag!("@notify", notify::programm, 64),
+    eintrag!("@notify", notify::programm, 192),
+    // Z78: automatische Sicherung auf die SD-Karte (ohne Fenster)
+    eintrag!("@sicherung", sicherung::programm, 512),
     // D3: App-Store (Liste; Download der Spiele-Abbilder läuft in der Firmware)
     eintrag!("appstore", appstore::programm, 256),
+    // HATi: installierte native Anwendungen aus dem System- oder SD-Speicher.
+    eintrag!("apps", apps::programm, 512),
+    // Hintergrundfotos separat laden, damit Einstellungen keinen großen
+    // temporären Decoder-Heap dauerhaft belegen.
+    eintrag!("hintergrundfoto", einstellungen::hintergrundfoto_programm, 6144),
     // Malen: Leinwand 610 × 213 (390 KB), bis zu vier Stände zum Zurücknehmen
     // (1,6 MB) und beim Speichern das PNG (Pixel 520 KB, Rohdaten 390 KB,
     // zlib und Datei) – Spitze ~3,3 MB (Review 18.12.)
@@ -777,17 +1100,49 @@ const SHELL: [kern::ProgrammEintrag; 35] = [
     eintrag!("paare", paare::programm, 512),
     eintrag!("solitaer", solitaer::programm, 128),
     eintrag!("umrechner", umrechner::programm, 128),
-    eintrag!("apps", apps::programm, 512),
-    // Allocate the photo decoder heap only while a wallpaper is being loaded.
-    eintrag!("hintergrundfoto", einstellungen::hintergrundfoto_programm, 6144),
+    // Z45: WLAN-Analyse (Netzliste und Verlauf von höchstens 32 Netzen)
+    eintrag!("wlananalyse", wlananalyse::programm, 256),
+    // Z46: Netzwerk-Werkzeuge (Ergebnislisten klein)
+    eintrag!("netzwerk", netzwerk::programm, 256),
+    // Z56: Bild im Puffer (640 × 360 × 2) plus Hintergrund des Desktops
+    eintrag!("@sperre", sperre::programm, 1792),
+    // Z79: lädt ein Foto für den Bilderrahmen und endet (das Laden lässt
+    // 1,5 MB frei, das fertige Bild braucht 0,5 MB)
+    eintrag!("@fotos", fotorahmen::programm, 6144),
+    // Z103: Foto-Widget, ebenso
+    eintrag!("@fotokachel", fotorahmen::programm_kachel, 6144),
+    eintrag!("@suche", suche::programm, 768),
+    // Z58: Wake-on-LAN
+    eintrag!("wol", wol::programm, 256),
+    // Z59: Nachrichten (RSS); Feed bis 512 KB plus Meldungen
+    eintrag!("rss", rss::programm, 1536),
+    // Z61: Dateien über WLAN (Ordnerseite und 16-KB-Blöcke)
+    eintrag!("dateiserver", dateiserver::programm, 512),
+    // Z47: Meshtastic (Beta) – Knoten, Nachrichten, Paketpuffer
+    eintrag!("meshtastic", meshtastic::programm, 512),
+    // Z63: Schach (Suche legt Zuglisten je Knoten an)
+    eintrag!("schach", schach::programm, 256),
+    // Z72: Internetradio – MP3-Puffer bis 128 KB (Vec wächst auf das
+    // Doppelte), Decoder und Ausgabe; Stapel wie der Musikplayer
+    kern::ProgrammEintrag { name: "radio", heap_kb: 1024, stapel_kb: 256, start: radio::programm },
+    // Z75: Fernbedienung – zwei Bilder zu 450 KB (jetzt, beim Browser), der
+    // Vergleich und das kodierte Bild (schlimmstenfalls 460 KB)
+    eintrag!("fern", fern::programm, 2048),
+    // Z81: Schnelleinstellungen (Bild unter dem Glas 170 KB)
+    // (mit den Mitteilungen 582 × 186: Untergrund 310 KB)
+    eintrag!("@schnell", schnell::programm, 448),
+    // Z125: Ordner des Desktops (Untergrund bis 408 × 310: 330 KB)
+    eintrag!("@ordner", ordner::programm, 448),
+    // Z85: Pille in der Taskleiste und ihre Karte (Untergrund 364 × 268)
+    eintrag!("@insel", insel::dienst, 96),
+    eintrag!("@inselkarte", insel::karte, 448),
+    // Z86: Hintergrund 640 × 312 (400 KB), Symbole
+    eintrag!("@uebersicht", uebersicht::programm, 640),
 ];
 
-/// Programme des Desktops (statisch eingelinkt): Shell + KolibriOS-C-Programme.
+/// KolibriOS-C-Programme und Browser (nur 32 Bit).
 #[cfg(target_pointer_width = "32")]
-pub static PROGRAMME: &[kern::ProgrammEintrag] = &[
-    SHELL[0], SHELL[1], SHELL[2], SHELL[3], SHELL[4], SHELL[5], SHELL[6], SHELL[7], SHELL[8], SHELL[9], SHELL[10], SHELL[11], SHELL[12], SHELL[13], SHELL[14], SHELL[15], SHELL[16], SHELL[17], SHELL[18], SHELL[19], SHELL[20], SHELL[21], SHELL[22], SHELL[23], SHELL[24], SHELL[25], SHELL[26], SHELL[27], SHELL[28], SHELL[29], SHELL[30], SHELL[31], SHELL[32],
-    SHELL[33],
-    SHELL[34],
+const C_PROGRAMME: [kern::ProgrammEintrag; 12] = [
     eintrag!("absturz_test", kolibri::absturz_test, 128),
     eintrag!("basic_gui", kolibri::basic_gui, 512),
     eintrag!("boxlib_demo", kolibri::boxlib_demo, 512),
@@ -808,12 +1163,29 @@ pub static PROGRAMME: &[kern::ProgrammEintrag] = &[
     kern::ProgrammEintrag { name: "browser", heap_kb: 10 * 1024 + 512, stapel_kb: 384, start: netsurf::programm },
 ];
 
+/// Programme des Desktops (statisch eingelinkt): Shell + KolibriOS-C-Programme.
+/// Zusammengesetzt statt aufgezählt: Die Aufzählung `SHELL[0], SHELL[1], …`
+/// war beim Erweitern zu kurz geblieben – Radio und Fernbedienung standen im
+/// Startmenü, liessen sich am Gerät aber nicht starten (22.12., Dauerlauf).
+#[cfg(target_pointer_width = "32")]
+pub static PROGRAMME: &[kern::ProgrammEintrag] = &{
+    let mut v = [SHELL[0]; SHELL.len() + C_PROGRAMME.len()];
+    let mut i = 0;
+    while i < v.len() {
+        v[i] = if i < SHELL.len() { SHELL[i] } else { C_PROGRAMME[i - SHELL.len()] };
+        i += 1;
+    }
+    v
+};
+
 #[cfg(not(target_pointer_width = "32"))]
 pub static PROGRAMME: &[kern::ProgrammEintrag] = &SHELL;
 
 #[cfg(any(target_pointer_width = "32", test))]
 fn programmwahl(programme: &'static [kern::ProgrammEintrag], browser_an: bool) -> &'static [kern::ProgrammEintrag] {
-    if browser_an { return programme; }
+    if browser_an {
+        return programme;
+    }
     let (browser, rest) = programme.split_last().expect("browser program missing");
     assert_eq!(browser.name, "browser", "browser must be last in the program table");
     rest
@@ -821,9 +1193,14 @@ fn programmwahl(programme: &'static [kern::ProgrammEintrag], browser_an: bool) -
 
 pub fn programme_fuer_browser(browser_an: bool) -> &'static [kern::ProgrammEintrag] {
     #[cfg(target_pointer_width = "32")]
-    { programmwahl(PROGRAMME, browser_an) }
+    {
+        programmwahl(PROGRAMME, browser_an)
+    }
     #[cfg(not(target_pointer_width = "32"))]
-    { let _ = browser_an; PROGRAMME }
+    {
+        let _ = browser_an;
+        PROGRAMME
+    }
 }
 
 #[cfg(test)]
@@ -859,8 +1236,25 @@ mod browser_programmwahl_tests {
 /// Anwendungen im Startmenü / auf dem Desktop (Stand D1; Alltagsprogramme
 /// folgen mit P/A, Spiele mit S).
 pub fn anwendungen() -> Vec<shell::Anwendung> {
-    let a = |programm, titel, titel_de, symbol, auf_desktop| shell::Anwendung { programm, titel, titel_de, symbol, auf_desktop };
-    let mut v = vec![a("info", "Info", "Info", 113, true), a("dateimanager", "Files", "Dateien", 0, true), a("einstellungen", "Settings", "Einstellungen", 5, true), a("notizen", "Notes", "Notizen", 9, true), a("rechner", "Calculator", "Rechner", 4, true), a("uhr", "Clock", "Uhr", 119, true), a("kalender", "Calendar", "Kalender", 52, true), a("musik", "Music", "Musik", 65, true), a("wetter", "Weather", "Wetter", 128, true), a("appstore", "App store", "App-Store", 50, false)];
+    let a = |programm, titel, titel_de, symbol, auf_desktop| shell::Anwendung {
+        programm,
+        titel,
+        titel_de,
+        symbol,
+        auf_desktop,
+    };
+    let mut v = vec![
+        a("info", "Info", "Info", 113, true),
+        a("dateimanager", "Files", "Dateien", 0, true),
+        a("einstellungen", "Settings", "Einstellungen", 5, true),
+        a("notizen", "Notes", "Notizen", 9, true),
+        a("rechner", "Calculator", "Rechner", 4, true),
+        a("uhr", "Clock", "Uhr", 119, true),
+        a("kalender", "Calendar", "Kalender", 52, true),
+        a("musik", "Music", "Musik", 65, true),
+        a("wetter", "Weather", "Wetter", 128, true),
+        a("appstore", "App store", "App-Store", 50, false),
+    ];
     v.push(a("apps", "Storage apps", "Apps vom Speicher", 50, false));
     if cfg!(target_pointer_width = "32") {
         if konfig::BROWSER_AKTIV.load(core::sync::atomic::Ordering::Relaxed) {
@@ -872,17 +1266,36 @@ pub fn anwendungen() -> Vec<shell::Anwendung> {
             a("boxlib_demo", "Controls", "Steuerelemente", 6, false),
             a("libimg_demo", "Image demo", "Bild-Demo", 70, false),
             a("http_tcp_demo", "Network test", "Netzwerk-Test", 33, false),
-            a("netz_laden", "Download test", "Download-Test", 50, false),
-            a("passwordgen", "Password generator", "Passwort-Generator", 69, false),
+            a("netz_laden", "Download test", "Download-Test", 51, false),
+            a("passwordgen", "Passwords", "Passwörter", 69, false),
             a("thashview", "Checksums", "Prüfsummen", 58, false),
-            a("shell", "Console", "Konsole", 2, false),
-            a("matrix", "Matrix", "Matrix", 70, false),
+            a("shell", "Console", "Konsole", 1, false),
+            a("matrix", "Matrix", "Matrix", 104, false),
         ]);
     }
     // Z1/Z2 (18.12.): Malen mit Desktop-Symbol (im Startmenü hinten, bei
     // vollem Hauptmenü unter „Mehr Programme“), Zahlenschieber und Minenfeld
     // (Z3) bei den Spielen
-    v.extend([a("umrechner", "Unit converter", "Umrechner", 121, false), a("malen", "Paint", "Malen", 59, true), a("zahlenschieber", "Number Slide", "Zahlenschieber", 53, false), a("minenfeld", "Mine Field", "Minenfeld", 14, false), a("sudoku", "Sudoku", "Sudoku", 25, false), a("vier", "Four in a Row", "Vier in einer Reihe", 13, false), a("schlange", "Snake", "Schlange", 32, false), a("paare", "Pairs", "Paare", 116, false), a("solitaer", "Solitaire", "Solitär", 68, false)]);
+    v.extend([
+        a("wlananalyse", "Wi-Fi analyzer", "WLAN-Analyse", 107, false),
+        a("netzwerk", "Network tools", "Netzwerk-Tools", 33, false),
+        a("wol", "Wake-on-LAN", "Wake-on-LAN", 38, false),
+        a("dateiserver", "Wi-Fi files", "WLAN-Dateien", 51, false),
+        a("meshtastic", "Meshtastic", "Meshtastic", 71, false),
+        a("rss", "News", "Nachrichten", 88, false),
+        a("radio", "Radio", "Radio", 133, false),
+        a("fern", "Remote control", "Fernbedienung", 108, false),
+        a("umrechner", "Unit converter", "Umrechner", 121, false),
+        a("malen", "Paint", "Malen", 59, true),
+        a("zahlenschieber", "Number Slide", "Zahlenschieber", 53, false),
+        a("minenfeld", "Mine Field", "Minenfeld", 14, false),
+        a("sudoku", "Sudoku", "Sudoku", 25, false),
+        a("vier", "Four in a Row", "Viererreihe", 13, false),
+        a("schlange", "Snake", "Schlange", 32, false),
+        a("paare", "Pairs", "Paare", 116, false),
+        a("solitaer", "Solitaire", "Solitär", 68, false),
+        a("schach", "Chess", "Schach", 82, false),
+    ]);
     // Spiele (S0, Auftrag 13.8): je ein Desktop-Symbol, im Startmenü im
     // Ordner „Spiele...“; Start per Neustart ins Spiel (alter Launcher weg)
     v.extend([

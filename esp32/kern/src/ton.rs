@@ -181,7 +181,12 @@ pub fn schreiben(frames: &[u32]) -> usize {
     for (i, &f) in frames[..n].iter().enumerate() {
         p[(s.wrapping_add(i as u32) as usize) % FRAMES].store(f, Ordering::Relaxed);
     }
-    SCHREIB.store(s.wrapping_add(n as u32), Ordering::Release);
+    // Z19: nur weitersetzen, wenn niemand dazwischen geschrieben hat – ein
+    // endender alter Besitzer konnte sonst die Schreibstelle des neuen
+    // zurücksetzen (Müll im Ring, `frei()` blieb 0)
+    if SCHREIB.compare_exchange(s, s.wrapping_add(n as u32), Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return 0;
+    }
     n
 }
 
@@ -203,6 +208,27 @@ pub fn dazumischen(out: &mut [i16]) -> usize {
     let _ = LESE.compare_exchange(l, l.wrapping_add(n as u32), Ordering::AcqRel, Ordering::Acquire);
     GESPIELT.fetch_add(n as u32, Ordering::Relaxed);
     n
+}
+
+/// Tests: Ton, den [`lauschen`] statt des Rings liefert.
+#[doc(hidden)]
+pub static VORSPIELEN: std::sync::Mutex<Option<Vec<f32>>> = std::sync::Mutex::new(None);
+
+/// Z96: Was gleich gespielt wird (Mitte aus links und rechts, −1 bis 1), ohne
+/// etwas zu verbrauchen – von jedem Programm aus. false: zu wenig im Ring.
+pub fn lauschen(aus: &mut [f32]) -> bool {
+    #[cfg(not(target_os = "espidf"))]
+    if let Some(v) = VORSPIELEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        aus.iter_mut().zip(v).for_each(|(a, v)| *a = *v);
+        return true;
+    }
+    let Some(p) = PUFFER.get().filter(|_| belegt() >= aus.len()) else { return false };
+    let l = LESE.load(Ordering::Acquire);
+    for (i, a) in aus.iter_mut().enumerate() {
+        let f = p[(l.wrapping_add(i as u32) as usize) % FRAMES].load(Ordering::Relaxed);
+        *a = (f32::from(f as u16 as i16) + f32::from((f >> 16) as u16 as i16)) / 65536.0;
+    }
+    true
 }
 
 /// Insgesamt gespielte Frames.

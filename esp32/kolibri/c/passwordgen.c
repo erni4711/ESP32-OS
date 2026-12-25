@@ -1,4 +1,7 @@
 /* Copyright (C) 2021- Rustem Gimadutdinov (rgimad), GPLv2 */
+/* Geaendert fuer ESP32-OS (Dezember 2026): Anordnung fuer den Finger (Zeilen
+ * und Knoepfe 44 hoch, Zeichensaetze als ganze Zeilenstuecke antippbar),
+ * Farben wie die Programme des Systems. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,14 +13,25 @@
 #define X_W(X, W) ((X<<16)+W)
 #define Y_H X_W
 
-#define WINDOW_WIDTH 400
-#define WINDOW_HEIGHT 180
+#define WINDOW_WIDTH 500
+#define WINDOW_HEIGHT 224
+/* Beschriftung links, Felder rechts; drei Zeilen zu 44, unten die Knoepfe */
+#define RAND 16
+#define SPALTE 176
+#define ZEILE_Y(i) (28 + 44 * (i))
+#define UNTEN_Y 168
 #define EDIT_BOX_PASSWORD_LEN_MAXLEN 16
 #define EDIT_BOX_PASSWORD_GENERATED_MAXLEN 256
 #define FONT_SIZE_DEFAULT 0x10000000
 #define CHECKBOX_ENABLED 2
 
 const char WINDOW_TITLE[] = "PasswordGen v0.2";
+
+/* ESP32-OS (kolibri/src/ctext.rs): Text in der Sprache des Systems und in der
+ * glatten Schrift; im Stil "KolibriOS" wie im Original. */
+extern const char *esp32os_t(const char *englisch, const char *deutsch);
+extern int esp32os_alt(void);
+extern void esp32os_text(int x, int y, int breite, unsigned farbe, const char *text);
 
 ksys_colors_table_t sys_color_table;
 const color_t DRAWTEXT_FLAG_DEFAULT = 0x90000000;
@@ -39,14 +53,20 @@ enum MYCOLORS {
     RED   = 0xFF0000,
     BLACK = 0x000000,
     WHITE = 0xFFFFFF,
-    GREY  = 0x919191
+    GREY  = 0x919191,
+    GRUND = 0xF0F0F0,   /* Fenstergrund */
+    KNOPF = 0xD8D8D8,   /* gewoehnlicher Knopf */
+    HAUPT = 0x3A7BD5,   /* Hauptknopf, Haken, Rand des Felds mit Fokus */
+    AUSWAHL = 0xC9D6EA,
+    SCHRIFT = 0x202020
 };
 
 enum BUTTONS {
     BTN_QUIT = 1,
     BTN_GENERATE = 10,
-    BTN_COPY = 20
-    //
+    BTN_COPY = 20,
+    /* a-z, A-Z, 0-9, Sonderzeichen */
+    BTN_SATZ = 30
 };
 
 const char char_set_az[] = "abcdefghijklmnopqrstuvwxyz";
@@ -96,7 +116,7 @@ void copy_to_clipboard(char *text) {
     DATA(char,temp_buffer,8) = KSYS_CLIP_CP866; /* CP866 */
     strncpy(temp_buffer+12, text, EDIT_BOX_PASSWORD_GENERATED_MAXLEN - 1);
     _ksys_clip_set(strlen(text) + 12, temp_buffer);
-    notify_show("'Copied to clipboard!' -I");
+    notify_show((char*)esp32os_t("'Copied to clipboard!' -I", "'In die Zwischenablage kopiert' -I"));
     free(temp_buffer);
 }
 
@@ -139,64 +159,110 @@ check_box* create_check_box(unsigned int left_s, unsigned int top_s, unsigned in
 }
 /* ---------------------------------------------------------- */
 
+/* Knopf mit mittiger Beschriftung. */
+static void knopf(int x, int y, int w, int h, int id, ksys_color_t farbe, ksys_color_t schrift, const char *text)
+{
+    _ksys_define_button(x, y, w, h, id, farbe);
+    esp32os_text(x, y + (h - 16) / 2, w, schrift, text);
+}
+
+static check_box *satz(int i)
+{
+    check_box *alle[4] = { check_box_az, check_box_AZ, check_box_09, check_box_spec_char };
+    return alle[i & 3];
+}
+
+/* Das Textfeld ist nur 22 Punkte hoch: Ein Tipp in die 44 hohe Zeile darum
+ * gibt ihm auch den Fokus. */
+static void feld_maus(edit_box *feld)
+{
+    ksys_pos_t p = _ksys_get_mouse_pos(KSYS_MOUSE_WINDOW_POS);
+    int x = (short)p.x, y = (short)p.y;
+    int links = (int)feld->left, oben = (int)feld->top;
+    int daneben = (y >= oben - 11 && y < oben) || (y >= oben + 22 && y < oben + 33);
+    if (daneben && x >= links && x < links + (int)feld->width && (_ksys_get_mouse_buttons() & 1)) {
+        if (!(feld->flags & ed_focus)) {
+            feld->flags |= ed_focus;
+            edit_box_draw(feld);
+        }
+        return;
+    }
+    edit_box_mouse(feld);
+}
+
+static void felder_maus(void)
+{
+    edit_box *a = edit_box_password_len, *b = edit_box_password_generated;
+    int vorher = (a->flags & ed_focus) | (b->flags & ed_focus) << 8;
+    feld_maus(a);
+    feld_maus(b);
+    if (vorher != ((a->flags & ed_focus) | (b->flags & ed_focus) << 8)) {
+        /* Wechsel von Feld zu Feld: Das neue meldet seinen Fokus noch einmal,
+         * sonst schliesst das verlassene die Bildschirmtastatur. */
+        if (a->flags & ed_focus) { edit_box_draw(a); }
+        if (b->flags & ed_focus) { edit_box_draw(b); }
+    }
+}
+
 void redraw_window() {
-    ksys_pos_t win_pos = _ksys_get_mouse_pos(KSYS_MOUSE_SCREEN_POS); 
+    int i;
+    ksys_pos_t schirm = _ksys_screen_size();
     _ksys_start_draw();
-    _ksys_create_window(win_pos.x, win_pos.y, WINDOW_WIDTH, WINDOW_HEIGHT, WINDOW_TITLE, sys_color_table.work_area, 0x14);
+    _ksys_create_window((schirm.x + 1 - WINDOW_WIDTH) / 2, 20, WINDOW_WIDTH, WINDOW_HEIGHT,
+        esp32os_alt() ? WINDOW_TITLE : esp32os_t("Passwords", "\3Passw\303\266rter"), GRUND, 0x14);
+
+    esp32os_text(RAND, ZEILE_Y(0) + 14, 0, SCHRIFT, esp32os_t("Password length", "Passwortl\303\244nge"));
+    esp32os_text(RAND, ZEILE_Y(1) + 14, 0, SCHRIFT, esp32os_t("Characters", "Zeichen"));
+    esp32os_text(RAND, ZEILE_Y(2) + 14, 0, SCHRIFT, esp32os_t("Generated password", "Erzeugtes Passwort"));
 
     edit_box_draw(edit_box_password_len);
-
-    _ksys_draw_text("Password length: ", 15, 34 + 5, 0, DRAWTEXT_FLAG_DEFAULT | sys_color_table.work_text);
-    _ksys_draw_text("Characters: ", 15, 68, 0, DRAWTEXT_FLAG_DEFAULT | sys_color_table.work_text);
-    _ksys_draw_text("Generated password: ", 15, 102 + 5, 0, DRAWTEXT_FLAG_DEFAULT | sys_color_table.work_text);
-
-    check_box_draw2(check_box_az);
-    check_box_draw2(check_box_AZ);
-    check_box_draw2(check_box_09);
-    check_box_draw2(check_box_spec_char);
-
+    for (i = 0; i < 4; i++) {
+        /* der Knopf selbst ist unsichtbar (Bit 30) und reicht um Haken und Text */
+        _ksys_define_button(SPALTE - 6 + 68 * i, ZEILE_Y(1), i < 3 ? 63 : 114, 43, BTN_SATZ + i | 0x40000000, 0);
+        check_box_draw2(satz(i));
+    }
     edit_box_draw(edit_box_password_generated);
 
-    _ksys_define_button(170, 136, 100, 30, BTN_GENERATE, sys_color_table.work_button);
-    _ksys_draw_text("Generate!", 182, 136 + 7, 0, DRAWTEXT_FLAG_DEFAULT | sys_color_table.work_button_text);
-
-    _ksys_define_button(370-60, 136, 60, 30, BTN_COPY, sys_color_table.work_button);
-    _ksys_draw_text("Copy", 370 - 60 + 15, 136 + 7, 0, DRAWTEXT_FLAG_DEFAULT | sys_color_table.work_button_text);
+    knopf(SPALTE, UNTEN_Y, 148, 44, BTN_GENERATE, HAUPT, WHITE, esp32os_t("Generate", "Erzeugen"));
+    knopf(SPALTE + 156, UNTEN_Y, 100, 44, BTN_COPY, KNOPF, SCHRIFT, esp32os_t("Copy", "Kopieren"));
 
     _ksys_end_draw();
 }
 
 /* create and initialize components */ 
 void create_components() {
-    edit_box_password_len = create_edit_box(70, 150, 34, WHITE, sys_color_table.work_button, 0, GREY, FONT_SIZE_DEFAULT, EDIT_BOX_PASSWORD_LEN_MAXLEN - 2, edit_box_password_len_buf, NULL, 0/*ed_focus*/);
+    /* ESP32-OS: fest eingebaut, globale Variablen ueberleben das Beenden -
+     * "Copy" gaebe sonst das Passwort vom letzten Mal heraus */
+    edit_box_password_generated_buf[0] = 0;
+    edit_box_password_len = create_edit_box(70, SPALTE, ZEILE_Y(0) + 11, WHITE, AUSWAHL, HAUPT, GREY, FONT_SIZE_DEFAULT, EDIT_BOX_PASSWORD_LEN_MAXLEN - 2, edit_box_password_len_buf, NULL, 0/*ed_focus*/);
     edit_box_set_text(edit_box_password_len, "10");
 
-    check_box_az = create_check_box(X_W(110, 15), Y_H(68,15), 10, WHITE, BLUE, BLACK | FONT_SIZE_DEFAULT, "a-z", CHECKBOX_ENABLED);
+    check_box_az = create_check_box(X_W(SPALTE, 20), Y_H(ZEILE_Y(1) + 12, 20), 8, WHITE, HAUPT, SCHRIFT | FONT_SIZE_DEFAULT, "a-z", CHECKBOX_ENABLED);
     init_checkbox2(check_box_az);
 
-    check_box_AZ = create_check_box(X_W(170, 15), Y_H(68,15), 10, WHITE, BLUE, BLACK | FONT_SIZE_DEFAULT, "A-Z", CHECKBOX_ENABLED);
+    check_box_AZ = create_check_box(X_W(SPALTE + 68, 20), Y_H(ZEILE_Y(1) + 12, 20), 8, WHITE, HAUPT, SCHRIFT | FONT_SIZE_DEFAULT, "A-Z", CHECKBOX_ENABLED);
     init_checkbox2(check_box_AZ);
 
-    check_box_09 = create_check_box(X_W(230, 15), Y_H(68,15), 10, WHITE, BLUE, BLACK | FONT_SIZE_DEFAULT, "0-9", CHECKBOX_ENABLED);
+    check_box_09 = create_check_box(X_W(SPALTE + 136, 20), Y_H(ZEILE_Y(1) + 12, 20), 8, WHITE, HAUPT, SCHRIFT | FONT_SIZE_DEFAULT, "0-9", CHECKBOX_ENABLED);
     init_checkbox2(check_box_09);
 
-    check_box_spec_char = create_check_box(X_W(290, 15), Y_H(68,15), 10, WHITE, BLUE, BLACK | FONT_SIZE_DEFAULT, "!@#$%^&*_", 0);
+    check_box_spec_char = create_check_box(X_W(SPALTE + 204, 20), Y_H(ZEILE_Y(1) + 12, 20), 8, WHITE, HAUPT, SCHRIFT | FONT_SIZE_DEFAULT, "!@#$%^&*_", 0);
     init_checkbox2(check_box_spec_char);
 
-    edit_box_password_generated = create_edit_box(200, 170, 102, WHITE, sys_color_table.work_button, 0, GREY, FONT_SIZE_DEFAULT, EDIT_BOX_PASSWORD_GENERATED_MAXLEN - 2, edit_box_password_generated_buf, NULL, 0/*ed_focus*/);
+    edit_box_password_generated = create_edit_box(WINDOW_WIDTH - RAND - SPALTE, SPALTE, ZEILE_Y(2) + 11, WHITE, AUSWAHL, HAUPT, GREY, FONT_SIZE_DEFAULT, EDIT_BOX_PASSWORD_GENERATED_MAXLEN - 2, edit_box_password_generated_buf, NULL, 0/*ed_focus*/);
 }
 
 void generate_and_show_password() {
     int f_az, f_AZ, f_09, f_spec, psw_len = atoi(edit_box_password_len_buf);
     if (psw_len == 0 || psw_len >= EDIT_BOX_PASSWORD_GENERATED_MAXLEN - 2) {
-        notify_show("'Incorrect password length' -E");
+        notify_show((char*)esp32os_t("'Incorrect password length' -E", "'Diese L\303\244nge geht nicht' -E"));
     } else {
         f_az = check_box_az->flags & CHECKBOX_ENABLED;
         f_AZ = check_box_AZ->flags & CHECKBOX_ENABLED;
         f_09 = check_box_09->flags & CHECKBOX_ENABLED;
         f_spec = check_box_spec_char->flags & CHECKBOX_ENABLED;
         if (f_az == 0 && f_AZ == 0 && f_09 == 0 && f_spec == 0) {
-            notify_show("'You must choose at least one character set' -E");
+            notify_show((char*)esp32os_t("'You must choose at least one character set' -E", "'Mindestens eine Zeichenart w\303\244hlen' -E"));
             return;
         }
         generate_password_internal(password_generated, psw_len, f_az, f_AZ, f_09, f_spec);
@@ -225,12 +291,7 @@ int main(int argc, const char *argv[]) {
             redraw_window();
             break;
         case KSYS_EVENT_MOUSE:
-            edit_box_mouse(edit_box_password_len);
-            check_box_mouse2(check_box_az);
-            check_box_mouse2(check_box_AZ);
-            check_box_mouse2(check_box_09);
-            check_box_mouse2(check_box_spec_char);
-            edit_box_mouse(edit_box_password_generated);
+            felder_maus();
             break;        
         case KSYS_EVENT_KEY:
             key = _ksys_get_key();
@@ -248,6 +309,14 @@ int main(int argc, const char *argv[]) {
 
                 case BTN_COPY:
                     copy_to_clipboard(edit_box_password_generated_buf);
+                    redraw_window();
+                    break;
+
+                case BTN_SATZ:
+                case BTN_SATZ + 1:
+                case BTN_SATZ + 2:
+                case BTN_SATZ + 3:
+                    satz(pressed_button - BTN_SATZ)->flags ^= CHECKBOX_ENABLED;
                     redraw_window();
                     break;
 

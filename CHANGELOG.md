@@ -1,6 +1,84 @@
 # Changelog
 
-## Unreleased
+## 1.4 (not released yet)
+
+The default style *KolibriOS* looks and works as before. Unless noted otherwise, what is new here needs the style *Liquid Glass* or *Plain* (Settings > Personalise); the speed-ups, the Wi-Fi map, the speed test, skipping within a track, Files over Wi-Fi, the room temperature and the fixes apply to every style.
+
+- **New look, your choice:** Settings > Personalise has three styles. *KolibriOS* is the look you know, with the hummingbird, and stays the default. *Liquid Glass* is new: clear glass panels that bend and blur the wallpaper behind them, smooth fonts, round controls. *Plain* is the same layout without transparency. Light, dark or automatic in all three.
+- **Personalise:** nine accent colours, or automatic: buttons, switches and icons then match the wallpaper, your own picture too; five new wallpapers (each light and dark), gradients or your own picture, glass clarity from clear to solid, and seven icon sets: classic, new, on glass, single colour, and clear glass tiles in dark, accent or many colours.
+- **New start menu, taskbar and quick settings** in the new styles: a grid of all programs with folders, search on top; a floating taskbar; Wi-Fi, dark mode, lock, brightness and volume one tap away.
+- **All programs redrawn:** larger touch targets, lists that scroll with momentum, clearer empty states and messages. This includes Settings, Files, Notes, Calendar, Clock, Weather, Music, Radio, News, Paint, the viewers, the network tools, all games, the on-screen keyboard and the KolibriOS C programs.
+- **Animations:** in Liquid Glass and Plain, windows fade in and out, pages and switches cross-fade, folders and months slide a little, and changing the style, theme or wallpaper fades the whole screen. Half-drawn pages are never visible. Switch it off in Settings > Personalise.
+- **Glass island (new):** music, radio, a running timer or a file transfer in the background shows as a small pill in the taskbar. Tap it: it grows into a card with pause, next, stop. Not in the style KolibriOS.
+- **App overview (new):** swipe up from the taskbar to see all open windows side by side. Tap one to bring it to the front, swipe it up or tap the cross to close it, or close all at once.
+- **Lock screen:** shows the playing title with previous, pause and next. Six clocks to choose from: bold, light, hands, a ring of minutes, stacked digits, or the time in words (English and German). The always-on display shows the same one. Settings > Lock & power.
+- **Widgets (new):** the next appointment of today or tomorrow, and a month sheet with today and the days with appointments marked (off by default). Tap either to open the calendar. Two large ones show the start of your last note and a photo that changes every ten minutes (also off by default).
+- **Widget stacks (new):** widgets that do not fit lie behind one of the same size. Dots show how many; swipe up or down on it to see the next one. The one you chose is still on top after a restart.
+- **Pictures (new):** the Image Viewer opens with a gallery: thumbnails of your photos, drawings and screenshots, newest first. Tap one, browse through all of them, and go back to where you were. The three dots on a picture set it as wallpaper or delete it.
+- **Desktop menu (new):** press and hold a free spot of the desktop to change the wallpaper, choose widgets or arrange the desktop.
+- **Notifications:** they no longer vanish for good: the quick settings list the last 20, with a dot at the clock while something is unread. They now stay in front of all windows, and several files received one after the other make one notification. Tap one to open what it is about (a received file, a drawing, a screenshot, an appointment), or swipe it away.
+- **Wi-Fi analyzer, map (new):** draw the walls of your home with your finger, walk around and tap where you stand; the map colours in where the signal is good or weak. Saved on the device.
+- **Guition:** the picture is scaled smoothly in the new styles, so text and thin lines are even.
+- **Faster:** lists and settings scroll pixel by pixel and several times quicker, buttons react without the short pause after a tap, and the start menu opens at once: its picture is drawn in advance while nothing else happens. Windows and pages fade more smoothly. The picture and your finger no longer wait while a program draws its window. Settings stay usable while searching for Wi-Fi networks.
+- **Settings react at once:** a tap takes effect immediately and is saved a moment later in the background. Changing the style, or light and dark, takes well under a second.
+- **Weather, day by day (new):** tap a day of the forecast to see its temperature curve, chance of rain and the sky every three hours. Swipe to the next day.
+- **Quick settings** sit on one glass panel and stay readable over widgets and windows.
+- **One window per program:** tapping a program that is already open brings it to the front instead of opening it again, also with a double tap. For a second one, press and hold the icon and choose *New window*. Press and hold a program in the taskbar to see its name, open another window or close it. Unchanged in the style KolibriOS.
+- **One taskbar entry per program:** a question such as "Delete?" no longer adds a second entry to the taskbar and the app overview, and it stays in front of its program until you answer it.
+- **Wi-Fi list:** swipe through all networks instead of paging with arrows, in Settings and in the first-run setup. Known networks come first.
+- **Folders on the desktop (new):** press and hold the desktop, choose *Arrange desktop* and drag one icon onto the middle of another. Drag more icons in, up to twelve. Tap the folder to open it, press and hold it to rename or dissolve it. In Liquid Glass and Plain.
+- **Choose what is on the desktop (new):** press and hold a program in the start menu to add it to the desktop or remove it.
+- **Tapping beside an open menu** now only closes the menu. Before, the tap also reached whatever was behind it, so a program could start by accident or Paint got a dot.
+- **Speed test (new):** Network tools > *Speed* measures download, upload and response time of your internet connection (against Cloudflare, up to 60 MB, no personal data).
+- **Music player (new):** shows title, artist, album and cover from the file (MP3; title and artist also from Ogg), in the player, on the glass island and on the lock screen. The track list names title and artist instead of file names, and Files shows the cover as a thumbnail.
+- **Music widget (new):** cover, title and buttons on the desktop, for the radio too. Switch it on in Settings > Personalise.
+- **Skip within a track (new):** drag the progress bar, also while paused. Works for MP3, WAV, Ogg and MIDI; Ogg files now show their length.
+- **Search** in the start menu also finds your notes (by name and text), upcoming appointments and files on the microSD card.
+- **Sounds (new):** Settings > Sound offers four alarm sounds to listen to, an alarm that starts quietly and gets louder, keyboard clicks and a sound for notifications (the last three are off at first).
+- **Menus** have symbols, and what deletes something is red. In Liquid Glass and Plain.
+- **Storage almost full (new):** a notification tells you when less than 24 KB of the internal storage is left. Tap it to open the storage page.
+- **Games in your language:** Pudding Panic (menus, story, hints) and the block names in Cube World follow the language of the desktop, English or German.
+- **Readable on any wallpaper:** with a dark wallpaper in the light design, widgets and the taskbar now switch to dark glass with white text, and windows get just enough cover for their text. Your own photos too, and the lock screen over a bright picture. Icon names get an outline where light and dark meet behind them.
+- **Files over Wi-Fi:** create folders in the browser, and rename and delete there too. The last two only after you switch them on in the window on the device, and they are off again the next time. Deleted files go to the recycle bin of the microSD card if it has a folder `ESP32-OS`; otherwise they are deleted for good, and the browser says so before. Tested on a PC, not yet on a board with a card.
+- **Open file:** shows thumbnails of your pictures, also when you choose a wallpaper.
+- **Passwords, Checksums and Pairs** now match the rest: smooth text in English or German, and the cards of Pairs show the new icons if you use them. The style KolibriOS stays as it was.
+- **Console:** the line you type in stays visible above the on-screen keyboard, also after long output.
+- **Room temperature (new):** with an SHT3x sensor on the I²C pins, Weather also shows the temperature and humidity of your room, even without a place or Wi-Fi. Contributed by erni4711; not tried with a real sensor here yet.
+- **Free memory in the taskbar (new):** Settings > Personalise, off at first. Tap it to open the task manager. Not in the style KolibriOS. After an idea by erni4711.
+- **Third board, experimental:** the Waveshare ESP32-P4-WIFI6-Touch-LCD-10.1 (800×1280) can be built from source, with a printable stand. Contributed by erni4711, who runs it; there are no release files.
+- **Fixed:** restoring a file from the recycle bin of a microSD card can no longer write to the internal storage, even if the list on the card was changed.
+- **Fixed:** the script that fetches the sources stopped when Windows could not resolve a symbolic link. Found and fixed by erni4711.
+- **Fixed:** the task manager showed far too little free memory, because it left out the part reserved for programs.
+- **Fixed:** after changing the language, open windows kept their old title, and News and the Wi-Fi analyzer their last message.
+- **Fixed:** with two calendar windows open, one could overwrite the appointments saved in the other.
+- **Fixed:** a song title in a script the fonts do not have (Japanese, Arabic ...) shows the file name instead of an empty line.
+- **Fixed:** Files over Wi-Fi shows folders with more than a thousand files.
+- **Fixed:** a program that asked for a picture millions of pixels wide could crash the system.
+- **Fixed:** a tap in one window could move the volume of the radio or the brightness in Settings if one of them was open behind it.
+- **Faster downloads:** 13.5 instead of 4.0 Mbit/s down and 8.9 instead of 4.0 Mbit/s up, measured with the new speed test on the Guition. Applies to everything that loads from the internet.
+- **Fixed:** pressing and holding the text field of a dialog (rename, Wi-Fi password) opened a menu that did not react to any tap, and the program was stuck.
+- **On-screen keyboard:** typing fast with two thumbs no longer loses letters. Hold *Delete* or an arrow to repeat it, hold a letter for its accents (é, ê, ñ, ß ...), swipe on the space bar to move the cursor, tap shift twice for caps lock. A tap in the gap between two keys counts for the nearer one.
+- **Two fingers:** buttons tapped quickly one after the other with two fingers all count, for example in the calculator. Before, taps that overlapped were lost.
+- **Timer with a ring (new):** a running timer shows a ring that empties, the time left and when it ends. Pick 1 to 30 minutes with one tap, add or take off a minute while it runs, and repeat it when it is done. In Liquid Glass and Plain.
+- **Alarm by weekday (new):** choose the days, for example Monday to Friday, or none for an alarm that rings once and then switches itself off. Below it says when it rings next, and so does the widget.
+- **Games move (new):** in Four in a Row the disc falls behind the board and bounces once; in Number Slide the tiles glide, merge with a little pop and the new one grows; chess pieces slide to their square, so you see what the computer moved; the cards in Pairs turn over and those in Solitaire fly to their place. Quick swipes and taps count while things move. Off with animations off, and not in the KolibriOS style.
+- **Moving weather symbol (new):** rain and snow fall, clouds drift, the sun turns, and at night there is a moon with stars. The lock screen shows the symbol too. Still when animations are off, unchanged in the style KolibriOS.
+- **Weather and News without Wi-Fi:** Weather opens with the last forecast at once and says how old it is. Both offer a button to set up Wi-Fi and load by themselves as soon as it is connected.
+- **Start menu:** long program names use two lines instead of being cut off.
+- **Music and radio move:** waves run outwards from the play button, computed from the real sound. The glass island shows them too while music plays in the background. Off when animations are off.
+- **Notes (new look):** the list shows the name and the first words of every note, the text stands on glass and has more room, also while typing. Your notes now save themselves: when the keyboard closes, when you open another note, when you close the window, and when you pause. A note is named after its first line, also when you change that line later, and the list scrolls to the open one. Files opened from Files (for example an .ini) still have a Save button. Smooth font with word wrap, tap into the text to place the cursor, swipe to scroll long notes. Unchanged in the style KolibriOS. Search, name and password fields use the smooth font as well.
+- **Waveshare:** diagonal edges are smoothed when the picture is doubled to 1280 x 720, so text and round corners lose their steps.
+- **Files:** shows where you are in plain words, and the list uses the chosen icon set. Long names are shortened in the middle. The open dialog lists only files that fit (pictures, PDF).
+- **Thumbnails in Files (new):** pictures show a small preview in the list, in the styles Liquid Glass and Plain.
+- **Your own wallpaper is sharp:** it was stored at half the resolution and looked soft; now it is kept at full screen size and takes less space.
+- **Long sessions:** when memory is short, caches of icons and glass make room first, so another window still opens next to several others. Fragmented memory no longer keeps programs from starting after hours of use.
+- **PDF viewer:** text without an embedded font (common in invoices and forms) is drawn in the smooth system font, bold where the file says so, with the right letter spacing.
+- **Task manager:** icons and names as in the start menu, memory as bars.
+- **Paint:** choosing a colour or tool answers at once.
+- **Swipe back (new):** in Liquid Glass and Plain, swipe in from the left edge to go one level back: in Files, dialogs, News, Weather, Calendar, the start menu and the browser. A small bubble follows your finger and turns blue once letting go will do it.
+- **Calmer lists:** in Liquid Glass and Plain, content fades out softly where a list continues, and large windows now fill the whole screen.
+- **Browser:** new toolbar (back, forward, reload, address, bookmark star, tabs, menu), slim scroll bars, smooth text, a new start page and shorter error messages.
+- **Mine Field:** new level *Easy* (the default, unless you already have a best time); the old board is *Hard*.
 
 - **Native apps:** optional embedded PNG icons and titles add opt-in desktop shortcuts, with refresh through Storage apps; existing apps and background services remain unchanged.
 - **HATi shortcuts:** Panel (formerly Desktop), Gallery, Camera and Admin are packaged with desktop icons; the built-in HATi icon has been removed. Standalone Camera discovers Home Assistant camera entities through Services and opens a paginated picker.
@@ -12,6 +90,82 @@
 - **Native storage apps:** independently built RV32 `.eapp` programs can load from internal storage or microSD, with a versioned window/drawing/event/file interface, a Storage apps launcher, Rust (`no_std`) and C SDKs and counter examples. Native apps are trusted, unsandboxed code. The opt-in `-NativeApps` firmware profile permits PSRAM execution while retaining internal-RAM protection; normal builds reject native execution. Cache maintenance runs on an internal-RAM task stack. The Rust counter is hardware-verified from internal storage on LCD-X revision 3.2, including touch, saving and close/reopen persistence; microSD execution remains unverified on hardware.
 - **Taskbar:** Settings → Display can show free system PSRAM and free program-pool space. The values update once per second; `--` means unavailable. Free space can be fragmented, and the pool figure does not include free memory inside running programs.
 - **Unit converter:** length, mass, temperature, volume (US), area, speed, data (kB and KiB) and time. Type a value on the big keypad, tap a unit to switch to the next one, *Swap* turns the direction around; a line shows what one unit is worth. In *Start → More programs*. It remembers the last area and units.
+- **File manager:** a copy that fails (storage full, read error) no longer leaves a cut-off file or half a folder behind; the recycle bin keeps the origin of all entries, however many.
+- **Image viewer:** *1:1* now also shows small images at their real size.
+- **App store:** says so when the choice cannot be saved.
+- **Calculator:** rounding leftovers like 0.3 − 0.1 − 0.2 show 0; ± after an operator starts a negative number; a digit after % starts a new number.
+- **Notes:** files that are not UTF-8 open read-only instead of being damaged on save; Windows line endings are kept; closing with unsaved text asks first.
+- **Weather:** a missing value in the forecast no longer shifts the following days.
+- **Clock:** a paused timer keeps its remaining time when adjusted; setting the alarm past the current minute no longer rings at once.
+- **Paint:** filling an area that already has the colour no longer uses up an undo step.
+- **Clock:** the stopwatch keeps at most 99 laps (longer numbers did not fit the list).
+- **Solitaire:** *Undo* now also works while the game finishes itself at the end; finishing continues after your next move.
+
+## 1.3 (2026-12-22)
+
+- **Wi-Fi:** the whole system could restart when a second program searched for networks after the first one had been closed (for example Settings, then the Wi-Fi analyzer). This also affected 1.2.
+- **Settings survive a reset or power cut:** the internal storage could lose a directory or its allocation table when the power went away in the middle of a save (settings gone, first-run setup open again). Every single-sector write now goes through a small journal and is completed at the next start; space left allocated by an interrupted save is freed.
+- **Backup on the microSD card (new):** Settings > Storage backs up settings, appointments, wallpaper, bookmarks and saved games (Doom, Quake, Cube World) into one checked file, on demand or automatically when something changed. *Restore* asks for a second tap and restarts; the first-run setup offers an existing backup. Never included: Wi-Fi passwords, PIN, cookies and browser history. The previous backup is kept.
+- **Photo frame (new):** *Always-on* in Settings > Power now has three steps: off, clock, photos. Photos come from `ESP32-OS/Fotos` on the card (or `Fotos`, `Bilder`, `Pictures`, `DCIM`), one per minute at half brightness with a small clock.
+- **Alarm:** if memory is short at the minute of the alarm, the clock keeps trying instead of staying silent.
+- **Browser:** "Loading ..." could stay on screen forever when a script rebuilt the page while an image was still waiting for its server.
+- **build_flash.sh:** Doom and Quake for the Guition were written to the addresses of an older partition table.
+- **Smaller system:** the OS image is about 390 KB smaller than 1.2 (Guition: 89 % instead of 96 % of its slot), although many programs were added.
+- **Remote control (new):** while the program runs (also minimised), a browser on a PC or phone in the same Wi-Fi shows the screen of the device and controls it with mouse, finger and keyboard. Address with a random key and QR code, new at every start; the lock screen and PIN also apply. Not encrypted, so use it in your own Wi-Fi only. In *Start → More programs → Network*.
+- **Internet radio (new):** MP3 stations with title display, volume and automatic reconnect (SRF 3, Radio Swiss Pop, Deutschlandfunk and Radio Paradise preset); add your own stream or .m3u address. Keeps playing when minimised and when the screen is off. MP3 over HTTP only, no AAC. In *Start → More programs → Network*.
+- **Files over Wi-Fi: QR code** – tap *QR code* and scan the address with the phone camera.
+- **Lock like Windows:** Settings > Power has *Lock after* (off, 1–30 min without touch; the screen stays on and shows the lock screen), *Screen off / Always-on after* and *Sleep after*, plus *Lock now*. *Lock* is also in Start > System.
+- **Files over Wi-Fi:** progress bar with percent and speed while uploading or downloading, on the device and in the browser.
+- **Chess (new):** play against the computer (three levels), as White or Black, with take-back and promotion menu; the game is saved.
+- **Files over Wi-Fi:** a slow or stalled browser can no longer keep the window from closing; ending the program from the task manager also closes the port.
+- **Meshtastic (Beta, new):** ESP32-OS can act as a Meshtastic node on the public LongFast channel (EU 868) with an SX1262 LoRa module on the Waveshare pin header: chat, node list, relaying, 10 % airtime limit. Tested on the PC against a chip emulation and a real captured packet; radio not yet tested on hardware.
+- **Files over Wi-Fi (new):** while the window is open, any browser in the same Wi-Fi can browse the SD card, download files and upload new ones (address with a random key shown on screen; SD card only, no delete).
+- **Calendar appointments:** tap a day to see and add appointments (title, time, reminder from "at start" to "1 day before"); days with appointments show a dot; the reminder pops up as a notification and wakes the screen.
+- **News (RSS) (new):** read up to four RSS/Atom feeds as tabs (Tagesschau, SRF News and heise preset), open a story with its text or in the browser, add or remove feeds.
+- **Wake-on-LAN (new):** save up to five PCs with name and MAC address and wake them with one tap (magic packet to UDP port 9).
+- **Lock screen redesign:** dimmed wallpaper, large smooth clock, battery and alarm as icons, round PIN keys with dots, unlock pill with lock icon.
+- **Arrange desktop:** long-press an icon or widget and choose *Arrange desktop*; then drag icons and widgets with your finger, the other icons make room. Tap to finish; the layout is saved.
+- **Start menu search:** *Search...* is the first entry of the start menu; without input it lists the recently used programs, typing filters by English and German name, tap or Enter starts. *Restart* moved to *System...*.
+- **Dark mode:** Settings > Display > Dark. Windows, buttons and text of all programs turn dark (also the KolibriOS C programs); pictures and strong colors stay.
+- **Lock screen:** optional lock screen with always-on display (dimmed clock, date, battery, alarm that moves every minute) and PIN (Settings > Power).
+- **Desktop widgets:** clock with date, weather, battery and next alarm as tiles next to the icons (when there is room); tap opens the app, each tile can be switched off in Settings > Display.
+- **Battery gauge (Waveshare):** the board measures its battery itself (GPIO20, divider 3.0) – percentage in the taskbar, no soldering.
+- **Network tools (new):** network info and internet check, TCP ping, device search and port check in your own network.
+- **Wi-Fi analyzer (new):** channel graph with the best channel, list with signal and security, signal history; passive (scan only).
+- **Calculator:** tapping the display copies the number to the clipboard.
+- **Number Slide:** *Undo move* takes back the last move.
+- **Weather:** shows the time of the measurement ("As of 14:30").
+- **Notes:** *Delete* moves the open note to the recycle bin (tap twice).
+- **Image Viewer:** slideshow (*Show*): the next picture of the folder every 5 seconds.
+- **Sudoku:** *Undo* takes back entries one by one (digits, erase, hints).
+- **File Manager:** shows the free space of the current device next to the number of objects.
+- **Taskbar:** tapping the clock opens the calendar (or brings it to the front).
+- **Mine Field:** remembers the best time of a won game; after a win all mines are flagged.
+- **Music:** swiping over the title list scrolls it; WAV files with 96 or 192 kHz no longer crash the player.
+- **Music:** *Shuffle* plays the titles in a mixed order (each once), *Repeat* switches between off, all titles and the current title.
+- **Info:** the About window shows how long the system has been running.
+- **Calendar:** shows the ISO week number in front of every week.
+- **Calculator:** a small line on the left of the display shows the calculation in progress (for example *12 ×*, after *=* the whole *12 × 3,5 =*).
+- **Browser:** the toolbar is taller (40 instead of 30 pixels), so back, forward, stop, reload and the text buttons are easier to hit with a finger; icons sit centred instead of being stretched.
+- **Look:** Paint marks the chosen colour with a strong frame and shows the brush size as a sample stroke; Notes shows several lines above the on-screen keyboard while typing (list and buttons step aside until the keyboard is hidden); the taskbar marks the active window with a white bar, dims minimised ones, gives many open windows their program icon and has a larger Wi-Fi button.
+- **Browser, JavaScript:** more robust script support – dropdowns in a form no longer show their options twice after a page changes itself (also hidden ones shown later); long promise chains run in slices so the page stays responsive and endless ones no longer freeze the browser; pages that change the text encoding while loading, replace options of a list or reinsert removed elements keep working; site storage (`localStorage`) is tied to the site's origin inside the file.
+- **Browser:** leaving or closing the browser stops its downloads in the background; a page whose fetch cannot start shows an error instead of loading forever; sites with many cookies and forms with unusual field names work; history and cookies are saved during browsing (not only when closing) and survive a full storage; a script in a frame that runs out of memory no longer reloads the frame; at most 5 tabs also for links that open a new window; downloads stop at 1 GB or when their tab is closed; copying very long text no longer closes the browser; servers that send extremely slowly or are unreachable no longer hold up the other images of a page.
+- **On-screen keyboard:** after hiding it with *Hide*, tapping the text field again brings it back (Notes, text fields such as Rename, the console).
+- **Look:** the date and time values in Settings stand in framed fields; Solitaire's German undo button now says *Rückgängig*.
+- **Look:** scroll buttons show drawn arrows instead of small text characters; the task manager has taller rows and a readable disabled *End program* button; folders in the start menu show an arrow; Mine Field, Four in a Row, Music and the App store have clearer text, buttons and status markers.
+- **Quake:** *New Game* during a game asks in its own menu instead of freezing; volume, sensitivity, brightness and *Always run* from the options menu are kept after leaving Quake.
+- **Doom:** walking speed with the stick no longer depends on the *Mouse Sensitivity* slider and stays steady when the frame rate drops; a cut-off `DOOM1.WAD` is reported instead of crashing.
+- **Pudding Panic:** a second finger on the pause field pauses the game while the thumb stays on the stick; fingers keep their role when another finger is lifted.
+- **Block World:** the world is saved via a new file first, so a power cut while saving keeps the last good world; damaged values in a save are ignored.
+- **Images:** CMYK JPEGs show the right colours; JPEGs stored component by component and greyscale JPEGs with unusual sampling decode correctly; prepared GIF, PNG and JPEG files can no longer use up the memory or keep the viewer busy for minutes.
+- **Programs (KolibriOS libraries):** text fields, progress bars and scroll bars no longer crash with unusual values; file names with umlauts are saved correctly in the file dialog; settings files that cannot be read are not replaced by empty ones.
+- **System:** returning from Doom or Quake after a power cut during start-up no longer ends in a restart loop or an older version; a freshly installed update is kept when a game is started before restarting; touch no longer sticks when the touch controller stops answering; Wi-Fi no longer stays in *connecting* forever and can join networks whose names are not UTF-8; starting without SD card is faster; installing an update no longer blocks settings and storage for seconds; the desktop says so when the settings memory had to be reset.
+- **PDF viewer:** prepared or damaged files can no longer hang the viewer or fill its memory: a page stops after 30 seconds or two million drawing steps and shows what is done, marked *incomplete* in the title; files whose cross-reference table points to the wrong places are rebuilt from the objects themselves; *s* and *b* close the outline before stroking; files with more than 5000 pages show “5000+”; zooming at the memory limit no longer redraws the page on every tap.
+- **System:** programs that pass unusual values (huge images, offsets at the end of the range, endless buttons or clipboard entries) can no longer crash or freeze the whole system; a program stuck sending to a server that does not read can be closed; file paths with backslashes or drive letters are refused; folder listings that do not fit report "more to come" correctly; setting the read-only flag and a date together works.
+- **Unit converter:** length, mass, temperature, volume (US), area, speed, data (kB and KiB) and time. Type a value on the big keypad, tap a unit to switch to the next one, *Swap* turns the direction around; a line shows what one unit is worth. In *Start → More programs*. It remembers the last area and units.
+- **First-run setup:** the clock step no longer resets the time that Wi-Fi just set; it only sets the clock if you changed it.
+- **Taskbar:** when not all windows fit, the last place shows *+N*; each tap brings up the next hidden window. *100%* battery no longer hides under the keyboard button.
+- **Notifications:** notifications shown right after each other no longer overlap, and closed ones free their place at the top at once.
 - **File manager:** a copy that fails (storage full, read error) no longer leaves a cut-off file or half a folder behind; the recycle bin keeps the origin of all entries, however many.
 - **Image viewer:** *1:1* now also shows small images at their real size.
 - **App store:** says so when the choice cannot be saved.

@@ -209,6 +209,25 @@ pub struct Verkleinert {
     pub teiler: u32,
 }
 
+/// Speicher für ein JPEG, um `f` verkleinert: Ebenen (n×n je Block),
+/// Ergebnis, progressiv Masken und Werte.
+fn jpeg_bedarf(w: u32, h: u32, f: u32, progressiv: bool, bloecke: u64) -> u64 {
+    let n = u64::from(8 / f);
+    let px = u64::from(w.div_ceil(f)) * u64::from(h.div_ceil(f));
+    bloecke * n * n + px * 4 + if progressiv { bloecke * (8 + 2 * n * n) } else { 0 }
+}
+
+/// JPEG aus dem Speicher, so stark verkleinert (1/2, 1/4, 1/8), wie es
+/// mindestens `min` gross bleibt, in höchstens `max_bytes` Speicher; ohne
+/// EXIF-Drehung.
+pub fn jpeg_klein(d: &[u8], min: (u32, u32), max_bytes: u64) -> Result<Rgba, Fehler> {
+    let wahl = |w: u32, h: u32, progressiv: bool, bloecke: u64| -> Option<u32> {
+        let f = [8u32, 4, 2].into_iter().find(|&f| w.div_ceil(f) >= min.0 && h.div_ceil(f) >= min.1).unwrap_or(1);
+        (jpeg_bedarf(w, h, f, progressiv, bloecke) <= max_bytes).then_some(f)
+    };
+    jpeg_strom(&mut Strom::speicher(d), &wahl, false).map(|(b, _, _)| b)
+}
+
 /// Grosses JPEG oder PNG stückweise lesen und beim Dekodieren verkleinern
 /// (Bildbetrachter, Handyfotos mit 12–48 MP): JPEG um 1/2, 1/4 oder 1/8
 /// gleich in der IDCT, PNG Zeile für Zeile um einen ganzzahligen Faktor.
@@ -222,11 +241,8 @@ pub fn verkleinert(lesen: impl FnMut(u64, &mut [u8]) -> usize, max_px: u64, max_
         (Some(0xFF), Some(0xD8)) => {
             let wahl = |w: u32, h: u32, progressiv: bool, bloecke: u64| -> Option<u32> {
                 [1u32, 2, 4, 8].into_iter().find(|&f| {
-                    let n = u64::from(8 / f);
                     let px = u64::from(w.div_ceil(f)) * u64::from(h.div_ceil(f));
-                    // Ebenen (n×n je Block), Ergebnis, progressiv Masken + Werte
-                    let bedarf = bloecke * n * n + px * 4 + if progressiv { bloecke * (8 + 2 * n * n) } else { 0 } + 2 * STROM_PUFFER as u64;
-                    px <= max_px && bedarf <= max_bytes
+                    px <= max_px && jpeg_bedarf(w, h, f, progressiv, bloecke) + 2 * STROM_PUFFER as u64 <= max_bytes
                 })
             };
             let (bild, original, teiler) = jpeg_strom(&mut s, &wahl, true)?;
@@ -252,6 +268,28 @@ pub fn verkleinert(lesen: impl FnMut(u64, &mut [u8]) -> usize, max_px: u64, max_
 /// EXIF-Ausrichtung eines JPEG im Speicher (1 = normal; siehe
 /// [`verkleinert`]): Bildbetrachter wählt danach den Weg.
 pub fn jpeg_ausrichtung(d: &[u8]) -> u16 {
+    exif(d, exif_ausrichtung).unwrap_or(1)
+}
+
+/// Das kleine Vorschaubild, das Kameras und Handys in den Kopf ihrer JPEG
+/// legen (EXIF, zweites Verzeichnis; meist 160 × 120, nicht gedreht) – selbst
+/// wieder ein JPEG. `d` = Anfang der Datei.
+pub fn exif_vorschau(d: &[u8]) -> Option<&[u8]> {
+    exif(d, |seg| {
+        let t = Tiff::neu(seg)?;
+        let eins = t.u32(4)? as usize;
+        let zwei = t.u32(eins.checked_add(2 + 12 * usize::from(t.u16(eins)?))?)? as usize;
+        if zwei == 0 {
+            return None;
+        }
+        let ab = t.u32(t.eintrag(zwei, 0x0201)? + 8)? as usize;
+        let n = t.u32(t.eintrag(zwei, 0x0202)? + 8)? as usize;
+        t.d.get(ab..ab.checked_add(n)?).filter(|b| b.starts_with(&[0xFF, 0xD8]))
+    })
+}
+
+/// Erstes Ergebnis von `f` über die APP1-Segmente eines JPEG.
+fn exif<'a, T>(d: &'a [u8], f: impl Fn(&'a [u8]) -> Option<T>) -> Option<T> {
     let mut o = 2;
     while o + 4 <= d.len() && d[o] == 0xFF {
         let m = d[o + 1];
@@ -260,13 +298,13 @@ pub fn jpeg_ausrichtung(d: &[u8]) -> u16 {
             break;
         }
         if m == 0xE1
-            && let Some(v) = d.get(o + 4..o + 2 + len).and_then(exif_ausrichtung)
+            && let Some(v) = d.get(o + 4..o + 2 + len).and_then(&f)
         {
-            return v;
+            return Some(v);
         }
         o += 2 + len;
     }
-    1
+    None
 }
 
 /// Breite und Höhe aus dem Dateikopf (ohne zu dekodieren) – um zu grosse
@@ -805,10 +843,17 @@ fn png_strom(s: &mut Strom, teiler: &dyn Fn(u32, u32) -> Option<u32>) -> Result<
     let mut k = PngKopf { w: 0, h: 0, tiefe: 0, typ: 0, interlace: 0, pal: Vec::new(), trns: Vec::new() };
     // Stücke bis zum ersten IDAT
     let rest_idat;
+    let mut erstes = true;
     loop {
         let len = s.be32()? as usize;
         let mut art = [0u8; 4];
         s.lesen_in(&mut art)?;
+        // Z21: IHDR genau einmal und als erstes Stück – ein zweites IHDR
+        // umging die Grössenprüfung der Aufrufer (`masse` liest das erste)
+        if (&art == b"IHDR") != erstes {
+            return Err(Fehler::Format);
+        }
+        erstes = false;
         match &art {
             b"IHDR" => {
                 // immer 13 Byte; die Länge nicht ungeprüft anlegen
@@ -879,9 +924,16 @@ fn png_strom(s: &mut Strom, teiler: &dyn Fn(u32, u32) -> Option<u32>) -> Result<
     if !naechster_gang(&mut gang, &mut zeile, &mut vorher) {
         return Err(Fehler::Format);
     }
+    let entpackt: Result<(), Fehler>;
     {
         let mut senke = |daten: &[u8]| -> Result<(), Fehler> {
             let mut i = 0;
+            // Z21: Bild fertig – nicht weiter entpacken (Megabytes aus Nullen
+            // hinter dem letzten Bildpunkt kosteten am Board Minuten); das
+            // Signal ist ein Fehler, den der Aufrufer bei `fertig` verwirft
+            if fertig && !daten.is_empty() {
+                return Err(Fehler::Format);
+            }
             while i < daten.len() {
                 if fertig {
                     return Ok(());
@@ -950,10 +1002,10 @@ fn png_strom(s: &mut Strom, teiler: &dyn Fn(u32, u32) -> Option<u32>) -> Result<
         }
         let mut bits = Bits { e: idat, puffer: 0, anzahl: 0 };
         let mut aus = StromAusgabe { puf: Vec::with_capacity(4 * FENSTER), gesamt: 0, senke: &mut senke };
-        inflate_kern(&mut bits, &mut aus)?;
-        aus.abgeben(true)?;
+        entpackt = inflate_kern(&mut bits, &mut aus).and_then(|_| aus.abgeben(true));
     }
     if !fertig {
+        entpackt?;
         return Err(Fehler::Format);
     }
     Ok((Rgba { w: ow, h: oh, px, delay: 0 }, (w, h)))
@@ -1007,6 +1059,11 @@ fn gif(d: &[u8]) -> Result<Vec<Rgba>, Fehler> {
     let global = if fl & 0x80 != 0 { tabelle(&mut o, fl)? } else { Vec::new() };
     let mut bild = vec![0u32; (w * h) as usize];
     let mut frames = Vec::new();
+    // Z21: Einzelbilder höchstens bis zu diesem Speicher (jedes ist eine
+    // ganze Leinwand); danach bleibt es bei den bisherigen – ein gültiges
+    // GIF mit hundert Bildern füllte sonst den Heap des Programms
+    let budget = gif_budget();
+    let mut belegt = 0usize;
     let (mut transparent, mut delay, mut entsorgung) = (None::<u8>, 0u32, 0u8);
     while o < d.len() {
         match d[o] {
@@ -1014,9 +1071,11 @@ fn gif(d: &[u8]) -> Result<Vec<Rgba>, Fehler> {
                 let art = *d.get(o + 1).ok_or(Fehler::Format)?;
                 o += 2;
                 if art == 0xF9 && d.get(o) == Some(&4) {
-                    let f = d[o + 1];
+                    // Z21: geprüft – die Datei kann hier enden (Download abgebrochen)
+                    let f = *d.get(o + 1).ok_or(Fehler::Format)?;
                     delay = u16le(d, o + 2)?;
-                    transparent = (f & 1 != 0).then(|| d[o + 4]);
+                    let t = *d.get(o + 4).ok_or(Fehler::Format)?;
+                    transparent = (f & 1 != 0).then_some(t);
                     entsorgung = (f >> 2) & 7;
                 }
                 while let Some(&n) = d.get(o) {
@@ -1043,15 +1102,22 @@ fn gif(d: &[u8]) -> Result<Vec<Rgba>, Fehler> {
                     daten.extend_from_slice(d.get(o..o + n as usize).ok_or(Fehler::Format)?);
                     o += n as usize;
                 }
-                let idx = lzw(&daten, min_code, (fw * fh) as usize)?;
-                let vorher = bild.clone();
+                // Z21: nur der Teil auf der Leinwand zählt (ein Einzelbild
+                // 65535×65535 in einer 1×1-Leinwand: Gigabytes und 10^9 Schritte)
+                let fw_sicht = fw.min(w.saturating_sub(fx));
+                let fh_sicht = fh.min(h.saturating_sub(fy));
+                let idx = lzw(&daten, min_code, fw as usize * fh_sicht as usize)?;
+                let vorher = if entsorgung == 3 { Some(bild.clone()) } else { None };
                 let zeilen: Vec<u32> = if lf & 0x40 != 0 {
                     (0..fh).step_by(8).chain((4..fh).step_by(8)).chain((2..fh).step_by(4)).chain((1..fh).step_by(2)).collect()
                 } else {
                     (0..fh).collect()
                 };
                 for (zi, &yy) in zeilen.iter().enumerate() {
-                    for xx in 0..fw {
+                    if yy >= fh_sicht {
+                        continue;
+                    }
+                    for xx in 0..fw_sicht {
                         let Some(&i) = idx.get(zi * fw as usize + xx as usize) else { continue };
                         if Some(i) == transparent {
                             continue;
@@ -1063,6 +1129,10 @@ fn gif(d: &[u8]) -> Result<Vec<Rgba>, Fehler> {
                     }
                 }
                 frames.push(Rgba { w, h, px: bild.clone(), delay });
+                belegt += bild.len() * 4;
+                if belegt.saturating_add(bild.len() * 4) > budget {
+                    break;
+                }
                 match entsorgung {
                     2 => {
                         for yy in fy..(fy + fh).min(h) {
@@ -1071,7 +1141,11 @@ fn gif(d: &[u8]) -> Result<Vec<Rgba>, Fehler> {
                             }
                         }
                     }
-                    3 => bild = vorher,
+                    3 => {
+                        if let Some(v) = vorher {
+                            bild = v;
+                        }
+                    }
                     _ => {}
                 }
                 transparent = None;
@@ -1079,6 +1153,8 @@ fn gif(d: &[u8]) -> Result<Vec<Rgba>, Fehler> {
                 entsorgung = 0;
             }
             0x3B => break,
+            // Z21: Füllbytes am Ende: die schon gelesenen Bilder gelten
+            _ if !frames.is_empty() => break,
             _ => return Err(Fehler::Format),
         }
     }
@@ -1086,6 +1162,15 @@ fn gif(d: &[u8]) -> Result<Vec<Rgba>, Fehler> {
         return Err(Fehler::Format);
     }
     Ok(frames)
+}
+
+/// Z21: Speicher für alle Einzelbilder eines GIF zusammen: ein Drittel des
+/// freien Programmspeichers, höchstens 32 MB (am PC ohne Angabe: 32 MB).
+/// Z21: höchstens so viele Scans je progressivem JPEG (übliche Dateien: 6–12).
+const MAX_SCANS: u32 = 100;
+
+fn gif_budget() -> usize {
+    kern::sys::programm_speicher_frei().map_or(32 << 20, |f| (f as usize / 3).min(32 << 20))
 }
 
 fn lzw(d: &[u8], min: u32, max: usize) -> Result<Vec<u8>, Fehler> {
@@ -1102,7 +1187,8 @@ fn lzw(d: &[u8], min: u32, max: usize) -> Result<Vec<u8>, Fehler> {
         laenge[i as usize] = 1;
     }
     let (mut groesse, mut naechster, mut alt) = (min + 1, clear + 2, None::<u32>);
-    let mut out = Vec::with_capacity(max);
+    // Z21: nicht vorab nach dem Kopf reservieren (der kann lügen)
+    let mut out = Vec::with_capacity(max.min(d.len().saturating_mul(4)).min(1 << 20));
     let (mut puffer, mut bits, mut pos) = (0u32, 0u32, 0usize);
     let mut tmp = Vec::new();
     loop {
@@ -1407,6 +1493,54 @@ fn idct_n(k: &[i32; 64], n: usize, out: &mut [u8; 64]) {
     }
 }
 
+/// Ein Baseline-Block der Komponente `k` an Blockstelle (`bx`, `by`):
+/// Huffman, dequantisieren, IDCT auf n×n, in die Ebene schreiben.
+#[allow(clippy::too_many_arguments)]
+fn baseline_block(b: &mut JBits, k: &mut Komp, dc: &JHuff, ac: &JHuff, q: &[i32; 64], n: usize, bx: usize, by: usize) -> Result<(), Fehler> {
+    let mut koeff = [0i32; 64];
+    let t = u32::from(b.huff(dc)?);
+    // DC-Klasse höchstens 16 (kaputte Tabelle)
+    if t > 16 {
+        return Err(Fehler::Format);
+    }
+    let diff = JBits::erweitern(b.bits(t), t);
+    k.pred = k.pred.wrapping_add(diff);
+    koeff[0] = k.pred.wrapping_mul(q[0]);
+    let mut i = 1;
+    while i < 64 {
+        let rs = b.huff(ac)?;
+        let (r, t) = (usize::from(rs >> 4), u32::from(rs & 15));
+        if t == 0 {
+            if r == 15 {
+                i += 16;
+                continue;
+            }
+            break;
+        }
+        i += r;
+        if i > 63 {
+            break;
+        }
+        let z = ZIGZAG[i];
+        let v = JBits::erweitern(b.bits(t), t);
+        // nur die gebrauchten Frequenzen dequantisieren
+        if z / 8 < n && z % 8 < n {
+            koeff[z] = v.wrapping_mul(q[z]);
+        }
+        i += 1;
+    }
+    let mut blk = [0u8; 64];
+    idct_n(&koeff, n, &mut blk);
+    let (x0, y0) = (bx * n, by * n);
+    for yy in 0..n {
+        let a = (y0 + yy) * k.breite + x0;
+        if let Some(z) = k.ebene.get_mut(a..a + n) {
+            z.copy_from_slice(&blk[yy * n..yy * n + n]);
+        }
+    }
+    Ok(())
+}
+
 struct Komp {
     id: u8,
     h: u32,
@@ -1485,15 +1619,29 @@ fn jpeg_strom(s: &mut Strom, teiler: TeilerWahl, drehen: bool) -> Result<JpegErg
     let mut ac: [JHuff; 4] = Default::default();
     let mut komp: Vec<Komp> = Vec::new();
     let (mut w, mut h, mut restart) = (0u32, 0u32, 0u32);
-    let mut adobe_rgb = false;
+    // Farbumwandlung laut Adobe-Marker (0: RGB bzw. CMYK, 1: YCbCr, 2: YCCK)
+    let mut adobe: Option<u8> = None;
     let mut ausrichtung = 1u16;
     let mut progressiv = false;
     let mut f = 1u32;
     let mut n = 8usize;
     let mut koeff_bereit = false;
+    // Z21: Zahl der Scans (progressiv höchstens MAX_SCANS)
+    let mut scans = 0u32;
+    // Z21: Baseline in mehreren Scans (je Komponente einer): Ebenen angelegt,
+    // welche Komponenten schon dekodiert sind
+    let mut ebenen_bereit = false;
+    let mut komp_fertig: Vec<bool> = Vec::new();
     loop {
         // Marker: FF (Füllbytes FF) m
-        if s.byte().ok_or(Fehler::Format)? != 0xFF {
+        let Some(b) = s.byte() else {
+            // Z21: progressiv ohne Ende (abgeschnitten): zeigen, was da ist
+            if (progressiv && koeff_bereit) || (!progressiv && ebenen_bereit) {
+                break;
+            }
+            return Err(Fehler::Format);
+        };
+        if b != 0xFF {
             return Err(Fehler::Format);
         }
         let mut m = s.byte().ok_or(Fehler::Format)?;
@@ -1535,6 +1683,12 @@ fn jpeg_strom(s: &mut Strom, teiler: TeilerWahl, drehen: bool) -> Result<JpegErg
                 }
             }
             0xC0..=0xC2 => {
+                // Z21: nur ein Bildkopf – ein zweiter umging die Grössenprüfung
+                // (`masse` liest den ersten) und liess progressive Daten zu
+                // einem anderen Kopf passen (Indexfehler)
+                if !komp.is_empty() {
+                    return Err(Fehler::Format);
+                }
                 if byte(0)? != 8 {
                     return Err(Fehler::NichtUnterstuetzt);
                 }
@@ -1591,11 +1745,21 @@ fn jpeg_strom(s: &mut Strom, teiler: TeilerWahl, drehen: bool) -> Result<JpegErg
                 }
             }
             0xDD => restart = u32::from(u16::from_be_bytes([byte(0)?, byte(1)?])),
-            0xEE => adobe_rgb = seg.len() >= 12 && seg.starts_with(b"Adobe") && seg[11] == 0,
+            0xEE => {
+                if seg.len() >= 12 && seg.starts_with(b"Adobe") {
+                    adobe = Some(seg[11]);
+                }
+            }
             0xE1 => ausrichtung = exif_ausrichtung(&seg).unwrap_or(ausrichtung),
             0xDA => {
                 if w == 0 || h == 0 || komp.is_empty() || w > 65535 || h > 65535 {
                     return Err(Fehler::Format);
+                }
+                // Z21: jeder Scan besucht alle Blöcke – 100 000 leere Scans
+                // in 1 MB liefen Stunden; danach gilt, was da ist
+                scans += 1;
+                if progressiv && koeff_bereit && scans > MAX_SCANS {
+                    break;
                 }
                 let zahl = usize::from(byte(0)?);
                 let mut im_scan = Vec::new();
@@ -1683,76 +1847,83 @@ fn jpeg_strom(s: &mut Strom, teiler: TeilerWahl, drehen: bool) -> Result<JpegErg
                     continue;
                 }
                 // Baseline: Block für Block dekodieren und gleich verkleinert
-                // in die Ebenen schreiben
-                for k in komp.iter_mut() {
-                    k.breite = (mx * k.h) as usize * n;
-                    k.ebene = vec![0; k.breite * (my * k.v) as usize * n];
+                // in die Ebenen schreiben. Z21: nur die Komponenten dieses
+                // Scans – ein Scan mit einer Komponente ist nicht verschachtelt
+                // (eigenes Blockraster, z. B. Graustufen mit Abtastung 2×2),
+                // weitere Komponenten folgen in eigenen Scans
+                if !ebenen_bereit {
+                    for k in komp.iter_mut() {
+                        k.breite = (mx * k.h) as usize * n;
+                        k.ebene = vec![0; k.breite * (my * k.v) as usize * n];
+                    }
+                    komp_fertig = vec![false; komp.len()];
+                    ebenen_bereit = true;
+                }
+                if im_scan.is_empty() {
+                    return Err(Fehler::Format);
+                }
+                for &ki in &im_scan {
+                    komp[ki].pred = 0;
                 }
                 let mut b = JBits::neu(s);
                 let mut zaehler = 0u32;
-                let mut blk = [0u8; 64];
-                for my_i in 0..my {
-                    for mx_i in 0..mx {
-                        if restart > 0 && zaehler > 0 && zaehler % restart == 0 {
-                            b.neu_ausrichten();
-                            for k in komp.iter_mut() {
+                if im_scan.len() == 1 {
+                    let ki = im_scan[0];
+                    let k = &mut komp[ki];
+                    let bw = (w * k.h).div_ceil(hmax).div_ceil(8) as usize;
+                    let bh = (h * k.v).div_ceil(vmax).div_ceil(8) as usize;
+                    let (tdc, tac, tq) = (&dc[k.dc], &ac[k.ac], &q[k.q]);
+                    for by in 0..bh {
+                        for bx in 0..bw {
+                            if restart > 0 && zaehler > 0 && zaehler % restart == 0 {
+                                b.neu_ausrichten();
                                 k.pred = 0;
                             }
+                            zaehler += 1;
+                            baseline_block(&mut b, k, tdc, tac, tq, n, bx, by)?;
                         }
-                        zaehler += 1;
-                        for k in komp.iter_mut() {
-                            for by in 0..k.v {
-                                for bx in 0..k.h {
-                                    let mut koeff = [0i32; 64];
-                                    let t = u32::from(b.huff(&dc[k.dc])?);
-                                    // DC-Klasse höchstens 16 (kaputte Tabelle)
-                                    if t > 16 {
-                                        return Err(Fehler::Format);
-                                    }
-                                    let diff = JBits::erweitern(b.bits(t), t);
-                                    k.pred = k.pred.wrapping_add(diff);
-                                    koeff[0] = k.pred.wrapping_mul(q[k.q][0]);
-                                    let mut i = 1;
-                                    while i < 64 {
-                                        let rs = b.huff(&ac[k.ac])?;
-                                        let (r, t) = (usize::from(rs >> 4), u32::from(rs & 15));
-                                        if t == 0 {
-                                            if r == 15 {
-                                                i += 16;
-                                                continue;
-                                            }
-                                            break;
-                                        }
-                                        i += r;
-                                        if i > 63 {
-                                            break;
-                                        }
-                                        let z = ZIGZAG[i];
-                                        let v = JBits::erweitern(b.bits(t), t);
-                                        // nur die gebrauchten Frequenzen dequantisieren
-                                        if z / 8 < n && z % 8 < n {
-                                            koeff[z] = v.wrapping_mul(q[k.q][z]);
-                                        }
-                                        i += 1;
-                                    }
-                                    idct_n(&koeff, n, &mut blk);
-                                    let x0 = (mx_i * k.h + bx) as usize * n;
-                                    let y0 = (my_i * k.v + by) as usize * n;
-                                    for yy in 0..n {
-                                        let a = (y0 + yy) * k.breite + x0;
-                                        k.ebene[a..a + n].copy_from_slice(&blk[yy * n..yy * n + n]);
+                    }
+                } else {
+                    for my_i in 0..my {
+                        for mx_i in 0..mx {
+                            if restart > 0 && zaehler > 0 && zaehler % restart == 0 {
+                                b.neu_ausrichten();
+                                for &ki in &im_scan {
+                                    komp[ki].pred = 0;
+                                }
+                            }
+                            zaehler += 1;
+                            for &ki in &im_scan {
+                                let k = &mut komp[ki];
+                                let (tdc, tac, tq) = (&dc[k.dc], &ac[k.ac], &q[k.q]);
+                                for by in 0..k.v {
+                                    for bx in 0..k.h {
+                                        let (x, y) = ((mx_i * k.h + bx) as usize, (my_i * k.v + by) as usize);
+                                        baseline_block(&mut b, k, tdc, tac, tq, n, x, y)?;
                                     }
                                 }
                             }
                         }
                     }
                 }
-                let (ws, hs) = (w.div_ceil(f), h.div_ceil(f));
-                let bild = farbe(&komp, ws, hs, adobe_rgb, if drehen { ausrichtung } else { 1 });
-                return Ok((bild, (w, h), f));
+                for &ki in &im_scan {
+                    komp_fertig[ki] = true;
+                }
+                if komp_fertig.iter().all(|&f| f) {
+                    let (ws, hs) = (w.div_ceil(f), h.div_ceil(f));
+                    let bild = farbe(&komp, ws, hs, adobe, if drehen { ausrichtung } else { 1 });
+                    return Ok((bild, (w, h), f));
+                }
+                b.zum_marker();
+                continue;
             }
             _ => {}
         }
+    }
+    // Z21: Baseline, deren weitere Scans fehlen: zeigen, was da ist
+    if !progressiv && ebenen_bereit {
+        let (ws, hs) = (w.div_ceil(f), h.div_ceil(f));
+        return Ok((farbe(&komp, ws, hs, adobe, if drehen { ausrichtung } else { 1 }), (w, h), f));
     }
     if !progressiv || !koeff_bereit {
         return Err(Fehler::Format);
@@ -1784,7 +1955,7 @@ fn jpeg_strom(s: &mut Strom, teiler: TeilerWahl, drehen: bool) -> Result<JpegErg
         k.werte = Vec::new();
     }
     let (ws, hs) = (w.div_ceil(f), h.div_ceil(f));
-    Ok((farbe(&komp, ws, hs, adobe_rgb, if drehen { ausrichtung } else { 1 }), (w, h), f))
+    Ok((farbe(&komp, ws, hs, adobe, if drehen { ausrichtung } else { 1 }), (w, h), f))
 }
 
 /// Parameter eines progressiven Scans (Spektralauswahl Ss..Se,
@@ -1909,24 +2080,55 @@ fn prog_block(b: &mut JBits, blk: &mut Block, s: &ScanProg, dc: &JHuff, ac: &JHu
 /// EXIF-Ausrichtung (Tag 0x0112) aus einem APP1-Segment: 1 = normal,
 /// 3 = 180°, 6 = 90° im Uhrzeigersinn, 8 = 90° dagegen, 2/4/5/7 gespiegelt.
 fn exif_ausrichtung(seg: &[u8]) -> Option<u16> {
-    let t = seg.strip_prefix(b"Exif\0\0")?;
-    let le = match t.get(..2)? {
-        b"II" => true,
-        b"MM" => false,
-        _ => return None,
-    };
-    let u16_ = |o: usize| t.get(o..o + 2).map(|b| if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) });
-    let u32_ = |o: usize| t.get(o..o + 4).map(|b| if le { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) });
-    let ifd = u32_(4)? as usize;
-    let anzahl = usize::from(u16_(ifd)?);
-    for i in 0..anzahl.min(200) {
-        let e = ifd + 2 + 12 * i;
-        if u16_(e)? == 0x0112 {
-            let v = u16_(e + 8)?;
-            return (1..=8).contains(&v).then_some(v);
-        }
+    let t = Tiff::neu(seg)?;
+    let v = t.u16(t.eintrag(t.u32(4)? as usize, 0x0112)? + 8)?;
+    (1..=8).contains(&v).then_some(v)
+}
+
+/// Daten eines EXIF-Segments (Stellen zählen ab hier).
+struct Tiff<'a> {
+    d: &'a [u8],
+    le: bool,
+}
+
+impl<'a> Tiff<'a> {
+    fn neu(seg: &'a [u8]) -> Option<Tiff<'a>> {
+        let d = seg.strip_prefix(b"Exif\0\0")?;
+        let le = match d.get(..2)? {
+            b"II" => true,
+            b"MM" => false,
+            _ => return None,
+        };
+        Some(Tiff { d, le })
     }
-    None
+    fn u16(&self, o: usize) -> Option<u16> {
+        let b = self.d.get(o..o.checked_add(2)?)?;
+        Some(if self.le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) })
+    }
+    fn u32(&self, o: usize) -> Option<u32> {
+        let b = self.d.get(o..o.checked_add(4)?)?;
+        Some(if self.le { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) })
+    }
+    /// Stelle des Eintrags `was` im Verzeichnis bei `ifd`.
+    fn eintrag(&self, ifd: usize, was: u16) -> Option<usize> {
+        let n = usize::from(self.u16(ifd)?).min(200);
+        (0..n).map(|i| ifd + 2 + 12 * i).find(|&e| self.u16(e) == Some(was))
+    }
+}
+
+/// Bild nach der EXIF-Ausrichtung `o` drehen (siehe [`jpeg_ausrichtung`]).
+pub fn drehen(b: Rgba, o: u16) -> Rgba {
+    if !(2..=8).contains(&o) {
+        return b;
+    }
+    let (w, h) = (b.w as usize, b.h as usize);
+    let (nw, nh) = if o >= 5 { (h, w) } else { (w, h) };
+    let mut px = vec![0u32; w * h];
+    for (i, &p) in b.px.iter().enumerate().take(w * h) {
+        let (x, y) = gedreht(i % w, i / w, w, h, o);
+        px[y * nw + x] = p;
+    }
+    Rgba { w: nw as u32, h: nh as u32, px, ..b }
 }
 
 /// Zielpunkt eines Bildpunkts (x, y) eines w×h-Bildes nach der
@@ -1948,7 +2150,12 @@ fn gedreht(x: usize, y: usize, w: usize, h: usize, o: u16) -> (usize, usize) {
 /// Ebenen hochrechnen (unterabgetastete Komponenten zentriert-bilinear wie
 /// libjpegs „fancy upsampling“), in RGB umwandeln und gleich nach der
 /// EXIF-Ausrichtung `o` ablegen (kein zweiter Bildpuffer).
-fn farbe(komp: &[Komp], w: u32, h: u32, adobe_rgb: bool, o: u16) -> Rgba {
+fn farbe(komp: &[Komp], w: u32, h: u32, adobe: Option<u8>, o: u16) -> Rgba {
+    let adobe_rgb = adobe == Some(0);
+    // Z21: vier Komponenten – CMYK (Adobe 0) bzw. YCCK (Adobe 2), von Adobe
+    // invertiert gespeichert; K wurde vorher übergangen (falsche Farben).
+    // Ohne Marker bleibt die vierte Komponente unbeachtet (wie libjpeg/stb).
+    let mit_k = komp.len() == 4 && matches!(adobe, Some(0 | 2));
     let hmax = komp.iter().map(|k| k.h).max().unwrap_or(1);
     let vmax = komp.iter().map(|k| k.v).max().unwrap_or(1);
     let mut px = vec![0u32; (w * h) as usize];
@@ -1985,12 +2192,20 @@ fn farbe(komp: &[Komp], w: u32, h: u32, adobe_rgb: bool, o: u16) -> Rgba {
         for x in 0..w {
             let c = if komp.len() >= 3 {
                 let (yy, cb, cr) = (probe(0, x, y), probe(1, x, y) - 128, probe(2, x, y) - 128);
-                if adobe_rgb {
-                    argb(255, yy as u32, (cb + 128) as u32, (cr + 128) as u32)
+                let (r, g, bl) = if adobe_rgb {
+                    (yy.clamp(0, 255) as u32, (cb + 128).clamp(0, 255) as u32, (cr + 128).clamp(0, 255) as u32)
                 } else {
                     let r = u32::from(runden_u8(yy as f32 + 1.402 * cr as f32));
                     let g = u32::from(runden_u8(yy as f32 - 0.344_136 * cb as f32 - 0.714_136 * cr as f32));
                     let bl = u32::from(runden_u8(yy as f32 + 1.772 * cb as f32));
+                    (r, g, bl)
+                };
+                if mit_k {
+                    let k = probe(3, x, y).clamp(0, 255) as u32;
+                    // CMYK: gespeichert ist 255−C usw.; YCCK: Umwandlung ergibt C, M, Y
+                    let (r, g, bl) = if adobe_rgb { (r, g, bl) } else { (255 - r, 255 - g, 255 - bl) };
+                    argb(255, (r * k + 127) / 255, (g * k + 127) / 255, (bl * k + 127) / 255)
+                } else {
                     argb(255, r, g, bl)
                 }
             } else {

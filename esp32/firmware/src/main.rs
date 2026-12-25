@@ -25,7 +25,7 @@ use pudding_core::app::{FrameData, Perf};
 use pudding_core::audio::Synth;
 use pudding_core::gfx::hex;
 use pudding_core::input::{Input, panel_to_raster};
-use pudding_core::present::FramePacer;
+use pudding_core::present::{FramePacer, Geaendert};
 use pudding_fw::board::{BATTERY, BUTTONS_ENABLED, I2C_PORT, I2C_SCL, I2C_SDA, LCD_H, LCD_W, PANEL_HZ};
 use pudding_fw::display::{DirectTrace, Display};
 use pudding_fw::pipeline::{Frame, FrameStats, Pipeline};
@@ -92,6 +92,10 @@ const AUTOPILOT: Option<&str> = option_env!("ESP32OS_AUTOPILOT");
 /// Abbilder ohne die Einstellungen des Desktops).
 const DREHEN: &str = "gedreht";
 
+/// NVS-Schlüssel: Sprache der Spiele (1 = Deutsch), geschrieben vom Desktop
+/// beim Wechsel in ein Spiel (Z146).
+const SPRACHE: &str = "sprache";
+
 /// NVS-Schlüssel: Autopilot-Zeit beim Wechsel in ein Spiel (Extremtest).
 const AP_WEITER: &str = "ap_weiter";
 
@@ -117,6 +121,16 @@ fn abbild_kennung() -> [u8; 8] {
     k.copy_from_slice(&d.app_elf_sha256[..8]);
     k
 }
+/// Z98: Glättet die Ausgabe schräge Kanten? Nur beim Verdoppeln (Waveshare),
+/// und nicht die Pixelschrift des Stils „KolibriOS“.
+fn glaettet() -> bool {
+    cfg!(not(feature = "guition")) && !kern::thema::oldschool()
+}
+/// Bis zu dieser Fläche (ein Fünftel des Bilds) sofort, sonst erst, wenn sich
+/// so lange nichts mehr bewegt hat.
+const SOFORT_GLATT: usize = 640 * 360 / 5;
+const GLAETTEN_NACH_US: i64 = 120_000;
+
 const MESSLAUF: bool = option_env!("KONSOLE_AUTOPILOT").is_some() || option_env!("KONSOLE_RUNDGANG").is_some();
 
 fn main() {
@@ -237,6 +251,7 @@ fn main() {
         panic!("ESP32OS_DEFEKT: absichtlich defektes Programm");
     }
     if !slots::hier(ziel) {
+        pudding_fw::daten::vor_dem_wechsel();
         if let Some(n) = nvs.as_deref() {
             n.schreiben(start::START_SCHLUESSEL, &[ziel.als_u8()]);
         }
@@ -334,6 +349,8 @@ fn main() {
         // Test-Build (A5): Testtöne für den Musikplayer auf die SD-Karte
         #[cfg(esp32os_musik_test)]
         pudding_fw::speicher::musik_testdaten();
+        #[cfg(esp32os_cover_test)]
+        pudding_fw::speicher::cover_testdaten();
         // Test-Build (Z1): Test-PDFs für den PDF-Betrachter auf die SD-Karte
         #[cfg(esp32os_pdf_test)]
         pudding_fw::speicher::pdf_testdaten();
@@ -360,6 +377,24 @@ fn main() {
         if option_env!("ESP32OS_NETSURF_RESTE").is_some() {
             pudding_fw::speicher::netsurf_testreste_loeschen();
         }
+        // Test-Build Z77 (nur mit Sicherung der Partition `daten`): pausenlos
+        // eine eigene Datei speichern, während der PC das Board zu
+        // zufälligen Zeiten zurücksetzt (werkzeuge/board/reset_lauf.py)
+        if option_env!("ESP32OS_SCHREIBLAST").is_some() {
+            const DATEI: &str = "/sys/schreiblast.ini";
+            let stand = kolibri::libini::lesen(DATEI, "test", "n").and_then(|n| n.trim().parse::<u32>().ok());
+            log::warn!("Schreiblast: Stand {stand:?}, Einrichtung {}", desktop::konfig::einrichtung_fertig());
+            let _ = std::thread::Builder::new().stack_size(32 * 1024).spawn(move || {
+                for n in stand.unwrap_or(0) + 1.. {
+                    // kurz Luft, sonst kommt der Start nicht an die Sperren
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    let ok = kolibri::libini::schreiben(DATEI, "test", "n", &n.to_string());
+                    if n % 10 == 0 || !ok {
+                        log::info!("Schreiblast: {n} {ok}");
+                    }
+                }
+            });
+        }
         // Test-Build V2: Stromausfall beim Speichern der Einstellungen
         if option_env!("ESP32OS_STROMAUSFALL").is_some() {
             pudding_fw::stromtest::lauf(desktop::konfig::DATEI);
@@ -369,6 +404,21 @@ fn main() {
             let r = kern::datei::loeschen(desktop::konfig::DATEI);
             log::warn!("ESP32OS_ERSTEINRICHTUNG: Einstellungen gelöscht (Code {r})");
         }
+        // Z77: Uhrzeit alle 10 min ins NVS statt in die Einstellungsdatei
+        desktop::konfig::uhr_ablage_setzen((
+            |t| {
+                use konsole::start::Speicher;
+                pudding_fw::store::Nvs::open().is_ok_and(|n| {
+                    n.schreiben("uhr", &t.to_le_bytes());
+                    n.lesen("uhr").is_some_and(|v| v == t.to_le_bytes())
+                })
+            },
+            || {
+                use konsole::start::Speicher;
+                let v = pudding_fw::store::Nvs::open().ok()?.lesen("uhr")?;
+                Some(i64::from_le_bytes(v.get(..8)?.try_into().ok()?))
+            },
+        ));
         // Sprache und Tastaturlayout (Auftrag 12.1) vor dem ersten Text laden
         desktop::konfig::laden();
         desktop::konfig::browser_beim_start_uebernehmen();
@@ -487,6 +537,8 @@ fn main() {
             spiel: |id| {
                 if let Ok(n) = store::Nvs::open() {
                     n.schreiben(start::START_SCHLUESSEL, &[id]);
+                    // Z146: die Spiele sprechen die Sprache des Desktops
+                    n.schreiben(SPRACHE, &[u8::from(kern::sprache::aktuell() == kern::sprache::Sprache::Deutsch)]);
                     // Extremtest: Autopilot-Zeit merken, nach der Rückkehr
                     // aus dem Spiel geht es am Wiederaufsetzpunkt weiter
                     if AUTOPILOT.is_some() {
@@ -499,8 +551,14 @@ fn main() {
             },
         });
     }
+    // Der Desktop hat sie beim Wechsel ins Spiel gemerkt (Einstellungen liest
+    // dieser Start nicht)
+    pudding_core::sprache::deutsch_setzen(nvs.as_ref().and_then(|n| n.lesen(SPRACHE)).is_some_and(|v| v == [1]));
     let spielstand = if ziel == SpielId::Wuerfelwelt {
-        pudding_fw::daten::einbinden().then(|| std::fs::read(WELT_DATEI).ok()).flatten()
+        // Z21: die Datei oder ihre Sicherung, je nachdem, welche lesbar ist
+        pudding_fw::daten::einbinden()
+            .then(|| kern::sicher::lesen(std::path::Path::new(WELT_DATEI), wuerfelwelt::stand_gueltig))
+            .flatten()
     } else {
         nvs.as_ref().and_then(|n| n.lesen(ziel.nvs_schluessel()))
     };
@@ -537,6 +595,10 @@ fn main() {
             None
         }
     };
+    // Z163: Fühler für das Wetter, wenn einer am Bus hängt
+    if desktop_start {
+        pudding_fw::sht3x::starten(&bus);
+    }
 
     #[cfg(all(feature = "waveshare-lcd-x", not(any(feature = "doom", feature = "quake"))))]
     if desktop_start
@@ -706,6 +768,40 @@ fn main() {
             // Q2.2: wo kein Fenster liegt, zeigt der Kern seinen Hintergrund –
             // am Board die Startfarbe statt Hellblau (0x3A6EA5)
             kern::fenster::mit_welt(|w| w.hintergrund = desktop::shell::START_GRUND);
+            // Entwicklung (Z51): `ESP32OS_SPERRE_TEST=1` – Sperrbildschirm mit
+            // Always-on nur in diesem Build (nicht gespeichert; die
+            // Einstellungen des Nutzers bleiben unverändert)
+            // Z47: LoRa-Bus der Stiftleiste anmelden (Pins erst, wenn die
+            // Meshtastic-App ihn öffnet)
+            if let Some(p) = pudding_fw::board::LORA {
+                desktop::sx1262::bus_setzen(Box::new(pudding_fw::lora::Stiftleiste::neu(p)));
+            }
+            // Entwicklung (Z61): fester Schlüssel für „Dateien über WLAN“
+            if option_env!("ESP32OS_DATEISERVER_TEST").is_some() {
+                desktop::dateiserver::FESTER_SCHLUESSEL.store(true, Ordering::Relaxed);
+                log::info!("Dateiserver: Testbuild, fester Schlüssel");
+            }
+            // Z63: Schach-Szene ändert keine Einstellungen
+            if option_env!("ESP32OS_SCHACH_TEST").is_some() {
+                desktop::schach::OHNE_SPEICHERN.store(true, Ordering::Relaxed);
+                log::info!("Schach: Testbuild, ohne Speichern");
+            }
+            // Z72: leiser Testbuild für Ton-Szenen (nicht gespeichert)
+            if let Some(v) = option_env!("ESP32OS_LAUTSTAERKE").and_then(|s| s.parse::<u8>().ok()) {
+                desktop::konfig::LAUTSTAERKE.store(v.min(10), Ordering::Relaxed);
+                log::info!("Ton: Testbuild, Lautstärke {v}");
+            }
+            // Z67: Sperre nach Zeit im Testbuild (nicht gespeichert)
+            if let Some(s) = option_env!("ESP32OS_SPERREN_NACH_S").and_then(|s| s.parse::<u32>().ok()) {
+                desktop::sperre::SPERREN_NACH.store(s, Ordering::Relaxed);
+                log::info!("Sperre: Testbuild, sperren nach {s} s");
+            }
+            if let Some(m) = option_env!("ESP32OS_SPERRE_TEST") {
+                // „fotos“: Bilderrahmen (Z79)
+                let fotos = if m == "fotos" { desktop::sperre::FOTOS } else { 0 };
+                desktop::sperre::MODUS.store(desktop::sperre::SPERRE_AN | desktop::sperre::ALWAYS_ON | fotos, Ordering::Relaxed);
+                log::info!("Sperre: Testbuild, Sperrbildschirm mit Always-on");
+            }
             if let Err(e) = kern::skin::anwenden(kern::skin::STANDARD, 2) {
                 log::error!("Skin: {e}");
             }
@@ -725,6 +821,16 @@ fn main() {
                     let (titel, text) = desktop::shell::spieldaten_hinweis(id, true);
                     desktop::shell::melden(titel, &text);
                 }
+            }
+            // Z21: Einstellungsspeicher neu angelegt → Hinweis statt still
+            if store::neu_angelegt() {
+                desktop::shell::melden(
+                    kern::sprache::t("Settings reset", "Einstellungen zurückgesetzt"),
+                    kern::sprache::t(
+                        "The settings memory was full or in an old format and had to be reset. Wi-Fi networks, settings and game progress have to be set up again.",
+                        "Der Einstellungsspeicher war voll oder in einem alten Format und musste neu angelegt werden. WLAN-Netze, Einstellungen und Spielstände müssen neu eingerichtet werden.",
+                    ),
+                );
             }
             if let Some((name, grund)) = &absturz {
                 log::warn!("Letzter Neustart nach Absturz von „{name}“: {grund}");
@@ -788,7 +894,14 @@ fn main() {
             {
                 n.schreiben(desktop::shell::SPIEL_FEHLER_SCHLUESSEL, &[ziel.als_u8()]);
             }
-            slots::umschalten(SpielId::Konsole);
+            // Z21: ohne ESP32-OS-Platz käme nach dem Neustart wieder dieses
+            // Spiel – mit demselben Fehler, in einer Neustart-Schleife
+            if !slots::umschalten(SpielId::Konsole) && !slots::hier(SpielId::Konsole) {
+                log::error!("Kein ESP32-OS-Platz zum Zurückkehren – das Board bleibt stehen");
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(3600));
+                }
+            }
             // SAFETY: Neustart in den Desktop; der Merker steht im NVS.
             unsafe { esp_idf_svc::sys::esp_restart() };
             #[allow(unreachable_code)]
@@ -862,11 +975,19 @@ fn main() {
     let mut drawing = FrameData::new();
     let mut naechstes = FrameData::new();
     let mut stats = FrameStats::default();
-    // Geänderte Zeilen der letzten Bilder (O1): Die Anzeige hat FB_COUNT
+    // Was sich in den letzten Bildern geändert hat (O1): Die Anzeige hat FB_COUNT
     // Bildspeicher reihum – ein Speicher hält das Bild von vor FB_COUNT
     // Bildern. Ausgegeben werden nur Streifen, die sich seither geändert
     // haben (Vereinigung über die letzten FB_COUNT Bilder); None = alles.
-    let mut zeilen_verlauf: [Option<(usize, usize)>; pudding_fw::display::FB_COUNT] = [None; pudding_fw::display::FB_COUNT];
+    // Jeder Bildspeicher bekommt zuerst einmal das ganze Bild.
+    let mut ganze_bilder = pudding_fw::display::FB_COUNT;
+    // Z98: Auf dem Waveshare (×2) glättet die Ausgabe schräge Kanten – kleine
+    // Änderungen sofort; was sich gross bewegt, kommt erst hart (schnell) und
+    // wird nachgeglättet, wenn das Bild zur Ruhe kommt. `hart` = wo das noch
+    // aussteht.
+    let mut hart = Geaendert::nichts();
+    let mut bewegt_um = 0i64;
+    let mut verlauf: [Option<Geaendert>; pudding_fw::display::FB_COUNT] = [None; pudding_fw::display::FB_COUNT];
     let mut desktop_log = hw::now_us();
     let mut direkt_fenster_gesehen = false;
     let mut direkt_flip = None;
@@ -937,12 +1058,10 @@ fn main() {
             }
             // Autopilot-Builds: nur die eingespielten Berührungen zählen
             if AUTOPILOT.is_none() {
-                let mut i = 0;
-                for p in roh.into_iter().flatten() {
-                    if let Some(slot) = input.touch.get_mut(i) {
-                        *slot = Some(panel_to_raster(p, LCD_W as u16, LCD_H as u16, flip, raster));
-                        i += 1;
-                    }
+                // Platz für Platz (Z21, Z129): Rückt der zweite Finger auf,
+                // wenn der erste loslässt, sieht es aus wie ein Sprung
+                for (slot, p) in input.touch.iter_mut().zip(roh) {
+                    *slot = p.map(|p| panel_to_raster(p, LCD_W as u16, LCD_H as u16, flip, raster));
                 }
             }
         }
@@ -997,6 +1116,7 @@ fn main() {
                     log::info!("Bildschirmschoner: vom Programm geweckt");
                 }
                 schoner_dunkel = false;
+                rahmen.schoner(false);
                 pudding_fw::wlan::SPAREN.store(false, Ordering::Relaxed);
             }
             letzte_eingabe = start;
@@ -1017,6 +1137,7 @@ fn main() {
                 } else {
                     log::info!("Bildschirmschoner: aufgeweckt");
                 }
+                rahmen.schoner(false);
             }
             schoner_dunkel = false;
             pudding_fw::wlan::SPAREN.store(false, Ordering::Relaxed);
@@ -1037,8 +1158,11 @@ fn main() {
         if !schoner_dunkel && aus_us.is_some_and(|a| start - letzte_eingabe > a) {
             schoner_dunkel = true;
             pudding_fw::wlan::SPAREN.store(true, Ordering::Relaxed);
+            rahmen.schoner(true);
             log::info!("Bildschirmschoner: Hintergrundlicht aus");
         }
+        // Z67: Zeit ohne Eingabe melden (Sperre nach Zeit)
+        rahmen.leerlauf(((start - letzte_eingabe).max(0) / 1_000_000) as u32);
         let ruhe_us = aus_us.zip(rahmen.ruhe_nach_s()).map(|(a, r)| a + i64::from(r) * 1_000_000);
         let jetzt_ruhe = rahmen.ruhe_jetzt();
         if !ruhe && (jetzt_ruhe || (schoner_dunkel && ruhe_us.is_some_and(|r| start - letzte_eingabe > r))) {
@@ -1052,9 +1176,13 @@ fn main() {
             pudding_fw::wlan::SPAREN.store(true, Ordering::Relaxed);
             let (a, b) = disp.schlafen(true);
             log::info!("Ruhezustand: Panel schläft ({a}/{b}){}", if jetzt_ruhe { ", aus dem Menü" } else { "" });
+            if !schoner_dunkel {
+                rahmen.schoner(true);
+            }
             schoner_dunkel = true;
             ruhe = true;
         }
+        desktop::sperre::SCHLAEFT.store(ruhe, Ordering::Relaxed);
         // Ruhezustand: nichts zeichnen, nur alle 50 ms nach Berührung sehen
         // (Programme laufen weiter, z. B. Uhr und Wecker)
         if ruhe {
@@ -1093,7 +1221,11 @@ fn main() {
             {
                 n.schreiben(AP_WEITER, &ap_weiter_wert());
             }
-            rahmen.beenden();
+            // Z21: Messläufe speichern nichts – auch nicht über beenden()
+            // (Doom schrieb sonst die default.cfg des Nutzers neu)
+            if !MESSLAUF {
+                rahmen.beenden();
+            }
             if let Some(bytes) = rahmen.speichern()
                 && !MESSLAUF
                 && let Some(tx) = &sichern_tx
@@ -1118,12 +1250,18 @@ fn main() {
             // SAFETY: Neustart; alles Nötige ist gespeichert.
             unsafe { esp_idf_svc::sys::esp_restart() };
         }
-        disp.set_brightness(if schoner_dunkel { 0 } else { rahmen.helligkeit() });
+        // Z51: Always-on hält das Licht während des Schoners gedimmt an
+        disp.set_brightness(if schoner_dunkel { rahmen.schoner_helligkeit() } else { rahmen.helligkeit() });
         if let Some(b) = battery.as_mut() {
             battery_t += 1;
             if battery_t % 110 == 1 {
                 // ~alle 2 s
-                rahmen.akku(b.read_mv().and_then(pudding_core::battery::percent));
+                let mv = b.read_mv();
+                // ~jede Minute ins Log (Z48: Nachweis am Board)
+                if battery_t % 3300 == 1 {
+                    log::info!("Akku: {mv:?} mV, {:?} %", mv.and_then(pudding_core::battery::percent));
+                }
+                rahmen.akku(mv.and_then(pudding_core::battery::percent));
             }
         }
 
@@ -1355,11 +1493,11 @@ fn main() {
             let m = desktop::messung_holen();
             let s = (start - desktop_log) as f32 * 1e-6;
             log::info!(
-                "Desktop: {:.1} Bilder/s neu, {:.1} übersprungen/s, Fläche {:.0} px/Bild, Compositor {:.2} ms/Bild",
+                "Desktop: {:.1} Bilder/s neu, {:.1} übersprungen/s, Fläche {:.0} px/Bild, Compositor {:.1} ms je neuem Bild",
                 m.bilder as f32 / s,
                 m.leer as f32 / s,
                 m.flaeche as f32 / m.bilder.max(1) as f32,
-                m.zeit_us as f32 / 1000.0 / (m.bilder + m.leer).max(1) as f32
+                m.zeit_us as f32 / 1000.0 / m.bilder.max(1) as f32
             );
             desktop_log = start;
         }
@@ -1378,6 +1516,18 @@ fn main() {
                 pipeline.finish();
                 let _ = disp.present_nach(rahmen.bildrate_teiler());
                 pending = false;
+            } else if hart.flaeche(640) > 0 && glaettet() && hw::now_us() - bewegt_um > GLAETTEN_NACH_US {
+                // dasselbe Bild noch einmal, wo es hart ausgegeben wurde
+                let fb = disp.acquire();
+                verlauf.rotate_right(1);
+                verlauf[0] = Some(core::mem::replace(&mut hart, Geaendert::nichts()));
+                let geaendert = verlauf.iter().try_fold(Geaendert::nichts(), |g, v| v.as_ref().map(|v| g.vereint(v)));
+                let cpu = !smooth && !hw::PIXEL_INTERN.load(Ordering::Relaxed);
+                // SAFETY: `drawing` ist noch das angezeigte Bild; es bleibt wie
+                // `fb` bis zum `join` oben unverändert.
+                unsafe { pipeline.start(&drawing, Frame { w, h, smooth, flip, fb, geaendert, cpu, glatt: true }) };
+                pending = true;
+                continue;
             }
             std::thread::sleep(std::time::Duration::from_millis(4));
             dt = pacer.period();
@@ -1419,16 +1569,20 @@ fn main() {
         let fb = disp.acquire();
         LOOP_STAGE.store(10, Ordering::Relaxed);
         let wait_us = hw::now_us() - wait_start;
-        zeilen_verlauf.rotate_right(1);
-        zeilen_verlauf[0] = rahmen.geaenderte_zeilen();
-        let zeilen = zeilen_verlauf.iter().try_fold(None::<(usize, usize)>, |acc, z| {
-            z.map(|(a, b)| Some(acc.map_or((a, b), |(c, d)| (c.min(a), d.max(b)))))
-        }).flatten();
+        verlauf.rotate_right(1);
+        verlauf[0] = if ganze_bilder > 0 { None } else { rahmen.geaendert() };
+        ganze_bilder = ganze_bilder.saturating_sub(1);
+        let geaendert = verlauf.iter().try_fold(Geaendert::nichts(), |g, v| v.as_ref().map(|v| g.vereint(v)));
         // SAFETY: `drawing` und `fb` bleiben bis zum `join` oben unverändert.
         // S3: im Desktop-Modus (Bildstreifen im PSRAM, M2) gibt die CPU aus,
         // nicht der PPA – Spiele bleiben beim PPA
         let cpu = !smooth && !hw::PIXEL_INTERN.load(Ordering::Relaxed);
-        unsafe { pipeline.start(&drawing, Frame { w, h, smooth, flip, fb, zeilen, cpu }) };
+        let glatt = glaettet() && geaendert.as_ref().is_some_and(|g| g.flaeche(w) <= SOFORT_GLATT);
+        if !glatt {
+            hart = hart.vereint(geaendert.as_ref().unwrap_or(&Geaendert::alles()));
+            bewegt_um = hw::now_us();
+        }
+        unsafe { pipeline.start(&drawing, Frame { w, h, smooth, flip, fb, geaendert, cpu, glatt }) };
         pending = true;
 
         let now = hw::now_us();
@@ -1620,8 +1774,10 @@ const WELT_DATEI: &str = "/daten/welt.bin";
 /// Spielstand sichern: Würfelwelt als Datei, sonst im NVS (Schlüssel je Spiel).
 fn spielstand_sichern(id: SpielId, nvs: Option<&store::Nvs>, bytes: &[u8]) {
     if id == SpielId::Wuerfelwelt {
+        // Z21: neue Datei schreiben, dann umbenennen – vorher kürzte das
+        // Schreiben die einzige Kopie, ein Reset dabei kostete die Welt
         if pudding_fw::daten::einbinden()
-            && let Err(e) = std::fs::write(WELT_DATEI, bytes)
+            && let Err(e) = kern::sicher::schreiben(std::path::Path::new(WELT_DATEI), bytes)
         {
             log::error!("Würfelwelt speichern: {e}");
         }

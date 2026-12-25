@@ -60,6 +60,9 @@ pub fn skalieren(b: &Bild, nw: u32, nh: u32, bilinear: bool) -> Bild {
 
 /// `src` (mit Alpha) über `dst` legen.
 pub fn mischen(dst: &mut Bild, src: &Bild, out_x: u32, out_y: u32, in_x: u32, in_y: u32, w: u32, h: u32) {
+    // Z21: auf beide Bilder begrenzen (w/h = u32::MAX lief sonst ~10^19 Mal)
+    let w = w.min(src.w.saturating_sub(in_x)).min(dst.w.saturating_sub(out_x));
+    let h = h.min(src.h.saturating_sub(in_y)).min(dst.h.saturating_sub(out_y));
     for yy in 0..h {
         for xx in 0..w {
             let (sx, sy, dx, dy) = (in_x + xx, in_y + yy, out_x + xx, out_y + yy);
@@ -179,7 +182,7 @@ pub mod c {
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn img_decode(data: *const u8, size: u32, _b_color: u32) -> *mut Image {
+    pub unsafe extern "system-unwind" fn img_decode(data: *const u8, size: u32, _b_color: u32) -> *mut Image {
         if data.is_null() {
             return core::ptr::null_mut();
         }
@@ -220,7 +223,7 @@ pub mod c {
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn img_create(w: u32, h: u32, t: u32) -> *mut Image {
+    pub unsafe extern "system-unwind" fn img_create(w: u32, h: u32, t: u32) -> *mut Image {
         if w == 0 || h == 0 || !matches!(t, BPP8I | BPP24 | BPP32 | BPP8G) {
             return core::ptr::null_mut();
         }
@@ -228,7 +231,7 @@ pub mod c {
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn img_destroy(i: *mut Image) -> bool {
+    pub unsafe extern "system-unwind" fn img_destroy(i: *mut Image) -> bool {
         if i.is_null() {
             return false;
         }
@@ -248,7 +251,7 @@ pub mod c {
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn img_destroy_layer(i: *mut Image) -> bool {
+    pub unsafe extern "system-unwind" fn img_destroy_layer(i: *mut Image) -> bool {
         if i.is_null() {
             return false;
         }
@@ -266,7 +269,7 @@ pub mod c {
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn img_count(i: *mut Image) -> i32 {
+    pub unsafe extern "system-unwind" fn img_count(i: *mut Image) -> i32 {
         let mut n = 0;
         let mut p = i;
         while !p.is_null() {
@@ -277,42 +280,67 @@ pub mod c {
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn img_convert(src: *mut Image, dst: *mut Image, t: u32, _f: u32, _p: u32) -> *mut Image {
+    pub unsafe extern "system-unwind" fn img_convert(src: *mut Image, dst: *mut Image, t: u32, _f: u32, _p: u32) -> *mut Image {
         let Some(s) = (unsafe { src.as_ref() }) else { return core::ptr::null_mut() };
         if !matches!(t, BPP24 | BPP32) {
             return core::ptr::null_mut();
         }
         let neu_bild = aus_rgba(&unsafe { als_rgba(s) }, t);
-        if !dst.is_null() {
-            unsafe { freigeben_eins(dst) };
-        }
-        neu_bild
+        unsafe { in_ziel(dst, neu_bild) }
     }
 
-    #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn img_draw(i: *mut Image, x: u32, y: u32, w: u32, h: u32, xoff: u32, yoff: u32) {
-        if let Some(i) = unsafe { i.as_ref() } {
-            zeichnen(&unsafe { als_rgba(i) }, x as i32, y as i32, w, h, xoff, yoff);
+    /// Z21: Ergebnis `n` in `dst` ablegen (alte Daten von `dst` frei) und
+    /// `dst` liefern; ohne `dst` das neue Bild. Vorher wurde `dst`
+    /// freigegeben und ein neuer Zeiger geliefert – arbeitete das Programm
+    /// mit `dst` weiter, griff es auf freigegebenen Speicher zu.
+    unsafe fn in_ziel(dst: *mut Image, n: *mut Image) -> *mut Image {
+        if dst.is_null() || n.is_null() || dst == n {
+            return n;
         }
-    }
-
-    #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn img_blend(dst: *mut Image, src: *mut Image, ox: u32, oy: u32, ix: u32, iy: u32, w: u32, h: u32) -> *mut Image {
-        let (Some(d), Some(s)) = (unsafe { dst.as_mut() }, unsafe { src.as_ref() }) else { return core::ptr::null_mut() };
-        let mut ziel = unsafe { als_rgba(d) };
-        mischen(&mut ziel, &unsafe { als_rgba(s) }, ox, oy, ix, iy, w, h);
-        let n = aus_rgba(&ziel, d.typ);
-        // Inhalt zurückkopieren (Zeiger `dst` bleibt gültig)
+        // SAFETY: beide aus `neu` (bzw. vom Programm über libimg angelegt).
         unsafe {
-            daten(d).copy_from_slice(daten(&*n));
+            let d = &mut *dst;
+            let alt_n = d.width as usize * d.height as usize * bpp(d.typ);
+            drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(d.data, alt_n)));
+            if !d.palette.is_null() {
+                drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(d.palette, 256)));
+            }
+            d.data = (*n).data;
+            d.palette = (*n).palette;
+            d.typ = (*n).typ;
+            d.width = (*n).width;
+            d.height = (*n).height;
+            d.delay = (*n).delay;
+            (*n).data = Box::into_raw(Vec::<u8>::new().into_boxed_slice()) as *mut u8;
+            (*n).palette = core::ptr::null_mut();
+            (*n).width = 0;
+            (*n).height = 0;
             freigeben_eins(n);
         }
         dst
     }
 
     #[unsafe(no_mangle)]
+    pub unsafe extern "system-unwind" fn img_draw(i: *mut Image, x: u32, y: u32, w: u32, h: u32, xoff: u32, yoff: u32) {
+        if let Some(i) = unsafe { i.as_ref() } {
+            zeichnen(&unsafe { als_rgba(i) }, x as i32, y as i32, w, h, xoff, yoff);
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system-unwind" fn img_blend(dst: *mut Image, src: *mut Image, ox: u32, oy: u32, ix: u32, iy: u32, w: u32, h: u32) -> *mut Image {
+        let (Some(d), Some(s)) = (unsafe { dst.as_mut() }, unsafe { src.as_ref() }) else { return core::ptr::null_mut() };
+        let mut ziel = unsafe { als_rgba(d) };
+        mischen(&mut ziel, &unsafe { als_rgba(s) }, ox, oy, ix, iy, w, h);
+        // Inhalt zurück (Zeiger `dst` bleibt gültig). Z21: über `ersetzen` –
+        // ein 8-Bit-Ziel wird 32 Bit (vorher Panik: ungleiche Längen)
+        unsafe { ersetzen(d, &ziel) };
+        dst
+    }
+
+    #[unsafe(no_mangle)]
     #[allow(clippy::too_many_arguments)]
-    pub unsafe extern "system" fn img_scale(
+    pub unsafe extern "system-unwind" fn img_scale(
         src: *mut Image,
         cx: u32,
         cy: u32,
@@ -367,10 +395,8 @@ pub mod c {
         } else {
             skalieren(&aus, zw, zh, inter != 0)
         };
-        if !dst.is_null() {
-            unsafe { freigeben_eins(dst) };
-        }
-        aus_rgba(&ergebnis, if s.typ == BPP24 { BPP24 } else { BPP32 })
+        let neu_bild = aus_rgba(&ergebnis, if s.typ == BPP24 { BPP24 } else { BPP32 });
+        unsafe { in_ziel(dst, neu_bild) }
     }
 
     unsafe fn ersetzen(i: &mut Image, b: &Bild) {
@@ -432,12 +458,12 @@ pub mod c {
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn img_flip_layer(i: *mut Image, f: u32) -> bool {
+    pub unsafe extern "system-unwind" fn img_flip_layer(i: *mut Image, f: u32) -> bool {
         unsafe { i.as_mut().is_some_and(|i| flip(i, f)) }
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn img_flip(i: *mut Image, f: u32) -> bool {
+    pub unsafe extern "system-unwind" fn img_flip(i: *mut Image, f: u32) -> bool {
         let mut p = i;
         let mut ok = !p.is_null();
         while let Some(x) = unsafe { p.as_mut() } {
@@ -448,12 +474,12 @@ pub mod c {
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn img_rotate_layer(i: *mut Image, r: u32) -> bool {
+    pub unsafe extern "system-unwind" fn img_rotate_layer(i: *mut Image, r: u32) -> bool {
         unsafe { i.as_mut().is_some_and(|i| drehen(i, r)) }
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn img_rotate(i: *mut Image, r: u32) -> bool {
+    pub unsafe extern "system-unwind" fn img_rotate(i: *mut Image, r: u32) -> bool {
         let mut p = i;
         let mut ok = !p.is_null();
         while let Some(x) = unsafe { p.as_mut() } {
@@ -465,7 +491,7 @@ pub mod c {
 
     /// 24-Bit-Daten (B, G, R wie Funktion 7) nach `rgb`.
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn img_to_rgb2(i: *mut Image, rgb: *mut u8) {
+    pub unsafe extern "system-unwind" fn img_to_rgb2(i: *mut Image, rgb: *mut u8) {
         let Some(i) = (unsafe { i.as_ref() }) else { return };
         let b = unsafe { als_rgba(i) };
         for (k, p) in b.px.iter().enumerate() {
@@ -476,13 +502,13 @@ pub mod c {
     /// Neues Image (Typ 24) mit denselben Pixeln – wie das Original ein
     /// neues Bild, das das Programm mit `img_destroy` freigibt.
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn img_to_rgb(i: *mut Image) -> *mut Image {
+    pub unsafe extern "system-unwind" fn img_to_rgb(i: *mut Image) -> *mut Image {
         let Some(i) = (unsafe { i.as_ref() }) else { return core::ptr::null_mut() };
         aus_rgba(&unsafe { als_rgba(i) }, BPP24)
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn img_resize_data(i: *mut Image, w: u32, h: u32) -> *mut Image {
+    pub unsafe extern "system-unwind" fn img_resize_data(i: *mut Image, w: u32, h: u32) -> *mut Image {
         let Some(r) = (unsafe { i.as_mut() }) else { return core::ptr::null_mut() };
         let b = unsafe { als_rgba(r) };
         let mut n = Bild { w, h, px: vec![0; (w * h) as usize], delay: b.delay };

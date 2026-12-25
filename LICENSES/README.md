@@ -21,7 +21,7 @@ copyright, is listed in [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md)
 | `MIT-ota-*.txt` | md-5, sha2, digest, crypto-common, block-buffer, generic-array, typenum and cpufeatures (experimental ESPHome OTA; MIT option where dual-licensed) |
 | [`BSD-3-Clause-subtle.txt`](BSD-3-Clause-subtle.txt) | subtle 2.6.1 (experimental ESPHome OTA) |
 | [`CC0-1.0.txt`](CC0-1.0.txt) | minimp3, on which nanomp3 is based (CC0-1.0) |
-| [`Apache-2.0.txt`](Apache-2.0.txt) | ESP-IDF, esp_hosted, esp_wifi_remote (Apache-2.0; linked into the firmware, not contained in this repository) |
+| [`Apache-2.0.txt`](Apache-2.0.txt) | ESP-IDF, esp_hosted, esp_wifi_remote, esp_lcd_touch_gt911 (Apache-2.0; linked into the firmware, not contained in this repository); the printable stand for the 10.1-inch board in `esp32/gehaeuse/lcd-x-stand/` (© erni4711) |
 
 Game data (`DOOM1.WAD`, `pak0.pak`) is never contained or distributed; the
 shareware files stay under id Software's shareware license and are loaded

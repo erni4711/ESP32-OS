@@ -9,6 +9,7 @@ extern crate std;
 pub mod kunst;
 pub mod launcher;
 pub mod pudding;
+pub mod spieldaten;
 pub mod start;
 pub mod ui;
 
@@ -93,6 +94,15 @@ pub trait Spiel {
     }
     /// Die laufende Berührung dient nur dem Aufwecken (nicht weitergeben).
     fn eingabe_sperren(&mut self, _an: bool) {}
+    /// Sekunden ohne Eingabe (jedes Bild; Z67: Sperre nach Zeit).
+    fn leerlauf(&mut self, _sekunden: u32) {}
+    /// Bildschirmschoner an (Licht aus bzw. gedimmt) oder wieder aus (Z51:
+    /// Sperrbildschirm).
+    fn schoner(&mut self, _an: bool) {}
+    /// Helligkeit während des Schoners (0 = Licht aus; Z51 Always-on: 1).
+    fn schoner_helligkeit(&self) -> u8 {
+        0
+    }
     /// Vor dem Neustart in ein anderes Spiel (Einstellungen sichern o. ä.).
     fn beenden(&mut self) {}
     /// Jedes Bild so viele Bildwechsel des Displays lang zeigen (1 = volle
@@ -106,11 +116,10 @@ pub trait Spiel {
     fn unveraendert(&self) -> bool {
         false
     }
-    /// Zeilen (von, bis ausschliesslich), in denen sich das zuletzt
-    /// vorbereitete Bild gegenüber dem vorigen geändert hat; None = alles
-    /// (Standard). Die Firmware gibt dann nur Streifen in diesen Zeilen neu
-    /// aus (O1: Scrollen im Browser).
-    fn geaenderte_zeilen(&self) -> Option<(usize, usize)> {
+    /// Wo sich das zuletzt vorbereitete Bild gegenüber dem vorigen geändert
+    /// hat; None = alles (Standard). Die Firmware gibt dann nur das neu aus
+    /// (O1: Scrollen im Browser; Z95: auch nur die Spalten).
+    fn geaendert(&self) -> Option<pudding_core::present::Geaendert> {
         None
     }
 }
@@ -232,6 +241,20 @@ impl Rahmen {
         self.spiel.eingabe_sperren(an);
     }
 
+    /// Z67: Sekunden ohne Eingabe an das Spiel bzw. den Desktop.
+    pub fn leerlauf(&mut self, sekunden: u32) {
+        self.spiel.leerlauf(sekunden);
+    }
+
+    /// Z51: Schoner an/aus an das Spiel bzw. den Desktop melden.
+    pub fn schoner(&mut self, an: bool) {
+        self.spiel.schoner(an);
+    }
+
+    pub fn schoner_helligkeit(&self) -> u8 {
+        self.spiel.schoner_helligkeit()
+    }
+
     pub fn beenden(&mut self) {
         self.spiel.beenden();
     }
@@ -245,13 +268,13 @@ impl Rahmen {
         self.spiel.unveraendert()
     }
 
-    /// Siehe [`Spiel::geaenderte_zeilen`]; zeichnet der Rahmen selbst etwas
+    /// Siehe [`Spiel::geaendert`]; zeichnet der Rahmen selbst etwas
     /// darüber (Home-Taste, FPS), ändert sich das Bild auch dort → alles.
-    pub fn geaenderte_zeilen(&self) -> Option<(usize, usize)> {
+    pub fn geaendert(&self) -> Option<pudding_core::present::Geaendert> {
         if !self.spiel.eigene_home_taste() || !self.spiel.eigene_fps() {
             return None;
         }
-        self.spiel.geaenderte_zeilen()
+        self.spiel.geaendert()
     }
 }
 

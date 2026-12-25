@@ -1,4 +1,5 @@
-//! Optional SHT3x at its default I²C address.
+//! SHT3x at its default I²C address. The LCD-X reports readings to its weather
+//! view; the other boards publish them to the shared desktop sensor state.
 
 use crate::board::I2C_HZ;
 use crate::hw;
@@ -33,6 +34,8 @@ impl Sensor {
     }
 }
 
+/// Start the LCD-X weather sensor, retrying probes so a disconnected sensor
+/// can be noticed later and clearing stale readings on disconnect.
 pub fn start(bus: &Bus, update: impl Fn(Option<Measurement>) + Send + 'static) -> Result<(), EspError> {
     let sensor = Sensor { bus: bus.handle(), device: bus.device(ADDRESS, I2C_HZ)? };
     hw::spawn_pinned(c"sht3x", 0, 5, 4096, move || {
@@ -65,4 +68,50 @@ pub fn start(bus: &Bus, update: impl Fn(Option<Measurement>) + Send + 'static) -
         }
     });
     Ok(())
+}
+
+const MEASURING: [u8; 2] = [0x24, 0x00];
+const PERIOD_MS: u64 = 5000;
+const FAILURE_LIMIT: u32 = 3;
+
+struct DesktopSensor(Device);
+
+// SAFETY: ESP-IDF serializes bus transfers; this device is owned by the task.
+unsafe impl Send for DesktopSensor {}
+
+/// Start the shared desktop sensor on the boards whose weather view uses it.
+/// LCD-X starts its own callback-based sensor through `start`.
+pub fn starten(bus: &Bus) {
+    if cfg!(feature = "waveshare-lcd-x") || !bus.probe(ADDRESS) {
+        return;
+    }
+    let sensor = match bus.device(ADDRESS, I2C_HZ) {
+        Ok(device) => DesktopSensor(device),
+        Err(e) => return log::warn!("SHT3x: {e}"),
+    };
+    log::info!("SHT3x found at 0x{ADDRESS:02x}");
+    hw::spawn_pinned_psram(c"sht3x", 0, 5, 4096, move || {
+        let mut failures = 0;
+        loop {
+            let mut data = [0u8; 6];
+            let read_ok = sensor.0.try_write(&MEASURING).is_ok() && {
+                hw::delay_ms(20);
+                sensor.0.read(&mut data).is_ok()
+            };
+            match desktop::fuehler::entschluesseln(data).filter(|_| read_ok) {
+                Some(measurement) => {
+                    failures = 0;
+                    desktop::fuehler::setzen(Some(measurement));
+                }
+                None => {
+                    failures += 1;
+                    if failures == FAILURE_LIMIT {
+                        log::warn!("SHT3x no longer responding");
+                        desktop::fuehler::setzen(None);
+                    }
+                }
+            }
+            hw::delay_ms(PERIOD_MS);
+        }
+    });
 }

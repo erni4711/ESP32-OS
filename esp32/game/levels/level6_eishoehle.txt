@@ -15,7 +15,7 @@ sea -10
 
 # --- Höhleneingang ------------------------------------------------------------
 block   0 0 0       10 12 1   7fb0d8 d6ecfa
-hint    0 0 3   5  GEHEIME EISHÖHLE! HIER GEHT ES WEITER.
+hint    0 0 3   5  GEHEIME EISHÖHLE! HIER GEHT ES WEITER. | SECRET ICE CAVE! THIS IS THE WAY.
 cherry -2.5 0.8 -1
 cherry  2.5 0.8 -1
 deko box -6 0 6      2 14 5    4a6f9a
@@ -24,7 +24,7 @@ deko cyl -4 0 4.5    0.5 1.6   bfe8ff
 deko cyl  4 0 4.5    0.4 1.1   bfe8ff
 
 # --- Brüchige Schollen -----------------------------------------------------------
-hint    0 0 -4   2.2  MILCHIGES EIS BRICHT! SCHNELL WEITER!
+hint    0 0 -4   2.2  MILCHIGES EIS BRICHT! SCHNELL WEITER! | MILKY ICE BREAKS! KEEP MOVING!
 crumble 0   0   -9.4   2.8 2.8 0.6   7c7898 b4b0cc
 crumble 0   0.4 -13.8  2.8 2.8 0.6   7c7898 b4b0cc
 cherry  0   1.4 -13.8
@@ -48,7 +48,7 @@ block   8.5 3.2 -45    1 18 4    6f9fcf c8e6f8
 cyl     2.5 5.2 -40    1.1 4     8ad0f0 e8f8ff
 cyl    -4  5.2 -48     1.1 4     8ad0f0 e8f8ff
 cyl     6.5 5.2 -46    1.1 4     8ad0f0 e8f8ff
-hint    0 1.2 -37  2.6  RIESIGE EISBAHN! GANZ SANFT LENKEN.
+hint    0 1.2 -37  2.6  RIESIGE EISBAHN! GANZ SANFT LENKEN. | A HUGE ICE RINK! STEER GENTLY.
 cherry -5  2.1 -40
 cherry  4  2.1 -43
 cherry -1  2.1 -52
@@ -59,7 +59,7 @@ checkpoint 5 1.2 -55
 # --- Eiszapfen-Karussell ---------------------------------------------------------
 cyl     4 1.2 -62      4.4 1.4   6f9fcf c8e6f8
 spinner 4 1.2 -62      6   1.6
-hint    5 1.2 -55  1.6  DIE MITTE DER EISZAPFEN IST SICHER!
+hint    5 1.2 -55  1.6  DIE MITTE DER EISZAPFEN IST SICHER! | THE MIDDLE OF THE ICICLES IS SAFE!
 cherry  4 3.5 -62
 
 # --- Eiszapfen-Gasse: drei Karussells hintereinander -----------------------------
@@ -75,7 +75,7 @@ cherry  4 3.5 -77.5
 block   4 1.2 -87      8 6 1     7fb0d8 d6ecfa
 checkpoint 4 1.2 -86
 cocoa   6.5 2.1 -88.5
-hint    4 1.2 -88  2.2  SCHOLLE ABWARTEN, DANN ÜBERS BRÖCKELEIS!
+hint    4 1.2 -88  2.2  SCHOLLE ABWARTEN, DANN ÜBERS BRÖCKELEIS! | WAIT FOR THE FLOE, THEN CROSS THE CRACKED ICE!
 
 # --- Treibende Scholle und Bröckel-Zickzack ----------------------------------------
 mblock  4 1.2 -93      3.2 3.2 0.6   8fc4e8 eef8ff   0 0 -7   5 0
@@ -101,7 +101,7 @@ block  16.5 3.0 -134   1 16 2.2  6f9fcf c8e6f8
 block  29.5 3.0 -134   1 16 2.2  6f9fcf c8e6f8
 cyl    19.5 5.0 -131   0.9 3     8ad0f0 e8f8ff
 cyl    26.5 5.0 -137   0.9 3     8ad0f0 e8f8ff
-hint   23 2.8 -122.5  2  RUTSCHPARTIE! DANACH AUFS TRAMPOLIN.
+hint   23 2.8 -122.5  2  RUTSCHPARTIE! DANACH AUFS TRAMPOLIN. | SLIDE! THEN ONTO THE TRAMPOLINE.
 cherry 20  2.9 -136
 cherry 26  2.9 -131
 cherry 23  2.9 -139
@@ -115,7 +115,7 @@ cherry 23 6.5 -151
 block  23 7.6 -156     8 8 1     7fb0d8 d6ecfa
 checkpoint 21 7.6 -154.5
 cocoa  25.5 8.5 -157
-hint   23 7.6 -158  2.4  SCHNELL HOCH, DAS EIS BRÖCKELT!
+hint   23 7.6 -158  2.4  SCHNELL HOCH, DAS EIS BRÖCKELT! | UP, QUICK, THE ICE IS CRUMBLING!
 
 # --- Bröckel-Kamin ---------------------------------------------------------------------
 crumble 23   8.4 -163    2.8 2.8 0.6   7c7898 b4b0cc
@@ -128,7 +128,7 @@ block   22 10.8 -180     6 6 1     7fb0d8 d6ecfa
 
 # --- Eis-Aufzug in die obere Höhle ----------------------------------------------------------
 mblock  22 10.8 -186     3 3 0.5   8fc4e8 eef8ff   0 5 0   5 0
-hint    22 10.8 -180  2  AUF DEN EIS-AUFZUG WARTEN ...
+hint    22 10.8 -180  2  AUF DEN EIS-AUFZUG WARTEN ... | WAIT FOR THE ICE LIFT ...
 cherry  22 16.9 -186
 
 # --- Obere Höhle -------------------------------------------------------------------------
@@ -136,7 +136,7 @@ block   22 15.8 -193     10 8 0.8  7fb0d8 d6ecfa
 checkpoint 22 15.8 -193
 cherry  18.5 16.7 -190.5
 cocoa   25.5 16.7 -191
-hint    22 15.8 -195.5  2.4  BRÖCKELFELD! NUR NICHT ANHALTEN!
+hint    22 15.8 -195.5  2.4  BRÖCKELFELD! NUR NICHT ANHALTEN! | CRUMBLING FIELD! DO NOT STOP!
 
 # --- Bröckelfeld: alles brüchig -------------------------------------------------------------
 crumble 19.8 15.8 -198.1  2.05 2.05 0.6   7c7898 b4b0cc
@@ -160,7 +160,7 @@ cherry  19.8 16.8 -206.9
 
 # --- Schollen-Staffel: von der einen Scholle auf die andere ----------------------------------
 block   22 15.8 -211.5   8 7 0.8   7fb0d8 d6ecfa
-hint    22 15.8 -212  2.4  UMSTEIGEN, WENN SICH DIE SCHOLLEN TREFFEN!
+hint    22 15.8 -212  2.4  UMSTEIGEN, WENN SICH DIE SCHOLLEN TREFFEN! | CHANGE WHEN THE FLOES MEET!
 mblock  22 15.8 -217.6   3.2 3.2 0.6   8fc4e8 eef8ff   0 0 -7   5 0
 cherry  22 16.9 -221
 mblock  35 15.8 -224.6   3.2 3.2 0.6   8fc4e8 eef8ff   -9 0 0   5 0
@@ -174,7 +174,7 @@ cocoa   42.5 16.7 -226.5
 # --- Glattes Eiszapfen-Karussell ------------------------------------------------------------
 cyl     50 15.8 -224.6   4.4 1.2   b4e2fa f4fcff  glatt
 spinner 50 15.8 -224.6   6   2.0
-hint    41 15.8 -225.5  2  GLATT UND GEFÄHRLICH: AB IN DIE MITTE!
+hint    41 15.8 -225.5  2  GLATT UND GEFÄHRLICH: AB IN DIE MITTE! | SLIPPERY AND DANGEROUS: TO THE MIDDLE!
 cherry  50 18.1 -224.6
 cherry  50 16.9 -228
 

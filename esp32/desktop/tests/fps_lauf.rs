@@ -118,11 +118,6 @@ fn oeffnen(l: &mut Lauf, programm: &str, board_ms: u64) -> usize {
 fn schliessen(l: &mut Lauf, slot: usize, programm: &str) {
     let (kreuz, _, _) = fenster_teile(slot).unwrap_or_else(|| panic!("{programm}: kein Kreuz"));
     l.tipp(kreuz.0, kreuz.1);
-    if programm == "notizen" {
-        // getippt, nicht gespeichert: das erste Kreuz warnt nur (Z16)
-        l.warte(800);
-        l.tipp(kreuz.0, kreuz.1);
-    }
     l.warte(2500);
     assert!(!fenster_slots().iter().any(|f| f.0 == slot && !f.1.starts_with('@')), "{programm}: nach dem Kreuz noch offen");
     let a = abstuerze();
@@ -240,12 +235,7 @@ fn bildrate_ablauf() {
     l.tipp(text.0, text.1);
     l.warte(1500);
     assert!(sys::tastatur_soll().0, "Tastatur erscheint");
-    let y_unten = 360 - desktop::shell::LEISTE_H - desktop::tastatur::HOEHE;
-    let oben = match sys::tastatur_soll().1 {
-        Some(c) if c.y1 > y_unten && c.y0 >= desktop::tastatur::HOEHE => 0,
-        Some(c) if c.y1 > y_unten => (c.y1 + 2).min(360 - desktop::tastatur::HOEHE),
-        _ => y_unten,
-    };
+    let oben = desktop::tastatur::oben();
     l.phase("tastatur");
     for c in "das ist ein test der tastatur".chars() {
         let (ebene, x, y) = desktop::tastatur::tastenmitte(c, 640).unwrap_or_else(|| panic!("keine Taste für {c}"));

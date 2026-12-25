@@ -1,6 +1,6 @@
 # STATUS – ESP32-OS
 
-Stand: 19.12.2026 (neuester Eintrag direkt unten) – **Gesamtauftrag 24.11.** (ersetzt den vom 23.11.
+Stand: 23.12.2026 (neuester Eintrag direkt unten) – **Gesamtauftrag 24.11.** (ersetzt den vom 23.11.
 nachts): Teil A erledigt (v1.0.2 veröffentlicht), Teil B Browser, Teil C
 v1.1 (Konsole, WLAN 6, Standby), Teil D Vorsprung (Absturzschutz,
 Dateimanager, Shell, Medienplayer, App-Store); nach B, C, D je eine
@@ -8,6 +8,492 @@ Stabilitätsrunde und ein Release-Vorschlag. Plan: PLAN.md, „Gesamtauftrag
 24.11.“ und Abschnitte I–L.
 Repo: dieser Ordner, Branch `esp32-os`; öffentlich wird nur `main`
 gepflegt (eigener Anfangscommit, siehe CLAUDE.md).
+
+## 24.12. abends – neues Ziel „Höchstleistung“ (H1–H8 im PLAN), 1.4 bereit
+
+- Neues Ziel des Nutzers: beide Boards so flüssig, schnell und schön wie ein
+  Gerät von Apple. Native Auflösung, höchste Bildrate, kein Aussetzer. Volle
+  Fassung lokal in `.claude/ziel.local.md`. **Kein Release** (steht im Ziel):
+  1.4 ist gebaut und geprüft, bleibt aber unveröffentlicht.
+- Vorher sieben Fehler aus der unabhängigen Prüfung behoben (Z172).
+- Beide Boards gesichert (`sicherung/waveshare_20261224d`, `guition_20261224a`).
+- Entscheidung: zuerst messen (H1–H3), dann der Umbau auf native Auflösung
+  (H4), weil Bildrate und Touch davon abhängen.
+
+## 24.12. – UI-Feinschliff (Z166–Z171), Pull Requests beantwortet
+
+- Alle Programme nebeneinander angesehen, hell und dunkel, Englisch und
+  Deutsch. Behoben: Passwörter und Prüfsummen in glatter Schrift und in der
+  Sprache des Systems (Z166), Paare mit den neuen Symbolen (Z167),
+  Vorschaubilder in „Datei öffnen“ (Z168), Fenster heissen wie ihr Symbol
+  (Z169), die Eingabezeile der Konsole bleibt über der Tastatur (Z170).
+- Die Tastatur steht in der Konsole beim Tippen still. Der Affentest fand
+  einen Abbruch beim Beenden mitten in einem Dialog, nur am PC (Z171).
+- Volle Testreihe grün (1195 Tests), auf GitHub. Beide Boards haben diesen
+  Stand und starten ohne Fehler, Waveshare vorher gesichert.
+- Offen beim Nutzer: Release 1.4 (Entwurf liegt bereit), Meldung zum
+  Cookie-Fix. Offen bei erni4711: Antworten auf #7, #8, #12, #14.
+- Mit OK des Nutzers gepostet: Antworten auf #6 bis #14; geschlossen sind #6,
+  #9, #10, #11 und #13. Offen bleiben #7 (kleinerer Pull Request erbeten), #8
+  (Frage, ob „Dateien über WLAN“ genügt), #12 und #14 (nicht in die Releases,
+  höchstens als Entwicklerversion; vom Nutzer bestätigt).
+
+## 24.12. – Alle Pull Requests durchgearbeitet (Z161–Z164)
+
+- Übernommen, jeweils auf den heutigen Stand gebracht: Symlink-Fehler im
+  Quellen-Skript (#9), freier Speicher in der Taskleiste (#11, Z161), das
+  10.1-Zoll-Board (#6, Z162), der Raumfühler im Wetter (#10, Z163).
+- Statt des FTP-Servers (#8) kann „Dateien über WLAN“ jetzt Ordner anlegen,
+  umbenennen und löschen (Z164).
+- Review durch einen Subagenten: sechs Befunde, alle behoben (PLAN, unter
+  Z164), darunter der Papierkorb der Karte, der von aussen noch zu füllen war.
+- **Testreihe zu Z157–Z164:** 1188 Tests, FEHLER=0; alle drei Boards gebaut
+  (LCD-X 5 968 752 B, Waveshare 5 984 736 B, Guition 5 976 096 B). Mit Z165
+  noch einmal: 1189 Tests, FEHLER=0 (5 968 672, 5 984 656, 5 976 016 B).
+- Beide Boards laufen mit diesem Stand (Waveshare gesichert nach
+  `sicherung/waveshare_20261224b`, Einstellungen und WLAN erhalten). Am
+  Guition geprüft: Speicheranzeige, Tipp darauf, „Dateien über WLAN“ ohne
+  Karte; 0 Abstürze. Dabei gefunden: der Task-Manager nannte zu wenig freien
+  Speicher (Z165).
+
+## 23.12. (Nacht) – Ein Fenster je Programm, Affentest (Z154–Z156)
+
+- Neuer Test `affe`: zufällige Finger in allen Programmen. 31 800 Schritte,
+  kein Absturz, kein Hänger. Beim Ansehen seiner Bilder fielen vier gleiche
+  Uhren in der Taskleiste auf; daraus wurden Z154 und das Menü der
+  Taskleiste (Z156). Später fiel noch eine Notiz auf, die nach einer Pause
+  mitten im Wort nur „j“ hiess (Z157), und dass die offene Notiz in der Liste
+  oft nicht zu sehen war (Z158).
+- Neuer Test `umschalten`: Jedes Programm muss nach einem Wechsel von Sprache,
+  Design, Akzentfarbe und Symbolen aussehen wie frisch geöffnet. Er fand die
+  alten Titel nach dem Sprachwechsel (Z159).
+- **Update von 1.3 über WLAN geprüft** (Guition): 1.3 lud den Stand Z156 und
+  startete daraus, Einstellungen erhalten, Platz B Byte für Byte gleich
+  (`nachweise/o8/update_1.3_auf_z156.txt`).
+- **Testreihe zu Z154–Z156:** 1174 Tests, FEHLER=0 (auch Z151–Z153).
+
+## 23.12. (Abend) – Lesbar auf jedem Hintergrund (Z151–Z153)
+
+- Kontrast jedes Textes über allen Hintergründen gemessen, auch über eigenen
+  Fotos (Nacht, Schnee, halb hell und halb dunkel). Im hellen Design stand
+  über dunklen Bildern dunkle Schrift auf dunklem Glas. Widgets, Leiste,
+  Insel, Übersicht und Symbole nehmen dort jetzt dunkles Glas mit heller
+  Schrift; Fenster decken örtlich nur so viel mehr, wie die Schrift braucht.
+  Am Guition geprüft (`nachweise/z81/guition_lesbar.jpg`).
+- **Review zu Z151:** sieben Funde, alle behoben. Der wichtigste (Z152): Beim
+  Zeichnen der Insel konnte das ganze System sehr selten stehen bleiben.
+- **Lehre:** Die falsche Reihenfolge zweier Sperren sieht kein Test, solange
+  sie nicht zufällig zusammentrifft. Am PC prüft der Kern sie jetzt bei jedem
+  Zugriff; so fällt sie im ersten Lauf auf.
+- „Automatisch“ dunkel wartet jetzt, bis eine offene Rückfrage beantwortet ist
+  (Z153); vorher blieb das Fenster dahinter so lange im alten Aussehen.
+- Ein neuer Test war einmal rot und danach über hundertmal grün (auch 16-fach
+  gleichzeitig). Belegt ist die Ursache nicht; wahrscheinlich räumte dasselbe im
+  Temp-Ordner auf (siehe unten). Das Lesen des Hintergrundbilds wird trotzdem
+  zweimal wiederholt, statt bis zum Neustart ein fremdes Bild zu zeigen.
+- **Lehre:** In der ersten Testreihe war `bild_menue` (32 Bit) einmal rot: Das
+  Foto fehlte im Papierkorb. In derselben Sekunde hatte etwas ausserhalb in
+  allen Testordnern im Temp-Ordner die leeren Unterordner gelöscht, auch den
+  Ordner `ESP32-OS` der Testkarte; ohne ihn gibt es dort keinen Papierkorb.
+  `alle_tests.sh` nimmt jetzt einen eigenen Ordner (`target/tmp`). Und fehlt
+  der Papierkorb, sagt die Rückfrage jetzt „endgültig löschen?“.
+
+## 23.12. (Nachmittag) – Musik, Notizen, Suche, Spiele auf Englisch (Z136–Z150)
+
+- Neu: Musik mit Titel, Interpret und Cover, Spulen am Balken, Titelliste
+  (Z137–Z139), Seite „Ton“ mit vier Wecktönen (Z140), Notizen auf Glas, die
+  sich selbst speichern (Z141), Zeichen in den Menüs (Z142), Suche nach
+  Notizen, Terminen und Dateien (Z143), Musik-Widget (Z144), Hinweis bei
+  fast vollem Speicher (Z145), Spiele in der Sprache des Systems (Z146).
+  Alle am Guition geprüft; Nachweise im PLAN.
+- **Fehler, der schon im Stand Z135 steckt (Z147):** Nach dem Blättern in
+  Musik, Radio oder Nachrichten gingen Schliessen und Minimieren nicht mehr.
+  Behoben im Kern.
+- **Dauerlauf mit dem ganzen Stand (Z150) am Guition:** 40 min, 477
+  Programmstarts durch alle Stile, kein Absturz, Speicher je Runde gleich
+  (`docs/nachweise/z81/guition_dauerlauf_z150.txt`).
+- **Drittes Update auf dem Waveshare** (Stand Z150, ohne Autopilot und
+  Testwerte): vorher gesichert (`sicherung/waveshare_20261223d`, nur lokal),
+  Einstellungen und Netze nach dem Start noch da, „Desktop bereit“ nach
+  825 ms, WLAN verbunden, kein Absturz.
+- Dazu Namen neuer Notizen mit Zahl statt „(Copy)“ (Z148) und ein möglicher
+  Absturz durch riesige Bildbreiten aus C-Programmen (Z149).
+- Offene Menüs holen ihr Glas neu, wenn sich dahinter ein Widget ändert (Z150).
+- **Lehre:** Ein Tipp, der am Gerät nichts tut, ist erst dann ein Fehler des
+  Ablaufs, wenn es belegt ist. Beim ersten Lauf hielt ich ihn dafür; der
+  Messlauf mit der Knopfliste des Fensters zeigte den echten Fehler.
+- **Lehre:** Fotos und Autopilot laufen nach derselben Uhr, sie steht während
+  jeder Übertragung still (1,6 s). Laufzeit einer Szene = letzter Schritt
+  + 1,6 s je Foto + 6 s.
+- **Lehre:** `uebertragen.py` kennt nur Dateien, die im Git des Arbeitsbaums
+  stehen: neue Dateien vorher `git add`.
+- README: neue Bilder im heutigen Aussehen.
+- Abbilder: Waveshare 5 958 320 von 6 225 920 Byte, Guition 5 949 680 von
+  6 094 848 Byte.
+- **Testreihe zu Z136–Z150:** 64 Bit: kern 110, kolibri 37, desktop 350,
+  pudding-core 63, netsurf 80; 32 Bit: kern 110, kolibri 42, desktop 282,
+  netsurf 90. Der erste Durchgang hatte vier rote Tests: ein neues Bild im
+  Ordner, dessen Bilder zwei Tests zählen; ein altes Vergleichsbild des
+  Kontextmenüs; ein neuer Testschritt, der den Zustand für den nächsten
+  verstellte. Danach liefen die Desktop-Tests nochmals ganz; dabei war nur
+  `solitaer` rot, weil zwei Reihen gleichzeitig liefen und er eine halbe
+  Sekunde zusah. Er wartet jetzt auf den Zug und ist grün.
+
+## 23.12. (Morgen) – Ordner, Tempotest, Tastatur, Uhr, Spiele (Z124–Z135)
+
+- Neu: Wetter und Nachrichten ohne WLAN (Z124), Ordner auf dem Desktop
+  (Z125), Tempotest (Z126), schneller laden (Z127: 4,0 → 13,5 Mbit/s),
+  bewegtes Wettersymbol (Z128, Z131), Tastatur für zwei Daumen (Z129), Tipps
+  mit zwei Fingern (Z130), Timer mit Ring (Z132), Wecker mit Wochentagen
+  (Z133), Bewegung in fünf Spielen (Z134, Z135). Einzelheiten und Nachweise im PLAN.
+- **Ganze Testreihe zu Z124–Z135:** erster Lauf mit einem roten Test von 331
+  auf dem Desktop (`bildschirmfoto_per_uhr_und_menue`), alles andere grün.
+  Ursache im Test, nicht im System: Er wartete nur, bis `@notify` läuft; das
+  Programm trägt sich aber erst danach in den Verlauf ein (mit 50 ms
+  Verzögerung sicher auszulösen). Der Test wartet jetzt auf den Eintrag.
+  Zweiter Lauf: FEHLER=0. 64 Bit: kern 110, kolibri 36, desktop 332,
+  pudding-core 60, netsurf 80; 32 Bit: kern 110, kolibri 41, desktop 39,
+  netsurf 90. Abbilder: Guition 6 040 784 von 6 094 848 Byte, Waveshare
+  6 049 488 von 6 225 920 Byte.
+- **Zweites Update auf dem Waveshare** (Stand Z135, ohne Autopilot und
+  Testwerte): Einstellungen, Speicher-Journal und Netze vorher gesichert
+  (`sicherung/waveshare_20261223c`, nur lokal) und nach dem Start noch da,
+  „Desktop bereit“ nach 515 ms, WLAN verbunden, kein Absturz.
+- **Lehre:** Der Autopilot speist Finger hinter dem Touch-Treiber ein. Was
+  `main.rs` und `touch.rs` mit echten Fingern machen, prüft er nicht; dafür
+  gibt es `Chip` in `desktop/tests/tastatur_finger.rs`.
+- **Lehre:** Ein Einzeltest darf die Sprache nicht umstellen (`sprache::setzen`):
+  Sie gilt für alle, parallel laufende Tests schlagen dann zufällig fehl.
+- **Lehre:** `uebertragen.py` lässt Erwartungsbilder aus. Vor der ganzen
+  Testreihe im Hauptbaum `git checkout <Stand von wt_z78> --
+  esp32/desktop/tests/erwartet`, sonst fehlen neue Prüfsummen (`.fnv`).
+
+## 23.12. (Nacht) – Tempo und Oberfläche (Z91–Z123)
+
+- Anlass (Nutzer 22.12.): „es fühlt sich sehr laggy an“. Ursachen und
+  Messwerte stehen bei Z95 im PLAN, der Wechsel des Aussehens bei Z115. Dazu
+  Oberfläche: Z91–Z94, Z96–Z111, Z113, Z114, Z116–Z118, Z120–Z123.
+- **Berichtigung:** „0 Abstürze“ in den Dauerläufen vom 22.12. (Z81) stimmte
+  nicht. Die Auswertung kannte die Zeile „ABSTURZ: Programm …“ nicht; 23
+  Programme waren mit vollem Speicher beendet worden (das System selbst lief
+  durch). Ursachen und Korrekturen: Z112 und Z119. Die Auswertung zählt sie
+  jetzt. Die Läufe für Release 1.3 sind nachgeprüft: dort stimmt die Null.
+- Waveshare: am Morgen des 23.12. gesichert (`sicherung/waveshare_20261223b`)
+  und mit dem ganzen Stand Z91–Z123 bespielt; Einstellungen und WLAN erhalten,
+  Abbild 95,9 % seines Platzes.
+- Arbeitsbaum: `wt_z78` (nur lokal, losgelöst) ist die Quelle; der Hauptbaum
+  bekommt sie übertragen. Offen ist nur der Blick des Nutzers auf Z98
+  (Waveshare).
+- Dauerlauf mit dem ganzen Stand (Z91–Z123) am Guition: 40 min, 475
+  Programmstarts, kein Absturz, Speicher je Runde gleich
+  (`docs/nachweise/z81/guition_dauerlauf_z123.txt`).
+- **Lehre:** Umgebungsvariablen der Test-Shell (`CARGO_PROFILE_RELEASE_*`)
+  machen aus einem Firmware-Bau einen langsamen; Messwerte solcher Läufe
+  zählen nicht. `bauen_flashen.ps1` entfernt sie jetzt selbst.
+- **Lehre:** Die Schalter der Widgets schalten um und bleiben gespeichert:
+  Eine Szene, die sie antippt, wirkt beim zweiten Lauf umgekehrt. Dafür gibt
+  es jetzt den Autopilot-Befehl `!widgets BITS`.
+- **Lehre:** Die Autopilot-Befehle `!stil`, `!bild` und `!widgets` laufen in
+  der Hauptschleife und halten sie beim Schreiben an. Tempo nur mit echten
+  Tipps messen (`!knopf`, Szene `stil_tipp`).
+
+## 22.12. (Mittag) – Release 1.3
+
+- **Release v1.3 veröffentlicht** (Nutzer 22.12.: „Mache auch mal einen
+  Github Release, … einfach mit denen sachen die sicher schonmal fehlerfrei
+  laufen“): der gepushte Stand mit Z12–Z80 und Z82, dazu Z84 (Neustart nach
+  zwei WLAN-Suchen, steckte auch in 1.2). Die neue Oberfläche (Z81, Z83) ist
+  nicht dabei.
+- Geprüft: alle Tests, Dauerlauf am Guition 40 und 35 min (928
+  Programmstarts, 0 Abstürze), Starttest beider Boards mit den Release-Dateien, Update über
+  WLAN 1.2 → 1.3 am Guition vor der Veröffentlichung (Testquelle am PC,
+  echte Release-Datei, bitgleich). Nachweise: `docs/nachweise/v13/`.
+- Der erste Dauerlauf fand einen Fehler im gepushten Stand: Radio und
+  Fernbedienung standen im Startmenü, starteten am Gerät aber nicht (von
+  Hand gezählte Programmtabelle zu kurz). Behoben, mit Test; danach alles
+  noch einmal geprüft.
+- Waveshare: vor dem Aufspielen gesichert, Einstellungen erhalten, läuft mit
+  1.3. Ohne SD-Karte wartet sein Start 3 s auf sie (war schon vorher so).
+
+## 22.12. (Nachmittag) – neue Oberfläche am Gerät geprüft
+
+- **Die neue Oberfläche (Z81, Z83, Z85–Z90) ist fertig, committet und auf
+  `main` gepusht**; in einem Release ist sie noch nicht (1.4 nur mit OK des
+  Nutzers). Alle Tests: 787 ok, FEHLER=0. Web-Flasher bietet 1.3 an.
+- Beide Geräte laufen mit diesem Stand. Waveshare: vorher `daten` und
+  Journal gesichert, Einstellungen und WLAN erhalten, Stil „KolibriOS“ wie
+  bisher (Umschalten: Einstellungen → Personalisieren → Stil).
+- Guition: 36 + 16 min Dauerlauf durch alle fünf Aussehen, 591
+  Programmstarts, 0 Abstürze; Szenen `neu`, `tempo`, `bewegung`,
+  `sperrradio` (`docs/nachweise/z81/`).
+- Zweites Review: vier Befunde behoben, siehe PLAN. Der schwere: ein Tipp
+  auf „Entsperren“ traf „Alle schliessen“ der Übersicht darunter.
+- **Lehre:** `sys::fensterebene` wirkt erst, wenn das Programm sein Fenster
+  hat – vorher tut es nichts und meldet nichts.
+- **Lehre:** Der Lecktest meldete TinyHashView – es war die gewollte Liste
+  der Mitteilungen (17 Zeichen je Start). `LECK_SPUR` hängt in 32 Bit; ein
+  Zähler je Blockgrösse im Allokator zeigte es sofort.
+- **Lehre:** Tests derselben Datei laufen in zufälliger Reihenfolge: jeder
+  räumt vorher auf (Glas-Hintergrund, Zähler; `gesten.rs`).
+- Abbild Guition mit der neuen Oberfläche gut 97 % seines Platzes: grössere
+  Neuerungen brauchen vorher Platz.
+
+## 22.12. (Morgen) – Z77 Speicher-Journal, Z78 Sicherung, Z79 Bilderrahmen, Z80 Sperrbild, Z81 neue Oberfläche
+
+- **Z77** fertig: Journal für Dateitabelle und Ordner, Dateitabelle heilen,
+  verlorene Cluster freigeben, Uhr im NVS. 120 harte Resets mit dem
+  endgültigen Code: 0 Fehler. Guition-Daten danach aus der Sicherung
+  zurückgeschrieben.
+- **Z78** Sicherung auf die SD-Karte und **Z79** Bilderrahmen: am Guition
+  mit den Szenen `sicherung` und `bilderrahmen` geprüft (ohne SD-Karte, ein
+  Ordner im internen Speicher spielt die Karte). **Z80** Termin und Wetter
+  auf dem Sperrbild (PC-Bilder).
+- Z77–Z80 und **Z82** (Browser: „Lädt …“ blieb stehen) sind committet,
+  gepusht und auf beiden Geräten (Waveshare 22.12. gegen 8 Uhr, vorher
+  `daten` gesichert, Einstellungen erhalten).
+- **Z81 neue Oberfläche und Z83 Browser** – Entscheide des Nutzers und
+  Aufbau stehen im PLAN. Kurz: Stil „KolibriOS“ = wie früher (Vorgabe am
+  Gerät, wenn `style` in der ini fehlt), Liquid Glass und Schlicht mit Logo
+  und Namen von ESP32-OS. Entstanden in einem eigenen Arbeitsbaum, danach
+  in den Hauptbaum übertragen.
+- Lehre beim Verkleinern: `set_source_files_properties(… COMPILE_OPTIONS)`
+  im CMake der NetSurf-Komponente überschrieb „-include ns_programm.h“
+  (Programm-Heap statt malloc des Systems); der Browser stürzte am Board
+  beim ersten Laden ab, am PC war nichts zu sehen. Seither
+  `set_property(… APPEND …)`.
+- **Z85–Z88** (Glas-Insel, App-Übersicht, Musik auf dem Sperrbild,
+  WLAN-Karte) am PC fertig, mit Touch-Tests. Die
+  erste Ideenliste (Game Boy, zweiter Bildschirm, Mini-Apps, Smart Home …)
+  fand der Nutzer „nicht so cool“ – nicht bauen.
+- **Lehre:** Die Quellenliste von NetSurf (`C:\ns\3.11\erzeugt`) gilt für
+  alle Arbeitsbäume; ein Release-Bau zog so C-Dateien aus dem UI-Baum. Je
+  Baum eine Kopie und `NETSURF_QUELLEN` setzen, oder die Liste vor dem Bau
+  neu erzeugen (`NETSURF_LIST_ONLY=1 cargo check` in `O:\esp32\netsurf`).
+- **Lehre:** In `sys::malen(|z| …)` ist die Fensterwelt gesperrt – kein
+  `sys::…` und kein `bildschirm()` darin (Deadlock). Ein
+  Neuzeichnen-Ereignis erledigt nur `sys::fenster`.
+- Neue Werkzeuge: `desktop/tests/z81_programm.rs` (jedes Programm in jedem
+  Stil als Bild, Umgebung `Z81_SCHRITTE`), Autopilot `!stil`, Szene
+  `oberflaeche` (`presse_lauf.ps1`), Dauerprobe über alle Stile
+  (`werkzeuge/board/stil_dauer.py` mit `stabil_lauf.ps1 -Autopilot …`).
+
+## 21.12. (Nacht) – Z66 Fortschritt, Z67 Sperre wie Windows, Z70 QR-Code, Z72 Radio
+
+- Z66: „Dateien über WLAN“ zeigt am Gerät Balken, Prozent, Bytes, Tempo;
+  die Webseite lädt per XHR mit Fortschrittsbalken je Datei.
+- Z67: Energie-Seite neu (Sperren nach / Licht aus bzw. Always-on nach /
+  Ruhezustand, Always-on, PIN, Jetzt sperren), „Lock“ im Startmenü unter
+  System..., Firmware meldet Leerlauf. Am Guition getestet (Szene
+  `sperre_zeit`).
+- Z68: alle neun offenen PRs (#6–#14) gelesen, neun Antworten
+  entworfen (nur lokal). Posten erst nach OK des Nutzers. Entscheid nötig
+  bei #8 (FTP), #12 (nativer Code von der SD-Karte), #14 (ESPHome-OTA).
+- Z69: Review Z66 + Z67 behoben.
+- Z70: QR-Code für „Dateien über WLAN“ (eigener Encoder `qr.rs`).
+- Z71: Benachrichtigungen lagen aufeinander (beendete `@notify` hielten
+  ihren Platz) – beim Testlauf aufgefallen, nachgestellt, behoben.
+- Z72: Internetradio (`radio.rs`), Umrechner gemeinsam mit dem
+  Musikplayer (`musik::Wandler`).
+- Z73: Review Z70–Z72 behoben (u. a. QR-Code im dunklen Design, Radio
+  verbindet nicht mehr endlos, Musikplayer: Wischen, WAV mit 96 kHz).
+- Z74: 486 KB weniger im Abbild (Guition 96 → 88 %), Z49b ist damit nicht
+  mehr dringend.
+- Z75: Fernbedienung (`fern.rs`, `fern.html`) – Bildschirm im Browser.
+- Hinweis zum Arbeiten: Die Suite dauert rund eine Stunde; währenddessen
+  Neues in einem eigenen git-Worktree schreiben (kein cargo parallel).
+- Offen: Z47(d) Funktest mit LoRa-Modul, Z49b (Flash 95 %) – Entscheid
+  Nutzer, N1 am 23.12.2026.
+
+## 21.12. (Abend) – Z58 bis Z63: alle Wünsche vom 20.12. umgesetzt
+
+Erledigt (Nachweis je Punkt in PLAN):
+- Z58 Wake-on-LAN, Z59 Nachrichten (RSS/Atom), Z60 Kalender-Termine mit
+  Erinnerung, Z61 Dateien über WLAN (Browser am PC/Handy, nur SD-Karte),
+  Z62 Review Z58–Z60.
+- Z47 Meshtastic als **Beta**: Protokoll, SX1262-Treiber und App am PC
+  gegen eine Chip-Nachbildung und ein echtes LongFast-Paket getestet; am
+  Waveshare ohne Modul geprüft (Hinweis mit Verdrahtung). Offen: Funk mit
+  echtem Modul (Nutzer kauft es).
+- Z64 Review Z61 + Z47: 11 Befunde behoben (u. a. Datenblatt 15.1
+  falsch herum, Sperre im Programm-Heap am Guition, Dateiserver liess sich
+  von einer langsamen Gegenstelle festhalten, Routing-ACK fehlte).
+- Z63 Schach: eigene Engine (Perft-geprüft), drei Stufen, Spielen als
+  Weiss oder Schwarz, Zurücknehmen, Umwandlung per Menü, Partie bleibt
+  gespeichert.
+
+Offen / Fragen an den Nutzer:
+- **Z49 (b)** Partitionen: die Firmware füllt die App-Partition inzwischen
+  zu gut 94 % (Waveshare). Für weitere grössere Programme wäre (b) nötig
+  (einmal per USB flashen, Daten bleiben).
+- Z47 (d): Funktest, sobald das LoRa-Modul da ist.
+- N1 (Cookie-Korrektur) bis 23.12.2026 veröffentlichen.
+
+## 21.12. (Morgen) – Z53 dunkles Design, Z54 Suche, Z55 Desktop anordnen
+
+Erledigt und gepusht (Nachweis je Punkt in PLAN):
+- Z53 dunkles Design (Einstellungen → Anzeige → „Dunkel“).
+- Z54 Startmenü: „Suchen...“ zuerst (zuletzt benutzte Programme, Suche
+  nach englischem und deutschem Namen); „Neustart“ steht jetzt unter
+  „System...“.
+- Z55 Desktop anordnen wie bei Android: langer Druck auf Symbol oder
+  Widget → „Desktop anordnen“, Teile mit dem Finger ziehen, die anderen
+  rücken nach, Tippen beendet. Mit Widgets ist der Desktop jetzt ein Raster
+  6 × 4 (beide Boards fotografiert).
+
+In Arbeit / nächste Punkte:
+- Z56 Sperrbildschirm neu gestaltet, Z57 Review von Z53–Z55 (5 Befunde,
+  alle behoben) – gepusht. Als Nächstes: Wake-on-LAN, RSS, Kalender-Termine, Dateien über WLAN, Meshtastic
+  (Beta), Schach.
+- Z49 (b) wartet weiter auf die Entscheidung des Nutzers (Empfehlung:
+  vorerst nicht nötig).
+
+## 21.12. (früh) – Z51 Sperrbildschirm, Z52 Review, Z49a Platz, Z53 dunkles Design
+
+Erledigt und gepusht (Nachweis je Punkt in PLAN):
+- Z46 Netzwerk-Werkzeuge, Z48 Akkuanzeige (Waveshare, GPIO20), Z50 Widgets
+  (Uhr, Wetter, Akku, Wecker auf dem Desktop).
+- Z51 Sperrbildschirm: Einstellungen → Energie → „Sperrbildschirm“,
+  „Always-on“ (gedimmte Uhr, wandert jede Minute), „PIN“ (4–8 Ziffern, nur
+  Prüfsumme gespeichert). Entsperren per Wisch oder Knopf, mit PIN über
+  Ziffernfeld. Am Waveshare getestet (Schoner sperrt, Wecken, Entsperren).
+- Z52 Review von Z38–Z51 (11 Befunde, alle behoben): u. a. Wisch auf dem
+  Sperrbild ging an die App darunter; „Wecker stoppen“ auf dem Sperrbild;
+  Neustart umging die PIN; Wetter-Kachel holt in eigenem Faden.
+- Z49 Teil (a): Desktop-Code auf Grösse optimiert – Guition −404 KB
+  (jetzt 92 % statt 98,8 % voll), gleich schnell (Start 503 ms, Musik in
+  Echtzeit). Teil (b) Partitionen bleibt offen (siehe unten).
+
+In Arbeit / nächste Punkte:
+- Z53 dunkles Design (Einstellungen → Anzeige → „Dunkel“): fertig und am
+  PC getestet; volle Testreihe und Flashen laufen.
+- Danach: Suche im Startmenü + zuletzt benutzt, Wake-on-LAN, RSS,
+  Kalender-Termine, Dateien über WLAN, Meshtastic (Beta), Schach.
+
+Frage an den Nutzer: **Z49 (b)** – Partitionen umbauen (doom/quake-Slots
+kleiner, App-Slots grösser)? Mit (a) ist wieder genug Platz; (b) braucht
+einmal Flashen per USB, Spielstände/Daten bleiben. Empfehlung: vorerst
+nicht nötig.
+
+## 20.12. – Z23 bis Z46 gepusht (JavaScript-Anbindung, UI-Runde 4)
+
+- Z23 und Z24 (18 Befunde der Browser-Anbindung) sind committet, `main`
+  gepusht, beide Boards mit normaler Z24-Firmware (Desktop bereit nach
+  514/510 ms). PR 6/7: Antworten mit OK des Nutzers gepostet.
+- Z25: Robustheit der JavaScript-Anbindung (c/js_quickjs.c,
+  c/neu_layout.c, build.rs) – 14 Punkte plus ein neu gefundener Fehler
+  (Auswahlliste in einem Formular bekam beim Neu-Layout ihre Optionen
+  doppelt), Review-Befunde behoben, voller Lauf FEHLER=0. Nachweis in
+  PLAN Z25; beide Boards danach mit normaler Z25-Firmware.
+- Z26: UI-Vorschläge 5 (Malen), 10 (Schreibmodus Notizen), 4/11
+  (Taskleiste); Z27: Vorschlag 15 (Browser-Werkzeugleiste 40 px). Damit
+  sind alle Vorschläge der UI-Durchsicht umgesetzt oder begründet nicht
+  (Sudoku 28 px, siehe Z23).
+- Z28: Review-Befunde zu Z26/Z27 behoben (Schreibmodus nur mit eigenem
+  Textfokus u. a.); Z29: Rechner zeigt die laufende Rechnung („12 × 3,5
+  =“); Z30: Taskleisten-Symbole zwischengespeichert. Alles gepusht
+  (`main` 54f1220), beide Boards mit normaler Z30-Firmware (Desktop
+  bereit nach 503/509 ms, kein Autopilot).
+- Z31: Kalenderwochen (ISO) im Kalender; Z32: Laufzeit im Info-Fenster;
+  Z33: Musik mit Zufall und Wiederholen; Z34: Bestzeit im Minenfeld;
+  Z35: Tipp auf die Uhr der Taskleiste öffnet den Kalender; Z36: Fahnen
+  auf allen Minen nach dem Sieg (NetSurf-Test zwischenspeicher_grenze: 12 s).
+- Z37: Review von Z29–Z36 (Subagent) – nichts Hohes; behoben: Musik-Zufall
+  vor dem ersten Titel, Neu-Mischen ohne Doppel, defekte Titel nie
+  wiederholt, Laufzeit über 497 Tage, Kalender am Programm erkannt.
+- Z38: Dateimanager zeigt den freien Speicher des Geräts; Z39: Sudoku „Zurück“;
+  Z40: Diashow im Bildbetrachter; Z41: Notizen „Löschen“ (Papierkorb);
+  Z42: Wetter zeigt den Stand der Messung; Z43: Zahlenschieber „Zug zurück“;
+  Z44: Rechner kopiert das Ergebnis per Tipp; Z45: WLAN-Analyse (neu).
+  Z46: Netzwerk-Werkzeuge (neu). Offen: Z48 Akku (GPIO20), Z47 Meshtastic mit LoRa-Modul (Nutzer
+  kauft ein SX1262-Modul für die Stiftleiste; Plan in `LORA.md`). Am Board
+  prüfen: Akkuspannung laut Schaltplan an GPIO20 (BAT_ADC).
+- Hinweis: beim Flashen baut `bauen_flashen.ps1 -Nur alle` neu – während
+  des Flashens keine Quellen ändern (einmal so passiert, Guition hatte
+  kurz einen nicht committeten Stand; danach mit Z29 neu geflasht).
+- Offen: N1 (Cookie-Fix veröffentlichen, spätestens 23.12.).
+
+## 19.12. (21:40) – Übergabe: Z22 gepusht, Z23 fertig aber nicht committet
+
+- Z21 und Z22 (UI-Runde 1/2) sind committet und gepusht.
+- Z23 (Datum/Zeit-Felder, Solitär „Rückgängig“, Tastatur nach „Weg“ per
+  `sys::textfeld_angetippt`) liegt im Arbeitsbaum; PLAN/CHANGELOG sind
+  geschrieben, die Firmware baut für beide Boards. Der volle Testlauf lief
+  bei Abbruch (Nutzungslimit) noch (Ausgabe im Scratchpad `alle_z23.txt`).
+  Nächster Schritt: `alle_tests.sh` erneut, Bilder prüfen (p3_zeit,
+  w3b_zeit*, solitaer sind gewollt geändert), committen, pushen, Boards
+  flashen (normale Firmware).
+- Danach Z24: 18 Befunde der Browser-Anbindung (Bericht im Scratchpad
+  `bericht_netsurf_rust.md`); Plan: #3/#4/#9/#10/#12/#13/#17/#18/#5/#2/#1
+  zuerst, dann #8/#11/#14/#15/#16/#6; #7 (Gesamtfrist) bricht grosse
+  Downloads – als Abweichung eintragen.
+- PR 6/7: Antwortentwürfe in `.claude/pr_antworten/` warten auf das OK des
+  Nutzers zum Text.
+
+## 19.12. (Abend) – Z20 gepusht, Z21 Dekoder/Spiele/Firmware behoben
+
+- Z20 PDF-Betrachter: alle Suiten FEHLER=0, committet und `main`
+  gepusht (19:20).
+- Z21: Befunde der Reviews kolibri-Bibliotheken, Spielekonsole und
+  Firmware behoben (Liste und „bewusst nicht geändert“ in PLAN Z21).
+  Alle neuen Tests grün, alle 20 Gegenproben schlagen ohne den Fix fehl.
+  Drei Tests waren dabei zu schwach und wurden geschärft (zweites IHDR
+  mit richtiger Prüfsumme, CMYK-Testbild mit Schwarzanteil, Zeitgrenze
+  beim PNG mit Nullen); der Doom-Speichertest prüfte den falschen Ordner
+  (`saves/`), korrigiert.
+- Z21 auf beiden Boards (normale Firmware, Desktop bereit nach 502/509 ms),
+  voller Testlauf FEHLER=0. `malen_fuellen.png` wich im vollen Lauf einmal
+  ab (kurzer Wischstrich, Zeitverhalten unter Last), zwei Einzelläufe
+  danach pixelgleich – nicht erneuert.
+- `alle_tests.sh` endet jetzt mit der Fehlerzahl als Rückgabewert (bisher
+  immer 0; gefunden vom Beitragenden in PR 7).
+- PR 6 und PR 7 (gleicher Beitragender, PR 7 enthält PR 6 und viel mehr:
+  native Auflösung, Apps von der SD, Schriften, FTP, ESPHome-OTA): Review
+  per Subagent, Antwortentwürfe in `.claude/pr_antworten/` (nicht im
+  Repo). Wichtigste Befunde: interne Partition wird auf allen Boards nicht
+  mehr formatiert, FTP ohne Passwort mit Zugriff auf Einstellungen/OTA-
+  Passwort/Apps, `.vscode` mit persönlichem Pfad, Konflikte mit `main`.
+  Posten erst mit OK des Nutzers zum Text.
+- Offen danach: Browser-Befunde (Anbindung 18, C/JS 14; C/JS-Einzelheiten
+  bleiben vertraulich), UI-Vorschläge aus `bericht_ui.md`.
+
+## 19.12. (Mittag) – Kernschicht behoben, weitere Reviews laufen
+
+- Nutzer (11:24): „kannst auch laut sein“ → Builds und Tests wieder mit
+  allen Kernen und normaler Priorität.
+- Nutzer (11:30): bis 14:00 nur die „intensive“ Arbeit (Reviews, Fixes
+  schreiben), das Testen (Testläufe, Flashen, Board-Prüfung) nach 14:00.
+  Dazu UI-Verbesserungen. Nicht ans Nutzungslimit stossen (das
+  5-Stunden-Fenster läuft bis ca. 16:20, im Auge behalten).
+- Z19 (Kernschicht) lokal committet: alle 9 Testsuiten FEHLER=0, Firmware
+  baut für beide Boards (Waveshare 5 864 464, Guition 5 867 776 Byte).
+  Beide Boards damit geflasht (normale Firmware, 11:53 und 11:56):
+  „Desktop bereit“ nach 521 bzw. 509 ms, kein Autopilot, keine Panik.
+  `main` danach gepusht.
+- Z20 PDF-Betrachter: Review-Bericht liegt vor (Hänger und Speicher bei
+  präparierten PDFs, Querverweise, `s`/`b`), Fixes in Arbeit.
+- Laufende Reviews (Subagenten, nur lesend): Firmware; kolibri-Bibliotheken
+  und Dekoder (mit ogg/midi); NetSurf-Frontend und Transport; NetSurf-C-Teil
+  (JS, CSS, Layout); Spielekonsole (Doom/Quake/Würfelwelt-Anbindung,
+  Spielstände). Berichte im Scratchpad der Sitzung, Befunde danach wie
+  Z15–Z19: prüfen, beheben, Test mit Gegenprobe.
+
+- **Nutzungslimit (wichtig):** fünf parallele Review-Subagenten haben das
+  5-Stunden-Fenster in 15 Minuten von 23 % auf 77 % gefüllt (Reset ca.
+  16:20). Nutzer (11:50): ein anderer Chat hat Vorrang. Seither **keine
+  Subagenten** mehr; Nutzer (12:00): „Jetzt langsam weiter“ → ein Schritt
+  nach dem anderen, wenige Aufrufe, lange Läufe im Hintergrund.
+- Alle fünf Review-Berichte sind da (im Scratchpad der Sitzung als
+  `bericht_*.md`, nicht im Repo): kolibri-Bibliotheken 22 Befunde (v. a.
+  GIF/PNG/JPEG-Dekoder, libini, boxlib), Browser-Anbindung 18, Browser
+  C/JS 14 (nur ein Teil der Dateien gelesen), Spielekonsole 10, Firmware
+  14. **Noch kein Befund nachgeprüft oder behoben.** Reihenfolge danach:
+  Z20 PDF fertig, dann Dekoder, Spielekonsole, Firmware, Browser.
+- UI: 15 Vorschläge aus den Bildschirmfotos liegen vor (`bericht_ui.md` im
+  Scratchpad), noch nichts umgesetzt (Nutzer 11:35: „Mache auch
+  UI-Verbesserungen“).
+- Z20 PDF-Betrachter behoben (Zeitgrenze je Seite, Speichergrenzen,
+  Querverweise neu aufbauen, `s`/`b`, Hinweis „incomplete“ im Titel),
+  Nachweis in PLAN. Ab 18:30 weiter mit Opus 5.5 (Nutzer: /model).
 
 ## 19.12. (Nacht) – Z12 Umrechner
 
@@ -30,6 +516,16 @@ gepflegt (eigener Anfangscommit, siehe CLAUDE.md).
   behoben: halbe Kopie bei Fehler, Papierkorb-Herkunft über 64 KB,
   „1:1“ bei kleinen Bildern, Speicherfehler im App-Store, Textbreiten.
   Beide Boards laufen mit dem Stand von Z17.
+- Z18: Fehlersuche in den Desktop-Kernteilen – Ersteinrichtung setzte
+  die NTP-Zeit zurück, Taskleiste „+N“ für überzählige Fenster, Akku
+  „100%“, lange Wörter in Systemmeldungen, Plätze der Benachrichtigungen.
+  Beide Boards laufen mit dem Stand von Z18 (Waveshare 94,2 %, Guition
+  96,2 % des Update-Slots).
+- Z19: Fehlersuche in der Kernschicht (`esp32/kern`) – Absturz durch
+  15.2, Einfrieren durch 65/73, System-Heap voll durch Zwischenablage
+  und Knöpfe, Pfade mit '\'/Laufwerk, hängendes Senden, 37.1, 70.x,
+  68.20, Update-Prüfung behoben; neue Tests `kern_grenzen`,
+  `netz_senden_abbruch`.
 - PR 6: Antwortentwurf gegen den echten Diff geprüft (alle Aussagen
   stimmen), aber **nicht gepostet** – öffentlicher Kommentar im Namen des
   Nutzers mit meinem Wortlaut, wartet auf sein OK.

@@ -15,7 +15,7 @@ sea -12
 
 # --- Startscholle -------------------------------------------------------------
 block   0 0 0       12 12 1   a8dcf4 eaf8ff
-hint    0 0 3   5  EISKALT! WARMER KAKAO HILFT GEGEN FROST.
+hint    0 0 3   5  EISKALT! WARMER KAKAO HILFT GEGEN FROST. | ICE COLD! WARM COCOA HELPS AGAINST FROST.
 cocoa   0 0.9 -3
 cherry -2.5 0.8 -1
 cherry  2.5 0.8 -1
@@ -34,7 +34,7 @@ cherry  0   3.4 -17.5
 
 # --- Spiegelglatte Eisfläche --------------------------------------------------
 block   0 2.4 -25      10 8 1    b4e2fa f4fcff  glatt
-hint    0 2.4 -22  2.5  VORSICHT, SPIEGELGLATT!
+hint    0 2.4 -22  2.5  VORSICHT, SPIEGELGLATT! | WATCH OUT, SMOOTH AS GLASS!
 cocoa  -3 3.3 -27
 cherry  3 3.3 -23
 cherry -3 3.3 -23
@@ -43,7 +43,7 @@ checkpoint 3 2.4 -30
 
 # --- Treibende Eisschollen -----------------------------------------------------
 mblock  0 2.4 -34.5   3.2 3.2 0.6   a8dcf4 eaf8ff   0 0 -6   4.5 0
-hint    0 2.4 -30  1.6  AUF DIE EISSCHOLLE WARTEN ...
+hint    0 2.4 -30  1.6  AUF DIE EISSCHOLLE WARTEN ... | WAIT FOR THE ICE FLOE ...
 cherry  0 3.5 -38
 block   0 2.4 -44      3 3 1     bfe8ff f2fcff
 cocoa   0 3.3 -44
@@ -59,7 +59,7 @@ cherry  2.5 3.4 -58.5
 # --- Trampolin hinauf aufs obere Fach ----------------------------------------
 block   0 2.4 -66      6 6 1     a8dcf4 eaf8ff
 mallow  0 2.4 -67.5
-hint    0 2.4 -64.5  2  MARSHMALLOW = TRAMPOLIN!
+hint    0 2.4 -64.5  2  MARSHMALLOW = TRAMPOLIN! | MARSHMALLOW = TRAMPOLINE!
 cherry  0 6.5 -70
 
 # --- Oberes Fach -------------------------------------------------------------
@@ -81,13 +81,13 @@ cocoa  26.5 10.3 -75
 # --- Eis-Aufzug zum hinteren Regal -----------------------------------------------
 block  30   9.4 -76    3 3 1     bfe8ff f2fcff
 mblock 34.5 9.4 -76    3 3 0.5   a8dcf4 eaf8ff   0 4 0   4 0.5
-hint   30   9.4 -76  1.4  AUF DEN EIS-AUFZUG WARTEN ...
+hint   30   9.4 -76  1.4  AUF DEN EIS-AUFZUG WARTEN ... | WAIT FOR THE ICE LIFT ...
 cherry 34.5 14.6 -76
 
 # --- Hinteres Regal ----------------------------------------------------------------
 block  42   13.4 -76    8 8 0.8   d8f2ff ffffff
 checkpoint 42 13.4 -77.6
-hint   42   13.4 -76  2.6  TIEFKÜHLPIZZA! HOCH AUF DIE KARTONS!
+hint   42   13.4 -76  2.6  TIEFKÜHLPIZZA! HOCH AUF DIE KARTONS! | FROZEN PIZZA! UP ONTO THE BOXES!
 cherry 40   14.3 -73.5
 deko box 45  13.4 -73   1.4 1.4 2.2  6fc46a
 deko box 45  15.6 -73   1.0 1.0 0.3  4fa84a
@@ -110,7 +110,7 @@ deko cyl 44 15.0 -106    3.2 0.06  e0582c
 deko cyl 43 15.06 -105.5 0.5 0.05  b8262a
 deko cyl 45.5 15.06 -107 0.5 0.05  b8262a
 donut  38.5 15.0 -107.5   7 0  2.0
-hint   42   15.0 -102.5  2.4  EIS-DONUT! DRAUFSPRINGEN ODER AUSWEICHEN.
+hint   42   15.0 -102.5  2.4  EIS-DONUT! DRAUFSPRINGEN ODER AUSWEICHEN. | ICE DONUT! JUMP ON IT OR DODGE IT.
 cocoa  40   15.9 -103.4
 cherry 39   15.9 -107.5
 cherry 45   15.9 -107.5
@@ -124,7 +124,7 @@ cherry 25.5 17.2 -103.5
 cyl    21.5 16.8 -105.5   1.3 1.0   3f8f3a 7cc85a
 cyl    17.5 16.2 -103.5   1.3 1.0   3f8f3a 7cc85a
 cherry 17.5 17.2 -103.5
-hint   33.5 15.0 -103.5  1.6  ERBSEN! VON BEUTEL ZU BEUTEL.
+hint   33.5 15.0 -103.5  1.6  ERBSEN! VON BEUTEL ZU BEUTEL. | PEAS! FROM BAG TO BAG.
 
 # --- Großer Erbsenbeutel mit Trampolin --------------------------------------------
 block  12   16.2 -104.5   6 6 0.8   3f8f3a 7cc85a
@@ -135,7 +135,7 @@ cherry 10.2 20.5 -104.5
 # --- Fischstäbchen-Regal ------------------------------------------------------------
 block   3.5 21.6 -104.5   7 7 1     d8f2ff ffffff
 checkpoint 3.5 21.6 -106
-hint    3.5 21.6 -105  2.6  FISCHSTÄBCHEN-FÄHREN! UMSTEIGEN!
+hint    3.5 21.6 -105  2.6  FISCHSTÄBCHEN-FÄHREN! UMSTEIGEN! | FISH FINGER FERRIES! CHANGE HERE!
 cherry  1.2 22.5 -102.5
 deko box 6  21.6 -102   1.6 1.2 1.4  2f6fc0
 deko box 6  23.0 -102   1.6 1.2 0.15 f39a2c
@@ -155,7 +155,7 @@ block  -3   22.4 -141.5   1 12 1.8  8ad0f0 d8f2ff
 block  10   22.4 -141.5   1 12 1.8  8ad0f0 d8f2ff
 block   2   22.8 -139.5   2 2 1.2   bfe8ff f2fcff
 block   1.5 22.8 -145     2 2 1.2   bfe8ff f2fcff
-hint    3.5 21.6 -136  2.6  NOCH MAL SPIEGELGLATT!
+hint    3.5 21.6 -136  2.6  NOCH MAL SPIEGELGLATT! | SMOOTH AS GLASS AGAIN!
 cherry  6.5 22.5 -139.5
 cherry  6.5 22.5 -144
 cherry -0.5 22.5 -142
@@ -165,7 +165,7 @@ block   3.5 21.6 -148.5  12 2 1     a8dcf4 eaf8ff
 mblock  6.5 21.6 -152.5   3 3 0.6   2f6fc0 f39a2c   0 -2 0   4 0
 mblock  6.5 22.0 -157     3 3 0.6   2f6fc0 f39a2c   0 -2 0   4 0.75
 mblock  6.5 22.4 -161.5   3 3 0.6   2f6fc0 f39a2c   0 -2 0   4 0.5
-hint    6.5 21.6 -148.5  1.8  OBEN AUF DEN STEMPEL SPRINGEN!
+hint    6.5 21.6 -148.5  1.8  OBEN AUF DEN STEMPEL SPRINGEN! | JUMP ONTO THE TOP OF THE STAMP!
 cherry  6.5 23.4 -157
 cherry  6.5 23.8 -161.5
 
@@ -176,7 +176,7 @@ deko box 4.1 22.0 -169.5  0.8 0.8 0.8  d8f2ff
 deko box 8.9 22.0 -168    0.8 0.8 0.8  d8f2ff
 cyl     6.5 22.6 -177    4.4 3     ff9cc8 fff0f6
 spinner 6.5 22.6 -177    6   1.8
-hint    6.5 22.6 -168  1.8  AUF DIE MITTE SPRINGEN, DORT IST ES SICHER!
+hint    6.5 22.6 -168  1.8  AUF DIE MITTE SPRINGEN, DORT IST ES SICHER! | JUMP ONTO THE MIDDLE, IT IS SAFE THERE!
 cherry  6.5 24.9 -177
 cherry  3   23.6 -177
 cherry 10   23.6 -177

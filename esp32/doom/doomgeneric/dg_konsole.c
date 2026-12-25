@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "d_event.h"
+#include "doomstat.h"
 #include "doomtype.h"
 #include "i_sound.h"
 #include "w_file.h"
@@ -93,16 +94,35 @@ boolean DG_MemDateiExistiert(char *pfad)
 
 // --- Maus und Steuerknüppel ---------------------------------------------------
 
+// Z21: Laufen per Knüppel, in G_BuildTiccmd je Tic auf `forward` addiert –
+// nicht mehr als Maus-y: das hing am Regler „Mouse Sensitivity“ (0,5- bis
+// 1,4-faches Tempo) und galt nur im ersten von mehreren nachgeholten Tics.
+int dg_lauf;
+
 // Drehen (dx, Maus-Einheiten), Laufen (dy, + = vorwärts).
 void DG_Maus(int dx, int dy)
 {
+    dg_lauf = dy;
+    if (dx == 0) return;
     event_t ev;
     ev.type = ev_mouse;
     ev.data1 = 0;
     ev.data2 = dx;
-    ev.data3 = dy;
+    ev.data3 = 0;
     ev.data4 = 0;
     D_PostEvent(&ev);
+}
+
+// Laufen anhalten (Menü, Zwischenbild).
+void DG_Lauf(int dy)
+{
+    dg_lauf = dy;
+}
+
+// Prüfhilfe: Vorwärtswert des letzten Spielerbefehls.
+int DG_LetzterVorwaerts(void)
+{
+    return players[consoleplayer].cmd.forwardmove;
 }
 
 // --- Soundeffekte -------------------------------------------------------------
@@ -465,6 +485,9 @@ int DG_Speichertest(int tic)
                ok ? "gespeichert" : "FEHLT", ok ? (long)st.st_size : 0L, DG_Level(), DG_Modus());
         wartet = -1;
         if (n == 8) {
+            /* Z21: die Testplätze wieder wegräumen */
+            remove(P_SaveGameFile(6));
+            remove(P_SaveGameFile(7));
             printf("Doom-Speichertest: fertig, 8 Spielstände ohne Absturz – Doom beendet\n");
             DG_Beenden();
             return 1;
@@ -474,7 +497,9 @@ int DG_Speichertest(int tic)
         static char name[SAVESTRINGSIZE];
         n++;
         snprintf(name, sizeof name, "TEST %d", n);
-        wartet = (n - 1) % 6;
+        /* Z21: nur die Plätze 6 und 7 (das Menü zeigt 0–5) – vorher
+           überschrieb der Test die echten Spielstände des Nutzers */
+        wartet = 6 + (n - 1) % 2;
         G_SaveGame(wartet, name);
         naechster = tic + 70;
     }

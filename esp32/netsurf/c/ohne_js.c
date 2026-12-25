@@ -49,9 +49,6 @@
 #include "javascript/js.h"
 #include "meldung.h"
 
-/* gui.c-Kopie: Beschriftung des Knopfs (ohne Neuladen) */
-void ns_js_knopf_text(const char *text);
-
 #ifdef ESP_PLATFORM
 #include "esp_log.h"
 #define MELDEN(...) ESP_LOGW("ns_ohne_js", __VA_ARGS__)
@@ -192,17 +189,7 @@ static nsurl *seite(struct browser_window *bw)
 	return h != NULL ? hlcache_handle_get_url(h) : NULL;
 }
 
-/* Beschriftung nach der Sprache des Systems (LANGUAGE, wie lesezeichen.c) */
-static const char *knopf(bool mit)
-{
-	const char *s = getenv("LANGUAGE");
-	bool de = s != NULL && strncmp(s, "de", 2) == 0;
-	if (mit)
-		return de ? "Mit JS" : "With JS";
-	return de ? "Ohne JS" : "No JS";
-}
-
-/* Knopf „Ohne JS“ / „Mit JS“ */
+/* Menü „Ohne JavaScript laden“ / „Mit JavaScript laden“ */
 void ns_ohne_js_umschalten(struct browser_window *bw)
 {
 	nsurl *u;
@@ -218,9 +205,11 @@ void ns_ohne_js_umschalten(struct browser_window *bw)
 	neu_laden(bw, u);
 }
 
-const char *ns_ohne_js_knopftext(struct nsurl *url)
+/* Lädt das Fenster seine Seite ohne JavaScript? (Eintrag im Menü) */
+bool ns_ohne_js_an(struct browser_window *bw)
 {
-	return knopf(ns_ohne_js(url));
+	nsurl *u = bw != NULL ? seite(bw) : NULL;
+	return u != NULL && ns_ohne_js(u);
 }
 
 /* JavaScript dieser Seite an Ort und Stelle abschalten */
@@ -229,7 +218,6 @@ static void js_aus(html_content *htmlc)
 	htmlc->enable_scripting = false;
 	if (htmlc->jsthread != NULL)
 		js_closethread(htmlc->jsthread);
-	ns_js_knopf_text(knopf(true));
 }
 
 static void pruefen(void *p)
@@ -288,6 +276,18 @@ void ns_ohne_js_anfordern(struct browser_window *bw, html_content *htmlc)
 	nsurl *u;
 	if (bw == NULL || htmlc == NULL)
 		return;
+	/* Z24: Unterfenster (Iframe): nicht das Iframe-Fenster neu laden – es
+	 * wird mit der Seite abgeräumt, ohne dass ns_ohne_js_fenster_weg es
+	 * erfährt (Neuladen dann auf freigegebenem Fenster). Sein Skript endet
+	 * ohnehin mit Fehler; JavaScript des Iframes aus. */
+	if (bw->parent != NULL) {
+		/* wie js_aus, aber ohne den Knopf „Ohne JS“: die Seite selbst
+		 * läuft weiter mit JavaScript (Review Z24) */
+		htmlc->enable_scripting = false;
+		if (htmlc->jsthread != NULL)
+			js_closethread(htmlc->jsthread);
+		return;
+	}
 	u = content_get_url(&htmlc->base);
 	if (u == NULL || intern(u) || ns_ohne_js(u))
 		return;

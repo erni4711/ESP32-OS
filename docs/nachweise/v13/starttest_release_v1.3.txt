@@ -1,0 +1,28 @@
+Starttest mit den Release-Dateien v1.3 (22.12.2026)
+Waveshare: aufgespielt per espflash write-bin nach manifest.json (ohne SD-Karte: der Start wartet 3 s auf sie)
+Guition: aktualisiert sich von 1.2 über WLAN auf guition-esp32os.bin (siehe update_guition_1.2_auf_1.3.txt), dann Neustart
+
+== Waveshare (COM3)
+I (1844) app_init: App version:      esp32os-waveshare
+I (1975) pudding_p4: Programm „esp32os_a“, Startziel Konsole
+I (5213) pudding_p4: Startziel Konsole, Spielstand geladen
+I (5743) pudding_fw::slots: Programm „esp32os_a“ als gültig markiert (schon gültig, Code 0)
+I (5761) pudding_p4: [debug] Bildwächter: erstes Bild mit Fenster bei 19 ms (vorher nichts gezeigt)
+I (6551) pudding_p4: [debug] Startbild: Desktop bereit nach 519 ms
+I (7278) pudding_fw::wlan: WLAN: Transport zum C6 bereit, WLAN gestartet in 2066 ms, interner RAM frei 296 → 214 KB
+I (14446) pudding_fw::wlan: WLAN: verbunden in 4537 ms, IP (lokal), Signal -49 dBm, Kanal 6, PHY 802.11ax (HE) (laut Zugangspunkt, C6 kann 802.11ax)
+I (25512) pudding_fw::speicherwacht: SPEICHER t=20s intern frei 215 KB (Block 80, Min 139) PSRAM frei 3626 KB (Block 3136, Min 3176) Pool 12898/15360 KB (Block 12334) Kern-System 2666 KB (Fenster 510 
+I (65709) pudding_fw::speicherwacht: SPEICHER t=60s intern frei 215 KB (Block 80, Min 139) PSRAM frei 3626 KB (Block 3136, Min 3176) Pool 12898/15360 KB (Block 12334) Kern-System 2666 KB (Fenster 510 
+I (89303) pudding_p4: Bilanz 84 s: 0.3 FPS, Arbeit je Bild Mittel 16.9 ms, p99 48.5 ms, max 48.5 ms; verpasste Bildwechsel 59 (1.3 je 100)
+
+== Guition (COM6)
+rst:0x17 (CHIP_USB_UART_RESET),boot:0x10c (SPI_FAST_FLASH_BOOT)
+I (1679) app_init: App version:      esp32os-guition
+I (1691) pudding_p4: Programm „esp32os_b“, Startziel Konsole
+I (1838) pudding_p4: Einstellungen: Sprache en, Helligkeit 8, Bildschirm aus 120 s, Ruhe nach 300 s, Lautstärke 6, Touchpad false, Layout Ch, Hintergrund Verlauf(0), Uhr 1797942648
+I (1839) pudding_p4: Startziel Konsole, Spielstand geladen
+I (2161) pudding_fw::slots: Programm „esp32os_b“ als gültig markiert (schon gültig, Code 0)
+I (2882) pudding_p4: [debug] Startbild: Desktop bereit nach 507 ms
+I (2890) pudding_p4: [debug] Ersteinrichtung: schon erledigt
+I (8475) pudding_fw::wlan: WLAN: verbunden, IP (lokal), Signal -73 dBm, Kanal 6, PHY 802.11ax (HE) (ausgehandelt)
+I (21859) pudding_fw::speicherwacht: SPEICHER t=20s intern frei 214 KB (Block 80, Min 141) PSRAM frei 3715 KB (Block 3200, Min 3260) Pool 15970/18432 KB (Block 15406) Kern-System 2666 KB (Fenster 510 KB in 2) |

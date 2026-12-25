@@ -7,7 +7,7 @@
 //! `werkzeuge/board/c1_fotos.txt`).
 #![cfg(target_pointer_width = "32")]
 use desktop::gesten::Gesten;
-use desktop::tastatur::{HOEHE, sondertaste, tastenmitte};
+use desktop::tastatur::{sondertaste, tastenmitte};
 use kern::{KernAlloc, sys};
 use std::time::Duration;
 
@@ -49,12 +49,7 @@ impl Lauf {
 
 /// Lage der Bildschirmtastatur (wie tastatur::dienst).
 fn tastatur_oben() -> i32 {
-    let y_unten = 360 - desktop::shell::LEISTE_H - HOEHE;
-    match sys::tastatur_soll().1 {
-        Some(f) if f.y1 > y_unten && f.y0 >= HOEHE => 0,
-        Some(f) if f.y1 > y_unten => (f.y1 + 2).min(360 - HOEHE),
-        _ => y_unten,
-    }
+    desktop::tastatur::oben()
 }
 
 fn tippe(l: &mut Lauf, text: &str) {
@@ -111,6 +106,8 @@ fn konsole_per_touch() {
     let wurzel = std::env::temp_dir().join(format!("esp32os_c1t_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(&wurzel).unwrap();
+    // wie am Gerät ohne eigene Wahl; Lagen und Abläufe gelten für diesen Stil
+    kern::thema::vorgabe_setzen(kern::thema::OLDSCHOOL);
     kern::init(&kern::PC, desktop::PROGRAMME);
     kern::datei::einhaengen("/sys", &wurzel);
     kern::datei::einhaengen("/rd/1", &wurzel);

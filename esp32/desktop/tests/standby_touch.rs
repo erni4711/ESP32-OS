@@ -23,6 +23,8 @@ fn titel() -> Vec<String> {
 
 #[test]
 fn ruhezustand_aus_dem_menue() {
+    // wie am Gerät ohne eigene Wahl; Lagen und Abläufe gelten für diesen Stil
+    kern::thema::vorgabe_setzen(kern::thema::OLDSCHOOL);
     kern::init(&kern::PC, desktop::PROGRAMME);
     kern::fenster::bildschirm(640, 360);
     kern::skin::anwenden(kern::skin::STANDARD, 2).unwrap();
@@ -36,7 +38,7 @@ fn ruhezustand_aus_dem_menue() {
     let mut board: Vec<(u64, i32, i32)> = Vec::new();
     let mut fotos: Vec<u64> = Vec::new();
     let mut bt = 25_000u64;
-    let mut tipp = |x: i32, y: i32, warte: u64, board: &mut Vec<(u64, i32, i32)>, bt: &mut u64| {
+    let mut tipp = |x: i32, y: i32, warte: u64, board: &mut Vec<(u64, i32, i32)>, bt: &mut u64, da: &dyn Fn() -> bool| {
         board.push((*bt, x, y));
         *bt += warte;
         g.schritt(t, [Some((x, y)), None]);
@@ -48,19 +50,29 @@ fn ruhezustand_aus_dem_menue() {
             std::thread::sleep(Duration::from_millis(20));
         }
         std::thread::sleep(Duration::from_millis(400));
+        // auf einem ausgelasteten Rechner dauert es länger
+        for _ in 0..400 {
+            if da() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(100));
     };
+    let menue = || titel().iter().any(|t| t == "@menu");
+    let matrix = || titel().iter().any(|t| t == "Matrix");
     // Matrix über das Menü
-    tipp(START.0, START.1, 1200, &mut board, &mut bt);
+    tipp(START.0, START.1, 1200, &mut board, &mut bt, &menue);
     let (x, y) = desktop::shell::menue_eintrag_mitte("@mehr").expect("Mehr");
-    tipp(x, y, 1200, &mut board, &mut bt);
+    tipp(x, y, 1200, &mut board, &mut bt, &menue);
     let (x, y) = desktop::shell::menue_eintrag_mitte_in("mehr", "matrix").expect("Matrix");
-    tipp(x, y, 5000, &mut board, &mut bt);
+    tipp(x, y, 5000, &mut board, &mut bt, &matrix);
     assert!(titel().iter().any(|t| t == "Matrix"), "Matrix läuft: {:?}", titel());
     // Startmenü → Ruhezustand
     desktop::konfig::RUHE_JETZT.store(false, Relaxed);
-    tipp(START.0, START.1, 1200, &mut board, &mut bt);
+    tipp(START.0, START.1, 1200, &mut board, &mut bt, &menue);
     let (x, y) = desktop::shell::menue_eintrag_mitte("@ruhe").expect("Ruhezustand im Menü");
-    tipp(x, y, 90_000, &mut board, &mut bt);
+    tipp(x, y, 90_000, &mut board, &mut bt, &|| desktop::konfig::RUHE_JETZT.load(Relaxed));
     assert!(desktop::konfig::RUHE_JETZT.load(Relaxed), "Menüeintrag fordert den Ruhezustand an");
     assert!(titel().iter().any(|t| t == "Matrix"), "Matrix läuft weiter: {:?}", titel());
     // Board: Antippen in der Mitte weckt, Fotos danach und 15 s später

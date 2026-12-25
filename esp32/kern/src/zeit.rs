@@ -146,6 +146,13 @@ fn letzter_sonntag(y: i64, m: u32) -> i64 {
 }
 
 /// Lokale Zeit als Sekunden seit 1970 (Ortszeit), aus UTC.
+/// Lokale Zeit → UTC (Umkehrung von [`lokal`]; zweimal genähert, damit es
+/// auch in den Stunden nach einer Sommerzeit-Umstellung stimmt).
+pub fn utc_aus_lokal(lokal_s: i64) -> i64 {
+    let u1 = lokal_s - (lokal(lokal_s) - lokal_s);
+    lokal_s - (lokal(u1) - u1)
+}
+
 pub fn lokal(utc: i64) -> i64 {
     let mut t = utc + i64::from(ZONE.load(Ordering::Relaxed));
     if SOMMERZEIT.load(Ordering::Relaxed) {
@@ -201,6 +208,14 @@ mod tests {
         let u = tage_aus_datum(2026, 3, 29) * 86_400 + 3600;
         assert_eq!(lokal(u - 1) - (u - 1), 3600);
         assert_eq!(lokal(u) - u, 7200);
+        // Z19: Ortszeit → UTC, auch in der Stunde vor der Umstellung
+        // (01:30 MEZ am 29.3. = 00:30 UTC; vorher 23:30 am Vortag)
+        assert_eq!(utc_aus_lokal(u + 1800), u - 1800);
+        assert_eq!(utc_aus_lokal(s + 7200), s);
+        assert_eq!(utc_aus_lokal(w + 3600), w);
+        // 25.10.2026 01:00 UTC zurück auf MEZ: 03:30 MEZ = 02:30 UTC
+        let o = tage_aus_datum(2026, 10, 25) * 86_400 + 3600;
+        assert_eq!(utc_aus_lokal(o + 3600 + 5400), o + 5400);
     }
 
     #[test]

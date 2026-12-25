@@ -139,6 +139,38 @@ static SETZEN: [Tone; 2] = [
 ];
 /// Würfelwelt: leiser Schritt.
 static SCHRITT: [Tone; 1] = [Tone::new(Noise, 1600.0, 700.0, 0.05, 0.14).lp(0.25).env(0.0, 0.035)];
+/// Wecker „Glocken“: drei Schläge, jeder mit einem kurzen hellen Oberton.
+static GLOCKEN: [Tone; 6] = [
+    Tone::new(Sine, E6, E6, 0.04, 0.34).env(0.002, 0.9),
+    Tone::new(Sine, 3639.0, 3639.0, 0.02, 0.09).env(0.001, 0.18),
+    Tone::new(Sine, C6, C6, 0.04, 0.34).env(0.002, 0.9).at(0.28),
+    Tone::new(Sine, 2888.0, 2888.0, 0.02, 0.09).env(0.001, 0.18).at(0.28),
+    Tone::new(Sine, G5, G5, 0.04, 0.38).env(0.002, 1.0).at(0.56),
+    Tone::new(Sine, 2164.0, 2164.0, 0.02, 0.09).env(0.001, 0.18).at(0.56),
+];
+/// Wecker „Harfe“: gezupfter Akkord nach oben.
+static HARFE: [Tone; 6] = [
+    Tone::new(Triangle, C5, C5, 0.02, 0.36).env(0.002, 0.46),
+    Tone::new(Triangle, E5, E5, 0.02, 0.34).env(0.002, 0.46).at(0.13),
+    Tone::new(Triangle, G5, G5, 0.02, 0.34).env(0.002, 0.46).at(0.26),
+    Tone::new(Triangle, C6, C6, 0.02, 0.32).env(0.002, 0.46).at(0.39),
+    Tone::new(Triangle, E6, E6, 0.02, 0.30).env(0.002, 0.60).at(0.52),
+    Tone::new(Triangle, G6, G6, 0.02, 0.28).env(0.002, 0.90).at(0.65),
+];
+/// Wecker „Digital“: vier kurze Piepser.
+static DIGITAL: [Tone; 4] = [
+    Tone::new(Pulse, 2048.0, 2048.0, 0.06, 0.16).env(0.001, 0.01),
+    Tone::new(Pulse, 2048.0, 2048.0, 0.06, 0.16).env(0.001, 0.01).at(0.12),
+    Tone::new(Pulse, 2048.0, 2048.0, 0.06, 0.16).env(0.001, 0.01).at(0.24),
+    Tone::new(Pulse, 2048.0, 2048.0, 0.06, 0.16).env(0.001, 0.01).at(0.36),
+];
+/// Taste der Bildschirmtastatur: kurzer, weicher Tick.
+static TASTE: [Tone; 1] = [Tone::new(Sine, 1900.0, 1200.0, 0.012, 0.22).env(0.0, 0.02)];
+/// Mitteilung: zwei weiche Töne nach oben.
+static HINWEIS: [Tone; 2] = [
+    Tone::new(Sine, A5, A5, 0.05, 0.28).env(0.003, 0.3),
+    Tone::new(Sine, E6, E6, 0.05, 0.26).env(0.003, 0.5).at(0.12),
+];
 static RECORD: [Tone; 6] = [
     Tone::new(Pulse, G5, G5, 0.06, 0.22).duty(0.25),
     Tone::new(Pulse, C6, C6, 0.06, 0.22).duty(0.25).at(0.06),
@@ -175,5 +207,10 @@ pub fn tones(s: Sfx) -> &'static [Tone] {
         Sfx::Abbauen => &ABBAUEN,
         Sfx::Setzen => &SETZEN,
         Sfx::Schritt => &SCHRITT,
+        Sfx::Glocken => &GLOCKEN,
+        Sfx::Harfe => &HARFE,
+        Sfx::Digital => &DIGITAL,
+        Sfx::Taste => &TASTE,
+        Sfx::Hinweis => &HINWEIS,
     }
 }

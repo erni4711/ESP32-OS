@@ -27,12 +27,12 @@ pub mod knopfsuche;
 pub mod kern_board;
 #[cfg(feature = "experimental-hati-layout-12m")]
 pub mod ota_push;
+pub mod lora;
 pub mod serial;
 pub mod screenshot_http;
-#[cfg(all(feature = "waveshare-lcd-x", not(any(feature = "doom", feature = "quake"))))]
-pub mod sht3x;
 pub mod pipeline;
 pub mod ppa_mess;
+pub mod sht3x;
 pub mod slots;
 pub mod speicher;
 pub mod speicherwacht;

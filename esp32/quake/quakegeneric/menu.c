@@ -22,7 +22,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 void (*vid_menudrawfn)(void);
 void (*vid_menukeyfn)(int key);
 
-enum {m_none, m_main, m_singleplayer, m_load, m_save, m_multiplayer, m_setup, m_net, m_options, m_video, m_keys, m_help, m_quit, m_serialconfig, m_modemconfig, m_lanconfig, m_gameoptions, m_search, m_slist} m_state;
+enum {m_none, m_main, m_singleplayer, m_load, m_save, m_multiplayer, m_setup, m_net, m_options, m_video, m_keys, m_help, m_quit, m_serialconfig, m_modemconfig, m_lanconfig, m_gameoptions, m_search, m_slist, m_neuesspiel} m_state;
 
 void M_Menu_Main_f (void);
 	void M_Menu_SinglePlayer_f (void);
@@ -74,6 +74,9 @@ void M_Main_Key (int key);
 		void M_Video_Key (int key);
 	void M_Help_Key (int key);
 	void M_Quit_Key (int key);
+void M_NeuesSpiel_Key (int key);
+void M_NeuesSpiel_Draw (void);
+void M_NeuesSpiel_Starten (void);
 void M_SerialConfig_Key (int key);
 	void M_ModemConfig_Key (int key);
 void M_LanConfig_Key (int key);
@@ -409,14 +412,16 @@ void M_SinglePlayer_Key (int key)
 		switch (m_singleplayer_cursor)
 		{
 		case 0:
+			/* ESP32-OS (Z21): SCR_ModalMessage wartet in einer Schleife auf
+			   eine Taste, Tasten kommen aber nur zwischen zwei Bildern an -
+			   das Gerät hing. Die Rückfrage ist ein eigener Menüzustand wie
+			   beim Beenden (OK = ja, Zurück = nein). */
 			if (sv.active)
-				if (!SCR_ModalMessage("Are you sure you want to\nstart a new game?\n"))
-					break;
-			key_dest = key_game;
-			if (sv.active)
-				Cbuf_AddText ("disconnect\n");
-			Cbuf_AddText ("maxplayers 1\n");
-			Cbuf_AddText ("map start\n");
+			{
+				m_state = m_neuesspiel;
+				break;
+			}
+			M_NeuesSpiel_Starten ();
 			break;
 
 		case 1:
@@ -1620,6 +1625,49 @@ void M_Quit_Key (int key)
 
 }
 
+
+/* ESP32-OS (Z21): Rückfrage "neues Spiel" ohne blockierende Schleife */
+void M_NeuesSpiel_Starten (void)
+{
+	key_dest = key_game;
+	m_state = m_none;
+	if (sv.active)
+		Cbuf_AddText ("disconnect\n");
+	Cbuf_AddText ("maxplayers 1\n");
+	Cbuf_AddText ("map start\n");
+}
+
+void M_NeuesSpiel_Draw (void)
+{
+	m_state = m_singleplayer;
+	m_recursiveDraw = true;
+	M_Draw ();
+	m_state = m_neuesspiel;
+	M_DrawTextBox (56, 76, 24, 4);
+	M_Print (64, 84,  " Are you sure you want  ");
+	M_Print (64, 92,  "  to start a new game?  ");
+	M_Print (64, 108, "  OK = yes, Back = no   ");
+}
+
+void M_NeuesSpiel_Key (int key)
+{
+	switch (key)
+	{
+	case K_ESCAPE:
+	case 'n':
+	case 'N':
+		m_state = m_singleplayer;
+		m_entersound = true;
+		break;
+	case 'Y':
+	case 'y':
+	case K_ENTER:
+		M_NeuesSpiel_Starten ();
+		break;
+	default:
+		break;
+	}
+}
 
 void M_Quit_Draw (void)
 {
@@ -3022,6 +3070,10 @@ void M_Draw (void)
 		M_Quit_Draw ();
 		break;
 
+	case m_neuesspiel:
+		M_NeuesSpiel_Draw ();
+		break;
+
 	case m_serialconfig:
 		M_SerialConfig_Draw ();
 		break;
@@ -3112,6 +3164,10 @@ void M_Keydown (int key)
 
 	case m_quit:
 		M_Quit_Key (key);
+		return;
+
+	case m_neuesspiel:
+		M_NeuesSpiel_Key (key);
 		return;
 
 	case m_serialconfig:

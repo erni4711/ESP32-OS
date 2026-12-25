@@ -45,6 +45,7 @@
 #include "html/css.h"
 #include "html/form_internal.h"
 #include "html/object.h"
+#include "utils/messages.h"
 
 /* Von js_quickjs.c: prüft nach einem Umbau, ob inzwischen mehr geändert
  * wurde */
@@ -57,6 +58,17 @@ struct feld {
 	struct textarea *ta; /* Textfeld des alten Baums (getippter Text) */
 	dom_string *initial;
 	bool uebernommen;
+};
+
+/* Z25: Auswahlliste eines Formulars – NetSurf verwendet das Feld weiter,
+ * box_select hängt die Optionen des aktuellen DOM hinter die alten.
+ * Gemerkt: Stand der alten Liste, um sie danach abzutrennen (bzw. bei
+ * Fehler den neuen Teil) */
+struct auswahl {
+	struct form_control *g;
+	struct box *alte_box;
+	struct form_option *letzte, *aktuell;
+	int n, gewaehlt;
 };
 
 struct umbau {
@@ -73,6 +85,8 @@ struct umbau {
 	dom_node **iframe_knoten; /* Knoten je iframe-Fenster (bw->iframes) */
 	int n_iframes;
 	dom_node *fokus, *auswahl, *ziehen;
+	struct auswahl *auswahlen;
+	size_t n_auswahlen;
 };
 
 static struct umbau *umbauten;
@@ -216,11 +230,13 @@ static void objekte_freigeben(html_content *htmlc, struct content_html_object *l
 {
 	struct content_html_object *behalten = htmlc->object_list, *o;
 	for (o = liste; o != NULL; o = o->next) {
-		if (o->content != NULL && o->box != NULL) {
-			content_status s = content_get_status(o->content);
-			if (s == CONTENT_STATUS_LOADING || s == CONTENT_STATUS_READY)
-				htmlc->base.active--;
-		}
+		/* 22.12.: alles ausser DONE zählt noch als offen (object.c löst den
+		 * Inhalt nach einem Fehler). Auch ein Bild, dessen Server noch gar
+		 * nicht geantwortet hat: Es hat noch keinen Inhalt, sein Zustand
+		 * liest sich als ERROR – vorher blieb es für immer mitgezählt, die
+		 * Seite wurde nie fertig („Lädt …“ blieb stehen) */
+		if (o->content != NULL && o->box != NULL && content_get_status(o->content) != CONTENT_STATUS_DONE)
+			htmlc->base.active--;
 	}
 	htmlc->object_list = liste;
 	if (offen)
@@ -250,6 +266,7 @@ static void umbau_freigeben(struct umbau *u)
 		dom_node_unref(u->auswahl);
 	if (u->ziehen)
 		dom_node_unref(u->ziehen);
+	free(u->auswahlen);
 	free(u);
 }
 
@@ -271,11 +288,291 @@ static void textfeld_zurueck(struct feld *f)
 	}
 }
 
+static void optionen_freigeben(struct form_option *o)
+{
+	while (o != NULL) {
+		struct form_option *n = o->next;
+		free(o->text);
+		free(o->value);
+		free(o);
+		o = n;
+	}
+}
+
+/* Gleiche Optionen (dieselben Knoten in derselben Reihenfolge)? Nur
+ * Zeigervergleich – alte Knoten können schon freigegeben sein */
+static bool gleiche_optionen(const struct form_option *a, const struct form_option *b)
+{
+	while (a != NULL && b != NULL && a->node == b->node) {
+		a = a->next;
+		b = b->next;
+	}
+	return a == NULL && b == NULL;
+}
+
+/* Geöffnetes Menü einer Auswahlliste schliessen (ihre Liste ändert sich;
+ * das Menü ist für die alte Anzahl Zeilen bemessen) */
+static void menue_schliessen(html_content *htmlc, struct form_control *g)
+{
+	if (htmlc->visible_select_menu == g)
+		htmlc->visible_select_menu = NULL;
+	if (g->data.select.menu != NULL)
+		form_free_select_menu(g);
+}
+
+static dom_html_element_type art_von(dom_node *n)
+{
+	dom_node_type typ;
+	dom_html_element_type art = DOM_HTML_ELEMENT_TYPE__UNKNOWN;
+	if (n != NULL && dom_node_get_node_type(n, &typ) == DOM_NO_ERR && typ == DOM_ELEMENT_NODE)
+		dom_html_element_get_tag_type((dom_html_element *)n, &art);
+	return art;
+}
+
+/* Zeigt die Optionsliste noch auf die Optionen im DOM (gleiche Knoten in
+ * gleicher Reihenfolge, wie box_select sie sammelt: option und optgroup >
+ * option)? Ein Skript kann während des Umbaus (dom_to_box läuft in
+ * Schritten) Optionen entfernen – dann sind Knoten der Liste womöglich
+ * freigegeben. Vergleicht nur Zeiger. */
+static bool optionen_im_dom(dom_node *sel, struct form_option *o)
+{
+	dom_node *c = NULL, *x;
+	bool ok = true;
+	if (sel == NULL || dom_node_get_first_child(sel, &c) != DOM_NO_ERR)
+		return false;
+	while (c != NULL) {
+		dom_html_element_type art = ok ? art_von(c) : DOM_HTML_ELEMENT_TYPE__UNKNOWN;
+		if (art == DOM_HTML_ELEMENT_TYPE_OPTION) {
+			ok = o != NULL && o->node == (void *)c;
+			if (ok)
+				o = o->next;
+		} else if (art == DOM_HTML_ELEMENT_TYPE_OPTGROUP) {
+			dom_node *c2 = NULL, *x2;
+			if (dom_node_get_first_child(c, &c2) != DOM_NO_ERR)
+				ok = false;
+			while (c2 != NULL) {
+				if (ok && art_von(c2) == DOM_HTML_ELEMENT_TYPE_OPTION) {
+					ok = o != NULL && o->node == (void *)c2;
+					if (ok)
+						o = o->next;
+				}
+				x2 = NULL;
+				dom_node_get_next_sibling(c2, &x2);
+				dom_node_unref(c2);
+				c2 = x2;
+			}
+		}
+		x = NULL;
+		dom_node_get_next_sibling(c, &x);
+		dom_node_unref(c);
+		c = x;
+	}
+	return ok && o == NULL;
+}
+
+/* Angezeigten Text eines Auswahlfelds setzen (Box der Liste, wie
+ * box_select ihn anlegt: Box → Zeilenbox → Textbox) */
+static void auswahl_text(html_content *htmlc, struct form_control *g, const char *text)
+{
+	struct box *ib;
+	char *kopie;
+	if (g->box == NULL || g->box->children == NULL || g->box->children->children == NULL)
+		return;
+	ib = g->box->children->children;
+	kopie = talloc_strdup(htmlc->bctx, text);
+	if (kopie != NULL) {
+		talloc_free(ib->text);
+		ib->text = kopie;
+		ib->length = strlen(kopie);
+	}
+}
+
+/* Alle Auswahllisten der Formulare vor dem Umbau merken – auch solche
+ * ohne Box (display:none): box_select läuft auch für sie und hängt die
+ * Optionen des DOM an die weiterverwendete Liste */
+static bool auswahlen_merken(struct umbau *u, html_content *htmlc)
+{
+	struct form *fo;
+	struct form_control *c;
+	size_t n = 0;
+	for (fo = htmlc->forms; fo != NULL; fo = fo->prev)
+		for (c = fo->controls; c != NULL; c = c->next)
+			if (c->type == GADGET_SELECT)
+				n++;
+	if (n == 0)
+		return true;
+	u->auswahlen = calloc(n, sizeof *u->auswahlen);
+	if (u->auswahlen == NULL)
+		return false;
+	for (fo = htmlc->forms; fo != NULL; fo = fo->prev) {
+		for (c = fo->controls; c != NULL; c = c->next) {
+			struct auswahl *a;
+			if (c->type != GADGET_SELECT)
+				continue;
+			a = &u->auswahlen[u->n_auswahlen++];
+			a->g = c;
+			a->alte_box = c->box;
+			a->letzte = c->data.select.last_item;
+			a->aktuell = c->data.select.current;
+			a->n = c->data.select.num_items;
+			a->gewaehlt = c->data.select.num_selected;
+		}
+	}
+	return true;
+}
+
+/* Nach dem Umbau: Hat box_select Optionen angehängt, die alten (Knoten
+ * womöglich schon entfernt) abtrennen und freigeben, die Auswahl der
+ * neuen aus dem DOM übernehmen (wie form_add_option/box_select beim
+ * ersten Aufbau). Nichts angehängt, aber eine neue Box: das DOM hat keine
+ * Optionen mehr – Liste leeren, Feld von der Box lösen (wie beim ersten
+ * Aufbau ohne Optionen). Nichts angehängt ohne neue Box: box_select lief
+ * nicht (Vorfahr ausgeblendet), die Liste bleibt. */
+static void auswahl_fertig(html_content *htmlc, struct auswahl *a)
+{
+	struct form_control *g = a->g;
+	struct form_option *o, *alt = NULL;
+	bool neue_box = g->box != NULL && g->box != a->alte_box;
+	bool lebt;
+	int n = 0, gewaehlt = 0;
+	const char *text;
+
+	if (g->data.select.num_items == a->n) {
+		struct box *c;
+		if (!neue_box || a->n == 0)
+			return;
+		auswahl_text(htmlc, g, "");
+		menue_schliessen(htmlc, g);
+		optionen_freigeben(g->data.select.items);
+		g->data.select.items = g->data.select.last_item = g->data.select.current = NULL;
+		g->data.select.num_items = g->data.select.num_selected = 0;
+		for (c = htmlc->layout; c != NULL; c = naechste_box(c, htmlc->layout))
+			if (c->gadget == g)
+				c->gadget = NULL;
+		g->box = NULL;
+		return;
+	}
+	if (a->letzte != NULL) {
+		alt = g->data.select.items;
+		g->data.select.items = a->letzte->next;
+		a->letzte->next = NULL;
+	}
+	/* box_select las die Knoten mitten im Umbau – nur anfassen, wenn
+	 * sie noch im DOM hängen (sonst folgt ohnehin ein Neu-Layout) */
+	lebt = optionen_im_dom((dom_node *)g->node, g->data.select.items);
+	g->data.select.last_item = NULL;
+	g->data.select.current = NULL;
+	for (o = g->data.select.items; o != NULL; o = o->next) {
+		bool an = o->selected;
+		g->data.select.last_item = o;
+		n++;
+		if (lebt && dom_html_option_element_get_selected(o->node, &an) != DOM_NO_ERR)
+			an = false;
+		if (an && (gewaehlt == 0 || g->data.select.multiple)) {
+			gewaehlt++;
+			g->data.select.current = o;
+		} else {
+			an = false;
+		}
+		o->selected = o->initial_selected = an;
+	}
+	g->data.select.num_items = n;
+	g->data.select.num_selected = gewaehlt;
+	if (!g->data.select.multiple && gewaehlt == 0 && g->data.select.items != NULL) {
+		o = g->data.select.items;
+		o->selected = o->initial_selected = true;
+		g->data.select.current = o;
+		g->data.select.num_selected = 1;
+		if (lebt)
+			dom_html_option_element_set_selected(o->node, true);
+	}
+	if (alt != NULL) {
+		if (!gleiche_optionen(alt, g->data.select.items))
+			menue_schliessen(htmlc, g);
+		optionen_freigeben(alt);
+	}
+	/* angezeigter Text (box_select nahm die Auswahl der alten Liste) */
+	if (g->data.select.num_selected == 0)
+		text = messages_get("Form_None");
+	else if (g->data.select.num_selected == 1)
+		text = g->data.select.current->text;
+	else
+		text = messages_get("Form_Many");
+	if (neue_box)
+		auswahl_text(htmlc, g, text);
+}
+
+/* Bei Fehler: den neuen Teil der Liste wieder abtrennen */
+static void auswahl_zurueck(struct auswahl *a)
+{
+	struct form_control *g = a->g;
+	if (g->data.select.num_items == a->n)
+		return;
+	if (a->letzte != NULL) {
+		optionen_freigeben(a->letzte->next);
+		a->letzte->next = NULL;
+	} else {
+		optionen_freigeben(g->data.select.items);
+		g->data.select.items = NULL;
+	}
+	g->data.select.last_item = a->letzte;
+	g->data.select.current = a->aktuell;
+	g->data.select.num_items = a->n;
+	g->data.select.num_selected = a->gewaehlt;
+}
+
+/* Z25: Optionslisten zweier Felder tauschen (frei stehende Auswahlliste:
+ * das alte Feld bekommt die Optionen des aktuellen DOM) */
+static void optionen_tauschen(struct form_control *a, struct form_control *b)
+{
+	struct form_option *items = a->data.select.items, *last = a->data.select.last_item, *cur = a->data.select.current;
+	int n = a->data.select.num_items, sel = a->data.select.num_selected;
+	bool mult = a->data.select.multiple;
+	a->data.select.items = b->data.select.items;
+	a->data.select.last_item = b->data.select.last_item;
+	a->data.select.current = b->data.select.current;
+	a->data.select.num_items = b->data.select.num_items;
+	a->data.select.num_selected = b->data.select.num_selected;
+	a->data.select.multiple = b->data.select.multiple;
+	b->data.select.items = items;
+	b->data.select.last_item = last;
+	b->data.select.current = cur;
+	b->data.select.num_items = n;
+	b->data.select.num_selected = sel;
+	b->data.select.multiple = mult;
+}
+
+/* Z25: Knoten, die nicht mehr im Dokument hängen, behielten den Zeiger auf
+ * ihre Box im alten Baum (nutzdaten_loeschen erreicht nur Knoten im
+ * Dokument) – vor dem Freigeben des alten Baums löschen, wo er noch
+ * dorthin zeigt. Fügt ein Skript den Knoten später wieder ein, fände
+ * box_for_node sonst freigegebenen Speicher. */
+static void alte_zeiger_loeschen(struct box *layout)
+{
+	struct box *b;
+	void *da, *alt;
+	for (b = layout; b != NULL; b = naechste_box(b, layout)) {
+		if (b->node == NULL)
+			continue;
+		da = NULL;
+		if (dom_node_get_user_data(b->node, corestring_dom___ns_key_box_node_data, &da) == DOM_NO_ERR && da == b)
+			dom_node_set_user_data(b->node, corestring_dom___ns_key_box_node_data, NULL, NULL, &alt);
+	}
+}
+
 /* Alten Baum wiederherstellen (Fehler oder Abbruch des Umbaus) */
 static void zurueck(struct umbau *u)
 {
 	html_content *htmlc = u->htmlc;
+	struct form *fo;
+	struct form_control *c;
 	size_t i;
+	/* Z25: Felder der Formulare, deren Box im teilweisen Baum lag, zeigten
+	 * danach auf freigegebenen Speicher – alle lösen, die gemerkten
+	 * bekommen unten ihre alte Box zurück */
+	for (fo = htmlc->forms; fo != NULL; fo = fo->prev)
+		for (c = fo->controls; c != NULL; c = c->next)
+			c->box = NULL;
 	/* teilweise gebauter neuer Baum und seine Objekte */
 	objekte_freigeben(htmlc, htmlc->object_list, false);
 	htmlc->object_list = u->objekte;
@@ -291,6 +588,8 @@ static void zurueck(struct umbau *u)
 	 * (Speicher) oder Schliessen während des Umbaus) */
 	for (i = 0; i < u->n_felder; i++)
 		textfeld_zurueck(&u->felder[i]);
+	for (i = 0; i < u->n_auswahlen; i++)
+		auswahl_zurueck(&u->auswahlen[i]);
 	for (i = 0; i < u->n_felder; i++)
 		u->felder[i].g->box = u->felder[i].alte_box;
 	nutzdaten_loeschen((dom_node *)htmlc->document);
@@ -317,7 +616,9 @@ static void umbau_fertig(html_content *htmlc, bool ok)
 		return;
 	}
 
-	/* 1. Formularfelder */
+	/* 1. Formularfelder (Auswahllisten der Formulare zuerst) */
+	for (i = 0; i < u->n_auswahlen; i++)
+		auswahl_fertig(htmlc, &u->auswahlen[i]);
 	for (b = htmlc->layout; b != NULL; b = naechste_box(b, htmlc->layout)) {
 		struct form_control *neu = b->gadget;
 		struct feld *f;
@@ -327,7 +628,8 @@ static void umbau_fertig(html_content *htmlc, bool ok)
 		if (f == NULL || f->uebernommen)
 			continue;
 		if (f->g == neu) {
-			/* Feld eines Formulars (wiederverwendet): altes Textfeld behalten */
+			/* Feld eines Formulars (wiederverwendet): altes Textfeld behalten,
+			 * Auswahlliste nur mit den Optionen des aktuellen DOM */
 			textfeld_zurueck(f);
 			f->uebernommen = true;
 		} else if (neu->form == NULL && f->g->form == NULL && neu->type == f->g->type) {
@@ -339,6 +641,14 @@ static void umbau_fertig(html_content *htmlc, bool ok)
 			f->g->box = b;
 			if (htmlc->visible_select_menu == neu)
 				htmlc->visible_select_menu = f->g;
+			if (neu->type == GADGET_SELECT) {
+				/* Optionen des aktuellen DOM ins alte Feld, die alten
+				 * gehen mit `neu` */
+				bool gleich = gleiche_optionen(f->g->data.select.items, neu->data.select.items);
+				optionen_tauschen(f->g, neu);
+				if (!gleich)
+					menue_schliessen(htmlc, f->g);
+			}
 			form_free_control(neu);
 			f->uebernommen = true;
 		}
@@ -363,7 +673,10 @@ static void umbau_fertig(html_content *htmlc, bool ok)
 	/* 2. iframes: Fenster auf die neuen Boxen umhängen */
 	for (fr = htmlc->iframe; fr != NULL; fr = fr->next)
 		n_neu++;
-	iframes_gleich = u->bw != NULL && n_neu == u->n_iframes;
+	/* Z25: die Fenster können sich seit dem Start des Umbaus geändert
+	 * haben – nur umhängen, wenn es noch dieselbe Anzahl ist */
+	iframes_gleich = u->bw != NULL && n_neu == u->n_iframes && u->bw->iframe_count == u->n_iframes &&
+	                 (u->n_iframes == 0 || u->bw->iframes != NULL);
 	if (iframes_gleich) {
 		int k;
 		for (k = 0; k < u->n_iframes && iframes_gleich; k++) {
@@ -385,7 +698,7 @@ static void umbau_fertig(html_content *htmlc, bool ok)
 				}
 			}
 		}
-	} else if (u->bw != NULL && u->n_iframes > 0) {
+	} else if (u->bw != NULL && u->bw->iframe_count > 0) {
 		/* Menge geändert: alte Fenster schliessen (solange ihre alten
 		 * Boxen noch leben), neue nach dem Layout anlegen */
 		browser_window_destroy_iframes(u->bw);
@@ -426,6 +739,7 @@ static void umbau_fertig(html_content *htmlc, bool ok)
 	/* 4. Alte Objekte und alten Baum freigeben */
 	objekte_freigeben(htmlc, u->objekte, htmlc->bw != NULL);
 	htmlc->num_objects = (unsigned)objekte_zaehlen(htmlc->object_list);
+	alte_zeiger_loeschen(u->layout);
 	talloc_free(u->bctx);
 	neu_layouts++;
 
@@ -435,6 +749,9 @@ static void umbau_fertig(html_content *htmlc, bool ok)
 	if (u->bw != NULL && !iframes_gleich && n_neu > 0)
 		browser_window_create_iframes(u->bw);
 	umbau_freigeben(u);
+	/* das letzte offene Bild ist mit dem alten Baum gegangen (ein Skript hat
+	 * es entfernt): die Seite ist fertig, niemand sonst meldet es */
+	html_proceed_to_done(htmlc);
 	ns_js_neu_layout_fertig(htmlc);
 }
 
@@ -475,6 +792,11 @@ bool ns_neu_layout(html_content *htmlc)
 			dom_node_unref(html);
 			return false;
 		}
+	}
+	if (!auswahlen_merken(u, htmlc)) {
+		umbau_freigeben(u);
+		dom_node_unref(html);
+		return false;
 	}
 	if (u->bw->iframe_count > 0) {
 		u->iframe_knoten = calloc((size_t)u->bw->iframe_count, sizeof(dom_node *));
@@ -557,4 +879,14 @@ void ns_stylesheets_zaehlen(html_content *htmlc, unsigned *fertig, unsigned *lad
 		else if (content_get_status(h) != CONTENT_STATUS_ERROR)
 			(*ladend)++;
 	}
+}
+
+/* Z25: box_select (box_special_esp32os.c, build.rs) gibt ein Feld bei
+ * Fehler oder ohne Optionen frei. Ein Feld eines Formulars steht aber in
+ * dessen Liste und beim Neu-Layout in den gemerkten Feldern – es bleibt
+ * (ohne Box); nur frei stehende Felder werden freigegeben. */
+void ns_auswahl_aufgeben(struct form_control *g)
+{
+	if (g->form == NULL)
+		form_free_control(g);
 }

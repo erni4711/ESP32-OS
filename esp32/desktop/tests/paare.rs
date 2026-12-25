@@ -3,7 +3,7 @@
 //! gefunden ist; Bildschirmfoto mit offenen Karten, Neues Spiel.
 
 use desktop::gesten::Gesten;
-use desktop::paare::{FX, FY, KARTEN, karte_mitte, knopf_mitte, zuletzt};
+use desktop::paare::{FX, FY, K_NEU, KARTEN, karte_mitte, zuletzt};
 use kern::{KernAlloc, sys};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -80,7 +80,54 @@ fn paare_tippen_bis_zum_ersten_paar() {
     let (w, h, px) = sys::foto();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
     desktop::bild_schreiben(&dir.join("paare.png"), &spatz::image::encode_png(w, h, &px));
-    tippen(&mut g, &mut t, knopf_mitte());
+    let (x, y) = desktop::ui::knopf_mitte("paare", K_NEU).unwrap();
+    tippen(&mut g, &mut t, (x - AX, y - AY));
     bis(|| zuletzt().contains("Bereit") && zahl("Zuege ") == 0, "neues Spiel");
     eprintln!("Paare: {}", zuletzt());
+
+    // Z134: mit Animationen drehen sich die Karten um; zwei schnelle Tipps
+    // (der zweite, während die erste sich noch dreht) zählen beide
+    kern::fenster::BEWEGUNG.store(true, std::sync::atomic::Ordering::Relaxed);
+    let halt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let a = halt.clone();
+    let faden = std::thread::spawn(move || {
+        let mut v: Vec<Vec<u32>> = Vec::new();
+        while !a.load(std::sync::atomic::Ordering::Relaxed) {
+            let px = sys::foto().2;
+            if v.last() != Some(&px) {
+                v.push(px);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        v
+    });
+    for k in [7, 8] {
+        let (x, y) = karte_mitte(k);
+        g.schritt(t, [Some((AX + x, AY + y)), None]);
+        g.schritt(t + 40, [None, None]);
+        g.schritt(t + 130, [None, None]);
+        t += 200;
+        std::thread::sleep(Duration::from_millis(90));
+    }
+    bis(|| zahl("Zuege ") == 1, "beide Tipps zählen");
+    let ruhig = sys::foto().2;
+    std::thread::sleep(Duration::from_millis(100));
+    halt.store(true, std::sync::atomic::Ordering::Relaxed);
+    let bilder = faden.join().unwrap();
+    if std::env::var("BILDER").is_ok() {
+        for (i, px) in bilder.iter().enumerate().take(60) {
+            desktop::bild_schreiben(&Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("paare_{i:02}.png")), &spatz::image::encode_png(640, 360, px));
+        }
+    }
+    assert!(bilder.len() > 8, "{} Zwischenbilder", bilder.len());
+    // offen sieht die Karte aus wie ohne Bewegung
+    kern::fenster::BEWEGUNG.store(false, std::sync::atomic::Ordering::Relaxed);
+    let karten = |px: &[u32]| -> Vec<u32> {
+        let ((x0, y0), (x1, y1)) = (karte_mitte(7), karte_mitte(8));
+        (AY + y0 - 27..AY + y1 + 27).flat_map(|y| (AX + x0 - 33..AX + x1 + 33).map(move |x| (y * 640 + x) as usize)).map(|i| px[i]).collect()
+    };
+    kern::kern_abschnitt(|| kern::fenster::mit_welt(kern::fenster::Welt::alle_neu_zeichnen));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(zahl("offen "), 2 - 2 * zahl("Paare "), "noch offen");
+    assert!(karten(&ruhig) == karten(&sys::foto().2), "umgedreht wie frisch gezeichnet");
 }

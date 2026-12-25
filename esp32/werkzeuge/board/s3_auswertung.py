@@ -1,7 +1,7 @@
 """S3: Bildrate je Phase aus dem Board-Log.
 
 Das Log hat alle 2 s eine Zeile „Desktop: X Bilder/s neu, Y übersprungen/s,
-Fläche F px/Bild, Compositor C ms/Bild“ (Zeitstempel I (ms) ab Start).
+Fläche F px/Bild, Compositor C ms je neuem Bild“ (Zeitstempel I (ms) ab Start).
 Die Phasen (s3_phasen.txt: Name, Beginn, Ende in ms ab Desktop-Start) werden
 auf die Log-Zeit umgerechnet (Desktop-Start = Zeile „ESP32-OS-Desktop
 startet“); gemittelt werden die 2-s-Fenster, die ganz in der Phase liegen.
@@ -19,7 +19,7 @@ def main():
     start = None
     messung = []
     zeit = re.compile(r'^[IWE] \((\d+)\)')
-    desk = re.compile(r'Desktop: ([\d.]+) Bilder/s neu, ([\d.]+) übersprungen/s, Fläche (\d+) px/Bild, Compositor ([\d.]+) ms/Bild')
+    desk = re.compile(r'Desktop: ([\d.]+) Bilder/s neu, ([\d.]+) übersprungen/s, Fläche (\d+) px/Bild, Compositor ([\d.]+) ms')
     for z in zeilen:
         m = zeit.match(z)
         if not m:

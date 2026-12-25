@@ -20,9 +20,9 @@ const AUSSEN_VOR: &[&str] = &["absturz_test", "endlostest", "messung", "http_tcp
 
 /// Fensterbild ruhig? (zweimal gleich im Abstand von 150 ms)
 fn ruhig(slot: usize) -> Option<Vec<u16>> {
-    let a = kern::fenster::mit_welt(|w| w.slots.get(slot)?.as_ref()?.fenster.as_ref().map(|f| f.buf.px.clone()))?;
+    let a = kern::fenster::mit_welt(|w| w.slots.get(slot)?.as_ref()?.fenster.as_ref().map(|f| f.bild().px.clone()))?;
     std::thread::sleep(Duration::from_millis(150));
-    let b = kern::fenster::mit_welt(|w| w.slots.get(slot)?.as_ref()?.fenster.as_ref().map(|f| f.buf.px.clone()))?;
+    let b = kern::fenster::mit_welt(|w| w.slots.get(slot)?.as_ref()?.fenster.as_ref().map(|f| f.bild().px.clone()))?;
     (a == b).then_some(a)
 }
 
@@ -44,17 +44,17 @@ fn rahmen_pruefen(slot: usize) -> Vec<String> {
         if !matches!(f.stil, 3 | 4) {
             return fehler;
         }
-        let ist = f.buf.clone();
-        kern::fenster::rahmen_zeichnen(f, &skin, aktiv);
-        kern::fenster::kopf_zeichnen(f, &skin, aktiv, titel_farbe);
-        let soll = std::mem::replace(&mut f.buf, ist);
+        let ist = f.bild().clone();
+        kern::fenster::rahmen_zeichnen(f, &mut f.bild(), &skin, aktiv);
+        kern::fenster::kopf_zeichnen(f, &mut f.bild(), &skin, aktiv, titel_farbe);
+        let soll = std::mem::replace(&mut *f.bild(), ist.clone());
         let (bw, bh, k, r) = (f.w as usize, f.h as usize, skin.hoehe as usize, kern::fenster::RAHMEN as usize);
         let mut zaehlen = |name: &str, x0: usize, y0: usize, x1: usize, y1: usize| {
             let mut n = 0;
             let mut erst = None;
             for y in y0..y1.min(bh) {
                 for x in x0..x1.min(bw) {
-                    if f.buf.px[y * bw + x] != soll.px[y * bw + x] {
+                    if ist.px[y * bw + x] != soll.px[y * bw + x] {
                         n += 1;
                         erst.get_or_insert((x, y));
                     }
@@ -78,6 +78,8 @@ fn alle_fenster_mit_sauberem_rahmen() {
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(&wurzel).unwrap();
     std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../kolibri/daten/logo.png"), wurzel.join("logo.png")).unwrap();
+    // wie am Gerät ohne eigene Wahl; Lagen und Abläufe gelten für diesen Stil
+    kern::thema::vorgabe_setzen(kern::thema::OLDSCHOOL);
     kern::init(&kern::PC, desktop::PROGRAMME);
     for p in ["/sys", "/rd/1", "/sd0/1"] {
         kern::datei::einhaengen(p, &wurzel);

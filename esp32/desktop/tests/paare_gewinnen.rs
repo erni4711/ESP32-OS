@@ -1,8 +1,8 @@
 //! Paare per Finger gewinnen (feste Saat): jedes Paar nacheinander
 //! aufdecken; am Ende „Gewonnen“ mit 12 Zügen, der Bestwert steht in den
-//! Einstellungen.
+//! Einstellungen; „Nochmal“ auf der Karte beginnt ein neues Spiel.
 
-use desktop::paare::{FX, FY, KARTEN, SAAT, Spiel, karte_mitte, zuletzt};
+use desktop::paare::{FX, FY, K_NEU, KARTEN, SAAT, Spiel, karte_mitte, zuletzt};
 use desktop::gesten::Gesten;
 use kern::KernAlloc;
 use std::sync::atomic::Ordering;
@@ -38,6 +38,18 @@ fn tippen(g: &mut Gesten, t: &mut u64, (x, y): (i32, i32)) {
 
 fn zahl(wort: &str) -> u32 {
     zuletzt().split(", ").find_map(|t| t.strip_prefix(wort)).and_then(|n| n.trim().parse().ok()).unwrap_or(u32::MAX)
+}
+
+/// Alle Knöpfe mit der Kennung `id` (Bildschirm-Mitte), zuletzt der auf der
+/// Karte über dem Spielfeld.
+fn knoepfe(programm: &str, id: u32) -> Vec<(i32, i32)> {
+    let pids: Vec<u32> = kern::liste().iter().filter(|p| p.name == programm && !p.endet).map(|p| p.pid).collect();
+    kern::kern_abschnitt(|| {
+        kern::fenster::mit_welt(|w| {
+            let f = w.slots.iter().flatten().filter(|s| pids.contains(&s.pid)).find_map(|s| s.fenster.as_ref());
+            f.map_or(Vec::new(), |f| f.knoepfe.iter().filter(|k| !k.system && k.id == id).map(|k| (f.x + k.x + k.w / 2, f.y + k.y + k.h / 2)).collect())
+        })
+    })
 }
 
 fn starten(name: &str, wurzel: &std::path::Path) {
@@ -79,7 +91,16 @@ fn paare_per_finger_gewinnen() {
         bis(|| zahl("Paare ") == paare && zahl("Zuege ") == paare, "Paar gefunden");
     }
     bis(|| zuletzt().ends_with("Gewonnen"), "gewonnen");
-    let ini = || std::fs::read_to_string(wurzel.join("settings/esp32os.ini")).unwrap_or_default();
+    let ini = || desktop::konfig::nachsehen(&wurzel.join("settings/esp32os.ini")).unwrap_or_default();
     bis(|| ini().contains("best_pairs=12"), "Bestwert gespeichert");
+    bis(|| knoepfe("paare", K_NEU).len() == 2, "„Nochmal“ auf der Karte");
+    std::thread::sleep(Duration::from_millis(300));
+    let (w, h, px) = kern::sys::foto();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
+    desktop::bild_schreiben(&dir.join("paare_gewonnen.png"), &spatz::image::encode_png(w, h, &px));
     eprintln!("Paare: {}", zuletzt());
+    let (x, y) = knoepfe("paare", K_NEU)[1];
+    tippen(&mut g, &mut t, (x - AX, y - AY));
+    bis(|| zuletzt().contains("Bereit") && zahl("Zuege ") == 0, "neues Spiel");
+    assert_eq!(knoepfe("paare", K_NEU).len(), 1, "Karte weg");
 }

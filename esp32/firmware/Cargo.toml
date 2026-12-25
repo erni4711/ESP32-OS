@@ -85,6 +85,14 @@ codegen-units = 1
 # Debug-Infos landen nicht im Flash, helfen aber bei Absturzmeldungen.
 debug = true
 
+# Z49a: Desktop-Programme auf Grösse optimiert (Guition-Platz knapp).
+# Gemessen: Guition −404 KB (6 020 272 → 5 616 224 Bytes); Desktop bereit
+# 502/505 ms wie vorher, @icon zeichnet in 74 statt 70 ms, Musik in
+# Echtzeit (88 832 Frames nach 4 s), PDF-Seite 122 ms. Spiele, NetSurf und
+# die Decoder-Crates bleiben auf opt-level 3.
+[profile.release.package.desktop]
+opt-level = "s"
+
 [profile.dev]
 opt-level = "s"
 debug = true

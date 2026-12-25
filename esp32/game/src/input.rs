@@ -25,7 +25,8 @@ pub const MAX_TOUCH: usize = 2;
 pub struct Input {
     /// Gedrückte Knöpfe (Bitmaske aus [`btn`]).
     pub held: u8,
-    /// Berührungen in logischen Koordinaten (320×180), die erste zuerst.
+    /// Berührungen in logischen Koordinaten (320×180); jeder Finger behält
+    /// seinen Platz, solange er liegt.
     pub touch: [Option<(u16, u16)>; MAX_TOUCH],
 }
 
@@ -89,9 +90,137 @@ pub fn panel_to_raster(p: (u16, u16), panel_w: u16, panel_h: u16, flip: bool, ra
     ((x * w / bw) as u16, (y * h / bh) as u16)
 }
 
+/// Z21: Finger über ihre Kennung (GT911: erstes Byte je Punkt) auf feste
+/// Plätze legen. Ein Finger, der liegen bleibt, behält seinen Platz; neue
+/// Finger nehmen den ersten freien. Vorher rutschte nach dem Abheben des
+/// ersten von zwei Fingern der zweite auf Platz 0 – ohne neues Aufsetzen,
+/// also sprang etwa der Steuerknüppel auf den Springen-Knopf.
+///
+/// `alt`: Plätze des vorigen Stands (Kennung je Platz, None = frei);
+/// `punkte`: gemeldete (Kennung, Punkt) in Meldereihenfolge. Ergebnis:
+/// neue Punkte und Kennungen je Platz.
+pub fn finger_zuordnen(
+    alt: [Option<u8>; MAX_TOUCH],
+    punkte: &[(u8, (u16, u16))],
+) -> ([Option<(u16, u16)>; MAX_TOUCH], [Option<u8>; MAX_TOUCH]) {
+    let mut neu = [None; MAX_TOUCH];
+    let mut ids = [None; MAX_TOUCH];
+    for &(id, p) in punkte {
+        if let Some(k) = alt.iter().position(|&a| a == Some(id))
+            && ids[k].is_none()
+        {
+            neu[k] = Some(p);
+            ids[k] = Some(id);
+        }
+    }
+    for &(id, p) in punkte {
+        if ids.contains(&Some(id)) {
+            continue;
+        }
+        if let Some(k) = ids.iter().position(Option::is_none) {
+            neu[k] = Some(p);
+            ids[k] = Some(id);
+        }
+    }
+    (neu, ids)
+}
+
+/// Panelpunkte zwischen dem vorigen Finger eines Platzes und dem nächsten:
+/// So weit weg ist es ein anderer Finger, näher nur ein Aussetzer.
+const ANDERER_AB: u16 = 40;
+
+/// Die Finger zwischen zwei Bildern (der Touch-Chip meldet öfter, als ein
+/// Bild sie abholt).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Fingerstand {
+    jetzt: [Option<(u16, u16)>; MAX_TOUCH],
+    ids: [Option<u8>; MAX_TOUCH],
+    /// Seit dem letzten Abholen aufgesetzt
+    auf: [Option<(u16, u16)>; MAX_TOUCH],
+    /// Zuletzt abgeholt
+    geholt: [Option<(u16, u16)>; MAX_TOUCH],
+}
+
+impl Fingerstand {
+    /// Neuer Stand nach [`finger_zuordnen`].
+    pub fn melden(&mut self, punkte: [Option<(u16, u16)>; MAX_TOUCH], ids: [Option<u8>; MAX_TOUCH]) {
+        for k in 0..MAX_TOUCH {
+            if punkte[k].is_some() && (self.jetzt[k].is_none() || self.ids[k] != ids[k]) {
+                self.auf[k] = punkte[k];
+            }
+        }
+        (self.jetzt, self.ids) = (punkte, ids);
+    }
+
+    /// Finger für dieses Bild: der jetzige Stand; einer, der seit dem letzten
+    /// Bild aufgesetzt und schon wieder losgelassen hat, wird nachgereicht.
+    /// Z129: Liegt auf einem Platz inzwischen ein anderer Finger, kommt
+    /// zuerst ein Bild ohne – sonst sähe es aus, als wäre der erste dorthin
+    /// gerutscht, und sein Tipp ginge verloren.
+    pub fn holen(&mut self) -> [Option<(u16, u16)>; MAX_TOUCH] {
+        core::array::from_fn(|k| {
+            if let (Some(a), Some(b)) = (self.geholt[k], self.auf[k])
+                && a.0.abs_diff(b.0).max(a.1.abs_diff(b.1)) > ANDERER_AB
+            {
+                self.geholt[k] = None;
+                return None;
+            }
+            self.geholt[k] = self.jetzt[k].or(self.auf[k].take());
+            self.auf[k] = None;
+            self.geholt[k]
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Z129: kurze Tipps und ein Wechsel des Fingers zwischen zwei Bildern.
+    #[test]
+    fn finger_zwischen_zwei_bildern() {
+        let (a, b) = ((100, 100), (400, 300));
+        let mut f = Fingerstand::default();
+        // aufgesetzt und schon wieder weg: ein Bild lang da
+        f.melden([Some(a), None], [Some(0), None]);
+        f.melden([None, None], [None, None]);
+        assert_eq!([f.holen(), f.holen()], [[Some(a), None], [None, None]]);
+        // anderer Finger auf demselben Platz (dieselbe Kennung, dazwischen
+        // weg): erst los, dann der neue – auch wenn er auch schon weg ist
+        f.melden([Some(a), None], [Some(0), None]);
+        assert_eq!(f.holen(), [Some(a), None]);
+        f.melden([None, None], [None, None]);
+        f.melden([Some(b), None], [Some(0), None]);
+        assert_eq!([f.holen(), f.holen(), f.holen()], [[None, None], [Some(b), None], [Some(b), None]]);
+        // im selben Bericht getauscht (andere Kennung)
+        f.melden([Some(a), None], [Some(1), None]);
+        f.melden([None, None], [None, None]);
+        assert_eq!([f.holen(), f.holen(), f.holen()], [[None, None], [Some(a), None], [None, None]]);
+        // Aussetzer beim Ziehen: derselbe Finger, keine Lücke
+        f.melden([Some(a), None], [Some(0), None]);
+        assert_eq!(f.holen(), [Some(a), None]);
+        f.melden([None, None], [None, None]);
+        f.melden([Some((110, 104)), None], [Some(0), None]);
+        assert_eq!(f.holen(), [Some((110, 104)), None]);
+    }
+
+    #[test]
+    fn finger_behalten_ihren_platz() {
+        // zwei Finger setzen auf: Meldereihenfolge
+        let (p, ids) = finger_zuordnen([None, None], &[(0, (10, 10)), (1, (300, 100))]);
+        assert_eq!(p, [Some((10, 10)), Some((300, 100))]);
+        // der erste hebt ab: der zweite bleibt auf Platz 1
+        let (p, ids) = finger_zuordnen(ids, &[(1, (301, 101))]);
+        assert_eq!(p, [None, Some((301, 101))]);
+        // ein neuer Finger nimmt den freien Platz 0
+        let (p, ids) = finger_zuordnen(ids, &[(1, (302, 102)), (2, (20, 20))]);
+        assert_eq!(p, [Some((20, 20)), Some((302, 102))]);
+        // mehr Finger als Plätze: die liegenden bleiben, der fünfte fällt weg
+        let (p, _) = finger_zuordnen(ids, &[(4, (5, 5)), (2, (21, 21)), (1, (303, 103))]);
+        assert_eq!(p, [Some((21, 21)), Some((303, 103))]);
+        // alle weg
+        assert_eq!(finger_zuordnen(ids, &[]).0, [None, None]);
+    }
 
     #[test]
     fn panel_corners_map_onto_landscape() {
@@ -133,7 +262,6 @@ mod tests {
         assert_eq!(panel_to_raster((0, 1279), 800, 1280, true, (1280, 800)), (1279, 799));
         assert_eq!(panel_to_raster((799, 0), 800, 1280, true, (1280, 800)), (0, 0));
     }
-
     /// Y10 (Bildschirm um 180° gedreht, beide Boards): Ein Tipp trifft im
     /// gedrehten Bild genau das Feld, das ungedreht am gegenüberliegenden
     /// Panelpunkt läge – auf dem ganzen Panel, auch in den Balken des

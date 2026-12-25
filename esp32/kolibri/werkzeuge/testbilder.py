@@ -79,6 +79,11 @@ speichern("gif_anim", f1, "GIF", save_all=True, append_images=[f2], duration=[10
 speichern("jpg_444", g.convert("RGB"), "JPEG", quality=95, subsampling=0)
 speichern("jpg_420", g.convert("RGB"), "JPEG", quality=90, subsampling=2)
 speichern("jpg_grau", g.convert("L"), "JPEG", quality=90)
+# Z21: CMYK (Adobe-Marker, Werte invertiert gespeichert)
+# Pillow wandelt RGB ohne Schwarzanteil um (K = 0): K als Verlauf dazu
+_c, _m, _y, _k = g.convert("CMYK").split()
+_k = Image.linear_gradient("L").resize(g.size)
+speichern("jpg_cmyk", Image.merge("CMYK", (_c, _m, _y, _k)), "JPEG", quality=95)
 speichern("jpg_restart", g.convert("RGB"), "JPEG", quality=85, subsampling=2, restart_marker_blocks=2) if "restart_marker_blocks" in Image.SAVE.get("JPEG").__code__.co_varnames else None
 # Progressive JPEGs (B0b): Spektralauswahl + schrittweise Näherung (libjpeg-Skript)
 speichern("jpg_prog_444", g.convert("RGB"), "JPEG", quality=95, subsampling=0, progressive=True)

@@ -30,7 +30,7 @@ int netsurf_fb_main(int argc, char **argv);
 /* Stil: skinned (3); X-Bits Titel (1), Koordinaten im Arbeitsbereich (2),
  * Arbeitsbereich nicht füllen (4) */
 #define STIL 0x73
-#define TITEL "NetSurf"
+#define TITEL "Browser"
 
 static int fx, fy, fw, fh;	/* Fenster (aussen) */
 static bool zu;			/* Schliessen gedrückt */
@@ -88,12 +88,16 @@ static void arbeitsflaeche(int *x, int *y, int *w, int *h)
 	*h = (int)(r.ebx & 0xFFFF) - *y + 1;
 }
 
+extern void ns_aussehen_pruefen(void); /* c/aussehen.c (Z83) */
+extern void ns_zurueck_melden(int an);  /* src/aussehen.rs (Z100) */
+
 static void fenster_zeichnen(nsfb_t *nsfb)
 {
 	_ksys_start_draw();
 	_ksys_create_window((uint32_t)fx, (uint32_t)fy, (uint32_t)fw, (uint32_t)fh, TITEL, 0xFFFFFF, STIL);
 	if (nsfb->ptr != NULL)
 		ksys_draw_bitmap_palette(nsfb->ptr, 0, 0, nsfb->width, nsfb->height, 16, NULL, 0);
+	ns_zurueck_melden(-1);
 	_ksys_end_draw();
 }
 
@@ -305,6 +309,10 @@ void ns_zoom_holen(uint32_t *faktor, int *x, int *y);
 static int takt_scroll;
 static int wisch_neu; /* Scrollschritte seit dem letzten takt() */
 #endif
+
+/* Mitte des Knopfs „Zurück“ in der Werkzeugleiste */
+#define NS_ZURUECK_X 22
+#define NS_ZURUECK_Y 20
 
 static void maus(void)
 {
@@ -590,6 +598,7 @@ static bool e_input(nsfb_t *nsfb, nsfb_event_t *event, int timeout)
 #endif
 	switch (ev) {
 	case KSYS_EVENT_REDRAW:
+		ns_aussehen_pruefen();
 		fenster_zeichnen(nsfb);
 		break;
 	case KSYS_EVENT_KEY: {
@@ -605,14 +614,22 @@ static bool e_input(nsfb_t *nsfb, nsfb_event_t *event, int timeout)
 		}
 		break;
 	}
-	case KSYS_EVENT_BUTTON:
-		if (_ksys_get_button() == 1 && !zu) {
+	case KSYS_EVENT_BUTTON: {
+		uint32_t id = _ksys_get_button();
+		if (id == 90) {
+			/* Z100: vom Rand gewischt – auf „Zurück“ tippen */
+			bewegung(NS_ZURUECK_X, NS_ZURUECK_Y);
+			einreihen(NSFB_EVENT_KEY_DOWN, NSFB_KEY_MOUSE_1);
+			einreihen(NSFB_EVENT_KEY_UP, NSFB_KEY_MOUSE_1);
+		}
+		if (id == 1 && !zu) {
 			zu = true; /* Schliessen-Knopf */
 			ns_ende_schritt(NULL);
 			/* Fenster gleich weg: das Sichern danach dauert (bis 4,7 s) */
 			ns_fenster_entfernen();
 		}
 		break;
+	}
 	case KSYS_EVENT_MOUSE:
 		maus();
 		break;
@@ -734,5 +751,12 @@ int ns_esp32os_main(const char *url)
 	snprintf(hoehe, sizeof hoehe, "%d", h);
 	/* ohne Adresse: Startseite mit Suchfeld (netsurf/res, B2) */
 	argv[10] = (char *)(url != NULL && url[0] != '\0' ? url : "resource:welcome.html");
-	return netsurf_fb_main(11, argv);
+	{
+		int r = netsurf_fb_main(11, argv);
+		/* Z24: noch laufende Abrufe gehören jetzt niemandem mehr (NetSurf
+		 * fragt nach fetcher_quit nicht mehr ab): gleich verwerfen statt
+		 * bis zum nächsten Browserstart Verbindungen und PSRAM zu halten */
+		ns_transport_neue_sitzung();
+		return r;
+	}
 }

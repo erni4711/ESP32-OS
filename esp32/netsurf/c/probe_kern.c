@@ -1,5 +1,5 @@
 /* ESP32-OS, B1: Prüfungen des NetSurf-Kerns (PC-Tests): URLs (nsurl mit
- * IDNA über utf8proc) und Zeichensätze (utils/utf8.c über den iconv-Ersatz
+ * IDNA) und Zeichensätze (utils/utf8.c über den iconv-Ersatz
  * in c/iconv.c). */
 #include <stdlib.h>
 #include <string.h>

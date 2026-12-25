@@ -63,3 +63,7 @@ openscad --backend=manifold -D TEIL="testrahmen" -o stl/testrahmen.stl gehaeuse.
 ```
 
 Check: `TEIL="pruefung"` intersects all parts with a model of display, board (components, pin header, USB, buttons, microSD), battery and speaker. The result must be empty ("Current top level object is empty"); only frame and bump touch at their contact surface.
+
+## Stand for the 10.1" board
+
+`lcd-x-stand/StandWithCase.3mf` and `lcd-x-stand/top.3mf` are a printable stand with case for the Waveshare ESP32-P4-WIFI6-Touch-LCD-10.1. Design: © erni4711, Apache-2.0 (see [`../../LICENSES/Apache-2.0.txt`](../../LICENSES/Apache-2.0.txt)).

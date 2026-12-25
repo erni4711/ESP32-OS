@@ -3,6 +3,7 @@
 //! die kleine FPS-/Renderzeit-Anzeige oben links.
 
 use crate::gfx::{Canvas, hex, text_width, tiny_width};
+use crate::sprache;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use spatz::color::Color;
@@ -108,7 +109,7 @@ pub fn draw(c: &mut Canvas, d: &HudData, msgs: &Messages) {
     let t = fmt::<24>(format_args!("{:02}:{:02}.{}", m, sec, ds));
     c.text_shadow(x + pw - text_width(t.as_str(), 1), 3, t.as_str(), hex(0xFFFFFF), SHADOW, 1);
     let y = 3 + LINE_H + 2;
-    let (label, label_col) = if d.frost { ("FROST", hex(0xB0E8FF)) } else { ("HITZE", hex(0xFFD0A0)) };
+    let (label, label_col) = if d.frost { ("FROST", hex(0xB0E8FF)) } else { (sprache::t("HEAT", "HITZE"), hex(0xFFD0A0)) };
     c.text_shadow(x, y, label, label_col, SHADOW, 1);
     let (bx, bw, bh) = (x + 34, pw - 34, 7);
     c.fill_rect(bx, y, bw, bh, hex(0x301018));
@@ -127,7 +128,7 @@ pub fn draw(c: &mut Canvas, d: &HudData, msgs: &Messages) {
     c.frame(bx, y, bw, bh, hex(0xFFFFFF));
     if let Some((left, total)) = d.lives {
         let ly = y + LINE_H + 1;
-        c.text_shadow(x, ly, "LEBEN", hex(0xFFB0C0), SHADOW, 1);
+        c.text_shadow(x, ly, sprache::t("LIVES", "LEBEN"), hex(0xFFB0C0), SHADOW, 1);
         for i in 0..total as i32 {
             let col = if (i as u32) < left { hex(0xFF4060) } else { hex(0x503040) };
             c.fill_rect(bx + 2 + i * 10, ly + 1, 7, 6, col);
@@ -162,7 +163,7 @@ pub fn draw(c: &mut Canvas, d: &HudData, msgs: &Messages) {
         let k = (d.title_t / 0.4).min(1.0);
         if k > 0.3 {
             let ty = h * 30 / 100;
-            centered_fit(c, ty, "PUDDING-PANIK!", hex(0xFFE14D), 2);
+            centered_fit(c, ty, sprache::t("PUDDING PANIC!", "PUDDING-PANIK!"), hex(0xFFE14D), 2);
             centered_fit(c, ty + 20, d.level_name, hex(0xFFFFFF), 1);
             centered_fit(c, ty + 32, d.goal, hex(0xFFD0E0), 1);
         }
@@ -223,7 +224,7 @@ pub fn perf_overlay(c: &mut Canvas, p: &Perf) {
     let lines = [
         fmt::<24>(format_args!("{:.0} FPS", p.fps)),
         fmt::<24>(format_args!("RENDER {:.1}MS", p.render_ms)),
-        fmt::<24>(format_args!("SKALIER {:.1}MS", p.scale_ms)),
+        fmt::<24>(format_args!("{} {:.1}MS", sprache::t("SCALE", "SKALIER"), p.scale_ms)),
         fmt::<24>(format_args!("FRAME {:.1}MS", p.frame_ms)),
     ];
     let wbox = lines.iter().map(|l| tiny_width(l.as_str())).max().unwrap_or(0) + 4;

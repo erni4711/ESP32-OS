@@ -28,7 +28,7 @@
 //! | Leisten-Pin | Signal | hier benutzt für |
 //! |-------------|--------|------------------|
 //! | 13          | GND    | Akkuanzeige (GND) |
-//! | 15          | GPIO21 | Akkuanzeige (ADC1 Kanal 5) |
+//! | 15          | GPIO21 | frei (früher Vorschlag für einen eigenen Akku-Teiler) |
 //! | 30          | GPIO35 | BOOT? (nur Anzeige in `hwtest`) |
 //! | 32          | GPIO49 | Knopf Vorne      |
 //! | 33          | GND    | Knöpfe (GND)     |
@@ -49,8 +49,12 @@
 //! Pegel von GPIO 35 (Boot-Strapping-Pin des ESP32-P4): Wechselt er beim
 //! Drücken von BOOT, kann [`BTN_MENU`] auf `Some(35)` gesetzt werden.
 //!
-//! **Akku:** Die Platine lädt den Akku selbst, misst die Spannung aber nicht
-//! an einem GPIO. Optional: eigener Spannungsteiler an GPIO 21 ([`BATTERY`]).
+//! **Akku (Z48, 20.12.):** Laut Schaltplan (`hardware/schematic/…pdf` im
+//! Waveshare-Repo) misst die Platine die Akkuspannung selbst: Netz `BAT`
+//! (Akku direkt, MX1.25-Buchse J2; Ladechip ETA6098) → R12 200 kΩ →
+//! `BAT_ADC` = **GPIO 20** → R15 100 kΩ → GND, 100 nF parallel; immer
+//! angeschlossen (~14 µA). Faktor 3,0 (4,2 V → 1,4 V am Pin). Beim Laden
+//! liegt die Ladespannung an – die Anzeige steigt dann etwas.
 
 use crate::hw::zeroed;
 use esp_idf_svc::sys::{self, EspError, esp};
@@ -113,3 +117,12 @@ pub unsafe fn create_panel(
     esp!(unsafe { sys::esp_lcd_new_panel_hx8394(io, &dev, &mut panel) })?;
     Ok(panel)
 }
+
+/// Akkuanzeige (Z48): Akku an GPIO 20 über den Teiler 200 kΩ / 100 kΩ der
+/// Platine (siehe oben).
+/// Z47: LoRa an der Stiftleiste J3 (docs/development/LORA.md): NSS 28
+/// (Pin 16), MISO 29 (20), SCK 30 (22), MOSI 31 (24), BUSY 3 (12), DIO1 4
+/// (14), NRESET 5 (11), RF-Schalter 22 (17).
+pub const LORA: Option<super::LoraPins> = Some(super::LoraPins { nss: 28, miso: 29, sck: 30, mosi: 31, busy: 3, dio1: 4, nreset: 5, rf: 22 });
+
+pub const BATTERY: Option<super::BatterySense> = Some(super::BatterySense { gpio: 20, divider: 3.0 });

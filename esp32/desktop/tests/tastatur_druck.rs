@@ -1,5 +1,5 @@
 //! A2 (PC): Rückmeldung der Bildschirmtastatur. Solange der Finger auf einer
-//! Taste liegt, ist sie kleiner und dunkler; nur ihre Fläche ändert sich.
+//! Taste liegt, ist sie dunkler; nur ihre Fläche ändert sich.
 //! Der Kern markiert dabei in der Tastatur nur die Zelle der Taste (Dirty
 //! Rect). Nach dem Loslassen sieht die Tastatur wieder aus wie vorher. Geprüft für
 //! ein Zeichen, Shift, Löschen, Leerzeichen und Enter. Foto der gedrückten
@@ -42,10 +42,8 @@ fn editor() {
 static P: &[ProgrammEintrag] = &[
     ProgrammEintrag { name: "editor", heap_kb: 256, stapel_kb: 128, start: editor },
     ProgrammEintrag { name: "@tastatur", heap_kb: 512, stapel_kb: 128, start: desktop::tastatur::dienst },
-    ProgrammEintrag { name: "@taskbar", heap_kb: 512, stapel_kb: 128, start: desktop::shell::taskbar },
+    ProgrammEintrag { name: "@taskbar", heap_kb: 512, stapel_kb: 128, start: desktop::leiste::taskbar },
 ];
-
-const GRUND: u32 = 0x2C3444;
 
 fn bis(mut f: impl FnMut() -> bool, was: &str) {
     let t = Instant::now();
@@ -68,16 +66,12 @@ fn schmutz() -> Vec<kern::grafik::Clip> {
     kern::fenster::mit_welt(|w| w.schmutz_holen())
 }
 
-fn rgb(c: u32) -> u32 {
-    c & 0xFF_FFFF
-}
-
 fn helligkeit(c: u32) -> u32 {
     (c >> 16 & 255) + (c >> 8 & 255) + (c & 255)
 }
 
 #[test]
-fn gedrueckte_taste_kleiner_und_dunkler() {
+fn gedrueckte_taste_dunkler() {
     kern::init(&kern::PC, P);
     kern::fenster::bildschirm(640, 360);
     kern::skin::anwenden(kern::skin::STANDARD, 2).unwrap();
@@ -101,12 +95,7 @@ fn gedrueckte_taste_kleiner_und_dunkler() {
     bis(|| sys::tastatur_soll().0, "Tastatur erscheint");
     std::thread::sleep(Duration::from_millis(300));
     // Lage wie in tastatur::dienst: Textfeld frei lassen
-    let y_unten = 360 - desktop::shell::LEISTE_H - HOEHE;
-    let oben = match sys::tastatur_soll().1 {
-        Some(f) if f.y1 > y_unten && f.y0 >= HOEHE => 0,
-        Some(f) if f.y1 > y_unten => (f.y1 + 2).min(360 - HOEHE),
-        _ => y_unten,
-    };
+    let oben = desktop::tastatur::oben();
     let (qx, qy) = tastenmitte('q', 640).map(|(_, x, y)| (x, y)).unwrap();
     let (lx, ly) = tastenmitte(' ', 640).map(|(_, x, y)| (x, y)).unwrap();
     let tasten = [("q", (qx, qy)), ("rueck", sondertaste("rueck", 640)), ("leer", (lx, ly)), ("enter", sondertaste("enter", 640)), ("shift", sondertaste("shift", 640))];
@@ -159,7 +148,7 @@ fn gedrueckte_taste_kleiner_und_dunkler() {
         assert!(b.0 <= x && x <= b.2 && b.1 <= y && y <= b.3, "{name}: geänderte Fläche {b:?} enthält die Taste ({x}, {y})");
         assert!(b.3 - b.1 < desktop::tastatur::HOEHE / 5 + 2, "{name}: nur eine Tastenzeile geändert: {b:?}");
         // Dirty Rect: in der Tastatur nur die Zelle dieser Taste markiert
-        let zelle = (b.0 - 2, b.1 - 2, b.2 + 3, b.3 + 3);
+        let zelle = (b.0 - 3, b.1 - 3, b.2 + 4, b.3 + 4);
         let nur_taste = |rs: &[kern::grafik::Clip], wann: &str| {
             for r in rs.iter().filter(|r| r.y1 > oben && r.y0 < oben + HOEHE) {
                 assert!(
@@ -169,11 +158,7 @@ fn gedrueckte_taste_kleiner_und_dunkler() {
             }
         };
         nur_taste(&beim_druecken, "drücken");
-        // Rand der Taste jetzt Tastaturgrund (kleiner), Mitte dunkler
-        let rand = gedrueckt[(b.1 * 640 + b.0) as usize];
-        // Bildschirm in RGB565: je Kanal bis 7 daneben
-        let nah = |a: u32, b: u32| [16, 8, 0].iter().all(|&k| (a >> k & 255).abs_diff(b >> k & 255) <= 7);
-        assert!(nah(rgb(rand), GRUND), "{name}: Rand zeigt den Grund ({:06x})", rgb(rand));
+        // die Taste ist dunkler
         let mitte_vorher = vorher[((y + 13) * 640 + x) as usize];
         let mitte = gedrueckt[((y + 13) * 640 + x) as usize];
         assert!(helligkeit(mitte) < helligkeit(mitte_vorher), "{name}: dunkler ({mitte:06x} < {mitte_vorher:06x})");

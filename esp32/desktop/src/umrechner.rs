@@ -1,14 +1,16 @@
 //! Umrechner: Einheiten umrechnen (Länge, Masse, Temperatur, Volumen,
-//! Fläche, Geschwindigkeit, Daten, Zeit). Oben die Bereiche, darunter der
-//! eingegebene Wert mit seiner Einheit und das Ergebnis; Antippen einer
-//! Einheit schaltet zur nächsten, „Tauschen“ dreht die Richtung um. Grosse
-//! Tasten für den Finger; Tasten der Tastatur (Ziffern, Komma oder Punkt,
-//! Rücktaste, Esc) gehen auch.
+//! Fläche, Geschwindigkeit, Daten, Zeit). Oben die Bereiche, links der
+//! eingegebene Wert und darunter das Ergebnis, je mit ihrer Einheit;
+//! Antippen einer Einheit schaltet zur nächsten, der runde Knopf dazwischen
+//! tauscht. Rechts Tasten für den Finger wie im Rechner; Tasten der Tastatur
+//! (Ziffern, Komma oder Punkt, Rücktaste, Esc) gehen auch.
 
+use kern::glatt;
 use kern::sprache::t;
 use kern::sys;
 
 use crate::rechner::formatieren;
+use crate::ui::{self, Lage, Schrift, Zeichen};
 
 // Fenster (Bildschirmkoordinaten) – Arbeitsbereich 610 × 253
 pub const FX: i32 = 10;
@@ -16,35 +18,37 @@ pub const FY: i32 = 4;
 pub const FW: i32 = 620;
 pub const FH: i32 = 306;
 
-/// Bereichs-Knöpfe (Arbeitsbereich): erster bei (BX, BY), je BW × BH
-pub const BX: i32 = 4;
-pub const BY: i32 = 4;
-pub const BW: i32 = 72;
-pub const BH: i32 = 34;
-pub const BS: i32 = 76;
-/// Eingabe- und Ergebnisfeld (x, y, w, h), Einheiten-Knöpfe rechts daneben
-pub const EINGABE: (i32, i32, i32, i32) = (4, 46, 260, 40);
-pub const ERGEBNIS: (i32, i32, i32, i32) = (4, 92, 260, 40);
-pub const EINHEIT_X: i32 = 268;
-pub const EINHEIT_W: i32 = 112;
-/// „Tauschen“ (x, y, w, h)
-pub const TAUSCHEN: (i32, i32, i32, i32) = (386, 46, 220, 40);
-/// Tastenfeld: zwei Reihen zu sieben Tasten
-pub const TASTEN_X: i32 = 4;
-pub const TASTEN_Y: i32 = 142;
-pub const TASTE_W: i32 = 84;
-pub const TASTE_H: i32 = 50;
-pub const ABSTAND: i32 = 3;
-pub const TASTEN: [[(&str, char); 7]; 2] = [
-    [("1", '1'), ("2", '2'), ("3", '3'), ("4", '4'), ("5", '5'), ("6", '6'), ("7", '7')],
-    [("8", '8'), ("9", '9'), ("0", '0'), (",", ','), ("±", 'n'), ("<-", '<'), ("C", 'C')],
+/// Schiene mit den Bereichen
+const REITER: Lage = (8, 0, 594, 42);
+/// Karten für Eingabe und Ergebnis
+const EINGABE: Lage = (8, 52, 302, 74);
+const ERGEBNIS: Lage = (8, 134, 302, 74);
+/// Einheit rechts in der Karte (relativ zu ihr)
+const EINHEIT: Lage = (206, 13, 84, 48);
+/// Runder Knopf „Tauschen“ auf der Fuge zwischen den Karten
+const TAUSCHEN: Lage = (137, 108, 44, 44);
+/// Zeilen unter den Karten: Umrechnung einer Einheit, Bedienung
+const HINWEIS: Lage = (8, 210, 302, 40);
+/// Tastenfeld: Zeilen 0–3, Spalten 0–3
+const TASTEN_X: i32 = 326;
+const TASTEN_Y: i32 = 52;
+const TASTE_W: i32 = 66;
+const TASTE_H: i32 = 45;
+const ABSTAND: i32 = 4;
+/// Tasten: Beschriftung, Zeichen, Spalte, Zeile, Höhe in Zeilen
+pub const TASTEN: [(&str, char, i32, i32, i32); 14] = [
+    ("7", '7', 0, 0, 1), ("8", '8', 1, 0, 1), ("9", '9', 2, 0, 1),
+    ("4", '4', 0, 1, 1), ("5", '5', 1, 1, 1), ("6", '6', 2, 1, 1),
+    ("1", '1', 0, 2, 1), ("2", '2', 1, 2, 1), ("3", '3', 2, 2, 1),
+    ("0", '0', 0, 3, 1), (",", ',', 1, 3, 1), ("±", 'n', 2, 3, 1),
+    ("<-", '<', 3, 0, 2), ("C", 'C', 3, 2, 2),
 ];
 
-const K_BEREICH: u32 = 10;
-const K_VON: u32 = 20;
-const K_NACH: u32 = 21;
-const K_TAUSCHEN: u32 = 22;
-const K_TASTE: u32 = 30;
+pub const K_BEREICH: u32 = 10;
+pub const K_VON: u32 = 20;
+pub const K_NACH: u32 = 21;
+pub const K_TAUSCHEN: u32 = 22;
+pub const K_TASTE: u32 = 30;
 
 /// Umrechnung einer Einheit: Faktor zur Grundeinheit des Bereichs (Wert ×
 /// Faktor = Grundeinheit); Temperaturen rechnen eigens (`temperatur`).
@@ -78,7 +82,7 @@ pub static BEREICHE: [Bereich; 8] = [
         einheiten: &[e("mg", 1e-6), e("g", 0.001), e("kg", 1.0), e("t", 1000.0), e("oz", 0.028_349_523_125), e("lb", 0.453_592_37)],
         vorgabe: (2, 5),
     },
-    Bereich { name: ("Temp.", "Temp."), einheiten: &[e("°C", 1.0), e("°F", 1.0), e("K", 1.0)], vorgabe: (0, 1) },
+    Bereich { name: ("Temperature", "Temperatur"), einheiten: &[e("°C", 1.0), e("°F", 1.0), e("K", 1.0)], vorgabe: (0, 1) },
     Bereich {
         name: ("Volume", "Volumen"),
         // US-Masse (fl oz, cup, gal)
@@ -195,7 +199,7 @@ impl Umrechner {
     }
 
     /// „1 m = 3,28084 ft“: eine Einheit in der Zieleinheit (sechs
-    /// gültige Stellen, damit die Zeile neben „Tauschen“ passt).
+    /// gültige Stellen, damit die Zeile unter die Karten passt).
     pub fn hinweis(&self) -> String {
         let (von, nach) = self.wahl[self.bereich];
         format!("1 {} = {} {}", self.von(), anzeigen(gerundet(umrechnen(self.bereich, 1.0, von, nach))), self.nach())
@@ -299,84 +303,159 @@ pub fn zuletzt() -> String {
     ZULETZT.holen()
 }
 
-/// Mitte des Bereichs-Knopfs `b` (Arbeitsbereich) – für Tests/Autopilot.
-pub fn bereich_mitte(b: usize) -> (i32, i32) {
-    (BX + b as i32 * BS + BW / 2, BY + BH / 2)
+/// Kennung der Taste mit Zeichen `c` – für Tests.
+pub fn taste_id(c: char) -> Option<u32> {
+    TASTEN.iter().position(|t| t.1 == c).map(|i| K_TASTE + i as u32)
 }
 
-/// Mitte des Einheiten-Knopfs (Eingabe- oder Ergebnisseite).
-pub fn einheit_mitte(nach: bool) -> (i32, i32) {
-    let (_, y, _, h) = if nach { ERGEBNIS } else { EINGABE };
-    (EINHEIT_X + EINHEIT_W / 2, y + h / 2)
+fn taste_lage(i: usize) -> Lage {
+    let (_, _, sp, ze, n) = TASTEN[i];
+    (TASTEN_X + sp * (TASTE_W + ABSTAND), TASTEN_Y + ze * (TASTE_H + ABSTAND), TASTE_W, n * (TASTE_H + ABSTAND) - ABSTAND)
 }
 
-pub fn tauschen_mitte() -> (i32, i32) {
-    let (x, y, w, h) = TAUSCHEN;
-    (x + w / 2, y + h / 2)
+fn einheit_lage(karte: Lage) -> Lage {
+    (karte.0 + EINHEIT.0, karte.1 + EINHEIT.1, EINHEIT.2, EINHEIT.3)
 }
 
-/// Mitte der Taste mit Zeichen `c`.
-pub fn tastenmitte(c: char) -> Option<(i32, i32)> {
-    TASTEN.iter().enumerate().find_map(|(zi, reihe)| {
-        reihe.iter().position(|t| t.1 == c).map(|si| {
-            (TASTEN_X + si as i32 * (TASTE_W + ABSTAND) + TASTE_W / 2, TASTEN_Y + zi as i32 * (TASTE_H + ABSTAND) + TASTE_H / 2)
-        })
+/// Felder der Bereiche: so breit wie ihr Name, mit gleich viel Luft (alle
+/// Namen ausgeschrieben, in einer Schriftgrösse).
+fn reiter_lagen() -> [Lage; 8] {
+    let (x, y, w, h) = REITER;
+    let b = BEREICHE.each_ref().map(|b| glatt::breite(Schrift::TextFett, t(b.name.0, b.name.1)));
+    let luft = w - 6 - b.iter().sum::<i32>();
+    let mut vor = 0;
+    core::array::from_fn(|i| {
+        let x0 = x + 3 + vor + luft * i as i32 / 8;
+        vor += b[i];
+        (x0, y + 3, x + 3 + vor + luft * (i as i32 + 1) / 8 - x0, h - 6)
     })
 }
 
-fn text(x: i32, y: i32, s: &str, farbe: u32, gross: bool) {
-    let f = if gross { 0x3100_0000 } else { 0x3000_0000 };
-    sys::text((x as u32) << 16 | y as u32 & 0xFFFF, f | farbe & 0xFF_FFFF, s.as_bytes(), s.chars().count() as u32, 0);
-}
-
-fn knopf(id: u32, (x, y, w, h): (i32, i32, i32, i32), farbe: u32, beschriftung: &str, schrift: u32, gross: bool) {
-    sys::knopf((x as u32) << 16 | (w - 1) as u32, (y as u32) << 16 | (h - 1) as u32, id, farbe);
-    let z = if gross { 16 } else { 8 };
-    let breite = beschriftung.chars().count() as i32 * z;
-    text(x + (w - breite) / 2, y + (h - 2 * z) / 2, beschriftung, schrift, gross);
-}
-
-fn feld(r: (i32, i32, i32, i32), s: &str, farbe: u32) {
-    let (x, y, w, h) = r;
-    sys::rechteck((x as u32) << 16 | w as u32, (y as u32) << 16 | h as u32, 0xFFFFFF);
-    // rechtsbündig, grosse Schrift; zu lang: kleine Schrift
-    let gross = s.chars().count() as i32 * 16 <= w - 16;
-    let z = if gross { 16 } else { 8 };
-    let breite = s.chars().count() as i32 * z;
-    text(x + w - 8 - breite, y + (h - 2 * z) / 2, s, farbe, gross);
-}
-
-/// Bereiche, Felder, Einheiten und Hinweis (alles ausser dem Tastenfeld).
-fn oben_zeichnen(u: &Umrechner) {
-    for (i, b) in BEREICHE.iter().enumerate() {
-        let an = i == u.bereich;
-        knopf(K_BEREICH + i as u32, (BX + i as i32 * BS, BY, BW, BH), if an { 0x3A7BD5 } else { 0xD8D8D8 }, t(b.name.0, b.name.1), if an { 0xFFFFFF } else { 0x202020 }, false);
+/// Lange Zahlen in Dreiergruppen („118 800 000“), nur für die Anzeige.
+fn gruppiert(s: &str) -> String {
+    let anfang = s.len() - s.trim_start_matches('-').len();
+    let ende = s[anfang..].find(|c: char| !c.is_ascii_digit()).map_or(s.len(), |i| anfang + i);
+    let n = ende - anfang;
+    if n < 5 || s.contains('e') {
+        return s.to_string();
     }
-    feld(EINGABE, &u.eingabe_text(), 0x101010);
-    feld(ERGEBNIS, &u.ergebnis(), 0x1A5FB4);
-    knopf(K_VON, (EINHEIT_X, EINGABE.1, EINHEIT_W, EINGABE.3), 0xFFFFFF, u.von(), 0x202020, true);
-    knopf(K_NACH, (EINHEIT_X, ERGEBNIS.1, EINHEIT_W, ERGEBNIS.3), 0xFFFFFF, u.nach(), 0x1A5FB4, true);
-    sys::rechteck((TAUSCHEN.0 as u32) << 16 | TAUSCHEN.2 as u32, ((ERGEBNIS.1) as u32) << 16 | 40, 0xE8EAEE);
-    let h = u.hinweis();
-    text(TAUSCHEN.0 + 2, ERGEBNIS.1 + 4, &h, 0x505050, false);
-    text(TAUSCHEN.0 + 2, ERGEBNIS.1 + 22, t("Tap a unit to change", "Einheit antippen"), 0x808080, false);
-    let s = u.text();
-    ZULETZT.setzen(&s);
+    let mut aus = String::with_capacity(s.len() + 12);
+    for (i, c) in s.char_indices() {
+        if i > anfang && i < ende && (ende - i) % 3 == 0 {
+            aus.push('\u{202F}');
+        }
+        aus.push(c);
+    }
+    aus
+}
+
+/// Grösste Schrift, in der `s` in `max` Bildpunkte passt.
+fn passend(s: &str, max: i32) -> Schrift {
+    [Schrift::Riesig, Schrift::Gross, Schrift::Titel].into_iter().find(|&g| glatt::breite(g, s) <= max).unwrap_or(Schrift::Text)
+}
+
+fn reiter_zeichnen(u: &Umrechner) {
+    let f = ui::farben();
+    let felder = reiter_lagen();
+    ui::grund(REITER);
+    sys::malen(|z| {
+        ui::z_schleier(z, REITER, REITER.3 / 2, f.fuellung);
+        for (i, (b, l)) in BEREICHE.iter().zip(felder).enumerate() {
+            let an = i == u.bereich;
+            if an {
+                // wie der gewählte Reiter in `ui::reiter`
+                let farbe = if kern::thema::oldschool() { f.perle } else { (0xFFFFFF, if f.dunkel { 52 } else { 225 }) };
+                ui::z_perle(z, l, l.3 / 2, farbe);
+            }
+            ui::z_mitte(z, l.0, l.1 + l.3 / 2, l.2, if an { Schrift::TextFett } else { Schrift::Text }, t(b.name.0, b.name.1), if an { f.text } else { kern::thema::text_schiene(f) });
+        }
+    });
+}
+
+/// Karten mit Wert, Ergebnis und Einheiten, darunter der Hinweis.
+fn werte_zeichnen(u: &Umrechner) {
+    let f = ui::farben();
+    let (ein, aus, hinweis) = (gruppiert(&u.eingabe_text()), gruppiert(&u.ergebnis()), u.hinweis());
+    ui::grund((EINGABE.0, EINGABE.1, EINGABE.2, HINWEIS.1 + HINWEIS.3 - EINGABE.1));
+    sys::malen(|z| {
+        for (l, wert, einheit, farbe) in [(EINGABE, &ein, u.von(), f.text), (ERGEBNIS, &aus, u.nach(), kern::thema::akzent_text())] {
+            ui::z_karte(z, f, l);
+            let platz = EINHEIT.0 - 22;
+            ui::z_rechts(z, l.0 + EINHEIT.0 - 12, l.1 + l.3 / 2, platz, passend(wert, platz), wert, farbe);
+            let e = einheit_lage(l);
+            ui::z_flaeche(z, f, e, ui::Art::Normal);
+            let cy = e.1 + e.3 / 2;
+            let (platz, stil) = (e.2 - 36, if glatt::breite(Schrift::Titel, einheit) <= e.2 - 36 { Schrift::Titel } else { Schrift::TextFett });
+            ui::z_text(z, e.0 + 12, cy, platz, stil, einheit, f.text);
+            ui::z_zeichen(z, e.0 + e.2 - 14, cy, 16, Zeichen::Vor, f.text2);
+        }
+        let (x, y, w, h) = TAUSCHEN;
+        tauschen_malen(z, x + w / 2, y + h / 2);
+        ui::z_text(z, HINWEIS.0 + 12, HINWEIS.1 + 12, HINWEIS.2 - 24, Schrift::Klein, &hinweis, f.text2);
+        ui::z_text(z, HINWEIS.0 + 12, HINWEIS.1 + 30, HINWEIS.2 - 24, Schrift::Klein, t("Tap a unit for the next one", "Einheit antippen: nächste Einheit"), f.text2);
+    });
+    ZULETZT.setzen(&u.text());
+}
+
+/// Runder Knopf mit zwei Pfeilen (hinauf und hinunter).
+fn tauschen_malen(z: &mut kern::grafik::Zeichner<'_>, cx: i32, cy: i32) {
+    let f = ui::farben();
+    // deckend: er liegt über den Kanten der Karten
+    let farbe = if f.dunkel { kern::thema::misch(f.grund, 0xFFFFFF, 40) } else { 0xFFFFFF };
+    ui::z_perle(z, (cx - 20, cy - 20, 40, 40), 20, (farbe, 256));
+    let (x, y) = (cx * 10, cy * 10);
+    for (sx, r) in [(-40, -1), (40, 1)] {
+        // Schaft und Spitze
+        z.strich((x + sx, y - 70), (x + sx, y + 70), 18, f.text);
+        for d in [-35, 35] {
+            z.strich((x + sx, y + 70 * r), (x + sx + d, y + 35 * r), 18, f.text);
+        }
+    }
 }
 
 fn zeichnen(u: &Umrechner) {
+    let f = ui::farben();
     sys::neuzeichnen(1);
-    sys::fenster((FX as u32) << 16 | (FW - 1) as u32, (FY as u32) << 16 | (FH - 1) as u32, 0x33 << 24 | 0xE8EAEE, 0, Some(t("Unit converter", "Umrechner")));
-    knopf(K_TAUSCHEN, TAUSCHEN, 0xC9D6EA, t("Swap", "Tauschen"), 0x202020, true);
-    for (zi, reihe) in TASTEN.iter().enumerate() {
-        for (si, (beschriftung, c)) in reihe.iter().enumerate() {
-            let x = TASTEN_X + si as i32 * (TASTE_W + ABSTAND);
-            let y = TASTEN_Y + zi as i32 * (TASTE_H + ABSTAND);
-            let farbe = if matches!(c, 'C' | '<' | 'n') { 0xD8D8D8 } else { 0xFFFFFF };
-            knopf(K_TASTE + (zi * 7 + si) as u32, (x, y, TASTE_W, TASTE_H), farbe, beschriftung, 0x202020, true);
-        }
+    sys::fenster_fuellend((FX, FY, FW, FH), 0xF0F0F0, t("Unit converter", "Umrechner"));
+    ui::seite();
+    reiter_zeichnen(u);
+    for (i, l) in reiter_lagen().into_iter().enumerate() {
+        ui::ziel(K_BEREICH + i as u32, (l.0, REITER.1, l.2, REITER.3));
     }
-    oben_zeichnen(u);
+    werte_zeichnen(u);
+    ui::ziel(K_VON, einheit_lage(EINGABE));
+    ui::ziel(K_NACH, einheit_lage(ERGEBNIS));
+    ui::ziel(K_TAUSCHEN, TAUSCHEN);
+    sys::malen(|z| {
+        for (i, (beschriftung, c, ..)) in TASTEN.iter().enumerate() {
+            let l = taste_lage(i);
+            let (cx, cy) = (l.0 + l.2 / 2, l.1 + l.3 / 2);
+            if matches!(c, 'C' | '<' | 'n') {
+                ui::z_schleier(z, l, 14, f.fuellung);
+            } else {
+                ui::z_perle(z, l, 14, f.perle);
+            }
+            if *c == '<' {
+                ui::z_zeichen(z, cx, cy, 24, Zeichen::Loeschen, f.text);
+            } else {
+                ui::z_mitte(z, l.0, cy, l.2, Schrift::Gross, beschriftung, f.text);
+            }
+        }
+    });
+    for i in 0..TASTEN.len() {
+        let (x, y, w, h) = taste_lage(i);
+        ui::ziel(K_TASTE + i as u32, (x - 2, y - 2, w + ABSTAND, h + ABSTAND));
+    }
+    sys::neuzeichnen(2);
+}
+
+/// Nur, was sich ändert (die Knöpfe bleiben); `reiter` = anderer Bereich.
+fn teil_zeichnen(u: &Umrechner, reiter: bool) {
+    sys::neuzeichnen(3);
+    if reiter {
+        reiter_zeichnen(u);
+    }
+    werte_zeichnen(u);
     sys::neuzeichnen(2);
 }
 
@@ -385,6 +464,7 @@ pub fn programm() {
     let gespeichert = crate::konfig::umrechner();
     let mut u = gespeichert.as_deref().map_or_else(Umrechner::default, Umrechner::aus_text);
     loop {
+        let bereich = u.bereich;
         let geaendert = match sys::warte_ereignis() {
             1 => {
                 zeichnen(&u);
@@ -430,8 +510,7 @@ pub fn programm() {
                     true
                 }
                 id if (K_TASTE..K_TASTE + 14).contains(&id) => {
-                    let i = (id - K_TASTE) as usize;
-                    u.taste(TASTEN[i / 7][i % 7].1);
+                    u.taste(TASTEN[(id - K_TASTE) as usize].1);
                     true
                 }
                 _ => false,
@@ -439,7 +518,7 @@ pub fn programm() {
             _ => false,
         };
         if geaendert {
-            oben_zeichnen(&u);
+            teil_zeichnen(&u, u.bereich != bereich);
             sys::debug_text(&format!("Umrechner: {}", zuletzt()));
         }
     }
@@ -589,21 +668,33 @@ mod tests {
                 for _ in 0..BEREICHE[b].einheiten.len() {
                     u.einheit_weiter(true);
                     assert!(u.text().len() <= 64, "{}", u.text());
-                    assert!(u.hinweis().chars().count() as i32 * 8 <= TAUSCHEN.2 - 4, "{}", u.hinweis());
+                    assert!(u.hinweis().chars().count() as i32 * 8 <= HINWEIS.2 - 24, "{}", u.hinweis());
                 }
             }
         }
     }
 
+    /// Tasten und Bereiche liegen im Arbeitsbereich, mindestens 40 Punkte
+    /// gross und ohne sich zu überdecken.
     #[test]
     fn tasten_liegen_im_fenster() {
-        for reihe in TASTEN {
-            for (_, c) in reihe {
-                let (x, y) = tastenmitte(c).expect("Taste");
-                assert!(x + TASTE_W / 2 <= FW - 10 && y + TASTE_H / 2 <= FH - 53, "{c}: {x},{y}");
+        let mut alle: Vec<Lage> = (0..TASTEN.len()).map(taste_lage).collect();
+        alle.extend(reiter_lagen().map(|l| (l.0, REITER.1, l.2, REITER.3)));
+        alle.extend([einheit_lage(EINGABE), einheit_lage(ERGEBNIS), TAUSCHEN]);
+        for (i, a) in alle.iter().enumerate() {
+            assert!(a.0 >= 0 && a.1 >= 0 && a.0 + a.2 <= FW - 10 && a.1 + a.3 <= FH - 53, "{a:?}");
+            assert!(a.2 >= 40 && a.3 >= 40, "{a:?}");
+            for b in &alle[i + 1..] {
+                assert!(a.0 + a.2 <= b.0 || b.0 + b.2 <= a.0 || a.1 + a.3 <= b.1 || b.1 + b.3 <= a.1, "{a:?} {b:?}");
             }
         }
-        let (x, _) = bereich_mitte(7);
-        assert!(x + BW / 2 <= FW - 10);
+        assert!("0123456789,n<C".chars().all(|c| taste_id(c).is_some()));
+    }
+
+    #[test]
+    fn dreiergruppen() {
+        let g = |s: &str| gruppiert(s).replace('\u{202F}', " ");
+        assert_eq!((g("118800000").as_str(), g("-12345,6789").as_str()), ("118 800 000", "-12 345,6789"));
+        assert_eq!((g("1234").as_str(), g("3,280839895").as_str(), g("5,78704e-8").as_str()), ("1234", "3,280839895", "5,78704e-8"));
     }
 }

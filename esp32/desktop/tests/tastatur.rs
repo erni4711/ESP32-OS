@@ -1,9 +1,9 @@
 //! D8-Nachweis (PC): Textfeld antippen → Bildschirmtastatur erscheint
-//! automatisch, „Grüezi äöü @#“ per Touch getippt, Ausblenden über die
-//! Taskleiste. Fotos.
+//! automatisch, „Grüezi äöü @#“ per Touch getippt, Ausblenden über ihre
+//! Taste, wieder zeigen über die Taskleiste. Fotos.
 
 use desktop::gesten::Gesten;
-use desktop::tastatur::{HOEHE, sondertaste, tastenmitte};
+use desktop::tastatur::{sondertaste, tastenmitte};
 use kern::{KernAlloc, ProgrammEintrag, sys};
 use kolibri::boxlib::{EditBox, edit_box_draw, edit_box_key, edit_box_mouse};
 use std::path::Path;
@@ -48,7 +48,7 @@ fn editor() {
 static P: &[ProgrammEintrag] = &[
     ProgrammEintrag { name: "editor", heap_kb: 256, stapel_kb: 128, start: editor },
     ProgrammEintrag { name: "@tastatur", heap_kb: 512, stapel_kb: 128, start: desktop::tastatur::dienst },
-    ProgrammEintrag { name: "@taskbar", heap_kb: 512, stapel_kb: 128, start: desktop::shell::taskbar },
+    ProgrammEintrag { name: "@taskbar", heap_kb: 512, stapel_kb: 128, start: desktop::leiste::taskbar },
 ];
 
 fn fnv(px: &[u32]) -> u64 {
@@ -73,7 +73,7 @@ fn bild(name: &str) {
     }
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
     std::fs::create_dir_all(&dir).unwrap();
-    let maske: Vec<u32> = px.iter().enumerate().map(|(i, &p)| if i % w >= w - 60 && i / w >= h - 40 { 0 } else { p }).collect();
+    let maske: Vec<u32> = px.iter().enumerate().map(|(i, &p)| if i % w >= w - 66 && i / w >= h - 40 { 0 } else { p }).collect();
     let ist = format!("{:016x}", fnv(&maske));
     if std::env::var_os("ERWARTET_NEU").is_some() {
         desktop::bild_schreiben(&dir.join(format!("{name}.png")), &spatz::image::encode_png(w, h, &px));
@@ -129,7 +129,7 @@ fn bildschirmtastatur_tippt_umlaute_und_sonderzeichen() {
     f.tippen(20 + 5 + 10 + 50, 10 + 48 + 10 + 10);
     bis(|| sys::tastatur_soll().0, "Tastatur erscheint bei Fokus");
     std::thread::sleep(Duration::from_millis(200));
-    let oben = 360 - desktop::shell::LEISTE_H - HOEHE;
+    let oben = desktop::tastatur::oben();
     let taste = |f: &mut Finger, c: char| {
         let (ebene, x, y) = tastenmitte(c, 640).unwrap_or_else(|| panic!("keine Taste für {c}"));
         match ebene {
@@ -164,10 +164,14 @@ fn bildschirmtastatur_tippt_umlaute_und_sonderzeichen() {
     }
     assert_eq!(ist, "Grüezi äöü @#", "Text angekommen");
     bild("d8_tastatur");
-    // Ausblenden über den Tastaturknopf der Taskleiste (rechts, vor der Uhr)
-    f.tippen(640 - 112 + 2 + 21, 360 - 20);
-    bis(|| !sys::tastatur_soll().0, "Tastatur über Taskleiste aus");
+    // Ausblenden mit der Taste auf der Tastatur (sie kann die Taskleiste
+    // verdecken), wieder zeigen über den Knopf der Taskleiste
+    let (sx, sy) = sondertaste("weg", 640);
+    f.tippen(sx, oben + sy);
+    bis(|| !sys::tastatur_soll().0, "Tastatur über ihre Taste aus");
     bild("d8_ausgeblendet");
-    f.tippen(640 - 112 + 2 + 21, 360 - 20);
+    // 3 = leiste::KNOPF_TASTATUR
+    let (x, y) = desktop::ui::knopf_mitte("@taskbar", 3).expect("Tastaturknopf");
+    f.tippen(x, y);
     bis(|| sys::tastatur_soll().0, "Tastatur über Taskleiste ein");
 }

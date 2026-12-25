@@ -16,7 +16,7 @@ sea -10
 
 # --- Gemüsefach: Start ----------------------------------------------------------
 block   0 0 24      10 8 0.6    9ccfc0 d4efe4
-hint    0 0 25  4.5  WARME LUFT! RAUS AUS DEM GEMÜSEFACH!
+hint    0 0 25  4.5  WARME LUFT! RAUS AUS DEM GEMÜSEFACH! | WARM AIR! OUT OF THE VEGETABLE DRAWER!
 deko cyl -3.6 0 26.6   1.5 1.5  4f9a3a
 deko cyl -3.6 1.5 26.6 1.1 0.6  8ed36a
 
@@ -45,7 +45,7 @@ cyl     0.6 2.4 -32.6   1.0 3     c8302a ff5a46
 
 # --- Nasses Salatblatt (rutschig) ---------------------------------------------
 block   0 2.4 -39.5     8 7 0.4   4f9a3a 9ad86a  glatt
-hint    0 2.4 -34   2.5  NASSES SALATBLATT: RUTSCHIG!
+hint    0 2.4 -34   2.5  NASSES SALATBLATT: RUTSCHIG! | WET LETTUCE LEAF: SLIPPERY!
 cherry  2.5 3.3 -40
 ice     0   3.2 -41
 
@@ -76,7 +76,7 @@ cherry 29.8 9.6 -53.5
 
 # --- Zweiter Glasboden: Donut ----------------------------------------------
 block  38 8.6 -54      10 9 0.5   7cc4e4 b4e4f6
-hint   35 8.6 -54  2.5  VORSICHT, DONUT!
+hint   35 8.6 -54  2.5  VORSICHT, DONUT! | WATCH OUT, DONUT!
 donut  34.5 8.6 -50.8   7 0  2.2
 ice    38 9.4 -56.5
 cherry 41.5 9.5 -50.8
@@ -95,7 +95,7 @@ cherry 38  12.0 -77.2
 # --- Glaskante vor dem Joghurtdeckel-Aufzug: Checkpoint --------------------
 block  38 11.0 -82.5    6 5 0.5   7cc4e4 b4e4f6
 checkpoint 38 11.0 -82.6
-hint   38 11.0 -83.5  2  AUF DEN DECKEL-AUFZUG WARTEN ...
+hint   38 11.0 -83.5  2  AUF DEN DECKEL-AUFZUG WARTEN ... | WAIT FOR THE LID LIFT ...
 
 # --- Joghurtdeckel-Aufzug ------------------------------------------------------------
 mblock 38 11.0 -88      3 3 0.4    b8c4d0 e8a8d8   0 4 0   4.5 0.5
@@ -104,7 +104,7 @@ cherry 38 16.0 -88
 # --- Runder Glasboden mit Rührstab ------------------------------------------------
 cyl     38 15 -95.6    3.6 0.5     7cc4e4 b4e4f6
 spinner 38 15 -95.6    4.0 1.5
-hint    38 15 -92.4  1.5  AUF DIE MITTE, DANN WEITER!
+hint    38 15 -92.4  1.5  AUF DIE MITTE, DANN WEITER! | ONTO THE MIDDLE, THEN ON!
 cherry  34.7 16 -95.6
 
 # --- Käsetreppe ---------------------------------------------------------------------
@@ -116,7 +116,7 @@ cherry 49.0 17.6 -94.2
 # --- Käselaib ------------------------------------------------------------------------
 cyl    53.4 17.4 -95.6   2.4 2    f2b52a ffd75a
 ice    53.4 18.2 -95.6
-hint   53.4 17.4 -95.6 2.4  VON EI ZU EI HÜPFEN!
+hint   53.4 17.4 -95.6 2.4  VON EI ZU EI HÜPFEN! | HOP FROM EGG TO EGG!
 
 # --- Eierfach -------------------------------------------------------------------------
 block  63.0 16.0 -95.6   14.4 4 0.6   f4f6fa e4ecf0
@@ -137,13 +137,13 @@ checkpoint 83.6 17.4 -97.4
 
 # --- Butterdosen-Fähre ----------------------------------------------------------
 mblock 83.6 17.4 -101    3 3 0.5   f4f6fa fff0a8   0 0 -9   5.5 0
-hint   83.6 17.4 -97.6  1.5  WARTE AUF DIE BUTTERDOSE!
+hint   83.6 17.4 -97.6  1.5  WARTE AUF DIE BUTTERDOSE! | WAIT FOR THE BUTTER DISH!
 cherry 83.6 18.5 -105.5
 
 # --- Vierter Glasboden mit Marshmallow ----------------------------------------
 block  83.6 17.4 -116    9 7 0.5    7cc4e4 b4e4f6
 mallow 83.6 17.4 -118
-hint   83.6 17.4 -115  2.2  MARSHMALLOW = TRAMPOLIN!
+hint   83.6 17.4 -115  2.2  MARSHMALLOW = TRAMPOLIN! | MARSHMALLOW = TRAMPOLINE!
 ice    83.6 18.2 -114.2
 
 # --- Oberster Glasboden ----------------------------------------------------------
@@ -152,7 +152,7 @@ checkpoint 83.6 23.4 -128.6
 
 # --- Zwei Butterdosen-Fähren ------------------------------------------------------
 mblock 83.6 23.4 -135    3 3 0.5   f4f6fa fff0a8   0 0 -8   5 0
-hint   83.6 23.4 -131  1.5  ERST DIE EINE, DANN DIE ANDERE FÄHRE!
+hint   83.6 23.4 -131  1.5  ERST DIE EINE, DANN DIE ANDERE FÄHRE! | FIRST ONE FERRY, THEN THE OTHER!
 cherry 83.6 24.5 -139
 mblock 83.6 23.4 -147.5  3 3 0.5   f4f6fa ff9cc8   9 0 0    5 0.42
 cherry 88 24.5 -147.5
@@ -171,7 +171,7 @@ cherry 119.2 26.4 -147.2
 
 # --- Käseplatte mit Donuts: Checkpoint --------------------------------------------
 block  128 25.4 -148     10 8 0.5   7cc4e4 b4e4f6
-hint   124.5 25.4 -148.5 2.5  ZWEI DONUTS! AM RAND VORBEI!
+hint   124.5 25.4 -148.5 2.5  ZWEI DONUTS! AM RAND VORBEI! | TWO DONUTS! PASS THEM AT THE EDGE!
 donut  124 25.4 -145.0    8 0  2.2
 donut  132 25.4 -146.6   -8 0  1.8
 cherry 128 26.4 -145.0
@@ -179,7 +179,7 @@ checkpoint 128 25.4 -150.4
 
 # --- Milchtüten-Aufzug ----------------------------------------------------------------
 mblock 128 25.4 -155.5   3 3 0.6   f4f6fa 7ac0ff   0 4.5 0   5 0.5
-hint   128 25.4 -151.4  1.4  AUF DEN MILCHTÜTEN-AUFZUG WARTEN ...
+hint   128 25.4 -151.4  1.4  AUF DEN MILCHTÜTEN-AUFZUG WARTEN ... | WAIT FOR THE MILK CARTON LIFT ...
 cherry 128 30.9 -155.5
 
 # --- Gurkenglas, Honigglas, Schokocreme ----------------------------------------

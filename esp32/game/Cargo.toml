@@ -11,6 +11,10 @@ name = "pudding_core"
 [dependencies]
 spatz = { path = "../../spatz", default-features = false }
 
+# Levels gepackt einbauen (build.rs)
+[build-dependencies]
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+
 [lints.clippy]
 too_many_arguments = "allow"
 needless_range_loop = "allow"

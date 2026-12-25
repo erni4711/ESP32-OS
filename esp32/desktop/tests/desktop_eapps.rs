@@ -34,7 +34,9 @@ fn icon_pixels(pid: u32) -> Vec<u16> {
     kern::kern_abschnitt(|| kern::fenster::mit_welt(|world| {
         let info = world.fenster_liste().into_iter().find(|info| info.pid == pid).unwrap();
         let window = world.slots[info.slot].as_ref().unwrap().fenster.as_ref().unwrap();
-        (12..60).flat_map(|y| (38..86).map(move |x| window.buf.px[y * window.buf.w + x])).collect()
+        let puffer = window.buf.lock().unwrap_or_else(|e| e.into_inner());
+        let (pixels, width) = (&puffer.px, puffer.w);
+        (12..60).flat_map(|y| (38..86).map(move |x| pixels[y * width + x])).collect()
     }))
 }
 

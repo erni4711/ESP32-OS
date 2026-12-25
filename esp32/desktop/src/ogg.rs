@@ -8,7 +8,7 @@
 //! Absturz: ohne Fortschritt ist Schluss, das Fenster wächst nur bis
 //! [`FENSTER_MAX`].
 
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 
 /// Arbeitsspeicher des Dekoders (Codebücher und Puffer der Datei; typische
 /// Dateien brauchen 100–200 KB).
@@ -47,6 +47,8 @@ unsafe extern "C" {
     fn stb_vorbis_open_pushdata(daten: *const u8, n: i32, verbraucht: *mut i32, fehler: *mut i32, alloc: *const StbAlloc) -> *mut StbVorbis;
     fn stb_vorbis_decode_frame_pushdata(f: *mut StbVorbis, daten: *const u8, n: i32, kanaele: *mut i32, ausgabe: *mut *mut *mut f32, proben: *mut i32) -> i32;
     fn stb_vorbis_get_info(f: *mut StbVorbis) -> StbInfo;
+    fn stb_vorbis_flush_pushdata(f: *mut StbVorbis);
+    fn stb_vorbis_get_sample_offset64(f: *mut StbVorbis) -> i64;
     fn stb_vorbis_close(f: *mut StbVorbis);
 }
 
@@ -212,6 +214,33 @@ impl<R: Read> OggLeser<R> {
             n += k;
         }
         n
+    }
+}
+
+impl<R: Read + Seek> OggLeser<R> {
+    /// Z138: bei Byte `ab` der Datei neu einsetzen (Anfang einer Seite, siehe
+    /// `spulen::ogg_stelle`) und bis zum Abtastwert `ziel` überspringen.
+    /// Liefert den Abtastwert, an dem es weitergeht.
+    pub fn springen(&mut self, ab: u64, ziel: u64) -> Option<u64> {
+        self.quelle.seek(SeekFrom::Start(ab)).ok()?;
+        (self.an, self.ende, self.datei_zu_ende, self.fertig) = (0, 0, false, false);
+        self.rest.clear();
+        self.rest_an = 0;
+        // SAFETY: `v` gültig.
+        unsafe { stb_vorbis_flush_pushdata(self.v) };
+        // höchstens ein paar Seiten weit: danach stimmt die Stelle nicht
+        for _ in 0..2000 {
+            if !self.rahmen() {
+                self.fertig = true;
+                return None;
+            }
+            // SAFETY: `v` gültig. (Stelle hinter dem eben gelieferten Rahmen)
+            let hinter = unsafe { stb_vorbis_get_sample_offset64(self.v) };
+            if hinter >= 0 && hinter as u64 >= ziel {
+                return Some(hinter as u64 - (self.rest.len() / self.kanaele.max(1)) as u64);
+            }
+        }
+        None
     }
 }
 

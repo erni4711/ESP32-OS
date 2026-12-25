@@ -1,0 +1,39 @@
+Release-Paket v1.4 (24.12.2026): release_paket.ps1 -Version 1.4 (Waveshare, dann Guition)
+App/part. size:    5,993,680/16,384,000 bytes, 36.58%
+Release-Pruefung esp32os.elf: keine WLAN-Zugangsdaten
+Release-Pruefung esp32os.bin: keine WLAN-Zugangsdaten
+Release-Pruefung esp32os.bin: keine lokalen Pfade
+App/part. size:    1,599,088/16,384,000 bytes, 9.76%
+Release-Pruefung doomapp.elf: keine WLAN-Zugangsdaten
+Release-Pruefung doomapp.bin: keine WLAN-Zugangsdaten
+Release-Pruefung doomapp.bin: keine lokalen Pfade
+App/part. size:    1,613,792/16,384,000 bytes, 9.85%
+Release-Pruefung quakeapp.elf: keine WLAN-Zugangsdaten
+Release-Pruefung quakeapp.bin: keine WLAN-Zugangsdaten
+Release-Pruefung quakeapp.bin: keine lokalen Pfade
+App/part. size:    5,984,976/16,384,000 bytes, 36.53%
+Release-Pruefung esp32os.elf: keine WLAN-Zugangsdaten
+Release-Pruefung esp32os.bin: keine WLAN-Zugangsdaten
+Release-Pruefung esp32os.bin: keine lokalen Pfade
+App/part. size:    1,598,192/16,384,000 bytes, 9.75%
+Release-Pruefung doomapp.elf: keine WLAN-Zugangsdaten
+Release-Pruefung doomapp.bin: keine WLAN-Zugangsdaten
+Release-Pruefung doomapp.bin: keine lokalen Pfade
+App/part. size:    1,612,064/16,384,000 bytes, 9.84%
+Release-Pruefung quakeapp.elf: keine WLAN-Zugangsdaten
+Release-Pruefung quakeapp.bin: keine WLAN-Zugangsdaten
+Release-Pruefung quakeapp.bin: keine lokalen Pfade
+
+SHA256SUMS und guition-SHA256SUMS:
+46d8bb1f2336db398499a6c1d5a7ab756dd86b7cff52833614ba68b10abe29de  bootloader.bin
+f3fe261a4fa6929dd350a37ccaf12abdaf6e056aae1bbfbc3dfd12ea4b27c896  doomapp.bin
+fd8fb37b02be4d4d5ba99ae530de7710aeab2aa815ca97d01d4e15a6de6b5738  esp32os.bin
+7d2c7ac4888bfd75cd5f56e8d61f69595121183afc81556c876732fd3782c62f  otadata-leer.bin
+caac202b70ef8688d9b8536a5fe7d0c97b6ee698ba9b4f649155ca200f9b9c1e  partition-table.bin
+ce6aadf84552bfbff28e3a56a42580aacb06bad27c07ef52117ebdac72e53799  quakeapp.bin
+6781fb614355fbaa99746d471386fe18a109dbf31248aab31eca9202501474ca  guition-bootloader.bin
+366ada73571eb39b311c5d5c734412cb8edc4c570929b8397234ed0311e7b6ff  guition-doomapp.bin
+98f957e0c0ea6286308d0077bbff70fa9384b5803027686ed6a92db9e34b8689  guition-esp32os.bin
+7d2c7ac4888bfd75cd5f56e8d61f69595121183afc81556c876732fd3782c62f  guition-otadata-leer.bin
+ae4bfdccfddb7addb58e730e13b339433be292804d1faf0bde6b7f1ef9963c88  guition-partition-table.bin
+1d3beb66fad6be9bdca0fa78208b90573afdd752f4eae45b50c56b8e2b312e1a  guition-quakeapp.bin

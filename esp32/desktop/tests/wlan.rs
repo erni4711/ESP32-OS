@@ -3,14 +3,14 @@
 //! abgelehnt, falsches Passwort, Passwort über die Bildschirmtastatur,
 //! verbunden und gemerkt, Vergessen, Trennen; W3b: Internetzeit in
 //! „Datum & Zeit“ (Status nach NTP-Abgleich, ein/aus gespeichert); W6:
-//! Antippen der WLAN-Anzeige öffnet Einstellungen → WLAN; U1: System-Seite
+//! Antippen der WLAN-Anzeige öffnet die Schnelleinstellungen; U1: System-Seite
 //! (Update suchen und installieren, Quelle simuliert). Treiber ist
 //! `kern::wlan::Simulation`; die Rolle der Firmware (`wache` alle 100 ms)
 //! übernimmt ein Faden.
 
-use desktop::einstellungen::{KH, KW, kachel_lage};
+use desktop::einstellungen::{self, Seite, seiten_knopf};
 use desktop::gesten::Gesten;
-use desktop::tastatur::{HOEHE, tastenmitte};
+use desktop::tastatur::tastenmitte;
 use kern::wlan::{self, Netz, Sicherheit, Simulation};
 use kern::{KernAlloc, sys};
 use std::path::Path;
@@ -48,6 +48,28 @@ impl Finger {
         self.t += 600;
         std::thread::sleep(Duration::from_millis(220));
     }
+    /// Langsam ziehen und stehen lassen (ohne Schwung).
+    fn wischen(&mut self, von: (i32, i32), bis: (i32, i32)) {
+        for i in 0..=16 {
+            let p = (von.0 + (bis.0 - von.0) * i / 16, von.1 + (bis.1 - von.1) * i / 16);
+            self.g.schritt(self.t, [Some(p), None]);
+            self.t += 30;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for _ in 0..8 {
+            self.g.schritt(self.t, [Some(bis), None]);
+            self.t += 30;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.g.schritt(self.t, [None, None]);
+        self.t += 700;
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Mitte des Knopfs, wenn er gerade im Bild ist (rollt nicht).
+fn sichtbar(id: u32) -> Option<(i32, i32)> {
+    desktop::ui::knopf_mitte("einstellungen", id)
 }
 
 fn foto(name: &str) {
@@ -65,12 +87,7 @@ fn da(titel: &str) -> bool {
 fn tippe(f: &mut Finger, text: &str) {
     bis(|| sys::tastatur_soll().0, "Tastatur erscheint");
     std::thread::sleep(Duration::from_millis(300));
-    let y_unten = 360 - desktop::shell::LEISTE_H - HOEHE;
-    let oben = match sys::tastatur_soll().1 {
-        Some(c) if c.y1 > y_unten && c.y0 >= HOEHE => 0,
-        Some(c) if c.y1 > y_unten => (c.y1 + 2).min(360 - HOEHE),
-        _ => y_unten,
-    };
+    let oben = desktop::tastatur::oben();
     for c in text.chars() {
         let (ebene, x, y) = tastenmitte(c, 640).unwrap_or_else(|| panic!("keine Taste für {c}"));
         assert_eq!(ebene, "normal", "{c}");
@@ -79,19 +96,17 @@ fn tippe(f: &mut Finger, text: &str) {
 }
 
 // Einstellungen: Fenster (0, 0), Arbeitsbereich ab (5, 48)
-fn kachel(i: usize) -> (i32, i32) {
-    let (x, y) = kachel_lage(i);
-    (5 + x + KW / 2, 48 + y + KH / 2)
+/// Knopf `id` im Fenster der Einstellungen (rollt dorthin).
+fn knopf(id: u32) -> (i32, i32) {
+    desktop::ui::knopf_holen("einstellungen", id).unwrap_or_else(|| panic!("Knopf {id}"))
 }
-/// Netzzeile k (Liste ab y = 58 + 22, Zeilenhöhe 40).
+/// Netzzeile k der WLAN-Seite.
 fn zeile(k: i32) -> (i32, i32) {
-    (5 + 8 + 200, 48 + 58 + 22 + k * desktop::wlan::ZEILE_H + 17)
+    knopf(einstellungen::WLAN + desktop::wlan::ZEILE + k as u32)
 }
-const VERGESSEN_X: i32 = 5 + 528 + 20;
-const TRENNEN: (i32, i32) = (5 + 322 + 73, 48 + 6 + 21);
-const RUNTER: (i32, i32) = (5 + 578 + 22, 48 + 80 + 80 + 40);
 /// Passwort-Dialog: Fenster bei x = 20, OK bei (380, 3) im Arbeitsbereich.
 const OK: (i32, i32) = (20 + 5 + 380 + 45, 48 + 3 + 21);
+const ABBRECHEN: (i32, i32) = (550, 72);
 
 fn netz(ssid: &str, rssi: i32, s: Sicherheit, ax: bool) -> Netz {
     Netz { ssid: ssid.into(), rssi, kanal: 6, sicherheit: s, ax }
@@ -129,7 +144,7 @@ fn wlan_in_den_einstellungen_per_touch() {
         installiert: std::sync::Mutex::new(None),
     }));
     UPDATE.set(upd).ok();
-    use kern::aktualisierung::Quelle;
+
     assert!(kern::aktualisierung::quelle_setzen(Box::new(UpdateWeiter(upd))));
     std::thread::spawn(|| {
         let t0 = Instant::now();
@@ -147,7 +162,7 @@ fn wlan_in_den_einstellungen_per_touch() {
     let mut f = Finger { g: Gesten::default(), t: 1000 };
 
     // WLAN-Kachel (Nr. 10): sucht beim Öffnen; noch kein Netz gemerkt
-    let (x, y) = kachel(9);
+    let (x, y) = knopf(seiten_knopf(Seite::Wlan));
     f.tippen(x, y);
     std::thread::sleep(Duration::from_millis(400));
     foto("w3_liste");
@@ -185,14 +200,23 @@ fn wlan_in_den_einstellungen_per_touch() {
     std::thread::sleep(Duration::from_millis(600));
     foto("w3_verbunden");
 
-    // Blättern: fünftes Netz erscheint
-    f.tippen(RUNTER.0, RUNTER.1);
-    std::thread::sleep(Duration::from_millis(300));
+    // Rollen mit dem Finger: das fünfte Netz erscheint und lässt sich antippen
+    assert!(sichtbar(einstellungen::WLAN + desktop::wlan::ZEILE + 4).is_none_or(|p| p.1 > 290), "fünftes Netz erst nach dem Rollen ganz da");
+    f.wischen((420, 260), (420, 100));
+    std::thread::sleep(Duration::from_millis(900));
+    let fuenftes = sichtbar(einstellungen::WLAN + desktop::wlan::ZEILE + 4).expect("fünftes Netz im Bild");
+    assert!(sichtbar(einstellungen::WLAN + desktop::wlan::SUCHEN).is_none(), "Kopf aus dem Bild gerollt");
     foto("w3_geblaettert");
-    f.tippen(RUNTER.0 , 48 + 80 + 20);
+    f.tippen(fuenftes.0, fuenftes.1);
+    bis(|| da("Password for Buero"), "Passwort-Dialog für das fünfte Netz");
+    f.tippen(ABBRECHEN.0, ABBRECHEN.1);
+    bis(|| !da("Password for Buero"), "Dialog zu");
+    f.wischen((420, 100), (420, 260));
+    std::thread::sleep(Duration::from_millis(900));
 
     // Trennen von Hand, dann gemerktes Netz ohne Dialog wieder verbinden
-    f.tippen(TRENNEN.0, TRENNEN.1);
+    let (x, y) = knopf(einstellungen::WLAN + desktop::wlan::TRENNEN);
+    f.tippen(x, y);
     bis(|| !wlan::zustand().verbunden, "getrennt");
     std::thread::sleep(Duration::from_millis(300));
     let (x, y) = zeile(0);
@@ -202,7 +226,8 @@ fn wlan_in_den_einstellungen_per_touch() {
     bis(|| wlan::zustand().verbunden, "wieder verbunden");
 
     // Vergessen („x“ in der Zeile)
-    f.tippen(VERGESSEN_X, y);
+    let (x, y) = knopf(einstellungen::WLAN + desktop::wlan::VERGESSEN);
+    f.tippen(x, y);
     bis(|| wlan::bekannte().is_empty(), "vergessen");
     std::thread::sleep(Duration::from_millis(300));
     foto("w3_vergessen");
@@ -212,41 +237,47 @@ fn wlan_in_den_einstellungen_per_touch() {
     assert!(kern::zeit::ntp_an(), "Standard: Internetzeit an");
     kern::zeit::ntp_gemeldet();
     assert!(kern::zeit::ntp_gestellt_um().is_some());
-    f.tippen(5 + 8 + 28, 48 + 6 + 21);
-    let (x, y) = kachel(3);
+    let (x, y) = knopf(seiten_knopf(Seite::Zeit));
     f.tippen(x, y);
     std::thread::sleep(Duration::from_millis(400));
     foto("w3b_zeit");
-    let ntp = (5 + 246 + 187, 48 + 204 + 22);
-    let ini = || std::fs::read_to_string(wurzel.join("settings/esp32os.ini")).unwrap_or_default();
+    let ntp = knopf(einstellungen::NTP);
+    let ini = || desktop::konfig::nachsehen(&wurzel.join("settings/esp32os.ini")).unwrap_or_default();
     f.tippen(ntp.0, ntp.1);
     bis(|| !kern::zeit::ntp_an(), "Internetzeit aus");
-    assert!(ini().contains("ntp=0"), "{}", ini());
+    // (die Datei folgt dem Schalter kurz danach)
+    bis(|| ini().contains("ntp=0"), "ntp=0 in der Datei");
     foto("w3b_zeit_aus");
     f.tippen(ntp.0, ntp.1);
     bis(|| kern::zeit::ntp_an(), "Internetzeit wieder an");
     assert!(ini().contains("ntp=1"), "{}", ini());
 
     // U1: System-Seite – neuere Version gefunden, installiert (simuliert)
-    f.tippen(5 + 8 + 28, 48 + 6 + 21);
-    let (x, y) = kachel(10);
+    let (x, y) = knopf(seiten_knopf(Seite::System));
     f.tippen(x, y);
     std::thread::sleep(Duration::from_millis(300));
-    f.tippen(5 + 20 + 150, 48 + 116 + 24);
+    let (x, y) = knopf(einstellungen::UPDATE_SUCHEN);
+    f.tippen(x, y);
     std::thread::sleep(Duration::from_millis(500));
     foto("u1_gefunden");
-    f.tippen(5 + 330 + 145, 48 + 116 + 24);
+    let (x, y) = knopf(einstellungen::UPDATE_INSTALLIEREN);
+    f.tippen(x, y);
     bis(|| UPDATE.get().is_some_and(|u| u.installiert.lock().unwrap().as_deref() == Some("v99.0")), "Update installiert");
     std::thread::sleep(Duration::from_millis(300));
     foto("u1_installiert");
 
-    // W6: Antippen der WLAN-Anzeige in der Taskleiste → Einstellungen, WLAN
-    let anzahl = || sys::fenster_liste().iter().filter(|f| f.titel == "Settings").count();
-    assert_eq!(anzahl(), 1);
-    f.tippen(640 - 148 + 2 + 16, 360 - 48 + 3 + 21);
-    bis(|| anzahl() == 2, "Einstellungen über die WLAN-Anzeige geöffnet");
+    // W6: Antippen der Anzeige in der Taskleiste → Schnelleinstellungen mit
+    // dem verbundenen Netz (Z81)
+    let (x, y) = desktop::leiste::zustand_mitte().expect("Anzeige");
+    f.tippen(x, y);
+    bis(|| kern::liste().iter().any(|p| p.name == "@schnell" && !p.endet), "Schnelleinstellungen");
     std::thread::sleep(Duration::from_millis(500));
     foto("w6_wlan_aus_leiste");
+    // Kachel „WLAN“ → Einstellungen, Seite WLAN (ein Fenster genügt)
+    let (x, y) = desktop::schnell::mitte("wlan").expect("Kachel WLAN");
+    f.tippen(x, y);
+    bis(|| !kern::liste().iter().any(|p| p.name == "@schnell" && !p.endet), "Schnelleinstellungen zu");
+    bis(|| desktop::ui::knopf_mitte("einstellungen", einstellungen::WLAN + desktop::wlan::ZEILE).is_some(), "WLAN-Seite über die Leiste");
 }
 
 static UPDATE: std::sync::OnceLock<&'static kern::aktualisierung::Simulation> = std::sync::OnceLock::new();

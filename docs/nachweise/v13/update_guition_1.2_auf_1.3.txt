@@ -1,0 +1,53 @@
+Update über WLAN am Guition: 1.2 → 1.3, vor der Veröffentlichung (22.12.2026)
+
+Ausgangslage: Quellstand des Release-Commits 1.2 mit Autopilot, Update-Quelle auf diesen PC gestellt (update_testquelle.py --tag v1.3);
+ausgeliefert wird die fertige Release-Datei guition-esp32os.bin von 1.3. Platz esp32os_a.
+Ablauf per Touch (Autopilot): Einstellungen → System → „Check for updates“ → „Install v1.3“.
+
+Log (Auszug):
+  rst:0x17 (CHIP_USB_UART_RESET),boot:0x10c (SPI_FAST_FLASH_BOOT)
+  I (1776) app_init: App version:      esp32os-guition
+  I (1788) pudding_p4: Programm „esp32os_a“, Startziel Konsole
+  I (1900) pudding_p4: Einstellungen: Sprache en, Helligkeit 8, Bildschirm aus 120 s, Ruhe nach 300 s, Lautstärke 6, Touchpad false, Layout Ch, Hintergrund Verlauf(0), Uhr 1797942408
+  I (1901) pudding_p4: Startziel Konsole, Spielstand geladen
+  W (2745) pudding_p4: Ersteinrichtung als erledigt gemerkt: true
+  I (2747) pudding_fw::slots: Programm „esp32os_a“ als gültig markiert (schon gültig, Code 0)
+  I (3371) pudding_p4: [debug] Startbild: Desktop bereit nach 505 ms
+  I (3376) pudding_p4: [debug] Ersteinrichtung: schon erledigt
+  I (8135) pudding_fw::wlan: WLAN: verbunden, IP (lokal), Signal -73 dBm, Kanal 6, PHY 802.11ax (HE) (ausgehandelt)
+  I (21922) pudding_fw::speicherwacht: SPEICHER t=20s intern frei 218 KB (Block 84, Min 143) PSRAM frei 3819 KB (Block 3328, Min 3364) Pool 15458/17920 KB (Block 14894) Kern-System 2650 KB (Fenster 510 KB in 2) |
+  I (51082) pudding_fw::update: UPDATE: Abfrage http://(lokal):8765/releases/latest: HTTP 200, 398 Byte
+  I (51082) pudding_p4: [debug] Update: New version available: v1.3
+  I (61961) pudding_fw::speicherwacht: SPEICHER t=60s intern frei 216 KB (Block 84, Min 143) PSRAM frei 3355 KB (Block 2944, Min 3350) Pool 9262/17920 KB (Block 8697) Kern-System 3113 KB (Fenster 900 KB in 3) | @
+  I (66646) pudding_fw::update: UPDATE: v1.3 → esp32os_b (laufend esp32os_a)
+  I (100490) update: Abbild 5445040 Byte in esp32os_b geschrieben, geprüft, Startplatz gesetzt
+  I (100490) pudding_fw::update: UPDATE: v1.3 geschrieben und geprüft, Neustart in den neuen Platz
+  I (100490) pudding_p4: [debug] Update: Installed - restarting...
+  rst:0x3 (SW_SYS_RESET),boot:0x10c (SPI_FAST_FLASH_BOOT)
+  I (1717) app_init: App version:      esp32os-guition
+  I (1729) pudding_p4: Programm „esp32os_b“, Startziel Konsole
+  I (1876) pudding_p4: Einstellungen: Sprache en, Helligkeit 8, Bildschirm aus 120 s, Ruhe nach 300 s, Lautstärke 6, Touchpad false, Layout Ch, Hintergrund Verlauf(0), Uhr 1797942509
+  I (1877) pudding_p4: Startziel Konsole, Spielstand geladen
+  I (2226) pudding_fw::slots: Programm „esp32os_b“ als gültig markiert (war in Prüfung, Code 0)
+  I (2902) pudding_p4: [debug] Startbild: Desktop bereit nach 519 ms
+  I (2908) pudding_p4: [debug] Ersteinrichtung: schon erledigt
+  I (9134) pudding_fw::wlan: WLAN: verbunden, IP (lokal), Signal -73 dBm, Kanal 6, PHY 802.11ax (HE) (ausgehandelt)
+  I (21896) pudding_fw::speicherwacht: SPEICHER t=20s intern frei 215 KB (Block 80, Min 141) PSRAM frei 3715 KB (Block 3200, Min 3266) Pool 15970/18432 KB (Block 15406) Kern-System 2665 KB (Fenster 510 KB in 2) |
+  I (61936) pudding_fw::speicherwacht: SPEICHER t=60s intern frei 214 KB (Block 80, Min 141) PSRAM frei 3715 KB (Block 3200, Min 3266) Pool 15970/18432 KB (Block 15406) Kern-System 2666 KB (Fenster 510 KB in 2) |
+
+Noch einmal neu gestartet:
+  rst:0x17 (CHIP_USB_UART_RESET),boot:0x10c (SPI_FAST_FLASH_BOOT)
+  I (1679) app_init: App version:      esp32os-guition
+  I (1691) pudding_p4: Programm „esp32os_b“, Startziel Konsole
+  I (1838) pudding_p4: Einstellungen: Sprache en, Helligkeit 8, Bildschirm aus 120 s, Ruhe nach 300 s, Lautstärke 6, Touchpad false, Layout Ch, Hintergrund Verlauf(0), Uhr 1797942648
+  I (1839) pudding_p4: Startziel Konsole, Spielstand geladen
+  I (2161) pudding_fw::slots: Programm „esp32os_b“ als gültig markiert (schon gültig, Code 0)
+  I (2882) pudding_p4: [debug] Startbild: Desktop bereit nach 507 ms
+  I (2890) pudding_p4: [debug] Ersteinrichtung: schon erledigt
+  I (8475) pudding_fw::wlan: WLAN: verbunden, IP (lokal), Signal -73 dBm, Kanal 6, PHY 802.11ax (HE) (ausgehandelt)
+  I (21859) pudding_fw::speicherwacht: SPEICHER t=20s intern frei 214 KB (Block 80, Min 141) PSRAM frei 3715 KB (Block 3200, Min 3260) Pool 15970/18432 KB (Block 15406) Kern-System 2666 KB (Fenster 510 KB in 2) |
+
+Inhalt von esp32os_b danach (espflash read-flash 0x5F0000):
+  SHA-256 23cb1e2d6e8316faf7133848c57e9b920f1497a1955ca0444edd5a1d13198465
+  Release 23cb1e2d6e8316faf7133848c57e9b920f1497a1955ca0444edd5a1d13198465
+  bitgleich

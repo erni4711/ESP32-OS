@@ -5,6 +5,32 @@ use std::time::{Duration, Instant};
 #[global_allocator]
 static A: KernAlloc = KernAlloc;
 
+fn window_pixel(pid: u32, x: usize, y: usize) -> Option<u16> {
+    kern::kern_abschnitt(|| {
+        kern::fenster::mit_welt(|world| {
+            let info = world.fenster_liste().into_iter().find(|f| f.pid == pid)?;
+            let fenster = world.slots[info.slot].as_ref()?.fenster.as_ref()?;
+            let puffer = fenster.buf.lock().unwrap_or_else(|e| e.into_inner());
+            Some(puffer.px[y * puffer.w + x])
+        })
+    })
+}
+
+fn set_window_pixel(pid: u32, x: usize, y: usize, color: u16) {
+    kern::kern_abschnitt(|| {
+        kern::fenster::mit_welt(|world| {
+            let slot = world.fenster_liste().into_iter().find(|f| f.pid == pid).unwrap().slot;
+            {
+                let fenster = world.slots[slot].as_mut().unwrap().fenster.as_mut().unwrap();
+                let mut puffer = fenster.buf.lock().unwrap_or_else(|e| e.into_inner());
+                let i = y * puffer.w + x;
+                puffer.px[i] = color;
+            }
+            world.markiere(kern::grafik::Clip { x0: x as i32, y0: y as i32, x1: x as i32 + 1, y1: y as i32 + 1 });
+        })
+    });
+}
+
 #[test]
 fn fullscreen_apps_use_native_screen_space() {
     kern::init(&kern::PC, desktop::PROGRAMME);
@@ -18,11 +44,11 @@ fn fullscreen_apps_use_native_screen_space() {
     assert_eq!((x, y, w, h), (1102, 647, 160, 44));
 
     for (name, args, side_button) in [
-        ("einstellungen", "", None),
-        ("ersteinrichtung", "", None),
-        ("dateimanager", "", None),
-        ("bildbetrachter", "/missing/image.png", Some(2)),
-        ("pdfbetrachter", "/missing/document.pdf", Some(2)),
+        ("einstellungen", "", None::<u32>),
+        ("ersteinrichtung", "", None::<u32>),
+        ("dateimanager", "", None::<u32>),
+        ("bildbetrachter", "/missing/image.png", None::<u32>),
+        ("pdfbetrachter", "/missing/document.pdf", None::<u32>),
     ] {
         let entry = desktop::PROGRAMME.iter().find(|p| p.name == name).unwrap();
         let pid = kern::prozess::starte_mit(entry, args).unwrap();
@@ -74,6 +100,39 @@ fn fullscreen_apps_use_native_screen_space() {
             sys::eingabe::maus(next.0, next.1, 0);
             let start = Instant::now();
             loop {
+                let appearance_step = kern::kern_abschnitt(|| {
+                    kern::fenster::mit_welt(|welt| {
+                        welt.fenster_liste()
+                            .into_iter()
+                            .find(|f| f.pid == pid)
+                            .and_then(|f| welt.slots[f.slot].as_ref()?.fenster.as_ref())
+                            .is_some_and(|f| {
+                                f.knoepfe.iter().any(|b| {
+                                    !b.system && (desktop::ersteinrichtung::STIL..desktop::ersteinrichtung::STIL + 3).contains(&b.id)
+                                })
+                            })
+                    })
+                });
+                if appearance_step {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(8), "setup did not show appearance step");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let next = kern::kern_abschnitt(|| {
+                kern::fenster::mit_welt(|welt| {
+                    let info = welt.fenster_liste().into_iter().find(|f| f.pid == pid)?;
+                    let f = welt.slots[info.slot].as_ref()?.fenster.as_ref()?;
+                    let b = f.knoepfe.iter().find(|b| !b.system && b.id == desktop::ersteinrichtung::WEITER)?;
+                    Some((f.x + b.x + b.w / 2, f.y + b.y + b.h / 2))
+                })
+            })
+            .expect("appearance step has no Next button");
+            sys::eingabe::maus(next.0, next.1, 1);
+            std::thread::sleep(Duration::from_millis(50));
+            sys::eingabe::maus(next.0, next.1, 0);
+            let start = Instant::now();
+            loop {
                 let keyboard_step = kern::kern_abschnitt(|| {
                     kern::fenster::mit_welt(|welt| {
                         welt.fenster_liste().into_iter().find(|f| f.pid == pid)
@@ -89,6 +148,11 @@ fn fullscreen_apps_use_native_screen_space() {
             }
         }
         assert!(kern::beende(pid));
+        let cleanup = Instant::now();
+        while kern::liste().iter().any(|process| process.pid == pid) {
+            assert!(cleanup.elapsed() < Duration::from_secs(8), "{name}: process did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     let pid = kern::starte_name("@icon").unwrap();
@@ -98,7 +162,8 @@ fn fullscreen_apps_use_native_screen_space() {
             kern::fenster::mit_welt(|welt| {
                 let info = welt.fenster_liste().into_iter().find(|f| f.pid == pid)?;
                 let f = welt.slots[info.slot].as_ref()?.fenster.as_ref()?;
-                Some((f.w, f.h, f.buf.px[799 * 1280 + 1279], f.knoepfe.len()))
+                let puffer = f.buf.lock().unwrap_or_else(|e| e.into_inner());
+                Some((f.w, f.h, puffer.px[799 * puffer.w + 1279], f.knoepfe.len()))
             })
         });
         if let Some((1280, 800, pixel, buttons)) = painted {
@@ -106,7 +171,9 @@ fn fullscreen_apps_use_native_screen_space() {
                 break;
             }
         }
-        assert!(kern::liste().iter().any(|p| p.pid == pid && !p.endet), "@icon exited before painting");
+        if let Some(end) = kern::prozess::ende_von(pid) {
+            panic!("@icon exited before painting: {end:?}, allocation: {:?}", kern::letzte_volle_belegung());
+        }
         assert!(start.elapsed() < Duration::from_secs(8), "@icon did not paint the full screen");
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -145,7 +212,7 @@ fn fullscreen_apps_use_native_screen_space() {
                 loop {
                     let gezeichnet = sys::streifen_ausgeben(&mut streifen, false, |y, p| {
                         // SAFETY: panel has exactly the dimensions of layout.
-                        unsafe { pudding_core::present::drehen_skaliert(&p.px, p.h, panel.as_mut_ptr(), y, &layout) };
+                        unsafe { pudding_core::present::drehen_skaliert(&p.px, p.h, (0, p.w), panel.as_mut_ptr(), y, &layout, true) };
                         Ok::<(), ()>(())
                     }).unwrap();
                     if gezeichnet {
@@ -164,19 +231,12 @@ fn fullscreen_apps_use_native_screen_space() {
                 }
                 let mut back = panel.clone();
                 for (x, y, color) in [(7, 9, 0xf800), (1260, 799, 0x07e0), (31, 401, 0x001f)] {
-                    kern::fenster::mit_welt(|world| {
-                        let slot = world.fenster_liste().into_iter().find(|f| f.pid == pid).unwrap().slot;
-                        let f = world.slots[slot].as_mut().unwrap().fenster.as_mut().unwrap();
-                        f.buf.px[y * 1280 + x] = color;
-                        world.markiere(kern::grafik::Clip {
-                            x0: x as i32, y0: y as i32, x1: x as i32 + 1, y1: y as i32 + 1,
-                        });
-                    });
+                    set_window_pixel(pid, x, y, color);
                     let mut strips = 0;
                     assert!(sys::streifen_ausgeben(&mut streifen, true, |row, p| {
                         strips += 1;
                         // SAFETY: back retains the complete prior physical frame.
-                        unsafe { pudding_core::present::drehen_skaliert(&p.px, p.h, back.as_mut_ptr(), row, &layout) };
+                        unsafe { pudding_core::present::drehen_skaliert(&p.px, p.h, (0, p.w), back.as_mut_ptr(), row, &layout, true) };
                         Ok::<(), ()>(())
                     }).unwrap());
                     assert_eq!(strips, 1, "one changed pixel must rotate only one 8-row strip");
@@ -225,12 +285,7 @@ fn fullscreen_apps_use_native_screen_space() {
     assert!(desktop::konfig::hintergrund_setzen(desktop::konfig::Hintergrund::Bild("/missing/legacy.png".into())));
     let start = Instant::now();
     loop {
-        let pixel = kern::kern_abschnitt(|| {
-            kern::fenster::mit_welt(|welt| {
-                let info = welt.fenster_liste().into_iter().find(|f| f.pid == pid)?;
-                Some(welt.slots[info.slot].as_ref()?.fenster.as_ref()?.buf.px[400 * 1280 + 1279])
-            })
-        });
+        let pixel = window_pixel(pid, 1279, 400);
         if pixel == Some(0xf800) {
             break;
         }
@@ -240,18 +295,25 @@ fn fullscreen_apps_use_native_screen_space() {
     }
     let image = kolibri::dekoder::Rgba { w: 2, h: 2, px: vec![0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF, 0xFFFF_FFFF], delay: 0 };
     assert!(desktop::konfig::hintergrund_vorbereiten(&image, 1280, 800));
-    let expected = desktop::konfig::hintergrund_lesen(1280, 800).unwrap();
+    let jpeg = desktop::konfig::hintergrund_jpeg().unwrap();
+    let decoded = kolibri::dekoder::verkleinert(
+        |ab, p| {
+            let bytes = jpeg.get(ab as usize..).unwrap_or(&[]);
+            let n = bytes.len().min(p.len());
+            p[..n].copy_from_slice(&bytes[..n]);
+            n
+        },
+        320 * 200,
+        2 << 20,
+    )
+    .unwrap()
+    .bild;
+    let expected = desktop::shell::fuellend565(&decoded, 1280, 800);
     assert!(desktop::konfig::hintergrund_setzen(desktop::konfig::Hintergrund::Bild("/missing/original.png".into())));
     let start = Instant::now();
     loop {
-        let pixel = kern::kern_abschnitt(|| {
-            kern::fenster::mit_welt(|welt| {
-                let info = welt.fenster_liste().into_iter().find(|f| f.pid == pid)?;
-                let f = welt.slots[info.slot].as_ref()?.fenster.as_ref()?;
-                Some(f.buf.px[799 * 1280 + 1279])
-            })
-        });
-        if pixel == Some(expected.px[799 * 1280 + 1279]) {
+        let pixel = window_pixel(pid, 1279, 799);
+        if pixel == Some(expected[799 * 1280 + 1279]) {
             break;
         }
         assert!(kern::liste().iter().any(|p| p.pid == pid && !p.endet), "@icon exited loading native wallpaper");
@@ -262,9 +324,10 @@ fn fullscreen_apps_use_native_screen_space() {
         kern::fenster::mit_welt(|welt| {
             let info = welt.fenster_liste().into_iter().find(|f| f.pid == pid).unwrap();
             let f = welt.slots[info.slot].as_ref().unwrap().fenster.as_ref().unwrap();
+            let puffer = f.buf.lock().unwrap_or_else(|e| e.into_inner());
             for y in [0, 63, 64, 127, 128, 399, 799] {
                 let i = y * 1280 + 1279;
-                assert_eq!(f.buf.px[i], expected.px[i], "wallpaper at row {y}");
+                assert_eq!(puffer.px[i], expected[i], "wallpaper at row {y}");
             }
         });
     });
@@ -274,21 +337,26 @@ fn fullscreen_apps_use_native_screen_space() {
         assert!(start.elapsed() < Duration::from_secs(8), "@icon did not stop");
         std::thread::sleep(Duration::from_millis(10));
     }
-    let resized = desktop::konfig::hintergrund_lesen(640, 360).expect("native wallpaper should remain usable at the old resolution");
-    let expected_pixel = resized.px[20 * 640 + 600];
-    assert_eq!(expected_pixel, 0x07e0);
-    drop(resized);
+    let jpeg = desktop::konfig::hintergrund_jpeg().expect("native wallpaper JPEG should remain usable at the old resolution");
+    let resized = kolibri::dekoder::verkleinert(
+        |ab, p| {
+            let bytes = jpeg.get(ab as usize..).unwrap_or(&[]);
+            let n = bytes.len().min(p.len());
+            p[..n].copy_from_slice(&bytes[..n]);
+            n
+        },
+        320 * 200,
+        2 << 20,
+    )
+    .unwrap()
+    .bild;
+    let expected = desktop::shell::fuellend565(&resized, 640, 360);
+    let expected_pixel = expected[20 * 640 + 600];
     kern::fenster::bildschirm(640, 360);
     let legacy_icon = kern::starte_name("@icon").unwrap();
     let start = Instant::now();
     loop {
-        let pixel = kern::kern_abschnitt(|| {
-            kern::fenster::mit_welt(|welt| {
-                let info = welt.fenster_liste().into_iter().find(|f| f.pid == legacy_icon)?;
-                let f = welt.slots[info.slot].as_ref()?.fenster.as_ref()?;
-                (f.w == 640 && f.h == 360).then(|| f.buf.px[20 * 640 + 600])
-            })
-        });
+        let pixel = window_pixel(legacy_icon, 600, 20);
         if pixel == Some(expected_pixel) {
             break;
         }
@@ -306,9 +374,12 @@ fn fullscreen_apps_use_native_screen_space() {
         std::fs::write(&wallpaper, bad).unwrap();
         assert!(desktop::konfig::hintergrund_lesen(1280, 800).is_none(), "invalid wallpaper must be rejected");
     }
-    std::fs::remove_file(root.join("settings").join("wallpaper.rgb")).unwrap();
-    std::fs::remove_file(root.join("settings").join("esp32os.ini")).unwrap();
-    std::fs::remove_file(root.join("settings").join("esp32os.ini.bak")).unwrap();
+    for name in ["wallpaper.rgb", "esp32os.ini", "esp32os.ini.bak"] {
+        let path = root.join("settings").join(name);
+        if path.exists() {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
     std::fs::remove_dir(root.join("settings")).unwrap();
     std::fs::remove_dir(root).unwrap();
 }

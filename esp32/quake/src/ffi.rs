@@ -14,6 +14,7 @@ unsafe extern "C" {
     pub fn QG_Tick(dauer: c_double);
     // qg_konsole.c
     pub fn QG_Befehl(text: *const c_char);
+    fn QG_KonfigSchreiben();
     pub fn QG_Modus() -> c_int;
     fn QG_HunkFrei() -> c_int;
     fn QG_Karte() -> *const c_char;
@@ -111,6 +112,12 @@ pub(crate) fn berichten(text: &str) {
 }
 
 /// Konsolenbefehl an Quake.
+/// Z21: config.cfg schreiben – nur, während der Quake-Thread wartet.
+pub fn konfig_schreiben() {
+    // SAFETY: Quake steht zwischen zwei Bildern (Aufrufer: Bildschleife).
+    unsafe { QG_KonfigSchreiben() };
+}
+
 pub fn befehl(text: &str) {
     let c = CString::new(text).expect("Befehl ohne Nullbyte");
     // SAFETY: gültige C-Zeichenkette; Quake kopiert sie in seinen Puffer.

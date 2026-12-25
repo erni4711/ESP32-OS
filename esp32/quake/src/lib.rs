@@ -26,11 +26,16 @@ pub use klang::QuakeKlang;
 pub const W: usize = 640;
 pub const H: usize = 360;
 
-/// Einstellungen für die Touch-Steuerung (Achsen des Knüppels, Maus-Blick,
-/// immer rennen).
+/// Einstellungen für die Touch-Steuerung (Achsen des Knüppels, Maus-Blick)
+/// – bei jedem Start.
 const EINSTELLUNGEN: &str = "joystick 1\njoyadvanced 1\njoyadvaxisx 3\njoyadvaxisy 1\n\
-joyforwardsensitivity -1\njoysidesensitivity 1\njoyadvancedupdate\n+mlook\nlookspring 0\n\
-cl_forwardspeed 400\ncl_backspeed 400\ncl_sidespeed 350\nsensitivity 5\nvolume 0.8\ngamma 0.8\n";
+joyforwardsensitivity -1\njoysidesensitivity 1\njoyadvancedupdate\n+mlook\nlookspring 0\n";
+
+/// Vorgaben, die der Nutzer im Optionsmenü ändern kann (immer rennen,
+/// Empfindlichkeit, Lautstärke, Helligkeit). Z21: nur beim ersten Start
+/// (ohne config.cfg) – vorher setzten sie die gesicherten Werte bei jedem
+/// Start zurück.
+const VORGABEN: &str = "cl_forwardspeed 400\ncl_backspeed 400\ncl_sidespeed 350\nsensitivity 5\nvolume 0.8\ngamma 0.8\n";
 
 /// Startet einen Thread mit großem Stapel und führt `f` darin aus (Board:
 /// Stapel im PSRAM). Quake legt in einigen Funktionen über 100 KB lokal an
@@ -80,6 +85,9 @@ impl Quake {
             ffi::stapel_merken();
             // SAFETY: argv bleibt für immer gültig; Quake läuft nur in diesem Thread.
             unsafe { ffi::QG_Create(4, argv.as_mut_ptr()) };
+            if !std::path::Path::new(&ordner).join("id1/config.cfg").exists() {
+                befehl(VORGABEN);
+            }
             befehl(EINSTELLUNGEN);
             let _ = fertig_tx.send(());
             while let Ok(dt) = auftrag_rx.recv() {
@@ -188,6 +196,11 @@ impl Spiel for Quake {
 
     fn speichern(&mut self) -> Option<Vec<u8>> {
         None
+    }
+
+    /// Z21: Einstellungen sichern (Wechsel zurück in die Konsole).
+    fn beenden(&mut self) {
+        ffi::konfig_schreiben();
     }
 
     /// Quake braucht je Bild 20–40 ms: fester Takt (27,5 Bilder/s) wirkt

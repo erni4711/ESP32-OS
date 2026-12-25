@@ -61,6 +61,20 @@ void QG_Befehl(const char *text)
     Cbuf_AddText((char *) text);
 }
 
+// Z21: Einstellungen sichern (config.cfg im Spielordner). Quake schrieb sie
+// nur in Host_Shutdown, und das ruft hier niemand.
+void Host_WriteConfiguration(void);
+void QG_KonfigSchreiben(void)
+{
+    Host_WriteConfiguration();
+}
+
+// Prüfhilfe: Wert einer Konsolenvariable.
+float QG_CvarWert(const char *name)
+{
+    return Cvar_VariableValue((char *) name);
+}
+
 // 0 = Spiel, 1 = Konsole, 2 = Nachricht tippen, 3 = Menü (key_dest);
 // +16, wenn gerade eine Demo läuft (Titel/Vorführung).
 int QG_Modus(void)

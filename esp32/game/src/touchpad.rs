@@ -15,6 +15,7 @@
 use crate::gfx::{Canvas, hex, logical_h, logical_w};
 use crate::input::{MAX_TOUCH, btn};
 use crate::save::Settings;
+use crate::sprache::t;
 use spatz::math::sqrt;
 
 /// Pause-Feld oben links (logische Pixel).
@@ -25,7 +26,9 @@ const MARGIN: f32 = 14.0;
 /// Darunter bleibt die Tippzeile des HUD frei.
 pub const BOTTOM: f32 = 16.0;
 /// Namen der Größenstufen (Einstellung `touch_size`).
-pub const SIZE_NAMES: [&str; 3] = ["KLEIN", "MITTEL", "GROSS"];
+pub fn size_name(i: usize) -> &'static str {
+    [t("SMALL", "KLEIN"), t("MEDIUM", "MITTEL"), t("LARGE", "GROSS")][i.min(2)]
+}
 const STICK_R: [f32; 3] = [24.0, 30.0, 38.0];
 const JUMP_R: [f32; 3] = [20.0, 25.0, 31.0];
 /// Deckkraft-Stufen 1..=5 → Mischanteil von 32.
@@ -212,7 +215,7 @@ impl TouchPad {
             let k = self.jump_age / PULSE;
             c.mix_ring(jx, jy, l.jump_r * (0.45 + 0.55 * k), 2.5, hex(0xFFFFFF), ((1.0 - k) * 28.0) as u32);
         }
-        c.text_centered(jx as i32, jy as i32 - 3, "SPRUNG", hex(0xFFFFFF), hex(0x301020), 1);
+        c.text_centered(jx as i32, jy as i32 - 3, t("JUMP", "SPRUNG"), hex(0xFFFFFF), hex(0x301020), 1);
 
         // Pause-Knopf unter der FPS-Anzeige.
         if pause {

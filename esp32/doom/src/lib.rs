@@ -163,6 +163,9 @@ impl Spiel for Doom {
                 let (dx, dy) = (self.st.dreh_nehmen(), self.st.lauf());
                 // SAFETY: Doom-Ereignis auf dem Doom-Kern.
                 unsafe { ffi::DG_Maus(dx, dy) };
+            } else {
+                // SAFETY: setzt nur den Laufwert (Doom-Kern).
+                unsafe { ffi::DG_Lauf(0) };
             }
             // SAFETY: Doom läuft nur hier (Spiel-Kern).
             unsafe { ffi::doomgeneric_Tick() };
@@ -239,6 +242,10 @@ fn rahmen_zeichnen(c: &mut Canvas) {
     c.fill_rect(x + w, y, 2, h, hex(0x2A2026));
 }
 
+/// Z21: WAD vollständig? (liegt in `konsole`, weil das OS die WAD schon vor
+/// dem Wechsel ins Doom-Programm lädt und prüft)
+pub use konsole::spieldaten::wad_gueltig;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,6 +254,34 @@ mod tests {
     /// Ganzer Ablauf mit der echten WAD (falls vorhanden): Titel → Menü per
     /// Tipp → neues Spiel → laufen, schießen. Ein Test: Doom gibt es nur
     /// einmal je Prozess.
+    #[test]
+    fn z21_abgeschnittene_wad_wird_erkannt() {
+        // kleine WAD: zwei Lumps, Verzeichnis am Ende
+        let mut w = b"IWAD".to_vec();
+        w.extend(2i32.to_le_bytes());
+        w.extend(20i32.to_le_bytes());
+        w.extend([1u8; 8]);
+        for (pos, groesse) in [(12i32, 8i32), (20, 0)] {
+            w.extend(pos.to_le_bytes());
+            w.extend(groesse.to_le_bytes());
+            w.extend(*b"LUMP\0\0\0\0");
+        }
+        assert!(wad_gueltig(&w));
+        assert!(!wad_gueltig(&w[..w.len() - 1]), "Verzeichnis abgeschnitten");
+        let mut lump = w.clone();
+        lump[20..24].copy_from_slice(&100i32.to_le_bytes());
+        assert!(!wad_gueltig(&lump), "Lump hinter dem Ende");
+        let mut neg = w.clone();
+        neg[4..8].copy_from_slice(&(-1i32).to_le_bytes());
+        assert!(!wad_gueltig(&neg), "negative Anzahl");
+        assert!(!wad_gueltig(b"PWAD\0\0\0\0\0\0\0\0"));
+        // die echte Shareware-WAD (falls da): ganz gültig, gekürzt nicht
+        if let Ok(echt) = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("wad/DOOM1.WAD")) {
+            assert!(wad_gueltig(&echt));
+            assert!(!wad_gueltig(&echt[..echt.len() / 2]));
+        }
+    }
+
     #[test]
     fn doom_startet_und_laesst_sich_per_touch_bedienen() {
         let pfad = Path::new(env!("CARGO_MANIFEST_DIR")).join("wad/DOOM1.WAD");
@@ -280,5 +315,23 @@ mod tests {
         schritt(&mut d, Input::default(), 40);
         let mut fd = FrameData::new();
         d.bild(&mut fd, &Perf::default());
+        // Z21: Lauftempo per Knüppel hängt nicht am Maus-Regler
+        unsafe extern "C" {
+            static mut mouseSensitivity: core::ffi::c_int;
+        }
+        let mut tempo = Vec::new();
+        for regler in [0, 9] {
+            // SAFETY: Doom läuft nur in diesem Faden.
+            unsafe { mouseSensitivity = regler };
+            schritt(&mut d, Input::touch_at(150, 250), 2);
+            schritt(&mut d, Input::touch_at(150, 180), 6);
+            // SAFETY: reine Abfrage.
+            tempo.push(unsafe { ffi::DG_LetzterVorwaerts() });
+            schritt(&mut d, Input::default(), 6);
+        }
+        assert!(tempo[0] > 0, "Knüppel nach oben läuft vorwärts ({tempo:?})");
+        assert_eq!(tempo[0], tempo[1], "gleiches Tempo bei Maus-Regler 0 und 9");
+        // SAFETY: reine Abfrage.
+        assert_eq!(unsafe { ffi::DG_LetzterVorwaerts() }, 0, "losgelassen: steht");
     }
 }

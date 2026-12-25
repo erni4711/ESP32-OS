@@ -1,0 +1,135 @@
+BERICHTIGUNG (23.12.2026): Diese Datei meldete „Abstürze: 0“. Das war falsch: Das Suchmuster der
+Auswertung passte nicht zum Protokoll. Nachgezählt endeten im 36-min-Lauf 15 Programme mit vollem
+Speicher (Einstellungen 8, Taskleiste 6, Rechner 1), im 16-min-Lauf 8 (Einstellungen 3, Taskleiste 3,
+Kalender 1, Rechner 1). Das System selbst startete nie neu. Behoben in Z112.
+
+Dauerlauf neue Oberfläche, Guition, 22.12.2026, 36 min (stabil_lauf.ps1 mit stil_dauer.py)
+Fünf Aussehen (Liquid Glass hell/dunkel, Schlicht, KolibriOS hell/dunkel) reihum, je Runde alle Programme,
+dazu Timer in der Glas-Insel, Karte, App-Übersicht, alle schliessen, Mitteilung.
+Programmstarts: 418   Neustarts des Systems: 0   Programmabstürze: siehe Berichtigung   Runden: 10
+
+  t=0s  intern frei 284 KB  PSRAM frei 26299 KB  Kern-System 449 KB
+EXTREM: runde 0 stil 0 0
+  t=20s  intern frei 192 KB  PSRAM frei 2799 KB  Kern-System 4084 KB
+  t=30s  intern frei 187 KB  PSRAM frei 2745 KB  Kern-System 4139 KB
+  t=60s  intern frei 193 KB  PSRAM frei 2860 KB  Kern-System 4022 KB
+  t=90s  intern frei 192 KB  PSRAM frei 2381 KB  Kern-System 4493 KB
+  t=120s  intern frei 191 KB  PSRAM frei 2273 KB  Kern-System 4601 KB
+  t=150s  intern frei 190 KB  PSRAM frei 2201 KB  Kern-System 4671 KB
+  t=180s  intern frei 190 KB  PSRAM frei 2196 KB  Kern-System 4674 KB
+  t=211s  intern frei 184 KB  PSRAM frei 1509 KB  Kern-System 5072 KB
+EXTREM: runde 1 stil 0 1
+  t=241s  intern frei 188 KB  PSRAM frei 2548 KB  Kern-System 4041 KB
+  t=271s  intern frei 188 KB  PSRAM frei 2327 KB  Kern-System 4261 KB
+  t=301s  intern frei 189 KB  PSRAM frei 2085 KB  Kern-System 4498 KB
+  t=331s  intern frei 189 KB  PSRAM frei 1982 KB  Kern-System 4598 KB
+  t=361s  intern frei 189 KB  PSRAM frei 1927 KB  Kern-System 4654 KB
+  t=391s  intern frei 189 KB  PSRAM frei 1903 KB  Kern-System 4679 KB
+  t=422s  intern frei 187 KB  PSRAM frei 1535 KB  Kern-System 5044 KB
+EXTREM: runde 2 stil 1 0
+  t=452s  intern frei 189 KB  PSRAM frei 2332 KB  Kern-System 4257 KB
+  t=482s  intern frei 190 KB  PSRAM frei 2323 KB  Kern-System 4264 KB
+  t=512s  intern frei 190 KB  PSRAM frei 2096 KB  Kern-System 4485 KB
+  t=542s  intern frei 190 KB  PSRAM frei 1977 KB  Kern-System 4605 KB
+  t=572s  intern frei 191 KB  PSRAM frei 1921 KB  Kern-System 4659 KB
+  t=603s  intern frei 190 KB  PSRAM frei 1999 KB  Kern-System 4582 KB
+  t=633s  intern frei 191 KB  PSRAM frei 1999 KB  Kern-System 4581 KB
+EXTREM: runde 3 stil 2 0
+  t=663s  intern frei 187 KB  PSRAM frei 1787 KB  Kern-System 4792 KB
+  t=694s  intern frei 188 KB  PSRAM frei 1767 KB  Kern-System 4816 KB
+  t=724s  intern frei 189 KB  PSRAM frei 2127 KB  Kern-System 4457 KB
+  t=754s  intern frei 188 KB  PSRAM frei 1805 KB  Kern-System 4775 KB
+  t=784s  intern frei 188 KB  PSRAM frei 1673 KB  Kern-System 4905 KB
+  t=814s  intern frei 189 KB  PSRAM frei 2049 KB  Kern-System 4533 KB
+  t=844s  intern frei 188 KB  PSRAM frei 1657 KB  Kern-System 4924 KB
+EXTREM: runde 4 stil 2 1
+  t=874s  intern frei 188 KB  PSRAM frei 2049 KB  Kern-System 4532 KB
+  t=905s  intern frei 188 KB  PSRAM frei 1575 KB  Kern-System 5003 KB
+  t=935s  intern frei 188 KB  PSRAM frei 1591 KB  Kern-System 4984 KB
+  t=965s  intern frei 189 KB  PSRAM frei 1645 KB  Kern-System 4930 KB
+  t=995s  intern frei 189 KB  PSRAM frei 1513 KB  Kern-System 5060 KB
+  t=1025s  intern frei 189 KB  PSRAM frei 1645 KB  Kern-System 4931 KB
+  t=1055s  intern frei 189 KB  PSRAM frei 1497 KB  Kern-System 5079 KB
+EXTREM: runde 5 stil 0 0
+  t=1085s  intern frei 188 KB  PSRAM frei 1664 KB  Kern-System 4911 KB
+  t=1116s  intern frei 190 KB  PSRAM frei 1479 KB  Kern-System 5071 KB
+  t=1146s  intern frei 187 KB  PSRAM frei 1488 KB  Kern-System 5085 KB
+  t=1176s  intern frei 190 KB  PSRAM frei 1382 KB  Kern-System 5192 KB
+  t=1206s  intern frei 190 KB  PSRAM frei 1330 KB  Kern-System 5244 KB
+  t=1236s  intern frei 191 KB  PSRAM frei 1402 KB  Kern-System 5174 KB
+  t=1266s  intern frei 190 KB  PSRAM frei 1239 KB  Kern-System 5334 KB
+  t=1296s  intern frei 196 KB  PSRAM frei 2235 KB  Kern-System 4342 KB
+EXTREM: runde 6 stil 0 1
+  t=1327s  intern frei 193 KB  PSRAM frei 1983 KB  Kern-System 4598 KB
+  t=1357s  intern frei 195 KB  PSRAM frei 2033 KB  Kern-System 4545 KB
+  t=1387s  intern frei 194 KB  PSRAM frei 1912 KB  Kern-System 4663 KB
+  t=1417s  intern frei 195 KB  PSRAM frei 1786 KB  Kern-System 4789 KB
+  t=1447s  intern frei 196 KB  PSRAM frei 2128 KB  Kern-System 4449 KB
+  t=1477s  intern frei 196 KB  PSRAM frei 2120 KB  Kern-System 4455 KB
+  t=1507s  intern frei 188 KB  PSRAM frei 546 KB  Kern-System 6024 KB
+EXTREM: runde 7 stil 1 0
+  t=1538s  intern frei 195 KB  PSRAM frei 2146 KB  Kern-System 4435 KB
+  t=1568s  intern frei 196 KB  PSRAM frei 1995 KB  Kern-System 4578 KB
+  t=1598s  intern frei 196 KB  PSRAM frei 2043 KB  Kern-System 4502 KB
+  t=1628s  intern frei 197 KB  PSRAM frei 1963 KB  Kern-System 4613 KB
+  t=1658s  intern frei 197 KB  PSRAM frei 1907 KB  Kern-System 4664 KB
+  t=1688s  intern frei 198 KB  PSRAM frei 2215 KB  Kern-System 4360 KB
+  t=1718s  intern frei 191 KB  PSRAM frei 798 KB  Kern-System 5772 KB
+EXTREM: runde 8 stil 2 0
+  t=1749s  intern frei 195 KB  PSRAM frei 2086 KB  Kern-System 4498 KB
+  t=1779s  intern frei 197 KB  PSRAM frei 2456 KB  Kern-System 4128 KB
+  t=1809s  intern frei 196 KB  PSRAM frei 2208 KB  Kern-System 4375 KB
+  t=1839s  intern frei 197 KB  PSRAM frei 2378 KB  Kern-System 4205 KB
+  t=1869s  intern frei 197 KB  PSRAM frei 1986 KB  Kern-System 4595 KB
+  t=1899s  intern frei 197 KB  PSRAM frei 2002 KB  Kern-System 4575 KB
+  t=1930s  intern frei 193 KB  PSRAM frei 1185 KB  Kern-System 5394 KB
+EXTREM: runde 9 stil 2 1
+  t=1960s  intern frei 197 KB  PSRAM frei 2012 KB  Kern-System 4570 KB
+  t=1990s  intern frei 198 KB  PSRAM frei 2384 KB  Kern-System 4199 KB
+  t=2020s  intern frei 197 KB  PSRAM frei 1992 KB  Kern-System 4590 KB
+  t=2050s  intern frei 197 KB  PSRAM frei 1946 KB  Kern-System 4635 KB
+  t=2080s  intern frei 199 KB  PSRAM frei 2306 KB  Kern-System 4276 KB
+  t=2111s  intern frei 200 KB  PSRAM frei 2593 KB  Kern-System 3987 KB
+  t=2141s  intern frei 200 KB  PSRAM frei 2593 KB  Kern-System 3987 KB
+
+
+Zweiter Lauf nach dem Review (Mitteilungen über allen Fenstern, Menü-Symbole vorab, Menü reihenweise), 16 min
+Programmstarts: 173   Neustarts des Systems: 0   Programmabstürze: siehe Berichtigung   Runden: 5
+  t=0s  intern frei 283 KB  PSRAM frei 26304 KB  Kern-System 449 KB
+EXTREM: runde 0 stil 0 0
+  t=20s  intern frei 202 KB  PSRAM frei 2881 KB  Kern-System 4001 KB
+  t=30s  intern frei 201 KB  PSRAM frei 2827 KB  Kern-System 4055 KB
+  t=60s  intern frei 203 KB  PSRAM frei 2942 KB  Kern-System 3939 KB
+  t=90s  intern frei 202 KB  PSRAM frei 2462 KB  Kern-System 4410 KB
+  t=120s  intern frei 201 KB  PSRAM frei 2354 KB  Kern-System 4518 KB
+  t=150s  intern frei 201 KB  PSRAM frei 2282 KB  Kern-System 4588 KB
+  t=180s  intern frei 200 KB  PSRAM frei 2278 KB  Kern-System 4591 KB
+  t=211s  intern frei 194 KB  PSRAM frei 1375 KB  Kern-System 5204 KB
+EXTREM: runde 1 stil 0 1
+  t=241s  intern frei 198 KB  PSRAM frei 2315 KB  Kern-System 4271 KB
+  t=271s  intern frei 197 KB  PSRAM frei 2096 KB  Kern-System 4489 KB
+  t=301s  intern frei 197 KB  PSRAM frei 1854 KB  Kern-System 4727 KB
+  t=331s  intern frei 195 KB  PSRAM frei 1755 KB  Kern-System 4823 KB
+  t=361s  intern frei 198 KB  PSRAM frei 1702 KB  Kern-System 4877 KB
+  t=391s  intern frei 198 KB  PSRAM frei 1677 KB  Kern-System 4902 KB
+  t=422s  intern frei 196 KB  PSRAM frei 1405 KB  Kern-System 5172 KB
+EXTREM: runde 2 stil 1 0
+  t=452s  intern frei 196 KB  PSRAM frei 1798 KB  Kern-System 4786 KB
+  t=482s  intern frei 196 KB  PSRAM frei 1791 KB  Kern-System 4793 KB
+  t=512s  intern frei 196 KB  PSRAM frei 1564 KB  Kern-System 5014 KB
+  t=542s  intern frei 197 KB  PSRAM frei 1454 KB  Kern-System 5125 KB
+  t=572s  intern frei 197 KB  PSRAM frei 1395 KB  Kern-System 5182 KB
+  t=603s  intern frei 196 KB  PSRAM frei 1472 KB  Kern-System 5105 KB
+  t=633s  intern frei 196 KB  PSRAM frei 1321 KB  Kern-System 5255 KB
+EXTREM: runde 3 stil 2 0
+  t=663s  intern frei 197 KB  PSRAM frei 2194 KB  Kern-System 4392 KB
+  t=694s  intern frei 200 KB  PSRAM frei 2172 KB  Kern-System 4416 KB
+  t=724s  intern frei 201 KB  PSRAM frei 2532 KB  Kern-System 4057 KB
+  t=754s  intern frei 200 KB  PSRAM frei 2210 KB  Kern-System 4374 KB
+  t=784s  intern frei 200 KB  PSRAM frei 2078 KB  Kern-System 4504 KB
+  t=814s  intern frei 201 KB  PSRAM frei 2454 KB  Kern-System 4133 KB
+  t=844s  intern frei 200 KB  PSRAM frei 2062 KB  Kern-System 4523 KB
+EXTREM: runde 4 stil 2 1
+  t=874s  intern frei 200 KB  PSRAM frei 2225 KB  Kern-System 4363 KB
+  t=905s  intern frei 201 KB  PSRAM frei 2233 KB  Kern-System 4351 KB
+  t=935s  intern frei 201 KB  PSRAM frei 2233 KB  Kern-System 4351 KB

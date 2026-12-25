@@ -58,6 +58,7 @@ fn clayer_beispiele_per_touch() {
     std::fs::create_dir_all(&sysdir).unwrap();
     std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("daten/logo.png"), sysdir.join("logo.png")).unwrap();
     std::fs::write(sysdir.join("a.txt"), b"Hallo").unwrap();
+    kern::thema::STIL.store(kern::thema::OLDSCHOOL, std::sync::atomic::Ordering::Relaxed);
     kern::init(&kern::PC, kolibri::PROGRAMME);
     kern::fenster::bildschirm(640, 360);
     kern::datei::einhaengen("/sys", &sysdir);

@@ -106,7 +106,10 @@ pub fn lesen(d: &[u8]) -> Result<SkinDatei, &'static str> {
         let ist_aktiv = i16_at(d, o3 + 2)? == 1;
         let off = u32_at(d, o3 + 4)? as usize;
         let (w, h) = (u32_at(d, off)? as i32, u32_at(d, off + 4)? as i32);
-        let roh = d.get(off + 8..off + 8 + (w * h * 3) as usize).ok_or("Bitmap zu kurz")?;
+        // Z19: Masse prüfen – `w * h * 3` lief vorher über, `Bild` bekam zu
+        // wenige Bildpunkte und das Zeichnen las ausserhalb
+        let n = (w >= 0 && h >= 0).then(|| (w as usize).checked_mul(h as usize)?.checked_mul(3)).flatten().ok_or("Bitmap zu gross")?;
+        let roh = (off + 8).checked_add(n).and_then(|e| d.get(off + 8..e)).ok_or("Bitmap zu kurz")?;
         // Bytes wie in der BMP: B, G, R
         let px = roh.chunks_exact(3).map(|c| u32::from(c[2]) << 16 | u32::from(c[1]) << 8 | u32::from(c[0])).collect();
         let bild = Bild { w, h, px };
@@ -145,7 +148,57 @@ pub fn als_skin(sd: &SkinDatei, s: i32) -> Skin {
             inaktiv: sd.inaktiv.clone().map(|b| b.skaliert(s)),
         })),
         skala: s,
+        modern: false,
     }
+}
+
+/// Z81: die eigene Titelleiste, mit den Massen des Standard-Skins in
+/// Touch-Grösse (KolibriOS-Programme fragen sie ab).
+fn modern(sd: &SkinDatei, s: i32) -> Skin {
+    let mut skin = als_skin(sd, s);
+    skin.bilder = None;
+    skin.modern = true;
+    skin.knopf_zu = (-50, 3, 44, 42);
+    skin.knopf_min = (-94, 3, 44, 42);
+    skin
+}
+
+/// Zuletzt angewendeter Skin (Daten, Faktor) – für das dunkle Design.
+static ZULETZT: std::sync::Mutex<Option<(Vec<u8>, i32)>> = std::sync::Mutex::new(None);
+
+/// Skin im dunklen Design: Titelleisten-Bilder und Rahmen umrechnen.
+fn dunkel_machen(skin: &mut Skin) {
+    let d = crate::dunkel::farbe;
+    let m = |r: (u32, u32, u32)| (d(r.0) & 0xFF_FFFF, d(r.1) & 0xFF_FFFF, d(r.2) & 0xFF_FFFF);
+    skin.rahmen_aktiv = m(skin.rahmen_aktiv);
+    skin.rahmen_inaktiv = m(skin.rahmen_inaktiv);
+    if let Some(b) = &skin.bilder {
+        let mut neu = (**b).clone();
+        for bild in neu.aktiv.iter_mut().chain(neu.inaktiv.iter_mut()) {
+            crate::dunkel::bild(&mut bild.px);
+        }
+        skin.bilder = Some(Arc::new(neu));
+    }
+}
+
+/// Letzten Skin noch einmal anwenden (dunkles Design umgeschaltet).
+pub fn neu_anwenden() {
+    let z = crate::prozess::kern_abschnitt(|| ZULETZT.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    let z = crate::prozess::ins_programm(z);
+    match z {
+        Some((d, s)) => {
+            let _ = anwenden(&d, s);
+        }
+        None => crate::prozess::kern_abschnitt(|| {
+            fenster::mit_welt(|w| {
+                for fz in w.slots.iter_mut().flatten() {
+                    fz.redraw = true;
+                }
+                w.alles();
+            })
+        }),
+    }
+    fenster::wecken();
 }
 
 /// Skin systemweit setzen (Funktion 48.8): Systemfarben übernehmen, alle
@@ -154,12 +207,19 @@ pub fn anwenden(d: &[u8], s: i32) -> Result<(), &'static str> {
     // Alles, was das Programm überlebt (Bitmaps im Welt-Skin), im System-Heap.
     let (sd, skin) = crate::prozess::kern_abschnitt(|| -> Result<_, &'static str> {
         let sd = lesen(d)?;
-        let skin = als_skin(&sd, s);
+        // der mitgelieferte Skin ist nur noch Massgeber für Grössen und
+        // Systemfarben; eine fremde Skin-Datei gilt wie in KolibriOS
+        let mut skin = if d == STANDARD && s == 2 && !crate::thema::oldschool() { modern(&sd, s) } else { als_skin(&sd, s) };
+        if crate::dunkel::AN.load(std::sync::atomic::Ordering::Relaxed) {
+            dunkel_machen(&mut skin);
+        }
+        *ZULETZT.lock().unwrap_or_else(|e| e.into_inner()) = Some((d.to_vec(), s));
         Ok((sd, skin))
     })?;
     crate::prozess::kern_abschnitt(|| {
         fenster::mit_welt(|w| {
             w.skin = skin;
+            crate::fenster::lage_neu();
             for (i, &c) in sd.farben.iter().enumerate() {
                 w.farben[i] = c;
             }

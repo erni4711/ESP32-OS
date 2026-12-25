@@ -48,6 +48,7 @@ fn tippen(x: i32, y: i32) {
 
 #[test]
 fn basic_gui_laeuft_und_reagiert_auf_touch() {
+    kern::thema::STIL.store(kern::thema::OLDSCHOOL, std::sync::atomic::Ordering::Relaxed);
     kern::init(&kern::PC, kolibri::PROGRAMME);
     kern::fenster::bildschirm(640, 360);
     let pid = kern::starte_name("basic_gui").unwrap();

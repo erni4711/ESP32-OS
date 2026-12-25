@@ -9,11 +9,15 @@
 # Autopilot) aufs Board. Bedient wird nur Harmloses (keine Knöpfe, die
 # Daten ändern); Einstellungen und WLAN bleiben.
 #
-#   powershell -File esp32\werkzeuge\board\stabil_lauf.ps1 -Ziel C:\pfad\sb1
+#   powershell -File esp32\werkzeuge\board\stabil_lauf.ps1 -Ziel C:\pfad\sb1 [-Board guition -Port COM6]
 param(
     [Parameter(Mandatory)][string]$Ziel,
     [string]$Port = 'COM3',
+    [ValidateSet('waveshare', 'guition')][string]$Board = 'waveshare',
     [int]$Minuten = 40,
+    # anderer Ablauf, z. B. aus stil_dauer.py (Z81: alle Programme in allen
+    # Stilen)
+    [string]$Autopilot = "$PSScriptRoot\stabil_autopilot.txt",
     # M8: System-Heap 20 s nach dem Start bis auf so viele KB füllen (0 = aus)
     [int]$SystemRestKB = 0
 )
@@ -29,11 +33,14 @@ function Umgebung-Leeren {
 
 Umgebung-Leeren
 # als Datei (eine Umgebungsvariable wäre zu lang, max. 32767 Zeichen)
-$env:ESP32OS_AUTOPILOT_DATEI = (Resolve-Path "$PSScriptRoot\stabil_autopilot.txt").Path
+# Die Tipps des üblichen Ablaufs gelten für den Stil „KolibriOS“ (Vorgabe am Gerät) – im Testbuild
+# fest, ohne die Wahl am Board zu ändern
+if (-not $PSBoundParameters.ContainsKey('Autopilot')) { $env:ESP32OS_STIL_TEST = '2' }
+$env:ESP32OS_AUTOPILOT_DATEI = (Resolve-Path $Autopilot).Path
 $sek = $Minuten * 60
 if ($SystemRestKB -gt 0) { $env:ESP32OS_SYSTEM_RESTKB = "$SystemRestKB" }
 $env:KONSOLE_BILDER = ((1..([int]($Minuten / 10))) | ForEach-Object { $_ * 600 }) -join ','
-& powershell -NoProfile -File "$esp32\firmware\bauen_flashen.ps1" -Nur esp32os -Port $Port -Anhalten *> "$Ziel\bau.log"
+& powershell -NoProfile -File "$esp32\firmware\bauen_flashen.ps1" -Nur esp32os -Board $Board -Port $Port -Anhalten *> "$Ziel\bau.log"
 $rc = $LASTEXITCODE
 Umgebung-Leeren
 if ($rc -ne 0) { "BAU FEHLER $rc (siehe $Ziel\bau.log)"; exit 1 }
@@ -47,8 +54,8 @@ $muster = [ordered]@{
     'Guru Meditation (CPU-Fehler)' = 'Guru Meditation'
     'abort()'                     = 'abort\(\) was called'
     'Rust-Panik'                  = 'PANIK:'
-    'Programm abgestürzt'         = 'abgestürzt|Absturz von'
-    'Speicher voll'               = 'Speicher voll|SpeicherVoll'
+    'Programm abgestürzt'         = 'ABSTURZ: Programm|abgestürzt|Absturz von'
+    'Speicher voll'               = 'Speicher voll|SpeicherVoll|zu wenig Systemspeicher|kein Start'
     'Neustart (Boot-ROM)'         = '^rst:0x'
 }
 $zeilen = @("Stabilitätsrunde $(Get-Date -Format s), $Minuten min, Port $Port")
@@ -65,7 +72,7 @@ $zeilen | Set-Content "$Ziel\auswertung.txt" -Encoding UTF8
 $zeilen
 
 # Board wieder mit der normalen Firmware (ohne Autopilot)
-& powershell -NoProfile -File "$esp32\firmware\bauen_flashen.ps1" -Nur esp32os -Port $Port *> "$Ziel\bau_normal.log"
+& powershell -NoProfile -File "$esp32\firmware\bauen_flashen.ps1" -Nur esp32os -Board $Board -Port $Port *> "$Ziel\bau_normal.log"
 if ($LASTEXITCODE -ne 0) { "NORMALE FIRMWARE NICHT GESCHRIEBEN (siehe $Ziel\bau_normal.log)"; exit 1 }
 if ($summe -ne 0) { exit 2 }
 "FERTIG: 0 Abstürze"

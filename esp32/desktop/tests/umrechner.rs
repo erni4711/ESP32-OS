@@ -5,16 +5,13 @@
 //! speichert Bereich und Einheiten; der nächste Start beginnt damit.
 
 use desktop::gesten::Gesten;
-use desktop::umrechner::{FX, FY, TEMPERATUR, Umrechner, bereich_mitte, einheit_mitte, tastenmitte, tauschen_mitte, zuletzt};
+use desktop::umrechner::{K_BEREICH, K_NACH, K_TAUSCHEN, K_VON, TEMPERATUR, Umrechner, taste_id, zuletzt};
 use kern::KernAlloc;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 #[global_allocator]
 static A: KernAlloc = KernAlloc;
-
-const AX: i32 = FX + 5;
-const AY: i32 = FY + 48;
 
 fn bis(soll: &str) {
     let t = Instant::now();
@@ -24,8 +21,9 @@ fn bis(soll: &str) {
     }
 }
 
-fn tippen(g: &mut Gesten, t: &mut u64, (x, y): (i32, i32)) {
-    tippen_bildschirm(g, t, (AX + x, AY + y));
+fn tippen(g: &mut Gesten, t: &mut u64, id: u32) {
+    let p = desktop::ui::knopf_holen("umrechner", id).unwrap_or_else(|| panic!("Knopf {id}"));
+    tippen_bildschirm(g, t, p);
 }
 
 fn tippen_bildschirm(g: &mut Gesten, t: &mut u64, (x, y): (i32, i32)) {
@@ -85,19 +83,19 @@ fn umrechner_per_finger() {
         let wo = match schritt {
             Taste(c) => {
                 modell.taste(c);
-                tastenmitte(c).expect("Taste")
+                taste_id(c).expect("Taste")
             }
             Bereich(b) => {
                 modell.bereich_waehlen(b);
-                bereich_mitte(b)
+                K_BEREICH + b as u32
             }
             Einheit(nach) => {
                 modell.einheit_weiter(nach);
-                einheit_mitte(nach)
+                if nach { K_NACH } else { K_VON }
             }
             Tauschen => {
                 modell.tauschen();
-                tauschen_mitte()
+                K_TAUSCHEN
             }
         };
         tippen(&mut g, &mut t, wo);

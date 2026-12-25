@@ -1,7 +1,7 @@
 //! Sudoku per Finger ganz lösen (feste Saat): jedes freie Feld antippen,
 //! dann die richtige Ziffer; am Ende „Geloest“, die Zeit steht still.
 
-use desktop::sudoku::{FX, FY, K_ZIFFER, SAAT, Spiel, feld_mitte, knopf_mitte, zuletzt};
+use desktop::sudoku::{FX, FY, K_ZIFFER, SAAT, Spiel, feld_mitte, zuletzt};
 use desktop::gesten::Gesten;
 use kern::KernAlloc;
 use std::sync::atomic::Ordering;
@@ -20,6 +20,12 @@ fn bis(mut f: impl FnMut() -> bool, was: &str) {
 
 const AX: i32 = FX + 5;
 const AY: i32 = FY + 48;
+
+/// Mitte eines Knopfs im Arbeitsbereich.
+fn knopf(id: u32) -> (i32, i32) {
+    let (x, y) = desktop::ui::knopf_holen("sudoku", id).unwrap_or_else(|| panic!("Knopf {id}; zuletzt {:?}", zuletzt()));
+    (x - AX, y - AY)
+}
 
 fn tippen(g: &mut Gesten, t: &mut u64, (x, y): (i32, i32)) {
     for d in [0, 50] {
@@ -67,7 +73,7 @@ fn sudoku_per_finger_loesen() {
     let mut rest = frei;
     for i in (0..81).filter(|&i| !s.vorgabe[i]) {
         tippen(&mut g, &mut t, feld_mitte(i % 9, i / 9));
-        tippen(&mut g, &mut t, knopf_mitte(K_ZIFFER + u32::from(s.loesung[i]) - 1));
+        tippen(&mut g, &mut t, knopf(K_ZIFFER + u32::from(s.loesung[i]) - 1));
         rest -= 1;
         bis(|| zahl("frei ") == rest && zahl("Konflikte ") == 0, "Ziffer eingetragen");
     }

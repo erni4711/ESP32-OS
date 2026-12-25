@@ -5,6 +5,7 @@
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
+use pudding_core::sprache::t;
 use spatz::math::{Vec3, floor, sqrt};
 
 pub const GX: i32 = 128;
@@ -86,21 +87,21 @@ impl Block {
 
     pub fn name(self) -> &'static str {
         match self {
-            Block::Luft => "LUFT",
-            Block::Gras => "GRAS",
-            Block::Erde => "ERDE",
-            Block::Stein => "STEIN",
+            Block::Luft => t("AIR", "LUFT"),
+            Block::Gras => t("GRASS", "GRAS"),
+            Block::Erde => t("DIRT", "ERDE"),
+            Block::Stein => t("STONE", "STEIN"),
             Block::Sand => "SAND",
-            Block::Wasser => "WASSER",
-            Block::Stamm => "BAUMSTAMM",
-            Block::Laub => "LAUB",
-            Block::Bretter => "BRETTER",
-            Block::Ziegel => "ZIEGEL",
-            Block::Glas => "GLAS",
-            Block::Schnee => "SCHNEE",
-            Block::Kies => "KIES",
-            Block::Lampe => "LAMPE",
-            Block::Fels => "URGESTEIN",
+            Block::Wasser => t("WATER", "WASSER"),
+            Block::Stamm => t("LOG", "BAUMSTAMM"),
+            Block::Laub => t("LEAVES", "LAUB"),
+            Block::Bretter => t("PLANKS", "BRETTER"),
+            Block::Ziegel => t("BRICKS", "ZIEGEL"),
+            Block::Glas => t("GLASS", "GLAS"),
+            Block::Schnee => t("SNOW", "SCHNEE"),
+            Block::Kies => t("GRAVEL", "KIES"),
+            Block::Lampe => t("LAMP", "LAMPE"),
+            Block::Fels => t("BEDROCK", "URGESTEIN"),
         }
     }
 
@@ -446,14 +447,16 @@ impl Welt {
         }
         let saat = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
         let n = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
-        let ende = 12 + 4 * n;
+        // Z21: ohne Überlauf auf 32 Bit (n ≥ 2^30 umging sonst die Längenprüfung)
+        let ende = n.checked_mul(4)?.checked_add(12)?;
         if bytes.len() < ende {
             return None;
         }
         let mut w = Self::erzeugen(saat);
         for e in bytes[12..ende].chunks_exact(4) {
             let i = u32::from_le_bytes([e[0], e[1], e[2], 0]);
-            if (i as usize) < w.b.len() {
+            // Z21: nur bekannte Blockarten
+            if (i as usize) < w.b.len() && (e[3] as usize) < ALLE.len() {
                 w.b[i as usize] = e[3];
                 w.aenderungen.insert(i, e[3]);
             }

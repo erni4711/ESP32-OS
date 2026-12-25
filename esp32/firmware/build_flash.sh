@@ -31,7 +31,7 @@ done
 # no default: flashing the other board's image would leave it dark
 case "$board" in
     guition)
-        flash=16mb table=partitions_guition.csv doom_at=0x610000 quake_at=0x810000
+        flash=16mb table=partitions_guition.csv doom_at=0xBC0000 quake_at=0xD80000
         defaults="sdkconfig.defaults;sdkconfig.defaults.rev1_3;sdkconfig.defaults.guition"
         board_feature=guition ;;
     waveshare)

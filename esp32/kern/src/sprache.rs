@@ -28,6 +28,15 @@ pub fn t(englisch: &'static str, deutsch: &'static str) -> &'static str {
     }
 }
 
+/// Zahl in der Schreibweise der Sprache: „1.5“, auf Deutsch „1,5“.
+pub fn zahl(x: f64, stellen: usize) -> String {
+    let s = format!("{x:.stellen$}");
+    match aktuell() {
+        Sprache::Englisch => s,
+        Sprache::Deutsch => s.replace('.', ","),
+    }
+}
+
 /// Kürzel für die Einstellungsdatei („en“/„de“).
 pub fn kuerzel(s: Sprache) -> &'static str {
     match s {

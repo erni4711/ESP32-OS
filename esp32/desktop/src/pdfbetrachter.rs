@@ -3,22 +3,25 @@
 //!
 //! Touch: Wischen nach oben/unten rollt die Seite (am Ende weiter auf die
 //! nächste bzw. vorige Seite), nach links/rechts blättert; zwei Finger
-//! zoomen. Rechts Knöpfe „<“, „>“ (Seite), „+“, „−“ (Zoom). Parameter: Pfad
-//! der PDF-Datei (vom Dateimanager); ohne Parameter Dateidialog.
+//! zoomen. Rechts die Werkzeugspalte des Bildbetrachters: Seite zurück,
+//! Seitenzahl, Seite weiter, „+“, Zoom, „−“. Parameter: Pfad der PDF-Datei
+//! (vom Dateimanager); ohne Parameter Dateidialog.
 
+use crate::bildbetrachter::{
+    SPALTE, W_OBEN, W_UNTEN, W_WEITER, W_ZURUECK, hinweis_zeichnen, prozent_zeichnen, rand_malen, stelle_zeichnen,
+    werkzeug,
+};
 use crate::gesten::SCROLL_SCHRITT;
 use crate::pdf::{self, Leinwand, Pdf};
 use crate::shell::{LEISTE_H, bildschirm};
+use crate::ui::{self, Art, Zeichen};
 use kern::sprache::t;
 use kern::{datei, sys};
-use kolibri::dekoder::Rgba;
 
-const SPALTE: i32 = 64;
-const K_ZURUECK: u32 = 2;
-const K_WEITER: u32 = 3;
-const K_GROSS: u32 = 4;
-const K_KLEIN: u32 = 5;
-const HG: u32 = 0x50545C;
+pub const K_ZURUECK: u32 = 2;
+pub const K_WEITER: u32 = 3;
+pub const K_GROSS: u32 = 4;
+pub const K_KLEIN: u32 = 5;
 /// Grösste Datei, die ganz im Speicher bleibt (grössere werden blockweise
 /// aus der Datei gelesen, Y4), und grösste gezeichnete Seite (Bildpunkte,
 /// 4 Byte je Punkt). Heap 8 MB: Datei 4 MB, Seite in Seitenbreite (A4)
@@ -31,6 +34,10 @@ const MAX_SEITE_PX: f64 = 1_200_000.0;
 const RESERVE_BILDER: f64 = 1_500_000.0;
 
 /// Grösste Seite (Bildpunkte), die gerade in den Speicher passt.
+/// Z20: Zahl der gezeichneten Seiten seit dem Start (Diagnose und Tests:
+/// ein Zoom an der Speichergrenze zeichnet nicht neu).
+pub static GEZEICHNET: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 fn seiten_grenze() -> f64 {
     let am_stueck = sys::programm_speicher_groesster_block().map_or(f64::MAX, |g| g as f64);
     let frei = sys::programm_speicher_frei().map_or(f64::MAX, |f| f as f64 - RESERVE_BILDER);
@@ -56,6 +63,8 @@ struct Zustand {
     fehler: String,
     wisch_x: i32,
     wisch_t: u32,
+    /// am Ende der Seite weitergewischt (Punkte)
+    ueber: i32,
     wisch_fertig: bool,
     /// Nach dem Blättern kurz keine weitere Wischgeste (Nachlauf, langsames
     /// Zeichnen der Seite) – wie im Bildbetrachter.
@@ -65,19 +74,21 @@ struct Zustand {
     /// erst, wenn die Finger ruhen
     zoom_offen: f64,
     zoom_t: u32,
+    /// Z20: die Seite ist gekürzt gezeichnet (Zeitgrenze, zu viel Inhalt)
+    gekuerzt: bool,
+    /// Gezeichnet: Titel, Seite und Prozent (ändern sie sich nicht, bleibt
+    /// beim Rollen alles neben der Seite stehen)
+    titel: String,
+    gezeigt: (usize, i32),
 }
 
 /// So lange (Hundertstel) ohne Zoom-Schritt, dann wird neu gezeichnet.
 const ZOOM_RUHE: u32 = 25;
 
-/// Glyphen der Systemschrift (8×16) für `pdf`.
-fn glyphe(c: char) -> [u8; 16] {
-    kern::schrift::glyphe(c)
-}
-
 impl Zustand {
     fn seite_zeichnen(&mut self) {
         self.bild = None;
+        self.gekuerzt = false;
         let Some(p) = &self.pdf else { return };
         let Some(s) = p.seiten.get(self.seite) else { return };
         let (aw, _) = bereich();
@@ -94,8 +105,9 @@ impl Zustand {
             self.zoom = skala * pw.max(1.0) / aw as f64;
         }
         let t0 = sys::zeit_ns();
-        match pdf::seite_zeichnen(p, self.seite, skala, &glyphe) {
-            Ok((l, texte)) => {
+        GEZEICHNET.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        match pdf::seite_zeichnen_voll(p, self.seite, skala, &pdf::systemschrift) {
+            Ok((l, texte, gekuerzt)) => {
                 sys::debug_text(&format!(
                     "PDF: Seite {}/{} {}x{} in {} ms, {} Textstücke\n",
                     self.seite + 1,
@@ -106,6 +118,7 @@ impl Zustand {
                     texte.len()
                 ));
                 self.bild = Some(l);
+                self.gekuerzt = gekuerzt;
                 self.fehler.clear();
             }
             Err(f) => self.fehler = f,
@@ -138,10 +151,24 @@ impl Zustand {
         self.begrenzen();
     }
 
+    /// Z20: grösster Zoom, den der Speicher für diese Seite erlaubt (gleiche
+    /// Rechnung wie in `seite_zeichnen`).
+    fn zoom_grenze(&self) -> f64 {
+        let Some(s) = self.pdf.as_ref().and_then(|p| p.seiten.get(self.seite)) else { return 3.0 };
+        let (aw, _) = bereich();
+        let quer = s.drehung == 90 || s.drehung == 270;
+        let (bw, bh) = (s.kasten[2] - s.kasten[0], s.kasten[3] - s.kasten[1]);
+        let (pw, ph) = if quer { (bh, bw) } else { (bw, bh) };
+        (seiten_grenze() / (pw * ph).max(1.0)).sqrt() * pw.max(1.0) / aw as f64
+    }
+
     fn zoomen(&mut self, f: f64) {
         let alt = self.zoom;
-        self.zoom = (self.zoom * f).clamp(0.5, 3.0);
-        if (self.zoom - alt).abs() < 1e-6 {
+        // Z20: der Speicher begrenzt den Zoom. Steht er schon an der Grenze,
+        // nicht die ganze Seite neu zeichnen, nur um wieder dort zu landen
+        self.zoom = (self.zoom * f).clamp(0.5, 3.0).min(self.zoom_grenze().max(alt));
+        if (self.zoom - alt).abs() < alt * 1e-3 {
+            self.zoom = alt;
             return;
         }
         // Mitte des Ausschnitts festhalten
@@ -155,90 +182,134 @@ impl Zustand {
     }
 }
 
-fn text(x: i32, y: i32, t: &str, farbe: u32) {
-    sys::text((x as u32) << 16 | y as u32 & 0xFFFF, 0x3000_0000 | farbe & 0xFF_FFFF, t.as_bytes(), t.chars().count() as u32, 0);
-}
+/// Zuletzt gezeigt: „1/3 100% bericht.pdf“ (für Tests).
+static STAND: crate::Textmerker = crate::Textmerker::neu();
 
-fn knopf(id: u32, x: i32, y: i32, w: i32, h: i32, beschriftung: &str) {
-    sys::knopf((x as u32) << 16 | (w - 1) as u32, (y as u32) << 16 | (h - 1) as u32, id, 0x3C4250);
-    let n = beschriftung.chars().count() as i32 * 8;
-    text(x + (w - n) / 2, y + (h - 16) / 2, beschriftung, 0xFFFFFF);
+pub fn stand() -> String {
+    STAND.holen()
 }
 
 fn titel(z: &Zustand) -> String {
     let mut s = format!("{} - {}", t("PDF Viewer", "PDF-Betrachter"), z.name);
-    if z.pdf.is_some() {
-        s += &format!(" ({}/{}, {}%)", z.seite + 1, z.seiten(), (z.zoom * 100.0).round());
+    if z.gekuerzt {
+        // Z20: die Seite ist gekürzt gezeichnet (Zeitgrenze, zu viel Inhalt)
+        s += t(" (page incomplete)", " (Seite unvollständig)");
     }
     s
 }
 
-/// Ausschnitt der Seite (grau daneben) in den Bildbereich.
+fn prozent(z: &Zustand) -> i32 {
+    (z.zoom * z.zoom_offen * 100.0).round() as i32
+}
+
+/// Ausschnitt der Seite (daneben der Grund des Fensters) in den Bildbereich.
 fn seite_zeigen(z: &Zustand) {
     let (aw, ah) = bereich();
     match &z.bild {
         // Zwei-Finger-Zoom läuft: Vorschau aus der gezeichneten Seite
         Some(b) if z.zoom_offen != 1.0 => {
-            let (aw, ah) = (aw.max(1) as usize, ah.max(1) as usize);
             let f = z.zoom_offen as f32;
             let (mx, my) = (z.vx as f32 + aw as f32 / 2.0, z.vy as f32 + ah as f32 / 2.0);
-            let mut px = vec![HG; aw * ah];
-            for y in 0..ah {
-                let sy = my + (y as f32 - ah as f32 / 2.0) / f;
-                if sy < 0.0 || sy >= b.h as f32 {
-                    continue;
-                }
-                let zeile = &b.px[sy as usize * b.w..(sy as usize + 1) * b.w];
-                for (x, p) in px[y * aw..(y + 1) * aw].iter_mut().enumerate() {
-                    let sx = mx + (x as f32 - aw as f32 / 2.0) / f;
-                    if sx >= 0.0 && sx < b.w as f32 {
-                        *p = zeile[sx as usize] & 0xFF_FFFF;
+            // Lage der Seite im Bereich
+            let lage = |m: f32, a: i32, n: usize| {
+                let null = a as f32 / 2.0 - m * f;
+                let von = (null.ceil() as i32).clamp(0, a);
+                (von, ((null + n as f32 * f).ceil() as i32).clamp(von, a))
+            };
+            let ((x0, x1), (y0, y1)) = (lage(mx, aw, b.w), lage(my, ah, b.h));
+            rand_malen((x0, y0, x1 - x0, y1 - y0), (aw, ah));
+            let punkt =
+                |v: i32, m: f32, a: i32, n: usize| ((m + (v as f32 - a as f32 / 2.0) / f).max(0.0) as usize).min(n - 1);
+            let spalten: Vec<usize> = (x0..x1).map(|x| punkt(x, mx, aw, b.w)).collect();
+            let mut zeile = vec![0u32; spalten.len()];
+            for ab in (y0..y1).step_by(32) {
+                sys::malen(|m| {
+                    for y in ab..(ab + 32).min(y1) {
+                        let quelle = &b.px[punkt(y, my, ah, b.h) * b.w..][..b.w];
+                        for (p, &x) in zeile.iter_mut().zip(&spalten) {
+                            *p = 0xFF00_0000 | quelle[x];
+                        }
+                        m.bild_alpha(&zeile, zeile.len() as i32, 1, x0, y);
                     }
-                }
+                });
             }
-            let r = Rgba { w: aw as u32, h: ah as u32, px, delay: 0 };
-            kolibri::libimg::zeichnen(&r, 0, 0, r.w, r.h, 0, 0);
         }
         // Ausschnitt direkt aus der Seite (Funktion 73 mit Zeilenlänge),
-        // ohne Zwischenkopie; grau, wo die Seite nicht hinreicht
+        // ohne Zwischenkopie
         Some(b) => {
             let (ox, oy) = (z.vx.round() as i32, z.vy.round() as i32);
             let (zx, qx) = if ox < 0 { (-ox, 0) } else { (0, ox) };
             let (zy, qy) = if oy < 0 { (-oy, 0) } else { (0, oy) };
             let w = (aw - zx).min(b.w as i32 - qx).max(0);
             let h = (ah - zy).min(b.h as i32 - qy).max(0);
-            if zx > 0 || zy > 0 || w < aw || h < ah {
-                sys::rechteck(aw as u32, ah as u32, HG);
-            }
+            rand_malen((zx, zy, w, h), (aw, ah));
             // SAFETY: u32-Bildpunkte als Bytes lesen (gleiche Speicherstelle,
             // Länge × 4); Funktion 73 erwartet 32 bpp BGRX, die Seite ist
             // 0xAARRGGBB in Little Endian – Byte 0 = Blau.
             let daten = unsafe { std::slice::from_raw_parts(b.px.as_ptr().cast::<u8>(), b.px.len() * 4) };
             sys::blit(0x2000_0000, [zx, zy, w, h, qx, qy, w, h], daten, b.w * 4);
         }
-        None => {
-            sys::rechteck(aw as u32, ah as u32, HG);
-            let f = if z.fehler.is_empty() { t("Loading...", "Lädt...") } else { z.fehler.as_str() };
-            let n = f.chars().count() as i32 * 8;
-            text(((aw - n) / 2).max(4), ah / 2 - 8, f, 0xF0F0F0);
-        }
+        // ohne Datei gibt es rechts keine Werkzeuge
+        None => hinweis_zeichnen(
+            (if z.pdf.is_some() { aw } else { aw + SPALTE }, ah),
+            Zeichen::Datei,
+            if z.fehler.is_empty() { t("Loading...", "Lädt...") } else { &z.fehler },
+        ),
     }
 }
 
-fn zeichnen(z: &Zustand) {
+fn zeichnen(z: &mut Zustand) {
     let (aw, ah) = bereich();
     let (sw, sh) = bildschirm();
-    sys::neuzeichnen(1);
     let t = titel(z);
-    sys::fenster((sw - 1) as u32, (sh - LEISTE_H - 1) as u32, 0x33 << 24 | HG, 0, Some(&t));
-    sys::titel(&t);
+    let gezeigt = (z.seite, prozent(z));
+    sys::neuzeichnen(1);
+    // 0x40: Arbeitsbereich nicht füllen (hier füllt ihn die Seite)
+    sys::fenster((sw - 1) as u32, (sh - LEISTE_H - 1) as u32, 0x73 << 24 | 0xF0F0F0, 0, Some(&t));
+    if z.titel != t {
+        sys::titel(&t);
+        z.titel = t;
+    }
+    ui::grund((aw, 0, SPALTE, ah));
     seite_zeigen(z);
-    let x = aw + 4;
-    sys::rechteck((aw as u32) << 16 | SPALTE as u32, ah as u32, 0x2C3038);
-    knopf(K_ZURUECK, x, 4, SPALTE - 8, 48, "<");
-    knopf(K_WEITER, x, 58, SPALTE - 8, 48, ">");
-    knopf(K_GROSS, x, 112, SPALTE - 8, 48, "+");
-    knopf(K_KLEIN, x, 166, SPALTE - 8, 48, "-");
+    let n = z.seiten();
+    if n > 0 {
+        // blass, wo es nicht weitergeht
+        let art = |an: bool| if an { Art::Normal } else { Art::Aus };
+        werkzeug(aw, K_ZURUECK, W_ZURUECK, Ok(Zeichen::Zurueck), art(z.seite > 0));
+        // Z20: „+“, wenn die Datei mehr Seiten hat, als gezeigt werden
+        stelle_zeichnen(aw, z.seite + 1, n, z.pdf.as_ref().is_some_and(|p| p.seiten_gekuerzt));
+        werkzeug(aw, K_WEITER, W_WEITER, Ok(Zeichen::Vor), art(z.seite + 1 < n));
+        werkzeug(aw, K_GROSS, W_OBEN, Ok(Zeichen::Plus), art(z.bild.is_some()));
+        prozent_zeichnen(aw, gezeigt.1);
+        werkzeug(aw, K_KLEIN, W_UNTEN, Ok(Zeichen::Minus), art(z.bild.is_some()));
+        STAND.setzen(&format!(
+            "{}/{n} {}%{} {}",
+            z.seite + 1,
+            gezeigt.1,
+            if z.gekuerzt { " incomplete" } else { "" },
+            z.name
+        ));
+    } else {
+        STAND.setzen(&z.name);
+    }
+    z.gezeigt = gezeigt;
+    sys::neuzeichnen(2);
+}
+
+/// Nach Rollen oder während des Zoomens: nur die Seite und der Zoom.
+fn seite_neu(z: &mut Zustand) {
+    if z.gezeigt.0 != z.seite || z.titel != titel(z) {
+        zeichnen(z);
+        return;
+    }
+    sys::neuzeichnen(3);
+    seite_zeigen(z);
+    let p = prozent(z);
+    if p != z.gezeigt.1 {
+        prozent_zeichnen(bereich().0, p);
+        z.gezeigt.1 = p;
+    }
     sys::neuzeichnen(2);
 }
 
@@ -269,9 +340,13 @@ pub fn laden(pfad: &str) -> Result<Pdf, String> {
         return Err(t("File too large (max. 2 GB)", "Datei zu gross (max. 2 GB)").to_string());
     }
     if groesse > MAX_GANZ || !pdf::speicher_reicht(groesse * 2) {
-        sys::debug_text(&format!("PDF: {} KB, blockweise gelesen
-", groesse / 1024));
-        return Pdf::oeffnen_quelle(Box::new(DateiQuelle { pfad: pfad.to_string(), groesse: groesse as usize })).map_err(|f| format!("PDF: {f}"));
+        sys::debug_text(&format!(
+            "PDF: {} KB, blockweise gelesen
+",
+            groesse / 1024
+        ));
+        return Pdf::oeffnen_quelle(Box::new(DateiQuelle { pfad: pfad.to_string(), groesse: groesse as usize }))
+            .map_err(|f| format!("PDF: {f}"));
     }
     let mut d = vec![0u8; groesse as usize];
     let (c, n) = datei::lesen(pfad, 0, &mut d);
@@ -285,17 +360,40 @@ pub fn laden(pfad: &str) -> Result<Pdf, String> {
 pub fn programm() {
     let mut pfad = kern::argumente();
     if pfad.is_empty() {
-        match kolibri::dialog::datei_dialog(kolibri::dialog::Modus::Oeffnen, "/sd0/1", "", (420, 300), (10, 10)) {
+        match kolibri::dialog::datei_waehlen(kolibri::dialog::PDF, (10, 10)) {
             Some(p) => pfad = p,
             None => sys::ende(),
         }
     }
     let name = pfad.rsplit('/').next().unwrap_or(&pfad).to_string();
-    let mut z = Zustand { name, pdf: None, seite: 0, zoom: 1.0, bild: None, vx: 0.0, vy: 0.0, fehler: String::new(), wisch_x: 0, wisch_t: 0, wisch_fertig: false, wisch_sperre: 0, zoom_offen: 1.0, zoom_t: 0 };
+    let mut z = Zustand {
+        name,
+        pdf: None,
+        seite: 0,
+        zoom: 1.0,
+        bild: None,
+        vx: 0.0,
+        vy: 0.0,
+        fehler: String::new(),
+        wisch_x: 0,
+        wisch_t: 0,
+        ueber: 0,
+        wisch_fertig: false,
+        wisch_sperre: 0,
+        zoom_offen: 1.0,
+        zoom_t: 0,
+        gekuerzt: false,
+        titel: String::new(),
+        gezeigt: (usize::MAX, 0),
+    };
     let t0 = sys::zeit_ns();
     match laden(&pfad) {
         Ok(p) => {
-            sys::debug_text(&format!("PDF: {pfad}: {} Seiten, geöffnet in {} ms\n", p.seiten.len(), (sys::zeit_ns() - t0) / 1_000_000));
+            sys::debug_text(&format!(
+                "PDF: {pfad}: {} Seiten, geöffnet in {} ms\n",
+                p.seiten.len(),
+                (sys::zeit_ns() - t0) / 1_000_000
+            ));
             z.pdf = Some(p);
             z.seite_zeichnen();
         }
@@ -311,10 +409,10 @@ pub fn programm() {
         if z.zoom_offen != 1.0 && sys::zeitzaehler().wrapping_sub(z.zoom_t) >= ZOOM_RUHE {
             let f = std::mem::replace(&mut z.zoom_offen, 1.0);
             z.zoomen(f);
-            zeichnen(&z);
+            zeichnen(&mut z);
         }
         match ereignis {
-            1 => zeichnen(&z),
+            1 => zeichnen(&mut z),
             3 => {
                 match sys::knopf_id() >> 8 {
                     1 => sys::ende(),
@@ -324,7 +422,7 @@ pub fn programm() {
                     K_KLEIN => z.zoomen(0.8),
                     _ => {}
                 }
-                zeichnen(&z);
+                zeichnen(&mut z);
             }
             6 => {
                 let mut neu = false;
@@ -336,21 +434,25 @@ pub fn programm() {
                     z.zoom_t = sys::zeitzaehler();
                     neu = true;
                 }
-                let s = sys::maus(7);
-                let (sx, sy) = ((s >> 16) as i16 as i32, s as i16 as i32);
+                let (sx, sy) = sys::rollen();
                 if sy != 0 && z.bild.is_some() {
                     let (_, ah) = bereich();
                     let alt = z.vy;
-                    z.vy += f64::from(sy * SCROLL_SCHRITT);
+                    z.vy += f64::from(sy);
                     z.begrenzen();
                     // am Ende der Seite weiter auf die nächste bzw. vorige
                     let h = z.bild.as_ref().map_or(0.0, |b| b.h as f64);
                     if (z.vy - alt).abs() < 0.5 && h > 0.0 {
-                        if sy > 0 && z.vy >= h - f64::from(ah) - 0.5 {
+                        z.ueber += sy;
+                        if z.ueber >= SCROLL_SCHRITT && z.vy >= h - f64::from(ah) - 0.5 {
+                            z.ueber = 0;
                             z.gehe_zu(z.seite as isize + 1, false);
-                        } else if sy < 0 && z.vy <= 0.5 {
+                        } else if z.ueber <= -SCROLL_SCHRITT && z.vy <= 0.5 {
+                            z.ueber = 0;
                             z.gehe_zu(z.seite as isize - 1, true);
                         }
+                    } else {
+                        z.ueber = 0;
                     }
                     neu = true;
                 }
@@ -363,23 +465,23 @@ pub fn programm() {
                     z.wisch_t = jetzt;
                     let breit = z.bild.as_ref().is_some_and(|b| b.w as i32 > bereich().0);
                     if breit {
-                        z.vx += f64::from(sx * SCROLL_SCHRITT);
+                        z.vx += f64::from(sx);
                         z.begrenzen();
                         neu = true;
                     } else {
                         z.wisch_x += sx;
                         let gesperrt = (jetzt.wrapping_sub(z.wisch_sperre) as i32) < 0;
-                        if !z.wisch_fertig && !gesperrt && z.wisch_x.abs() >= 5 {
+                        if !z.wisch_fertig && !gesperrt && z.wisch_x.abs() >= 5 * SCROLL_SCHRITT {
                             z.wisch_fertig = true;
                             z.gehe_zu(z.seite as isize + z.wisch_x.signum() as isize, false);
-                            zeichnen(&z);
+                            zeichnen(&mut z);
                             z.wisch_sperre = sys::zeitzaehler().wrapping_add(30);
                             z.wisch_t = sys::zeitzaehler();
                         }
                     }
                 }
                 if neu {
-                    zeichnen(&z);
+                    seite_neu(&mut z);
                 }
             }
             _ => {}
