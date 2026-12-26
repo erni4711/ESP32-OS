@@ -338,8 +338,16 @@ fn eintrag_von(zeile: &str) -> Option<(&str, &str)> {
 
 /// Wert lesen.
 pub fn lesen(datei_pfad: &str, sektion: &str, schluessel: &str) -> Option<String> {
-    let text = laden(datei_pfad)?;
-    wert_lesen(&text, sektion, schluessel)
+    let jetzt = kern::sys::zeitzaehler();
+    let aus_vorrat = kern::kern_abschnitt(|| {
+        let v = VORRAT.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, text, _) = v.as_ref().filter(|v| v.0 == datei_pfad && jetzt.wrapping_sub(v.2) < VORRAT_ZEIT)?;
+        Some(wert_in(text, sektion, schluessel))
+    });
+    match aus_vorrat {
+        Some(w) => kern::ins_programm(w),
+        None => wert_in(&laden(datei_pfad)?, sektion, schluessel),
+    }
 }
 
 /// Liest nur die aktuelle Fassung. Vorhandene Sicherungsdateien gelten nicht
@@ -352,7 +360,7 @@ pub fn lesen_geprueft(datei_pfad: &str, sektion: &str, schluessel: &str) -> Resu
         match datei::info(datei_pfad, &mut info) {
             0 => {
                 let text = laden_roh(datei_pfad).and_then(|text| pruefen(&text)).ok_or(())?;
-                return Ok(wert_lesen(&text, sektion, schluessel));
+                return Ok(lesen(&text, sektion, schluessel));
             }
             datei::NICHT_GEFUNDEN => {}
             _ => return Err(()),
@@ -364,19 +372,6 @@ pub fn lesen_geprueft(datei_pfad: &str, sektion: &str, schluessel: &str) -> Resu
         }
         Ok(None)
     })
-}
-
-fn wert_lesen(text: &str, sektion: &str, schluessel: &str) -> Option<String> {
-    let jetzt = kern::sys::zeitzaehler();
-    let aus_vorrat = kern::kern_abschnitt(|| {
-        let v = VORRAT.lock().unwrap_or_else(|e| e.into_inner());
-        let (_, text, _) = v.as_ref().filter(|v| v.0 == datei_pfad && jetzt.wrapping_sub(v.2) < VORRAT_ZEIT)?;
-        Some(wert_in(text, sektion, schluessel))
-    });
-    match aus_vorrat {
-        Some(w) => kern::ins_programm(w),
-        None => wert_in(&laden(datei_pfad)?, sektion, schluessel),
-    }
 }
 
 fn wert_in(text: &str, sektion: &str, schluessel: &str) -> Option<String> {

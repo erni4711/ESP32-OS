@@ -53,7 +53,7 @@ const NOTIZEN: &str = "Notizen";
 pub static PUDDING: std::sync::OnceLock<fn() -> Option<Vec<u8>>> = std::sync::OnceLock::new();
 pub const PUDDING_DATEI: &str = "settings/pudding.partie";
 /// Schlüssel, die am Gerät bleiben (nicht gesichert, nicht überschrieben).
-const LOKAL: [&str; 4] = ["pin", "clock", "setup", "running", "update", "ota_password"];
+const LOKAL: [&str; 6] = ["pin", "clock", "setup", "running", "update", "ota_password"];
 const MAX_DATEI: u64 = 4 << 20;
 const MAX_ZAHL: usize = 500;
 /// Grösste Einstellungsdatei (libini nimmt höchstens 256 KB).
