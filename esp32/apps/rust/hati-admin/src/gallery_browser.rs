@@ -254,6 +254,21 @@ mod tests {
     }
 
     #[test]
+    fn switch_discovery_accepts_boolean_helpers() {
+        let mut browser = Browser::default();
+        let mut service = Service {
+            camera_count: 1,
+            camera_title: Some(b"input_boolean.guest_mode"),
+            ..Service::default()
+        };
+        assert_eq!(request(&mut browser, &mut service, br#"{"source":"switches","action":"start"}"#).status, 200);
+        let ready = request(&mut browser, &mut service, br#"{"source":"switches","action":"status","token":1}"#);
+        assert_eq!(ready.status, 200);
+        assert_eq!(serde_json::from_slice::<Value>(ready.body.bytes()).unwrap()["entities"][0], "input_boolean.guest_mode");
+        assert!(!service.acquired);
+    }
+
+    #[test]
     fn climate_discovery_validates_domains_limits_and_source_then_releases() {
         for (count, title, status) in [
             (1, &b"climate.office"[..], 200),
@@ -663,7 +678,9 @@ impl Browser {
                                 Source::Cameras => hati_core::gallery_worker::valid_camera(entity),
                                 Source::Switches => {
                                     hati_core::ha::valid_entity_id(entity)
-                                        && (entity.starts_with("switch.") || entity.starts_with("light."))
+                                        && (entity.starts_with("switch.")
+                                            || entity.starts_with("light.")
+                                            || entity.starts_with("input_boolean."))
                                 }
                                 Source::Climates => {
                                     hati_core::ha::valid_entity_id(entity) && entity.starts_with("climate.")

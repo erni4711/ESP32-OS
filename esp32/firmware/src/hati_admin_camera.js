@@ -3,7 +3,7 @@ function hatiEntityPicker(byId, request, changed, message, source) {
     ? { id: "camera", type: "18", key: "cameras", label: "cameras", choice: "a camera", error: "camera", limit: 128, valid: /^camera\.[a-z0-9_]+$/ }
     : source === "climates"
       ? { id: "climate", type: "17", key: "entities", label: "climate entities", choice: "a climate entity", error: "climate entity", limit: 512, valid: /^climate\.[a-z0-9_]+$/ }
-      : { id: "switch", type: "5", key: "entities", label: "switches and lights", choice: "a switch or light", error: "switch entity", limit: 512, valid: /^(switch|light)\.[a-z0-9_]+$/ };
+      : { id: "switch", type: "5", key: "entities", label: "switches, lights and boolean helpers", choice: "a switch, light or boolean helper", error: "switch entity", limit: 512, valid: /^(switch|light|input_boolean)\.[a-z0-9_]+$/ };
   const field = byId(`tile-${config.id}`), status = byId(`${config.id}-status`);
   const refresh = byId(`refresh-${source}`);
   let choices = null, names = new Map(), loading = false, attempted = false;

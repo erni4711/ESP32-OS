@@ -16,6 +16,8 @@ fn typed_commands_round_trip_and_client_returns_assigned_id() {
     let commands = vec![
         ("light.room", Command::Light(LightCommand::TurnOn)),
         ("switch.room", Command::Light(LightCommand::TurnOff)),
+        ("input_boolean.guest_mode", Command::Light(LightCommand::TurnOn)),
+        ("input_boolean.guest_mode", Command::Light(LightCommand::TurnOff)),
         ("light.room", Command::Light(LightCommand::Brightness(50))),
         ("light.room", Command::Light(LightCommand::ColorTemperature(4000))),
         ("light.room", Command::Light(LightCommand::Rgb(1, 2, 3))),

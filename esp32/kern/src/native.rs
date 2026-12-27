@@ -1157,6 +1157,32 @@ fn invalid(message: &str) -> i32 {
     INVALID_APP
 }
 
+fn error_message(operation: &str, code: i32) -> String {
+    let reason = match code {
+        -2 | -34 => "operation not supported",
+        -5 => "requested resource not found",
+        -6 => "end of file reached",
+        -8 => "storage is full",
+        -9 => "input/output error",
+        -10 => "access denied",
+        -11 => "storage device unavailable",
+        -12 | -30 => "not enough memory",
+        -33 => "invalid argument or request",
+        -35 => "resource is busy",
+        -36 => "service or handle unavailable",
+        -37 => "buffer is too small",
+        -38 => "operation timed out",
+        -39 => "service exited or disconnected",
+        -40 => "no message available",
+        -41 => "data saved, but temporary-file cleanup failed",
+        -42 => "storage recovery failed",
+        -43 => "operation cancelled",
+        -44 => "media exceeds the supported file size or folder entry limit",
+        _ => "unrecognized native error",
+    };
+    format!("Native app: {operation}: {reason}")
+}
+
 unsafe fn utf8<'a>(pointer: *const u8, len: u32, max: usize) -> Result<&'a str, i32> {
     if len as usize > max || (pointer.is_null() && len != 0) {
         return Err(invalid("invalid string length or pointer"));
@@ -1328,7 +1354,7 @@ unsafe extern "C" fn file_read(name: *const u8, name_len: u32, offset: u32, buff
     if status == datei::OK || status == datei::EOF {
         count as i32
     } else {
-        sys::debug_text(&format!("Native app: read {name} failed ({status})"));
+        sys::debug_text(&error_message(&format!("read {name} failed"), -(status as i32)));
         -(status as i32)
     }
 }
@@ -1340,7 +1366,7 @@ unsafe extern "C" fn file_write(name: *const u8, name_len: u32, buffer: *const u
     }
     let status = datei::ordner_erstellen(&datei::aktueller_ordner());
     if status != datei::OK {
-        sys::debug_text(&format!("Native app: could not create data directory ({status})"));
+        sys::debug_text(&error_message("could not create data directory", -(status as i32)));
         return -(status as i32);
     }
     // SAFETY: caller provides len readable bytes; null is allowed only for zero.
@@ -1349,8 +1375,9 @@ unsafe extern "C" fn file_write(name: *const u8, name_len: u32, buffer: *const u
     if status == datei::OK && count == len {
         count as i32
     } else {
-        sys::debug_text(&format!("Native app: write {name} failed ({status}, {count}/{len})"));
-        -(if status == datei::OK { datei::FS_FEHLER } else { status } as i32)
+        let code = -(if status == datei::OK { datei::FS_FEHLER } else { status } as i32);
+        sys::debug_text(&error_message(&format!("write {name} failed after {count} of {len} bytes"), code));
+        code
     }
 }
 
@@ -1385,7 +1412,7 @@ fn sd_media_status(result: Result<usize, i32>) -> i32 {
     match result {
         Ok(value) => i32::try_from(value).unwrap_or(INVALID_APP),
         Err(code) => {
-            sys::debug_text(&format!("Native app: SD media operation failed ({code})"));
+            sys::debug_text(&error_message("SD media operation failed", code));
             code
         }
     }
@@ -1442,7 +1469,7 @@ unsafe extern "C" fn named_claim(name: *const u8, name_len: u32) -> i32 {
     match result {
         Ok(handle) => handle as i32,
         Err(code) => {
-            sys::debug_text(&format!("Native app: storage claim failed ({code})"));
+            sys::debug_text(&error_message("storage claim failed", code));
             code
         }
     }
@@ -1454,7 +1481,7 @@ extern "C" fn named_release(handle: u32) -> i32 {
     match result {
         Ok(()) => 0,
         Err(code) => {
-            sys::debug_text(&format!("Native app: storage release failed ({code})"));
+            sys::debug_text(&error_message("storage release failed", code));
             code
         }
     }
@@ -1472,7 +1499,7 @@ unsafe extern "C" fn named_read(
     let Some(pid) = prozess::eigene_pid() else { return invalid("named storage requires a process") };
     let output = if capacity == 0 { &mut [] } else { unsafe { core::slice::from_raw_parts_mut(buffer, capacity as usize) } };
     let result = crate::native_storage::read(pid, handle, name, offset, output);
-    if result < 0 { sys::debug_text(&format!("Native app: named storage read failed ({result})")); }
+    if result < 0 { sys::debug_text(&error_message("named storage read failed", result)); }
     result
 }
 
@@ -1488,7 +1515,7 @@ unsafe extern "C" fn named_replace(
     let Some(pid) = prozess::eigene_pid() else { return invalid("named storage requires a process") };
     let data = if len == 0 { &[] } else { unsafe { core::slice::from_raw_parts(buffer, len as usize) } };
     let result = crate::native_storage::replace(pid, handle, name, data);
-    if result < 0 { sys::debug_text(&format!("Native app: named storage replacement failed ({result})")); }
+    if result < 0 { sys::debug_text(&error_message("named storage replacement failed", result)); }
     result
 }
 
@@ -1503,7 +1530,7 @@ unsafe extern "C" fn named_setting_read(
     let output = if capacity == 0 { &mut [] } else { unsafe { core::slice::from_raw_parts_mut(buffer, capacity as usize) } };
     let result = crate::native_storage::setting_read(pid, handle, name, output);
     if result < 0 && result != -(datei::NICHT_GEFUNDEN as i32) {
-        sys::debug_text(&format!("Native app: settings read failed ({result})"));
+        sys::debug_text(&error_message("settings read failed", result));
     }
     result
 }
@@ -1518,7 +1545,7 @@ unsafe extern "C" fn named_setting_write(
     let Some(pid) = prozess::eigene_pid() else { return invalid("settings require a process") };
     let value = if len == 0 { &[] } else { unsafe { core::slice::from_raw_parts(buffer, len as usize) } };
     let result = crate::native_storage::setting_write(pid, handle, name, value);
-    if result < 0 { sys::debug_text(&format!("Native app: settings write failed ({result})")); }
+    if result < 0 { sys::debug_text(&error_message("settings write failed", result)); }
     result
 }
 
@@ -1529,7 +1556,7 @@ unsafe extern "C" fn device_read(key: u32, output: *mut i32) -> i32 {
     match crate::native_device::read(key) {
         Ok(value) => { unsafe { output.write(value) }; 0 }
         Err(error) => {
-            sys::debug_text(&format!("Native app: device read failed ({error})"));
+            sys::debug_text(&error_message("device read failed", error));
             error
         }
     }
@@ -1540,7 +1567,7 @@ extern "C" fn device_write(key: u32, value: i32) -> i32 {
     match crate::native_device::write(key, value) {
         Ok(()) => 0,
         Err(error) => {
-            sys::debug_text(&format!("Native app: device write failed ({error})"));
+            sys::debug_text(&error_message("device write failed", error));
             error
         }
     }
@@ -1627,7 +1654,7 @@ unsafe extern "C" fn rgb565_blend(request: *const Rgb565Blend) -> i32 {
     match sys::rgb565_mischen(request.x, request.y, width, height, quelle, mask, request.opacity as u8) {
         Ok(()) => 0,
         Err(error) => {
-            sys::debug_text(&format!("Native app: RGB565 blend failed ({error})"));
+            sys::debug_text(&error_message("RGB565 blend failed", error));
             error
         }
     }
@@ -1654,7 +1681,7 @@ unsafe extern "C" fn rgb565_present(
     }) {
         Ok(()) => 0,
         Err(error) => {
-            sys::debug_text(&format!("Native app: frame presentation failed ({error})"));
+            sys::debug_text(&error_message("frame presentation failed", error));
             error
         }
     }
@@ -1682,7 +1709,7 @@ unsafe extern "C" fn authenticated_get(
             size as i32
         }
         Err(code) => {
-            sys::debug_text(&format!("Native app: authenticated HTTP request failed ({code})"));
+            sys::debug_text(&error_message("authenticated HTTP request failed", code));
             code
         }
     }
@@ -1964,7 +1991,7 @@ unsafe extern "C" fn websocket_connect(url: *const u8, url_len: u32, ca: *const 
     let Some(pid) = prozess::eigene_pid() else { return invalid("WebSocket requires a process") };
     let ca = if ca_len == 0 { &[] } else { unsafe { core::slice::from_raw_parts(ca, ca_len as usize) } };
     let result = crate::native_websocket::connect(pid, url, ca);
-    if result < 0 { sys::debug_text(&format!("Native app: WebSocket connect failed ({result})")); }
+    if result < 0 { sys::debug_text(&error_message("WebSocket connect failed", result)); }
     result
 }
 
@@ -1975,7 +2002,7 @@ unsafe extern "C" fn websocket_send(handle: u32, data: *const u8, len: u32) -> i
     let Some(pid) = prozess::eigene_pid() else { return invalid("WebSocket requires a process") };
     let data = unsafe { core::slice::from_raw_parts(data, len as usize) };
     let result = crate::native_websocket::send(pid, handle, data);
-    if result < 0 { sys::debug_text(&format!("Native app: WebSocket send failed ({result})")); }
+    if result < 0 { sys::debug_text(&error_message("WebSocket send failed", result)); }
     result
 }
 
@@ -1986,14 +2013,14 @@ unsafe extern "C" fn websocket_receive(handle: u32, output: *mut u8, capacity: u
     let Some(pid) = prozess::eigene_pid() else { return invalid("WebSocket requires a process") };
     let output = unsafe { core::slice::from_raw_parts_mut(output, capacity as usize) };
     let result = crate::native_websocket::receive(pid, handle, output);
-    if result < 0 { sys::debug_text(&format!("Native app: WebSocket receive failed ({result})")); }
+    if result < 0 { sys::debug_text(&error_message("WebSocket receive failed", result)); }
     result
 }
 
 extern "C" fn websocket_close(handle: u32) -> i32 {
     let Some(pid) = prozess::eigene_pid() else { return invalid("WebSocket requires a process") };
     let result = crate::native_websocket::close(pid, handle);
-    if result < 0 { sys::debug_text(&format!("Native app: WebSocket close failed ({result})")); }
+    if result < 0 { sys::debug_text(&error_message("WebSocket close failed", result)); }
     result
 }
 
@@ -2007,7 +2034,7 @@ unsafe extern "C" fn process_launch(
     }
     if prozess::eigene_pid().is_none() { return invalid("process launch requires a process"); }
     let result = starten(path, arguments);
-    if result <= 0 { sys::debug_text(&format!("Native app: process launch failed ({result})")); }
+    if result <= 0 { sys::debug_text(&error_message("process launch failed", result)); }
     result
 }
 
@@ -2015,7 +2042,7 @@ extern "C" fn process_status(pid: u32) -> i32 {
     if prozess::eigene_pid().is_none() { return invalid("process status requires a process"); }
     let result = prozess::nativer_status(pid);
     if result < 0 && result != -36 {
-        sys::debug_text(&format!("Native app: process status failed ({result})"));
+        sys::debug_text(&error_message("process status failed", result));
     }
     result
 }
@@ -2072,7 +2099,7 @@ unsafe extern "C" fn font_load(name: *const u8, len: u32, output: *mut *mut c_vo
     let handle = match crate::native_font_cache::open(pid, name) {
         Ok(handle) => handle,
         Err(code) => {
-            sys::debug_text(&format!("Native app: could not load cached font ({code})"));
+            sys::debug_text(&error_message("could not load cached font", code));
             return code;
         }
     };
@@ -2097,7 +2124,7 @@ unsafe extern "C" fn font_draw(font: *const c_void, x: i32, y: i32, color: u32, 
     match crate::native_font_cache::with_font(pid, id, |font| font.draw(x, y, text, color & 0xFFFFFF, None)) {
         Ok(width) => width,
         Err(code) => {
-            sys::debug_text(&format!("Native app: font draw failed ({code})"));
+            sys::debug_text(&error_message("font draw failed", code));
             code
         }
     }
@@ -2107,7 +2134,7 @@ unsafe extern "C" fn font_free(font: *mut c_void) {
     if !font.is_null() {
         let result = font_key(font).and_then(|(pid, id)| crate::native_font_cache::close(pid, id));
         if let Err(code) = result {
-            sys::debug_text(&format!("Native app: font release failed ({code})"));
+            sys::debug_text(&error_message("font release failed", code));
         }
     }
 }
@@ -2134,7 +2161,7 @@ unsafe extern "C" fn font_measure(font: *const c_void, text: *const u8, len: u32
     match crate::native_font_cache::with_font(pid, id, |font| font.measure(text)) {
         Ok(width) => width,
         Err(code) => {
-            sys::debug_text(&format!("Native app: font measurement failed ({code})"));
+            sys::debug_text(&error_message("font measurement failed", code));
             code
         }
     }
@@ -2156,7 +2183,7 @@ unsafe extern "C" fn font_draw_clipped(
     match crate::native_font_cache::with_font(pid, id, |font| font.draw(x, y, text, color & 0xFFFFFF, clip)) {
         Ok(width) => width,
         Err(code) => {
-            sys::debug_text(&format!("Native app: clipped font draw failed ({code})"));
+            sys::debug_text(&error_message("clipped font draw failed", code));
             code
         }
     }
@@ -2172,7 +2199,7 @@ unsafe extern "C" fn font_info(font: *const c_void, output: *mut FontInfo) -> i3
     {
         Ok(info) => { unsafe { output.write(info); } 0 }
         Err(code) => {
-            sys::debug_text(&format!("Native app: font information failed ({code})"));
+            sys::debug_text(&error_message("font information failed", code));
             code
         }
     }
@@ -2201,7 +2228,7 @@ unsafe extern "C" fn font_glyph(
             0
         }
         Err(code) => {
-            sys::debug_text(&format!("Native app: font glyph failed ({code})"));
+            sys::debug_text(&error_message("font glyph failed", code));
             code
         }
     }
@@ -2212,7 +2239,7 @@ fn https_status(result: Result<(), i32>) -> i32 {
         Ok(()) => 0,
         Err(code) => {
             if code != crate::native_ipc::EMPTY {
-                sys::debug_text(&format!("Native app: HTTPS listener operation failed ({code})"));
+                sys::debug_text(&error_message("HTTPS listener operation failed", code));
             }
             code
         }
@@ -2295,7 +2322,7 @@ fn ipc_status(result: Result<(), i32>) -> i32 {
         Ok(()) => 0,
         Err(code) => {
             if code != crate::native_ipc::EMPTY {
-                sys::debug_text("Native app: IPC operation failed");
+                sys::debug_text(&error_message("IPC operation failed", code));
             }
             code
         }
@@ -2463,6 +2490,28 @@ unsafe extern "C" fn get_interface(id: u32, version: u32, output: *mut *const c_
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_error_messages_explain_failures_without_codes() {
+        for (operation, code, expected) in [
+            ("SD media operation failed", -44,
+                "Native app: SD media operation failed: media exceeds the supported file size or folder entry limit"),
+            ("font glyph failed", -5, "Native app: font glyph failed: requested resource not found"),
+            ("device write failed", -34, "Native app: device write failed: operation not supported"),
+            ("storage claim failed", -30, "Native app: storage claim failed: not enough memory"),
+            ("settings write failed", -41,
+                "Native app: settings write failed: data saved, but temporary-file cleanup failed"),
+            ("IPC operation failed", -999, "Native app: IPC operation failed: unrecognized native error"),
+        ] {
+            assert_eq!(super::error_message(operation, code), expected);
+        }
+    }
+
+    #[test]
+    fn readable_sd_media_errors_preserve_api_results() {
+        assert_eq!(super::sd_media_status(Err(-44)), -44);
+        assert_eq!(super::sd_media_status(Ok(123)), 123);
+    }
+
     #[test]
     fn shared_heap_only_selects_the_real_native_runner() {
         assert_eq!(super::global_heap(&super::RUNNER), cfg!(feature = "native-global-heap"));

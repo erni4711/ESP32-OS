@@ -165,6 +165,7 @@ int main(void)
     assert(out.kind == ESP32OS_EVENT_TIMEOUT);
     redraw_pending = 1;
     log_result = -33;
+    now_ns += 50000000;
     assert(esp32os_lvgl_run_once(context, 0, &out) == -33);
     redraw_pending = 0;
     log_result = 0;

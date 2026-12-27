@@ -291,14 +291,50 @@ losing the press, deleting the control or switching screens removes the highligh
 commands and click events still occur only on release. Native button captions
 are explicitly styled with light text, including Settings controls.
 
-The service has no window-sized backbuffer. With RGB565 v3, LVGL blends
-directly into the kernel-owned window framebuffer; its small partial buffer
-remains allocated for LVGL bookkeeping and intermediate layers. With older
-firmware it instead renders and flushes bounded RGB565 strips. Both paths
+The service has no window-sized backbuffer. By default, LVGL renders into its
+small partial buffer and flushes bounded RGB565 strips to the kernel-owned
+window framebuffer. Builds with `--no-default-features` instead blend directly
+into that framebuffer when RGB565 v3 is available, falling back to strips on
+older firmware. Both paths
 complete each nonempty refresh with one `lv_display_flush_ready` call, inside
 one redraw transaction. The compositor normally holds the update until it
 finishes, but can present an incomplete frame when the redraw timeout expires.
 Small label updates keep their bounded damage; an idle refresh submits nothing.
+
+The service's `strip-renderer` Cargo feature is enabled by default following
+the LCD-X Dart comparison: the first two full-render mean timer times fell
+from 1,436 ms to 464 ms, with matching sampled allocations and user-confirmed
+visual correctness. This is render time, not input-to-visible latency.
+Both paths use the same default partial-buffer size; this feature does not
+add a framebuffer or increase the LVGL pool.
+It selects the renderer for the whole service, including nested sessions.
+Panel, Gallery, and Camera still need equivalent on-device checks; use
+`--no-default-features` to build the direct-renderer rollback if needed.
+
+From an ESP-IDF toolchain shell with `riscv32-esp-elf-gcc`, CMake, and Ninja
+available, build and package an isolated comparison without uploading:
+
+```powershell
+Push-Location esp32\apps\rust
+try {
+    cargo build --manifest-path lvgl-service\Cargo.toml --features strip-renderer --release --bin lvgl-service --target riscv32imac-unknown-none-elf --target-dir ..\..\target\lvgl-render-comparison
+    if ($LASTEXITCODE -ne 0) { throw 'Strip comparison build failed' }
+    python ..\desktop_icon.py ..\..\target\lvgl-render-comparison\riscv32imac-unknown-none-elf\release\lvgl-service --name 'Shared LVGL Service' --icon ..\..\desktop\daten\hati-icon.png --output ..\..\target\lvgl-render-comparison\lvgl-service.eapp
+    if ($LASTEXITCODE -ne 0) { throw 'Strip comparison packaging failed' }
+} finally {
+    Pop-Location
+}
+```
+
+Run Cargo from this directory so the native-app relocation/linker settings
+apply. For a matched direct control, replace `--features strip-renderer` with
+`--no-default-features` and use
+`lvgl-render-direct` instead of `lvgl-render-comparison` in all output paths.
+Neither build overwrites the normal `native-rust-apps` deployment artifact.
+Keep the same firmware, UI state, instrumentation, and buffer size for both
+measurements. In strip mode, software blending is included in `timer_us` but
+not `draw_us`; compare total timer time, not draw time alone. The logged
+`present_us` is submission time, not panel-visible completion.
 
 While HATi Panel is the active shared-LVGL screen, the service temporarily
 requests a 500 ms redraw timeout; Dart requests 60 seconds. The service restores
@@ -482,6 +518,20 @@ microseconds: `timer_us` is the complete LVGL timer handler (including
 `begin_us` and `present_us` measure the redraw begin/end calls. The line also
 reports the longest flush, flush and draw counts, and flushed pixels. Idle
 iterations do not log; logging and clock reads add some measurement overhead.
+
+The HATi Dart UI and bridge host checks use the bundled LVGL and a host C
+compiler:
+
+```powershell
+cmake -S esp32\apps\rust\hatidart\lvgl\tests -B esp32\target\hatidart-lvgl-tests -G Ninja -DCMAKE_C_COMPILER=gcc
+cmake --build esp32\target\hatidart-lvgl-tests --parallel 2
+.\esp32\target\hatidart-lvgl-tests\hatidart_lvgl_test.exe
+.\esp32\target\hatidart-lvgl-tests\hatidart_lvgl_bridge_test.exe
+```
+
+The UI test covers a full render, a no-change update with no display flush,
+and bounded partial redraws for live score changes. Host timings do not replace
+measurements on the LCD-X.
 
 Both build paths require `riscv32-esp-elf-gcc` on `PATH`; the Rust path also
 requires CMake and Ninja. ELF validation checks loading and relocations, not
@@ -687,6 +737,13 @@ and logging callbacks with strings/slices and `Result`; `Error` contains
 the original negative host error code. File operations return byte counts,
 so handle short reads/writes. The raw C-compatible table is also available
 as `esp32os_app::raw::Api`.
+
+Kernel-generated native operation logs describe failures in words, without
+printing numeric error codes. For example, an oversized SD image or excessive
+folder entry count reports `Native app: SD media operation failed: media
+exceeds the supported file size or folder entry limit`. The API still returns
+the original error code; this changes diagnostics, not application behavior.
+Unknown codes are reported as an unrecognized native error.
 
 `std` is not available. Apps may opt in to `alloc` collections with the
 process-heap allocator:
@@ -1540,7 +1597,9 @@ cancellation and shutdown remain unproven on hardware.
 
 The owner may queue up to eight typed commands using operation 45 and the epoch
 obtained from status. The `ha_commands::Client` encodes and validates supported
-light, switch, scene, script and climate actions. Kinds `0`/`1` are on/off,
+light, switch, boolean helper (`input_boolean`), scene, script and climate actions.
+Boolean helpers support on/off only, using their own Home Assistant domain.
+Kinds `0`/`1` are on/off,
 `2` brightness (`u8`), `3` color temperature (`u16`), `4` RGB (three bytes),
 `5` scene/script run, `6` climate temperature (`f64`), `7` climate range (two
 `f64` values), `8` climate mode (UTF-8), and `9` media volume (0-100 `u8`); integers and floats are

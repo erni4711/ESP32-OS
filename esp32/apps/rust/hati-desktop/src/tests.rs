@@ -2459,6 +2459,23 @@ fn controllable_tiles_select_toggle_or_scene_commands() {
 }
 
 #[test]
+fn boolean_helper_tiles_select_on_and_off_commands() {
+    let tile = serde_json::json!({"type":5,"entity_id":"input_boolean.guest_mode"});
+    for (state, expected) in [
+        ("off", hati_core::ha::LightCommand::TurnOn),
+        ("on", hati_core::ha::LightCommand::TurnOff),
+    ] {
+        let state = hati_core::ha::parse_initial_state(
+            &serde_json::to_vec(&serde_json::json!({
+                "entity_id":"input_boolean.guest_mode", "state":state, "attributes":{}
+            })).unwrap(),
+            "input_boolean.guest_mode"
+        ).unwrap();
+        assert_eq!(tile_command(&tile, Some(&state)), Some(hati_core::ha::Command::Light(expected)));
+    }
+}
+
+#[test]
 fn compact_climate_touch_opens_controls_even_when_offline() {
     struct T { step: u8 }
     impl Transport for T {

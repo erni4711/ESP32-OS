@@ -125,8 +125,8 @@ if ($HatiSingleFramebuffer) {
 if (Test-Path Env:ESP32OS_FIXED_FRAMEBUFFER) {
     throw 'Set -FixedFramebuffers instead of ESP32OS_FIXED_FRAMEBUFFER'
 }
-if ($FixedFramebuffers -and ($Board -ne 'waveshare-lcd-x' -or $Bin -ne 'pudding-p4' -or $Nur -notin @('esp32os', 'factory') -or -not $NurBauen -or $Release -or $ChipRevision -ne 'rev1_3')) {
-    throw 'FixedFramebuffers requires LCD-X rev1_3, -Nur esp32os and -NurBauen without -Release'
+if ($FixedFramebuffers -and ($Board -ne 'waveshare-lcd-x' -or $Bin -ne 'pudding-p4' -or $Nur -notin @('esp32os', 'factory') -or -not $NurBauen -or $Release)) {
+    throw 'FixedFramebuffers requires LCD-X, -Nur esp32os and -NurBauen without -Release'
 }
 if ($NativeApps -and ($Bin -ne 'pudding-p4' -or $Nur -notin @('esp32os', 'factory'))) {
     throw 'NativeApps requires -Nur esp32os (or factory)'
@@ -223,19 +223,25 @@ function Test-ReleasePfade([string]$pfad) {
     }
     Write-Host "Release-Pruefung $(Split-Path -Leaf $pfad): keine lokalen Pfade"
 }
-# O: muss auf DIESEN Checkout zeigen – sonst baute das Skript den Code eines
-# anderen Ordners (z. B. eines Worktrees), auch bei -Release.
-$o_ziel = (subst | Where-Object { $_ -like 'O:\: => *' } | Select-Object -First 1)
-if ($o_ziel) {
-    $o_pfad = ($o_ziel -replace '^O:\\: => ', '').TrimEnd('\')
-    if ((Resolve-Path $o_pfad).Path -ne (Resolve-Path $repo).Path) {
-        throw "Laufwerk O: zeigt auf '$o_pfad', nicht auf diesen Checkout '$repo' - zuerst 'subst O: /D'"
+$isoliert = $Board -eq 'waveshare-lcd-x'
+$bauRepo = if ($isoliert) { $repo } else { 'O:' }
+# LCD-X-Bauten teilen weder ein Laufwerk noch erzeugte Dateien mit anderen Checkouts.
+if (-not $isoliert -or $repo.Contains('%') -or $repo.Contains("'")) {
+    $o_ziel = (subst | Where-Object { $_ -like 'O:\: => *' } | Select-Object -First 1)
+    if ($o_ziel) {
+        $o_pfad = ($o_ziel -replace '^O:\\: => ', '').TrimEnd('\')
+        if ((Resolve-Path $o_pfad).Path -ne (Resolve-Path $repo).Path) {
+            throw "Laufwerk O: zeigt auf '$o_pfad', nicht auf diesen Checkout '$repo'"
+        }
+    } elseif (Test-Path 'O:\') {
+        throw 'Laufwerk O: ist belegt (kein subst)'
+    } else {
+        subst O: $repo
+        if ($LASTEXITCODE -ne 0) { throw 'Could not create the build drive' }
     }
-} elseif (Test-Path 'O:\') {
-    throw "Laufwerk O: ist belegt (kein subst) - für den Bau wird O: als subst auf '$repo' gebraucht"
-} else {
-    subst O: $repo
+    $bauRepo = 'O:'
 }
+$bauFirmware = "$bauRepo\esp32\firmware"
 
 $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' +
     [Environment]::GetEnvironmentVariable('Path', 'User') + ';C:\Program Files\LLVM\bin'
@@ -267,44 +273,50 @@ if ((Split-Path $eo -Leaf).Length -gt 10) {
     $kurzRevision = if ($ChipRevision -eq 'rev3_x') { '3' } else { '1' }
     $eo = "C:\$kurzBoard$kurzRevision$($eo.Substring($eoBasis.Length))"
 }
+if ($isoliert) {
+    $cacheKey = [Text.Encoding]::UTF8.GetBytes("$($repo.ToLowerInvariant())|$eo")
+    $cacheHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($cacheKey)).Replace('-', '').Substring(0, 8).ToLowerInvariant()
+    $eo = "C:\e$cacheHash"
+    Write-Host "Isolated LCD-X build: $eo"
+}
 $groesse = if ($Board -eq 'guition') { '16mb' } else { '32mb' }
 $chip_args = if ($ChipRevision -eq 'rev3_x') { @('--min-chip-rev', '3.0') } else { @() }
 $tabelle = if ($HatiLayout12M) { 'partitions_lcd_x_hati_12m.csv' } elseif ($Board -eq 'guition') { 'partitions_guition.csv' } else { 'partitions.csv' }
 if ($Board -eq 'guition') {
     $env:ESP_IDF_SDKCONFIG_DEFAULTS = 'sdkconfig.defaults;sdkconfig.defaults.rev1_3;sdkconfig.defaults.guition'
 } elseif ($Board -eq 'waveshare-lcd-x') {
-    $env:ESP_IDF_SDKCONFIG_DEFAULTS = "O:\esp32\firmware\sdkconfig.defaults;O:\esp32\firmware\sdkconfig.defaults.$ChipRevision;O:\esp32\firmware\sdkconfig.defaults.lcd-x"
+    $env:ESP_IDF_SDKCONFIG_DEFAULTS = "$bauFirmware\sdkconfig.defaults;$bauFirmware\sdkconfig.defaults.$ChipRevision;$bauFirmware\sdkconfig.defaults.lcd-x"
 } else {
     Remove-Item Env:ESP_IDF_SDKCONFIG_DEFAULTS -ErrorAction SilentlyContinue
 }
 if ($HatiPreview) {
-    $env:ESP_IDF_SDKCONFIG_DEFAULTS += ';O:\esp32\firmware\sdkconfig.defaults.hati'
+    $env:ESP_IDF_SDKCONFIG_DEFAULTS += ";$bauFirmware\sdkconfig.defaults.hati"
 }
 if ($HatiLayout12M) {
-    $env:ESP_IDF_SDKCONFIG_DEFAULTS += ';O:\esp32\firmware\sdkconfig.defaults.hati_12m'
+    $env:ESP_IDF_SDKCONFIG_DEFAULTS += ";$bauFirmware\sdkconfig.defaults.hati_12m"
 }
 if ($NativeApps) {
     if (-not $env:ESP_IDF_SDKCONFIG_DEFAULTS) {
-        $env:ESP_IDF_SDKCONFIG_DEFAULTS = 'O:\esp32\firmware\sdkconfig.defaults;O:\esp32\firmware\sdkconfig.defaults.rev1_3'
+        $env:ESP_IDF_SDKCONFIG_DEFAULTS = "$bauFirmware\sdkconfig.defaults;$bauFirmware\sdkconfig.defaults.rev1_3"
     }
-    $env:ESP_IDF_SDKCONFIG_DEFAULTS += ';O:\esp32\firmware\sdkconfig.defaults.native_apps'
+    $env:ESP_IDF_SDKCONFIG_DEFAULTS += ";$bauFirmware\sdkconfig.defaults.native_apps"
     Write-Warning 'NativeApps enables execution from PSRAM heap; run trusted apps only'
 }
 if ($HatiSingleFramebuffer) {
-    $env:ESP_IDF_SDKCONFIG_DEFAULTS += ';O:\esp32\firmware\sdkconfig.defaults.hati_single_fb'
+    $env:ESP_IDF_SDKCONFIG_DEFAULTS += ";$bauFirmware\sdkconfig.defaults.hati_single_fb"
 }
 if ($Board -eq 'waveshare-lcd-x') {
-    $env:ESP_IDF_SYS_EXTRA_COMPONENTS_FILE = 'O:\esp32\firmware\extra_components_lcd_x.toml'
+    $env:ESP_IDF_SYS_EXTRA_COMPONENTS_FILE = "$bauFirmware\extra_components_lcd_x.toml"
     if ($FixedFramebuffers) {
         $env:IDF_PATH = Join-Path $env:USERPROFILE '.espressif\esp-idf\v5.5.5'
         $fbCount = if ($HatiSingleFramebuffer) { 1 } else { 2 }
-        $fbOverrides = if ($HatiSingleFramebuffer) { 'C:\p4fx1c' } else { 'C:\p4fxc' }
+        $fbOverrides = "$eo\fixed"
         python (Join-Path $PSScriptRoot 'werkzeuge\fixed_lcd_x_idf.py') $env:IDF_PATH $fbOverrides --buffers $fbCount
         if ($LASTEXITCODE -ne 0) { throw 'Fixed framebuffer ESP-IDF override preparation failed' }
         $env:ESP_IDF_SYS_EXTRA_COMPONENTS_FILE = if ($HatiSingleFramebuffer) {
-            'O:\esp32\firmware\extra_components_lcd_x_single_fb.toml'
+            "$bauFirmware\extra_components_lcd_x_single_fb.toml"
         } else {
-            'O:\esp32\firmware\extra_components_lcd_x_fixed_fb.toml'
+            "$bauFirmware\extra_components_lcd_x_fixed_fb.toml"
         }
         $env:ESP32OS_FIXED_FRAMEBUFFER = '1'
         $env:ESP32OS_PSRAM_ADDRESSES = '1'
@@ -312,20 +324,32 @@ if ($Board -eq 'waveshare-lcd-x') {
 } else {
     Remove-Item Env:ESP_IDF_SYS_EXTRA_COMPONENTS_FILE -ErrorAction SilentlyContinue
 }
+if ($isoliert) {
+    New-Item -ItemType Directory -Force $eo | Out-Null
+    $components = (Get-Content -Raw $env:ESP_IDF_SYS_EXTRA_COMPONENTS_FILE).Replace('O:', $bauRepo)
+    if ($FixedFramebuffers) {
+        $components = $components.Replace('C:\p4fx1c', $fbOverrides).Replace('C:\p4fxc', $fbOverrides)
+    }
+    $env:ESP_IDF_SYS_EXTRA_COMPONENTS_FILE = "$eo\extra-components.toml"
+    if (-not (Test-Path $env:ESP_IDF_SYS_EXTRA_COMPONENTS_FILE) -or
+        [IO.File]::ReadAllText($env:ESP_IDF_SYS_EXTRA_COMPONENTS_FILE) -ne $components) {
+        [IO.File]::WriteAllText($env:ESP_IDF_SYS_EXTRA_COMPONENTS_FILE, $components)
+    }
+}
 $env:CARGO_TARGET_DIR = $eo
 if ($Board -eq 'waveshare-lcd-x') {
     # esp-idf-sys writes its dependency lock in PROJECT_DIR (= workspace).
     # Keep the LCD-X lock separate from the existing boards' lock.
-    $env:CARGO_WORKSPACE_DIR = if ($ChipRevision -eq 'rev3_x') { 'O:\esp32\firmware\target\lcd-x-v3-project' } else { 'O:\esp32\firmware\target\lcd-x-project' }
+    $env:CARGO_WORKSPACE_DIR = "$eo\project"
     New-Item -ItemType Directory -Force $env:CARGO_WORKSPACE_DIR | Out-Null
     # immer dieselben Fassungen der Komponenten
     $sperre = "$env:CARGO_WORKSPACE_DIR\components_esp32p4.lock"
-    $soll = 'O:\esp32\firmware\components_lcd_x.lock'
+    $soll = "$bauFirmware\components_lcd_x.lock"
     # (nur bei anderem Inhalt: eine neue Datei liesse ESP-IDF ganz neu bauen)
     $inhalt = { param($p) if (Test-Path $p) { (Get-Content -Raw $p) -replace "`r", '' } }
     if ((& $inhalt $sperre) -ne (& $inhalt $soll)) { Copy-Item $soll $sperre -Force }
 } else {
-    $env:CARGO_WORKSPACE_DIR = 'O:\esp32\firmware'
+    $env:CARGO_WORKSPACE_DIR = $bauFirmware
 }
 # Zwischenspeicher des Komponenten-Managers mit kurzem Pfad: esp_hosted
 # enthält Beispiele mit sehr tiefen Ordnern (Windows-Grenze 260 Zeichen).
@@ -382,20 +406,35 @@ if ($Nur -eq 'factory') { $Nur = 'esp32os' }
 if ($Bin -ne 'pudding-p4') { $programme = @($programme[0]) }
 elseif ($Nur -ne 'alle') { $programme = @($programme | Where-Object { $_.Name -eq $Nur }) }
 
-Push-Location O:\esp32\firmware
+$oldNsSource = $env:NETSURF_QUELLEN
+Push-Location $bauFirmware
 try {
     # Gekürzte lokale Kopien von Registry-Komponenten (esp_hosted, siehe
     # komponenten\esp32os\idf_component.yml): feste Version, SHA-256 geprüft.
     python werkzeuge\komponenten_holen.py
     if ($LASTEXITCODE -ne 0) { throw 'Komponenten holen fehlgeschlagen' }
+    if ($isoliert) {
+        $nsSource = if ($env:NETSURF_QUELLEN) { $env:NETSURF_QUELLEN } else { 'C:\ns\3.11' }
+        python werkzeuge\isolated_netsurf.py $nsSource "$eo\ns"
+        if ($LASTEXITCODE -ne 0) { throw 'Isolated NetSurf preparation failed' }
+        $env:NETSURF_QUELLEN = "$eo\ns\3.11"
+        $oldListOnly = $env:NETSURF_LIST_ONLY
+        try {
+            $env:NETSURF_LIST_ONLY = '1'
+            cargo build --manifest-path "$bauRepo\esp32\Cargo.toml" -p netsurf --target x86_64-pc-windows-msvc --target-dir "$eo\nshost"
+            if ($LASTEXITCODE -ne 0) { throw 'Isolated NetSurf source-list generation failed' }
+        } finally {
+            $env:NETSURF_LIST_ONLY = $oldListOnly
+        }
+    }
     # esp-idf-sys bemerkt Änderungen am C-Code der Komponenten (Doom, Quake)
     # nicht: dann sdkconfig.defaults anfassen – ESP-IDF baut neu (nur Geändertes).
     $stempel = "$eo\doom_c.stamp"
     New-Item -ItemType Directory -Force $eo | Out-Null
     # (auch die angepasste esp_hosted-Kopie unter C:\ec, siehe komponenten_holen.py)
-    $neuste = Get-ChildItem O:\esp32\doom\doomgeneric, O:\esp32\quake\quakegeneric, O:\esp32\firmware\komponenten, O:\esp32\kolibri\kolibri_c, O:\esp32\kolibri\c, O:\esp32\kolibri\include, O:\esp32\netsurf\c, C:\ec\v3.1.0 -File -Recurse | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    $neuste = Get-ChildItem "$bauRepo\esp32\doom\doomgeneric", "$bauRepo\esp32\quake\quakegeneric", "$bauFirmware\komponenten", "$bauRepo\esp32\kolibri\kolibri_c", "$bauRepo\esp32\kolibri\c", "$bauRepo\esp32\kolibri\include", "$bauRepo\esp32\netsurf\c", C:\ec\v3.1.0 -File -Recurse | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if (-not (Test-Path $stempel) -or $neuste.LastWriteTime -gt (Get-Item $stempel).LastWriteTime) {
-        (Get-Item O:\esp32\firmware\sdkconfig.defaults).LastWriteTime = Get-Date
+        (Get-Item "$bauFirmware\sdkconfig.defaults").LastWriteTime = Get-Date
         New-Item -ItemType File -Force $stempel | Out-Null
     }
     $elf = "$eo\riscv32imafc-esp-espidf\release\$Bin"
@@ -487,5 +526,6 @@ try {
         Get-Content $log
     }
 } finally {
+    if ($isoliert) { $env:NETSURF_QUELLEN = $oldNsSource }
     Pop-Location
 }

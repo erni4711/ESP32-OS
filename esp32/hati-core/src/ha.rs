@@ -575,8 +575,8 @@ fn command_service(entity_id: &str, command: &Command) -> Result<&'static str, P
     let domain = entity_id.split_once('.').map(|(domain, _)| domain).ok_or(ProtocolError::InvalidEntity)?;
     Ok(match command {
         Command::SceneRun if matches!(domain, "scene" | "script") => "turn_on",
-        Command::Light(LightCommand::TurnOn) if matches!(domain, "light" | "switch") => "turn_on",
-        Command::Light(LightCommand::TurnOff) if matches!(domain, "light" | "switch") => "turn_off",
+        Command::Light(LightCommand::TurnOn) if matches!(domain, "light" | "switch" | "input_boolean") => "turn_on",
+        Command::Light(LightCommand::TurnOff) if matches!(domain, "light" | "switch" | "input_boolean") => "turn_off",
         Command::Light(LightCommand::Brightness(value)) if domain == "light" && (1..=100).contains(value) => "turn_on",
         Command::Light(LightCommand::ColorTemperature(value)) if domain == "light" && *value > 0 => "turn_on",
         Command::Light(LightCommand::Rgb(_, _, _)) if domain == "light" => "turn_on",
@@ -643,6 +643,28 @@ pub fn service_message(id: u64, entity_id: &str, command: impl Into<Command>) ->
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn boolean_helpers_use_their_own_on_off_services_only() {
+        for (command, service) in [(LightCommand::TurnOn, "turn_on"), (LightCommand::TurnOff, "turn_off")] {
+            let message: Value = serde_json::from_str(
+                &service_message(4, "input_boolean.guest_mode", command).unwrap()
+            ).unwrap();
+            assert_eq!(message["domain"], "input_boolean");
+            assert_eq!(message["service"], service);
+            assert_eq!(message["service_data"], json!({"entity_id":"input_boolean.guest_mode"}));
+        }
+        for command in [LightCommand::Brightness(50), LightCommand::ColorTemperature(4000), LightCommand::Rgb(1, 2, 3)] {
+            assert_eq!(
+                service_message(4, "input_boolean.guest_mode", command),
+                Err(ProtocolError::InvalidCommand)
+            );
+        }
+        assert_eq!(
+            service_message(4, "binary_sensor.door", LightCommand::TurnOn),
+            Err(ProtocolError::InvalidCommand)
+        );
+    }
 
     #[test]
     fn climate_command_numbers_match_json_float_semantics() {

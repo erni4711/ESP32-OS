@@ -457,6 +457,7 @@ fn main() {
     // the list: `NETSURF_LIST_ONLY=1 cargo build -p netsurf`
     println!("cargo:rerun-if-env-changed=NETSURF_LIST_ONLY");
     if std::env::var_os("NETSURF_LIST_ONLY").is_some() {
+        ressourcen_liste(&q);
         return;
     }
 

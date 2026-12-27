@@ -298,7 +298,11 @@ fn serve_sessions(app: &App<'_>, ipc: &Ipc<'_>, first: IpcMessage, kind: UiKind,
             return Ok(());
         }
     };
-    let lvgl = match Lvgl::new_direct(app, title, 0) {
+    #[cfg(feature = "strip-renderer")]
+    let renderer = Lvgl::new(app, title, 0);
+    #[cfg(not(feature = "strip-renderer"))]
+    let renderer = Lvgl::new_direct(app, title, 0);
+    let lvgl = match renderer {
         Ok(lvgl) => lvgl,
         Err(error) => {
             if process.close_window().is_err() {

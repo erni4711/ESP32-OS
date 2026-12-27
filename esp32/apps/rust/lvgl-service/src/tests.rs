@@ -35,6 +35,7 @@ struct Mock {
     window_closes: u32,
     close_status: i32,
     create_status: i32,
+    direct_creates: usize,
     expire_update_on_render: bool,
     update_timed_out: bool,
     render_calls: usize,
@@ -74,6 +75,7 @@ static MOCK: Mutex<Mock> = Mutex::new(Mock {
     window_closes: 0,
     close_status: 0,
     create_status: 0,
+    direct_creates: 0,
     expire_update_on_render: false,
     update_timed_out: false,
     render_calls: 0,
@@ -282,6 +284,7 @@ unsafe extern "C" fn esp32os_lvgl_create_direct(
     buffer_lines: u32,
     output: *mut *mut c_void,
 ) -> i32 {
+    MOCK.lock().unwrap().direct_creates += 1;
     unsafe { esp32os_lvgl_create(api, title, title_len, buffer_lines, output) }
 }
 #[unsafe(no_mangle)]
@@ -625,6 +628,7 @@ fn dart_initial_update_is_acknowledged_before_a_slow_first_render() {
     MOCK.lock().unwrap().messages.extend([message(1, 2, &update), message(1, 3, &close)]);
     serve_sessions(&app, &ipc, message(1, 1, &open).0, UiKind::Dart, "Dart").unwrap();
     let mock = MOCK.lock().unwrap();
+    assert_eq!(mock.direct_creates, usize::from(!cfg!(feature = "strip-renderer")));
     assert!(!mock.update_timed_out, "initial update timed out during the first render");
     assert!(mock.replies.contains(&(1, 2, 0)));
     drop(mock);

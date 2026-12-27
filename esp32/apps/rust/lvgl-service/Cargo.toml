@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 
+[features]
+default = ["strip-renderer"]
+strip-renderer = []
+
 [dependencies]
 esp32os-app = { path = "../esp32os-app" }
 esp32os-lvgl = { path = "../lvgl-sdk", features = ["compact", "hatidart-ui"] }

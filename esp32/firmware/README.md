@@ -150,20 +150,24 @@ the other figures. No per-task heap tracking is enabled by this report.
 
 ### Experimental fixed LCD-X framebuffers
 
-`-FixedFramebuffers` is a build-only experiment for the LCD-X rev1.3 with
+`-FixedFramebuffers` is a build-only experiment for LCD-X rev1.3 and rev3.x with
 32 MiB PSRAM. It reserves physical offsets `0x01C00000–0x02000000` before
 heap registration and maps them to `0x4BC00000–0x4C000000`. Two 2 MiB slots
 each hold a 2,048,000-byte framebuffer; the remaining 48 KiB per slot is
 reserved padding. XIP remains at the beginning of PSRAM.
 On the rev1.3 LCD-X, the MMU mappings, heap boundary, screenshot and physical
 display have been checked with this experimental layout.
+The rev3.x build uses the same PSRAM address window and retains the runtime
+layout checks; its fixed-framebuffer display operation still needs hardware
+verification.
 This is a static boot-time mapping, not a runtime swap of fixed scanout/drawing
 addresses. Such a swap would also need synchronized cache/MMU updates on both
 cores and coordinated LCD DMA ownership. Ordinary heap framebuffer pages must
 not be remapped: they are not isolated, page-aligned slots.
 
 The option prepares isolated ESP-IDF 5.5.5 component overrides in
-`C:\p4fxc`, refusing to overwrite differing existing files. It aborts on an
+the profile's `C:\e<hash>\fixed` directory, refusing to overwrite differing
+existing files. It aborts on an
 unexpected PSRAM layout and does not automatically flash a device. For the
 HATi configuration used on the test device:
 
@@ -172,6 +176,17 @@ $env:ESP32OS_NATIVE_LCD_X = '1'
 $env:ESP32OS_DIRECT_LCD_X = '1'
 .\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -ChipRevision rev1_3 -Nur esp32os -HatiPreview -HatiLayout12M -NativeApps -HatiEapps -HatiEappHttps -HatiEappWebSocket -HatiEappStreamHttp -FixedFramebuffers -NurBauen
 ```
+
+Use `-ChipRevision rev3_x` for LCD-X rev3.2. Both profiles remain build-only.
+LCD-X builds use the current checkout directly, leaving `O:` untouched.
+A short, checkout/profile-keyed `C:\e<hash>` directory isolates firmware output,
+the IDF project and overrides,
+and generated NetSurf metadata. Prepared upstream NetSurf sources are copied
+from `NETSURF_QUELLEN` (default `C:\ns\3.11`); the shared originals are not modified.
+Initialize missing upstream sources with
+`python esp32\netsurf\werkzeuge\quellen_holen.py` before building.
+Checkout paths containing `%` or apostrophes still require `O:` to map to that
+checkout, as with the other boards.
 
 In this build, `display_pixels` is outside the registered heap and is not
 subtracted from `heap_other_est`; `nonheap` includes the 4 MiB reservation.
@@ -240,11 +255,13 @@ LCD-X with a v3.x chip; this uses a separate build directory and does not
 change the default profile.
 LCD-X uses two RGB565 scanout framebuffers (4,096,000 bytes at 800 by 1280),
 saving 2,048,000 bytes compared with three buffers. Other boards retain three.
-LCD-X reserves a fixed 6 MiB program pool when the existing system-memory
+LCD-X reserves a fixed 10 MiB program pool when the existing system-memory
 reserve permits it. Further program allocations use the existing system-heap
 fallback, retaining its 2 MiB safety reserve. Other boards keep their existing
-pool sizing. Compared with the previous 8 MiB pool, this leaves an additional
-2 MiB of PSRAM outside the pool. Native EApps using NativeGlobalHeap, when
+pool sizing. Compared with the previous 6 MiB pool, this moves 4 MiB of PSRAM
+from the system heap into the program pool. If the largest free PSRAM block
+cannot accommodate the 10 MiB pool plus the existing reserves, startup logs
+a warning and continues without a pool. Native EApps using NativeGlobalHeap, when
 enabled, still allocate outside it.
 Native EApps can select private heap/main-stack reservations through optional
 package metadata; legacy packages keep 512/64 KiB. See the
@@ -456,12 +473,13 @@ name and ID, including unnamed folder slots. Clock controls cover time/date form
 alignment, font sizes, weekday, shadow and battery; text tiles include a size
 selector. The preview approximates font sizes, and its automatic clock format uses
 24-hour time and DD.MM.YYYY. Weather, media and WLED tiles also expose
-their Home Assistant entity ID. Switch/light tiles offer a **Home Assistant
-switch or light** dropdown containing `switch.*` and `light.*` entities, with
+their Home Assistant entity ID. Switch tiles offer a **Home Assistant
+switch, light or boolean helper** dropdown containing `switch.*`, `light.*`
+and `input_boolean.*` entities, with
 **Refresh entities** to reload it. This requires updated Gallery-enabled HATi
 Services alongside the updated Admin EApp. Discovery uses Services' existing
 Home Assistant WebSocket and temporarily holds the Gallery lease; it returns
-up to 512 switch/light entity IDs and their display-only `friendly_name`, without
+up to 512 switch/light/boolean-helper entity IDs and their display-only `friendly_name`, without
 exposing states or other attributes. Switch/light, climate and camera dropdowns display
 friendly names alphabetically, fall back to IDs when names are unavailable, and
 disambiguate duplicate names with IDs. Only the entity ID is stored in the tile.
@@ -470,6 +488,10 @@ connection failures and unavailable Services are reported explicitly. The
 configured entity remains selectable if missing from Home Assistant. Loading
 or refreshing the list does not change the tile; select an entity, apply the
 tile and save the grid to persist the choice.
+Boolean helpers use the existing Switch tile type and live on/off display.
+Panel sends `input_boolean.turn_on` or `input_boolean.turn_off`; brightness
+and color commands remain restricted to lights. Update Admin, Services and
+Panel together to enable helper discovery, selection and control.
 Climate tiles likewise offer a **Home Assistant climate entity** dropdown with
 **Refresh entities**, limited to 512 `climate.*` entities and using the same
 connection, display-name and ID-storage behavior.

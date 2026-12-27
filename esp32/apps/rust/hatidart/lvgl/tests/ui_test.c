@@ -98,6 +98,10 @@ static void test_display(int32_t width, int32_t height, const char *image)
     render();
     check_bounds(ui->root, width, height);
     assert(flush_count > 0);
+    flush_count = flushed_pixels = 0;
+    assert(hatidart_ui_update(ui, &state) == 0);
+    render();
+    assert(flush_count == 0 && flushed_pixels == 0);
     lv_mem_monitor_t memory;
     lv_mem_monitor(&memory);
     assert(memory.free_size > 0);

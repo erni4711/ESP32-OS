@@ -289,7 +289,7 @@ test("switch editor validates controllable entities", () => {
   selectTile();
   assert.equal(readTileFields().entity_id, "light.room");
   elements.get("tile-entity").value = "sensor.room";
-  assert.throws(() => readTileFields(), /switch or light/);
+  assert.throws(() => readTileFields(), /switch, light or boolean helper/);
 });
 
 test("scene editor reads legacy scene aliases, preserves unknown fields and validates entities", () => {
@@ -600,6 +600,28 @@ test("switch tiles select HA switches or lights without changing legacy or unkno
     .every(r => r.options.method === "PUT" && r.options.headers.get("X-HATi-Admin") === "1"));
 });
 
+test("switch tiles discover and save boolean helpers", async () => {
+  const { elements, requests } = await adminPage(false, {
+    tiles: { 0: '[{"type":5,"switch_entity":"switch.missing","future":18446744073709551616}]' },
+    gallery: async request => ({ body: request.action === "start" ? { token: 7 } : {
+      pending: false, entities: ["switch.fan", "light.kitchen", "input_boolean.guest_mode"],
+      names: ["Fan", "Kitchen", "Guest mode"]
+    } })
+  });
+  const select = elements.get("tile-switch");
+  const helper = select.options.find(option => option.value === "input_boolean.guest_mode");
+  assert.ok(helper, "Boolean helper must be available in the switch picker");
+  assert.equal(helper.textContent, "Guest mode");
+  select.value = "input_boolean.guest_mode";
+  select.events.change();
+  elements.get("apply-tile").events.click();
+  await elements.get("save-tiles").events.click();
+  const saved = requests.find(r => r.url === "/admin/tiles?folder=0" && r.options.method === "PUT");
+  assert.equal(JSON.parse(saved.options.body)[0].entity_id, "input_boolean.guest_mode");
+  assert.equal(JSON.parse(saved.options.body)[0].switch_entity, "switch.missing");
+  assert.match(saved.options.body, /"future":18446744073709551616/);
+});
+
 test("entity pickers show friendly names safely, distinguish duplicates and save only IDs", async () => {
   const { elements } = await adminPage(false, {
     tiles: { 0: '[{"type":5,"entity_id":"switch.missing","future":18446744073709551616}]' },
@@ -721,7 +743,7 @@ test("switch discovery errors can be retried, invalid domains are rejected, and 
   mode = "empty";
   elements.get("refresh-switches").events.click();
   await flushGallery();
-  assert.equal(elements.get("switch-status").textContent, "No switches and lights found.");
+  assert.equal(elements.get("switch-status").textContent, "No switches, lights and boolean helpers found.");
   assert.equal(elements.get("tile-switch").value, "switch.fan");
   assert.equal(elements.get("save-tiles").disabled, true);
 });

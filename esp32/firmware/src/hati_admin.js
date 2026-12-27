@@ -917,8 +917,8 @@
           fields.entity_id = unchangedExtra ? initialFields.entity_id : enteredEntity.trim();
           if (!unchangedExtra && (fields.entity_id.length > 255 || !/^[a-z0-9_]+\.[a-z0-9_]+$/.test(fields.entity_id)))
             throw new Error("Enter a valid Home Assistant entity ID.");
-          if (fields.type === 5 && !/^(switch|light)\./.test(fields.entity_id))
-            throw new Error("Switch tiles require a switch or light entity.");
+          if (fields.type === 5 && !/^(switch|light|input_boolean)\./.test(fields.entity_id))
+            throw new Error("Switch tiles require a switch, light or boolean helper entity.");
           if (fields.type === 2 && !/^(scene|script)\./.test(fields.entity_id))
             throw new Error("Scene tiles require a scene or script entity.");
           if (fields.type === 17 && !/^climate\./.test(fields.entity_id))

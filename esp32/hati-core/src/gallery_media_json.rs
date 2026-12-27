@@ -374,9 +374,9 @@ pub fn cameras<I: Input>(input: &mut I, expected_id: u64) -> Result<Vec<EntityCh
     entity_ids(input, expected_id, &["camera."], crate::gallery::MAX_CAMERAS)
 }
 
-/// Extract only switch/light IDs and friendly names; other attributes stay in Services.
+/// Extract switch/light/boolean-helper IDs and friendly names; other attributes stay in Services.
 pub fn switches<I: Input>(input: &mut I, expected_id: u64) -> Result<Vec<EntityChoice>, Error<I::Error, ()>> {
-    entity_ids(input, expected_id, &["switch.", "light."], crate::gallery::MAX_SWITCHES)
+    entity_ids(input, expected_id, &["switch.", "light.", "input_boolean."], crate::gallery::MAX_SWITCHES)
 }
 
 pub fn climates<I: Input>(input: &mut I, expected_id: u64) -> Result<Vec<EntityChoice>, Error<I::Error, ()>> {
@@ -732,6 +732,23 @@ mod tests {
         assert_eq!(entries[0].id, "switch.long");
         assert!(!entries[0].name.is_empty() && entries[0].name.len() <= 128);
         assert!(entries[0].name.chars().all(|character| character == '\u{e4}'));
+    }
+
+    #[test]
+    fn switch_catalog_includes_boolean_helpers_but_not_binary_sensors() {
+        let data = br#"{"id":42,"type":"result","success":true,"result":[{"entity_id":"switch.fan"},{"entity_id":"light.kitchen"},{"entity_id":"input_boolean.guest_mode","attributes":{"friendly_name":"Guest mode","private":"secret"}},{"entity_id":"binary_sensor.door"},{"entity_id":"input_boolean_bad.helper"}]}"#;
+        for chunk in [1, 7, 512] {
+            let entries = switches(&mut input(data, chunk), 42).unwrap();
+            assert_eq!(
+                entries.iter().map(|entity| entity.id.as_str()).collect::<Vec<_>>(),
+                ["switch.fan", "light.kitchen", "input_boolean.guest_mode"]
+            );
+            assert_eq!(entries[2].name, "Guest mode");
+        }
+        assert_eq!(
+            switches(&mut input(br#"{"id":42,"type":"result","success":true,"result":[{"entity_id":"input_boolean.bad name"}]}"#, 7), 42),
+            Err(Error::Invalid)
+        );
     }
 
     #[test]
