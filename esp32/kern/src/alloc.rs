@@ -133,6 +133,17 @@ pub fn notbelegungen() -> usize {
     NOT_ANZ.load(Ordering::Acquire)
 }
 
+pub(crate) fn not_belegt(pid: u32) -> usize {
+    (0..MAX_NOT).filter_map(|i| {
+        let pointer = NOT_PTR[i].load(Ordering::Acquire);
+        if pointer == 0 || pointer == usize::MAX || NOT_PID[i].load(Ordering::Relaxed) != pid {
+            return None;
+        }
+        let size = NOT_GROESSE[i].load(Ordering::Relaxed);
+        (NOT_PTR[i].load(Ordering::Acquire) == pointer).then_some(size)
+    }).sum()
+}
+
 /// Heap des laufenden Programm-Fadens, falls nicht gerade Kern-Code läuft.
 fn programm_heap() -> Option<(&'static Heap, *mut crate::prozess::Faden)> {
     let pl = PL.load(Ordering::Acquire);
@@ -342,11 +353,16 @@ unsafe impl GlobalAlloc for KernAlloc {
             // das Programm wird bei der nächsten Systemfunktion beendet.
             // Für die Absturzmeldung (Extremtest X4): was scheiterte, bei
             // wie viel freiem Platz und welchem grössten Block.
+            let frei = h.groesse().saturating_sub(h.belegt());
+            let block = h.groesster_freier_block();
             VOLL_GROESSE.store(l.size(), Ordering::Relaxed);
-            VOLL_FREI.store(h.groesse().saturating_sub(h.belegt()), Ordering::Relaxed);
-            VOLL_BLOCK.store(h.groesster_freier_block(), Ordering::Relaxed);
+            VOLL_FREI.store(frei, Ordering::Relaxed);
+            VOLL_BLOCK.store(block, Ordering::Relaxed);
             // SAFETY: eigener Faden.
             let pid = unsafe {
+                if (*f).fehlbelegung.get().is_none() {
+                    (*f).fehlbelegung.set(Some((l.size(), frei, block)));
+                }
                 (*f).speicher_voll.set(true);
                 (*f).pid
             };

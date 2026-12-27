@@ -65,6 +65,11 @@ pub(crate) fn owns(owner: u32, pointer: *const u8, length: usize) -> bool {
         buffer.owner == owner && buffer.address == pointer as usize && buffer.length == length)
 }
 
+pub(crate) fn bytes(owner: u32) -> usize {
+    BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).iter()
+        .filter(|buffer| buffer.owner == owner).map(|buffer| buffer.length).sum()
+}
+
 pub(crate) fn process_end(owner: u32) {
     loop {
         let address = {

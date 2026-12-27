@@ -178,14 +178,30 @@ fn hati_eapps_desktop_pfad_sicherstellen(desktop_path: &str) -> Result<(), (&'st
     }
 }
 
+pub fn hati_eapps_desktop_starten() {
+    #[cfg(feature = "experimental-hati-eapps")]
+    {
+        let path = kern::argumente();
+        if path.is_empty() {
+            sys::debug_text("HATi Panel: missing desktop path");
+            return;
+        }
+        if let Err((stage, error)) = hati_eapps_desktop_pfad_sicherstellen(&path) {
+            sys::debug_text(&format!("HATi Panel: {stage} failed ({error})"));
+            melden("HATi Panel", &format!("{stage} failed ({error}); see log"));
+        }
+    }
+}
+
 fn native_desktop_starten(app: &crate::apps::DesktopApp) {
     #[cfg(feature = "experimental-hati-eapps")]
     {
         let name = app.path.rsplit('/').next().unwrap_or("");
         if name.eq_ignore_ascii_case("hati-desktop.eapp") {
-            if let Err((stage, error)) = hati_eapps_desktop_pfad_sicherstellen(&app.path) {
-                sys::debug_text(&format!("HATi Panel: {stage} failed ({error})"));
-                melden("HATi Panel", &format!("{stage} failed ({error}); see log"));
+            let result = kern::datei::starten("/sys/@hati-start", &app.path);
+            if result <= 0 {
+                sys::debug_text(&format!("HATi Panel: launcher failed ({result})"));
+                melden("HATi Panel", &format!("Launcher failed ({result}); see log"));
             }
             return;
         }
@@ -650,7 +666,9 @@ pub fn start() {
         starten("ersteinrichtung");
     } else {
         sys::debug_text("Ersteinrichtung: schon erledigt\n");
-        #[cfg(feature = "experimental-hati-eapps")]
+        #[cfg(feature = "experimental-hati-eapps-no-autostart")]
+        sys::debug_text("HATi autostart: disabled by firmware build\n");
+        #[cfg(all(feature = "experimental-hati-eapps", not(feature = "experimental-hati-eapps-no-autostart")))]
         match crate::konfig::hati_autostart_geprueft() {
             Ok(true) => {
                 sys::fenster_entfernen();
@@ -1184,6 +1202,21 @@ pub fn hintergrund_puffer(hg: &crate::konfig::Hintergrund, dunkel: bool, w: i32,
     )
 }
 
+/// Allocate the desktop wallpaper on demand outside @icon's arena. Decode
+/// temporaries are freed before return; the retained RGB565 buffer remains in
+/// the global heap until the replacement no longer owns it.
+fn hintergrund_global(
+    hg: &crate::konfig::Hintergrund, dunkel: bool, w: i32, h: i32,
+) -> Option<kern::grafik::Puffer> {
+    let pixels = (w.max(1) as usize).checked_mul(h.max(1) as usize)?;
+    let bytes = pixels.checked_mul(2)?;
+    let reserve = bytes.checked_mul(2)?;
+    if !sys::system_platz_fuer(reserve.checked_add(1024)?, reserve.checked_add(512 * 1024)?) {
+        return None;
+    }
+    Some(kern::kern_abschnitt(|| hintergrund_puffer(hg, dunkel, w, h)))
+}
+
 /// Z81: So wurde das Aussehen zuletzt aufgebaut (Hintergrund, dunkel?, Stil
 /// „KolibriOS“?).
 type Aufbau = (crate::konfig::Hintergrund, bool, bool);
@@ -1227,8 +1260,8 @@ pub fn aussehen_anwenden() {
 
 /// Hintergrund rechnen, als Kulisse hinlegen, Design und Stil umschalten,
 /// alles neu zeichnen lassen. `alt` = letzter Aufbau (spart das Rechnen);
-/// `ersatz` bekommt das Bild, wenn der Speicher fürs Glas nicht reicht.
-fn aussehen_aufbauen(alt: &mut Option<Aufbau>, ersatz: &mut Option<kern::grafik::Puffer>, w: i32, h: i32) {
+/// bei wenig globalem Speicher bleibt vorübergehend die Grundfarbe sichtbar.
+fn aussehen_aufbauen(alt: &mut Option<Aufbau>, w: i32, h: i32) {
     use crate::konfig::Hintergrund;
     let neu = (crate::konfig::hintergrund(), crate::konfig::dunkel_soll(), kern::thema::oldschool());
     // „Automatisch“ hat umgeschaltet: auch das weich (sonst läuft er schon)
@@ -1256,24 +1289,20 @@ fn aussehen_aufbauen(alt: &mut Option<Aufbau>, ersatz: &mut Option<kern::grafik:
         if !platz() {
             kern::glas::desktop_setzen(None);
         }
-        // das alte Ersatzbild zuerst weg: Mit ihm reicht der Heap des
-        // Schreibtischs nicht für ein eigenes Bild (900 KB entpackt)
-        *ersatz = None;
-        let p = hintergrund_puffer(&neu.0, neu.1, w, h);
+        let p = hintergrund_global(&neu.0, neu.1, w, h);
         // im System-Heap: die Kulisse gehört allen Programmen
-        let k = if platz() {
-            kern::kern_abschnitt(|| {
-                let mut px = Vec::new();
-                px.try_reserve_exact(p.px.len()).ok()?;
-                px.extend_from_slice(&p.px);
-                kern::glas::Kulisse::neu(kern::grafik::Puffer { w: p.w, h: p.h, px }, 0, 0, 18)
-            })
-        } else {
-            None
-        };
-        // ohne Glas bleibt wenigstens das Bild (im Heap des Schreibtischs);
-        // ein neuer Versuch folgt, sobald wieder Platz ist
-        *ersatz = k.is_none().then_some(p);
+        let k = if let Some(p) = &p {
+            if platz() {
+                kern::kern_abschnitt(|| {
+                    let mut px = Vec::new();
+                    px.try_reserve_exact(p.px.len()).ok()?;
+                    px.extend_from_slice(&p.px);
+                    kern::glas::Kulisse::neu(kern::grafik::Puffer { w: p.w, h: p.h, px }, 0, 0, 18)
+                })
+            } else {
+                None
+            }
+        } else { None };
         if k.is_none() {
             sys::debug_text("Hintergrund: zu wenig Speicher für das Glas\n");
         }
@@ -1290,20 +1319,17 @@ fn aussehen_aufbauen(alt: &mut Option<Aufbau>, ersatz: &mut Option<kern::grafik:
 }
 
 /// Vorerst nur das Hintergrundbild (siehe `davor` in `icon_main`).
-fn grund_zeichnen(w: i32, h: i32, ersatz: Option<&kern::grafik::Puffer>) {
+fn grund_zeichnen(w: i32, h: i32) {
     sys::neuzeichnen(1);
     sys::fenster((w - 1) as u32, (h - 1) as u32, 0x41_000000, 0, None);
-    grund_malen(w, h, kern::glas::desktop().as_deref(), ersatz);
+    grund_malen(w, h, kern::glas::desktop().as_deref());
     sys::neuzeichnen(2);
 }
 
-fn grund_malen(w: i32, h: i32, k: Option<&kern::glas::Kulisse>, ersatz: Option<&kern::grafik::Puffer>) {
+fn grund_malen(w: i32, h: i32, k: Option<&kern::glas::Kulisse>) {
     sys::malen(|z| match k {
         Some(k) => k.einsetzen(z, (0, 0, w, h), (0, 0)),
-        None => match ersatz {
-            Some(p) => z.puffer(p, 0, 0),
-            None => z.fuellen565(0, 0, w, h, kern::grafik::zu565(START_GRUND)),
-        },
+        None => z.fuellen565(0, 0, w, h, kern::grafik::zu565(START_GRUND)),
     });
 }
 
@@ -1390,7 +1416,6 @@ fn icon_zeichnen(
     stand: &crate::widgets::Stand,
     lage: &Lage,
     ordnen: Option<Griff>,
-    ersatz: Option<&kern::grafik::Puffer>,
     native: &[crate::apps::DesktopApp],
 ) -> bool {
     let t0 = sys::zeit_ns();
@@ -1400,7 +1425,7 @@ fn icon_zeichnen(
     let k = kulisse.as_deref();
     sys::neuzeichnen(1);
     sys::fenster((w - 1) as u32, (h - 1) as u32, 0x41_000000, 0, None);
-    grund_malen(w, h, k, ersatz);
+    grund_malen(w, h, k);
     // Z55: im Modus „Anordnen“ leere Zellen und Teile sanft hinterlegt, das
     // gezogene kräftig
     if let (Some(Griff { gezogen, hinein }), Lage::Frei(a)) = (ordnen, lage) {
@@ -1781,7 +1806,6 @@ pub fn icon() {
     let mut widgets_da = false;
     // Z55: Modus „Anordnen“
     let mut ordnen: Option<Ordnen> = None;
-    let mut ersatz: Option<kern::grafik::Puffer> = None;
     let mut native_generation = crate::apps::desktop_generation();
     let mut native = match crate::apps::desktop_apps() {
         Ok(apps) => apps,
@@ -1797,15 +1821,14 @@ pub fn icon() {
     OBEN.store(oben_fest, R);
     let zeichnen = |stand: &crate::widgets::Stand,
                     ordnen: &Option<Ordnen>,
-                    ersatz: &Option<kern::grafik::Puffer>,
                     native: &[crate::apps::DesktopApp]|
      -> bool {
             match ordnen {
                 Some(o) => {
                     let (l, griff) = ordnen_lage(o);
-                    icon_zeichnen(w, h, stand, &l, Some(griff), ersatz.as_ref(), native)
+                    icon_zeichnen(w, h, stand, &l, Some(griff), native)
                 }
-                None => icon_zeichnen(w, h, stand, &lage(h, stand), None, ersatz.as_ref(), native),
+                None => icon_zeichnen(w, h, stand, &lage(h, stand), None, native),
             }
         };
     // ein Schreiber aus einem früheren Leben des Schreibtischs endete mit ihm
@@ -1822,7 +1845,7 @@ pub fn icon() {
                     match crate::apps::desktop_apps() {
                         Ok(apps) => {
                             native = apps;
-                            widgets_da = zeichnen(&stand, &ordnen, &ersatz, &native);
+                            widgets_da = zeichnen(&stand, &ordnen, &native);
                         }
                         Err(error) => sys::debug_text(&format!("@icon: native app refresh failed: {error}")),
                     }
@@ -1841,19 +1864,19 @@ pub fn icon() {
                 if crate::konfig::dunkel_soll() != kern::dunkel::AN.load(R)
                     && !kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.frage_offen()))
                 {
-                    aussehen_aufbauen(&mut aufbau, &mut ersatz, w, h);
+                    aussehen_aufbauen(&mut aufbau, w, h);
                     continue;
                 }
                 // Glas fehlt: alle 5 s nachsehen, ob jetzt Platz ist
                 versuch = (versuch + 1) % 5;
-                if ersatz.is_some()
+                if kern::glas::desktop().is_none()
                     && versuch == 0
                     && sys::system_platz_fuer(
                         w as usize * h as usize * 2 + 1024,
                         w as usize * h as usize * 2 + 512 * 1024,
                     )
                 {
-                    aussehen_aufbauen(&mut aufbau, &mut ersatz, w, h);
+                    aussehen_aufbauen(&mut aufbau, w, h);
                     continue;
                 }
                 // Review Z51: auch ohne sichtbare Kachel prüfen (z. B. Wecker
@@ -1872,7 +1895,7 @@ pub fn icon() {
                             continue;
                         }
                         stand = s;
-                        widgets_da = zeichnen(&stand, &ordnen, &ersatz, &native);
+                        widgets_da = zeichnen(&stand, &ordnen, &native);
                         KACHELN.fetch_add(1, R);
                     }
                 }
@@ -1881,7 +1904,7 @@ pub fn icon() {
                 // geändertes Aussehen: umschalten, danach kommt das nächste
                 // Neuzeichnen (für alle Fenster)
                 if AUSSEHEN_NEU.swap(false, R) || aufbau.is_none() {
-                    aussehen_aufbauen(&mut aufbau, &mut ersatz, w, h);
+                    aussehen_aufbauen(&mut aufbau, w, h);
                     davor = !erst;
                     if !erst {
                         continue;
@@ -1891,7 +1914,7 @@ pub fn icon() {
                 // Schreibtisch rechnete gleichzeitig (0,8 s statt 0,2 s) und
                 // hielt es auf: vorerst nur das Bild, die Symbole danach
                 if core::mem::take(&mut davor) && ordnen.is_none() && sys::verdeckt() {
-                    grund_zeichnen(w, h, ersatz.as_ref());
+                    grund_zeichnen(w, h);
                     for _ in 0..80 {
                         if sys::andere_fertig() {
                             break;
@@ -1904,7 +1927,7 @@ pub fn icon() {
                     sys::maske(icon_maske());
                 }
                 stand = crate::widgets::stand();
-                widgets_da = zeichnen(&stand, &ordnen, &ersatz, &native);
+                widgets_da = zeichnen(&stand, &ordnen, &native);
                 if erst {
                     sys::fensterebene(2, u32::MAX, (-2i32) as u32);
                     erst = false;
@@ -1916,7 +1939,7 @@ pub fn icon() {
                 if ordnen.is_some() && k & 0xFF == 0 && (k >> 8) & 0xFF == 27 {
                     ordnen = None;
                     ordnen_beenden();
-                    widgets_da = zeichnen(&stand, &ordnen, &ersatz, &native);
+                    widgets_da = zeichnen(&stand, &ordnen, &native);
                 }
             }
             3 => {
@@ -1933,7 +1956,7 @@ pub fn icon() {
                         Some(1) => _ = crate::einstellungen::oeffnen("widgets"),
                         Some(2) => {
                             ordnen = Some(ordnen_beginnen(&stand));
-                            widgets_da = zeichnen(&stand, &ordnen, &ersatz, &native);
+                            widgets_da = zeichnen(&stand, &ordnen, &native);
                         }
                         _ => {}
                     }
@@ -2009,7 +2032,7 @@ pub fn icon() {
                     }
                 }
                 if ordnen.is_some() {
-                    widgets_da = zeichnen(&stand, &ordnen, &ersatz, &native);
+                    widgets_da = zeichnen(&stand, &ordnen, &native);
                 }
             }
             6 => {
@@ -2030,7 +2053,7 @@ pub fn icon() {
                     ordnen_beenden();
                 }
                 if neu || fertig {
-                    widgets_da = zeichnen(&stand, &ordnen, &ersatz, &native);
+                    widgets_da = zeichnen(&stand, &ordnen, &native);
                 }
             }
             _ => {}
@@ -2236,21 +2259,13 @@ pub fn waechter() {
             }
             _ => continue,
         };
-        // im Log (Extremtest-Auswertung zählt diese Zeilen); bei „Speicher
-        // voll“ dahinter, welche Rust-Belegung scheiterte
-        let genauer = match &ende {
-            kern::Ende::SpeicherVoll => kern::letzte_volle_belegung()
-                .map(|(g, f, b)| format!(" (Belegung {g} Byte, frei {} KB, grösster Block {} KB)", f / 1024, b / 1024))
-                .unwrap_or_default(),
-            _ => String::new(),
-        };
-        sys::debug_text(&format!("ABSTURZ: Programm {name}: {grund}{genauer}"));
+        sys::debug_text(&format!("ABSTURZ: Programm {name}: {grund}"));
         // „@fotos“ läuft unsichtbar unter der Sperre: nur ins Log (Z79)
-        if !matches!(name, "@meldung" | "@fotos") {
-            absturz_melden(name, &grund);
+        if !matches!(name.as_str(), "@meldung" | "@fotos") {
+            absturz_melden(&name, &grund);
         }
-        if DIENSTE.contains(&name) {
-            let _ = kern::starte_name(name);
+        if DIENSTE.contains(&name.as_str()) {
+            let _ = kern::starte_name(&name);
         }
     }
 }

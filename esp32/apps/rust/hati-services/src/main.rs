@@ -3515,6 +3515,17 @@ fn log_code(app: &App<'_>, message: &str, code: i32) -> Result<()> {
     app.log(core::str::from_utf8(&buffer.bytes[..buffer.length]).map_err(|_| Error::INVALID)?)
 }
 
+#[cfg(feature = "experimental-gallery")]
+fn log_gallery_failure(app: &App<'_>, gallery: &mut gallery_client::Gallery<'_>) -> Result<()> {
+    if let Some(detail) = gallery.take_fetch_failure() {
+        app.log(&alloc::format!(
+            "HATi Services: image fetch phase={} code={} http_status={:?} received_bytes={}",
+            detail.phase, detail.code, detail.http_status, detail.bytes
+        ))?;
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Watches {
     peers: [Option<u32>; 3],
@@ -3733,6 +3744,7 @@ impl<'a> HomeAssistant<'a> {
             #[cfg(feature = "experimental-gallery")]
             if let Err(code) = self.gallery.advance_entity_fetch() {
                 log_code(app, "Gallery entity metadata failed", code)?;
+                log_gallery_failure(app, &mut self.gallery)?;
             }
             #[cfg(feature = "experimental-gallery")]
             if self.gallery.fetch_resolved() {
@@ -4344,6 +4356,10 @@ fn run(app: &App<'_>, arguments: &str) -> Result<()> {
                     };
                     #[cfg(not(feature = "experimental-gallery"))]
                     let result: core::result::Result<usize, i32> = Err(Error::UNSUPPORTED.0);
+                    #[cfg(feature = "experimental-gallery")]
+                    if result.is_err() {
+                        log_gallery_failure(app, &mut ha.gallery)?;
+                    }
                     let (code, count) = match result {
                         Ok(count) => (0, count),
                         Err(code) => (code, 0),

@@ -26,6 +26,8 @@ waveshare-lcd-x = []
 hati = ["dep:serde_json", "dep:hati-core"]
 # Native HATi app launcher, storage and autostart.
 experimental-hati-eapps = ["hati"]
+# Keep native HATi apps available, but make boot autostart unavailable.
+experimental-hati-eapps-no-autostart = ["experimental-hati-eapps"]
 esphome-ota = ["kern/esphome-ota"]
 
 [dependencies]

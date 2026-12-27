@@ -32,7 +32,7 @@ pub const CAP_FRAME_COPY_BENCHMARK: u32 = 21;
 const MAX_IO: usize = 64 * 1024;
 const MAX_TEXT: usize = 4096;
 
-static RUNNER: crate::ProgrammEintrag =
+pub(crate) static RUNNER: crate::ProgrammEintrag =
     crate::ProgrammEintrag { name: "native-app", heap_kb: 512, stapel_kb: 64, start: programm };
 
 pub(crate) fn global_heap(entry: &crate::ProgrammEintrag) -> bool {
@@ -214,6 +214,30 @@ pub struct Rgb565InterfaceV2 {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Rgb565Blend {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub color: u32,
+    pub opacity: u32,
+    pub pixels: *const u8,
+    pub pixels_length: u32,
+    pub pixels_stride: u32,
+    pub mask: *const u8,
+    pub mask_length: u32,
+    pub mask_stride: u32,
+}
+
+#[repr(C)]
+pub struct Rgb565InterfaceV3 {
+    pub base: Rgb565InterfaceV2,
+    pub blend: unsafe extern "C" fn(*const Rgb565Blend) -> i32,
+}
+
+#[repr(C)]
 pub struct AudioInterface {
     pub version: u32,
     pub struct_size: u32,
@@ -237,6 +261,12 @@ pub struct PartialRedrawInterface {
     pub version: u32,
     pub struct_size: u32,
     pub begin: extern "C" fn() -> i32,
+}
+
+#[repr(C)]
+pub struct PartialRedrawInterfaceV2 {
+    pub base: PartialRedrawInterface,
+    pub set_timeout_ms: extern "C" fn(u32) -> i32,
 }
 
 #[repr(C)]
@@ -533,6 +563,17 @@ static RGB565_V2: Rgb565InterfaceV2 = Rgb565InterfaceV2 {
     },
     present: rgb565_present,
 };
+static RGB565_V3: Rgb565InterfaceV3 = Rgb565InterfaceV3 {
+    base: Rgb565InterfaceV2 {
+        base: Rgb565Interface {
+            version: 3,
+            struct_size: core::mem::size_of::<Rgb565InterfaceV3>() as u32,
+            draw: rgb565_draw,
+        },
+        present: rgb565_present,
+    },
+    blend: rgb565_blend,
+};
 static AUDIO: AudioInterface = AudioInterface {
     version: 2,
     struct_size: core::mem::size_of::<AudioInterface>() as u32,
@@ -559,6 +600,14 @@ static PARTIAL_REDRAW: PartialRedrawInterface = PartialRedrawInterface {
     version: 1,
     struct_size: core::mem::size_of::<PartialRedrawInterface>() as u32,
     begin: partial_redraw,
+};
+static PARTIAL_REDRAW_V2: PartialRedrawInterfaceV2 = PartialRedrawInterfaceV2 {
+    base: PartialRedrawInterface {
+        version: 2,
+        struct_size: core::mem::size_of::<PartialRedrawInterfaceV2>() as u32,
+        begin: partial_redraw,
+    },
+    set_timeout_ms: redraw_timeout,
 };
 static SINGLE_FRAMEBUFFER: SingleFramebufferInterface = SingleFramebufferInterface {
     version: 1,
@@ -858,7 +907,7 @@ extern "C" fn image_buffer_allocate(size: u32) -> *mut c_void {
         let Some(pid) = prozess::eigene_pid() else { return core::ptr::null_mut() };
         crate::native_image_buffer::allocate(pid, size as usize).cast()
     });
-    if pointer.is_null() { sys::debug_text("Native app: image buffer allocation failed"); }
+    if pointer.is_null() { prozess::speicher_fehler_loggen("image buffer", size as usize); }
     pointer
 }
 
@@ -895,6 +944,8 @@ const _: () = {
     assert!(core::mem::size_of::<DeviceInterface>() == 16);
     assert!(core::mem::size_of::<Rgb565Interface>() == 12);
     assert!(core::mem::size_of::<Rgb565InterfaceV2>() == 16);
+    assert!(core::mem::size_of::<Rgb565InterfaceV3>() == 20);
+    assert!(core::mem::size_of::<Rgb565Blend>() == 52);
     assert!(core::mem::size_of::<ProcessInterface>() == 20);
     assert!(core::mem::size_of::<ProcessInterfaceV2>() == 24);
     assert!(core::mem::size_of::<ClockInterfaceV2>() == 16);
@@ -938,7 +989,10 @@ fn read_image(path: &str) -> Result<Vec<u8>, i32> {
         return Err(INVALID_APP);
     }
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(size as usize).map_err(|_| -30)?;
+    bytes.try_reserve_exact(size as usize).map_err(|_| {
+        sys::debug_text("Native app: insufficient memory to read image");
+        -30
+    })?;
     bytes.resize(size as usize, 0);
     let (status, count) = datei::lesen(path, 0, &mut bytes);
     if status != datei::OK || count as usize != bytes.len() {
@@ -948,8 +1002,8 @@ fn read_image(path: &str) -> Result<Vec<u8>, i32> {
     Ok(bytes)
 }
 
-fn validate(bytes: &[u8], path: &str) -> Result<(), i32> {
-    Image::parse(bytes).map(|_| ()).map_err(|error| {
+fn validate(bytes: &[u8], path: &str) -> Result<crate::native_image::MemoryRequirements, i32> {
+    Image::parse(bytes).and_then(|_| crate::native_image::MemoryRequirements::parse(bytes)).map_err(|error| {
         sys::debug_text(&format!("Native app {path}: {error}"));
         INVALID_APP
     })
@@ -968,13 +1022,11 @@ pub fn starten(path: &str, arguments: &str) -> i32 {
         sys::debug_text("Native app: path and arguments exceed 256 characters");
         return INVALID_APP;
     }
-    let result = prozess::geschuetzt(|| {
+    let result = prozess::geschuetzt(|| prozess::kern_abschnitt(|| {
         let bytes = read_image(&path)?;
         validate(&bytes, &path)
-    });
-    if let Err(code) = result {
-        return code;
-    }
+    }));
+    let memory = match result { Ok(memory) => memory, Err(code) => return code };
     if !cfg!(all(target_os = "espidf", target_arch = "riscv32")) {
         sys::debug_text("Native app: execution requires an ESP32-P4 firmware build");
         return UNSUPPORTED;
@@ -984,11 +1036,21 @@ pub fn starten(path: &str, arguments: &str) -> i32 {
     if unsafe { esp32os_app_supported() } == 0 {
         return UNSUPPORTED;
     }
-    match prozess::starte_mit(&RUNNER, &request) {
+    match prozess::starte_mit_reservierung(&RUNNER, &request, memory) {
         Ok(pid) => pid as i32,
-        Err(crate::StartFehler::KeinSpeicher) => -30,
-        Err(crate::StartFehler::ZuVieleProgramme) => -32,
-        Err(_) => -31,
+        Err(error) => {
+            sys::debug_text(&format!(
+                "Native app {}: start failed ({error:?}), heap={} stack={} bytes, system_largest={} system_free={}",
+                anzeigename(&RUNNER, &request).unwrap_or(RUNNER.name),
+                memory.heap_kb() * 1024, memory.stack_kb() * 1024,
+                prozess::system_frei(), prozess::system_frei_gesamt()
+            ));
+            match error {
+                crate::StartFehler::KeinSpeicher => -30,
+                crate::StartFehler::ZuVieleProgramme => -32,
+                _ => -31,
+            }
+        }
     }
 }
 
@@ -1007,6 +1069,8 @@ pub fn executable_psram_bytes() -> usize {
 }
 
 impl Executable {
+    pub(crate) fn allocated_bytes(&self) -> usize { self.size.div_ceil(128) * 128 }
+
     #[cfg(any(test, all(target_os = "espidf", target_arch = "riscv32")))]
     fn new(pointer: usize, size: usize) -> Self {
         EXECUTABLE_PSRAM_BYTES.fetch_add(size.div_ceil(128) * 128, core::sync::atomic::Ordering::Relaxed);
@@ -1043,6 +1107,16 @@ fn programm() {
         let entry = prozess::geschuetzt(|| -> Result<usize, String> {
             let bytes = read_image(path).map_err(|code| format!("read failed ({code})"))?;
             let image = Image::parse(&bytes).map_err(|error| error.to_string())?;
+            let memory = crate::native_image::MemoryRequirements::parse(&bytes).map_err(|error| error.to_string())?;
+            if prozess::eigene_speichervorgabe() != Some((memory.heap_kb(), memory.stack_kb())) {
+                return Err("EApp memory metadata changed after launch validation".into());
+            }
+            prozess::kern_abschnitt(|| {
+                sys::debug_text(&format!(
+                    "EAPP-MEM start {path}: heap={} KiB stack={} KiB image={} bytes global={}",
+                    memory.heap_kb(), memory.stack_kb(), image.memory_size(), cfg!(feature = "native-global-heap")
+                ));
+            });
             // SAFETY: C helper returns aligned, byte-addressable executable RAM.
             let pointer = unsafe { esp32os_app_alloc(image.memory_size()) };
             if pointer.is_null() {
@@ -1067,6 +1141,11 @@ fn programm() {
         // SAFETY: validated RV32 ELF entry in executable memory; SDK ABI v1.
         let main: unsafe extern "C" fn(*const Api, *const u8, u32) -> i32 = unsafe { core::mem::transmute(entry) };
         let status = unsafe { main(&API, arguments.as_ptr(), arguments.len() as u32) };
+        prozess::kern_abschnitt(|| {
+            if let Some(info) = prozess::speicher_liste().into_iter().find(|p| Some(p.pid) == prozess::eigene_pid()) {
+                sys::debug_text(&format!("EAPP-MEM exit {}", info.speicher_diagnose()));
+            }
+        });
         if status != 0 {
             panic!("Native app {path} returned {status}");
         }
@@ -1139,6 +1218,16 @@ extern "C" fn redraw(begin: u32) -> i32 {
 extern "C" fn partial_redraw() -> i32 {
     if prozess::eigene_pid().is_none() { return invalid("partial redraw requires a process"); }
     sys::neuzeichnen(3);
+    0
+}
+
+extern "C" fn redraw_timeout(timeout_ms: u32) -> i32 {
+    if timeout_ms != 0 && !(100..=60_000).contains(&timeout_ms) {
+        return invalid("redraw timeout must be 0 or 100..60000 ms");
+    }
+    if !sys::redraw_limit_setzen(u64::from(timeout_ms) * 1_000_000) {
+        return invalid("redraw timeout requires a window");
+    }
     0
 }
 
@@ -1490,6 +1579,58 @@ unsafe extern "C" fn rgb565_draw(
     let position = (x as u32) << 16 | (y as u32 & 0xffff);
     sys::palettenbild(data, dimensions, position, 16, &[], 0);
     0
+}
+
+unsafe extern "C" fn rgb565_blend(request: *const Rgb565Blend) -> i32 {
+    if request.is_null() || !request.is_aligned() || prozess::eigene_pid().is_none() {
+        return invalid("invalid RGB565 blend request");
+    }
+    // SAFETY: native callers provide a readable request for this synchronous call.
+    let request = unsafe { *request };
+    if geometry(request.x, request.y, request.width, request.height).is_err()
+        || request.opacity > 255 || request.color > u16::MAX as u32
+        || request.pixels_length as usize > MAX_IO || request.mask_length as usize > MAX_IO
+    {
+        return invalid("invalid RGB565 blend dimensions or values");
+    }
+    let width = request.width as usize;
+    let height = request.height as usize;
+    let checked_buffer = |ptr: *const u8, length: u32, stride: u32, row: usize| {
+        !ptr.is_null() && (stride as usize) >= row &&
+            (height - 1).checked_mul(stride as usize).and_then(|n| n.checked_add(row))
+                .is_some_and(|required| required <= length as usize)
+    };
+    let quelle = match request.format {
+        0 if request.pixels.is_null() && request.pixels_length == 0 && request.pixels_stride == 0 =>
+            crate::grafik::Rgb565Quelle::Farbe(request.color as u16),
+        1 if checked_buffer(request.pixels, request.pixels_length, request.pixels_stride, width * 2) => {
+            // SAFETY: the caller keeps the validated image buffer alive until this call returns.
+            let pixels = unsafe { core::slice::from_raw_parts(request.pixels, request.pixels_length as usize) };
+            crate::grafik::Rgb565Quelle::Bild(pixels, request.pixels_stride as usize)
+        }
+        2 if checked_buffer(request.pixels, request.pixels_length, request.pixels_stride, width * 4) => {
+            // SAFETY: the caller keeps the validated image buffer alive until this call returns.
+            let pixels = unsafe { core::slice::from_raw_parts(request.pixels, request.pixels_length as usize) };
+            crate::grafik::Rgb565Quelle::Xrgb8888(pixels, request.pixels_stride as usize)
+        }
+        _ => return invalid("invalid RGB565 blend source"),
+    };
+    let mask = if request.mask.is_null() && request.mask_length == 0 && request.mask_stride == 0 {
+        None
+    } else if checked_buffer(request.mask, request.mask_length, request.mask_stride, width) {
+        // SAFETY: the caller keeps the validated mask buffer alive until this call returns.
+        Some((unsafe { core::slice::from_raw_parts(request.mask, request.mask_length as usize) },
+              request.mask_stride as usize))
+    } else {
+        return invalid("invalid RGB565 blend mask");
+    };
+    match sys::rgb565_mischen(request.x, request.y, width, height, quelle, mask, request.opacity as u8) {
+        Ok(()) => 0,
+        Err(error) => {
+            sys::debug_text(&format!("Native app: RGB565 blend failed ({error})"));
+            error
+        }
+    }
 }
 
 unsafe extern "C" fn rgb565_present(
@@ -1898,7 +2039,7 @@ extern "C" fn process_close_window() -> i32 {
 extern "C" fn alloc(size: u32) -> *mut c_void {
     let pointer = sys::speicher_holen(size as usize).cast::<c_void>();
     if pointer.is_null() {
-        sys::debug_text("Native app: allocation failed");
+        prozess::speicher_fehler_loggen("native allocation", size as usize);
     }
     pointer
 }
@@ -2279,10 +2420,12 @@ unsafe extern "C" fn get_interface(id: u32, version: u32, output: *mut *const c_
         (CAP_DEVICE, 1) => core::ptr::from_ref(&DEVICE).cast(),
         (CAP_RGB565, 1) => core::ptr::from_ref(&RGB565).cast(),
         (CAP_RGB565, 2) => core::ptr::from_ref(&RGB565_V2).cast(),
+        (CAP_RGB565, 3) => core::ptr::from_ref(&RGB565_V3).cast(),
         (CAP_AUDIO, 2) => core::ptr::from_ref(&AUDIO).cast(),
         (CAP_AUDIO, 3) => core::ptr::from_ref(&AUDIO_V3).cast(),
         (CAP_AUDIO, 4) => core::ptr::from_ref(&AUDIO_V4).cast(),
         (CAP_PARTIAL_REDRAW, 1) => core::ptr::from_ref(&PARTIAL_REDRAW).cast(),
+        (CAP_PARTIAL_REDRAW, 2) => core::ptr::from_ref(&PARTIAL_REDRAW_V2).cast(),
         (CAP_SINGLE_FRAMEBUFFER, 1) => core::ptr::from_ref(&SINGLE_FRAMEBUFFER).cast(),
         (CAP_IMAGE_BUFFER, 1) => core::ptr::from_ref(&IMAGE_BUFFER).cast(),
         (CAP_HARDWARE_JPEG, 1) if crate::native_jpeg::available() => core::ptr::from_ref(&HARDWARE_JPEG).cast(),

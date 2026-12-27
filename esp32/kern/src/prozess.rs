@@ -57,6 +57,7 @@ pub struct Faden {
     /// zwangsweise angehalten und nicht an `pruefe_ende` beendet.
     pub geschuetzt: AtomicU32,
     pub speicher_voll: Cell<bool>,
+    pub(crate) fehlbelegung: Cell<Option<(usize, usize, usize)>>,
     pub panik: RefCell<Option<String>>,
     /// Startfunktion bis zum Start des Fadens ([`faden_eintritt`]).
     start: Cell<Option<Start>>,
@@ -104,6 +105,8 @@ struct Prozess {
     basis: *mut u8,
     laenge: usize,
     heap: *const Heap,
+    heap_vorgabe: usize,
+    stapel_vorgabe: usize,
     #[cfg(feature = "native-global-heap")]
     global_heap: Option<crate::native_heap::Owned>,
     faeden: u32,
@@ -126,6 +129,7 @@ unsafe impl Send for Prozess {}
 struct FadenEintrag {
     tid: u32,
     griff: Option<usize>,
+    stapel: usize,
     beendet: bool,
     /// Kontext des Fadens (`*mut Faden`), für das Zwangsbeenden (läuft er
     /// gerade Kern-Code?).
@@ -145,6 +149,14 @@ pub struct ProzessInfo {
     pub heap_belegt: usize,
     pub heap_spitze: usize,
     pub heap_groesse: usize,
+    pub heap_vorgabe: usize,
+    pub stapel_vorgabe: usize,
+    pub stapel_groesse: usize,
+    pub stapel_spitze: Option<usize>,
+    pub abbild_groesse: usize,
+    pub bildpuffer_groesse: usize,
+    pub fenster_groesse: usize,
+    pub not_belegt: usize,
     pub endet: bool,
 }
 
@@ -153,13 +165,30 @@ impl ProzessInfo {
     pub fn anzeigename(&self) -> &str {
         self.anzeige_name.as_deref().unwrap_or(self.name)
     }
+
+    /// Attributable payload bytes from speicher_liste; liste omits external categories.
+    /// Stack allocations already belong to the heap.
+    pub fn ram_belegt(&self) -> usize {
+        self.heap_belegt + self.not_belegt + self.abbild_groesse + self.bildpuffer_groesse + self.fenster_groesse
+    }
+
+    pub fn speicher_diagnose(&self) -> String {
+        let stack_peak = self.stapel_spitze.map_or_else(|| "unavailable".into(), |n| n.to_string());
+        format!(
+            "{} pid={} bytes used={} arena={}/{} arena_peak={} heap_request={} stack_request={} \
+             stacks={} stack_peak={} image={} image_buffers={} windows={} spill={}",
+            self.anzeigename(), self.pid, self.ram_belegt(), self.heap_belegt, self.heap_groesse,
+            self.heap_spitze, self.heap_vorgabe, self.stapel_vorgabe, self.stapel_groesse, stack_peak,
+            self.abbild_groesse, self.bildpuffer_groesse, self.fenster_groesse, self.not_belegt
+        )
+    }
 }
 
 struct Kern {
     pl: &'static Plattform,
     programme: Mutex<&'static [ProgrammEintrag]>,
     prozesse: Mutex<Vec<Prozess>>,
-    protokoll: Mutex<Vec<(u32, &'static str, Ende)>>,
+    protokoll: Mutex<Vec<(u32, String, Ende)>>,
     /// Laufende Nummer des letzten Protokolleintrags / des zuletzt gemeldeten Absturzes.
     protokoll_nr: AtomicU32,
     gemeldet: AtomicU32,
@@ -480,6 +509,19 @@ pub fn starte(e: &'static ProgrammEintrag) -> Result<u32, StartFehler> {
 /// bis 1 s erneut versuchen – sonst scheiterte z. B. der PDF-Betrachter
 /// (8 MB) direkt nach dem Schliessen des Musikplayers.
 pub fn starte_mit(e: &'static ProgrammEintrag, argumente: &str) -> Result<u32, StartFehler> {
+    starte_mit_groessen(e, argumente, e.heap_kb, e.stapel_kb, true)
+}
+
+/// Start using validated EApp reservations, without substituting its runner.
+pub fn starte_mit_reservierung(
+    e: &'static ProgrammEintrag, argumente: &str, speicher: crate::native_image::MemoryRequirements,
+) -> Result<u32, StartFehler> {
+    starte_mit_groessen(e, argumente, speicher.heap_kb(), speicher.stack_kb(), false)
+}
+
+fn starte_mit_groessen(
+    e: &'static ProgrammEintrag, argumente: &str, heap_kb: usize, stapel_kb: usize, elastisch: bool,
+) -> Result<u32, StartFehler> {
     // M8: unter der Start-Reserve einmal aufräumen und erneut prüfen – nicht
     // 20-mal wiederholen (Review 27.11.: ~1 s blockiert, 21 Protokollzeilen)
     if !e.name.starts_with('@') && start_zu_knapp() {
@@ -493,7 +535,7 @@ pub fn starte_mit(e: &'static ProgrammEintrag, argumente: &str) -> Result<u32, S
         }
     }
     for i in 0..=20 {
-        match starte_mit_einmal(e, argumente, e.heap_kb) {
+        match starte_mit_einmal(e, argumente, heap_kb, stapel_kb) {
             Err(StartFehler::KeinSpeicher) => aufraeumen(),
             r => return r,
         }
@@ -507,13 +549,17 @@ pub fn starte_mit(e: &'static ProgrammEintrag, argumente: &str) -> Result<u32, S
         if i == 20 || (i >= 3 && !aufraeumen_ausstehend()) {
             // Z119: fertiges Glas und Symbole können im Pool liegen, wo der
             // Bereich des Programms fehlt
-            let laenge = bereich_laenge(e, e.heap_kb);
+            let laenge = bereich_laenge(heap_kb, stapel_kb);
             while crate::bereichspool::stand().is_some_and(|s| s.2 > 0 && s.1 < laenge) && crate::glas::speicher_schaffen() {}
-            match starte_mit_einmal(e, argumente, e.heap_kb) {
+            match starte_mit_einmal(e, argumente, heap_kb, stapel_kb) {
                 Err(StartFehler::KeinSpeicher) => {}
                 r => return r,
             }
-            return starte_kleiner(e, argumente).unwrap_or(Err(StartFehler::KeinSpeicher));
+            return if elastisch {
+                starte_kleiner(e, argumente).unwrap_or(Err(StartFehler::KeinSpeicher))
+            } else {
+                Err(StartFehler::KeinSpeicher)
+            };
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
@@ -544,7 +590,7 @@ fn starte_kleiner(e: &'static ProgrammEintrag, argumente: &str) -> Option<Result
     let min = e.heap_kb * 2 / 3;
     let mut kb = e.heap_kb - ELASTISCH_SCHRITT_KB;
     while kb >= min {
-        match starte_mit_einmal(e, argumente, kb) {
+        match starte_mit_einmal(e, argumente, kb, e.stapel_kb) {
             Err(StartFehler::KeinSpeicher) => kb -= ELASTISCH_SCHRITT_KB,
             r => {
                 if r.is_ok() {
@@ -568,20 +614,22 @@ pub const START_RESERVE: usize = 512 * 1024;
 const HEAP_RESERVE: usize = 256 * 1024;
 
 /// Bereich, den ein Programm mit `heap_kb` Heap braucht.
-fn bereich_laenge(e: &ProgrammEintrag, heap_kb: usize) -> usize {
-    (heap_kb + e.stapel_kb) * 1024 + MIN_BEREICH + 4096
+fn bereich_laenge(heap_kb: usize, stapel_kb: usize) -> usize {
+    (heap_kb + stapel_kb) * 1024 + MIN_BEREICH + 4096
 }
 
-fn starte_mit_einmal(e: &'static ProgrammEintrag, argumente: &str, heap_kb: usize) -> Result<u32, StartFehler> {
-    starte_mit_heapmodus(e, argumente, heap_kb, crate::native::global_heap(e))
+fn starte_mit_einmal(
+    e: &'static ProgrammEintrag, argumente: &str, heap_kb: usize, stapel_kb: usize,
+) -> Result<u32, StartFehler> {
+    starte_mit_heapmodus(e, argumente, heap_kb, stapel_kb, crate::native::global_heap(e))
 }
 
 fn starte_mit_heapmodus(
-    e: &'static ProgrammEintrag, argumente: &str, heap_kb: usize, global_heap: bool,
+    e: &'static ProgrammEintrag, argumente: &str, heap_kb: usize, stapel_kb: usize, global_heap: bool,
 ) -> Result<u32, StartFehler> {
     kern_abschnitt(|| {
         let k = kern();
-        let arena_kb = if global_heap { 0 } else { heap_kb + e.stapel_kb };
+        let arena_kb = if global_heap { 0 } else { heap_kb + stapel_kb };
         let laenge = arena_kb * 1024 + MIN_BEREICH + 4096;
         let basis = (k.pl.bereich_holen)(laenge);
         if basis.is_null() {
@@ -607,6 +655,8 @@ fn starte_mit_heapmodus(
             basis,
             laenge,
             heap,
+            heap_vorgabe: heap_kb * 1024,
+            stapel_vorgabe: stapel_kb * 1024,
             #[cfg(feature = "native-global-heap")]
             global_heap: global_heap.then(crate::native_heap::Owned::new),
             faeden: 0,
@@ -619,7 +669,7 @@ fn starte_mit_heapmodus(
             natives_abbild: None,
         });
         let start = e.start;
-        if starte_faden_fuer(pid, Some(pid), e.name, e.stapel_kb, Start::Programm(start)).is_none() {
+        if starte_faden_fuer(pid, Some(pid), e.name, stapel_kb, Start::Programm(start)).is_none() {
             let mut l = sperre(&k.prozesse);
             if let Some(i) = l.iter().position(|p| p.pid == pid) {
                 let p = l.remove(i);
@@ -711,7 +761,7 @@ fn starte_faden_fuer(pid: u32, tid: Option<u32>, name: &str, stapel_kb: usize, s
         p.faeden += 1;
         // Eintrag vor dem Task: endet der Faden, bevor sein Griff da ist,
         // wartet der Aufräumer auf den Griff.
-        p.faeden_liste.push(FadenEintrag { tid, griff: None, beendet: false, kontext: 0, zwang: false });
+        p.faeden_liste.push(FadenEintrag { tid, griff: None, stapel: stapel_kb * 1024, beendet: false, kontext: 0, zwang: false });
         #[cfg(feature = "native-global-heap")]
         let global_heap = p.global_heap.as_ref().map(|owner| std::sync::Arc::clone(owner));
         #[cfg(not(feature = "native-global-heap"))]
@@ -728,6 +778,7 @@ fn starte_faden_fuer(pid: u32, tid: Option<u32>, name: &str, stapel_kb: usize, s
         im_kern: AtomicU32::new(0),
         geschuetzt: AtomicU32::new(0),
         speicher_voll: Cell::new(false),
+        fehlbelegung: Cell::new(None),
         panik: RefCell::new(None),
         start: Cell::new(Some(start)),
         pinsel: RefCell::new(None),
@@ -808,6 +859,20 @@ fn faden_ende(grund: Ende) {
     kern_abschnitt(|| {
         // SAFETY: eigener Faden.
         let (pid, tid) = unsafe { ((*fd).pid, (*fd).tid) };
+        if grund == Ende::SpeicherVoll {
+            if let Some(info) = speicher_liste().into_iter().find(|p| p.pid == pid) {
+                // SAFETY: the context belongs to this thread until faden_ende returns.
+                let failed = unsafe { (*fd).fehlbelegung.get() };
+                let allocation = failed.map_or_else(
+                    || "allocation=unavailable".to_string(),
+                    |(request, free, largest)| format!("request={request} arena_free={free} arena_largest={largest}"),
+                );
+                crate::sys::debug_text(&format!(
+                    "MEM failure {} {allocation} system_largest={} system_free={}",
+                    info.speicher_diagnose(), system_frei(), system_frei_gesamt()
+                ));
+            }
+        }
         crate::fenster::mit_welt(|w| w.faden_weg(tid));
         crate::datei::faden_weg(tid);
         let mut l = sperre(&kern().prozesse);
@@ -1117,6 +1182,53 @@ pub(crate) fn eigener_global_heap() -> Option<&'static std::sync::Arc<crate::nat
 
 /// Laufende Programme.
 pub fn liste() -> Vec<ProzessInfo> {
+    liste_mit_stapel(false)
+}
+
+/// Detailed independently sampled memory counters; only diagnostic callers scan stacks.
+pub fn speicher_liste() -> Vec<ProzessInfo> {
+    let mut entries = liste_mit_stapel(true);
+    kern_abschnitt(|| {
+        let windows = crate::fenster::speicher_je_pid();
+        for entry in &mut entries {
+            entry.fenster_groesse = windows.iter().find(|w| w.0 == entry.pid).map_or(0, |w| w.1);
+            entry.bildpuffer_groesse = crate::native_image_buffer::bytes(entry.pid);
+            entry.not_belegt = crate::alloc::not_belegt(entry.pid);
+        }
+    });
+    entries
+}
+
+pub(crate) fn speicher_fehler_loggen(kind: &str, request: usize) {
+    kern_abschnitt(|| {
+        let Some(pid) = eigene_pid() else {
+            crate::sys::debug_text(&format!("MEM failure {kind} pid=unavailable request={request}"));
+            return;
+        };
+        if let Some(info) = speicher_liste().into_iter().find(|p| p.pid == pid) {
+            let heap = eigener_heap();
+            let free = heap.map_or(0, |h| h.groesse().saturating_sub(h.belegt()));
+            let largest = heap.map_or(0, |h| h.groesster_freier_block());
+            crate::sys::debug_text(&format!(
+                "MEM failure {kind} {} request={request} arena_free={free} arena_largest={largest} system_largest={} system_free={}",
+                info.speicher_diagnose(), system_frei(), system_frei_gesamt()
+            ));
+        } else {
+            crate::sys::debug_text(&format!("MEM failure {kind} pid={pid} request={request} process=unavailable"));
+        }
+    });
+}
+
+#[cfg(all(target_os = "espidf", target_arch = "riscv32"))]
+pub(crate) fn eigene_speichervorgabe() -> Option<(usize, usize)> {
+    let pid = eigene_pid()?;
+    kern_abschnitt(|| {
+        sperre(&kern().prozesse).iter().find(|p| p.pid == pid)
+            .map(|p| (p.heap_vorgabe / 1024, p.stapel_vorgabe / 1024))
+    })
+}
+
+fn liste_mit_stapel(messen: bool) -> Vec<ProzessInfo> {
     ins_programm(kern_abschnitt(|| {
         sperre(&kern().prozesse)
             .iter()
@@ -1135,6 +1247,17 @@ pub fn liste() -> Vec<ProzessInfo> {
                     heap_belegt: h.belegt().saturating_add(shared),
                     heap_spitze: h.spitze().saturating_add(peak),
                     heap_groesse: h.groesse().saturating_add(shared),
+                    heap_vorgabe: p.heap_vorgabe,
+                    stapel_vorgabe: p.stapel_vorgabe,
+                    stapel_groesse: p.faeden_liste.iter().map(|f| f.stapel).sum(),
+                    stapel_spitze: messen.then(|| p.faeden_liste.iter().try_fold(0usize, |sum, f| {
+                        let frei = (kern().pl.task_stapel_frei?)(f.griff?)?;
+                        Some(sum + f.stapel.saturating_sub(frei))
+                    })).flatten(),
+                    abbild_groesse: p.natives_abbild.as_ref().map_or(0, |image| image.allocated_bytes()),
+                    bildpuffer_groesse: 0,
+                    fenster_groesse: 0,
+                    not_belegt: 0,
                     endet: p.soll_enden || p.faeden == 0,
                 }
             })
@@ -1173,7 +1296,7 @@ pub(crate) fn nativer_status(pid: u32) -> i32 {
 
 /// Abstürze (Panik, Speicher voll) seit dem letzten Aufruf – für die
 /// Meldung der Shell (D12). (Name, Grund)
-pub fn neue_abstuerze() -> Vec<(&'static str, Ende)> {
+pub fn neue_abstuerze() -> Vec<(String, Ende)> {
     ins_programm(kern_abschnitt(|| {
         let k = kern();
         // Zähler unter der Protokollsperre lesen (aufraeumen erhöht ihn dort)
@@ -1185,7 +1308,7 @@ pub fn neue_abstuerze() -> Vec<(&'static str, Ende)> {
             .rev()
             .take(neu.min(prot.len()))
             .filter(|(_, _, e)| matches!(e, Ende::Absturz(_) | Ende::SpeicherVoll))
-            .map(|(_, n, e)| (*n, e.clone()))
+            .map(|(_, n, e)| (n.clone(), e.clone()))
             .collect()
     }))
 }
@@ -1280,7 +1403,7 @@ pub fn aufraeumen() {
             if prot.len() >= 256 {
                 prot.remove(0);
             }
-            prot.push((p.pid, p.name, p.ende.unwrap_or(Ende::Normal)));
+            prot.push((p.pid, p.anzeige_name.take().unwrap_or_else(|| p.name.to_owned()), p.ende.unwrap_or(Ende::Normal)));
             k.protokoll_nr.fetch_add(1, Ordering::AcqRel);
             drop(prot);
         }
@@ -1289,6 +1412,53 @@ pub fn aufraeumen() {
         }
         sperre(&k.frei_spaeter).extend(neu_frei);
     });
+}
+
+#[cfg(test)]
+mod display_name_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    static RELEASE: AtomicBool = AtomicBool::new(false);
+    static ENTRY: ProgrammEintrag = ProgrammEintrag {
+        name: "native-app", heap_kb: 64, stapel_kb: 64, start: crash,
+    };
+
+    fn crash() {
+        while !RELEASE.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("test crash");
+    }
+
+    #[test]
+    fn eapp_names_survive_process_cleanup_and_do_not_include_arguments() {
+        crate::init(&crate::PC, &[]);
+        RELEASE.store(false, Ordering::Release);
+        let requests = ["/sys/apps/alpha.eapp\0private-one", "/sd/apps/beta.eapp\0private-two"];
+        let pids: Vec<_> = requests.iter().map(|request| {
+            let pid = starte_mit(&ENTRY, request).unwrap();
+            let name = crate::native::anzeigename(&crate::native::RUNNER, request).unwrap();
+            sperre(&kern().prozesse).iter_mut().find(|p| p.pid == pid).unwrap().anzeige_name = Some(name.to_owned());
+            pid
+        }).collect();
+        let live = liste();
+        assert_eq!(live.iter().find(|p| p.pid == pids[0]).unwrap().anzeigename(), "alpha.eapp");
+        assert_eq!(live.iter().find(|p| p.pid == pids[1]).unwrap().anzeigename(), "beta.eapp");
+        RELEASE.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pids.iter().any(|pid| ende_von(*pid).is_none()) {
+            aufraeumen();
+            assert!(Instant::now() < deadline, "process cleanup timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let crashes = neue_abstuerze();
+        for expected in ["alpha.eapp", "beta.eapp"] {
+            assert!(crashes.iter().any(|(name, end)| name == expected && matches!(end, Ende::Absturz(_))), "{crashes:?}");
+        }
+        assert!(crashes.iter().all(|(name, _)| !name.contains("private")));
+    }
 }
 
 #[cfg(all(test, feature = "native-global-heap"))]
@@ -1399,7 +1569,7 @@ mod native_heap_tests {
             READY.store(false, Ordering::SeqCst);
             CHILD.store(false, Ordering::SeqCst);
             crate::TEST_OHNE_ABWICKELN.store(mode == 3, Ordering::SeqCst);
-            let pid = starte_mit_heapmodus(&ENTRY, "", ENTRY.heap_kb, true).unwrap();
+            let pid = starte_mit_heapmodus(&ENTRY, "", ENTRY.heap_kb, ENTRY.stapel_kb, true).unwrap();
             wait(|| READY.load(Ordering::SeqCst) || ende_von(pid).is_some());
             assert!(READY.load(Ordering::SeqCst), "process failed before exercising shared allocation paths");
             if mode == 2 { assert!(beende(pid)); }

@@ -161,6 +161,13 @@ pub struct Zeichenflaeche<'a> {
     ausrichtung: Ausrichtung,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Rgb565Quelle<'a> {
+    Farbe(u16),
+    Bild(&'a [u8], usize),
+    Xrgb8888(&'a [u8], usize),
+}
+
 impl Zeichenflaeche<'_> {
     fn index(&self, x: usize, y: usize) -> usize {
         match self.ausrichtung {
@@ -324,6 +331,81 @@ impl Zeichner<'_> {
     /// Pixel lesen (0x00RRGGBB), ausserhalb 0.
     pub fn lesen(&self, x: i32, y: i32) -> u32 {
         self.index(x, y).map_or(0, |i| von565(self.p.px[i]))
+    }
+
+    /// Blend RGB565 using LVGL's opacity thresholds and 8-bit mask semantics.
+    pub(crate) fn rgb565_mischen(
+        &mut self, x: i32, y: i32, w: usize, h: usize, quelle: Rgb565Quelle<'_>,
+        maske: Option<(&[u8], usize)>, deckung: u8,
+    ) -> Result<(), &'static str> {
+        fn pruefe(data: &[u8], stride: usize, zeile: usize, h: usize) -> Result<(), &'static str> {
+            if stride < zeile || h.checked_sub(1).and_then(|n| n.checked_mul(stride))
+                .and_then(|n| n.checked_add(zeile)).is_none_or(|n| n > data.len())
+            {
+                return Err("invalid RGB565 blend buffer");
+            }
+            Ok(())
+        }
+
+        let w_i32 = i32::try_from(w).map_err(|_| "invalid RGB565 blend width")?;
+        let h_i32 = i32::try_from(h).map_err(|_| "invalid RGB565 blend height")?;
+        if w == 0 || h == 0 { return Err("empty RGB565 blend"); }
+        let x0 = x.checked_add(self.ox).ok_or("invalid RGB565 blend origin")?;
+        let y0 = y.checked_add(self.oy).ok_or("invalid RGB565 blend origin")?;
+        match quelle {
+            Rgb565Quelle::Bild(data, stride) => {
+                pruefe(data, stride, w.checked_mul(2).ok_or("invalid RGB565 blend width")?, h)?;
+            }
+            Rgb565Quelle::Xrgb8888(data, stride) => {
+                pruefe(data, stride, w.checked_mul(4).ok_or("invalid RGB565 blend width")?, h)?;
+            }
+            Rgb565Quelle::Farbe(_) => {}
+        }
+        if let Some((data, stride)) = maske { pruefe(data, stride, w, h)?; }
+        if deckung <= 2 { return Ok(()); }
+        let bereich = self.sichtbar(x, y, w_i32, h_i32).schnitt(self.begrenzter_clip());
+        if bereich.leer() { return Ok(()); }
+        let mut gezeichnet = false;
+        for py in bereich.y0..bereich.y1 {
+            let sy = (i64::from(py) - i64::from(y0)) as usize;
+            for px in bereich.x0..bereich.x1 {
+                let sx = (i64::from(px) - i64::from(x0)) as usize;
+                let alpha = match maske {
+                    Some((data, stride)) if deckung >= 253 => data[sy * stride + sx],
+                    Some((data, stride)) => ((u16::from(data[sy * stride + sx]) * u16::from(deckung)) >> 8) as u8,
+                    None if deckung >= 253 => 255,
+                    None => deckung,
+                };
+                if alpha == 0 { continue; }
+                let farbe = match &quelle {
+                    Rgb565Quelle::Farbe(farbe) => *farbe,
+                    Rgb565Quelle::Bild(data, stride) => {
+                        let i = sy * stride + sx * 2;
+                        u16::from_le_bytes([data[i], data[i + 1]])
+                    }
+                    Rgb565Quelle::Xrgb8888(data, stride) => {
+                        let i = sy * stride + sx * 4;
+                        zu565(u32::from(data[i + 2]) << 16 | u32::from(data[i + 1]) << 8 | u32::from(data[i]))
+                    }
+                };
+                let i = self.p.index(px as usize, py as usize);
+                self.p.px[i] = if alpha == 255 { farbe } else if matches!(quelle, Rgb565Quelle::Xrgb8888(..)) {
+                    let alt = self.p.px[i];
+                    let a = u32::from(alpha);
+                    let component = |shift: u32, bits: u32| {
+                        let mask = (1u32 << bits) - 1u32;
+                        (((u32::from(farbe) >> shift & mask) * a +
+                          (u32::from(alt) >> shift & mask) * (255 - a)) >> 8) as u16
+                    };
+                    component(11, 5) << 11 | component(5, 6) << 5 | component(0, 5)
+                } else {
+                    mischen565(self.p.px[i], farbe, (u32::from(alpha) + 4) >> 3)
+                };
+                gezeichnet = true;
+            }
+        }
+        if gezeichnet { self.beruehrt = self.beruehrt.vereinigung(bereich); }
+        Ok(())
     }
 
     /// Blend a tightly packed, high-nibble-first 4-bit alpha mask.
@@ -1079,6 +1161,67 @@ impl Zeichner<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgb565_blend_preserves_clipping_and_rotation() {
+        let source = [0x00, 0xf8, 0xe0, 0x07, 0x1f, 0x00, 0xff, 0xff];
+        let mask = [255, 128, 0, 255];
+        let mut reference = Puffer::neu(4, 3, 0x000000);
+        let draw = |z: &mut Zeichner<'_>| {
+            z.clip = Clip { x0: 1, y0: 0, x1: 3, y1: 3 };
+            z.rgb565_mischen(0, 1, 2, 2, Rgb565Quelle::Bild(&source, 4), Some((&mask, 2)), 255).unwrap();
+        };
+        draw(&mut Zeichner::neu(&mut reference));
+        assert_eq!(reference.px[4], 0);
+        assert_eq!(reference.px[5], mischen565(0, 0x07e0, 16));
+        assert_eq!(reference.px[9], 0xffff);
+        for flip in [false, true] {
+            let mut px = vec![0; 12];
+            draw(&mut Zeichner::neu_gedreht(&mut px, 4, 3, flip).unwrap());
+            for y in 0..3 {
+                for x in 0..4 {
+                    let i = if flip { x * 3 + 2 - y } else { (3 - x) * 3 + y };
+                    assert_eq!(px[i], reference.px[y * 4 + x]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rgb565_blend_rejects_short_buffers_without_drawing() {
+        let mut image = Puffer::neu(3, 2, 0);
+        let mut z = Zeichner::neu(&mut image);
+        assert!(z.rgb565_mischen(0, 0, 2, 2, Rgb565Quelle::Bild(&[0; 7], 4), None, 255).is_err());
+        assert!(z.rgb565_mischen(0, 0, 2, 2, Rgb565Quelle::Bild(&[0; 8], 3), None, 255).is_err());
+        assert!(z.rgb565_mischen(0, 0, 2, 2, Rgb565Quelle::Farbe(0xffff), Some((&[255; 3], 2)), 255).is_err());
+        assert_eq!(z.beruehrt, LEER);
+        assert!(image.px.iter().all(|pixel| *pixel == 0));
+    }
+
+    #[test]
+    fn rgb565_blend_applies_mask_and_opacity() {
+        let mut image = Puffer::neu(3, 1, 0);
+        let mut z = Zeichner::neu(&mut image);
+        z.rgb565_mischen(0, 0, 3, 1, Rgb565Quelle::Farbe(0xf800), Some((&[0, 128, 255], 3)), 128).unwrap();
+        assert_eq!(z.p.px, &[0, mischen565(0, 0xf800, 8), mischen565(0, 0xf800, 16)]);
+        z.rgb565_mischen(0, 0, 1, 1, Rgb565Quelle::Farbe(0x07e0), None, 253).unwrap();
+        assert_eq!(z.p.px[0], 0x07e0);
+        z.rgb565_mischen(0, 0, 1, 1, Rgb565Quelle::Farbe(0xffff), None, 2).unwrap();
+        assert_eq!(z.p.px[0], 0x07e0);
+    }
+
+    #[test]
+    fn rgb565_blend_matches_lvgl_mask_boundaries() {
+        let mask = [0, 1, 2, 3, 4, 63, 64, 127, 128, 252, 253, 254, 255];
+        let expected = [0x1234, 0x1234, 0x1234, 0x1234, 0x0a53, 0x0b8f, 0x0b8f,
+                        0x0d0a, 0x0d0a, 0x07e0, 0x07e0, 0x07e0, 0x07e0];
+        let mut image = Puffer::neu(mask.len(), 1, 0);
+        image.px.fill(0x1234);
+        Zeichner::neu(&mut image).rgb565_mischen(
+            0, 0, mask.len(), 1, Rgb565Quelle::Farbe(0x07e0), Some((&mask, mask.len())), 255,
+        ).unwrap();
+        assert_eq!(image.px, expected);
+    }
 
     /// Z123: Zwei Punkte in einem Zug ergeben genau dasselbe wie einzeln, bei
     /// jeder Deckung, Länge und Lage im Speicher; Viertel bis auf eine Stufe.

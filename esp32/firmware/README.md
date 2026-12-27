@@ -240,10 +240,21 @@ LCD-X with a v3.x chip; this uses a separate build directory and does not
 change the default profile.
 LCD-X uses two RGB565 scanout framebuffers (4,096,000 bytes at 800 by 1280),
 saving 2,048,000 bytes compared with three buffers. Other boards retain three.
-LCD-X reserves a fixed 4 MiB program pool when the existing system-memory
+LCD-X reserves a fixed 6 MiB program pool when the existing system-memory
 reserve permits it. Further program allocations use the existing system-heap
 fallback, retaining its 2 MiB safety reserve. Other boards keep their existing
-pool sizing.
+pool sizing. Compared with the previous 8 MiB pool, this leaves an additional
+2 MiB of PSRAM outside the pool. Native EApps using NativeGlobalHeap, when
+enabled, still allocate outside it.
+Native EApps can select private heap/main-stack reservations through optional
+package metadata; legacy packages keep 512/64 KiB. See the
+[EApp memory format and profiles](../apps/README.md#per-eapp-memory-reservations).
+Task Manager shows selected-app details; memory-watch logs report arena
+used/reserved/peak, nominal requests, summed thread stack high-water usage,
+executable storage, native image buffers, window backing stores and emergency
+spill bytes by app name/PID. Only diagnostic listings scan thread stacks.
+Attributed RAM excludes shared/untracked kernel, C and networking allocations
+and allocator overhead; stacks are already included in arena usage.
 Its onboard 200 kΩ / 100 kΩ divider connects the battery to GPIO20. Battery
 level is estimated from voltage, not measured by a fuel gauge; verify the
 reading against a multimeter. A plausible voltage alone does not prove that a
@@ -270,7 +281,24 @@ submission across submission, confirmation and seeding; interrupts stay enabled.
 Only after DMA completion and destination-cache invalidation can the seeded
 backbuffer be acquired again.
 
+Fern remote control reads the confirmed scanout in 16-row landscape strips.
+At 1280 × 800 its reusable RGB565 strip and worst-case encoded fragment
+reserve about 100 KiB together, rather than full-screen snapshot, encoding
+and previous-image buffers. Per-strip revisions send only regions redrawn
+since the client's last update. A capture holds scanout access only while
+copying a strip, never while writing to the network. The existing browser
+receives one fragmented WebSocket message per update and acknowledges it
+before the next one. If the screen changes during an update, its strips can
+come from different displayed frames; subsequent updates reconcile them.
+Other display modes use bounded strip composition or their existing direct
+snapshot source.
+
 Subsequent frames compose and rotate only strips intersecting dirty rectangles.
+Before checking for dirty regions, the strip compositor advances window
+appearance, closing and highlight animations, just like the standard renderer.
+Without this tick, a completed Glass window can remain invisible until another
+interaction changes the animation state. The host regression is
+`cargo test --manifest-path esp32\kern\Cargo.toml --test native_strip_redraw`.
 Unchanged areas survive through the DMA2D seed; moving the cursor invalidates
 both its old and new areas. Initial frames and full invalidations still compose
 the whole image. Retained window pixels remain allocated: this does not enable
@@ -358,12 +386,15 @@ HATi now runs only as separately installed native apps. The old built-in
 firmware-owned admin server have been removed. The historical `-HatiPreview`
 switch still enables shared HATi configuration and HTTPS support; it does not
 provide an application by itself. Use `-HatiEapps` for native-app storage,
-launching and autostart, and the explicit transport switches as needed:
+launching and autostart, and the explicit transport switches as needed.
+Add `-HatiEappsNoAutostart` to keep EApps manually launchable while disabling
+boot autostart regardless of the stored setting; the Autostart setting is
+unavailable in that build and its persisted value is left unchanged.
 
 ```powershell
 $env:ESP32OS_NATIVE_LCD_X = '1'
 $env:ESP32OS_DIRECT_LCD_X = '1'
-.\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os -HatiPreview -HatiLayout12M -NativeApps -HatiEapps -HatiEappHttps -HatiEappWebSocket -HatiEappStreamHttp -NurBauen
+.\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os -HatiPreview -HatiLayout12M -NativeApps -HatiEapps -HatiEappsNoAutostart -HatiEappHttps -HatiEappWebSocket -HatiEappStreamHttp -NurBauen
 ```
 
 Install HATi Services and Desktop separately; Web Admin also requires the

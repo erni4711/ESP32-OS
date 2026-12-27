@@ -364,6 +364,10 @@ impl<'a> Gallery<'a> {
         self.fetch.as_ref().is_some_and(|(_, fetch)| fetch.resolved())
     }
 
+    pub fn take_fetch_failure(&mut self) -> Option<crate::gallery_fetch::FailureDetail> {
+        self.fetch.as_mut().and_then(|(_, fetch)| fetch.take_failure())
+    }
+
     pub fn fail_fetch(&mut self, error: Error) {
         if let Some((_, fetch)) = &mut self.fetch {
             fetch.reject(error);

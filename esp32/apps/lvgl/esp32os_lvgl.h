@@ -20,8 +20,12 @@ typedef struct esp32os_lvgl_image esp32os_lvgl_image;
 
 int32_t esp32os_lvgl_create(const esp32os_api *api, const char *title, uint32_t title_len,
                             uint32_t buffer_lines, esp32os_lvgl **output);
+/* Opt into direct blending when RGB565 v3 is available; otherwise use strips. */
+int32_t esp32os_lvgl_create_direct(const esp32os_api *api, const char *title, uint32_t title_len,
+                                   uint32_t buffer_lines, esp32os_lvgl **output);
 void esp32os_lvgl_destroy(esp32os_lvgl *context);
 int32_t esp32os_lvgl_run_once(esp32os_lvgl *context, uint32_t max_wait_ms, esp32os_event *output);
+int32_t esp32os_lvgl_set_redraw_timeout(esp32os_lvgl *context, uint32_t timeout_ms);
 int32_t esp32os_lvgl_screen_create(esp32os_lvgl *context, lv_obj_t **output);
 int32_t esp32os_lvgl_screen_show(esp32os_lvgl *context, lv_obj_t *screen);
 void esp32os_lvgl_screen_destroy(esp32os_lvgl *context, lv_obj_t *screen);

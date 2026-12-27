@@ -41,6 +41,14 @@ pub enum Status {
     Failed(Error),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FailureDetail {
+    pub phase: &'static str,
+    pub code: i32,
+    pub http_status: Option<u16>,
+    pub bytes: usize,
+}
+
 pub struct Fetch<T> {
     phase: Phase<T>,
     header: [u8; 8],
@@ -48,6 +56,8 @@ pub struct Fetch<T> {
     bytes: usize,
     format: Option<ImageFormat>,
     entity: bool,
+    http_status: Option<u16>,
+    failure: Option<FailureDetail>,
 }
 
 impl<T: Transfer> Fetch<T> {
@@ -62,6 +72,8 @@ impl<T: Transfer> Fetch<T> {
             bytes: 0,
             format: None,
             entity: false,
+            http_status: None,
+            failure: None,
         })
     }
 
@@ -80,6 +92,8 @@ impl<T: Transfer> Fetch<T> {
             bytes: 0,
             format: None,
             entity: true,
+            http_status: None,
+            failure: None,
         })
     }
 }
@@ -186,6 +200,10 @@ mod tests {
         fetch.start_stream("https://ha.example", |_| Ok(transfer)).unwrap();
         assert_eq!(fetch.read(&mut [0; 8]), Err(Error::IO));
         assert!(state.borrow().released);
+        assert_eq!(fetch.take_failure(), Some(FailureDetail {
+            phase: "image_transfer", code: Error::IO.0, http_status: Some(302), bytes: 0,
+        }));
+        assert_eq!(fetch.take_failure(), None);
 
         let (state, transfer) = make_transfer(b"nonsense");
         let mut fetch = resolved("/image");
@@ -268,6 +286,18 @@ mod tests {
             Fetch::<Mock>::new_entity("invalid", || panic!("invalid entity started a request")),
             Err(Error::INVALID)
         ));
+    }
+
+    #[test]
+    fn entity_http_failure_retains_safe_diagnostics() {
+        let (state, transfer) = make_transfer(b"private response body");
+        state.borrow_mut().http_status = Some(401);
+        let mut fetch = Fetch::new_entity("camera.front", || Ok(transfer)).unwrap();
+        assert_eq!(fetch.advance_entity(), Err(Error::IO));
+        assert_eq!(fetch.take_failure(), Some(FailureDetail {
+            phase: "entity_metadata", code: Error::IO.0, http_status: Some(401), bytes: 0,
+        }));
+        assert!(state.borrow().released);
     }
 
     #[test]
@@ -364,11 +394,13 @@ impl<T: Transfer> Fetch<T> {
             }
         }
 
+        let mut http_status = None;
         let result = (|| {
             let Phase::EntityMetadata { entity, transfer, bytes } = &mut self.phase else {
                 return Err(Error::INVALID);
             };
             let observation = transfer.poll()?;
+            http_status = observation.http_status;
             if observation.http_status.is_some_and(|status| status != 200) {
                 return Err(Error::IO);
             }
@@ -421,6 +453,7 @@ impl<T: Transfer> Fetch<T> {
             };
             Ok(Some(gallery_media_json::Resolved { url, mime_type: None }))
         })();
+        self.http_status = http_status.or(self.http_status);
         match result {
             Ok(None) => Ok(()),
             Ok(Some(resolved)) => {
@@ -432,6 +465,7 @@ impl<T: Transfer> Fetch<T> {
                     }
                 }
                 self.phase = Phase::Resolved(resolved);
+                self.http_status = None;
                 Ok(())
             }
             Err(error) => self.fail(error).map(|_| ()),
@@ -459,6 +493,7 @@ impl<T: Transfer> Fetch<T> {
         match result {
             Ok(transfer) => {
                 self.phase = Phase::Streaming(transfer);
+                self.http_status = None;
                 Ok(())
             }
             Err(error) => {
@@ -474,6 +509,9 @@ impl<T: Transfer> Fetch<T> {
     pub fn offset(&self) -> usize {
         self.bytes
     }
+    pub fn take_failure(&mut self) -> Option<FailureDetail> {
+        self.failure.take()
+    }
     pub fn reject(&mut self, error: Error) {
         if self.resolved() {
             self.phase = Phase::Failed(error);
@@ -481,6 +519,12 @@ impl<T: Transfer> Fetch<T> {
     }
 
     fn fail(&mut self, error: Error) -> Result<usize, Error> {
+        let (phase, bytes) = match &self.phase {
+            Phase::EntityMetadata { bytes, .. } => ("entity_metadata", bytes.len()),
+            Phase::Streaming(_) => ("image_transfer", self.bytes),
+            _ => ("resolve", self.bytes),
+        };
+        self.failure = Some(FailureDetail { phase, code: error.0, http_status: self.http_status, bytes });
         let old = core::mem::replace(&mut self.phase, Phase::Failed(error));
         match old {
             Phase::Streaming(transfer) | Phase::EntityMetadata { transfer, .. } => transfer.release()?,
@@ -506,6 +550,7 @@ impl<T: Transfer> Fetch<T> {
             Ok(observation) => observation,
             Err(error) => return self.fail(error),
         };
+        self.http_status = observation.http_status.or(self.http_status);
         if observation.http_status.is_some_and(|status| status != 200) {
             return self.fail(Error::IO);
         }

@@ -1,6 +1,7 @@
 //! Launcher for independently built native apps on internal storage and microSD.
 
 use crate::dateimanager::startfehler;
+use crate::ui::{self, Bildlauf};
 use kern::{datei, native, sprache::t, sys};
 use kolibri::dekoder::{self, Rgba};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -9,6 +10,7 @@ pub const ROOTS: [&str; 2] = ["/sys/apps", "/sd0/1/ESP32-OS/apps"];
 const MAX_APPS: usize = 64;
 const ROWS: usize = 3;
 const ROW_HEIGHT: i32 = 42;
+const LIST: ui::Lage = (8, 30, 570, ROWS as i32 * ROW_HEIGHT);
 const FIRST_APP: u32 = 100;
 const DESKTOP_MAGIC: &[u8; 8] = b"EAPPDESK";
 const DESKTOP_FOOTER: usize = 16;
@@ -164,20 +166,27 @@ fn clipped(value: &str, limit: usize) -> String {
     }
 }
 
-fn draw(apps: &[App], first: usize, status: &str) {
+fn draw(apps: &[App], scroll: &mut Bildlauf, status: &str) {
+    let content = apps.len() as i32 * ROW_HEIGHT;
+    scroll.setzen(scroll.oben, content, LIST.3);
     sys::neuzeichnen(1);
     sys::fenster(10 << 16 | 599, 6 << 16 | 299, 0x33F0F0F0, 0, Some(t("Storage apps", "Apps vom Speicher")));
     text(10, 6, t("Trusted native apps only - no sandbox", "Nur vertraute native Apps - keine Sandbox"), 0x903020);
     // Remove old row buttons when a refresh or final page has fewer entries.
-    for row in 0..ROWS {
-        sys::knopf(0, 0, (FIRST_APP + row as u32) | 0x80000000, 0);
+    for index in 0..MAX_APPS {
+        sys::knopf(0, 0, (FIRST_APP + index as u32) | 0x80000000, 0);
     }
-    for (row, app) in apps.iter().skip(first).take(ROWS).enumerate() {
-        let y = 30 + row as i32 * ROW_HEIGHT;
-        sys::knopf(8 << 16 | 570, (y as u32) << 16 | 38, FIRST_APP + row as u32, 0xFFFFFF);
+    ui::grund(LIST);
+    sys::malbereich(Some(LIST));
+    for (index, offset) in scroll.zeilen(apps.len(), ROW_HEIGHT, LIST.3) {
+        let app = &apps[index];
+        let y = LIST.1 + offset;
+        ui::ziel_in(FIRST_APP + index as u32, (LIST.0, y, LIST.2 - 8, 38), LIST);
         text(16, y + 10, &clipped(&app.name, 46), 0x202020);
         text(440, y + 10, if app.sd { "microSD" } else { t("Internal", "Intern") }, 0x606060);
     }
+    sys::malen(|z| ui::z_bildlauf(z, ui::farben(), (LIST.0 + LIST.2 - 4, LIST.1 + 4, 3, LIST.3 - 8), content, LIST.3, scroll.oben));
+    sys::malbereich(None);
     button(8, 164, 160, 2, t("Refresh", "Neu laden"));
     button(180, 164, 120, 3, t("Previous", "Zurueck"));
     button(312, 164, 120, 4, t("Next", "Weiter"));
@@ -211,22 +220,23 @@ fn refresh(apps: &mut Vec<App>, status: &mut String) {
 pub fn programm() {
     let mut apps = Vec::new();
     let mut status = String::new();
-    let mut first = 0;
+    let mut scroll = Bildlauf::default();
     refresh(&mut apps, &mut status);
+    sys::maske(0x27);
     loop {
         match sys::warte_ereignis() {
-            1 => draw(&apps, first, &status),
+            1 => draw(&apps, &mut scroll, &status),
             3 => {
                 match sys::knopf_id() >> 8 {
                     1 => return,
                     2 => {
                         refresh(&mut apps, &mut status);
-                        first = 0;
+                        scroll = Bildlauf::default();
                     }
-                    3 => first = first.saturating_sub(ROWS),
-                    4 if first + ROWS < apps.len() => first += ROWS,
-                    id if id >= FIRST_APP && id < FIRST_APP + ROWS as u32 => {
-                        if let Some(app) = apps.get(first + (id - FIRST_APP) as usize) {
+                    3 => { scroll.schieben(-LIST.3, apps.len() as i32 * ROW_HEIGHT, LIST.3); }
+                    4 => { scroll.schieben(LIST.3, apps.len() as i32 * ROW_HEIGHT, LIST.3); }
+                    id if id >= FIRST_APP && id < FIRST_APP + MAX_APPS as u32 => {
+                        if let Some(app) = apps.get((id - FIRST_APP) as usize) {
                             let result = datei::starten(&app.path, "");
                             status = if result < 0 {
                                 startfehler(&app.name, result)
@@ -237,7 +247,13 @@ pub fn programm() {
                     }
                     _ => {}
                 }
-                draw(&apps, first, &status);
+                draw(&apps, &mut scroll, &status);
+            }
+            6 => {
+                let delta = sys::rollen().1;
+                if delta != 0 && scroll.schieben(delta, apps.len() as i32 * ROW_HEIGHT, LIST.3) {
+                    draw(&apps, &mut scroll, &status);
+                }
             }
             _ => {}
         }

@@ -35,8 +35,15 @@ struct Mock {
     window_closes: u32,
     close_status: i32,
     create_status: i32,
+    expire_update_on_render: bool,
+    update_timed_out: bool,
+    render_calls: usize,
+    render_status: i32,
+    redraw_timeouts: Vec<u32>,
+    timeout_results: VecDeque<i32>,
 }
 
+static TEST_LOCK: Mutex<()> = Mutex::new(());
 static MOCK: Mutex<Mock> = Mutex::new(Mock {
     messages: VecDeque::new(),
     replies: Vec::new(),
@@ -67,6 +74,12 @@ static MOCK: Mutex<Mock> = Mutex::new(Mock {
     window_closes: 0,
     close_status: 0,
     create_status: 0,
+    expire_update_on_render: false,
+    update_timed_out: false,
+    render_calls: 0,
+    render_status: 0,
+    redraw_timeouts: Vec::new(),
+    timeout_results: VecDeque::new(),
 });
 
 unsafe extern "C" fn publish(_: *const u8, _: u32, _: u32) -> i32 {
@@ -116,7 +129,7 @@ unsafe extern "C" fn wake() -> i32 {
     0
 }
 unsafe extern "C" fn wait(_: u32) -> i32 {
-    1
+    i32::from(!MOCK.lock().unwrap().messages.is_empty())
 }
 
 static IPC: IpcV4 = IpcV4 {
@@ -262,12 +275,36 @@ unsafe extern "C" fn esp32os_lvgl_create(
     0
 }
 #[unsafe(no_mangle)]
+unsafe extern "C" fn esp32os_lvgl_create_direct(
+    api: *const raw::Api,
+    title: *const u8,
+    title_len: u32,
+    buffer_lines: u32,
+    output: *mut *mut c_void,
+) -> i32 {
+    unsafe { esp32os_lvgl_create(api, title, title_len, buffer_lines, output) }
+}
+#[unsafe(no_mangle)]
 unsafe extern "C" fn esp32os_lvgl_destroy(_: *mut c_void) {}
 #[unsafe(no_mangle)]
 unsafe extern "C" fn esp32os_lvgl_run_once(_: *mut c_void, _: u32, output: *mut raw::Event) -> i32 {
-    let event = MOCK.lock().unwrap().ui_events.pop_front().unwrap_or_default();
+    let mut mock = MOCK.lock().unwrap();
+    mock.render_calls += 1;
+    if mock.expire_update_on_render
+        && mock.messages.front().is_some_and(|(_, bytes)| matches!(wire::decode_request(bytes), Ok(Request::UpdateDart(_))))
+    {
+        mock.messages.pop_front();
+        mock.update_timed_out = true;
+    }
+    let event = mock.ui_events.pop_front().unwrap_or_default();
     unsafe { output.write(event) };
-    0
+    mock.render_status
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn esp32os_lvgl_set_redraw_timeout(_: *mut c_void, timeout_ms: u32) -> i32 {
+    let mut mock = MOCK.lock().unwrap();
+    mock.redraw_timeouts.push(timeout_ms);
+    mock.timeout_results.pop_front().unwrap_or(0)
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn esp32os_lvgl_screen_create(_: *mut c_void, output: *mut *mut c_void) -> i32 {
@@ -517,7 +554,105 @@ fn pointer_stream_suppresses_idle_samples_and_never_transfers_a_held_gesture() {
 }
 
 #[test]
+fn extended_redraw_is_scoped_to_active_screen_and_reset_after_errors() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    *MOCK.lock().unwrap() = Mock::default();
+    let app = unsafe { App::from_raw(&API.font.base) }.unwrap();
+    let lvgl = Lvgl::new_direct(&app, "test", 0).unwrap();
+    let mut unsupported = false;
+    run_active(&lvgl, &app, None, &mut unsupported).unwrap();
+    assert!(MOCK.lock().unwrap().redraw_timeouts.is_empty());
+    run_active(&lvgl, &app, Some(500), &mut unsupported).unwrap();
+    assert_eq!(MOCK.lock().unwrap().redraw_timeouts, [500, 0]);
+    MOCK.lock().unwrap().redraw_timeouts.clear();
+    run_active(&lvgl, &app, Some(60_000), &mut unsupported).unwrap();
+    assert_eq!(MOCK.lock().unwrap().redraw_timeouts, [60_000, 0]);
+    MOCK.lock().unwrap().render_status = -33;
+    assert_eq!(run_active(&lvgl, &app, Some(60_000), &mut unsupported).err(), Some(Error::INVALID));
+    assert_eq!(MOCK.lock().unwrap().redraw_timeouts, [60_000, 0, 60_000, 0]);
+
+    *MOCK.lock().unwrap() = Mock::default();
+    MOCK.lock().unwrap().timeout_results.extend([0, Error::INVALID.0]);
+    assert_eq!(run_active(&lvgl, &app, Some(500), &mut unsupported).err(), Some(Error::INVALID));
+    assert_eq!(MOCK.lock().unwrap().redraw_timeouts, [500, 0]);
+
+    *MOCK.lock().unwrap() = Mock::default();
+    MOCK.lock().unwrap().timeout_results.push_back(Error::UNSUPPORTED.0);
+    let mut unsupported = false;
+    run_active(&lvgl, &app, Some(500), &mut unsupported).unwrap();
+    run_active(&lvgl, &app, Some(60_000), &mut unsupported).unwrap();
+    assert!(unsupported);
+    assert_eq!(MOCK.lock().unwrap().redraw_timeouts, [500]);
+}
+
+#[test]
+fn nested_panel_uses_500ms_only_while_active() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    *MOCK.lock().unwrap() = Mock::default();
+    let app = unsafe { App::from_raw(&API.font.base) }.unwrap();
+    let ipc = app.ipc_with_headless_wait().unwrap();
+    let mut bytes = [0; 256];
+    let demo = wire::encode_open(&mut bytes, false, "Demo").unwrap().to_vec();
+    let panel = wire::encode_open_scene(&mut bytes, "HATi Panel").unwrap().to_vec();
+    let close = wire::encode_close(&mut bytes).unwrap().to_vec();
+    MOCK.lock().unwrap().messages.extend([
+        message(2, 1, &panel), message(2, 2, &close), message(1, 2, &close),
+    ]);
+    serve_sessions(&app, &ipc, message(1, 1, &demo).0, UiKind::Demo, "Demo").unwrap();
+    assert_eq!(MOCK.lock().unwrap().redraw_timeouts, [500, 0]);
+
+    *MOCK.lock().unwrap() = Mock::default();
+    MOCK.lock().unwrap().messages.push_back(message(1, 2, &close));
+    serve_sessions(&app, &ipc, message(1, 1, &panel).0, scene_kind("HATi Panel"), "HATi Panel").unwrap();
+    assert_eq!(MOCK.lock().unwrap().redraw_timeouts, [500, 0]);
+}
+
+#[test]
+fn dart_initial_update_is_acknowledged_before_a_slow_first_render() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    *MOCK.lock().unwrap() = Mock { expire_update_on_render: true, ..Mock::default() };
+    let app = unsafe { App::from_raw(&API.font.base) }.unwrap();
+    let ipc = app.ipc_with_headless_wait().unwrap();
+    let mut bytes = [0; 256];
+    let open = wire::encode_open(&mut bytes, true, "Dart").unwrap().to_vec();
+    let state = DartState {
+        scores: [501; 6], players: 2, current: 0, multiplier: 1, dart_count: 0,
+        double_out: false, over: false, darts: [0; 3], doubles: [false; 3],
+        choosing: false, notice: "", warning: "",
+    };
+    let update = wire::encode_dart_state(&mut bytes, &state).unwrap().to_vec();
+    let close = wire::encode_close(&mut bytes).unwrap().to_vec();
+    MOCK.lock().unwrap().messages.extend([message(1, 2, &update), message(1, 3, &close)]);
+    serve_sessions(&app, &ipc, message(1, 1, &open).0, UiKind::Dart, "Dart").unwrap();
+    let mock = MOCK.lock().unwrap();
+    assert!(!mock.update_timed_out, "initial update timed out during the first render");
+    assert!(mock.replies.contains(&(1, 2, 0)));
+    drop(mock);
+
+    *MOCK.lock().unwrap() = Mock { expire_update_on_render: true, ..Mock::default() };
+    let scene = wire::encode_open_scene(&mut bytes, "Panel").unwrap().to_vec();
+    MOCK.lock().unwrap().messages.extend([
+        message(2, 1, &open), message(2, 2, &update), message(2, 3, &close), message(1, 2, &close),
+    ]);
+    serve_sessions(&app, &ipc, message(1, 1, &scene).0, UiKind::Scene, "Panel").unwrap();
+    let mock = MOCK.lock().unwrap();
+    assert!(!mock.update_timed_out, "nested Dart update timed out during the first render");
+    assert!(mock.replies.contains(&(2, 2, 0)));
+    drop(mock);
+
+    *MOCK.lock().unwrap() = Mock::default();
+    MOCK.lock().unwrap().ui_events.push_back(raw::Event {
+        kind: EVENT_BUTTON, value: BUTTON_CLOSE, ..raw::Event::default()
+    });
+    serve_sessions(&app, &ipc, message(1, 1, &open).0, UiKind::Dart, "Dart").unwrap();
+    let mock = MOCK.lock().unwrap();
+    assert_eq!(mock.render_calls, 1, "an idle client must not prevent rendering");
+    assert_eq!(mock.events, [(1, ServiceEvent::Closed)]);
+}
+
+#[test]
 fn clients_keep_independent_screens_and_restore_focus_after_exit() {
+    let _guard = TEST_LOCK.lock().unwrap();
     *MOCK.lock().unwrap() = Mock::default();
     let app = unsafe { App::from_raw(&API.font.base) }.unwrap();
     let ipc = app.ipc_with_headless_wait().unwrap();
@@ -619,6 +754,7 @@ fn clients_keep_independent_screens_and_restore_focus_after_exit() {
             message(1, 4, &group_abort), message(1, 5, &close),
         ]);
     }
+
     serve_sessions(&app, &ipc, first, UiKind::Scene, "Panel").unwrap();
     let mock = MOCK.lock().unwrap();
     assert_eq!(mock.replies, [(1, 1, 0), (1, 2, 0), (1, 3, Error::BUSY.0), (1, 4, 0), (1, 5, 0)]);

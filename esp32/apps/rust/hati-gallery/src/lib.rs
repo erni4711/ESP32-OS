@@ -426,6 +426,30 @@ fn draw_playback_error(
     app.redraw(false)
 }
 
+fn image_error_message(error: Error) -> &'static str {
+    match error {
+        Error::NOT_FOUND => "Cannot display image: source not found",
+        Error::IO => "Cannot display image: read or connection failed",
+        Error(-30) => "Cannot display image: not enough memory",
+        Error::INVALID => "Cannot display image: invalid image or response",
+        Error::UNSUPPORTED => "Unsupported image format",
+        Error::BUSY => "Cannot display image: service is busy",
+        Error::NO_PEER | Error::PEER_GONE => "Cannot display image: service unavailable",
+        Error::TIMEOUT => "Cannot display image: request timed out",
+        Error::MEDIA_TOO_LARGE => "Cannot display image: image exceeds size limit",
+        _ => "Cannot display image: unexpected error",
+    }
+}
+
+fn log_image_error(app: &App<'_>, title: &str, name: &str, error: Error) -> Result<()> {
+    let message = image_error_message(error);
+    if matches!(title, "HA image" | "HATi Camera") && hati_core::ha::valid_entity_id(name) {
+        app.log(&format!("HATi image: entity={name} code={} reason={message}", error.0))
+    } else {
+        app.log(&format!("HATi image: source=gallery code={} reason={message}", error.0))
+    }
+}
+
 enum Action {
     Continue,
     Change,
@@ -456,13 +480,9 @@ fn wait_error(
     name: &str,
     overlay: &mut Controls,
 ) -> Result<bool> {
-    let message = if error == Error::UNSUPPORTED {
-        format!("Unsupported image format ({})", error.0)
-    } else {
-        format!("Cannot display image ({})", error.0)
-    };
-    app.log(&format!("HATi Gallery: {message}"))?;
-    draw_playback_error(app, size, title, name, &message, overlay.visible)?;
+    let message = image_error_message(error);
+    log_image_error(app, title, name, error)?;
+    draw_playback_error(app, size, title, name, message, overlay.visible)?;
     loop {
         let event = app.event(250)?;
         if let Some(link) = link {
@@ -474,7 +494,7 @@ fn wait_error(
             Action::Exit => return Ok(false),
             Action::Change => return Ok(true),
             Action::Continue if event.kind == EVENT_REDRAW || changed => {
-                draw_playback_error(app, size, title, name, &message, overlay.visible)?
+                draw_playback_error(app, size, title, name, message, overlay.visible)?
             }
             Action::Continue => {}
         }

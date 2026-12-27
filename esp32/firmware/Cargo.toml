@@ -63,6 +63,8 @@ waveshare-lcd-x = ["desktop/waveshare-lcd-x"]
 hati = ["desktop/hati"]
 # Opt in to native HATi app storage, launcher and autostart.
 experimental-hati-eapps = ["hati", "desktop/experimental-hati-eapps"]
+# Keep native HATi app support while disabling boot autostart.
+experimental-hati-eapps-no-autostart = ["experimental-hati-eapps", "desktop/experimental-hati-eapps-no-autostart"]
 # Explicit opt-in to the unverified streaming HTTPS transport for HATi Admin.
 experimental-hati-eapp-https = ["experimental-hati-eapps"]
 # Explicit opt-in to the unverified asynchronous WebSocket transport.

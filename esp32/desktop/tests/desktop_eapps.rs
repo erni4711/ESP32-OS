@@ -90,13 +90,23 @@ fn desktop_refresh_adds_launches_and_removes_opted_in_shortcuts() {
     #[cfg(feature = "experimental-hati-eapps")]
     {
         std::fs::write(internal.join("hati-desktop.eapp"), desktop_image(b"HATi Panel")).unwrap();
+        std::fs::write(internal.join("hati-services.eapp"), b"\x7fELF invalid services executable").unwrap();
         let launcher = kern::starte_name("apps").unwrap();
         wait_for(|| has_shortcut(desktop));
         std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(shortcut_count(desktop), 1, "packaged Panel supplies the sole shortcut");
+        assert_eq!(shortcut_count(desktop), 1, "only Panel supplies a shortcut");
         kern::beende(launcher);
         wait_for(|| { kern::aufraeumen(); kern::ende_von(launcher).is_some() });
 
+        sys::eingabe::maus(60, 40, 1);
+        sys::eingabe::maus(60, 40, 0);
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(kern::ende_von(desktop).is_none(), "@icon exited while launching HATi Panel");
+        let icon = kern::liste().into_iter().find(|process| process.pid == desktop).unwrap();
+        assert!(icon.heap_spitze <= 256 * 1024, "@icon peak while launching Panel: {} KiB", icon.heap_spitze / 1024);
+        assert!(sys::fenster_liste().iter().any(|window| window.pid == desktop), "@icon window disappeared");
+
+        std::fs::remove_file(internal.join("hati-services.eapp")).unwrap();
         std::fs::remove_file(internal.join("hati-desktop.eapp")).unwrap();
         let launcher = kern::starte_name("apps").unwrap();
         wait_for(|| !has_shortcut(desktop));

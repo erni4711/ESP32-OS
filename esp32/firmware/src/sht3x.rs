@@ -79,6 +79,16 @@ struct DesktopSensor(Device);
 // SAFETY: ESP-IDF serializes bus transfers; this device is owned by the task.
 unsafe impl Send for DesktopSensor {}
 
+impl DesktopSensor {
+    fn try_write(&self, data: &[u8]) -> Result<(), EspError> {
+        self.0.try_write(data)
+    }
+
+    fn read(&self, data: &mut [u8]) -> Result<(), EspError> {
+        self.0.read(data)
+    }
+}
+
 /// Start the shared desktop sensor on the boards whose weather view uses it.
 /// LCD-X starts its own callback-based sensor through `start`.
 pub fn starten(bus: &Bus) {
@@ -94,9 +104,9 @@ pub fn starten(bus: &Bus) {
         let mut failures = 0;
         loop {
             let mut data = [0u8; 6];
-            let read_ok = sensor.0.try_write(&MEASURING).is_ok() && {
+            let read_ok = sensor.try_write(&MEASURING).is_ok() && {
                 hw::delay_ms(20);
-                sensor.0.read(&mut data).is_ok()
+                sensor.read(&mut data).is_ok()
             };
             match desktop::fuehler::entschluesseln(data).filter(|_| read_ok) {
                 Some(measurement) => {

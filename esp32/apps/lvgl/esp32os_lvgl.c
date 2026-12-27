@@ -1,5 +1,9 @@
 #include "esp32os_lvgl.h"
 #include "esp32os_lvgl_memory.h"
+#include "draw/lv_draw_private.h"
+#include "draw/sw/lv_draw_sw.h"
+#include "draw/sw/blend/lv_draw_sw_blend_private.h"
+#include "misc/lv_area_private.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -25,8 +29,8 @@ typedef struct {
 struct esp32os_lvgl {
     const esp32os_api *api;
     const esp32os_lvgl_clock_v1 *clock;
-    const esp32os_rgb565_v2 *rgb565;
-    const esp32os_image_buffer_v1 *images;
+    const esp32os_rgb565_v1 *rgb565;
+    const esp32os_rgb565_v3 *rgb565_direct;
     lv_display_t *display;
     lv_indev_t *pointer;
     lv_obj_t *base_screen;
@@ -34,8 +38,6 @@ struct esp32os_lvgl {
     lv_obj_t *pressed_control;
     esp32os_lvgl_hati_font fonts[4];
     void *draw_buffer;
-    uint8_t *frame_buffer;
-    lv_area_t dirty;
     void *lvgl_pool;
     uint32_t draw_buffer_size;
     uint32_t width;
@@ -58,6 +60,7 @@ struct esp32os_lvgl {
     bool click_overflow;
     bool pointer_pressed;
     bool needs_full_redraw;
+    bool blend_handler_registered;
 };
 
 static esp32os_lvgl *active_context;
@@ -142,6 +145,19 @@ static uint32_t elapsed_us(uint64_t start, uint64_t end)
     return bounded_u32((end >= start ? end - start : 0) / 1000u);
 }
 
+int32_t esp32os_lvgl_set_redraw_timeout(esp32os_lvgl *context, uint32_t timeout_ms)
+{
+    if (context == NULL) return ESP32OS_LVGL_INVALID;
+    const void *table = NULL;
+    int32_t status = context->api->get_interface(ESP32OS_CAP_PARTIAL_REDRAW, 2, &table);
+    if (status != 0) return status < 0 ? status : ESP32OS_LVGL_INVALID;
+    const esp32os_partial_redraw_v2 *redraw = table;
+    if (redraw == NULL || redraw->base.version != 2 ||
+        redraw->base.struct_size < sizeof(*redraw) || redraw->set_timeout_ms == NULL)
+        return ESP32OS_LVGL_INVALID;
+    return redraw->set_timeout_ms(timeout_ms);
+}
+
 static void pointer_read(lv_indev_t *indev, lv_indev_data_t *data)
 {
     esp32os_lvgl *context = (esp32os_lvgl *) lv_indev_get_user_data(indev);
@@ -150,45 +166,169 @@ static void pointer_read(lv_indev_t *indev, lv_indev_data_t *data)
     data->state = context->pointer_pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 }
 
+static void direct_blend(lv_draw_task_t *task, const lv_draw_sw_blend_dsc_t *input);
+
+static bool register_direct_blend(void)
+{
+    lv_draw_sw_custom_blend_handler_t handler = {LV_COLOR_FORMAT_RGB565, direct_blend};
+    return lv_draw_sw_register_blend_handler(&handler);
+}
+
+static void direct_blend(lv_draw_task_t *task, const lv_draw_sw_blend_dsc_t *input)
+{
+    esp32os_lvgl *context = active_context;
+    if (context->flush_error != 0) return;
+    if (task->target_layer->draw_buf->data != context->draw_buffer) {
+        if (!lv_draw_sw_unregister_blend_handler(LV_COLOR_FORMAT_RGB565)) {
+            context->flush_error = ESP32OS_LVGL_INVALID;
+            return;
+        }
+        context->blend_handler_registered = false;
+        lv_draw_sw_blend(task, input);
+        if (!register_direct_blend()) context->flush_error = ESP32OS_LVGL_NO_MEMORY;
+        else context->blend_handler_registered = true;
+        return;
+    }
+
+    lv_area_t area;
+    if (!lv_area_intersect(&area, input->blend_area, &task->clip_area)) return;
+    if (input->src_buf != NULL && input->src_area == NULL) {
+        context->flush_error = ESP32OS_LVGL_INVALID;
+        return;
+    }
+    if (input->src_buf != NULL && !lv_area_intersect(&area, &area, input->src_area)) return;
+    if (input->src_buf != NULL && input->mask_area != NULL &&
+        !lv_area_intersect(&area, &area, input->mask_area)) return;
+    if (area.x1 < 0 || area.y1 < 0 || area.x2 >= (int32_t)context->width ||
+        area.y2 >= (int32_t)context->height ||
+        (input->src_buf != NULL &&
+         ((input->src_color_format != LV_COLOR_FORMAT_RGB565 &&
+           input->src_color_format != LV_COLOR_FORMAT_XRGB8888) ||
+          input->blend_mode != LV_BLEND_MODE_NORMAL))) {
+        context->flush_error = ESP32OS_UNSUPPORTED;
+        return;
+    }
+    const uint32_t width = (uint32_t)lv_area_get_width(&area);
+    const uint32_t pixel_bytes = input->src_color_format == LV_COLOR_FORMAT_XRGB8888 ? 4u : 2u;
+    uint32_t remaining = (uint32_t)lv_area_get_height(&area);
+    const uint8_t *source = NULL;
+    uint32_t source_stride = 0;
+    if (input->src_buf != NULL) {
+        source_stride = input->src_stride;
+        const uint64_t source_column = (uint64_t)((int64_t)area.x1 - input->src_area->x1) * pixel_bytes;
+        const uint64_t source_row = (uint64_t)((int64_t)area.y1 - input->src_area->y1);
+        if (source_column + (uint64_t)width * pixel_bytes > source_stride ||
+            source_row > (SIZE_MAX - source_column) / source_stride) {
+            context->flush_error = ESP32OS_LVGL_INVALID;
+            return;
+        }
+        const size_t source_offset = (size_t)(source_row * source_stride + source_column);
+        source = (const uint8_t *)input->src_buf +
+                 (size_t)source_offset;
+    }
+    const uint8_t *mask = NULL;
+    uint32_t mask_stride = 0;
+    if (input->mask_buf != NULL && input->mask_res != LV_DRAW_SW_MASK_RES_FULL_COVER) {
+        if (input->mask_area == NULL || input->mask_stride < 0 ||
+            area.x1 < input->mask_area->x1 || area.y1 < input->mask_area->y1 ||
+            area.x2 > input->mask_area->x2 || area.y2 > input->mask_area->y2) {
+            context->flush_error = ESP32OS_LVGL_INVALID;
+            return;
+        }
+        mask_stride = input->mask_stride != 0 ? (uint32_t)input->mask_stride :
+                      (uint32_t)lv_area_get_width(input->mask_area);
+        const uint64_t mask_column = (uint64_t)((int64_t)area.x1 - input->mask_area->x1);
+        const uint64_t mask_row = (uint64_t)((int64_t)area.y1 - input->mask_area->y1);
+        if (mask_column + width > mask_stride || mask_row > (SIZE_MAX - mask_column) / mask_stride) {
+            context->flush_error = ESP32OS_LVGL_INVALID;
+            return;
+        }
+        const size_t mask_offset = (size_t)(mask_row * mask_stride + mask_column);
+        mask = input->mask_buf + (size_t)mask_offset;
+    }
+    if ((source != NULL && (source_stride < width * pixel_bytes || width * pixel_bytes > ESP32OS_LVGL_MAX_FLUSH_BYTES)) ||
+        (mask != NULL && (mask_stride < width || width > ESP32OS_LVGL_MAX_FLUSH_BYTES))) {
+        context->flush_error = ESP32OS_LVGL_INVALID;
+        return;
+    }
+    uint32_t max_rows = remaining;
+    if (source != NULL) {
+        uint32_t rows = 1u + (ESP32OS_LVGL_MAX_FLUSH_BYTES - width * pixel_bytes) / source_stride;
+        if (rows < max_rows) max_rows = rows;
+    }
+    if (mask != NULL) {
+        uint32_t rows = 1u + (ESP32OS_LVGL_MAX_FLUSH_BYTES - width) / mask_stride;
+        if (rows < max_rows) max_rows = rows;
+    }
+    int32_t y = area.y1;
+    while (remaining != 0) {
+        const uint32_t rows = remaining < max_rows ? remaining : max_rows;
+        const esp32os_rgb565_blend request = {
+            .x = area.x1, .y = y, .width = width, .height = rows,
+            .format = source == NULL ? ESP32OS_RGB565_BLEND_COLOR :
+                      pixel_bytes == 4u ? ESP32OS_RGB565_BLEND_XRGB8888 : ESP32OS_RGB565_BLEND_IMAGE,
+            .color = source != NULL ? 0u : lv_color_to_u16(input->color), .opacity = input->opa,
+            .pixels = source, .pixels_length = source != NULL ? (rows - 1u) * source_stride + width * pixel_bytes : 0u,
+            .pixels_stride = source_stride,
+            .mask = mask, .mask_length = mask != NULL ? (rows - 1u) * mask_stride + width : 0u,
+            .mask_stride = mask_stride,
+        };
+        const uint64_t start = context->clock->monotonic_ns();
+        int32_t status = context->rgb565_direct->blend(&request);
+        const uint64_t end = context->clock->monotonic_ns();
+        context->draw_ns += end >= start ? end - start : 0;
+        ++context->draw_count;
+        if (status != 0) {
+            context->flush_error = status < 0 ? status : ESP32OS_LVGL_INVALID;
+            return;
+        }
+        y += (int32_t)rows;
+        remaining -= rows;
+        if (remaining != 0) {
+            if (source != NULL) source += (size_t)rows * source_stride;
+            if (mask != NULL) mask += (size_t)rows * mask_stride;
+        }
+    }
+}
+
+static void flush_wait(lv_display_t *display)
+{
+    (void)display;
+}
+
 static void flush_display(lv_display_t *display, const lv_area_t *area, uint8_t *pixels)
 {
     esp32os_lvgl *context = (esp32os_lvgl *) lv_display_get_user_data(display);
     const uint64_t flush_start = context->clock->monotonic_ns();
     const int32_t width_signed = area->x2 - area->x1 + 1;
     const int32_t height_signed = area->y2 - area->y1 + 1;
-    if (context->flush_error != 0) {
-        lv_display_flush_ready(display);
-        return;
-    }
+    if (context->flush_error != 0) goto ready;
     if (width_signed <= 0 || height_signed <= 0 || pixels == NULL ||
         area->x1 < 0 || area->y1 < 0 ||
         area->x2 >= (int32_t) context->width || area->y2 >= (int32_t) context->height) {
         context->flush_error = ESP32OS_LVGL_INVALID;
-        lv_display_flush_ready(display);
-        return;
+        goto ready;
     }
 
     const uint32_t width = (uint32_t) width_signed;
     const uint32_t row_bytes = width * 2u;
     if ((uint64_t)row_bytes * (uint32_t)height_signed > context->draw_buffer_size) {
         context->flush_error = ESP32OS_LVGL_INVALID;
-        lv_display_flush_ready(display);
-        return;
+        goto ready;
     }
-    for (uint32_t row = 0; row < (uint32_t)height_signed; ++row) {
-        memcpy(context->frame_buffer + (((uint32_t)area->y1 + row) * context->width + (uint32_t)area->x1) * 2u,
-               pixels + row * row_bytes, row_bytes);
-    }
-    if (context->flush_count == 0) context->dirty = *area;
-    else {
-        if (area->x1 < context->dirty.x1) context->dirty.x1 = area->x1;
-        if (area->y1 < context->dirty.y1) context->dirty.y1 = area->y1;
-        if (area->x2 > context->dirty.x2) context->dirty.x2 = area->x2;
-        if (area->y2 > context->dirty.y2) context->dirty.y2 = area->y2;
+    if (context->rgb565_direct == NULL) {
+        const int32_t draw_status = context->rgb565->draw(
+            area->x1, area->y1, width, (uint32_t)height_signed,
+            pixels, row_bytes * (uint32_t)height_signed);
+        if (draw_status != 0) {
+            context->flush_error = draw_status < 0 ? draw_status : ESP32OS_LVGL_INVALID;
+            goto ready;
+        }
     }
     ++context->flush_count;
     context->flush_pixels += (uint64_t)width * (uint32_t)height_signed;
-    lv_display_flush_ready(display);
+ready:
+    if (lv_display_flush_is_last(display)) lv_display_flush_ready(display);
     const uint64_t flush_end = context->clock->monotonic_ns();
     const uint64_t elapsed = flush_end >= flush_start ? flush_end - flush_start : 0;
     context->flush_ns += elapsed;
@@ -234,16 +374,9 @@ static int32_t render(esp32os_lvgl *context, bool invalidate, bool acknowledge, 
     const uint64_t timer_start = context->clock->monotonic_ns();
     *next_delay = lv_timer_handler();
     const uint64_t timer_end = context->clock->monotonic_ns();
-    if (context->flush_error == 0 && context->flush_count != 0) {
-        const uint64_t draw_start = context->clock->monotonic_ns();
-        const int32_t presented = context->rgb565->present(
-            context->width, context->height, context->frame_buffer, context->width * context->height * 2u,
-            context->dirty.x1, context->dirty.y1,
-            (uint32_t)(context->dirty.x2 - context->dirty.x1 + 1),
-            (uint32_t)(context->dirty.y2 - context->dirty.y1 + 1));
-        context->draw_ns = context->clock->monotonic_ns() - draw_start;
-        context->draw_count = 1;
-        if (presented != 0) context->flush_error = presented < 0 ? presented : ESP32OS_LVGL_INVALID;
+    if (context->rgb565_direct == NULL) {
+        context->draw_ns = context->flush_ns;
+        context->draw_count = context->flush_count;
     }
     const int32_t end_status = context->api->redraw(0);
     const uint64_t end_end = context->clock->monotonic_ns();
@@ -280,8 +413,8 @@ static int32_t render(esp32os_lvgl *context, bool invalidate, bool acknowledge, 
     return 0;
 }
 
-int32_t esp32os_lvgl_create(const esp32os_api *api, const char *title, uint32_t title_len,
-                            uint32_t buffer_lines, esp32os_lvgl **output)
+static int32_t create_lvgl(const esp32os_api *api, const char *title, uint32_t title_len,
+                           uint32_t buffer_lines, esp32os_lvgl **output, bool direct)
 {
     if (output == NULL) return ESP32OS_LVGL_INVALID;
     *output = NULL;
@@ -292,24 +425,32 @@ int32_t esp32os_lvgl_create(const esp32os_api *api, const char *title, uint32_t 
     if (active_context != NULL) return ESP32OS_LVGL_BUSY;
 
     const void *table = NULL;
-    int32_t status = api->get_interface(ESP32OS_CAP_RGB565, 2, &table);
+    int32_t status = api->get_interface(ESP32OS_CAP_RGB565, 1, &table);
     if (status != 0) {
-        static const char message[] = "LVGL requires RGB565 v2 frame presentation; update ESP32-OS firmware";
+        static const char message[] = "LVGL requires RGB565 drawing; update ESP32-OS firmware";
         api->log(message, sizeof(message) - 1u);
         return status;
     }
-    if (table == NULL || ((const uint32_t *) table)[0] != 2u ||
-        ((const uint32_t *) table)[1] < sizeof(esp32os_rgb565_v2) ||
-        ((const esp32os_rgb565_v2 *)table)->present == NULL)
+    if (table == NULL || ((const uint32_t *) table)[0] != 1u ||
+        ((const uint32_t *) table)[1] < sizeof(esp32os_rgb565_v1) ||
+        ((const esp32os_rgb565_v1 *)table)->draw == NULL)
         return ESP32OS_LVGL_INVALID;
-    const esp32os_rgb565_v2 *rgb565 = table;
+    const esp32os_rgb565_v1 *rgb565 = table;
 
-    table = NULL;
-    status = api->get_interface(ESP32OS_CAP_IMAGE_BUFFER, 1, &table);
-    if (status != 0) return status;
-    const esp32os_image_buffer_v1 *images = table;
-    if (images == NULL || images->version != 1 || images->struct_size < sizeof(*images) ||
-        images->allocate == NULL || images->release == NULL) return ESP32OS_LVGL_INVALID;
+    const esp32os_rgb565_v3 *rgb565_direct = NULL;
+    if (direct) {
+        table = NULL;
+        status = api->get_interface(ESP32OS_CAP_RGB565, 3, &table);
+        if (status == 0) {
+            if (table == NULL || ((const uint32_t *)table)[0] != 3u ||
+                ((const uint32_t *)table)[1] < sizeof(esp32os_rgb565_v3) ||
+                ((const esp32os_rgb565_v3 *)table)->blend == NULL)
+                return ESP32OS_LVGL_INVALID;
+            rgb565_direct = table;
+        } else if (status != ESP32OS_UNSUPPORTED) {
+            return status < 0 ? status : ESP32OS_LVGL_INVALID;
+        }
+    }
 
     table = NULL;
     status = api->get_interface(ESP32OS_CAP_CLOCK, 1, &table);
@@ -325,7 +466,7 @@ int32_t esp32os_lvgl_create(const esp32os_api *api, const char *title, uint32_t 
     context->api = api;
     context->clock = clock;
     context->rgb565 = rgb565;
-    context->images = images;
+    context->rgb565_direct = rgb565_direct;
     context->needs_full_redraw = true;
 
     status = api->redraw(1);
@@ -368,13 +509,6 @@ int32_t esp32os_lvgl_create(const esp32os_api *api, const char *title, uint32_t 
         return ESP32OS_LVGL_NO_MEMORY;
     }
 
-    context->frame_buffer = images->allocate(context->width * context->height * 2u);
-    if (context->frame_buffer == NULL) {
-        api->free(context->lvgl_pool);
-        api->free(context->draw_buffer);
-        api->free(context);
-        return ESP32OS_LVGL_NO_MEMORY;
-    }
     active_context = context;
     lv_init();
     if (!context->lvgl_pool_requested) {
@@ -390,9 +524,17 @@ int32_t esp32os_lvgl_create(const esp32os_api *api, const char *title, uint32_t 
     context->base_screen = lv_display_get_screen_active(context->display);
     lv_display_set_color_format(context->display, LV_COLOR_FORMAT_RGB565);
     lv_display_set_flush_cb(context->display, flush_display);
+    lv_display_set_flush_wait_cb(context->display, flush_wait);
     lv_display_set_user_data(context->display, context);
     lv_display_set_buffers(context->display, context->draw_buffer, NULL,
                            context->draw_buffer_size, LV_DISPLAY_RENDER_MODE_PARTIAL);
+    if (context->rgb565_direct != NULL) {
+        if (!register_direct_blend()) {
+            esp32os_lvgl_destroy(context);
+            return ESP32OS_LVGL_NO_MEMORY;
+        }
+        context->blend_handler_registered = true;
+    }
 
     context->pointer = lv_indev_create();
     if (context->pointer == NULL) {
@@ -430,6 +572,18 @@ int32_t esp32os_lvgl_create(const esp32os_api *api, const char *title, uint32_t 
     return 0;
 }
 
+int32_t esp32os_lvgl_create(const esp32os_api *api, const char *title, uint32_t title_len,
+                            uint32_t buffer_lines, esp32os_lvgl **output)
+{
+    return create_lvgl(api, title, title_len, buffer_lines, output, false);
+}
+
+int32_t esp32os_lvgl_create_direct(const esp32os_api *api, const char *title, uint32_t title_len,
+                                   uint32_t buffer_lines, esp32os_lvgl **output)
+{
+    return create_lvgl(api, title, title_len, buffer_lines, output, true);
+}
+
 void esp32os_lvgl_destroy(esp32os_lvgl *context)
 {
     if (context == NULL) return;
@@ -439,14 +593,12 @@ void esp32os_lvgl_destroy(esp32os_lvgl *context)
         if (context->fonts[i].handle != NULL) context->api->font_free(context->fonts[i].handle);
     }
     if (active_context == context) {
+        if (context->blend_handler_registered)
+            lv_draw_sw_unregister_blend_handler(LV_COLOR_FORMAT_RGB565);
         lv_deinit();
         active_context = NULL;
     }
     if (context->draw_buffer != NULL) context->api->free(context->draw_buffer);
-    if (context->frame_buffer != NULL && context->images->release(context->frame_buffer) != 0) {
-        static const char message[] = "LVGL: frame buffer release failed";
-        context->api->log(message, sizeof(message) - 1u);
-    }
     if (context->lvgl_pool != NULL) context->api->free(context->lvgl_pool);
     context->api->free(context);
 }

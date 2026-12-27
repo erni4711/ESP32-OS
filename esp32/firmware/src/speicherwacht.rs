@@ -78,9 +78,9 @@ pub fn zeile(sekunden: u64) -> String {
             sys::heap_caps_get_minimum_free_size(sys::MALLOC_CAP_SPIRAM) / 1024,
         )
     };
-    let programme: Vec<String> = kern::liste()
+    let programme: Vec<String> = kern::prozess::speicher_liste()
         .into_iter()
-        .map(|p| format!("{} {}/{} KB (Spitze {})", p.name, p.heap_belegt / 1024, p.heap_groesse / 1024, p.heap_spitze / 1024))
+        .map(|p| p.speicher_diagnose())
         .collect();
     // M6: Anteil der Fensterpuffer am Kern-System
     let fenster = kern::fenster::fensterpuffer();

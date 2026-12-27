@@ -510,15 +510,23 @@ pub fn ota_password_ausfuehren<R>(password: &str, action: impl FnOnce() -> R) ->
 
 #[cfg(feature = "hati")]
 pub fn hati_autostart() -> bool {
+    if cfg!(feature = "experimental-hati-eapps-no-autostart") {
+        return false;
+    }
     zahl("hati_autostart").is_some_and(|wert| wert != 0)
 }
 
-#[cfg(feature = "hati")]
+#[cfg(all(feature = "hati", not(feature = "experimental-hati-eapps-no-autostart")))]
 pub fn hati_autostart_setzen(an: bool) -> bool {
     speichern("hati_autostart", if an { "1" } else { "0" })
 }
 
-#[cfg(feature = "experimental-hati-eapps")]
+#[cfg(feature = "experimental-hati-eapps-no-autostart")]
+pub fn hati_autostart_setzen(_an: bool) -> bool {
+    false
+}
+
+#[cfg(all(feature = "experimental-hati-eapps", not(feature = "experimental-hati-eapps-no-autostart")))]
 pub(crate) fn hati_autostart_geprueft() -> Result<bool, i32> {
     match libini::lesen_geprueft(DATEI, SEKTION, "hati_autostart").map_err(|_| -9)? {
         None => Ok(false),
@@ -614,6 +622,9 @@ fn hati_eapp_setting_read(name: &str, output: &mut [u8]) -> Result<Option<usize>
     if !matches!(name, "hati_autostart" | "hati_home_assistant" | "hati_admin_pin" | "hati_admin_fingerprint") {
         return Err(-33);
     }
+    if cfg!(feature = "experimental-hati-eapps-no-autostart") && name == "hati_autostart" {
+        return Err(kern::native::UNSUPPORTED);
+    }
     let value = libini::lesen_geprueft(DATEI, SEKTION, name).map_err(|_| -9)?;
     let Some(value) = value else { return Ok(None) };
     if value.len() > output.len() {
@@ -625,6 +636,9 @@ fn hati_eapp_setting_read(name: &str, output: &mut [u8]) -> Result<Option<usize>
 
 #[cfg(feature = "hati")]
 fn hati_eapp_setting_write(name: &str, value: &[u8]) -> Result<(), i32> {
+    if cfg!(feature = "experimental-hati-eapps-no-autostart") && name == "hati_autostart" {
+        return Err(kern::native::UNSUPPORTED);
+    }
     let value = core::str::from_utf8(value).map_err(|_| -33)?;
     let saved = match name {
         "hati_autostart" => match value {
@@ -1028,7 +1042,9 @@ fn native_device_read(key: u32) -> Result<i32, i32> {
         device::BATTERY_PERCENT => i32::from(AKKU.load(Ordering::Relaxed)),
         device::BRIGHTNESS => i32::from(HELLIGKEIT.load(Ordering::Relaxed)),
         device::SCREEN_TIMEOUT => i32::try_from(BILDSCHIRM_AUS.load(Ordering::Relaxed)).map_err(|_| -33)?,
-        #[cfg(feature = "experimental-hati-eapps")]
+        #[cfg(feature = "experimental-hati-eapps-no-autostart")]
+        device::HATI_AUTOSTART => return Err(kern::native::UNSUPPORTED),
+        #[cfg(all(feature = "experimental-hati-eapps", not(feature = "experimental-hati-eapps-no-autostart")))]
         device::HATI_AUTOSTART => i32::from(hati_autostart_geprueft()?),
         device::WIFI_IPV4 => {
             let state = kern::wlan::zustand();
@@ -1067,7 +1083,9 @@ fn native_device_write(key: u32, value: i32) -> Result<(), i32> {
         device::SCREEN_TIMEOUT if value >= 0 && AUS_WAHL.contains(&(value as u32)) => {
             bildschirm_aus_setzen(value as u32)
         }
-        #[cfg(feature = "experimental-hati-eapps")]
+        #[cfg(feature = "experimental-hati-eapps-no-autostart")]
+        device::HATI_AUTOSTART => return Err(kern::native::UNSUPPORTED),
+        #[cfg(all(feature = "experimental-hati-eapps", not(feature = "experimental-hati-eapps-no-autostart")))]
         device::HATI_AUTOSTART if matches!(value, 0 | 1) => hati_autostart_setzen(value == 1),
         device::REBOOT if value == 1 => {
             return if crate::shell::neustart_anfordern() { Ok(()) } else { Err(-34) };

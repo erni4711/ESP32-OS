@@ -130,6 +130,14 @@ fn freigeben(g: usize) {
     }
 }
 
+fn stapel_frei(g: usize) -> Option<usize> {
+    // SAFETY: the kernel holds the owning process table lock; cleanup cannot
+    // delete this task or its handle while the high-water mark is sampled.
+    let g = unsafe { &*(g as *const Griff) };
+    // ESP-IDF reports bytes, unlike the standard FreeRTOS word count.
+    Some(unsafe { sys::uxTaskGetStackHighWaterMark(g.handle) } as usize)
+}
+
 /// Fremden Programm-Task anhalten (Zwangsbeenden, A6).
 fn anhalten(g: usize) -> bool {
     // SAFETY: Griff lebt bis `freigeben` (nur der Kern ruft, unter seiner
@@ -173,23 +181,25 @@ fn fortsetzen(g: usize) {
 /// Z119: Zerfällt der System-Heap trotzdem, weichen grosse Blöcke des Systems
 /// in den Pool aus (`kern::bereichspool::gross_holen`).
 const POOL_RESERVE: usize = 6 * 1024 * 1024;
-const POOL_MIN: usize = if cfg!(feature = "waveshare-lcd-x") { 4 * 1024 * 1024 } else { 8 * 1024 * 1024 };
+const POOL_MIN: usize = if cfg!(feature = "waveshare-lcd-x") { 6 * 1024 * 1024 } else { 8 * 1024 * 1024 };
 /// So viel grösster freier PSRAM-Block bleibt dem System, wenn ein Bereich
 /// am Pool vorbei aus dem System-Heap kommt.
 const RUECKFALL_RESERVE: usize = 2 * 1024 * 1024;
 
-/// Stand des Pools (frei, grösstes Stück, Grösse) in KB, None ohne Pool.
-pub fn pool_stand() -> Option<(usize, usize, usize)> {
-    pool_stand_bytes().map(|(f, b, g)| (f / 1024, b / 1024, g / 1024))
+/// Stand des Pools (frei, grösstes Stück, Gesamtgrösse, Systemblöcke) in KB.
+pub fn pool_stand() -> Option<(usize, usize, usize, usize)> {
+    pool_standwerte().map(|(f, b, g, s)| (f / 1024, b / 1024, g / 1024, s / 1024))
 }
 
 /// Stand des reservierten Pools in Bytes.
 pub fn pool_stand_bytes() -> Option<(usize, usize, usize)> {
-    let g = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    g.as_ref().map(|p| {
-        let (f, b) = p.stand();
-        (f, b, POOL_GROESSE.load(core::sync::atomic::Ordering::Relaxed))
-    })
+    pool_standwerte().map(|(frei, block, groesse, _)| (frei, block, groesse))
+}
+
+fn pool_standwerte() -> Option<(usize, usize, usize, usize)> {
+    let (frei, block, system) = kern::bereichspool::stand()?;
+    let groesse = POOL_GROESSE.load(core::sync::atomic::Ordering::Relaxed);
+    Some((frei, block, groesse, system))
 }
 static POOL_GROESSE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
@@ -213,7 +223,7 @@ pub fn pool_anlegen() {
     };
     let browser_an = desktop::konfig::BROWSER_AKTIV.load(core::sync::atomic::Ordering::Relaxed);
     let groesse = kern::bereichspool::reservierung(block, POOL_RESERVE + extra_reserve, browser_an);
-    // LCD-X reserviert genau 4 MiB; weitere Programmbereiche nutzen den System-Rueckfall.
+    // LCD-X reserviert genau 6 MiB; weitere Programmbereiche nutzen den System-Rueckfall.
     let groesse = if cfg!(feature = "waveshare-lcd-x") { groesse.min(POOL_MIN) } else { groesse };
     if groesse < POOL_MIN {
         log::warn!("Programm-Pool: PSRAM-Block nur {} KB – ohne Pool", block / 1024);
@@ -267,6 +277,7 @@ pub static BOARD: Plattform = Plattform {
     task_beenden: beenden,
     task_weg: weg,
     task_freigeben: freigeben,
+    task_stapel_frei: Some(stapel_frei),
     task_anhalten: Some(anhalten),
     task_fortsetzen: fortsetzen,
     bereich_holen: holen,

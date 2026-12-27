@@ -83,7 +83,7 @@ fn mb(b: usize) -> String {
 /// Programme in Anzeigereihenfolge: Anwendungen vor Systemdiensten („@…“),
 /// sonst in Startreihenfolge.
 pub fn liste() -> Vec<kern::ProzessInfo> {
-    let mut v = kern::liste();
+    let mut v = kern::prozess::speicher_liste();
     v.sort_by_key(|p| p.name.starts_with('@'));
     v
 }
@@ -174,6 +174,23 @@ fn speicher_text(p: &kern::ProzessInfo) -> String {
     format!("{} / {}", kb(p.heap_belegt), kb(p.heap_groesse))
 }
 
+fn speicher_details(p: &kern::ProzessInfo) -> [String; 3] {
+    let t = kern::sprache::t;
+    let stack_peak = p.stapel_spitze.map_or_else(|| "-".into(), kb);
+    [
+        format!("{}: {} / {} KB   {}: {} KB   RAM: {} KB",
+            t("Arena", "Bereich"), kb(p.heap_belegt), kb(p.heap_groesse),
+            t("Peak", "Spitze"), kb(p.heap_spitze), kb(p.ram_belegt())),
+        format!("{}: {} / {} KB   {}: {} + {} KB   {}: {} KB",
+            t("Stack peak", "Stapel-Spitze"), stack_peak, kb(p.stapel_groesse),
+            t("Heap + main", "Heap + Hauptstapel"), kb(p.heap_vorgabe), kb(p.stapel_vorgabe),
+            t("Image", "Abbild"), kb(p.abbild_groesse)),
+        format!("{}: {} KB   {}: {} KB   {}: {} KB",
+            t("Windows", "Fenster"), kb(p.fenster_groesse),
+            t("Buffers", "Puffer"), kb(p.bildpuffer_groesse), t("Spill", "Notbelegung"), kb(p.not_belegt)),
+    ]
+}
+
 /// Die zwei Zeilen unter der Liste.
 pub fn summen(v: &[kern::ProzessInfo]) -> [String; 2] {
     let t = kern::sprache::t;
@@ -214,6 +231,9 @@ fn werte(l: &Stand, v: &[kern::ProzessInfo]) -> Vec<String> {
         v.iter().map(speicher_text).collect()
     };
     w.extend(summen(v));
+    if let Some(p) = v.iter().find(|p| Some(p.pid) == l.auswahl) {
+        w.extend(speicher_details(p));
+    }
     w
 }
 
@@ -247,7 +267,7 @@ fn zeile_zeichnen(l: &Stand, i: usize, p: &kern::ProzessInfo) {
             },
         );
         for (x, b, s) in [
-            (LISTE_X + 6, PID_X - LISTE_X - 12, p.name),
+            (LISTE_X + 6, PID_X - LISTE_X - 12, p.anzeigename()),
             (PID_X, 50, &pid),
             (FADEN_X, 50, &faeden),
             (ALT_ZAHL_X, 180, &speicher),
@@ -361,6 +381,16 @@ fn summen_zeichnen(v: &[kern::ProzessInfo]) {
     ui::text(LISTE_X + 12, SUMME_Y + 31, BEENDEN.0 - 40, Schrift::Klein, &zwei, f.text2);
 }
 
+fn details_zeichnen(l: &Stand, v: &[kern::ProzessInfo]) {
+    let area = (LISTE_X, 250, SICHT.2, 54);
+    ui::grund(area);
+    if let Some(p) = v.iter().find(|p| Some(p.pid) == l.auswahl) {
+        for (i, text) in speicher_details(p).iter().enumerate() {
+            ui::text(area.0 + 8, area.1 + 9 + i as i32 * 18, area.2 - 16, Schrift::Klein, text, ui::farben().text2);
+        }
+    }
+}
+
 /// Nur die Zahlen neu (ohne Fensteraufbau, Knöpfe bleiben).
 fn werte_zeichnen(l: &mut Stand, v: &[kern::ProzessInfo]) {
     let neu = werte(l, v);
@@ -379,6 +409,7 @@ fn werte_zeichnen(l: &mut Stand, v: &[kern::ProzessInfo]) {
         }
     }
     summen_zeichnen(v);
+    details_zeichnen(l, v);
 }
 
 /// Ganzes Fenster mit Knöpfen.
@@ -445,6 +476,7 @@ fn zeichnen(l: &mut Stand, v: &[kern::ProzessInfo]) {
         ui::grund(b);
         ui::meldung(b, s, *gut);
     }
+    details_zeichnen(l, v);
     sys::neuzeichnen(2);
 }
 

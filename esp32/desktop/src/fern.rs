@@ -10,8 +10,8 @@
 //!
 //! Ablauf: `GET /schluessel/` liefert die Seite (`fern.html`), die einen
 //! WebSocket (`…/ws`) öffnet. Das Gerät schickt geänderte Streifen des
-//! Bildschirms ([`streifen`], RGB565 mit einer einfachen Lauflängen-
-//! Kodierung), das nächste Bild erst, wenn der Browser das letzte
+//! Bildschirms (RGB565 mit einer einfachen Lauflängen-Kodierung) in
+//! begrenzten WebSocket-Fragmenten, das nächste Bild erst, wenn der Browser das letzte
 //! bestätigt hat. Zurück kommen Tipps, Rad und Tasten. Ein zweiter
 //! Browser löst den ersten ab.
 //!
@@ -34,8 +34,8 @@ use std::time::{Duration, Instant};
 pub const PORT: u16 = 8081;
 /// Mindestabstand zweier Bilder
 const TAKT: Duration = Duration::from_millis(40);
-/// Höhe eines Streifens beim Vergleichen
-const STREIFEN: usize = 16;
+/// Höhe eines Aufnahme- und Kodierstreifens.
+const STREIFEN: usize = sys::FERN_STREIFEN_H;
 /// Bestätigt der Browser ein Bild so lange nicht, ist er weg.
 const BILD_FRIST: Duration = Duration::from_secs(10);
 /// So lange darf eine Anfrage unvollständig sein (Browser öffnen gern
@@ -361,8 +361,12 @@ fn handschlag(schluessel: &str) -> String {
 
 /// Kopf eines Rahmens vom Server (nie maskiert).
 fn rahmen(art: u8, laenge: usize) -> Vec<u8> {
+    rahmen_teil(art, true, laenge)
+}
+
+fn rahmen_teil(art: u8, ende: bool, laenge: usize) -> Vec<u8> {
     let mut k = Vec::with_capacity(RAHMEN_MAX);
-    k.push(0x80 | art);
+    k.push(if ende { 0x80 | art } else { art });
     match laenge {
         0..126 => k.push(laenge as u8),
         126..65_536 => {
@@ -424,10 +428,10 @@ struct Gast {
     unten: bool,
     /// Tasten, die noch auf Platz im Programm warten
     tasten: VecDeque<Taste>,
-    /// Bild, das der Browser zeigt
-    alt: Vec<u16>,
-    /// Änderungszähler des letzten Bildes
-    gesehen: Option<u32>,
+    /// Letzte übertragene Revision jedes Streifens.
+    gesehen: Vec<Option<u32>>,
+    /// Nächste Zeile und ob ein fragmentiertes Bild begonnen wurde.
+    lauf: Option<(usize, bool)>,
     zuletzt: Instant,
     bilder: u32,
     bytes: u64,
@@ -446,13 +450,8 @@ impl Drop for Gast {
 }
 
 impl Gast {
-    /// `alt` wird wiederverwendet (vom vorigen Browser): drei volle Bilder
-    /// zugleich passten nicht sicher in den Heap.
-    fn neu(v: Verbindung, von: String, ein: Vec<u8>, mut alt: Vec<u16>, pixel: usize) -> Gast {
-        // schwarz wie die leere Zeichenfläche im Browser
-        alt.clear();
-        alt.resize(pixel, 0);
-        Gast { v, von, ein, bereit: true, unten: false, tasten: VecDeque::new(), alt, gesehen: None, zuletzt: Instant::now(), bilder: 0, bytes: 0, zeiten: [0; 3] }
+    fn neu(v: Verbindung, von: String, ein: Vec<u8>, hoehe: usize) -> Gast {
+        Gast { v, von, ein, bereit: true, unten: false, tasten: VecDeque::new(), gesehen: vec![None; hoehe.div_ceil(STREIFEN)], lauf: None, zuletzt: Instant::now(), bilder: 0, bytes: 0, zeiten: [0; 3] }
     }
 
     /// Wartende Tasten weitergeben, solange das Programm Platz hat.
@@ -515,37 +514,59 @@ impl Gast {
         true
     }
 
-    /// Geänderte Streifen schicken; false = Verbindung zu Ende.
-    fn bild(&mut self, p: &mut kern::grafik::Puffer, aus: &mut Vec<u8>) -> bool {
-        if !self.bereit {
-            return self.zuletzt.elapsed() < BILD_FRIST;
+    /// Einen Streifen senden; Netz-I/O findet nie während der Aufnahme statt.
+    fn bild(&mut self, p: &mut kern::grafik::Puffer, hoehe: usize, aus: &mut Vec<u8>) -> bool {
+        if self.lauf.is_none() {
+            if !self.bereit {
+                return self.zuletzt.elapsed() < BILD_FRIST;
+            }
+            if self.zuletzt.elapsed() < TAKT {
+                return true;
+            }
         }
-        if self.zuletzt.elapsed() < TAKT {
-            return true;
-        }
+        let (y, mut begonnen) = self.lauf.unwrap_or((0, false));
+        let zeilen = STREIFEN.min(hoehe - y);
+        p.h = zeilen;
         let t = Instant::now();
-        let Some(stand) = sys::mitlesen(p, self.gesehen) else { return true };
-        self.zuletzt = Instant::now();
+        let stand = match sys::fern_streifen(p, y, hoehe, self.gesehen[y / STREIFEN]) {
+            Ok(stand) => stand,
+            Err(error) => {
+                sys::debug_text(&format!("Fernbedienung: Bildschirmaufnahme fehlgeschlagen: {error}"));
+                return false;
+            }
+        };
         self.zeiten[0] += t.elapsed().as_micros() as u32;
-        self.gesehen = Some(stand);
-        // vorn Platz für den Rahmen: alles in einem Stück senden
-        aus.clear();
-        aus.resize(RAHMEN_MAX, 0);
-        aus.push(1);
-        if streifen(&mut self.alt, &p.px, p.w, aus) == 0 {
-            return true;
+        let ende = y + zeilen == hoehe;
+        if let Some(stand) = stand {
+            aus.clear();
+            aus.resize(RAHMEN_MAX, 0);
+            if !begonnen { aus.push(1); }
+            let t = Instant::now();
+            kodieren(0, y, p.w, &p.px[..p.w * zeilen], aus);
+            self.zeiten[1] += t.elapsed().as_micros() as u32;
+            let kopf = rahmen_teil(if begonnen { 0 } else { 2 }, ende, aus.len() - RAHMEN_MAX);
+            let ab = RAHMEN_MAX - kopf.len();
+            aus[ab..RAHMEN_MAX].copy_from_slice(&kopf);
+            self.bytes += (aus.len() - ab) as u64;
+            let t = Instant::now();
+            let ok = self.v.schreiben(&aus[ab..]);
+            self.zeiten[2] += t.elapsed().as_micros() as u32;
+            if !ok { return false; }
+            self.gesehen[y / STREIFEN] = Some(stand);
+            begonnen = true;
         }
-        self.zeiten[1] += self.zuletzt.elapsed().as_micros() as u32;
-        self.bereit = false;
-        self.bilder += 1;
-        let kopf = rahmen(2, aus.len() - RAHMEN_MAX);
-        let ab = RAHMEN_MAX - kopf.len();
-        aus[ab..RAHMEN_MAX].copy_from_slice(&kopf);
-        self.bytes += (aus.len() - ab) as u64;
-        let t = Instant::now();
-        let ok = self.v.schreiben(&aus[ab..]);
-        self.zeiten[2] += t.elapsed().as_micros() as u32;
-        ok
+        if ende {
+            if begonnen {
+                if stand.is_none() && !self.v.schreiben(&rahmen_teil(0, true, 0)) { return false; }
+                self.bereit = false;
+                self.bilder += 1;
+            }
+            self.lauf = None;
+            self.zuletzt = Instant::now();
+        } else {
+            self.lauf = Some((y + zeilen, begonnen));
+        }
+        true
     }
 }
 
@@ -678,17 +699,20 @@ pub fn programm() {
     sys::debug_text(&format!("Fernbedienung: Port {port}, {fehler:?}"));
     let (w, h) = crate::shell::bildschirm();
     let (w, h) = (w as usize, h as usize);
-    let mut puffer = kern::grafik::Puffer::neu(w, h, 0);
-    // gleich für den schlimmsten Fall (Foto über den ganzen Bildschirm):
-    // Verdoppeln beim Wachsen liesse im Heap Lücken zurück
-    let mut aus = Vec::with_capacity(w * h * 2 + w * h / 16 + 4096);
+    let rows = h.min(STREIFEN);
+    let mut puffer = kern::grafik::Puffer::neu(w, rows, 0);
+    let mut aus = Vec::with_capacity(RAHMEN_MAX + 1 + 8 + w * rows * 3);
     let mut gast: Option<Gast> = None;
     let mut anfragen: Vec<Anfrage> = Vec::new();
     let mut ip = eigene_adresse();
     let mut log = Instant::now();
     loop {
         // verbunden alle 10 ms, sonst seltener nachsehen
-        let e = sys::warte_ereignis_max(if gast.is_some() { 1 } else { 5 });
+        let e = if gast.as_ref().is_some_and(|g| g.lauf.is_some()) {
+            sys::pruefe_ereignis()
+        } else {
+            sys::warte_ereignis_max(if gast.is_some() { 1 } else { 5 })
+        };
         let mut neu = e == 1;
         let mut ende = false;
         match e {
@@ -741,22 +765,20 @@ pub fn programm() {
             neu |= v.neu;
             if neuer_gast {
                 sys::debug_text(&format!("Fernbedienung: verbunden mit {von}"));
-                // löst einen anderen Browser ab (erst weg, dann neu: Heap)
-                let alt = gast.as_mut().map(|g| core::mem::take(&mut g.alt)).unwrap_or_default();
                 drop(gast.take());
-                gast = Some(Gast::neu(v, von, rest, alt, w * h));
+                gast = Some(Gast::neu(v, von, rest, h));
                 neu = true;
             }
         }
         if let Some(g) = &mut gast {
-            let weiter = g.lesen() && g.bild(&mut puffer, &mut aus);
+            let weiter = g.lesen() && g.bild(&mut puffer, h, &mut aus);
             ende |= g.v.stopp;
             neu |= core::mem::take(&mut g.v.neu);
             STAND.setzen(&format!("verbunden mit {}, {} Bilder, {} KB", g.von, g.bilder, g.bytes / 1024));
             if log.elapsed() >= Duration::from_secs(5) {
                 log = Instant::now();
                 let [l, v, s] = g.zeiten.map(|z| z / 1000 / g.bilder.max(1));
-                sys::debug_text(&format!("Fernbedienung: {} (je Bild lesen {l}, vergleichen {v}, senden {s} ms)", STAND.holen()));
+                sys::debug_text(&format!("Fernbedienung: {} (je Bild lesen {l}, kodieren {v}, senden {s} ms)", STAND.holen()));
             }
             if !weiter {
                 sys::debug_text(&format!("Fernbedienung: getrennt nach {} Bildern, {} KB", g.bilder, g.bytes / 1024));

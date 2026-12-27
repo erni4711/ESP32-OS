@@ -43,6 +43,10 @@ fn app() {
         let write = |key: &str, value: &[u8]| {
             (settings.write)(handle, key.as_ptr(), key.len() as u32, value.as_ptr(), value.len() as u32)
         };
+        if cfg!(feature = "experimental-hati-eapps-no-autostart") {
+            check(read("hati_autostart", &mut out) == native::UNSUPPORTED,
+                "autostart setting unavailable in disabled build");
+        }
         check(read("hati_admin_pin", &mut out) == -5, "missing PIN");
         check(write("hati_admin_pin", b"0123") == 0, "set PIN");
         check(read("hati_admin_pin", &mut out[..2]) == -37, "small output");
@@ -54,9 +58,16 @@ fn app() {
         if table.is_null() { return; }
         let device = &*table.cast::<native::DeviceInterface>();
         let mut initial = -1;
-        check((device.read)(kern::native_device::HATI_AUTOSTART, &mut initial) == 0 && initial == 0, "missing autostart defaults off");
-        check(write("hati_autostart", b"1") == 0, "set autostart");
-        check(write("hati_autostart", b"2") == -33, "reject malformed autostart");
+        if cfg!(feature = "experimental-hati-eapps-no-autostart") {
+            check((device.read)(kern::native_device::HATI_AUTOSTART, &mut initial) == native::UNSUPPORTED,
+                "autostart device property unavailable in disabled build");
+            check(write("hati_autostart", b"1") == native::UNSUPPORTED,
+                "cannot enable autostart in disabled build");
+        } else {
+            check((device.read)(kern::native_device::HATI_AUTOSTART, &mut initial) == 0 && initial == 0, "missing autostart defaults off");
+            check(write("hati_autostart", b"1") == 0, "set autostart");
+            check(write("hati_autostart", b"2") == -33, "reject malformed autostart");
+        }
         let ha = br#"["https://example.test","token"]"#;
         check(write("hati_home_assistant", ha) == 0, "set HA");
         check(read("hati_home_assistant", &mut out) == ha.len() as i32 && &out[..ha.len()] == ha, "read HA");
@@ -68,14 +79,21 @@ fn app() {
         if table.is_null() { return; }
         let device = &*table.cast::<native::DeviceInterface>();
         let mut value = -1;
-        check((device.read)(kern::native_device::HATI_AUTOSTART, &mut value) == 0 && value == 1, "read existing autostart");
-        check((device.write)(kern::native_device::HATI_AUTOSTART, 0) == 0, "disable autostart");
-        check((device.read)(kern::native_device::HATI_AUTOSTART, &mut value) == 0 && value == 0, "read disabled autostart");
-        check((device.write)(kern::native_device::HATI_AUTOSTART, 2) == -33, "reject invalid device autostart");
-        check((device.write)(kern::native_device::HATI_AUTOSTART, 1) == 0, "enable autostart");
-        check(kolibri::libini::schreiben(desktop::konfig::DATEI, "system", "hati_autostart", "invalid"), "set malformed autostart");
-        check((device.read)(kern::native_device::HATI_AUTOSTART, &mut value) == -33, "reject malformed persisted autostart");
-        check((device.write)(kern::native_device::HATI_AUTOSTART, 1) == 0, "restore autostart");
+        if cfg!(feature = "experimental-hati-eapps-no-autostart") {
+            check((device.read)(kern::native_device::HATI_AUTOSTART, &mut value) == native::UNSUPPORTED,
+                "autostart remains unavailable in disabled build");
+            check((device.write)(kern::native_device::HATI_AUTOSTART, 1) == native::UNSUPPORTED,
+                "device cannot enable autostart in disabled build");
+        } else {
+            check((device.read)(kern::native_device::HATI_AUTOSTART, &mut value) == 0 && value == 1, "read existing autostart");
+            check((device.write)(kern::native_device::HATI_AUTOSTART, 0) == 0, "disable autostart");
+            check((device.read)(kern::native_device::HATI_AUTOSTART, &mut value) == 0 && value == 0, "read disabled autostart");
+            check((device.write)(kern::native_device::HATI_AUTOSTART, 2) == -33, "reject invalid device autostart");
+            check((device.write)(kern::native_device::HATI_AUTOSTART, 1) == 0, "enable autostart");
+            check(kolibri::libini::schreiben(desktop::konfig::DATEI, "system", "hati_autostart", "invalid"), "set malformed autostart");
+            check((device.read)(kern::native_device::HATI_AUTOSTART, &mut value) == -33, "reject malformed persisted autostart");
+            check((device.write)(kern::native_device::HATI_AUTOSTART, 1) == 0, "restore autostart");
+        }
         check((device.read)(kern::native_device::BATTERY_PERCENT, &mut value) == 0 && value == 255, "unknown battery");
         check((device.read)(kern::native_device::BRIGHTNESS, &mut value) == 0 && value == 8, "default brightness");
         check((device.write)(kern::native_device::BRIGHTNESS, 4) == 0, "set brightness");
@@ -123,6 +141,9 @@ fn legacy_settings_are_accessed_through_owned_namespace() {
     kern::init(&kern::PC, PROGRAMS);
     kern::datei::einhaengen("/sys", &root);
     assert!(kolibri::libini::schreiben(desktop::konfig::DATEI, "system", "setup", "unchanged"));
+    if cfg!(feature = "experimental-hati-eapps-no-autostart") {
+        assert!(kolibri::libini::schreiben(desktop::konfig::DATEI, "system", "hati_autostart", "1"));
+    }
     desktop::konfig::hati_eapp_storage_registrieren().unwrap();
     desktop::konfig::native_device_registrieren();
     desktop::taskmanager::speicher_quelle_setzen(|| [(12 * 1024, 32 * 1024), (64 * 1024, 128 * 1024)]);
@@ -143,7 +164,10 @@ fn legacy_settings_are_accessed_through_owned_namespace() {
         assert!(failures.is_empty(), "{failures:?}");
     }
     assert_eq!(desktop::konfig::hati_admin_pin(), Ok(None));
-    assert!(desktop::konfig::hati_autostart());
+    assert_eq!(desktop::konfig::hati_autostart(), !cfg!(feature = "experimental-hati-eapps-no-autostart"));
+    if cfg!(feature = "experimental-hati-eapps-no-autostart") {
+        assert_eq!(kolibri::libini::lesen(desktop::konfig::DATEI, "system", "hati_autostart").as_deref(), Some("1"));
+    }
     assert_eq!(desktop::konfig::HELLIGKEIT.load(std::sync::atomic::Ordering::Relaxed), 4);
     assert_eq!(desktop::konfig::BILDSCHIRM_AUS.load(std::sync::atomic::Ordering::Relaxed), 300);
     assert_eq!(REBOOTS.load(Ordering::SeqCst), 1);

@@ -411,6 +411,32 @@ fn render_popup_frame(
     Ok(())
 }
 
+fn draw_loading_splash(
+    app: &App<'_>,
+    transport: &mut DocumentTransport<'_, PendingEvents<'_>>,
+    size: (u32, u32),
+) -> Result<()> {
+    open_popup_scene(transport, app, "HATi Panel")?;
+    let (peer, scene) = transport.events_mut().popup_scene.take().ok_or(Error::INVALID)?;
+    let result = (|| {
+        let width = u16::try_from(size.0).map_err(|_| Error::INVALID)?;
+        let height = u16::try_from(size.1).map_err(|_| Error::INVALID)?;
+        let center = i16::try_from(size.1 / 2).map_err(|_| Error::INVALID)?;
+        scene.clear(transport).map_err(|error| error.cause)?;
+        scene.rect(transport, 0, 0, width, height, 0, visual::BACKGROUND).map_err(|error| error.cause)?;
+        scene.label_box(transport, hati_ipc::LvglLabelBox {
+            x: 0, y: center - 40, width, height: 40, color: 0xFFFFFF,
+            font_size: 28, alignment: 1, center_y: true,
+        }, "HATi Panel").map_err(|error| error.cause)?;
+        scene.label_box(transport, hati_ipc::LvglLabelBox {
+            x: 0, y: center + 4, width, height: 24, color: 0xA7B2BD,
+            font_size: 14, alignment: 1, center_y: true,
+        }, "Loading...").map_err(|error| error.cause)
+    })();
+    transport.events_mut().popup_scene = Some((peer, scene));
+    result
+}
+
 impl DesktopTransport for DocumentTransport<'_, PendingEvents<'_>> {
     fn draw_climate(
         &mut self, app: &App<'_>, popup: &mut climate::Popup, size: (u32, u32), fonts: &visual::Fonts<'_>,
@@ -1062,17 +1088,26 @@ where
     Ok(())
 }
 
+fn restore_dart_panel_window(app: &App<'_>) -> Result<()> {
+    app.process()?.window_layer(true)?;
+    // Acknowledge the layer-change redraw before reopening the LVGL scene,
+    // which must remain above this window.
+    app.fullscreen("HATi Panel")?;
+    Ok(())
+}
+
 fn launch_dart(app: &App<'_>) -> Result<u32> {
     let process = app.process()?;
     process.window_layer(false)?;
     let result = process.launch("/sys/apps/hatidart-lvgl.eapp", "");
     if let Err(error) = result {
         app.log(&format!("HATi Panel: Dart launch failed ({})", error.0))?;
-        process.window_layer(true)?;
+        restore_dart_panel_window(app)?;
     }
     result
 }
 
+#[cfg(test)]
 fn browse<T: DesktopTransport>(
     app: &App<'_>,
     transport: &mut T,
@@ -1083,7 +1118,23 @@ fn browse<T: DesktopTransport>(
 where
     T::Error: core::fmt::Debug,
 {
-    let (width, height) = app.fullscreen("HATi Panel")?;
+    let size = app.fullscreen("HATi Panel")?;
+    browse_with_size(app, transport, grid, live_enabled, close_requested, size, false)
+}
+
+fn browse_with_size<T: DesktopTransport>(
+    app: &App<'_>,
+    transport: &mut T,
+    grid: Grid,
+    live_enabled: bool,
+    close_requested: impl Fn(&T) -> bool,
+    size: (u32, u32),
+    startup_splash: bool,
+) -> Result<()>
+where
+    T::Error: core::fmt::Debug,
+{
+    let (width, height) = size;
     if width < 160 || height <= 48 {
         return Err(Error::INVALID);
     }
@@ -1091,7 +1142,7 @@ where
     if !live_enabled {
         energy.disable();
     }
-    let result = browse_inner(app, transport, grid, live_enabled, close_requested, &mut energy);
+    let result = browse_inner(app, transport, grid, live_enabled, close_requested, &mut energy, size, startup_splash);
     let scene_cleanup = transport.close_popup_scene(app);
     if let Err(error) = scene_cleanup {
         app.log(&format!("HATi Panel: popup scene cleanup failed ({})", error.0))?;
@@ -1111,6 +1162,8 @@ fn browse_inner<T: DesktopTransport>(
     live_enabled: bool,
     close_requested: impl Fn(&T) -> bool,
     energy: &mut energy::Energy,
+    size: (u32, u32),
+    startup_splash: bool,
 ) -> Result<()>
 where
     T::Error: core::fmt::Debug,
@@ -1119,7 +1172,7 @@ where
     let mut live_enabled = live_enabled;
     let mut folder = 0;
     let mut generation = 0;
-    let (screen_width, screen_height) = app.fullscreen("HATi Panel")?;
+    let (screen_width, screen_height) = if startup_splash { size } else { app.fullscreen("HATi Panel")? };
     if screen_width < 160 || screen_height <= 48 {
         return Err(Error::INVALID);
     }
@@ -1192,6 +1245,9 @@ where
     let now = || clock.as_ref().map(|clock| clock.monotonic_ns());
     let mut overlay = StatusOverlay::new(status, now());
     let mut renderer = render::Renderer::new();
+    if startup_splash {
+        renderer.start_initial_panel(size);
+    }
     transport.configure_previews(app, &grid, screen_width as i32, screen_height as i32)?;
     transport.draw_panel(
         &mut renderer, app,
@@ -1219,7 +1275,7 @@ where
         } else {
             250
         };
-        let event = transport.next_ui_event(app, timeout)?;
+        let mut event = transport.next_ui_event(app, timeout)?;
         let overlay_expired = overlay.advance(now(), if event.kind == EVENT_TIMEOUT { timeout } else { 0 });
         if event.kind == EVENT_TIMEOUT && timeout != 0 && live_pending {
             live_dirty = true;
@@ -1247,13 +1303,16 @@ where
         if close_event(event) {
             return Ok(());
         }
+        if renderer.initial_panel_pending() && matches!(event.kind, EVENT_BUTTON | EVENT_POINTER) {
+            event.kind = EVENT_TIMEOUT;
+        }
         let mut dart_notice = None;
         let mut climate_notice = None;
         if let Some((pid, status_error)) = dart {
             match app.process().and_then(|process| process.status(pid)) {
                 Ok(ProcessState::Running) => dart = Some((pid, false)),
                 Ok(exit) => {
-                    app.process()?.window_layer(true)?;
+                    restore_dart_panel_window(app)?;
                     dart = None;
                     generation = generation.checked_add(1).ok_or(Error::INVALID)?;
                     button_base(generation)?;
@@ -2123,6 +2182,30 @@ fn wait_for_close_scene(
     }
 }
 
+fn draw_native_splash(app: &App<'_>) -> Result<(u32, u32)> {
+    let size = app.fullscreen("HATi Panel")?;
+    if size.0 < 160 || size.1 <= 48 {
+        return Err(Error::INVALID);
+    }
+    match app.single_framebuffer() {
+        Ok(()) => app.log("HATi Panel: experimental single-framebuffer drawing enabled")?,
+        Err(Error::UNSUPPORTED) => {}
+        Err(error) => app.log(&format!("HATi Panel: single-framebuffer drawing unavailable ({})", error.0))?,
+    }
+    // Raising a new fullscreen window requests a redraw; acknowledge it before
+    // the LVGL service takes focus so it cannot interrupt every tile group.
+    let size = app.fullscreen("HATi Panel")?;
+    if size.0 < 160 || size.1 <= 48 {
+        return Err(Error::INVALID);
+    }
+    app.redraw(true)?;
+    let splash = app.rectangle(0, 0, size.0, size.1, visual::BACKGROUND)
+        .and_then(|()| app.text((size.0 as i32 / 2) - 40, (size.1 as i32 / 2) - 12, 0xFFFFFF, "HATi Panel"))
+        .and_then(|()| app.text((size.0 as i32 / 2) - 40, (size.1 as i32 / 2) + 8, 0xA7B2BD, "Loading..."));
+    render::finish(app, splash)?;
+    Ok(size)
+}
+
 fn run(app: &App<'_>, arguments: &str) -> Result<()> {
     if !arguments.is_empty() {
         return Err(Error::INVALID);
@@ -2131,12 +2214,7 @@ fn run(app: &App<'_>, arguments: &str) -> Result<()> {
     unsafe {
         ALLOCATOR.initialize(app)?;
     }
-    app.fullscreen("HATi Panel")?;
-    match app.single_framebuffer() {
-        Ok(()) => app.log("HATi Panel: experimental single-framebuffer drawing enabled")?,
-        Err(Error::UNSUPPORTED) => {}
-        Err(error) => app.log(&format!("HATi Panel: single-framebuffer drawing unavailable ({})", error.0))?,
-    }
+    let size = draw_native_splash(app)?;
     let ipc = match app.ipc() {
         Ok(ipc) => ipc,
         Err(error) => {
@@ -2194,14 +2272,16 @@ fn run(app: &App<'_>, arguments: &str) -> Result<()> {
             return wait_for_close(app, None, "HATiServices transport unavailable");
         }
     };
-    let mut loading_renderer = render::Renderer::new();
-    if let Err(error) = transport.draw_panel(
-        &mut loading_renderer, app, None, "Loading root grid; tile controls are unavailable",
-        0, None, &visual::fallback(), None, None, None,
-    ) {
+    transport.set_lvgl_timeout(60_000)?;
+    let mut loading_renderer = render::Renderer::with_size(size);
+    if let Err(error) = draw_loading_splash(app, &mut transport, size) {
+        if error == Error::CANCELLED && transport.events().close {
+            transport.close_popup_scene(app)?;
+            return Ok(());
+        }
         app.log(&format!("HATi Panel: LVGL service unavailable ({})", error.0))?;
         transport.close_popup_scene(app)?;
-        return wait_for_close(app, None, "LVGL service unavailable");
+        return Err(error);
     }
     let loaded = load_grid(&mut transport, 0);
     let mut live_enabled = false;
@@ -2213,7 +2293,6 @@ fn run(app: &App<'_>, arguments: &str) -> Result<()> {
     } else {
         match loaded {
             Ok(Some(grid)) => {
-                transport.close_popup_scene(app)?;
                 live_enabled = match LeaseClient::new(&mut transport).acquire() {
                     Ok(()) => true,
                     Err(error) => {
@@ -2229,7 +2308,7 @@ fn run(app: &App<'_>, arguments: &str) -> Result<()> {
                         }
                     }
                 }
-                browse(app, &mut transport, grid, live_enabled, |transport| transport.events().close)
+                browse_with_size(app, &mut transport, grid, live_enabled, |transport| transport.events().close, size, true)
             }
             Ok(None) => wait_for_close_scene(app, &mut transport, &mut loading_renderer, "No root grid has been configured"),
             Err(error) => {

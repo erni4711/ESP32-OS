@@ -291,17 +291,34 @@ losing the press, deleting the control or switching screens removes the highligh
 commands and click events still occur only on release. Native button captions
 are explicitly styled with light text, including Settings controls.
 
-The service retains one window-sized, row-major RGB565 backbuffer, allocated
-through the process-owned image-buffer interface (2,048,000 bytes at 1280x800).
-LVGL still renders through its small partial buffer, but flushes only copy into
-that backbuffer. After the refresh completes, RGB565 interface v2 submits its
-dirty bounding rectangle in one kernel drawing operation. On the normal
-double-scanout LCD-X profile, no partially assembled LVGL frame is presented.
+The service has no window-sized backbuffer. With RGB565 v3, LVGL blends
+directly into the kernel-owned window framebuffer; its small partial buffer
+remains allocated for LVGL bookkeeping and intermediate layers. With older
+firmware it instead renders and flushes bounded RGB565 strips. Both paths
+complete each nonempty refresh with one `lv_display_flush_ready` call, inside
+one redraw transaction. The compositor normally holds the update until it
+finishes, but can present an incomplete frame when the redraw timeout expires.
 Small label updates keep their bounded damage; an idle refresh submits nothing.
-The backbuffer counts against the process's 8 MiB image-buffer budget and is
-released with the display.
 
-This LVGL service requires firmware providing RGB565 v2 and Process v2 and fails explicitly
+While HATi Panel is the active shared-LVGL screen, the service temporarily
+requests a 500 ms redraw timeout; Dart requests 60 seconds. The service restores
+the normal 100 ms limit after each render pass, including failures. A stalled
+render can therefore delay display updates for up to the active screen's limit.
+Other shared-LVGL scenes retain the default. Partial redraw capability v2 provides
+this window-scoped timeout; it accepts 0 (restore default) or 100–60000 ms.
+On older firmware the service logs the missing capability and keeps the
+100 ms limit. Both updated firmware and service are needed for the longer hold.
+The compositor also caps its wait from when it acquires the frame target, so
+a redraw that starts later may have less than the full 500 ms. This limit is
+separate from the firmware's 250 ms hardware framebuffer handoff deadline.
+
+Panel allows up to 60 seconds for each shared-LVGL scene request because the
+service cannot answer IPC while it is rendering synchronously. UI events and
+peer failures remain serviced during the wait; cancellation and timeout are
+still reported. Panel's document requests retain their 5-second deadline, and
+other clients retain their existing deadlines.
+
+This LVGL service requires firmware providing RGB565 v1 and Process v2 and fails explicitly
 on older firmware; install matching firmware before updating the service.
 Existing applications using RGB565 v1 keep their bounded strip-drawing behavior.
 RGB565 v2 retains the v1 table prefix and adds
@@ -310,6 +327,13 @@ The source must be a complete, stable image-buffer allocation owned by the
 calling process, matching its borderless window's dimensions. Invalid geometry,
 foreign/released buffers and single-scanout mode are rejected rather than
 silently falling back to visible strip updates.
+RGB565 v3 retains the previous table prefix and adds synchronous, clipped
+solid-color and RGB565/XRGB8888 image blending with optional 8-bit masks.
+Each source or mask span is limited to 64 KiB. Direct blending supports normal
+blend mode; unsupported source formats or blend modes fail explicitly.
+The existing standalone C adapter keeps strip rendering by default; callers
+that only need these direct-blend formats can opt in with
+`esp32os_lvgl_create_direct`.
 
 The current Rust client SDK publishes an endpoint for each process and watches
 the service. An app that already publishes an IPC endpoint cannot use this SDK
@@ -454,7 +478,7 @@ the OS requests them or the new-game screen opens.
 
 Every LVGL render with display flushes logs one `LVGL timing:` line. Times are
 microseconds: `timer_us` is the complete LVGL timer handler (including
-`flush_us`), `draw_us` is the RGB565 draw calls within those flushes, and
+`flush_us`), `draw_us` is the RGB565 draw or blend calls, and
 `begin_us` and `present_us` measure the redraw begin/end calls. The line also
 reports the longest flush, flush and draw counts, and flushed pixels. Idle
 iterations do not log; logging and clock reads add some measurement overhead.
@@ -479,7 +503,9 @@ FTP must be enabled explicitly in Settings; use a trusted network and turn it
 off afterwards. Alternatively copy onto the card with a computer.
 
 Open **Start → Storage apps** (possibly under **More programs**) and tap the
-app. Refresh rescans both folders; identical filenames on different media are
+app. Swipe or use the mouse wheel to scroll the installed-app list; its scrollbar
+shows the current position. Previous and Next also move by one visible page.
+Refresh rescans both folders and returns to the top; identical filenames on different media are
 separate entries labeled Internal or microSD. Up to 64 apps are listed; an
 excess is reported, not silently truncated. Only files directly in these two
 directories are scanned. Each directory is limited to 256 entries (including
@@ -548,6 +574,75 @@ Invalid apps fail explicitly. Format details are written to the system log;
 failures after task creation are reported through the existing program crash
 dialog. File removal/replacement between launch and task startup is checked
 again before execution.
+
+### Per-EApp memory reservations
+
+An optional package trailer selects the private heap and main stack in KiB
+(1 KiB = 1024 bytes). For example, package a raw executable with 128 KiB heap
+and the existing 64 KiB stack:
+
+```powershell
+python esp32\apps\desktop_icon.py esp32\target\native-rust-apps\riscv32imac-unknown-none-elf\release\rust-counter --heap-kb 128 --stack-kb 64 --output esp32\target\native-rust-apps\rust-counter.eapp
+```
+
+These flags also work with `--name` and `--icon`. A memory-only package needs
+neither shortcut option. If only one memory flag is supplied, the other keeps
+its default. Packages without either flag are unchanged: legacy apps retain
+512 KiB heap and 64 KiB stack. Heap values must be 32 through 8192 KiB and
+stack values 16 through 256 KiB. Invalid or unsupported recognized metadata
+is rejected explicitly. Available contiguous RAM can still prevent launch;
+the loader does not silently reduce a package's reservation.
+
+The version-1 trailer is exactly `struct.pack('<8sIII', b'EAPPMEM\0', 1,
+heap_kb, stack_kb)`: 20 bytes, directly after the ELF. With a shortcut,
+the existing desktop payload and `EAPPDESK` footer follow the memory trailer.
+The 512 KiB file limit includes both trailers. Older firmware ignores this
+trailer and continues using its defaults. The runner rechecks the file and
+reservation before execution, rejecting replacement with different metadata.
+
+`rust\build.ps1` uses conservative profiles for the small stack-buffer clients:
+
+| EApp | Heap KiB | Main stack KiB | Reservation saved versus 512/64 |
+| --- | ---: | ---: | ---: |
+| Rust counter | 64 | 64 | 448 KiB |
+| Framebuffer timings | 64 | 64 | 448 KiB |
+| HATi Dart, including `hatidart-lvgl.eapp` | 128 | 64 | 384 KiB |
+
+The current packages are about 4, 10 and 12 KiB respectively. Their existing
+host interaction tests exercise these clients without an app-heap allocator.
+Launch validation temporarily buffers the child package in kernel-owned memory,
+not the launching app's heap. The child loader still needs its own heap space
+to buffer the package at startup. Complex
+HATi clients and the shared LVGL service retain 512/64; no physical stack
+reservation is reduced based on host measurements. Device peak measurements
+are still required before reducing those budgets further.
+
+Task Manager retains used/reserved memory in each row. Select an app to see
+arena peak, attributed RAM, stack peak/reservation, nominal heap/main-stack
+request, executable bytes, window backing pixels, native image buffers and
+emergency spill allocations. Firmware memory-watch logs include the same
+categories with the EApp basename and PID; native start/exit logs use the
+`EAPP-MEM` prefix.
+
+The process arena includes bookkeeping and, on firmware, its private thread
+stacks: **do not add stacks to arena-used a second time**. Stack peak is the
+sum of individual thread high-water usage, not a simultaneous program-wide
+maximum; `-`/`unavailable` means the platform cannot measure it. Ordinary
+process listing does not scan stacks; explicit diagnostics do. Window
+backing-store capacity is counted once per shared buffer. RAM attribution
+adds arena-used, executable, image buffers, windows and emergency spill
+bytes, but excludes allocator headers, TCBs and untracked/shared C, network
+and kernel allocations. Categories are sampled independently, not atomically.
+This is diagnostic attribution, not a hard total-RAM cap or exact physical
+usage. With `NativeGlobalHeap` enabled, heap requests do not become private
+reservations; shared native allocations remain included in usage.
+
+The Task Manager and crash dialogs identify EApps by their package basename
+(not their launch arguments). On memory exhaustion, `MEM failure` logs include
+the process name and PID, allocation size and arena free/largest block when
+available, memory attribution, and system free/largest-block estimates.
+Failed native and image-buffer allocations are also logged; these failures
+can be recoverable and do not necessarily terminate the app.
 
 ## Write a Rust app
 
@@ -820,7 +915,8 @@ apps generally, not just HATi Panel, and native apps are trusted code.
 Writes use the existing desktop settings and persist to the same INI file.
 In experimental HATi eapp mode, the writable HATi Autostart property accepts
 0 or 1 and shares the existing `hati_autostart` setting; other firmware modes
-report it as unsupported.
+report it as unsupported. Builds using `-HatiEappsNoAutostart` also report it
+as unsupported and reject attempts to enable it.
 As with the built-in settings UI, a persistence failure is reported but the
 live value may already have changed. This interface does not provide Wi-Fi
 configuration or desktop-ready notifications.
@@ -860,8 +956,10 @@ next boot. Return to OS exits Desktop, leaving Services running. Older firmware
 shows Autostart as unavailable. Registration failures are logged and leave the
 namespace unavailable. This mode is for controlled experiments only: back up
 HATi data first, and do not edit it concurrently through FTP, File Manager or
-other code. The native apps remain incomplete. Default firmware behavior is
-unchanged. Home Assistant
+other code. The `-HatiEappsNoAutostart` build option keeps storage and manual
+launch enabled but suppresses boot launch regardless of the persisted setting;
+it makes Autostart unavailable without changing that setting. The native apps
+remain incomplete. Default firmware behavior is unchanged. Home Assistant
 configuration, admin PIN verification and an experimental WebSocket
 authentication/subscription handshake and bounded message delivery are
 implemented. An experimental typed command queue is also present. Initial
@@ -1003,6 +1101,11 @@ heap before reaching those limits. A `--media media-source://...`
 argument plays a different HA Media root directly. `--entity camera.example` opens
 an HA image entity's PNG or JPEG artwork (512 KiB and 1920 × 1088 total pixels
 maximum). Both HA paths are experimental and have not been verified on a device.
+Gallery and Camera show readable image errors in both native and shared-LVGL
+views. Their logs retain the numeric error and, for HA entities, the entity ID.
+Services logs the fetch phase, available HTTP status and received byte count
+for failed metadata and image transfers without logging URLs or credentials.
+An I/O error can have multiple causes; use the service log for available details.
 A folder argument without these options opens an SD folder directly. The chooser
 cannot select entities yet. HA GIFs use bounded temporary media storage for
 animation; previews use the same authenticated media-fetch path as fullscreen.
@@ -1185,7 +1288,19 @@ older firmware's font allocation. Icon names
 use the built-in HATi mapping; `none` disables an icon. A Settings tile shows
 the battery level and opens a device settings page with HA and Wi-Fi status,
 memory, brightness, screen timeout, Autostart and Return to OS controls, and a
-two-step reboot. Device
+two-step reboot with a red confirmation button. On the standard 640x360 desktop,
+the settings page uses a compact layout with brightness and timeout controls side
+by side; all buttons remain visible.
+At startup, HATi Panel displays a loading splash while it reads the root grid and
+prepares the panel. It then replaces the splash with the panel background and
+reveals one completed LVGL tile group per drawing turn, rather than staging
+one full-screen frame. Tile controls remain inactive until all initial tiles
+and the status group are ready. Later live updates retain their existing
+incremental behavior. Missing or invalid root
+grids still display their existing error status.
+If the shared LVGL service cannot initialize the panel at startup, HATi Panel logs
+the error and exits instead of waiting on an error screen.
+Device
 settings use the OS's discrete brightness and timeout values; missing
 capabilities are shown as unavailable. SSID, BSSID and transmit power are not
 currently exposed by the OS device interface. Other tile controls and the
@@ -1893,7 +2008,7 @@ returns errors through `Result`.
   unsupported execution platform -34. A failed operation is also logged.
   Buffers must be valid and remain alive for the synchronous call.
 
-By default, the app gets a 512 KiB heap and 64 KiB main stack in PSRAM, plus a separate
+Without memory metadata, the app gets a 512 KiB heap and 64 KiB main stack in PSRAM, plus a separate
 PSRAM executable allocation. Images are limited to 512 KiB on disk and
 384 KiB loaded, including data, BSS and gaps. The cap is not a fixed allocation:
 the loader reserves only the actual aligned image size. Older OS images limit
@@ -2038,9 +2153,11 @@ cmake --build esp32\target\lvgl-native-tests --parallel 2 --target scene_test
 ctest --test-dir esp32\target\lvgl-native-tests --output-on-failure
 ```
 
-This runs the real bundled LVGL and C adapter with a simulated display/input
-interface. It checks click delivery, overlapping group order, and a 20,000-pixel
-flush limit when replacing a 100x100 group on a 1280x800 screen.
+This runs the real bundled LVGL and C adapter with simulated legacy and v3
+display interfaces. It checks click delivery, overlapping group order, a
+20,000-pixel flush limit when replacing a 100x100 group on a 1280x800 screen,
+and one flush-ready notification per nonempty refresh, including multi-strip
+and error cases.
 Before relying on this on hardware, verify launch from each medium,
 Increment/Save/Close/reopen, both copies running concurrently, forced
 termination with memory recovery, and a missing/removed card. No device

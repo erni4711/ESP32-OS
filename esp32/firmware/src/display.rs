@@ -211,7 +211,37 @@ pub struct Display {
     legacy_used: bool,
     direct: Option<Arc<DirectShared>>,
     strip_copier: Option<frame_copy::FrameCopy>,
+    strip_scanout: Option<Arc<StripScanout>>,
     strip_failed: bool,
+}
+
+struct StripScanout {
+    state: Mutex<StripScanoutState>,
+}
+
+struct StripScanoutState {
+    address: usize,
+    flip: bool,
+    generation: u32,
+    strips: [u32; LCD_W.div_ceil(kern::sys::FERN_STREIFEN_H)],
+}
+
+impl kern::sys::FernScanout for StripScanout {
+    fn streifen(&self, ziel: &mut kern::grafik::Puffer, y: usize, hoehe: usize, gesehen: Option<u32>) -> Result<Option<u32>, String> {
+        let state = self.state.lock().map_err(|_| "scanout tracking lock poisoned".to_string())?;
+        if ziel.w != LCD_H || hoehe != LCD_W || !y.is_multiple_of(kern::sys::FERN_STREIFEN_H)
+            || ziel.h == 0 || y.checked_add(ziel.h).is_none_or(|end| end > hoehe)
+            || ziel.h > kern::sys::FERN_STREIFEN_H
+        {
+            return Err("scanout dimensions do not match the remote screen".to_string());
+        }
+        let revision = state.strips[y / kern::sys::FERN_STREIFEN_H];
+        if gesehen == Some(revision) { return Ok(None); }
+        // The same mutex excludes a handoff and reuse of the confirmed buffer.
+        let pixel = unsafe { core::slice::from_raw_parts(state.address as *const u16, LCD_W * LCD_H) };
+        kern::sys::panel_streifen(pixel, state.flip, ziel, y, hoehe).map_err(str::to_string)?;
+        Ok(Some(revision))
+    }
 }
 
 #[derive(Debug)]
@@ -228,6 +258,7 @@ pub enum DirectDisplayError {
 
 struct DirectTracking {
     frames: ScanoutFrames<FB_COUNT>,
+    generation: u32,
     flip: [bool; FB_COUNT],
     zeiger: [Option<Arc<kern::fenster::DirektZeiger>>; FB_COUNT],
     failed: bool,
@@ -258,6 +289,7 @@ pub struct DirectSnapshot {
     shared: Arc<DirectShared>,
     pin: FramePin,
     flip: bool,
+    generation: u32,
 }
 
 impl DirectDisplay {
@@ -284,7 +316,7 @@ impl DirectDisplay {
         state.frames.frame_complete(refreshes());
         let pin = state.frames.pin_confirmed().map_err(DirectDisplayError::Ownership)?;
         let flip = state.flip[pin.index()];
-        Ok(DirectSnapshot { shared: Arc::clone(&self.shared), pin, flip })
+        Ok(DirectSnapshot { shared: Arc::clone(&self.shared), pin, flip, generation: state.generation })
     }
 }
 
@@ -393,6 +425,7 @@ impl DirectFrame {
             state.failed = true;
             return Err(DirectDisplayError::Driver(EspError::from_infallible::<{ sys::ESP_ERR_TIMEOUT }>()));
         }
+        state.generation = state.generation.wrapping_add(1);
         self.shared.seed_next(&mut state)?;
         Ok(())
     }
@@ -432,6 +465,10 @@ impl kern::sys::DirektFoto for DirectSnapshot {
 
     fn flip(&self) -> bool {
         self.flip
+    }
+
+    fn revision(&self) -> Option<u32> {
+        Some(self.generation)
     }
 }
 
@@ -568,7 +605,7 @@ impl Display {
 
             let d = Self {
                 panel, io, fbs, shown: 0, target: 0, last_switch: 0, prev_switch: 0, brightness: 0,
-                legacy_used: false, direct: None, strip_copier: None, strip_failed: false,
+                legacy_used: false, direct: None, strip_copier: None, strip_scanout: None, strip_failed: false,
             };
             #[cfg(not(feature = "waveshare-lcd-x"))]
             let d = {
@@ -705,17 +742,33 @@ impl Display {
         if FB_COUNT != 2 || self.direct.is_some() || self.legacy_used || self.strip_copier.is_some() {
             return Err(EspError::from_infallible::<{ sys::ESP_ERR_INVALID_STATE }>());
         }
-        self.strip_copier = Some(frame_copy::FrameCopy::new()?);
+        let copier = frame_copy::FrameCopy::new()?;
+        let source = Arc::new(StripScanout {
+            state: Mutex::new(StripScanoutState {
+                address: self.fbs[self.shown] as usize, flip: false, generation: 0,
+                strips: [0; LCD_W.div_ceil(kern::sys::FERN_STREIFEN_H)],
+            }),
+        });
+        if kern::sys::fern_scanout_setzen(source.clone()).is_err() {
+            return Err(EspError::from_infallible::<{ sys::ESP_ERR_INVALID_STATE }>());
+        }
+        self.strip_copier = Some(copier);
+        self.strip_scanout = Some(source);
         Ok(())
     }
 
     /// Confirm scanout before copying into the retired front buffer. Drawing
     /// and benchmark DMA stay excluded until the next backbuffer is initialized.
-    pub fn present_seeded_strips_nach(&mut self, n: u32) -> Result<u32, EspError> {
+    pub fn present_seeded_strips_nach(
+        &mut self, n: u32, flip: bool, dirty: &[bool; LCD_W.div_ceil(kern::sys::FERN_STREIFEN_H)],
+    ) -> Result<u32, EspError> {
         if self.strip_failed || self.strip_copier.is_none() || self.direct.is_some() {
             return Err(EspError::from_infallible::<{ sys::ESP_ERR_INVALID_STATE }>());
         }
         let result = kern::kern_abschnitt(|| kern::fenster::mit_welt(|_| {
+            let mut scanout = self.strip_scanout.as_ref()
+                .expect("seeded strip scanout registered").state.lock()
+                .map_err(|_| EspError::from_infallible::<{ sys::ESP_ERR_INVALID_STATE }>())?;
             if n > 1 {
                 let last = self.last_switch;
                 warte_auf_bildwechsel(|| refreshes().wrapping_sub(last) >= n);
@@ -747,6 +800,14 @@ impl Display {
             let source = unsafe { core::slice::from_raw_parts(self.fbs[self.shown], LCD_W * LCD_H) };
             let target = unsafe { core::slice::from_raw_parts_mut(self.fbs[retired], LCD_W * LCD_H) };
             self.strip_copier.as_mut().expect("strip copier enabled").copy(source, target)?;
+            scanout.generation = scanout.generation.wrapping_add(1);
+            let generation = scanout.generation;
+            let flip_changed = scanout.flip != flip;
+            for (revision, changed) in scanout.strips.iter_mut().zip(dirty) {
+                if *changed || flip_changed { *revision = generation; }
+            }
+            scanout.address = self.fbs[self.shown] as usize;
+            scanout.flip = flip;
             Ok(submitted.wrapping_add(1))
         }));
         if result.is_err() { self.strip_failed = true; }
@@ -778,7 +839,7 @@ impl Display {
         }
         let shared = Arc::new(DirectShared {
             frames: Mutex::new(DirectTracking {
-                frames: ScanoutFrames::default(), flip: [false; FB_COUNT],
+                frames: ScanoutFrames::default(), generation: 0, flip: [false; FB_COUNT],
                 zeiger: std::array::from_fn(|_| None), failed: false, seeded: None,
                 copier: frame_copy::FrameCopy::new().map_err(DirectDisplayError::Driver)?,
             }),

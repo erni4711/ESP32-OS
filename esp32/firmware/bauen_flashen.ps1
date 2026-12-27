@@ -75,6 +75,8 @@ param(
     [switch]$HatiLayout12M,
     # Experimenteller HATi-eapp-Modus: nur bauen, niemals automatisch flashen.
     [switch]$HatiEapps,
+    # Native HATi-eapps behalten, aber Boot-Autostart im Build deaktivieren.
+    [switch]$HatiEappsNoAutostart,
     # Unverifizierter HTTPS-Transport für HATi Admin; nur mit HatiEapps.
     [switch]$HatiEappHttps,
     # Unverifizierter asynchroner WebSocket-Transport; nur mit HatiEapps.
@@ -140,6 +142,9 @@ if ($HatiLayout12M -and (-not $HatiPreview -or -not $NurBauen -or $Daten -or $Mo
 }
 if ($HatiEapps -and (-not $HatiPreview -or -not $HatiLayout12M -or -not $NativeApps -or -not $NurBauen)) {
     throw 'HatiEapps requires -HatiPreview -HatiLayout12M -NativeApps and -NurBauen'
+}
+if ($HatiEappsNoAutostart -and -not $HatiEapps) {
+    throw 'HatiEappsNoAutostart requires -HatiEapps'
 }
 if ($HatiEappHttps -and -not $HatiEapps) {
     throw 'HatiEappHttps requires -HatiEapps'
@@ -248,6 +253,7 @@ $eoBasis = $eo
 # Kurzer, separater Build-Pfad: keine gemischten SDK-Konfigurationen.
 if ($NativeApps) { $eo += 'n' }
 if ($HatiEapps) { $eo += 'e' }
+if ($HatiEappsNoAutostart) { $eo += 'd' }
 if ($HatiEappHttps) { $eo += 'h' }
 if ($HatiEappWebSocket) { $eo += 'w' }
 if ($HatiEappStreamHttp) { $eo += 's' }
@@ -359,6 +365,9 @@ if ($HatiLayout12M) {
 }
 if ($HatiEapps) {
     foreach ($p in $programme | Where-Object { $_.Name -eq 'esp32os' }) { $p.Merkmal += ',experimental-hati-eapps' }
+}
+if ($HatiEappsNoAutostart) {
+    foreach ($p in $programme | Where-Object { $_.Name -eq 'esp32os' }) { $p.Merkmal += ',experimental-hati-eapps-no-autostart' }
 }
 if ($HatiEappHttps) {
     foreach ($p in $programme | Where-Object { $_.Name -eq 'esp32os' }) { $p.Merkmal += ',experimental-hati-eapp-https' }

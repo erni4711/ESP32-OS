@@ -304,6 +304,11 @@ pub struct Desktop {
 impl Desktop {
     /// `uhr`: Mikrosekunden (Board: esp_timer, PC: Instant).
     pub fn neu(uhr: fn() -> u64) -> Desktop {
+        Self::mit_schirm(uhr, Schirm::default())
+    }
+
+    /// Übernimmt bei Bedarf die vor dem Programm-Pool angelegten Bildpuffer.
+    pub fn mit_schirm(uhr: fn() -> u64, schirm: Schirm) -> Desktop {
         Desktop {
             autopilot: Vec::new(),
             ap_aufraeumen: Vec::new(),
@@ -321,7 +326,7 @@ impl Desktop {
             toene: Default::default(),
             start_us: uhr(),
             ap_vorlauf_us: 0,
-            schirm: Schirm::default(),
+            schirm,
             aktuell: None,
             unveraendert: false,
             schirm_fehler: false,
@@ -1030,17 +1035,16 @@ macro_rules! eintrag {
 }
 
 /// Shell-Programme (ohne C-Programme).
-const SHELL: [kern::ProgrammEintrag; 56] = [
+const SHELL: [kern::ProgrammEintrag; 57] = [
     eintrag!("@meldung", shell::meldung, 256),
     // Dienste: Spitze am Board (M4, 24.11.) @tastatur 56 KB, @taskbar
     // 54 KB, @menu 56 KB – vorher 512/512/1024 KB; der Browser (10,6 MB am
     // Stück) fand daneben im Programm-Pool keinen Platz mehr
     eintrag!("@tastatur", tastatur::dienst, 256),
     eintrag!("@start", shell::start, 512),
-    // 1,75 MB: Spitze mit Hintergrundbild 1350 KB (PC-Test einstellungen,
-    // M6 27.11.: Bild direkt in RGB565 statt RGBA – vorher 1800 KB und
-    // 2,5 MB Reserve; davor 4 MB, die im Programm-Pool fehlten, M4)
-    eintrag!("@icon", shell::icon, 3584),
+    // Der on-demand Hintergrund inklusive Dekodierpuffern liegt im globalen
+    // System-Heap; die Desktop-Logik und ihre kleinen Statuspuffer genügen mit 256 KB.
+    eintrag!("@icon", shell::icon, 256),
     eintrag!("@taskbar", leiste::taskbar, 256),
     eintrag!("@leistenmenue", leiste::eintrag_menue, 512),
     // Z81: Bild unter dem Glas (560 × 312 × 2 = 350 KB), Symbole einzeln
@@ -1052,10 +1056,10 @@ const SHELL: [kern::ProgrammEintrag; 56] = [
     // 8 MB: startet neben Dateimanager und Diensten (O4; mit 12 MB blieb
     // am Board zu wenig PSRAM), grössere Bilder meldet der Bildbetrachter
     eintrag!("bildbetrachter", bildbetrachter::programm, 8192),
-    // 6 MB am Stück: Hintergrundbilder lädt bildbetrachter::laden passend
-    // zum freien Speicher (grosse Fotos verkleinert). Mit 12 MB fand der
-    // Start kurz nach dem Hochfahren keinen so grossen PSRAM-Block (U1).
-    eintrag!("einstellungen", einstellungen::programm, 6144),
+    // Kleine Vorschauen bleiben hier; grosse Hintergrundfotos lädt der
+    // separate Helfer mit eigenem Heap.
+    eintrag!("einstellungen", einstellungen::programm, 768),
+    eintrag!("@hati-start", shell::hati_eapps_desktop_starten, 512),
     eintrag!("ersteinrichtung", ersteinrichtung::programm, 512),
     eintrag!("@screenshot", bildschirmfoto::programm, 4096),
     eintrag!("messung", messung::fenster_kreisen, 128),
@@ -1125,9 +1129,8 @@ const SHELL: [kern::ProgrammEintrag; 56] = [
     // Z72: Internetradio – MP3-Puffer bis 128 KB (Vec wächst auf das
     // Doppelte), Decoder und Ausgabe; Stapel wie der Musikplayer
     kern::ProgrammEintrag { name: "radio", heap_kb: 1024, stapel_kb: 256, start: radio::programm },
-    // Z75: Fernbedienung – zwei Bilder zu 450 KB (jetzt, beim Browser), der
-    // Vergleich und das kodierte Bild (schlimmstenfalls 460 KB)
-    eintrag!("fern", fern::programm, 2048),
+    // Z75: Fernbedienung – 40-KB-Aufnahmestreifen und begrenzte Kodierung.
+    eintrag!("fern", fern::programm, 512),
     // Z81: Schnelleinstellungen (Bild unter dem Glas 170 KB)
     // (mit den Mitteilungen 582 × 186: Untergrund 310 KB)
     eintrag!("@schnell", schnell::programm, 448),

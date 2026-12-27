@@ -467,13 +467,9 @@ fn wait_error(
     name: &str,
     overlay: &mut crate::Controls,
 ) -> Result<bool> {
-    let message = if error == Error::UNSUPPORTED {
-        alloc::format!("Unsupported image format ({})", error.0)
-    } else {
-        alloc::format!("Cannot display image ({})", error.0)
-    };
-    app.log(&alloc::format!("HATi Gallery: {message}"))?;
-    crate::draw_playback_error(app, size, title, name, &message, overlay.visible)?;
+    let message = crate::image_error_message(error);
+    crate::log_image_error(app, title, name, error)?;
+    crate::draw_playback_error(app, size, title, name, message, overlay.visible)?;
     loop {
         let event = wait.next(250)?;
         let now = crate::now_ms(clock);
@@ -482,7 +478,7 @@ fn wait_error(
             Action::Exit => return Ok(false),
             Action::Change => return Ok(true),
             Action::Continue if event.kind == EVENT_REDRAW || changed => {
-                crate::draw_playback_error(app, size, title, name, &message, overlay.visible)?
+                crate::draw_playback_error(app, size, title, name, message, overlay.visible)?
             }
             Action::Continue => {}
         }

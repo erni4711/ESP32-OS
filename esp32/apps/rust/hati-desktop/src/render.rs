@@ -76,6 +76,7 @@ pub struct Renderer {
     timings: Option<Timings>,
     lvgl_status_dirty: bool,
     lvgl_busy: bool,
+    initial_panel_pending: bool,
 }
 
 impl Renderer {
@@ -93,7 +94,23 @@ impl Renderer {
             timings: None,
             lvgl_status_dirty: false,
             lvgl_busy: false,
+            initial_panel_pending: false,
         }
+    }
+
+    pub fn start_initial_panel(&mut self, size: (u32, u32)) {
+        self.size = size;
+        self.initial_panel_pending = true;
+    }
+
+    pub fn with_size(size: (u32, u32)) -> Self {
+        let mut renderer = Self::new();
+        renderer.size = size;
+        renderer
+    }
+
+    pub fn initial_panel_pending(&self) -> bool {
+        self.initial_panel_pending
     }
 
     pub fn invalidate(&mut self) {
@@ -109,7 +126,7 @@ impl Renderer {
     }
 
     pub fn has_pending(&self) -> bool {
-        self.lvgl_status_dirty || self.dirty.iter().any(|dirty| *dirty)
+        self.initial_panel_pending || self.lvgl_status_dirty || self.dirty.iter().any(|dirty| *dirty)
     }
 
     pub fn pending_wait_ms(&self) -> u32 {
@@ -187,8 +204,21 @@ impl Renderer {
         }
         super::open_popup_scene(transport, app, "HATi Panel")?;
         let (peer, scene) = transport.events_mut().popup_scene.take().ok_or(Error::INVALID)?;
-        let result =
-            self.draw_scene(app, transport, &scene, grid, status, generation, live, fonts, battery, energy, minute);
+        let result = (|| {
+            self.draw_scene(app, transport, &scene, grid, status, generation, live, fonts, battery, energy, minute)?;
+            if self.initial_panel_pending
+                && !transport.events().close
+                && transport.events().ui.is_empty()
+                && !self.lvgl_status_dirty
+                && !self.dirty.iter().any(|dirty| *dirty)
+            {
+                self.initial_panel_pending = false;
+                transport.events_mut().ui.retain(|event| !matches!(
+                    event.kind, esp32os_app::EVENT_POINTER | esp32os_app::EVENT_BUTTON
+                ));
+            }
+            Ok(())
+        })();
         transport.events_mut().popup_scene = Some((peer, scene));
         result
     }
@@ -300,7 +330,7 @@ impl Renderer {
             }
             self.versions[tile.index] = versions[tile.index];
             self.dirty[tile.index] = false;
-            if !transport.events().ui.is_empty() {
+            if self.initial_panel_pending || !transport.events().ui.is_empty() {
                 return Ok(());
             }
         }
@@ -574,7 +604,7 @@ fn elapsed_us(start: u64, end: u64) -> Result<u64> {
     end.checked_sub(start).map(|elapsed| elapsed / 1000).ok_or(Error::INVALID)
 }
 
-fn finish(app: &App<'_>, paint: Result<()>) -> Result<()> {
+pub(super) fn finish(app: &App<'_>, paint: Result<()>) -> Result<()> {
     let end = app.redraw(false);
     if let Err(error) = paint {
         if let Err(end) = end {

@@ -15,6 +15,8 @@ esp32os_app::entry!(run);
 const INVALID: i32 = -33;
 const NO_MEMORY: i32 = -12;
 const MAX_SESSIONS: usize = 4;
+const DART_REDRAW_TIMEOUT_MS: u32 = 60_000;
+const PANEL_REDRAW_TIMEOUT_MS: u32 = 500;
 
 #[cfg(test)]
 mod tests;
@@ -72,7 +74,7 @@ fn run(app: &App<'_>, _arguments: &str) -> Result<()> {
         let (kind, title) = match request {
             Request::OpenDart { title } => (UiKind::Dart, title),
             Request::OpenDemo { title } => (UiKind::Demo, title),
-            Request::OpenScene { title } => (UiKind::Scene, title),
+            Request::OpenScene { title } => (scene_kind(title), title),
             _ => {
                 if reply_status(&ipc, message.peer, message.request_id, INVALID).is_err() {
                     app.log("LVGL service: unable to reply to unopened client")?;
@@ -120,12 +122,28 @@ enum UiKind {
     Demo,
     Dart,
     Scene,
+    Panel,
+}
+
+fn scene_kind(title: &str) -> UiKind {
+    if title == "HATi Panel" { UiKind::Panel } else { UiKind::Scene }
+}
+
+impl UiKind {
+    fn redraw_timeout(self) -> Option<u32> {
+        match self {
+            Self::Dart => Some(DART_REDRAW_TIMEOUT_MS),
+            Self::Panel => Some(PANEL_REDRAW_TIMEOUT_MS),
+            Self::Demo | Self::Scene => None,
+        }
+    }
 }
 
 struct Session<'a> {
     peer: u32,
     touch: bool,
     pointer: bool,
+    redraw_timeout: Option<u32>,
     ui: Ui<'a>,
     screen: Screen<'a>,
     frame: Option<Screen<'a>>,
@@ -197,7 +215,9 @@ impl<'a> Sessions<'a> {
         };
         match ui {
             Ok(ui) => {
-                self.items[self.len] = Some(Session { peer, touch: false, pointer: false, ui, screen, frame: None });
+                self.items[self.len] = Some(Session {
+                    peer, touch: false, pointer: false, redraw_timeout: kind.redraw_timeout(), ui, screen, frame: None,
+                });
                 self.len += 1;
                 Ok(())
             }
@@ -278,7 +298,7 @@ fn serve_sessions(app: &App<'_>, ipc: &Ipc<'_>, first: IpcMessage, kind: UiKind,
             return Ok(());
         }
     };
-    let lvgl = match Lvgl::new(app, title, 0) {
+    let lvgl = match Lvgl::new_direct(app, title, 0) {
         Ok(lvgl) => lvgl,
         Err(error) => {
             if process.close_window().is_err() {
@@ -296,6 +316,27 @@ fn serve_sessions(app: &App<'_>, ipc: &Ipc<'_>, first: IpcMessage, kind: UiKind,
             Err(result.err().unwrap_or(error))
         }
     }
+}
+
+fn run_active(lvgl: &Lvgl<'_>, app: &App<'_>, timeout: Option<u32>, unsupported: &mut bool) -> Result<esp32os_app::Event> {
+    let Some(timeout) = timeout.filter(|_| !*unsupported) else {
+        return lvgl.run_once(20);
+    };
+    match lvgl.set_redraw_timeout(timeout) {
+        Ok(()) => {}
+        Err(Error::UNSUPPORTED) => {
+            app.log("LVGL service: extended redraw timeout requires newer firmware")?;
+            *unsupported = true;
+            return lvgl.run_once(20);
+        }
+        Err(error) => return Err(error),
+    }
+    let result = lvgl.run_once(20);
+    if let Err(error) = lvgl.set_redraw_timeout(0) {
+        app.log("LVGL service: failed to restore the default redraw timeout")?;
+        return Err(error);
+    }
+    result
 }
 
 fn serve_attached(
@@ -319,16 +360,37 @@ fn serve_attached(
         return Ok(());
     }
 
+    // Let a new Dart client send its initial state before a potentially slow
+    // first full-screen render. Bound the wait for clients that never send it.
+    let mut priming_dart = matches!(kind, UiKind::Dart).then_some((first.peer, 4u8));
     let mut pointer_down = false;
     let mut pointer = PointerTracker::default();
+    let mut timeout_unsupported = false;
     #[cfg(not(test))]
     let mut probe = InputProbe::new(app)?;
     while sessions.len != 0 {
+        let process_ipc_first = if let Some((_, attempts)) = priming_dart.as_mut() {
+            *attempts -= 1;
+            let ready = ipc.wait_ready(250)?;
+            if !ready || *attempts == 0 {
+                priming_dart = None;
+            }
+            ready
+        } else {
+            false
+        };
         #[cfg(not(test))]
         let run_start = probe.clock.monotonic_ns();
-        let result = lvgl.run_once(20);
+        let result = if process_ipc_first {
+            Ok(esp32os_app::Event::default())
+        } else {
+            let timeout = sessions.active().and_then(|session| session.redraw_timeout);
+            run_active(lvgl, app, timeout, &mut timeout_unsupported)
+        };
         #[cfg(not(test))]
-        probe.observe(app, run_start, &result, sessions.len)?;
+        if !process_ipc_first {
+            probe.observe(app, run_start, &result, sessions.len)?;
+        }
         let event = result?;
         let pointer_event = pointer.next(event, sessions.active().filter(|session| session.pointer).map(|s| s.peer));
         let touch = event.kind == EVENT_POINTER && event.buttons == 0 && pointer_down;
@@ -391,6 +453,9 @@ fn serve_attached(
             Err(error) => return Err(error),
         };
         if message.kind == IPC_PEER_EXIT {
+            if priming_dart.is_some_and(|(peer, _)| peer == message.peer) {
+                priming_dart = None;
+            }
             if let Some(index) = sessions.find(message.peer) {
                 sessions.remove(ipc, index, true)?;
                 pointer_down = false;
@@ -416,13 +481,18 @@ fn serve_attached(
                 continue;
             }
         };
+        if matches!(request, Request::UpdateDart(_) | Request::Close)
+            && priming_dart.is_some_and(|(peer, _)| peer == message.peer)
+        {
+            priming_dart = None;
+        }
         let index = sessions.find(message.peer);
         let status = match request {
             Request::OpenDemo { .. } | Request::OpenDart { .. } | Request::OpenScene { .. } => {
                 pointer_down = false;
                 let kind = match request {
                     Request::OpenDart { .. } => UiKind::Dart,
-                    Request::OpenScene { .. } => UiKind::Scene,
+                    Request::OpenScene { title } => scene_kind(title),
                     _ => UiKind::Demo,
                 };
                 sessions.open(lvgl, ipc, process, message.peer, kind).err().map_or(0, |error| error.0)
@@ -728,6 +798,9 @@ fn serve_attached(
             }
             Request::Close => INVALID,
         };
+        if matches!(request, Request::OpenDart { .. }) && status == 0 {
+            priming_dart = Some((message.peer, 4));
+        }
         #[cfg(not(test))]
         {
             let elapsed = ((probe.clock.monotonic_ns() - request_start) / 1_000_000) as u32;
@@ -739,6 +812,9 @@ fn serve_attached(
             probe.words[16] = status as u32;
         }
         if reply_status(ipc, message.peer, message.request_id, status).is_err() {
+            if priming_dart.is_some_and(|(peer, _)| peer == message.peer) {
+                priming_dart = None;
+            }
             app.log("LVGL service: client reply failed; closing its session")?;
             if let Some(index) = sessions.find(message.peer) {
                 sessions.remove(ipc, index, false)?;

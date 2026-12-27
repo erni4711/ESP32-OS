@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 pub trait DirektFoto: Send {
     fn pixel(&self) -> &[u16];
     fn flip(&self) -> bool;
+    fn revision(&self) -> Option<u32> { None }
 }
 
 pub trait DirektFotoQuelle: Send + Sync {
@@ -29,6 +30,43 @@ static DIREKT_FOTOQUELLE: OnceLock<Arc<dyn DirektFotoQuelle>> = OnceLock::new();
 /// Register the display-backed snapshot source before enabling direct mode.
 pub fn direkt_fotoquelle_setzen(quelle: Arc<dyn DirektFotoQuelle>) -> Result<(), Arc<dyn DirektFotoQuelle>> {
     DIREKT_FOTOQUELLE.set(quelle)
+}
+
+pub const FERN_STREIFEN_H: usize = 16;
+
+/// Reads one strip from the confirmed scanout without retaining it during I/O.
+/// The returned revision belongs to the requested strip.
+pub trait FernScanout: Send + Sync {
+    fn streifen(&self, ziel: &mut Puffer, y: usize, hoehe: usize, gesehen: Option<u32>) -> Result<Option<u32>, String>;
+}
+
+static FERN_SCANOUT: OnceLock<Arc<dyn FernScanout>> = OnceLock::new();
+
+pub fn fern_scanout_setzen(quelle: Arc<dyn FernScanout>) -> Result<(), Arc<dyn FernScanout>> {
+    FERN_SCANOUT.set(quelle)
+}
+
+/// Copy a logical landscape strip from a portrait RGB565 panel framebuffer.
+pub fn panel_streifen(pixel: &[u16], flip: bool, ziel: &mut Puffer, y: usize, hoehe: usize) -> Result<(), &'static str> {
+    let breite = ziel.w;
+    if breite == 0 || hoehe == 0 || ziel.h == 0
+        || y.checked_add(ziel.h).is_none_or(|ende| ende > hoehe)
+        || breite.checked_mul(hoehe) != Some(pixel.len())
+        || breite.checked_mul(ziel.h).is_none_or(|n| n > ziel.px.len())
+    {
+        return Err("invalid panel strip dimensions");
+    }
+    for zeile in 0..ziel.h {
+        for x in 0..breite {
+            let i = if flip {
+                x * hoehe + hoehe - 1 - (y + zeile)
+            } else {
+                (breite - 1 - x) * hoehe + y + zeile
+            };
+            ziel.px[zeile * breite + x] = pixel[i];
+        }
+    }
+    Ok(())
 }
 
 struct DirektAufnahme {
@@ -658,6 +696,15 @@ pub fn fenster_bewegen(x: i32, y: i32, bw: i32, bh: i32) {
     }
 }
 
+pub(crate) fn redraw_limit_setzen(limit_ns: u64) -> bool {
+    mit_faden(|w, s| {
+        let Some(faden) = w.slots[s].as_mut() else { return false };
+        if faden.fenster.is_none() { return false; }
+        faden.direkt_redraw.grenze_setzen(limit_ns);
+        true
+    }).unwrap_or(false)
+}
+
 /// Funktion 12: 1 = Neuzeichnen beginnt (löscht Knöpfe), 2 = Ende.
 /// Funktion 12: 1 Neuzeichnen beginnen (Knöpfe weg), 2 beenden.
 /// ESP32-OS-Erweiterung 3 (Q2.1): beginnen, aber die Knöpfe behalten – für
@@ -741,6 +788,19 @@ pub fn pixel(x: i32, y: i32, farbe: u32) {
 
 pub fn maske4(data: &[u8], x: i32, y: i32, w: usize, h: usize, farbe: u32, clip: Option<(i32, i32, i32, i32)>) {
     mit_fenster(|z| z.maske4(data, x, y, w, h, farbe, clip));
+}
+
+pub(crate) fn rgb565_mischen(
+    x: i32, y: i32, w: usize, h: usize, quelle: crate::grafik::Rgb565Quelle<'_>,
+    maske: Option<(&[u8], usize)>, deckung: u8,
+) -> Result<(), i32> {
+    let mut result = Ok(());
+    mit_fenster(|z| {
+        if result.is_ok() {
+            result = z.rgb565_mischen(x, y, w, h, quelle, maske, deckung);
+        }
+    }).ok_or(crate::native::INVALID_APP)?;
+    result.map_err(|_| crate::native::INVALID_APP)
 }
 
 /// Funktion 13: `ebx` = x·65536 + Breite, `ecx` = y·65536 + Höhe.
@@ -2676,6 +2736,9 @@ pub fn streifen_ausgeben<E>(
         fenster::mit_welt(|w| {
             assert_eq!(streifen.w, w.w as usize, "Streifenbreite");
             assert!(streifen.h > 0 && streifen.h <= w.h as usize, "Streifenhöhe");
+            w.leuchten_takt(crate::zeit::nanos());
+            w.einblenden_takt(crate::zeit::nanos());
+            w.abgang_takt(crate::zeit::nanos());
             if w.schmutz.is_empty() || !w.in_arbeit(crate::zeit::nanos()).is_empty() {
                 return Ok(false);
             }
@@ -2699,6 +2762,41 @@ pub fn streifen_ausgeben<E>(
             Ok(gezeichnet)
         })
     })
+}
+
+/// Read one strip for remote control. A scanout source takes precedence; on
+/// buffered displays, compose only the requested strip under the world lock.
+pub fn fern_streifen(ziel: &mut Puffer, y: usize, hoehe: usize, gesehen: Option<u32>) -> Result<Option<u32>, String> {
+    if let Some(quelle) = FERN_SCANOUT.get() {
+        return kern_abschnitt(|| quelle.streifen(ziel, y, hoehe, gesehen));
+    }
+    let (direkt, stand) = kern_abschnitt(|| fenster::mit_welt(|w| (w.direkt_redraw_aktiv, w.aenderungen)));
+    if direkt {
+        let aufnahme = direkt_aufnahme()?.ok_or_else(|| "direct screen mode changed during capture".to_string())?;
+        if ziel.w != aufnahme.breite || hoehe != aufnahme.hoehe {
+            return Err("screen dimensions changed".to_string());
+        }
+        let revision = aufnahme.bild.revision();
+        if revision.is_some() && gesehen == revision { return Ok(None); }
+        panel_streifen(aufnahme.bild.pixel(), aufnahme.bild.flip(), ziel, y, hoehe).map_err(str::to_string)?;
+        return Ok(Some(revision.unwrap_or(stand)));
+    }
+    kern_abschnitt(|| fenster::mit_welt(|w| {
+        if w.direkt_redraw_aktiv {
+            return Err("screen mode changed during capture".to_string());
+        }
+        if ziel.w != w.w as usize || hoehe != w.h as usize || ziel.h == 0
+            || y.checked_add(ziel.h).is_none_or(|ende| ende > hoehe)
+            || ziel.w.checked_mul(ziel.h).is_none_or(|n| n > ziel.px.len())
+        {
+            return Err("invalid screen strip dimensions".to_string());
+        }
+        if gesehen == Some(w.aenderungen) || w.zeichnet_gerade(crate::zeit::nanos()) {
+            return Ok(None);
+        }
+        w.komponieren_streifen(ziel, y);
+        Ok(Some(w.aenderungen))
+    }))
 }
 
 /// Z75: Bildschirm in den Puffer `ziel` eines Programms mitlesen

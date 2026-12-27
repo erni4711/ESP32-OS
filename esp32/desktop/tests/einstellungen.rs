@@ -270,10 +270,11 @@ fn einstellungen_per_touch_und_nach_neustart() {
     bis(|| !sys::fenster_liste().iter().any(|f| f.titel == "Einstellungen"), "geschlossen");
     let px = foto("p3_desktop_bild");
     assert!(kern::liste().iter().any(|p| p.name == "@icon"), "@icon läuft noch");
-    // M6: Spitze von @icon mit Hintergrundbild (Reserve in desktop::PROGRAMME)
+    // Der Hintergrund kommt on demand aus dem System-Heap; @icon behält nur
+    // Desktopzustand in seiner 256-KB-Arena.
     let spitze = kern::liste().iter().find(|p| p.name == "@icon").map_or(0, |p| p.heap_spitze);
     println!("@icon Spitze mit Hintergrundbild: {} KB", spitze / 1024);
-    assert!(spitze < 1650 * 1024, "@icon braucht mit Hintergrundbild {} KB – Reserve 1792 KB prüfen", spitze / 1024);
+    assert!(spitze <= 256 * 1024, "@icon braucht mit Hintergrundbild {} KB – 256-KB-Reserve prüfen", spitze / 1024);
     // Pixel rechts oben im Desktop = vorbereitetes Hintergrundbild
     let bild = konfig::hintergrund();
     let soll = desktop::shell::hintergrund_puffer(&bild, false, 640, 360);

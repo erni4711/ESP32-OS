@@ -9,6 +9,8 @@ target_compile_definitions(lvgl PUBLIC
     LV_CONF_INCLUDE_SIMPLE LV_KCONFIG_IGNORE LV_LVGL_H_INCLUDE_SIMPLE ESP32OS_LVGL_COMPACT)
 target_include_directories(lvgl PUBLIC "${LVGL_ROOT}" "${LVGL_ROOT}/src" "${ADAPTER}")
 add_executable(scene_test scene_test.c "${ADAPTER}/esp32os_lvgl.c")
+set_source_files_properties("${ADAPTER}/esp32os_lvgl.c" PROPERTIES
+    COMPILE_DEFINITIONS "lv_display_flush_ready=esp32os_test_flush_ready")
 target_include_directories(scene_test PRIVATE "${ADAPTER}/../include")
 target_link_libraries(scene_test PRIVATE lvgl)
 if(NOT MSVC)
@@ -16,3 +18,4 @@ if(NOT MSVC)
 endif()
 enable_testing()
 add_test(NAME scene_test COMMAND scene_test)
+add_test(NAME scene_test_direct COMMAND scene_test direct)

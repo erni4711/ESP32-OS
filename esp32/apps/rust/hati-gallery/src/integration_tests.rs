@@ -116,6 +116,7 @@ struct State {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static TEST_LOCK: Mutex<()> = Mutex::new(());
+static LOGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static SD_BROWSE_PATH: Mutex<String> = Mutex::new(String::new());
 static SD_OPEN_PATHS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static BUTTON_DRAWS: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
@@ -259,7 +260,9 @@ unsafe extern "C" fn alloc(_: u32) -> *mut c_void {
 unsafe extern "C" fn free(_: *mut c_void) -> i32 {
     0
 }
-unsafe extern "C" fn log(_: *const u8, _: u32) -> i32 {
+unsafe extern "C" fn log(bytes: *const u8, length: u32) -> i32 {
+    let text = unsafe { core::slice::from_raw_parts(bytes, length as usize) };
+    LOGS.lock().unwrap().push(String::from_utf8_lossy(text).into_owned());
     0
 }
 unsafe extern "C" fn font_load(_: *const u8, _: u32, _: *mut *mut c_void) -> i32 {
@@ -1138,7 +1141,7 @@ fn empty_folder_error_identifies_the_selected_folder() {
     let state = STATE.lock().unwrap();
     let texts = &state.as_ref().unwrap().texts;
     assert!(texts.iter().any(|text| text == "SD: /Gallery"));
-    assert!(texts.iter().any(|text| text == "Cannot display image (-5)"));
+    assert!(texts.iter().any(|text| text == "Cannot display image: source not found"));
 }
 
 fn media_state(bytes: &'static [u8]) -> MediaState {
@@ -1388,6 +1391,34 @@ fn lvgl_gallery_retains_previous_image_when_refreshing_controls() {
 }
 
 #[test]
+fn lvgl_image_errors_show_the_reason_and_log_the_entity() {
+    use esp32os_lvgl_protocol::{self as wire, Request};
+    let _guard = TEST_LOCK.lock().unwrap();
+    for camera in [false, true] {
+        LOGS.lock().unwrap().clear();
+        let mut state = media_ui_state();
+        state.events = VecDeque::from([(button_event(CLOSE), 500)]);
+        *STATE.lock().unwrap() = Some(state);
+        let mut media = media_state(BASELINE_JPEG);
+        media.fail_eof = true;
+        media.expose_event = true;
+        *MEDIA.lock().unwrap() = Some(media);
+        *LVGL_CAPTURE.lock().unwrap() = Some(LvglCapture {
+            requests: Vec::new(), service_closed: false, picker_phase: None, interrupt_after_write: false,
+            commits_until_close: usize::MAX, browse_phase: None, desktop_exit_after_commit: false,
+        });
+        assert_eq!(launch_kind("--lvgl --entity camera.garden", camera), 0);
+        let capture = LVGL_CAPTURE.lock().unwrap().take().unwrap();
+        assert!(capture.requests.iter().any(|bytes| matches!(
+            wire::decode_request(bytes),
+            Ok(Request::SceneLabel { text: "Cannot display image: read or connection failed", .. })
+        )));
+        assert!(LOGS.lock().unwrap().iter().any(|line| line.contains("camera.garden") && line.contains("code=-9")));
+        MEDIA.lock().unwrap().take();
+    }
+}
+
+#[test]
 fn lvgl_media_controls_hide_and_reappear_on_service_touch() {
     use esp32os_lvgl_protocol::{self as wire, Request};
     let _guard = TEST_LOCK.lock().unwrap();
@@ -1566,7 +1597,7 @@ fn ha_next_after_unsupported_image_displays_next_picture() {
     assert_eq!(launch_with_arguments("--media media-source://media_source/local"), 0);
     let state = STATE.lock().unwrap();
     let texts = &state.as_ref().unwrap().texts;
-    assert!(texts.iter().any(|text| text == "Unsupported image format (-34)"));
+    assert!(texts.iter().any(|text| text == "Unsupported image format"));
     assert!(texts.iter().any(|text| text == "second.png"));
     assert!(texts.iter().filter(|text| *text == "first.jpg").count() >= 2);
     let media = MEDIA.lock().unwrap().take().unwrap();
@@ -1772,6 +1803,25 @@ fn standalone_media_does_not_draw_when_transport_fails_at_eof() {
     assert!(state.texts.iter().any(|text| text.contains("Cannot display image")));
     let media = MEDIA.lock().unwrap().take().unwrap();
     assert_eq!((media.stops, media.catalog_stops, media.releases, media.unpublishes), (1, 1, 1, 1));
+}
+
+#[test]
+fn entity_io_error_is_understandable_and_logged_with_context() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    LOGS.lock().unwrap().clear();
+    let mut state = media_ui_state();
+    state.events = VecDeque::from(vec![(button_event(CLOSE), 0)]);
+    *STATE.lock().unwrap() = Some(state);
+    let mut media = media_state(PNG);
+    media.fail_eof = true;
+    *MEDIA.lock().unwrap() = Some(media);
+    assert_eq!(launch_with_arguments("--entity camera.garden"), 0);
+    let state = STATE.lock().unwrap();
+    let texts = &state.as_ref().unwrap().texts;
+    assert!(texts.iter().any(|text| text == "Cannot display image: read or connection failed"), "{texts:?}");
+    let logs = LOGS.lock().unwrap();
+    assert!(logs.iter().any(|line| line.contains("camera.garden") && line.contains("code=-9")), "{logs:?}");
+    MEDIA.lock().unwrap().take();
 }
 
 #[test]

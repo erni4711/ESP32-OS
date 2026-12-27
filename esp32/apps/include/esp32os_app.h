@@ -332,6 +332,28 @@ typedef struct esp32os_rgb565_v2 {
                       int32_t x, int32_t y, uint32_t dirty_width, uint32_t dirty_height);
 } esp32os_rgb565_v2;
 
+#define ESP32OS_RGB565_BLEND_COLOR 0u
+#define ESP32OS_RGB565_BLEND_IMAGE 1u
+#define ESP32OS_RGB565_BLEND_XRGB8888 2u
+
+/* Blend a solid RGB565 color or a little-endian RGB565/B,G,R,X image into the
+ * current window using an optional 8-bit opacity mask and normal blend mode.
+ * Buffer lengths include row padding and may not exceed 64 KiB each. Buffers
+ * must remain valid and unchanged for the duration of the synchronous call. */
+typedef struct esp32os_rgb565_blend {
+    int32_t x, y;
+    uint32_t width, height, format, color, opacity;
+    const void *pixels;
+    uint32_t pixels_length, pixels_stride;
+    const void *mask;
+    uint32_t mask_length, mask_stride;
+} esp32os_rgb565_blend;
+
+typedef struct esp32os_rgb565_v3 {
+    esp32os_rgb565_v2 base;
+    int32_t (*blend)(const esp32os_rgb565_blend *request);
+} esp32os_rgb565_v3;
+
 /* Process-owned image buffers; automatically reclaimed on process exit. */
 typedef struct esp32os_image_buffer_v1 {
     uint32_t version;
@@ -380,6 +402,12 @@ typedef struct esp32os_partial_redraw_v1 {
     uint32_t struct_size;
     int32_t (*begin)(void);
 } esp32os_partial_redraw_v1;
+
+typedef struct esp32os_partial_redraw_v2 {
+    esp32os_partial_redraw_v1 base;
+    /* 0 restores the default; otherwise 100..60000 ms for this window. */
+    int32_t (*set_timeout_ms)(uint32_t timeout_ms);
+} esp32os_partial_redraw_v2;
 
 typedef struct esp32os_single_framebuffer_v1 {
     uint32_t version;
@@ -502,10 +530,12 @@ static_assert(ESP32OS_APP_BASE_API_SIZE == 52 && ESP32OS_APP_FONT_API_SIZE == 64
               sizeof(esp32os_named_storage_v1) == 24 && sizeof(esp32os_named_settings_v1) == 16 &&
               sizeof(esp32os_sd_media_v1) == 28 && sizeof(esp32os_temp_media_v1) == 28 &&
               sizeof(esp32os_device_v1) == 16 && sizeof(esp32os_rgb565_v1) == 12 &&
-              sizeof(esp32os_rgb565_v2) == 16 &&
+              sizeof(esp32os_rgb565_v2) == 16 && sizeof(esp32os_rgb565_v3) == 20 &&
+              sizeof(esp32os_rgb565_blend) == 52 &&
               sizeof(esp32os_audio_v2) == 12 &&
               sizeof(esp32os_audio_v3) == 16 && sizeof(esp32os_audio_v4) == 20 &&
-              sizeof(esp32os_partial_redraw_v1) == 12 && sizeof(esp32os_single_framebuffer_v1) == 12 && sizeof(esp32os_image_buffer_v1) == 16 && sizeof(esp32os_hardware_jpeg_v1) == 12 &&
+              sizeof(esp32os_partial_redraw_v1) == 12 && sizeof(esp32os_partial_redraw_v2) == 16 &&
+              sizeof(esp32os_single_framebuffer_v1) == 12 && sizeof(esp32os_image_buffer_v1) == 16 && sizeof(esp32os_hardware_jpeg_v1) == 12 &&
               sizeof(esp32os_frame_copy_benchmark_v1) == 12 && sizeof(esp32os_frame_copy_timings) == 56 &&
               sizeof(esp32os_process_v1) == 20 &&
               sizeof(esp32os_process_v2) == 24 &&
@@ -528,10 +558,12 @@ _Static_assert(ESP32OS_APP_BASE_API_SIZE == 52 && ESP32OS_APP_FONT_API_SIZE == 6
                sizeof(esp32os_named_storage_v1) == 24 && sizeof(esp32os_named_settings_v1) == 16 &&
                sizeof(esp32os_sd_media_v1) == 28 && sizeof(esp32os_temp_media_v1) == 28 &&
                sizeof(esp32os_device_v1) == 16 && sizeof(esp32os_rgb565_v1) == 12 &&
-               sizeof(esp32os_rgb565_v2) == 16 &&
+               sizeof(esp32os_rgb565_v2) == 16 && sizeof(esp32os_rgb565_v3) == 20 &&
+               sizeof(esp32os_rgb565_blend) == 52 &&
                sizeof(esp32os_audio_v2) == 12 &&
                sizeof(esp32os_audio_v3) == 16 && sizeof(esp32os_audio_v4) == 20 &&
-               sizeof(esp32os_partial_redraw_v1) == 12 && sizeof(esp32os_single_framebuffer_v1) == 12 && sizeof(esp32os_image_buffer_v1) == 16 && sizeof(esp32os_hardware_jpeg_v1) == 12 &&
+               sizeof(esp32os_partial_redraw_v1) == 12 && sizeof(esp32os_partial_redraw_v2) == 16 &&
+               sizeof(esp32os_single_framebuffer_v1) == 12 && sizeof(esp32os_image_buffer_v1) == 16 && sizeof(esp32os_hardware_jpeg_v1) == 12 &&
                sizeof(esp32os_frame_copy_benchmark_v1) == 12 && sizeof(esp32os_frame_copy_timings) == 56 &&
                sizeof(esp32os_process_v1) == 20 &&
                sizeof(esp32os_process_v2) == 24 &&

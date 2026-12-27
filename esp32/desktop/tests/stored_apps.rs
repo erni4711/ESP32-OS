@@ -58,6 +58,9 @@ fn discovers_both_media_refreshes_and_opens_launcher() {
     std::fs::remove_file(sd.join("Counter.EAPP")).unwrap();
     assert_eq!(desktop::apps::discover().unwrap().len(), 1);
     assert!(desktop::anwendungen().iter().any(|a| a.programm == "apps"));
+    for i in 0..8 {
+        std::fs::write(internal.join(format!("extra-{i}.eapp")), b"test").unwrap();
+    }
     kern::fenster::bildschirm(640, 360);
     kern::skin::anwenden(kern::skin::STANDARD, 2).unwrap();
     let pid = kern::starte_name("apps").unwrap();
@@ -66,12 +69,35 @@ fn discovers_both_media_refreshes_and_opens_launcher() {
         assert!(start.elapsed() < Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(5));
     }
+    let wait_for_button = |id| {
+        let start = Instant::now();
+        while desktop::ui::knopf_mitte("apps", id).is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5), "Missing app button {id}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_for_button(100);
+    assert!(desktop::ui::knopf_mitte("apps", 108).is_none());
+    kern::fenster::mit_welt(|world| {
+        world.maus(100, 130, 0);
+        world.scroll(0, 1000);
+    });
+    wait_for_button(108);
+    assert!(desktop::ui::knopf_mitte("apps", 100).is_none(), "offscreen rows must not remain clickable");
+    let (x, y) = desktop::ui::knopf_mitte("apps", 108).unwrap();
+    assert!((18..588).contains(&x) && (84..210).contains(&y), "row hit target outside list: {x}, {y}");
+    assert!(kern::fenster::knopf_druecken("apps", 2));
+    wait_for_button(100);
+    assert!(desktop::ui::knopf_mitte("apps", 108).is_none(), "refresh must reset scroll position");
     kern::beende(pid);
     let start = Instant::now();
     while kern::ende_von(pid).is_none() {
         kern::aufraeumen();
         assert!(start.elapsed() < Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(5));
+    }
+    for i in 0..8 {
+        std::fs::remove_file(internal.join(format!("extra-{i}.eapp"))).unwrap();
     }
     for i in 0..64 {
         std::fs::write(internal.join(format!("extra-{i}.eapp")), b"test").unwrap();

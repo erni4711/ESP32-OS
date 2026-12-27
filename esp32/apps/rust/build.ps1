@@ -14,15 +14,24 @@ try {
         'hati-camera' = 'HATi Camera'
         'hati-admin' = 'HATi Admin'
     }
+    # Conservative profiles for small clients; retain the existing stack default.
+    $memory = @{
+        'rust-counter' = 64
+        'fb-timings' = 64
+        'hatidart' = 128
+    }
     $packer = Join-Path $PSScriptRoot '..\desktop_icon.py'
     $icon = Join-Path $PSScriptRoot '..\..\desktop\daten\hati-icon.png'
     foreach ($name in $apps) {
         $image = Join-Path $targetDir "$name.eapp"
         $inputImage = Join-Path $targetDir "riscv32imac-unknown-none-elf\release\$name"
-        if ($titles.ContainsKey($name)) {
+        if ($titles.ContainsKey($name) -or $memory.ContainsKey($name)) {
             $temporary = "$image.new"
-            python $packer $inputImage --name $titles[$name] --icon $icon --output $temporary
-            if ($LASTEXITCODE -ne 0) { throw "Desktop shortcut packaging failed for $name" }
+            $packageArgs = @($inputImage, '--output', $temporary)
+            if ($titles.ContainsKey($name)) { $packageArgs += @('--name', $titles[$name], '--icon', $icon) }
+            if ($memory.ContainsKey($name)) { $packageArgs += @('--heap-kb', $memory[$name], '--stack-kb', 64) }
+            python $packer @packageArgs
+            if ($LASTEXITCODE -ne 0) { throw "EApp packaging failed for $name" }
             Move-Item -LiteralPath $temporary -Destination $image -Force
         } else {
             Copy-Item -LiteralPath $inputImage -Destination $image -Force

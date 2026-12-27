@@ -33,6 +33,7 @@ pub struct DocumentTransport<'a, E> {
     peer: u32,
     next_id: u32,
     timeout_ms: u32,
+    lvgl_timeout_ms: u32,
     events: E,
 }
 
@@ -50,8 +51,18 @@ impl<'a, E: Events> DocumentTransport<'a, E> {
             peer,
             next_id: first_id,
             timeout_ms,
+            lvgl_timeout_ms: timeout_ms,
             events,
         })
+    }
+
+    /// Set a separate bounded deadline for shared-LVGL scene requests.
+    pub fn set_lvgl_timeout(&mut self, timeout_ms: u32) -> Result<(), Error> {
+        if !(1..=60_000).contains(&timeout_ms) {
+            return Err(Error::INVALID);
+        }
+        self.lvgl_timeout_ms = timeout_ms;
+        Ok(())
     }
 
     /// Wake promptly for IPC replies while still checking UI events at least
@@ -123,8 +134,18 @@ impl<'a, E: Events> DocumentTransport<'a, E> {
         request: &[u8],
         response: &mut [u8],
     ) -> Result<usize, ExchangeError> {
+        self.exchange_with_peer_timeout(peer, request, response, self.timeout_ms)
+    }
+
+    fn exchange_with_peer_timeout(
+        &mut self,
+        peer: u32,
+        request: &[u8],
+        response: &mut [u8],
+        timeout_ms: u32,
+    ) -> Result<usize, ExchangeError> {
         let id = self.next_id;
-        let result = self.exchange_inner(peer, request, response);
+        let result = self.exchange_inner(peer, request, response, timeout_ms);
         // [DEBUG-26touch] Temporary device probe; no request payload is persisted.
         if let Err(error) = &result
             && error.cause == Error::TIMEOUT
@@ -153,6 +174,7 @@ impl<'a, E: Events> DocumentTransport<'a, E> {
         peer: u32,
         request: &[u8],
         response: &mut [u8],
+        timeout_ms: u32,
     ) -> Result<usize, ExchangeError> {
         if peer == 0 || response.len() < esp32os_app::IPC_MAX_PAYLOAD || self.next_id == 0 {
             return Err(ExchangeError { cause: Error::INVALID, cancellation: None });
@@ -160,9 +182,9 @@ impl<'a, E: Events> DocumentTransport<'a, E> {
 
         let id = self.next_id;
         self.next_id = id.wrapping_add(1);
-        let deadline = self.clock.monotonic_ns().saturating_add(u64::from(self.timeout_ms) * 1_000_000);
+        let deadline = self.clock.monotonic_ns().saturating_add(u64::from(timeout_ms) * 1_000_000);
         self.ipc
-            .request(peer, id, self.timeout_ms, request)
+            .request(peer, id, timeout_ms, request)
             .map_err(|cause| ExchangeError { cause, cancellation: None })?;
 
         loop {
@@ -515,7 +537,7 @@ fn lvgl_exchange<E: Events>(
     request: &[u8],
 ) -> Result<(), ExchangeError> {
     let mut response = [0; esp32os_app::IPC_MAX_PAYLOAD];
-    let length = transport.exchange_with_peer(peer, request, &mut response)?;
+    let length = transport.exchange_with_peer_timeout(peer, request, &mut response, transport.lvgl_timeout_ms)?;
     let status = esp32os_lvgl_protocol::decode_reply(&response[..length]).map_err(|_| invalid_exchange())?;
     if status == 0 { Ok(()) } else { Err(ExchangeError { cause: Error(status), cancellation: None }) }
 }
@@ -581,21 +603,33 @@ mod tests {
         cancelled: u32,
         scene_requests: Vec<Vec<u8>>,
         defer_next: bool,
+        defer_delay_ms: u32,
+        deferred_ready: u64,
         deferred: Option<(IpcMessage, Vec<u8>)>,
+        last_scene_timeout: u32,
+        fail_scene_peer: bool,
         fast_waits: usize,
         sleep_calls: usize,
         watched_lvgl: bool,
     }
     static MOCK: Mutex<Option<Mock>> = Mutex::new(None);
 
-    unsafe extern "C" fn request(peer: u32, id: u32, _: u32, data: *const u8, len: u32) -> i32 {
+    unsafe extern "C" fn request(peer: u32, id: u32, timeout_ms: u32, data: *const u8, len: u32) -> i32 {
         let frame = unsafe { core::slice::from_raw_parts(data, len as usize) };
         let mut state = MOCK.lock().unwrap();
         let state = state.as_mut().unwrap();
         if peer == 73 {
             assert!(esp32os_lvgl_protocol::decode_request(frame).is_ok());
             state.scene_requests.push(frame.to_vec());
+            state.last_scene_timeout = timeout_ms;
             state.pending = id;
+            if core::mem::take(&mut state.fail_scene_peer) {
+                state.queue.push_back((
+                    IpcMessage { kind: IPC_FAILURE, peer, request_id: id, status: Error::PEER_GONE.0, length: 0 },
+                    Vec::new(),
+                ));
+                return 0;
+            }
             let mut response = [0; 4];
             let reply = esp32os_lvgl_protocol::encode_reply(&mut response, 0).unwrap();
             let reply = (
@@ -603,6 +637,7 @@ mod tests {
                 reply.to_vec(),
             );
             if core::mem::take(&mut state.defer_next) {
+                state.deferred_ready = state.now + u64::from(state.defer_delay_ms) * 1_000_000;
                 state.deferred = Some(reply);
             } else {
                 state.queue.push_back(reply);
@@ -648,7 +683,7 @@ mod tests {
             info.write(message);
             core::ptr::copy_nonoverlapping(data.as_ptr(), out, data.len());
         }
-        if message.kind == IPC_REPLY {
+        if matches!(message.kind, IPC_REPLY | IPC_FAILURE) {
             state.pending = 0;
         }
         0
@@ -660,6 +695,7 @@ mod tests {
             return -36;
         }
         state.pending = 0;
+        state.deferred = None;
         state.cancelled += 1;
         0
     }
@@ -726,13 +762,19 @@ mod tests {
         let mut state = MOCK.lock().unwrap();
         let state = state.as_mut().unwrap();
         state.fast_waits += 1;
-        if let Some(reply) = state.deferred.take() {
+        if state.deferred.is_some() && state.defer_delay_ms == 0 {
+            let reply = state.deferred.take().unwrap();
             state.now += 1_000_000;
             state.queue.push_back(reply);
             1
         } else {
             state.now += u64::from(timeout_ms) * 1_000_000;
-            0
+            if state.deferred.is_some() && state.now >= state.deferred_ready {
+                state.queue.push_back(state.deferred.take().unwrap());
+                1
+            } else {
+                0
+            }
         }
     }
     static IPC_V4: raw::IpcV4 = raw::IpcV4 {
@@ -765,6 +807,9 @@ mod tests {
         let state = state.as_mut().unwrap();
         state.now += u64::from(ms) * 1_000_000;
         state.sleep_calls += 1;
+        if state.deferred.is_some() && state.now >= state.deferred_ready {
+            state.queue.push_back(state.deferred.take().unwrap());
+        }
         0
     }
     static CLOCK: raw::ClockV2 =
@@ -846,6 +891,16 @@ mod tests {
         }
     }
 
+    struct CancelOnUi;
+    impl Events for CancelOnUi {
+        fn ui(&mut self, _: Event) -> Result<(), Error> {
+            Err(Error::CANCELLED)
+        }
+        fn ipc(&mut self, _: IpcMessage, _: &[u8]) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn client_uses_sdk_ipc_and_handles_events_and_lost_commit() {
         let memory = Memory::default();
@@ -865,7 +920,11 @@ mod tests {
             cancelled: 0,
             scene_requests: Vec::new(),
             defer_next: false,
+            defer_delay_ms: 0,
+            deferred_ready: 0,
             deferred: None,
+            last_scene_timeout: 0,
+            fail_scene_peer: false,
             fast_waits: 0,
             sleep_calls: 0,
             watched_lvgl: false,
@@ -1082,5 +1141,82 @@ mod tests {
         assert_eq!(get.body, br#"{"future":1,"tiles":[{"type":99}]}"#);
         assert!(matches!(storage.read_bounded("unknown", 10), Err(hati_core::remote_documents::Error::InvalidName)));
         assert!(matches!(storage.read_bounded("t_f2.json", 1), Err(hati_core::remote_documents::Error::TooLarge)));
+
+        let mut transport = DocumentTransport::new(&app, 42, 2000, 5_000, Seen::default()).unwrap();
+        assert_eq!(transport.set_lvgl_timeout(0), Err(Error::INVALID));
+        assert_eq!(transport.set_lvgl_timeout(60_001), Err(Error::INVALID));
+        transport.set_lvgl_timeout(60_000).unwrap();
+        let scene = LvglScene::open(&mut transport, 73, "HATi Panel").unwrap();
+        scene.begin_frame(&mut transport).unwrap();
+        scene.present_frame(&mut transport).unwrap();
+        {
+            let mut state = MOCK.lock().unwrap();
+            let state = state.as_mut().unwrap();
+            state.defer_next = true;
+            state.defer_delay_ms = 16_756;
+            state.ui_pending = true;
+        }
+        scene.begin_frame(&mut transport).unwrap();
+        scene.label(&mut transport, 10, 20, 0xffffff, "Kitchen").unwrap();
+        scene.present_frame(&mut transport).unwrap();
+        {
+            let state = MOCK.lock().unwrap();
+            let state = state.as_ref().unwrap();
+            assert!(state.last_scene_timeout > 16_756);
+        }
+        assert_eq!(transport.events().ui, 1);
+        let (before, cancelled) = {
+            let mut state = MOCK.lock().unwrap();
+            let state = state.as_mut().unwrap();
+            state.defer_next = true;
+            state.defer_delay_ms = 60_010;
+            (state.now, state.cancelled)
+        };
+        assert!(matches!(
+            scene.close(&mut transport),
+            Err(ExchangeError { cause: Error::TIMEOUT, cancellation: None })
+        ));
+        {
+            let mut state = MOCK.lock().unwrap();
+            let state = state.as_mut().unwrap();
+            assert_eq!(state.now - before, 60_000_000_000);
+            assert_eq!(state.cancelled, cancelled + 1);
+        }
+        let scene = LvglScene::open(&mut transport, 73, "HATi Panel").unwrap();
+        MOCK.lock().unwrap().as_mut().unwrap().fail_scene_peer = true;
+        assert!(matches!(
+            scene.close(&mut transport),
+            Err(ExchangeError { cause: Error::PEER_GONE, cancellation: None })
+        ));
+        {
+            let mut state = MOCK.lock().unwrap();
+            let state = state.as_mut().unwrap();
+            state.drop_commit = true;
+        }
+        let mut document_request = [0; 6];
+        let length = document_wire::encode(&document_wire::Request::Commit(1), &mut document_request).unwrap();
+        let before = MOCK.lock().unwrap().as_ref().unwrap().now;
+        assert!(matches!(
+            transport.exchange(&document_request[..length], &mut response),
+            Err(ExchangeError { cause: Error::TIMEOUT, cancellation: None })
+        ));
+        assert_eq!(MOCK.lock().unwrap().as_ref().unwrap().now - before, 5_000_000_000);
+
+        let mut transport = DocumentTransport::new(&app, 42, 3000, 5_000, CancelOnUi).unwrap();
+        transport.set_lvgl_timeout(60_000).unwrap();
+        let scene = LvglScene::open(&mut transport, 73, "HATi Panel").unwrap();
+        let cancelled = {
+            let mut state = MOCK.lock().unwrap();
+            let state = state.as_mut().unwrap();
+            state.defer_next = true;
+            state.defer_delay_ms = 16_756;
+            state.ui_pending = true;
+            state.cancelled
+        };
+        assert!(matches!(
+            scene.label(&mut transport, 10, 20, 0xffffff, "Kitchen"),
+            Err(ExchangeError { cause: Error::CANCELLED, cancellation: None })
+        ));
+        assert_eq!(MOCK.lock().unwrap().as_ref().unwrap().cancelled, cancelled + 1);
     }
 }

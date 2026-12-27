@@ -54,6 +54,7 @@ fn offen(titel: &str) -> bool {
 }
 
 fn foto(name: &str) {
+    if std::env::var_os("FERN_SKIP_SCREENSHOTS").is_some() { return; }
     std::thread::sleep(Duration::from_millis(300));
     let (w, h, px) = sys::foto();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
@@ -137,9 +138,13 @@ impl Browser {
         let (s, bild, stand) = (r.s.clone(), r.bild.clone(), r.stand.clone());
         std::thread::spawn(move || {
             let mut rahmen = || -> std::io::Result<Vec<u8>> {
+                let mut d = Vec::new();
+                let mut first = true;
+                loop {
                 let mut k = [0u8; 2];
                 lesen.read_exact(&mut k)?;
-                assert_eq!(k[0], 0x82, "ganzer Binärrahmen");
+                assert_eq!(k[0] & 0x0f, if first { 2 } else { 0 }, "Binärrahmen und Fortsetzungen");
+                first = false;
                 let n = match k[1] {
                     126 => {
                         let mut l = [0u8; 2];
@@ -153,9 +158,11 @@ impl Browser {
                     }
                     n => u64::from(n),
                 };
-                let mut d = vec![0u8; n as usize];
-                lesen.read_exact(&mut d)?;
-                Ok(d)
+                let start = d.len();
+                d.resize(start + n as usize, 0);
+                lesen.read_exact(&mut d[start..])?;
+                if k[0] & 0x80 != 0 { return Ok(d); }
+                }
             };
             while let Ok(d) = rahmen() {
                 if d[0] == 2 {

@@ -36,6 +36,8 @@ pub struct Plattform {
     pub task_weg: fn(usize) -> bool,
     /// Gibt die Verwaltung des Tasks frei (nach `task_weg`).
     pub task_freigeben: fn(usize),
+    /// Minimum unused stack bytes since task start; None if unsupported.
+    pub task_stapel_frei: Option<fn(usize) -> Option<usize>>,
     /// Hält einen fremden Task an (Zwangsbeenden, A6). true = steht (läuft
     /// auf keinem Kern mehr); false = stand nicht rechtzeitig (läuft
     /// weiter). None = Plattform kann nicht anhalten (PC-Threads).
@@ -197,6 +199,7 @@ mod pc {
         task_beenden: beenden,
         task_weg: weg,
         task_freigeben: freigeben,
+        task_stapel_frei: None,
         system_frei,
         system_frei_gesamt,
         #[cfg(feature = "native-global-heap")]

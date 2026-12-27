@@ -197,7 +197,7 @@ fn playback_controls(
     title: &str,
     entity: &str,
     visible: bool,
-    error: bool,
+    error: Option<Error>,
 ) -> Result<()> {
     heading(scene, client, wait, size, title, true)?;
     scene_result(wait, scene.label(client.transport_mut(), 8, 28, 0xffffff, display_text(entity)))?;
@@ -207,8 +207,8 @@ fn playback_controls(
             scene_result(wait, scene.button(client.transport_mut(), x, bottom, 80, 48, id, 0x263345, text))?;
         }
     }
-    if error {
-        scene_result(wait, scene.label(client.transport_mut(), 8, 56, 0xffb0a0, "Cannot display image"))?;
+    if let Some(error) = error {
+        scene_result(wait, scene.label(client.transport_mut(), 8, 56, 0xffb0a0, crate::image_error_message(error)))?;
     }
     Ok(())
 }
@@ -217,7 +217,7 @@ struct PlaybackUi<'a> {
     title: &'a str,
     name: &'a str,
     controls: &'a mut crate::Controls,
-    error: bool,
+    error: Option<Error>,
 }
 
 impl PlaybackUi<'_> {
@@ -257,13 +257,13 @@ fn playback(
 ) -> Result<()> {
     let clock = app.clock()?;
     let mut controls = crate::Controls::new(crate::now_ms(&clock));
-    let mut ui = PlaybackUi { title: "HATi Camera", name: entity, controls: &mut controls, error: false };
+    let mut ui = PlaybackUi { title: "HATi Camera", name: entity, controls: &mut controls, error: None };
     ui.draw(scene, client, wait, size)?;
     loop {
         match media::fetch_camera_picture(app, client, wait, epoch, entity, size) {
             Ok(media::Picture::Still(still)) => {
-                if ui.error {
-                    ui.error = false;
+                if ui.error.is_some() {
+                    ui.error = None;
                     ui.draw(scene, client, wait, size)?;
                 }
                 match image(scene, client, wait, size, still.size, &still.pixels) {
@@ -282,9 +282,9 @@ fn playback(
                 continue;
             }
             Err(media::FetchError::Operation(error)) => {
-                app.log(&alloc::format!("HATi Camera: cannot display image ({})", error.0))?;
-                if !ui.error {
-                    ui.error = true;
+                crate::log_image_error(app, "HATi Camera", entity, error)?;
+                if ui.error != Some(error) {
+                    ui.error = Some(error);
                     ui.draw(scene, client, wait, size)?;
                 }
             }
@@ -443,8 +443,8 @@ fn gallery_error(
     controls: &mut crate::Controls,
     slideshow: &mut crate::Slideshow,
 ) -> Result<bool> {
-    app.log(&alloc::format!("HATi Gallery: cannot display image ({})", error.0))?;
-    let mut ui = PlaybackUi { title, name, controls, error: true };
+    crate::log_image_error(app, title, name, error)?;
+    let mut ui = PlaybackUi { title, name, controls, error: Some(error) };
     ui.draw(scene, client, wait, size)?;
     wait_picture(scene, client, wait, size, &mut ui, slideshow, None)
 }
@@ -466,7 +466,7 @@ fn gallery_entity<'a>(
         let fetched = media::fetch_entity_picture(app, client, wait, epoch, entity, size);
         match fetched {
             Ok(frame) => {
-                let mut ui = PlaybackUi { title: "HA image", name: entity, controls: &mut controls, error: false };
+                let mut ui = PlaybackUi { title: "HA image", name: entity, controls: &mut controls, error: None };
                 ui.draw(scene, client, wait, size)?;
                 let deadline = crate::now_ms(&clock).saturating_add(u64::from(wait.interval()) * 1_000);
                 match picture(app, scene, client, wait, size, frame, &mut ui, &mut slideshow, Some(deadline)) {
@@ -653,7 +653,7 @@ fn gallery_media<'a>(
                 .map_err(|error| media::FetchError::Operation(super::client_error(wait, error)))?;
             let result = match media::fetch_picture(app, client, wait, epoch, catalog, current.index as u32, size) {
                 Ok(frame) => {
-                    let mut ui = PlaybackUi { title: &title, name, controls: &mut controls, error: false };
+                    let mut ui = PlaybackUi { title: &title, name, controls: &mut controls, error: None };
                     ui.draw(scene, client, wait, size).map_err(media::FetchError::Operation)?;
                     picture(app, scene, client, wait, size, frame, &mut ui, &mut slideshow, None)
                 }
@@ -819,7 +819,7 @@ fn sd_playback<'a>(
             let result = (|| {
                 use hati_core::gallery::ImageFormat;
                 let index = current.index as u32;
-                let mut ui = PlaybackUi { title: &title, name, controls: &mut controls, error: false };
+                let mut ui = PlaybackUi { title: &title, name, controls: &mut controls, error: None };
                 match crate::sd_image_format(&folder, index)? {
                     Some(ImageFormat::Png) => {
                         let still = crate::decode_png(Some(app), crate::SdInput::new(&folder, index)?, size, u64::MAX)?;

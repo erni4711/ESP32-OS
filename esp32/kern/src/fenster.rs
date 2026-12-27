@@ -225,6 +225,27 @@ pub fn bild_aus(p: Puffer) -> Bild {
     std::sync::Arc::new(Mutex::new(p))
 }
 
+pub(crate) fn speicher_je_pid() -> Vec<(u32, usize)> {
+    mit_welt(|world| {
+        let mut seen = Vec::new();
+        let mut totals: Vec<(u32, usize)> = Vec::new();
+        for slot in world.slots.iter().flatten() {
+            if let Some(window) = slot.fenster.as_ref() {
+                let key = std::sync::Arc::as_ptr(&window.buf);
+                if seen.contains(&key) { continue; }
+                seen.push(key);
+                let bytes = window.bild().px.capacity() * core::mem::size_of::<u16>();
+                if let Some(total) = totals.iter_mut().find(|total| total.0 == slot.pid) {
+                    total.1 += bytes;
+                } else {
+                    totals.push((slot.pid, bytes));
+                }
+            }
+        }
+        totals
+    })
+}
+
 impl Fenster {
     /// Bild sperren (wartet, solange das Programm gerade hineinzeichnet).
     pub fn bild(&self) -> MutexGuard<'_, Puffer> {
@@ -621,8 +642,8 @@ impl DirektZielSitzung {
     pub fn abschliessen(&self, jetzt_ns: u64, fenster_gesehen: bool) -> Result<DirektAbschluss, DirektZeichenfehler> {
         if !self.offen.get() { return Err(DirektZeichenfehler::KeinZiel); }
         crate::prozess::kern_abschnitt(|| mit_welt(|w| {
-            let (warten, warnungen) = w.direkt_redraw_status(jetzt_ns);
-            if warten && jetzt_ns.saturating_sub(self.seit_ns) < NEUZEICHNEN_HALTEN_NS {
+            let (warten, warnungen, grenze) = w.direkt_redraw_status_mit_grenze(jetzt_ns);
+            if warten && jetzt_ns.saturating_sub(self.seit_ns) < grenze {
                 return Ok(DirektAbschluss::Warten(warnungen));
             }
             let fenster = w.slots.iter().flatten().any(|fz| fz.fenster.as_ref().is_some_and(|f| !f.minimiert));
@@ -1192,9 +1213,15 @@ impl Welt {
 
     /// Ob noch gewartet werden muss; enthält TIDs, für die einmal zu warnen ist.
     pub fn direkt_redraw_status(&mut self, jetzt_ns: u64) -> (bool, Vec<u32>) {
-        if !self.direkt_redraw_aktiv { return (false, Vec::new()); }
+        let (warten, warnungen, _) = self.direkt_redraw_status_mit_grenze(jetzt_ns);
+        (warten, warnungen)
+    }
+
+    fn direkt_redraw_status_mit_grenze(&mut self, jetzt_ns: u64) -> (bool, Vec<u32>, u64) {
+        if !self.direkt_redraw_aktiv { return (false, Vec::new(), NEUZEICHNEN_HALTEN_NS); }
         let mut warten = false;
         let mut warnungen = Vec::new();
+        let mut grenze = NEUZEICHNEN_HALTEN_NS;
         for i in 0..self.stapel.len() {
             let slot = self.stapel[i];
             let mut sichtbar = false;
@@ -1202,13 +1229,16 @@ impl Welt {
             if !sichtbar { continue; }
             if let Some(fz) = self.slots.get_mut(slot).and_then(Option::as_mut) {
                 match fz.direkt_redraw.stand(jetzt_ns) {
-                    DirektRedrawStand::Warten => warten = true,
+                    DirektRedrawStand::Warten => {
+                        warten = true;
+                        grenze = grenze.max(fz.direkt_redraw.grenze_ns());
+                    }
                     DirektRedrawStand::Abgelaufen { warnen: true } => warnungen.push(fz.tid),
                     _ => {}
                 }
             }
         }
-        (warten, warnungen)
+        (warten, warnungen, grenze)
     }
 
     fn direkt_flaeche<'a>(&self, pixel: &'a mut [u16], flip: bool) -> Result<Zeichner<'a>, DirektZeichenfehler> {
@@ -1440,16 +1470,16 @@ impl Welt {
         Clip { x0: c.x0 - SCHATTEN, y0: c.y0 - SCHATTEN + SCHATTEN_VERSATZ, x1: c.x1 + SCHATTEN, y1: c.y1 + SCHATTEN + SCHATTEN_VERSATZ }
     }
 
-    /// Q2.2: Fenster, deren Programm gerade neu zeichnet (12.1 ohne 12.2,
-    /// höchstens [`NEUZEICHNEN_HALTEN_NS`] lang – ein Programm, das 12.2
-    /// vergisst, hält den Schirm so nicht an).
+    /// Q2.2: Fenster, deren Programm gerade neu zeichnet (12.1 ohne 12.2).
+    /// Die Fenstergrenze ist standardmäßig [`NEUZEICHNEN_HALTEN_NS`].
     pub fn in_arbeit(&mut self, jetzt_ns: u64) -> Vec<Clip> {
         /// längere Pause zwischen zwei Bildern: das Halten beginnt neu
         const HALTEN_LUECKE_NS: u64 = 50_000_000;
         let mut aus = Vec::new();
         for s in 0..self.slots.len() {
             let Some(f) = self.slots[s].as_mut() else { continue };
-            let zeichnet = f.neuzeichnen_seit.is_some_and(|t| jetzt_ns.saturating_sub(t) < NEUZEICHNEN_HALTEN_NS);
+            let grenze = f.direkt_redraw.grenze_ns();
+            let zeichnet = f.neuzeichnen_seit.is_some_and(|t| jetzt_ns.saturating_sub(t) < grenze);
             // (ein Fenster, das noch gar nicht zu sehen ist, hält nichts auf:
             // darunter schliesst sich etwa gerade das Startmenü)
             if !zeichnet || self.einblenden.is_some_and(|e| e.slot == s && e.seit.is_none()) {
@@ -1461,7 +1491,7 @@ impl Welt {
                 _ => jetzt_ns,
             };
             f.gehalten_seit = Some((seit, jetzt_ns));
-            if jetzt_ns.saturating_sub(seit) >= NEUZEICHNEN_HALTEN_NS {
+            if jetzt_ns.saturating_sub(seit) >= grenze {
                 // lange genug gehalten: dieses Bild zeigt den Stand
                 f.gehalten_seit = None;
                 continue;
@@ -1684,6 +1714,9 @@ impl Welt {
     /// Nach dem Entfernen des Fensters in Slot `s`: Stapel, Taskleiste,
     /// gehaltener Druck, neues aktives Fenster.
     fn nach_fenster_weg(&mut self, s: usize, liste_melden: bool, alt_aktiv: Option<usize>) {
+        if let Some(faden) = self.slots.get_mut(s).and_then(Option::as_mut) {
+            faden.direkt_redraw.grenze_setzen(0);
+        }
         let tid = self.slots.get(s).and_then(Option::as_ref).map(|f| f.tid);
         if let Some(einzelbild) = self.einzelbild.as_mut()
             && tid.is_some() && einzelbild.besitzer == tid
@@ -2620,10 +2653,10 @@ impl Welt {
         self.aktiv().and_then(|s| self.slots[s].as_ref()).map_or(120, |fz| 120usize.saturating_sub(fz.tasten.len()))
     }
 
-    /// Z75: Zeichnet sich gerade ein sichtbares Fenster neu (höchstens
-    /// [`NEUZEICHNEN_HALTEN_NS`])? Sein Bild ist dann erst halb fertig.
+    /// Z75: Zeichnet sich ein sichtbares Fenster innerhalb seiner begrenzten
+    /// Redraw-Frist neu? Sein Bild ist dann erst halb fertig.
     pub fn zeichnet_gerade(&self, jetzt_ns: u64) -> bool {
-        self.slots.iter().flatten().any(|f| f.neuzeichnen_seit.is_some_and(|t| jetzt_ns.saturating_sub(t) < NEUZEICHNEN_HALTEN_NS) && f.fenster.as_ref().is_some_and(|w| !w.minimiert))
+        self.slots.iter().flatten().any(|f| f.neuzeichnen_seit.is_some_and(|t| jetzt_ns.saturating_sub(t) < f.direkt_redraw.grenze_ns()) && f.fenster.as_ref().is_some_and(|w| !w.minimiert))
     }
 }
 
@@ -2634,6 +2667,7 @@ pub const NEUZEICHNEN_HALTEN_NS: u64 = 100_000_000;
 /// Zustand einer angeforderten vollständigen Neuzeichnung im Direktmodus.
 #[derive(Default)]
 pub struct DirektRedraw {
+    grenze_ns: u64,
     pending: bool,
     depth: u32,
     full_depth: Option<u32>,
@@ -2661,6 +2695,14 @@ pub enum DirektRedrawEnde {
 }
 
 impl DirektRedraw {
+    pub(crate) fn grenze_setzen(&mut self, grenze_ns: u64) {
+        self.grenze_ns = grenze_ns;
+    }
+
+    fn grenze_ns(&self) -> u64 {
+        if self.grenze_ns == 0 { NEUZEICHNEN_HALTEN_NS } else { self.grenze_ns }
+    }
+
     pub fn anfordern(&mut self, jetzt_ns: u64) {
         if !self.pending || self.warned || (self.full_depth.is_some() && !self.again) {
             self.since_ns = jetzt_ns;
@@ -2717,7 +2759,7 @@ impl DirektRedraw {
                 DirektRedrawStand::Fertig
             } else {
                 let seit = *self.partial_hold_since_ns.get_or_insert(self.transaction_since_ns);
-                if jetzt_ns.saturating_sub(seit) < NEUZEICHNEN_HALTEN_NS {
+                if jetzt_ns.saturating_sub(seit) < self.grenze_ns() {
                     DirektRedrawStand::Warten
                 } else {
                     let warnen = !self.partial_warned;
@@ -2725,7 +2767,7 @@ impl DirektRedraw {
                     DirektRedrawStand::Abgelaufen { warnen }
                 }
             }
-        } else if jetzt_ns.saturating_sub(self.since_ns) < NEUZEICHNEN_HALTEN_NS {
+        } else if jetzt_ns.saturating_sub(self.since_ns) < self.grenze_ns() {
             DirektRedrawStand::Warten
         } else {
             let warnen = !self.warned;

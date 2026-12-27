@@ -16,6 +16,54 @@ const PT_NOTE: u32 = 4;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 
+/// Optional package reservations; older EApps retain the native runner defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryRequirements {
+    heap_kb: usize,
+    stack_kb: usize,
+}
+
+impl Default for MemoryRequirements {
+    fn default() -> Self { Self { heap_kb: 512, stack_kb: 64 } }
+}
+
+impl MemoryRequirements {
+    pub fn new(heap_kb: usize, stack_kb: usize) -> Result<Self, Error> {
+        if !(32..=8192).contains(&heap_kb) || !(16..=256).contains(&stack_kb) {
+            return Err(Error("EApp heap must be 32-8192 KiB and stack 16-256 KiB"));
+        }
+        Ok(Self { heap_kb, stack_kb })
+    }
+
+    pub fn heap_kb(self) -> usize { self.heap_kb }
+    pub fn stack_kb(self) -> usize { self.stack_kb }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        let mut end = bytes.len();
+        if end >= 16 && &bytes[end - 16..end - 8] == b"EAPPDESK" {
+            let version = u32_at(bytes, end - 8)?;
+            let length = u32_at(bytes, end - 4)? as usize;
+            if version != 1 || !(3..=2 + 64 + 16 * 1024).contains(&length) || length > end - 16 {
+                return Err(Error("invalid desktop metadata length or version"));
+            }
+            end -= 16 + length;
+        }
+        if end < 20 || &bytes[end - 20..end - 12] != b"EAPPMEM\0" {
+            if bytes[end.saturating_sub(19)..end].windows(8).any(|magic| magic == b"EAPPMEM\0") {
+                return Err(Error("truncated EApp memory metadata"));
+            }
+            return Ok(Self::default());
+        }
+        if end >= 40 && &bytes[end - 40..end - 32] == b"EAPPMEM\0" {
+            return Err(Error("duplicate EApp memory metadata"));
+        }
+        if u32_at(bytes, end - 12)? != 1 {
+            return Err(Error("unsupported EApp memory metadata version"));
+        }
+        Self::new(u32_at(bytes, end - 8)? as usize, u32_at(bytes, end - 4)? as usize)
+    }
+}
+
 /// A malformed or unsupported native app, or an unsuitable load destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(&'static str);
@@ -76,6 +124,7 @@ impl<'a> Image<'a> {
         if bytes.len() > MAX_FILE_SIZE {
             return Err(Error("ELF file too large"));
         }
+        MemoryRequirements::parse(bytes)?;
         if bytes.len() < 52
             || &bytes[..4] != b"\x7fELF"
             || bytes[4] != 1

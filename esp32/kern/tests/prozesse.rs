@@ -15,6 +15,11 @@ static ADRESSE: AtomicUsize = AtomicUsize::new(0);
 static BELEGT_INNEN: AtomicUsize = AtomicUsize::new(0);
 static LAEUFT: AtomicBool = AtomicBool::new(false);
 static FADEN_OK: AtomicBool = AtomicBool::new(false);
+static DEBUG_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn capture_debug(line: &str) {
+    DEBUG_LINES.lock().unwrap().push(line.to_owned());
+}
 
 fn normal() {
     let v = vec![7u8; 100 * 1024];
@@ -232,6 +237,20 @@ fn speicher_voll_beendet_nur_programm() {
     let _g = init();
     let pid = kern::starte_name("gierig").unwrap();
     assert_eq!(warte_ende(pid), Ende::SpeicherVoll);
+    nichts_mehr_offen();
+}
+
+#[test]
+fn speicher_voll_protokolliert_die_belegung_des_prozesses() {
+    let _g = init();
+    kern::sys::debug_ausgabe_setzen(capture_debug);
+    DEBUG_LINES.lock().unwrap().clear();
+    let pid = kern::starte_name("gierig").unwrap();
+    assert_eq!(warte_ende(pid), Ende::SpeicherVoll);
+    let lines = DEBUG_LINES.lock().unwrap().join("\n");
+    assert!(lines.contains(&format!("gierig pid={pid}")), "{lines}");
+    assert!(lines.contains("request=65536"), "{lines}");
+    assert!(lines.contains("arena=") && lines.contains("largest="), "{lines}");
     nichts_mehr_offen();
 }
 

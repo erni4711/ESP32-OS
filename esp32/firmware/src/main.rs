@@ -522,12 +522,6 @@ fn main() {
                 ]
             }
         });
-        desktop::shell::taskleisten_speicher_quelle_setzen(|| {
-            // SAFETY: reine Abfrage der Heap-Verwaltung.
-            let system = unsafe { esp_idf_svc::sys::heap_caps_get_free_size(esp_idf_svc::sys::MALLOC_CAP_SPIRAM) };
-            let pool = pudding_fw::kern_board::pool_stand().map(|(frei, _, _)| frei * 1024);
-            (system, pool)
-        });
         desktop::shell::haken_setzen(desktop::shell::Haken {
             neustart: || {
                 log::info!("Neustart (Startmenü)");
@@ -602,7 +596,16 @@ fn main() {
 
     #[cfg(all(feature = "waveshare-lcd-x", not(any(feature = "doom", feature = "quake"))))]
     if desktop_start
-        && let Err(e) = pudding_fw::sht3x::start(&bus, desktop::wetter::innen_aktualisieren)
+        && let Err(e) = pudding_fw::sht3x::start(&bus, |measurement| {
+            desktop::fuehler::setzen(measurement.map(|m| desktop::fuehler::Messung {
+                zehntelgrad: if m.temperature_centi_c >= 0 {
+                    (m.temperature_centi_c + 5) / 10
+                } else {
+                    (m.temperature_centi_c - 5) / 10
+                },
+                prozent: (u32::from(m.humidity_centi_percent) + 50) / 100,
+            }))
+        })
     {
         log::error!("SHT3x setup: {e}");
     }
@@ -1310,11 +1313,11 @@ fn main() {
                 loop {
                     match sitzung.abschliessen(kern::zeit::nanos(), direkt_fenster_gesehen)? {
                         kern::fenster::DirektAbschluss::Warten(warnungen) => {
-                            for tid in warnungen { log::warn!("LCD-X: window thread {tid} did not finish its redraw within 100 ms"); }
+                            for tid in warnungen { log::warn!("LCD-X: window thread {tid} exceeded its redraw timeout"); }
                             std::thread::sleep(std::time::Duration::from_millis(1));
                         }
                         kern::fenster::DirektAbschluss::Fertig { geaendert, fenster, warnungen } => {
-                            for tid in warnungen { log::warn!("LCD-X: window thread {tid} did not finish its redraw within 100 ms"); }
+                            for tid in warnungen { log::warn!("LCD-X: window thread {tid} exceeded its redraw timeout"); }
                             return Ok::<_, kern::fenster::DirektZeichenfehler>((geaendert, fenster));
                         }
                     }
@@ -1394,7 +1397,11 @@ fn main() {
                 let result = kern::sys::einzelbild_ausgeben(streifen, flip, |y, p, fb| {
                     // SAFETY: the target has native panel dimensions and is
                     // exclusively borrowed under the world mutex.
-                    unsafe { pudding_core::present::drehen_skaliert(&p.px, p.h, fb.as_mut_ptr(), y, &layout) };
+                    unsafe {
+                        pudding_core::present::drehen_skaliert(
+                            &p.px, p.h, (0, p.w), fb.as_mut_ptr(), y, &layout, !kern::thema::oldschool(),
+                        )
+                    };
                     Ok::<(), i32>(())
                 }, |fb| {
                     // SAFETY: the world lock excludes CPU framebuffer writes.
@@ -1428,10 +1435,16 @@ fn main() {
                 continue;
             }
             let fb = disp.acquire();
+            let mut fern_schmutz = [false; LCD_W.div_ceil(kern::sys::FERN_STREIFEN_H)];
             let gezeichnet = kern::sys::streifen_ausgeben(streifen, streifen_grundiert, |y, p| {
                 // SAFETY: acquire liefert einen freien Panelpuffer; Layout und
                 // Streifen stimmen mit den nativen Panelmassen überein.
-                unsafe { pudding_core::present::drehen_skaliert(&p.px, p.h, fb, y, &layout) };
+                unsafe {
+                    pudding_core::present::drehen_skaliert(&p.px, p.h, (0, p.w), fb, y, &layout, !kern::thema::oldschool())
+                };
+                for dirty in &mut fern_schmutz[y / kern::sys::FERN_STREIFEN_H..(y + p.h).div_ceil(kern::sys::FERN_STREIFEN_H)] {
+                    *dirty = true;
+                }
                 Ok::<(), core::convert::Infallible>(())
             })
             .unwrap_or_else(|nie| match nie {});
@@ -1452,7 +1465,7 @@ fn main() {
                     continue;
                 }
                 let shown_at = if streifen_dma2d {
-                    match disp.present_seeded_strips_nach(rahmen.bildrate_teiler()) {
+                    match disp.present_seeded_strips_nach(rahmen.bildrate_teiler(), flip, &fern_schmutz) {
                         Ok(counter) => {
                             streifen_grundiert = true;
                             counter

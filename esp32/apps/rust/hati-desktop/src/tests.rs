@@ -21,11 +21,20 @@ mod lvgl_settings {
     struct State {
         queue: VecDeque<(IpcMessage, Vec<u8>)>,
         requests: Vec<Vec<u8>>,
+        request_timeouts: Vec<u32>,
         watched: bool,
         present_busy_once: bool,
         group_busy_once: bool,
+        group_error_once: Option<Error>,
         click_after_present: Option<u32>,
         close_on_group_begin: bool,
+        open_error: Option<Error>,
+        redraw_latched: bool,
+        redraw_events: usize,
+        window_calls: usize,
+        delayed_group_reply: bool,
+        restore_scene_before_ack: bool,
+        dart_launch_fails: bool,
     }
     static STATE: Mutex<Option<State>> = Mutex::new(None);
 
@@ -35,17 +44,25 @@ mod lvgl_settings {
         unsafe { out.write(73) };
         0
     }
-    unsafe extern "C" fn request(peer: u32, id: u32, _: u32, data: *const u8, len: u32) -> i32 {
+    unsafe extern "C" fn request(peer: u32, id: u32, timeout_ms: u32, data: *const u8, len: u32) -> i32 {
         let frame = unsafe { core::slice::from_raw_parts(data, len as usize) };
         assert_eq!(peer, 73);
         let decoded = wire::decode_request(frame).unwrap();
         let mut state = STATE.lock().unwrap();
         let state = state.as_mut().unwrap();
+        if matches!(decoded, wire::Request::OpenScene { .. }) && state.redraw_latched {
+            state.restore_scene_before_ack = true;
+        }
         state.requests.push(frame.to_vec());
+        state.request_timeouts.push(timeout_ms);
         let mut reply = [0; 4];
-        let status = if decoded == wire::Request::ScenePresentFrame && core::mem::take(&mut state.present_busy_once)
+        let status = if matches!(decoded, wire::Request::OpenScene { .. }) && state.open_error.is_some() {
+            state.open_error.unwrap().0
+        } else if decoded == wire::Request::ScenePresentFrame && core::mem::take(&mut state.present_busy_once)
             || decoded == wire::Request::SceneGroupPresent && core::mem::take(&mut state.group_busy_once) {
             Error::BUSY.0
+        } else if decoded == wire::Request::SceneGroupPresent && state.group_error_once.is_some() {
+            state.group_error_once.take().unwrap().0
         } else {
             0
         };
@@ -60,6 +77,9 @@ mod lvgl_settings {
         state.queue.push_back((IpcMessage {
             kind: esp32os_app::IPC_REPLY, peer, request_id: id, status: 0, length: reply.len() as u32,
         }, reply.to_vec()));
+        if decoded == wire::Request::SceneGroupPresent && state.redraw_latched {
+            state.delayed_group_reply = true;
+        }
         if decoded == wire::Request::SceneGroupPresent && status == 0
             && let Some(id) = state.click_after_present.take()
         {
@@ -75,6 +95,9 @@ mod lvgl_settings {
     unsafe extern "C" fn send(_: u32, _: *const u8, _: u32) -> i32 { 0 }
     unsafe extern "C" fn receive(out: *mut IpcMessage, data: *mut u8, cap: u32) -> i32 {
         let mut state = STATE.lock().unwrap();
+        if core::mem::take(&mut state.as_mut().unwrap().delayed_group_reply) {
+            return Error::EMPTY.0;
+        }
         let Some((message, bytes)) = state.as_mut().unwrap().queue.pop_front() else { return Error::EMPTY.0 };
         assert!(bytes.len() <= cap as usize);
         unsafe { out.write(message); core::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()); }
@@ -138,6 +161,26 @@ mod lvgl_settings {
         transport.draw_energy(&app, popup, (1280, 800), &visual::fallback(), 200).unwrap();
         transport.close_popup_scene(&app).unwrap();
         STATE.lock().unwrap().as_ref().unwrap().requests.clone()
+    }
+
+    #[test]
+    fn panel_exits_when_lvgl_service_cannot_open_a_scene() {
+        let _guard = DRAW_TEST.lock().unwrap();
+        for error in [Error::NO_PEER, Error(-12)] {
+            *DRAW.lock().unwrap() = DrawState::default();
+            *STATE.lock().unwrap() = Some(State { open_error: Some(error), ..State::default() });
+            let mut api = live_api();
+            api.get_interface = interface;
+            let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+            assert_eq!(run(&app, ""), Err(error));
+            let draw = DRAW.lock().unwrap();
+            assert!(draw.logs.iter().any(|message| message.contains("LVGL service unavailable")));
+            assert_eq!(draw.events, 0, "failed startup must not wait for the user to close the panel");
+            let state = STATE.lock().unwrap();
+            let state = state.as_ref().unwrap();
+            assert!(!state.watched, "service watch must be released");
+            assert_eq!(state.request_timeouts, [60_000]);
+        }
     }
 
     #[test]
@@ -421,6 +464,218 @@ mod lvgl_settings {
     }
 
     #[test]
+    fn startup_reveals_one_complete_tile_per_turn_and_retries_busy_groups() {
+        let _guard = DRAW_TEST.lock().unwrap();
+        *DRAW.lock().unwrap() = DrawState::default();
+        *STATE.lock().unwrap() = Some(State::default());
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        draw_loading_splash(&app, &mut transport, (1280, 800)).unwrap();
+        {
+            let mut state = STATE.lock().unwrap();
+            let state = state.as_mut().unwrap();
+            state.group_busy_once = true;
+        }
+        let grid = Grid::from_json(br#"[{"type":10,"title":"First","col":0,"row":0},{"type":10,"title":"Second","col":1,"row":0}]"#).unwrap();
+        let mut renderer = render::Renderer::new();
+        renderer.start_initial_panel((1280, 800));
+        transport.draw_panel(&mut renderer, &app, Some(&grid), "Offline", 0, None, &visual::fallback(), None, None, None).unwrap();
+        assert!(renderer.initial_panel_pending());
+        assert_eq!(renderer.pending_wait_ms(), 50);
+        transport.draw_panel(&mut renderer, &app, Some(&grid), "Offline", 0, None, &visual::fallback(), None, None, None).unwrap();
+        assert!(renderer.has_pending());
+        assert_eq!(renderer.pending_wait_ms(), 0);
+        {
+            let state = STATE.lock().unwrap();
+            let requests: Vec<_> = state.as_ref().unwrap().requests.iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+            assert!(!requests.contains(&wire::Request::SceneBeginFrame));
+            let slots: Vec<_> = requests.iter().filter_map(|request| match request {
+                wire::Request::SceneGroupBegin { slot, .. } => Some(*slot),
+                _ => None,
+            }).collect();
+            assert_eq!(slots, [0, 0], "second tile must wait until the next drawing turn");
+            assert_eq!(requests.iter().filter(|request| **request == wire::Request::SceneGroupPresent).count(), 2);
+        }
+        transport.draw_panel(&mut renderer, &app, Some(&grid), "Offline", 0, None, &visual::fallback(), None, None, None).unwrap();
+        assert!(renderer.initial_panel_pending());
+        transport.draw_panel(&mut renderer, &app, Some(&grid), "Offline", 0, None, &visual::fallback(), None, None, None).unwrap();
+        assert!(!renderer.initial_panel_pending());
+        assert!(!renderer.has_pending());
+        let state = STATE.lock().unwrap();
+        let requests: Vec<_> = state.as_ref().unwrap().requests.iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+        let title = requests.iter().position(|request| matches!(request, wire::Request::SceneLabelBox { text: "HATi Panel", .. })).unwrap();
+        let loading = requests.iter().position(|request| matches!(request, wire::Request::SceneLabelBox { text: "Loading...", .. })).unwrap();
+        let first_tile = requests.iter().position(|request| matches!(request, wire::Request::SceneGroupBegin { slot: 0, .. })).unwrap();
+        assert!(title < first_tile && loading < first_tile);
+        let slots: Vec<_> = requests.iter().filter_map(|request| match request {
+            wire::Request::SceneGroupBegin { slot, .. } => Some(*slot),
+            _ => None,
+        }).collect();
+        assert_eq!(slots, [0, 0, 1, 35]);
+        assert!(!requests.contains(&wire::Request::SceneBeginFrame));
+        assert!(!requests.contains(&wire::Request::ScenePresentFrame));
+    }
+
+    #[test]
+    fn startup_preserves_lvgl_focus_and_ignores_touches_until_panel_is_visible() {
+        unsafe extern "C" fn no_window(_: i32, _: i32, _: u32, _: u32, _: *const u8, _: u32) -> i32 {
+            Error::INVALID.0
+        }
+        let _guard = DRAW_TEST.lock().unwrap();
+        *DRAW.lock().unwrap() = DrawState {
+            script: vec![
+                Event { kind: EVENT_BUTTON, value: button_base(0).unwrap(), ..Event::default() },
+                Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() },
+            ],
+            ..DrawState::default()
+        };
+        *STATE.lock().unwrap() = Some(State::default());
+        let mut api = live_api();
+        api.get_interface = interface;
+        api.font.base.window = no_window;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        draw_loading_splash(&app, &mut transport, (1280, 800)).unwrap();
+        STATE.lock().unwrap().as_mut().unwrap().group_busy_once = true;
+        let grid = Grid::from_json(br#"[{"type":7,"title":"Settings"}]"#).unwrap();
+        browse_with_size(&app, &mut transport, grid, false, |_| false, (1280, 800), true).unwrap();
+        let state = STATE.lock().unwrap();
+        let requests: Vec<_> = state.as_ref().unwrap().requests.iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+        assert!(!requests.contains(&wire::Request::SceneBeginFrame));
+        assert!(!requests.contains(&wire::Request::ScenePresentFrame));
+        assert!(requests.contains(&wire::Request::SceneGroupPresent));
+    }
+
+    #[test]
+    fn startup_finishes_when_native_redraw_remains_latched() {
+        unsafe extern "C" fn latched_window(x: i32, y: i32, w: u32, h: u32, title: *const u8, len: u32) -> i32 {
+            let mut state = STATE.lock().unwrap();
+            let state = state.as_mut().unwrap();
+            state.redraw_latched = state.window_calls == 0;
+            state.window_calls += 1;
+            unsafe { window(x, y, w, h, title, len) }
+        }
+        unsafe extern "C" fn latched_event(timeout: u32, out: *mut Event) -> i32 {
+            {
+                let mut state = STATE.lock().unwrap();
+                let state = state.as_mut().unwrap();
+                if state.redraw_latched {
+                    state.redraw_events += 1;
+                    let kind = if state.redraw_events > 30 { EVENT_BUTTON } else { EVENT_REDRAW };
+                    unsafe { out.write(Event { kind, value: CLOSE_BUTTON, ..Event::default() }) };
+                    return 0;
+                }
+            }
+            unsafe { event(timeout, out) }
+        }
+        let _guard = DRAW_TEST.lock().unwrap();
+        *DRAW.lock().unwrap() = DrawState {
+            script: vec![Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() }],
+            ..DrawState::default()
+        };
+        *STATE.lock().unwrap() = Some(State::default());
+        let mut api = live_api();
+        api.get_interface = interface;
+        api.font.base.window = latched_window;
+        api.font.base.event = latched_event;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let size = draw_native_splash(&app).unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        draw_loading_splash(&app, &mut transport, size).unwrap();
+        let grid = Grid::from_json(br#"[{"type":10,"title":"First","col":0,"row":0},{"type":10,"title":"Second","col":1,"row":0}]"#).unwrap();
+        browse_with_size(&app, &mut transport, grid, false, |transport| transport.events().close, size, true).unwrap();
+        let state = STATE.lock().unwrap();
+        let state = state.as_ref().unwrap();
+        let requests: Vec<_> = state.requests.iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+        assert!(requests.contains(&wire::Request::SceneGroupPresent),
+            "splash was never replaced after {} redraw events", state.redraw_events);
+        assert_eq!(state.window_calls, 2, "native window must not be raised after LVGL opens");
+        assert!(!state.redraw_latched, "startup redraw must be acknowledged");
+    }
+
+    #[test]
+    fn startup_load_error_replaces_splash_without_raising_native_window() {
+        unsafe extern "C" fn no_window(_: i32, _: i32, _: u32, _: u32, _: *const u8, _: u32) -> i32 {
+            Error::INVALID.0
+        }
+        let _guard = DRAW_TEST.lock().unwrap();
+        *DRAW.lock().unwrap() = DrawState {
+            script: vec![Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() }],
+            ..DrawState::default()
+        };
+        *STATE.lock().unwrap() = Some(State::default());
+        let mut api = live_api();
+        api.get_interface = interface;
+        api.font.base.window = no_window;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        draw_loading_splash(&app, &mut transport, (1280, 800)).unwrap();
+        let mut renderer = render::Renderer::with_size((1280, 800));
+        wait_for_close_scene(&app, &mut transport, &mut renderer, "Could not load root grid; see log").unwrap();
+        let state = STATE.lock().unwrap();
+        assert!(state.as_ref().unwrap().requests.iter().any(|bytes| matches!(
+            wire::decode_request(bytes).unwrap(),
+            wire::Request::SceneLabel { text: "Could not load root grid; see log", .. }
+        )));
+    }
+
+    #[test]
+    fn startup_tile_aborts_on_render_error_and_close_does_not_present() {
+        let _guard = DRAW_TEST.lock().unwrap();
+        for close in [false, true] {
+            *DRAW.lock().unwrap() = DrawState::default();
+            *STATE.lock().unwrap() = Some(State::default());
+            let mut api = live_api();
+            api.get_interface = interface;
+            let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+            let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+                close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+                live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+                preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+                worker_exited: None, selection: None, fullscreen: None,
+            }).unwrap();
+            draw_loading_splash(&app, &mut transport, (1280, 800)).unwrap();
+            {
+                let mut state = STATE.lock().unwrap();
+                let state = state.as_mut().unwrap();
+                if close { state.close_on_group_begin = true; } else { state.group_error_once = Some(Error::INVALID); }
+            }
+            let grid = Grid::from_json(br#"[{"type":10,"title":"First"}]"#).unwrap();
+            let mut renderer = render::Renderer::new();
+            renderer.start_initial_panel((1280, 800));
+            let result = transport.draw_panel(&mut renderer, &app, Some(&grid), "", 0, None, &visual::fallback(), None, None, None);
+            assert_eq!(result, if close { Ok(()) } else { Err(Error::INVALID) });
+            let state = STATE.lock().unwrap();
+            let requests: Vec<_> = state.as_ref().unwrap().requests.iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+            assert!(!requests.contains(&wire::Request::ScenePresentFrame));
+            assert_eq!(requests.contains(&wire::Request::SceneGroupAbort), !close);
+            assert_eq!(requests.iter().filter(|request| **request == wire::Request::SceneGroupPresent).count(), usize::from(!close));
+        }
+    }
+
+    #[test]
     fn panel_and_settings_share_one_session_and_restore_panel() {
         let _guard = DRAW_TEST.lock().unwrap();
         *DRAW.lock().unwrap() = DrawState::default();
@@ -452,6 +707,89 @@ mod lvgl_settings {
         let requests: Vec<_> = state.as_ref().unwrap().requests.iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
         assert_eq!(requests.iter().filter(|request| matches!(request, wire::Request::OpenScene { .. })).count(), 2);
         assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneButton { id, .. } if *id == button_base(2).unwrap())));
+    }
+
+    #[test]
+    fn panel_acknowledges_latched_redraw_and_restores_every_tile_after_dart() {
+        unsafe extern "C" fn launch(_: *const u8, _: u32, _: *const u8, _: u32) -> i32 {
+            if STATE.lock().unwrap().as_ref().unwrap().dart_launch_fails { Error::NOT_FOUND.0 } else { 42 }
+        }
+        unsafe extern "C" fn status(_: u32) -> i32 { 1 }
+        unsafe extern "C" fn layer(foreground: u32) -> i32 {
+            if foreground == 1 {
+                STATE.lock().unwrap().as_mut().unwrap().redraw_latched = true;
+            }
+            0
+        }
+        static PROCESS: esp32os_app::raw::ProcessV1 = esp32os_app::raw::ProcessV1 {
+            version: 1, struct_size: core::mem::size_of::<esp32os_app::raw::ProcessV1>() as u32,
+            launch, status, window_layer: layer,
+        };
+        unsafe extern "C" fn dart_interface(id: u32, version: u32, out: *mut *const c_void) -> i32 {
+            if id == esp32os_app::CAP_PROCESS && version == 1 {
+                unsafe { out.write(core::ptr::from_ref(&PROCESS).cast()) };
+                0
+            } else {
+                unsafe { interface(id, version, out) }
+            }
+        }
+        unsafe extern "C" fn latched_window(x: i32, y: i32, w: u32, h: u32, title: *const u8, len: u32) -> i32 {
+            STATE.lock().unwrap().as_mut().unwrap().redraw_latched = false;
+            unsafe { window(x, y, w, h, title, len) }
+        }
+        unsafe extern "C" fn latched_event(timeout: u32, out: *mut Event) -> i32 {
+            {
+                let mut state = STATE.lock().unwrap();
+                let state = state.as_mut().unwrap();
+                if state.redraw_latched {
+                    state.redraw_events += 1;
+                    let kind = if state.redraw_events > 30 { EVENT_BUTTON } else { EVENT_REDRAW };
+                    unsafe { out.write(Event { kind, value: CLOSE_BUTTON, ..Event::default() }) };
+                    return 0;
+                }
+            }
+            unsafe { event(timeout, out) }
+        }
+        let _guard = DRAW_TEST.lock().unwrap();
+        for dart_launch_fails in [false, true] {
+            *DRAW.lock().unwrap() = DrawState {
+                script: vec![
+                    Event { kind: EVENT_BUTTON, value: button_base(0).unwrap(), ..Event::default() },
+                    Event::default(), Event::default(),
+                    Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() },
+                ],
+                ..DrawState::default()
+            };
+            *STATE.lock().unwrap() = Some(State { dart_launch_fails, ..State::default() });
+            let mut api = live_api();
+            api.get_interface = dart_interface;
+            api.font.base.window = latched_window;
+            api.font.base.event = latched_event;
+            let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+            let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+                close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+                live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+                preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+                worker_exited: None, selection: None, fullscreen: None,
+            }).unwrap();
+            let grid = Grid::from_json(br#"[
+                {"type":20,"title":"Darts","col":0,"row":0},
+                {"type":10,"title":"Home","col":1,"row":0},
+                {"type":7,"title":"Settings","col":6,"row":0}
+            ]"#).unwrap();
+            browse(&app, &mut transport, grid, false, |_| false).unwrap();
+            let state = STATE.lock().unwrap();
+            let state = state.as_ref().unwrap();
+            let requests: Vec<_> = state.requests.iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+            let clear = requests.iter().rposition(|request| matches!(request, wire::Request::SceneClearReleased)).unwrap();
+            let slots: Vec<_> = requests[clear..].iter().filter_map(|request| match request {
+                wire::Request::SceneGroupBegin { slot, .. } => Some(*slot),
+                _ => None,
+            }).collect();
+            assert!(slots.contains(&0) && slots.contains(&1) && slots.contains(&2), "restored slots: {slots:?}");
+            assert!(!state.redraw_latched, "the native redraw request remained unacknowledged");
+            assert!(!state.restore_scene_before_ack, "LVGL scene was opened before native redraw acknowledgement");
+        }
     }
 
     #[test]
@@ -632,13 +970,15 @@ mod lvgl_settings {
             worker_exited: None, selection: None, fullscreen: None,
         }).unwrap();
         let mut popup = settings::Popup::new(&app, None).unwrap();
-        assert_eq!(transport.draw_settings(&app, &mut popup, (1280, 800), "Offline", 200), Err(Error::BUSY));
-        transport.draw_settings(&app, &mut popup, (1280, 800), "Offline", 200).unwrap();
+        assert_eq!(transport.draw_settings(&app, &mut popup, (640, 360), "Offline", 200), Err(Error::BUSY));
+        transport.draw_settings(&app, &mut popup, (640, 360), "Offline", 200).unwrap();
         let before = STATE.lock().unwrap().as_ref().unwrap().requests.len();
-        transport.draw_settings(&app, &mut popup, (1280, 800), "Offline", 200).unwrap();
+        transport.draw_settings(&app, &mut popup, (640, 360), "Offline", 200).unwrap();
         assert_eq!(STATE.lock().unwrap().as_ref().unwrap().requests.len(), before);
         assert!(matches!(popup.action(&app, None, settings::REBOOT), Ok(settings::Action::Stay)));
-        transport.draw_settings(&app, &mut popup, (1280, 800), "Offline", 200).unwrap();
+        transport.draw_settings(&app, &mut popup, (640, 360), "Offline", 200).unwrap();
+        popup.action(&app, None, settings::BRIGHTNESS_UP).unwrap();
+        transport.draw_settings(&app, &mut popup, (640, 360), "Offline", 200).unwrap();
         let mut click = [0; 5];
         let click = wire::encode_event(&mut click, wire::ServiceEvent::Click(200)).unwrap();
         transport.events_mut().ipc(
@@ -656,7 +996,20 @@ mod lvgl_settings {
         assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneLabel { text: "Home Assistant: Offline", .. })));
         assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneButton { id: 200, text: "Back", .. })));
         assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneButton { id: 207, text: "Return to OS", .. })));
-        assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneButton { text: "Confirm reboot", .. })));
+        assert!(!requests.iter().any(|request| matches!(request, wire::Request::SceneLabel { text: "Screen too small", .. })));
+        for request in &requests {
+            if let wire::Request::SceneButton { x, y, width, height, .. } = request {
+                assert!(*x >= 0 && *y >= 0 && i32::from(*x) + i32::from(*width) <= 640 && i32::from(*y) + i32::from(*height) <= 360);
+            }
+        }
+        let reboot_buttons: Vec<_> = requests.iter().filter_map(|request| match request {
+            wire::Request::SceneButton { id: 205, color, text, .. } => Some((*text, *color)),
+            _ => None,
+        }).collect();
+        assert_eq!(reboot_buttons, [
+            ("Reboot", 0x536579), ("Reboot", 0x536579),
+            ("Confirm reboot", 0xA83232), ("Reboot", 0x536579),
+        ]);
         assert_eq!(requests.last(), Some(&wire::Request::Close));
         assert!(!state.watched);
     }
@@ -1037,6 +1390,7 @@ struct DrawState {
     clipped: Vec<(String, i32, i32, i32, i32, u32, u32)>,
     logs: Vec<String>,
     buttons: Vec<u32>,
+    button_colors: Vec<(u32, u32)>,
     images: Vec<(i32, i32, u32, u32, usize)>,
     events: usize,
     frames: usize,
@@ -1056,6 +1410,7 @@ static DRAW: Mutex<DrawState> = Mutex::new(DrawState {
     clipped: Vec::new(),
     logs: Vec::new(),
     buttons: Vec::new(),
+    button_colors: Vec::new(),
     images: Vec::new(),
     events: 0,
     frames: 0,
@@ -1310,6 +1665,40 @@ fn narrow_settings_shows_complete_unavailable_and_exit_labels() {
 }
 
 #[test]
+fn settings_controls_fit_the_standard_resolution() {
+    unsafe extern "C" fn window(_: i32, _: i32, _: u32, _: u32, _: *const u8, _: u32) -> i32 {
+        (640 << 16) | 360
+    }
+    unsafe extern "C" fn bounded_button(x: i32, y: i32, w: u32, h: u32, id: u32, color: u32) -> i32 {
+        assert!(x >= 0 && y >= 0 && x + w as i32 <= 640 && y + h as i32 <= 360);
+        unsafe { button(x, y, w, h, id, color) }
+    }
+    let _guard = DRAW_TEST.lock().unwrap();
+    *DRAW.lock().unwrap() = DrawState::default();
+    *DEVICE_STATE.lock().unwrap() = DeviceState { brightness: 8, timeout: 60, ..DeviceState::default() };
+    let mut api = live_api();
+    api.font.base.window = window;
+    api.font.base.button = bounded_button;
+    let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+    let device = app.device().unwrap();
+    let mut popup = settings::Popup::new(&app, Some(&device)).unwrap();
+    let base = settings_button_base(0).unwrap();
+    popup.draw(&app, "offline", base).unwrap();
+    {
+        let state = DRAW.lock().unwrap();
+        assert!(!state.texts.iter().any(|text| text == "Screen too small"));
+        for id in 0..settings::BUTTON_COUNT {
+            assert!(state.buttons.contains(&(base + id)), "missing settings button {id}");
+        }
+        assert!(state.texts.iter().any(|text| text == "Return to OS"));
+        assert!(state.texts.iter().any(|text| text == "Brightness: 80%"));
+    }
+    popup.action(&app, Some(&device), settings::BRIGHTNESS_DOWN).unwrap();
+    popup.draw(&app, "offline", base).unwrap();
+    assert!(DRAW.lock().unwrap().texts.iter().any(|text| text == "Brightness: 70%"));
+}
+
+#[test]
 fn settings_autostart_toggles_and_reports_write_failure() {
     let _guard = DRAW_TEST.lock().unwrap();
     *DEVICE_STATE.lock().unwrap() = DeviceState { brightness: 8, timeout: 60, ..DeviceState::default() };
@@ -1382,9 +1771,11 @@ unsafe extern "C" fn text(x: i32, y: i32, _: u32, value: *const u8, len: u32) ->
     state.text_positions.push((x, y, text));
     0
 }
-unsafe extern "C" fn button(_: i32, _: i32, _: u32, _: u32, id: u32, _: u32) -> i32 {
+unsafe extern "C" fn button(_: i32, _: i32, _: u32, _: u32, id: u32, color: u32) -> i32 {
     assert!((2..=0xFFFFFF).contains(&id));
-    DRAW.lock().unwrap().buttons.push(id);
+    let mut draw = DRAW.lock().unwrap();
+    draw.buttons.push(id);
+    draw.button_colors.push((id, color));
     0
 }
 unsafe extern "C" fn event(_: u32, out: *mut Event) -> i32 {
@@ -4905,11 +5296,18 @@ fn settings_reboot_requires_confirmation_and_write_errors_are_visible() {
     *DEVICE_STATE.lock().unwrap() = DeviceState { brightness: 8, timeout: 60, ..DeviceState::default() };
     *DRAW.lock().unwrap() = DrawState::default();
     let mut popup = settings::Popup::new(&app, Some(&device)).unwrap();
+    let base = settings_button_base(0).unwrap();
+    let reboot = base + settings::REBOOT - settings::BACK;
+    popup.draw(&app, "connected", base).unwrap();
     popup.action(&app, Some(&device), settings::REBOOT).unwrap();
     assert!(DEVICE_STATE.lock().unwrap().writes.is_empty());
-    popup.draw(&app, "connected", settings_button_base(0).unwrap()).unwrap();
+    popup.draw(&app, "connected", base).unwrap();
     assert!(DRAW.lock().unwrap().texts.iter().any(|text| text == "Confirm reboot"));
     popup.action(&app, Some(&device), settings::BRIGHTNESS_UP).unwrap();
+    popup.draw(&app, "connected", base).unwrap();
+    let colors: Vec<_> = DRAW.lock().unwrap().button_colors.iter()
+        .filter_map(|(id, color)| (*id == reboot).then_some(*color)).collect();
+    assert_eq!(colors, [0x536579, 0xA83232, 0x536579]);
     popup.action(&app, Some(&device), settings::REBOOT).unwrap();
     assert_eq!(DEVICE_STATE.lock().unwrap().writes, [(4, 9)]);
     popup.action(&app, Some(&device), settings::REBOOT).unwrap();

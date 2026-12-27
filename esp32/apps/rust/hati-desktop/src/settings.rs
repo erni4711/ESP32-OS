@@ -11,6 +11,39 @@ pub const AUTOSTART: u32 = 9;
 pub const EXIT: u32 = 10;
 pub const BUTTON_COUNT: u32 = EXIT - BACK + 1;
 const TIMEOUTS: [i32; 6] = [0, 30, 60, 120, 300, 600];
+const BUTTON_COLOR: u32 = 0x536579;
+const CONFIRM_REBOOT_COLOR: u32 = 0xA83232;
+
+struct Layout {
+    x: i32,
+    top: i32,
+    width: i32,
+    compact: bool,
+}
+
+impl Layout {
+    fn new(width: i32, height: i32) -> Self {
+        let compact = height < 460;
+        let panel_width = (width - 32).min(760);
+        Self { x: (width - panel_width) / 2, top: ((height - if compact { 352 } else { 480 }) / 2).max(0), width: panel_width, compact }
+    }
+
+    fn fits(&self, width: i32, height: i32) -> bool {
+        if self.compact { width >= 480 && height >= 352 } else { width >= 320 && height >= 460 }
+    }
+
+    fn y(&self, normal: i32, compact: i32) -> i32 {
+        self.top + if self.compact { compact } else { normal }
+    }
+
+    fn half(&self) -> i32 {
+        (self.width - 24) / 2
+    }
+
+    fn timeout_x(&self) -> i32 {
+        self.x + if self.compact { 16 + self.half() } else { 8 }
+    }
+}
 
 #[derive(Default)]
 struct Snapshot {
@@ -172,6 +205,10 @@ impl Popup {
         self.drawn = None;
     }
 
+    fn reboot_color(&self) -> u32 {
+        if self.confirm_reboot { CONFIRM_REBOOT_COLOR } else { BUTTON_COLOR }
+    }
+
     pub(super) fn needs_lvgl_draw(&self, size: (u32, u32), status: &str, button_base: u32) -> bool {
         self.drawn.as_ref() != Some(&self.snapshot_view(size.0, size.1, status, button_base))
     }
@@ -187,9 +224,8 @@ impl Popup {
         let next = self.snapshot_view(size.0, size.1, ha_status, button_base);
         let width = i32::try_from(size.0).map_err(|_| Error::INVALID)?;
         let height = i32::try_from(size.1).map_err(|_| Error::INVALID)?;
-        let panel_width = (width - 32).min(760);
-        let x = (width - panel_width) / 2;
-        let top = ((height - 480) / 2).max(0);
+        let layout = Layout::new(width, height);
+        let (x, top, panel_width) = (layout.x, layout.top, layout.width);
         let exchange = |result: core::result::Result<(), hati_ipc::ExchangeError>| {
             result.map_err(|error| error.cause)
         };
@@ -199,34 +235,35 @@ impl Popup {
             u16::try_from(size.1).map_err(|_| Error::INVALID)?, 0, 0x101820,
         ))?;
         exchange(scene.label(transport, coord(x + 8)?, coord(top + 8)?, 0xFFFFFF, "Settings"))?;
-        if width < 320 || height < 460 {
+        if !layout.fits(width, height) {
             exchange(scene.label(transport, coord(x + 8)?, coord(top + 32)?, 0xFF8888, "Screen too small"))?;
-            exchange(scene.button(transport, coord(x + 8)?, coord(top + 56)?, 100, 40, button_base, 0x536579, "Back"))?;
+            exchange(scene.button(transport, coord(x + 8)?, coord(top + 56)?, 100, 40, button_base, BUTTON_COLOR, "Back"))?;
         } else {
             for (index, row) in next.rows.iter().enumerate() {
-                exchange(scene.label(transport, coord(x + 8)?, coord(top + 40 + index as i32 * 24)?, 0xDCE8EF, row))?;
+                exchange(scene.label(transport, coord(x + 8)?, coord(layout.y(40, 32) + index as i32 * if layout.compact { 18 } else { 24 })?, 0xDCE8EF, row))?;
             }
-            for (offset, text, color) in [
-                (208, Some(next.brightness.as_str()), 0xFFFFFF),
-                (280, Some(next.timeout.as_str()), 0xFFFFFF),
-                (352, next.message.as_deref(), 0xFF8888),
+            for (tx, ty, text, color) in [
+                (x + 8, layout.y(208, 164), Some(next.brightness.as_str()), 0xFFFFFF),
+                (layout.timeout_x(), layout.y(280, 164), Some(next.timeout.as_str()), 0xFFFFFF),
+                (x + 8, layout.y(352, 234), next.message.as_deref(), 0xFF8888),
             ] {
                 if let Some(text) = text {
-                    exchange(scene.label(transport, coord(x + 8)?, coord(top + offset)?, color, text))?;
+                    exchange(scene.label(transport, coord(tx)?, coord(ty)?, color, text))?;
                 }
             }
             let half = u16::try_from((panel_width - 24) / 2).map_err(|_| Error::INVALID)?;
             for (id, bx, by, bw, label) in [
-                (BRIGHTNESS_DOWN, x + 8, top + 232, 72, "-"),
-                (BRIGHTNESS_UP, x + 88, top + 232, 72, "+"),
-                (TIMEOUT_DOWN, x + 8, top + 304, 72, "-"),
-                (TIMEOUT_UP, x + 88, top + 304, 72, "+"),
-                (AUTOSTART, x + 8, top + 376, half, next.autostart),
-                (EXIT, x + 16 + i32::from(half), top + 376, half, "Return to OS"),
-                (BACK, x + 8, top + 420, half, "Back"),
-                (REBOOT, x + 16 + i32::from(half), top + 420, half, next.reboot),
+                (BRIGHTNESS_DOWN, x + 8, layout.y(232, 188), 72, "-"),
+                (BRIGHTNESS_UP, x + 88, layout.y(232, 188), 72, "+"),
+                (TIMEOUT_DOWN, layout.timeout_x(), layout.y(304, 188), 72, "-"),
+                (TIMEOUT_UP, layout.timeout_x() + 80, layout.y(304, 188), 72, "+"),
+                (AUTOSTART, x + 8, layout.y(376, 260), half, next.autostart),
+                (EXIT, x + 16 + i32::from(half), layout.y(376, 260), half, "Return to OS"),
+                (BACK, x + 8, layout.y(420, 304), half, "Back"),
+                (REBOOT, x + 16 + i32::from(half), layout.y(420, 304), half, next.reboot),
             ] {
-                exchange(scene.button(transport, coord(bx)?, coord(by)?, bw, 40, button_base + id - BACK, 0x536579, label))?;
+                let color = if id == REBOOT { self.reboot_color() } else { BUTTON_COLOR };
+                exchange(scene.button(transport, coord(bx)?, coord(by)?, bw, 40, button_base + id - BACK, color, label))?;
             }
         }
         self.drawn = Some(next);
@@ -245,14 +282,13 @@ impl Popup {
         };
         let width = width as i32;
         let height = height as i32;
-        let panel_width = (width - 32).min(760);
-        let x = (width - panel_width) / 2;
-        let top = ((height - 480) / 2).max(0);
-        if width < 320 || height < 460 {
+        let layout = Layout::new(width, height);
+        let (x, top, panel_width) = (layout.x, layout.top, layout.width);
+        if !layout.fits(width, height) {
             if full {
                 app.text(x + 8, top + 8, 0xFFFFFF, "Settings")?;
                 app.text(x + 8, top + 32, 0xFF8888, "Screen too small")?;
-                button(app, button_base, x + 8, top + 56, 100, "Back")?;
+                button(app, button_base, x + 8, top + 56, 100, "Back", BUTTON_COLOR)?;
                 self.drawn = Some(Drawn {
                     size: (width as u32, height as u32),
                     button_base,
@@ -288,32 +324,32 @@ impl Popup {
         };
         for (index, row) in next.rows.iter().enumerate() {
             if full || previous.is_some_and(|old| old.rows[index] != *row) {
-                line(app, x + 8, top + 40 + index as i32 * 24, panel_width - 16, 0xDCE8EF, Some(row), !full)?;
+                line(app, x + 8, layout.y(40, 32) + index as i32 * if layout.compact { 18 } else { 24 }, panel_width - 16, 0xDCE8EF, Some(row), !full)?;
             }
         }
         if full || previous.is_some_and(|old| old.brightness != next.brightness) {
-            line(app, x + 8, top + 208, panel_width - 16, 0xFFFFFF, Some(&next.brightness), !full)?;
+            line(app, x + 8, layout.y(208, 164), if layout.compact { layout.half() } else { panel_width - 16 }, 0xFFFFFF, Some(&next.brightness), !full)?;
         }
         if full || previous.is_some_and(|old| old.timeout != next.timeout) {
-            line(app, x + 8, top + 280, panel_width - 16, 0xFFFFFF, Some(&next.timeout), !full)?;
+            line(app, layout.timeout_x(), layout.y(280, 164), if layout.compact { layout.half() } else { panel_width - 16 }, 0xFFFFFF, Some(&next.timeout), !full)?;
         }
         if full || previous.is_some_and(|old| old.message != next.message) {
-            line(app, x + 8, top + 352, panel_width - 16, 0xFF8888, next.message.as_deref(), !full)?;
+            line(app, x + 8, layout.y(352, 234), panel_width - 16, 0xFF8888, next.message.as_deref(), !full)?;
         }
         let half = ((panel_width - 24) / 2) as u32;
         if controls {
-            button(app, button_base + BRIGHTNESS_DOWN - BACK, x + 8, top + 232, 72, "-")?;
-            button(app, button_base + BRIGHTNESS_UP - BACK, x + 88, top + 232, 72, "+")?;
-            button(app, button_base + TIMEOUT_DOWN - BACK, x + 8, top + 304, 72, "-")?;
-            button(app, button_base + TIMEOUT_UP - BACK, x + 88, top + 304, 72, "+")?;
-            button(app, button_base + EXIT - BACK, x + 16 + half as i32, top + 376, half, "Return to OS")?;
-            button(app, button_base, x + 8, top + 420, half, "Back")?;
+            button(app, button_base + BRIGHTNESS_DOWN - BACK, x + 8, layout.y(232, 188), 72, "-", BUTTON_COLOR)?;
+            button(app, button_base + BRIGHTNESS_UP - BACK, x + 88, layout.y(232, 188), 72, "+", BUTTON_COLOR)?;
+            button(app, button_base + TIMEOUT_DOWN - BACK, layout.timeout_x(), layout.y(304, 188), 72, "-", BUTTON_COLOR)?;
+            button(app, button_base + TIMEOUT_UP - BACK, layout.timeout_x() + 80, layout.y(304, 188), 72, "+", BUTTON_COLOR)?;
+            button(app, button_base + EXIT - BACK, x + 16 + half as i32, layout.y(376, 260), half, "Return to OS", BUTTON_COLOR)?;
+            button(app, button_base, x + 8, layout.y(420, 304), half, "Back", BUTTON_COLOR)?;
         }
         if controls || previous.is_some_and(|old| old.autostart != next.autostart) {
-            button(app, button_base + AUTOSTART - BACK, x + 8, top + 376, half, next.autostart)?;
+            button(app, button_base + AUTOSTART - BACK, x + 8, layout.y(376, 260), half, next.autostart, BUTTON_COLOR)?;
         }
         if controls || previous.is_some_and(|old| old.reboot != next.reboot) {
-            button(app, button_base + REBOOT - BACK, x + 16 + half as i32, top + 420, half, next.reboot)?;
+            button(app, button_base + REBOOT - BACK, x + 16 + half as i32, layout.y(420, 304), half, next.reboot, self.reboot_color())?;
         }
         app.redraw(false)?;
         self.drawn = Some(next);
@@ -382,8 +418,8 @@ fn line(app: &App<'_>, x: i32, y: i32, width: i32, color: u32, text: Option<&str
     Ok(())
 }
 
-fn button(app: &App<'_>, id: u32, x: i32, y: i32, width: u32, label: &str) -> Result<()> {
-    app.button(x, y, width, 40, id, 0x536579)?;
+fn button(app: &App<'_>, id: u32, x: i32, y: i32, width: u32, label: &str, color: u32) -> Result<()> {
+    app.button(x, y, width, 40, id, color)?;
     let fitted: String = label.chars().take(width.saturating_sub(16) as usize / 8).collect();
     app.text(x + 8, y + 12, 0xFFFFFF, &fitted)
 }
