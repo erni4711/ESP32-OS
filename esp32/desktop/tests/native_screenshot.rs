@@ -28,7 +28,7 @@ fn pattern() {
     }
 }
 
-static PATTERN: kern::ProgrammEintrag = kern::ProgrammEintrag { name: "shot-pattern", heap_kb: 512, stapel_kb: 48, start: pattern };
+static PATTERN: kern::ProgrammEintrag = kern::ProgrammEintrag { name: "shot-pattern", heap_kb: 512, bild_kb: 0, stapel_kb: 48, start: pattern };
 
 fn capture(root: &std::path::Path, expected_count: usize) -> (std::path::PathBuf, usize) {
     let (w, h, expected) = sys::foto();

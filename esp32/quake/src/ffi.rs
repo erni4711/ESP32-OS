@@ -15,9 +15,13 @@ unsafe extern "C" {
     // qg_konsole.c
     pub fn QG_Befehl(text: *const c_char);
     fn QG_KonfigSchreiben();
+    fn QG_ImSpiel() -> c_int;
     pub fn QG_Modus() -> c_int;
     fn QG_HunkFrei() -> c_int;
     fn QG_Karte() -> *const c_char;
+    // nur_lesen_q.c
+    fn QG_NurLesen(an: c_int);
+    fn QG_Verhindert() -> c_int;
     // cvar.c
     fn Cvar_VariableValue(name: *const c_char) -> f32;
 }
@@ -41,6 +45,21 @@ pub enum Pak {
     Lesen { groesse: usize, lesen: fn(usize, &mut [u8]) -> bool },
 }
 
+/// Messlauf: Quake schreibt und löscht keine Datei mehr (config.cfg,
+/// Spielstände). Vor [`crate::Quake::starten`] aufrufen.
+pub fn nur_lesen(an: bool) {
+    NUR_LESEN.store(an, Relaxed);
+    // SAFETY: setzt nur einen Merker; Quake läuft noch nicht bzw. wartet.
+    unsafe { QG_NurLesen(an.into()) };
+}
+
+/// Von [`nur_lesen`] verhinderte Schreibversuche.
+pub fn verhindert() -> u32 {
+    // SAFETY: reine Abfrage.
+    unsafe { QG_Verhindert() as u32 }
+}
+
+pub(crate) static NUR_LESEN: AtomicBool = AtomicBool::new(false);
 static PAK: OnceLock<Pak> = OnceLock::new();
 /// Mit `fopen` lesbarer Pfad der PAK (Demos öffnen sie als Datei).
 static PAK_DATEI: OnceLock<CString> = OnceLock::new();
@@ -116,6 +135,13 @@ pub(crate) fn berichten(text: &str) {
 pub fn konfig_schreiben() {
     // SAFETY: Quake steht zwischen zwei Bildern (Aufrufer: Bildschleife).
     unsafe { QG_KonfigSchreiben() };
+}
+
+/// Läuft eine Partie des Spielers (keine Vorführung)? Wie [`konfig_schreiben`]
+/// nur, während der Quake-Thread wartet.
+pub(crate) fn im_spiel() -> bool {
+    // SAFETY: liest nur den Zustand; Quake rechnet gerade nicht.
+    unsafe { QG_ImSpiel() != 0 }
 }
 
 pub fn befehl(text: &str) {
@@ -242,7 +268,7 @@ pub unsafe extern "C" fn QG_GetJoyAxes(achsen: *mut f32) {
     unsafe { core::ptr::copy_nonoverlapping(a.as_ptr(), achsen, 6) };
 }
 
-/// Größe der Spieldaten, falls `pfad` sie meint (sonst −1).
+/// Grösse der Spieldaten, falls `pfad` sie meint (sonst −1).
 ///
 /// # Safety
 /// `pfad` ist eine C-Zeichenkette.

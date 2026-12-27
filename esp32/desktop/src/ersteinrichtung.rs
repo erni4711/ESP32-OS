@@ -1,7 +1,7 @@
 //! Ersteinrichtung (P4, neu gestaltet mit Z81): startet von `@start`, solange
 //! in den Einstellungen `setup=1` fehlt. Schritte per Touch: Sprache →
 //! Aussehen (Stil, hell oder dunkel) → Tastaturlayout → WLAN (W3,
-//! überspringbar) → Datum & Uhrzeit → fertig.
+//! überspringbar) → Zeitzone → Datum & Uhrzeit → fertig.
 
 use crate::einstellungen::{
     FELDER, Kleinbilder, feld_aendern, felder_zu_utc, kacheln_zeichnen, ortszeit_felder, stil_kacheln, uhr_zeichnen,
@@ -27,6 +27,8 @@ pub const HOLEN: u32 = 12;
 /// Uhr: Plus 30 + Feld, Minus 40 + Feld.
 pub const PLUS: u32 = 30;
 pub const MINUS: u32 = 40;
+/// Zeitzone: 70 westwärts, 71 ostwärts.
+pub const ZONE: u32 = 70;
 /// WLAN-Liste: Knöpfe ab 100 (siehe `wlan`).
 pub const WLAN: u32 = 100;
 pub const WLAN_ZEILEN: usize = 3;
@@ -38,23 +40,28 @@ pub enum Schritt {
     Aussehen,
     Tastatur,
     Wlan,
+    Zone,
     Uhr,
     Fertig,
 }
 
-pub const SCHRITTE: [Schritt; 6] =
-    [Schritt::Sprache, Schritt::Aussehen, Schritt::Tastatur, Schritt::Wlan, Schritt::Uhr, Schritt::Fertig];
+pub const SCHRITTE: [Schritt; 7] = [Schritt::Sprache, Schritt::Aussehen, Schritt::Tastatur, Schritt::Wlan, Schritt::Zone, Schritt::Uhr, Schritt::Fertig];
 
 /// Höhe des Arbeitsbereichs; Inhalt zwischen `X` und `X + B`.
-const HOCH: i32 = 360 - LEISTE_H - 48 - 6;
+fn hoehe_seite() -> i32 {
+    kern::fenster::hoehe() - LEISTE_H - 48 - 6
+}
 const X: i32 = 100;
 const B: i32 = 430;
 /// Unterste Zeile: Zurück, Fortschritt, Weiter.
-const FUSS: i32 = HOCH - 48;
-const ZURUECK_LAGE: Lage = (10, FUSS, 130, 42);
-
+fn fuss() -> i32 {
+    hoehe_seite() - 48
+}
+fn zurueck_lage() -> Lage {
+    (10, fuss(), 130, 42)
+}
 /// „Weiter“ unten rechts im Arbeitsbereich.
-pub fn weiter_lage() -> (i32, i32, i32, i32) {
+pub fn weiter_lage() -> Lage {
     let skin = sys::stil(4, 0, 0, &mut []).0 as i32;
     let (sw, sh) = bildschirm();
     let h = sh - LEISTE_H - skin - 5;
@@ -77,9 +84,12 @@ struct Zustand {
     logo: kolibri::dekoder::Rgba,
     wl: crate::wlan::Liste,
     /// Bildlauf der Netze
-    lauf: ui::Bildlauf,
+    lauf: core::cell::Cell<ui::Bildlauf>,
     bilder: Kleinbilder,
     meldung: String,
+    meldung_gut: bool,
+    /// Womit und wann (1/100 s) es zu diesem Schritt ging
+    kam: (u32, u32),
 }
 
 /// Grosse Überschrift eines Schritts mit Erklärung darunter.
@@ -107,20 +117,18 @@ fn wahl(id: u32, (y, h): (i32, i32), name: &str, unter: &str, an: bool) {
 }
 
 /// Sicht auf die Netze (Schritt WLAN).
-const NETZE: Lage = (12, 0, 610, FUSS - 4);
+fn netze() -> Lage {
+    (12, 0, 610, fuss() - 4)
+}
 
-fn netze_zeichnen(lauf: &ui::Bildlauf, wl: &crate::wlan::Liste) {
-    let inhalt = crate::wlan::hoehe(wl);
-    // nach einer neuen Suche können es weniger sein
-    let oben = lauf.oben.min((inhalt - NETZE.3).max(0));
-    let kanten = ui::Kanten::merken(NETZE, oben, inhalt);
-    sys::malbereich(Some(NETZE));
-    crate::wlan::zeichnen(wl, (20, -oben, 590), NETZE, WLAN_ZEILEN, WLAN);
-    kanten.malen();
-    sys::malbereich(None);
-    if !thema::oldschool() {
-        sys::malen(|m| ui::z_bildlauf(m, ui::farben(), (616, 6, 3, NETZE.3 - 12), inhalt, NETZE.3, oben));
-    }
+/// Die Netze als Rollfläche. (Im Stil „KolibriOS“ blättern Knöpfe.)
+fn mit_netzen<R>(z: &Zustand, wl: &crate::wlan::Liste, f: impl FnOnce(&ui::Rollbild<'_>, &mut ui::Bildlauf, &mut dyn FnMut(&ui::Teil)) -> R) -> R {
+    use crate::wlan::{KOPF, ZEILE_H};
+    let r = ui::Rollbild::neu(netze(), crate::wlan::hoehe(wl)).zeilen(KOPF, ZEILE_H).leiste((616, 6, 3, netze().3 - 12), 0);
+    let mut lauf = z.lauf.get();
+    let e = f(&r, &mut lauf, &mut |t| crate::wlan::zeichnen(wl, (20, t.y(0), 590), t, WLAN_ZEILEN, WLAN));
+    z.lauf.set(lauf);
+    e
 }
 
 fn zeichnen(z: &Zustand) {
@@ -135,7 +143,7 @@ fn zeichnen_mit(z: &Zustand, wl: &crate::wlan::Liste) {
     sys::fenster((sw - 1) as u32, (sh - LEISTE_H - 1) as u32, 0x33 << 24 | 0xF0F0F0, 0, Some(titel));
     sys::titel(titel);
     ui::seite();
-    let mut meldung = (z.meldung.as_str(), false);
+    let mut meldung = (z.meldung.as_str(), z.meldung_gut);
     match SCHRITTE[z.schritt] {
         Schritt::Sprache => {
             bild_auf(&z.logo, 18, 6, |_, _| 0);
@@ -157,13 +165,12 @@ fn zeichnen_mit(z: &Zustand, wl: &crate::wlan::Liste) {
             }
         }
         Schritt::Aussehen => {
-            ueberschrift(
-                t("How should it look?", "Wie soll es aussehen?"),
-                t("You can change everything later under Personalise.", "Alles später änderbar unter Personalisieren."),
-            );
-            kacheln_zeichnen(&z.bilder, (X, B), 3, 100, &stil_kacheln(STIL), 62, UEBERALL);
+            ueberschrift(t("How should it look?", "Wie soll es aussehen?"), t("You can change everything later in Settings.", "Alles lässt sich später in den Einstellungen ändern."));
+            kacheln_zeichnen(&z.bilder, (X, B), 3, 100, &stil_kacheln(STIL), 62, &ui::Teil::GANZ);
             let namen = [t("Light", "Hell"), t("Dark", "Dunkel"), t("Automatic", "Automatisch")];
-            ui::reiter(DESIGN, (X, 166, B, 38), &namen, konfig::design() as usize);
+            // (unter den Namen der Kacheln; mehr Luft, wo der Schirm höher ist)
+            let y = if thema::oldschool() { 166 } else { 161 + (fuss() - 210) / 3 };
+            ui::reiter(DESIGN, (X, y, B, 38), &namen, konfig::design() as usize);
         }
         Schritt::Tastatur => {
             ueberschrift(
@@ -175,8 +182,26 @@ fn zeichnen_mit(z: &Zustand, wl: &crate::wlan::Liste) {
             wahl(LAYOUT + 1, (122, 50), "US", "QWERTY", l == Layout::Us);
         }
         Schritt::Wlan => {
-            netze_zeichnen(&z.lauf, wl);
+            if thema::oldschool() {
+                crate::wlan::zeichnen(wl, (20, 0, 590), &ui::Teil::GANZ, WLAN_ZEILEN, WLAN);
+            } else {
+                mit_netzen(z, wl, |r, lauf, malen| r.zeichnen(lauf, malen));
+            }
             meldung = (&wl.meldung, wl.meldung_ok || wl.meldung.ends_with("..."));
+        }
+        Schritt::Zone => {
+            ueberschrift(t("Where are you?", "Wo bist du?"), t("So the clock is right, in summer too.", "Damit die Uhr stimmt, auch im Sommer."));
+            let i = crate::zonen::gewaehlt();
+            for (k, (x, was, da)) in [(X, Zeichen::Zurueck, i > 0), (X + B - 52, Zeichen::Vor, i + 1 < crate::zonen::ZONEN.len())].into_iter().enumerate() {
+                ui::knopf_mit(ZONE + k as u32, (x, 92, 52, 52), if da { Art::Normal } else { Art::Aus }, Some(was), "");
+            }
+            // (die Zeit dort hilft beim Suchen, sobald die Uhr gestellt ist)
+            let gestellt = kern::zeit::ntp_gestellt_um().is_some();
+            ui::mitte(X + 56, if gestellt { 108 } else { 118 }, B - 112, Schrift::Titel, crate::zonen::ZONEN[i].name(), f.text);
+            if gestellt {
+                let l = kern::zeit::lokal(kern::zeit::unix()).rem_euclid(86_400);
+                ui::mitte(X + 56, 134, B - 112, Schrift::Text, &format!("{} {:02}:{:02}", t("It is now", "Dort ist es jetzt"), l / 3600, l / 60 % 60), f.text2);
+            }
         }
         Schritt::Uhr => {
             ueberschrift(
@@ -195,7 +220,7 @@ fn zeichnen_mit(z: &Zustand, wl: &crate::wlan::Liste) {
                 (
                     Zeichen::Suche,
                     t("Start, then Search", "Start, dann Suchen"),
-                    t("finds programs, files and calculates", "findet Programme und rechnet"),
+                    t("finds programs and calculates", "findet Programme und rechnet"),
                 )
             } else {
                 (
@@ -208,7 +233,7 @@ fn zeichnen_mit(z: &Zustand, wl: &crate::wlan::Liste) {
             let dritter = if thema::oldschool() {
                 (
                     Zeichen::Palette,
-                    t("Settings, Personalise", "Einstellungen, Personalisieren"),
+                    t("Settings, Personalise", "Einstellungen, Aussehen"),
                     t("style, colours, icons, wallpaper", "Stil, Farben, Symbole, Hintergrund"),
                 )
             } else {
@@ -239,11 +264,11 @@ fn zeichnen_mit(z: &Zustand, wl: &crate::wlan::Liste) {
         }
     }
     if !meldung.0.is_empty() {
-        let l = (150, FUSS + 2, 290, 38);
+        let l = (150, fuss() + 2, 290, 38);
         ui::meldung(l, meldung.0, meldung.1);
     } else if thema::oldschool() {
         let s = format!("{} {}/{}", t("Step", "Schritt"), z.schritt + 1, SCHRITTE.len());
-        ui::mitte(150, FUSS + 21, 290, Schrift::Text, &s, f.text2);
+        ui::mitte(150, fuss() + 21, 290, Schrift::Text, &s, f.text2);
     } else {
         // Fortschritt: ein Punkt je Schritt, der jetzige länger
         sys::malen(|m| {
@@ -252,13 +277,13 @@ fn zeichnen_mit(z: &Zustand, wl: &crate::wlan::Liste) {
             for i in 0..n {
                 let jetzt = i == z.schritt as i32;
                 let b = if jetzt { 20 } else { 8 };
-                ui::z_schleier(m, (x, FUSS + 17, b, 8), 4, if jetzt { (thema::akzent(), 256) } else { f.bahn });
+                ui::z_schleier(m, (x, fuss() + 17, b, 8), 4, if jetzt { (thema::akzent(), 256) } else { f.bahn });
                 x += b + 6;
             }
         });
     }
     if z.schritt > 0 {
-        ui::knopf_mit(ZURUECK, ZURUECK_LAGE, Art::Normal, Some(Zeichen::Zurueck), t("Back", "Zurück"));
+        ui::knopf_mit(ZURUECK, zurueck_lage(), Art::Normal, Some(Zeichen::Zurueck), t("Back", "Zurück"));
         sys::zurueck_setzen(ZURUECK);
     }
     let w = match SCHRITTE[z.schritt] {
@@ -282,6 +307,8 @@ pub fn programm() {
         lauf: Default::default(),
         bilder: Kleinbilder::neu(),
         meldung: String::new(),
+        meldung_gut: false,
+        kam: (0, 0),
     };
     let mut wlan_zustand = kern::wlan::zustand();
     let mut dunkel = ui::farben().dunkel;
@@ -298,19 +325,24 @@ pub fn programm() {
         if crate::wlan::suche_abholen(&mut z.wl) && im_wlan {
             zeichnen(&z);
         }
-        let e = match (im_wlan, z.wl.suche.is_some()) {
+        // Verbindungsaufbau, solange man den Schritt sieht
+        if im_wlan {
+            let mut wl = core::mem::take(&mut z.wl);
+            let neu = crate::wlan::nachsehen(&mut wl, &mut |l| zeichnen_mit(&z, l));
+            z.wl = wl;
+            if neu {
+                zeichnen(&z);
+            }
+        } else {
+            crate::wlan::verlassen(&mut z.wl);
+        }
+        let e = match (im_wlan, z.wl.wartet()) {
             (_, true) => sys::warte_ereignis_max(10),
             (true, false) => sys::warte_ereignis_max(50),
             (false, false) => sys::warte_ereignis(),
         };
-        let s = sys::rollen().1;
-        if s != 0 && im_wlan && !thema::oldschool() && z.lauf.schieben(s, crate::wlan::hoehe(&z.wl), NETZE.3) {
-            let (x, y, w, h) = NETZE;
-            sys::neuzeichnen(3);
-            sys::knoepfe_weg(NETZE);
-            ui::grund((x, y, w + 8, h));
-            netze_zeichnen(&z.lauf, &z.wl);
-            sys::neuzeichnen(2);
+        if e == 6 && im_wlan && !thema::oldschool() {
+            mit_netzen(&z, &z.wl, |r, lauf, malen| r.rollen(lauf, malen));
         }
         match e {
             0 if im_wlan => {
@@ -332,8 +364,12 @@ pub fn programm() {
             }
             3 => {
                 let id = sys::knopf_id() >> 8;
+                let schritt = z.schritt;
                 z.meldung.clear();
                 match id {
+                    // „Weiter“ und „Zurück“ stehen auf jeder Seite gleich: Der
+                    // zweite Tipp eines Doppeltipps überspränge eine ungesehen
+                    _ if id == z.kam.0 && crate::doppeltipp(z.kam.1) => {}
                     // Schliessen ohne Abschluss: beim nächsten Start wieder
                     1 => {
                         // S4: Schliessen mit dem X gilt als erledigt – sonst
@@ -370,22 +406,30 @@ pub fn programm() {
                     }
                     HOLEN if SCHRITTE[z.schritt] == Schritt::Sprache => {
                         z.meldung = t("Restoring...", "Hole zurück...").into();
+                        z.meldung_gut = true;
                         zeichnen(&z);
                         match crate::sicherung::zurueckholen() {
                             Ok((_, gescheitert)) => {
                                 z.meldung = crate::einstellungen::zurueck_text(gescheitert);
+                                z.meldung_gut = gescheitert == 0;
                                 zeichnen(&z);
-                                crate::shell::starten("@neustart");
+                                crate::shell::neustart();
                                 sys::ende();
                             }
                             Err(f) => {
                                 sys::debug_text(&format!("Ersteinrichtung: {f:?}\n"));
                                 z.meldung = f.text().into();
+                                z.meldung_gut = false;
                             }
                         }
                     }
                     id if (LAYOUT..LAYOUT + 2).contains(&id) => {
                         let _ = konfig::layout_setzen([Layout::Ch, Layout::Us][(id - LAYOUT) as usize]);
+                    }
+                    id @ (ZONE | 71) => {
+                        let i = crate::zonen::gewaehlt();
+                        let neu = if id == ZONE { i.saturating_sub(1) } else { (i + 1).min(crate::zonen::ZONEN.len() - 1) };
+                        let _ = crate::zonen::setzen(neu);
                     }
                     id if (PLUS..PLUS + FELDER as u32).contains(&id) => {
                         feld_aendern(&mut z.zeit, (id - PLUS) as usize, 1);
@@ -412,6 +456,9 @@ pub fn programm() {
                 }
                 if !crate::shell::aussehen_kommt() {
                     zeichnen(&z);
+                }
+                if z.schritt != schritt {
+                    z.kam = (id, sys::zeitzaehler());
                 }
             }
             _ => {}

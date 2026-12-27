@@ -90,4 +90,11 @@ fn main() {
         println!("cargo:rustc-env=ESP32OS_AUTOPILOT_SD_PFAD={p}");
         println!("cargo:rustc-cfg=esp32os_autopilot_sd");
     }
+    // Autopilot aus dem Flash (Ende von esp32os_b): Ein Build reicht so für
+    // viele Abläufe, `werkzeuge/ablauf_schreiben.py` legt sie dorthin
+    println!("cargo:rustc-check-cfg=cfg(esp32os_autopilot_flash)");
+    println!("cargo:rerun-if-env-changed=ESP32OS_AUTOPILOT_FLASH");
+    if std::env::var_os("ESP32OS_AUTOPILOT_FLASH").is_some() {
+        println!("cargo:rustc-cfg=esp32os_autopilot_flash");
+    }
 }

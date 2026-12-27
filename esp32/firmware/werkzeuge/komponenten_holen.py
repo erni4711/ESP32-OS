@@ -92,9 +92,9 @@ _DMA_NEU_2 = """    ptr = eh_psram_dma(n, alignment);"""
 # W8: Alte C6-Firmware (0.0.x) meldet ihren SDIO-Modus nicht (kein
 # SDIO_MODE-TLV), sendet aber mehrere Pakete am Stück (am Board: 3072 Byte).
 # esp_hosted legt die Empfangspuffer dann fest auf ein Paket (1536 Byte) an
-# und verweigert danach jede größere Übertragung – der Empfang bleibt
+# und verweigert danach jede grössere Übertragung – der Empfang bleibt
 # stehen. Ohne TLV darum dynamische Puffer (wachsen bei Bedarf, im PSRAM),
-# wie esp_hosted es schon für unbekannte Warteschlangengrößen macht.
+# wie esp_hosted es schon für unbekannte Warteschlangengrössen macht.
 _RX_ALT = """        if (s_slave_sdio_streaming_mode && !slave_tx_q_size &&
             !eh_host_mcu_transport_sdio_sw_aggr_negotiated()) {"""
 _RX_NEU = """        /* ESP32-OS: alte CP-Firmware ohne SDIO_MODE-TLV streamt trotzdem

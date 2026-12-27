@@ -36,8 +36,9 @@ fn titel(pid: u32) -> Option<String> {
     alt
 }
 
-/// Neue Karten, Zahlen und Futter bei jedem Start, laufende Sekunden.
-const ANDERS: &[&str] = &["zahlenschieber", "sudoku", "schlange", "solitaer", "uhr", "matrix"];
+/// Neue Karten, Zahlen, Futter und Passwörter bei jedem Start, laufende
+/// Sekunden.
+const ANDERS: &[&str] = &["zahlenschieber", "sudoku", "schlange", "solitaer", "uhr", "matrix", "passwordgen"];
 
 /// Zeigen im Titel anderes als ihren Namen: „Über …“, die offene Notiz, zuerst
 /// den Datei-Dialog; dazu zwei Beispiele aus KolibriOS.

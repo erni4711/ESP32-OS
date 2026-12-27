@@ -31,10 +31,10 @@ fn dienst() {
 }
 
 static P: &[ProgrammEintrag] = &[
-    ProgrammEintrag { name: "@icon", heap_kb: 128, stapel_kb: 128, start: dienst },
-    ProgrammEintrag { name: "wackelig", heap_kb: 128, stapel_kb: 128, start: wackelig },
-    ProgrammEintrag { name: "@taskbar", heap_kb: 512, stapel_kb: 128, start: desktop::leiste::taskbar },
-    ProgrammEintrag { name: "@meldung", heap_kb: 256, stapel_kb: 128, start: desktop::shell::meldung },
+    ProgrammEintrag { name: "@icon", heap_kb: 128, bild_kb: 0, stapel_kb: 128, start: dienst },
+    ProgrammEintrag { name: "wackelig", heap_kb: 128, bild_kb: 0, stapel_kb: 128, start: wackelig },
+    ProgrammEintrag { name: "@taskbar", heap_kb: 512, bild_kb: 0, stapel_kb: 128, start: desktop::leiste::taskbar },
+    ProgrammEintrag { name: "@meldung", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: desktop::shell::meldung },
 ];
 
 #[test]
@@ -59,6 +59,18 @@ fn absturz_wird_gemeldet() {
     }
     assert!(matches!(kern::ende_von(pid), Some(kern::Ende::Absturz(_))));
     std::thread::sleep(Duration::from_millis(200));
+    // eine Meldung hat nur das Kreuz (verkleinert vergisst man sie), und ihr
+    // Text sagt, was hilft, statt eines Grundes in der Sprache der Entwickler
+    kern::fenster::mit_welt(|w| {
+        let meldungen: Vec<_> = w.slots.iter().flatten().filter_map(|s| s.fenster.as_ref()).filter(|f| f.titel == "Program crashed").collect();
+        assert!(meldungen.iter().all(|f| f.knoepfe.iter().filter(|k| k.system).count() == 1));
+    });
+    let grund = "index out of bounds: the len is 0 but the index is 3";
+    for (name, rat) in [("wackelig", "You can open it again"), ("@icon", "was restarted")] {
+        let text = desktop::shell::absturztext(name, grund);
+        assert!(text.contains(rat) && !text.contains("index"), "{text}");
+    }
+    assert!(desktop::shell::absturztext("wackelig", "program memory full").contains("Close other programs"));
     let (w, h, px) = sys::foto();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
     desktop::bild_schreiben(&dir.join("d12_meldung.png"), &spatz::image::encode_png(w, h, &px));

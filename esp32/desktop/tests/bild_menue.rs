@@ -66,7 +66,8 @@ fn rueckfrage(ja: bool) -> (i32, i32) {
 
 fn bestaetigen() {
     bis(|| offen("Delete"), "Rückfrage");
-    std::thread::sleep(Duration::from_millis(200));
+    // (gleich danach wäre es ein Doppeltipp und keine Antwort)
+    std::thread::sleep(Duration::from_millis(400));
     tippen(rueckfrage(true));
 }
 
@@ -102,6 +103,12 @@ fn hintergrund_und_papierkorb() {
     assert!(konfig::hintergrund_jpeg().is_some(), "gespeichert");
     bis(|| kern::liste().iter().any(|p| p.name == "@notify"), "Hinweis");
     foto("z114_hintergrund");
+    // geht das Speichern nicht, steht da, woran es liegen dürfte
+    let sperre = intern.join("settings/wallpaper.rgb~");
+    std::fs::create_dir_all(sperre.join("x")).unwrap();
+    menue(HINTERGRUND);
+    bis(|| desktop::notify::verlauf().iter().any(|e| format!("{} {}", e.titel, e.text).contains("Not saved. Is the storage full?")), "Grund genannt");
+    std::fs::remove_dir_all(&sperre).unwrap();
 
     // löschen: Rückfrage, Papierkorb, das nächste Bild rückt nach
     menue(LOESCHEN);
@@ -122,6 +129,16 @@ fn hintergrund_und_papierkorb() {
     tippen(rueckfrage(false));
     bis(|| !offen("Delete"), "abgelehnt");
     assert!(sd.join("Fotos/bild2.png").exists());
+    // echte Tastatur: Enter löscht nicht aus Versehen, Esc bricht ab
+    std::thread::sleep(Duration::from_millis(300));
+    menue(LOESCHEN);
+    bis(|| offen("Delete"), "Rückfrage");
+    sys::eingabe::taste(13 << 8);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(offen("Delete") && sd.join("Fotos/bild2.png").exists(), "Enter löscht nicht");
+    sys::eingabe::taste(27 << 8);
+    bis(|| !offen("Delete"), "Esc bricht ab");
+    assert!(sd.join("Fotos/bild2.png").exists());
     for _ in 0..2 {
         std::thread::sleep(Duration::from_millis(300));
         menue(LOESCHEN);
@@ -134,6 +151,22 @@ fn hintergrund_und_papierkorb() {
     for p in kern::liste().iter().filter(|p| p.name == "bildbetrachter") {
         kern::zwangsbeenden(p.pid, 2000);
     }
+
+    // Was „Dateien“ derweil umbenennt oder löscht: Das Bild behält seinen
+    // Platz unter dem neuen Namen, gelöschte sind aus der Reihe
+    for i in 0..3 {
+        std::fs::copy(sd.join(format!("ESP32-OS/Papierkorb/bild{i}.png")), sd.join(format!("Fotos/bild{i}.png"))).unwrap();
+    }
+    assert!(kern::datei::starten("/sys/bildbetrachter", "/sd0/1/Fotos/bild1.png") > 0);
+    bis(|| stand().starts_with("2/3") && stand().contains("bild1"), "aus dem Ordner");
+    assert_eq!(kern::datei::umbenennen("/sd0/1/Fotos/bild1.png", "Haus.png"), kern::datei::OK);
+    bis(|| stand().starts_with("2/3") && stand().contains("Haus.png") && offen("Haus.png"), "umbenannt");
+    assert_eq!(kern::datei::loeschen("/sd0/1/Fotos/bild0.png"), kern::datei::OK);
+    bis(|| stand().starts_with("1/2") && stand().contains("Haus.png"), "eines davor gelöscht");
+    assert_eq!(kern::datei::loeschen("/sd0/1/Fotos/Haus.png"), kern::datei::OK);
+    bis(|| stand().starts_with("1/1") && stand().contains("bild2"), "das gezeigte gelöscht");
+    assert_eq!(kern::datei::loeschen("/sd0/1/Fotos/bild2.png"), kern::datei::OK);
+    bis(|| !kern::liste().iter().any(|p| p.name == "bildbetrachter" && !p.endet), "keines mehr: zu");
 
     // Stil „KolibriOS“: ohne Menü
     kern::thema::STIL.store(kern::thema::OLDSCHOOL, std::sync::atomic::Ordering::Relaxed);

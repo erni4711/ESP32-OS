@@ -21,7 +21,6 @@ fn wlan_ablauf() {
             (netz("Wohnung", -48, Sicherheit::Wpa2Wpa3, true), "geheim-123".into()),
             (netz("Nachbar", -70, Sicherheit::Wpa2, false), "x".into()),
             (netz("Nachbar", -80, Sicherheit::Wpa2, false), "x".into()),
-            (netz("", -60, Sicherheit::Wpa2, false), "".into()),
             (netz("Cafe", -82, Sicherheit::Offen, false), "".into()),
             (netz("Firma", -50, Sicherheit::Firma, false), "".into()),
         ])
@@ -54,7 +53,7 @@ fn wlan_ablauf() {
     assert!(!wlan::treiber_setzen(Box::new(Weiter(sim))), "nur einmal");
     assert!(wlan::vorhanden());
 
-    // Suchen: sortiert, doppelte SSID nur einmal (stärkster), leere SSID weg
+    // Suchen: sortiert, doppelte SSID nur einmal (stärkster)
     let n = wlan::suchen().unwrap();
     let namen: Vec<&str> = n.iter().map(|x| x.ssid.as_str()).collect();
     assert_eq!(namen, ["Wohnung", "Firma", "Nachbar", "Cafe"]);
@@ -68,14 +67,34 @@ fn wlan_ablauf() {
     assert_eq!(wlan::anzeigename("Nachbar"), "Nachbar");
     assert_eq!(wlan::test_passwort("Wohnung"), None);
 
+    // Nach dem Einschalten: gleich mit dem zuletzt benutzten Netz, ohne Suche
+    let mut t = 500u64;
+    let suchen_vorher = sim.suchen_zahl();
+    assert_eq!(wlan::wache(t), [Ereignis::Versuch { nr: 0 }]);
+    assert_eq!(sim.suchen_zahl(), suchen_vorher, "keine Suche davor");
+    t += 500;
+    assert!(wlan::wache(t).is_empty(), "gescheitert");
+    assert_eq!(wlan::grund_text(wlan::zustand().grund), "Network not found");
+
     // Wache ohne bekanntes Netz in Reichweite: ein Suchlauf, dann Pause
-    let mut t = 1_000u64;
+    t += 1_000;
     let e = wlan::wache(t);
     assert_eq!(e, [Ereignis::KeinBekanntesNetz]);
     let suchen_vorher = sim.suchen_zahl();
     t += 5_000;
     assert!(wlan::wache(t).is_empty(), "Pause nach dem Versuch");
     assert_eq!(sim.suchen_zahl(), suchen_vorher, "in der Pause wird nicht gesucht");
+
+    // Bildschirm wieder an, WLAN-Seite geöffnet: gleich, danach wieder Pause
+    wlan::jetzt_versuchen();
+    assert_eq!(wlan::wache(t), [Ereignis::KeinBekanntesNetz]);
+    t += 5_000;
+    assert!(wlan::wache(t).is_empty(), "Pause danach");
+    // Router lange weg: höchstens 60 s zwischen zwei Versuchen
+    for _ in 0..6 {
+        t += 60_000;
+        assert_eq!(wlan::wache(t), [Ereignis::KeinBekanntesNetz], "nach 60 s");
+    }
 
     // Falsches Passwort: nicht verbunden, Grund, nicht gemerkt
     wlan::verbinden("Wohnung", "falsch", true).unwrap();
@@ -86,6 +105,8 @@ fn wlan_ablauf() {
     let z = wlan::zustand();
     assert!(!z.verbunden && !z.verbindet);
     assert_eq!(wlan::grund_text(z.grund), "Wrong password?");
+    assert_eq!(wlan::grund_text(wlan::KEINE_ADRESSE), "The router gives no address");
+    assert!(!wlan::passwort_falsch(wlan::KEINE_ADRESSE), "keine neue Frage nach dem Passwort");
     assert_eq!(wlan::bekannte(), ["Ferienhaus"]);
 
     // Richtiges Passwort: verbunden (HE), danach gemerkt, vorne in der Liste
@@ -105,11 +126,13 @@ fn wlan_ablauf() {
     assert!(wlan::wache(t).is_empty());
     assert_eq!(sim.suchen_zahl(), s0);
 
-    // Verbindung bricht ab (Zugangspunkt weg) → Getrennt, danach automatisch wieder
+    // Verbindung bricht ab (Zugangspunkt weg) → Getrennt, danach automatisch
+    // wieder, gleich und ohne Suche
     sim.abbrechen(200);
     t += 500;
     let e = wlan::wache(t);
     assert_eq!(e, [Ereignis::Getrennt { grund: 200 }, Ereignis::Versuch { nr: 0 }]);
+    assert_eq!(sim.suchen_zahl(), s0);
     let geschrieben = sim.sichern_zahl();
     t += 500;
     let e = wlan::wache(t);
@@ -138,6 +161,78 @@ fn wlan_ablauf() {
     t += 500;
     wlan::wache(t);
     assert_eq!(sim.laden().len(), 1);
+
+    // Verstecktes Netz: Die Suche zeigt es nicht, mit dem Namen geht es
+    sim.verstecken("Keller", "geheim-456");
+    assert!(wlan::suchen().unwrap().iter().all(|n| !n.ssid.is_empty()));
+    wlan::verbinden("Keller", "geheim-456", true).unwrap();
+    t += 500;
+    assert!(matches!(wlan::wache(t)[..], [Ereignis::Verbunden { rssi: -55, .. }]));
+    assert_eq!(wlan::bekannte(), ["Keller", "Wohnung"]);
+    // Danach kommt es von selbst wieder: Ist ein Netz ohne Namen da, versucht
+    // die Wache die bekannten reihum
+    assert!(wlan::vergessen("Wohnung") && wlan::merken("Weg", "geheim-789"));
+    sim.abbrechen(200);
+    t += 500;
+    assert_eq!(wlan::wache(t), [Ereignis::Getrennt { grund: 200 }, Ereignis::Versuch { nr: 0 }], "ohne Suche");
+    t += 500;
+    assert!(wlan::wache(t).is_empty(), "„Weg“ ist nicht da");
+    t += 1_000;
+    assert_eq!(wlan::wache(t), [Ereignis::Versuch { nr: 0 }], "nach der Suche");
+    t += 500;
+    assert!(wlan::wache(t).is_empty());
+    t += 60_000;
+    assert_eq!(wlan::wache(t), [Ereignis::Versuch { nr: 1 }], "das nächste");
+    t += 500;
+    assert!(matches!(wlan::wache(t)[..], [Ereignis::Verbunden { .. }]));
+    assert_eq!(wlan::verbunden_mit().as_deref(), Some("Keller"));
+    // Vergessen, während es verbindet: nicht wieder merken
+    wlan::verbinden("Keller", "geheim-456", true).unwrap();
+    assert!(wlan::vergessen("Keller"));
+    t += 500;
+    wlan::wache(t);
+    assert!(wlan::zustand().verbunden);
+    assert_eq!(wlan::bekannte(), ["Weg"]);
+    assert!(wlan::vergessen("Weg") && wlan::merken("Wohnung", "geheim-123"));
+    // Vergessen, womit es verbunden ist: Gleich kommt das nächste bekannte
+    assert_eq!(wlan::verbunden_mit().as_deref(), Some("Keller"));
+    assert!(wlan::merken("Keller", "geheim-456") && wlan::trennen_und_vergessen("Keller"));
+    assert!(!wlan::zustand().verbunden);
+    for _ in 0..8 {
+        t += 500;
+        wlan::wache(t);
+    }
+    assert_eq!(wlan::verbunden_mit().as_deref(), Some("Wohnung"), "von selbst");
+    assert_eq!(wlan::bekannte(), ["Wohnung"]);
+
+    // Speicher voll: je Änderung einmal melden, nur alle 60 s wieder versuchen
+    t += 500;
+    assert!(wlan::wache(t).is_empty());
+    sim.voll(true);
+    let zahl = sim.sichern_zahl();
+    assert!(wlan::merken("Neu", "geheim-000"));
+    t += 500;
+    assert_eq!(wlan::wache(t), [Ereignis::NichtGesichert { gemerkt: true }]);
+    for _ in 1..120 {
+        t += 500;
+        assert!(wlan::wache(t).is_empty());
+    }
+    assert_eq!(sim.sichern_zahl(), zahl + 1, "59,5 s lang kein zweiter Versuch");
+    t += 500;
+    assert!(wlan::wache(t).is_empty(), "schon gemeldet");
+    assert_eq!(sim.sichern_zahl(), zahl + 2);
+    assert!(wlan::vergessen("Neu"));
+    t += 500;
+    assert_eq!(wlan::wache(t), [Ereignis::NichtGesichert { gemerkt: false }]);
+    assert_eq!(sim.laden(), [("Wohnung".to_string(), "geheim-123".to_string())], "die alte Liste bleibt");
+    sim.voll(false);
+    assert!(wlan::merken("Neu", "geheim-000"));
+    t += 500;
+    assert!(wlan::wache(t).is_empty());
+    assert_eq!(sim.laden().len(), 2);
+    t += 60_000;
+    wlan::wache(t);
+    assert_eq!(sim.sichern_zahl(), zahl + 4, "gesichert: kein weiterer Versuch");
 
     // Test-Build: Testnetz oben, Namen anonymisiert, Passwort vorbelegt
     wlan::test_netz_setzen("Cafe", "");

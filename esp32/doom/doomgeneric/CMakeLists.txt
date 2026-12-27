@@ -8,4 +8,5 @@ idf_component_register(SRCS ${DOOM_SRCS}
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
     CMAP256 DOOMGENERIC_RESX=320 DOOMGENERIC_RESY=200 NORMALUNIX)
 target_compile_options(${COMPONENT_LIB} PRIVATE
-    -O2 -w -Wno-error -fno-strict-aliasing)
+    -O2 -w -Wno-error -fno-strict-aliasing
+    -include ${CMAKE_CURRENT_SOURCE_DIR}/nur_lesen.h)

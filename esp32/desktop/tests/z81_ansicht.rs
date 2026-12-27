@@ -24,6 +24,11 @@ fn bis(mut f: impl FnMut() -> bool, was: &str) {
 
 fn foto(name: &str) {
     warten(350);
+    // was wurde seit dem letzten Bild vergrössert statt scharf gezeichnet?
+    let s = kern::grafik::unscharf_seither();
+    if !s.is_empty() {
+        println!("vergrössert: {name}: {}", s.join(", "));
+    }
     let Ok(ordner) = std::env::var("Z81_BILDER") else { return };
     let (w, h, px) = sys::foto();
     desktop::bild_schreiben(&Path::new(&ordner).join(format!("{name}.png")), &spatz::image::encode_png(w, h, &px));
@@ -42,17 +47,39 @@ fn zu(name: &str) {
     warten(150);
 }
 
+/// Die Reiter stehen in allen Programmen an derselben Stelle: Ecke des ersten
+/// Felds (Schiene 8 vom Rand, gleich unter dem Titel) und Höhe.
+fn reiter_pruefen(name: &str) {
+    let id = match name {
+        "uhr" => desktop::uhr::K_REITER,
+        "umrechner" => desktop::umrechner::K_BEREICH,
+        "netzwerk" | "wlananalyse" | "rss" | "meshtastic" => desktop::netzwerk::K_REITER,
+        _ => return,
+    };
+    if kern::thema::oldschool() {
+        return;
+    }
+    let pid = kern::liste().iter().find(|p| p.name == name && !p.endet).map(|p| p.pid).unwrap();
+    let ort = kern::fenster::mit_welt(|w| {
+        let f = w.slots.iter().flatten().filter(|s| s.pid == pid).find_map(|s| s.fenster.as_ref())?;
+        f.knoepfe.iter().filter(|k| k.id & 0xFF_FFFF == id).map(|k| (f.x + k.x, f.y + k.y, k.h)).min()
+    });
+    let fx = if name == "uhr" { desktop::uhr::FX } else { 10 };
+    assert_eq!(ort, Some((fx + 5 + 8 + 3, 4 + 48, 44)), "Reiter von {name}");
+}
+
 fn zeigen(name: &str, arg: &str, bild: &str) {
     let r = kern::datei::starten(&format!("/sys/{name}"), arg);
     assert!(r > 0, "{name}: {r}");
     bis(|| da(name), name);
     warten(300);
     foto(bild);
+    reiter_pruefen(name);
 }
 
 #[test]
 fn ansichten() {
-    let wurzel = std::env::temp_dir().join("esp32os_z81_ansicht");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_z81_ansicht_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::create_dir_all(wurzel.join("Notizen")).unwrap();
@@ -61,7 +88,14 @@ fn ansichten() {
     std::fs::write(wurzel.join("Notizen/Ideen.txt"), "Glas").unwrap();
     let bilder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bilder");
     kern::init(&kern::PC, desktop::PROGRAMME);
-    kern::fenster::bildschirm(640, 360);
+    // H4: im Massstab eines Displays (Viertel: 5 = Guition, 8 = Waveshare)
+    let mass = match std::env::var("Z81_MASS").as_deref() {
+        Ok("5") => kern::mass::Mass::FUENF_VIERTEL,
+        Ok("8") => kern::mass::Mass::ZWEI,
+        _ => kern::mass::Mass::EINS,
+    };
+    kern::mass::display_setzen(mass);
+    kern::fenster::bildschirm(640, if mass == kern::mass::Mass::FUENF_VIERTEL { 384 } else { 360 });
     kern::skin::anwenden(kern::skin::STANDARD, 2).unwrap();
     kern::datei::einhaengen("/sys", &wurzel);
     kern::datei::einhaengen("/rd/1", &wurzel);

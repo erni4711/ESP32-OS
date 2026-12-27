@@ -30,7 +30,7 @@ pub fn send_image(data: &[u8]) {
     // SAFETY: UART0 has its driver (`init`); the buffers are valid.
     unsafe {
         sys::uart_wait_tx_done(0, 1000);
-        sys::vTaskDelay(300);
+        sys::vTaskDelay(600);
         sys::uart_set_baudrate(0, SCREENSHOT_BAUD);
         sys::vTaskDelay(50);
         sys::uart_write_bytes(0, b"BILDDATA".as_ptr().cast(), 8);

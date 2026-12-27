@@ -15,11 +15,12 @@ pub mod steuerung;
 pub mod welt;
 
 use alloc::vec::Vec;
-use konsole::{Spiel, Wechsel};
+use konsole::{Spiel, Stufe, Wechsel};
 use pudding_core::app::{FrameData, Perf};
 use pudding_core::audio::{AudioCmd, Sfx};
 use pudding_core::gfx::{Canvas, hex};
 use pudding_core::input::Input;
+use pudding_core::nativ;
 use spatz::color::Color;
 use spatz::math::{Mat4, Vec3, cos, floor, sin};
 use spatz::render::{Camera, DrawList, DrawMode, DrawParams, Mesh, MeshId, MeshStore};
@@ -80,6 +81,11 @@ pub struct Wuerfelwelt {
     /// Entwicklung/Messung: dreht sich langsam, setzt und baut fortlaufend ab.
     pub autopilot: bool,
     autopilot_t: f32,
+    /// Szene, Takt und Sichtweite (siehe [`Spiel::stufen`]).
+    stufe: Stufe,
+    /// Sichtweite jetzt (Anteil von [`himmel::NEBEL_ENDE`]); folgt der Stufe
+    /// langsam, damit der Nebel nicht springt.
+    sicht: f32,
 }
 
 fn hex_farbe(c: u32) -> Color {
@@ -186,6 +192,8 @@ impl Wuerfelwelt {
             zuletzt: None,
             autopilot: false,
             autopilot_t: 0.0,
+            stufe: Stufe::neu(W, H, 2),
+            sicht: 1.0,
         };
         let (pos, yaw) = startpunkt(&s.welt);
         s.spieler.pos = pos;
@@ -262,7 +270,7 @@ impl Wuerfelwelt {
     }
 
     fn kamera(&self) -> Camera {
-        Camera { position: self.spieler.auge(), yaw: self.spieler.yaw, pitch: self.spieler.pitch, fov_y: 1.05, near: 0.06, far: himmel::NEBEL_ENDE }
+        Camera { position: self.spieler.auge(), yaw: self.spieler.yaw, pitch: self.spieler.pitch, fov_y: 1.05, near: 0.06, far: himmel::NEBEL_ENDE * self.sicht }
     }
 
     fn abbauen(&mut self, t: Treffer) {
@@ -315,6 +323,7 @@ impl Wuerfelwelt {
 }
 
 impl Spiel for Wuerfelwelt {
+    #[cfg_attr(target_os = "espidf", optimize(size))]
     fn update(&mut self, input: &Input, dt: f32) -> Wechsel {
         let dt = dt.clamp(0.0, 0.05);
         let mut e = self.st.update(input, dt);
@@ -372,7 +381,7 @@ impl Spiel for Wuerfelwelt {
         {
             self.setzen(t);
         }
-        // Höchstens zwei Abschnitte je Bild (gleichmäßiger Takt beim Bauen).
+        // Höchstens zwei Abschnitte je Bild (gleichmässiger Takt beim Bauen).
         self.netze_bauen(2);
         // Teilchen.
         for p in &mut self.partikel {
@@ -384,6 +393,8 @@ impl Spiel for Wuerfelwelt {
         self.zeit += dt / himmel::TAG_SEKUNDEN;
         self.zeit -= floor(self.zeit);
         self.name_t = (self.name_t - dt).max(0.0);
+        let soll = self.stufe.sicht as f32 / 100.0;
+        self.sicht += (soll - self.sicht).clamp(-0.25 * dt, 0.25 * dt);
         self.speicher_t += dt;
         Wechsel::Bleiben
     }
@@ -392,14 +403,38 @@ impl Spiel for Wuerfelwelt {
         self.groesse
     }
 
+    fn touch_raster(&self) -> (u16, u16) {
+        (W as u16, H as u16)
+    }
+
+    /// Das Vorbereiten (Kern 0, rund 26 ms) hängt an der Sichtweite, das
+    /// Zeichnen (Kern 1) an der Auflösung und an der Zahl der Dreiecke:
+    /// Zuerst wird der Nebel etwas dichter, dann die Szene kleiner, dann der
+    /// Nebel noch dichter. Jeder zweite Bildwechsel ist fest; die volle Rate
+    /// ist auf keinem Board zu schaffen. Erst wenn das alles nicht reicht,
+    /// folgt jeder dritte – ohne wieder grösser zu werden, sonst springen
+    /// Schärfe und Takt zugleich hin und her (Guition: 5 Wechsel in 1 s).
+    fn stufen(&self, panel: (usize, usize)) -> Vec<Stufe> {
+        let [voll, klein] = nativ::szenen(panel);
+        let s = |(w, h), teiler, sicht| Stufe::neu(w, h, teiler).sicht(sicht);
+        alloc::vec![s(voll, 2, 100), s(voll, 2, 88), s(klein, 2, 75), s(klein, 2, 62), s(klein, 3, 62)]
+    }
+
+    fn stufe(&mut self, s: Stufe) {
+        self.groesse = s.szene;
+        self.stufe = s;
+    }
+
     fn bild(&mut self, fd: &mut FrameData, _perf: &Perf) {
         let (w, h) = self.groesse;
         let himmel_massstab = h as f32 / H as f32;
         let cam = self.kamera();
-        let env = himmel::umgebung(self.zeit);
+        let mut env = himmel::umgebung(self.zeit);
+        env.fog_start *= self.sicht;
+        env.fog_end *= self.sicht;
         let auge = cam.position;
         self.list.clear();
-        let reichweite = himmel::NEBEL_ENDE + 12.0;
+        let reichweite = himmel::NEBEL_ENDE * self.sicht + 12.0;
         let licht = himmel::tageslicht(self.zeit);
         let fest = DrawParams { unlit: true, tint: licht, ..DrawParams::OPAQUE };
         let durch = DrawParams { mode: DrawMode::Blend50, double_sided: true, ..fest };
@@ -437,6 +472,7 @@ impl Spiel for Wuerfelwelt {
         for p in &self.partikel {
             self.list.sprite(p.pos, 0.14, p.farbe);
         }
+        let (w, h) = self.stufe.szene;
         fd.szene_beginnen(&cam, &env, w, h, &self.store, &self.list);
 
         // Umriss des Zielblocks und Himmelskörper (Bildpunkte vorab).
@@ -509,6 +545,7 @@ impl Spiel for Wuerfelwelt {
         }
     }
 
+    #[cfg_attr(target_os = "espidf", optimize(size))]
     fn speichern(&mut self) -> Option<Vec<u8>> {
         if self.muss_speichern || (self.geaendert && self.speicher_t > 20.0) {
             self.muss_speichern = false;
@@ -523,14 +560,14 @@ impl Spiel for Wuerfelwelt {
         self.muss_speichern = true;
     }
 
-    /// Festes halbes Tempo (27,5 Bilder/s): gleichmäßiger als schwankende 30+.
+    /// Fester Takt: gleichmässiger als ein schwankender.
     fn bildrate_teiler(&self) -> u32 {
-        2
+        self.stufe.teiler
     }
 }
 
 /// Bildschirmlinien der 12 Kanten eines Blocks (nur, wenn alle Ecken vor
-/// der Kamera liegen); leicht vergrößert gegen Flimmern auf den Flächen.
+/// der Kamera liegen); leicht vergrössert gegen Flimmern auf den Flächen.
 fn umriss_linien(fd: &FrameData, p: [i32; 3]) -> Option<Vec<((f32, f32), (f32, f32))>> {
     let e = 0.004;
     let mut ecken = [(0.0f32, 0.0f32); 8];
@@ -553,8 +590,7 @@ fn umriss_linien(fd: &FrameData, p: [i32; 3]) -> Option<Vec<((f32, f32), (f32, f
 
 /// Rechteck mit Deckkraft `t` (0..=32).
 fn mix_rect(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, farbe: u16, t: u32) {
-    let (x0, y0, x1, y1) = (x as f32, y as f32, (x + w) as f32, (y + h) as f32);
-    c.mix_poly(&[(x0, y0), (x1, y0), (x1, y1), (x0, y1)], farbe, t);
+    c.tint_rect(x, y, w, h, farbe, t);
 }
 
 /// Linie als schmales Viereck.
@@ -599,14 +635,10 @@ fn leiste(c: &mut Canvas, auswahl: usize, w: usize, h: usize) {
     for (i, &b) in LEISTE.iter().enumerate() {
         let (x, y, w, h) = slot_rechteck_mit(i, w as i32, h as i32);
         let an = i == auswahl;
-        mix_rect(c, x, y, w, h, hex(0x101018), if an { 24 } else { 18 });
+        c.tafel(x, y, w, h, 6.0, hex(0x101018), if an { 24 } else { 18 });
         wuerfel_symbol(c, (x + w / 2) as f32, (y + h / 2 + 1) as f32, 10.0, b);
         let rand = if an { hex(0xFFFFFF) } else { hex(0x505060) };
-        let d = if an { 2 } else { 1 };
-        c.fill_rect(x, y, w, d, rand);
-        c.fill_rect(x, y + h - d, w, d, rand);
-        c.fill_rect(x, y, d, h, rand);
-        c.fill_rect(x + w - d, y, d, h, rand);
+        c.tafel_rand(x, y, w, h, 6.0, if an { 2.0 } else { 1.0 }, rand, 32);
     }
 }
 
@@ -641,6 +673,48 @@ mod tests {
         let mut d = gut.clone();
         d[8..12].copy_from_slice(&0x4000_0001u32.to_le_bytes());
         assert!(!stand_gueltig(&d));
+    }
+
+    /// Eine sparsamere Stufe rückt den Nebel langsam heran und spart
+    /// Dreiecke; zurück ist wieder alles zu sehen.
+    #[test]
+    fn stufe_aendert_szene_und_sichtweite() {
+        let mut w = Wuerfelwelt::neu(None);
+        let stufen = w.stufen((1280, 720));
+        assert!(stufen.iter().all(|s| s.teiler >= 2), "die volle Rate ist nicht zu schaffen");
+        let mut fd = FrameData::new();
+        let mut prims = |w: &mut Wuerfelwelt, s: Stufe| {
+            w.stufe(s);
+            let vorher = w.sicht;
+            w.update(&Input::default(), DT);
+            assert!((w.sicht - vorher).abs() < 0.01, "kein Sprung");
+            for _ in 0..180 {
+                w.update(&Input::default(), DT);
+            }
+            assert_eq!(w.render_size(), s.szene);
+            w.bild(&mut fd, &Perf::default());
+            fd.prims()
+        };
+        let viel = prims(&mut w, stufen[0]);
+        let wenig = prims(&mut w, *stufen.last().unwrap());
+        assert!(wenig * 100 < viel * 90, "{wenig} von {viel} Dreiecken");
+        assert_eq!(prims(&mut w, stufen[0]), viel);
+    }
+
+    /// Im Messlauf baut und gräbt der Autopilot, aber die Welt des Nutzers
+    /// wird nicht geschrieben – auch nicht beim Verlassen.
+    #[test]
+    fn messlauf_speichert_nichts() {
+        let mut w = Wuerfelwelt::neu(None);
+        w.autopilot = true;
+        let mut r = konsole::Rahmen::new(alloc::boxed::Box::new(w));
+        r.messlauf();
+        for _ in 0..33 * 70 {
+            r.update(&Input::default(), 1.0 / 33.0);
+            assert_eq!(r.speichern(), None);
+        }
+        r.beenden();
+        assert_eq!(r.speichern(), None);
     }
 
     #[test]

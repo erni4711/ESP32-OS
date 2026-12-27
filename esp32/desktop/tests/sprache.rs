@@ -50,13 +50,37 @@ fn foto(name: &str) {
     desktop::bild_schreiben(&dir.join(format!("{name}.png")), &spatz::image::encode_png(w, h, &px));
 }
 
+/// Updates, deren Suche scheitert.
+struct Quelle;
+impl kern::aktualisierung::Quelle for Quelle {
+    fn neueste(&self) -> Result<kern::aktualisierung::Freigabe, String> {
+        Err(kern::sprache::t("No answer", "Keine Antwort").into())
+    }
+    fn installieren(&self, _: &kern::aktualisierung::Freigabe, _: kern::aktualisierung::Fortschritt) -> Result<(), String> {
+        unreachable!()
+    }
+}
+
+/// Der Schirm über der Taskleiste, sobald sich nichts mehr bewegt.
+fn ruhig() -> Vec<u32> {
+    let mut davor = Vec::new();
+    loop {
+        std::thread::sleep(Duration::from_millis(700));
+        let jetzt = sys::foto().2[..640 * 318].to_vec();
+        if jetzt == davor {
+            return jetzt;
+        }
+        davor = jetzt;
+    }
+}
+
 fn da(titel: &str) -> bool {
     sys::fenster_liste().iter().any(|f| f.titel == titel)
 }
 
 #[test]
 fn deutsch_und_us_tastatur_aus_den_einstellungen() {
-    let wurzel = std::env::temp_dir().join("esp32os_p1b_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_p1b_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nlanguage=de\nkeyboard=us\nsetup=1\n").unwrap();
@@ -106,4 +130,30 @@ fn deutsch_und_us_tastatur_aus_den_einstellungen() {
     // OK → Ordner „yz“ (über die US-Belegung getippt)
     f.tippen(20 + 5 + 380 + 45, 48 + 3 + 21);
     bis(|| wurzel.join("yz").is_dir(), "Ordner yz angelegt");
+    kern::liste().iter().filter(|p| p.name == "dateimanager").for_each(|p| _ = kern::beende(p.pid));
+
+    // Meldung in den Einstellungen, dann andere Sprache: Es bleibt kein
+    // deutscher Satz auf der englischen Seite stehen
+    use desktop::einstellungen::{SPRACHE, UPDATE_SUCHEN, oeffnen};
+    assert!(kern::aktualisierung::quelle_setzen(Box::new(Quelle)));
+    let mut knopf = |id| {
+        bis(|| desktop::ui::knopf_mitte("einstellungen", id).is_some(), "Knopf");
+        let (x, y) = desktop::ui::knopf_mitte("einstellungen", id).unwrap();
+        f.tippen(x, y);
+    };
+    assert!(oeffnen("system") > 0);
+    knopf(UPDATE_SUCHEN);
+    ruhig();
+    assert!(oeffnen("language") > 0);
+    knopf(SPRACHE);
+    bis(|| kern::sprache::aktuell() == kern::sprache::Sprache::Englisch, "Englisch");
+    assert!(oeffnen("system") > 0);
+    let danach = ruhig();
+    kern::liste().iter().filter(|p| p.name == "einstellungen").for_each(|p| _ = kern::beende(p.pid));
+    bis(|| !da("Settings"), "Einstellungen zu");
+    assert!(oeffnen("system") > 0);
+    bis(|| da("Settings"), "Einstellungen englisch");
+    // (das Glas selbst ist nicht jedes Mal auf den Punkt gleich)
+    let anders = ruhig().iter().zip(&danach).filter(|(a, b)| (0..3).any(|k| (*a >> (8 * k) & 255).abs_diff(*b >> (8 * k) & 255) > 40)).count();
+    assert!(anders < 100, "alte Meldung steht noch da: {anders} Punkte");
 }

@@ -1,12 +1,13 @@
 //! Doom als Spiel der Konsole: doomgeneric (Chocolate Doom, GPL-2) mit der
-//! Shareware-WAD, Bild als vergrößertes Palettenbild in der Mitte (4:3),
+//! Shareware-WAD, Bild als vergrössertes Palettenbild in der Mitte (4:3),
 //! Touch-Steuerung ([`steuerung`]), Ton über den eigenen Mischer
 //! ([`klang`]), FPS-Anzeige wie in jedem Spiel der Konsole.
 //!
-//! Doom läuft im Takt seiner Tics (35 je Sekunde): Ein Bild der Konsole
-//! (55 Hz) ruft `doomgeneric_Tick` nur, wenn ein neuer Tic fällig ist –
-//! sonst bleibt das letzte Doom-Bild stehen und Kern 0 hilft beim Zeichnen.
+//! Doom läuft im Takt seiner Tics (35 je Sekunde): Ein Bild der Konsole (je
+//! Bildwechsel) ruft `doomgeneric_Tick` nur, wenn ein neuer Tic fällig ist –
+//! sonst zeichnet Doom dieselbe Welt ein Stück weiter (zwischenbild.c).
 
+pub mod autopilot;
 pub mod ffi;
 pub mod klang;
 pub mod musik;
@@ -20,19 +21,26 @@ use pudding_core::app::{FrameData, Perf};
 use pudding_core::audio::AudioCmd;
 use pudding_core::gfx::{Canvas, hex};
 use pudding_core::input::Input;
+use pudding_core::nativ;
+use pudding_core::taktwahl::Stufe;
 use std::sync::atomic::Ordering::Relaxed;
 use steuerung::{BILD, Modus, Steuerung, taste};
 
+pub use ffi::{nur_lesen, verhindert};
 pub use klang::DoomKlang;
 
 /// Raster der Konsole.
 pub const W: usize = 640;
 pub const H: usize = 360;
+/// Dooms Bild (320×200 mit hohen Punkten) auf 4:3 gestreckt.
+pub const SZENE: (usize, usize) = (320, 240);
 
 pub struct Doom {
     st: Steuerung,
     modus: Modus,
     letzter_tic: i32,
+    /// Bruchteil einer Millisekunde, den Dooms Uhr noch nicht kennt.
+    rest_ms: f32,
     /// Doom-Bilder je Sekunde (gemessen über ~0,5 s Doom-Zeit).
     fps: f32,
     /// Tic am Anfang des Messfensters.
@@ -40,6 +48,15 @@ pub struct Doom {
     fps_bilder: u32,
     name_getippt: bool,
     pal: [u16; 256],
+    autopilot: Option<autopilot::Autopilot>,
+    /// So viele Bildwechsel ist jedes Bild zu sehen.
+    teiler: u32,
+}
+
+/// Zwischen zwei Tics gleitet das Bild (35 Tics je Sekunde, 60 bis 66
+/// Bildwechsel). Vergleich am Board: `ESP32OS_DOOM_GLATT=0` beim Bauen.
+fn zwischenbilder() -> bool {
+    option_env!("ESP32OS_DOOM_GLATT") != Some("0")
 }
 
 /// Doom-Palette → RGB565.
@@ -71,6 +88,10 @@ impl Doom {
         unsafe {
             ffi::doomgeneric_Create(3, argv.as_mut_ptr());
             ffi::DG_Einstellen();
+            // (der Speichertest beginnt im Titel und sichert selbst)
+            if option_env!("DOOM_SPEICHERTEST").is_none() {
+                ffi::DG_AutoLaden();
+            }
         }
         // SAFETY: reine Abfrage.
         let tic = unsafe { ffi::I_GetTime() };
@@ -78,17 +99,20 @@ impl Doom {
             st: Steuerung::new(),
             modus: Modus::Zwischen,
             letzter_tic: tic,
+            rest_ms: 0.0,
             fps: 0.0,
             fps_tic: tic,
             fps_bilder: ffi::gemeinsam().bilder,
             name_getippt: false,
             pal: palette(),
+            autopilot: None,
+            teiler: 1,
         }
     }
 
-    /// Simulation/Tests: Doom-Zeit läuft nur mit `update` weiter.
-    pub fn virtuelle_zeit() {
-        ffi::VIRTUELL.store(true, Relaxed);
+    /// Messlauf: Doom spielt sich selbst (siehe [`autopilot`]).
+    pub fn autopilot(&mut self) {
+        self.autopilot = Some(autopilot::Autopilot::default());
     }
 
     /// Aktueller Modus (Spiel, Menü, …).
@@ -130,12 +154,15 @@ impl Doom {
 
 impl Spiel for Doom {
     fn update(&mut self, input: &Input, dt: f32) -> Wechsel {
-        if ffi::VIRTUELL.load(Relaxed) {
-            ffi::ZEIT_MS.fetch_add((dt * 1000.0).round() as u32, Relaxed);
-        }
+        // Dooms Uhr zählt die Bildwechsel des Displays, nicht die schwankende
+        // Zeit der CPU – sonst wären die Zwischenbilder ungleich weit.
+        self.rest_ms += dt * 1000.0;
+        ffi::ZEIT_MS.fetch_add(self.rest_ms as u32, Relaxed);
+        self.rest_ms = self.rest_ms.fract();
         // SAFETY: reine Abfrage.
         self.modus = Modus::aus_c(unsafe { ffi::DG_Modus() });
-        let a = self.st.update(input, self.modus, dt);
+        let bot = self.autopilot.as_mut().map(|a| a.schritt(self.modus, dt));
+        let a = self.st.update(bot.as_ref().unwrap_or(input), self.modus, dt);
         for (unten, k) in a.tasten {
             self.taste(unten, k);
         }
@@ -154,9 +181,14 @@ impl Spiel for Doom {
         }
         self.name_eingeben();
 
-        // Neuer Tic fällig? Sonst bleibt das letzte Bild stehen.
+        // Neuer Tic fällig? Sonst ein Bild dazwischen.
         // SAFETY: reine Abfrage.
-        let tic = unsafe { ffi::I_GetTime() };
+        let (tic, ms) = unsafe { (ffi::I_GetTime(), ffi::I_GetTimeMS()) };
+        // Wie weit der laufende Tic ist: So weit zwischen dem vorigen und dem
+        // letzten Stand zeichnet Doom (zwischenbild.c).
+        let anteil = ((ms as u32).wrapping_mul(35) % 1000) as f32 + self.rest_ms * 35.0;
+        // SAFETY: setzt nur einen Wert (Doom-Kern).
+        unsafe { ffi::DG_Anteil(if zwischenbilder() { (anteil * 65.536).min(65535.0) as i32 } else { 65536 }) };
         if tic != self.letzter_tic {
             self.letzter_tic = tic;
             if self.modus == Modus::Spiel {
@@ -175,16 +207,16 @@ impl Spiel for Doom {
                 unsafe { ffi::DG_Speichertest(tic) };
             }
             self.pal = palette();
+        } else if zwischenbilder() {
+            // SAFETY: wie oben; zeichnet nur, der Spielstand bleibt.
+            unsafe { ffi::DG_Zwischenbild() };
         }
 
         let (bilder, beendet) = {
             let g = ffi::gemeinsam();
             (g.bilder, g.beendet)
         };
-        // Über Doom-Tics messen (35 je Sekunde nach der Uhr), nicht über
-        // die Summe von `dt`: die Hauptschleife darf schneller laufen als das
-        // Panel, `dt` zählt dann je Durchgang mindestens eine Bilddauer und
-        // die Anzeige läge zu tief (am Board 29 statt 35).
+        // Gezählt über eine halbe Sekunde in Tics (35 je Sekunde).
         let vergangen = tic.wrapping_sub(self.fps_tic);
         if vergangen >= 18 {
             self.fps = bilder.wrapping_sub(self.fps_bilder) as f32 * 35.0 / vergangen as f32;
@@ -195,21 +227,51 @@ impl Spiel for Doom {
     }
 
     fn render_size(&self) -> (usize, usize) {
-        (W, H)
+        if nativ::panel().is_some() { SZENE } else { (W, H) }
+    }
+
+    fn touch_raster(&self) -> (u16, u16) {
+        (W as u16, H as u16)
+    }
+
+    /// Jeder Bildwechsel; schafft Doom das nicht, jeder zweite – die Welt
+    /// gleitet auch dann gleichmässig (Zwischenbilder).
+    fn stufen(&self, _panel: (usize, usize)) -> Vec<Stufe> {
+        [1, 2].map(|teiler| Stufe::neu(SZENE.0, SZENE.1, teiler)).to_vec()
+    }
+
+    fn stufe(&mut self, s: Stufe) {
+        self.teiler = s.teiler;
+    }
+
+    fn bildrate_teiler(&self) -> u32 {
+        self.teiler
     }
 
     fn bild(&mut self, fd: &mut FrameData, _perf: &Perf) {
         let st = &self.st;
         let fps = self.fps;
-        fd.flach(W, H, &rand_farbe, &mut |c: &mut Canvas| {
-            rahmen_zeichnen(c);
+        let mut anzeigen = |c: &mut Canvas| {
+            ui::bild_kanten(c, ui::bild_im_raster(BILD, SZENE), hex(0x2A2026));
             st.zeichne(c);
             ui::fps_mit_ziel(c, fps, 35.0, ui::FPS_X);
-        });
+        };
+        // In Displaypunkten geht Dooms Bild in einem Schritt auf den Schirm
+        // (PPA ×3 bzw. ×2): schärfer als erst auf 480×360 gemittelt und dann
+        // verdoppelt, und ein Drittel der Arbeit.
+        let ziel = if let Some((_, hoch)) = nativ::panel() {
+            fd.flach(SZENE.0, SZENE.1, &|_| 0, &mut |_| {});
+            fd.overlay_raster(W, H, &mut anzeigen);
+            fd.balken(&|y| rand_farbe(y * H / hoch));
+            (0, 0, SZENE.0 as i32, SZENE.1 as i32)
+        } else {
+            fd.flach(W, H, &rand_farbe, &mut anzeigen);
+            BILD
+        };
         // SAFETY: Doom schreibt den Puffer nur in `doomgeneric_Tick` (gleicher Kern).
         let px = unsafe { core::slice::from_raw_parts(ffi::DG_ScreenBuffer, BREITE * HOEHE) };
         let nummer = ffi::gemeinsam().bilder as u64;
-        fd.palettenbild(px, BREITE, HOEHE, &self.pal, BILD, nummer);
+        fd.palettenbild(px, BREITE, HOEHE, &self.pal, ziel, nummer);
     }
 
     fn ton(&mut self, _f: &mut dyn FnMut(AudioCmd)) {}
@@ -223,8 +285,14 @@ impl Spiel for Doom {
     }
 
     fn beenden(&mut self) {
-        // SAFETY: Doom läuft auf diesem Kern; schreibt default.cfg.
-        unsafe { ffi::M_SaveDefaults() };
+        // SAFETY: Doom läuft auf diesem Kern und steht zwischen zwei Tics;
+        // schreibt default.cfg und den eigenen Platz fürs Weiterspielen.
+        unsafe {
+            ffi::M_SaveDefaults();
+            if option_env!("DOOM_SPEICHERTEST").is_none() {
+                ffi::DG_AutoSichern();
+            }
+        }
     }
 }
 
@@ -233,13 +301,6 @@ fn rand_farbe(y: usize) -> u16 {
     let t = y as u32 * 12 / H as u32;
     let (r, g, b) = (10 + t, 8 + t / 2, 12 + t / 2);
     (((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)) as u16
-}
-
-/// Feine Kanten um das Doom-Bild.
-fn rahmen_zeichnen(c: &mut Canvas) {
-    let (x, y, w, h) = BILD;
-    c.fill_rect(x - 2, y, 2, h, hex(0x2A2026));
-    c.fill_rect(x + w, y, 2, h, hex(0x2A2026));
 }
 
 /// Z21: WAD vollständig? (liegt in `konsole`, weil das OS die WAD schon vor
@@ -252,7 +313,7 @@ mod tests {
     use std::path::Path;
 
     /// Ganzer Ablauf mit der echten WAD (falls vorhanden): Titel → Menü per
-    /// Tipp → neues Spiel → laufen, schießen. Ein Test: Doom gibt es nur
+    /// Tipp → neues Spiel → laufen, schiessen. Ein Test: Doom gibt es nur
     /// einmal je Prozess.
     #[test]
     fn z21_abgeschnittene_wad_wird_erkannt() {
@@ -290,8 +351,8 @@ mod tests {
             return;
         };
         let ordner = std::env::temp_dir().join("doom_konsole_test/");
+        let _ = std::fs::remove_dir_all(&ordner);
         std::fs::create_dir_all(&ordner).unwrap();
-        Doom::virtuelle_zeit();
         let mut d = Doom::starten(Box::leak(wad.into_boxed_slice()), ordner.to_str().unwrap());
         let dt = 1.0 / 55.0;
         let schritt = |d: &mut Doom, i: Input, n: usize| {

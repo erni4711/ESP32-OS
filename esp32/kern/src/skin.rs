@@ -6,8 +6,9 @@
 use crate::fenster::{self, KopfBilder, Skin};
 use std::sync::Arc;
 
-/// Eingebauter Standard-Skin (KolibriOS DEFAULT.SKN = Leency/Shkvorka).
-pub static STANDARD: &[u8] = include_bytes!("../daten/shkvorka.skn");
+/// Eingebauter Standard-Skin (KolibriOS DEFAULT.SKN = Leency/Shkvorka),
+/// gepackt ([`crate::packen::eingebaut`]).
+pub static STANDARD: &[u8] = include_bytes!("../daten/shkvorka.z");
 
 /// Bitmap des Skins, 0x00RRGGBB.
 #[derive(Clone, Debug, Default)]
@@ -15,23 +16,6 @@ pub struct Bild {
     pub w: i32,
     pub h: i32,
     pub px: Vec<u32>,
-}
-
-impl Bild {
-    /// Ganzzahlig vergrössern (nächster Nachbar).
-    pub fn skaliert(&self, s: i32) -> Bild {
-        if s <= 1 {
-            return self.clone();
-        }
-        let (w, h) = (self.w * s, self.h * s);
-        let mut px = Vec::with_capacity((w * h) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                px.push(self.px[((y / s) * self.w + x / s) as usize]);
-            }
-        }
-        Bild { w, h, px }
-    }
 }
 
 /// Inhalt einer `.skn`-Datei.
@@ -143,10 +127,7 @@ pub fn als_skin(sd: &SkinDatei, s: i32) -> Skin {
         knopf_zu: sd.knopf_zu.map_or(std.knopf_zu, sk),
         knopf_min: sd.knopf_min.map_or(std.knopf_min, sk),
         raender: (l * s, o * s, r * s, u * s),
-        bilder: Some(Arc::new(KopfBilder {
-            aktiv: sd.aktiv.clone().map(|b| b.skaliert(s)),
-            inaktiv: sd.inaktiv.clone().map(|b| b.skaliert(s)),
-        })),
+        bilder: Some(Arc::new(KopfBilder { aktiv: sd.aktiv.clone(), inaktiv: sd.inaktiv.clone() })),
         skala: s,
         modern: false,
     }
@@ -201,12 +182,18 @@ pub fn neu_anwenden() {
     fenster::wecken();
 }
 
+/// Den mitgelieferten Skin auspacken, alle anderen lassen.
+fn eingebaut(d: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if d == STANDARD { crate::packen::eingebaut(d).unwrap_or_default().into() } else { d.into() }
+}
+
 /// Skin systemweit setzen (Funktion 48.8): Systemfarben übernehmen, alle
 /// Fenster neu zeichnen lassen.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn anwenden(d: &[u8], s: i32) -> Result<(), &'static str> {
     // Alles, was das Programm überlebt (Bitmaps im Welt-Skin), im System-Heap.
     let (sd, skin) = crate::prozess::kern_abschnitt(|| -> Result<_, &'static str> {
-        let sd = lesen(d)?;
+        let sd = lesen(&eingebaut(d))?;
         // der mitgelieferte Skin ist nur noch Massgeber für Grössen und
         // Systemfarben; eine fremde Skin-Datei gilt wie in KolibriOS
         let mut skin = if d == STANDARD && s == 2 && !crate::thema::oldschool() { modern(&sd, s) } else { als_skin(&sd, s) };
@@ -225,7 +212,11 @@ pub fn anwenden(d: &[u8], s: i32) -> Result<(), &'static str> {
             }
             let slots: Vec<usize> = w.stapel.clone();
             for s in slots {
-                w.rahmen_neu(s);
+                // (Wer auf eine Antwort wartet, zeichnet erst danach: bis
+                // dahin auch die Titelleiste wie der Rest des Fensters)
+                if w.frage_vor(s).is_none() {
+                    w.rahmen_neu(s);
+                }
             }
             for fz in w.slots.iter_mut().flatten() {
                 fz.redraw = true;
@@ -243,7 +234,7 @@ mod tests {
 
     #[test]
     fn shkvorka_lesen() {
-        let s = lesen(STANDARD).unwrap();
+        let s = lesen(&eingebaut(STANDARD)).unwrap();
         assert_eq!(s.hoehe, 24);
         assert_eq!(s.raender, (6, 5, 65, 3));
         assert_eq!(s.knopf_zu, Some((-31, 1, 27, 18)));

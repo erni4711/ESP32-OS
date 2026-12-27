@@ -31,14 +31,27 @@ struct Finger {
 }
 
 impl Finger {
-    fn tippen(&mut self, (x, y): (i32, i32)) {
+    fn tippen(&mut self, p: (i32, i32)) {
+        self.halten(p, 80);
+    }
+    /// Zwei Tipps dicht nacheinander, wie ein Doppeltipp.
+    fn doppelt(&mut self, p: (i32, i32)) {
+        for finger in [Some(p), Some(p), None, None, Some(p), Some(p), None, None] {
+            self.g.schritt(self.t, [finger, None]);
+            self.t += 40;
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        self.t += 600;
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    fn halten(&mut self, (x, y): (i32, i32), ms: u64) {
         let mut d = 0;
-        while d <= 80 {
+        while d <= ms {
             self.g.schritt(self.t + d, [Some((x, y)), None]);
             d += 50;
             std::thread::sleep(Duration::from_millis(5));
         }
-        self.t += 130;
+        self.t += ms + 50;
         self.g.schritt(self.t, [None, None]);
         std::thread::sleep(Duration::from_millis(60));
         self.t += 100;
@@ -81,6 +94,8 @@ fn tippe(f: &mut Finger, text: &str) {
 /// OK im Eingabedialog (Fenster 20,0; Knopf 380,3 90×42).
 const DIALOG_OK: (i32, i32) = (20 + 5 + 380 + 45, 48 + 3 + 21);
 
+const MAC: &str = "MAC address, e.g. AABBCCDDEEFF";
+
 /// Knopf im Fenster von „wol“.
 fn knopf(id: u32) -> (i32, i32) {
     ui::knopf_holen("wol", id).unwrap_or_else(|| panic!("kein Knopf {id}"))
@@ -111,16 +126,27 @@ fn wake_on_lan_per_touch() {
     wol::TEST_ZIEL_PORT.store(empfaenger.local_addr().unwrap().port(), Relaxed);
     let mut f = Finger { g: Gesten::default(), t: 1000 };
 
-    // Startmenü → Mehr Programme → Netzwerk... → Wake-on-LAN
+    // Startmenü → Netzwerk → Wake-on-LAN
     let menue_offen = || kern::liste().iter().filter(|p| p.name == "@menu" && !p.endet).count() > 0;
     f.tippen((40, 340));
     bis(menue_offen, "Menü");
     std::thread::sleep(Duration::from_millis(400));
-    f.tippen(desktop::shell::menue_eintrag_mitte("@mehr").expect("Mehr"));
-    std::thread::sleep(Duration::from_millis(600));
     assert!(desktop::shell::menue_eintrag_mitte_in("mehr", "wol").is_none(), "nicht direkt in Mehr");
-    f.tippen(desktop::shell::menue_eintrag_mitte_in("mehr", "@netz").expect("Netzwerk-Ordner"));
-    std::thread::sleep(Duration::from_millis(600));
+    // Ohne die C-Programme (64 Bit, am Board im App-Store entfernt) läge in
+    // „Mehr“ sonst nichts: Der Ordner steht gleich im Hauptmenü, und sein
+    // Pfeil führt dorthin zurück
+    if cfg!(target_pointer_width = "64") {
+        assert!(desktop::shell::menue_eintrag_mitte("@mehr").is_none(), "kein „Mehr“ mit nur einem Ordner");
+        foto("z58_hauptmenue");
+        f.tippen(desktop::shell::menue_eintrag_mitte("@netz").expect("Netzwerk im Hauptmenü"));
+        std::thread::sleep(Duration::from_millis(600));
+        f.tippen((36, 35));
+        std::thread::sleep(Duration::from_millis(600));
+    }
+    for (ordner, eintrag) in desktop::shell::ordner_weg("netz") {
+        f.tippen(desktop::shell::menue_eintrag_mitte_in(ordner, eintrag).expect(eintrag));
+        std::thread::sleep(Duration::from_millis(600));
+    }
     foto("z58_menue");
     f.tippen(desktop::shell::menue_eintrag_mitte_in("netz", "wol").expect("wol im Ordner"));
     bis(|| offen("Wake-on-LAN"), "Fenster");
@@ -131,8 +157,16 @@ fn wake_on_lan_per_touch() {
     bis(|| offen("Device name"), "Dialog Name");
     tippe(&mut f, "pc");
     f.tippen(DIALOG_OK);
-    bis(|| offen("MAC address (AA:BB:CC:DD:EE:FF)"), "Dialog MAC");
-    tippe(&mut f, "001a2b3c4d5e");
+    bis(|| offen(MAC), "Dialog MAC");
+    // aus dem Browser kopiert: langer Druck ins Feld, „Einfügen“
+    std::thread::sleep(Duration::from_millis(500));
+    sys::ablage_text_setzen("00-1a-2b-3c-4d-5e");
+    let feld = (150, 72);
+    f.halten(feld, 700);
+    let namen = ["Cut", "Copy", "Paste", "Select all"];
+    f.tippen(kolibri::dialog::kontextmenue_mitte(feld.0, feld.1, &namen, 2));
+    std::thread::sleep(Duration::from_millis(300));
+    foto("wol_eingefuegt");
     f.tippen(DIALOG_OK);
     bis(|| ini(&wurzel).contains("wol=pc=00:1A:2B:3C:4D:5E"), "Gerät gespeichert");
     bis(|| !sys::tastatur_soll().0, "Tastatur weg");
@@ -145,17 +179,60 @@ fn wake_on_lan_per_touch() {
     assert_eq!(&p[..n], wol::paket(&[0x00, 0x1A, 0x2B, 0x3C, 0x4D, 0x5E]).as_slice());
     foto("z58_gesendet");
 
-    // falsche MAC: Meldung, nichts gespeichert
+    // falsche MAC: Das Getippte bleibt stehen und lässt sich ergänzen
     f.tippen(knopf(wol::K_NEU));
     bis(|| offen("Device name"), "Dialog Name 2");
     tippe(&mut f, "nas");
     f.tippen(DIALOG_OK);
-    bis(|| offen("MAC address (AA:BB:CC:DD:EE:FF)"), "Dialog MAC 2");
+    bis(|| offen(MAC), "Dialog MAC 2");
     tippe(&mut f, "123");
     f.tippen(DIALOG_OK);
-    bis(|| !offen("MAC address (AA:BB:CC:DD:EE:FF)"), "Dialog zu");
+    const NOCHMAL: &str = "MAC address: 12 characters, 0-9 and A-F";
+    bis(|| offen(NOCHMAL), "der Titel sagt, was fehlt");
     std::thread::sleep(Duration::from_millis(500));
+    foto("wol_nochmal");
     assert!(!ini(&wurzel).contains("nas="), "ungültige MAC nicht gespeichert");
+    tippe(&mut f, "456789abc");
+    f.tippen(DIALOG_OK);
+    bis(|| ini(&wurzel).contains("nas=12:34:56:78:9A:BC"), "ergänzt");
+    bis(|| !offen(NOCHMAL), "Dialog zu");
+    // abbrechen speichert nichts
+    f.tippen(knopf(wol::K_NEU));
+    bis(|| offen("Device name"), "Dialog Name 3");
+    tippe(&mut f, "tv");
+    f.tippen(DIALOG_OK);
+    bis(|| offen(MAC), "Dialog MAC 3");
+    std::thread::sleep(Duration::from_millis(300));
+    f.tippen((DIALOG_OK.0 + 105, DIALOG_OK.1));
+    bis(|| !offen(MAC), "abgebrochen");
+    assert!(!ini(&wurzel).contains("tv="));
+    // „pc“ mit einem Doppeltipp auf „Löschen“: Unter dem Finger liegt danach
+    // „Wecken“ von „nas“, und das darf der zweite Tipp nicht auslösen
+    empfaenger.set_read_timeout(Some(Duration::from_millis(700))).unwrap();
+    f.tippen(knopf(wol::K_LOESCHEN));
+    std::thread::sleep(Duration::from_millis(500));
+    let rot = knopf(wol::K_LOESCHEN);
+    f.doppelt(rot);
+    bis(|| !ini(&wurzel).contains("pc="), "pc gelöscht");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(knopf(wol::K_WECKEN), rot, "„nas“ ist nachgerückt");
+    assert!(empfaenger.recv_from(&mut p).is_err(), "„nas“ geweckt");
+    assert!(ini(&wurzel).contains("nas=12:34:56:78:9A:BC"), "„nas“ bleibt");
+    f.tippen(rot);
+    empfaenger.recv_from(&mut p).expect("danach geht „Wecken“ wieder");
+    // (wieder beide; das Programm liest die Liste mit „Neues Gerät“)
+    assert!(desktop::konfig::wol_setzen("pc=00:1A:2B:3C:4D:5E;nas=12:34:56:78:9A:BC"));
+    f.tippen(knopf(wol::K_NEU));
+    bis(|| offen("Device name"), "Dialog Name 4");
+    std::thread::sleep(Duration::from_millis(300));
+    f.tippen((DIALOG_OK.0 + 105, DIALOG_OK.1));
+    bis(|| !offen("Device name") && ui::knopf_mitte("wol", wol::K_WECKEN + 1).is_some(), "wieder beide da");
+    std::thread::sleep(Duration::from_millis(300));
+    // „nas“ wieder weg: Unten geht es mit einem Gerät weiter
+    f.tippen(knopf(wol::K_LOESCHEN + 1));
+    std::thread::sleep(Duration::from_millis(300));
+    f.tippen(knopf(wol::K_LOESCHEN + 1));
+    bis(|| !ini(&wurzel).contains("nas="), "nas gelöscht");
 
     // Löschen: erster Tipp fragt; ein zweiter an derselben Stelle bricht ab
     // (Doppeltipp), erst „Löschen“ löscht

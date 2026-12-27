@@ -4,14 +4,17 @@
 //! Punkte. Nach jedem Zug erscheint ein neuer Stein (2, selten 4). Ziel ist
 //! der Stein 2048; danach geht es weiter, bis kein Zug mehr möglich ist.
 //! Der Rekord bleibt in den Einstellungen gespeichert. Z43: „Zurück“ nimmt
-//! den letzten Zug zurück (ein Schritt, wie üblich bei diesem Spiel).
+//! den letzten Zug zurück (ein Schritt, wie üblich bei diesem Spiel), nach
+//! „Neues Spiel“ das angefangene davor.
 
 use crate::schlange::{spielkarte, z_wert};
+use crate::spielstand::{Stand, Uhr};
 use crate::ui::{self, Art, Lage, Schrift, Zeichen};
 use kern::grafik::Zeichner;
+use kern::ordnen::Ordnen;
 use kern::sprache::t;
 use kern::sys;
-use kern::thema::{Farben, Grundart, oldschool};
+use kern::thema::{Farben, oldschool};
 
 // Fenster (Bildschirmkoordinaten) – Arbeitsbereich 430 × 253
 pub const FX: i32 = 100;
@@ -57,12 +60,14 @@ pub struct Spiel {
     zufall: u32,
     /// Z43: Stand vor dem letzten Zug (Feld, Punkte, gewonnen)
     vorher: Option<([[u32; 4]; 4], u32, bool)>,
+    /// das angefangene Spiel vor „Neues Spiel“, bis zum ersten Zug
+    vorige: Option<Box<Spiel>>,
 }
 
 impl Spiel {
     /// Neues Spiel mit zwei Startsteinen; `saat` ≠ 0 für den Zufall.
     pub fn neu(saat: u32) -> Spiel {
-        let mut s = Spiel { feld: [[0; 4]; 4], punkte: 0, gewonnen: false, zufall: saat.max(1), vorher: None };
+        let mut s = Spiel { feld: [[0; 4]; 4], punkte: 0, gewonnen: false, zufall: saat.max(1), vorher: None, vorige: None };
         s.stein_setzen();
         s.stein_setzen();
         s
@@ -144,13 +149,52 @@ impl Spiel {
         let bewegt = self.schieben(r);
         if bewegt {
             self.vorher = Some(alt);
+            self.vorige = None;
             self.stein_setzen();
         }
         bewegt
     }
 
+    /// Neues Spiel; das angefangene holt „Zurück“ bis zum ersten Zug wieder.
+    pub fn neues(&mut self, saat: u32) {
+        let alt = core::mem::replace(self, Spiel::neu(saat));
+        self.vorige = if alt.angefangen() { Some(Box::new(alt)) } else { alt.vorige };
+    }
+
+    fn angefangen(&self) -> bool {
+        (self.punkte > 0 || self.feld.iter().flatten().filter(|&&v| v != 0).count() > 2) && !self.vorbei()
+    }
+
+    /// Für die Datei: das Spiel und der Stand vor dem letzten Zug, je 16
+    /// Zweierpotenzen und die Punkte; leer, wenn nichts angefangen ist.
+    pub fn packen(&self) -> Vec<u8> {
+        let s = self.vorige.as_deref().unwrap_or(self);
+        let mut v = Vec::new();
+        for (feld, punkte, _) in [Some((s.feld, s.punkte, false)), s.vorher].into_iter().flatten().filter(|_| s.angefangen()) {
+            v.extend(feld.iter().flatten().map(|&w| if w == 0 { 0 } else { w.trailing_zeros() as u8 }));
+            v.extend(punkte.to_le_bytes());
+        }
+        v
+    }
+
+    /// Das Spiel aus der Datei, wenn eines darin liegt.
+    pub fn auspacken(&mut self, d: &[u8]) {
+        let mut staende = d.as_chunks::<20>().0.iter().map(|d| {
+            let feld: [[u32; 4]; 4] = core::array::from_fn(|y| core::array::from_fn(|x| (1u32 << (d[y * 4 + x] & 31)) & !1));
+            (feld, u32::from_le_bytes([d[16], d[17], d[18], d[19]]), feld.iter().flatten().any(|&v| v >= ZIEL))
+        });
+        if let Some(jetzt) = staende.next() {
+            (self.feld, self.punkte, self.gewonnen) = jetzt;
+            self.vorher = staende.next();
+        }
+    }
+
     /// Z43: letzten Zug zurücknehmen (nur einen Schritt).
     pub fn zurueck(&mut self) -> bool {
+        if let Some(v) = self.vorige.take() {
+            *self = *v;
+            return true;
+        }
         let Some((feld, punkte, gewonnen)) = self.vorher.take() else { return false };
         (self.feld, self.punkte, self.gewonnen) = (feld, punkte, gewonnen);
         true
@@ -244,11 +288,11 @@ pub fn feld_mitte(y: usize, x: usize) -> (i32, i32) {
     (BX + LUECKE + x as i32 * (ZELLE + LUECKE) + ZELLE / 2, BY + LUECKE + y as i32 * (ZELLE + LUECKE) + ZELLE / 2)
 }
 
-/// Spielfeld: vertiefte Platte, darin leere Felder, wo `leer` es sagt.
-fn platte_malen(z: &mut Zeichner<'_>, f: &Farben, leer: impl Fn(usize) -> bool) {
-    kern::fenster::grund_malen(z, FELD, Grundart::Grund);
+/// Spielfeld: vertiefte Platte, darin die leeren Felder.
+fn platte_malen(z: &mut Zeichner<'_>, f: &Farben) {
+    ui::z_grund(z, FELD);
     ui::z_schleier(z, FELD, ECKE, f.fuellung);
-    for i in (0..16).filter(|&i| leer(i)) {
+    for i in 0..16 {
         let (mx, my) = feld_mitte(i / 4, i % 4);
         let l = (mx - ZELLE / 2, my - ZELLE / 2, ZELLE, ZELLE);
         ui::z_schleier(z, l, STEIN_ECKE, if f.dunkel { (0x060B16, 72) } else { (f.text, 10) });
@@ -269,8 +313,8 @@ fn stein_malen(z: &mut Zeichner<'_>, f: &Farben, (mx, my): (i32, i32), gr: i32, 
     }
 }
 
-fn brett_malen(z: &mut Zeichner<'_>, f: &Farben, s: &Spiel, zahlen: &[String]) {
-    platte_malen(z, f, |i| s.feld[i / 4][i % 4] == 0);
+fn brett_malen(z: &mut Zeichner<'_>, f: &Farben, platte: &mut ui::Hinten, s: &Spiel, zahlen: &[String]) {
+    platte.setzen(z, |z| platte_malen(z, f));
     for (i, zahl) in zahlen.iter().enumerate() {
         let v = s.feld[i / 4][i % 4];
         if v != 0 {
@@ -280,8 +324,8 @@ fn brett_malen(z: &mut Zeichner<'_>, f: &Farben, s: &Spiel, zahlen: &[String]) {
 }
 
 /// Z134: So lange gleiten die Steine, so lange erscheinen die neuen (ms).
-const GLEITEN: i32 = 110;
-const ERSCHEINEN: i32 = 130;
+const GLEITEN: f32 = 110.0;
+const ERSCHEINEN: f32 = 130.0;
 
 /// Wischen kommt als Rollen (37.7), je Wisch gilt nur der erste Schritt.
 #[derive(Default)]
@@ -320,38 +364,36 @@ impl Wisch {
     }
 }
 
-/// Bilder zeichnen, bis `ms` um sind; `bild` bekommt den Fortschritt (0–256).
+/// Bilder zeichnen, bis `ms` um sind; `bild` bekommt den Fortschritt (0–1).
 /// Ein neuer Wisch bricht ab: Er soll nicht warten.
-fn abspielen(ms: i32, wisch: &mut Wisch, mut bild: impl FnMut(&mut Zeichner<'_>, i32)) -> Option<Richtung> {
+fn abspielen(ms: f32, wisch: &mut Wisch, mut bild: impl FnMut(&mut Zeichner<'_>, f32)) -> Option<Richtung> {
     let t0 = sys::zeit_ns();
     loop {
-        let t = ((sys::zeit_ns() - t0) / 1_000_000) as i32;
-        if t >= ms {
+        let t = sys::bild_zeit().saturating_sub(t0) as f32 / (ms * 1e6);
+        if t >= 1.0 {
             return None;
         }
         if let Some(r) = wisch.neu() {
             return Some(r);
         }
         sys::neuzeichnen(3);
-        sys::malen(|z| bild(z, t * 256 / ms));
+        sys::malen(|z| bild(z, t));
         sys::neuzeichnen(2);
-        sys::warten(1);
+        sys::warten_bild();
     }
 }
 
 /// Z134: Zug `r` zeigen: Die Steine gleiten, danach blähen sich verschmolzene
 /// kurz auf und der neue wächst. `vorher` = Feld vor dem Zug. Liefert den
 /// nächsten Wisch, wenn er schon kam.
-fn zug_zeigen(vorher: &[[u32; 4]; 4], s: &Spiel, r: Richtung, wisch: &mut Wisch) -> Option<Richtung> {
+fn zug_zeigen(vorher: &[[u32; 4]; 4], s: &Spiel, r: Richtung, platte: &mut ui::Hinten, wisch: &mut Wisch) -> Option<Richtung> {
     let f = ui::farben();
     let wege: Vec<(Weg, String)> = wege(vorher, r).into_iter().map(|w| (w, w.2.to_string())).collect();
+    let mut davor = 0.0;
     let naechster = abspielen(GLEITEN, wisch, |z, t| {
-        let t = 256 - (256 - t) * (256 - t) / 256;
-        platte_malen(z, f, |_| true);
-        for ((von, nach, v), zahl) in &wege {
-            let ((ax, ay), (bx, by)) = (feld_mitte(von.0, von.1), feld_mitte(nach.0, nach.1));
-            stein_malen(z, f, (ax + (bx - ax) * t / 256, ay + (by - ay) * t / 256), ZELLE, *v, zahl);
-        }
+        let t = 1.0 - (1.0 - t) * (1.0 - t);
+        gleiten(z, f, platte, &wege, (davor, t));
+        davor = t;
     });
     if naechster.is_some() {
         return naechster;
@@ -362,28 +404,74 @@ fn zug_zeigen(vorher: &[[u32; 4]; 4], s: &Spiel, r: Richtung, wisch: &mut Wisch)
     for ((_, (y, x), _), _) in &wege {
         ankunft[y * 4 + x] += 1;
     }
+    // die ruhenden zuerst: Ein aufgeblähter liegt über seinen Nachbarn
+    let mut steine: Vec<(usize, u32)> = s.feld.iter().flatten().copied().enumerate().filter(|&(_, v)| v != 0).collect();
+    steine.ordnen_je(|&(i, _)| ankunft[i] != 1);
     abspielen(ERSCHEINEN, wisch, |z, t| {
-        platte_malen(z, f, |i| ankunft[i] == 0);
-        // die ruhenden zuerst: Ein aufgeblähter liegt über seinen Nachbarn
-        for ruhig in [true, false] {
-            for (i, zahl) in zahlen.iter().enumerate() {
-                let v = s.feld[i / 4][i % 4];
-                if v == 0 || (ankunft[i] == 1) != ruhig {
-                    continue;
+        // (die letzten Punkte des Wegs)
+        if davor < 1.0 {
+            gleiten(z, f, platte, &wege, (davor, 1.0));
+            davor = 1.0;
+        }
+        for &(i, _) in steine.iter().filter(|w| ankunft[w.0] != 1) {
+            let l = kasten(feld_mitte(i / 4, i % 4), ZELLE + 6);
+            z.nur(l, |z| {
+                platte.setzen(z, |z| platte_malen(z, f));
+                for &(i, v) in &steine {
+                    // (gerade Zahlen: Die Mitte bleibt die Mitte)
+                    let gr = match ankunft[i] {
+                        1 => ZELLE,
+                        0 => ZELLE / 3 + ((ZELLE - ZELLE / 3) as f32 * t) as i32 & !1,
+                        _ => ZELLE + (6.99 * (1.0 - (2.0 * t - 1.0).abs())) as i32 & !1,
+                    };
+                    let mitte = feld_mitte(i / 4, i % 4);
+                    if trifft(l, kasten(mitte, gr)) {
+                        stein_malen(z, f, mitte, gr, v, &zahlen[i]);
+                    }
                 }
-                let gr = match ankunft[i] {
-                    1 => ZELLE,
-                    0 => ZELLE / 3 + (ZELLE - ZELLE / 3) * t / 256,
-                    _ => ZELLE + 6 - ((t - 128).abs() * 6 / 128),
-                };
-                stein_malen(z, f, feld_mitte(i / 4, i % 4), gr, v, zahl);
-            }
+            });
         }
     })
 }
 
+/// Stein samt seinem Schatten, `gr` Punkte gross um die Mitte (mx, my).
+fn kasten((mx, my): (i32, i32), gr: i32) -> Lage {
+    (mx - gr / 2 - 4, my - gr / 2 - 4, gr + 8, gr + 8)
+}
+
+fn trifft(a: Lage, b: Lage) -> bool {
+    a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
+}
+
+/// Die Steine auf ihren Wegen beim Anteil `t` (0–1); gezeichnet sind sie bei
+/// `davor`. Je Reihe entsteht nur neu, worüber sich darin etwas bewegt.
+fn gleiten(z: &mut Zeichner<'_>, f: &Farben, platte: &mut ui::Hinten, wege: &[(Weg, String)], (davor, t): (f32, f32)) {
+    let mitten = |w: &Weg| (feld_mitte(w.0.0, w.0.1), feld_mitte(w.1.0, w.1.1));
+    // ganzer Punkt davor (`auf` 0) oder danach (1)
+    let bei = |w: &Weg, t: f32, auf: i32| {
+        let ((ax, ay), (bx, by)) = mitten(w);
+        (ax + ((bx - ax) as f32 * t).floor() as i32 + auf, ay + ((by - ay) as f32 * t).floor() as i32 + auf)
+    };
+    for i in 0..4 {
+        // (ein Weg bleibt in seiner Zeile oder in seiner Spalte)
+        let bahn = wege.iter().map(|w| &w.0).filter(|w| w.0 != w.1 && if w.0.0 == w.1.0 { w.0.0 == i } else { w.0.1 == i });
+        let ecken = bahn.flat_map(|w| [bei(w, davor, 0), bei(w, davor, 1), bei(w, t, 0), bei(w, t, 1)]);
+        let Some((x0, y0, x1, y1)) = ecken.fold(None, |k: Option<Lage>, (x, y)| Some(k.map_or((x, y, x, y), |k| (k.0.min(x), k.1.min(y), k.2.max(x), k.3.max(y))))) else { continue };
+        let l = (x0 - ZELLE / 2 - 4, y0 - ZELLE / 2 - 4, x1 - x0 + ZELLE + 8, y1 - y0 + ZELLE + 8);
+        z.nur(l, |z| {
+            platte.setzen(z, |z| platte_malen(z, f));
+            for (w, zahl) in wege {
+                if trifft(l, kasten(bei(w, t, 0), ZELLE + 2)) {
+                    let (von, nach) = mitten(w);
+                    z.versetzt(ui::unterwegs(von, nach, t), |z| stein_malen(z, f, nach, ZELLE, w.2, zahl));
+                }
+            }
+        });
+    }
+}
+
 /// Was sich mit jedem Zug ändert: Spielfeld, Punkte, Hinweis, „Zug zurück“.
-fn stand_zeichnen(s: &Spiel, rekord: u32) {
+fn stand_zeichnen(s: &Spiel, platte: &mut ui::Hinten, rekord: u32) {
     let f = ui::farben();
     let zahlen: Vec<String> = s.feld.iter().flatten().map(u32::to_string).collect();
     let (punkte, best) = (s.punkte.to_string(), rekord.max(s.punkte).to_string());
@@ -394,25 +482,28 @@ fn stand_zeichnen(s: &Spiel, rekord: u32) {
     };
     let zeilen = kern::glatt::umbrechen(Schrift::Klein, hinweis, SW);
     let b = (SW - 8) / 2;
+    platte.platz(FELD, kern::mass::display());
     ui::grund((SX, BY, SW, NEU.1 - BY - 4));
     ui::grund(ZURUECK);
     sys::malen(|z| {
-        brett_malen(z, f, s, &zahlen);
+        brett_malen(z, f, platte, s, &zahlen);
         z_wert(z, f, (SX, BY, b), t("Score", "Punkte"), &punkte);
         z_wert(z, f, (SX + b + 8, BY, b), t("Best", "Rekord"), &best);
         for (i, zeile) in zeilen.iter().enumerate() {
             ui::z_text(z, SX, BY + 64 + i as i32 * 18, SW, Schrift::Klein, zeile, farbe);
         }
-        ui::z_knopf(z, f, ZURUECK, if s.vorher.is_some() { Art::Normal } else { Art::Aus }, Some(Zeichen::Rueckgaengig), t("Undo move", "Zug zurück"));
+        let name = if s.vorige.is_some() { t("Old game", "Altes Spiel") } else { t("Undo move", "Zug zurück") };
+        ui::z_knopf(z, f, ZURUECK, if s.vorher.is_some() || s.vorige.is_some() { Art::Normal } else { Art::Aus }, Some(Zeichen::Rueckgaengig), name);
     });
     ZULETZT.setzen(&format!("Punkte {}, grösster {}{}, Feld {}", s.punkte, s.groesster(), if s.vorbei() { ", vorbei" } else { "" }, zahlen.join(".")));
 }
 
-fn zeichnen(s: &Spiel, rekord: u32, neuer_rekord: bool) {
+fn zeichnen(s: &Spiel, platte: &mut ui::Hinten, rekord: u32, neuer_rekord: bool) {
     sys::neuzeichnen(1);
     sys::fenster((FX as u32) << 16 | (FW - 1) as u32, (FY as u32) << 16 | (FH - 1) as u32, 0x33 << 24 | 0xE8EAEE, 0, Some(t("Number Slide", "Zahlenschieber")));
     ui::seite();
-    stand_zeichnen(s, rekord);
+    platte.weg();
+    stand_zeichnen(s, platte, rekord);
     ui::knopf(K_NEU, NEU, Art::Normal, t("New game", "Neues Spiel"));
     // immer da: ob es einen Zug zurück gibt, zeigt nur seine Farbe
     ui::ziel(K_ZURUECK, ZURUECK);
@@ -431,7 +522,10 @@ fn zeichnen(s: &Spiel, rekord: u32, neuer_rekord: bool) {
 pub fn programm() {
     let mut s = Spiel::neu(sys::zeitzaehler() ^ 0x9E37_79B9);
     let start = START.each_ref().map(|a| a.swap(0, core::sync::atomic::Ordering::Relaxed));
-    if start != [0; 2] {
+    let (mut stand, da) = Stand::laden("zahlenschieber");
+    if start == [0; 2] {
+        s.auspacken(&da);
+    } else {
         for i in 0..16 {
             let potenz = start[i / 8] >> (28 - i % 8 * 4) & 15;
             s.feld[i / 4][i % 4] = if potenz == 0 { 0 } else { 1 << potenz };
@@ -440,38 +534,40 @@ pub fn programm() {
     // Rekord: gespeichert wird er nur bei Spielende, neuem Spiel und
     // Schliessen (nicht nach jedem Zug – schont den Flash)
     let mut rekord = crate::konfig::rekord_zahlenschieber();
-    let rekord_sichern = |s: &Spiel, rekord: u32| {
-        if s.punkte >= rekord && s.punkte > crate::konfig::rekord_zahlenschieber() {
-            crate::konfig::rekord_zahlenschieber_setzen(s.punkte);
+    // Er gilt auch, wenn der Zug dahin zurückgenommen wurde: So steht er da
+    let rekord_sichern = |rekord: u32| {
+        if rekord > crate::konfig::rekord_zahlenschieber() {
+            crate::konfig::rekord_zahlenschieber_setzen(rekord);
         }
     };
     sys::maske(0xC000_0027);
     let mut wisch = Wisch::default();
     let mut neuer_rekord = false;
     // liefert den nächsten Wisch, wenn er während der Bewegung kam
-    let zug = |s: &mut Spiel, r: Richtung, rekord: &mut u32, neuer_rekord: &mut bool, wisch: &mut Wisch| {
+    let mut platte = ui::Hinten::default();
+    let zug = |s: &mut Spiel, r: Richtung, platte: &mut ui::Hinten, rekord: &mut u32, neuer_rekord: &mut bool, wisch: &mut Wisch| {
         let vorher = s.feld;
         let mut naechster = None;
         if s.zug(r) {
             if crate::bewegt() {
-                naechster = zug_zeigen(&vorher, s, r, wisch);
+                naechster = zug_zeigen(&vorher, s, r, platte, wisch);
             }
             ZUEGE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             *rekord = (*rekord).max(s.punkte);
             if s.vorbei() {
-                *neuer_rekord = s.punkte > crate::konfig::rekord_zahlenschieber();
-                rekord_sichern(s, *rekord);
-                zeichnen(s, *rekord, *neuer_rekord);
+                *neuer_rekord = s.punkte >= *rekord && s.punkte > crate::konfig::rekord_zahlenschieber();
+                rekord_sichern(*rekord);
+                zeichnen(s, platte, *rekord, *neuer_rekord);
             } else {
-                stand_zeichnen(s, *rekord);
+                stand_zeichnen(s, platte, *rekord);
             }
             sys::debug_text(&format!("Zahlenschieber: {r:?} → {}", zuletzt()));
         }
         naechster
     };
     loop {
-        match sys::warte_ereignis() {
-            1 => zeichnen(&s, rekord, neuer_rekord),
+        match sys::warte_ereignis_max(100) {
+            1 => zeichnen(&s, &mut platte, rekord, neuer_rekord),
             2 => loop {
                 let c = sys::taste();
                 if c & 0xFF == 1 {
@@ -484,13 +580,14 @@ pub fn programm() {
                     0xB1 => Richtung::Runter,
                     _ => continue,
                 };
-                while let Some(n) = zug(&mut s, r, &mut rekord, &mut neuer_rekord, &mut wisch) {
+                while let Some(n) = zug(&mut s, r, &mut platte, &mut rekord, &mut neuer_rekord, &mut wisch) {
                     r = n;
                 }
             },
             3 => match sys::knopf_id() >> 8 {
                 1 => {
-                    rekord_sichern(&s, rekord);
+                    rekord_sichern(rekord);
+                    stand.sichern(s.packen());
                     return;
                 }
                 K_ZURUECK => {
@@ -498,27 +595,30 @@ pub fn programm() {
                     if s.zurueck() {
                         // die Karte vom Spielende muss weg
                         if vorbei {
-                            zeichnen(&s, rekord, false);
+                            zeichnen(&s, &mut platte, rekord, false);
                         } else {
-                            stand_zeichnen(&s, rekord);
+                            stand_zeichnen(&s, &mut platte, rekord);
                         }
                         sys::debug_text(&format!("Zahlenschieber: zurück → {}", zuletzt()));
                     }
                 }
                 K_NEU => {
-                    rekord_sichern(&s, rekord);
-                    s = Spiel::neu(sys::zeitzaehler() ^ s.punkte.wrapping_mul(2_654_435_761));
-                    zeichnen(&s, rekord, false);
+                    rekord_sichern(rekord);
+                    s.neues(sys::zeitzaehler() ^ s.punkte.wrapping_mul(2_654_435_761));
+                    zeichnen(&s, &mut platte, rekord, false);
                 }
                 _ => {}
             },
             6 => {
                 let mut naechster = wisch.neu();
                 while let Some(r) = naechster {
-                    naechster = zug(&mut s, r, &mut rekord, &mut neuer_rekord, &mut wisch);
+                    naechster = zug(&mut s, r, &mut platte, &mut rekord, &mut neuer_rekord, &mut wisch);
                 }
             }
             _ => {}
+        }
+        if stand.takt(&mut Uhr::default()) {
+            stand.sichern(s.packen());
         }
     }
 }
@@ -539,6 +639,32 @@ mod tests {
     }
 
     use super::*;
+
+    /// Nach „Neues Spiel“ holt „Zurück“ das angefangene, bis ein Zug fällt;
+    /// die Datei hält Spiel und letzten Zug.
+    #[test]
+    fn neues_spiel_und_datei() {
+        let zug = |s: &mut Spiel| [Richtung::Links, Richtung::Hoch, Richtung::Rechts, Richtung::Runter].into_iter().any(|r| s.zug(r));
+        let mut s = Spiel::neu(5);
+        assert!(s.packen().is_empty(), "noch nichts angefangen");
+        for _ in 0..20 {
+            assert!(zug(&mut s));
+        }
+        let (alt, davor) = ((s.feld, s.punkte), s.vorher);
+        s.neues(9);
+        s.neues(10);
+        assert_ne!(s.feld, alt.0);
+        let mut n = Spiel::neu(77);
+        n.auspacken(&s.packen());
+        assert_eq!(((n.feld, n.punkte), n.vorher), (alt, davor), "ein Spiel ohne Zug verdrängt das alte nicht");
+        assert!(s.zurueck());
+        assert_eq!((s.feld, s.punkte), alt);
+        s.neues(9);
+        assert!(zug(&mut s) && s.zurueck());
+        assert_ne!(s.feld, alt.0, "nach dem ersten Zug gilt das neue");
+        n.auspacken(&[1, 2, 3]);
+        assert_eq!(n.feld, alt.0, "damit ist nichts anzufangen");
+    }
 
     fn reihe(v: [u32; 4]) -> ([u32; 4], u32) {
         let mut r = v;

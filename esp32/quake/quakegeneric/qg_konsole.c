@@ -82,6 +82,12 @@ int QG_Modus(void)
     return (int) key_dest + (cls.demoplayback ? 16 : 0);
 }
 
+// Läuft eine eigene Partie (keine Vorführung), und ist der Spieler drin?
+int QG_ImSpiel(void)
+{
+    return sv.active && cls.state == ca_connected && cls.signon == SIGNONS && !cls.demoplayback;
+}
+
 // --- Messwerte (Autopilot) ------------------------------------------------------
 
 extern int hunk_size, hunk_low_used, hunk_high_used;

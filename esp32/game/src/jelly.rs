@@ -43,11 +43,11 @@ const CHERRY_UPRIGHT_COMPLIANCE: f32 = 6e-3;
 /// Wie stark die Bewegungen der Figur als Trägheitskraft durchschlagen
 /// (1 = streng physikalisch; das Spiel springt viel wilder als ein Teller).
 const INERTIA: f32 = 0.3;
-/// Größte Geschwindigkeitsänderung pro Schritt, die durchschlägt (m/s).
+/// Grösste Geschwindigkeitsänderung pro Schritt, die durchschlägt (m/s).
 const MAX_DV: f32 = 10.0;
 /// Anteil der Drehung der Figur, den die Gelatine träge zurückbleibt.
 const SPIN: f32 = 0.35;
-/// Versteifung bei großer Dehnung (siehe `SoftParams::stiffening`).
+/// Versteifung bei grosser Dehnung (siehe `SoftParams::stiffening`).
 const STIFFENING: f32 = 40.0;
 /// Kicheranfall im Stand: Dauer, Abstand der „Hi“s, Wartezeit davor.
 pub const GIGGLE_TIME: f32 = 0.8;
@@ -87,12 +87,12 @@ pub struct PuddingJelly {
 
 impl PuddingJelly {
     /// Baut den Weichkörper zum Pudding-Mesh (`parts` aus den Assets) und
-    /// vergrößert dessen Hüllkugel um den größten Ausschlag.
+    /// vergrössert dessen Hüllkugel um den grössten Ausschlag.
     pub fn new(mesh: &mut Mesh, parts: PuddingParts) -> Self {
         mesh.bounds.radius += 0.5;
         let mut body = SoftBody::new();
         body.params.stiffening = STIFFENING;
-        // Auf dem ESP32-P4 kostet der Weichkörper den Großteil der Simulation;
+        // Auf dem ESP32-P4 kostet der Weichkörper den Grossteil der Simulation;
         // 2 statt 3 Unterschritte wackeln praktisch gleich (gemessen: mittlerer
         // Ausschlag 0,045 statt 0,052), sparen aber ein Drittel.
         #[cfg(target_os = "espidf")]
@@ -198,7 +198,7 @@ impl PuddingJelly {
         );
     }
 
-    /// Kicheranfall im Stand und Watscheln beim Laufen: kleine Stöße, auf die
+    /// Kicheranfall im Stand und Watscheln beim Laufen: kleine Stösse, auf die
     /// die Gelatine mit echtem Nachschwingen antwortet.
     fn giggles(&mut self, p: &Player, dt: f32) {
         let speed = Vec2::new(p.body.vel.x, p.body.vel.z).length();

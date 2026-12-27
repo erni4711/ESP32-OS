@@ -4,8 +4,14 @@ target = "riscv32imafc-esp-espidf"
 [target.riscv32imafc-esp-espidf]
 linker = "ldproxy"
 runner = "espflash flash --monitor --partition-table partitions.csv"
+# save-restore: Register über gemeinsame Routinen sichern, spart Flash
+# zcb: kurze Befehle für Bytes und Halbworte, die der Hauptkern des ESP32-P4 kann
+# (Datenblatt v1.3, 4.1.1.1: Zcb, Zcmp, Zcmt)
+# relax: Der Linker kürzt Aufrufe, deren Ziel näher als 1 MB liegt, von 8 auf
+# 4 Byte. GCC erlaubt ihm das von sich aus, Rust erst mit dieser Angabe; ohne sie
+# blieben 25 515 solche Aufrufe lang (102 KB, gezählt im Abbild vom 25.12.)
 # --wrap: ESP32-OS-Absturzmerker vor dem Panic-Handler (komponenten/esp32os/absturz.c)
-rustflags = ["--cfg", "espidf_time64", "-C", "link-arg=-Wl,--wrap=esp_panic_handler", "-C", "link-arg=-Wl,--wrap=xt_unhandled_exception"]
+rustflags = ["--cfg", "espidf_time64", "-C", "link-arg=-Wl,--wrap=esp_panic_handler", "-C", "link-arg=-Wl,--wrap=xt_unhandled_exception", "-C", "target-feature=+save-restore,+zcb,+relax"]
 
 [unstable]
 build-std = ["std", "panic_abort"]

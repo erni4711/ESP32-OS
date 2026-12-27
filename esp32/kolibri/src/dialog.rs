@@ -8,12 +8,15 @@
 //! eine Datei wählt sie; beim Speichern Eingabefeld (Bildschirmtastatur über
 //! box_lib).
 
+use kern::ordnen::Ordnen;
 use crate::boxlib::{EditBox, edit_box_draw, edit_box_key, edit_box_mouse};
+use crate::orte;
 use crate::ui::{self, Art, Bildlauf, Lage, Schrift, Zeichen};
 use kern::sprache::t as sp;
 use kern::{datei, sys};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use kern::schloss::Mutex;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Modus {
@@ -33,13 +36,24 @@ pub const KNOPF_ELTERN: u32 = 6;
 pub const KNOPF_EINTRAG: u32 = 100;
 
 /// Endungen von Bildern und PDF-Dateien für [`datei_waehlen`].
-pub const BILDER: &[&str] = &["jpg", "jpeg", "png", "gif", "bmp"];
+pub const BILDER: &[&str] = &["jpg", "jpeg", "png", "gif", "bmp", "webp"];
 pub const PDF: &[&str] = &["pdf"];
 
 /// Ordner und Dateien mit einer der `endungen` (leer: alle); dazu, ob
-/// deshalb etwas fehlt.
+/// deshalb etwas fehlt. Zuoberst stehen die Laufwerke; was dem System gehört,
+/// fehlt (im Stil „KolibriOS“ steht alles da wie früher).
 fn eintraege(pfad: &str, endungen: &[&str]) -> (Vec<(String, bool)>, bool) {
+    let alt = kern::thema::oldschool();
+    if pfad == "/" && !alt {
+        return (orte::laufwerke().iter().map(|l| (l[1..].to_string(), true)).collect(), false);
+    }
     let mut v = alle_eintraege(pfad);
+    if !alt {
+        let p = pfad.trim_end_matches('/');
+        v.retain(|(name, _)| !orte::des_systems(&format!("{p}/{name}")));
+        // nach dem Namen, der dasteht
+        v.ordnen_je(|e| (!e.1, kern::ordnen::namen(&gezeigt(p, e))));
+    }
     let n = v.len();
     let passt = |name: &str| name.rsplit_once('.').is_some_and(|(_, e)| endungen.iter().any(|x| e.eq_ignore_ascii_case(x)));
     v.retain(|(name, ordner)| *ordner || endungen.is_empty() || passt(name));
@@ -67,36 +81,21 @@ fn alle_eintraege(pfad: &str) -> Vec<(String, bool)> {
         }
         start += 64;
     }
-    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+    v.ordnen_je(|e| (!e.1, kern::ordnen::namen(&e.0)));
     v
 }
 
-/// Name eines Ordners für die Überschrift; Laufwerke heissen wie im
-/// Dateimanager.
-fn ordnername(pfad: &str) -> &str {
-    match pfad.trim_matches('/') {
-        "" => sp("Device", "Gerät"),
-        "sd0/1" | "sd0" => sp("SD card", "SD-Karte"),
-        "rd/1" | "rd" => sp("Internal", "Intern"),
-        p => p.rsplit('/').next().unwrap_or(p),
-    }
+/// Name eines Eintrags, wie er dasteht: eigene Ordner in der Sprache der
+/// Oberfläche.
+fn gezeigt(pfad: &str, (name, ordner): &(String, bool)) -> String {
+    if *ordner { orte::name(&format!("{}/{name}", pfad.trim_end_matches('/'))).to_string() } else { name.clone() }
 }
 
-/// Weg bis zum Ordner, ohne ihn selbst: „SD-Karte / Fotos“; leer beim
-/// Laufwerk. Andere Orte zeigen ihren Pfad.
-pub fn weg_dorthin(pfad: &str) -> String {
-    let p = pfad.trim_matches('/');
-    let Some((geraet, rest)) = ["sd0/1", "rd/1"].iter().find_map(|g| p.strip_prefix(g).map(|r| (*g, r.trim_matches('/')))) else {
-        return if p.contains('/') { pfad.to_string() } else { String::new() };
-    };
-    match rest.rsplit_once('/') {
-        _ if rest.is_empty() => String::new(),
-        Some((davor, _)) => format!("{} / {}", ordnername(geraet), davor.replace('/', " / ")),
-        None => ordnername(geraet).to_string(),
-    }
-}
-
+/// Ordner darüber; über einem Laufwerk kommt gleich die Liste der Laufwerke.
 fn eltern(p: &str) -> String {
+    if !kern::thema::oldschool() && orte::laufwerke().contains(&p) {
+        return "/".into();
+    }
     let t = datei::normalisieren(p, "/");
     format!("/{}", t[..t.len().saturating_sub(1)].join("/"))
 }
@@ -107,8 +106,8 @@ pub fn zeichen_von(name: &str, ordner: bool) -> Zeichen {
         return Zeichen::Ordner;
     }
     match name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).as_deref() {
-        Some("jpg" | "jpeg" | "png" | "gif" | "bmp") => Zeichen::Bild,
-        Some("mp3" | "wav" | "ogg" | "mid" | "midi") => Zeichen::Note,
+        Some("jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp") => Zeichen::Bild,
+        Some("mp3" | "wav" | "ogg" | "oga" | "mid" | "midi" | "aac" | "m4a" | "m4b") => Zeichen::Note,
         _ => Zeichen::Datei,
     }
 }
@@ -123,8 +122,8 @@ pub trait Vorschau {
     fn bild(&self, pfad: &str) -> Option<&[u16]>;
     /// Es kommt noch etwas: bald [`Self::abholen`].
     fn laedt(&self) -> bool;
-    /// true: Es gibt etwas Neues zu zeigen.
-    fn abholen(&mut self) -> bool;
+    /// Zu diesen Pfaden gibt es jetzt ein Bild.
+    fn abholen(&mut self) -> Vec<String>;
 }
 
 static VORSCHAU: OnceLock<fn() -> Box<dyn Vorschau>> = OnceLock::new();
@@ -154,6 +153,7 @@ pub fn datei_waehlen(endungen: &'static [&'static str], lage: (u32, u32)) -> Opt
     dialog(Modus::Oeffnen, start, "", (420, 300), lage, if kern::thema::oldschool() { &[] } else { endungen })
 }
 
+#[cfg_attr(target_os = "espidf", optimize(size))]
 fn dialog(modus: Modus, start: &str, name: &str, groesse: (u32, u32), lage: (u32, u32), endungen: &'static [&'static str]) -> Option<String> {
     let ergebnis: Arc<Mutex<Option<Option<String>>>> = Arc::new(Mutex::new(None));
     let e2 = ergebnis.clone();
@@ -190,7 +190,94 @@ pub fn feldfarben(feld: &mut EditBox) {
     feld.text_color = 0x3000_0000 | f.text;
 }
 
-fn dialog_lauf(modus: Modus, mut pfad: String, name: String, groesse: (u32, u32), lage: (u32, u32), endungen: &[&str]) -> Option<String> {
+/// Was die Liste zeigt.
+struct Dateiliste {
+    pfad: String,
+    /// Name und ob es ein Ordner ist
+    zeilen: Vec<(String, bool)>,
+    /// Dateien gäbe es, aber keine passenden
+    fehlt: bool,
+    lauf: Bildlauf,
+    /// Bilder zeigen, was darin ist (wie in „Dateien“)
+    klein: Option<Box<dyn Vorschau>>,
+    /// zählt die geöffneten Ordner
+    nr: u32,
+    /// Seit wann der angetippte Ordner zu sehen ist (1/100 s)
+    ab: u32,
+}
+
+impl Dateiliste {
+    fn oeffnen(&mut self, pfad: String, endungen: &[&str]) {
+        let pfad = if kern::thema::oldschool() { pfad } else { orte::einheitlich(&pfad) };
+        (self.zeilen, self.fehlt) = eintraege(&pfad, endungen);
+        (self.pfad, self.lauf, self.nr) = (pfad, Bildlauf::default(), self.nr + 1);
+    }
+
+    fn ganz(&self, name: &str) -> String {
+        format!("{}/{name}", self.pfad.trim_end_matches('/'))
+    }
+
+    /// Als Rollfläche; `b`: Breite des Arbeitsbereichs.
+    fn mit<R>(&mut self, sicht: Lage, b: i32, f: impl FnOnce(&ui::Rollbild<'_>, &mut Bildlauf, &mut dyn FnMut(&ui::Teil)) -> R) -> R {
+        let n = self.zeilen.len() as i32;
+        let r = ui::Rollbild::neu(sicht, n * ZEILE).nr(0, self.nr).zeilen(0, ZEILE).leiste((b - 9, sicht.1 + 4, 4, sicht.3 - 8), 0);
+        let mut lauf = self.lauf;
+        let e = f(&r, &mut lauf, &mut |teil| self.malen(b, teil));
+        self.lauf = lauf;
+        if let Some(mut k) = self.klein.take() {
+            let (von, bis) = r.sichtbar(&lauf);
+            let zeilen = (von / ZEILE).clamp(0, n) as usize..((bis + ZEILE - 1) / ZEILE).clamp(0, n) as usize;
+            let bilder = self.zeilen[zeilen].iter().filter(|e| !e.1 && zeichen_von(&e.0, false) == Zeichen::Bild);
+            let bilder: Vec<String> = bilder.map(|e| self.ganz(&e.0)).collect();
+            GEZEIGT.store(bilder.iter().filter(|p| k.bild(p).is_some()).count() as u32, Relaxed);
+            k.zeigen(bilder);
+            self.klein = Some(k);
+        }
+        e
+    }
+
+    fn malen(&self, b: i32, teil: &ui::Teil) {
+        let f = ui::farben();
+        if self.zeilen.is_empty() {
+            let (titel, satz) = if self.fehlt {
+                (sp("No matching files", "Keine passenden Dateien"), sp("Look in another folder.", "Schau in einem anderen Ordner nach."))
+            } else {
+                (sp("Empty folder", "Leerer Ordner"), sp("There are no files here yet.", "Hier liegen noch keine Dateien."))
+            };
+            ui::leerzustand((6, teil.sicht.1, b - 12, teil.sicht.3), Zeichen::Ordner, titel, satz, false);
+        }
+        for (i, y) in teil.zeilen(self.zeilen.len(), ZEILE) {
+            let (n, ordner) = &self.zeilen[i];
+            let vorschau = self.klein.as_ref().filter(|_| !*ordner).and_then(|k| k.bild(&self.ganz(n)));
+            let zeichen = match n.as_str() {
+                "sd0/1" => Zeichen::Sd,
+                "rd/1" => Zeichen::Chip,
+                n => zeichen_von(n, *ordner),
+            };
+            let n = &kern::glatt::kuerzen_mitte(Schrift::Text, &gezeigt(&self.pfad, &self.zeilen[i]), b - 94);
+            sys::malen(|z| {
+                let cy = y + ZEILE / 2;
+                if let Some(px) = vorschau {
+                    // feiner Rand: Eine weisse Zeichnung hat sonst keinen
+                    const S: i32 = VORSCHAU_SEITE;
+                    ui::z_schleier(z, (24 - S / 2 - 1, cy - S / 2 - 1, S + 2, S + 2), 8, (f.text, 44));
+                    z.bild_rund(24 - S / 2, cy - S / 2, S, px, 7);
+                } else {
+                    ui::z_zeichen(z, 24, cy, 20, zeichen, if *ordner { kern::thema::akzent_text() } else { f.text2 });
+                }
+                ui::z_text(z, 50, cy, b - 94, Schrift::Text, n, f.text);
+                if *ordner {
+                    ui::z_zeichen(z, b - 28, cy, 16, Zeichen::Vor, f.text3);
+                }
+                ui::z_linie(z, f, 50, y + ZEILE - 1, b - 68);
+            });
+            teil.ziel(KNOPF_EINTRAG + i as u32, (teil.sicht.0, y, teil.sicht.2 - 8, ZEILE - 1));
+        }
+    }
+}
+
+#[cfg_attr(target_os = "espidf", optimize(size))]
+fn dialog_lauf(modus: Modus, pfad: String, name: String, groesse: (u32, u32), lage: (u32, u32), endungen: &[&str]) -> Option<String> {
     let (mut w, mut h) = (groesse.0.max(300) as i32, groesse.1.max(240) as i32);
     let mut lage = (lage.0 as i32, lage.1 as i32);
     if !kern::thema::oldschool() {
@@ -234,10 +321,9 @@ fn dialog_lauf(modus: Modus, mut pfad: String, name: String, groesse: (u32, u32)
     crate::boxlib::edit_box_set_text(&mut feld, name.as_bytes());
     // eigene Farben für das Eingabefeld (schon passend zum Design)
     sys::hell_bleiben();
-    let (mut liste, mut fehlt) = eintraege(&pfad, endungen);
-    let mut lauf = Bildlauf::default();
-    // Bilder zeigen, was darin ist (wie in „Dateien“)
-    let mut klein = VORSCHAU.get().filter(|_| !kern::thema::oldschool()).map(|f| f());
+    let klein = VORSCHAU.get().filter(|_| !kern::thema::oldschool()).map(|f| f());
+    let mut l = Dateiliste { pfad: String::new(), zeilen: Vec::new(), fehlt: false, lauf: Bildlauf::default(), klein, nr: 0, ab: 0 };
+    l.oeffnen(pfad, endungen);
     sys::maske(0x27);
     loop {
         let skin = sys::stil(4, 0, 0, &mut []).0 as i32;
@@ -254,13 +340,13 @@ fn dialog_lauf(modus: Modus, mut pfad: String, name: String, groesse: (u32, u32)
         // früher ganze Zeilen, daneben die Knöpfe zum Blättern
         let zeilen = ((hoch - 4 - ALT_ZEILE - fuss) / ALT_ZEILE).max(1);
         let sicht: Lage = if alt { (4, 4 + ALT_ZEILE, b - 50, zeilen * ALT_ZEILE) } else { (6, 46, b - 12, hoch - 46 - fuss) };
-        let zeichnen = |liste: &[(String, bool)], fehlt: bool, lauf: Bildlauf, pfad: &str, feld: &mut EditBox, klein: &mut Option<Box<dyn Vorschau>>| {
+        let zeichnen = |l: &mut Dateiliste, feld: &mut EditBox| {
             let f = ui::farben();
             feldfarben(feld);
             sys::neuzeichnen(1);
             sys::fenster((lage.0 as u32) << 16 | (w - 1) as u32, (lage.1 as u32) << 16 | (h - 1) as u32, 0x33 << 24 | ui::dialoggrund(), 0, Some(titel()));
             if alt {
-                alt_zeichnen(liste, lauf, pfad, sicht, b);
+                alt_zeichnen(&l.zeilen, l.lauf, &l.pfad, sicht, b);
                 if speichern {
                     (feld.left, feld.top) = (5, (hoch - fuss + 5) as u32);
                     edit_box_draw(feld);
@@ -274,55 +360,28 @@ fn dialog_lauf(modus: Modus, mut pfad: String, name: String, groesse: (u32, u32)
                 return;
             }
             ui::seite();
-            let oberst = eltern(pfad) == pfad || pfad.len() <= 1;
-            ui::knopf_mit(KNOPF_ELTERN, (6, 2, 44, 38), if oberst { Art::Aus } else { Art::Normal }, Some(Zeichen::Zurueck), "");
+            let pfad = l.pfad.as_str();
+            // (bei nur einem Laufwerk gibt es darüber nichts zu wählen)
+            let oben = pfad == "/";
+            let oberst = oben || eltern(pfad) == "/" && orte::laufwerke().len() < 2;
+            // rund wie überall sonst; zuoberst blass
+            sys::malen(|z| {
+                if oberst {
+                    ui::z_schleier(z, (10, 3, 36, 36), 18, (f.fuellung.0, f.fuellung.1 / 2));
+                    ui::z_zeichen(z, 28, 21, 20, Zeichen::Zurueck, f.text3);
+                } else {
+                    ui::z_rund(z, f, 28, 21, 18, Zeichen::Zurueck);
+                }
+            });
+            if !oberst {
+                ui::ziel(KNOPF_ELTERN, (4, 0, 48, 43));
+            }
             sys::zurueck_setzen(if oberst { 0 } else { KNOPF_ELTERN });
             // das Ende des Pfads ist das Wichtige
-            let (name, weg) = (ordnername(pfad), weg_dorthin(pfad));
+            let (name, weg) = (orte::name(pfad), orte::weg_dorthin(pfad));
             ui::text(60, if weg.is_empty() { 21 } else { 13 }, b - 70, Schrift::TextFett, name, f.text);
             ui::text(60, 31, b - 70, Schrift::Klein, &weg, f.text2);
-            let kanten = ui::Kanten::merken(sicht, lauf.oben, liste.len() as i32 * ZEILE);
-            let ganz = |n: &str| format!("{}/{n}", pfad.trim_end_matches('/'));
-            if let Some(k) = klein {
-                let bilder = lauf.zeilen(liste.len(), ZEILE, sicht.3).map(|(i, _)| &liste[i]).filter(|e| !e.1 && zeichen_von(&e.0, false) == Zeichen::Bild);
-                k.zeigen(bilder.map(|e| ganz(&e.0)).collect());
-            }
-            let mut gezeigt = 0;
-            sys::malbereich(Some(sicht));
-            for (i, y) in lauf.zeilen(liste.len(), ZEILE, sicht.3) {
-                let (n, ordner) = &liste[i];
-                let vorschau = klein.as_ref().filter(|_| !*ordner).and_then(|k| k.bild(&ganz(n)));
-                gezeigt += u32::from(vorschau.is_some());
-                let n = &kern::glatt::kuerzen_mitte(Schrift::Text, n, b - 84);
-                let y = sicht.1 + y;
-                sys::malen(|z| {
-                    let cy = y + ZEILE / 2;
-                    if let Some(px) = vorschau {
-                        // feiner Rand: Eine weisse Zeichnung hat sonst keinen
-                        const S: i32 = VORSCHAU_SEITE;
-                        ui::z_schleier(z, (24 - S / 2 - 1, cy - S / 2 - 1, S + 2, S + 2), 8, (f.text, 44));
-                        z.bild_rund(24 - S / 2, cy - S / 2, S, px, 7);
-                    } else {
-                        ui::z_zeichen(z, 24, cy, 20, zeichen_von(n, *ordner), if *ordner { kern::thema::akzent_text() } else { f.text2 });
-                    }
-                    ui::z_text(z, 50, cy, b - 84, Schrift::Text, n, f.text);
-                    if *ordner {
-                        ui::z_zeichen(z, b - 28, y + ZEILE / 2, 16, Zeichen::Vor, f.text3);
-                    }
-                    ui::z_linie(z, f, 50, y + ZEILE - 1, b - 68);
-                });
-            }
-            kanten.malen();
-            sys::malbereich(None);
-            GEZEIGT.store(gezeigt, Relaxed);
-            for (i, y) in lauf.zeilen(liste.len(), ZEILE, sicht.3) {
-                ui::ziel_in(KNOPF_EINTRAG + i as u32, (sicht.0, sicht.1 + y, sicht.2 - 8, ZEILE - 1), sicht);
-            }
-            if liste.is_empty() {
-                let text = if fehlt { sp("No matching files here", "Keine passenden Dateien hier") } else { sp("Empty folder", "Leerer Ordner") };
-                ui::mitte(6, sicht.1 + sicht.3 / 2, b - 12, Schrift::Text, text, f.text2);
-            }
-            sys::malen(|z| ui::z_bildlauf(z, f, (b - 9, sicht.1 + 4, 4, sicht.3 - 8), liste.len() as i32 * ZEILE, sicht.3, lauf.oben));
+            l.mit(sicht, b, |r, lauf, malen| r.zeichnen(lauf, malen));
             if modus == Modus::Speichern {
                 feld.top = (hoch - fuss + 8) as u32;
                 feld.left = 10;
@@ -332,20 +391,24 @@ fn dialog_lauf(modus: Modus, mut pfad: String, name: String, groesse: (u32, u32)
             let kb = 124;
             let mut x = b - 8 - kb;
             if modus != Modus::Oeffnen {
-                ui::knopf(KNOPF_OK, (x, by, kb, 40), Art::Haupt, if modus == Modus::Speichern { sp("Save", "Speichern") } else { sp("Select", "Wählen") });
+                // die Liste der Laufwerke ist kein Ordner
+                ui::knopf(KNOPF_OK, (x, by, kb, 40), if oben { Art::Aus } else { Art::Haupt }, if modus == Modus::Speichern { sp("Save", "Speichern") } else { sp("Select", "Wählen") });
                 x -= kb + 8;
             }
             ui::knopf(KNOPF_AB, (x, by, kb, 40), Art::Normal, sp("Cancel", "Abbrechen"));
             sys::neuzeichnen(2);
         };
-        let laedt = klein.as_ref().is_some_and(|k| k.laedt());
+        let laedt = l.klein.as_ref().is_some_and(|k| k.laedt());
         match if laedt { sys::warte_ereignis_max(5) } else { sys::warte_ereignis() } {
             0 => {
-                if klein.as_mut().is_some_and(|k| k.abholen()) {
-                    zeichnen(&liste, fehlt, lauf, &pfad, &mut feld, &mut klein);
+                for p in l.klein.as_mut().map_or(Vec::new(), |k| k.abholen()) {
+                    if let Some(i) = l.zeilen.iter().position(|e| !e.1 && l.ganz(&e.0) == p) {
+                        let y = i as i32 * ZEILE;
+                        l.mit(sicht, b, |r, lauf, malen| r.erneuern(lauf, (y, y + ZEILE), malen));
+                    }
                 }
             }
-            1 => zeichnen(&liste, fehlt, lauf, &pfad, &mut feld, &mut klein),
+            1 => zeichnen(&mut l, &mut feld),
             2 => {
                 let k = sys::taste();
                 if modus == Modus::Speichern {
@@ -356,12 +419,15 @@ fn dialog_lauf(modus: Modus, mut pfad: String, name: String, groesse: (u32, u32)
                 if modus == Modus::Speichern {
                     edit_box_mouse(&mut feld);
                 }
+                if !alt {
+                    l.mit(sicht, b, |r, lauf, malen| r.rollen(lauf, malen));
+                    continue;
+                }
                 // im Stil „KolibriOS“ zeilenweise
-                let s = if alt { sys::maus(7) as i16 as i32 } else { sys::rollen().1 };
-                let inhalt = liste.len() as i32 * zeile_h;
-                let bewegt = if alt { lauf.setzen((lauf.oben / ALT_ZEILE + s.signum() * 3) * ALT_ZEILE, inhalt, sicht.3) } else { lauf.schieben(s, inhalt, sicht.3) };
-                if s != 0 && bewegt {
-                    zeichnen(&liste, fehlt, lauf, &pfad, &mut feld, &mut klein);
+                let s = sys::maus(7) as i16 as i32;
+                let ziel = (l.lauf.oben / ALT_ZEILE + s.signum() * 3) * ALT_ZEILE;
+                if l.lauf.setzen(ziel, l.zeilen.len() as i32 * zeile_h, sicht.3) && s != 0 {
+                    zeichnen(&mut l, &mut feld);
                 }
             }
             3 => {
@@ -370,28 +436,27 @@ fn dialog_lauf(modus: Modus, mut pfad: String, name: String, groesse: (u32, u32)
                     1 | KNOPF_AB => return None,
                     KNOPF_HOCH | KNOPF_RUNTER => {
                         let d = if id == KNOPF_HOCH { -sicht.3 } else { sicht.3 };
-                        let _ = lauf.setzen(lauf.oben + d, liste.len() as i32 * zeile_h, sicht.3);
+                        let _ = l.lauf.setzen(l.lauf.oben + d, l.zeilen.len() as i32 * zeile_h, sicht.3);
                     }
                     KNOPF_OK => {
                         let n = String::from_utf8_lossy(&namenpuffer[..feld.size as usize]).into_owned();
                         return match modus {
-                            Modus::Speichern if !n.is_empty() => Some(format!("{}/{}", pfad.trim_end_matches('/'), n)),
-                            Modus::Ordner => Some(pfad),
+                            Modus::Speichern if !n.is_empty() => Some(l.ganz(&n)),
+                            Modus::Ordner => Some(l.pfad),
                             _ => continue,
                         };
                     }
                     KNOPF_ELTERN => {
-                        pfad = eltern(&pfad);
-                        (liste, fehlt) = eintraege(&pfad, endungen);
-                        lauf = Bildlauf::default();
+                        l.oeffnen(eltern(&l.pfad), endungen);
                     }
-                    id if id >= KNOPF_EINTRAG => {
-                        if let Some((n, ordner)) = liste.get((id - KNOPF_EINTRAG) as usize).cloned() {
-                            let ganz = format!("{}/{}", pfad.trim_end_matches('/'), n);
+                    // (ein Doppeltipp auf einen Ordner meint nicht auch, was
+                    // darin an derselben Stelle liegt)
+                    id if id >= KNOPF_EINTRAG && sys::zeitzaehler().wrapping_sub(l.ab) >= 35 => {
+                        if let Some((n, ordner)) = l.zeilen.get((id - KNOPF_EINTRAG) as usize).cloned() {
+                            let ganz = l.ganz(&n);
                             if ordner {
-                                pfad = ganz;
-                                (liste, fehlt) = eintraege(&pfad, endungen);
-                                lauf = Bildlauf::default();
+                                l.oeffnen(ganz, endungen);
+                                l.ab = sys::zeitzaehler();
                             } else if modus == Modus::Oeffnen {
                                 return Some(ganz);
                             } else if modus == Modus::Speichern {
@@ -401,7 +466,7 @@ fn dialog_lauf(modus: Modus, mut pfad: String, name: String, groesse: (u32, u32)
                     }
                     _ => {}
                 }
-                zeichnen(&liste, fehlt, lauf, &pfad, &mut feld, &mut klein);
+                zeichnen(&mut l, &mut feld);
             }
             _ => {}
         }
@@ -451,9 +516,10 @@ fn km_zeichen(text: &str) -> Option<ui::Zeichen> {
     use ui::Zeichen as Z;
     Some(match text {
         "Open" | "Öffnen" => Z::Start,
-        "Copy" | "Kopieren" => Z::Kopieren,
+        "Copy" | "Kopieren" | "Copy address" | "Adresse kopieren" => Z::Kopieren,
         "Cut" | "Ausschneiden" => Z::Ausschneiden,
         "Paste" | "Einfügen" => Z::Einfuegen,
+        "Select" | "Auswählen" => Z::Haken,
         "Select all" | "Alles markieren" => Z::Vollbild,
         "Rename" | "Umbenennen" => Z::Umbenennen,
         "Restore" | "Wiederherstellen" => Z::Rueckgaengig,
@@ -462,17 +528,29 @@ fn km_zeichen(text: &str) -> Option<ui::Zeichen> {
         "Choose widgets" | "Widgets wählen" => Z::Uhr,
         "Arrange desktop" | "Desktop anordnen" => Z::Gitter,
         "Add to desktop" | "Auf den Desktop" => Z::Plus,
-        "Remove from desktop" | "Vom Desktop nehmen" => Z::Minus,
-        "Ungroup" | "Auflösen" => Z::Vollbild,
+        "Remove from desktop" | "Vom Desktop nehmen" | "Remove widget" | "Widget entfernen" => Z::Minus,
+        "Ungroup" | "Auflösen" => Z::Aufloesen,
         "Take out of the folder" | "Aus dem Ordner nehmen" => Z::Ordner,
         "Bookmarks and history" | "Lesezeichen und Verlauf" => Z::Stern,
         "New tab" | "Neuer Tab" | "New window" | "Neues Fenster" => Z::Plus,
         "Home page" | "Startseite" => Z::Welt,
+        "Zoom 100 %" => Z::Suche,
         "Load with JavaScript" | "Mit JavaScript laden" | "Load without JavaScript" | "Ohne JavaScript laden" => Z::Konsole,
-        "Cancel" | "Abbrechen" | "Close" | "Schliessen" => Z::Zu,
+        "Close" | "Schliessen" => Z::Zu,
         "Delete" | "Löschen" | "Delete permanently" | "Endgültig löschen" | "Remove station" | "Sender entfernen" | "Remove feed" | "Feed entfernen" => Z::Papierkorb,
+        // ein Fenster der Taskleiste nach vorn
+        s if s.starts_with("Show ") || s.ends_with(" anzeigen") => Z::Vollbild,
         _ => return None,
     })
+}
+
+/// Daneben tippen schliesst jedes Menü: Eine Zeile „Abbrechen“ (die letzte)
+/// hat nur der Stil „KolibriOS“ wie früher.
+fn km_zeilen<'a, 'b>(namen: &'a [&'b str]) -> &'a [&'b str] {
+    match namen {
+        [davor @ .., "Cancel" | "Abbrechen"] if !kern::thema::oldschool() => davor,
+        _ => namen,
+    }
 }
 
 /// Platz für die Zeichen: nur, wenn ein Eintrag eines hat.
@@ -483,16 +561,17 @@ fn km_spalte(namen: &[&str]) -> i32 {
 /// Lage des Menüs für einen Klick bei (x, y): (x, y, Breite, Höhe) der Platte
 /// auf dem Bildschirm.
 pub fn kontextmenue_lage(x: i32, y: i32, namen: &[&str]) -> Lage {
+    let namen = km_zeilen(namen);
     let g = sys::bildschirmgroesse();
     let (w, h) = ((g >> 16) as i32 + 1, (g & 0xFFFF) as i32 + 1);
     let b = namen.iter().map(|n| kern::glatt::breite(Schrift::Text, n)).max().unwrap_or(0);
     let mh = namen.len() as i32 * KM_ZEILE + 2 * km_innen();
     if kern::thema::oldschool() {
         let b = (b + 28).clamp(180, 320);
-        return (x.clamp(0, w - b), y.clamp(0, h - mh), b, mh);
+        return (x.min(w - b).max(0), y.min(h - mh).max(0), b, mh);
     }
     let b = b.clamp(110, 260) + 40 + km_spalte(namen);
-    (x.clamp(4, w - b - 4), y.clamp(4, h - mh - 4), b, mh)
+    (x.min(w - b - 4).max(4), y.min(h - mh - 4).max(4), b, mh)
 }
 
 /// Bildschirm-Mitte des Eintrags `i` (Tests, Autopilot).
@@ -506,7 +585,7 @@ pub fn kontextmenue_mitte(x: i32, y: i32, namen: &[&str], i: usize) -> (i32, i32
 /// der obersten Ebene; nutzbar von jedem Programm (Desktop, box_lib).
 pub fn kontextmenue(x: i32, y: i32, eintraege: &[&str]) -> Option<usize> {
     use std::sync::Arc;
-    let namen: Vec<String> = eintraege.iter().map(|s| s.to_string()).collect();
+    let namen: Vec<String> = km_zeilen(eintraege).iter().map(|s| s.to_string()).collect();
     let ergebnis: Arc<Mutex<Option<Option<usize>>>> = Arc::new(Mutex::new(None));
     let e2 = ergebnis.clone();
     if sys::faden(48, Box::new(move || *e2.lock().unwrap_or_else(|e| e.into_inner()) = Some(km_lauf(x, y, &namen)))) < 0 {
@@ -533,19 +612,39 @@ fn km_lauf(x: i32, y: i32, namen: &[String]) -> Option<usize> {
     let fh = (y + mh + rand).min((g & 0xFFFF) as i32 + 1) - fy;
     sys::maske(0x27);
     sys::klappe();
-    // was unter dem Glas liegt
-    let k = if alt { None } else { sys::unterlage(fx, fy, fw, fh, 14) };
+    // was unter dem Glas liegt (nicht ersatzweise der Desktop: Ringsum stünde
+    // sein Bild als Rechteck im Fenster darunter)
+    let k = if alt { None } else { sys::unterlage(fx, fy, fw, fh, 14).filter(|k| !matches!(k, kern::glas::Unterlage::Desktop(_))) };
     let mut gezeigt = false;
+    // (nur gewöhnliche Fenster: Eine Mitteilung stört das Menü nicht)
+    let vorn = || sys::fenster_liste().iter().find(|f| f.aktiv && f.ebene == 0).map(|f| f.pid);
+    let da = [vorn(), kern::eigene_pid()];
     loop {
-        match sys::warte_ereignis() {
+        match sys::warte_ereignis_max(20) {
+            // Ein anderes Fenster kam nach vorn, etwa der Wecker: Der nächste
+            // Tipp gilt dort und nicht mehr dem Menü
+            0 if gezeigt && vorn().is_some_and(|p| !da.contains(&Some(p))) => return None,
             1 => {
                 let f = ui::farben();
                 sys::neuzeichnen(1);
-                sys::fenster((fx as u32) << 16 | (fw - 1) as u32, (fy as u32) << 16 | (fh - 1) as u32, 0x01_000000, 0, None);
                 if !gezeigt {
                     sys::fensterebene(2, u32::MAX, 1);
                 }
+                sys::fenster((fx as u32) << 16 | (fw - 1) as u32, (fy as u32) << 16 | (fh - 1) as u32, 0x01_000000, 0, None);
                 let (ox, oy) = (x - fx, y - fy);
+                if !alt && k.is_none() {
+                    // Speicher zu knapp fürs Glas: den Untergrund wenigstens
+                    // in Streifen holen, sonst stünde die Platte auf einem
+                    // hellen Rechteck
+                    for yy in (0..fh).step_by(16) {
+                        let l = (0, yy, fw, (fh - yy).min(16));
+                        let s = sys::unterlage(fx, fy + yy, fw, l.3, 1);
+                        sys::malen(|z| match &s {
+                            Some(s) => s.einsetzen(z, l, (fx, fy)),
+                            None => z.fuellen565(l.0, l.1, l.2, l.3, kern::grafik::zu565(f.grund)),
+                        });
+                    }
+                }
                 sys::malen(|z| {
                     if alt {
                         // weisse Zeilen mit Kante in einem grauen Rahmen; immer
@@ -560,11 +659,11 @@ fn km_lauf(x: i32, y: i32, namen: &[String]) -> Option<usize> {
                         }
                         return;
                     }
-                    match &k {
-                        Some(k) => k.einsetzen(z, (0, 0, fw, fh), (fx, fy)),
-                        None => z.fuellen565(0, 0, fw, fh, kern::grafik::zu565(f.grund)),
+                    if let Some(k) = k.as_deref() {
+                        k.einsetzen(z, (0, 0, fw, fh), (fx, fy));
                     }
-                    ui::z_glas(z, (ox, oy, b, mh), 18, &f.feld, k.as_ref(), (fx, fy), true);
+                    // Rand weich: gespiegelte Schrift darin sähe wie ein Fehler aus
+                    ui::z_platte(z, (ox, oy, b, mh), 18, &kern::glas::Material { scharf: 0, ..f.feld }, k.as_deref(), (fx, fy));
                     for (i, n) in namen.iter().enumerate() {
                         let yy = oy + innen + i as i32 * KM_ZEILE;
                         let was = km_zeichen(n);
@@ -612,10 +711,17 @@ mod km_tests {
     /// Sprachen; ein fremder Text keines.
     #[test]
     fn zeichen_je_eintrag() {
-        for (en, de) in [("Open", "Öffnen"), ("Cut", "Ausschneiden"), ("Ungroup", "Auflösen"), ("Remove feed", "Feed entfernen"), ("Change wallpaper", "Hintergrund ändern"), ("New tab", "Neuer Tab"), ("Cancel", "Abbrechen")] {
+        for (en, de) in [("Open", "Öffnen"), ("Cut", "Ausschneiden"), ("Ungroup", "Auflösen"), ("Remove feed", "Feed entfernen"), ("Change wallpaper", "Hintergrund ändern"), ("New tab", "Neuer Tab")] {
             assert!(super::km_zeichen(en).is_some() && super::km_zeichen(en) == super::km_zeichen(de), "{en} / {de}");
         }
         assert_eq!(super::km_zeichen("15 minutes before"), None);
+    }
+
+    /// „Abbrechen“ am Ende hat nur der Stil „KolibriOS“ (`oldschool.rs`).
+    #[test]
+    fn ohne_abbrechen() {
+        assert_eq!(super::km_zeilen(&["Öffnen", "Abbrechen"]), ["Öffnen"]);
+        assert_eq!(super::km_zeilen(&["Open", "Close"]), ["Open", "Close"]);
     }
 }
 
@@ -813,19 +919,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn weg_statt_geraetepfad() {
-        assert_eq!(weg_dorthin("/sd0/1"), "");
-        assert_eq!(weg_dorthin("/sys"), "");
-        assert_eq!(weg_dorthin("/sd0/1/Fotos"), sp("SD card", "SD-Karte"));
-        assert_eq!(weg_dorthin("/rd/1/a/b/c"), format!("{} / a / b", sp("Internal", "Intern")));
-        // unbekannte Geräte zeigen ihren Pfad
-        assert_eq!(weg_dorthin("/hd0/1/x"), "/hd0/1/x");
-    }
-
-    #[test]
     fn nur_passende_dateien() {
         let d = std::env::temp_dir().join(format!("dialogfilter_{}", std::process::id()));
         std::fs::create_dir_all(d.join("Ordner")).unwrap();
+        // die Ordner des Systems stehen nicht zur Wahl
+        std::fs::create_dir_all(d.join("settings")).unwrap();
         for n in ["a.JPG", "b.txt", "c.png", "ohne"] {
             std::fs::write(d.join(n), b"x").unwrap();
         }

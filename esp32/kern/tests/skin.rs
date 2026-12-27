@@ -43,8 +43,8 @@ fn zwei() {
 }
 
 static P: &[ProgrammEintrag] = &[
-    ProgrammEintrag { name: "eins", heap_kb: 256, stapel_kb: 128, start: eins },
-    ProgrammEintrag { name: "zwei", heap_kb: 256, stapel_kb: 128, start: zwei },
+    ProgrammEintrag { name: "eins", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: eins },
+    ProgrammEintrag { name: "zwei", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: zwei },
 ];
 
 fn fnv(px: &[u32]) -> u64 {

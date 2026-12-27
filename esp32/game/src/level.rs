@@ -21,7 +21,7 @@
 //! cyl     x y z  r h  seite oben [glatt]      # runde Plattform (Glas, Becher, Dose)
 //! deko    box x y z w d h farbe | deko cyl x y z r h farbe   # ohne Kollision
 //! cocoa   x y z                               # warmer Kakao (gegen Frost)
-//! hotplate x y z r [periode] [phase]          # Herdplatte: glüht im Takt (heiß = schnell schmelzen)
+//! hotplate x y z r [periode] [phase]          # Herdplatte: glüht im Takt (heiss = schnell schmelzen)
 //! crumble x y z  w d h  seite oben            # brüchiges Eis: bricht nach kurzem Stehen weg
 //! cane    x y z h | lolly x y z h farbe | cupcake x y z s | cloud x y z s
 //! hint    x y z r  Text bis zum Zeilenende    # Tipp-Text in der Nähe
@@ -107,7 +107,7 @@ pub enum Def {
     /// Deko-Zylinder ohne Kollision (Unterkante bei `pos.y`).
     PropCyl { pos: Vec3, r: f32, h: f32, color: u32 },
     Cocoa(Vec3),
-    /// Herdplatte (Oberkante bei `pos.y`), heiß in der ersten Hälfte jeder Periode.
+    /// Herdplatte (Oberkante bei `pos.y`), heiss in der ersten Hälfte jeder Periode.
     HotPlate { pos: Vec3, r: f32, period: f32, phase: f32 },
     /// Brüchige Box-Plattform (Oberkante bei `pos.y`).
     Crumble { pos: Vec3, size: Vec3, side: u32, top: u32 },
@@ -148,6 +148,7 @@ pub fn name(i: usize) -> &'static str {
 include!(concat!(env!("OUT_DIR"), "/levels.rs"));
 
 /// Leveltext von Kapitel `i`.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn text(i: usize) -> String {
     crate::packen::eingebaut(GEPACKT[i]).and_then(|v| String::from_utf8(v).ok()).expect("eingebautes Level ist gültig")
 }
@@ -160,7 +161,7 @@ struct Args<'a> {
 impl<'a> Args<'a> {
     fn f(&self, i: usize) -> Result<f32, String> {
         let s = self.parts.get(i).ok_or_else(|| format!("Zeile {}: Wert {} fehlt", self.line, i))?;
-        s.parse::<f32>().map_err(|_| format!("Zeile {}: '{}' ist keine Zahl", self.line, s))
+        crate::zahl::lesen(s).map(|z| z as f32).ok_or_else(|| format!("Zeile {}: '{}' ist keine Zahl", self.line, s))
     }
     fn f_or(&self, i: usize, d: f32) -> Result<f32, String> {
         if i < self.parts.len() { self.f(i) } else { Ok(d) }
@@ -177,6 +178,7 @@ impl<'a> Args<'a> {
     }
 }
 
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn parse(text: &str) -> Result<LevelDef, String> {
     let mut defs = Vec::new();
     for (ln, raw) in text.lines().enumerate() {

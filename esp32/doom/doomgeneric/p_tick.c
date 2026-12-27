@@ -22,6 +22,7 @@
 #include "p_local.h"
 
 #include "doomstat.h"
+#include "zwischenbild.h"
 
 
 int	leveltime;
@@ -125,6 +126,7 @@ void P_Ticker (void)
     int		i;
     
     // run the tic
+    ZB_Steht ();
     if (paused)
 	return;
 		
@@ -137,7 +139,7 @@ void P_Ticker (void)
 	return;
     }
     
-		
+    ZB_Merken ();
     for (i=0 ; i<MAXPLAYERS ; i++)
 	if (playeringame[i])
 	    P_PlayerThink (&players[i]);

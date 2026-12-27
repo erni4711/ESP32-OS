@@ -50,7 +50,7 @@ void	VID_Init (unsigned char *palette)
 {
 	vid.width = vid.conwidth = BASEWIDTH;
 	vid.height = vid.conheight = BASEHEIGHT;
-	// Konsole: höchstens so groß wie der Warp-Puffer (r_main.c), wie in den
+	// Konsole: höchstens so gross wie der Warp-Puffer (r_main.c), wie in den
 	// übrigen WinQuake-Treibern; WARP_* ist 320x240, also volle Auflösung.
 	vid.maxwarpwidth = WARP_WIDTH;
 	vid.maxwarpheight = WARP_HEIGHT;

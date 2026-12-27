@@ -44,10 +44,12 @@ int main()
     puts("Request sended successfully, waiting for response...\n");
 
     char buf[512 + 1];
-    if (recv(sock, buf, 512, MSG_NOFLAG) == -1) {
+    int n = recv(sock, buf, 512, MSG_NOFLAG);
+    if (n == -1) {
         printf("Receive failed, errno = %d\n", errno);
         exit(errno);
     }
+    buf[n] = 0; /* ESP32-OS: fehlte, hinter der Antwort stand Zufall */
 
     printf("Response = %s\n", buf);
 

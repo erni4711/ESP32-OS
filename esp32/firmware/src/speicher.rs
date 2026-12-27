@@ -2,7 +2,9 @@
 //! interne FAT-Partition `daten` (/daten) als `/sys` und `/rd/1`,
 //! microSD-Karte (/sdcard) als `/sd0/1`.
 
+use kern::ordnen::Ordnen;
 use core::ffi::c_char;
+use core::sync::atomic::{AtomicI32, Ordering};
 
 unsafe extern "C" {
     fn esp32os_sd_einbinden(ort: *const c_char, mit_ldo: i32) -> i32;
@@ -33,11 +35,13 @@ pub fn frei_kb(host: &str) -> Option<u64> {
     speicherplatz(std::path::Path::new(host)).map(|(_, f)| f / 1024)
 }
 
+static ERGEBNIS: AtomicI32 = AtomicI32::new(-1);
+static NACHEINANDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Nur die SD-Karte unter `/sdcard` einbinden (auch für Doom/Quake ohne
 /// Kern). 0 = ok, sonst ESP-Fehlercode. Mehrfacher Aufruf schadet nicht.
 pub fn sd_einbinden() -> i32 {
-    use std::sync::atomic::{AtomicI32, Ordering};
-    static ERGEBNIS: AtomicI32 = AtomicI32::new(-1);
+    let _s = NACHEINANDER.lock().unwrap_or_else(|e| e.into_inner());
     let alt = ERGEBNIS.load(Ordering::Relaxed);
     if alt != -1 {
         return alt;
@@ -76,6 +80,26 @@ pub fn sd_einbinden() -> i32 {
     }
     ERGEBNIS.store(r, Ordering::Relaxed);
     r
+}
+
+/// Eine Karte, die erst nach dem Start eingelegt wurde, einhängen (Seite
+/// „Speicher“). Der C6 hängt am zweiten Anschluss desselben SD-Hosts; der
+/// Treiber führt beide getrennt, ein Fehlversuch lässt das WLAN stehen.
+fn karte_nochmal() {
+    use konsole::start::Speicher;
+    karte_abwarten();
+    let _s = NACHEINANDER.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: wie in `sd_einbinden`; keine Karte eingehängt.
+    let r = if ERGEBNIS.load(Ordering::Relaxed) == 0 { 0 } else { unsafe { esp32os_sd_einbinden(c"/sdcard".as_ptr(), 1) } };
+    log::info!("SD-Karte nochmals gesucht: 0x{r:x}");
+    if r == 0 {
+        ERGEBNIS.store(0, Ordering::Relaxed);
+        kern::datei::einhaengen("/sd0/1", "/sdcard");
+        if let Ok(n) = crate::store::Nvs::open() {
+            n.schreiben(SD_DA, &[1]);
+        }
+    }
+    kern::datei::KARTE_SUCHT.store(false, Ordering::Release);
 }
 
 /// NVS-Merker: beim letzten Start war eine SD-Karte eingehängt.
@@ -168,12 +192,55 @@ fn sys_dateien_ablegen() {
 
 pub fn einhaengen() {
     kern::datei::speicher_info_setzen(speicherplatz);
+    kern::datei::karte_suchen_setzen(|| {
+        let _ = crate::hw::spawn_pinned(c"sd", 0, 3, 6 * 1024, karte_nochmal);
+    });
     if crate::daten::einbinden() {
         kern::datei::einhaengen("/sys", "/daten");
         kern::datei::einhaengen("/rd/1", "/daten");
         sys_dateien_ablegen();
     }
+    // War beim letzten Start keine Karte da, wartet niemand auf sie (ohne
+    // Karte dauert es am Waveshare 3 s); steckt doch eine, erscheint sie kurz
+    // nach dem Desktop.
+    use konsole::start::Speicher;
+    if option_env!("ESP32OS_KARTE_TEST").is_some() || crate::store::Nvs::open().is_ok_and(|n| n.lesen(SD_DA).is_some()) {
+        karte_einhaengen();
+    } else {
+        // Erst das WLAN: Ohne Karte antwortet am Waveshare 2,5 s lang niemand,
+        // und so lange müsste es warten
+        KARTE_NACH_WLAN.store(true, core::sync::atomic::Ordering::Release);
+        let _ = crate::hw::spawn_pinned(c"sd", 0, 3, 6 * 1024, || {
+            crate::wlan::abwarten();
+            karte_einhaengen();
+        });
+    }
+}
+
+/// Die Karte wird erst gesucht, wenn das WLAN steht.
+static KARTE_NACH_WLAN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn karte_nach_wlan() -> bool {
+    KARTE_NACH_WLAN.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Der Versuch, die Karte einzuhängen, ist vorbei.
+static KARTE_FERTIG: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Wartet, bis der Versuch vorbei ist: Der C6 hängt am selben SD-Host, beide
+/// dürfen ihn nicht gleichzeitig einrichten.
+pub fn karte_abwarten() {
+    for _ in 0..800 {
+        if KARTE_FERTIG.load(core::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn karte_einhaengen() {
     let r = sd_einbinden();
+    KARTE_FERTIG.store(true, core::sync::atomic::Ordering::Release);
     if r == 0 {
         kern::datei::einhaengen("/sd0/1", "/sdcard");
         log::info!("SD-Karte eingehängt: {} MB als /sd0/1", sd_mb());
@@ -236,7 +303,7 @@ pub fn netsurf_testreste_loeschen() {
     let wurzel = "/daten/netsurf";
     let mut v = Vec::new();
     dateien(wurzel, "", &mut v);
-    v.sort();
+    v.ordnen();
     let summe: u64 = v.iter().map(|e| e.1).sum();
     log::warn!("NetSurf-Testreste – vorher {} Dateien, {summe} Byte: {:?}", v.len(), v.iter().map(|e| e.0.as_str()).collect::<Vec<_>>());
     for (rel, _) in &v {
@@ -277,7 +344,7 @@ pub fn testnotizen_loeschen() {
         return;
     };
     let mut namen: Vec<(String, u64)> = d.flatten().filter_map(|e| Some((e.file_name().to_string_lossy().into_owned(), e.metadata().ok().filter(|m| m.is_file())?.len()))).collect();
-    namen.sort();
+    namen.ordnen();
     log::warn!("Test-Notizen – vorher {} Dateien in {ORDNER}", namen.len());
     for (n, laenge) in &namen {
         let p = format!("{ORDNER}/{n}");
@@ -472,7 +539,7 @@ pub fn sd_testreste_loeschen() {
         let mut v: Vec<String> = std::fs::read_dir(pfad)
             .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
             .unwrap_or_default();
-        v.sort();
+        v.ordnen();
         v
     }
     let wurzel = "/sdcard";
@@ -505,7 +572,7 @@ pub fn daten_liste() {
             return;
         };
         let mut v: Vec<_> = d.flatten().collect();
-        v.sort_by_key(|e| e.file_name());
+        v.ordnen_je(|e| e.file_name());
         for e in v {
             let p = format!("{pfad}/{}", e.file_name().to_string_lossy());
             match e.metadata() {

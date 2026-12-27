@@ -84,7 +84,7 @@ pub fn panel_to_raster(p: (u16, u16), panel_w: u16, panel_h: u16, flip: bool, ra
         y = lh - 1 - y;
     }
     let l = Layout::new(w as usize, h as usize, panel_w as usize, panel_h as usize, flip);
-    let (bw, bh) = (l.scaled(l.w) as i32, l.scaled(l.h) as i32);
+    let (bw, bh) = (l.scaled(l.w) as i32, l.scaled_kurz(l.h) as i32);
     let x = (x - l.margin_long() as i32).clamp(0, bw - 1);
     let y = (y - l.margin_short() as i32).clamp(0, bh - 1);
     ((x * w / bw) as u16, (y * h / bh) as u16)

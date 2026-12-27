@@ -1,29 +1,38 @@
 //! A2: Rechner (Auftrag Abschnitt 5) – Grundrechenarten wie ein
 //! Taschenrechner: Eingabe von links nach rechts („12 × 3,5 =“ → 42),
-//! Komma als Dezimalzeichen, C löscht alles, ← die letzte Ziffer. Grosse
+//! Dezimalzeichen nach der Sprache, C löscht alles, ← die letzte Ziffer. Grosse
 //! Tasten für den Finger; Tasten der Tastatur (Ziffern, + - * /, Komma oder
-//! Punkt, Eingabe, Rücktaste) gehen auch. Über der Zahl steht klein die
+//! Punkt, Eingabe, Rücktaste) gehen auch. Neben der Zahl steht klein die
 //! laufende Rechnung („12 ×“, nach „=“ „12 × 3,5 =“).
 //! Z44: Ein Tipp auf die Anzeige kopiert die Zahl in die Zwischenablage
-//! (oben steht kurz „Kopiert“).
+//! (daneben steht kurz „Kopiert“), ein langer Druck bietet auch „Einfügen“ an.
 
+use crate::shell::LEISTE_H;
 use crate::ui::{self, Lage, Schrift, Zeichen};
+use kern::sprache::t;
 use kern::sys;
 
-// Fenster (Arbeitsbereich-Koordinaten)
-pub const FX: i32 = 168;
-pub const FY: i32 = 2;
-pub const FW: i32 = 304;
-pub const FH: i32 = 308;
-/// Anzeige: Rechnung klein, darunter die Zahl
-pub const ANZEIGE: Lage = (8, 0, 278, 52);
-/// Tastenfeld: erste Taste, Tastengrösse, Abstand – mit dem Abstand treffen
-/// die Finger 70 × 40 px, fünf Reihen passen über die Taskleiste
-pub const TASTEN_X: i32 = 8;
-pub const TASTEN_Y: i32 = 53;
-pub const TASTE_W: i32 = 66;
-pub const TASTE_H: i32 = 36;
-pub const ABSTAND: i32 = 4;
+/// Fenster: so hoch, wie über der Taskleiste Platz ist, mit demselben Rand
+/// wie die anderen Fenster (im Stil „KolibriOS“ wie früher).
+pub fn fensterlage() -> Lage {
+    if kern::thema::oldschool() { (168, 2, 304, 308) } else { (168, 4, 304, kern::fenster::hoehe() - LEISTE_H - 6) }
+}
+
+/// Tastenfeld: Breite mit Abstand, Abstand
+const TASTE_B: i32 = 70;
+const ABSTAND: i32 = 3;
+
+/// Oberkante des Tastenfelds und Höhe einer Reihe samt Abstand: Die Tasten sind
+/// so hoch, wie es geht, mit ihrem Abstand mindestens 42 Punkte.
+fn reihen() -> (i32, i32) {
+    if kern::thema::oldschool() {
+        return (40, 43);
+    }
+    let oben = 42;
+    (oben, (fensterlage().3 - KOPF_UND_RAND - oben) / 5)
+}
+/// Titelleiste und unterer Rand des Fensters
+const KOPF_UND_RAND: i32 = 48 + 5;
 
 /// Tasten in Reihen (Beschriftung, Zeichen)
 pub const TASTEN: [[(&str, char); 4]; 5] = [
@@ -52,7 +61,7 @@ pub struct Rechner {
     /// gespeicherter Wert und ausstehende Rechenart
     wert: f64,
     op: Option<char>,
-    /// Eingabe als Text (Ziffern, Komma, Minus) – leer = Ergebnis zeigen
+    /// Eingabe als Text (Ziffern, Punkt, Minus) – leer = Ergebnis zeigen
     eingabe: String,
     /// angezeigter Wert, wenn keine Eingabe läuft
     anzeige: f64,
@@ -74,16 +83,90 @@ fn zeichen(op: char) -> &'static str {
 }
 
 fn als_zahl(s: &str) -> f64 {
-    s.replace(',', ".").parse().unwrap_or(0.0)
+    kern::zahl::lesen(s).unwrap_or(0.0)
 }
 
-/// Zahl für die Anzeige: höchstens 12 Stellen, Komma, ohne Nullen am Ende.
+/// Dezimalzeichen der Sprache.
+pub fn dezimalzeichen() -> &'static str {
+    t(".", ",")
+}
+
+/// Zahl (mit Punkt, wie gerechnet wird) in der Schreibweise der Sprache.
+pub fn schreibweise(s: &str) -> String {
+    s.replace('.', dezimalzeichen())
+}
+
+/// Zahl am Anfang eines Texts aus der Zwischenablage, wie immer sie dort
+/// steht: „3.5“ und „3,5“, „1,234.56“ und „1.234,56“, „1 234,5“, „−4“,
+/// „5,787e-8“, auch mit einer Einheit dahinter.
+pub fn zahl_lesen(text: &str) -> Option<f64> {
+    let z: Vec<char> = text.trim_start().chars().take(64).collect();
+    let ziffer = |i: usize| z.get(i).is_some_and(char::is_ascii_digit);
+    let mut s = String::new();
+    let mut i = 0;
+    if let Some('-' | '−' | '–' | '+') = z.first() {
+        if z[0] != '+' {
+            s.push('-');
+        }
+        i = 1;
+    }
+    while let Some(&c) = z.get(i) {
+        match c {
+            '0'..='9' | '.' | ',' => s.push(c),
+            // Tausenderzeichen: nur vor drei Ziffern
+            ' ' | '\u{A0}' | '\u{202F}' | '\'' | '’' if ziffer(i + 1) && ziffer(i + 2) && ziffer(i + 3) && !ziffer(i + 4) => {}
+            _ => break,
+        }
+        i += 1;
+    }
+    // Stehen beide da, trennt das hintere die Stellen nach dem Komma; das
+    // andere und jedes, das mehrmals vorkommt, trennt Tausender
+    let zahl = |c: char| s.matches(c).count();
+    let hinten = s.rfind(['.', ',']).map(|i| s.as_bytes()[i] as char);
+    let trenner = hinten.filter(|&c| zahl(c) == 1);
+    if hinten.is_some() && trenner.is_none() && zahl('.') > 0 && zahl(',') > 0 {
+        return None;
+    }
+    let mut roh: String = s.chars().filter(|&c| c.is_ascii_digit() || c == '-' || Some(c) == trenner).map(|c| if c == ',' { '.' } else { c }).collect();
+    if !roh.contains(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    if let Some('e' | 'E') = z.get(i) {
+        let minus = z.get(i + 1) == Some(&'-');
+        let ab = i + 1 + usize::from(minus || z.get(i + 1) == Some(&'+'));
+        let hoch: String = z[ab.min(z.len())..].iter().take_while(|c| c.is_ascii_digit()).collect();
+        if !hoch.is_empty() {
+            roh.push_str(if minus { "e-" } else { "e" });
+            roh.push_str(&hoch);
+        }
+    }
+    kern::zahl::lesen(&roh).filter(|x| x.is_finite())
+}
+
+/// Zahl für die Anzeige: höchstens 12 Stellen, ohne Nullen am Ende.
 pub fn formatieren(x: f64) -> String {
+    schreibweise(&gekuerzt(x))
+}
+
+/// Eingefügte Zahl als Eingabe: ganz, solange sie in die Anzeige passt.
+pub(crate) fn als_eingabe(x: f64) -> String {
+    let s = x.to_string();
+    if s.trim_start_matches('-').len() <= 15 { s } else { gekuerzt(x) }
+}
+
+/// „1e24“ statt „1.000000e24“.
+pub(crate) fn mit_exponent(x: f64, stellen: usize) -> String {
+    let s = format!("{x:.stellen$e}");
+    s.split_once('e').map_or_else(|| s.clone(), |(m, e)| format!("{}e{e}", m.trim_end_matches('0').trim_end_matches('.')))
+}
+
+/// [`formatieren`] mit Punkt, wie gerechnet wird.
+pub(crate) fn gekuerzt(x: f64) -> String {
     if !x.is_finite() {
-        return "Fehler".into();
+        return t("Error", "Fehler").into();
     }
     if x != 0.0 && (x.abs() >= 1e12 || x.abs() < 1e-9) {
-        return format!("{x:.6e}").replace('.', ",");
+        return mit_exponent(x, 6);
     }
     let mut s = format!("{x:.10}");
     if s.contains('.') {
@@ -102,16 +185,16 @@ pub fn formatieren(x: f64) -> String {
             s = s.trim_end_matches('0').trim_end_matches('.').to_string();
         }
     }
-    s.replace('.', ",")
+    s
 }
 
 impl Rechner {
     /// Angezeigter Text.
     pub fn anzeige(&self) -> String {
         if self.fehler {
-            return "Fehler".into();
+            return t("Error", "Fehler").into();
         }
-        if self.eingabe.is_empty() { formatieren(self.anzeige) } else { self.eingabe.clone() }
+        if self.eingabe.is_empty() { formatieren(self.anzeige) } else { schreibweise(&self.eingabe) }
     }
 
     /// Laufende Rechnung für die kleine Zeile links: ausstehende Rechenart
@@ -156,8 +239,16 @@ impl Rechner {
 
     /// Eine Taste (Zeichen aus `TASTEN` oder der Tastatur).
     pub fn taste(&mut self, c: char) {
-        if self.fehler && c != 'C' {
-            return;
+        // eingefügt mit Exponent: Die nächste Ziffer beginnt eine neue Zahl
+        if self.eingabe.contains('e') && matches!(c, '0'..='9' | ',' | '.' | '<') {
+            self.eingabe.clear();
+        }
+        if self.fehler {
+            // nach „Fehler“ fängt die nächste Zahl von vorn an
+            if !matches!(c, '0'..='9' | ',' | '.' | 'C') {
+                return;
+            }
+            *self = Rechner::default();
         }
         self.gerechnet.clear();
         match c {
@@ -180,8 +271,8 @@ impl Rechner {
                 if self.eingabe.is_empty() || self.eingabe == "-" {
                     self.eingabe.push('0');
                 }
-                if !self.eingabe.contains(',') {
-                    self.eingabe.push(',');
+                if !self.eingabe.contains('.') {
+                    self.eingabe.push('.');
                 }
             }
             '+' | '-' | '*' | '/' => {
@@ -195,7 +286,7 @@ impl Rechner {
             }
             '=' => {
                 let vorher = self.op.map(|o| {
-                    let b = if self.eingabe.is_empty() { formatieren(self.anzeige) } else { self.eingabe.clone() };
+                    let b = if self.eingabe.is_empty() { formatieren(self.anzeige) } else { schreibweise(&self.eingabe) };
                     format!("{} {} {b} =", formatieren(self.wert), zeichen(o))
                 });
                 self.rechnen();
@@ -213,7 +304,7 @@ impl Rechner {
                 // Prozent vom gespeicherten Wert (200 + 10 % = 220)
                 let b = if self.eingabe.is_empty() { self.anzeige } else { als_zahl(&self.eingabe) };
                 let p = if matches!(self.op, Some('+') | Some('-')) { self.wert * b / 100.0 } else { b / 100.0 };
-                self.eingabe = formatieren(p);
+                self.eingabe = gekuerzt(p);
                 self.ersetzen = true;
             }
             'n' => {
@@ -240,21 +331,36 @@ impl Rechner {
             _ => {}
         }
     }
+
+    /// Zahl aus der Zwischenablage statt der Eingabe; ohne Zahl darin
+    /// geschieht nichts.
+    pub fn einfuegen(&mut self, text: &str) -> bool {
+        let Some(x) = zahl_lesen(text) else { return false };
+        if self.fehler {
+            *self = Rechner::default();
+        }
+        self.gerechnet.clear();
+        self.ersetzen = false;
+        self.eingabe = als_eingabe(x);
+        true
+    }
 }
 
-/// Lage der Taste `i` (Reihe × 4 + Spalte); im Stil „KolibriOS“ grösser und
-/// enger, wie früher.
+/// Beschriftung einer Taste: Das Dezimalzeichen richtet sich nach der Sprache.
+pub(crate) fn tastentext(name: &'static str) -> &'static str {
+    if name == "," { dezimalzeichen() } else { name }
+}
+
+/// Lage der Taste `i` (Reihe × 4 + Spalte).
 fn taste_lage(i: usize) -> Lage {
     let (si, zi) = ((i % 4) as i32, (i / 4) as i32);
-    if kern::thema::oldschool() {
-        return (TASTEN_X + si * 70, 40 + zi * 43, 67, 40);
-    }
-    (TASTEN_X + si * (TASTE_W + ABSTAND), TASTEN_Y + zi * (TASTE_H + ABSTAND), TASTE_W, TASTE_H)
+    let (oben, reihe) = reihen();
+    (8 + si * TASTE_B, oben + zi * reihe, TASTE_B - ABSTAND, reihe - ABSTAND)
 }
 
-/// Lage der Anzeige.
-fn anzeige_lage() -> Lage {
-    if kern::thema::oldschool() { (8, 3, 278, 34) } else { ANZEIGE }
+/// Lage der Anzeige: Rechnung klein, darunter die Zahl.
+pub fn anzeige_lage() -> Lage {
+    if kern::thema::oldschool() { (8, 3, 278, 34) } else { (8, 0, 278, 40) }
 }
 
 /// Mitte der Taste mit Zeichen `c` (Arbeitsbereich) – für Tests/Autopilot.
@@ -265,8 +371,9 @@ pub fn tastenmitte(c: char) -> Option<(i32, i32)> {
 
 fn zeichnen(r: &Rechner) {
     let f = ui::farben();
+    let (fx, fy, fw, fh) = fensterlage();
     sys::neuzeichnen(1);
-    sys::fenster((FX as u32) << 16 | (FW - 1) as u32, (FY as u32) << 16 | (FH - 1) as u32, 0x33 << 24 | ui::fenstergrund(0xE8EAEE), 0, Some(kern::sprache::t("Calculator", "Rechner")));
+    sys::fenster((fx as u32) << 16 | (fw - 1) as u32, (fy as u32) << 16 | (fh - 1) as u32, 0x33 << 24 | ui::fenstergrund(0xE8EAEE), 0, Some(t("Calculator", "Rechner")));
     ui::seite();
     ui::ziel(K_ANZEIGE, anzeige_lage());
     anzeige_zeichnen(r, None);
@@ -282,36 +389,36 @@ fn zeichnen(r: &Rechner) {
                 _ => 0xFFFFFF,
             };
             ui::alt_knopf(z, l, farbe);
-            ui::z_mitte(z, l.0, l.1 + l.3 / 2, l.2, Schrift::Riesig, beschriftung, if *c == '=' { 0xFFFFFF } else { kern::thema::alt(0x202020) });
+            ui::z_mitte(z, l.0, l.1 + l.3 / 2, l.2, Schrift::Riesig, tastentext(beschriftung), if *c == '=' { 0xFFFFFF } else { kern::thema::alt(0x202020) });
         }
         for (zi, reihe) in TASTEN.iter().enumerate().filter(|_| !alt) {
             for (si, (beschriftung, c)) in reihe.iter().enumerate() {
-                let l = (TASTEN_X + si as i32 * (TASTE_W + ABSTAND), TASTEN_Y + zi as i32 * (TASTE_H + ABSTAND), TASTE_W, TASTE_H);
+                let l = taste_lage(zi * 4 + si);
                 let (cx, cy) = (l.0 + l.2 / 2, l.1 + l.3 / 2);
                 let farbe = match c {
                     '=' => {
-                        ui::z_schleier(z, l, 14, (kern::thema::akzent(), 256));
+                        ui::z_schleier(z, l, ui::KNOPF_R, (kern::thema::akzent(), 256));
                         0xFFFFFF
                     }
                     '+' | '-' | '*' | '/' => {
-                        ui::z_schleier(z, l, 14, (kern::thema::akzent(), if f.dunkel { 84 } else { 36 }));
+                        ui::z_schleier(z, l, ui::KNOPF_R, (kern::thema::akzent(), if f.dunkel { 84 } else { 36 }));
                         // (dunkler: die Taste trägt schon einen Hauch davon)
                         let a = kern::thema::akzent_text();
                         if f.dunkel || kern::thema::oldschool() { a } else { kern::thema::misch(a, f.text, 100) }
                     }
                     'C' | '<' | '%' | 'n' => {
-                        ui::z_schleier(z, l, 14, f.fuellung);
+                        ui::z_schleier(z, l, ui::KNOPF_R, f.fuellung);
                         f.text
                     }
                     _ => {
-                        ui::z_perle(z, l, 14, f.perle);
+                        ui::z_perle(z, l, ui::KNOPF_R, f.perle);
                         f.text
                     }
                 };
                 if *c == '<' {
                     ui::z_zeichen(z, cx, cy, 24, Zeichen::Loeschen, farbe);
                 } else {
-                    ui::z_mitte(z, l.0, cy, l.2, Schrift::Gross, beschriftung, farbe);
+                    ui::z_mitte(z, l.0, cy, l.2, Schrift::Gross, tastentext(beschriftung), farbe);
                 }
             }
         }
@@ -319,8 +426,8 @@ fn zeichnen(r: &Rechner) {
     for i in 0..20 {
         // mit dem Abstand dazwischen
         let (x, y, w, h) = taste_lage(i);
-        let r = if alt { 0 } else { 2 };
-        ui::ziel(K_TASTE + i as u32, (x - r, y - r, w + 2 * r, h + 2 * r));
+        let (r, a) = if alt { (0, 0) } else { (1, ABSTAND) };
+        ui::ziel(K_TASTE + i as u32, (x - r, y - r, w + a, h + a));
     }
     sys::neuzeichnen(2);
 }
@@ -332,8 +439,10 @@ fn anzeige_zeichnen(r: &Rechner, hinweis: Option<&str>) {
     let s = r.anzeige();
     ZULETZT.setzen(&s);
     // (kopiert wird mit dem Bindestrich: so lesen ihn andere Programme)
-    let s = crate::minus(&s);
-    let v = crate::minus(&r.vorgang());
+    // (mit Dreiergruppen nur zum Lesen: „1 234 567“)
+    let gruppen = |s: &str| if kern::thema::oldschool() { s.to_string() } else { crate::umrechner::gruppiert(s) };
+    let s = crate::minus(&gruppen(&s));
+    let v = crate::minus(&r.vorgang().split(' ').map(gruppen).collect::<Vec<_>>().join(" "));
     sys::neuzeichnen(3);
     if kern::thema::oldschool() {
         // weisses Feld: links klein die Rechnung (wenn sie Platz hat), rechts
@@ -354,14 +463,23 @@ fn anzeige_zeichnen(r: &Rechner, hinweis: Option<&str>) {
         sys::neuzeichnen(2);
         return;
     }
-    ui::grund(ANZEIGE);
+    ui::grund(anzeige_lage());
+    let (klein, stil, farbe) = match hinweis {
+        Some(h) => (h, Schrift::TextFett, f.gruen),
+        None => (v.as_str(), Schrift::Text, f.text2),
+    };
+    let breite = |stil, s: &str| kern::glatt::breite(stil, s);
+    // Links die Rechnung, rechts gross die Zahl; haben sie nebeneinander keinen
+    // Platz, steht die Rechnung darüber
+    let daneben = klein.is_empty() || breite(stil, klein) + 12 + breite(Schrift::Riesig, &s) <= w - 16;
+    let zahl = if daneben && breite(Schrift::Riesig, &s) <= w - 16 { Schrift::Riesig } else { Schrift::Gross };
     sys::malen(|z| {
-        match hinweis {
-            Some(h) => ui::z_rechts(z, x + w - 8, y + 9, w - 16, Schrift::KleinFett, h, f.gruen),
-            None => ui::z_rechts(z, x + w - 8, y + 9, w - 16, Schrift::Klein, &v, f.text2),
+        if daneben {
+            ui::z_text(z, x + 8, y + 23, w - 16, stil, klein, farbe);
+        } else {
+            ui::z_rechts(z, x + w - 8, y + 7, w - 16, Schrift::Klein, klein, farbe);
         }
-        let stil = if kern::glatt::breite(Schrift::Riesig, &s) <= w - 16 { Schrift::Riesig } else { Schrift::Gross };
-        ui::z_rechts(z, x + w - 8, y + 34, w - 16, stil, &s, if r.fehler { kern::thema::rot_text() } else { f.text });
+        ui::z_rechts(z, x + w - 8, if daneben { y + 20 } else { y + 27 }, w - 16, zahl, &s, if r.fehler { kern::thema::rot_text() } else { f.text });
     });
     sys::neuzeichnen(2);
 }
@@ -369,9 +487,17 @@ fn anzeige_zeichnen(r: &Rechner, hinweis: Option<&str>) {
 /// Programm „rechner“.
 pub fn programm() {
     let mut r = Rechner::default();
+    let mut lage = fensterlage();
     loop {
         match sys::warte_ereignis() {
-            1 => zeichnen(&r),
+            1 => {
+                // der Stil hat gewechselt, während das Fenster offen ist
+                if lage != fensterlage() {
+                    lage = fensterlage();
+                    sys::fenster_bewegen(lage.0, lage.1, lage.2 - 1, lage.3 - 1);
+                }
+                zeichnen(&r);
+            }
             2 => {
                 loop {
                     let c = sys::taste();
@@ -389,15 +515,28 @@ pub fn programm() {
                 anzeige_zeichnen(&r, None);
             }
             3 => {
-                let id = sys::knopf_id() >> 8;
+                let k = sys::knopf_id();
+                let (id, lang) = (k >> 8, k & 2 != 0);
                 if id == 1 {
                     return;
                 }
-                if id == K_ANZEIGE && !r.fehler {
+                let tun = match id {
+                    K_ANZEIGE if lang => {
+                        let m = sys::maus(0);
+                        kolibri::dialog::kontextmenue((m >> 16) as i32, (m & 0xFFFF) as i32, &[t("Copy", "Kopieren"), t("Paste", "Einfügen")])
+                    }
+                    K_ANZEIGE => Some(0),
+                    _ => None,
+                };
+                if tun == Some(0) && !r.fehler {
                     let s = r.anzeige();
                     sys::ablage_text_setzen(&s);
                     sys::debug_text(&format!("Rechner: kopiert {s}"));
-                    anzeige_zeichnen(&r, Some(kern::sprache::t("Copied", "Kopiert")));
+                    anzeige_zeichnen(&r, Some(t("Copied", "Kopiert")));
+                }
+                if tun == Some(1) {
+                    let da = sys::ablage_text().is_some_and(|s| r.einfuegen(&s));
+                    anzeige_zeichnen(&r, (!da).then(|| t("No number copied", "Keine Zahl kopiert")));
                 }
                 if let Some(i) = id.checked_sub(K_TASTE).filter(|&i| i < 20) {
                     let c = TASTEN[i as usize / 4][i as usize % 4].1;
@@ -411,6 +550,13 @@ pub fn programm() {
     }
 }
 
+/// Die Sprache gilt für den ganzen Prozess, Tests stellen sie nebeneinander
+/// um: Verglichen wird darum immer mit Komma.
+#[cfg(test)]
+pub(crate) fn komma(s: &str) -> String {
+    s.replace('.', ",")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,7 +566,34 @@ mod tests {
         for c in tasten.chars() {
             r.taste(c);
         }
-        r.anzeige()
+        komma(&r.anzeige())
+    }
+
+    #[test]
+    fn dezimalzeichen_beim_einfuegen() {
+        let lies = |s: &str| zahl_lesen(s).map(als_eingabe).unwrap_or_default();
+        for (text, soll) in [
+            ("3.5", "3.5"), ("3,5", "3.5"), ("-12,25", "-12.25"), ("−4", "-4"), ("+7", "7"),
+            ("1,234.56", "1234.56"), ("1.234,56", "1234.56"), ("1.234.567", "1234567"), ("1'234.5", "1234.5"),
+            ("1\u{202F}234,5", "1234.5"), ("12 345,5 kg", "12345.5"), ("12.5 kg", "12.5"), ("  42\n", "42"), ("12 5", "12"),
+            ("5,78704e-8", "0.0000000578704"), ("2e-12", "0.000000000002"), ("2e-20", "2e-20"), ("2e3", "2000"), ("3 em", "3"), (",5", "0.5"),
+            ("", ""), ("kg", ""), ("-", ""), (".", ""), ("1.2,3,4", ""),
+        ] {
+            assert_eq!(lies(text), soll, "{text:?}");
+        }
+        let mut r = Rechner::default();
+        "2*".chars().for_each(|c| r.taste(c));
+        assert!(r.einfuegen("1.234,5") && !r.einfuegen("nichts"));
+        r.taste('=');
+        assert_eq!(komma(&r.anzeige()), "2469");
+        assert!(r.einfuegen("0.5"));
+        "5+1.5=".chars().for_each(|c| r.taste(c));
+        assert_eq!(komma(&r.anzeige()), "2,05", "Punkt und Komma gelten beim Tippen");
+        r.taste('C');
+        assert!(r.einfuegen("2e-20"));
+        assert_eq!((gekuerzt(1e24), gekuerzt(-2.39198e12), gekuerzt(2e-20)), ("1e24".into(), "-2.39198e12".into(), "2e-20".into()));
+        r.taste('7');
+        assert_eq!(r.anzeige(), "7", "an einen Exponenten hängt sich nichts an");
     }
 
     /// Laufende Rechnung in der kleinen Zeile.
@@ -436,7 +609,7 @@ mod tests {
         }
         assert_eq!(r.vorgang(), "12 ×", "während der zweiten Zahl");
         r.taste('=');
-        assert_eq!((r.anzeige().as_str(), r.vorgang().as_str()), ("42", "12 × 3,5 ="));
+        assert_eq!((r.anzeige().as_str(), komma(&r.vorgang()).as_str()), ("42", "12 × 3,5 ="));
         r.taste('5');
         assert_eq!(r.vorgang(), "", "neue Zahl: Rechnung weg");
         let mut r = Rechner::default();
@@ -458,7 +631,7 @@ mod tests {
         assert_eq!(rechne("10/4="), "2,5");
         assert_eq!(rechne("0,1+0,2="), "0,3");
         assert_eq!(rechne("5-8="), "-3");
-        assert_eq!(rechne("7/0="), "Fehler");
+        assert!(["Error", "Fehler"].contains(&rechne("7/0=").as_str()));
         assert_eq!(rechne("7/0=C"), "0");
         assert_eq!(rechne("200+10%="), "220");
         assert_eq!(rechne("123<"), "12");

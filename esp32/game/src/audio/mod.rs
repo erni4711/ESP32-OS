@@ -448,7 +448,7 @@ impl Voice {
                 self.noise_acc += f * INV_SR;
                 while self.noise_acc >= 1.0 {
                     self.noise_acc -= 1.0;
-                    // 32-Bit-Xorshift: weißes Rauschen in [-1, 1).
+                    // 32-Bit-Xorshift: weisses Rauschen in [-1, 1).
                     let mut x = self.noise;
                     x ^= x << 13;
                     x ^= x >> 17;

@@ -24,6 +24,8 @@
 //! Flash-Zugriff über [`Flash`] – der PC-Test schaltet nach jeder
 //! Teiloperation den Strom ab.
 
+use crate::ordnen::Ordnen;
+
 /// Grösse eines Sektors.
 pub const SEKTOR: usize = 4096;
 const SATZ: usize = 32;
@@ -186,7 +188,7 @@ impl Journal {
         }
         let alle: Vec<(usize, Eintrag)> = p.chunks_exact(SATZ).enumerate().filter_map(|(i, s)| Some((i, Eintrag::lesen(s, self.plaetze)?))).collect();
         let mut offen: Vec<&(usize, Eintrag)> = alle.iter().filter(|(_, e)| e.offen).collect();
-        offen.sort_unstable_by_key(|(_, e)| e.nummer);
+        offen.ordnen_je(|(_, e)| e.nummer);
         let mut d = vec![0u8; SEKTOR];
         for (i, e) in offen {
             // Dasselbe Ziel wurde danach noch einmal geschrieben (auch wenn

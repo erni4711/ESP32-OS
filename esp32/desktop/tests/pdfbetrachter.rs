@@ -6,7 +6,7 @@
 
 use desktop::bildbetrachter::SPALTE;
 use desktop::gesten::Gesten;
-use desktop::pdfbetrachter::{K_GROSS, K_KLEIN, K_WEITER, K_ZURUECK, stand};
+use desktop::pdfbetrachter::{K_GROSS, K_KLEIN, K_SEITE, K_WEITER, K_ZURUECK, stand};
 use kern::{KernAlloc, sys};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -24,7 +24,7 @@ fn zeigt(was: &str) -> bool {
 fn titel(name: &str) -> String {
     sys::fenster_liste()
         .into_iter()
-        .find(|f| f.titel.starts_with("PDF Viewer") && f.titel.contains(name))
+        .find(|f| f.titel.starts_with(name))
         .map(|f| f.titel)
         .unwrap_or_default()
 }
@@ -75,6 +75,16 @@ impl Finger {
         self.schritt(80, [Some((x, y)), None]);
         self.los();
     }
+    /// Zweimal kurz nacheinander.
+    fn doppelt(&mut self, x: i32, y: i32) {
+        for _ in 0..2 {
+            self.schritt(100, [Some((x, y)), None]);
+            self.schritt(60, [Some((x, y)), None]);
+            self.schritt(30, [None, None]);
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        self.los();
+    }
     fn knopf(&mut self, id: u32) {
         let (x, y) = desktop::ui::knopf_holen("pdfbetrachter", id).expect("Knopf");
         self.tippen(x, y);
@@ -100,6 +110,25 @@ fn anteil(px: &[u32], (x0, y0, x1, y1): (usize, usize, usize, usize), passt: imp
         }
     }
     n as f32 / ((x1 - x0) * (y1 - y0)) as f32
+}
+
+/// PDF-Datei aus ihren Objekten (das erste ist der Katalog).
+fn pdf_aus(objekte: &[Vec<u8>]) -> Vec<u8> {
+    let mut d = b"%PDF-1.4\n".to_vec();
+    let mut orte = Vec::new();
+    for (i, o) in objekte.iter().enumerate() {
+        orte.push(d.len());
+        d.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        d.extend_from_slice(o);
+        d.extend_from_slice(b"\nendobj\n");
+    }
+    let (x, n) = (d.len(), objekte.len() + 1);
+    d.extend_from_slice(format!("xref\n0 {n}\n0000000000 65535 f \n").as_bytes());
+    for o in &orte {
+        d.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    d.extend_from_slice(format!("trailer\n<< /Size {n} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n").as_bytes());
+    d
 }
 
 #[test]
@@ -166,6 +195,14 @@ fn pdf_per_touch() {
     // Knopf „<“ zurück auf Seite 2
     f.knopf(K_ZURUECK);
     bis(|| zeigt("2/3"), "Knopf zurück", "bericht");
+    // zweimal tippen: wieder die ganze Breite, dann heran
+    f.doppelt(mx, my);
+    bis(|| zeigt("2/3 100%"), "zweimal getippt: ganze Breite", "bericht");
+    f.doppelt(mx, my);
+    // (doppelt so gross, wenn der Speicher reicht)
+    bis(|| zeigt("2/3") && !zeigt("100%"), "zweimal getippt: heran", "bericht");
+    f.doppelt(mx, my);
+    bis(|| zeigt("2/3 100%"), "und zurück", "bericht");
 
     // matplotlib-Diagramm: Balken in den Farben aus der Datei
     assert!(kern::datei::starten("/sys/pdfbetrachter", "/sd0/1/diagramm.pdf") > 0);
@@ -183,7 +220,7 @@ fn pdf_per_touch() {
     foto("z1_pdf_kaputt");
 
     // Datei über 4 MB (Y4): blockweise gelesen, Seite 1 wie oben
-    let tmp = std::env::temp_dir().join("esp32os_z1_test");
+    let tmp = std::env::temp_dir().join(format!("esp32os_z1_test_{}", std::process::id()));
     std::fs::create_dir_all(&tmp).unwrap();
     // inkrementelles Update: 4 MB Kommentar, Querverweis mit /Prev
     let bericht = std::fs::read(pdf.join("bericht.pdf")).unwrap();
@@ -224,21 +261,7 @@ startxref
         [format!("<< /Length {} >>\nstream\n", inhalt.len()).as_bytes(), &inhalt[..], b"\nendstream"].concat(),
         [format!("<< /Type /XObject /Subtype /Form /BBox [0 0 595 842] /Length {} >>\nstream\n", form.len()).as_bytes(), &form[..], b"\nendstream"].concat(),
     ];
-    let mut d = b"%PDF-1.4\n".to_vec();
-    let mut orte = Vec::new();
-    for (i, o) in objekte.iter().enumerate() {
-        orte.push(d.len());
-        d.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
-        d.extend_from_slice(o);
-        d.extend_from_slice(b"\nendobj\n");
-    }
-    let x = d.len();
-    d.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
-    for o in &orte {
-        d.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
-    }
-    d.extend_from_slice(format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n").as_bytes());
-    std::fs::write(tmp.join("bombe.pdf"), &d).unwrap();
+    std::fs::write(tmp.join("bombe.pdf"), pdf_aus(&objekte)).unwrap();
     assert!(kern::datei::starten("/sys/pdfbetrachter", "/rd/1/bombe.pdf") > 0);
     bis(|| zeigt("1/1 100% incomplete bombe.pdf") && titel("bombe").contains("incomplete"), "gekürzte Seite", "bombe");
     let gek = foto("z20_pdf_gekuerzt");
@@ -261,5 +284,76 @@ startxref
     f.knopf(K_KLEIN);
     bis(|| stand() != grenze && zeigt("incomplete bombe.pdf"), "Zoom − von der Grenze", "bombe");
     assert!(desktop::pdfbetrachter::GEZEICHNET.load(std::sync::atomic::Ordering::Relaxed) > gezeichnet);
+
+    // Querformat, auch als gedrehtes Hochformat: Bei 100 % ist die Seite so
+    // breit wie das Fenster, der linke (rot) und der rechte Rand (blau) sind da
+    for (name, kasten, drehen) in [("quer", "842 595", ""), ("gedreht", "595 842", "/Rotate 90")] {
+        // (gedreht liegt links, was unten ist)
+        let inhalt = if drehen.is_empty() { "1 0 0 rg 0 0 40 595 re f 0 0 1 rg 802 0 40 595 re f" } else { "1 0 0 rg 0 0 595 40 re f 0 0 1 rg 0 802 595 40 re f" };
+        let datei = pdf_aus(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            format!("<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 {kasten}] >>").into_bytes(),
+            format!("<< /Type /Page /Parent 2 0 R /Contents 4 0 R {drehen} >>").into_bytes(),
+            format!("<< /Length {} >>\nstream\n{inhalt}\nendstream", inhalt.len()).into_bytes(),
+        ]);
+        std::fs::write(tmp.join(format!("{name}.pdf")), datei).unwrap();
+        assert!(kern::datei::starten("/sys/pdfbetrachter", &format!("/rd/1/{name}.pdf")) > 0);
+        bis(|| zeigt(&format!("1/1 100% {name}.pdf")), "Querformat", name);
+        let px = foto(&format!("pdf_{name}"));
+        assert!(anteil(&px, (12, 60, 28, 280), |r, g, b| r > 200 && g < 60 && b < 60) > 0.95, "{name}: linker Rand");
+        assert!(anteil(&px, (breit - 20, 60, breit - 4, 280), |r, g, b| b > 200 && r < 60 && g < 60) > 0.95, "{name}: rechter Rand");
+    }
+
+    // Tipp auf die Seitenzahl: Seite wählen; beim nächsten Öffnen geht es
+    // dort weiter
+    let alle_zu = || {
+        kern::liste().iter().filter(|p| p.name == "pdfbetrachter").for_each(|p| {
+            kern::beende(p.pid);
+        });
+        bis(|| kern::liste().iter().all(|p| p.name != "pdfbetrachter" || p.endet), "alle zu", "");
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    alle_zu();
+    std::fs::create_dir_all(tmp.join("settings")).unwrap();
+    kern::datei::einhaengen("/sys", &tmp);
+    let oeffnen = |name: &str| assert!(kern::datei::starten("/sys/pdfbetrachter", &format!("/sd0/1/{name}")) > 0);
+    oeffnen("bericht.pdf");
+    bis(|| zeigt("1/3 100% bericht.pdf"), "vorn", "bericht");
+    foto("pdf_seitenzahl");
+    f.knopf(K_SEITE);
+    let dialog = || sys::fenster_liste().iter().any(|w| w.titel == "Go to page (1–3)");
+    bis(dialog, "Dialog", "");
+    std::thread::sleep(Duration::from_millis(300));
+    // (die jetzige Seite ist markiert: Tippen ersetzt sie; „9“ gibt es nicht)
+    let tippen = |s: &str| s.bytes().for_each(|c| sys::eingabe::taste(u32::from(c) << 8));
+    tippen("9");
+    foto("pdf_seite_waehlen");
+    tippen("\r");
+    bis(|| zeigt("3/3 100% bericht.pdf"), "letzte Seite", "bericht");
+    f.knopf(K_ZURUECK);
+    bis(|| zeigt("2/3"), "Seite 2", "bericht");
+    let merke = || std::fs::read_to_string(tmp.join("settings/pdfseiten.txt")).unwrap_or_default();
+    assert_eq!(merke(), "", "noch wird geblättert");
+    // (Kreuz oben rechts)
+    f.tippen(608, 24);
+    bis(|| merke().starts_with("1 ") && merke().ends_with("/sd0/1/bericht.pdf\n"), "gemerkt", "");
+    std::thread::sleep(Duration::from_millis(300));
+    oeffnen("diagramm.pdf");
+    bis(|| zeigt("1/1 100% diagramm.pdf"), "eine andere beginnt vorn", "diagramm");
+    alle_zu();
+    oeffnen("bericht.pdf");
+    bis(|| zeigt("2/3 100% bericht.pdf"), "dort weiter", "bericht");
+    // Strom weg mitten im Ersetzen: Die Liste liegt noch in „…~“
+    alle_zu();
+    let liste = tmp.join("settings/pdfseiten.txt");
+    std::fs::rename(&liste, tmp.join("settings/pdfseiten.txt~")).unwrap();
+    oeffnen("bericht.pdf");
+    bis(|| zeigt("2/3 100% bericht.pdf"), "nach dem Stromausfall dort weiter", "bericht");
+    assert!(liste.exists() && !tmp.join("settings/pdfseiten.txt~").exists());
+    // wieder vorn: Die Zeile verschwindet
+    f.knopf(K_ZURUECK);
+    bis(|| zeigt("1/3"), "Seite 1", "bericht");
+    f.tippen(608, 24);
+    bis(|| merke().is_empty(), "nichts mehr zu merken", "");
     std::fs::remove_dir_all(&tmp).ok();
 }

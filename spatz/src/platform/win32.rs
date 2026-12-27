@@ -280,7 +280,7 @@ pub fn process_memory() -> Option<(usize, usize)> {
     }
 }
 
-/// Schließt das Konsolenfenster, falls es nur für dieses Programm erzeugt
+/// Schliesst das Konsolenfenster, falls es nur für dieses Programm erzeugt
 /// wurde (Start per Doppelklick). Aus einem Terminal gestartet bleibt die
 /// Konsole erhalten.
 pub fn detach_own_console() {
@@ -442,8 +442,8 @@ pub struct Win32Window {
 }
 
 impl Win32Window {
-    /// Öffnet ein Fenster für einen Framebuffer der Größe `fb_w`×`fb_h`.
-    /// `scale = None` wählt den größten ganzzahligen Faktor, der auf den
+    /// Öffnet ein Fenster für einen Framebuffer der Grösse `fb_w`×`fb_h`.
+    /// `scale = None` wählt den grössten ganzzahligen Faktor, der auf den
     /// Bildschirm passt.
     pub fn new(title: &str, fb_w: usize, fb_h: usize, scale: Option<u32>) -> Result<Self, String> {
         let class = wide("SpatzEngineWindow");
@@ -631,7 +631,7 @@ impl Platform for Win32Window {
     fn present(&mut self, fb: &Framebuffer) {
         let mut rc = RECT::default();
         // SAFETY: Fenster und DC leben so lange wie `self`; Pixelpuffer ist
-        // `width*height` u32 groß und passt zur BITMAPINFO.
+        // `width*height` u32 gross und passt zur BITMAPINFO.
         unsafe {
             GetClientRect(self.hwnd, &mut rc);
             let (cw, ch) = (rc.right - rc.left, rc.bottom - rc.top);
@@ -759,7 +759,7 @@ pub struct OffscreenBlit {
 }
 
 impl OffscreenBlit {
-    /// Legt ein unsichtbares Ziel der Größe `w`×`h` an.
+    /// Legt ein unsichtbares Ziel der Grösse `w`×`h` an.
     pub fn new(w: usize, h: usize) -> Option<Self> {
         let bmi_dst = bitmap_info(w as i32, h as i32);
         // SAFETY: Speicher-DC ohne Fenster; Rückgaben werden geprüft.
@@ -780,7 +780,7 @@ impl OffscreenBlit {
         }
     }
 
-    /// Skaliert den Framebuffer wie im Fenster auf die volle Zielgröße.
+    /// Skaliert den Framebuffer wie im Fenster auf die volle Zielgrösse.
     pub fn blit(&mut self, fb: &Framebuffer) {
         self.bmi.bmiHeader.biWidth = fb.width() as i32;
         self.bmi.bmiHeader.biHeight = -(fb.height() as i32);

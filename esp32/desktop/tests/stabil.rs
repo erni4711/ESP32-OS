@@ -20,8 +20,6 @@ static A: KernAlloc = KernAlloc;
 
 /// Startknopf der Taskleiste.
 const START: (i32, i32) = (40, 340);
-/// Programme ohne eigenes Fenster (Ausgabe nur im Protokoll).
-const OHNE_FENSTER: &[&str] = &["http_tcp_demo", "netz_laden"];
 /// Runden des Dauertests M4 (≥ 60 min, `dauertest_autopilot.txt`).
 const RUNDEN_DAUER: usize = 10;
 /// Runden für den Board-Lauf (je Runde etwa 6½ min → 38 min).
@@ -77,7 +75,9 @@ impl Lauf {
     /// Board-Wartezeit; am PC kürzer (Programme starten schneller).
     fn warte(&mut self, board_ms: u64) {
         self.schritte.push(Schritt::Warte(board_ms));
-        std::thread::sleep(Duration::from_millis((board_ms / 4).clamp(250, 2500)));
+        let ms = (board_ms / 4).clamp(250, 2500);
+        self.t += ms;
+        std::thread::sleep(Duration::from_millis(ms));
     }
 }
 
@@ -117,14 +117,7 @@ fn programm(l: &mut Lauf, ordner: &str, programm: &str) {
     let neu: Vec<(usize, String)> = fenster_slots().into_iter().filter(|f| !vorher.contains(f)).collect();
     // das Programmfenster (die Bildschirmtastatur kann mit erscheinen)
     let Some((slot, titel)) = neu.iter().rev().find(|(s, t)| !t.starts_with('@') && kreuz_und_titel(*s).is_some()).cloned() else {
-        // Programme ohne Fenster (Netzwerk-Test, Download-Test: schreiben
-        // nur ins Protokoll und enden): kein Absturz, nichts offen
-        assert!(OHNE_FENSTER.contains(&programm), "{programm}: kein neues Fenster mit Kreuz (neu {neu:?})");
-        let a = abstuerze();
-        assert!(a.is_empty(), "{programm}: Abstürze {a:?}");
-        // das Menü hat sich beim Start geschlossen
-        l.warte(1500);
-        return;
+        panic!("{programm}: kein neues Fenster mit Kreuz (neu {neu:?})");
     };
     let (kreuz, titelpunkt, rect) = kreuz_und_titel(slot).unwrap_or_else(|| panic!("{programm} ({titel}): kein Kreuz"));
     // bedienen: Titelleiste ziehen und zurück (Neuzeichnen, Verschieben)
@@ -184,7 +177,7 @@ fn menue_auf_zu(l: &mut Lauf, n: usize) {
         // Desktop-Symbole – am Board traf die „freie Stelle“ ein Symbol)
         l.tipp(START.0, START.1);
         l.warte(800);
-        assert_eq!(fenster_slots().len(), vorher, "Menü schliesst nicht");
+        assert_eq!(fenster_slots().len(), vorher, "Menü schliesst nicht: {:?}", fenster_slots());
     }
 }
 

@@ -6,9 +6,22 @@
 //! Funktion 4 (Text) und 47 (Zahl) zeichnen über einen Rechteck-Rückruf, damit
 //! dieselbe Logik ins Fenster und in Nutzerpuffer (32 bpp) schreiben kann.
 
-static FONT1: &[u8; 2304] = include_bytes!("../daten/char.mt");
-static UNI: &[u8; 22704] = include_bytes!("../daten/charUni.mt");
+/// Beide hintereinander (`werkzeuge/packen.py`): gepackt 7 statt 25 KB.
+static GEPACKT: &[u8] = include_bytes!("../daten/raster.z");
+/// So viele Bytes hat die kleine Schrift, dahinter liegt die grosse.
+const KLEIN: usize = 256 * 9;
 const UNI_ANZ: u32 = 1419;
+
+/// `n` Zeilen ab `ab`; leer, wenn beim ersten Mal der Speicher fehlte.
+fn zeilen(ab: usize, n: usize) -> &'static [u8] {
+    static DATEN: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    static LEER: [u8; 16] = [0; 16];
+    let da = DATEN.get().or_else(|| {
+        let d = crate::prozess::kern_abschnitt(|| crate::dicht::eingebaut(GEPACKT))?;
+        Some(DATEN.get_or_init(|| d))
+    });
+    da.and_then(|d| d.get(ab..ab + n)).unwrap_or(&LEER[..n])
+}
 
 pub(crate) static CP866: [u16; 128] = [
     0x0410, 0x0411, 0x0412, 0x0413, 0x0414, 0x0415, 0x0416, 0x0417, 0x0418, 0x0419, 0x041A, 0x041B, 0x041C, 0x041D, 0x041E, 0x041F,
@@ -133,17 +146,31 @@ pub fn glyphe_klein(b: u8) -> [u8; 9] {
     g
 }
 
+/// „€“ (steht auf der Bildschirmtastatur) und „…“ fehlen der Schrift.
+static EURO: [u8; 16] = [0, 0, 0, 0x38, 0x44, 0x02, 0x1F, 0x02, 0x0F, 0x02, 0x44, 0x38, 0, 0, 0, 0];
+static AUSLASSUNG: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x49, 0x49, 0, 0, 0, 0];
+
 /// Glyph-Zeilen eines Zeichens (nach `zeichen`).
 fn glyph(c: u32, k: Kodierung) -> &'static [u8] {
     match k {
         Kodierung::Cp866Klein => {
-            let o = (c as usize & 0xFF) * 9;
-            &FONT1[o..o + 9]
+            zeilen((c as usize & 0xFF) * 9, 9)
         }
         _ => {
-            let u = if k == Kodierung::Cp866 { cp866_zu_uni(c as u8) } else { c };
+            let u = match if k == Kodierung::Cp866 { cp866_zu_uni(c as u8) } else { c } {
+                // Gedankenstriche und Minus fehlen der Schrift: Bindestrich
+                // statt Kästchen (Fenstertitel mit fremdem Skin)
+                0x2010..=0x2015 | 0x2212 => u32::from('-'),
+                // ebenso die Zeichen, die Handy und PC von selbst setzen
+                0x2018..=0x201A => u32::from('\''),
+                0x201C..=0x201E => u32::from('"'),
+                0x2022 => u32::from('·'),
+                0x2026 => return &AUSLASSUNG,
+                0x20AC => return &EURO,
+                u => u,
+            };
             let u = if u < UNI_ANZ { u } else { 0 } as usize;
-            &UNI[u * 16..u * 16 + 16]
+            zeilen(KLEIN + u * 16, 16)
         }
     }
 }
@@ -181,21 +208,82 @@ pub fn zeichnen(
     px - x
 }
 
+/// Punktschrift ab (x, y) in Gerätepunkten. Geht ein Punkt der Vorlage im
+/// Gerät auf (Massstab 1 und 2), wird er genau vervielfacht; sonst (5/4) zählt
+/// jeder Gerätepunkt mit dem Anteil, den die Vorlage von ihm bedeckt: So sind
+/// alle Striche gleich kräftig. Liefert die logische Breite; belegt nichts.
+pub fn punkte_zeichnen(z: &mut crate::grafik::Zeichner<'_>, zeichen: &[u32], k: Kodierung, mult: i32, x: i32, y: i32, farbe: u16) -> i32 {
+    let (zw, zh) = k.zelle();
+    // Viertel-Gerätepunkte je Punkt der Vorlage
+    let n = z.p.mass.viertel() * mult;
+    if n % 4 == 0 {
+        z.geraet(|g, l| zeichnen(zeichen, k, n / 4, l.x(x), l.y(y), &mut |x, y, w, h| g.fuellen565(x, y, w, h, farbe), None));
+        return zw * mult * zeichen.len() as i32;
+    }
+    // Gerätepunkt `g` einer Zelle, die `r` Viertel nach der Kante beginnt:
+    // Punkt der Vorlage (−1: davor), sein Anteil von 4 und der des nächsten
+    let anteil = |g: i32, r: i32| {
+        let u = 4 * g - r;
+        let i = u.div_euclid(n);
+        let a = (n * (i + 1) - u).min(4);
+        (i, a as u32, 4 - a as u32)
+    };
+    z.geraet(|g, l| {
+        let (x0, y0) = (l.x(x), l.y(y));
+        for (c, i) in zeichen.iter().zip(0..) {
+            let bits = glyph(*c, k);
+            let ab = i * zw * n;
+            let (x0, r) = (x0 + ab / 4, ab % 4);
+            let zeile = |j: i32| usize::try_from(j).ok().and_then(|j| bits.get(j)).map_or(0, |&b| u32::from(b));
+            for v in 0..(zh * n + 3) / 4 {
+                let (j, a0, a1) = anteil(v, 0);
+                let (b0, b1) = (zeile(j), if a1 > 0 { zeile(j + 1) } else { 0 });
+                if b0 | b1 == 0 {
+                    continue;
+                }
+                for u in 0..(zw * n + r + 3) / 4 {
+                    let (i, c0, c1) = anteil(u, r);
+                    let bit = |b: u32, i: i32| if (0..zw).contains(&i) { b >> i & 1 } else { 0 };
+                    let paar = |b: u32| bit(b, i) * c0 + bit(b, i + 1) * c1;
+                    let d = paar(b0) * a0 + paar(b1) * a1;
+                    if d > 0 {
+                        g.mischen565_bei(x0 + u, y0 + v, farbe, 2 * d);
+                    }
+                }
+            }
+        }
+    });
+    zw * mult * zeichen.len() as i32
+}
+
 /// Z81: wie [`zeichnen`], aber geglättet in einen [`Zeichner`]: JetBrains Mono im
 /// selben Raster. Zeichen, die sie nicht hat (Rahmen, Pfeile, Kyrillisch in
-/// gross), und die kleine Schrift 6×9 kommen aus der alten Bitmap-Schrift.
+/// gross), kommen aus der alten Bitmap-Schrift, im Massstab 1 auch die
+/// kleine Schrift 6×9.
 pub fn glatt_zeichnen(z: &mut crate::grafik::Zeichner<'_>, zeichen: &[u32], k: Kodierung, mult: i32, x: i32, y: i32, farbe: u16) -> i32 {
     let (zw, _) = k.zelle();
     let mut px = x;
+    let umriss = crate::umriss::an() && !crate::thema::oldschool();
+    let klein = k == Kodierung::Cp866Klein;
+    if klein && !umriss {
+        // am Stück: 6 Punkte gehen im Gerät nicht immer auf
+        return punkte_zeichnen(z, zeichen, k, mult, x, y, farbe);
+    }
+    let zelle = if klein { crate::umriss::ZELLE_KLEIN } else { crate::umriss::ZELLE };
     for c in zeichen {
-        let uni = if k == Kodierung::Cp866 { cp866_zu_uni(*c as u8) } else { *c };
+        let uni = if matches!(k, Kodierung::Cp866 | Kodierung::Cp866Klein) { cp866_zu_uni(*c as u8) } else { *c };
+        // H4: in der Grösse des Displays gerastert
+        if umriss && z.geraet(|g, l| crate::umriss::zelle(g, zelle, l.mass, mult, l.x(px), l.y(y), uni, farbe)) {
+            px += zw * mult;
+            continue;
+        }
         // 5- bis 8-fach kommt nicht vor, ausser bei C-Programmen: Bitmap
         // (Stil „KolibriOS“: immer Bitmap)
-        let g = (k != Kodierung::Cp866Klein && (1..=4).contains(&mult) && !crate::thema::oldschool()).then(|| crate::glatt::glyphe(mult as u8, uni)).flatten();
+        let g = (!klein && (1..=4).contains(&mult) && !crate::thema::oldschool()).then(|| crate::glatt::glyphe(mult as u8, uni)).flatten();
         match g {
             Some(g) => z.deckung(px + g.dx, y + g.dy, g.b, g.h, g.px, farbe),
             None => {
-                zeichnen(core::slice::from_ref(c), k, mult, px, y, &mut |x, y, w, h| z.fuellen565(x, y, w, h, farbe), None);
+                punkte_zeichnen(z, core::slice::from_ref(c), k, mult, px, y, farbe);
             }
         }
         px += zw * mult;
@@ -245,6 +333,23 @@ mod tests {
         assert_eq!(zahl_text(42, 5 << 16 | 0x8000_0000), b"42");
         assert_eq!(zahl_text(255, 2 << 16 | 1 << 8), b"FF");
         assert_eq!(zahl_text(0, 3 << 16 | 0x8000_0000), b"0");
+    }
+
+    #[test]
+    fn gedankenstrich_als_bindestrich() {
+        assert_eq!(glyphe('–'), glyphe('-'));
+        assert_eq!(glyphe('−'), glyphe('-'));
+        assert_ne!(glyphe('☃'), glyphe('-'));
+    }
+
+    /// Kein Kästchen auf der Taste „€“ und in Texten vom Handy.
+    #[test]
+    fn euro_und_satzzeichen() {
+        for c in "€…•’‘‚“”„".chars() {
+            assert_ne!(glyphe(c), glyphe('☃'), "{c}");
+        }
+        assert_eq!(glyphe('’'), glyphe('\''));
+        assert_eq!(glyphe('„'), glyphe('"'));
     }
 
     #[test]

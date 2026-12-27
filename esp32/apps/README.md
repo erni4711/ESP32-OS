@@ -338,12 +338,12 @@ not `draw_us`; compare total timer time, not draw time alone. The logged
 
 While HATi Panel is the active shared-LVGL screen, the service temporarily
 requests a 500 ms redraw timeout; Dart requests 60 seconds. The service restores
-the normal 100 ms limit after each render pass, including failures. A stalled
+the normal 400 ms limit after each render pass, including failures. A stalled
 render can therefore delay display updates for up to the active screen's limit.
 Other shared-LVGL scenes retain the default. Partial redraw capability v2 provides
 this window-scoped timeout; it accepts 0 (restore default) or 100–60000 ms.
-On older firmware the service logs the missing capability and keeps the
-100 ms limit. Both updated firmware and service are needed for the longer hold.
+On older firmware the service logs the missing capability and keeps that
+firmware's default. Both updated firmware and service are needed to request a custom hold.
 The compositor also caps its wait from when it acquires the frame target, so
 a redraw that starts later may have less than the full 500 ms. This limit is
 separate from the firmware's 250 ms hardware framebuffer handoff deadline.

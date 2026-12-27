@@ -37,7 +37,7 @@ const LEISTE: (usize, usize, usize, usize) = (580, 328, 48, 18);
 
 #[test]
 fn schrift_passt_zum_hintergrundbild() {
-    let wurzel = std::env::temp_dir().join("esp32os_glas_lesbar");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_glas_lesbar_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\nlanguage=de\nwidgets=1\n").unwrap();

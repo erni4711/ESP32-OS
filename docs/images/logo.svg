@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="6.5 4 56 56" role="img" aria-label="ESP32-OS">
+  <path fill="#0A96F0" d="M13 21 14 20H26V25.5H47L34 38.5H26V44H14L13 43Z"/>
+  <path fill="#2BD0FF" d="M26 8H56L43 21H13Z"/>
+  <path fill="#005CB0" d="M13 43H43L56 56H26Z"/>
+</svg>

@@ -30,7 +30,7 @@ fn lesen(pos: usize, ziel: &mut [u8]) -> bool {
     r.is_ok()
 }
 
-/// Spieldaten öffnen (Größe aus dem PAK-Kopf: Verzeichnis am Ende).
+/// Spieldaten öffnen (Grösse aus dem PAK-Kopf: Verzeichnis am Ende).
 pub fn pak() -> Option<quake::Pak> {
     if crate::speicher::sd_einbinden() != 0 {
         log::error!("Quake: keine SD-Karte – pak0.pak gehört nach ESP32-OS/quake/ auf die SD");

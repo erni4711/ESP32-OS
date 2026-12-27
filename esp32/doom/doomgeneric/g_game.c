@@ -1618,6 +1618,13 @@ void G_DoSaveGame (void)
     char *temp_savegame_file;
     char *recovery_savegame_file;
 
+    // Konsole: Messlauf ohne Spuren (sonst I_Error, weil sich nichts öffnen lässt)
+    if (DG_Gesperrt())
+    {
+        gameaction = ga_nothing;
+        return;
+    }
+
     recovery_savegame_file = NULL;
     temp_savegame_file = P_TempSaveGameFile();
     savegame_file = P_SaveGameFile(savegameslot);
@@ -1662,7 +1669,7 @@ void G_DoSaveGame (void)
     
     // Finish up, close the savegame file.
 
-    fclose(save_stream);
+    savegame_error |= fclose(save_stream) != 0;
 
     if (recovery_savegame_file != NULL)
     {
@@ -1674,12 +1681,35 @@ void G_DoSaveGame (void)
                 temp_savegame_file, recovery_savegame_file);
     }
 
-    // Now rename the temporary savegame file to the actual savegame
-    // file, overwriting the old savegame if there was one there.
+    // Now rename the temporary savegame file to the actual savegame file.
+    // ESP32-OS: the previous one stays as "<name>.alt" until the new one is in
+    // its place; DG_AutoLaden brings it back after a power failure in between.
 
-    remove(savegame_file);
-    rename(temp_savegame_file, savegame_file);
-    
+    if (!savegame_error)
+    {
+        char alt[256];
+
+        M_snprintf(alt, sizeof(alt), "%s.alt", savegame_file);
+        remove(alt);
+        rename(savegame_file, alt);
+        savegame_error = rename(temp_savegame_file, savegame_file) != 0;
+        if (savegame_error)
+            rename(alt, savegame_file);
+        else
+            remove(alt);
+    }
+
+    // ESP32-OS: storage full? Then the previous savegame stays.
+
+    if (savegame_error)
+    {
+        remove(temp_savegame_file);
+        players[consoleplayer].message = "not saved: storage is full.";
+        gameaction = ga_nothing;
+        M_StringCopy(savedescription, "", sizeof(savedescription));
+        return;
+    }
+
     gameaction = ga_nothing;
     M_StringCopy(savedescription, "", sizeof(savedescription));
 

@@ -59,7 +59,7 @@ fn schlange_rekord_per_finger() {
         .find(|&(_, (ax, ay), (kx, ky))| ax > kx + 2 && ay != ky)
         .unwrap();
     SAAT.store(saat, Ordering::Relaxed);
-    let wurzel = std::env::temp_dir().join("esp32os_schlange_rekord");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_schlange_rekord_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\nlanguage=de\n").unwrap();

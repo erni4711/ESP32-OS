@@ -9,7 +9,7 @@
 use crate::shell::{self, Anwendung, LEISTE_H, NAME, bildschirm, starten};
 use crate::ui::{self, Bildlauf, Lage, Schrift, Zeichen};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::SeqCst as R};
-use kern::glas::Kulisse;
+use kern::glas::{Fuer, Kulisse, Merkmal};
 use kern::sprache::t;
 use kern::sys;
 
@@ -74,13 +74,14 @@ pub(crate) fn ist_netz(programm: &str) -> bool {
 }
 
 /// Füllt das Hauptmenü auf, solange Platz ist.
-const AUCH: [&str; 5] = ["rss", "radio", "appstore", "umrechner", "pdfbetrachter"];
+const AUCH: [&str; 6] = ["bildbetrachter", "rss", "radio", "appstore", "umrechner", "pdfbetrachter"];
 
 /// Weg vom Hauptmenü in den Ordner `ordner`: (Ordner, Eintrag) zum
-/// Antippen – „netz“ liegt in „Mehr“ (für Tests, Autopilot).
+/// Antippen – „netz“ liegt in „Mehr“, wenn dort noch anderes ist.
 pub fn ordner_weg(ordner: &str) -> Vec<(&'static str, &'static str)> {
     match ordner {
         "" => vec![],
+        "netz" if nur_netz() => vec![("", "@netz")],
         "netz" => vec![("", "@mehr"), ("mehr", "@netz")],
         "mehr" => vec![("", "@mehr")],
         "system" => vec![("", "@system")],
@@ -171,9 +172,16 @@ pub(crate) fn eintraege(ordner: &str) -> Vec<Eintrag> {
     }
 }
 
+/// Läge in „Mehr“ allein der Ordner „Netzwerk“? Dann steht er selbst im
+/// Hauptmenü.
+fn nur_netz() -> bool {
+    !kern::thema::oldschool() && matches!(eintraege("mehr")[..], [(_, "@netz", _)])
+}
+
 /// Ordner in der letzten Spalte des Hauptmenüs (nur, was etwas enthält).
 fn ordner_spalte() -> Vec<&'static str> {
-    [("@spiele", "spiele"), ("@mehr", "mehr"), ("@system", "system")].into_iter().filter(|(_, o)| !eintraege(o).is_empty()).map(|(p, _)| p).collect()
+    let mehr = if nur_netz() { ("@netz", "netz") } else { ("@mehr", "mehr") };
+    [("@spiele", "spiele"), mehr, ("@system", "system")].into_iter().filter(|(_, o)| !eintraege(o).is_empty()).map(|(p, _)| p).collect()
 }
 
 // ---------------------------------------------------------------- Aufbau
@@ -275,17 +283,78 @@ impl Ansicht {
         let spalte = if ordner.is_empty() { ordner_spalte() } else { Vec::new() };
         Ansicht { ordner: ordner.into(), eintraege: eintraege(ordner), spalte, lauf: Bildlauf::default() }
     }
-    /// Höhe des Rasters und seiner Sicht.
-    fn hoehen(&self) -> (i32, i32) {
-        let n = if self.ordner.is_empty() { SPALTEN - 1 } else { SPALTEN } as usize;
-        (self.eintraege.len().div_ceil(n) as i32 * ZH, PLATTE.3 - Y0 - 2)
+    /// Reihen eines Ordners.
+    fn reihen(&self) -> usize {
+        self.eintraege.len().div_ceil(SPALTEN as usize)
     }
+
+    /// Zelle des Eintrags `i` samt ihrem Bild; `y`: Oberkante im Fenster.
+    fn zelle(&self, i: usize, y: i32) -> Zelle<'_> {
+        let (name, p, s) = &self.eintraege[i];
+        let (sp, ze) = stelle(&self.ordner, i);
+        let lage = (zelle(sp, ze).0 + PLATTE.0, y);
+        if let Some(o) = ordner_von(p) {
+            return Zelle { bild: ordnerbild(o), name, platz: 88, lage };
+        }
+        // Ein langer Name darf über seine Zelle hinaus, soweit die Nachbarn
+        // in der Reihe Platz lassen
+        let breite = |j: Option<usize>| {
+            let nachbar = j.filter(|&j| stelle(&self.ordner, j).1 == ze).and_then(|j| self.eintraege.get(j));
+            nachbar.map_or(0, |e| kern::glatt::breite(Schrift::Klein, &e.0).min(88))
+        };
+        let nachbar = breite(i.checked_sub(1)).max(breite(Some(i + 1)));
+        let platz = (2 * 88 - 10 - nachbar).clamp(86, 106);
+        Zelle { bild: Zellbild::Symbol(crate::symbole::bereit(*s, SYMBOL)), name, platz, lage }
+    }
+
+    /// Der Inhalt eines Ordners als Rollfläche.
+    fn mit_ordner<R>(&mut self, k: Option<&Kulisse>, f: impl FnOnce(&ui::Rollbild<'_>, &mut Bildlauf, &mut dyn FnMut(&ui::Teil)) -> R) -> R {
+        let l = sicht();
+        let grund = |l: Lage| {
+            sys::malbereich(Some(l));
+            sys::malen(|z| plattengrund(z, k));
+            sys::malbereich(None);
+        };
+        let seite = ORDNER.iter().position(|o| *o == self.ordner).unwrap_or(0) as u32;
+        let r = ui::Rollbild::neu(l, self.reihen() as i32 * ZH).nr(0, seite).zeilen(0, ZH).leiste((l.0 + l.2 - 9, l.1 + 4, 4, l.3 - 23), 0).grund(&grund);
+        let mut lauf = self.lauf;
+        let e = f(&r, &mut lauf, &mut |teil| {
+            for (reihe, y) in teil.zeilen(self.reihen(), ZH) {
+                let i = reihe * SPALTEN as usize..((reihe + 1) * SPALTEN as usize).min(self.eintraege.len());
+                let zellen: Vec<Zelle<'_>> = i.clone().map(|i| self.zelle(i, y)).collect();
+                sys::malen(|z| zellen.iter().for_each(|e| e.malen(z, k)));
+                for i in i {
+                    let cx = zelle(stelle(&self.ordner, i).0, 0).0 + PLATTE.0;
+                    teil.ziel(K_EINTRAG + i as u32, (cx - 43, y, 86, ZH - 2));
+                }
+            }
+        });
+        self.lauf = lauf;
+        e
+    }
+}
+
+/// Die leere Platte.
+fn plattengrund(z: &mut kern::grafik::Zeichner<'_>, k: Option<&Kulisse>) {
+    let f = ui::farben();
+    match k {
+        Some(k) => k.einsetzen(z, (0, 0, FW, FH), (0, 0)),
+        None => z.fuellen565(0, 0, FW, FH, kern::grafik::zu565(f.grund)),
+    }
+    // Rand weich: gespiegelte Schrift darin sähe wie ein Fehler aus (und
+    // ohne gebrochenes Bild ist er viel schneller gezeichnet)
+    ui::z_platte_in(z, (0, 0, FW, FH), PLATTE, RADIUS, &kern::glas::Material { scharf: 0, ..f.feld }, k, (0, 0));
 }
 
 /// So weit weicht die alte Ansicht beim Blättern zur Seite.
 const ZURUECK_WEG: i32 = 20;
 
-/// Sicht des Rasters im Fenster.
+/// Sicht auf den Inhalt eines Ordners im Fenster.
+fn sicht() -> Lage {
+    im_fenster((0, Y0, PLATTE.2, PLATTE.3 - Y0 - 3))
+}
+
+/// Wo die Zellen hin dürfen.
 fn sicht_clip() -> kern::grafik::Clip {
     kern::grafik::Clip { x0: PLATTE.0, y0: PLATTE.1 + Y0 - 4, x1: PLATTE.0 + PLATTE.2, y1: PLATTE.1 + PLATTE.3 - 3 }
 }
@@ -322,26 +391,19 @@ impl Zelle<'_> {
             }
         }
         let x = cx - self.platz / 2;
-        match zwei_zeilen(self.name, self.platz) {
-            Some((a, b)) => {
-                ui::z_mitte(z, x, y + 65, self.platz, Schrift::Klein, a, f.text);
-                ui::z_mitte(z, x, y + 77, self.platz, Schrift::Klein, b, f.text);
-            }
-            None => ui::z_mitte(z, x, y + 65, self.platz, Schrift::Klein, self.name, f.text),
-        }
+        let (a, b) = zwei_zeilen(self.name, self.platz);
+        ui::z_mitte(z, x, y + 65, self.platz, Schrift::Klein, a, f.text);
+        ui::z_mitte(z, x, y + 77, self.platz, Schrift::Klein, b, f.text);
     }
 }
 
-/// Ein Name, der nicht in eine Zeile passt, an einem Leerzeichen oder nach
-/// einem Bindestrich geteilt; None: passt, oder lässt sich so nicht teilen.
-fn zwei_zeilen(name: &str, platz: i32) -> Option<(&str, &str)> {
-    let breite = |s: &str| kern::glatt::breite(Schrift::Klein, s);
-    if breite(name) <= platz {
-        return None;
+/// Ein Name, der nicht in eine Zeile passt, geteilt ([`ui::zwei_zeilen`]).
+fn zwei_zeilen(name: &str, platz: i32) -> (&str, &str) {
+    match ui::zwei_zeilen(Schrift::Klein, name, platz) {
+        // (das einzige zu lange Wort ohne eine Stelle zum Teilen)
+        ("Bildschirmfoto", "") if kern::glatt::breite(Schrift::Klein, name) > platz => ("Bildschirm-", "foto"),
+        zeilen => zeilen,
     }
-    name.rmatch_indices([' ', '-'])
-        .map(|(i, s)| (name[..i + s.len()].trim_end(), &name[i + s.len()..]))
-        .find(|(a, b)| !b.is_empty() && breite(a) <= platz && breite(b) <= platz)
 }
 
 /// Malt eine Portion des Bilds: ins Fenster ([`sys::malen`]) oder ins Bild,
@@ -391,7 +453,7 @@ fn ordnerbild(ordner: &str) -> Zellbild {
 pub static SELBST: AtomicU32 = AtomicU32::new(0);
 
 /// Liefert, wie lange Platte, Symbole holen und Zellen brauchten (µs).
-fn zeichnen(a: &Ansicht, k: Option<&Kulisse>) -> [u32; 3] {
+fn zeichnen(a: &mut Ansicht, k: Option<&Kulisse>) -> [u32; 3] {
     if kern::thema::oldschool() {
         crate::alt::menue_zeichnen(&a.eintraege, K_EINTRAG);
         return [0; 3];
@@ -401,6 +463,9 @@ fn zeichnen(a: &Ansicht, k: Option<&Kulisse>) -> [u32; 3] {
     sys::fenster((FW - 1) as u32, (FH - 1) as u32, 0x01_000000, 0, Some(NAME));
     let zeiten = bild_malen(a, k, &mut |f| _ = sys::malen(f));
     ziele_setzen(a);
+    if !a.ordner.is_empty() {
+        a.mit_ordner(k, |r, lauf, malen| r.zeichnen(lauf, malen));
+    }
     sys::neuzeichnen(2);
     zeiten
 }
@@ -415,15 +480,9 @@ fn bild_malen(a: &Ansicht, k: Option<&Kulisse>, malen: &mut Malen<'_>) -> [u32; 
         t0 = t;
     };
     let f = ui::farben();
-    let (px, py, pw, _) = PLATTE;
+    let (px, py, ..) = PLATTE;
     malen(&mut |z| {
-        match k {
-            Some(k) => k.einsetzen(z, (0, 0, FW, FH), (0, 0)),
-            None => z.fuellen565(0, 0, FW, FH, kern::grafik::zu565(f.grund)),
-        }
-        // Rand weich: gespiegelte Schrift darin sähe wie ein Fehler aus (und
-        // ohne gebrochenes Bild ist er viel schneller gezeichnet)
-        ui::z_glas(z, PLATTE, RADIUS, &kern::glas::Material { scharf: 0, ..f.feld }, k, (0, 0), true);
+        plattengrund(z, k);
         if a.ordner.is_empty() {
             let (x, y, w, h) = im_fenster(SUCHE);
             ui::z_schleier(z, (x, y, w, h), h / 2, f.fuellung);
@@ -443,29 +502,13 @@ fn bild_malen(a: &Ansicht, k: Option<&Kulisse>, malen: &mut Malen<'_>) -> [u32; 
         }
     });
     messen(0);
-    let sicht = im_fenster((0, Y0, pw, a.hoehen().1));
+    if !a.ordner.is_empty() {
+        // (den Inhalt zeichnet [`Ansicht::mit_ordner`])
+        return zeiten;
+    }
     let mut zellen: Vec<Zelle<'_>> = Vec::with_capacity(SPALTEN as usize);
-    for (i, (name, p, s)) in a.eintraege.iter().enumerate() {
-        let (sp, ze) = stelle(&a.ordner, i);
-        let (cx, y) = zelle(sp, ze);
-        let (cx, y) = (cx + px, y + py - a.lauf.oben);
-        if y + ZH <= sicht.1 || y >= sicht.1 + sicht.3 {
-            continue;
-        }
-        match ordner_von(p) {
-            Some(o) => zellen.push(Zelle { bild: ordnerbild(o), name, platz: 88, lage: (cx, y) }),
-            None => {
-                // Ein langer Name darf über seine Zelle hinaus, soweit die
-                // Nachbarn in der Reihe Platz lassen
-                let breite = |j: Option<usize>| {
-                    let nachbar = j.filter(|&j| stelle(&a.ordner, j).1 == ze).and_then(|j| a.eintraege.get(j));
-                    nachbar.map_or(0, |e| kern::glatt::breite(Schrift::Klein, &e.0).min(88))
-                };
-                let nachbar = breite(i.checked_sub(1)).max(breite(Some(i + 1)));
-                let platz = (2 * 88 - 10 - nachbar).clamp(86, 106);
-                zellen.push(Zelle { bild: Zellbild::Symbol(crate::symbole::bereit(*s, SYMBOL)), name, platz, lage: (cx, y) });
-            }
-        }
+    for i in 0..a.eintraege.len() {
+        zellen.push(a.zelle(i, zelle(0, stelle(&a.ordner, i).1).1 + py));
         // eine Reihe (alle auf einmal fasste der Heap des Menüs knapp)
         if zellen.len() >= SPALTEN as usize {
             messen(1);
@@ -481,43 +524,29 @@ fn bild_malen(a: &Ansicht, k: Option<&Kulisse>, malen: &mut Malen<'_>) -> [u32; 
     messen(1);
     zellen_malen(&mut zellen, k, malen);
     messen(2);
-    if !a.ordner.is_empty() {
-        let (inhalt, hoch) = a.hoehen();
-        malen(&mut |z| ui::z_bildlauf(z, f, (px + pw - 9, py + Y0 + 4, 4, hoch - 24), inhalt, hoch, a.lauf.oben));
-    }
     zeiten
 }
 
-/// Antippbare Stellen des Menüs.
+/// Antippbare Stellen des Menüs; die im Ordner setzt [`Ansicht::mit_ordner`].
 fn ziele_setzen(a: &Ansicht) {
-    let (px, py, pw, _) = PLATTE;
-    let sicht = im_fenster((0, Y0, pw, a.hoehen().1));
-    if a.ordner.is_empty() {
-        ui::ziel(K_SUCHE, im_fenster(SUCHE));
-        ui::ziel(K_SPERREN, im_fenster(SPERREN));
-        ui::ziel(K_RUHE, im_fenster(RUHE));
-    } else {
+    if !a.ordner.is_empty() {
         ui::ziel(K_ZURUECK, im_fenster(ZURUECK));
         sys::zurueck_setzen(K_ZURUECK);
+        return;
     }
-    for i in 0..a.eintraege.len() {
-        let (sp, ze) = stelle(&a.ordner, i);
+    ui::ziel(K_SUCHE, im_fenster(SUCHE));
+    ui::ziel(K_SPERREN, im_fenster(SPERREN));
+    ui::ziel(K_RUHE, im_fenster(RUHE));
+    let stellen = (0..a.eintraege.len()).map(|i| stelle("", i)).chain((0..a.spalte.len() as i32).map(|i| (SPALTEN - 1, i)));
+    for (i, (sp, ze)) in stellen.enumerate() {
         let (cx, y) = zelle(sp, ze);
-        let y = y + py - a.lauf.oben;
-        if y + ZH > sicht.1 && y < sicht.1 + sicht.3 {
-            ui::ziel_in(K_EINTRAG + i as u32, (cx + px - 43, y, 86, ZH - 2), sicht);
-        }
-    }
-    for i in 0..a.spalte.len() {
-        let (cx, y) = zelle(SPALTEN - 1, i as i32);
-        ui::ziel_in(K_EINTRAG + (a.eintraege.len() + i) as u32, (cx + px - 43, y + py, 86, ZH - 2), sicht);
+        ui::ziel_in(K_EINTRAG + i as u32, (cx + PLATTE.0 - 43, y + PLATTE.1, 86, ZH - 2), sicht());
     }
 }
 
 /// Alles, was das Bild der ersten Seite ausmacht ausser dem Untergrund.
 fn merkmale(a: &Ansicht) -> String {
-    use kern::thema::{AKZENT, KLARHEIT, STIL};
-    let mut s = format!("{} {} {} {} {}", STIL.load(R), KLARHEIT.load(R), AKZENT.load(R), crate::symbole::ART.load(R), ui::farben().dunkel);
+    let mut s = crate::leiste::aussehen_stand().to_string();
     a.eintraege.iter().for_each(|e| s.push_str(&format!("|{}{}", e.0, e.2)));
     for o in a.spalte.iter().filter_map(|p| ordner_von(p)) {
         s.push_str(ordner_name(o));
@@ -526,17 +555,53 @@ fn merkmale(a: &Ansicht) -> String {
     s
 }
 
-/// Das Menü aus dem gemerkten Bild (Z95): true, wenn es passt.
-fn fertig_zeichnen(a: &Ansicht, kennung: Option<u64>) -> bool {
-    let Some(kennung) = kennung.filter(|k| a.ordner.is_empty() && kern::glas::merkbild_da(*k)) else { return false };
+/// Wozu ein Bild der ersten Seite über `b` passt.
+fn merkmal(a: &Ansicht, b: &kern::grafik::Puffer) -> Merkmal {
+    let m = merkmale(a);
+    let (umstand, stand) = kern::glas::umstand(&m, (FW, FH));
+    Merkmal { kennung: kern::glas::kennung(b, &m), umstand, stand, ..Merkmal::default() }
+}
+
+/// Das Menü aus dem gemerkten Bild (Z95); None, wenn es nicht passt. Sonst
+/// die Zeiten (µs) für Fenster, Bild und den Rest.
+fn fertig_zeichnen(a: &Ansicht, zu: Option<Merkmal>) -> Option<[u32; 3]> {
+    let kennung = zu.map(|m| m.kennung).filter(|k| a.ordner.is_empty() && kern::glas::merkbild_da(*k))?;
+    let t0 = sys::zeit_ns();
     sys::neuzeichnen(1);
     sys::fenster((FW - 1) as u32, (FH - 1) as u32, 0x01_000000, 0, Some(NAME));
-    if sys::malen(|z| kern::glas::merkbild_malen(z, kennung)) != Some(true) {
-        return false;
-    }
+    let t1 = sys::zeit_ns();
+    sys::malen(|z| kern::glas::merkbild_malen(z, kennung)).filter(|da| *da)?;
+    let t2 = sys::zeit_ns();
     ziele_setzen(a);
     sys::neuzeichnen(2);
-    true
+    Some([t1 - t0, t2 - t1, sys::zeit_ns() - t2].map(|t| (t / 1000) as u32))
+}
+
+/// Das Bild der ersten Seite neben dem Schirm zeichnen und merken, solange
+/// `ruhig`; true: Es ist fertig.
+fn merkbild_malen(a: &Ansicht, k: &Kulisse, zu: Merkmal, ruhig: &dyn Fn() -> bool) -> bool {
+    kern::glas::merkbild_zeichnen(zu, (FW as usize, FH as usize), &mut |z| {
+        bild_malen(a, Some(k), &mut |f| {
+            if ruhig() {
+                f(z);
+            }
+        });
+        ruhig()
+    })
+}
+
+/// Das vorgezeichnete Bild sofort zeigen, wenn seither weder das Menü noch die
+/// Fenster darunter anders sind. Unter dem Glas kann sich etwas geändert
+/// haben: Das holt [`menu`] nach, sobald das Menü steht.
+fn sofort_zeigen(a: &Ansicht) -> Option<(Merkmal, u32)> {
+    let (umstand, stand) = kern::glas::umstand(&merkmale(a), (FW, FH));
+    sys::neuzeichnen(1);
+    let zu = kern::glas::merkbild_zeigen(Fuer::Menue, umstand, (FW, FH), NAME);
+    if zu.is_some() {
+        ziele_setzen(a);
+    }
+    sys::neuzeichnen(2);
+    zu.map(|zu| (zu, stand))
 }
 
 /// Zeichnet die Taskleiste das Menü in Ruhe vor? Am Gerät ja; am PC schaltet
@@ -546,30 +611,36 @@ pub static VORZEICHNEN: AtomicBool = AtomicBool::new(cfg!(target_os = "espidf"))
 /// Z122 (Dienst `@menubild`): das Bild der ersten Seite vorzeichnen. Unter dem
 /// Glas liegt die Uhr des Schreibtischs, also passte das gemerkte Bild nur bis
 /// zur nächsten Minute, und fast jedes Öffnen rechnete es neu (am Board
-/// 200 ms).
+/// 200 ms). Ist ein Programm offen, dazu der Grund der Übersicht.
 pub fn vorzeichnen() {
     if kern::thema::oldschool() {
-        return;
-    }
-    let t0 = sys::zeit_ns();
-    let a = Ansicht::neu("");
-    let Some(b) = sys::untergrund(0, 0, FW, FH) else { return };
-    let kennung = kern::glas::kennung(&b, &merkmale(&a));
-    if kern::glas::merkbild_da(kennung) {
         return;
     }
     // Ein Tipp geht vor: den Rest dann nicht mehr zeichnen
     let tipps = kern::fenster::BERUEHRT.load(R);
     let ruhig = || kern::fenster::BERUEHRT.load(R) == tipps;
+    erste_seite(&ruhig);
+    if ruhig() && !crate::leiste::programmfenster(kern::eigene_pid().unwrap_or(0)).is_empty() {
+        crate::uebersicht::vorzeichnen(&ruhig);
+    }
+}
+
+fn erste_seite(ruhig: &dyn Fn() -> bool) {
+    let t0 = sys::zeit_ns();
+    let a = Ansicht::neu("");
+    let merkmale = merkmale(&a);
+    // (vor dem Abholen: Was sich danach ändert, fällt beim Öffnen auf)
+    let (umstand, stand) = kern::glas::umstand(&merkmale, (FW, FH));
+    if kern::glas::merkbild_steht(Fuer::Menue, umstand, stand) {
+        return;
+    }
+    let Some(b) = sys::untergrund(0, 0, FW, FH) else { return };
+    let zu = Merkmal { kennung: kern::glas::kennung(&b, &merkmale), umstand, stand, ..Merkmal::default() };
+    if kern::glas::merkbild_gilt(zu) {
+        return;
+    }
     let Some(k) = Kulisse::neu(b, 0, 0, 18) else { return };
-    let da = kern::glas::merkbild_zeichnen(kennung, (FW as usize, FH as usize), &mut |z| {
-        bild_malen(&a, Some(&k), &mut |f| {
-            if ruhig() {
-                f(z);
-            }
-        });
-        ruhig()
-    });
+    let da = merkbild_malen(&a, &k, zu, ruhig);
     if kern::fenster::MESSEN.load(R) {
         sys::debug_text(&format!("Startmenü vorgezeichnet: {da}, {} ms", (sys::zeit_ns() - t0) / 1_000_000));
     }
@@ -609,14 +680,22 @@ impl Ruhe {
             *self = Ruhe { stand: (unten, fenster.to_vec(), aussehen, tipps), seit: jetzt, fertig: false };
             return;
         }
-        let still = jetzt.wrapping_sub(self.seit) >= RUHE_ZEIT && sys::maus(2) == 0;
+        let still = jetzt.wrapping_sub(self.seit) >= RUHE_ZEIT && sys::maus(2) == 0 && !kern::start_laeuft();
         if self.fertig || !still || MENUE_ZUSTAND.load(R) != MENUE_SCHLIESST || GESPERRT.load(R) || SCHONER.load(R) || SCHLAEFT.load(R) {
             return;
         }
         self.fertig = true;
-        // nur, wenn dafür nichts anderes weichen muss
-        let pool = kern::bereichspool::stand().is_none_or(|s| s.1 >= 2 * 1024 * 1024);
-        if pool && kern::glas::merkbild_platz((FW * FH) as usize) {
+        // (vor dem Menü: Ein Fenster zu verschieben kommt öfter vor)
+        kern::ablegen::hervorholen();
+        // nur, wenn dafür nichts anderes weichen muss: Platz für das Programm,
+        // das Bild und das, was unter dem Glas liegt
+        let bild = 2 * kern::mass::display().anzahl(FW as usize, FH as usize).unwrap_or(0);
+        let passt = || {
+            let neu = if kern::glas::merkbild_kennung().is_some() { 0 } else { bild };
+            kern::bereichspool::stand().is_none_or(|s| s.1 >= bild.max(700 * 1024) && s.0 >= bild + neu + 700 * 1024)
+        };
+        // (das der Übersicht schon: Es entsteht danach wieder, wenn es passt)
+        if (passt() || kern::glas::merkbild_uebersicht_weg() > 0 && passt()) && kern::glas::merkbild_passt(FW as usize, FH as usize) {
             shell::starten("@menubild");
         }
     }
@@ -641,8 +720,7 @@ fn desktop_wahl(programm: &str) -> Option<bool> {
         Some(0) => return Some(false),
         Some(2) if offen => return Some(true),
         Some(1) if da => {
-            crate::ordner::legen(a, false);
-            crate::notify::erledigt(&format!("{} {}", a.name(), t("is no longer on the desktop", "liegt nicht mehr auf dem Desktop")), "");
+            crate::ordner::vom_desktop(a);
         }
         Some(1) if crate::ordner::platz_fuer_neues() => {
             crate::ordner::legen(a, true);
@@ -660,6 +738,7 @@ pub fn menu() {
     // Tasten, Knöpfe, Maus (Wischen in den Ordnern)
     sys::maske(0x27);
     sys::klappe();
+    sys::startet_programme();
     let (_, sh) = bildschirm();
     // Stil „KolibriOS“: gewöhnliches Fenster; wechselt der Stil, während das
     // Menü offen ist, schliesst es (die Fenster sind verschieden gross)
@@ -669,20 +748,32 @@ pub fn menu() {
     let beginn = aussehen();
     let alt = kern::thema::oldschool();
     let (px, py, pw, ph) = if alt { crate::alt::menue_lage(a.eintraege.len()) } else { PLATTE };
-    // Was unter dem Glas liegt: einmal beim Öffnen
-    let mut bild = if alt { None } else { sys::untergrund(0, 0, FW, FH) };
     let mut dahinter = shell::dahinter();
-    let mut kennung = bild.as_ref().map(|b| kern::glas::kennung(b, &merkmale(&a)));
+    let ta = sys::zeit_ns();
+    let sofort = if alt || !a.ordner.is_empty() { None } else { sofort_zeigen(&a) };
+    if let Some((zu, stand)) = sofort {
+        sys::debug_text(&format!("Startmenü: sofort nach {} ms{}", (sys::zeit_ns() - t0) / 1_000_000, if zu.stand == stand { "" } else { ", das Glas folgt" }));
+    }
+    // Sein Bild ist noch zu merken (es war das gemerkte) oder das Glas zu
+    // erneuern: gleich, wenn es steht und kein Finger darauf liegt
+    let mut offen = sofort.map(|(zu, stand)| (sys::zeit_ns(), (zu.stand == stand).then_some(zu)));
+    // Was unter dem Glas liegt: einmal beim Öffnen
+    let mut bild = if alt || sofort.is_some() { None } else { sys::untergrund(0, 0, FW, FH) };
+    let tb = sys::zeit_ns();
+    let mut zu = bild.as_ref().map(|b| merkmal(&a, b));
     // weichgezeichnet erst, wenn wirklich gezeichnet wird
     let mut k: Option<Kulisse> = None;
-    fn weich(bild: &mut Option<kern::grafik::Puffer>, k: &mut Option<Kulisse>) {
+    let weich = |bild: &mut Option<kern::grafik::Puffer>, k: &mut Option<Kulisse>| {
+        if bild.is_none() && k.is_none() && !alt {
+            *bild = sys::untergrund(0, 0, FW, FH);
+        }
         if let Some(b) = bild.take() {
             *k = Kulisse::neu(b, 0, 0, 18);
         }
-    }
+    };
     let t1 = sys::zeit_ns();
     let eigen = kern::eigene_tid();
-    let mut gezeigt = false;
+    let mut gezeigt = sofort.is_some();
     // Fenster, deren Aktivierung ohne Tipp schon einmal abgewehrt wurde
     let mut abgewehrt: Vec<(usize, u32)> = Vec::new();
     // letzter Druck (globaler Tastenzustand, auch auf der Taskleiste)
@@ -715,22 +806,24 @@ pub fn menu() {
         match sys::warte_ereignis_max(10) {
             1 => {
                 let warten = sys::zeichnen_gewartet_us();
-                let zeiten = if fertig_zeichnen(&a, kennung) {
-                    [0; 3]
+                let bereit = fertig_zeichnen(&a, zu);
+                let zeiten = if let Some(z) = bereit {
+                    z
                 } else {
                     weich(&mut bild, &mut k);
-                    let z = zeichnen(&a, k.as_ref());
-                    if let Some(kennung) = kennung.filter(|_| a.ordner.is_empty()) {
-                        sys::malen(|z| kern::glas::merkbild_setzen(z, kennung));
+                    let z = zeichnen(&mut a, k.as_ref());
+                    if let Some(zu) = zu.filter(|_| a.ordner.is_empty()) {
+                        sys::malen(|z| kern::glas::merkbild_setzen(z, zu));
                     }
                     z
                 };
                 if !gezeigt {
                     // Messwert fürs Board: wie lange das Menü auf sich warten lässt
                     let ms = |t: u64| t / 1_000_000;
-                    // (Platte, Symbole holen, Zellen)
+                    // (Platte, Symbole holen, Zellen; war es bereit: Fenster,
+                    // Bild, Rest)
                     let z = zeiten.map(|z| z / 1000);
-                    sys::debug_text(&format!("Startmenü: {}+{} ms, gewartet {}, Teile {z:?}", ms(t1 - t0), ms(sys::zeit_ns() - t1), sys::zeichnen_gewartet_us().saturating_sub(warten) / 1000));
+                    sys::debug_text(&format!("Startmenü: {}+{}+{}+{} ms, bereit {}, gewartet {}, Teile {z:?}", ms(ta - t0), ms(tb - ta), ms(t1 - tb), ms(sys::zeit_ns() - t1), bereit.is_some(), sys::zeichnen_gewartet_us().saturating_sub(warten) / 1000));
                 }
                 gezeigt = true;
             }
@@ -744,7 +837,7 @@ pub fn menu() {
                     }
                     a = Ansicht::neu("");
                     weich(&mut bild, &mut k);
-                    zeichnen(&a, k.as_ref());
+                    zeichnen(&mut a, k.as_ref());
                 }
             }
             3 => {
@@ -759,11 +852,11 @@ pub fn menu() {
                     K_SPERREN => return zu_und_starten("@sperren"),
                     K_RUHE => return zu_und_starten("@ruhe"),
                     K_ZURUECK => {
-                        a = Ansicht::neu(if a.ordner == "netz" { "mehr" } else { "" });
+                        a = Ansicht::neu(ordner_weg(&a.ordner).last().map_or("", |w| w.0));
                         sys::uebergang(ZURUECK_WEG);
-                        if !fertig_zeichnen(&a, kennung) {
+                        if fertig_zeichnen(&a, zu).is_none() {
                             weich(&mut bild, &mut k);
-                            zeichnen(&a, k.as_ref());
+                            zeichnen(&mut a, k.as_ref());
                         }
                     }
                     _ => {
@@ -776,7 +869,7 @@ pub fn menu() {
                                 a = Ansicht::neu(o);
                                 sys::uebergang(-ZURUECK_WEG);
                                 weich(&mut bild, &mut k);
-                                zeichnen(&a, k.as_ref());
+                                zeichnen(&mut a, k.as_ref());
                             }
                             Some((p, None)) if rechts && !alt && shell::anwendungen().iter().any(|a| a.programm == p) => {
                                 match desktop_wahl(p) {
@@ -799,23 +892,45 @@ pub fn menu() {
                 }
             }
             6 => {
-                let s = sys::rollen().1;
-                let (inhalt, sicht) = a.hoehen();
-                if s != 0 && !alt && !a.ordner.is_empty() && a.lauf.schieben(s, inhalt, sicht) {
+                if !alt && !a.ordner.is_empty() {
                     weich(&mut bild, &mut k);
-                    zeichnen(&a, k.as_ref());
+                    a.mit_ordner(k.as_ref(), |r, lauf, malen| r.rollen(lauf, malen));
+                } else {
+                    sys::rollen();
                 }
             }
             0 if gezeigt && !alt && shell::dahinter_neu(&mut dahinter) => {
                 // (beide Bilder zugleich passen nicht in den Heap des Menüs)
-                (bild, k) = (None, None);
+                (bild, k, offen) = (None, None, None);
                 if let Some(b) = sys::untergrund(0, 0, FW, FH) {
-                    kennung = a.ordner.is_empty().then(|| kern::glas::kennung(&b, &merkmale(&a)));
+                    zu = a.ordner.is_empty().then(|| merkmal(&a, &b));
                     bild = Some(b);
                     weich(&mut bild, &mut k);
-                    zeichnen(&a, k.as_ref());
+                    zeichnen(&mut a, k.as_ref());
                 }
             }
+            // (die Einblendung ist vorbei)
+            0 if a.ordner.is_empty() && sys::maus(2) & 1 == 0 && offen.is_some_and(|(t, _)| sys::zeit_ns() - t > 350_000_000) => match offen.take() {
+                Some((_, Some(m))) => {
+                    zu = Some(m);
+                    sys::malen(|z| kern::glas::merkbild_setzen(z, m));
+                }
+                _ => {
+                    let tipps = kern::fenster::BERUEHRT.load(R);
+                    let ruhig = || kern::fenster::BERUEHRT.load(R) == tipps;
+                    if let Some(b) = sys::untergrund(0, 0, FW, FH) {
+                        let m = merkmal(&a, &b);
+                        k = Kulisse::neu(b, 0, 0, 18);
+                        if k.as_ref().is_some_and(|k| merkbild_malen(&a, k, m, &ruhig)) {
+                            zu = Some(m);
+                            sys::malen(|z| kern::glas::merkbild_malen(z, m.kennung));
+                        } else if ruhig() {
+                            // (kein Platz für ein zweites Bild)
+                            zeichnen(&mut a, k.as_ref());
+                        }
+                    }
+                }
+            },
             _ => {}
         }
         // Bits 0–4: Tasten jetzt (global, auch Taskleiste), Bit 8: Druck seit
@@ -827,15 +942,17 @@ pub fn menu() {
         }
         war_unten = unten;
         // Tipp neben das Menü (auch auf den Desktop, Ebene −1, der nie aktiv
-        // wird): zu. Die Taskleiste nicht – dort schaltet der Startknopf das
-        // Menü selbst, Einträge aktivieren ein Fenster (unten). Auch ein langer
+        // wird): zu. Die Tasten der Taskleiste nicht – dort schaltet der
+        // Startknopf das Menü selbst, Einträge aktivieren ein Fenster (unten);
+        // zwischen ihren Kapseln liegt wieder der Desktop. Auch ein langer
         // Druck; im Stil „KolibriOS“ gilt der wie früher dem, was darunter liegt.
         let daneben = if kern::thema::oldschool() { 1 << 8 } else { 3 << 8 };
         if maus & daneben != 0 && gezeigt {
             let p = sys::maus(0);
             let (x, y) = ((p >> 16) as i32, (p & 0xFFFF) as i32);
             let im_menue = x >= px && x < px + pw && y >= py && y < py + ph;
-            if y < sh - LEISTE_H && !im_menue {
+            let leiste = y >= sh - LEISTE_H && (kern::thema::oldschool() || kern::fenster::auf_knopf("@taskbar", x, y));
+            if !leiste && !im_menue {
                 sys::debug_text("Startmenü: zu, Tipp daneben");
                 MENUE_ZUSTAND.store(MENUE_SCHLIESST, R);
                 return;
@@ -851,7 +968,8 @@ pub fn menu() {
             // ein Programm holt sich nach vorn): Menü einmal je Fenster
             // wieder nach vorn, offen lassen. Extremtest X4: die Bild-Demo
             // wurde 77 ms nach dem Öffnen aktiv und schloss das Menü.
-            let vom_nutzer = letzter_druck.is_some_and(|t| sys::zeit_ns().saturating_sub(t) < 500_000_000);
+            // (Ein Wecker darf es: „Stopp“ läge sonst unter dem Menü)
+            let vom_nutzer = crate::uhr::KLINGELN.load(R) != 0 || letzter_druck.is_some_and(|t| sys::zeit_ns().saturating_sub(t) < 500_000_000);
             if !vom_nutzer && !abgewehrt.contains(&(f.slot, f.pid)) {
                 abgewehrt.push((f.slot, f.pid));
                 sys::debug_text(&format!("Startmenü: {} wurde ohne Tipp aktiv – Menü bleibt vorn", f.titel));

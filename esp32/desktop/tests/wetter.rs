@@ -10,6 +10,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+mod massstab;
+use massstab::Foto;
+
 #[global_allocator]
 static A: KernAlloc = KernAlloc;
 
@@ -48,10 +51,12 @@ impl kern::abruf::Abrufer for Fest {
         if url.contains("geocoding-api.open-meteo.com") {
             SUCHEN.fetch_add(1, Ordering::SeqCst);
             // wie Open-Meteo: „zuerich“ ohne Treffer, „zürich“ mit
-            if url.contains("name=zuerich") {
+            // (der Name beginnt von selbst gross)
+            let klein = url.to_lowercase();
+            if klein.contains("name=zuerich") {
                 return Ok((200, r#"{"generationtime_ms":0.4}"#.into()));
             }
-            assert!(url.contains("name=z%C3%BCrich"), "Suche: {url}");
+            assert!(klein.contains("name=z%c3%bcrich"), "Suche: {url}");
             return Ok((200, r#"{"results":[{"name":"Zürich","latitude":47.36667,"longitude":8.55,"country":"Schweiz","admin1":"Zürich"},{"name":"Zurich","latitude":43.42,"longitude":-81.62,"country":"Kanada","admin1":"Ontario"}]}"#.into()));
         }
         if url.contains("api.open-meteo.com/v1/forecast") {
@@ -97,9 +102,7 @@ fn tipp(g: &mut Gesten, t: &mut u64, x: i32, y: i32) {
 
 fn foto(name: &str) {
     std::thread::sleep(Duration::from_millis(300));
-    let (w, h, px) = sys::foto();
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
-    desktop::bild_schreiben(&dir.join(format!("{name}.png")), &spatz::image::encode_png(w, h, &px));
+    Foto::jetzt().ablegen(name);
 }
 
 fn titel_da(t: &str) -> bool {
@@ -115,6 +118,7 @@ fn wetter_per_touch() {
     for p in ["/sys", "/rd/1", "/sd0/1"] {
         kern::datei::einhaengen(p, &wurzel);
     }
+    massstab::setzen();
     kern::fenster::bildschirm(640, 360);
     kern::skin::anwenden(kern::skin::STANDARD, 2).unwrap();
     assert!(kern::abruf::abrufer_setzen(Box::new(Fest)));
@@ -159,7 +163,7 @@ fn wetter_per_touch() {
     bis(|| sys::foto().2 != ohne, "Werte im Raum");
     foto("z163_raum");
     desktop::fuehler::setzen(None);
-    std::thread::sleep(Duration::from_millis(600));
+    bis(|| sys::foto().2 == ohne, "Werte wieder weg");
     assert!(desktop::ui::knopf_mitte("wetter", K_ORT).is_some());
     if std::env::var_os("Q2_AUTOPILOT_NEU").is_some() {
         // Board: 8 s auf die Vorhersage warten, dann Foto
@@ -204,9 +208,9 @@ fn wetter_per_touch() {
 
     // Trefferliste verlassen mit „Zurück“ (Review Q4): Knopf „Ort“, suchen,
     // Zurück → wieder die Wetteranzeige wie vorher, Ort unverändert
-    let fenster = |px: &[u32]| -> Vec<u32> { (8..308).flat_map(|y| px[y * 640 + 20..y * 640 + 620].to_vec()).collect() };
+    let fenster = || Foto::jetzt().teil((20, 8, 600, 300));
     std::thread::sleep(Duration::from_millis(300));
-    let vorher = fenster(&sys::foto().2);
+    let vorher = fenster();
     let (x, y) = knopf(K_ORT);
     tipp(&mut g, &mut t, x, y);
     bis(|| sys::tastatur_soll().0, "Suchfeld mit Tastatur (2)");
@@ -220,13 +224,13 @@ fn wetter_per_touch() {
     tipp(&mut g, &mut t, x, oben + y);
     bis(|| titel_da("Weather") && !sys::tastatur_soll().0, "Trefferliste (2)");
     std::thread::sleep(Duration::from_millis(400));
-    let liste = fenster(&sys::foto().2);
+    let liste = fenster();
     assert_ne!(liste, vorher, "Trefferliste sichtbar");
     foto("q2_treffer_zurueck");
     let (x, y) = knopf(K_ZURUECK);
     tipp(&mut g, &mut t, x, y);
     std::thread::sleep(Duration::from_millis(400));
-    assert!(fenster(&sys::foto().2) == vorher, "nach Zurück wieder die Wetteranzeige");
+    assert!(fenster() == vorher, "nach Zurück wieder die Wetteranzeige");
     assert_eq!(desktop::konfig::wetter_ort().map(|o| o.name), Some("Zürich, Schweiz".to_string()));
 
     // Review 19.12. (Z16): leere Suche (nur Eingabe) fragt den Dienst nicht –
@@ -258,7 +262,20 @@ fn wetter_per_touch() {
     std::thread::sleep(Duration::from_millis(800));
     assert!(gibt(K_TAG) && !gibt(K_WLAN), "letzter Stand mit Verlauf");
     foto("z124_letzter_stand");
+    // Andere Sprache: Auch der Hinweis neben dem Stand wechselt mit, wie in
+    // einem frisch geöffneten Fenster
+    desktop::konfig::sprache_setzen(kern::sprache::Sprache::Deutsch);
+    std::thread::sleep(Duration::from_millis(800));
+    let umgestellt = fenster();
     kern::zwangsbeenden(pid, 2000);
+    bis(|| !titel_da("Weather") && !titel_da("Wetter"), "Wetter zu (deutsch)");
+    let pid = kern::starte_name("wetter").unwrap();
+    bis(|| titel_da("Wetter"), "Wetter offen (deutsch)");
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(fenster() == umgestellt, "der Hinweis steht noch in der alten Sprache da");
+    kern::zwangsbeenden(pid, 2000);
+    bis(|| !titel_da("Wetter"), "Wetter zu (deutsch, 2)");
+    desktop::konfig::sprache_setzen(kern::sprache::Sprache::Englisch);
     bis(|| !titel_da("Weather"), "Wetter zu (2)");
 
     // Ort ohne letzten Stand: Hinweis mit Knopf zum WLAN
@@ -315,8 +332,9 @@ fn wetter_per_touch() {
     // „Animationen“ steht auch das Symbol
     std::thread::sleep(Duration::from_millis(600));
     let bewegt = || -> (usize, usize) {
-        let (a, b) = (sys::foto().2, { std::thread::sleep(Duration::from_millis(400)); sys::foto().2 });
-        let anders = (0..a.len()).filter(|&i| a[i] != b[i] && i / 640 < 310).map(|i| (43..127).contains(&(i % 640)) && (88..182).contains(&(i / 640)));
+        let (a, b) = (Foto::jetzt(), { std::thread::sleep(Duration::from_millis(400)); Foto::jetzt() });
+        let (k, w) = (massstab::kante, a.w);
+        let anders = (0..a.px.len()).filter(|&i| a.px[i] != b.px[i] && i / w < k(310)).map(|i| (k(43)..k(127)).contains(&(i % w)) && (k(88)..k(182)).contains(&(i / w)));
         anders.fold((0, 0), |(im, sonst), drin| if drin { (im + 1, sonst) } else { (im, sonst + 1) })
     };
     assert_eq!(bewegt(), (0, 0), "ohne Animationen steht alles");

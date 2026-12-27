@@ -5,13 +5,32 @@
 #include <string.h>
 #include "native_dns.h"
 
+#define strlcpy test_strlcpy
+static size_t test_strlcpy(char *destination, const char *source, size_t capacity) {
+    size_t length = strlen(source);
+    if (capacity) {
+        size_t copied = length < capacity - 1 ? length : capacity - 1;
+        memcpy(destination, source, copied);
+        destination[copied] = '\0';
+    }
+    return length;
+}
+
 typedef int esp_err_t;
 typedef void *esp_http_client_handle_t;
+enum { HTTP_EVENT_ON_HEADER = 1 };
+typedef struct {
+    int event_id;
+    void *user_data;
+    const char *header_key, *header_value;
+} esp_http_client_event_t;
 typedef struct {
     const char *url, *cert_pem, *common_name, *user_agent;
     void *crt_bundle_attach;
     int timeout_ms, buffer_size, buffer_size_tx, max_redirection_count;
     bool disable_auto_redirect, keep_alive_enable;
+    esp_err_t (*event_handler)(esp_http_client_event_t *);
+    void *user_data;
 } esp_http_client_config_t;
 
 #define ESP_OK 0
@@ -29,7 +48,7 @@ static int read_timeouts, configured_timeout, timeout_setup_fail;
 static int response_status = 200;
 static int64_t reported_length = 2;
 static char configured_url[320], configured_name[256], host_header[256];
-static char auth_header[256], accept_header[128];
+static char auth_header[256], accept_header[128], range_header[64];
 
 esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *config) {
     assert(config->disable_auto_redirect && config->max_redirection_count == 0);
@@ -46,6 +65,7 @@ esp_err_t esp_http_client_set_header(esp_http_client_handle_t h, const char *nam
         snprintf(auth_header, sizeof(auth_header), "%s", value);
     }
     if (strcmp(name, "Accept") == 0) snprintf(accept_header, sizeof(accept_header), "%s", value);
+    if (strcmp(name, "Range") == 0) snprintf(range_header, sizeof(range_header), "%s", value);
     return ESP_OK;
 }
 esp_err_t esp_http_client_get_header(esp_http_client_handle_t h, const char *name, char **value) {
@@ -66,7 +86,13 @@ esp_err_t esp_http_client_set_timeout_ms(esp_http_client_handle_t h, int timeout
     return timeout_setup_fail ? -1 : ESP_OK;
 }
 int esp_http_client_get_status_code(esp_http_client_handle_t h) { (void)h; return response_status; }
-void esp_http_client_set_redirection(esp_http_client_handle_t h) { (void)h; assert(false); }
+esp_err_t esp_http_client_set_redirection(esp_http_client_handle_t h) { (void)h; assert(false); return ESP_OK; }
+esp_err_t esp_http_client_set_url(esp_http_client_handle_t h, const char *url) {
+    (void)h; (void)url; assert(false); return ESP_OK;
+}
+esp_err_t esp_http_client_set_user_data(esp_http_client_handle_t h, void *data) {
+    assert(h == &opens && data == NULL); return ESP_OK;
+}
 void esp_http_client_close(esp_http_client_handle_t h) { (void)h; }
 void esp_http_client_cleanup(esp_http_client_handle_t h) { (void)h; cleanups++; }
 int esp_http_client_read(esp_http_client_handle_t h, char *buffer, int length) {
@@ -149,6 +175,7 @@ int main(void) {
     assert(status == -34 && resolver_calls == 0 && opens == 0);
 #else
     assert(result == 2 && status == 200 && strcmp(output, "ok") == 0);
+    assert(range_header[0] == '\0');
     assert(strcmp(configured_url, "https://192.0.2.1:8123/api") == 0);
     assert(strcmp(configured_name, "ha.example") == 0);
     assert(strcmp(host_header, "ha.example:8123") == 0);
@@ -285,6 +312,17 @@ int main(void) {
         "https://ha.example:8123/api", "Bearer token", NULL, 0, 0,
         6, &status, active, receive_headers, receive_data, NULL) == -1);
     assert(headers_seen == 0 && data_seen == 0 && cleanups == closed_before + 1);
+    timeout_setup_fail = 0;
+    response_status = 200;
+    int authorization_before = authorization_calls;
+    int64_t length = 0;
+    esp_http_client_handle_t resumed = oeffnen(
+        "https://ha.example:8123/api", 0, NULL, NULL, &length, &status,
+        NULL, NULL, "ha.example", "ha.example:8123", true, 4096);
+    assert(resumed && strcmp(range_header, "bytes=4096-") == 0);
+    assert(authorization_calls == authorization_before);
+    esp_http_client_close(resumed);
+    esp_http_client_cleanup(resumed);
 #endif
     puts("Native HTTP tests passed");
     return 0;

@@ -265,7 +265,15 @@ unsafe fn dispatch(r: &mut Regs) {
         68 => match ebx {
             11 => r.eax = crate::prozess::eigener_heap().map_or(0, |h| h.groesse() as u32),
             12 => r.eax = sys::speicher_holen(ecx as usize) as usize as u32,
-            13 => r.eax = u32::from(unsafe { sys::speicher_frei(ecx as usize as *mut u8) }),
+            // 1 frei; 2 abgelehnt, liegt aber im eigenen Heap; 0 fremder Block
+            13 => {
+                let p = ecx as usize as *mut u8;
+                r.eax = match unsafe { sys::speicher_frei(p) } {
+                    true => 1,
+                    false if crate::prozess::eigener_heap().is_some_and(|h| h.enthaelt(p)) => 2,
+                    false => 0,
+                };
+            }
             20 => {
                 let p = edx as usize as *mut u8;
                 let heap = crate::prozess::eigener_heap();

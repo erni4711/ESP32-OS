@@ -9,10 +9,35 @@
  *
  * Der Name bleibt gleich: CMakeLists.txt übersetzt „quickjs-amalgam.c“ auf
  * Grösse. `neu` ist ein realloc des Aufrufers (Grösse 0 = freigeben), damit
- * alles im Heap des Programms liegt. */
+ * alles im Heap des Programms liegt.
+ *
+ * Die Systemuhr des Geräts geht nach UTC, und die C-Bibliothek kennt keine
+ * Zone: `new Date()` zeigte auf Webseiten eine oder zwei Stunden zu wenig.
+ * Die Ortszeit kommt darum vom Kern. (Der Name steht vor <time.h>, damit
+ * auch die Deklaration dort passt; unter Windows fragt QuickJS das System.) */
+#ifndef _WIN32
+#define localtime_r ns_localtime_r
+#endif
 #include <quickjs-amalgam.c>
 
+#ifndef _WIN32
+int64_t ns_ortszeit(int64_t utc); /* src/lib.rs */
+
+struct tm *ns_localtime_r(const time_t *restrict t, struct tm *restrict tm)
+{
+	time_t ort = (time_t)ns_ortszeit(*t);
+	return gmtime_r(&ort, tm);
+}
+#endif
+
 typedef void *ns_neu_fn(void *egal, void *alt, size_t n);
+
+/* `c` gross (klein: 0) oder klein (1); liefert, wie viele Zeichen in
+ * `aus` stehen (höchstens drei: ß wird SS) */
+int ns_unicode_buchstabe(uint32_t *aus, uint32_t c, int klein)
+{
+	return lre_case_conv(aus, c, klein);
+}
 
 /* Kanonische kombinierende Klasse (9 = Virama) */
 int ns_unicode_klasse(uint32_t c)

@@ -1,5 +1,5 @@
 //! Z138-Nachweis (PC): Im Musikplayer am Balken ziehen spult – in WAV, MP3,
-//! Ogg und MIDI, auch in der Pause. Ob es wirklich dort weitergeht, sagt der
+//! Ogg, MIDI und AAC, auch in der Pause. Ob es wirklich dort weitergeht, sagt der
 //! Ton: In der WAV-Datei steigt er jede Sekunde um 100 Hz. Der
 //! Lautstärkeregler im selben Fenster geht weiter.
 
@@ -91,7 +91,7 @@ fn foto(name: &str) {
 
 #[test]
 fn spulen_in_allen_formaten() {
-    let wurzel = std::env::temp_dir().join("esp32os_z138_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_z138_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     let (sys_dir, sd) = (wurzel.join("sys"), wurzel.join("sd"));
     std::fs::create_dir_all(sys_dir.join("settings")).unwrap();
@@ -103,6 +103,8 @@ fn spulen_in_allen_formaten() {
     for (von, nach) in [("Testton 1.mp3", "02 Ton.mp3"), ("cc0_daring_heart.ogg", "03 Herz.ogg"), ("Testmelodie.mid", "04 Melodie.mid")] {
         std::fs::copy(daten.join(von), musik_dir.join(nach)).unwrap();
     }
+
+    std::fs::copy(daten.join("aac_mono.m4a"), sd.join("Takt.m4a")).unwrap();
 
     kern::init(&kern::PC, desktop::PROGRAMME);
     kern::fenster::bildschirm(640, 360);
@@ -220,5 +222,18 @@ fn spulen_in_allen_formaten() {
         eprintln!("{name}: {g} s, nach dem Spulen noch {dauer:.1} s (erwartet {rest:.1})");
         assert!((dauer - rest).abs() < 1.6, "{name}: {dauer:.1} statt {rest:.1} s");
     }
+
+    // AAC aus „Dateien“, 48 kHz mono: eine Sekunde 1000 Hz, Pause, Rauschen,
+    // Anschläge mit 440 Hz
+    assert_eq!(desktop::dateimanager::programm_fuer("Takt.m4a"), Some("musik"));
+    assert!(kern::datei::starten("/sys/musik", "/sd0/1/Takt.m4a") > 0);
+    bis(5, || zustand().0 == "Takt.m4a" && zustand().1 && gesamt() == 3, "AAC spielt");
+    std::thread::sleep(Duration::from_millis(200));
+    let h = hz(200);
+    assert!((960..1040).contains(&h), "am Anfang klingen 1000 Hz, nicht {h}");
+    f.tippen(balken_punkt(680));
+    bis(2, || zustand().2 == 2, "bei 0:02");
+    let h = hz(300);
+    assert!((400..480).contains(&h), "bei 0:02 klingen 440 Hz, nicht {h}");
     assert!(kern::neue_abstuerze().is_empty());
 }

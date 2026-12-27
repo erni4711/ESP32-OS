@@ -45,6 +45,22 @@ entries:
     codec_ext8:w1256 (netsurf_nur_lesen)
     codec_ext8:w1257 (netsurf_nur_lesen)
     codec_ext8:w1258 (netsurf_nur_lesen)
+    # libparserutils codecs/8859_tables.h: ISO-8859-1 bis -16
+    codec_8859:t1 (netsurf_nur_lesen)
+    codec_8859:t2 (netsurf_nur_lesen)
+    codec_8859:t3 (netsurf_nur_lesen)
+    codec_8859:t4 (netsurf_nur_lesen)
+    codec_8859:t5 (netsurf_nur_lesen)
+    codec_8859:t6 (netsurf_nur_lesen)
+    codec_8859:t7 (netsurf_nur_lesen)
+    codec_8859:t8 (netsurf_nur_lesen)
+    codec_8859:t9 (netsurf_nur_lesen)
+    codec_8859:t10 (netsurf_nur_lesen)
+    codec_8859:t11 (netsurf_nur_lesen)
+    codec_8859:t13 (netsurf_nur_lesen)
+    codec_8859:t14 (netsurf_nur_lesen)
+    codec_8859:t15 (netsurf_nur_lesen)
+    codec_8859:t16 (netsurf_nur_lesen)
     # libcss src/select/dispatch.c: Funktionstabelle der Eigenschaften
     dispatch:prop_dispatch (netsurf_nur_lesen)
     # libhubbub src/treebuilder/initial.c: bekannte DOCTYPEs

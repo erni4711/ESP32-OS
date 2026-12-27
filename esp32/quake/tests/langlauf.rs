@@ -1,7 +1,7 @@
 //! Langlauf (nur PC, 32 Bit): Quake startet wie auf dem Board – Stapel
 //! 512 KB, PAK stückweise über `Pak::Lesen` – und spielt nacheinander alle
 //! Shareware-Level (start, e1m1 … e1m8) mit simulierten Touch-Eingaben
-//! (laufen, drehen, schießen, springen, Waffe wechseln), Bildzeiten wie am
+//! (laufen, drehen, schiessen, springen, Waffe wechseln), Bildzeiten wie am
 //! Board (2/55 s, ab und zu 3/55 und 4/55 s). Dazwischen Spielstand
 //! speichern und laden, „map“ und „restart“. Je Level: Hunk/Cache/Zone und
 //! der bisher tiefste Stapel des Quake-Threads. Zum Schluss Blick unter
@@ -311,7 +311,7 @@ impl Lauf {
         let st = stapel_kb().map_or("> Markierung".to_string(), |k| format!("{k} KB"));
         println!(
             "[{was:>10}] Karte {:<6} Bilder {:>6}  Hunk frei {:>5} KB (unten {:>5}, oben {:>4}), Cache {:>5} KB/{:>3}, \
-             Zone frei {:>5} B (größter {:>5}), Stapel {st}, Leben {:>4}, Tode {}, Weg {:.0}, Schüsse {}, \
+             Zone frei {:>5} B (grösster {:>5}), Stapel {st}, Leben {:>4}, Tode {}, Weg {:.0}, Schüsse {}, \
              sv.active {}, cls.state {}, key_dest {}, {:.0} s",
             kartenname(),
             self.gesamt,

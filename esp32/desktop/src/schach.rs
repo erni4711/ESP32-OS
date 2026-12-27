@@ -22,14 +22,27 @@ pub const FH: i32 = 308;
 /// Brett (Arbeitsbereich): links die Reihenzahlen, unten die Linien.
 pub const BX: i32 = 22;
 pub const BY: i32 = 1;
-pub const ZELLE: i32 = 30;
-/// Tafel rechts: Stand, Zugliste, Knöpfe (unten bündig mit dem Brett).
-const SX: i32 = BX + 8 * ZELLE + 18;
-const SW: i32 = FW - 10 - SX - 8;
-const LISTE: ui::Lage = (SX, 44, SW, 100);
-const ZUG_ZEILE: i32 = 23;
 const KH: i32 = 40;
-const KNOPF_Y: i32 = BY + 8 * ZELLE - 2 * KH - 8;
+
+/// Kantenlänge eines Felds: 30, auf dem höheren Schirm 32 (dort genau 40
+/// Displaypunkte).
+pub fn zelle() -> i32 {
+    30 + crate::hoeher(16) / 8
+}
+
+/// Tafel rechts: linke Kante und Breite.
+fn tafel() -> (i32, i32) {
+    let x = BX + 8 * zelle() + 18;
+    (x, FW - 10 - x - 8)
+}
+
+/// Zugliste und wie viele Züge sie zeigt; darunter die Knöpfe, unten bündig
+/// mit dem Brett.
+fn liste() -> (ui::Lage, usize) {
+    let (x, b) = tafel();
+    let mehr = crate::hoeher(16);
+    ((x, 44, b, 100 + mehr), 4 + mehr as usize / 16)
+}
 pub const K_NEU: u32 = 10;
 pub const K_STUFE: u32 = 11;
 pub const K_FARBE: u32 = 12;
@@ -528,11 +541,21 @@ pub fn bewerten(s: &Stellung) -> i32 {
 
 fn ordnen(s: &Stellung, z: &mut [Zug]) {
     // MVV-LVA: wertvolles Opfer mit billigem Täter zuerst, dann Umwandlungen
-    z.sort_by_key(|z| {
+    let rang = |z: &Zug| {
         let opfer = WERT[s.f[z.nach as usize].unsigned_abs() as usize];
         let taeter = WERT[s.f[z.von as usize].unsigned_abs() as usize];
         -(opfer * 10 - taeter / 10 + if z.umw != 0 { WERT[z.umw as usize] } else { 0 })
-    });
+    };
+    // einfügen, ohne Speicher zu holen: das läuft je Knoten einmal
+    for i in 1..z.len() {
+        let (zug, r) = (z[i], rang(&z[i]));
+        let mut j = i;
+        while j > 0 && r < rang(&z[j - 1]) {
+            z[j] = z[j - 1];
+            j -= 1;
+        }
+        z[j] = zug;
+    }
 }
 
 /// Höchstens so viele Knoten je Tiefe (am Board einige Sekunden); wird es
@@ -902,47 +925,88 @@ fn abstand_aller(f: &[Form], x: f32, y: f32) -> f32 {
     f.iter().map(|f| abstand(f, x, y)).fold(f32::MAX, f32::min)
 }
 
-/// Figur in der Kantenlänge `g` als vier Lagen Deckung (4 Bit je Punkt, siehe
+/// Figur als vier Lagen Deckung (4 Bit je Gerätepunkt, siehe
 /// [`Zeichner::deckung`]): Rand, Füllung, Schatten rechts, Innenlinien. Einmal
 /// gerechnet, danach kostet eine Figur nur vier kleine Bilder.
 struct Figurbild {
+    /// Kantenlänge in Gerätepunkten
     g: i32,
     lagen: [Vec<u8>; 4],
 }
 
+/// `g`: Kantenlänge in logischen Punkten.
 fn figurbild(typ: i8, g: i32) -> Figurbild {
-    let form = &FORMEN[typ as usize - 1];
+    figurbild_genau(typ, kern::mass::punkte(g))
+}
+
+/// Alle Figuren in Feldgrösse, in der Reihenfolge von [`FORMEN`]; der andere
+/// Kern hilft beim Rechnen (Platz belegt nur das Programm selbst).
+fn figuren() -> Vec<Figurbild> {
+    let alle: Vec<_> = FORMEN.iter().map(|_| kern::schloss::Mutex::new(Figurbild::leer(kern::mass::punkte(zelle())))).collect();
+    kern::zuzweit::verteilen(alle.len(), &|i| figur_rechnen(&FORMEN[i], &mut alle[i].lock().unwrap_or_else(|e| e.into_inner())));
+    alle.into_iter().map(|b| b.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
+}
+
+/// `g`: Kantenlänge in Gerätepunkten.
+fn figurbild_genau(typ: i8, g: i32) -> Figurbild {
+    let mut b = Figurbild::leer(g);
+    figur_rechnen(&FORMEN[typ as usize - 1], &mut b);
+    b
+}
+
+impl Figurbild {
+    fn leer(g: i32) -> Figurbild {
+        Figurbild { g, lagen: std::array::from_fn(|_| vec![0; (g as usize).div_ceil(2) * g as usize]) }
+    }
+}
+
+fn figur_rechnen(form: &Figurform, b: &mut Figurbild) {
+    let g = b.g;
     let zb = (g as usize).div_ceil(2);
-    let mut lagen: [Vec<u8>; 4] = std::array::from_fn(|_| vec![0u8; zb * g as usize]);
     let mass = 30.0 / g as f32;
     // Randstärke in Bildpunkten
     let rand = (1.05 / mass).max(1.0);
+    // Von einem Punkt zum nächsten ändert sich ein Abstand höchstens um 1: Wo
+    // er weit über `hoch` oder unter -0,5 liegt, ist für die nächsten Punkte
+    // schon klar, dass sie ganz draussen oder ganz drinnen sind. Den Abstand
+    // zu rechnen ist hier fast die ganze Arbeit
+    struct Reihe<'a> {
+        form: &'a [Form],
+        hoch: f32,
+        d: f32,
+        bis: i32,
+    }
+    impl Reihe<'_> {
+        fn bei(&mut self, x: i32, p: (f32, f32), mass: f32) -> f32 {
+            if x >= self.bis {
+                self.d = abstand_aller(self.form, p.0, p.1) / mass;
+                // (ein Hundertstel Luft für Rundungen)
+                self.bis = x + 1 + ((self.d - self.hoch).max(-0.5 - self.d) - 0.01).clamp(0.0, 1000.0) as i32;
+            }
+            self.d
+        }
+    }
+    let voll = |v: f32| v.clamp(0.0, 1.0);
     for y in 0..g {
-        let mut weiter = 0;
+        let reihe = |form, hoch| Reihe { form, hoch, d: 0.0, bis: 0 };
+        let (mut umriss, mut daneben, mut linien) = (reihe(form.umriss, rand + 0.5), reihe(form.umriss, 0.5), reihe(form.linien, 0.5));
         for x in 0..g {
-            if x < weiter {
-                continue;
-            }
             let (fx, fy) = ((x as f32 + 0.5) * mass, (y as f32 + 0.5) * mass);
-            let d = abstand_aller(form.umriss, fx, fy) / mass;
+            let d = umriss.bei(x, (fx, fy), mass);
             if d >= rand + 0.5 {
-                // so weit nach rechts ist sicher auch noch nichts
-                weiter = x + 1 + (d - rand - 0.5) as i32;
                 continue;
             }
-            let voll = |v: f32| v.clamp(0.0, 1.0);
             let innen = voll(0.5 - d);
             let (mut schatten, mut linie) = (0.0, 0.0);
             if innen > 0.0 {
-                schatten = innen * voll(0.5 + abstand_aller(form.umriss, fx + 2.6, fy) / mass);
-                linie = innen * voll(0.5 - abstand_aller(form.linien, fx, fy) / mass);
+                schatten = innen * voll(0.5 + daneben.bei(x, (fx + 2.6, fy), mass));
+                linie = innen * voll(0.5 - linien.bei(x, (fx, fy), mass));
             }
-            for (l, a) in lagen.iter_mut().zip([voll(0.5 - d + rand), innen, schatten, linie]) {
+            for (l, a) in b.lagen.iter_mut().zip([voll(0.5 - d + rand), innen, schatten, linie]) {
                 l[y as usize * zb + x as usize / 2] |= ((a * 15.0 + 0.5) as u8) << (4 * (x & 1));
             }
         }
     }
-    Figurbild { g, lagen }
 }
 
 /// Farben der vier Lagen (Elfenbein und Anthrazit – auf hellen und dunklen
@@ -964,9 +1028,11 @@ fn figur_auf_glas(z: &mut Zeichner<'_>, b: &Figurbild, x: i32, y: i32, weiss: bo
 }
 
 fn figur_in(z: &mut Zeichner<'_>, b: &Figurbild, x: i32, y: i32, farben: [u32; 4]) {
-    for (l, c) in b.lagen.iter().zip(farben) {
-        z.deckung(x, y, b.g, b.g, l, zu565(c));
-    }
+    z.geraet(|z, l| {
+        for (lage, c) in b.lagen.iter().zip(farben) {
+            z.deckung(l.x(x), l.y(y), b.g, b.g, lage, zu565(c));
+        }
+    });
 }
 
 /// Holz: helle und dunkle Felder, im dunklen Design gedämpft.
@@ -991,6 +1057,9 @@ struct Zustand {
     stufe: usize,
     /// Du spielst Weiss.
     du_weiss: bool,
+    /// Die angefangene Partie (und deine Farbe) vor „Neues Spiel“: Sie bleibt
+    /// auch gespeichert, bis du in der neuen gezogen hast.
+    vorige: Option<(Partie, bool)>,
     wahl: Option<u8>,
     /// Umwandlung: dieser Zug wartet auf die Wahl der Figur.
     umwandlung: Option<Zug>,
@@ -1000,6 +1069,25 @@ struct Zustand {
 }
 
 impl Zustand {
+    /// Hat der Mensch in dieser Partie schon gezogen?
+    fn eigener_zug(&self) -> bool {
+        self.p.verlauf.iter().any(|(s, _)| s.weiss == self.du_weiss)
+    }
+
+    /// „Zug zurück“ erst mit einem eigenen Zug („KolibriOS“: immer).
+    fn zurueck_an(&self) -> bool {
+        self.eigener_zug() || self.vorige.is_some() || kern::thema::oldschool()
+    }
+
+    fn neue_partie(&mut self, du_weiss: bool) {
+        let schade = self.eigener_zug() && self.p.ende.is_none();
+        let alt = core::mem::replace(&mut self.p, Partie::neu(Stellung::start()));
+        if schade {
+            self.vorige = Some((alt, self.du_weiss));
+        }
+        (self.du_weiss, self.wahl) = (du_weiss, None);
+    }
+
     fn lage(&self) -> Lage {
         if self.p.ende.is_some() {
             Lage::Vorbei
@@ -1033,17 +1121,17 @@ pub fn zuletzt() -> String {
 fn feld_lage(s: u8, du_weiss: bool) -> (i32, i32) {
     let (r, c) = ((s / 8) as i32, (s % 8) as i32);
     let (zeile, spalte) = if du_weiss { (7 - r, c) } else { (r, 7 - c) };
-    (BX + spalte * ZELLE, BY + zeile * ZELLE)
+    (BX + spalte * zelle(), BY + zeile * zelle())
 }
 
 /// Mitte eines Felds im Arbeitsbereich (für Tests), z. B. „e2“.
 pub fn feld_mitte(name: &str, du_weiss: bool) -> (i32, i32) {
     let (x, y) = feld_lage(feld_lesen(name).expect("Feld"), du_weiss);
-    (x + ZELLE / 2, y + ZELLE / 2)
+    (x + zelle() / 2, y + zelle() / 2)
 }
 
 fn feld_bei(x: i32, y: i32, du_weiss: bool) -> Option<u8> {
-    let (spalte, zeile) = ((x - BX).div_euclid(ZELLE), (y - BY).div_euclid(ZELLE));
+    let (spalte, zeile) = ((x - BX).div_euclid(zelle()), (y - BY).div_euclid(zelle()));
     if !(0..8).contains(&spalte) || !(0..8).contains(&zeile) {
         return None;
     }
@@ -1053,8 +1141,9 @@ fn feld_bei(x: i32, y: i32, du_weiss: bool) -> Option<u8> {
 
 fn knopf_lage(id: u32) -> ui::Lage {
     let i = (id - K_NEU) as i32;
-    let w = (SW - 8) / 2;
-    (SX + (i % 2) * (w + 8), KNOPF_Y + (i / 2) * (KH + 8), w, KH)
+    let (x, b) = tafel();
+    let w = (b - 8) / 2;
+    (x + (i % 2) * (w + 8), BY + 8 * zelle() - (2 - i / 2) * (KH + 8) + 8, w, KH)
 }
 
 /// Alle 64 Felder in einem Zug: Grund, Markierung, Zielpunkt, Figur.
@@ -1067,10 +1156,11 @@ fn brett_zeichnen(z: &Zustand) {
     }
     let marken = Marken { letzter: z.p.letzter(), wahl: z.wahl, ziele, schach: z.p.s.im_schach().then(|| z.p.s.koenig(z.p.s.weiss)) };
     let r = brettecke();
+    let ende = 8 * zelle() - r;
     sys::malen(|m| {
         // runde Ecken des Bretts: dahinter das Glas
-        for (x, y) in [(BX, BY), (BX + 8 * ZELLE - r, BY), (BX, BY + 8 * ZELLE - r), (BX + 8 * ZELLE - r, BY + 8 * ZELLE - r)] {
-            kern::fenster::grund_malen(m, (x, y, r, r), kern::thema::Grundart::Grund);
+        for (x, y) in [(BX, BY), (BX + ende, BY), (BX, BY + ende), (BX + ende, BY + ende)] {
+            ui::z_grund(m, (x, y, r, r));
         }
         for s in 0..64u8 {
             feld_malen(m, z, &marken, s, z.p.s.f[s as usize]);
@@ -1095,6 +1185,7 @@ fn brettecke() -> i32 {
 fn feld_malen(m: &mut Zeichner<'_>, z: &Zustand, marken: &Marken, s: u8, figur: i8) {
     let (hell, dunkel) = if ui::farben().dunkel { FELDER_DUNKEL } else { FELDER };
     let r = brettecke();
+    let g = zelle();
     let (x, y) = feld_lage(s, z.du_weiss);
     let mut grund = if (s / 8 + s % 8) % 2 == 1 { hell } else { dunkel };
     if marken.letzter.is_some_and(|l| l.von == s || l.nach == s) {
@@ -1107,17 +1198,17 @@ fn feld_malen(m: &mut Zeichner<'_>, z: &Zustand, marken: &Marken, s: u8, figur: 
         grund = SCHACH;
     }
     let (links, oben) = (x == BX, y == BY);
-    let (rechts, unten) = (x == BX + 7 * ZELLE, y == BY + 7 * ZELLE);
+    let (rechts, unten) = (x == BX + 7 * g, y == BY + 7 * g);
     let ecke = |an: bool| if an { r } else { 0 };
-    m.rund(x, y, ZELLE, ZELLE, Ecken { ol: ecke(links && oben), or: ecke(rechts && oben), ur: ecke(rechts && unten), ul: ecke(links && unten) }, grund);
+    m.rund(x, y, g, g, Ecken { ol: ecke(links && oben), or: ecke(rechts && oben), ur: ecke(rechts && unten), ul: ecke(links && unten) }, grund);
     if marken.ziele >> s & 1 != 0 {
         // Zielfeld: Punkt (leer) bzw. Ring um die Figur (Schlag)
-        let (cx, cy) = (x + ZELLE / 2, y + ZELLE / 2);
+        let (cx, cy) = (x + g / 2, y + g / 2);
         if figur == 0 {
             m.scheibe(cx, cy, 10, ZIEL);
         } else {
-            m.scheibe(cx, cy, 30, ZIEL);
-            m.scheibe(cx, cy, 24, grund);
+            m.scheibe(cx, cy, g, ZIEL);
+            m.scheibe(cx, cy, g - 6, grund);
         }
     }
     if figur != 0 {
@@ -1151,48 +1242,48 @@ fn zug_zeigen(z: &Zustand) {
         liegt[a as usize] = 0;
     }
     let (_, a, b) = wege[0];
-    let felder = (a.0 - b.0).abs().max((a.1 - b.1).abs()) / ZELLE;
+    let felder = (a.0 - b.0).abs().max((a.1 - b.1).abs()) / zelle();
     let ms = 140 + 20 * felder;
+    let g = zelle();
+    let mut darunter = ui::Darunter::neu(wege.len(), (g, g), kern::mass::display());
+    let mut gleiten = |m: &mut Zeichner<'_>, t: f32| {
+        darunter.zurueck(m);
+        for &(figur, von, (x, y)) in &wege {
+            darunter.malen(m, (x, y, g, g), ui::unterwegs(von, (x, y), t), |m| figur_zeichnen(m, &z.figuren[figur.unsigned_abs() as usize - 1], x, y, figur > 0));
+        }
+    };
+    // zuerst das ganze Brett (Zielpunkte weg), die Figuren noch am alten Platz
+    sys::neuzeichnen(3);
+    sys::malen(|m| {
+        for s in 0..64u8 {
+            feld_malen(m, z, &marken, s, liegt[s as usize]);
+        }
+        gleiten(m, 0.0);
+    });
+    sys::neuzeichnen(2);
     let t0 = sys::zeit_ns();
-    // Lagen im vorigen Bild; beim ersten das ganze Brett (Zielpunkte weg)
-    let mut vorher: Option<Vec<(i32, i32)>> = None;
     loop {
-        let t = ((sys::zeit_ns() - t0) / 1_000_000) as i32;
-        if t >= ms {
+        sys::warten_bild();
+        let t = sys::bild_zeit().saturating_sub(t0) as f32 / (ms as f32 * 1e6);
+        if t >= 1.0 {
             return;
         }
-        let t = t as f32 / ms as f32;
-        let t = t * t * (3.0 - 2.0 * t);
-        let bei = |a: i32, b: i32| a + ((b - a) as f32 * t) as i32;
-        let jetzt: Vec<(i32, i32)> = wege.iter().map(|(_, a, b)| (bei(a.0, b.0), bei(a.1, b.1))).collect();
-        let beruehrt = |l: &[(i32, i32)], (x, y): (i32, i32)| l.iter().any(|p| (p.0 - x).abs() < ZELLE && (p.1 - y).abs() < ZELLE);
         sys::neuzeichnen(3);
-        sys::malen(|m| {
-            for s in 0..64u8 {
-                let l = feld_lage(s, z.du_weiss);
-                if vorher.as_ref().is_none_or(|v| beruehrt(v, l)) || beruehrt(&jetzt, l) {
-                    feld_malen(m, z, &marken, s, liegt[s as usize]);
-                }
-            }
-            for ((figur, ..), (x, y)) in wege.iter().zip(&jetzt) {
-                figur_zeichnen(m, &z.figuren[figur.unsigned_abs() as usize - 1], *x, *y, *figur > 0);
-            }
-        });
+        sys::malen(|m| gleiten(m, t * t * (3.0 - 2.0 * t)));
         sys::neuzeichnen(2);
-        vorher = Some(jetzt);
-        sys::warten(1);
     }
 }
 
 /// Reihen und Linien am Rand des Bretts.
 fn rand_zeichnen(z: &Zustand) {
     let f = ui::farben();
+    let g = zelle();
     sys::malen(|m| {
         for i in 0..8 {
             let reihe = if z.du_weiss { b'8' - i } else { b'1' + i };
             let linie = if z.du_weiss { b'a' + i } else { b'h' - i };
             let i = i32::from(i);
-            for (x, y, w, c) in [(2, BY + i * ZELLE + ZELLE / 2, BX - 4, reihe), (BX + i * ZELLE, BY + 8 * ZELLE + 7, ZELLE, linie)] {
+            for (x, y, w, c) in [(2, BY + i * g + g / 2, BX - 4, reihe), (BX + i * g, BY + 8 * g + 7, g, linie)] {
                 ui::z_mitte(m, x, y, w, Schrift::Klein, core::str::from_utf8(&[c]).unwrap_or(""), f.text2);
             }
         }
@@ -1245,28 +1336,31 @@ fn zugliste(p: &Partie, zeilen: usize) -> Vec<(String, String, String)> {
 fn leiste_zeichnen(z: &Zustand) {
     let f = ui::farben();
     let (titel, zusatz, farbe) = stand(z);
-    let zuege = zugliste(&z.p, 4);
+    let (liste, zeilen) = liste();
+    let (sx, sw) = tafel();
+    let zuege = zugliste(&z.p, zeilen);
     let weiss_zuletzt = z.p.verlauf.last().is_some_and(|(s, _)| s.weiss);
     // König der Seite am Zug, am Ende der des Siegers
     let koenig = if z.p.ende == Some(Ende::Matt) { !z.p.s.weiss } else { z.p.s.weiss };
-    ui::grund((SX, 0, SW, LISTE.1 + LISTE.3));
+    ui::grund((sx, 0, sw, liste.1 + liste.3));
     sys::malen(|m| {
-        figur_auf_glas(m, &z.figuren[KOENIG as usize - 1], SX, 5, koenig);
-        ui::z_text(m, SX + 40, 12, SW - 40, Schrift::Titel, titel, farbe);
+        figur_auf_glas(m, &z.figuren[KOENIG as usize - 1], sx, 5, koenig);
+        ui::z_text(m, sx + 40, 12, sw - 40, Schrift::Titel, titel, farbe);
         match &z.meldung {
-            Some(s) => ui::z_text(m, SX + 40, 31, SW - 40, Schrift::Klein, s, f.orange),
-            None => ui::z_text(m, SX + 40, 31, SW - 40, Schrift::Klein, zusatz, f.text2),
+            Some(s) => ui::z_text(m, sx + 40, 31, sw - 40, Schrift::Klein, s, f.orange),
+            None => ui::z_text(m, sx + 40, 31, sw - 40, Schrift::Klein, zusatz, f.text2),
         };
         if z.umwandlung.is_some() {
             return;
         }
-        ui::z_karte(m, f, LISTE);
-        let (x, y, w, h) = LISTE;
+        ui::z_karte(m, f, liste);
+        let (x, y, w, h) = liste;
+        let zh = (h - 8) / zeilen as i32;
         if zuege.is_empty() {
-            ui::z_mitte(m, x + 10, y + h / 2, w - 20, Schrift::Text, t("No moves yet", "Noch keine Züge"), f.text3);
+            ui::z_mitte(m, x + 10, y + h / 2, w - 20, Schrift::Text, t("No moves yet", "Noch keine Züge"), f.text2);
         }
         for (i, (nr, weiss, schwarz)) in zuege.iter().enumerate() {
-            let cy = y + 4 + i as i32 * ZUG_ZEILE + ZUG_ZEILE / 2 + 1;
+            let cy = y + 4 + i as i32 * zh + zh / 2 + 1;
             let letzte = i + 1 == zuege.len();
             ui::z_text(m, x + 16, cy, 36, Schrift::Klein, nr, f.text2);
             for (x, s, neu) in [(x + 56, weiss, letzte && weiss_zuletzt), (x + 186, schwarz, letzte && !weiss_zuletzt)] {
@@ -1288,23 +1382,28 @@ fn knoepfe_zeichnen(z: &Zustand) {
     let farbe = if z.du_weiss { t("Play black", "Schwarz spielen") } else { t("Play white", "Weiss spielen") };
     // „Neues Spiel“ erst am Ende hervorheben
     let neu = if z.p.ende.is_some() { Art::Haupt } else { Art::Normal };
-    for (id, name, art) in [(K_NEU, t("New game", "Neues Spiel"), neu), (K_STUFE, stufe.as_str(), Art::Normal), (K_FARBE, farbe, Art::Normal), (K_ZURUECK, t("Take back", "Zug zurück"), Art::Normal)] {
+    let zurueck = if z.zurueck_an() { Art::Normal } else { Art::Aus };
+    for (id, name, art) in [(K_NEU, t("New game", "Neues Spiel"), neu), (K_STUFE, stufe.as_str(), Art::Normal), (K_FARBE, farbe, Art::Normal), (K_ZURUECK, if z.vorige.is_some() { t("Old game", "Altes Spiel") } else { t("Take back", "Zug zurück") }, zurueck)] {
         ui::knopf(id, knopf_lage(id), art, name);
     }
 }
+
+/// Kantenlänge der Figuren bei der Umwandlung.
+const UMWANDLUNG_G: i32 = 60;
 
 /// Umwandlung: vier Figuren zur Auswahl an der Stelle der Zugliste.
 fn umwandlung_zeichnen(z: &Zustand) {
     let f = ui::farben();
     let namen = [t("Queen", "Dame"), t("Rook", "Turm"), t("Bishop", "Läufer"), t("Knight", "Springer")];
-    let bilder = UMWANDLUNGEN.map(|u| figurbild(u, 60));
-    let b = (SW - 24) / 4;
-    let lage = |i: usize| (SX + i as i32 * (b + 8), LISTE.1, b, LISTE.3);
+    let bilder = UMWANDLUNGEN.map(|u| figurbild(u, UMWANDLUNG_G));
+    let ((x, y, b, h), _) = liste();
+    let b = (b - 24) / 4;
+    let lage = |i: usize| (x + i as i32 * (b + 8), y, b, h);
     sys::malen(|m| {
         for (i, (bild, name)) in bilder.iter().zip(namen).enumerate() {
             let (x, y, w, h) = lage(i);
             ui::z_flaeche(m, f, (x, y, w, h), Art::Normal);
-            figur_auf_glas(m, bild, x + (w - bild.g) / 2, y + 6, z.du_weiss);
+            figur_auf_glas(m, bild, x + (w - UMWANDLUNG_G) / 2, y + 6, z.du_weiss);
             ui::z_mitte(m, x + 4, y + h - 17, w - 8, Schrift::Klein, name, f.text);
         }
     });
@@ -1313,9 +1412,19 @@ fn umwandlung_zeichnen(z: &Zustand) {
     }
 }
 
-fn zeichnen(z: &Zustand) {
+fn fenster() {
+    sys::fenster_fuellend((FX, FY, FW, FH + crate::hoeher(24)), 0xF0F0F0, t("Chess", "Schach"));
+}
+
+fn zeichnen(z: &mut Zustand) {
+    // der Stil hat gewechselt: andere Feldgrösse
+    if z.figuren[0].g != kern::mass::punkte(zelle()) {
+        z.figuren = figuren();
+    }
     sys::neuzeichnen(1);
-    sys::fenster_fuellend((FX, FY, FW, FH), 0xF0F0F0, t("Chess", "Schach"));
+    fenster();
+    let g = zelle();
+    sys::tippfelder(&[kern::fenster::Tippfeld { lage: (BX, BY, g, g), schritt: (g, g), anzahl: (8, 8), rund: 0 }]);
     ui::seite();
     rand_zeichnen(z);
     brett_zeichnen(z);
@@ -1343,13 +1452,16 @@ fn speichern(z: &Zustand) {
     if OHNE_SPEICHERN.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
+    // (nach „Neues Spiel“ zählt das alte bis zum ersten eigenen Zug, die
+    // neue Stufe aber sofort)
+    let (p, weiss) = z.vorige.as_ref().map_or((&z.p, z.du_weiss), |(p, w)| (p, *w));
     // Stufe;Farbe;aktuelle Stellung;Anfangsstellung;Züge (Verlauf bleibt
     // für „Zurück“ und Wiederholungen auch nach einem Neustart)
-    crate::konfig::schach_setzen(&format!("{};{};{};{};{}", z.stufe, if z.du_weiss { "w" } else { "b" }, z.p.s.fen(), z.p.anfang().fen(), z.p.zuege_text()));
+    crate::konfig::schach_setzen(&format!("{};{};{};{};{}", z.stufe, if weiss { "w" } else { "b" }, p.s.fen(), p.anfang().fen(), p.zuege_text()));
 }
 
 fn laden() -> Zustand {
-    let mut z = Zustand { p: Partie::neu(Stellung::start()), stufe: 1, du_weiss: true, wahl: None, umwandlung: None, meldung: None, figuren: (BAUER..=KOENIG).map(|t| figurbild(t, ZELLE)).collect() };
+    let mut z = Zustand { p: Partie::neu(Stellung::start()), stufe: 1, du_weiss: true, vorige: None, wahl: None, umwandlung: None, meldung: None, figuren: figuren() };
     if let Some(s) = crate::konfig::schach().filter(|_| !OHNE_SPEICHERN.load(std::sync::atomic::Ordering::Relaxed)) {
         let mut t = s.splitn(5, ';');
         if let (Some(st), Some(fa), Some(fen)) = (t.next(), t.next(), t.next()) {
@@ -1398,12 +1510,14 @@ fn tippen(z: &mut Zustand, feld: u8) -> bool {
 
 /// Programm „schach“.
 pub fn programm() {
+    sys::fenster_voraus(&fenster);
     let mut z = laden();
     sys::maske(0xC000_0027);
-    zeichnen(&z);
+    zeichnen(&mut z);
     loop {
         let warten = if z.lage() == Lage::ComputerDran { 10 } else { 100 };
         let mut gezogen = false;
+        let konnte_zurueck = (z.zurueck_an(), z.vorige.is_some());
         // schon ganz gezeichnet
         let mut fertig = false;
         match sys::warte_ereignis_max(warten) {
@@ -1415,7 +1529,7 @@ pub fn programm() {
                     zug_zeigen(&z);
                 }
             }
-            1 => zeichnen(&z),
+            1 => zeichnen(&mut z),
             2 => while sys::taste() & 0xFF != 1 {},
             3 => {
                 z.meldung = None;
@@ -1429,8 +1543,7 @@ pub fn programm() {
                         }
                     }
                     K_NEU => {
-                        z.p = Partie::neu(Stellung::start());
-                        z.wahl = None;
+                        z.neue_partie(z.du_weiss);
                         gezogen = true;
                     }
                     K_STUFE => {
@@ -1439,22 +1552,21 @@ pub fn programm() {
                     }
                     K_FARBE => {
                         // Seite wechseln: neue Partie, der Computer beginnt mit Weiss
-                        z.du_weiss = !z.du_weiss;
-                        z.p = Partie::neu(Stellung::start());
-                        z.wahl = None;
+                        z.neue_partie(!z.du_weiss);
                         gezogen = true;
                     }
                     K_ZURUECK => {
                         // eigenen Zug samt Antwort zurücknehmen
                         // nur, wenn es einen eigenen Zug gibt (sonst spielte der
                         // Computer seinen ersten Zug gleich wieder)
-                        let eigener = z.p.verlauf.iter().any(|(s, _)| s.weiss == z.du_weiss);
-                        if eigener {
+                        if z.eigener_zug() {
                             while z.p.zurueck() {
                                 if z.p.s.weiss == z.du_weiss {
                                     break;
                                 }
                             }
+                        } else if let Some(v) = z.vorige.take() {
+                            (z.p, z.du_weiss) = v;
                         } else {
                             z.meldung = Some(t("Nothing to take back", "Nichts zurückzunehmen").into());
                         }
@@ -1464,7 +1576,7 @@ pub fn programm() {
                     _ => {}
                 }
                 if gezogen || umwandlung.is_some() {
-                    zeichnen(&z);
+                    zeichnen(&mut z);
                     fertig = true;
                 }
             }
@@ -1479,7 +1591,7 @@ pub fn programm() {
                             zug_zeigen(&z);
                         }
                         if z.umwandlung != vorher {
-                            zeichnen(&z);
+                            zeichnen(&mut z);
                         } else {
                             stand_zeichnen(&z);
                         }
@@ -1489,10 +1601,13 @@ pub fn programm() {
             _ => {}
         }
         if gezogen {
+            if z.eigener_zug() {
+                z.vorige = None;
+            }
             speichern(&z);
-            if z.p.ende.is_some() && !fertig {
-                // „Neues Spiel“ wird zum Hauptknopf
-                zeichnen(&z);
+            if (z.p.ende.is_some() || konnte_zurueck != (z.zurueck_an(), z.vorige.is_some())) && !fertig {
+                // „Neues Spiel“ wird zum Hauptknopf, „Zug zurück“ geht jetzt
+                zeichnen(&mut z);
             } else if !fertig {
                 stand_zeichnen(&z);
             }
@@ -1504,6 +1619,28 @@ pub fn programm() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Übersprungene Abstände ändern nichts: jede Figur bei jedem Massstab wie
+    /// Punkt für Punkt gerechnet.
+    #[test]
+    fn figuren_wie_punkt_fuer_punkt() {
+        for g in [30, UMWANDLUNG_G].into_iter().flat_map(|g| [g, (g * 5 + 2) / 4, g * 2]) {
+            let mass = 30.0 / g as f32;
+            let rand = (1.05 / mass).max(1.0);
+            for typ in BAUER..=KOENIG {
+                let (form, b) = (&FORMEN[typ as usize - 1], figurbild_genau(typ, g));
+                for (y, x) in (0..g).flat_map(|y| (0..g).map(move |x| (y, x))) {
+                    let (fx, fy) = ((x as f32 + 0.5) * mass, (y as f32 + 0.5) * mass);
+                    let voll = |v: f32| v.clamp(0.0, 1.0);
+                    let d = abstand_aller(form.umriss, fx, fy) / mass;
+                    let innen = voll(0.5 - d);
+                    let soll = [voll(0.5 - d + rand), innen, innen * voll(0.5 + abstand_aller(form.umriss, fx + 2.6, fy) / mass), innen * voll(0.5 - abstand_aller(form.linien, fx, fy) / mass)];
+                    let ist = b.lagen.each_ref().map(|l| l[y as usize * (g as usize).div_ceil(2) + x as usize / 2] >> (4 * (x & 1)) & 15);
+                    assert_eq!(ist, soll.map(|a| (a * 15.0 + 0.5) as u8), "Figur {typ}, {g} Punkte, ({x}, {y})");
+                }
+            }
+        }
+    }
 
     #[test]
     fn fen_hin_und_zurueck() {
@@ -1669,7 +1806,7 @@ mod tests {
     /// verschieden aus; in beiden Grössen.
     #[test]
     fn figuren_im_feld() {
-        for g in [ZELLE, 60] {
+        for g in [30, 32, UMWANDLUNG_G] {
             let alle: Vec<Figurbild> = (BAUER..=KOENIG).map(|t| figurbild(t, g)).collect();
             let zb = (g as usize).div_ceil(2);
             for (i, b) in alle.iter().enumerate() {

@@ -6,6 +6,24 @@ use core::ffi::c_char;
 unsafe extern "C" {
     fn esp32os_absturz_holen(name: *mut c_char, nl: i32, grund: *mut c_char, gl: i32) -> i32;
     fn esp32os_absturz_speicher(aus: *mut u32) -> i32;
+    fn esp32os_absturz_merken(name: *const c_char, grund: *const c_char);
+}
+
+/// Name des „Programms“ für [`neustart_haengt`].
+pub const ANZEIGE: &str = "@anzeige";
+
+/// Die Anzeige steht: Grund merken und das ganze Gerät neu starten. Kein
+/// `esp_restart`: Das ruft erst alle Dienste zum Aufräumen auf, und einer von
+/// ihnen kann der sein, der hängt.
+pub fn neustart_haengt() -> ! {
+    // SAFETY: Zeichenketten leben statisch; danach nur noch der Reset.
+    unsafe {
+        esp32os_absturz_merken(c"@anzeige".as_ptr(), c"no picture for 90 s".as_ptr());
+        esp_idf_svc::sys::esp_rom_software_reset_system();
+    }
+    loop {
+        core::hint::spin_loop();
+    }
 }
 
 /// (Programm/Task, Grund) des Absturzes vor dem letzten Neustart; der Merker

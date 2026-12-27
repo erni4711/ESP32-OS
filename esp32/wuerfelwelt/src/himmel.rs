@@ -46,7 +46,7 @@ pub fn roete(zeit: f32) -> f32 {
     (1.0 - (h / 0.3).abs()).clamp(0.0, 1.0)
 }
 
-/// Tönung der (vorbeleuchteten) Blockfarben: Tag weiß, Abendrot warm,
+/// Tönung der (vorbeleuchteten) Blockfarben: Tag weiss, Abendrot warm,
 /// Nacht bläulich gedämpft (Mondlicht).
 pub fn tageslicht(zeit: f32) -> [f32; 3] {
     let t = tag(zeit);

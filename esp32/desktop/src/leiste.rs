@@ -3,6 +3,7 @@
 //! Akku, Uhr). Sie liegt auf dem untersten Streifen des Bildschirms, den
 //! grosse Fenster frei lassen.
 
+use kern::ordnen::Ordnen;
 use crate::shell::{self, Anwendung, LEISTE_H, bildschirm, starten};
 use crate::ui::{self, Schrift, Zeichen};
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -138,21 +139,22 @@ fn rechts(w: i32, akku: bool, wlan: bool, speicher: bool) -> Rechts {
     Rechts { x: x - 9 - 42, speicher, wlan, akku, uhr }
 }
 
-/// Kennung des Aussehens (Stil, Design, Glas, Akzent, Symbole, Bild): ändert
-/// sie sich, gelten die gemerkten Symbole nicht mehr.
+/// Kennung des Aussehens (Stil, Design, Glas, Akzent, Symbole samt Tag auf dem
+/// Kalender, Bild): ändert sie sich, gelten die gemerkten Symbole nicht mehr.
 pub(crate) fn aussehen_stand() -> u32 {
     use kern::thema::{AKZENT, KLARHEIT, STIL};
-    let teile = [STIL.load(Relaxed), u8::from(ui::farben().dunkel), KLARHEIT.load(Relaxed), AKZENT.load(Relaxed), crate::symbole::ART.load(Relaxed)];
+    let teile = [STIL.load(Relaxed), u8::from(ui::farben().dunkel), KLARHEIT.load(Relaxed), AKZENT.load(Relaxed), crate::symbole::ART.load(Relaxed), crate::symbole::tag() as u8];
     teile.iter().fold(kern::glas::DESKTOP_STAND.load(Relaxed), |h, t| h.wrapping_mul(31).wrapping_add(u32::from(*t)))
 }
 
 /// Fenster der Programme in fester Reihenfolge (Start): ohne Dienste, deren
 /// Fenster noch den Programmnamen tragen, und ohne das Startmenü (Q2.3).
 pub(crate) fn programmfenster(eigen: u32) -> Vec<kern::fenster::FensterInfo> {
-    let dienste: Vec<u32> = kern::liste().iter().filter(|p| matches!(p.name, "@menu" | "@schnell" | "@ordner")).map(|p| p.pid).collect();
+    let dienst = |name: &str| matches!(name, "@menu" | "@schnell" | "@ordner") || name == "@suche" && !kern::thema::oldschool();
+    let dienste: Vec<u32> = kern::liste().iter().filter(|p| dienst(p.name)).map(|p| p.pid).collect();
     let mut liste: Vec<_> =
         sys::fenster_liste().into_iter().filter(|f| f.ebene == 0 && f.pid != eigen && !f.titel.starts_with('@') && !dienste.contains(&f.pid)).collect();
-    liste.sort_by_key(|f| (f.pid, f.tid));
+    liste.ordnen_je(|f| (f.pid, f.tid));
     // Z116: Rückfragen und Dialoge sind Fenster desselben Programms – ein
     // Eintrag genügt (im Stil „KolibriOS“ wie dort je Fenster einer)
     if !kern::thema::oldschool() {
@@ -173,7 +175,7 @@ fn zusammen(slot: usize) -> Vec<kern::fenster::FensterInfo> {
     let mut alle = sys::fenster_liste();
     let Some(pid) = alle.iter().find(|f| f.slot == slot).map(|f| f.pid) else { return Vec::new() };
     alle.retain(|f| if kern::thema::oldschool() { f.slot == slot } else { f.pid == pid && f.ebene == 0 });
-    alle.sort_by_key(|f| f.tid);
+    alle.ordnen_je(|f| f.tid);
     alle
 }
 
@@ -186,6 +188,16 @@ pub(crate) fn fenster_nach_vorn(slot: usize) {
 /// zuerst, sonst bemerkte es den Druck erst nach ihr.
 pub(crate) fn schliessen(slot: usize) {
     zusammen(slot).iter().rev().for_each(|f| _ = kern::fenster::knopf_druecken_in(f.slot, 1));
+}
+
+/// Alle Fenster des Programms `pid` schliessen wie mit dem ×; false = es hat
+/// keine.
+pub(crate) fn programm_schliessen(pid: u32) -> bool {
+    let mut alle = sys::fenster_liste();
+    alle.retain(|f| f.pid == pid && f.ebene == 0);
+    alle.ordnen_je(|f| f.tid);
+    alle.iter().rev().for_each(|f| _ = kern::fenster::knopf_druecken_in(f.slot, 1));
+    !alle.is_empty()
 }
 
 /// Symbol des Programms `pid`.
@@ -227,12 +239,26 @@ pub(crate) fn farben_hier(k: Option<&kern::glas::Kulisse>, w: i32, y0: i32) -> &
     kern::thema::farben_ueber(k, (0, y0, w, LEISTE_H))
 }
 
+/// Was in der Leiste schon gezeichnet steht: Sie wechselt oft, aber meist nur
+/// an einer Stelle. Ganz neu kostet sie am Waveshare rund 100 ms Rechenzeit,
+/// gerade wenn ein Programm startet.
+#[derive(Default)]
+struct Gezeichnet {
+    /// Aussehen und Teilung der Leiste; ändert es sich, ist alles neu
+    aussehen: Option<(u32, i32)>,
+    /// Einträge (Symbol, aktiv, minimiert), „+N“ und Ende der Kapsel
+    eintraege: (Vec<(usize, bool, bool)>, usize, i32),
+    /// Uhr, freier Speicher, WLAN, Akku, Punkt
+    rechts: (String, Option<String>, u32, u8, bool),
+}
+
 /// Zeichnet die Leiste; liefert alle Fenster der Liste und die Slots der
 /// Fenster ohne eigenen Eintrag (hinter „+N“).
 /// `symbole`: schon vergrösserte Programmsymbole (Index, Bild) im Heap der
-/// Taskleiste, siehe [`aufraeumen`].
-fn zeichnen(w: i32, y0: i32, eigen: u32, symbole: &mut Vec<(usize, Rgba)>, insel: bool, speicher: Option<&str>) -> (Vec<kern::fenster::FensterInfo>, Vec<usize>) {
+/// Taskleiste, siehe [`aufraeumen`]. `da`: was davon schon da steht.
+fn zeichnen(w: i32, y0: i32, eigen: u32, symbole: &mut Vec<(usize, Rgba)>, insel: bool, speicher: Option<&str>, da: &mut Gezeichnet) -> (Vec<kern::fenster::FensterInfo>, Vec<usize>) {
     if kern::thema::oldschool() {
+        *da = Gezeichnet::default();
         return crate::alt::leiste_zeichnen(w, y0, eigen, symbole);
     }
     let k = kern::glas::desktop();
@@ -253,6 +279,12 @@ fn zeichnen(w: i32, y0: i32, eigen: u32, symbole: &mut Vec<(usize, Rgba)>, insel
     let links = KAPSEL_X + if felder > 0 { felder as i32 * FELD + 10 } else { 0 };
     crate::insel::FREI.store((links as u32) << 16 | (r.x - 6) as u32, Relaxed);
     let mut eintraege: Vec<usize> = liste.iter().take(sichtbar).map(|f| symbol_von(f.pid)).collect();
+    let kapsel = if felder > 0 { KAPSEL_X + felder as i32 * FELD + 4 } else { KAPSEL_X };
+    let jetzt = Gezeichnet {
+        aussehen: Some((aussehen_stand() ^ kern::sprache::aktuell() as u32, r.x)),
+        eintraege: (liste.iter().zip(&eintraege).map(|(f, &s)| (s, f.aktiv && !f.minimiert, f.minimiert)).collect(), verdeckt.len(), kapsel),
+        rechts: (String::new(), speicher.map(str::to_string), wlan, akku, crate::notify::UNGELESEN.load(Relaxed) != 0),
+    };
     aufraeumen(symbole, |i| i >= LOGO || eintraege.contains(&i));
     let mut bild = |i: usize| match symbole.iter().position(|(n, _)| *n == i) {
         Some(p) => p,
@@ -268,59 +300,80 @@ fn zeichnen(w: i32, y0: i32, eigen: u32, symbole: &mut Vec<(usize, Rgba)>, insel
     let zeit = sys::uhrzeit();
     let uhr = format!("{:02}:{:02}", bcd(zeit & 0xFF), bcd(zeit >> 8 & 0xFF));
     let mehr = format!("+{}", verdeckt.len());
-    let neu = crate::notify::UNGELESEN.load(Relaxed) != 0;
+    let neu = jetzt.rechts.4;
+    let jetzt = Gezeichnet { rechts: (uhr.clone(), jetzt.rechts.1, wlan, akku, neu), ..jetzt };
+    // Abschnitte, die sich geändert haben (x, Breite). Die Schatten der
+    // Kapseln reichen 9 Punkte weit und dürfen über die Grenzen gehen: In
+    // jedem Abschnitt entsteht alles, nur beschnitten.
+    let mut teile: Vec<(i32, i32)> = Vec::with_capacity(2);
+    if da.aussehen != jetzt.aussehen {
+        teile.push((0, w));
+    } else {
+        if da.eintraege != jetzt.eintraege {
+            let von = KAPSEL_X - 10;
+            teile.push((von, (da.eintraege.2.max(kapsel) + 10).min(r.x - 10) - von));
+        }
+        if da.rechts != jetzt.rechts {
+            teile.push((r.x - 10, w - r.x + 10));
+        }
+    }
+    *da = jetzt;
 
     sys::neuzeichnen(1);
     sys::fenster((w - 1) as u32, (y0 as u32) << 16 | (LEISTE_H - 1) as u32, 0x01_000000, 0, None);
-    sys::malen(|z| {
-        match k {
-            Some(k) => k.einsetzen(z, (0, 0, w, LEISTE_H), schirm),
-            None => z.fuellen565(0, 0, w, LEISTE_H, kern::grafik::zu565(f.grund)),
-        }
-        ui::z_glas(z, (4, OBEN, HOCH, HOCH), HOCH / 2, &f.leiste, k, schirm, true);
-        ui::z_symbol(z, &symbole[start].1, 24 - SYMBOL / 2, OBEN + 6);
-    });
-    sys::malen(|z| {
-        if felder > 0 {
-            ui::z_glas(z, (KAPSEL_X, OBEN, felder as i32 * FELD + 4, HOCH), HOCH / 2, &f.leiste, k, schirm, true);
-        }
-        for (i, (fe, s)) in liste.iter().zip(&eintraege).enumerate() {
-            let cx = KAPSEL_X + 2 + FELD / 2 + i as i32 * FELD;
-            let b = &symbole[*s].1;
-            ui::z_symbol(z, b, cx - b.w as i32 / 2, OBEN + 4 + (SYMBOL - b.h as i32) / 2);
-            // aktiv: Strich darunter; offen: Punkt; minimiert: nichts
-            if fe.aktiv && !fe.minimiert {
-                ui::z_schleier(z, (cx - 7, OBEN + 34, 14, 3), 1, (kern::thema::akzent_text_auf(f), 256));
-            } else if !fe.minimiert {
-                ui::z_schleier(z, (cx - 1, OBEN + 34, 3, 3), 1, (f.text, 150));
+    for &(tx, tb) in &teile {
+        sys::malbereich(Some((tx, 0, tb, LEISTE_H)));
+        sys::malen(|z| {
+            match k {
+                Some(k) => k.einsetzen(z, (0, 0, w, LEISTE_H), schirm),
+                None => z.fuellen565(0, 0, w, LEISTE_H, kern::grafik::zu565(f.grund)),
             }
-        }
-        if !verdeckt.is_empty() {
-            let x = KAPSEL_X + 2 + sichtbar as i32 * FELD;
-            ui::z_mitte(z, x, OBEN + HOCH / 2, FELD, Schrift::TextFett, &mehr, f.text);
-        }
-    });
-    sys::malen(|z| {
-        let cy = OBEN + HOCH / 2;
-        ui::z_glas(z, (r.x, OBEN, w - 4 - r.x, HOCH), HOCH / 2, &f.leiste, k, schirm, true);
-        ui::z_zeichen(z, r.x + 24, cy, 20, Zeichen::Tastatur, f.text);
-        ui::z_senkrecht(z, f, r.x + 43, cy - 8, 16);
-        if let (Some(x), Some(s)) = (r.speicher, speicher) {
-            ui::z_mitte(z, x, cy - 7, SPEICHER_B, Schrift::KleinFett, s, f.text);
-            ui::z_mitte(z, x, cy + 8, SPEICHER_B, Schrift::Klein, kern::sprache::t("free", "frei"), f.text2);
-        }
-        if let Some(x) = r.wlan {
-            ui::z_zeichen(z, x + 10, cy - 1, 20, wlan_zeichen(wlan), if wlan & 2 != 0 { f.text } else { f.text2 });
-        }
-        if let Some(x) = r.akku {
-            ui::z_akku(z, f, x, cy, akku);
-        }
-        ui::z_text(z, r.uhr, cy, 60, Schrift::TextFett, &uhr, f.text);
-        // Z90: ungelesene Mitteilungen
-        if neu {
-            z.scheibe(w - 13, OBEN + 9, 8, kern::thema::akzent());
-        }
-    });
+            ui::z_glas(z, (4, OBEN, HOCH, HOCH), HOCH / 2, &f.leiste, k, schirm, true);
+            ui::z_symbol(z, &symbole[start].1, 24 - SYMBOL / 2, OBEN + 6);
+        });
+        sys::malen(|z| {
+            if felder > 0 {
+                ui::z_glas(z, (KAPSEL_X, OBEN, felder as i32 * FELD + 4, HOCH), HOCH / 2, &f.leiste, k, schirm, true);
+            }
+            for (i, (fe, s)) in liste.iter().zip(&eintraege).enumerate() {
+                let cx = KAPSEL_X + 2 + FELD / 2 + i as i32 * FELD;
+                let b = &symbole[*s].1;
+                ui::z_symbol_mitte(z, b, cx, OBEN + 4 + SYMBOL / 2);
+                // aktiv: Strich darunter; offen: Punkt; minimiert: nichts
+                if fe.aktiv && !fe.minimiert {
+                    ui::z_schleier(z, (cx - 7, OBEN + 34, 14, 3), 1, (kern::thema::akzent_text_auf(f), 256));
+                } else if !fe.minimiert {
+                    ui::z_schleier(z, (cx - 1, OBEN + 34, 3, 3), 1, (f.text, 150));
+                }
+            }
+            if !verdeckt.is_empty() {
+                let x = KAPSEL_X + 2 + sichtbar as i32 * FELD;
+                ui::z_mitte(z, x, OBEN + HOCH / 2, FELD, Schrift::TextFett, &mehr, f.text);
+            }
+        });
+        sys::malen(|z| {
+            let cy = OBEN + HOCH / 2;
+            ui::z_glas(z, (r.x, OBEN, w - 4 - r.x, HOCH), HOCH / 2, &f.leiste, k, schirm, true);
+            ui::z_zeichen(z, r.x + 24, cy, 20, Zeichen::Tastatur, f.text);
+            ui::z_senkrecht(z, f, r.x + 43, cy - 8, 16);
+            if let (Some(x), Some(s)) = (r.speicher, speicher) {
+                ui::z_mitte(z, x, cy - 7, SPEICHER_B, Schrift::KleinFett, s, f.text);
+                ui::z_mitte(z, x, cy + 8, SPEICHER_B, Schrift::Klein, kern::sprache::t("free", "frei"), f.text2);
+            }
+            if let Some(x) = r.wlan {
+                ui::z_zeichen(z, x + 10, cy - 1, 20, wlan_zeichen(wlan), if wlan & 2 != 0 { f.text } else { f.text2 });
+            }
+            if let Some(x) = r.akku {
+                ui::z_akku(z, f, x, cy, akku);
+            }
+            ui::z_text(z, r.uhr, cy, 60, Schrift::TextFett, &uhr, f.text);
+            // Z90: ungelesene Mitteilungen (mit Luft zum runden Rand)
+            if neu {
+                z.scheibe(w - 14, OBEN + 10, 8, kern::thema::akzent());
+            }
+        });
+    }
+    sys::malbereich(None);
     ui::ziel(KNOPF_START, (0, 0, 48, LEISTE_H));
     for (i, fe) in liste.iter().take(sichtbar).enumerate() {
         // Knopf nach dem Fenster-Slot, nicht nach der Stelle in der Liste: ein
@@ -373,7 +426,10 @@ pub fn eintrag_menue() {
     let programm = kern::liste().iter().find(|p| p.pid == f.pid).map_or("", |p| p.name);
     let app = shell::anwendungen().into_iter().find(|a| a.programm == programm);
     let name = app.as_ref().map_or(f.titel.clone(), |a| a.name().to_string());
-    let mut eintraege = vec![name.as_str()];
+    // im Stil „KolibriOS“ wie früher nur der Name; sonst sagt der Eintrag, was
+    // er tut (die Leiste selbst zeigt nur Symbole)
+    let zeigen = if kern::thema::oldschool() { name } else { zeigen_text(&name) };
+    let mut eintraege = vec![zeigen.as_str()];
     eintraege.extend(app.is_some().then(|| t("New window", "Neues Fenster")));
     // (zuunterst, gleich über dem Finger)
     eintraege.push(t("Close", "Schliessen"));
@@ -390,6 +446,13 @@ pub fn eintrag_menue() {
         (Some(_), _) => schliessen(slot),
         _ => {}
     }
+}
+
+/// Erster Eintrag im Menü der Leiste: „Notizen anzeigen“.
+pub fn zeigen_text(name: &str) -> String {
+    let s = if kern::sprache::aktuell() == kern::sprache::Sprache::Deutsch { format!("{name} anzeigen") } else { format!("Show {name}") };
+    // (der Titel eines fremden Fensters kann lang sein)
+    if glatt::breite(Schrift::Text, &s) > 240 { kern::sprache::t("Show window", "Fenster anzeigen").to_string() } else { s }
 }
 
 /// Hinweise zu Gesten zeigen (nur am Gerät; Tests stellen es eigens an).
@@ -444,21 +507,24 @@ fn hinweis_stile() {
     }
     crate::konfig::widget_speichern(SCHLUESSEL, "1");
     // bleibt, bis man darauf tippt
-    let text = kern::sprache::t("New: Liquid Glass and Plain. Choose your look in Settings, Personalise.", "Neu: Liquid Glass und Schlicht. Aussehen wählen unter Einstellungen, Personalisieren.");
+    let text = kern::sprache::t("New: Liquid Glass and Plain. Choose your look in Settings, Personalise.", "Neu: Liquid Glass und Schlicht. Wählen unter Einstellungen, Aussehen.");
     let _ = kern::datei::starten("/sys/@notify", &format!("'{text}' -dI >einstellungen style"));
 }
 
 /// Rollschritte auf der Leiste (Ereignis 6) zu einem Wisch nach oben
-/// zusammenzählen: true, wenn er weit genug ist (einmal je Wisch).
+/// zusammenzählen: true, sobald die Übersicht aufgehen soll (einmal je
+/// Wisch). Liegt der Finger noch, gleich beim ersten Schritt: Sie folgt ihm
+/// und geht wieder zu, wenn er umkehrt.
 pub(crate) fn nach_oben_gewischt(wisch: &mut (i32, u32)) -> bool {
     // (Inhalt weiter = positive Schritte)
     let sy = sys::maus(7) as i16 as i32;
     let jetzt = sys::zeitzaehler();
-    if jetzt.wrapping_sub(wisch.1) > 40 {
+    // (umgekehrt: Der nächste Schritt nach oben zählt wieder)
+    if jetzt.wrapping_sub(wisch.1) > 40 || sy < 0 {
         wisch.0 = 0;
     }
-    *wisch = (wisch.0 + sy, jetzt);
-    let weit = wisch.0 >= 3;
+    *wisch = (wisch.0 + sy.max(0), jetzt);
+    let weit = wisch.0 >= if sys::eingabe::beruehrung().is_some() { 1 } else { 3 };
     if weit {
         wisch.0 = -1000;
     }
@@ -481,6 +547,7 @@ pub fn taskbar() {
     // Z161: Anzeige des freien Speichers und wann zuletzt gemessen
     let (mut speicher, mut gemessen) = (None, None);
     let mut symbole: Vec<(usize, Rgba)> = Vec::new();
+    let mut da = Gezeichnet::default();
     // Symbole des Startmenüs, die noch auszupacken sind
     let mut vorrat = Vec::new();
     let (mut glas_fehlt, mut rahmen_teil) = (false, 0);
@@ -491,22 +558,39 @@ pub fn taskbar() {
     // S1: Änderungen der Fensterliste sofort (Ereignis statt Abfrage)
     sys::fensterliste_beobachten();
     loop {
-        let e = sys::warte_ereignis_max(match (vorrat.is_empty() && !glas_fehlt, ruhe.gleich()) {
+        let mut e = sys::warte_ereignis_max(match (vorrat.is_empty() && !glas_fehlt, ruhe.gleich()) {
+            (false, _) if kern::start_laeuft() => 10,
             (false, _) => 3,
             (_, true) => 10,
             _ => 50,
         });
-        if e == 0 && glas_fehlt {
-            // Glas der Fenster vorrechnen: das nächste öffnet dann schneller
-            if !kern::glas::vorrechnen(24) {
-                // danach der Rahmen, Teil für Teil, und die Seitenleisten der
-                // beiden meistbenutzten Programme
-                glas_fehlt = kern::fenster::rahmen_vorrechnen(rahmen_teil) || rahmen_teil < 10;
-                if let Some(l) = [crate::einstellungen::LEISTE, crate::dateimanager::SEITE].get(rahmen_teil.wrapping_sub(8)) {
-                    kern::fenster::flaeche_vorrechnen(*l, 16, &ui::farben().seite);
-                }
-                rahmen_teil += 1;
+        // Ändert sich die Fensterliste, während die Leiste zeichnet, geht das
+        // Ereignis verloren (der Beginn des Zeichnens löscht es): Ohne diesen
+        // Blick käme der neue Eintrag erst nach allem, was unten in Ruhe
+        // vorgerechnet wird
+        if e == 0 && kern::fenster::LISTE_GEAENDERT_MS.load(Relaxed) != 0 {
+            e = 1;
+        }
+        // (vor dem Blick auf die Liste: Was danach kommt, meldet sich wieder)
+        let geaendert = if e == 1 { kern::fenster::LISTE_GEAENDERT_MS.swap(0, Relaxed) } else { 0 };
+        // (ging ein Programm zu, ist vielleicht wieder Platz für das Glas)
+        glas_fehlt |= geaendert != 0 && !kern::thema::oldschool();
+        if e == 0 && glas_fehlt && !kern::start_laeuft() {
+            // Den Rahmen der Fenster vorrechnen, Teil für Teil, und die
+            // Seitenleisten der beiden meistbenutzten Programme: das nächste
+            // öffnet dann schneller
+            // Dann das Glas unter allem, was rollt
+            glas_fehlt = kern::fenster::rahmen_vorrechnen(rahmen_teil) || rahmen_teil < 12 || kern::glasbild::weiter();
+            if let Some(l) = [crate::einstellungen::leiste(), crate::dateimanager::seite()].get(rahmen_teil.wrapping_sub(8)) {
+                kern::fenster::flaeche_vorrechnen(*l, 16, &ui::farben().seite);
             }
+            // Was „Einstellungen“ und „Info“ beim ersten Mal rechnen
+            match rahmen_teil {
+                10 => crate::einstellungen::geraet_vorbereiten(),
+                11 => drop(crate::shell::logo(crate::shell::LOGO_INFO)),
+                _ => {}
+            }
+            rahmen_teil += 1;
             continue;
         }
         if e == 0
@@ -547,7 +631,7 @@ pub fn taskbar() {
         ruhe.pruefen(&stand.1, stand.2);
         match e {
             1 => {
-                let m = kern::fenster::LISTE_GEAENDERT_MS.swap(0, Relaxed);
+                let m = geaendert;
                 // Beim Öffnen eines Programms ändert sich die Fensterliste
                 // mehrmals (angelegt, Titel, aktiv). Zu sehen ist davon hier
                 // nur wenig – ohne Unterschied nicht neu zeichnen, das hielte
@@ -561,7 +645,14 @@ pub fn taskbar() {
                     rahmen_teil = 0;
                     vorrat = if kern::thema::oldschool() { Vec::new() } else { crate::startmenue::vorrat() };
                 }
-                (liste, verdeckt) = zeichnen(w, y0, eigen, &mut symbole, insel, speicher.as_deref());
+                // Der Kern verlangt es (nicht nur die Fensterliste): alles
+                if m == 0 {
+                    da = Gezeichnet::default();
+                }
+                if erst {
+                    sys::fensterebene(2, u32::MAX, 1);
+                }
+                (liste, verdeckt) = zeichnen(w, y0, eigen, &mut symbole, insel, speicher.as_deref(), &mut da);
                 letzte = stand.clone();
                 // S1-Messung: Eintrag gezeichnet – wie lange nach der
                 // Änderung der Fensterliste (Log, am Board ausgewertet)
@@ -571,7 +662,6 @@ pub fn taskbar() {
                 }
                 if erst {
                     hinweis_stile();
-                    sys::fensterebene(2, u32::MAX, 1);
                     erst = false;
                 }
             }
@@ -580,6 +670,8 @@ pub fn taskbar() {
                 let (id, rechts) = (k >> 8, k & 2 != 0);
                 match id {
                     KNOPF_START => starten("@menu"),
+                    // auf dem leeren Desktop schriebe sie ins Nichts: die Suche
+                    KNOPF_TASTATUR if !kern::thema::oldschool() && !sys::tastatur_soll().0 && !sys::fenster_liste().iter().any(|f| f.ebene >= 0 && !f.minimiert && !f.titel.starts_with('@')) => starten("@suche"),
                     KNOPF_TASTATUR => sys::tastatur_umschalten(),
                     // langer Druck auf die Uhr = Bildschirmfoto
                     KNOPF_UHR if rechts => starten("@screenshot"),
@@ -612,14 +704,15 @@ pub fn taskbar() {
                         }
                     }
                     id if id >= KNOPF_FENSTER => {
-                        // aktiv → minimieren, sonst nach vorne – nach dem
-                        // Stand von jetzt, nicht dem der letzten Zeichnung
+                        // aktiv → minimieren, sonst (und aus der Übersicht)
+                        // nach vorne – nach dem Stand von jetzt, nicht dem
+                        // der letzten Zeichnung
                         let slot = (id - KNOPF_FENSTER) as usize;
                         if rechts && !kern::thema::oldschool() {
                             let _ = kern::datei::starten("/sys/@leistenmenue", &slot.to_string());
                         } else if liste.iter().any(|f| f.slot == slot) {
                             let alle = zusammen(slot);
-                            if alle.iter().any(|f| f.aktiv && !f.minimiert) {
+                            if alle.iter().any(|f| f.aktiv && !f.minimiert) && !crate::uebersicht::war_offen() {
                                 alle.iter().rev().for_each(|f| _ = sys::minimieren(0, f.slot as u32));
                             } else {
                                 fenster_nach_vorn(slot);
@@ -641,7 +734,7 @@ pub fn taskbar() {
                 symbole.clear();
             }
             letzte = stand;
-            (liste, verdeckt) = zeichnen(w, y0, eigen, &mut symbole, insel, speicher.as_deref());
+            (liste, verdeckt) = zeichnen(w, y0, eigen, &mut symbole, insel, speicher.as_deref(), &mut da);
         }
     }
 }

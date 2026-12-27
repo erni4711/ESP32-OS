@@ -1,0 +1,58 @@
+Messprogramm panelmess auf dem Guition, 24.12.2026 (bauen_flashen.ps1 -Bin panelmess -Board guition)
+Alle Zeiten: ein volles Bild in nativer Auflösung (RGB565) bei laufender Anzeige.
+
+480×800, 562176 Takte je Bild, 34 MHz gewünscht → 60.48 Bilder/s
+Display eingerichtet
+ohne Last: 60.463 Bilder/s über 300 Bildwechsel, Abstand 16534–16544 µs
+Zustand 0A Ok([9c]), Signal 0E Ok([0]), Fehler 05 Ok([0]), Format 0C Ok([50])
+Zeile 45 [Ok(826), Ok(826), Ok(827), Ok(827), Ok(827), Ok(828)]
+lesen (PIE)                    1 Kern(e):   3.61 ms je Bild (bis   4.04),  213 MB/s
+memset                         1 Kern(e):   4.53 ms je Bild (bis   5.02),  170 MB/s
+memcpy                         1 Kern(e):   9.45 ms je Bild (bis   9.73),   81 MB/s
+kopieren (PIE)                 1 Kern(e):   9.47 ms je Bild (bis   9.85),   81 MB/s
+drehen 8x8 (PIE)               1 Kern(e):   8.99 ms je Bild (bis   9.45),   85 MB/s
+lesen (PIE)                    2 Kern(e):   3.77 ms je Bild (bis   3.98),  204 MB/s
+memset                         2 Kern(e):   5.49 ms je Bild (bis   5.92),  140 MB/s
+memcpy                         2 Kern(e):   8.47 ms je Bild (bis   8.88),   91 MB/s
+kopieren (PIE)                 2 Kern(e):   9.78 ms je Bild (bis  10.19),   79 MB/s
+drehen 8x8 (PIE)               2 Kern(e):  13.60 ms je Bild (bis  13.78),   56 MB/s
+AXI-DMA PSRAM-PSRAM    je 32768 B:   6.91 ms je Bild,  109 MB/s (ESP_OK)
+AXI-DMA PSRAM-PSRAM    je 131072 B:   4.83 ms je Bild,  136 MB/s (ESP_OK)
+AXI-DMA PSRAM-intern   je 32768 B:   6.42 ms je Bild,  117 MB/s (ESP_OK)
+AXI-DMA PSRAM-intern   je  8192 B:  11.73 ms je Bild,   64 MB/s (ESP_OK)
+AXI-DMA intern-PSRAM   je 32768 B:   6.12 ms je Bild,  123 MB/s (ESP_OK)
+AXI-DMA intern-PSRAM   je  8192 B:  11.24 ms je Bild,   67 MB/s (ESP_OK)
+2D-DMA PSRAM-PSRAM      480x800:   4.61 ms je Bild,  167 MB/s (ESP_OK)
+2D-DMA PSRAM-PSRAM      480x 64:   4.89 ms je Bild,  157 MB/s (ESP_OK)
+2D-DMA PSRAM-intern      64x 64:   6.88 ms je Bild,  112 MB/s (ESP_OK)
+2D-DMA PSRAM-intern     128x 64:   4.25 ms je Bild,  181 MB/s (ESP_OK)
+2D-DMA intern-PSRAM      64x 64:   5.01 ms je Bild,  153 MB/s (ESP_OK)
+2D-DMA intern-PSRAM     128x 64:   2.60 ms je Bild,  295 MB/s (ESP_OK)
+drehen intern-intern 64x64 (PIE): 0.60 ms je Bild, 1276 MB/s
+kopieren intern-intern (PIE): 0.35 ms je Bild, 2163 MB/s
+L2 lädt voraus (Auslöser 0):
+lesen (PIE)                    1 Kern(e):   3.21 ms je Bild (bis   3.22),  239 MB/s
+kopieren (PIE)                 1 Kern(e):   7.95 ms je Bild (bis   8.42),   97 MB/s
+drehen 8x8 (PIE)               1 Kern(e):   8.69 ms je Bild (bis   9.12),   88 MB/s
+L2 lädt voraus (Auslöser 1):
+lesen (PIE)                    1 Kern(e):   3.15 ms je Bild (bis   3.16),  244 MB/s
+kopieren (PIE)                 1 Kern(e):   8.58 ms je Bild (bis   9.05),   90 MB/s
+drehen 8x8 (PIE)               1 Kern(e):   8.73 ms je Bild (bis   9.09),   88 MB/s
+L2 lädt voraus (Auslöser 2):
+lesen (PIE)                    1 Kern(e):   3.15 ms je Bild (bis   3.15),  244 MB/s
+kopieren (PIE)                 1 Kern(e):   8.60 ms je Bild (bis   9.05),   89 MB/s
+drehen 8x8 (PIE)               1 Kern(e):   8.63 ms je Bild (bis   8.93),   89 MB/s
+lesen mit angestossenem Vorausladen: 2.90 ms je Bild, 265 MB/s
+DMA-Kopie: 96.20 ms je Bild, 8 MB/s (ESP_OK)
+DMA-Kopie: 95.82 ms je Bild, 8 MB/s (ESP_OK)
+PPA SRM 0 Grad in 1 Teilen: 14.73 ms je Bild (ESP_OK)
+PPA SRM 0 Grad in 8 Teilen: 16.66 ms je Bild (ESP_OK)
+PPA SRM 90 Grad in 1 Teilen: 14.94 ms je Bild (ESP_OK)
+PPA SRM 90 Grad in 8 Teilen: 16.24 ms je Bild (ESP_OK)
+PPA mischen ARGB8888 auf RGB565: 9.72 ms je Bild (ESP_OK)
+PPA mischen RGB565 fest auf RGB565: 7.79 ms je Bild (ESP_OK)
+PPA mischen A8 auf RGB565: 7.25 ms je Bild (ESP_OK)
+PPA füllen: 2.19 ms je Bild (ESP_OK)
+nach der Last: 60.463 Bilder/s über 300 Bildwechsel, Abstand 16534–16545 µs
+Zeile 45 [Ok(1004), Ok(1004), Ok(1004), Ok(1004), Ok(1005), Ok(1005)]
+Zeile 45 [Ok(846), Ok(846), Ok(847), Ok(847), Ok(847), Ok(848)]

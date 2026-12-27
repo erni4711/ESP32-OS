@@ -75,8 +75,8 @@ const HELL_VORLAGE: Farben = Farben {
     flaeche: 0xFFFFFF,
     leiste: glas(0xFFFFFF, 46, 300, 15, 28, 243, 141, 256, 8, HELL_AB),
     feld: glas(0xFFFFFF, 100, 340, 14, 24, 96, 90, 256, 8, HELL_AB),
-    // (ohne Glanz: das Innere hängt so nur von der Stelle auf dem Schirm ab,
-    // siehe `glas::GRUNDBILD`)
+    // (ohne Glanz: so genügt es, das Innere an jeder vierten bzw. achten
+    // Zeile zu tönen, siehe `glas::Reihen`)
     fenster: glas(0xFBFCFE, 112, 340, 12, 22, 218, 115, 256, 0, 192),
     seite: glas(0xFFFFFF, 44, 340, 8, 14, 205, 51, 200, 5, HELL_AB),
     schatten: 6,
@@ -96,7 +96,7 @@ pub static DUNKEL: Farben = Farben {
     perle: (0xFFFFFF, 33),
     knauf: 0xF4F7FB,
     bahn: (0xFFFFFF, 51),
-    rot: 0xD8453E,
+    rot: 0xD43F38,
     orange: 0xFFB254,
     gruen: 0x55C98A,
     grund: 0x121A2A,
@@ -176,10 +176,6 @@ pub fn vorgabe_setzen(stil: u8) {
     STIL.store(stil, Relaxed);
 }
 
-/// Tests, die den Stil umstellen, nacheinander.
-#[cfg(test)]
-pub(crate) static STIL_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 pub fn oldschool() -> bool {
     STIL.load(Relaxed) == OLDSCHOOL
 }
@@ -192,7 +188,7 @@ pub static AKZENT: AtomicU8 = AtomicU8::new(0);
 /// Akzentfarben: (englisch, deutsch, hell, dunkel) – mit weisser Schrift
 /// darauf mindestens 4,5 : 1.
 pub const AKZENTE: [(&str, &str, u32, u32); 9] = [
-    ("Blue", "Blau", 0x1364E0, 0x2F74E6),
+    ("Blue", "Blau", 0x1364E0, 0x2B71E6),
     ("Turquoise", "Türkis", 0x0A7C8A, 0x13808E),
     ("Indigo", "Indigo", 0x5146C8, 0x6A60DC),
     ("Purple", "Violett", 0x8A3CB8, 0x9A50C6),
@@ -219,7 +215,9 @@ static HELL_JE: [Farben; AKZENTE.len()] = {
     aus
 };
 
-/// Farben des eingestellten Designs.
+/// Farben des eingestellten Designs. (292 Aufrufe: ausgeschrieben kosteten
+/// sie über 20 KB)
+#[inline(never)]
 pub fn farben() -> &'static Farben {
     match (crate::dunkel::AN.load(Relaxed), oldschool()) {
         (false, false) => &HELL_JE[usize::from(AKZENT.load(Relaxed)).min(AKZENTE.len() - 1)],
@@ -278,6 +276,10 @@ pub fn akzent() -> u32 {
 pub fn akzent_text() -> u32 {
     akzent_text_auf(farben())
 }
+
+/// Grün als Fläche (Akku, „läuft“): `Farben::gruen` ist eine Schriftfarbe und
+/// im hellen Design dafür so dunkel, dass der volle Akku trüb aussah.
+pub const GRUEN_FLAECHE: u32 = 0x34C759;
 
 /// Nebentext in einer dunkleren Schiene (nicht gewählter Reiter): kräftiger
 /// als `text2`, das ist für das blanke Glas gerechnet.
@@ -489,7 +491,7 @@ mod tests {
             for (was, t, g) in [("text", f.text, f.grund), ("text2", f.text2, f.grund), ("text2/flaeche", f.text2, f.flaeche), ("orange", f.orange, f.grund), ("gruen", f.gruen, f.grund)] {
                 assert!(kontrast(t, g) >= 4.5, "{n} {was}: {:.2}", kontrast(t, g));
             }
-            assert!(kontrast(0xFFFFFF, f.rot) >= 4.3, "{n} rot");
+            assert!(kontrast(0xFFFFFF, f.rot) >= 4.5, "{n} rot");
             let rot = if f.dunkel { misch(f.rot, 0xFFFFFF, 90) } else { f.rot };
             assert!(kontrast(rot, f.grund) >= 4.5, "{n} rote Schrift");
             // Fensterglas: schlimmster Untergrund ist die Gegenfarbe
@@ -498,7 +500,7 @@ mod tests {
             assert!(kontrast(f.text, g) >= 4.5, "{n} Text auf Glas: {:.2}", kontrast(f.text, g));
         }
         for (n, _, h, d) in AKZENTE {
-            assert!(kontrast(0xFFFFFF, h) >= 4.5 && kontrast(0xFFFFFF, d) >= 4.2, "{n}: {:.2} {:.2}", kontrast(0xFFFFFF, h), kontrast(0xFFFFFF, d));
+            assert!(kontrast(0xFFFFFF, h) >= 4.5 && kontrast(0xFFFFFF, d) >= 4.5, "{n}: {:.2} {:.2}", kontrast(0xFFFFFF, h), kontrast(0xFFFFFF, d));
         }
     }
 }

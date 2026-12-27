@@ -1,5 +1,5 @@
 //! Alle Modelle des Spiels – prozedural aus Grundkörpern gebaut (keine
-//! Dateien nötig). Stil: Low-Poly, Flat-Shading, Süßigkeitenfarben.
+//! Dateien nötig). Stil: Low-Poly, Flat-Shading, Süssigkeitenfarben.
 //!
 //! Mikrocontroller-Fassung: weniger Streusel/Tropfen/Segmente als am PC (bei
 //! 320×180 bzw. 640×360 Pixeln kaum zu sehen), damit Rechenzeit für 60 FPS
@@ -54,6 +54,7 @@ fn hash(a: u32, b: u32) -> u32 {
 }
 
 /// Rotation, die `a` auf `b` dreht (beide normiert).
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn quat_from_to(a: Vec3, b: Vec3) -> Quat {
     let d = a.dot(b);
     if d > 0.9999 {
@@ -88,6 +89,7 @@ fn add_segment(m: &mut Mesh, p0: Vec3, p1: Vec3, r: f32, segs: usize, c: Color) 
 }
 
 /// Flache Quadfläche (nach oben) – für Streusel und Deko auf Oberseiten.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 fn add_flat_quad(m: &mut Mesh, center: Vec3, len: f32, wid: f32, angle: f32, c: Color) {
     let (s, co) = (sin(angle), cos(angle));
     let ax = Vec3::new(co, 0.0, -s) * (len * 0.5);
@@ -154,6 +156,7 @@ pub struct Assets {
 }
 
 impl Assets {
+    #[cfg_attr(target_os = "espidf", optimize(size))]
     pub fn build(store: &mut MeshStore) -> Self {
         let (mesh, pudding_parts) = pudding();
         let pudding = store.add(mesh);
@@ -210,7 +213,7 @@ fn add_lathe(m: &mut Mesh, segs: usize, flute: f32, profile: &[(f32, f32, Color)
 }
 
 /// Die Spielfigur: Vanillepudding aus der Riffelform mit Karamellhaube, Sahne
-/// und Kirsche. Füße bei y = 0, Vorderseite zeigt nach -Z. Der Körper hat
+/// und Kirsche. Füsse bei y = 0, Vorderseite zeigt nach -Z. Der Körper hat
 /// mehrere Ringe, damit er sich beim Wackeln weich biegen und wölben kann.
 fn pudding() -> (Mesh, PuddingParts) {
     let mut m = Mesh::new();
@@ -356,7 +359,7 @@ fn fridge_body(body: Color, dark: Color, inside: Color) -> Mesh {
         Vec3::new(1.1, 3.2, 0.7),
         [body, body, body, dark, inside, body],
     );
-    // Füße
+    // Füsse
     for &(x, z) in &[(-0.9, -0.5), (0.9, -0.5), (-0.9, 0.5), (0.9, 0.5)] {
         add_box(&mut m, Vec3::new(x - 0.1, 0.0, z - 0.1), Vec3::new(x + 0.1, 0.12, z + 0.1), Color::hex(0x55606A));
     }
@@ -402,6 +405,7 @@ pub fn block(size: Vec3, side: Color, top: Color) -> Mesh {
 }
 
 /// Runde Plattform (Oberkante bei y = 0): Glas mit Deckel, Becher, Dose.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn cyl(r: f32, h: f32, side: Color, top: Color) -> Mesh {
     let mut m = Mesh::new();
     let segs = if r > 1.2 { 14 } else { 10 };

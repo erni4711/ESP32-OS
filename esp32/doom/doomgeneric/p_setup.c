@@ -39,6 +39,7 @@
 #include "s_sound.h"
 
 #include "doomstat.h"
+#include "zwischenbild.h"
 
 
 void	P_SpawnMapThing (mapthing_t*	mthing);
@@ -751,6 +752,7 @@ P_SetupLevel
     char	lumpname[9];
     int		lumpnum;
 	
+    ZB_Vergessen ();
     totalkills = totalitems = totalsecret = wminfo.maxfrags = 0;
     wminfo.partime = 180;
     for (i=0 ; i<MAXPLAYERS ; i++)

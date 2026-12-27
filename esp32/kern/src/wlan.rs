@@ -7,9 +7,11 @@
 //!   und legt ihn ab; [`zustand`] ist dadurch billig (Taskleiste).
 //! * Bekannte Netze (W4): zuletzt benutztes zuerst, höchstens
 //!   [`MAX_BEKANNT`]; gespeichert im Treiber (Board: NVS).
-//! * Automatisch verbinden: [`wache`] sucht, wenn nicht verbunden, nach
+//! * Automatisch verbinden: [`wache`] versucht, wenn nicht verbunden, zuerst
+//!   das zuletzt benutzte Netz; gelingt das nicht, sucht es nach
 //!   bekannten Netzen und verbindet mit dem stärksten (Pause wächst bis
-//!   5 min). „Trennen“ von Hand hält das an, bis wieder verbunden wird.
+//!   [`PAUSE_MAX_MS`]; [`jetzt_versuchen`] kürzt sie ab). „Trennen“ von Hand
+//!   hält das an, bis wieder verbunden wird.
 //!
 //! Passwörter erscheinen nie im Log.
 //!
@@ -20,6 +22,7 @@
 //! entstehen außerhalb davon (im Heap des Programms). Gesperrt wird immer im
 //! Kern-Abschnitt (am Board legt das erste Sperren ein pthread-Objekt an).
 
+use crate::ordnen::Ordnen;
 use std::sync::{Mutex, OnceLock};
 
 /// Zustand der Verbindung.
@@ -134,16 +137,26 @@ pub fn balken(rssi: i32) -> u8 {
     }
 }
 
+/// Trennungsgründe, hinter denen meist ein falsches Passwort steckt.
+pub fn passwort_falsch(g: u16) -> bool {
+    matches!(g, 2 | 15 | 202 | 204)
+}
+
+/// Eigener Grund (wlan.c): Das Passwort stimmte, aber der Router vergibt
+/// keine Adresse. Steht schon da, solange noch auf sie gewartet wird.
+pub const KEINE_ADRESSE: u16 = 1000;
+
 /// Text zum Trennungsgrund (`wifi_err_reason_t`).
 pub fn grund_text(g: u16) -> &'static str {
     use crate::sprache::t;
     match g {
         0 => "",
-        2 | 15 | 202 | 204 => t("Wrong password?", "Falsches Passwort?"),
+        _ if passwort_falsch(g) => t("Wrong password?", "Falsches Passwort?"),
         201 => t("Network not found", "Netz nicht gefunden"),
         203 | 205 => t("Connection failed", "Verbindung fehlgeschlagen"),
         210 | 211 => t("Security not supported", "Sicherheit nicht unterstützt"),
         8 => t("Disconnected", "Getrennt"),
+        KEINE_ADRESSE => t("The router gives no address", "Der Router vergibt keine Adresse"),
         _ => t("Connection lost", "Verbindung verloren"),
     }
 }
@@ -160,7 +173,16 @@ pub trait Treiber: Send + Sync {
     /// Gespeicherte bekannte Netze (SSID, Passwort).
     fn laden(&self) -> Vec<(String, String)>;
     fn sichern(&self, netze: &[(String, String)]) -> bool;
+    /// Entwicklung (Autopilot `!wlan …`): `kaputt` = der Funkteil fällt aus,
+    /// `wach`/`sparsam` = schläft zwischen den Paketen nie/kurz.
+    fn test(&self, _was: &str) {}
 }
+
+/// Längste Pause zwischen zwei Versuchen: Kommt der Router nach einem Neustart
+/// wieder, soll das Gerät bald verbunden sein (vorher bis 5 min).
+const PAUSE_MAX_MS: u64 = 60_000;
+/// Pause, wenn sich die bekannten Netze nicht sichern liessen.
+const SICHERN_PAUSE_MS: u64 = 60_000;
 
 /// Höchstzahl bekannter Netze.
 pub const MAX_BEKANNT: usize = 8;
@@ -182,12 +204,20 @@ struct Lage {
     /// [`wache`] (Firmware-Faden). Am Board darf Flash nur aus einem Task
     /// mit internem Stapel geschrieben werden; Programme haben PSRAM-Stapel.
     sichern_noetig: bool,
+    /// Vorher nicht wieder versuchen (der letzte Versuch scheiterte).
+    sichern_ab_ms: u64,
+    /// Das Scheitern ist gemeldet.
+    sichern_gemeldet: bool,
+    /// Letzte Änderung: gemerkt (sonst vergessen).
+    gemerkt: bool,
     /// Zähler der Verbindungsaufträge (automatischer Versuch erkennt, dass
     /// inzwischen von Hand verbunden wurde).
     auftrag: u32,
     naechster_versuch_ms: u64,
     pause_ms: u64,
     versuche: u32,
+    /// Seit der letzten Verbindung schon ohne Suche versucht.
+    direkt_versucht: bool,
     /// Letzte Abfrage beim Treiber.
     abgefragt_ms: Option<u64>,
     /// Testnetz aus `wlan.local` (nur Test-Builds): (SSID, Passwort).
@@ -262,9 +292,35 @@ pub fn test_passwort(ssid: &str) -> Option<String> {
     lesen(|l| l.test.as_ref().filter(|(t, _)| t == ssid).map(|(_, p)| p.clone()))
 }
 
+/// Siehe [`Treiber::test`].
+pub fn test(was: &str) {
+    if let Some(t) = treiber() {
+        t.test(was);
+    }
+}
+
 /// Gibt es WLAN?
 pub fn vorhanden() -> bool {
     treiber().is_some()
+}
+
+/// Solange kein Treiber da ist: 0 = dieses Gerät hat kein WLAN (PC), 1 = es
+/// startet, 2 = der Start ist gescheitert.
+static START: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Meldung der Firmware: Das WLAN startet bzw. startete nicht.
+pub fn start_melden(gescheitert: bool) {
+    START.store(1 + u8::from(gescheitert), core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Zustand, solange [`vorhanden`] nicht gilt.
+pub fn start_text() -> &'static str {
+    use crate::sprache::t;
+    match START.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => t("Wi-Fi not available", "WLAN nicht verfügbar"),
+        1 => t("Wi-Fi is starting...", "WLAN startet..."),
+        _ => t("Wi-Fi did not start. Restart the device.", "WLAN startet nicht. Gerät neu starten."),
+    }
 }
 
 /// Zuletzt bekannter Zustand (billig, ohne Koprozessor).
@@ -287,9 +343,13 @@ pub fn verbunden_mit() -> Option<String> {
 /// Läuft gerade ein Verbindungsaufbau, wird erst dessen Ende abgewartet
 /// (höchstens 15 s) – der Funkteil lehnt eine Suche währenddessen ab.
 fn suchen_innen() -> Result<Vec<Netz>, i32> {
-    let mut n = suchen_roh()?;
+    Ok(zusammenfassen(suchen_roh()?))
+}
+
+/// Je Name das stärkste, ohne die versteckten; starke zuerst.
+fn zusammenfassen(mut n: Vec<Netz>) -> Vec<Netz> {
     n.retain(|x| !x.ssid.is_empty());
-    n.sort_by(|a, b| b.rssi.cmp(&a.rssi));
+    n.ordnen_nach(|a, b| b.rssi.cmp(&a.rssi));
     let mut gesehen: Vec<String> = Vec::new();
     n.retain(|x| {
         if gesehen.contains(&x.ssid) {
@@ -306,7 +366,7 @@ fn suchen_innen() -> Result<Vec<Netz>, i32> {
         let x = n.remove(i);
         n.insert(0, x);
     }
-    Ok(n)
+    n
 }
 
 /// Mit einem Netz verbinden; nach Erfolg wird es gemerkt (`merken`).
@@ -390,7 +450,7 @@ pub fn merken(ssid: &str, passwort: &str) -> bool {
             b.retain(|(x, _)| x != ssid);
             b.insert(0, (ssid.to_string(), passwort.to_string()));
             b.truncate(MAX_BEKANNT);
-            l.sichern_noetig = true;
+            geaendert(l, true);
             true
         })
 }
@@ -403,22 +463,41 @@ pub fn vergessen(ssid: &str) -> bool {
             let vorher = b.len();
             b.retain(|(x, _)| x != ssid);
             if b.len() != vorher {
-                l.sichern_noetig = true;
+                geaendert(l, false);
             }
+            // auch nicht wieder merken, wenn es gerade verbindet
+            l.merken_nach.take_if(|m| m.0 == ssid);
             true
         })
 }
 
-/// Geänderte bekannte Netze sichern (aus [`wache`], Firmware-Faden).
-fn sichern_falls_noetig(t: &dyn Treiber) {
+/// Die Liste hat sich geändert: beim nächsten [`wache`] sichern.
+fn geaendert(l: &mut Lage, gemerkt: bool) {
+    (l.sichern_noetig, l.sichern_ab_ms, l.sichern_gemeldet, l.gemerkt) = (true, 0, false, gemerkt);
+}
+
+/// Geänderte bekannte Netze sichern (aus [`wache`], Firmware-Faden). Geht es
+/// nicht, erst nach [`SICHERN_PAUSE_MS`] wieder: Jeder Versuch nutzt den Flash
+/// ab. Meldet je Änderung nur das erste Scheitern.
+fn sichern_falls_noetig(t: &dyn Treiber, jetzt_ms: u64) -> Option<Ereignis> {
     mit_lage(|l| {
-        if l.sichern_noetig {
-            let liste = bekannt_laden(l).clone();
-            if t.sichern(&liste) {
-                l.sichern_noetig = false;
-            }
+        if !l.sichern_noetig || jetzt_ms < l.sichern_ab_ms {
+            return None;
         }
-    });
+        let liste = bekannt_laden(l).clone();
+        l.sichern_noetig = !t.sichern(&liste);
+        if !l.sichern_noetig {
+            return None;
+        }
+        l.sichern_ab_ms = jetzt_ms + SICHERN_PAUSE_MS;
+        (!core::mem::replace(&mut l.sichern_gemeldet, true)).then_some(Ereignis::NichtGesichert { gemerkt: l.gemerkt })
+    })
+}
+
+/// Die Pause bis zum nächsten automatischen Versuch abkürzen (Bildschirm wieder
+/// an, WLAN-Seite geöffnet): [`wache`] versucht es beim nächsten Durchgang.
+pub fn jetzt_versuchen() {
+    mit_lage(|l| (l.pause_ms, l.naechster_versuch_ms) = (0, 0));
 }
 
 /// Was [`wache`] getan hat (für das Log der Firmware).
@@ -429,6 +508,9 @@ pub enum Ereignis {
     /// Automatischer Versuch mit dem bekannten Netz Nr. `nr` (Liste, 0 = zuletzt benutzt).
     Versuch { nr: usize },
     KeinBekanntesNetz,
+    /// Die bekannten Netze liessen sich nicht sichern (Speicher voll), nachdem
+    /// eines gemerkt bzw. vergessen wurde.
+    NichtGesichert { gemerkt: bool },
 }
 
 /// Zustand alle 0,5 s nachführen und automatisch verbinden (Firmware-Faden).
@@ -445,12 +527,15 @@ pub fn wache(jetzt_ms: u64) -> Vec<Ereignis> {
         l.abgefragt_ms = Some(jetzt_ms);
         let m = if neu.verbunden { l.merken_nach.take() } else { None };
         if !neu.verbunden && !neu.verbindet && alt.verbindet {
-            // Versuch gescheitert: nicht merken
+            // Versuch gescheitert: nicht merken, und nicht sofort den
+            // nächsten beginnen – das Fenster sähe das Ergebnis nie
             l.merken_nach = None;
+            l.naechster_versuch_ms = l.naechster_versuch_ms.max(jetzt_ms + 1000);
         }
         if neu.verbunden {
-            l.pause_ms = 0;
-            l.versuche = 0;
+            // reisst sie ab, gleich wieder versuchen
+            (l.pause_ms, l.naechster_versuch_ms, l.versuche) = (0, 0, 0);
+            l.direkt_versucht = false;
         }
         (alt, m)
     });
@@ -464,7 +549,7 @@ pub fn wache(jetzt_ms: u64) -> Vec<Ereignis> {
     if let Some((s, p)) = merken_nach {
         merken(&s, &p);
     }
-    sichern_falls_noetig(t);
+    ereignisse.extend(sichern_falls_noetig(t, jetzt_ms));
     if neu.verbunden || neu.verbindet || !neu.bereit {
         return ereignisse;
     }
@@ -473,8 +558,17 @@ pub fn wache(jetzt_ms: u64) -> Vec<Ereignis> {
     if !bereit {
         return ereignisse;
     }
-    let (liste, auftrag_vorher) = mit_lage(|l| (bekannt_laden(l).clone(), l.auftrag));
-    let gefunden = suchen().unwrap_or_default();
+    let (liste, auftrag_vorher, direkt) = mit_lage(|l| (bekannt_laden(l).clone(), l.auftrag, !core::mem::replace(&mut l.direkt_versucht, true)));
+    // Zuerst ohne eigene Suche mit dem zuletzt benutzten Netz: Der Treiber sucht
+    // beim Verbinden selbst, nach dem Einschalten steht das WLAN 2,6 s früher.
+    // Geht es nicht, folgt gleich der Weg mit Suche.
+    if direkt && let Some((ssid, passwort)) = liste.first() {
+        if verbinden(ssid, passwort, true).is_ok() {
+            ereignisse.push(Ereignis::Versuch { nr: 0 });
+        }
+        return ereignisse;
+    }
+    let gefunden = suchen_alle().unwrap_or_default();
     // Während der Suche (einige Sekunden) von Hand verbunden oder getrennt?
     // Dann nicht dazwischenfunken.
     let still = mit_lage(|l| l.auftrag != auftrag_vorher || l.von_hand_getrennt || l.zustand.verbindet || l.zustand.verbunden);
@@ -485,11 +579,16 @@ pub fn wache(jetzt_ms: u64) -> Vec<Ereignis> {
     let mut kandidaten: Vec<(usize, i32)> = liste
         .iter()
         .enumerate()
-        .filter_map(|(i, (s, _))| gefunden.iter().find(|n| n.ssid == *s).map(|n| (i, n.rssi)))
+        .filter_map(|(i, (s, _))| gefunden.iter().filter(|n| n.ssid == *s).map(|n| n.rssi).max().map(|r| (i, r)))
         .collect();
-    kandidaten.sort_by(|a, b| b.1.cmp(&a.1));
+    // Ein verstecktes Netz (ohne Namen) kann eines der bekannten sein: Nur ein
+    // Versuch zeigt es
+    if kandidaten.is_empty() && gefunden.iter().any(|n| n.ssid.is_empty()) {
+        kandidaten = (0..liste.len()).map(|i| (i, 0)).collect();
+    }
+    kandidaten.ordnen_nach(|a, b| b.1.cmp(&a.1));
     let versuche = mit_lage(|l| {
-        l.pause_ms = (l.pause_ms * 2).clamp(15_000, 300_000);
+        l.pause_ms = (l.pause_ms * 2).clamp(15_000, PAUSE_MAX_MS);
         l.naechster_versuch_ms = jetzt_ms + l.pause_ms;
         l.versuche += 1;
         l.versuche
@@ -522,7 +621,11 @@ struct SimInnen {
     /// Verbindungsauftrag: (SSID, Passwort richtig?).
     auftrag: Option<(String, bool)>,
     grund: u16,
+    /// Verstecktes Netz in Reichweite: (Name, Passwort).
+    versteckt: Option<(String, String)>,
     gespeichert: Vec<(String, String)>,
+    /// Sichern geht nicht.
+    voll: bool,
     suchen_zahl: u32,
     sichern_zahl: u32,
 }
@@ -542,6 +645,27 @@ impl Simulation {
     pub fn mit_gespeicherten(self, g: Vec<(String, String)>) -> Simulation {
         self.innen.lock().unwrap_or_else(|e| e.into_inner()).gespeichert = g;
         self
+    }
+
+    /// Ab jetzt ist ein verstecktes Netz in Reichweite: Die Suche findet es
+    /// ohne Namen.
+    pub fn verstecken(&self, ssid: &str, passwort: &str) {
+        self.sperre().versteckt = Some((ssid.into(), passwort.into()));
+    }
+
+    /// Speicher voll: Sichern scheitert.
+    pub fn voll(&self, voll: bool) {
+        self.sperre().voll = voll;
+    }
+
+    /// Das Netz mit diesem Namen und sein Passwort.
+    fn finden(&self, i: &SimInnen, ssid: &str) -> Option<(Netz, String)> {
+        let v = i.versteckt.iter().filter(|v| v.0 == ssid).map(|v| (Self::ohne_namen(), v.1.clone()));
+        self.netze.iter().filter(|(n, _)| n.ssid == ssid).cloned().chain(v).next()
+    }
+
+    fn ohne_namen() -> Netz {
+        Netz { ssid: String::new(), rssi: -55, kanal: 11, sicherheit: Sicherheit::Wpa2, ax: false }
     }
 
     /// Netz verschwindet (Zugangspunkt aus): Verbindung trennen.
@@ -575,11 +699,12 @@ impl Treiber for Simulation {
                 i.grund = 0;
             } else {
                 i.verbunden = None;
-                i.grund = if self.netze.iter().any(|(n, _)| n.ssid == s) { 15 } else { 201 };
+                i.grund = if self.finden(&i, &s).is_some() { 15 } else { 201 };
             }
             // Auftrag erledigt; „verbindet“ endet hier
         }
-        let netz = i.verbunden.as_ref().and_then(|s| self.netze.iter().find(|(n, _)| n.ssid == *s));
+        let netz = i.verbunden.as_ref().and_then(|s| self.finden(&i, s));
+        let netz = netz.as_ref();
         Zustand {
             bereit: true,
             verbindet: false,
@@ -599,12 +724,13 @@ impl Treiber for Simulation {
     fn suchen(&self) -> Result<Vec<Netz>, i32> {
         self.sperre().suchen_zahl += 1;
         std::thread::sleep(self.suchdauer);
-        Ok(self.netze.iter().map(|(n, _)| n.clone()).collect())
+        let versteckt = self.sperre().versteckt.is_some().then(Self::ohne_namen);
+        Ok(self.netze.iter().map(|(n, _)| n.clone()).chain(versteckt).collect())
     }
 
     fn verbinden(&self, ssid: &str, passwort: &str) -> Result<(), i32> {
-        let ok = self.netze.iter().any(|(n, p)| n.ssid == ssid && (!n.sicherheit.braucht_passwort() || p == passwort));
         let mut i = self.sperre();
+        let ok = self.finden(&i, ssid).is_some_and(|(n, p)| !n.sicherheit.braucht_passwort() || p == passwort);
         i.verbunden = None;
         i.auftrag = Some((ssid.to_string(), ok));
         Ok(())
@@ -623,9 +749,11 @@ impl Treiber for Simulation {
 
     fn sichern(&self, netze: &[(String, String)]) -> bool {
         let mut i = self.sperre();
-        i.gespeichert = netze.to_vec();
         i.sichern_zahl += 1;
-        true
+        if !i.voll {
+            i.gespeichert = netze.to_vec();
+        }
+        !i.voll
     }
 }
 
@@ -638,7 +766,17 @@ fn suchen_roh() -> Result<Vec<Netz>, i32> {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
     let _b = crate::kern_abschnitt(|| BETRIEB.lock().unwrap_or_else(|e| e.into_inner()));
-    t.suchen()
+    let mut n = t.suchen()?;
+    // Bei schwachem Empfang überhört eine Suche selbst das eigene Netz (am
+    // Guition gesehen): „Keine Netze gefunden“ wäre dann falsch
+    if let Some(ssid) = verbunden_mit()
+        && !n.iter().any(|x| x.ssid == ssid)
+    {
+        let z = zustand();
+        let sicherheit = if passwort_von(&ssid).is_some_and(|p| !p.is_empty()) { Sicherheit::Wpa2 } else { Sicherheit::Offen };
+        n.push(Netz { ssid, rssi: z.rssi, kanal: z.kanal, sicherheit, ax: z.he });
+    }
+    Ok(n)
 }
 
 // ---- Öffentliche Einstiege: geschützt (Zwangsbeenden, A6)
@@ -666,7 +804,7 @@ static HINTERGRUND: Mutex<Hintergrund> = Mutex::new(Hintergrund { nr: 0, laeuft:
 pub fn suche_beginnen() -> u32 {
     let sperren = || HINTERGRUND.lock().unwrap_or_else(|e| e.into_inner());
     let arbeit = move || {
-        let r = suchen_innen();
+        let r = suchen_roh();
         let mut h = sperren();
         (h.laeuft, h.fund) = (false, Some(r));
     };
@@ -678,7 +816,7 @@ pub fn suche_beginnen() -> u32 {
         (h.nr, h.laeuft, h.fund) = (h.nr.wrapping_add(1).max(1), true, None);
         let nr = h.nr;
         drop(h);
-        if std::thread::Builder::new().name("wlansuche".into()).stack_size(8 * 1024).spawn(arbeit).is_err() {
+        if !crate::prozess::hilfsfaden(c"wlansuche", 8 * 1024, arbeit) {
             // kein Platz für den Faden: hier suchen
             arbeit();
         }
@@ -689,6 +827,11 @@ pub fn suche_beginnen() -> u32 {
 /// Ergebnis der Suche `nr` im Heap des Aufrufers; None = läuft noch. Eine
 /// inzwischen von anderer Seite begonnene Suche liefert dasselbe.
 pub fn suche_ergebnis(nr: u32) -> Option<Result<Vec<Netz>, i32>> {
+    suche_ergebnis_alle(nr).map(|r| r.map(zusammenfassen))
+}
+
+/// Dasselbe mit allen Funden wie [`suchen_alle`].
+pub fn suche_ergebnis_alle(nr: u32) -> Option<Result<Vec<Netz>, i32>> {
     let fund = crate::kern_abschnitt(|| {
         let h = HINTERGRUND.lock().unwrap_or_else(|e| e.into_inner());
         if h.laeuft || nr == 0 { None } else { h.fund.clone() }
@@ -707,6 +850,74 @@ pub fn verbinden(ssid: &str, passwort: &str, merken: bool) -> Result<(), i32> {
 }
 
 /// [`trennen_innen`] im geschützten Abschnitt (`BETRIEB` und Treiber).
+/// Das Netz `ssid` vergessen, mit dem wir verbunden sind (oder es gerade
+/// werden): trennen, löschen, und dann gleich nach einem der anderen sehen.
+/// Liefert, ob es gelöscht ist.
+pub fn trennen_und_vergessen(ssid: &str) -> bool {
+    // (bis es aus der Liste ist, verbände [`wache`] sonst gleich wieder)
+    trennen();
+    let ok = vergessen(ssid);
+    mit_lage(|l| (l.von_hand_getrennt, l.pause_ms, l.naechster_versuch_ms) = (false, 0, 0));
+    ok
+}
+
 pub fn trennen() {
     crate::geschuetzt(|| trennen_innen())
+}
+
+/// Darf der Funkteil zwischen zwei Baken schlafen? Wach antwortet er sofort,
+/// mit Pausen spart er Strom, und jedes Paket wartet. Darum nur bei dunklem
+/// Bildschirm, und auch dann nicht, solange viel ankommt (Radio, Dateien).
+#[derive(Default)]
+pub struct Pausen {
+    /// None: noch nicht eingestellt
+    stand: Option<bool>,
+    beschaeftigt_ms: u64,
+}
+
+impl Pausen {
+    /// So viele Pakete seit der letzten Frage (etwa 0,5 s) sind viel: Ein
+    /// Radiosender braucht 6, sonst kommt ab und zu eines.
+    const VIEL: i32 = 5;
+    const RUHIG_MS: u64 = 10_000;
+
+    /// Seit der letzten Frage kamen `pakete` an. Some: So ist er jetzt
+    /// einzustellen (auch nach jedem Verbinden einmal).
+    pub fn neu(&mut self, jetzt_ms: u64, dunkel: bool, verbunden: bool, pakete: i32) -> Option<bool> {
+        if !dunkel || pakete >= Self::VIEL {
+            self.beschaeftigt_ms = jetzt_ms;
+        }
+        let soll = verbunden.then(|| dunkel && jetzt_ms.saturating_sub(self.beschaeftigt_ms) >= Self::RUHIG_MS);
+        if core::mem::replace(&mut self.stand, soll) == soll { None } else { soll }
+    }
+
+    pub fn an(&self) -> bool {
+        self.stand == Some(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Pausen;
+
+    #[test]
+    fn pausen_nur_wenn_es_dunkel_und_ruhig_ist() {
+        let mut p = Pausen::default();
+        assert_eq!(p.neu(0, false, false, 0), None);
+        assert_eq!(p.neu(500, false, true, 3), Some(false));
+        assert_eq!(p.neu(1000, false, true, 90), None);
+        // dunkel: erst nach einer Weile
+        assert_eq!(p.neu(1500, true, true, 3), None);
+        assert_eq!(p.neu(10_900, true, true, 3), None);
+        assert_eq!(p.neu(11_000, true, true, 3), Some(true));
+        assert!(p.an());
+        // es kommt etwas: gleich wieder wach, und danach wieder Pausen
+        assert_eq!(p.neu(11_500, true, true, 40), Some(false));
+        assert_eq!(p.neu(21_000, true, true, 0), None);
+        assert_eq!(p.neu(21_500, true, true, 0), Some(true));
+        // Verbindung weg und wieder da: neu einstellen
+        assert_eq!(p.neu(22_000, true, false, 0), None);
+        assert_eq!(p.neu(22_500, true, true, 0), Some(true));
+        assert_eq!(p.neu(23_000, false, true, 0), Some(false));
+    }
 }

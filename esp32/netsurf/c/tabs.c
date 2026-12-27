@@ -19,7 +19,11 @@
 #include "utils/nsoption.h"
 #include "utils/nsurl.h"
 #include "netsurf/browser_window.h"
+#include "netsurf/content.h"
 #include "netsurf/window.h"
+#include "content/content.h"
+#include "content/hlcache.h"
+#include "desktop/browser_private.h"
 #include "desktop/gui_internal.h"
 
 #include <libnsfb.h>
@@ -28,6 +32,9 @@
 #include "framebuffer/gui.h"
 #include "framebuffer/fbtk.h"
 #include "framebuffer/schedule.h"
+
+/* c/design.c */
+void ns_design_pruefen(struct gui_window *gw);
 
 #include "aussehen.h"
 
@@ -49,6 +56,7 @@ static struct {
 } knoepfe[MAX_TABS];
 
 void ns_startseite(struct browser_window *bw);
+void ns_rolle_verdeckt(void); /* c/rolle.h */
 
 static struct gui_window *aktiv;
 static fbtk_widget_t *liste;
@@ -91,6 +99,12 @@ int ns_tab_anzahl(void)
 	return anzahl();
 }
 
+/* Liegt die Tab-Liste über der Seite? */
+bool ns_tab_liste_offen(void)
+{
+	return liste != NULL;
+}
+
 /* aktiver Tab (für Zoom, Knopftexte und Tests) */
 struct gui_window *ns_tab_aktiv(void)
 {
@@ -101,6 +115,31 @@ struct browser_window *ns_tab_bw(void)
 {
 	struct gui_window *g = ns_tab_aktiv();
 	return g != NULL ? g->bw : NULL;
+}
+
+/* Für die Seite `u`, die gerade lädt, fehlt Speicher: Die alte im selben
+ * Fenster macht schon jetzt Platz, nicht erst, wenn die neue dasteht. Ihr
+ * Bild bleibt stehen, bis etwas neu zeichnet. false: Es gibt keine (mehr). */
+unsigned ns_alte_seiten; /* so oft (für Tests) */
+bool ns_alte_seite_weg(nsurl *u);
+void ns_hlcache_leeren(void); /* hlcache.c-Kopie */
+
+bool ns_alte_seite_weg(nsurl *u)
+{
+	for (struct gui_window *g = window_list; g != NULL; g = g->next) {
+		struct browser_window *bw = g->bw;
+		nsurl *neu = bw != NULL && bw->current_content != NULL && bw->loading_content != NULL ? hlcache_handle_get_url(bw->loading_content) : NULL;
+		if (neu == NULL || !nsurl_compare(neu, u, NSURL_COMPLETE))
+			continue;
+		/* wie browser_window_content_ready() */
+		content_close(bw->current_content);
+		hlcache_handle_release(bw->current_content);
+		bw->current_content = NULL;
+		ns_hlcache_leeren();
+		ns_alte_seiten++;
+		return true;
+	}
+	return false;
 }
 
 /* höchste Zahl gleichzeitiger Tabs (für Tests) */
@@ -129,6 +168,7 @@ static void zeigen(struct gui_window *gw)
 		/* die Seite selbst neu zeichnen (fbtk zeichnet nur seine Widgets,
 		 * NetSurf nur vorgemerkte Bereiche) */
 		guit->window->invalidate(gw, NULL);
+		ns_design_pruefen(gw);
 	}
 }
 
@@ -253,6 +293,40 @@ static void neu_spaeter(void *p)
 	}
 }
 
+/* src/lib.rs */
+bool ns_wunsch_holen(char *ziel, size_t max);
+
+/* Ein anderes Programm will etwas zeigen (RSS): in einem neuen Tab, bei zu
+ * vielen Tabs oder auf der Startseite in diesem */
+static char wunsch[2048];
+
+static void wunsch_zeigen(void *p)
+{
+	struct gui_window *gw = ns_tab_aktiv();
+	nsurl *url;
+	nserror e = nsurl_create(wunsch, &url);
+	(void)p;
+	wunsch[0] = '\0';
+	if (e != NSERROR_OK || gw == NULL)
+		return;
+	if (liste != NULL)
+		liste_schliessen();
+	ns_adresse_abbrechen();
+	if (anzahl() < NEU_HOECHSTENS && ns_adresse_zeigen(nsurl_access(browser_window_access_url(gw->bw)))[0] != '\0')
+		browser_window_create(BW_CREATE_HISTORY, url, NULL, NULL, NULL);
+	else
+		browser_window_navigate(gw->bw, url, NULL, BW_NAVIGATE_HISTORY, NULL, NULL, NULL);
+	nsurl_unref(url);
+}
+
+/* Hauptschleife (c/flaeche_esp32os.c): Ist so etwas da? */
+bool ns_wunsch_takt(void)
+{
+	if (wunsch[0] != '\0' || !ns_wunsch_holen(wunsch, sizeof wunsch))
+		return false;
+	return framebuffer_schedule(0, wunsch_zeigen, NULL) == NSERROR_OK;
+}
+
 /* Neuer Tab mit der Startseite (Menü) */
 void ns_tab_oeffnen(void)
 {
@@ -309,10 +383,13 @@ static void liste_oeffnen(struct gui_window *gw)
 		const char *titel = browser_window_get_title(g->bw);
 		if (zy + zh > h)
 			break;
-		if (titel == NULL || titel[0] == '\0') {
-			nsurl *u = browser_window_access_url(g->bw);
-			titel = u != NULL ? nsurl_access(u) : "";
+		if (titel == NULL || titel[0] == '\0' || g->bw->current_content == NULL) {
+			nsurl *u = g->bw->loading_content != NULL ? hlcache_handle_get_url(g->bw->loading_content) : browser_window_access_url(g->bw);
+			titel = u != NULL ? ns_adresse_zeigen(nsurl_access(u)) : "";
 		}
+		/* (die Startseite, solange sie lädt) */
+		if (titel[0] == '\0')
+			titel = deutsch() ? "Neuer Tab" : "New tab";
 		ns_knopf_anlegen(liste, 6, zy, b - X_BREITE - 16, zh - 2, NS_ART_ZEILE, NS_Z_KEINS, titel,
 				 g == ns_tab_aktiv() ? NS_ZU_GEWAEHLT : 0, wahl_klick, g, NULL);
 		ns_knopf_anlegen(liste, b - X_BREITE - 6, zy, X_BREITE, zh - 2, NS_ART_RUND, NS_Z_ZU, NULL, 0, x_klick, g, NULL);
@@ -320,6 +397,17 @@ static void liste_oeffnen(struct gui_window *gw)
 	fbtk_set_zorder(liste, -1000);
 	fbtk_set_mapping(liste, true);
 	fbtk_request_redraw(liste);
+	ns_rolle_verdeckt();
+}
+
+/* Seite und Meldungsleiste zeichnen sich auch neu, während die Liste über
+ * ihnen liegt (Laden zu Ende, Skripte): sie danach auch (c/meldung.c). Sonst
+ * wäre sie nicht mehr zu sehen und nähme doch jeden Tipp an. */
+void ns_tabs_ueber_seite(void);
+void ns_tabs_ueber_seite(void)
+{
+	if (liste != NULL)
+		fbtk_request_redraw(liste);
 }
 
 /* Knopf mit der Zahl der Tabs */

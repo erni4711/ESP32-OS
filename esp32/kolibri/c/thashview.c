@@ -2,7 +2,9 @@
 /* Geaendert fuer ESP32-OS (Dezember 2026): Anordnung fuer einen Touchschirm
  * mit 640 Punkten Breite (Fenster 630 breit, Knoepfe 42-44 hoch, SHA-256 in
  * zwei Zeilen, "Copy" erst mit Ergebnis), Farben wie die Programme des
- * Systems, Textfeld ohne Fokus beim Start; beim Start alles leeren. */
+ * Systems, Textfeld ohne Fokus beim Start; beim Start alles leeren;
+ * Einfuegen findet die Pruefsumme auch mitten in einem Text, Gross- und
+ * Kleinschreibung zaehlt nicht. */
 
 #include <sys/ksys.h>
 #include <stdio.h>
@@ -18,6 +20,7 @@
 #define TRUE 1;
 #define FALSE 0;
 #define MAX_HASH_LEN 65 // Максимальная длина строки
+#define FELD_LEN 200 /* auch mit Text darum, z. B. "SHA256: ..." */
 #define WINDOW_W 630
 #define WINDOW_H 280
 #define RAND 14
@@ -48,7 +51,7 @@ ksys_colors_table_t sys_color_table;
 char hash_str_md5[MAX_HASH_LEN]=   HINWEIS_MD5; //Вывод MD5
 char hash_str_sha1[MAX_HASH_LEN]=  HINWEIS_SHA1; //Вывод SHA1
 char hash_str_sha256[MAX_HASH_LEN]=HINWEIS_SHA256; //Вывод SHA256
-char edit_box_buff[MAX_HASH_LEN]; // Буффер для ввода
+char edit_box_buff[FELD_LEN]; // Буффер для ввода
 char *filename; // Имя обрабатываемого файла
 char *title; // Заголовок окна
 
@@ -67,7 +70,7 @@ enum MYCOLORS // Цвета
     NEBEN = 0x505860    // Hinweise
 };
 
-edit_box hash_edit_box={FELD_W,RAND,FELD_Y,WHITE,AUSWAHL,HAUPT,GREY,EDIT_TEXT_SIZE, MAX_HASH_LEN-1, edit_box_buff,NULL,0}; // Создаём структуру edit_box
+edit_box hash_edit_box={FELD_W,RAND,FELD_Y,WHITE,AUSWAHL,HAUPT,GREY,EDIT_TEXT_SIZE, FELD_LEN-1, edit_box_buff,NULL,0}; // Создаём структуру edit_box
 int md5_flag=0, sha1_flag=0, sha256_flag=0; // Флаги показывающие была ли уже рассчитана котрольная сумма в функции check_sum()
 
 enum BUTTONS // Кнопки в интрефейсе
@@ -236,10 +239,10 @@ static void feld_maus(edit_box *feld)
 void redraw_window()
 {
     if (esp32os_alt()) {
-        sprintf(title,VERSION, filename);
+        sprintf(title, *filename == 3 ? "\3" VERSION : VERSION, filename + (*filename == 3));
     } else {
         const char *name = strrchr(filename, '/');
-        sprintf(title, "\3%s - %s", esp32os_t("Checksums", "Pr\303\274fsummen"), name ? name + 1 : filename);
+        sprintf(title, "\3%s \342\200\223 %s", esp32os_t("Checksums", "Pr\303\274fsummen"), name ? name + 1 : filename);
     }
     ksys_pos_t schirm = _ksys_screen_size();
     _ksys_start_draw();
@@ -255,19 +258,55 @@ void redraw_window()
     _ksys_end_draw();
 }
 
-void paste_to_edit_buffer()    // Вставить из буффера обмена
+static int hexziffer(char c)
 {
-    char *temp_buff=NULL;
-    if(_ksys_clip_num()>0){
-        temp_buff=_ksys_clip_get(_ksys_clip_num()-1);
-        memset(edit_box_buff,0,MAX_HASH_LEN);
-        if(DATA(int, temp_buff,0)>0 && DATA(int,temp_buff,4)==KSYS_CLIP_TEXT && DATA(int,temp_buff,8)==KSYS_CLIP_CP866){
-            strncpy(edit_box_buff,temp_buff+12, MAX_HASH_LEN-1);
-            edit_box_set_text(&hash_edit_box,edit_box_buff);
-            notify_show((char*)esp32os_t("'Pasted from clipboard!' -I", "'Aus der Zwischenablage eingef\303\274gt' -I"));
-            hash_edit_box.text_color = BLACK;
-            free(temp_buff);
+    char k = c | 32;
+    return (c >= '0' && c <= '9') || (k >= 'a' && k <= 'f');
+}
+
+/* Erste Folge von genau 32, 40 oder 64 Hexziffern in den n Zeichen von s,
+ * klein geschrieben nach ziel. 0: keine da. */
+static int pruefsumme_finden(const char *s, int n, char *ziel)
+{
+    int i = 0, l, k;
+    while (i < n) {
+        for (l = 0; i + l < n && hexziffer(s[i + l]); l++);
+        if (l == 32 || l == 40 || l == 64) {
+            for (k = 0; k < l; k++) {
+                ziel[k] = s[i + k] | 32;
+            }
+            ziel[l] = 0;
+            return 1;
         }
+        i += l + 1;
+    }
+    return 0;
+}
+
+/* Aus der Zwischenablage. Die Kodierung ist egal: Eine Pruefsumme besteht in
+ * jeder aus denselben Zeichen (der Browser legt UTF-8 ab, frueher galt nur
+ * cp866 und es geschah nichts). Ohne Pruefsumme bleibt das Feld, wie es ist. */
+void paste_to_edit_buffer()
+{
+    char summe[MAX_HASH_LEN];
+    int da = 0, anzahl = _ksys_clip_num();
+    if (anzahl > 0) {
+        char *blob = _ksys_clip_get(anzahl - 1);
+        if ((uintptr_t)blob > 4) { /* sonst Fehlernummer */
+            if (DATA(int, blob, 4) == KSYS_CLIP_TEXT) {
+                da = pruefsumme_finden(blob + 12, DATA(int, blob, 0) - 12, summe);
+            }
+            free(blob);
+        }
+    }
+    if (da) {
+        memset(edit_box_buff, 0, FELD_LEN);
+        strcpy(edit_box_buff, summe);
+        edit_box_set_text(&hash_edit_box, edit_box_buff);
+        hash_edit_box.text_color = BLACK;
+        notify_show((char*)esp32os_t("'Pasted from clipboard!' -I", "'Aus der Zwischenablage eingef\303\274gt' -I"));
+    } else {
+        notify_show((char*)esp32os_t("'No checksum in the clipboard' -W", "'Keine Pr\303\274fsumme in der Zwischenablage' -W"));
     }
 }
 
@@ -295,42 +334,18 @@ void print_pending_calc(char *str) // Выводим сообщение о том что контрольная су
   redraw_window();
 }
 
-bool calc_and_cmp(char *hash_str_universal,int alg) // Вычисляем контрольную сумму и сравниваем с edit_box_buff.
+/* Stimmt soll mit der Pruefsumme dieser Laenge ueberein? Sie wird erst
+ * gerechnet, wenn sie noch fehlt. */
+static int hash_compare(const char *soll)
 {
-   print_pending_calc(hash_str_universal);
-   sprint_hash(check_sum(alg),hash_str_universal, alg);
-   return !strcmp(edit_box_buff, hash_str_universal);
-}
-
-bool hash_compare() // Главная функция для сравнения
-{
-   int alg=strlen(edit_box_buff)/2;
-   switch (alg){ // Если вычисления ещё небыло
-        case MD5_BLOCK_SIZE:
-            if(md5_flag){
-                return !strcmp(edit_box_buff,hash_str_md5);
-            }else{
-                return calc_and_cmp(hash_str_md5,alg);
-            }
-            break;
-        case SHA1_BLOCK_SIZE:
-            if(sha1_flag){
-                return !strcmp(edit_box_buff,hash_str_sha1);
-            }else{
-                return calc_and_cmp(hash_str_sha1,alg);
-            }
-            break;
-        case SHA256_BLOCK_SIZE:
-            if(sha256_flag){
-                return !strcmp(edit_box_buff,hash_str_sha256);
-            }else{
-                return calc_and_cmp(hash_str_sha256,alg);
-            }
-            break;
-        default:
-            return FALSE;
-            break;
+    int alg = strlen(soll) / 2;
+    char *ist = alg == MD5_BLOCK_SIZE ? hash_str_md5 : alg == SHA1_BLOCK_SIZE ? hash_str_sha1 : hash_str_sha256;
+    int da = alg == MD5_BLOCK_SIZE ? md5_flag : alg == SHA1_BLOCK_SIZE ? sha1_flag : sha256_flag;
+    if (!da) {
+        print_pending_calc(ist);
+        sprint_hash(check_sum(alg), ist, alg);
     }
+    return !strcmp(soll, ist);
 }
 
 /* ESP32-OS: Das Programm ist fest eingebaut, seine globalen Variablen
@@ -342,7 +357,7 @@ static void leeren(void)
     strcpy(hash_str_md5, HINWEIS_MD5);
     strcpy(hash_str_sha1, HINWEIS_SHA1);
     strcpy(hash_str_sha256, HINWEIS_SHA256);
-    memset(edit_box_buff, 0, MAX_HASH_LEN);
+    memset(edit_box_buff, 0, FELD_LEN);
     hash_edit_box.flags = 0;
     hash_edit_box.text_color = BLACK;
     edit_box_set_text(&hash_edit_box, edit_box_buff);
@@ -356,8 +371,10 @@ int main(int argc, char** argv)
         OpenDialog_init(dialog);
         OpenDialog_start(dialog); 
         if(dialog->status==SUCCESS){ // Если файл выбран
-            global_var_init(strlen(dialog->openfile_path));
-            strcpy(filename, dialog->openfile_path);  
+            /* the dialog gives UTF-8; without the \3 the kernel reads cp866 and
+             * finds no file with an umlaut */
+            global_var_init(strlen(dialog->openfile_path) + 2);
+            sprintf(filename, "\3%s", dialog->openfile_path);
         }else{ // Если файл не выбран
             if (esp32os_alt()) { /* sonst: abgebrochen ist kein Fehler */
                 notify_show("'No file selected!' -E");
@@ -366,7 +383,7 @@ int main(int argc, char** argv)
         }
         free(dialog);
     }else{
-        global_var_init(strlen(argv[1]));
+        global_var_init(strlen(argv[1]) + 1);
         strcpy(filename, argv[1]);
     }
 
@@ -378,6 +395,7 @@ int main(int argc, char** argv)
         notify_show("'Low screen resolution! Program will not display correctrly!' -W");
     }
 
+    char soll[MAX_HASH_LEN];
     int gui_event; // Переменная для хранения события
     uint32_t pressed_button = 0; // Код нажатой кнопки в окне
 
@@ -428,11 +446,14 @@ int main(int argc, char** argv)
                         paste_to_edit_buffer();
                         break;
                     case BTN_CMP:
-                        if(hash_compare()){
-                            notify_show((char*)esp32os_t("'The checksum matches :)' -OK", "'Die Pr\303\274fsumme stimmt' -OK"));
+                        if (!pruefsumme_finden(edit_box_buff, strlen(edit_box_buff), soll)) {
+                            notify_show((char*)esp32os_t("'Not a checksum: it has 32, 40 or 64 characters (0-9, a-f)' -W",
+                                "'Keine Pr\303\274fsumme: Sie hat 32, 40 oder 64 Zeichen (0-9, a-f)' -W"));
+                        }else if(hash_compare(soll)){
+                            notify_show((char*)esp32os_t("'The checksum matches' -OK", "'Die Pr\303\274fsumme stimmt' -OK"));
                             hash_edit_box.text_color = GREEN; // Устанавливаем текст ввода зелёным если контрольная сумма совпадает
                         }else{
-                            notify_show((char*)esp32os_t("'The checksum does not match! :(' -W", "'Die Pr\303\274fsumme stimmt nicht' -W"));
+                            notify_show((char*)esp32os_t("'The checksum does not match' -W", "'Die Pr\303\274fsumme stimmt nicht' -W"));
                             hash_edit_box.text_color = RED; // Устанавливаем текст ввода красным если контрольная суммы не совпадает
                         }
                         break;

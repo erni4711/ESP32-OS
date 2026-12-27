@@ -75,12 +75,12 @@ fn regler(wert: u8, min: u8, max: u8) {
         rechteck((100 + i * bw, y + 8, bw - 4, 32), if i <= i32::from(wert - min) { kern::thema::akzent() } else { 0xC8C8C8 });
     }
     wahl(PLUS, (100 + n * bw + 16, y, 64, 48), false, "+");
-    text(100, y + 60, &format!("{wert} / {max}"), 0x303030);
+    text(100, y + 56, &format!("{wert} / {max}"), 0x303030);
 }
 
 /// Höhe des Arbeitsbereichs.
 fn hoehe() -> i32 {
-    360 - LEISTE_H - sys::stil(4, 0, 0, &mut []).0 as i32 - 5
+    kern::fenster::hoehe() - LEISTE_H - sys::stil(4, 0, 0, &mut []).0 as i32 - 5
 }
 
 /// Eine Seite ausser „Personalisieren“ (Fenster und Grund stehen schon).
@@ -121,7 +121,7 @@ pub(crate) fn zeichnen(z: &Zustand) {
             text(20, 190, t("Touchpad mode: finger moves a pointer, tap = click.", "Touchpad-Modus: Finger bewegt einen Zeiger, Tippen = Klick."), 0x505050);
         }
         Seite::Speicher => speicher(z),
-        Seite::Energie => energie(),
+        Seite::Energie => energie(z.meldung.is_empty()),
         Seite::Wlan => wlan_liste(&z.wlan, 0, WLAN_ZEILEN, WLAN),
         Seite::System => {
             text(20, 64, &format!("{NAME} {VERSION}"), DUNKEL);
@@ -131,12 +131,14 @@ pub(crate) fn zeichnen(z: &Zustand) {
             let s = t("Check for updates", "Nach Updates suchen");
             if geht { wahl(UPDATE_SUCHEN, l, false, s) } else { knopf(UPDATE_SUCHEN, l, 0xE8E8E8, s, 0x909090) }
             if let Some(f) = &z.update {
-                wahl(UPDATE_INSTALLIEREN, (330, 116, 290, 48), true, &format!("{} {}", t("Install", "Installieren:"), f.version));
+                let text = if z.update_fertig { t("Restart now", "Jetzt neu starten").to_string() } else if z.update_laedt.is_some() { t("Cancel", "Abbrechen").to_string() } else { format!("{} {}", t("Install", "Installieren:"), f.version) };
+                wahl(UPDATE_INSTALLIEREN, (330, 116, 290, 48), true, &text);
             }
-            if !geht {
-                text(20, 176, t("Updates need Wi-Fi.", "Updates brauchen WLAN."), 0x808080);
+            if z.update_text.is_empty() && !geht {
+                text(20, 172, t("Updates need Wi-Fi.", "Updates brauchen WLAN."), 0x808080);
             }
-            text(20, 200, &z.update_text, 0x1A3A6A);
+            text(20, 172, &z.update_text, 0x1A3A6A);
+            wahl(WERKSZUSTAND, (20, 194, 300, 44), false, t("Erase this device", "Gerät zurücksetzen"));
         }
         Seite::Sprache => {
             for (i, (name, s)) in [("English", Sprache::Englisch), ("Deutsch", Sprache::Deutsch)].iter().enumerate() {
@@ -158,7 +160,7 @@ fn anzeige() {
     text(20, 70, t("Brightness", "Helligkeit"), DUNKEL);
     regler(konfig::HELLIGKEIT.load(Relaxed), 1, 10);
     let an = konfig::GEDREHT.load(Relaxed);
-    wahl(DREHEN, (20, 176, 420, 40), an, if an { t("Rotate screen 180 degrees: on", "Bildschirm um 180 Grad drehen: an") } else { t("Rotate screen 180 degrees: off", "Bildschirm um 180 Grad drehen: aus") });
+    wahl(DREHEN, (20, 172, 420, 40), an, if an { t("Rotate screen 180 degrees: on", "Bildschirm um 180 Grad drehen: an") } else { t("Rotate screen 180 degrees: off", "Bildschirm um 180 Grad drehen: aus") });
     // aus, an, automatisch nach der Uhrzeit: jeder Tipp einen Schritt weiter
     let d = konfig::design();
     let s = match d {
@@ -166,11 +168,11 @@ fn anzeige() {
         Design::Dunkel => t("Dark: on", "Dunkel: an"),
         Design::Auto => t("Dark: automatic", "Dunkel: automat."),
     };
-    wahl(DESIGN + (d as u32 + 1) % 3, (450, 176, 160, 40), d != Design::Hell, s);
-    text(20, 234, "Widgets:", DUNKEL);
+    wahl(DESIGN + (d as u32 + 1) % 3, (450, 172, 160, 40), d != Design::Hell, s);
+    text(20, 228, "Widgets:", DUNKEL);
     let bits = crate::widgets::AN.load(Relaxed);
-    for (i, k) in crate::widgets::ALLE[..crate::widgets::ALLE_ALT].iter().enumerate() {
-        wahl(WIDGET + i as u32, (110 + i as i32 * 128, 224, 120, 36), bits & k.bit() != 0, k.name());
+    for (platz, (i, k)) in crate::widgets::angeboten().enumerate() {
+        wahl(WIDGET + i as u32, (110 + platz as i32 * 128, 218, 120, 36), bits & k.bit() != 0, k.name());
     }
 }
 
@@ -182,14 +184,16 @@ fn uhrzeit(w: &[i64; FELDER]) {
         wahl(FELD_PLUS + i as u32, (x, 78, 100, 42), false, "+");
         let v = if i == 2 { format!("{}", w[i]) } else { format!("{:02}", w[i]) };
         // Wert in einem weissen Feld mit Rahmen
-        rechteck((x, 123, 100, 25), 0xA8A8A8);
-        rechteck((x + 1, 124, 98, 23), 0xFFFFFF);
+        super::kasten((x, 123, 100, 25), 0xA8A8A8, 0xFFFFFF);
         text(x + (100 - breit(&v)) / 2, 127, &v, 0x101010);
         wahl(FELD_MINUS + i as u32, (x, 150, 100, 42), false, "-");
     }
     wahl(UEBERNEHMEN, (10, 204, 220, 44), true, t("Set clock", "Uhr stellen"));
     let j = ortszeit_felder();
-    text(246, 19, &format!("{}: {:02}.{:02}.{} {:02}:{:02}", t("Now", "Jetzt"), j[0], j[1], j[2], j[3], j[4]), 0x404040);
+    let s = format!("{}: {:02}.{:02}.{} {:02}:{:02}", t("Now", "Jetzt"), j[0], j[1], j[2], j[3], j[4]);
+    text(368 - breit(&s), 19, &s, 0x404040);
+    // (so breit, dass der Name der Vorgabe ganz hineinpasst)
+    wahl(ZONE, (380, 10, 240, 34), false, crate::zonen::ZONEN[crate::zonen::gewaehlt()].name());
     // Internetzeit (W3b): ein/aus, letzter Abgleich
     let an = zeit::ntp_an();
     let status = match (an, zeit::ntp_gestellt_um()) {
@@ -205,6 +209,7 @@ fn uhrzeit(w: &[i64; FELDER]) {
 }
 
 fn speicher(z: &Zustand) {
+    let karte = crate::sicherung::karte_da();
     for (i, (pfad, name)) in [("/sd0/1", t("SD card", "SD-Karte")), ("/rd/1", t("Internal", "Intern"))].iter().enumerate() {
         let y = 56 + i as i32 * 46;
         text(20, y, name, DUNKEL);
@@ -214,17 +219,25 @@ fn speicher(z: &Zustand) {
                 rechteck((20, y + 20, (belegt / 2).max(1), 16), kern::thema::akzent());
                 text(520 - breit(&s), y, &s, 0x404040);
             }
-            None => text(20, y + 20, t("not available", "nicht verfügbar"), 0x808080),
+            None => text(20, y + 20, if i == 0 && !karte { t("none found (FAT32 only)", "keine gefunden (nur FAT32)") } else { t("not available", "nicht verfügbar") }, 0x808080),
         }
     }
     // Z78: Sicherung auf die SD-Karte
-    text(20, 154, t("Backup on the SD card (settings, appointments, bookmarks, saved games)", "Sicherung auf der SD-Karte (Einstellungen, Termine, Spielstände)"), DUNKEL);
+    text(20, 154, t("Backup on the SD card (settings, appointments, notes, saved games)", "Sicherung auf der SD-Karte (Einstellungen, Termine, Notizen, Spielstände)"), DUNKEL);
     let i = crate::sicherung::info();
-    let s = i.as_ref().map_or_else(|| t("No backup yet. Wi-Fi password and PIN are not included.", "Noch keine Sicherung. WLAN-Passwort und PIN sind nie dabei.").to_string(), sicherung_text);
+    let s = match &i {
+        _ if !karte => t("Insert an SD card (FAT32) and open this page again to back up.", "Zum Sichern eine SD-Karte (FAT32) einlegen und diese Seite neu öffnen.").to_string(),
+        Some(i) => sicherung_text(i),
+        None => t("No backup yet. Wi-Fi password and PIN are not included.", "Noch keine Sicherung. WLAN-Passwort und PIN sind nie dabei.").to_string(),
+    };
     text(20, 174, &s, 0x606060);
     let l = |i: i32| (10 + i * 206, 200, 200, 40);
-    wahl(SICHERN, l(0), false, t("Back up now", "Jetzt sichern"));
-    if z.zurueck_frage {
+    if karte {
+        wahl(SICHERN, l(0), false, t("Back up now", "Jetzt sichern"));
+    } else {
+        knopf(SICHERN, l(0), 0xE8E8E8, t("Back up now", "Jetzt sichern"), 0x909090);
+    }
+    if z.zurueck_frage.is_some() {
         knopf(ZURUECKHOLEN, l(1), 0xB03030, t("Tap again to restore", "Nochmals tippen"), 0xFFFFFF);
     } else if i.is_some() {
         wahl(ZURUECKHOLEN, l(1), false, t("Restore...", "Zurückholen..."));
@@ -236,7 +249,8 @@ fn speicher(z: &Zustand) {
 }
 
 /// Energie (Z67): drei Zeilen mit Zeiten, darunter Always-on, PIN, Sperren.
-fn energie() {
+/// `frei`: Die Zeile für Meldungen ist frei.
+fn energie(frei: bool) {
     use crate::sperre::{ALWAYS_ON as AOD, FOTOS, MODUS, SPERRE_AN, SPERREN_NACH};
     let m = MODUS.load(Relaxed);
     let sperre = m & SPERRE_AN != 0;
@@ -248,11 +262,14 @@ fn energie() {
         let an = if s == 0 { !sperre } else { sperre && nach == s };
         wahl(SPERREN + i as u32, zeile(58, i), an, &if s == 0 { t("Off", "Aus").to_string() } else { dauer(s) });
     }
-    text(14, 116, if aod { t("Always-on after:", "Always-on nach:") } else { t("Screen off after:", "Licht aus nach:") }, DUNKEL);
+    text(14, 116, if aod { t("Always-on after:", "Zeigen nach:") } else { t("Screen off after:", "Licht aus nach:") }, DUNKEL);
     for (i, &s) in konfig::AUS_WAHL.iter().enumerate() {
         wahl(AUS + i as u32, zeile(104, i), konfig::BILDSCHIRM_AUS.load(Relaxed) == s, &dauer(s));
     }
     text(14, 162, t("Sleep after:", "Ruhezustand nach:"), DUNKEL);
+    if aod && frei {
+        text(8, hoehe() - 20, t("The device does not sleep while always-on is on.", "Kein Ruhezustand, solange dauerhaft angezeigt wird."), DUNKEL);
+    }
     let ruhe = konfig::RUHE_NACH.load(Relaxed);
     for (i, &s) in konfig::RUHE_WAHL.iter().enumerate() {
         if aod {
@@ -265,24 +282,27 @@ fn energie() {
     let l = |i: i32| (10 + i * 206, 200, 200, 40);
     // jeder Tipp einen Schritt weiter: aus, Uhr, Fotos
     let (stufe, s) = match (aod, m & FOTOS != 0) {
-        (false, _) => (0, t("Always-on: off", "Always-on: aus")),
-        (true, false) => (1, t("Always-on: clock", "Always-on: Uhr")),
-        (true, true) => (2, t("Always-on: photos", "Always-on: Fotos")),
+        (false, _) => (0, t("Always-on: off", "Dauerhaft zeigen: aus")),
+        (true, false) => (1, t("Always-on: clock", "Dauerhaft zeigen: Uhr")),
+        (true, true) => (2, t("Always-on: photos", "Dauerhaft zeigen: Fotos")),
     };
     wahl(ALWAYS_ON + (stufe + 1) % 3, l(0), aod, s);
     let pin = crate::sperre::PIN.load(Relaxed) != 0;
-    wahl(PIN, l(1), pin, if pin { t("PIN: on (remove)", "PIN: an (entfernen)") } else { t("PIN: set ...", "PIN: festlegen ...") });
+    wahl(PIN, l(1), pin, if pin { t("PIN: on (remove)", "PIN: an (entfernen)") } else { t("PIN: set...", "PIN: festlegen...") });
     wahl(JETZT_SPERREN, l(2), false, t("Lock now", "Jetzt sperren"));
 }
 
 /// WLAN-Liste ab der Zeile `y0` (auch in der Ersteinrichtung): Suchen und
 /// Trennen oben rechts, Zustand, `zeilen` Netze, Blättern rechts.
 pub(crate) fn wlan_liste(l: &crate::wlan::Liste, y0: i32, zeilen: usize, basis: u32) {
-    use crate::wlan::{HOCH, RUNTER, SUCHEN, TRENNEN, VERGESSEN, ZEILE};
+    use crate::wlan::{ANDERES, HOCH, RUNTER, SUCHEN, TRENNEN, VERGESSEN, ZEILE};
     const ZH: i32 = 40;
     let z = wlan::zustand();
     if wlan::vorhanden() {
         wahl(basis + SUCHEN, (476, y0 + 6, 146, 42), false, t("Search", "Suchen"));
+        // verstecktes Netz: Die Suche zeigt es nicht (rechts von „<“ und
+        // Titel der Seite)
+        wahl(basis + ANDERES, (168, y0 + 6, 146, 42), false, t("Other network...", "Anderes Netz..."));
         if z.verbunden || z.verbindet {
             wahl(basis + TRENNEN, (322, y0 + 6, 146, 42), false, t("Disconnect", "Trennen"));
         }
@@ -305,8 +325,7 @@ pub(crate) fn wlan_liste(l: &crate::wlan::Liste, y0: i32, zeilen: usize, basis: 
             let h = 6 + i * 4;
             rechteck((18 + i * 6, y + 27 - h, 4, h), if i >= balken { 0xC8C8C8 } else if ist { 0x3A7AC0 } else { 0x404040 });
         }
-        let name: String = wlan::anzeigename(&n.ssid).chars().take(26).collect();
-        text(52, y + 11, &name, if n.sicherheit.unterstuetzt() { 0x101010 } else { 0x909090 });
+        text(52, y + 11, &super::kuerzen(&wlan::anzeigename(&n.ssid), 26), if n.sicherheit.unterstuetzt() { 0x101010 } else { 0x909090 });
         text(270, y + 11, &format!("{}{}", n.sicherheit.name(), if n.ax { " · Wi-Fi 6" } else { "" }), 0x606060);
         if ist {
             text(430, y + 11, t("connected", "verbunden"), 0x3A7AC0);

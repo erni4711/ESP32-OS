@@ -32,7 +32,6 @@ fn speichertest_laesst_die_spielstaende_des_nutzers_in_ruhe() {
     for i in 0..6 {
         std::fs::write(saves.join(format!("doomsav{i}.dsg")), nutzer(i)).unwrap();
     }
-    Doom::virtuelle_zeit();
     let mut d = Doom::starten(Box::leak(wad.into_boxed_slice()), ordner.to_str().unwrap());
     let mut fertig = false;
     for _ in 0..20_000 {

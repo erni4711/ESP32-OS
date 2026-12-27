@@ -10,6 +10,7 @@
 //! (`minefield_level`).
 
 use crate::konfig;
+use crate::spielstand::{Stand, Uhr};
 use crate::ui::{self, Art, Lage, Schrift, Zeichen};
 use kern::grafik::{Zeichner, zu565};
 use kern::sprache::t;
@@ -34,6 +35,13 @@ pub struct Stufe {
     pub zelle: (i32, i32),
 }
 
+impl Stufe {
+    /// Feldgrösse auf diesem Schirm: Auf dem höheren werden die Felder höher.
+    fn feld(&self) -> (i32, i32) {
+        (self.zelle.0, self.zelle.1 + crate::hoeher(18) / self.zeilen as i32)
+    }
+}
+
 pub const LEICHT: usize = 0;
 pub const SCHWER: usize = 1;
 /// Beide füllen dieselbe Fläche von 420 × 240. „Leicht“ hat Felder für den
@@ -52,11 +60,27 @@ const SW: i32 = FW - 10 - SX - 8;
 /// am Spielende steht dort das Ergebnis
 const KACHEL_W: i32 = (SW - 8) / 2;
 const KACHEL_H: i32 = 48;
-const TEXT: Lage = (SX, BY + KACHEL_H + 4, SW, 34);
-const MODUS: Lage = (SX, 94, SW, 46);
-const ERGEBNIS: Lage = (SX, BY + KACHEL_H + 8, SW, MODUS.1 + MODUS.3 - BY - KACHEL_H - 8);
-const STUFE: Lage = (SX, 148, SW, 44);
-const NEU: Lage = (SX, 200, SW, 44);
+struct Seite {
+    text: Lage,
+    modus: Lage,
+    ergebnis: Lage,
+    stufe: Lage,
+    neu: Lage,
+}
+
+/// Die Knöpfe stehen unten bündig mit dem Spielfeld.
+fn seite(st: &Stufe) -> Seite {
+    let unten = BY + st.zeilen as i32 * st.feld().1;
+    let modus = unten - 150;
+    let oben = BY + KACHEL_H;
+    Seite {
+        text: (SX, (oben + modus) / 2 - 17, SW, 34),
+        modus: (SX, modus, SW, 46),
+        ergebnis: (SX, oben + 8, SW, modus + 46 - oben - 8),
+        stufe: (SX, unten - 96, SW, 44),
+        neu: (SX, unten - 44, SW, 44),
+    }
+}
 /// Umschaltung: Tippen öffnet (9) oder setzt Fahnen (10)
 pub const K_OEFFNEN: u32 = 9;
 pub const K_MODUS: u32 = 10;
@@ -111,6 +135,37 @@ impl Spiel {
 
     fn vorbei(&self) -> bool {
         matches!(self.zustand, Zustand::Gewonnen | Zustand::Verloren)
+    }
+
+    fn angefangen(&self) -> bool {
+        self.zustand == Zustand::Laeuft
+    }
+
+    /// Für die Datei: Zeit, Stufe, je Feld ein Byte; leer, wenn nichts
+    /// angefangen ist.
+    pub fn packen(&self, uhr: &Uhr) -> Vec<u8> {
+        if !self.angefangen() {
+            return Vec::new();
+        }
+        let mut v = uhr.bytes().to_vec();
+        v.push(self.stufe as u8);
+        for i in 0..SPALTEN * ZEILEN {
+            let (x, y) = (i % SPALTEN, i / SPALTEN);
+            v.push(u8::from(self.mine[y][x]) | u8::from(self.offen[y][x]) << 1 | u8::from(self.fahne[y][x]) << 2);
+        }
+        v
+    }
+
+    pub fn auspacken(d: &[u8]) -> Option<(Spiel, Uhr)> {
+        let (zeit, rest) = d.split_first_chunk::<4>()?;
+        let (&stufe, felder) = rest.split_first()?;
+        let mut s = Spiel::neu(sys::zeitzaehler(), stufe.into());
+        for (i, &f) in felder.iter().enumerate().take(SPALTEN * ZEILEN) {
+            let (x, y) = (i % SPALTEN, i / SPALTEN);
+            (s.mine[y][x], s.offen[y][x], s.fahne[y][x]) = (f & 1 != 0, f & 2 != 0, f & 4 != 0);
+        }
+        s.zustand = Zustand::Laeuft;
+        Some((s, Uhr::aus(*zeit)))
     }
 
     fn zufall(&mut self) -> u32 {
@@ -208,12 +263,13 @@ pub fn zuletzt() -> String {
 
 /// Mitte des Felds (Spalte, Zeile) im Arbeitsbereich – für Tests.
 pub fn feld_mitte(stufe: usize, x: usize, y: usize) -> (i32, i32) {
-    let (b, h) = STUFEN[stufe].zelle;
+    let (b, h) = STUFEN[stufe].feld();
     (BX + x as i32 * b + b / 2, BY + y as i32 * h + h / 2)
 }
 
 fn feld_bei(st: &Stufe, x: i32, y: i32) -> Option<(usize, usize)> {
-    let (fx, fy) = ((x - BX).div_euclid(st.zelle.0), (y - BY).div_euclid(st.zelle.1));
+    let (b, h) = st.feld();
+    let (fx, fy) = ((x - BX).div_euclid(b), (y - BY).div_euclid(h));
     (x >= BX && y >= BY && (fx as usize) < st.spalten && (fy as usize) < st.zeilen).then_some((fx as usize, fy as usize))
 }
 
@@ -255,17 +311,20 @@ fn z_fahne(z: &mut Zeichner<'_>, cx: i32, cy: i32, g: i32, stange: u32, tuch: u3
     z.schleier(x - g / 6, y + g - 2, g / 6 * 2 + 2, 2, stange, 32);
     let b = g * 6 / 10;
     let c = zu565(tuch);
-    for v in 0..h {
-        // Breite dieser Zeile in 32steln
-        let w = b * 32 * (h - (2 * v + 1 - h).abs()) / h;
-        z.schleier(x + 2, y + v, w / 32, 1, tuch, 32);
-        z.mischen565_bei(x + 2 + w / 32, y + v, c, (w % 32) as u32);
-    }
+    z.geraet(|z, l| {
+        let (x, y, b, h) = (l.x(x + 2), l.y(y), l.l(b), l.l(h));
+        for v in 0..h {
+            // Breite dieser Zeile in 32steln
+            let w = b * 32 * (h - (2 * v + 1 - h).abs()) / h;
+            z.schleier(x, y + v, w / 32, 1, tuch, 32);
+            z.mischen565_bei(x + w / 32, y + v, c, (w % 32) as u32);
+        }
+    });
 }
 
 fn z_feld(z: &mut Zeichner<'_>, st: &Stufe, x: usize, y: usize, was: Bild) {
     let f = ui::farben();
-    let (zb, zh) = st.zelle;
+    let (zb, zh) = st.feld();
     let (x0, y0) = (BX + x as i32 * zb, BY + y as i32 * zh);
     let l = (x0 + 1, y0 + 1, zb - 2, zh - 2);
     let (cx, cy) = (x0 + zb / 2, y0 + zh / 2);
@@ -316,7 +375,7 @@ fn brett_zeichnen(s: &Spiel, alt: &mut Brett) {
                 let neu = bild(s, x, y);
                 if *a != Some(neu) {
                     if a.is_some() {
-                        let (b, h) = st.zelle;
+                        let (b, h) = st.feld();
                         kern::fenster::grund_malen(z, (BX + x as i32 * b, BY + y as i32 * h, b, h), Grundart::Grund);
                     }
                     *a = Some(neu);
@@ -337,7 +396,7 @@ fn kachel(x: i32, name: &str, wert: &str) {
     let l = (x, BY, KACHEL_W, KACHEL_H);
     let stil = if kern::glatt::breite(Schrift::Gross, wert) <= KACHEL_W - 12 { Schrift::Gross } else { Schrift::Text };
     sys::malen(|z| {
-        kern::fenster::grund_malen(z, l, Grundart::Grund);
+        ui::z_grund(z, l);
         ui::z_schleier(z, l, 12, f.fuellung);
         ui::z_mitte(z, x + 4, BY + 13, KACHEL_W - 8, Schrift::Klein, name, f.text2);
         ui::z_mitte(z, x + 4, BY + 33, KACHEL_W - 8, stil, wert, f.text);
@@ -356,14 +415,15 @@ fn zeit_zeichnen(sekunden: u32) {
 fn text_zeichnen(s: &Spiel, p: &Partie) {
     let f = ui::farben();
     let hinweis = match s.zustand {
-        Zustand::Bereit => t("Tap a field", "Feld antippen"),
         _ if p.fahnenmodus => t("Tap = flag", "Tippen = Fahne"),
+        Zustand::Bereit => t("Tap a field", "Feld antippen"),
         _ => t("Hold = flag", "Halten = Fahne"),
     };
     let beste = bestzeit_text(p);
-    let cy = TEXT.1 + TEXT.3 / 2;
+    let l = seite(s.masse()).text;
+    let cy = l.1 + l.3 / 2;
     sys::malen(|z| {
-        kern::fenster::grund_malen(z, TEXT, Grundart::Grund);
+        ui::z_grund(z, l);
         if beste.is_empty() {
             ui::z_mitte(z, SX, cy, SW, Schrift::Klein, hinweis, f.text2);
         } else {
@@ -386,9 +446,9 @@ fn ergebnis_zeichnen(s: &Spiel, p: &Partie) {
         (Zeichen::Mine, if f.dunkel { misch(f.rot, 0xFFFFFF, 90) } else { f.rot }, t("Boom!", "Bumm!"))
     };
     let unten = if p.rekord { t("New best time!", "Neue Bestzeit!").to_string() } else { bestzeit_text(p) };
-    let (x, y, w, h) = ERGEBNIS;
-    // ohne Bestzeit rücken Zeichen und Titel in die Mitte
-    let y0 = if unten.is_empty() { y + 8 } else { y };
+    let (x, y, w, h) = seite(s.masse()).ergebnis;
+    // die drei Zeilen in der Mitte, ohne Bestzeit nur Zeichen und Titel
+    let y0 = y + (h - 80) / 2 + if unten.is_empty() { 8 } else { 0 };
     sys::malen(|z| {
         ui::z_schleier(z, (x, y, w, h), 14, (farbe, if f.dunkel { 56 } else { 34 }));
         ui::z_zeichen(z, x + w / 2, y0 + 19, 24, was, farbe);
@@ -402,11 +462,15 @@ fn merken(s: &Spiel, p: &Partie) {
         "offen {}, Fahnen {}, Zeit {}, Beste {}, {:?}{}",
         s.offene(),
         s.fahnen(),
-        p.sekunden(),
+        p.uhr.sekunden(),
         p.beste,
         s.zustand,
         if p.rekord { ", Rekord" } else { "" }
     ));
+}
+
+fn modi() -> [&'static str; 2] {
+    [t("Open", "Öffnen"), t("Flag", "Fahne")]
 }
 
 fn stufe_name(stufe: usize) -> &'static str {
@@ -420,33 +484,30 @@ struct Partie {
     beste: u32,
     /// dieses Spiel hat sie eben aufgestellt
     rekord: bool,
-    /// Spielzeit: Start beim ersten Aufdecken, steht am Spielende
-    start: Option<u32>,
-    ende: Option<u32>,
+    /// läuft ab dem ersten Aufdecken, steht am Spielende
+    uhr: Uhr,
 }
 
-impl Partie {
-    fn sekunden(&self) -> u32 {
-        self.start.map_or(0, |a| self.ende.unwrap_or_else(sys::zeitzaehler).wrapping_sub(a) / 100)
-    }
-}
-
-fn zeichnen(s: &Spiel, p: &Partie, alt: &mut Brett) {
+fn zeichnen(s: &Spiel, p: &Partie, stand: &Stand, alt: &mut Brett) {
     sys::neuzeichnen(1);
-    sys::fenster_fuellend((FX, FY, FW, FH), 0xF0F0F0, t("Mine Field", "Minenfeld"));
+    sys::fenster_fuellend((FX, FY, FW, FH + crate::hoeher(24)), 0xF0F0F0, t("Mine Field", "Minenfeld"));
+    let (b, h) = s.masse().feld();
+    let anzahl = if s.vorbei() { (0, 0) } else { (s.masse().spalten as i32, s.masse().zeilen as i32) };
+    sys::tippfelder(&[kern::fenster::Tippfeld { lage: (BX, BY, b, h), schritt: (b, h), anzahl, rund: 3 }]);
     ui::seite();
     *alt = Default::default();
     brett_zeichnen(s, alt);
     minen_zeichnen(s);
-    zeit_zeichnen(p.sekunden());
+    zeit_zeichnen(p.uhr.sekunden());
+    let l = seite(s.masse());
     if s.vorbei() {
         ergebnis_zeichnen(s, p);
     } else {
         text_zeichnen(s, p);
-        ui::reiter(K_OEFFNEN, MODUS, &[t("Open", "Öffnen"), t("Flag", "Fahne")], usize::from(p.fahnenmodus));
+        ui::reiter(K_OEFFNEN, l.modus, &modi(), usize::from(p.fahnenmodus));
     }
-    ui::knopf(K_STUFE, STUFE, Art::Normal, &format!("{}: {}", t("Level", "Stufe"), stufe_name(s.stufe)));
-    ui::knopf_mit(K_NEU, NEU, if s.vorbei() { Art::Haupt } else { Art::Normal }, Some(Zeichen::Neustart), t("New game", "Neues Spiel"));
+    ui::knopf(K_STUFE, l.stufe, Art::Normal, stand.text(K_STUFE, &format!("{}: {}", t("Level", "Stufe"), stufe_name(s.stufe))));
+    ui::knopf_mit(K_NEU, l.neu, if s.vorbei() { Art::Haupt } else { Art::Normal }, Some(Zeichen::Neustart), stand.text(K_NEU, t("New game", "Neues Spiel")));
     merken(s, p);
     sys::neuzeichnen(2);
 }
@@ -469,35 +530,53 @@ pub fn programm() {
     let vorgabe = if konfig::bestzeit_minenfeld() > 0 { SCHWER } else { LEICHT };
     let stufe = konfig::widget_lesen(S_STUFE).map_or(vorgabe, |w| if w.trim() == "1" { SCHWER } else { LEICHT });
     let saat = SAAT.swap(0, core::sync::atomic::Ordering::Relaxed);
+    let (mut stand, da) = Stand::laden("minenfeld");
     let mut s = Spiel::neu(if saat != 0 { saat } else { sys::zeitzaehler() ^ 0x5851_F42D }, stufe);
-    let mut p = Partie { fahnenmodus: false, beste: bestzeit(stufe), rekord: false, start: None, ende: None };
+    let mut uhr = Uhr::default();
+    if saat == 0
+        && let Some(da) = Spiel::auspacken(&da)
+    {
+        (s, uhr) = da;
+        uhr.los();
+    }
+    let mut p = Partie { fahnenmodus: false, beste: bestzeit(s.stufe), rekord: false, uhr };
     let mut alt = Brett::default();
     let mut gezeigt = 0;
     sys::maske(0xC000_0027);
     loop {
-        match sys::warte_ereignis_max(50) {
+        let ereignis = sys::warte_ereignis_max(50);
+        if stand.takt(&mut p.uhr) {
+            stand.sichern(s.packen(&p.uhr));
+        }
+        match ereignis {
+            0 if stand.frage_vorbei() => zeichnen(&s, &p, &stand, &mut alt),
             0 => {
-                if p.start.is_some() && p.ende.is_none() && p.sekunden() != gezeigt {
-                    gezeigt = p.sekunden();
+                if p.uhr.laeuft() && p.uhr.sekunden() != gezeigt {
+                    gezeigt = p.uhr.sekunden();
                     zeit_zeichnen(gezeigt);
                     merken(&s, &p);
                 }
             }
-            1 => zeichnen(&s, &p, &mut alt),
+            1 => zeichnen(&s, &p, &stand, &mut alt),
             2 => while sys::taste() & 0xFF != 1 {},
             3 => match sys::knopf_id() >> 8 {
-                1 => return,
-                id @ (K_OEFFNEN | K_MODUS) if p.fahnenmodus != (id == K_MODUS) => {
-                    p.fahnenmodus = !p.fahnenmodus;
-                    zeichnen(&s, &p, &mut alt);
+                1 => {
+                    stand.sichern(s.packen(&p.uhr));
+                    return;
                 }
+                id @ (K_OEFFNEN | K_MODUS) if p.fahnenmodus != (id == K_MODUS) => {
+                    ui::reiter_gleiten(K_OEFFNEN, seite(s.masse()).modus, &modi(), usize::from(p.fahnenmodus), usize::from(!p.fahnenmodus));
+                    p.fahnenmodus = !p.fahnenmodus;
+                    zeichnen(&s, &p, &stand, &mut alt);
+                }
+                id @ (K_NEU | K_STUFE) if !stand.darf(id, s.angefangen()) => zeichnen(&s, &p, &stand, &mut alt),
                 id @ (K_NEU | K_STUFE) => {
                     let saat = SAAT.swap(0, core::sync::atomic::Ordering::Relaxed);
                     let stufe = if id == K_STUFE { (s.stufe + 1) % STUFEN.len() } else { s.stufe };
                     s = Spiel::neu(if saat != 0 { saat } else { sys::zeitzaehler() ^ s.zufall }, stufe);
-                    p = Partie { beste: bestzeit(stufe), rekord: false, start: None, ende: None, ..p };
+                    p = Partie { fahnenmodus: false, beste: bestzeit(stufe), rekord: false, uhr: Uhr::default() };
                     gezeigt = 0;
-                    zeichnen(&s, &p, &mut alt);
+                    zeichnen(&s, &p, &stand, &mut alt);
                     if id == K_STUFE && !konfig::widget_speichern(S_STUFE, &stufe.to_string()) {
                         sys::debug_text("Minenfeld: Stufe nicht gespeichert");
                     }
@@ -519,12 +598,12 @@ pub fn programm() {
                     continue;
                 }
                 if vorher == Zustand::Bereit && s.zustand != Zustand::Bereit {
-                    p.start = Some(sys::zeitzaehler());
+                    p.uhr.los();
                 }
-                if s.vorbei() && p.ende.is_none() {
-                    p.ende = Some(sys::zeitzaehler());
+                if s.vorbei() && p.uhr.laeuft() {
+                    p.uhr.halt();
                     // Bestzeit (mindestens 1 s – 0 heisst „noch keine“)
-                    let zeit = p.sekunden().max(1);
+                    let zeit = p.uhr.sekunden().max(1);
                     if s.zustand == Zustand::Gewonnen && (p.beste == 0 || zeit < p.beste) {
                         p.beste = zeit;
                         p.rekord = true;
@@ -534,7 +613,7 @@ pub fn programm() {
                     }
                 }
                 if s.vorbei() {
-                    zeichnen(&s, &p, &mut alt);
+                    zeichnen(&s, &p, &stand, &mut alt);
                 } else {
                     brett_zeichnen(&s, &mut alt);
                     if fahne {
@@ -556,6 +635,18 @@ mod tests {
     use super::*;
 
     const BRETT_H: i32 = 240;
+
+    #[test]
+    fn datei_hin_und_zurueck() {
+        for stufe in [LEICHT, SCHWER] {
+            let mut s = Spiel::neu(7, stufe);
+            assert!(s.fahne_umschalten(0, 0) && s.packen(&Uhr::default()).is_empty(), "noch nichts aufgedeckt");
+            assert!(s.aufdecken(7, 4));
+            let (n, uhr) = Spiel::auspacken(&s.packen(&Uhr::aus([44, 1, 0, 0]))).unwrap();
+            assert_eq!((n.mine, n.offen, n.fahne, n.stufe, n.zustand, uhr.sekunden()), (s.mine, s.offen, s.fahne, stufe, Zustand::Laeuft, 3));
+        }
+        assert!(Spiel::auspacken(&[]).is_none());
+    }
 
     /// Alle Felder des Spielfelds.
     fn felder(s: &Spiel) -> impl Iterator<Item = (usize, usize)> + use<> {

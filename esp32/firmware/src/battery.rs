@@ -21,7 +21,7 @@ impl Battery {
         let mut chan: sys::adc_channel_t = 0;
         // SAFETY: gültige Zeiger; Handles leben so lange wie das Programm.
         unsafe {
-            // Welcher ADC/Kanal zum GPIO gehört, weiß ESP-IDF selbst.
+            // Welcher ADC/Kanal zum GPIO gehört, weiss ESP-IDF selbst.
             esp!(sys::adc_oneshot_io_to_channel(cfg.gpio, &mut unit_id, &mut chan))?;
             let mut init: sys::adc_oneshot_unit_init_cfg_t = zeroed();
             init.unit_id = unit_id;
@@ -43,6 +43,12 @@ impl Battery {
             }
             Ok(Self { unit, chan, cali, divider: cfg.divider, smooth: Smoother::default() })
         }
+    }
+
+    /// Wie [`Self::read_mv`], aber ohne die Werte von vorhin (nach einer Pause).
+    pub fn read_frisch(&mut self) -> Option<u32> {
+        self.smooth = Smoother::default();
+        self.read_mv()
     }
 
     /// Akkuspannung in mV (16 Messungen gemittelt, dann geglättet); `None`

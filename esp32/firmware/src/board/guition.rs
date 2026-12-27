@@ -43,11 +43,15 @@ pub const LCD_W: usize = 480;
 pub const LCD_H: usize = 800;
 pub const LCD_RST: i32 = 5;
 pub const LCD_BACKLIGHT: i32 = 23;
-pub const DSI_LANE_MBPS: u32 = 750;
+/// Höchstens 550 Mbit/s je Leitung bei zwei Leitungen (ST7701S-Datenblatt
+/// V1.4, Seite „Features“; die Vorgabe des Herstellers lag mit 750 darüber).
+/// RGB565 bei 34,3 MHz braucht 274.
+pub const DSI_LANE_MBPS: u32 = 550;
 /// Timing as in the vendor demo: 34 MHz pixel clock for
 /// (480+12+42+42) × (800+2+8+166) = 576 × 976 clocks, nominally 60.5 frames
 /// per second.
 pub const DPI_CLOCK_MHZ: f32 = 34.0;
+pub const DPI_PLL_TEILER: Option<u32> = None;
 pub const HSYNC_PULSE: u32 = 12;
 pub const HSYNC_BACK: u32 = 42;
 pub const HSYNC_FRONT: u32 = 42;

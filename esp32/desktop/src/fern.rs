@@ -18,7 +18,7 @@
 //! Tipps gehen denselben Weg wie die des Bildschirms: [`finger`] liefert
 //! sie der Gestenerkennung in `Desktop::update`.
 
-use crate::dateiserver::{FH, FW, FX, FY, K_STOPP, K_WLAN, Verbindung, antwort, eigene_adresse, neuer_schluessel, stand_lage, stopp_lage};
+use crate::dateiserver::{FH, FY, K_STOPP, K_WLAN, Verbindung, antwort, eigene_adresse, neuer_schluessel, stand_lage, stopp_lage};
 use crate::ui::{self, Art, Schrift};
 use core::sync::atomic::{
     AtomicBool, AtomicU32,
@@ -28,7 +28,6 @@ use kern::netz::{self, fehler::EWOULDBLOCK};
 use kern::sprache::t;
 use kern::sys;
 use std::collections::VecDeque;
-use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 8081;
@@ -36,6 +35,11 @@ pub const PORT: u16 = 8081;
 const TAKT: Duration = Duration::from_millis(40);
 /// Höhe eines Aufnahme- und Kodierstreifens.
 const STREIFEN: usize = sys::FERN_STREIFEN_H;
+/// Breite eines Felds beim Vergleichen (Gerätepunkte)
+const FELD: usize = 16;
+/// Wird das kodierte Bild grösser, geht es in Teilen hinaus. So viel braucht
+/// im Massstab 1 das schlimmste Bild (Rauschen über den ganzen Bildschirm).
+const TEIL: usize = 500 * 1024;
 /// Bestätigt der Browser ein Bild so lange nicht, ist er weg.
 const BILD_FRIST: Duration = Duration::from_secs(10);
 /// So lange darf eine Anfrage unvollständig sein (Browser öffnen gern
@@ -167,6 +171,13 @@ fn taste(name: &str) -> Option<u32> {
     })
 }
 
+/// Bildpunkt im Browser (Gerätepunkt) → logischer Punkt des Bildschirms.
+fn logisch(x: i32, y: i32) -> (i32, i32) {
+    let m = kern::mass::display();
+    let k = |v: i32| m.logisch(v.clamp(0, 0x7FFF));
+    (k(x), k(y))
+}
+
 /// Eine Nachricht des Browsers; Tasten kommen nach `tasten` (siehe
 /// [`Gast::tippen`]). Liefert true bei „z“ (Bild gezeichnet). „p“ ist nur
 /// ein Lebenszeichen.
@@ -190,7 +201,8 @@ fn nachricht(m: &str, unten: &mut bool, tasten: &mut VecDeque<Taste>) -> bool {
                 && (art == 'd' || *unten)
             {
                 *unten = true;
-                einreihen(UNTEN | (x.clamp(0, 0x7FFF) as u32) << 16 | y.clamp(0, 0xFFFF) as u32, art == 'm');
+                let (x, y) = logisch(x, y);
+                einreihen(UNTEN | (x as u32) << 16 | y as u32, art == 'm');
             }
         }
         'u' if *unten => {
@@ -204,6 +216,7 @@ fn nachricht(m: &str, unten: &mut bool, tasten: &mut VecDeque<Taste>) -> bool {
                 && !*unten
                 && sys::eingabe::beruehrung().is_none()
             {
+                let (x, y) = logisch(x, y);
                 sys::eingabe::maus(x, y, 0);
                 sys::eingabe::scroll(0, r.signum());
             }
@@ -268,37 +281,49 @@ pub fn kodieren(x: usize, y: usize, breite: usize, px: &[u16], aus: &mut Vec<u8>
     }
 }
 
-/// Geänderte Streifen zwischen `alt` und `neu` (gleich grosse Bilder,
-/// `breite` Pixel je Zeile) an `aus` hängen und in `alt` nachführen.
-/// Liefert die Zahl der Rechtecke.
-pub fn streifen(alt: &mut [u16], neu: &[u16], breite: usize, aus: &mut Vec<u8>) -> usize {
-    let mut anzahl = 0;
-    let mut feld = Vec::with_capacity(breite * STREIFEN);
-    for (s, (a, n)) in alt.chunks_mut(breite * STREIFEN).zip(neu.chunks(breite * STREIFEN)).enumerate() {
-        // Hülle der Änderungen in diesem Streifen
-        let (mut x0, mut x1, mut y0, mut y1) = (breite, 0, usize::MAX, 0);
-        for (y, (za, zn)) in a.chunks(breite).zip(n.chunks(breite)).enumerate() {
-            if za == zn {
-                continue;
-            }
-            x0 = x0.min(za.iter().zip(zn).position(|(p, q)| p != q).unwrap_or(0));
-            x1 = x1.max(za.iter().zip(zn).rposition(|(p, q)| p != q).unwrap_or(0) + 1);
-            y0 = y0.min(y);
-            y1 = y + 1;
-        }
-        if x1 == 0 {
-            continue;
-        }
-        feld.clear();
-        for y in y0..y1 {
-            let z = y * breite + x0..y * breite + x1;
-            feld.extend_from_slice(&n[z.clone()]);
-            a[z.clone()].copy_from_slice(&n[z]);
-        }
-        kodieren(x0, s * STREIFEN + y0, x1 - x0, &feld, aus);
-        anzahl += 1;
+/// Prüfwert der Punkte eines Felds: `h` = der bisherige. Eine einzelne
+/// geänderte Stelle ändert ihn immer.
+fn pruefwert(h: u64, px: &[u16]) -> u64 {
+    px.chunks(4).fold(h, |h, c| {
+        let v = c.iter().fold(0u64, |v, &p| v << 16 | u64::from(p));
+        (h.rotate_left(23) ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    })
+}
+
+/// Prüfwerte eines Bilds, `breite` × `hoehe` Punkte (Streifen zu `sh`
+/// Zeilen), das der Browser noch schwarz zeigt.
+pub fn schwarz(breite: usize, hoehe: usize, sh: usize) -> Vec<u64> {
+    let mut alt = vec![0; breite.div_ceil(FELD) * hoehe.div_ceil(sh)];
+    let leer = [0u16; FELD];
+    for (i, h) in alt.iter_mut().enumerate() {
+        let (sp, st) = (i % breite.div_ceil(FELD), i / breite.div_ceil(FELD));
+        let zeile = &leer[..FELD.min(breite - sp * FELD)];
+        *h = (0..sh.min(hoehe - st * sh)).fold(0, |h, _| pruefwert(h, zeile));
     }
-    anzahl
+    alt
+}
+
+/// Was sich im Streifen `neu` (`breite` Punkte je Zeile, oben bei Zeile `y`
+/// des Bilds) geändert hat, an `aus` hängen; `alt` sind die Prüfwerte seiner
+/// Felder. Ein ganzes altes Bild zum Vergleichen wäre so gross wie der
+/// Bildschirm. Liefert, ob sich etwas geändert hat.
+pub fn streifen(alt: &mut [u64], neu: &[u16], breite: usize, y: usize, feld: &mut Vec<u16>, aus: &mut Vec<u8>) -> bool {
+    let (mut x0, mut x1) = (breite, 0);
+    for (i, a) in alt.iter_mut().enumerate() {
+        let (von, bis) = (i * FELD, ((i + 1) * FELD).min(breite));
+        let h = neu.chunks_exact(breite).fold(0, |h, z| pruefwert(h, &z[von..bis]));
+        if *a != h {
+            *a = h;
+            (x0, x1) = (x0.min(von), bis);
+        }
+    }
+    if x1 == 0 {
+        return false;
+    }
+    feld.clear();
+    neu.chunks_exact(breite).for_each(|z| feld.extend_from_slice(&z[x0..x1]));
+    kodieren(x0, y, x1 - x0, feld, aus);
+    true
 }
 
 // ------------------------------------------------------------- WebSocket
@@ -361,12 +386,14 @@ fn handschlag(schluessel: &str) -> String {
 
 /// Kopf eines Rahmens vom Server (nie maskiert).
 fn rahmen(art: u8, laenge: usize) -> Vec<u8> {
-    rahmen_teil(art, true, laenge)
+    rahmen_teil(art, laenge, true)
 }
 
-fn rahmen_teil(art: u8, ende: bool, laenge: usize) -> Vec<u8> {
+/// Wie [`rahmen`] für ein Stück einer Nachricht: `art` 0 = es geht weiter,
+/// `ende` = das letzte.
+fn rahmen_teil(art: u8, laenge: usize, ende: bool) -> Vec<u8> {
     let mut k = Vec::with_capacity(RAHMEN_MAX);
-    k.push(if ende { 0x80 | art } else { art });
+    k.push(u8::from(ende) << 7 | art);
     match laenge {
         0..126 => k.push(laenge as u8),
         126..65_536 => {
@@ -429,9 +456,13 @@ struct Gast {
     /// Tasten, die noch auf Platz im Programm warten
     tasten: VecDeque<Taste>,
     /// Letzte übertragene Revision jedes Streifens.
-    gesehen: Vec<Option<u32>>,
+    streifen_gesehen: Vec<Option<u32>>,
     /// Nächste Zeile und ob ein fragmentiertes Bild begonnen wurde.
     lauf: Option<(usize, bool)>,
+    /// Prüfwerte des Bilds, das der Browser zeigt
+    alt: Vec<u64>,
+    /// Änderungszähler des letzten Bildes
+    gesehen: Option<u32>,
     zuletzt: Instant,
     bilder: u32,
     bytes: u64,
@@ -450,8 +481,9 @@ impl Drop for Gast {
 }
 
 impl Gast {
-    fn neu(v: Verbindung, von: String, ein: Vec<u8>, hoehe: usize) -> Gast {
-        Gast { v, von, ein, bereit: true, unten: false, tasten: VecDeque::new(), gesehen: vec![None; hoehe.div_ceil(STREIFEN)], lauf: None, zuletzt: Instant::now(), bilder: 0, bytes: 0, zeiten: [0; 3] }
+    /// `alt`: Prüfwerte der leeren, schwarzen Zeichenfläche im Browser
+    fn neu(v: Verbindung, von: String, ein: Vec<u8>, alt: Vec<u64>, hoehe: usize) -> Gast {
+        Gast { v, von, ein, bereit: true, unten: false, tasten: VecDeque::new(), alt, gesehen: None, streifen_gesehen: vec![None; hoehe.div_ceil(STREIFEN)], lauf: None, zuletzt: Instant::now(), bilder: 0, bytes: 0, zeiten: [0; 3] }
     }
 
     /// Wartende Tasten weitergeben, solange das Programm Platz hat.
@@ -515,7 +547,7 @@ impl Gast {
     }
 
     /// Einen Streifen senden; Netz-I/O findet nie während der Aufnahme statt.
-    fn bild(&mut self, p: &mut kern::grafik::Puffer, hoehe: usize, aus: &mut Vec<u8>) -> bool {
+    fn bild_nativ(&mut self, p: &mut kern::grafik::Puffer, hoehe: usize, aus: &mut Vec<u8>) -> bool {
         if self.lauf.is_none() {
             if !self.bereit {
                 return self.zuletzt.elapsed() < BILD_FRIST;
@@ -528,7 +560,7 @@ impl Gast {
         let zeilen = STREIFEN.min(hoehe - y);
         p.h = zeilen;
         let t = Instant::now();
-        let stand = match sys::fern_streifen(p, y, hoehe, self.gesehen[y / STREIFEN]) {
+        let stand = match sys::fern_streifen(p, y, hoehe, self.streifen_gesehen[y / STREIFEN]) {
             Ok(stand) => stand,
             Err(error) => {
                 sys::debug_text(&format!("Fernbedienung: Bildschirmaufnahme fehlgeschlagen: {error}"));
@@ -544,7 +576,7 @@ impl Gast {
             let t = Instant::now();
             kodieren(0, y, p.w, &p.px[..p.w * zeilen], aus);
             self.zeiten[1] += t.elapsed().as_micros() as u32;
-            let kopf = rahmen_teil(if begonnen { 0 } else { 2 }, ende, aus.len() - RAHMEN_MAX);
+            let kopf = rahmen_teil(if begonnen { 0 } else { 2 }, aus.len() - RAHMEN_MAX, ende);
             let ab = RAHMEN_MAX - kopf.len();
             aus[ab..RAHMEN_MAX].copy_from_slice(&kopf);
             self.bytes += (aus.len() - ab) as u64;
@@ -552,12 +584,12 @@ impl Gast {
             let ok = self.v.schreiben(&aus[ab..]);
             self.zeiten[2] += t.elapsed().as_micros() as u32;
             if !ok { return false; }
-            self.gesehen[y / STREIFEN] = Some(stand);
+            self.streifen_gesehen[y / STREIFEN] = Some(stand);
             begonnen = true;
         }
         if ende {
             if begonnen {
-                if stand.is_none() && !self.v.schreiben(&rahmen_teil(0, true, 0)) { return false; }
+                if stand.is_none() && !self.v.schreiben(&rahmen_teil(0, 0, true)) { return false; }
                 self.bereit = false;
                 self.bilder += 1;
             }
@@ -568,10 +600,82 @@ impl Gast {
         }
         true
     }
+
+    /// Geänderte Streifen schicken; false = Verbindung zu Ende. `p` = Platz
+    /// für einen Streifen, `feld` und `aus` zum Kodieren.
+    fn bild_skaliert(&mut self, p: &mut kern::grafik::Puffer, feld: &mut Vec<u16>, aus: &mut Vec<u8>) -> bool {
+        if !self.bereit {
+            return self.zuletzt.elapsed() < BILD_FRIST;
+        }
+        if self.zuletzt.elapsed() < TAKT {
+            return true;
+        }
+        // vorn Platz für den Rahmen: alles in einem Stück senden
+        aus.clear();
+        aus.resize(RAHMEN_MAX, 0);
+        aus.push(1);
+        let (breite, sh) = (p.gw(), p.gh());
+        let felder = breite.div_ceil(FELD);
+        let hoehe = kern::fenster::hoehe() as usize;
+        // ein Teil dieses Bilds ist schon unterwegs
+        let mut begonnen = false;
+        let mut geaendert = false;
+        for s in 0..self.alt.len() / felder {
+            // der letzte Streifen reicht vielleicht über den Rand: dann höher
+            // ansetzen
+            let y = (s * STREIFEN).min(hoehe - STREIFEN);
+            let t = Instant::now();
+            // die Änderungen gelten ab dem Stand des ersten Streifens
+            let Some(stand) = sys::mitlesen_streifen(p, y as i32, self.gesehen.filter(|_| s == 0)) else {
+                if s == 0 {
+                    return true;
+                }
+                // ein Fenster zeichnet gerade: Rest beim nächsten Mal
+                self.gesehen = None;
+                break;
+            };
+            if s == 0 {
+                self.zuletzt = Instant::now();
+                self.gesehen = Some(stand);
+            }
+            let t1 = Instant::now();
+            self.zeiten[0] += (t1 - t).as_micros() as u32;
+            let oben = p.mass.kante(y as i32) as usize;
+            geaendert |= streifen(&mut self.alt[s * felder..][..felder], &p.px, breite, oben, feld, aus);
+            self.zeiten[1] += t1.elapsed().as_micros() as u32;
+            // passt der nächste nicht mehr sicher, erst diesen Teil senden
+            if aus.len() + 3 * breite * sh > TEIL {
+                if !self.teil_senden(aus, begonnen, false) {
+                    return false;
+                }
+                begonnen = true;
+            }
+        }
+        if !geaendert {
+            return true;
+        }
+        self.bereit = false;
+        self.bilder += 1;
+        self.teil_senden(aus, begonnen, true)
+    }
+
+    /// Schicken, was in `aus` steht (hinter dem Platz für den Rahmen), und
+    /// `aus` für den nächsten Teil leeren.
+    fn teil_senden(&mut self, aus: &mut Vec<u8>, begonnen: bool, ende: bool) -> bool {
+        let kopf = rahmen_teil(if begonnen { 0 } else { 2 }, aus.len() - RAHMEN_MAX, ende);
+        let ab = RAHMEN_MAX - kopf.len();
+        aus[ab..RAHMEN_MAX].copy_from_slice(&kopf);
+        self.bytes += (aus.len() - ab) as u64;
+        let t = Instant::now();
+        let ok = self.v.schreiben(&aus[ab..]);
+        self.zeiten[2] += t.elapsed().as_micros() as u32;
+        aus.truncate(RAHMEN_MAX);
+        ok
+    }
 }
 
 fn seite() -> String {
-    include_str!("fern.html").replace("@TASTATUR@", t("Keyboard", "Tastatur")).replace("@NEU@", t("Reconnect", "Neu verbinden")).replace("@GETRENNT@", t("Disconnected", "Getrennt"))
+    include_str!("fern.html").replace("@TASTATUR@", t("Keyboard", "Tastatur")).replace("@NEU@", t("Reconnect", "Neu verbinden")).replace("@GETRENNT@", t("Disconnected", "Getrennt")).replace("@ANDERER@", t("Another device took over", "Ein anderes Gerät hat übernommen")).replace("@BILDER@", t("frames", "Bilder")).replace("@LANG@", t("Only the first 500 characters were pasted.", "Nur die ersten 500 Zeichen wurden eingefügt."))
 }
 
 /// Eine angenommene Verbindung, deren Kopf noch nicht ganz da ist. Gelesen
@@ -648,8 +752,11 @@ fn beantworten(v: &mut Verbindung, kopf: &str, schluessel: &str, w: usize, h: us
 
 fn zeichnen(adresse: Option<&str>, port: u16, schluessel: &str, gast: Option<&Gast>, fehler: Option<&str>) {
     sys::neuzeichnen(1);
-    let titel = if gast.is_some() { t("Remote control - connected", "Fernbedienung - verbunden") } else { t("Remote control", "Fernbedienung") };
-    sys::fenster_fuellend((FX, FY, FW, FH), 0xF0F0F0, titel);
+    let name = t("Remote control", "Fernbedienung");
+    let verbunden = gast.map(|_| crate::titel_mit(name, t("connected", "verbunden")));
+    let titel = verbunden.as_deref().unwrap_or(name);
+    let (fx, fw) = crate::breites_fenster();
+    sys::fenster_fuellend((fx, FY, fw, FH + crate::hoeher(24)), 0xF0F0F0, titel);
     // der Titel aus `fenster` gilt nur beim Öffnen
     sys::titel(titel);
     ui::seite();
@@ -681,27 +788,21 @@ pub fn programm() {
         p => p as u16,
     };
     let schluessel = if crate::dateiserver::FESTER_SCHLUESSEL.load(Relaxed) { crate::dateiserver::TEST_SCHLUESSEL.to_string() } else { neuer_schluessel() };
-    let lauscher = netz::oeffnen(netz::AF_INET4, netz::SOCK_STREAM | netz::SO_NONBLOCK, netz::IPPROTO_TCP).and_then(|nr| {
-        let r = netz::binden(nr, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)).and_then(|_| netz::lauschen(nr, 4));
-        if r.is_err() {
-            let _ = netz::schliessen(nr);
-        }
-        r.map(|_| nr)
-    });
-    let fehler = lauscher.as_ref().err().map(|&e| {
-        let grund = if e == netz::fehler::EADDRINUSE { format!("{} {port}", t("port in use:", "Port belegt:")) } else { format!("{} {e}", t("error", "Fehler")) };
-        format!("{} {grund}", t("Server could not start:", "Server startet nicht:"))
-    });
+    let lauscher = crate::dateiserver::lauschen(port);
+    let fehler = lauscher.as_ref().err().cloned();
     if lauscher.is_ok() {
         SCHLUESSEL.setzen(&schluessel);
     }
     STAND.setzen("wartet");
     sys::debug_text(&format!("Fernbedienung: Port {port}, {fehler:?}"));
+    // Der Browser bekommt die Gerätepunkte des Displays
     let (w, h) = crate::shell::bildschirm();
-    let (w, h) = (w as usize, h as usize);
-    let rows = h.min(STREIFEN);
-    let mut puffer = kern::grafik::Puffer::neu(w, rows, 0);
-    let mut aus = Vec::with_capacity(RAHMEN_MAX + 1 + 8 + w * rows * 3);
+    let mut puffer = kern::grafik::Puffer::fuer_display(w as usize, STREIFEN, 0);
+    let (w, h) = (puffer.gw(), puffer.mass.kante(h) as usize);
+    // gleich so gross, wie sie werden: Verdoppeln beim Wachsen liesse im Heap
+    // Lücken zurück
+    let mut feld = Vec::with_capacity(puffer.px.len());
+    let mut aus = Vec::with_capacity(if kern::mass::display().eins() { RAHMEN_MAX + 1 + 8 + w * STREIFEN * 3 } else { TEIL });
     let mut gast: Option<Gast> = None;
     let mut anfragen: Vec<Anfrage> = Vec::new();
     let mut ip = eigene_adresse();
@@ -765,13 +866,20 @@ pub fn programm() {
             neu |= v.neu;
             if neuer_gast {
                 sys::debug_text(&format!("Fernbedienung: verbunden mit {von}"));
-                drop(gast.take());
-                gast = Some(Gast::neu(v, von, rest, h));
+                // löst einen anderen Browser ab und sagt es ihm (Grund 4000)
+                if let Some(g) = gast.take() {
+                    let _ = netz::senden(g.v.nr, &[0x88, 2, 0x0F, 0xA0], netz::MSG_DONTWAIT);
+                }
+                gast = Some(Gast::neu(v, von, rest, schwarz(w, h, puffer.gh()), h));
                 neu = true;
             }
         }
         if let Some(g) = &mut gast {
-            let weiter = g.lesen() && g.bild(&mut puffer, h, &mut aus);
+            let weiter = g.lesen() && if kern::mass::display().eins() {
+                g.bild_nativ(&mut puffer, h, &mut aus)
+            } else {
+                g.bild_skaliert(&mut puffer, &mut feld, &mut aus)
+            };
             ende |= g.v.stopp;
             neu |= core::mem::take(&mut g.v.neu);
             STAND.setzen(&format!("verbunden mit {}, {} Bilder, {} KB", g.von, g.bilder, g.bytes / 1024));
@@ -854,8 +962,9 @@ mod tests {
             r ^= r << 5;
             r as usize % n
         };
+        const SH: usize = 16;
         let mut neu = vec![0u16; b * h];
-        let (mut alt, mut fern) = (neu.clone(), neu.clone());
+        let (mut alt, mut fern) = (schwarz(b, h, SH), neu.clone());
         for runde in 0..400 {
             let (x, y) = (zufall(b), zufall(h));
             let (w, z) = (1 + zufall(b - x), 1 + zufall(h - y));
@@ -870,12 +979,19 @@ mod tests {
                     };
                 }
             }
-            let mut d = Vec::new();
-            streifen(&mut alt, &neu, b, &mut d);
+            let (mut d, mut feld) = (Vec::new(), Vec::new());
+            let mut alle = |d: &mut Vec<u8>| {
+                let mut n = 0;
+                for (s, (a, z)) in alt.chunks_mut(b.div_ceil(FELD)).zip(neu.chunks(b * SH)).enumerate() {
+                    n += usize::from(streifen(a, z, b, s * SH, &mut feld, d));
+                }
+                n
+            };
+            alle(&mut d);
             dekodieren(&d, b, &mut fern);
-            assert!(alt == neu && fern == neu, "Runde {runde}");
+            assert!(fern == neu, "Runde {runde}");
             d.clear();
-            assert_eq!(streifen(&mut alt, &neu, b, &mut d), 0);
+            assert_eq!(alle(&mut d), 0);
             assert!(d.is_empty());
         }
         // einfarbig, 640 × 16: wenige Byte

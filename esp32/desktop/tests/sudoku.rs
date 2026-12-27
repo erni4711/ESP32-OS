@@ -4,7 +4,7 @@
 //! (neues Rätsel), Bildschirmfoto.
 
 use desktop::gesten::Gesten;
-use desktop::sudoku::{BX, BY, FX, FY, K_HINWEIS, K_LOESCHEN, K_STUFE, K_ZIFFER, K_ZURUECK, ZELLE, feld_mitte, zuletzt};
+use desktop::sudoku::{BX, BY, FX, FY, K_HINWEIS, K_LOESCHEN, K_NOTIZ, K_STUFE, K_ZIFFER, K_ZURUECK, ZELLE, feld_mitte, zuletzt};
 use kern::{KernAlloc, sys};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -70,7 +70,7 @@ fn leere_felder() -> Vec<(usize, usize)> {
 
 #[test]
 fn sudoku_tippen_ziffern_hinweis() {
-    let wurzel = std::env::temp_dir().join("esp32os_sudoku_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_sudoku_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\nlanguage=de\n").unwrap();
@@ -90,6 +90,9 @@ fn sudoku_tippen_ziffern_hinweis() {
     assert_eq!(leer.len(), frei, "leere Felder im Bild = frei: {}", zuletzt());
     let mut g = Gesten::default();
     let mut t = 1000u64;
+    // gleiche Abstände zwischen allen vier Tastenreihen
+    let reihen = [K_ZIFFER, K_ZIFFER + 3, K_ZIFFER + 6, K_NOTIZ].map(|k| knopf(k).1);
+    assert!(reihen.windows(2).all(|p| p[1] - p[0] == reihen[1] - reihen[0]), "Tastenreihen: {reihen:?}");
     // leeres Feld antippen, Ziffer 5 → ein Feld weniger frei
     let (lx, ly) = leer[0];
     tippen(&mut g, &mut t, feld_mitte(lx, ly));
@@ -122,16 +125,58 @@ fn sudoku_tippen_ziffern_hinweis() {
     tippen(&mut g, &mut t, knopf(K_ZURUECK));
     bis(|| zahl("frei ") == frei - 1 && zahl("Konflikte ") == 0, "Zurück: Hinweis wieder da");
     // bis zum Anfang: Hinweis, Löschen, Ziffer 5 – dann bleibt alles
+    let zurueck = knopf(K_ZURUECK);
     for _ in 0..3 {
-        tippen(&mut g, &mut t, knopf(K_ZURUECK));
+        tippen(&mut g, &mut t, zurueck);
     }
     bis(|| zahl("frei ") == frei, "Zurück bis zum Anfang");
     assert_eq!(leere_felder().len(), frei, "Bild wie am Anfang");
-    tippen(&mut g, &mut t, knopf(K_ZURUECK));
+    assert!(desktop::ui::knopf_mitte("sudoku", K_ZURUECK).is_none(), "„Zurück“ ausgeschaltet");
+    tippen(&mut g, &mut t, zurueck);
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(zahl("frei "), frei, "nichts mehr zurückzunehmen: {}", zuletzt());
+    // „Notiz“: Jede Ziffer tut sichtbar etwas; steht sie schon daneben, sagt
+    // es die Zeile unter „Freie Felder“
+    let ausschnitt = |(x, y): (i32, i32), (b, h): (i32, i32)| {
+        let (w, _, px) = sys::foto();
+        (AY + y - h / 2..AY + y + h / 2).flat_map(|y| px[(y * w as i32 + AX + x - b / 2) as usize..][..b as usize].to_vec()).collect::<Vec<u32>>()
+    };
+    let feld = feld_mitte(lx, ly);
+    let zeile = (knopf(K_ZIFFER + 2).0, feld_mitte(0, 0).1 - ZELLE / 2 + 30);
+    tippen(&mut g, &mut t, feld);
+    tippen(&mut g, &mut t, knopf(K_NOTIZ));
+    let ohne = ausschnitt(zeile, (120, 14));
+    let mut erklaert = 0;
+    for z in 0..9 {
+        let vorher = ausschnitt(feld, (ZELLE - 6, ZELLE - 6));
+        tippen(&mut g, &mut t, knopf(K_ZIFFER + z));
+        let notiert = ausschnitt(feld, (ZELLE - 6, ZELLE - 6)) != vorher;
+        let sagt = ausschnitt(zeile, (120, 14)) != ohne;
+        assert!(notiert != sagt, "Ziffer {}: notiert {notiert}, erklärt {sagt}", z + 1);
+        erklaert += u32::from(sagt);
+    }
+    assert!((1..9).contains(&erklaert), "{erklaert}");
+    tippen(&mut g, &mut t, knopf(K_NOTIZ));
     // Stufe wechseln → neues Rätsel „Mittel“
     tippen(&mut g, &mut t, knopf(K_STUFE));
     bis(|| zuletzt().contains("Mittel") && zahl("frei ") > frei, "Stufe Mittel");
     eprintln!("Sudoku: {}", zuletzt());
+    // Im Stil „Schlicht“ hat das Feld einen Rand; er bleibt auch in der Ecke,
+    // wenn nur deren Feld neu gezeichnet wird
+    desktop::konfig::stil_setzen(kern::thema::SCHLICHT);
+    std::thread::sleep(Duration::from_millis(1200));
+    let ecke = || {
+        let (w, _, px) = sys::foto();
+        // (ausserhalb der Rundung, dort ändert die Tönung nichts)
+        (0..7).flat_map(|y| (0..7 - y).map(move |x| (x, y))).map(|(x, y)| px[(AY + BY - 1 + y) as usize * w + (AX + BX - 1 + x) as usize]).collect::<Vec<_>>()
+    };
+    tippen(&mut g, &mut t, feld_mitte(4, 4));
+    let vorher = ecke();
+    assert!(vorher.iter().any(|&p| p != vorher[0]), "Rand in der Ecke: {vorher:06X?}");
+    tippen(&mut g, &mut t, feld_mitte(0, 0));
+    assert_eq!(ecke(), vorher, "Rand, Ecke gewählt");
+    tippen(&mut g, &mut t, feld_mitte(4, 4));
+    assert_eq!(ecke(), vorher, "Rand, Ecke wieder frei");
+    let (w, h, px) = sys::foto();
+    desktop::bild_schreiben(&dir.join("sudoku_schlicht.png"), &spatz::image::encode_png(w, h, &px));
 }

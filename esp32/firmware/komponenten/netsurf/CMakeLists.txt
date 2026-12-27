@@ -54,17 +54,28 @@ endif()
 # spart ~260 KB) und seit der neuen Oberfläche (Z81) auch NetSurf selbst –
 # sonst passen die Abbilder nicht mehr in die OS-Plätze (Guition 5,8 MB,
 # Waveshare 5,9 MB). Schnell bleiben Layout, Zeichnen, CSS-Auswahl und die
-# Zerleger. Spätere Option gewinnt bei GCC.
+# Zerleger. Spätere Option gewinnt bei GCC. -msave-restore: Register sichern
+# und holen über gemeinsame Routinen statt in jeder Funktion.
+# In css_vorbereitung.c steht an den schnellen Funktionen selbst -O2 (SCHNELL).
 set(NS_SCHNELL
     "layout[^/]*\\.c$|redraw[^/]*\\.c$|css_select_select\\.c$|libcss/src/select/(computed|hash|bloom|arena)\\.c$"
     "libnsfb/src/|libhubbub/src/(tokeniser|treebuilder)/|libparserutils/src/|libcss/src/lex/|libwapcaplet/"
-    "js_quickjs\\.c$|css_vorbereitung\\.c$|aussehen\\.c$|flaeche_esp32os\\.c$|framebuffer\\.c$|font_internal\\.c$|inflate\\.c$|inffast\\.c$")
+    "css_select_hash\\.c$|/css/arena\\.c$|/dom/filter\\.c$|nsfb_generic\\.c$"
+    "aussehen\\.c$|nativ\\.c$|flaeche_esp32os\\.c$|framebuffer\\.c$|font_internal\\.c$|inflate\\.c$|inffast\\.c$")
 list(JOIN NS_SCHNELL "|" NS_SCHNELL)
 foreach(q ${NS_QUELLEN})
     if(NOT q MATCHES "${NS_SCHNELL}")
         # APPEND: die Quellenliste setzt hier schon „-include ns_programm.h“
         # (Programm-Heap statt malloc des Systems) – ohne diese Zeile stürzte
         # der Browser beim ersten Laden ab
-        set_property(SOURCE "${q}" APPEND PROPERTY COMPILE_OPTIONS "-Os")
+        set_property(SOURCE "${q}" APPEND PROPERTY COMPILE_OPTIONS "-Os" "-msave-restore")
+    elseif(q MATCHES "css_select_hash|libcss/src/lex/|libparserutils/src/utils|/dom/filter\\.c$|libwapcaplet")
+        # laufen je Zeichen oder je Wort einer Seite
+        set_property(SOURCE "${q}" APPEND PROPERTY COMPILE_OPTIONS "-mno-save-restore")
+    endif()
+    # Liest die Texte des Browsers mit gzopen: gzclose brächte dafür auch den
+    # Schreiber von gzip mit (16 KB), den hier niemand braucht
+    if(q MATCHES "utils/hashtable\\.c$")
+        set_property(SOURCE "${q}" APPEND PROPERTY COMPILE_OPTIONS "-Dgzclose=gzclose_r")
     endif()
 endforeach()

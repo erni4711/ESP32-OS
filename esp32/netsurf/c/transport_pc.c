@@ -36,6 +36,7 @@ struct ns_transport {
 	/* Faden der Anfrage; Ereignisse erst nach seinem Ende abholen */
 	HANDLE faden;
 	volatile LONG fertig;
+	DWORD ab; /* erstes Ereignis geholt */
 	/* Besitzer (Aufrufer, Faden): wer zuletzt loslässt, gibt frei – ein
 	 * Abbruch wartet nicht auf einen langsamen Server */
 	volatile LONG besitzer;
@@ -131,6 +132,7 @@ static void anfragen(struct ns_transport *t, const char *url, const char *method
 	SOCKET s;
 	int l;
 	char *p, *ende, *z;
+	unsigned long laenge = 0;
 	long status;
 	if (!zerlegen(url, host, sizeof host, port, sizeof port, &pfad, proxy != NULL && proxy[0] != '\0')) {
 		fehler(t, strncmp(url, "https://", 8) == 0 ? "https gibt es in den PC-Tests nicht (TLS nur am Board)"
@@ -209,17 +211,26 @@ static void anfragen(struct ns_transport *t, const char *url, const char *method
 	while (z < ende) {
 		char *zende = strstr(z, "\r\n");
 		dazu(t, NS_T_KOPF, 0, z, (size_t)(zende - z), NULL, 0);
+		if (_strnicmp(z, "Content-Length:", 15) == 0)
+			laenge = strtoul(z + 15, NULL, 10);
 		z = zende + 2;
 	}
 	dazu(t, NS_T_KOPF_ENDE, 0, NULL, 0, NULL, 0);
 	p = ende + 4;
+	if (t->antwort_n - (size_t)(p - t->antwort) >= laenge)
+		laenge = 0;
 	while ((size_t)(p - t->antwort) < t->antwort_n) {
 		size_t rest = t->antwort_n - (size_t)(p - t->antwort);
 		size_t n = rest > 4096 ? 4096 : rest;
 		dazu(t, NS_T_DATEN, 0, NULL, 0, (const uint8_t *)p, n);
 		p += n;
 	}
-	dazu(t, NS_T_FERTIG, 0, NULL, 0, NULL, 0);
+	if (laenge != 0 && getenv("NS_TEST_HAENGT") != NULL)
+		return; /* Tests: Der Rest kommt nicht, die Verbindung steht noch */
+	if (laenge != 0) /* wie transport_esp.c */
+		fehler(t, SPRACHE("Verbindung abgebrochen (Zeitüberschreitung)", "Connection aborted (timeout)"));
+	else
+		dazu(t, NS_T_FERTIG, 0, NULL, 0, NULL, 0);
 }
 
 static char *kopie(const char *s)
@@ -253,10 +264,32 @@ static void loslassen(struct ns_transport *t)
 		aufraeumen(t);
 }
 
+/* Test: NS_TEST_WLAN_NACH_MS = so lange nach der ersten Frage kein WLAN */
+static ULONGLONG erste;
+
+/* Ein neuer Lauf beginnt (mehrere Tests teilen sich einen Prozess) */
+void ns_transport_probe_beginnt(void)
+{
+	erste = 0;
+}
+
+bool ns_transport_wlan(void)
+{
+	const char *e = getenv("NS_TEST_WLAN_NACH_MS");
+	if (e == NULL || e[0] == '\0')
+		return true;
+	if (erste == 0)
+		erste = GetTickCount64();
+	return GetTickCount64() - erste >= (ULONGLONG)atoi(e);
+}
+
 static DWORD WINAPI faden_lauf(LPVOID p)
 {
 	struct ns_transport *t = p;
-	anfragen(t, t->url, t->methode, t->kopfzeilen, t->koerper, t->koerper_n, t->agent);
+	if (!ns_transport_wlan())
+		fehler(t, strcmp(t->methode, "POST") == 0 ? "No Wi-Fi. The form was not sent." : "No Wi-Fi. Connect in Settings, then the page loads by itself.");
+	else
+		anfragen(t, t->url, t->methode, t->kopfzeilen, t->koerper, t->koerper_n, t->agent);
 	InterlockedExchange(&t->fertig, 1);
 	loslassen(t);
 	return 0;
@@ -307,6 +340,13 @@ enum ns_transport_art ns_transport_holen(struct ns_transport *t, struct ns_trans
 		return NS_T_NICHTS;
 	}
 	if (t->naechstes >= t->n) {
+		memset(e, 0, sizeof *e);
+		return NS_T_NICHTS;
+	}
+	/* Bricht die Verbindung ab, kommt das am Board erst nach den Daten */
+	if (t->naechstes == 0)
+		t->ab = GetTickCount();
+	if (t->naechstes > 0 && t->e[t->naechstes].art == NS_T_FEHLER && GetTickCount() - t->ab < 300) {
 		memset(e, 0, sizeof *e);
 		return NS_T_NICHTS;
 	}

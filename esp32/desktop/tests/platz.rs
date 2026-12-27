@@ -22,7 +22,7 @@ fn bis(mut f: impl FnMut() -> bool, was: &str) {
 
 #[test]
 fn speicher_fast_voll() {
-    let wurzel = std::env::temp_dir().join("esp32os_z145_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_z145_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\n").unwrap();
@@ -51,5 +51,17 @@ fn speicher_fast_voll() {
         std::thread::sleep(Duration::from_millis(40));
     }
     bis(|| da("einstellungen"), "Seite „Speicher“");
+    // Lässt sich eine Notiz darum nicht speichern, steht ganz da, was hilft
+    // (vorher endete der Satz mit „lösche ei…“): 416 Punkte ohne Papierkorb,
+    // Zeichen und Rand
+    for s in [kern::sprache::Sprache::Deutsch, kern::sprache::Sprache::Englisch] {
+        kern::sprache::setzen(s);
+        // … auch wenn die Karte draussen ist
+        for c in [kern::datei::VOLL, kern::datei::GERAET] {
+            let satz = desktop::notizen::ungespeichert(c);
+            let breit = kern::glatt::breite(desktop::ui::Schrift::Klein, &satz);
+            assert!(breit <= 416 - 48 - 42, "{breit}: {satz}");
+        }
+    }
     assert!(kern::neue_abstuerze().is_empty());
 }

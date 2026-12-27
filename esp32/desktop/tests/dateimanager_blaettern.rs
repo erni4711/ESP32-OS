@@ -4,7 +4,7 @@
 //! derselben Stelle entspricht – auch das Teilbild aus den Dirty-Rects
 //! (wie am Board) – und dass die Knöpfe der neuen Zeilen stimmen.
 
-use desktop::dateimanager::{LISTE, ZEILE};
+use desktop::dateimanager::{ZEILE, liste};
 use desktop::gesten::Gesten;
 use kern::{KernAlloc, sys};
 use std::time::{Duration, Instant};
@@ -66,9 +66,9 @@ fn ruhiges_bild(s: &mut kern::sys::Schirm) -> Vec<u32> {
 }
 
 // Fenster (0, 0), Arbeitsbereich ab (5, 48)
-const LX: i32 = 5 + LISTE.0 + 100;
+const LX: i32 = 5 + 166 + 100;
 fn zeile(i: i32) -> i32 {
-    48 + LISTE.1 + i * ZEILE + ZEILE / 2
+    48 + liste().1 + i * ZEILE + ZEILE / 2
 }
 
 #[test]
@@ -145,5 +145,41 @@ fn blaettern_zeichnet_nur_die_liste_und_gleicht_dem_vollbild() {
     let _ = ruhiges_bild(&mut schirm);
     folge(&mut f, &mut tt, &[(0, AUF(LX, zeile(0))), (60, LOS)]);
     bis(|| titel() == "Files - /sd0/1/ordner_0", "erster Ordner nach dem Zurückblättern");
+    // Aus einem Ordner weiter unten zurück: wieder dort, nicht am Anfang
+    for i in 6..10 {
+        std::fs::create_dir_all(wurzel.join(format!("ordner_{i}"))).unwrap();
+    }
+    let knopf = |k: u32| desktop::ui::knopf_mitte("dateimanager", k);
+    let letzter = desktop::dateimanager::K_EINTRAG + 9;
+    let mut tippen = |k: u32| {
+        let (x, y) = knopf(k).expect("Knopf");
+        folge(&mut f, &mut tt, &[(700, AUF(x, y)), (60, LOS)]);
+    };
+    tippen(desktop::dateimanager::K_HOCH);
+    bis(|| titel() == "Files - /sd0/1", "hoch");
+    let _ = ruhiges_bild(&mut schirm);
+    assert!(knopf(letzter).is_none(), "der letzte Ordner liegt weiter unten");
+    let mut s = vec![(900_000, AUF(LX, 300))];
+    s.extend((1..=9).map(|i| (20, AUF(LX, 300 - 25 * i))));
+    s.push((300, AUF(LX, 75)));
+    folge(&mut g, &mut t, &s);
+    let _ = ruhiges_bild(&mut schirm);
+    tippen(letzter);
+    bis(|| titel() == "Files - /sd0/1/ordner_9", "in den letzten Ordner");
+    let _ = ruhiges_bild(&mut schirm);
+    tippen(desktop::dateimanager::K_HOCH);
+    bis(|| titel() == "Files - /sd0/1", "wieder hoch");
+    let _ = ruhiges_bild(&mut schirm);
+    assert!(knopf(letzter).is_some(), "der Ordner, aus dem man kommt, ist zu sehen");
+    // Ein neuer Ordner ist zu sehen, auch wenn er weiter oben einsortiert wird
+    let erster = desktop::dateimanager::K_EINTRAG;
+    assert!(knopf(erster).is_none(), "der Anfang der Liste liegt weiter oben");
+    tippen(desktop::dateimanager::K_NEU);
+    bis(|| sys::fenster_liste().iter().any(|f| f.titel == "New folder"), "Namensfrage");
+    std::thread::sleep(Duration::from_millis(500));
+    // (2 = „OK“)
+    tippen(2);
+    bis(|| wurzel.join("New folder").is_dir(), "Ordner angelegt");
+    bis(|| knopf(erster).is_some(), "der neue Ordner ist zu sehen");
     let _ = std::fs::remove_dir_all(&wurzel);
 }

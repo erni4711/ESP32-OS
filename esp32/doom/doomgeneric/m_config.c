@@ -1606,109 +1606,36 @@ static const int scantokey[128] =
 };
 
 
-static void SaveDefaultCollection(default_collection_t *collection)
+// Konsole: Gemerkt wird, was man im Menü einstellt, je Zeile Name und Wert.
+// Die Tasten gehören zur Bedienung mit dem Finger, alles andere steht fest.
+static const struct { char *name; int von, bis; } menue_werte[] = {
+    { "sfx_volume", 0, 15 },
+    { "music_volume", 0, 15 },
+    { "show_messages", 0, 1 },
+    { "screenblocks", 3, 11 },
+    { "detaillevel", 0, 1 },
+    { "mouse_sensitivity", 0, 9 },
+    { "usegamma", 0, 4 },
+};
+#define MENUE_WERTE (sizeof(menue_werte) / sizeof(menue_werte[0]))
+
+// Was in der Datei steht; ohne Änderung wird nicht geschrieben.
+static char gemerkt[256];
+
+static void WerteText(default_collection_t *collection, char *aus, size_t platz)
 {
-#if ORIGCODE
-    default_t *defaults;
-    int i, v;
-    FILE *f;
-	
-    f = fopen (collection->filename, "w");
-    if (!f)
-	return; // can't write the file, but don't complain
+    size_t n = 0;
 
-    defaults = collection->defaults;
-		
-    for (i=0 ; i<collection->numdefaults ; i++)
+    aus[0] = '\0';
+    for (size_t i = 0; i < MENUE_WERTE; i++)
     {
-        int chars_written;
+        default_t *def = SearchCollection(collection, menue_werte[i].name);
 
-        // Ignore unbound variables
-
-        if (!defaults[i].bound)
+        if (def != NULL && def->bound && n < platz)
         {
-            continue;
+            n += snprintf(aus + n, platz - n, "%s %i\n", def->name, *(int *) def->location);
         }
-
-        // Print the name and line up all values at 30 characters
-
-        chars_written = fprintf(f, "%s ", defaults[i].name);
-
-        for (; chars_written < 30; ++chars_written)
-            fprintf(f, " ");
-
-        // Print the value
-
-        switch (defaults[i].type) 
-        {
-            case DEFAULT_KEY:
-
-                // use the untranslated version if we can, to reduce
-                // the possibility of screwing up the user's config
-                // file
-                
-                v = * (int *) defaults[i].location;
-
-                if (v == KEY_RSHIFT)
-                {
-                    // Special case: for shift, force scan code for
-                    // right shift, as this is what Vanilla uses.
-                    // This overrides the change check below, to fix
-                    // configuration files made by old versions that
-                    // mistakenly used the scan code for left shift.
-
-                    v = 54;
-                }
-                else if (defaults[i].untranslated
-                      && v == defaults[i].original_translated)
-                {
-                    // Has not been changed since the last time we
-                    // read the config file.
-
-                    v = defaults[i].untranslated;
-                }
-                else
-                {
-                    // search for a reverse mapping back to a scancode
-                    // in the scantokey table
-
-                    int s;
-
-                    for (s=0; s<128; ++s)
-                    {
-                        if (scantokey[s] == v)
-                        {
-                            v = s;
-                            break;
-                        }
-                    }
-                }
-
-	        fprintf(f, "%i", v);
-                break;
-
-            case DEFAULT_INT:
-	        fprintf(f, "%i", * (int *) defaults[i].location);
-                break;
-
-            case DEFAULT_INT_HEX:
-	        fprintf(f, "0x%x", * (int *) defaults[i].location);
-                break;
-
-            case DEFAULT_FLOAT:
-                fprintf(f, "%f", * (float *) defaults[i].location);
-                break;
-
-            case DEFAULT_STRING:
-	        fprintf(f,"\"%s\"", * (char **) (defaults[i].location));
-                break;
-        }
-
-        fprintf(f, "\n");
     }
-
-    fclose (f);
-#endif
 }
 
 // Parses integer values in the configuration file
@@ -1770,65 +1697,34 @@ static void SetVariable(default_t *def, char *value)
 
 static void LoadDefaultCollection(default_collection_t *collection)
 {
-#if ORIGCODE
-    FILE *f;
-    default_t *def;
-    char defname[80];
-    char strparm[100];
-
-    // read the file in, overriding any set defaults
-    f = fopen(collection->filename, "r");
+    char name[32], alt[256];
+    int wert;
+    FILE *f = fopen(collection->filename, "r");
 
     if (f == NULL)
     {
-        // File not opened, but don't complain. 
-        // It's probably just the first time they ran the game.
-
-        return;
+        // Fiel beim Speichern der Strom aus, gilt die vorige Datei
+        snprintf(alt, sizeof(alt), "%s.alt", collection->filename);
+        f = fopen(alt, "r");
     }
-
-    while (!feof(f))
+    if (f != NULL)
     {
-        if (fscanf(f, "%79s %99[^\n]\n", defname, strparm) != 2)
+        while (fscanf(f, "%31s %i", name, &wert) == 2)
         {
-            // This line doesn't match
+            for (size_t i = 0; i < MENUE_WERTE; i++)
+            {
+                default_t *def = SearchCollection(collection, name);
 
-            continue;
+                if (strcmp(name, menue_werte[i].name) == 0 && def != NULL && def->bound
+                 && wert >= menue_werte[i].von && wert <= menue_werte[i].bis)
+                {
+                    *(int *) def->location = wert;
+                }
+            }
         }
-
-        // Find the setting in the list
-
-        def = SearchCollection(collection, defname);
-
-        if (def == NULL || !def->bound)
-        {
-            // Unknown variable?  Unbound variables are also treated
-            // as unknown.
-
-            continue;
-        }
-
-        // Strip off trailing non-printable characters (\r characters
-        // from DOS text files)
-
-        while (strlen(strparm) > 0 && !isprint(strparm[strlen(strparm)-1]))
-        {
-            strparm[strlen(strparm)-1] = '\0';
-        }
-
-        // Surrounded by quotes? If so, remove them.
-        if (strlen(strparm) >= 2
-         && strparm[0] == '"' && strparm[strlen(strparm) - 1] == '"')
-        {
-            strparm[strlen(strparm) - 1] = '\0';
-            memmove(strparm, strparm + 1, sizeof(strparm) - 1);
-        }
-
-        SetVariable(def, strparm);
+        fclose(f);
     }
-
-    fclose (f);
-#endif
+    WerteText(collection, gemerkt, sizeof(gemerkt));
 }
 
 // Set the default filenames to use for configuration files.
@@ -1845,8 +1741,43 @@ void M_SetConfigFilenames(char *main_config, char *extra_config)
 
 void M_SaveDefaults (void)
 {
-    SaveDefaultCollection(&doom_defaults);
-    SaveDefaultCollection(&extra_defaults);
+    char jetzt[sizeof(gemerkt)], neu[256], vorige[256];
+    const char *pfad = doom_defaults.filename;
+    boolean gut;
+    FILE *f;
+
+    if (pfad == NULL || DG_Gesperrt())
+    {
+        return;
+    }
+    WerteText(&doom_defaults, jetzt, sizeof(jetzt));
+    if (strcmp(jetzt, gemerkt) == 0)
+    {
+        return;
+    }
+    // Erst ganz schreiben, dann tauschen: Eine der beiden Dateien ist immer da
+    snprintf(neu, sizeof(neu), "%s.neu", pfad);
+    snprintf(vorige, sizeof(vorige), "%s.alt", pfad);
+    f = fopen(neu, "wb");
+    if (f == NULL)
+    {
+        return;
+    }
+    gut = fputs(jetzt, f) >= 0;
+    gut = fclose(f) == 0 && gut;
+    if (gut)
+    {
+        remove(vorige);
+        rename(pfad, vorige);
+        gut = rename(neu, pfad) == 0;
+    }
+    if (!gut)
+    {
+        remove(neu);
+        return;
+    }
+    remove(vorige);
+    strcpy(gemerkt, jetzt);
 }
 
 //
@@ -1929,7 +1860,6 @@ void M_LoadDefaults (void)
     }
 
     LoadDefaultCollection(&doom_defaults);
-    LoadDefaultCollection(&extra_defaults);
 }
 
 // Get a configuration file variable by its name

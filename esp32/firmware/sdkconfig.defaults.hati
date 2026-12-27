@@ -1,3 +1,3 @@
-# HTTPS listener for the feature-gated HATi admin service.
-CONFIG_MBEDTLS_TLS_SERVER=y
+# Override the standard client-only TLS profile for the HATi HTTPS listener.
+CONFIG_MBEDTLS_TLS_SERVER_AND_CLIENT=y
 CONFIG_ESP_HTTPS_SERVER_ENABLE=y

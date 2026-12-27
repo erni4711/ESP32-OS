@@ -214,6 +214,22 @@ fn sperrbildschirm_per_touch() {
     std::thread::sleep(Duration::from_millis(1500));
     f.tippen(sperre::knopf_mitte(sperre::ENTSPERREN));
     std::thread::sleep(Duration::from_millis(300));
+    // Mehr als vier Ziffern rücken alle Punkte; nur sie zeichnet das Feld neu,
+    // und das sieht aus wie ganz von vorn
+    for z in [3, 3, 3, 3, 3] {
+        f.tippen(sperre::knopf_mitte(sperre::ZIFFER + z));
+    }
+    f.tippen(sperre::knopf_mitte(sperre::LOESCHEN));
+    f.tippen(sperre::knopf_mitte(sperre::ZIFFER + 3));
+    std::thread::sleep(Duration::from_millis(400));
+    let punkte = sys::foto().2;
+    kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.alle_neu_zeichnen()));
+    std::thread::sleep(Duration::from_millis(900));
+    let anders = sys::foto().2.iter().zip(&punkte).filter(|(a, b)| a != b).count();
+    assert_eq!(anders, 0, "nur die Punkte gezeichnet oder alles: dasselbe Bild");
+    for _ in 0..5 {
+        f.tippen(sperre::knopf_mitte(sperre::LOESCHEN));
+    }
     for z in [1, 1, 1, 1] {
         f.tippen(sperre::knopf_mitte(sperre::ZIFFER + z));
     }
@@ -221,20 +237,71 @@ fn sperrbildschirm_per_touch() {
     std::thread::sleep(Duration::from_millis(400));
     assert!(gesperrt(), "falsche PIN entsperrt nicht");
     foto("z51_pin_falsch");
+    // nochmals auf „OK“ (doppelt getippt): kein zweiter Fehlversuch
+    let zeile = || sys::foto().2[640 * 55..640 * 80].to_vec();
+    let falsch = zeile();
+    f.tippen(sperre::knopf_mitte(sperre::OK));
+    // Der Wecker lässt sich auch hier abstellen
+    desktop::uhr::KLINGELN.store(1, Relaxed);
+    std::thread::sleep(Duration::from_millis(1500));
+    foto("z_pin_wecker");
+    f.tippen(desktop::ui::knopf_holen("@sperre", sperre::STOPP).expect("Stopp auf dem Ziffernfeld"));
+    bis(|| desktop::uhr::KLINGELN.load(Relaxed) == 0, "vom Ziffernfeld aus gestoppt");
+    // Eine Mitteilung wartet, bis jemand hinsieht, und steht so lange auf dem
+    // Sperrbild (mit PIN ohne Inhalt)
+    let meldung = || kern::liste().iter().any(|p| p.name == "@notify" && !p.endet);
+    kern::datei::starten("/sys/@notify", "\"Paket\\nliegt beim Nachbarn\" -tI");
+    std::thread::sleep(Duration::from_millis(5500));
+    assert!(meldung(), "wartet unter der Sperre");
+    f.tippen(sperre::knopf_mitte(22));
+    foto("z_neues_gesperrt");
+    f.tippen(sperre::knopf_mitte(sperre::ENTSPERREN));
+    // fünfmal falsch: Der Grund bleibt mit der Restzeit stehen
+    for i in 0..4 {
+        for z in [1, 1, 1, 1] {
+            f.tippen(sperre::knopf_mitte(sperre::ZIFFER + z));
+        }
+        f.tippen(sperre::knopf_mitte(sperre::OK));
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(zeile() == falsch, i < 3, "erst nach dem fünften Versuch warten, {i}");
+    }
+    f.tippen(sperre::knopf_mitte(22));
+    f.tippen(sperre::knopf_mitte(sperre::ENTSPERREN));
+    foto("z_pin_warten");
+    std::thread::sleep(Duration::from_secs(30));
     for z in [2, 5, 8, 0] {
         f.tippen(sperre::knopf_mitte(sperre::ZIFFER + z));
     }
     f.tippen(sperre::knopf_mitte(sperre::OK));
     bis(frei, "entsperrt mit PIN");
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(meldung(), "nach dem Entsperren sichtbar");
+    foto("z_neues_entsperrt");
+    bis(|| !meldung(), "Mitteilung geht danach von selbst");
     let ini = desktop::konfig::nachsehen(&wurzel.join("settings/esp32os.ini")).unwrap();
     assert!(!ini.contains("2580"), "PIN nie im Klartext: {ini}");
     assert!(ini.contains(&format!("pin={:08x}", sperre::pin_pruefsumme("2580"))), "{ini}");
 
-    // Sperre per Touch wieder aus: der Schoner sperrt nicht mehr, Licht aus
+    // Sperre per Touch wieder aus, nur mit der PIN: der Schoner sperrt nicht
+    // mehr, Licht aus
     kern::starte_mit(desktop::PROGRAMME.iter().find(|e| e.name == "einstellungen").unwrap(), "power").unwrap();
     bis(|| offen("Settings"), "Einstellungen wieder");
     std::thread::sleep(Duration::from_millis(400));
     f.tippen(desktop::ui::knopf_holen("einstellungen", SPERREN).expect("Sperren: Aus"));
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(sperre::MODUS.load(Relaxed) & sperre::SPERRE_AN != 0, "erst die PIN");
+    foto("z_sperre_aus_pin");
+    // (klingelt dabei der Wecker, lässt er sich auch hier stoppen)
+    desktop::uhr::KLINGELN.store(1, Relaxed);
+    for (i, z) in [2, 5, 8, 0].into_iter().enumerate() {
+        f.tippen(sperre::knopf_mitte(sperre::ZIFFER + z));
+        if i == 0 {
+            // (hier steht er oben rechts)
+            f.tippen((desktop::shell::bildschirm().0 - 90, 44));
+            bis(|| desktop::uhr::KLINGELN.load(Relaxed) == 0, "Stopp über dem Ziffernfeld");
+        }
+    }
+    f.tippen(sperre::knopf_mitte(sperre::OK));
     bis(|| sperre::MODUS.load(Relaxed) & sperre::SPERRE_AN == 0, "Sperre aus");
     f.tippen(knopf("Settings", 1));
     bis(|| !offen("Settings"), "Einstellungen zu");

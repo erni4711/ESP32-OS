@@ -14,14 +14,39 @@
 //! 4. Rasterung (Bayer) auf RGB565, damit weiche Verläufe keine Streifen
 //!    zeigen.
 
-use crate::grafik::{Clip, Ecken, Puffer, Zeichenflaeche, Zeichner, eckendeckung, mischen565};
+use crate::grafik::{Clip, Ecken, Puffer, Zeichner, eckendeckung, mischen565};
+use crate::mass::{Lage, Mass};
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::Mutex;
 
-/// Verkleinerung des weichen Bilds.
-const V: usize = 4;
+mod form;
+mod rand;
+pub use form::{Form, Formglas};
+use rand::Glasrand;
+
+// H4: Alles hier rechnet in Gerätepunkten. Aufrufer mit einem Puffer in
+// anderem Massstab geben logische Punkte an; die öffentlichen Funktionen
+// rechnen sie um (`Zeichner::geraet`) und rufen sich selbst auf.
+
+/// Bildschirmpunkt `lage` des Ursprungs von `z` in Gerätepunkten. Steht der
+/// Puffer an [`Zeichner::schirm`], zählt seine wirkliche Lage auf dem Display.
+fn lage_geraet(z: &Zeichner<'_>, m: Mass, (x, y): (i32, i32)) -> (i32, i32) {
+    let k = |v: i32, schirm: i32, o: i32| if v == schirm + o { m.kante(schirm) + m.kante(o) } else { m.kante(v) };
+    (k(x, z.schirm.0, z.ox), k(y, z.schirm.1, z.oy))
+}
+
+impl Material {
+    fn im_mass(&self, m: Mass) -> Material {
+        Material { rand: m.laenge(self.rand), brechung: m.laenge(self.brechung), ..*self }
+    }
+}
+
+fn ecken_im_mass(e: Ecken, m: Mass) -> Ecken {
+    Ecken { ol: m.laenge(e.ol), or: m.laenge(e.or), ur: m.laenge(e.ur), ul: m.laenge(e.ul) }
+}
 
 /// Schwellen der 4 × 4-Rasterung (0–15).
-const BAYER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+pub(crate) const BAYER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
 
 /// Farbe (0–255 je Kanal) gerastert nach RGB565; im Mittel über 4 × 4 Punkte
 /// stimmt sie genau.
@@ -37,12 +62,34 @@ fn kanaele(c: u32) -> [i32; 3] {
     [(c >> 16 & 255) as i32, (c >> 8 & 255) as i32, (c & 255) as i32]
 }
 
-/// Was unter dem Glas liegt: ein Ausschnitt des Bildschirms ab (`x`, `y`).
+/// Rot, Grün und Blau (0–255, wie [`crate::grafik::von565`]) von höchstens 32
+/// Punkten zu `s` dazuzählen: alle drei in einem Wort, denn hier läuft das
+/// ganze Hintergrundbild durch (am Board 0,9 Millionen Punkte).
+#[inline]
+fn farbsumme(s: &mut [u32; 3], punkte: &[u16]) {
+    // `von565` hängt die obersten Bits unten noch einmal an: getrennt zählen
+    let (mut a, mut oben) = (0u32, 0u32);
+    for &q in punkte {
+        let q = u32::from(q) | u32::from(q) << 16;
+        a += q & 0x07E0_F81F;
+        oben += q & 0x0600_E01C;
+    }
+    s[0] += (a >> 11 & 0x3FF) * 8 + (oben >> 13 & 0xFFF);
+    s[1] += (a >> 21) * 4 + (oben >> 25);
+    s[2] += (a & 0x7FF) * 8 + (oben >> 2 & 0x7FF);
+}
+
+/// Was unter dem Glas liegt: ein Ausschnitt des Bildschirms ab (`x`, `y`),
+/// in Gerätepunkten.
 pub struct Kulisse {
-    pub x: i32,
-    pub y: i32,
+    x: i32,
+    y: i32,
+    /// Massstab des Bilds, aus dem sie entstand
+    mass: Mass,
+    /// Verkleinerung des weichen Bilds: 2 = 1/4, 3 = 1/8
+    stufe: u32,
     scharf: Puffer,
-    /// weich, in Viertelgrösse
+    /// weich, verkleinert (`stufe`)
     w: usize,
     h: usize,
     weich: Vec<[u8; 3]>,
@@ -51,22 +98,35 @@ pub struct Kulisse {
 }
 
 impl Kulisse {
-    /// Das scharfe Bild verkleinert auf `w` × `h` (gemittelt; Vorschauen).
+    /// Nummer des Bilds, wenn es der Hintergrund des Desktops ist: Mit einem
+    /// neuen Hintergrund wechselt sie (0 = ein anderes Bild).
+    pub fn stand(&self) -> u32 {
+        self.stand
+    }
+
+    /// Das scharfe Bild, wenn es `gw` × `gh` Gerätepunkte hat und oben links
+    /// beginnt ([`crate::gepackt`]).
+    pub(crate) fn punkte(&self, gw: usize, gh: usize) -> Option<&[u16]> {
+        ((self.scharf.w, self.scharf.h) == (gw, gh) && (self.x, self.y) == (0, 0)).then_some(&self.scharf.px[..])
+    }
+
+    /// Das scharfe Bild verkleinert auf `w` × `h` logische Punkte (gemittelt;
+    /// Vorschauen).
     pub fn verkleinert(&self, w: usize, h: usize) -> Puffer {
-        let mut aus = Puffer::neu(w, h, 0);
+        let mut aus = Puffer::im_mass(w, h, 0, self.mass);
+        let (w, h) = (aus.gw(), aus.gh());
         let q = &self.scharf;
         for (y, zeile) in aus.px.chunks_exact_mut(w.max(1)).enumerate() {
             let (y0, y1) = (y * q.h / h, ((y + 1) * q.h / h).max(y * q.h / h + 1).min(q.h));
             for (x, p) in zeile.iter_mut().enumerate() {
                 let (x0, x1) = (x * q.w / w, ((x + 1) * q.w / w).max(x * q.w / w + 1).min(q.w));
-                let (mut s, mut n) = ([0u32; 3], 0);
+                let mut s = [0u32; 3];
                 for yy in y0..y1 {
-                    for c in &q.px[yy * q.w + x0..yy * q.w + x1] {
-                        let c = crate::grafik::von565(*c);
-                        s = [s[0] + (c >> 16 & 255), s[1] + (c >> 8 & 255), s[2] + (c & 255)];
-                        n += 1;
+                    for q in q.px[yy * q.w + x0..yy * q.w + x1].chunks(32) {
+                        farbsumme(&mut s, q);
                     }
                 }
+                let n = ((y1 - y0) * (x1 - x0)) as u32;
                 let m = s.map(|v| (v / n.max(1)) as i32);
                 *p = raster565(m[0], m[1], m[2], x as i32, y as i32);
             }
@@ -77,23 +137,32 @@ impl Kulisse {
     /// Weichzeichnen: dreimal Kasten mit Radius `radius` (Bildpunkte), das
     /// kommt einer Glockenkurve sehr nahe. None, wenn der Speicher fehlt.
     pub fn neu(scharf: Puffer, x: i32, y: i32, radius: i32) -> Option<Kulisse> {
-        let (w, h) = (scharf.w.div_ceil(V), scharf.h.div_ceil(V));
+        let mass = scharf.mass;
+        let (x, y, radius) = (mass.kante(x), mass.kante(y), mass.laenge(radius));
+        let scharf = Puffer { w: scharf.gw(), h: scharf.gh(), mass: Mass::EINS, px: scharf.px };
+        let stufe = if mass.viertel() >= 8 { 3 } else { 2 };
+        // (bei 1/8 genügt jeder zweite Punkt: gemittelt werden immer 4 × 4)
+        let (vk, schritt) = (1usize << stufe, 1usize << (stufe - 2));
+        let (w, h) = (scharf.w.div_ceil(vk), scharf.h.div_ceil(vk));
         if w == 0 || h == 0 {
             return None;
         }
         // Rot und Blau in einem Wort (je 16 Bit), Grün daneben; Werte mal 16
-        let mut a: Vec<(u32, u32)> = Vec::new();
-        a.try_reserve_exact(w * h).ok()?;
+        let mut a = leeres_feld(w * h)?;
         // Viertelgrösse durch Mitteln
-        for j in 0..h {
-            let zeilen = &scharf.px[j * V * scharf.w..((j + 1) * V).min(scharf.h) * scharf.w];
-            for i in 0..w {
-                let (x0, x1) = (i * V, ((i + 1) * V).min(scharf.w));
+        let feld = Geteilt(a.as_mut_ptr());
+        let zeile = |j: usize| {
+            let zeilen = &scharf.px[j * vk * scharf.w..((j + 1) * vk).min(scharf.h) * scharf.w];
+            // SAFETY: jede Zeile einmal, sie überschneiden sich nicht, und `a`
+            // fasst so lange niemand sonst an
+            let ziel = unsafe { feld.stueck(j * w, w) };
+            for (i, ziel) in ziel.iter_mut().enumerate() {
+                let (x0, x1) = (i * vk, ((i + 1) * vk).min(scharf.w));
                 // 16 Punkte lassen sich auf einmal zählen: G, R und B haben in
                 // `q | q << 16` je genug Platz bis zum nächsten
                 let (mut s, mut n) = (0u32, 0u32);
-                for z in zeilen.chunks_exact(scharf.w) {
-                    for &q in &z[x0..x1] {
+                for z in zeilen.chunks_exact(scharf.w).step_by(schritt) {
+                    for &q in z[x0..x1].iter().step_by(schritt) {
                         s += (u32::from(q) | u32::from(q) << 16) & 0x07E0_F81F;
                         n += 1;
                     }
@@ -101,24 +170,44 @@ impl Kulisse {
                 let (g, r, b) = (s >> 21, s >> 11 & 0x3FF, s & 0x7FF);
                 // auf 0–255 gestreckt wie [`von565`], mal 16
                 let (r, g, b) = if n == 16 { ((r * 527 + 368) >> 6, (g * 259 + 528) >> 6, (b * 527 + 368) >> 6) } else { ((r * 527 / n + 23) >> 2, (g * 259 / n + 33) >> 2, (b * 527 / n + 23) >> 2) };
-                a.push((r << 16 | b, g));
+                *ziel = (r << 16 | b, g);
             }
-        }
+        };
+        teilen(w * h, h, &|_, zeilen| zeilen.for_each(zeile));
         // (bis 7: die Summen müssen in 16 Bit passen)
-        let r = ((radius + V as i32 / 2) / V as i32).clamp(1, 7) as usize;
-        let mut zeile = vec![(0u32, 0u32); w.max(h)];
+        let r = ((radius + vk as i32 / 2) / vk as i32).clamp(1, 7) as usize;
+        let lang = w.max(h);
+        let mut hilf = leeres_feld(lang * TEILE)?;
+        let (feld, hilf) = (Geteilt(a.as_mut_ptr()), Geteilt(hilf.as_mut_ptr()));
         for _ in 0..3 {
-            for j in 0..h {
-                kasten(&mut a[j * w..(j + 1) * w], 1, w, r, &mut zeile);
-            }
-            for i in 0..w {
-                kasten(&mut a[i..], w, h, r, &mut zeile);
+            for (linien, naechste, schritt, n) in [(h, w, 1, w), (w, 1, w, h)] {
+                teilen(w * h, linien, &|t, reihe| {
+                    // SAFETY: Jedes Teil hat seinen eigenen Hilfsstreifen und
+                    // seine eigenen Linien des Felds
+                    let zeile = unsafe { hilf.stueck(t * lang, lang) };
+                    for j in reihe {
+                        unsafe { kasten(feld.ab(j * naechste), schritt, n, r, zeile) };
+                    }
+                });
             }
         }
         let mut weich: Vec<[u8; 3]> = Vec::new();
         weich.try_reserve_exact(w * h).ok()?;
         weich.extend(a.iter().map(|&(rb, g)| [(rb >> 20).min(255) as u8, (g >> 4).min(255) as u8, (rb >> 4 & 0xFFF).min(255) as u8]));
-        Some(Kulisse { x, y, scharf, w, h, weich, stand: 0 })
+        Some(Kulisse { x, y, mass, stufe, scharf, w, h, weich, stand: 0 })
+    }
+
+    /// Teilschritte von einem Punkt des weichen Bilds zum nächsten.
+    #[inline]
+    fn teile(&self) -> i32 {
+        2 << self.stufe
+    }
+
+    /// Stelle `v` in Teilschritten: Die Mitte des weichen Punkts i liegt bei
+    /// 4 i + 1,5 (bei 1/8: 8 i + 3,5).
+    #[inline]
+    fn lauf(&self, v: i32, max: usize) -> i32 {
+        (v * 2 - (1 << self.stufe) + 1).clamp(0, (max as i32 - 1) * self.teile())
     }
 
     /// Weiche Farbe am Bildschirmpunkt, zwischen den vier Nachbarn gemittelt
@@ -126,83 +215,53 @@ impl Kulisse {
     #[inline]
     fn weich(&self, x: i32, y: i32) -> [i32; 3] {
         let fein = |v: i32, max: usize| {
-            // Mitte des Viertelpunkts i liegt bei 4 i + 1,5
-            let p = (v * 2 - 3).clamp(0, (max as i32 - 1) * 8);
-            ((p >> 3) as usize, p & 7)
+            let p = self.lauf(v, max);
+            ((p >> (self.stufe + 1)) as usize, p & (self.teile() - 1))
         };
         let ((i, fx), (j, fy)) = (fein(x - self.x, self.w), fein(y - self.y, self.h));
+        let voll = self.teile();
         let (i1, j1) = ((i + 1).min(self.w - 1), (j + 1).min(self.h - 1));
         let (a, b) = (&self.weich[j * self.w + i], &self.weich[j * self.w + i1]);
         let (c, d) = (&self.weich[j1 * self.w + i], &self.weich[j1 * self.w + i1]);
         core::array::from_fn(|k| {
-            let o = i32::from(a[k]) * (8 - fx) + i32::from(b[k]) * fx;
-            let u = i32::from(c[k]) * (8 - fx) + i32::from(d[k]) * fx;
-            (o * (8 - fy) + u * fy) / 4
+            let o = i32::from(a[k]) * (voll - fx) + i32::from(b[k]) * fx;
+            let u = i32::from(c[k]) * (voll - fx) + i32::from(d[k]) * fx;
+            (o * (voll - fy) + u * fy) >> (2 * self.stufe - 2)
         })
     }
 
-    /// Eine Bildschirmzeile ab `x`, `n` Punkte lang: weiche Farben der
-    /// Viertelspalten, senkrecht schon gemittelt (mal 8).
-    fn zeile(&self, x: i32, y: i32, n: i32, aus: &mut Vec<[i32; 3]>) {
-        let p = ((y - self.y) * 2 - 3).clamp(0, (self.h as i32 - 1) * 8);
-        let (j, fy) = ((p >> 3) as usize, p & 7);
-        let j1 = (j + 1).min(self.h - 1);
-        let ab = self.spalte(x);
-        let bis = (self.spalte(x + n) + 1).min(self.w - 1);
-        aus.clear();
-        for i in ab..=bis {
-            let (o, u) = (&self.weich[j * self.w + i], &self.weich[j1 * self.w + i]);
-            aus.push(core::array::from_fn(|k| i32::from(o[k]) * (8 - fy) + i32::from(u[k]) * fy));
+    /// Farbe (mal 16) in Zeile `j`, Spalte `i` des weichen Bilds.
+    #[inline(always)]
+    fn weich_bei(&self, j: usize, i: usize) -> [i32; 3] {
+        self.weich[j * self.w + i].map(|v| i32::from(v) * 16)
+    }
+
+    /// Eine Zeile scharfer Punkte ab dem Bildschirmpunkt (`x`, `y`), je über
+    /// 3 × 3 gemittelt: Summe mit den Gewichten 1, 2, 1, also in Sechzehnteln,
+    /// Grün ab Bit 21, Rot ab 11, Blau ab 0.
+    #[inline(never)]
+    fn drei_zeilen(&self, ziel: &mut [u32], (x, y): (i32, i32)) {
+        let n = ziel.len() + 2;
+        let zeile = |y: i32| &self.scharf.px[(y - self.y) as usize * self.scharf.w + (x - self.x - 1) as usize..][..n];
+        let mut spalten = zeile(y - 1).iter().zip(zeile(y)).zip(zeile(y + 1)).map(|((&a, &b), &c)| {
+            let q = |p: u16| (u32::from(p) | u32::from(p) << 16) & 0x07E0_F81F;
+            q(a) + 2 * q(b) + q(c)
+        });
+        let (Some(mut a), Some(mut b)) = (spalten.next(), spalten.next()) else { return };
+        for (z, c) in ziel.iter_mut().zip(spalten) {
+            *z = a + 2 * b + c;
+            (a, b) = (b, c);
         }
     }
 
-    fn spalte(&self, x: i32) -> usize {
-        (((x - self.x) * 2 - 3).clamp(0, (self.w as i32 - 1) * 8) >> 3) as usize
-    }
-
-    /// Farbe (mal 16) bei `x` aus [`Kulisse::zeile`] ab `x0`.
-    #[inline]
-    fn in_zeile(&self, spalten: &[[i32; 3]], x0: i32, x: i32) -> [i32; 3] {
-        let p = ((x - self.x) * 2 - 3).clamp(0, (self.w as i32 - 1) * 8);
-        let i = (p >> 3) as usize - self.spalte(x0);
-        let f = p & 7;
-        let (a, b) = (&spalten[i], &spalten[(i + 1).min(spalten.len() - 1)]);
-        core::array::from_fn(|k| (a[k] * (8 - f) + b[k] * f) / 4)
-    }
-
-    /// Fast scharfer Farbwert (Mittel aus 3 × 3), mal 16; `kanal` 0 = Rot.
-    #[inline]
-    fn fast_scharf(&self, x: i32, y: i32, kanal: usize) -> i32 {
-        let (x, y) = (x - self.x, y - self.y);
-        let (bw, bh) = (self.scharf.w as i32, self.scharf.h as i32);
-        if self.stand != 0 {
-            // das Bild des Desktops hat keine feine Schrift: ein Punkt genügt
-            // (neun Zugriffe je Farbe machten den Rand teuer)
-            let p = i32::from(self.scharf.px[y.clamp(0, bh - 1) as usize * self.scharf.w + x.clamp(0, bw - 1) as usize]);
-            return match kanal {
-                0 => ((p >> 11) * 527 + 23) >> 2,
-                1 => ((p >> 5 & 63) * 259 + 33) >> 2,
-                _ => ((p & 31) * 527 + 23) >> 2,
-            };
-        }
-        let mut s = 0;
-        for (dy, gy) in [(-1, 1), (0, 2), (1, 1)] {
-            let z = (y + dy).clamp(0, bh - 1) as usize * self.scharf.w;
-            for (dx, gx) in [(-1, 1), (0, 2), (1, 1)] {
-                let p = i32::from(self.scharf.px[z + (x + dx).clamp(0, bw - 1) as usize]);
-                s += gx * gy * match kanal {
-                    0 => (p >> 11) * 527 + 23 >> 6,
-                    1 => (p >> 5 & 63) * 259 + 33 >> 6,
-                    _ => (p & 31) * 527 + 23 >> 6,
-                };
-            }
-        }
-        s
+    /// Scharfer Bildpunkt bei (x, y) in logischen Punkten.
+    pub fn punkt(&self, x: i32, y: i32) -> u16 {
+        self.geraetepunkt(self.mass.kante(x), self.mass.kante(y))
     }
 
     /// Scharfer Bildpunkt (am Rand der nächste).
     #[inline]
-    pub fn punkt(&self, x: i32, y: i32) -> u16 {
+    fn geraetepunkt(&self, x: i32, y: i32) -> u16 {
         let i = (x - self.x).clamp(0, self.scharf.w as i32 - 1) as usize;
         let j = (y - self.y).clamp(0, self.scharf.h as i32 - 1) as usize;
         self.scharf.px[j * self.scharf.w + i]
@@ -211,6 +270,10 @@ impl Kulisse {
     /// Untergrund unverändert in den Zeichner (Rechteck in Zeichner-
     /// Koordinaten; `lage` = Bildschirmpunkt des Ursprungs).
     pub fn einsetzen(&self, z: &mut Zeichner<'_>, (x, y, w, h): (i32, i32, i32, i32), lage: (i32, i32)) {
+        if !z.p.mass.eins() {
+            let lage = lage_geraet(z, z.p.mass, lage);
+            return z.geraet(|g, l| self.einsetzen(g, l.kasten(x, y, w, h), lage));
+        }
         let s = z.sichtbar(x, y, w, h);
         if s.leer() {
             return;
@@ -220,19 +283,23 @@ impl Kulisse {
         let sx = s.x0 - z.ox + lage.0;
         let n = (s.x1 - s.x0) as usize;
         for yy in s.y0..s.y1 {
-            let sy = yy - z.oy + lage.1;
-            let ziel = &mut z.p.px[yy as usize * z.p.w + s.x0 as usize..][..n];
-            let j = (sy - self.y).clamp(0, self.scharf.h as i32 - 1) as usize;
-            let quelle = &self.scharf.px[j * self.scharf.w..][..self.scharf.w];
-            match usize::try_from(sx - self.x).ok().and_then(|a| quelle.get(a..a + n)) {
-                Some(q) => ziel.copy_from_slice(q),
-                None => ziel.iter_mut().zip(sx..).for_each(|(p, x)| *p = self.punkt(x, sy)),
-            }
+            self.scharfe_zeile(sx, yy - z.oy + lage.1, &mut z.p.px[yy as usize * z.p.w + s.x0 as usize..][..n]);
+        }
+    }
+
+    /// Scharfe Punkte ab dem Bildschirmpunkt (`sx`, `sy`).
+    fn scharfe_zeile(&self, sx: i32, sy: i32, ziel: &mut [u16]) {
+        let j = (sy - self.y).clamp(0, self.scharf.h as i32 - 1) as usize;
+        let quelle = &self.scharf.px[j * self.scharf.w..][..self.scharf.w];
+        match usize::try_from(sx - self.x).ok().and_then(|a| quelle.get(a..a + ziel.len())) {
+            Some(q) => ziel.copy_from_slice(q),
+            None => ziel.iter_mut().zip(sx..).for_each(|(p, x)| *p = self.geraetepunkt(x, sy)),
         }
     }
 
     /// Mittlere Helligkeit (0–255) unter einem Rechteck des Bildschirms.
     pub fn helligkeit(&self, (x, y, w, h): (i32, i32, i32, i32)) -> i32 {
+        let (x, y, w, h) = Lage { mass: self.mass, ox: 0, oy: 0 }.kasten(x, y, w, h);
         let (mut s, mut n) = (0, 0);
         for j in 0..4 {
             for i in 0..8 {
@@ -245,17 +312,60 @@ impl Kulisse {
     }
 }
 
+/// In so viele Teile zerfällt das Weichzeichnen für zwei Kerne.
+const TEILE: usize = 8;
+/// Ab so vielen Punkten des weichen Bilds lohnt sich der zweite Kern.
+const WEICH_AB: usize = 1500;
+
+/// Ein Feld, an dem zwei Kerne zugleich arbeiten, jeder an anderen Stellen.
+struct Geteilt<T>(*mut T);
+
+// SAFETY: Wer es benutzt, teilt die Stellen auf ([`teilen`]).
+unsafe impl<T: Send> Sync for Geteilt<T> {}
+
+impl<T> Geteilt<T> {
+    /// SAFETY: im Feld, und niemand sonst benutzt diese Stellen.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn stueck(&self, ab: usize, n: usize) -> &mut [T] {
+        unsafe { core::slice::from_raw_parts_mut(self.0.add(ab), n) }
+    }
+
+    /// SAFETY: im Feld.
+    unsafe fn ab(&self, i: usize) -> *mut T {
+        unsafe { self.0.add(i) }
+    }
+}
+
+fn leeres_feld(n: usize) -> Option<Vec<(u32, u32)>> {
+    let mut a = Vec::new();
+    a.try_reserve_exact(n).ok()?;
+    a.resize(n, (0, 0));
+    Some(a)
+}
+
+/// `linien` Zeilen oder Spalten in höchstens [`TEILE`] Teile, zu zweit; `f`
+/// bekommt die Nummer des Teils und seine Linien.
+fn teilen(punkte: usize, linien: usize, f: &(dyn Fn(usize, core::ops::Range<usize>) + Sync)) {
+    if punkte < WEICH_AB {
+        return f(0, 0..linien);
+    }
+    crate::zuzweit::verteilen(TEILE, &|t| f(t, linien * t / TEILE..linien * (t + 1) / TEILE));
+}
+
 /// Gleitendes Mittel über `2 r + 1` Punkte einer Zeile oder Spalte
 /// (`schritt` = Abstand der Punkte), am Rand mit dem Randpunkt fortgesetzt.
-fn kasten(a: &mut [(u32, u32)], schritt: usize, n: usize, r: usize, zeile: &mut [(u32, u32)]) {
-    for (z, q) in zeile[..n].iter_mut().zip(a.iter().step_by(schritt)) {
-        *z = *q;
+///
+/// SAFETY: `a` zeigt auf `n` Punkte mit diesem Abstand, die so lange niemand
+/// sonst benutzt.
+unsafe fn kasten(a: *mut (u32, u32), schritt: usize, n: usize, r: usize, zeile: &mut [(u32, u32)]) {
+    for (i, z) in zeile[..n].iter_mut().enumerate() {
+        *z = unsafe { *a.add(i * schritt) };
     }
     let zeile = &zeile[..n];
     let b = (2 * r + 1) as u32;
     // Teilen durch b als Malnehmen (Summen höchstens 4080 * 15 < 65536)
     let kehr = 65_536 / b + 1;
-    let teilen = |v: u32| (v + b / 2) * kehr >> 16;
+    let durch = |v: u32| (v + b / 2) * kehr >> 16;
     // Rot und Blau laufen in einem Wort: Summen passen in 16 Bit, und was
     // dazukommt und weggeht, hebt sich ohne Übertrag auf
     let p = |i: isize| zeile[i.clamp(0, n as isize - 1) as usize];
@@ -264,8 +374,8 @@ fn kasten(a: &mut [(u32, u32)], schritt: usize, n: usize, r: usize, zeile: &mut 
         rb += p(i).0;
         g += p(i).1;
     }
-    for (i, q) in a.iter_mut().step_by(schritt).take(n).enumerate() {
-        *q = (teilen(rb >> 16) << 16 | teilen(rb & 0xFFFF), teilen(g));
+    for i in 0..n {
+        unsafe { *a.add(i * schritt) = (durch(rb >> 16) << 16 | durch(rb & 0xFFFF), durch(g)) };
         let (neu, alt) = (zeile[(i + r + 1).min(n - 1)], zeile[i.saturating_sub(r)]);
         rb = rb.wrapping_add(neu.0).wrapping_sub(alt.0);
         g = g + neu.1 - alt.1;
@@ -310,33 +420,121 @@ fn helle(c: &[i32; 3]) -> f32 {
     (q(c[0]) * 0.2126 + q(c[1]) * 0.7152 + q(c[2]) * 0.0722).sqrt()
 }
 
-/// Kühler Ton in [`lesbar`] (mal 16), im Ganzen so hell wie keiner.
+/// Obere Hälfte des Produkts: am Board ein Befehl.
+#[inline(always)]
+fn hoch(a: i32, b: i32) -> i32 {
+    (i64::from(a) * i64::from(b) >> 32) as i32
+}
+
+/// Kühler Ton in [`Ton::lesbar`] (mal 16), im Ganzen so hell wie keiner.
 const KUEHL: [i32; 3] = [-8 * 16, 0, 20 * 16];
 
-/// Getönter Grund `s` (mal 16), wo nötig weiter zur Tönung hin
-/// ([`Material::lesbar`]); am Rand, wo sie weniger deckt, auch davon weniger.
-#[inline]
-fn lesbar(s: [i32; 3], ton: &[i32; 3], m: &Material, deckung: i32) -> [i32; 3] {
-    if m.lesbar == 0 {
-        return s;
+/// Die Tönung eines Materials, soweit sie im Voraus feststeht. Getönte
+/// Farben: 2^28 = 1, kräftige reichen bis zum 1,6fachen.
+struct Ton {
+    /// getönt = Farbe · `farbe` + ihr Grau · `grau` + `ton`
+    farbe: i32,
+    grau: i32,
+    ton: [i32; 3],
+    /// so viel gilt davon, dass Schrift lesbar bleibt (256 = alles; am Rand,
+    /// wo die Tönung weniger deckt, weniger)
+    teil: i32,
+    /// So hell muss (`hell`) oder darf (sonst) eine Farbe sein …
+    grenze: i32,
+    hell: bool,
+    /// … und so weit geht sie sonst zu diesem Ziel hin: 1024stel danach, wie
+    /// viel am Quadrat der Helligkeit fehlt (in 128 Schritten).
+    quadrat: i32,
+    ziel: [i32; 3],
+    weg: [u16; 129],
+}
+
+impl Ton {
+    #[cfg_attr(target_os = "espidf", optimize(size))]
+    fn neu(m: &Material, deckung: i32) -> Ton {
+        let ton = kanaele(m.ton).map(|t| t * 16);
+        let (hell, g) = (helle(&ton), (m.lesbar * 16) as f32);
+        // Helles Glas zu dunkel oder dunkles zu hell? Weiss über Schwarz gäbe
+        // mattes Grau, darum ein Hauch Blau, gleich hell.
+        let blau = if hell > g { KUEHL } else { [0; 3] };
+        let weg = |i: usize| {
+            let fehlt = i as f32 * (4080.0 * 4080.0 / 128.0);
+            let l = (g * g + if hell > g { -fehlt } else { fehlt }).max(0.0).sqrt();
+            if hell == g { 0 } else { ((g - l) * 1024.0 / (hell - l)) as u16 }
+        };
+        let durch = 256 - deckung;
+        Ton {
+            // (65793 = 2^28 / 4080)
+            farbe: m.saettigung * durch * 257 >> 8,
+            grau: (256 - m.saettigung) * durch * 257 >> 10,
+            ton: ton.map(|t| t * deckung * 257),
+            teil: deckung.min(m.deckung) * 256 / m.deckung.max(1),
+            // (hell: halb so fein, siehe `lesbar`)
+            grenze: if m.lesbar == 0 { i32::MIN } else { m.lesbar << if hell > g { 19 } else { 20 } },
+            hell: m.lesbar == 0 || hell > g,
+            quadrat: if m.lesbar == 0 { i32::MIN / 2 } else { 0 } + (g * g * (268_435_456.0 / 4080.0 / 4080.0)) as i32,
+            ziel: core::array::from_fn(|n| (ton[n] + blau[n]) * 65_793),
+            weg: core::array::from_fn(weg),
+        }
     }
-    // Meist reicht es. Das zeigen schon ganze Zahlen: So hell wie das Mittel
-    // der Kanäle ist eine Farbe mindestens, höchstens so hell wie ihr
-    // hellster (genau gerechnet kostete jedes Fenster am Board 13 ms mehr).
-    let g = m.lesbar * 16;
-    let mittel = (s[0].min(4080) * 54 + s[1].min(4080) * 183 + s[2].min(4080) * 18) / 256;
-    if if ton[1] > g { mittel >= g } else { s[0].max(s[1]).max(s[2]) <= g } {
-        return s;
+
+    /// Untergrund `c` (mal 16), kräftiger, getönt und hell (dunkel) genug.
+    #[inline(always)]
+    fn toenen(&self, c: [i32; 3]) -> [i32; 3] {
+        let grau = (c[0] * 77 + c[1] * 150 + c[2] * 29 >> 6) * self.grau;
+        self.lesbar(core::array::from_fn(|n| c[n] * self.farbe + grau + self.ton[n]), self.teil).0
     }
-    let (l, t, g) = (helle(&s), helle(ton), g as f32);
-    // helles Glas (t > g) zu dunkel oder dunkles zu hell? Dann ist t != l
-    if !(t > g && l < g || t < g && l > g) {
-        return s;
+
+    /// Getönte Farbe `c`, wo nötig weiter zur Tönung hin
+    /// ([`Material::lesbar`]). Dazu: Kann sie unter 0 oder über 1 sein?
+    #[inline(always)]
+    fn lesbar(&self, c: [i32; 3], teil: i32) -> ([i32; 3], bool) {
+        // (unter null sind die oberen Bits gesetzt)
+        let [r, g, b] = c;
+        let raus = (r | g | b) as u32 >> 28 != 0;
+        // Meist reicht es. Das zeigt schon das Mittel der Kanäle: So hell ist
+        // eine Farbe mindestens, höchstens so hell wie ihr hellster.
+        // (Anteile 54, 183 und 18 von 256)
+        if !raus && if self.hell { hoch(r, 54 << 23) + hoch(g, 183 << 23) + hoch(b, 18 << 23) >= self.grenze } else { r.max(g).max(b) <= self.grenze } {
+            return (c, false);
+        }
+        let mut u = c.map(|v| v >> 18);
+        if raus {
+            u = u.map(|v| v.clamp(0, 1023));
+        }
+        let l = u[0] * u[0] * 54 + u[1] * u[1] * 183 + u[2] * u[2] * 19 - self.quadrat;
+        let fehlt = if self.hell { -l } else { l };
+        if fehlt <= 0 {
+            return (c, raus);
+        }
+        let i = (fehlt >> 21 & 127) as usize;
+        let (von, bis) = (i32::from(self.weg[i]), i32::from(self.weg[i + 1]));
+        let a = (von + ((bis - von) * (fehlt >> 13 & 255) >> 8)) * teil >> 8;
+        // (das Ziel liegt für Blau über 1)
+        (core::array::from_fn(|n| c[n] + (self.ziel[n] - c[n] >> 10) * a), true)
     }
-    let a = ((g - l) * 256.0 / (t - l)) as i32 * deckung.min(m.deckung) / m.deckung.max(1);
-    // Weiss über Schwarz gäbe mattes Grau: ein Hauch Blau, gleich hell
-    let blau = if t > g { KUEHL } else { [0; 3] };
-    core::array::from_fn(|n| s[n] + (ton[n] + blau[n] - s[n]) * a / 256)
+}
+
+/// Was über die Tönung kommt (Farbe, Deckung in 256steln), als Teil der
+/// Umrechnung in die Einheiten der Gruppen von [`Reihen`].
+struct Dazu {
+    mal: [i32; 3],
+    dazu: [i32; 3],
+}
+
+impl Dazu {
+    fn neu((farbe, deckung): (u32, i32)) -> Dazu {
+        let oben = kanaele(farbe);
+        let mal = |n: usize| (256 - deckung) * [1984, 2016, 496][n];
+        Dazu { mal: core::array::from_fn(mal), dazu: core::array::from_fn(|n| oben[n] * deckung * Self::VOLL[n] / 65_280) }
+    }
+
+    const VOLL: [i32; 3] = [31 << 10, 63 << 9, 31 << 8];
+
+    #[inline(always)]
+    fn auf(&self, c: [i32; 3]) -> [i32; 3] {
+        core::array::from_fn(|n| (hoch(c[n], self.mal[n]) + self.dazu[n]).clamp(0, Self::VOLL[n]))
+    }
 }
 
 /// Vorgerechnet je Viertelpunkt Abstand von der Kante.
@@ -351,21 +549,38 @@ struct Randstufe {
     linie: f32,
 }
 
-/// Licht kommt von oben links; die Gegenseite schimmert schwächer. `n` zeigt
-/// nach aussen.
-fn licht_auf((nx, ny): (f32, f32)) -> f32 {
-    let l = -(nx * 0.55 + ny * 0.835);
-    (if l > 0.0 { l } else { -l * 0.72 }).min(1.0).powf(1.7)
+/// x hoch 1,7 für 0 bis 1, auf ein Millionstel genau. In den Ecken wird es
+/// je Punkt gebraucht, und `powf` kostet am Board um die 400 Takte.
+const fn hoch17(x: f32) -> f32 {
+    if x < 1e-6 {
+        return 0.0;
+    }
+    // x = m · 2^e mit m um 1; ln m aus der Reihe für artanh
+    let bits = x.to_bits() as i32 - 0x3F35_04F3;
+    let e = bits >> 23;
+    let m = f32::from_bits((x.to_bits() as i32 - (e << 23)) as u32);
+    let s = (m - 1.0) / (m + 1.0);
+    let q = s * s;
+    let ln = 2.0 * s * (1.0 + q * (0.333_333_34 + q * (0.2 + q * (0.142_857_15 + q * 0.111_111_11))));
+    let y = (e as f32 + ln * core::f32::consts::LOG2_E) * 1.7;
+    // 2^y = 2^n · e^r mit r um 0
+    let n = (y - 0.5) as i32;
+    let r = (y - n as f32) * core::f32::consts::LN_2;
+    let p = 1.0 + r * (1.0 + r * (0.5 + r * (0.166_666_67 + r * (0.041_666_668 + r * (0.008_333_334 + r * 0.001_388_889)))));
+    p * f32::from_bits(((n + 127) << 23) as u32)
 }
 
 /// Rand vorrechnen: `rand` Punkte Wölbung, `saum` Punkte bis zum glatten
 /// Inneren, je Punkt vier Stufen.
-fn randstufen(m: &Material, rand: i32, saum: i32) -> Vec<Randstufe> {
+fn randstufen(m: &Material, rand: i32, saum: i32, mass: Mass) -> Vec<Randstufe> {
+    let f = mass.faktor();
     (0..=saum * 4)
         .map(|i| {
             let t = i as f32 / 4.0;
             let u = if rand > 0 { (1.0 - t / rand as f32).clamp(0.0, 1.0) } else { 0.0 };
             let weg = (u * 1.15).min(1.0);
+            // ab hier in logischen Punkten: Schein, Kante, dunkle Linie
+            let t = t / f;
             let licht = m.licht as f32 / 256.0;
             let schein = (-t / 3.5).exp() * licht;
             let kante = (1.15 - t).clamp(0.0, 1.0) * licht;
@@ -381,221 +596,425 @@ fn randstufen(m: &Material, rand: i32, saum: i32) -> Vec<Randstufe> {
         .collect()
 }
 
-/// Untergrund `c` (mal 16), kräftiger, getönt und hell (dunkel) genug.
-#[inline]
-fn getoent_roh(c: [i32; 3], ton: &[i32; 3], m: &Material, deckung: i32) -> [i32; 3] {
-    let grau = (c[0] * 77 + c[1] * 150 + c[2] * 29) / 256;
-    let s = core::array::from_fn(|n| {
-        let s = grau + (c[n] - grau) * m.saettigung / 256;
-        s + (ton[n] - s) * deckung / 256
-    });
-    lesbar(s, ton, m, deckung)
-}
+/// Acht Zahlen, ausgerichtet für die Vektorbefehle des Prozessors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C, align(16))]
+pub struct Acht(pub [i16; 8]);
 
-/// Getönter Untergrund `c` (mal 16) mit Glanz, Ergebnis 0–255.
-#[inline]
-fn getoent(c: [i32; 3], ton: &[i32; 3], m: &Material, deckung: i32, glanz: i32) -> [i32; 3] {
-    getoent_roh(c, ton, m, deckung).map(|s| (s + (4080 - s) * glanz / 256) / 16)
-}
-
-/// Knoten für [`weiche_zeile`]: Rot und Blau in einem Wort (je 16 Bit), Grün,
-/// 255 = 32768.
-#[derive(Clone, Copy)]
-struct Knoten {
-    rb: u32,
-    g: u32,
-}
-
-/// `f` = Farbe mal 16 (0–4080).
-#[inline]
-fn knoten(f: [i32; 3]) -> Knoten {
-    let k = f.map(|v| (v as u32 * 2056 + 128) >> 8);
-    Knoten { rb: k[0] << 16 | k[2], g: k[1] }
-}
-
-/// Zeile aus weichem Untergrund, schon getönt: `knoten` = Farben an den
-/// Viertelpunkten ab der Spalte von `x0` ([`Kulisse::zeile`]), `ziel` beginnt
-/// beim Bildschirmpunkt (`x`, `y`). Die Tönung ist je Zeile eine gerade
-/// Funktion der Farbe – es genügt, sie an den Viertelpunkten zu rechnen und
-/// dazwischen zu gehen. Rot und Blau laufen in einem Wort mit: je Punkt rund
-/// zwanzig Befehle statt über hundert (der Grund eines Fensters kostete am
-/// Board sonst 44 ms).
-fn weiche_zeile(ziel: &mut [u16], knoten: &[Knoten], k: &Kulisse, x0: i32, x: i32, y: i32) {
-    // Schwellen 0–1023, wie in [`raster565`]
-    let bayer = BAYER[(y & 3) as usize].map(|t| u32::from(t) * 64 + 32);
-    let ab = k.spalte(x0);
-    let ende = (k.w as i32 - 1) * 8;
-    #[inline(always)]
-    fn punkt(rb: u32, g: u32, t: u32) -> u16 {
-        // Farbe 0–1024 mal 31 bzw. 63, plus Schwelle, oberste Bits
-        let rb = (rb >> 5 & 0x07FF_07FF) * 31 + (t << 16 | t);
-        let g = (g >> 5) * 63 + t;
-        (rb >> 15 & 0xF800 | g >> 5 & 0x07E0 | rb >> 10 & 0x1F) as u16
+impl Acht {
+    /// Dieselben Zahlen am Stück.
+    pub fn flach(v: &[Acht]) -> &[i16] {
+        // SAFETY: `Acht` ist nichts als acht Zahlen hintereinander.
+        unsafe { core::slice::from_raw_parts(v.as_ptr().cast(), v.len() * 8) }
     }
-    let mut i = 0;
-    while i < ziel.len() {
-        let p = ((x + i as i32 - k.x) * 2 - 3).clamp(0, ende);
-        let f = p & 7;
-        let mut j = (p >> 3) as usize - ab;
-        // volle Vierergruppen zwischen zwei Viertelpunkten am Stück
-        if f == 1 && p < ende {
-            let gruppen = ((ziel.len() - i) / 4).min(knoten.len() - 1 - j);
-            let t: [u32; 4] = core::array::from_fn(|d| bayer[(x as usize).wrapping_add(i + d) & 3]);
-            for q in ziel[i..i + 4 * gruppen].chunks_exact_mut(4) {
-                let (a, b) = (knoten[j], knoten[j + 1]);
-                // Achtel des Wegs, je Farbe mit Vorzeichen
-                let d = |a: u32, b: u32| (b as i32 - a as i32) >> 3;
-                let (dr, db, dg) = (d(a.rb >> 16, b.rb >> 16), d(a.rb & 0xFFFF, b.rb & 0xFFFF), d(a.g, b.g) as u32);
-                let drb = ((dr << 16).wrapping_add(db)) as u32;
-                let (mut rb, mut g) = (a.rb.wrapping_add(drb), a.g.wrapping_add(dg));
-                for (p, t) in q.iter_mut().zip(t) {
-                    *p = punkt(rb, g, t);
-                    (rb, g) = (rb.wrapping_add(drb.wrapping_mul(2)), g.wrapping_add(dg.wrapping_mul(2)));
-                }
-                j += 1;
+
+    pub fn flach_mut(v: &mut [Acht]) -> &mut [i16] {
+        // SAFETY: wie [`Acht::flach`].
+        unsafe { core::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), v.len() * 8) }
+    }
+
+    /// Zahlen einer Gruppenreihe als Punkte.
+    fn punkte(v: &[Acht]) -> &[u16] {
+        // SAFETY: wie [`Acht::flach`]; jede Zahl ist auch ein Punkt.
+        unsafe { core::slice::from_raw_parts(v.as_ptr().cast(), v.len() * 8) }
+    }
+
+    pub(crate) fn punkte_mut(v: &mut [Acht]) -> &mut [u16] {
+        // SAFETY: wie [`Acht::punkte`].
+        unsafe { core::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), v.len() * 8) }
+    }
+
+    /// Punkte ab einer durch 16 teilbaren Adresse als Achtergruppen.
+    pub fn gruppen(p: &[u16]) -> &[Acht] {
+        assert!((p.as_ptr() as usize).is_multiple_of(16));
+        // SAFETY: ausgerichtet (eben geprüft), und jede Zahl ist gültig.
+        unsafe { core::slice::from_raw_parts(p.as_ptr().cast(), p.len() / 8) }
+    }
+
+    /// Dasselbe zum Schreiben.
+    pub fn gruppen_mut(p: &mut [u16]) -> &mut [Acht] {
+        assert!((p.as_ptr() as usize).is_multiple_of(16));
+        // SAFETY: ausgerichtet (eben geprüft), und jede Zahl ist gültig.
+        unsafe { core::slice::from_raw_parts_mut(p.as_mut_ptr().cast(), p.len() / 8) }
+    }
+}
+
+pub(crate) const NULL: Acht = Acht([0; 8]);
+
+/// H6: Die Schleifen, in denen Glas, Schatten und Übergänge entstehen. Die
+/// Firmware setzt hier ihre Fassung mit Vektorbefehlen ein (rund 4 statt 40 Takte je
+/// Punkt); sie rechnet Bit für Bit dasselbe wie [`EINZELN`].
+pub struct Vektor {
+    /// `ziel` = `a` + (`b` − `a`) · `f` / 16
+    pub mitte: fn(ziel: &mut [Acht], a: &[Acht], b: &[Acht], f: i16),
+    /// Punkte zu `gruppen` Gruppen aus `knoten` (je 6 Zahlen, siehe
+    /// [`Reihen`]); eine Gruppe hat 8 Punkte (`acht`) oder 4. Tafel:
+    /// [`tafel`].
+    pub punkte: fn(ziel: &mut [Acht], knoten: &[Acht], tafel: &[Acht; 8], gruppen: usize, acht: bool),
+    /// Von jedem Farbanteil der Punkte bleiben `bleibt`/32 (0 bis 32).
+    pub abdunkeln: fn(punkte: &mut [Acht], bleibt: &[Acht]),
+    /// Dasselbe für viele Zeilen, jede `breit` Gruppen nach der vorigen und
+    /// `gruppen` lang. `spalten`: `bleibt` nennt vier Zeilen Gruppe für
+    /// Gruppe, danach beginnt es von vorn. Sonst nennt es je Zeile eine
+    /// Gruppe, die in ihr überall gilt.
+    pub abdunkeln_feld: fn(punkte: &mut [Acht], breit: usize, gruppen: usize, bleibt: &[Acht], spalten: bool),
+    /// `achtel` (1 bis 7) von acht Teilen `oben` über die Punkte in `ziel`,
+    /// aus denselben Mittelwerten wie [`crate::grafik::mischen_zeile`].
+    pub mischen: fn(ziel: &mut [Acht], oben: &[Acht], feld: Feld, achtel: u32),
+    /// Punkte aus `oben` nach `ziel`, ausser denen mit der Farbe `frei`.
+    pub ueberlegen: fn(ziel: &mut [Acht], oben: &[Acht], feld: Feld, frei: u16),
+    /// Punkte aus `oben` nach `ziel`, wo in `bits` eine Eins steht (je Gruppe
+    /// ein Byte, das unterste Bit zuerst).
+    pub maskiert: fn(ziel: &mut [Acht], oben: &[Acht], bits: &[u32]),
+    /// `a` (0 bis 32) von 32 Teilen `oben` über die Punkte in `ziel`, je Punkt
+    /// genau [`crate::grafik::mischen565`].
+    pub anteil: fn(ziel: &mut [Acht], oben: &[Acht], a: u32),
+}
+
+/// Zeilen eines Bilds, in Achtergruppen: Abstand von einer zur nächsten,
+/// Länge, Anzahl.
+pub type Feld = (usize, usize, usize);
+
+/// Die Zeilen eines [`Feld`]s, einzeln.
+fn zeilen<'a>(ziel: &'a mut [Acht], oben: &'a [Acht], (breit, gruppen, n): Feld) -> impl Iterator<Item = (&'a mut u16, u16)> {
+    let paare = ziel.chunks_mut(breit.max(1)).zip(oben.chunks(breit.max(1))).take(n);
+    paare.flat_map(move |(z, o)| Acht::punkte_mut(&mut z[..gruppen]).iter_mut().zip(Acht::punkte(&o[..gruppen]).iter().copied()))
+}
+
+pub static VEKTOR: std::sync::OnceLock<Vektor> = std::sync::OnceLock::new();
+
+/// Die Fassung, die hier gilt.
+pub fn vektor() -> &'static Vektor {
+    VEKTOR.get().unwrap_or(&EINZELN)
+}
+
+/// Dasselbe Zahl für Zahl (PC; am Board zum Prüfen).
+pub static EINZELN: Vektor = Vektor {
+    mitte: |ziel, a, b, f| {
+        for ((z, a), b) in ziel.iter_mut().zip(a).zip(b) {
+            for ((z, &a), &b) in z.0.iter_mut().zip(&a.0).zip(&b.0) {
+                *z = a + ((i32::from(b - a) * i32::from(f)) >> 4) as i16;
             }
-            i += 4 * gruppen;
-            if gruppen > 0 {
-                continue;
+        }
+    },
+    punkte: |ziel, knoten, tafel, gruppen, acht| {
+        let n = if acht { 8 } else { 4 };
+        assert!(knoten.len() * 8 >= gruppen * 6 && ziel.len() * 8 >= gruppen * n);
+        let zahl = |i: usize| knoten[i / 8].0[i % 8];
+        for g in 0..gruppen {
+            let [r, dr, gr, dg, b, db] = core::array::from_fn(|i| zahl(g * 6 + i));
+            for d in 0..n {
+                let wert = |a: i16, s: i16, t: usize| (i32::from(a) + i32::from(s) * d as i32 + i32::from(tafel[t].0[d])) as u32;
+                let i = g * n + d;
+                ziel[i / 8].0[i % 8] = (wert(r, dr, 0) << 1 & 0xF800 | wert(gr, dg, 2) >> 4 & 0x07E0 | wert(b, db, 4) >> 8 & 0x1F) as i16;
             }
         }
-        // Rest: einzeln, gerundet wie oben (sonst hinge ein Punkt davon ab, wo
-        // die Zeile beginnt)
-        let (a, b) = (knoten[j], knoten[(j + 1).min(knoten.len() - 1)]);
-        let m = |a: u32, b: u32| (a as i32 + ((b as i32 - a as i32) >> 3) * f) as u32;
-        let rb = m(a.rb >> 16, b.rb >> 16) << 16 | m(a.rb & 0xFFFF, b.rb & 0xFFFF);
-        ziel[i] = punkt(rb, m(a.g, b.g), bayer[(x as usize).wrapping_add(i) & 3]);
-        i += 1;
-    }
-}
-
-/// Wie [`getoent`], Ergebnis mal 16 und im Bereich 0–4080.
-#[inline]
-fn getoent16(c: [i32; 3], ton: &[i32; 3], m: &Material, deckung: i32, glanz: i32) -> [i32; 3] {
-    getoent_roh(c, ton, m, deckung).map(|s| (s + (4080 - s) * glanz / 256).clamp(0, 4080))
-}
-
-/// [`Randstufe`] für eine Richtung nach aussen, fertig in ganzen Zahlen: an
-/// den geraden Kanten gilt sie für die ganze Reihe.
-struct Saumstufe {
-    /// Versatz des gebrochenen Bilds je Farbe
-    v: [(i32, i32); 3],
-    klar: i32,
-    ton: i32,
-    schein: i32,
-    linie: i32,
-    kante: i32,
-}
-
-/// `n` = Richtung nach aussen, `licht` = Licht darauf.
-fn saumstufe(m: &Material, s: &Randstufe, n: (f32, f32), licht: f32) -> Saumstufe {
-    // je Farbe etwas anders gebrochen
-    let v = [256 - m.farbig, 256, 256 + m.farbig].map(|f| {
-        let l = s.versatz * f as f32 / 256.0;
-        ((0.5 - n.0 * l).floor() as i32, (0.5 - n.1 * l).floor() as i32)
-    });
-    Saumstufe {
-        v,
-        klar: s.klar,
-        ton: s.ton,
-        schein: ((s.schein.0 + s.schein.1 * licht) * 256.0) as i32,
-        linie: (s.linie * (1.0 - licht) * 256.0) as i32,
-        kante: ((s.kante.0 + s.kante.1 * licht) * 256.0) as i32,
-    }
-}
-
-/// Punkt im Saum: Tönung, dann Schein, dunkle Linie, Lichtkante. `c` =
-/// Untergrund samt gebrochenem Bild (mal 16).
-#[inline]
-fn saumfarbe(m: &Material, s: &Saumstufe, ton: &[i32; 3], glanz: i32, c: [i32; 3]) -> [i32; 3] {
-    getoent(c, ton, m, s.ton, glanz).map(|v| {
-        let v = v + (255 - v) * s.schein / 256;
-        let v = v - v * s.linie / 256;
-        v + (255 - v) * s.kante / 256
-    })
-}
-
-/// `c` = weicher Untergrund (mal 16), `p` = Bildschirmpunkt.
-#[inline]
-fn saumpunkt(k: &Kulisse, m: &Material, s: &Saumstufe, ton: &[i32; 3], glanz: i32, mut c: [i32; 3], p: (i32, i32)) -> [i32; 3] {
-    if s.klar > 0 {
-        // gebrochenes Bild von weiter innen
-        for (i, v) in s.v.iter().enumerate() {
-            c[i] += (k.fast_scharf(p.0 + v.0, p.1 + v.1, i) - c[i]) * s.klar / 256;
+    },
+    abdunkeln: |punkte, bleibt| {
+        for (p, m) in punkte.iter_mut().zip(bleibt) {
+            for (p, &m) in p.0.iter_mut().zip(&m.0) {
+                *p = crate::grafik::mischen565(*p as u16, 0, 32 - m as u32) as i16;
+            }
         }
-    }
-    saumfarbe(m, s, ton, glanz, c)
-}
-
-/// Wie [`saumpunkt`] für eine Reihe an der oberen oder unteren Kante. Ohne
-/// gebrochenes Bild sind Tönung, Schein, Linie und Lichtkante für die ganze
-/// Reihe gleich und gerade Funktionen der Farbe: dann genügt es, sie an den
-/// Viertelpunkten zu rechnen ([`weiche_zeile`]). Sonst: Das Mittel aus 3 × 3 Punkten wandert mit, je Punkt und
-/// Farbe kommt nur eine Spalte dazu. `ziel` beginnt beim Bildschirmpunkt `p`.
-#[allow(clippy::too_many_arguments)]
-fn saumzeile(ziel: &mut [u16], k: &Kulisse, m: &Material, s: &Saumstufe, ton: &[i32; 3], glanz: i32, spalten: &[[i32; 3]], reihe: &mut Vec<Knoten>, x0: i32, p: (i32, i32)) {
-    if s.klar <= 0 {
-        reihe.clear();
-        reihe.extend(spalten.iter().map(|c| {
-            knoten(getoent16(c.map(|v| v * 2), ton, m, s.ton, glanz).map(|v| {
-                let v = v + (4080 - v) * s.schein / 256;
-                let v = v - v * s.linie / 256;
-                (v + (4080 - v) * s.kante / 256).clamp(0, 4080)
-            }))
-        }));
-        return weiche_zeile(ziel, reihe, k, x0, p.0, p.1);
-    }
-    let (bw, bh) = (k.scharf.w as i32, k.scharf.h as i32);
-    let n = ziel.len() as i32;
-    let x = p.0 - k.x;
-    // drei Zeilen je Farbe; ragt etwas über das Bild hinaus: Punkt für Punkt
-    let innen = s.v.iter().all(|v| v.0 == 0 && (1..bh - 1).contains(&(p.1 + v.1 - k.y))) && x >= 1 && x + n < bw;
-    if !innen {
-        for (i, px) in ziel.iter_mut().enumerate() {
-            let sx = p.0 + i as i32;
-            let f = saumpunkt(k, m, s, ton, glanz, k.in_zeile(spalten, x0, sx), (sx, p.1));
-            *px = raster565(f[0], f[1], f[2], sx, p.1);
+    },
+    abdunkeln_feld: |punkte, breit, gruppen, bleibt, spalten| {
+        for (i, zeile) in punkte.chunks_mut(breit).enumerate().take(if spalten { usize::MAX } else { bleibt.len() }) {
+            for (j, p) in zeile.iter_mut().enumerate().take(gruppen) {
+                let m = if spalten { bleibt[(i & 3) * gruppen + j] } else { bleibt[i] };
+                (EINZELN.abdunkeln)(core::slice::from_mut(p), &[m]);
+            }
         }
-        return;
-    }
-    let zeilen: [[&[u16]; 3]; 3] = core::array::from_fn(|i| {
-        core::array::from_fn(|r| {
-            let y = (p.1 + s.v[i].1 - k.y + r as i32 - 1) as usize;
-            &k.scharf.px[y * k.scharf.w + x as usize - 1..][..n as usize + 2]
-        })
-    });
-    let kanal = |i: usize, q: u16| match i {
-        0 => (i32::from(q >> 11) * 527 + 23) >> 6,
-        1 => (i32::from(q >> 5 & 63) * 259 + 33) >> 6,
-        _ => (i32::from(q & 31) * 527 + 23) >> 6,
+    },
+    mischen: |ziel, oben, (breit, gruppen, n), achtel| {
+        for (z, o) in ziel.chunks_mut(breit.max(1)).zip(oben.chunks(breit.max(1))).take(n) {
+            crate::grafik::zeile_einzeln(Acht::punkte_mut(&mut z[..gruppen]), Acht::punkte(&o[..gruppen]), achtel);
+        }
+    },
+    ueberlegen: |ziel, oben, feld, frei| zeilen(ziel, oben, feld).filter(|(_, o)| *o != frei).for_each(|(z, o)| *z = o),
+    maskiert: |ziel, oben, bits| {
+        for (i, (z, o)) in ziel.iter_mut().zip(oben).enumerate().take(4 * bits.len()) {
+            let b = bits[i / 4] >> (i % 4 * 8);
+            z.0.iter_mut().zip(o.0).enumerate().filter(|(j, _)| b >> j & 1 != 0).for_each(|(_, (z, o))| *z = o);
+        }
+    },
+    anteil: |ziel, oben, a| crate::grafik::zeile_anteil(Acht::punkte_mut(ziel), Acht::punkte(oben), a),
+};
+
+/// Mischt `v.anteil` jeden Anteil wie [`EINZELN`]? Dazu die Zeit für eine
+/// Zeile von 1280 Punkten mit `v` und einzeln (ns).
+pub fn anteil_pruefen(v: &Vektor, uhr: fn() -> u64) -> (bool, [u64; 2]) {
+    let mut z = 0x2468_ACE1u32;
+    let mut zahlen = || {
+        let mut zahl = |i: usize| {
+            z = z.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            // auch die Grenzen: alles, nichts und einzelne Farbanteile
+            [(z >> 12) as i16, -1, 0, 0x07E0, 0xF81Fu16 as i16, (z >> 9) as i16][i % 6]
+        };
+        (0..160).map(|g| Acht(core::array::from_fn(|i| zahl(g * 11 + i * 5)))).collect::<Vec<Acht>>()
     };
-    let spalte = |i: usize, x: usize| kanal(i, zeilen[i][0][x]) + 2 * kanal(i, zeilen[i][1][x]) + kanal(i, zeilen[i][2][x]);
-    let mut a: [i32; 3] = core::array::from_fn(|i| spalte(i, 0));
-    let mut b: [i32; 3] = core::array::from_fn(|i| spalte(i, 1));
-    for (u, px) in ziel.iter_mut().enumerate() {
-        let sx = p.0 + u as i32;
-        let mut c = k.in_zeile(spalten, x0, sx);
-        for i in 0..3 {
-            let neu = spalte(i, u + 2);
-            c[i] += (a[i] + 2 * b[i] + neu - c[i]) * s.klar / 256;
-            (a[i], b[i]) = (b[i], neu);
+    let (unten, oben) = (zahlen(), zahlen());
+    let mut zeiten = [0; 2];
+    let gleich = (0..=32).all(|a| {
+        let mut aus = [unten.clone(), unten.clone()];
+        for ((v, aus), zeit) in [v, &EINZELN].into_iter().zip(&mut aus).zip(&mut zeiten) {
+            let von = uhr();
+            (v.anteil)(aus, &oben[..], a);
+            *zeit = uhr() - von;
         }
-        let f = saumfarbe(m, s, ton, glanz, c);
-        *px = raster565(f[0], f[1], f[2], sx, p.1);
+        aus[0] == aus[1]
+    });
+    (gleich, zeiten)
+}
+
+/// Rechnet `v` dasselbe wie [`EINZELN`]? Dazu die Zeit für zehn Zeilen von
+/// 1280 Punkten mit `v` und einzeln (ns; `uhr` in ns). Mehr Zeilen prüften
+/// nichts weiter und hielten den Start auf (hundert: 36 ms).
+pub fn pruefen(v: &Vektor, uhr: fn() -> u64) -> (bool, [u64; 2]) {
+    const GRUPPEN: usize = 160;
+    const N: usize = GRUPPEN * 6 / 8;
+    let mut z = 0x1234_5678u32;
+    let mut zufall = |bis: i32| {
+        z = z.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (z >> 8) as i32 % (bis + 1)
+    };
+    // Knoten, wie sie `Reihen::knoten` liefert, bis an die Grenzen
+    let mut reihe = || {
+        let mut aus = vec![NULL; N];
+        let mut a = [0, 0, 0];
+        for i in 0..GRUPPEN * 3 {
+            let voll = [31_744, 32_256, 7_936][i % 3];
+            let b = match i % 7 { 0 => 0, 1 => voll, _ => zufall(voll) };
+            let d = b - a[i % 3];
+            aus[i * 2 / 8].0[i * 2 % 8] = (a[i % 3] + (d >> 4)) as i16;
+            aus[(i * 2 + 1) / 8].0[(i * 2 + 1) % 8] = (d >> 3) as i16;
+            a[i % 3] = b;
+        }
+        aus
+    };
+    let (a, b) = (reihe(), reihe());
+    let mut zeiten = [0; 2];
+    let mut gleich = true;
+    let mut aus = [(vec![NULL; N], vec![NULL; GRUPPEN]), (vec![NULL; N], vec![NULL; GRUPPEN])];
+    for (v, (aus, zeit)) in [v, &EINZELN].into_iter().zip(aus.iter_mut().zip(&mut zeiten)) {
+        let von = uhr();
+        for i in 90..100 {
+            (v.mitte)(&mut aus.0, &a, &b, i % 16);
+            (v.punkte)(&mut aus.1, &aus.0, &tafel(i32::from(i), i32::from(i) / 4), GRUPPEN, true);
+        }
+        *zeit = uhr() - von;
+    }
+    gleich &= aus[0] == aus[1];
+    for f in 0..16 {
+        for (v, aus) in [v, &EINZELN].into_iter().zip(&mut aus) {
+            (v.mitte)(&mut aus.0, &a, &b, f);
+            let n = if f % 2 == 0 { GRUPPEN } else { GRUPPEN - f as usize };
+            (v.punkte)(&mut aus.1, &aus.0, &tafel(i32::from(f), i32::from(f) / 4), n, f % 3 != 0);
+        }
+        gleich &= aus[0] == aus[1];
+    }
+    // Abdunkeln: jede Deckung, alle Farben
+    let mut zahlen = |bis: i32| (0..GRUPPEN).map(|_| Acht(core::array::from_fn(|_| zufall(bis) as i16))).collect::<Vec<Acht>>();
+    let (punkte, bleibt) = (zahlen(0xFFFF), zahlen(32));
+    let dunkel = [v, &EINZELN].map(|v| {
+        let mut p = punkte.clone();
+        (v.abdunkeln)(&mut p, &bleibt);
+        p
+    });
+    gleich &= dunkel[0] == dunkel[1];
+    // … und als Feld: 10 Zeilen zu 16 Gruppen, davon 5 ab der dritten
+    for spalten in [false, true] {
+        let [a, b] = [v, &EINZELN].map(|v| {
+            let mut p = punkte.clone();
+            (v.abdunkeln_feld)(&mut p[3..], 16, 5, if spalten { &bleibt[..20] } else { &bleibt[..10] }, spalten);
+            p
+        });
+        gleich &= a == b;
+    }
+    // Übergänge: alle Achtel
+    let oben = zahlen(0xFFFF);
+    // Seiten: jedes Muster aus acht Punkten
+    let bits: Vec<u32> = (0..GRUPPEN as u32 / 4).map(|i| (i * 4 | (i * 4 + 1) << 8 | (i * 4 + 2) << 16 | (i * 4 + 3) << 24) ^ 0xA500_0000).collect();
+    let [a, b] = [v, &EINZELN].map(|v| {
+        let mut p = punkte.clone();
+        (v.maskiert)(&mut p[1..], &oben, &bits);
+        p
+    });
+    gleich &= a == b;
+    // Rollen: vieles frei, manches nicht
+    let ring: Vec<Acht> = oben.iter().map(|a| Acht(a.0.map(|c| if c & 5 == 0 { 0xF81Fu16 as i16 } else { c }))).collect();
+    // (eine lange Zeile, viele kurze)
+    for feld in [(GRUPPEN, GRUPPEN, 1), (16, 5, 10), (8, 8, 20)] {
+        for achtel in 0..8 {
+            let [a, b] = [v, &EINZELN].map(|v| {
+                let mut p = punkte.clone();
+                if achtel == 0 { (v.ueberlegen)(&mut p, &ring, feld, 0xF81F) } else { (v.mischen)(&mut p, &oben, feld, achtel) }
+                p
+            });
+            gleich &= a == b;
+        }
+    }
+    (gleich, zeiten)
+}
+
+/// Festwerte für [`Vektor::punkte`], in der Reihenfolge des Gebrauchs:
+/// Schwellen und Maske für Rot, Grün, Blau, dann die Stufen 0–7 (mal 16) und
+/// Eins. `x`, `y`: Bildschirmpunkt, bei dem eine Gruppe beginnt.
+fn tafel(x: i32, y: i32) -> [Acht; 8] {
+    let t = |mal: i16| Acht(core::array::from_fn(|i| i16::from(BAYER[(y & 3) as usize][(x + i as i32 & 3) as usize]) * mal + mal / 2));
+    [t(64), Acht([0xF800u16 as i16; 8]), t(32), Acht([0x7E00; 8]), t(16), Acht([0x01F0; 8]), Acht(core::array::from_fn(|i| i as i16 * 16)), Acht([1; 8])]
+}
+
+/// [`tafel`] für vier Zeilen.
+#[cfg_attr(target_os = "espidf", optimize(size))]
+#[inline(never)]
+fn tafeln_fuellen(ziel: &mut [[Acht; 8]; 4], x: i32) {
+    for (y, z) in ziel.iter_mut().enumerate() {
+        *z = tafel(x, y as i32);
+    }
+}
+
+/// Getönter weicher Untergrund am Stück, Zeile für Zeile. Die Tönung ist
+/// fast eine gerade Funktion der Farbe: Es genügt, sie an den Punkten des
+/// weichen Bilds zu rechnen (alle 4 bzw. 8 Punkte, waagrecht wie senkrecht)
+/// und dazwischen zu gehen.
+///
+/// Zwischen zwei weichen Punkten liegt eine Gruppe. Zu ihr gehören sechs
+/// Zahlen: Rot, Grün, Blau an ihrem ersten Punkt und je der Schritt zum
+/// nächsten; Rot voll = 31 · 1024, Grün = 63 · 512, Blau = 31 · 256.
+struct Reihen<'a> {
+    k: &'a Kulisse,
+    /// erster Bildschirmpunkt und erste Gruppe
+    x: i32,
+    ab: i32,
+    gruppen: usize,
+    /// weiche Zeilen, die in `oben` und `unten` stehen
+    da: Option<(usize, usize)>,
+    oben: Vec<Acht>,
+    unten: Vec<Acht>,
+    mitte: Vec<Acht>,
+    px: Vec<Acht>,
+    /// [`tafel`] für vier Zeilen, dann beginnt sie von vorn
+    tafeln: [[Acht; 8]; 4],
+}
+
+/// Die sechs Zahlen einer Gruppe, die von der Farbe `a` zu `b` geht.
+#[inline(always)]
+fn gruppe(ziel: &mut [i16], a: [i32; 3], b: [i32; 3], stufe: u32) {
+    for (z, (a, b)) in ziel.chunks_exact_mut(2).zip(a.into_iter().zip(b)) {
+        let d = b - a;
+        (z[0], z[1]) = ((a + (d >> (stufe + 1))) as i16, (d >> stufe) as i16);
+    }
+}
+
+impl<'a> Reihen<'a> {
+    /// Für `n` Punkte ab dem Bildschirmpunkt `x`.
+    fn neu(k: &'a Kulisse, x: i32, n: i32) -> Self {
+        let ab = Self::gruppe(k, x);
+        let gruppen = (Self::gruppe(k, x + n.max(1) - 1) - ab + 1) as usize;
+        let leer = |n: usize| vec![NULL; n];
+        let z = (gruppen * 6).div_ceil(8);
+        let mut tafeln = [[NULL; 8]; 4];
+        tafeln_fuellen(&mut tafeln, Self::anfang(k, ab));
+        Reihen { k, x, ab, gruppen, da: None, oben: leer(z), unten: leer(z), mitte: leer(z), px: leer((gruppen << k.stufe).div_ceil(8)), tafeln }
+    }
+
+    /// Bildschirmpunkt, bei dem die Gruppe `ab` beginnt.
+    fn anfang(k: &Kulisse, ab: i32) -> i32 {
+        (ab << k.stufe) - (1 << k.stufe >> 1) + k.x
+    }
+
+    /// Gruppe `g` liegt zwischen den weichen Punkten g − 1 und g; vor dem
+    /// ersten und nach dem letzten bleibt die Farbe stehen.
+    fn gruppe(k: &Kulisse, x: i32) -> i32 {
+        (x - k.x + (1 << k.stufe >> 1)) >> k.stufe
+    }
+
+    /// `farbe(i)`: Farbe am weichen Punkt `i` in den Einheiten der Gruppen.
+    fn knoten(ziel: &mut [Acht], ab: i32, gruppen: usize, k: &Kulisse, mut farbe: impl FnMut(usize) -> [i32; 3]) {
+        let letzter = k.w as i32 - 1;
+        let mut a = farbe((ab - 1).clamp(0, letzter) as usize);
+        for (ziel, g) in Acht::flach_mut(ziel).chunks_exact_mut(6).zip(ab..ab + gruppen as i32) {
+            // (vor dem ersten und nach dem letzten bleibt sie)
+            let b = if g >= 1 && g <= letzter { farbe(g as usize) } else { a };
+            gruppe(ziel, a, b, k.stufe);
+            a = b;
+        }
+    }
+
+    /// Punkte ab `x + von` aus den Zahlen in `mitte`.
+    fn malen(&mut self, y: i32, von: i32, ziel: &mut [u16]) {
+        let k = self.k;
+        let anfang = Self::anfang(k, self.ab);
+        let v = VEKTOR.get().unwrap_or(&EINZELN);
+        // nur die Gruppen, die es braucht (vier belegen drei `Acht`)
+        let ab = (self.x + von - anfang) as usize;
+        let g = ab >> k.stufe & !3;
+        let gruppen = (ab + ziel.len()).div_ceil(1 << k.stufe) - g;
+        (v.punkte)(&mut self.px, &self.mitte[g / 4 * 3..], &self.tafeln[(y & 3) as usize], gruppen, k.stufe == 3);
+        // SAFETY: `Acht` sind acht 16-Bit-Zahlen ohne Lücke; jede ist auch
+        // ein gültiger u16.
+        let px = unsafe { core::slice::from_raw_parts(self.px.as_ptr().cast::<u16>(), self.px.len() * 8) };
+        ziel.copy_from_slice(&px[ab - (g << k.stufe)..][..ziel.len()]);
+    }
+
+    /// Bildschirmzeile `y` ab dem Punkt `x + von`; `ton` tönt eine Farbe (mal
+    /// 16, Ergebnis in den Einheiten der Gruppen) und muss für alle Zeilen
+    /// dieselbe sein.
+    fn zeile(&mut self, y: i32, von: i32, ton: &impl Fn([i32; 3]) -> [i32; 3], ziel: &mut [u16]) {
+        let k = self.k;
+        self.knoten_aus(y, &|j| move |i| ton(k.weich_bei(j, i)));
+        self.malen(y, von, ziel);
+    }
+
+    /// Wie [`Reihen::zeile`] mit Glanz.
+    fn zeile_je(&mut self, y: i32, von: i32, ton: &Glanzton, ziel: &mut [u16]) {
+        self.knoten_je(y, ton);
+        self.malen(y, von, ziel);
+    }
+
+    /// Nur die Zahlen der Gruppen in der Zeile `y`, noch keine Punkte.
+    fn knoten_je(&mut self, y: i32, ton: &Glanzton) {
+        self.knoten_aus(y, &|j| ton.zeile(j));
+    }
+
+    /// Dasselbe; `farbe` nennt sie zu Zeile und dann Spalte des weichen Bilds.
+    fn knoten_aus<F: Fn(usize) -> [i32; 3]>(&mut self, y: i32, farbe: &impl Fn(usize) -> F) {
+        let k = self.k;
+        let p = k.lauf(y - k.y, k.h);
+        let (j, f) = ((p >> (k.stufe + 1)) as usize, (p & (k.teile() - 1)) << (3 - k.stufe));
+        let j1 = (j + 1).min(k.h - 1);
+        if self.da != Some((j, j1)) {
+            let rechnen = |ziel: &mut [Acht], j: usize| Self::knoten(ziel, self.ab, self.gruppen, k, farbe(j));
+            // (von oben nach unten: die untere wird zur oberen)
+            if self.da.is_some_and(|d| d.1 == j) {
+                core::mem::swap(&mut self.oben, &mut self.unten);
+            } else {
+                rechnen(&mut self.oben, j);
+            }
+            rechnen(&mut self.unten, j1);
+            self.da = Some((j, j1));
+        }
+        (VEKTOR.get().unwrap_or(&EINZELN).mitte)(&mut self.mitte, &self.oben, &self.unten, f as i16);
     }
 }
 
 /// Glas in Form einer Maske, z. B. einer grossen Ziffer: `form` = Deckung
 /// 0–15 je Punkt, zeilenweise, `b` × `h` ab (`x`, `y`).
+///
+/// Bei anderem Massstab ist `form` in Gerätepunkten (so liefert sie
+/// [`crate::glatt::maske`]), `b` × `h` ebenso, (`x`, `y`) logisch.
 pub fn maske(z: &mut Zeichner<'_>, (x, y, b, h): (i32, i32, i32, i32), form: &[u8], m: &Material, k: &Kulisse, lage: (i32, i32)) {
+    if !z.p.mass.eins() {
+        let (mass, lage) = (z.p.mass, lage_geraet(z, z.p.mass, lage));
+        return z.geraet(|g, l| maske(g, (l.x(x), l.y(y), b, h), form, &m.im_mass(mass), k, lage));
+    }
     let sicht = z.sichtbar(x, y, b, h);
     if sicht.leer() || form.len() < (b * h) as usize {
         return;
     }
     z.beruehrt = z.beruehrt.vereinigung(sicht);
-    let ton = kanaele(m.ton).map(|t| t * 16);
-    let saum = m.rand.max(10);
-    let stufen = randstufen(m, m.rand, saum);
+    let saum = m.rand.max(k.mass.laenge(10));
+    let rand = Glasrand::neu(k, m, (m.rand, saum), (x + lage.0, y + lage.1, b, h), false);
     // Abstand zum Rand (mal 5): zwei Durchgänge, schräg 7, gerade 5
     let (w, hh) = (b as usize + 2, h as usize + 2);
     let mut d = vec![0u16; w * hh];
@@ -632,21 +1051,19 @@ pub fn maske(z: &mut Zeichner<'_>, (x, y, b, h): (i32, i32, i32, i32), form: &[u
                 continue;
             }
             let p = (sx - z.ox + lage.0, sy - z.oy + lage.1);
-            let c = k.weich(p.0, p.1);
-            let t = (bei(u, v) / 5.0 - 0.5).max(0.0);
-            let f = if t >= saum as f32 - 1.0 {
-                getoent(c, &ton, m, m.deckung, glanz)
-            } else {
-                // Richtung nach aussen: dorthin wird der Abstand kleiner
-                // (über zwei Punkte gemessen, das glättet die Stufen)
-                let gx = bei(u - 2, v) - bei(u + 2, v) + bei(u - 1, v) - bei(u + 1, v);
-                let gy = bei(u, v - 2) - bei(u, v + 2) + bei(u, v - 1) - bei(u, v + 1);
-                let l = (gx * gx + gy * gy).sqrt();
-                let n = if l > 0.5 { (gx / l, gy / l) } else { (0.0, 0.0) };
-                let s = &stufen[((t * 4.0) as usize).min(stufen.len() - 1)];
-                saumpunkt(k, m, &saumstufe(m, s, n, licht_auf(n)), &ton, glanz, c, p)
-            };
-            let p = raster565(f[0], f[1], f[2], p.0, p.1);
+            let p = rand.maskenpunkt(
+                p,
+                (bei(u, v) / 5.0 - 0.5).max(0.0),
+                || {
+                    // Richtung nach aussen: dorthin wird der Abstand kleiner
+                    // (über zwei Punkte gemessen, das glättet die Stufen)
+                    let gx = bei(u - 2, v) - bei(u + 2, v) + bei(u - 1, v) - bei(u + 1, v);
+                    let gy = bei(u, v - 2) - bei(u, v + 2) + bei(u, v - 1) - bei(u, v + 1);
+                    let l = (gx * gx + gy * gy).sqrt();
+                    if l > 0.5 { (gx / l, gy / l) } else { (0.0, 0.0) }
+                },
+                glanz,
+            );
             let q = &mut z.p.px[sy as usize * z.p.w + sx as usize];
             *q = if deckung >= 15 { p } else { mischen565(*q, p, deckung * 32 / 15) };
         }
@@ -664,19 +1081,33 @@ pub fn flaeche(z: &mut Zeichner<'_>, l: (i32, i32, i32, i32), e: Ecken, m: &Mate
 /// Karten und Leisten der Programme verdrängen die Fensterrahmen nicht (am
 /// Board kostet ein Rahmen 60 ms, gemerkt 4).
 pub fn flaeche_teil(z: &mut Zeichner<'_>, l: (i32, i32, i32, i32), e: Ecken, m: &Material, k: &Kulisse, lage: (i32, i32), teil: (i32, i32, i32, i32)) {
+    if !z.p.mass.eins() {
+        let (mass, lage) = (z.p.mass, lage_geraet(z, z.p.mass, lage));
+        return z.geraet(|g, u| {
+            let (fl, t) = (u.kasten(l.0, l.1, l.2, l.3), u.kasten(l.0.saturating_add(teil.0), l.1.saturating_add(teil.1), teil.2, teil.3));
+            flaeche_teil(g, fl, ecken_im_mass(e, mass), &m.im_mass(mass), k, lage, (t.0 - fl.0, t.1 - fl.1, t.2, t.3));
+        });
+    }
     let Some(teil) = teil_im_umriss(l, teil) else { return };
     if !aus_stuecken(z, l, e, m, k, lage, teil) {
-        let clip = z.clip;
-        z.clip = z.sichtbar(l.0 + teil.0, l.1 + teil.1, teil.2, teil.3);
-        flaeche_rechnen(z, l, e, m, k, lage, false);
-        z.clip = clip;
+        // (das glatte Innere für sich: halb so viel Arbeit)
+        let loch = loch((l.2, l.3), e, m, k.mass, teil);
+        for r in ring(teil, loch) {
+            z.nur((l.0 + r.0, l.1 + r.1, r.2, r.3), |z| flaeche_rechnen(z, l, e, m, k, lage));
+        }
+        if let Some(loch) = loch {
+            z.beruehrt = z.beruehrt.vereinigung(z.sichtbar(l.0 + loch.0, l.1 + loch.1, loch.2, loch.3));
+            inneres_rechnen(z, l, m, k, lage, loch);
+        }
     }
 }
 
 /// Z95: fertige Glasflächen über dem Hintergrund des Desktops (Taskleiste,
 /// Seitenleisten, Karten, Widgets): Ihr gewölbter Rand ist teuer zu rechnen
 /// (Seitenleiste der Einstellungen am Board 38 ms), sieht an derselben Stelle
-/// aber immer gleich aus.
+/// aber immer gleich aus. Gemerkt wird nur er: Das Innere ist mit
+/// [`Reihen`] so schnell gerechnet wie aus dem PSRAM kopiert und machte aus
+/// 90 KB für einen Rahmen 250.
 struct Stueck {
     stand: u32,
     /// Lage auf dem Schirm, und welcher Teil davon
@@ -684,7 +1115,8 @@ struct Stueck {
     teil: (i32, i32, i32, i32),
     e: Ecken,
     m: Material,
-    px: Vec<u16>,
+    /// Kästen (Lage in der Fläche) mit ihren Punkten
+    kaesten: Vec<((i32, i32, i32, i32), Vec<u16>)>,
     zuletzt: u32,
 }
 
@@ -693,15 +1125,47 @@ impl Stueck {
     fn rahmen(&self) -> bool {
         self.teil != (0, 0, self.l.2, self.l.3)
     }
+
+    fn punkte(&self) -> usize {
+        self.kaesten.iter().map(|k| k.1.len()).sum()
+    }
+}
+
+/// Breite der Wölbung und des ganzen Saums einer Fläche `w` × `h`; weiter
+/// innen ist nichts mehr zu rechnen als weicher Untergrund.
+fn saumbreite(m: &Material, (w, h): (i32, i32), mass: Mass) -> (i32, i32) {
+    let rand = m.rand.min(w.min(h) / 2 - 1).max(0);
+    (rand, rand.max(if m.licht > 0 { mass.laenge(12) } else { 0 }).min(w / 2).min(h / 2))
+}
+
+/// Das glatte Innere einer Fläche `w` × `h` innerhalb von `teil`, wenn es
+/// sich lohnt, es wegzulassen.
+fn loch((w, h): (i32, i32), e: Ecken, m: &Material, mass: Mass, (tx, ty, tw, th): (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
+    let saum = saumbreite(m, (w, h), mass).1;
+    let b = saum.max(e.max());
+    let (x, y) = (b.max(tx), saum.max(ty));
+    let (lw, lh) = ((w - b).min(tx + tw) - x, (h - saum).min(ty + th) - y);
+    (lw >= 32 && lh > 0).then_some((x, y, lw, lh))
+}
+
+/// `teil` ohne `loch`: oben, links, rechts, unten.
+fn ring((tx, ty, tw, th): (i32, i32, i32, i32), loch: Option<(i32, i32, i32, i32)>) -> impl Iterator<Item = (i32, i32, i32, i32)> {
+    let (lx, ly, lw, lh) = loch.unwrap_or((tx, ty + th, tw, 0));
+    [(tx, ty, tw, ly - ty), (tx, ly, lx - tx, lh), (lx + lw, ly, tx + tw - lx - lw, lh), (tx, ly + lh, tw, ty + th - ly - lh)].into_iter().filter(|k| k.2 > 0 && k.3 > 0)
 }
 
 static STUECKE: Mutex<(u32, Vec<Stueck>)> = Mutex::new((0, Vec::new()));
-/// Höchstens so viele Punkte je Stück und zusammen.
-const STUECK_PUNKTE: usize = 100_000;
-const STUECKE_PUNKTE: usize = 220_000;
-/// Fensterrahmen für sich: zwei Grössen, je aktiv und inaktiv (640 × 48 und
-/// drei schmale Ränder: 37 000 Punkte).
-const RAHMEN_PUNKTE: usize = 150_000;
+/// Höchstens so viele Punkte je Stück und zusammen (bei Massstab 2 viermal
+/// so viele: 240 und 480 KB).
+const STUECK_PUNKTE: usize = 30_000;
+const STUECKE_PUNKTE: usize = 60_000;
+/// Fensterrahmen für sich: zwei Grössen, je aktiv und inaktiv (in voller
+/// Grösse 11 500 Punkte).
+const RAHMEN_PUNKTE: usize = 50_000;
+/// So viel vom System-Heap bleibt ausser dessen Reserve frei, wenn ein Stück
+/// dazukommt. Für ein Fenster muss das nicht reichen: Fehlt ihm Platz, weichen
+/// die Stücke ([`speicher_schaffen`]).
+const STUECK_LUFT: usize = 192 * 1024;
 
 /// Teile eines Rahmens reichen über den Umriss hinaus: nur, was darin liegt.
 fn teil_im_umriss(l: (i32, i32, i32, i32), t: (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
@@ -715,10 +1179,13 @@ fn teil_im_umriss(l: (i32, i32, i32, i32), t: (i32, i32, i32, i32)) -> Option<(i
 /// nicht ganz auf dem Schirm, anderer Untergrund).
 fn mit_stueck(l: (i32, i32, i32, i32), e: Ecken, m: &Material, k: &Kulisse, teil: (i32, i32, i32, i32), f: &mut dyn FnMut(&Stueck)) -> bool {
     let (_, _, w, h) = l;
-    let (tx, ty, tw, th) = teil;
-    let n = tw.max(0) as usize * th.max(0) as usize;
+    let kaesten = || ring(teil, loch((w, h), e, m, k.mass, teil));
+    let groesse = |k: (i32, i32, i32, i32)| (k.2 * k.3) as usize;
+    let n = if teil.2 > 0 && teil.3 > 0 && w >= 2 && h >= 2 { kaesten().map(groesse).sum() } else { 0 };
     let im_schirm = l.0 >= 0 && l.1 >= 0 && l.0 + w <= k.scharf.w as i32 && l.1 + h <= k.scharf.h as i32;
-    if k.stand == 0 || w < 2 || h < 2 || n == 0 || n > STUECK_PUNKTE || !im_schirm {
+    // (mehr Punkte je Fläche bei grösserem Massstab)
+    let gross = |n: usize| n * (k.mass.viertel() * k.mass.viertel()) as usize / 16;
+    if k.stand == 0 || n == 0 || n > gross(STUECK_PUNKTE) || !im_schirm {
         return false;
     }
     let rahmen = teil != (0, 0, w, h);
@@ -736,19 +1203,25 @@ fn mit_stueck(l: (i32, i32, i32, i32), e: Ecken, m: &Material, k: &Kulisse, teil
         if nehmen(&mut sperren(), f) {
             return true;
         }
-        if !crate::sys::system_platz_fuer(2 * n + 1024, 2 * n + 700 * 1024) {
+        let block = kaesten().map(groesse).max().unwrap_or(0);
+        if !crate::sys::system_platz_fuer(2 * block + 1024, 2 * n + STUECK_LUFT) {
             return false;
         }
-        let mut px = Vec::new();
-        if px.try_reserve_exact(n).is_err() {
-            return false;
-        }
-        px.resize(n, 0);
-        let mut p = Puffer { w: tw as usize, h: th as usize, px };
-        let mut zp = Zeichner::neu(&mut p);
-        (zp.ox, zp.oy) = (-tx, -ty);
         // ohne Sperre rechnen: niemand wartet darauf
-        flaeche_rechnen(&mut zp, (0, 0, w, h), e, m, k, (l.0, l.1), true);
+        let rand = Glasrand::neu(k, m, saumbreite(m, (w, h), k.mass), l, true);
+        let mut fertig = Vec::with_capacity(4);
+        for kasten in kaesten() {
+            let Some(mut px) = crate::alloc::platz_auf_zeit(groesse(kasten)) else { return false };
+            px.resize(groesse(kasten), 0);
+            let (von, bis) = spalten_uebernehmen(&sperren().1, l, e, m, k, kasten, &mut px);
+            let mut p = Puffer { w: kasten.2 as usize, h: kasten.3 as usize, px, mass: crate::mass::Mass::EINS };
+            for (x0, x1) in [(0, von), (bis, kasten.2)].into_iter().filter(|(a, b)| b > a) {
+                let mut zp = Zeichner::neu(&mut p);
+                (zp.ox, zp.oy, zp.clip.x0, zp.clip.x1) = (-kasten.0, -kasten.1, x0, x1);
+                zp.streifen(kasten, RAND_AB, &|z| rand.malen(z, (0, 0, w, h), e, (l.0, l.1), true));
+            }
+            fertig.push((kasten, p.px));
+        }
         let mut g = sperren();
         // (kam jemand zuvor, gilt seines)
         if nehmen(&mut g, f) {
@@ -758,8 +1231,8 @@ fn mit_stueck(l: (i32, i32, i32, i32), e: Ecken, m: &Material, k: &Kulisse, teil
         // Platz schaffen: veraltete zuerst, dann das am längsten
         // nicht gebrauchte derselben Art
         v.retain(|s| s.stand == k.stand);
-        let grenze = if rahmen { RAHMEN_PUNKTE } else { STUECKE_PUNKTE };
-        while v.iter().filter(|s| s.rahmen() == rahmen).map(|s| s.px.len()).sum::<usize>() + n > grenze {
+        let grenze = gross(if rahmen { RAHMEN_PUNKTE } else { STUECKE_PUNKTE });
+        while v.iter().filter(|s| s.rahmen() == rahmen).map(Stueck::punkte).sum::<usize>() + n > grenze {
             let art = v.iter().enumerate().filter(|(_, s)| s.rahmen() == rahmen);
             // (der Rahmen über die ganze Breite geht zuletzt: ihn brauchen die
             // meisten Programme, und er kostet am meisten)
@@ -767,418 +1240,539 @@ fn mit_stueck(l: (i32, i32, i32, i32), e: Ecken, m: &Material, k: &Kulisse, teil
             let Some(alt) = art.max_by_key(|(_, s)| (!voll(s), zaehler.wrapping_sub(s.zuletzt))).map(|(i, _)| i) else { break };
             v.swap_remove(alt);
         }
-        let neu = Stueck { stand: k.stand, l, teil, e, m: *m, px: p.px, zuletzt: *zaehler };
+        let neu = Stueck { stand: k.stand, l, teil, e, m: *m, kaesten: fertig, zuletzt: *zaehler };
         f(&neu);
         v.push(neu);
         true
     })
 }
 
+/// Liegt in `v` eine gleich hohe Fläche an derselben Stelle, nur anders breit
+/// (die Taskleiste, als noch ein Programm weniger lief)? Bis kurz vor dem
+/// rechten Ende der schmaleren sieht sie gleich aus: diese Spalten von
+/// `kasten` nach `px`. Liefert, welche es sind (von, bis; gleich: keine).
+fn spalten_uebernehmen(v: &[Stueck], l: (i32, i32, i32, i32), e: Ecken, m: &Material, k: &Kulisse, (kx, ky, kw, kh): (i32, i32, i32, i32), px: &mut [u16]) -> (i32, i32) {
+    let saum = |w: i32| saumbreite(m, (w, l.3), k.mass);
+    let ende = saum(l.2).1.max(e.max());
+    let mut beste: Option<(i32, i32, &(i32, i32, i32, i32), &[u16])> = None;
+    for s in v {
+        let (schmal, breit) = (l.2.min(s.l.2), l.2.max(s.l.2));
+        // (am Rand des Schirms mittelt [`Glasrand`] das gebrochene Bild nicht)
+        if l.0 < 1 || l.0 + breit >= k.scharf.w as i32 {
+            continue;
+        }
+        if (s.l.0, s.l.1, s.l.3) != (l.0, l.1, l.3) || s.stand != k.stand || s.e != e || s.m != *m || saum(s.l.2) != saum(l.2) || schmal < 2 * ende {
+            continue;
+        }
+        for (o, q) in s.kaesten.iter().filter(|(o, _)| o.1 <= ky && o.1 + o.3 >= ky + kh) {
+            let (von, bis) = (o.0.max(kx), (o.0 + o.2).min(kx + kw).min(schmal - ende));
+            if bis - von > beste.map_or(0, |b| b.1 - b.0) {
+                beste = Some((von, bis, o, q));
+            }
+        }
+    }
+    let Some((von, bis, o, q)) = beste else { return (0, 0) };
+    for (zeile, y) in px.chunks_exact_mut(kw as usize).zip(ky..) {
+        let q = &q[((y - o.1) * o.2) as usize..][(von - o.0) as usize..(bis - o.0) as usize];
+        zeile[(von - kx) as usize..(bis - kx) as usize].copy_from_slice(q);
+    }
+    (von - kx, bis - kx)
+}
+
 /// Stück vorrechnen, ohne es zu zeichnen; `true`, wenn es jetzt da ist.
-pub(crate) fn stueck_bereiten(l: (i32, i32, i32, i32), e: Ecken, m: &Material, k: &Kulisse, teil: (i32, i32, i32, i32)) -> bool {
+///
+/// `l` = Fläche in einem Fenster, das bei `fenster` liegt.
+pub(crate) fn stueck_bereiten(fenster: (i32, i32), l: (i32, i32, i32, i32), e: Ecken, m: &Material, k: &Kulisse, teil: (i32, i32, i32, i32)) -> bool {
+    let u = Lage { mass: k.mass, ox: 0, oy: 0 };
+    let t = u.kasten(l.0 + teil.0, l.1 + teil.1, teil.2, teil.3);
+    let l = u.kasten(l.0, l.1, l.2, l.3);
+    let (e, m, teil) = (ecken_im_mass(e, k.mass), &m.im_mass(k.mass), (t.0 - l.0, t.1 - l.1, t.2, t.3));
+    let l = (l.0 + k.mass.kante(fenster.0), l.1 + k.mass.kante(fenster.1), l.2, l.3);
     teil_im_umriss(l, teil).is_none_or(|teil| mit_stueck(l, e, m, k, teil, &mut |_| ()))
 }
 
-/// Fläche aus dem Speicher setzen (beim ersten Mal hineinrechnen); false:
-/// selbst rechnen.
+/// Fläche aus dem Speicher setzen (beim ersten Mal hineinrechnen), ihr
+/// Inneres rechnen; false: selbst rechnen.
 fn aus_stuecken(z: &mut Zeichner<'_>, (x, y, w, h): (i32, i32, i32, i32), e: Ecken, m: &Material, k: &Kulisse, lage: (i32, i32), teil: (i32, i32, i32, i32)) -> bool {
-    let (tx, ty, tw, th) = teil;
-    let sicht = z.sichtbar(x + tx, y + ty, tw, th);
+    let sicht = z.sichtbar(x + teil.0, y + teil.1, teil.2, teil.3);
     if sicht.leer() {
         return false;
     }
-    mit_stueck((x + lage.0, y + lage.1, w, h), e, m, k, teil, &mut |s| {
+    let da = mit_stueck((x + lage.0, y + lage.1, w, h), e, m, k, teil, &mut |s| {
         z.beruehrt = z.beruehrt.vereinigung(sicht);
-        let (u0, u1) = (sicht.x0 - z.ox - x, sicht.x1 - z.ox - x);
-        let e_max = e.max();
-        for v in sicht.y0 - z.oy - y..sicht.y1 - z.oy - y {
-            let q = &s.px[((v - ty) * tw) as usize..((v - ty + 1) * tw) as usize];
-            let ziel = (y + v + z.oy) as usize * z.p.w;
-            let ab = |u: i32| (ziel as i32 + x + z.ox + u) as usize;
-            let dy = v.min(h - 1 - v);
-            // Ecken weich über das, was darunter liegt; dazwischen am Stück
-            let rund = if dy < e_max { e_max.min(w / 2) } else { 0 };
-            let (m0, m1) = (rund.max(u0).min(u1), (w - rund).min(u1).max(rund.max(u0).min(u1)));
-            z.p.px[ab(m0)..ab(m1)].copy_from_slice(&q[(m0 - tx) as usize..(m1 - tx) as usize]);
-            for u in (u0..m0).chain(m1..u1) {
-                let r = match (u < w / 2, v < h / 2) {
-                    (true, true) => e.ol,
-                    (false, true) => e.or,
-                    (false, false) => e.ur,
-                    (true, false) => e.ul,
-                };
-                let dx = u.min(w - 1 - u);
-                let deckung = if dx < r && dy < r { eckendeckung(dx, dy, r) } else { 32 };
-                if deckung > 0 {
-                    let (p, c) = (&mut z.p.px[ab(u)], q[(u - tx) as usize]);
-                    *p = if deckung >= 32 { c } else { mischen565(*p, c, deckung) };
-                }
+        for ((kx, ky, kw, kh), px) in &s.kaesten {
+            let s = z.sichtbar(x + kx, y + ky, *kw, *kh).schnitt(sicht);
+            if s.leer() {
+                continue;
+            }
+            let (u0, u1) = (s.x0 - z.ox - x, s.x1 - z.ox - x);
+            for v in s.y0 - z.oy - y..s.y1 - z.oy - y {
+                let q = &px[((v - ky) * kw) as usize..((v - ky + 1) * kw) as usize];
+                let ab = ((y + v + z.oy) * z.p.w as i32 + x + z.ox) as usize;
+                stueckzeile(&mut z.p.px[(ab as i32 + u0) as usize..(ab as i32 + u1) as usize], &q[(u0 - kx) as usize..(u1 - kx) as usize], (u0, v), (w, h), e);
             }
         }
-    })
+    });
+    if da && let Some(loch) = loch((w, h), e, m, k.mass, teil) {
+        inneres_rechnen(z, (x, y, w, h), m, k, lage, loch);
+    }
+    da
 }
 
-/// `nur_farbe`: Ecken nicht weich mischen (für [`Stueck`], das mischt selbst).
-fn flaeche_rechnen(z: &mut Zeichner<'_>, (x, y, w, h): (i32, i32, i32, i32), e: Ecken, m: &Material, k: &Kulisse, lage: (i32, i32), nur_farbe: bool) {
-    let sicht = z.sichtbar(x, y, w, h);
-    if sicht.leer() || w < 2 || h < 2 {
-        return;
+/// Fertige Punkte `q` einer Fläche `w` × `h` ab ihrem Punkt (`u0`, `v`)
+/// setzen, die Ecken weich über das, was darunter liegt.
+fn stueckzeile(ziel: &mut [u16], q: &[u16], (u0, v): (i32, i32), (w, h): (i32, i32), e: Ecken) {
+    let u1 = u0 + q.len() as i32;
+    let dy = v.min(h - 1 - v);
+    let (rl, rr) = if v < h / 2 { (e.ol, e.or) } else { (e.ul, e.ur) };
+    // links und rechts: davor deckt die Ecke nichts, dahinter alles
+    let ((l0, l1), (r0, r1)) = (crate::grafik::eckensaum(dy, rl), crate::grafik::eckensaum(dy, rr));
+    let (l1, r1) = (l1.min(w / 2), r1.min(w - w / 2));
+    let (m0, m1) = (l1.clamp(u0, u1), (w - r1).clamp(u0, u1));
+    ziel[(m0 - u0) as usize..(m1 - u0) as usize].copy_from_slice(&q[(m0 - u0) as usize..(m1 - u0) as usize]);
+    for (ab, bis, r) in [(l0.max(u0), m0, rl), (m1, (w - r0).min(u1), rr)] {
+        for u in ab..bis {
+            let deckung = eckendeckung(u.min(w - 1 - u), dy, r);
+            if deckung > 0 {
+                let (p, c) = (&mut ziel[(u - u0) as usize], q[(u - u0) as usize]);
+                *p = if deckung >= 32 { c } else { mischen565(*p, c, deckung) };
+            }
+        }
     }
-    z.beruehrt = z.beruehrt.vereinigung(sicht);
-    let ton = kanaele(m.ton).map(|t| t * 16);
-    let rand = m.rand.min(w.min(h) / 2 - 1).max(0);
-    // weiter innen ist nichts mehr zu rechnen als weicher Untergrund
-    let saum = rand.max(if m.licht > 0 { 12 } else { 0 }).min(w / 2).min(h / 2);
-    let stufen = randstufen(m, rand, saum);
-    // gerade Kanten: links, rechts, oben, unten
-    let gerade = [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)].map(|n| (n, licht_auf(n)));
-    // Stufe im Abstand `d` von der geraden Kante `i`; weiter innen als der
-    // Saum gilt die letzte (nur Untergrund)
-    let stufe_bei = |i: usize, d: i32| saumstufe(m, &stufen[(d * 4 + 2).min(stufen.len() as i32 - 1) as usize], gerade[i].0, gerade[i].1);
-    let seiten: [Vec<Saumstufe>; 2] = [0, 1].map(|i| (0..saum.max(e.max())).map(|d| stufe_bei(i, d)).collect());
-    let glanz_bei = |v: i32| {
-        let a = (1.0 - v as f32 / (h as f32 * 0.55)).max(0.0);
-        (a * a * m.glanz as f32) as i32
-    };
-    let (u0, u1) = (sicht.x0 - z.ox - x, sicht.x1 - z.ox - x);
-    let mut spalten: Vec<[i32; 3]> = Vec::with_capacity(w as usize / V + 3);
-    let mut reihe: Vec<Knoten> = Vec::with_capacity(w as usize / V + 3);
-    let e_max = e.max();
-    // Ein Punkt am Rand oder in einer Ecke: `c` = weicher Untergrund dort,
-    // `ziel` = Index der Spalte 0 (bei einem Teilstück links vom Puffer)
-    let rand = |z: &mut Zeichner<'_>, u: i32, v: i32, ziel: i32, c: [i32; 3], (sx0, sy): (i32, i32), glanz: i32| {
-        let (dx, dy) = (u.min(w - 1 - u), v.min(h - 1 - v));
-        let ecke = dx < e_max && dy < e_max;
-        // Abstand zur Kante, Richtung nach aussen, Licht darauf
-        let r = if !ecke {
-            0
-        } else {
-            match (u < w / 2, v < h / 2) {
-                (true, true) => e.ol,
-                (false, true) => e.or,
-                (false, false) => e.ur,
-                (true, false) => e.ul,
-            }
-        };
-        let mut deckung = 32;
-        let ecke_hier;
-        let s = if dx < r && dy < r {
-            deckung = eckendeckung(dx, dy, r);
-            if deckung == 0 {
-                return;
-            }
-            let (ax, ay) = ((r - dx) as f32 - 0.5, (r - dy) as f32 - 0.5);
-            let l = (ax * ax + ay * ay).sqrt().max(0.001);
-            let n = (if u < w / 2 { -ax } else { ax } / l, if v < h / 2 { -ay } else { ay } / l);
-            let abstand = (r as f32 - l).max(0.0);
-            ecke_hier = saumstufe(m, &stufen[((abstand * 4.0) as usize).min(stufen.len() - 1)], n, licht_auf(n));
-            &ecke_hier
-        } else if dx < dy {
-            match seiten[usize::from(u >= w / 2)].get(dx as usize) {
-                Some(s) => s,
-                None => {
-                    ecke_hier = stufe_bei(usize::from(u >= w / 2), dx);
-                    &ecke_hier
-                }
-            }
-        } else {
-            ecke_hier = stufe_bei(2 + usize::from(v >= h / 2), dy);
-            &ecke_hier
-        };
-        let f = saumpunkt(k, m, s, &ton, glanz, c, (sx0 + u, sy));
-        let p = raster565(f[0], f[1], f[2], sx0 + u, sy);
-        let q = &mut z.p.px[(ziel + u) as usize];
-        *q = if deckung >= 32 || nur_farbe { p } else { mischen565(*q, p, deckung) };
-    };
-    // Das Innere der Fenster liegt fertig da (Z95)
-    let tief = saum.max(e_max);
-    let kern = Clip { x0: x + z.ox + tief, y0: y + z.oy + saum, x1: x + z.ox + w - tief, y1: y + z.oy + h - saum }.schnitt(sicht);
-    let fertig = !kern.leer() && aus_grundbild(&mut z.p, kern, (lage.0 - z.ox, lage.1 - z.oy), m, k);
-    for v in sicht.y0 - z.oy - y..sicht.y1 - z.oy - y {
-        let glanz = glanz_bei(v);
-        let sy = y + v + lage.1;
-        let sx0 = x + lage.0;
-        if fertig && v >= saum && v < h - saum {
-            // nur die Seiten bis zum fertigen Teil
-            for (a, b) in [(u0, tief.min(u1)), ((w - tief).max(u0).max(tief.min(u1)), u1)] {
-                if b > a {
-                    k.zeile(sx0 + a, sy, b - a, &mut spalten);
-                    let ziel = (y + v + z.oy) * z.p.w as i32 + x + z.ox;
-                    for u in a..b {
-                        let c = k.in_zeile(&spalten, sx0 + a, sx0 + u);
-                        rand(z, u, v, ziel, c, (sx0, sy), glanz);
-                    }
-                }
-            }
-            continue;
+}
+
+/// Glanz in der Zeile `v` einer Fläche der Höhe `h`.
+fn glanz_bei(m: &Material, v: i32, h: i32) -> i32 {
+    let a = (1.0 - v as f32 / (h as f32 * 0.55)).max(0.0);
+    (a * a * m.glanz as f32) as i32
+}
+
+/// Tönung mit `deckung` für [`Reihen::zeile_je`] in einer Fläche, die in der
+/// Bildschirmzeile `oben` beginnt und `h` hoch ist. Der Glanz gilt je Zeile
+/// des weichen Bilds, dazwischen läuft er gerade: So entstehen die Farben nur
+/// in jeder vierten bzw. achten Zeile neu, nicht in jeder.
+fn toenen<'a>(k: &'a Kulisse, m: &Material, deckung: i32, oben: i32, h: i32) -> Glanzton<'a> {
+    Glanzton { k, m: *m, ton: Ton::neu(m, deckung), oben, h }
+}
+
+struct Glanzton<'a> {
+    k: &'a Kulisse,
+    m: Material,
+    ton: Ton,
+    oben: i32,
+    h: i32,
+}
+
+impl Glanzton<'_> {
+    /// Farbe je Spalte in der Zeile `j` des weichen Bilds.
+    #[inline(always)]
+    fn zeile(&self, j: usize) -> impl Fn(usize) -> [i32; 3] {
+        let (k, m) = (self.k, &self.m);
+        let v = k.y + (j << k.stufe) as i32 + (1 << k.stufe >> 1) - self.oben;
+        let glanz = Dazu::neu((0xFFFFFF, if m.glanz == 0 { 0 } else { glanz_bei(m, v.max(0), self.h) }));
+        move |i| glanz.auf(self.ton.toenen(k.weich_bei(j, i)))
+    }
+}
+
+/// Ab so vielen Punkten rechnen beide Kerne am Rand oder am Inneren.
+const RAND_AB: i32 = 6_000;
+const INNEN_AB: i32 = 24_000;
+
+/// Die ganze Fläche `l`, ohne Zwischenspeicher.
+fn flaeche_rechnen(z: &mut Zeichner<'_>, l: (i32, i32, i32, i32), e: Ecken, m: &Material, k: &Kulisse, lage: (i32, i32)) {
+    if !z.sichtbar(l.0, l.1, l.2, l.3).leer() {
+        let schirm = (l.0 + lage.0, l.1 + lage.1, l.2, l.3);
+        let rand = Glasrand::neu(k, m, saumbreite(m, (l.2, l.3), k.mass), schirm, true);
+        z.streifen(l, RAND_AB, &|z| rand.malen(z, l, e, lage, false));
+    }
+}
+
+/// Das glatte Innere `loch` (siehe [`loch`]) einer Fläche, Punkt für Punkt
+/// wie [`flaeche_rechnen`].
+fn inneres_rechnen(z: &mut Zeichner<'_>, (x, y, _, h): (i32, i32, i32, i32), m: &Material, k: &Kulisse, lage: (i32, i32), loch: (i32, i32, i32, i32)) {
+    z.streifen((x + loch.0, y + loch.1, loch.2, loch.3), INNEN_AB, &|z| {
+        let s = z.clip;
+        if s.leer() {
+            return;
         }
-        k.zeile(sx0 + u0, sy, u1 - u0, &mut spalten);
-        let ziel = (y + v + z.oy) * z.p.w as i32 + x + z.ox;
-        let mitte = v >= saum && v < h - saum;
-        // innen: nur getönter Untergrund, am Stück
-        let innen_ab = saum.max(if v.min(h - 1 - v) < e_max { e_max } else { 0 });
-        let (m0, m1) = if mitte { (innen_ab.max(u0), (w - innen_ab).min(u1)) } else { (u1, u1) };
-        if m1 > m0 {
-            reihe.clear();
-            reihe.extend(spalten.iter().map(|c| knoten(getoent16(c.map(|v| v * 2), &ton, m, m.deckung, glanz))));
-            let a = (ziel + m0) as usize;
-            weiche_zeile(&mut z.p.px[a..a + (m1 - m0) as usize], &reihe, k, sx0 + u0, sx0 + m0, sy);
+        let (sx, n) = (s.x0 - z.ox + lage.0, s.x1 - s.x0);
+        let ton = toenen(k, m, m.deckung, y + lage.1, h);
+        let mut r = Reihen::neu(k, sx, n);
+        for yy in s.y0..s.y1 {
+            r.zeile_je(yy - z.oy + lage.1, 0, &ton, &mut z.p.px[yy as usize * z.p.w + s.x0 as usize..][..n as usize]);
         }
-        // oben und unten: die Reihe zwischen den Ecken am Stück
-        let (m0, m1) = if mitte {
-            (m0, m1)
-        } else {
-            let dy = v.min(h - 1 - v);
-            let ab = dy.max(if dy < e_max { e_max } else { 0 });
-            let (m0, m1) = (ab.max(u0), (w - ab).min(u1));
-            if m1 > m0 {
-                let a = (ziel + m0) as usize;
-                let s = stufe_bei(2 + usize::from(v >= h / 2), dy);
-                saumzeile(&mut z.p.px[a..a + (m1 - m0) as usize], k, m, &s, &ton, glanz, &spalten, &mut reihe, sx0 + u0, (sx0 + m0, sy));
-            }
-            (m0, m1)
-        };
-        for u in (u0..m0.min(u1)).chain(m1.max(u0).max(m0.min(u1))..u1) {
-            let c = k.in_zeile(&spalten, sx0 + u0, sx0 + u);
-            rand(z, u, v, ziel, c, (sx0, sy), glanz);
+    });
+}
+
+/// Tönung mitten in einer Glasfläche aus `m`, darüber `dazu` (Farbe,
+/// Deckung), für [`Reihen::zeile`].
+fn grundton(m: &Material, dazu: (u32, i32)) -> impl Fn([i32; 3]) -> [i32; 3] + use<> {
+    let (ton, dazu) = (Ton::neu(m, m.deckung), Dazu::neu(dazu));
+    move |c| dazu.auf(ton.toenen(c))
+}
+
+/// H6: Das Glas der Fenster, wie [`crate::fenster::grund_malen`] es füllt, an
+/// jeder Stelle des Displays. Nur hierüber kommt eine Rollfläche
+/// ([`crate::rollflaeche`]) an ihren Grund.
+pub(crate) struct Fensterglas {
+    k: std::sync::Arc<Kulisse>,
+    m: Material,
+    /// [`Fensterglas::vorrechnen`]
+    toene: Vec<[i16; 3]>,
+}
+
+impl PartialEq for Fensterglas {
+    fn eq(&self, g: &Fensterglas) -> bool {
+        std::sync::Arc::ptr_eq(&self.k, &g.k) && self.m == g.m
+    }
+}
+
+impl Fensterglas {
+    /// None: Fenster haben gerade eine feste Farbe.
+    pub(crate) fn jetzt() -> Option<Fensterglas> {
+        let m = crate::thema::klarheit(&crate::thema::farben().fenster)?;
+        let k = desktop_teilen()?;
+        Some(Fensterglas { k, m, toene: Vec::new() })
+    }
+
+    /// Ist es genau dieses Material vor genau dieser Kulisse?
+    pub(crate) fn zeigt(&self, k: &Kulisse, m: &Material) -> bool {
+        core::ptr::eq(&*self.k, k) && self.m == *m
+    }
+
+    /// Alles tönen, was sich tönen lässt: Danach kosten auch kurze Stücke
+    /// kaum mehr als ihre Punkte (rund 90 KB; ohne geht es auch).
+    pub(crate) fn vorrechnen(&mut self) {
+        let mut v = Vec::new();
+        if self.toene.is_empty() && v.try_reserve_exact(self.k.weich.len()).is_ok() {
+            let ton = grundton(&self.m, (0, 0));
+            v.extend(self.k.weich.iter().map(|c| ton(c.map(|v| i32::from(v) * 16)).map(|v| v as i16)));
+            self.toene = v;
         }
+    }
+
+    /// Für Zeilen zu `n` Gerätepunkten ab dem Punkt `x` des Displays.
+    pub(crate) fn reihen(&self, x: i32, n: usize) -> Fensterreihen<'_> {
+        let ton = self.toene.is_empty().then(|| Box::new(grundton(&self.m, (0, 0))) as Box<dyn Fn([i32; 3]) -> [i32; 3]>);
+        Fensterreihen { r: Reihen::neu(&self.k, x, n as i32), g: self, ton }
+    }
+}
+
+pub(crate) struct Fensterreihen<'a> {
+    r: Reihen<'a>,
+    g: &'a Fensterglas,
+    /// ohne [`Fensterglas::vorrechnen`]
+    ton: Option<Box<dyn Fn([i32; 3]) -> [i32; 3]>>,
+}
+
+impl Fensterreihen<'_> {
+    /// Zeile `y` des Displays, `von` Punkte weiter rechts, nach `ziel`.
+    pub(crate) fn zeile(&mut self, y: i32, von: usize, ziel: &mut [u16]) {
+        if let Some(ton) = &self.ton {
+            return self.r.zeile(y, von as i32, ton, ziel);
+        }
+        let (toene, w) = (&self.g.toene, self.g.k.w);
+        self.r.knoten_aus(y, &|j| move |i| toene[j * w + i].map(i32::from));
+        self.r.malen(y, von as i32, ziel);
     }
 }
 
 /// Rechteck mitten in einer Glasfläche (ohne Rand): weicher Untergrund,
 /// getönt mit `m`, darüber `dazu` (Farbe, Deckung). Für den Grund der Fenster.
 pub fn innen(z: &mut Zeichner<'_>, (x, y, w, h): (i32, i32, i32, i32), m: &Material, dazu: (u32, i32), k: &Kulisse, lage: (i32, i32)) {
+    if !z.p.mass.eins() {
+        let lage = lage_geraet(z, z.p.mass, lage);
+        return z.geraet(|g, l| innen(g, l.kasten(x, y, w, h), m, dazu, k, lage));
+    }
     let s = z.sichtbar(x, y, w, h);
     if s.leer() {
         return;
     }
     z.beruehrt = z.beruehrt.vereinigung(s);
-    if dazu.1 == 0 && aus_grundbild(&mut z.p, s, (lage.0 - z.ox, lage.1 - z.oy), m, k) {
+    // (oben steht vielleicht schon alles)
+    let da = if dazu == (0, 0) { crate::glasbild::hinein(z, s, m, k, lage) } else { 0 };
+    let ab = s.y0 + da as i32 - z.oy;
+    if da as i32 == s.y1 - s.y0 {
         return;
     }
-    let (sx, n) = (s.x0 - z.ox + lage.0, s.x1 - s.x0);
-    let mut reihe: Vec<Knoten> = Vec::with_capacity(n as usize / V + 3);
-    let mut spalten: Vec<[i32; 3]> = Vec::with_capacity(n as usize / V + 3);
-    for yy in s.y0..s.y1 {
-        let sy = yy - z.oy + lage.1;
-        k.zeile(sx, sy, n, &mut spalten);
-        grundreihe(&spalten, m, dazu, &mut reihe);
-        let zeile = &mut z.p.px[yy as usize * z.p.w + s.x0 as usize..][..n as usize];
-        weiche_zeile(zeile, &reihe, k, sx, sx, sy);
-    }
-}
-
-/// Z95: Das Glas der Fenster (ohne Rand) hängt nur von der Stelle auf dem
-/// Schirm ab, nicht vom Fenster. Hier liegt es fertig gerechnet für den ganzen
-/// Schirm; Zeilen entstehen beim ersten Gebrauch. Ein Fenster neu zu füllen
-/// heisst dann kopieren: am Board rund 5 statt 47 ms.
-struct Grundbild {
-    stand: u32,
-    m: Material,
-    b: usize,
-    px: Vec<u16>,
-    /// Zeile schon gerechnet?
-    da: Vec<bool>,
-}
-
-static GRUNDBILD: Mutex<Option<Grundbild>> = Mutex::new(None);
-
-impl Grundbild {
-    fn neu(k: &Kulisse, m: &Material) -> Option<Grundbild> {
-        let (b, h) = (k.scharf.w, k.scharf.h);
-        let n = b * h;
-        // nur mit reichlich Platz (es ist ein Zwischenspeicher)
-        if !crate::sys::system_platz_fuer(2 * n + 1024, 2 * n + 900 * 1024) {
-            return None;
+    let (y, h) = if da > 0 { (ab, y + h - ab) } else { (y, h) };
+    z.streifen((x, y, w, h), INNEN_AB, &|z| {
+        let s = z.clip;
+        let (sx, n) = (s.x0 - z.ox + lage.0, s.x1 - s.x0);
+        let farbe = grundton(m, dazu);
+        let mut r = Reihen::neu(k, sx, n);
+        for yy in s.y0..s.y1 {
+            let zeile = &mut z.p.px[yy as usize * z.p.w + s.x0 as usize..][..n as usize];
+            r.zeile(yy - z.oy + lage.1, 0, &farbe, zeile);
         }
-        let mut px = Vec::new();
-        px.try_reserve_exact(n).ok()?;
-        px.resize(n, 0);
-        Some(Grundbild { stand: k.stand, m: *m, b, px, da: vec![false; h] })
-    }
-
-    fn zeile(&mut self, k: &Kulisse, sy: usize) -> &[u16] {
-        let von = sy * self.b;
-        if !core::mem::replace(&mut self.da[sy], true) {
-            let (mut reihe, mut spalten) = (Vec::with_capacity(self.b / V + 3), Vec::with_capacity(self.b / V + 3));
-            k.zeile(0, sy as i32, self.b as i32, &mut spalten);
-            grundreihe(&spalten, &self.m, (0, 0), &mut reihe);
-            weiche_zeile(&mut self.px[von..von + self.b], &reihe, k, 0, 0, sy as i32);
-        }
-        &self.px[von..von + self.b]
-    }
-}
-
-/// Z95: fertiges Bild eines ganzen Fensters (Startmenü) mit einer Kennung,
-/// die für alles steht, was darin zu sehen ist.
-static MERKBILD: Mutex<Option<(u64, Vec<u16>)>> = Mutex::new(None);
-
-/// Puffer des Zeichners unter `kennung` merken (nur mit reichlich Platz).
-pub fn merkbild_setzen(z: &Zeichner<'_>, kennung: u64) {
-    let n = z.p.px.len();
-    crate::kern_abschnitt(|| {
-        let mut m = MERKBILD.lock().unwrap_or_else(|e| e.into_inner());
-        let mut px = m.take().map(|m| m.1).filter(|v| v.len() == n).unwrap_or_default();
-        if px.is_empty() {
-            if !merkbild_platz(n) || px.try_reserve_exact(n).is_err() {
-                return;
-            }
-            px.resize(n, 0);
-        }
-        px.copy_from_slice(&z.p.px);
-        *m = Some((kennung, px));
     });
 }
 
-/// Das gemerkte Bild in den ganzen Puffer setzen; false, wenn es ein anderes
+/// Wofür ein Bild vorgezeichnet wird.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Fuer {
+    #[default]
+    Menue,
+    /// Grund der Übersicht: Er hängt nur vom Aussehen ab
+    Uebersicht,
+}
+
+/// Z95: fertiges Bild eines ganzen Fensters (Startmenü).
+struct Merkbild {
+    zu: Merkmal,
+    px: Vec<u16>,
+}
+
+/// Wozu ein gemerktes Bild passt.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Merkmal {
+    pub fuer: Fuer,
+    /// steht für alles, was darin zu sehen ist ([`kennung`]); 0 = halbes Bild
+    pub kennung: u64,
+    /// dasselbe ohne die Punkte unter dem Glas: eigener Inhalt und die Lage
+    /// der Fenster darunter ([`umstand`])
+    pub umstand: u64,
+    /// so viel hatte sich dort bis dahin geändert ([`umstand`])
+    pub stand: u32,
+}
+
+static MERKBILDER: [Mutex<Option<Merkbild>>; 2] = [const { Mutex::new(None) }; 2];
+
+fn merkbild(fuer: Fuer) -> std::sync::MutexGuard<'static, Option<Merkbild>> {
+    MERKBILDER[fuer as usize].lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Merkmal {
+    /// Für ein Bild, dem gleich ist, was unter ihm liegt.
+    pub fn fest(fuer: Fuer, dazu: &str) -> Merkmal {
+        let [a, b] = reihe(&mut dazu.bytes().map(u32::from));
+        let kennung = (u64::from(a) << 32 | u64::from(b)).max(1);
+        Merkmal { fuer, kennung, umstand: kennung, stand: 0 }
+    }
+}
+/// Bereich, den ein gemerktes Bild oben links deckt (Breite, Höhe), und wie
+/// oft sich darin etwas geändert hat.
+static MERK_BEREICH: AtomicU32 = AtomicU32::new(0);
+static MERK_STAND: AtomicU32 = AtomicU32::new(0);
+
+/// Auf dem Schirm hat sich `c` geändert (None: vielleicht überall).
+pub(crate) fn merk_geaendert(c: Option<Clip>) {
+    let b = MERK_BEREICH.load(Relaxed);
+    if b != 0 && c.is_none_or(|c| !c.schnitt(Clip { x0: 0, y0: 0, x1: (b >> 16) as i32, y1: (b & 0xFFFF) as i32 }).leer()) {
+        MERK_STAND.fetch_add(1, Relaxed);
+    }
+}
+
+/// Unter welchen Umständen ein Bild (`w` × `h`, oben links) mit dem Inhalt
+/// `dazu` jetzt entsteht: Fingerabdruck davon und der Fenster, die dort
+/// liegen, und ein Zähler für alles, was sich dort ändert. Kostet fast nichts;
+/// die Punkte selbst abzuholen und durchzurechnen am Board 60 ms.
+pub fn umstand(dazu: &str, (w, h): (i32, i32)) -> (u64, u32) {
+    MERK_BEREICH.store((w as u32) << 16 | h as u32, Relaxed);
+    let eigen = crate::prozess::eigene_tid();
+    let stand = MERK_STAND.load(Relaxed);
+    let bereich = Clip { x0: 0, y0: 0, x1: w, y1: h };
+    let [a, b] = crate::kern_abschnitt(|| {
+        crate::fenster::mit_welt(|welt| {
+            let da = welt.stapel.iter().filter_map(|&s| {
+                let fz = welt.slots[s].as_ref()?;
+                let f = fz.fenster.as_ref()?;
+                let r = Clip { x0: f.x, y0: f.y, x1: f.x + f.w, y1: f.y + f.h };
+                (Some(fz.tid) != eigen && !f.minimiert && !r.schnitt(bereich).leer()).then_some([fz.tid, f.x as u32, f.y as u32, f.w as u32, f.h as u32])
+            });
+            reihe(&mut dazu.bytes().map(u32::from).chain(da.flatten()))
+        })
+    });
+    ((u64::from(a) << 32 | u64::from(b)).max(1), stand)
+}
+
+/// Puffer des Zeichners unter `kennung` merken (nur mit reichlich Platz).
+pub fn merkbild_setzen(z: &Zeichner<'_>, zu: Merkmal) {
+    let n = z.p.px.len();
+    crate::kern_abschnitt(|| {
+        let mut m = merkbild(zu.fuer);
+        let mut px = m.take().map(|m| m.px).filter(|v| v.len() == n).unwrap_or_default();
+        if px.is_empty() {
+            let Some(platz) = Some(n).filter(|&n| merkbild_platz(n)).and_then(crate::alloc::platz_auf_zeit) else { return };
+            px = platz;
+            px.resize(n, 0);
+        }
+        px.copy_from_slice(&z.p.px);
+        *m = Some(Merkbild { zu, px });
+    });
+}
+
+/// Das gemerkte Bild des Startmenüs in den ganzen Puffer setzen; false, wenn es ein anderes
 /// ist oder fehlt.
 pub fn merkbild_malen(z: &mut Zeichner<'_>, kennung: u64) -> bool {
     crate::kern_abschnitt(|| {
-        let m = MERKBILD.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((_, px)) = m.as_ref().filter(|m| m.0 == kennung && m.1.len() == z.p.px.len()) else { return false };
-        z.p.px.copy_from_slice(px);
+        let m = merkbild(Fuer::Menue);
+        let Some(Merkbild { px, .. }) = m.as_ref().filter(|m| m.zu.kennung == kennung && m.px.len() == z.p.px.len()) else { return false };
+        crate::kopierer::ueberschreiben(&mut z.p.px, px);
         z.beruehrt = Clip { x0: 0, y0: 0, x1: z.p.w as i32, y1: z.p.h as i32 };
         true
     })
 }
 
-/// Z122: Bild (`w` × `h`) unter `kennung` vorzeichnen, ohne Fenster: `f` malt
+/// Das gemerkte Bild als neues Fenster zeigen, wenn es unter diesen Umständen
+/// entstanden ist ([`umstand`]): Es wird selbst zum Bild des Fensters, nichts
+/// ist zu füllen oder zu kopieren. (Es ist danach weg.) Ergebnis: wozu es
+/// passte; weicht der Zähler ab, kann sich unter dem Glas etwas geändert haben.
+pub fn merkbild_zeigen(fuer: Fuer, umstand: u64, (w, h): (i32, i32), titel: &str) -> Option<Merkmal> {
+    // (alles im Kern-Abschnitt: zwangsweise angehalten, bliebe das Bild liegen)
+    crate::kern_abschnitt(|| {
+        let n = punkte(w as usize, h as usize);
+        let m = merkbild(fuer).take_if(|m| m.zu.kennung != 0 && m.zu.umstand == umstand && m.px.len() == n)?;
+        crate::sys::fenster_mit_bild(titel, Puffer { w: w as usize, h: h as usize, px: m.px, mass: crate::mass::display() }).then_some(m.zu)
+    })
+}
+
+/// Steht das gemerkte Bild noch genau so da: dieselben Umstände, und darunter
+/// hat sich nichts gerührt?
+pub fn merkbild_steht(fuer: Fuer, umstand: u64, stand: u32) -> bool {
+    crate::kern_abschnitt(|| merkbild(fuer).as_ref().is_some_and(|m| m.zu.kennung != 0 && (m.zu.umstand, m.zu.stand) == (umstand, stand)))
+}
+
+/// Das gemerkte Bild `zu.kennung` passt auch zu diesen Umständen; false: Es
+/// gibt keines.
+pub fn merkbild_gilt(zu: Merkmal) -> bool {
+    crate::kern_abschnitt(|| merkbild(zu.fuer).as_mut().filter(|m| m.zu.kennung == zu.kennung).map(|m| m.zu = zu).is_some())
+}
+
+/// Z122: Bild (`w` × `h`) für `zu` vorzeichnen, ohne Fenster: `f` malt
 /// es, wie es später im Fenster stünde, und meldet, ob es fertig ist. Nur mit
 /// reichlich Platz. Ergebnis: Ist das Bild da?
-pub fn merkbild_zeichnen(kennung: u64, (w, h): (usize, usize), f: &mut dyn FnMut(&mut Zeichner<'_>) -> bool) -> bool {
-    let n = w * h;
+pub fn merkbild_zeichnen(zu: Merkmal, (w, h): (usize, usize), f: &mut dyn FnMut(&mut Zeichner<'_>) -> bool) -> bool {
+    let mass = crate::mass::display();
+    let n = punkte(w, h);
     // (geschützt: Ein Ende mittendrin liesse den Puffer im System-Heap zurück)
     crate::geschuetzt(|| {
         let px = crate::kern_abschnitt(|| {
-            let mut px = MERKBILD.lock().unwrap_or_else(|e| e.into_inner()).take().map(|m| m.1).filter(|v| v.len() == n).unwrap_or_default();
+            let mut px = merkbild(zu.fuer).take().map(|m| m.px).filter(|v| v.len() == n).unwrap_or_default();
+            if crate::start_laeuft() {
+                return None;
+            }
             if px.is_empty() {
-                if !merkbild_platz(n) || px.try_reserve_exact(n).is_err() {
-                    return None;
-                }
+                // (ist es nur zerstückelt, rücken Bilder zusammen: Jetzt ist
+                // Ruhe, beim Öffnen fehlte die Zeit)
+                px = loop {
+                    if let Some(px) = Some(n).filter(|&n| merkbild_platz(n)).and_then(crate::alloc::platz_auf_zeit) {
+                        break px;
+                    }
+                    // (so viel verlangt `merkbild_platz` am Stück)
+                    if !crate::ablegen::zusammenruecken(2 * n + 1025) {
+                        return None;
+                    }
+                };
                 px.resize(n, 0);
             }
             Some(px)
         });
         let Some(px) = px else { return false };
-        let mut p = Puffer { w, h, px };
+        let mut p = Puffer { w, h, px, mass };
         let fertig = f(&mut Zeichner::neu(&mut p));
         // (ein halbes Bild passt zu nichts, sein Platz bleibt fürs nächste)
-        let kennung = if fertig { kennung } else { 0 };
-        crate::kern_abschnitt(|| *MERKBILD.lock().unwrap_or_else(|e| e.into_inner()) = Some((kennung, p.px)));
+        let zu = if fertig { zu } else { Merkmal { fuer: zu.fuer, ..Merkmal::default() } };
+        crate::kern_abschnitt(|| *merkbild(zu.fuer) = Some(Merkbild { zu, px: p.px }));
         fertig
     })
 }
 
-/// Platz für ein gemerktes Bild mit `n` Punkten, ohne dass es eng wird?
-pub fn merkbild_platz(n: usize) -> bool {
+/// Gerätepunkte eines Bilds aus `w` × `h` logischen Punkten.
+fn punkte(w: usize, h: usize) -> usize {
+    let m = crate::mass::display();
+    m.kante(w as i32) as usize * m.kante(h as i32) as usize
+}
+
+/// Platz für ein gemerktes Bild (`w` × `h` logische Punkte), ohne dass es
+/// eng wird?
+pub fn merkbild_passt(w: usize, h: usize) -> bool {
+    merkbild_platz(punkte(w, h))
+}
+
+/// Dasselbe für `n` Gerätepunkte.
+fn merkbild_platz(n: usize) -> bool {
     crate::sys::system_platz_fuer(2 * n + 1024, 2 * n + 900 * 1024)
 }
 
-/// Gibt es ein Bild zu dieser Kennung?
+/// Gibt es ein Bild des Startmenüs zu dieser Kennung?
 pub fn merkbild_da(kennung: u64) -> bool {
-    crate::kern_abschnitt(|| MERKBILD.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.0 == kennung))
+    crate::kern_abschnitt(|| merkbild(Fuer::Menue).as_ref().is_some_and(|m| m.zu.kennung == kennung))
+}
+
+/// Liegt eines der gemerkten Bilder bei `ab` im Pool, zieht es weiter nach
+/// unten um (true).
+pub(crate) fn merkbild_hinab(ab: usize) -> bool {
+    MERKBILDER.iter().any(|m| {
+        let mut m = m.try_lock();
+        let m = m.as_mut().ok().and_then(|m| m.as_mut()).filter(|m| m.px.as_ptr() as usize == ab);
+        m.is_some_and(|m| crate::alloc::im_pool_nach(&mut m.px, crate::bereichspool::Ort::Unter(ab)))
+    })
+}
+
+/// Der Übersicht ihr vorgezeichnetes Bild nehmen: Das Startmenü geht vor.
+/// Liefert, wie viele Bytes frei werden.
+pub fn merkbild_uebersicht_weg() -> usize {
+    crate::kern_abschnitt(|| merkbild(Fuer::Uebersicht).take().map_or(0, |m| 2 * m.px.len()))
 }
 
 /// Kennung des gemerkten Bilds (für Tests).
 pub fn merkbild_kennung() -> Option<u64> {
-    crate::kern_abschnitt(|| MERKBILD.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|m| m.0))
+    crate::kern_abschnitt(|| merkbild(Fuer::Menue).as_ref().map(|m| m.zu.kennung))
 }
 
-/// Fingerabdruck eines Bilds und weiterer Merkmale.
+/// Fingerabdruck einer Folge in zwei 32-Bit-Reihen (64-Bit-Malnehmen ist auf
+/// dem Board teuer).
+fn reihe(worte: &mut dyn Iterator<Item = u32>) -> [u32; 2] {
+    worte.fold([0x811C_9DC5, 0x9E37_79B9], |[a, b], w| [(a ^ w).wrapping_mul(0x0100_0193), (b.rotate_left(5) ^ w).wrapping_mul(0x85EB_CA6B)])
+}
+
+/// Fingerabdruck eines Bilds und weiterer Merkmale (beide Kerne rechnen).
 pub fn kennung(p: &Puffer, dazu: &str) -> u64 {
-    // zwei 32-Bit-Reihen: 64-Bit-Malnehmen ist auf dem Board teuer
-    let (mut a, mut b) = (0x811C_9DC5u32, 0x9E37_79B9u32);
-    let mut wort = |w: u32| {
-        a = (a ^ w).wrapping_mul(0x0100_0193);
-        b = (b.rotate_left(5) ^ w).wrapping_mul(0x85EB_CA6B);
-    };
-    p.px.chunks_exact(2).for_each(|q| wort(u32::from(q[0]) << 16 | u32::from(q[1])));
-    dazu.bytes().for_each(|c| wort(u32::from(c)));
-    u64::from(a) << 32 | u64::from(b)
-}
-
-/// Glas der Fenster in Ruhe vorrechnen (Taskleiste, solange nichts los ist):
-/// `n` Zeilen weiter; true, wenn noch welche fehlen.
-pub fn vorrechnen(n: usize) -> bool {
-    let (Some(k), Some(m)) = (desktop(), crate::thema::klarheit(&crate::thema::farben().fenster)) else { return false };
-    let (b, h) = (k.scharf.w as i32, k.scharf.h);
-    let offen = crate::kern_abschnitt(|| {
-        let g = GRUNDBILD.lock().unwrap_or_else(|e| e.into_inner());
-        match g.as_ref().filter(|g| g.stand == k.stand && g.m == m) {
-            Some(g) => g.da.iter().enumerate().filter(|(_, d)| !**d).map(|(i, _)| i).take(n + 1).collect::<Vec<_>>(),
-            None => (0..h.min(n + 1)).collect(),
-        }
+    const TEILE: usize = 8;
+    let summen: [[AtomicU32; 2]; TEILE] = Default::default();
+    let paare = p.px.len() / 2;
+    crate::zuzweit::verteilen(TEILE, &|t| {
+        let r = reihe(&mut p.px[2 * (paare * t / TEILE)..2 * (paare * (t + 1) / TEILE)].chunks_exact(2).map(|q| u32::from(q[0]) << 16 | u32::from(q[1])));
+        summen[t].iter().zip(r).for_each(|(s, r)| s.store(r, Relaxed));
     });
-    // (jede Zeile einzeln unter der Sperre: niemand wartet lange)
-    let mut punkt = Puffer::neu(1, 1, 0);
-    let mut zeichner = Zeichner::neu(&mut punkt);
-    for &y in offen.iter().take(n) {
-        if !aus_grundbild(&mut zeichner.p, Clip { x0: 0, y0: 0, x1: 1.min(b), y1: 1 }, (0, y as i32), &m, &k) {
-            return false;
-        }
-    }
-    offen.len() > n
+    let [a, b] = reihe(&mut summen.iter().flatten().map(|s| s.load(Relaxed)).chain(dazu.bytes().map(u32::from)));
+    u64::from(a) << 32 | u64::from(b)
 }
 
 /// Räumt einen weiteren Zwischenspeicher im System-Heap (die Symbole des
 /// Desktops); true, wenn etwas darin war. Gerufen, wenn für ein Fenster oder
-/// einen Programmstart der Speicher fehlt und das Glas schon weg ist.
+/// einen Programmstart der Speicher fehlt ([`speicher_schaffen`]).
 pub static SPEICHER_KNAPP: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
 
-/// Speicher knapp: Zwischenspeicher räumen, zuerst das Glas; false, wenn es
-/// nichts mehr zu räumen gibt.
+/// Speicher knapp: den nächsten Zwischenspeicher räumen; false, wenn es
+/// nichts mehr zu räumen gibt. Zuerst, was viel Platz bringt (Bild des
+/// Startmenüs, Symbole, das des Schreibtischs), dann die Glasflächen, zuletzt
+/// die Fensterrahmen – das nächste Fenster braucht sie gleich wieder.
 pub(crate) fn speicher_schaffen() -> bool {
-    grundbild_weg() || SPEICHER_KNAPP.get().is_some_and(|f| f())
+    crate::vorrat::weg() || crate::ablegen::bereite_weg() || crate::blaettern::vergessen() || crate::glasbild::weg() || merkbild_weg() || SPEICHER_KNAPP.get().is_some_and(|f| f()) || crate::ablegen::ablegen(false) || stuecke_weg(false) || stuecke_weg(true)
 }
 
-/// Alle Zwischenspeicher (Fensterglas, [`Stueck`], Startmenü) freigeben: neuer
-/// Hintergrund oder Speicher knapp; true, wenn etwas darin war.
-pub(crate) fn grundbild_weg() -> bool {
+/// Alle Zwischenspeicher ([`Stueck`], Startmenü) freigeben (neuer
+/// Hintergrund); true, wenn etwas darin war.
+pub fn gemerktes_weg() -> bool {
+    let (eins, zwei, flaechen, rahmen) = (merkbild_weg(), merkbild_weg(), stuecke_weg(false), stuecke_weg(true));
+    eins || zwei || flaechen || rahmen
+}
+
+/// Eines der vorgezeichneten Bilder freigeben; false: Es gibt keines mehr.
+pub(crate) fn merkbild_weg() -> bool {
+    crate::kern_abschnitt(|| [Fuer::Uebersicht, Fuer::Menue].into_iter().any(|f| merkbild(f).take().is_some()))
+}
+
+/// Gemerkte Flächen oder Teile von Fensterrahmen freigeben.
+fn stuecke_weg(rahmen: bool) -> bool {
     crate::kern_abschnitt(|| {
-        let stuecke = core::mem::take(&mut STUECKE.lock().unwrap_or_else(|e| e.into_inner()).1);
-        let menue = MERKBILD.lock().unwrap_or_else(|e| e.into_inner()).take().is_some();
-        GRUNDBILD.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() || !stuecke.is_empty() || menue
+        let v = &mut STUECKE.lock().unwrap_or_else(|e| e.into_inner()).1;
+        let vorher = v.len();
+        v.retain(|s| s.rahmen() != rahmen);
+        v.len() < vorher
     })
-}
-
-/// Bereich `s` des Zeichners (Puffer) aus dem fertigen Glas kopieren; `lage` =
-/// Bildschirmpunkt des Puffers. false: selbst rechnen (anderes Glas, kein
-/// Platz, ausserhalb des Schirms).
-fn aus_grundbild(p: &mut Zeichenflaeche<'_>, s: Clip, lage: (i32, i32), m: &Material, k: &Kulisse) -> bool {
-    let (sx, sy) = (s.x0 + lage.0, s.y0 + lage.1);
-    let (n, h) = (s.x1 - s.x0, s.y1 - s.y0);
-    if k.stand == 0 || m.glanz != 0 || sx < 0 || sy < 0 || sx + n > k.scharf.w as i32 || sy + h > k.scharf.h as i32 {
-        return false;
-    }
-    let f = crate::thema::farben();
-    if crate::thema::klarheit(&f.fenster) != Some(*m) {
-        return false;
-    }
-    crate::kern_abschnitt(|| {
-        let mut g = GRUNDBILD.lock().unwrap_or_else(|e| e.into_inner());
-        if g.as_ref().is_none_or(|g| g.stand != k.stand || g.m != *m) {
-            *g = None;
-            *g = Grundbild::neu(k, m);
-        }
-        let Some(g) = g.as_mut() else { return false };
-        for y in 0..h {
-            let q = &g.zeile(k, (sy + y) as usize)[sx as usize..(sx + n) as usize];
-            p.zeile_uebernehmen(s.x0 as usize, (s.y0 + y) as usize, q);
-        }
-        true
-    })
-}
-
-/// Knoten einer Zeile im Innern: weicher Untergrund, getönt mit `m`, darüber
-/// `dazu`.
-fn grundreihe(spalten: &[[i32; 3]], m: &Material, dazu: (u32, i32), reihe: &mut Vec<Knoten>) {
-    let (ton, oben) = (kanaele(m.ton).map(|v| v * 16), kanaele(dazu.0).map(|v| v * 16));
-    reihe.clear();
-    reihe.extend(spalten.iter().map(|c| {
-        // Viertelpunkte (mal 8) → getönt (mal 16)
-        let s = getoent_roh(c.map(|v| v * 2), &ton, m, m.deckung);
-        knoten(core::array::from_fn(|n| (s[n] + (oben[n] - s[n]) * dazu.1 / 256).clamp(0, 4080)))
-    }));
 }
 
 // ------------------------------------------------- Hintergrund des Desktops
@@ -1195,7 +1789,8 @@ fn grundreihe(spalten: &[[i32; 3]], m: &Material, dazu: (u32, i32), reihe: &mut 
 static DESKTOP: Mutex<Vec<Stand>> = Mutex::new(Vec::new());
 
 struct Stand {
-    kulisse: Box<Kulisse>,
+    /// (geteilt: Eine Rollfläche behält sie, solange sie rollt)
+    kulisse: std::sync::Arc<Kulisse>,
     /// abgelöst: weg, sobald sie niemand mehr benutzt
     alt: bool,
     nutzer: Vec<u32>,
@@ -1245,15 +1840,22 @@ fn mit_desktop<R>(f: impl FnOnce(&mut Vec<Stand>) -> R) -> R {
 pub static DESKTOP_STAND: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Vom Desktop gesetzt, wenn sich sein Bild ändert (im System-Heap).
-pub fn desktop_setzen(mut k: Option<Kulisse>) {
-    let stand = DESKTOP_STAND.fetch_add(1, core::sync::atomic::Ordering::Relaxed).wrapping_add(1);
-    if let Some(k) = &mut k {
-        k.stand = stand;
+#[cfg_attr(target_os = "espidf", optimize(size))]
+pub fn desktop_setzen(k: Option<Kulisse>) {
+    gemerktes_weg();
+    crate::blaettern::vergessen();
+    crate::glasbild::weg();
+    if k.is_none() && crate::gepackt::gibt_es() {
+        crate::kern_abschnitt(|| crate::fenster::mit_welt(|w| w.abgelegte_vergessen()));
     }
-    grundbild_weg();
     mit_desktop(|v| {
+        // Der Stand gilt erst, wenn die Kulisse da ist: Wer ihn sich merkt und
+        // dann zeichnet (leeres Fenster auf Vorrat, Symbole der Leiste), hielte
+        // sonst ein Bild über der alten für eines über der neuen
+        let stand = DESKTOP_STAND.load(core::sync::atomic::Ordering::Relaxed).wrapping_add(1);
         v.iter_mut().for_each(|s| s.alt = true);
-        v.extend(k.map(|k| Stand { kulisse: Box::new(k), alt: false, nutzer: Vec::with_capacity(8) }));
+        v.extend(k.map(|k| Stand { kulisse: std::sync::Arc::new(Kulisse { stand, ..k }), alt: false, nutzer: Vec::with_capacity(8) }));
+        DESKTOP_STAND.store(stand, core::sync::atomic::Ordering::Relaxed);
     });
 }
 
@@ -1267,6 +1869,81 @@ pub fn desktop() -> Option<Griff> {
     })
 }
 
+/// Dieselbe für den Kern, der sie länger behält (geteilt statt benutzt).
+pub(crate) fn desktop_teilen() -> Option<std::sync::Arc<Kulisse>> {
+    mit_desktop(|v| v.iter().find(|s| !s.alt).map(|s| s.kulisse.clone()))
+}
+
+/// Liegt das Hintergrundbild bei `ab`?
+pub(crate) fn desktop_liegt(ab: usize) -> bool {
+    desktop_teilen().is_some_and(|k| k.scharf.px.as_ptr() as usize == ab)
+}
+
+/// Das Hintergrundbild im Pool der Programme dorthin verschieben, wo weiter
+/// oben Platz ist: Mitten darin teilt es den freien Bereich (Waveshare
+/// 25.12.: der Browser startete mit 8704 statt 10752 KB). false: Es liegt
+/// schon gut, oder jemand zeichnet gerade daraus.
+#[cfg_attr(target_os = "espidf", optimize(size))]
+pub(crate) fn desktop_ruecken() -> bool {
+    use std::sync::Arc;
+    crate::kern_abschnitt(|| {
+        let Some(k) = desktop_teilen() else { return false };
+        let ab = k.scharf.px.as_ptr() as usize;
+        let platz = crate::bereichspool::enthaelt(ab).then(|| crate::alloc::im_pool(k.scharf.px.len(), crate::bereichspool::Ort::Ueber(ab)));
+        let Some(mut neu) = platz.flatten() else { return false };
+        // (der Kern hält es auch: das fertige Fensterglas, gemerkte Seiten.
+        // Beide sind schnell wieder da)
+        crate::glasbild::weg();
+        crate::blaettern::vergessen();
+        // (ihr Bild ändert sich nie: abschreiben geht ohne Sperre)
+        neu.extend_from_slice(&k.scharf.px);
+        drop(k);
+        for _ in 0..40 {
+            // Mit der Welt in der Hand liest die Ausgabe nicht daraus, auch
+            // die DMA nicht (und vor jedem Bild schreibt sie den Cache in den
+            // PSRAM). Das abgelegte Bild des Schreibtischs gibt seinen Anteil
+            // so lange her
+            let da = crate::fenster::mit_welt(|w| {
+                let mut gepackte: Vec<_> = w.slots.iter_mut().flatten().filter_map(|f| Arc::get_mut(f.fenster.as_mut()?.gepackt.as_mut()?)).collect();
+                mit_desktop(|v| {
+                    let Some(s) = v.iter_mut().find(|s| s.kulisse.scharf.px.as_ptr() as usize == ab && s.nutzer.is_empty()) else { return None };
+                    gepackte.retain_mut(|g| g.grund_mut().take_if(|k| Arc::ptr_eq(k, &s.kulisse)).is_some());
+                    // (hält es sonst noch jemand, dann für länger)
+                    let da = Some(Arc::get_mut(&mut s.kulisse).map(|k| core::mem::swap(&mut k.scharf.px, &mut neu)).is_some());
+                    gepackte.iter_mut().for_each(|g| *g.grund_mut() = Some(s.kulisse.clone()));
+                    da
+                })
+            });
+            if let Some(da) = da {
+                return da;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        false
+    })
+}
+
+/// Was unter einem Fenster aus Glas liegt ([`crate::sys::unterlage`]).
+pub enum Unterlage {
+    /// das Bild genau dort, weichgezeichnet im Heap des Programms
+    Eigen(Kulisse),
+    /// kein Platz dafür (Kontextmenü eines Programms mit kleinem Heap): das
+    /// Bild des Desktops, das ohnehin bereitliegt. Unter anderen Fenstern
+    /// stimmt es nicht ganz, ein weisser Kasten hinter runden Ecken fällt
+    /// aber sofort auf.
+    Desktop(Griff),
+}
+
+impl core::ops::Deref for Unterlage {
+    type Target = Kulisse;
+    fn deref(&self) -> &Kulisse {
+        match self {
+            Unterlage::Eigen(k) => k,
+            Unterlage::Desktop(k) => k,
+        }
+    }
+}
+
 /// Der Faden `tid` ist zu Ende: seine Griffe gelten nicht mehr.
 pub(crate) fn faden_weg(tid: u32) {
     mit_desktop(|v| v.iter_mut().for_each(|s| s.nutzer.retain(|&t| t != tid)));
@@ -1277,19 +1954,24 @@ pub fn desktop_anzahl() -> usize {
     mit_desktop(|v| v.len())
 }
 
-/// Ausschnitt eines Puffers als eigenen Puffer (None ohne Speicher).
+/// Ausschnitt `c` (logische Punkte) eines Puffers als eigenen Puffer (None
+/// ohne Speicher).
 pub fn ausschnitt(q: &Puffer, c: Clip) -> Option<Puffer> {
     let c = c.schnitt(Clip { x0: 0, y0: 0, x1: q.w as i32, y1: q.h as i32 });
     if c.leer() {
         return None;
     }
-    let (w, h) = ((c.x1 - c.x0) as usize, (c.y1 - c.y0) as usize);
+    let (w, h, m) = ((c.x1 - c.x0) as usize, (c.y1 - c.y0) as usize, q.mass);
+    let (gw, gh, qw) = (m.kante(w as i32) as usize, m.kante(h as i32) as usize, q.gw());
     let mut px = Vec::new();
-    px.try_reserve_exact(w * h).ok()?;
-    for y in c.y0..c.y1 {
-        px.extend_from_slice(&q.px[y as usize * q.w + c.x0 as usize..][..w]);
+    px.try_reserve_exact(gw * gh).ok()?;
+    // (das eigene Raster beginnt bei 0: Breite und Höhe sind dann höchstens
+    // so gross wie dieselbe Fläche in `q`)
+    let (x0, y0) = (m.kante(c.x0) as usize, m.kante(c.y0) as usize);
+    for y in y0..y0 + gh {
+        px.extend_from_slice(&q.px[y * qw + x0..][..gw]);
     }
-    Some(Puffer { w, h, px })
+    Some(Puffer { w, h, px, mass: m })
 }
 
 /// Zwei Punkte mischen (für Aufrufer ausserhalb des Kerns).
@@ -1298,18 +1980,59 @@ pub fn mischen(u: u16, f: u16, a: u32) -> u16 {
 }
 
 #[cfg(test)]
+mod einzeln;
+#[cfg(test)]
+mod messung;
+
+#[cfg(test)]
 mod tests {
+    use super::einzeln::*;
     use super::*;
     use crate::grafik::von565;
 
+    /// Verkleinerung des weichen Bilds, mindestens (bei Massstab 2: 8, damit
+    /// der weiche Untergrund gleich weich aussieht und gleich viel kostet).
+    const V: usize = 4;
+
     /// Prüfungen der gemeinsamen Zwischenspeicher: eine nach der anderen.
     static SPEICHER: Mutex<()> = Mutex::new(());
+
+    /// Auf beiden Kernen zugleich und mit dem Inneren für sich gerechnet steht
+    /// dasselbe da wie Zeile für Zeile von einem.
+    #[test]
+    fn zu_zweit_wie_allein() {
+        let _s = SPEICHER.lock().unwrap_or_else(|e| e.into_inner());
+        crate::zuzweit::test_helfer();
+        let zwei = Mass::ZWEI;
+        let mut bild = Puffer::im_mass(320, 200, 0, zwei);
+        let gw = bild.gw();
+        bild.px.iter_mut().enumerate().for_each(|(i, p)| *p = ((i % gw / 9) as u16) << 11 | ((i / gw / 5) as u16 & 63) << 5 | (i * 7 % 31) as u16);
+        let f = crate::thema::farben();
+        let k = Kulisse::neu(bild, 0, 0, 18).unwrap();
+        for m in [&f.leiste, &f.feld, &f.fenster] {
+            for (l, r) in [((-24, -24, 368, 248), 0), ((4, 6, 300, 180), 24), ((10, 10, 300, 12), 6), ((8, 0, 40, 200), 20)] {
+                let malen = |streifen: i32| {
+                    let mut p = Puffer::im_mass(320, 200, 0x334455, zwei);
+                    for y in (0..200).step_by(streifen as usize) {
+                        let mut z = Zeichner::neu(&mut p);
+                        (z.clip.y0, z.clip.y1) = (y, (y + streifen).min(200));
+                        flaeche(&mut z, l, Ecken::rund(r), m, &k, (0, 0));
+                        innen(&mut z, (60, 40, 200, 120), m, (0xFF0000, 30), &k, (0, 0));
+                    }
+                    p.px
+                };
+                assert!(malen(200) == malen(4), "{l:?} r {r}");
+            }
+        }
+    }
 
     /// Z95: Weichzeichnen mit zwei Farben je Wort wie Punkt für Punkt
     /// gerechnet (höchstens eine Stufe anders).
     #[test]
     fn weichzeichnen_wie_punkt_fuer_punkt() {
-        for (b, h, radius) in [(97, 61, 18), (64, 40, 6), (30, 9, 28)] {
+        // (das grosse Bild teilen sich zwei Fäden)
+        crate::zuzweit::test_helfer();
+        for (b, h, radius) in [(97, 61, 18), (64, 40, 6), (30, 9, 28), (500, 301, 18)] {
             let mut p = Puffer::neu(b, h, 0);
             let mut z = 12_345u32;
             for q in &mut p.px {
@@ -1380,7 +2103,6 @@ mod tests {
                 };
                 assert!(malen(&mit) == malen(&ohne), "Bild {f}, Lage {lage:?}, Fläche {l:?}");
             }
-            assert!(GRUNDBILD.lock().unwrap().as_ref().is_some_and(|g| g.stand == mit.stand && g.da.iter().any(|&d| d)), "benutzt");
         }
         // Fläche mit Rand: aussen wie bisher, innen aus dem Speicher
         let (mit, ohne) = (desktop().unwrap(), bild(3));
@@ -1407,43 +2129,175 @@ mod tests {
             assert_eq!(verschieden, 0, "{runde}: Teile ergeben das Ganze");
         }
         desktop_setzen(None);
-        assert!(!grundbild_weg());
+        assert!(!gemerktes_weg());
     }
 
-    /// Reihe ohne gebrochenes Bild: am Stück gerechnet wie Punkt für Punkt
-    /// (höchstens eine Stufe anders, das macht die Rasterung).
+    /// H6: Am Stück gerechnet (getönt nur an den Punkten des weichen Bilds)
+    /// ist das Glas dasselbe wie Punkt für Punkt, höchstens eine Stufe der
+    /// Rasterung anders, im Mittel gleich hell – und jeder Ausschnitt genau
+    /// derselbe wie im Ganzen.
     #[test]
-    fn saumzeile_ohne_brechung_wie_punkt_fuer_punkt() {
-        let mut p = Puffer::neu(120, 60, 0);
-        for (i, q) in p.px.iter_mut().enumerate() {
-            let (x, y) = (i % 120, i / 120);
-            *q = crate::grafik::zu565(((x * 2) as u32) << 16 | ((y * 4) as u32) << 8 | (255 - x as u32));
-        }
-        let k = Kulisse::neu(p, 10, 20, 6).unwrap();
-        let m = Material { ton: 0xF0F4FF, deckung: 90, randklar: 60, saettigung: 300, rand: 10, brechung: 12, scharf: 0, farbig: 10, licht: 256, glanz: 50, lesbar: 0 };
-        let ton = kanaele(m.ton).map(|t| t * 16);
-        let stufen = randstufen(&m, 10, 12);
-        let n = (0.0, -1.0);
-        for d in 0..12 {
-            let s = saumstufe(&m, &stufen[d * 4 + 2], n, licht_auf(n));
-            let y = 25 + d as i32;
-            let (mut spalten, mut reihe) = (Vec::new(), Vec::new());
-            k.zeile(12, y, 100, &mut spalten);
-            let mut ziel = [0u16; 90];
-            saumzeile(&mut ziel, &k, &m, &s, &ton, 30, &spalten, &mut reihe, 12, (17, y));
-            for (i, q) in ziel.iter().enumerate() {
-                let sx = 17 + i as i32;
-                let f = saumpunkt(&k, &m, &s, &ton, 30, k.in_zeile(&spalten, 12, sx), (sx, y));
-                let r = raster565(f[0], f[1], f[2], sx, y);
-                let ab = |a: u16, b: u16| (i32::from(a) - i32::from(b)).abs();
-                assert!(ab(q >> 11, r >> 11) <= 1 && ab(q >> 5 & 63, r >> 5 & 63) <= 2 && ab(q & 31, r & 31) <= 1, "d {d}, x {i}: {q:04X} {r:04X}");
+    fn reihen_wie_punkt_fuer_punkt() {
+        for (mass, name) in [(Mass::EINS, "1"), (Mass::FUENF_VIERTEL, "5/4"), (Mass::ZWEI, "2")] {
+            let mut p = Puffer::im_mass(200, 120, 0, mass);
+            let b = p.gw();
+            for (i, q) in p.px.iter_mut().enumerate() {
+                let (x, y) = ((i % b) as f32 / mass.faktor(), (i / b) as f32 / mass.faktor());
+                let k = |v: f32| (v.clamp(0.0, 255.0)) as u32;
+                *q = crate::grafik::zu565(k(x * 1.3) << 16 | k(255.0 - y * 2.2) << 8 | k(128.0 + 120.0 * (x / 20.0).sin()));
+            }
+            let k = Kulisse::neu(p, 0, 0, 12).unwrap();
+            for m in [KLAR, Material { ton: 0xF6F8FC, deckung: 150, saettigung: 340, lesbar: 190, ..KLAR }, Material { ton: 0x101418, deckung: 120, saettigung: 300, lesbar: 60, ..KLAR }] {
+                let ton = kanaele(m.ton).map(|t| t * 16);
+                let (w, h) = (k.scharf.w as i32, k.scharf.h as i32);
+                let farbe = |c| getoent16(c, &ton, &m, m.deckung, 0);
+                let fein = |c| Reihen::fein(farbe(c));
+                let (mut ganz, mut summe) = (vec![0u16; (w * h) as usize], [0.0; 3]);
+                let mut r = Reihen::neu(&k, 0, w);
+                for (y, z) in ganz.chunks_exact_mut(w as usize).enumerate() {
+                    r.zeile(y as i32, 0, &fein, z);
+                }
+                for y in 0..h {
+                    for x in 0..w {
+                        let f = getoent(k.weich(x, y), &ton, &m, m.deckung, 0);
+                        let (a, b) = (ganz[(y * w + x) as usize], raster565(f[0], f[1], f[2], x, y));
+                        let genau = farbe(k.weich(x, y));
+                        for (n, (s, max)) in [(11, 31), (5, 63), (0, 31)].into_iter().enumerate() {
+                            let (a, b) = (i64::from(a >> s & max), i64::from(b >> s & max));
+                            assert!((a - b).abs() <= 1, "Massstab {name}, ({x}, {y}), Farbe {n}: {a} statt {b}");
+                            summe[n] += a as f64 - f64::from(genau[n]) / 4080.0 * max as f64;
+                        }
+                    }
+                }
+                for (n, s) in summe.iter().enumerate() {
+                    let d = s / f64::from(w * h);
+                    assert!(d.abs() < 0.04, "Massstab {name}, Farbe {n}: im Mittel {d:.3} Stufen daneben");
+                }
+                for (x, y, b) in [(0, 0, 1), (3, 5, 17), (7, 40, 90), (w - 5, h - 1, 5), (11, 33, w - 11)] {
+                    let mut teil = vec![0u16; b as usize];
+                    Reihen::neu(&k, x, b).zeile(y, 0, &fein, &mut teil);
+                    let soll = &ganz[(y * w + x) as usize..][..b as usize];
+                    assert!(teil == soll, "Massstab {name}, Ausschnitt {b} ab ({x}, {y})");
+                }
             }
         }
     }
+
+    /// Die Prüfung der Vektorfassung merkt schon eine Stufe Unterschied.
+    #[test]
+    fn pruefung_merkt_fehler() {
+        assert!(pruefen(&EINZELN, crate::zeit::nanos).0);
+        assert!(anteil_pruefen(&EINZELN, crate::zeit::nanos).0);
+        let daneben = Vektor { anteil: |z, o, a| (EINZELN.anteil)(z, o, (a + 1).min(32)), ..EINZELN };
+        assert!(!anteil_pruefen(&daneben, crate::zeit::nanos).0);
+        // jede Lage im Speicher, jede Länge: Punkt für Punkt `mischen565`
+        let (unten, oben): (Vec<u16>, Vec<u16>) = (0..200u32).map(|i| ((i * 40_503 >> 3) as u16, (i * 27_449 >> 2) as u16)).unzip();
+        for (ab, bis, a) in (0..9).flat_map(|v| [(v, 200, 5), (v, v + 7, 17), (v, 60 + 2 * v, 31), (v, 199 - v, 32), (v, 90, 0)]) {
+            let mut z = unten.clone();
+            crate::grafik::mischen_zeile_genau(&mut z[ab..bis], &oben[ab..bis], a);
+            assert!((0..200).all(|i| z[i] == if (ab..bis).contains(&i) { crate::grafik::mischen565(unten[i], oben[i], a) } else { unten[i] }), "{ab}..{bis}, {a}");
+        }
+        let falsch = Vektor {
+            mitte: EINZELN.mitte,
+            punkte: |z, k, t, n, acht| {
+                (EINZELN.punkte)(z, k, t, n, acht);
+                z[n / 4].0[3] ^= 1;
+            },
+            ..EINZELN
+        };
+        assert!(!pruefen(&falsch, crate::zeit::nanos).0);
+        let falsch = Vektor { abdunkeln: |p, m| (EINZELN.abdunkeln)(&mut p[1..], &m[1..]), ..EINZELN };
+        assert!(!pruefen(&falsch, crate::zeit::nanos).0);
+        let falsch = Vektor { mischen: |z, o, f, n| (EINZELN.mischen)(z, o, f, n.max(2)), ..EINZELN };
+        assert!(!pruefen(&falsch, crate::zeit::nanos).0);
+    }
+
+    /// [`Ton`] und [`Dazu`] tönen wie Schritt für Schritt gerechnet: im Mittel
+    /// auf eine Zwanzigstelstufe, höchstens (kräftiges Blau, das heller
+    /// werden muss) eine gute halbe daneben.
+    #[test]
+    fn toenung_wie_einzeln() {
+        let mut weit = [0; 3];
+        for f in [&crate::thema::HELL, &crate::thema::DUNKEL] {
+            for m in [f.leiste, f.feld, f.fenster, f.seite, KLAR] {
+                let ton = kanaele(m.ton).map(|t| t * 16);
+                for (deckung, glanz) in [(m.deckung, 0), (m.deckung, 14), (m.deckung / 3, 7), (0, 0)] {
+                    let (neu, dazu) = (Ton::neu(&m, deckung), Dazu::neu((0xFFFFFF, glanz)));
+                    let (mut summe, mut n) = ([0; 3], 0);
+                    for i in 0..16 * 16 * 16 {
+                        let c = [i & 15, i >> 4 & 15, i >> 8].map(|v| v * 17 * 16);
+                        let (a, b) = (dazu.auf(neu.toenen(c)), Reihen::fein(getoent16(c, &ton, &m, deckung, glanz)));
+                        for k in 0..3 {
+                            let d = (a[k] - b[k]) * [4, 8, 16][k];
+                            weit[k] = weit[k].max(d.abs());
+                            summe[k] += d;
+                        }
+                        n += 1;
+                    }
+                    assert!(summe.iter().all(|s| (s / n).abs() < 205), "dunkel {}, {deckung}, {glanz}: im Mittel {:?} von 4096", f.dunkel, summe.map(|s| s / n));
+                }
+            }
+        }
+        assert!(weit.iter().all(|w| *w < 2300), "{weit:?} von 4096");
+    }
+
+    /// Der Rand in einem Zug ([`Glasrand`]) ist der Rand Punkt für Punkt: für
+    /// jedes Material beider Entwürfe, vor dem Desktop und vor anderem, auch
+    /// halb ausserhalb der Kulisse und in Ausschnitten. Höchstens eine Stufe
+    /// daneben (die Rasterung), im Mittel gleich hell.
+    #[test]
+    fn rand_wie_punkt_fuer_punkt() {
+        for (mass, farben) in [Mass::EINS, Mass::FUENF_VIERTEL, Mass::ZWEI].into_iter().flat_map(|m| [(m, &crate::thema::HELL), (m, &crate::thema::DUNKEL)]) {
+            let mut p = Puffer::im_mass(240, 150, 0, mass);
+            let (b, h) = (p.gw() as i32, p.gh() as i32);
+            for (i, q) in p.px.iter_mut().enumerate() {
+                let (x, y) = ((i as i32 % b) as f32 / mass.faktor(), (i as i32 / b) as f32 / mass.faktor());
+                let f = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u32;
+                // weiche Farben, bunte Streifen und Schwarz neben Weiss
+                *q = crate::grafik::zu565(match x as i32 / 60 {
+                    0 => f(x / 60.0) << 16 | f(1.0 - y / 150.0) << 8 | f(0.5 + 0.5 * (x / 9.0).sin()),
+                    1 => [0xFF2010, 0x10C040, 0x2030F0, 0xF0E020][(x as usize + y as usize) / 7 % 4],
+                    2 => f(y / 150.0) * 0x010101,
+                    _ => if (x as i32 / 5 + y as i32 / 5) % 2 == 0 { 0xFFFFFF } else { 0 },
+                });
+            }
+            for stand in [0, 1] {
+                let k = Kulisse { stand, ..Kulisse::neu(Puffer { px: p.px.clone(), ..p }, 0, 0, 12).unwrap() };
+                let bunt = Material { scharf: 256, farbig: 40, lesbar: 0, ..farben.leiste };
+                for (n, m) in [farben.feld, farben.seite, farben.leiste, farben.fenster, Material { scharf: 0, ..farben.leiste }, bunt, KLAR].iter().enumerate() {
+                    let m = m.im_mass(mass);
+                    for (l, r) in [((8, 9, 220, 130), 20), ((30, 40, 60, 26), 13), ((-20, -10, 150, 70), 16), ((170, 100, 90, 80), 24), ((0, 0, 240, 150), 0), ((100, 20, 9, 60), 4)] {
+                        let (l, e) = (Lage { mass, ox: 0, oy: 0 }.kasten(l.0, l.1, l.2, l.3), ecken_im_mass(Ecken::rund(r), mass));
+                        let mut bilder = [0, 1].map(|_| Puffer { w: b as usize, h: h as usize, px: p.px.clone(), mass: Mass::EINS });
+                        for (i, p) in bilder.iter_mut().enumerate() {
+                            let mut z = Zeichner::neu(p);
+                            if i == 0 { flaeche_rechnen(&mut z, l, e, &m, &k, (0, 0)) } else { flaeche_einzeln(&mut z, l, e, &m, &k, (0, 0), false) }
+                        }
+                        let [neu, alt] = &bilder;
+                        let (mut summe, mut weit, mut wo) = ([0i64; 3], 0, 0);
+                        for (i, (a, b)) in neu.px.iter().zip(&alt.px).enumerate() {
+                            for (n, (s, max)) in [(11, 31), (5, 63), (0, 31)].into_iter().enumerate() {
+                                let d = i64::from(a >> s & max) - i64::from(b >> s & max);
+                                summe[n] += d;
+                                if d.abs() > weit {
+                                    (weit, wo) = (d.abs(), i as i32);
+                                }
+                            }
+                        }
+                        let punkte = Zeichner::neu(&mut bilder[0]).sichtbar(l.0, l.1, l.2, l.3).flaeche().max(1);
+                        let wer = || format!("{mass:?}, dunkel {}, vor {stand}, Material {n}, {l:?}", farben.dunkel);
+                        assert!(weit <= 1, "{}: {weit} Stufen bei ({}, {})", wer(), wo % b - l.0, wo / b - l.1);
+                        assert!(summe.iter().zip([31, 63, 31]).all(|(s, max)| s.abs() * 31 * 6 < punkte * max), "{}: {summe:?} von {punkte}", wer());
+                    }
+                }
+            }
+        }
+    }
+
     use crate::grafik::zu565;
 
     fn bild(w: usize, h: usize, f: impl Fn(i32, i32) -> u32) -> Puffer {
-        Puffer { w, h, px: (0..w * h).map(|i| zu565(f((i % w) as i32, (i / w) as i32))).collect() }
+        Puffer { w, h, px: (0..w * h).map(|i| zu565(f((i % w) as i32, (i / w) as i32))).collect(), mass: crate::mass::Mass::EINS }
     }
 
     const KLAR: Material = Material { ton: 0xFFFFFF, deckung: 0, randklar: 0, saettigung: 256, rand: 0, brechung: 0, scharf: 256, farbig: 0, licht: 0, glanz: 0, lesbar: 0 };
@@ -1453,15 +2307,14 @@ mod tests {
     /// nichts – auch nicht, wenn der Grund so hell ist wie die Tönung.
     #[test]
     fn glas_bleibt_lesbar() {
-        let hell = |c: [i32; 3]| (helle(&c.map(|v| v * 16)) / 16.0) as i32;
+        let hell = |c: [i32; 3]| (helle(&c.map(|v| v / 65_793)) / 16.0) as i32;
         for f in [&crate::thema::HELL, &crate::thema::DUNKEL] {
             for m in [f.leiste, f.feld, f.fenster, f.seite] {
-                let ohne = Material { lesbar: 0, ..m };
-                let ton = kanaele(m.ton).map(|t| t * 16);
+                let (ton, ohne) = (Ton::neu(&m, m.deckung), Ton::neu(&Material { lesbar: 0, ..m }, m.deckung));
                 for v in 0..=255 {
                     for c in [[v, v, v], [v / 2, v / 3, v], [v, v / 2, v / 4]] {
                         let c = c.map(|k| k * 16);
-                        let (a, b) = (hell(getoent(c, &ton, &m, m.deckung, 0)), hell(getoent(c, &ton, &ohne, m.deckung, 0)));
+                        let (a, b) = (hell(ton.toenen(c)), hell(ohne.toenen(c)));
                         let gut = if f.dunkel { b <= m.lesbar } else { b >= m.lesbar };
                         if gut {
                             assert!((a - b).abs() <= 1, "{c:?}: {b} -> {a}");
@@ -1474,19 +2327,21 @@ mod tests {
         }
     }
 
-    /// Die Abkürzung in [`lesbar`] lässt nichts durch, was es nötig hätte.
+    /// Die Abkürzung in [`Ton::lesbar`] lässt nichts durch, was es nötig
+    /// hätte.
     #[test]
     fn lesbar_kurz_wie_genau() {
         for f in [&crate::thema::HELL, &crate::thema::DUNKEL] {
             let (m, g) = (f.fenster, (f.fenster.lesbar * 16) as f32);
-            let ton = kanaele(m.ton).map(|t| t * 16);
+            let ton = Ton::neu(&m, m.deckung);
             let mut noetig = 0;
             for r in (-600..5000).step_by(280) {
                 for gr in (-600..5000).step_by(280) {
                     for b in (-600..5000).step_by(280) {
                         let s = [r, gr, b];
                         let fehlt = if f.dunkel { helle(&s) > g + 1.0 } else { helle(&s) < g - 1.0 };
-                        let anders = lesbar(s, &ton, &m, m.deckung) != s;
+                        let fein = s.map(|v| v * 65_793);
+                        let anders = ton.lesbar(fein, 256).0 != fein;
                         assert!(anders || !fehlt || (helle(&s) - g).abs() < 24.0, "{s:?}: {} gegen {g}", helle(&s));
                         noetig += i32::from(fehlt);
                     }
@@ -1512,7 +2367,6 @@ mod tests {
             let (a, b) = (leuchtdichte(a), leuchtdichte(b));
             (a.max(b) + 0.05) / (a.min(b) + 0.05)
         };
-        let _stil = crate::thema::STIL_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let stufen = [0, 51, 102, 153, 204, 255];
         for r in stufen {
             for g in stufen {
@@ -1521,7 +2375,7 @@ mod tests {
                     let bild = Kulisse::neu(Puffer::neu(32, 32, (r << 16 | g << 8 | b) as u32), 0, 0, 4).unwrap();
                     let auf_bild = crate::thema::farben_ueber(Some(&bild), (0, 0, 32, 32));
                     for (f, m) in [&crate::thema::HELL, &crate::thema::DUNKEL].iter().flat_map(|f| [f.feld, f.fenster, f.seite].map(|m| (*f, m))).chain([(auf_bild, auf_bild.leiste)]) {
-                        let grund = getoent(c.map(|v| v * 16), &kanaele(m.ton).map(|t| t * 16), &m, m.deckung, 0).map(|v| v.clamp(0, 255));
+                        let grund = Ton::neu(&m, m.deckung).toenen(c.map(|v| v * 16)).map(|v| (v >> 20).clamp(0, 255));
                         for (was, farbe, soll) in [("Text", f.text, 6.5), ("Nebentext", f.text2, 3.7)] {
                             let k = kontrast(kanaele(farbe), grund);
                             // über Grau genauer als über reinen Farben
@@ -1532,6 +2386,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Wer sich zuerst den Stand merkt und dann zeichnet, darf kein altes
+    /// Bild für das neue halten.
+    #[test]
+    fn stand_nie_vor_der_kulisse() {
+        let _allein = SPEICHER.lock().unwrap_or_else(|e| e.into_inner());
+        let ende = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for i in 0..400 {
+                    desktop_setzen(Kulisse::neu(bild(16, 16, |_, _| i), 0, 0, 4));
+                }
+                ende.store(true, core::sync::atomic::Ordering::SeqCst);
+            });
+            while !ende.load(core::sync::atomic::Ordering::SeqCst) {
+                let stand = DESKTOP_STAND.load(core::sync::atomic::Ordering::SeqCst);
+                if let Some(k) = desktop() {
+                    assert!(k.stand.wrapping_sub(stand) as i32 >= 0, "Stand {stand}, Kulisse noch {}", k.stand);
+                }
+            }
+        });
+        desktop_setzen(None);
+        faden_weg(crate::eigene_tid().unwrap_or(0));
     }
 
     /// Die alte Kulisse bleibt, solange sie jemand benutzt, und fällt weg,
@@ -1687,6 +2565,63 @@ mod tests {
         assert!(mitte(14) > mitte(0) + 60, "{} {}", mitte(14), mitte(0));
     }
 
+    #[test]
+    fn farbsumme_wie_einzeln() {
+        for n in [1usize, 7, 32] {
+            for ab in (0..=0xFFFFu32).step_by(37) {
+                let p: Vec<u16> = (0..n as u32).map(|i| if ab % 5 == 0 { 0xFFFF } else { (ab + i * 7919) as u16 }).collect();
+                let mut s = [3, 5, 7];
+                farbsumme(&mut s, &p);
+                let soll: [u32; 3] = core::array::from_fn(|k| [3, 5, 7][k] + p.iter().map(|c| von565(*c) >> (16 - 8 * k) & 255).sum::<u32>());
+                assert_eq!(s, soll, "{n} Punkte ab {ab:04X}");
+            }
+        }
+    }
+
+    #[test]
+    fn hoch17_wie_powf() {
+        for i in 0..=200_000 {
+            let x = i as f32 / 200_000.0;
+            assert!((hoch17(x) - x.powf(1.7)).abs() < 5e-7, "{x}: {} statt {}", hoch17(x), x.powf(1.7));
+        }
+    }
+
+    /// Die Taskleiste wird breiter und schmaler: Was sie von der Fläche davor
+    /// übernimmt, ist Punkt für Punkt dasselbe wie neu gerechnet.
+    #[test]
+    fn anders_breit_wie_neu() {
+        let _allein = SPEICHER.lock().unwrap_or_else(|e| e.into_inner());
+        let mut bild = Puffer::neu(400, 120, 0);
+        bild.px.iter_mut().enumerate().for_each(|(i, p)| *p = ((i % 400 * 3 + i / 400 * 5) as u32).wrapping_mul(0x0841) as u16);
+        let mut k = Kulisse::neu(bild, 0, 0, 18).unwrap();
+        k.stand = 4712;
+        for m in [crate::thema::farben().leiste, crate::thema::farben().fenster] {
+            for (h, r) in [(40, 20), (90, 18)] {
+                let da = |w: i32| STUECKE.lock().unwrap().1.iter().filter(|s| s.l == (7, 5, w, h) && s.stand == 4712).count();
+                let mut uebernommen = 0;
+                for w in [60, 100, 99, 180, 141, 300, 40] {
+                    let malen = |merken: bool| {
+                        let mut p = Puffer::neu(400, 120, 0x3A7B51);
+                        let mut z = Zeichner::neu(&mut p);
+                        let l = (7, 5, w, h);
+                        if merken {
+                            flaeche(&mut z, l, Ecken::rund(r), &m, &k, (0, 0));
+                        } else {
+                            flaeche_rechnen(&mut z, l, Ecken::rund(r), &m, &k, (0, 0));
+                        }
+                        p.px
+                    };
+                    let mut px = vec![0; (w * 3) as usize];
+                    let (von, bis) = spalten_uebernehmen(&STUECKE.lock().unwrap().1, (7, 5, w, h), Ecken::rund(r), &m, &k, (0, 0, w, 3), &mut px);
+                    uebernommen += bis - von;
+                    assert!(malen(true) == malen(false) && da(w) == 1, "{w}x{h}");
+                }
+                assert!(uebernommen > 300, "{uebernommen} Spalten");
+            }
+        }
+        STUECKE.lock().unwrap().1.retain(|s| s.stand != 4712);
+    }
+
     /// Kleine Fenster verdrängen einander, nicht den Rahmen über die ganze
     /// Breite (vorher rechnete das nächste grosse Fenster ihn neu).
     #[test]
@@ -1699,12 +2634,12 @@ mod tests {
         let da = |l: (i32, i32, i32, i32)| STUECKE.lock().unwrap().1.iter().filter(|s| s.l == l && s.stand == 4711).count();
         let gross = (3, 3, 634, 306);
         for t in teile(634, 306) {
-            assert!(stueck_bereiten(gross, Ecken::rund(18), &m, &k, t));
+            assert!(stueck_bereiten((0, 0), gross, Ecken::rund(18), &m, &k, t));
         }
         for i in 0..10 {
             let l = (20 + i, 10, 420 + 8 * i, 240);
             for t in teile(l.2, l.3) {
-                assert!(stueck_bereiten(l, Ecken::rund(18), &m, &k, t));
+                assert!(stueck_bereiten((0, 0), l, Ecken::rund(18), &m, &k, t));
             }
             assert_eq!((da(gross), da(l)), (4, 4), "nach dem kleinen Fenster {i}");
         }

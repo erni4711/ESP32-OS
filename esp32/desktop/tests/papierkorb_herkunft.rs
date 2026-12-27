@@ -51,17 +51,12 @@ fn herkunft_gross_und_nicht_schreibbar() {
         assert!(!wurzel.join("boese.ini").exists() && sd.join("ESP32-OS/Papierkorb").join(n).exists());
     }
 
-    // Herkunftsliste schreibgeschützt: Löschen meldet den Fehler, die Datei
-    // bleibt an ihrem Ort
+    // Herkunftsliste nicht zu schreiben (ihr neuer Stand „.herkunft~“ geht
+    // nicht): Löschen meldet den Fehler, die Datei bleibt an ihrem Ort
     std::fs::write(wurzel.join("bleibt.txt"), "bleibt").unwrap();
-    let mut rechte = std::fs::metadata(korb.join(".herkunft")).unwrap().permissions();
-    rechte.set_readonly(true);
-    std::fs::set_permissions(korb.join(".herkunft"), rechte.clone()).unwrap();
+    std::fs::create_dir_all(korb.join(".herkunft~/voll")).unwrap();
     assert!(in_papierkorb("/rd/1/bleibt.txt", "/rd/1/Papierkorb").is_err());
     assert_eq!(std::fs::read_to_string(wurzel.join("bleibt.txt")).unwrap(), "bleibt", "zurück am alten Ort");
     assert!(!korb.join("bleibt.txt").exists());
-    #[allow(clippy::permissions_set_readonly_false)]
-    rechte.set_readonly(false);
-    std::fs::set_permissions(korb.join(".herkunft"), rechte).unwrap();
     let _ = std::fs::remove_dir_all(&wurzel);
 }

@@ -26,6 +26,13 @@ bench = false
 
 # Hardware-Test: `cargo run --release --bin hwtest`
 [[bin]]
+name = "panelmess"
+path = "src/bin/panelmess.rs"
+harness = false
+test = false
+bench = false
+
+[[bin]]
 name = "hwtest"
 path = "src/bin/hwtest.rs"
 harness = false
@@ -94,6 +101,27 @@ debug = true
 # die Decoder-Crates bleiben auf opt-level 3.
 [profile.release.package.desktop]
 opt-level = "s"
+# H4: Schleife und Treiber der Firmware selbst; was rechnet, steckt in
+# `kern`, `pudding-core` und den C-Teilen.
+[profile.release.package.pudding-p4]
+opt-level = "s"
+[profile.release.package.konsole]
+opt-level = "s"
+# Dialoge, Einstellungsdateien, Knöpfe und die Bibliotheken für C-Programme;
+# Bild-Entpacker und -Schreiber darin sind einzeln auf Tempo gestellt
+# (`optimize(speed)`).
+[profile.release.package.kolibri]
+opt-level = "s"
+# Zahlen, Texte, Dateien, Fäden: Was davon in Schleifen läuft, steckt ohnehin
+# in den Crates, die es benutzen. (Cargo warnt „did not match any packages“,
+# weil diese drei erst mit `build-std` dazukommen. Es wirkt trotzdem: Der
+# Compileraufruf bekommt opt-level=s, nachgesehen mit `cargo build -v`.)
+[profile.release.package.std]
+opt-level = "s"
+[profile.release.package.core]
+opt-level = "s"
+[profile.release.package.alloc]
+opt-level = "s"
 
 [profile.dev]
 opt-level = "s"
@@ -102,8 +130,7 @@ debug = true
 [package.metadata.esp-idf-sys]
 # Gemeinsame Einstellungen + Chip-Revision. Das angeschlossene Board meldet
 # laut `espflash board-info` Revision v1.3 → Profil rev1_3 (360 MHz,
-# PSRAM 200 MHz). Für ein Board mit Revision v3.x hier
-# "sdkconfig.defaults.rev3_x" eintragen und `cargo clean`.
+# PSRAM 200 MHz). Für Revision v3.x: `bauen_flashen.ps1 -ChipRevision rev3_x`.
 esp_idf_sdkconfig_defaults = ["sdkconfig.defaults", "sdkconfig.defaults.rev1_3"]
 
 # Panel-Treiber des Herstellers (Initialisierungsfolge des HX8394) und der

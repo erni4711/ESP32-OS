@@ -43,7 +43,7 @@ fn hell(x0: usize, x1: usize, y0: usize, y1: usize) -> usize {
 
 #[test]
 fn uhren_waehlen_und_entsperren() {
-    let wurzel = std::env::temp_dir().join("esp32os_z91_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_z91_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\n").unwrap();

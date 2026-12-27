@@ -1,6 +1,6 @@
 # STATUS – ESP32-OS
 
-Stand: 23.12.2026 (neuester Eintrag direkt unten) – **Gesamtauftrag 24.11.** (ersetzt den vom 23.11.
+Stand: 25.12.2026 (neuester Eintrag direkt unten) – **Gesamtauftrag 24.11.** (ersetzt den vom 23.11.
 nachts): Teil A erledigt (v1.0.2 veröffentlicht), Teil B Browser, Teil C
 v1.1 (Konsole, WLAN 6, Standby), Teil D Vorsprung (Absturzschutz,
 Dateimanager, Shell, Medienplayer, App-Store); nach B, C, D je eine
@@ -8,6 +8,504 @@ Stabilitätsrunde und ein Release-Vorschlag. Plan: PLAN.md, „Gesamtauftrag
 24.11.“ und Abschnitte I–L.
 Repo: dieser Ordner, Branch `esp32-os`; öffentlich wird nur `main`
 gepflegt (eigener Anfangscommit, siehe CLAUDE.md).
+
+## 25.12. nachts – H4/H5: Kacheln, zwei Ebenen, Browser nativ
+
+- Der Nutzer will volles Tempo bis Samstag, 26.12., 13:00: drei Helfer
+  arbeiten gleichzeitig (Scrollen im Kern in `wt_d`, Durchgang System in
+  `wt_b`, Durchgang Programme in `wt_c`), alle ab `163a7eaa`.
+- Bildausgabe: zwei nie unterbrochene DMA-Ketten (holen und bringen), gemessen
+  12,95 ms je Vollbild am Waveshare; Übergänge holen das zweite Bild
+  mit und mischen nur noch im internen RAM; grosse Flächen blenden in
+  Achtel- statt Viertelstufen.
+- Firmware mit dem nativen Browser liess sich nicht linken
+  (`rust_eh_personality` fehlt): Auslöser waren `extern "C-unwind"`-Zeiger als
+  Rückruf; jetzt `extern "C"` (laufen im Kern-Abschnitt, dort endet kein
+  Programm).
+- Waveshare neu gesichert und zweimal gleich gelesen
+  (`sicherung/waveshare_20261224f`).
+- 25.12. 03:10: Messung k5 (beide Boards, 0 Abstürze): Guition 80, Waveshare
+  572 ausgelassene Bilder. Ursachen gefunden und im Arbeitsbaum behoben
+  (`wt_h`): Rollen legte zwei Bilder mit der CPU übereinander; die Bildausgabe
+  kopierte und verglich nach einem Tipp ganze Fensterbilder; ein Fenster blieb
+  unter dem Finger stehen, während sein Programm malte. Messung k6 läuft auf
+  beiden Boards zugleich (`beide.sh`). Einzelheiten: `NATIV.md`.
+- 25.12. 03:50: Messungen k6 und k7 (je 7 min, rund 155 Abläufe, 0
+  Abstürze): Waveshare 312, dann 153 ausgelassene Bilder; Guition 5, dann 3.
+  Planen läuft jetzt neben dem Zeichnen, Mischen als Vektorbefehl in Feldern.
+  Selten gebrauchte Teile von ESP-IDF sind auf Grösse übersetzt (50 KB
+  weniger Abbild). Unabhängige Prüfung der Bildausgabe: elf Fehler gefunden und
+  behoben (mögliche Hänger beim Drehen und Minimieren, Bildreste, doppelt
+  freigegebene DMA-Kanäle). Nächste Messung: k8.
+- 25.12. 04:35: k8 und k9 gemessen (0 Abstürze). Waveshare 169, dann 109
+  ausgelassene Bilder von 5333, Guition 4 von 4486. Ursache beim Schliessen:
+  Der Kern zeichnete das Fenster, dessen altes Bild zuerst stehen bleibt,
+  noch dreimal ganz; behoben im Arbeitsbaum (`b9cf3f02`). Dabei gefunden:
+  Beim Seitenwechsel rechneten Kacheln am Rand der Kante mit einer anderen
+  Deckung (schmale Streifen); behoben, mit Test. Stand des Arbeitsbaums mit
+  allen Helferarbeiten: `4478e6bc`. Nächste Messung: k10.
+- 25.12. 05:00: k10 gemessen: Waveshare 28 ausgelassene Bilder in 153
+  Abläufen (vorher 109), Guition 3; Öffnen, Schliessen, Menüs, Seitenwechsel
+  und fast alle Fensterzüge am Waveshare 0. Übrig: App-Store rollen (13),
+  Kalender ziehen (6), je eins beim Rollen. Sieben Helfer arbeiten: Rollen im
+  Kern, Animationen im Bildtakt, Startzeit, Speicher am Waveshare (Browser und
+  Bildbetrachter starten dort nicht), Programme, sofortige Antwort beim
+  Antippen, Dauertests. Als Nächstes: Fotos aller Bildschirme, dann k11.
+- 25.12. 06:05: k11 gemessen (0 Abstürze): **Guition 0 ausgelassene Bilder**
+  von 4558 in 159 Abläufen (Ausgangswert 1299), Waveshare 23 von 5701 (2696).
+  Start: Desktop nach 720 ms (vorher 1440) bzw. 518 ms. Übrig am Waveshare:
+  App-Store rollen und das erste Bild beim Ziehen grosser Fenster; dafür
+  zeichnet das Rollen nun nur noch, wo vorher oder nachher etwas steht. Der
+  Browser startet am Waveshare weiter nicht. Gemeinsamer Stand aller Helfer:
+  Arbeitsbaum `wt_h`. Nächste Messung: k12.
+- 25.12. 06:55: k12 am Guition: wieder 0 ausgelassene Bilder (4378 in 155
+  Abläufen), 0 Abstürze, Flash läuft mit 80 MHz. Das Abbild fürs Waveshare war
+  24 KB zu gross; selten gebrauchter Code ist jetzt auf Grösse übersetzt.
+  Zusammengeführt (Ref `refs/lokal/basis`, Arbeitsbaum `wt_l`): Vorrat beim
+  Fensterziehen, Antippen mit sofortiger Antwort, Fensterbilder packen bei
+  knappem Speicher (Browser am Waveshare), Nachrichten, Wetter und Radio laden
+  nebenher, Spiele in Displaypunkten, Animationen der kleinen Spiele in jedem
+  Bild, volle Höhe am Guition, Passwörter, Tastatur schliesst mit dem Fenster.
+  Als Nächstes: k13 auf beiden Boards, dann Spiele messen.
+- 25.12. 07:20: **k13 fand nicht statt**: Das Abbild war auf beiden Boards zu
+  gross (Waveshare 6 310 368 von höchstens 6 225 920 Byte, Guition 6 134 976
+  von 6 094 848). Das eigene Sortieren und Zahlenlesen sparte weniger, als die
+  neuen Animationen brauchen. Zwei weitere Wege, beide in `refs/lokal/k14`:
+  kurze Befehle „Zcb“ für Rust und C (Datenblatt ESP32-P4 v1.3, 4.1.1.1) und die
+  Standardbibliothek auf Grösse. Berichtigung: Das zweite galt hier als
+  wirkungslos, weil Cargo „did not match any packages“ warnt. Am Compileraufruf
+  nachgesehen (`cargo build -v`), kommt `opt-level=s` bei `core`, `alloc` und
+  `std` sehr wohl an. Zusammen brachten beide nur 21 KB (6 289 360 Byte,
+  allerdings schon mit dem neuen Blättern darin).
+- 25.12. 07:45: **Abbild 110 KB kleiner, passt wieder** (Waveshare 6 179 664
+  Byte, 46 KB Luft): Rust liess den Linker Aufrufe nicht kürzen
+  (`+relax` in `firmware/.cargo/config.toml`), 25 515 Aufrufe waren 8 statt 4
+  Byte lang; nachgezählt sind es jetzt 0. Weitere Reserve, falls nötig: 49 818
+  Aufrufe gehen weiter als 1 MB, die Hälfte davon zu den gemeinsamen Routinen
+  zum Sichern der Register. Lägen die in der Mitte des Codes, wären viele kurz.
+  Messungen laufen ohne Aufsicht: `kette14.sh` (k15, zweiter Ablauf, unter
+  Last), dann `kette16.sh` (k16 mit Bildern/PDF am Finger, Reglern, Meldungen
+  und fünf Fehlern bei Speichernot; danach die Spiele am Guition).
+- 25.12. 08:00: k15 am Waveshare gemessen (0 Abstürze, der **Browser startet
+  dort erstmals**, mit 8,7 MB): 205 von 5760 Bildern ausgelassen, schlechter
+  als k11 (23 von 5701). Davon neu: Blättern im Kalender 75 (das
+  Zusammensetzen der zwei Seiten kostet bis 80 ms je Bild), Ziehen, Öffnen und
+  Schliessen von PDF, Bildbetrachter und Browser 120 (Speichernot, zum Teil
+  liefen sie vorher gar nicht). Die übrigen 10: App-Store ziehen 6, Start 2,
+  Wetter und Sudoku je 1. Gefunden und im Stand k16
+  behoben: Der abgelegte Schreibtisch wurde je Zeile immer ab dem linken Rand
+  gelesen (`gepackt.rs`, jetzt mit Verzeichnis). Start 3014 statt 720 ms:
+  Der grössere Programmspeicher liess der JPEG-Einheit keinen Block für das
+  Hintergrundbild, die Software brauchte 2,7 s (behoben: Puffer aus dem
+  Programmspeicher). Offen: Kalender (Helfer g).
+- 25.12. 08:20: k15 am Guition: 30 von 4496 Bildern ausgelassen, alle im
+  Kalender. Fensterwechsel und Übersicht: Guition 10 von 818, Waveshare 45 von
+  701 (längste Bildarbeit 180,5 ms). Ursache: Rahmen wurden unter der Sperre
+  der Fensterwelt gezeichnet. Behoben (3958f6f5, 1f23dc4a im Arbeitsbaum,
+  Kerntests grün). `schau_8` war ein echter Fehler (Seite blieb um 2 Punkte versetzt
+  stehen), behoben. Neu im Stand k16: weiche Ränder mit Vektorbefehlen, echtes
+  Rauschen vom Start für Passwörter und Schlüssel, PDF und Bilder am Finger,
+  Regler und Musik in vollem Takt, fünf Fehler bei Speichernot. Der Commit
+  „Browser: Seite bis an den Rand“ wartet noch auf eine Korrektur (Helfer f).
+- 25.12. 09:45: neues Ziel des Nutzers (ganzes System High-End, selbst
+  arbeiten statt vieler Helfer, 5-Stunden-Limit einteilen, am Ende 30 Minuten
+  Stresstest). k16 und k17 gemessen (derselbe Code, 1f23dc4a), 0 Abstürze.
+  Waveshare 133 und 135 von rund 5830 ausgelassen (k15: 205), Start wieder
+  0,79 s (k15: 3,01 s), PDF 0 (34). Offen dort: Kalender 64–68, Browser und
+  Bildbetrachter am Titel ziehen je 20–22, deren Öffnen/Schliessen 2–8,
+  App-Store 4–9 (die Vektorbefehle für die weichen Ränder rechnen 4-mal so
+  schnell, brachten dort aber nichts Messbares). Guition 39 und 36 von 4487,
+  bis auf 1 alle im Kalender. Der Fensterwechsel (zweiter Ablauf) ist noch
+  nicht nachgemessen. Desktop-Tests: 56 grün, `einmal_offen` rot (zu klären:
+  Fensterwechsel-Änderung oder wacklig). Abbild Waveshare 6 210 432 von
+  6 225 920 Byte: nur noch 15 KB Reserve.
+- Entscheidung: Programme, deren Fenster gerade gezogen wird, malen erst nach
+  dem Loslassen (höchstens 3 s später), statt das Fenster anzuhalten.
+- 25.12. 11:00: **kritischer Durchgang** durch alle Programme und
+  Einstellungen: 68 Funde (K01–K68 in PLAN.md), 28 behoben und getestet
+  (Arbeitsbaum `wt_l`, 65ba6c5a), der Rest bei fünf Helfern. WLAN-Helfer
+  übernommen (16 Commits). Entscheide: „Sperren nach X“ sperrt nach X, nicht
+  mehr, sobald der Bildschirm ausgeht. Für eine vergessene PIN gibt es keinen
+  Umweg über die SD-Karte (das wäre eine Hintertür), nur den Hinweis auf das
+  Neuaufspielen. „Gerät zurücksetzen“ löscht alles ausser Doom-WAD und
+  Quake-PAK. Update startet nicht mehr von selbst neu.
+- Zuverlässigkeit dazu: SD-Karte im Betrieb suchen, Neustart nach 90 s ohne
+  Bild mit Erklärung, Meldung bei neu angelegtem Speicher, beschädigte
+  Einstellungsdatei blockiert das Speichern nicht mehr. Ohne SD-Karte an
+  beiden Boards lässt sich das Einhängen im Betrieb nur ohne Karte prüfen.
+- k18 (Netz mit Priorität 4): Download am Waveshare 126 statt 398 ausgelassene
+  Bilder.
+- k19 (4919fbaf, 11:35): Abbild 6 170 128 Byte, passt mit 55 KB Reserve.
+  Guition 37 ausgelassene von 4497 Bildern (k17: 36), 36 davon beim Blättern
+  im Kalender; zu spät 28 statt 39, Listen im App-Store und in den Nachrichten
+  folgen jetzt nach 2 Bildern. Waveshare 265 von 5767 (k17: 135): Der
+  Bildbetrachter endete mit „Speicher voll“, die Meldung blieb stehen, und
+  jedes Fenster darunter kostete 2 ms mehr je Bild.
+- Ursache gefunden (Bisect: 8ab1b30f, Verzeichnis der abgelegten Bilder) und
+  behoben (738174df): Der Programmstart prüfte nur den grössten Block, das
+  Fenster danach auch den gesamten freien Platz. Test speicher_waveshare
+  wieder grün.
+- Übernommen: Blättern per DMA (a23fae26, 0b15ce3c, 3c12477c), kleine Spiele
+  mit angefangenen Partien (212c364b), WLAN-Rest (d4a2d67f). Die Liste der
+  NetSurf-Quellen in C:\ns zeigte seit 08:39 auf einen Helferbaum: k19 hat
+  dessen Browser-Anbindung. Helfer benutzen jetzt `NETSURF_QUELLEN`
+  C:\nr12\3.11; vor k20 wird die Liste neu erzeugt.
+- 11:45: Grosse Spiele übernommen (1c35f54b, 515c2777): Doom und Quake gehen
+  nach der Home-Taste angehalten weiter, Helligkeit und Lautstärke des Geräts
+  gelten auch dort, bei dunklem Schirm stehen sie. Offen: die beiden Tests
+  weiterspielen mit WAD und PAK (Hauptbaum), Firmware am Guition.
+- Überlauf im neuen Blättern gefunden und behoben (cb6f1687): Eine Seite ohne Bogen
+  rechnete mit einem leeren Ausschnitt.
+- Stresstest fertig: werkzeuge/board/stress_ablauf.py, Runden von knapp zwei
+  Minuten, 30 Minuten in 7 KB (Autopilot: !runden, !vorn).
+- 12:00: Dateien und Werkzeuge übernommen (17 Punkte, 1a3aab38 bis 8990381b),
+  18 Testprogramme grün, alle 27 neuen Bilder angesehen. Doom und Quake gehen
+  mit echten Spieldaten nach der Home-Taste weiter (Test weiterspielen).
+- k19 unter Download-Last: Waveshare 121 von 1107 Bildern ausgelassen (k17:
+  398 von 834), Guition 31 von 913 (119 von 844). Neu (d513379a): Der
+  WLAN-Treiber holt Pakete erst nach dem Bild ab; Messung last20 folgt.
+- Messfehler gefunden (735776d4): Im Autopilot war der Schwung abgeschaltet,
+  Ausrollen und Gummiband der Listen waren nie gemessen. Ab k20 zählen sie mit,
+  die Zahlen sind mit k19 darum nur für die übrigen Abläufe vergleichbar.
+- k20 (735776d4, 12:21): Guition 1 von 4988 Bildern ausgelassen (k19: 37),
+  Waveshare 84 von 6458 (k19: 265, k17: 135), je 0 Abstürze. Die Listen in
+  Einstellungen und Dateien rollen auch beim Ausrollen ohne Lücke.
+- Ursache der meisten übrigen Ausfälle am Waveshare: Das Glas des Fensters
+  entstand bei jedem Wischen neu (100 bis 240 ms) und in jeder Lücke in jedem
+  Bild noch einmal. Neu liegt es einmal für den ganzen Schirm fertig im Pool
+  (kern/src/glasbild.rs); die Taskleiste rechnet es im Leerlauf.
+- Zweite Ursache (Browser, PDF, Bilder): Der abgelegte Schreibtisch lag in
+  ganzen Zeilen, je Kachel las die CPU quer durch den Speicher (bis 33 ms je
+  Bild). Er liegt jetzt in Feldern von 16 × 16 Punkten.
+- 13:10, in wt_l übernommen (5e54bca1 und danach): Glas des Fensters einmal
+  fertig im Pool, Schreibtisch in Feldern, neun Browser-Commits (Downloads,
+  Adressfeld, seitliches Schieben, Auswahllisten, 100 %, Verlauf löschen,
+  Startseite, RSS), Hintergrundbild rückt im Pool beiseite (b17a00fa: Browser
+  startet auch nach einem Wechsel hell/dunkel), Eingabefelder und Reiter
+  leuchten sofort (a94d6427, Test reaktion über 41 Programme).
+- Unabhängige Prüfung des Diffs 1f23dc4a..06d5ed1c durch fünf Leser: 28
+  Befunde. 22 davon ausserhalb des Browsers, alle behoben (eada6f88), darunter
+  Neustart ins Spiel ohne Sichern, „Dateien“ hing beim Wechsel hell/dunkel
+  während des Kopierens, Quake verlor den Stand. Neuer Test neustart; ohne die
+  Behebung sind neustart und dateimanager rot. Sechs im Browser stehen offen
+  (Kommentare in CSS-Variablen, helles Design im hellen System, color-scheme,
+  Ordnerliste dunkel, Neuladen trotz angekreuzter Kästchen).
+- Kein Riss beim Blättern: Der Test blaettern war unter Volllast rot, weil ein
+  Programm sein Fenster gerade gesperrt hielt; die Ausgabe zeigt dann ein Bild
+  lang den alten Stand. Der Test unterscheidet das jetzt (30 von 30 grün).
+- k21 (06d5ed1c, wie k20 mit Zeilen SPAET): Waveshare 91 von 6463, Guition 1
+  von 4989 ausgelassen. Unter Download (last20): Waveshare 103 von 1428,
+  Guition 31 von 931.
+- GitHub: neue Kommentare in den Pull Requests 8 und 14 beantwortet (vom
+  Nutzer freigegeben). Beides nur hinter einem gemeinsamen Bau-Schalter für
+  Entwickler, nie in Releases. Warten auf erni4711.
+- desktop/tests/blaettern bei Mass 5 ist mit der neuen Unterscheidung
+  dreimal von drei grün; der schnellere Blättern-Patch bleibt als Reserve
+  liegen, der Kalender braucht ihn nicht mehr.
+- k22 (5e54bca1): Guition 1 von 4995 Bildern ausgelassen, Waveshare 88 von
+  6508. Kalender beim Blättern 2 statt 19, Browser 3 statt 7. Schlechter: alle
+  Listen am Waveshare 1 bis 2 ms je Bild langsamer (App-Store 41 statt 28).
+  Ursache: Das Glasbild liegt am Schirm ausgerichtet, die Stücke beginnen an
+  den Spalten des Fensters; der Ring schreibt sich den Grund jetzt einmal
+  passend ab (1e6ae855).
+- Einstellungen, Speicher, Titel (16 ausgelassen): Zwischen zwei Zügen am
+  Titel begann das Programm neu zu zeichnen, das Fenster blieb stehen. Es
+  wartet nun auch beim Nachfassen (90fca3f0).
+- Nachrichten: Tagesschau ohne zwei Umleitungen, rund 1,2 s schneller
+  (d09c0c52). Messung zählt nur noch Änderungen am berührten Fenster
+  (a0106c1f).
+- Noch offen am Waveshare: „einstellungen style ziehen“ antwortet beim ersten
+  Wischen nach 6 bis 7 Bildwechseln (vermutlich malt das Programm gerade eine
+  Vorschau, `motiv_erneuern`, während das Fensterbild wandert); „appstore
+  titel“ erstes Bild 44 ms (der Ring faltet sich ins Fenster, wenn man es
+  gleich nach dem Rollen zieht).
+- Zweiter Ablauf von k22: Waveshare 9 von 703, Guition 5 ausgelassen, 0
+  Abstürze. Neuer grösster Fund (K75): Die Karten der App-Übersicht fuhren am
+  Waveshare nur mit rund 11 Bildern je Sekunde. Seither verkleinert sie der
+  Compositor selbst (`kern/src/vorschau.rs` `stellen`, `Karten`), in wt_l,
+  noch nicht committet und nicht am Board gemessen.
+- Glas mit Glanz (Leiste, Seitenleiste, Menü, Übersicht) rechnete jede Zeile
+  neu; jetzt nur noch jede vierte bzw. achte (`glas::toenen`, wt_l). Vorher/
+  nachher misst `!messen` am Ende des zweiten Ablaufs.
+- k23 baute erst nicht: überflüssiges `pub` in `store.rs`, behoben (e391d80d).
+  Alle Commits aus wt_m bis dahin sind in wt_l.
+- In wt_m, noch nicht committet: Vorschauen im Stil warten, solange ein Finger
+  auf der Seite liegt (K73). Test einstellungen grün.
+- Bereit als Änderung, noch nicht eingebaut (Notizordner): Schlange zeichnet
+  beim Start nur den Satz neu statt alles (pg7.py), Messung trennt Warten und
+  Zeichnen (pg8.py; Anlass: Der Grund der Tastatur braucht am Guition 54 bis
+  92 ms, gerechnet wären 5).
+- **k23 am Board (e391d80d):** Waveshare 44 statt 88 ausgelassene Bilder von
+  6417 (App-Store 46 → 11, Speicher 16 → 0), Guition 1 von 4981; zweiter
+  Ablauf 6 von 688 bzw. 0 von 1072. 0 Abstürze, 0 SDIO-Fehler.
+- **App-Übersicht:** Der Zufallstest fand zwei echte Fehler des neuen Wegs:
+  eine Geisterkarte über dem nächsten Programm im selben Platz, und ein Loch,
+  wenn ein Fenster kurz nur ein leeres Ersatzbild hat. Beide behoben (Test
+  `karten_weg`), Zufallstest in drei Massstäben mit fünf Saaten grün.
+- **Tipp verschluckt:** Rollte eine Liste noch aus, hielt jede Berührung im
+  selben Fenster sie nur an, auch auf Reitern und Knöpfen daneben. Am
+  Waveshare ging so in den Nachrichten der Wechsel auf den zweiten Feed
+  verloren. Jetzt gilt der Tipp (Test `tipp_neben_liste`).
+- **Neue Messgrösse „gebremst“:** Fehlen einer schnell gerollten Liste die
+  nächsten Zeilen, wird sie langsamer, ohne dass ein Bild als ausgelassen
+  zählt. `MESSUNG` nennt jetzt, wie viele Bilder lang das so war.
+- Rollen zeichnet nur noch die Streifen neu, in denen etwas steht oder stand;
+  die Karte am Finger setzt in der Übersicht auch der Compositor (geglättet);
+  der gepackte Schreibtisch liegt in dichten Feldern Punkt für Punkt da
+  (Anlass: Browser, Bild- und PDF-Betrachter schliessen mit 30 bis 47 ms je
+  Bild). Die ersten zwei misst k24, das dritte k25.
+- K74 (Titel greifen gleich nach dem Rollen, einmal rund 30 ms): Den Inhalt
+  mitwandern zu lassen wäre teurer, weil dann jedes Bild beim Ziehen zwei
+  Quellen braucht. Der Weg ist, `r.zeichnen` selbst schneller zu machen (DMA
+  für den Grund, zwei Kerne).
+- **Öffnen gemessen (k23, vom Start des Fadens bis zum ersten fertigen
+  Bild):** Waveshare meist 105 bis 180 ms, Guition 66 bis 120. Ausreisser am
+  Waveshare: Bildbetrachter 466, Info 317, Notizen 268, Zahlenschieber 248,
+  Radio 227. Rund 93 ms davon ist bei allen dasselbe: Fenster anlegen und mit
+  Glas füllen. In wt_m (noch nicht am Board): Liegt der Finger auf einem
+  Symbol, füllt der Desktop oder das Startmenü dieses Fenster schon
+  (`vorrat.rs`, Test `oeffnen`).
+- Fenster am Titel ziehen, Rechnung für den Waveshare: 12,7 ms braucht allein
+  das Holen, Drehen und Bringen des ganzen Bilds, 15,14 ms sind Platz. Bei
+  Browser und Bildbetrachter kommen 1,7 bis 2,2 ms je Kern für das Auspacken
+  des Schreibtischs dazu; das nimmt der Commit 9fa5183a (k25) weg.
+- Notizen: Der erste Tastendruck zeichnet nur noch Text und Titel statt des
+  ganzen Fensters (Guition 34 ms).
+- Alle Roll-, Gesten- und Zufallstests in wt_l grün; `d4_kontextmenue`
+  unterscheidet sich nur um den neuen Glasglanz (214 Punkte, höchstens 9
+  Stufen) und wird mit den anderen Bildern erneuert.
+- **k24 (561a1d3e) gemessen, zwei Rückschritte gefunden.** Guition 4985 Bilder,
+  1 ausgelassen, 23 zu spät (wie k23). Waveshare 53 statt 44 ausgelassen, und
+  Browser und Bildbetrachter starteten dort gar nicht (-30, kein Speicher).
+  1. Die im Voraus gezeichnete Bildschirmtastatur belegt am Waveshare 1,2 MB.
+     Der Platz fehlte grossen Programmen beim Start und rollenden Listen
+     (Nachrichten und „Stil“ 20 statt 80 Bilder). Jetzt gibt der Dienst sein
+     unbenutztes Fenster her, sobald jemand den Platz braucht, und zeichnet es
+     in Ruhe neu. `speicher_waveshare` prüft Start und Rollen neben ihr.
+  2. Listen nur streifenweise neu zu zeichnen sparte am PC Punkte, am Board
+     kostete das Planen 3 bis 4 statt 0,6 ms je Bild: zurückgenommen. Der
+     strengere Test dazu bleibt.
+- Bildbetrachter: Das Fenster steht sofort, das Bild kommt nach dem Laden
+  (vorher am Waveshare 466 ms nichts). „Lädt …“ steht nur bei grossen Dateien.
+
+- k25 (c75179bd) baut: Tastatur weicht, Bildbetrachter mit Fenster zuerst,
+  Öffnen unter dem Finger, Fenster ziehen samt rollender Liste, dichte Felder
+  roh. Zweiter Ablauf von k24: Waveshare 23 von 720 ausgelassen (Übersicht
+  „Karte wählen“ 127 ms, Fensterwechsel 6), Guition 7 von 841. Beide Ursachen
+  gefunden (PLAN K80, K81), Behebung in wt_i für k26.
+
+- k25 am Board (vorher k23): Waveshare 46 von 6496 Bildern ausgelassen (davon
+  App Store 33), 50 spät; Guition 1 von 4966, 19 spät. Bildbetrachter startet in
+  114 statt 466 ms, Browser 146 statt 223, Info 230 statt 317. Zweiter Ablauf
+  Waveshare: 10 von 1012 ausgelassen.
+- Fürs nächste Bild (k26) gebaut, PLAN K83 bis K89: Kachelvorrat statt halbierter
+  Stücke, Ring ins Fenster beim Fassen, Heap-Abfrage ohne Sperre, schnelleres
+  Glas und Blättern, ehrlichere Messung der Reaktion. `last25` entfällt, k26
+  misst die Last.
+
+- k26 am Board (vorher k25): Waveshare 44 von 6546 Bildern ausgelassen, 27 spät
+  (vorher 50); Guition 0 von 4954, 6 spät, höchstens 23 ms. 0 Abstürze. App
+  Store: Titel ziehen 2 statt 24, Rollen dagegen 23 statt 9, weil jetzt alle
+  Zeilen da sind und der Speicherbus voll ist (PLAN K90). Zweiter Ablauf
+  Waveshare: 21 von 971 (vorher 10 von 1012), Ursachen in K92 und K93.
+- Entscheid: gezeichnet, geholt und gebracht werden nur noch die Zeilen einer
+  Kachel, die sich ändern (43ae2f59). Das spart beim Rollen einer Liste mehr als
+  die halbe Fläche, die Bilder sind in allen Massstäben punktgleich.
+- GitHub: Vorschlag für den LCD-X mit Chip v3.x beantwortet; Ton, Akkustand und
+  SHT3x sind dort auf v1.3 und v3.2 bestätigt (kommt in die README).
+- Browser: zwölf Korrekturen aus einem eigenen Baum übernommen (PLAN K99).
+- Fotos beider Boards kritisch durchgesehen: Sperrbildschirm blitzt jede Minute
+  leer auf, WLAN-Analyse steht während der Suche still, Wetter fragt ohne WLAN
+  nach einem Ort (PLAN K103 bis K106). Alle drei behoben, am Board noch zu
+  prüfen. Lauf ohne WLAN am Guition: alle Programme sagen „Kein WLAN“ und laden
+  nach dem Verbinden (K03 erledigt).
+- Entscheid: Der Schirm wartet bis 400 ms auf ein fertiges Bild (vorher 100).
+  Ein halbes Bild ist schlimmer als eines, das kurz stehen bleibt.
+- Gegenprüfung der zwölf Browser-Korrekturen: sechs Rückschritte in der
+  Darstellung gefunden, werden behoben, bevor etwas veröffentlicht wird (K108).
+- Absturz der Messfirmware k27 geklärt: Der Vorrang am Speicherbus liess den
+  Cache verhungern (K109). Entscheid: Alle bleiben gleichberechtigt; beim
+  Wechseln der Fenster war das ohnehin nicht langsamer (0 bis 1 statt 1 bis 2
+  ausgelassene Bilder). Vier Lücken aus der Prüfung des Handbuchs behoben (K111
+  bis K114): Sicherung, Notizen, verstecktes WLAN, Texte.
+- **k28 gemessen, Suchrunde 1 (25.12. abends):** 0 Abstürze auf beiden Boards. Waveshare 20 ausgelassene Bilder in 6102 (k26: 44), Guition 0 in 4953. Fenster und Übersicht am Waveshare 45 in 972: zwei Ursachen gefunden (K115, K116) und im Code behoben. 15 Funde im Code behoben (K118), 35 aus Bildern offen (K119). Messung k30 auf beiden Boards läuft. Nächste Schritte: k30 auswerten, K119, K120, Zweige der vier Helfer übernehmen, dann alles in den Hauptbaum.
+- **k30 bis k32 gemessen (25.12. abends):** 0 Abstürze, 0 Neustarts auf beiden Boards. Hauptablauf Waveshare 28 ausgelassene Bilder in 6644 (k30: 29), Guition 1 in 4935. Fenster und Übersicht: Waveshare 18 in 1053 (k30: 35), Guition 1 in 978. Nachrichten behoben (K117).
+- WLAN reagiert 30-mal schneller: Der Funkteil bleibt wach, solange der Bildschirm an ist (Ping 62 auf 2 ms, K121). Entscheid: Pausen nur bei dunklem Schirm ohne Verkehr, dann zählt der Akku mehr.
+- Gegenprüfung durch einen zweiten Leser: 6 Funde, alle behoben (K124). Nächste Messung k33 mit den schnelleren Karten (K125).
+- **k33 bis k35 gemessen (25.12. nachts):** Guition k33 0 ausgelassene Bilder in 4979 (Hauptablauf) und 0 in 983 (Fenster und Übersicht). Waveshare k34 28 in 6535, k35 33 in 6623; davon 25 in der Liste des App-Stores und im Kalender. 0 Abstürze. WLAN mit 2 ms Ping belegt (K121).
+- Ursachen am Waveshare jetzt je Bild sichtbar (Stichprobe beider Kerne jede ms, Liste aller Kopien der CPU): geteilte Kacheln an Fensterkanten (K131), Streifen neben Listen (K133), Cache-Pflege (K134), Stillstände der DMA (K132). Die ersten beiden sind behoben.
+- Browser, zweite Runde: 18 Korrekturen übernommen (K135). Suchrunde 2 läuft (K137).
+- **k36 und k37 gemessen (25.12. nachts):** Waveshare 19 ausgelassene Bilder in 6533 und 20 in 6629 (k35: 33), 0 Abstürze. Programme öffnen im Mittel in 157 statt 177 ms. Die Kachelteilung wirkt (K131), der Vorrang am Speicherbus nicht (K132, verworfen).
+- Neue Ursache gefunden: Es fehlt vor allem Programmcode im Cache, nicht Daten (K138). Versuch läuft als k38, dazu Kalender (K139).
+- Suchrunde 2 (K137), schnelleres Zeichnen der Programme (K140) und die Gegenprüfung (K141) sind übernommen; 11 Funde im Browser sind in Arbeit.
+- **k39 gemessen:** Waveshare 16 ausgelassene Bilder in 6439 (k37: 20), Fensterwechsel und Übersicht 13 statt 22, 0 Abstürze, Programme starten im Mittel in 145 statt 157 ms. Ursache der Stillstände (K132) war das Schlafen beim Warten auf die DMA; behoben.
+- **Berichtigt:** Die Zahlen zum fehlenden Programmcode im Cache (K138) stammen aus dem falschen Abschnitt des Bilds. Zähler verschoben; k40 misst mit und ohne den Code im internen Speicher.
+- Für k40 dazu: schnelleres Schliessen grosser Fenster (K126), Übersicht in Blöcken (K142). Doku in 32 Punkten berichtigt (K143). Drei Helfer arbeiten: Browser-Funde, Abstürze und Datenverlust, Suchrunde 3.
+- **k39 Guition, k40 beide Boards:** Guition 1 von 4929 Bildern ausgelassen, im
+  zweiten Ablauf 0 von 985; Waveshare 12 von 6416 (k39: 16) und 13 von 1043.
+  Keine Abstürze. Programme starten am Guition im Mittel in 66 ms.
+- **Vorausarbeiten:** Was sich ohne Finger bewegt, hat jetzt einen Bildwechsel
+  Vorrat; ein einzelnes Bild von 22 ms fällt damit nicht mehr aus (Test). Unter
+  dem Finger bleibt es bei zwei Bildwechseln bis zur Antwort. Messung k41.
+- **Entscheid:** heisser Code im internen Speicher bringt nichts und kostet
+  21 KB (K146), er bleibt draussen.
+- **Startzeiten:** Das leere Fenster kam zu früh und bremste die Programme aus
+  (K145), behoben.
+- Plan durchgesehen: 44 Punkte mit Messwert oder Test abgehakt.
+- **k41 gemessen (beide Boards):** Guition 0 von 5052 Bildern ausgelassen, im
+  zweiten Ablauf 1 von 991. Waveshare 19 von 6462 und 7 von 1038 (k40: 13).
+  Programme starten wieder schnell (App-Store 165 statt 324 ms, K145). Von den
+  19 fallen 11 beim Ziehen von Fenstern in voller Grösse an: Dort sind beide
+  Kanäle der DMA mit 14 bis 15 von 15,1 ms ausgelastet.
+- Ein Neustart am Waveshare war mein Messbefehl (`!messen` wollte 8 MB auf
+  einmal), kein Programm. Er bricht jetzt ab, statt neu zu starten.
+- Datenverlust und kaputte Dateien: 9 Funde behoben (K150). Neu: K148, K149,
+  K151. Der Produktstand wird gerade auf dem Guition gemessen.
+
+- **Produktstand p1 gemessen:** Waveshare 14 von 6429 Bildern ausgelassen, im
+  zweiten Ablauf 9 von 1037 (5 beim Wählen einer Karte, K155). Mit vollem
+  Download nebenher: Guition 5 von 1111 (vorher 32 von 945), Waveshare 95 von
+  909 (vorher 163 von 483) und ein Programm ohne Speicher (K153).
+- 33 Nachweisbilder vom Guition, alle angesehen. Dabei gefunden: Webseiten
+  bleiben zu lange weiss (K152), dazu zwei Texte (K154).
+- **Suche nach Elementen im Browser in C statt JavaScript:** 156 → 9 ms am PC.
+- **Stand p2 (26.12., 0:35) im Bau für beide Boards:** Suchrunde 3 (zehn Funde),
+  WebP-Bilder, Menüs neben dem Bildschirm, Wikipedia gleich ohne JavaScript,
+  gepackte Fenster in Feldern, Karten der Übersicht, Platz für Fenster.
+- Nächster Versuch: Die CPU liest beim Ziehen ganzer Fenster einen Teil selbst
+  (K159), statt auf die DMA zu warten.
+- **p2 gemessen (26.12., 1:00).** Guition: 4907 Bilder, 0 ausgelassen; zweiter
+  Ablauf 983/0; unter Download (17 bis 19 Mbit/s) 1086/3. Waveshare: 6370/10
+  (p1: 14), zweiter Ablauf 976/6 (p1: 9). Kein Absturz. Rest am Waveshare:
+  App-Store rollen und am Titel ziehen, Kalender, Übersicht öffnen.
+- **Webseiten (K152):** Ursache im Empfang gefunden (siehe PLAN), Stand „netz“
+  geht auf den Guition. In Arbeit bei Helfern: Suchrunde 4, SVG im Browser und
+  Tempo der Stile, 60 Bilder für Pudding PANIK (K158).
+- **Webseiten, Stand „netz2“ (Guition):** Verschlüsselte Verbindungen stehen
+  nach 27 bis 670 ms statt 1300 ms, der Browser lädt von selbst, sobald das WLAN
+  da ist, „Schweiz“ ist zu lesen (K161 und K162 erledigt).
+- **K159 verworfen:** Holt die CPU einen Teil des Bilds selbst, fallen mehr
+  Bilder aus, nicht weniger. Der PSRAM ist der Engpass.
+- **In Arbeit:** Startmenü ohne Wartezeit (K165), Übersicht folgt dem Finger
+  (K164), Netz und Anzeige am Waveshare (H5).
+- **26.12., Startmenü am Waveshare 3 statt 106 bis 147 ms** (K165). Ursache der
+  langsamen Starts neben mehreren Programmen: 2,1 MB verlangt, 0,1 gebraucht
+  (K166); behoben, am PC unter 1 ms statt 150.
+- **Spiele (Guition):** Pudding PANIK 60,8 statt 40 Bilder/s in 512 × 320 (K158),
+  die nächste Stufe ist gebaut.
+- **Platz:** Daten ohne Verlust 67 KB kleiner (K169), damit passen SVG im
+  Browser (K160), Suchrunde 4 (K167) und die Spiele zusammen in die Firmware.
+- **Verworfen:** Netzmengen je Bild begrenzen (H5), kein messbarer Gewinn.
+- **Entschieden:** Eine weitere Korrektur in Fremdcode bleibt vorerst lokal, bis
+  sie gemeldet ist.
+- **Stand p3 gemessen:** Guition 5905 Bilder, 0 ausgelassen. Waveshare Hauptablauf 6362 Bilder, 8 ausgelassen (p2: 10),
+  Übersicht und Starts 982 Bilder, 4 ausgelassen (p2: 6), unter Dauerdownload mit 22 Mbit/s 35 statt 83 ausgelassene
+  Bilder und 31 statt 91 späte Reaktionen. Beide Boards ohne Absturz.
+- **Prüfung 4 (K173):** 20 Funde in eigenem Code, alle mit Test behoben (Speicher, Browser, Programme).
+- **Browser:** Platz für 35 KB gewonnen, 304 Tests grün. Neuer Fund K174: Die Seite lädt nach dem WLAN jetzt sofort.
+- **In Arbeit:** Suchrunde 5 mit drei Helfern (K172), Zeit je Bildstück am Waveshare messen (letzte fehlende Bilder).
+- **Stand p4, Guition:** 5901 Bilder, 0 ausgelassen. Unter Dauerdownload 2 von 1131 statt 16 von 1176: Der Grund
+  unter einer Liste findet jetzt Speicher. Waveshare wird gemessen.
+- **Übernommen in den Hauptordner:** alles seit H1 (227 neue, 388 geänderte Dateien, 359 Bilder). Die volle
+  Testreihe läuft, danach folgt das Veröffentlichen.
+- **Suchrunde 5, System und Spiele:** 9 Funde behoben. Der wichtigste: Ein Doppeltipp auf „Zurückholen“ ersetzte die
+  Einstellungen ohne Rückfrage (K175). Runde 6 läuft (Englisch, volle und leere Listen, rasches Tippen).
+- **Entschieden:** exFAT und das Formatieren von Karten bleiben weg (ohne Karte nicht prüfbar, ESP-IDF kann kein
+  exFAT). Ein laufender Verbindungsversuch wird nicht abgebrochen: Die Bedienung hält sofort an, nur ein Arbeiter
+  bleibt höchstens 8 s belegt.
+- **Stand p4, Waveshare:** 5 von 6354 Bildern ausgelassen (p3: 8), unter Dauerdownload mit 8 bis 21 Mbit/s 37 von
+  1443. Dabei gefunden: Der Browser startet dort manchmal nicht (K177), auch wenn genug zu räumen wäre. Das geht vor.
+- **Alltagsprogramme:** elf Behebungen übernommen (Notizen öffnen mit Tastatur, Kalendermeldung verdeckt nichts, Zeiten
+  der Nachrichten in der eigenen Zeitzone, beschädigte Musikdatei hält die übrigen nicht auf).
+- **Spiele am Guition (p5):** Pudding PANIK 60,5 Bilder pro Sekunde, Würfelwelt 30,2, beide bei 640 × 384. Die Auflösung
+  springt seltener, 8 statt 12 Mal (K158).
+- **Der Browser startet am Waveshare auch neben Uhr, Wetter und Notizen (K177).** Er tat es unter Last nicht, weil der freie
+  Speicher zerteilt war: Ein Fensterbild lag zwischen den Programmen. Solche Bilder rücken jetzt vorher weg. Am Board noch
+  nachzuweisen.
+- **Start am Guition:** Das Hintergrundbild nimmt dem System keinen Speicher mehr weg (K178).
+- **Suchrunde 5 fertig, Gegenprüfung 5 mit 21 Funden:** die sechs in den Programmen behoben, die im Browser in Arbeit (K172, K179).
+- **p6 gemessen, Rückschritt gefunden (K177):** Ein Programm, das Platz braucht, kämpfte beim Start mit der Taskleiste um den
+  Speicher. „Bilder“ öffnete in 4,2 statt 0,5 s und blieb im Messlauf offen, darum 68 statt 5 ausgelassene Bilder. Behebung in
+  Arbeit, Nachweis mit p7.
+- **Rund 38 KB interner Speicher mehr (K180, gerechnet), Einstellungen und Info öffnen schneller (K181).**
+- **Suchrunde 6 fertig (8 Commits, übernommen), Suchrunde 7 läuft** (System und Einstellungen; Spiele, Fernsteuerung, Doku).
+- **p7 am Waveshare, der bisher beste Lauf:** 6326 Bilder, 3 ausgelassen (p4: 5 von 6354). Der Browser startet jetzt neben Uhr,
+  Wetter und Notizen auch unter Dauerdownload (K177), und mindestens 83 statt 33 KB interner Speicher bleiben frei (K180).
+- **Drei neue Funde, zwei behoben:** weisses Aufblitzen des Browsers im dunklen Design (K183), knapper Systemspeicher am Guition
+  nach grossen Webseiten (K182), schwarze Logos auf dunklen Seiten (K184, in Arbeit).
+- **Suchrunde 7:** dritter Helfer für die Alltagsprogramme auf Deutsch und dunkel; bisher 20 Commits übernommen oder geprüft.
+- **Testlauf:** Die ganze Suite brauchte über vier Stunden, weil jedes Testprogramm mit der Optimierung über alle Crates gebaut wurde
+  und die Tests nacheinander liefen. Neues `alle_tests.py`: ohne diese Optimierung und gleichzeitig, jeder Test im eigenen Ordner.
+- **Entscheid:** Eine neue Fassung von Doom oder Quake zeigt der App-Store nicht an (Entfernen und neu Installieren genügt). Der
+  Dateiserver geht nicht von selbst aus: Er läuft nur, solange sein Fenster offen ist, und jede Adresse hat einen zufälligen Schlüssel.
+- **Ursache der ausgelassenen Bilder am Waveshare gefunden (K185):** nicht der Download, sondern das gepackte Fenster dahinter.
+  Die Änderung steht, der Speichertest ist damit aber noch rot. Am Board gemessen wird erst, wenn er grün ist.
+- **Browser:** runde Fotos und Karten, weiche Schatten (K186), umgekehrte Bilder (K184), kein dunkler Schleier mehr vor der Seite.
+- **p7 am Guition:** 4907 Bilder, 0 ausgelassen, Arbeit höchstens 15,2 ms.
+- **Suchrunde 7:** zwei von drei Helfern sind fertig (Alltagsprogramme: 6 Funde behoben). Neue Suite `alle_tests.py` noch nie gelaufen.
+- **Browser neben drei Programmen:** Die Ursache des knappen Speichers ist gefunden und behoben (K187), der Speichertest ist grün.
+- **Fenster ziehen am Waveshare:** Verdeckte Fenster wurden an den Rändern mitgezeichnet (K189). Behoben, die Messung am Board läuft.
+- **Messung p8d:** Guition 4925 Bilder, 0 ausgelassen. Waveshare 6354 Bilder, 7 ausgelassen. Keine Abstürze.
+- **Browser:** alle 174 und 192 Tests grün. Neu gehen Rechnungen mit gemischten Einheiten, Kopfzeilen mit `float`, verkleinerte Logos.
+- **Erster Lauf der neuen Suite** (Stand p8b): die Fehler stammen von inzwischen behobenen Punkten oder von der Last; der Lauf auf dem Endstand folgt.
+- **Suchrunde 9, System:** drei spürbare Funde behoben (K190), Runde 10 läuft.
+- **Fenster ziehen am Waveshare, gemessen:** 41 statt 69 ausgelassene Bilder neben dem Browser, 42 statt 73 mit Download (K189).
+- **Suchrunden 8 und 9:** dreizehn weitere spürbare Funde behoben (K191, K192). Runde 10 läuft.
+- **Platz im Abbild:** 11 KB frei (K193).
+- **Doku-Runde:** Anleitung, Web-Flasher und README Schritt für Schritt mit dem Code verglichen, 25 Stellen berichtigt (Schritte im Flasher, Firefox ab 151, Karte im Betrieb, Gerät zurücksetzen in jedem Stil).
+- **Stand p10** (mit den Runden 8 und 9): 6 211 504 von 6 225 920 Byte am Waveshare, wird auf beiden Boards gemessen.
+- **Browser im dunklen Design am Board belegt** (K183, K184): kein weisses Aufblitzen, Wikipedia mit hellem Schriftzug.
+- **Gegenprüfung und rote Tests:** vier kleine Lücken geschlossen, Testuhren berichtigt (K196, K197).
+- **p10 am Waveshare:** 5 von 6330 Bildern ausgelassen, unter Last mit Download 44 von 1033, keine Abstürze.
+- **Suchrunde 10, System:** drei Funde behoben (K198). Runde 11 läuft mit frischen Lesern (Programme, System, Gerätecode), dazu der Browser mit 20 echten Seiten.
+- **p10 am Guition:** 0 von 4905 Bildern ausgelassen, längste Arbeit 16,6 ms. Acht Neustarts am Waveshare: Desktop nach 2,4 s, WLAN nach 6,3 s.
+- **Spiele im Dunkeln:** am Guition belegt, nach 5 Minuten dunkel und still, nach 10 Minuten Ruhezustand (K64).
+- **Absturz im Dauertest gefunden** (Waveshare, nach 413 s): Jeder Programmstart liess 280 Byte internen Speicher liegen. Ursachen gefunden und behoben, Nachweis am Board läuft (K200).
+- **Suchrunde 11:** System mit vier Funden, Browser mit drei, Gerätecode mit einem; alle behoben (K199, K201, K202). Die Programme laufen noch.
+- **Suchrunde 11 fertig:** auch die Programme (K203). Runde 12 läuft mit frischen Prüfern und Tagesabläufen statt einzelner Knöpfe.
+- **GitHub-Startseite und Pull Requests** (K205, K206): Seite neu, 12 geschlossen, vier Antworten gepostet.
+- **Speicherleck am Board widerlegt** (K200): beide Boards im Dauertest ohne Absturz, der freie Speicher bleibt gleich.
+- **Suchrunde 12 fertig** (K207 bis K209): zehn spürbare Funde, alle behoben und getestet. Weil es noch Funde gab, folgt Runde 13 mit frischen Prüfern.
+- **Konsole blättert zurück** (K210), Gegenprüfung mit einem Befund (K211).
+- **Browser am echten Gerät schlechter als am PC** (K213, K215 bis K217): vier Ursachen gefunden (tote Adressen, gesperrte Adressen, Zählskripte, festgehaltener Text) und behoben, der Nachweis am Board läuft.
+- **Aussehen aufgefrischt** (K218): Kapseln, farbige Seitenleisten, gleitende Schalter.
+- **Suchrunde 13** (K212, K223 bis K225): Doku 6 Funde, System 3 Funde, alle behoben; Browser und Programme laufen noch. Runde 14 (System) hat begonnen.
+- **Gegenprüfung** (K222): kein Absturz, kein Leck, fünf kleinere Befunde im Browser, werden behoben.
+- **PR 16**: Unser Bau desselben Stands für das 10,1-Zoll-Gerät ist 5 977 744 Byte gross, der von erni4711 6 665 776. Ursache liegt am Bau dort, Rückfrage vorbereitet.
+- **Suchrunde 13 fertig** (K226, K227): zusammen 21 Funde, alle behoben. Runde 14 läuft (System, Browser, Programme), dazu eine Code-Durchsicht mit Gegenprüfung.
+- **Absturz am Waveshare gefunden** (K228): doppelte Freigabe im Browser, danach Neustart. Behebung in Arbeit.
+- **Stichproben am Guition** (K229) zeigen, womit der Browser rechnet: Liste der Stil-Regeln, Schreiben auf den Flash, CSS-Vorbereitung.
+- **Nächste Schritte:** Baum `wt_pr` (noch ohne Commit: Neu laden, doppelte Freigabe, Stil einmal lesen) testen, auf refs/lokal/r12g setzen, Liste der Stil-Regeln und Schreiben auf den Flash beheben, auf beiden Boards mit denselben Seiten messen, dann in den Hauptbaum.
+- **Speichertest gelöst** (K220): Eine Liste des Systems lag mitten im Platz der Programme.
+- **Code-Durchsicht fertig** (K230): 27 bestätigte Funde in 8 Bereichen, zwei Helfer und ich beheben sie.
+- **Browser**: Vorschaubilder (K231) und das Umkopieren wachsender Blöcke (K232) kosten Zeit und Speicher, beides wird entfernt. Stand r12h (alle fertigen Korrekturen) wird auf beiden Boards gebaut und mit denselben Seiten geprüft.
+- **Suchrunde 14, System**: sechs Funde behoben (K233). Die Runde ist damit nicht sauber, es folgen weitere.
+- **Browser-Speicher** (K234): 1 bis 2 MB weniger Verwaltung je grosser Seite. **exFAT** (K235) fertig, bleibt wegen der Patentfrage draussen.
+- Entschieden: Weitere Download-Arbeiter im Browser starten nur mit 48 KB freiem internem RAM (Befund B4 aus K222).
+- **Absturz durch den Browser behoben, am Board belegt** (K228): sechs grosse Seiten auf beiden Boards, 0 Abstürze, 0 Neustarts.
+- **Suchrunde 14 fertig**: 21 Funde (System 6, Browser 9, Programme 6), alle behoben (K233, K236, K237), Kleines in K238. Die Runde war nicht sauber: Es braucht noch zwei Runden ohne Fund.
+- **27 Funde der Durchsicht behoben** (K230), dazu Kleines aus Runde 14 (K238): Doom merkt sich die Lautstärke, Formulare lassen sich zurücksetzen, Pflichtfelder melden sich.
+- **Mehr Platz im Image** (K239): eingebaute Schriften und Bilder dichter gepackt, nichts gestrichen.
+- **Browser am Board nachgemessen** (K217, K221, K222, K229, K232, K234): weniger Rechenzeit, mehr Bilder, 0 Abstürze. Hauptablauf mit demselben Stand: Waveshare 6448 Bilder, 3 ausgelassen; Guition 4986, 0 ausgelassen.
+- **Runde 15 behoben, Hauptbaum auf dem neuen Stand** (K220, K240): alle Tests 64 und 32 Bit, FEHLER=0 (kern 224, kolibri 54, desktop, Spiele, netsurf 208; 32 Bit kern 224, kolibri 60, desktop 346, netsurf 230). Image Guition 6 087 696 von 6 094 848 B. Als Nächstes: orf.at (K241), dann Runde 16.
+
+## 24.12. nachts – H1: Displays am Maximum gemessen, Entwurf steht
+
+- Waveshare 66,06 statt 55 Hz, Guition 60,46 Hz (Leitung auf 550 Mbit/s nach
+  Datenblatt gesenkt). Neu: `dsi_takt.c`, `panelmess`, Entwurf `NATIV.md`.
+- Entscheidungen: RGB565 mit Rasterung statt RGB888 (Bandbreite); logische
+  Koordinaten bleiben, gezeichnet wird in Gerätepunkten; Guition zuerst.
+- Arbeitsbaum für das Ziel: `wt_h` im Notizordner; im Hauptbaum dieselben
+  Änderungen, noch nicht committet (Tests und Boards zuerst).
+- H2 im Arbeitsbaum fertig (Tests grün), noch nicht im Hauptbaum:
+  `game/src/flussmesser.rs`, Zeilen `MESSUNG …` im Log, Autopilot `!mess
+  name` und `!zug x0 y0 x1 y1 ms` (Finger bewegt sich in jedem Durchgang),
+  `werkzeuge/board/fluss_ablauf.py` (Ablauf aller Programme, 5,5 min) und
+  `fluss_auswertung.py` (Tabelle).
+- Weiter: normales System auf beiden Boards mit dem neuen Takt prüfen,
+  committen, H2 übertragen, H3 messen (zuerst Guition), dann Stufe 2 aus
+  NATIV.md: `Puffer` behält `w`/`h` logisch und bekommt `gw`/`gh` und das
+  Mass; `Zeichner::sichtbar` liefert Gerätepunkte.
 
 ## 24.12. abends – neues Ziel „Höchstleistung“ (H1–H8 im PLAN), 1.4 bereit
 

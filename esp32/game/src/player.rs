@@ -135,7 +135,7 @@ impl Player {
         self.deaths = deaths;
     }
 
-    /// Stoß von außen (Treffer, Trampolin, Gegner plattmachen).
+    /// Stoss von aussen (Treffer, Trampolin, Gegner plattmachen).
     pub fn launch(&mut self, vel: Vec3) {
         self.body.vel = vel;
         self.body.on_ground = false;

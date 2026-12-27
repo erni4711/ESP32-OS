@@ -4,10 +4,12 @@
 //! Rückfall per Bootloader-Rollback); am PC gibt es die [`Simulation`].
 //! Versionsvergleich hier ([`neuer`]), damit er testbar ist.
 
-use std::sync::{Mutex, OnceLock};
+use crate::abruf::{Nebenher, STAPEL_TLS};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Eine gefundene neuere Version.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Freigabe {
     /// Tag des Releases, z. B. „v1.0.1“.
     pub version: String,
@@ -17,14 +19,23 @@ pub struct Freigabe {
     pub pruef_url: String,
 }
 
+/// Rückruf während eines Downloads mit dem Stand in Prozent, auch ohne
+/// Fortschritt; `true` bricht ab (Ergebnis dann [`abgebrochen`]).
+pub type Fortschritt<'a> = &'a mut dyn FnMut(u32) -> bool;
+
+/// Fehlertext, wenn [`Fortschritt`] abgebrochen hat.
+pub fn abgebrochen() -> String {
+    crate::sprache::t("Cancelled.", "Abgebrochen.").to_string()
+}
+
 /// Quelle der Updates (Board: GitHub über HTTPS).
 pub trait Quelle: Send + Sync {
     /// Neueste Freigabe holen (ohne Vergleich mit der laufenden Version).
     fn neueste(&self) -> Result<Freigabe, String>;
     /// Herunterladen, Prüfsumme prüfen, in den zweiten Platz schreiben und
-    /// als Startplatz setzen. `fortschritt` in Prozent. Danach startet die
+    /// als Startplatz setzen. Danach startet die
     /// Firmware neu (Rückfall, wenn die neue Version sich nicht meldet).
-    fn installieren(&self, f: &Freigabe, fortschritt: &mut dyn FnMut(u32)) -> Result<(), String>;
+    fn installieren(&self, f: &Freigabe, fortschritt: Fortschritt) -> Result<(), String>;
 }
 
 static QUELLE: OnceLock<Box<dyn Quelle>> = OnceLock::new();
@@ -70,20 +81,52 @@ pub fn neuer(aktuell: &str, kandidat: &str) -> bool {
     a_vorab && !k_vorab
 }
 
+fn quelle() -> Result<&'static dyn Quelle, String> {
+    QUELLE.get().map(|q| &**q).ok_or_else(|| crate::sprache::t("Updates are not available here.", "Updates gibt es hier nicht.").to_string())
+}
+
 /// Nach Updates suchen: `Ok(Some(..))` = neuere Version, `Ok(None)` =
 /// aktuell.
 fn pruefen_innen(aktuell: &str) -> Result<Option<Freigabe>, String> {
-    let q = QUELLE.get().ok_or_else(|| "keine Update-Quelle".to_string())?;
+    let q = quelle()?;
     let _b = betrieb_sperren()?;
     let f = q.neueste()?;
     Ok(neuer(aktuell, &f.version).then_some(f))
 }
 
-/// Freigabe installieren (Firmware startet danach neu).
-fn installieren_innen(f: &Freigabe, fortschritt: &mut dyn FnMut(u32)) -> Result<(), String> {
-    let q = QUELLE.get().ok_or_else(|| "keine Update-Quelle".to_string())?;
-    let _b = betrieb_sperren()?;
-    q.installieren(f, fortschritt)
+/// Ein Download in einem eigenen Faden (geschützt: `BETRIEB`, HTTPS und
+/// Flash). Hier läuft derweil `fortschritt` weiter, auch solange der Server
+/// noch gar nicht geantwortet hat: Das Fenster bleibt bedienbar.
+#[cfg_attr(target_os = "espidf", optimize(size))]
+fn laden(was: Box<dyn FnOnce(Fortschritt) -> Result<(), String> + Send>, fortschritt: Fortschritt) -> Result<(), String> {
+    let stand = Arc::new((AtomicU32::new(0), AtomicBool::new(false)));
+    let dort = stand.clone();
+    let arbeit = Nebenher::neu(STAPEL_TLS, move || {
+        crate::geschuetzt(|| {
+            let _b = betrieb_sperren()?;
+            was(&mut |p| {
+                dort.0.store(p, Relaxed);
+                dort.1.load(Relaxed) || crate::prozess::ende_angefordert()
+            })
+        })
+    });
+    let mut halt = None;
+    loop {
+        if let Some(r) = arbeit.fertig() {
+            return r;
+        }
+        let p = stand.0.load(Relaxed);
+        if fortschritt(p) {
+            stand.1.store(true, Relaxed);
+            let seit = *halt.get_or_insert_with(crate::sys::zeitzaehler);
+            // Auf einen Server, der schweigt, wartet nur der Faden. (Ist alles
+            // da, wird es noch geprüft und gilt dann)
+            if p < 100 && crate::sys::zeitzaehler().wrapping_sub(seit) > 200 {
+                return Err(abgebrochen());
+            }
+        }
+        crate::sys::warten(1);
+    }
 }
 
 /// Z19: nicht im Kern-Abschnitt auf einen laufenden Download warten (dort
@@ -94,7 +137,7 @@ fn betrieb_sperren() -> Result<std::sync::MutexGuard<'static, ()>, String> {
         Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
         Err(std::sync::TryLockError::WouldBlock) => None,
     })
-    .ok_or_else(|| crate::sprache::t("Another download is running", "Ein anderer Download läuft").to_string())
+    .ok_or_else(|| crate::sprache::t("Another download is still running. Try again afterwards.", "Ein anderer Download läuft noch. Versuche es danach nochmals.").to_string())
 }
 
 /// Werte eines Schlüssels im JSON (nur einfache Zeichenketten, wie die
@@ -126,13 +169,15 @@ pub fn freigabe_aus_json(json: &str) -> Result<Freigabe, String> {
 /// Name genau nach dem letzten `/` verglichen wird. `http_erlaubt` nur für
 /// die lokale Testquelle der Entwicklungs-Builds.
 pub fn freigabe_fuer_board(json: &str, praefix: &str, http_erlaubt: bool) -> Result<Freigabe, String> {
-    let version = json_texte(json, "tag_name").first().ok_or("Release ohne Tag")?.to_string();
+    // unlesbare Antwort, oder im Release fehlt etwas für dieses Board
+    let fehlt = || crate::sprache::t("There is no update for this device yet.", "Für dieses Gerät gibt es noch kein Update.").to_string();
+    let version = json_texte(json, "tag_name").first().ok_or_else(fehlt)?.to_string();
     let bild = format!("{praefix}esp32os.bin");
     let pruef = format!("{bild}.sha256");
     Ok(Freigabe {
         version,
-        bild_url: datei_url_fuer(json, &bild, http_erlaubt).ok_or_else(|| format!("Release ohne {bild}"))?,
-        pruef_url: datei_url_fuer(json, &pruef, http_erlaubt).ok_or_else(|| format!("Release ohne {pruef}"))?,
+        bild_url: datei_url_fuer(json, &bild, http_erlaubt).ok_or_else(fehlt)?,
+        pruef_url: datei_url_fuer(json, &pruef, http_erlaubt).ok_or_else(fehlt)?,
     })
 }
 
@@ -145,7 +190,7 @@ pub trait Abbilder: Send + Sync {
     fn vorhanden(&self, platz: &str) -> Option<bool>;
     /// Aus dem neuesten Release laden (HTTPS, Zertifikat geprüft), SHA-256
     /// gegen `SHA256SUMS`, in den Platz schreiben – ohne Startplatz-Wechsel.
-    fn installieren(&self, platz: &str, datei: &str, fortschritt: &mut dyn FnMut(u32)) -> Result<(), String>;
+    fn installieren(&self, platz: &str, datei: &str, fortschritt: Fortschritt) -> Result<(), String>;
     /// Kopf des Abbilds löschen (startet danach nicht, gilt als entfernt).
     fn entfernen(&self, platz: &str) -> Result<(), String>;
 }
@@ -161,17 +206,22 @@ pub fn abbild_vorhanden(platz: &str) -> Option<bool> {
     ABBILDER.get()?.vorhanden(platz)
 }
 
-/// Installieren (ein Vorgang zur Zeit, wie beim Update; geschützt).
-pub fn abbild_installieren(platz: &str, datei: &str, fortschritt: &mut dyn FnMut(u32)) -> Result<(), String> {
-    let a = ABBILDER.get().ok_or_else(|| crate::sprache::t("App store not available", "App-Store nicht verfügbar").to_string())?;
-    let _g = crate::kern_abschnitt(|| BETRIEB.try_lock().ok()).ok_or_else(|| crate::sprache::t("Another download is running", "Ein anderer Download läuft").to_string())?;
-    crate::geschuetzt(|| a.installieren(platz, datei, fortschritt))
+fn abbilder() -> Result<&'static dyn Abbilder, String> {
+    ABBILDER.get().map(|a| &**a).ok_or_else(|| crate::sprache::t("Downloads are not available here.", "Downloads gibt es hier nicht.").to_string())
+}
+
+/// Installieren (ein Vorgang zur Zeit, wie beim Update).
+pub fn abbild_installieren(platz: &'static str, datei: &'static str, fortschritt: Fortschritt) -> Result<(), String> {
+    let a = abbilder()?;
+    laden(Box::new(move |p| a.installieren(platz, datei, p)), fortschritt)
 }
 
 pub fn abbild_entfernen(platz: &str) -> Result<(), String> {
-    let a = ABBILDER.get().ok_or_else(|| crate::sprache::t("App store not available", "App-Store nicht verfügbar").to_string())?;
-    let _g = crate::kern_abschnitt(|| BETRIEB.try_lock().ok()).ok_or_else(|| crate::sprache::t("Another download is running", "Ein anderer Download läuft").to_string())?;
-    crate::geschuetzt(|| a.entfernen(platz))
+    let a = abbilder()?;
+    crate::geschuetzt(|| {
+        let _b = betrieb_sperren()?;
+        a.entfernen(platz)
+    })
 }
 
 /// URL der Release-Datei mit genau diesem Namen (nur HTTPS; `…/doomapp.bin`,
@@ -226,9 +276,11 @@ impl Quelle for Simulation {
         Ok(self.neueste.clone())
     }
 
-    fn installieren(&self, f: &Freigabe, fortschritt: &mut dyn FnMut(u32)) -> Result<(), String> {
+    fn installieren(&self, f: &Freigabe, fortschritt: Fortschritt) -> Result<(), String> {
         for p in [0, 25, 50, 75, 100] {
-            fortschritt(p);
+            if fortschritt(p) {
+                return Err(abgebrochen());
+            }
         }
         let v = f.version.clone();
         crate::kern_abschnitt(|| *self.installiert.lock().unwrap_or_else(|e| e.into_inner()) = Some(v));
@@ -310,9 +362,10 @@ pub fn pruefen(aktuell: &str) -> Result<Option<Freigabe>, String> {
     crate::geschuetzt(|| pruefen_innen(aktuell))
 }
 
-/// [`installieren_innen`] im geschützten Abschnitt (`BETRIEB`, HTTPS und Flash).
-pub fn installieren(f: &Freigabe, fortschritt: &mut dyn FnMut(u32)) -> Result<(), String> {
-    crate::geschuetzt(|| installieren_innen(f, fortschritt))
+/// Freigabe installieren (gilt ab dem nächsten Neustart).
+pub fn installieren(f: &Freigabe, fortschritt: Fortschritt) -> Result<(), String> {
+    let (q, f) = (quelle()?, f.clone());
+    laden(Box::new(move |p| q.installieren(&f, p)), fortschritt)
 }
 
 #[cfg(test)]

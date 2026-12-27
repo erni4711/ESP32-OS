@@ -14,7 +14,7 @@ const GEHEN: f32 = 4.6;
 const FLIEGEN: f32 = 9.0;
 
 pub struct Spieler {
-    /// Füße (Mitte der Grundfläche).
+    /// Füsse (Mitte der Grundfläche).
     pub pos: Vec3,
     pub vel: Vec3,
     pub yaw: f32,
@@ -132,7 +132,7 @@ impl Spieler {
                 }
                 match achse {
                     1 => {
-                        // Nur die Geschwindigkeit in Stoßrichtung nehmen (ein
+                        // Nur die Geschwindigkeit in Stossrichtung nehmen (ein
                         // eben ausgelöster Stufensprung bleibt erhalten).
                         if d.y < 0.0 {
                             self.am_boden = true;
@@ -157,7 +157,7 @@ impl Spieler {
                 }
             }
         }
-        // Am Inselrand bleiben (draußen gibt es keine Blöcke mehr).
+        // Am Inselrand bleiben (draussen gibt es keine Blöcke mehr).
         self.pos.x = self.pos.x.clamp(HALB + 0.01, GX as f32 - HALB - 0.01);
         self.pos.z = self.pos.z.clamp(HALB + 0.01, GZ as f32 - HALB - 0.01);
         if self.pos.y < -5.0 {

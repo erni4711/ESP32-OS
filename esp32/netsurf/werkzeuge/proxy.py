@@ -16,6 +16,7 @@ dort geliefert (gleiche Seite, gleiche Bytes – wiederholbar); mit
 
 Lauscht nur auf 127.0.0.1.
 """
+import gzip
 import hashlib
 import http.server
 import json
@@ -90,6 +91,9 @@ class Proxy(http.server.BaseHTTPRequestHandler):
             self.log_message("%s %s → Fehler %s", methode, url[:100], e)
             self.antworten(502, [("Content-Type", "text/plain")], f"Proxy: {e}".encode())
             return
+        # manche Server packen trotz „identity“
+        if any(k.lower() == "content-encoding" and v.lower() == "gzip" for k, v in rkopf):
+            inhalt = gzip.decompress(inhalt)
         if datei:
             with open(datei + ".json", "w", encoding="utf-8") as f:
                 json.dump({"url": url, "status": status, "kopf": rkopf}, f)

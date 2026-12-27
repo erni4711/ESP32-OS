@@ -69,7 +69,9 @@ int cmd_mv(char param[])
         strcat(filename_out, fname);
     }
 
-    if (strcmp(filename_in, filename_out) == 0) // if source file and destination file are same then exist with success
+    // same file under another name ("./a", "A", /sys and /rd/1): copying it onto
+    // itself and removing the source would lose it
+    if (kos_gleiche_datei(filename_in, filename_out))
     {
     	result = 0;
     	goto lbl_exit;
@@ -87,8 +89,9 @@ int cmd_mv(char param[])
     if ( 0 != result )
     	goto lbl_exit;
 
-    // count buffer size up to 1Mb, but no more than 1/2 of free memory
-    buf_size = 1 << 20; // 1Mb
+    // up to 256 KB: the memory of the console itself is 1 MB, while the free
+    // memory below counts all programs together
+    buf_size = 1 << 18;
     while( ((buf_size >> 10) > kol_system_memfree()) && (buf_size > 4096) )
     	buf_size /= 2;
 

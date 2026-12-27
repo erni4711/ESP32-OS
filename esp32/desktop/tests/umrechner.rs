@@ -5,7 +5,7 @@
 //! speichert Bereich und Einheiten; der nächste Start beginnt damit.
 
 use desktop::gesten::Gesten;
-use desktop::umrechner::{K_BEREICH, K_NACH, K_TAUSCHEN, K_VON, TEMPERATUR, Umrechner, taste_id, zuletzt};
+use desktop::umrechner::{K_BEREICH, K_EINHEIT, K_ERGEBNIS, K_NACH, K_TAUSCHEN, K_VON, K_WERT, TEMPERATUR, Umrechner, taste_id, zuletzt};
 use kern::KernAlloc;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -26,6 +26,21 @@ fn tippen(g: &mut Gesten, t: &mut u64, id: u32) {
     tippen_bildschirm(g, t, p);
 }
 
+/// Langer Druck auf Knopf `id`, dann Eintrag `i` von `n` im Menü.
+fn halten(g: &mut Gesten, t: &mut u64, id: u32, i: usize, n: usize) {
+    let (x, y) = desktop::ui::knopf_holen("umrechner", id).unwrap_or_else(|| panic!("Knopf {id}"));
+    for d in (0..=900).step_by(50) {
+        g.schritt(*t + d, [Some((x, y)), None]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    *t += 950;
+    g.schritt(*t, [None, None]);
+    *t += 600;
+    std::thread::sleep(Duration::from_millis(400));
+    let namen = [kern::sprache::t("Copy", "Kopieren"), kern::sprache::t("Paste", "Einfügen")];
+    tippen_bildschirm(g, t, kolibri::dialog::kontextmenue_mitte(x, y, &namen[..n], i));
+}
+
 fn tippen_bildschirm(g: &mut Gesten, t: &mut u64, (x, y): (i32, i32)) {
     for d in [0, 50] {
         g.schritt(*t + d, [Some((x, y)), None]);
@@ -44,13 +59,14 @@ fn tippen_bildschirm(g: &mut Gesten, t: &mut u64, (x, y): (i32, i32)) {
 enum Tipp {
     Taste(char),
     Bereich(usize),
-    Einheit(bool),
+    /// Seite des Ergebnisses?, Einheit im Menü
+    Einheit(bool, usize),
     Tauschen,
 }
 
 #[test]
 fn umrechner_per_finger() {
-    let wurzel = std::env::temp_dir().join("esp32os_umrechner_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_umrechner_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\nlanguage=de\n").unwrap();
@@ -73,11 +89,11 @@ fn umrechner_per_finger() {
     let ablauf = [
         Taste('C'), Taste('1'), Taste('0'), Taste('0'),
         // 100 °C → °F, getauscht, negativ, nach Kelvin
-        Bereich(TEMPERATUR), Tauschen, Taste('n'), Einheit(true),
+        Bereich(TEMPERATUR), Tauschen, Taste('n'), Einheit(true, 2),
         // Daten: 1,5 GB in MiB und weiter
-        Bereich(6), Taste('C'), Taste('1'), Taste(','), Taste('5'), Einheit(false), Einheit(false), Einheit(true),
+        Bereich(6), Taste('C'), Taste('1'), Taste(','), Taste('5'), Einheit(false, 5), Einheit(false, 0), Einheit(true, 6),
         // Länge: Rücktaste, Komma, Zeit
-        Bereich(0), Taste('<'), Taste('<'), Taste('9'), Einheit(false), Bereich(7), Taste('8'), Taste('0'), Taste('0'), Taste('0'), Taste('0'),
+        Bereich(0), Taste('<'), Taste('<'), Taste('9'), Einheit(false, 7), Bereich(7), Taste('8'), Taste('0'), Taste('0'), Taste('0'), Taste('0'),
     ];
     for schritt in ablauf {
         let wo = match schritt {
@@ -89,9 +105,18 @@ fn umrechner_per_finger() {
                 modell.bereich_waehlen(b);
                 K_BEREICH + b as u32
             }
-            Einheit(nach) => {
-                modell.einheit_weiter(nach);
-                if nach { K_NACH } else { K_VON }
+            Einheit(nach, i) => {
+                modell.einheit_waehlen(nach, i);
+                let id = if nach { K_NACH } else { K_VON };
+                tippen(&mut g, &mut t, id);
+                let t0 = Instant::now();
+                while desktop::ui::knopf_holen("umrechner", K_EINHEIT + i as u32).is_none() {
+                    assert!(t0.elapsed() < Duration::from_secs(5), "Einheiten zur Wahl");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                tippen(&mut g, &mut t, K_EINHEIT + i as u32);
+                bis(&modell.text());
+                continue;
             }
             Tauschen => {
                 modell.tauschen();
@@ -116,6 +141,20 @@ fn umrechner_per_finger() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
     desktop::bild_schreiben(&dir.join("umrechner.png"), &spatz::image::encode_png(w, h, &px));
     eprintln!("Umrechner: {}", zuletzt());
+
+    // Langer Druck auf den Wert: Einfügen nimmt Punkt und Komma, Kopieren
+    // schreibt wie die Anzeige
+    kern::sys::ablage_text_setzen("1234.5 kg");
+    halten(&mut g, &mut t, K_WERT, 1, 2);
+    modell.einfuegen("1234.5");
+    bis(&modell.text());
+    assert!(zuletzt().contains(" 1234,5 "), "{}", zuletzt());
+    halten(&mut g, &mut t, K_ERGEBNIS, 0, 1);
+    let t0 = Instant::now();
+    while kern::sys::ablage_text() != Some(modell.ergebnis()) {
+        assert!(t0.elapsed() < Duration::from_secs(5), "Ergebnis kopiert: {:?}", kern::sys::ablage_text());
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     // Kreuz: Auswahl gespeichert; neuer Start beginnt mit Bereich und
     // Einheiten von eben (Wert wieder 1)

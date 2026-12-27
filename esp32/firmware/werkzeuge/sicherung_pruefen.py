@@ -35,7 +35,7 @@ for i in range(0, 0xC00, 32):
     typ, sub, ofs, gr = e[2], e[3], *struct.unpack('<II', e[4:12])
     name = e[12:28].split(b'\0')[0].decode()
     teile[name] = (ofs, gr)
-    print(f'  {name:10} Typ {typ} Sub {sub:#04x} @ {ofs:#09x} Größe {gr:#09x}')
+    print(f'  {name:10} Typ {typ} Sub {sub:#04x} @ {ofs:#09x} Grösse {gr:#09x}')
 for n in ('nvs', 'otadata', 'factory', 'doomapp', 'quakeapp', 'doomwad', 'daten', 'quakepak'):
     if n not in teile:
         fehler.append(f'Partition {n} fehlt in der Tabelle')

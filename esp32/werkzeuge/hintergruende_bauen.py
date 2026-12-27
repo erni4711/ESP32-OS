@@ -1,18 +1,23 @@
 """Hintergrundbilder der Oberflaeche (Z81), gerechnet statt fotografiert:
 gestaffelte Schalen und Federn mit Lichtkante und weichem Schatten.
 
-    python hintergruende_bauen.py <Ordner> [Bogen.png]
+    python hintergruende_bauen.py <Ordner> [Bogen.png] [--punkte 1280x720]
 
-Schreibt je Motiv <name>_hell.jpg und <name>_dunkel.jpg (640 x 360). Das
+Schreibt je Motiv <name>_hell.jpg und <name>_dunkel.jpg (640 x 360 oder so
+gross wie das Display: 1280x720 Waveshare, 800x480 Guition). Das
 Geraet rastert beim Laden auf RGB565, deshalb hier volle 8 Bit.
 """
+import io
 import os
 import sys
 
 import numpy as np
 from PIL import Image
+from packen import packen
 
 W, H = 640, 360
+# Bildpunkte; die Formen stehen in 640er Breite, die Hoehe folgt dem Format
+PX, PY = 640, 360
 
 
 def f3(h):
@@ -31,11 +36,17 @@ def ellipse(xx, yy, cx, cy, a, b, rot):
 
 
 def malen(p, S=3):
-    yy, xx = np.mgrid[0:H * S, 0:W * S].astype(np.float32)
-    xx, yy = (xx + .5) / S, (yy + .5) / S
+    """S x S Stuetzstellen je Bildpunkt, in Streifen (Speicher)"""
+    return np.concatenate([streifen(p, S, y, min(y + 60, PY)) for y in range(0, PY, 60)], 0)
+
+
+def streifen(p, S, von, bis):
+    yy, xx = np.mgrid[von * S:bis * S, 0:PX * S].astype(np.float32)
+    k = W / PX / S
+    xx, yy = (xx + .5) * k, (yy + .5) * k
     if p.get("spiegeln"):
         xx = W - xx
-    t = np.clip(xx / W * .55 + yy / H * .45, 0, 1)[..., None]
+    t = np.clip(xx / W * .55 + yy / (PY * W / PX) * .45, 0, 1)[..., None]
     img = f3(p["grund"][0]) * (1 - t) + f3(p["grund"][1]) * t
     w = np.exp(-((xx + 20) ** 2 + (yy + 40) ** 2) / (2 * 190 ** 2))[..., None] * p["warm"][1]
     img = img * (1 - w) + f3(p["warm"][0]) * w
@@ -58,7 +69,7 @@ def malen(p, S=3):
         a = np.clip(.5 - d / (2 * weich), 0, 1)
         a = (a * a * (3 - 2 * a) * a0)[..., None]
         img = img * (1 - a) + col * a
-    return np.clip(img, 0, 1).reshape(H, S, W, S, 3).mean((1, 3))
+    return np.clip(img, 0, 1).reshape(bis - von, S, PX, S, 3).mean((1, 3))
 
 
 RUND = [(760, 120, 640, 520, -18), (900, 60, 640, 470, -22), (930, 130, 560, 430, -28), (960, 210, 500, 420, -35), (985, 215, 490, 410, -38), (1010, 290, 450, 380, -45), (1080, 330, 400, 350, -52)]
@@ -141,17 +152,23 @@ MOTIVE = {
 }
 
 if __name__ == "__main__":
+    if "--punkte" in sys.argv:
+        i = sys.argv.index("--punkte")
+        PX, PY = map(int, sys.argv[i + 1].split("x"))
+        del sys.argv[i:i + 2]
     os.makedirs(sys.argv[1], exist_ok=True)
     bogen, summe = [], 0
     for name, paar in MOTIVE.items():
         reihe = []
         for art, p in zip(("hell", "dunkel"), paar):
             b = Image.fromarray(np.round(malen(p) * 255).astype(np.uint8))
-            z = os.path.join(sys.argv[1], f"{name}_{art}.jpg")
-            b.save(z, quality=76, subsampling=2, optimize=True, progressive=False)
-            summe += os.path.getsize(z)
-            print(name, art, os.path.getsize(z))
-            reihe.append(np.asarray(Image.open(z)))
+            jpeg = io.BytesIO()
+            b.save(jpeg, "JPEG", quality=76, subsampling=2, optimize=True, progressive=False)
+            z = packen(jpeg.getvalue())
+            open(os.path.join(sys.argv[1], f"{name}_{art}.z"), "wb").write(z)
+            summe += len(z)
+            print(name, art, len(z))
+            reihe.append(np.asarray(Image.open(jpeg)))
         bogen.append(np.concatenate(reihe, 1))
     print("zusammen", summe)
     if len(sys.argv) > 2:

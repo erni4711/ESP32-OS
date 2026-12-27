@@ -45,13 +45,13 @@ pub struct SoftParams {
     pub substeps: u32,
     /// Dämpfung der Bewegung relativ zum Bezugssystem (1/s).
     pub damping: f32,
-    /// Faktor auf alle Abstands-Nachgiebigkeiten (größer = weicher).
+    /// Faktor auf alle Abstands-Nachgiebigkeiten (grösser = weicher).
     pub softness: f32,
     /// Nachgiebigkeit der Volumen-Bedingung (0 = inkompressibel).
     pub volume_compliance: f32,
     /// Nachgiebigkeit der Anker, wenn sie nicht fest sind (z. B. in der Luft).
     pub anchor_compliance: f32,
-    /// Versteifung bei großer Dehnung (Gelatine-Netzwerke werden bei starker
+    /// Versteifung bei grosser Dehnung (Gelatine-Netzwerke werden bei starker
     /// Verformung deutlich steifer): Steifigkeit × (1 + k · Dehnung²).
     /// Kleine Schwingungen bleiben weich, Extreme werden begrenzt.
     pub stiffening: f32,
@@ -101,7 +101,7 @@ pub struct SoftBody {
     edges: Vec<Edge>,
     anchors: Vec<Anchor>,
     anchored: Vec<bool>,
-    /// Geschlossene Hülle (Dreiecke, außen gegen den Uhrzeigersinn).
+    /// Geschlossene Hülle (Dreiecke, aussen gegen den Uhrzeigersinn).
     hull: Vec<[u16; 3]>,
     hull_verts: Vec<u16>,
     grad: Vec<Vec3>,
@@ -197,7 +197,7 @@ impl SoftBody {
     }
 
     /// Gibt jedem freien Partikel eine Geschwindigkeitsänderung abhängig von
-    /// seiner Ruhelage (z. B. ein Stoß, der oben stärker wirkt).
+    /// seiner Ruhelage (z. B. ein Stoss, der oben stärker wirkt).
     pub fn push(&mut self, mut dv: impl FnMut(Vec3) -> Vec3) {
         for i in 0..self.pos.len() {
             if !self.anchored[i] {
@@ -324,15 +324,15 @@ impl SoftBody {
     }
 }
 
-/// 6 × Volumen einer geschlossenen, nach außen orientierten Hülle.
+/// 6 × Volumen einer geschlossenen, nach aussen orientierten Hülle.
 fn volume6(tris: &[[u16; 3]], pos: &[Vec3]) -> f32 {
     tris.iter().map(|t| pos[t[0] as usize].dot(pos[t[1] as usize].cross(pos[t[2] as usize]))).sum()
 }
 
 /// Partikelgitter eines Drehkörpers: pro Höhenstufe ein Mittelpunkt auf der
 /// Achse und `n` Ringpunkte, alle Prismen zwischen zwei Stufen vollständig
-/// ausgesteift (Ringe, Speichen, Senkrechte, Kreuzstreben auf Außen- und
-/// Radialflächen). Die Außenhaut dient als Hülle für den Volumenerhalt.
+/// ausgesteift (Ringe, Speichen, Senkrechte, Kreuzstreben auf Aussen- und
+/// Radialflächen). Die Aussenhaut dient als Hülle für den Volumenerhalt.
 #[derive(Clone, Debug)]
 pub struct LatheCage {
     first: u16,
@@ -433,7 +433,7 @@ impl LatheCage {
         let s = (floor(ang / sector) as usize).min(n - 1);
         let (a0, a1) = (s as f32 * sector, (s + 1) as f32 * sector);
         let (d0, d1) = (Vec3::new(cos(a0), 0.0, -sin(a0)), Vec3::new(cos(a1), 0.0, -sin(a1)));
-        // Höhenabschnitt (außerhalb wird linear fortgesetzt).
+        // Höhenabschnitt (ausserhalb wird linear fortgesetzt).
         let last = lv.len() - 2;
         let k = lv.iter().take(last + 1).rposition(|&(y, _)| y <= p.y).unwrap_or(0);
         let t = (p.y - lv[k].0) / (lv[k + 1].0 - lv[k].0);
@@ -587,7 +587,7 @@ mod tests {
             b.step(1.0 / 120.0, &m);
             max_r = max_r.max(b.pos[mid].x);
         }
-        assert!(max_r > r0 * 1.02, "Bauch wölbt sich nach außen ({r0} → {max_r})");
+        assert!(max_r > r0 * 1.02, "Bauch wölbt sich nach aussen ({r0} → {max_r})");
     }
 
     /// Gelatine-Charakter mit den Standardwerten: schwankt mit 2–4 Hz und

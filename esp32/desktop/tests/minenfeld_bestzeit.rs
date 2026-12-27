@@ -45,7 +45,7 @@ fn tippen(g: &mut Gesten, t: &mut u64, x: i32, y: i32) {
 
 #[test]
 fn minenfeld_gewinnen_bestzeit() {
-    let wurzel = std::env::temp_dir().join("esp32os_minenfeld_bestzeit_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_minenfeld_bestzeit_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\nlanguage=de\nminefield_level=1\n").unwrap();

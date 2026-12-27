@@ -2,12 +2,12 @@
 
 ## Supported versions
 
-Only the latest release receives fixes. Update via *Settings → System → Check for updates* or the [latest release](https://github.com/TheUnkn0wnC0DE/ESP32-OS/releases/latest).
+Only the latest release receives fixes. Update via *Settings → System → Check for updates* (from 1.4 in the styles Liquid Glass and Plain: *Settings → Updates*) or the [latest release](https://github.com/TheUnkn0wnC0DE/ESP32-OS/releases/latest).
 
 | Version | Supported |
 |---|---|
-| 1.0.x (latest) | Yes |
-| < 1.0 | No |
+| Latest release | Yes |
+| Older | No, please update |
 
 ## Reporting a vulnerability
 
@@ -17,7 +17,7 @@ Report them privately through GitHub: open the [Security tab](https://github.com
 
 Please include:
 
-- ESP32-OS version and chip revision of the board
+- ESP32-OS version, board (Waveshare or Guition) and its chip revision
 - Which part is affected (for example firmware update, browser/HTTPS, Wi-Fi, file handling)
 - Steps to reproduce or a proof of concept
 - What an attacker could achieve
@@ -38,4 +38,5 @@ These are documented and not considered new vulnerabilities:
 
 - Wi-Fi passwords are stored unencrypted in flash (no flash encryption, no eFuses).
 - All programs share one address space. A faulty program is stopped, but can still disturb the system.
+- *Wi-Fi files* and *Remote control* are not encrypted (plain HTTP). The random key in the address keeps others out only as long as nobody listens in on the same Wi-Fi.
 - Anyone with physical access to the USB port can flash new firmware.

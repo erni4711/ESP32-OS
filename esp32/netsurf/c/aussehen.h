@@ -46,18 +46,43 @@ enum ns_zeichen {
 #define NS_ZU_GEWAEHLT 4u
 #define NS_ZU_FEHLER 8u
 #define NS_ZU_HINWEIS 16u
+#define NS_ZU_FERTIG 32u
 
 /* Breite der Knöpfe in der Werkzeugleiste */
 #define NS_KNOPF_BREITE 40
 
 /* src/aussehen.rs */
 bool ns_glatt(void);
-uint32_t ns_farbe(int welche); /* 0 Schrift, 1 Akzent; 0xAABBGGRR */
+uint32_t ns_farbe(int welche); /* 0 Schrift, 1 Akzent, 2 Hinweis, 3 Markierung; 0xAABBGGRR */
 bool ns_dunkel(void);
 /* Z100: Seite zurück vorhanden? (< 0: noch einmal melden) */
 void ns_zurueck_melden(int an);
 /* Zeichen der Pixelschrift 8 × 16 (Bit 7 links); false = unbekannt */
 bool ns_pixel_glyphe(uint32_t c, bool fett, uint8_t *aus);
+
+/* c/eingabe.c: was die Adressleiste von einer Adresse zeigt, und was in ihr
+ * steht, wenn sie leer ist */
+const char *ns_adresse_zeigen(const char *adresse);
+const char *ns_adresse_hinweis(void);
+struct browser_window;
+struct nsurl;
+/* c/lesezeichen.c: Adresse der angezeigten bzw. ladenden Seite, sonst NULL */
+struct nsurl *ns_seite_adresse(struct browser_window *bw);
+
+/* c/design.c */
+void ns_an_ort_neu(struct gui_window *gw);
+
+/* c/adressfeld.c */
+void ns_adresse_anlegen(struct fbtk_widget_s *w);
+void ns_adresse_weg(struct fbtk_widget_s *w);
+void ns_adresse_setzen(struct fbtk_widget_s *w, const char *adresse);
+void ns_adresse_fertig(void);
+void ns_adresse_abbrechen(void);
+bool ns_adresse_markiert(struct fbtk_widget_s *w);
+void ns_adresse_taste(struct fbtk_widget_s *w, bool ersetzt, bool anfang);
+void ns_adresse_kopieren(struct gui_window *gw);
+/* c/meldung.c */
+bool ns_deutsch(void);
 
 /* Schrift: Breite, Stelle, Umbruch (wie fb_font_…) und Zeichnen */
 void ns_schrift_start(void);
@@ -65,6 +90,8 @@ bool ns_schrift_glatt(void);
 nserror ns_schrift_breite(const struct plot_font_style *stil, const char *text, size_t n, int *breite);
 nserror ns_schrift_stelle(const struct plot_font_style *stil, const char *text, size_t n, int x, size_t *stelle, int *ist_x);
 nserror ns_schrift_umbruch(const struct plot_font_style *stil, const char *text, size_t n, int x, size_t *stelle, int *ist_x);
+/* in plot_font_style.flags: Text einer Seite, ns_schrift_zoom-fach */
+#define NS_FONTF_ZOOM 64
 void ns_schrift_zeichnen(struct nsfb_s *nsfb, const struct plot_font_style *stil, int x, int y, const char *text, size_t n);
 
 /* Bedienelemente */

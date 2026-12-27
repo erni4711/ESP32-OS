@@ -52,7 +52,7 @@ fn programm() {
     }
 }
 
-static PROGRAMME: [ProgrammEintrag; 1] = [ProgrammEintrag { name: "feld", heap_kb: 512, stapel_kb: 128, start: programm }];
+static PROGRAMME: [ProgrammEintrag; 1] = [ProgrammEintrag { name: "feld", heap_kb: 512, bild_kb: 0, stapel_kb: 128, start: programm }];
 
 /// Feld füllen, danach (x, Stelle, Versatz) und sein Bild.
 fn feld(text: &str, bits: u32, tipp: i32) -> ((i32, u32, u32), Vec<u16>) {

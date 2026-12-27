@@ -1,11 +1,11 @@
 /* ESP32-OS, B1: libnsfb-Fläche „esp32os“ und Einstieg des Programms.
  *
- * NetSurf (Framebuffer-Frontend, unverändert) zeichnet in einen Puffer im
- * Format RGB565 – dem Format der Anzeige. Die Fläche bringt ihn über die
- * Kern-Funktion 65 in ein Fenster über die ganze Arbeitsfläche (ohne
- * Taskleiste) und übersetzt die Ereignisse des Kerns (Funktion 23):
- * Neuzeichnen (selbst erledigt), Maus/Touch → Bewegung + Taste 1,
- * Mausrad → Tasten 4/5, Tasten → nsfb-Tastencodes, Schliessen → Beenden.
+ * NetSurf (Framebuffer-Frontend, unverändert) zeichnet im Format RGB565 –
+ * dem Format der Anzeige – direkt in das Bild eines Fensters über die ganze
+ * Arbeitsfläche (ohne Taskleiste), in echten Displaypunkten (H4,
+ * c/nativ.c). Ereignisse des Kerns (Funktion 23) übersetzt die Fläche:
+ * Neuzeichnen, Maus/Touch → Bewegung + Taste 1, Mausrad → Tasten 4/5,
+ * Tasten → nsfb-Tastencodes, Schliessen → Beenden.
  * Nur 32 Bit (Kern-Systemaufrufe über die native ksys.h).
  */
 #include <stdbool.h>
@@ -24,6 +24,8 @@
 #include "nsfb.h"
 #include "surface.h"
 #include "plot.h"
+
+#include "nativ.h"
 
 int netsurf_fb_main(int argc, char **argv);
 
@@ -66,12 +68,18 @@ static void bewegung(int x, int y)
 	s_ende = n;
 }
 
+/* Behandelt NetSurf gerade einen Tipp? Setzt er die Schreibmarke, kommt eine
+ * von Hand ausgeblendete Bildschirmtastatur wieder (netsurf/src/lib.rs) */
+bool ns_getippt;
+
 static bool holen(nsfb_event_t *e)
 {
+	ns_getippt = false;
 	if (s_anfang == s_ende)
 		return false;
 	*e = schlange[s_anfang];
 	s_anfang = (s_anfang + 1) % (int)(sizeof schlange / sizeof schlange[0]);
+	ns_getippt = (e->type == NSFB_EVENT_KEY_DOWN || e->type == NSFB_EVENT_KEY_UP) && e->value.keycode == NSFB_KEY_MOUSE_1;
 	return true;
 }
 
@@ -88,56 +96,73 @@ static void arbeitsflaeche(int *x, int *y, int *w, int *h)
 	*h = (int)(r.ebx & 0xFFFF) - *y + 1;
 }
 
-extern void ns_aussehen_pruefen(void); /* c/aussehen.c (Z83) */
-extern void ns_zurueck_melden(int an);  /* src/aussehen.rs (Z100) */
+extern void ns_alles_neu(void);	       /* gui.c-Kopie (build.rs) */
+struct gui_window *ns_tab_aktiv(void);	       /* c/tabs.c */
+void ns_design_pruefen(struct gui_window *gw); /* c/design.c */
+extern void ns_zurueck_melden(int an); /* src/aussehen.rs (Z100) */
+extern void ns_fenster_leihen(ns_zug_fn f, void *pw); /* src/aussehen.rs (H4) */
 
-static void fenster_zeichnen(nsfb_t *nsfb)
+/* Funktion 12: 3 = Zeichnen beginnt (Knöpfe bleiben), 2 = fertig */
+static void takt_zeichnen(uint32_t was)
+{
+	ksys_regs_t r = { 0 };
+	r.eax = 12;
+	r.ebx = was;
+	kos_syscall(&r);
+}
+
+/* Zwischen dem ersten Zeichenschritt eines Durchlaufs und ns_bild_fertig
+ * zeigt die Anzeige das Fenster noch nicht – sonst sähe man beim Scrollen
+ * den Teil verschoben, dem der neue Streifen noch fehlt */
+static bool bild_offen;
+#ifdef ESP_PLATFORM
+#include "esp_timer.h"
+static bool takt_bild;	       /* seit dem letzten takt() gezeichnet */
+static int64_t takt_bild_zeit; /* letztes Bild */
+#endif
+
+/* Fenster neu anlegen. Fertig ist es erst mit der Seite (ns_bild_fertig):
+ * Was bis dahin nicht wieder angemeldet ist, rollt nicht mehr (c/rolle.h) */
+static void fenster_zeichnen(void)
 {
 	_ksys_start_draw();
 	_ksys_create_window((uint32_t)fx, (uint32_t)fy, (uint32_t)fw, (uint32_t)fh, TITEL, 0xFFFFFF, STIL);
-	if (nsfb->ptr != NULL)
-		ksys_draw_bitmap_palette(nsfb->ptr, 0, 0, nsfb->width, nsfb->height, 16, NULL, 0);
 	ns_zurueck_melden(-1);
-	_ksys_end_draw();
+	bild_offen = true;
 }
 
-/* B5: Bereich verschieben (Scrollen) – statt libnsfbs copy() aus
- * plot/generic.c: verschiebt sich der Bereich senkrecht, sind Quell- und
- * Zielzeile verschieden, also memcpy je Zeile (oben beginnend, wenn es nach
- * oben geht, sonst unten). Am Board ist memmove in Vorwärtsrichtung viel
- * langsamer als memcpy (gemessen 233 KB: 5–31 ms gegen 0,8 ms für 129 KB). */
-static bool kopieren(nsfb_t *nsfb, nsfb_bbox_t *q, nsfb_bbox_t *z)
+/* c/rolle.h */
+bool ns_rolle_streift(void);
+void ns_rolle_arbeit(void);
+
+static void leihen(ns_zug_fn f, void *pw)
 {
-	int w = z->x1 - z->x0, h = z->y1 - z->y0;
-	size_t zeile = (size_t)w * (size_t)nsfb->bpp / 8;
-	uint8_t *s, *d;
-	nsfb_bbox_t alles;
-	if (w <= 0 || h <= 0 || nsfb->ptr == NULL)
-		return true;
-	nsfb_plot_add_rect(q, z, &alles);
-	nsfb->surface_rtns->claim(nsfb, &alles);
-	s = nsfb->ptr + (size_t)q->y0 * nsfb->linelen + (size_t)q->x0 * nsfb->bpp / 8;
-	d = nsfb->ptr + (size_t)z->y0 * nsfb->linelen + (size_t)z->x0 * nsfb->bpp / 8;
-	if (q->y0 > z->y0) {
-		for (int i = 0; i < h; i++)
-			memcpy(d + (size_t)i * nsfb->linelen, s + (size_t)i * nsfb->linelen, zeile);
-	} else if (q->y0 < z->y0) {
-		for (int i = h - 1; i >= 0; i--)
-			memcpy(d + (size_t)i * nsfb->linelen, s + (size_t)i * nsfb->linelen, zeile);
-	} else {
-		for (int i = 0; i < h; i++)
-			memmove(d + (size_t)i * nsfb->linelen, s + (size_t)i * nsfb->linelen, zeile);
+	if (!bild_offen && !ns_rolle_streift()) {
+		bild_offen = true;
+		takt_zeichnen(3);
 	}
-	nsfb->surface_rtns->update(nsfb, z);
-	return true;
+	if (f != NULL)
+		ns_fenster_leihen(f, pw);
 }
 
-/* libnsfbs Zeichenfunktionen wählen, dann das Verschieben ersetzen */
+static void fertig(void)
+{
+	if (!bild_offen)
+		return;
+	bild_offen = false;
+	takt_zeichnen(2);
+#ifdef ESP_PLATFORM
+	takt_bild = true;
+	takt_bild_zeit = esp_timer_get_time();
+#endif
+}
+
+/* libnsfbs Zeichenfunktionen wählen, davor c/nativ.c setzen */
 static void zeichner_waehlen(nsfb_t *nsfb)
 {
 	select_plotters(nsfb);
-	if (nsfb->plotter_fns != NULL)
-		nsfb->plotter_fns->copy = kopieren;
+	ns_nativ_einrichten(nsfb, leihen, fertig);
+	fertig();
 }
 
 static int e_defaults(nsfb_t *nsfb)
@@ -150,17 +175,6 @@ static int e_defaults(nsfb_t *nsfb)
 	return 0;
 }
 
-static int puffer_anlegen(nsfb_t *nsfb)
-{
-	size_t n = (size_t)nsfb->width * (size_t)nsfb->height * 2;
-	uint8_t *p = realloc(nsfb->ptr, n);
-	if (p == NULL)
-		return -1;
-	memset(p, 0xFF, n);
-	nsfb->ptr = p;
-	nsfb->linelen = nsfb->width * 2;
-	return 0;
-}
 
 /* Fenster anlegen (vor NetSurf, damit das Frontend die echte Grösse als
  * -w/-h bekommt) und Grösse des Arbeitsbereichs vom Kern (Funktion 9) */
@@ -202,25 +216,21 @@ static int e_initialise(nsfb_t *nsfb)
 	zu = false;
 	knoepfe = 0;
 	s_anfang = s_ende = 0;
-	if (puffer_anlegen(nsfb) != 0)
-		return -1;
-	fenster_zeichnen(nsfb);
+	fenster_zeichnen();
+	fertig();
 	return 0;
 }
 
-static void ausgabe_verwerfen(void);
-
 static int e_finalise(nsfb_t *nsfb)
 {
-	ausgabe_verwerfen();
-	free(nsfb->ptr);
-	nsfb->ptr = NULL;
+	(void)nsfb;
+	fertig();
+	ns_nativ_einrichten(NULL, NULL, NULL);
 	return 0;
 }
 
 static int e_geometry(nsfb_t *nsfb, int width, int height, enum nsfb_format_e format)
 {
-	ausgabe_verwerfen(); /* Puffer wird neu angelegt */
 	/* Grösse vom Frontend (= Arbeitsbereich); Format bleibt RGB565 (das
 	 * Format der Anzeige) */
 	(void)format;
@@ -269,7 +279,8 @@ static int taste_nsfb(uint8_t c)
 /* Eine Maustaste nachführen: `bit` im Zustand, Ereignis-Bits von 37.3
  * (gedrückt bei bit << 8, losgelassen bei bit << 16). Ein kurzes Tippen, das
  * schon vorbei ist, wenn der Browser liest (Layout dauert), kommt so trotzdem
- * als Drücken + Loslassen an. */
+ * als Drücken + Loslassen an. Gehalten ohne Drücken galt einem anderen
+ * Fenster: Ein Tipp neben das Menü schliesst nur dieses. */
 static void taste_nachfuehren(uint32_t e, uint32_t bit, int taste)
 {
 	bool unten = (knoepfe & bit) != 0;
@@ -294,20 +305,26 @@ static void taste_nachfuehren(uint32_t e, uint32_t bit, int taste)
 			unten = false;
 		}
 	}
-	if (unten != jetzt)
+	if (unten != jetzt && (unten || gedrueckt)) {
 		einreihen(jetzt ? NSFB_EVENT_KEY_DOWN : NSFB_EVENT_KEY_UP, taste);
+		unten = jetzt;
+	}
+	knoepfe = unten ? knoepfe | bit : knoepfe & ~bit;
 }
 
 /* netsurf/src/lib.rs (B8): Lage des letzten Drückens (Arbeitsbereich) */
 bool ns_druck_lage_holen(int *x, int *y);
+/* src/rolle.rs: gewischt oder am Rad gedreht, in Punkten */
+void ns_rollen_holen(int *dx, int *dy);
 /* c/touch.c (B5) */
-void ns_touch_scroll_schritte(int schritte);
+void ns_touch_scroll_px(int px);
+void ns_touch_quer_px(int px);
 void ns_touch_zoom(double faktor);
 /* netsurf/src/lib.rs: Zoom-Geste des Kerns (Tausendstel, Mitte) */
 void ns_zoom_holen(uint32_t *faktor, int *x, int *y);
 #ifdef ESP_PLATFORM
 static int takt_scroll;
-static int wisch_neu; /* Scrollschritte seit dem letzten takt() */
+static int wisch_neu; /* Punkte seit dem letzten takt() */
 #endif
 
 /* Mitte des Knopfs „Zurück“ in der Werkzeugleiste */
@@ -316,19 +333,25 @@ static int wisch_neu; /* Scrollschritte seit dem letzten takt() */
 
 static void maus(void)
 {
-	ksys_pos_t p = _ksys_get_mouse_pos(KSYS_MOUSE_WINDOW_POS);
+	ksys_pos_t p = _ksys_get_mouse_pos(KSYS_MOUSE_WINDOW_POS), s = _ksys_get_mouse_pos(KSYS_MOUSE_SCREEN_POS);
 	uint32_t e = _ksys_get_mouse_eventstate();
-	uint32_t rad = _ksys_get_mouse_wheels();
-	int16_t dy = (int16_t)(rad & 0xFFFF);
+	/* Rückt das Fenster noch während des Tipps hoch (Bildschirmtastatur), hat
+	 * sich der Finger nicht bewegt: Aus dem Tipp würde sonst Markieren */
+	static int oben;
+	if (knoepfe == 0 || (e & (1u << 8)))
+		oben = s.y - p.y;
+	p.y = s.y - oben;
+	int dx, dy;
+	ns_rollen_holen(&dx, &dy);
 	/* B8: neu gedrückt? Erst an die Stelle des Drückens (der Kern merkt sie
 	 * sich), dann drücken, dann weiter zur jetzigen Lage – sonst begänne
 	 * Markieren (Halten, dann Ziehen) dort, wo der Finger beim Abfragen
 	 * schon ist */
 	if (e & (1u << 8)) {
-		int dx, dyy;
-		if (ns_druck_lage_holen(&dx, &dyy) && (dx != mx || dyy != my)) {
-			mx = dx;
-			my = dyy;
+		int x, y;
+		if (ns_druck_lage_holen(&x, &y) && (x != mx || y != my)) {
+			mx = x;
+			my = y;
 			bewegung(mx, my);
 		}
 	}
@@ -347,13 +370,14 @@ static void maus(void)
 		bewegung(mx, my);
 	}
 	taste_nachfuehren(e, 2, NSFB_KEY_MOUSE_3);
-	knoepfe = e & 3;
-	/* B5: alle Scrollschritte als Pixel sammeln (c/touch.c) und nur ein
+	/* B5: was nicht der Kern rollt, sammeln (c/touch.c) und nur ein
 	 * Mausrad-Ereignis schicken – die gui.c-Kopie scrollt um alles
 	 * Gesammelte, auch was während des Neuzeichnens dazukam */
-	if (dy != 0) {
+	if (abs(dx) > abs(dy)) {
+		ns_touch_quer_px(dx);
+	} else if (dy != 0) {
 		int t = dy < 0 ? NSFB_KEY_MOUSE_4 : NSFB_KEY_MOUSE_5;
-		ns_touch_scroll_schritte(dy);
+		ns_touch_scroll_px(dy);
 		einreihen(NSFB_EVENT_KEY_DOWN, t);
 		einreihen(NSFB_EVENT_KEY_UP, t);
 #ifdef ESP_PLATFORM
@@ -375,11 +399,8 @@ static void maus(void)
 /* Board: alle 5 s eine Zeile, wie viel der Browser rechnet und wie lange
  * er auf Ereignisse wartet (Messung zu B2: langsame Seiten) */
 #include "esp_log.h"
-#include "esp_timer.h"
 static int64_t takt_start, takt_warten;
 static unsigned takt_runden, takt_bilder;
-static bool takt_bild;
-static int64_t takt_bild_zeit; /* letztes Bild (e_update) */
 void ns_heap_stand_kb(uint32_t *belegt, uint32_t *spitze);
 /* Q3 (c/css_luecken.c): nicht verstandene CSS-Deklarationen */
 unsigned ns_css_luecken_stand(void);
@@ -404,7 +425,6 @@ static int wisch_schritte;
 extern int64_t ns_mess_kopie_us, ns_mess_seite_us, ns_mess_ausgabe_us;
 extern int64_t ns_mess_planer_us, ns_mess_zeichnen_us, ns_mess_scroll_us;
 extern unsigned ns_mess_seite_n, ns_mess_seite_px;
-static int64_t mess_flaeche_us; /* e_update: an den Kern (Funktion 65) */
 /* netsurf/src/lib.rs: Zeichenaufrufe des Kerns (Warten auf die Sperre,
  * Arbeit darin, Anzahl) seit dem letzten Abholen */
 void ns_kern_zeichnen_messung(uint32_t *warten, uint32_t *arbeit, uint32_t *aufrufe);
@@ -449,7 +469,7 @@ static void wischen_messen(int64_t jetzt, bool bild)
 			wisch_letztes_bild = jetzt;
 			wisch_bilder = 0;
 			wisch_schritte = 0;
-			ns_mess_kopie_us = ns_mess_seite_us = ns_mess_ausgabe_us = mess_flaeche_us = 0;
+			ns_mess_kopie_us = ns_mess_seite_us = ns_mess_ausgabe_us = 0;
 			ns_mess_planer_us = ns_mess_zeichnen_us = ns_mess_scroll_us = 0;
 			ns_mess_seite_n = ns_mess_seite_px = 0;
 			{
@@ -471,17 +491,15 @@ static void wischen_abschliessen(void)
 		int64_t dauer_ms = (wisch_letztes_bild - wisch_start) / 1000;
 		if (dauer_ms < 1)
 			dauer_ms = 1;
-		ESP_LOGI("ns_takt", "Wischen: %d Schritte, %u Bilder in %lld ms (%u.%u Bilder/s)", wisch_schritte,
+		ESP_LOGI("ns_takt", "Wischen (ohne Rollfläche): %d Punkte, %u Bilder in %lld ms (%u.%u Bilder/s)", wisch_schritte,
 			 wisch_bilder, (long long)dauer_ms, (unsigned)(wisch_bilder * 1000 / dauer_ms),
 			 (unsigned)(wisch_bilder * 10000 / dauer_ms % 10));
 		ESP_LOGI("ns_takt",
-			 "Wischen je Bild: Verschieben %lld us, Seite %lld us (%u Bereiche, %u px), Ausgabe %lld us, "
-			 "davon Kern %lld us",
+			 "Wischen je Bild: Verschieben %lld us, Seite %lld us (%u Bereiche, %u px), Ausgabe %lld us",
 			 (long long)(ns_mess_kopie_us / (wisch_bilder ? wisch_bilder : 1)),
 			 (long long)(ns_mess_seite_us / (wisch_bilder ? wisch_bilder : 1)), ns_mess_seite_n,
 			 ns_mess_seite_px / (wisch_bilder ? wisch_bilder : 1),
-			 (long long)(ns_mess_ausgabe_us / (wisch_bilder ? wisch_bilder : 1)),
-			 (long long)(mess_flaeche_us / (wisch_bilder ? wisch_bilder : 1)));
+			 (long long)(ns_mess_ausgabe_us / (wisch_bilder ? wisch_bilder : 1)));
 		{
 			uint32_t w, a, n;
 			ns_kern_zeichnen_messung(&w, &a, &n);
@@ -514,7 +532,7 @@ static void takt(int64_t warten_us)
 		ns_llcache_stand(&cache, &grenze, &frei);
 		int64_t dauer_ms = (jetzt - takt_start) / 1000;
 		ESP_LOGI("ns_takt",
-			 "%u Runden, Arbeit %lld ms, Warten %lld ms, %u Bilder (%u.%u/s), Scroll %d Schritte, Heap %u KB "
+			 "%u Runden, Arbeit %lld ms, Warten %lld ms, %u Bilder (%u.%u/s), Scroll %d Punkte, Heap %u KB "
 			 "(Spitze %u KB), Cache %u KB (freigebbar %u KB, Grenze %u KB)",
 			 takt_runden, (long long)((jetzt - takt_start - takt_warten) / 1000), (long long)(takt_warten / 1000),
 			 takt_bilder, (unsigned)(takt_bilder * 1000 / dauer_ms), (unsigned)(takt_bilder * 10000 / dauer_ms % 10),
@@ -559,27 +577,31 @@ static void takt(int64_t warten_us)
 }
 #endif
 
-static void ausgeben(void);
-
 void ns_notreserve_takt(void); /* c/spaet.c (Y2) */
 void ns_ohne_js_takt(void);    /* c/ohne_js.c (Y2) */
+int ns_ohne_js_schlaf(int timeout);
+bool ns_wunsch_takt(void);     /* c/tabs.c */
 
 static bool e_input(nsfb_t *nsfb, nsfb_event_t *event, int timeout)
 {
 	uint32_t ev;
-	/* Gezeichnetes aus dem letzten Durchlauf an den Kern */
-	ausgeben();
+	(void)nsfb;
 	/* Y2: Notreserve prüfen bzw. wieder anlegen; Neuladen ohne JavaScript
 	 * (ohne Scheduler, siehe c/ohne_js.c) */
 	ns_notreserve_takt();
 	ns_ohne_js_takt();
 	if (holen(event))
 		return true;
+	if (ns_wunsch_takt())
+		return false;
 	if (zu) {
 		event->type = NSFB_EVENT_CONTROL;
 		event->value.controlcode = NSFB_CONTROL_QUIT;
 		return true;
 	}
+	timeout = ns_ohne_js_schlaf(timeout);
+	if (knoepfe != 0 && (timeout < 0 || timeout > 50))
+		timeout = 50;
 	/* timeout in ms (< 0: unbegrenzt); Funktion 23 zählt in 1/100 s */
 	/* 0: nur nachsehen (Funktion 11) – Funktion 23 mit 0 meldet im Kern
 	 * immer „kein Ereignis“; während langer Arbeit (Box-Aufbau in vielen
@@ -598,8 +620,11 @@ static bool e_input(nsfb_t *nsfb, nsfb_event_t *event, int timeout)
 #endif
 	switch (ev) {
 	case KSYS_EVENT_REDRAW:
-		ns_aussehen_pruefen();
-		fenster_zeichnen(nsfb);
+		/* das Bild des Fensters kann ein neues sein, Stil und Farben
+		 * auch: alles neu zeichnen */
+		fenster_zeichnen();
+		ns_alles_neu();
+		ns_design_pruefen(ns_tab_aktiv());
 		break;
 	case KSYS_EVENT_KEY: {
 		ksys_oskey_t k = _ksys_get_key();
@@ -630,11 +655,15 @@ static bool e_input(nsfb_t *nsfb, nsfb_event_t *event, int timeout)
 		}
 		break;
 	}
-	case KSYS_EVENT_MOUSE:
-		maus();
-		break;
 	default:
 		break;
+	}
+	/* Kam die Bildschirmtastatur noch während des Tipps, erfährt nur sie vom
+	 * Loslassen: selbst nachsehen */
+	if (ev == KSYS_EVENT_MOUSE || (knoepfe & ~_ksys_get_mouse_buttons()) != 0) {
+		/* zuerst, wo die Seite steht: Ein Tipp gilt dort */
+		ns_rolle_arbeit();
+		maus();
 	}
 #ifdef ESP_PLATFORM
 	takt(gewartet);
@@ -647,68 +676,6 @@ static bool e_input(nsfb_t *nsfb, nsfb_event_t *event, int timeout)
 	return holen(event);
 }
 
-/* B5: geänderte Rechtecke eines Durchlaufs sammeln und einmal an den Kern
- * geben (ausgeben() am Anfang von e_input) – beim Scrollen kamen sonst je
- * Bild drei Aufrufe (verschobener Teil, neuer Streifen, Rollbalken), die
- * jeder auf die Sperre des Compositors warten */
-static nsfb_t *offen_fb;
-static int offen_x0, offen_y0, offen_x1, offen_y1;
-static bool offen_da;
-
-/* Puffer weg oder neu: Gesammeltes nicht mehr ausgeben */
-static void ausgabe_verwerfen(void)
-{
-	offen_da = false;
-	offen_fb = NULL;
-}
-
-static void ausgeben(void)
-{
-	nsfb_t *nsfb = offen_fb;
-	int x0 = offen_x0, y0 = offen_y0, x1 = offen_x1, y1 = offen_y1;
-	if (!offen_da || nsfb == NULL || nsfb->ptr == NULL)
-		return;
-	offen_da = false;
-#ifdef ESP_PLATFORM
-	takt_bild = true;
-	int64_t mess_ab = esp_timer_get_time();
-#endif
-	/* Teilrechteck: Zeilenabstand über den Versatz (Funktion 65, ebp) */
-	ksys_draw_bitmap_palette(nsfb->ptr + (size_t)y0 * nsfb->linelen + (size_t)x0 * 2, x0, y0, x1 - x0, y1 - y0, 16, NULL,
-				 nsfb->linelen - (x1 - x0) * 2);
-#ifdef ESP_PLATFORM
-	takt_bild_zeit = esp_timer_get_time();
-	mess_flaeche_us += takt_bild_zeit - mess_ab;
-#endif
-}
-
-static int e_update(nsfb_t *nsfb, nsfb_bbox_t *box)
-{
-	int x0 = box->x0 < 0 ? 0 : box->x0, y0 = box->y0 < 0 ? 0 : box->y0;
-	int x1 = box->x1 > nsfb->width ? nsfb->width : box->x1;
-	int y1 = box->y1 > nsfb->height ? nsfb->height : box->y1;
-	if (x1 <= x0 || y1 <= y0 || nsfb->ptr == NULL)
-		return 0;
-	if (!offen_da || offen_fb != nsfb) {
-		ausgeben();
-		offen_fb = nsfb;
-		offen_x0 = x0;
-		offen_y0 = y0;
-		offen_x1 = x1;
-		offen_y1 = y1;
-		offen_da = true;
-		return 0;
-	}
-	if (x0 < offen_x0)
-		offen_x0 = x0;
-	if (y0 < offen_y0)
-		offen_y0 = y0;
-	if (x1 > offen_x1)
-		offen_x1 = x1;
-	if (y1 > offen_y1)
-		offen_y1 = y1;
-	return 0;
-}
 
 /* libnsfb/src/surface/ram.c */
 extern const nsfb_surface_rtns_t ram_rtns;
@@ -719,7 +686,6 @@ static const nsfb_surface_rtns_t esp32os_rtns = {
 	.finalise = e_finalise,
 	.input = e_input,
 	.geometry = e_geometry,
-	.update = e_update,
 };
 
 /* Einstieg des Programms „browser“ (vom Rust-Programm nach dem
@@ -749,8 +715,8 @@ int ns_esp32os_main(const char *url)
 	fenster_anlegen(&b, &h);
 	snprintf(breite, sizeof breite, "%d", b);
 	snprintf(hoehe, sizeof hoehe, "%d", h);
-	/* ohne Adresse: Startseite mit Suchfeld (netsurf/res, B2) */
-	argv[10] = (char *)(url != NULL && url[0] != '\0' ? url : "resource:welcome.html");
+	/* ohne Adresse: Startseite mit Suchfeld (c/lesezeichen.c) */
+	argv[10] = (char *)(url != NULL && url[0] != '\0' ? url : "about:welcome");
 	{
 		int r = netsurf_fb_main(11, argv);
 		/* Z24: noch laufende Abrufe gehören jetzt niemandem mehr (NetSurf

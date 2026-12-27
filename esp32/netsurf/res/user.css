@@ -1,0 +1,8 @@
+/* ESP32-OS: gilt vor den Regeln der Seiten, für einzelne, die auf einem
+ * kleinen Schirm sonst kaum zu lesen sind. */
+
+/* Wikipedia: Das Inhaltsverzeichnis stand vor dem Artikel. */
+.vector-column-start { display: none !important }
+/* Koordinaten und Kürzel über dem Artikel: Die Seite rückt sie um eine feste
+ * Höhe in die Titelzeile, dort lagen sie über der Sprachwahl. */
+#mw-content-text #coordinates, #mw-content-text #shortcut, #mw-content-text #editcount { position: static !important }

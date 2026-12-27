@@ -31,7 +31,7 @@ fn panel() {
 }
 
 static PROGRAMS: &[ProgrammEintrag] = &[
-    ProgrammEintrag { name: "frame-copy-test", heap_kb: 128, stapel_kb: 64, start: panel },
+    ProgrammEintrag { name: "frame-copy-test", heap_kb: 128, bild_kb: 0, stapel_kb: 64, start: panel },
 ];
 
 #[test]

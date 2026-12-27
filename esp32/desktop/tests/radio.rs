@@ -1,6 +1,6 @@
 //! Z72: Internetradio per Touch gegen einen eigenen Sender am PC –
 //! Umleitung, Senderliste (.m3u), Titel im Strom, Abriss mit neuem
-//! Verbinden, Fehler (AAC, 404), Sender hinzufügen und entfernen. Ein
+//! Verbinden, AAC, Fehler (Ogg, 404), Sender hinzufügen und entfernen. Ein
 //! Test-Faden holt den Ton in Echtzeit ab (wie der Audio-Faden der
 //! Firmware) und misst, dass wirklich die Töne der MP3 ankommen.
 
@@ -93,9 +93,15 @@ fn server(mp3: Vec<u8>) -> u16 {
                 let antwort = match kopf.split(' ').nth(1).unwrap() {
                     "/sender" => return senden(s, &mp3),
                     "/umleitung" => "HTTP/1.1 302 Found\r\nLocation: /sender\r\nContent-Length: 0\r\n\r\n".to_string(),
-                    "/liste.m3u" => format!("HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl\r\n\r\n#EXTM3U\r\n#EXTINF:-1,Testfunk\r\nhttp://127.0.0.1:{port}/sender\r\n"),
+                    "/liste.m3u" | "/liste.m3u?x" => format!("HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl\r\n\r\n#EXTM3U\r\n#EXTINF:-1,Testfunk\r\nhttp://127.0.0.1:{port}/sender\r\n"),
                     "/kreis" => "HTTP/1.1 302 Found\r\nLocation: /kreis\r\n\r\n".to_string(),
-                    "/aac" => "HTTP/1.1 200 OK\r\nContent-Type: audio/aacp\r\n\r\nxxxx".to_string(),
+                    "/aac" => {
+                        // HE-AAC, 48 kbit/s: 3 s, die erste davon 1000 Hz
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: audio/aacp\r\n\r\n");
+                        while s.write_all(include_bytes!("daten/aac_he.aac")).is_ok() {}
+                        return;
+                    }
+                    "/ogg" => "HTTP/1.1 200 OK\r\nContent-Type: application/ogg\r\n\r\nxxxx".to_string(),
                     // Kopf ohne ein Byte Ton: darf nicht endlos neu verbinden
                     "/leer" => "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\n\r\n".to_string(),
                     _ => "HTTP/1.1 404 Not Found\r\n\r\n".to_string(),
@@ -130,6 +136,21 @@ fn rms(m: &Mitschnitt, ms: u32) -> f64 {
     let v = m.lock().unwrap();
     let s = &v[v.len().saturating_sub((kern::ton::RATE * ms / 1000) as usize)..];
     (s.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / s.len().max(1) as f64).sqrt()
+}
+
+/// Welcher Teil der letzten 100 ms ist ein Ton von `hz` (0–1)?
+fn ton_anteil(m: &Mitschnitt, hz: f64) -> f64 {
+    let v = m.lock().unwrap();
+    let s = &v[v.len().saturating_sub(kern::ton::RATE as usize / 10)..];
+    let w = std::f64::consts::TAU * hz / f64::from(kern::ton::RATE);
+    let (mut sin, mut cos, mut alles) = (0.0, 0.0, 1.0);
+    for (i, &x) in s.iter().enumerate() {
+        let x = f64::from(x);
+        sin += x * (w * i as f64).sin();
+        cos += x * (w * i as f64).cos();
+        alles += x * x;
+    }
+    2.0 * (sin * sin + cos * cos) / s.len() as f64 / alles
 }
 
 struct Finger {
@@ -224,6 +245,17 @@ fn kontext_eintrag(i: u32) -> Option<(i32, i32)> {
     desktop::ui::knopf_mitte("radio", 10 + i)
 }
 
+/// Schliessen-Knopf der Titelleiste antippen.
+fn schliessen(f: &mut Finger, titel: &str) {
+    f.tippen(kern::kern_abschnitt(|| {
+        kern::fenster::mit_welt(|w| {
+            let fe = w.fenster_liste().into_iter().filter_map(|f| w.slots[f.slot].as_ref().and_then(|z| z.fenster.as_ref())).find(|fe| fe.titel == titel).expect("Fenster");
+            let k = fe.knoepfe.iter().find(|k| k.id == 1).expect("Schliessen");
+            (fe.x + k.x + k.w / 2, fe.y + k.y + k.h / 2)
+        })
+    }));
+}
+
 #[test]
 fn radio_per_touch() {
     let daten = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/daten");
@@ -232,7 +264,7 @@ fn radio_per_touch() {
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     let u = format!("http://127.0.0.1:{port}");
-    std::fs::write(wurzel.join("settings/esp32os.ini"), format!("[system]\nsetup=1\nwidgets=0\nvolume=6\nradio=Testfunk={u}/umleitung;Mit Liste={u}/liste.m3u;AAC-Sender={u}/aac;Weg={u}/weg;Kreis={u}/kreis;Leer={u}/leer;MP2-Sender={u}/mp2\n")).unwrap();
+    std::fs::write(wurzel.join("settings/esp32os.ini"), format!("[system]\nsetup=1\nwidgets=0\nvolume=6\nradio=Testfunk={u}/umleitung;Mit Liste={u}/liste.m3u;AAC-Sender={u}/aac;Weg={u}/weg;Kreis={u}/kreis;Leer={u}/leer;MP2-Sender={u}/mp2;Ogg-Sender={u}/ogg\n")).unwrap();
     let ini = || desktop::konfig::nachsehen(&wurzel.join("settings/esp32os.ini")).unwrap_or_default();
     kern::init(&kern::PC, desktop::PROGRAMME);
     kern::fenster::bildschirm(640, 360);
@@ -281,27 +313,31 @@ fn radio_per_touch() {
     // nächster Sender: Adresse aus der .m3u-Liste
     f.knopf(radio::K_NAECHSTER);
     bis(|| radio::stand() == "Mit Liste|spielt", "Sender aus der Liste");
-    // kein MP3, 404, Umleitung im Kreis, Kopf ohne Ton: verständliche
-    // Fehler, kein endloses Verbinden
+    // AAC: Tonhöhe und damit das Tempo stimmen (HE-AAC spielt mit halber Rate)
     f.knopf(radio::K_NAECHSTER);
-    bis(|| radio::stand() == "AAC-Sender|Fehler: Only MP3 stations (audio/aacp)", "AAC abgelehnt");
+    bis(|| radio::stand() == "AAC-Sender|spielt", "AAC spielt");
     bis(|| OFFEN.load(SeqCst) == 0, "alter Sender geschlossen");
-    foto("z72_fehler");
+    bis(|| rms(&m, 100) > 1000.0 && ton_anteil(&m, 1000.0) > 0.95, "1000 Hz aus AAC");
+    // 404, Umleitung im Kreis, Kopf ohne Ton: verständliche Fehler, kein
+    // endloses Verbinden
     f.knopf(radio::K_NAECHSTER);
-    bis(|| radio::stand() == "Weg|Fehler: Station not available (HTTP 404)", "404");
+    bis(|| radio::stand() == "Weg|Fehler: The station is no longer at this address.", "404");
     f.knopf(radio::K_NAECHSTER);
-    bis(|| radio::stand() == "Kreis|Fehler: Too many redirects (HTTPS only?)", "Kreis");
+    bis(|| radio::stand() == "Kreis|Fehler: This address only leads in circles", "Kreis");
     f.knopf(radio::K_NAECHSTER);
     bis(|| radio::stand() == "Leer|Fehler: Connection lost", "Kopf ohne Ton");
 
     // Review Z72: MP2 heisst auch audio/mpeg – Fehler statt ewig „Puffert“
     f.knopf(radio::K_NAECHSTER);
-    bis(|| radio::stand() == "MP2-Sender|Fehler: No MP3 data from this station", "MP2 erkannt");
-    // sieben Sender, gut vier Zeilen: der letzte ist sichtbar, der erste
+    bis(|| radio::stand() == "MP2-Sender|Fehler: Nothing from this station plays here", "MP2 erkannt");
+    f.knopf(radio::K_NAECHSTER);
+    bis(|| radio::stand() == "Ogg-Sender|Fehler: Only MP3 and AAC, this station sends ogg", "Ogg abgelehnt");
+    foto("z72_fehler");
+    // acht Sender, gut vier Zeilen: der letzte ist sichtbar, der erste
     // nicht; Wischen nach unten schiebt die Liste wieder zum Anfang
     let zeile = |i: u32| desktop::ui::knopf_mitte("radio", radio::K_SENDER + i);
     assert!(zeile(0).is_none(), "Testfunk ist hinausgeschoben");
-    let (x, y) = zeile(6).expect("der laufende Sender ist zu sehen");
+    let (x, y) = zeile(7).expect("der laufende Sender ist zu sehen");
     for _ in 0..2 {
         f.wischen((x, y - 120), (x, y));
     }
@@ -316,16 +352,24 @@ fn radio_per_touch() {
     f.tippen(zeile(5).expect("Leer nach dem Wischen zu sehen"));
     bis(|| radio::stand() == "Leer|Fehler: Connection lost", "nach unten gewischt");
 
-    // Sender entfernen (mit Rückfrage)
+    // Sender entfernen (mit Rückfrage; ein Doppeltipp, auch etwas daneben,
+    // beantwortet sie nicht)
+    let (x, y) = desktop::ui::knopf_mitte("radio", radio::K_ENTFERNEN).unwrap();
+    f.tippen((x, y));
+    bis(|| kontext_eintrag(0).is_some(), "Rückfrage (1)");
+    f.tippen((x + 12, y + 12));
+    bis(|| kontext_eintrag(0).is_none(), "Menü wieder zu");
+    assert!(ini().contains("Leer="), "noch da");
     f.knopf(radio::K_ENTFERNEN);
     bis(|| kontext_eintrag(0).is_some(), "Rückfrage");
+    foto("z_radio_menue");
     f.tippen(kontext_eintrag(0).unwrap());
     bis(|| !ini().contains("Leer=") && ini().contains("Kreis="), "Leer entfernt");
 
     // Sender hinzufügen: Adresse und Name über die Bildschirmtastatur; der
     // neue Sender spielt gleich
     f.knopf(radio::K_NEU);
-    bis(|| offen("Station address (MP3 stream or .m3u)"), "Dialog Adresse");
+    bis(|| offen("Station address (stream or .m3u)"), "Dialog Adresse");
     tippe(&mut f, &format!("127.0.0.1:{port}/sender"));
     f.tippen(DIALOG_OK);
     bis(|| offen("Name of the station"), "Dialog Name");
@@ -333,25 +377,105 @@ fn radio_per_touch() {
     bis(|| radio::stand() == "127.0.0.1|spielt", "neuer Sender spielt");
     bis(|| ini().contains(&format!(";127.0.0.1={u}/sender")), "neuer Sender gespeichert");
 
+    // Musik und Radio lösen einander ab: Es spielt, was man zuletzt startet
+    std::fs::create_dir_all(wurzel.join("Musik")).unwrap();
+    std::fs::copy(daten.join("Testton 1.mp3"), wurzel.join("Musik/Lied.mp3")).unwrap();
+    kern::starte_name("musik").unwrap();
+    let musik = || desktop::musik::zustand();
+    bis(|| desktop::ui::knopf_mitte("musik", desktop::musik::K_TITEL).is_some(), "Musik offen");
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(radio::stand(), "127.0.0.1|spielt", "Öffnen allein nimmt dem Radio nichts weg");
+    kern::fenster::knopf_druecken("musik", desktop::musik::K_TITEL);
+    bis(|| musik().1 && radio::stand() == "127.0.0.1|aus", "die Musik übernimmt");
+    bis(|| musik().2 >= 1, "Musik läuft");
+    kern::fenster::knopf_druecken("radio", radio::K_SPIELEN);
+    bis(|| !musik().1 && radio::stand() == "127.0.0.1|spielt", "das Radio übernimmt");
+    let stelle = musik().2;
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(rms(&m, 200) > 1000.0, "Radio zu hören: {:.0}", rms(&m, 200));
+    foto("radio_loest_musik_ab");
+    kern::fenster::knopf_druecken("musik", desktop::musik::K_SPIELEN);
+    bis(|| musik().1 && radio::stand() == "127.0.0.1|aus", "Musik weiter");
+    assert!((stelle..=stelle + 2).contains(&musik().2), "an derselben Stelle: {stelle}, {}", musik().2);
+    kern::fenster::knopf_druecken("musik", 1);
+    bis(|| !offen("Music"), "Musik zu");
+    kern::fenster::knopf_druecken("radio", radio::K_SPIELEN);
+    bis(|| radio::stand() == "127.0.0.1|spielt", "Radio noch einmal");
+
+    // Während der Frage nach einem neuen Sender spielt es weiter
+    f.knopf(radio::K_NEU);
+    bis(|| offen("Station address (stream or .m3u)"), "Dialog Adresse (2)");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(rms(&m, 300) > 1000.0, "spielt hinter dem Dialog: {:.0}", rms(&m, 300));
+    schliessen(&mut f, "Station address (stream or .m3u)");
+    bis(|| !offen("Station address (stream or .m3u)") && !sys::tastatur_soll().0, "Dialog zu");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(radio::stand(), "127.0.0.1|spielt", "abgebrochen: nichts ändert sich");
+
+    // Wechselt der Sender, während die Frage steht, gilt sie dem alten: Der
+    // neue spielt weiter
+    f.knopf(radio::K_ENTFERNEN);
+    bis(|| kontext_eintrag(0).is_some(), "Rückfrage (2)");
+    kern::fenster::knopf_druecken("radio", radio::K_NAECHSTER);
+    bis(|| radio::stand() == "Testfunk|spielt", "nächster Sender");
+    f.tippen(kontext_eintrag(0).unwrap());
+    bis(|| !ini().contains(&format!(";127.0.0.1={u}/sender")), "der gefragte ist weg");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(radio::stand(), "Testfunk|spielt", "der andere spielt weiter");
+
+    // Fenster zu, während nach dem neuen Sender gefragt wird: Er wird noch
+    // gespeichert
+    f.knopf(radio::K_NEU);
+    bis(|| offen("Station address (stream or .m3u)"), "Dialog Adresse (3)");
+    kern::fenster::knopf_druecken("radio", 1);
+    bis(|| radio::stand() == "Testfunk|aus", "aus");
+    tippe(&mut f, &format!("127.0.0.1:{port}/sender"));
+    f.tippen(DIALOG_OK);
+    bis(|| offen("Name of the station"), "Dialog Name (3)");
+    f.tippen(DIALOG_OK);
+    bis(|| ini().contains(&format!(";127.0.0.1={u}/sender")), "trotzdem gespeichert");
+    bis(|| !offen("Radio"), "danach zu");
+    kern::starte_name("radio").unwrap();
+    bis(|| offen("Radio"), "Fenster wieder offen (2)");
+    std::thread::sleep(Duration::from_millis(300));
+    f.knopf(radio::K_SPIELEN);
+    bis(|| radio::stand() == "Testfunk|spielt", "Testfunk");
+    // Liste voll: „+“ sagt es, und das Radio spielt weiter
+    let liste = ini().lines().find_map(|z| z.strip_prefix("radio=").map(String::from)).expect("Senderliste");
+    let voll: String = (liste.split(';').count()..12).map(|i| format!(";Sender {i}={u}/{i}")).collect();
+    desktop::konfig::radio_setzen(&(liste.clone() + &voll));
+    f.knopf(radio::K_NEU);
+    bis(|| offen("@notify: List is full Remove a station first."), "Liste voll");
+    foto("z_radio_voll");
+    assert!(!offen("Station address (stream or .m3u)") && radio::stand() == "Testfunk|spielt", "spielt weiter");
+    desktop::konfig::radio_setzen(&liste);
+    bis(|| !kern::liste().iter().any(|p| p.name == "@notify" && !p.endet), "Meldung zu");
+
     // Fenster zu, während es spielt: Verbindung zu, Ton frei
-    f.tippen({
-        // Schliessen-Knopf der Titelleiste
-        kern::kern_abschnitt(|| {
-            kern::fenster::mit_welt(|w| {
-                let fe = w
-                    .fenster_liste()
-                    .into_iter()
-                    .filter_map(|f| w.slots[f.slot].as_ref().and_then(|z| z.fenster.as_ref()))
-                    .find(|fe| fe.titel == "Radio")
-                    .expect("Fenster");
-                let k = fe.knoepfe.iter().find(|k| k.id == 1).expect("Schliessen");
-                (fe.x + k.x + k.w / 2, fe.y + k.y + k.h / 2)
-            })
-        })
-    });
+    schliessen(&mut f, "Radio");
     bis(|| !offen("Radio"), "Fenster zu");
     bis(|| OFFEN.load(SeqCst) == 0, "Verbindung zu");
     std::thread::sleep(Duration::from_millis(400));
     assert!(rms(&m, 200) < 1.0, "still nach dem Schliessen");
+
+    // Mit einer Adresse gestartet spielt es sie gleich
+    let pid = kern::datei::starten("/sys/radio", &format!("{u}/umleitung"));
+    bis(|| radio::stand() == "Testfunk|spielt", "gespeicherter Sender aus der Adresse");
+    kern::beende(pid as u32);
+    bis(|| !offen("Radio"), "Fenster zu");
+    let pid = kern::datei::starten("/sys/radio", &format!("{u}/liste.m3u?x"));
+    bis(|| radio::stand().ends_with("|spielt") && !radio::stand().starts_with("Testfunk"), "neuer Sender aus der Adresse");
+    kern::beende(pid as u32);
+    bis(|| !offen("Radio") && OFFEN.load(SeqCst) == 0, "Fenster zu");
+
+    // Ohne WLAN: gleich melden, den Server gar nicht erst suchen
+    assert!(kern::wlan::treiber_setzen(Box::new(kern::wlan::Simulation::neu(Vec::new()))));
+    let vorher = VERBINDUNGEN.load(SeqCst);
+    kern::starte_name("radio").unwrap();
+    bis(|| offen("Radio"), "Fenster wieder offen");
+    std::thread::sleep(Duration::from_millis(300));
+    f.knopf(radio::K_SPIELEN);
+    bis(|| radio::stand().ends_with("Fehler: No Wi-Fi (Settings > Wi-Fi)"), "kein WLAN");
+    assert_eq!(VERBINDUNGEN.load(SeqCst), vorher, "nichts verbunden");
     assert!(kern::neue_abstuerze().is_empty());
 }

@@ -198,12 +198,14 @@ for z in [z for z in zeilen if re.search(r"\[debug\] Spiel starten: (?!Doom|Quak
 # Starts zählt die Zeile des Boot-ROMs; jeder geplante Neustart kündigt sich
 # vorher an (Spielstart, Umschalten auf die Spiel-Partition, Rückkehr)
 # Am Guition (USB-Serial-JTAG) kann die ROM-Zeile beim Neuverbinden fehlen:
-# zusätzlich die Zeile des Bootloaders zählen und das Grössere nehmen;
+# zusätzlich die Zeile des Bootloaders (seit dem 25.12. still, dann die erste
+# des Programms) zählen und das Grösste nehmen;
 # jeder Reset-Grund ausser System-Reset (alle geplanten Neustarts, hw.rs),
 # Einschalten und USB-Reset ist verdächtig (SW_CPU_RESET: Panik)
 starts_rom = sum(1 for z in zeilen if re.match(r"rst:0x", z))
 starts_bl = sum(1 for z in zeilen if re.search(r"boot: ESP-IDF .* 2nd stage bootloader", z))
-starts = max(starts_rom, starts_bl)
+starts_os = sum(1 for z in zeilen if "ESP32-OS startet …" in z)
+starts = max(starts_rom, starts_bl, starts_os)
 fremd_reset = [z for i, z in enumerate(zeilen) if re.match(r"rst:0x", z) and not re.search(r"SW_SYS_RESET|CHIP_USB_UART_RESET|POWERON", z)]
 for z in fremd_reset[:5]:
     fehler.append(f"Reset-Grund verdächtig: {z.strip()}")
@@ -223,8 +225,9 @@ haenger, foto, foto_ende, wechsel, letzte_zeit = [], False, -10**9, False, 0
 for z in zeilen:
     zeit = re.match(r"[IWE] \((\d+)\)", z)
     # Neustart auch ohne ROM-Zeile erkennen (Guition: USB-Serial-JTAG):
-    # Bootloader-Zeile oder Zeitstempel springt zurück (Review X4)
-    if re.search(r"boot: ESP-IDF .* 2nd stage bootloader", z) or (zeit and int(zeit.group(1)) < letzte_zeit):
+    # Bootloader-Zeile, erste Zeile des Programms oder Zeitstempel springt
+    # zurück (Review X4)
+    if re.search(r"boot: ESP-IDF .* 2nd stage bootloader|ESP32-OS startet …", z) or (zeit and int(zeit.group(1)) < letzte_zeit):
         foto, foto_ende, wechsel = False, -10**9, False
     if zeit:
         letzte_zeit = int(zeit.group(1))

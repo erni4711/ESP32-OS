@@ -1,5 +1,5 @@
 //! TEMPORÄR (Optik-Analyse): Bilder des echten Renderers wie auf dem Board
-//! (640×360 RGB565, 8-Zeilen-Streifen) als PNG, dazu ×2 bilinear vergrößert
+//! (640×360 RGB565, 8-Zeilen-Streifen) als PNG, dazu ×2 bilinear vergrössert
 //! (PPA „weich“) – einmal über das ganze Bild, einmal je 8-Zeilen-Block mit
 //! Randwiederholung (so sieht der PPA jeden Streifen einzeln).
 //!

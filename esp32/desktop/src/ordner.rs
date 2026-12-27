@@ -133,6 +133,12 @@ pub fn teile(programme: &[Anwendung]) -> Vec<Teil> {
     v
 }
 
+/// Vom Desktop nehmen und sagen, wo es noch ist.
+pub fn vom_desktop(a: &Anwendung) {
+    legen(a, false);
+    crate::notify::erledigt(&format!("{} {}", a.name(), t("is off the desktop, but still in the start menu", "ist vom Desktop weg, bleibt aber im Startmenü")), "");
+}
+
 /// Ein Programm auf den Desktop legen oder wegnehmen.
 pub fn legen(a: &Anwendung, ja: bool) {
     let s = crate::konfig::desktop_apps();
@@ -153,7 +159,7 @@ pub fn legen(a: &Anwendung, ja: bool) {
 pub fn platz_fuer(mehr: usize) -> bool {
     let ja = crate::shell::freie_zellen() >= mehr as i32;
     if !ja {
-        crate::notify::erledigt(t("Not enough space on the desktop", "Zu wenig Platz auf dem Desktop"), "");
+        crate::notify::warnung(t("Not enough space on the desktop", "Zu wenig Platz auf dem Desktop"), "");
     }
     ja
 }
@@ -163,7 +169,7 @@ pub fn platz_fuer(mehr: usize) -> bool {
 pub fn platz_fuer_neues() -> bool {
     let zellen = (crate::anordnung::SPALTEN * crate::anordnung::ZEILEN) as usize;
     if desktop_programme().len() >= zellen {
-        crate::notify::erledigt(t("The desktop holds 24 programs at most", "Auf den Desktop passen höchstens 24 Programme"), "");
+        crate::notify::warnung(t("The desktop holds 24 programs at most", "Auf den Desktop passen höchstens 24 Programme"), "");
         return false;
     }
     platz_fuer(1)
@@ -327,7 +333,7 @@ fn zeichnen(o: &Ordner, apps: &[Anwendung], l: Lage, k: Option<&Kulisse>) {
             Some(k) => k.einsetzen(z, (0, 0, fw, fh), (fx, fy)),
             None => z.fuellen565(0, 0, fw, fh, kern::grafik::zu565(f.grund)),
         }
-        ui::z_glas(z, (RAND, RAND, l.2, l.3), RADIUS, &kern::glas::Material { scharf: 0, ..f.feld }, k, (fx, fy), true);
+        ui::z_platte(z, (RAND, RAND, l.2, l.3), RADIUS, &kern::glas::Material { scharf: 0, ..f.feld }, k, (fx, fy));
         let b = kern::glatt::breite(Schrift::Titel, &titel).min(l.2 - 90);
         let x = RAND + (l.2 - b) / 2;
         ui::z_text(z, x, RAND + KOPF / 2, b, Schrift::Titel, &titel, f.text);
@@ -378,7 +384,7 @@ pub fn programm() {
         let mut dialog = false;
         match sys::warte_ereignis_max(10) {
             1 => {
-                zeichnen(&o, &apps, l, k.as_ref());
+                zeichnen(&o, &apps, l, k.as_deref());
                 gezeigt = true;
             }
             2 => {
@@ -414,7 +420,7 @@ pub fn programm() {
                                 return;
                             }
                             Some(2) => {
-                                legen(a, false);
+                                vom_desktop(a);
                                 return;
                             }
                             _ => dialog = true,
@@ -423,20 +429,21 @@ pub fn programm() {
                 }
             }
             0 if gezeigt && crate::shell::dahinter_neu(&mut dahinter) => {
-                if let Some(neu) = unterlage() {
+                // (ohne Platz für ein zweites bleibt das bisherige)
+                if let Some(neu @ kern::glas::Unterlage::Eigen(_)) = unterlage() {
                     k = Some(neu);
-                    zeichnen(&o, &apps, l, k.as_ref());
+                    zeichnen(&o, &apps, l, k.as_deref());
                 }
             }
             _ => {}
         }
         if gezeigt && core::mem::take(&mut benennen) {
-            if let Some(n) = crate::dateimanager::name_dialog(t("Name of the folder", "Name des Ordners"), &o.titel()) {
+            if let Some(n) = crate::dateimanager::titel_dialog(t("Name of the folder", "Name des Ordners"), &o.titel()) {
                 umbenennen(nr, &n);
                 let Some(neu) = holen() else { return };
                 o = neu;
             }
-            zeichnen(&o, &apps, l, k.as_ref());
+            zeichnen(&o, &apps, l, k.as_deref());
             dialog = true;
         }
         let tasten = sys::maus(3);

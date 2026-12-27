@@ -3,10 +3,10 @@
 //! beiden Puffern genau das Bild ohne Animation, und der Speicher ist frei.
 
 use kern::fenster::{self, BEWEGUNG};
-use kern::grafik::{Clip, Puffer};
+use kern::grafik::Puffer;
 use kern::sys::{self, Schirm};
 use kern::{KernAlloc, ProgrammEintrag, thema};
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 #[global_allocator]
@@ -14,6 +14,11 @@ static A: KernAlloc = KernAlloc;
 
 const BLAU: u32 = 0x00_00F8;
 const ROT: u32 = 0xF8_0000;
+
+/// So lange malt das Programm nach Funktion 0 (ms).
+static PAUSE: AtomicU64 = AtomicU64::new(40);
+/// Es ist gerade dabei.
+static MALT: AtomicBool = AtomicBool::new(false);
 
 fn prog() {
     let mut farbe = BLAU;
@@ -26,7 +31,8 @@ fn prog() {
                 sys::fenster(50 << 16 | 299, 40 << 16 | 199, 0x33_000000 | farbe, 0, Some("Wechsel"));
                 // halb fertig: darf nie zu sehen sein
                 sys::rechteck(299, 199, 0x00_F800);
-                std::thread::sleep(Duration::from_millis(40));
+                MALT.store(true, SeqCst);
+                std::thread::sleep(Duration::from_millis(PAUSE.load(SeqCst)));
                 sys::rechteck(299, 199, farbe);
                 sys::knopf(100 << 16 | 80, 100 << 16 | 40, 7 | 0x4000_0000, 0);
                 sys::neuzeichnen(2);
@@ -43,18 +49,18 @@ fn prog() {
     }
 }
 
-static P: &[ProgrammEintrag] = &[ProgrammEintrag { name: "wechsel", heap_kb: 256, stapel_kb: 128, start: prog }];
+static P: &[ProgrammEintrag] = &[ProgrammEintrag { name: "wechsel", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: prog }];
 
 /// Farbe an einer Stelle im Fenster über die Zeit (ohne Wiederholungen).
 fn verlauf(schirm: &mut Schirm, ms: u64) -> Vec<u32> {
     let (t, mut v) = (Instant::now(), Vec::new());
     while t.elapsed() < Duration::from_millis(ms) {
-        if let Some(i) = schirm.aktualisieren() {
+        if let Some(i) = schirm.aktualisieren().unwrap() {
             // Z123: in Streifen genau dasselbe wie am Stück
             let (mut ganz, mut streifen) = (Puffer::neu(640, 360, 1), Puffer::neu(640, 360, 2));
             fenster::mit_welt(|w| {
                 w.komponieren(&mut ganz);
-                w.komponieren_streifen(&mut streifen, Clip { x0: 0, y0: 0, x1: 640, y1: 360 });
+                w.komponieren_streifen(&mut streifen, 0);
             });
             assert!(ganz.px == streifen.px, "Streifen passen nicht zusammen");
             let c = kern::grafik::von565(schirm.puffer[i].px[100 * 640 + 250]);
@@ -95,7 +101,7 @@ fn uebergaenge() {
     fenster::bildschirm(640, 360);
     BEWEGUNG.store(true, SeqCst);
     let mut schirm = Schirm::default();
-    schirm.aktualisieren();
+    schirm.aktualisieren().unwrap();
     let vorher = kern::sys::foto().2;
     kern::starte_name("wechsel").unwrap();
     verlauf(&mut schirm, 900);
@@ -128,4 +134,48 @@ fn uebergaenge() {
     let v = verlauf(&mut schirm, 400);
     println!("ohne {v:06X?}");
     assert!(v.len() <= 2, "kein Übergang: {v:06X?}");
+
+    // Gleich nach dem Tipp zieht jemand das Fenster weg, und das Programm malt
+    // noch: Das alte Bild geht mit, statt an der alten Stelle zu verblassen
+    BEWEGUNG.store(true, SeqCst);
+    verlauf(&mut schirm, 100);
+    let punkt = |schirm: &Schirm, i: usize, x: usize, y: usize| kern::grafik::von565(schirm.puffer[i].px[y * 640 + x]);
+    let alt = kern::sys::foto().2[225 * 640 + 335];
+    PAUSE.store(250, SeqCst);
+    MALT.store(false, SeqCst);
+    tippen(7);
+    let t = Instant::now();
+    while !MALT.load(SeqCst) {
+        assert!(t.elapsed() < Duration::from_secs(5), "malt nicht");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let s = fenster::mit_welt(|w| w.slots.iter().position(|f| f.as_ref().is_some_and(|f| f.fenster.is_some()))).unwrap();
+    sys::eingabe::greifen(s);
+    sys::eingabe::verschieben(s, 40, 30);
+    let (t, mut fehler) = (Instant::now(), Vec::new());
+    let mut bilder = 0;
+    while t.elapsed() < Duration::from_millis(700) {
+        if let Some(i) = schirm.aktualisieren().unwrap() {
+            bilder += 1;
+            if bilder == 1 {
+                // neben der rechten unteren Ecke, und nichts blieb liegen
+                let mut ganz = Puffer::neu(640, 360, 1);
+                fenster::mit_welt(|w| w.komponieren(&mut ganz));
+                let reste = schirm.puffer[i].px.iter().zip(&ganz.px).filter(|(a, b)| a != b).count();
+                println!("gezogen nach {:?}: {:06X} statt {alt:06X}, {reste} Reste", t.elapsed(), punkt(&schirm, i, 375, 255));
+                if punkt(&schirm, i, 375, 255) != alt || reste > 0 {
+                    fehler.push(format!("altes Bild am neuen Ort: {:06X} statt {alt:06X}, {reste} Reste", punkt(&schirm, i, 375, 255)));
+                }
+                sys::eingabe::verschieben_ende();
+            }
+            // nur in der alten Lage
+            let c = punkt(&schirm, i, 60, 120);
+            if c != vorher[120 * 640 + 60] {
+                fehler.push(format!("nach {:?} an der alten Stelle {c:06X}", t.elapsed()));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    assert!(bilder > 0 && fehler.is_empty(), "{bilder} Bilder: {fehler:#?}");
+    puffer_wie_ohne(&schirm);
 }

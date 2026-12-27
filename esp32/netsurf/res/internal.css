@@ -387,6 +387,8 @@ body#timeout div#buttons input#back {
 
 body#fetcherror {
   max-width: 45em;
+  /* (oben liegt die Leiste mit der Meldung, c/meldung.c) */
+  margin-top: 36px;
 }
 
 body#fetcherror form {
@@ -407,4 +409,27 @@ body#fetcherror div#buttons {
 
 body#fetcherror div#buttons input#back {
   margin-right: 1em;
+}
+
+/* Dunkles Design */
+@media (prefers-color-scheme: dark) {
+	html { background: #121a2a !important; }
+	body {
+		background: #1c2638 !important;
+		color: #f4f6fa !important;
+		border-color: #2d394f !important; }
+	h1 { color: #f4f6fa !important; }
+	a, a:link, a:visited { color: #8fb9ff; }
+	/* Zeilen der Ordner und Listen (ihre hellen Farben stehen in der Seite) */
+	.ns-even-bg { background-color: #1c2638 !important; }
+	.ns-odd-bg { background-color: #243046 !important; }
+	.ns-border { border-color: #2d394f !important; }
+	input {
+		background: #2d394f;
+		border-color: #3a4861;
+		color: #f4f6fa; }
+	input.default-action {
+		background: #1364e0;
+		border-color: #1364e0;
+		color: white; }
 }

@@ -113,7 +113,7 @@ static int qv_fstat(int fd, struct stat *st)
     return 0;
 }
 
-// Partition (esp_partition_t*) und Größe der PAK; danach ist sie unter
+// Partition (esp_partition_t*) und Grösse der PAK; danach ist sie unter
 // /qpak/pak0.pak lesbar.
 int QG_PakVfs(const void *partition, unsigned int groesse)
 {

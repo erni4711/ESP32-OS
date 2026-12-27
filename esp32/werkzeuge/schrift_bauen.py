@@ -16,9 +16,11 @@ Aufbau der Datei (alles little-endian):
                       u8 Breite, u8 Hoehe, u8 0, u32 Daten
   Daten: 4 Bit Deckung je Bildpunkt, zeilenweise, je Zeile auf Byte gerundet
 """
+import io
 import struct
 import sys
 
+from fontTools.ttLib import TTFont
 from PIL import Image, ImageDraw, ImageFont
 
 LATEIN = list(range(0x20, 0x7F)) + list(range(0xA0, 0x180))
@@ -56,10 +58,26 @@ SCHRIFTEN = [
 ]
 
 
+def bindestrich(pfad):
+    """Die Schnitte tragen Ziffern gleicher Breite (`tnum`), und damit kam auch
+    der Bindestrich so breit wie eine Ziffer: "SD - Karte". Im Text gehoert der
+    gewoehnliche hin."""
+    t = TTFont(pfad)
+    if "hyphen.tf" not in t.getGlyphOrder():
+        return io.BytesIO(open(pfad, "rb").read())
+    for tafel in t["cmap"].tables:
+        if tafel.cmap.get(0x2D) == "hyphen.tf":
+            tafel.cmap[0x2D] = "hyphen"
+    b = io.BytesIO()
+    t.save(b)
+    b.seek(0)
+    return b
+
+
 def bauen(ordner):
     tabellen, daten = [], bytearray()
     for kennung, name, groesse, zeichen, zelle in SCHRIFTEN:
-        f = ImageFont.truetype(f"{ordner}/{name}.ttf", groesse, layout_engine=ImageFont.Layout.BASIC)
+        f = ImageFont.truetype(bindestrich(f"{ordner}/{name}.ttf"), groesse, layout_engine=ImageFont.Layout.BASIC)
         auf, ab = f.getmetrics()
         if zelle:
             hoehe = zelle[1]

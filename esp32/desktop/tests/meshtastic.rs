@@ -105,19 +105,29 @@ fn meshtastic_per_touch() {
     kern::datei::einhaengen("/rd/1", &wurzel);
     kern::zeit::unix_setzen(1_798_800_000 + 14 * 3600);
     desktop::shell::anwendungen_setzen(&desktop::anwendungen());
-    let aether = nachbildung::anmelden();
-    aether.lock().unwrap().ohne_modul = true;
     kern::starte_name("@start").unwrap();
     std::thread::sleep(Duration::from_millis(2500));
+
+    // Board ohne Anschluss (Guition): weder Eingabefeld noch „Erneut prüfen“
+    let pid = kern::starte_name("meshtastic").unwrap();
+    bis(|| meshtastic::stand().contains("Chat KeinBus"), "ohne Anschluss");
+    foto("mesh_kein_bus");
+    for id in [K_SCHREIBEN, K_NEU_VERSUCHEN] {
+        assert!(desktop::ui::knopf_mitte("meshtastic", id).is_none(), "Knopf {id} führt ins Leere");
+    }
+    kern::zwangsbeenden(pid, 2000);
+    std::thread::sleep(Duration::from_millis(300));
+    let aether = nachbildung::anmelden();
+    aether.lock().unwrap().ohne_modul = true;
     let mut f = Finger { g: Gesten::default(), t: 1000 };
 
-    // Start → Mehr → Netzwerk... → Meshtastic
+    // Start → Netzwerk → Meshtastic
     f.tippen((40, 340));
     std::thread::sleep(Duration::from_millis(500));
-    f.tippen(desktop::shell::menue_eintrag_mitte("@mehr").expect("Mehr"));
-    std::thread::sleep(Duration::from_millis(600));
-    f.tippen(desktop::shell::menue_eintrag_mitte_in("mehr", "@netz").expect("Netzwerk"));
-    std::thread::sleep(Duration::from_millis(600));
+    for (ordner, eintrag) in desktop::shell::ordner_weg("netz") {
+        f.tippen(desktop::shell::menue_eintrag_mitte_in(ordner, eintrag).expect(eintrag));
+        std::thread::sleep(Duration::from_millis(600));
+    }
     f.tippen(desktop::shell::menue_eintrag_mitte_in("netz", "meshtastic").expect("meshtastic"));
     bis(|| meshtastic::stand().contains("Chat KeinModul"), "ohne Modul");
     assert!(!aether.lock().unwrap().offen, "Bus nach dem Fehlschlag wieder zu");
@@ -174,9 +184,25 @@ fn meshtastic_per_touch() {
     }
 
     // Nachricht schreiben (Bildschirmtastatur)
+    // zu lang: Der Text bleibt stehen, der Titel sagt, wie viel weg muss
     f.knopf(K_SCHREIBEN);
     bis(|| offen("Message to everyone (public channel)"), "Dialog");
-    tippe(&mut f, "hallo mesh");
+    std::thread::sleep(Duration::from_millis(400));
+    // (in Stücken: Der Tastenpuffer fasst nicht alles)
+    let tasten = |v: &[u8]| {
+        for teil in v.chunks(40) {
+            teil.iter().for_each(|&c| sys::eingabe::taste(u32::from(c) << 8));
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    tasten(b"hallo mesh");
+    tasten(&[b'x'; 193]);
+    f.tippen(DIALOG_OK);
+    bis(|| offen("Too long: remove 3 more characters"), "zu lang");
+    std::thread::sleep(Duration::from_millis(400));
+    foto("mesh_zu_lang");
+    assert_eq!(aether.lock().unwrap().gesendet.len(), 4, "nichts gesendet");
+    tasten(&[8; 193]);
     f.tippen(DIALOG_OK);
     bis(|| aether.lock().unwrap().gesendet.len() >= 5, "Text gesendet");
     let eigen = aether.lock().unwrap().gesendet[4].daten.clone();

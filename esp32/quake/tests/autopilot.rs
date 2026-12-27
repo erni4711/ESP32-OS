@@ -60,7 +60,7 @@ fn autopilot_spielt_alle_level_reihum() {
     let vorher = viewsize();
     q.autopilot(true);
 
-    // Größter Zeitschritt: 1200 Bilder je Level.
+    // Grösster Zeitschritt: 1200 Bilder je Level.
     let dt = 0.1;
     let je_level = (LEVELZEIT / dt) as u32;
     let (mut bilder, mut im_spiel) = (0u32, 0u32);

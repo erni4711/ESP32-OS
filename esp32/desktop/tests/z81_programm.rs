@@ -6,10 +6,15 @@
 //!   dorthin) · `tipp X Y` · `wisch X0 Y0 X1 Y1`
 //!   · `lang X Y` (Kontextmenü) · `warte MS` · `foto NAME` · `zu NAME` ·
 //!   `sprache en|de` · `widgets BITS` · `pin ZIFFERN` · `schoner 0|1` ·
-//!   `bewegung 0|1` (Übergänge, Klangbild) · `sperren` · `melden TEXT` · `wetter` (Ort und Daten, für „start wetter“)
+//!   `bewegung 0|1` (Übergänge, Klangbild) · `sperren` · `melden TEXT` · `hinweis TEXT` · `wetter` (Ort und Daten, für „start
+//!   wetter“, auch Meldungen für „start rss“) · `wlan` (verbunden, sieben Netze)
 //! `Z81_BILDER`: Ordner für die Bilder; `Z81_STILE`: Buchstaben der Stile
 //! (a Glas hell, b Glas dunkel, d Schlicht hell, e KolibriOS hell,
-//! f KolibriOS dunkel), Vorgabe `abe`. `Z81_DATEN`: Ordner als SD-Karte.
+//! f KolibriOS dunkel), Vorgabe `abe`. `Z81_DATEN`: Ordner als SD-Karte, „-“
+//! ohne.
+//! `Z81_MASS`: 4, 5 oder 8 (Viertel) wie in `z81_ansicht.rs`; dann nennt
+//! „vergrössert“ jedes Foto mit Stellen, die nicht scharf gezeichnet sind.
+//! `Z81_ZIELE=1`: nennt bei jedem Foto Trefferflächen unter 40 Punkten.
 
 use core::sync::atomic::Ordering::Relaxed;
 use desktop::gesten::Gesten;
@@ -38,15 +43,48 @@ fn da(name: &str) -> bool {
     sys::fenster_liste().iter().any(|f| pids.contains(&f.pid))
 }
 
-/// Feste Wetterdaten (Schritt `wetter`: Ort Zürich).
+/// Trefferflächen unter 40 Punkten (Fenster, Kennung, Breite, Höhe).
+fn kleine_ziele() -> Vec<(String, u32, i32, i32)> {
+    kern::kern_abschnitt(|| {
+        kern::fenster::mit_welt(|w| {
+            let offen = w.slots.iter().flatten().filter(|s| !s.name.starts_with('@')).filter_map(|s| s.fenster.as_ref()).filter(|f| !f.minimiert);
+            // (unter einem Reiter liegt ein höheres Ziel mit derselben Kennung)
+            const OHNE_LEUCHTEN: u32 = 0x2000_0000;
+            let klein = |f: &kern::fenster::Fenster, id: u32| !f.knoepfe.iter().any(|k| k.id & !OHNE_LEUCHTEN == id && k.w >= 40 && k.h >= 40);
+            offen.flat_map(|f| f.knoepfe.iter().filter(|k| !k.system && (k.w < 40 || k.h < 40) && klein(f, k.id & !OHNE_LEUCHTEN)).map(|k| (f.titel.clone(), k.id, k.w, k.h))).collect()
+        })
+    })
+}
+
+/// Feste Wetterdaten (Schritt `wetter`: Ort Zürich) und Meldungen.
 struct Fest;
 impl kern::abruf::Abrufer for Fest {
     fn text(&self, url: &str) -> Result<(i32, String), String> {
         if url.contains("api.open-meteo.com/v1/forecast") {
-            return Ok((200, r#"{"current":{"time":"2026-12-22T14:30","temperature_2m":4.6,"relative_humidity_2m":81,"weather_code":61,"wind_speed_10m":12.3},"daily":{"time":["2026-12-22","2026-12-23","2026-12-24","2026-12-25","2026-12-26"],"weather_code":[61,3,0,71,95],"temperature_2m_max":[6.1,5.0,7.9,1.0,9.4],"temperature_2m_min":[1.2,-0.4,-2.0,-3.5,4.0]}}"#.into()));
+            let tag = |i: usize| ["22", "23", "24", "25"][i / 24];
+            let reihe = |f: &dyn Fn(usize) -> String| (0..96).map(f).collect::<Vec<_>>().join(",");
+            let stunden = format!(
+                r#""hourly":{{"time":[{}],"temperature_2m":[{}],"weather_code":[{}],"precipitation_probability":[{}],"is_day":[{}]}},"#,
+                reihe(&|i| format!("\"2026-12-{}T{:02}:00\"", tag(i), i % 24)),
+                reihe(&|i| format!("{:.1}", 2.5 - 3.5 * ((i % 24) as f32 * 0.26).cos())),
+                reihe(&|i| [3, 61, 2, 0][i / 6 % 4].to_string()),
+                reihe(&|i| [10, 85, 30, 0][i / 6 % 4].to_string()),
+                reihe(&|i| u8::from((8..17).contains(&(i % 24))).to_string())
+            );
+            return Ok((200, stunden_dazu(&stunden, r#"{"current":{"time":"2026-12-22T14:30","temperature_2m":4.6,"relative_humidity_2m":81,"weather_code":61,"wind_speed_10m":12.3},"daily":{"time":["2026-12-22","2026-12-23","2026-12-24","2026-12-25","2026-12-26"],"weather_code":[61,3,0,71,95],"temperature_2m_max":[6.1,5.0,7.9,1.0,9.4],"temperature_2m_min":[1.2,-0.4,-2.0,-3.5,4.0]}}"#)));
+        }
+        if url.contains("tagesschau") {
+            let m: String = (1..=9)
+                .map(|i| format!("<item><title>Meldung {i}: Wichtiges und Neues aus aller Welt</title><link>https://example.org/{i}</link><description>{}</description><pubDate>Mon, 21 Dec 2026 {:02}:30:00 +0100</pubDate></item>", "Ein Satz der Meldung mit etwas mehr Text. ".repeat(14), 8 + i))
+                .collect();
+            return Ok((200, format!("<rss version=\"2.0\"><channel><title>Tagesschau</title>{m}</channel></rss>")));
         }
         Ok((404, String::new()))
     }
+}
+
+fn stunden_dazu(stunden: &str, rest: &str) -> String {
+    format!("{{{stunden}{}", &rest[1..])
 }
 
 struct Finger {
@@ -157,6 +195,21 @@ fn schritt(f: &mut Finger, s: &str, stil: &str, ordner: Option<&PathBuf>) {
             let _ = kern::abruf::abrufer_setzen(Box::new(Fest));
             let _ = konfig::wetter_ort_setzen(&desktop::wetter::Ort { name: "Zürich, Schweiz".into(), lat: 47.3667, lon: 8.55 });
         }
+        "wlan" => {
+            use kern::wlan::{Netz, Sicherheit, Simulation};
+            let netze = [("Zuhause", -48, 6), ("Drucker-4F2A", -60, 11), ("Nachbar", -67, 1), ("Gast", -72, 11), ("", -75, 3), ("Buero", -80, 6), ("Laden", -88, 9)];
+            let netze = netze.map(|(ssid, rssi, kanal)| (Netz { ssid: ssid.into(), rssi, kanal, sicherheit: Sicherheit::Wpa2, ax: rssi > -70 }, "geheim".to_string()));
+            let _ = kern::wlan::treiber_setzen(Box::new(Simulation::neu(netze.into())));
+            let _ = kern::wlan::verbinden("Zuhause", "geheim", false);
+            let t = Instant::now();
+            bis(
+                || {
+                    let _ = kern::wlan::wache(t.elapsed().as_millis() as u64);
+                    kern::wlan::zustand().verbunden
+                },
+                s,
+            );
+        }
         "pin" => desktop::sperre::PIN.store(desktop::sperre::pin_pruefsumme(w[1]), Relaxed),
         "bewegung" => kern::fenster::BEWEGUNG.store(w[1] == "1", Relaxed),
         "schoner" => {
@@ -169,6 +222,11 @@ fn schritt(f: &mut Finger, s: &str, stil: &str, ordner: Option<&PathBuf>) {
             desktop::sperre::sperren();
             bis(|| da("@sperre"), s);
             warten(400);
+        }
+        "hinweis" => {
+            kern::datei::starten("/sys/@notify", &format!("\"{}\\nText dazu\" -tI", w[1..].join(" ")));
+            bis(|| da("@notify"), s);
+            warten(700);
         }
         "melden" => {
             desktop::shell::melden("Program crashed", &w[1..].join(" "));
@@ -191,6 +249,15 @@ fn schritt(f: &mut Finger, s: &str, stil: &str, ordner: Option<&PathBuf>) {
         }
         "foto" => {
             warten(350);
+            let s = kern::grafik::unscharf_seither();
+            if !s.is_empty() {
+                println!("vergrössert: {}_{stil}: {}", w[1], s.join(", "));
+            }
+            if std::env::var_os("Z81_ZIELE").is_some() {
+                for (titel, id, b, h) in kleine_ziele() {
+                    println!("kleines Ziel: {}_{stil}: {titel} {id}: {b} × {h}", w[1]);
+                }
+            }
             if let Some(o) = ordner {
                 let (b, h, px) = sys::foto();
                 desktop::bild_schreiben(&o.join(format!("{}_{stil}.png", w[1])), &spatz::image::encode_png(b, h, &px));
@@ -209,14 +276,30 @@ fn programm_ansehen() {
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\nlanguage=de\nwidgets=0\n").unwrap();
+    // wie am Board: Ordner des Systems neben denen der Programme
+    for (o, d) in [("doom", ""), ("netsurf", ""), ("quake", ""), ("Musik", ""), ("Notizen", "Einkauf.txt"), ("Zeichnungen", "")] {
+        std::fs::create_dir_all(wurzel.join(o)).unwrap();
+        if !d.is_empty() {
+            std::fs::write(wurzel.join(o).join(d), "Milch\n").unwrap();
+        }
+    }
     let karte = std::env::var("Z81_DATEN").map_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bilder"), PathBuf::from);
     kern::init(&kern::PC, desktop::PROGRAMME);
-    kern::fenster::bildschirm(640, 360);
+    let mass = match std::env::var("Z81_MASS").as_deref() {
+        Ok("5") => kern::mass::Mass::FUENF_VIERTEL,
+        Ok("8") => kern::mass::Mass::ZWEI,
+        _ => kern::mass::Mass::EINS,
+    };
+    kern::mass::display_setzen(mass);
+    kern::fenster::bildschirm(640, if mass == kern::mass::Mass::FUENF_VIERTEL { 384 } else { 360 });
     kern::skin::anwenden(kern::skin::STANDARD, 2).unwrap();
     kern::datei::speicher_info_setzen(|_| Some((1024 << 20, 300 << 20)));
     kern::datei::einhaengen("/sys", &wurzel);
     kern::datei::einhaengen("/rd/1", &wurzel);
-    kern::datei::einhaengen("/sd0/1", &karte);
+    // Z81_DATEN=- : ohne SD-Karte
+    if karte != Path::new("-") {
+        kern::datei::einhaengen("/sd0/1", &karte);
+    }
     desktop::shell::anwendungen_setzen(&desktop::anwendungen());
     konfig::AKKU.store(76, Relaxed);
     kern::zeit::unix_setzen(kern::zeit::tage_aus_datum(2026, 12, 22) * 86_400 + 13 * 3600 + 35 * 60);

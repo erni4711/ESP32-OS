@@ -214,7 +214,7 @@ impl Welt {
     /// Höhe (Anzahl Blöcke) der Geländesäule bei (x, z).
     pub fn gelaende_hoehe(saat: u32, x: i32, z: i32) -> i32 {
         let (nx, nz) = (x as f32 - (GX as f32 - 1.0) * 0.5, z as f32 - (GZ as f32 - 1.0) * 0.5);
-        // Leicht unregelmäßige Küste.
+        // Leicht unregelmässige Küste.
         let d = sqrt(nx * nx + nz * nz) / 60.0 + (fbm(x as f32 / 22.0, z as f32 / 22.0, saat ^ 0x55, 2) - 0.5) * 0.22;
         let insel = 1.0 - smooth(0.55, 1.0, d);
         let berge = fbm(x as f32 / 38.0, z as f32 / 38.0, saat, 4);
@@ -224,6 +224,7 @@ impl Welt {
     }
 
     /// Insel aus der Saat erzeugen.
+    #[cfg_attr(target_os = "espidf", optimize(size))]
     pub fn erzeugen(saat: u32) -> Self {
         let mut w = Welt {
             b: vec![0u8; (GX * GY * GZ) as usize],
@@ -315,7 +316,7 @@ impl Welt {
         (0..GX).contains(&x) && (0..GY).contains(&y) && (0..GZ).contains(&z)
     }
 
-    /// Block an (x, y, z); außerhalb: Meer bzw. Luft, darunter Urgestein.
+    /// Block an (x, y, z); ausserhalb: Meer bzw. Luft, darunter Urgestein.
     pub fn block(&self, x: i32, y: i32, z: i32) -> Block {
         if y < 0 {
             return Block::Fels;
@@ -473,7 +474,7 @@ mod tests {
     fn insel_im_meer_mit_land_und_urgestein() {
         let w = Welt::erzeugen(42);
         assert_eq!(w.block(0, WASSER - 1, 0), Block::Wasser, "Ecke: Meer");
-        assert_eq!(w.block(-5, 3, 64), Block::Wasser, "außerhalb: Meer");
+        assert_eq!(w.block(-5, 3, 64), Block::Wasser, "ausserhalb: Meer");
         assert_eq!(w.block(64, 0, 64), Block::Fels);
         let mitte = w.oberflaeche(64, 64);
         assert!(mitte > WASSER, "Mitte ist Land ({mitte})");

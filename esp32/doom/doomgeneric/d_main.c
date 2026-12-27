@@ -317,6 +317,11 @@ void D_Display (void)
     dg_wipe_laeuft = true;
 }
 
+boolean D_WipeLaeuft(void)
+{
+    return dg_wipe_laeuft;
+}
+
 // Konsole: ein Schritt des Bilduebergangs; true, solange er noch laeuft.
 boolean D_WipeSchritt(void)
 {

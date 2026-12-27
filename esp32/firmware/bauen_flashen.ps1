@@ -1,4 +1,5 @@
-﻿# Baut die Firmware für das Waveshare ESP32-P4-WIFI6-Touch-LCD-5 und flasht sie.
+﻿# Baut die Firmware und flasht sie: ohne -Board für das Waveshare
+# ESP32-P4-WIFI6-Touch-LCD-5, mit -Board guition für das Guition JC4880P443C_I_W.
 #
 # Drei Programme (eigene App-Partitionen, siehe partitions.csv, seit B0):
 # „esp32os“ (ESP32-OS mit Konsole, Pudding-Panik, Würfelwelt; OTA-Platz
@@ -6,22 +7,32 @@
 # Standard: alle drei bauen und aufspielen. „factory“ gilt weiter als
 # anderer Name für „esp32os“.
 #
-#   powershell -File esp32\firmware\bauen_flashen.ps1                 # alle Programme
+# Verweigert Windows das Skript: powershell -ExecutionPolicy Bypass -File …
+#
+#   powershell -File esp32\firmware\bauen_flashen.ps1                 # alle Programme, Anschluss COM3
+#   powershell -File esp32\firmware\bauen_flashen.ps1 -Port COM5      # anderer Anschluss
+#   powershell -File esp32\firmware\bauen_flashen.ps1 -Board guition  # Guition
+#   powershell -File esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os # 10.1 Zoll, experimentell
 #   powershell -File esp32\firmware\bauen_flashen.ps1 -Nur esp32os    # nur eines (esp32os/doomapp/quakeapp)
 #   powershell -File esp32\firmware\bauen_flashen.ps1 -Bin hwtest     # Hardware-Test
-#   powershell -File esp32\firmware\bauen_flashen.ps1 -NurBauen
+#   powershell -File esp32\firmware\bauen_flashen.ps1 -NurBauen       # nichts aufspielen
 #   powershell -File esp32\firmware\bauen_flashen.ps1 -NativeApps -Nur esp32os -NurBauen
 #     Native Apps nur aus vertrauenswuerdiger Quelle; PSRAM-Heap wird ausfuehrbar.
 #   powershell -File esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os -BufferlessLcdX -NurBauen
 #     Direkt in Display-Backbuffer zeichnen, ohne Pixelpuffer pro Fenster.
 #   powershell -File esp32\firmware\bauen_flashen.ps1 -Monitor 60     # 60 s Log mitschreiben
+#   powershell -File esp32\firmware\bauen_flashen.ps1 -Anhalten       # danach nicht starten
 #   powershell -File esp32\firmware\bauen_flashen.ps1 -Daten abbild.bin # FAT-Abbild „daten“ aufspielen
-#     (Abbild aus werkzeuge\daten_abbild.py; enthält u. a. DOOM1.WAD). Die
+#     (Abbild aus werkzeuge\daten_abbild.py; enthält u. a. DOOM1.WAD). Das
+#     ersetzt alles im internen Speicher, auch Notizen und Spielstände. Die
 #     Quake-PAK liegt auf der SD-Karte unter ESP32-OS\quake\pak0.pak.
 #   powershell -File esp32\firmware\bauen_flashen.ps1 -Wlan           # mit Testnetz (W0)
 #     Liest SSID=… und PASSWORT=… aus wlan.local im Repo-Wurzelordner (in
 #     .gitignore). Die Werte gehen nur als Build-Variablen in die Firmware,
 #     dieses Skript gibt sie nie aus.
+#   powershell -File esp32\firmware\bauen_flashen.ps1 -ChipRevision rev3_x
+#     ESP32-P4 mit Chip-Revision v3.x (nur die beiden Waveshare-Boards). Die
+#     Revision zeigt `espflash board-info`; Standard ist rev1_3 für v1.x.
 #   powershell -File esp32\firmware\bauen_flashen.ps1 -Release -NurBauen  # Release-Firmware (O8)
 #     Release-Firmware darf NIE WLAN-Zugangsdaten enthalten. -Release prüft das
 #     dreifach und bricht sonst ab:
@@ -39,7 +50,7 @@
 #
 # Windows-Besonderheiten (alle hier erledigt):
 # * esp-idf-sys verlangt kurze Pfade (Ausgabeordner ≤ 88 Zeichen) → Build-Ordner C:\eo.
-# * Liegt der Build-Ordner außerhalb des Projekts, findet esp-idf-sys die
+# * Liegt der Build-Ordner ausserhalb des Projekts, findet esp-idf-sys die
 #   Einstellungen in Cargo.toml nur über CARGO_WORKSPACE_DIR.
 # * Ein "%" im Projektpfad bricht Batchdateien von ESP-IDF → das Projekt
 #   wird über ein virtuelles Laufwerk (subst O:) angesprochen.
@@ -47,9 +58,12 @@
 #   Zwischenspeicher C:\ec (IDF_COMPONENT_CACHE_PATH), esp_hosted selbst als
 #   gekürzte Kopie unter C:\ec (werkzeuge\komponenten_holen.py).
 # * bindgen braucht libclang (winget install LLVM.LLVM).
-# Werkzeuge: rustup (Toolchain aus rust-toolchain.toml), cargo install ldproxy espflash.
+# Werkzeuge: rustup (Toolchain aus rust-toolchain.toml), cargo install ldproxy
+# espflash --locked, LLVM, Python 3 mit Pillow und Git für Windows (sein Perl
+# brauchen die Quellen des Browsers). Einzeln steht es in der README im
+# Abschnitt „Building“.
 param(
-    [ValidateSet('pudding-p4', 'hwtest')][string]$Bin = 'pudding-p4',
+    [ValidateSet('pudding-p4', 'hwtest', 'panelmess')][string]$Bin = 'pudding-p4',
     # Board (PR #3): waveshare (ESP32-P4-WIFI6-Touch-LCD-5, 32 MB) oder
     # guition (JC4880P443C_I_W, 16 MB, USB-Serial/JTAG) oder
     # waveshare-lcd-x (10.1 Zoll, experimentell, 32 MB)
@@ -89,12 +103,14 @@ param(
     # Mitschnitt, z. B. bildschirmfoto.py --reset)
     [switch]$Anhalten,
     [int]$Monitor = 0,
+    # Chip-Revision des ESP32-P4: v1.x oder v3.x (sdkconfig.defaults.rev…)
     [ValidateSet('rev1_3', 'rev3_x')][string]$ChipRevision = 'rev1_3'
 )
 $danach = @()
 if ($Anhalten) { $danach = @('--after', 'no-reset') }
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+if ($ChipRevision -eq 'rev3_x' -and $Board -eq 'guition') { throw 'ChipRevision rev3_x gibt es nur für waveshare und waveshare-lcd-x' }
 
 if ((Test-Path Env:ESP32OS_FRAME_COPY_BENCH) -and
     ($Board -ne 'waveshare-lcd-x' -or $Bin -ne 'pudding-p4' -or
@@ -255,6 +271,7 @@ Get-ChildItem Env: | Where-Object { $_.Name -like 'CARGO_PROFILE_*' -or $_.Name 
 }
 # Jedes Board baut in einen eigenen Ordner (nie das Abbild des anderen)
 $eo = if ($HatiLayout12M -and $ChipRevision -eq 'rev3_x') { 'C:\eh12_v3' } elseif ($HatiLayout12M) { 'C:\eh12' } elseif ($Board -eq 'guition') { 'C:\eo_guition' } elseif ($Board -eq 'waveshare-lcd-x' -and $ChipRevision -eq 'rev3_x') { 'C:\eo_lcd_x_v3' } elseif ($Board -eq 'waveshare-lcd-x') { 'C:\eo_lcd_x' } else { 'C:\eo' }
+if (-not $HatiLayout12M -and $Board -eq 'waveshare' -and $ChipRevision -eq 'rev3_x') { $eo += '3' }
 $eoBasis = $eo
 # Kurzer, separater Build-Pfad: keine gemischten SDK-Konfigurationen.
 if ($NativeApps) { $eo += 'n' }
@@ -286,6 +303,8 @@ if ($Board -eq 'guition') {
     $env:ESP_IDF_SDKCONFIG_DEFAULTS = 'sdkconfig.defaults;sdkconfig.defaults.rev1_3;sdkconfig.defaults.guition'
 } elseif ($Board -eq 'waveshare-lcd-x') {
     $env:ESP_IDF_SDKCONFIG_DEFAULTS = "$bauFirmware\sdkconfig.defaults;$bauFirmware\sdkconfig.defaults.$ChipRevision;$bauFirmware\sdkconfig.defaults.lcd-x"
+} elseif ($ChipRevision -eq 'rev3_x') {
+    $env:ESP_IDF_SDKCONFIG_DEFAULTS = 'sdkconfig.defaults;sdkconfig.defaults.rev3_x'
 } else {
     Remove-Item Env:ESP_IDF_SDKCONFIG_DEFAULTS -ErrorAction SilentlyContinue
 }
@@ -339,7 +358,7 @@ if ($isoliert) {
 $env:CARGO_TARGET_DIR = $eo
 if ($Board -eq 'waveshare-lcd-x') {
     # esp-idf-sys writes its dependency lock in PROJECT_DIR (= workspace).
-    # Keep the LCD-X lock separate from the existing boards' lock.
+    # Keep the LCD-X lock separate from other boards, profiles and revisions.
     $env:CARGO_WORKSPACE_DIR = "$eo\project"
     New-Item -ItemType Directory -Force $env:CARGO_WORKSPACE_DIR | Out-Null
     # immer dieselben Fassungen der Komponenten
@@ -367,11 +386,15 @@ if ($Wlan) {
     if (-not $env:ESP32OS_WLAN_SSID -or -not $env:ESP32OS_WLAN_PASSWORT) { throw 'wlan.local: SSID oder PASSWORT fehlt' }
 }
 
-# Programm → Cargo-Merkmal und Adresse der App-Partition.
+# H4: Gerätepunkte je logischem Punkt, in Vierteln (kern::mass). Nur diese
+# Fassung der Symbole kommt ins Abbild.
+$env:ESP32OS_MASS = if ($Board -eq 'guition') { '5' } else { '8' }
+
+# Programm → Cargo-Merkmal, Adresse und Name der App-Partition.
 $programme = @(
-    @{ Name = 'esp32os';  Merkmal = '';      Adresse = '0x20000' },
-    @{ Name = 'doomapp';  Merkmal = 'doom';  Adresse = $(if ($Board -eq 'guition') { '0xBC0000' } else { '0xC00000' }) },
-    @{ Name = 'quakeapp'; Merkmal = 'quake'; Adresse = $(if ($Board -eq 'guition') { '0xD80000' } else { '0xE00000' }) }
+    @{ Name = 'esp32os';  Merkmal = '';      Platz = 'esp32os_a'; Adresse = '0x20000' },
+    @{ Name = 'doomapp';  Merkmal = 'doom';  Platz = 'doomapp';   Adresse = $(if ($Board -eq 'guition') { '0xBC0000' } else { '0xC00000' }) },
+    @{ Name = 'quakeapp'; Merkmal = 'quake'; Platz = 'quakeapp';  Adresse = $(if ($Board -eq 'guition') { '0xD80000' } else { '0xE00000' }) }
 )
 if ($Board -eq 'guition') {
     foreach ($p in $programme) { $p.Merkmal = (@('guition') + @($p.Merkmal | Where-Object { $_ })) -join ',' }
@@ -413,6 +436,10 @@ try {
     # komponenten\esp32os\idf_component.yml): feste Version, SHA-256 geprüft.
     python werkzeuge\komponenten_holen.py
     if ($LASTEXITCODE -ne 0) { throw 'Komponenten holen fehlgeschlagen' }
+    if (-not $env:NETSURF_QUELLEN) {
+        python ..\netsurf\werkzeuge\quellen_holen.py
+        if ($LASTEXITCODE -ne 0) { throw 'Quellen des Browsers holen fehlgeschlagen' }
+    }
     if ($isoliert) {
         $nsSource = if ($env:NETSURF_QUELLEN) { $env:NETSURF_QUELLEN } else { 'C:\ns\3.11' }
         python werkzeuge\isolated_netsurf.py $nsSource "$eo\ns"
@@ -425,6 +452,24 @@ try {
             if ($LASTEXITCODE -ne 0) { throw 'Isolated NetSurf source-list generation failed' }
         } finally {
             $env:NETSURF_LIST_ONLY = $oldListOnly
+        }
+    } else {
+        $ns = if ($env:NETSURF_QUELLEN) { $env:NETSURF_QUELLEN } else { 'C:\ns\3.11' }
+        $liste = "$ns\erzeugt\netsurf_quellen.cmake"
+        $kiste = Get-ChildItem "$bauRepo\esp32\netsurf\build.rs", "$bauRepo\esp32\netsurf\c", "$bauRepo\esp32\netsurf\compat", "$bauRepo\esp32\netsurf\js" -File -Recurse | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if (-not (Test-Path $liste) -or $kiste.LastWriteTime -gt (Get-Item $liste).LastWriteTime) {
+            Remove-Item $liste -ErrorAction SilentlyContinue
+            $oldListOnly = $env:NETSURF_LIST_ONLY
+            Push-Location "$bauRepo\esp32\netsurf"
+            try {
+                $env:NETSURF_LIST_ONLY = '1'
+                cargo check --release --target-dir "$eo\liste"
+                if ($LASTEXITCODE -ne 0) { throw 'Liste der Browser-Quellen fehlgeschlagen' }
+                if (-not (Test-Path $liste)) { throw "Liste der Browser-Quellen fehlt: $eo\liste loeschen und neu bauen" }
+            } finally {
+                $env:NETSURF_LIST_ONLY = $oldListOnly
+                Pop-Location
+            }
         }
     }
     # esp-idf-sys bemerkt Änderungen am C-Code der Komponenten (Doom, Quake)
@@ -449,7 +494,7 @@ try {
         }
         if ($LASTEXITCODE -ne 0) { throw "Build $($p.Name) fehlgeschlagen" }
         Copy-Item $elf "$eo\$($p.Name).elf" -Force
-        espflash save-image --chip esp32p4 --flash-size $groesse @chip_args "$eo\$($p.Name).elf" "$eo\$($p.Name).bin"
+        espflash save-image --chip esp32p4 --flash-freq 80mhz --flash-size $groesse @chip_args --partition-table $tabelle --target-app-partition $p.Platz "$eo\$($p.Name).elf" "$eo\$($p.Name).bin"
         if ($LASTEXITCODE -ne 0) { throw "Abbild $($p.Name) fehlgeschlagen" }
         if ($HatiLayout12M) {
             $size = (Get-Item "$eo\$($p.Name).bin").Length
@@ -504,14 +549,14 @@ try {
     foreach ($p in $programme) {
         if ($p.Name -eq 'esp32os') {
             # Mit Bootloader und Partitionstabelle; otadata löschen → Start in esp32os_a.
-            espflash flash --port $Port --baud 921600 --flash-size $groesse @chip_args --bootloader $boot.FullName --partition-table $tabelle --target-app-partition esp32os_a --erase-parts otadata --non-interactive @danach "$eo\esp32os.elf"
+            espflash flash --port $Port --baud 921600 --flash-freq 80mhz --flash-size $groesse @chip_args --bootloader $boot.FullName --partition-table $tabelle --target-app-partition esp32os_a --erase-parts otadata --non-interactive @danach "$eo\esp32os.elf"
         } else {
             espflash write-bin --port $Port --baud 921600 --non-interactive @danach $p.Adresse "$eo\$($p.Name).bin"
         }
         if ($LASTEXITCODE -ne 0) { throw "Aufspielen $($p.Name) fehlgeschlagen (Board an `"USB TO UART`"? Sonst BOOT halten + RESET)" }
     }
     if ($Daten) {
-        # Partition „daten“ (FAT mit Verschleißausgleich, siehe partitions.csv).
+        # Partition „daten“ (FAT mit Verschleissausgleich, siehe partitions.csv).
         # Das Journal davor löschen: es gehört zum alten Inhalt (Z77)
         espflash erase-region --port $Port --baud 921600 --non-interactive --after no-reset 0x12000 0xE000
         if ($LASTEXITCODE -ne 0) { throw 'Journal löschen fehlgeschlagen' }

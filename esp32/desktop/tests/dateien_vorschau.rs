@@ -28,7 +28,10 @@ fn foto(name: &str) {
     desktop::bild_schreiben(&dir.join(format!("{name}.png")), &spatz::image::encode_png(w, h, &px));
 }
 
+/// (nach einer Pause: Ein Tipp gleich nach dem vorigen ist ein Doppeltipp und
+/// trifft nichts, was erst seither dort liegt)
 fn tippen((x, y): (i32, i32)) {
+    std::thread::sleep(Duration::from_millis(500));
     for tasten in [0, 1, 0] {
         sys::eingabe::maus(x, y, tasten);
         std::thread::sleep(Duration::from_millis(70));

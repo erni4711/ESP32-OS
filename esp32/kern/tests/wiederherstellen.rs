@@ -54,8 +54,8 @@ fn oben() {
 }
 
 static P: &[ProgrammEintrag] = &[
-    ProgrammEintrag { name: "unten", heap_kb: 256, stapel_kb: 128, start: unten },
-    ProgrammEintrag { name: "oben", heap_kb: 256, stapel_kb: 128, start: oben },
+    ProgrammEintrag { name: "unten", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: unten },
+    ProgrammEintrag { name: "oben", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: oben },
 ];
 
 fn vergleiche(schirm: &mut Schirm, was: &str) {

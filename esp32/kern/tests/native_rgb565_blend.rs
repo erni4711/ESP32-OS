@@ -63,7 +63,7 @@ fn panel() {
 }
 
 static PROGRAMS: &[ProgrammEintrag] = &[
-    ProgrammEintrag { name: "blend-test", heap_kb: 128, stapel_kb: 64, start: panel },
+    ProgrammEintrag { name: "blend-test", heap_kb: 128, bild_kb: 0, stapel_kb: 64, start: panel },
 ];
 
 #[test]

@@ -45,8 +45,9 @@ struct NetzRoh {
 
 unsafe extern "C" {
     fn esp32os_wlan_start() -> c_int;
-    fn esp32os_wlan_verbinden(ssid: *const c_char, passwort: *const c_char) -> c_int;
+    fn esp32os_wlan_verbinden(ssid: *const c_char, passwort: *const c_char, kanal: c_int) -> c_int;
     fn esp32os_wlan_trennen() -> c_int;
+    fn esp32os_wlan_mitgebracht(ssid: *mut c_char, passwort: *mut c_char) -> c_int;
     fn esp32os_wlan_zustand(z: *mut ZustandRoh) -> c_int;
     static mut esp32os_signal_alter: c_int;
     fn esp32os_wlan_suchen(liste: *mut NetzRoh, max: c_int) -> c_int;
@@ -54,6 +55,11 @@ unsafe extern "C" {
     #[cfg(esp32os_c6_ota)]
     fn esp32os_c6_ota(bild: *const u8, n: u32, alte_firmware: c_int) -> c_int;
     fn esp32os_wlan_sparen(an: c_int) -> c_int;
+    fn esp32os_wlan_ausgefallen() -> c_int;
+    fn esp32os_wlan_neu_starten() -> c_int;
+    fn esp32os_wlan_test_ausfall();
+    fn esp32os_wlan_pausen(an: c_int) -> c_int;
+    fn esp32os_wlan_pakete() -> c_int;
     fn esp32os_ntp_start() -> c_int;
     fn esp32os_ntp_stopp();
     fn esp32os_ntp_gestellt() -> c_int;
@@ -80,7 +86,7 @@ fn drei(v: u32) -> (u8, u8, u8) {
 pub fn versionen() -> Versionen {
     let (mut h, mut c) = (0u32, 0u32);
     let mut ziel = [0 as c_char; 16];
-    // SAFETY: Ausgaben in lokale Variablen, Puffergröße übergeben.
+    // SAFETY: Ausgaben in lokale Variablen, Puffergrösse übergeben.
     let r = unsafe { esp32os_wlan_versionen(&mut h, &mut c, ziel.as_mut_ptr(), ziel.len() as c_int) };
     let b: Vec<u8> = ziel.iter().take_while(|&&x| x != 0).map(|&x| x as u8).collect();
     Versionen { host: drei(h), cp: (r == 0).then(|| drei(c)), cp_ziel: String::from_utf8_lossy(&b).into_owned() }
@@ -162,10 +168,39 @@ pub fn netze_dekodieren(b: &[u8]) -> Vec<(String, String)> {
     v
 }
 
+/// Ein Netz, das der Funkteil selbst gespeichert hatte (siehe wlan.c), in die
+/// Liste der bekannten Netze aufnehmen – nur solange sie leer ist: Sonst käme
+/// ein vergessenes Netz zurück.
+fn mitgebrachtes_uebernehmen() {
+    use kern::wlan::Treiber;
+    let (mut s, mut p) = ([0 as c_char; 33], [0 as c_char; 65]);
+    // SAFETY: Puffer der verlangten Grösse, danach mit 0 beendet.
+    if unsafe { esp32os_wlan_mitgebracht(s.as_mut_ptr(), p.as_mut_ptr()) } == 0 {
+        return;
+    }
+    let text = |b: &[c_char]| String::from_utf8(b.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect()).ok();
+    if let (Some(s), Some(p)) = (text(&s), text(&p))
+        && C6.laden().is_empty()
+    {
+        C6.sichern(&[(s, p)]);
+    }
+}
+
 /// Treiber für `kern::wlan`.
 pub struct C6;
 
 impl kern::wlan::Treiber for C6 {
+    fn test(&self, was: &str) {
+        // SAFETY: setzt nur den C6 zurück (sein Reset-Anschluss) bzw. stellt
+        // seine Pausen ein.
+        unsafe {
+            match was {
+                "kaputt" => esp32os_wlan_test_ausfall(),
+                _ => log::info!("WLAN: Pausen des Funkteils vorher {}, jetzt {was}", esp32os_wlan_pausen(c_int::from(was != "wach"))),
+            }
+        }
+    }
+
     fn zustand(&self) -> kern::wlan::Zustand {
         let mut z = ZustandRoh::default();
         // SAFETY: einfache Zahl; Ausgabe in lokale Struktur.
@@ -197,7 +232,7 @@ impl kern::wlan::Treiber for C6 {
         if n < 0 {
             return Err(-n);
         }
-        let netze = roh[..n as usize]
+        let netze: Vec<kern::wlan::Netz> = roh[..n as usize]
             .iter()
             .map(|r| {
                 let b: Vec<u8> = r.ssid.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
@@ -223,6 +258,14 @@ impl kern::wlan::Treiber for C6 {
                 *r = roh_namen.clone();
             }
         });
+        kern::kern_abschnitt(|| {
+            for (i, n) in netze.iter().enumerate() {
+                // (je Name das stärkste)
+                if !netze.iter().enumerate().any(|(j, m)| m.ssid == n.ssid && (m.rssi, j) > (n.rssi, i)) {
+                    kanal_merken(&n.ssid, n.kanal);
+                }
+            }
+        });
         Ok(netze)
     }
 
@@ -234,7 +277,7 @@ impl kern::wlan::Treiber for C6 {
         let bytes = bytes.unwrap_or_else(|| ssid.as_bytes().to_vec());
         let (Ok(s), Ok(p)) = (CString::new(bytes), CString::new(passwort)) else { return Err(-1) };
         // SAFETY: gültige C-Zeichenketten während des Aufrufs.
-        match unsafe { esp32os_wlan_verbinden(s.as_ptr(), p.as_ptr()) } {
+        match unsafe { esp32os_wlan_verbinden(s.as_ptr(), p.as_ptr(), kanal_nehmen(ssid)) } {
             0 => Ok(()),
             e => Err(e),
         }
@@ -252,15 +295,71 @@ impl kern::wlan::Treiber for C6 {
     fn sichern(&self, netze: &[(String, String)]) -> bool {
         match crate::store::Nvs::open() {
             Ok(n) => {
-                n.schreiben(NVS_SCHLUESSEL, &netze_kodieren(netze));
-                log::info!("WLAN: {} bekannte Netze gespeichert", netze.len());
-                true
+                let b = netze_kodieren(netze);
+                n.schreiben(NVS_SCHLUESSEL, &b);
+                // Ist das NVS voll, steht dort noch die alte Liste
+                let ok = n.lesen(NVS_SCHLUESSEL).as_ref() == Some(&b);
+                log::info!("WLAN: {} bekannte Netze gespeichert: {ok}", netze.len());
+                // Ein vergessenes Netz hinterlässt auch seinen Kanal nicht
+                let bekannt = |k: Vec<u8>| netze.iter().any(|(s, _)| Some(s.as_bytes()) == k.get(1..));
+                if n.lesen(NVS_KANAL).is_some_and(|k| !bekannt(k)) {
+                    n.loeschen(NVS_KANAL);
+                }
+                ok
             }
             Err(e) => {
                 log::error!("WLAN: NVS: {e}");
                 false
             }
         }
+    }
+}
+
+/// Auf welchem Kanal ein Netz zuletzt war (Suche oder Verbindung).
+static KANAELE: std::sync::Mutex<Vec<(String, u8)>> = std::sync::Mutex::new(Vec::new());
+/// Dasselbe für das zuletzt verbundene Netz, über Neustarts: Kanal, Name.
+const NVS_KANAL: &str = "wlan_kanal";
+
+/// (im Kern-Abschnitt aufrufen: Die Liste gehört dem System)
+fn kanal_merken(ssid: &str, kanal: u8) {
+    if ssid.is_empty() || kanal == 0 {
+        return;
+    }
+    let Ok(mut k) = KANAELE.lock() else { return };
+    k.retain(|x| x.0 != ssid);
+    k.insert(0, (ssid.to_string(), kanal));
+    k.truncate(16);
+}
+
+/// Kanal für den nächsten Versuch, 0 = unbekannt. Gilt für einen Versuch: Geht
+/// er daneben, sucht der nächste überall.
+fn kanal_nehmen(ssid: &str) -> c_int {
+    kern::kern_abschnitt(|| {
+        let mut k = KANAELE.lock().ok()?;
+        let i = k.iter().position(|x| x.0 == ssid)?;
+        Some(c_int::from(k.swap_remove(i).1))
+    })
+    .unwrap_or(0)
+}
+
+fn kanal_laden() {
+    let Some(b) = crate::store::Nvs::open().ok().and_then(|n| n.lesen(NVS_KANAL)) else { return };
+    if let Some((&kanal, name)) = b.split_first()
+        && let Ok(name) = core::str::from_utf8(name)
+    {
+        kanal_merken(name, kanal);
+    }
+}
+
+/// Verbunden: Der Kanal gilt wieder, auch nach dem nächsten Einschalten.
+fn kanal_sichern(kanal: u8) {
+    let Some(ssid) = kern::wlan::verbunden_mit() else { return };
+    kanal_merken(&ssid, kanal);
+    let Ok(n) = crate::store::Nvs::open() else { return };
+    let mut b = vec![kanal];
+    b.extend_from_slice(ssid.as_bytes());
+    if n.lesen(NVS_KANAL).as_ref() != Some(&b) {
+        n.schreiben(NVS_KANAL, &b);
     }
 }
 
@@ -277,24 +376,64 @@ fn intern_frei() -> usize {
     unsafe { esp_idf_svc::sys::heap_caps_get_free_size(esp_idf_svc::sys::MALLOC_CAP_INTERNAL) }
 }
 
+/// Darf der Funkteil zwischen zwei Baken schlafen ([`kern::wlan::Pausen`])?
+/// false: Er hat es nicht angenommen.
+fn pausen_stellen(an: bool) -> bool {
+    // SAFETY: einfacher Aufruf.
+    let r = unsafe { esp32os_wlan_pausen(c_int::from(an)) };
+    if r < 0 {
+        log::warn!("WLAN: Pausen des Funkteils {} abgelehnt, Code 0x{:x}", if an { "an" } else { "aus" }, -r);
+    } else {
+        log::info!("WLAN: Der Funkteil {}", if an { "macht Pausen (Bildschirm dunkel)" } else { "bleibt wach" });
+    }
+    r >= 0
+}
+
+/// Der Start des Funkteils ist vorbei (gelungen oder nicht).
+static GESTARTET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Wartet, bis das Gerät im WLAN ist oder feststeht, dass es dauert (für die
+/// SD-Karte: Sie zu suchen hält den Funkteil sonst auf).
+pub fn abwarten() {
+    let warten = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
+    for _ in 0..200 {
+        if GESTARTET.load(core::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        warten(20);
+    }
+    for i in 0..40 {
+        let z = kern::wlan::zustand();
+        if z.verbunden || i >= 10 && !z.verbindet {
+            return;
+        }
+        warten(100);
+    }
+}
+
 /// WLAN im Hintergrund starten, Treiber anmelden, danach alle 0,5 s
-/// `kern::wlan::wache`. Mit Build-Variablen aus `wlan.local`
+/// (beim Verbinden alle 0,1 s) `kern::wlan::wache`. Mit Build-Variablen aus `wlan.local`
 /// (`bauen_flashen.ps1 -Wlan`) ist das Testnetz bekannt (Anzeige
 /// anonymisiert, siehe `kern::wlan::test_netz_setzen`); ist noch kein Netz
 /// gemerkt, wird einmal damit verbunden (ohne es zu merken).
 /// Protokolliert nur Zustand, IP, Signal, Kanal und PHY – nie SSID oder
 /// Passwort.
 pub fn im_hintergrund_starten() {
-    static GESTARTET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    kern::wlan::start_melden(false);
     // Startwächter: Ein hängender Start (z. B. kein interner RAM) soll im Log
     // auffallen statt still zu bleiben.
-    let _ = std::thread::Builder::new().name("wlan_w".into()).stack_size(3072).spawn(|| {
+    // (die Stapel hier liegen im PSRAM: Diese Fäden warten fast nur)
+    let _ = crate::update::psram_faden(c"wlan_w", 3072, || {
         std::thread::sleep(std::time::Duration::from_secs(15));
         if !GESTARTET.load(core::sync::atomic::Ordering::Relaxed) {
             log::error!("WLAN: Start nach 15 s nicht fertig (interner RAM frei {} KB) – hängt", intern_frei() / 1024);
         }
     });
-    let _ = std::thread::Builder::new().name("wlan".into()).stack_size(8192).spawn(|| {
+    let _ = crate::update::psram_faden(c"wlan", 8192, || {
+        if !crate::speicher::karte_nach_wlan() {
+            crate::speicher::karte_abwarten();
+        }
+        kanal_laden();
         let frei_vorher = intern_frei();
         let t0 = crate::hw::now_us();
         // SAFETY: einmaliger Start.
@@ -302,6 +441,7 @@ pub fn im_hintergrund_starten() {
         GESTARTET.store(true, core::sync::atomic::Ordering::Relaxed);
         if r != 0 {
             log::error!("WLAN: Start fehlgeschlagen, Code 0x{r:x} – kein WLAN");
+            kern::wlan::start_melden(true);
             return;
         }
         log::info!(
@@ -311,7 +451,7 @@ pub fn im_hintergrund_starten() {
             intern_frei() / 1024
         );
         // Versionen nebenher (alte C6-Firmware antwortet nicht → 5 s warten)
-        let _ = std::thread::Builder::new().name("wlan_ver".into()).stack_size(4096).spawn(|| {
+        let _ = crate::update::psram_faden(c"wlan_ver", 4096, || {
             let v = versionen();
             let (a, b, c) = v.host;
             match v.cp {
@@ -331,6 +471,7 @@ pub fn im_hintergrund_starten() {
                 c6_aktualisieren(v.cp.is_none());
             }
         });
+        mitgebrachtes_uebernehmen();
         kern::wlan::treiber_setzen(Box::new(C6));
         // Updates und App-Store von GitHub (U1, D3), je Board nur dessen
         // Dateien (update.rs); Entwicklung: lokale Testquelle
@@ -387,14 +528,46 @@ pub fn im_hintergrund_starten() {
         let mut ntp_laeuft = false;
         // iTWT: zuletzt angefordert (Bildschirm dunkel) – nur bei Verbindung
         let mut spart = false;
+        let mut dunkel = false;
         // Alte C6-Firmware kennt iTWT nicht (keine Antwort): nicht bei jedem
         // Abdunkeln erneut 5 s warten
         let mut itwt_moeglich = true;
+        let mut pausen = kern::wlan::Pausen::default();
         let mut nach_wlan_gestartet = false;
         let mut seitenliste_gestartet = false;
         let mut update_getestet = false;
+        // Der Funkteil ist ausgefallen: Versuche, ihn neu zu starten
+        let (mut ausfaelle, mut neustart_ab_ms) = (0u32, 0u64);
         loop {
             let jetzt_ms = ((crate::hw::now_us() - start) / 1000) as u64;
+            // SAFETY: liest eine Zahl.
+            if unsafe { esp32os_wlan_ausgefallen() } != 0 && jetzt_ms >= neustart_ab_ms {
+                log::error!("WLAN: Der Funkteil antwortet nicht mehr und startet neu (Versuch {})", ausfaelle + 1);
+                let t = crate::hw::now_us();
+                // SAFETY: wartet laufende Aufträge ab, danach gehört der
+                // Funkteil diesem Faden.
+                let r = unsafe { esp32os_wlan_neu_starten() };
+                let ms = (crate::hw::now_us() - t) / 1000;
+                if r == 0 {
+                    log::warn!("WLAN: Der Funkteil läuft wieder nach {ms} ms, interner RAM frei {} KB", intern_frei() / 1024);
+                    ausfaelle = 0;
+                    spart = false;
+                    pausen = kern::wlan::Pausen::default();
+                    kern::wlan::jetzt_versuchen();
+                } else {
+                    ausfaelle += 1;
+                    log::error!("WLAN: Neustart des Funkteils gescheitert nach {ms} ms, Code 0x{r:x}");
+                    // immer seltener, höchstens alle 5 min
+                    neustart_ab_ms = jetzt_ms + ms as u64 + (5_000 << ausfaelle.min(6));
+                    if ausfaelle == 3 {
+                        desktop::wlan::ausgefallen();
+                    }
+                }
+            }
+            // Bildschirm wieder an: nicht die Pause abwarten
+            if core::mem::replace(&mut dunkel, SPAREN.load(core::sync::atomic::Ordering::Relaxed)) && !dunkel {
+                kern::wlan::jetzt_versuchen();
+            }
             for e in kern::wlan::wache(jetzt_ms) {
                 match e {
                     kern::wlan::Ereignis::Verbunden { ip, rssi, kanal, he } => {
@@ -422,6 +595,7 @@ pub fn im_hintergrund_starten() {
                         let mut roh = ZustandRoh::default();
                         // SAFETY: Ausgabe in lokale Struktur (Wert zwischengespeichert).
                         unsafe { esp32os_wlan_zustand(&mut roh) };
+                        kanal_sichern(kanal);
                         let quelle = if roh.phy & 0x80 != 0 { "ausgehandelt" } else { "laut Zugangspunkt, C6 kann 802.11ax" };
                         log::info!(
                             "WLAN: verbunden{dauer}, IP {}, Signal {rssi} dBm, Kanal {kanal}, PHY {} ({quelle})",
@@ -435,10 +609,20 @@ pub fn im_hintergrund_starten() {
                         log::info!("WLAN: automatischer Versuch mit bekanntem Netz Nr. {nr}");
                     }
                     kern::wlan::Ereignis::KeinBekanntesNetz => log::info!("WLAN: kein bekanntes Netz in Reichweite"),
+                    kern::wlan::Ereignis::NichtGesichert { gemerkt } => desktop::wlan::nicht_gesichert(gemerkt),
                 }
             }
+            // Pausen des Funkteils: ab Werk immer an, und jede Antwort dauert
+            // 60 statt 2 ms (gemessen mit ping, 25.12.)
+            // SAFETY: liest eine Zahl.
+            let pakete = unsafe { esp32os_wlan_pakete() };
+            let neu = pausen.neu(jetzt_ms, dunkel, kern::wlan::zustand().verbunden, pakete);
+            if neu == Some(true) && !pausen_stellen(true) {
+                pausen = kern::wlan::Pausen::default();
+            }
             // Stromsparen (W5): bei dunklem Bildschirm iTWT vereinbaren
-            let soll = SPAREN.load(core::sync::atomic::Ordering::Relaxed) && kern::wlan::zustand().verbunden && itwt_moeglich;
+            // (das geht nur, solange er Pausen machen darf)
+            let soll = SPAREN.load(core::sync::atomic::Ordering::Relaxed) && pausen.an() && kern::wlan::zustand().verbunden && itwt_moeglich;
             if soll != spart {
                 // SAFETY: einfacher Aufruf (Ergebnis als Ereignis im C-Teil).
                 let r = unsafe { esp32os_wlan_sparen(c_int::from(soll)) };
@@ -455,6 +639,9 @@ pub fn im_hintergrund_starten() {
             }
             if !kern::wlan::zustand().verbunden {
                 spart = false;
+            }
+            if neu == Some(false) && !pausen_stellen(false) {
+                pausen = kern::wlan::Pausen::default();
             }
             // Internetzeit (W3b): mit WLAN starten, beim Ausschalten anhalten
             let an = kern::zeit::ntp_an();
@@ -497,7 +684,8 @@ pub fn im_hintergrund_starten() {
                     }
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            // während des Verbindens öfter: Das Ergebnis zeigt sich gleich
+            std::thread::sleep(std::time::Duration::from_millis(if kern::wlan::zustand().verbindet { 100 } else { 500 }));
         }
     });
 }

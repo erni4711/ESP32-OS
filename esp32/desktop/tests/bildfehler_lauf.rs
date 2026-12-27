@@ -94,7 +94,9 @@ impl Lauf {
     }
     fn warte(&mut self, board_ms: u64) {
         self.schritte.push(Schritt::Warte(board_ms));
-        std::thread::sleep(Duration::from_millis((board_ms / 4).clamp(200, 2500)));
+        let ms = (board_ms / 4).clamp(200, 2500);
+        self.t += ms;
+        std::thread::sleep(Duration::from_millis(ms));
     }
     fn foto(&mut self) {
         self.schritte.push(Schritt::Foto);

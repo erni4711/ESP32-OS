@@ -1,4 +1,4 @@
-//! Spiel-HUD im 320×180-Layout (bei 640×360 doppelt so groß gezeichnet):
+//! Spiel-HUD im 320×180-Layout (bei 640×360 doppelt so gross gezeichnet):
 //! Kirschen, Zeit, Hitze-Balken, Meldungen, Tipps, Titel, Ziel-Anzeige und
 //! die kleine FPS-/Renderzeit-Anzeige oben links.
 
@@ -100,9 +100,9 @@ pub fn draw(c: &mut Canvas, d: &HudData, msgs: &Messages) {
 
     // --- Oben rechts: Kirschen, Zeit, Hitze ------------------------------
     let pw = 88;
-    let x = w - pw - 2;
+    let x = w - pw - 5;
     let rows = if d.lives.is_some() { 3 } else { 2 };
-    c.blend_rect(x - 2, 1, pw + 3, rows * LINE_H + 6, hex(0x2A1020));
+    c.tafel(x - 4, 1, pw + 5, rows * LINE_H + 6, 4.0, hex(0x2A1020), 18);
     let t = fmt::<24>(format_args!("● {}/{}", d.cherries, d.total_cherries));
     c.text_shadow(x, 3, t.as_str(), hex(0xFF4060), SHADOW, 1);
     let (m, sec, ds) = clock(d.time);
@@ -112,7 +112,7 @@ pub fn draw(c: &mut Canvas, d: &HudData, msgs: &Messages) {
     let (label, label_col) = if d.frost { ("FROST", hex(0xB0E8FF)) } else { (sprache::t("HEAT", "HITZE"), hex(0xFFD0A0)) };
     c.text_shadow(x, y, label, label_col, SHADOW, 1);
     let (bx, bw, bh) = (x + 34, pw - 34, 7);
-    c.fill_rect(bx, y, bw, bh, hex(0x301018));
+    c.tafel(bx, y, bw, bh, 3.5, hex(0x301018), 32);
     let melt = d.melt.clamp(0.0, 1.0);
     let col = if d.frost {
         Color::hex(0x9EE0FF).lerp(Color::hex(0x3060FF), melt)
@@ -123,15 +123,16 @@ pub fn draw(c: &mut Canvas, d: &HudData, msgs: &Messages) {
     };
     let blink = melt > 0.8 && ((d.time * 6.0) as i32) % 2 == 0;
     if !blink {
-        c.fill_rect(bx + 1, y + 1, ((bw - 2) as f32 * melt) as i32, bh - 2, crate::gfx::from_color(col));
+        let b = ((bw - 2) as f32 * melt) as i32;
+        c.tafel(bx + 1, y + 1, b, bh - 2, 2.5, crate::gfx::from_color(col), 32);
     }
-    c.frame(bx, y, bw, bh, hex(0xFFFFFF));
+    c.tafel_rand(bx, y, bw, bh, 3.5, 0.75, hex(0xFFFFFF), 32);
     if let Some((left, total)) = d.lives {
         let ly = y + LINE_H + 1;
         c.text_shadow(x, ly, sprache::t("LIVES", "LEBEN"), hex(0xFFB0C0), SHADOW, 1);
         for i in 0..total as i32 {
             let col = if (i as u32) < left { hex(0xFF4060) } else { hex(0x503040) };
-            c.fill_rect(bx + 2 + i * 10, ly + 1, 7, 6, col);
+            c.mix_disc((bx + 5 + i * 10) as f32, ly as f32 + 3.5, 3.2, col, 32);
         }
     }
 
@@ -150,7 +151,7 @@ pub fn draw(c: &mut Canvas, d: &HudData, msgs: &Messages) {
     if let Some(hint) = d.hint {
         let tw = text_width(hint, 1).min(w - 4);
         let hy = h - 12;
-        c.blend_rect(w / 2 - tw / 2 - 3, hy - 3, tw + 6, 12, 0);
+        c.tafel(w / 2 - tw / 2 - 6, hy - 3, tw + 12, 13, 6.0, 0, 18);
         centered_fit(c, hy, hint, hex(0xFFF2A0), 1);
     }
 
@@ -211,15 +212,16 @@ pub struct Perf {
     pub fps: f32,
     /// Rendern (3D + HUD), längster der beiden Kerne.
     pub render_ms: f32,
-    /// Scharfes Vergrößern durch die CPU (0 bei „weich“: macht der PPA).
+    /// Scharfes Vergrössern durch die CPU (0 bei „weich“: macht der PPA).
     pub scale_ms: f32,
     /// Arbeitszeit pro Frame (Eingabe, Simulation, Rendern, Ausgabe) ohne
-    /// das Warten auf VSync – für 55 FPS muss sie unter ~18,2 ms bleiben.
+    /// das Warten auf VSync – für jeden Bildwechsel ein Bild muss sie kürzer
+    /// sein als ein Bildwechsel ([`crate::present::FramePacer::period`]).
     pub frame_ms: f32,
 }
 
 /// Kleine Leistungsanzeige oben links: Bilder pro Sekunde, Renderzeit,
-/// Zeit fürs Vergrößern und Frame-Zeit.
+/// Zeit fürs Vergrössern und Frame-Zeit.
 pub fn perf_overlay(c: &mut Canvas, p: &Perf) {
     let lines = [
         fmt::<24>(format_args!("{:.0} FPS", p.fps)),
@@ -284,7 +286,7 @@ mod tests {
             battery: Some(8),
         };
         draw(&mut c, &d, &m);
-        perf_overlay(&mut c, &Perf { fps: 54.9, render_ms: 9.2, scale_ms: 2.1, frame_ms: 18.2 });
+        perf_overlay(&mut c, &Perf { fps: 65.9, render_ms: 9.2, scale_ms: 2.1, frame_ms: 18.2 });
         assert!(px.iter().any(|&p| p != 0));
         assert_eq!(clock(83.45), (1, 23, 4));
     }

@@ -33,7 +33,7 @@ pub fn add_cuboid_faces(m: &mut Mesh, min: Vec3, max: Vec3, colors: [Color; 6], 
         );
         *idx = m.vertex(p);
     }
-    // Jede Fläche gegen den Uhrzeigersinn von außen gesehen.
+    // Jede Fläche gegen den Uhrzeigersinn von aussen gesehen.
     let faces = [
         [c[5], c[1], c[3], c[7]], // +X
         [c[0], c[4], c[6], c[2]], // -X
@@ -206,7 +206,7 @@ pub fn disc(segments: usize, radius: f32, color: Color) -> Mesh {
     m
 }
 
-/// Regelmäßiges Gitter in der XZ-Ebene (`n`×`n` Zellen, Kantenlänge `size`),
+/// Regelmässiges Gitter in der XZ-Ebene (`n`×`n` Zellen, Kantenlänge `size`),
 /// zentriert im Ursprung. Gut für Wasser/Boden mit Vertex-Animation.
 pub fn grid(n: usize, size: f32, color: Color) -> Mesh {
     let mut m = Mesh::new();

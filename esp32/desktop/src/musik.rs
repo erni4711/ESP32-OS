@@ -14,14 +14,14 @@
 //!
 //! Ordner: Argument (Ordner oder MP3-Datei – der Dateimanager öffnet .mp3
 //! damit), sonst `/sd0/1/ESP32-OS/Musik`, ohne SD-Karte `/rd/1/Musik`
-//! (interne Partition).
+//! (interne Partition). Was über „WLAN-Dateien“ ankommt, erscheint von selbst.
 
 use crate::dateimanager;
 use crate::musikinfo::{self, Angaben, Coverlader, Listenleser, SEITE};
 use crate::spulen;
 use crate::ui::{self, Art, Bildlauf, Lage, Schrift, Zeichen, Zug, Zugbild};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use kern::grafik::Clip;
+use kern::ordnen::Ordnen;
 use kern::sprache::t;
 use kern::{datei, sys};
 use std::io::{Read, Seek, SeekFrom};
@@ -35,6 +35,18 @@ pub const FH: i32 = 306;
 const IW: i32 = FW - 10;
 /// Liste links (Arbeitsbereich-Koordinaten).
 const LISTE: Lage = (8, 4, 224, 241);
+/// Oben bündig mit Cover oder Kachel rechts, unten mit dem Regler.
+fn liste() -> Lage {
+    oben_buendig((LISTE.0, LISTE.1, LISTE.2, LISTE.3 + mehr()))
+}
+/// So viel tiefer steht auf dem höheren Schirm, was unten steht.
+pub(crate) fn mehr() -> i32 {
+    crate::hoeher(15)
+}
+/// Liste, die oben mit der Kachel rechts beginnt (nicht im Stil „KolibriOS“).
+pub(crate) fn oben_buendig(l: Lage) -> Lage {
+    if kern::thema::oldschool() { l } else { (l.0, KACHEL.1, l.2, l.3 + l.1 - KACHEL.1) }
+}
 /// Zeilen ≥ 7 mm (1 px = 0,173 mm)
 pub(crate) const ZEILE_H: i32 = 42;
 /// Rechte Seite: x, Breite
@@ -43,13 +55,19 @@ pub(crate) const RW: i32 = 354;
 /// Streifen für Fortschritt, Zeiten und Meldung: jede Sekunde neu.
 pub(crate) const STREIFEN: Lage = (RX, 78, RW, 32);
 /// Mitte der runden Tasten: y; x und Halbmesser von voriger, Start, nächster
-const TASTEN_Y: i32 = 154;
+fn tasten_y() -> i32 {
+    154 + mehr() / 2
+}
 /// Reihe der Tasten; dahinter das Klangbild (Z96).
-pub(crate) const MITTE: Lage = (RX, TASTEN_Y - 38, RW, 76);
+pub(crate) fn mitte() -> Lage {
+    (RX, tasten_y() - 38, RW, 76)
+}
 const START: (i32, i32) = (RX + RW / 2, 32);
 const NEBEN: (i32, i32) = (78, 26);
 /// Lautstärkeregler: Fläche für den Finger.
-const REGLER: Lage = (RX + 32, 201, RW - 32 - WERT - 4, 44);
+fn regler() -> Lage {
+    (RX + 32, 201 + mehr(), RW - 32 - WERT - 4, 44)
+}
 /// Breite für „100 %“ daneben.
 const WERT: i32 = 54;
 
@@ -58,6 +76,8 @@ pub const K_SPIELEN: u32 = 3;
 pub const K_NAECHSTER: u32 = 4;
 pub const K_ZUFALL: u32 = 5;
 pub const K_WIEDERHOLEN: u32 = 6;
+/// Leerer Ordner: „WLAN-Dateien“
+pub const K_WLAN: u32 = 8;
 pub const K_TITEL: u32 = 100;
 
 /// Zustand für Tests und das Board-Log: Titel, spielt, Sekunde.
@@ -65,10 +85,15 @@ static TITEL: crate::Textmerker = crate::Textmerker::neu();
 /// Z137: Name und Interpret, wie sie angezeigt werden.
 static NAME: crate::Textmerker = crate::Textmerker::neu();
 static INTERPRET: crate::Textmerker = crate::Textmerker::neu();
-const KLEIN: usize = (musikinfo::SEITE_KLEIN * musikinfo::SEITE_KLEIN) as usize;
+/// Punkte des kleinen Covers beim grössten Massstab (2) und hier.
+const KLEIN_MAX: usize = (4 * musikinfo::SEITE_KLEIN * musikinfo::SEITE_KLEIN) as usize;
+fn klein() -> usize {
+    (kern::mass::punkte(musikinfo::SEITE_KLEIN) as usize).pow(2).min(KLEIN_MAX)
+}
 /// Kleines Cover für Insel und Sperrbildschirm und seine Nummer (0 = keines).
-/// Nur in `kern_abschnitt`: Dort endet kein Programm mitten im Kopieren.
-static COVER: std::sync::Mutex<(u32, [u16; KLEIN])> = std::sync::Mutex::new((0, [0; KLEIN]));
+/// Nur in `kern_abschnitt`: Dort endet kein Programm mitten im Kopieren. (Im
+/// Heap: Als fester Platz nähme es 12 KB vom schnellen internen RAM.)
+static COVER: std::sync::Mutex<(u32, Vec<u16>)> = std::sync::Mutex::new((0, Vec::new()));
 static SPIELT: AtomicBool = AtomicBool::new(false);
 static SEKUNDE: AtomicU32 = AtomicU32::new(0);
 /// Länge des Titels in Sekunden, 0 = unbekannt.
@@ -167,7 +192,7 @@ pub fn angezeigt() -> (String, String) {
 static COVER_GROSS: std::sync::Mutex<Option<Vec<u16>>> = std::sync::Mutex::new(None);
 
 pub(crate) fn cover_gross() -> Option<Vec<u16>> {
-    crate::widgets::holen(&COVER_GROSS).filter(|p| p.len() == (SEITE * SEITE) as usize)
+    crate::widgets::holen(&COVER_GROSS).filter(|p| p.len() == (kern::mass::punkte(SEITE) as usize).pow(2))
 }
 
 fn cover_merken(bild: Option<&musikinfo::Bild>) {
@@ -178,8 +203,9 @@ fn cover_merken(bild: Option<&musikinfo::Bild>) {
     kern::kern_abschnitt(|| {
         let mut c = COVER.lock().unwrap_or_else(|e| e.into_inner());
         c.0 = nr;
-        if let Some(px) = px.filter(|p| p.len() == KLEIN) {
-            c.1.copy_from_slice(px);
+        if let Some(px) = px.filter(|p| p.len() == klein()) {
+            c.1.clear();
+            c.1.extend_from_slice(px);
         }
     });
 }
@@ -191,8 +217,14 @@ pub fn cover_nr() -> u32 {
 
 /// Das kleine Cover ([`musikinfo::SEITE_KLEIN`] im Quadrat).
 pub(crate) fn cover_klein() -> Vec<u16> {
-    let mut v = vec![0; KLEIN];
-    kern::kern_abschnitt(|| v.copy_from_slice(&COVER.lock().unwrap_or_else(|e| e.into_inner()).1));
+    let n = klein();
+    let mut v = vec![0; n];
+    kern::kern_abschnitt(|| {
+        let c = COVER.lock().unwrap_or_else(|e| e.into_inner());
+        if c.1.len() == n {
+            v.copy_from_slice(&c.1);
+        }
+    });
     v
 }
 
@@ -285,29 +317,33 @@ pub struct WavLeser<R: Read> {
     roh: Vec<u8>,
 }
 
+fn kaputt() -> &'static str {
+    t("This WAV file is damaged", "Diese WAV-Datei ist beschädigt")
+}
+
 impl<R: Read> WavLeser<R> {
     /// Kopf lesen bis zum Anfang der Daten (Blöcke „fmt “ und „data“).
     pub fn neu(mut d: R) -> Result<WavLeser<R>, String> {
         let mut k = [0u8; 12];
-        d.read_exact(&mut k).map_err(|_| t("too short", "zu kurz").to_string())?;
+        d.read_exact(&mut k).map_err(|_| kaputt().to_string())?;
         if &k[0..4] != b"RIFF" || &k[8..12] != b"WAVE" {
-            return Err(t("not a WAV file", "keine WAV-Datei").into());
+            return Err(t("This is not a WAV file", "Das ist keine WAV-Datei").into());
         }
         let (mut rate, mut kanaele, mut bits, mut format) = (0u32, 0usize, 0u16, 0u16);
         loop {
             let mut b = [0u8; 8];
-            d.read_exact(&mut b).map_err(|_| t("no data block", "kein data-Block").to_string())?;
+            d.read_exact(&mut b).map_err(|_| kaputt().to_string())?;
             let laenge = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as u64;
             match &b[0..4] {
                 b"fmt " => {
                     // nur die ersten 40 Byte lesen (alle bekannten Felder), den
                     // Rest überspringen: die Länge kommt aus der Datei
                     if laenge < 16 {
-                        return Err(t("fmt block too short", "fmt zu kurz").into());
+                        return Err(kaputt().into());
                     }
                     let mut f = vec![0u8; laenge.min(40) as usize];
-                    d.read_exact(&mut f).map_err(|_| t("fmt block too short", "fmt zu kurz").to_string())?;
-                    std::io::copy(&mut (&mut d).take(laenge - f.len() as u64), &mut std::io::sink()).map_err(|_| t("fmt block too short", "fmt zu kurz").to_string())?;
+                    d.read_exact(&mut f).map_err(|_| kaputt().to_string())?;
+                    std::io::copy(&mut (&mut d).take(laenge - f.len() as u64), &mut std::io::sink()).map_err(|_| kaputt().to_string())?;
                     format = u16::from_le_bytes([f[0], f[1]]);
                     kanaele = usize::from(u16::from_le_bytes([f[2], f[3]]));
                     rate = u32::from_le_bytes([f[4], f[5], f[6], f[7]]);
@@ -319,14 +355,14 @@ impl<R: Read> WavLeser<R> {
                 b"data" => {
                     // 1 = PCM, 0xFFFE = WAVE_FORMAT_EXTENSIBLE (PCM-Untertyp)
                     if !matches!(format, 1 | 0xFFFE) || !matches!(bits, 8 | 16) || !(1..=2).contains(&kanaele) || rate == 0 {
-                        return Err(format!("{} ({format}, {bits} bit, {kanaele} {})", t("not supported", "nicht unterstützt"), t("channels", "Kanäle")));
+                        return Err(format!("{} ({format}, {bits} bit, {})", t("not supported", "nicht unterstützt"), crate::anzahl(usize::from(kanaele), ("channel", "Kanal"), ("channels", "Kanäle"))));
                     }
                     return Ok(WavLeser { d, rate, kanaele, bits, rest: laenge, laenge, anfang: 0, roh: Vec::new() });
                 }
                 _ => {
                     // anderer Block (LIST, fact …) überspringen
                     let n = laenge + laenge % 2;
-                    std::io::copy(&mut (&mut d).take(n), &mut std::io::sink()).map_err(|_| t("block too short", "Block zu kurz").to_string())?;
+                    std::io::copy(&mut (&mut d).take(n), &mut std::io::sink()).map_err(|_| kaputt().to_string())?;
                 }
             }
         }
@@ -387,7 +423,7 @@ impl<R: Read + Seek> WavLeser<R> {
 
     /// Z138: bei Sekunde `sek` weiterlesen (nach [`Self::begrenzen`]).
     pub fn springen(&mut self, sek: u32) -> bool {
-        let ziel = (u64::from(sek) * u64::from(self.rate) * u64::from(self.bits / 8) * self.kanaele as u64).min(self.laenge);
+        let ziel = (u64::from(sek) * u64::from(self.rate)).saturating_mul(u64::from(self.bits / 8) * self.kanaele as u64).min(self.laenge);
         let gut = self.d.seek(SeekFrom::Start(self.anfang + ziel)).is_ok();
         if gut {
             self.rest = self.laenge - ziel;
@@ -396,12 +432,13 @@ impl<R: Read + Seek> WavLeser<R> {
     }
 }
 
-/// Quelle einer Wiedergabe: MP3, WAV, MIDI oder Ogg (zum Spulen mit Pfad und
+/// Quelle einer Wiedergabe: MP3, WAV, MIDI, AAC oder Ogg (zum Spulen mit Pfad und
 /// Grösse der Datei, und wo ihre Zählung beginnt).
 enum Quelle {
     Mp3(Leser, spulen::Mp3Karte),
     Wav(WavLeser<KDatei>),
     Midi(crate::midi::MidiLeser),
+    Aac(crate::aacdatei::AacLeser<KDatei>),
     Ogg(crate::ogg::OggLeser<KDatei>, String, u64, u64),
 }
 
@@ -411,6 +448,7 @@ impl Quelle {
             Quelle::Mp3(l, _) => l.read(pcm).unwrap_or(0),
             Quelle::Wav(w) => w.lesen(pcm),
             Quelle::Midi(m) => m.lesen(pcm),
+            Quelle::Aac(a) => a.lesen(pcm),
             Quelle::Ogg(o, ..) => o.lesen(pcm),
         }
     }
@@ -422,6 +460,7 @@ impl Quelle {
             Quelle::Mp3(l, k) => l.seek_to_byte(k.stelle(f64::from(sek) / f64::from(gesamt.max(1)))).ok()?,
             Quelle::Wav(w) => return w.springen(sek).then_some(f64::from(sek)),
             Quelle::Midi(m) => m.springen(sek),
+            Quelle::Aac(a) => a.springen(sek)?,
             Quelle::Ogg(o, pfad, groesse, null) => {
                 let ziel = *null + u64::from(sek) * u64::from(o.rate);
                 let ab = spulen::ogg_stelle(&mut |ab, puf| musikinfo::aus_datei(pfad, ab, puf), *groesse, ziel);
@@ -432,10 +471,10 @@ impl Quelle {
     }
 }
 
-/// Spielbare Endungen (D2).
+/// Spielbare Endungen (D2), auch für „Dateien“ und die Insel.
 pub fn spielbar(name: &str) -> bool {
-    let n = name.to_lowercase();
-    n.ends_with(".mp3") || n.ends_with(".wav") || n.ends_with(".mid") || n.ends_with(".midi") || n.ends_with(".ogg") || n.ends_with(".oga")
+    const ENDUNGEN: [&str; 9] = ["mp3", "wav", "mid", "midi", "ogg", "oga", "aac", "m4a", "m4b"];
+    name.rsplit_once('.').is_some_and(|(_, e)| ENDUNGEN.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
 /// Titel ohne Endung.
@@ -586,8 +625,25 @@ impl Wiedergabe {
                 pcm: vec![0; nanomp3::MAX_SAMPLES_PER_FRAME],
             }));
         }
+        if [".aac", ".m4a", ".m4b"].iter().any(|e| klein.ends_with(e)) {
+            let groesse = d.groesse;
+            let a = crate::aacdatei::AacLeser::neu(d, groesse)?;
+            let (rate, gesamt_s) = (a.rate, Some(a.sekunden));
+            return Ok(Box::new(Wiedergabe {
+                quelle: Quelle::Aac(a),
+                rate,
+                kanaele: 2,
+                wandler: Wandler::neu(rate),
+                geschrieben: 0,
+                rest: Vec::new(),
+                ende: false,
+                gefuellt: false,
+                gesamt_s,
+                pcm: vec![0; nanomp3::MAX_SAMPLES_PER_FRAME],
+            }));
+        }
         if klein.ends_with(".wav") {
-            let w = WavLeser::neu(d)?.begrenzen().map_err(|e| e.to_string())?;
+            let w = WavLeser::neu(d)?.begrenzen().map_err(|_| kaputt().to_string())?;
             let (rate, kanaele, gesamt_s) = (w.rate, w.kanaele, Some(w.sekunden()));
             return Ok(Box::new(Wiedergabe {
                 quelle: Quelle::Wav(w),
@@ -614,11 +670,12 @@ impl Wiedergabe {
         d.pos = 0;
         // ohne Vorab-Durchlauf der ganzen Datei (SD-Karte: dauert sonst);
         // der Leser puffert selbst (256 KB)
-        let leser = nanomp3::Reader::with_options(d, nanomp3::Options::default().skip_scan(true)).map_err(|e| format!("{e:?}"))?;
+        let defekt = || t("This MP3 file is damaged", "Diese MP3-Datei ist beschädigt").to_string();
+        let leser = nanomp3::Reader::with_options(d, nanomp3::Options::default().skip_scan(true)).map_err(|_| defekt())?;
         let rate = leser.sample_rate();
         let kanaele = leser.channels().map_or(2, |c| c.num() as usize);
         if rate == 0 {
-            return Err("keine MP3-Daten".into());
+            return Err(defekt());
         }
         let gesamt_s = leser.total_samples().map(|n| (n / u64::from(rate)) as u32).or_else(|| laenge_geschaetzt(&kopf, groesse));
         Ok(Box::new(Wiedergabe {
@@ -674,7 +731,9 @@ impl Wiedergabe {
     /// Wiedergabe-Position (Sekunden): geschrieben minus dem, was noch im
     /// Ring auf die Ausgabe wartet.
     fn sekunde(&self) -> u32 {
-        (self.geschrieben.saturating_sub(kern::ton::belegt() as u64) / u64::from(kern::ton::RATE)) as u32
+        // (im Ring kann der Ton des Radios liegen)
+        let wartet = if kern::ton::meiner() { kern::ton::belegt() as u64 } else { 0 };
+        (self.geschrieben.saturating_sub(wartet) / u64::from(kern::ton::RATE)) as u32
     }
 
     /// Z138: bei `sek` weiter; was schon im Ring liegt, entfällt.
@@ -712,23 +771,35 @@ impl Wiedergabe {
 
 // --------------------------------------------------------------- Programm
 
+/// Nächster Versuch, wenn sich ein Titel von selbst nicht spielen liess.
+#[derive(Clone, Copy)]
+struct Folge {
+    titel: usize,
+    /// Der erste, der nicht ging: Dort bleibt es stehen.
+    erster: usize,
+    /// so viele noch
+    rest: u8,
+    umlauf: bool,
+}
+
 struct Zustand {
-    ordner: String,
+    folge: Option<Folge>,
+    /// Nur dieser Ordner („Dateien“); None: alle, wo Musik liegt ([`ORDNER`])
+    ordner: Option<String>,
+    /// ganze Pfade
     titel: Vec<String>,
     aktuell: Option<usize>,
     wiedergabe: Option<Box<Wiedergabe>>,
     spielt: bool,
     meldung: Option<String>,
-    /// Ton-Strom gehört uns (sonst spielt ein anderes Programm)
-    ton_ok: bool,
     /// zuletzt gezeigte Sekunde (nur bei Änderung neu zeichnen)
-    gezeigt: Option<(u32, Option<u32>)>,
+    gezeigt: Option<(u32, Option<Spulziel>)>,
     lauf: Bildlauf,
     laut: Lautregler,
     /// Z138: Finger auf dem Balken für die Stelle im Titel
     spulen: Zug,
     /// dorthin zeigt er (Sekunde)
-    spulziel: Option<u32>,
+    spulziel: Option<Spulziel>,
     /// Zufall: gemischte Reihenfolge (None = der Reihe nach)
     zufall: Option<Vec<usize>>,
     /// Wiederholen: 0 aus, 1 alle, 2 Titel
@@ -741,6 +812,8 @@ struct Zustand {
     cover: Option<Vec<u16>>,
     lader: Coverlader,
     leser: Listenleser,
+    /// seit dem Lesen der Ordner kam etwas dazu, weg oder heisst anders?
+    frisch: dateimanager::Frisch,
 }
 
 impl Zustand {
@@ -753,19 +826,92 @@ fn zeit(s: u32) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-fn standard_ordner() -> String {
-    if dateimanager::art("/sd0/1/ESP32-OS") == Some(true) { "/sd0/1/ESP32-OS/Musik".into() } else { "/rd/1/Musik".into() }
+/// Wo Musik liegt: die eigenen Ordner und was am Computer auf die Karte kam.
+const ORDNER: [&str; 4] = ["/sd0/1/ESP32-OS/Musik", "/sd0/1/Musik", "/sd0/1/Music", "/rd/1/Musik"];
+/// Höchstens so viele Titel und Ordner (Speicher; Zeit bei einer vollen Karte).
+const MAX_TITEL: usize = 1500;
+const MAX_ORDNER: usize = 200;
+
+/// Pfade der Titel, nach Namen: die in `nur`, sonst die in [`ORDNER`] samt
+/// Interpret und Album darin.
+fn titel_lesen(nur: Option<&str>) -> Vec<String> {
+    let mut v = Vec::new();
+    for o in ORDNER {
+        let ab = v.len();
+        let mut ordner = vec![(nur.unwrap_or(o).to_string(), if nur.is_some() { 0 } else { 2 })];
+        let mut i = 0;
+        while let Some((p, tiefer)) = ordner.get(i).cloned() {
+            i += 1;
+            for (n, ist_ordner) in kern::datei::namen(&p, MAX_TITEL) {
+                let q = dateimanager::verbinden(&p, &n);
+                if n.starts_with('.') {
+                    // (macOS legt neben jedes Lied ein „._Lied.mp3“)
+                } else if !ist_ordner && spielbar(&n) && v.len() < MAX_TITEL {
+                    v.push(q);
+                } else if ist_ordner && tiefer > 0 && ordner.len() < MAX_ORDNER {
+                    ordner.push((q, tiefer - 1));
+                }
+            }
+        }
+        v[ab..].ordnen_je(|p| kern::ordnen::namen(p));
+        if nur.is_some() {
+            break;
+        }
+    }
+    v
 }
 
-fn pfad(ordner: &str, name: &str) -> String {
-    if ordner.ends_with('/') { format!("{ordner}{name}") } else { format!("{ordner}/{name}") }
+/// Name eines Titels, wie er dasteht.
+fn kurz(pfad: &str) -> &str {
+    ohne_endung(dateimanager::name_von(pfad))
 }
 
-/// MP3-Dateien des Ordners (nach Namen).
-fn titel_lesen(ordner: &str) -> Vec<String> {
-    dateimanager::lesen(ordner)
-        .map(|v| v.into_iter().filter(|e| !e.ordner && spielbar(&e.name)).map(|e| e.name).collect())
-        .unwrap_or_default()
+/// Ein Lied, das ein anderes Programm angetippt hat.
+static AUFTRAG: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+const K_AUFTRAG: u32 = 9;
+
+/// Ist die Musik schon offen, spielt sie `pfad` dort: Ein zweites Fenster
+/// nähme dem ersten nur den Ton weg. false: Sie ist nicht offen.
+pub(crate) fn spielen(pfad: &str) -> bool {
+    let startet = || kern::liste().iter().any(|p| p.name == "musik" && !p.endet && kern::fenster::noch_ohne_fenster(p.pid));
+    if pfad.is_empty() || !crate::leiste::offen("musik") && !startet() {
+        return false;
+    }
+    crate::widgets::setzen(&AUFTRAG, Some(pfad.to_string()));
+    crate::leiste::nach_vorn("musik");
+    // (ohne Fenster holt sie ihn nach dem ersten Zeichnen)
+    kern::fenster::knopf_druecken("musik", K_AUFTRAG);
+    true
+}
+
+/// Den Auftrag eines anderen Programms ausführen.
+fn auftrag(z: &mut Zustand) {
+    if let Some(p) = crate::widgets::holen(&AUFTRAG) {
+        crate::widgets::setzen(&AUFTRAG, None);
+        datei_spielen(z, &p);
+        zeichnen(z);
+    }
+}
+
+/// `pfad` aus der Liste spielen; steht er nicht darin, kommt sein Ordner in
+/// die Liste.
+fn datei_spielen(z: &mut Zustand, pfad: &str) {
+    let pfad = kolibri::orte::einheitlich(pfad);
+    if !z.titel.contains(&pfad) {
+        let ordner = dateimanager::eltern(&pfad);
+        let titel = titel_lesen(Some(&ordner));
+        if !titel.contains(&pfad) {
+            let da = kern::datei::info(&pfad, &mut [0; 40]) == 0;
+            let grund = if da { t("Not a music file", "Keine Musikdatei") } else { t("File not found", "Datei nicht gefunden") };
+            z.meldung = Some(format!("{grund}: {}", kurz(&pfad)));
+            return;
+        }
+        (z.titel, z.ordner, z.leser, z.lauf) = (titel, Some(ordner), Listenleser::default(), Bildlauf::default());
+    }
+    if let Some(i) = z.titel.iter().position(|t| *t == pfad) {
+        z.zufall = z.zufall.is_some().then(|| mischen(z.titel.len(), Some(i), sys::zeitzaehler()));
+        starten(z, i);
+    }
 }
 
 fn lautstaerke() -> f32 {
@@ -781,29 +927,42 @@ pub(crate) fn liste_sicht(l: Lage) -> i32 {
 }
 
 /// Liste auf Glas: `n` Zeilen (Name, darunter klein die zweite Zeile, wenn
-/// nicht leer), die gewählte getönt, rechts darin ihr Zeichen. Zeichnet auch
-/// den Grund darunter (Bildlauf: nur die Liste neu).
-pub(crate) fn liste_zeichnen(l: Lage, lauf: &Bildlauf, n: usize, zeile: &dyn Fn(usize) -> musikinfo::Zeile, gewaehlt: Option<(usize, Zeichen)>) {
-    let f = ui::farben();
-    let k = kern::glas::desktop();
-    let (x, y, w, h) = l;
-    let sicht = liste_sicht(l);
-    ui::grund(l);
-    let mut kanten = ui::Kanten::neu((x + 2, y + 5, w - 4, sicht), lauf.oben, n as i32 * ZEILE_H);
-    sys::malen(|m| {
-        let schirm = (m.schirm.0 + m.ox, m.schirm.1 + m.oy);
-        if k.is_none() || kern::thema::klarheit(&f.seite).is_none() {
-            ui::z_karte(m, f, l);
-        } else {
-            ui::z_glas(m, l, 16, &f.seite, k.as_deref(), schirm, false);
-        }
-        let alt = m.clip;
-        m.clip = alt.schnitt(Clip { x0: x + m.ox, y0: y + 5 + m.oy, x1: x + w + m.ox, y1: y + 5 + sicht + m.oy });
-        kanten.z_merken(m);
-        for (i, zy) in lauf.zeilen(n, ZEILE_H, sicht) {
-            let zy = y + 5 + zy;
-            let cy = zy + ZEILE_H / 2;
-            let (name, klein) = zeile(i);
+/// nicht leer), die gewählte getönt, rechts darin ihr Zeichen; antippbar mit
+/// den Kennungen ab `id`.
+pub(crate) struct Glasliste<'a> {
+    pub l: Lage,
+    pub n: usize,
+    pub zeile: &'a dyn Fn(usize) -> musikinfo::Zeile,
+    pub gewaehlt: Option<(usize, Zeichen)>,
+    pub id: u32,
+}
+
+impl Glasliste<'_> {
+    /// Das Glas mit dem Grund darunter, soweit es in `teil` liegt.
+    fn grund(&self, teil: Lage) {
+        ui::seitengrund(self.l, teil);
+    }
+
+    /// Als Rollfläche.
+    pub(crate) fn mit<R>(&self, lauf: &mut Bildlauf, f: impl FnOnce(&ui::Rollbild<'_>, &mut Bildlauf, &mut dyn FnMut(&ui::Teil)) -> R) -> R {
+        let (x, y, w, h) = self.l;
+        let grund = |teil: Lage| self.grund(teil);
+        let sicht = (x + 2, y + 5, w - 4, liste_sicht(self.l));
+        let r = ui::Rollbild::neu(sicht, self.n as i32 * ZEILE_H).zeilen(0, ZEILE_H).leiste((x + w - 5, y + 12, 3, h - 24), 0).grund(&grund);
+        f(&r, lauf, &mut |teil| self.malen(teil))
+    }
+
+    pub(crate) fn zeichnen(&self, lauf: &mut Bildlauf) {
+        self.grund(self.l);
+        self.mit(lauf, |r, lauf, malen| r.zeichnen(lauf, malen));
+    }
+
+    fn malen(&self, teil: &ui::Teil) {
+        let f = ui::farben();
+        let (x, _, w, _) = self.l;
+        for (i, y) in teil.zeilen(self.n, ZEILE_H) {
+            let cy = y + ZEILE_H / 2;
+            let (name, klein) = (self.zeile)(i);
             let text = |m: &mut kern::grafik::Zeichner<'_>, max: i32, stil: Schrift| {
                 let hoch = if klein.is_empty() { 0 } else { 8 };
                 crate::rss::z_zeile(m, x + 16, cy - hoch, max, stil, &name, f.text);
@@ -811,26 +970,16 @@ pub(crate) fn liste_zeichnen(l: Lage, lauf: &Bildlauf, n: usize, zeile: &dyn Fn(
                     crate::rss::z_zeile(m, x + 16, cy + 10, max, Schrift::Klein, &klein, f.text2);
                 }
             };
-            match gewaehlt.filter(|g| g.0 == i) {
+            sys::malen(|m| match self.gewaehlt.filter(|g| g.0 == i) {
                 Some((_, was)) => {
-                    ui::z_auswahl(m, (x + 5, zy, w - 10, ZEILE_H));
+                    ui::z_auswahl(m, (x + 5, y, w - 10, ZEILE_H));
                     text(m, w - 54, Schrift::TextFett);
                     ui::z_zeichen(m, x + w - 22, cy, 16, was, if was == Zeichen::Warnung { f.orange } else { kern::thema::akzent_text() });
                 }
                 None => text(m, w - 32, Schrift::Text),
-            }
+            });
+            teil.ziel(self.id + i as u32, (x + 5, y, w - 10, ZEILE_H));
         }
-        kanten.z_malen(m);
-        m.clip = alt;
-        ui::z_bildlauf(m, f, (x + w - 5, y + 12, 3, h - 24), n as i32 * ZEILE_H, sicht, lauf.oben);
-    });
-}
-
-/// Zeilen der Liste antippbar machen (Kennungen ab `id`).
-pub(crate) fn liste_ziele(l: Lage, lauf: &Bildlauf, n: usize, id: u32) {
-    let sicht = liste_sicht(l);
-    for (i, zy) in lauf.zeilen(n, ZEILE_H, sicht) {
-        ui::ziel_in(id + i as u32, (l.0 + 5, l.1 + 5 + zy, l.2 - 10, ZEILE_H), (l.0, l.1 + 5, l.2, sicht));
     }
 }
 
@@ -851,60 +1000,75 @@ pub(crate) fn ueberschrift(s: &str, farbe: u32) -> i32 {
     60
 }
 
-/// Runde Taste, mittig um (`cx`, `cy`).
-pub(crate) fn taste(id: u32, (cx, cy, r): (i32, i32, i32), art: Art, was: Zeichen) {
+/// Runde Taste: Kennung, Mitte und Radius, Art, Zeichen.
+pub(crate) type Taste = (u32, (i32, i32, i32), Art, Zeichen);
+
+fn tastenlage((cx, cy, r): (i32, i32, i32)) -> Lage {
+    (cx - r, cy - r, 2 * r, 2 * r)
+}
+
+fn z_taste(m: &mut kern::grafik::Zeichner<'_>, &(_, wo, art, was): &Taste) {
     let f = ui::farben();
-    let l = (cx - r, cy - r, 2 * r, 2 * r);
-    sys::malen(|m| {
-        let farbe = match art {
-            // eckig mit Kante wie die Knöpfe damals
-            _ if kern::thema::oldschool() => ui::z_flaeche(m, f, l, art),
-            Art::Haupt => {
-                ui::z_schleier(m, l, r, (kern::thema::akzent(), 256));
-                0xFFFFFF
-            }
-            Art::Gewaehlt => {
-                ui::z_schleier(m, l, r, (kern::thema::akzent(), if f.dunkel { 88 } else { 40 }));
-                kern::thema::akzent_text()
-            }
-            Art::Aus => {
-                ui::z_schleier(m, l, r, (f.fuellung.0, f.fuellung.1 / 2));
-                f.text3
-            }
-            Art::Flach => f.text2,
-            _ => {
-                ui::z_perle(m, l, r, f.perle);
-                f.text
-            }
-        };
-        let g = match r {
-            28.. => 30,
-            24.. => 24,
-            _ => 20,
-        };
-        ui::z_zeichen(m, cx, cy, g, was, farbe);
-    });
+    let ((cx, cy, r), l) = (wo, tastenlage(wo));
+    let farbe = match art {
+        // eckig mit Kante wie die Knöpfe damals
+        _ if kern::thema::oldschool() => ui::z_flaeche(m, f, l, art),
+        Art::Haupt => {
+            ui::z_schleier(m, l, r, (kern::thema::akzent(), 256));
+            0xFFFFFF
+        }
+        Art::Gewaehlt => {
+            ui::z_schleier(m, l, r, (kern::thema::akzent(), if f.dunkel { 88 } else { 40 }));
+            kern::thema::akzent_text()
+        }
+        Art::Aus => {
+            ui::z_schleier(m, l, r, (f.fuellung.0, f.fuellung.1 / 2));
+            f.text3
+        }
+        Art::Flach => f.text2,
+        _ => {
+            ui::z_perle(m, l, r, f.perle);
+            f.text
+        }
+    };
+    let g = match r {
+        28.. => 30,
+        24.. => 24,
+        _ => 20,
+    };
+    ui::z_zeichen(m, cx, cy, g, was, farbe);
+}
+
+pub(crate) fn taste(id: u32, wo: (i32, i32, i32), art: Art, was: Zeichen) {
+    sys::malen(|m| z_taste(m, &(id, wo, art, was)));
     if art != Art::Aus {
-        ui::ziel(id, l);
+        ui::ziel(id, tastenlage(wo));
     }
 }
 
 /// Voriger, Start (Zeichen `start`), nächster; `an` false = blass.
-pub(crate) fn tasten(ids: [u32; 3], start: Zeichen, an: bool) {
+pub(crate) fn tasten(ids: [u32; 3], start: Zeichen, an: bool) -> [Taste; 3] {
     let art = |a: Art| if an { a } else { Art::Aus };
-    taste(ids[0], (START.0 - NEBEN.0, TASTEN_Y, NEBEN.1), art(Art::Hell), Zeichen::Voriger);
-    taste(ids[1], (START.0, TASTEN_Y, START.1), art(Art::Haupt), start);
-    taste(ids[2], (START.0 + NEBEN.0, TASTEN_Y, NEBEN.1), art(Art::Hell), Zeichen::Naechster);
+    [
+        (ids[0], (START.0 - NEBEN.0, tasten_y(), NEBEN.1), art(Art::Hell), Zeichen::Voriger),
+        (ids[1], (START.0, tasten_y(), START.1), art(Art::Haupt), start),
+        (ids[2], (START.0 + NEBEN.0, tasten_y(), NEBEN.1), art(Art::Hell), Zeichen::Naechster),
+    ]
 }
 
-/// Klangbild weiterführen und mit den Tasten davor neu zeichnen.
-pub(crate) fn klang_schritt(k: &mut crate::klangbild::Klangbild, spielt: bool, davor: impl FnOnce()) {
+/// Klangbild weiterführen und neu zeichnen, wo es sich ändert, mit den
+/// `tasten` davor.
+pub(crate) fn klang_schritt(bild: &mut ui::Bild, k: &mut crate::klangbild::Klangbild, spielt: bool, tasten: &[Taste]) {
     if k.schritt(spielt) {
-        sys::neuzeichnen(3);
-        ui::grund(MITTE);
-        sys::malen(|m| k.malen(m, MITTE));
-        davor();
-        sys::neuzeichnen(2);
+        k.platz(mitte(), kern::mass::display());
+        bild.beginnen();
+        sys::malen(|m| {
+            k.weiter(m, mitte(), &|m, teil| {
+                // (der Schatten der Tasten reicht 4 Punkte weiter)
+                let trifft = |(x, y, w, h): Lage| x - 4 < teil.0 + teil.2 && teil.0 < x + w + 4 && y - 4 < teil.1 + teil.3 && teil.1 < y + h + 4;
+                tasten.iter().filter(|t| trifft(tastenlage(t.1))).for_each(|t| z_taste(m, t));
+            });
+        });
     }
 }
 
@@ -913,62 +1077,87 @@ pub(crate) fn klang_schritt(k: &mut crate::klangbild::Klangbild, spielt: bool, d
 pub(crate) struct Lautregler {
     zug: Zug,
     gezeigt: u8,
+    /// Stellung unter dem Finger (0–1000); sonst die der Lautstärke
+    stelle: Option<i32>,
+    /// Losgelassen: wann und wo ([`ui::rastet`]; die Musik wartet nicht)
+    los: Option<(u64, i32)>,
 }
 
 impl Default for Lautregler {
     fn default() -> Lautregler {
-        Lautregler { zug: Zug::neu((0, 0, 0, 0)), gezeigt: 0 }
+        Lautregler { zug: Zug::neu((0, 0, 0, 0)), gezeigt: 0, stelle: None, los: None }
     }
 }
 
 impl Lautregler {
-    /// Finger auf dem Regler?
+    /// Finger auf dem Regler, oder gleitet er noch auf seine Stufe?
     pub(crate) fn aktiv(&self) -> bool {
-        self.zug.aktiv()
+        self.zug.aktiv() || self.los.is_some()
     }
 
     /// Beim ganzen Aufbau; `da` false = in diesem Bild kein Regler.
     pub(crate) fn zeigen(&mut self, da: bool) {
-        self.zug.flaeche = if da { REGLER } else { (0, 0, 0, 0) };
-        sys::zeichenflaeche_setzen(da.then_some(REGLER));
+        self.zug.flaeche = if da { regler() } else { (0, 0, 0, 0) };
+        sys::zeichenflaeche_setzen(da.then_some(regler()));
         if da {
+            ui::grund((RX, regler().1, RW, regler().3));
             self.zeichnen();
         }
+    }
+
+    /// Neu, was sich ändert: der Regler von `vorher` an, und der Wert daneben.
+    fn weiter(&mut self, bild: &mut ui::Bild, vorher: Option<i32>) {
+        let v = i32::from(crate::konfig::LAUTSTAERKE.load(Relaxed).min(10));
+        let (x, y, w, h) = regler();
+        if kern::thema::oldschool() {
+            return bild.erneuern(&[(RX, y, RW, h)], || self.zeichnen());
+        }
+        let war = i32::from(self.gezeigt);
+        let (gx, gw) = ui::regler_teil(x, w, vorher.unwrap_or(war * 100), self.stelle.unwrap_or(v * 100));
+        let teile = [(gx, y, gw, h), (RX, y, 20, h), (RX + RW - WERT, y, WERT, h)];
+        bild.erneuern(&teile[..if v == war { 1 } else { 3 }], || self.zeichnen());
     }
 
     fn zeichnen(&mut self) {
         let f = ui::farben();
         let v = crate::konfig::LAUTSTAERKE.load(Relaxed).min(10);
         self.gezeigt = v;
-        let (x, y, w, h) = REGLER;
+        let stelle = self.stelle.unwrap_or(i32::from(v) * 100);
+        let (x, y, w, h) = regler();
         let cy = y + h / 2;
         let wert = format!("{} %", u32::from(v) * 10);
-        ui::grund((RX, y, RW, h));
         sys::malen(|m| {
             ui::z_zeichen(m, RX + 9, cy, 20, if v == 0 { Zeichen::LautsprecherAus } else { Zeichen::Lautsprecher }, f.text2);
-            ui::z_regler(m, f, x, cy, w, i32::from(v) * 100);
+            ui::z_regler(m, f, x, cy, w, stelle);
             ui::z_rechts(m, RX + RW, cy, WERT, Schrift::Text, &wert, f.text2);
         });
     }
 
     /// In jedem Durchlauf: Finger verfolgen, Änderungen von anderswo zeigen.
-    pub(crate) fn schritt(&mut self) {
-        self.schritt_mit(sys::maus(3));
+    pub(crate) fn schritt(&mut self, bild: &mut ui::Bild) {
+        self.schritt_mit(bild, sys::maus(3));
     }
 
     /// Wie [`schritt`](Self::schritt), Tasten schon abgeholt (`sys::maus(3)`).
-    fn schritt_mit(&mut self, tasten: u32) {
-        let bild = self.zug.schritt(tasten);
-        if let Zugbild::Zieht(fx, _) = bild {
-            let v = (ui::regler_stelle(REGLER.0, REGLER.2, fx) + 50) / 100;
-            crate::konfig::LAUTSTAERKE.store(v as u8, Relaxed);
+    fn schritt_mit(&mut self, bild: &mut ui::Bild, tasten: u32) {
+        let zug = self.zug.schritt(tasten);
+        let vorher = self.stelle;
+        if let Zugbild::Zieht(fx, _) = zug {
+            // der Griff folgt dem Finger, der Ton geht von Stufe zu Stufe
+            let r = regler();
+            let stelle = ui::regler_stelle(r.0, r.2, fx);
+            crate::konfig::LAUTSTAERKE.store(((stelle + 50) / 100) as u8, Relaxed);
+            (self.stelle, self.los) = ((!kern::thema::oldschool()).then_some(stelle), None);
+        } else if let Some((t0, von)) = self.los {
+            let nach = i32::from(crate::konfig::LAUTSTAERKE.load(Relaxed).min(10)) * 100;
+            self.stelle = Some(ui::rastet(t0, von, nach)).filter(|&s| s != nach);
+            self.los = self.los.filter(|_| self.stelle.is_some());
         }
-        if self.zug.flaeche != (0, 0, 0, 0) && crate::konfig::LAUTSTAERKE.load(Relaxed).min(10) != self.gezeigt {
-            sys::neuzeichnen(3);
-            self.zeichnen();
-            sys::neuzeichnen(2);
+        if self.zug.flaeche != (0, 0, 0, 0) && (self.stelle != vorher || crate::konfig::LAUTSTAERKE.load(Relaxed).min(10) != self.gezeigt) {
+            self.weiter(bild, vorher);
         }
-        if bild == Zugbild::Los {
+        if zug == Zugbild::Los {
+            self.los = self.stelle.map(|s| (sys::zeit_ns(), s));
             crate::konfig::lautstaerke_still_setzen(crate::konfig::LAUTSTAERKE.load(Relaxed));
         }
     }
@@ -976,59 +1165,58 @@ impl Lautregler {
 
 /// Bildschirm-Punkt des Reglers für die Lautstärke `v` (Tests, Autopilot).
 pub fn regler_punkt(v: u8) -> (i32, i32) {
-    let (x, y, w, h) = REGLER;
+    let (x, y, w, h) = regler();
     (FX + 5 + x + 19 + (w - 38) * i32::from(v) / 10, FY + 48 + y + h / 2)
 }
 
 // ---------------------------------------------------------------- Zeichnen
 
-fn zeichnen(z: &mut Zustand) {
-    zeichnen_teil(z, true);
+/// Die Titel; `f` bekommt sie mit einer Kopie des Bildlaufs.
+fn mit_titeln<R>(z: &mut Zustand, f: impl FnOnce(&Glasliste<'_>, &mut Bildlauf) -> R) -> R {
+    let was = match (z.spielt, &z.meldung, &z.wiedergabe) {
+        (true, ..) => Zeichen::Lautsprecher,
+        (_, Some(_), _) => Zeichen::Warnung,
+        (_, _, Some(_)) => Zeichen::Pause,
+        _ => Zeichen::Note,
+    };
+    let alt = kern::thema::oldschool();
+    let titel = &z.titel;
+    let zeile = |i: usize| {
+        let name = kurz(&titel[i]);
+        if alt { (name.to_string(), String::new()) } else { z.leser.zeile(i, name) }
+    };
+    let mut lauf = z.lauf;
+    let l = Glasliste { l: liste(), n: titel.len(), zeile: &zeile, gewaehlt: z.aktuell.map(|i| (i, was)), id: K_TITEL };
+    let e = f(&l, &mut lauf);
+    let (von, bis) = l.mit(&mut lauf, |r, lauf, _| r.sichtbar(lauf));
+    z.lauf = lauf;
+    if !alt {
+        // lesen, was in den Dateien steht: zuerst, was zu sehen ist
+        let n = titel.len() as i32;
+        let sichtbar: Vec<usize> = ((von / ZEILE_H).clamp(0, n)..((bis + ZEILE_H - 1) / ZEILE_H).clamp(0, n)).map(|i| i as usize).collect();
+        z.leser.wuenschen(&sichtbar, |i| (titel[i].clone(), kurz(&titel[i]).into()));
+    }
+    e
 }
 
-/// `alles` false: nur die Liste malen (Bildlauf); die eigenen Knöpfe entstehen
-/// neu, die der Titelleiste bleiben.
-fn zeichnen_teil(z: &mut Zustand, alles: bool) {
+fn zeichnen(z: &mut Zustand) {
+    z.klang.neu();
     sys::neuzeichnen(1);
-    if alles {
-        sys::fenster_fuellend((FX, FY, FW, FH), 0xF4F4F4, t("Music", "Musik"));
-        ui::seite();
-    } else {
-        sys::malbereich(Some(LISTE));
-    }
+    sys::fenster_fuellend((FX, FY, FW, FH + crate::hoeher(24)), 0xF4F4F4, t("Music", "Musik"));
+    ui::seite();
     MODI.store(u32::from(z.zufall.is_some()) << 8 | u32::from(z.wdh), Relaxed);
     let da = !z.titel.is_empty();
     if da {
-        let titel = &z.titel;
-        let was = match (z.spielt, &z.meldung, &z.wiedergabe) {
-            (true, ..) => Zeichen::Lautsprecher,
-            (_, Some(_), _) => Zeichen::Warnung,
-            (_, _, Some(_)) => Zeichen::Pause,
-            _ => Zeichen::Note,
-        };
-        let alt = kern::thema::oldschool();
-        let (leser, ordner) = (&mut z.leser, &z.ordner);
-        if !alt {
-            leser.wuenschen(&z.lauf.zeilen(titel.len(), ZEILE_H, liste_sicht(LISTE)).map(|(i, _)| i).collect::<Vec<_>>(), |i| (pfad(ordner, &titel[i]), ohne_endung(&titel[i]).into()));
-        }
-        let zeile = |i: usize| {
-            let name = ohne_endung(&titel[i]);
-            if alt { (name.to_string(), String::new()) } else { leser.zeile(i, name) }
-        };
-        liste_zeichnen(LISTE, &z.lauf, titel.len(), &zeile, z.aktuell.map(|i| (i, was)));
-        liste_ziele(LISTE, &z.lauf, titel.len(), K_TITEL);
+        mit_titeln(z, |l, lauf| l.zeichnen(lauf));
         titel_zeichnen(z);
-        sys::malen(|m| z.klang.malen(m, MITTE));
+        sys::malen(|m| z.klang.malen(m, mitte()));
         tasten_zeichnen(z);
     } else {
         leer_zeichnen(z);
     }
-    if alles {
-        z.laut.zeigen(da);
-        z.gezeigt = None;
-        anzeige_zeichnen(z, false);
-    }
-    sys::malbereich(None);
+    z.laut.zeigen(da);
+    z.gezeigt = None;
+    anzeige_zeichnen(z, None);
     sys::neuzeichnen(2);
 }
 
@@ -1056,8 +1244,8 @@ fn titel_zeichnen(z: &Zustand) {
     let f = ui::farben();
     let n = z.titel.len();
     let (name, mut unten) = match z.aktuell {
-        Some(i) => (ohne_endung(&z.titel[i]), format!("{} {} {} {n}", t("Track", "Titel"), i + 1, t("of", "von"))),
-        None => (t("Choose a track", "Titel wählen"), format!("{n} {}", if n == 1 { t("track", "Titel") } else { t("tracks", "Titel") })),
+        Some(i) => (kurz(&z.titel[i]), format!("{} {} {} {n}", t("Track", "Titel"), i + 1, t("of", "von"))),
+        None => (t("Choose a track", "Titel wählen"), crate::anzahl(n, ("track", "Titel"), ("tracks", "Titel"))),
     };
     if z.zufall.is_some() {
         unten += t(" · Shuffle", " · Zufall");
@@ -1108,18 +1296,24 @@ fn titel_zeichnen(z: &Zustand) {
     });
 }
 
+/// Voriger, Start, nächster.
+fn haupttasten(z: &Zustand) -> [Taste; 3] {
+    tasten([K_ZURUECK, K_SPIELEN, K_NAECHSTER], if z.spielt { Zeichen::Pause } else { Zeichen::Start }, true)
+}
+
 fn tasten_zeichnen(z: &Zustand) {
-    // Ton besetzt: nichts zu bedienen (steht als Meldung da)
-    tasten([K_ZURUECK, K_SPIELEN, K_NAECHSTER], if z.spielt { Zeichen::Pause } else { Zeichen::Start }, z.ton_ok);
+    for (id, wo, art, was) in haupttasten(z) {
+        taste(id, wo, art, was);
+    }
     let art = |an: bool| if an { Art::Gewaehlt } else { Art::Flach };
-    taste(K_ZUFALL, (RX + 22, TASTEN_Y, 22), art(z.zufall.is_some()), Zeichen::Zufall);
+    taste(K_ZUFALL, (RX + 22, tasten_y(), 22), art(z.zufall.is_some()), Zeichen::Zufall);
     let cx = RX + RW - 22;
-    taste(K_WIEDERHOLEN, (cx, TASTEN_Y, 22), art(z.wdh != 0), Zeichen::Wiederholen);
+    taste(K_WIEDERHOLEN, (cx, tasten_y(), 22), art(z.wdh != 0), Zeichen::Wiederholen);
     if z.wdh == 2 {
         // nur diesen Titel: kleine 1 am Zeichen
         sys::malen(|m| {
-            ui::z_schleier(m, (cx + 3, TASTEN_Y - 17, 16, 16), 8, (kern::thema::akzent(), 256));
-            ui::z_mitte(m, cx + 3, TASTEN_Y - 9, 16, Schrift::KleinFett, "1", 0xFFFFFF);
+            ui::z_schleier(m, (cx + 3, tasten_y() - 17, 16, 16), 8, (kern::thema::akzent(), 256));
+            ui::z_mitte(m, cx + 3, tasten_y() - 9, 16, Schrift::KleinFett, "1", 0xFFFFFF);
         });
     }
 }
@@ -1129,6 +1323,8 @@ fn ordner_lesbar(o: &str) -> String {
     let o = o.trim_end_matches('/');
     for (kopf, en, de) in [("/sd0/1/", "on the SD card", "auf der SD-Karte"), ("/rd/1/", "in internal storage", "im internen Speicher")] {
         if let Some(rest) = o.strip_prefix(kopf) {
+            // die Karte füllt man am Computer: dort heisst der Ordner so
+            let rest = if kopf == "/rd/1/" { kolibri::orte::name(o) } else { rest };
             return format!("{rest} {}", t(en, de));
         }
     }
@@ -1138,28 +1334,50 @@ fn ordner_lesbar(o: &str) -> String {
 /// Kein Titel im Ordner: sagen, was wohin gehört.
 fn leer_zeichnen(z: &Zustand) {
     let f = ui::farben();
-    let ordner = ordner_lesbar(&z.ordner);
+    let karte = dateimanager::art("/sd0/1") == Some(true);
+    let ordner = ordner_lesbar(z.ordner.as_deref().unwrap_or(ORDNER[match karte {
+        true if dateimanager::art("/sd0/1/ESP32-OS") == Some(true) => 0,
+        true => 1,
+        false => 3,
+    }]));
+    if !kern::thema::oldschool() {
+        // Im internen Speicher legt nur dieser Weg etwas ab; an die Karte
+        // kommt man auch so
+        let satz = match (&z.ordner, karte) {
+            (None, false) => t("Send MP3, AAC, WAV, MIDI or Ogg files from your phone or PC to the folder “Music”.", "Schicke MP3-, AAC-, WAV-, MIDI- oder Ogg-Dateien von Handy oder PC in den Ordner „Musik“.").to_string(),
+            (None, true) => t("Put MP3, AAC, WAV, MIDI or Ogg files into the folder “Music” on the SD card.", "Lege MP3-, AAC-, WAV-, MIDI- oder Ogg-Dateien in den Ordner „Musik“ der SD-Karte.").to_string(),
+            _ => format!("{} {ordner}", t("Put MP3, AAC, WAV, MIDI or Ogg files into this folder:", "Lege MP3-, AAC-, WAV-, MIDI- oder Ogg-Dateien hier ab:")),
+        };
+        // unten bleibt Platz für eine Meldung
+        let l = (8, 4, IW - 16, if z.meldung.is_some() { 196 } else { 244 } + mehr());
+        let y = crate::netzwerk::leerzustand(l, Zeichen::Note, t("No music yet", "Noch keine Musik"), &satz, true);
+        crate::netzwerk::leerknopf(K_WLAN, l, y, None, t("Receive over Wi-Fi", "Per WLAN empfangen"));
+        return;
+    }
     // mittig; mit einer Meldung darunter etwas höher
     let y = if z.meldung.is_some() { 20 } else { 42 };
     sys::malen(|m| {
         ui::z_schleier(m, (IW / 2 - 32, y, 64, 64), 32, (kern::thema::akzent(), if f.dunkel { 90 } else { 40 }));
         ui::z_zeichen(m, IW / 2, y + 32, 30, Zeichen::Note, kern::thema::akzent_text());
         ui::z_mitte(m, 20, y + 92, IW - 40, Schrift::Gross, t("No music yet", "Noch keine Musik"), f.text);
-        ui::z_mitte(m, 20, y + 124, IW - 40, Schrift::Text, t("Put MP3, WAV, MIDI or Ogg files into this folder:", "Lege MP3-, WAV-, MIDI- oder Ogg-Dateien in diesen Ordner:"), f.text2);
+        ui::z_mitte(m, 20, y + 124, IW - 40, Schrift::Text, t("Put MP3, AAC, WAV, MIDI or Ogg files into this folder:", "Lege MP3-, AAC-, WAV-, MIDI- oder Ogg-Dateien in diesen Ordner:"), f.text2);
         ui::z_mitte(m, 20, y + 148, IW - 40, Schrift::TextFett, &ordner, f.text);
+        if !karte {
+            ui::z_mitte(m, 20, y + 172, IW - 40, Schrift::Text, t("From a phone or PC: Wi-Fi files", "Von Handy oder PC: WLAN-Dateien"), f.text2);
+        }
     });
 }
 
-/// Zeit, Fortschritt und Meldung; `allein`: ausserhalb des ganzen Aufbaus
-/// (jede Sekunde).
-fn anzeige_zeichnen(z: &mut Zustand, allein: bool) {
+/// Zeit, Fortschritt und Meldung, jede Sekunde und beim Spulen; `bild` None:
+/// im Aufbau des ganzen Fensters.
+fn anzeige_zeichnen(z: &mut Zustand, bild: Option<&mut ui::Bild>) {
     let sek = z.wiedergabe.as_ref().map_or(0, |w| w.sekunde());
     if z.gezeigt == Some((sek, z.spulziel)) {
         return;
     }
-    z.gezeigt = Some((sek, z.spulziel));
+    let vorher = z.gezeigt.replace((sek, z.spulziel)).and_then(|g| g.1);
     SEKUNDE.store(sek, Relaxed);
-    TITEL.setzen(z.aktuell.map_or("", |i| z.titel[i].as_str()));
+    TITEL.setzen(z.aktuell.map_or("", |i| dateimanager::name_von(&z.titel[i])));
     NAME.setzen(&z.angaben.titel);
     INTERPRET.setzen(&z.angaben.kuenstler);
     SPIELT.store(z.spielt, Relaxed);
@@ -1180,31 +1398,43 @@ fn anzeige_zeichnen(z: &mut Zustand, allein: bool) {
         return;
     }
     // Fortschritt: ohne bekannte Länge ein laufender Balken über 60 s
-    let sek = z.spulziel.unwrap_or(sek);
-    let anteil = match gesamt {
-        Some(g) if g > 0 => (sek.min(g) * 1000 / g) as i32,
+    // (unter dem Finger folgt er ihm, statt von Sekunde zu Sekunde zu springen)
+    let sek = z.spulziel.map_or(sek, |s| s.sekunde);
+    let anteil = match (z.spulziel, gesamt) {
+        (Some(s), _) => s.anteil,
+        (_, Some(g)) if g > 0 => (sek.min(g) * 1000 / g) as i32,
         _ => ((sek % 60) * 1000 / 60) as i32,
     };
     let (bisher, ganz) = (zeit(sek), gesamt.map(zeit).unwrap_or_default());
-    if allein {
-        sys::neuzeichnen(3);
-    }
+    let malen = || {
+        sys::malen(|m| {
+            let (x, y, w, _) = STREIFEN;
+            ui::z_balken(m, f, (x, y + 4, w, 6), anteil);
+            if da && !kern::thema::oldschool() {
+                // Knopf zum Ziehen, unter dem Finger grösser
+                let d = if z.spulziel.is_some() { 20 } else { 12 };
+                m.scheibe(x + KNOPF + (w - 2 * KNOPF) * anteil / 1000, y + 7, d, kern::thema::akzent());
+            }
+            let (stil, farbe) = if z.spulziel.is_some() { (Schrift::KleinFett, kern::thema::akzent_text()) } else { (Schrift::Klein, f.text2) };
+            ui::z_text(m, x, y + 22, w / 2, stil, &bisher, farbe);
+            ui::z_rechts(m, x + w, y + 22, w / 2, Schrift::Klein, &ganz, f.text2);
+        });
+    };
     // (der Knopf ragt unter dem Finger über den Balken hinaus)
-    ui::grund((RX - 4, STREIFEN.1 - 4, RW + 8, STREIFEN.3 + 4));
-    sys::malen(|m| {
-        let (x, y, w, _) = STREIFEN;
-        ui::z_balken(m, f, (x, y + 4, w, 6), anteil);
-        if da && !kern::thema::oldschool() {
-            // Knopf zum Ziehen, unter dem Finger grösser
-            let d = if z.spulziel.is_some() { 20 } else { 12 };
-            m.scheibe(x + KNOPF + (w - 2 * KNOPF) * anteil / 1000, y + 7, d, kern::thema::akzent());
+    let alles = (RX - 4, STREIFEN.1 - 4, RW + 8, STREIFEN.3 + 4);
+    match (bild, vorher, z.spulziel) {
+        (None, ..) => {
+            ui::grund(alles);
+            malen();
         }
-        let (stil, farbe) = if z.spulziel.is_some() { (Schrift::KleinFett, kern::thema::akzent_text()) } else { (Schrift::Klein, f.text2) };
-        ui::z_text(m, x, y + 22, w / 2, stil, &bisher, farbe);
-        ui::z_rechts(m, x + w, y + 22, w / 2, Schrift::Klein, &ganz, f.text2);
-    });
-    if allein {
-        sys::neuzeichnen(2);
+        // unterwegs mit dem Finger nur der Knopf und, wenn sie weiter ist, die Zeit
+        (Some(bild), Some(a), Some(b)) => {
+            let x = |s: Spulziel| STREIFEN.0 + KNOPF + (STREIFEN.2 - 2 * KNOPF) * s.anteil / 1000;
+            let (von, bis) = (x(a).min(x(b)) - 12, x(a).max(x(b)) + 12);
+            let teile = [(von, alles.1, bis - von, 22), (alles.0, alles.1 + 16, alles.2 / 2, alles.3 - 16)];
+            bild.erneuern(&teile[..1 + usize::from(a.sekunde != b.sekunde)], malen);
+        }
+        (Some(bild), ..) => bild.erneuern(&[alles], malen),
     }
 }
 
@@ -1213,36 +1443,68 @@ const SPULEN: Lage = (RX - 8, STREIFEN.1 - 10, RW + 16, 40);
 /// Halbe Breite des Knopfs auf dem Balken: so weit bleibt er vom Rand.
 const KNOPF: i32 = 6;
 
+/// Wohin der Finger auf dem Balken zeigt.
+#[derive(Clone, Copy, PartialEq)]
+struct Spulziel {
+    sekunde: u32,
+    /// Stelle des Knopfs (0–1000)
+    anteil: i32,
+}
+
 /// Bildschirm-Punkt des Balkens für Promille `t` (Tests, Autopilot).
 pub fn balken_punkt(t: i32) -> (i32, i32) {
     (FX + 5 + RX + KNOPF + (RW - 2 * KNOPF) * t / 1000, FY + 48 + STREIFEN.1 + 7)
 }
 
 /// Z138: Finger auf dem Balken: Zeit zeigen, beim Loslassen dorthin.
-fn spulen_schritt(z: &mut Zustand, tasten: u32) {
+fn spulen_schritt(z: &mut Zustand, bild: &mut ui::Bild, tasten: u32) {
     let gesamt = z.wiedergabe.as_ref().and_then(|w| w.gesamt_s).unwrap_or(0);
     match z.spulen.schritt(tasten) {
         Zugbild::Zieht(x, _) if gesamt > 1 => {
             let t = (x - RX - KNOPF).clamp(0, RW - 2 * KNOPF);
-            z.spulziel = Some((gesamt * t as u32 + (RW / 2) as u32) / (RW - 2 * KNOPF) as u32);
+            let weg = RW - 2 * KNOPF;
+            z.spulziel = Some(Spulziel { sekunde: (gesamt * t as u32 + (RW / 2) as u32) / weg as u32, anteil: t * 1000 / weg });
         }
         Zugbild::Los => {
             if let (Some(ziel), Some(w)) = (z.spulziel.take(), z.wiedergabe.as_mut()) {
-                let gut = w.springen(ziel);
+                let gut = w.springen(ziel.sekunde);
                 sys::debug_text(&format!("Musik: gespult nach {}{}", zeit(w.sekunde()), if gut { "" } else { " (nichts mehr da)" }));
             }
         }
         _ => return,
     }
-    anzeige_zeichnen(z, true);
+    anzeige_zeichnen(z, Some(bild));
+}
+
+/// Neue Dateien im Ordner: Liste neu lesen, der laufende Titel läuft weiter.
+fn auffrischen(z: &mut Zustand) {
+    z.frisch.gelesen();
+    let titel = titel_lesen(z.ordner.as_deref());
+    if titel == z.titel {
+        return;
+    }
+    let laeuft = z.aktuell.and_then(|i| titel.iter().position(|t| *t == z.titel[i]));
+    if z.aktuell.is_some() && laeuft.is_none() {
+        // (am PC umbenannt oder gelöscht)
+        kern::ton::leeren();
+        z.wiedergabe = None;
+        z.spielt = false;
+    }
+    z.aktuell = laeuft;
+    z.titel = titel;
+    z.zufall = z.zufall.is_some().then(|| mischen(z.titel.len(), laeuft, sys::zeitzaehler()));
+    z.leser = Listenleser::default();
+    sys::debug_text(&format!("Musik: jetzt {} Titel", z.titel.len()));
+    zeichnen(z);
 }
 
 /// Titel `i` von vorn spielen.
 #[inline(never)]
 fn starten(z: &mut Zustand, i: usize) {
+    kern::ton::uebernehmen();
     kern::ton::leeren();
     // alten Leser zuerst freigeben (Puffer 256 KB)
-    z.wiedergabe = None;
+    (z.wiedergabe, z.folge) = (None, None);
     // ein Finger auf dem Balken meinte den vorigen Titel
     z.spulziel = None;
     z.spulen.loslassen();
@@ -1251,8 +1513,8 @@ fn starten(z: &mut Zustand, i: usize) {
     z.aktuell = Some(i);
     z.meldung = None;
     z.gestartet = sys::zeitzaehler();
-    let p = pfad(&z.ordner, &z.titel[i]);
-    z.angaben = musikinfo::lesen(&p, ohne_endung(&z.titel[i]), true);
+    let p = z.titel[i].clone();
+    z.angaben = musikinfo::lesen(&p, kurz(&p), true);
     // bis das neue Cover da ist, bleibt das alte (meist dasselbe Album)
     match z.angaben.cover.take().filter(|_| !kern::thema::oldschool()) {
         Some(c) => z.lader.laden(&p, c),
@@ -1263,46 +1525,53 @@ fn starten(z: &mut Zustand, i: usize) {
     }
     match Wiedergabe::oeffnen(&p) {
         Ok(w) => {
-            sys::debug_text(&format!("Musik: spielt {} ({} Hz, {} Kanal/Kanäle)", z.titel[i], w.rate, w.kanaele));
+            sys::debug_text(&format!("Musik: spielt {p} ({} Hz, {} Kanal/Kanäle)", w.rate, w.kanaele));
             z.wiedergabe = Some(w);
             z.spielt = true;
         }
         Err(e) => {
-            sys::debug_text(&format!("Musik: {} nicht spielbar: {e}", z.titel[i]));
+            sys::debug_text(&format!("Musik: {p} nicht spielbar: {e}"));
             z.meldung = Some(format!("{}: {e}", kern::sprache::t("Cannot play", "Nicht spielbar")));
             z.wiedergabe = None;
             z.spielt = false;
         }
     }
     // gewählten Titel sichtbar halten
-    z.lauf.zeigen_frei(i as i32, ZEILE_H, z.titel.len() as i32 * ZEILE_H, liste_sicht(LISTE));
+    z.lauf.zeigen_frei(i as i32, ZEILE_H, z.titel.len() as i32 * ZEILE_H, liste_sicht(liste()));
+}
+
+/// Der nächste Titel nach einem Ende. Was sich nicht spielen lässt, hält die
+/// übrigen nicht auf: Der folgende kommt in der nächsten Runde dran, damit die
+/// Knöpfe weitergehen. Geht gleich eine ganze Reihe nicht (Karte gezogen?),
+/// bleibt es beim ersten davon stehen.
+fn weiter(z: &mut Zustand, f: Folge) {
+    starten(z, f.titel);
+    if z.spielt {
+        return;
+    }
+    match nachbar(&z.reihe(), f.titel, 1, f.umlauf).filter(|_| f.rest > 1) {
+        Some(titel) => z.folge = Some(Folge { titel, rest: f.rest - 1, ..f }),
+        None if f.titel != f.erster => starten(z, f.erster),
+        None => {}
+    }
 }
 
 /// Programm „musik“.
 pub fn programm() {
     let arg = kern::argumente();
-    let (ordner, datei_name) = if arg.is_empty() {
-        (standard_ordner(), None)
-    } else if dateimanager::art(&arg) == Some(false) {
-        match arg.rsplit_once('/') {
-            Some((o, n)) => (o.to_string(), Some(n.to_string())),
-            None => (standard_ordner(), None),
-        }
-    } else {
-        (arg.clone(), None)
-    };
-    let titel = titel_lesen(&ordner);
-    let mut z = Zustand { ordner, titel, aktuell: None, wiedergabe: None, spielt: false, meldung: None, ton_ok: kern::ton::belegen(), gezeigt: None, lauf: Bildlauf::default(), laut: Lautregler::default(), spulen: Zug::neu((0, 0, 0, 0)), spulziel: None, zufall: None, wdh: 0, gestartet: 0, klang: Default::default(), angaben: Angaben::default(), cover: None, lader: Coverlader::default(), leser: Listenleser::default() };
+    // was ein früheres Fenster nicht mehr spielte, gilt nicht mehr
+    crate::widgets::setzen(&AUFTRAG, None);
+    let art = if arg.is_empty() { None } else { dateimanager::art(&arg) };
+    let ordner = (art == Some(true)).then(|| arg.clone());
+    // (ein Lied bringt seinen Ordner mit)
+    let titel = if art == Some(false) { Vec::new() } else { titel_lesen(ordner.as_deref()) };
+    let mut z = Zustand { folge: None, ordner, titel, aktuell: None, wiedergabe: None, spielt: false, meldung: None, gezeigt: None, lauf: Bildlauf::default(), laut: Lautregler::default(), spulen: Zug::neu((0, 0, 0, 0)), spulziel: None, zufall: None, wdh: 0, gestartet: 0, klang: Default::default(), angaben: Angaben::default(), cover: None, lader: Coverlader::default(), leser: Listenleser::default(), frisch: Default::default() };
+    z.frisch.gelesen();
     cover_merken(None);
-    if !z.ton_ok {
-        z.meldung = Some(kern::sprache::t("Sound is in use by another program", "Ton ist von anderem Programm belegt").into());
+    if art == Some(false) {
+        datei_spielen(&mut z, &arg);
     }
-    sys::debug_text(&format!("Musik: {} Titel in {}", z.titel.len(), z.ordner));
-    if let Some(i) = datei_name.and_then(|n| z.titel.iter().position(|t| *t == n))
-        && z.ton_ok
-    {
-        starten(&mut z, i);
-    }
+    sys::debug_text(&format!("Musik: {} Titel in {}", z.titel.len(), z.ordner.as_deref().unwrap_or("allen Ordnern")));
     // Rad/Wischen (Ereignis 6) blättert die Titelliste (Review Z72: ohne die
     // Maske kam es nie an)
     // Finger nur, solange das Fenster vorn ist: Balken und Regler haben keinen
@@ -1317,12 +1586,32 @@ pub fn programm() {
         // Finger auf dem Regler: auch ohne Ereignis nachsehen (Loslassen)
         // (das Klangbild klingt nach dem Anhalten noch aus)
         let e = match (z.spielt || z.klang.sichtbar(), z.laut.aktiv() || z.spulen.aktiv() || z.leser.laeuft() || z.lader.laeuft()) {
+            (true, _) if crate::klangbild::Klangbild::an() => sys::warte_bild(),
+            _ if z.laut.aktiv() || z.spulen.aktiv() => sys::warte_bild(),
+            _ if z.folge.is_some() => sys::warte_ereignis_max(1),
             (true, _) => sys::warte_ereignis_max(2),
             (_, true) => sys::warte_ereignis_max(5),
-            _ => sys::warte_ereignis(),
+            _ => sys::warte_ereignis_max(50),
         };
+        // (nicht vor einem Tipp: Der meint eine Zeile der alten Liste)
+        if e == 0 && z.frisch.veraltet() {
+            auffrischen(&mut z);
+        }
+        // das Radio spielt jetzt: hier wie Pause
+        if z.spielt && !kern::ton::meiner() {
+            // (was noch nicht zu hören war, hat es verworfen: ab der Sekunde,
+            // die zuletzt da stand)
+            if let Some(w) = z.wiedergabe.as_mut().filter(|w| w.gesamt_s.is_some()) {
+                w.springen(SEKUNDE.load(Relaxed));
+            }
+            z.spielt = false;
+            zeichnen(&mut z);
+        }
         match e {
-            1 => zeichnen(&mut z),
+            1 => {
+                zeichnen(&mut z);
+                auftrag(&mut z);
+            }
             3 => {
                 let id = sys::knopf_id() >> 8;
                 let n = z.titel.len();
@@ -1333,7 +1622,9 @@ pub fn programm() {
                         SPIELT.store(false, Relaxed);
                         return;
                     }
-                    K_SPIELEN if n > 0 && z.ton_ok => {
+                    K_AUFTRAG => auftrag(&mut z),
+                    K_WLAN if n == 0 => crate::dateiserver::oeffnen(),
+                    K_SPIELEN if n > 0 => {
                         if z.wiedergabe.is_none() {
                             // noch nichts gespielt: erster der Reihenfolge
                             // (gemischt: der zuerst gemischte)
@@ -1346,6 +1637,7 @@ pub fn programm() {
                             z.spielt = false;
                             sys::debug_text(&format!("Musik: Pause bei {}", zeit(z.wiedergabe.as_ref().map_or(0, |w| w.sekunde()))));
                         } else {
+                            kern::ton::uebernehmen();
                             z.spielt = true;
                             sys::debug_text(&format!("Musik: weiter bei {}", zeit(z.wiedergabe.as_ref().map_or(0, |w| w.sekunde()))));
                         }
@@ -1361,7 +1653,7 @@ pub fn programm() {
                         sys::debug_text(&format!("Musik: Wiederholen {}", z.wdh));
                         zeichnen(&mut z);
                     }
-                    K_NAECHSTER | K_ZURUECK if n > 0 && z.ton_ok => {
+                    K_NAECHSTER | K_ZURUECK if n > 0 => {
                         let reihe = z.reihe();
                         let i = z.aktuell.unwrap_or(reihe[0]);
                         // zurück: nach 3 s an den Anfang des Titels, sonst voriger
@@ -1380,7 +1672,7 @@ pub fn programm() {
                         starten(&mut z, neu);
                         zeichnen(&mut z);
                     }
-                    k if k >= K_TITEL && ((k - K_TITEL) as usize) < n && z.ton_ok => {
+                    k if k >= K_TITEL && ((k - K_TITEL) as usize) < n => {
                         let i = (k - K_TITEL) as usize;
                         // gemischt: ab dem gewählten Titel neu mischen, damit
                         // danach jeder andere genau einmal kommt
@@ -1394,10 +1686,10 @@ pub fn programm() {
                 }
             }
             6 => {
-                // Wischen über der Liste schiebt sie: nur sie neu zeichnen
-                let s = sys::rollen().1;
-                if s != 0 && z.lauf.schieben(s, z.titel.len() as i32 * ZEILE_H, liste_sicht(LISTE)) {
-                    zeichnen_teil(&mut z, false);
+                if z.titel.is_empty() {
+                    sys::rollen();
+                } else {
+                    mit_titeln(&mut z, |l, lauf| l.mit(lauf, |r, lauf, malen| r.rollen(lauf, malen)));
                 }
             }
             _ => {}
@@ -1406,14 +1698,29 @@ pub fn programm() {
         if z.leser.laeuft() && sys::zeitzaehler().wrapping_sub(liste_seit) >= 15 {
             liste_seit = sys::zeitzaehler();
             let titel = &z.titel;
-            if z.leser.abholen(|i| ohne_endung(&titel[i]).into()) {
-                zeichnen_teil(&mut z, false);
+            let neu = z.leser.abholen(|i| kurz(&titel[i]).into());
+            if !neu.is_empty() {
+                mit_titeln(&mut z, |l, lauf| {
+                    for y in neu.iter().map(|&i| i as i32 * ZEILE_H) {
+                        l.mit(lauf, |r, lauf, malen| r.erneuern(lauf, (y, y + ZEILE_H), malen));
+                    }
+                });
             }
             GELESEN.store(z.leser.gelesen(), Relaxed);
         }
         let tasten = sys::maus(3);
-        z.laut.schritt_mit(tasten);
-        spulen_schritt(&mut z, tasten);
+        // was sich bewegt, in einem Bild
+        let mut bild = ui::Bild::default();
+        z.laut.schritt_mit(&mut bild, tasten);
+        spulen_schritt(&mut z, &mut bild, tasten);
+        if !z.titel.is_empty() {
+            let tasten = haupttasten(&z);
+            klang_schritt(&mut bild, &mut z.klang, z.spielt, &tasten);
+        }
+        if z.spielt {
+            anzeige_zeichnen(&mut z, Some(&mut bild));
+        }
+        drop(bild);
         if let Some(b) = z.lader.abholen() {
             sys::debug_text(&format!("Musik: Cover {}", if b.is_some() { "da" } else { "nicht lesbar" }));
             cover_merken(b.as_ref());
@@ -1424,11 +1731,6 @@ pub fn programm() {
                 kachel_zeichnen(&z);
                 sys::neuzeichnen(2);
             }
-        }
-        if !z.titel.is_empty() {
-            let mut klang = core::mem::take(&mut z.klang);
-            klang_schritt(&mut klang, z.spielt, || tasten_zeichnen(&z));
-            z.klang = klang;
         }
         // Ton nachfüllen
         if z.spielt
@@ -1459,17 +1761,19 @@ pub fn programm() {
                 if kurz {
                     sys::debug_text(&format!("Musik: {} unter 1 s – nicht wiederholt", z.titel[i]));
                 }
-                if let Some(f) = folgt {
-                    starten(&mut z, f);
-                } else {
-                    z.spielt = false;
-                    z.wiedergabe = None;
+                (z.spielt, z.wiedergabe) = (false, None);
+                z.folge = folgt.map(|f| Folge { titel: f, erster: f, rest: 5, umlauf: z.wdh == 1 && !kurz });
+                if folgt.is_none() {
+                    zeichnen(&mut z);
                 }
-                zeichnen(&mut z);
             }
         }
+        // (die Liste kann inzwischen kürzer sein)
+        if let Some(f) = z.folge.take().filter(|f| f.titel.max(f.erster) < z.titel.len()) {
+            weiter(&mut z, f);
+            zeichnen(&mut z);
+        }
         if z.spielt {
-            anzeige_zeichnen(&mut z, true);
             // alle 2 s: Position und tatsächlich ausgegebene Frames (Nachweis)
             let s = SEKUNDE.load(Relaxed);
             if s >= log_s + 2 || s < log_s {
@@ -1667,6 +1971,6 @@ mod tests {
         assert!(w.springen(0) && w.lesen(&mut pcm) == 16_000);
         assert!(super::WavLeser::neu(std::io::Cursor::new(b"RIFF\0\0\0\0WAVX".to_vec())).is_err());
         assert!(super::WavLeser::neu(std::io::Cursor::new(wav(44_100, 2, 24, &[0; 12], false))).is_err());
-        assert!(super::spielbar("Lied.WAV") && super::spielbar("a.mp3") && super::spielbar("a.ogg") && super::spielbar("b.OGA") && !super::spielbar("a.flac"));
+        assert!(super::spielbar("Lied.WAV") && super::spielbar("a.mp3") && super::spielbar("a.ogg") && super::spielbar("b.OGA") && super::spielbar("c.m4a") && super::spielbar("d.AAC") && !super::spielbar("a.flac") && !super::spielbar("mp3"));
     }
 }

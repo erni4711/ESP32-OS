@@ -59,6 +59,13 @@ impl Nvs {
         }
     }
 
+    /// Alle eigenen Einträge löschen (Werkszustand).
+    pub fn alles_loeschen(&self) {
+        // SAFETY: gültiger Handle.
+        let r = unsafe { sys::nvs_erase_all(self.handle) };
+        self.commit(r, "Löschen", "alles");
+    }
+
     fn commit(&self, r: sys::esp_err_t, was: &str, k: &str) {
         // SAFETY: gültiger Handle.
         let r = esp!(r).and_then(|_| unsafe { esp!(sys::nvs_commit(self.handle)) });
@@ -73,7 +80,7 @@ impl Speicher for Nvs {
         let key = c_schluessel(k);
         let mut len = 0usize;
         // SAFETY: Abfrage der Länge (Puffer null), dann Lesen in einen
-        // passend großen Puffer.
+        // passend grossen Puffer.
         unsafe {
             esp!(sys::nvs_get_blob(self.handle, key.as_ptr().cast(), core::ptr::null_mut(), &mut len)).ok()?;
             let mut buf = vec![0u8; len];

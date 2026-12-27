@@ -1,6 +1,6 @@
-/* ESP32-OS (B8): JPEG- und PNG-Bilder in Webseiten über den Dekoder des
+/* ESP32-OS (B8): JPEG-, PNG- und WebP-Bilder in Webseiten über den Dekoder des
  * Systems (kolibri::dekoder, netsurf/src/lib.rs): JPEG am Board über die
- * JPEG-Einheit des P4, progressive JPEGs (B0b) und PNG in Software.
+ * JPEG-Einheit des P4, progressive JPEGs (B0b), PNG und WebP in Software.
  *
  * Aufbau wie NetSurfs jpeg.c: beim Datenende nur die Masse lesen, das Bild
  * selbst dekodiert erst der Bildzwischenspeicher (image_cache), wenn es
@@ -32,6 +32,9 @@
 bool ns_bild_masse(const uint8_t *daten, size_t laenge, uint32_t *breite, uint32_t *hoehe);
 int ns_bild_dekodieren(const uint8_t *daten, size_t laenge, uint8_t *ziel, uint32_t breite, uint32_t hoehe,
 		       size_t zeile, uint32_t teiler, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+
+void ns_bild_fehlte(void); /* c/spaet.c */
+extern bool ns_bild_halb;  /* image_cache.c-Kopie */
 
 #ifndef NS_BILD_MAX_PIXEL
 #define NS_BILD_MAX_PIXEL (4u * 1024u * 1024u)
@@ -74,30 +77,39 @@ static struct bitmap *bild_cache_convert(struct content *c)
 	struct bitmap *bitmap;
 	uint8_t *pixel;
 	int ergebnis;
-	bool opaque;
+	bool opaque, fein;
 
 	daten = content__get_source_data(c, &laenge);
 	if (daten == NULL || !ns_bild_masse(daten, laenge, &w, &h))
 		return NULL;
 	if (w == 0 || h == 0 || (uint64_t)w * h > NS_BILD_MAX_PIXEL)
 		return NULL;
+	/* Kein Platz, auch ohne die Bilder ausserhalb der Sicht (ns_bild_halb):
+	 * lieber halb so fein als gar nicht (ein Foto mit 640×800 Punkten
+	 * braucht sonst 2 MB und noch einmal so viel zum Auspacken) */
 	t = bild_teiler(w, h);
-	bw = (w + t - 1) / t;
-	bh = (h + t - 1) / t;
-	bitmap = guit->bitmap->create(bw, bh, BITMAP_NONE);
-	if (bitmap == NULL)
-		return NULL;
-	pixel = guit->bitmap->get_buffer(bitmap);
-	if (pixel == NULL) {
-		guit->bitmap->destroy(bitmap);
-		return NULL;
-	}
-	ergebnis = ns_bild_dekodieren(daten, laenge, pixel, bw, bh, guit->bitmap->get_rowstride(bitmap), t,
-				      bitmap_layout.r, bitmap_layout.g, bitmap_layout.b, bitmap_layout.a);
-	if (ergebnis < 0) {
+	for (fein = true;; fein = false, t *= 2) {
+		bw = (w + t - 1) / t;
+		bh = (h + t - 1) / t;
+		ergebnis = -3;
+		bitmap = guit->bitmap->create(bw, bh, BITMAP_NONE);
+		if (bitmap != NULL) {
+			pixel = guit->bitmap->get_buffer(bitmap);
+			if (pixel != NULL)
+				ergebnis = ns_bild_dekodieren(daten, laenge, pixel, bw, bh, guit->bitmap->get_rowstride(bitmap),
+							      fein ? t : 0, bitmap_layout.r, bitmap_layout.g, bitmap_layout.b,
+							      bitmap_layout.a);
+			if (ergebnis >= 0)
+				break;
+			guit->bitmap->destroy(bitmap);
+		}
 		NSLOG(netsurf, INFO, "Bild nicht dekodiert (%d): %s", ergebnis,
 		      nsurl_access(llcache_handle_get_url(c->llcache)));
-		guit->bitmap->destroy(bitmap);
+		if (ergebnis == -3 && ns_bild_halb) {
+			if (fein && bw >= 256)
+				continue;
+			ns_bild_fehlte();
+		}
 		return NULL;
 	}
 	/* ergebnis 1: alle Bildpunkte deckend */
@@ -171,9 +183,23 @@ static const content_handler bild_content_handler = {
 	.no_share = false,
 };
 
+/* Die Datei eines Bilds hergeben, Masse und Bitmap bleiben (c/spaet.c) */
+void ns_llcache_quelle_weg(const llcache_handle *h); /* llcache.c-Kopie */
+bool ns_bild_datei_weg(struct content *c);
+bool ns_bild_datei_weg(struct content *c)
+{
+	size_t n;
+	if (c == NULL || c->handler != &bild_content_handler || c->status != CONTENT_STATUS_DONE ||
+	    content__get_source_data(c, &n) == NULL)
+		return false;
+	ns_llcache_quelle_weg(c->llcache);
+	return content__get_source_data(c, &n) == NULL;
+}
+
 /* nsjpeg_init / nspng_init (aus image.c mit WITH_JPEG / WITH_PNG gerufen) */
 static const char *nsjpeg_types[] = { "image/jpeg", "image/jpg", "image/pjpeg" };
 CONTENT_FACTORY_REGISTER_TYPES(nsjpeg, nsjpeg_types, bild_content_handler);
 
-static const char *nspng_types[] = { "image/png", "image/x-png" };
+/* WebP gleich hier; den Typ erkennt NetSurf am Inhalt (mimesniff.c) */
+static const char *nspng_types[] = { "image/png", "image/x-png", "image/webp" };
 CONTENT_FACTORY_REGISTER_TYPES(nspng, nspng_types, bild_content_handler);

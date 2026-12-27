@@ -191,7 +191,14 @@ impl Programm {
                     return Some(0);
                 }
                 let mut k = c.cids.borrow_mut();
-                let m = k.get_or_insert_with(|| c.charset.iter().enumerate().map(|(g, &s)| (s, g as u32)).rev().collect());
+                // (einzeln: `collect` sortiert vorher, das sind 4 KB Code)
+                let m = k.get_or_insert_with(|| {
+                    let mut m = BTreeMap::new();
+                    for (g, &s) in c.charset.iter().enumerate().rev() {
+                        m.insert(s, g as u32);
+                    }
+                    m
+                });
                 m.get(&u16::try_from(cid).ok()?).copied()
             }
             _ => None,
@@ -308,12 +315,14 @@ impl Zug {
 
 // ------------------------------------------------------------ TrueType
 
+/// (Anfang, Länge) einer Tabelle, nie über das Ende der Datei hinaus.
 fn sfnt_tabelle(d: &[u8], tag: &[u8; 4]) -> Option<(usize, usize)> {
     let n = usize::from(u16_an(d, 4)?);
     (0..n.min(64)).find_map(|i| {
         let r = 12 + i * 16;
         (d.get(r..r + 4)? == tag).then(|| Some((u32_an(d, r + 8)? as usize, u32_an(d, r + 12)? as usize)))?
     })
+    .and_then(|(o, l)| Some((o, l.min(d.len().checked_sub(o)?))))
 }
 
 struct TrueType {
@@ -350,7 +359,7 @@ impl TrueType {
             for i in 0..n.min(32) {
                 let r = c + 4 + i * 8;
                 let (Some(p), Some(e), Some(o)) = (u16_an(&d, r), u16_an(&d, r + 2), u32_an(&d, r + 4)) else { break };
-                let o = c + o as usize;
+                let o = c + (o as usize).min(d.len());
                 match (p, e) {
                     (3, 1) | (3, 10) | (0, _) if t.cmap31.is_none() => t.cmap31 = Some(o),
                     (3, 0) => t.cmap30 = Some(o),
@@ -410,7 +419,7 @@ impl TrueType {
                 (0..n.min(100_000)).find_map(|i| {
                     let r = o + 16 + i * 12;
                     let (a, b, g) = (u32_an(d, r)?, u32_an(d, r + 4)?, u32_an(d, r + 8)?);
-                    (c >= a && c <= b).then_some(g + (c - a))
+                    (c >= a && c <= b).then(|| g.wrapping_add(c - a))
                 })
             }
             _ => None,
@@ -419,12 +428,13 @@ impl TrueType {
 
     fn ort(&self, gid: u32) -> Option<(usize, usize)> {
         let d = &self.d;
+        let gid = gid.min(0xFFFF);
         let (a, b) = if self.lang {
             (u32_an(d, self.loca + gid as usize * 4)? as usize, u32_an(d, self.loca + gid as usize * 4 + 4)? as usize)
         } else {
             (usize::from(u16_an(d, self.loca + gid as usize * 2)?) * 2, usize::from(u16_an(d, self.loca + gid as usize * 2 + 2)?) * 2)
         };
-        (b >= a && b <= self.glyf.1).then_some((self.glyf.0 + a, b - a))
+        (b >= a && b <= self.glyf.1).then(|| (self.glyf.0 + a, b - a))
     }
 
     fn glyphe(&self, gid: u32, tiefe: u32, budget: &mut u32) -> Option<Vec<Vec<(f32, f32)>>> {
@@ -669,7 +679,7 @@ fn dict_lesen(d: &[u8]) -> BTreeMap<u16, Vec<f64>> {
                     }
                     i += 1;
                 }
-                ops.push(s.parse().unwrap_or(0.0));
+                ops.push(kern::zahl::lesen(&s).unwrap_or(0.0));
             }
             32..=246 => {
                 ops.push(f64::from(b) - 139.0);
@@ -906,7 +916,13 @@ impl Cff {
         }
         let mut n = self.namen.borrow_mut();
         let m = n.get_or_insert_with(|| {
-            (0..self.charset.len()).filter_map(|g| Some((self.sid_name(self.charset[g])?.to_vec(), g as u32))).collect()
+            let mut m = BTreeMap::new();
+            for (g, &s) in self.charset.iter().enumerate() {
+                if let Some(n) = self.sid_name(s) {
+                    m.insert(n.to_vec(), g as u32);
+                }
+            }
+            m
         });
         m.get(name).copied()
     }
@@ -1277,7 +1293,7 @@ fn suchen(d: &[u8], muster: &[u8], ab: usize) -> Option<usize> {
 }
 
 fn zahl_text(w: &[u8]) -> Option<f64> {
-    std::str::from_utf8(w).ok()?.parse().ok()
+    kern::zahl::lesen(std::str::from_utf8(w).ok()?)
 }
 
 impl Type1 {

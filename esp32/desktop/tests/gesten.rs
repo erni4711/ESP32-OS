@@ -14,6 +14,8 @@ static A: KernAlloc = KernAlloc;
 static KNOPF: AtomicU32 = AtomicU32::new(0);
 static SCROLL: AtomicI32 = AtomicI32::new(0);
 static ZOOM: AtomicU32 = AtomicU32::new(1000);
+/// So oft hat „ziel“ sein Fenster gezeichnet.
+static GEMALT: AtomicU32 = AtomicU32::new(0);
 static SERIELL: Mutex<()> = Mutex::new(());
 /// Zeigt „ziel“ eine Liste mit Bildlauf?
 static LISTE: AtomicBool = AtomicBool::new(false);
@@ -30,6 +32,7 @@ fn ziel() {
                     sys::malen(|z| desktop::ui::z_bildlauf(z, desktop::ui::farben(), (280, 4, 3, 130), 1000, 130, 0));
                 }
                 sys::neuzeichnen(2);
+                GEMALT.fetch_add(1, Ordering::SeqCst);
             }
             3 => KNOPF.store(sys::knopf_id(), Ordering::SeqCst),
             6 => {
@@ -68,16 +71,48 @@ fn ziffern() {
     }
 }
 
+/// Eine Tastatur, die gerade umzeichnet: Der Buchstabe (9) kommt erst nach
+/// 200 ms.
+fn langsam() {
+    sys::finger_selbst();
+    loop {
+        if sys::warte_ereignis_max(5) == 1 {
+            sys::neuzeichnen(1);
+            sys::fenster(639, 300 << 16 | 59, 0x33 << 24 | 0xE6E6E6, 0, Some("Langsam"));
+            sys::neuzeichnen(2);
+        }
+        while let Some(f) = sys::finger_holen() {
+            if f.was == kern::fenster::FingerArt::Zu {
+                std::thread::sleep(Duration::from_millis(200));
+                kern::kern_abschnitt(|| GETIPPT.lock().unwrap().push(9));
+            }
+        }
+    }
+}
+
 fn liste() {
     let _ = kolibri::dialog::datei_dialog(kolibri::dialog::Modus::Oeffnen, "/sys", "", (420, 330), (10, 10));
 }
 
+/// Schwebt, reicht aber bis fast an den unteren Rand (wie die Uhr).
+fn hoch() {
+    loop {
+        if sys::warte_ereignis() == 1 {
+            sys::neuzeichnen(1);
+            sys::fenster(100 << 16 | 299, 2 << 16 | 355, 0x33 << 24 | 0xE6E6E6, 0, Some("Hoch"));
+            sys::neuzeichnen(2);
+        }
+    }
+}
+
 static P: &[ProgrammEintrag] = &[
-    ProgrammEintrag { name: "ziel", heap_kb: 256, stapel_kb: 128, start: ziel },
-    ProgrammEintrag { name: "ziffern", heap_kb: 256, stapel_kb: 128, start: ziffern },
-    ProgrammEintrag { name: "liste", heap_kb: 512, stapel_kb: 128, start: liste },
-    ProgrammEintrag { name: "@icon", heap_kb: 1792, stapel_kb: 128, start: desktop::shell::icon },
-    ProgrammEintrag { name: "info", heap_kb: 256, stapel_kb: 128, start: desktop::shell::info },
+    ProgrammEintrag { name: "hoch", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: hoch },
+    ProgrammEintrag { name: "ziel", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: ziel },
+    ProgrammEintrag { name: "ziffern", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: ziffern },
+    ProgrammEintrag { name: "@tastatur", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: langsam },
+    ProgrammEintrag { name: "liste", heap_kb: 512, bild_kb: 0, stapel_kb: 128, start: liste },
+    ProgrammEintrag { name: "@icon", heap_kb: 1792, bild_kb: 0, stapel_kb: 128, start: desktop::shell::icon },
+    ProgrammEintrag { name: "info", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: desktop::shell::info },
 ];
 
 fn init() -> std::sync::MutexGuard<'static, ()> {
@@ -193,18 +228,157 @@ fn tippen_halten_wischen_zoomen_ziehen() {
     let (x1, y1, _, _) = fenster("Gesten").unwrap();
     assert_eq!((x1 - x0, y1 - y0), (120, 40), "verschoben");
     bild("d7_verschoben");
+    // H6: Das Fenster folgt schon ab dem zweiten Punkt; zittert der Finger beim
+    // Tippen, liegt es danach wieder am alten Platz
+    t += 2000;
+    for (p, soll, was) in [((0, 0), (0, 0), "aufgesetzt"), ((1, 0), (0, 0), "ein Punkt ist Zittern"), ((3, 1), (3, 1), "folgt sofort")] {
+        t += 16;
+        g.schritt(t, AUF(x1 + 60 + p.0, y1 + 20 + p.1));
+        assert_eq!(fenster("Gesten").unwrap(), (x1 + soll.0, y1 + soll.1, w0, h0), "{was}");
+    }
+    folge(&mut g, &mut t, &[(16, LOS)]);
+    assert_eq!(fenster("Gesten").unwrap(), (x1, y1, w0, h0), "war ein Tipp");
+    // Es hängt nicht mehr am Finger: Sein Programm malt gleich wieder
+    let (n, ab) = (GEMALT.load(Ordering::SeqCst), Instant::now());
+    sys::alle_neu_zeichnen();
+    bis(|| GEMALT.load(Ordering::SeqCst) > n, "malt wieder");
+    assert!(ab.elapsed() < Duration::from_millis(500), "malt erst nach {:?}", ab.elapsed());
+    t += 2000;
     // D7: Doppeltipp auf die Titelleiste → maximiert (Arbeitsfläche), nochmal → zurück
     folge(&mut g, &mut t, &[(0, AUF(x1 + 60, y1 + 20)), (60, LOS), (120, AUF(x1 + 60, y1 + 20)), (60, LOS)]);
     bis(|| fenster("Gesten").is_some_and(|f| f.2 == 640), "maximiert");
     bild("d7_maximiert");
     folge(&mut g, &mut t, &[(1000, AUF(200, 20)), (60, LOS), (120, AUF(200, 20)), (60, LOS)]);
     bis(|| fenster("Gesten") == Some((x1, y1, w0, h0)), "wiederhergestellt");
+    // Weit nach links und unten geschoben bleibt neben den Knöpfen und über
+    // der Taskleiste genug Titel, um es zurückzuholen
+    let flaeche = |u| kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.arbeitsflaeche.3 = u));
+    flaeche(311);
+    for ziel in [(-300, 200), (300, 350)] {
+        let (x, y, ..) = fenster("Gesten").unwrap();
+        let von = (x.max(0) + 30, y + 20);
+        assert!(sys::eingabe::kopf_bei(von.0, von.1).is_some(), "Titel nicht zu fassen: {:?}", (x, y));
+        t += 1000;
+        folge(&mut g, &mut t, &[(0, AUF(von.0, von.1)), (30, AUF(von.0 + 20, von.1)), (30, AUF(ziel.0, ziel.1)), (30, LOS)]);
+        let (x, y, ..) = fenster("Gesten").unwrap();
+        assert!(sys::eingabe::kopf_bei(x.max(0) + 50, y + 20).is_some(), "nach {ziel:?} nicht mehr zu fassen: {:?}", (x, y));
+        assert!(y + kern::fenster::mit_welt(|w| w.skin.hoehe) <= 312, "hinter der Taskleiste: {y}");
+    }
+    flaeche(359);
     kern::beende(pid);
 }
 
 /// Z130: Zwei Daumen tippen abwechselnd, der nächste setzt auf, bevor der
 /// vorige weg ist – jeder Tipp zählt, in der Reihenfolge; ebenso zwei Finger
 /// zugleich. Wer zoomt, tippt nicht.
+/// Der zweite von zwei schnellen Tipps trifft nicht das Fenster, das eben
+/// dazwischen aufging.
+#[test]
+fn doppelt_getippt_trifft_kein_neues_fenster() {
+    let _g = init();
+    let mut g = Gesten::default();
+    let mut t = 1000u64;
+    kern::starte_name("ziel").unwrap();
+    bis(|| fenster("Gesten").is_some(), "Fenster");
+    std::thread::sleep(Duration::from_millis(100));
+    KNOPF.store(0, Ordering::SeqCst);
+    let tipp = [(0, AUF(175, 148)), (60, LOS)];
+    folge(&mut g, &mut t, &tipp);
+    bis(|| KNOPF.load(Ordering::SeqCst) == 7 << 8, "erster Tipp");
+    kern::starte_name("ziffern").unwrap();
+    bis(|| fenster("Ziffern").is_some(), "neues Fenster darüber");
+    std::thread::sleep(Duration::from_millis(100));
+    GETIPPT.lock().unwrap().clear();
+    folge(&mut g, &mut t, &tipp);
+    folge(&mut g, &mut t, &tipp);
+    assert!(GETIPPT.lock().unwrap().is_empty(), "schnell hintereinander: nichts");
+    t += 400;
+    folge(&mut g, &mut t, &tipp);
+    bis(|| *GETIPPT.lock().unwrap() == [1], "danach gilt der Tipp");
+    GETIPPT.lock().unwrap().clear();
+}
+
+/// Auch ein Fenster bis zur Taskleiste hat seitlich einen Rand: ein schmaler
+/// Schatten, der unten vor ihr ausläuft.
+#[test]
+fn hohes_fenster_hat_einen_schatten() {
+    let _g = init();
+    kern::starte_name("hoch").unwrap();
+    bis(|| fenster("Hoch") == Some((100, 2, 300, 356)), "Fenster");
+    std::thread::sleep(Duration::from_millis(400));
+    let (w, _, px) = sys::foto();
+    let hell = |x: u32, y: u32| (px[(y * w as u32 + x) as usize] & 0xFFFFFF).to_be_bytes().iter().map(|&b| u32::from(b)).sum::<u32>();
+    let grund = hell(500, 180);
+    assert!(hell(401, 180) + 15 < grund && hell(98, 180) + 15 < grund, "{} {} {grund}", hell(401, 180), hell(98, 180));
+    assert_eq!((hell(410, 180), hell(250, 359)), (grund, grund), "schmal, und unten keiner");
+}
+
+/// Ein Tipp überholt den Buchstaben davor nicht, auch wenn die Tastatur noch
+/// zeichnet; wartet sie zu lange, gilt er trotzdem.
+#[test]
+fn tipp_wartet_auf_die_tastatur() {
+    let _g = init();
+    kern::starte_name("ziffern").unwrap();
+    bis(|| fenster("Ziffern").is_some(), "Fenster");
+    kern::starte_name("@tastatur").unwrap();
+    bis(|| fenster("Langsam").is_some(), "Tastatur");
+    std::thread::sleep(Duration::from_millis(100));
+    GETIPPT.lock().unwrap().clear();
+    let (mut g, mut t) = (Gesten::default(), 1000u64);
+    let taste = [(100, AUF(300, 330)), (40, LOS)];
+    for (dt, p) in taste.into_iter().chain([(60, AUF(165, 148)), (40, LOS)]) {
+        t += dt;
+        g.schritt(t, p);
+    }
+    let bilder = |g: &mut Gesten, t: &mut u64, n: usize| {
+        let ab = Instant::now();
+        while GETIPPT.lock().unwrap().len() < n && ab.elapsed() < Duration::from_secs(5) {
+            *t += 16;
+            g.schritt(*t, LOS);
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        core::mem::take(&mut *GETIPPT.lock().unwrap())
+    };
+    assert_eq!(bilder(&mut g, &mut t, 2), [9, 1], "erst der Buchstabe");
+    // drei Buchstaben auf einmal (600 ms): So lange wartet kein Tipp
+    for (dt, p) in [taste, taste, taste].into_iter().flatten().chain([(60, AUF(165, 148)), (40, LOS)]) {
+        t += dt;
+        g.schritt(t, p);
+    }
+    let v = bilder(&mut g, &mut t, 4);
+    assert!(v.contains(&1) && v[3] == 9, "{v:?}");
+    // zwei Tipps warten, der erste traf keinen Knopf und ist noch gedrückt:
+    // Der zweite zählt trotzdem
+    for (dt, p) in taste.into_iter().chain([(60, AUF(300, 200)), (40, LOS)]) {
+        t += dt;
+        g.schritt(t, p);
+    }
+    std::thread::sleep(Duration::from_millis(160));
+    for (dt, p) in [(60, AUF(165, 148)), (40, LOS)] {
+        t += dt;
+        g.schritt(t, p);
+    }
+    assert_eq!(bilder(&mut g, &mut t, 2), [9, 1], "beide Tipps");
+    // der Buchstabe schliesst das Fenster unter dem Tipp (Eingabetaste im
+    // Dialog): Er trifft nicht das dahinter
+    let pid = kern::starte_name("ziel").unwrap();
+    bis(|| fenster("Gesten").is_some(), "Fenster davor");
+    std::thread::sleep(Duration::from_millis(100));
+    for (dt, p) in taste.into_iter().chain([(60, AUF(165, 148)), (40, LOS)]) {
+        t += dt;
+        g.schritt(t, p);
+    }
+    kern::beende(pid);
+    bis(|| fenster("Gesten").is_none(), "Fenster davor zu");
+    assert_eq!(bilder(&mut g, &mut t, 1), [9]);
+    for _ in 0..40 {
+        t += 16;
+        g.schritt(t, LOS);
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    assert!(GETIPPT.lock().unwrap().is_empty(), "dahinter kommt nichts an");
+}
+
 #[test]
 fn zwei_finger_tippen_nacheinander() {
     let _g = init();
@@ -264,6 +438,19 @@ fn wischen_blaettert_liste_und_kontextmenue() {
     kern::datei::einhaengen("/sys", &dir);
     let pid = kern::starte_name("liste").unwrap();
     bis(|| fenster("Open file").is_some(), "Dateidialog");
+    // zu ihm gehört ein Programm: Verkleinern gibt es nur dort. (Die Knöpfe
+    // kommen erst, wenn der Rahmen steht; geprüft wird ohne die Welt in der
+    // Hand, sonst sperrt ein Fehler hier alle anderen aus)
+    let kreuze = || {
+        kern::kern_abschnitt(|| {
+            kern::fenster::mit_welt(|w| {
+                let d = w.slots.iter().flatten().filter_map(|s| s.fenster.as_ref()).find(|f| f.titel == "Open file");
+                d.map_or(0, |d| d.knoepfe.iter().filter(|k| k.system).count())
+            })
+        })
+    };
+    bis(|| kreuze() > 0, "Kreuz");
+    assert_eq!(kreuze(), 1, "nur das Kreuz");
     bild("d5_liste_vorher");
     let mut g = Gesten::default();
     let mut t = 50_000u64;
@@ -398,7 +585,8 @@ fn ausrollen_nach_dem_wischen() {
     LISTE.store(false, Ordering::SeqCst);
 }
 
-/// Z81: Ein Knopf leuchtet, solange der Finger liegt, und kurz danach; beim
+/// Z81: Ein Knopf leuchtet, solange der Finger liegt; beim Loslassen klingt er
+/// gleich sichtbar aus (das ist die Antwort, bis die neue Seite steht). Beim
 /// Wischen nicht.
 #[test]
 fn knopf_leuchtet_beim_druecken() {
@@ -429,12 +617,13 @@ fn knopf_leuchtet_beim_druecken() {
     assert_eq!(punkt(probe), ruhig, "beim Wischen aus");
     t += 16;
     g.schritt(t, LOS);
-    // Tipp: leuchtet nach und geht von selbst aus
+    // Tipp: klingt gleich ab und geht von selbst aus
     t += 300;
     g.schritt(t, AUF(knopf.0, knopf.1));
     t += 40;
     g.schritt(t, LOS);
-    assert_eq!(punkt(probe), gedrueckt, "leuchtet nach");
-    std::thread::sleep(Duration::from_millis(130));
+    let danach = punkt(probe);
+    assert!(danach != gedrueckt && danach != ruhig, "das Loslassen ist gleich zu sehen, der Knopf leuchtet noch nach");
+    std::thread::sleep(Duration::from_millis(250));
     assert_eq!(punkt(probe), ruhig, "danach aus");
 }

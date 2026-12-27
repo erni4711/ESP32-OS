@@ -154,6 +154,10 @@ fn knopf(id: u32) -> (i32, i32) {
 /// Eintrag `i` des offenen Kontextmenüs (zweites Fenster des Programms, ohne
 /// Titel).
 fn kontext_eintrag(i: u32) -> (i32, i32) {
+    kontextmenue()[i as usize]
+}
+
+fn kontextmenue() -> Vec<(i32, i32)> {
     let pids: Vec<u32> = kern::liste().iter().filter(|p| p.name == "rss" && !p.endet).map(|p| p.pid).collect();
     kern::kern_abschnitt(|| {
         kern::fenster::mit_welt(|w| {
@@ -163,7 +167,8 @@ fn kontext_eintrag(i: u32) -> (i32, i32) {
                 .filter(|z| pids.contains(&z.pid))
                 .filter_map(|z| z.fenster.as_ref())
                 .filter(|fe| fe.titel.is_empty())
-                .find_map(|fe| fe.knoepfe.iter().find(|k| k.id == 10 + i && !k.system).map(|k| (fe.x + k.x + k.w / 2, fe.y + k.y + k.h / 2)))
+                .map(|fe| (10..).map_while(|id| fe.knoepfe.iter().find(|k| k.id == id && !k.system)).map(|k| (fe.x + k.x + k.w / 2, fe.y + k.y + k.h / 2)).collect::<Vec<_>>())
+                .find(|k| !k.is_empty())
                 .expect("Kontextmenü")
         })
     })
@@ -189,6 +194,30 @@ fn nachrichten_per_touch() {
     kern::starte_name("@start").unwrap();
     std::thread::sleep(Duration::from_millis(2500));
     let mut f = Finger { g: Gesten::default(), t: 1000 };
+
+    // Gleich nach dem Einschalten startet das WLAN noch: auch da „WLAN
+    // einrichten“; ist es verbunden, laden die Meldungen von selbst
+    OHNE_NETZ.store(true, Relaxed);
+    kern::starte_name("rss").unwrap();
+    bis(|| offen("News") && !rss::meldung().is_empty() && desktop::ui::knopf_mitte("rss", rss::K_WLAN).is_some(), "WLAN startet noch");
+    assert!(desktop::ui::knopf_mitte("rss", rss::K_LADEN).is_none(), "nichts, was ohne WLAN nicht hilft");
+    let netz = kern::wlan::Netz { ssid: "Zuhause".into(), rssi: -48, kanal: 6, sicherheit: kern::wlan::Sicherheit::Wpa2, ax: false };
+    assert!(kern::wlan::treiber_setzen(Box::new(kern::wlan::Simulation::neu(vec![(netz, "geheim123".into())]))));
+    let verbinden = |was: &str| {
+        OHNE_NETZ.store(false, Relaxed);
+        kern::wlan::verbinden("Zuhause", "geheim123", false).unwrap();
+        let t0 = Instant::now();
+        bis(
+            || {
+                let _ = kern::wlan::wache(t0.elapsed().as_millis() as u64);
+                rss::zuletzt().starts_with("Feed 0, Meldungen 12,")
+            },
+            was,
+        );
+    };
+    verbinden("beim ersten Verbinden geladen");
+    kern::zwangsbeenden(kern::liste().iter().find(|p| p.name == "rss").unwrap().pid, 2000);
+    bis(|| !offen("News"), "Fenster zu");
 
     // Startmenü → Nachrichten (RSS)
     f.tippen((40, 340));
@@ -228,29 +257,31 @@ fn nachrichten_per_touch() {
     // noch einmal
     f.tippen(knopf(rss::K_REITER + 1));
     bis(|| rss::zuletzt().starts_with("Feed 1, Meldungen 0,"), "SRF gewählt");
-    bis(|| rss::meldung().contains("HTTP 404"), "Fehler angezeigt");
+    bis(|| rss::meldung().contains("no longer at this address"), "Fehler angezeigt");
     foto("z59_fehler");
     // die Meldung folgt der Sprache, ohne dass neu geladen wird
     desktop::konfig::sprache_setzen(kern::sprache::Sprache::Deutsch);
-    bis(|| rss::meldung() == "Feed nicht erreichbar (HTTP 404)", "Meldung auf Deutsch");
+    bis(|| rss::meldung() == "Den Feed gibt es unter dieser Adresse nicht mehr.", "Meldung auf Deutsch");
     desktop::konfig::sprache_setzen(kern::sprache::Sprache::Englisch);
-    bis(|| rss::meldung() == "Feed not available (HTTP 404)", "Meldung wieder auf Englisch");
+    bis(|| rss::meldung() == "The feed is no longer at this address.", "Meldung wieder auf Englisch");
     let vorher = VERSUCHE_SRF.load(Relaxed);
     f.tippen(knopf(rss::K_LADEN));
-    bis(|| VERSUCHE_SRF.load(Relaxed) == vorher + 1 && rss::meldung().contains("HTTP 404"), "noch einmal versucht");
+    bis(|| VERSUCHE_SRF.load(Relaxed) == vorher + 1 && rss::meldung().contains("no longer at this address"), "noch einmal versucht");
 
-    // offenen Reiter antippen → Menü; „Abbrechen“ ändert nichts
+    // offenen Reiter antippen → Menü ohne „Abbrechen“; daneben tippen
+    // schliesst es und ändert nichts
     f.tippen(knopf(rss::K_REITER + 1));
     std::thread::sleep(Duration::from_millis(500));
-    f.tippen(kontext_eintrag(2));
+    assert_eq!(kontextmenue().len(), 2, "Neu laden, Feed entfernen");
+    f.tippen((60, 300));
     std::thread::sleep(Duration::from_millis(300));
-    assert!(rss::zuletzt().starts_with("Feed 1,") && rss::meldung().contains("HTTP 404"), "{}", rss::zuletzt());
+    assert!(rss::zuletzt().starts_with("Feed 1,") && rss::meldung().contains("no longer at this address"), "{}", rss::zuletzt());
     // dasselbe Menü über „…“ → „Feed entfernen“
     f.tippen(knopf(rss::K_MEHR));
     std::thread::sleep(Duration::from_millis(500));
     foto("z59_reitermenue");
     f.tippen(kontext_eintrag(1));
-    bis(|| ini(&wurzel).contains("rss=Tagesschau=https://www.tagesschau.de/xml/rss2/;heise=https://www.heise.de/rss/heise-atom.xml"), "SRF entfernt");
+    bis(|| ini(&wurzel).contains("rss=Tagesschau=https://www.tagesschau.de/infoservices/alle-meldungen-100~rss2.xml;heise=https://www.heise.de/rss/heise-atom.xml"), "SRF entfernt");
 
     // „+“: Adresse und Name über die Bildschirmtastatur
     f.tippen(knopf(rss::K_NEU));
@@ -281,8 +312,7 @@ fn nachrichten_per_touch() {
     // Z124: ohne WLAN führt ein Knopf zu den Einstellungen; ist es da, laden
     // die Meldungen von selbst
     OHNE_NETZ.store(true, Relaxed);
-    let netz = kern::wlan::Netz { ssid: "Zuhause".into(), rssi: -48, kanal: 6, sicherheit: kern::wlan::Sicherheit::Wpa2, ax: false };
-    assert!(kern::wlan::treiber_setzen(Box::new(kern::wlan::Simulation::neu(vec![(netz, "geheim123".into())]))));
+    kern::wlan::trennen();
     desktop::konfig::rss_setzen("Tagesschau=https://www.tagesschau.de/xml/rss2/");
     kern::starte_name("rss").unwrap();
     bis(|| offen("News") && rss::zuletzt().starts_with("Feed 0, Meldungen 0,") && !rss::meldung().is_empty(), "ohne WLAN");
@@ -292,16 +322,14 @@ fn nachrichten_per_touch() {
     bis(|| kern::liste().iter().any(|p| p.name == "einstellungen"), "Einstellungen offen");
     std::thread::sleep(Duration::from_millis(500));
     kern::zwangsbeenden(kern::liste().iter().find(|p| p.name == "einstellungen").unwrap().pid, 2000);
-    OHNE_NETZ.store(false, Relaxed);
-    kern::wlan::verbinden("Zuhause", "geheim123", false).unwrap();
-    let t0 = Instant::now();
-    bis(
-        || {
-            let _ = kern::wlan::wache(t0.elapsed().as_millis() as u64);
-            rss::zuletzt().starts_with("Feed 0, Meldungen 12,")
-        },
-        "nach dem Verbinden geladen",
-    );
+    verbinden("nach dem Verbinden geladen");
+    // Netz da, der Feed antwortet nicht: ein Satz statt des Kürzels vom Netzteil
+    OHNE_NETZ.store(true, Relaxed);
+    kern::zwangsbeenden(kern::liste().iter().find(|p| p.name == "rss").unwrap().pid, 2000);
+    bis(|| !offen("News"), "Fenster zu");
+    kern::starte_name("rss").unwrap();
+    bis(|| rss::meldung() == "The feed doesn't answer. Try again later.", "verständliche Meldung");
+    foto("z_nachrichten_antwortet_nicht");
     assert!(kern::neue_abstuerze().is_empty());
 }
 

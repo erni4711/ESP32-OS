@@ -188,4 +188,30 @@ fn dunkles_design_per_touch() {
     assert!(offen("Open file") && !kern::dunkel::AN.load(Relaxed), "umgeschaltet, während eine Frage offen ist");
     f.tippen(knopf("Open file", 1));
     bis(|| kern::dunkel::AN.load(Relaxed), "nach der Antwort dunkel");
+
+    // Von Hand umgeschaltet (Schnelleinstellungen), während ein Programm auf
+    // die Antwort wartet: Sein Fenster bleibt bis dahin ganz hell, nicht hell
+    // mit dunkler Titelleiste
+    use desktop::einstellungen::{WERKSZUSTAND, oeffnen};
+    use desktop::konfig::{Design, design_setzen};
+    let _ = design_setzen(Design::Hell);
+    bis(|| !kern::dunkel::AN.load(Relaxed), "hell");
+    assert!(oeffnen("system") > 0);
+    std::thread::sleep(Duration::from_millis(900));
+    f.tippen(desktop::ui::knopf_holen("einstellungen", WERKSZUSTAND).expect("Gerät zurücksetzen"));
+    bis(|| offen("Erase this device?"), "Rückfrage");
+    std::thread::sleep(Duration::from_millis(600));
+    let leiste = || {
+        let (bw, _, px) = sys::foto();
+        let y = knopf("Settings", 1).1 as usize;
+        (200..350).map(|x| px[y * bw + x] >> 8 & 255).sum::<u32>() / 150
+    };
+    let hell = leiste();
+    let _ = design_setzen(Design::Dunkel);
+    bis(|| kern::dunkel::AN.load(Relaxed), "dunkel");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(helligkeit("Erase this device?") < 110, "die Frage ist dunkel");
+    assert!(leiste().abs_diff(hell) < 12, "Titelleiste {} statt {hell} über einem hellen Fenster", leiste());
+    f.tippen(knopf("Erase this device?", 1));
+    bis(|| leiste() < 90 && helligkeit("Settings") < 110, "nach der Antwort alles dunkel");
 }

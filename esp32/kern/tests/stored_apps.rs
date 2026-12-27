@@ -587,7 +587,7 @@ fn exercise() {
             let tid = kern::eigene_tid().unwrap();
             kern::fenster::mit_welt(|world| {
                 let slot = world.slot_von(tid).unwrap();
-                let buffer = &world.slots[slot].as_ref().unwrap().fenster.as_ref().unwrap().buf;
+                let buffer = world.slots[slot].as_ref().unwrap().fenster.as_ref().unwrap().bild();
                 check(buffer.px[40 * buffer.w + 30] == 0xf800, "RGB565 red pixel");
                 check(buffer.px[40 * buffer.w + 31] == 0x07e0, "RGB565 green pixel");
                 check(buffer.px[41 * buffer.w + 30] == 0x001f, "RGB565 blue pixel");
@@ -612,7 +612,7 @@ fn exercise() {
             let tid = kern::eigene_tid().unwrap();
             kern::fenster::mit_welt(|world| {
                 let slot = world.slot_von(tid).unwrap();
-                let buffer = &world.slots[slot].as_ref().unwrap().fenster.as_ref().unwrap().buf;
+                let buffer = world.slots[slot].as_ref().unwrap().fenster.as_ref().unwrap().bild();
                 check(buffer.px[10 * buffer.w + 10] == kern::grafik::zu565(0xffffff), "visible icon pixel drawn");
                 check(buffer.px[10 * buffer.w + 17] == 0, "icon pixel outside clip is untouched");
             });
@@ -845,13 +845,13 @@ fn exhaust_process() {
 }
 
 static PROGRAMS: &[ProgrammEintrag] = &[
-    ProgrammEintrag { name: "test", heap_kb: 512, stapel_kb: 64, start: exercise },
-    ProgrammEintrag { name: "builtin", heap_kb: 64, stapel_kb: 64, start: builtin },
-    ProgrammEintrag { name: "storage-reclaim", heap_kb: 64, stapel_kb: 64, start: reclaim_storage },
-    ProgrammEintrag { name: "storage-holder", heap_kb: 64, stapel_kb: 64, start: hold_storage },
-    ProgrammEintrag { name: "status-crash", heap_kb: 64, stapel_kb: 64, start: crash_process },
-    ProgrammEintrag { name: "status-oom", heap_kb: 64, stapel_kb: 64, start: exhaust_process },
-    ProgrammEintrag { name: "socket-observer", heap_kb: 64, stapel_kb: 64, start: observe_foreign_socket },
+    ProgrammEintrag { name: "test", heap_kb: 512, bild_kb: 0, stapel_kb: 64, start: exercise },
+    ProgrammEintrag { name: "builtin", heap_kb: 64, bild_kb: 0, stapel_kb: 64, start: builtin },
+    ProgrammEintrag { name: "storage-reclaim", heap_kb: 64, bild_kb: 0, stapel_kb: 64, start: reclaim_storage },
+    ProgrammEintrag { name: "storage-holder", heap_kb: 64, bild_kb: 0, stapel_kb: 64, start: hold_storage },
+    ProgrammEintrag { name: "status-crash", heap_kb: 64, bild_kb: 0, stapel_kb: 64, start: crash_process },
+    ProgrammEintrag { name: "status-oom", heap_kb: 64, bild_kb: 0, stapel_kb: 64, start: exhaust_process },
+    ProgrammEintrag { name: "socket-observer", heap_kb: 64, bild_kb: 0, stapel_kb: 64, start: observe_foreign_socket },
 ];
 
 #[test]

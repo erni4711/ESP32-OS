@@ -76,7 +76,7 @@ fn kopf() -> (i32, i32) {
 
 #[test]
 fn schlange_tippen_wischen_pause() {
-    let wurzel = std::env::temp_dir().join("esp32os_schlange_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_schlange_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\nlanguage=de\n").unwrap();
@@ -96,7 +96,10 @@ fn schlange_tippen_wischen_pause() {
     let (kx, ky) = kopf();
     // Tipp rechts vor den Kopf: es geht geradeaus los
     tippen(&mut g, &mut t, feld_mitte(kx + 5, ky));
+    // (der erste Schritt wartet nicht: So sieht man den Tipp sofort)
+    let ab = std::time::Instant::now();
     bis(|| zuletzt().contains("Laeuft") && kopf().0 > kx, "läuft nach rechts");
+    assert!(ab.elapsed() < Duration::from_millis(120), "Der erste Schritt kam erst nach {:?}", ab.elapsed());
     // Wisch nach oben (unten auf dem Feld, weg vom Kopf): biegt nach oben ab
     wischen(&mut g, &mut t, feld_mitte(18, 10), 0, -1);
     bis(|| kopf().1 < ky, "nach oben");
@@ -105,6 +108,16 @@ fn schlange_tippen_wischen_pause() {
     tippen(&mut g, &mut t, feld_mitte((x_oben - 4).max(0), kopf().1));
     bis(|| kopf().0 < x_oben, "nach links");
     let y_links = kopf().1;
+    // Vom Satz „Wischen oder tippen zum Start“ (Reihe 2 oder 10) bleibt nichts
+    // stehen: dasselbe Bild wie nach dem Zeichnen des ganzen Fensters unten
+    let reihen = || {
+        let (w, _, px) = sys::foto();
+        [1, 2, 9, 10].map(|r| {
+            let ((x0, y), (x1, _)) = (feld_mitte(3, r), feld_mitte(20, r));
+            (-9..9).flat_map(|d| px[((AY + y + d) as usize * w + (AX + x0) as usize)..][..(x1 - x0) as usize].to_vec()).collect::<Vec<u32>>()
+        })
+    };
+    let ohne_satz = reihen();
     // Pause: der Kopf bleibt stehen
     knopf(&mut g, &mut t, K_PAUSE);
     bis(|| zuletzt().contains("Pause"), "Pause");
@@ -113,6 +126,9 @@ fn schlange_tippen_wischen_pause() {
     assert_eq!(kopf(), stand, "steht in der Pause");
     bis(|| knoepfe("schlange", K_PAUSE).len() == 2, "„Weiter“ auf der Karte");
     knopf(&mut g, &mut t, K_PAUSE);
+    bis(|| zuletzt().contains("Laeuft"), "weiter");
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(ohne_satz == reihen(), "Rest des Satzes auf dem Feld");
     // weiter nach links bis an den Rand → vorbei
     bis(|| zuletzt().contains("Vorbei"), "Rand links");
     assert_eq!(kopf(), (0, y_links), "am linken Rand: {}", zuletzt());

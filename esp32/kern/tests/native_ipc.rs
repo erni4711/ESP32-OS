@@ -77,8 +77,8 @@ fn client() {
 }
 
 static PROGRAMS: &[ProgrammEintrag] = &[
-    ProgrammEintrag { name: "ipc-server", heap_kb: 128, stapel_kb: 64, start: server },
-    ProgrammEintrag { name: "ipc-client", heap_kb: 128, stapel_kb: 64, start: client },
+    ProgrammEintrag { name: "ipc-server", heap_kb: 128, bild_kb: 0, stapel_kb: 64, start: server },
+    ProgrammEintrag { name: "ipc-client", heap_kb: 128, bild_kb: 0, stapel_kb: 64, start: client },
 ];
 
 #[test]

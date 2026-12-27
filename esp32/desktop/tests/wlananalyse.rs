@@ -7,7 +7,7 @@ use desktop::wlananalyse::{K_AUTO, K_REITER, bester_kanal, zuletzt};
 use kern::wlan::{Netz, Sicherheit, Simulation, Treiber};
 use kern::{KernAlloc, sys};
 use std::path::Path;
-use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 #[global_allocator]
@@ -29,6 +29,11 @@ struct Finger {
 /// Signal des verbundenen Netzes (Test-Treiber).
 static SIGNAL: AtomicI32 = AtomicI32::new(-50);
 
+/// So lange dauert eine Suche (ms).
+static DAUER: AtomicI32 = AtomicI32::new(0);
+/// Die Suche überhört das eigene Netz.
+static UEBERHOERT: AtomicBool = AtomicBool::new(false);
+
 /// Simulation, deren Signal der Test bestimmt.
 struct MitSignal(Simulation);
 
@@ -39,7 +44,10 @@ impl Treiber for MitSignal {
         z
     }
     fn suchen(&self) -> Result<Vec<Netz>, i32> {
-        self.0.suchen()
+        std::thread::sleep(Duration::from_millis(DAUER.load(Relaxed) as u64));
+        let mut n = self.0.suchen()?;
+        n.retain(|n| !UEBERHOERT.load(Relaxed) || n.ssid == "Nachbar");
+        Ok(n)
     }
     fn verbinden(&self, ssid: &str, passwort: &str) -> Result<(), i32> {
         self.0.verbinden(ssid, passwort)
@@ -106,8 +114,8 @@ impl Finger {
 
 /// Punkt der Karte auf dem Bildschirm (Arbeitsbereich: Rand 5, Kopf 48).
 fn karte(x: i32, y: i32) -> (i32, i32) {
-    use desktop::wlananalyse::{FX, FY};
-    (FX + 5 + desktop::wlankarte::FLAECHE.0 + x, FY + 48 + desktop::wlankarte::FLAECHE.1 + y)
+    use desktop::{breites_fenster, wlananalyse::FY, wlankarte::flaeche};
+    (breites_fenster().0 + 5 + flaeche().0 + x, FY + 48 + flaeche().1 + y)
 }
 
 fn foto(name: &str) {
@@ -128,7 +136,7 @@ fn wert(feld: &str) -> String {
 
 #[test]
 fn wlananalyse_per_touch() {
-    let wurzel = std::env::temp_dir().join("esp32os_wlananalyse_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_wlananalyse_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\nlanguage=de\n").unwrap();
@@ -190,6 +198,20 @@ fn wlananalyse_per_touch() {
     assert_eq!(wert("Suchen"), s, "angehalten: keine weitere Suche");
     f.tippen(K_AUTO);
     bis(|| wert("Auto") == "an" && wert("Suchen") != s, "wieder an: sucht sofort", 10);
+    // Am Gerät dauert eine Suche Sekunden: So lange bleibt alles bedienbar
+    f.tippen(K_AUTO);
+    bis(|| wert("Auto") == "aus", "Auto-Suche aus", 5);
+    let s = wert("Suchen");
+    DAUER.store(4000, Relaxed);
+    f.tippen(K_AUTO);
+    bis(|| wert("Auto") == "an", "sucht", 5);
+    for r in [0, 1, 2] {
+        f.tippen(reiter(r));
+        bis(|| wert("Reiter") == r.to_string(), "Reiter während der Suche", 2);
+    }
+    assert_eq!(wert("Suchen"), s, "die Reiter wechselten während der Suche");
+    DAUER.store(0, Relaxed);
+    bis(|| wert("Suchen") != s, "Ergebnis kommt nach", 10);
 
     // Z88 Karte: Wände ziehen, antippen misst, „Zurück“ und „Neu“
     use desktop::wlankarte::{K_NEU, K_ZURUECK};
@@ -211,6 +233,22 @@ fn wlananalyse_per_touch() {
     });
     kern::wlan::verbinden("Zuhause", "geheim", false).unwrap();
     bis(|| kern::wlan::zustand().verbunden, "verbunden", 10);
+    // Das Farbfeld bleibt auch in der Ecke auf der runden Karte
+    let ecke = || {
+        std::thread::sleep(Duration::from_millis(300));
+        let (w, _, px) = sys::foto();
+        let (x, y) = karte(0, 0);
+        let g = |v: i32| kern::mass::punkte(v) as usize;
+        [(7, 1), (5, 2), (1, 7), (12, 12)].map(|(i, j)| px[g(y + j) * w + g(x + i)])
+    };
+    let leer = ecke();
+    SIGNAL.store(-42, Relaxed);
+    f.ort(karte(24, 24));
+    bis(|| ist(1, 0), "in der Ecke gemessen", 20);
+    let voll = ecke();
+    assert!(voll[..3] == leer[..3] && voll[3] != leer[3], "Farbe neben der Karte: {leer:X?} {voll:X?}");
+    f.tippen(K_ZURUECK);
+    bis(|| ist(0, 0), "Ecke wieder leer", 5);
     for (i, (von, nach)) in [((20, 20), (540, 22)), ((540, 20), (541, 150)), ((300, 20), (300, 110)), ((20, 22), (21, 150)), ((20, 150), (540, 150))].into_iter().enumerate() {
         f.ziehen(karte(von.0, von.1), karte(nach.0, nach.1));
         bis(|| ist(0, i as u32 + 1), "Wand", 20);
@@ -240,4 +278,30 @@ fn wlananalyse_per_touch() {
     std::thread::sleep(Duration::from_millis(1500));
     f.tippen(reiter(3));
     bis(|| ist(5, 5), "gespeicherte Karte", 5);
+    // Lange, krumme Wände: Die Datei wird nie länger, als die Karte liest –
+    // der Rest wäre mit der nächsten Änderung weg
+    kern::liste().iter().filter(|p| p.name == "wlananalyse").for_each(|p| {
+        kern::beende(p.pid);
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let wand: String = (0..145).map(|i| format!(" {} {}", 100 + i * 3, 100 + i % 7)).collect();
+    std::fs::write(&datei, (0..26).map(|_| format!("w{wand}\n")).collect::<String>()).unwrap();
+    kern::starte_name("wlananalyse").unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    f.tippen(reiter(3));
+    bis(|| ist(0, 26), "lange Karte", 5);
+    let vorher = std::fs::read_to_string(&datei).unwrap();
+    f.ziehen(karte(20, 20), karte(540, 22));
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(std::fs::read_to_string(&datei).unwrap(), vorher, "voll: bleibt, wie sie ist");
+    f.tippen(K_ZURUECK);
+    bis(|| ist(0, 25), "eine Wand weg", 5);
+    f.ziehen(karte(20, 20), karte(540, 22));
+    bis(|| ist(0, 26), "Platz für eine", 5);
+    let text = std::fs::read_to_string(&datei).unwrap();
+    assert_eq!(text.lines().filter(|z| **z == format!("w{wand}")).count(), 25);
+    // Das Netz, mit dem das Gerät verbunden ist, gibt es sicher
+    UEBERHOERT.store(true, Relaxed);
+    f.tippen(reiter(0));
+    bis(|| wert("Netze") == "2", "das eigene Netz steht dabei", 10);
 }

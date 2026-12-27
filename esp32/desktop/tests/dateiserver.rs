@@ -106,19 +106,20 @@ fn dateien_ueber_wlan() {
     dateiserver::TEST_PORT.store(u32::from(port), Relaxed);
     let mut f = Finger { g: Gesten::default(), t: 1000 };
 
-    // Start → Mehr Programme → Netzwerk... → Dateien über WLAN
+    // Start → Netzwerk → Dateien über WLAN
     f.tippen((40, 340));
     std::thread::sleep(Duration::from_millis(500));
-    f.tippen(desktop::shell::menue_eintrag_mitte("@mehr").expect("Mehr"));
-    std::thread::sleep(Duration::from_millis(600));
-    f.tippen(desktop::shell::menue_eintrag_mitte_in("mehr", "@netz").expect("Netzwerk"));
-    std::thread::sleep(Duration::from_millis(600));
+    for (ordner, eintrag) in desktop::shell::ordner_weg("netz") {
+        f.tippen(desktop::shell::menue_eintrag_mitte_in(ordner, eintrag).expect(eintrag));
+        std::thread::sleep(Duration::from_millis(600));
+    }
     f.tippen(desktop::shell::menue_eintrag_mitte_in("netz", "dateiserver").expect("dateiserver"));
     bis(|| !dateiserver::schluessel().is_empty(), "Server läuft");
     let k = dateiserver::schluessel();
     // ohne WLAN: Weg zu den Einstellungen statt einer leeren Adresse
     bis(|| desktop::ui::knopf_mitte("dateiserver", dateiserver::K_WLAN).is_some(), "„WLAN einrichten“");
     assert!(desktop::ui::knopf_mitte("dateiserver", dateiserver::QR_KNOPF).is_none(), "keine Adresse, kein QR-Knopf");
+    assert!(desktop::ui::knopf_mitte("dateiserver", dateiserver::K_STOPP).is_none(), "nichts zu beenden");
     foto("z61_server");
     // mit WLAN: Adresse und QR-Code
     dateiserver::TEST_IP.store(u32::from(std::net::Ipv4Addr::new(192, 168, 1, 50)), Relaxed);
@@ -224,6 +225,13 @@ fn dateien_ueber_wlan() {
     for n in ["klein.txt", "klein2.txt", "klein3.txt", lang] {
         let _ = std::fs::remove_file(sd.join(n));
     }
+    // Namen, die auf der Karte nicht gehen: angepasst statt abgelehnt
+    assert_eq!(http(port, format!("PUT /{k}/u?d=&n=Warum%3F.txt HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc").as_bytes()).0, 200);
+    assert_eq!(http(port, format!("PUT /{k}/u?d=&n={}.txt HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc", "y".repeat(200)).as_bytes()).0, 200);
+    for n in ["Warum_.txt".to_string(), format!("{}.txt", "y".repeat(116))] {
+        assert_eq!(std::fs::read(sd.join(&n)).expect(&n), b"abc");
+        let _ = std::fs::remove_file(sd.join(n));
+    }
     sys::minimieren(3, pid);
     bis(|| !kern::liste().iter().any(|p| p.name == "@notify" && !p.endet), "Mitteilung weg");
 
@@ -233,6 +241,8 @@ fn dateien_ueber_wlan() {
     assert_eq!(get(port, &format!("/{k}/f?p=../sys/settings/geheim.txt")).0, 400);
     assert_eq!(get(port, &format!("/{k}/?d=..")).0, 400);
     assert_eq!(get(port, &format!("/{k}/f?p=Musik")).0, 404, "Ordner ist keine Datei");
+    let weg = get(port, &format!("/{k}/f?p=geloescht.mp3"));
+    assert_eq!((weg.0, String::from_utf8_lossy(&weg.2).as_ref()), (404, "Not found"), "gelöschte Datei: ein Satz statt einer leeren Seite");
     let mut a = format!("PUT /{k}/u?d=../sys&n=x.txt HTTP/1.1\r\nContent-Length: 1\r\n\r\nx").into_bytes();
     assert_eq!(http(port, &a).0, 400);
     a = format!("PUT /{k}/u?d=Musik&n=x.txt HTTP/1.1\r\n\r\n").into_bytes();
@@ -240,20 +250,20 @@ fn dateien_ueber_wlan() {
 
     // Beenden: Server aus, Port zu
     // Knopf suchen (während eines Neuzeichnens ist die Liste kurz leer)
-    let knopf = || {
+    let knopf = |id: u32| {
         kern::kern_abschnitt(|| {
             kern::fenster::mit_welt(|w| {
                 let fe = w
                     .fenster_liste()
                     .into_iter()
                     .filter_map(|f| w.slots[f.slot].as_ref().and_then(|z| z.fenster.as_ref()))
-                    .find(|fe| fe.titel == "Files over Wi-Fi")?;
-                let k = fe.knoepfe.iter().find(|k| k.id == 2)?;
+                    .find(|fe| fe.titel == "Wi-Fi files")?;
+                let k = fe.knoepfe.iter().find(|k| k.id == id)?;
                 Some((fe.x + k.x + k.w / 2, fe.y + k.y + k.h / 2))
             })
         })
     };
-    bis(|| knopf().is_some(), "Knopf Beenden");
+    bis(|| knopf(dateiserver::K_STOPP).is_some(), "Knopf Beenden");
 
     // Z70: Der QR-Code im Bild entspricht Modul für Modul der Adresse;
     // „Gross zeigen“ zeigt statt seiner die Adresse gross
@@ -264,7 +274,7 @@ fn dateien_ueber_wlan() {
                     .fenster_liste()
                     .into_iter()
                     .filter_map(|f| w.slots[f.slot].as_ref().and_then(|z| z.fenster.as_ref()))
-                    .find(|fe| fe.titel == "Files over Wi-Fi")?;
+                    .find(|fe| fe.titel == "Wi-Fi files")?;
                 fe.knoepfe.iter().find(|k| k.id == dateiserver::QR_KNOPF)?;
                 let k = fe.knoepfe.iter().find(|k| k.id == 2)?;
                 Some((fe.x + k.x - dateiserver::stopp_lage().0, fe.y + k.y - dateiserver::stopp_lage().1))
@@ -344,19 +354,28 @@ fn dateien_ueber_wlan() {
     f.tippen((ox + qx + qw / 2, oy + qy + qh / 2));
     std::thread::sleep(Duration::from_millis(400));
     qr_pruefen("zurück");
-    // WLAN weg: wieder die leere Seite, „Beenden“ gibt es auch dort
+    // eine leere Verbindung auf Vorrat (Browser) hält die nächste Anfrage
+    // nicht lange auf
+    let leer = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let t = Instant::now();
+    assert_ne!(get(port, "/").0, 0);
+    assert!(t.elapsed() < Duration::from_secs(5), "leere Verbindung bremst: {:?}", t.elapsed());
+    drop(leer);
+
+    // WLAN weg: wieder die leere Seite, dort beendet das Kreuz
     dateiserver::TEST_IP.store(0, Relaxed);
     bis(|| desktop::ui::knopf_mitte("dateiserver", dateiserver::K_WLAN).is_some(), "WLAN weg");
 
-    let (bx, by) = knopf().expect("Beenden");
+    let (bx, by) = knopf(1).expect("Kreuz");
     // Review Z61: eine Gegenstelle, die den Kopf nur tröpfeln lässt, hält
-    // „Beenden“ nicht auf (Server steckt mitten in der Anfrage)
+    // das Beenden nicht auf (Server steckt mitten in der Anfrage)
     let mut troepfeln = TcpStream::connect(("127.0.0.1", port)).unwrap();
     troepfeln.write_all(b"GET /").unwrap();
     std::thread::sleep(Duration::from_millis(400));
     let t0 = std::time::Instant::now();
     f.tippen((bx, by));
-    bis(|| dateiserver::schluessel().is_empty() && !sys::fenster_liste().iter().any(|w| w.titel == "Files over Wi-Fi"), "beendet");
+    bis(|| dateiserver::schluessel().is_empty() && !sys::fenster_liste().iter().any(|w| w.titel == "Wi-Fi files"), "beendet");
     std::thread::sleep(Duration::from_millis(500));
     assert!(t0.elapsed() < Duration::from_secs(3), "Beenden trotz offener Anfrage: {:?}", t0.elapsed());
     assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "Port zu");

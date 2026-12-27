@@ -13,7 +13,8 @@
  *   Beenden gespeichert). Cookies in der Datei „Cookies“.
  * - Knopf „Liste“: schreibt eine Seite mit grossen, antippbaren Einträgen
  *   – Lesezeichen und Verlauf (neueste zuerst, höchstens 100) – und
- *   öffnet sie.
+ *   öffnet sie. Ihre Knöpfe zum Löschen sind Links auf „about:liste-…“,
+ *   die ns_eigene_adresse vor dem Laden abfängt.
  */
 #include <errno.h>
 #include <stdbool.h>
@@ -31,6 +32,8 @@
 #include "utils/log.h"
 #include "utils/nsoption.h"
 #include "utils/nsurl.h"
+#include "utils/url.h"
+#include "utils/utf8.h"
 #include "netsurf/browser_window.h"
 
 #include "aussehen.h"
@@ -38,8 +41,15 @@
 #include "netsurf/url_db.h"
 #include "netsurf/cookie_db.h"
 #include "content/hlcache.h"
+#include "content/urldb.h"
+#include "content/fetchers/about/private.h"
 #include "desktop/browser_private.h"
 #include "desktop/hotlist.h"
+
+#include "meldung.h"
+
+/* c/eingabe.c */
+nserror ns_eingabe_zu_url(const char *text, struct nsurl **url);
 
 #ifdef ESP_PLATFORM
 #include "esp_log.h"
@@ -54,8 +64,13 @@
 static char ordner[200];
 static bool bereit;
 
+int64_t ns_ortszeit(int64_t utc); /* src/lib.rs */
+void ns_ohne_js_lesen(void);     /* c/ohne_js.c */
+void ns_ohne_js_vergessen(void);
+
 /* gui.c-Kopie: Beschriftung des Knopfs „Merken“ */
 void ns_merken_knopf_neu(void);
+bool ns_liste_ist(const char *adresse);
 
 static bool deutsch(void)
 {
@@ -168,7 +183,7 @@ static bool ganz_geschrieben(const char *neu)
 	return c == '\n';
 }
 
-static void ersetzen(const char *ziel)
+bool ns_datei_ersetzen(const char *ziel)
 {
 	char neu[280];
 	struct stat st;
@@ -176,11 +191,13 @@ static void ersetzen(const char *ziel)
 	if (stat(neu, &st) != 0 || st.st_size == 0 || !ganz_geschrieben(neu)) {
 		MELDEN("%s nicht ersetzt (Speicher voll oder unvollständig)", ziel);
 		remove(neu);
-		return;
+		return false;
 	}
 	remove(ziel);
-	if (rename(neu, ziel) != 0)
-		MELDEN("%s nicht ersetzt (errno %d)", ziel, errno);
+	if (rename(neu, ziel) == 0)
+		return true;
+	MELDEN("%s nicht ersetzt (errno %d)", ziel, errno);
+	return false;
 }
 
 static void wiederherstellen(const char *ziel)
@@ -198,6 +215,36 @@ static void wiederherstellen(const char *ziel)
 		/* beim Schreiben unterbrochen: halbe Datei weg */
 		remove(neu);
 	}
+}
+
+/* Kleine Textdatei im Datenordner (c/ohne_js.c): zum Lesen öffnen (NULL:
+ * gibt es nicht) bzw. ganz neu schreiben; ohne Text ist sie weg */
+FILE *ns_daten_lesen(const char *name)
+{
+	char p[256];
+	if (!pfad(p, sizeof p, name))
+		return NULL;
+	wiederherstellen(p);
+	return fopen(p, "rb");
+}
+
+void ns_daten_schreiben(const char *name, const char *text)
+{
+	char p[256], neu[280];
+	FILE *f;
+	if (!pfad(p, sizeof p, name))
+		return;
+	if (text[0] == '\0') {
+		remove(p);
+		return;
+	}
+	neu_pfad(neu, sizeof neu, p);
+	f = fopen(neu, "wb");
+	if (f == NULL)
+		return;
+	fputs(text, f);
+	fclose(f);
+	ns_datei_ersetzen(p);
 }
 
 /* Test (Z24): Beenden ohne Speichern wie nach einem Absturz */
@@ -226,12 +273,35 @@ void ns_daten_optionen(void)
 		nsoption_set_charp(cookie_file, strdup(p));
 		nsoption_set_charp(cookie_jar, strdup(p));
 	}
+	ns_ohne_js_lesen();
+}
+
+static nserror lz_ordner_rein(void *ctx, const char *title)
+{
+	(void)ctx;
+	(void)title;
+	return NSERROR_OK;
+}
+
+static nserror lz_ordner_raus(void *ctx)
+{
+	(void)ctx;
+	return NSERROR_OK;
+}
+
+/* nur das erste Lesezeichen */
+static nserror lz_erstes(void *ctx, struct nsurl *url, const char *title)
+{
+	(void)title;
+	*(nsurl **)ctx = nsurl_ref(url);
+	return NSERROR_UNKNOWN;
 }
 
 /* Nach netsurf_init: Adress-Datenbank laden, Lesezeichen anlegen */
 void ns_daten_start(void)
 {
 	char p[256];
+	bool da = false;
 	struct stat st;
 	nserror e;
 	if (pfad(p, sizeof p, "Adressen"))
@@ -239,9 +309,11 @@ void ns_daten_start(void)
 	if (pfad(p, sizeof p, "Adressen") && stat(p, &st) == 0)
 		urldb_load(p);
 	if (pfad(p, sizeof p, "Lesezeichen")) {
-		if (stat(p, &st) != 0) {
-			/* erste Benutzung: leere Liste (sonst legt NetSurf seine
-			 * Beispiel-Lesezeichen an) */
+		wiederherstellen(p);
+		/* (eine leere Datei ergäbe NetSurfs Beispiele) */
+		da = stat(p, &st) == 0 && st.st_size > 0;
+		if (!da) {
+			/* erste Benutzung: leere Liste */
 			FILE *f = fopen(p, "w");
 			if (f != NULL) {
 				fputs("<html><head><title>Lesezeichen</title></head><body>\n<ul>\n</ul>\n</body></html>\n", f);
@@ -253,6 +325,15 @@ void ns_daten_start(void)
 		e = hotlist_init(NULL, NULL);
 	}
 	bereit = e == NSERROR_OK;
+	/* Ohne Datei legt NetSurf Lesezeichen auf seine eigenen Seiten an */
+	for (int i = 0; bereit && !da && i < 8; i++) {
+		nsurl *u = NULL;
+		hotlist_iterate(&u, lz_ordner_rein, lz_erstes, lz_ordner_raus);
+		if (u == NULL)
+			break;
+		hotlist_remove_url(u);
+		nsurl_unref(u);
+	}
 	MELDEN("Datenordner %s, Lesezeichen %s (%d)", ordner[0] ? ordner : "(keiner)", bereit ? "bereit" : "FEHLER", (int)e);
 }
 
@@ -263,7 +344,7 @@ static void adressen_speichern(void)
 		return;
 	neu_pfad(neu, sizeof neu, p);
 	if (urldb_save(neu) == NSERROR_OK)
-		ersetzen(p);
+		ns_datei_ersetzen(p);
 	else
 		remove(neu);
 }
@@ -281,7 +362,7 @@ static void cookies_speichern(void)
 	}
 	neu_pfad(neu, sizeof neu, p);
 	urldb_save_cookies(neu);
-	ersetzen(p);
+	ns_datei_ersetzen(p);
 }
 
 void ns_cookies_speichern(void)
@@ -311,8 +392,11 @@ void ns_daten_zwischenspeichern(void)
 }
 
 /* Beim Beenden (gui_quit der gui.c-Kopie) */
+void ns_downloads_ende(void); /* c/download.c */
+
 void ns_daten_ende(void)
 {
+	ns_downloads_ende();
 	if (!test_ohne_speichern())
 		adressen_speichern();
 	if (bereit) {
@@ -321,11 +405,17 @@ void ns_daten_ende(void)
 	}
 }
 
-/* Adresse der angezeigten bzw. ladenden Seite */
-static nsurl *seite(struct browser_window *bw)
+/* Adresse der angezeigten bzw. ladenden Seite; steht dort ein Fehler, die
+ * Adresse, zu der er gehört */
+nsurl *ns_js_adresse(const struct browser_window *bw); /* c/js_quickjs.c */
+
+nsurl *ns_seite_adresse(struct browser_window *bw)
 {
-	struct hlcache_handle *h = bw->current_content != NULL ? bw->current_content : bw->loading_content;
-	return h != NULL ? hlcache_handle_get_url(h) : NULL;
+	if (bw->internal_nav && bw->loading_parameters.url != NULL)
+		return bw->loading_parameters.url;
+	if (bw->current_content != NULL)
+		return ns_js_adresse(bw);
+	return bw->loading_content != NULL ? hlcache_handle_get_url(bw->loading_content) : NULL;
 }
 
 /* Nur echte Seiten kommen in Lesezeichen und Liste */
@@ -338,7 +428,7 @@ static bool merkbar(nsurl *u)
 /* Ist die gezeigte Seite gemerkt? (Stern in der Werkzeugleiste) */
 bool ns_gemerkt(struct browser_window *bw)
 {
-	nsurl *u = bw != NULL ? seite(bw) : NULL;
+	nsurl *u = bw != NULL ? ns_seite_adresse(bw) : NULL;
 	return bereit && u != NULL && merkbar(u) && hotlist_has_url(u);
 }
 
@@ -346,39 +436,183 @@ bool ns_gemerkt(struct browser_window *bw)
 void ns_lesezeichen_umschalten(struct browser_window *bw)
 {
 	nsurl *u;
-	if (!bereit || bw == NULL || (u = seite(bw)) == NULL || !merkbar(u)) {
+	if (bw == NULL)
+		return;
+	if (!bereit || (u = ns_seite_adresse(bw)) == NULL || !merkbar(u)) {
 		MELDEN("Merken: nicht möglich (bereit %d)", bereit);
+		ns_meldung_nicht(bw->window, deutsch() ? "Diese Seite lässt sich nicht merken" : "This page cannot be bookmarked");
 		return;
 	}
 	if (hotlist_has_url(u)) {
 		hotlist_remove_url(u);
 		MELDEN("Lesezeichen entfernt: %s", nsurl_access(u));
+		ns_meldung_kurz(bw->window, deutsch() ? "Lesezeichen entfernt" : "Bookmark removed");
 	} else {
 		nserror e = hotlist_add_url(u);
 		MELDEN("Lesezeichen gemerkt: %s (%d)", nsurl_access(u), (int)e);
+		if (e == NSERROR_OK)
+			ns_meldung_kurz(bw->window, deutsch() ? "Lesezeichen gespeichert" : "Bookmark saved");
+		else
+			ns_meldung_nicht(bw->window, deutsch() ? "Lesezeichen nicht gespeichert" : "Bookmark not saved");
 	}
 	ns_merken_knopf_neu();
 }
 
+/* n Byte von `s` als Text einer Seite; `aus` nimmt die Stücke */
+static void als_html(void (*aus)(void *pw, const char *s, size_t n), void *pw, const char *s, size_t n)
+{
+	while (n > 0) {
+		size_t k = 0;
+		while (k < n && strchr("<>&\"", s[k]) == NULL)
+			k++;
+		if (k > 0)
+			aus(pw, s, k);
+		if (k < n) {
+			const char *e = s[k] == '<' ? "&lt;" : s[k] == '>' ? "&gt;" : s[k] == '&' ? "&amp;" : "&quot;";
+			aus(pw, e, strlen(e));
+			k++;
+		}
+		s += k;
+		n -= k;
+	}
+}
+
+/* --------------------------------------------------- Startseite */
+
+/* So viele Lesezeichen stehen dort (zwei Reihen im kleinen Fenster), ihre
+ * Titel höchstens so lang (Zeichen) */
+#define START_LZ 6
+#define START_TITEL 22
+
+struct start {
+	struct fetch_about_context *ctx;
+	bool aus; /* abgebrochen */
+	unsigned n;
+};
+
+static void start_stueck(void *pw, const char *s, size_t n)
+{
+	struct start *z = pw;
+	if (!z->aus)
+		z->aus = fetch_about_senddata(z->ctx, (const uint8_t *)s, n) != NSERROR_OK;
+}
+
+static void start_text(struct start *z, const char *s)
+{
+	start_stueck(z, s, strlen(s));
+}
+
+static void start_knopf(struct start *z, const char *adresse, const char *titel)
+{
+	size_t l = strlen(titel), n = 0;
+	for (unsigned i = 0; i < START_TITEL && n < l; i++)
+		n = utf8_next(titel, l, n);
+	start_text(z, "<a href=\"");
+	als_html(start_stueck, z, adresse, strlen(adresse));
+	start_text(z, "\">");
+	als_html(start_stueck, z, titel, n);
+	start_text(z, n < l ? "…</a>\n" : "</a>\n");
+}
+
+static nserror start_lz(void *ctx, struct nsurl *url, const char *title)
+{
+	struct start *z = ctx;
+	if (z->n++ < START_LZ)
+		start_knopf(z, nsurl_access(url), title != NULL && title[0] != '\0' ? title : nsurl_access(url));
+	return NSERROR_OK;
+}
+
+/* about.c-Kopie: about:welcome. Passt in jedes Fenster ohne zu rollen. */
+bool ns_startseite_senden(struct fetch_about_context *ctx);
+bool ns_startseite_senden(struct fetch_about_context *ctx)
+{
+	struct start z = { ctx, false, 0 };
+	bool de = deutsch();
+	fetch_about_set_http_code(ctx, 200);
+	/* (nach jedem neuen Lesezeichen eine andere) */
+	if (fetch_about_send_header(ctx, "Content-Type: text/html; charset=utf-8") || fetch_about_send_header(ctx, "Cache-Control: no-cache"))
+		return false;
+	start_text(&z, "<!DOCTYPE html>\n<html><head><title>");
+	start_text(&z, de ? "Startseite" : "Home");
+	start_text(&z,
+		   "</title><style>\n"
+		   "body { margin: 0; padding-top: 11vh; background: #f3f6fb; font-family: sans-serif; color: #101624; text-align: center; }\n"
+		   "input.feld { width: 56%; font-size: 1.1em; padding: 10px 16px; border: 1px solid #c9d1de; border-radius: 21px; background: white; }\n"
+		   "input.knopf { margin-left: 6px; font-size: 1.1em; padding: 10px 22px; border: 1px solid #1364e0; border-radius: 21px; background: #1364e0; color: white; font-weight: bold; }\n"
+		   "p { color: #4c5464; font-size: 0.85em; margin: 10px 0 12px 0; }\n"
+		   "a { display: inline-block; margin: 3px 4px; padding: 10px 16px; background: white; border: 1px solid #dbe1eb; border-radius: 12px; color: #1364e0; text-decoration: none; }\n"
+		   "@media (prefers-color-scheme: dark) {\n"
+		   "body { background: #121a2a; color: #f4f6fa; }\n"
+		   "input.feld { background: #1c2638; border-color: #3a4861; color: #f4f6fa; }\n"
+		   "p { color: #b4bccb; }\n"
+		   "a { background: #1c2638; border-color: #2d394f; color: #8fb9ff; }\n"
+		   "}\n"
+		   "</style></head><body>\n"
+		   "<form action=\"about:welcome\"><input class=\"feld\" type=\"text\" name=\"q\"><input class=\"knopf\" type=\"submit\" value=\"");
+	start_text(&z, de ? "Suchen" : "Search");
+	start_text(&z, "\"></form>\n<p>");
+	start_text(&z, de ? "Adresse eingeben oder mit DuckDuckGo suchen" : "Enter an address or search with DuckDuckGo");
+	start_text(&z, "</p>\n<div>");
+	if (bereit)
+		hotlist_iterate(&z, lz_ordner_rein, start_lz, lz_ordner_raus);
+	if (z.n == 0) {
+		start_knopf(&z, de ? "https://de.wikipedia.org/" : "https://en.wikipedia.org/", "Wikipedia");
+		start_knopf(&z, "https://lite.duckduckgo.com/lite/", "DuckDuckGo Lite");
+		start_knopf(&z, de ? "https://www.srf.ch/" : "https://www.bbc.com/news", de ? "SRF" : "BBC News");
+	}
+	start_text(&z, "</div>\n");
+	if (z.n == 0)
+		start_text(&z, de ? "<p>Hier stehen später deine Lesezeichen (Stern oben).</p>\n" : "<p>Your bookmarks will appear here (star above).</p>\n");
+	start_text(&z, "</body></html>\n");
+	if (!z.aus)
+		fetch_about_send_finished(ctx);
+	return !z.aus;
+}
+
+/* Suchfeld der Startseite: wie die Adressleiste. `q` ist der Text, wie ihn
+ * das Formular verschickt. */
+static void start_suche(struct browser_window *bw, const char *q)
+{
+	char *t = strdup(q), *klar = NULL;
+	nsurl *u;
+	if (t == NULL)
+		return;
+	for (char *c = t; *c != '\0'; c++)
+		if (*c == '+')
+			*c = ' ';
+	if (url_unescape(t, 0, NULL, &klar) == NSERROR_OK && ns_eingabe_zu_url(klar, &u) == NSERROR_OK) {
+		browser_window_navigate(bw, u, NULL, BW_NAVIGATE_HISTORY, NULL, NULL, NULL);
+		nsurl_unref(u);
+	}
+	free(klar);
+	free(t);
+}
+
 /* --------------------------------------------------- Seite „Liste“ */
+
+static void in_datei(void *pw, const char *s, size_t n)
+{
+	fwrite(s, 1, n, pw);
+}
 
 static void html_text(FILE *f, const char *s)
 {
-	for (; s != NULL && *s; s++) {
-		switch (*s) {
-		case '<': fputs("&lt;", f); break;
-		case '>': fputs("&gt;", f); break;
-		case '&': fputs("&amp;", f); break;
-		case '"': fputs("&quot;", f); break;
-		default: fputc(*s, f); break;
-		}
-	}
+	als_html(in_datei, f, s, strlen(s));
+}
+
+/* Knopf rechts, der etwas löscht oder fragt */
+static void knopf(FILE *f, const char *art, const char *ziel, const char *text)
+{
+	fprintf(f, "<a class=\"%s\" href=\"about:liste-", art);
+	html_text(f, ziel);
+	fprintf(f, "\">%s</a>\n", text);
 }
 
 static void eintrag(FILE *f, nsurl *u, const char *titel, const char *zusatz)
 {
 	lwc_string *host = nsurl_get_component(u, NSURL_HOST);
-	fputs("<a class=\"e\" href=\"", f);
+	/* Lesezeichen haben daneben einen Knopf */
+	fprintf(f, "<a class=\"e%s\" href=\"", zusatz == NULL ? " l" : "");
 	html_text(f, nsurl_access(u));
 	fputs("\">", f);
 	html_text(f, titel != NULL && titel[0] != '\0' ? titel : nsurl_access(u));
@@ -399,24 +633,14 @@ struct liste_ctx {
 	unsigned n;
 };
 
-static nserror lz_ordner_rein(void *ctx, const char *title)
-{
-	(void)ctx;
-	(void)title;
-	return NSERROR_OK;
-}
-
 static nserror lz_adresse(void *ctx, struct nsurl *url, const char *title)
 {
 	struct liste_ctx *l = ctx;
+	char ziel[2100];
+	snprintf(ziel, sizeof ziel, "weg?%s", nsurl_access(url));
+	knopf(l->f, "k m", ziel, deutsch() ? "Entfernen" : "Remove");
 	eintrag(l->f, url, title, NULL);
 	l->n++;
-	return NSERROR_OK;
-}
-
-static nserror lz_ordner_raus(void *ctx)
-{
-	(void)ctx;
 	return NSERROR_OK;
 }
 
@@ -464,6 +688,9 @@ static int neueste_zuerst(const void *a, const void *b)
 	return x->zuletzt < y->zuletzt ? 1 : x->zuletzt > y->zuletzt ? -1 : 0;
 }
 
+/* Fragt die Liste gerade, ob der Verlauf weg soll? */
+static bool fragt;
+
 /* Liste schreiben; Pfad der Datei in `datei` */
 static bool liste_schreiben(char *datei, size_t n)
 {
@@ -480,18 +707,28 @@ static bool liste_schreiben(char *datei, size_t n)
 	fputs(de ? "Lesezeichen und Verlauf" : "Bookmarks and history", f);
 	/* Farben der Oberfläche (hell oder dunkel) */
 	fputs("</title><style>\n", f);
-	fputs(ns_dunkel() ? "body { background: #121a2a; color: #f4f6fa; }\n"
-			    "a.e { background: #1c2638; border-color: #2d394f; color: #8fb9ff; }\n"
-			    "span.u, p.leer { color: #b4bccb; }\n"
-			  : "body { background: #f3f6fb; color: #101624; }\n"
-			    "a.e { background: white; border-color: #dbe1eb; color: #1364e0; }\n"
-			    "span.u, p.leer { color: #4c5464; }\n",
+	fputs("body { background: #f3f6fb; color: #101624; }\n"
+	      "a.e, a.k { background: white; border-color: #dbe1eb; color: #1364e0; }\n"
+	      "a.k { color: #c0262d; }\n"
+	      "span.u, p.leer { color: #4c5464; }\n"
+	      "@media (prefers-color-scheme: dark) {\n"
+	      "body { background: #121a2a; color: #f4f6fa; }\n"
+	      "a.e, a.k { background: #1c2638; border-color: #2d394f; color: #8fb9ff; }\n"
+	      "a.k { color: #ff9a94; }\n"
+	      "span.u, p.leer { color: #b4bccb; }\n"
+	      "}\n",
 	      f);
 	fputs("body { margin: 0; padding: 0 14px 14px 14px; font-family: sans-serif; }\n"
 	      "h1 { margin: 14px 0 0 0; font-size: 1.5em; }\n"
-	      "h2 { margin: 16px 0 6px 0; font-size: 1.1em; }\n"
+	      "h2 { margin: 6px 0 0 0; padding: 12px 0; font-size: 1.1em; }\n"
 	      "a.e { display: block; margin: 6px 0; padding: 9px 14px; border-width: 1px; border-style: solid; border-radius: 12px; "
 	      "text-decoration: none; font-weight: bold; }\n"
+	      "a.l { margin: 0 122px 6px 0; }\n"
+	      "a.k { float: right; width: 84px; margin: 0 0 0 8px; padding: 12px 14px; border-width: 1px; border-style: solid; "
+	      "border-radius: 12px; text-align: center; text-decoration: none; }\n"
+	      "a.m { margin-top: 6px; }\n"
+	      "a.nein { color: inherit; }\n"
+	      "p.frage { margin: 0; padding: 13px 0; }\n"
 	      "span.u { display: block; font-size: 0.85em; font-weight: normal; }\n"
 	      "p.leer { margin: 6px 0; }\n"
 	      "</style></head><body>\n<h1>",
@@ -510,18 +747,28 @@ static bool liste_schreiben(char *datei, size_t n)
 			 : "None yet. The star in the toolbar saves the page you are viewing.", f);
 		fputs("</p>\n", f);
 	}
+	besuche = calloc(MAX_SAMMELN, sizeof *besuche);
+	n_besuche = 0;
+	if (besuche != NULL)
+		urldb_iterate_entries(besuch_sammeln);
+	if (n_besuche != 0 && !fragt)
+		knopf(f, "k", "frage", de ? "Löschen" : "Clear");
 	fputs("<h2>", f);
 	fputs(de ? "Verlauf" : "History", f);
 	fputs("</h2>\n", f);
-	besuche = calloc(MAX_SAMMELN, sizeof *besuche);
-	n_besuche = 0;
+	if (n_besuche != 0 && fragt) {
+		knopf(f, "k", "leeren", de ? "Löschen" : "Clear");
+		knopf(f, "k nein", "nein", de ? "Abbrechen" : "Cancel");
+		fputs(de ? "<p class=\"frage\">Den ganzen Verlauf löschen?</p>\n" : "<p class=\"frage\">Clear the whole history?</p>\n", f);
+	}
 	if (besuche != NULL) {
-		urldb_iterate_entries(besuch_sammeln);
 		qsort(besuche, n_besuche, sizeof *besuche, neueste_zuerst);
 		for (i = 0; i < n_besuche; i++) {
 			if (i < MAX_VERLAUF) {
 				char wann[32];
-				struct tm *t = localtime(&besuche[i].zuletzt);
+				/* die Systemuhr geht nach UTC, die Zone kennt der Kern */
+				time_t ort = (time_t)ns_ortszeit(besuche[i].zuletzt);
+				struct tm *t = gmtime(&ort);
 				if (t != NULL)
 					strftime(wann, sizeof wann, "%d.%m.%Y %H:%M", t);
 				else
@@ -545,6 +792,14 @@ static bool liste_schreiben(char *datei, size_t n)
 	return true;
 }
 
+/* Adresse der Liste, sobald es sie gibt */
+static char liste_adresse[300];
+
+bool ns_liste_ist(const char *adresse)
+{
+	return liste_adresse[0] != '\0' && strcmp(adresse, liste_adresse) == 0;
+}
+
 /* Knopf „Liste“: Liste schreiben und öffnen */
 void ns_liste_oeffnen(struct browser_window *bw)
 {
@@ -553,6 +808,7 @@ void ns_liste_oeffnen(struct browser_window *bw)
 	if (bw == NULL)
 		return;
 	adressen_speichern();
+	fragt = false;
 	if (!liste_schreiben(datei, sizeof datei)) {
 		NSLOG(netsurf, WARNING, "Liste nicht geschrieben (kein Datenordner)");
 		return;
@@ -563,9 +819,57 @@ void ns_liste_oeffnen(struct browser_window *bw)
 		if (*c == '\\')
 			*c = '/';
 	if (nsurl_create(adresse, &u) == NSERROR_OK) {
+		snprintf(liste_adresse, sizeof liste_adresse, "%s", nsurl_access(u));
 		browser_window_navigate(bw, u, NULL, BW_NAVIGATE_HISTORY, NULL, NULL, NULL);
 		nsurl_unref(u);
 	}
+}
+
+static bool vergessen(struct nsurl *url, const struct url_data *d)
+{
+	if (d->visits != 0)
+		urldb_reset_url_visit_data(url);
+	return true;
+}
+
+/* browser_window.c-Kopie: Adressen, die nichts laden, sondern etwas tun (die
+ * Knöpfe der Liste, das Suchfeld der Startseite). Sie gelten nur von dort:
+ * Ein Link auf einer fremden Seite soll nichts löschen und keine Dateien
+ * öffnen. */
+bool ns_eigene_adresse(struct browser_window *bw, struct nsurl *url);
+bool ns_eigene_adresse(struct browser_window *bw, struct nsurl *url)
+{
+	const char *a = nsurl_access(url);
+	char datei[256];
+	nsurl *da, *u;
+	if (strncmp(a, "about:", 6) != 0)
+		return false;
+	while (bw->parent != NULL)
+		bw = bw->parent;
+	da = ns_seite_adresse(bw);
+	if (strncmp(a, "about:welcome?q=", 16) == 0) {
+		if (da != NULL && strncmp(nsurl_access(da), "about:welcome", 13) == 0)
+			start_suche(bw, a + 16);
+		return true;
+	}
+	if (strncmp(a, "about:liste-", 12) != 0)
+		return false;
+	a += 12;
+	if (da == NULL || !ns_liste_ist(nsurl_access(da)))
+		return true;
+	if (strncmp(a, "weg?", 4) == 0 && nsurl_create(a + 4, &u) == NSERROR_OK) {
+		hotlist_remove_url(u);
+		nsurl_unref(u);
+		ns_merken_knopf_neu();
+	} else if (strcmp(a, "leeren") == 0) {
+		urldb_iterate_entries(vergessen);
+		adressen_speichern();
+		ns_ohne_js_vergessen();
+	}
+	fragt = strcmp(a, "frage") == 0;
+	if (liste_schreiben(datei, sizeof datei))
+		ns_an_ort_neu(bw->window);
+	return true;
 }
 
 /* Für die Tests */

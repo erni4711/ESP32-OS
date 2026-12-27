@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Please check the *Limitations* in the README first; some features are already planned (for example standby, battery gauge and camera for 1.1).
+        Please have a look at *New in 1.4* and *Limitations* in the README first: your idea may already be there, or the hardware may not allow it.
         You can write in English or German.
   - type: textarea
     id: problem

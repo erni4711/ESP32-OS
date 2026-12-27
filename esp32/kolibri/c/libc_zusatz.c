@@ -41,6 +41,8 @@ void __stdcall kos_con_get_cursor_pos(int*, int*);
 void __stdcall kos_con_set_cursor_pos(int, int);
 int __stdcall kos_con_get_input(char*, int);
 int __stdcall kos_konsole_da(void);
+void __stdcall kos_konsole_ende(void);
+int __stdcall kos_gleiche_datei(const char*, const char*);
 
 static int __cdecl kos_con_printf(const char* fmt, ...)
 {
@@ -518,6 +520,11 @@ int kos_rename(const char* alt, const char* neu)
     if (!sn || (la == ln && strncmp(alt, neu, la) == 0)) {
         return f70(10, 0, 0, (void*)(sn ? sn + 1 : neu), alt, NULL) == 0 ? 0 : -1;
     }
+    /* (derselbe Ordner unter anderem Namen: Kopieren und Löschen träfe die
+     * eine Datei, die es gibt) */
+    if (kos_gleiche_datei(alt, neu)) {
+        return 0;
+    }
     uint8_t info[40];
     if (f70(5, 0, 0, info, alt, NULL) != 0) {
         return -1;
@@ -537,6 +544,7 @@ int kos_rename(const char* alt, const char* neu)
 void kos_exit(int status)
 {
     (void)status;
+    kos_konsole_ende();
     ksys_regs_t r = { (uint32_t)-1 };
     kos_syscall(&r);
     for (;;) {

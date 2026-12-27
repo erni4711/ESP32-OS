@@ -11,6 +11,9 @@ use kern::{KernAlloc, sys};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod massstab;
+use massstab::Foto;
+
 #[global_allocator]
 static A: KernAlloc = KernAlloc;
 
@@ -45,12 +48,11 @@ impl Finger {
     }
 }
 
-fn foto(name: &str) -> Vec<u32> {
+fn foto(name: &str) -> Foto {
     std::thread::sleep(Duration::from_millis(250));
-    let (w, h, px) = sys::foto();
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
-    desktop::bild_schreiben(&dir.join(format!("{name}.png")), &spatz::image::encode_png(w, h, &px));
-    px
+    let f = Foto::jetzt();
+    f.ablegen(name);
+    f
 }
 
 fn ini(wurzel: &Path) -> String {
@@ -88,13 +90,14 @@ impl Finger {
 
 #[test]
 fn einstellungen_per_touch_und_nach_neustart() {
-    let wurzel: PathBuf = std::env::temp_dir().join("esp32os_p3_test");
+    let wurzel: PathBuf = std::env::temp_dir().join(format!("esp32os_p3_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     // Ersteinrichtung schon erledigt (eigener Test: ersteinrichtung.rs)
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\n").unwrap();
     let bilder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bilder");
     kern::init(&kern::PC, desktop::PROGRAMME);
+    massstab::setzen();
     kern::fenster::bildschirm(640, 360);
     kern::skin::anwenden(kern::skin::STANDARD, 2).unwrap();
     kern::datei::einhaengen("/sys", &wurzel);
@@ -183,6 +186,23 @@ fn einstellungen_per_touch_und_nach_neustart() {
     bis(|| jahr(kern::zeit::unix()) == vorher + 1, "Jahr gestellt");
     let gesichert: i64 = ini(&wurzel).lines().find_map(|l| l.strip_prefix("clock=")).unwrap().trim().parse().unwrap();
     assert!((gesichert - kern::zeit::unix()).abs() <= 2, "Uhrzeit gesichert");
+    // Zeitzone: die Liste, eine Stadt weiter, die Uhrzeit rückt mit
+    let versatz = || kern::zeit::lokal(kern::zeit::unix()) - kern::zeit::unix();
+    let vorher = versatz();
+    f.knopf(es::ZONE);
+    foto("p3_zonen");
+    // Vom Rand hereinwischen geht zurück: Der Knopf „Zurück“ steht über der
+    // gewählten Zone und ist beim Öffnen nicht zu sehen
+    let offen = || desktop::ui::knopf_mitte("einstellungen", es::ZONE + 1 + desktop::zonen::gewaehlt() as u32).is_some();
+    assert!(offen(), "Liste der Zeitzonen");
+    f.ziehen((3, 200), (120, 204));
+    bis(|| !offen() && desktop::ui::knopf_mitte("einstellungen", es::ZONE).is_some(), "zurück bei Datum & Zeit");
+    assert_eq!(versatz(), vorher, "Zeitzone unverändert");
+    f.knopf(es::ZONE);
+    f.knopf(es::ZONE + 1 + desktop::zonen::gewaehlt() as u32 + 2);
+    bis(|| versatz() == vorher + 3600, "Athen eine Stunde vor Zürich");
+    assert!(ini(&wurzel).contains("timezone=athens"), "gespeichert");
+    foto("p3_zone_athen");
 
     // Touch: Touchpad-Modus an, Layout US
     f.seite(Seite::Touch);
@@ -237,7 +257,16 @@ fn einstellungen_per_touch_und_nach_neustart() {
     bis(|| sys::fenster_liste().iter().any(|f| f.titel == "Open file"), "Dateidialog");
     // jedes sichtbare Bild zeigt eine Vorschau
     bis(|| kolibri::dialog::vorschauen() >= 3, "Vorschaubilder");
-    foto("z81_dateidialog");
+    let nachgetragen = foto("z81_dateidialog");
+    // Die Bilder kamen einzeln in ihre Zeilen: Ganz neu gezeichnet sieht das
+    // Fenster ebenso aus
+    kern::fenster::neu_zeichnen(sys::fenster_liste().iter().find(|f| f.titel == "Open file").unwrap().pid);
+    let ganz = foto("z81_dateidialog");
+    // (die Mitte: Die runden Ecken eines Fensters mischen sich bei jedem
+    // Zeichnen von Neuem mit dem, was dort steht)
+    let mitte = |f: &Foto| f.teil((84, 24, 472, 262));
+    let anders = mitte(&nachgetragen).iter().zip(&mitte(&ganz)).filter(|(a, b)| a != b).count();
+    assert_eq!(anders, 0, "nachgetragene Vorschaubilder");
     // Einträge: animation, farben, foto …
     f.knopf(kolibri::dialog::KNOPF_EINTRAG + 2);
     bis(|| konfig::hintergrund() == Hintergrund::Bild("/sd0/1/foto.jpg".into()), "Bild als Hintergrund");
@@ -268,7 +297,7 @@ fn einstellungen_per_touch_und_nach_neustart() {
     // Einstellungen schliessen → Desktop mit Bild-Hintergrund (deutsch)
     f.tippen(640 - 28, 24);
     bis(|| !sys::fenster_liste().iter().any(|f| f.titel == "Einstellungen"), "geschlossen");
-    let px = foto("p3_desktop_bild");
+    let schirm = foto("p3_desktop_bild");
     assert!(kern::liste().iter().any(|p| p.name == "@icon"), "@icon läuft noch");
     // Der Hintergrund kommt on demand aus dem System-Heap; @icon behält nur
     // Desktopzustand in seiner 256-KB-Arena.
@@ -278,13 +307,13 @@ fn einstellungen_per_touch_und_nach_neustart() {
     // Pixel rechts oben im Desktop = vorbereitetes Hintergrundbild
     let bild = konfig::hintergrund();
     let soll = desktop::shell::hintergrund_puffer(&bild, false, 640, 360);
-    for (x, y) in [(600usize, 300usize), (420, 200), (630, 310)] {
-        let s = kern::grafik::von565(soll.px[y * 640 + x]);
-        assert_eq!(px[y * 640 + x], s, "Hintergrundbild bei ({x}, {y})");
+    for (x, y) in [(600, 300), (420, 200), (630, 310)] {
+        let s = kern::grafik::von565(soll.px[massstab::kante(y) * soll.gw() + massstab::kante(x)]);
+        assert_eq!(schirm.bei(x, y), s, "Hintergrundbild bei ({x}, {y})");
     }
     // Z113: in voller Schärfe – so nah am Foto wie dessen eigene Verkleinerung
     let foto = &desktop::bildbetrachter::laden("/sd0/1/foto.jpg").unwrap()[0];
-    let genau = desktop::shell::fuellend565(foto, 640, 360);
+    let genau = desktop::shell::fuellend565(foto, massstab::kante(640) as u32, massstab::kante(360) as u32);
     let abstand = |p: &[u16]| {
         let k = |v: u16, i: u32| (kern::grafik::von565(v) >> (8 * i) & 255) as f64;
         p.iter().zip(&genau).map(|(&a, &b)| (0..3).map(|i| (k(a, i) - k(b, i)).powi(2)).sum::<f64>()).sum::<f64>() / (3 * p.len()) as f64
@@ -295,12 +324,13 @@ fn einstellungen_per_touch_und_nach_neustart() {
     let n = std::fs::metadata(&datei).unwrap().len();
     println!("Hintergrund: {n} Bytes");
     assert!(n < 120_000, "klein genug für die interne Partition");
-    // das Rohbild halber Grösse von früher bleibt lesbar
+    // das Rohbild halber Grösse von früher bleibt lesbar (in anderen
+    // Massstäben rechnet „@hintergrund“ es erst um)
     let jpeg = std::fs::read(&datei).unwrap();
     let mut roh = [320u32.to_le_bytes(), 180u32.to_le_bytes()].concat();
     roh.extend((0..320 * 180).flat_map(|_| 0x07E0u16.to_le_bytes()));
     std::fs::write(&datei, roh).unwrap();
-    assert!(desktop::shell::hintergrund_puffer(&bild, false, 640, 360).px.iter().all(|&p| p == 0x07E0), "Rohbild");
+    assert!(!kern::mass::display().eins() || desktop::shell::hintergrund_puffer(&bild, false, 640, 360).px.iter().all(|&p| p == 0x07E0), "Rohbild");
     std::fs::write(&datei, jpeg).unwrap();
 
     // „Neustart“: Werte zurücksetzen und aus der ini laden

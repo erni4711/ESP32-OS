@@ -56,7 +56,7 @@ fn abgelegt() -> usize {
 
 #[test]
 fn zurueck_haelt_das_abraeumen_an() {
-    let wurzel = std::env::temp_dir().join("esp32os_solitaer_abraeumen_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_solitaer_abraeumen_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\nlanguage=de\n").unwrap();
@@ -97,11 +97,20 @@ fn zurueck_haelt_das_abraeumen_an() {
     tippen(&mut g, &mut t, wo);
     bis(|| zuletzt().starts_with("Gewonnen") && abgelegt() == 52, "bis zum Sieg abgeräumt");
     eprintln!("Solitär: nach Zurück {stand} abgelegt, dann {}", zuletzt());
+    std::thread::sleep(Duration::from_millis(300));
+    let (kx, ky) = desktop::ui::knopf_holen("solitaer", K_ZURUECK).unwrap();
+    let zurueck = || {
+        let (b, _, px) = kern::sys::foto();
+        (ky - 16..ky + 16).flat_map(|y| px[y as usize * b + kx as usize - 20..][..40].to_vec()).collect::<Vec<_>>()
+    };
+    let nach_sieg = zurueck();
     // Ergebnis mit „Neues Spiel“: teilt neu aus, der Knopf ist wieder weg
     tippen(&mut g, &mut t, knopf(K_NOCHMAL));
     bis(|| zuletzt().starts_with("Bereit") && abgelegt() == 0, "neues Spiel");
     std::thread::sleep(Duration::from_millis(200));
     assert!(desktop::ui::knopf_mitte("solitaer", K_NOCHMAL).is_none(), "Ergebnis weg");
+    // „Zurück“ war nach dem Sieg so blass wie jetzt, wo noch nichts gezogen ist
+    assert!(nach_sieg == zurueck(), "Zurück nach dem Sieg");
 
     // Z135: mit Animationen fliegen die Karten beim Abräumen; es dauert nicht
     // länger und endet genauso

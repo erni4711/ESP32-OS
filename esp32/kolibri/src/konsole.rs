@@ -11,9 +11,11 @@
 //! je Zeilenstück). Die Bildschirmtastatur erscheint, sobald das Programm
 //! auf eine Taste wartet; sie hält die Zeile mit der Schreibmarke frei.
 //!
-//! Abweichungen vom Original (PLAN, „Abweichungen“): kein Zurückblättern
-//! (Bildschirmpuffer = sichtbarer Bereich), Schliessen des Fensters beendet
-//! das Programm sofort.
+//! Was oben hinausrollt, bleibt [`VERLAUF`] Zeilen lang aufgehoben: Wischen
+//! blättert zurück, eine Taste oder `cls` führt wieder ans Ende.
+//!
+//! Abweichung vom Original (PLAN, „Abweichungen“): Schliessen des Fensters
+//! beendet das Programm sofort.
 use core::ffi::{c_char, c_int};
 use kern::sys;
 use std::collections::VecDeque;
@@ -41,6 +43,8 @@ const ZB: i32 = 6;
 const ZH: i32 = 9;
 const STANDARD_W: usize = 80;
 const STANDARD_H: usize = 25;
+/// So viele hinausgerollte Zeilen lassen sich zurückblättern.
+const VERLAUF: usize = 300;
 /// Standardfarbe: grau auf schwarz.
 const STANDARD_ATTR: u8 = 7;
 const IGNORIERE_SONDER: u32 = 0x100;
@@ -121,10 +125,23 @@ pub struct Konsole {
     /// Schreibmarke über der Bildschirmtastatur steht (sie ist höher als der
     /// halbe Schirm: In der Mitte käme sie weder oben noch unten vorbei)
     schub: usize,
+    /// Hinausgerollte Zeilen als Ring aus ganzen Zeilen, der ältesten bei
+    /// `aelteste`; mehr als `verlauf_max` werden es nicht (knapper Speicher)
+    verlauf: Vec<Zelle>,
+    aelteste: usize,
+    verlauf_max: usize,
+    /// So viele Zeilen ist die Ansicht zurückgeblättert (0 = am Ende)
+    zurueck: usize,
+    /// Wischweg, der noch keine ganze Zeile ergab
+    wisch_rest: i32,
+    /// Die ganze Ansicht neu zeichnen, auch die Zeilen aus dem Verlauf
+    ansicht_neu: bool,
     titel: String,
     /// Z169: Name im Startmenü (englisch, deutsch); gilt ausser im Stil
     /// „KolibriOS“, bis das Programm einen anderen Titel setzt
     name: Option<(String, String)>,
+    /// Bleibt am Ende des Programms stehen ([`ausgabe`])
+    bleibt: bool,
     fertig: bool,
     /// Fensterlage (Pixel) beim Anlegen
     fx: i32,
@@ -162,8 +179,15 @@ impl Konsole {
             gerollt: 0,
             tastatur: false,
             schub: 0,
+            verlauf: Vec::new(),
+            aelteste: 0,
+            verlauf_max: VERLAUF,
+            zurueck: 0,
+            wisch_rest: 0,
+            ansicht_neu: false,
             titel,
             name: None,
+            bleibt: false,
             fertig: false,
             fx: 0,
             fy: 0,
@@ -224,8 +248,45 @@ impl Konsole {
         }
     }
 
+    /// Die oberste Zeile aufheben, bevor sie hinausrollt.
+    fn aufheben(&mut self) {
+        let w = self.w;
+        let n = self.verlauf.len() / w;
+        if n < self.verlauf_max && self.verlauf.try_reserve(w).is_ok() {
+            self.verlauf.extend_from_slice(&self.zellen[..w]);
+        } else {
+            self.verlauf_max = n;
+            if n == 0 {
+                return;
+            }
+            let z = self.aelteste * w;
+            self.verlauf[z..z + w].copy_from_slice(&self.zellen[..w]);
+            self.aelteste = (self.aelteste + 1) % n;
+        }
+        // Wer gerade zurückblättert, behält dieselben Zeilen vor sich
+        if self.zurueck > 0 {
+            self.zurueck = (self.zurueck + 1).min(self.verlauf.len() / w + self.schub);
+            self.ansicht_neu = true;
+        }
+    }
+
+    /// Ansicht um `zeilen` weiter (negativ: zurück).
+    fn blaettern(&mut self, zeilen: i32) {
+        // (der zweite Puffer hat keinen Verlauf)
+        let max = if self.gemerkt.is_some() { 0 } else { self.verlauf.len() / self.w + self.schub };
+        let neu = (self.zurueck as i32 - zeilen).clamp(0, max as i32) as usize;
+        if neu != self.zurueck {
+            self.zurueck = neu;
+            self.ansicht_neu = true;
+            self.zeichnen();
+        }
+    }
+
     fn neue_zeile(&mut self) {
         if self.y == self.unten {
+            if self.oben == 0 && self.gemerkt.is_none() {
+                self.aufheben();
+            }
             self.rollen_hoch(self.oben, self.unten, 1);
             self.gerollt += 1;
         } else if self.y + 1 < self.h {
@@ -401,6 +462,8 @@ impl Konsole {
                 match p.first().copied().unwrap_or(0) {
                     25 => self.cursor_an = an,
                     1049 => {
+                        self.zurueck = 0;
+                        self.ansicht_neu = true;
                         if an && self.gemerkt.is_none() {
                             self.gemerkt = Some((self.zellen.clone(), self.x, self.y));
                             self.zellen.fill(LEER);
@@ -436,7 +499,8 @@ impl Konsole {
             Some((en, de)) if !kern::thema::oldschool() => if kern::sprache::aktuell() == kern::sprache::Sprache::Deutsch { de } else { en },
             _ => &self.titel,
         };
-        let titel = if self.fertig { format!("{titel} [Finished]") } else { titel.to_string() };
+        let ende = if self.bleibt { kern::sprache::t("[Finished]", "[Fertig]") } else { "[Finished]" };
+        let titel = if self.fertig { format!("{titel} {ende}") } else { titel.to_string() };
         sys::fenster((self.fx as u32) << 16 | (cw + 9) as u32, (self.fy as u32) << 16 | (ch + skin + 4) as u32, 0x34 << 24, 0, Some(&titel));
         sys::neuzeichnen(2);
         // Funktion 0 setzt den Titel nur beim ersten Mal („[Finished]“, andere
@@ -444,7 +508,7 @@ impl Konsole {
         if self.fertig || self.name.is_some() {
             sys::titel(&titel);
         }
-        self.alles_markieren();
+        self.ansicht_neu = true;
         self.marke = None;
     }
 
@@ -458,16 +522,41 @@ impl Konsole {
         self.schub.min(self.y).max((self.y + 1).saturating_sub(sichtbar))
     }
 
+    /// `zellen` ab Spalte `x0` bei `oben`, in der Auflösung des Displays
+    /// (Massstab über 1).
+    fn zeile_gross(zellen: &[Zelle], x0: usize, oben: i32) {
+        use kern::grafik::zu565;
+        let rgb = |f: [u8; 3]| zu565(u32::from(f[2]) << 16 | u32::from(f[1]) << 8 | u32::from(f[0]));
+        sys::malen(|z| {
+            // gleiche Farben am Stück, die Zeichen erst auf fertigem Grund
+            let mut x = x0 as i32 * ZB;
+            for stueck in zellen.chunk_by(|a, b| a.a == b.a) {
+                let n = stueck.len() as i32 * ZB;
+                z.fuellen565(x, oben, n, ZH, rgb(FARBEN[(stueck[0].a >> 4) as usize]));
+                x += n;
+            }
+            for (c, x) in zellen.iter().zip(x0 as i32..) {
+                if !matches!(c.z, 0 | b' ') {
+                    let farbe = rgb(FARBEN[(c.a & 0x0F) as usize]);
+                    kern::schrift::glatt_zeichnen(z, &[u32::from(c.z)], kern::schrift::Kodierung::Cp866Klein, 1, x * ZB, oben, farbe);
+                }
+            }
+        });
+    }
+
     /// Geänderte Zellen zeichnen (je Zeile ein Bild), dann die Schreibmarke.
     fn zeichnen(&mut self) {
         let schub = self.schub_soll();
         if schub != self.schub {
             self.schub = schub;
             self.marke = None;
-            self.alles_markieren();
+            self.ansicht_neu = true;
         }
+        let alt = self.verlauf.len() / self.w;
+        self.zurueck = self.zurueck.min(alt + schub);
+        let (alles, zurueck) = (std::mem::take(&mut self.ansicht_neu), self.zurueck);
         // unter der letzten Zeile (nach dem Schub, hinter der Tastatur) leer
-        if schub > 0 && self.schmutz[self.h - 1].is_some() {
+        if schub > 0 && (alles || self.schmutz[self.h - 1].is_some()) {
             let oben = (self.h - schub) as i32 * ZH;
             sys::rechteck((self.w as i32 * ZB) as u32, (oben as u32) << 16 | (schub as i32 * ZH) as u32, 0);
         }
@@ -476,31 +565,50 @@ impl Konsole {
             self.markiere(my, mx, mx + 1);
         }
         let mut puffer = Vec::new();
-        for y in 0..self.h {
-            let Some((x0, x1)) = self.schmutz[y].take() else { continue };
-            if y < schub {
+        let gross = !kern::mass::display().eins();
+        for zeile in schub..self.h {
+            // die Zeile des Schirms, die hier steht; davor der Verlauf
+            let y = zeile.checked_sub(zurueck);
+            let (x0, x1) = match y.and_then(|y| self.schmutz[y]) {
+                _ if alles => (0, self.w),
+                Some((x0, x1)) => (x0, x1.min(self.w)),
+                None => continue,
+            };
+            let quelle = match y {
+                Some(y) => &self.zellen[y * self.w..],
+                None => &self.verlauf[(self.aelteste + alt + zeile - zurueck) % alt * self.w..],
+            };
+            let zellen = &quelle[x0..x1];
+            if gross {
+                Self::zeile_gross(zellen, x0, (zeile - schub) as i32 * ZH);
                 continue;
             }
-            let x1 = x1.min(self.w);
             let bw = (x1 - x0) * ZB as usize;
             puffer.clear();
             puffer.resize(bw * ZH as usize * 3, 0);
-            for x in x0..x1 {
-                let c = self.zellen[y * self.w + x];
+            for (i, &c) in zellen.iter().enumerate() {
                 let (vg, hg) = (FARBEN[(c.a & 0x0F) as usize], FARBEN[(c.a >> 4) as usize]);
                 let g = kern::schrift::glyphe_klein(c.z);
                 for (r, &bits) in g.iter().enumerate() {
                     for s in 0..ZB as usize {
                         let farbe = if bits >> s & 1 != 0 { vg } else { hg };
-                        let o = (r * bw + (x - x0) * ZB as usize + s) * 3;
+                        let o = (r * bw + i * ZB as usize + s) * 3;
                         puffer[o..o + 3].copy_from_slice(&farbe);
                     }
                 }
             }
-            sys::bild(&puffer, (bw as u32) << 16 | ZH as u32, ((x0 as i32 * ZB) as u32) << 16 | ((y - schub) as i32 * ZH) as u32);
+            sys::bild(&puffer, (bw as u32) << 16 | ZH as u32, ((x0 as i32 * ZB) as u32) << 16 | ((zeile - schub) as i32 * ZH) as u32);
+        }
+        self.schmutz.fill(None);
+        if zurueck > 0 {
+            // wo man liest: schmaler Balken am rechten Rand
+            let (hoehe, ganz) = ((self.h - schub) as i32 * ZH, (alt + self.h) as i32);
+            let lang = (hoehe * (self.h - schub) as i32 / ganz).max(12);
+            let oben = (hoehe - lang) * (alt + schub - zurueck) as i32 / (alt + schub) as i32;
+            sys::rechteck(((self.w as i32 * ZB - 3) as u32) << 16 | 3, (oben as u32) << 16 | lang as u32, 0x909090);
         }
         let zeile = (self.y - schub) as i32 * ZH;
-        if self.cursor_an && self.cursor_h > 0 && self.x < self.w && self.y < self.h && !self.fertig {
+        if zurueck == 0 && self.cursor_an && self.cursor_h > 0 && self.x < self.w && self.y < self.h && !self.fertig {
             let c = self.zellen[self.y * self.w + self.x];
             let px = self.x as i32 * ZB;
             let py = zeile + ZH - self.cursor_h;
@@ -545,6 +653,8 @@ impl Konsole {
                 2 => {
                     let t = sys::taste();
                     if t & 0xFF == 0 {
+                        // wer tippt, will die Eingabe sehen
+                        self.blaettern(i32::MAX / 2);
                         if warten {
                             return Some(t);
                         }
@@ -561,6 +671,12 @@ impl Konsole {
                     }
                 }
                 6 => {
+                    self.wisch_rest += sys::rollen().1;
+                    let zeilen = self.wisch_rest / ZH;
+                    if zeilen != 0 {
+                        self.wisch_rest -= zeilen * ZH;
+                        self.blaettern(zeilen);
+                    }
                     // Antippen ins Fenster: Bildschirmtastatur wieder zeigen
                     // (nur bei Programmen, die Eingaben lesen)
                     if self.tastatur && sys::maus(2) & 1 != 0 {
@@ -647,7 +763,7 @@ pub unsafe fn kos_con_init(ww: u32, wh: u32, sw: u32, sh: u32, titel: *const c_c
         let v = if a == u32::MAX { b } else { a };
         if v == u32::MAX || v == 0 { std } else { (v as usize).clamp(10, 200) }
     };
-    // Bildschirmpuffer = sichtbarer Bereich (kein Zurückblättern)
+    // Bildschirmpuffer = sichtbarer Bereich (hinausgerollte Zeilen: Verlauf)
     let w = wahl(ww, sw, STANDARD_W);
     let h = wahl(wh, sh, STANDARD_H).min(60);
     // SAFETY: Vertrag des Aufrufers.
@@ -658,6 +774,8 @@ pub unsafe fn kos_con_init(ww: u32, wh: u32, sw: u32, sh: u32, titel: *const c_c
     k.fx = ((bw - (w as i32 * ZB + 10)) / 2).max(0);
     k.fy = 4;
     sys::maske(0x27);
+    sys::schwung(true);
+    sys::rollen();
     k.rahmen();
     k.zeichnen();
     if !kern::bibliothek_setzen(Box::into_raw(k) as usize) {
@@ -703,6 +821,32 @@ pub unsafe fn kos_con_set_title(t: *const c_char) {
 }
 }
 
+/// Fenster für ein Programm, das nur mit `printf` schreibt: Sonst ginge alles
+/// ins Protokoll, und nach dem Antippen geschähe scheinbar nichts. Es bleibt
+/// am Ende stehen, bis man es schliesst ([`kos_konsole_ende`]).
+#[cfg(target_pointer_width = "32")]
+pub(crate) fn ausgabe(en: &core::ffi::CStr, de: &core::ffi::CStr) {
+    // SAFETY: nullterminierte Zeichenketten.
+    unsafe {
+        kos_con_init(u32::MAX, u32::MAX, u32::MAX, u32::MAX, en.as_ptr());
+        kos_con_name(en.as_ptr(), de.as_ptr());
+    }
+    if let Some(k) = faden_konsole() {
+        k.bleibt = true;
+    }
+}
+
+ffi_fn! {
+/// Programm am Ende (auch über `exit`): Ein Fenster aus [`ausgabe`] bleibt
+/// bis zum Kreuz.
+#[unsafe(no_mangle)]
+pub fn kos_konsole_ende() {
+    if faden_konsole().is_some_and(|k| k.bleibt) {
+        kos_con_exit(0);
+    }
+}
+}
+
 ffi_fn! {
 /// Z169: Name des Programms in beiden Sprachen (nach con_init).
 ///
@@ -715,6 +859,19 @@ pub unsafe fn kos_con_name(en: *const c_char, de: *const c_char) {
     k.name = Some(unsafe { (String::from_utf8_lossy(c_text(en)).into_owned(), String::from_utf8_lossy(c_text(de)).into_owned()) });
     k.rahmen();
     k.zeichnen();
+}
+}
+
+ffi_fn! {
+/// Meinen beide Pfade (wie für Funktion 70) dieselbe Datei?
+///
+/// # Safety
+/// nullterminierte Zeichenketten.
+#[unsafe(no_mangle)]
+pub unsafe fn kos_gleiche_datei(a: *const c_char, b: *const c_char) -> c_int {
+    // SAFETY: Vertrag des Aufrufers.
+    let (a, b) = unsafe { (c_text(a), c_text(b)) };
+    c_int::from(kern::datei::gleiche_datei(&kern::datei::pfad_text(a, 0), &kern::datei::pfad_text(b, 0)))
 }
 }
 
@@ -1029,7 +1186,8 @@ pub fn kos_con_cls() {
     k.zellen.fill(leer);
     k.x = 0;
     k.y = 0;
-    k.alles_markieren();
+    k.verlauf.clear();
+    (k.aelteste, k.zurueck, k.ansicht_neu) = (0, 0, true);
     k.zeichnen();
 }
 }

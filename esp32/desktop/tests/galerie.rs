@@ -21,7 +21,7 @@ fn bis(mut f: impl FnMut() -> bool, was: &str) {
 }
 
 fn titel() -> String {
-    sys::fenster_liste().into_iter().map(|f| f.titel).find(|t| t == "Pictures" || t.starts_with("Image Viewer")).unwrap_or_default()
+    sys::fenster_liste().into_iter().map(|f| f.titel).find(|t| t == "Pictures" || t.contains('.')).unwrap_or_default()
 }
 
 fn foto(name: &str) -> (usize, Vec<u32>) {
@@ -30,6 +30,14 @@ fn foto(name: &str) -> (usize, Vec<u32>) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
     desktop::bild_schreiben(&dir.join(format!("{name}.png")), &spatz::image::encode_png(w, h, &px));
     (w, px)
+}
+
+/// Länger halten kommt als rechte Maustaste an.
+fn halten((x, y): (i32, i32)) {
+    sys::eingabe::maus(x, y, 2);
+    std::thread::sleep(Duration::from_millis(60));
+    sys::eingabe::maus(x, y, 0);
+    std::thread::sleep(Duration::from_millis(80));
 }
 
 fn tippen((x, y): (i32, i32)) {
@@ -75,6 +83,7 @@ fn galerie_per_touch() {
     let fotos = sd.join("Fotos/Sommer");
     std::fs::create_dir_all(&fotos).unwrap();
     std::fs::create_dir_all(sd.join("Zeichnungen")).unwrap();
+    std::fs::create_dir_all(sd.join("ESP32-OS")).unwrap();
     for i in 0..60u32 {
         // gleiches Datum: nach Namen, das letzte zuerst
         std::fs::write(fotos.join(format!("bild{:02}.png", 59 - i)), spatz::image::encode_png(320, 200, &vec![0xFF00_0000 | farbe(i); 320 * 200])).unwrap();
@@ -126,10 +135,53 @@ fn galerie_per_touch() {
     tippen(knopf(K_GALERIE).unwrap());
     bis(|| titel() == "Pictures", "zurück vom kaputten Bild");
 
+    // ein neues Bild (Bildschirmfoto, über WLAN …) erscheint von selbst, die
+    // anderen behalten ihre Vorschau; gelöscht verschwindet es wieder
+    let neu = spatz::image::encode_png(320, 200, &vec![0xFF65_4321; 320 * 200]);
+    kern::datei::erstellen("/sd0/1/Fotos/Sommer/bild99.png", &neu);
+    bis(|| knopf(K_BILD + 62).is_some(), "63 Bilder");
+    bis(|| mitte(62).is_some_and(|c| nah(c, 0x12_3456)), "die Zeichnung ist jetzt das letzte");
+    rollen(-4000);
+    bis(|| mitte(0).is_some_and(|c| nah(c, 0x65_4321)), "das neue zuerst");
+    bis(|| mitte(1).is_some_and(|c| nah(c, farbe(0))), "dahinter das bisher erste");
+    kern::datei::loeschen("/sd0/1/Fotos/Sommer/bild99.png");
+    bis(|| mitte(0).is_some_and(|c| nah(c, farbe(0))), "wieder weg");
+
+    // länger halten: dasselbe Menü wie im Bild; löschen legt es in den
+    // Papierkorb, die Galerie bleibt offen
+    halten(knopf(K_BILD + 1).unwrap());
+    bis(|| knopf(11).is_some(), "Menü zum Bild");
+    foto("z_galerie_menue");
+    tippen(knopf(11).unwrap());
+    bis(|| sys::fenster_liste().iter().any(|f| f.titel == "Delete"), "Rückfrage");
+    std::thread::sleep(Duration::from_millis(400));
+    // (der Knopf der Rückfrage, nicht „Datei öffnen“ darunter)
+    let ja = sys::fenster_liste().iter().position(|f| f.titel == "Delete").and_then(|_| {
+        kern::kern_abschnitt(|| {
+            kern::fenster::mit_welt(|w| {
+                let s = w.fenster_liste().into_iter().find(|f| f.titel == "Delete")?.slot;
+                let fe = w.slots[s].as_ref()?.fenster.as_ref()?;
+                let k = fe.knoepfe.iter().find(|k| k.id == 2)?;
+                Some((fe.x + k.x + k.w / 2, fe.y + k.y + k.h / 2))
+            })
+        })
+    });
+    tippen(ja.expect("Knopf Löschen"));
+    bis(|| !fotos.join("bild58.png").exists() && sd.join("ESP32-OS/Papierkorb/bild58.png").exists(), "im Papierkorb");
+    bis(|| mitte(1).is_some_and(|c| nah(c, farbe(2))), "die übrigen rücken nach");
+    // die Überschriften folgen der Sprache
+    desktop::konfig::sprache_setzen(kern::sprache::Sprache::Deutsch);
+    bis(|| sys::fenster_liste().iter().any(|f| f.titel == "Bilder"), "auf Deutsch");
+    foto("z_galerie_deutsch");
+    desktop::konfig::sprache_setzen(kern::sprache::Sprache::Englisch);
+    bis(|| titel() == "Pictures", "wieder Englisch");
+    // (die Meldung „Im Papierkorb“ liegt noch über dem Kreuz)
+    bis(|| !kern::liste().iter().any(|p| p.name == "@notify"), "Meldung weg");
+
     // schliessen, gleich nach dem Rollen: Programm samt Faden weg
     // (Prüfung 23.12.: die Knöpfe der Titelleiste waren danach tot)
-    rollen(-300);
-    bis(|| desktop::ui::knopf_mitte("bildbetrachter", K_BILD + 61).is_none(), "zurückgerollt");
+    rollen(300);
+    bis(|| desktop::ui::knopf_mitte("bildbetrachter", K_BILD).is_none(), "gerollt");
     tippen((608, 24));
     bis(|| !kern::liste().iter().any(|p| p.pid == pid), "Programm beendet");
 
@@ -140,5 +192,10 @@ fn galerie_per_touch() {
     bis(|| titel() == "Pictures", "leere Galerie");
     bis(|| knopf(2).is_some_and(|k| k.1 > 150), "Knopf in der Mitte");
     foto("z109_leer");
+    // auch ein GIF ist ein Bild; der Rahmen und das Widget zeigen keine
+    std::fs::create_dir_all(sd.join("Fotos")).unwrap();
+    kern::datei::erstellen("/sd0/1/Fotos/film.gif", include_bytes!("bilder/animation.gif"));
+    bis(|| knopf(K_BILD).is_some(), "GIF in der Galerie");
+    assert!(desktop::fotorahmen::bilder().is_empty());
     let _ = std::fs::remove_dir_all(&sd);
 }

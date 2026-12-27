@@ -3,11 +3,14 @@
 //! eigenen Körper ist das Spiel vorbei. Steuerung: Wischen in die neue
 //! Richtung, Tippen neben den Kopf (die Schlange biegt dorthin ab), das
 //! Steuerkreuz rechts oder Pfeiltasten; Leertaste oder Knopf „Pause“ hält
-//! an. Rekord in den Einstellungen (`best_snake`).
+//! an. Sieht niemand mehr zu, macht sie von selbst Pause. Rekord in den
+//! Einstellungen (`best_snake`).
 
 use crate::konfig;
+use crate::spielstand::{Stand, Uhr};
 use crate::ui::{self, Art, Lage, Schrift, Zeichen, Zug, Zugbild};
 use kern::grafik::{Clip, Ecken, Zeichner, zu565};
+use kern::ordnen::Ordnen;
 use kern::sprache::t;
 use kern::sys;
 use kern::thema::{Farben, Grundart, oldschool};
@@ -20,20 +23,31 @@ pub const FW: i32 = 640;
 pub const FH: i32 = 312;
 
 pub const SPALTEN: i32 = 24;
-pub const ZEILEN: i32 = 12;
+/// Zeilen; auf dem höheren Schirm des Guition eine mehr
+pub fn zeilen() -> i32 {
+    12 + crate::hoeher(24) / 24
+}
 /// Spielfeld (Arbeitsbereich-Koordinaten)
 pub const BX: i32 = 10;
-pub const BY: i32 = 14;
+pub fn by() -> i32 {
+    14 + crate::hoeher(24) / 8
+}
 pub const ZELLE: i32 = 19;
-const FELD: Lage = (BX, BY, SPALTEN * ZELLE, ZEILEN * ZELLE);
+fn spielfeld() -> Lage {
+    (BX, by(), SPALTEN * ZELLE, zeilen() * ZELLE)
+}
 /// Ecken des Spielfelds
 const ECKE: i32 = 10;
 /// Spalte rechts: Punkte und Rekord, Pause und Neu, Steuerkreuz
 const SX: i32 = BX + SPALTEN * ZELLE + 14;
 const SW: i32 = 140;
-const KNOPF_Y: i32 = BY + 42;
+fn knopf_y() -> i32 {
+    by() + 42
+}
 /// Steuerkreuz: drei Tasten von 44 mit 4 Abstand
-const KREUZ: Lage = (SX, BY + ZEILEN * ZELLE - SW, SW, SW);
+fn kreuz() -> Lage {
+    (SX, by() + zeilen() * ZELLE - SW, SW, SW)
+}
 const TASTE: i32 = 44;
 pub const K_PAUSE: u32 = 10;
 pub const K_NEU: u32 = 11;
@@ -74,7 +88,7 @@ pub enum Zustand {
 }
 
 /// Was ein Schritt geändert hat (zum Neuzeichnen einzelner Felder).
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Schritt {
     pub kopf: (i32, i32),
     pub alter_kopf: (i32, i32),
@@ -97,7 +111,7 @@ pub struct Spiel {
 
 impl Spiel {
     pub fn neu(saat: u32) -> Spiel {
-        let y = ZEILEN / 2;
+        let y = zeilen() / 2;
         let mut s = Spiel {
             koerper: (0..3).map(|i| (SPALTEN / 2 - 4 - i, y)).collect(),
             richtung: Richtung::Rechts,
@@ -121,10 +135,40 @@ impl Spiel {
     }
 
     fn apfel_legen(&mut self) {
-        let frei: Vec<(i32, i32)> = (0..SPALTEN * ZEILEN).map(|i| (i % SPALTEN, i / SPALTEN)).filter(|p| !self.koerper.contains(p)).collect();
+        let frei: Vec<(i32, i32)> = (0..SPALTEN * zeilen()).map(|i| (i % SPALTEN, i / SPALTEN)).filter(|p| !self.koerper.contains(p)).collect();
         if !frei.is_empty() {
             self.apfel = frei[self.zufall() as usize % frei.len()];
         }
+    }
+
+    /// Läuft (oder pausiert) eine Partie, um die es schade wäre?
+    fn angefangen(&self) -> bool {
+        self.punkte > 0 && matches!(self.zustand, Zustand::Laeuft | Zustand::Pause)
+    }
+
+    /// Für die Datei: Richtung, Apfel, Körper; leer, wenn nichts angefangen ist.
+    pub fn packen(&self) -> Vec<u8> {
+        let mut v = Vec::new();
+        if self.angefangen() {
+            v.push(self.richtung as u8);
+            v.extend([self.apfel].iter().chain(&self.koerper).flat_map(|p| [p.0 as u8, p.1 as u8]));
+        }
+        v
+    }
+
+    /// Weiter geht es in der Pause.
+    pub fn auspacken(d: &[u8]) -> Option<Spiel> {
+        let (&r, felder) = d.split_first()?;
+        let mut p = felder.as_chunks::<2>().0.iter().map(|f| (i32::from(f[0]), i32::from(f[1])));
+        let mut s = Spiel::neu(sys::zeitzaehler());
+        s.apfel = p.next()?;
+        s.koerper = p.collect();
+        s.richtung = [Richtung::Hoch, Richtung::Runter, Richtung::Links, Richtung::Rechts][usize::from(r & 3)];
+        s.punkte = s.koerper.len().checked_sub(3)? as u32;
+        s.zustand = Zustand::Pause;
+        // (der höhere Schirm hat eine Zeile mehr als der Stil „KolibriOS“)
+        let passt = s.koerper.iter().chain([&s.apfel]).all(|p| p.0 < SPALTEN && p.1 < zeilen());
+        passt.then_some(s)
     }
 
     pub fn kopf(&self) -> (i32, i32) {
@@ -171,6 +215,12 @@ impl Spiel {
         self.lenken(r)
     }
 
+    /// Wohin der Kopf schaut: nach einem Wisch gleich in die neue Richtung,
+    /// auch wenn er erst mit dem nächsten Schritt abbiegt.
+    fn blick(&self) -> Richtung {
+        *self.wunsch.front().unwrap_or(&self.richtung)
+    }
+
     /// Ein Schritt; `None`, wenn das Spiel nicht läuft.
     pub fn schritt(&mut self) -> Option<Schritt> {
         if self.zustand != Zustand::Laeuft {
@@ -186,7 +236,7 @@ impl Spiel {
         // Schwanz rückt weiter, wenn nicht gefressen wird – dann darf der Kopf auf sein Feld
         let schwanz = *self.koerper.back().unwrap_or(&kopf);
         let in_sich = self.koerper.iter().any(|&p| p == kopf && (frisst || p != schwanz));
-        if kopf.0 < 0 || kopf.1 < 0 || kopf.0 >= SPALTEN || kopf.1 >= ZEILEN || in_sich {
+        if kopf.0 < 0 || kopf.1 < 0 || kopf.0 >= SPALTEN || kopf.1 >= zeilen() || in_sich {
             self.zustand = Zustand::Vorbei;
             return Some(Schritt { kopf: alter_kopf, alter_kopf, weg: None, apfel: None });
         }
@@ -220,13 +270,13 @@ pub fn zuletzt() -> String {
 
 /// Mitte des Felds (Spalte, Zeile) – für Tests.
 pub fn feld_mitte(x: i32, y: i32) -> (i32, i32) {
-    (BX + x * ZELLE + ZELLE / 2, BY + y * ZELLE + ZELLE / 2)
+    (BX + x * ZELLE + ZELLE / 2, by() + y * ZELLE + ZELLE / 2)
 }
 
 /// Mitte einer Taste des Steuerkreuzes. Es sind keine Knöpfe des Kerns:
 /// die melden sich erst beim Loslassen, hier zählt schon das Aufsetzen.
 pub fn kreuz_mitte(r: Richtung) -> (i32, i32) {
-    let (x, y, w, h) = KREUZ;
+    let (x, y, w, h) = kreuz();
     let (dx, dy) = r.d();
     (x + w / 2 + dx * (TASTE + 4), y + h / 2 + dy * (TASTE + 4))
 }
@@ -234,7 +284,7 @@ pub fn kreuz_mitte(r: Richtung) -> (i32, i32) {
 /// Richtung für den Finger auf dem Steuerkreuz: die nächste Seite, auch in
 /// den Ecken; ganz in der Mitte keine.
 fn kreuz_richtung(x: i32, y: i32) -> Option<Richtung> {
-    let (dx, dy) = (x - KREUZ.0 - KREUZ.2 / 2, y - KREUZ.1 - KREUZ.3 / 2);
+    let (dx, dy) = (x - kreuz().0 - kreuz().2 / 2, y - kreuz().1 - kreuz().3 / 2);
     match (dx.abs(), dy.abs()) {
         (a, b) if a.max(b) < 14 => None,
         (a, b) if a > b => Some(if dx > 0 { Richtung::Rechts } else { Richtung::Links }),
@@ -243,8 +293,8 @@ fn kreuz_richtung(x: i32, y: i32) -> Option<Richtung> {
 }
 
 fn feld_bei(x: i32, y: i32) -> Option<(i32, i32)> {
-    let (fx, fy) = ((x - BX).div_euclid(ZELLE), (y - BY).div_euclid(ZELLE));
-    (x >= BX && y >= BY && fx < SPALTEN && fy < ZEILEN).then_some((fx, fy))
+    let (fx, fy) = ((x - BX).div_euclid(ZELLE), (y - by()).div_euclid(ZELLE));
+    (x >= BX && y >= by() && fx < SPALTEN && fy < zeilen()).then_some((fx, fy))
 }
 
 // ---------------------------------------------- Bausteine der kleinen Spiele
@@ -278,13 +328,13 @@ pub(crate) fn spielkarte(id: u32, feld: Lage, ecke: i32, titel: &str, zeile: &st
 /// Ecken des Felds `p`: die vier Eckfelder sind aussen rund.
 fn ecken(p: (i32, i32)) -> Ecken {
     let r = |x: i32, y: i32| if p == (x, y) && !oldschool() { ECKE } else { 0 };
-    Ecken { ol: r(0, 0), or: r(SPALTEN - 1, 0), ur: r(SPALTEN - 1, ZEILEN - 1), ul: r(0, ZEILEN - 1) }
+    Ecken { ol: r(0, 0), or: r(SPALTEN - 1, 0), ur: r(SPALTEN - 1, zeilen() - 1), ul: r(0, zeilen() - 1) }
 }
 
 /// Rasen auf Feld `p`: grün getöntes Glas, jedes zweite Feld etwas kräftiger
 /// (hilft beim Zielen auf den Apfel).
 fn rasen_malen(z: &mut Zeichner<'_>, f: &Farben, p: (i32, i32)) {
-    let (x, y) = (BX + p.0 * ZELLE, BY + p.1 * ZELLE);
+    let (x, y) = (BX + p.0 * ZELLE, by() + p.1 * ZELLE);
     let hell = (p.0 + p.1) % 2 == 0;
     if oldschool() {
         let c = match (f.dunkel, hell) {
@@ -302,7 +352,7 @@ fn rasen_malen(z: &mut Zeichner<'_>, f: &Farben, p: (i32, i32)) {
 }
 
 fn apfel_malen(z: &mut Zeichner<'_>, p: (i32, i32)) {
-    let (x, y) = (BX + p.0 * ZELLE, BY + p.1 * ZELLE);
+    let (x, y) = (BX + p.0 * ZELLE, by() + p.1 * ZELLE);
     if oldschool() {
         for (dx, dy, w, h, c) in [(4, 6, 12, 10, 0xE53935), (6, 4, 8, 14, 0xE53935), (9, 1, 2, 5, 0x6D4C41), (11, 2, 4, 3, 0x43A047), (7, 7, 3, 3, 0xFF8A80)] {
             z.fuellen565(x + dx, y + dy, w, h, zu565(c));
@@ -319,13 +369,42 @@ fn apfel_malen(z: &mut Zeichner<'_>, p: (i32, i32)) {
 
 /// Mitte von Feld `p` in Zehntelpunkten.
 fn mitte10(p: (i32, i32)) -> (i32, i32) {
-    (BX * 10 + p.0 * ZELLE * 10 + ZELLE * 5, BY * 10 + p.1 * ZELLE * 10 + ZELLE * 5)
+    (BX * 10 + p.0 * ZELLE * 10 + ZELLE * 5, by() * 10 + p.1 * ZELLE * 10 + ZELLE * 5)
+}
+
+/// Zwischen zwei Schritten: Die Regeln sehen Kopf und Schwanz schon auf dem
+/// nächsten Feld, zu sehen gleiten sie erst dorthin.
+#[derive(Clone, Copy)]
+struct Gleiten {
+    sch: Schritt,
+    /// Beginn des Schritts, seine Dauer (ns)
+    ab: u64,
+    dauer: u64,
+    /// so weit ist er (0–1)
+    q: f32,
+}
+
+impl Gleiten {
+    /// Der Kopf verdeckt den Apfel fast: Jetzt ist er weg, der neue liegt da.
+    fn gefressen(&self) -> bool {
+        self.sch.apfel.is_none() || self.q > 0.7
+    }
+    /// Wo sich etwas bewegt.
+    fn felder(&self, s: &Spiel) -> [Option<(i32, i32)>; 5] {
+        [self.sch.weg, s.koerper.back().copied(), Some(self.sch.alter_kopf), Some(self.sch.kopf), self.sch.apfel]
+    }
+    /// Zehntelpunkt auf dem Weg von `a` nach `b`.
+    fn bei(&self, a: (i32, i32), b: (i32, i32)) -> (i32, i32) {
+        let (a, b) = (mitte10(a), mitte10(b));
+        let v = |a: i32, b: i32| a + ((b - a) as f32 * self.q).round() as i32;
+        (v(a.0, b.0), v(a.1, b.1))
+    }
 }
 
 /// Schlange auf Feld `nur` (None: ganz). Der Körper ist ein durchgehender
 /// runder Strich von Feld zu Feld, 15 breit: Seine Kanten liegen genau auf
 /// Bildpunkten, übereinander gezeichnete Stücke bleiben glatt.
-fn schlange_malen(z: &mut Zeichner<'_>, f: &Farben, s: &Spiel, nur: Option<(i32, i32)>) {
+fn schlange_malen(z: &mut Zeichner<'_>, f: &Farben, s: &Spiel, nur: Option<(i32, i32)>, gleiten: Option<&Gleiten>) {
     let tot = s.zustand == Zustand::Vorbei;
     let (kopf, koerper) = match (tot, f.dunkel) {
         (true, true) => (0x8A94A6, 0x6A7486),
@@ -333,28 +412,40 @@ fn schlange_malen(z: &mut Zeichner<'_>, f: &Farben, s: &Spiel, nur: Option<(i32,
         (_, true) => (0x72DB9C, 0x3FAE6C),
         (_, false) => (0x187A3E, 0x3BAF68),
     };
+    // Kopf und Schwanz, wo sie zu sehen sind
+    let (vorne, hinten) = match gleiten {
+        Some(g) => (g.bei(g.sch.alter_kopf, g.sch.kopf), g.sch.weg.zip(s.koerper.back()).map(|(a, &b)| (g.bei(a, b), a, b))),
+        None => (mitte10(s.kopf()), None),
+    };
+    if let Some((schwanz, _, ende)) = hinten.filter(|h| nur.is_none_or(|n| n == h.1 || n == h.2)) {
+        z.strich(schwanz, mitte10(ende), 150, koerper);
+    }
+    let mitte = |i: usize, p: (i32, i32)| if i == 0 { vorne } else { mitte10(p) };
     for (i, &p) in s.koerper.iter().enumerate().rev() {
+        // (unterwegs ist der Kopf auch noch auf dem Feld dahinter)
         if nur.is_some_and(|n| n != p) {
             continue;
         }
         if oldschool() {
-            z.fuellen565(BX + p.0 * ZELLE + 1, BY + p.1 * ZELLE + 1, ZELLE - 2, ZELLE - 2, zu565(if i == 0 { kopf } else { koerper }));
+            z.fuellen565(BX + p.0 * ZELLE + 1, by() + p.1 * ZELLE + 1, ZELLE - 2, ZELLE - 2, zu565(if i == 0 { kopf } else { koerper }));
             continue;
         }
-        let m = mitte10(p);
-        for nachbar in [i.checked_sub(1), nur.map(|_| i + 1)].into_iter().flatten().filter_map(|j| s.koerper.get(j)) {
-            z.strich(m, mitte10(*nachbar), 150, koerper);
+        let m = mitte(i, p);
+        for j in [i.checked_sub(1), nur.map(|_| i + 1)].into_iter().flatten() {
+            if let Some(&nachbar) = s.koerper.get(j) {
+                z.strich(m, mitte(j, nachbar), 150, koerper);
+            }
         }
     }
-    if nur.is_some_and(|n| n != s.kopf()) {
+    if nur.is_some_and(|n| n != s.kopf() && gleiten.is_none_or(|g| n != g.sch.alter_kopf)) {
         return;
     }
     // Kopf mit Augen in Blickrichtung
-    let (mx, my) = mitte10(s.kopf());
+    let (mx, my) = vorne;
     if !oldschool() {
         z.strich((mx, my), (mx, my), 170, kopf);
     }
-    let (dx, dy) = s.richtung.d();
+    let (dx, dy) = s.blick().d();
     for seite in [-1, 1] {
         let (ax, ay) = (mx + dx * 22 + dy * 40 * seite, my + dy * 22 + dx * 40 * seite);
         z.strich((ax, ay), (ax, ay), 56, 0xFFFFFF);
@@ -364,26 +455,26 @@ fn schlange_malen(z: &mut Zeichner<'_>, f: &Farben, s: &Spiel, nur: Option<(i32,
 }
 
 /// Ein Feld neu: Grund, Rasen und was darauf liegt.
-fn feld_malen(z: &mut Zeichner<'_>, f: &Farben, s: &Spiel, p: (i32, i32)) {
-    let (x, y) = (BX + p.0 * ZELLE, BY + p.1 * ZELLE);
+fn feld_malen(z: &mut Zeichner<'_>, f: &Farben, s: &Spiel, p: (i32, i32), gleiten: Option<&Gleiten>) {
+    let (x, y) = (BX + p.0 * ZELLE, by() + p.1 * ZELLE);
     let alt = z.clip;
     z.clip = alt.schnitt(Clip { x0: x + z.ox, y0: y + z.oy, x1: x + z.ox + ZELLE, y1: y + z.oy + ZELLE });
     kern::fenster::grund_malen(z, (x, y, ZELLE, ZELLE), Grundart::Grund);
     rasen_malen(z, f, p);
-    if p == s.apfel {
+    if p == gleiten.filter(|g| !g.gefressen()).map_or(s.apfel, |g| g.sch.kopf) {
         apfel_malen(z, p);
     }
-    schlange_malen(z, f, s, Some(p));
+    schlange_malen(z, f, s, Some(p), gleiten);
     z.clip = alt;
 }
 
 /// Ganzes Spielfeld auf dem frischen Fenstergrund.
 fn brett_malen(z: &mut Zeichner<'_>, f: &Farben, s: &Spiel) {
-    for i in 0..SPALTEN * ZEILEN {
+    for i in 0..SPALTEN * zeilen() {
         rasen_malen(z, f, (i % SPALTEN, i / SPALTEN));
     }
     apfel_malen(z, s.apfel);
-    schlange_malen(z, f, s, None);
+    schlange_malen(z, f, s, None, None);
 }
 
 // ---------------------------------------------------------------- Spalte
@@ -393,10 +484,10 @@ fn punkte_zeichnen(s: &Spiel, rekord: u32) {
     let (punkte, rekord) = (s.punkte.to_string(), rekord.max(s.punkte).to_string());
     let f = ui::farben();
     let b = (SW - 8) / 2;
-    ui::grund((SX, BY, SW, 36));
+    ui::grund((SX, by(), SW, 36));
     sys::malen(|z| {
-        z_wert(z, f, (SX, BY, b), t("Score", "Punkte"), &punkte);
-        z_wert(z, f, (SX + b + 8, BY, b), t("Best", "Rekord"), &rekord);
+        z_wert(z, f, (SX, by(), b), t("Score", "Punkte"), &punkte);
+        z_wert(z, f, (SX + b + 8, by(), b), t("Best", "Rekord"), &rekord);
     });
 }
 
@@ -406,7 +497,7 @@ fn kreuz_zeichnen(s: &Spiel, gedrueckt: Option<Richtung>) {
     let aktiv = matches!(s.zustand, Zustand::Bereit | Zustand::Laeuft);
     // auf festem weissem Grund sähe man weisse Tasten kaum
     let erhaben = oldschool() || kern::thema::klarheit(&f.fenster).is_some();
-    let (x, y, w, h) = KREUZ;
+    let (x, y, w, h) = kreuz();
     ui::grund((x - 4, y - 4, w + 8, h + 8));
     sys::malen(|z| {
         for (r, was) in [(Richtung::Hoch, Zeichen::Hoch), (Richtung::Runter, Zeichen::Runter), (Richtung::Links, Zeichen::Zurueck), (Richtung::Rechts, Zeichen::Vor)] {
@@ -438,44 +529,77 @@ fn merken(s: &Spiel, rekord: u32) {
 
 /// „1 Punkt“, „12 Punkte“.
 fn punkte_text(n: u32) -> String {
-    format!("{n} {}", if n == 1 { t("point", "Punkt") } else { t("points", "Punkte") })
+    crate::anzahl(n as usize, ("point", "Punkt"), ("points", "Punkte"))
+}
+
+/// Der Satz auf dem Feld, ehe es losgeht, und seine Lage.
+fn hinweis(s: &Spiel) -> (&'static str, Lage) {
+    let h = t("Swipe or tap to start", "Wischen oder tippen zum Start");
+    let w = kern::glatt::breite(Schrift::Klein, h) + 28;
+    // nicht über den Apfel: dann steht der Satz oben statt unten
+    let reihe = if (8..=11).contains(&s.apfel.1) { 2 } else { 10 };
+    (h, (BX + (spielfeld().2 - w) / 2, by() + reihe * ZELLE - 14, w, 28))
+}
+
+fn pause_zeichnen(s: &Spiel) {
+    let pause = if s.zustand == Zustand::Pause { Zeichen::Start } else { Zeichen::Pause };
+    let art = if matches!(s.zustand, Zustand::Laeuft | Zustand::Pause) { Art::Normal } else { Art::Aus };
+    ui::knopf_mit(K_PAUSE, (SX, knopf_y(), (SW - 8) / 2, 40), art, Some(pause), "");
+}
+
+/// Es geht los: Nur der Satz verschwindet, und Pause geht nun. Das ganze
+/// Fenster neu zu zeichnen dauerte am Guition 86 ms, so lange stand der
+/// erste Wisch ohne Antwort da.
+fn loslaufen(s: &Spiel, rekord: u32, gedrueckt: Option<Richtung>) {
+    sys::neuzeichnen(3);
+    let satz = hinweis(s).1;
+    sys::malen(|z| {
+        // (die Wiese ist durchscheinend: Darunter bliebe der Satz stehen)
+        ui::z_grund(z, satz);
+        z.nur(satz, |z| brett_malen(z, ui::farben(), s));
+    });
+    pause_zeichnen(s);
+    kreuz_zeichnen(s, gedrueckt);
+    merken(s, rekord);
+    sys::neuzeichnen(2);
 }
 
 /// Ganzes Fenster (bei jedem neuen Zustand; während des Laufs nur die
 /// geänderten Felder). `neuer_rekord`: Das beendete Spiel hat ihn gebracht.
-fn zeichnen(s: &Spiel, rekord: u32, neuer_rekord: bool, gedrueckt: Option<Richtung>) {
+fn zeichnen(s: &Spiel, stand: &Stand, rekord: u32, neuer_rekord: bool, gedrueckt: Option<Richtung>) {
     sys::neuzeichnen(1);
-    sys::fenster((FX as u32) << 16 | (FW - 1) as u32, (FY as u32) << 16 | (FH - 1) as u32, 0x33 << 24 | 0xE8EAEE, 0, Some(t("Snake", "Schlange")));
+    sys::fenster((FX as u32) << 16 | (FW - 1) as u32, (FY as u32) << 16 | (FH + crate::hoeher(24) - 1) as u32, 0x33 << 24 | 0xE8EAEE, 0, Some(t("Snake", "Schlange")));
     ui::seite();
     let f = ui::farben();
     sys::malen(|z| brett_malen(z, f, s));
     punkte_zeichnen(s, rekord);
     let b = (SW - 8) / 2;
-    let pause = if s.zustand == Zustand::Pause { Zeichen::Start } else { Zeichen::Pause };
-    let art = if matches!(s.zustand, Zustand::Laeuft | Zustand::Pause) { Art::Normal } else { Art::Aus };
-    ui::knopf_mit(K_PAUSE, (SX, KNOPF_Y, b, 40), art, Some(pause), "");
-    ui::knopf(K_NEU, (SX + b + 8, KNOPF_Y, b, 40), Art::Normal, t("New", "Neu"));
+    pause_zeichnen(s);
+    ui::knopf(K_NEU, (SX + b + 8, knopf_y(), b, 40), Art::Normal, if stand.fragt(K_NEU) { t("Sure?", "Sicher?") } else { t("New", "Neu") });
     kreuz_zeichnen(s, gedrueckt);
-    sys::zeichenflaeche_setzen(Some(KREUZ));
+    sys::zeichenflaeche_setzen(Some(kreuz()));
+    // (wer auf das Feld tippt, lenkt dorthin)
+    if matches!(s.zustand, Zustand::Bereit | Zustand::Laeuft) {
+        let anzahl = (SPALTEN, zeilen());
+        sys::tippfelder(&[kern::fenster::Tippfeld { lage: (BX, by(), ZELLE, ZELLE), schritt: (ZELLE, ZELLE), anzahl, rund: 4 }]);
+    }
     match s.zustand {
         Zustand::Laeuft => {}
         Zustand::Bereit => {
-            let h = t("Swipe or tap to start", "Wischen oder tippen zum Start");
+            let (h, l) = hinweis(s);
             sys::malen(|z| {
-                let w = kern::glatt::breite(Schrift::Klein, h) + 28;
-                let l = (BX + (FELD.2 - w) / 2, BY + 10 * ZELLE - 14, w, 28);
                 ui::z_schleier(z, l, 14, (f.grund, 190));
-                ui::z_mitte(z, l.0, l.1 + 14, w, Schrift::Klein, h, f.text2);
+                ui::z_mitte(z, l.0, l.1 + 14, l.2, Schrift::Klein, h, f.text2);
             });
         }
-        Zustand::Pause => spielkarte(K_PAUSE, FELD, ECKE, "Pause", &punkte_text(s.punkte), t("Resume", "Weiter")),
+        Zustand::Pause => spielkarte(K_PAUSE, spielfeld(), ECKE, "Pause", &punkte_text(s.punkte), t("Resume", "Weiter")),
         Zustand::Vorbei => {
             let zeile = if neuer_rekord {
                 format!("{}, {}", punkte_text(s.punkte), t("new best", "neuer Rekord"))
             } else {
                 format!("{}, {} {}", punkte_text(s.punkte), t("best", "Rekord"), rekord.max(s.punkte))
             };
-            spielkarte(K_NEU, FELD, ECKE, t("Game over", "Vorbei"), &zeile, t("Play again", "Nochmal"));
+            spielkarte(K_NEU, spielfeld(), ECKE, t("Game over", "Vorbei"), &zeile, t("Play again", "Nochmal"));
         }
     }
     merken(s, rekord);
@@ -496,24 +620,40 @@ fn rekord_merken(s: &Spiel, rekord: &mut u32) {
 pub fn programm() {
     let mut rekord = konfig::rekord_schlange();
     let saat = SAAT.swap(0, core::sync::atomic::Ordering::Relaxed);
-    let mut s = Spiel::neu(if saat != 0 { saat } else { sys::zeitzaehler() ^ 0x9E37_79B9 });
+    let (mut stand, da) = Stand::laden("schlange");
+    let mut s = match Spiel::auspacken(&da) {
+        Some(da) if saat == 0 => da,
+        _ => Spiel::neu(if saat != 0 { saat } else { sys::zeitzaehler() ^ 0x9E37_79B9 }),
+    };
     let mut naechster = sys::zeit_ns();
     let mut neuer_rekord = false;
     // Steuerkreuz: Finger verfolgen, Taste darunter hervorheben
-    let mut zug = Zug::neu(KREUZ);
+    let mut zug = Zug::neu(kreuz());
     let mut gedrueckt: Option<Richtung> = None;
     // ein Wisch lenkt einmal: weitere Bildlauf-Ereignisse derselben Bewegung
     // (bis 0,15 s Pause) zählen nicht – sonst könnte ein schräger Wisch
     // eine zweite, ungewollte Abbiegung vormerken (Review 18.12.)
     let mut wisch_t = 0u32;
     sys::maske(0xC000_0027);
+    let mut gleiten: Option<Gleiten> = None;
+    let mut punkte_offen = false;
     loop {
-        let jetzt = sys::zeit_ns();
-        let warten = if s.zustand == Zustand::Laeuft { (naechster.saturating_sub(jetzt) / 10_000_000).clamp(1, 20) as u32 } else { 100 };
-        let vorher = s.zustand;
-        let mut alles = false;
+        let laeuft = s.zustand == Zustand::Laeuft;
+        let (vorher, blick) = (s.zustand, s.blick());
+        let mut alles = stand.frage_vorbei();
         let mut taste = gedrueckt;
-        match sys::warte_ereignis_max(warten) {
+        let ereignis = if laeuft && crate::bewegt() {
+            sys::warte_bild()
+        } else {
+            sys::warte_ereignis_max(if laeuft { (naechster.saturating_sub(sys::zeit_ns()) / 10_000_000).clamp(1, 20) as u32 } else { 100 })
+        };
+        if stand.takt(&mut Uhr::default()) {
+            if laeuft {
+                s.zustand = Zustand::Pause;
+            }
+            stand.sichern(s.packen());
+        }
+        match ereignis {
             1 => alles = true,
             2 => loop {
                 let c = sys::taste();
@@ -532,10 +672,16 @@ pub fn programm() {
             3 => match sys::knopf_id() >> 8 {
                 1 => {
                     rekord_merken(&s, &mut rekord);
+                    stand.sichern(s.packen());
                     return;
                 }
                 K_PAUSE => {
                     pause_umschalten(&mut s);
+                }
+                K_NEU if !stand.darf(K_NEU, s.angefangen()) => {
+                    // (während der Frage kriecht sie nicht weiter)
+                    s.zustand = Zustand::Pause;
+                    alles = true;
                 }
                 K_NEU => {
                     rekord_merken(&s, &mut rekord);
@@ -589,11 +735,20 @@ pub fn programm() {
             zug.schritt(0);
             taste = None;
         }
+        if s.zustand != Zustand::Laeuft || alles {
+            gleiten = None;
+        }
         if s.zustand == Zustand::Laeuft && vorher != Zustand::Laeuft {
-            naechster = sys::zeit_ns() + s.schritt_ms() * 1_000_000;
+            // Am Anfang geht es gleich los, nach der Pause bleibt noch Zeit
+            let warten = if vorher == Zustand::Bereit { 0 } else { s.schritt_ms() * 1_000_000 };
+            naechster = warten + if crate::bewegt() { sys::bild_zeit() } else { sys::zeit_ns() };
         }
         if alles || vorher != s.zustand {
-            zeichnen(&s, rekord, neuer_rekord, taste);
+            if !alles && (vorher, s.zustand) == (Zustand::Bereit, Zustand::Laeuft) {
+                loslaufen(&s, rekord, taste);
+            } else {
+                zeichnen(&s, &stand, rekord, neuer_rekord, taste);
+            }
             if vorher != s.zustand {
                 sys::debug_text(&format!("Schlange: {}", zuletzt()));
             }
@@ -601,30 +756,65 @@ pub fn programm() {
             kreuz_zeichnen(&s, taste);
         }
         gedrueckt = taste;
-        if s.zustand == Zustand::Laeuft && sys::zeit_ns() >= naechster {
-            naechster = naechster.max(sys::zeit_ns().saturating_sub(s.schritt_ms() * 1_000_000)) + s.schritt_ms() * 1_000_000;
+        let f = ui::farben();
+        // Mit Bewegung rechnet alles mit der Zeit des nächsten Bilds: Der Kopf
+        // geht ohne Halt von einem Schritt in den anderen
+        let bewegt = crate::bewegt();
+        let jetzt = if bewegt { sys::bild_zeit() } else { sys::zeit_ns() };
+        let mut neu: Vec<(i32, i32)> = Vec::new();
+        if blick != s.blick() {
+            neu.push(s.kopf());
+            neu.extend(gleiten.as_ref().map(|g| g.sch.alter_kopf));
+        }
+        if s.zustand == Zustand::Laeuft && jetzt >= naechster {
+            // (was der vorige Schritt offen liess, zeigt sich jetzt fertig)
+            if let Some(g) = gleiten.take() {
+                neu.extend(g.felder(&s).into_iter().flatten());
+            }
+            let dauer = s.schritt_ms() * 1_000_000;
+            let ab = naechster.max(jetzt.saturating_sub(dauer));
+            naechster = ab + dauer;
             let alte_punkte = s.punkte;
             if let Some(sch) = s.schritt() {
                 if s.zustand == Zustand::Vorbei {
                     neuer_rekord = s.punkte > rekord;
                     rekord_merken(&s, &mut rekord);
-                    zeichnen(&s, rekord, neuer_rekord, gedrueckt);
+                    zeichnen(&s, &stand, rekord, neuer_rekord, gedrueckt);
                     sys::debug_text(&format!("Schlange: vorbei → {}", zuletzt()));
                 } else {
-                    // Schwanz: sein neues Ende ist wieder rund
-                    let ende = s.koerper.back().copied();
-                    let f = ui::farben();
-                    sys::malen(|z| {
-                        for p in [sch.weg, sch.apfel, ende, Some(sch.alter_kopf), Some(sch.kopf)].into_iter().flatten() {
-                            feld_malen(z, f, &s, p);
-                        }
-                    });
-                    if s.punkte != alte_punkte {
-                        punkte_zeichnen(&s, rekord);
+                    let g = Gleiten { sch, ab, dauer, q: 1.0 };
+                    if bewegt {
+                        gleiten = Some(g);
+                    } else {
+                        // Schwanz: sein neues Ende ist wieder rund
+                        neu.extend(g.felder(&s).into_iter().flatten());
                     }
+                    punkte_offen |= s.punkte != alte_punkte;
                     merken(&s, rekord);
                 }
             }
+        }
+        if s.zustand != Zustand::Laeuft {
+            continue;
+        }
+        if let Some(g) = &mut gleiten {
+            let q = if bewegt { (jetzt.saturating_sub(g.ab) as f32 / g.dauer as f32).min(1.0) } else { 1.0 };
+            if q != g.q || !neu.is_empty() {
+                g.q = q;
+                neu.extend(g.felder(&s).into_iter().flatten());
+            }
+        }
+        if !neu.is_empty() {
+            neu.ordnen();
+            neu.dedup();
+            sys::neuzeichnen(3);
+            sys::malen(|z| neu.iter().for_each(|&p| feld_malen(z, f, &s, p, gleiten.as_ref())));
+            // (gezählt wird, wenn der Apfel auch zu sehen weg ist)
+            if punkte_offen && gleiten.is_none_or(|g| g.gefressen()) {
+                punkte_offen = false;
+                punkte_zeichnen(&s, rekord);
+            }
+            sys::neuzeichnen(2);
         }
     }
 }
@@ -641,6 +831,21 @@ fn pause_umschalten(s: &mut Spiel) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn datei_hin_und_zurueck() {
+        let mut s = Spiel::neu(7);
+        assert!(s.packen().is_empty());
+        s.lenken(Richtung::Hoch);
+        let k = s.kopf();
+        s.apfel = (k.0, k.1 - 1);
+        s.schritt();
+        let n = Spiel::auspacken(&s.packen()).unwrap();
+        assert_eq!((n.koerper, n.richtung, n.apfel, n.punkte, n.zustand), (s.koerper.clone(), Richtung::Hoch, s.apfel, 1, Zustand::Pause));
+        s.apfel = (3, zeilen());
+        assert!(Spiel::auspacken(&s.packen()).is_none(), "neben dem Feld");
+        assert!(Spiel::auspacken(&[0, 1, 1, 2, 2]).is_none(), "zu kurz");
+    }
 
     #[test]
     fn laufen_fressen_wachsen() {
@@ -663,8 +868,8 @@ mod tests {
     fn wand_und_eigener_koerper() {
         let mut s = Spiel::neu(3);
         s.lenken(Richtung::Hoch);
-        s.apfel = (0, ZEILEN - 1);
-        for _ in 0..ZEILEN {
+        s.apfel = (0, zeilen() - 1);
+        for _ in 0..zeilen() {
             s.schritt();
         }
         assert_eq!(s.zustand, Zustand::Vorbei, "Rand");
@@ -694,6 +899,7 @@ mod tests {
         let (kx, ky) = s.kopf();
         assert!(s.tippen(kx + 3, ky), "Tipp vor den Kopf startet geradeaus");
         assert!(s.tippen(kx, ky - 3), "Tipp über dem Kopf: hoch");
+        assert_eq!((s.blick(), s.richtung), (Richtung::Hoch, Richtung::Rechts), "sie schaut schon hin");
         assert!(s.lenken(Richtung::Links), "zweiter Wunsch quer zum ersten");
         assert!(!s.lenken(Richtung::Hoch), "höchstens zwei Wünsche");
         s.schritt();
@@ -701,7 +907,7 @@ mod tests {
         assert_eq!(s.richtung, Richtung::Links);
         assert_eq!(s.kopf(), (kx - 1, ky - 1));
         assert_eq!(feld_bei(feld_mitte(3, 4).0, feld_mitte(3, 4).1), Some((3, 4)));
-        assert_eq!(feld_bei(BX + SPALTEN * ZELLE, BY), None);
+        assert_eq!(feld_bei(BX + SPALTEN * ZELLE, by()), None);
     }
 
     #[test]
@@ -710,10 +916,10 @@ mod tests {
             let (x, y) = kreuz_mitte(r);
             assert_eq!(kreuz_richtung(x, y), Some(r));
         }
-        let (x, y, w, h) = KREUZ;
+        let (x, y, w, h) = kreuz();
         assert_eq!(kreuz_richtung(x + w / 2 + 5, y + h / 2 - 5), None, "Mitte");
         assert_eq!(kreuz_richtung(x + w - 10, y + 2), Some(Richtung::Hoch), "Ecke: nächste Seite");
-        assert!(x + w <= FW - 20 && y + h <= FH - 53 && KNOPF_Y + 40 < y);
+        assert!(x + w <= FW - 20 && y + h <= FH - 53 && knopf_y() + 40 < y);
     }
 
     /// Nur die geänderten Felder gezeichnet ergibt dasselbe wie alles neu.
@@ -735,7 +941,7 @@ mod tests {
             let (kx, ky) = s.kopf();
             let frei = [Richtung::Rechts, Richtung::Links, Richtung::Hoch, Richtung::Runter].into_iter().filter_map(|r| {
                 let (x, y) = (kx + r.d().0, ky + r.d().1);
-                let ok = (0..SPALTEN).contains(&x) && (0..ZEILEN).contains(&y) && !s.koerper.contains(&(x, y));
+                let ok = (0..SPALTEN).contains(&x) && (0..zeilen()).contains(&y) && !s.koerper.contains(&(x, y));
                 ok.then_some(((x - s.apfel.0).abs() + (y - s.apfel.1).abs(), r))
             });
             if let Some((_, r)) = frei.min_by_key(|k| k.0)
@@ -747,11 +953,14 @@ mod tests {
             if s.zustand == Zustand::Vorbei {
                 break;
             }
-            let ende = s.koerper.back().copied();
             {
+                // (unterwegs bleibt auch nichts stehen)
                 let mut z = Zeichner::neu(&mut p);
-                for q in [sch.weg, sch.apfel, ende, Some(sch.alter_kopf), Some(sch.kopf)].into_iter().flatten() {
-                    feld_malen(&mut z, f, &s, q);
+                for q in [0.0, 0.4, 0.8, 1.0] {
+                    let g = Gleiten { sch, ab: 0, dauer: 1, q };
+                    for p in g.felder(&s).into_iter().flatten() {
+                        feld_malen(&mut z, f, &s, p, Some(&g).filter(|_| q < 1.0));
+                    }
                 }
             }
             let g = ganz(&s);

@@ -12,7 +12,7 @@ pub mod seiten;
 pub mod sperrbild;
 
 use crate::shell::{self, Anwendung, LEISTE_H, NAME, VERSION, bild_auf, bildschirm, name, symbol};
-use crate::ui::{self, Lage, Schrift};
+use crate::ui::{self, Lage, Schrift, Zeichen};
 use core::sync::atomic::Ordering::Relaxed;
 use kern::fenster::FensterInfo;
 use kern::grafik::{Zeichner, zu565};
@@ -50,6 +50,12 @@ pub(crate) fn rechteck((x, y, w, h): Lage, farbe: u32) {
     if w > 0 && h > 0 {
         sys::rechteck((x as u32) << 16 | w as u32, (y as u32) << 16 | h as u32, farbe);
     }
+}
+
+/// Kasten mit feinem Rand.
+pub(crate) fn kasten((x, y, w, h): Lage, rand: u32, flaeche: u32) {
+    let (rand, flaeche) = (kern::thema::alt(rand), kern::thema::alt(flaeche));
+    sys::malen(|z| z.kasten(x, y, w, h, 1, rand, Some(flaeche)));
 }
 
 /// Knopf ohne Beschriftung (`id` mit Bit 30: unsichtbar).
@@ -197,18 +203,14 @@ pub(crate) fn leiste_zeichnen(w: i32, y0: i32, eigen: u32, symbole: &mut Vec<(us
         }
         if !verbunden && !verbindet {
             // getrennt: kleines rotes Kreuz
-            for d in 0..7 {
-                rechteck((x + 24 + d, 10 + d, 1, 1), 0xE04040);
-                rechteck((x + 30 - d, 10 + d, 1, 1), 0xE04040);
-            }
+            sys::malen(|z| z.form(x + 24, 10, (7, 7), kern::thema::alt(0xE04040), &|i, j| i == j || i == 6 - j));
         }
         x += WLAN_W;
     }
     if akku <= 100 {
         let ax = x + 2;
-        rechteck((ax, 16, 22, 14), 0xD0D0D0);
+        kasten((ax, 16, 22, 14), 0xD0D0D0, bg);
         rechteck((ax + 22, 20, 2, 6), 0xD0D0D0);
-        rechteck((ax + 1, 17, 20, 12), bg);
         rechteck((ax + 2, 18, (i32::from(akku) * 18 / 100).max(1), 10), if akku < 20 { 0xE04040 } else { 0x60D070 });
         text(ax + 28, ty, &format!("{akku}%"), tf);
         x += AKKU_W;
@@ -362,16 +364,16 @@ pub(crate) fn zelle_zeichnen(z: &mut Zeichner<'_>, b: &Rgba, name: &str, (x, y, 
 /// hell hinterlegt.
 pub(crate) fn raster_zeichnen(z: &mut Zeichner<'_>, a: &crate::anordnung::Anordnung, gezogen: Option<usize>) {
     use crate::anordnung::{SPALTEN, Teil, ZEILEN, rechteck};
-    let f = zu565(0xC8D4E8);
+    const F: u32 = 0xC8D4E8;
     for (c, r) in (0..SPALTEN).flat_map(|c| (0..ZEILEN).map(move |r| (c, r))).filter(|&(c, r)| a.bei(c, r).is_none()) {
         let (x, y, cw, ch) = rechteck(Teil::App(""), c, r);
         for d in (0..cw - 8).step_by(8) {
-            z.fuellen565(x + 4 + d, y + 2, 4, 1, f);
-            z.fuellen565(x + 4 + d, y + ch - 3, 4, 1, f);
+            z.haarlinie(x + 4 + d, y + 2, 4, 1, F);
+            z.haarlinie(x + 4 + d, y + ch - 3, 4, 1, F);
         }
         for d in (0..ch - 8).step_by(8) {
-            z.fuellen565(x + 2, y + 4 + d, 1, 4, f);
-            z.fuellen565(x + cw - 3, y + 4 + d, 1, 4, f);
+            z.haarlinie(x + 2, y + 4 + d, 1, 4, F);
+            z.haarlinie(x + cw - 3, y + 4 + d, 1, 4, F);
         }
     }
     for (i, &(t, c, r)) in a.teile.iter().enumerate() {
@@ -380,23 +382,15 @@ pub(crate) fn raster_zeichnen(z: &mut Zeichner<'_>, a: &crate::anordnung::Anordn
         if zieht {
             z.schleier(x + 2, y + 2, cw - 4, ch - 4, 0xFFFFFF, 14);
         }
-        rahmen(z, (x + 2, y + 2, cw - 4, ch - 4), if zieht { 0xFFFFFF } else { 0xA8B8D0 });
+        z.kasten(x + 2, y + 2, cw - 4, ch - 4, 1, if zieht { 0xFFFFFF } else { 0xA8B8D0 }, None);
     }
-}
-
-fn rahmen(z: &mut Zeichner<'_>, (x, y, w, h): Lage, farbe: u32) {
-    let c = zu565(farbe);
-    z.fuellen565(x, y, w, 1, c);
-    z.fuellen565(x, y + h - 1, w, 1, c);
-    z.fuellen565(x, y, 1, h, c);
-    z.fuellen565(x + w - 1, y, 1, h, c);
 }
 
 /// Hinweis unten im Modus „Anordnen“.
 pub(crate) fn anordnen_hinweis(z: &mut Zeichner<'_>, w: i32, h: i32) {
     let y = h - LEISTE_H - 24;
     z.fuellen565(0, y, w, 24, zu565(0x1C2838));
-    z.fuellen565(0, y, w, 1, zu565(0x6F8FC0));
+    z.haarlinie(0, y, w, 1, 0x6F8FC0);
     let s = t("Drag to move  -  tap to finish", "Ziehen: verschieben  -  Tippen: fertig");
     zt(z, (w - breit(s)) / 2, y + 4, s, 0xFFFFFF);
 }
@@ -414,8 +408,7 @@ pub(crate) fn widget_zeichnen(z: &mut Zeichner<'_>, art: crate::widgets::Kachel,
     let zeichen = ((w - 16) / 8) as usize;
     let fl = |z: &mut Zeichner<'_>, x: i32, y: i32, w: i32, h: i32, c: u32| z.fuellen565(x, y, w, h, zu565(c));
     let gross = |z: &mut Zeichner<'_>, stil: Schrift, x: i32, y: i32, s: &str, c: u32| kern::glatt::zeichnen(z, stil, x, y, s, c);
-    fl(z, x0, y, w, h, 0x3A5A8A);
-    fl(z, x0 + 1, y + 1, w - 2, h - 2, HG);
+    z.kasten(x0, y, w, h, 1, 0x3A5A8A, Some(HG));
     match art {
         Kachel::Uhr => {
             let (hm, d, f) = match s.minute {
@@ -448,8 +441,7 @@ pub(crate) fn widget_zeichnen(z: &mut Zeichner<'_>, art: crate::widgets::Kachel,
         Kachel::Akku => {
             let y = y + (h - 44).max(0) / 2;
             let p = s.akku.unwrap_or(0);
-            fl(z, x0 + 10, y + 10, 44, 24, BLASS);
-            fl(z, x0 + 12, y + 12, 40, 20, HG);
+            z.kasten(x0 + 10, y + 10, 44, 24, 2, BLASS, Some(HG));
             fl(z, x0 + 54, y + 17, 4, 10, BLASS);
             fl(z, x0 + 14, y + 14, (36 * i32::from(p) / 100).max(1), 16, if p < 20 { 0xE04040 } else { 0x60D070 });
             gross(z, Schrift::Riesig, x0 + 68, y + 6, &format!("{p} %"), WEISS);
@@ -458,12 +450,10 @@ pub(crate) fn widget_zeichnen(z: &mut Zeichner<'_>, art: crate::widgets::Kachel,
         Kachel::Termin | Kachel::Monat | Kachel::Notiz | Kachel::Foto | Kachel::Musik => {}
         Kachel::Wecker => {
             let y = y + (h - 36).max(0) / 2;
-            let m = s.wecker.unwrap_or(0);
+            let m = s.schlummert.or(s.wecker).unwrap_or(0);
             // Glocke: oben halbrund, unten breiter, Klöppel
-            for i in 0..18i32 {
-                let halb = if i < 8 { ((64 - (8 - i) * (8 - i)) as f32).sqrt() as i32 } else { 8 + (i - 8) / 3 };
-                fl(z, x0 + 24 - halb, y + 6 + i, 2 * halb + 1, 1, BLASS);
-            }
+            let halb = |i: i32| if i < 8 { ((64 - (8 - i) * (8 - i)) as f32).sqrt() as i32 } else { 8 + (i - 8) / 3 };
+            z.form(x0 + 13, y + 6, (23, 18), BLASS, &|x, y| (x - 11).abs() <= halb(y));
             fl(z, x0 + 21, y + 26, 7, 4, BLASS);
             zt(z, x0 + 44, y + 10, &format!("{} {:02}:{:02}", t("Alarm", "Wecker"), m / 60, m % 60), WEISS);
         }
@@ -497,7 +487,8 @@ pub(crate) fn meldung_lage(inhalt: &str) -> Lage {
 /// Inhalt des Meldungsfensters; OK ist Knopf 2.
 pub(crate) fn meldung_zeichnen(inhalt: &str) {
     let zeilen = meldung_zeilen(inhalt);
-    bild_auf(&symbol(14, 48), 10, 10, |_, _| 0);
+    // (unter den alten Symbolen steht keines für „Hinweis“)
+    sys::malen(|z| ui::z_zeichen(z, 36, 34, 40, Zeichen::Info, kern::thema::akzent_text()));
     for (i, z) in zeilen.iter().enumerate() {
         text(70, 14 + i as i32 * 20, z, 0x202020);
     }
@@ -528,8 +519,7 @@ pub(crate) fn info_zeichnen(geraet: &str) {
 
 /// Benachrichtigung (`@notify`): helles Feld mit farbigem Quadrat.
 pub(crate) fn notiz_zeichnen(zeilen: &[String], titel: bool, symbol: Option<char>, w: i32, h: i32) {
-    rechteck((0, 0, w, h), 0x404450);
-    rechteck((1, 1, w - 2, h - 2), 0xF8F8F8);
+    kasten((0, 0, w, h), 0x404450, 0xF8F8F8);
     let tx = if let Some(s) = symbol {
         let (farbe, zeichen) = match s {
             'I' => (0x2A6FD6, "i"),
@@ -564,7 +554,9 @@ pub(crate) fn notiz_zeichnen(zeilen: &[String], titel: bool, symbol: Option<char
 
 /// Höhe des Suchfensters: passt über die Bildschirmtastatur, die hier über
 /// der Taskleiste liegt.
-pub const SUCHE_H: i32 = 360 - LEISTE_H - crate::tastatur::HOEHE;
+pub fn suche_h() -> i32 {
+    kern::fenster::hoehe() - LEISTE_H - crate::tastatur::HOEHE
+}
 /// Treffer nebeneinander.
 pub const SUCHE_MAX: usize = 5;
 
@@ -577,8 +569,8 @@ pub fn treffer_lage(i: usize, breite: i32) -> Lage {
 /// Grund und Schliessen-Knopf der Suche.
 pub(crate) fn suche_grund(k_zu: u32, bw: i32) {
     sys::malen(|z| {
-        ui::alt_rechteck(z, (0, 0, bw, SUCHE_H), HELL);
-        ui::alt_rechteck(z, (0, SUCHE_H - 1, bw, 1), 0x8A8A8A);
+        ui::alt_rechteck(z, (0, 0, bw, suche_h()), HELL);
+        z.haarlinie(0, suche_h() - 1, bw, 1, kern::thema::alt(0x8A8A8A));
     });
     ui::knopf(k_zu, (bw - 124, 3, 116, 34), ui::Art::Normal, t("Close", "Schliessen"));
 }

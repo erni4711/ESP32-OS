@@ -459,8 +459,12 @@ void M_ScanSaves (void)
 		f = fopen (name, "r");
 		if (!f)
 			continue;
-		fscanf (f, "%i\n", &version);
-		fscanf (f, "%79s\n", name);
+		// (leer: beim Speichern fiel der Strom aus)
+		if (fscanf (f, "%i\n", &version) != 1 || fscanf (f, "%79s\n", name) != 1)
+		{
+			fclose (f);
+			continue;
+		}
 		strncpy (m_filenames[i], name, sizeof(m_filenames[i])-1);
 
 	// change _ back to space

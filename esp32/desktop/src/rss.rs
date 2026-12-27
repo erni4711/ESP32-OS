@@ -11,6 +11,7 @@
 
 use crate::Satz;
 use crate::ui::{self, Art, Bildlauf, Lage, Schrift, Zeichen};
+use kern::abruf::{Nebenher, STAPEL_TLS};
 use kern::glatt;
 use kern::grafik::Zeichner;
 use kern::sprache::t;
@@ -38,11 +39,17 @@ pub const K_MELDUNG: u32 = 30;
 
 /// Arbeitsbereich: Breite, Höhe.
 const IW: i32 = FW - 10;
-const IH: i32 = FH - 53;
+fn ih() -> i32 {
+    FH - 53 + crate::hoeher(24)
+}
 /// Kopf: Reiter und runde Knöpfe bzw. „Zurück“ (44 px)
 const KOPF_CY: i32 = 24;
 /// Sicht der Liste bzw. des Textes (bis zum unteren Rand)
-const SICHT: Lage = (0, 50, IW, IH - 50);
+fn sicht() -> Lage {
+    (0, 50, IW, ih() - 50)
+}
+/// Platz für einen Hinweis unter ihr
+const HINWEIS_H: i32 = 46;
 const ZEILE_H: i32 = 48;
 /// Lesetext: linker Rand, Breite, Zeilenabstand
 const TEXT_X: i32 = 18;
@@ -51,9 +58,10 @@ const TEXT_H: i32 = 23;
 /// Zeilenabstand der Überschrift
 const TITEL_H: i32 = 28;
 
-/// Vorgaben ohne gespeicherte Feeds.
+/// Vorgaben ohne gespeicherte Feeds: Adressen, die nicht weiterleiten (jeder
+/// Umweg kostet am Gerät eine neue verschlüsselte Verbindung, 0,6 s).
 pub const VORGABEN: [(&str, &str); 3] = [
-    ("Tagesschau", "https://www.tagesschau.de/xml/rss2/"),
+    ("Tagesschau", "https://www.tagesschau.de/infoservices/alle-meldungen-100~rss2.xml"),
     ("SRF News", "https://www.srf.ch/news/bnf/rss/1646"),
     ("heise", "https://www.heise.de/rss/heise-atom.xml"),
 ];
@@ -141,7 +149,7 @@ pub fn entitaeten(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         aus.push_str(&rest[..i]);
         let nach = &rest[i + 1..];
-        let ende = nach.find(';').filter(|&e| e <= 10);
+        let ende = nach.bytes().take(11).position(|b| b == b';');
         let ersatz = ende.and_then(|e| {
             let n = &nach[..e];
             let c = match n {
@@ -151,6 +159,7 @@ pub fn entitaeten(s: &str) -> String {
                 "quot" => Some('"'),
                 "apos" => Some('\''),
                 "nbsp" => Some(' '),
+                "shy" => Some('\u{AD}'),
                 "auml" => Some('ä'),
                 "ouml" => Some('ö'),
                 "uuml" => Some('ü'),
@@ -225,19 +234,24 @@ pub fn saeubern(s: &str) -> String {
     darstellbar(&s).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Die Systemschrift kennt Unicode bis U+058A (Latein, Griechisch,
-/// Kyrillisch): Gedankenstriche, typografische Anführungszeichen usw. als
-/// ASCII, Unbekanntes (Emoji, …) als Leerzeichen statt Kästchen.
+/// Was die Schrift kennt, bleibt („Zitat“, 5 €); die Pixelschrift im Stil
+/// „KolibriOS“ kennt nur Unicode bis U+058A (Latein, Griechisch, Kyrillisch):
+/// Gedankenstriche usw. dort als ASCII. Unbekanntes (Emoji, …) wird ein
+/// Leerzeichen statt eines Kästchens, Unsichtbares (Trennstellen) fällt weg.
 pub fn darstellbar(s: &str) -> String {
+    let alt = kern::thema::oldschool();
     let mut aus = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
-            '\u{2010}'..='\u{2015}' | '\u{2212}' => aus.push('-'),
-            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{2032}' | '\u{2039}' | '\u{203A}' => aus.push('\''),
-            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' | '\u{2033}' => aus.push('"'),
-            '\u{2026}' => aus.push_str("..."),
+            '\u{AD}' | '\u{200B}'..='\u{200F}' | '\u{2060}' | '\u{FE0F}' | '\u{FEFF}' => {}
+            // (U+0080 bis U+009F: Zeichen aus Windows-1252, von Radiosendern)
+            '\u{A0}'.. if !alt && kern::glatt::kennt(Schrift::Text, c) => aus.push(c),
+            '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{96}' | '\u{97}' => aus.push('-'),
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{2032}' | '\u{2039}' | '\u{203A}' | '\u{91}' | '\u{92}' => aus.push('\''),
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' | '\u{2033}' | '\u{84}' | '\u{93}' | '\u{94}' => aus.push('"'),
+            '\u{2026}' | '\u{85}' => aus.push_str("..."),
             '\u{2022}' => aus.push('·'),
-            '\u{20AC}' => aus.push_str("EUR"),
+            '\u{20AC}' | '\u{80}' => aus.push_str("EUR"),
             c if (c as u32) < 0x58B => aus.push(c),
             _ => aus.push(' '),
         }
@@ -253,18 +267,43 @@ pub fn datum_kurz(s: &str) -> String {
     let s = s.trim();
     // ISO: 2026-12-21T10:15:00Z
     // Review Z59: nur reines ASCII schneiden (sonst Absturz mitten im Zeichen)
-    if s.len() >= 16 && s.is_char_boundary(16) && s[..16].is_ascii() && s.as_bytes()[4] == b'-' && s.as_bytes()[10] == b'T' {
-        return format!("{}.{}.{} {}", &s[8..10], &s[5..7], &s[..4], &s[11..16]);
-    }
-    // RFC 822: Sat, 21 Dec 2026 10:15:00 +0100
-    let teile: Vec<&str> = s.split_once(',').map_or(s, |(_, r)| r).split_whitespace().collect();
-    if let [tag, monat, jahr, zeit, ..] = teile.as_slice() {
-        if let Some(m) = MONATE.iter().position(|n| monat.eq_ignore_ascii_case(n)) {
-            let tag: u32 = tag.parse().unwrap_or(0);
-            return format!("{tag:02}.{:02}.{jahr} {}", m + 1, zeit.get(..5).unwrap_or(zeit));
+    let gelesen = if s.is_ascii() && s.len() >= 16 && s.as_bytes()[4] == b'-' && s.as_bytes()[10] == b'T' {
+        ortszeit(&s[8..10], s[5..7].parse().unwrap_or(0), &s[..4], &s[11..])
+    } else {
+        // RFC 822: Sat, 21 Dec 2026 10:15:00 +0100
+        let mut teile = s.split_once(',').map_or(s, |(_, r)| r).trim_start().splitn(4, ' ');
+        let mut teil = || teile.next().unwrap_or("");
+        let (tag, monat, jahr, zeit) = (teil(), teil(), teil(), teil());
+        MONATE.iter().position(|n| monat.eq_ignore_ascii_case(n)).and_then(|m| ortszeit(tag, m as u32 + 1, jahr, zeit))
+    };
+    gelesen.unwrap_or_else(|| s.to_string())
+}
+
+/// Zeitzonen mit Namen (RFC 822 und die hiesigen), Stunden vor UTC.
+const ZONEN: [(&str, i64); 18] = [("Z", 0), ("GMT", 0), ("UT", 0), ("UTC", 0), ("WET", 0), ("BST", 1), ("CET", 1), ("MEZ", 1), ("CEST", 2), ("MESZ", 2), ("EST", -5), ("EDT", -4), ("CST", -6), ("CDT", -5), ("MST", -7), ("MDT", -6), ("PDT", -7), ("PST", -8)];
+
+/// Datum und `zeit` („10:15:00 +0100“, „…Z“, „… GMT“) in der Zeit, die hier
+/// gilt; ohne Zone oder mit einer unbekannten bleibt sie, wie sie ist.
+#[cfg_attr(target_os = "espidf", optimize(size))]
+fn ortszeit(tag: &str, m: u32, jahr: &str, zeit: &str) -> Option<String> {
+    use kern::zeit::{datum_aus_tagen, lokal, tage_aus_datum};
+    let zahl = |s: Option<&str>| s.and_then(|s| s.parse::<i64>().ok());
+    // „10:15“ und „1015“
+    let minuten = |s: &str| Some(zahl(s.get(..2))? * 60 + zahl(s.get(2..4)).or(zahl(s.get(3..5)))?);
+    let mut l = tage_aus_datum(jahr.parse::<u16>().ok()?.into(), m, tag.parse::<u8>().ok()?.into()) * 86_400 + minuten(zeit)? * 60;
+    let zone = match zeit.find(['+', '-']) {
+        Some(ab) => minuten(zeit.get(ab + 1..)?).map(|m| if zeit.as_bytes()[ab] == b'-' { -m } else { m }),
+        None => {
+            let name = zeit.trim_start_matches(|c: char| !c.is_ascii_alphabetic());
+            ZONEN.iter().find(|z| name.trim_end().eq_ignore_ascii_case(z.0)).map(|z| z.1 * 60)
         }
+    };
+    if let Some(zone) = zone {
+        l = lokal(l - zone * 60);
     }
-    s.to_string()
+    let (y, m, d) = datum_aus_tagen(l.div_euclid(86_400));
+    let s = l.rem_euclid(86_400) / 60;
+    Some(format!("{d:02}.{m:02}.{y} {:02}:{:02}", s / 60, s % 60))
 }
 
 /// Feed lesen: (Titel des Feeds, Meldungen).
@@ -390,12 +429,19 @@ impl Umbruch {
     fn hoehe(&self) -> i32 {
         self.titel.len() as i32 * TITEL_H + 40 + self.text.len().max(1) as i32 * TEXT_H + 16
     }
+
+    /// Hier beginnt der Text, unter Titel und Datum.
+    fn kopf(&self) -> i32 {
+        6 + self.titel.len() as i32 * TITEL_H + 24 + 6
+    }
 }
 
 #[derive(Default)]
 struct Zustand {
     feeds: Vec<(String, String)>,
     aktiv: usize,
+    /// Seit wann (1/100 s)
+    aktiv_ab: u32,
     /// geladene Meldungen je Feed
     geladen: Vec<Option<Vec<Meldung>>>,
     lauf: Bildlauf,
@@ -404,6 +450,8 @@ struct Zustand {
     umbruch: Option<Umbruch>,
     text: Bildlauf,
     meldung: Option<(Satz, Hinweis)>,
+    /// Adresse des Feeds, der gerade kommt
+    kommt: Option<(String, Nebenher<Result<Vec<Meldung>, Satz>>)>,
 }
 
 static ZUSTAND: crate::Textmerker = crate::Textmerker::neu();
@@ -425,7 +473,7 @@ pub fn zuletzt() -> String {
 // Titel von Musik und Internetradio.
 
 fn fremd(stil: Schrift, s: &str) -> bool {
-    !kern::thema::oldschool() && s.chars().any(|c| c as u32 >= 0x180 && (c as u32) < 0x58B && glatt::glyphe(stil as u8, c as u32).is_none())
+    !kern::thema::oldschool() && s.chars().any(|c| c as u32 >= 0x180 && (c as u32) < 0x58B && !glatt::kennt(stil, c))
 }
 
 pub(crate) fn textbreite(stil: Schrift, s: &str) -> i32 {
@@ -455,65 +503,86 @@ fn meldungen(z: &Zustand) -> &[Meldung] {
     z.geladen.get(z.aktiv).and_then(|g| g.as_deref()).unwrap_or(&[])
 }
 
-fn zeichnen(z: &mut Zustand) {
-    zeichnen_teil(z, true);
+/// Die offene Meldung.
+fn offen(z: &Zustand) -> Option<usize> {
+    z.offen.filter(|&i| i < meldungen(z).len())
 }
 
-/// `alles` false: nur die Liste bzw. den Text malen (Bildlauf); die Knöpfe
-/// entstehen neu.
-fn zeichnen_teil(z: &mut Zustand, alles: bool) {
+/// Schwebt unten eine Meldung über der Liste oder dem Text?
+fn mit_hinweis(z: &Zustand) -> bool {
+    z.meldung.is_some() && (!meldungen(z).is_empty() || z.feeds.is_empty())
+}
+
+/// Die Liste bzw. der offene Text als Rollfläche; None: Es gibt keine.
+fn mit_sicht<R>(z: &mut Zustand, f: impl FnOnce(&ui::Rollbild<'_>, &mut Bildlauf, &mut dyn FnMut(&ui::Teil)) -> R) -> Option<R> {
+    let (x, y, b, h) = sicht();
+    // unten steht der Hinweis
+    let h = if mit_hinweis(z) { h - HINWEIS_H } else { h };
+    let bild = |inhalt: i32| ui::Rollbild::neu((x, y, b, h), inhalt).leiste((IW - 8, y + 4, 3, h - 12), 0);
+    let e;
+    if let Some(i) = offen(z) {
+        let u = z.umbruch.as_ref()?;
+        let mut lauf = z.text;
+        e = f(&bild(u.hoehe()).nr(0, 1000 + i as u32).zeilen(u.kopf(), TEXT_H), &mut lauf, &mut |teil| text_malen(&meldungen(z)[i], u, teil));
+        z.text = lauf;
+    } else {
+        let n = meldungen(z).len() as i32;
+        if n == 0 {
+            return None;
+        }
+        let mut lauf = z.lauf;
+        e = f(&bild(n * ZEILE_H).nr(0, z.aktiv as u32).zeilen(0, ZEILE_H), &mut lauf, &mut |teil| liste_malen(z, teil));
+        z.lauf = lauf;
+    }
+    Some(e)
+}
+
+/// „KolibriOS“: Ist der Inhalt geschoben, trennt eine Linie ihn vom Kopf.
+fn linie(z: &Zustand) {
+    if kern::thema::oldschool() {
+        let l = (8, sicht().1 - 1, IW - 16, 1);
+        ui::grund(l);
+        if (if offen(z).is_some() { z.text.oben } else { z.lauf.oben }) > 0 {
+            sys::malen(|m| ui::z_linie(m, ui::farben(), l.0, l.1, l.2));
+        }
+    }
+}
+
+fn merken(z: &Zustand) {
+    ZUSTAND.setzen(&format!("Feed {}, Meldungen {}, offen {:?}, oben {}, Text {}", z.aktiv, meldungen(z).len(), z.offen, z.lauf.oben, z.text.oben));
+}
+
+fn zeichnen(z: &mut Zustand) {
     // Umbruch zuerst (andere Schrift nach einem Wechsel des Stils)
-    let offen = z.offen.filter(|&i| i < meldungen(z).len());
+    let offen = offen(z);
     match offen {
         Some(i) if z.umbruch.as_ref().is_none_or(|u| u.alt != kern::thema::oldschool()) => z.umbruch = Some(Umbruch::neu(&meldungen(z)[i])),
         None => z.umbruch = None,
         _ => {}
     }
     sys::neuzeichnen(1);
-    if alles {
-        sys::fenster_fuellend((FX, FY, FW, FH), 0xF4F5F7, t("News", "Nachrichten"));
-        ui::seite();
-    } else {
-        sys::malbereich(Some(SICHT));
-        ui::grund(SICHT);
+    sys::fenster_fuellend((FX, FY, FW, FH + crate::hoeher(24)), 0xF4F5F7, t("News", "Nachrichten"));
+    ui::seite();
+    match offen {
+        Some(i) => lesekopf_zeichnen(z, &meldungen(z)[i]),
+        None => reiter_zeichnen(z),
     }
-    let n = meldungen(z).len();
-    match (offen, z.umbruch.take()) {
-        (Some(i), Some(u)) => {
-            z.text.setzen(z.text.oben, u.hoehe(), SICHT.3);
-            lesen_zeichnen(z, &meldungen(z)[i], &u);
-            z.umbruch = Some(u);
-        }
-        _ => {
-            z.lauf.setzen(z.lauf.oben, n as i32 * ZEILE_H, SICHT.3);
-            reiter_zeichnen(z);
-            if n > 0 {
-                sys::malbereich(Some(SICHT));
-                liste_zeichnen(z);
-            } else {
-                leer_zeichnen(z);
-            }
-        }
+    if mit_sicht(z, |r, lauf, malen| r.zeichnen(lauf, malen)).is_none() {
+        leer_zeichnen(z);
     }
-    // geschoben: Linie zwischen Kopf und Inhalt
-    if kern::thema::oldschool() && (if offen.is_some() { z.text.oben } else { z.lauf.oben }) > 0 {
-        sys::malen(|m| ui::z_linie(m, ui::farben(), 8, SICHT.1, IW - 16));
+    linie(z);
+    if let Some((s, was)) = z.meldung.as_ref().filter(|_| mit_hinweis(z)) {
+        ui::meldung((10, ih() - 42 - crate::hoeher(8), IW - 20, 34), &s.text(), *was != Hinweis::Fehler);
     }
-    // über einer Liste oder einem Text schwebt die Meldung unten
-    if let Some((s, was)) = z.meldung.as_ref().filter(|_| n > 0 || z.feeds.is_empty()) {
-        ui::grund((0, IH - 46, IW, 46));
-        ui::meldung((10, IH - 42, IW - 20, 34), &s.text(), *was != Hinweis::Fehler);
-    }
-    sys::malbereich(None);
     MELDUNG.setzen(&z.meldung.as_ref().map_or(String::new(), |(m, _)| m.text()));
-    ZUSTAND.setzen(&format!("Feed {}, Meldungen {n}, offen {:?}, oben {}, Text {}", z.aktiv, z.offen, z.lauf.oben, z.text.oben));
+    merken(z);
     sys::neuzeichnen(2);
 }
 
 /// Runder Knopf im Kopf.
-fn rund(id: u32, cx: i32, was: Zeichen) {
-    sys::malen(|m| ui::z_rund(m, ui::farben(), cx, KOPF_CY, 20, was));
-    ui::ziel(id, (cx - 22, KOPF_CY - 22, 44, 44));
+fn rund(id: u32, (cx, cy): (i32, i32), was: Zeichen) {
+    sys::malen(|m| ui::z_rund(m, ui::farben(), cx, cy, 20, was));
+    ui::ziel(id, (cx - 22, cy - 22, 44, 44));
 }
 
 /// Kopf der Liste: ein Reiter je Feed, rechts „+“ und das Menü des Feeds.
@@ -521,49 +590,51 @@ fn reiter_zeichnen(z: &Zustand) {
     if z.feeds.is_empty() {
         return;
     }
-    let mut x = IW - 30;
-    rund(K_MEHR, x, Zeichen::Mehr);
+    // die Reiter oben wie in den anderen Programmen
+    let cy = kopf_cy();
+    rund(K_MEHR, (IW - 30, cy), Zeichen::Mehr);
     if z.feeds.len() < MAX_FEEDS {
-        x -= 48;
-        rund(K_NEU, x, Zeichen::Plus);
+        rund(K_NEU, (IW - 78, cy), Zeichen::Plus);
     }
-    let namen: Vec<&str> = z.feeds.iter().map(|f| f.0.as_str()).collect();
-    let b = (x - 22 - 8 - 8).min(namen.len() as i32 * 160);
-    ui::reiter(K_REITER, (8, KOPF_CY - 23, b, 46), &namen, z.aktiv);
+    let (schiene, namen) = schiene(z);
+    ui::reiter(K_REITER, schiene, &namen, z.aktiv);
+}
+
+fn kopf_cy() -> i32 {
+    if kern::thema::oldschool() { KOPF_CY } else { ui::REITER_H / 2 }
+}
+
+/// Lage der Reiter und was darauf steht.
+fn schiene(z: &Zustand) -> (ui::Lage, Vec<&str>) {
+    let n = z.feeds.len();
+    let x = if n < MAX_FEEDS { IW - 78 } else { IW - 30 };
+    ((8, kopf_cy() - 23, (x - 22 - 8 - 8).min(n as i32 * 160), 46), z.feeds.iter().map(|f| f.0.as_str()).collect())
 }
 
 /// Meldungen: Titel, darunter Quelle und Zeit.
-fn liste_zeichnen(z: &Zustand) {
+fn liste_malen(z: &Zustand, teil: &ui::Teil) {
     let f = ui::farben();
     let liste = meldungen(z);
     let quelle = z.feeds.get(z.aktiv).map_or("", |f| f.0.as_str());
-    let unten: Vec<String> = z.lauf.zeilen(liste.len(), ZEILE_H, SICHT.3).map(|(i, _)| if liste[i].datum.is_empty() { quelle.to_string() } else { format!("{quelle} · {}", liste[i].datum) }).collect();
-    let inhalt = liste.len() as i32 * ZEILE_H;
-    let mut kanten = ui::Kanten::neu(SICHT, z.lauf.oben, inhalt);
-    sys::malen(|m| {
-        kanten.z_merken(m);
-        for ((i, y), unten) in z.lauf.zeilen(liste.len(), ZEILE_H, SICHT.3).zip(&unten) {
-            let y = SICHT.1 + y;
-            let titel = if liste[i].titel.is_empty() { &liste[i].text } else { &liste[i].titel };
-            z_zeile(m, TEXT_X, y + 16, TEXT_B - 26, Schrift::Text, titel, f.text);
-            z_zeile(m, TEXT_X, y + 34, TEXT_B - 26, Schrift::Klein, unten, f.text2);
+    for (i, y) in teil.zeilen(liste.len(), ZEILE_H) {
+        let l = &liste[i];
+        let unten = if l.datum.is_empty() { quelle.to_string() } else { format!("{quelle} · {}", l.datum) };
+        sys::malen(|m| {
+            z_zeile(m, TEXT_X, y + 16, TEXT_B - 26, Schrift::Text, if l.titel.is_empty() { &l.text } else { &l.titel }, f.text);
+            z_zeile(m, TEXT_X, y + 34, TEXT_B - 26, Schrift::Klein, &unten, f.text2);
             ui::z_zeichen(m, IW - 26, y + ZEILE_H / 2, 16, Zeichen::Vor, f.text3);
             if i + 1 < liste.len() {
                 ui::z_linie(m, f, TEXT_X, y + ZEILE_H - 1, IW - TEXT_X - 18);
             }
-        }
-        kanten.z_malen(m);
-        ui::z_bildlauf(m, f, (IW - 8, SICHT.1 + 4, 3, SICHT.3 - 12), inhalt, SICHT.3, z.lauf.oben);
-    });
-    for (i, y) in z.lauf.zeilen(liste.len(), ZEILE_H, SICHT.3) {
-        ui::ziel_in(K_MELDUNG + i as u32, (8, SICHT.1 + y, IW - 20, ZEILE_H), SICHT);
+        });
+        teil.ziel(K_MELDUNG + i as u32, (8, y, IW - 20, ZEILE_H));
     }
 }
 
-/// Das Board hat WLAN, ist aber nicht verbunden.
+/// Nicht verbunden, auch solange das WLAN noch startet.
 /// (im Stil „KolibriOS“ alles wie früher)
 fn wlan_fehlt() -> bool {
-    !kern::thema::oldschool() && kern::wlan::vorhanden() && !kern::wlan::zustand().verbunden
+    !kern::thema::oldschool() && !kern::wlan::zustand().verbunden
 }
 
 /// Keine Meldungen: lädt, Fehler mit „Neu laden“ bzw. „WLAN einrichten“ oder
@@ -580,6 +651,19 @@ fn leer_zeichnen(z: &Zustand) {
         Some(_) => (Zeichen::Warnung, f.orange, t("Nothing loaded", "Nichts geladen"), s.as_str()),
         None => return,
     };
+    if !kern::thema::oldschool() {
+        let l = if ohne { (8, 0, IW - 16, 210) } else { sicht() };
+        let laedt = !ohne && matches!(z.meldung, Some((_, Hinweis::Laedt)));
+        let y = crate::netzwerk::leerzustand(l, was, gross, klein, !laedt);
+        if ohne {
+            crate::netzwerk::leerknopf(K_NEU, l, y, Some(Zeichen::Plus), t("Add feed", "Feed hinzufügen"));
+        } else if ohne_wlan && !laedt {
+            crate::netzwerk::leerknopf(K_WLAN, l, y, None, t("Set up Wi-Fi", "WLAN einrichten"));
+        } else if !laedt {
+            crate::netzwerk::leerknopf(K_LADEN, l, y, None, t("Reload", "Neu laden"));
+        }
+        return;
+    }
     let mitte = IW / 2;
     // ohne Feeds gibt es keinen Kopf
     let y = if ohne { 22 } else { 60 };
@@ -601,95 +685,188 @@ fn leer_zeichnen(z: &Zustand) {
     }
 }
 
-/// Offene Meldung: Kopf mit „Zurück“ und „Im Browser“, darunter Titel, Datum
-/// und Text zum Schieben.
-fn lesen_zeichnen(z: &Zustand, m: &Meldung, u: &Umbruch) {
+/// Kopf der offenen Meldung: „Zurück“ und „Im Browser“.
+fn lesekopf_zeichnen(z: &Zustand, m: &Meldung) {
     let f = ui::farben();
     let quelle = z.feeds.get(z.aktiv).map_or("", |f| f.0.as_str());
     let im_browser = t("Open in browser", "Im Browser");
     let b = glatt::breite(Schrift::TextFett, im_browser) + 48;
-    rund(K_ZURUECK, 30, Zeichen::Zurueck);
+    rund(K_ZURUECK, (30, KOPF_CY), Zeichen::Zurueck);
     sys::zurueck_setzen(K_ZURUECK);
     sys::malen(|p| z_zeile(p, 62, KOPF_CY, IW - 8 - b - 12 - 62, Schrift::Titel, quelle, f.text));
     if !m.link.is_empty() {
         ui::knopf_mit(K_BROWSER, (IW - 8 - b, KOPF_CY - 21, b, 42), Art::Haupt, Some(Zeichen::Welt), im_browser);
     }
-    let oben = z.text.oben;
-    let kanten = ui::Kanten::merken(SICHT, oben, u.hoehe());
-    sys::malbereich(Some(SICHT));
+}
+
+/// Offene Meldung: Titel, Datum und Text.
+fn text_malen(m: &Meldung, u: &Umbruch, teil: &ui::Teil) {
+    let f = ui::farben();
+    // die Pixelschrift kennt nur eine Grösse: Titel in der Akzentfarbe
+    let titel = if u.alt { kern::thema::akzent_text() } else { f.text };
+    let kopf = u.kopf();
     sys::malen(|p| {
-        let (_, sy, _, sh) = SICHT;
-        let mut y = sy + 6 - oben;
-        // Zeile zeichnen, wenn sie zu sehen ist
-        let mut zeile = |stil: Schrift, s: &str, farbe: u32, h: i32| {
-            if y + h > sy && y < sy + sh {
-                z_zeile(p, TEXT_X, y + h / 2, TEXT_B, stil, s, farbe);
+        let mut zeile = |c: i32, h: i32, stil: Schrift, s: &str, farbe: u32| {
+            if teil.trifft(c, h) {
+                z_zeile(p, TEXT_X, teil.y(c) + h / 2, TEXT_B, stil, s, farbe);
             }
-            y += h;
         };
-        // die Pixelschrift kennt nur eine Grösse: Titel in der Akzentfarbe
-        let titel = if u.alt { kern::thema::akzent_text() } else { f.text };
-        for s in &u.titel {
-            zeile(Schrift::Gross, s, titel, TITEL_H);
+        for (i, s) in u.titel.iter().enumerate() {
+            zeile(6 + i as i32 * TITEL_H, TITEL_H, Schrift::Gross, s, titel);
         }
-        zeile(Schrift::Klein, &m.datum, f.text2, 24);
-        zeile(Schrift::Klein, "", f.text2, 6);
+        zeile(kopf - 30, 24, Schrift::Klein, &m.datum, f.text2);
         if u.text.is_empty() {
-            zeile(Schrift::Text, t("No text - open it in the browser.", "Kein Text - im Browser öffnen."), f.text2, TEXT_H);
+            zeile(kopf, TEXT_H, Schrift::Text, t("No text. Open it in the browser.", "Kein Text. Im Browser öffnen."), f.text2);
         }
-        for s in &u.text {
-            zeile(Schrift::Text, s, f.text, TEXT_H);
+        for (i, y) in teil.zeilen_ab(kopf, u.text.len(), TEXT_H) {
+            z_zeile(p, TEXT_X, y + TEXT_H / 2, TEXT_B, Schrift::Text, &u.text[i], f.text);
         }
-        kanten.z_malen(p);
-        ui::z_bildlauf(p, f, (IW - 8, sy + 4, 3, sh - 12), u.hoehe(), sh, oben);
     });
 }
 
+/// Den offenen Feed holen, während alles andere weitergeht. Kommt gerade ein
+/// anderer, ist er danach an der Reihe ([`angekommen`]): Zwei verschlüsselte
+/// Verbindungen zugleich fasst der Speicher nicht.
 fn laden(z: &mut Zustand) {
-    let Some((name, url)) = z.feeds.get(z.aktiv).cloned() else { return };
-    z.meldung = Some((Satz::mit("Loading", "Lade", format!("{name} ...")), Hinweis::Laedt));
-    zeichnen(z);
-    let ergebnis = match kern::abruf::text(&url) {
+    let Some((name, _)) = z.feeds.get(z.aktiv) else { return };
+    z.meldung = Some((Satz::mit("Loading", "Lade", format!("{name}...")), Hinweis::Laedt));
+    abruf_starten(z);
+}
+
+fn abruf_starten(z: &mut Zustand) {
+    if z.kommt.is_none()
+        && let Some((name, url)) = z.feeds.get(z.aktiv).cloned()
+    {
+        z.kommt = Some((url.clone(), Nebenher::neu(STAPEL_TLS, move || holen(&name, &url))));
+    }
+}
+
+/// Ist ein Feed da? Dann gehört er zu seiner Adresse, auch wenn inzwischen ein
+/// anderer offen ist. Liefert, ob neu zu zeichnen ist.
+fn angekommen(z: &mut Zustand) -> bool {
+    if self::offen(z).is_some() {
+        // (Wer gerade liest, dem wechselt die Liste nicht unter der Hand)
+        return false;
+    }
+    let Some((url, ergebnis)) = z.kommt.as_ref().and_then(|(url, n)| Some((url.clone(), n.fertig()?))) else { return false };
+    z.kommt = None;
+    z.geladen.resize(z.feeds.len(), None);
+    let feed = z.feeds.iter().position(|f| f.1 == url);
+    let offen = feed == Some(z.aktiv);
+    match ergebnis {
+        Ok(m) => {
+            if let Some(i) = feed {
+                z.geladen[i] = Some(m);
+            }
+            if offen {
+                z.meldung.take_if(|m| m.1 == Hinweis::Laedt);
+                z.lauf = Bildlauf::default();
+            }
+        }
+        Err(e) if offen => z.meldung = Some((e, Hinweis::Fehler)),
+        Err(_) => {}
+    }
+    // Der offene wartet noch, oder er soll neu kommen
+    let fehlt = z.geladen.get(z.aktiv).is_some_and(Option::is_none);
+    let hinweis = z.meldung.as_ref().map(|m| m.1);
+    if !offen && (hinweis == Some(Hinweis::Laedt) || fehlt && hinweis != Some(Hinweis::Fehler)) {
+        abruf_starten(z);
+    }
+    offen
+}
+
+fn holen(name: &str, url: &str) -> Result<Vec<Meldung>, Satz> {
+    let ergebnis = match kern::abruf::text(url) {
         Ok((200, s)) => {
             let (_, m) = lesen(&s);
             if m.is_empty() { Err(Satz::neu("No news found in this feed", "Keine Meldungen im Feed gefunden")) } else { Ok(m) }
         }
-        Ok((st, _)) => Err(Satz::mit("Feed not available", "Feed nicht erreichbar", format!("(HTTP {st})"))),
+        Ok((404 | 410, _)) => Err(Satz::neu("The feed is no longer at this address.", "Den Feed gibt es unter dieser Adresse nicht mehr.")),
+        Ok((st, _)) => {
+            sys::debug_text(&format!("RSS: HTTP {st}"));
+            Err(Satz::neu("The feed doesn't answer. Try again later.", "Der Feed antwortet nicht. Versuche es später nochmals."))
+        }
         // ohne WLAN: sagen, wo man es einschaltet
-        Err(_) if !kern::wlan::zustand().verbunden => Err(Satz::neu("No Wi-Fi - connect in Settings > Wi-Fi", "Kein WLAN - in Einstellungen > WLAN verbinden")),
-        Err(e) => Err(Satz::mit("Could not load:", "Laden fehlgeschlagen:", e.to_string())),
+        Err(_) if !kern::wlan::zustand().verbunden => Err(Satz::neu("No Wi-Fi. Connect in Settings, Wi-Fi", "Kein WLAN. In den Einstellungen verbinden")),
+        Err(e) => {
+            // (der Grund ist ein Kürzel des Netzteils: nur ins Log)
+            sys::debug_text(&format!("RSS: {e}"));
+            Err(Satz::neu("The feed doesn't answer. Try again later.", "Der Feed antwortet nicht. Versuche es später nochmals."))
+        }
     };
     sys::debug_text(&format!("RSS: {name} – {:?}", ergebnis.as_ref().map(Vec::len).map_err(Satz::text)));
-    z.geladen.resize(z.feeds.len(), None);
-    match ergebnis {
-        Ok(m) => {
-            z.geladen[z.aktiv] = Some(m);
-            z.meldung = None;
-        }
-        Err(e) => z.meldung = Some((e, Hinweis::Fehler)),
-    }
-    z.lauf = Bildlauf::default();
+    ergebnis
 }
 
-fn speichern(z: &Zustand) {
-    crate::konfig::rss_setzen(&feeds_text(&z.feeds));
+/// Diese Feeds zeigen. Geladenes und der offene Reiter gehören zum Feed,
+/// nicht zu seiner Stelle.
+fn uebernehmen(z: &mut Zustand, feeds: Vec<(String, String)>) {
+    let alt = core::mem::replace(&mut z.feeds, feeds);
+    let mut geladen = core::mem::take(&mut z.geladen);
+    z.geladen = z.feeds.iter().map(|f| alt.iter().position(|a| a == f).and_then(|i| geladen.get_mut(i)?.take())).collect();
+    match alt.get(z.aktiv).and_then(|o| z.feeds.iter().position(|f| f == o)) {
+        Some(i) => z.aktiv = i,
+        None => {
+            z.aktiv = z.aktiv.min(z.feeds.len().saturating_sub(1));
+            (z.offen, z.lauf) = (None, Bildlauf::default());
+        }
+    }
+}
+
+/// Frisch lesen, ändern, speichern: Ein zweites Fenster kann inzwischen
+/// selbst etwas gespeichert haben.
+fn aendern(z: &mut Zustand, f: impl FnOnce(&mut Vec<(String, String)>)) {
+    let mut v = feeds_lesen(crate::konfig::rss().as_deref());
+    f(&mut v);
+    let text = feeds_text(&v);
+    crate::konfig::rss_setzen(&text);
+    uebernehmen(z, feeds_lesen(Some(&text)));
+}
+
+/// Kein Platz mehr, vielleicht wegen eines zweiten Fensters: zeigen, womit.
+fn voll(z: &mut Zustand) {
+    uebernehmen(z, feeds_lesen(crate::konfig::rss().as_deref()));
+    if z.geladen.get(z.aktiv).is_some_and(Option::is_none) {
+        laden(z);
+    }
+    z.meldung = Some((Satz::neu("List is full (4 feeds)", "Liste ist voll (4 Feeds)"), Hinweis::Info));
 }
 
 fn neu(z: &mut Zustand) {
-    // ohne „https://“ getippt (auf der Bildschirmtastatur mühsam): ergänzen
-    let Some(url) = crate::dateimanager::name_dialog(t("Feed address (e.g. example.org/feed)", "Feed-Adresse (z. B. beispiel.ch/feed)"), "") else { return };
-    let url = adresse(&url);
-    if !(url.starts_with("https://") || url.starts_with("http://")) || url.len() < 12 || url.contains(' ') {
-        z.meldung = Some((Satz::neu("Invalid address", "Ungültige Adresse"), Hinweis::Fehler));
+    if feeds_lesen(crate::konfig::rss().as_deref()).len() >= MAX_FEEDS {
+        voll(z);
         return;
     }
+    // ohne „https://“ getippt (auf der Bildschirmtastatur mühsam): ergänzen
+    // vertippt: nochmals fragen, das Getippte bleibt stehen
+    let (mut frage, mut getippt) = (t("Feed address (e.g. example.org/feed)", "Feed-Adresse (z. B. beispiel.ch/feed)"), String::new());
+    let url = loop {
+        let Some(s) = crate::dateimanager::name_dialog(frage, &getippt) else { return };
+        let url = adresse(&s);
+        if (url.starts_with("https://") || url.starts_with("http://")) && url.len() >= 12 && !url.contains(' ') {
+            break url;
+        }
+        (frage, getippt) = (t("Not an address, e.g. example.org/feed", "Keine Adresse, z. B. beispiel.ch/feed"), s);
+    };
     let vorgabe = name_aus_url(&url);
     // Abbrechen heisst: keinen Feed hinzufügen
-    let Some(name) = crate::dateimanager::name_dialog(t("Name of the feed", "Name des Feeds"), &vorgabe) else { return };
-    z.feeds.push((name.replace([';', '='], " "), url));
-    z.geladen.push(None);
+    let Some(name) = crate::dateimanager::titel_dialog(t("Name of the feed", "Name des Feeds"), &vorgabe) else { return };
+    let name = name.replace([';', '='], " ").trim().to_string();
+    if name.is_empty() {
+        return;
+    }
+    let mut platz = true;
+    aendern(z, |v| {
+        platz = v.len() < MAX_FEEDS;
+        if platz {
+            v.push((name, url));
+        }
+    });
+    if !platz {
+        voll(z);
+        return;
+    }
     z.aktiv = z.feeds.len() - 1;
-    speichern(z);
     laden(z);
 }
 
@@ -699,13 +876,14 @@ fn feed_menue(z: &mut Zustand, id: u32) {
     match kolibri::dialog::kontextmenue(x, y, &[t("Reload", "Neu laden"), t("Remove feed", "Feed entfernen"), t("Cancel", "Abbrechen")]) {
         Some(0) => laden(z),
         Some(1) => {
-            let i = z.aktiv;
-            let (n, _) = z.feeds.remove(i);
-            z.geladen.remove(i);
-            z.aktiv = z.aktiv.min(z.feeds.len().saturating_sub(1));
+            let Some(feed) = z.feeds.get(z.aktiv).cloned() else { return };
+            aendern(z, |v| {
+                if let Some(i) = v.iter().position(|f| *f == feed) {
+                    v.remove(i);
+                }
+            });
             z.lauf = Bildlauf::default();
-            speichern(z);
-            z.meldung = Some((Satz::mit("Removed:", "Entfernt:", n), Hinweis::Info));
+            z.meldung = Some((Satz::mit("Removed:", "Entfernt:", feed.0), Hinweis::Info));
             if z.geladen.get(z.aktiv).is_some_and(Option::is_none) {
                 laden(z);
             }
@@ -719,19 +897,22 @@ pub fn programm() {
     let feeds = feeds_lesen(crate::konfig::rss().as_deref());
     let mut z = Zustand { geladen: vec![None; feeds.len()], feeds, ..Default::default() };
     sys::maske(0x27);
+    laden(&mut z);
     zeichnen(&mut z);
-    if !z.feeds.is_empty() {
-        laden(&mut z);
-        zeichnen(&mut z);
-    }
     let mut ohne_wlan = wlan_fehlt();
     loop {
-        match sys::warte_ereignis_max(100) {
-            // das WLAN ist da, und noch steht nichts in der Liste
+        if angekommen(&mut z) {
+            zeichnen(&mut z);
+        }
+        // (kommt etwas aus dem Netz, öfter nachsehen)
+        match sys::warte_ereignis_max(if z.kommt.is_some() { 3 } else { 100 }) {
+            // das WLAN kam oder ging, und noch steht nichts in der Liste
             0 => {
                 let fehlt = wlan_fehlt();
-                if core::mem::replace(&mut ohne_wlan, fehlt) && !fehlt && matches!(z.meldung, Some((_, Hinweis::Fehler))) && meldungen(&z).is_empty() {
-                    laden(&mut z);
+                if core::mem::replace(&mut ohne_wlan, fehlt) != fehlt && matches!(z.meldung, Some((_, Hinweis::Fehler))) && meldungen(&z).is_empty() {
+                    if !fehlt {
+                        laden(&mut z);
+                    }
                     zeichnen(&mut z);
                 }
             }
@@ -746,7 +927,8 @@ pub fn programm() {
             3 => {
                 let id = sys::knopf_id() >> 8;
                 // Gelesenes wegräumen; ein Fehler ohne Liste bleibt stehen
-                if !meldungen(&z).is_empty() || z.feeds.is_empty() {
+                let laedt = matches!(z.meldung, Some((_, Hinweis::Laedt)));
+                if !laedt && !meldungen(&z).is_empty() || z.feeds.is_empty() {
                     z.meldung = None;
                 }
                 match id {
@@ -765,7 +947,7 @@ pub fn programm() {
                         if let Some(m) = z.offen.and_then(|i| meldungen(&z).get(i)) {
                             sys::debug_text(&format!("RSS: Browser {}", m.link));
                             if crate::anwendungen().iter().any(|a| a.programm == "browser") {
-                                let _ = kern::datei::starten("/sys/browser", &m.link);
+                                crate::shell::im_browser(&m.link);
                             } else {
                                 z.meldung = Some((Satz::neu("No browser on this device", "Kein Browser auf diesem Gerät"), Hinweis::Fehler));
                             }
@@ -780,10 +962,15 @@ pub fn programm() {
                     id if (K_REITER..K_REITER + MAX_FEEDS as u32).contains(&id) && ((id - K_REITER) as usize) < z.feeds.len() => {
                         let i = (id - K_REITER) as usize;
                         if i == z.aktiv {
-                            // offener Reiter: neu laden oder entfernen
-                            feed_menue(&mut z, id);
+                            // offener Reiter: neu laden oder entfernen (nicht
+                            // beim Doppeltipp, der ihn eben öffnete)
+                            if !crate::doppeltipp(z.aktiv_ab) {
+                                feed_menue(&mut z, id);
+                            }
                         } else {
-                            z.aktiv = i;
+                            let (l, namen) = schiene(&z);
+                            ui::reiter_gleiten(K_REITER, l, &namen, z.aktiv, i);
+                            (z.aktiv, z.aktiv_ab) = (i, sys::zeitzaehler());
                             z.lauf = Bildlauf::default();
                             z.meldung = None;
                             if z.geladen[i].is_none() {
@@ -796,23 +983,15 @@ pub fn programm() {
                 zeichnen(&mut z);
             }
             6 => {
-                let s = sys::rollen().1;
-                if s != 0 && blaettern(&mut z, s) {
-                    zeichnen_teil(&mut z, false);
+                if mit_sicht(&mut z, |r, lauf, malen| r.rollen(lauf, malen)).unwrap_or_else(|| {
+                    sys::rollen();
+                    false
+                }) {
+                    linie(&z);
+                    merken(&z);
                 }
             }
             _ => {}
-        }
-    }
-}
-
-/// Liste bzw. offenen Text um `px` Punkte schieben; true = bewegt.
-fn blaettern(z: &mut Zustand, px: i32) -> bool {
-    match &z.umbruch {
-        Some(u) if z.offen.is_some() => z.text.schieben(px, u.hoehe(), SICHT.3),
-        _ => {
-            let n = meldungen(z).len() as i32;
-            z.lauf.schieben(px, n * ZEILE_H, SICHT.3)
         }
     }
 }
@@ -841,13 +1020,26 @@ mod tests {
         assert_eq!(titel, "Beispiel & Co");
         assert_eq!(m.len(), 2);
         assert_eq!(m[0], Meldung { titel: "Erste Meldung: Ä & Ö".into(), link: "https://example.org/1".into(), text: "Ein fetter Text & mehr".into(), datum: "21.12.2026 09:05".into() });
-        assert_eq!(m[1].text, "Nur Inhalt - mit");
-        assert_eq!(saeubern("„Zitat“ – 5 € … ‘x’ 🙂 Ωж"), "\"Zitat\" - 5 EUR ... 'x' Ωж");
+        assert_eq!(m[1].text, "Nur Inhalt – mit");
+        assert_eq!(saeubern("„Zitat“ – 5 € … ‘x’ 🙂 Ωж″"), "„Zitat“ – 5 € … ‘x’ Ωж\"");
+        // Trennstellen sind unsichtbar, Windows-1252 von alten Radiosendern
+        assert_eq!(saeubern("Donau\u{AD}dampf&shy;schiff\u{200B}fahrt ❤\u{FE0F}"), "Donaudampfschifffahrt");
+        assert_eq!(darstellbar("Don\u{92}t \u{96} a\u{85}"), "Don't - a...");
         assert_eq!(m[1].datum, "");
         let (titel, m) = lesen(ATOM);
         assert_eq!(titel, "heise");
         assert_eq!(m, vec![Meldung { titel: "Atom-Meldung".into(), link: "https://example.org/a?x=1&y=2".into(), text: "Kurz gefasst".into(), datum: "21.12.2026 10:15".into() }]);
         assert_eq!(lesen("kein xml").1, vec![]);
+    }
+
+    /// Ältere Feeds in ISO-8859-1 oder Windows-1252, wie sie die Firmware
+    /// nach dem Abruf umwandelt.
+    #[test]
+    fn umlaute_aus_alten_feeds() {
+        let feed = |titel: &[u8], art: &str| [format!("<?xml version=\"1.0\" encoding=\"{art}\"?><rss><channel><title>News</title><item><title>").as_bytes(), titel, b"</title></item></channel></rss>"].concat();
+        for (titel, art, soll) in [(&b"Z\xFCrich"[..], "ISO-8859-1", "Zürich"), (b"M\xFCnchen f\xFCr \x84alle\x93", "windows-1252", "München für „alle“"), ("Zürich – „neu“".as_bytes(), "UTF-8", "Zürich – „neu“")] {
+            assert_eq!(lesen(&crate::musikinfo::fremder_text(&feed(titel, art))).1[0].titel, soll, "{art}");
+        }
     }
 
     #[test]
@@ -863,7 +1055,21 @@ mod tests {
         assert_eq!(name_aus_url("https://www.heise.de/rss/x.xml"), "heise.de");
         assert_eq!(adresse(" heise.de/rss "), "https://heise.de/rss");
         assert_eq!(adresse("http://a.b/c"), "http://a.b/c");
-        assert_eq!(datum_kurz("Tue, 1 Dec 2026 23:59:59 GMT"), "01.12.2026 23:59");
+        // in der Zeit, die hier gilt (Standard: Zürich)
+        assert_eq!(datum_kurz("Tue, 1 Dec 2026 22:59:59 GMT"), "01.12.2026 23:59");
+        assert_eq!(datum_kurz("Thu, 31 Dec 2026 23:30:00 +0000"), "01.01.2027 00:30");
+        assert_eq!(datum_kurz("Wed, 1 Jul 2026 08:05:00 -0400"), "01.07.2026 14:05");
+        assert_eq!(datum_kurz("Mon, 21 Dec 2026 10:15:00 +0100"), "21.12.2026 10:15");
+        assert_eq!(datum_kurz("Mon, 21 Dec 2026 10:15:00 -0500 (EST)"), "21.12.2026 16:15");
+        assert_eq!(datum_kurz("2026-12-21T10:15:00Z"), "21.12.2026 11:15");
+        assert_eq!(datum_kurz("2026-07-21T10:15:00.123+02:00"), "21.07.2026 10:15");
+        assert_eq!(datum_kurz("Mon, 21 Dec 2026 10:15:00 MEZ"), "21.12.2026 10:15");
+        assert_eq!(datum_kurz("Tue, 21 Jul 2026 10:15:00 CEST"), "21.07.2026 10:15");
+        assert_eq!(datum_kurz("Mon, 21 Dec 2026 10:15:00 EST"), "21.12.2026 16:15");
+        // unbekannt: wie geliefert
+        assert_eq!(datum_kurz("Mon, 21 Dec 2026 10:15:00 SGT"), "21.12.2026 10:15");
+        assert_eq!(datum_kurz("2026-12-21T10:15"), "21.12.2026 10:15");
+        assert_eq!(datum_kurz("Mon, 21 Dec 2026 10:15"), "21.12.2026 10:15");
         assert_eq!(datum_kurz("gestern"), "gestern");
         // Review Z59: kein Absturz bei Nicht-ASCII
         assert_eq!(datum_kurz("2026-1é21T10:15"), "2026-1é21T10:15");

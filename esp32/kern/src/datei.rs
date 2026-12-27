@@ -6,6 +6,7 @@
 //! Ordner). `/`, `/rd`, `/sd0` sind virtuelle Ordner wie im Original.
 //! Fehlercodes nach `sysfuncs.txt` („Error codes of the file system“).
 
+use crate::ordnen::Ordnen;
 use crate::prozess::{eigene_tid, kern_abschnitt, pruefe_ende};
 use crate::schrift::{cp866_zu_uni, uni_zu_cp866};
 use std::collections::HashMap;
@@ -22,6 +23,16 @@ pub const VOLL: u32 = 8;
 pub const FS_FEHLER: u32 = 9;
 pub const VERWEIGERT: u32 = 10;
 pub const GERAET: u32 = 11;
+
+/// Zählt, was in Ordnern neu, weg oder umbenannt ist: Wer eine Liste zeigt,
+/// sieht daran, dass er neu lesen muss.
+pub static GEAENDERT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Zählen, wenn es gelang; liefert `c` weiter.
+fn gezaehlt(c: u32) -> u32 {
+    GEAENDERT.fetch_add(u32::from(c == OK), core::sync::atomic::Ordering::Relaxed);
+    c
+}
 
 /// (KolibriOS-Präfix in Kleinbuchstaben ohne Schrägstrich, z. B. "sd0/1", Host-Ordner)
 static EINHAENGUNGEN: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
@@ -42,7 +53,9 @@ pub fn einhaengen(kolibri: &str, host: impl Into<PathBuf>) {
         e.retain(|(p, _)| *p != k);
         e.push((k, host));
         // längere Präfixe zuerst
-        e.sort_by_key(|(p, _)| std::cmp::Reverse(p.matches('/').count()));
+        e.ordnen_je(|(p, _)| std::cmp::Reverse(p.matches('/').count()));
+        // (wer Dateien zeigt, sieht nach)
+        GEAENDERT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     });
 }
 
@@ -55,11 +68,37 @@ pub fn speicher_info_setzen(f: SpeicherInfo) {
     let _ = SPEICHER_INFO.set(f);
 }
 
+/// Plattform: nochmals nach einer SD-Karte suchen (kehrt sofort zurück).
+static KARTE_SUCHEN: OnceLock<fn()> = OnceLock::new();
+/// Die Suche läuft gerade.
+pub static KARTE_SUCHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Suche nach der SD-Karte festlegen (einmal beim Systemstart).
+pub fn karte_suchen_setzen(f: fn()) {
+    let _ = KARTE_SUCHEN.set(f);
+}
+
+/// Eine nach dem Start eingelegte Karte einhängen; ohne Wirkung, wenn schon
+/// eine da ist oder die Suche läuft.
+pub fn karte_suchen() {
+    let da = kern_abschnitt(|| sperre(&EINHAENGUNGEN).iter().any(|(p, _)| p == "sd0/1"));
+    if let Some(f) = KARTE_SUCHEN.get()
+        && !da
+        && !KARTE_SUCHT.swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        kern_abschnitt(f);
+    }
+}
+
 /// Speicherplatz (Gesamt, frei) der Einhängung `kolibri` (z. B. „/sd0/1“).
 pub fn speicherplatz(kolibri: &str) -> Option<(u64, u64)> {
     let k = kolibri.trim_matches('/').to_ascii_lowercase();
-    let host = kern_abschnitt(|| sperre(&EINHAENGUNGEN).iter().find(|(p, _)| *p == k).map(|(_, h)| h.clone()))?;
-    SPEICHER_INFO.get().and_then(|f| f(&host))
+    // Ganz im Kern: Mitten in der Suche nach freien Blöcken angehalten, bliebe
+    // die Sperre der Karte zu.
+    kern_abschnitt(|| {
+        let host = sperre(&EINHAENGUNGEN).iter().find(|(p, _)| *p == k).map(|(_, h)| h.clone())?;
+        SPEICHER_INFO.get().and_then(|f| f(&host))
+    })
 }
 
 /// Liste der Einhängungen (Dateimanager, Speicherplatz).
@@ -138,6 +177,7 @@ enum Ziel {
     Virtuell(Vec<String>),
 }
 
+#[cfg_attr(target_os = "espidf", optimize(size))]
 fn aufloesen(pfad: &str) -> Result<Ziel, u32> {
     let teile = normalisieren(pfad, &aktueller_ordner());
     let klein: Vec<String> = teile.iter().map(|t| t.to_lowercase()).collect();
@@ -171,7 +211,7 @@ fn aufloesen(pfad: &str) -> Result<Ziel, u32> {
     if namen.is_empty() {
         return Err(NICHT_GEFUNDEN);
     }
-    namen.sort();
+    namen.ordnen();
     Ok(Ziel::Virtuell(namen))
 }
 
@@ -181,6 +221,10 @@ fn fehler(e: &std::io::Error) -> u32 {
         ErrorKind::PermissionDenied | ErrorKind::DirectoryNotEmpty | ErrorKind::IsADirectory => VERWEIGERT,
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded => VOLL,
         ErrorKind::Unsupported => NICHT_UNTERSTUETZT,
+        ErrorKind::TimedOut => GERAET,
+        // (EIO, ENXIO, EBADF, ENODEV: Die Karte ist draussen oder antwortet
+        // nicht, den Dateien fehlt nichts)
+        _ if matches!(e.raw_os_error(), Some(5 | 6 | 9 | 19)) => GERAET,
         _ => FS_FEHLER,
     }
 }
@@ -212,6 +256,15 @@ pub fn ordner_namen_begrenzt(pfad: &str, max_entries: usize) -> Result<Vec<(Stri
         }
         Ok(result)
     }))
+}
+
+/// Meinen beide Pfade denselben Eintrag, auch wenn sie verschieden aussehen?
+/// Am Board sind `/sys` und `/rd/1` ein Ordner, und FAT kümmert sich weder um
+/// Gross und Klein noch um Punkte am Ende.
+#[cfg_attr(target_os = "espidf", optimize(size))]
+pub fn gleiche_datei(a: &str, b: &str) -> bool {
+    let ort = |p: &str| host(p).ok().map(|(h, _)| h.iter().map(|t| t.to_string_lossy().trim_end_matches(['.', ' ']).to_lowercase()).collect::<Vec<_>>());
+    kern_abschnitt(|| ort(a).is_some_and(|a| Some(a) == ort(b)))
 }
 
 /// Unterfunktion 0: Datei ab `offset` in `buf` lesen → (Code, gelesen).
@@ -307,6 +360,7 @@ fn attribute(m: &fs::Metadata) -> u32 {
 
 /// Unterfunktion 1: Ordner lesen → (Code, Einträge). `buf` erhält 32 Byte
 /// Kopf und BDFE-Einträge ab Index `start`.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn ordner_lesen(pfad: &str, start: u32, anzahl: u32, kod: u32, buf: &mut [u8]) -> (u32, u32) {
     pruefe_ende();
     kern_abschnitt(|| {
@@ -335,7 +389,7 @@ pub fn ordner_lesen(pfad: &str, start: u32, anzahl: u32, kod: u32, buf: &mut [u8
                         Some((e.file_name().to_string_lossy().into_owned(), attribute(&m), if m.is_dir() { 0 } else { m.len() }, Some(m)))
                     })
                     .collect();
-                v.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+                v.ordnen_nach(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
                 eintraege.extend(v);
             }
         }
@@ -387,6 +441,14 @@ fn alles_schreiben(f: &mut fs::File, daten: &[u8]) -> (u32, u32) {
             Err(e) => return (fehler(&e), n as u32),
         }
     }
+    // FATFS schreibt den Rest und die neue Grösse erst jetzt. Beim Schliessen
+    // sagte niemand, wenn das nicht ging (Karte gezogen), und wer danach die
+    // alte Fassung löscht, verlöre beide.
+    if cfg!(target_os = "espidf")
+        && let Err(e) = f.sync_all()
+    {
+        return (fehler(&e), n as u32);
+    }
     (OK, n as u32)
 }
 
@@ -398,8 +460,14 @@ pub fn erstellen(pfad: &str, daten: &[u8]) -> (u32, u32) {
             Ok(h) => h,
             Err(c) => return (c, 0),
         };
+        let neu = !h.exists();
         match fs::File::create(&h) {
-            Ok(mut f) => alles_schreiben(&mut f, daten),
+            Ok(mut f) => {
+                if neu {
+                    gezaehlt(OK);
+                }
+                alles_schreiben(&mut f, daten)
+            }
             Err(e) => (fehler(&e), 0),
         }
     })
@@ -595,7 +663,7 @@ pub fn loeschen(pfad: &str) -> u32 {
         Ok((h, _)) => {
             let r = if h.is_dir() { fs::remove_dir(&h) } else { fs::remove_file(&h) };
             match r {
-                Ok(()) => OK,
+                Ok(()) => gezaehlt(OK),
                 Err(e) if h.is_dir() && e.kind() != ErrorKind::NotFound => VERWEIGERT,
                 Err(e) => fehler(&e),
             }
@@ -610,7 +678,7 @@ pub fn ordner_erstellen(pfad: &str) -> u32 {
         Err(c) => c,
         Ok((h, _)) if h.is_dir() => OK,
         Ok((h, _)) => match fs::create_dir(&h) {
-            Ok(()) => OK,
+            Ok(()) => gezaehlt(OK),
             Err(e) => fehler(&e),
         },
     })
@@ -618,6 +686,7 @@ pub fn ordner_erstellen(pfad: &str) -> u32 {
 
 /// Unterfunktion 10: umbenennen/verschieben. `neu` relativ = zum Elternordner
 /// des Ziels, absolut = zur Wurzel der Partition.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn umbenennen(pfad: &str, neu: &str) -> u32 {
     pruefe_ende();
     kern_abschnitt(|| {
@@ -652,7 +721,7 @@ pub fn umbenennen(pfad: &str, neu: &str) -> u32 {
         }
         drop(e);
         match fs::rename(&h, &z) {
-            Ok(()) => OK,
+            Ok(()) => gezaehlt(OK),
             Err(e) => fehler(&e),
         }
     })
@@ -663,4 +732,17 @@ pub fn umbenennen(pfad: &str, neu: &str) -> u32 {
 pub fn verknuepfung() -> u32 {
     pruefe_ende();
     NICHT_UNTERSTUETZT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Karte gezogen (FATFS: ENODEV, EIO): nicht „Datei ist beschädigt“.
+    #[test]
+    fn karte_draussen_ist_kein_schaden() {
+        for (nr, code) in [(19, GERAET), (6, GERAET), (22, FS_FEHLER)] {
+            assert_eq!(fehler(&std::io::Error::from_raw_os_error(nr)), code, "{nr}");
+        }
+    }
 }

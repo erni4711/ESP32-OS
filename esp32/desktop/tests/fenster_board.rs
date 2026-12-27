@@ -17,7 +17,8 @@ static A: KernAlloc = KernAlloc;
 
 const START: (i32, i32) = (40, 340);
 const BEGINN_MS: u64 = 25_000;
-const OHNE_FENSTER: &[&str] = &["http_tcp_demo", "netz_laden"];
+/// Holen beim Start etwas aus dem Netz: nicht bei jedem Lauf.
+const AUS_DEM_NETZ: &[&str] = &["http_tcp_demo", "netz_laden"];
 
 struct Lauf {
     g: Gesten,
@@ -40,6 +41,8 @@ impl Lauf {
             std::thread::sleep(Duration::from_millis(15));
         }
         std::thread::sleep(Duration::from_millis((board_warte / 5).clamp(40, 2500)));
+        // (sonst gälte der nächste Tipp am selben Ort als Doppeltipp)
+        self.t += 600;
     }
     fn foto(&mut self) {
         self.fotos.push(self.board_ms / 1000 + 1);
@@ -57,6 +60,7 @@ fn kreuz(slot: usize) -> Option<(i32, i32)> {
 
 /// Titelleiste und Rahmen gleich der Neuzeichnung des Kerns?
 fn sauber(slot: usize) -> bool {
+    let tastatur = sys::tastatur_soll().0;
     kern::fenster::mit_welt(|w| {
         let skin = w.skin.clone();
         let farbe = w.farben[4];
@@ -66,15 +70,26 @@ fn sauber(slot: usize) -> bool {
             return true;
         }
         let ist = f.bild().clone();
-        kern::fenster::rahmen_zeichnen(f, &mut f.bild(), &skin, aktiv);
-        kern::fenster::kopf_zeichnen(f, &mut f.bild(), &skin, aktiv, farbe);
-        let soll = std::mem::replace(&mut *f.bild(), ist.clone());
         let (bw, bh, k, r) = (f.w as usize, f.h as usize, skin.hoehe as usize, kern::fenster::RAHMEN as usize);
         // Runde Ecken mischen weich mit dem, was darunter liegt – zweimal
         // gezeichnet sind sie anders, ohne dass etwas übermalt wäre
         let e = (f.umriss(640).ecken.max() + f.umriss(640).luft) as usize;
         let ecke = |x: usize, y: usize| x.min(bw - 1 - x) < e && y.min(bh - 1 - y) < e;
-        let anders: Vec<(usize, usize)> = (0..bh).flat_map(|y| (0..bw).map(move |x| (x, y))).filter(|&(x, y)| !(y >= k && x >= r && x < bw - r && y < bh - r) && !ecke(x, y) && ist.px[y * bw + x] != soll.px[y * bw + x]).collect();
+        // Hebt die Bildschirmtastatur ein Fenster an, nimmt es das Glas seines
+        // Rahmens mit: Dann stimmt es für die Höhe davor
+        let hier = f.y;
+        let mut vergleich = |um: i32| {
+            f.y = hier + um;
+            kern::fenster::rahmen_zeichnen(f, &mut f.bild(), &skin, aktiv);
+            kern::fenster::kopf_zeichnen(f, &mut f.bild(), &skin, aktiv, farbe);
+            let soll = std::mem::replace(&mut *f.bild(), ist.clone());
+            f.y = hier;
+            (0..bh).flat_map(|y| (0..bw).map(move |x| (x, y))).filter(|&(x, y)| !(y >= k && x >= r && x < bw - r && y < bh - r) && !ecke(x, y) && ist.px[y * bw + x] != soll.px[y * bw + x]).collect::<Vec<(usize, usize)>>()
+        };
+        let mut anders = vergleich(0);
+        if !anders.is_empty() && tastatur && (4..=200).step_by(4).any(|um| vergleich(um).is_empty()) {
+            anders.clear();
+        }
         if !anders.is_empty() {
             eprintln!("{}: {bw}x{bh}, {} Punkte anders: {:?}", f.titel, anders.len(), &anders[..anders.len().min(24)]);
         }
@@ -103,7 +118,7 @@ fn alle_programme_fuer_das_board() {
     // Ordner aus dem Menü selbst (Überlauf in „Mehr“, Fenster-Spiele in „Spiele“)
     let ordner_von = |p: &str| desktop::shell::ORDNER.into_iter().find(|o| desktop::shell::menue_eintrag_mitte_in(o, p).is_some()).unwrap_or_else(|| panic!("{p} in keinem Ordner"));
     let mut liste: Vec<(&str, &str)> = anwendungen.iter().filter(|a| a.auf_desktop && !a.programm.starts_with('@')).map(|a| (ordner_von(a.programm), a.programm)).collect();
-    liste.extend(anwendungen.iter().filter(|a| !a.auf_desktop && !OHNE_FENSTER.contains(&a.programm)).map(|a| (ordner_von(a.programm), a.programm)));
+    liste.extend(anwendungen.iter().filter(|a| !a.auf_desktop && !AUS_DEM_NETZ.contains(&a.programm)).map(|a| (ordner_von(a.programm), a.programm)));
     liste.push(("system", "taskmanager"));
     let mut namen = Vec::new();
     for (ordner, programm) in liste {

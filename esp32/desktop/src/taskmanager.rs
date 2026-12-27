@@ -1,16 +1,17 @@
 //! A6 Taskmanager: laufende Programme mit Fäden und Speicher (Heap des
 //! Programms), Summen und freier Systemspeicher; „Programm beenden“ erst
-//! kooperativ, nach [`WARTE_MS`] zwangsweise – auch Programme, die keine
+//! wie mit dem × (das Programm sichert noch), dann kooperativ, nach [`WARTE_MS`] zwangsweise – auch Programme, die keine
 //! Systemfunktion mehr rufen (Endlosschleife): `kern::zwangsbeenden` hält
 //! ihre Tasks an, der Aufräumer gibt Task, Stapel, Heap, Fenster frei.
 //!
 //! Dazu das Testprogramm `endlostest` (nicht im Menü): Fenster, dann eine
 //! Schleife ohne jeden Systemaufruf.
 
+use kern::ordnen::Ordnen;
 use crate::ui::{self, Art, Bildlauf, Lage, Schrift};
 use kern::sys;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Wartezeit auf das kooperative Ende, danach Zwang.
 pub const WARTE_MS: u32 = 2000;
@@ -38,16 +39,27 @@ pub fn speicher_status() -> Option<[(usize, usize); 2]> {
 }
 
 // Fenster und Aufbau (Arbeitsbereich-Koordinaten)
-pub const FX: i32 = 20;
 pub const FY: i32 = 4;
-pub const FW: i32 = 600;
 pub const FH: i32 = 306;
 /// Erste Listenzeile, Zeilenhöhe, sichtbare Zeilen.
 pub const LISTE_Y: i32 = 22;
-pub const ZEILE_H: i32 = 34;
+pub fn zeile_h() -> i32 {
+    if kern::thema::oldschool() { 34 } else { 40 }
+}
 pub const ZEILEN: usize = 5;
+/// Höhe der Liste
+const LISTE_H: i32 = 170;
 /// Knopf „Programm beenden“ (Arbeitsbereich).
-pub const BEENDEN: (i32, i32, i32, i32) = (444, 204, 138, 42);
+const BEENDEN: Lage = (444, 204, 138, 42);
+/// (für Tests: Lage im Fenster)
+pub fn beenden_lage() -> Lage {
+    let (x, y, b, h) = crate::rechts(BEENDEN);
+    (x, y + mehr(), b, h)
+}
+/// So viel länger ist die Liste auf dem höheren Schirm.
+fn mehr() -> i32 {
+    crate::hoeher(14)
+}
 const LISTE_X: i32 = 8;
 const LISTE_W: i32 = 530;
 /// Spalten im Stil „KolibriOS“: PID, Fäden
@@ -56,13 +68,15 @@ const FADEN_X: i32 = 258;
 /// Speicher als Zahl (linker Rand) im Stil „KolibriOS“
 const ALT_ZAHL_X: i32 = 350;
 /// Liste der anderen Stile: volle Breite, rollt unter dem Finger.
-const SICHT: Lage = (LISTE_X, LISTE_Y, 574, ZEILEN as i32 * ZEILE_H);
+fn sicht() -> Lage {
+    (LISTE_X, LISTE_Y, 594, LISTE_H + mehr())
+}
 /// Spalten: Name (hinter dem Symbol), PID, Fäden, Balken, Zahl (rechts)
 const NAME_X: i32 = 52;
 const SPALTE_PID: i32 = 262;
 const SPALTE_FADEN: i32 = 316;
 const SPALTE_BALKEN: (i32, i32) = (390, 84);
-const SPALTE_ZAHL: i32 = 570;
+const SPALTE_ZAHL: i32 = 590;
 const BILD: i32 = 24;
 pub const K_BEENDEN: u32 = 2;
 const K_HOCH: u32 = 3;
@@ -80,21 +94,59 @@ fn mb(b: usize) -> String {
     kern::sprache::zahl(b as f64 / (1024.0 * 1024.0), 1)
 }
 
+/// Nur für Tests: feste Zeilen statt der laufenden Programme.
+pub static TEST_LISTE: Mutex<Vec<kern::ProzessInfo>> = Mutex::new(Vec::new());
+
 /// Programme in Anzeigereihenfolge: Anwendungen vor Systemdiensten („@…“),
 /// sonst in Startreihenfolge.
 pub fn liste() -> Vec<kern::ProzessInfo> {
+    let fest = TEST_LISTE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if !fest.is_empty() {
+        return fest;
+    }
     let mut v = kern::prozess::speicher_liste();
-    v.sort_by_key(|p| p.name.starts_with('@'));
+    v.ordnen_je(|p| p.name.starts_with('@'));
     v
 }
 
 /// Laufender Beenden-Auftrag (Hilfsfaden).
 struct Auftrag {
+    pid: u32,
     name: String,
     ergebnis: Arc<AtomicU32>,
 }
 
 const LAEUFT: u32 = u32::MAX;
+const BLEIBT: u32 = 4;
+
+/// So lange (Zehntelsekunden) darf ein Programm nach dem × noch sichern (der
+/// Browser braucht am Board bis 4,7 s) und so lange, bis es den Druck bemerkt.
+const SICHERN: u32 = 60;
+const BEMERKEN: u32 = 25;
+/// So lange (Hundertstel) steht eine Meldung über den Summen.
+const LESEN: u32 = 800;
+
+/// Programm beenden (Hilfsfaden): erst schliessen wie mit dem ×, damit nichts
+/// Ungespeichertes verloren geht. Bleibt es danach offen, liess sich etwas
+/// nicht speichern; erst beim zweiten Mal (`sicher`) zählt das nicht mehr.
+#[cfg_attr(target_os = "espidf", optimize(size))]
+fn beenden(pid: u32, sicher: bool) -> u32 {
+    let da = crate::leiste::programm_schliessen(pid);
+    let lebt = || kern::liste().iter().any(|p| p.pid == pid && !p.endet);
+    let wartet = || kern::fenster::knopf_wartet(pid);
+    let mut i = 0;
+    while da && lebt() && i < if wartet() { BEMERKEN } else { SICHERN } {
+        sys::warten(10);
+        i += 1;
+    }
+    if da && !sicher && lebt() && !wartet() && sys::fenster_liste().iter().any(|f| f.pid == pid && f.ebene == 0 && !f.minimiert) {
+        return BLEIBT;
+    }
+    match kern::zwangsbeenden(pid, WARTE_MS) {
+        kern::Zwang::UnbekanntePid if da => 0,
+        z => zwang_zahl(z),
+    }
+}
 
 fn zwang_zahl(z: kern::Zwang) -> u32 {
     match z {
@@ -108,18 +160,20 @@ fn zwang_zahl(z: kern::Zwang) -> u32 {
 /// Text und ob alles gut ist.
 fn status_text(name: &str, z: u32) -> (String, bool) {
     let t = kern::sprache::t;
+    let name = crate::in_anfuehrung(name);
     match z {
-        LAEUFT => (format!("{} \"{name}\" ...", t("Ending", "Beende")), true),
-        0 => (format!("\"{name}\" {}", t("was ended.", "wurde beendet.")), true),
-        1 => (format!("\"{name}\" {}", t("hung, force-ended.", "hing, zwangsweise beendet.")), true),
-        2 => (format!("\"{name}\" {}", t("could not be stopped.", "liess sich nicht anhalten.")), false),
-        _ => (format!("\"{name}\" {}", t("had already ended.", "war schon beendet.")), true),
+        LAEUFT => (format!("{} {name}...", t("Ending", "Beende")), true),
+        0 => (format!("{name} {}", t("was ended.", "wurde beendet.")), true),
+        1 => (format!("{name} {}", t("hung, force-ended.", "hing, zwangsweise beendet.")), true),
+        2 => (format!("{name} {}", t("could not be stopped.", "liess sich nicht anhalten.")), false),
+        BLEIBT => (format!("{name} {}", t("has unsaved changes. Tap again to end it.", "hat Ungespeichertes. Nochmals tippen beendet.")), false),
+        _ => (format!("{name} {}", t("had already ended.", "war schon beendet.")), true),
     }
 }
 
 /// Lesbarer Name eines Systemdiensts; Anwendungen heissen wie im Startmenü.
 /// Im Stil „KolibriOS“ stehen die Programmnamen da.
-fn anzeige(name: &'static str) -> &'static str {
+pub(crate) fn anzeige(name: &str) -> &str {
     let t = kern::sprache::t;
     if kern::thema::oldschool() {
         return name;
@@ -136,6 +190,7 @@ fn anzeige(name: &'static str) -> &'static str {
         "@sperre" => t("Lock screen", "Sperrbildschirm"),
         "@uebersicht" => t("App overview", "App-Übersicht"),
         "@fotos" => t("Photo frame", "Bilderrahmen"),
+        "@hintergrund" => t("Wallpaper", "Hintergrundbild"),
         "@fotokachel" => t("Photo widget", "Foto-Widget"),
         "@sicherung" => t("Backup", "Sicherung"),
         "@suche" => t("Search", "Suche"),
@@ -154,7 +209,11 @@ struct Stand {
     /// Programmsymbole (Index, Bild) und ihr Aussehen
     bilder: (u32, Vec<(usize, kolibri::dekoder::Rgba)>),
     status: Option<(String, bool)>,
+    /// seit wann die Meldung steht
+    seit: u32,
     auftrag: Option<Auftrag>,
+    /// Dieses Programm blieb nach dem × offen ([`BLEIBT`]).
+    blieb: u32,
     /// Gezeigter Aufbau (PIDs, Fäden, endet): ändert er sich, wird das
     /// Fenster neu aufgebaut (mit Knöpfen).
     aufbau: Vec<(u32, u32, bool)>,
@@ -210,15 +269,9 @@ pub fn summen(v: &[kern::ProzessInfo]) -> [String; 2] {
             let [(i_frei, i_ges), (_, p_ges)] = q();
             // samt Pool der Programme, wie in der Taskleiste
             let p_frei = frei().unwrap_or(0);
-            format!(
-                "{}: {} / {} KB   PSRAM {}: {} / {} MB",
-                t("Free RAM", "Frei RAM"),
-                kb(i_frei),
-                kb(i_ges),
-                t("free", "frei"),
-                mb(p_frei),
-                mb(p_ges)
-            )
+            // (die Pixelschrift ist breiter: Sonst fehlte rechts das „MB“)
+            let [von, luft] = if kern::thema::oldschool() { ["/", "  "] } else { [" / ", "   "] };
+            format!("{}: {}{von}{} KB{luft}PSRAM {}: {}{von}{} MB", t("Free RAM", "Frei RAM"), kb(i_frei), kb(i_ges), t("free", "frei"), mb(p_frei), mb(p_ges))
         })
         .unwrap_or_default();
     [eins, zwei]
@@ -251,13 +304,13 @@ fn farbe_von(p: &kern::ProzessInfo) -> u32 {
 /// Zeile `i` im Stil „KolibriOS“: abwechselnd getönt, Speicher nur als Zahl
 /// (der Knopf darüber ist unsichtbar).
 fn zeile_zeichnen(l: &Stand, i: usize, p: &kern::ProzessInfo) {
-    let y = LISTE_Y + i as i32 * ZEILE_H;
+    let y = LISTE_Y + i as i32 * zeile_h();
     let (pid, faeden, speicher) = (p.pid.to_string(), p.faeden.to_string(), speicher_text(p));
     sys::malen(|z| {
-        let cy = y + ZEILE_H / 2;
+        let cy = y + zeile_h() / 2;
         ui::alt_rechteck(
             z,
-            (LISTE_X, y, LISTE_W, ZEILE_H),
+            (LISTE_X, y, LISTE_W, zeile_h()),
             if l.auswahl == Some(p.pid) {
                 0xCFE0F5
             } else if i % 2 == 0 {
@@ -277,12 +330,31 @@ fn zeile_zeichnen(l: &Stand, i: usize, p: &kern::ProzessInfo) {
     });
 }
 
-/// Liste der anderen Stile in einem Zug: Symbol, Name, PID, Fäden, Speicher
-/// als Balken und Zahl.
-fn liste_malen(l: &mut Stand, v: &[kern::ProzessInfo]) {
+/// Liste der anderen Stile als Rollfläche.
+fn mit_liste<R>(l: &mut Stand, v: &[kern::ProzessInfo], f: impl FnOnce(&ui::Rollbild<'_>, &mut Bildlauf, &mut dyn FnMut(&ui::Teil)) -> R) -> R {
+    let l_sicht @ (x, y, b, h) = sicht();
+    let r = ui::Rollbild::neu(l_sicht, v.len() as i32 * zeile_h()).zeilen(0, zeile_h()).leiste((x + b - 4, y + 4, 3, h - 8), 0);
+    let mut lauf = l.lauf;
+    let e = f(&r, &mut lauf, &mut |teil| liste_malen(l, v, teil));
+    l.lauf = lauf;
+    e
+}
+
+/// Der Schatten eines Symbols ist höher als die Zeile; was in die nächste
+/// ragt, fehlte beim Rollen, wo ein Streifen mit ihr beginnt.
+fn in_zeile(mut b: kolibri::dekoder::Rgba) -> kolibri::dekoder::Rgba {
+    let weg = b.h.saturating_sub(kern::mass::display().kante(zeile_h() - 1) as u32).div_ceil(2);
+    b.h -= 2 * weg;
+    b.px.drain(..(weg * b.w) as usize);
+    b.px.truncate((b.h * b.w) as usize);
+    b
+}
+
+/// Zeilen mit ihren Knöpfen (sie tragen die PID, siehe [`K_ZEILE`]): Symbol,
+/// Name, PID, Fäden, Speicher als Balken und Zahl.
+fn liste_malen(l: &mut Stand, v: &[kern::ProzessInfo], teil: &ui::Teil) {
     let f = ui::farben();
-    let inhalt = v.len() as i32 * ZEILE_H;
-    l.lauf.setzen(l.lauf.oben, inhalt, SICHT.3);
+    let (x, _, b, _) = sicht();
     let aussehen = crate::leiste::aussehen_stand();
     if l.bilder.0 != aussehen {
         l.bilder = (aussehen, Vec::new());
@@ -291,98 +363,60 @@ fn liste_malen(l: &mut Stand, v: &[kern::ProzessInfo]) {
     if l.bilder.1.len() > 24 {
         l.bilder.1.clear();
     }
-    // vor dem Malen: Symbole und Texte (belegen Speicher)
-    let zeilen: Vec<_> = l.lauf.zeilen(v.len(), ZEILE_H, SICHT.3).collect();
-    let texte: Vec<_> = zeilen
-        .iter()
-        .map(|&(i, _)| {
-            let p = &v[i];
-            let bild = (!p.name.starts_with('@')).then(|| crate::leiste::symbol_des(p.name));
-            if let Some(b) = bild.filter(|b| !l.bilder.1.iter().any(|(n, _)| n == b)) {
-                l.bilder.1.push((b, crate::symbole::ohne_platte(ui::farben(), b, BILD)));
-            }
-            (bild, p.anzeigename().to_owned(), p.pid.to_string(), p.faeden.to_string(), speicher_text(p))
-        })
-        .collect();
-    let mut kanten = ui::Kanten::neu(SICHT, l.lauf.oben, inhalt);
-    let (x, sy, b, h) = SICHT;
-    sys::malbereich(Some(SICHT));
-    sys::malen(|z| {
-        kern::fenster::grund_malen(z, SICHT, kern::thema::Grundart::Grund);
-        kanten.z_merken(z);
-        for (&(i, y), (bild, name, pid, faeden, speicher)) in zeilen.iter().zip(&texte) {
-            let (p, y) = (&v[i], sy + y);
-            let (cy, farbe, gewaehlt) = (y + ZEILE_H / 2, farbe_von(p), l.auswahl == Some(p.pid));
+    for (i, y) in teil.zeilen(v.len(), zeile_h()) {
+        let p = &v[i];
+        // vor dem Malen: Symbol und Texte (belegen Speicher)
+        let bild = (!p.name.starts_with('@')).then(|| crate::leiste::symbol_des(p.name));
+        if let Some(b) = bild.filter(|b| !l.bilder.1.iter().any(|(n, _)| n == b)) {
+            l.bilder.1.push((b, in_zeile(crate::symbole::ohne_platte(ui::farben(), b, BILD))));
+        }
+        let bild = bild.and_then(|n| l.bilder.1.iter().find(|(m, _)| *m == n));
+        let (pid, faeden, speicher) = (p.pid.to_string(), p.faeden.to_string(), speicher_text(p));
+        let (cy, farbe, gewaehlt) = (y + zeile_h() / 2, farbe_von(p), l.auswahl == Some(p.pid));
+        sys::malen(|z| {
             if gewaehlt {
-                ui::z_auswahl(z, (x, y + 1, b - 8, ZEILE_H - 2));
+                ui::z_auswahl(z, (x, y + 1, b - 8, zeile_h() - 2));
             } else if i + 1 < v.len() && l.auswahl != Some(v[i + 1].pid) {
-                ui::z_linie(z, f, NAME_X, y + ZEILE_H - 1, SPALTE_ZAHL - NAME_X);
+                ui::z_linie(z, f, NAME_X, y + zeile_h() - 1, SPALTE_ZAHL - NAME_X);
             }
-            match bild.and_then(|n| l.bilder.1.iter().find(|(m, _)| *m == n)) {
-                Some((_, r)) => ui::z_symbol(z, r, x + 10 + (BILD - r.w as i32) / 2, cy - r.h as i32 / 2),
+            match bild {
+                Some((_, r)) => ui::z_symbol_mitte(z, r, x + 10 + BILD / 2, cy),
                 None => ui::z_zeichen(z, x + 10 + BILD / 2, cy, 18, ui::Zeichen::Zahnrad, f.text3),
             }
-            ui::z_text(
-                z,
-                NAME_X,
-                cy,
-                SPALTE_PID - NAME_X - 10,
-                if gewaehlt { Schrift::TextFett } else { Schrift::Text },
-                name,
-                farbe,
-            );
-            ui::z_text(z, SPALTE_PID, cy, 46, Schrift::Klein, pid, farbe);
-            ui::z_text(z, SPALTE_FADEN, cy, 46, Schrift::Klein, faeden, farbe);
-            let anteil =
-                if p.heap_groesse > 0 { (p.heap_belegt as u64 * 1000 / p.heap_groesse as u64) as i32 } else { 0 };
+            ui::z_text(z, NAME_X, cy, SPALTE_PID - NAME_X - 10, if gewaehlt { Schrift::TextFett } else { Schrift::Text }, anzeige(p.anzeigename()), farbe);
+            ui::z_text(z, SPALTE_PID, cy, 46, Schrift::Klein, &pid, farbe);
+            ui::z_text(z, SPALTE_FADEN, cy, 46, Schrift::Klein, &faeden, farbe);
+            let anteil = if p.heap_groesse > 0 { (p.heap_belegt as u64 * 1000 / p.heap_groesse as u64) as i32 } else { 0 };
             ui::z_balken(z, f, (SPALTE_BALKEN.0, cy - 3, SPALTE_BALKEN.1, 6), anteil);
-            ui::z_rechts(
-                z,
-                SPALTE_ZAHL,
-                cy,
-                SPALTE_ZAHL - SPALTE_BALKEN.0 - SPALTE_BALKEN.1 - 6,
-                Schrift::Klein,
-                speicher,
-                farbe,
-            );
-        }
-        kanten.z_malen(z);
-        ui::z_bildlauf(z, f, (x + b - 4, sy + 4, 3, h - 8), inhalt, h, l.lauf.oben);
-    });
-    sys::malbereich(None);
-}
-
-/// Knöpfe der Zeilen (tragen die PID, siehe [`K_ZEILE`]).
-fn zeilen_ziele(l: &Stand, v: &[kern::ProzessInfo]) {
-    for (i, y) in l.lauf.zeilen(v.len(), ZEILE_H, SICHT.3) {
-        ui::ziel_in(K_ZEILE | v[i].pid, (SICHT.0, SICHT.1 + y, SICHT.2, ZEILE_H), SICHT);
+            ui::z_rechts(z, SPALTE_ZAHL, cy, SPALTE_ZAHL - SPALTE_BALKEN.0 - SPALTE_BALKEN.1 - 6, Schrift::Klein, &speicher, farbe);
+        });
+        teil.ziel(K_ZEILE | p.pid, (x, y, b, zeile_h()));
     }
 }
 
-/// Die Liste ist gerollt: nur sie neu, mit ihren Knöpfen.
-fn rollen_zeichnen(l: &mut Stand, v: &[kern::ProzessInfo]) {
-    // (12.1 nähme auch die Knöpfe der Titelleiste und „Beenden“ weg)
-    sys::neuzeichnen(3);
-    sys::knoepfe_weg(SICHT);
-    liste_malen(l, v);
-    sys::malbereich(Some(SICHT));
-    zeilen_ziele(l, v);
-    sys::malbereich(None);
-    sys::neuzeichnen(2);
+fn summe_y() -> i32 {
+    LISTE_Y + LISTE_H + 6 + mehr()
 }
-
-const SUMME_Y: i32 = LISTE_Y + ZEILEN as i32 * ZEILE_H + 6;
 
 fn summen_zeichnen(v: &[kern::ProzessInfo]) {
     let f = ui::farben();
     let [eins, zwei] = summen(v);
-    ui::grund((LISTE_X, SUMME_Y, BEENDEN.0 - LISTE_X - 8, 44));
-    ui::text(LISTE_X + 12, SUMME_Y + 13, BEENDEN.0 - 40, Schrift::Klein, &eins, f.text2);
-    ui::text(LISTE_X + 12, SUMME_Y + 31, BEENDEN.0 - 40, Schrift::Klein, &zwei, f.text2);
+    if !kern::thema::oldschool() {
+        // auf der Höhe von „Beenden“, eine Zeile oder zwei
+        let (x, cy, b) = (LISTE_X + 10, beenden_lage().1 + BEENDEN.3 / 2, beenden_lage().0 - LISTE_X - 20);
+        ui::grund((LISTE_X, summe_y(), b + 10, 48));
+        let um = if zwei.is_empty() { 0 } else { 9 };
+        ui::text(x, cy - um, b, Schrift::Klein, &eins, f.text2);
+        ui::text(x, cy + um, b, Schrift::Klein, &zwei, f.text2);
+        return;
+    }
+    ui::grund((LISTE_X, summe_y(), BEENDEN.0 - LISTE_X - 8, 44));
+    ui::text(LISTE_X + 12, summe_y() + 13, BEENDEN.0 - 40, Schrift::Klein, &eins, f.text2);
+    ui::text(LISTE_X + 12, summe_y() + 31, BEENDEN.0 - 40, Schrift::Klein, &zwei, f.text2);
 }
 
 fn details_zeichnen(l: &Stand, v: &[kern::ProzessInfo]) {
-    let area = (LISTE_X, 250, SICHT.2, 54);
+    let area = (LISTE_X, 250 + mehr(), sicht().2, 54);
     ui::grund(area);
     if let Some(p) = v.iter().find(|p| Some(p.pid) == l.auswahl) {
         for (i, text) in speicher_details(p).iter().enumerate() {
@@ -394,21 +428,23 @@ fn details_zeichnen(l: &Stand, v: &[kern::ProzessInfo]) {
 /// Nur die Zahlen neu (ohne Fensteraufbau, Knöpfe bleiben).
 fn werte_zeichnen(l: &mut Stand, v: &[kern::ProzessInfo]) {
     let neu = werte(l, v);
-    let zeilen = v.len().min(neu.len());
-    let liste = l.werte.get(..zeilen) != neu.get(..zeilen);
-    l.werte = neu;
+    let alt = core::mem::replace(&mut l.werte, neu);
     l.werte_zeit = sys::zeitzaehler();
     if !kern::thema::oldschool() {
-        // (die Summen ändern sich öfter als die sichtbaren Zeilen)
-        if liste {
-            liste_malen(l, v);
+        // (die Summen ändern sich öfter als die Zeilen)
+        for i in (0..v.len()).filter(|&i| alt.get(i) != l.werte.get(i)).collect::<Vec<_>>() {
+            let y = i as i32 * zeile_h();
+            mit_liste(l, v, |r, lauf, malen| r.erneuern(lauf, (y, y + zeile_h()), malen));
         }
     } else {
         for (i, p) in v.iter().skip(l.oben).take(ZEILEN).enumerate() {
             zeile_zeichnen(l, i, p);
         }
     }
-    summen_zeichnen(v);
+    // (an ihrer Stelle steht gerade eine Meldung)
+    if l.status.is_none() {
+        summen_zeichnen(v);
+    }
     details_zeichnen(l, v);
 }
 
@@ -420,7 +456,8 @@ fn zeichnen(l: &mut Stand, v: &[kern::ProzessInfo]) {
     l.werte = werte(l, v);
     l.werte_zeit = sys::zeitzaehler();
     sys::neuzeichnen(1);
-    sys::fenster_fuellend((FX, FY, FW, FH), ui::fenstergrund(0xF4F4F4), t("Task manager", "Task-Manager"));
+    let (fx, fw) = crate::breites_fenster();
+    sys::fenster_fuellend((fx, FY, fw, FH + crate::hoeher(24)), ui::fenstergrund(0xF4F4F4), t("Task manager", "Task-Manager"));
     ui::seite();
     let f = ui::farben();
     let alt = kern::thema::oldschool();
@@ -433,23 +470,22 @@ fn zeichnen(l: &mut Stand, v: &[kern::ProzessInfo]) {
         for (x, s) in spalten.into_iter().zip([
             t("Program", "Programm"),
             "PID",
-            t("Threads", "Fäden"),
+            t("Threads", if kern::thema::oldschool() { "Fäden" } else { "Threads" }),
             t("Memory (KB)", "Speicher (KB)"),
         ]) {
             ui::z_text(z, x, 10, 180, Schrift::KleinFett, s, f.text2);
         }
     });
     if !alt {
-        liste_malen(l, v);
-        zeilen_ziele(l, v);
+        mit_liste(l, v, |r, lauf, malen| r.zeichnen(lauf, malen));
     }
     for (i, p) in v.iter().skip(l.oben).take(if alt { ZEILEN } else { 0 }).enumerate() {
-        ui::ziel(K_ZEILE | p.pid, (LISTE_X, LISTE_Y + i as i32 * ZEILE_H, LISTE_W, ZEILE_H));
+        ui::ziel(K_ZEILE | p.pid, (LISTE_X, LISTE_Y + i as i32 * zeile_h(), LISTE_W, zeile_h()));
         zeile_zeichnen(l, i, p);
     }
     if alt && v.len() > ZEILEN {
         let x = LISTE_X + LISTE_W + 6;
-        let h = ZEILEN as i32 * ZEILE_H / 2 - 4;
+        let h = LISTE_H / 2 - 4;
         ui::knopf_mit(
             K_HOCH,
             (x, LISTE_Y, 40, h),
@@ -468,11 +504,11 @@ fn zeichnen(l: &mut Stand, v: &[kern::ProzessInfo]) {
     summen_zeichnen(v);
     let aktiv = l.auswahl.is_some() && l.auftrag.is_none();
     let s = t("End program", "Beenden");
-    sys::malen(|z| ui::z_knopf(z, f, BEENDEN, if aktiv { Art::Gefahr } else { Art::Aus }, None, s));
+    sys::malen(|z| ui::z_knopf(z, f, beenden_lage(), if aktiv { Art::Gefahr } else { Art::Aus }, None, s));
     // auch ohne Auswahl antippbar (sagt, was fehlt)
-    ui::ziel(K_BEENDEN, BEENDEN);
+    ui::ziel(K_BEENDEN, beenden_lage());
     if let Some((s, gut)) = &l.status {
-        let b = (LISTE_X, SUMME_Y + 4, BEENDEN.0 - LISTE_X - 10, 36);
+        let b = (LISTE_X, summe_y() + if alt { 4 } else { 9 }, beenden_lage().0 - LISTE_X - 10, 36);
         ui::grund(b);
         ui::meldung(b, s, *gut);
     }
@@ -491,7 +527,9 @@ pub fn programm() {
         lauf: Bildlauf::default(),
         bilder: (0, Vec::new()),
         status: None,
+        seit: 0,
         auftrag: None,
+        blieb: 0,
         aufbau: Vec::new(),
         werte: Vec::new(),
         werte_zeit: 0,
@@ -503,10 +541,10 @@ pub fn programm() {
         match ereignis {
             1 => neu = true,
             6 => {
-                let s = sys::rollen().1;
-                let v = liste();
-                if s != 0 && !kern::thema::oldschool() && l.lauf.schieben(s, v.len() as i32 * ZEILE_H, SICHT.3) {
-                    rollen_zeichnen(&mut l, &v);
+                if kern::thema::oldschool() {
+                    sys::rollen();
+                } else {
+                    mit_liste(&mut l, &liste(), |r, lauf, malen| r.rollen(lauf, malen));
                 }
             }
             3 => {
@@ -543,22 +581,22 @@ pub fn programm() {
                                 ));
                             }
                             Some(p) => {
-                                let pid = p.pid;
+                                let (pid, sicher) = (p.pid, l.blieb == p.pid);
                                 let ergebnis = Arc::new(AtomicU32::new(LAEUFT));
                                 let e2 = ergebnis.clone();
                                 sys::debug_text(&format!("Taskmanager: beende \"{}\" (PID {pid})", p.anzeigename()));
                                 let r = sys::faden(
                                     16,
                                     Box::new(move || {
-                                        e2.store(zwang_zahl(kern::zwangsbeenden(pid, WARTE_MS)), Ordering::Release)
+                                        e2.store(beenden(pid, sicher), Ordering::Release)
                                     }),
                                 );
                                 if r < 0 {
-                                    ergebnis.store(zwang_zahl(kern::zwangsbeenden(pid, WARTE_MS)), Ordering::Release);
+                                    ergebnis.store(beenden(pid, sicher), Ordering::Release);
                                 }
-                                let name = p.anzeigename().to_owned();
+                                let name = anzeige(p.anzeigename()).to_owned();
                                 l.status = Some(status_text(&name, LAEUFT));
-                                l.auftrag = Some(Auftrag { name, ergebnis });
+                                l.auftrag = Some(Auftrag { pid, name, ergebnis });
                             }
                         }
                     }
@@ -576,13 +614,21 @@ pub fn programm() {
             }
             _ => {}
         }
+        let jetzt = sys::zeitzaehler();
+        if ereignis == 3 || l.auftrag.is_some() || l.status.is_none() {
+            l.seit = jetzt;
+        } else if jetzt.wrapping_sub(l.seit) > LESEN {
+            // („Nochmals tippen“ gilt nur, solange es dasteht)
+            (l.status, l.blieb, neu) = (None, 0, true);
+        }
         if let Some(a) = &l.auftrag {
             let z = a.ergebnis.load(Ordering::Acquire);
             if z != LAEUFT {
                 sys::debug_text(&format!("Taskmanager: \"{}\" Ergebnis {z}", a.name));
                 l.status = Some(status_text(&a.name, z));
+                l.blieb = if z == BLEIBT { a.pid } else { 0 };
+                l.auswahl = Some(l.blieb).filter(|&p| p != 0);
                 l.auftrag = None;
-                l.auswahl = None;
                 neu = true;
             }
         }

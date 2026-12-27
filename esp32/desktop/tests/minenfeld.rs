@@ -98,7 +98,7 @@ fn spielen(g: &mut Gesten, t: &mut u64, stufe: usize) -> Vec<(usize, usize)> {
 
 #[test]
 fn minenfeld_tippen_und_fahnen() {
-    let wurzel = std::env::temp_dir().join("esp32os_minenfeld_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_minenfeld_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\nlanguage=de\n").unwrap();
@@ -131,8 +131,13 @@ fn minenfeld_tippen_und_fahnen() {
         druecken(&mut g, &mut t, AX + x, AY + y, 80);
     }
     assert_eq!((zahl("offen "), zahl("Fahnen ")), vorher, "Fahne schützt vor dem Öffnen: {}", zuletzt());
-    // Stufe „Schwer“: neues Spiel, die Wahl steht in den Einstellungen
+    // Stufe „Schwer“: neues Spiel, die Wahl steht in den Einstellungen;
+    // mitten in der Partie erst beim zweiten Tipp
     let (x, y) = knopf(K_STUFE);
+    druecken(&mut g, &mut t, AX + x, AY + y, 80);
+    assert!(zuletzt().contains("Laeuft"), "fragt erst: {}", zuletzt());
+    // (gleich nochmals wäre ein Doppeltipp und keine Antwort)
+    std::thread::sleep(std::time::Duration::from_millis(300));
     druecken(&mut g, &mut t, AX + x, AY + y, 80);
     bis(|| zuletzt().contains("Bereit") && zahl("Fahnen ") == 0, "neues Spiel");
     bis(|| desktop::konfig::nachsehen(&wurzel.join("settings/esp32os.ini")).unwrap_or_default().contains("minefield_level=1"), "Stufe gespeichert");

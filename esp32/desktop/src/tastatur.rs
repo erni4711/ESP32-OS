@@ -17,7 +17,7 @@
 
 use crate::shell::LEISTE_H;
 use crate::ui::{self, Schrift, Zeichen};
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use kern::sprache::t;
 use kern::sys;
 
@@ -82,12 +82,37 @@ enum Aktion {
 enum Ebene {
     Normal,
     Gross,
+    /// Satzanfang: grosse Buchstaben, Ziffern und Satzzeichen wie sonst
+    Satz,
     Sonder,
+}
+
+/// Am Anfang eines Satzes von selbst gross (Einstellung).
+pub static SATZ_GROSS: AtomicBool = AtomicBool::new(true);
+
+/// Beginnt an der Schreibmarke ein Satz, dessen erster Buchstabe gross wird?
+fn satz_beginnt() -> bool {
+    SATZ_GROSS.load(Ordering::Relaxed) && !kern::thema::oldschool() && sys::textfeld_will_gross()
+}
+
+/// Beginnt nach `vor` ein Satz? (Nach „z. B. “ oder „24. “ nicht.)
+pub fn satzanfang(vor: &[char]) -> bool {
+    let Some(i) = vor.iter().rposition(|&c| c != ' ') else { return true };
+    match vor[i] {
+        '\n' => true,
+        _ if i + 1 == vor.len() => false,
+        '!' | '?' => true,
+        '.' => i >= 2 && vor[i - 2..i].iter().all(|c| c.is_alphabetic()),
+        _ => false,
+    }
 }
 
 /// Zeile: (Beschriftungen ohne Sonderknöpfe) je Ebene.
 const NORMAL: [&str; 4] = ["1234567890'^", "qwertzuiopü¨", "asdfghjklöä$", "<yxcvbnm,.-"];
-const GROSS: [&str; 4] = ["+\"*ç%&/()=?`", "QWERTZUIOPè!", "ASDFGHJKLéà£", ">YXCVBNM;:_"];
+/// (è, é und à der Schweizer Tastatur liegen unter langem Druck auf Ü, Ö, Ä)
+const GROSS: [&str; 4] = ["+\"*ç%&/()=?`", "QWERTZUIOPÜ!", "ASDFGHJKLÖÄ£", ">YXCVBNM;:_"];
+/// Im Stil „KolibriOS“ zeigt langer Druck nichts: Belegung wie früher.
+const GROSS_ALT: [&str; 4] = ["+\"*ç%&/()=?`", "QWERTZUIOPè!", "ASDFGHJKLéà£", ">YXCVBNM;:_"];
 const NORMAL_US: [&str; 4] = ["1234567890-=", "qwertyuiop[]", "asdfghjkl;'\\", "`zxcvbnm,./"];
 const GROSS_US: [&str; 4] = ["!@#$%^&*()_+", "QWERTYUIOP{}", "ASDFGHJKL:\"|", "~ZXCVBNM<>?"];
 const SONDER: [&str; 4] = ["¦@#°§¬|¢´~{}", "[]€\\<>=+*/«»", "&%!?;:\"'`^-_", "¾·µ²³½¼¿¡ß"];
@@ -96,13 +121,15 @@ const SONDER: [&str; 4] = ["¦@#°§¬|¢´~{}", "[]€\\<>=+*/«»", "&%!?;:\"'
 fn tasten(e: Ebene) -> Vec<Vec<(Aktion, String, i32)>> {
     let us = layout() == Layout::Us;
     let z = match e {
-        Ebene::Normal if us => NORMAL_US,
+        Ebene::Normal | Ebene::Satz if us => NORMAL_US,
         Ebene::Gross if us => GROSS_US,
-        Ebene::Normal => NORMAL,
+        Ebene::Normal | Ebene::Satz => NORMAL,
+        Ebene::Gross if kern::thema::oldschool() => GROSS_ALT,
         Ebene::Gross => GROSS,
         Ebene::Sonder => SONDER,
     };
-    let zeichen = |s: &str| s.chars().map(|c| (Aktion::Zeichen(c), c.to_string(), 1)).collect::<Vec<_>>();
+    let gross = |c: char| if e == Ebene::Satz { c.to_uppercase().next().unwrap_or(c) } else { c };
+    let zeichen = |s: &str| s.chars().map(gross).map(|c| (Aktion::Zeichen(c), c.to_string(), 1)).collect::<Vec<_>>();
     let mut r0 = zeichen(z[0]);
     r0.push((Aktion::Rueck, t("Back", "Rück").into(), 1));
     let mut r1 = zeichen(z[1]);
@@ -183,8 +210,8 @@ fn grund(l: ui::Lage) {
 }
 
 /// Eine Taste zeichnen, gedrückt in der Akzentfarbe. Markiert nur die Fläche
-/// dieser Taste.
-fn taste_zeichnen(t: &Taste, gedrueckt: bool) {
+/// dieser Taste. `frisch`: Der Grund darunter ist schon gemalt.
+fn taste_zeichnen(t: &Taste, gedrueckt: bool, frisch: bool) {
     let (w, h) = t.flaeche();
     if kern::thema::oldschool() {
         // früher hob sich nur „Shift“ ab
@@ -192,7 +219,12 @@ fn taste_zeichnen(t: &Taste, gedrueckt: bool) {
         return crate::alt::taste_zeichnen(t.id, (t.x, t.y, w, h), &t.text, farbe as usize, gedrueckt);
     }
     let f = ui::farben();
-    ui::grund((t.x, t.y, t.b, TASTE_H));
+    // Der Schatten bleibt im Feld der Taste: daneben wischt ihn niemand weg,
+    // und mit jedem Umschalten würde er dort dunkler.
+    sys::malbereich(Some((t.x, t.y, t.b, TASTE_H)));
+    if !frisch {
+        ui::grund((t.x, t.y, t.b, TASTE_H));
+    }
     let l = (t.x + 1, t.y + 1, w - 1, h - 1);
     sys::malen(|z| {
         let an = gedrueckt || t.farbe == Farbe::An;
@@ -219,6 +251,7 @@ fn taste_zeichnen(t: &Taste, gedrueckt: bool) {
             }
         }
     });
+    sys::malbereich(None);
     // gleicher Knopf neu (der Kern ersetzt ihn in einem Schritt)
     ui::ziel(t.id, (t.x, t.y, w, h));
 }
@@ -234,7 +267,7 @@ fn lage_berechnen(e: Ebene, fest: bool, w: i32) -> Vec<Taste> {
             let bw = b * EINHEIT;
             let farbe = match a {
                 Aktion::Zeichen(_) | Aktion::Leer => Farbe::Hell,
-                Aktion::Umschalt if e == Ebene::Gross => Farbe::An,
+                Aktion::Umschalt if matches!(e, Ebene::Gross | Ebene::Satz) => Farbe::An,
                 Aktion::Sonder if e == Ebene::Sonder => Farbe::An,
                 _ => Farbe::Dunkel,
             };
@@ -255,10 +288,10 @@ fn zeichnen(e: Ebene, fest: bool, w: i32) -> Vec<Taste> {
     // Lichtkante oben: die Tastatur liegt über dem Fenster
     let f = ui::farben();
     if !kern::thema::oldschool() {
-        sys::malen(|z| z.schleier(0, 0, w, 1, 0xFFFFFF, if f.dunkel { 6 } else { 20 }));
+        sys::malen(|z| z.haarschleier(0, 0, w, 1, 0xFFFFFF, if f.dunkel { 6 } else { 20 }));
     }
     for t in &lage {
-        taste_zeichnen(t, false);
+        taste_zeichnen(t, false, true);
     }
     sys::neuzeichnen(2);
     lage
@@ -290,7 +323,7 @@ fn umschalten(alt: &[Taste], e: Ebene, fest: bool, w: i32) -> Vec<Taste> {
         }
     }
     for t in &lage {
-        taste_zeichnen(t, false);
+        taste_zeichnen(t, false, false);
     }
     sys::neuzeichnen(2);
     lage
@@ -334,12 +367,15 @@ const FELD_B: i32 = 44;
 /// Was langes Drücken auf `c` anbietet; das erste gilt ohne Schieben. (Nur
 /// Zeichen, die auch die grossen Schriften haben.)
 fn varianten(c: char) -> Vec<char> {
-    let klein = match c.to_ascii_lowercase() {
+    let klein = match c.to_lowercase().next().unwrap_or(c) {
         'a' => "äàâáæãå",
         'e' => "éèêë€",
         'i' => "îïíì",
         'o' => "öôòóœõø",
         'u' => "üùûú",
+        'ü' => "è",
+        'ö' => "é",
+        'ä' => "à",
         'c' => "ç",
         'n' => "ñ",
         's' => "ßš",
@@ -487,7 +523,7 @@ impl Stand {
                 (liegt, *benutzt) = (true, true);
             }
         }
-        if self.ebene == Ebene::Gross && !self.fest && !liegt {
+        if self.ebene == Ebene::Satz || self.ebene == Ebene::Gross && !self.fest && !liegt {
             self.ebene_setzen(Ebene::Normal, false);
         }
     }
@@ -504,9 +540,12 @@ impl Stand {
                 let jetzt = sys::zeitzaehler();
                 let doppelt = self.ebene == Ebene::Gross && !self.fest && vorher.is_some_and(|t| jetzt.wrapping_sub(t) < DOPPELT);
                 self.umschalt_um = Some(jetzt);
-                self.ebene_setzen(if self.ebene == Ebene::Gross && !doppelt { Ebene::Normal } else { Ebene::Gross }, doppelt);
+                self.ebene_setzen(if matches!(self.ebene, Ebene::Gross | Ebene::Satz) && !doppelt { Ebene::Normal } else { Ebene::Gross }, doppelt);
             }
-            Aktion::Sonder => self.ebene_setzen(if self.ebene == Ebene::Sonder { Ebene::Normal } else { Ebene::Sonder }, false),
+            Aktion::Sonder => {
+                let buchstaben = if satz_beginnt() { Ebene::Satz } else { Ebene::Normal };
+                self.ebene_setzen(if self.ebene == Ebene::Sonder { buchstaben } else { Ebene::Sonder }, false);
+            }
             Aktion::Weg => sys::tastatur_umschalten(),
             Aktion::Layout => {
                 let neu = if layout() == Layout::Ch { Layout::Us } else { Layout::Ch };
@@ -542,7 +581,7 @@ impl Stand {
         sys::neuzeichnen(3);
         grund((0, b.y, self.w, TASTE_H));
         for t in self.lage.iter().filter(|t| t.y == b.y) {
-            taste_zeichnen(t, false);
+            taste_zeichnen(t, false, false);
         }
         let lage = &self.lage;
         self.gezeigt.retain(|&i| lage.get(i).is_some_and(|t| t.y != b.y));
@@ -651,7 +690,7 @@ impl Stand {
         soll.extend(taste_unter_maus(&self.lage));
         for (i, an) in self.gezeigt.iter().filter(|i| !soll.contains(i)).map(|i| (*i, false)).chain(soll.iter().filter(|i| !self.gezeigt.contains(i)).map(|i| (*i, true))) {
             if let Some(t) = self.lage.get(i) {
-                taste_zeichnen(t, an);
+                taste_zeichnen(t, an, false);
             }
         }
         self.gezeigt = soll;
@@ -678,24 +717,75 @@ fn suche_laeuft() -> bool {
     !pids.is_empty() && sys::fenster_liste().iter().any(|f| pids.contains(&f.pid))
 }
 
-/// Oberkante der Tastatur auf einem `h` Punkte hohen Schirm. Sie lässt das
-/// Textfeld frei: über der Taskleiste, sonst ganz unten, sonst oben, sonst
-/// direkt unter dem Feld. `tief`: die Suche braucht den Platz darüber.
-fn stelle(feld: Option<kern::grafik::Clip>, tief: bool, h: i32) -> i32 {
-    let y_unten = h - LEISTE_H - HOEHE;
-    match feld {
-        _ if tief => h - HOEHE,
-        // ganz unten (sie verdeckt die Taskleiste dann ganz, nicht halb)
-        Some(f) if f.y1 > y_unten && f.y1 <= h - HOEHE => h - HOEHE,
-        Some(f) if f.y1 > y_unten && f.y0 >= HOEHE => 0,
-        Some(f) if f.y1 > y_unten => (f.y1 + 2).min(h - HOEHE),
-        _ => y_unten,
+/// Oberkante der Tastatur auf einem `h` Punkte hohen Schirm, und wie viel
+/// höher das Fenster mit dem Textfeld solange steht: Das Feld bleibt immer
+/// ganz zu sehen. Die Tastatur steht über der Taskleiste, wenn das reicht,
+/// sonst ganz unten (und verdeckt sie dann ganz, nicht halb). `feld`: das
+/// Textfeld und die Unterkante seines Fensters, wie sie ohne Tastatur stehen;
+/// `tief`: die Suche braucht den Platz darüber.
+fn stelle(feld: Option<(kern::grafik::Clip, i32)>, tief: bool, h: i32) -> (i32, i32) {
+    /// So viel vom Fenster bleibt unter dem Feld zu sehen.
+    const LUFT: i32 = 8;
+    let (y_unten, y_ganz) = (h - LEISTE_H - HOEHE, h - HOEHE);
+    let Some((f, fenster)) = feld.filter(|_| !tief) else { return (if tief { y_ganz } else { y_unten }, 0) };
+    if f.y1 <= y_unten {
+        return (y_unten, 0);
     }
+    if f.y1 <= y_ganz {
+        return (y_ganz, 0);
+    }
+    if kern::thema::oldschool() && f.y0 >= HOEHE {
+        return (0, 0);
+    }
+    // Nicht weiter als bis zur Unterkante des Fensters (die Schreibmarke einer
+    // gerollten Seite kann darunter liegen), und ein hohes Feld zeigt seinen
+    // Anfang. In Schritten von 4 Punkten: So bleibt das Bild im Raster von
+    // jedem Display.
+    let um = ((f.y1 + LUFT).min(fenster) - y_ganz).max(0);
+    (y_ganz, ((um + 3) & !3).min(f.y0.max(0) & !3))
+}
+
+/// Dasselbe für das jetzige Textfeld.
+fn stelle_jetzt() -> (i32, i32) {
+    stelle(sys::textfeld_ungehoben(), suche_laeuft(), (sys::bildschirmgroesse() & 0xFFFF) as i32 + 1)
 }
 
 /// Oberkante der Tastatur für das jetzige Textfeld (Tests, Autopilot).
 pub fn oben() -> i32 {
-    stelle(sys::tastatur_soll().1, suche_laeuft(), (sys::bildschirmgroesse() & 0xFFFF) as i32 + 1)
+    stelle_jetzt().0
+}
+
+/// Wartet auf einen ruhigen Augenblick, um die Tastatur vorzuzeichnen: Beim
+/// ersten Tipp in ein Textfeld steht sie dann sofort da. (Sie ganz zu zeichnen
+/// dauert am Guition 0,18 s, am Waveshare 0,37 s.)
+#[derive(Default)]
+struct Ruhe {
+    /// Berührungen bisher, und seit wann keine dazukam (1/100 s)
+    seit: Option<(u32, u32)>,
+}
+
+impl Ruhe {
+    /// So lange (1/100 s) rührt niemand den Bildschirm an.
+    const ZEIT: u32 = 250;
+
+    fn genug(&mut self) -> bool {
+        use crate::sperre::{GESPERRT, SCHLAEFT, SCHONER};
+        use core::sync::atomic::Ordering::Relaxed;
+        let (tipps, jetzt) = (kern::fenster::BERUEHRT.load(Relaxed), sys::zeitzaehler());
+        let seit = match self.seit {
+            Some((n, seit)) if n == tipps => seit,
+            _ => {
+                self.seit = Some((tipps, jetzt));
+                jetzt
+            }
+        };
+        jetzt.wrapping_sub(seit) > Self::ZEIT
+            && crate::startmenue::VORZEICHNEN.load(Relaxed)
+            && ![&GESPERRT, &SCHLAEFT, &SCHONER].iter().any(|a| a.load(Relaxed))
+            // (nur mit reichlich Platz: Ihr Bild braucht am Waveshare 1 MB.
+            // Am Stück muss nur das passen; braucht jemand mehr, weicht sie)
+            && kern::bereichspool::stand().is_none_or(|s| s.0 >= 4 * 1024 * 1024 && s.1 >= 2 * 1024 * 1024)
+    }
 }
 
 /// Der Dienst: läuft ständig, Fenster nur bei Bedarf sichtbar.
@@ -710,39 +800,71 @@ pub fn dienst() {
     let mut erstellt = false;
     let mut oben = false;
     let mut lage_y = y_unten;
+    let mut ruhe = Ruhe::default();
+    let mut satz = false;
     // Redraw erst nach dem ersten Fenster (sonst bleibt Ereignis 1 stehen und
     // die Schleife dreht leer)
     sys::maske(0x04);
     sys::finger_selbst();
+    sys::fenster_entbehrlich();
     loop {
         let liegt = s.griffe.iter().any(Option::is_some);
         let e = sys::warte_ereignis_max(if liegt { 2 } else { 5 });
-        let (soll, feld) = sys::tastatur_soll();
-        let y = stelle(feld, soll && suche_laeuft(), h);
+        if erstellt && !sys::hat_fenster() {
+            // Jemand brauchte seinen Platz
+            (erstellt, sichtbar) = (false, false);
+            s.griffe = [None, None];
+            ruhe = Ruhe::default();
+            sys::maske(0x04);
+        }
+        // (schliesst die Übersicht ein Fenster, ist das dahinter schon vorn; auf
+        // die Karten gehört sie trotzdem nicht)
+        let soll = sys::tastatur_soll().0 && !crate::leiste::offen("@uebersicht");
+        let (y, um) = if soll { stelle_jetzt() } else { (lage_y, 0) };
+        // vor der Tastatur: sonst läge sie einen Augenblick auf dem Feld
+        sys::textfeld_heben(um);
         let neu_oben = y != y_unten;
-        if soll && !erstellt {
-            sys::fenster((w - 1) as u32, (y as u32) << 16 | (HOEHE - 1) as u32, 0x01_000000, 0, None);
+        // Nur wenn sich etwas ändert: Wer Umschalt antippt, behält seine Wahl
+        let gross = soll && satz_beginnt();
+        if core::mem::replace(&mut satz, gross) != gross && s.ebene == if gross { Ebene::Normal } else { Ebene::Satz } {
+            let neu = if gross { Ebene::Satz } else { Ebene::Normal };
+            if erstellt {
+                s.ebene_setzen(neu, false);
+            } else {
+                s.ebene = neu;
+            }
+        }
+        // Zuerst an die neue Stelle, dann zeigen
+        let versetzt = erstellt && (sichtbar || soll) && (neu_oben != oben || lage_y != y);
+        if versetzt {
+            sys::fenster_bewegen(0, y, -1, -1);
+            oben = neu_oben;
+            lage_y = y;
+        }
+        if !erstellt && (soll || ruhe.genug()) {
             sys::fensterebene(2, u32::MAX, 1);
+            if !soll {
+                sys::fenster_vorab();
+            }
+            sys::fenster((w - 1) as u32, (y as u32) << 16 | (HOEHE - 1) as u32, 0x01_000000, 0, None);
             s.neu();
             erstellt = true;
             sys::maske(0x25);
-            sichtbar = true;
+            sichtbar = soll;
             oben = neu_oben;
             lage_y = y;
         } else if erstellt && soll != sichtbar {
             let slot = sys::system(21, eigen);
             sys::minimieren(if soll { 2 } else { 0 }, slot);
             sichtbar = soll;
-            // festgestellte Grossbuchstaben gelten nur für dieses Feld
-            if s.fest || s.griffe.iter().any(Option::is_some) {
+            crate::shell::dahinter_anders();
+            // Zahlen und festgestellte Grossbuchstaben gelten nur für dieses Feld
+            if !soll || s.griffe.iter().any(Option::is_some) {
                 s.griffe = [None, None];
-                s.ebene_setzen(if s.fest { Ebene::Normal } else { s.ebene }, false);
+                s.ebene_setzen(if soll { s.ebene } else { Ebene::Normal }, false);
             }
         }
-        if erstellt && sichtbar && (neu_oben != oben || lage_y != y) {
-            sys::fenster_bewegen(0, y, -1, -1);
-            oben = neu_oben;
-            lage_y = y;
+        if versetzt {
             // das Glas zeigt jetzt eine andere Stelle des Hintergrunds
             s.neu();
         }
@@ -807,4 +929,42 @@ pub fn sondertaste(name: &str, w: i32) -> (i32, i32) {
     let breite: i32 = zeile.iter().map(|t| t.2).sum::<i32>() * EINHEIT;
     let x = (w - breite) / 2 + zeile[..i].iter().map(|t| t.2).sum::<i32>() * EINHEIT + zeile[i].2 * EINHEIT / 2;
     (x, 2 + zi as i32 * TASTE_H + TASTE_H / 2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HOEHE, LEISTE_H, satzanfang, stelle};
+    use kern::grafik::Clip;
+
+    #[test]
+    fn satz_beginnt() {
+        let s = |t: &str| satzanfang(&t.chars().collect::<Vec<_>>());
+        for t in ["", "  ", "Hallo. ", "Wirklich?  ", "Ja! ", "Liste\n", "Liste\n  "] {
+            assert!(s(t), "{t:?}");
+        }
+        for t in ["H", "Hallo", "Hallo ", "Hallo.", "z. B. ", "am 24. ", "3.", "a, "] {
+            assert!(!s(t), "{t:?}");
+        }
+    }
+
+    /// Auf beiden Displayhöhen: Das Feld steht nach dem Heben ganz über der
+    /// Tastatur und auf dem Schirm, und gehoben wird nur, wenn es sein muss.
+    #[test]
+    fn feld_nie_verdeckt() {
+        for h in [360, 384] {
+            for y0 in 0..h - LEISTE_H - 22 {
+                let feld = Clip { x0: 0, y0, x1: 100, y1: y0 + 22 };
+                let (oben, um) = stelle(Some((feld, h - LEISTE_H)), false, h);
+                assert!(feld.y1 - um <= oben && y0 - um >= 0, "{h}: Feld bei {y0}, Tastatur {oben}, gehoben {um}");
+                assert!(um % 4 == 0 && (um == 0) == (feld.y1 <= h - HOEHE), "{h}: Feld bei {y0}, gehoben {um}");
+                // das gehobene Fenster reicht bis zur Tastatur
+                assert!(h - LEISTE_H - um + 4 >= oben, "{h}: Lücke unter dem Fenster bei {y0}");
+            }
+            // ein Feld, höher als der Platz: sein Anfang bleibt zu sehen
+            let hoch = Clip { x0: 0, y0: 60, x1: 100, y1: 300 };
+            assert_eq!(stelle(Some((hoch, 312)), false, h).1, 60);
+            assert_eq!(stelle(None, false, h), (h - LEISTE_H - HOEHE, 0));
+            assert_eq!(stelle(None, true, h), (h - HOEHE, 0));
+        }
+    }
 }

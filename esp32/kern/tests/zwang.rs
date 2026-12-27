@@ -77,6 +77,7 @@ fn haenger() {
             std::thread::sleep(Duration::from_millis(1));
         }
     });
+    kern::nach_ende(|| _ = VORBEI.fetch_add(10, Ordering::SeqCst));
     PHASE.store(3, Ordering::SeqCst);
     let mut v: Vec<u64> = Vec::new();
     loop {
@@ -95,8 +96,12 @@ fn haenger() {
     }
 }
 
+/// So oft lief, was nach einem Ende noch zu tun ist.
+static VORBEI: AtomicUsize = AtomicUsize::new(0);
+
 /// Wartet auf Ereignisse (endet kooperativ).
 fn brav() {
+    kern::nach_ende(|| _ = VORBEI.fetch_add(1, Ordering::SeqCst));
     sys::fenster(10 << 16 | 199, 150 << 16 | 99, 0x33 << 24 | 0xFFFFFF, 0, Some("Brav"));
     loop {
         sys::warte_ereignis();
@@ -128,10 +133,10 @@ fn geschuetzt_ende() {
 }
 
 static PROGRAMME: [ProgrammEintrag; 4] = [
-    ProgrammEintrag { name: "haenger", heap_kb: 256, stapel_kb: 64, start: haenger },
-    ProgrammEintrag { name: "brav", heap_kb: 256, stapel_kb: 64, start: brav },
-    ProgrammEintrag { name: "kurz", heap_kb: 128, stapel_kb: 64, start: kurz },
-    ProgrammEintrag { name: "geschuetzt", heap_kb: 128, stapel_kb: 64, start: geschuetzt_ende },
+    ProgrammEintrag { name: "haenger", heap_kb: 256, bild_kb: 0, stapel_kb: 64, start: haenger },
+    ProgrammEintrag { name: "brav", heap_kb: 256, bild_kb: 0, stapel_kb: 64, start: brav },
+    ProgrammEintrag { name: "kurz", heap_kb: 128, bild_kb: 0, stapel_kb: 64, start: kurz },
+    ProgrammEintrag { name: "geschuetzt", heap_kb: 128, bild_kb: 0, stapel_kb: 64, start: geschuetzt_ende },
 ];
 
 fn bis(mut f: impl FnMut() -> bool, was: &str) {
@@ -173,6 +178,7 @@ fn zwangsbeenden() {
     assert_eq!(kern::zwangsbeenden(pid, 2000), Zwang::Beendet);
     assert!(t.elapsed() < Duration::from_millis(1500), "kooperativ schnell");
     bis(|| !laeuft(pid) && !fenster("Brav"), "Brav aufgeräumt");
+    assert_eq!(VORBEI.load(Ordering::SeqCst), 1, "nach dem Ende");
     // Protokoll wird kurz nach dem Austragen geschrieben
     bis(|| kern::ende_von(pid) == Some(Ende::Beendet), "Protokoll Beendet");
     assert_eq!(ANHALTEN.load(Ordering::SeqCst), 0, "kooperativ: nie angehalten");
@@ -208,6 +214,7 @@ fn zwangsbeenden() {
     assert!(n > 0, "lief in der Schleife");
     assert!(!fenster("Haenger"), "Fenster sofort weg");
     bis(|| !laeuft(pid), "Prozess aufgeräumt");
+    assert_eq!(VORBEI.load(Ordering::SeqCst), 11, "auch nach einem erzwungenen Ende, genau einmal");
     bis(|| kern::ende_von(pid) == Some(Ende::Beendet), "Protokoll Beendet");
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(ZAEHLER.load(Ordering::SeqCst), n, "angehaltener Faden läuft nicht weiter");

@@ -7,6 +7,7 @@
 //! Erinnerungszeit erreicht, erscheint eine Meldung (`@notify`) und der
 //! Bildschirm geht für kurze Zeit an ([`wach`]).
 
+use kern::ordnen::Ordnen;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use kern::sprache::t;
 
@@ -62,7 +63,7 @@ pub fn zeit_lesen(s: &str) -> Option<u32> {
             _ => return None,
         }
     };
-    (h < 24 && m < 60).then_some(h * 60 + m)
+    (h < 24 && m < 60).then(|| h * 60 + m)
 }
 
 /// Datei lesen (Zeilen, die nicht passen, fallen weg).
@@ -77,14 +78,14 @@ pub fn lesen_text(s: &str) -> Vec<Termin> {
             let titel = f.next()?.trim().to_string();
             let mut d = datum.split('-');
             let (j, m, t) = (d.next()?.parse().ok()?, d.next()?.parse().ok()?, d.next()?.parse().ok()?);
-            if !(1..=12).contains(&m) || t < 1 || t > crate::kalender::tage_im_monat(j, m) || titel.is_empty() {
+            if !(1..=9999).contains(&j) || !(1..=12).contains(&m) || t < 1 || t > crate::kalender::tage_im_monat(j, m) || titel.is_empty() {
                 return None;
             }
             Some(Termin { tag: kern::zeit::tage_aus_datum(j, m, t), minute: zeit_lesen(zeit)?, vorher: if vorher == "-" { None } else { Some(vorher.parse().ok()?) }, titel })
         })
         .take(MAX)
         .collect();
-    v.sort_by_key(|t| (t.tag, t.minute));
+    v.ordnen_je(|t| (t.tag, t.minute));
     v
 }
 
@@ -107,7 +108,11 @@ pub fn alle() -> Vec<Termin> {
 /// lesen lässt – wer dann speichert, verlöre alle Termine.
 pub fn laden() -> Option<Vec<Termin>> {
     let mut d = vec![0u8; 64 * 1024];
-    let (c, n) = kern::datei::lesen(DATEI, 0, &mut d);
+    let (mut c, mut n) = kern::datei::lesen(DATEI, 0, &mut d);
+    if c == kern::datei::NICHT_GEFUNDEN && kern::datei::umbenennen(&format!("{DATEI}~"), crate::dateimanager::name_von(DATEI)) == kern::datei::OK {
+        // Strom weg mitten in [`speichern`]: zu Ende bringen
+        (c, n) = kern::datei::lesen(DATEI, 0, &mut d);
+    }
     if c == kern::datei::NICHT_GEFUNDEN {
         return Some(Vec::new());
     }
@@ -144,9 +149,11 @@ pub fn sperrzeile(termin: &Termin, jetzt: i64, geheim: bool) -> String {
 
 /// Termine speichern; die nächste Prüfung liest sie neu.
 pub fn speichern(v: &[Termin]) -> bool {
-    let (c, _) = kern::datei::erstellen(DATEI, text(v).as_bytes());
+    // (nie die einzige Fassung überschreiben: Fiele der Strom aus oder wäre
+    // der Speicher voll, wären alle Termine weg)
+    let c = crate::dateimanager::ersetzen(DATEI, text(v).as_bytes());
     // auch in der laufenden Minute (Erinnerung „jetzt“) neu prüfen
-    GEPRUEFT.store(0, Relaxed);
+    let _ = GEPRUEFT.try_update(Relaxed, Relaxed, |g| (g != 0).then(|| g - 1));
     GEAENDERT.fetch_add(1, Relaxed);
     c == kern::datei::OK
 }
@@ -170,7 +177,8 @@ static WACH_BIS: AtomicU32 = AtomicU32::new(0);
 pub static GEZEIGT: AtomicU32 = AtomicU32::new(0);
 
 /// Taskleiste: Erinnerungen fällig? (je Minute einmal, verpasste Minuten
-/// bis 10 zurück werden nachgeholt).
+/// bis [`NACHHOLEN`] zurück werden nachgeholt, auch über einen Neustart hinweg:
+/// Im Spiel und ausgeschaltet meldet sich niemand).
 pub fn pruefen() {
     let u = kern::zeit::unix();
     if u < crate::konfig::UHR_GUELTIG_AB {
@@ -181,9 +189,11 @@ pub fn pruefen() {
     if vorher == jetzt {
         return;
     }
-    // erste Prüfung oder Uhr zurückgestellt: nur die laufende Minute; sonst
-    // die verpassten Minuten, höchstens 10 zurück (Review Z60)
-    let von = if vorher == 0 || vorher > jetzt { jetzt - 1 } else { vorher.max(jetzt - 11) };
+    // seit dem Start noch nie: ab der Zeit, die zuletzt gesichert war
+    let vorher = if vorher == 0 { crate::konfig::gesicherte_minute() } else { vorher };
+    // unbekannt oder Uhr zurückgestellt: nur die laufende Minute; sonst
+    // die verpassten Minuten (Review Z60)
+    let seit = if vorher == 0 || vorher > jetzt { jetzt - 1 } else { vorher };
     // schon Gemeldetes (nach dem Speichern wird die laufende Minute neu
     // geprüft) nicht noch einmal: je Termin ein Kennwert aus Zeit und Titel
     // Sperre im Kern-Abschnitt holen, die Kopie gehört dem Programm
@@ -191,12 +201,15 @@ pub fn pruefen() {
         let g = kern::kern_abschnitt(|| GEMELDET.lock().unwrap_or_else(|e| e.into_inner()));
         g.clone()
     };
-    gemeldet.retain(|(m, _)| *m > jetzt - 20 && *m <= jetzt);
+    gemeldet.retain(|(m, _)| *m > jetzt - 2 * NACHHOLEN && *m <= jetzt);
     let mut neu = false;
     for termin in alle() {
         let Some(e) = termin.erinnerung() else { continue };
         let kennung = (e, kennwert(&termin));
-        if e > von && e <= jetzt && !gemeldet.contains(&kennung) {
+        // Steht der Termin noch bevor, gilt die Erinnerung, so lange sie auch
+        // her ist („1 Tag vorher“, und das Gerät war über Nacht aus)
+        let ab = if termin.tag * 1440 + i64::from(termin.minute) > jetzt { seit } else { seit.max(jetzt - NACHHOLEN) };
+        if e > ab && e <= jetzt && !gemeldet.contains(&kennung) {
             gemeldet.push(kennung);
             neu = true;
             melden(&termin);
@@ -210,17 +223,24 @@ pub fn pruefen() {
     }
 }
 
+/// So viele Minuten zurück gilt die Erinnerung an einen Termin noch, der
+/// schon vorbei ist.
+const NACHHOLEN: i64 = 12 * 60;
+
 fn melden(termin: &Termin) {
     let (_, m, d) = kern::zeit::datum_aus_tagen(termin.tag);
     let heute = kern::zeit::lokal(kern::zeit::unix()).div_euclid(86_400);
     let wann = match termin.tag - heute {
         0 => t("Today", "Heute").to_string(),
         1 => t("Tomorrow", "Morgen").to_string(),
+        -1 => t("Yesterday", "Gestern").to_string(),
         _ => format!("{d:02}.{m:02}."),
     };
     let titel = termin.titel.replace('\\', "/").replace('\'', "\\'");
-    let text = format!("'{}\\n{wann} {}\\n{titel}' -tI", t("Appointment", "Termin"), termin.zeit_text());
-    let text = format!("{text} >kalender");
+    let was = if termin.tag * 1440 + i64::from(termin.minute) < kern::zeit::lokal(kern::zeit::unix()).div_euclid(60) { t("Missed reminder", "Verpasste Erinnerung") } else { t("Appointment", "Termin") };
+    // (Glocke; im Stil „KolibriOS“ wie immer das blaue i)
+    let symbol = if kern::thema::oldschool() { 'I' } else { 'A' };
+    let text = format!("'{was}\\n{wann} {}\\n{titel}' -t{symbol} >kalender", termin.zeit_text());
     kern::sys::debug_text(&format!("Termin: Erinnerung {} {}", termin.zeit_text(), termin.titel));
     GEZEIGT.fetch_add(1, Relaxed);
     WACH_BIS.store(kern::sys::zeitzaehler() / 100 + 20, Relaxed);

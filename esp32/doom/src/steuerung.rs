@@ -6,10 +6,11 @@
 //! * Rechte Hälfte: wischen = drehen, kurz tippen = benutzen (Türen).
 //!   Auch der Feuer-Finger dreht beim Wischen mit.
 //! * Menüs, Meldungen, Zwischenbilder: direkt antippen; Ja/Nein-Fragen
-//!   bekommen große Knöpfe.
+//!   bekommen grosse Knöpfe.
 
 use pudding_core::gfx::{Canvas, hex};
 use pudding_core::input::{Input, MAX_TOUCH};
+use pudding_core::sprache::t;
 
 /// Doom-Bild im Raster: (x, y, Breite, Höhe).
 pub const BILD: (i32, i32, i32, i32) = (80, 0, 480, 360);
@@ -120,8 +121,8 @@ const KNOEPFE_ZWISCHEN: [KnopfDef; 3] = [
 const KNOEPFE_MENUE: [KnopfDef; 1] = [ZURUECK];
 const KNOEPFE_FRAGE: [KnopfDef; 3] = [
     ZURUECK,
-    kd(Knopf::Ja, 250.0, 300.0, 38.0, "JA", 0x70FF90),
-    kd(Knopf::Nein, 390.0, 300.0, 38.0, "NEIN", 0xFF7070),
+    kd(Knopf::Ja, 250.0, 300.0, 38.0, "YES", 0x70FF90),
+    kd(Knopf::Nein, 390.0, 300.0, 38.0, "NO", 0xFF7070),
 ];
 
 fn knoepfe(m: Modus) -> &'static [KnopfDef] {
@@ -179,12 +180,11 @@ impl Default for Steuerung {
 
 /// Raster → Doom-Bild (320×200).
 pub fn doom_koordinaten(x: f32, y: f32) -> Option<(i32, i32)> {
-    let (bx, by, bw, bh) = BILD;
-    let (dx, dy) = (x - bx as f32, y - by as f32);
-    if dx < 0.0 || dy < 0.0 || dx >= bw as f32 || dy >= bh as f32 {
+    let [x0, y0, x1, y1] = konsole::ui::bild_im_raster(BILD, crate::SZENE);
+    if x < x0 || y < y0 || x >= x1 || y >= y1 {
         return None;
     }
-    Some(((dx * 320.0 / bw as f32) as i32, (dy * 200.0 / bh as f32) as i32))
+    Some((((x - x0) * 320.0 / (x1 - x0)) as i32, ((y - y0) * 200.0 / (y1 - y0)) as i32))
 }
 
 impl Steuerung {
@@ -387,6 +387,11 @@ impl Steuerung {
     }
 }
 
+/// Ja und Nein in der Sprache des Geräts (Doom selbst fragt englisch).
+fn antwort(ja: bool) -> &'static str {
+    if ja { t("YES", "JA") } else { t("NO", "NEIN") }
+}
+
 /// Symbol eines Knopfs (gezeichnet, sprachunabhängig); Ja/Nein als Text.
 fn symbol(c: &mut Canvas, d: &KnopfDef, f: u16) {
     let (x, y) = (d.x, d.y);
@@ -454,7 +459,7 @@ fn symbol(c: &mut Canvas, d: &KnopfDef, f: u16) {
             c.mix_disc(x, y, 2.6, f, 32);
         }
         Knopf::Ja | Knopf::Nein => {
-            c.text_centered(x as i32, y as i32 - 10, d.text, f, hex(0x000000), 3);
+            c.text_centered(x as i32, y as i32 - 10, antwort(d.k == Knopf::Ja), f, hex(0x000000), 3);
         }
     }
 }
@@ -477,6 +482,14 @@ mod tests {
             a.tipps.extend(o.tipps);
         }
         a
+    }
+
+    #[test]
+    fn ja_und_nein_in_der_sprache_des_geraets() {
+        for (deutsch, soll) in [(false, ["YES", "NO"]), (true, ["JA", "NEIN"])] {
+            pudding_core::sprache::deutsch_setzen(deutsch);
+            assert_eq!([antwort(true), antwort(false)], soll);
+        }
     }
 
     #[test]

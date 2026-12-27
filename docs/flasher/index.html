@@ -22,9 +22,14 @@
   ol, ul { padding-left: 1.3em; margin: 0; }
   li { margin: 4px 0; }
   .warn { background: var(--warnbg); color: var(--warn); border-radius: 8px; padding: 12px 14px; margin: 14px 0 0; }
+  #no-serial { margin: 0 0 16px; }
   code { font-family: ui-monospace, Consolas, monospace; font-size: .92em; }
   a { color: var(--accent); }
   esp-web-install-button { display: inline-block; margin: 8px 0 4px; }
+  /* not loaded: otherwise both error texts show, and neither is true */
+  esp-web-install-button:not(:defined) { display: none; }
+  /* the button is there: no hint about its absence */
+  esp-web-install-button:defined ~ #no-button { display: none; }
   label { display: block; font-weight: 600; margin-bottom: 6px; }
   /* own chevron: the native one sits against the border */
   select { appearance: none; -webkit-appearance: none; box-sizing: border-box; width: 100%; margin-bottom: 12px; padding: 9px 40px 9px 12px; font: inherit; text-overflow: ellipsis; color: var(--text); background: var(--bg) var(--chevron) no-repeat right 14px center / 12px 8px; border: 1px solid var(--muted); border-radius: 8px; cursor: pointer; }
@@ -34,10 +39,12 @@
 <body>
 <main>
   <h1>ESP32-OS Web Flasher</h1>
-  <p class="sub">Install ESP32-OS on your board directly from your browser.</p>
+  <p class="sub">Install ESP32-OS on your board directly from your browser. You need a computer with Chrome or Edge and a USB <strong>data</strong> cable; it does not work on a phone.</p>
+  <p class="sub" lang="de">Auf Deutsch: <a href="https://github.com/TheUnkn0wnC0DE/ESP32-OS/blob/main/docs/anleitung.md#installieren">Anleitung zum Installieren</a></p>
 
   <div class="card">
     <h2>Install</h2>
+    <p id="no-serial" class="warn" hidden>This browser cannot write to the board. Open this page in Chrome or Edge on a computer (Firefox 151 or later may work too).</p>
     <!-- No preselection: both boards use an ESP32-P4, so the flasher cannot
          tell them apart, and the wrong image leaves the screen dark. -->
     <label for="board">Choose your board</label>
@@ -46,21 +53,24 @@
       <option value="waveshare" data-manifest="firmware/manifest.json">Waveshare ESP32-P4-WIFI6-Touch-LCD-5 (5", 720×1280, 32 MB)</option>
       <option value="guition" data-manifest="firmware/guition-manifest.json">Guition JC4880P443C_I_W (4.3", 480×800, 16 MB)</option>
     </select>
-    <p id="choose">Check the name of your board, then select it above.</p>
+    <p id="choose">Check the name of your board, then select it above. Other ESP32-P4 boards are not supported, even if they look similar.</p>
+    <p class="warn">These files are built for boards with chip revision <strong>v1.x</strong> only (<code>espflash board-info</code> shows it). There are no files for v3.x yet (<a href="https://github.com/TheUnkn0wnC0DE/ESP32-OS#supported-boards">details</a>).</p>
     <div id="install" hidden>
-      <esp-web-install-button id="button">
-        <span slot="unsupported">Your browser does not support Web Serial. Please use Chrome or Edge on a desktop computer.</span>
-        <span slot="not-allowed">Web Serial needs a secure connection (https).</span>
-      </esp-web-install-button>
       <ol>
-        <li data-board="waveshare">Connect the board's <strong>USB TO UART</strong> port to your computer.</li>
+        <li data-board="waveshare">Connect the board's <strong>USB TO UART</strong> port to your computer. In the list it is called <em>USB-Enhanced-SERIAL CH343</em> or <em>USB Single Serial</em>.</li>
         <li data-board="guition">Connect the board's USB port to your computer. Use the one that shows up as <strong>USB JTAG/serial debug unit</strong>.</li>
-        <li>Click <em>Connect</em> and pick the serial port of the board.</li>
-        <li>If the board is not detected: hold <strong>BOOT</strong>, press <strong>RESET</strong>, release <strong>BOOT</strong>, then try again.</li>
-        <li>After flashing, press <strong>RESET</strong>. The first start opens the setup assistant (language, keyboard, Wi-Fi).</li>
+        <li>Click <em>Connect</em>, pick the serial port of the board and click <em>Install ESP32-OS</em>. Leave <em>Erase device</em> unticked, click <em>Next</em>, then <em>Install</em>. The version is shown before anything is written.</li>
+        <li>When it is done, press <strong>RESET</strong>. The first start asks for language, keyboard, Wi-Fi and time (from 1.4 also for the look and the time zone). The <a href="https://github.com/TheUnkn0wnC0DE/ESP32-OS/blob/main/docs/guide.md">user guide</a> (<a href="https://github.com/TheUnkn0wnC0DE/ESP32-OS/blob/main/docs/anleitung.md">Deutsch</a>) shows what comes next.</li>
       </ol>
-      <p class="warn">Choosing <em>Erase device</em> deletes everything on the internal flash, including saved settings, Wi-Fi networks and game saves. Without erasing, ESP32-OS, Doom and Quake are replaced and the data partition of an earlier ESP32-OS is kept. Other firmware on the board is overwritten.</p>
-      <p class="warn" data-board="guition">Guition: from 1.1 on, updates over Wi-Fi are available (<em>Settings → System → Check for updates</em>). Install 1.1 once with this page: the partition layout changed, and Guition settings are lost once.</p>
+      <esp-web-install-button id="button">
+        <span slot="unsupported">Your browser cannot write to the board. Please use Chrome or Edge on a computer (Firefox 151 or later may work too).</span>
+        <span slot="not-allowed">The browser only gives access to the board over a secure connection. Open this page with <code>https://</code> at the start of the address.</span>
+      </esp-web-install-button>
+      <p id="no-button">No <em>Connect</em> button here? It is loaded from unpkg.com: check your internet connection, switch off your ad blocker for this page and reload.</p>
+      <p>Board not detected? Try another USB cable (data, not only charging) and close other programs that use the port. Then hold <strong>BOOT</strong>, press <strong>RESET</strong>, release <strong>BOOT</strong>, then try again. More help, also for a dark screen, Wi-Fi and the microSD card: <a href="https://github.com/TheUnkn0wnC0DE/ESP32-OS#if-something-goes-wrong">If something goes wrong</a>.</p>
+      <p class="warn">Choosing <em>Erase device</em> deletes everything on the internal flash, including saved settings, Wi-Fi networks and game saves. Without erasing, ESP32-OS, Doom and Quake are replaced and the data partition of an earlier ESP32-OS is kept. Other firmware on the board is overwritten. Want to keep the original firmware? <a href="https://github.com/TheUnkn0wnC0DE/ESP32-OS#go-back">Save it first</a>.</p>
+      <p class="warn" data-board="guition">Coming from 1.0.x? This installation replaces the old memory layout, so the settings are lost once. From 1.1 on they are kept.</p>
+      <p>Later updates also arrive over Wi-Fi: <em>Settings → System → Check for updates</em> (from 1.4 in the styles Liquid Glass and Plain: <em>Settings → Updates</em>).</p>
     </div>
   </div>
 
@@ -69,7 +79,7 @@
     <ul>
       <li>Bootloader with automatic rollback, partition table</li>
       <li>ESP32-OS (slot A), the Doom and Quake programs</li>
-      <li>No game data: Doom and Quake need the shareware files on the microSD card (see the README).</li>
+      <li>No game data: Doom and Quake need the shareware files on a microSD card formatted as FAT32 (see the <a href="https://github.com/TheUnkn0wnC0DE/ESP32-OS#install-in-three-steps">README</a>).</li>
     </ul>
   </div>
 
@@ -104,6 +114,11 @@
       for (const el of document.querySelectorAll('[data-board]')) el.hidden = el.dataset.board !== board.value;
     };
     select.addEventListener('change', show);
+    // say it before a board is chosen; the ad blocker is not the reason then
+    if (window.isSecureContext && !('serial' in navigator)) {
+      document.getElementById('no-serial').hidden = false;
+      document.getElementById('no-button').hidden = true;
+    }
     // a release may carry firmware for only one of the boards
     for (const option of select.querySelectorAll('option[data-manifest]')) {
       fetch(option.dataset.manifest, { method: 'HEAD' }).then((r) => {

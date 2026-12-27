@@ -1,13 +1,17 @@
 //! Z61: Dateien über WLAN. Solange das Fenster offen ist, läuft ein kleiner
 //! Webserver (Port 8080): ein Browser im selben WLAN (PC, Telefon) sieht die
-//! Ordner der SD-Karte, lädt Dateien herunter und lädt neue hoch.
+//! Ordner der SD-Karte, lädt Dateien herunter und lädt neue hoch. Ohne Karte
+//! sind es die Ordner für eigene Dateien im internen Speicher ([`ORDNER`]).
 //!
-//! Schutz: nur die SD-Karte (nie `/sys` mit den Einstellungen und
-//! WLAN-Passwörtern), kein „..“ im Pfad, und jede Adresse enthält einen
+//! Schutz: nur die SD-Karte bzw. diese Ordner (nie `/sys` mit den
+//! Einstellungen und WLAN-Passwörtern; intern liegt beides auf derselben
+//! Partition, darum gilt dort die Liste), kein „..“ im Pfad, und jede Adresse
+//! enthält einen
 //! zufälligen Schlüssel, der nur auf dem Bildschirm steht
 //! (`http://IP:8080/schluessel/`) – andere Pfade bekommen 403. Überschreiben
 //! gibt es nicht: eine hochgeladene Datei mit vorhandenem Namen bekommt
-//! „ (1)“ usw. Ein Abbruch beim Hochladen löscht den Rest.
+//! „ (1)“ usw. Ein Abbruch beim Hochladen löscht den Rest. Intern bleibt
+//! immer Platz für Einstellungen und Spielstände ([`reserve`]).
 //!
 //! Z164: Ordner anlegen geht immer, Umbenennen und Löschen erst nach dem
 //! Schalter im Fenster (nach jedem Öffnen wieder aus). Gelöschtes kommt in
@@ -18,16 +22,154 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use kern::sprache::t;
 use kern::sys;
 use kern::netz::{self, fehler::EWOULDBLOCK};
+use kern::ordnen::Ordnen;
+use kolibri::orte;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Instant;
 use std::time::Duration;
 
 pub const PORT: u16 = 8080;
 pub const WURZEL: &str = "/sd0/1";
+/// Der interne Speicher; geteilt werden daraus nur die [`ORDNER`].
+pub const INTERN: &str = "/rd/1";
+/// Ordner für eigene Dateien, wie Musik, Galerie, Malen, Bildschirmfotos und
+/// Notizen sie benutzen: Name im Speicher, was hineingehört. Was hier nicht
+/// steht, wird nie geteilt: auch nichts, was es heute noch nicht gibt.
+pub const ORDNER: [(&str, (&str, &str)); 7] = [
+    ("Musik", ("MP3, AAC, WAV, MIDI, Ogg", "MP3, AAC, WAV, MIDI, Ogg")),
+    ("Fotos", ("JPEG, PNG", "JPEG, PNG")),
+    ("Dokumente", ("PDF, text", "PDF, Text")),
+    ("Notizen", ("Text", "Text")),
+    ("Zeichnungen", ("From Paint", "Aus „Malen“")),
+    ("Screenshots", ("Taken on this device", "Auf diesem Gerät gemacht")),
+    ("Downloads", ("From the browser", "Aus dem Browser")),
+];
+
+/// Was geteilt wird.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Quelle {
+    #[default]
+    Karte,
+    Intern,
+}
+
+impl Quelle {
+    pub fn wurzel(self) -> &'static str {
+        match self {
+            Quelle::Karte => WURZEL,
+            Quelle::Intern => INTERN,
+        }
+    }
+
+    /// Relativer Pfad → voller Pfad; `None` bei allem, was [`pfad_sicher`]
+    /// ablehnt, und intern ausserhalb der [`ORDNER`]. Verglichen wird der ganze
+    /// Name: Das Dateisystem fände einen Ordner auch als „SETTIN~1“.
+    pub fn pfad(self, rel: &str) -> Option<String> {
+        let p = pfad_sicher(rel)?;
+        let rest = &p[WURZEL.len()..];
+        if self == Quelle::Karte || rest.is_empty() {
+            return Some(format!("{}{rest}", self.wurzel()));
+        }
+        let rest = &rest[1..];
+        let (erster, tiefer) = rest.find('/').map_or((rest, ""), |i| rest.split_at(i));
+        let name = ORDNER.iter().find(|o| o.0.eq_ignore_ascii_case(erster))?.0;
+        Some(format!("{INTERN}/{name}{tiefer}"))
+    }
+
+    /// Ist `pfad` die oberste Ebene des internen Speichers? Dort liegen auch
+    /// Einstellungen: Die Seite zeigt nur die Ordner, ändern lässt sich nichts.
+    fn oberste(self, pfad: &str) -> bool {
+        self == Quelle::Intern && pfad == INTERN
+    }
+
+    /// Einer der [`ORDNER`] selbst: Er bleibt, wie er heisst.
+    fn fest(self, pfad: &str) -> bool {
+        self == Quelle::Intern && pfad.strip_prefix(INTERN).is_some_and(|r| !r.trim_start_matches('/').contains('/'))
+    }
+
+    /// Gibt es einen der [`ORDNER`] noch nicht, entsteht er mit der ersten
+    /// Datei.
+    fn anlegen(self, pfad: &str) {
+        if self == Quelle::Intern
+            && let Some(name) = pfad.strip_prefix(INTERN).and_then(|r| r.split('/').nth(1))
+        {
+            let o = format!("{INTERN}/{name}");
+            if crate::dateimanager::art(&o).is_none() {
+                let _ = kern::datei::ordner_erstellen(&o);
+            }
+        }
+    }
+
+    /// Einträge eines Ordners; intern oben die [`ORDNER`], auch wenn es sie
+    /// noch nicht gibt.
+    fn lesen(self, pfad: &str) -> Result<Vec<crate::dateimanager::Eintrag>, u32> {
+        if self.oberste(pfad) {
+            let ordner = |o: &(&str, (&str, &str))| crate::dateimanager::Eintrag { name: o.0.into(), korb: 0, ordner: true, groesse: 0, datum: (0, 0, 0), zeit: (0, 0, 0) };
+            return Ok(ORDNER.iter().map(ordner).collect());
+        }
+        match crate::dateimanager::lesen(pfad) {
+            Err(_) if self.fest(pfad) => Ok(Vec::new()),
+            // Ordner wie in „Dateien“: nach dem Namen, der dasteht, zuletzt die
+            // des Systems (die Dateien dahinter sind schon geordnet)
+            Ok(mut v) => {
+                let ordner = v.iter().take_while(|e| e.ordner).count();
+                v[..ordner].ordnen_je(|e| {
+                    let p = crate::dateimanager::verbinden(pfad, &e.name);
+                    (orte::des_systems(&p), kern::ordnen::namen(&orte::name(&p)))
+                });
+                Ok(v)
+            }
+            r => r,
+        }
+    }
+
+    /// Platz für neue Dateien in Bytes; `None` = ohne Grenze (Karte).
+    fn platz(self) -> Option<u64> {
+        // (ohne Auskunft lieber nichts annehmen als den Speicher füllen)
+        (self == Quelle::Intern).then(|| kern::datei::speicherplatz(INTERN).map_or(0, |(gesamt, frei)| frei.saturating_sub(reserve(gesamt))))
+    }
+}
+
+/// So viel bleibt im internen Speicher frei: Einstellungen, Notizen und
+/// Spielstände entstehen beim Speichern neben der alten Fassung und wachsen.
+pub fn reserve(gesamt: u64) -> u64 {
+    (gesamt / 8).clamp(128 * 1024, 1024 * 1024)
+}
+
+/// So viel belegt eine Datei: ganze Cluster (4 KB), dazu einer für ihren
+/// Ordner.
+fn belegt(laenge: u64) -> u64 {
+    laenge.div_ceil(4096).saturating_add(1).saturating_mul(4096)
+}
+
+/// Was in den Speicher noch passt: „480 KB“.
+fn platz_text(platz: u64) -> String {
+    match platz.saturating_sub(4096) {
+        b @ 0..1_048_576 => format!("{} KB", b >> 10),
+        b => groesse_text(b),
+    }
+}
+
+fn kein_ordner(quelle: Quelle) -> &'static str {
+    match quelle {
+        Quelle::Karte => t("Folder not found (SD card inserted?)", "Ordner nicht gefunden (SD-Karte drin?)"),
+        Quelle::Intern => t("Folder not found", "Ordner nicht gefunden"),
+    }
+}
+
+/// Meldung, wenn eine Datei nicht mehr passt.
+fn kein_platz(quelle: Quelle) -> String {
+    let platz = platz_text(quelle.platz().unwrap_or(0));
+    let mut s = format!("{} {platz}.", t("Not enough space in internal storage. Free for files:", "Zu wenig Platz im internen Speicher. Frei für Dateien:"));
+    // Gelöschtes belegt ihn weiter
+    let voll = |k: String| !kern::datei::namen(&k, 1).is_empty();
+    if crate::dateimanager::papierkorb_von(&format!("{}/x", quelle.wurzel())).is_some_and(voll) {
+        s += t(" Emptying the recycle bin on the device makes room.", " Den Papierkorb am Gerät zu leeren schafft Platz.");
+    }
+    s
+}
 // Fenster (auch der Fernbedienung) – Arbeitsbereich 590 × 253
-pub(crate) const FX: i32 = 20;
 pub(crate) const FY: i32 = 4;
-pub(crate) const FW: i32 = 600;
 pub(crate) const FH: i32 = 306;
 const BLOCK: usize = 16 * 1024;
 
@@ -53,35 +195,45 @@ pub const K_AENDERN: u32 = 5;
 pub const K_WLAN: u32 = 4;
 
 /// Weisse Karte mit dem QR-Code (samt Ruhezone)
-const KARTE: Lage = (10, 8, 232, 232);
+fn karte() -> Lage {
+    let a = 232 + mehr();
+    (10, 8, a, a)
+}
+/// So viel tiefer steht auf dem höheren Schirm, was unten steht.
+fn mehr() -> i32 {
+    crate::hoeher(20)
+}
+
 /// Spalte rechts daneben: x, Breite
-const SPALTE: (i32, i32) = (258, 322);
-/// Oberkante und Höhe des Stands unter der Adresse
-const STAND_Y: (i32, i32) = (110, 76);
+fn spalte() -> (i32, i32) {
+    let (_, _, a, _) = karte();
+    (a + 26, crate::breites_fenster().1 - 46 - a)
+}
 
 /// Lage des Stop-Knopfs im Fenster (Innenbereich; für Tests).
 pub fn stopp_lage() -> Lage {
-    (SPALTE.0 + 165, 196, 157, 44)
+    let b = spalte().1 / 2 - 4;
+    (spalte().0 + spalte().1 - b, 196 + mehr(), b, 44)
 }
 
 /// Lage des QR-Knopfs im Fenster (Innenbereich).
 pub fn qr_knopf_lage() -> Lage {
-    (SPALTE.0, 196, 157, 44)
+    (spalte().0, 196 + mehr(), spalte().1 / 2 - 4, 44)
 }
 
 /// Z70: Lage des QR-Codes im Fenster (x, y der linken oberen Ecke des
 /// ersten Moduls, Modulgrösse) für `n` Module; 4 Module Ruhezone ringsum.
 pub fn qr_lage(n: usize) -> (i32, i32, i32) {
-    let n = n as i32;
+    let (n, k) = (n as i32, karte());
     // 5 Punkte Luft: die runden Ecken der Karte lassen die Ruhezone ganz
-    let s = ((KARTE.2 - 10) / (n + 8)).max(2);
-    (KARTE.0 + (KARTE.2 - n * s) / 2, KARTE.1 + (KARTE.3 - n * s) / 2, s)
+    let s = ((k.2 - 10) / (n + 8)).max(2);
+    (k.0 + (k.2 - n * s) / 2, k.1 + (k.3 - n * s) / 2, s)
 }
 
 /// Platz für Zähler, letztes Ergebnis und Fortschritt.
 pub(crate) fn stand_lage(gross: bool) -> Lage {
-    let (x, w) = if gross { (KARTE.0 + 4, 562) } else { SPALTE };
-    (x, STAND_Y.0, w, STAND_Y.1)
+    let (x, w) = if gross { (14, crate::breites_fenster().1 - 38) } else { spalte() };
+    (x, 110 + mehr() / 2, w, 80)
 }
 static SCHLUESSEL: crate::Textmerker = crate::Textmerker::neu();
 static STAND: crate::Textmerker = crate::Textmerker::neu();
@@ -126,18 +278,8 @@ pub fn stand() -> String {
 
 /// Zufälliger Schlüssel (8 Zeichen a–z, 2–9; ohne 0/1/l/o zum Abtippen).
 pub(crate) fn neuer_schluessel() -> String {
-    use std::hash::{BuildHasher, Hasher};
     const ZEICHEN: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u32(sys::zeitzaehler());
-    let mut z = h.finish();
-    (0..8)
-        .map(|_| {
-            let c = ZEICHEN[(z % ZEICHEN.len() as u64) as usize] as char;
-            z /= ZEICHEN.len() as u64;
-            c
-        })
-        .collect()
+    (0..8).map(|_| ZEICHEN[kern::zufall::unter(ZEICHEN.len() as u32) as usize] as char).collect()
 }
 
 /// `%XX` und `+` auflösen.
@@ -186,7 +328,8 @@ pub fn pfad_sicher(rel: &str) -> Option<String> {
         if teil.is_empty() || teil == "." {
             continue;
         }
-        if teil == ".." || teil.contains(['\\', ':']) || teil.chars().any(char::is_control) {
+        // („.. “ und „...“ kürzt das Dateisystem)
+        if teil.trim_end_matches(['.', ' ']).is_empty() || teil.contains(['\\', ':']) || teil.chars().any(char::is_control) {
             return None;
         }
         p.push('/');
@@ -195,13 +338,17 @@ pub fn pfad_sicher(rel: &str) -> Option<String> {
     Some(p)
 }
 
-/// Dateiname beim Hochladen: ohne Pfad, ohne Steuerzeichen, höchstens 120
-/// Zeichen, ohne Punkt am Ende (den lässt das Dateisystem weg); leer → None.
+/// Dateiname beim Hochladen: ohne Pfad und Steuerzeichen, „_“ für Zeichen,
+/// die die Karte nicht kennt („Warum?.mp3“ vom Mac), höchstens 120 Zeichen
+/// samt Endung (ohne sie öffnet ihn kein Programm), ohne Punkt am Ende (den
+/// lässt das Dateisystem weg); leer → None.
 pub fn name_sicher(n: &str) -> Option<String> {
     let n = n.rsplit(['/', '\\']).next().unwrap_or("").trim();
-    let n: String = n.chars().filter(|c| !c.is_control() && *c != ':').take(120).collect();
+    let n: String = n.chars().filter(|c| !c.is_control()).map(|c| if "?*:|<>\"".contains(c) { '_' } else { c }).collect();
     let n = n.trim_end_matches(['.', ' ']);
-    (!n.is_empty()).then(|| n.to_string())
+    let endung = n.rfind('.').filter(|i| (2..=10).contains(&(n.len() - i))).map_or("", |i| &n[i..]);
+    let stamm: String = n[..n.len() - endung.len()].chars().take(120 - endung.chars().count()).collect();
+    (!n.is_empty()).then(|| stamm + endung)
 }
 
 /// Freier Name im Ordner: „a.txt“, „a (1).txt“, „a (2).txt“ …
@@ -229,14 +376,14 @@ fn groesse_text(b: u64) -> String {
 /// Browser), nichts von aussen nachgeladen.
 const SEITE_CSS: &str = "\
 :root{color-scheme:light dark;--g:#e6ecf6;--k:#ffffffb0;--t:#101624;--u:#4c5464;--l:#0a11201f;--a:#1364e0;--b:#1364e0}\
-@media(prefers-color-scheme:dark){:root{--g:#0e1524;--k:#ffffff12;--t:#f4f6fa;--u:#b4bccb;--l:#ffffff20;--a:#2f74e6;--b:#8fb6f5}}\
+@media(prefers-color-scheme:dark){:root{--g:#0e1524;--k:#ffffff12;--t:#f4f6fa;--u:#b4bccb;--l:#ffffff20;--a:#2b71e6;--b:#8fb6f5}}\
 *{box-sizing:border-box}body{margin:0 auto;max-width:720px;padding:24px 16px 16px;background:var(--g);color:var(--t);font:16px/1.4 system-ui,sans-serif}\
 h1{font-size:22px;margin:0 4px}p{margin:2px 4px;color:var(--u);font-size:14px;overflow-wrap:anywhere}\
 ul{margin:16px 0;padding:0;list-style:none}ul,.b{background:var(--k);border:1px solid var(--l);border-radius:18px}\
 li{position:relative;display:flex;align-items:center;gap:12px;min-height:48px;padding:6px 0;margin:0 16px}li+li{border-top:1px solid var(--l)}\
 a{flex:1;min-width:0;color:inherit;text-decoration:none;overflow-wrap:anywhere}a:after{content:'';position:absolute;inset:0 -16px}li:active{opacity:.6}\
 .g{color:var(--u);font-size:14px;white-space:nowrap}svg{width:22px;flex:none;fill:none;stroke:var(--b);stroke-width:1.7;stroke-linejoin:round;stroke-linecap:round}\
-.b{position:sticky;bottom:12px;padding:16px;-webkit-backdrop-filter:blur(20px) saturate(1.6);backdrop-filter:blur(20px) saturate(1.6)}\
+.b{position:sticky;z-index:2;bottom:12px;padding:16px;-webkit-backdrop-filter:blur(20px) saturate(1.6);backdrop-filter:blur(20px) saturate(1.6)}\
 li button{position:relative;z-index:1;flex:none;width:44px;padding:0;background:none}li button svg{vertical-align:middle;stroke:var(--u)}\
 b{display:block;margin-bottom:10px}.r{display:flex;flex-wrap:wrap;gap:10px}input{flex:99 1 280px;min-width:0;font:14px system-ui,sans-serif;color:var(--u)}\
 button,::file-selector-button{min-height:44px;padding:0 18px;border:0;border-radius:13px;font:600 15px system-ui,sans-serif;background:var(--l);color:var(--t)}\
@@ -249,18 +396,28 @@ progress{display:none;width:100%;height:8px;margin:14px 0 8px;border:0;border-ra
 /// Z164: `aendern` = mit Knöpfen zum Umbenennen und Löschen.
 /// Z172: `aus` bekommt die Seite in Stücken; die Liste eines Kameraordners
 /// passt nicht am Stück in den Speicher des Programms.
-fn seite(rel: &str, eintraege: &[crate::dateimanager::Eintrag], aendern: bool, aus: &mut dyn FnMut(&str) -> bool) -> bool {
+fn seite(quelle: Quelle, rel: &str, eintraege: &[crate::dateimanager::Eintrag], aendern: bool, aus: &mut dyn FnMut(&str) -> bool) -> bool {
     use crate::dateimanager::{beruehrt, papierkorb_von};
     let rel = rel.trim_matches('/');
+    let (intern, wurzel) = (quelle == Quelle::Intern, quelle.wurzel());
+    let platz = quelle.platz();
+    // jeder Ordner darin mit dem Namen, der auch in „Dateien“ steht
+    let mut bis = wurzel.to_string();
+    let weg = rel.split('/').filter(|teil| !teil.is_empty()).map(|teil| {
+        bis = format!("{bis}/{teil}");
+        orte::name(&bis).to_string()
+    });
+    let weg = weg.collect::<Vec<_>>().join("/");
     let mut s = format!(
         "<!doctype html><html lang={}><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>ESP32-OS</title><style>{SEITE_CSS}</style></head><body>\
 <svg style=display:none><path id=o d=\"M3 8V6.5A1.5 1.5 0 0 1 4.5 5H9l2 2.5h8.5A1.5 1.5 0 0 1 21 9v8.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z\"/>\
 <path id=d d=\"M6 3h8l5 5v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM14 3v5h5\"/><path id=z d=\"M12 19V6M6 11l6-6 6 6\"/>\
 <path id=u d=\"M4 20l1-4L16.5 4.5l3 3L8 19zM14.5 6.5l3 3\"/><path id=l d=\"M5 7h14M10 7V4.5h4V7M7 7l1 13h8l1-13M10.5 11v5M13.5 11v5\"/></svg>\
-<h1>{}</h1><p>ESP32-OS /{}</p><ul>",
+<h1>{}</h1><p>ESP32-OS /{}</p>{}<ul>",
         t("en", "de"),
-        t("SD card", "SD-Karte"),
-        html(rel)
+        orte::name(wurzel),
+        html(&weg),
+        platz.map_or_else(String::new, |p| format!("<p>{} {}</p>", t("Free for files:", "Frei für Dateien:"), platz_text(p)))
     );
     let zeichen = |id: &str| format!("<svg viewBox=\"0 0 24 24\"><use href=#{id} /></svg>");
     if !rel.is_empty() {
@@ -268,16 +425,20 @@ fn seite(rel: &str, eintraege: &[crate::dateimanager::Eintrag], aendern: bool, a
         s.push_str(&format!("<li>{}<a href=\"?d={}\">{}</a></li>", zeichen("z"), url_kodieren(oben), t("Up one folder", "Eine Ebene höher")));
     }
     // einmal, nicht je Zeile: Es sieht auf der Karte nach
-    let korb = papierkorb_von(&format!("{WURZEL}/x"));
+    let korb = papierkorb_von(&format!("{wurzel}/x"));
     for e in eintraege {
         let voll = if rel.is_empty() { e.name.clone() } else { format!("{rel}/{}", e.name) };
         s.push_str(&format!("<li data-n=\"{}\">", html(&e.name)));
+        if let Some(o) = ORDNER.iter().find(|o| intern && rel.is_empty() && o.0 == e.name) {
+            s.push_str(&format!("{}<a href=\"?d={}\">{}</a><span class=g>{}</span></li>", zeichen("o"), o.0, orte::name(&format!("{INTERN}/{}", o.0)), t(o.1.0, o.1.1)));
+            continue;
+        }
         if e.ordner {
-            s.push_str(&format!("{}<a href=\"?d={}\">{}</a>", zeichen("o"), url_kodieren(&voll), html(&e.name)));
+            s.push_str(&format!("{}<a href=\"?d={}\">{}</a>", zeichen("o"), url_kodieren(&voll), html(orte::name(&format!("{wurzel}/{voll}")))));
         } else {
             s.push_str(&format!("{}<a href=\"f?p={}\">{}</a><span class=g>{}</span>", zeichen("d"), url_kodieren(&voll), html(&e.name), groesse_text(e.groesse)));
         }
-        if aendern && !korb.as_ref().is_some_and(|k| beruehrt(&format!("{WURZEL}/{voll}"), k)) {
+        if aendern && !korb.as_ref().is_some_and(|k| beruehrt(&format!("{wurzel}/{voll}"), k)) {
             for (was, id, name) in [("um", "u", t("Rename", "Umbenennen")), ("weg", "l", t("Delete", "Löschen"))] {
                 s.push_str(&format!("<button onclick={was}(this) title=\"{name}\" aria-label=\"{name}\">{}</button>", zeichen(id)));
             }
@@ -293,30 +454,45 @@ fn seite(rel: &str, eintraege: &[crate::dateimanager::Eintrag], aendern: bool, a
     if eintraege.is_empty() {
         s.push_str(&format!("<li>{}</li>", t("(empty folder)", "(leerer Ordner)")));
     }
+    if intern && rel.is_empty() {
+        // hier wird nur gewählt
+        s.push_str(&format!("</ul><p>{}</p></body></html>", t("Open a folder to upload files.", "Zum Hochladen einen Ordner öffnen.")));
+        return aus(&s);
+    }
+    let getrennt = t("connection lost", "Verbindung verloren");
     s.push_str(&format!(
-        "</ul><div class=b><b>{}</b><div class=r><input type=file id=f multiple><button id=b onclick=hoch()>{}</button><button class=n onclick=neu()>{}</button></div>\
+        "</ul><div class=b><b>{}</b><div class=r><input type=file id=f multiple onchange='R=null'><button id=b onclick=hoch()>{}</button><button class=n onclick=neu()>{}</button></div>\
 <progress id=p max=100 value=0></progress><p id=s></p></div>\
-<script>const D={};function put(x,i,n,p,s){{return new Promise(ok=>{{const q=new XMLHttpRequest(),t0=Date.now();\
+<script>const D={},F={};let R=null,V=0;function put(x,i,n,p,s){{return new Promise(ok=>{{const q=new XMLHttpRequest(),t0=Date.now();\
 q.open('PUT','u?d='+encodeURIComponent(D)+'&n='+encodeURIComponent(x.name));\
 q.upload.onprogress=e=>{{if(!e.lengthComputable||!e.total)return;const v=Math.floor(e.loaded*100/e.total),k=e.loaded/1024/Math.max(.001,(Date.now()-t0)/1000);\
 p.value=v;s.textContent='{} '+i+'/'+n+': '+x.name+' - '+v+' % ('+Math.round(k)+' KB/s)'}};\
-q.onload=()=>ok(q.status);q.onerror=()=>ok(0);q.send(x)}})}}\
-async function hoch(){{const f=document.getElementById('f').files,s=document.getElementById('s'),p=document.getElementById('p');if(!f.length)return;p.style.display='block';\
-document.getElementById('b').disabled=true;\
-for(let i=0;i<f.length;i++){{const x=f[i];p.value=0;s.textContent='{} '+(i+1)+'/'+f.length+': '+x.name;const st=await put(x,i+1,f.length,p,s);\
-if(st<200||st>299){{s.textContent='{} '+x.name+' ('+st+')';document.getElementById('b').disabled=false;return}}}}location.reload()}}</script>",
+q.onload=()=>{{V=q.status==507?9:0;ok(q.status<300?'':q.responseText||q.status)}};q.onerror=()=>{{V++;ok({})}};q.send(x)}})}}\
+function sperren(a){{for(const k of document.querySelectorAll('button'))k.disabled=a;onbeforeunload=a?()=>1:null}}\
+async function hoch(){{const f=R||[...document.getElementById('f').files],w=[];let l='';const s=document.getElementById('s'),p=document.getElementById('p');if(!f.length)return document.getElementById('f').click();\
+let g=0;for(const x of f)g+=Math.ceil(x.size/4096)*4096+4096;if(F!==null&&g>F){{s.textContent={};return}}p.style.display='block';sperren(1);V=0;\
+for(let i=0;i<f.length;i++){{const x=f[i];if(V>1){{w.push(x);continue}}p.value=0;s.textContent='{} '+(i+1)+'/'+f.length+': '+x.name;const e=await put(x,i+1,f.length,p,s);\
+if(e){{w.push(x);l=e}}}}sperren(0);if(!w.length)return location.reload();\
+R=w;p.style.display='none';\
+s.textContent=(f.length-w.length)+'/'+f.length+' {} '+w.map(x=>x.name).join(', ')+' ('+l+'). {}';\
+const h=await(await fetch('')).text();document.querySelector('ul').replaceWith(new DOMParser().parseFromString(h,'text/html').querySelector('ul'))}}</script>",
         t("Upload to this folder", "In diesen Ordner hochladen"),
         t("Upload", "Hochladen"),
         t("New folder", "Neuer Ordner"),
         json_text(rel),
+        platz.map_or("null".into(), |p| p.to_string()),
         t("File", "Datei"),
+        json_text(getrennt),
+        json_text(&platz.map_or_else(String::new, |_| kein_platz(quelle))),
         t("File", "Datei"),
-        t("Error:", "Fehler:"),
+        t("sent. Missing:", "geschickt. Es fehlen:"),
+        t("“Upload” tries these again.", "„Hochladen“ versucht diese nochmals."),
     ));
     s.push_str(&format!(
-        "<script>async function tu(w,q){{const r=await fetch(w+q,{{method:'POST'}});if(r.ok)location.reload();else alert({}+' '+await r.text())}}\
+        "<script>async function tu(w,q){{const r=await fetch(w+q,{{method:'POST'}}).catch(()=>0);if(r.ok)location.reload();else alert({}+' '+(r?await r.text():{}))}}\
 function neu(){{const n=prompt({});if(n)tu('o','?d='+encodeURIComponent(D)+'&n='+encodeURIComponent(n))}}",
         json_text(t("Error:", "Fehler:")),
+        json_text(getrennt),
         json_text(t("Name of the new folder", "Name des neuen Ordners")),
     ));
     if aendern {
@@ -360,6 +536,9 @@ fn abfrage(q: &str, name: &str) -> Option<String> {
 
 #[derive(Default)]
 struct Zustand {
+    quelle: Quelle,
+    /// wo der Schalter „Umbenennen und Löschen erlauben“ steht
+    schalter: std::cell::Cell<(i32, i32, i32, i32)>,
     /// Z70: Adresse gross über die ganze Breite statt neben dem QR-Code
     gross: bool,
     laden: u32,
@@ -379,6 +558,9 @@ struct Zustand {
 /// Frist für den ganzen Anfragekopf (langsame Gegenstellen halten sonst
 /// das Fenster fest; Review Z61).
 const KOPF_FRIST: Duration = Duration::from_secs(10);
+/// Frist für das erste Byte: Browser öffnen Verbindungen auf Vorrat, eine
+/// leere hielte die nächste Anfrage sonst bis [`KOPF_FRIST`] auf.
+const ERSTE_FRIST: Duration = Duration::from_millis(1500);
 /// Frist ohne Fortschritt beim Senden und Empfangen.
 const STILL_FRIST: Duration = Duration::from_secs(15);
 
@@ -519,7 +701,8 @@ impl Fortschritt {
         let menge = format!("{prozent} %  ·  {} / {}", groesse_text(pos), groesse_text(self.gesamt));
         let tempo = format!("{tempo} KB/s");
         sys::neuzeichnen(3);
-        ui::grund((x, y, w, h));
+        // (die oberste Zeile darunter ragt über `y` hinaus)
+        ui::grund((x, y - 7, w, h + 7));
         sys::malen(|z| {
             ui::z_text(z, x, y + 11, w, Schrift::Text, &was, f.text);
             ui::z_balken(z, f, (x, y + 28, w, 8), (prozent * 10) as i32);
@@ -547,8 +730,9 @@ impl Drop for Verbindung {
 pub(crate) fn kopf_holen(s: &mut Verbindung, frist: Instant) -> Option<(String, Vec<u8>)> {
     let mut kopf = Vec::with_capacity(1024);
     let mut b = [0u8; 1024];
+    let erste = frist.min(Instant::now() + ERSTE_FRIST);
     let ende = loop {
-        match s.lesen(&mut b, frist) {
+        match s.lesen(&mut b, if kopf.is_empty() { erste } else { frist }) {
             None | Some(0) => return None,
             Some(n) => kopf.extend_from_slice(&b[..n]),
         }
@@ -578,6 +762,20 @@ pub(crate) fn antwort(s: &mut Verbindung, status: &str, typ: &str, inhalt: &[u8]
     let _ = s.schreiben(kopf.as_bytes()) && s.schreiben(inhalt);
 }
 
+/// Hochladen ablehnen. Der Browser schickt noch (`rest` Bytes): Schlösse die
+/// Verbindung sofort, sähe er statt der Antwort nur einen Abbruch.
+fn ablehnen(s: &mut Verbindung, mut rest: u64, status: &str, text: &str) {
+    antwort(s, status, "text/plain; charset=utf-8", text.as_bytes());
+    let frist = Instant::now() + Duration::from_secs(2);
+    let mut b = [0u8; 1024];
+    while rest > 0 && Instant::now() < frist {
+        match s.lesen(&mut b, frist) {
+            None | Some(0) => return,
+            Some(n) => rest = rest.saturating_sub(n as u64),
+        }
+    }
+}
+
 /// Eine Anfrage bearbeiten (Verbindung danach zu).
 fn bearbeiten(s: &mut Verbindung, schluessel: &str, z: &mut Zustand) {
     // was nach dem Kopf schon da ist, gehört zum Inhalt
@@ -604,29 +802,29 @@ fn bearbeiten(s: &mut Verbindung, schluessel: &str, z: &mut Zustand) {
         }
         ("GET", "/") => {
             let rel = abfrage(q, "d").unwrap_or_default();
-            let Some(voll) = pfad_sicher(&rel) else {
+            let Some(voll) = z.quelle.pfad(&rel) else {
                 antwort(s, "400 Bad Request", "text/plain", b"path");
                 return;
             };
-            match crate::dateimanager::lesen(&voll) {
+            match z.quelle.lesen(&voll) {
                 Ok(e) => {
                     // ohne Länge: Die Seite endet mit der Verbindung
                     let kopf = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n";
-                    let _ = s.schreiben(kopf.as_bytes()) && seite(&rel, &e, z.aendern, &mut |stueck| s.schreiben(stueck.as_bytes()));
+                    let _ = s.schreiben(kopf.as_bytes()) && seite(z.quelle, &rel, &e, z.aendern, &mut |stueck| s.schreiben(stueck.as_bytes()));
                 }
-                Err(_) => antwort(s, "404 Not Found", "text/plain; charset=utf-8", t("Folder not found (SD card inserted?)", "Ordner nicht gefunden (SD-Karte drin?)").as_bytes()),
+                Err(_) => antwort(s, "404 Not Found", "text/plain; charset=utf-8", kein_ordner(z.quelle).as_bytes()),
             }
         }
         ("GET", "/f") => {
             let rel = abfrage(q, "p").unwrap_or_default();
-            let Some(voll) = pfad_sicher(&rel).filter(|_| !rel.trim_matches('/').is_empty()) else {
+            let Some(voll) = z.quelle.pfad(&rel).filter(|_| !rel.trim_matches('/').is_empty()) else {
                 antwort(s, "400 Bad Request", "text/plain", b"path");
                 return;
             };
             senden(s, &voll, z);
         }
         ("PUT", "/u") => {
-            let (Some(ordner), Some(name)) = (abfrage(q, "d").and_then(|d| pfad_sicher(&d)), abfrage(q, "n").and_then(|n| name_sicher(&n))) else {
+            let (Some(ordner), Some(name)) = (abfrage(q, "d").and_then(|d| z.quelle.pfad(&d)), abfrage(q, "n").and_then(|n| name_sicher(&n))) else {
                 antwort(s, "400 Bad Request", "text/plain", b"name");
                 return;
             };
@@ -647,9 +845,9 @@ fn bearbeiten(s: &mut Verbindung, schluessel: &str, z: &mut Zustand) {
 /// Eintrag, der genau so heisst: Ordner? Das Dateisystem findet einen auch
 /// unter „Name.“ oder dem Kurznamen „PAPIER~1“; daran erkennt aber niemand den
 /// Papierkorb, und er käme in sich selbst.
-fn genau(pfad: &str) -> Option<bool> {
-    let (mut ordner, mut art) = (WURZEL.to_string(), true);
-    for teil in pfad.strip_prefix(WURZEL)?.split('/').filter(|t| !t.is_empty()) {
+fn genau(quelle: Quelle, pfad: &str) -> Option<bool> {
+    let (mut ordner, mut art) = (quelle.wurzel().to_string(), true);
+    for teil in pfad.strip_prefix(quelle.wurzel())?.split('/').filter(|t| !t.is_empty()) {
         let e = crate::dateimanager::lesen(&ordner).ok()?.into_iter().find(|e| e.name.to_lowercase() == teil.to_lowercase())?;
         ordner = format!("{ordner}/{}", e.name);
         art = e.ordner;
@@ -657,22 +855,31 @@ fn genau(pfad: &str) -> Option<bool> {
     Some(art)
 }
 
+/// Antwort, wenn der Platz nicht reicht.
+const VOLL: &str = "507 Insufficient Storage";
+
 /// Z164: Ordner anlegen (`o?d=Ordner&n=Name`), umbenennen (`n?p=Pfad&n=Name`),
 /// löschen (`l?p=Pfad`): Status und Text der Antwort.
 fn aendern(was: &str, q: &str, z: &mut Zustand) -> (&'static str, String) {
     use crate::dateimanager::{art, beim_korb, eltern, fehlertext, in_papierkorb, loeschen, name_von, papierkorb_von, verbinden};
     const FALSCH: &str = "400 Bad Request";
     const VERBOTEN: &str = "403 Forbidden";
-    let pfad = abfrage(q, if was == "o" { "d" } else { "p" }).and_then(|p| pfad_sicher(&p));
-    let Some(pfad) = pfad.filter(|p| was == "o" || p != WURZEL) else { return (FALSCH, "path".into()) };
+    let pfad = abfrage(q, if was == "o" { "d" } else { "p" }).and_then(|p| z.quelle.pfad(&p));
+    let Some(pfad) = pfad.filter(|p| was == "o" || p != z.quelle.wurzel()) else { return (FALSCH, "path".into()) };
     if was != "o" && !z.aendern {
         return (VERBOTEN, t("Allow renaming and deleting on the device first", "Zuerst am Gerät Umbenennen und Löschen erlauben").into());
     }
     let am_geraet = || (VERBOTEN, t("Only on the device", "Nur am Gerät").to_string());
-    if was != "o" && beim_korb(&pfad) {
+    if was != "o" && (beim_korb(&pfad) || z.quelle.fest(&pfad)) || was == "o" && z.quelle.oberste(&pfad) {
         return am_geraet();
     }
-    match genau(&pfad) {
+    if was == "o" {
+        if z.quelle.platz().is_some_and(|p| p < belegt(0)) {
+            return (VOLL, kein_platz(z.quelle));
+        }
+        z.quelle.anlegen(&pfad);
+    }
+    match genau(z.quelle, &pfad) {
         Some(ordner) if ordner || was != "o" => {}
         _ => return ("404 Not Found", t("Not found", "Nicht gefunden").into()),
     }
@@ -721,7 +928,8 @@ fn aendern(was: &str, q: &str, z: &mut Zustand) -> (&'static str, String) {
 fn senden(s: &mut Verbindung, voll: &str, z: &mut Zustand) {
     let mut bdfe = [0u8; 40];
     if kern::datei::info(voll, &mut bdfe) != kern::datei::OK || bdfe[0] & 0x10 != 0 {
-        antwort(s, "404 Not Found", "text/plain", b"");
+        // (gelöscht, während die Liste im Browser noch offen stand)
+        antwort(s, "404 Not Found", "text/plain; charset=utf-8", t("Not found", "Nicht gefunden").as_bytes());
         return;
     }
     let groesse = u64::from_le_bytes(bdfe[32..40].try_into().unwrap_or([0; 8]));
@@ -758,49 +966,63 @@ fn senden(s: &mut Verbindung, voll: &str, z: &mut Zustand) {
 
 /// Hochgeladene Datei schreiben (`laenge` Bytes; `anfang` schon gelesen).
 fn empfangen(s: &mut Verbindung, ordner: &str, name: &str, laenge: u64, anfang: Vec<u8>, z: &mut Zustand) {
-    if genau(ordner) != Some(true) {
-        antwort(s, "404 Not Found", "text/plain", b"folder");
+    let fehlt = laenge.saturating_sub(anfang.len() as u64);
+    // in den Papierkorb und an seine Stelle legt nur das Gerät etwas
+    if z.quelle.oberste(ordner) || crate::dateimanager::beim_korb(&format!("{ordner}/{name}")) {
+        ablehnen(s, fehlt, "403 Forbidden", t("Only on the device", "Nur am Gerät"));
         return;
     }
-    // in den Papierkorb und an seine Stelle legt nur das Gerät etwas
-    if crate::dateimanager::beim_korb(&format!("{ordner}/{name}")) {
-        antwort(s, "403 Forbidden", "text/plain; charset=utf-8", t("Only on the device", "Nur am Gerät").as_bytes());
+    if z.quelle.platz().is_some_and(|p| belegt(laenge) > p) {
+        z.fehler = Some(format!("{} {name}", t("No space left for:", "Kein Platz mehr für:")));
+        sys::debug_text(&format!("Dateiserver: kein Platz für {ordner}/{name} ({laenge} B)"));
+        ablehnen(s, fehlt, VOLL, &kein_platz(z.quelle));
+        return;
+    }
+    z.quelle.anlegen(ordner);
+    if genau(z.quelle, ordner) != Some(true) {
+        ablehnen(s, fehlt, "404 Not Found", kein_ordner(z.quelle));
         return;
     }
     let name = frei(ordner, name);
     let ziel = format!("{ordner}/{name}");
     let (c, _) = kern::datei::erstellen(&ziel, &[]);
     if c != kern::datei::OK {
-        antwort(s, "500 Internal Server Error", "text/plain", b"create");
+        ablehnen(s, fehlt, "500 Internal Server Error", crate::dateimanager::fehlertext(c));
         return;
     }
     let mut pos = 0u64;
     let mut puffer = anfang;
-    puffer.truncate(laenge as usize);
-    let mut block = vec![0u8; BLOCK];
+    puffer.truncate(laenge.min(BLOCK as u64) as usize);
+    puffer.reserve_exact(BLOCK - puffer.len());
     let mut fs = Fortschritt::neu(&name, laenge, true, z.gross);
-    let ok = loop {
-        if !puffer.is_empty() {
+    // Ok(()) oder: was schiefging, `None` = die Gegenstelle ist weg
+    let fertig = loop {
+        // ganze Blöcke schreiben: Der Flash löschte sonst für jedes Paket
+        // denselben Sektor noch einmal
+        let fehlt = laenge - pos - puffer.len() as u64;
+        if !puffer.is_empty() && (puffer.len() == BLOCK || fehlt == 0) {
             let (c, n) = kern::datei::schreiben(&ziel, pos, &puffer);
             if c != kern::datei::OK || n as usize != puffer.len() {
-                break false;
+                break Err(Some(if c == kern::datei::OK { kern::datei::VOLL } else { c }));
             }
             pos += u64::from(n);
             puffer.clear();
-            fs.zeigen(pos);
         }
+        fs.zeigen(pos + puffer.len() as u64);
         if pos >= laenge {
-            break true;
+            break Ok(());
         }
-        let soll = (laenge - pos).min(BLOCK as u64) as usize;
-        match s.lesen(&mut block[..soll], Instant::now() + STILL_FRIST) {
-            None | Some(0) => break false,
-            Some(n) => puffer.extend_from_slice(&block[..n]),
+        let ab = puffer.len();
+        puffer.resize(ab + fehlt.min((BLOCK - ab) as u64) as usize, 0);
+        match s.lesen(&mut puffer[ab..], Instant::now() + STILL_FRIST) {
+            None | Some(0) => break Err(None),
+            Some(n) => puffer.truncate(ab + n),
         }
     };
-    if ok {
+    let Err(warum) = fertig else {
         antwort(s, "200 OK", "text/plain", b"ok");
         z.hoch += 1;
+        EMPFANGEN.fetch_add(1, Relaxed);
         z.zuletzt = format!("{} {name}", t("Received:", "Empfangen:"));
         z.fehler = None;
         sys::debug_text(&format!("Dateiserver: empfangen {ziel} ({laenge} B)"));
@@ -808,19 +1030,40 @@ fn empfangen(s: &mut Verbindung, ordner: &str, name: &str, laenge: u64, anfang: 
         z.ungemeldet += u32::from(!fenster_vorn());
         z.letzte = (name.clone(), sys::zeitzaehler());
         z.letzter_pfad = ziel;
-    } else {
-        // halbe Datei nicht liegen lassen
-        let _ = kern::datei::loeschen(&ziel);
-        antwort(s, "500 Internal Server Error", "text/plain", b"write");
-        z.fehler = Some(format!("{} {name}", t("Upload aborted:", "Hochladen abgebrochen:")));
-        sys::debug_text(&format!("Dateiserver: Hochladen abgebrochen {ziel} ({pos}/{laenge} B)"));
+        return;
+    };
+    // halbe Datei nicht liegen lassen
+    let _ = kern::datei::loeschen(&ziel);
+    z.fehler = Some(format!("{} {name}", t("Upload aborted:", "Hochladen abgebrochen:")));
+    sys::debug_text(&format!("Dateiserver: Hochladen abgebrochen {ziel} ({pos}/{laenge} B, {warum:?})"));
+    if let Some(c) = warum {
+        ablehnen(s, laenge - pos - puffer.len() as u64, "500 Internal Server Error", crate::dateimanager::fehlertext(c));
     }
+}
+
+/// So viele Dateien kamen seit dem Einschalten an: Wer einen der Ordner zeigt,
+/// sieht daran, dass er neu lesen muss.
+pub static EMPFANGEN: AtomicU32 = AtomicU32::new(0);
+
+/// Knopf „WLAN-Dateien“ anderer Programme: das Fenster nach vorn oder starten.
+pub(crate) fn oeffnen() {
+    let pids: Vec<u32> = kern::liste().iter().filter(|p| p.name == "dateiserver" && !p.endet).map(|p| p.pid).collect();
+    if let Some(f) = sys::fenster_liste().into_iter().find(|f| pids.contains(&f.pid)) {
+        sys::minimieren(2, f.slot as u32);
+        return;
+    }
+    let _ = kern::datei::starten("/sys/dateiserver", "");
+}
+
+/// Name im Startmenü und im Titel.
+pub(crate) fn name() -> &'static str {
+    t("Wi-Fi files", "WLAN-Dateien")
 }
 
 /// So lange (Hundertstel) darf bis zur nächsten Datei vergehen.
 const GEMEINSAM: u32 = 250;
 
-fn fenster_vorn() -> bool {
+pub(crate) fn fenster_vorn() -> bool {
     let eigen = kern::eigene_pid().unwrap_or(0);
     sys::fenster_liste().iter().any(|f| f.pid == eigen && f.aktiv && !f.minimiert)
 }
@@ -859,10 +1102,31 @@ fn adresse_teilen(url: &str) -> (&str, &str) {
     url[ab..].find('/').map_or((url, ""), |i| url.split_at(ab + i + 1))
 }
 
+/// Lauscher der beiden Webserver (auch der Fernbedienung); sonst, was im
+/// Fenster steht („was: warum“). Über die Socket-Schicht des Kerns: Das
+/// Programmende schliesst ihn auch beim Zwangsbeenden (Review Z61).
+pub(crate) fn lauschen(port: u16) -> Result<u32, String> {
+    let r = netz::oeffnen(netz::AF_INET4, netz::SOCK_STREAM | netz::SO_NONBLOCK, netz::IPPROTO_TCP).and_then(|nr| {
+        let r = netz::binden(nr, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)).and_then(|_| netz::lauschen(nr, 4));
+        if r.is_err() {
+            let _ = netz::schliessen(nr);
+        }
+        r.map(|_| nr)
+    });
+    r.map_err(|e| {
+        let grund = if e == netz::fehler::EADDRINUSE {
+            t("Port # is already in use. Close other windows and open this one again.", "Port # wird schon benutzt. Andere Fenster schliessen und dieses neu öffnen.").replace('#', &port.to_string())
+        } else {
+            format!("{} {e}", t("Error", "Fehler"))
+        };
+        format!("{} {grund}", t("Access is not possible:", "Zugriff geht nicht:"))
+    })
+}
+
 /// Statt der Adresse: Der Server läuft nicht (`fehler`: „was: warum“) oder
 /// das WLAN fehlt. false = nichts davon, nichts gezeichnet.
 pub(crate) fn hindernis_zeichnen(verbunden: bool, fehler: Option<&str>) -> bool {
-    let l = (KARTE.0, 0, 570, 246);
+    let l = crate::breit((10, 0, 570, 246 + mehr()));
     let y = if let Some(f) = fehler {
         let (was, warum) = f.split_once(": ").unwrap_or((f, ""));
         crate::netzwerk::leerzustand(l, Zeichen::Warnung, was, warum, true)
@@ -872,14 +1136,40 @@ pub(crate) fn hindernis_zeichnen(verbunden: bool, fehler: Option<&str>) -> bool 
     } else {
         return false;
     };
-    let ende = t("Stop", "Beenden");
+    let (ende, m) = (t("Stop", "Beenden"), l.0 + l.2 / 2);
     if fehler.is_some() {
-        ui::knopf(K_STOPP, (217, y, 156, 44), Art::Normal, ende);
+        ui::knopf(K_STOPP, (m - 78, y, 156, 44), Art::Normal, ende);
+    } else if !kern::thema::oldschool() {
+        // (zu geht es mit dem Kreuz wie überall)
+        crate::netzwerk::leerknopf(K_WLAN, l, y, None, t("Set up Wi-Fi", "WLAN einrichten"));
     } else {
-        ui::knopf(K_STOPP, (127, y, 156, 44), Art::Normal, ende);
-        ui::knopf(K_WLAN, (291, y, 172, 44), Art::Haupt, t("Set up Wi-Fi", "WLAN einrichten"));
+        ui::knopf(K_STOPP, (m - 168, y, 156, 44), Art::Normal, ende);
+        ui::knopf(K_WLAN, (m - 4, y, 172, 44), Art::Haupt, t("Set up Wi-Fi", "WLAN einrichten"));
     }
     true
+}
+
+/// Der QR-Code `q` auf weisser Karte bei `lage`.
+pub(crate) fn qr_zeichnen(z: &mut kern::grafik::Zeichner<'_>, q: &crate::qr::Qr, lage: Lage) {
+    // immer dunkel auf weiss: viele Handys lesen umgekehrte Codes nicht
+    // (Review Z70)
+    ui::z_schleier(z, lage, 14, (0xFFFFFF, 256));
+    // in Displaypunkten: jedes Modul ist gleich gross
+    z.geraet(|z, l| {
+        let n = q.groesse as i32;
+        let (kx, ky, kw, kh) = lage;
+        let s = l.l(((kw - 10) / (n + 8)).max(2)).max(l.l(kw - 10) / (n + 8));
+        let (x0, y0) = (l.x(kx) + (l.l(kw) - n * s) / 2, l.y(ky) + (l.l(kh) - n * s) / 2);
+        for y in 0..q.groesse {
+            // dunkle Module einer Zeile am Stück
+            let mut x = 0;
+            while x < q.groesse {
+                let n = (x..q.groesse).take_while(|&x| q.dunkel(x, y)).count();
+                z.fuellen565(x0 + x as i32 * s, y0 + y as i32 * s, n as i32 * s, s, 0);
+                x += n + 1;
+            }
+        }
+    });
 }
 
 /// Oberer Teil der Seite „im Browser öffnen“ (auch der Fernbedienung): links
@@ -900,21 +1190,9 @@ pub(crate) fn adresse_zeichnen(url: &str, gross: bool) {
             return;
         }
         if let Some(q) = &qr {
-            // immer dunkel auf weiss: viele Handys lesen umgekehrte Codes
-            // nicht (Review Z70)
-            ui::z_schleier(z, KARTE, 14, (0xFFFFFF, 256));
-            let (x0, y0, s) = qr_lage(q.groesse);
-            for y in 0..q.groesse {
-                // dunkle Module einer Zeile am Stück
-                let mut x = 0;
-                while x < q.groesse {
-                    let n = (x..q.groesse).take_while(|&x| q.dunkel(x, y)).count();
-                    z.fuellen565(x0 + x as i32 * s, y0 + y as i32 * s, n as i32 * s, s, 0);
-                    x += n + 1;
-                }
-            }
+            qr_zeichnen(z, q, karte());
         }
-        let (x, w) = SPALTE;
+        let (x, w) = spalte();
         ui::z_text(z, x, 18, w, Schrift::Klein, wie, f.text2);
         ui::z_schleier(z, (x, 32, w, 66), 14, (f.fuellung.0, f.fuellung.1 * 2 / 3));
         ui::z_text(z, x + 14, 53, w - 28, Schrift::Titel, rechner, f.text);
@@ -925,43 +1203,54 @@ pub(crate) fn adresse_zeichnen(url: &str, gross: bool) {
 /// Zeile mit Punkt davor: grün = läuft bzw. verbunden, sonst blass.
 pub(crate) fn z_punkt(z: &mut kern::grafik::Zeichner<'_>, x: i32, cy: i32, w: i32, text: &str, an: bool) {
     let f = ui::farben();
-    ui::z_schleier(z, (x, cy - 4, 8, 8), 4, (if an { f.gruen } else { f.text3 }, 256));
+    ui::z_schleier(z, (x, cy - 4, 8, 8), 4, (if an { kern::thema::GRUEN_FLAECHE } else { f.text3 }, 256));
     ui::z_text(z, x + 16, cy, w - 16, Schrift::Text, text, f.text);
 }
 
 /// Zugriff, Zähler und das letzte Ergebnis.
-fn stand_zeichnen(z: &Zustand, sd: bool) {
+fn stand_zeichnen(z: &Zustand, geteilt: bool) {
     let f = ui::farben();
     let (x, y, w, _) = stand_lage(z.gross);
+    // Mitten der Zeilen, oben und Höhe des Schalters
+    let (oben, (sy, sh), zaehler, zuletzt) = if kern::thema::oldschool() { (7, (15, 32), 53, 70) } else { (5, (12, 40), 56, 72) };
     let zahlen = format!("{} {}   {} {}", t("Downloads:", "Heruntergeladen:"), z.laden, t("Uploads:", "Hochgeladen:"), z.hoch);
     sys::malen(|m| {
-        if sd {
-            z_punkt(m, x, y + 7, w, t("SD card only, until this window closes", "Nur SD-Karte, endet mit dem Fenster"), true);
+        if geteilt {
+            let was = match (z.quelle, kern::datei::speicherplatz(INTERN)) {
+                (Quelle::Karte, _) => t("SD card only, until this window closes", "Nur SD-Karte, endet mit dem Fenster").to_string(),
+                (_, None) => orte::name(INTERN).to_string(),
+                _ => format!("{}, {} {}", orte::name(INTERN), platz_text(z.quelle.platz().unwrap_or(0)), t("free", "frei")),
+            };
+            z_punkt(m, x, y + oben, w, &was, true);
         } else {
-            ui::z_zeichen(m, x + 8, y + 7, 16, Zeichen::Warnung, f.orange);
-            ui::z_text(m, x + 22, y + 7, w - 22, Schrift::Text, t("No SD card - nothing to share", "Keine SD-Karte, nichts freigegeben"), f.text);
+            ui::z_zeichen(m, x + 8, y + oben, 16, Zeichen::Warnung, f.orange);
+            ui::z_text(m, x + 22, y + oben, w - 22, Schrift::Text, t("No storage, nothing to share", "Kein Speicher, nichts freigegeben"), f.text);
         }
-        ui::z_text(m, x, y + 53, w, Schrift::Klein, &zahlen, f.text2);
+        ui::z_text(m, x, y + zaehler, w, Schrift::Klein, &zahlen, f.text2);
         if let Some(s) = &z.fehler {
-            ui::z_zeichen(m, x + 8, y + 70, 16, Zeichen::Warnung, f.orange);
-            ui::z_text(m, x + 22, y + 70, w - 22, Schrift::Klein, s, f.text);
+            ui::z_zeichen(m, x + 8, y + zuletzt, 16, Zeichen::Warnung, f.orange);
+            ui::z_text(m, x + 22, y + zuletzt, w - 22, Schrift::Klein, s, f.text);
         } else if !z.zuletzt.is_empty() {
-            ui::z_zeichen(m, x + 8, y + 70, 16, Zeichen::Haken, f.gruen);
-            ui::z_text(m, x + 22, y + 70, w - 22, Schrift::Klein, &z.zuletzt, f.text);
+            ui::z_zeichen(m, x + 8, y + zuletzt, 16, Zeichen::Haken, f.gruen);
+            ui::z_text(m, x + 22, y + zuletzt, w - 22, Schrift::Klein, &z.zuletzt, f.text);
+        } else if geteilt && z.quelle == Quelle::Intern {
+            ui::z_text(m, x, y + zuletzt, w, Schrift::Klein, t("Sharing ends when this window closes.", "Die Freigabe endet mit dem Fenster."), f.text2);
         }
     });
-    if sd {
-        ui::schalter_zeile(K_AENDERN, (x, y + 15, w.min(SPALTE.1), 32), t("Allow rename and delete", "Umbenennen und Löschen"), z.aendern, false);
+    if geteilt {
+        z.schalter.set((x, y + sy, w.min(spalte().1), sh));
+        ui::schalter_zeile(K_AENDERN, z.schalter.get(), t("Allow rename and delete", "Umbenennen und Löschen erlauben"), z.aendern, false);
     }
 }
 
-fn zeichnen(adresse: Option<&str>, port: u16, schluessel: &str, z: &Zustand, sd: bool, fehler_start: Option<&str>) {
+fn zeichnen(adresse: Option<&str>, port: u16, schluessel: &str, z: &Zustand, geteilt: bool, fehler_start: Option<&str>) {
     sys::neuzeichnen(1);
-    sys::fenster_fuellend((FX, FY, FW, FH), 0xF0F0F0, t("Files over Wi-Fi", "Dateien über WLAN"));
+    let (fx, fw) = crate::breites_fenster();
+    sys::fenster_fuellend((fx, FY, fw, FH + crate::hoeher(24)), 0xF0F0F0, name());
     ui::seite();
     if !hindernis_zeichnen(adresse.is_some(), fehler_start) {
         adresse_zeichnen(&format!("http://{}:{port}/{schluessel}/", adresse.unwrap_or_default()), z.gross);
-        stand_zeichnen(z, sd);
+        stand_zeichnen(z, geteilt);
         let (was, name) = if z.gross { (Zeichen::Qr, t("QR code", "QR-Code")) } else { (Zeichen::Vollbild, t("Show large", "Gross zeigen")) };
         ui::knopf_mit(QR_KNOPF, qr_knopf_lage(), Art::Normal, Some(was), name);
         ui::knopf(K_STOPP, stopp_lage(), Art::Normal, t("Stop", "Beenden"));
@@ -978,38 +1267,31 @@ pub fn programm() {
         p => p as u16,
     };
     let schluessel = if FESTER_SCHLUESSEL.load(Relaxed) { TEST_SCHLUESSEL.to_string() } else { neuer_schluessel() };
-    // Socket-Schicht des Kerns: das Programmende schliesst den Lauscher
-    // auch beim Zwangsbeenden (Review Z61)
-    let lauscher = netz::oeffnen(netz::AF_INET4, netz::SOCK_STREAM | netz::SO_NONBLOCK, netz::IPPROTO_TCP).and_then(|nr| {
-        let r = netz::binden(nr, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)).and_then(|_| netz::lauschen(nr, 4));
-        if r.is_err() {
-            let _ = netz::schliessen(nr);
-        }
-        r.map(|_| nr)
-    });
-    let mut z = Zustand::default();
+    let lauscher = lauschen(port);
     let sd = crate::dateimanager::lesen(WURZEL).is_ok();
+    let geteilt = sd || crate::dateimanager::lesen(INTERN).is_ok();
+    let mut z = Zustand { quelle: if geteilt && !sd { Quelle::Intern } else { Quelle::Karte }, ..Zustand::default() };
     let adresse = eigene_adresse;
-    let fehler_start = lauscher.as_ref().err().map(|&e| {
-        let grund = if e == netz::fehler::EADDRINUSE { t("port 8080 is in use", "Port 8080 ist belegt").to_string() } else { format!("{} {e}", t("error", "Fehler")) };
-        format!("{} {grund}", t("Server could not start:", "Server startet nicht:"))
-    });
+    let fehler_start = lauscher.as_ref().err().cloned();
     if lauscher.is_ok() {
         SCHLUESSEL.setzen(&schluessel);
     }
     let melden = |z: &Zustand| STAND.setzen(&format!("Server {}, Laden {}, Hochladen {}, {}", if SCHLUESSEL.holen().is_empty() { "aus" } else { "an" }, z.laden, z.hoch, z.zuletzt));
     melden(&z);
-    sys::debug_text(&format!("Dateiserver: Port {port}, SD {sd}, {:?}", fehler_start));
+    sys::debug_text(&format!("Dateiserver: Port {port}, SD {sd}, {:?}, {:?}", z.quelle, fehler_start));
     let mut ip_vorher = adresse();
     loop {
         match sys::warte_ereignis_max(20) {
-            1 => zeichnen(adresse().as_deref(), port, &schluessel, &z, sd, fehler_start.as_deref()),
+            1 => zeichnen(adresse().as_deref(), port, &schluessel, &z, geteilt, fehler_start.as_deref()),
             2 => while sys::taste() & 0xFF != 1 {},
             3 => {
                 let id = sys::knopf_id() >> 8;
                 if matches!(id, QR_KNOPF | K_AENDERN) {
+                    if id == K_AENDERN {
+                        ui::schalter_gleiten(z.schalter.get(), !z.aendern);
+                    }
                     *(if id == QR_KNOPF { &mut z.gross } else { &mut z.aendern }) ^= true;
-                    zeichnen(adresse().as_deref(), port, &schluessel, &z, sd, fehler_start.as_deref());
+                    zeichnen(adresse().as_deref(), port, &schluessel, &z, geteilt, fehler_start.as_deref());
                 } else if id == K_WLAN {
                     crate::einstellungen::oeffnen("wifi");
                 } else if matches!(id, 1 | K_STOPP) {
@@ -1028,7 +1310,7 @@ pub fn programm() {
         let ip = adresse();
         if ip != ip_vorher {
             ip_vorher = ip;
-            zeichnen(ip_vorher.as_deref(), port, &schluessel, &z, sd, fehler_start.as_deref());
+            zeichnen(ip_vorher.as_deref(), port, &schluessel, &z, geteilt, fehler_start.as_deref());
         }
         let Ok(l) = lauscher else { continue };
         if let Ok((nr, _)) = netz::annehmen(l) {
@@ -1046,7 +1328,7 @@ pub fn programm() {
                 return;
             }
             melden(&z);
-            zeichnen(ip_vorher.as_deref(), port, &schluessel, &z, sd, fehler_start.as_deref());
+            zeichnen(ip_vorher.as_deref(), port, &schluessel, &z, geteilt, fehler_start.as_deref());
         }
     }
 }
@@ -1054,6 +1336,14 @@ pub fn programm() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Port besetzt: Ein Satz sagt, was zu tun ist (auch in der Fernbedienung).
+    #[test]
+    fn port_schon_benutzt() {
+        let wer = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = wer.local_addr().unwrap().port();
+        assert_eq!(lauschen(port), Err(format!("Access is not possible: Port {port} is already in use. Close other windows and open this one again.")));
+    }
 
     /// Z85: Was die Glas-Insel von einer Übertragung zeigt.
     #[test]
@@ -1071,16 +1361,41 @@ mod tests {
         assert!(uebertragung().is_none());
     }
 
+    /// Intern sind nur die Ordner für eigene Dateien zu erreichen.
+    #[test]
+    fn intern_nur_eigene_ordner() {
+        let p = |rel| Quelle::Intern.pfad(rel);
+        assert_eq!(p(""), Some("/rd/1".into()));
+        assert_eq!(p("musik/a b.mp3"), Some("/rd/1/Musik/a b.mp3".into()));
+        assert_eq!(p("/Notizen/"), Some("/rd/1/Notizen".into()));
+        for rel in ["settings", "settings/wlan.ini", "SETTIN~1", "MUSIK~1", "Musik.", "Musik ", "welt.bin", "doom/a.sav", "netsurf", "ESP32-OS/Papierkorb", "Musik/../settings", "Musik/.. /settings", "./settings", "//settings"] {
+            assert_eq!(p(rel), None, "{rel}");
+        }
+        assert!(Quelle::Intern.oberste("/rd/1") && !Quelle::Karte.oberste("/sd0/1"));
+        assert!(ORDNER.iter().all(|o| !orte::des_systems(&format!("{INTERN}/{}", o.0))));
+        assert!(Quelle::Intern.fest("/rd/1/Musik") && !Quelle::Intern.fest("/rd/1/Musik/a") && !Quelle::Karte.fest("/sd0/1/Musik"));
+        // Guition (768 KB) und Waveshare (16 MB)
+        assert_eq!((reserve(768 << 10), reserve(16 << 20)), (128 << 10, 1 << 20));
+        assert_eq!((belegt(0), belegt(1), belegt(4096), belegt(4097)), (4096, 8192, 8192, 12288));
+        assert_eq!(belegt(u64::MAX), u64::MAX);
+    }
+
     #[test]
     fn pfade_namen_kodierung() {
         assert_eq!(pfad_sicher(""), Some("/sd0/1".into()));
         assert_eq!(pfad_sicher("/Musik//a b/"), Some("/sd0/1/Musik/a b".into()));
         assert_eq!(pfad_sicher("a/../../sys"), None);
+        assert_eq!(pfad_sicher("a/.. /.../sys"), None);
         assert_eq!(pfad_sicher("a\\b"), None);
         assert_eq!(pfad_sicher("c:"), None);
         assert_eq!(name_sicher("C:\\Users\\x\\Bild 1.png"), Some("Bild 1.png".into()));
         assert_eq!(name_sicher("../.."), None);
         assert_eq!(name_sicher("  "), None);
+        assert_eq!(name_sicher("Warum? 3:0 \"live\".mp3"), Some("Warum_ 3_0 _live_.mp3".into()));
+        let lang = name_sicher(&format!("{}.mp3", "ü".repeat(200))).unwrap();
+        assert!(lang.chars().count() == 120 && lang.ends_with("ü.mp3"), "{lang}");
+        assert_eq!(name_sicher(&"x".repeat(200)).unwrap().len(), 120);
+        assert_eq!(name_sicher(".gitignore"), Some(".gitignore".into()));
         assert_eq!(url_dekodieren("a%20b+c%C3%BC%2"), "a b cü%2");
         assert_eq!(url_dekodieren("%zz"), "%zz");
         assert_eq!(url_kodieren("Mein Ordner/ä&b"), "Mein%20Ordner/%C3%A4%26b");

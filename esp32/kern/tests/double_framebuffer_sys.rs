@@ -28,7 +28,7 @@ fn app() {
 }
 
 static PROGRAMS: &[ProgrammEintrag] = &[
-    ProgrammEintrag { name: "double-frame-test", heap_kb: 64, stapel_kb: 64, start: app },
+    ProgrammEintrag { name: "double-frame-test", heap_kb: 64, bild_kb: 0, stapel_kb: 64, start: app },
 ];
 
 #[test]

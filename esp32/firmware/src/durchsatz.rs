@@ -90,6 +90,9 @@ fn datei_empfangen(s: &mut TcpStream, buf: &mut [u8]) -> Result<u64, String> {
 
 pub fn starten() {
     let _ = std::thread::Builder::new().name("durchsatz".into()).stack_size(6144).spawn(|| {
+        // unter WLAN und TCP/IP (4): Sonst bremst der Test, was er misst
+        // SAFETY: betrifft nur den eigenen Faden.
+        unsafe { esp_idf_svc::sys::vTaskPrioritySet(core::ptr::null_mut(), 3) };
         let (Ok(tcp), Ok(udp)) = (TcpListener::bind("0.0.0.0:5001"), UdpSocket::bind("0.0.0.0:5002")) else {
             log::error!("DURCHSATZ: Ports 5001/5002 nicht frei");
             return;

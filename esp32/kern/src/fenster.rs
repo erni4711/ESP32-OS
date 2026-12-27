@@ -8,12 +8,19 @@
 //! Alles liegt in einer `Welt` unter einer Sperre; wartende Fäden schlafen an
 //! einer gemeinsamen Bedingungsvariable.
 
+use crate::blaettern::Steht;
+use crate::abgang::Deckel;
+use crate::blende::{Deckung, Richtung, Uhr};
+use crate::gepackt::Gepackt;
 use crate::grafik::{Clip, Ecken, Farbwelt, Puffer, Zeichner, zu565};
+use crate::kacheln::{Anteil, gemessen};
+use crate::rollflaeche::{Geholt, Unten};
 use crate::schrift::{self, Kodierung};
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, MutexGuard};
 
-/// Kopf-Bitmaps eines geladenen Skins ([links, oper, basis]), schon skaliert.
+/// Kopf-Bitmaps eines geladenen Skins ([links, oper, basis]), gezeichnet
+/// [`Skin::skala`]-fach.
 #[derive(Clone, Debug)]
 pub struct KopfBilder {
     pub aktiv: [crate::skin::Bild; 3],
@@ -90,6 +97,59 @@ pub struct Knopf {
     pub system: bool,
 }
 
+/// [`Welt::tippziel`]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Tippziel {
+    faden: u32,
+    slot: Option<usize>,
+    knopf: u32,
+    aktiv: Option<usize>,
+}
+
+impl Tippziel {
+    /// Hat sich dort seit dem Tipp auf `davor` etwas geändert? Dass dieser
+    /// sein eigenes Fenster nach vorn holte, zählt nicht.
+    pub fn anders_als(&self, davor: &Tippziel) -> bool {
+        self.knopf != davor.knopf || self.anderes_fenster(davor)
+    }
+
+    /// Liegt dort jetzt ein anderes Fenster, oder kam eines davor?
+    pub fn anderes_fenster(&self, davor: &Tippziel) -> bool {
+        self.faden != davor.faden || self.aktiv != davor.aktiv && self.aktiv != davor.slot
+    }
+}
+
+/// Gleich grosse Flächen in Reihen und Spalten, die antippbar sind, ohne
+/// Knöpfe zu sein (Spielfelder, Karten): Die unter dem Finger leuchtet sofort,
+/// auch wenn das Programm erst auf das Loslassen antwortet.
+/// `sys::tippfelder`.
+#[derive(Clone, Copy, Debug)]
+pub struct Tippfeld {
+    /// Das erste (x, y, w, h).
+    pub lage: (i32, i32, i32, i32),
+    /// Von einem zum nächsten nach rechts und nach unten.
+    pub schritt: (i32, i32),
+    /// Spalten, Zeilen.
+    pub anzahl: (i32, i32),
+    /// Radius der Ecken.
+    pub rund: i32,
+}
+
+impl Tippfeld {
+    /// Ein einzelnes.
+    pub fn eins(lage: (i32, i32, i32, i32), rund: i32) -> Tippfeld {
+        Tippfeld { lage, schritt: (lage.2.max(1), lage.3.max(1)), anzahl: (1, 1), rund }
+    }
+
+    /// Das Feld bei (px, py).
+    fn bei(&self, px: i32, py: i32) -> Option<(i32, i32, i32, i32)> {
+        let (x, y, w, h) = self.lage;
+        let (s, z) = ((px - x).div_euclid(self.schritt.0), (py - y).div_euclid(self.schritt.1));
+        let (fx, fy) = (x + s * self.schritt.0, y + z * self.schritt.1);
+        ((0..self.anzahl.0).contains(&s) && (0..self.anzahl.1).contains(&z) && px < fx + w && py < fy + h).then_some((fx, fy, w, h))
+    }
+}
+
 /// Bild eines Fensters.
 pub type Bild = std::sync::Arc<Mutex<Puffer>>;
 
@@ -112,6 +172,17 @@ pub struct Fenster {
     /// hinein, ohne die Fensterwelt zu sperren – Anzeige und Finger laufen
     /// weiter. Reihenfolge: erst die Welt, dann das Bild, nie umgekehrt.
     pub buf: Bild,
+    /// Bei knappem Speicher steht das Bild gepackt hier und `buf` ist leer
+    /// ([`crate::ablegen`]); dazu, wie das System dabei aussah.
+    pub(crate) gepackt: Option<std::sync::Arc<Gepackt>>,
+    pub(crate) gepackt_bei: (u32, u8, bool),
+    /// Es wurde dabei kaum kleiner: nicht noch einmal versuchen.
+    pub(crate) packt_schlecht: bool,
+    /// Das abgelegte Bild ist nicht genau das, was zu sehen sein soll: Das
+    /// Programm malt es ab dann (1/100 s) neu, sobald es jemand sieht.
+    pub(crate) nachmalen: Option<u32>,
+    /// Es stimmt bis auf feine Unterschiede: Dafür muss kein anderes weichen.
+    pub(crate) ungefaehr: bool,
     /// Rahmen und Titel sollten neu, während das Programm zeichnete: es holt
     /// das nach (`rahmen_neu`).
     pub rahmen_offen: bool,
@@ -143,6 +214,8 @@ pub struct Fenster {
     pub zeichenflaeche: Option<(i32, i32, i32, i32)>,
     /// Z138: eine zweite (`sys::zeichenflaeche_zweite`)
     pub zeichenflaeche2: Option<(i32, i32, i32, i32)>,
+    /// Antippbare Flächen ohne Knopf, das letzte liegt oben.
+    pub tippfelder: Vec<Tippfeld>,
     /// S5: Fenster mit Skin ohne Flag „relativ“ (KolibriOS-Programme, die in
     /// Fensterkoordinaten zeichnen und die Höhe der KolibriOS-Titelleiste
     /// annehmen): Inhalt um so viel nach unten, wie die Touch-Titelleiste
@@ -160,19 +233,45 @@ pub struct Fenster {
     pub grund_frisch: bool,
 }
 
-/// Z81: hervorgehobener Knopf: Slot, Rechteck im Fenster, bis wann (ns;
-/// `u64::MAX` = solange der Finger liegt).
+/// Z81: hervorgehobener Knopf: Slot, Rechteck im Fenster, ob er auf hellem
+/// Grund liegt, wann der Finger losliess (ns; None = er liegt noch) und wie
+/// stark es deckt (von 32).
 #[derive(Clone, Copy, Debug)]
 struct Leuchten {
     slot: usize,
     lage: (i32, i32, i32, i32),
-    bis: u64,
+    hell: bool,
+    los: Option<u64>,
+    deckung: i32,
+    /// Ein Tippfeld mit diesem Eckenradius, kein Knopf.
+    feld: Option<i32>,
+    /// Dort ist eine Kapsel gezeichnet ([`kapsel`]).
+    kapsel: bool,
 }
 
-/// So lange leuchtet ein Knopf nach dem Loslassen nach.
-const NACHLEUCHTEN_NS: u64 = 110_000_000;
+/// So lange klingt ein Knopf nach dem Loslassen aus. Das ist die Antwort auf
+/// das Loslassen, die nicht vom Programm abhängt: Seine neue Seite braucht am
+/// Gerät bis 150 ms.
+const NACHLEUCHTEN_NS: u64 = 180_000_000;
+/// Hat sich etwas geändert, das die Antwort auf die letzte Berührung sein
+/// kann? Nicht das weitere Ausklingen eines Knopfs und nichts neben dem
+/// berührten Fenster, etwa die Uhr. (Für die Messung, nach wie vielen Bildern
+/// eine Berührung zu sehen ist.)
+pub static ANDERES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Grössere Knöpfe (ganze Flächen) leuchten nicht.
 const LEUCHTEN_MAX: i32 = 60_000;
+
+/// So stark deckt der Knopf unter dem Finger (von 32).
+fn leuchten_voll(hell: bool) -> i32 {
+    if hell { 5 } else { 7 }
+}
+
+/// … und `t` ns nach dem Loslassen: gleich eine Stufe weniger, dann
+/// gleichmässig bis nichts mehr da ist.
+fn leuchten_rest(hell: bool, t: u64) -> i32 {
+    let (n, t) = (leuchten_voll(hell) as u64 - 1, t.min(NACHLEUCHTEN_NS));
+    (n * (NACHLEUCHTEN_NS - t)).div_ceil(NACHLEUCHTEN_NS) as i32
+}
 
 /// Z81: Neue Fenster blenden ein (Einstellungen → Personalisieren →
 /// Animationen; nicht im Stil „KolibriOS“). Am PC aus: die Tests vergleichen
@@ -185,11 +284,246 @@ pub static BEWEGUNG: core::sync::atomic::AtomicBool = core::sync::atomic::Atomic
 struct Einblenden {
     slot: usize,
     angelegt: u64,
-    seit: Option<u64>,
-    /// Deckung in 32steln
-    anteil: i32,
+    seit: Option<Uhr>,
+    deckung: Deckung,
     /// Stufen bisher (Messwert)
     stufen: u32,
+    /// So lange dauert es auf einer kleinen Fläche (ns).
+    dauer: u64,
+}
+
+/// Ein Bild als Grund eines Rechtecks ([`Welt::grund`]), in Gerätepunkten:
+/// `b` × `h` Punkte ab `px`. Gebraucht werden daraus `masse` Punkte ab
+/// (`x`, `y`); im Rechteck stehen sie bei `nach`.
+#[derive(Clone, Copy, Debug)]
+pub struct Grund {
+    pub px: *const u16,
+    pub b: usize,
+    pub h: usize,
+    pub x: usize,
+    pub y: usize,
+    pub nach: (usize, usize),
+    pub masse: (usize, usize),
+    /// Nicht Zeile für Zeile, sondern nur die gebrauchten: `erste` und
+    /// Schrittweite (16.16) ab `y` ([`Grund::reihe`])
+    pub mager: Option<(i32, i32)>,
+}
+
+impl Grund {
+    /// Die `i`-te Zeile, die gebraucht wird, steht im Bild auf dieser Höhe.
+    pub fn reihe(&self, i: usize) -> usize {
+        self.y + self.mager.map_or(i, |(erste, s)| crate::vorschau::stelle(erste + i as i32, s))
+    }
+
+    /// `r` (auf 4 Punkte ausgerichtet) im Bild `q`, das bei (`x`, `y`) steht;
+    /// None, wenn es nicht ganz darin liegt.
+    pub(crate) fn von(q: &Puffer, x: i32, y: i32, r: Clip) -> Option<Grund> {
+        let m = q.mass;
+        let g = m.clip(r);
+        let (x, y) = (g.x0 - m.kante(x), g.y0 - m.kante(y));
+        let (b, h) = (q.gw(), q.gh());
+        let passt = x >= 0 && y >= 0 && x + g.x1 - g.x0 <= b as i32 && y + g.y1 - g.y0 <= h as i32;
+        passt.then_some(Grund { px: q.px.as_ptr(), b, h, x: x as usize, y: y as usize, nach: (0, 0), masse: ((g.x1 - g.x0) as usize, (g.y1 - g.y0) as usize), mager: None })
+    }
+
+    /// Wie [`Grund::von`] für ein abgelegtes Bild: das Hintergrundbild, auf
+    /// dem es liegt; was darauf ist, kommt darüber.
+    fn aus_gepacktem(q: &Gepackt, x: i32, y: i32, r: Clip) -> Option<Grund> {
+        let g = q.mass.clip(r).verschoben(-q.mass.kante(x), -q.mass.kante(y));
+        let masse = ((g.x1 - g.x0) as usize, (g.y1 - g.y0) as usize);
+        let (x, y) = (usize::try_from(g.x0).ok()?, usize::try_from(g.y0).ok()?);
+        let px = q.grund((x, y, masse.0, masse.1))?;
+        let (b, h) = q.geraet();
+        Some(Grund { px: px.as_ptr(), b, h, x, y, nach: (0, 0), masse, mager: None })
+    }
+
+    /// Nur, was von `r` im Bild `q` bei (`x`, `y`) liegt, und davon nur der
+    /// Teil `nur` des Bilds.
+    pub(crate) fn teil(q: &Puffer, x: i32, y: i32, r: Clip, nur: Option<Clip>) -> Option<Grund> {
+        let m = q.mass;
+        let g = m.clip(r);
+        let (qx, qy) = (m.kante(x), m.kante(y));
+        let alles = Clip { x0: 0, y0: 0, x1: q.gw() as i32, y1: q.gh() as i32 };
+        let t = nur.map_or(alles, |n| m.clip(n).schnitt(alles)).verschoben(qx, qy).schnitt(g);
+        (!t.leer()).then(|| Grund {
+            px: q.px.as_ptr(),
+            b: q.gw(),
+            h: q.gh(),
+            x: (t.x0 - qx) as usize,
+            y: (t.y0 - qy) as usize,
+            nach: ((t.x0 - g.x0) as usize, (t.y0 - g.y0) as usize),
+            masse: ((t.x1 - t.x0) as usize, (t.y1 - t.y0) as usize),
+            mager: None,
+        })
+    }
+
+    /// Füllt es das ganze Rechteck `g` (Gerätepunkte)?
+    pub(crate) fn ganz(&self, g: Clip) -> bool {
+        self.nach == (0, 0) && self.masse == ((g.x1 - g.x0) as usize, (g.y1 - g.y0) as usize)
+    }
+
+    /// Lässt am Rand weg, was der Kasten `k` (Gerätepunkte im Rechteck) ganz
+    /// verdeckt; bleibt mehr als ein Streifen übrig, bleibt alles.
+    fn ohne(mut self, k: Clip) -> Grund {
+        let r = Clip { x0: self.nach.0 as i32, y0: self.nach.1 as i32, x1: (self.nach.0 + self.masse.0) as i32, y1: (self.nach.1 + self.masse.1) as i32 };
+        let mut n = r;
+        if k.y0 <= r.y0 && k.y1 >= r.y1 {
+            if k.x0 <= r.x0 {
+                n.x0 = k.x1.clamp(r.x0, r.x1);
+            } else if k.x1 >= r.x1 {
+                n.x1 = k.x0.clamp(r.x0, r.x1);
+            }
+        } else if k.x0 <= r.x0 && k.x1 >= r.x1 {
+            if k.y0 <= r.y0 {
+                n.y0 = k.y1.clamp(r.y0, r.y1);
+            } else if k.y1 >= r.y1 {
+                n.y1 = k.y0.clamp(r.y0, r.y1);
+            }
+        }
+        if !n.leer() {
+            (self.x, self.y) = (self.x + (n.x0 - r.x0) as usize, self.y + (n.y0 - r.y0) as usize);
+            self.nach = (n.x0 as usize, n.y0 as usize);
+            self.masse = ((n.x1 - n.x0) as usize, (n.y1 - n.y0) as usize);
+        }
+        self
+    }
+}
+
+/// Was halb durchsichtig über einem Rechteck liegt ([`Welt::schleier`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Schleier {
+    /// Fenster in diesem Slot, das erscheint
+    Fenster(usize),
+    /// Altes Bild, das verschwindet ([`Welt::abgaenge`])
+    Abgang(usize),
+    /// Kein Schleier: Das Fenster in diesem Slot deckt nur einen Teil des
+    /// Rechtecks, seine Kante läuft hindurch ([`Welt::kante`]).
+    Kante(usize),
+    /// Dasselbe, aber gerade abgeschnitten, und darunter fehlt es im Grund:
+    /// Das Bild gehört gleich ins Ziel ([`Welt::direkt`]).
+    Direkt(usize),
+    /// Auch keiner: Inhalt, der über seinen Grund rollt; was frei ist, trägt
+    /// eine eigene Farbe ([`crate::rollflaeche`]).
+    Rolle,
+    /// Ein Teil einer Karte der App-Übersicht, noch in seiner Grösse
+    /// ([`crate::vorschau`]).
+    Karte(crate::vorschau::Kartenteil),
+    /// Ein Teil einer Seite, die am Finger wandert (0 = die linke)
+    /// ([`crate::blaettern`]).
+    Seite(usize),
+}
+
+impl Schleier {
+    /// So lang sind die Zeilen, in denen sein Bild `q` neben dem Ziel liegt,
+    /// dessen Zeilen `ziel` Punkte haben.
+    pub fn zeile(self, q: &Grund, ziel: usize) -> usize {
+        if let Schleier::Karte(_) = self { crate::vorschau::zeilenbreite(q.masse.0, q.mager.is_some()) } else { ziel }
+    }
+
+    /// So viel Platz braucht es dort höchstens.
+    pub fn punkte(self, q: &Grund, ziel: usize) -> usize {
+        self.zeile(q, ziel) * (q.nach.1 + q.masse.1)
+    }
+}
+
+/// Fenster bei (`x`, `y`) in `z` setzen, aber nichts von dem, was in `sicht`
+/// liegt: Bildschirm, in Gerätepunkten. (Im krummen Massstab liegt ihr Rand
+/// logisch gerechnet bis zu einen Punkt daneben: Der bliebe leer.)
+fn ausserhalb(z: &mut Zeichner<'_>, bild: &Puffer, (x, y): (i32, i32), sicht: Clip) {
+    z.geraet(|g, l| {
+        let kasten = l.kasten(x, y, bild.w as i32, bild.h as i32);
+        let alt = g.clip;
+        let v = sicht.verschoben(g.ox, g.oy).schnitt(alt);
+        if v.leer() {
+            return g.puffer_geraet(bild, kasten);
+        }
+        for c in [Clip { y1: v.y0, ..alt }, Clip { y0: v.y1, ..alt }, Clip { x1: v.x0, y0: v.y0, y1: v.y1, ..alt }, Clip { x0: v.x1, y0: v.y0, y1: v.y1, ..alt }] {
+            if !c.leer() {
+                g.clip = c;
+                g.puffer_geraet(bild, kasten);
+            }
+        }
+        g.clip = alt;
+    });
+}
+
+/// Krummer Massstab: Ein eckiges Fenster kann auf dem Schirm einen Punkt
+/// grösser sein als sein Bild, den ergänzt nur `Zeichner::puffer`. Liegt er
+/// im Rechteck `r`? Dann darf das Bild nicht vorgeholt werden: An der Stelle
+/// stünde noch, was vorher dort lag (Menü mit falscher Spalte am Rand,
+/// solange es erscheint).
+fn rand_ergaenzt(bild: &Puffer, (x, y): (i32, i32), r: Clip) -> bool {
+    let m = bild.mass;
+    let g = m.clip(r);
+    let fehlt = |ab: i32, n: usize, punkte: usize, von: i32, bis: i32| (m.kante(ab) + punkte as i32).max(von) < m.kante(ab + n as i32).min(bis);
+    fehlt(x, bild.w, bild.gw(), g.x0, g.x1) || fehlt(y, bild.h, bild.gh(), g.y0, g.y1)
+}
+
+/// Fertige Bilder für ein Rechteck ([`Welt::bilder`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Bilder {
+    /// Es bildet ganz allein den Grund.
+    pub grund: Option<Grund>,
+    pub schleier: Option<(Schleier, Grund)>,
+    /// H6: Hier rollt ein Inhalt. Welches seiner Bilder `grund` ist, und ob
+    /// gar keiner darüber liegt.
+    pub rolle: Option<(Unten, bool)>,
+    /// … und sonst gibt es hier nichts zu zeichnen ([`Welt::rollt_allein`]).
+    pub allein: bool,
+    /// `grund` ist diese Karte der App-Übersicht.
+    pub karte: Option<usize>,
+    /// `grund` ist dieses alte Bild.
+    pub deckel: Option<Deckel>,
+}
+
+/// Was beim Zusammensetzen eines Rechtecks schon im schnellen Speicher liegt.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Vorgeholt<'a> {
+    /// Der Grund ([`Welt::grund`]) steht schon im Ziel.
+    pub grund: bool,
+    /// Das Bild des Schleiers, Zeilen so lang wie die des Ziels.
+    pub schleier: Option<(Schleier, &'a [u16])>,
+    /// Wie in [`Bilder`].
+    pub rolle: Option<(Unten, bool)>,
+    pub karte: Option<usize>,
+    pub deckel: Option<Deckel>,
+    /// Auch zeichnen, was ein altes Bild verdeckt (zum Vergleich, Tests)
+    pub alles: bool,
+}
+
+impl Vorgeholt<'_> {
+    pub(crate) fn ist(&self, s: Schleier) -> bool {
+        self.schleier.is_some_and(|v| v.0 == s)
+    }
+
+    /// Das Bild von `s`, wenn es schon da ist.
+    pub(crate) fn bild(&self, s: Schleier) -> Option<&[u16]> {
+        self.schleier.filter(|v| v.0 == s).map(|v| v.1)
+    }
+
+    /// Den Schleier so stark über das Ziel legen, wie er deckt.
+    pub(crate) fn mischen(&self, z: &mut Zeichner<'_>, deckung: Deckung) {
+        let Some((_, px)) = self.schleier else { return };
+        let m = z.p.mass;
+        let c = m.clip(z.clip);
+        let gw = z.p.gw();
+        let (ox, oy, x0) = (m.kante(z.ox), m.kante(z.oy), c.x0.max(0));
+        let y0 = c.y0.max(0);
+        let ab = y0 as usize * gw + x0 as usize;
+        gemessen(Anteil::Mischen, || {
+            deckung.felder(Clip { x0: x0 - ox, y0: y0 - oy, x1: c.x1 - ox, y1: c.y1 - oy }, |x, (y, schritt, n), a| {
+                let ab = ab + y * gw + x.start;
+                crate::grafik::mischen_feld(&mut z.p.px[ab..], &px[ab..], schritt * gw, x.len(), n, a);
+            });
+        });
+        z.beruehrt = z.beruehrt.vereinigung(z.clip);
+    }
+}
+
+/// So weit unter seinem Platz steht ein Fenster, das erst zum Teil deckt.
+/// Menüs enthalten ringsum ein Stück Hintergrund: die bleiben stehen.
+fn einblenden_weg(f: &Fenster, deckung: Deckung) -> i32 {
+    if matches!(f.stil, 3 | 4) { (32 - deckung.gleich()) * EINBLENDEN_WEG / 24 } else { 0 }
 }
 
 /// Messwert fürs Board: Stufen << 16 | Dauer (ms) des letzten Einblendens;
@@ -200,8 +534,11 @@ pub static EINBLENDEN_MESSUNG: core::sync::atomic::AtomicU32 = core::sync::atomi
 /// wird.
 const EINBLENDEN_NS: u64 = 110_000_000;
 const EINBLENDEN_WARTEN_NS: u64 = 600_000_000;
+/// Ein leeres Fenster ([`crate::startbild`]) beeilt sich: Danach kommt noch
+/// sein Inhalt.
+const EINBLENDEN_LEER_NS: u64 = 80_000_000;
 /// So viele Punkte steigt ein Programmfenster dabei auf.
-const EINBLENDEN_WEG: i32 = 8;
+pub(crate) const EINBLENDEN_WEG: i32 = 8;
 
 /// Z81: Radius der Fensterecken: schwebende Fenster, und solche über die
 /// ganze Breite (die lassen ringsum etwas Hintergrund frei).
@@ -211,13 +548,75 @@ const LUFT: i32 = 3;
 /// Breite des Schattens und wie weit er nach unten rückt.
 const SCHATTEN: i32 = 18;
 const SCHATTEN_VERSATZ: i32 = 6;
-const ECKE_MAX: usize = 24;
+
+/// Stelle eines Fensters, das gleich geht ([`Welt::spur`]).
+pub(crate) struct Spur {
+    huelle: Clip,
+    kasten: Clip,
+    umriss: Umriss,
+}
 
 /// Umriss eines Fensters: so viel fehlt ringsum, und die Ecken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Umriss {
     pub luft: i32,
     pub ecken: Ecken,
+}
+
+/// Fallen die Kanten eines Fensters nicht immer auf ganze Gerätepunkte?
+fn krumm(mass: crate::mass::Mass) -> bool {
+    !mass.eins() && mass != crate::mass::Mass::ZWEI
+}
+
+impl Umriss {
+    /// So weit vom Rand des Kastens an deckt das Fenster überall. (Bei
+    /// krummem Massstab endet sein Bild bis zu einen Gerätepunkt früher.)
+    fn innen(self, mass: crate::mass::Mass) -> i32 {
+        self.luft + i32::from(self != Umriss::default() && krumm(mass))
+    }
+
+    /// Deckt ein Fenster mit diesem Umriss und Kasten `k` (x, y, Breite,
+    /// Höhe) das Rechteck `r` ganz, ohne Ecke und Schatten darin?
+    pub(crate) fn bedeckt(self, (fx, fy, b, h): (i32, i32, i32, i32), r: Clip, mass: crate::mass::Mass) -> bool {
+        let luft = self.innen(mass);
+        // (krummer Massstab: auch die Ecke beginnt bis zu einen Punkt früher)
+        let rund = luft + self.ecken.max();
+        let in_x = |n: i32| fx + n <= r.x0 && fx + b - n >= r.x1;
+        let in_y = |n: i32| fy + n <= r.y0 && fy + h - n >= r.y1;
+        in_x(luft) && in_y(luft) && (in_x(rund) || in_y(rund))
+    }
+
+    /// Der grösste Teil des Rechtecks `r`, den ein solches Fenster bis an
+    /// zwei gegenüberliegende Seiten ganz deckt (Gerätepunkte im Rechteck);
+    /// leer, wenn eine Ecke darin liegt.
+    fn deckt(self, (fx, fy, b, h): (i32, i32, i32, i32), r: Clip, mass: crate::mass::Mass) -> Clip {
+        let luft = self.innen(mass);
+        let k = Clip { x0: fx + luft, y0: fy + luft, x1: fx + b - luft, y1: fy + h - luft }.schnitt(r);
+        if k.leer() || !self.bedeckt((fx, fy, b, h), k, mass) {
+            return Clip { x0: 0, y0: 0, x1: 0, y1: 0 };
+        }
+        let (g, k) = (mass.clip(r), mass.clip(k));
+        // (krummer Massstab: siehe `innen`)
+        let ab = i32::from(krumm(mass));
+        let innen = |a: i32, rand: i32| if a == rand { 0 } else { ab };
+        Clip { x0: k.x0 - g.x0 + innen(k.x0, g.x0), y0: k.y0 - g.y0 + innen(k.y0, g.y0), x1: k.x1 - g.x0 - innen(k.x1, g.x1), y1: k.y1 - g.y0 - innen(k.y1, g.y1) }
+    }
+}
+
+/// Zugriff auf ein Fensterbild ([`Welt::bild_von`]).
+pub(crate) enum Gesperrt<'a> {
+    Fest(&'a Puffer),
+    Jetzt(MutexGuard<'a, Puffer>),
+}
+
+impl core::ops::Deref for Gesperrt<'_> {
+    type Target = Puffer;
+    fn deref(&self) -> &Puffer {
+        match self {
+            Gesperrt::Fest(p) => p,
+            Gesperrt::Jetzt(g) => g,
+        }
+    }
 }
 
 /// Bild mit eigener Sperre aus einem Puffer.
@@ -247,18 +646,55 @@ pub(crate) fn speicher_je_pid() -> Vec<(u32, usize)> {
 }
 
 impl Fenster {
+    /// Create a simple window record with a solid initial image.
+    pub fn neu(x: i32, y: i32, w: i32, h: i32, farbe: u32) -> Self {
+        Self {
+            x,
+            y,
+            w,
+            h,
+            stil: 1,
+            flags: 0,
+            arbeit: 0,
+            kopf: 0,
+            titel: String::new(),
+            titel_zuletzt: String::new(),
+            buf: bild_aus(Puffer::neu(w.max(0) as usize, h.max(0) as usize, farbe)),
+            gepackt: None,
+            gepackt_bei: (0, 0, false),
+            packt_schlecht: false,
+            nachmalen: None,
+            ungefaehr: false,
+            rahmen_offen: false,
+            knoepfe: Vec::new(),
+            knoepfe_vorher: Vec::new(),
+            minimiert: false,
+            vor_max: None,
+            innenrand: (0, 0, 0, 0),
+            immer_oben: false,
+            unbeweglich: false,
+            zugehoerig: false,
+            ebene: 0,
+            zeiger: 0,
+            zeichenflaeche: None,
+            zeichenflaeche2: None,
+            tippfelder: Vec::new(),
+            versatz: 0,
+            umriss_rahmen: Umriss::default(),
+            grund: crate::thema::Grundart::Farbe,
+            malbereich: None,
+            grund_frisch: false,
+        }
+    }
+
     /// Bild sperren (wartet, solange das Programm gerade hineinzeichnet).
     pub fn bild(&self) -> MutexGuard<'_, Puffer> {
         self.buf.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Bild sperren, wenn gerade niemand hineinzeichnet.
-    fn bild_frei(&self) -> Option<MutexGuard<'_, Puffer>> {
-        match self.buf.try_lock() {
-            Ok(g) => Some(g),
-            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => None,
-        }
+    pub(crate) fn bild_frei(&self) -> Option<MutexGuard<'_, Puffer>> {
+        wenn_frei(&self.buf)
     }
 
     /// Knopf (Fensterkoordinaten) dazu. Gleicher Knopf (Kennung und Rechteck)
@@ -277,7 +713,7 @@ impl Fenster {
 
     /// Abbild zum Zeichnen ohne Sperre der Welt: dasselbe Bild, ohne Knöpfe.
     pub(crate) fn abbild(&self) -> Fenster {
-        Fenster { titel: self.titel.clone(), titel_zuletzt: String::new(), buf: self.buf.clone(), knoepfe: Vec::new(), knoepfe_vorher: Vec::new(), ..*self }
+        Fenster { titel: self.titel.clone(), titel_zuletzt: String::new(), buf: self.buf.clone(), gepackt: self.gepackt.clone(), knoepfe: Vec::new(), knoepfe_vorher: Vec::new(), tippfelder: Vec::new(), ..*self }
     }
 
     /// Z81: Umriss auf dem Bildschirm; Dienste und Fenster ohne Titelleiste
@@ -422,6 +858,8 @@ pub struct FadenZ {
     pub maske: u32,
     pub redraw: bool,
     pub tasten: VecDeque<u32>,
+    /// So oft kam das Ereignis „Taste“, ohne dass das Programm eine holte
+    pub tasten_uebersehen: u8,
     /// Gedrückte Knöpfe (Funktion 17), älteste zuerst. Eine Warteschlange
     /// statt eines Platzes: beim schnellen Tippen auf der Bildschirmtastatur
     /// kommt der nächste Klick, bevor der Dienst den vorigen geholt hat –
@@ -440,6 +878,14 @@ pub struct FadenZ {
     /// ESP32-OS (Z116): Das Fenster dieses Fadens ist eine Rückfrage oder ein
     /// Dialog, auf dessen Antwort das Programm wartet ([`crate::sys::rueckfrage`]).
     pub rueckfrage: bool,
+    /// Ebene, in der sein nächstes Fenster entsteht ([`crate::sys::fensterebene`],
+    /// gerufen, bevor es eins hat).
+    pub ebene_vorab: i32,
+    /// Das nächste neue Fenster entsteht minimiert ([`crate::sys::fenster_vorab`]).
+    pub(crate) verborgen_vorab: bool,
+    /// Sein Fenster darf gehen, solange es minimiert ist und Speicher fehlt
+    /// ([`crate::sys::fenster_entbehrlich`]).
+    pub(crate) entbehrlich: bool,
     /// Menü oder Karte, die ein Tipp daneben schliesst ([`crate::sys::klappe`]).
     pub klappe: bool,
     /// Z154: „Schliessen“ gedrückt (1/100 s), siehe [`schliesst`].
@@ -448,16 +894,26 @@ pub struct FadenZ {
     /// statt Klicks zu bekommen; noch nicht abgeholte Ereignisse
     pub finger_selbst: bool,
     pub finger: VecDeque<Finger>,
+    /// Es kamen Finger, und was sie bedeuten, steht noch nicht fest (bis
+    /// [`crate::sys::finger_holen`] nichts mehr liefert)
+    pub finger_offen: bool,
     /// Faden gestartet (ns) – bis zum ersten fertigen Bild, für [`MESSEN`]
     pub geboren: Option<u64>,
     /// dabei nur einen Teil (12.3)
     pub teilweise: bool,
+    /// … und zwar mitten in einem ganzen: Dessen Ende zählt.
+    pub(crate) innen: bool,
+    /// Zuletzt gesehenes Bild der Anzeige ([`crate::sys::warte_bild`]).
+    pub(crate) bild_gesehen: u32,
     /// Seit wann der Bildschirm das Fenster am Stück zurückhält (ns).
     /// Höchstens [`NEUZEICHNEN_HALTEN_NS`], dann zeigt ein Bild den Stand –
     /// ein Programm, das ohne Pause neu zeichnet (12.2, gleich wieder
     /// 12.1), stünde sonst still (Review Q2). (Beginn, letzte Prüfung):
     /// eine Lücke von über 50 ms zwischen zwei Prüfungen beginnt neu.
     pub gehalten_seit: Option<(u64, u64)>,
+    /// Fertig gezeichnet (12.2), aber noch auf keinem Bild des Displays: So
+    /// lange beginnt das nächste Neuzeichnen nicht.
+    pub ungezeigt: bool,
     /// Z81: Das Fenster zeigt eine Liste mit Bildlauf; der zweite Wert
     /// sammelt während des Neuzeichnens. Nur dort rollt der Inhalt nach
     /// einem Wisch aus – wo Wischen eine Geste ist (Blättern, Lenken,
@@ -469,6 +925,29 @@ pub struct FadenZ {
     /// (ns), und der Weg des nächsten Übergangs (`sys::uebergang`).
     pub knopf_um: Option<u64>,
     pub uebergang: i32,
+    /// 12.1 nach einem Tipp (wann, wann der Tipp war): Vor dem ersten Strich
+    /// geht das alte Bild zur Seite ([`crate::abgang`]).
+    pub abgang_offen: Option<(u64, u64)>,
+    /// Seit wann (ns) sein neues Fenster leer dasteht, während es zum ersten
+    /// Mal malt, und der letzte Tipp hinein (wo auf dem Schirm, wann); siehe
+    /// [`crate::startbild`].
+    pub(crate) grund_seit: Option<u64>,
+    pub(crate) tipp_offen: Option<((i32, i32), u64)>,
+    /// Dieses leere Fenster steht darin schon ([`crate::sys::fenster_voraus`]).
+    pub(crate) voraus: Option<crate::vorrat::Fertig>,
+    /// Was darin vielleicht gleich bleibt (`sys::wie_vorher`).
+    pub stuecke: crate::abgang::Stuecke,
+    /// Was sich darin zur Seite blättern lässt, und um wie viele Seiten es das
+    /// soll ([`crate::blaettern`]).
+    pub blatt: Option<crate::blaettern::Blatt>,
+    pub blaettern: i32,
+    pub(crate) blatt_gesucht: Option<crate::blaettern::Blatt>,
+    pub(crate) inhalt: Option<std::sync::Arc<crate::blaettern::Inhalt>>,
+    /// So viele leere Fenster auf Vorrat brauchte es nicht ([`crate::vorrat`]).
+    pub vorrat_umsonst: u8,
+    /// Seine Knöpfe öffnen Programme (Desktop, Startmenü): Dann liegt deren
+    /// leeres Fenster auf Vorrat ([`crate::vorrat`]).
+    pub startet: bool,
     pub maus_ev: bool,
     /// Ereignis-Bits wie Funktion 37.3 (8–10 gedrückt, 16–18 losgelassen,
     /// 15/23 Rollen) – je Faden, nur für Mausereignisse, die er auch bekommt:
@@ -476,10 +955,16 @@ pub struct FadenZ {
     /// erst nach dem Loslassen liest, und Tippen auf die Bildschirmtastatur
     /// zählt nicht als Klick ins Fenster darunter.
     pub maus_ereignisse: u32,
-    /// Bildschirmlage des letzten Drückens (ESP32-OS, B8): wer Zustand und
-    /// Lage nur abfragt, sieht beim Ziehen sonst schon die spätere Lage –
-    /// Text markieren begänne an der falschen Stelle.
-    pub druck_lage: Option<(i32, i32)>,
+    /// Bildschirmlage und Tasten des Drückens (ESP32-OS, B8), das älteste
+    /// zuerst: wer Zustand und Lage nur abfragt, sieht beim Ziehen sonst schon
+    /// die spätere Lage – Text markieren begänne an der falschen Stelle. Und
+    /// tippt jemand zweimal, während das Programm noch zeichnet, gelten beide
+    /// ([`FadenZ::druck_holen`]).
+    druck_lagen: [Option<(i32, i32, u32)>; 4],
+    /// So viele davon hat [`FadenZ::maus_lesen`] schon gemeldet.
+    druck_gemeldet: usize,
+    /// Hat er ein Drücken bekommen, zu dem das Loslassen noch fehlt?
+    hat_druck: bool,
     pub hg_ev: bool,
     pub ipc_ev: bool,
     pub netz_ev: bool,
@@ -489,11 +974,22 @@ pub struct FadenZ {
     /// (`sys::rollen` einmal gerufen), sonst der Rest bis zum nächsten Schritt
     pub scroll_px: (i32, i32),
     pub px_rollen: bool,
+    /// H6: Listen des Fensters, die der Kern selbst rollen kann, und
+    /// (welche, Versatz), wenn das Programm nach einem Abbruch neu zeichnen
+    /// soll ([`crate::rollflaeche`])
+    pub(crate) sichten: Vec<crate::rollflaeche::Gemeldet>,
+    /// Untere Ecken des Rahmens über einer Seite, die bis dorthin reicht
+    pub(crate) ecken: crate::aufsatz::Fensterecken,
+    pub(crate) lage_offen: Option<(u32, i32)>,
+    /// H6: Sein Inhalt ist ein fertiges Bild, das der Kern selbst schieben
+    /// kann ([`crate::schau`])
+    pub(crate) schau: Option<crate::schau::Gemeldet>,
     /// Z110: zählt die Wische (jeder neu aufgesetzte Finger)
     pub wisch_nr: u32,
     /// Zoom-Geste (zwei Finger): Faktor in Tausendstel seit letztem Abholen
     /// und Mittelpunkt (ESP32-OS-Erweiterung).
     pub zoom: (u32, i32, i32),
+    /// Wartet das Programm gerade auf ein Ereignis?
     pub wartet: bool,
     /// Programm bleibt im dunklen Design hell (Spiele mit festen Farben).
     pub hell: bool,
@@ -501,9 +997,49 @@ pub struct FadenZ {
 }
 
 impl FadenZ {
+    /// Ebene seines Fensters, auch des nächsten.
+    pub(crate) fn ebene(&self) -> i32 {
+        self.fenster.as_ref().map_or(self.ebene_vorab, |f| f.ebene)
+    }
+
+    /// Hat sein Programm etwas zu tun, das nicht warten soll?
+    pub(crate) fn wartet_etwas(&self) -> bool {
+        self.redraw || !self.tasten.is_empty() || !self.gedrueckte_knoepfe.is_empty() || self.maus_ev && self.maske & 32 != 0
+    }
+
+    /// Was die Maustasten seit dem letzten Mal taten (37.3). Ein Drücken, das
+    /// da schon gemeldet war und das niemand abgeholt hat, wollte das Programm
+    /// nicht.
+    pub(crate) fn maus_lesen(&mut self) -> u32 {
+        let alt = self.druck_gemeldet;
+        self.druck_lagen[..alt].fill(None);
+        self.druck_lagen.rotate_left(alt);
+        self.druck_gemeldet = self.druck_lagen.iter().flatten().count();
+        core::mem::take(&mut self.maus_ereignisse)
+    }
+
+    /// Das älteste gemeldete Drücken, das noch niemand abgeholt hat (ein noch
+    /// nicht gemeldetes gehört nicht zu dem, was das Programm gelesen hat).
+    /// Kam danach noch eines, meldet es sich gleich als neues Ereignis;
+    /// `unten`: Tasten, die jetzt gedrückt sind (die übrigen sind schon wieder
+    /// los).
+    pub(crate) fn druck_holen(&mut self, unten: u32) -> Option<(i32, i32)> {
+        if core::mem::take(&mut self.druck_gemeldet) == 0 {
+            return None;
+        }
+        let (x, y, _) = self.druck_lagen[0].take()?;
+        self.druck_lagen.rotate_left(1);
+        if let Some((_, _, t)) = self.druck_lagen[0] {
+            let unten = if self.druck_lagen[1].is_some() { 0 } else { unten };
+            self.maus_ev = true;
+            self.maus_ereignisse |= t << 8 | (t & !unten) << 16;
+        }
+        Some((x, y))
+    }
+
     /// Knopfdruck für das Programm (`id << 8`); ist es zu langsam, geht er
     /// verloren.
-    fn knopf_melden(&mut self, wert: u32) {
+    pub(crate) fn knopf_melden(&mut self, wert: u32) {
         if self.gedrueckte_knoepfe.len() < KNOPF_PUFFER {
             self.gedrueckte_knoepfe.push_back(wert);
         }
@@ -538,6 +1074,9 @@ pub struct Maus {
 }
 
 pub struct Welt {
+    /// Beim Zeichnen in Kacheln: Fensterbilder (Slot, Adresse), die für das
+    /// ganze Bild gesperrt sind – sonst warteten die beiden Kerne aufeinander.
+    pub(crate) fest: Vec<(usize, usize)>,
     pub w: i32,
     pub h: i32,
     /// links, oben, rechts, unten (inklusiv, Funktion 48.5).
@@ -581,12 +1120,18 @@ pub struct Welt {
     /// Z75: zählt jede Änderung am Bild (läuft über) – für Mitleser, die
     /// `schmutz` nicht leeren dürfen ([`crate::sys::mitlesen`]).
     pub aenderungen: u32,
+    /// Wann die Ausgabe zuletzt nachgesehen hat (ns), und ob ein Programm
+    /// darauf wartet, dass sie sein fertiges Bild nimmt
+    pub(crate) nachgesehen: u64,
+    pub(crate) wartet_aufs_zeigen: bool,
     /// Faden, dessen Textfeld den Eingabefokus hat (Bildschirmtastatur, D8).
     pub textfokus: Option<u32>,
     /// S1: Faden, der bei jeder Änderung der Fensterliste sofort ein
     /// Neuzeichnen-Ereignis bekommt (Taskleiste; vorher fragte sie alle
     /// 500 ms ab – der Eintrag kam eine halbe Sekunde nach dem Fenster).
     pub listen_beobachter: Option<u32>,
+    /// Diese Rahmen zeichnet er ([`Welt::rahmen_abgeben`]).
+    pub(crate) rahmen_liste: [Option<usize>; 2],
     /// Lage des fokussierten Textfelds (Bildschirm) – Tastatur weicht aus.
     pub textfeld: Option<Clip>,
     /// Bildschirmtastatur von Hand ein/aus (None = automatisch nach Fokus).
@@ -597,10 +1142,23 @@ pub struct Welt {
     leuchten: Option<Leuchten>,
     /// Z100: Der Finger zieht vom linken Rand herein: (y, Weg)
     zurueckgeste: Option<(i32, i32)>,
+    /// Fenster am Finger: Sein Programm malt erst danach neu, sonst bliebe es
+    /// so lange stehen.
+    gezogen: Option<Zug>,
+    /// Fenster, auf dem zuletzt ein Finger aufsetzte ([`ANDERES`])
+    beruehrt: Option<usize>,
     /// Z81: Fenster, das gerade erscheint.
     einblenden: Option<Einblenden>,
     /// Z81: alte Bilder, die gerade verschwinden ([`crate::abgang`]).
     pub(crate) abgaenge: Vec<crate::abgang::Abgang>,
+    /// Verkleinerte Fenster unterwegs (App-Übersicht).
+    pub(crate) karten: Option<crate::vorschau::Karten>,
+    pub(crate) kartenbilder: crate::vorschau::Kartenbilder,
+    /// H6: Der Inhalt, der gerade rollt.
+    pub(crate) rolle: Option<Box<crate::rollflaeche::Rolle>>,
+    pub(crate) schau: Option<Box<crate::schau::Schau>>,
+    /// Die Seiten, die gerade zur Seite wandern.
+    pub(crate) blaetterer: Option<Box<crate::blaettern::Blaetterer>>,
     /// Geladene Zeiger (37.4): Index + 1 = Griff; (Besitzer-TID, Bild).
     pub zeiger: Vec<Option<(u32, crate::zeiger::Zeigerbild)>>,
     pub pfeil: crate::zeiger::Zeigerbild,
@@ -786,40 +1344,209 @@ impl Drop for Malt {
     }
 }
 
+#[track_caller]
 pub(crate) fn welt() -> MutexGuard<'static, Option<Welt>> {
     use core::sync::atomic::Ordering::Relaxed;
+    let ort = core::panic::Location::caller();
     #[cfg(not(target_os = "espidf"))]
     assert!(!MALT.get() || std::thread::panicking(), "beim Malen nach der Fensterwelt gefragt");
+    let sperren = || match WELT.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            WARTENDE.fetch_add(1, Relaxed);
+            let g = WELT.lock().unwrap_or_else(|e| e.into_inner());
+            WARTENDE.fetch_sub(1, Relaxed);
+            g
+        }
+    };
     if !MESSEN.load(Relaxed) {
-        return WELT.lock().unwrap_or_else(|e| e.into_inner());
+        return sperren();
     }
     let ich = crate::prozess::eigene_tid().unwrap_or(0);
-    let (halter, t0) = (HALTER.load(Relaxed), crate::zeit::nanos());
-    let g = WELT.lock().unwrap_or_else(|e| e.into_inner());
+    let (halter, dort, t0) = (HALTER.load(Relaxed), HALTER_ORT.load(Relaxed), crate::zeit::nanos());
+    let g = sperren();
     let us = (crate::zeit::nanos().saturating_sub(t0) / 1000) as u32;
     HALTER.store(ich, Relaxed);
-    if us >= 1000 {
-        let mut l = GEWARTET.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(w) = l.iter_mut().find(|w| w.2 == 0 || (w.0, w.1) == (ich, halter)) {
-            *w = (ich, halter, w.2 + 1, w.3 + us, w.4.max(us));
-        }
-    }
+    HALTER_ORT.store(core::ptr::from_ref(ort).cast_mut(), Relaxed);
+    warten_merken(ich, halter, dort, us);
     g
 }
 
-/// Wer hat die Fensterwelt zuletzt gesperrt (Faden, 0 = Bildausgabe), und wer
-/// hat auf wen gewartet: (Faden, Halter, Zahl, Summe, längstens in µs). Nur
-/// mit [`MESSEN`].
+/// Wie [`welt`], aber ohne zu warten.
+pub(crate) fn welt_versuchen() -> Option<MutexGuard<'static, Option<Welt>>> {
+    match WELT.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// So viele Fäden warten gerade auf die Welt.
+static WARTENDE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Die Bildausgabe hat ein Bild in Arbeit, vom Lesen des Fingers an
+/// ([`bild_in_arbeit`]).
+static IN_ARBEIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn bild_in_arbeit(an: bool) {
+    IN_ARBEIT.store(an, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Wer die Welt in vielen Stücken braucht, wartet dazwischen, bis das Bild
+/// fertig ist, höchstens bis `bis` (`zeit::nanos`). Die Ausgabe geht für ein
+/// Bild mehrmals zur Welt, und jedes Mal käme sonst wieder ein Stück davor (am
+/// Waveshare viermal 4 ms).
+pub(crate) fn nach_dem_bild(bis: u64) {
+    while IN_ARBEIT.load(core::sync::atomic::Ordering::Relaxed) && crate::zeit::nanos() < bis {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// Die Bildausgabe lässt wartende Programme vor (ohne die Welt zu halten).
+/// Folgt ein langes Bild gleich auf das nächste, nähme sie die Sperre sonst
+/// jedes Mal wieder, bevor ein Wartender an der Reihe war: Am Waveshare
+/// standen Programme so bis zu 0,7 s.
+pub fn vortritt() {
+    for _ in 0..2 {
+        if WARTENDE.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+fn warten_merken(ich: u32, halter: u32, ort: Ort, us: u32) {
+    if us >= 1000 {
+        let mut l = GEWARTET.lock().unwrap_or_else(|e| e.into_inner());
+        let ort = ort as usize;
+        if let Some(w) = l.iter_mut().find(|w| w.n == 0 || (w.wer, w.auf, w.ort) == (ich, halter, ort)) {
+            *w = Gewartet { wer: ich, auf: halter, ort, n: w.n + 1, summe: w.summe + us, max: w.max.max(us) };
+        }
+    }
+}
+
+/// Bild sperren, wenn gerade niemand hineinzeichnet.
+pub(crate) fn wenn_frei(b: &Bild) -> Option<MutexGuard<'_, Puffer>> {
+    match b.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Für Tests: läuft, während der Kern ein Fensterbild in der Hand hat, die
+/// Welt aber nicht. Will genau dann jemand den Rahmen neu, geht es nicht.
+#[cfg(not(target_os = "espidf"))]
+pub static TEST_IM_GRIFF: Mutex<Option<fn()>> = Mutex::new(None);
+
+pub(crate) fn im_griff() {
+    #[cfg(not(target_os = "espidf"))]
+    {
+        let f = *TEST_IM_GRIFF.lock().unwrap_or_else(|e| e.into_inner());
+        f.into_iter().for_each(|f| f());
+    }
+}
+
+/// Für Tests: das Fensterbild von Programm `pid` so lange in der Hand halten,
+/// wie es die Bildausgabe oder das Programm selbst täte.
+#[cfg(not(target_os = "espidf"))]
+pub fn test_halten(pid: u32, dauer: core::time::Duration) {
+    let b = mit_welt(|w| w.slots.iter().flatten().filter(|f| f.pid == pid).find_map(|f| f.fenster.as_ref()).map(|f| f.buf.clone()));
+    let _bild = b.as_ref().map(|b| b.lock().unwrap_or_else(|e| e.into_inner()));
+    std::thread::sleep(dauer);
+}
+
+/// Ein Fensterbild, in das niemand schreibt, solange es die Bildausgabe zeigt.
+pub(crate) enum Gelesen<'a> {
+    Gesperrt(MutexGuard<'a, Puffer>),
+    Mit(crate::blaettern::Mitleser<'a>),
+}
+
+impl core::ops::Deref for Gelesen<'_> {
+    type Target = Puffer;
+    fn deref(&self) -> &Puffer {
+        match self {
+            Gelesen::Gesperrt(p) => p,
+            Gelesen::Mit(p) => p,
+        }
+    }
+}
+
+/// … und sein Slot.
+pub(crate) type Bildsperre<'a> = (usize, Gelesen<'a>);
+
+/// Die sichtbaren Fensterbilder sperren (Bildausgabe), ohne je zu warten:
+/// Dazu kommen die Slots der Fenster, in die gerade jemand zeichnet. Dort
+/// bleibt stehen, was zu sehen ist, alles andere bewegt sich weiter.
+pub(crate) fn bilder_sperren(bilder: &[(usize, Bild)]) -> (Vec<Bildsperre<'_>>, Vec<usize>) {
+    let (mut frei, mut besetzt) = (Vec::with_capacity(bilder.len()), Vec::new());
+    for (s, b) in bilder {
+        match b.try_lock() {
+            Ok(g) => frei.push((*s, Gelesen::Gesperrt(g))),
+            Err(std::sync::TryLockError::Poisoned(e)) => frei.push((*s, Gelesen::Gesperrt(e.into_inner()))),
+            Err(std::sync::TryLockError::WouldBlock) => match crate::blaettern::mitlesen(b) {
+                Some(g) => frei.push((*s, Gelesen::Mit(g))),
+                None => besetzt.push(*s),
+            },
+        }
+    }
+    (frei, besetzt)
+}
+
+/// Ein Fenster am Finger ([`Welt::wird_gezogen`]).
+struct Zug {
+    slot: usize,
+    /// bis dahin wartet sein Programm (ns)
+    bis: u64,
+    bewegt: bool,
+}
+
+/// So lange darf der Finger auf der Titelleiste ruhen, bis das Programm
+/// wieder malt.
+const ZUG_RUHE_NS: u64 = 1_000_000_000;
+
+/// Alle Fensterbilder sperren und dafür auch warten, aber nie mit einem Bild
+/// in der Hand: Die App-Übersicht hält ihres und will eines der anderen.
+pub(crate) fn alle_bilder_sperren(bilder: &[(usize, Bild)]) -> Vec<Bildsperre<'_>> {
+    loop {
+        let (frei, besetzt) = bilder_sperren(bilder);
+        let Some((_, b)) = bilder.iter().find(|b| besetzt.contains(&b.0)) else { return frei };
+        drop(frei);
+        drop(b.lock());
+    }
+}
+
+/// Eine Stelle im Quelltext (null: keine).
+type Ort = *mut core::panic::Location<'static>;
+
+/// Wer hat die Fensterwelt zuletzt gesperrt (Faden, 0 = Bildausgabe) und wo,
+/// und wer hat auf wen gewartet (µs). Nur mit [`MESSEN`].
 static HALTER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-static GEWARTET: Mutex<[(u32, u32, u32, u32, u32); 48]> = Mutex::new([(0, 0, 0, 0, 0); 48]);
+static HALTER_ORT: core::sync::atomic::AtomicPtr<core::panic::Location<'static>> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static GEWARTET: Mutex<[Gewartet; 48]> = Mutex::new([Gewartet { wer: 0, auf: 0, ort: 0, n: 0, summe: 0, max: 0 }; 48]);
+
+#[derive(Clone, Copy)]
+struct Gewartet {
+    wer: u32,
+    auf: u32,
+    /// Adresse einer [`Ort`]
+    ort: usize,
+    n: u32,
+    summe: u32,
+    max: u32,
+}
 
 /// Zeilen „wer wartet auf wen“, danach von vorn.
 pub fn gewartet_nehmen() -> Vec<String> {
     crate::prozess::ins_programm(crate::prozess::kern_abschnitt(|| {
-        let l = core::mem::replace(&mut *GEWARTET.lock().unwrap_or_else(|e| e.into_inner()), [(0, 0, 0, 0, 0); 48]);
+        let l = core::mem::replace(&mut *GEWARTET.lock().unwrap_or_else(|e| e.into_inner()), [Gewartet { wer: 0, auf: 0, ort: 0, n: 0, summe: 0, max: 0 }; 48]);
         mit_welt(|w| {
             let name = |t: u32| w.slots.iter().flatten().find(|f| f.tid == t).map_or_else(|| if t == 0 { "Ausgabe".to_string() } else { format!("Faden {t}") }, |f| f.name.clone());
-            l.iter().filter(|w| w.2 > 0).map(|&(a, b, n, us, max)| format!("{} auf {}: {n}x, {} ms, längstens {} ms", name(a), name(b), us / 1000, max / 1000)).collect()
+            // SAFETY: Die Adresse ist 0 oder die einer `Location`, und die leben ewig
+            let ort = |o: usize| unsafe { (o as *const core::panic::Location<'static>).as_ref() }.map_or_else(String::new, |o| format!(" in {}:{}", o.file().rsplit(['/', '\\']).next().unwrap_or(""), o.line()));
+            let warten = l.iter().filter(|w| w.n > 0).map(|w| format!("{} auf {}{}: {}x, {} ms, längstens {} ms", name(w.wer), name(w.auf), ort(w.ort), w.n, w.summe / 1000, w.max / 1000));
+            warten.chain(crate::rollflaeche::angelegt_nehmen()).collect()
         })
     }))
 }
@@ -850,6 +1577,14 @@ pub fn zeiten_nehmen() -> Vec<String> {
     }))
 }
 
+/// Ein geändertes Rechteck auf dem Schirm, samt dem, was der Massstab daran
+/// verschiebt: Ist er krumm, liegt der Inhalt eines Fensters in dessen Raster
+/// und beginnt bis zu einen Gerätepunkt früher.
+pub(crate) fn schmutz_rand(c: Clip) -> Clip {
+    let ab = i32::from(crate::mass::display().viertel() % 4 != 0);
+    Clip { x0: c.x0.saturating_sub(ab), y0: c.y0.saturating_sub(ab), ..c }
+}
+
 impl Welt {
     /// Fenster in Slot `s` ist fertig neu gezeichnet (Beginn `ab`).
     pub(crate) fn dauer_merken(&mut self, s: usize, ab: Option<u64>, teil: bool, jetzt: u64) {
@@ -873,7 +1608,7 @@ impl Welt {
 
 /// M6 (Speicherwacht): Bytes aller Fensterpuffer und Zahl der Fenster.
 pub fn fensterpuffer() -> (usize, usize) {
-    fensterpuffer_wo(|_| true)
+    fensterstatistik_wo(|_| true)
 }
 
 /// Fensterpuffer nach Speicheradresse filtern (Nutzdaten, ohne Heap-Overhead).
@@ -882,11 +1617,9 @@ pub fn fensterpuffer_wo(zaehlen: impl Fn(*const u8) -> bool) -> (usize, usize) {
         let (bytes, count) = w.slots.iter().flatten().filter_map(|fz| fz.fenster.as_ref())
             .fold((0, 0), |(bytes, count), f| {
                 let p = f.bild();
-                if zaehlen(p.px.as_ptr().cast()) {
-                    (bytes + p.px.len() * 2, count + 1)
-                } else {
-                    (bytes, count)
-                }
+                let gepackt = f.gepackt.as_ref().map_or(0, |g| g.bytes_wo(&zaehlen));
+                let pixel = if p.px.is_empty() || !zaehlen(p.px.as_ptr().cast()) { 0 } else { p.px.len() * 2 };
+                (bytes + gepackt + pixel, count + usize::from(gepackt + pixel != 0))
             });
         (bytes + w.app_zeichenpuffer_bytes(&zaehlen), count)
     }))
@@ -905,7 +1638,7 @@ impl Welt {
                 let p = f.bild();
                 let n = p.px.len();
                 let pixels = if n != 0 && zaehlen(p.px.as_ptr().cast()) { n * 2 } else { 0 };
-                (bytes + pixels, anzahl + 1)
+                (bytes + pixels + f.gepackt.as_ref().map_or(0, |g| g.bytes_wo(&zaehlen)), anzahl + 1)
             });
         (bytes + self.app_zeichenpuffer_bytes(&zaehlen), count)
     }
@@ -918,10 +1651,11 @@ impl Welt {
     }
 }
 
-/// Führt `f` mit der Welt aus (legt sie bei Bedarf mit 640×360 an).
+/// Führt `f` mit der Welt aus (legt sie bei Bedarf an, 640 Punkte breit).
+#[track_caller]
 pub fn mit_welt<R>(f: impl FnOnce(&mut Welt) -> R) -> R {
     let mut g = welt();
-    let w = g.get_or_insert_with(|| Welt::neu(640, 360));
+    let w = g.get_or_insert_with(|| Welt::neu(640, hoehe()));
     f(w)
 }
 
@@ -939,6 +1673,12 @@ pub fn knopf_mitte(name: &str, id: u32) -> Option<(i32, i32)> {
     })
 }
 
+/// Liegt bei (x, y) ein Knopf des Programms `name`? (Taskleiste: der Platz
+/// zwischen den Kapseln ist keiner.)
+pub fn auf_knopf(name: &str, x: i32, y: i32) -> bool {
+    mit_welt(|w| w.slots.iter().flatten().filter(|fz| fz.name == name).filter_map(|fz| fz.fenster.as_ref()).any(|f| knopf_bei(f, x - f.x, y - f.y).is_some()))
+}
+
 /// ESP32-OS (Z85): Druck auf den Knopf `id` des Programms `name`, auch wenn
 /// sein Fenster minimiert ist (Glas-Insel: Pause, nächster Titel). false ohne
 /// Fenster.
@@ -950,6 +1690,12 @@ pub fn knopf_druecken(name: &str, id: u32) -> bool {
 /// App-Übersicht).
 pub fn knopf_druecken_in(slot: usize, id: u32) -> bool {
     knopf_schicken(id, |s, _| s == slot)
+}
+
+/// Hat das Programm `pid` einen Knopfdruck noch nicht abgeholt? (Es rechnet
+/// lange oder hängt.)
+pub fn knopf_wartet(pid: u32) -> bool {
+    crate::prozess::kern_abschnitt(|| mit_welt(|w| w.slots.iter().flatten().any(|f| f.pid == pid && !f.gedrueckte_knoepfe.is_empty())))
 }
 
 fn knopf_schicken(id: u32, welcher: impl Fn(usize, &FadenZ) -> bool) -> bool {
@@ -996,19 +1742,31 @@ pub fn neu_zeichnen(pid: u32) {
 pub fn wecken() {
     // Die Bedingungsvariable legt ihren Zustand beim ersten Gebrauch an –
     // immer im System-Heap, nie in dem eines Programms.
-    crate::prozess::kern_abschnitt(|| WECKER.notify_all());
+    crate::prozess::kern_abschnitt(|| {
+        WECKER.notify_all();
+        crate::bildtakt::wecken();
+    });
 }
 
 /// Wartet bis zu `ms` auf eine Änderung (gibt die Sperre frei).
 pub(crate) fn schlafen(g: MutexGuard<'static, Option<Welt>>, ms: u64) -> MutexGuard<'static, Option<Welt>> {
+    crate::handuhr::legt_sich();
     WECKER
         .wait_timeout(g, std::time::Duration::from_millis(ms))
         .unwrap_or_else(|e| e.into_inner())
         .0
 }
 
+/// Höhe des Bildschirms in logischen Punkten (360, am Guition 384).
+static HOEHE: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(360);
+
+pub fn hoehe() -> i32 {
+    HOEHE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Bildschirmgrösse (logische Auflösung) festlegen; leert die Welt nicht.
 pub fn bildschirm(w: i32, h: i32) {
+    HOEHE.store(h, core::sync::atomic::Ordering::Relaxed);
     mit_welt(|x| {
         x.w = w;
         x.h = h;
@@ -1046,15 +1804,26 @@ impl Welt {
             hg_zuletzt: crate::grafik::LEER,
             schmutz: vec![Clip { x0: 0, y0: 0, x1: w, y1: h }],
             aenderungen: 0,
+            nachgesehen: 0,
+            wartet_aufs_zeigen: false,
             textfokus: None,
             listen_beobachter: None,
+            rahmen_liste: [None; 2],
             textfeld: None,
             tastatur_manuell: None,
             touchpad: false,
             leuchten: None,
             zurueckgeste: None,
+            gezogen: None,
+            beruehrt: None,
             einblenden: None,
+            fest: Vec::new(),
             abgaenge: Vec::new(),
+            karten: None,
+            kartenbilder: (0, Vec::new()),
+            rolle: None,
+            schau: None,
+            blaetterer: None,
             tipp_um: None,
             dauern: Vec::new(),
             zeiger: Vec::new(),
@@ -1078,26 +1847,55 @@ impl Welt {
     /// Ganzen Bildschirm neu zusammensetzen.
     pub fn alles(&mut self) {
         self.aenderungen = self.aenderungen.wrapping_add(1);
+        crate::glas::merk_geaendert(None);
         self.schmutz.clear();
         let bereich = Clip { x0: 0, y0: 0, x1: self.w, y1: self.h };
         self.schmutz.push(bereich);
         self.direkt_beschaedigt(bereich);
     }
 
+    /// Es gibt etwas Neues zu zeigen.
+    pub(crate) fn geaendert(&mut self) {
+        crate::glas::merk_geaendert(None);
+        self.geaendert_in();
+    }
+
+    fn geaendert_in(&mut self) {
+        ANDERES.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.aenderungen = self.aenderungen.wrapping_add(1);
+    }
+
+    /// Steht nichts an, was die Anzeige noch nicht gezeigt hat?
+    pub fn alles_gezeigt(&self) -> bool {
+        self.schmutz.is_empty() && !self.rolle_offen() && !self.blatt_offen()
+    }
+
     /// Bereich (Bildschirmkoordinaten) als geändert merken.
     pub fn markiere(&mut self, c: Clip) {
-        let c = c.schnitt(Clip { x0: 0, y0: 0, x1: self.w, y1: self.h });
+        if c.leer() {
+            return;
+        }
+        crate::glas::merk_geaendert(Some(c));
+        let c = schmutz_rand(c).schnitt(Clip { x0: 0, y0: 0, x1: self.w, y1: self.h });
         if c.leer() {
             return;
         }
         // auch wenn der Bereich schon ansteht: der Inhalt ist neu
-        self.aenderungen = self.aenderungen.wrapping_add(1);
+        let daneben = self.beruehrt.is_some_and(|s| {
+            let r = self.fenster_huelle(s);
+            !r.leer() && r.schnitt(c).leer()
+        });
+        let vorher = ANDERES.load(std::sync::atomic::Ordering::Relaxed);
+        self.geaendert_in();
+        if daneben {
+            ANDERES.store(vorher, std::sync::atomic::Ordering::Relaxed);
+        }
         if self.schmutz.iter().any(|s| s.schnitt(c) == c) {
             return;
         }
         self.schmutz.push(c);
         // Viele kleine Bereiche zu einem zusammenfassen
-        if self.schmutz.len() > 16 {
+        if self.schmutz.len() > 32 {
             let u = self.schmutz.iter().fold(crate::grafik::LEER, |a, &b| a.vereinigung(b));
             self.schmutz.clear();
             self.schmutz.push(u);
@@ -1473,19 +2271,37 @@ impl Welt {
     /// Q2.2: Fenster, deren Programm gerade neu zeichnet (12.1 ohne 12.2).
     /// Die Fenstergrenze ist standardmäßig [`NEUZEICHNEN_HALTEN_NS`].
     pub fn in_arbeit(&mut self, jetzt_ns: u64) -> Vec<Clip> {
+        self.in_arbeit_slots(jetzt_ns).into_iter().map(|s| self.fenster_rechteck(s)).collect()
+    }
+
+    /// Wo das Fenster in Slot `s` auf dem Schirm Spuren hat: seine Hülle, und
+    /// solange es erscheint und aufsteigt, auch das Stück darunter.
+    pub(crate) fn fenster_schmutz(&self, s: usize) -> Clip {
+        let r = self.fenster_huelle(s);
+        if self.einblenden_laeuft(s) && !r.leer() { Clip { y1: r.y1 + EINBLENDEN_WEG, ..r } } else { r }
+    }
+
+    /// Q2.2: Fenster (Slots), deren Programm gerade neu zeichnet (12.1 ohne
+    /// 12.2, höchstens [`NEUZEICHNEN_HALTEN_NS`] lang – ein Programm, das
+    /// 12.2 vergisst, hält den Schirm so nicht an).
+    pub(crate) fn in_arbeit_slots(&mut self, jetzt_ns: u64) -> Vec<usize> {
         /// längere Pause zwischen zwei Bildern: das Halten beginnt neu
         const HALTEN_LUECKE_NS: u64 = 50_000_000;
         let mut aus = Vec::new();
         for s in 0..self.slots.len() {
-            let Some(f) = self.slots[s].as_mut() else { continue };
+            let Some(f) = self.slots[s].as_ref() else { continue };
             let grenze = f.direkt_redraw.grenze_ns();
             let zeichnet = f.neuzeichnen_seit.is_some_and(|t| jetzt_ns.saturating_sub(t) < grenze);
             // (ein Fenster, das noch gar nicht zu sehen ist, hält nichts auf:
-            // darunter schliesst sich etwa gerade das Startmenü)
-            if !zeichnet || self.einblenden.is_some_and(|e| e.slot == s && e.seit.is_none()) {
-                f.gehalten_seit = None;
+            // darunter schliesst sich etwa gerade das Startmenü; an seiner
+            // Stelle steht vielleicht noch sein altes Bild)
+            if !zeichnet || f.abgang_offen.is_some() || self.noch_unsichtbar(s) {
+                if let Some(f) = self.slots[s].as_mut() {
+                    f.gehalten_seit = None;
+                }
                 continue;
             }
+            let Some(f) = self.slots[s].as_mut() else { continue };
             let seit = match f.gehalten_seit {
                 Some((b, zuletzt)) if jetzt_ns.saturating_sub(zuletzt) <= HALTEN_LUECKE_NS => b,
                 _ => jetzt_ns,
@@ -1496,26 +2312,167 @@ impl Welt {
                 f.gehalten_seit = None;
                 continue;
             }
-            let r = self.fenster_rechteck(s);
-            if !r.leer() {
-                aus.push(r);
+            if !self.fenster_rechteck(s).leer() {
+                aus.push(s);
             }
         }
         aus
     }
 
+    /// Die Ausgabe hat nachgesehen: Was fertig ist, kommt auf dieses Bild,
+    /// ausser in den Fenstern, die sie noch zurückhält.
+    pub(crate) fn fertiges_genommen(&mut self, jetzt_ns: u64, gehalten: &[usize]) {
+        self.nachgesehen = jetzt_ns;
+        for (s, f) in self.slots.iter_mut().enumerate() {
+            if let Some(f) = f.as_mut().filter(|_| !gehalten.contains(&s)) {
+                f.ungezeigt = false;
+            }
+        }
+        if core::mem::take(&mut self.wartet_aufs_zeigen) {
+            wecken();
+        }
+    }
+
     /// Fenster in Slot `s` als geändert merken.
     pub fn markiere_fenster(&mut self, s: usize) {
         if self.noch_unsichtbar(s) {
+            // (am Saum der Ecken scheint es unter seinem alten Bild durch)
+            if self.altes_bild_davor(s) {
+                let (kasten, umriss) = (self.fenster_rechteck(s), self.umriss_von(s));
+                self.ecken_markieren(kasten, umriss, 0);
+                self.blatt_beruehrt(s);
+                self.abgang_auch(s, kasten.verschoben(-kasten.x0, -kasten.y0));
+            }
             return;
         }
-        let r = self.fenster_huelle(s);
+        let r = self.fenster_schmutz(s);
         self.markiere(r);
+    }
+
+    /// Kopf und Rahmen des Fensters in Slot `s` neu zeichnen (aktiv/inaktiv)
+    /// und genau das als geändert merken.
+    ///
+    /// Wartet das Programm auf ein Ereignis, zeichnet es ihn gleich selbst
+    /// ([`rahmen_nachziehen`]): Hier stünde so lange die ganze Welt, und mit
+    /// ihr die Anzeige (am Guition bis 75 ms beim Fensterwechsel).
+    pub(crate) fn rahmen_frisch(&mut self, s: usize) {
+        if self.rahmen_abgeben(s) {
+            return;
+        }
+        let davor = self.umriss_gezeichnet(s);
+        self.kopf_neu(s);
+        self.rahmen_ist_neu(s, davor);
+    }
+
+    /// Den Rahmen jemandem überlassen, der ihn zeichnet, ohne die Welt zu
+    /// halten (am Waveshare 25 ms): dem Programm, wenn es wartet, sonst der
+    /// Taskleiste ([`rahmen_ausstehende`]). false: Sein Bild liegt gepackt,
+    /// oder es gibt keine.
+    fn rahmen_abgeben(&mut self, s: usize) -> bool {
+        let Some(fz) = self.slots.get_mut(s).and_then(|f| f.as_mut()) else { return false };
+        let Some(f) = fz.fenster.as_mut().filter(|f| matches!(f.stil, 3 | 4) && !f.abgelegt()) else { return false };
+        if !fz.wartet {
+            let stelle = self.rahmen_liste.iter_mut().find(|p| p.is_none_or(|p| p == s)).filter(|_| self.listen_beobachter.is_some());
+            let Some(p) = stelle else { return false };
+            *p = Some(s);
+        }
+        f.ungefaehr = false;
+        f.rahmen_offen = true;
+        WECKER.notify_all();
+        true
+    }
+
+    /// Soll das Programm in Slot `s` seinen Rahmen jetzt zeichnen?
+    pub(crate) fn rahmen_faellig(&self, s: usize) -> bool {
+        self.slots.get(s).and_then(|f| f.as_ref()).and_then(|f| f.fenster.as_ref()).is_some_and(|f| f.rahmen_offen && !f.abgelegt())
+    }
+
+    /// Umriss, für den der Rahmen zuletzt gezeichnet wurde.
+    fn umriss_gezeichnet(&self, s: usize) -> Option<Umriss> {
+        self.slots.get(s)?.as_ref()?.fenster.as_ref().map(|f| f.umriss_rahmen)
+    }
+
+    /// Der Rahmen steht neu im Bild des Fensters; `davor` = sein Umriss bisher.
+    fn rahmen_ist_neu(&mut self, s: usize, davor: Option<Umriss>) {
+        if davor != self.umriss_gezeichnet(s) || self.einblenden_versetzt(s) {
+            return self.markiere_fenster(s);
+        }
+        if !self.noch_unsichtbar(s) {
+            self.rahmen_markieren(s, 4);
+            // (sein Schatten wird kräftiger oder schwächer)
+            let spur = self.spur(s);
+            self.spur_markieren(spur, true);
+        }
+    }
+
+    /// Die ersten `n` Teile des Rahmens ([`rahmen_teile`]) sind neu.
+    pub(crate) fn rahmen_markieren(&mut self, s: usize, n: usize) {
+        let unsichtbar = self.noch_unsichtbar(s);
+        if !unsichtbar && self.einblenden_versetzt(s) {
+            return self.markiere_fenster(s);
+        }
+        let hoehe = self.skin.hoehe;
+        let Some(f) = self.slots.get(s).and_then(|f| f.as_ref()).and_then(|f| f.fenster.as_ref()).filter(|f| !f.minimiert && matches!(f.stil, 3 | 4)) else { return };
+        let (fx, fy, teile) = (f.x, f.y, rahmen_teile(f.w, f.h, hoehe.min(f.h)));
+        for (x, y, w, h) in teile.into_iter().take(n) {
+            let teil = Clip { x0: x, y0: y, x1: x + w, y1: y + h };
+            if unsichtbar {
+                self.abgang_auch(s, teil);
+            } else {
+                self.markiere(teil.verschoben(fx, fy));
+            }
+        }
+    }
+
+    /// Was das Fenster in Slot `s` auf dem Schirm hinterlässt, bevor es geht.
+    pub(crate) fn spur(&self, s: usize) -> Spur {
+        let nie = self.einblenden_wartet(s);
+        Spur { huelle: if nie { crate::grafik::LEER } else { self.fenster_schmutz(s) }, kasten: self.fenster_rechteck(s), umriss: self.umriss_von(s) }
+    }
+
+    /// Es ist weg. `steht` = sein altes Bild steht noch genauso da
+    /// ([`Welt::abgang_schliessen`]): Dann fehlt nur sein Schatten.
+    pub(crate) fn spur_markieren(&mut self, Spur { huelle: h, kasten: k, umriss: u }: Spur, steht: bool) {
+        if !steht {
+            return self.markiere(h);
+        }
+        // (minimiert: Da ist nichts, und mit seiner Lage lässt sich nicht rechnen)
+        if u == Umriss::default() || k.leer() {
+            return;
+        }
+        // ringsum, und in den Ecken, wo er durchscheint
+        let l = u.luft + 1;
+        let (oben, unten) = (k.y0 + l, k.y1 - l);
+        self.markiere(Clip { y1: oben, ..h });
+        self.markiere(Clip { y0: unten, ..h });
+        self.markiere(Clip { x1: k.x0 + l, y0: oben, y1: unten, ..h });
+        self.markiere(Clip { x0: k.x1 - l, y0: oben, y1: unten, ..h });
+        self.ecken_markieren(k, u, l);
+    }
+
+    fn umriss_von(&self, s: usize) -> Umriss {
+        self.slots.get(s).and_then(|f| f.as_ref()).and_then(|f| f.fenster.as_ref()).map_or(Umriss::default(), |f| f.umriss(self.w))
+    }
+
+    /// Die Rundungen des Umrisses `u` am Kasten `k` sind neu, ohne die
+    /// ersten `ab` Zeilen am Rand.
+    fn ecken_markieren(&mut self, k: Clip, u: Umriss, ab: i32) {
+        if u == Umriss::default() || k.leer() {
+            return;
+        }
+        let e = u.luft + u.ecken.max() + 1;
+        for (y0, y1) in [(k.y0 + ab, k.y0 + e), (k.y1 - e, k.y1 - ab)] {
+            self.markiere(Clip { x0: k.x0, y0, x1: k.x0 + e, y1 });
+            self.markiere(Clip { x0: k.x1 - e, y0, x1: k.x1, y1 });
+        }
     }
 
     /// Geänderte Bereiche abholen (und vergessen).
     pub fn schmutz_holen(&mut self) -> Vec<Clip> {
-        std::mem::take(&mut self.schmutz)
+        let mut s = std::mem::take(&mut self.schmutz);
+        s.extend(self.rolle_gerollt_ganz());
+        s.extend(self.blatt_gewandert_ganz());
+        s
     }
 
     pub fn slot_von(&self, tid: u32) -> Option<usize> {
@@ -1549,12 +2506,22 @@ impl Welt {
             .or_else(|| self.stapel.iter().rev().copied().find(|&s| sichtbar(s, false)))
     }
 
+    /// Hat ein Textfeld den Fokus, das der Nutzer vor sich hat? Kommt ein
+    /// anderes gewöhnliches Fenster nach vorn, ruht es (die Tastatur geht weg
+    /// und das Fenster senkt sich), bis seines zurückkehrt.
+    pub(crate) fn textfeld_vorn(&self) -> bool {
+        let Some(tid) = self.textfokus else { return false };
+        let Some(s) = self.slot_von(tid) else { return true };
+        let gewoehnlich = |s: usize| self.slots[s].as_ref().and_then(|f| f.fenster.as_ref()).is_some_and(|f| !f.minimiert && f.ebene == 0);
+        self.ebene_von(s) != 0 || self.stapel.iter().rev().copied().find(|&s| gewoehnlich(s)) == Some(s)
+    }
+
     pub(crate) fn ebene_von(&self, s: usize) -> i32 {
         self.slots[s].as_ref().and_then(|f| f.fenster.as_ref()).map_or(0, |f| f.ebene)
     }
 
     /// Fenster in Slot `s` an die richtige Stelle seiner Ebene (oben in ihr).
-    fn einreihen(&mut self, s: usize) {
+    pub(crate) fn einreihen(&mut self, s: usize) {
         self.stapel.retain(|&x| x != s);
         let e = self.ebene_von(s);
         // Die Taskleiste liegt in ihrer Ebene immer unten: ein Tipp auf sie
@@ -1565,11 +2532,17 @@ impl Welt {
         self.stapel.insert(pos, s);
     }
 
-    /// Funktion 18.25.2: Ebene setzen.
+    /// Funktion 18.25.2: Ebene setzen; ohne Fenster für das nächste. (Entstünde
+    /// ein Menü als gewöhnliches Fenster, verlöre das vordere Fenster kurz den
+    /// Fokus: Sein Rahmen und das Menü selbst würden zweimal gezeichnet.)
     pub fn ebene_setzen(&mut self, s: usize, ebene: i32) -> bool {
         let alt_aktiv = self.aktiv();
         let alt_position = self.stapel.iter().position(|&slot| slot == s);
-        let Some(f) = self.slots.get_mut(s).and_then(|f| f.as_mut()).and_then(|f| f.fenster.as_mut()) else { return false };
+        let Some(fz) = self.slots.get_mut(s).and_then(|f| f.as_mut()) else { return false };
+        let Some(f) = fz.fenster.as_mut() else {
+            fz.ebene_vorab = ebene.clamp(-2, 2);
+            return true;
+        };
         // −2 Desktop, 0 normal, 1 oben (Taskleiste, Tastatur), 2 Sperre
         let alt = f.ebene;
         let alt_ebene = alt;
@@ -1589,8 +2562,7 @@ impl Welt {
         let neu_aktiv = self.aktiv();
         if alt_aktiv != neu_aktiv {
             for a in [alt_aktiv, neu_aktiv].into_iter().flatten() {
-                self.kopf_neu(a);
-                self.markiere_fenster(a);
+                self.rahmen_frisch(a);
             }
         }
         if alt_ebene != self.ebene_von(s) || alt_position != self.stapel.iter().position(|&slot| slot == s) {
@@ -1607,26 +2579,47 @@ impl Welt {
             maske: 7,
             redraw: true,
             tasten: VecDeque::new(),
+            tasten_uebersehen: 0,
             gedrueckte_knoepfe: VecDeque::new(),
             neuzeichnen_seit: None,
             direkt_redraw: DirektRedraw::default(),
             zurueck: 0,
             innenrand: (0, 0, 0, 0),
             rueckfrage: false,
+            ebene_vorab: 0,
+            verborgen_vorab: false,
+            entbehrlich: false,
             klappe: false,
             zu_ab: None,
             finger_selbst: false,
             finger: VecDeque::new(),
+            finger_offen: false,
             geboren: MESSEN.load(core::sync::atomic::Ordering::Relaxed).then(crate::zeit::nanos),
             teilweise: false,
+            innen: false,
+            bild_gesehen: 0,
             gehalten_seit: None,
+            ungezeigt: false,
             rollt: (false, false),
             schwung: false,
             knopf_um: None,
             uebergang: 0,
+            abgang_offen: None,
+            grund_seit: None,
+            tipp_offen: None,
+            voraus: None,
+            stuecke: Default::default(),
+            blatt: None,
+            blaettern: 0,
+            blatt_gesucht: None,
+            inhalt: None,
+            vorrat_umsonst: 0,
+            startet: false,
             maus_ev: false,
             maus_ereignisse: 0,
-            druck_lage: None,
+            druck_lagen: [None; 4],
+            druck_gemeldet: 0,
+            hat_druck: false,
             hg_ev: false,
             ipc_ev: false,
             netz_ev: false,
@@ -1634,6 +2627,10 @@ impl Welt {
             scroll: (0, 0),
             scroll_px: (0, 0),
             px_rollen: false,
+            sichten: Vec::new(),
+            ecken: Default::default(),
+            lage_offen: None,
+            schau: None,
             wisch_nr: 0,
             zoom: (1000, 0, 0),
             wartet: false,
@@ -1648,6 +2645,7 @@ impl Welt {
 
     pub fn faden_weg(&mut self, tid: u32) {
         crate::glas::faden_weg(tid);
+        crate::vorrat::faden_weg(tid);
         self.fokus_weg(tid);
         if let Some(einzelbild) = self.einzelbild.as_mut()
             && einzelbild.besitzer == Some(tid)
@@ -1658,11 +2656,13 @@ impl Welt {
             let alt_aktiv = self.aktiv();
             let alt = self.fenster_rechteck(s);
             self.markiere_fenster(s);
+            self.rolle_abbrechen(s);
+            self.leuchten_ende(s);
+            let spur = self.spur(s);
             let faden = self.slots[s].take();
             let hatte_fenster = faden.as_ref().is_some_and(|f| f.fenster.is_some());
-            if let Some((name, f)) = faden.and_then(|f| f.fenster.map(|w| (f.name, w))) {
-                self.abgang_schliessen(s, &name, f);
-            }
+            let steht = faden.and_then(|f| f.fenster.map(|w| (f.name, w))).is_some_and(|(name, f)| self.abgang_schliessen(s, &name, f));
+            self.spur_markieren(spur, steht);
             if self.listen_beobachter == Some(tid) {
                 self.listen_beobachter = None;
             }
@@ -1685,12 +2685,34 @@ impl Welt {
         let alt_aktiv = self.aktiv();
         let alt = self.fenster_rechteck(s);
         self.markiere_fenster(s);
-        if let Some((name, f)) = self.slots[s].as_mut().and_then(|f| Some((f.name.clone(), f.fenster.take()?))) {
-            self.abgang_schliessen(s, &name, f);
-        }
+        self.rolle_abbrechen(s);
+        self.leuchten_ende(s);
+        let spur = self.spur(s);
+        let steht = self.slots[s].as_mut().and_then(|f| Some((f.name.clone(), f.fenster.take()?))).is_some_and(|(name, f)| self.abgang_schliessen(s, &name, f));
+        self.spur_markieren(spur, steht);
         let beobachter = self.listen_beobachter == Some(tid);
         self.nach_fenster_weg(s, !beobachter, alt_aktiv);
         self.direkt_beschaedigt(alt);
+    }
+
+    /// Das Fenster in Slot `s` geht in die Taskleiste; `kopie` = sein Bild,
+    /// wenn es jemand schon kopiert hat.
+    pub(crate) fn minimieren(&mut self, s: usize, kopie: Option<Puffer>) {
+        self.rolle_abbrechen(s);
+        self.leuchten_ende(s);
+        let spur = self.spur(s);
+        let steht = self.abgang_minimieren(s, kopie);
+        if self.aktiv() == Some(s) {
+            self.tastatur_ruht();
+        }
+        if let Some(f) = self.slots[s].as_mut() {
+            // Das Programm bleibt trotz Kreuz in der Leiste (laufender Timer)
+            f.zu_ab = None;
+            if let Some(f) = f.fenster.as_mut() {
+                f.minimiert = true;
+            }
+        }
+        self.spur_markieren(spur, steht);
     }
 
     /// Zeiger (Touchpad) und Textfokus eines Fadens freigeben.
@@ -1711,8 +2733,9 @@ impl Welt {
         }
     }
 
-    /// Nach dem Entfernen des Fensters in Slot `s`: Stapel, Taskleiste,
-    /// gehaltener Druck, neues aktives Fenster.
+    /// Nach dem Entfernen des Fensters in Slot `s`: Karten der App-Übersicht
+    /// (sonst stünden sie über dem nächsten Fenster in diesem Slot), Stapel,
+    /// Taskleiste, gehaltener Druck, neues aktives Fenster.
     fn nach_fenster_weg(&mut self, s: usize, liste_melden: bool, alt_aktiv: Option<usize>) {
         if let Some(faden) = self.slots.get_mut(s).and_then(Option::as_mut) {
             faden.direkt_redraw.grenze_setzen(0);
@@ -1723,6 +2746,7 @@ impl Welt {
         {
             einzelbild.besitzer = None;
         }
+        self.karten_ohne(s);
         self.stapel.retain(|&x| x != s);
         if liste_melden {
             self.liste_geaendert();
@@ -1737,6 +2761,19 @@ impl Welt {
             self.markiere_fenster(n);
             self.direkt_beschaedigt(self.fenster_rechteck(n));
         }
+        if alt_aktiv == Some(s) {
+            self.tastatur_ruht();
+            if let Some(n) = self.aktiv() {
+                self.rahmen_frisch(n);
+            }
+        }
+    }
+
+    /// Eine von Hand geöffnete Tastatur galt dem Fenster davor.
+    fn tastatur_ruht(&mut self) {
+        if self.tastatur_manuell == Some(true) && !crate::thema::oldschool() {
+            self.tastatur_manuell = None;
+        }
     }
 
     /// Fenster nach oben holen (innerhalb seiner Ebene) und – bei Ebene 0 –
@@ -1747,7 +2784,9 @@ impl Welt {
 
     /// `zeichnen` = Rahmen und Kopf von `s` neu zeichnen; nicht nötig bei
     /// einem neuen Fenster, das gleich ganz gezeichnet wird.
-    pub fn aktivieren_mit(&mut self, s: usize, zeichnen: bool) {
+    /// Ohne `zeichnen` bleibt auch der Rahmen des bisher aktiven Fensters offen
+    /// (sein Slot): [`rahmen_nachziehen`], wenn die Welt wieder frei ist.
+    pub fn aktivieren_mit(&mut self, s: usize, zeichnen: bool) -> Option<usize> {
         let alt = self.aktiv();
         let vorher = self.stapel.iter().position(|&x| x == s);
         // Wiederhergestellt (war minimiert): immer neu zusammensetzen – auch
@@ -1774,23 +2813,38 @@ impl Welt {
                 self.markiere_fenster(a);
                 self.direkt_beschaedigt(self.fenster_rechteck(a));
             }
+            self.tastatur_ruht();
+        }
+        let mut offen = None;
+        if alt != neu
+            && let Some(a) = alt
+        {
+            if zeichnen {
+                self.rahmen_frisch(a);
+            } else if let Some(f) = self.slots[a].as_mut().and_then(|f| f.fenster.as_mut()).filter(|f| matches!(f.stil, 3 | 4)) {
+                f.rahmen_offen = true;
+                offen = alt;
+            }
         }
         if war_minimiert {
             self.einblenden_beginnen(s, crate::zeit::nanos());
         }
-        if !war_oben || alt != neu || war_minimiert {
-            if zeichnen {
+        if !war_oben || war_minimiert || !zeichnen {
+            if zeichnen && !self.rahmen_abgeben(s) {
                 self.kopf_neu(s);
             }
             self.markiere_fenster(s);
             self.direkt_beschaedigt(self.fenster_rechteck(s));
+        } else if alt != neu {
+            self.rahmen_frisch(s);
         }
+        offen
     }
 
     /// Z116: Offene Rückfrage des Programms, dem das Fenster in Slot `s`
     /// gehört (None: keine, oder `s` ist selbst eine; Stil „KolibriOS“ wie dort).
     /// Ein Menü über der Frage gehört zu ihr: „Einfügen“ in ihrem Textfeld.
-    fn frage_vor(&self, s: usize) -> Option<usize> {
+    pub(crate) fn frage_vor(&self, s: usize) -> Option<usize> {
         let f = self.slots.get(s)?.as_ref().filter(|f| !f.rueckfrage && !crate::thema::oldschool())?;
         let i = self.stapel.iter().rposition(|&i| i != s && self.slots.get(i).and_then(|g| g.as_ref()).is_some_and(|g| g.pid == f.pid && g.rueckfrage && g.fenster.is_some()))?;
         (!f.klappe || !self.stapel[i..].contains(&s)).then_some(self.stapel[i])
@@ -1822,7 +2876,7 @@ impl Welt {
             return;
         }
         // (zu sehen ist erst etwas, wenn es beginnt: `einblenden_takt`)
-        self.einblenden = Some(Einblenden { slot: s, angelegt: jetzt, seit: None, anteil: 0, stufen: 0 });
+        self.einblenden = Some(Einblenden { slot: s, angelegt: jetzt, seit: None, deckung: Deckung::Gleich(0), stufen: 0, dauer: EINBLENDEN_NS });
     }
 
     /// Erscheint das Fenster in Slot `s` gerade?
@@ -1830,49 +2884,84 @@ impl Welt {
         self.einblenden.is_some_and(|e| e.slot == s)
     }
 
-    /// Wartet das Fenster in Slot `s` noch darauf, zu erscheinen?
-    pub(crate) fn noch_unsichtbar(&self, s: usize) -> bool {
+    /// Steht es dabei noch nicht an seinem Platz? Ein grosses, über das eine
+    /// Kante läuft, tut das von Anfang an.
+    fn einblenden_versetzt(&self, s: usize) -> bool {
+        self.einblenden.is_some_and(|e| e.slot == s && matches!(e.deckung, Deckung::Gleich(_)))
+    }
+
+    /// Soll es gleich erscheinen, ist aber noch nirgends zu sehen?
+    pub(crate) fn einblenden_wartet(&self, s: usize) -> bool {
         self.einblenden.is_some_and(|e| e.slot == s && e.seit.is_none())
     }
 
-    fn einblenden_ende(&mut self) {
-        self.einblenden_markieren();
-        self.einblenden = None;
+    /// Wo das Fenster in Slot `s` noch steht, während es erscheint und dabei
+    /// aufsteigt: ein Stück unter seinem Rechteck.
+    pub(crate) fn einblenden_unten(&self, s: usize) -> Clip {
+        if self.einblenden_laeuft(s) { self.fenster_rechteck(s).verschoben(0, EINBLENDEN_WEG) } else { Clip { x0: 0, y0: 0, x1: 0, y1: 0 } }
     }
 
-    fn einblenden_markieren(&mut self) {
-        if let Some(e) = self.einblenden
-            && self.slots.get(e.slot).and_then(|f| f.as_ref()).is_some_and(|f| f.fenster.is_some())
-        {
+    /// Wartet das Fenster in Slot `s` noch darauf, zu erscheinen, oder steht
+    /// sein altes Bild noch ganz davor?
+    pub(crate) fn noch_unsichtbar(&self, s: usize) -> bool {
+        self.einblenden_wartet(s) || self.altes_bild_davor(s)
+    }
+
+    fn einblenden_ende(&mut self) {
+        if let Some(e) = self.einblenden.take() {
+            self.einblenden_markieren(e, |r| e.deckung.rest(r));
+        }
+    }
+
+    /// Der Teil des erscheinenden Fensters, der neu zu zeichnen ist.
+    fn einblenden_markieren(&mut self, e: Einblenden, teil: impl Fn(Clip) -> Clip) {
+        if self.slots.get(e.slot).and_then(|f| f.as_ref()).is_some_and(|f| f.fenster.is_some()) {
             let mut r = self.fenster_huelle(e.slot);
-            r.y1 += EINBLENDEN_WEG;
-            self.markiere(r);
+            if matches!(e.deckung, Deckung::Gleich(_)) {
+                r.y1 += EINBLENDEN_WEG;
+            }
+            self.markiere(teil(r));
         }
     }
 
     /// Z81: Einblenden weiterführen (vor jedem Bild).
     pub fn einblenden_takt(&mut self, jetzt: u64) {
-        let Some(e) = self.einblenden else { return };
+        let Some(mut e) = self.einblenden else { return };
         let Some(fz) = self.slots.get(e.slot).and_then(|f| f.as_ref()).filter(|f| f.fenster.is_some()) else {
             self.einblenden = None;
             return;
         };
-        let seit = match e.seit {
-            Some(t) => t,
-            None if fz.neuzeichnen_seit.is_some() && jetzt.saturating_sub(e.angelegt) < EINBLENDEN_WARTEN_NS => return,
-            None => jetzt,
-        };
-        let t = jetzt.saturating_sub(seit);
-        if t >= EINBLENDEN_NS {
-            EINBLENDEN_MESSUNG.store(e.stufen << 16 | (t / 1_000_000).min(0xFFFF) as u32, core::sync::atomic::Ordering::Relaxed);
+        if e.seit.is_none() && fz.neuzeichnen_seit.is_some() && jetzt.saturating_sub(e.angelegt) < EINBLENDEN_WARTEN_NS {
+            if self.leeres_bild(e.slot).is_none_or(|l| jetzt < l.1) {
+                return;
+            }
+            // Der Inhalt braucht noch: Das leere Fenster geht voraus
+            e.dauer = EINBLENDEN_LEER_NS;
+            crate::startbild::GEZEIGT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        let huelle = self.fenster_huelle(e.slot);
+        let gross = Deckung::gross(huelle);
+        // (die erste Stufe einer laufenden Kante zeigt sonst noch nichts)
+        let mut seit = e.seit.unwrap_or_else(|| Uhr::neu(jetzt, if gross { crate::blende::VORSPRUNG_NS } else { 0 }));
+        let t = seit.weiter(jetzt);
+        let dauer = Deckung::dauer(huelle, e.dauer);
+        if t >= dauer {
+            EINBLENDEN_MESSUNG.store(e.stufen << 16 | seit.dauer(), core::sync::atomic::Ordering::Relaxed);
             return self.einblenden_ende();
         }
-        // schnell anfangen, sanft ankommen
-        let rest = ((EINBLENDEN_NS - t) * 1000 / EINBLENDEN_NS) as i32;
-        let anteil = crate::abgang::stufe((32 - 24 * rest / 1000 * rest / 1000).clamp(8, 31), self.fenster_huelle(e.slot));
-        if e.seit.is_none() || anteil != e.anteil {
-            self.einblenden = Some(Einblenden { seit: Some(seit), anteil, stufen: e.stufen + 1, ..e });
-            self.einblenden_markieren();
+        let deckung = if gross {
+            Deckung::kante(huelle, Richtung::Runter, t, dauer, false)
+        } else {
+            // schnell anfangen, sanft ankommen
+            let rest = ((dauer - t) * 1000 / dauer) as i32;
+            Deckung::Gleich(crate::abgang::stufe((32 - 24 * rest / 1000 * rest / 1000).clamp(8, 31), huelle))
+        };
+        if e.seit.is_none() || deckung != e.deckung {
+            let neu = Einblenden { seit: Some(seit), deckung, stufen: e.stufen + 1, ..e };
+            self.einblenden = Some(neu);
+            self.einblenden_markieren(neu, |r| deckung.geaendert(e.deckung, r));
+        } else {
+            self.einblenden = Some(Einblenden { seit: Some(seit), ..e });
         }
     }
 
@@ -1901,7 +2990,8 @@ impl Welt {
         if let Some(f) = self.slots[s].as_mut().and_then(|f| f.fenster.as_mut())
             && matches!(f.stil, 3 | 4)
         {
-            let frei = if let Some(mut p) = f.bild_frei() {
+            f.nachmalen_vormerken();
+            let frei = if let Some(mut p) = f.bild_frei().filter(|_| !f.abgelegt()) {
                 kopf_zeichnen(f, &mut p, &skin, aktiv, titel_farbe);
                 true
             } else {
@@ -1912,6 +3002,7 @@ impl Welt {
     }
 
     /// Rahmen und Kopf eines Skin-Fensters neu zeichnen (Programminhalt bleibt).
+    #[cfg_attr(target_os = "espidf", optimize(size))]
     pub fn rahmen_neu(&mut self, s: usize) {
         let aktiv = self.aktiv() == Some(s);
         let skin = self.skin.clone();
@@ -1921,8 +3012,13 @@ impl Welt {
             && matches!(f.stil, 3 | 4)
         {
             f.umriss_rahmen = f.umriss(w);
+            // (abgelegt: Aktiv zeichnet sein Programm gleich alles neu)
+            if aktiv {
+                f.nachmalen_vormerken();
+            }
+            f.ungefaehr = false;
             // (zeichnet sein Programm gerade, holt es den Rahmen gleich nach)
-            let frei = if let Some(mut p) = f.bild_frei() {
+            let frei = if let Some(mut p) = f.bild_frei().filter(|_| !f.abgelegt()) {
                 rahmen_zeichnen(f, &mut p, &skin, aktiv);
                 kopf_zeichnen(f, &mut p, &skin, aktiv, titel_farbe);
                 true
@@ -1931,17 +3027,23 @@ impl Welt {
             };
             f.rahmen_offen |= !frei;
         }
+        self.ecken_neu(s);
     }
 
     /// Das Programm in Slot `s` hat fertig gezeichnet: Rahmen nachholen, der
-    /// inzwischen neu sollte.
-    pub(crate) fn rahmen_nachholen(&mut self, s: usize) {
-        if let Some(f) = self.slots[s].as_mut().and_then(|f| f.fenster.as_mut())
-            && core::mem::take(&mut f.rahmen_offen)
-        {
-            self.rahmen_neu(s);
-            self.markiere_fenster(s);
+    /// inzwischen neu sollte. true: Es ist der eigene Faden, und er zeichnet
+    /// ihn, sobald die Welt frei ist ([`rahmen_nachziehen`]; spätestens, wenn
+    /// er wieder auf ein Ereignis wartet).
+    pub(crate) fn rahmen_nachholen(&mut self, s: usize) -> bool {
+        let faellig = self.rahmen_faellig(s);
+        let Some(fz) = self.slots[s].as_mut() else { return false };
+        if faellig && crate::prozess::eigene_tid() == Some(fz.tid) {
+            return true;
         }
+        if fz.fenster.as_mut().is_some_and(|f| core::mem::take(&mut f.rahmen_offen)) {
+            self.rahmen_frisch(s);
+        }
+        false
     }
 
     /// Oberstes Fenster unter (x, y).
@@ -1951,6 +3053,18 @@ impl Welt {
         })
     }
 
+    /// Kommt auf die Berührung nichts mehr? Das Programm unter dem Finger
+    /// wartet wieder auf ein Ereignis, hat keines vor sich, und nichts steht zu
+    /// zeichnen an. (Was es danach zeichnet, ist nicht die Antwort darauf.)
+    pub fn ohne_antwort(&self) -> bool {
+        self.alles_gezeigt() && self.beruehrt.and_then(|s| self.slots[s].as_ref()).is_some_and(|f| f.wartet && !f.wartet_etwas())
+    }
+
+    /// Ein Finger setzt auf.
+    pub fn aufgesetzt(&mut self, x: i32, y: i32) {
+        self.beruehrt = self.fenster_bei(x, y);
+    }
+
     /// Hintergrundbild (Funktion 15) auf Bildschirmgrösse bringen (15.3/15.9).
     pub fn hintergrund_rendern(&mut self) {
         let (bw, bh) = self.hg_groesse;
@@ -1958,11 +3072,15 @@ impl Welt {
             self.hintergrund_bild = None;
         } else {
             let (w, h) = (self.w as usize, self.h as usize);
-            let mut p = Puffer::neu(w, h, 0);
+            // (Fotos kommen in voller Auflösung an: jeder Gerätepunkt holt sich
+            // seinen eigenen Bildpunkt)
+            let mut p = Puffer::fuer_display(w, h, 0);
+            let (w, h) = (p.gw(), p.gh());
             for y in 0..h {
                 for x in 0..w {
                     let (sx, sy) = if self.hg_modus == 1 {
-                        (x as u32 % bw, y as u32 % bh)
+                        let m = p.mass;
+                        (m.logisch(x as i32) as u32 % bw, m.logisch(y as i32) as u32 % bh)
                     } else {
                         ((x as u64 * u64::from(bw) / w as u64) as u32, (y as u64 * u64::from(bh) / h as u64) as u32)
                     };
@@ -2036,142 +3154,659 @@ impl Welt {
         }
     }
 
+    /// Bilder aller Fenster, die zu sehen sind (Slot, Bild): nicht minimiert
+    /// und nicht noch unsichtbar vor dem Einblenden oder hinter dem alten Bild.
+    pub(crate) fn sichtbare_bilder(&self) -> Vec<(usize, Bild)> {
+        let bild = |&s: &usize| self.slots[s].as_ref()?.fenster.as_ref().filter(|f| !f.minimiert).map(|f| (s, f.buf.clone()));
+        let mut aus: Vec<(usize, Bild)> = self.stapel.iter().filter(|&&s| !self.noch_unsichtbar(s)).filter_map(bild).collect();
+        // (als Karte ist auch ein minimiertes zu sehen)
+        for s in self.karten_slots() {
+            if !aus.iter().any(|b| b.0 == s)
+                && let Some(f) = self.slots[s].as_ref().and_then(|f| f.fenster.as_ref())
+            {
+                aus.push((s, f.buf.clone()));
+            }
+        }
+        aus
+    }
+
     /// Nur das Rechteck `r` zusammensetzen (Dirty-Rect).
     pub fn komponieren_teil(&self, ziel: &mut Puffer, r: Clip) {
-        self.komponieren_versetzt(ziel, r, 0);
+        self.komponieren_in(&mut Zeichner::neu(ziel), r);
     }
 
     /// Bildschirmzeilen ab `y` in einen bildschirmbreiten Streifen zusammensetzen.
     pub fn komponieren_streifen(&self, ziel: &mut Puffer, y: usize) {
         assert_eq!(ziel.w, self.w as usize, "Streifenbreite");
         assert!(y <= self.h as usize && ziel.h <= self.h as usize - y, "Streifen ausserhalb des Bildschirms");
-        let y = y as i32;
-        let r = Clip { x0: 0, y0: y, x1: self.w, y1: y + ziel.h as i32 };
-        self.komponieren_versetzt(ziel, r, y);
+        let r = Clip { x0: 0, y0: y as i32, x1: self.w, y1: y as i32 + ziel.h as i32 };
+        let mut z = Zeichner::neu(ziel);
+        z.oy = -(y as i32);
+        self.komponieren_in(&mut z, r);
     }
 
-    fn komponieren_versetzt(&self, ziel: &mut Puffer, r: Clip, y_ursprung: i32) {
-        let mut z = Zeichner::neu(ziel);
-        z.clip = z.clip.schnitt(r.verschoben(0, -y_ursprung));
+    /// Dasselbe in einen Puffer, dessen Ecke am Bildschirmpunkt
+    /// (−`ox`, −`oy`) liegt.
+    pub(crate) fn komponieren_in(&self, z: &mut Zeichner<'_>, r: Clip) {
+        self.komponieren_ueber(z, r, Vorgeholt::default());
+    }
+
+    /// Dasselbe, aber ein Teil ist schon da.
+    pub(crate) fn komponieren_ueber(&self, z: &mut Zeichner<'_>, r: Clip, da: Vorgeholt<'_>) {
+        z.clip = z.clip.schnitt(Clip { x0: r.x0 + z.ox, y0: r.y0 + z.oy, x1: r.x1 + z.ox, y1: r.y1 + z.oy });
         if z.clip.leer() {
             return;
         }
-        let (x0, y0) = (z.clip.x0, z.clip.y0 + y_ursprung);
+        let (x0, y0) = (z.clip.x0 - z.ox, z.clip.y0 - z.oy);
         let (cw, ch) = (z.clip.x1 - z.clip.x0, z.clip.y1 - z.clip.y0);
-        z.oy = -y_ursprung;
-        // Fenster sind undurchsichtige Rechtecke: ab dem obersten, das das
-        // Rechteck ganz bedeckt, ist alles darunter unsichtbar (B5: beim
-        // Scrollen im Browser setzt der Compositor sonst Hintergrund, Bild
-        // und alle Fenster neu – und hält dabei die Sperre)
-        // (Z81: bei runden Ecken gilt das nur neben den Ecken)
-        let bedeckt = self.stapel.iter().rposition(|&s| {
-            self.slots[s].as_ref().and_then(|f| f.fenster.as_ref()).is_some_and(|f| {
-                let (b, h, u) = (f.w, f.h, f.umriss(self.w));
-                let r = u.luft + u.ecken.max();
-                let in_x = |r: i32| f.x + r <= x0 && f.x + b - r >= x0 + cw;
-                let in_y = |r: i32| f.y + r <= y0 && f.y + h - r >= y0 + ch;
-                !f.minimiert && self.einblenden.is_none_or(|e| e.slot != s) && in_x(u.luft) && in_y(u.luft) && (in_x(r) || in_y(r))
-            })
-        });
-        if bedeckt.is_none() {
+        let bedeckt = self.bedeckt(z.p.mass, x0, y0, cw, ch);
+        let suchen = !da.grund && !da.alles && !self.abgaenge.is_empty();
+        let deckel = da.deckel.or_else(|| if suchen { self.deckel(Clip { x0, y0, x1: x0 + cw, y1: y0 + ch }, z.p.mass, bedeckt) } else { None });
+        if bedeckt.is_none() && deckel.is_none() && !da.grund {
             z.fuellen565(x0, y0, cw, ch, zu565(self.hintergrund));
             if let Some(b) = &self.hintergrund_bild {
-                z.puffer(b, 0, 0);
+                gemessen(Anteil::Kopieren, || z.puffer(b, 0, 0));
             }
         }
-        self.stapel_zeichnen(&mut z, bedeckt.unwrap_or(0), &|_| false, self.leuchten, self.einblenden, true);
+        let da = Vorgeholt { grund: da.grund && (bedeckt.is_some() || deckel.is_some()), deckel, ..da };
+        self.stapel_zeichnen(z, deckel.map_or(bedeckt.unwrap_or(0), |d| d.ab), da, &|_| false, self.leuchten, self.einblenden, true);
         if let Some((y, weg)) = self.zurueckgeste {
-            zurueckblase_zeichnen(&mut z, y, weg);
+            zurueckblase_zeichnen(z, y, weg);
         }
         // Zeiger obenauf (nur im Touchpad-Modus sichtbar)
         if self.touchpad {
             let zb = self.zeigerbild();
             let (x0, y0) = (self.maus.x - zb.hot.0, self.maus.y - zb.hot.1);
-            for yy in 0..32 {
-                for xx in 0..32 {
-                    let p = zb.px[(yy * 32 + xx) as usize];
-                    if p >> 24 >= 128 {
-                        z.pixel(x0 + xx, y0 + yy, p & 0xFF_FFFF);
-                    }
-                }
+            if core::ptr::eq(zb, &self.pfeil) && !z.p.mass.eins() && !crate::thema::oldschool() {
+                crate::zeiger::pfeil_zeichnen(z, x0, y0);
+            } else {
+                z.punktbild(x0, y0, (32, 32), 1, &mut |j, i, aus| {
+                    let Some(zeile) = zb.px.get((j * 32 + i) as usize..) else { return false };
+                    aus.iter_mut().zip(zeile).for_each(|(p, &c)| *p = if c >> 24 >= 128 { u32::from(zu565(c)) } else { crate::grafik::DURCHSICHTIG });
+                    true
+                });
             }
         }
     }
 
+    #[cfg(not(target_os = "espidf"))]
+    pub(crate) fn beschreibung(&self) -> String {
+        let mut t = String::new();
+        for &s in self.stapel.iter().rev() {
+            let Some(fz) = self.slots[s].as_ref() else { continue };
+            let Some(f) = fz.fenster.as_ref() else { continue };
+            t += &format!("\n  {s} {} {:?} Stil {} luft {} min {} abgelegt {} unsichtbar {} fest {} Bild {:?}", fz.name, (f.x, f.y, f.w, f.h), f.stil, f.umriss(self.w).luft, f.minimiert, f.abgelegt(), self.noch_unsichtbar(s), self.fest.iter().any(|e| e.0 == s), self.bild_da(s).map(|b| (b.w, b.h, b.px.len(), b.mass)));
+        }
+        t += &format!("\n  Einblenden {:?} Karten {:?}", self.einblenden, self.karten);
+        for a in &self.abgaenge {
+            t += &format!("\n  Abgang {:?}", a.beschreibung());
+        }
+        t += &format!("\n  Rolle {:?} Blatt {:?}", self.rolle_slot(), self.blatt_sicht());
+        t
+    }
+
+    /// Stelle im Stapel des obersten Fensters, das das Rechteck ganz bedeckt.
+    fn bedeckt(&self, mass: crate::mass::Mass, x0: i32, y0: i32, cw: i32, ch: i32) -> Option<usize> {
+        // Fenster sind undurchsichtige Rechtecke: ab dem obersten, das das
+        // Rechteck ganz bedeckt, ist alles darunter unsichtbar (B5: beim
+        // Scrollen im Browser setzt der Compositor sonst Hintergrund, Bild
+        // und alle Fenster neu – und hält dabei die Sperre)
+        // (Z81: bei runden Ecken gilt das nur neben den Ecken)
+        let teil = Clip { x0, y0, x1: x0 + cw, y1: y0 + ch };
+        self.stapel.iter().rposition(|&s| {
+            self.slots[s].as_ref().and_then(|f| f.fenster.as_ref()).is_some_and(|f| {
+                !f.minimiert && self.steht(s, teil) && f.umriss(self.w).bedeckt((f.x, f.y, f.w, f.h), teil, mass)
+            })
+        })
+    }
+
+    /// Steht das Fenster in Slot `s` im Rechteck `r` schon ganz da (oder
+    /// erscheint es dort gerade erst)?
+    fn steht(&self, s: usize, r: Clip) -> bool {
+        self.einblenden.is_none_or(|e| e.slot != s || e.deckung.voll(r))
+    }
+
+    /// Das Bild, das unter dem Rechteck `r` (auf 4 Punkte ausgerichtet) ganz
+    /// allein den Grund bildet: das oberste deckende Fenster oder der
+    /// Hintergrund. None: keines (einfarbig, Rand eines Bilds). Was davon
+    /// unter der Kante eines Fensters verschwindet, fehlt darin. `rolle`: das
+    /// Bild, das ein Inhalt mitbringt, der hier rollt.
+    fn grund(&self, r: Clip, unten: Option<usize>, rolle: Option<Grund>) -> Option<Grund> {
+        let g = match unten {
+            Some(k) => {
+                let s = self.stapel[k];
+                // H6: Wo ein Inhalt rollt, liegt sein eigener Grund (oder, wo
+                // er alles deckt, gleich er selbst)
+                if let Some(b) = self.blatt_von(s).filter(|b| b.deckt(r)) {
+                    // (dasselbe, wo eine Seite am Finger wandert)
+                    b.teil(r, self.blatt_bilder(s))
+                } else if rolle.is_some() {
+                    rolle
+                } else if self.rolle_deckt(s, r) {
+                    return None;
+                } else {
+                    let f = self.slots[s].as_ref()?.fenster.as_ref()?;
+                    if self.karten_auf(s).is_some_and(|k| self.karten_decken(k, (f.x, f.y), r)) {
+                        return None;
+                    }
+                    match &f.gepackt {
+                        Some(g) => Grund::aus_gepacktem(g, f.x, f.y, r),
+                        None => Grund::von(&self.bild_von(s, f), f.x, f.y, r),
+                    }
+                }
+            }
+            None => Grund::von(self.hintergrund_bild.as_ref()?, 0, 0, r),
+        }?;
+        Some(match self.kantenfenster(r, unten) {
+            Some((_, f)) => g.ohne(f.umriss(self.w).deckt((f.x, f.y, f.w, f.h), r, crate::mass::display())),
+            None => g,
+        })
+    }
+
+    /// Zu sehen sind nur Fenster: kein Übergang, kein Zeiger.
+    pub(crate) fn nur_fenster(&self) -> bool {
+        self.abgaenge.is_empty() && self.einblenden.is_none() && self.zurueckgeste.is_none() && !self.touchpad
+    }
+
+    /// Fertige Bilder für das Rechteck `r`: sein Grund ([`Welt::grund`]) und
+    /// was darüber liegt ([`Welt::schleier`]).
+    pub(crate) fn bilder(&self, r: Clip) -> Bilder {
+        let unten = self.bedeckt(crate::mass::display(), r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
+        if let Some(d) = self.deckel(r, crate::mass::display(), unten) {
+            let schleier = if d.ganz_oben { None } else { self.schleier(r, d.darunter(), None, Some(&d)) };
+            return Bilder { grund: self.deckel_bild(&d, r), schleier, rolle: None, allein: false, karte: None, deckel: Some(d) };
+        }
+        let karte = unten.and_then(|k| self.karte_teil(self.karten_auf(self.stapel[k])?, r));
+        if let Some(t) = karte.as_ref().filter(|t| t.allein) {
+            return Bilder { grund: Some(t.grund), schleier: None, rolle: None, allein: false, karte: Some(t.nr()), deckel: None };
+        }
+        let rolle = unten.and_then(|k| self.rolle_teil(self.stapel[k], r));
+        let grund = self.grund(r, unten, rolle.as_ref().and_then(|t| Some(t.unten?.0)));
+        let schleier = self.schleier(r, unten, rolle.as_ref().and_then(|t| t.oben), None).map(|(s, q)| match s {
+            Schleier::Kante(s) if (grund.is_some() || self.liegt_gepackt(unten)) && self.direkt(r, unten, s, &q) => (Schleier::Direkt(s), q),
+            _ => (s, q),
+        });
+        // (die Kante eines Fensters darüber zeichnet notfalls die CPU)
+        let schleier = match (schleier, karte) {
+            (None | Some((Schleier::Kante(_), _)), Some(t)) => Some((Schleier::Karte(t.kurz()), t.grund)),
+            (s @ (None | Some((Schleier::Kante(_), _))), _) => {
+                let seite = unten.map(|k| self.stapel[k]).and_then(|s| self.blatt_von(s).filter(|b| b.deckt(r))?.zweite(r, self.blatt_bilder(s)));
+                seite.map(|(i, q)| (Schleier::Seite(i), q)).or(s)
+            }
+            (s, _) => s,
+        };
+        Bilder { grund, schleier, rolle: rolle.map(|t| (t.unten.map_or(Unten::Nichts, |u| u.1), t.leer)), allein: false, karte: None, deckel: None }
+    }
+
+    /// Liegt an Stelle `unten` des Stapels ein gepacktes Fenster (ohne Karten
+    /// darauf)? Dann gibt es keinen Grund für die DMA. Auspacken muss die CPU
+    /// aber nur, was neben dem Fenster darüber zu sehen ist: Die ganze Kachel
+    /// kostete am Waveshare 13 ms je Bild (Einstellungen über dem Browser).
+    fn liegt_gepackt(&self, unten: Option<usize>) -> bool {
+        let Some(s) = unten.map(|k| self.stapel[k]) else { return false };
+        let gepackt = self.slots[s].as_ref().and_then(|f| f.fenster.as_ref()).is_some_and(|f| f.gepackt.is_some());
+        gepackt && self.karten_auf(s).is_none()
+    }
+
+    /// Kann der Teil `q` des Fensters in Slot `s` gleich ins Rechteck `r`,
+    /// neben dessen Grund statt darüber? Dann ist keine Ecke darin, und der
+    /// Grund lässt genau diesen Teil frei. Was dazwischen liegt, zeichnet nur
+    /// noch daneben ([`Welt::stapel_zeichnen`]).
+    fn direkt(&self, r: Clip, unten: Option<usize>, s: usize, q: &Grund) -> bool {
+        let Some(f) = self.slots[s].as_ref().and_then(|f| f.fenster.as_ref()) else { return false };
+        let m = crate::mass::display();
+        let d = f.umriss(self.w).deckt((f.x, f.y, f.w, f.h), r, m);
+        let g = m.clip(r);
+        let (b, h) = (g.x1 - g.x0, g.y1 - g.y0);
+        let genau = (d.x0 as usize, d.y0 as usize) == q.nach && ((d.x1 - d.x0) as usize, (d.y1 - d.y0) as usize) == q.masse;
+        let (oben, seite) = (d.y0 <= 0 || d.y1 >= h, d.x0 <= 0 || d.x1 >= b);
+        let ein_streifen = d.x0 <= 0 && d.x1 >= b && oben || d.y0 <= 0 && d.y1 >= h && seite;
+        genau && ein_streifen && self.abgaenge.iter().all(|a| self.vertritt(a)) && unten.is_none_or(|k| ![self.rolle_slot(), self.blatt_sicht().map(|b| b.0)].contains(&Some(self.stapel[k])))
+    }
+
+    /// Was vom Rechteck `r` neben dem Fenster in Slot `s` liegt, wenn es dort
+    /// schon steht ([`Welt::direkt`]: ein einziger Streifen).
+    fn daneben(&self, s: usize, r: Clip) -> Clip {
+        let Some(f) = self.slots[s].as_ref().and_then(|f| f.fenster.as_ref()) else { return r };
+        let l = f.umriss(self.w).luft;
+        let k = Clip { x0: f.x + l, y0: f.y + l, x1: f.x + f.w - l, y1: f.y + f.h - l }.schnitt(r);
+        match () {
+            _ if k.leer() => r,
+            _ if k.y0 > r.y0 => Clip { y1: k.y0, ..r },
+            _ if k.y1 < r.y1 => Clip { y0: k.y1, ..r },
+            _ if k.x0 > r.x0 => Clip { x1: k.x0, ..r },
+            _ => Clip { x0: k.x1, ..r },
+        }
+    }
+
+    /// Was vom Rechteck `r` über dem Fenster an Stelle `k` des Stapels frei
+    /// bleibt: Deckt eines darüber (`deckt`: kommt es in Frage?) `r` bis an
+    /// zwei Seiten, nur der Streifen daneben. Mehr zu zeichnen schadet nicht,
+    /// das obere kommt danach. (Über die ganze Breite lassen Fenster ringsum
+    /// drei Punkte frei. Dort zeichnete jedes gepackte Fenster dahinter die
+    /// ganze Kachel, eines über das andere.)
+    fn frei(&self, k: usize, mut r: Clip, m: crate::mass::Mass, deckt: &dyn Fn(usize) -> bool) -> Clip {
+        // (krummer Massstab: nur dort schneiden, wo ein Gerätepunkt beginnt)
+        let raster = if krumm(m) { 3 } else { 0 };
+        for &s in self.stapel[k + 1..].iter().rev().filter(|s| deckt(**s)) {
+            let Some(f) = self.slots[s].as_ref().and_then(|f| f.fenster.as_ref()).filter(|f| !f.minimiert) else { continue };
+            let u = f.umriss(self.w);
+            let l = u.innen(m);
+            // (ohne die Ecken: dazwischen von oben bis unten, dann quer)
+            for (a, b) in [(l + u.ecken.max(), l), (l, l + u.ecken.max())] {
+                let i = Clip { x0: f.x + a, y0: f.y + b, x1: f.x + f.w - a, y1: f.y + f.h - b }.schnitt(r);
+                let quer = (i.x0, i.x1) == (r.x0, r.x1);
+                let hoch = (i.y0, i.y1) == (r.y0, r.y1);
+                match () {
+                    _ if i.leer() => {}
+                    _ if quer && hoch => return Clip { x1: r.x0, ..r },
+                    _ if quer && i.y1 == r.y1 => r.y1 = r.y1.min(i.y0 + raster & !raster),
+                    _ if quer && i.y0 == r.y0 => r.y0 = r.y0.max(i.y1 & !raster),
+                    _ if hoch && i.x1 == r.x1 => r.x1 = r.x1.min(i.x0 + raster & !raster),
+                    _ if hoch && i.x0 == r.x0 => r.x0 = r.x0.max(i.x1 & !raster),
+                    _ => {}
+                }
+            }
+        }
+        r
+    }
+
+    /// Den Streifen `r` (höchstens eine Kachel hoch) in Stücke von höchstens
+    /// `breit` Punkten schneiden, wie es der Speicher mag: Er liefert 128 Byte
+    /// am Stück, und eine Kachel ist genau so breit. Beginnt sie im Bild des
+    /// Fensters krumm (es wird gezogen), kostet jede Zeile zwei Zugriffe statt
+    /// einen. Im Bildspeicher ist die Stelle gleichgültig, dort liegt die
+    /// Kachel quer. Auch an den Kanten der Fenster wird geschnitten: Dann
+    /// kommt der Grund beider Seiten aus nur einem Bild.
+    pub(crate) fn schneiden(&self, r: Clip, breit: i32, aus: &mut Vec<Clip>) {
+        let m = crate::mass::display();
+        let mitte = (r.y0 + r.y1) / 2;
+        // (x0, x1, Slot) von oben nach unten: was der Streifen in der Mitte trifft
+        let mut fenster = [(0, 0, usize::MAX); 24];
+        let mut n = 0;
+        // H6: Rollt hier etwas, zählen die Kanten seiner Sicht, und seine
+        // Bilder beginnen dort an einer geraden Stelle
+        let rollt = self.laeufer().map(|l| (l, l.sicht_logisch())).filter(|(_, v)| v.y0 <= mitte && mitte < v.y1);
+        // (alte Bilder, die hier noch alles verdecken: ihre Nummer ab `ALT`)
+        const ALT: usize = 1 << 16;
+        let alte = |n: &mut usize, fenster: &mut [(i32, i32, usize); 24], ueber: Option<usize>, ganz_oben: bool| {
+            for (i, a) in self.abgaenge.iter().enumerate().rev().filter(|(_, a)| (a.ueber, a.ganz_oben()) == (ueber, ganz_oben) && !self.vertritt(a)) {
+                if let Some((a, b, _)) = a.im_streifen(r).filter(|_| *n < fenster.len()) {
+                    fenster[*n] = (a, b, ALT + i);
+                    *n += 1;
+                }
+            }
+        };
+        alte(&mut n, &mut fenster, None, true);
+        let mut offen = !self.abgaenge.is_empty();
+        for &s in self.stapel.iter().rev() {
+            if offen && self.ebene_von(s) <= 0 {
+                offen = false;
+                alte(&mut n, &mut fenster, None, false);
+            }
+            alte(&mut n, &mut fenster, Some(s), false);
+            let Some(f) = self.slots[s].as_ref().and_then(|f| f.fenster.as_ref()).filter(|f| !f.minimiert) else { continue };
+            let u = f.umriss(self.w);
+            let rand = if u == Umriss::default() { 0 } else { u.luft + 1 };
+            if n < fenster.len() && f.y + rand <= mitte && mitte < f.y + f.h - rand && self.steht(s, r) {
+                fenster[n] = (f.x + rand, f.x + f.w - rand, s);
+                n += 1;
+            }
+        }
+        // (dasselbe für zwei Seiten, die nebeneinander wandern)
+        let seiten = self.blatt_sicht().filter(|(_, v)| v.y0 <= mitte && mitte < v.y1).and_then(|(s, v)| Some((self.blatt_von(s)?, v, self.blatt_bilder(s))));
+        let mut x = r.x0;
+        while x < r.x1 {
+            let (mut ende, mut wer) = (r.x1, None);
+            for &(a, b, s) in &fenster[..n] {
+                if a <= x && x < b {
+                    (ende, wer) = (ende.min(b), Some(s));
+                    break;
+                }
+                if a > x {
+                    ende = ende.min(a);
+                }
+            }
+            let sicht = rollt.filter(|(l, v)| wer == Some(l.slot()) && x < v.x1);
+            if let Some((_, v)) = sicht {
+                ende = ende.min(if x < v.x0 { v.x0 } else { v.x1 });
+            }
+            let mut seite = None;
+            if let Some((b, v, da)) = seiten.filter(|(b, v, _)| wer == Some(b.slot) && x < v.x1) {
+                if x < v.x0 {
+                    ende = ende.min(v.x0);
+                } else {
+                    let (bis, krumm) = b.schnitt(x, r.y0, da);
+                    ende = ende.min(bis);
+                    seite = Some(krumm);
+                }
+            }
+            // Wie viele Punkte nach einer geraden Stelle beginnt das Bild?
+            let ab = |px: *const u16, gw: usize, fx: i32, fy: i32| {
+                let zeile = (m.kante(r.y0) - m.kante(fy)).max(0) as usize;
+                ((px as usize / 2 + zeile * gw) as i32 & 63) + m.kante(x) - m.kante(fx)
+            };
+            let versatz = |q: &Puffer, fx: i32, fy: i32| ab(q.px.as_ptr(), q.gw(), fx, fy);
+            // (ist es abgelegt, kommt von dort sein Hintergrundbild)
+            let gepackt = wer.and_then(|s| self.slots.get(s)?.as_ref()?.fenster.as_ref()).and_then(|f| {
+                let g = f.gepackt.as_deref()?;
+                Some(g.grund((0, 0, 1, 1)).map_or(0, |px| ab(px.as_ptr(), g.geraet().0, f.x, f.y)))
+            });
+            // (nie auf ein Bild warten, in das gerade jemand zeichnet)
+            let alt = wer.and_then(|s| self.abgaenge.get(s.checked_sub(ALT)?)?.im_streifen(r)).map(|(.., q)| q);
+            let krumm = match wer.and_then(|s| Some((self.bild_da(s)?, self.slots.get(s)?.as_ref()?.fenster.as_ref()?))) {
+                _ if alt.is_some() => alt.map_or(0, |(q, x, y)| versatz(q, x, y)),
+                _ if seite.is_some() => seite.unwrap_or(0),
+                _ if sicht.is_some_and(|(_, v)| x >= v.x0) => sicht.map_or(0, |(l, _)| l.krumm(m.kante(x), m.kante(r.y0))),
+                _ if gepackt.is_some() => gepackt.unwrap_or(0),
+                Some((q, f)) => versatz(q, f.x, f.y),
+                None => self.hintergrund_bild.as_ref().map_or(0, |b| versatz(b, 0, 0)),
+            };
+            let gerade = (128 - (krumm & 63)) * 4 / m.viertel();
+            let bis = ende.min(x + if gerade > breit { gerade - breit } else { gerade }.max(1));
+            aus.push(Clip { x0: x, x1: bis, ..r });
+            x = bis;
+        }
+    }
+
+    /// Beginnt oder endet im Streifen `r` ein Fenster?
+    pub(crate) fn kante_in(&self, r: Clip) -> bool {
+        let darin = |y: i32| r.y0 < y && y < r.y1;
+        self.slots.iter().flatten().filter_map(|f| f.fenster.as_ref()).any(|f| !f.minimiert && (darin(f.y) || darin(f.y + f.h)))
+    }
+
+    /// Wo das Rechteck `r` (höchstens eine Kachel) in zwei Stücke übereinander
+    /// zerfallen soll: an der Kante des obersten Fensters, das fast alles
+    /// davon deckt, wenn dort noch eines liegt oder erscheint. Drei Bilder
+    /// bringt die DMA keinem Stück; so genügt dem grösseren eines, und die CPU
+    /// kopiert nur im schmalen.
+    pub(crate) fn teilen(&self, r: Clip) -> Option<i32> {
+        let m = crate::mass::display();
+        let (mut n, mut wo) = (i32::from(!self.nur_fenster()), None);
+        for &s in self.stapel.iter().rev().filter(|&&s| self.steht(s, r)) {
+            let Some(f) = self.slots[s].as_ref().and_then(|f| f.fenster.as_ref()).filter(|f| !f.minimiert) else { continue };
+            let (k, u) = ((f.x, f.y, f.w, f.h), f.umriss(self.w));
+            if u.bedeckt(k, r, m) {
+                break;
+            }
+            if (Clip { x0: f.x, y0: f.y, x1: f.x + f.w, y1: f.y + f.h }).schnitt(r).leer() {
+                continue;
+            }
+            n += 1;
+            let l = u.innen(m);
+            let (oben, unten) = ((f.y + l + 3) & !3, (f.y + f.h - l) & !3);
+            let (y, teil) = if r.y0 < oben { (oben, Clip { y0: oben, ..r }) } else { (unten, Clip { y1: unten, ..r }) };
+            if wo.is_none() && 2 * (teil.y1 - teil.y0) >= r.y1 - r.y0 && u.bedeckt(k, teil, m) {
+                wo = Some(y);
+            }
+        }
+        wo.filter(|_| n > 1)
+    }
+
+    /// Das Fenster, das vom Rechteck `r` den grössten Teil deckt, aber nicht
+    /// alles, über dem an Stelle `unten` des Stapels.
+    fn kantenfenster(&self, r: Clip, unten: Option<usize>) -> Option<(usize, &Fenster)> {
+        self.stapel[unten.map_or(0, |k| k + 1)..]
+            .iter()
+            .filter(|&&s| self.steht(s, r))
+            .filter_map(|&s| Some((s, self.slots[s].as_ref()?.fenster.as_ref().filter(|f| !f.minimiert)?)))
+            .map(|(s, f)| (Clip { x0: f.x, y0: f.y, x1: f.x + f.w, y1: f.y + f.h }.schnitt(r), s, f))
+            .filter(|(t, ..)| !t.leer())
+            .max_by_key(|(t, ..)| t.flaeche())
+            .map(|(_, s, f)| (s, f))
+    }
+
+    /// Der Teil des Rechtecks `r`, den das grösste Fenster darin füllt, wenn
+    /// seine Kante hindurchläuft.
+    fn kante(&self, r: Clip, unten: Option<usize>) -> Option<(Schleier, Grund)> {
+        let m = crate::mass::display();
+        // (wo sein Inhalt rollt, braucht es sein Bild nicht)
+        let (s, f) = self.kantenfenster(r, unten).filter(|k| !self.rolle_deckt(k.0, r) && !k.1.abgelegt())?;
+        let bild = self.bild_von(s, f);
+        // krummer Massstab: Ein eckiges Fenster kann auf dem Schirm einen
+        // Punkt grösser sein als sein Bild, das ergänzt nur `Zeichner::puffer`
+        let passt = |ab: i32, n: i32, g: usize| m.kante(ab + n) - m.kante(ab) <= g as i32;
+        if f.umriss(self.w) == Umriss::default() && !(passt(f.x, bild.w as i32, bild.gw()) && passt(f.y, bild.h as i32, bild.gh())) {
+            return None;
+        }
+        // (die Luft ringsum gehört nicht dazu: Sie bleibt Hintergrund)
+        let l = f.umriss(self.w).luft;
+        let nur = Clip { x0: l, y0: l, x1: bild.w as i32 - l, y1: bild.h as i32 - l };
+        Some((Schleier::Kante(s), Grund::teil(&bild, f.x, f.y, r, Some(nur))?))
+    }
+
+    /// Das Bild, das gerade halb durchsichtig über dem Rechteck `r` oder
+    /// einem Teil davon liegt (auf 4 Punkte ausgerichtet): Fenster, das
+    /// erscheint, oder altes Bild, das verschwindet. Ohne Schleier der Teil
+    /// des Fensters, dessen Kante hindurchläuft. `rolle`: Inhalt, der hier
+    /// über seinen Grund rollt. `deckel`: altes Bild, das alles darunter
+    /// verdeckt.
+    fn schleier(&self, r: Clip, unten: Option<usize>, rolle: Option<Grund>, deckel: Option<&Deckel>) -> Option<(Schleier, Grund)> {
+        if let Some(e) = self.einblenden.filter(|e| !e.deckung.nichts(r) && !e.deckung.voll(r))
+            && let Some(f) = self.slots.get(e.slot).and_then(|f| f.as_ref()).and_then(|f| f.fenster.as_ref()).filter(|f| !f.minimiert)
+            && let y = f.y + einblenden_weg(f, e.deckung)
+            && !(Clip { x0: f.x, y0: y, x1: f.x + f.w, y1: y + f.h }).schnitt(r).leer()
+            // (liegt ein deckendes Fenster darüber, zeichnet es niemand)
+            && unten.is_none_or(|k| self.stapel.iter().position(|&s| s == e.slot).is_some_and(|p| p > k))
+        {
+            if f.abgelegt() {
+                return None;
+            }
+            let bild = self.bild_von(e.slot, f);
+            if f.umriss(self.w) == Umriss::default() && rand_ergaenzt(&bild, (f.x, y), r) {
+                return None;
+            }
+            return Some((Schleier::Fenster(e.slot), Grund::teil(&bild, f.x, y, r, None)?));
+        }
+        self.abgang_schleier(r, deckel).or(rolle.map(|q| (Schleier::Rolle, q))).or_else(|| self.kante(r, unten))
+    }
+
     /// Fenster ab Stelle `ab` des Stapels von unten nach oben zeichnen, ohne
-    /// das in Slot `ohne`; `leuchten` = Knopf unter dem Finger, `blende` =
+    /// das in Slot `ohne`; `da.grund`: Das Bild des ersten steht schon da,
+    /// `leuchten` = Knopf unter dem Finger, `blende` =
     /// Fenster, das gerade erscheint, `abgaenge`: samt den alten Bildern.
-    fn stapel_zeichnen(&self, z: &mut Zeichner<'_>, ab: usize, ohne: &dyn Fn(usize) -> bool, leuchten: Option<Leuchten>, blende: Option<Einblenden>, abgaenge: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn stapel_zeichnen(&self, z: &mut Zeichner<'_>, ab: usize, da: Vorgeholt<'_>, ohne: &dyn Fn(usize) -> bool, leuchten: Option<Leuchten>, blende: Option<Einblenden>, abgaenge: bool) {
         // geschlossene Programmfenster: unter dem ersten Dienst der oberen
         // Ebenen (Taskleiste, Tastatur)
-        let mut offen = abgaenge && !self.abgaenge.is_empty() && self.stapel.get(ab).is_none_or(|&s| self.ebene_von(s) <= 0);
-        for &s in self.stapel[ab..].iter().filter(|&&s| !ohne(s)) {
+        let hier = Clip { x0: z.clip.x0 - z.ox, y0: z.clip.y0 - z.oy, x1: z.clip.x1 - z.ox, y1: z.clip.y1 - z.oy };
+        let mut offen = abgaenge && !self.abgaenge.is_empty() && match da.deckel {
+            Some(d) if d.ueber.is_none() => !d.ganz_oben,
+            _ => self.stapel.get(ab).is_none_or(|&s| self.ebene_von(s) <= 0),
+        };
+        // Steht ein Fenster schon im Ziel, bleibt es, was darunter liegt,
+        // zeichnet nur daneben
+        let alles = z.clip;
+        let mut steht = da.schleier.and_then(|(s, _)| if let Schleier::Direkt(s) = s { Some((s, self.daneben(s, hier))) } else { None });
+        let deckt = |s: usize| !ohne(s) && blende.is_none_or(|e| e.slot != s || e.deckung.voll(hier));
+        for (k, &s) in self.stapel[ab..].iter().enumerate().filter(|(_, s)| !ohne(**s)) {
+            steht = steht.filter(|v| v.0 != s);
+            z.clip = steht.map_or(alles, |(_, r)| r.verschoben(z.ox, z.oy));
             if offen && self.ebene_von(s) > 0 {
                 offen = false;
-                self.abgaenge_zeichnen(z, None, false);
+                self.abgaenge_zeichnen(z, None, false, da);
+            }
+            if !da.alles && ![self.rolle_slot(), self.blatt_sicht().map(|b| b.0)].contains(&Some(s)) && self.karten_auf(s).is_none() {
+                z.clip = z.clip.schnitt(self.frei(ab + k, hier, z.p.mass, &deckt).verschoben(z.ox, z.oy));
             }
             if let Some(f) = self.slots[s].as_ref().and_then(|f| f.fenster.as_ref())
                 && !f.minimiert
             {
-                match blende.filter(|e| e.slot == s) {
-                    Some(e) if e.anteil == 0 => continue,
-                    Some(e) => self.fenster_blenden(z, s, f, e.anteil),
-                    None => self.fenster_einsetzen(z, s, f, f.y),
+                let blende = blende.filter(|e| e.slot == s && !e.deckung.voll(hier));
+                // H6: Wo ein Inhalt rollt, zählt nicht das Bild des Fensters
+                let rolle = self.rolle_auf(s, z).filter(|_| blende.is_none());
+                // (sein altes Bild verdeckt alles, was es hier zeigt)
+                let darunter = k == 0 && da.deckel.is_some_and(|d| d.ueber == Some(s));
+                let schon = da.grund && k == 0 && da.deckel.is_none();
+                let (eigen, leer) = da.rolle.filter(|_| k == 0).unwrap_or_default();
+                let eigen = if schon { eigen } else { Unten::Nichts };
+                let seiten = self.blatt_von(s).filter(|_| blende.is_none());
+                let nur_seiten = seiten.is_some_and(|b| b.deckt(hier));
+                let karten = self.karten_auf(s);
+                match blende {
+                    _ if darunter || rolle.is_some_and(|r| r.1) || nur_seiten || karten.is_some_and(|k| self.karten_decken(k, (f.x, f.y), hier)) => {}
+                    // Im Ziel steht nur, was in der Sicht liegt
+                    _ if eigen != Unten::Nichts => {
+                        if let Some((r, _)) = rolle {
+                            ausserhalb(z, &self.bild_von(s, f), (f.x, f.y), r.auf_schirm());
+                        }
+                    }
+                    _ if schon => {
+                        if let Some(g) = &f.gepackt {
+                            gemessen(Anteil::Auspacken, || g.darueber(z, f.x, f.y));
+                        }
+                    }
+                    Some(e) if e.deckung.nichts(hier) => continue,
+                    Some(e) if da.ist(Schleier::Fenster(s)) && f.umriss(self.w).bedeckt((f.x, f.y + einblenden_weg(f, e.deckung), f.w, f.h), hier, z.p.mass) => da.mischen(z, e.deckung),
+                    Some(e) => self.fenster_blenden(z, s, f, e.deckung, da.bild(Schleier::Fenster(s))),
+                    None => self.fenster_einsetzen(z, s, f, f.y, da.bild(Schleier::Kante(s)), da.ist(Schleier::Direkt(s)), true),
                 }
-                if let Some(l) = leuchten.filter(|l| l.slot == s) {
-                    leuchten_zeichnen(z, f, l.lage);
+                if let Some((r, _)) = rolle.filter(|_| !darunter) {
+                    let inhalt = da.bild(Schleier::Rolle).filter(|_| k == 0);
+                    gemessen(Anteil::Rollen, || r.zeichnen(z, (f.x, f.y), Geholt { unten: eigen, inhalt, leer, ins_fenster: false }));
+                }
+                if let Some(b) = seiten.filter(|_| !darunter) {
+                    let steht = match nur_seiten {
+                        true if schon => Steht::Unterlage,
+                        true => Steht::Nichts,
+                        false => Steht::Fenster,
+                    };
+                    let geholt = da.schleier.and_then(|(s, px)| if let Schleier::Seite(i) = s { Some((i, px)) } else { None });
+                    gemessen(Anteil::Rollen, || self.blatt_zeichnen(z, b, f, steht, geholt));
+                }
+                if let Some(k) = karten.filter(|_| !darunter) {
+                    let geholt = da.schleier.and_then(|(s, px)| if let Schleier::Karte(t) = s { Some((t, px)) } else { None });
+                    gemessen(Anteil::Rollen, || self.karten_zeichnen(z, k, (f.x, f.y), da.karte, geholt));
                 }
                 if abgaenge && !self.abgaenge.is_empty() {
-                    self.abgaenge_zeichnen(z, Some(s), false);
+                    self.abgaenge_zeichnen(z, Some(s), false, da);
+                }
+                if blende.is_none() {
+                    self.aufsatz_zeichnen(z, s, rolle.is_some());
+                }
+                // (klingt über dem alten wie über dem neuen Bild aus)
+                if let Some(l) = leuchten.filter(|l| l.slot == s && rolle.is_none()) {
+                    let (x, y, b, h) = l.lage;
+                    if !hier.schnitt(Clip { x0: f.x + x, y0: f.y + y, x1: f.x + x + b, y1: f.y + y + h }).leer() {
+                        leuchten_zeichnen(z, f, &l, self.slots[s].as_ref().is_some_and(|fz| fz.neuzeichnen_seit.is_none()));
+                    }
                 }
             }
         }
+        z.clip = alles;
         if offen {
-            self.abgaenge_zeichnen(z, None, false);
+            self.abgaenge_zeichnen(z, None, false, da);
         }
         if abgaenge {
-            self.abgaenge_zeichnen(z, None, true);
+            self.abgaenge_zeichnen(z, None, true, da);
         }
     }
 
-    /// Fenster `f` (Slot `s`) mit Schatten und Ecken auf Höhe `y`.
-    fn fenster_einsetzen(&self, z: &mut Zeichner<'_>, s: usize, f: &Fenster, y: i32) {
+    /// Bild des Fensters `f` in Slot `s`: schon für das ganze Bild gesperrt
+    /// ([`Welt::fest`]) oder jetzt.
+    pub(crate) fn bild_von<'a>(&'a self, s: usize, f: &'a Fenster) -> Gesperrt<'a> {
+        match self.bild_da(s) {
+            Some(p) => Gesperrt::Fest(p),
+            None => Gesperrt::Jetzt(gemessen(Anteil::WartenBild, || f.bild())),
+        }
+    }
+
+    /// Dasselbe, wenn dafür nichts zu sperren ist: Es ist schon gesperrt, oder
+    /// an der Stelle des Fensters steht noch sein altes Bild (dann stört es
+    /// nicht, dass sein Programm gerade zeichnet).
+    pub(crate) fn bild_da(&self, s: usize) -> Option<&Puffer> {
+        // SAFETY: Die Adresse gilt, solange `fest` gefüllt ist: Der Halter hat
+        // das Bild gesperrt und die Welt mit ihm (kacheln.rs).
+        let fest = self.fest.iter().find(|e| e.0 == s).map(|e| unsafe { &*(e.1 as *const Puffer) });
+        fest.or_else(|| self.altes_bild(s))
+    }
+
+    /// Fenster `f` (Slot `s`) mit Schatten und Ecken auf Höhe `y`; `da` = was
+    /// von ihm ins Ziel gehört, schon an seiner Stelle ([`Welt::kante`]);
+    /// `steht`: Es ist sogar schon im Ziel ([`Welt::direkt`]); `fest`: Es
+    /// erscheint nicht gerade, der Rahmen kommt also über seine Seite.
+    #[allow(clippy::too_many_arguments)]
+    fn fenster_einsetzen(&self, z: &mut Zeichner<'_>, s: usize, f: &Fenster, y: i32, da: Option<&[u16]>, steht: bool, fest: bool) {
         let u = f.umriss(self.w);
-        let bild = f.bild();
+        // Neben dem Fenster (nur sein Schatten) braucht es sein Bild nicht:
+        // Vielleicht zeichnet das Programm gerade hinein, dann stünde das
+        // ganze Gerät so lange still
+        let hier = Clip { x0: z.clip.x0 - z.ox, y0: z.clip.y0 - z.oy, x1: z.clip.x1 - z.ox, y1: z.clip.y1 - z.oy };
+        let darin = !hier.schnitt(Clip { x0: f.x, y0: y, x1: f.x + f.w, y1: y + f.h }).leer();
+        let bild = darin.then(|| self.bild_von(s, f));
+        let bild = bild.as_deref().map(|b| Quelle::von(b, f.gepackt.as_deref()));
         if u == Umriss::default() {
-            z.puffer(&bild, f.x, y);
+            match (bild, da) {
+                (None, _) => {}
+                _ if steht => {}
+                (Some(Quelle::Bild(b)), None) => gemessen(Anteil::Kopieren, || z.puffer(b, f.x, y)),
+                (Some(b), _) => gemessen(if da.is_some() { Anteil::Rand } else { Anteil::Auspacken }, || quelle_mischen(z, b, f.x, y, u, Deckung::Gleich(32), None, da, true)),
+            }
         } else {
-            let (b, h) = (bild.w as i32, bild.h as i32);
+            let (b, h) = (f.w, f.h);
             let staerke = crate::thema::farben().schatten;
             let staerke = if self.aktiv() == Some(s) { staerke } else { staerke / 2 };
-            z.schatten(f.x + u.luft, y + u.luft, b - 2 * u.luft, h - 2 * u.luft, 16, SCHATTEN, SCHATTEN_VERSATZ, staerke);
-            fenster_rund(z, &bild, f.x, y, u);
+            // Unten endet er vor der Taskleiste: Sie malt den Hintergrund
+            // darüber und schnitte ihn gerade ab. (In Stufen, damit nicht jeder
+            // Punkt beim Ziehen eine neue Tafel braucht)
+            let frei = self.arbeitsflaeche.3 + 1 - (f.y + h - u.luft);
+            let n = (frei * SCHATTEN / (SCHATTEN + SCHATTEN_VERSATZ)).clamp(0, SCHATTEN) / 6 * 6;
+            let r = if u.luft == 0 { ECKE_FREI } else { ECKE_BREIT };
+            // Reicht ein schwebendes Fenster bis zur Taskleiste (Uhr), bleibt
+            // seitlich ein schmaler: Weiss auf weissen Widgets hätte es sonst
+            // keinen Rand
+            let (n, tiefer) = if n == 0 && u.luft == 0 && frei >= 0 { (6, frei - 6) } else { (n, n * SCHATTEN_VERSATZ / SCHATTEN) };
+            if n > 0 {
+                gemessen(Anteil::Schatten, || z.schatten(f.x + u.luft, y + u.luft, b - 2 * u.luft, h - 2 * u.luft, r, n, tiefer, staerke));
+            }
+            if let Some(bild) = bild.filter(|_| !steht) {
+                let u = if fest { self.umriss_darunter(s, f, u) } else { u };
+                let was = match (&bild, da) {
+                    (_, Some(_)) => Anteil::Rand,
+                    (Quelle::Gepackt(_), None) => Anteil::Auspacken,
+                    (Quelle::Bild(_), None) => Anteil::Kopieren,
+                };
+                gemessen(was, || quelle_mischen(z, bild, f.x, y, u, Deckung::Gleich(32), None, da, true));
+            }
         }
     }
 
-    /// Z81: dasselbe mit `anteil`/32 Deckung über dem, was schon da steht –
-    /// in Streifen, damit wenig Untergrund gemerkt werden muss.
-    fn fenster_blenden(&self, z: &mut Zeichner<'_>, s: usize, f: &Fenster, anteil: i32) {
+    /// Z81: dasselbe zum Teil durchsichtig über dem, was schon da steht –
+    /// in Streifen, damit wenig Untergrund gemerkt werden muss. `da` = sein
+    /// Bild an der Stelle im Ziel, an die es gehört.
+    fn fenster_blenden(&self, z: &mut Zeichner<'_>, s: usize, f: &Fenster, deckung: Deckung, da: Option<&[u16]>) {
         const STREIFEN: i32 = 24;
-        // Menüs enthalten ringsum ein Stück Hintergrund: die bleiben stehen
-        let weg = if matches!(f.stil, 3 | 4) { (32 - anteil) * EINBLENDEN_WEG / 24 } else { 0 };
+        let weg = einblenden_weg(f, deckung);
         let clip = z.clip;
-        let (x0, x1) = (clip.x0.max(0) as usize, clip.x1.max(0) as usize);
-        let mut unten = vec![0u16; x1.saturating_sub(x0) * STREIFEN as usize];
+        let (m, gw) = (z.p.mass, z.p.gw());
+        let (ox, oy) = (m.kante(z.ox), m.kante(z.oy));
+        let (x0, x1) = (m.kante(clip.x0.max(0)) as usize, m.kante(clip.x1.max(0)) as usize);
+        // (im Raster der Kachel und ausgerichtet wie sie)
+        let mut unten = vec![crate::glas::NULL; (gw * m.kante(STREIFEN + 1) as usize).div_ceil(8)];
+        let unten = crate::glas::Acht::punkte_mut(&mut unten);
         let mut y = clip.y0.max(0);
         while y < clip.y1 && x0 < x1 {
             let bis = (y + STREIFEN).min(clip.y1);
-            let zeilen = || (y as usize..bis as usize).zip(0..);
+            let zeilen = || (m.kante(y) as usize..m.kante(bis) as usize).zip(0..);
             for (zy, i) in zeilen() {
-                let a = zy * z.p.w;
-                unten[i * (x1 - x0)..][..x1 - x0].copy_from_slice(&z.p.px[a + x0..a + x1]);
+                let a = zy * gw;
+                unten[i * gw + x0..i * gw + x1].copy_from_slice(&z.p.px[a + x0..a + x1]);
             }
             z.clip = Clip { y0: y, y1: bis, ..clip };
-            self.fenster_einsetzen(z, s, f, f.y + weg);
-            for (zy, i) in zeilen() {
-                let a = zy * z.p.w;
-                crate::grafik::mischen_zeile(&mut z.p.px[a + x0..a + x1], &unten[i * (x1 - x0)..], (32 - anteil) as u32);
-            }
+            self.fenster_einsetzen(z, s, f, f.y + weg, da, false, false);
+            let (y0, y1) = (m.kante(y), m.kante(bis));
+            let ziel = &mut z.p.px[y0 as usize * gw + x0..];
+            deckung.felder(Clip { x0: x0 as i32 - ox, y0: y0 - oy, x1: x1 as i32 - ox, y1: y1 - oy }, |x, (zy, schritt, n), a| {
+                let (ziel, unten) = (&mut ziel[zy * gw + x.start..], &unten[zy * gw + x0 + x.start..]);
+                if a.is_multiple_of(4) {
+                    // (dieselben Mittelwerte, wenn beide Seiten tauschen)
+                    return crate::grafik::mischen_feld(ziel, unten, schritt * gw, x.len(), n, 32 - a.min(32));
+                }
+                for i in 0..n {
+                    let ab = i * schritt * gw;
+                    crate::grafik::mischen_zeile_ueber(&mut ziel[ab..ab + x.len()], &unten[ab..], a);
+                }
+            });
             y = bis;
         }
         z.clip = clip;
@@ -2180,24 +3815,31 @@ impl Welt {
     /// Z81: Was am Bildschirmpunkt (`x`, `y`) liegt, in `ziel` zeichnen – ohne
     /// das Fenster in Slot `ohne` und ohne das Aufleuchten unter dem Finger
     /// (Untergrund für Glas: das Bild bleibt stehen, solange das Glas offen ist).
-    pub fn untergrund(&self, ziel: &mut Puffer, x: i32, y: i32, ohne: Option<usize>) {
+    /// Nur die Zeilen `von..bis` von `ziel` (auf 4 Punkte ausgerichtet).
+    pub fn untergrund(&self, ziel: &mut Puffer, x: i32, y: i32, ohne: Option<usize>, (von, bis): (i32, i32)) {
         let mut z = Zeichner::neu(ziel);
         let (w, h) = (z.p.w as i32, z.p.h as i32);
-        z.fuellen565(0, 0, w, h, zu565(self.hintergrund));
+        z.clip = z.clip.schnitt(Clip { x0: 0, y0: von, x1: w, y1: bis });
+        // (unter dem Bild nicht erst eine Farbe: am Board 10 ms für ein Menü)
+        let verdeckt = |b: &Puffer| x >= 0 && y >= 0 && x + w <= b.w as i32 && y + h <= b.h as i32;
+        if !self.hintergrund_bild.as_ref().is_some_and(|b| verdeckt(b)) {
+            z.fuellen565(0, 0, w, h, zu565(self.hintergrund));
+        }
         (z.ox, z.oy) = (-x, -y);
         if let Some(b) = &self.hintergrund_bild {
             z.puffer(b, 0, 0);
         }
         // Eine Bildschirmtastatur, die eben verschwindet, bliebe sonst im Glas
         // einer Auswahl stehen, die im selben Moment aufgeht
-        let tastatur = !self.tastatur_manuell.unwrap_or(self.textfokus.is_some());
-        let weg = |s: usize| Some(s) == ohne || tastatur && self.slots[s].as_ref().is_some_and(|f| f.name == "@tastatur");
-        self.stapel_zeichnen(&mut z, 0, &weg, None, None, false);
+        let tastatur = !self.tastatur_manuell.unwrap_or(self.textfeld_vorn());
+        // (und eine Mitteilung liegt über allem: Sie geht vor dem Glas)
+        let weg = |s: usize| Some(s) == ohne || self.slots[s].as_ref().is_some_and(|f| f.name == "@notify" || tastatur && f.name == "@tastatur");
+        self.stapel_zeichnen(&mut z, 0, Vorgeholt::default(), &weg, None, None, false);
     }
 
     /// Z100: Fenster und Knopf fürs Zurückgehen: das oberste Menü oder das
     /// aktive Programm.
-    fn zurueckziel(&self) -> Option<(usize, u32)> {
+    pub(crate) fn zurueckziel(&self) -> Option<(usize, u32)> {
         let aktiv = self.aktiv();
         let kommt_in_frage = |s: usize| aktiv == Some(s) || self.ebene_von(s) > 0;
         self.stapel.iter().rev().copied().filter(|&s| kommt_in_frage(s)).find_map(|s| {
@@ -2226,7 +3868,12 @@ impl Welt {
 
     /// Zurück, als hätte man den Knopf angetippt.
     pub fn zurueck(&mut self) {
-        let Some((s, id)) = self.zurueckziel() else { return };
+        if let Some((s, id)) = self.zurueckziel() {
+            self.zurueck_druecken(s, id);
+        }
+    }
+
+    pub(crate) fn zurueck_druecken(&mut self, s: usize, id: u32) {
         if let Some(fz) = self.slots[s].as_mut()
             && fz.gedrueckte_knoepfe.len() < KNOPF_PUFFER
         {
@@ -2244,29 +3891,61 @@ impl Welt {
         match p {
             // (nicht im Stil „KolibriOS“: dort war es nie so)
             Some((x, y)) => {
+                crate::vorrat::finger(|| {
+                    let s = self.fenster_bei(x, y)?;
+                    let fz = self.slots[s].as_ref().filter(|f| f.startet || crate::abgang::an())?;
+                    let f = fz.fenster.as_ref().filter(|f| fz.startet || matches!(f.stil, 3 | 4))?;
+                    let knopf = self.knopf_an(s, f, x - f.x, y - f.y).filter(|k| !k.system).is_some();
+                    (knopf && fz.vorrat_umsonst < crate::vorrat::UMSONST).then(|| {
+                        wecken();
+                        fz.tid
+                    })
+                });
                 let neu = self.fenster_bei(x, y).filter(|_| !crate::thema::oldschool() && self.neben_klappe(x, y).is_none()).and_then(|s| {
                     let f = self.slots[s].as_ref()?.fenster.as_ref()?;
-                    let k = knopf_bei(f, x - f.x, y - f.y)?;
-                    (!k.kein_rahmen && k.w * k.h <= LEUCHTEN_MAX).then_some(Leuchten { slot: s, lage: (k.x, k.y, k.w, k.h), bis: u64::MAX })
+                    let (slot, (lage, feld)) = (s, match self.knopf_zu_sehen(s, f, x - f.x, y - f.y, jetzt) {
+                        Some(k) => {
+                            // (ein Rand ohne Leuchten um einen Knopf, etwa um
+                            // das Feld eines Reiters: dann leuchtet der)
+                            let innen = || self.knopf_zu_sehen(s, f, x - f.x, k.y + k.h / 2, jetzt).filter(|i| i.id == k.id && !i.kein_rahmen);
+                            let k = if k.kein_rahmen { innen()? } else { k };
+                            (k.w * k.h <= LEUCHTEN_MAX).then_some(((k.x, k.y, k.w, k.h), None))?
+                        }
+                        None if self.slots[s].as_ref().is_some_and(|fz| self.noch_leer(s, fz)) => None?,
+                        None => f.tippfelder.iter().rev().find_map(|t| Some((t.bei(x - f.x, y - f.y)?, Some(t.rund))))?,
+                    });
+                    // (derselbe Knopf unter demselben Finger bleibt, wie er ist)
+                    let schon = self.leuchten.filter(|l| (l.slot, l.lage, l.los) == (slot, lage, None));
+                    Some(schon.unwrap_or_else(|| {
+                        // (das Feld eines Reiters liegt in einem Rand ohne Leuchten)
+                        let reiter = f.knoepfe.iter().any(|k| k.kein_rahmen && (k.x, k.w) == (lage.0, lage.2));
+                        let kapsel = reiter || f.bild_frei().is_some_and(|p| kapsel(&p, lage));
+                        let hell = match &f.gepackt {
+                            Some(g) => crate::dunkel::helligkeit(crate::grafik::von565(g.punkt((lage.0 + 6).clamp(0, f.w - 1), (lage.1 + lage.3 / 2).clamp(0, f.h - 1)))) > 120,
+                            None => f.bild_frei().map_or(!crate::thema::farben().dunkel, |p| heller_grund(&p, lage)),
+                        };
+                        Leuchten { slot, lage, hell, los: None, deckung: leuchten_voll(hell), feld, kapsel }
+                    }))
                 });
-                if neu.map(|l| (l.slot, l.lage)) != self.leuchten.map(|l| (l.slot, l.lage)) || neu.map(|l| l.bis) != self.leuchten.map(|l| l.bis) {
+                let wer = |l: Option<Leuchten>| l.map(|l| (l.slot, l.lage, l.los));
+                if wer(neu) != wer(self.leuchten) {
                     self.leuchten_markieren();
                     self.leuchten = neu;
                     self.leuchten_markieren();
                 }
             }
             None => {
-                if let Some(l) = self.leuchten.as_mut()
-                    && l.bis == u64::MAX
-                {
-                    l.bis = jetzt + NACHLEUCHTEN_NS;
+                if let Some(l) = self.leuchten.as_mut().filter(|l| l.los.is_none()) {
+                    l.los = Some(jetzt);
                 }
                 self.leuchten_takt(jetzt);
+                crate::vorrat::finger_weg(true);
             }
         }
     }
 
-    /// Der gedrückte Knopf gehört zu einem Bild, das gerade abtritt.
+    /// Im Fenster in Slot `s` leuchtet nichts mehr (es geht weg, oder darin
+    /// gleitet etwas).
     pub(crate) fn leuchten_ende(&mut self, s: usize) {
         if self.leuchten.is_some_and(|l| l.slot == s) {
             self.leuchten_markieren();
@@ -2274,12 +3953,28 @@ impl Welt {
         }
     }
 
-    /// Z81: Abgelaufenes Nachleuchten entfernen.
+    /// Der Finger tippt nicht mehr (er wischt, zieht oder hielt): sofort aus,
+    /// nachleuchten soll nur ein kurzer Tipp.
+    pub fn leuchten_aus(&mut self) {
+        crate::vorrat::finger_weg(false);
+        self.leuchten_markieren();
+        self.leuchten = None;
+    }
+
+    /// Z81: Den Knopf nach dem Loslassen ausklingen lassen (vor jedem Bild).
     pub fn leuchten_takt(&mut self, jetzt: u64) {
-        if self.leuchten.is_some_and(|l| jetzt >= l.bis) {
-            self.leuchten_markieren();
-            self.leuchten = None;
+        let Some(l) = self.leuchten else { return };
+        let Some(los) = l.los else { return };
+        let deckung = leuchten_rest(l.hell, jetzt.saturating_sub(los));
+        if deckung == l.deckung {
+            return;
         }
+        // (nur die erste Stufe ist eine Antwort auf eine Berührung, siehe
+        // `ANDERES`)
+        let vorher = ANDERES.load(std::sync::atomic::Ordering::Relaxed) || l.deckung == leuchten_voll(l.hell);
+        self.leuchten_markieren();
+        self.leuchten = (deckung > 0).then_some(Leuchten { deckung, ..l });
+        ANDERES.store(vorher, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn leuchten_markieren(&mut self) {
@@ -2292,8 +3987,27 @@ impl Welt {
     }
 
     /// Bildschirm zusammensetzen (ein Weg für Vollbild und Dirty-Rects).
+    /// Ist `p` so gross wie der Bildschirm?
+    pub fn passt(&self, p: &Puffer) -> bool {
+        (p.w, p.h, p.mass) == (self.w as usize, self.h as usize, crate::mass::display())
+    }
+
     pub fn komponieren(&self, ziel: &mut Puffer) {
         self.komponieren_teil(ziel, Clip { x0: 0, y0: 0, x1: self.w, y1: self.h });
+    }
+
+    /// Den Streifen des Bildschirms ab Zeile `y` zusammensetzen, so hoch wie
+    /// `ziel` (so breit wie der Bildschirm); false, wenn `ziel` nicht passt.
+    /// `y` liegt auf dem Raster, auf dem der Massstab aufgeht (4 Punkte).
+    pub fn komponieren_ab(&self, ziel: &mut Puffer, y: i32) -> bool {
+        let passt = ziel.mass == crate::mass::display() && ziel.w as i32 == self.w && y >= 0 && y % 4 == 0 && y + ziel.h as i32 <= self.h;
+        if passt {
+            let bis = y + ziel.h as i32;
+            let mut z = Zeichner::neu(ziel);
+            z.oy = -y;
+            self.komponieren_in(&mut z, Clip { x0: 0, y0: y, x1: self.w, y1: bis });
+        }
+        passt
     }
 
     // ---------------------------------------------------------- Eingabe
@@ -2348,21 +4062,15 @@ impl Welt {
                 if let Some(d) = frage {
                     self.aktivieren(d);
                 }
-                // alte Knöpfe nur während des Neuzeichnens (höchstens
-                // NEUZEICHNEN_HALTEN_NS, Review Q2: nicht für immer)
                 let jetzt = crate::zeit::nanos();
-                let zeichnet = self.slots[s]
-                    .as_ref()
-                    .and_then(|f| f.neuzeichnen_seit)
-                    .is_some_and(|t| jetzt.saturating_sub(t) < NEUZEICHNEN_HALTEN_NS);
                 if let Some(f) = self.slots[s].as_ref().and_then(|f| f.fenster.as_ref())
-                    && let Some(k) = knopf_bei(f, x - f.x, y - f.y).or_else(|| {
-                        f.knoepfe_vorher.iter().rev().filter(|_| zeichnet).find(|k| k.enthaelt(x - f.x, y - f.y))
-                    })
+                    && let Some(k) = self.knopf_zu_sehen(s, f, x - f.x, y - f.y, jetzt)
                     && (frage.is_none() || k.system)
                 {
                     self.druck = Some((s, k.id, tasten, (k.x, k.y, k.w, k.h)));
                     self.tipp_um = MESSEN.load(core::sync::atomic::Ordering::Relaxed).then_some(jetzt);
+                } else if frage.is_none() && gedrueckt & 1 != 0 {
+                    self.leer_getippt(s, (x, y), jetzt);
                 }
             }
         }
@@ -2382,18 +4090,13 @@ impl Welt {
                     let alt = self.fenster_rechteck(s);
                     // mit der Frage davor, sonst bliebe sie allein stehen
                     for s in self.frage_vor(s).into_iter().chain([s]) {
-                        self.markiere_fenster(s);
-                        self.abgang_minimieren(s);
-                        if let Some(f) = self.slots[s].as_mut().and_then(|f| f.fenster.as_mut()) {
-                            f.minimiert = true;
-                        }
+                        self.minimieren(s, None);
                     }
                     // Z19: wie Funktion 18.22 – Taskleiste sofort, Kopf des
                     // neu aktiven Fensters aktiv zeichnen
                     self.liste_geaendert();
                     if let Some(a) = self.aktiv() {
-                        self.kopf_neu(a);
-                        self.markiere_fenster(a);
+                        self.rahmen_frisch(a);
                     }
                     self.direkt_beschaedigt(alt);
                     if let Some(aktiv) = self.aktiv() {
@@ -2421,7 +4124,13 @@ impl Welt {
             // Taskleiste: nur den müssen sie erfahren. Ein Tipp auf das
             // Sperrbild oder eine Mitteilung darüber geht sie nichts an
             // (Review 22.12.: „Entsperren“ liegt über „Alle schliessen“).
-            let leiste = system.and_then(|s| self.slots[s].as_ref()).is_some_and(|f| matches!(f.name.as_str(), "@taskbar" | "@insel"));
+            let dienst = system.and_then(|s| self.slots[s].as_ref()).map_or("", |f| f.name.as_str());
+            let leiste = matches!(dienst, "@taskbar" | "@insel");
+            // Ein Kontextmenü oder Ordner schliesst dort auch, ebenso beim
+            // Tippen auf der Bildschirmtastatur: Sonst läge es über dem, was
+            // aufgeht, und die Buchstaben erschienen erst nach dem Schliessen
+            let tastatur = dienst == "@tastatur";
+            let klappt = leiste || tastatur;
             let fragen: [u32; 2] = {
                 let mut n = self.slots.iter().flatten().filter(|f| f.rueckfrage && f.fenster.is_some()).map(|f| f.pid);
                 [n.next().unwrap_or(0), n.next().unwrap_or(0)]
@@ -2440,7 +4149,11 @@ impl Welt {
                 if nur.is_some_and(|k| k != s) {
                     continue;
                 }
-                let erfaehrt = leiste && matches!(fz.name.as_str(), "@uebersicht" | "@inselkarte" | "@schnell");
+                // Ging unter dem Finger die Bildschirmtastatur auf, erfährt das
+                // Programm trotzdem, dass er weg ist: Sonst hielte sein
+                // Eingabefeld den nächsten Tipp für denselben
+                let seiner = los != 0 && core::mem::take(&mut fz.hat_druck) && tastatur;
+                let erfaehrt = seiner || klappt && fz.klappe || leiste && matches!(fz.name.as_str(), "@uebersicht" | "@inselkarte" | "@schnell" | "@menu");
                 if system.is_some_and(|sy| sy != s) && !erfaehrt && nur != Some(s) {
                     continue;
                 }
@@ -2448,11 +4161,13 @@ impl Welt {
                 let aussen = fz.maske & 0x4000_0000 != 0
                     && !fz.fenster.as_ref().is_some_and(|f| f.enthaelt(x, y));
                 if !inaktiv_sperre && !aussen {
+                    if gedrueckt != 0 {
+                        let frei = fz.druck_lagen.iter().position(Option::is_none).unwrap_or(3);
+                        fz.druck_lagen[frei] = Some((x, y, gedrueckt & 7));
+                        fz.hat_druck = true;
+                    }
                     fz.maus_ev = true;
                     fz.maus_ereignisse |= (gedrueckt & 7) << 8 | (los & 7) << 16;
-                    if gedrueckt != 0 {
-                        fz.druck_lage = Some((x, y));
-                    }
                 }
             }
         }
@@ -2477,10 +4192,23 @@ impl Welt {
     /// Liegt (x, y) in der Zeichenfläche des obersten Fensters an dieser
     /// Stelle (und nicht auf einem Knopf)?
     pub fn zeichenflaeche_bei(&self, x: i32, y: i32) -> bool {
-        let Some(f) = self.fenster_bei(x, y).and_then(|s| self.slots[s].as_ref()).and_then(|f| f.fenster.as_ref()) else { return false };
+        let Some(s) = self.fenster_bei(x, y) else { return false };
+        let Some(f) = self.slots[s].as_ref().and_then(|f| f.fenster.as_ref()) else { return false };
         let (lx, ly) = (x - f.x, y - f.y);
+        if self.rolle_knopf(s, lx, ly).is_some() {
+            // (gerollt: Dort liegt jetzt etwas anderes)
+            return false;
+        }
         let auf_knopf = f.knoepfe.iter().any(|k| lx >= k.x && ly >= k.y && lx < k.x + k.w && ly < k.y + k.h);
         !f.minimiert && !auf_knopf && [f.zeichenflaeche, f.zeichenflaeche2].into_iter().flatten().any(|(zx, zy, zw, zh)| lx >= zx && ly >= zy && lx < zx + zw && ly < zy + zh)
+    }
+
+    /// Hat das Programm den Druck auf sein Eingabefeld oder Kästchen bei
+    /// (x, y) noch nicht gesehen? Beide fragen nur, ob die Taste unten ist.
+    #[cfg_attr(target_os = "espidf", optimize(size))]
+    pub fn druck_wartet(&self, x: i32, y: i32) -> bool {
+        let Some(fz) = self.fenster_bei(x, y).and_then(|s| self.slots[s].as_ref()) else { return false };
+        fz.maus_ev && fz.maske & 32 != 0 && fz.fenster.as_ref().is_some_and(|f| f.tippfelder.iter().any(|t| t.anzahl == (1, 1) && t.bei(x - f.x, y - f.y).is_some()))
     }
 
     /// Z129: Slot des Fensters bei (x, y), wenn es die Finger selbst nimmt.
@@ -2490,6 +4218,14 @@ impl Welt {
 
     /// Z129: Finger an ein solches Fenster melden (Lage auf dem Schirm).
     pub fn finger(&mut self, s: usize, nr: usize, was: FingerArt, x: i32, y: i32) {
+        // (wie in `maus`: Wer weitertippt, will das Menü darüber nicht mehr)
+        if was == FingerArt::Auf
+            && let Some(f) = self.klappe_oben().and_then(|i| self.slots[self.stapel[i]].as_mut())
+        {
+            (self.maus.x, self.maus.y) = (x, y);
+            f.maus_ev = true;
+            f.maus_ereignisse |= 1 << 8;
+        }
         let Some(fz) = self.slots.get_mut(s).and_then(Option::as_mut).filter(|f| f.finger_selbst) else { return };
         let (x, y) = fz.fenster.as_ref().map_or((x, y), |f| (x - f.x, y - f.y));
         // eine Bewegung ersetzt die vorige desselben Fingers
@@ -2499,6 +4235,7 @@ impl Welt {
             (l.x, l.y) = (x, y);
         } else if fz.finger.len() < 64 || was == FingerArt::Zu {
             fz.finger.push_back(Finger { nr, was, x, y });
+            fz.finger_offen = true;
         }
         if was != FingerArt::Bewegt {
             BERUEHRT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -2509,32 +4246,66 @@ impl Welt {
     /// Fenster um (dx, dy) verschieben (Titelleiste ziehen). Unbewegliche
     /// und maximierte Fenster bleiben; die Titelleiste bleibt erreichbar.
     pub fn verschieben(&mut self, s: usize, dx: i32, dy: i32) {
-        let (sw, sh) = (self.w, self.h);
+        let (sw, sh, unten) = (self.w, self.h, self.arbeitsflaeche.3);
         let hoehe = self.skin.hoehe;
-        let alt = self.fenster_huelle(s);
+        let alt = self.fenster_schmutz(s);
+        // Steht statt des Fensters noch sein altes oder ein leeres Bild da,
+        // geht es mit: Das Programm malt vielleicht gerade
+        let bild = self.abgaenge.iter().position(|a| a.ueber == Some(s) && self.vertritt(a)).map(|i| (i, 0));
         let Some(f) = self.slots[s].as_mut().and_then(|f| f.fenster.as_mut()) else { return };
         if f.unbeweglich || f.vor_max.is_some() {
             return;
         }
-        f.x = f.x.saturating_add(dx).clamp(-f.w + 60, sw - 60);
+        // 60 Punkte Titel neben den Knöpfen (bis zu denen am rechten Rand
+        // liess sich ein Fenster nach links schieben und dann nicht mehr
+        // fassen) und nie hinter die Taskleiste
+        let titel = f.knoepfe.iter().filter(|k| k.system).map(|k| k.x).min().unwrap_or(f.w);
+        f.x = f.x.saturating_add(dx).max(60 - titel).min(sw - 60);
         lage_neu();
-        // Z19: `.max(0)` – ein Skin höher als der Bildschirm liess `clamp`
-        // im Kern paniken
-        f.y = f.y.saturating_add(dy).clamp(0, (sh - hoehe).max(0));
+        f.y = f.y.saturating_add(dy).min(sh.min(unten + 1) - hoehe).max(0);
+        self.gezogen = Some(Zug { slot: s, bis: crate::zeit::nanos() + ZUG_RUHE_NS, bewegt: true });
+        self.rolle_mitziehen(s);
+        self.leeres_mitnehmen(s, bild);
         self.markiere(alt);
         self.markiere_fenster(s);
         let neu = self.fenster_rechteck(s);
         if alt != neu { self.direkt_beschaedigt(alt.vereinigung(neu)); }
+        let neu = self.fenster_schmutz(s);
+        self.markiere(neu);
+    }
+
+    /// Der Finger liegt auf der Titelleiste und zieht vielleicht gleich.
+    pub fn greifen(&mut self, s: usize) {
+        let frei = |f: &Fenster| !f.unbeweglich && f.vor_max.is_none();
+        if self.slots.get(s).and_then(|f| f.as_ref()?.fenster.as_ref()).is_some_and(frei) {
+            self.gezogen = Some(Zug { slot: s, bis: crate::zeit::nanos() + ZUG_RUHE_NS, bewegt: false });
+        }
+    }
+
+    /// Der Finger hat das Fenster losgelassen. Hat er es bewegt, wartet das
+    /// Programm noch einen Augenblick: Wer nachfasst, zieht gleich weiter.
+    pub fn verschieben_ende(&mut self) {
+        const NACHFASSEN_NS: u64 = 250_000_000;
+        self.gezogen = self.gezogen.take().filter(|z| z.bewegt).map(|z| Zug { bis: z.bis.min(crate::zeit::nanos() + NACHFASSEN_NS), ..z });
+        wecken();
+    }
+
+    /// Hängt das Fenster in Slot `s` gerade am Finger? (Ruht der Finger lange
+    /// darauf, darf das Programm wieder malen.)
+    pub(crate) fn wird_gezogen(&self, s: usize) -> bool {
+        self.gezogen.as_ref().is_some_and(|z| z.slot == s && crate::zeit::nanos() < z.bis)
     }
 
     /// Maximieren bzw. wiederherstellen (Doppeltipp auf die Titelleiste).
     /// Neue Grösse → Redraw-Ereignis an das Programm.
     pub fn maximieren_umschalten(&mut self, s: usize) {
+        self.gezogen = None;
         let (l, o, r, u) = self.arbeitsflaeche;
         let direkt = self.direkt_redraw_aktiv;
         let skin = self.skin.clone();
         let titel_farbe = self.titel_farbe();
-        let alt = self.fenster_huelle(s);
+        let alt = self.fenster_schmutz(s);
+        let leer = self.leeres_bild(s);
         self.aktivieren(s);
         let Some(fz) = self.slots[s].as_mut() else { return };
         let Some(f) = fz.fenster.as_mut() else { return };
@@ -2552,7 +4323,7 @@ impl Welt {
         let buf = if direkt {
             Puffer::neu(0, 0, 0)
         } else {
-            let Some(buf) = Puffer::versuche(w as usize, h as usize, f.arbeit & 0xFF_FFFF, crate::prozess::system_frei()) else {
+            let Some(buf) = Puffer::versuche(w as usize, h as usize, f.arbeit & 0xFF_FFFF, crate::prozess::fenster_frei()) else {
                 f.vor_max = vorher;
                 return;
             };
@@ -2562,13 +4333,13 @@ impl Welt {
         f.y = y;
         f.w = w;
         f.h = h;
-        f.buf = bild_aus(buf);
-        lage_neu();
+        f.bild_setzen(buf);
         f.umriss_rahmen = f.umriss(self.w);
         if !direkt {
             fenster_zeichnen(f, &mut f.bild(), &skin, true, titel_farbe);
         }
         fz.redraw = true;
+        self.leeres_mitnehmen(s, leer);
         self.markiere(alt);
         self.markiere_fenster(s);
         self.direkt_beschaedigt(alt.vereinigung(self.fenster_rechteck(s)));
@@ -2587,6 +4358,12 @@ impl Welt {
 
     /// Rollrad/Wischen: an das aktive Fenster (Funktion 37.7).
     pub fn scroll(&mut self, dx: i32, dy: i32) {
+        // H6: Das Rad rollt das Programm selbst, vom jetzigen Stand aus
+        if dy != 0
+            && let Some(s) = self.scroll_ziel()
+        {
+            self.rolle_abbrechen(s);
+        }
         if let Some(fz) = self.scroll_ziel().and_then(|s| self.slots[s].as_mut()) {
             fz.maus_ereignisse |= if dy != 0 { 1 << 15 } else { 0 } | if dx != 0 { 1 << 23 } else { 0 };
             fz.scroll.0 += dx;
@@ -2622,16 +4399,59 @@ impl Welt {
         }
     }
 
+    /// Knopf bei (x, y) im Fenster `f` (Slot `s`), auch in einem Inhalt, der
+    /// gerade gerollt ist.
+    pub(crate) fn knopf_an(&self, s: usize, f: &Fenster, x: i32, y: i32) -> Option<Knopf> {
+        match self.rolle_knopf(s, x, y) {
+            Some(k) => k,
+            None => knopf_bei(f, x, y).cloned(),
+        }
+    }
+
+    /// Dasselbe für jemanden, der auf den Schirm schaut: Zeichnet das
+    /// Programm gerade neu (höchstens [`NEUZEICHNEN_HALTEN_NS`], Review Q2:
+    /// nicht für immer) oder steht dort noch sein altes Bild, gelten auch die
+    /// alten Knöpfe.
+    fn knopf_zu_sehen(&self, s: usize, f: &Fenster, x: i32, y: i32, jetzt: u64) -> Option<Knopf> {
+        let leer = self.slots[s].as_ref().is_some_and(|fz| self.noch_leer(s, fz));
+        // (im leeren Fenster sind es nur die der Titelleiste)
+        self.knopf_an(s, f, x, y).filter(|k| k.system || !leer).or_else(|| {
+            let seit = self.slots[s].as_ref()?.neuzeichnen_seit?;
+            let alt = jetzt.saturating_sub(seit) < NEUZEICHNEN_HALTEN_NS || self.altes_bild_davor(s);
+            if let Some((l, weg)) = self.rolle_wandert_bei(s, x, y) {
+                return crate::rollflaeche::knopf_gewandert(&f.knoepfe_vorher, l, weg, x, y).filter(|_| alt);
+            }
+            f.knoepfe_vorher.iter().rev().filter(|_| alt).find(|k| k.enthaelt(x, y)).cloned()
+        })
+    }
+
+    /// Was ein Tipp bei (x, y) träfe: Faden und Slot des Fensters, Knopf darin
+    /// (0 = keiner), dazu das aktive Fenster.
+    #[cfg_attr(target_os = "espidf", optimize(size))]
+    pub fn tippziel(&self, x: i32, y: i32) -> Tippziel {
+        let slot = self.fenster_bei(x, y);
+        let knopf = slot.and_then(|s| {
+            let f = self.slots[s].as_ref()?.fenster.as_ref()?;
+            self.knopf_zu_sehen(s, f, x - f.x, y - f.y, crate::zeit::nanos())
+        });
+        Tippziel { faden: slot.and_then(|s| self.slots[s].as_ref()).map_or(0, |f| f.tid), slot, knopf: knopf.map_or(0, |k| k.id), aktiv: self.aktiv() }
+    }
+
     /// Wem ein Wisch gilt (Slot).
     fn scroll_ziel(&self) -> Option<usize> {
-        if let Some(k) = self.neben_klappe(self.maus.x, self.maus.y) {
+        self.scroll_ziel_bei(self.maus.x, self.maus.y)
+    }
+
+    /// Dasselbe für einen Wisch, der bei (x, y) beginnt.
+    pub(crate) fn scroll_ziel_bei(&self, x: i32, y: i32) -> Option<usize> {
+        if let Some(k) = self.neben_klappe(x, y) {
             return Some(k);
         }
         // Z86: Wischen, das auf einer Leiste beginnt (Taskleiste, Glas-Insel;
         // Z110: oder auf dem Desktop), gehört ihr, wenn sie darauf hört –
         // sonst dem aktiven Fenster
         let leiste = self
-            .fenster_bei(self.maus.x, self.maus.y)
+            .fenster_bei(x, y)
             .filter(|&s| !crate::thema::oldschool() && self.ebene_von(s) != 0 && self.slots[s].as_ref().is_some_and(|f| f.maske & 32 != 0 && !f.finger_selbst));
         leiste.or_else(|| self.aktiv())
     }
@@ -2661,8 +4481,10 @@ impl Welt {
 }
 
 /// Q2.2: So lange hält der Bildschirm ein Fenster zurück, dessen Programm
-/// neu zeichnet (danach zeigt er es trotzdem).
-pub const NEUZEICHNEN_HALTEN_NS: u64 = 100_000_000;
+/// neu zeichnet (danach zeigt er es trotzdem). Reichlich: Am Waveshare braucht
+/// ein grosses Fenster bis 230 ms, unter Last mehr. Mit 100 ms war dann kurz
+/// ein halbes Bild zu sehen, etwa jede Minute die Sperre ohne Uhr.
+pub const NEUZEICHNEN_HALTEN_NS: u64 = 400_000_000;
 
 /// Zustand einer angeforderten vollständigen Neuzeichnung im Direktmodus.
 #[derive(Default)]
@@ -2788,46 +4610,213 @@ fn knopf_bei(f: &Fenster, x: i32, y: i32) -> Option<&Knopf> {
 }
 
 impl Knopf {
-    fn enthaelt(&self, x: i32, y: i32) -> bool {
+    pub(crate) fn enthaelt(&self, x: i32, y: i32) -> bool {
         x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
     }
 }
 
-/// Z81: Fensterpuffer mit seinem Umriss einsetzen: Die Ecken mischen sich mit
-/// dem, was darunter schon steht.
-fn fenster_rund(z: &mut Zeichner<'_>, buf: &Puffer, x: i32, y: i32, u: Umriss) {
-    let (l, e) = (u.luft, u.ecken);
-    let (x0, y0, w, h) = (x + l, y + l, buf.w as i32 - 2 * l, buf.h as i32 - 2 * l);
-    // je Ecke: Lage, Radius, Kante rechts?, Kante unten?
-    let ecken = [
-        (x0, y0, e.ol, false, false),
-        (x0 + w - e.or, y0, e.or, true, false),
-        (x0 + w - e.ur, y0 + h - e.ur, e.ur, true, true),
-        (x0, y0 + h - e.ul, e.ul, false, true),
-    ];
-    // Untergrund der vier Ecken merken
-    let mut unten = [[0u16; ECKE_MAX * ECKE_MAX]; 4];
-    for (u, &(ex, ey, r, ..)) in unten.iter_mut().zip(&ecken) {
-        for j in 0..r {
-            for i in 0..r {
-                u[j as usize * ECKE_MAX + i as usize] = zu565(z.lesen(ex + i, ey + j));
+/// Fensterbild `buf` ohne die Luft ringsum an (x, y), mit weichen Ecken und
+/// Deckung über dem, was da steht; `nur` = nur dieser Teil des
+/// Fensters, `da` = seine Punkte schon an ihrer Stelle im Ziel. `saum`: auch
+/// die halben Punkte der Rundungen (nicht über demselben Fenster, das sie
+/// schon gezeichnet hat – zweimal gemischt wären sie zu kräftig).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fenster_mischen(z: &mut Zeichner<'_>, buf: &Puffer, x: i32, y: i32, u: Umriss, deckung: Deckung, nur: Option<Clip>, da: Option<&[u16]>, saum: bool) {
+    quelle_mischen(z, Quelle::Bild(buf), x, y, u, deckung, nur, da, saum);
+}
+
+/// Woraus ein Fenster zu zeichnen ist: sein Bild oder, wenn es abgelegt ist,
+/// das gepackte.
+#[derive(Clone, Copy)]
+pub(crate) enum Quelle<'a> {
+    Bild(&'a Puffer),
+    Gepackt(&'a Gepackt),
+}
+
+impl<'a> Quelle<'a> {
+    /// Das Bild `b`, wenn es `gepackt` nicht gibt.
+    pub(crate) fn von(b: &'a Puffer, gepackt: Option<&'a Gepackt>) -> Quelle<'a> {
+        gepackt.map_or(Quelle::Bild(b), Quelle::Gepackt)
+    }
+
+    pub(crate) fn mass(self) -> crate::mass::Mass {
+        match self {
+            Quelle::Bild(b) => b.mass,
+            Quelle::Gepackt(g) => g.mass,
+        }
+    }
+
+    /// Breite und Höhe in logischen Punkten.
+    pub(crate) fn logisch(self) -> (i32, i32) {
+        match self {
+            Quelle::Bild(b) => (b.w as i32, b.h as i32),
+            Quelle::Gepackt(g) => (g.w as i32, g.h as i32),
+        }
+    }
+
+    /// `n` Punkte der Zeile `y` ab `x` (Gerätepunkte); ausgepackt wird in
+    /// `platz`.
+    pub(crate) fn zeile<'b>(self, y: usize, x: usize, n: usize, platz: &'b mut Vec<u16>) -> &'b [u16]
+    where
+        'a: 'b,
+    {
+        match self {
+            Quelle::Bild(b) => &b.px[y * b.gw() + x..][..n],
+            Quelle::Gepackt(g) => {
+                platz.resize(n, 0);
+                g.zeile(y, x, platz);
+                platz
             }
         }
     }
-    let clip = z.clip;
-    z.clip = clip.schnitt(Clip { x0: x0 + z.ox, y0: y0 + z.oy, x1: x0 + z.ox + w, y1: y0 + z.oy + h });
-    z.puffer(buf, x, y);
-    z.clip = clip;
-    for (u, &(ex, ey, r, rechts, tief)) in unten.iter().zip(&ecken) {
-        for j in 0..r {
-            for i in 0..r {
-                let d = crate::grafik::eckendeckung(if rechts { r - 1 - i } else { i }, if tief { r - 1 - j } else { j }, r);
-                if d < 32 {
-                    z.mischen_px(ex + i, ey + j, u[j as usize * ECKE_MAX + i as usize], d);
-                }
-            }
-        }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quelle_mischen(z: &mut Zeichner<'_>, buf: Quelle<'_>, x: i32, y: i32, u: Umriss, deckung: Deckung, nur: Option<Clip>, da: Option<&[u16]>, saum: bool) {
+    let (w, h) = match buf {
+        Quelle::Bild(b) => (b.w as i32, b.h as i32),
+        Quelle::Gepackt(g) => (g.w as i32, g.h as i32),
+    };
+    let m = buf.mass();
+    let l = u.luft;
+    // im eigenen Raster des Fensters, wie es auch sein Rahmen benutzt
+    let mut innen = m.clip(Clip { x0: l, y0: l, x1: w - l, y1: h - l });
+    if matches!(buf, Quelle::Gepackt(_)) && u == Umriss::default() {
+        // (auf dem Schirm ist es vielleicht einen Punkt grösser, siehe
+        // `Welt::kante`; den ergänzt `Gepackt::zeile`)
+        (innen.x1, innen.y1) = (m.kante(x + w) - m.kante(x), m.kante(y + h) - m.kante(y));
     }
+    let teil = nur.map_or(innen, |n| m.clip(n).schnitt(innen));
+    let e = u.ecken;
+    let e = Ecken { ol: m.laenge(e.ol), or: m.laenge(e.or), ur: m.laenge(e.ur), ul: m.laenge(e.ul) };
+    z.geraet(|g, lage| {
+        debug_assert_eq!(m, lage.mass, "Fenster in fremdem Massstab");
+        fenster_zeilen(g, buf, (lage.x(x), lage.y(y)), innen, teil, e, deckung, da, saum);
+    });
+}
+
+/// Alles in Gerätepunkten: Teil `teil` des Bilds, dessen Ursprung bei (x, y)
+/// liegt; `innen` = der Kasten mit den Ecken `e`.
+#[allow(clippy::too_many_arguments)]
+fn fenster_zeilen(z: &mut Zeichner<'_>, buf: Quelle<'_>, (x, y): (i32, i32), innen: Clip, teil: Clip, e: Ecken, deckung: Deckung, da: Option<&[u16]>, saum: bool) {
+    let s = z.sichtbar(x + teil.x0, y + teil.y0, teil.x1 - teil.x0, teil.y1 - teil.y0);
+    if s.leer() || deckung == Deckung::Gleich(0) {
+        return;
+    }
+    z.beruehrt = z.beruehrt.vereinigung(s);
+    let (w, h) = (innen.x1 - innen.x0, innen.y1 - innen.y0);
+    let (qx, qy) = (s.x0 - z.ox - x, s.y0 - z.oy - y);
+    let (n, mut platz) = ((s.x1 - s.x0) as usize, Vec::new());
+    // Spalten ab dem ersten sichtbaren Punkt, in Bildschirmzeile `sy`
+    let (sx, sy) = (s.x0 - z.ox, s.y0 - z.oy);
+    let decken = |sy: i32, von: usize, ziel: &mut [u16], quelle: &[u16]| {
+        let x0 = sx + von as i32;
+        deckung.zeile(sy, x0, x0 + ziel.len() as i32, |r, a| crate::grafik::mischen_zeile(&mut ziel[r.clone()], &quelle[r], a));
+    };
+    // (die meisten Kacheln liegen neben den Ecken: dort nur Zeilen kopieren)
+    let u0 = qx - innen.x0;
+    let neben = u0 >= e.ol.max(e.ul) && u0 + s.x1 - s.x0 <= w - e.or.max(e.ur);
+    let gerade = e.ol.max(e.or)..h - e.ul.max(e.ur);
+    let mut naechste = s.y0;
+    while naechste < s.y1 {
+        let yy = naechste;
+        let j = yy - s.y0;
+        let zeile = qy + j;
+        let v = zeile - innen.y0;
+        let ab = yy as usize * z.p.w + s.x0 as usize;
+        // Neben den Ecken und schon in derselben Kachel: am Stück
+        if let Some(da) = da.filter(|_| neben || gerade.contains(&v)) {
+            let bis = if neben { s.y1 } else { s.y1.min(yy + gerade.end - v) };
+            let w = z.p.w;
+            deckung.felder(Clip { x0: sx, y0: sy + j, x1: sx + s.x1 - s.x0, y1: sy + bis - s.y0 }, |x, (y, schritt, n), a| {
+                let ab = ab + y * w + x.start;
+                crate::grafik::mischen_feld(&mut z.p.px[ab..], &da[ab..], schritt * w, x.len(), n, a);
+            });
+            naechste = bis;
+            continue;
+        }
+        naechste += 1;
+        let ziel = &mut z.p.px[ab..][..n];
+        if let Quelle::Gepackt(g) = buf
+            && deckung == Deckung::Gleich(32)
+            && (neben || gerade.contains(&v))
+        {
+            // (gleich dorthin, wo es hingehört, wenn es geht Feld für Feld)
+            let bis = if neben { s.y1 } else { s.y1.min(yy + gerade.end - v) };
+            let w = z.p.w;
+            if g.rechteck(zeile as usize..(zeile + bis - yy) as usize, (qx as usize, n), &mut z.p.px[ab..], w) {
+                naechste = bis;
+            } else {
+                g.zeile(zeile as usize, qx as usize, &mut z.p.px[ab..][..n]);
+            }
+            continue;
+        }
+        let quelle = match da {
+            Some(da) => &da[ab..][..n],
+            None => buf.zeile(zeile as usize, qx as usize, n, &mut platz),
+        };
+        let sy = sy + j;
+        if neben || gerade.contains(&v) {
+            decken(sy, 0, ziel, quelle);
+            continue;
+        }
+        let n = quelle.len() as i32;
+        // Ecken nur in den Zeilen, in denen es welche gibt, und darin nur am
+        // Rand der Rundung; dazwischen am Stück, davor nichts
+        let dy = v.min(h - 1 - v);
+        let (rl, rr) = if v < h / 2 { (e.ol, e.or) } else { (e.ul, e.ur) };
+        let ((l0, l1), (r0, r1)) = (crate::grafik::eckensaum(dy, rl), crate::grafik::eckensaum(dy, rr));
+        let halb = w / 2;
+        let (von, bis) = (l1.min(halb), (w - r1).max(halb));
+        let spalte = |u: i32| (u - u0).clamp(0, n);
+        for i in (spalte(l0)..spalte(von)).chain(spalte(bis)..spalte(w - r0)).filter(|_| saum) {
+            let u = u0 + i;
+            let (dx, r) = if u < halb { (u, rl) } else { (w - 1 - u, rr) };
+            let p = &mut ziel[i as usize];
+            *p = crate::grafik::mischen565(*p, quelle[i as usize], deckung.bei(sx + i, sy) * crate::grafik::eckendeckung(dx, dy, r) / 32);
+        }
+        let (von, bis) = (spalte(von) as usize, spalte(bis) as usize);
+        decken(sy, von, &mut ziel[von..bis], &quelle[von..bis]);
+    }
+}
+
+/// Den offenen Rahmen des Fensters in Slot `s` zeichnen
+/// ([`Welt::aktivieren_mit`]), ohne dabei die Welt zu sperren. Malt sein
+/// Programm gerade, holt es ihn selbst nach ([`Welt::rahmen_nachholen`]).
+pub(crate) fn rahmen_nachziehen(s: usize) {
+    crate::prozess::kern_abschnitt(|| {
+        let mut g = welt();
+        let Some(w) = g.as_mut() else { return };
+        let (breite, skin, farbe, aktiv) = (w.w, w.skin.clone(), w.titel_farbe(), w.aktiv() == Some(s));
+        let davor = w.umriss_gezeichnet(s);
+        let Some(f) = w.slots.get_mut(s).and_then(|f| f.as_mut()).and_then(|f| f.fenster.as_mut()).filter(|f| f.rahmen_offen) else { return };
+        let abbild = f.abbild();
+        let Some(mut p) = abbild.bild_frei() else { return };
+        f.rahmen_offen = false;
+        f.umriss_rahmen = f.umriss(breite);
+        drop(g);
+        im_griff();
+        rahmen_zeichnen(&abbild, &mut p, &skin, aktiv);
+        kopf_zeichnen(&abbild, &mut p, &skin, aktiv, farbe);
+        drop(p);
+        let mut g = welt();
+        let Some(w) = g.as_mut() else { return };
+        if w.aktiv().is_some_and(|a| a == s) != aktiv {
+            w.rahmen_frisch(s);
+        } else {
+            w.rahmen_ist_neu(s, davor);
+            w.ecken_neu(s);
+        }
+        // (neuer Titel, während das Bild hier gesperrt war)
+        w.rahmen_nachholen(s);
+    });
+}
+
+/// Rahmen zeichnen, deren Programme gerade beschäftigt sind
+/// ([`Welt::rahmen_abgeben`]).
+pub(crate) fn rahmen_ausstehende() {
+    let liste = crate::prozess::kern_abschnitt(|| mit_welt(|w| core::mem::take(&mut w.rahmen_liste)));
+    liste.into_iter().flatten().for_each(rahmen_nachziehen);
 }
 
 /// Ab diesem Weg geht das Wischen vom Rand beim Loslassen zurück.
@@ -2853,23 +4842,46 @@ fn zurueckblase_zeichnen(z: &mut Zeichner<'_>, y: i32, weg: i32) {
     z.strich((x - 32, y), (x + 28, y + 60), 22, c);
 }
 
+/// Liegt der Knopf bei (x, y, _, h) im Bild `p` auf hellem Grund?
+fn heller_grund(p: &Puffer, (x, y, _, h): (i32, i32, i32, i32)) -> bool {
+    let (mx, my) = ((x + 6).clamp(0, p.w as i32 - 1), (y + h / 2).clamp(0, p.h as i32 - 1));
+    p.w > 0 && p.h > 0 && crate::dunkel::helligkeit(crate::grafik::von565(p.punkt(mx, my))) > 120
+}
+
+/// Ist der Knopf `l` im Bild eine Kapsel? Dann sieht seine Ecke aus wie der
+/// Grund daneben und nicht wie seine Mitte. (Eine Listenzeile hat keine eigene
+/// Fläche, da ist alles gleich.)
+fn kapsel(p: &Puffer, (x, y, w, h): (i32, i32, i32, i32)) -> bool {
+    let (d, g) = (h / 9, (p.w as i32 - 1, p.h as i32 - 1));
+    if h < 24 || w < h || x + w > g.0 || y + h > g.1 {
+        return false;
+    }
+    let bei = |x: i32, y: i32| crate::grafik::von565(p.punkt(x.max(0), y.max(0)));
+    let ecke = bei(x + d, y + d);
+    let weit = |c: u32| (0..3).map(|i| ((ecke >> (8 * i) & 255) as i32 - (c >> (8 * i) & 255) as i32).abs()).sum::<i32>();
+    weit(bei(x - 2, y + d)) + 12 < weit(bei(x + d, y + h / 2))
+}
+
 /// Z81: gedrückten Knopf hervorheben: auf hellem Grund etwas dunkler, auf
-/// dunklem heller. Nur, wenn es den Knopf noch gibt.
-fn leuchten_zeichnen(z: &mut Zeichner<'_>, f: &Fenster, (x, y, w, h): (i32, i32, i32, i32)) {
-    if !f.knoepfe.iter().any(|k| (k.x, k.y, k.w, k.h) == (x, y, w, h)) {
+/// dunklem heller. Nur, solange es den Knopf noch gibt: Auf der Seite danach
+/// läge sonst ein grauer Kasten. Nach dem Loslassen zählt das erst, wenn das
+/// Programm fertig gezeichnet hat (`steht`).
+fn leuchten_zeichnen(z: &mut Zeichner<'_>, f: &Fenster, l: &Leuchten, steht: bool) {
+    let (x, y, w, h) = l.lage;
+    let gibt_es = |v: &[Knopf]| v.iter().any(|k| (k.x, k.y, k.w, k.h) == l.lage);
+    if (steht || l.los.is_none()) && l.feld.is_none() && !gibt_es(&f.knoepfe) && !gibt_es(&f.knoepfe_vorher) {
         return;
     }
-    let grund = {
-        let p = f.bild();
-        let (mx, my) = ((x + 6).clamp(0, p.w as i32 - 1), (y + h / 2).clamp(0, p.h as i32 - 1));
-        crate::grafik::von565(p.px[my as usize * p.w + mx as usize])
-    };
-    let hell = crate::dunkel::helligkeit(grund) > 120;
-    let c = zu565(if hell { 0x000000 } else { 0xFFFFFF });
+    let c = zu565(if l.hell { 0x000000 } else { 0xFFFFFF });
     // etwa quadratische kleine Knöpfe sind rund (Schliessen, Zurück, Musik)
     let rund = (w - h).abs() <= 4 && h <= 52 && !crate::thema::oldschool();
-    let e = if rund { Ecken::rund(w.min(h) / 2) } else { knopf_ecken(h) };
-    z.rund_mit(f.x + x, f.y + y, w, h, e, if hell { 5 } else { 7 }, &|_| c);
+    let e = match l.feld {
+        Some(r) => Ecken::rund(r),
+        None if l.kapsel => Ecken::rund((h / 2).min(24)),
+        None if rund => Ecken::rund(w.min(h) / 2),
+        None => knopf_ecken(h),
+    };
+    z.rund_mit(f.x + x, f.y + y, w, h, e, l.deckung as u32, &|_| c);
 }
 
 /// Z81: Farbwelt eines Fensters: Dienste (Taskleiste, Menü, Sperre) und
@@ -2916,16 +4928,14 @@ fn heller(c: u32, d: i32) -> u32 {
 
 /// Knopf im Stil „KolibriOS“: Verlauf mit heller und dunkler Kante.
 fn knopf_alt(z: &mut Zeichner<'_>, x: i32, y: i32, w: i32, h: i32, farbe: u32) {
-    for k in 0..h {
-        let c = heller(farbe, 24 - (k * 40 / h.max(1)));
-        z.fuellen565(x, y + k, w, 1, zu565(c));
-    }
-    let hell = heller(farbe, 60);
-    let dunkel = heller(farbe, -70);
-    z.fuellen565(x, y, w, 1, zu565(hell));
-    z.fuellen565(x, y, 1, h, zu565(hell));
-    z.fuellen565(x, y + h - 1, w, 1, zu565(dunkel));
-    z.fuellen565(x + w - 1, y, 1, h, zu565(dunkel));
+    z.geraet(|g, l| {
+        let (x, y, w, h) = l.kasten(x, y, w, h);
+        for k in 0..h {
+            let c = heller(farbe, 24 - (k * 40 / h.max(1)));
+            g.fuellen565(x, y + k, w, 1, zu565(c));
+        }
+    });
+    z.rahmen((x, y, w, h), 1, heller(farbe, 60), heller(farbe, -70));
 }
 
 /// Knopf eines Programms zeichnen; `farbe` wie vom Programm angegeben. Graue
@@ -2957,7 +4967,7 @@ pub fn knopf_zeichnen(z: &mut Zeichner<'_>, x: i32, y: i32, w: i32, h: i32, farb
             grund_malen(z, (x, y, w, h), Grundart::Grund);
             if w > 240 && h <= 64 {
                 let (c, a) = f.linie;
-                z.schleier(x, y + h - 1, w, 1, c, (a / 8) as u32);
+                z.haarschleier(x, y + h - 1, w, 1, c, (a / 8) as u32);
             } else {
                 schleier(z, f.perle);
             }
@@ -2974,12 +4984,12 @@ pub fn knopf_zeichnen(z: &mut Zeichner<'_>, x: i32, y: i32, w: i32, h: i32, farb
 }
 
 /// Bitmap an (x, 0) in den Zeichner kopieren.
-fn bitmap(z: &mut Zeichner<'_>, b: &crate::skin::Bild, x: i32) {
-    for yy in 0..b.h {
-        for xx in 0..b.w {
-            z.pixel(x + xx, yy, b.px[(yy * b.w + xx) as usize]);
-        }
-    }
+fn bitmap(z: &mut Zeichner<'_>, b: &crate::skin::Bild, x: i32, fach: i32) {
+    z.punktbild(x, 0, (b.w, b.h), fach, &mut |j, i, aus| {
+        let Some(zeile) = b.px.get((j * b.w + i) as usize..) else { return false };
+        aus.iter_mut().zip(zeile).for_each(|(p, &c)| *p = u32::from(zu565(c)));
+        true
+    });
 }
 
 /// Titelleiste, dann Rand links, rechts, unten – so breit, dass die
@@ -2997,7 +5007,7 @@ fn rahmen_material(m: &crate::glas::Material, aktiv: bool) -> crate::glas::Mater
 pub fn flaeche_vorrechnen(l: (i32, i32, i32, i32), r: i32, m: &crate::glas::Material) {
     let Some((k, m)) = crate::glas::desktop().zip(crate::thema::klarheit(m)) else { return };
     let (x, y) = crate::prozess::kern_abschnitt(|| mit_welt(|w| (w.arbeitsflaeche.0 + RAHMEN, w.arbeitsflaeche.1 + w.skin.hoehe)));
-    crate::glas::stueck_bereiten((x + l.0, y + l.1, l.2, l.3), Ecken::rund(r), &m, &k, (0, 0, l.2, l.3));
+    crate::glas::stueck_bereiten((x, y), l, Ecken::rund(r), &m, &k, (0, 0, l.2, l.3));
 }
 
 /// Z95: Rahmen eines Fensters, das die Arbeitsfläche füllt (die meisten
@@ -3014,34 +5024,36 @@ pub fn rahmen_vorrechnen(i: usize) -> bool {
     });
     let Some(&(tx, ty, tw, th)) = rahmen_teile(w, h, hoehe).get(i % 4).filter(|_| i < 8) else { return false };
     let l = LUFT;
-    crate::glas::stueck_bereiten((x + l, y + l, w - 2 * l, h - 2 * l), Ecken::rund(ECKE_BREIT), &rahmen_material(&m, i < 4), &k, (tx - l, ty - l, tw, th));
+    crate::glas::stueck_bereiten((x, y), (l, l, w - 2 * l, h - 2 * l), Ecken::rund(ECKE_BREIT), &rahmen_material(&m, i < 4), &k, (tx - l, ty - l, tw, th));
     true
 }
 
 /// Z81: Glas des Rahmens: Titelleiste und Ränder als Teile einer einzigen
 /// Fläche in der Grösse des Fensters (`kopf`: nur die Titelleiste).
 fn rahmen_glas(f: &Fenster, p: &mut Puffer, skin: &Skin, aktiv: bool, nur_kopf: bool) {
-    let farben = crate::thema::farben();
-    let (w, h, hoehe, u) = (f.w, f.h, skin.hoehe.min(f.h), f.umriss_rahmen);
-    let l = u.luft;
-    let flaeche = (l, l, w - 2 * l, h - 2 * l);
-    let glas = crate::glas::desktop().zip(crate::thema::klarheit(&farben.fenster));
-    let schirm = (f.x, f.y);
     let mut z = Zeichner::neu(p);
     let ganz = z.clip;
-    let teile = rahmen_teile(w, h, hoehe);
+    let teile = rahmen_teile(f.w, f.h, skin.hoehe.min(f.h));
     // Kopf und Rahmen werden stets nacheinander gerufen (`rahmen_zeichnen`,
     // `kopf_zeichnen`): jeder nur sein Teil
     for &(x, y, b, t) in if nur_kopf { &teile[..1] } else { &teile[1..] } {
         z.clip = ganz.schnitt(Clip { x0: x, y0: y, x1: x + b, y1: y + t });
-        match &glas {
-            Some((k, m)) => {
-                let m = rahmen_material(m, aktiv);
-                // (Z95: jeder Teil für sich gemerkt)
-                crate::glas::flaeche_teil(&mut z, flaeche, u.ecken, &m, k, schirm, (x - l, y - l, b, t));
-            }
-            None => z.fuellen565(x, y, b, t, zu565(farben.grund)),
+        rahmen_teil(&mut z, f, aktiv, (x, y, b, t));
+    }
+}
+
+/// Glas des Rahmens im Rechteck (x, y, b, t) des Fensters; (0, 0) von `z` ist
+/// seine Ecke.
+pub(crate) fn rahmen_teil(z: &mut Zeichner<'_>, f: &Fenster, aktiv: bool, (x, y, b, t): (i32, i32, i32, i32)) {
+    let farben = crate::thema::farben();
+    let (l, ecken) = (f.umriss_rahmen.luft, f.umriss_rahmen.ecken);
+    match crate::glas::desktop().zip(crate::thema::klarheit(&farben.fenster)) {
+        Some((k, m)) => {
+            let m = rahmen_material(&m, aktiv);
+            // (Z95: jeder Teil für sich gemerkt)
+            crate::glas::flaeche_teil(z, (l, l, f.w - 2 * l, f.h - 2 * l), ecken, &m, &k, (f.x, f.y), (x - l, y - l, b, t));
         }
+        None => z.fuellen565(x, y, b, t, zu565(farben.grund)),
     }
 }
 
@@ -3056,14 +5068,16 @@ fn kopf_auslauf(f: &Fenster, p: &mut Puffer, hoehe: i32, aktiv: bool) {
     if y < ECKE_BREIT || f.w < 4 * breit {
         return;
     }
-    let mut glatt = Puffer::neu(breit as usize, LANG as usize, 0);
+    let mut glatt = Puffer::im_mass(breit as usize, LANG as usize, 0, p.mass);
+    let (m2, gb, gh, pw) = (p.mass, glatt.gw(), glatt.gh(), p.gw());
     for x in [RAHMEN, f.w - RAHMEN - breit] {
         crate::glas::innen(&mut Zeichner::neu(&mut glatt), (0, 0, breit, LANG), &m, (0, 0), &k, (f.x + x, f.y + y));
-        for (j, reihe) in glatt.px.chunks_exact(breit as usize).enumerate() {
-            let ziel = (y as usize + j) * p.w + x as usize;
-            let Some(ziel) = p.px.get_mut(ziel..ziel + breit as usize) else { return };
+        let (x, y) = (m2.kante(x) as usize, m2.kante(y) as usize);
+        for (j, reihe) in glatt.px.chunks_exact(gb).enumerate() {
+            let ziel = (y + j) * pw + x;
+            let Some(ziel) = p.px.get_mut(ziel..ziel + gb) else { return };
             for (a, b) in ziel.iter_mut().zip(reihe) {
-                *a = crate::grafik::mischen565(*a, *b, (j as u32 + 1) * 32 / LANG as u32);
+                *a = crate::grafik::mischen565(*a, *b, (j as u32 + 1) * 32 / gh as u32);
             }
         }
     }
@@ -3080,19 +5094,24 @@ fn kopf_modern(f: &Fenster, p: &mut Puffer, skin: &Skin, aktiv: bool) {
     z.clip = Clip { x0: 0, y0: 0, x1: w, y1: hoehe.min(z.p.h as i32) };
     if f.flags & 1 != 0 && !f.titel.is_empty() {
         use crate::glatt::{Stil, breite, grundlinie, versal, zeichnen_gekuerzt};
-        let platz = (w + if f.zugehoerig { skin.knopf_zu.0 } else { skin.knopf_min.0 } - 24).max(16);
+        // über die ganze Breite steht er in jedem Programm gleich: über dem
+        // Anfang des Inhalts
+        let x = if f.umriss_rahmen.luft > 0 { 25 } else { 20 };
+        let platz = (w + if f.zugehoerig { skin.knopf_zu.0 } else { skin.knopf_min.0 } - 4 - x).max(16);
         // schmale Fenster: kleinere Schrift statt eines kurzen Rests
         let stil = if breite(Stil::Titel, &f.titel) <= platz { Stil::Titel } else { Stil::TextFett };
         let y = hoehe / 2 - grundlinie(stil) + versal(stil) / 2;
-        // über dem Anfang des Inhalts
-        zeichnen_gekuerzt(&mut z, stil, 20 + (f.innenrand.0 - RAHMEN).max(0), y, &f.titel, text, platz);
+        zeichnen_gekuerzt(&mut z, stil, x, y, &f.titel, text, platz);
     }
     for ((kx, ky, kw, kh), zu) in [(skin.knopf_min, false), (skin.knopf_zu, true)] {
         if !zu && f.zugehoerig {
             continue;
         }
         let (mx, my) = (w + kx + kw / 2, ky + kh / 2);
-        if aktiv {
+        if aktiv && !farben.dunkel && crate::glas::desktop().zip(crate::thema::klarheit(&farben.fenster)).is_none() {
+            // auf hellem, festem Grund ginge Weiss unter: feine Kante
+            z.rund_rand(mx - 16, my - 16, 32, 32, Ecken::rund(16), farben.flaeche, crate::thema::misch(farben.grund, farben.text, 34));
+        } else if aktiv {
             let (c, a) = farben.perle;
             let c = zu565(c);
             z.rund_mit(mx - 16, my - 16, 32, 32, Ecken::rund(16), (a / 8) as u32, &|_| c);
@@ -3118,14 +5137,15 @@ fn kopf_auf(z: &mut Zeichner<'_>, w: i32, h: i32, titel: &str, flags: u32, skin:
     match &skin.bilder {
         Some(b) => {
             let [links, oper, basis] = if aktiv { &b.aktiv } else { &b.inaktiv };
-            bitmap(z, links, 0);
-            let ende = w - oper.w;
-            let mut x = links.w;
+            let s = skin.skala.max(1);
+            bitmap(z, links, 0, s);
+            let ende = w - oper.w * s;
+            let mut x = links.w * s;
             while basis.w > 0 && x < ende {
-                bitmap(z, basis, x);
-                x += basis.w;
+                bitmap(z, basis, x, s);
+                x += basis.w * s;
             }
-            bitmap(z, oper, ende);
+            bitmap(z, oper, ende, s);
         }
         None => {
             let c = if aktiv { skin.kopf_aktiv } else { skin.kopf_inaktiv };
@@ -3133,9 +5153,8 @@ fn kopf_auf(z: &mut Zeichner<'_>, w: i32, h: i32, titel: &str, flags: u32, skin:
                 z.fuellen565(0, k, w, 1, zu565(heller(c, 20 - k * 30 / hoehe.max(1))));
             }
             let aussen = if aktiv { skin.rahmen_aktiv.1 } else { skin.rahmen_inaktiv.1 };
-            z.fuellen565(0, 0, w, 1, zu565(aussen));
-            z.fuellen565(0, 0, 1, hoehe, zu565(aussen));
-            z.fuellen565(w - 1, 0, 1, hoehe, zu565(aussen));
+            // unten offen: Der Rahmen geht im Fenster weiter
+            z.rahmen((0, 0, w, hoehe + 9), 1, aussen, aussen);
             for (b, zeichen) in [(skin.knopf_zu, b'x'), (skin.knopf_min, b'_')] {
                 let bx = if b.0 < 0 { w + b.0 } else { b.0 };
                 knopf_alt(z, bx, b.1, b.2, b.3, if zeichen == b'x' { 0xB03030 } else { c });
@@ -3143,7 +5162,7 @@ fn kopf_auf(z: &mut Zeichner<'_>, w: i32, h: i32, titel: &str, flags: u32, skin:
                 let cx = bx + (b.2 - 6) / 2;
                 let cy = b.1 + (b.3 - 9) / 2 - if zeichen == b'x' { 1 } else { 2 };
                 let farbe = zu565(0xFFFFFF);
-                schrift::zeichnen(&gl, Kodierung::Cp866Klein, 1, cx, cy, &mut |x, y, w, h| z.fuellen565(x, y, w, h, farbe), None);
+                schrift::punkte_zeichnen(&mut *z, &gl, Kodierung::Cp866Klein, 1, cx, cy, farbe);
             }
         }
     }
@@ -3153,9 +5172,7 @@ fn kopf_auf(z: &mut Zeichner<'_>, w: i32, h: i32, titel: &str, flags: u32, skin:
         let n = ((w - l - r) / 8) as usize;
         let farbe = zu565(titel_farbe);
         let ty = (hoehe - u - o) / 2 + o - 8;
-        schrift::zeichnen(&zeichen[..zeichen.len().min(n)], Kodierung::Utf8, 1, l, ty, &mut |x, y, w, h| {
-            z.fuellen565(x, y, w, h, farbe)
-        }, None);
+        schrift::punkte_zeichnen(&mut *z, &zeichen[..zeichen.len().min(n)], Kodierung::Utf8, 1, l, ty, farbe);
     }
     z.clip = clip;
 }
@@ -3180,8 +5197,45 @@ pub fn rahmen_zeichnen(f: &Fenster, p: &mut Puffer, skin: &Skin, aktiv: bool) {
         return;
     }
     let (innen, aussen, rahmen) = if aktiv { skin.rahmen_aktiv } else { skin.rahmen_inaktiv };
+    // die feinen Linien aussen und innen sind auf allen Seiten gleich dick
+    Zeichner::neu(p).geraet(|g, l| {
+        let ((_, _, w, h), oben, d) = (l.kasten(0, 0, w, h), l.y(k - 1), l.l(1));
+        let breit = l.x(5);
+        for (i, dick, c) in [(0, d, aussen), (d, breit - 2 * d, rahmen), (breit - d, d, innen)] {
+            let c = zu565(c);
+            let oben = oben.max(i);
+            g.fuellen565(i, h - i - dick, w - 2 * i, dick, c);
+            g.fuellen565(i, oben, dick, h - i - oben, c);
+            g.fuellen565(w - i - dick, oben, dick, h - i - oben, c);
+        }
+    });
+}
+
+/// So viele Spalten und Zeilen am Rand eines neuen Fensters lässt
+/// [`fenster_zeichnen`] (teils) frei; alles andere überzeichnet es. None:
+/// mehr als das.
+pub(crate) fn rand_offen(skin: &Skin, stil: u32, flags: u32, (w, h): (i32, i32)) -> Option<(i32, i32)> {
+    let voll = skin.modern && matches!(stil, 3 | 4) && flags & 4 == 0 && w > 4 * RAHMEN && h >= skin.hoehe + 26;
+    voll.then_some((LUFT + 1, LUFT + ECKE_FREI.max(ECKE_BREIT)))
+}
+
+/// Die Zeilen `von` bis `bis` des Inneren (Fenster mit Skin) mit seinem Grund
+/// füllen, samt Innenrand: Dort malt sonst niemand. false: Danach kommt nichts
+/// mehr.
+pub(crate) fn inneres_fuellen(f: &Fenster, p: &mut Puffer, skin: &Skin, (von, bis): (i32, i32)) -> bool {
+    let (x, y, w, h) = f.inneres(skin);
+    let n = bis.min(h) - von;
+    if f.flags & 4 != 0 || f.h < 26 || n <= 0 {
+        return false;
+    }
     let mut z = Zeichner::neu(p);
-    rahmen_auf(&mut z, w, h, k, innen, aussen, rahmen);
+    z.schirm = (f.x, f.y);
+    if f.grund == crate::thema::Grundart::Farbe {
+        z.rechteck(x, y + von, w, n, f.arbeit);
+    } else {
+        grund_malen(&mut z, (x, y + von, w, n), f.grund);
+    }
+    bis < h
 }
 
 fn rahmen_auf(z: &mut Zeichner<'_>, w: i32, h: i32, k: i32, innen: u32, aussen: u32, rahmen: u32) {
@@ -3246,17 +5300,7 @@ pub fn fenster_zeichnen(f: &Fenster, p: &mut Puffer, skin: &Skin, aktiv: bool, t
         3 | 4 => {
             rahmen_zeichnen(f, p, skin, aktiv);
             kopf_zeichnen(f, p, skin, aktiv, titel_farbe);
-            if fuellen && h >= 26 {
-                let (ax, ay, aw, ah) = f.inneres(skin);
-                let (grund, schirm) = (f.grund, (f.x, f.y));
-                let mut z = Zeichner::neu(p);
-                z.schirm = schirm;
-                if grund == crate::thema::Grundart::Farbe {
-                    z.rechteck(ax, ay, aw, ah, arbeit);
-                } else {
-                    grund_malen(&mut z, (ax, ay, aw, ah), grund);
-                }
-            }
+            inneres_fuellen(f, p, skin, (0, h));
         }
         0 | 2 => {
             let kopf = f.kopf & 0xFF_FFFF;
@@ -3267,11 +5311,8 @@ pub fn fenster_zeichnen(f: &Fenster, p: &mut Puffer, skin: &Skin, aktiv: bool, t
             if f.flags & 1 != 0 {
                 z.fuellen565(0, 0, w, 21, zu565(kopf));
             }
-            let c = zu565(heller(kopf, -60));
-            z.fuellen565(0, 0, w, 1, c);
-            z.fuellen565(0, h - 1, w, 1, c);
-            z.fuellen565(0, 0, 1, h, c);
-            z.fuellen565(w - 1, 0, 1, h, c);
+            z.kasten(0, 0, w, h, 1, heller(kopf, -60), None);
+
         }
         _ => {}
     }
@@ -3457,6 +5498,45 @@ mod direkt_tests {
                     };
                     let index = if flip { x * sh + sh - 1 - y } else { (sw - 1 - x) * sh + y };
                     assert_eq!(z.p.px[index], erwartet, "flip={flip}, x={x}, y={y}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runde Ecken nur am Rand der Rundung gerechnet: dasselbe wie Punkt für
+    /// Punkt, auch wenn sich die Ecken berühren und im Ausschnitt.
+    #[test]
+    fn ecken_wie_punkt_fuer_punkt() {
+        for (w, h, e) in [(60, 40, Ecken::rund(16)), (33, 50, Ecken { ol: 12, or: 5, ur: 0, ul: 20 }), (24, 24, Ecken::rund(12)), (15, 40, Ecken { ol: 14, or: 14, ur: 2, ul: 14 })] {
+            let mut bild = Puffer::neu(w, h, 0);
+            bild.px.iter_mut().enumerate().for_each(|(i, p)| *p = (i as u32).wrapping_mul(40_503) as u16);
+            let innen = Clip { x0: 0, y0: 0, x1: w as i32, y1: h as i32 };
+            for a in [32, 13] {
+                for clip in [Clip { x0: 0, y0: 0, x1: 80, y1: 70 }, Clip { x0: 14, y0: 9, x1: 31, y1: 44 }] {
+                    let grund = Puffer::neu(80, 70, 0x8040C0);
+                    let mut ist = grund.clone();
+                    let mut z = Zeichner::neu(&mut ist);
+                    z.clip = clip;
+                    fenster_zeilen(&mut z, Quelle::Bild(&bild), (7, 5), innen, innen, e, Deckung::Gleich(a as i32), None, true);
+                    let mut soll = grund;
+                    for y in 0..h as i32 {
+                        for x in 0..w as i32 {
+                            let (dy, dx) = (y.min(h as i32 - 1 - y), x.min(w as i32 - 1 - x));
+                            let links = x < w as i32 / 2;
+                            let r = if y < h as i32 / 2 { if links { e.ol } else { e.or } } else if links { e.ul } else { e.ur };
+                            if (clip.x0..clip.x1).contains(&(x + 7)) && (clip.y0..clip.y1).contains(&(y + 5)) {
+                                let p = &mut soll.px[((y + 5) * 80 + x + 7) as usize];
+                                *p = crate::grafik::mischen565(*p, bild.px[(y * w as i32 + x) as usize], a * crate::grafik::eckendeckung(dx, dy, r) / 32);
+                            }
+                        }
+                    }
+                    let anders = ist.px.iter().zip(&soll.px).filter(|(a, b)| a != b).count();
+                    assert_eq!(anders, 0, "{w}x{h} {e:?} Deckung {a} in {clip:?}");
                 }
             }
         }

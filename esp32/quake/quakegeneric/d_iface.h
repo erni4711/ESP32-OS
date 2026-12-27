@@ -19,7 +19,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 */
 // d_iface.h: interface header file for rasterization driver modules
 
-// Konsole: Warp-Puffer (Sicht unter Wasser, in Schleim und Lava) so groß
+// Konsole: Warp-Puffer (Sicht unter Wasser, in Schleim und Lava) so gross
 // wie das ganze Bild (vid_null.c, 320x240) statt 320x200 – bei „Screen
 // size“ 110/120 ist die 3D-Sicht 216/240 Zeilen hoch.
 #define WARP_WIDTH		320

@@ -1,16 +1,16 @@
 //! Testbild für die Hardware-Prüfung (Programm `hwtest` der Firmware).
 //!
-//! Zeigt, ob Display, Vergrößerung, Drehung, Bildwechsel und Touch stimmen:
+//! Zeigt, ob Display, Vergrösserung, Drehung, Bildwechsel und Touch stimmen:
 //!
-//! * weißer 1-Pixel-Rand und rote Ecken mit Beschriftung (OL/OR/UL/UR) –
+//! * weisser 1-Pixel-Rand und rote Ecken mit Beschriftung (OL/OR/UL/UR) –
 //!   nichts abgeschnitten, Bild richtig herum?
 //! * Feld „1 PX“: Schachbrett aus einzelnen Renderpixeln. Bei scharfer
-//!   Vergrößerung klare Karos, bei bilinearer graue Fläche.
+//!   Vergrösserung klare Karos, bei bilinearer graue Fläche.
 //! * Feld „GITTER“: 1-Pixel-Linien, Farbverläufe R/G/B, Farbbalken.
 //! * Kreis: muss rund sein (Seitenverhältnis).
-//! * Laufender Balken: ruckelt oder zerreißt er, stimmt der Bildwechsel nicht.
+//! * Laufender Balken: ruckelt oder zerreisst er, stimmt der Bildwechsel nicht.
 //! * Touch: Ring mit Koordinaten unter jedem Finger.
-//! * Unten drei Tippfelder: Auflösung, Vergrößerung, Drehung umschalten.
+//! * Unten drei Tippfelder: Auflösung, Vergrösserung, Drehung umschalten.
 //!
 //! Gezeichnet wird streifenweise (wie das Spiel), damit auch der
 //! Streifen-Weg der Firmware geprüft wird.
@@ -113,7 +113,7 @@ pub fn draw(info: &TestInfo, t: &mut Target) {
                 px(t, x, y, c);
             }
         }
-        // Weißer Rand (1 Pixel).
+        // Weisser Rand (1 Pixel).
         if y == 0 || y == h - 1 {
             t.color[o..o + w].fill(hex(0xFFFFFF));
         } else {

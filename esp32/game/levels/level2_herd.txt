@@ -6,7 +6,7 @@
 #  rutscht. Ganz am Ende, oben auf der Arbeitsplatte: der Kühlschrank.
 #  block/mblock: x y z = Mitte der OBERKANTE, dann Breite(x) Tiefe(z) Höhe
 #  cyl: x y z = Mitte der OBERKANTE, Radius, Höhe
-#  hotplate: x y z r periode phase (heiß in der ersten Hälfte der Periode)
+#  hotplate: x y z r periode phase (heiss in der ersten Hälfte der Periode)
 # ==========================================================================
 
 theme kitchen
@@ -194,7 +194,7 @@ deko cyl -17.2 17.9 -163.1   0.47 0.35 c8ccd4
 deko cyl -16.0 16.5 -163.1   0.45 1.4  4a4a50
 deko cyl -16.0 17.9 -163.1   0.47 0.35 c8ccd4
 
-# --- Kulisse: großer Kochtopf, Wasserkessel, Fliesenwand, Dampf ----------------
+# --- Kulisse: grosser Kochtopf, Wasserkessel, Fliesenwand, Dampf ----------------
 deko cyl  22 -9 -18    5 9      b8bcc4
 deko cyl  22  0 -18    5.4 0.4  d8dce4
 deko cyl  22 0.4 -18   0.9 0.6  2a2a2e

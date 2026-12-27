@@ -51,7 +51,7 @@ fn blase(y: i32) -> bool {
 
 #[test]
 fn vom_rand_zurueck() {
-    let wurzel = std::env::temp_dir().join("esp32os_z100_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_z100_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     let (sys_dir, sd) = (wurzel.join("sys"), wurzel.join("sd"));
     std::fs::create_dir_all(sys_dir.join("settings")).unwrap();

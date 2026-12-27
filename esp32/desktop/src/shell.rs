@@ -10,6 +10,7 @@
 use crate::anordnung::Teil;
 use crate::ordner::desktop_programme;
 use crate::ui::{self, Zeichen};
+use kern::mass::Mass;
 use kern::sys;
 use kolibri::dekoder::Rgba;
 use std::sync::Mutex;
@@ -30,6 +31,9 @@ pub fn name() -> &'static str {
     if kern::thema::oldschool() { "KolibriOS" } else { NAME }
 }
 
+/// Grösse des Logos im Fenster „Info“.
+pub const LOGO_INFO: u32 = 72;
+
 /// Logo dazu, `g` × `g` Punkte: der Kolibri bzw. das Logo von ESP32-OS.
 pub fn logo(g: u32) -> Rgba {
     logo_auf(ui::farben(), g)
@@ -40,7 +44,7 @@ pub fn logo_auf(f: &kern::thema::Farben, g: u32) -> Rgba {
     if kern::thema::oldschool() {
         return symbol(49, g);
     }
-    gemerkt(100_000 + usize::from(f.dunkel), g, || crate::logo::in_toenen(g as i32, f.dunkel))
+    gemerkt(100_000 + usize::from(f.dunkel), g, || crate::logo::in_toenen(kern::mass::punkte(g as i32), f.dunkel))
 }
 
 /// Eintrag im Startmenü und auf dem Desktop.
@@ -67,6 +71,9 @@ impl Anwendung {
 #[derive(Clone, Copy)]
 pub struct Haken {
     pub neustart: fn(),
+    /// Alles Eigene im Gerät löschen und neu starten (kehrt nur zurück, wenn
+    /// das nicht ging).
+    pub werkszustand: fn(),
     /// Spiel starten (Neustart mit Startziel, `konsole::SpielId` als u8).
     pub spiel: fn(u8),
 }
@@ -236,14 +243,24 @@ mod erzeugt {
     include!(concat!(env!("OUT_DIR"), "/symbole.rs"));
 }
 
-/// Symbol `i` aus der Tabelle `t` (Kantenlänge `g`) entpacken.
+/// Symbol `i` aus der Tabelle `t` (Kantenlänge `g`) entpacken: seine Farben
+/// und je Punkt deren Nummer (build.rs).
 fn symbol_entpacken(t: &[(usize, usize)], i: usize, g: u32) -> Rgba {
     let n = (g * g) as usize;
     let (a, l) = t[i];
-    let px = kolibri::dekoder::inflate(&erzeugt::SYMBOLE_BLOB[a..a + l], 4 * n)
+    #[cfg(not(target_os = "espidf"))]
+    assert!(l > 0, "Symbol {i} fehlt in GEBRAUCHT (desktop/build.rs)");
+    let px = kolibri::dekoder::inflate(&erzeugt::SYMBOLE_BLOB[a..a + l], 1 + 4 * n)
         .ok()
-        .filter(|d| d.len() == 4 * n)
-        .map(|d| d.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        .and_then(|d| {
+            let (&f, d) = d.split_first()?;
+            if f == 0 {
+                return (d.len() == 4 * n).then(|| d.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
+            }
+            let (farben, d) = d.split_at_checked(4 * usize::from(f))?;
+            let farbe = |k: &u8| u32::from_le_bytes(core::array::from_fn(|j| farben.get(j * usize::from(f) + usize::from(*k)).copied().unwrap_or(0)));
+            (d.len() == n).then(|| d.iter().map(farbe).collect())
+        })
         .unwrap_or_else(|| vec![0; n]);
     Rgba { w: g, h: g, px, delay: 0 }
 }
@@ -276,14 +293,15 @@ fn im_speicher<R>(i: usize, g: u32, f: impl FnOnce(&Rgba) -> R) -> Option<R> {
 /// Speicher knapp (`kern::glas::SPEICHER_KNAPP`): Bilder, die seit zwei
 /// Sekunden niemand brauchte, freigeben – nach vielen Programmen liegt hier
 /// ein halbes MB, das sonst dem nächsten Fenster fehlt. Jüngere bleiben: Wer
-/// gerade zeichnet, hat sie eben bereitgelegt.
+/// gerade zeichnet, hat sie eben bereitgelegt. Im Pool der Programme rücken sie
+/// aber nach oben: Mitten darin stünden sie dem nächsten im Weg.
 fn symbole_raeumen() -> bool {
     sperre_vorbereiten(&SYMBOL_CACHE);
     kern::kern_abschnitt(|| {
         let mut c = SYMBOL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let (vorher, jetzt) = (c.len(), kern::zeit::hundertstel());
         c.retain(|b| jetzt.wrapping_sub(b.t) < 200);
-        c.len() < vorher
+        c.len() < vorher || c.iter_mut().any(|b| kern::im_pool_hoeher(&mut b.bild.px))
     })
 }
 
@@ -316,7 +334,7 @@ pub fn gemerkt(i: usize, g: u32, erzeugen: impl FnOnce() -> Rgba) -> Rgba {
     // gemeinsame Sperre hält (am Board bliebe sie für immer belegt); dann
     // ohne Zwischenspeicher neu entpacken
     // Glas-Symbole bringen ihren Schatten mit und sind bis 14 Punkte grösser
-    let bytes = (g as usize + 14).pow(2).saturating_mul(4);
+    let bytes = (kern::mass::punkte(g as i32 + 14) as usize).pow(2).saturating_mul(4);
     let passt = kern::sys::programm_speicher_groesster_block().is_none_or(|b| b >= bytes + 4096);
     let gespeichert = if passt { kern::geschuetzt(|| im_speicher(i, g, Rgba::clone)) } else { None };
     if let Some(b) = gespeichert {
@@ -342,7 +360,12 @@ pub fn gemerkt(i: usize, g: u32, erzeugen: impl FnOnce() -> Rgba) -> Rgba {
 /// Schlüssel eines gewöhnlichen Symbols in [`gemerkt`].
 pub(crate) fn symbol_schluessel(i: usize) -> usize {
     let i = i.min(erzeugt::SYMBOLE_ANZAHL - 1);
-    if kern::thema::oldschool() { i + 200_000 } else { i }
+    match i {
+        _ if kern::thema::oldschool() => i + 200_000,
+        // jeden Tag ein anderes
+        crate::symbole::KALENDER => i + 300_000 + 1000 * crate::symbole::tag() as usize,
+        _ => i,
+    }
 }
 
 /// Bild im Zwischenspeicher ansehen, ohne es zu kopieren; None, wenn es
@@ -363,19 +386,25 @@ pub fn symbole_vergessen() {
 /// Symbole zeigen – im System-Heap blieben sonst bis zu 20 Kopien liegen,
 /// Lecktest 18.12.).
 pub fn symbol_eigen(i: usize, g: u32) -> Rgba {
-    let b = symbol_entpacken(&erzeugt::SYMBOLE_32, i.min(erzeugt::SYMBOLE_ANZAHL - 1), 32);
+    let mut b = symbol_entpacken(&erzeugt::SYMBOLE_32, i.min(erzeugt::SYMBOLE_ANZAHL - 1), 32);
+    if i == crate::symbole::KALENDER && !kern::thema::oldschool() {
+        crate::symbole::tag_eintragen(&mut b.px, crate::symbole::tag());
+    }
+    let g = kern::mass::punkte(g as i32) as u32;
     if kern::thema::oldschool() && g != 32 {
-        return kolibri::libimg::skalieren(&b, g, g, true);
+        // im eigenen Massstab bleibt das Punktbild ein Punktbild, scharf
+        // statt verwaschen
+        return if kern::mass::display().eins() { kolibri::libimg::skalieren(&b, g, g, true) } else { crate::symbole::punktbild(&b, g) };
     }
     crate::symbole::skalieren(&b, g)
 }
 
-/// Bild mit Alpha über einen bekannten Untergrund `hg(x, y)` mischen und
+/// Bild mit Alpha (Gerätepunkte) über einen bekannten Untergrund `hg(x, y)` mischen und
 /// zeichnen (Funktion 65 kennt kein Alpha).
 pub fn bild_auf(b: &Rgba, x: i32, y: i32, hg: impl Fn(i32, i32) -> u32) {
     // Z81: der Kern mischt mit dem, was schon im Fenster steht
     let _ = hg;
-    sys::malen(|z| z.bild_alpha(&b.px, b.w as i32, b.h as i32, x, y));
+    sys::malen(|z| z.bild_geraet(&b.px, b.w as i32, b.h as i32, x, y));
 }
 
 /// Knopf mit zentrierter Beschriftung (Schrift 8×16).
@@ -401,8 +430,8 @@ pub fn bildschirm() -> (i32, i32) {
 }
 
 /// Spieldaten von Doom/Quake (Shareware von id Software, nicht in ESP32-OS):
-/// Doom übernimmt `DOOM1.WAD` beim ersten Start von der SD-Karte auf die
-/// interne Partition, Quake liest `pak0.pak` von der SD-Karte.
+/// Beide lesen sie bei jedem Start von der SD-Karte. Frühere Versionen
+/// kopierten `DOOM1.WAD` auf die interne Partition; die Kopie gilt weiter.
 pub const DOOM_WAD: [&str; 2] = ["/sys/doom/DOOM1.WAD", "/sd0/1/ESP32-OS/doom/DOOM1.WAD"];
 pub const QUAKE_PAK: &str = "/sd0/1/ESP32-OS/quake/pak0.pak";
 
@@ -477,9 +506,10 @@ static EBEN: (core::sync::atomic::AtomicU32, core::sync::atomic::AtomicU32) =
 /// Z154: Ist das Programm schon offen, nach vorn damit – auf dem kleinen
 /// Bildschirm verdeckte ein zweites Fenster nur das erste. Auch der zweite Tipp
 /// eines Doppeltipps öffnet keines, solange das Programm noch startet. Im Stil
-/// „KolibriOS“ startet es wie früher jedes Mal neu.
+/// „KolibriOS“ startet es wie früher jedes Mal neu, bis auf die Uhr: In der
+/// Leiste läuft vielleicht noch ihr Timer.
 fn schon_offen(programm: &str) -> bool {
-    if kern::thema::oldschool() || programm.starts_with('@') || !anwendungen().iter().any(|a| a.programm == programm) {
+    if kern::thema::oldschool() && programm != "uhr" || programm.starts_with('@') || !anwendungen().iter().any(|a| a.programm == programm) {
         return false;
     }
     if crate::leiste::nach_vorn(programm) {
@@ -497,6 +527,162 @@ fn schon_offen(programm: &str) -> bool {
 pub fn starten(programm: &str) {
     if !schon_offen(programm) {
         neu_starten(programm);
+    }
+}
+
+/// Programm mit Parameter starten. Geht es nicht, sagt eine Meldung, warum
+/// und was hilft – ein Tipp, auf den nichts geschieht, wirkt kaputt.
+pub(crate) fn starten_mit(programm: &str, parameter: &str) -> i32 {
+    if programm == "musik" && crate::musik::spielen(parameter) {
+        return 0;
+    }
+    let r = kern::datei::starten(&format!("/sys/{programm}"), parameter);
+    if r < 0 {
+        sys::debug_text(&format!("Start {programm}: Fehler {}", -r));
+        melden(kern::sprache::t("Program not started", "Programm nicht gestartet"), &startfehler(name_von(programm), r, groesstes(programm)));
+    }
+    r
+}
+
+/// Eine Adresse im Browser zeigen; ist er offen, kommt er damit nach vorn.
+pub fn im_browser(adresse: &str) {
+    if crate::leiste::offen("browser") {
+        // (den Browser gibt es nur mit 32 Bit)
+        #[cfg(target_pointer_width = "32")]
+        netsurf::adresse_uebergeben(adresse);
+        crate::leiste::nach_vorn("browser");
+    } else {
+        starten_mit("browser", adresse);
+    }
+}
+
+/// Name eines Programms, wie er auf dem Desktop steht.
+fn name_von(programm: &str) -> &str {
+    anwendungen().into_iter().find(|a| a.programm == programm).map_or(programm, |a| a.name())
+}
+
+/// Offenes Programm mit dem grössten Bereich: Es zu schliessen hilft am
+/// meisten. Das eigene nur, wenn es sonst keines gibt.
+fn groesstes(ausser: &str) -> Option<&'static str> {
+    let ich = kern::eigene_pid();
+    let offen = kern::liste().into_iter().filter(|p| !p.endet && !p.name.starts_with('@') && p.name != ausser);
+    offen.max_by_key(|p| (Some(p.pid) != ich, p.heap_groesse)).map(|p| name_von(p.name))
+}
+
+/// Text zur Rückgabe von `datei::starten`; `anderes`: Das könnte man schliessen.
+fn startfehler(name: &str, r: i32, anderes: Option<&str>) -> String {
+    use kern::sprache::t;
+    match r {
+        -30 => {
+            let was = t("There isn't enough free memory for “{}”.", "Für „{}“ ist zu wenig Speicher frei.").replace("{}", name);
+            let rat = match anderes {
+                Some(a) => t("Close “{}” and try again.", "Schliesse „{}“ und versuche es noch einmal.").replace("{}", a),
+                None => t("Restart the device and try again.", "Starte das Gerät neu und versuche es noch einmal.").to_string(),
+            };
+            format!("{was}\n{rat}")
+        }
+        -32 => t("Too many programs are open. Close one and try again.", "Es sind zu viele Programme offen. Schliesse eines und versuche es noch einmal.").to_string(),
+        r if r == -(kern::datei::NICHT_GEFUNDEN as i32) => t("“{}” isn't on this device.", "„{}“ gibt es auf diesem Gerät nicht.").replace("{}", name),
+        r => format!("{} ({})", t("“{}” didn't start. Restart the device and try again.", "„{}“ ist nicht gestartet. Starte das Gerät neu und versuche es noch einmal.").replace("{}", name), -r),
+    }
+}
+
+/// Wann die Rückfrage kam, dass etwas noch offen ist (1/100 s; 0 = keine).
+static GEFRAGT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// … und die, dass es im Spiel nicht klingelt. (Da ist noch nichts
+/// geschlossen: Der zweite Tipp überspringt nur sie.)
+static WECKER_GEFRAGT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn eben(wann: u32) -> bool {
+    wann != 0 && sys::zeitzaehler().wrapping_sub(wann) < 1500
+}
+
+fn eben_gefragt() -> bool {
+    eben(GEFRAGT.load(R))
+}
+
+/// Vor einem Neustart (auch in ein Spiel): Programme schliessen wie mit dem X,
+/// dabei sichern sie Ungespeichertes. false = noch nicht: Eines fragt nach,
+/// oder in einem alten Spiel ([`crate::uhr::SPIEL_KLINGELT`]) bliebe der Wecker
+/// still. Das steht dann in einer Mitteilung,
+/// und ein zweiter Tipp startet trotzdem.
+pub(crate) fn bereit_zum_neustart(spiel: Option<konsole::SpielId>) -> bool {
+    if crate::konfig::AUTOPILOT_AKTIV.load(R) {
+        return true;
+    }
+    if [&GEFRAGT, &WECKER_GEFRAGT].into_iter().map(|w| w.load(R)).any(|w| w != 0 && crate::doppeltipp(w)) {
+        return false;
+    }
+    let egal = eben(WECKER_GEFRAGT.swap(0, R));
+    if eben(GEFRAGT.swap(0, R)) {
+        return true;
+    }
+    let fragen = |wann: &core::sync::atomic::AtomicU32, titel: &str, text: &str| {
+        wann.store(sys::zeitzaehler().max(1), R);
+        let _ = kern::datei::starten("/sys/@notify", &format!("\"{titel}\n{text}\" -tW"));
+        false
+    };
+    let still = |id: konsole::SpielId| crate::uhr::SPIEL_KLINGELT.load(R) >> id.als_u8() & 1 == 0;
+    if let Some(was) = spiel.filter(|&id| !egal && still(id)).and_then(|_| crate::uhr::klingelt_bald(180)) {
+        return fragen(&WECKER_GEFRAGT, &was, kern::sprache::t("Games keep it silent. Tap again to play anyway.", "Im Spiel klingelt es nicht. Nochmals tippen startet trotzdem."));
+    }
+    let ich = kern::eigene_pid();
+    let mut alle = sys::fenster_liste();
+    // Eine Uhr in der Leiste hat nichts zu sichern, und ein zweites X beendete
+    // sie samt dem Timer, der danach weiterlaufen soll
+    let uhr = kern::liste().iter().find(|p| p.name == "uhr" && !p.endet).map(|p| p.pid);
+    alle.retain(|f| Some(f.pid) != ich && f.ebene == 0 && !(f.minimiert && Some(f.pid) == uhr));
+    alle.iter().for_each(|f| crate::leiste::schliessen(f.slot));
+    let mut titel = String::new();
+    for i in 0..600 {
+        let (programme, fenster) = (kern::liste(), sys::fenster_liste());
+        let lebt = |pid| programme.iter().any(|p| p.pid == pid && !p.endet && !p.name.starts_with('@'));
+        // (die Uhr legt sich beim X selbst in die Leiste: Sie hält nichts
+        // auf. Was schon dort lag, sichert wie jedes andere)
+        let lag = |pid| alle.iter().any(|f| f.pid == pid && f.minimiert);
+        let offen = fenster.iter().find(|f| f.ebene == 0 && lebt(f.pid) && (!f.minimiert || lag(f.pid)) && alle.iter().any(|a| a.pid == f.pid));
+        // Der Browser nimmt sein Fenster gleich weg und sichert erst dann
+        // (am Board bis 4,7 s)
+        let sichert = alle.iter().any(|a| lebt(a.pid) && !fenster.iter().any(|f| f.pid == a.pid));
+        match offen {
+            None if !sichert => return true,
+            Some(f) if i >= 300 => {
+                titel = f.titel.chars().filter(|c| *c != '"').take(40).collect();
+                break;
+            }
+            _ => sys::warten(1),
+        }
+    }
+    if titel.is_empty() {
+        return true;
+    }
+    fragen(&GEFRAGT, &titel, kern::sprache::t("is still open. Tap again to restart anyway.", "ist noch offen. Nochmals tippen startet trotzdem neu."))
+}
+
+/// Erst alles schliessen und sichern lassen, dann neu starten; false = etwas
+/// Offenes wartet noch auf eine Antwort.
+pub(crate) fn neustart_sanft() -> bool {
+    let geht = bereit_zum_neustart(None);
+    if geht {
+        neustart();
+    }
+    geht
+}
+
+/// Alles Eigene im Gerät löschen, dann startet es neu.
+pub(crate) fn werkszustand() {
+    if let Some(h) = haken() {
+        (h.werkszustand)();
+    }
+}
+
+/// Neu starten, ohne zu fragen.
+pub(crate) fn neustart() {
+    let _ = crate::konfig::uhr_sichern();
+    crate::konfig::weiterlaufen_merken();
+    let _ = crate::konfig::sichern();
+    if let Some(h) = haken() {
+        (h.neustart)();
     }
 }
 
@@ -533,9 +719,13 @@ pub(crate) fn neu_starten(programm: &str) {
                 melden(titel, &text);
                 return;
             }
+            if !bereit_zum_neustart(Some(id)) {
+                return;
+            }
             sys::debug_text(&format!("Spiel starten: {id:?}"));
             crate::konfig::zuletzt_merken(p);
             let _ = crate::konfig::uhr_sichern();
+            crate::konfig::weiterlaufen_merken();
             let _ = crate::konfig::sichern();
             if let Some(h) = haken() {
                 (h.spiel)(id.als_u8());
@@ -545,10 +735,21 @@ pub(crate) fn neu_starten(programm: &str) {
             menue_starten("spiele");
         }
         "@touchpad" => {
-            let _ = crate::konfig::touchpad_setzen(!sys::eingabe::touchpad());
+            let an = !sys::eingabe::touchpad();
+            // Danach trifft ein Tipp nicht mehr, was unter dem Finger liegt
+            let text = kern::sprache::t("The finger then moves a pointer, and a tap clicks there. Turn it off again under Start, System.", "Der Finger bewegt dann einen Zeiger, ein Tipp klickt dort. Ausschalten unter Start, System.");
+            if !an || kern::thema::oldschool() || crate::dateimanager::fragen(kern::sprache::t("Touchpad mode", "Touchpad-Modus"), text, kern::sprache::t("Turn on", "Einschalten"), false) {
+                let _ = crate::konfig::touchpad_setzen(an);
+            }
         }
         "@sperren" => crate::sperre::sperren(),
-        "@ruhe" => crate::konfig::RUHE_JETZT.store(true, core::sync::atomic::Ordering::Relaxed),
+        "@ruhe" => {
+            // von Hand schlafen gelegt: gleich gesperrt, nicht erst nach der Zeit
+            if crate::sperre::MODUS.load(core::sync::atomic::Ordering::Relaxed) & crate::sperre::SPERRE_AN != 0 {
+                crate::sperre::sperren();
+            }
+            crate::konfig::RUHE_JETZT.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
         "@mehr" => {
             menue_starten("mehr");
         }
@@ -559,7 +760,11 @@ pub(crate) fn neu_starten(programm: &str) {
             menue_starten("netz");
         }
         "@neustart" => {
-            neustart_anfordern();
+            let text = kern::sprache::t("Open programs are closed.", "Offene Programme werden geschlossen.");
+            if !kern::thema::oldschool() && !eben_gefragt() && !crate::dateimanager::fragen(kern::sprache::t("Restart now?", "Jetzt neu starten?"), text, kern::sprache::t("Restart", "Neustart"), false) {
+                return;
+            }
+            neustart_sanft();
         }
         #[cfg(feature = "experimental-hati-eapps")]
         "@hati-desktop" => {
@@ -569,7 +774,7 @@ pub(crate) fn neu_starten(programm: &str) {
             }
         }
         p => {
-            let r = kern::datei::starten(&format!("/sys/{p}"), "");
+            let r = starten_mit(p, "");
             if r > 0 {
                 EBEN.1.store(sys::zeitzaehler(), R);
                 EBEN.0.store(r as u32, R);
@@ -608,6 +813,72 @@ pub use kolibri::dialog::kontextmenue;
 /// dieses Dunkelblau).
 pub const START_GRUND: u32 = 0x0E1A2B;
 
+/// Logo des Startbilds, wenn [`startbild_vorbereiten`] schon lief.
+static START_LOGO: Mutex<Option<Rgba>> = Mutex::new(None);
+
+/// Schriften entpacken und das Logo rechnen, während das Board noch startet:
+/// Dabei ist ein Kern frei, im Startbild fehlte die Zeit. Vorher muss der
+/// Massstab des Displays feststehen.
+pub fn startbild_vorbereiten() {
+    let t0 = kern::zeit::nanos();
+    kern::glatt::vorbereiten();
+    let t_schrift = kern::zeit::nanos();
+    *START_LOGO.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::logo::in_toenen(kern::mass::punkte(120), true));
+    let ms = |a, b| (b - a) / 1_000_000;
+    sys::debug_text(&format!("Startbild: vorbereitet (Schrift {} ms, Logo {})\n", ms(t0, t_schrift), ms(t_schrift, kern::zeit::nanos())));
+}
+
+/// So viel Speicher belegt, was [`startbild_vorbereiten`] angelegt hat.
+pub fn startbild_belegt() -> usize {
+    let logo = START_LOGO.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |b| 4 * b.px.len());
+    kern::glatt::belegt() + logo
+}
+
+/// Während der Schreibtisch sein Bild rechnet: Schriftzeichen und
+/// Symbolbilder, die er gleich braucht, in die gemeinsamen Zwischenspeicher
+/// holen. Am Board kostete ihn das zwei Drittel seiner Zeit zum Zeichnen, und
+/// hier wartet ein Kern. Die Symbole vom Ende her, er beginnt vorn.
+fn vorwaermen(h: i32, weiter: impl Fn() -> bool) {
+    let art = crate::symbole::ART.load(R);
+    let programme = desktop_programme();
+    let stand = crate::widgets::stand();
+    let lage = lage(h, &stand);
+    // Gezeichnet wird neben diesen Puffer: Es entstehen nur die Zeichen
+    let mut neben = kern::grafik::Puffer::fuer_display(4, 4, 0);
+    let z = &mut kern::grafik::Zeichner::neu(&mut neben);
+    for (i, a) in programme.iter().enumerate().take_while(|_| weiter()) {
+        if let Some((x, y, w, _)) = lage.app(i, a.programm) {
+            ui::z_mitte(z, x + 1, y + 8 + SYM + 10, w - 2, ui::Schrift::Klein, a.name(), 0);
+        }
+    }
+    for p in lage.plaetze(&stand).iter().take_while(|_| weiter()) {
+        crate::widgets::vorwaermen(z, p.art(), p.l, &stand);
+    }
+    // Welches Bild ein Symbol hat, hängt am Hintergrund (hell oder dunkel,
+    // Akzentfarbe). Die übrigen Darstellungen merkt sich niemand
+    while !AUSSEHEN_DA.load(core::sync::atomic::Ordering::Acquire) {
+        if !weiter() {
+            return;
+        }
+        sys::warten(1);
+    }
+    if !matches!(art, crate::symbole::KLASSISCH | crate::symbole::GLAS..=crate::symbole::GLAS_BUNT) {
+        return;
+    }
+    let kulisse = kern::glas::desktop();
+    for (i, a) in programme.iter().enumerate().rev().take_while(|_| weiter()) {
+        if let Some(l) = lage.app(i, a.programm) {
+            crate::symbole::bereit_auf(symbol_farben(kulisse.as_deref(), l), art, a.symbol, SYM);
+        }
+    }
+}
+
+/// Farben fürs Symbol in der Zelle: über einer dunklen Stelle dunkle Kachel
+/// und helles Zeichen.
+fn symbol_farben(k: Option<&kern::glas::Kulisse>, (x, y, w, _): ui::Lage) -> &'static kern::thema::Farben {
+    kern::thema::farben_ueber(k, (x + w / 2 - SYM / 2, y + 6, SYM, SYM))
+}
+
 /// Startbild (Logo und Name des Stils), danach Desktop und Taskleiste.
 pub fn start() {
     let (w, h) = bildschirm();
@@ -617,10 +888,14 @@ pub fn start() {
     // vor dem Laden der Einstellungen (das liest den Flash und dauerte am
     // Board über 100 ms, so lange lag kein Fenster auf dem Schirm)
     let hg = START_GRUND;
-    sys::fenster((w - 1) as u32, (h - 1) as u32, 0x01_000000 | hg, 0, None);
     sys::fensterebene(2, u32::MAX, 1);
+    sys::fenster((w - 1) as u32, (h - 1) as u32, 0x01_000000 | hg, 0, None);
+    let t0 = sys::zeit_ns();
     // erst mit den Einstellungen steht fest, welches Logo gilt
-    crate::konfig::laden();
+    if !crate::konfig::GELADEN.load(R) {
+        crate::konfig::laden_zum_start();
+    }
+    crate::konfig::GELADEN.store(false, R);
     #[cfg(feature = "hati")]
     crate::konfig::native_device_registrieren();
     #[cfg(feature = "experimental-hati-eapps")]
@@ -635,29 +910,37 @@ pub fn start() {
             sys::debug_text(&format!("HATi app services: {stage} failed ({error})"));
         }
     }
+    let t_laden = sys::zeit_ns();
+    // gleich den Desktop: Er rechnet unter dem Startbild auf dem anderen Kern
+    starten("@icon");
+    let vorab = kern::kern_abschnitt(|| START_LOGO.lock().unwrap_or_else(|e| e.into_inner()).take());
     if kern::thema::oldschool() {
         crate::alt::startbild(w, h);
     } else {
         // auf dunklem Grund die hellen Töne, auch im hellen Design
-        let logo = crate::logo::in_toenen(120, true);
+        let logo = vorab.unwrap_or_else(|| crate::logo::in_toenen(kern::mass::punkte(120), true));
         bild_auf(&logo, (w - 120) / 2, h / 2 - 104, |_, _| hg);
         ui::mitte(0, h / 2 + 54, w, ui::Schrift::Riesig, NAME, 0xFFFFFF);
     }
-    // O7 (Startzeit): Desktop sofort starten, das Startbild bleibt nur, bis
-    // die Symbole gezeichnet sind (vorher fest 1,2 s davor), höchstens 3 s
-    let t0 = sys::zeit_ns();
-    starten("@icon");
+    // O7 (Startzeit): Das Startbild bleibt nur, bis die Symbole gezeichnet
+    // sind (vorher fest 1,2 s), höchstens 3 s
+    let t_bild = sys::zeit_ns();
     starten("@tastatur");
+    let zeichen = kern::umriss::gerastert();
+    if !kern::thema::oldschool() {
+        vorwaermen(h, || !ICON_GEZEICHNET.load(R) && sys::zeit_ns() - t_bild < 3_000_000_000);
+    }
+    let (t_warm, zeichen) = (sys::zeit_ns(), kern::umriss::gerastert().wrapping_sub(zeichen));
     // mindestens 0,5 s (das Startbild blitzt sonst nur auf; am Board dauern
     // die Symbole ohnehin länger)
-    while (!ICON_GEZEICHNET.load(core::sync::atomic::Ordering::Relaxed) || sys::zeit_ns() - t0 < 500_000_000)
-        && sys::zeit_ns() - t0 < 3_000_000_000
-    {
+    while (!ICON_GEZEICHNET.load(R) || sys::zeit_ns() - t_bild < 500_000_000) && sys::zeit_ns() - t_bild < 3_000_000_000 {
         sys::warten(2);
     }
     // Taskleiste erst jetzt (startet sofort; läge sonst über dem Startbild)
     starten("@taskbar");
-    sys::debug_text(&format!("Startbild: Desktop bereit nach {} ms", (sys::zeit_ns() - t0) / 1_000_000));
+    kolibri::libini::vorrat_loslassen();
+    let ms = |a, b| (b - a) / 1_000_000;
+    sys::debug_text(&format!("Startbild: Desktop bereit nach {} ms (davor Einstellungen {}, Logo {}; vorgewärmt bis {} ms, {zeichen} Byte Zeichen)", ms(t_bild, sys::zeit_ns()), ms(t0, t_laden), ms(t_laden, t_bild), ms(t_bild, t_warm)));
     // Z51 (Review): mit PIN gleich gesperrt – sonst umginge ein Neustart sie
     crate::sperre::beim_start();
     // Erster Start: Ersteinrichtung (P4)
@@ -690,6 +973,8 @@ pub fn start() {
 
 /// Die Symbole des Desktops sind einmal gezeichnet (Startbild darf weg).
 static ICON_GEZEICHNET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Hintergrund, Farben und Schrift stehen; jetzt zeichnet der Schreibtisch.
+static AUSSEHEN_DA: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Zelle 108 px breit: Beschriftung bis 13 Zeichen („Einstellungen“).
 const ZELLE_W: i32 = 108;
@@ -885,36 +1170,32 @@ fn stapel_schieben(
     let (x, y, w, h) = p.l;
     let bild = |art| {
         crate::widgets::malen(art, p.l, stand, Some(k));
-        let mut px = vec![0u16; (w * h) as usize];
-        sys::malen(|z| {
-            for (j, zeile) in (y..).zip(px.chunks_exact_mut(w as usize)) {
-                z.zeile_lesen(x, j, zeile);
-            }
-        });
-        px
+        let mut p = kern::grafik::Puffer::fuer_display(w as usize, h as usize, 0);
+        sys::malen(|z| z.lesen_in(x, y, &mut p));
+        p
     };
     // der Bildschirm zeigt erst das fertige Fenster (12.2)
     sys::neuzeichnen(3);
     let bilder = [bild(alt), bild(p.art())];
-    let weg = h + crate::widgets::RAND;
+    let weg = kern::mass::display().laenge(h + crate::widgets::RAND);
     let t0 = sys::zeit_ns();
     sys::malbereich(Some(p.l));
     loop {
-        let ms = (sys::zeit_ns() - t0) / 1_000_000;
-        let rest = 256 - (ms.min(DAUER_MS) * 256 / DAUER_MS) as i32;
-        // schnell los, weich an
-        let s = weg - weg * (rest * rest / 256) / 256;
+        let t = (sys::bild_zeit().saturating_sub(t0) as f32 / (DAUER_MS * 1_000_000) as f32).min(1.0);
+        // schnell los, weich an; in Gerätepunkten
+        let s = weg - (weg as f32 * (1.0 - t) * (1.0 - t)).round() as i32;
         sys::malen(|z| {
             k.einsetzen(z, p.l, (0, 0));
-            z.bild_rund(x, y - dir * s, w, &bilder[0], crate::widgets::RUND);
-            z.bild_rund(x, y + dir * (weg - s), w, &bilder[1], crate::widgets::RUND);
+            for (bild, dy) in [(&bilder[0], -s), (&bilder[1], weg - s)] {
+                z.versetzt((0, dir * dy), |z| z.puffer_rund(bild, x, y, crate::widgets::RUND));
+            }
             p.punkte(z, Some(k));
         });
         sys::neuzeichnen(2);
-        if ms >= DAUER_MS {
+        if t >= 1.0 {
             break;
         }
-        sys::warten(1);
+        sys::warten_bild();
         sys::neuzeichnen(3);
     }
     sys::malbereich(None);
@@ -1037,6 +1318,19 @@ pub fn fuellend565(b: &Rgba, w: u32, h: u32) -> Vec<u16> {
     aus
 }
 
+/// Quadrat mit `seite` logischen Punkten für [`kern::grafik::Zeichner::bild_rund`].
+pub fn fuellend_quadrat(b: &Rgba, seite: i32) -> Vec<u16> {
+    let s = kern::mass::punkte(seite) as u32;
+    fuellend565(b, s, s)
+}
+
+/// Wie [`fuellend565`] als Puffer für `w` × `h` logische Punkte.
+pub fn fuellend_puffer(b: &Rgba, w: i32, h: i32) -> kern::grafik::Puffer {
+    let mut p = kern::grafik::Puffer { w: w.max(1) as usize, h: h.max(1) as usize, px: Vec::new(), mass: kern::mass::display() };
+    p.px = fuellend565(b, p.gw() as u32, p.gh() as u32);
+    p
+}
+
 /// Zeile `y` des Bilds, das `b` füllend auf `w` × `h` zeigt (0xRRGGBB).
 pub fn fuellend_zeile(b: &Rgba, w: u32, h: u32, y: u32, zeile: &mut [u32]) {
     let (bw, bh) = (b.w as f32, b.h as f32);
@@ -1078,53 +1372,66 @@ pub fn fuellend_zeile(b: &Rgba, w: u32, h: u32, y: u32, zeile: &mut [u32]) {
 }
 
 /// Z81: mitgelieferte Hintergrundbilder: (englisch, deutsch, hell, dunkel) –
-/// gerechnet mit `werkzeuge/hintergruende_bauen.py`, 640 × 360.
-pub static MOTIVE: [(&str, &str, &[u8], &[u8]); 5] = [
-    (
-        "Shells",
-        "Schalen",
-        include_bytes!("../daten/hintergrund/schalen_hell.jpg"),
-        include_bytes!("../daten/hintergrund/schalen_dunkel.jpg"),
-    ),
-    (
-        "Dunes",
-        "Dünen",
-        include_bytes!("../daten/hintergrund/duenen_hell.jpg"),
-        include_bytes!("../daten/hintergrund/duenen_dunkel.jpg"),
-    ),
-    (
-        "Forest",
-        "Wald",
-        include_bytes!("../daten/hintergrund/wald_hell.jpg"),
-        include_bytes!("../daten/hintergrund/wald_dunkel.jpg"),
-    ),
-    (
-        "Graphite",
-        "Graphit",
-        include_bytes!("../daten/hintergrund/graphit_hell.jpg"),
-        include_bytes!("../daten/hintergrund/graphit_dunkel.jpg"),
-    ),
-    (
-        "Feathers",
-        "Federn",
-        include_bytes!("../daten/hintergrund/federn_hell.jpg"),
-        include_bytes!("../daten/hintergrund/federn_dunkel.jpg"),
-    ),
-];
+/// gerechnet mit `werkzeuge/hintergruende_bauen.py`, je Display in seiner
+/// Auflösung ([`motiv`]), gepackt mit `werkzeuge/packen.py`: So weiche JPEGs
+/// werden damit noch um ein Sechstel kleiner.
+pub static MOTIVE: [(&str, &str); 5] = [("Shells", "Schalen"), ("Dunes", "Dünen"), ("Forest", "Wald"), ("Graphite", "Graphit"), ("Feathers", "Federn")];
+
+/// Die Bilder (hell, dunkel) je Massstab; am Board steht nur der eigene Satz
+/// im Abbild.
+type Motivsatz = [[&'static [u8]; 2]; 5];
+macro_rules! motivsatz {
+    ($m:expr, $ordner:literal) => {
+        [
+            motivsatz!($m, $ordner, "schalen"),
+            motivsatz!($m, $ordner, "duenen"),
+            motivsatz!($m, $ordner, "wald"),
+            motivsatz!($m, $ordner, "graphit"),
+            motivsatz!($m, $ordner, "federn"),
+        ]
+    };
+    ($m:expr, $ordner:literal, $name:literal) => {
+        [
+            kern::mass::nur_fuer($m, include_bytes!(concat!("../daten/hintergrund/", $ordner, $name, "_hell.z"))),
+            kern::mass::nur_fuer($m, include_bytes!(concat!("../daten/hintergrund/", $ordner, $name, "_dunkel.z"))),
+        ]
+    };
+}
+static MOTIVBILDER: [Motivsatz; 3] = [motivsatz!(Mass::EINS, ""), motivsatz!(Mass::FUENF_VIERTEL, "800x480/"), motivsatz!(Mass::ZWEI, "1280x720/")];
+
+/// JPEG des Motivs `i` in der Auflösung des Displays.
+fn motiv(i: usize, dunkel: bool) -> Vec<u8> {
+    let satz = match kern::mass::display() {
+        Mass::FUENF_VIERTEL => 1,
+        Mass::ZWEI => 2,
+        _ => 0,
+    };
+    kern::dicht::eingebaut(MOTIVBILDER[satz][i][usize::from(dunkel)]).unwrap_or_default()
+}
 
 /// Hintergrund als RGB565-Bild w × h: Motiv und Verlauf gerastert (weiche
 /// Übergänge ohne Streifen), eigenes Bild wie beim Auswählen vorbereitet.
 /// Lässt sich ein Bild nicht lesen, das erste Motiv.
 pub fn hintergrund_puffer(hg: &crate::konfig::Hintergrund, dunkel: bool, w: i32, h: i32) -> kern::grafik::Puffer {
+    hintergrund_in(hg, dunkel, w, h, &mut |n| vec![0; n])
+}
+
+/// Wie [`hintergrund_puffer`]; `platz` liefert den Speicher für `n` Punkte
+/// (nur einmal gerufen).
+fn hintergrund_in(hg: &crate::konfig::Hintergrund, dunkel: bool, w: i32, h: i32, platz: &mut dyn FnMut(usize) -> Vec<u16>) -> kern::grafik::Puffer {
     use crate::konfig::{Hintergrund, VERLAEUFE};
     use kern::glas::raster565;
-    let (bw, bh) = (w.max(1) as usize, h.max(1) as usize);
+    let mass = kern::mass::display();
+    let (lw, lh) = (w.max(1) as usize, h.max(1) as usize);
+    // ab hier Gerätepunkte
+    let (w, h) = (mass.kante(lw as i32), mass.kante(lh as i32));
+    let (bw, bh) = (w as usize, h as usize);
     let mut eigen = None;
     let motiv = match hg {
         Hintergrund::Verlauf(i) => {
             let v = VERLAEUFE[(*i).min(VERLAEUFE.len() - 1)];
             let alt = kern::thema::oldschool();
-            let mut p = kern::grafik::Puffer::neu(bw, bh, 0);
+            let mut p = kern::grafik::Puffer { w: lw, h: lh, px: platz(bw * bh), mass };
             for (y, zeile) in p.px.chunks_exact_mut(bw).enumerate() {
                 let c = verlauf(v.2, v.3, y as i32, h);
                 if alt {
@@ -1137,6 +1444,13 @@ pub fn hintergrund_puffer(hg: &crate::konfig::Hintergrund, dunkel: bool, w: i32,
             }
             return p;
         }
+        // H4: Hat es nicht die Punkte dieses Displays, rechnet „@hintergrund“
+        // es gerade um; so lange steht das erste Motiv da
+        Hintergrund::Bild(_) if !mass.eins() => {
+            let (sw, sh) = bildschirm();
+            eigen = crate::konfig::hintergrund_passend(sw, sh);
+            0
+        }
         Hintergrund::Bild(datei) => {
             // Geht das Lesen einmal schief (Speicher, Karte), stünde sonst bis
             // zum Neustart ein fremdes Bild da
@@ -1145,8 +1459,14 @@ pub fn hintergrund_puffer(hg: &crate::konfig::Hintergrund, dunkel: bool, w: i32,
                 if eigen.is_some() {
                     break;
                 }
-                if let Some(b) = crate::konfig::hintergrund_lesen(w as u32, h as u32) {
-                    return kern::grafik::Puffer { w: bw, h: bh, px: b.px };
+                if let Some(b) = crate::konfig::hintergrund_roh() {
+                    let mut p = kern::grafik::Puffer { w: lw, h: lh, px: platz(bw * bh), mass };
+                    let mut zeile = vec![0u32; bw];
+                    for (y, ziel) in p.px.chunks_exact_mut(bw).enumerate() {
+                        fuellend_zeile(&b, w as u32, h as u32, y as u32, &mut zeile);
+                        ziel.iter_mut().zip(&zeile).for_each(|(p, &q)| *p = kern::grafik::zu565(q));
+                    }
+                    return p;
                 }
                 sys::debug_text(&format!("Hintergrund {datei}: vorbereitetes Bild fehlt ({versuch})\n"));
                 sys::warten(10);
@@ -1155,51 +1475,82 @@ pub fn hintergrund_puffer(hg: &crate::konfig::Hintergrund, dunkel: bool, w: i32,
         }
         Hintergrund::Motiv(i) => (*i).min(MOTIVE.len() - 1),
     };
-    let daten = eigen.as_deref().unwrap_or(if dunkel { MOTIVE[motiv].3 } else { MOTIVE[motiv].2 });
+    let mitgeliefert = if eigen.is_none() { self::motiv(motiv, dunkel) } else { Vec::new() };
+    let daten = eigen.as_deref().unwrap_or(&mitgeliefert);
     // Vorschau: gleich klein entpacken (ein Viertel), das hält die Seite
     // „Personalisieren“ nicht auf
-    let klein = (w <= 160 && h <= 90)
-        .then(|| {
-            kolibri::dekoder::verkleinert(
-                |ab, p| {
-                    let q = daten.get(ab as usize..).unwrap_or(&[]);
-                    let n = q.len().min(p.len());
-                    p[..n].copy_from_slice(&q[..n]);
-                    n
-                },
-                160 * 90,
-                1 << 20,
-            )
-            .ok()
-            .map(|v| v.bild)
-        })
-        .flatten();
+    let klein = (lw <= 160 && lh <= 90).then(|| kolibri::dekoder::verkleinert(|ab, p| { let q = daten.get(ab as usize..).unwrap_or(&[]); let n = q.len().min(p.len()); p[..n].copy_from_slice(&q[..n]); n }, (4 * bw * bh / 3) as u64, 1 << 20).ok().map(|v| v.bild)).flatten();
     // erst entpacken, dann den Puffer anlegen: der Dekoder braucht neben dem
     // Bild (900 KB) noch die Farbebenen (700 KB)
-    let bild = klein.or_else(|| {
-        if eigen.is_some() {
-            kolibri::dekoder::verkleinert(
-                |ab, p| {
-                    let q = daten.get(ab as usize..).unwrap_or(&[]);
-                    let n = q.len().min(p.len());
-                    p[..n].copy_from_slice(&q[..n]);
-                    n
-                },
-                // At 1280×800 a 640×400 decode exceeds @icon's process heap.
-                (bw as u64 * bh as u64).min(320 * 200),
-                2 << 20,
-            )
-            .ok()
-            .map(|v| v.bild)
-        } else {
-            kolibri::dekoder::dekodieren(daten).ok().and_then(|(_, mut v)| v.pop())
+    if klein.is_none() && kolibri::dekoder::masse(daten) == Some((bw as u32, bh as u32)) {
+        // genau so gross wie das Display: gleich an seinen Platz
+        let mut p = kern::grafik::Puffer { w: lw, h: lh, px: platz(bw * bh), mass };
+        if kolibri::dekoder::jpeg_gerastert(daten, bw, &mut p.px).is_ok() {
+            return p;
         }
+    }
+    let dekoder_fehler = |e: kolibri::dekoder::Fehler| {
+        sys::debug_text(&format!("Hintergrund: Dekodierung fehlgeschlagen: {e:?}\n"));
+        None
+    };
+    let bild = klein.or_else(|| {
+        if mass.eins() {
+            return match kolibri::dekoder::dekodieren(daten) {
+                Ok((_, mut v)) => v.pop().or_else(|| {
+                    sys::debug_text("Hintergrund: Dekoder lieferte kein Bild\n");
+                    None
+                }),
+                Err(e) => dekoder_fehler(e),
+            };
+        }
+        // H4: anderes Display oder von früher: so gross, wie der Speicher es
+        // erlaubt
+        const GENUG: u64 = 900 << 10;
+        let frei = sys::programm_speicher_frei().map_or(8 << 20, |f| (f as u64).saturating_sub(128 << 10));
+        let lesen = |ab: u64, p: &mut [u8]| {
+            let q = daten.get(ab as usize..).unwrap_or(&[]);
+            let n = q.len().min(p.len());
+            p[..n].copy_from_slice(&q[..n]);
+            n
+        };
+        // (im kleinen Heap des Schreibtischs käme es unscharf heraus)
+        if frei < GENUG && sys::system_platz_fuer(GENUG as usize / 2, GENUG as usize) {
+            return kern::kern_abschnitt(|| kolibri::dekoder::verkleinert(lesen, u64::MAX, GENUG))
+                .map(|v| Some(v.bild)).unwrap_or_else(dekoder_fehler);
+        }
+        kolibri::dekoder::verkleinert(lesen, u64::MAX, frei).map(|v| Some(v.bild)).unwrap_or_else(dekoder_fehler)
     });
     drop(eigen);
-    bild.map_or_else(
-        || kern::grafik::Puffer::neu(bw, bh, if dunkel { 0x141E32 } else { 0xC4D9F2 }),
-        |b| kern::grafik::Puffer { w: bw, h: bh, px: fuellend565(&b, w as u32, h as u32) },
-    )
+    // Im Massstab 1 wie bisher mit dem ganzen Zwischenbild, solange es in
+    // den Programm-Heap passt. Ein natives Display kann aber auch bei
+    // Massstab 1 sehr gross sein: dann wie bei H4 zeilenweise skalieren.
+    let bild = bild.map(|b| {
+        if (b.w, b.h) == (w as u32, h as u32) || !mass.eins() {
+            return b;
+        }
+        let s = (w as f32 / b.w as f32).max(h as f32 / b.h as f32);
+        let (sw, sh) = (((b.w as f32 * s).ceil() as usize).max(bw), ((b.h as f32 * s).ceil() as usize).max(bh));
+        let zwischen = sw.checked_mul(sh).and_then(|n| n.checked_mul(4)).expect("Hintergrund-Zwischenbild zu gross");
+        let gesamt = bw.checked_mul(bh).and_then(|n| n.checked_mul(4))
+            .and_then(|n| n.checked_add(zwischen)).and_then(|n| n.checked_add(32 * 1024))
+            .expect("Hintergrund-Speicherbedarf zu gross");
+        let passt = sys::programm_speicher_groesster_block().is_none_or(|frei| frei >= zwischen)
+            && sys::programm_speicher_frei().is_none_or(|frei| frei >= gesamt);
+        if passt { fuellend(&b, w as u32, h as u32) } else { b }
+    });
+    let mut p = kern::grafik::Puffer { w: lw, h: lh, px: platz(bw * bh), mass };
+    p.px.fill(kern::grafik::zu565(if dunkel { 0x141E32 } else { 0xC4D9F2 }));
+    let raster = |q: u32, x: usize, y: usize| raster565((q >> 16 & 255) as i32, (q >> 8 & 255) as i32, (q & 255) as i32, x as i32, y as i32);
+    if let Some(b) = bild.as_ref().filter(|b| (b.w, b.h) == (w as u32, h as u32)) {
+        p.px.iter_mut().zip(&b.px).enumerate().for_each(|(i, (p, &q))| *p = raster(q, i % bw, i / bw));
+    } else if let Some(b) = &bild {
+        let mut zeile = vec![0u32; bw];
+        for (y, ziel) in p.px.chunks_exact_mut(bw).enumerate() {
+            fuellend_zeile(b, w as u32, h as u32, y as u32, &mut zeile);
+            ziel.iter_mut().zip(&zeile).enumerate().for_each(|(x, (p, &q))| *p = raster(q, x, y));
+        }
+    }
+    p
 }
 
 /// Allocate the desktop wallpaper on demand outside @icon's arena. Decode
@@ -1208,13 +1559,89 @@ pub fn hintergrund_puffer(hg: &crate::konfig::Hintergrund, dunkel: bool, w: i32,
 fn hintergrund_global(
     hg: &crate::konfig::Hintergrund, dunkel: bool, w: i32, h: i32,
 ) -> Option<kern::grafik::Puffer> {
-    let pixels = (w.max(1) as usize).checked_mul(h.max(1) as usize)?;
+    let pixels = kern::mass::display().anzahl(w.max(1) as usize, h.max(1) as usize)?;
     let bytes = pixels.checked_mul(2)?;
     let reserve = bytes.checked_mul(2)?;
     if !sys::system_platz_fuer(reserve.checked_add(1024)?, reserve.checked_add(512 * 1024)?) {
         return None;
     }
     Some(kern::kern_abschnitt(|| hintergrund_puffer(hg, dunkel, w, h)))
+}
+
+/// H4: Das vorbereitete Hintergrundbild ist neu geschrieben: noch einmal
+/// rechnen, auch wenn sich sonst nichts geändert hat.
+static HINTERGRUND_NEU: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// H4: Das vorbereitete Bild hat nicht die Punkte dieses Displays (von früher
+/// oder aus der Sicherung eines anderen Boards): Es entsteht einmal neu, aus
+/// dem Original oder, wenn es das nicht mehr gibt, aus dem alten.
+fn hintergrund_nachholen(hg: &crate::konfig::Hintergrund, w: i32, h: i32) {
+    // (je Bild nur ein Versuch, sonst liefe es bei vollem Flash im Kreis)
+    static VERSUCHT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    let crate::konfig::Hintergrund::Bild(pfad) = hg else { return };
+    let kennung = pfad.bytes().fold(0x811C_9DC5u32, |a, b| (a ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    if kern::mass::display().eins() || crate::konfig::hintergrund_passt(w, h) || VERSUCHT.swap(kennung, R) == kennung {
+        return;
+    }
+    if let Err(e) = kern::starte_name("@hintergrund") {
+        sys::debug_text(&format!("Hintergrund: Start fehlgeschlagen ({e:?})\n"));
+    }
+}
+
+/// Was „@hintergrund“ beim letzten Auftrag meldete (im System-Heap: das
+/// Programm ist dann schon zu Ende).
+static HINTERGRUND_FEHLER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Bild `pfad` als eigenes Hintergrundbild vorbereiten und einsetzen. Es
+/// auszupacken braucht mehrere MB; die reserviert nur „@hintergrund“ und nur
+/// für diesen Augenblick. `warten` läuft zehnmal je Sekunde.
+pub fn hintergrund_waehlen(pfad: &str, warten: &mut dyn FnMut()) -> Result<(), String> {
+    let merken = |f: Option<String>| kern::kern_abschnitt(|| *HINTERGRUND_FEHLER.lock().unwrap_or_else(|e| e.into_inner()) = f);
+    merken(Some(kern::sprache::t("Not enough memory", "Zu wenig Speicher").to_string()));
+    let pid = kern::datei::starten("/sys/@hintergrund", pfad);
+    if pid > 0 {
+        while kern::ende_von(pid as u32).is_none() {
+            sys::warten(10);
+            warten();
+        }
+    }
+    // (kopieren, solange die Sperre gilt; das Original gehört dem System)
+    let f = HINTERGRUND_FEHLER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    f.map_or_else(|| if crate::konfig::hintergrund_setzen(crate::konfig::Hintergrund::Bild(pfad.to_string())) { Ok(()) } else { Err(String::new()) }, Err)
+}
+
+/// Programm „@hintergrund“ (unsichtbar): eigenes Hintergrundbild in den
+/// Punkten dieses Displays vorbereiten, am liebsten aus dem Original. Mit
+/// Pfad: für [`hintergrund_waehlen`].
+pub fn hintergrund_programm() {
+    let pfad = kern::argumente();
+    if !pfad.is_empty() {
+        let (w, h) = bildschirm();
+        let fehler = match crate::bildbetrachter::laden(&pfad) {
+            Ok(v) if crate::konfig::hintergrund_vorbereiten(&v[0], w as u32, h as u32) => None,
+            Ok(_) => Some(String::new()),
+            Err(f) => Some(f),
+        };
+        kern::kern_abschnitt(|| *HINTERGRUND_FEHLER.lock().unwrap_or_else(|e| e.into_inner()) = fehler.clone());
+        sys::ende();
+    }
+    let hg = crate::konfig::hintergrund();
+    let (w, h) = bildschirm();
+    if let crate::konfig::Hintergrund::Bild(pfad) = &hg {
+        let original = crate::bildbetrachter::laden(pfad).ok().and_then(|v| v.into_iter().next());
+        let vom_original = original.is_some();
+        let alt = || crate::konfig::hintergrund_jpeg().and_then(|d| kolibri::dekoder::dekodieren(&d).ok()).and_then(|(_, mut v)| v.pop()).or_else(crate::konfig::hintergrund_roh);
+        let d = original.or_else(alt).map(|b| crate::konfig::hintergrund_rechnen(&b, w as u32, h as u32));
+        // Inzwischen ein anderes gewählt? Dann gilt das.
+        if let Some(d) = d
+            && crate::konfig::hintergrund() == hg
+            && if vom_original { crate::konfig::hintergrund_ablegen(&d) } else { crate::konfig::hintergrund_passend_ablegen(&d) }
+        {
+            HINTERGRUND_NEU.store(true, R);
+            aussehen_anwenden();
+        }
+    }
+    sys::ende();
 }
 
 /// Z81: So wurde das Aussehen zuletzt aufgebaut (Hintergrund, dunkel?, Stil
@@ -1232,7 +1659,7 @@ static AUSSEHEN_LAEUFT: core::sync::atomic::AtomicBool = core::sync::atomic::Ato
 
 /// Kommt gleich ein Neuzeichnen, weil das Aussehen eben gewechselt hat? Vorher
 /// noch im alten zu zeichnen hielte nur auf (Z115).
-pub(crate) fn aussehen_kommt() -> bool {
+pub fn aussehen_kommt() -> bool {
     schreibtisch_da() && AUSSEHEN_LAEUFT.load(R)
 }
 
@@ -1261,7 +1688,7 @@ pub fn aussehen_anwenden() {
 /// Hintergrund rechnen, als Kulisse hinlegen, Design und Stil umschalten,
 /// alles neu zeichnen lassen. `alt` = letzter Aufbau (spart das Rechnen);
 /// bei wenig globalem Speicher bleibt vorübergehend die Grundfarbe sichtbar.
-fn aussehen_aufbauen(alt: &mut Option<Aufbau>, w: i32, h: i32) {
+fn aussehen_aufbauen(alt: &mut Option<Aufbau>, ersatz: &mut Option<kern::grafik::Puffer>, w: i32, h: i32) {
     use crate::konfig::Hintergrund;
     let neu = (crate::konfig::hintergrund(), crate::konfig::dunkel_soll(), kern::thema::oldschool());
     // „Automatisch“ hat umgeschaltet: auch das weich (sonst läuft er schon)
@@ -1275,61 +1702,79 @@ fn aussehen_aufbauen(alt: &mut Option<Aufbau>, w: i32, h: i32) {
     }
     // ein Verlauf oder eigenes Bild sieht hell und dunkel gleich aus, ein
     // Verlauf im Stil „KolibriOS“ etwas anders (nicht gerastert)
-    let gleich = alt.as_ref().is_some_and(|a| {
-        a.0 == neu.0
-            && (a.1 == neu.1 || !matches!(neu.0, Hintergrund::Motiv(_)))
-            && (a.2 == neu.2 || !matches!(neu.0, Hintergrund::Verlauf(_)))
+    let gleich = !HINTERGRUND_NEU.swap(false, R) && alt.as_ref().is_some_and(|a| {
+        a.0 == neu.0 && (a.1 == neu.1 || !matches!(neu.0, Hintergrund::Motiv(_))) && (a.2 == neu.2 || !matches!(neu.0, Hintergrund::Verlauf(_)))
     });
     if !gleich || kern::glas::desktop().is_none() {
         let t0 = sys::zeit_ns();
-        // Glas nur anlegen, wenn daneben noch ein Vollbild-Fensterpuffer passt.
-        let bild = w as usize * h as usize * 2;
-        let bildschirm = bild.saturating_mul(2);
-        let platz = || sys::system_platz_fuer(bildschirm + 1024, bildschirm + 512 * 1024);
+        let mut t_bild = t0;
+        // altes Bild zuerst freigeben (M6: nicht zwei auf einmal), wenn der
+        // System-Heap nicht für beide reicht
+        let bild = kern::mass::display().anzahl(w as usize, h as usize).unwrap_or(0) * 2;
+        let punkte = bild / 2;
+        let platz = || sys::system_platz_fuer(bild + 1024, bild + 160 * 1024);
         if !platz() {
             kern::glas::desktop_setzen(None);
         }
-        let p = hintergrund_global(&neu.0, neu.1, w, h);
-        // im System-Heap: die Kulisse gehört allen Programmen
-        let k = if let Some(p) = &p {
-            if platz() {
-                kern::kern_abschnitt(|| {
-                    let mut px = Vec::new();
-                    px.try_reserve_exact(p.px.len()).ok()?;
-                    px.extend_from_slice(&p.px);
-                    kern::glas::Kulisse::neu(kern::grafik::Puffer { w: p.w, h: p.h, px }, 0, 0, 18)
-                })
-            } else {
-                None
-            }
-        } else { None };
+        // das alte Ersatzbild zuerst weg: Mit ihm reicht der Heap des
+        // Schreibtischs nicht für ein eigenes Bild (900 KB entpackt)
+        *ersatz = None;
+        // gleich im System-Heap: die Kulisse gehört allen Programmen
+        let mut gemeinsam: Vec<u16> = Vec::new();
+        if platz() {
+            kern::kern_abschnitt(|| {
+                if gemeinsam.try_reserve_exact(punkte).is_ok() {
+                    gemeinsam.resize(punkte, 0);
+                }
+            });
+        }
+        let k = if gemeinsam.is_empty() {
+            None
+        } else {
+            let p = hintergrund_in(&neu.0, neu.1, w, h, &mut |_| core::mem::take(&mut gemeinsam));
+            t_bild = sys::zeit_ns();
+            kern::kern_abschnitt(|| kern::glas::Kulisse::neu(p, 0, 0, 18))
+        };
+        // ohne Glas bleibt wenigstens das Bild (im Heap des Schreibtischs,
+        // wenn es dort Platz hat); ein neuer Versuch folgt, sobald wieder
+        // Platz ist
+        *ersatz = if k.is_none() { hintergrund_global(&neu.0, neu.1, w, h) } else { None };
         if k.is_none() {
             sys::debug_text("Hintergrund: zu wenig Speicher für das Glas\n");
         }
         kern::glas::desktop_setzen(k);
-        sys::debug_text(&format!("Hintergrund gerechnet in {} ms\n", (sys::zeit_ns() - t0) / 1_000_000));
+        let t = sys::zeit_ns();
+        sys::debug_text(&format!("Hintergrund gerechnet in {} ms (Bild {}, Glas {})\n", (t - t0) / 1_000_000, (t_bild - t0) / 1_000_000, (t - t_bild) / 1_000_000));
+        hintergrund_nachholen(&neu.0, w, h);
     }
+    let t0 = sys::zeit_ns();
     crate::akzent::nachfuehren();
+    let t_akzent = sys::zeit_ns();
     kern::glatt::vorbereiten();
     kern::dunkel::AN.store(neu.1, R);
     *alt = Some(neu);
     // Titelleisten und alle Fenster neu
     kern::skin::neu_anwenden();
+    sys::debug_text(&format!("Aussehen: Akzent {} ms, Schrift und Skin {} ms\n", (t_akzent - t0) / 1_000_000, (sys::zeit_ns() - t_akzent) / 1_000_000));
     AUSSEHEN_LAEUFT.store(AUSSEHEN_NEU.load(R), R);
+    AUSSEHEN_DA.store(true, core::sync::atomic::Ordering::Release);
 }
 
 /// Vorerst nur das Hintergrundbild (siehe `davor` in `icon_main`).
-fn grund_zeichnen(w: i32, h: i32) {
+fn grund_zeichnen(w: i32, h: i32, ersatz: Option<&kern::grafik::Puffer>) {
     sys::neuzeichnen(1);
     sys::fenster((w - 1) as u32, (h - 1) as u32, 0x41_000000, 0, None);
-    grund_malen(w, h, kern::glas::desktop().as_deref());
+    grund_malen(w, h, kern::glas::desktop().as_deref(), ersatz);
     sys::neuzeichnen(2);
 }
 
-fn grund_malen(w: i32, h: i32, k: Option<&kern::glas::Kulisse>) {
+fn grund_malen(w: i32, h: i32, k: Option<&kern::glas::Kulisse>, ersatz: Option<&kern::grafik::Puffer>) {
     sys::malen(|z| match k {
         Some(k) => k.einsetzen(z, (0, 0, w, h), (0, 0)),
-        None => z.fuellen565(0, 0, w, h, kern::grafik::zu565(START_GRUND)),
+        None => match ersatz {
+            Some(p) => z.puffer(p, 0, 0),
+            None => z.fuellen565(0, 0, w, h, kern::grafik::zu565(START_GRUND)),
+        },
     });
 }
 
@@ -1417,15 +1862,16 @@ fn icon_zeichnen(
     lage: &Lage,
     ordnen: Option<Griff>,
     native: &[crate::apps::DesktopApp],
+    ersatz: Option<&kern::grafik::Puffer>,
 ) -> bool {
-    let t0 = sys::zeit_ns();
+    let (t0, zeichen) = (sys::zeit_ns(), kern::umriss::gerastert());
     let f = ui::farben();
     let alt = kern::thema::oldschool();
     let kulisse = kern::glas::desktop();
     let k = kulisse.as_deref();
     sys::neuzeichnen(1);
     sys::fenster((w - 1) as u32, (h - 1) as u32, 0x41_000000, 0, None);
-    grund_malen(w, h, k);
+    grund_malen(w, h, k, ersatz);
     // Z55: im Modus „Anordnen“ leere Zellen und Teile sanft hinterlegt, das
     // gezogene kräftig
     if let (Some(Griff { gezogen, hinein }), Lage::Frei(a)) = (ordnen, lage) {
@@ -1442,14 +1888,13 @@ fn icon_zeichnen(
                     }
                 }
             }
-            for (i, &(t, c, r)) in a.teile.iter().enumerate() {
+            // (Widgets sind selbst Karten: eine Platte darunter schaute nur
+            // als zweite Kante hervor)
+            for (i, &(t, c, r)) in a.teile.iter().enumerate().filter(|(_, t)| !matches!(t.0, Teil::Widget(_))) {
                 let (x, y, cw, ch) = rechteck(t, c, r);
-                ui::z_schleier(
-                    z,
-                    (x + 3, y + 3, cw - 6, ch - 6),
-                    16,
-                    (0xFFFFFF, if Some(i) == gezogen { 150 } else { 60 }),
-                );
+                // (im dunklen Design schwächer: der Name darauf ist weiss)
+                let deckung = if Some(i) == gezogen { 150 } else { 60 };
+                ui::z_schleier(z, (x + 3, y + 3, cw - 6, ch - 6), 16, (0xFFFFFF, if f.dunkel { deckung / 2 } else { deckung }));
                 if Some(i) == hinein {
                     // hier entsteht ein Ordner bzw. kommt das Symbol hinein
                     ui::z_schleier(z, (x + 3, y + 3, cw - 6, ch - 6), 16, (kern::thema::akzent(), 96));
@@ -1459,14 +1904,17 @@ fn icon_zeichnen(
     }
     let mut knoepfe = Vec::new();
     let programme = desktop_programme();
+    // Zeiten fürs Log: Symbolbilder holen, alle Programme, Ordner, Widgets
+    let (t_grund, mut symbole, mut einzeln) = (sys::zeit_ns(), 0, String::new());
     for (i, a) in programme.iter().enumerate() {
         let Some((x, y, zw, zh)) = lage.app(i, a.programm) else { continue };
         if ordnen.is_none() {
             knoepfe.push((10 + i as u32, (x, y, zw, zh)));
         }
-        // über einer dunklen Stelle dunkle Kachel und helles Zeichen
-        let sf = if alt { f } else { kern::thema::farben_ueber(k, (x + zw / 2 - SYM / 2, y + 6, SYM, SYM)) };
+        let sf = if alt { f } else { symbol_farben(k, (x, y, zw, zh)) };
+        let t = sys::zeit_ns();
         let s = crate::symbole::bereit_auf(sf, crate::symbole::ART.load(R), a.symbol, SYM);
+        symbole += sys::zeit_ns() - t;
         if alt {
             sys::malen(|z| s.mit(|s| crate::alt::zelle_zeichnen(z, s, a.name(), (x, y, zw, zh))));
             continue;
@@ -1489,6 +1937,7 @@ fn icon_zeichnen(
             z_name(z, (x, y, zw, zh), &app.title, farbe);
         });
     }
+    let t_apps = sys::zeit_ns();
     // Z125: Ordner
     if let Lage::Frei(a) = lage {
         let ordner = crate::ordner::sichtbar(&programme);
@@ -1506,11 +1955,19 @@ fn icon_zeichnen(
             });
         }
     }
+    let t_ordner = sys::zeit_ns();
     // Z50/Z55: Widgets an ihrer Stelle im Raster
     let kacheln = lage.plaetze(stand);
     STAPEL_DA.store(kacheln.iter().any(|p| p.arten.len() > 1), R);
     for p in &kacheln {
+        let t = sys::zeit_ns();
         p.malen(stand, k);
+        einzeln += &format!(" {:?} {}", p.art(), (sys::zeit_ns() - t) / 1_000_000);
+        if let (Some(Griff { gezogen: Some(i), .. }), Lage::Frei(a), false) = (ordnen, lage, alt)
+            && a.teile.get(i).is_some_and(|t| t.0 == Teil::Widget(p.arten[0]))
+        {
+            sys::malen(|z| z.ring(p.l, crate::widgets::RUND, 2, kern::thema::akzent()));
+        }
         if ordnen.is_none() {
             // (Kennung nach dem untersten: bleibt beim Blättern)
             let i = crate::widgets::ALLE.iter().position(|&a| a == p.arten[0]).unwrap_or(0) as u32;
@@ -1522,13 +1979,8 @@ fn icon_zeichnen(
         sys::malen(|z| crate::alt::anordnen_hinweis(z, w, h));
     } else if ordnen.is_some() {
         let t = match ordnen {
-            Some(Griff { hinein: Some(_), .. }) => {
-                kern::sprache::t("Let go to put it in the folder", "Loslassen legt es in den Ordner")
-            }
-            _ => kern::sprache::t(
-                "Drag to move, onto another icon for a folder, tap to finish",
-                "Ziehen verschiebt, auf ein anderes Symbol: Ordner. Tippen beendet",
-            ),
+            Some(Griff { hinein: Some(_), .. }) => kern::sprache::t("Let go to put it in the folder", "Loslassen legt es in den Ordner"),
+            _ => kern::sprache::t("Drag to move. Icon on icon makes a folder. Tap to finish.", "Ziehen verschiebt. Symbol auf Symbol gibt einen Ordner. Tippen beendet."),
         };
         let b = kern::glatt::breite(ui::Schrift::KleinFett, t) + 36;
         let l = ((w - b) / 2, h - LEISTE_H - 32, b, 28);
@@ -1548,7 +2000,18 @@ fn icon_zeichnen(
     sys::neuzeichnen(2);
     ICON_GEZEICHNET.store(true, core::sync::atomic::Ordering::Relaxed);
     crate::widgets::GEZEICHNET.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    sys::debug_text(&format!("@icon: gezeichnet in {} ms\n", (sys::zeit_ns() - t0) / 1_000_000));
+    let t = sys::zeit_ns();
+    let ms = |ns: u64| ns / 1_000_000;
+    sys::debug_text(&format!(
+        "@icon: gezeichnet in {} ms (Grund {}, Symbolbilder {}, Programme {}, Ordner {}, Widgets {}:{einzeln}; {} Byte neue Zeichen)\n",
+        ms(t - t0),
+        ms(t_grund - t0),
+        ms(symbole),
+        ms(t_apps - t_grund - symbole),
+        ms(t_ordner - t_apps),
+        ms(t - t_ordner),
+        kern::umriss::gerastert().wrapping_sub(zeichen)
+    ));
     !kacheln.is_empty()
 }
 
@@ -1607,8 +2070,10 @@ fn widget_starten(k: crate::widgets::Kachel) {
         crate::widgets::Kachel::Foto => crate::fotorahmen::kachel_pfad().unwrap_or_default(),
         _ => arg.to_string(),
     };
-    if arg.is_empty() || kern::datei::starten(&format!("/sys/{p}"), &arg) < 0 {
+    if arg.is_empty() {
         starten(p);
+    } else {
+        starten_mit(p, &arg);
     }
 }
 
@@ -1655,6 +2120,15 @@ fn ordnen_beginnen(stand: &crate::widgets::Stand) -> Ordnen {
     Ordnen { a: anordnung_berechnen(&crate::ordner::teile(&desktop_programme()), stand), zug: None, leer: None }
 }
 
+/// Während „Anordnen“ geht ein Widget oder Programm an oder aus (Einstellungen
+/// oder App-Store über die Taskleiste, Musik zu Ende).
+#[cfg_attr(target_os = "espidf", optimize(size))]
+fn ordnen_nachfuehren(ordnen: &mut Option<Ordnen>, stand: &crate::widgets::Stand) {
+    if let Some(o) = ordnen.as_mut().filter(|o| o.zug.is_none()) {
+        o.a = anordnung_berechnen(&crate::ordner::teile(&desktop_programme()), stand);
+    }
+}
+
 /// Z125: Das Teil unter `p`, wenn das gezogene `i` dort in einen Ordner fällt:
 /// ein Symbol mitten auf einem anderen oder auf einem Ordner mit Platz (am
 /// Rand der Zelle tauschen sie wie bisher).
@@ -1690,7 +2164,7 @@ fn zug_ablegen(o: &mut Ordnen, z: Zug) {
     } else {
         return;
     }
-    let mut text = o.a.text();
+    let mut text = o.a.text_mit(&crate::konfig::anordnung());
     // Der Stil „KolibriOS“ zeigt keine Ordner: Ihre Stelle bleibt gemerkt
     if kern::thema::oldschool() {
         for e in crate::konfig::anordnung().split(';').filter(|e| e.trim().starts_with("o:")) {
@@ -1722,8 +2196,9 @@ fn ordnen_maus(o: &mut Ordnen) -> (bool, bool) {
     }
     // nur ein neuer Druck beginnt (kein Finger, der aus einem Fenster herüberzieht)
     if o.zug.is_none() && o.leer.is_none() && neu {
-        // nur, wo der Desktop oben liegt (die Maske meldet auch unter Fenstern)
-        if sys::eingabe::zeichenflaeche_bei(p.0, p.1) {
+        // nur, wo der Desktop oben liegt (die Maske meldet auch unter Fenstern:
+        // Ein Regler der Schnelleinstellungen zöge sonst das Widget darunter)
+        if sys::vorn_bei(p.0, p.1) {
             let (c, r) = zelle(p.0, p.1);
             match o.a.bei(c, r) {
                 Some(i) => {
@@ -1796,13 +2271,16 @@ fn ordnen_lage(o: &Ordnen) -> (Lage, Griff) {
 pub fn icon() {
     let (w, h) = bildschirm();
     sys::maske(icon_maske());
+    sys::startet_programme();
     let mut wisch = Wisch::default();
     let mut erst = true;
     // Z81: Hintergrund, Design und Stil, wie zuletzt aufgebaut
     let mut aufbau: Option<Aufbau> = None;
+    let mut ersatz = None;
     ICON_PID.store(kern::eigene_pid().unwrap_or(0), R);
     // Z50: Stand der Widgets; jede Sekunde prüfen, bei Änderung neu zeichnen
     let mut stand = crate::widgets::stand();
+    let mut tag = crate::symbole::tag();
     let mut widgets_da = false;
     // Z55: Modus „Anordnen“
     let mut ordnen: Option<Ordnen> = None;
@@ -1821,22 +2299,26 @@ pub fn icon() {
     OBEN.store(oben_fest, R);
     let zeichnen = |stand: &crate::widgets::Stand,
                     ordnen: &Option<Ordnen>,
-                    native: &[crate::apps::DesktopApp]|
+                    native: &[crate::apps::DesktopApp],
+                    ersatz: &Option<kern::grafik::Puffer>|
      -> bool {
             match ordnen {
                 Some(o) => {
                     let (l, griff) = ordnen_lage(o);
-                    icon_zeichnen(w, h, stand, &l, Some(griff), native)
+                    icon_zeichnen(w, h, stand, &l, Some(griff), native, ersatz.as_ref())
                 }
-                None => icon_zeichnen(w, h, stand, &lage(h, stand), None, native),
+                None => icon_zeichnen(w, h, stand, &lage(h, stand), None, native, ersatz.as_ref()),
             }
         };
     // ein Schreiber aus einem früheren Leben des Schreibtischs endete mit ihm
     crate::konfig::schreiber_neu();
     let mut platz = Platzwacht { naechste: sys::zeitzaehler().wrapping_add(500), gemeldet: false };
+    let mut akku = Akkuwacht(0);
+    crate::konfig::update_melden();
     loop {
         crate::konfig::sichern_wenn_ruhig();
         platz.schritt();
+        akku.schritt();
         match sys::warte_ereignis_max(100) {
             0 => {
                 let generation = crate::apps::desktop_generation();
@@ -1845,7 +2327,7 @@ pub fn icon() {
                     match crate::apps::desktop_apps() {
                         Ok(apps) => {
                             native = apps;
-                            widgets_da = zeichnen(&stand, &ordnen, &native);
+                            widgets_da = zeichnen(&stand, &ordnen, &native, &ersatz);
                         }
                         Err(error) => sys::debug_text(&format!("@icon: native app refresh failed: {error}")),
                     }
@@ -1864,7 +2346,7 @@ pub fn icon() {
                 if crate::konfig::dunkel_soll() != kern::dunkel::AN.load(R)
                     && !kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.frage_offen()))
                 {
-                    aussehen_aufbauen(&mut aufbau, w, h);
+                    aussehen_aufbauen(&mut aufbau, &mut ersatz, w, h);
                     continue;
                 }
                 // Glas fehlt: alle 5 s nachsehen, ob jetzt Platz ist
@@ -1876,7 +2358,15 @@ pub fn icon() {
                         w as usize * h as usize * 2 + 512 * 1024,
                     )
                 {
-                    aussehen_aufbauen(&mut aufbau, w, h);
+                    aussehen_aufbauen(&mut aufbau, &mut ersatz, w, h);
+                    continue;
+                }
+                // Mitternacht oder Uhr gestellt: Das Symbol des Kalenders
+                // zeigt den Tag
+                if core::mem::replace(&mut tag, crate::symbole::tag()) != tag {
+                    symbole_vergessen();
+                    stand = crate::widgets::stand();
+                    widgets_da = zeichnen(&stand, &ordnen, &native, &ersatz);
                     continue;
                 }
                 // Review Z51: auch ohne sichtbare Kachel prüfen (z. B. Wecker
@@ -1895,16 +2385,20 @@ pub fn icon() {
                             continue;
                         }
                         stand = s;
-                        widgets_da = zeichnen(&stand, &ordnen, &native);
+                        ordnen_nachfuehren(&mut ordnen, &stand);
+                        widgets_da = zeichnen(&stand, &ordnen, &native, &ersatz);
                         KACHELN.fetch_add(1, R);
                     }
                 }
             }
             1 => {
+                if erst {
+                    sys::fensterebene(2, u32::MAX, (-2i32) as u32);
+                }
                 // geändertes Aussehen: umschalten, danach kommt das nächste
                 // Neuzeichnen (für alle Fenster)
                 if AUSSEHEN_NEU.swap(false, R) || aufbau.is_none() {
-                    aussehen_aufbauen(&mut aufbau, w, h);
+                    aussehen_aufbauen(&mut aufbau, &mut ersatz, w, h);
                     davor = !erst;
                     if !erst {
                         continue;
@@ -1914,7 +2408,7 @@ pub fn icon() {
                 // Schreibtisch rechnete gleichzeitig (0,8 s statt 0,2 s) und
                 // hielt es auf: vorerst nur das Bild, die Symbole danach
                 if core::mem::take(&mut davor) && ordnen.is_none() && sys::verdeckt() {
-                    grund_zeichnen(w, h);
+                    grund_zeichnen(w, h, ersatz.as_ref());
                     for _ in 0..80 {
                         if sys::andere_fertig() {
                             break;
@@ -1927,7 +2421,8 @@ pub fn icon() {
                     sys::maske(icon_maske());
                 }
                 stand = crate::widgets::stand();
-                widgets_da = zeichnen(&stand, &ordnen, &native);
+                ordnen_nachfuehren(&mut ordnen, &stand);
+                widgets_da = zeichnen(&stand, &ordnen, &native, &ersatz);
                 if erst {
                     sys::fensterebene(2, u32::MAX, (-2i32) as u32);
                     erst = false;
@@ -1939,7 +2434,7 @@ pub fn icon() {
                 if ordnen.is_some() && k & 0xFF == 0 && (k >> 8) & 0xFF == 27 {
                     ordnen = None;
                     ordnen_beenden();
-                    widgets_da = zeichnen(&stand, &ordnen, &native);
+                    widgets_da = zeichnen(&stand, &ordnen, &native, &ersatz);
                 }
             }
             3 => {
@@ -1956,7 +2451,7 @@ pub fn icon() {
                         Some(1) => _ = crate::einstellungen::oeffnen("widgets"),
                         Some(2) => {
                             ordnen = Some(ordnen_beginnen(&stand));
-                            widgets_da = zeichnen(&stand, &ordnen, &native);
+                            widgets_da = zeichnen(&stand, &ordnen, &native, &ersatz);
                         }
                         _ => {}
                     }
@@ -1976,7 +2471,8 @@ pub fn icon() {
                     kontextmenue((m >> 16) as i32, (m & 0xFFFF) as i32, &v)
                 };
                 if let Some(&k) = id.checked_sub(WIDGET_KNOPF).and_then(|i| crate::widgets::ALLE.get(i as usize)) {
-                    match if rechts { wahl(&[]) } else { Some(0) } {
+                    let weg = [kern::sprache::t("Remove widget", "Widget entfernen")];
+                    match if rechts { wahl(&weg[..usize::from(!kern::thema::oldschool())]) } else { Some(0) } {
                         Some(0) => {
                             let p = lage(h, &stand).plaetze(&stand).into_iter().find(|p| p.arten[0] == k);
                             // (nach „Öffnen“ im Menü war der Finger dort)
@@ -1995,6 +2491,12 @@ pub fn icon() {
                             widget_starten(p.map_or(k, |p| p.art()));
                         }
                         Some(1) => ordnen = Some(ordnen_beginnen(&stand)),
+                        Some(2) if !kern::thema::oldschool() => {
+                            // im Stapel nur das, was gerade oben liegt
+                            let art = lage(h, &stand).plaetze(&stand).into_iter().find(|p| p.arten[0] == k).map_or(k, |p| p.art());
+                            _ = crate::konfig::widgets_setzen(crate::widgets::AN.load(R) & !art.bit());
+                            crate::notify::erledigt(kern::sprache::t("Widget removed. Bring it back with “Choose widgets”", "Widget entfernt. Zurück über „Widgets wählen“"), "");
+                        }
                         _ => {}
                     }
                 } else if let Some(nr) =
@@ -2021,7 +2523,7 @@ pub fn icon() {
                         match if rechts { wahl(&weg[..n]) } else { Some(0) } {
                             Some(0) => starten(a.programm),
                             Some(1) => ordnen = Some(ordnen_beginnen(&stand)),
-                            Some(2) if n > 0 => crate::ordner::legen(a, false),
+                            Some(2) if n > 0 => crate::ordner::vom_desktop(a),
                             Some(3) if n > 1 => neu_starten(a.programm),
                             _ => {}
                         }
@@ -2032,7 +2534,7 @@ pub fn icon() {
                     }
                 }
                 if ordnen.is_some() {
-                    widgets_da = zeichnen(&stand, &ordnen, &native);
+                    widgets_da = zeichnen(&stand, &ordnen, &native, &ersatz);
                 }
             }
             6 => {
@@ -2053,7 +2555,7 @@ pub fn icon() {
                     ordnen_beenden();
                 }
                 if neu || fertig {
-                    widgets_da = zeichnen(&stand, &ordnen, &native);
+                    widgets_da = zeichnen(&stand, &ordnen, &native, &ersatz);
                 }
             }
             _ => {}
@@ -2066,10 +2568,11 @@ pub fn icon() {
 /// Platte – ändert es sich, holen sie es neu.
 static KACHELN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// Hat sich hinter dem offenen Menü ein Widget geändert, und liegt gerade
-/// kein Finger auf dem Schirm (er hielte einen Knopf, der neu entsteht)?
+/// Hat sich hinter dem offenen Menü ein Widget geändert oder ein anderes Menü
+/// geschlossen (der Tipp, der dieses öffnete), und liegt gerade kein Finger
+/// auf dem Schirm (er hielte einen Knopf, der neu entsteht)?
 pub(crate) fn dahinter_neu(stand: &mut u32) -> bool {
-    let jetzt = KACHELN.load(R);
+    let jetzt = dahinter();
     *stand != jetzt && sys::maus(2) & 1 == 0 && {
         *stand = jetzt;
         true
@@ -2077,7 +2580,13 @@ pub(crate) fn dahinter_neu(stand: &mut u32) -> bool {
 }
 
 pub(crate) fn dahinter() -> u32 {
-    KACHELN.load(R)
+    KACHELN.load(R).wrapping_add(sys::klappen() << 24)
+}
+
+/// Die Bildschirmtastatur ging auf oder zu: Wer das Startmenü antippt, während
+/// sie offen ist, sähe sie sonst weiter durch dessen Glas.
+pub(crate) fn dahinter_anders() {
+    KACHELN.fetch_add(1, R);
 }
 
 /// Z81: Nur die Widget-Kacheln neu zeichnen, deren Inhalt sich geändert hat
@@ -2107,6 +2616,7 @@ pub fn melden(titel: &str, text: &str) {
     let r = kern::datei::starten("/sys/@meldung", &a);
     if r < 0 {
         sys::debug_text(&format!("Meldung: Fehler {}", -r));
+        crate::notify::nachtragen(titel, text);
     }
 }
 
@@ -2129,8 +2639,9 @@ pub fn meldung_zeilen(inhalt: &str, breite: i32, max: usize) -> Vec<String> {
     zeilen
 }
 
-/// Zeilenabstand einer Meldung und Lage des Textes.
+/// Zeilenabstand einer Meldung, und Grösse von „OK“.
 const MELDUNG_ZEILE: i32 = 21;
+const OK_KNOPF: (i32, i32) = (110, 40);
 
 /// Meldungsdialog (Parameter: „Titel\nText“), OK per Touch.
 pub fn meldung() {
@@ -2139,11 +2650,14 @@ pub fn meldung() {
     let (titel, inhalt) = (titel.to_string(), inhalt.to_string());
     let (sw, sh) = bildschirm();
     let w = 420;
-    let zeilen = meldung_zeilen(&inhalt, w - 10 - 72 - 14, ((sh - LEISTE_H - 128) / MELDUNG_ZEILE).max(1) as usize);
+    let platz = w - 10 - 72 - 14;
+    let zeilen = meldung_zeilen(&inhalt, platz, ((sh - LEISTE_H - 128) / MELDUNG_ZEILE).max(1) as usize);
+    // (eine Zeile allein steht mittig neben dem Zeichen)
+    let ab = if zeilen.len() == 1 { 12 } else { 0 };
     let text_h = (zeilen.len() as i32 * MELDUNG_ZEILE).max(48);
     let h = 48 + 6 + text_h + 10 + 44 + 8 + 5;
     let (x, y) = ((sw - w) / 2, ((sh - LEISTE_H - h) / 2).max(0));
-    let ok: ui::Lage = (w - 10 - 110 - 8, 6 + text_h + 10, 110, 42);
+    let ok: ui::Lage = (w - 10 - OK_KNOPF.0 - 8, 6 + text_h + 10, OK_KNOPF.0, OK_KNOPF.1);
     let mut stil = kern::thema::oldschool();
     loop {
         match sys::warte_ereignis() {
@@ -2182,7 +2696,7 @@ pub fn meldung() {
                         ui::z_text(
                             z,
                             72,
-                            6 + i as i32 * MELDUNG_ZEILE + MELDUNG_ZEILE / 2 + if zeilen.len() == 1 { 12 } else { 0 },
+                            6 + ab + i as i32 * MELDUNG_ZEILE + MELDUNG_ZEILE / 2,
                             w - 90,
                             ui::Schrift::Text,
                             s,
@@ -2238,11 +2752,34 @@ impl Platzwacht {
         if gesamt == 0 || frei >= PLATZ_KNAPP.1 {
             self.gemeldet = false;
         } else if frei < PLATZ_KNAPP.0 && !core::mem::replace(&mut self.gemeldet, true) {
-            let text = kern::sprache::t(
-                "Storage almost full\nSettings and notes may not be saved.",
-                "Speicher fast voll\nEinstellungen und Notizen gehen vielleicht verloren.",
-            );
-            let _ = kern::datei::starten("/sys/@notify", &format!("\"{text}\" -tqW >einstellungen storage"));
+            let text = kern::sprache::t("Storage almost full\nSettings and notes may not be saved.", "Speicher fast voll\nEinstellungen und Notizen gehen vielleicht verloren.");
+            let _ = kern::datei::starten("/sys/@notify", &format!("\"{text}\" -tW >einstellungen storage"));
+        }
+    }
+}
+
+/// Warnt, bevor der Akku leer ist: unter 20 % und nochmals unter 10 %.
+struct Akkuwacht(u8);
+
+impl Akkuwacht {
+    fn schritt(&mut self) {
+        let p = crate::konfig::AKKU.load(R);
+        // (255: das Board misst keinen; unter Last schwankt die Spannung,
+        // darum gilt er erst ab 25 % wieder als geladen)
+        if p >= 25 {
+            self.0 = 0;
+        }
+        let stufe = match p {
+            0..10 => 2,
+            10..20 => 1,
+            _ => 0,
+        };
+        if stufe > self.0 {
+            self.0 = stufe;
+            let (titel, rest) = (kern::sprache::t("Battery low", "Akku schwach"), kern::sprache::t("left. Please charge.", "übrig. Bitte laden."));
+            // unter 10 % bleibt sie stehen
+            let bleibt = if stufe == 2 { "d" } else { "" };
+            let _ = kern::datei::starten("/sys/@notify", &format!("\"{titel}\n{p} % {rest}\" -t{bleibt}W >einstellungen battery"));
         }
     }
 }
@@ -2254,14 +2791,21 @@ pub fn waechter() {
     for (name, ende) in kern::neue_abstuerze() {
         let grund = match &ende {
             kern::Ende::Absturz(m) => m.lines().last().unwrap_or("Panik").to_string(),
-            kern::Ende::SpeicherVoll => {
-                kern::sprache::t("program memory full", "Speicher des Programms voll").to_string()
-            }
+            kern::Ende::SpeicherVoll => speicher_voll().to_string(),
             _ => continue,
         };
-        sys::debug_text(&format!("ABSTURZ: Programm {name}: {grund}"));
-        // „@fotos“ läuft unsichtbar unter der Sperre: nur ins Log (Z79)
-        if !matches!(name.as_str(), "@meldung" | "@fotos") {
+        // im Log (Extremtest-Auswertung zählt diese Zeilen); bei „Speicher
+        // voll“ dahinter, welche Rust-Belegung scheiterte
+        let genauer = match &ende {
+            kern::Ende::SpeicherVoll => kern::letzte_volle_belegung()
+                .map(|(g, f, b)| format!(" (Belegung {g} Byte, frei {} KB, grösster Block {} KB)", f / 1024, b / 1024))
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        sys::debug_text(&format!("ABSTURZ: Programm {name}: {grund}{genauer}"));
+        // „@fotos“ läuft unsichtbar unter der Sperre: nur ins Log (Z79);
+        // „@hintergrund“ hat niemand gestartet
+        if !matches!(name.as_str(), "@meldung" | "@fotos" | "@hintergrund") {
             absturz_melden(&name, &grund);
         }
         if DIENSTE.contains(&name.as_str()) {
@@ -2270,18 +2814,39 @@ pub fn waechter() {
     }
 }
 
+/// Grund, wenn der Speicher des Programms nicht reichte.
+fn speicher_voll() -> &'static str {
+    kern::sprache::t("program memory full", "Speicher des Programms voll")
+}
+
 /// Absturz melden (Rust-Panik/Speicher voll ohne Neustart, oder nach dem
 /// Neustart nach einer CPU-Ausnahme).
 pub fn absturz_melden(programm: &str, grund: &str) {
-    let text = match kern::sprache::aktuell() {
-        kern::sprache::Sprache::Englisch => {
-            format!("The program \"{programm}\" crashed and was closed.\nReason: {grund}")
-        }
-        kern::sprache::Sprache::Deutsch => {
-            format!("Das Programm \"{programm}\" ist abgestürzt und wurde beendet.\nGrund: {grund}")
-        }
-    };
-    melden(kern::sprache::t("Program crashed", "Programm abgestürzt"), &text);
+    // (von der Firmware: Die Anzeige stand still)
+    if programm == "@anzeige" {
+        return melden(
+            kern::sprache::t("Restarted", "Neu gestartet"),
+            kern::sprache::t("The screen had stopped responding, so the device restarted by itself.", "Der Bildschirm reagierte nicht mehr, darum hat das Gerät selbst neu gestartet."),
+        );
+    }
+    melden(kern::sprache::t("Program crashed", "Programm abgestürzt"), &absturztext(programm, grund));
+}
+
+pub fn absturztext(programm: &str, grund: &str) -> String {
+    let t = kern::sprache::t;
+    if kern::thema::oldschool() {
+        format!("{}\n{} {grund}", t("The program \"{}\" crashed and was closed.", "Das Programm \"{}\" ist abgestürzt und wurde beendet.").replace("{}", programm), t("Reason:", "Grund:"))
+    } else {
+        // Was jetzt hilft; der Grund ist für niemanden am Gerät und steht im Log
+        let was = if DIENSTE.contains(&programm) {
+            t("“{}” had a problem and was restarted.", "„{}“ hatte ein Problem und wurde neu gestartet.")
+        } else if grund == speicher_voll() {
+            t("“{}” ran out of memory and was closed. Close other programs, then open it again.", "Für „{}“ reichte der Speicher nicht, darum wurde es beendet. Schliesse andere Programme und öffne es dann noch einmal.")
+        } else {
+            t("“{}” closed unexpectedly. You can open it again.", "„{}“ wurde unerwartet beendet. Du kannst es wieder öffnen.")
+        };
+        was.replace("{}", crate::taskmanager::anzeige(programm))
+    }
 }
 
 // ------------------------------------------------------------ info
@@ -2313,12 +2878,40 @@ fn laufzeit_wert(s: u64) -> String {
     }
 }
 
+/// Info-Dialog: „Anleitung“ (dort zurück zu den Angaben), links neben „OK“.
+pub const INFO_HILFE: ui::Lage = (430 - 2 * OK_KNOPF.0 - 8, 201, OK_KNOPF.0, OK_KNOPF.1);
+
+/// Seite „Anleitung“ des Info-Dialogs: Lesen lässt sie sich am Handy oder am
+/// Computer besser als hier.
+fn anleitung_zeichnen() {
+    let (t, f) = (kern::sprache::t, ui::farben());
+    let seite = t("https://github.com/TheUnkn0wnC0DE/ESP32-OS/blob/main/docs/guide.md", "https://github.com/TheUnkn0wnC0DE/ESP32-OS/blob/main/docs/anleitung.md");
+    let qr = crate::qr::kodieren(seite);
+    sys::malen(|z| {
+        if let Some(q) = &qr {
+            crate::dateiserver::qr_zeichnen(z, q, (16, 8, 184, 184));
+        }
+        let (x, w) = (218, 212);
+        ui::z_text(z, x, 24, w, ui::Schrift::Titel, t("User guide", "Anleitung"), f.text);
+        let mut y = 50;
+        for absatz in [t("Scan the code with the camera of your phone.", "Lies den Code mit der Kamera deines Handys."), t("The guide covers all programs, the microSD card, backups and problems.", "Sie erklärt alle Programme, die microSD-Karte, die Sicherung und was bei Problemen hilft.")] {
+            for zeile in kern::glatt::umbrechen(ui::Schrift::Text, absatz, w) {
+                ui::z_text(z, x, y, w, ui::Schrift::Text, &zeile, f.text2);
+                y += 19;
+            }
+            y += 8;
+        }
+    });
+    ui::knopf(3, INFO_HILFE, ui::Art::Normal, t("Back", "Zurück"));
+}
+
 /// Info-Dialog „Über ESP32-OS“.
 pub fn info() {
     let t = kern::sprache::t;
     let mut stil = kern::thema::oldschool();
+    let (mut hilfe, mut neu, mut seite_ab) = (false, false, 0);
     loop {
-        match sys::warte_ereignis() {
+        match if core::mem::take(&mut neu) { 1 } else { sys::warte_ereignis() } {
             1 => {
                 let f = ui::farben();
                 let alt = kern::thema::oldschool();
@@ -2341,9 +2934,15 @@ pub fn info() {
                     sys::neuzeichnen(2);
                     continue;
                 }
-                bild_auf(&logo(72), 18, 6, |_, _| 0);
+                if hilfe {
+                    anleitung_zeichnen();
+                    ui::knopf(2, (430 - OK_KNOPF.0, 201, OK_KNOPF.0, OK_KNOPF.1), ui::Art::Haupt, "OK");
+                    sys::neuzeichnen(2);
+                    continue;
+                }
+                bild_auf(&logo(LOGO_INFO), 18, 6, |_, _| 0);
                 let frei = kern::system_frei();
-                let rechts = if (frei as u64) < 1 << 32 { crate::einstellungen::mb(frei as u64) } else { "-".into() };
+                let rechts = if (frei as u64) < 1 << 32 { crate::einstellungen::mb(frei as u64) } else { "–".into() };
                 let programme = kern::liste().len().to_string();
                 let laeuft = laufzeit_wert(sys::zeit_ns() / 1_000_000_000);
                 sys::malen(|z| {
@@ -2368,18 +2967,9 @@ pub fn info() {
                 for (i, (name, wert)) in zeilen.iter().enumerate() {
                     ui::wert_zeile(0, (16, 92 + i as i32 * 26, 414, 26), name, wert, i < 3);
                 }
-                sys::malen(|z| {
-                    ui::z_text(
-                        z,
-                        16,
-                        221,
-                        300,
-                        ui::Schrift::Klein,
-                        t("KolibriOS parts: GPL-2.0", "KolibriOS-Teile: GPL-2.0"),
-                        f.text2,
-                    )
-                });
-                ui::knopf(2, (326, 202, 104, 38), ui::Art::Haupt, "OK");
+                sys::malen(|z| ui::z_text(z, 16, 221, INFO_HILFE.0 - 24, ui::Schrift::Klein, t("KolibriOS parts: GPL-2.0", "KolibriOS-Teile: GPL-2.0"), f.text2));
+                ui::knopf(3, INFO_HILFE, ui::Art::Normal, t("User guide", "Anleitung"));
+                ui::knopf(2, (430 - OK_KNOPF.0, 201, OK_KNOPF.0, OK_KNOPF.1), ui::Art::Haupt, "OK");
                 sys::neuzeichnen(2);
             }
             2 => {
@@ -2393,6 +2983,13 @@ pub fn info() {
                 if id == 1 || id == 2 {
                     return;
                 }
+                // (beide Seiten haben den Knopf an derselben Stelle: Ein
+                // Doppeltipp führte gleich wieder zurück)
+                if id == 3 && !crate::doppeltipp(seite_ab) {
+                    hilfe = !hilfe;
+                    neu = true;
+                    seite_ab = sys::zeitzaehler();
+                }
             }
             _ => {}
         }
@@ -2401,6 +2998,18 @@ pub fn info() {
 
 #[cfg(test)]
 mod tests {
+    /// Die Meldung nennt den Grund und was hilft.
+    #[test]
+    fn startfehler_nennt_grund_und_rat() {
+        let s = startfehler("Browser", -30, Some("Musik"));
+        let (grund, rat) = s.split_once('\n').expect("zwei Sätze");
+        assert!(grund.contains("„Browser“") || grund.contains("“Browser”"), "{s}");
+        assert!(rat.contains("„Musik“") || rat.contains("“Music”") || rat.contains("“Musik”"), "{s}");
+        assert!(startfehler("Browser", -30, None).lines().count() == 2);
+        assert!(!startfehler("Browser", -(kern::datei::NICHT_GEFUNDEN as i32), Some("Musik")).contains("Musik"));
+        assert!(startfehler("Browser", -31, None).contains("31"));
+    }
+
     #[test]
     fn laufzeit() {
         // Sprache nicht umstellen (gilt für alle Tests im Prozess)
@@ -2430,15 +3039,41 @@ mod tests {
         assert!(passt(&meldung_zeilen(&"wort ".repeat(400), 320, 6)));
     }
 
+    /// Was einen Platz im neuen Satz hat, zeigt der Stil „KolibriOS“ als altes
+    /// Symbol: Es muss in der Firmware sein (GEBRAUCHT in build.rs).
+    #[test]
+    fn alte_symbole_sind_dabei() {
+        let fehlen: Vec<usize> = crate::symbole::nummern().filter(|&i| erzeugt::SYMBOLE_32[i].1 == 0).collect();
+        assert!(fehlen.is_empty(), "{fehlen:?}");
+    }
+
     /// O1: Die beim Bauen zerlegten Symbole stimmen mit dem Streifen überein.
     #[test]
     fn symbole_wie_streifen() {
         let s =
             kolibri::dekoder::dekodieren(include_bytes!("../daten/icons32.png")).expect("PNG").1.pop().expect("Bild");
         assert_eq!(s.h as usize / 32, erzeugt::SYMBOLE_ANZAHL);
-        for i in 0..erzeugt::SYMBOLE_ANZAHL {
+        for i in (0..erzeugt::SYMBOLE_ANZAHL).filter(|&i| erzeugt::SYMBOLE_32[i].1 > 0) {
             let k = symbol_entpacken(&erzeugt::SYMBOLE_32, i, 32);
             assert_eq!(k.px, s.px[i * 1024..(i + 1) * 1024], "Symbol {i} 32×32");
+        }
+    }
+
+    /// Kein Eintrag steht ohne Bild da: Was Menüs, Desktop, Einstellungen und
+    /// App-Store zeigen, kommt in die Firmware (am Gerät fehlte es still).
+    #[test]
+    fn symbole_dabei() {
+        let mut v: Vec<(String, usize)> = crate::anwendungen().iter().map(|a| (a.programm.into(), a.symbol)).collect();
+        for o in crate::startmenue::ORDNER {
+            v.extend(crate::startmenue::eintraege(o).into_iter().chain(crate::alt::menue_eintraege(o)).map(|e| (e.0, e.2)));
+        }
+        v.extend(crate::alt::seiten::KACHELN.iter().map(|k| (k.2.into(), k.3)));
+        v.extend(crate::appstore::KATALOG.iter().map(|e| (e.titel_de.into(), e.symbol)));
+        v.extend(crate::symbole::SATZ.iter().map(|s| (format!("{:?}", s.1), s.0)));
+        // Orte im Dateimanager des Stils „KolibriOS“
+        v.extend([7, 37, 50].map(|i| ("Ort".into(), i)));
+        for (name, i) in v {
+            assert!(erzeugt::SYMBOLE_32[i].1 > 0, "{name}: Symbol {i} fehlt in GEBRAUCHT (desktop/build.rs)");
         }
     }
 }

@@ -1,11 +1,15 @@
 """Einfarbige Zeichen der Oberflaeche (Z81), selbst gezeichnet.
 
     python zeichen_bauen.py <Ziel zeichen.z> [Bogen.png]
+    python zeichen_bauen.py <Ziel zeichen_5.z> --mass 5    (Guition, 1,25-fach)
+    python zeichen_bauen.py <Ziel zeichen_8.z> --mass 8    (Waveshare, 2-fach)
 
 24er Raster, Strich 1,7-2, runde Enden, achtfach ueberabgetastet. Ausgabe im
 Format von schrift_bauen.py mit vier "Schriften" (30 = 16 px, 31 = 20 px,
 32 = 24 px, 33 = 30 px), Codepunkt 0xE000 + Stelle in NAMEN (gleiche Reihenfolge wie
-`Zeichen` in kern/src/glatt.rs), gepackt: 4 Byte Groesse, dann DEFLATE.
+`Zeichen` in kern/src/glatt.rs), gepackt: 4 Byte Groesse, dann DEFLATE. Mit
+--mass (in Vierteln) entstehen dieselben vier Groessen in den Punkten des
+Displays; Lage und Groesse der Zeichen stehen dann auch in Geraetepunkten.
 """
 import struct
 import sys
@@ -21,7 +25,8 @@ kalender start pause stopp naechster voriger zufall wiederholen drehen aktualisi
 thermometer wind tropfen ort karte telefon monitor maus stift radierer eimer pipette rueckgaengig wiederherstellen
 vollbild verkleinern link qr funk sd chip palette welt bild
 ordner datei note loeschen eingabe umschalt
-rechner wuerfel zeitung konsole karten schlange mine figur pudding lineal schluessel wolke puls gitter zahlen viererreihe spiel""".split()
+rechner wuerfel zeitung konsole karten schlange mine figur pudding lineal schluessel wolke puls gitter zahlen viererreihe spiel
+kontrast aufloesen wlan_aus_alt""".split()
 Q = 8
 
 
@@ -75,8 +80,10 @@ def wlan(s, n):
 
 
 def schraeg(s):
-    s.L([(4.4, 4.4), (19.6, 19.6)], 5.2, f=0)
-    s.L([(4.4, 4.4), (19.6, 19.6)], 1.9)
+    # etwas rechts der Mitte: Bei "wlan_aus" blieben links des Strichs sonst
+    # nur Punkte von den Boegen uebrig
+    s.L([(5.6, 3.2), (20.4, 18.8)], 4, f=0)
+    s.L([(5.6, 3.2), (20.4, 18.8)], 1.8)
 
 
 def zeichnen(n, px):
@@ -119,8 +126,13 @@ def zeichnen(n, px):
     elif n == "stern_voll": F(stern(9.2, 4)); L(stern(8.8, 3.8), 1.4, True)
     elif n == "herz":
         t = np.linspace(0, 2 * np.pi, 60); h = [(12 + 8.6 * np.sin(q) ** 3, 11.6 - (7 * np.cos(q) - 2.7 * np.cos(2 * q) - 1.1 * np.cos(3 * q) - .5 * np.cos(4 * q)) * 1.02) for q in t]; F(h)
-    elif n.startswith("wlan") and n != "wlan_aus": wlan(s, int(n[4]))
-    elif n == "wlan_aus": wlan(s, 3); schraeg(s)
+    elif n.startswith("wlan") and n[4].isdigit(): wlan(s, int(n[4]))
+    elif n == "wlan_aus_alt": wlan(s, 3); schraeg(s)  # Stil „KolibriOS“, wie frueher
+    elif n == "wlan_aus":
+        # nur zwei Boegen, der Strich steiler: mit dreien blieben links davon
+        # bloss Kruemel uebrig
+        for r in (8.4, 14): B(12, 18.8, r, -136, -44, 2.0)
+        L([(6, 3.4), (18.6, 20.8)], 4.8, f=0); L([(6, 3.4), (18.6, 20.8)], 1.9); P(12, 18.4, 1.9)
     elif n == "akku_rahmen": K(2.4, 7, 19, 17, 3); R(20.8, 10, 22.4, 14, .8)
     elif n == "blitz": F([(13.6, 2.6), (5.4, 13.4), (11.2, 13.4), (10, 21.4), (18.6, 10), (12.6, 10)]); L([(13.6, 3), (6, 13), (11.6, 13), (10.4, 20.8), (18, 10.4), (12.4, 10.4)], .9, True)
     elif n == "tastatur":
@@ -250,14 +262,19 @@ def zeichnen(n, px):
                 P(x, y, 2.5)
                 if (x, y) not in ((6, 18), (12, 12), (18, 6)): P(x, y, 1.2, 0)
     elif n == "spiel": R(2.6, 7.2, 21.4, 17.6, 5.2); L([(8, 10.2), (8, 14.6)], 1.8, f=0); L([(5.8, 12.4), (10.2, 12.4)], 1.8, f=0); P(15, 13.8, 1.3, 0); P(17.8, 11, 1.3, 0)
+    elif n == "kontrast":
+        t = np.radians(np.linspace(-90, 90, 40)); B(12, 12, 8.4, 0, 360, 1.7); F([(12 + 8 * np.cos(q), 12 + 8 * np.sin(q)) for q in t])
+    elif n == "aufloesen":
+        for x, y in ((4.6, 4.6), (13.8, 4.6), (4.6, 13.8), (13.8, 13.8)): K(x, y, x + 5.6, y + 5.6, 1.6)
     else:
         raise KeyError(n)
     return s.maske()
 
 
-def bauen():
+def bauen(mass=4):
     tabellen, daten = [], bytearray()
     for kennung, px in ((30, 16), (31, 20), (32, 24), (33, 30)):
+        px = (px * mass + 2) // 4
         t = []
         for i, n in enumerate(NAMEN):
             m = np.round(zeichnen(n, px) * 15).astype(int)
@@ -281,7 +298,12 @@ def bauen():
 
 
 if __name__ == "__main__":
-    d = bauen()
+    mass = 4
+    if "--mass" in sys.argv:
+        i = sys.argv.index("--mass")
+        mass = int(sys.argv[i + 1])
+        del sys.argv[i:i + 2]
+    d = bauen(mass)
     c = zlib.compressobj(9, zlib.DEFLATED, -15, 9)
     z = c.compress(d) + c.flush()
     open(sys.argv[1], "wb").write(len(d).to_bytes(4, "little") + z)

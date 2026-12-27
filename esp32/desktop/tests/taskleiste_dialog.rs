@@ -84,6 +84,8 @@ fn ein_eintrag_je_programm() {
     desktop::shell::anwendungen_setzen(&desktop::anwendungen());
     kern::starte_name("@icon").unwrap();
     kern::starte_name("@taskbar").unwrap();
+    // (ein Fenster, das die Arbeitsfläche füllt, muss sie schon kennen)
+    bis(|| kern::fenster::mit_welt(|w| w.arbeitsflaeche.3 + 1 < kern::fenster::hoehe()), "Taskleiste hat ihren Platz");
     let uhr = kern::starte_name("uhr").unwrap();
     bis(|| sys::fenster_liste().iter().any(|f| f.pid == uhr), "Uhr");
     assert!(kern::datei::starten("/sys/bildbetrachter", "/sd0/1/Fotos/bild.png") > 0);
@@ -99,15 +101,15 @@ fn ein_eintrag_je_programm() {
         kern::fenster::mit_welt(|w| w.slots.iter().flatten().filter_map(|f| f.fenster.as_ref()).find(|f| f.titel.starts_with(titel)).map(|f| f.knoepfe.iter().filter(|k| k.system).map(|k| k.id).collect::<Vec<_>>()))
     };
     assert_eq!(min("Delete"), Some(vec![1]));
-    assert_eq!(min("Image Viewer"), Some(vec![1, 0xFFFF]));
+    assert_eq!(min("bild.png"), Some(vec![1, 0xFFFF]));
 
     // Antippen: beide weg, noch einmal: beide da, die Rückfrage oben
     let e = desktop::leiste::fenster_eintrag_mitte(1);
     tippen(e);
-    bis(|| wie("Delete").1 && wie("Image Viewer").1, "beide minimiert");
+    bis(|| wie("Delete").1 && wie("bild.png").1, "beide minimiert");
     assert_eq!(eintraege(), 2);
     tippen(e);
-    bis(|| !wie("Image Viewer").1 && wie("Delete") == (true, false), "beide zurück, Rückfrage aktiv");
+    bis(|| !wie("bild.png").1 && wie("Delete") == (true, false), "beide zurück, Rückfrage aktiv");
 
     // ein anderes Programm davor, dann wieder her
     tippen(desktop::leiste::fenster_eintrag_mitte(0));
@@ -128,20 +130,20 @@ fn ein_eintrag_je_programm() {
     // Minimieren am Fenster des Programms nimmt die Rückfrage mit
     let titelknopf = |id: u32| {
         kern::fenster::mit_welt(|w| {
-            w.slots.iter().flatten().filter_map(|f| f.fenster.as_ref()).find(|f| f.titel.starts_with("Image Viewer")).and_then(|f| f.knoepfe.iter().find(|k| k.system && k.id == id).map(|k| (f.x + k.x + k.w / 2, f.y + k.y + k.h / 2)))
+            w.slots.iter().flatten().filter_map(|f| f.fenster.as_ref()).find(|f| f.titel.starts_with("bild.png")).and_then(|f| f.knoepfe.iter().find(|k| k.system && k.id == id).map(|k| (f.x + k.x + k.w / 2, f.y + k.y + k.h / 2)))
         })
         .expect("Titelknopf")
     };
     tippen(titelknopf(0xFFFF));
-    bis(|| wie("Delete").1 && wie("Image Viewer").1, "beide minimiert (Titelknopf)");
+    bis(|| wie("Delete").1 && wie("bild.png").1, "beide minimiert (Titelknopf)");
     tippen(e);
-    bis(|| wie("Delete") == (true, false) && !wie("Image Viewer").1, "beide zurück");
+    bis(|| wie("Delete") == (true, false) && !wie("bild.png").1, "beide zurück");
 
     // Schliessen: erst die Rückfrage, das Bild bleibt, sein Menü auch zu
     tippen(titelknopf(1));
     bis(|| !da("Delete"), "Rückfrage zu");
     std::thread::sleep(Duration::from_millis(600));
-    assert!(da("Image Viewer"), "das Programm bleibt offen");
+    assert!(da("bild.png"), "das Programm bleibt offen");
     assert!(sd.join("Fotos/bild.png").exists(), "nichts gelöscht");
     let menues = kern::fenster::mit_welt(|w| w.slots.iter().flatten().filter(|f| f.name == "bildbetrachter" && f.fenster.is_some()).count());
     assert_eq!(menues, 1, "der Tipp von vorhin öffnet nachträglich kein Menü");
@@ -161,7 +163,7 @@ fn ein_eintrag_je_programm() {
         sys::eingabe::maus(x, y - i * 8, 1);
     }
     sys::eingabe::maus(x, y - 96, 0);
-    bis(|| !da("Delete") && !da("Image Viewer"), "Rückfrage und Programm zu");
+    bis(|| !da("Delete") && !da("bild.png"), "Rückfrage und Programm zu");
     assert!(sd.join("Fotos/bild.png").exists(), "nichts gelöscht");
     assert!(sys::fenster_liste().iter().any(|f| f.pid == uhr), "die Uhr bleibt");
     let _ = std::fs::remove_dir_all(&wurzel);

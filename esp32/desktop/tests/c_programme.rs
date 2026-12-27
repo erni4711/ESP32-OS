@@ -48,9 +48,12 @@ fn knopf(id: u32) {
 fn passwordgen_und_notify_per_touch() {
     kern::init(&kern::PC, desktop::PROGRAMME);
     kern::fenster::bildschirm(640, 360);
+    // PasswordGen läuft im Stil „KolibriOS“, in den anderen die eigene Seite
+    // (tests/passwort.rs)
+    kern::thema::STIL.store(kern::thema::OLDSCHOOL, std::sync::atomic::Ordering::Relaxed);
     // Knöpfe: 10 „Generate“, 20 „Copy“, 30–33 die Zeichensätze
     kern::starte_name("passwordgen").unwrap();
-    bis(|| fenster_da("Passwords"), 5, "Fenster");
+    bis(|| fenster_da("PasswordGen"), 5, "Fenster");
     foto("z3_passwordgen_start");
 
     knopf(10);
@@ -81,4 +84,36 @@ fn passwordgen_und_notify_per_touch() {
     knopf(20);
     bis(|| sys::ablage_text().is_some_and(|t| t.chars().count() == 10 && t.chars().all(|c| "!@#$%^&*_".contains(c))), 5, "Sonderzeichen-Passwort");
     foto("z3_passwordgen_sonderzeichen");
+
+    // Langer Druck auf ein Feld ohne Fokus: Solange das Menü offen ist,
+    // bleibt die Bildschirmtastatur weg (sie lag darüber), danach kommt sie
+    let (x, y) = (400, 158);
+    sys::eingabe::maus(x, y, 2);
+    let menue = ["Cut", "Copy", "Paste", "Select all"];
+    let fenster = || sys::fenster_liste().len();
+    let vorher = fenster();
+    bis(|| fenster() > vorher, 5, "Kontextmenü des Felds");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!sys::tastatur_soll().0, "Tastatur erst nach dem Menü");
+    sys::eingabe::maus(x, y, 0);
+    let (mx, my) = kolibri::dialog::kontextmenue_mitte(x, y, &menue, 3);
+    tippen(mx, my);
+    bis(|| sys::tastatur_soll().0, 5, "Tastatur nach dem Menü");
+
+    // Netzwerk-Test und Download-Test schreiben nur mit printf: Mit und ohne
+    // Netz steht ihr Fenster da und bleibt, bis man es schliesst (vorher
+    // ging alles ins Protokoll, und nach dem Antippen geschah nichts)
+    for (programm, titel) in [("http_tcp_demo", "Network test"), ("netz_laden", "Download test")] {
+        let pid = kern::starte_name(programm).unwrap();
+        bis(|| fenster_da(titel), 5, programm);
+        bis(|| fenster_da(&format!("{titel} [Finished]")), 60, "Ausgabe steht da");
+        assert!(kern::liste().iter().any(|p| p.pid == pid && !p.endet), "{programm}: bleibt offen");
+        let (x, y) = kern::fenster::mit_welt(|w| {
+            let f = w.slots[w.aktiv()?].as_ref()?.fenster.as_ref()?;
+            f.knoepfe.iter().find(|k| k.id == 1).map(|k| (f.x + k.x + k.w / 2, f.y + k.y + k.h / 2))
+        })
+        .expect("Kreuz");
+        tippen(x, y);
+        bis(|| !kern::liste().iter().any(|p| p.pid == pid), 5, "Kreuz beendet es");
+    }
 }

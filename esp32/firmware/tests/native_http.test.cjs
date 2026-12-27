@@ -10,7 +10,7 @@ test("controlled HTTP preserves target identity and rejects unsafe logging", () 
   const executable = path.join(directory, process.platform === "win32" ? "test.exe" : "test");
   try {
     const source = fs.readFileSync(path.join(__dirname, "..", "komponenten", "esp32os", "update.c"), "utf8");
-    const start = source.indexOf("static esp_http_client_handle_t oeffnen(");
+    const start = source.indexOf("// Z59: Ziel einer Weiterleitung");
     const end = source.indexOf("// ---- Schreib-Task:", start);
     if (start < 0 || end < 0) throw new Error("Cannot locate HTTP adapter in update.c");
     fs.writeFileSync(include, source.slice(start, end));

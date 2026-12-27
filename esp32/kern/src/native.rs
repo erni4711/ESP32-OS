@@ -33,7 +33,7 @@ const MAX_IO: usize = 64 * 1024;
 const MAX_TEXT: usize = 4096;
 
 pub(crate) static RUNNER: crate::ProgrammEintrag =
-    crate::ProgrammEintrag { name: "native-app", heap_kb: 512, stapel_kb: 64, start: programm };
+    crate::ProgrammEintrag { name: "native-app", heap_kb: 512, bild_kb: 0, stapel_kb: 64, start: programm };
 
 pub(crate) fn global_heap(entry: &crate::ProgrammEintrag) -> bool {
     cfg!(feature = "native-global-heap") && core::ptr::eq(entry, &RUNNER)
@@ -2572,7 +2572,7 @@ mod tests {
         assert_eq!(anzeigename(&RUNNER, "/sys/apps/ä.eapp\0secret"), Some("ä.eapp"));
         assert_eq!(anzeigename(&RUNNER, "/sys/apps/\0secret"), None);
         assert_eq!(anzeigename(&RUNNER, "/sys/apps/app.eapp"), None);
-        let other = crate::ProgrammEintrag { name: "native-app", heap_kb: 64, stapel_kb: 64, start: programm };
+        let other = crate::ProgrammEintrag { name: "native-app", heap_kb: 64, bild_kb: 0, stapel_kb: 64, start: programm };
         assert_eq!(anzeigename(&other, "/sys/apps/app.eapp\0secret"), None);
     }
 

@@ -12,12 +12,14 @@
 //!   (`kern::native`, `crate::apps`), nicht diesen statischen Katalog.
 //!
 //! Eine Zeile je Programm: Symbol, Name, Kurzbeschreibung mit Grösse, Stand
-//! und ein Knopf; beim Laden steht dort der Fortschritt. Wischen rollt.
+//! und ein Knopf; beim Laden steht dort der Fortschritt, und der Knopf bricht
+//! ab. Wischen rollt, auch beim Laden.
 //!
 //! Der Zustand „ausgeblendet“ ist eine Bitmaske über [`KATALOG`] (keine
 //! Belegung, gespeichert in den Einstellungen als `hidden_apps`).
 
 use crate::ui::{self, Art, Bildlauf, Lage, Schrift, Zeichen};
+use core::cell::RefCell;
 use core::sync::atomic::{AtomicU32, Ordering};
 use kern::sprache::t;
 use kern::sys;
@@ -51,7 +53,7 @@ pub const KATALOG: [Eintrag; 12] = [
     e("@spiel_wuerfelwelt", ("Cube World", "Würfelwelt"), ("Build in a world of blocks", "Bauen in einer Welt aus Würfeln"), 130, None),
     e("passwordgen", ("Passwords", "Passwörter"), ("Creates random passwords", "Erzeugt zufällige Passwörter"), 69, None),
     e("thashview", ("Checksums", "Prüfsummen"), ("MD5, SHA-1 and SHA-256 of a file", "MD5, SHA-1 und SHA-256 einer Datei"), 58, None),
-    e("basic_gui", ("Example GUI", "Beispiel GUI"), ("KolibriOS sample: a window", "KolibriOS-Beispiel: ein Fenster"), 2, None),
+    e("basic_gui", ("Example GUI", "Beispiel-GUI"), ("KolibriOS sample: a window", "KolibriOS-Beispiel: ein Fenster"), 2, None),
     e("boxlib_demo", ("Controls", "Steuerelemente"), ("KolibriOS sample: fields, lists", "KolibriOS-Beispiel: Felder, Listen"), 6, None),
     e("libimg_demo", ("Image demo", "Bild-Demo"), ("KolibriOS sample: show a picture", "KolibriOS-Beispiel: Bild anzeigen"), 70, None),
     e("http_tcp_demo", ("Network test", "Netzwerk-Test"), ("Fetches a web page and prints it", "Holt eine Webseite und zeigt sie"), 33, None),
@@ -103,8 +105,12 @@ const FY: i32 = 4;
 const FW: i32 = 620;
 const FH: i32 = 306;
 /// Höhe des Arbeitsbereichs; steht unten eine Meldung, ist die Liste kürzer
-const HOEHE: i32 = 253;
-const MELDUNG: Lage = (8, 212, 590, 34);
+fn innen_hoehe() -> i32 {
+    253 + crate::hoeher(24)
+}
+fn meldung_lage() -> Lage {
+    (X, 212 + crate::hoeher(14), B, 34)
+}
 const X: i32 = 8;
 const B: i32 = 590;
 const ZEILE_H: i32 = 56;
@@ -116,8 +122,24 @@ const SYMBOL: i32 = 36;
 const TEXT_X: i32 = X + 58;
 const KNOPF_W: i32 = 112;
 const KNOPF_H: i32 = 40;
-const KNOPF_X: i32 = X + B - 8 - KNOPF_W;
+/// Installieren, Entfernen, Abbrechen
 pub const K_ZEILE: u32 = 0x100;
+/// Öffnen
+pub const K_OEFFNEN: u32 = 0x200;
+/// Papierkorb neben „Öffnen“
+const KORB_W: i32 = 40;
+
+/// Spalte der Knöpfe (x, Breite). Im Stil „KolibriOS“ je Zeile einer.
+fn spalte() -> (i32, i32) {
+    let b = if kern::thema::oldschool() { KNOPF_W } else { 100 + 8 + KORB_W };
+    (X + B - 8 - b, b)
+}
+
+/// Installiert, und kein Tipp auf den Papierkorb wartet auf den zweiten:
+/// Dann stehen „Öffnen“ und der Papierkorb nebeneinander.
+fn mit_oeffnen(l: &Zustand, i: usize) -> bool {
+    !kern::thema::oldschool() && l.bestaetigen.is_none_or(|b| b.0 != i) && l.laedt.is_none_or(|a| a.0 != i) && installiert(&KATALOG[i], &l.abbilder)
+}
 
 /// Installiert? Bei Abbildern der Blick in die Partition (unbekannt am PC:
 /// wie „ausgeblendet“ sagt).
@@ -135,6 +157,18 @@ pub fn knopf_mitte(zeile: usize) -> Option<(i32, i32)> {
     ui::knopf_mitte("appstore", K_ZEILE + zeile as u32)
 }
 
+/// Wo dieser Knopf liegt, wenn die Liste um `oben` Punkte gerollt ist
+/// (Bildschirm; Tests).
+pub fn knopf_bei_versatz(zeile: usize, oben: i32) -> (i32, i32) {
+    let (x, y) = kern::fenster::mit_welt(|w| {
+        let f = w.aktiv().and_then(|s| w.slots[s].as_ref()?.fenster.as_ref());
+        f.map_or((0, 0), |f| (f.x + f.arbeitsbereich(&w.skin).0, f.y + f.arbeitsbereich(&w.skin).1))
+    });
+    let (kx, kb) = spalte();
+    let mitte = if kern::thema::oldschool() { kx + kb / 2 } else { kx + kb - KORB_W / 2 };
+    (x + mitte, y + zeile as i32 * ZEILE_H + ZEILE_H / 2 - oben)
+}
+
 struct Zustand {
     lauf: Bildlauf,
     abbilder: Vec<Option<bool>>,
@@ -142,80 +176,90 @@ struct Zustand {
     status: Option<(String, bool)>,
     /// Abbild, dessen Entfernen noch bestätigt werden muss (zweites Tippen;
     /// danach ist ein neuer Download nötig).
-    bestaetigen: Option<usize>,
+    bestaetigen: Option<(usize, u32)>,
     /// Lädt gerade: Zeile, Prozent
     laedt: Option<(usize, u32)>,
-    /// Programmsymbole und das Aussehen, für das sie gelten
-    symbole: Vec<Rgba>,
+    /// Programmsymbole und das Aussehen, für das sie gelten. Ausgepackt wird
+    /// eines, wenn seine Zeile zu zeichnen ist, die übrigen danach in Ruhe:
+    /// alle auf einmal hielten das Fenster am Board 0,2 s auf
+    symbole: RefCell<[Option<Rgba>; KATALOG.len()]>,
     aussehen: u32,
-    /// Zeilen mit Knopf im letzten Bild
-    gezeichnet: (usize, usize),
 }
 
 impl Zustand {
     /// Sichtbarer Teil der Liste.
     fn sicht(&self) -> Lage {
-        (X, 0, B + 8, if self.status.is_some() { MELDUNG.1 - 4 } else { HOEHE })
+        (X, 0, B + 8, if self.status.is_some() { meldung_lage().1 - 4 } else { innen_hoehe() })
     }
 
-    fn symbole_laden(&mut self) {
+    fn rollbild(&self) -> ui::Rollbild<'static> {
+        let sicht = self.sicht();
+        ui::Rollbild::neu(sicht, INHALT).zeilen(0, ZEILE_H).leiste((X + B + 3, 4, 3, sicht.3 - 8), 0)
+    }
+
+    /// Nach einem Wechsel des Aussehens gelten die Symbole nicht mehr.
+    fn symbole_pruefen(&mut self) {
         let aussehen = crate::leiste::aussehen_stand();
-        if self.symbole.is_empty() || self.aussehen != aussehen {
-            self.symbole = Vec::new();
-            self.symbole = KATALOG.iter().map(|e| crate::symbole::holen(e.symbol, SYMBOL)).collect();
-            self.aussehen = aussehen;
+        if core::mem::replace(&mut self.aussehen, aussehen) != aussehen {
+            self.symbole = Default::default();
         }
+    }
+
+    /// Das nächste fehlende Symbol auspacken; false: alle da.
+    fn symbol_nachladen(&self) -> bool {
+        let mut v = self.symbole.borrow_mut();
+        let fehlt = v.iter().position(Option::is_none);
+        if let Some(i) = fehlt {
+            v[i] = Some(crate::symbole::holen(KATALOG[i].symbol, SYMBOL));
+        }
+        fehlt.is_some()
     }
 }
 
 fn zeichnen(l: &mut Zustand) {
-    l.symbole_laden();
+    l.symbole_pruefen();
     sys::neuzeichnen(1);
-    sys::fenster_fuellend((FX, FY, FW, FH), 0xF0F0F0, t("App store", "App-Store"));
+    sys::fenster_fuellend((FX, FY, FW, FH + crate::hoeher(24)), 0xF0F0F0, t("App store", "App-Store"));
     ui::seite();
     STATUS.setzen(l.status.as_ref().map_or("", |(s, _)| s.as_str()));
     if let Some((s, gut)) = &l.status {
-        ui::meldung(MELDUNG, s, *gut);
+        ui::meldung(meldung_lage(), s, *gut);
     }
     liste_zeichnen(l);
     sys::neuzeichnen(2);
 }
 
-/// Liste mit Knöpfen, beschnitten auf die Sicht.
-fn liste_zeichnen(l: &mut Zustand) {
-    let sicht = l.sicht();
-    let hoch = sicht.3;
-    l.lauf.setzen(l.lauf.oben, INHALT, hoch);
-    ui::grund(sicht);
-    let kanten = ui::Kanten::merken(sicht, l.lauf.oben, INHALT);
-    sys::malbereich(Some(sicht));
-    let zeilen: Vec<(usize, i32)> = l.lauf.zeilen(KATALOG.len(), ZEILE_H, hoch).collect();
-    for &(i, y) in &zeilen {
+/// Was von der Liste zu zeichnen ist, mit Knöpfen.
+fn liste_malen(l: &Zustand, teil: &ui::Teil) {
+    for (i, y) in teil.zeilen(KATALOG.len(), ZEILE_H) {
         zeile_zeichnen(l, i, y);
+        let ((x, b), oben) = (spalte(), y + (ZEILE_H - KNOPF_H) / 2);
+        if mit_oeffnen(l, i) {
+            // (die ganze Zeile öffnet, nur der Papierkorb nicht)
+            teil.ziel(K_OEFFNEN + i as u32, (X, y, x + b - KORB_W - 4 - X, ZEILE_H));
+            teil.ziel(K_ZEILE + i as u32, (x + b - KORB_W, oben, KORB_W, KNOPF_H));
+        } else {
+            teil.ziel(K_ZEILE + i as u32, (x, oben, b, KNOPF_H));
+        }
     }
-    let f = ui::farben();
-    let (oben, fuss) = (l.lauf.oben, KATALOG.len() as i32 * ZEILE_H - l.lauf.oben);
-    sys::malen(|z| {
-        ui::z_mitte(z, X, fuss + FUSS_H / 2, B, Schrift::Klein, t("Core system is always installed.", "Das Grundsystem ist immer installiert."), f.text2);
-        kanten.z_malen(z);
-        ui::z_bildlauf(z, f, (X + B + 3, 4, 3, hoch - 8), INHALT, hoch, oben);
-    });
-    sys::malbereich(None);
-    // eine Zeile, die gerade lädt, hat keinen Knopf
-    for &(i, y) in zeilen.iter().filter(|z| l.laedt.is_none_or(|l| l.0 != z.0)) {
-        ui::ziel_in(K_ZEILE + i as u32, (KNOPF_X, y + (ZEILE_H - KNOPF_H) / 2, KNOPF_W, KNOPF_H), sicht);
+    let fuss = KATALOG.len() as i32 * ZEILE_H;
+    if teil.trifft(fuss, FUSS_H) {
+        ui::mitte(X, teil.y(fuss) + FUSS_H / 2, B, Schrift::Klein, t("Core system is always installed.", "Das Grundsystem ist immer installiert."), ui::farben().text2);
     }
-    l.gezeichnet = zeilen.first().map_or((0, 0), |a| (a.0, a.0 + zeilen.len()));
 }
 
-/// Beim Wischen nur die Liste neu (Knöpfe der alten Lage vorher weg).
-fn liste_rollen(l: &mut Zustand) {
-    sys::neuzeichnen(3);
-    for i in l.gezeichnet.0..l.gezeichnet.1 {
-        sys::knopf(0, 0, (K_ZEILE + i as u32) | 0x8000_0000, 0);
-    }
-    liste_zeichnen(l);
-    sys::neuzeichnen(2);
+fn liste_zeichnen(l: &mut Zustand) {
+    let mut lauf = l.lauf;
+    l.rollbild().zeichnen(&mut lauf, &mut |teil| liste_malen(l, teil));
+    l.lauf = lauf;
+}
+
+/// Beim Wischen; true = die Liste liegt jetzt anderswo.
+fn liste_rollen(l: &mut Zustand) -> bool {
+    let mut lauf = l.lauf;
+    let gerollt = l.rollbild().rollen(&mut lauf, &mut |teil| liste_malen(l, teil));
+    l.lauf = lauf;
+    gerollt
 }
 
 /// Zeile `i` mit Oberkante `y` (Grund schon gemalt).
@@ -235,36 +279,46 @@ fn zeile_zeichnen(l: &Zustand, i: usize, y: i32) {
         (false, false) => t("Removed", "Entfernt"),
     };
     let (art, knopf) = match (laedt, da) {
-        (Some(_), _) => (Art::Aus, t("Loading", "Lädt")),
+        (Some(_), _) => (Art::Normal, t("Cancel", "Abbrechen")),
         // zweites Tippen löscht: rot
-        (_, true) if l.bestaetigen == Some(i) => (Art::Gefahr, t("Remove", "Entfernen")),
+        (_, true) if l.bestaetigen.is_some_and(|b| b.0 == i) => (Art::Gefahr, t("Remove", "Entfernen")),
         (_, true) => (Art::Normal, t("Remove", "Entfernen")),
         (_, false) => (Art::Gewaehlt, t("Install", "Installieren")),
     };
     let prozent = laedt.map(|p| format!("{p} %")).unwrap_or_default();
     let k = kern::glas::desktop();
     let cy = y + ZEILE_H / 2;
-    // Stand (mit Haken) links neben dem Knopf, davor der Text
-    let xr = KNOPF_X - 16;
-    let xs = xr - kern::glatt::breite(Schrift::Klein, stand);
-    let breit = xs - if da { 36 } else { 12 } - TEXT_X;
+    let (kx, kb) = spalte();
+    let oeffnen = mit_oeffnen(l, i);
+    // Stand (mit Haken) links neben dem Knopf, davor der Text; „Öffnen“ sagt
+    // schon, dass es installiert ist
+    let xr = kx - 16;
+    let xs = if oeffnen { xr } else { xr - kern::glatt::breite(Schrift::Klein, stand) };
+    let breit = xs - if oeffnen { 0 } else if da { 36 } else { 12 } - TEXT_X;
+    let mut symbole = l.symbole.borrow_mut();
+    let symbol = symbole[i].get_or_insert_with(|| crate::symbole::holen(e.symbol, SYMBOL));
     sys::malen(|z| {
         let schirm = (z.schirm.0 + z.ox, z.schirm.1 + z.oy);
-        if let Some(b) = l.symbole.get(i) {
-            crate::symbole::zeichnen(z, b, X + 8 + SYMBOL / 2, cy, SYMBOL, k.as_deref(), schirm, true);
-        }
+        crate::symbole::zeichnen(z, symbol, X + 8 + SYMBOL / 2, cy, SYMBOL, k.as_deref(), schirm, true);
         ui::z_text(z, TEXT_X, cy - 9, breit, Schrift::TextFett, t(e.titel, e.titel_de), f.text);
         if let Some(p) = laedt {
             ui::z_balken(z, f, (TEXT_X, cy + 7, xr - 44 - TEXT_X, 6), p as i32 * 10);
             ui::z_rechts(z, xr, cy + 10, 42, Schrift::Klein, &prozent, f.text2);
         } else {
             ui::z_text(z, TEXT_X, cy + 11, breit, Schrift::Klein, &info, f.text2);
-            ui::z_text(z, xs, cy, xr - xs, Schrift::Klein, stand, f.text2);
-            if da {
-                ui::z_zeichen(z, xs - 12, cy, 16, Zeichen::Haken, f.gruen);
+            if !oeffnen {
+                ui::z_text(z, xs, cy, xr - xs, Schrift::Klein, stand, f.text2);
+                if da {
+                    ui::z_zeichen(z, xs - 12, cy, 16, Zeichen::Haken, f.gruen);
+                }
             }
         }
-        ui::z_knopf(z, f, (KNOPF_X, cy - KNOPF_H / 2, KNOPF_W, KNOPF_H), art, None, knopf);
+        if oeffnen {
+            ui::z_knopf(z, f, (kx, cy - KNOPF_H / 2, kb - KORB_W - 8, KNOPF_H), Art::Normal, None, t("Open", "Öffnen"));
+            ui::z_knopf(z, f, (kx + kb - KORB_W, cy - KNOPF_H / 2, KORB_W, KNOPF_H), Art::Normal, Some(Zeichen::Papierkorb), "");
+        } else {
+            ui::z_knopf(z, f, (kx, cy - KNOPF_H / 2, kb, KNOPF_H), art, None, knopf);
+        }
         ui::z_linie(z, f, TEXT_X, y + ZEILE_H - 1, X + B - 8 - TEXT_X);
     });
 }
@@ -301,20 +355,45 @@ fn ergebnis(name: &str, ok_en: &'static str, ok_de: &'static str) -> (String, bo
     if speichern() {
         (format!("{name}: {}", t(ok_en, ok_de)), true)
     } else {
-        (format!("{name}: {}", t("setting not saved (SD card?)", "Einstellung nicht gespeichert (SD-Karte?)")), false)
+        (format!("{name}: {}", t("not saved. Is the storage full?", "nicht gespeichert. Ist der Speicher voll?")), false)
     }
 }
 
-/// Installieren bzw. Entfernen von KATALOG[i].
-fn umschalten(l: &mut Zustand, i: usize) {
+/// Ein Ereignis des Fensters mitten im Download von KATALOG[i]:
+/// (abbrechen, Fenster schliessen).
+fn beim_laden(l: &mut Zustand, i: usize) -> (bool, bool) {
+    match sys::pruefe_ereignis() {
+        1 => zeichnen(l),
+        2 => while sys::taste() & 0xFF != 1 {},
+        3 => {
+            let id = sys::knopf_id() >> 8;
+            let halt = id == 1 || id == K_ZEILE + i as u32;
+            if !halt {
+                l.status = Some((t("Wait for the download to finish, or cancel it.", "Warte, bis der Download fertig ist, oder brich ihn ab.").into(), true));
+                zeichnen(l);
+            }
+            return (halt, id == 1);
+        }
+        6 => {
+            liste_rollen(l);
+        }
+        _ => {}
+    }
+    (false, false)
+}
+
+/// Installieren bzw. Entfernen von KATALOG[i]; true = Fenster schliessen.
+fn umschalten(l: &mut Zustand, i: usize) -> bool {
+    let mut zu = false;
     let e = &KATALOG[i];
     let name = t(e.titel, e.titel_de);
     let da = installiert(e, &l.abbilder);
-    let bestaetigt = l.bestaetigen.take() == Some(i);
+    let gefragt = l.bestaetigen.take().filter(|b| b.0 == i);
+    let bestaetigt = gefragt.is_some_and(|b| !crate::doppeltipp(b.1));
     match (e.abbild, da) {
         (Some(_), true) if !bestaetigt => {
-            l.bestaetigen = Some(i);
-            l.status = Some((format!("{name}: {}", t("tap Remove again to delete (download needed later)", "nochmals Entfernen tippen (danach neuer Download)")), false));
+            l.bestaetigen = gefragt.or_else(|| Some((i, sys::zeitzaehler())));
+            l.status = Some((format!("{name}: {}", t("tap Remove to confirm. You can download it again later.", "zum Bestätigen „Entfernen“ tippen. Später lässt es sich wieder laden.")), false));
         }
         (Some((platz, _)), true) => match kern::aktualisierung::abbild_entfernen(platz) {
             Ok(()) => {
@@ -328,11 +407,26 @@ fn umschalten(l: &mut Zustand, i: usize) {
             // Zeile ganz ins Bild, dort läuft der Balken
             l.status = None;
             l.laedt = Some((i, 0));
-            l.lauf.zeigen_frei(i as i32, ZEILE_H, INHALT, HOEHE);
+            l.lauf.zeigen_frei(i as i32, ZEILE_H, INHALT, innen_hoehe());
             zeichnen(l);
             STATUS.setzen(&format!("{name}: {}", t("downloading...", "wird geladen...")));
-            let mut fortschritt = |p: u32| fortschritt_zeichnen(l, i, p);
-            let r = kern::aktualisierung::abbild_installieren(platz, datei, &mut fortschritt);
+            // (der zweite Tipp eines Doppeltipps träfe schon „Abbrechen“)
+            let ab = sys::zeitzaehler();
+            while crate::doppeltipp(ab) {
+                if beim_laden(l, i).1 {
+                    return true;
+                }
+                sys::warten(2);
+            }
+            let mut halt = false;
+            let r = kern::aktualisierung::abbild_installieren(platz, datei, &mut |p| {
+                let (h, z) = beim_laden(l, i);
+                (halt, zu) = (halt || h, zu || z);
+                if l.laedt != Some((i, p)) {
+                    fortschritt_zeichnen(l, i, p);
+                }
+                halt
+            });
             l.laedt = None;
             match r {
                 Ok(()) => {
@@ -340,7 +434,7 @@ fn umschalten(l: &mut Zustand, i: usize) {
                     setzen(e.programm, true);
                     l.status = Some(ergebnis(name, "installed", "installiert"));
                 }
-                Err(f) => l.status = Some((format!("{name}: {f}"), false)),
+                Err(f) => l.status = Some((format!("{name}: {f}"), halt)),
             }
         }
         (None, true) => {
@@ -354,37 +448,50 @@ fn umschalten(l: &mut Zustand, i: usize) {
     }
     // Startmenü und Desktop neu aufbauen
     kern::sys::alle_neu_zeichnen();
+    zu
 }
 
 /// Programm „appstore“.
 pub fn programm() {
     let abbilder = KATALOG.iter().map(|e| e.abbild.and_then(|(platz, _)| kern::aktualisierung::abbild_vorhanden(platz))).collect();
-    let mut l = Zustand { lauf: Bildlauf::default(), abbilder, status: None, bestaetigen: None, laedt: None, symbole: Vec::new(), aussehen: 0, gezeichnet: (0, 0) };
+    let mut l = Zustand { lauf: Bildlauf::default(), abbilder, status: None, bestaetigen: None, laedt: None, symbole: Default::default(), aussehen: 0 };
     // Neuzeichnen, Tasten, Knöpfe, Maus (Wischen)
     sys::maske(0x27);
+    let mut fehlen = true;
+    let mut sprache = kern::sprache::aktuell();
     loop {
-        match sys::warte_ereignis() {
-            1 => zeichnen(&mut l),
+        match if fehlen { sys::warte_ereignis_max(1) } else { sys::warte_ereignis() } {
+            0 => fehlen = l.symbol_nachladen(),
+            1 => {
+                if crate::sprache_neu(&mut sprache) {
+                    (l.status, l.bestaetigen) = (None, None);
+                }
+                zeichnen(&mut l);
+                fehlen = true;
+            }
             2 => while sys::taste() & 0xFF != 1 {},
             3 => {
                 let id = sys::knopf_id() >> 8;
                 match id {
                     1 => return,
-                    k if k >= K_ZEILE && ((k - K_ZEILE) as usize) < KATALOG.len() => umschalten(&mut l, (k - K_ZEILE) as usize),
+                    k if k >= K_OEFFNEN && ((k - K_OEFFNEN) as usize) < KATALOG.len() => {
+                        crate::shell::starten(KATALOG[(k - K_OEFFNEN) as usize].programm);
+                        continue;
+                    }
+                    k if k >= K_ZEILE && ((k - K_ZEILE) as usize) < KATALOG.len() => {
+                        if umschalten(&mut l, (k - K_ZEILE) as usize) {
+                            return;
+                        }
+                    }
                     _ => continue,
                 }
                 zeichnen(&mut l);
             }
             6 => {
-                let s = sys::rollen().1;
-                if s != 0 && l.lauf.schieben(s, INHALT, l.sicht().3) {
-                    // Blättern bricht eine offene Rückfrage ab
-                    if l.bestaetigen.take().is_some() {
-                        l.status = None;
-                        zeichnen(&mut l);
-                    } else {
-                        liste_rollen(&mut l);
-                    }
+                // Blättern bricht eine offene Rückfrage ab
+                if liste_rollen(&mut l) && l.bestaetigen.take().is_some() {
+                    l.status = None;
+                    zeichnen(&mut l);
                 }
             }
             _ => {}
@@ -422,7 +529,7 @@ mod tests {
         for e in &KATALOG {
             for (i, groesse, stand) in [(e.info.0, GROESSE.0, "Installed"), (e.info.1, GROESSE.1, "Installiert")] {
                 let n = i.chars().count() + if e.abbild.is_some() { 3 + groesse.len() } else { 0 };
-                assert!(n as i32 * 8 <= KNOPF_X - 16 - 8 * stand.len() as i32 - 36 - TEXT_X, "{i}");
+                assert!(n as i32 * 8 <= X + B - 8 - KNOPF_W - 16 - 8 * stand.len() as i32 - 36 - TEXT_X, "{i}");
             }
         }
     }

@@ -7,6 +7,7 @@
 //! die Sektion „system“ unverändert ist (Prüfsumme vom ersten Start, im NVS)
 //! und der Testwert ganz oder gar nicht geschrieben wurde.
 
+use kern::ordnen::Ordnen;
 use crate::store::Nvs;
 use esp_idf_svc::sys;
 use konsole::start::Speicher;
@@ -38,7 +39,7 @@ fn haken(n: usize) {
 fn system_stand(datei: &str) -> String {
     let mut e = kolibri::libini::eintraege(datei, "system");
     e.retain(|(k, _)| !k.eq_ignore_ascii_case("clock"));
-    e.sort();
+    e.ordnen();
     e.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(";")
 }
 

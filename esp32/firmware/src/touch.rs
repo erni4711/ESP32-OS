@@ -14,7 +14,7 @@
 use crate::board::{ADDR_TOUCH, I2C_HZ, LCD_H, LCD_W, TOUCH_INT, TOUCH_POLL_MS};
 use crate::hw::{self, spawn_pinned, zeroed};
 use crate::i2c::Bus;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use esp_idf_svc::sys::{self, EspError, esp};
 use pudding_core::input::MAX_TOUCH;
 use std::sync::{Arc, Mutex};
@@ -234,6 +234,9 @@ struct Shared {
     watch_changes: u32,
 }
 
+/// H2: Bildwechsel-Zähler, als zuletzt eine neue Lage der Finger eintraf.
+pub static ANGEKOMMEN: AtomicU32 = AtomicU32::new(0);
+
 /// Touch im eigenen Thread (Kern 0, über der Spielschleife).
 pub struct TouchReader {
     shared: Arc<Mutex<Shared>>,
@@ -253,6 +256,7 @@ impl TouchReader {
         spawn_pinned(c"touch", 0, 10, 6 * 1024, move || {
             let mut last_level = watch.map(hw::is_low);
             let mut since_read = 0;
+            let mut zuletzt = Points::default();
             loop {
                 if touch.interrupt {
                     // Auf den Interrupt warten (Sicherheitsnetz: spätestens nach 20 ms).
@@ -268,6 +272,10 @@ impl TouchReader {
                 }
                 since_read = 0;
                 let pts = touch.read();
+                if pts != zuletzt {
+                    zuletzt = pts;
+                    ANGEKOMMEN.store(crate::display::refreshes(), Ordering::Release);
+                }
                 let changed = watch.zip(last_level).map(|(pin, old)| {
                     let now = hw::is_low(pin);
                     last_level = Some(now);

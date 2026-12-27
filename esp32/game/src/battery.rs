@@ -21,7 +21,7 @@ const CURVE: [(u32, u8); 12] = [
     (4200, 100),
 ];
 
-/// Ladestand in Prozent; `None` außerhalb von 2,8–4,5 V (kein Akku
+/// Ladestand in Prozent; `None` ausserhalb von 2,8–4,5 V (kein Akku
 /// angeschlossen oder Messung falsch).
 pub fn percent(mv: u32) -> Option<u8> {
     if !(2800..=4500).contains(&mv) {
@@ -73,6 +73,6 @@ mod tests {
         assert_eq!(percent(5000), None);
         let mut s = Smoother::default();
         assert_eq!(s.push(4000), 4000);
-        assert!(s.push(3000) > 3800, "einzelner Ausreißer wird gedämpft");
+        assert!(s.push(3000) > 3800, "einzelner Ausreisser wird gedämpft");
     }
 }

@@ -4,9 +4,11 @@
 
 use desktop::gesten::{Gesten, TP_FAKTOR};
 use kern::{KernAlloc, ProgrammEintrag, sys};
-use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
+
+mod massstab;
+use massstab::Foto;
 
 #[global_allocator]
 static A: KernAlloc = KernAlloc;
@@ -29,7 +31,7 @@ fn ziel() {
     }
 }
 
-static P: &[ProgrammEintrag] = &[ProgrammEintrag { name: "ziel", heap_kb: 256, stapel_kb: 128, start: ziel }];
+static P: &[ProgrammEintrag] = &[ProgrammEintrag { name: "ziel", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: ziel }];
 
 fn bis(mut f: impl FnMut() -> bool, was: &str) {
     let t = Instant::now();
@@ -48,6 +50,7 @@ fn schritt(g: &mut Gesten, t: &mut u64, f: [Option<(i32, i32)>; 2], dt: u64) {
 #[test]
 fn touchpad_zeiger_tippen_halten() {
     kern::init(&kern::PC, P);
+    massstab::setzen();
     kern::fenster::bildschirm(640, 360);
     kern::skin::anwenden(kern::skin::STANDARD, 2).unwrap();
     kern::starte_name("ziel").unwrap();
@@ -74,11 +77,10 @@ fn touchpad_zeiger_tippen_halten() {
     schritt(&mut g, &mut t, [None, None], 100);
     bis(|| KNOPF.load(Ordering::SeqCst) == 9 << 8, "Klick am Zeiger");
     std::thread::sleep(Duration::from_millis(100));
-    let (w, h, px) = sys::foto();
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
-    desktop::bild_schreiben(&dir.join("d10_touchpad.png"), &spatz::image::encode_png(w, h, &px));
+    let mit = Foto::jetzt();
+    mit.ablegen("d10_touchpad");
     // Zeiger sichtbar: Pfeilspitze (schwarzer Rand) an der Zeigerposition
-    assert_ne!(px[(p.1 as usize) * w + p.0 as usize], kern::grafik::von565(kern::grafik::zu565(0xC03030)), "Pfeil liegt über dem Ziel");
+    assert_ne!(mit.bei(p.0, p.1), kern::grafik::von565(kern::grafik::zu565(0xC03030)), "Pfeil liegt über dem Ziel");
     // Halten = Rechtsklick am Zeiger
     KNOPF.store(0, Ordering::SeqCst);
     // > 450 ms Pause, sonst gilt „Tippen + gleich aufsetzen“ als Ziehen
@@ -93,8 +95,5 @@ fn touchpad_zeiger_tippen_halten() {
     // Touchpad aus: Zeiger verschwindet, normales Tippen wirkt wieder an der Fingerstelle
     sys::eingabe::touchpad_setzen(false);
     std::thread::sleep(Duration::from_millis(50));
-    let (_, _, px2) = sys::foto();
-    let i = (p.1 as usize) * w + p.0 as usize;
-    assert_ne!(px2[i], px[i], "ohne Touchpad kein Zeiger (Pfeilspitze weg)");
-    let _ = h;
+    assert_ne!(Foto::jetzt().bei(p.0, p.1), mit.bei(p.0, p.1), "ohne Touchpad kein Zeiger (Pfeilspitze weg)");
 }

@@ -93,7 +93,7 @@ cherry 13.0 10.6 -73
 block   7.4 10.0 -73   6 6 15        f4efe0 e0d4b8
 checkpoint 7.4 10.0 -71.2
 
-# --- 5. Die heiße Ecke: Weinflaschen und Pizzakartons ------------------------------------
+# --- 5. Die heisse Ecke: Weinflaschen und Pizzakartons ------------------------------------
 cyl     0.8 10.4 -73    1.1 16   1e5a2a c89a5a
 cherry  0.8 11.3 -73
 cyl    -3.2 11.0 -74.4  1.1 17   6a1e2e c89a5a

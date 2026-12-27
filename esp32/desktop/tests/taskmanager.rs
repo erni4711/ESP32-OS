@@ -8,11 +8,13 @@
 //! Systemdienste lassen sich nicht beenden, Beenden ohne Auswahl.
 
 use desktop::gesten::Gesten;
-use desktop::taskmanager::{BEENDEN, FX, FY, LISTE_Y, ZEILE_H};
+use desktop::taskmanager::{FY, LISTE_Y, beenden_lage, zeile_h};
 use kern::{KernAlloc, sys};
-use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+
+mod massstab;
+use massstab::Foto;
 
 #[global_allocator]
 static A: KernAlloc = KernAlloc;
@@ -50,9 +52,7 @@ impl Finger {
 
 fn foto(name: &str) {
     std::thread::sleep(Duration::from_millis(300));
-    let (w, h, px) = sys::foto();
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
-    desktop::bild_schreiben(&dir.join(format!("{name}.png")), &spatz::image::encode_png(w, h, &px));
+    Foto::jetzt().ablegen(name);
 }
 
 fn da(titel: &str) -> bool {
@@ -64,37 +64,35 @@ fn laeuft(name: &str) -> bool {
 }
 
 /// Arbeitsbereich des Taskmanagers (Rand 5, Kopf 48).
-const AX: i32 = FX + 5;
+const AX: i32 = 15;
 const AY: i32 = FY + 48;
 
 fn zeile(i: usize) -> (i32, i32) {
-    (AX + 120, AY + LISTE_Y + i as i32 * ZEILE_H + ZEILE_H / 2)
+    (AX + 120, AY + LISTE_Y + i as i32 * zeile_h() + zeile_h() / 2)
 }
 
 fn beenden() -> (i32, i32) {
-    (AX + BEENDEN.0 + BEENDEN.2 / 2, AY + BEENDEN.1 + BEENDEN.3 / 2)
+    let (x, y, b, h) = beenden_lage();
+    (AX + x + b / 2, AY + y + h / 2)
 }
 
 /// Statuszeile (links vom Knopf) zeigt das Warnzeichen (orange)?
 fn status_rot() -> bool {
-    let (w, _, px) = sys::foto();
-    let y0 = (AY + BEENDEN.1) as usize;
-    (y0..y0 + BEENDEN.3 as usize).any(|y| {
-        (AX as usize + 8..AX as usize + 420).any(|x| {
-            let p = px[y * w as usize + x];
-            let (r, g, b) = ((p >> 16 & 255) as i32, (p >> 8 & 255) as i32, (p & 255) as i32);
-            r > g + 50 && r > b + 80
-        })
+    let (_, y, _, h) = beenden_lage();
+    Foto::jetzt().teil((AX + 8, AY + y, 412, h)).into_iter().any(|p| {
+        let (r, g, b) = ((p >> 16 & 255) as i32, (p >> 8 & 255) as i32, (p & 255) as i32);
+        r > g + 50 && r > b + 80
     })
 }
 
 #[test]
 fn taskmanager_beendet_haengendes_programm() {
-    let wurzel = std::env::temp_dir().join("esp32os_a6_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_a6_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\n").unwrap();
     kern::init(&kern::PC, desktop::PROGRAMME);
+    massstab::setzen();
     kern::fenster::bildschirm(640, 360);
     kern::skin::anwenden(kern::skin::STANDARD, 2).unwrap();
     kern::datei::einhaengen("/sys", &wurzel);
@@ -130,6 +128,11 @@ fn taskmanager_beendet_haengendes_programm() {
     f.tippen(bx, by);
     bis(status_rot, "Hinweis ohne Auswahl");
     foto("a6_ohne_auswahl");
+    // Der Hinweis bleibt lesbar, auch wenn sich darunter Zahlen ändern, und
+    // geht nach ein paar Sekunden von selbst
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(status_rot(), "Hinweis steht noch");
+    bis(|| !status_rot(), "Hinweis geht von selbst");
 
     // Systemdienst: lässt sich nicht beenden
     let i = desktop::taskmanager::liste().iter().position(|p| p.name == "@taskbar").unwrap();
@@ -212,6 +215,6 @@ fn taskmanager_beendet_haengendes_programm() {
     f.t += 600;
     std::thread::sleep(Duration::from_millis(400));
     assert!(knopf(), "„Beenden“ nach dem Rollen");
-    f.tippen(FX + desktop::taskmanager::FW - 30, FY + 24);
+    f.tippen(desktop::breites_fenster().0 + desktop::breites_fenster().1 - 30, FY + 24);
     bis(|| !laeuft("taskmanager"), "× nach dem Rollen");
 }

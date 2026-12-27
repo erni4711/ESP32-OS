@@ -97,6 +97,23 @@ fn langer_druck_auf_freie_stelle() {
     f.halten(frei, 700);
     std::thread::sleep(Duration::from_millis(300));
     foto("z104_menue");
+    // Kommt etwas nach vorn (hier wie ein Wecker, der klingelt), geht das
+    // Menü zu: Der erste Tipp gälte sonst ihm und nicht „Stopp“
+    let menues = || kern::fenster::mit_welt(|w| w.slots.iter().flatten().filter(|f| f.klappe && f.fenster.is_some()).count());
+    assert_eq!(menues(), 1);
+    // (eine Mitteilung stört es nicht)
+    kern::datei::starten("/sys/@notify", "'Akku voll' -I");
+    bis(|| kern::fenster::mit_welt(|w| w.slots.iter().flatten().any(|f| f.name == "@notify" && f.fenster.is_some())), "Mitteilung");
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(menues(), 1, "das Menü bleibt offen");
+    let uhr = kern::starte_name("uhr").unwrap();
+    bis(|| sys::fenster_liste().iter().any(|f| f.pid == uhr), "Uhr");
+    bis(|| menues() == 0, "Menü zu");
+    kern::beende(uhr);
+    bis(|| !laeuft("uhr"), "Uhr zu");
+    std::thread::sleep(Duration::from_millis(500));
+    f.halten(frei, 700);
+    std::thread::sleep(Duration::from_millis(300));
     // Hintergrund ändern: Einstellungen, zur Auswahl gerollt
     f.tippen(eintrag(0));
     bis(|| offen("Einstellungen"), "Einstellungen");

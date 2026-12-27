@@ -22,7 +22,7 @@ int cmd_waitfor(char param[]) {
 	while(1) {
 		for (i = 1;;i++) {
 			n = kol_process_info(i, buf1k);
-			PID = *(buf1k+30);
+			memcpy(&PID, buf1k+30, sizeof(unsigned)); // (one byte ended at 127)
 			STATE = *(buf1k+50);
 			if (PID == sel_pid)
 				if(9 == STATE)

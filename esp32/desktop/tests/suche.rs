@@ -97,7 +97,9 @@ fn suche_per_touch() {
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\nwidgets=0\nrecent=uhr,rechner\n").unwrap();
     // Z143: was die Suche auf der Karte findet
     let sd = wurzel.join("sd");
+    let lang = format!("Gartenbuch\n{}Zuletzt: Rhabarber teilen", "Beete lockern, Wasser nachfüllen.\n".repeat(400));
     for (n, t) in [
+        ("ESP32-OS/Notizen/Gartenbuch.txt", lang.as_str()),
         ("ESP32-OS/Notizen/Velo.txt", "Velo\nSchlauch 28 Zoll"),
         ("ESP32-OS/Notizen/Werkstatt.txt", "Werkstatt\nLampe links, VELO zum Service bringen"),
         ("ESP32-OS/Notizen/Einkauf.txt", "Einkauf\nMilch"),
@@ -109,6 +111,9 @@ fn suche_per_touch() {
         std::fs::create_dir_all(sd.join(n).parent().unwrap()).unwrap();
         std::fs::write(sd.join(n), t).unwrap();
     }
+    // was der Browser geladen hat, liegt immer im internen Speicher
+    std::fs::create_dir_all(wurzel.join("Downloads")).unwrap();
+    std::fs::write(wurzel.join("Downloads/Fahrplan.pdf"), "x").unwrap();
     kern::init(&kern::PC, desktop::PROGRAMME);
     kern::fenster::bildschirm(640, 360);
     kern::skin::anwenden(kern::skin::STANDARD, 2).unwrap();
@@ -156,6 +161,29 @@ fn suche_per_touch() {
     f.tippen(knopf("Search", 2));
     bis(|| !offen("Search"), "Suche geschlossen");
 
+    // Der Tastaturknopf der Taskleiste auf dem leeren Desktop: auch die Suche,
+    // sonst käme das Getippte nirgends an
+    f.tippen(desktop::ui::knopf_mitte("@taskbar", 3).expect("Tastaturknopf"));
+    bis(|| offen("Search") && sys::tastatur_soll().0, "Suche vom Tastaturknopf");
+    tippen_text(&mut f, "kal");
+    bis(|| suche::angezeigt() == "kalender", "Treffer kal");
+    f.tippen(knopf("Search", 2));
+    bis(|| !offen("Search"), "Suche geschlossen");
+
+    // Ohne Tastatur liegt darunter der Desktop: Ein Tipp dorthin schliesst die
+    // Suche wie das Startmenü, sonst bliebe sie hinter dem Programm liegen
+    suche_oeffnen(&mut f);
+    let (x, y) = desktop::tastatur::sondertaste("weg", 640);
+    f.tippen((x, desktop::tastatur::oben() + y));
+    bis(|| !sys::tastatur_soll().0, "Tastatur weg");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(offen("Search"), "die Suche bleibt mit ihren Treffern");
+    // (und wie dieses hat sie in der Taskleiste keinen Eintrag)
+    let eintraege = kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.slots.iter().flatten().filter(|z| z.name == "@taskbar").filter_map(|z| z.fenster.as_ref()).flat_map(|f| &f.knoepfe).filter(|k| k.id >= 100).count()));
+    assert_eq!(eintraege, 0, "Einträge in der Taskleiste");
+    f.tippen((372, 262));
+    bis(|| !offen("Search"), "Tipp auf den Desktop schliesst die Suche");
+
     // Z143: Notizen (Name und Text), Termine und Dateien; nicht, was im
     // Papierkorb liegt oder sich nicht öffnen lässt
     let heute = kern::zeit::tage_aus_datum(2026, 12, 21);
@@ -175,10 +203,32 @@ fn suche_per_touch() {
     f.tippen(treffer_mitte(0));
     bis(|| desktop::kalender::tag_zuletzt() == 24, "der Tag im Kalender");
     foto("z143_termin");
+    // (auch das letzte Wort einer langen Notiz)
+    suche_oeffnen(&mut f);
+    tippen_text(&mut f, "rhab");
+    bis(|| suche::angezeigt() == "#Gartenbuch", "Ende einer langen Notiz");
+    f.tippen(knopf("Search", 2));
+    bis(|| !offen("Search"), "Suche geschlossen");
+    suche_oeffnen(&mut f);
+    tippen_text(&mut f, "fahrp");
+    bis(|| suche::angezeigt() == "#Fahrplan.pdf", "aus dem Browser geladen");
+    f.tippen(knopf("Search", 2));
+    bis(|| !offen("Search"), "Suche geschlossen");
     suche_oeffnen(&mut f);
     tippen_text(&mut f, "wint");
     bis(|| suche::angezeigt() == "#Wintermorgen.mp3", "Musik");
     f.tippen(knopf("Search", 2));
     bis(|| !offen("Search"), "Suche geschlossen");
+
+    // „Timer“ und „Wecker“ öffnen die Uhr gleich dort, auch wenn sie offen ist
+    use desktop::uhr::K_T_START;
+    let start = || kern::fenster::knopf_mitte("uhr", K_T_START).is_some();
+    for (wort, timer) in [("timer", true), ("wecker", false)] {
+        suche_oeffnen(&mut f);
+        tippen_text(&mut f, wort);
+        bis(|| suche::angezeigt() == "uhr", "Treffer Uhr");
+        f.tippen(treffer_mitte(0));
+        bis(|| !offen("Search") && offen("Clock") && start() == timer, wort);
+    }
     assert!(kern::neue_abstuerze().is_empty());
 }

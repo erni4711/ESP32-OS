@@ -11,7 +11,7 @@ use crate::math::{Frustum, Mat4, Vec3, Vec4, smoothstep, tan};
 use alloc::vec::Vec;
 
 const FOG_LUT_SIZE: usize = 1024;
-/// Guard-Band in Vielfachen der halben Bildgröße.
+/// Guard-Band in Vielfachen der halben Bildgrösse.
 const GUARD: f32 = 8.0;
 
 const OUT_NEAR: u8 = 1;
@@ -272,7 +272,7 @@ impl Renderer {
         }
     }
 
-    /// Reserviert Scratch-Speicher vorab (größtes Mesh, Anzahl Zeichenaufrufe,
+    /// Reserviert Scratch-Speicher vorab (grösstes Mesh, Anzahl Zeichenaufrufe,
     /// Bildhöhe), damit im laufenden Spiel keine Allokationen mehr anfallen.
     pub fn reserve(&mut self, max_vertices: usize, max_items: usize, max_height: usize) {
         self.vc.reserve(max_vertices);
@@ -481,7 +481,7 @@ impl Renderer {
         true
     }
 
-    /// Zeichnet ein bildschirmausgerichtetes Quadrat mit Weltgröße `size`.
+    /// Zeichnet ein bildschirmausgerichtetes Quadrat mit Weltgrösse `size`.
     pub fn draw_sprite(&mut self, fb: &mut Framebuffer, pos: Vec3, size: f32, color: Color) {
         let v = Vec4::from_vec3(pos, 1.0);
         let w = self.rw.dot(v);
@@ -528,7 +528,7 @@ impl Renderer {
             let c = it.model.transform_point(store.get(it.mesh).bounds.center);
             let depth = (c - self.cam_pos).dot(self.cam_fwd);
             if depth > it.params.cull_distance || depth < it.params.cull_near {
-                continue; // Detailstufe: außerhalb des LOD-Bereichs
+                continue; // Detailstufe: ausserhalb des LOD-Bereichs
             }
             order.push((depth + it.params.sort_bias, i as u32));
         }
@@ -554,7 +554,7 @@ impl Renderer {
         self.order = order;
     }
 
-    /// Schließt den Frame ab: Himmel in leere Pixel, Nebel über alles
+    /// Schliesst den Frame ab: Himmel in leere Pixel, Nebel über alles
     /// Gezeichnete, Sonnenscheibe. Leert dabei gleich den Tiefenpuffer für den
     /// nächsten Frame (spart einen eigenen Durchlauf über den Puffer).
     pub fn finish(&mut self, fb: &mut Framebuffer) {
@@ -1155,7 +1155,7 @@ mod tests {
 
     #[test]
     fn near_plane_clipping_keeps_ground_visible() {
-        // Großer Boden, der hinter der Kamera beginnt → muss geclippt werden.
+        // Grosser Boden, der hinter der Kamera beginnt → muss geclippt werden.
         let (mut fb, mut r, mut cam, env) = setup();
         cam.look_at(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, -5.0));
         let ground =

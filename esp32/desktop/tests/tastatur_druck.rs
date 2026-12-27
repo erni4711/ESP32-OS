@@ -40,9 +40,9 @@ fn editor() {
 }
 
 static P: &[ProgrammEintrag] = &[
-    ProgrammEintrag { name: "editor", heap_kb: 256, stapel_kb: 128, start: editor },
-    ProgrammEintrag { name: "@tastatur", heap_kb: 512, stapel_kb: 128, start: desktop::tastatur::dienst },
-    ProgrammEintrag { name: "@taskbar", heap_kb: 512, stapel_kb: 128, start: desktop::leiste::taskbar },
+    ProgrammEintrag { name: "editor", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: editor },
+    ProgrammEintrag { name: "@tastatur", heap_kb: 512, bild_kb: 0, stapel_kb: 128, start: desktop::tastatur::dienst },
+    ProgrammEintrag { name: "@taskbar", heap_kb: 512, bild_kb: 0, stapel_kb: 128, start: desktop::leiste::taskbar },
 ];
 
 fn bis(mut f: impl FnMut() -> bool, was: &str) {

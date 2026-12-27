@@ -1,13 +1,14 @@
 //! P4-Nachweis (PC): Ohne gespeicherte Einstellungen startet `@start` die
 //! Ersteinrichtung. Per Touch: Deutsch, US-Tastatur, WLAN (W3: Netz wählen,
-//! Passwort über die Bildschirmtastatur, verbunden und gemerkt; Treiber
-//! simuliert), Jahr + 1, Uhr stellen, Fertig → Werte in der ini, `setup=1`,
+//! Passwort über die Bildschirmtastatur, erst vertippt, dann verbunden und
+//! gemerkt, beim Verbinden vor und zurück; Treiber simuliert), Jahr + 1, Uhr stellen, Fertig → Werte in der ini, `setup=1`,
 //! danach kein Assistent mehr.
 
 use desktop::ersteinrichtung as ein;
 use desktop::gesten::Gesten;
 use kern::{KernAlloc, sys};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 #[global_allocator]
@@ -59,6 +60,8 @@ fn netz(ssid: &str, rssi: i32, s: kern::wlan::Sicherheit, ax: bool) -> kern::wla
     kern::wlan::Netz { ssid: ssid.into(), rssi, kanal: 1, sicherheit: s, ax }
 }
 
+/// „Firmware“-Faden steht: Ein Verbindungsaufbau dauert an.
+static HALT: AtomicBool = AtomicBool::new(false);
 static SIM: std::sync::OnceLock<&'static kern::wlan::Simulation> = std::sync::OnceLock::new();
 
 fn sim_suchen() -> u32 {
@@ -103,7 +106,7 @@ fn tippe(f: &mut Finger, text: &str) {
 
 #[test]
 fn ersteinrichtung_per_touch() {
-    let wurzel = std::env::temp_dir().join("esp32os_p4_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_p4_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(&wurzel).unwrap();
     kern::init(&kern::PC, desktop::PROGRAMME);
@@ -115,13 +118,16 @@ fn ersteinrichtung_per_touch() {
     let sim: &'static kern::wlan::Simulation = Box::leak(Box::new(kern::wlan::Simulation::neu(vec![
         (netz("Heimnetz", -50, kern::wlan::Sicherheit::Wpa2Wpa3, true), "sommerwind".into()),
         (netz("Gast", -66, kern::wlan::Sicherheit::Offen, false), String::new()),
+        (netz("Altes WEP", -80, kern::wlan::Sicherheit::Wep, false), String::new()),
     ])));
     SIM.set(sim).ok();
     assert!(kern::wlan::treiber_setzen(Box::new(Weiter(sim))));
     std::thread::spawn(|| {
         let t0 = Instant::now();
         loop {
-            kern::wlan::wache(t0.elapsed().as_millis() as u64);
+            if !HALT.load(Relaxed) {
+                kern::wlan::wache(t0.elapsed().as_millis() as u64);
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
     });
@@ -167,11 +173,36 @@ fn ersteinrichtung_per_touch() {
     bis(|| sim_suchen() >= 1, "WLAN-Schritt sucht Netze");
     std::thread::sleep(Duration::from_millis(400));
     foto("p4_wlan");
+    // Ein langer Satz unter der Liste steht ganz da, auf zwei Zeilen
+    let (x, y) = knopf(ein::WLAN + desktop::wlan::ZEILE + 2);
+    f.tippen(x, y);
+    foto("p4_wlan_wep");
+    let (b, _, px) = sys::foto();
+    let dunkel = |p: u32| (p & 0xFF) + (p >> 8 & 0xFF) + (p >> 16 & 0xFF) < 240;
+    let zeilen: Vec<bool> = (weiter.1 - 18..weiter.1 + 18).map(|y| (190..440).any(|x| dunkel(px[(y * b as i32 + x) as usize]))).collect();
+    assert_eq!(zeilen.windows(2).filter(|w| !w[0] && w[1]).count(), 2, "Textzeilen der Meldung");
     let (x, y) = knopf(ein::WLAN + desktop::wlan::ZEILE);
     f.tippen(x, y);
     bis(|| da("Passwort für Heimnetz"), "Passwort-Dialog");
-    tippe(&mut f, "sommerwind");
-    f.tippen(20 + 5 + 380 + 45, 48 + 3 + 21);
+    // vertippt: Der Dialog kommt wieder, der Text steht noch da
+    let ok = (20 + 5 + 380 + 45, 48 + 3 + 21);
+    tippe(&mut f, "sommerwin");
+    f.tippen(ok.0, ok.1);
+    bis(|| da("Falsches Passwort? Heimnetz"), "Dialog kommt wieder");
+    HALT.store(true, Relaxed);
+    tippe(&mut f, "d");
+    f.tippen(ok.0, ok.1);
+    bis(|| kern::wlan::zustand().verbindet, "verbindet");
+    // solange es verbindet: „Überspringen“ und „Zurück“ gehen (erst muss die
+    // Bildschirmtastatur weg sein, sie liegt über den Knöpfen)
+    std::thread::sleep(Duration::from_millis(700));
+    f.tippen(weiter.0, weiter.1);
+    bis(|| desktop::ui::knopf_mitte("ersteinrichtung", ein::ZONE).is_some(), "Zeitzone");
+    let (x, y) = knopf(ein::ZURUECK);
+    f.tippen(x, y);
+    bis(|| desktop::ui::knopf_mitte("ersteinrichtung", ein::WLAN + desktop::wlan::ZEILE).is_some(), "zurück beim WLAN");
+    assert!(kern::wlan::zustand().verbindet, "die Verbindung läuft weiter");
+    HALT.store(false, Relaxed);
     bis(|| kern::wlan::zustand().verbunden, "verbunden");
     bis(|| kern::wlan::bekannte() == ["Heimnetz"], "gemerkt");
     std::thread::sleep(Duration::from_millis(600));
@@ -180,6 +211,18 @@ fn ersteinrichtung_per_touch() {
     // Uhr-Schritt zeigt diese Zeit, nicht die beim Start gelesene
     let ntp = kern::zeit::tage_aus_datum(2031, 5, 5) * 86_400 + 9 * 3600;
     kern::zeit::unix_setzen(ntp);
+    f.tippen(weiter.0, weiter.1);
+    // Zeitzone: eine nach Osten und zurück (Sommer in Zürich: UTC+2)
+    std::thread::sleep(Duration::from_millis(300));
+    let versatz = || kern::zeit::lokal(kern::zeit::unix()) - kern::zeit::unix();
+    assert_eq!(versatz(), 7200, "Zürich vorgewählt");
+    foto("p4_zone");
+    let (x, y) = knopf(ein::ZONE + 1);
+    f.tippen(x, y);
+    bis(|| versatz() == 3600, "Lagos ohne Sommerzeit");
+    let (x, y) = knopf(ein::ZONE);
+    f.tippen(x, y);
+    bis(|| versatz() == 7200, "wieder Zürich");
     f.tippen(weiter.0, weiter.1);
     std::thread::sleep(Duration::from_millis(300));
     let jahr = |u: i64| kern::zeit::datum_aus_tagen(kern::zeit::lokal(u).div_euclid(86_400)).0;
@@ -206,7 +249,7 @@ fn ersteinrichtung_per_touch() {
     f.tippen(weiter.0, weiter.1);
     bis(|| !da("Willkommen bei ESP32-OS"), "Assistent geschlossen");
     let ini = desktop::konfig::nachsehen(&wurzel.join("settings/esp32os.ini")).unwrap();
-    for k in ["setup=1", "language=de", "keyboard=us", "clock="] {
+    for k in ["setup=1", "language=de", "keyboard=us", "timezone=zurich", "clock="] {
         assert!(ini.contains(k), "{k} in {ini}");
     }
     assert!(!desktop::konfig::einrichtung_noetig(), "nach dem Abschluss kein Assistent mehr");

@@ -6,6 +6,7 @@
 
 use crate::board::{I2S_BCLK, I2S_DOUT, I2S_MCLK, I2S_WS};
 use crate::hw::{spawn_pinned, zeroed};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use esp_idf_svc::sys::{self, EspError, esp};
 use pudding_core::audio::{CmdQueue, Klangquelle, SAMPLE_RATE};
 
@@ -35,6 +36,12 @@ impl Klangquelle for MitProgrammen {
         kern::ton::dazumischen(out);
     }
 }
+
+/// Lautstärke des Geräts in den Spielen (0..=10); im Desktop regelt sie jedes
+/// Programm selbst.
+pub static LAUT: AtomicU8 = AtomicU8::new(10);
+/// Schirm aus, das Spiel steht: Der Ton auch, danach geht er dort weiter.
+pub static STUMM: AtomicBool = AtomicBool::new(false);
 
 /// Zeit im Synthesizer (µs, Messung).
 pub static RENDER_US: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -84,11 +91,16 @@ fn run(tx: Tx, mut synth: Box<dyn Klangquelle>) {
     loop {
         synth.poll(&QUEUE);
         let t0 = crate::hw::now_us();
-        synth.render(&mut pcm);
+        if STUMM.load(Relaxed) {
+            pcm.fill(0);
+        } else {
+            synth.render(&mut pcm);
+        }
+        let laut = i32::from(LAUT.load(Relaxed));
         RENDER_US.fetch_add((crate::hw::now_us() - t0) as u32, core::sync::atomic::Ordering::Relaxed);
         // Ein Lautsprecher: beide Kanäle gemischt auf links und rechts.
         for (f, out) in pcm.as_chunks::<2>().0.iter().zip(bytes.as_chunks_mut::<4>().0) {
-            let [lo, hi] = (((f[0] as i32 + f[1] as i32) / 2) as i16).to_le_bytes();
+            let [lo, hi] = (((f[0] as i32 + f[1] as i32) * laut / 20) as i16).to_le_bytes();
             out.copy_from_slice(&[lo, hi, lo, hi]);
         }
         let mut written = 0usize;

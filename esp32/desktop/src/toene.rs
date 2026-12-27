@@ -56,6 +56,9 @@ pub fn abstand_ns() -> u64 {
     }
 }
 
+/// So laut klingeln Wecker und Timer mindestens.
+const WECKER_MIND: u8 = 3;
+
 /// Lautstärke des `n`-ten Wecktons, wenn er leise beginnt: alle zwei Töne eine
 /// Stufe mehr, bis zur eingestellten.
 fn angeschwollen(v: u8, n: u32) -> u8 {
@@ -78,7 +81,13 @@ impl Toene {
         if !klingelt {
             self.geklingelt = 0;
         }
-        let v = if klingelt && ANSCHWELLEN.load(Relaxed) { angeschwollen(voll, self.geklingelt) } else { voll };
+        // (auch bei „Ton aus“ zu hören: Verschlafen ist schlimmer)
+        let laut = voll.max(WECKER_MIND);
+        let v = match klingelt {
+            true if ANSCHWELLEN.load(Relaxed) => angeschwollen(laut, self.geklingelt),
+            true => laut,
+            false => voll,
+        };
         if self.lautstaerke != Some(v) {
             self.lautstaerke = Some(v);
             f(AudioCmd::SfxVolume(v));
@@ -149,6 +158,14 @@ mod tests {
         crate::uhr::KLINGELN.store(0, Relaxed);
         assert_eq!(runde(&mut t), [AudioCmd::SfxVolume(6), AudioCmd::MusicVolume(6)]);
         ANSCHWELLEN.store(false, Relaxed);
+        // Ton aus: Der Wecker ist trotzdem zu hören
+        konfig::LAUTSTAERKE.store(0, Relaxed);
+        crate::uhr::KLINGELN.store(1, Relaxed);
+        assert_eq!(runde(&mut t), [AudioCmd::SfxVolume(3), AudioCmd::MusicVolume(3)]);
+        crate::uhr::KLINGELN.store(0, Relaxed);
+        assert_eq!(runde(&mut t), [AudioCmd::SfxVolume(0), AudioCmd::MusicVolume(0)]);
+        konfig::LAUTSTAERKE.store(6, Relaxed);
+        assert_eq!(runde(&mut t), [AudioCmd::SfxVolume(6), AudioCmd::MusicVolume(6)]);
         WECKTON.store(0, Relaxed);
         weckton_probe();
         assert_eq!(runde(&mut t), [AudioCmd::Sfx(Sfx::Checkpoint)]);

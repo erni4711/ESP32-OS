@@ -8,7 +8,8 @@
 
 use kern::{datei, sys};
 use kolibri::dekoder::{self, Format, Rgba};
-use std::sync::{Arc, Mutex, MutexGuard};
+use kern::schloss::{Mutex, MutexGuard};
+use std::sync::Arc;
 
 /// Wo das Bild liegt.
 #[derive(Clone, Debug, PartialEq)]
@@ -262,16 +263,31 @@ fn bildkopf(d: &[u8], kurz: bool) -> Option<(usize, u8)> {
 fn text(d: &[u8]) -> String {
     let Some((&art, d)) = d.split_first() else { return String::new() };
     let s = match art {
-        1 | 2 => {
-            let klein = d.starts_with(&[0xFF, 0xFE]);
-            let d = if klein || d.starts_with(&[0xFE, 0xFF]) { &d[2..] } else { d };
-            let u: Vec<u16> = d.chunks_exact(2).map(|p| if klein { u16::from_le_bytes([p[0], p[1]]) } else { u16::from_be_bytes([p[0], p[1]]) }).collect();
-            String::from_utf16_lossy(&u)
-        }
+        1 | 2 => utf16(d),
         3 => String::from_utf8_lossy(d).into_owned(),
         _ => return lateinisch(d),
     };
     texte(&s)
+}
+
+/// UTF-16, die Marke am Anfang sagt, in welcher Reihenfolge.
+fn utf16(d: &[u8]) -> String {
+    let klein = d.starts_with(&[0xFF, 0xFE]);
+    let d = if klein || d.starts_with(&[0xFE, 0xFF]) { &d[2..] } else { d };
+    let u: Vec<u16> = d.chunks_exact(2).map(|p| if klein { u16::from_le_bytes([p[0], p[1]]) } else { u16::from_be_bytes([p[0], p[1]]) }).collect();
+    String::from_utf16_lossy(&u)
+}
+
+/// Text einer Datei oder Antwort aus dem Netz, die kein UTF-8 ist: So
+/// speichern ältere Programme unter Windows (Editor, Tabellen als CSV), und
+/// statt der Umlaute stünden Kästchen da. Kommen vor der ersten falschen Stelle schon Umlaute in UTF-8 vor, ist
+/// sie nur beschädigt oder abgeschnitten.
+pub fn fremder_text(d: &[u8]) -> String {
+    match core::str::from_utf8(d) {
+        _ if d.starts_with(&[0xFF, 0xFE]) || d.starts_with(&[0xFE, 0xFF]) => utf16(d),
+        Err(e) if e.error_len().is_some() && d[..e.valid_up_to()].is_ascii() => windows(d),
+        _ => String::from_utf8_lossy(d).into_owned(),
+    }
 }
 
 /// Mehrere Werte trennt ein Nullzeichen.
@@ -279,8 +295,12 @@ fn texte(s: &str) -> String {
     s.split('\0').map(|t| t.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(", ")
 }
 
-/// Latin-1, mit den Zeichen, die Windows an dessen freie Stellen setzt.
 fn lateinisch(d: &[u8]) -> String {
+    texte(&windows(d))
+}
+
+/// Latin-1, mit den Zeichen, die Windows an dessen freie Stellen setzt.
+fn windows(d: &[u8]) -> String {
     let zeichen = |b: &u8| match b {
         0x80 => '€',
         0x84 => '„',
@@ -293,7 +313,7 @@ fn lateinisch(d: &[u8]) -> String {
         0x97 => '—',
         _ => char::from(*b),
     };
-    texte(&d.iter().map(zeichen).collect::<String>())
+    d.iter().map(zeichen).collect()
 }
 
 /// Der Inhalt eines Ogg-Stroms ab einer Seite: Zwischen den Stücken stehen
@@ -551,12 +571,14 @@ impl Listenleser {
         g.faden || !g.fertig.is_empty()
     }
 
-    /// Gelesenes übernehmen; true, wenn sich eine Zeile dadurch ändert.
-    pub fn abholen(&mut self, name: impl Fn(usize) -> String) -> bool {
+    /// Gelesenes übernehmen: die Zeilen, die dadurch anders aussehen.
+    pub fn abholen(&mut self, name: impl Fn(usize) -> String) -> Vec<usize> {
         let fertig = core::mem::take(&mut halten(&self.gemeinsam).fertig);
-        let mut anders = false;
+        let mut anders = Vec::new();
         for (i, z) in fertig {
-            anders |= self.zeile(i, &name(i)) != z;
+            if self.zeile(i, &name(i)) != z {
+                anders.push(i);
+            }
             self.zeilen[i].0 = Some(z);
         }
         anders
@@ -576,7 +598,7 @@ impl Drop for Listenleser {
 pub const SEITE: i32 = 68;
 pub const SEITE_KLEIN: i32 = 40;
 
-/// Fertiges Cover in beiden Grössen.
+/// Fertiges Cover in beiden Grössen (Gerätepunkte).
 pub struct Bild {
     pub gross: Vec<u16>,
     pub klein: Vec<u16>,
@@ -634,12 +656,12 @@ fn dekodieren(pfad: &str, c: Cover, halt: &dyn Fn() -> bool) -> Option<Bild> {
     // möglichst stark verkleinern, es muss nur die Fläche füllen
     let (w, h) = dekoder::masse(&kopf).map_or((0, 0), |(w, h)| (u64::from(w), u64::from(h)));
     drop(kopf);
-    let seite = SEITE as u64;
+    let seite = kern::mass::punkte(SEITE) as u64;
     let max_px = (w.div_ceil(8) * h.div_ceil(8)).clamp(4 * seite * seite, crate::bildbetrachter::MAX_PIXEL);
     // dem Spieler bleiben 256 KB
     let frei = sys::programm_speicher_frei().map_or(16 << 20, |f| f as u64).saturating_sub(256 * 1024);
     let b: Rgba = dekoder::verkleinert(lesen, max_px, frei).ok()?.bild;
-    (b.w > 0 && b.h > 0).then(|| Bild { gross: crate::shell::fuellend565(&b, SEITE as u32, SEITE as u32), klein: crate::shell::fuellend565(&b, SEITE_KLEIN as u32, SEITE_KLEIN as u32) })
+    (b.w > 0 && b.h > 0).then(|| Bild { gross: crate::shell::fuellend_quadrat(&b, SEITE), klein: crate::shell::fuellend_quadrat(&b, SEITE_KLEIN) })
 }
 
 #[derive(Default)]

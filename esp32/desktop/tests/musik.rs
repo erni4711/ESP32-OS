@@ -106,7 +106,7 @@ fn messen(m: &Mitschnitt, ms: u32) -> (f64, f64) {
 
 #[test]
 fn musik_spielt_pause_weiter_naechster() {
-    let wurzel = std::env::temp_dir().join("esp32os_a5_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_a5_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     let sys_dir = wurzel.join("sys");
     let sd = wurzel.join("sd");
@@ -210,4 +210,93 @@ fn musik_spielt_pause_weiter_naechster() {
     bis(5, || musik::modi() == (false, 0), "beides wieder aus");
     f.knopf(musik::K_SPIELEN);
     bis(10, || !zustand().1, "Pause am Schluss");
+
+    // Ein in „Dateien“ angetipptes Lied spielt im offenen Musikfenster, auch
+    // aus einem Ordner, der dort nicht in der Liste steht
+    let laeuft = || kern::liste().iter().filter(|p| p.name == "musik" && !p.endet).count();
+    let anderer = sd.join("Podcast");
+    std::fs::create_dir_all(&anderer).unwrap();
+    std::fs::copy(daten.join("Testton 1.mp3"), anderer.join("Folge 7.mp3")).unwrap();
+    for (ordner, i, titel, hz_soll) in [("/sd0/1/ESP32-OS/Musik", 1, "Testton 2.mp3", 1850.0..2800.0), ("/sd0/1/Podcast", 0, "Folge 7.mp3", 340.0..1800.0)] {
+        kern::datei::starten("/sys/dateimanager", ordner);
+        let k = desktop::dateimanager::K_EINTRAG + i;
+        bis(10, || desktop::dateimanager::pfad_zuletzt() == ordner && desktop::ui::knopf_mitte("dateimanager", k).is_some(), "Dateien offen");
+        // (früher gälte der Tipp als zweiter Teil eines Doppeltipps)
+        std::thread::sleep(Duration::from_millis(500));
+        let (x, y) = desktop::ui::knopf_mitte("dateimanager", k).unwrap();
+        f.tippen(x, y);
+        bis(10, || zustand().0 == titel && zustand().1, "Lied aus Dateien spielt");
+        std::thread::sleep(Duration::from_millis(400));
+        let (rms, hz) = messen(&m, 250);
+        assert!(rms > 1000.0 && hz_soll.contains(&hz), "{titel}: RMS {rms:.0}, {hz:.0} Hz");
+        assert_eq!(laeuft(), 1, "kein zweites Musikfenster");
+        assert!(desktop::ui::knopf_mitte("musik", musik::K_SPIELEN).is_some_and(|_| sys::fenster_liste().iter().any(|w| w.titel == "Music")), "das Fenster ist da");
+        kern::fenster::knopf_druecken("dateimanager", 1);
+        bis(10, || !kern::liste().iter().any(|p| p.name == "dateimanager"), "Dateien zu");
+    }
+
+    // Neu geöffnet: alles, wo Musik liegt, auch was mit Interpret und Album
+    // auf eine gewöhnliche Karte kopiert wurde
+    kern::fenster::knopf_druecken("musik", 1);
+    bis(10, || laeuft() == 0, "Musik zu");
+    let album = sd.join("Music/Interpret/Album");
+    std::fs::create_dir_all(&album).unwrap();
+    std::fs::copy(daten.join("Testton 1.mp3"), album.join("Aus dem Album.mp3")).unwrap();
+    std::fs::write(album.join("._Aus dem Album.mp3"), "macOS").unwrap();
+    kern::starte_name("musik").unwrap();
+    bis(10, || desktop::ui::knopf_mitte("musik", musik::K_TITEL + 2).is_some(), "drei Titel");
+    assert!(desktop::ui::knopf_mitte("musik", musik::K_TITEL + 3).is_none(), "nur drei");
+    f.knopf(musik::K_TITEL + 2);
+    bis(10, || zustand().0 == "Aus dem Album.mp3" && zustand().1, "Titel aus dem Album");
+    f.knopf(musik::K_SPIELEN);
+    bis(10, || !zustand().1, "Pause ganz am Schluss");
+
+    // Eine kaputte Datei dazwischen hält die übrigen nicht auf
+    kern::fenster::knopf_druecken("musik", 1);
+    bis(10, || laeuft() == 0, "Musik zu (2)");
+    std::fs::write(album.join("Bruch.mp3"), "kein Ton ".repeat(2000)).unwrap();
+    std::fs::copy(daten.join("Testton 2.mp3"), album.join("Chor.mp3")).unwrap();
+    kern::starte_name("musik").unwrap();
+    bis(10, || desktop::ui::knopf_mitte("musik", musik::K_TITEL + 2).is_some(), "fünf Titel");
+    f.knopf(musik::K_TITEL + 2);
+    bis(10, || zustand().0 == "Aus dem Album.mp3" && zustand().1, "Titel vor dem kaputten");
+    bis(15, || zustand().0 == "Chor.mp3" && zustand().1, "der übernächste spielt");
+    f.knopf(musik::K_ZURUECK);
+    bis(10, || zustand().0 == "Bruch.mp3" && !zustand().1, "von Hand gewählt: gemeldet");
+    foto("z_musik_kaputt");
+
+    // „Alle wiederholen“: Auch über kaputte am Ende der Liste geht es weiter,
+    // und bei lauter kaputten bleibt es beim ersten davon stehen
+    kern::fenster::knopf_druecken("musik", 1);
+    bis(10, || laeuft() == 0, "Musik zu (3)");
+    let kaputt = |n: usize| (1..=n).for_each(|i| std::fs::write(album.join(format!("Ende {i}.mp3")), "kein Ton ".repeat(2000)).unwrap());
+    kaputt(2);
+    kern::starte_name("musik").unwrap();
+    bis(10, || desktop::ui::knopf_mitte("musik", musik::K_TITEL + 4).is_some(), "sieben Titel");
+    f.knopf(musik::K_WIEDERHOLEN);
+    bis(5, || musik::modi() == (false, 1), "Wiederholen: alle (2)");
+    f.knopf(musik::K_TITEL + 4);
+    bis(10, || zustand().0 == "Chor.mp3" && zustand().1, "der letzte ganze Titel");
+    bis(15, || zustand().0 == "Testton 1.mp3" && zustand().1, "wieder von vorn");
+    kern::fenster::knopf_druecken("musik", 1);
+    bis(10, || laeuft() == 0, "Musik zu (4)");
+    kaputt(9);
+    kern::starte_name("musik").unwrap();
+    bis(10, || desktop::ui::knopf_mitte("musik", musik::K_TITEL + 4).is_some(), "vierzehn Titel");
+    f.knopf(musik::K_TITEL + 4);
+    bis(10, || zustand().0 == "Chor.mp3" && zustand().1, "der letzte ganze Titel (2)");
+    bis(15, || zustand().0 == "Ende 1.mp3" && !zustand().1, "beim ersten kaputten");
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!((zustand().0.as_str(), zustand().1), ("Ende 1.mp3", false), "bleibt dort");
+
+    // In „Dateien“ umbenannt, während die Liste offen ist: Sie zeigt den neuen
+    // Namen, und das Lied spielt
+    kern::fenster::knopf_druecken("musik", 1);
+    bis(10, || laeuft() == 0, "Musik zu (5)");
+    kern::starte_name("musik").unwrap();
+    bis(10, || desktop::ui::knopf_mitte("musik", musik::K_TITEL + 2).is_some(), "Liste offen");
+    assert_eq!(kern::datei::umbenennen("/sd0/1/Music/Interpret/Album/Aus dem Album.mp3", "Abendlied.mp3"), kern::datei::OK);
+    std::thread::sleep(Duration::from_millis(1500));
+    f.knopf(musik::K_TITEL + 2);
+    bis(10, || zustand().0 == "Abendlied.mp3" && zustand().1, "das umbenannte Lied");
 }

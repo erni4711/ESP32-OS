@@ -31,7 +31,7 @@ fn programm() {
     STUFE.store(4, SeqCst);
 }
 
-static PROGRAMME: &[ProgrammEintrag] = &[ProgrammEintrag { name: "probe", heap_kb: 128, stapel_kb: 48, start: programm }];
+static PROGRAMME: &[ProgrammEintrag] = &[ProgrammEintrag { name: "probe", heap_kb: 128, bild_kb: 0, stapel_kb: 48, start: programm }];
 
 #[test]
 fn endet_erst_nach_dem_kern_abschnitt() {

@@ -10,19 +10,23 @@
 //!   geraden Bildstreifen rendern, Spielstand speichern.
 //! * **Kern 1:** gleichzeitig die ungeraden Bildstreifen und – mit höherer
 //!   Priorität – den Ton (Synthesizer → I²S → ES8311).
-//! * **PPA:** vergrößert und dreht jeden fertigen Streifen in den
+//! * **PPA:** vergrössert und dreht jeden fertigen Streifen in den
 //!   Bildspeicher; umgeschaltet wird mit dem nächsten Bildanfang (VSync).
 //! * **Takt:** Die Spielzeit rückt pro Bild um die Zahl der Bildwechsel des
-//!   Panels vor (nicht um die schwankende CPU-Zeit) – gleichmäßig bei 55 Hz.
+//!   Panels vor (nicht um die schwankende CPU-Zeit); wie gross die Szene
+//!   gezeichnet wird und ob jeder oder jeder zweite Bildwechsel ein neues Bild
+//!   bringt, wählt die gemessene Bildzeit ([`konsole::Taktwahl`]).
 //!
 //! Die Spiele (`konsole`, `pudding-core`) sind dieselben, am PC getesteten
 //! Bibliotheken wie in der PC-Simulation.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use konsole::start::{self, Speicher};
+use konsole::messlauf::Weiter;
 use konsole::{Rahmen, Spiel, SpielId, Wechsel};
 use pudding_core::app::{FrameData, Perf};
 use pudding_core::audio::Synth;
+use pudding_core::bildfolge::Bildfolge;
 use pudding_core::gfx::hex;
 use pudding_core::input::{Input, panel_to_raster};
 use pudding_core::present::{FramePacer, Geaendert};
@@ -35,8 +39,6 @@ use pudding_fw::doom_board;
 #[cfg(feature = "quake")]
 use pudding_fw::quake_board;
 
-/// Messlauf (Autopilot, Rundgang): Spielstände und Einstellungen werden
-/// nicht gespeichert – Messungen verändern nichts beim Nutzer.
 /// ESP32-OS: Programme belegen aus ihrem eigenen Heap (Kern K1).
 #[global_allocator]
 static ALLOC: kern::KernAlloc = kern::KernAlloc;
@@ -83,7 +85,44 @@ fn autopilot_datei() -> String {
         }
     }
 }
-#[cfg(not(any(esp32os_autopilot_datei, esp32os_autopilot_sd)))]
+/// Autopilot aus dem Flash (`ESP32OS_AUTOPILOT_FLASH`): die letzten 64 KB von
+/// esp32os_b, geschrieben von `werkzeuge/ablauf_schreiben.py`. So braucht ein
+/// anderer Ablauf keinen neuen Build.
+#[cfg(all(esp32os_autopilot_flash, not(any(esp32os_autopilot_datei, esp32os_autopilot_sd))))]
+const AUTOPILOT: Option<&str> = Some("");
+#[cfg(all(esp32os_autopilot_flash, not(any(esp32os_autopilot_datei, esp32os_autopilot_sd, feature = "doom", feature = "quake"))))]
+fn autopilot_datei() -> String {
+    use esp_idf_svc::sys;
+    let lesen = |ab: u32, n: usize| -> Option<Vec<u8>> {
+        let mut v = vec![0u8; n];
+        // SAFETY: Partition aus der Tabelle, Puffer mit n Byte.
+        let r = unsafe {
+            let p = sys::esp_partition_find_first(sys::esp_partition_type_t_ESP_PARTITION_TYPE_APP, sys::esp_partition_subtype_t_ESP_PARTITION_SUBTYPE_ANY, c"esp32os_b".as_ptr()).as_ref()?;
+            sys::esp_partition_read(p, (p.size - 0x10000 + ab) as usize, v.as_mut_ptr().cast(), n)
+        };
+        (r == 0).then_some(v)
+    };
+    let ablauf = || {
+        let kopf = lesen(0, 12)?;
+        let zahl = |i: usize| u32::from_le_bytes([kopf[i], kopf[i + 1], kopf[i + 2], kopf[i + 3]]) as usize;
+        let (roh, gepackt) = (zahl(4), zahl(8));
+        if &kopf[..4] != b"ABLF" || gepackt > 0x10000 - 12 {
+            return None;
+        }
+        kolibri::dekoder::inflate(&lesen(12, gepackt)?, roh).ok().filter(|v| v.len() == roh)
+    };
+    match ablauf() {
+        Some(v) => {
+            log::warn!("Autopilot: {} Byte aus dem Flash", v.len());
+            String::from_utf8_lossy(&v).into_owned()
+        }
+        None => {
+            log::error!("Autopilot: kein Ablauf im Flash");
+            String::new()
+        }
+    }
+}
+#[cfg(not(any(esp32os_autopilot_datei, esp32os_autopilot_sd, esp32os_autopilot_flash)))]
 const AUTOPILOT: Option<&str> = option_env!("ESP32OS_AUTOPILOT");
 
 /// NVS-Schlüssel (Y10): Bildschirm um 180° gedreht (1) – der Desktop
@@ -95,6 +134,10 @@ const DREHEN: &str = "gedreht";
 /// NVS-Schlüssel: Sprache der Spiele (1 = Deutsch), geschrieben vom Desktop
 /// beim Wechsel in ein Spiel (Z146).
 const SPRACHE: &str = "sprache";
+
+/// NVS-Schlüssel: Helligkeit und Lautstärke des Geräts für die Spiele,
+/// geschrieben wie [`SPRACHE`].
+const LICHT_TON: &str = "licht_ton";
 
 /// NVS-Schlüssel: Autopilot-Zeit beim Wechsel in ein Spiel (Extremtest).
 const AP_WEITER: &str = "ap_weiter";
@@ -131,10 +174,39 @@ fn glaettet() -> bool {
 const SOFORT_GLATT: usize = 640 * 360 / 5;
 const GLAETTEN_NACH_US: i64 = 120_000;
 
-const MESSLAUF: bool = option_env!("KONSOLE_AUTOPILOT").is_some() || option_env!("KONSOLE_RUNDGANG").is_some();
+/// Messlauf (Autopilot, Rundgang, eingespielte Tipper): Spielstände und
+/// Einstellungen werden nicht gespeichert – Messungen verändern nichts beim
+/// Nutzer. Doom und Quake sperren dazu jedes Schreiben (`nur_lesen`).
+const MESSLAUF: bool = option_env!("KONSOLE_AUTOPILOT").is_some()
+    || option_env!("KONSOLE_RUNDGANG").is_some()
+    || option_env!("ESP32OS_SPIEL_TIPPEN").is_some()
+    || SPIELMESS.is_some();
+
+/// Entwicklung: `ESP32OS_SPIELMESS=40` (oder `pudding:40,doom:60`) beim Bauen
+/// aller drei Programme – aus dem Desktop startet reihum jedes Spiel, spielt
+/// sich so viele Sekunden selbst und kehrt zurück; dabei alle 5 s eine Zeile
+/// „SPIEL …“ ins Log ([`konsole::messlauf`]). Stufe festhalten:
+/// `ESP32OS_SPIELSTUFE=1`; Anzeigen wie früher in der Szene:
+/// `ESP32OS_NATIV=0`.
+const SPIELMESS: Option<&str> = option_env!("ESP32OS_SPIELMESS");
+/// NVS-Schlüssel: Spiele, die der Messlauf schon begonnen hat.
+const SPIELMESS_SCHRITT: &str = "spielmess";
 
 fn main() {
     esp_idf_svc::sys::link_patches();
+    // Bevor etwas anderes den Wandler nimmt: sein Rauschen als Saat
+    unsafe extern "C" {
+        fn bootloader_random_enable();
+        fn bootloader_random_disable();
+    }
+    let mut rauschen = [0u32; 8];
+    // SAFETY: Der Wandler ist noch frei, und das Ziel fasst 32 Byte.
+    unsafe {
+        bootloader_random_enable();
+        esp_idf_svc::sys::esp_fill_random(rauschen.as_mut_ptr().cast(), 32);
+        bootloader_random_disable();
+    }
+    kern::zufall::saeen(rauschen);
     hw::log_einrichten();
     // Neustarts als System-Reset (SD-Host, Extremtest 6.12.) – als erster
     // Shutdown-Handler eingetragen, läuft er als letzter
@@ -171,8 +243,12 @@ fn main() {
     log_heap("Start");
     static LOOP_STAGE: AtomicU32 = AtomicU32::new(0);
     static LOOP_FRAMES: AtomicU32 = AtomicU32::new(0);
-    hw::spawn_pinned(c"wachhund", 0, 10, 4096, || {
+    hw::spawn_pinned_psram(c"wachhund", 0, 10, 4096, || {
         let mut last = u32::MAX;
+        // So lange (s) steht die Schleife schon. Ein Programm darf bis 30 s am
+        // Stück rechnen; nach 90 s hilft nur noch ein Neustart, sonst bliebe
+        // dem Nutzer nur, den Stecker zu ziehen.
+        let mut steht = 0u32;
         #[cfg(esp32os_extrem)]
         let mut takt = 0u32;
         loop {
@@ -185,6 +261,12 @@ fn main() {
                     LOOP_STAGE.load(Ordering::Relaxed),
                     pudding_fw::pipeline::debug_state()
                 );
+                steht += 1;
+                if f > 0 && steht >= 90 {
+                    pudding_fw::absturz::neustart_haengt();
+                }
+            } else {
+                steht = 0;
             }
             last = f;
             // Extremtest: Speicherverlauf alle 30 s (Auswertung: RAM-Kurve)
@@ -217,6 +299,9 @@ fn main() {
 
     // --- Startziel und Spielstand -------------------------------------------
     let nvs = store::Nvs::open().inspect_err(|e| log::error!("NVS: {e}")).ok().map(std::sync::Arc::new);
+    if let Some(n) = nvs.as_deref() {
+        pudding_fw::werkszustand::beim_start(n);
+    }
     let ziel = nvs.as_deref().map(|n| start::startziel(n)).unwrap_or(SpielId::Konsole);
     // Extremtest: der Ablauf spielt nur Doom und Quake (Wiederaufsetzpunkt).
     // Traf ein Tippen ein anderes Spiel, käme das Board ohne Autopilot nie
@@ -294,6 +379,36 @@ fn main() {
         && ziel == SpielId::Konsole
         && !selbsttest
         && !dateitest;
+    // Q2.2: Panel beim Einschalten in der Farbe des Startbilds (Waveshare),
+    // beim Guition schwarz wie die Ränder um das skalierte Bild
+    const _: () = assert!(cfg!(any(feature = "guition", feature = "waveshare-lcd-x")) || pudding_fw::board::BOOT_COLOR == desktop::shell::START_GRUND);
+    // Das Panel wartet beim Start fast nur (am Waveshare 0,3 s): nebenher,
+    // solange Laufwerke und Einstellungen laden. Auf Kern 0 wie dieser Faden:
+    // Dort bleiben auch die Interrupts der Anzeige. (Der Hersteller-Code des
+    // LCD-X startet sein Panel selbst und bleibt nach dem I²C-Bus.)
+    let panel = (desktop_start && !cfg!(feature = "waveshare-lcd-x")).then(|| {
+        /// Die Anzeige wechselt einmal den Faden.
+        struct Fertig(Result<Display, esp_idf_svc::sys::EspError>);
+        // SAFETY: Die Zeiger der Anzeige gehören ihr allein; der Faden gibt
+        // sie ab und endet.
+        unsafe impl Send for Fertig {}
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = hw::spawn_pinned(c"panel", 0, 5, 12 * 1024, move || {
+            let t0 = hw::now_us();
+            let _ = tx.send(Fertig(Display::new(hex(pudding_fw::board::BOOT_COLOR))));
+            log::info!("Panel: bereit nach {} ms", (hw::now_us() - t0) / 1000);
+        });
+        move || rx.recv().expect("Panel").0
+    });
+    // Der andere Kern ist bis zum Desktop frei: Schriften und Logo des
+    // Startbilds. Der Massstab steht dafür schon hier fest (mit dem
+    // vorläufigen 1 bereitete niemand die Schriften dieses Displays vor).
+    // Stapel im PSRAM: Der interne RAM soll am Stück bleiben.
+    const STAPEL_STARTBILD: usize = 32 * 1024;
+    let startbild = desktop_start.then(|| {
+        kern::mass::display_setzen(kern::mass::gebaut().unwrap_or(kern::mass::Mass::EINS));
+        hw::spawn_pinned_psram(c"startbild", 1, 2, STAPEL_STARTBILD, desktop::shell::startbild_vorbereiten)
+    });
     if desktop_start {
         // B0-Umzug: PAK aus dem alten Flash-Bereich retten, bevor „daten“
         // (neue Lage) eingebunden und ggf. formatiert wird
@@ -326,7 +441,9 @@ fn main() {
         // Anzeige-/Eingabeschleife über den Programmen (Priorität 3)
         // SAFETY: setzt die Priorität des laufenden Tasks.
         unsafe { esp_idf_svc::sys::vTaskPrioritySet(core::ptr::null_mut(), 5) };
+        kern::hilfsfaden_setzen(|name, stapel, f| pudding_fw::update::psram_faden(name, stapel, f));
         kern::init(&pudding_fw::kern_board::BOARD, desktop::PROGRAMME);
+        kern::fenster::bildschirm(desktop::BREITE as i32, LCD_W as i32 * desktop::BREITE as i32 / LCD_H as i32);
         // Entwicklungs-Build: Einstellungen setzen („schlüssel=wert;…“)
         if let Some(ini) = option_env!("ESP32OS_INI") {
             for (k, v) in ini.split(';').filter_map(|e| e.split_once('=')) {
@@ -420,7 +537,7 @@ fn main() {
             },
         ));
         // Sprache und Tastaturlayout (Auftrag 12.1) vor dem ersten Text laden
-        desktop::konfig::laden();
+        desktop::konfig::laden_zum_start();
         desktop::konfig::browser_beim_start_uebernehmen();
         kern::prozess::programme_setzen(desktop::programme_fuer_browser(
             desktop::konfig::BROWSER_AKTIV.load(core::sync::atomic::Ordering::Relaxed),
@@ -508,6 +625,8 @@ fn main() {
         if !kern::native_jpeg::register(pudding_fw::jpeg::native_dekodieren) {
             log::error!("Native JPEG decoder registration failed");
         }
+        kolibri::dekoder::jpeg_hw_raster_setzen(pudding_fw::jpeg::gerastert);
+        pudding_fw::glas::einsetzen();
         #[cfg(esp32os_testbilder)]
         pudding_fw::testbilder::ablegen_und_messen();
         desktop::shell::anwendungen_setzen(&desktop::anwendungen());
@@ -522,17 +641,39 @@ fn main() {
                 ]
             }
         });
+        // (Doom und Quake sind eigene Programme: neue melden sich beim Start)
+        let kann = nvs.as_ref().and_then(|n| n.lesen(KLINGELT_IN)).and_then(|b| b.first().copied()).unwrap_or(0);
+        desktop::uhr::SPIEL_KLINGELT.store(kann | 1 << SpielId::Pudding.als_u8() | 1 << SpielId::Wuerfelwelt.als_u8(), Ordering::Relaxed);
+        let _ = desktop::sicherung::PUDDING.set(|| store::Nvs::open().ok()?.lesen(SpielId::Pudding.nvs_schluessel()));
+        let _ = kern::netz::SICHER.set(pudding_fw::tls::auf);
         desktop::shell::haken_setzen(desktop::shell::Haken {
             neustart: || {
                 log::info!("Neustart (Startmenü)");
                 // SAFETY: Neustart auf Wunsch des Nutzers.
                 unsafe { esp_idf_svc::sys::esp_restart() };
             },
+            werkszustand: || {
+                let ok = pudding_fw::werkszustand::vormerken();
+                log::warn!("Werkszustand: vorgemerkt {ok}");
+                if ok {
+                    // SAFETY: Neustart auf Wunsch des Nutzers.
+                    unsafe { esp_idf_svc::sys::esp_restart() };
+                }
+            },
             spiel: |id| {
                 if let Ok(n) = store::Nvs::open() {
+                    pudding_uebernehmen(&n);
+                    match desktop::uhr::naechstes_klingeln() {
+                        Some(t) => n.schreiben(KLINGELT_UM, &t.to_le_bytes()),
+                        None => n.loeschen(KLINGELT_UM),
+                    }
                     n.schreiben(start::START_SCHLUESSEL, &[id]);
                     // Z146: die Spiele sprechen die Sprache des Desktops
                     n.schreiben(SPRACHE, &[u8::from(kern::sprache::aktuell() == kern::sprache::Sprache::Deutsch)]);
+                    {
+                        use desktop::konfig::{HELLIGKEIT, LAUTSTAERKE};
+                        n.schreiben(LICHT_TON, &[HELLIGKEIT.load(Ordering::Relaxed), LAUTSTAERKE.load(Ordering::Relaxed)]);
+                    }
                     // Extremtest: Autopilot-Zeit merken, nach der Rückkehr
                     // aus dem Spiel geht es am Wiederaufsetzpunkt weiter
                     if AUTOPILOT.is_some() {
@@ -548,6 +689,21 @@ fn main() {
     // Der Desktop hat sie beim Wechsel ins Spiel gemerkt (Einstellungen liest
     // dieser Start nicht)
     pudding_core::sprache::deutsch_setzen(nvs.as_ref().and_then(|n| n.lesen(SPRACHE)).is_some_and(|v| v == [1]));
+    if !desktop_start
+        && let Some([hell, laut]) = nvs.as_ref().and_then(|n| n.lesen(LICHT_TON)).as_deref()
+    {
+        konsole::HELLIGKEIT.store((*hell).clamp(1, 10), Ordering::Relaxed);
+        audio::LAUT.store((*laut).min(10), Ordering::Relaxed);
+        log::info!("Spiel: Helligkeit {hell} und Lautstärke {laut} wie im System");
+    }
+    // Klingelt es während des Spiels, sichert es und kehrt zurück
+    let klingelt_um = nvs.as_ref().filter(|_| !desktop_start).and_then(|n| {
+        let kann = n.lesen(KLINGELT_IN).and_then(|b| b.first().copied()).unwrap_or(0);
+        if kann >> ziel.als_u8() & 1 == 0 {
+            n.schreiben(KLINGELT_IN, &[kann | 1 << ziel.als_u8()]);
+        }
+        n.lesen(KLINGELT_UM)?.try_into().ok().map(i64::from_le_bytes)
+    });
     let spielstand = if ziel == SpielId::Wuerfelwelt {
         // Z21: die Datei oder ihre Sicherung, je nachdem, welche lesbar ist
         pudding_fw::daten::einbinden()
@@ -561,17 +717,19 @@ fn main() {
     // Spielstände schreibt ein eigener Thread: Flash-Schreiben dauert bis zu
     // einige 10 ms, die Bildschleife soll dabei weiterlaufen. Früh starten:
     // Sein Stapel (intern) muss vor den Spielen und der Pipeline Platz haben.
+    // Der Desktop hat keinen Spielstand, dort liegt er im PSRAM.
     let (sichern_tx, sichern_rx) = std::sync::mpsc::channel::<(SpielId, Vec<u8>)>();
     let mut sichern_tx = Some(sichern_tx);
     let mut schreiber = Some({
         let nvs = nvs.clone();
-        hw::spawn_pinned(c"sichern", 0, 1, 8192, move || {
+        let arbeit = move || {
             for (id, bytes) in sichern_rx {
                 let t0 = hw::now_us();
                 spielstand_sichern(id, nvs.as_deref(), &bytes);
                 log::info!("Spielstand {id:?} gesichert ({} Bytes, {} ms)", bytes.len(), (hw::now_us() - t0) / 1000);
             }
-        })
+        };
+        if desktop_start { hw::spawn_pinned_psram(c"sichern", 0, 1, 8192, arbeit) } else { hw::spawn_pinned(c"sichern", 0, 1, 8192, arbeit) }
     });
 
     // --- I²C: Audio-Codec und Touch -----------------------------------------
@@ -590,6 +748,7 @@ fn main() {
         }
     };
     // Z163: Fühler für das Wetter, wenn einer am Bus hängt
+    #[cfg(not(all(feature = "waveshare-lcd-x", not(any(feature = "doom", feature = "quake")))))]
     if desktop_start {
         pudding_fw::sht3x::starten(&bus);
     }
@@ -628,14 +787,23 @@ fn main() {
     }
 
     // --- Display und Ausgabe --------------------------------------------------
-    // Q2.2: Panel beim Einschalten in der Farbe des Startbilds (Waveshare),
-    // beim Guition schwarz wie die Ränder um das skalierte Bild
-    const _: () = assert!(cfg!(any(feature = "guition", feature = "waveshare-lcd-x")) || pudding_fw::board::BOOT_COLOR == desktop::shell::START_GRUND);
-    let mut disp = Display::new(hex(pudding_fw::board::BOOT_COLOR)).expect("Display");
+    let t0 = hw::now_us();
+    let mut disp = panel.map_or_else(|| Display::new(hex(pudding_fw::board::BOOT_COLOR)), |fertig| fertig()).expect("Display");
+    log::info!("Panel: hielt den Start {} ms auf", (hw::now_us() - t0) / 1000);
     if pudding_fw::display::COPY_BENCHMARK {
         disp.benchmark_copy();
     }
-    let mut pipeline = Pipeline::new().expect("PPA");
+    // The full-resolution tiled renderer is the default. Native LCD-X
+    // experiments select their original compositor/strip/direct paths.
+    let native_desktop = desktop_start && (desktop::NATIV_LCD_X_TEST || desktop::DIREKT_LCD_X_TEST);
+    let mut kacheln = (desktop_start && !native_desktop).then(pudding_fw::kacheln::Kacheln::neu).flatten();
+    assert!(!desktop_start || native_desktop || kacheln.is_some(), "Kein interner RAM für die Bildausgabe");
+    assert!(kacheln.is_none() || pudding_fw::display::FB_COUNT >= 2, "Kachelausgabe benötigt mindestens zwei Bildspeicher");
+    let mut pipeline = (!desktop_start || (native_desktop && !desktop::DIREKT_LCD_X_TEST
+        && option_env!("ESP32OS_BUFFERLOS_LCD_X").is_none())).then(|| Pipeline::new().expect("PPA"));
+    if desktop_start {
+        hw::helfer_starten();
+    }
     let bufferlos = desktop_start && desktop::NATIV_LCD_X_TEST && option_env!("ESP32OS_BUFFERLOS_LCD_X").is_some();
     let doppelpuffer = desktop_start && desktop::DIREKT_LCD_X_TEST
         && option_env!("ESP32OS_ATOMIC_FRAMEBUFFERS").is_some()
@@ -715,18 +883,39 @@ fn main() {
     // M4: Programm-Pool erst jetzt (Bildspeicher von Anzeige und Pipeline
     // liegen schon) – nur im Desktop (Spiele haben ihre eigenen Abbilder)
     if ziel == SpielId::Konsole {
-        pudding_fw::kern_board::pool_anlegen();
+        // Schriften und Logo liegen jetzt schon vor dem Pool; gerechnet wird
+        // er wie ohne sie (der Browser füllt ihn fast aus)
+        let vorab = startbild.map_or(0, |f| {
+            let _ = f.join();
+            STAPEL_STARTBILD + desktop::shell::startbild_belegt()
+        });
+        pudding_fw::kern_board::pool_anlegen(vorab);
     }
 
     // --- Spiel ----------------------------------------------------------------
+    // Spiele: Menüs, HUD und Schrift in den Punkten des Displays zeichnen,
+    // nur die Szene wird vergrössert
+    if !desktop_start && option_env!("ESP32OS_NATIV") != Some("0") {
+        pudding_core::nativ::einschalten(LCD_H, LCD_W);
+    }
+    if !desktop_start {
+        let gleich = pudding_core::render::vektor_einsetzen();
+        log::info!("Spiele: Dreiecke mit Vektorbefehlen {}", if gleich { "geprüft" } else { "RECHNEN ANDERS, bleiben aus" });
+    }
+    let selbst = option_env!("KONSOLE_AUTOPILOT").is_some() || SPIELMESS.is_some();
     let (aktuell, spiel): (SpielId, Box<dyn Spiel>) = match (ziel, daten) {
         (SpielId::Pudding, _) => {
+            // Viele kleine Teile (Kapitel, Teilchen): Unter 1 KB lagen sie
+            // alle im internen RAM, bis am Guition nichts mehr übrig war und
+            // das Spiel beim Start abstürzte (gilt nur in diesem Start).
+            // SAFETY: reine Einstellung des Heaps.
+            unsafe { esp_idf_svc::sys::heap_caps_malloc_extmem_enable(64) };
             let mut app = konsole::pudding::neu(spielstand.as_deref());
             // Ohne Knöpfe: Touch-Steuerung im Spiel immer zeigen.
             app.touch_always = !BUTTONS_ENABLED;
             // Entwicklung: `KONSOLE_AUTOPILOT=1` – Kapitel 1 spielt sich selbst
             // (Messung unter Last ohne Antippen).
-            if option_env!("KONSOLE_AUTOPILOT").is_some() {
+            if selbst {
                 app.start_chapter(0, pudding_core::campaign::Difficulty::Easy);
                 app.set_autopilot(true);
                 if let Some(w) = option_env!("KONSOLE_WEICH") {
@@ -742,7 +931,7 @@ fn main() {
             unsafe { esp_idf_svc::sys::heap_caps_malloc_extmem_enable(64) };
             let t0 = hw::now_us();
             let mut w = wuerfelwelt::Wuerfelwelt::neu(spielstand.as_deref());
-            w.autopilot = option_env!("KONSOLE_AUTOPILOT").is_some();
+            w.autopilot = selbst;
             log::info!("Würfelwelt erzeugt in {} ms", (hw::now_us() - t0) / 1000);
             (ziel, Box::new(w))
         }
@@ -752,22 +941,31 @@ fn main() {
             let t0 = hw::now_us();
             // „Quit“ im Quake-Menü: zurück in die Konsole (Neustart).
             quake::beim_beenden(|| unsafe { esp_idf_svc::sys::esp_restart() });
-            let q = quake::Quake::starten_mit(pak, quake_board::PAK_DATEI, quake_board::ORDNER, quake_starter);
+            quake::nur_lesen(MESSLAUF);
+            #[allow(unused_mut)]
+            let mut q = quake::Quake::starten_mit(pak, quake_board::PAK_DATEI, quake_board::ORDNER, quake_starter);
             log::info!("Quake gestartet in {} ms", (hw::now_us() - t0) / 1000);
             log_heap("Quake geladen");
+            if SPIELMESS.is_some() {
+                quake::beim_bericht(|z| log::info!("{z}"));
+                q.autopilot(true);
+            }
             (ziel, Box::new(q))
         }
         #[cfg(feature = "doom")]
         (SpielId::Doom, Daten::Doom(wad)) => {
             doom_board::ordner_anlegen();
             let t0 = hw::now_us();
-            let d = doom::Doom::starten(wad, doom_board::ORDNER);
+            doom::nur_lesen(MESSLAUF);
+            let mut d = doom::Doom::starten(wad, doom_board::ORDNER);
             log::info!("Doom gestartet in {} ms", (hw::now_us() - t0) / 1000);
             log_heap("Doom geladen");
+            if SPIELMESS.is_some() {
+                d.autopilot();
+            }
             (ziel, Box::new(d))
         }
         _ if desktop_start => {
-            kern::fenster::bildschirm(desktop::BREITE as i32, desktop::HOEHE as i32);
             // Q2.2: wo kein Fenster liegt, zeigt der Kern seinen Hintergrund –
             // am Board die Startfarbe statt Hellblau (0x3A6EA5)
             kern::fenster::mit_welt(|w| w.hintergrund = desktop::shell::START_GRUND);
@@ -835,6 +1033,36 @@ fn main() {
                     ),
                 );
             }
+            match pudding_fw::daten::VERLOREN.load(Ordering::Relaxed) {
+                1 => desktop::shell::melden(
+                    kern::sprache::t("Internal storage was damaged", "Interner Speicher war beschädigt"),
+                    kern::sprache::t(
+                        "It had to be set up again. Notes, appointments and settings are gone. If you have a backup, restore it under Settings > Storage.",
+                        "Er musste neu angelegt werden. Notizen, Termine und Einstellungen sind weg. Hast du eine Sicherung, hole sie unter Einstellungen > Speicher zurück.",
+                    ),
+                ),
+                2 => desktop::shell::melden(
+                    kern::sprache::t("Internal storage does not respond", "Interner Speicher antwortet nicht"),
+                    kern::sprache::t(
+                        "Nothing can be saved right now. Unplug the device for a moment and start it again.",
+                        "Im Moment lässt sich nichts speichern. Trenne das Gerät kurz vom Strom und starte es neu.",
+                    ),
+                ),
+                _ => {}
+            }
+            // Ein Spiel konnte seinen Stand nicht sichern
+            if let Some(n) = nvs.as_deref()
+                && n.lesen(STAND_WEG).is_some()
+            {
+                n.loeschen(STAND_WEG);
+                desktop::shell::melden(
+                    kern::sprache::t("Game not saved", "Spiel nicht gespeichert"),
+                    kern::sprache::t(
+                        "The storage is full. Delete some files, then the next game is saved again.",
+                        "Der Speicher ist voll. Lösche ein paar Dateien, dann wird das nächste Spiel wieder gespeichert.",
+                    ),
+                );
+            }
             if let Some((name, grund)) = &absturz {
                 log::warn!("Letzter Neustart nach Absturz von „{name}“: {grund}");
                 desktop::shell::absturz_melden(name, grund);
@@ -863,7 +1091,7 @@ fn main() {
                 None => desktop::Desktop::neu(uhr),
             };
             if let Some(a) = AUTOPILOT {
-                #[cfg(all(any(esp32os_autopilot_datei, esp32os_autopilot_sd), not(any(feature = "doom", feature = "quake"))))]
+                #[cfg(all(any(esp32os_autopilot_datei, esp32os_autopilot_sd, esp32os_autopilot_flash), not(any(feature = "doom", feature = "quake"))))]
                 let a = &autopilot_datei();
                 d.autopilot(a);
                 // Extremtest: zurück aus Doom/Quake – am Wiederaufsetzpunkt
@@ -914,6 +1142,17 @@ fn main() {
         }
     };
     let mut rahmen = Rahmen::new(spiel);
+    if aktuell != SpielId::Konsole {
+        if MESSLAUF {
+            rahmen.messlauf();
+        }
+        if pudding_core::nativ::panel().is_some() {
+            rahmen.display((LCD_H, LCD_W), PANEL_HZ);
+        }
+        if let Some(n) = option_env!("ESP32OS_SPIELSTUFE").and_then(|s| s.parse().ok()) {
+            rahmen.stufe_festhalten(n);
+        }
+    }
     // Y10: gespeicherte Drehung (vom Desktop zuletzt eingestellt)
     let mut panel_tipp: Option<((u16, u16), i64)> = None;
     let mut dreh_gespeichert = nvs.as_deref().and_then(|n| n.lesen(DREHEN)).is_some_and(|b| b.first() == Some(&1));
@@ -938,20 +1177,30 @@ fn main() {
         })
     });
     let rundgang_start = hw::now_us();
+    // Messlauf der Spiele: wie viele schon begonnen haben (über die Neustarts)
+    let mut spielmess = SPIELMESS.and_then(|s| {
+        let plan = konsole::messlauf::Plan::aus(s);
+        if plan.is_none() {
+            log::error!("ESP32OS_SPIELMESS: „{s}“ nicht verstanden");
+        }
+        plan
+    });
+    let gezaehlt = nvs.as_deref().filter(|_| SPIELMESS.is_some()).and_then(|n| n.lesen(SPIELMESS_SCHRITT)).and_then(|b| b.first().copied()).unwrap_or(0);
     disp.set_brightness(rahmen.helligkeit());
     let mut pacer = FramePacer::new(PANEL_HZ);
     let mut dt = pacer.period();
     let mut fps = 0.0f32;
     let mut frames = 0u32;
     let mut last_log = hw::now_us();
-    let mut battery_t = 0u32;
+    // Akku: alle 2 s messen, jede Minute ins Log (Z48: Nachweis am Board)
+    let (mut akku_ab, mut akku_log_ab) = (0i64, 0i64);
     let (mut sum_sim, mut sum_prep, mut sum_wait, mut sum_fin, mut sum_n) = (0i64, 0i64, 0i64, 0i64, 0u32);
     let (mut sum_tris, mut sum_join) = (0i64, 0i64);
     let mut perf = Perf::default();
     // Entwicklung: `KONSOLE_BILDER=10,25` – Bildschirmfotos (Sekunden nach
     // dem Start) über die serielle Schnittstelle, siehe `foto.rs`.
     let foto_zeiten: Vec<i64> = option_env!("KONSOLE_BILDER")
-        .map(|s| s.split(',').filter_map(|t| t.trim().parse::<f32>().ok()).map(|t| (t * 1e6) as i64).collect())
+        .map(|s| s.split(',').filter_map(|t| kern::zahl::lesen(t.trim())).map(|t| (t * 1e6) as i64).collect())
         .unwrap_or_default();
     // Fotozeiten mit Autopilot auf dessen Uhr (ohne Fotopausen,
     // `foto::pause_us`) – sonst käme jedes weitere Foto ~7 s früher im
@@ -960,7 +1209,20 @@ fn main() {
     let (mut foto_nr, foto_start) = (0usize, hw::now_us());
     // Vorher/Nachher-Messungen: Bilanz alle 30 s (siehe `Bildbilanz`).
     let mut bilanz = pudding_core::present::Bildbilanz::default();
+    // H2: Bilder, Aussetzer und Reaktion je Ablauf (`!mess name`, sonst 30 s)
+    let mut fluss = pudding_core::flussmesser::Flussmesser::default();
+    let mut fluss_name = String::from("start");
+    let mut langsam: Vec<pudding_fw::kacheln::Langsam> = Vec::with_capacity(6);
+    // … und die Antworten auf einen Finger, die zu spät kamen: wann (ms), nach
+    // wie vielen Bildwechseln, Zeichenzeit (µs) und Punkte
+    let mut spaete: Vec<([u32; 4], kern::grafik::Clip)> = Vec::with_capacity(6);
+    let (mut fluss_seit, mut finger_alt, mut ap_alt) = (hw::now_us(), Input::default().touch, 0u32);
+    let mut stempel = pudding_core::flussmesser::Stempel::default();
+    let mut arbeit_vorher = 0u32;
     let mut bilanz_start = hw::now_us();
+    // Messlauf der Spiele (`SPIELMESS`): eigene Zähler je Zeile
+    let mut spielfluss = pudding_core::flussmesser::Flussmesser::default();
+    let (mut spielteile, mut spielfluss_seit, mut teiler_vorher) = ([0i64; 5], hw::now_us(), rahmen.bildrate_teiler());
     // Ruckler-Messung je 2-s-Fenster: verpasste Bildwechsel, längstes Bild
     // und seine Anteile (Simulation, Vorbereiten, Mithelfen, Sichern).
     let (mut verpasst, mut laengstes) = (0u32, (0i64, 0i64, 0i64, 0i64, 0i64));
@@ -969,6 +1231,7 @@ fn main() {
     let mut letzte_eingabe = hw::now_us();
     let (mut schoner_dunkel, mut schoner_weckt) = (false, false);
     let mut ruhe = false;
+    let mut ruhe_runden = 0u32;
     // Klemmender Touch: (Punkt, seit, gemeldet/ignoriert)
     let mut klemmt: Option<((u16, u16), i64, bool)> = None;
     // Ein Bild ist beauftragt, aber noch nicht angezeigt.
@@ -995,6 +1258,7 @@ fn main() {
     let mut direkt_fenster_gesehen = false;
     let mut direkt_flip = None;
     let mut direkt_trace = DirectTrace::new();
+    let mut kachel_log = pudding_fw::kacheln::Protokoll::default();
     log_heap("Spiel geladen");
     if slots::hier(SpielId::Konsole) {
         // ESP32-OS ist bis zur Anzeigeschleife gekommen: gültig, Platz merken
@@ -1011,8 +1275,18 @@ fn main() {
 
     // Fehlersuche: meldet jede Sekunde, wo die Schleife steht, falls sie
     // nicht mehr weiterkommt (höhere Priorität als die Spielschleife).
+    let (mut folge, mut zuletzt_neu) = (Bildfolge::default(), hw::now_us());
+    let mut lange_bilder = 0u8;
+    let mut finger_liegt = false;
     loop {
+        // vor dem Lesen der Berührung warten, nicht danach
+        let ziel_fb = kacheln.is_some().then(|| disp.frei(folge.gleich(finger_liegt)));
+        if kacheln.is_some() {
+            kern::fenster::bild_in_arbeit(true);
+        }
+        kern::bildtakt::beginnt(disp.voraus((pacer.period() * 1e6) as u32));
         let start = hw::now_us();
+        let beginn = pudding_fw::display::refreshes();
         LOOP_FRAMES.fetch_add(1, Ordering::Relaxed);
         LOOP_STAGE.store(1, Ordering::Relaxed);
 
@@ -1106,10 +1380,62 @@ fn main() {
         // gedrosselt); die Berührung zum Aufwecken erreicht das Spiel nicht.
         // Autopilot (Spiel-eigene Eingabe) zählt wie eine Berührung
         let fremd = rahmen.fremde_eingabe();
+        // H2: neue Lage der Finger – echte Berührung ab dem Bildwechsel, in
+        // dem sie vom Touch-Chip kam, Autopilot ab jetzt
+        let mut beruehrung_ab = None;
+        if input.touch != finger_alt {
+            finger_alt = input.touch;
+            beruehrung_ab = Some(if AUTOPILOT.is_none() { touch::ANGEKOMMEN.load(Ordering::Acquire) } else { pudding_fw::display::refreshes() });
+        }
+        let ap = desktop::konfig::AP_BEWEGT.load(Ordering::Relaxed);
+        if ap != ap_alt {
+            ap_alt = ap;
+            beruehrung_ab = Some(pudding_fw::display::refreshes());
+        }
+        if desktop::konfig::SPEICHER_WUNSCH.swap(false, Ordering::Relaxed) {
+            log::info!("{}", pudding_fw::speicherwacht::zeile((start / 1_000_000) as u64));
+        }
+        let wunsch = desktop::konfig::MESS_WUNSCH.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let gemessen = wunsch.is_some();
+        if wunsch.is_some() || (fluss_name.is_empty() && start - fluss_seit >= 30_000_000) {
+            let gebremst = kern::bewegung::GEBREMST.swap(0, Ordering::Relaxed);
+            if fluss.bilder > 0 {
+                log::info!(
+                    "MESSUNG {fluss_name}: {:.1} s, {} Bilder, {} ausgelassen, längster Abstand {} Bildwechsel, Arbeit Mittel {:.1} ms, max {:.1} ms; {} Berührungen, zu sehen nach {:.1} (max {}) Bildwechseln, {} zu spät, {gebremst} gebremst",
+                    (start - fluss_seit) as f32 * 1e-6,
+                    fluss.bilder,
+                    fluss.ausgelassen,
+                    fluss.abstand_max,
+                    fluss.arbeit_mittel_ms(),
+                    fluss.arbeit_max_us as f32 / 1000.0,
+                    fluss.reaktionen,
+                    fluss.reaktion_mittel(),
+                    fluss.reaktion_max,
+                    fluss.zu_spaet
+                );
+                for l in &langsam {
+                    log::info!("LANGSAM {fluss_name} {l}");
+                }
+                for ([ms, wechsel, us, punkte], k) in &spaete {
+                    log::info!("SPAET {fluss_name} bei {ms} ms: nach {wechsel} Bildwechseln, Bild {us} µs, {punkte} Punkte in ({}, {}) bis ({}, {})", k.x0, k.y0, k.x1, k.y1);
+                }
+            }
+            langsam.clear();
+            spaete.clear();
+            fluss.neu();
+            fluss_seit = start;
+            fluss_name = wunsch.unwrap_or_default();
+        }
+        // (die Zeilen auszugeben dauert bis zu 190 ms: Das ist nicht das Bild)
+        let start = if gemessen { hw::now_us() } else { start };
         let beruehrt = input.touching() || input.held != 0 || fremd;
+        finger_liegt = beruehrt;
         // Programm will den Bildschirm an (Wecker klingelt): aufwecken wie
         // eine Berührung, aber ohne die Eingabe zu sperren (Stopp antippen)
-        if !beruehrt && rahmen.wach_halten() {
+        // (und wenn in einem Spiel ein Wecker fällig ist: Weiter unten geht es
+        // dafür zurück zum Schreibtisch)
+        let klingelt = klingelt_um.is_some_and(|t| kern::zeit::unix() >= t);
+        if !beruehrt && (klingelt || rahmen.wach_halten()) {
             if schoner_dunkel {
                 if ruhe {
                     let (a, b) = disp.schlafen(false);
@@ -1166,12 +1492,15 @@ fn main() {
         }
         // Z67: Zeit ohne Eingabe melden (Sperre nach Zeit)
         rahmen.leerlauf(((start - letzte_eingabe).max(0) / 1_000_000) as u32);
-        let ruhe_us = aus_us.zip(rahmen.ruhe_nach_s()).map(|(a, r)| a + i64::from(r) * 1_000_000);
+        // (ein Messlauf der Spiele misst auch bei dunklem Schirm weiter)
+        let ruhe_us = aus_us.zip(rahmen.ruhe_nach_s().filter(|_| desktop_start || !MESSLAUF)).map(|(a, r)| a + i64::from(r) * 1_000_000);
         let jetzt_ruhe = rahmen.ruhe_jetzt();
         if !ruhe && (jetzt_ruhe || (schoner_dunkel && ruhe_us.is_some_and(|r| start - letzte_eingabe > r))) {
             if pending {
-                stats = pipeline.join();
-                pipeline.finish();
+                let p = pipeline.as_mut().unwrap();
+                stats = p.join();
+                p.finish();
+                p.anzeigen(&drawing);
                 let _ = disp.present_nach(rahmen.bildrate_teiler());
                 pending = false;
             }
@@ -1189,7 +1518,27 @@ fn main() {
         // Ruhezustand: nichts zeichnen, nur alle 50 ms nach Berührung sehen
         // (Programme laufen weiter, z. B. Uhr und Wecker)
         if ruhe {
+            if kacheln.is_some() {
+                kern::fenster::bild_in_arbeit(false);
+            }
             std::thread::sleep(std::time::Duration::from_millis(50));
+            // Abgestürzte Systemdienste neu starten, alle 10 min die Uhrzeit
+            // sichern: Nach einem Stromausfall ginge sie sonst um die ganze
+            // Ruhezeit nach, und mit ihr der Wecker
+            ruhe_runden = ruhe_runden.wrapping_add(1);
+            if desktop_start && ruhe_runden.is_multiple_of(10) {
+                desktop::shell::waechter();
+                // jede Minute den Akku, sonst käme die Warnung erst beim
+                // Aufwecken (die Glättung gilt nur für dichte Messungen)
+                if ruhe_runden.is_multiple_of(1200)
+                    && let Some(b) = battery.as_mut()
+                {
+                    rahmen.akku(b.read_frisch().and_then(pudding_core::battery::percent));
+                }
+                if ruhe_runden.is_multiple_of(12_000) {
+                    desktop::konfig::uhr_sichern();
+                }
+            }
             dt = pacer.period();
             continue;
         }
@@ -1197,10 +1546,50 @@ fn main() {
         // 2) Simulation (fester Takt im Kern), Ton, Spielstand, Helligkeit.
         let t_sim = hw::now_us();
         LOOP_STAGE.store(2, Ordering::Relaxed);
-        let wechsel = rahmen.update(&input, dt);
+        // Schirm aus: Ein Spiel steht (und schweigt), bis jemand es weckt; der
+        // Desktop läuft weiter
+        let steht = schoner_dunkel && !desktop_start && !MESSLAUF;
+        audio::STUMM.store(steht, Ordering::Relaxed);
+        // Auf die Berührungen bis hierher kommt nichts mehr (bevor die nächste
+        // dazukommt: Unter einem Finger, der sich bewegt, steht sonst immer
+        // etwas an)
+        if desktop_start && fluss.offen() && kern::fenster::mit_welt(|w| w.ohne_antwort()) {
+            fluss.ohne_wirkung();
+        }
+        let wechsel = if steht { Wechsel::Bleiben } else { rahmen.update(&input, dt) };
+        // (auf den ersten Punkten eines Wischens steht noch nicht fest, ob es
+        // ein Tipp wird: da ist nichts zu sehen, wie bei jedem Handy)
+        if let Some(ab) = beruehrung_ab.filter(|_| !desktop::gesten::UNENTSCHIEDEN.load(Ordering::Relaxed)) {
+            fluss.beruehrung(ab, fremd || input.touch.iter().any(Option::is_some));
+        }
         let wechsel = match rundgang {
             Some(z) if start - rundgang_start > 6_000_000 => Wechsel::Starte(z),
             _ => wechsel,
+        };
+        let wechsel = match spielmess.as_ref().map(|p| p.weiter(aktuell, gezaehlt, ((start - schleife_t0) / 1_000_000) as u32)) {
+            Some(Weiter::Starte(nach)) => {
+                if aktuell == SpielId::Konsole
+                    && let Some(n) = nvs.as_deref()
+                {
+                    n.schreiben(SPIELMESS_SCHRITT, &[gezaehlt + 1]);
+                }
+                Wechsel::Starte(nach)
+            }
+            Some(Weiter::Fertig) => {
+                if let Some(n) = nvs.as_deref() {
+                    n.loeschen(SPIELMESS_SCHRITT);
+                }
+                log::info!("SPIELMESS fertig");
+                spielmess = None;
+                wechsel
+            }
+            _ => wechsel,
+        };
+        let wechsel = if klingelt {
+            log::info!("Es klingelt: zurück zum Schreibtisch");
+            Wechsel::Starte(SpielId::Konsole)
+        } else {
+            wechsel
         };
         LOOP_STAGE.store(3, Ordering::Relaxed);
         let sim_us = hw::now_us() - t_sim;
@@ -1241,31 +1630,114 @@ fn main() {
                 let _ = t.join();
             }
             if let Some(n) = nvs.as_deref() {
-                start::wechsel_vorbereiten(n, aktuell, nach);
+                if MESSLAUF {
+                    // (nur das Ziel des Neustarts, sonst nichts)
+                    n.schreiben(start::START_SCHLUESSEL, &[nach.als_u8()]);
+                } else {
+                    start::wechsel_vorbereiten(n, aktuell, nach);
+                }
             }
             if !slots::hier(nach) {
                 slots::umschalten(nach);
             }
             if pending {
-                pipeline.join();
-                pipeline.finish();
+                pipeline.as_mut().unwrap().join();
+                pipeline.as_mut().unwrap().finish();
             }
             // SAFETY: Neustart; alles Nötige ist gespeichert.
             unsafe { esp_idf_svc::sys::esp_restart() };
         }
         // Z51: Always-on hält das Licht während des Schoners gedimmt an
         disp.set_brightness(if schoner_dunkel { rahmen.schoner_helligkeit() } else { rahmen.helligkeit() });
-        if let Some(b) = battery.as_mut() {
-            battery_t += 1;
-            if battery_t % 110 == 1 {
-                // ~alle 2 s
-                let mv = b.read_mv();
-                // ~jede Minute ins Log (Z48: Nachweis am Board)
-                if battery_t % 3300 == 1 {
-                    log::info!("Akku: {mv:?} mV, {:?} %", mv.and_then(pudding_core::battery::percent));
-                }
-                rahmen.akku(mv.and_then(pudding_core::battery::percent));
+        if let Some(b) = battery.as_mut()
+            && start >= akku_ab
+        {
+            akku_ab = start + 2_000_000;
+            let mv = b.read_mv();
+            if start >= akku_log_ab {
+                akku_log_ab = start + 60_000_000;
+                log::info!("Akku: {mv:?} mV, {:?} %", mv.and_then(pudding_core::battery::percent));
             }
+            rahmen.akku(mv.and_then(pudding_core::battery::percent));
+        }
+
+        // H5: Desktop – gleich in den freien Bildspeicher, dann zeigen
+        if let (Some(k), Some((ziel, fb))) = (kacheln.as_mut(), ziel_fb) {
+            LOOP_STAGE.store(4, Ordering::Relaxed);
+            let neu = k.bild(ziel, fb, (disp.gezeigt_nr(), disp.gezeigt()), flip);
+            LOOP_STAGE.store(5, Ordering::Relaxed);
+            kern::fenster::bild_in_arbeit(false);
+            desktop::kachel_bild(neu, k.flaeche(), k.zeiten.gesamt);
+            rahmen.bild(&mut naechstes, &perf);
+            let zeigen = neu && !rahmen.unveraendert();
+            if zeigen {
+                let stempel = fluss.zusammengesetzt(kern::fenster::ANDERES.swap(false, Ordering::Relaxed));
+                let arbeit = (hw::now_us() - start) as u32;
+                let periode = (pacer.period() * 1e6) as u32;
+                LOOP_STAGE.store(6, Ordering::Relaxed);
+                if Bildfolge::abwarten(&stempel, beginn, pudding_fw::display::refreshes(), arbeit, periode) {
+                    disp.bildwechsel_abwarten();
+                }
+                let ab = disp.zeigen();
+                let (vorher, spaet) = (fluss.ausgelassen, fluss.zu_spaet);
+                fluss.gezeigt(stempel, ab, 1, arbeit);
+                if fluss.zu_spaet > spaet && spaete.len() < spaete.capacity() {
+                    spaete.push(([((start - fluss_seit) / 1000) as u32, ab.wrapping_sub(stempel.beruehrt.unwrap_or(ab)), arbeit, k.flaeche()], k.kasten()));
+                }
+                if fluss.ausgelassen > vorher && langsam.len() < langsam.capacity() {
+                    langsam.push(pudding_fw::kacheln::Langsam { nach: (start - fluss_seit) as u32, arbeit, flaeche: k.flaeche(), zeiten: k.zeiten });
+                }
+                dt = pacer.frame(ab, hw::now_us());
+                zuletzt_neu = hw::now_us();
+                folge.gezeigt(arbeit, periode);
+                if arbeit > periode {
+                    kern::fenster::vortritt();
+                    // Vorsorge fürs Netz (niedrigere Priorität): nach vier zu
+                    // langen Bildern in Folge kommt es sicher einmal dran
+                    lange_bilder += 1;
+                    if lange_bilder == 4 {
+                        lange_bilder = 0;
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                } else {
+                    lange_bilder = 0;
+                }
+                kachel_log.dazu(arbeit, sim_us as u32, &k.zeiten);
+            } else if !k.ruckelt() {
+                fluss.nichts_zu_tun();
+            }
+            if foto_nr < foto_zeiten.len() && foto_uhr() - foto_start >= foto_zeiten[foto_nr] {
+                pudding_fw::foto::senden(disp.gezeigt(), foto_nr as u32, flip);
+                foto_nr += 1;
+            }
+            // Extremtest: Foto auf Wunsch des Autopiloten (`!foto n`)
+            if let Some(n) = desktop::konfig::FOTO_WUNSCH.swap(0, Ordering::Relaxed).checked_sub(1) {
+                pudding_fw::foto::senden(disp.gezeigt(), n, flip);
+            }
+            if start - desktop_log >= 2_000_000 {
+                let m = desktop::messung_holen();
+                kachel_log.schreiben((start - desktop_log) as f32 * 1e-6, m.bilder, m.flaeche);
+                desktop_log = start;
+            }
+            // Zeit übrig: die beiden anderen Bildspeicher nachziehen
+            if !neu
+                && let Some([(quelle, gezeigt), frei @ ..]) = disp.ruhig()
+                && frei.into_iter().any(|f| k.nachziehen(f, (quelle, gezeigt)))
+            {
+                dt = pacer.period();
+                continue;
+            }
+            if !zeigen && desktop::gesten::HAENGT_AM_FINGER.load(Ordering::Relaxed) {
+                // das nächste Bild soll mit dem Bildwechsel beginnen
+                disp.bildwechsel_abwarten();
+                dt = pacer.period();
+            } else if !zeigen {
+                // während etwas in Bewegung ist, öfter nachsehen
+                let ms = if hw::now_us() - zuletzt_neu < 100_000 { 1 } else { 4 };
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                dt = pacer.period();
+            }
+            continue;
         }
 
         if let Some(direkt) = direkt_display.as_ref() {
@@ -1516,6 +1988,7 @@ fn main() {
         }
         // Desktop ohne Änderung: nichts zeichnen, das letzte Bild bleibt stehen.
         if rahmen.unveraendert() {
+            fluss.nichts_zu_tun();
             if foto_nr < foto_zeiten.len() && foto_uhr() - foto_start >= foto_zeiten[foto_nr] && !pending {
                 pudding_fw::foto::senden(disp.gezeigt(), foto_nr as u32, flip);
                 foto_nr += 1;
@@ -1525,9 +1998,10 @@ fn main() {
                 pudding_fw::foto::senden(disp.gezeigt(), n, flip);
             }
             if pending {
-                stats = pipeline.join();
-                pipeline.finish();
-                let _ = disp.present_nach(rahmen.bildrate_teiler());
+                stats = pipeline.as_mut().unwrap().join();
+                pipeline.as_mut().unwrap().finish();
+                let ab = disp.present_nach(rahmen.bildrate_teiler());
+                fluss.gezeigt(stempel, ab, rahmen.bildrate_teiler(), arbeit_vorher);
                 pending = false;
             } else if hart.flaeche(640) > 0 && glaettet() && hw::now_us() - bewegt_um > GLAETTEN_NACH_US {
                 // dasselbe Bild noch einmal, wo es hart ausgegeben wurde
@@ -1538,7 +2012,8 @@ fn main() {
                 let cpu = !smooth && !hw::PIXEL_INTERN.load(Ordering::Relaxed);
                 // SAFETY: `drawing` ist noch das angezeigte Bild; es bleibt wie
                 // `fb` bis zum `join` oben unverändert.
-                unsafe { pipeline.start(&drawing, Frame { w, h, smooth, flip, fb, geaendert, cpu, glatt: true }) };
+                unsafe { pipeline.as_mut().unwrap().start(&drawing, Frame { w, h, smooth, flip, fb, geaendert, cpu, glatt: true }) };
+                stempel = pudding_core::flussmesser::Stempel { beruehrt: None, nach_pause: true };
                 pending = true;
                 continue;
             }
@@ -1546,22 +2021,29 @@ fn main() {
             dt = pacer.period();
             continue;
         }
+        let stempel_neu = fluss.zusammengesetzt(true);
         let prims = naechstes.prims();
 
         // 4) Beim vorigen Bild mithelfen, bis alle Streifen vergeben sind; dann
         //    ab dem nächsten Bildanfang anzeigen. Spielzeit für das nächste
         //    Bild aus den Bildwechseln.
         let (mut finish_us, mut join_us) = (0u32, 0i64);
+        // (Warten auf den Bildwechsel zählt nicht zur Arbeit)
+        let (mut nativ_us, mut takt_us) = (0u32, 0u32);
         let mut v_bild = 0u32;
         if pending {
             let t_join = hw::now_us();
             LOOP_STAGE.store(6, Ordering::Relaxed);
-            stats = pipeline.join();
+            stats = pipeline.as_mut().unwrap().join();
             join_us = hw::now_us() - t_join;
             LOOP_STAGE.store(7, Ordering::Relaxed);
-            finish_us = pipeline.finish();
+            finish_us = pipeline.as_mut().unwrap().finish();
             LOOP_STAGE.store(8, Ordering::Relaxed);
-            let shown_at = disp.present_nach(rahmen.bildrate_teiler());
+            nativ_us = pipeline.as_mut().unwrap().anzeigen(&drawing);
+            takt_us = disp.abwarten(rahmen.bildrate_teiler());
+            let shown_at = if pipeline.as_ref().unwrap().sauber() { disp.present_sauber() } else { disp.present() };
+            fluss.gezeigt(stempel, shown_at, rahmen.bildrate_teiler(), arbeit_vorher);
+            spielfluss.gezeigt(stempel, shown_at, rahmen.bildrate_teiler(), arbeit_vorher);
             dt = pacer.frame(shown_at, hw::now_us());
             v_bild = ((dt / pacer.period()).round() as u32).saturating_sub(rahmen.bildrate_teiler());
             verpasst += v_bild;
@@ -1577,11 +2059,12 @@ fn main() {
         // 5) Das vorbereitete Bild übernehmen und zeichnen lassen: Kern 1
         //    beginnt sofort, Kern 0 simuliert erst das nächste Bild.
         core::mem::swap(&mut drawing, &mut naechstes);
+        stempel = stempel_neu;
         let wait_start = hw::now_us();
         LOOP_STAGE.store(9, Ordering::Relaxed);
         let fb = disp.acquire();
         LOOP_STAGE.store(10, Ordering::Relaxed);
-        let wait_us = hw::now_us() - wait_start;
+        let wait_us = hw::now_us() - wait_start + i64::from(takt_us);
         verlauf.rotate_right(1);
         verlauf[0] = if ganze_bilder > 0 { None } else { rahmen.geaendert() };
         ganze_bilder = ganze_bilder.saturating_sub(1);
@@ -1595,7 +2078,7 @@ fn main() {
             hart = hart.vereint(geaendert.as_ref().unwrap_or(&Geaendert::alles()));
             bewegt_um = hw::now_us();
         }
-        unsafe { pipeline.start(&drawing, Frame { w, h, smooth, flip, fb, geaendert, cpu, glatt }) };
+        unsafe { pipeline.as_mut().unwrap().start(&drawing, Frame { w, h, smooth, flip, fb, geaendert, cpu, glatt }) };
         pending = true;
 
         let now = hw::now_us();
@@ -1620,6 +2103,46 @@ fn main() {
         sum_n += 1;
         let dauer = now - start - wait_us;
         bilanz.bild(dauer as u32, v_bild);
+        arbeit_vorher = dauer as u32;
+        // Auflösung und Takt nach der gemessenen Bildzeit (die ersten zwei
+        // Sekunden zählen nicht: Cache und Netze füllen sich erst)
+        let szene_us = stats.cores.iter().map(|c| c.total_us).max().unwrap_or(0) + finish_us;
+        let gewechselt = if start - schleife_t0 > 2_000_000 {
+            rahmen.gemessen(dauer as f32 * 1e-3, (szene_us as f32 * 1e-3).min(dauer as f32 * 1e-3), pacer.period() * 1e3)
+        } else {
+            None
+        };
+        if let Some((n, s)) = gewechselt {
+            log::info!("Stufe {n}: Szene {}x{}, jeder {}. Bildwechsel, Sicht {} %", s.szene.0, s.szene.1, s.teiler, s.sicht);
+        }
+        // Messlauf: alle paar Sekunden eine Zeile; bei jedem Wechsel der
+        // Stufe beginnt eine neue, damit keine zwei Stufen darin stehen
+        if SPIELMESS.is_some() {
+            for (s, v) in spielteile.iter_mut().zip([sim_us, prep_us, szene_us.into(), nativ_us.into(), finish_us.into()]) {
+                *s += v;
+            }
+            let zeit = now - spielfluss_seit;
+            if spielfluss.bilder > 0 && (gewechselt.is_some() || zeit >= i64::from(konsole::messlauf::ZEILE_S) * 1_000_000) {
+                let n = spielfluss.bilder as f32 * 1000.0;
+                let zeile = konsole::messlauf::Zeile {
+                    spiel: aktuell,
+                    sekunden: zeit as f32 * 1e-6,
+                    szene: (w, h),
+                    teiler: teiler_vorher,
+                    hz: 1.0 / pacer.period(),
+                    bilder: spielfluss.bilder,
+                    ausgelassen: spielfluss.ausgelassen,
+                    abstand_max: spielfluss.abstand_max,
+                    arbeit: (spielfluss.arbeit_mittel_ms(), spielfluss.arbeit_max_us as f32 / 1000.0),
+                    teile: spielteile.map(|s| s as f32 / n),
+                };
+                log::info!("{zeile}");
+                spielfluss.neu();
+                spielteile = [0; 5];
+                spielfluss_seit = now;
+            }
+            teiler_vorher = rahmen.bildrate_teiler();
+        }
         if now - bilanz_start >= 30_000_000 {
             let s = (now - bilanz_start) as f32 * 1e-6;
             log::info!(
@@ -1726,7 +2249,7 @@ fn main() {
                 1.0 / pacer.period()
             );
             if frames < 400 {
-                let [p0, p1] = pipeline.placement;
+                let [p0, p1] = pipeline.as_ref().unwrap().placement;
                 log::info!(
                     "Bildpuffer: Kern 0 {} KB intern/{} KB PSRAM, Kern 1 {} KB intern/{} KB PSRAM",
                     p0.internal_kb,
@@ -1775,14 +2298,36 @@ fn daten_laden(ziel: SpielId) -> Daten {
     }
 }
 
-/// Quake läuft in einem eigenen Thread mit großem Stapel im PSRAM (Kern 0).
+/// Quake läuft in einem eigenen Thread mit grossem Stapel im PSRAM (Kern 0).
 #[cfg(feature = "quake")]
 fn quake_starter(f: Box<dyn FnOnce() + Send + 'static>) {
     hw::spawn_pinned_psram(c"quake", 0, 1, quake::STAPEL, f);
 }
 
-/// Spielstand der Würfelwelt (größer als ein NVS-Eintrag): Datei auf „daten“.
+/// Spielstand der Würfelwelt (grösser als ein NVS-Eintrag): Datei auf „daten“.
 const WELT_DATEI: &str = "/daten/welt.bin";
+
+/// NVS: Sekunde seit 1970, in der es das nächste Mal klingelt.
+const KLINGELT_UM: &str = "klingelt_um";
+
+/// NVS: Bit je Spiel, das zum Klingeln zurückkehrt.
+const KLINGELT_IN: &str = "klingelt_in";
+
+/// Aus einer Sicherung zurückgeholt, liegt der Spielstand von Pudding-Panik als
+/// Datei da ([`desktop::sicherung::PUDDING`]): ins NVS, wo das Spiel ihn sucht.
+fn pudding_uebernehmen(nvs: &store::Nvs) {
+    let datei = format!("/daten/{}", desktop::sicherung::PUDDING_DATEI);
+    let Ok(d) = std::fs::read(&datei) else { return };
+    let k = SpielId::Pudding.nvs_schluessel();
+    nvs.schreiben(k, &d);
+    if nvs.lesen(k).as_ref() == Some(&d) {
+        let _ = std::fs::remove_file(&datei);
+    }
+}
+
+/// NVS-Merker: Ein Spielstand liess sich nicht sichern (Hinweis beim
+/// nächsten Start des Schreibtischs).
+const STAND_WEG: &str = "stand_weg";
 
 /// Spielstand sichern: Würfelwelt als Datei, sonst im NVS (Schlüssel je Spiel).
 fn spielstand_sichern(id: SpielId, nvs: Option<&store::Nvs>, bytes: &[u8]) {
@@ -1793,6 +2338,9 @@ fn spielstand_sichern(id: SpielId, nvs: Option<&store::Nvs>, bytes: &[u8]) {
             && let Err(e) = kern::sicher::schreiben(std::path::Path::new(WELT_DATEI), bytes)
         {
             log::error!("Würfelwelt speichern: {e}");
+            if let Some(n) = nvs {
+                n.schreiben(STAND_WEG, &[1]);
+            }
         }
     } else if let Some(n) = nvs {
         n.schreiben(id.nvs_schluessel(), bytes);
@@ -1805,7 +2353,7 @@ fn log_heap(when: &str) {
     // SAFETY: reine Abfragen.
     unsafe {
         log::info!(
-            "{when}: intern frei {} KB (größter Block {} KB), DMA-fähig {} KB",
+            "{when}: intern frei {} KB (grösster Block {} KB), DMA-fähig {} KB",
             sys::heap_caps_get_free_size(sys::MALLOC_CAP_INTERNAL) / 1024,
             sys::heap_caps_get_largest_free_block(sys::MALLOC_CAP_INTERNAL) / 1024,
             sys::heap_caps_get_free_size(sys::MALLOC_CAP_DMA) / 1024,

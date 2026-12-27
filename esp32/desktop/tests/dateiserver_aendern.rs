@@ -116,6 +116,16 @@ fn anlegen_umbenennen_loeschen() {
     assert_eq!((s.matches("weg(this)").count(), s.ends_with("</html>")), (1500, true), "{} Byte", s.len());
     let s = seite("");
     assert!(s.contains("data-n=\"a.txt\"") && s.contains("recycle bin"), "{s}");
+    // solange etwas hochlädt, lädt kein Knopf die Seite neu (die übrigen Dateien
+    // kämen nie an); ohne Auswahl öffnet „Upload“ die Auswahl
+    assert!(s.contains("sperren(1)") && s.contains("k.disabled=a;onbeforeunload=") && s.contains("getElementById('f').click()"), "{s}");
+    // Beim Rollen liegen Stift und Papierkorb der Zeilen unter dem Feld zum
+    // Hochladen, nicht auf dessen Knöpfen
+    let ebene = |regel: &str| {
+        let r = s.split_once(regel).expect(regel).1.split_once('}').unwrap().0;
+        r.split_once("z-index:").expect(regel).1.split(';').next().unwrap().parse::<u32>().unwrap()
+    };
+    assert!(ebene(".b{position:sticky") > ebene("li button{"));
     if let Ok(ziel) = std::env::var("Z164_SEITE") {
         std::fs::write(ziel, &s).unwrap();
     }

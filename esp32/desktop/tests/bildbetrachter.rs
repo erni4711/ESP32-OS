@@ -3,7 +3,7 @@
 //! Zwei-Finger-Zoom, vergrössert verschiebt Wischen den Ausschnitt, Knöpfe.
 //! Progressives JPEG (B0b): Software-Dekoder zeigt es wie das Baseline-Bild.
 
-use desktop::bildbetrachter::{K_DIAS, K_FIT, K_WEITER, stand};
+use desktop::bildbetrachter::{K_DIAS, K_FIT, K_WEITER, diashow_laeuft, stand};
 use desktop::gesten::Gesten;
 use kern::{KernAlloc, sys};
 use std::path::Path;
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 static A: KernAlloc = KernAlloc;
 
 fn titel() -> String {
-    sys::fenster_liste().into_iter().find(|f| f.titel.starts_with("Image Viewer")).map(|f| f.titel).unwrap_or_default()
+    sys::fenster_liste().into_iter().find(|f| f.titel.contains('.')).map(|f| f.titel).unwrap_or_default()
 }
 
 /// Zeigt der Betrachter das? Teile von „3/5 640x480 54% foto.jpg“; der Name
@@ -68,6 +68,16 @@ impl Finger {
     fn tippen(&mut self, x: i32, y: i32) {
         self.schritt(0, [Some((x, y)), None]);
         self.schritt(80, [Some((x, y)), None]);
+        self.los();
+    }
+    /// Zweimal kurz nacheinander.
+    fn doppelt(&mut self, x: i32, y: i32) {
+        for _ in 0..2 {
+            self.schritt(100, [Some((x, y)), None]);
+            self.schritt(60, [Some((x, y)), None]);
+            self.schritt(30, [None, None]);
+            std::thread::sleep(Duration::from_millis(40));
+        }
         self.los();
     }
     fn knopf(&mut self, id: u32) {
@@ -130,6 +140,16 @@ fn bildbetrachter_per_touch() {
     f.knopf(K_FIT);
     bis(|| zeigt(&format!("{}%", (s * 100.0).round())), "Fit");
 
+    // Zweimal tippen: heran an die Stelle (das rote Feld oben links wird
+    // grösser), nochmals: wieder ganz
+    f.doppelt(ox as i32 + (40.0 * s) as i32, 48 + (40.0 * s) as i32);
+    bis(|| zeigt(&format!("{}%", (s * 250.0).round())), "zweimal getippt: heran");
+    let px = foto("p2_doppelt");
+    let rot = px[(48 + (40.0 * s) as usize) * 640 + 5 + (100.0 * s) as usize];
+    assert!(rot >> 16 & 255 > 180 && rot & 255 < 80, "die Ecke mit dem roten Feld: {rot:06x}");
+    f.doppelt(mx, my);
+    bis(|| zeigt(&format!("{}%", (s * 100.0).round())), "zweimal getippt: ganz");
+
     // Progressives JPEG (B0b): Software-Dekoder zeigt es (gleiches Motiv
     // wie foto.jpg); Farbfeld rot oben links wie beim Baseline-Bild
     f.wischen(mx + 120, my, -240);
@@ -168,6 +188,8 @@ fn bildbetrachter_per_touch() {
     let start = Instant::now();
     f.knopf(K_DIAS);
     bis(|| zeigt("2/5 farben.bmp"), "Diashow: nächstes Bild");
+    // solange sie vorn läuft, bleibt der Bildschirm an
+    assert!(diashow_laeuft());
     let dauer = start.elapsed();
     assert!(dauer >= Duration::from_millis(4500), "erst nach 5 s: {dauer:?}");
     foto("p2_diashow");
@@ -176,4 +198,11 @@ fn bildbetrachter_per_touch() {
     let jetzt = stand();
     std::thread::sleep(Duration::from_millis(6000));
     assert_eq!(stand(), jetzt, "nach „Stopp“ kein Wechsel mehr");
+    assert!(!diashow_laeuft(), "angehalten: Der Bildschirm darf ausgehen");
+    // im Hintergrund auch
+    f.knopf(K_DIAS);
+    bis(diashow_laeuft, "läuft wieder");
+    let pid = kern::liste().iter().find(|p| p.name == "bildbetrachter" && !p.endet).unwrap().pid;
+    sys::minimieren(1, pid);
+    bis(|| !diashow_laeuft(), "verkleinert");
 }

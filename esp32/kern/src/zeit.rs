@@ -2,14 +2,50 @@
 //! in BCD (Funktionen 3, 29) mit Zeitzone und EU-Sommerzeit (Schweiz:
 //! MEZ/MESZ), Stellen der Uhr (Funktion 22).
 
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 static START: OnceLock<Instant> = OnceLock::new();
 /// Zeitzone in Sekunden östlich von UTC (Standard: MEZ +1 h).
 static ZONE: AtomicI32 = AtomicI32::new(3600);
-static SOMMERZEIT: AtomicBool = AtomicBool::new(true);
+static SOMMERZEIT: AtomicU8 = AtomicU8::new(Sommerzeit::Eu as u8);
+
+/// Wann die Uhren vorgehen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Sommerzeit {
+    Keine,
+    /// letzter Sonntag im März bis letzter im Oktober, 01:00 UTC
+    Eu,
+    /// zweiter Sonntag im März bis erster im November, 02:00 Ortszeit
+    Usa,
+    /// erster Sonntag im Oktober bis erster im April, 02:00 Normalzeit
+    Australien,
+    /// letzter Sonntag im September bis erster im April, 02:00 Normalzeit
+    Neuseeland,
+}
+
+impl Sommerzeit {
+    /// Gilt sie um `utc` in der Zone `zone` (Sekunden östlich von UTC)?
+    fn gilt(regel: u8, utc: i64, zone: i64) -> bool {
+        // Normalzeit am Ort
+        let ort = utc + zone;
+        let (y, _, _) = datum_aus_tagen(ort.div_euclid(86_400));
+        let am = |m: u32, d: u32, h: i64| sonntag_ab(y, m, d) * 86_400 + h * 3600;
+        if regel == Sommerzeit::Eu as u8 {
+            (am(3, 25, 1)..am(10, 25, 1)).contains(&utc)
+        } else if regel == Sommerzeit::Usa as u8 {
+            (am(3, 8, 2)..am(11, 1, 1)).contains(&ort)
+        } else if regel == Sommerzeit::Australien as u8 {
+            !(am(4, 1, 2)..am(10, 1, 2)).contains(&ort)
+        } else if regel == Sommerzeit::Neuseeland as u8 {
+            !(am(4, 1, 2)..am(9, 24, 2)).contains(&ort)
+        } else {
+            false
+        }
+    }
+}
 /// Korrektur der Systemuhr (Funktion 22), Sekunden (kein 64-Bit-Atomic auf
 /// RISC-V-32, daher Mutex).
 static KORREKTUR: Mutex<i64> = Mutex::new(0);
@@ -29,7 +65,26 @@ pub(crate) fn start() {
 }
 
 fn seit_start() -> std::time::Duration {
+    #[cfg(not(target_os = "espidf"))]
+    if let Some(t) = crate::handuhr::jetzt() {
+        return t;
+    }
     START.get_or_init(Instant::now).elapsed()
+}
+
+/// Was etwas kostet, misst immer die echte Uhr (ns), auch wo ein Test die
+/// andere stellt.
+pub(crate) fn echte_nanos() -> u64 {
+    START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
+
+/// Uhrzeit des Rechners bzw. des Geräts (UTC, Sekunden).
+fn rechneruhr() -> i64 {
+    #[cfg(not(target_os = "espidf"))]
+    if let Some(t) = crate::handuhr::uhrzeit() {
+        return t;
+    }
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 /// Hundertstelsekunden seit Start (Funktion 26.9), modulo 2³².
@@ -68,21 +123,24 @@ pub fn ntp_gestellt_um() -> Option<i64> {
 /// Die Plattform meldet einen NTP-Abgleich (Systemuhr schon gestellt):
 /// Korrektur zurücksetzen, Zeitpunkt merken.
 pub fn ntp_gemeldet() {
-    let s = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    unix_setzen(s);
+    unix_setzen(rechneruhr());
     NTP_GESTELLT.store(unix().clamp(1, i64::from(u32::MAX)) as u32, Ordering::Relaxed);
 }
 
 /// Zeitzone (Sekunden östlich UTC) und ob EU-Sommerzeit gilt.
 pub fn zone_setzen(sekunden: i64, eu_sommerzeit: bool) {
-    ZONE.store(sekunden as i32, Ordering::Relaxed);
-    SOMMERZEIT.store(eu_sommerzeit, Ordering::Relaxed);
+    zone_regel_setzen(sekunden as i32, if eu_sommerzeit { Sommerzeit::Eu } else { Sommerzeit::Keine });
+}
+
+/// Dasselbe mit der Regel der Sommerzeit am Ort.
+pub fn zone_regel_setzen(sekunden: i32, sommer: Sommerzeit) {
+    ZONE.store(sekunden, Ordering::Relaxed);
+    SOMMERZEIT.store(sommer as u8, Ordering::Relaxed);
 }
 
 /// Unix-Zeit (UTC, Sekunden) inkl. Korrektur.
 pub fn unix() -> i64 {
-    let s = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    s + korrektur()
+    rechneruhr() + korrektur()
 }
 
 /// Systemuhr so verschieben, dass `unix()` jetzt `ziel` liefert. Am Board
@@ -106,8 +164,7 @@ pub fn unix_setzen(ziel: i64) {
             return;
         }
     }
-    let s = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    korrektur_setzen(ziel - s);
+    korrektur_setzen(ziel - rechneruhr());
 }
 
 /// Tage seit 1970-01-01 → (Jahr, Monat, Tag) (Algorithmus von H. Hinnant).
@@ -140,12 +197,11 @@ pub fn wochentag(tage: i64) -> u32 {
     (tage + 4).rem_euclid(7) as u32
 }
 
-fn letzter_sonntag(y: i64, m: u32) -> i64 {
-    let letzter = tage_aus_datum(y, m, 31);
-    letzter - i64::from(wochentag(letzter))
+fn sonntag_ab(y: i64, m: u32, d: u32) -> i64 {
+    let t = tage_aus_datum(y, m, d);
+    t + i64::from((7 - wochentag(t)) % 7)
 }
 
-/// Lokale Zeit als Sekunden seit 1970 (Ortszeit), aus UTC.
 /// Lokale Zeit → UTC (Umkehrung von [`lokal`]; zweimal genähert, damit es
 /// auch in den Stunden nach einer Sommerzeit-Umstellung stimmt).
 pub fn utc_aus_lokal(lokal_s: i64) -> i64 {
@@ -153,18 +209,11 @@ pub fn utc_aus_lokal(lokal_s: i64) -> i64 {
     lokal_s - (lokal(u1) - u1)
 }
 
+/// Lokale Zeit als Sekunden seit 1970 (Ortszeit), aus UTC.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn lokal(utc: i64) -> i64 {
-    let mut t = utc + i64::from(ZONE.load(Ordering::Relaxed));
-    if SOMMERZEIT.load(Ordering::Relaxed) {
-        let (y, _, _) = datum_aus_tagen(utc.div_euclid(86_400));
-        // EU: letzter Sonntag März 01:00 UTC bis letzter Sonntag Oktober 01:00 UTC
-        let beginn = letzter_sonntag(y, 3) * 86_400 + 3600;
-        let ende = letzter_sonntag(y, 10) * 86_400 + 3600;
-        if utc >= beginn && utc < ende {
-            t += 3600;
-        }
-    }
-    t
+    let zone = i64::from(ZONE.load(Ordering::Relaxed));
+    utc + zone + if Sommerzeit::gilt(SOMMERZEIT.load(Ordering::Relaxed), utc, zone) { 3600 } else { 0 }
 }
 
 fn bcd(v: u32) -> u32 {
@@ -192,6 +241,21 @@ mod tests {
         assert_eq!(datum_aus_tagen(0), (1970, 1, 1));
         assert_eq!(datum_aus_tagen(tage_aus_datum(2026, 11, 21)), (2026, 11, 21));
         assert_eq!(wochentag(tage_aus_datum(2026, 11, 21)), 6); // Samstag
+        // Sommerzeit: je Regel die Sekunde davor und danach
+        let u = |j: i64, m: u32, d: u32, h: i64, min: i64| tage_aus_datum(j, m, d) * 86_400 + h * 3600 + min * 60;
+        for (regel, zone, vor, nach) in [
+            (Sommerzeit::Eu, 1, u(2026, 3, 29, 1, 0), u(2026, 10, 25, 1, 0)),
+            // New York: 8. März und 1. November 2026
+            (Sommerzeit::Usa, -5, u(2026, 3, 8, 7, 0), u(2026, 11, 1, 6, 0)),
+            // Sydney: 4. Oktober 2026 bis 4. April 2027, 02:00 Normalzeit
+            (Sommerzeit::Australien, 10, u(2026, 10, 3, 16, 0), u(2027, 4, 3, 16, 0)),
+            // Auckland: 27. September 2026 bis 4. April 2027
+            (Sommerzeit::Neuseeland, 12, u(2026, 9, 26, 14, 0), u(2027, 4, 3, 14, 0)),
+        ] {
+            let g = |t| Sommerzeit::gilt(regel as u8, t, zone * 3600);
+            assert_eq!([g(vor - 1), g(vor), g(nach - 1), g(nach)], [false, true, true, false], "{regel:?}");
+        }
+        assert!(!Sommerzeit::gilt(Sommerzeit::Keine as u8, u(2026, 7, 1, 0, 0), 0));
         assert_eq!(datum_aus_tagen(tage_aus_datum(2024, 2, 29)), (2024, 2, 29));
     }
 

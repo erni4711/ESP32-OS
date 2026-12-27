@@ -72,7 +72,7 @@ fn prog() {
     *ERGEBNIS.lock().unwrap() = vec![s1, s2, s3, s4];
 }
 
-static P: &[ProgrammEintrag] = &[ProgrammEintrag { name: "umlaute", heap_kb: 256, stapel_kb: 128, start: prog }];
+static P: &[ProgrammEintrag] = &[ProgrammEintrag { name: "umlaute", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: prog }];
 
 #[test]
 fn umlaute_ueber_unicode_taste() {

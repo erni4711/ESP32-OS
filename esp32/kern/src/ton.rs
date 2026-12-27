@@ -4,8 +4,9 @@
 //! ihn zum Synthesizer des Desktops (I²S → ES8311), am PC liest ihn der
 //! Test.
 //!
-//! Immer nur ein Programm spielt: [`belegen`] liefert den Strom dem
-//! aufrufenden Prozess, solange kein anderer, noch laufender ihn hält.
+//! Immer nur ein Programm spielt, und zwar das zuletzt gestartete: Es holt
+//! sich den Strom mit [`uebernehmen`], das vorige sieht es an [`meiner`] und
+//! hält an.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
@@ -103,23 +104,19 @@ fn puffer() -> &'static [AtomicU32] {
     PUFFER.get_or_init(|| crate::kern_abschnitt(|| (0..FRAMES).map(|_| AtomicU32::new(0)).collect()))
 }
 
-/// Strom für das laufende Programm belegen. Liefert false, wenn ein
-/// anderes, noch laufendes Programm ihn hält.
-pub fn belegen() -> bool {
-    let Some(ich) = crate::eigene_pid() else { return false };
-    let alt = BESITZER.load(Ordering::Acquire);
-    if alt == ich {
-        return true;
+/// Strom für das laufende Programm, auch wenn ihn noch ein anderes hält.
+pub fn uebernehmen() {
+    let Some(ich) = crate::eigene_pid() else { return };
+    if BESITZER.swap(ich, Ordering::AcqRel) != ich {
+        // (eins weiter: Schreibt das vorige gerade noch, gilt es nicht mehr)
+        let s = SCHREIB.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        LESE.store(s, Ordering::Release);
     }
-    let laeuft = alt != 0 && crate::liste().iter().any(|p| p.pid == alt && !p.endet);
-    if laeuft {
-        return false;
-    }
-    if BESITZER.compare_exchange(alt, ich, Ordering::AcqRel, Ordering::Acquire).is_err() {
-        return false;
-    }
-    leeren();
-    true
+}
+
+/// Gehört der Strom dem laufenden Programm?
+pub fn meiner() -> bool {
+    crate::eigene_pid().is_some_and(|p| BESITZER.load(Ordering::Acquire) == p)
 }
 
 /// Strom freigeben (nur der Besitzer); Rest im Ring verworfen.
@@ -127,19 +124,22 @@ pub fn freigeben() {
     if let Some(ich) = crate::eigene_pid()
         && BESITZER.compare_exchange(ich, 0, Ordering::AcqRel, Ordering::Acquire).is_ok()
     {
-        leeren();
+        LESE.store(SCHREIB.load(Ordering::Acquire), Ordering::Release);
     }
 }
 
-/// Noch nicht gespielte Frames verwerfen (Pause, Titelwechsel).
+/// Noch nicht gespielte Frames verwerfen (Pause, Titelwechsel); nur der
+/// Besitzer.
 pub fn leeren() {
-    LESE.store(SCHREIB.load(Ordering::Acquire), Ordering::Release);
+    if meiner() {
+        LESE.store(SCHREIB.load(Ordering::Acquire), Ordering::Release);
+    }
 }
 
 /// Noch nicht gespielte Frames aus dem Ring zurücknehmen (Pause ohne
 /// Sprung in der Datei); nur der Besitzer. Hängt sie an `aus` an.
 pub fn zuruecknehmen(aus: &mut Vec<u32>) {
-    if crate::eigene_pid().is_none_or(|p| BESITZER.load(Ordering::Acquire) != p) {
+    if !meiner() {
         return;
     }
     let Some(p) = PUFFER.get() else { return };
@@ -172,7 +172,7 @@ pub fn frei() -> usize {
 /// Frames (`L | R << 16`) anhängen, so viele Platz haben; nur der Besitzer.
 /// Liefert die Zahl der übernommenen Frames.
 pub fn schreiben(frames: &[u32]) -> usize {
-    if crate::eigene_pid().is_none_or(|p| BESITZER.load(Ordering::Acquire) != p) {
+    if !meiner() {
         return 0;
     }
     let p = puffer();

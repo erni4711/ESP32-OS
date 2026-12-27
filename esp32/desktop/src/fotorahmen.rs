@@ -9,6 +9,7 @@
 //! Z103: das Foto-Widget auf dem Desktop (`@fotokachel`) macht es genauso, mit
 //! einem kleinen Bild alle zehn Minuten.
 
+use kern::ordnen::Ordnen;
 use crate::sperre::{ALWAYS_ON, FOTOS, GESPERRT, MODUS, SCHLAEFT, SCHONER, SPERRE_AN};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use kern::grafik::Puffer;
@@ -51,17 +52,18 @@ pub fn an() -> bool {
     MODUS.load(Relaxed) & alle == alle
 }
 
-fn ist_bild(name: &str) -> bool {
-    !name.starts_with('.') && name.rsplit_once('.').is_some_and(|(_, x)| ["jpg", "jpeg", "png", "bmp"].iter().any(|k| x.eq_ignore_ascii_case(k)))
+/// (`gif`: Beim Laden kommen alle seine Bilder; dem Rahmen ist das zu viel)
+fn ist_bild(name: &str, gif: bool) -> bool {
+    !name.starts_with('.') && name.rsplit_once('.').is_some_and(|(_, x)| ["jpg", "jpeg", "png", "bmp", "webp", "gif"][..5 + usize::from(gif)].iter().any(|k| x.eq_ignore_ascii_case(k)))
 }
 
 /// Bilder des ersten Ordners, der welche hat (Pfade, nach Namen sortiert),
 /// samt seinen Unterordnern: Kameras legen sie in `DCIM/100…` ab.
 pub fn bilder() -> Vec<String> {
     for o in ORDNER {
-        let mut v: Vec<String> = bilder_in(o).into_iter().map(|b| b.1).collect();
+        let mut v: Vec<String> = bilder_in(o, false).into_iter().map(|b| b.1).collect();
         if !v.is_empty() {
-            v.sort_by_key(|p| p.to_lowercase());
+            v.ordnen_je(|p| kern::ordnen::namen(p));
             return v;
         }
     }
@@ -69,14 +71,14 @@ pub fn bilder() -> Vec<String> {
 }
 
 /// Bilder in `o` und seinen Unterordnern: (Jahr, Monat, Tag) und Pfad.
-pub(crate) fn bilder_in(o: &str) -> Vec<((u16, u8, u8), String)> {
+pub(crate) fn bilder_in(o: &str, gif: bool) -> Vec<((u16, u8, u8), String)> {
     let mut v = Vec::new();
     let mut ordner = vec![(o.to_string(), 0)];
     while let Some((p, tiefe)) = ordner.pop() {
         for e in crate::dateimanager::lesen(&p).unwrap_or_default() {
             if e.ordner && tiefe == 0 && !e.name.starts_with('.') {
                 ordner.push((format!("{p}/{}", e.name), 1));
-            } else if !e.ordner && ist_bild(&e.name) && v.len() < MAX {
+            } else if !e.ordner && ist_bild(&e.name, gif) && v.len() < MAX {
                 let (t, m, j) = e.datum;
                 v.push(((j, m, t), format!("{p}/{}", e.name)));
             }
@@ -135,7 +137,7 @@ pub fn puffer(w: i32, h: i32) -> Option<Puffer> {
     if NUMMER.load(Relaxed) == 0 || !an() {
         return None;
     }
-    let mut p = Puffer::neu(w.max(1) as usize, h.max(1) as usize, 0);
+    let mut p = Puffer::fuer_display(w.max(1) as usize, h.max(1) as usize, 0);
     crate::shell::sperre_vorbereiten(&BILD);
     let da = kern::geschuetzt(|| match &*BILD.lock().unwrap_or_else(|e| e.into_inner()) {
         Some(b) if b.w == p.w && b.h == p.h && b.px.len() == p.px.len() => {
@@ -168,11 +170,11 @@ fn ablegen(w: u32, h: u32, px: &[u16]) -> bool {
 }
 
 /// Nächstes ladbares Bild aus `v`, füllend auf `w` × `h` gebracht.
-fn naechstes(v: &[String], zaehler: &AtomicU32, w: u32, h: u32) -> Option<(String, Vec<u16>)> {
+fn naechstes(v: &[String], zaehler: &AtomicU32, w: i32, h: i32) -> Option<(String, Puffer)> {
     for _ in 0..VERSUCHE.min(v.len() as u32) {
         let pfad = &v[zaehler.fetch_add(1, Relaxed) as usize % v.len()];
         match crate::bildbetrachter::laden(pfad) {
-            Ok(b) if !b.is_empty() && b[0].w > 0 && b[0].h > 0 => return Some((pfad.clone(), crate::shell::fuellend565(&b[0], w, h))),
+            Ok(b) if !b.is_empty() && b[0].w > 0 && b[0].h > 0 => return Some((pfad.clone(), crate::shell::fuellend_puffer(&b[0], w, h))),
             Ok(_) => {}
             Err(f) => sys::debug_text(&format!("Bilderrahmen: {pfad}: {f}\n")),
         }
@@ -183,9 +185,8 @@ fn naechstes(v: &[String], zaehler: &AtomicU32, w: u32, h: u32) -> Option<(Strin
 /// Programm „@fotos“ (unsichtbar): nächstes ladbares Bild ablegen.
 pub fn programm() {
     let (w, h) = crate::shell::bildschirm();
-    let (w, h) = (w.max(1) as u32, h.max(1) as u32);
-    if let Some((_, px)) = naechstes(&bilder(), &NAECHSTES, w, h)
-        && !ablegen(w, h, &px)
+    if let Some((_, p)) = naechstes(&bilder(), &NAECHSTES, w, h)
+        && !ablegen(p.w as u32, p.h as u32, &p.px)
     {
         sys::debug_text("Bilderrahmen: Bild nicht abgelegt (entsperrt oder Speicher knapp)\n");
     }
@@ -305,7 +306,7 @@ pub fn kachel_puffer(w: i32, h: i32) -> Option<Puffer> {
     if KACHEL_NUMMER.load(Relaxed) == 0 || (w, h) != kachel_masse() {
         return None;
     }
-    let mut p = Puffer::neu(w as usize, h as usize, 0);
+    let mut p = Puffer::fuer_display(w as usize, h as usize, 0);
     crate::shell::sperre_vorbereiten(&KACHEL);
     let da = kern::geschuetzt(|| match &*KACHEL.lock().unwrap_or_else(|e| e.into_inner()) {
         Some((_, b)) if b.px.len() == p.px.len() => {
@@ -324,17 +325,20 @@ pub fn kachel_pfad() -> Option<String> {
 }
 
 /// Feine helle Kante wie bei den Glaskacheln daneben, oben kräftiger.
-fn kante(px: &mut [u16], w: i32, h: i32, r: i32) {
+fn kante(p: &mut Puffer, r: i32) {
     use kern::grafik::eckendeckung;
+    // Gerätepunkte; die Kante bleibt einen Punkt der Oberfläche breit
+    let (w, h, r, dick) = (p.gw() as i32, p.gh() as i32, p.mass.laenge(r), p.mass.laenge(1));
+    let px = &mut p.px;
     for v in 0..h {
         let staerke = 16 - 9 * v / h;
         for u in 0..w {
             let (dx, dy) = (u.min(w - 1 - u), v.min(h - 1 - v));
-            if dx >= r && dy > 0 {
+            if dx >= r && dy >= dick {
                 continue;
             }
             // Deckung aussen ohne die der einen Punkt kleineren Fläche
-            let innen = if dx == 0 || dy == 0 { 0 } else { eckendeckung(dx - 1, dy - 1, r - 1) };
+            let innen = if dx < dick || dy < dick { 0 } else { eckendeckung(dx - dick, dy - dick, r - dick) };
             let a = (eckendeckung(dx, dy, r) as i32 - innen as i32).max(0) * staerke / 32;
             let q = &mut px[(v * w + u) as usize];
             *q = kern::grafik::mischen565(*q, 0xFFFF, a as u32);
@@ -350,11 +354,11 @@ pub fn programm_kachel() {
         KACHEL_NAECHSTES.store((kern::zeit::unix() / 60).unsigned_abs() as u32 % v.len() as u32, Relaxed);
     }
     let (w, h) = kachel_masse();
-    let mut neu = naechstes(&v, &KACHEL_NAECHSTES, w as u32, h as u32);
-    if let Some((_, px)) = &mut neu {
-        kante(px, w, h, crate::widgets::RUND);
+    let mut neu = naechstes(&v, &KACHEL_NAECHSTES, w, h);
+    if let Some((_, p)) = &mut neu {
+        kante(p, crate::widgets::RUND);
     }
-    let abgelegt = kachel_ablegen(neu.as_ref().map(|(p, px)| (p.as_str(), px.as_slice())));
+    let abgelegt = kachel_ablegen(neu.as_ref().map(|(p, b)| (p.as_str(), b.px.as_slice())));
     if neu.is_some() && abgelegt {
         KACHEL_PAUSE.store(KACHEL_PAUSE_MIN, Relaxed);
     } else {

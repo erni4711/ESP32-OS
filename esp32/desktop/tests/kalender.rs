@@ -3,7 +3,7 @@
 //! einer) und über die Knöpfe; der Monatsname springt auf heute.
 
 use desktop::gesten::Gesten;
-use desktop::kalender::{self, FX, FY, knopf_mitte, monat_zuletzt};
+use desktop::kalender::{self, fensterlage, knopf_mitte, monat_zuletzt};
 use kern::{KernAlloc, sys};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -56,8 +56,8 @@ impl Finger {
     }
 
     fn knopf(&mut self, k: u32) {
-        let (x, y) = knopf_mitte(k);
-        self.tippen(FX + 5 + x, FY + 48 + y);
+        let ((fx, fy, ..), (x, y)) = (fensterlage(), knopf_mitte(k));
+        self.tippen(fx + 5 + x, fy + 48 + y);
     }
 }
 
@@ -70,7 +70,7 @@ fn foto(name: &str) {
 
 #[test]
 fn kalender_wischen_und_knoepfe() {
-    let wurzel = std::env::temp_dir().join("esp32os_a4_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_a4_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\n").unwrap();
@@ -93,9 +93,12 @@ fn kalender_wischen_und_knoepfe() {
     f.tippen(x, y);
     bis(|| monat_zuletzt() == (2026, 11), "November 2026");
     foto("a4_november");
+    // Pfeile (Kreise von 36 Punkten) und „Heute“ haben dieselben Kanten
+    let (x, _, w, _) = kalender::knopf_lage(kalender::K_HEUTE);
+    assert_eq!((knopf_mitte(kalender::K_ZURUECK).0 - 18, knopf_mitte(kalender::K_VOR).0 + 18), (x, x + w));
 
     // Mitte des Rasters, 150 px nach links: nächster Monat (nur einer)
-    let mitte = (FX + 5 + 195, FY + 48 + 150);
+    let mitte = (320, 200);
     f.wischen(mitte, (mitte.0 - 150, mitte.1));
     bis(|| monat_zuletzt() == (2026, 12), "Wischen links → Dezember");
     foto("a4_dezember");
@@ -115,4 +118,21 @@ fn kalender_wischen_und_knoepfe() {
     bis(|| monat_zuletzt() == (2026, 12), "< → Dezember");
     f.knopf(kalender::K_HEUTE);
     bis(|| monat_zuletzt() == (2026, 11), "Monatsname → heute");
+
+    // offener Tag: zur Seite wischen wechselt ihn, auch über den Monat hinaus
+    f.knopf(kalender::K_TAG + 30);
+    bis(|| kalender::tag_zuletzt() == 30, "30. November");
+    f.wischen(mitte, (mitte.0 - 150, mitte.1));
+    bis(|| kalender::tag_zuletzt() == 1, "Wischen links → 1. Dezember");
+    f.wischen(mitte, (mitte.0 + 150, mitte.1));
+    bis(|| kalender::tag_zuletzt() == 30, "Wischen rechts → 30. November");
+    f.wischen(mitte, (mitte.0 - 150, mitte.1));
+    bis(|| kalender::tag_zuletzt() == 1, "wieder Dezember");
+    f.knopf(kalender::K_MONAT);
+    bis(|| kalender::tag_zuletzt() == 0 && monat_zuletzt() == (2026, 12), "sein Monat");
+
+    // offen über Mitternacht: Der Kreis wandert mit, hier in den neuen Monat
+    let neujahr = kern::zeit::tage_aus_datum(2027, 1, 1) * 86_400;
+    kern::zeit::unix_setzen(neujahr - 4 - (kern::zeit::lokal(neujahr) - neujahr));
+    bis(|| monat_zuletzt() == (2027, 1), "Neujahr");
 }

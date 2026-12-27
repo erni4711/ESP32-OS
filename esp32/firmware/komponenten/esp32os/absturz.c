@@ -76,11 +76,11 @@ static void kopieren(char* z, size_t n, const char* q)
     z[i] = 0;
 }
 
-void __wrap_esp_panic_handler(panic_info_t* info)
+/* Auch ohne Panik: Grund für einen Neustart, den der Desktop danach zeigt. */
+void esp32os_absturz_merken(const char* name, const char* grund)
 {
-    const char* n = pcTaskGetName(NULL);
-    kopieren(absturz.name, sizeof absturz.name, n ? n : "?");
-    kopieren(absturz.grund, sizeof absturz.grund, info && info->reason ? info->reason : "?");
+    kopieren(absturz.name, sizeof absturz.name, name);
+    kopieren(absturz.grund, sizeof absturz.grund, grund);
     if (stand_da) {
         absturz.stand.intern = stand.intern;
         absturz.stand.intern_block = stand.intern_block;
@@ -92,6 +92,12 @@ void __wrap_esp_panic_handler(panic_info_t* info)
         absturz.stand_gueltig = 0;
     }
     absturz.merker = MERKER;
+}
+
+void __wrap_esp_panic_handler(panic_info_t* info)
+{
+    const char* n = pcTaskGetName(NULL);
+    esp32os_absturz_merken(n ? n : "?", info && info->reason ? info->reason : "?");
     __real_esp_panic_handler(info);
 }
 

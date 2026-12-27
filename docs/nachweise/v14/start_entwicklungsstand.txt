@@ -1,0 +1,18 @@
+Start ohne microSD-Karte, Entwicklungsstand von 1.4 (25.12.2026, Messung k17, nicht veröffentlicht)
+
+Die Zahl in Klammern ist die Uhr des Startprotokolls in ms, sie beginnt mit dem Reset.
+„Desktop bereit nach …“ zählt erst ab dem Startbild.
+
+== Waveshare: Desktop 2618 ms nach dem Reset, 795 ms nach dem Startbild
+rst:0x1 (POWERON),boot:0x30f (SPI_FAST_FLASH_BOOT)
+I (1468) pudding_p4: Programm „esp32os_a“, Startziel Konsole
+I (1621) pudding_p4: [debug] Startbild: vorbereitet (Schrift 92 ms, Logo 59)
+I (2618) pudding_p4: [debug] Startbild: Desktop bereit nach 795 ms (davor Einstellungen 0, Logo 17; vorgewärmt bis 530 ms, 16834 Byte Zeichen)
+W (5097) pudding_fw::speicher: Keine SD-Karte (Fehler 0x107) – /sd0/1 fehlt
+
+== Guition: Desktop 2023 ms nach dem Reset, 505 ms nach dem Startbild
+rst:0x17 (CHIP_USB_UART_RESET),boot:0x10f (SPI_FAST_FLASH_BOOT)
+I (1196) pudding_p4: Programm „esp32os_a“, Startziel Konsole
+I (1278) pudding_p4: [debug] Startbild: vorbereitet (Schrift 44 ms, Logo 36)
+W (1384) pudding_fw::speicher: Keine SD-Karte (Fehler 0x107) – /sd0/1 fehlt
+I (2023) pudding_p4: [debug] Startbild: Desktop bereit nach 505 ms (davor Einstellungen 0, Logo 8; vorgewärmt bis 247 ms, 8758 Byte Zeichen)

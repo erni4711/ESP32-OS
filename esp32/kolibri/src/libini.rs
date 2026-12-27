@@ -177,6 +177,32 @@ pub fn ersetzen(datei_pfad: &str, f: impl FnOnce(&str) -> Option<String>) -> boo
     aendern_mit(datei_pfad, true, f)
 }
 
+/// Eine Datei im Speicher (Pfad, gültiger Inhalt, seit wann), siehe
+/// [`vorrat_anlegen`]. Nur im Kern-Abschnitt sperren.
+static VORRAT: Mutex<Option<(String, String, u32)>> = Mutex::new(None);
+
+/// Länger gilt der Vorrat nie (Hundertstelsekunden).
+const VORRAT_ZEIT: u32 = 500;
+
+/// Für den Start: Datei einmal lesen und kurz im Speicher halten. Sonst liest
+/// und prüft [`lesen`] sie für jeden Schlüssel ganz (am Board 4 ms, beim Start
+/// über fünfzigmal). Ändern durch dieses Modul verwirft den Vorrat; sonst
+/// gilt er bis [`vorrat_loslassen`], höchstens 5 s.
+pub fn vorrat_anlegen(datei_pfad: &str) {
+    let jetzt = kern::sys::zeitzaehler();
+    kern::kern_abschnitt(|| {
+        // sonst schriebe jemand zwischen Lesen und Ablegen, und der alte
+        // Stand gälte weiter
+        let _g = SPERRE.lock().unwrap_or_else(|e| e.into_inner());
+        let neu = laden(datei_pfad).map(|t| (datei_pfad.to_string(), t, jetzt));
+        *VORRAT.lock().unwrap_or_else(|e| e.into_inner()) = neu;
+    });
+}
+
+pub fn vorrat_loslassen() {
+    kern::kern_abschnitt(|| *VORRAT.lock().unwrap_or_else(|e| e.into_inner()) = None);
+}
+
 /// Prüf-Haken (V2): wird nach jedem Schritt des Speicherns mit der
 /// Schrittnummer gerufen. Tests stellen damit einen Stromausfall nach (PC:
 /// Abbruch per Panik, Board-Testbuild: Neustart).
@@ -250,6 +276,7 @@ fn aendern(datei_pfad: &str, f: impl FnOnce(&str) -> Option<String>) -> bool {
 fn aendern_mit(datei_pfad: &str, erzwingen: bool, f: impl FnOnce(&str) -> Option<String>) -> bool {
     kern::kern_abschnitt(|| {
         let _g = SPERRE.lock().unwrap_or_else(|e| e.into_inner());
+        *VORRAT.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let alt = match stand(datei_pfad) {
             Stand::Gueltig(t) => t,
             Stand::Keine => String::new(),
@@ -276,7 +303,20 @@ fn aendern_mit(datei_pfad: &str, erzwingen: bool, f: impl FnOnce(&str) -> Option
         match f(&alt) {
             // steht schon so in der Datei selbst (nicht nur in einer Sicherung)
             Some(neu) if neu == alt && laden_roh(datei_pfad).is_some_and(|t| t == mit_pruefsumme(&neu)) => true,
-            Some(neu) => sicher_speichern(datei_pfad, &neu),
+            Some(neu) => {
+                // Das Speichern dauert am Board bis zu 0,9 s, und so lange
+                // wartet jeder, der die Datei lesen will (ein Programm, das
+                // gerade startet). Bis dahin gilt der alte Inhalt
+                struct Bis;
+                impl Drop for Bis {
+                    fn drop(&mut self) {
+                        *VORRAT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    }
+                }
+                let _bis = Bis;
+                *VORRAT.lock().unwrap_or_else(|e| e.into_inner()) = Some((datei_pfad.to_string(), alt, kern::sys::zeitzaehler()));
+                sicher_speichern(datei_pfad, &neu)
+            }
             None => false,
         }
     })
@@ -298,8 +338,16 @@ fn eintrag_von(zeile: &str) -> Option<(&str, &str)> {
 
 /// Wert lesen.
 pub fn lesen(datei_pfad: &str, sektion: &str, schluessel: &str) -> Option<String> {
-    let text = laden(datei_pfad)?;
-    wert_lesen(&text, sektion, schluessel)
+    let jetzt = kern::sys::zeitzaehler();
+    let aus_vorrat = kern::kern_abschnitt(|| {
+        let v = VORRAT.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, text, _) = v.as_ref().filter(|v| v.0 == datei_pfad && jetzt.wrapping_sub(v.2) < VORRAT_ZEIT)?;
+        Some(wert_in(text, sektion, schluessel))
+    });
+    match aus_vorrat {
+        Some(w) => kern::ins_programm(w),
+        None => wert_in(&laden(datei_pfad)?, sektion, schluessel),
+    }
 }
 
 /// Liest nur die aktuelle Fassung; bei Fehlern oder nötiger Wiederherstellung
@@ -327,6 +375,10 @@ pub fn lesen_geprueft(datei_pfad: &str, sektion: &str, schluessel: &str) -> Resu
 }
 
 fn wert_lesen(text: &str, sektion: &str, schluessel: &str) -> Option<String> {
+    wert_in(text, sektion, schluessel)
+}
+
+fn wert_in(text: &str, sektion: &str, schluessel: &str) -> Option<String> {
     let mut drin = false;
     for z in text.lines() {
         if let Some(s) = sektion_von(z) {
@@ -345,7 +397,14 @@ pub fn schreiben(datei_pfad: &str, sektion: &str, schluessel: &str, wert: &str) 
 
 /// Mehrere Werte in einem Zug schreiben – am Gerät dauert jedes Speichern
 /// gegen eine Sekunde. Stehen alle schon so da, bleibt die Datei, wie sie ist.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn schreiben_alle(datei_pfad: &str, sektion: &str, werte: &[(&str, &str)]) -> bool {
+    schreiben_mit(datei_pfad, false, sektion, werte)
+}
+
+/// Wie [`schreiben_alle`]; `erzwingen`: auch, wenn alle Fassungen der Datei
+/// beschädigt sind (sie bleibt als `.kaputt` liegen, siehe [`ersetzen`]).
+pub fn schreiben_mit(datei_pfad: &str, erzwingen: bool, sektion: &str, werte: &[(&str, &str)]) -> bool {
     // Z21: Schlüssel und Sektionen, die sich nie wiederfinden liessen (mit
     // „=“, Zeilenumbruch, „]“ oder als Kommentar/Sektion beginnend), lehnt
     // es ab – sie wurden bei jedem Schreiben neu angehängt; Zeilenumbrüche im
@@ -358,7 +417,7 @@ pub fn schreiben_alle(datei_pfad: &str, sektion: &str, werte: &[(&str, &str)]) -
     if sektion.trim().is_empty() || sektion.contains(']') || zeile(sektion) {
         return false;
     }
-    aendern(datei_pfad, |text| {
+    aendern_mit(datei_pfad, erzwingen, |text| {
         let mut neu = text.to_string();
         for (k, wert) in werte {
             neu = wert_setzen(&neu, sektion, k, &wert.replace(['\r', '\n'], " "));

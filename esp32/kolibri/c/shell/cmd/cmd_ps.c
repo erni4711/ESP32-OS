@@ -17,6 +17,8 @@ int cmd_ps(char param[])
 
 	for (i = 1;;i++) {
 		n = kol_process_info(i, buf1k);
+		if (sel)
+			name_trim(buf1k);
 		memcpy(&PID, buf1k+30 ,sizeof(unsigned));
 		STATE = *(buf1k+50);
 		if (9 != STATE) {

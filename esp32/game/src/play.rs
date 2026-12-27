@@ -14,7 +14,7 @@ use crate::particles::{Burst, Particles};
 use crate::player::{Controls, Player, STOMP_VEL};
 use crate::save::Progress;
 use crate::sprache::t;
-use crate::world::{ItemKind, Spinner, World};
+use crate::world::{ItemKind, Sicht, Spinner, World};
 use alloc::vec::Vec;
 use spatz::math::{Vec2, abs, round, sign, sin, smoothstep};
 use spatz::prelude::*;
@@ -147,6 +147,7 @@ pub fn environment() -> Environment {
 }
 
 impl PuddingGame {
+    #[cfg_attr(target_os = "espidf", optimize(size))]
     pub fn new(def: &LevelDef, demo: bool) -> Self {
         let mut store = MeshStore::new();
         let mut assets = Assets::build(&mut store);
@@ -219,6 +220,7 @@ impl PuddingGame {
     }
 
     /// Neustart des Levels (ohne Neuladen der Meshes).
+    #[cfg_attr(target_os = "espidf", optimize(size))]
     pub fn restart(&mut self) {
         self.world.reset();
         self.player = Player::new(self.world.spawn, self.world.spawn_yaw);
@@ -573,7 +575,7 @@ impl PuddingGame {
             }
         }
 
-        // Herdplatten und brüchiges Eis unter den Füßen.
+        // Herdplatten und brüchiges Eis unter den Füssen.
         if let (true, Some(g)) = (p.body.on_ground, p.body.ground) {
             self.world.step_on(g);
             if self.world.is_hot(g) {
@@ -605,7 +607,7 @@ impl PuddingGame {
             self.hot_t = 0.0;
         }
 
-        // Schmelzen; Schweißtropfen bei großer Hitze.
+        // Schmelzen; Schweisstropfen bei grosser Hitze.
         p.melt += dt / (self.difficulty.melt_time() * if self.theme == Theme::Fridge { 1.5 } else { 1.0 });
         if p.melt > 0.6 {
             self.fx_timer -= dt;
@@ -782,7 +784,8 @@ impl PuddingGame {
     pub fn prepare_with(&mut self, alpha: f32, cam: &Camera) {
         self.animate_sea(cam.position, alpha);
         self.list.clear();
-        self.world.draw(&mut self.list, &self.assets, alpha);
+        let sicht = Sicht { von: cam.position, blick: cam.basis().2, weit: cam.far };
+        self.world.draw(&mut self.list, &self.assets, alpha, &sicht);
         if self.player.alive {
             self.jelly.skin(self.store.get_mut(self.assets.pudding), alpha);
             self.relight_player(alpha, cam.position);
@@ -891,6 +894,55 @@ mod tests {
             );
             assert_eq!(g.player.deaths, 0, "Level {} soll ohne Platscher schaffbar sein", i + 1);
         }
+    }
+
+    /// Weggelassen wird nur, was der Renderer ohnehin verwirft: mit und ohne
+    /// [`Sicht`] entsteht Punkt für Punkt dasselbe Bild.
+    #[test]
+    fn die_sicht_laesst_nichts_sichtbares_weg() {
+        use crate::render::{Renderer, Scratch, Target};
+        const W: usize = 320;
+        const H: usize = 192;
+        let (mut kurz, mut lang) = (0, 0);
+        for level in 0..LEVELS.len() {
+            let mut g = PuddingGame::new(&level::parse(&level::text(level)).unwrap(), true);
+            for m in [g.assets.cherry, g.assets.cherry_far, g.assets.ice, g.assets.ice_core, g.assets.cocoa, g.assets.donut] {
+                let b = g.store.get(m).bounds;
+                assert!(b.center.length() + b.radius < 1.5, "kleiner als `KLEIN`");
+            }
+            let (mut r, mut s) = (Renderer::new(512), Scratch::default());
+            for bild in 0..60 {
+                for _ in 0..40 {
+                    let c = g.controls(Controls::default(), 1.0 / 120.0);
+                    g.step(&c, 1.0 / 120.0);
+                }
+                let cam = g.game_camera(0.3);
+                g.prepare_with(0.3, &cam);
+                kurz += g.list.items.len();
+                let alles = Sicht { von: cam.position, blick: Vec3::ZERO, weit: f32::INFINITY };
+                let mut ganz = DrawList::new();
+                g.world.draw(&mut ganz, &g.assets, 0.3, &alles);
+                // (der Rest der Liste: Figur, Schatten, Meer, Partikel)
+                let mut welt = DrawList::new();
+                let sicht = Sicht { von: cam.position, blick: cam.basis().2, weit: cam.far };
+                g.world.draw(&mut welt, &g.assets, 0.3, &sicht);
+                ganz.items.extend_from_slice(&g.list.items[welt.items.len()..]);
+                ganz.sprites.extend_from_slice(&g.list.sprites);
+                lang += ganz.items.len();
+                let mut male = |l: &DrawList| {
+                    let (mut c, mut d) = (alloc::vec![0u16; W * H], alloc::vec![0u16; W * H]);
+                    r.begin(&cam, &g.env, W, H);
+                    r.sort(&g.store, l);
+                    r.build(&g.store, l);
+                    let mut t = Target::new(&mut c, &mut d, W, H);
+                    r.clear(&mut t);
+                    r.draw(&mut s, &mut t, &g.store, l);
+                    (c, r.prim_count())
+                };
+                assert!(male(&g.list) == male(&ganz), "Level {level}, Bild {bild}");
+            }
+        }
+        assert!(kurz * 3 < lang * 2, "{kurz} von {lang}: ein Drittel gespart");
     }
 
     #[test]

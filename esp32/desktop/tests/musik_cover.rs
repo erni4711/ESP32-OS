@@ -70,7 +70,7 @@ fn utf16(s: &str) -> Vec<u8> {
 
 #[test]
 fn titel_interpret_und_cover() {
-    let wurzel = std::env::temp_dir().join("esp32os_z137_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_z137_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     let (sys_dir, sd) = (wurzel.join("sys"), wurzel.join("sd"));
     std::fs::create_dir_all(sys_dir.join("settings")).unwrap();

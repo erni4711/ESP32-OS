@@ -4,12 +4,18 @@
  * https://esp32 laden. Hier entscheidet eine klare Regel:
  * - mit Schema (…://, about:, file:, data:, resource:, javascript:,
  *   mailto:) → so wie eingegeben;
- * - ein einzelnes Wort mit Punkt (wikipedia.org, a.b/c) oder „localhost“
- *   (auch mit :Port/Pfad) → https://…;
+ * - ein einzelnes Wort mit Punkt (wikipedia.org, a.b/c, auch mit
+ *   :Port/Pfad) → https://…;
+ * - ein Gerät im Heimnetz (192.168.1.1, localhost, drucker.local,
+ *   fritz.box) → http://…: Router und Drucker haben kein gültiges
+ *   Zertifikat;
  * - sonst (Wörter, Leerzeichen, Fragen) → Suche beim eingestellten Anbieter
  *   (SearchEngines, DuckDuckGo-HTML zuerst) über search_web_omni.
  * ns_eingabe_art() ist die reine Regel (PC-Test), ns_eingabe_zu_url()
  * erzeugt die Adresse.
+ *
+ * Umgekehrt sagt ns_adresse_zeigen(), was von einer Adresse zu sehen ist:
+ * Die eigenen Seiten des Browsers (Startseite, Lesezeichen) haben keine.
  */
 #include <ctype.h>
 #include <stdbool.h>
@@ -22,7 +28,25 @@
 #include "utils/nsurl.h"
 #include "desktop/searchweb.h"
 
-/* 0 = Suche, 1 = Adresse wie eingegeben, 2 = Adresse mit https:// davor.
+#include "aussehen.h"
+
+/* c/lesezeichen.c */
+bool ns_liste_ist(const char *adresse);
+
+const char *ns_adresse_zeigen(const char *adresse)
+{
+	bool eigen = strncmp(adresse, "about:welcome", 13) == 0 || strcmp(adresse, "about:blank") == 0 || ns_liste_ist(adresse);
+	return eigen ? "" : adresse;
+}
+
+const char *ns_adresse_hinweis(void)
+{
+	const char *l = getenv("LANGUAGE");
+	return l != NULL && strncmp(l, "de", 2) == 0 ? "Suchen oder Adresse eingeben" : "Search or enter address";
+}
+
+/* 0 = Suche, 1 = Adresse wie eingegeben, 2 = Adresse mit https:// davor,
+ * 3 = mit http://.
  * `aus` bekommt den bereinigten Text (ohne Leerraum am Rand). */
 int ns_eingabe_art(const char *text, char *aus, size_t max)
 {
@@ -52,8 +76,9 @@ int ns_eingabe_art(const char *text, char *aus, size_t max)
 		return 0;
 	/* Rechnername bis zu Port, Pfad, Abfrage */
 	host_ende = aus + strcspn(aus, ":/?#");
-	if ((size_t)(host_ende - aus) == 9 && strncasecmp(aus, "localhost", 9) == 0)
-		return 2;
+	size_t n = (size_t)(host_ende - aus);
+	if (n == 9 && (strncasecmp(aus, "localhost", 9) == 0 || strncasecmp(aus, "fritz.box", 9) == 0))
+		return 3;
 	{
 		const char *punkt = memchr(aus, '.', (size_t)(host_ende - aus));
 		/* Punkt im Namen, nicht am Rand, danach mindestens ein Buchstabe
@@ -69,8 +94,10 @@ int ns_eingabe_art(const char *text, char *aus, size_t max)
 				if (!isdigit((unsigned char)*p) && *p != '.')
 					ziffern_punkte = false;
 			/* IPv4-Adresse (1.2.3.4) oder Name mit Buchstaben */
-			if (buchstabe || (ziffern_punkte && host_ende - aus >= 7))
-				return 2;
+			if (buchstabe)
+				return n > 6 && strncasecmp(host_ende - 6, ".local", 6) == 0 ? 3 : 2;
+			if (ziffern_punkte && n >= 7)
+				return 3;
 		}
 	}
 	return 0;
@@ -79,11 +106,13 @@ int ns_eingabe_art(const char *text, char *aus, size_t max)
 nserror ns_eingabe_zu_url(const char *text, struct nsurl **url)
 {
 	char t[2048], mit[2100];
-	switch (ns_eingabe_art(text, t, sizeof t)) {
+	int art = ns_eingabe_art(text, t, sizeof t);
+	switch (art) {
 	case 1:
 		return nsurl_create(t, url);
 	case 2:
-		snprintf(mit, sizeof mit, "https://%s", t);
+	case 3:
+		snprintf(mit, sizeof mit, "http%s://%s", art == 2 ? "s" : "", t);
 		return nsurl_create(mit, url);
 	default:
 		if (t[0] == '\0')

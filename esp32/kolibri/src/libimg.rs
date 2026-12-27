@@ -15,6 +15,7 @@ pub fn laden(daten: &[u8]) -> Result<Vec<Bild>, dekoder::Fehler> {
 }
 
 /// Bildausschnitt (xoff, yoff, w, h) an (x, y) ins Fenster (Funktion 65, 32 bpp).
+#[cfg_attr(target_os = "espidf", optimize(speed))]
 pub fn zeichnen(b: &Bild, x: i32, y: i32, w: u32, h: u32, xoff: u32, yoff: u32) {
     let (w, h) = (w.min(b.w.saturating_sub(xoff)), h.min(b.h.saturating_sub(yoff)));
     if w == 0 || h == 0 {
@@ -30,6 +31,7 @@ pub fn zeichnen(b: &Bild, x: i32, y: i32, w: u32, h: u32, xoff: u32, yoff: u32) 
 }
 
 /// Neu abtasten auf `nw`×`nh` (bilinear oder nächster Nachbar).
+#[cfg_attr(target_os = "espidf", optimize(speed))]
 pub fn skalieren(b: &Bild, nw: u32, nh: u32, bilinear: bool) -> Bild {
     let (nw, nh) = (nw.max(1), nh.max(1));
     let mut px = Vec::with_capacity((nw * nh) as usize);
@@ -59,6 +61,7 @@ pub fn skalieren(b: &Bild, nw: u32, nh: u32, bilinear: bool) -> Bild {
 }
 
 /// `src` (mit Alpha) über `dst` legen.
+#[cfg_attr(target_os = "espidf", optimize(speed))]
 pub fn mischen(dst: &mut Bild, src: &Bild, out_x: u32, out_y: u32, in_x: u32, in_y: u32, w: u32, h: u32) {
     // Z21: auf beide Bilder begrenzen (w/h = u32::MAX lief sonst ~10^19 Mal)
     let w = w.min(src.w.saturating_sub(in_x)).min(dst.w.saturating_sub(out_x));
@@ -136,6 +139,7 @@ pub mod c {
     }
 
     /// Image → 0xAARRGGBB.
+    #[cfg_attr(target_os = "espidf", optimize(speed))]
     unsafe fn als_rgba(i: &Image) -> Bild {
         let d = unsafe { daten(i) };
         let pal = |k: u8| if i.palette.is_null() { 0 } else { unsafe { *i.palette.add(usize::from(k)) } };
@@ -149,6 +153,7 @@ pub mod c {
     }
 
     /// 0xAARRGGBB → neues Image vom Typ 24 oder 32.
+    #[cfg_attr(target_os = "espidf", optimize(speed))]
     fn aus_rgba(b: &Bild, t: u32) -> *mut Image {
         let t = if t == BPP24 { BPP24 } else { BPP32 };
         let i = neu(b.w, b.h, t);
@@ -419,6 +424,7 @@ pub mod c {
         }
     }
 
+    #[cfg_attr(target_os = "espidf", optimize(speed))]
     unsafe fn flip(i: &mut Image, f: u32) -> bool {
         if !matches!(i.typ, BPP24 | BPP32) {
             return false;
@@ -436,6 +442,7 @@ pub mod c {
         true
     }
 
+    #[cfg_attr(target_os = "espidf", optimize(speed))]
     unsafe fn drehen(i: &mut Image, r: u32) -> bool {
         if !matches!(i.typ, BPP24 | BPP32) || !(1..=3).contains(&r) {
             return false;

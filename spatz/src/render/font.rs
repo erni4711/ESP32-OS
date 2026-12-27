@@ -1,5 +1,5 @@
-//! Eingebaute 5×7-Bitmap-Schrift (ASCII-Großbuchstaben, Ziffern, Satzzeichen,
-//! deutsche Umlaute). Kleinbuchstaben werden als Großbuchstaben dargestellt.
+//! Eingebaute 5×7-Bitmap-Schrift (ASCII-Grossbuchstaben, Ziffern, Satzzeichen,
+//! deutsche Umlaute). Kleinbuchstaben werden als Grossbuchstaben dargestellt.
 
 use super::framebuffer::Framebuffer;
 
@@ -186,7 +186,7 @@ fn draw_glyph(fb: &mut Framebuffer, rows: &[u8; 7], gx: i32, gy: i32, color: u32
     }
 }
 
-/// Zeichnet Text (ohne Tiefentest). `scale` vergrößert ganzzahlig.
+/// Zeichnet Text (ohne Tiefentest). `scale` vergrössert ganzzahlig.
 pub fn draw_text(fb: &mut Framebuffer, x: i32, y: i32, text: &str, color: u32, scale: i32) {
     let s = scale.max(1);
     let mut cx = x;

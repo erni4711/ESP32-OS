@@ -13,6 +13,13 @@ fn main() {
             b.file(p);
         }
     }
+    // Messlauf ohne Spuren (nur_lesen.h) vor jeder Quelldatei
+    let sperre = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").expect("Crate-Ordner")).join("doomgeneric").join("nur_lesen.h");
+    if b.get_compiler().is_like_msvc() {
+        b.flag(format!("/FI{}", sperre.display()));
+    } else {
+        b.flag("-include").flag(sperre.to_str().expect("Pfad"));
+    }
     b.include("doomgeneric")
         .define("CMAP256", None)
         .define("DOOMGENERIC_RESX", "320")

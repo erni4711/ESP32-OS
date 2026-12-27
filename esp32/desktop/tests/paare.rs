@@ -1,22 +1,32 @@
 //! Paare per Touch (PC): Karte 0 und nacheinander andere Karten antippen,
 //! falsche Paare drehen sich von selbst wieder um, bis das erste Paar
 //! gefunden ist; Bildschirmfoto mit offenen Karten, Neues Spiel.
+//!
+//! Die Zeit stellt der Test weiter ([`handuhr`]): Eine offene Karte wartet
+//! 0,9 s, eine Rückfrage 3 s, und ein voller Rechner braucht für zwei Tipps
+//! auch einmal länger.
 
 use desktop::gesten::Gesten;
 use desktop::paare::{FX, FY, K_NEU, KARTEN, karte_mitte, zuletzt};
-use kern::{KernAlloc, sys};
+use kern::{KernAlloc, handuhr, sys};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[global_allocator]
 static A: KernAlloc = KernAlloc;
 
+fn weiter(ms: u64) {
+    handuhr::weiter(Duration::from_millis(ms));
+}
+
 fn bis(mut f: impl FnMut() -> bool, was: &str) {
-    let t = Instant::now();
-    while !f() {
-        assert!(t.elapsed() < Duration::from_secs(10), "Zeitüberschreitung: {was}; zuletzt {:?}", zuletzt());
-        std::thread::sleep(Duration::from_millis(10));
+    for _ in 0..1000 {
+        if f() {
+            return;
+        }
+        weiter(10);
     }
+    panic!("Zeitüberschreitung: {was}; zuletzt {:?}", zuletzt());
 }
 
 const AX: i32 = FX + 5;
@@ -25,15 +35,15 @@ const AY: i32 = FY + 48;
 fn tippen(g: &mut Gesten, t: &mut u64, (x, y): (i32, i32)) {
     for d in [0, 50] {
         g.schritt(*t + d, [Some((AX + x, AY + y)), None]);
-        std::thread::sleep(Duration::from_millis(5));
+        weiter(5);
     }
     *t += 100;
     g.schritt(*t, [None, None]);
-    std::thread::sleep(Duration::from_millis(60));
+    weiter(60);
     *t += 100;
     g.schritt(*t, [None, None]);
     *t += 600;
-    std::thread::sleep(Duration::from_millis(120));
+    weiter(120);
 }
 
 fn zahl(wort: &str) -> u32 {
@@ -42,7 +52,7 @@ fn zahl(wort: &str) -> u32 {
 
 #[test]
 fn paare_tippen_bis_zum_ersten_paar() {
-    let wurzel = std::env::temp_dir().join("esp32os_paare_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_paare_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\nlanguage=de\n").unwrap();
@@ -52,8 +62,9 @@ fn paare_tippen_bis_zum_ersten_paar() {
     kern::datei::einhaengen("/sys", &wurzel);
     kern::datei::einhaengen("/rd/1", &wurzel);
     desktop::shell::anwendungen_setzen(&desktop::anwendungen());
+    handuhr::anhalten();
     kern::starte_name("@start").unwrap();
-    std::thread::sleep(Duration::from_millis(2500));
+    (0..25).for_each(|_| weiter(100));
     kern::starte_name("paare").unwrap();
     bis(|| zuletzt().contains("Bereit"), "Spiel offen");
     let mut g = Gesten::default();
@@ -76,11 +87,16 @@ fn paare_tippen_bis_zum_ersten_paar() {
     for k in [1, 2] {
         tippen(&mut g, &mut t, karte_mitte(k));
     }
-    std::thread::sleep(Duration::from_millis(200));
+    weiter(200);
     let (w, h, px) = sys::foto();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
     desktop::bild_schreiben(&dir.join("paare.png"), &spatz::image::encode_png(w, h, &px));
     let (x, y) = desktop::ui::knopf_mitte("paare", K_NEU).unwrap();
+    // mitten in der Partie erst beim zweiten Tipp
+    tippen(&mut g, &mut t, (x - AX, y - AY));
+    assert!(zuletzt().contains("Laeuft"), "fragt erst: {}", zuletzt());
+    // (gleich nochmals wäre ein Doppeltipp und keine Antwort)
+    weiter(300);
     tippen(&mut g, &mut t, (x - AX, y - AY));
     bis(|| zuletzt().contains("Bereit") && zahl("Zuege ") == 0, "neues Spiel");
     eprintln!("Paare: {}", zuletzt());
@@ -88,32 +104,36 @@ fn paare_tippen_bis_zum_ersten_paar() {
     // Z134: mit Animationen drehen sich die Karten um; zwei schnelle Tipps
     // (der zweite, während die erste sich noch dreht) zählen beide
     kern::fenster::BEWEGUNG.store(true, std::sync::atomic::Ordering::Relaxed);
-    let halt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let a = halt.clone();
-    let faden = std::thread::spawn(move || {
-        let mut v: Vec<Vec<u32>> = Vec::new();
-        while !a.load(std::sync::atomic::Ordering::Relaxed) {
+    let mut bilder: Vec<Vec<u32>> = Vec::new();
+    let mut zusehen = |ms: u64| {
+        for _ in 0..ms / 5 {
+            weiter(5);
             let px = sys::foto().2;
-            if v.last() != Some(&px) {
-                v.push(px);
+            if bilder.last() != Some(&px) {
+                bilder.push(px);
             }
-            std::thread::sleep(Duration::from_millis(5));
         }
-        v
-    });
-    for k in [7, 8] {
+    };
+    let schnell = |g: &mut Gesten, t: &mut u64, k: usize| {
         let (x, y) = karte_mitte(k);
-        g.schritt(t, [Some((AX + x, AY + y)), None]);
-        g.schritt(t + 40, [None, None]);
-        g.schritt(t + 130, [None, None]);
-        t += 200;
-        std::thread::sleep(Duration::from_millis(90));
+        g.schritt(*t, [Some((AX + x, AY + y)), None]);
+        g.schritt(*t + 40, [None, None]);
+        g.schritt(*t + 130, [None, None]);
+        *t += 200;
+    };
+    for k in [7, 8] {
+        schnell(&mut g, &mut t, k);
+        zusehen(90);
     }
-    bis(|| zahl("Zuege ") == 1, "beide Tipps zählen");
+    for _ in 0..100 {
+        if zahl("Zuege ") == 1 {
+            break;
+        }
+        zusehen(10);
+    }
+    assert_eq!(zahl("Zuege "), 1, "beide Tipps zählen: {}", zuletzt());
     let ruhig = sys::foto().2;
-    std::thread::sleep(Duration::from_millis(100));
-    halt.store(true, std::sync::atomic::Ordering::Relaxed);
-    let bilder = faden.join().unwrap();
+    zusehen(100);
     if std::env::var("BILDER").is_ok() {
         for (i, px) in bilder.iter().enumerate().take(60) {
             desktop::bild_schreiben(&Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("paare_{i:02}.png")), &spatz::image::encode_png(640, 360, px));
@@ -127,7 +147,13 @@ fn paare_tippen_bis_zum_ersten_paar() {
         (AY + y0 - 27..AY + y1 + 27).flat_map(|y| (AX + x0 - 33..AX + x1 + 33).map(move |x| (y * 640 + x) as usize)).map(|i| px[i]).collect()
     };
     kern::kern_abschnitt(|| kern::fenster::mit_welt(kern::fenster::Welt::alle_neu_zeichnen));
-    std::thread::sleep(Duration::from_millis(300));
+    weiter(300);
     assert_eq!(zahl("offen "), 2 - 2 * zahl("Paare "), "noch offen");
     assert!(karten(&ruhig) == karten(&sys::foto().2), "umgedreht wie frisch gezeichnet");
+    // Auch wenn beide kommen, bevor das Spiel wieder nachsieht
+    weiter(2000);
+    for k in [9, 10] {
+        schnell(&mut g, &mut t, k);
+    }
+    bis(|| zahl("Zuege ") == 2, "beide Tipps zählen, auf einmal");
 }

@@ -2,6 +2,9 @@
 //! Segmentziffern, halbdurchsichtige Pillen über dem abgedunkelten
 //! Hintergrund, Ziffernfeld, Always-on und Bilderrahmen. Alles entsteht in
 //! einem RGB565-Puffer und geht in einem Aufruf ins Fenster.
+//!
+//! Der Puffer hat den Massstab des Displays: Lagen und Grössen sind logische
+//! Punkte, gerundet wird erst beim Zeichnen auf Gerätepunkte ([`Geraet`]).
 
 use super::{breit, kuerzen};
 use crate::sperre::*;
@@ -43,27 +46,54 @@ fn mischen(p: &mut Puffer, i: usize, farbe: u32, alpha: u32) {
     p.px[i] = zu565(k(16) << 16 | k(8) << 8 | k(0));
 }
 
-/// Waagrechte Linie (x0..x1) in Zeile y mischen.
-fn zeile(p: &mut Puffer, x0: i32, x1: i32, y: i32, farbe: u32, alpha: u32) {
-    if y < 0 || y >= p.h as i32 {
-        return;
+/// Der Puffer in Gerätepunkten: Hier stehen die Formen Zeile für Zeile.
+struct Geraet<'a>(&'a mut Puffer);
+
+impl Geraet<'_> {
+    /// Waagrechte Linie (x0..x1) in Zeile y mischen.
+    fn zeile(&mut self, x0: i32, x1: i32, y: i32, farbe: u32, alpha: u32) {
+        let p = &mut *self.0;
+        let (w, h) = (p.gw(), p.gh() as i32);
+        if y < 0 || y >= h {
+            return;
+        }
+        for x in x0.max(0)..x1.min(w as i32) {
+            let i = y as usize * w + x as usize;
+            if alpha >= 255 {
+                p.px[i] = zu565(farbe);
+            } else {
+                mischen(p, i, farbe, alpha);
+            }
+        }
     }
-    for x in x0.max(0)..x1.min(p.w as i32) {
-        let i = y as usize * p.w + x as usize;
-        if alpha >= 255 {
-            p.px[i] = zu565(farbe);
-        } else {
-            mischen(p, i, farbe, alpha);
+
+    /// Kreis um (cx, cy): gefüllt oder als Ring der Dicke `d`.
+    fn kreis(&mut self, cx: i32, cy: i32, r: i32, d: Option<i32>, farbe: u32, alpha: u32) {
+        for yy in -r..=r {
+            let a = ((r * r - yy * yy).max(0) as f32).sqrt() as i32;
+            match d {
+                None => self.zeile(cx - a, cx + a + 1, cy + yy, farbe, alpha),
+                Some(d) => {
+                    let ri = r - d;
+                    let b = if yy.abs() < ri { ((ri * ri - yy * yy).max(0) as f32).sqrt() as i32 } else { -1 };
+                    if b < 0 {
+                        self.zeile(cx - a, cx + a + 1, cy + yy, farbe, alpha);
+                    } else {
+                        self.zeile(cx - a, cx - b, cy + yy, farbe, alpha);
+                        self.zeile(cx + b + 1, cx + a + 1, cy + yy, farbe, alpha);
+                    }
+                }
+            }
         }
     }
 }
 
 /// Ganzen Puffer abdunkeln: oben `oben`, unten `unten` (von 255 Helligkeit).
 fn abdunkeln(p: &mut Puffer, oben: u32, unten: u32) {
-    let h = p.h.max(1) as u32;
-    for y in 0..p.h {
+    let (w, h) = (p.gw(), p.gh());
+    for y in 0..h {
         let f = (oben as i64 + (unten as i64 - oben as i64) * y as i64 / h as i64).clamp(0, 255) as u32;
-        for i in y * p.w..(y + 1) * p.w {
+        for i in y * w..(y + 1) * w {
             let c = von565(p.px[i]);
             let k = |s: u32| (c >> s & 255) * f / 255;
             p.px[i] = zu565(k(16) << 16 | k(8) << 8 | k(0));
@@ -74,51 +104,41 @@ fn abdunkeln(p: &mut Puffer, oben: u32, unten: u32) {
 /// Ab Zeile `ab` nach unten immer dunkler (Schrift auf Fotos, Z79);
 /// `staerke` 0–255 an der Unterkante.
 fn schatten_unten(p: &mut Puffer, ab: i32, staerke: u32) {
-    let (ab, h) = (ab.max(0), p.h as i32);
+    let (ab, w, h) = (p.mass.kante(ab.max(0)), p.gw() as i32, p.gh() as i32);
+    let mut g = Geraet(p);
     for y in ab..h {
         let a = staerke * (y - ab + 1) as u32 / (h - ab).max(1) as u32;
-        zeile(p, 0, p.w as i32, y, 0, a);
+        g.zeile(0, w, y, 0, a);
     }
 }
 
 /// Gefülltes Rechteck mit runden Ecken (Radius `r`), gemischt.
 fn pille(p: &mut Puffer, x: i32, y: i32, w: i32, h: i32, r: i32, farbe: u32, alpha: u32) {
-    let r = r.min(w / 2).min(h / 2).max(0);
+    let m = p.mass;
+    let (x1, y1) = (m.kante(x + w), m.kante(y + h));
+    let (x, y) = (m.kante(x), m.kante(y));
+    let (w, h) = (x1 - x, y1 - y);
+    let r = m.laenge(r).min(w / 2).min(h / 2).max(0);
+    let mut g = Geraet(p);
     for yy in 0..h {
         // Abstand zur nächsten Ecke (Kreis)
         let dy = if yy < r { r - yy } else if yy >= h - r { yy - (h - r) + 1 } else { 0 };
         let ein = if dy > 0 { r - ((r * r - dy * dy).max(0) as f32).sqrt() as i32 } else { 0 };
-        zeile(p, x + ein, x + w - ein, y + yy, farbe, alpha);
+        g.zeile(x + ein, x + w - ein, y + yy, farbe, alpha);
     }
 }
 
-/// Kreis um (cx, cy): gefüllt oder als Ring der Dicke `d`.
+/// Kreis um den Punkt (cx, cy): gefüllt oder als Ring der Dicke `d`.
 fn kreis(p: &mut Puffer, cx: i32, cy: i32, r: i32, d: Option<i32>, farbe: u32, alpha: u32) {
-    for yy in -r..=r {
-        let a = ((r * r - yy * yy).max(0) as f32).sqrt() as i32;
-        match d {
-            None => zeile(p, cx - a, cx + a + 1, cy + yy, farbe, alpha),
-            Some(d) => {
-                let ri = r - d;
-                let b = if yy.abs() < ri { ((ri * ri - yy * yy).max(0) as f32).sqrt() as i32 } else { -1 };
-                if b < 0 {
-                    zeile(p, cx - a, cx + a + 1, cy + yy, farbe, alpha);
-                } else {
-                    zeile(p, cx - a, cx - b, cy + yy, farbe, alpha);
-                    zeile(p, cx + b + 1, cx + a + 1, cy + yy, farbe, alpha);
-                }
-            }
-        }
-    }
+    let m = p.mass;
+    Geraet(p).kreis(m.kante(cx), m.kante(cy), m.laenge(r), d.map(|d| m.laenge(d)), farbe, alpha);
 }
 
 /// Text (Schrift 8×16, `faktor`-fach) in den Puffer.
 fn text(p: &mut Puffer, x: i32, y: i32, s: &str, farbe: u32, faktor: i32) {
     let n = s.chars().count();
     let zeichen = kern::schrift::zeichen(s.as_bytes(), kern::schrift::Kodierung::Utf8, false, n);
-    let c = zu565(farbe);
-    let mut z = Zeichner::neu(p);
-    kern::schrift::zeichnen(&zeichen, kern::schrift::Kodierung::Utf8, faktor, x, y, &mut |rx, ry, rw, rh| z.fuellen565(rx, ry, rw, rh, c), None);
+    kern::schrift::punkte_zeichnen(&mut Zeichner::neu(p), &zeichen, kern::schrift::Kodierung::Utf8, faktor, x, y, zu565(farbe));
 }
 
 /// Text waagrecht mittig in `w`.
@@ -145,34 +165,40 @@ fn ziffern_breite(s: &str, h: i32) -> i32 {
 
 /// Uhrzeit in Segmentziffern (Strich-Enden abgeschrägt).
 fn ziffern(p: &mut Puffer, x: i32, y: i32, s: &str, h: i32, farbe: u32) {
-    let (zw, zh, t) = masse(h);
-    let halb = t / 2;
-    let mut x = x;
+    // Schrittweite von Ziffer zu Ziffer logisch, sonst Gerätepunkte
+    let m = p.mass;
+    let (breit, _, strich) = masse(h);
+    let (zw, zh, t) = (m.laenge(breit), m.laenge(h), m.laenge(strich));
+    let (halb, luecke) = (t / 2, m.laenge(1));
+    let y = m.kante(y);
+    let mut stelle = x;
+    let mut p = Geraet(p);
     for c in s.chars() {
+        let x = m.kante(stelle);
         if c == ':' {
-            let r = (t * 6 / 10).max(2);
-            kreis(p, x + 3 * t / 2, y + zh * 32 / 100, r, None, farbe, 255);
-            kreis(p, x + 3 * t / 2, y + zh * 70 / 100, r, None, farbe, 255);
-            x += 3 * t;
+            let r = (t * 6 / 10).max(m.laenge(2));
+            p.kreis(x + 3 * t / 2, y + zh * 32 / 100, r, None, farbe, 255);
+            p.kreis(x + 3 * t / 2, y + zh * 70 / 100, r, None, farbe, 255);
+            stelle += 3 * strich;
             continue;
         }
         let seg = c.to_digit(10).map_or(0x40, |d| SEGMENTE[d as usize]);
         // waagrechtes Segment ab (sx, sy) der Länge l
-        let waag = |p: &mut Puffer, sx: i32, sy: i32, l: i32| {
+        let waag = |p: &mut Geraet<'_>, sx: i32, sy: i32, l: i32| {
             for i in 0..t {
                 let ein = (i - halb).abs();
-                zeile(p, sx + ein + 1, sx + l - ein - 1, sy + i, farbe, 255);
+                p.zeile(sx + ein + luecke, sx + l - ein - luecke, sy + i, farbe, 255);
             }
         };
         let mitte_y = y + (zh - t) / 2;
         if seg & 0x01 != 0 {
-            waag(p, x, y, zw);
+            waag(&mut p, x, y, zw);
         }
         if seg & 0x40 != 0 {
-            waag(p, x, mitte_y, zw);
+            waag(&mut p, x, mitte_y, zw);
         }
         if seg & 0x08 != 0 {
-            waag(p, x, y + zh - t, zw);
+            waag(&mut p, x, y + zh - t, zw);
         }
         // senkrechte Segmente: (Seite, oben?)
         for (bit, rechts, oben) in [(0x02, true, true), (0x04, true, false), (0x10, false, false), (0x20, false, true)] {
@@ -185,10 +211,10 @@ fn ziffern(p: &mut Puffer, x: i32, y: i32, s: &str, h: i32, farbe: u32) {
                 // Enden spitz zulaufen lassen
                 let ende = (yy - y0).min(y1 - 1 - yy);
                 let ein = if ende < halb { halb - ende } else { 0 };
-                zeile(p, sx + ein, sx + t - ein, yy, farbe, 255);
+                p.zeile(sx + ein, sx + t - ein, yy, farbe, 255);
             }
         }
-        x += zw + 2 * t;
+        stelle += breit + 2 * strich;
     }
 }
 
@@ -203,24 +229,21 @@ fn schloss(p: &mut Puffer, cx: i32, y: i32, farbe: u32) {
 /// Akku-Symbol (20 × 10) mit Füllstand `prozent`.
 fn akku(p: &mut Puffer, x: i32, y: i32, prozent: u8, farbe: u32) {
     let mut z = Zeichner::neu(p);
-    let c = zu565(farbe);
-    z.fuellen565(x, y, 18, 1, c);
-    z.fuellen565(x, y + 9, 18, 1, c);
-    z.fuellen565(x, y, 1, 10, c);
-    z.fuellen565(x + 17, y, 1, 10, c);
-    z.fuellen565(x + 18, y + 3, 2, 4, c);
+    z.kasten(x, y, 18, 10, 1, farbe, None);
+    z.fuellen565(x + 18, y + 3, 2, 4, zu565(farbe));
     let f = if prozent < 20 { 0xFF6060 } else { 0x70E080 };
     z.fuellen565(x + 2, y + 2, (14 * i32::from(prozent.min(100)) / 100).max(1), 6, zu565(f));
 }
 
 /// Glocke (Wecker), 12 × 12.
 fn glocke(p: &mut Puffer, x: i32, y: i32, farbe: u32) {
-    for zeile_i in 0..9i32 {
-        let halb = if zeile_i < 4 { 2 + zeile_i } else { 5 + (zeile_i - 4) / 3 };
-        zeile(p, x + 6 - halb, x + 6 + halb, y + zeile_i, farbe, 255);
-    }
-    zeile(p, x, x + 12, y + 9, farbe, 255);
-    zeile(p, x + 5, x + 7, y + 11, farbe, 255);
+    Zeichner::neu(p).form(x, y, (12, 12), farbe, &|x, y| match y {
+        ..4 => (4 - y..8 + y).contains(&x),
+        4..9 => (1 - (y - 4) / 3..11 + (y - 4) / 3).contains(&x),
+        9 => true,
+        10 => false,
+        _ => (5..7).contains(&x),
+    });
 }
 
 /// Pille mit Text mittig.
@@ -261,7 +284,7 @@ pub(crate) fn zeichnen(z: &Zustand, (w, h): (i32, i32), aod: bool, s: &Stand, ze
     let mit_foto = foto.is_some();
     // Grund: Foto, sonst schwarz (Always-on) oder der Hintergrund
     let mut p = foto.unwrap_or_else(|| {
-        let mut p = Puffer::neu(w.max(1) as usize, h.max(1) as usize, 0);
+        let mut p = Puffer::fuer_display(w.max(1) as usize, h.max(1) as usize, 0);
         if !aod {
             match kern::glas::desktop() {
                 Some(k) => k.einsetzen(&mut Zeichner::neu(&mut p), (0, 0, w, h), (0, 0)),
@@ -306,15 +329,15 @@ pub(crate) fn zeichnen(z: &Zustand, (w, h): (i32, i32), aod: bool, s: &Stand, ze
             text(&mut p, x, y + zh + 62, t, 0x707A86, 1);
         }
     } else if let Some(pin) = &z.pin {
-        mitte(&mut p, w, 12, t("Enter PIN", "PIN eingeben"), 0xFFFFFF, 2);
+        mitte(&mut p, w, 12, z.ueberschrift(), 0xFFFFFF, 2);
         // Punkte: gefüllt je Ziffer, Ringe bis mindestens 4
         let n = pin.len().max(4) as i32;
         let x0 = (w - (n - 1) * 26) / 2;
         for i in 0..n {
             kreis(&mut p, x0 + i * 26, 60, 7, if (i as usize) < pin.len() { None } else { Some(2) }, 0xFFFFFF, 230);
         }
-        if let Some(m) = z.meldung {
-            mitte(&mut p, w, 74, m, 0xFF8A8A, 1);
+        if let Some(m) = crate::sperre::hinweis(z) {
+            mitte(&mut p, w, 74, &m, 0xFF8A8A, 1);
         }
         let wartet = wartet(z);
         let tf = if wartet { 0x7A8494 } else { 0xFFFFFF };

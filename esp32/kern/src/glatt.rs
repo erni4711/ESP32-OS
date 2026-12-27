@@ -9,7 +9,9 @@
 //!
 //! Entpackt wird beim ersten Zeichnen, in den System-Heap (342 KB).
 
+use crate::mass::{Mass, nur_fuer};
 use crate::grafik::{Zeichner, zu565};
+use crate::umriss;
 use std::sync::OnceLock;
 
 struct Schriften {
@@ -37,7 +39,9 @@ fn daten() -> Option<&'static Schriften> {
         // `kern_abschnitt`: die Daten überleben das Programm, das zuerst zeichnet
         crate::prozess::kern_abschnitt(|| {
             if DATEN.get().is_none()
-                && let Some(s) = crate::packen::eingebaut(include_bytes!("../daten/schrift/glatt.z")).and_then(lesen)
+                // H4: nur im Massstab 1; sonst zeichnen die Umrisse
+                && crate::mass::gebraucht(crate::mass::Mass::EINS)
+                && let Some(s) = crate::dicht::eingebaut(crate::mass::nur_fuer(crate::mass::Mass::EINS, include_bytes!("../daten/schrift/glatt.z"))).and_then(lesen)
             {
                 let _ = DATEN.set(s);
             }
@@ -49,14 +53,20 @@ fn daten() -> Option<&'static Schriften> {
 /// Z172: Schrift schon jetzt entpacken, solange Platz ist (vor dem Wechsel
 /// in einen Stil, der sie braucht).
 pub fn laden() -> bool {
-    daten().is_some()
+    if umriss::an() { umriss::vorbereiten() } else { daten().is_some() }
 }
 
 /// Beim Start schon entpacken (sonst beim ersten Text, am Board spürbar).
 pub fn vorbereiten() -> bool {
     // die Zeichen (Symbole der Knöpfe) gelten in jedem Stil
-    zeichen_daten();
-    !crate::thema::oldschool() && daten().is_some()
+    zeichen_daten(crate::mass::display());
+    !crate::thema::oldschool() && laden()
+}
+
+/// So viel Speicher belegen die Schriften nach [`vorbereiten`].
+pub fn belegt() -> usize {
+    let zeichen = SAETZE.iter().filter_map(|s| s.get()?.as_ref()).map(|s| s.d.len()).sum::<usize>();
+    zeichen + umriss::belegt() + DATEN.get().map_or(0, |s| s.d.len())
 }
 
 /// Schriften der Oberfläche (Inter).
@@ -206,32 +216,51 @@ pub enum Zeichen {
     Zahlen,
     Viererreihe,
     Spiel,
+    Kontrast,
+    Aufloesen,
+    /// [`Zeichen::WlanAus`] im Stil „KolibriOS“ (setzt [`zeichen`] selbst ein)
+    WlanAusAlt,
 }
 
 /// Zahl der Zeichen in der Datei.
-pub const ZEICHEN_ANZAHL: usize = Zeichen::Spiel as usize + 1;
+pub const ZEICHEN_ANZAHL: usize = Zeichen::WlanAusAlt as usize + 1;
 
-static ZEICHEN: OnceLock<Option<Schriften>> = OnceLock::new();
+static SAETZE: [OnceLock<Option<Schriften>>; 3] = [const { OnceLock::new() }; 3];
 
-fn zeichen_daten() -> Option<&'static Schriften> {
-    ZEICHEN.get_or_init(|| crate::prozess::kern_abschnitt(|| lesen(crate::packen::eingebaut(include_bytes!("../daten/zeichen.z"))?))).as_ref()
+/// Zeichen in den Punkten des Displays, je Massstab ein eigener Satz (am
+/// Board steht nur der eigene im Abbild).
+fn zeichen_daten(m: Mass) -> Option<&'static Schriften> {
+    static DATEN: [&[u8]; 3] = [
+        nur_fuer(Mass::EINS, include_bytes!("../daten/zeichen.z")),
+        nur_fuer(Mass::FUENF_VIERTEL, include_bytes!("../daten/zeichen_5.z")),
+        nur_fuer(Mass::ZWEI, include_bytes!("../daten/zeichen_8.z")),
+    ];
+    let i = match m {
+        Mass::EINS => 0,
+        Mass::FUENF_VIERTEL => 1,
+        Mass::ZWEI => 2,
+        _ => return None,
+    };
+    SAETZE[i].get_or_init(|| crate::prozess::kern_abschnitt(|| lesen(crate::dicht::eingebaut(DATEN[i])?))).as_ref()
 }
 
 /// Einfarbiges Zeichen in der Kantenlänge `g` (16, 20, 24 oder 30; sonst die
 /// nächstkleinere, mittig) mit der linken oberen Ecke (x, y).
 pub fn zeichen(z: &mut Zeichner<'_>, was: Zeichen, g: i32, x: i32, y: i32, farbe: u32) {
+    let was = if was == Zeichen::WlanAus && crate::thema::oldschool() { Zeichen::WlanAusAlt } else { was };
     let (kennung, echt) = match g {
         ..20 => (30, 16),
         20..24 => (31, 20),
         24..30 => (32, 24),
         _ => (33, 30),
     };
-    if let Some(d) = zeichen_daten()
+    if let Some(d) = zeichen_daten(z.p.mass)
         && let Some(k) = d.schrift(kennung)
         && let Some(q) = d.glyphe(k, 0xE000 + was as u32)
     {
+        // (Lage und Deckung stehen in Gerätepunkten)
         let rand = (g - echt) / 2;
-        z.deckung(x + rand + q.dx, y + rand + q.dy, q.b, q.h, q.px, zu565(farbe));
+        z.geraet(|z, l| z.deckung(l.x(x + rand) + q.dx, l.y(y + rand) + q.dy, q.b, q.h, q.px, zu565(farbe)));
     }
 }
 
@@ -302,7 +331,7 @@ pub struct Satz(Schriften);
 impl Satz {
     /// Eingebaute Datei (gepackt) lesen.
     pub fn lesen(d: &[u8]) -> Option<Satz> {
-        lesen(crate::packen::eingebaut(d)?).map(Satz)
+        lesen(crate::dicht::eingebaut(d)?).map(Satz)
     }
     pub fn glyphe(&self, kennung: u8, c: u32) -> Option<Glyphe<'_>> {
         self.0.glyphe(self.0.schrift(kennung)?, c)
@@ -320,10 +349,18 @@ pub fn grund_von(kennung: u8) -> i32 {
     daten().and_then(|d| d.schrift(kennung)).map_or(12, |k| i32::from(k.grund))
 }
 
+/// Umrisse eines Stils, wenn das Display einen eigenen Massstab hat (H4).
+fn umrisse(s: Stil) -> Option<&'static umriss::Stil> {
+    if umriss::an() { umriss::daten()?.stil(s as u8) } else { None }
+}
+
 /// Zeilenhöhe eines Stils.
 pub fn zeile(s: Stil) -> i32 {
     if let Some(k) = pixel(s) {
         return 16 * k;
+    }
+    if let Some(u) = umrisse(s) {
+        return u.zeile;
     }
     daten().and_then(|d| d.schrift(s as u8)).map_or(16, |k| i32::from(k.hoehe))
 }
@@ -333,6 +370,9 @@ pub fn grundlinie(s: Stil) -> i32 {
     if let Some(k) = pixel(s) {
         return 12 * k;
     }
+    if let Some(u) = umrisse(s) {
+        return u.grund;
+    }
     daten().and_then(|d| d.schrift(s as u8)).map_or(12, |k| i32::from(k.grund))
 }
 
@@ -340,6 +380,9 @@ pub fn grundlinie(s: Stil) -> i32 {
 pub fn versal(s: Stil) -> i32 {
     if let Some(k) = pixel(s) {
         return 9 * k;
+    }
+    if let Some(u) = umrisse(s) {
+        return u.versal;
     }
     daten().and_then(|d| d.glyphe(d.schrift(s as u8)?, u32::from(b'0'))).map_or(10, |g| g.h)
 }
@@ -354,18 +397,20 @@ fn ersatz(s: &'static Schriften, k: &'static Kopf, c: char) -> Option<Glyphe<'st
         let f = s.schrift(1).filter(|_| (0x370..0x530).contains(&(c as u32)))?;
         s.glyphe(f, c as u32).map(|g| Glyphe { dy: g.dy + i32::from(k.grund) - i32::from(f.grund), ..g })
     };
-    s.glyphe(k, c as u32).or_else(fest).or_else(|| {
-        let e = match c {
-            '\u{2009}' | '\u{202F}' | '\t' => ' ',
-            '\u{2010}' | '\u{2011}' => '-',
-            '−' => '-',
-            // die grossen Schnitte kennen nur westeuropäische Buchstaben:
-            // sonst ohne Akzent (č → c)
-            '\u{100}'..='\u{17F}' => LATEIN_BASIS[c as usize - 0x100] as char,
-            _ => '?',
-        };
-        s.glyphe(k, e as u32)
-    })
+    s.glyphe(k, c as u32).or_else(fest).or_else(|| s.glyphe(k, ersatzzeichen(c) as u32))
+}
+
+/// Was dasteht, wenn eine Schrift `c` nicht kennt.
+pub(crate) fn ersatzzeichen(c: char) -> char {
+    match c {
+        '\u{2009}' | '\u{202F}' | '\t' => ' ',
+        '\u{2010}' | '\u{2011}' => '-',
+        '−' => '-',
+        // die grossen Schnitte kennen nur westeuropäische Buchstaben:
+        // sonst ohne Akzent (č → c)
+        '\u{100}'..='\u{17F}' => LATEIN_BASIS[c as usize - 0x100] as char,
+        _ => '?',
+    }
 }
 
 /// Stil „KolibriOS“: Vergrösserung der Pixelschrift 8 × 16 statt der glatten;
@@ -397,6 +442,9 @@ fn pixelzeichen(text: &str) -> impl Iterator<Item = u32> + '_ {
 
 /// Hat der Schnitt `stil` ein eigenes Zeichen für `c`?
 pub fn kennt(stil: Stil, c: char) -> bool {
+    if let Some(s) = umrisse(stil) {
+        return umriss::daten().is_some_and(|u| u.kennt(s, c));
+    }
     daten().and_then(|d| d.schrift(stil as u8).and_then(|k| d.glyphe(k, c as u32))).is_some()
 }
 
@@ -405,8 +453,24 @@ pub fn breite(stil: Stil, text: &str) -> i32 {
     if let Some(k) = pixel(stil) {
         return 8 * k * pixelzeichen(text).count() as i32;
     }
+    if let Some((s, u)) = umrisse(stil).zip(umriss::daten()) {
+        return (u.breite64(s, text.chars()) + 63) >> 6;
+    }
     let Some((d, k)) = daten().and_then(|d| Some((d, d.schrift(stil as u8)?))) else { return 8 * text.chars().count() as i32 };
     text.chars().filter_map(|c| ersatz(d, k, c)).map(|g| g.vorschub).sum()
+}
+
+/// Vorschub eines Zeichens in 1/64 Punkten. Wer Breiten zusammenzählt
+/// (Schreibmarke, Umbruch, Kürzen), rechnet damit: [`breite`] je Zeichen
+/// rundet jedes auf, im feinen Massstab stand die Schreibmarke dadurch nach
+/// 50 Zeichen 28 Punkte zu weit rechts.
+pub fn vorschub64(stil: Stil, c: char) -> i32 {
+    if pixel(stil).is_none()
+        && let Some((s, u)) = umrisse(stil).zip(umriss::daten())
+    {
+        return u.breite64(s, core::iter::once(c));
+    }
+    64 * breite(stil, c.encode_utf8(&mut [0; 4]))
 }
 
 /// Text in den Zeichner (Oberkante der Zeile bei `y`); liefert die Breite.
@@ -416,14 +480,20 @@ pub fn zeichnen(z: &mut Zeichner<'_>, stil: Stil, x: i32, y: i32, text: &str, fa
         // zeichenweise: hier darf nichts belegt werden (siehe `sys::malen`)
         let mut px = x;
         for c in pixelzeichen(text) {
-            crate::schrift::zeichnen(&[c], crate::schrift::Kodierung::Utf8, k, px, y, &mut |x, y, w, h| z.fuellen565(x, y, w, h, farbe), None);
+            crate::schrift::punkte_zeichnen(z, &[c], crate::schrift::Kodierung::Utf8, k, px, y, farbe);
             px += 8 * k;
         }
         return px - x;
     }
+    if let Some(s) = umrisse(stil) {
+        let r = z.geraet(|g, l| umriss::zeichnen(g, l.mass, stil as u8, l.x(x), l.y(y + s.grund), text.chars(), farbe));
+        if let Some(b) = r {
+            return (b + 63) >> 6;
+        }
+    }
     let Some((d, k)) = daten().and_then(|d| Some((d, d.schrift(stil as u8)?))) else {
         let zeichen: Vec<u32> = text.chars().map(|c| c as u32).collect();
-        return crate::schrift::zeichnen(&zeichen, crate::schrift::Kodierung::Utf8, 1, x, y, &mut |x, y, w, h| z.fuellen565(x, y, w, h, farbe), None);
+        return crate::schrift::punkte_zeichnen(z, &zeichen, crate::schrift::Kodierung::Utf8, 1, x, y, farbe);
     };
     let mut px = x;
     for g in text.chars().filter_map(|c| ersatz(d, k, c)) {
@@ -434,10 +504,18 @@ pub fn zeichnen(z: &mut Zeichner<'_>, stil: Stil, x: i32, y: i32, text: &str, fa
 }
 
 /// Text als Maske (Deckung 0–15 je Punkt): (Breite, Höhe, Punkte), Oberkante
-/// = Oberkante der Zeile. Für Glasziffern; None in der Pixelschrift.
+/// = Oberkante der Zeile, in Gerätepunkten. Für Glasziffern; None in der
+/// Pixelschrift.
 pub fn maske(stil: Stil, text: &str) -> Option<(i32, i32, Vec<u8>)> {
     if pixel(stil).is_some() {
         return None;
+    }
+    if let Some(s) = umrisse(stil) {
+        let m = crate::mass::display();
+        let (b, h) = (m.kante(breite(stil, text) + 4), m.kante(s.zeile));
+        let mut form = vec![0u8; (b * h) as usize];
+        umriss::maske(stil as u8, m, m.kante(2), m.kante(s.grund), text.chars(), (b, h), &mut form)?;
+        return Some((b, h, form));
     }
     let (d, k) = daten().and_then(|d| Some((d, d.schrift(stil as u8)?)))?;
     let (b, h) = (breite(stil, text) + 4, zeile(stil));
@@ -468,22 +546,25 @@ pub fn zeichnen_gekuerzt(z: &mut Zeichner<'_>, stil: Stil, x: i32, y: i32, text:
         return zeichnen(z, stil, x, y, text, farbe);
     }
     let punkte = breite(stil, "…");
-    let mut b = 0;
-    let mut ende = 0;
-    for (i, c) in text.char_indices() {
-        let n = breite(stil, &text[i..i + c.len_utf8()]);
-        if b + n + punkte > max {
-            break;
-        }
-        b += n;
-        ende = i + c.len_utf8();
-    }
+    let ende = passt_bis(stil, text, max - punkte);
     let kurz = text[..ende].trim_end();
     let b = zeichnen(z, stil, x, y, kurz, farbe);
     if max < punkte {
         return b;
     }
     b + zeichnen(z, stil, x + b, y, "…", farbe)
+}
+
+/// So viele Byte vom Anfang des Textes passen in `max` Punkte.
+fn passt_bis(stil: Stil, text: &str, max: i32) -> usize {
+    let mut rest = max * 64;
+    for (i, c) in text.char_indices() {
+        rest -= vorschub64(stil, c);
+        if rest < 0 {
+            return i;
+        }
+    }
+    text.len()
 }
 
 /// Dateinamen auf `max` Bildpunkte kürzen, mit „…“ in der Mitte: Nummer und
@@ -493,24 +574,16 @@ pub fn kuerzen_mitte(stil: Stil, text: &str, max: i32) -> String {
         return text.to_string();
     }
     let platz = max - breite(stil, "…");
-    let b = |c: char| breite(stil, c.encode_utf8(&mut [0; 4]));
     // zwei Fünftel für das Ende
-    let (mut rest, mut hinten) = (platz * 2 / 5, text.len());
+    let (mut rest, mut hinten) = (platz * 64 * 2 / 5, text.len());
     for (i, c) in text.char_indices().rev() {
-        rest -= b(c);
+        rest -= vorschub64(stil, c);
         if rest < 0 {
             break;
         }
         hinten = i;
     }
-    let (mut rest, mut vorn) = (platz - breite(stil, &text[hinten..]), 0);
-    for (i, c) in text.char_indices() {
-        rest -= b(c);
-        if rest < 0 || i >= hinten {
-            break;
-        }
-        vorn = i + c.len_utf8();
-    }
+    let vorn = passt_bis(stil, &text[..hinten], platz - breite(stil, &text[hinten..]));
     format!("{}…{}", text[..vorn].trim_end(), text[hinten..].trim_start())
 }
 
@@ -519,20 +592,8 @@ pub fn kuerzen(stil: Stil, text: &str, max: i32) -> String {
     if breite(stil, text) <= max {
         return text.to_string();
     }
-    let punkte = breite(stil, "…");
-    let mut b = 0;
-    let mut aus = String::new();
-    for c in text.chars() {
-        let n = breite(stil, c.encode_utf8(&mut [0; 4]));
-        if b + n + punkte > max {
-            break;
-        }
-        b += n;
-        aus.push(c);
-    }
-    aus.truncate(aus.trim_end().len());
-    aus.push('…');
-    aus
+    let ende = passt_bis(stil, text, max - breite(stil, "…"));
+    format!("{}…", text[..ende].trim_end())
 }
 
 /// An Wortgrenzen umbrechen (zu lange Wörter mitten im Wort).
@@ -553,7 +614,11 @@ pub fn umbrechen(stil: Stil, text: &str, max: i32) -> Vec<String> {
                 z.push(c);
                 if breite(stil, &z) > max && z.chars().count() > 1 {
                     z.pop();
-                    zeilen.push(core::mem::replace(&mut z, c.to_string()));
+                    // (ein Dateiname trennt vor der Endung oder hinter „_“)
+                    let teil = z.rfind(['_', '-', '/', '.']).filter(|&i| i > z.len() / 2).map_or(z.len(), |i| i + usize::from(!z[i..].starts_with('.')));
+                    let mut rest = z.split_off(teil);
+                    rest.push(c);
+                    zeilen.push(core::mem::replace(&mut z, rest));
                 }
             }
         }
@@ -567,7 +632,7 @@ mod tests {
     use super::*;
 
     fn tests_daten() -> Vec<u8> {
-        crate::packen::eingebaut(include_bytes!("../daten/schrift/glatt.z")).unwrap()
+        crate::dicht::eingebaut(include_bytes!("../daten/schrift/glatt.z")).unwrap()
     }
 
     fn laden() -> Schriften {
@@ -597,6 +662,14 @@ mod tests {
         assert_eq!(z.join(" "), "Bildschirm um 180 Grad drehen zweiter Absatz");
         let z = umbrechen(Stil::Klein, "Donaudampfschifffahrtsgesellschaft", 60);
         assert!(z.len() > 1 && z.concat() == "Donaudampfschifffahrtsgesellschaft");
+        // Dateinamen: nicht mitten in der Endung oder in einer Zahl
+        for (name, soll) in [
+            ("IMG_20261222_143501.jpg", ["IMG_20261222_143501", ".jpg"]),
+            ("Screenshot_20261222-143501.png", ["Screenshot_20261222-", "143501.png"]),
+        ] {
+            let max = breite(Stil::Klein, &format!("{}15", soll[0]));
+            assert_eq!(umbrechen(Stil::Klein, name, max), soll);
+        }
     }
 
     #[test]
@@ -626,21 +699,29 @@ mod tests {
         assert!(s.glyphe(s.schrift(17).unwrap(), u32::from(b'A')).is_none(), "nur Ziffern");
     }
 
+    /// Der Stil gilt für alle Fäden: In einem Prozess mit den übrigen Tests
+    /// messen die Schriften, Farben und Glas mittendrin im alten. Deshalb
+    /// läuft dieser hier in einem eigenen.
     #[test]
     fn pixelschrift_im_alten_stil() {
-        let _s = crate::thema::STIL_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        if std::env::var_os("KERN_TEST_ALLEIN").is_none() {
+            let selbst = std::env::current_exe().unwrap();
+            let aus = std::process::Command::new(selbst).args(["glatt::tests::pixelschrift_im_alten_stil", "--exact"]).env("KERN_TEST_ALLEIN", "1").output().unwrap();
+            let text = String::from_utf8_lossy(&aus.stdout);
+            assert!(aus.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&aus.stderr));
+            return;
+        }
         crate::thema::STIL.store(crate::thema::OLDSCHOOL, std::sync::atomic::Ordering::Relaxed);
         let mut p = crate::grafik::Puffer::neu(100, 20, 0xFFFFFF);
         let b = zeichnen(&mut Zeichner::neu(&mut p), Stil::Text, 2, 2, "Grüße…", 0);
         let (breit, hoch) = (breite(Stil::Text, "Grüße…"), zeile(Stil::Uhr));
-        crate::thema::STIL.store(crate::thema::GLAS, std::sync::atomic::Ordering::Relaxed);
         assert_eq!((b, breit, hoch), (56, 56, 48));
         assert!(p.px.iter().filter(|&&p| p == 0).count() > 60);
     }
 
     #[test]
     fn alle_zeichen_da() {
-        let s = lesen(crate::packen::eingebaut(include_bytes!("../daten/zeichen.z")).unwrap()).unwrap();
+        let s = lesen(crate::dicht::eingebaut(include_bytes!("../daten/zeichen.z")).unwrap()).unwrap();
         for (k, g) in [(30, 16), (31, 20), (32, 24)] {
             let f = s.schrift(k).unwrap();
             assert_eq!(f.n, ZEICHEN_ANZAHL);

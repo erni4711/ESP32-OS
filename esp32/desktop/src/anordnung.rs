@@ -13,6 +13,7 @@
 //! früher (5 × 3 Zellen à 108 × 84, siehe `shell::raster`).
 
 use crate::widgets::Kachel;
+use kern::ordnen::Ordnen;
 
 pub const SPALTEN: i32 = 6;
 pub const ZEILEN: i32 = 4;
@@ -111,6 +112,19 @@ impl Anordnung {
     /// Text für die Konfiguration.
     pub fn text(&self) -> String {
         schreiben(&self.teile.iter().map(|(t, c, r)| (t.schluessel(), *c, *r)).collect::<Vec<_>>())
+    }
+
+    /// Wie [`Self::text`]; Widgets, die gerade nichts zeigen (kein Wecker, kein
+    /// Termin), behalten ihre Stelle aus `alt`, solange sie frei ist.
+    pub fn text_mit(&self, alt: &str) -> String {
+        let mut text = self.text();
+        for (k, c, r) in lesen(alt) {
+            let w = crate::widgets::ALLE.iter().map(|&w| Teil::Widget(w)).find(|w| w.schluessel() == k);
+            if w.is_some_and(|w| self.passt(w, c, r, None) && !self.teile.iter().any(|t| t.0.schluessel() == k)) {
+                text = format!("{text};{k}@{c},{r}");
+            }
+        }
+        text
     }
 
     /// Zellen ohne Symbol und Widget.
@@ -212,7 +226,7 @@ impl Anordnung {
         }
         // was liegt im Ziel?
         let mut weg: Vec<usize> = t.zellen(c, r).filter_map(|(x, y)| self.belegt(x, y, Some(i))).collect();
-        weg.sort_unstable();
+        weg.ordnen();
         weg.dedup();
         if weg.iter().any(|&j| matches!(self.teile[j].0, Teil::Widget(_))) {
             return false;
@@ -294,6 +308,19 @@ mod tests {
         for t in &a.teile {
             assert!(b.teile.contains(t), "{t:?}");
         }
+    }
+
+    /// Kein Wecker gestellt: Sein Widget fehlt gerade, seine Stelle bleibt
+    /// gemerkt, bis dort etwas anderes liegt.
+    #[test]
+    fn unsichtbare_widgets_behalten_ihren_platz() {
+        let alt = "w:clock@4,0;w:alarm@4,3;rechner@0,0;altesprogramm@3,3";
+        let wecker = Teil::Widget(Kachel::Wecker).schluessel();
+        let alt = alt.replace("w:alarm", &wecker);
+        let mut a = Anordnung::berechnen(&symbole(&["rechner"]), &[Kachel::Uhr], &lesen(&alt));
+        assert!(a.text_mit(&alt).contains(&format!("{wecker}@4,3")) && !a.text_mit(&alt).contains("altesprogramm"));
+        a.teile.push((Teil::App("uhr"), 5, 3));
+        assert_eq!(a.text_mit(&alt), a.text(), "belegt");
     }
 
     #[test]

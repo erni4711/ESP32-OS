@@ -141,7 +141,7 @@ fn app_main() {
 }
 
 static PROGRAMS: &[ProgrammEintrag] = &[
-    ProgrammEintrag { name: "async-ws", heap_kb: 128, stapel_kb: 64, start: app_main },
+    ProgrammEintrag { name: "async-ws", heap_kb: 128, bild_kb: 0, stapel_kb: 64, start: app_main },
 ];
 
 fn run_process() {

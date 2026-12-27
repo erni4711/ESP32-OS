@@ -54,7 +54,7 @@ fn app() {
 }
 
 static PROGRAMS: &[ProgrammEintrag] = &[
-    ProgrammEintrag { name: "redraw-timeout", heap_kb: 128, stapel_kb: 64, start: app },
+    ProgrammEintrag { name: "redraw-timeout", heap_kb: 128, bild_kb: 0, stapel_kb: 64, start: app },
 ];
 
 #[test]
@@ -76,19 +76,26 @@ fn extended_redraw_holds_the_direct_frame_and_default_is_restored() {
         assert!(matches!(session.abschliessen(now + 200_000_000, true).unwrap(), fenster::DirektAbschluss::Warten(_)));
         assert!(matches!(session.abschliessen(now + 60_001_000_000, true).unwrap(), fenster::DirektAbschluss::Fertig { .. }));
     }).unwrap();
-    fenster::mit_direkt_ziel(&mut pixels, false, |session| {
-        PHASE.store(2, Ordering::SeqCst);
-        wait_phase(3);
-        let now = kern::zeit::nanos();
-        fenster::mit_welt(|world| assert!(world.in_arbeit(now + 200_000_000).is_empty()));
-        assert!(matches!(session.abschliessen(now + 200_000_000, true).unwrap(), fenster::DirektAbschluss::Fertig { .. }));
-    }).unwrap();
-    fenster::mit_direkt_ziel(&mut pixels, false, |session| {
-        PHASE.store(4, Ordering::SeqCst);
-        wait_phase(5);
-        let now = kern::zeit::nanos();
-        assert!(matches!(session.abschliessen(now + 200_000_000, true).unwrap(), fenster::DirektAbschluss::Fertig { .. }));
-    }).unwrap();
+    let default_ns = fenster::NEUZEICHNEN_HALTEN_NS;
+    assert_eq!(default_ns, 400_000_000);
+    // Explicit reset and reopening the window must both restore the default.
+    for (resume, ready) in [(2, 3), (4, 5)] {
+        let target_start_lower_bound = kern::zeit::nanos();
+        fenster::mit_direkt_ziel(&mut pixels, false, |session| {
+            let target_start_upper_bound = kern::zeit::nanos();
+            PHASE.store(resume, Ordering::SeqCst);
+            wait_phase(ready);
+            let started = fenster::mit_welt(|world| {
+                world.slots.iter().flatten().find(|f| Some(f.pid) == pid).unwrap().neuzeichnen_seit.unwrap()
+            });
+            fenster::mit_welt(|world| {
+                assert!(!world.in_arbeit(started + default_ns - 1).is_empty());
+                assert!(world.in_arbeit(started + default_ns).is_empty());
+            });
+            assert!(matches!(session.abschliessen(target_start_lower_bound + default_ns - 1, true).unwrap(), fenster::DirektAbschluss::Warten(_)));
+            assert!(matches!(session.abschliessen(target_start_upper_bound + default_ns, true).unwrap(), fenster::DirektAbschluss::Fertig { .. }));
+        }).unwrap();
+    }
     let target_start_lower_bound = kern::zeit::nanos();
     fenster::mit_direkt_ziel(&mut pixels, false, |session| {
         let target_start_upper_bound = kern::zeit::nanos();

@@ -1,6 +1,7 @@
 # Release-Paket (O8) lokal bauen – veröffentlicht nichts.
 #
-#   powershell -File esp32\firmware\release_paket.ps1 -Version 1.0
+#   powershell -File esp32\firmware\release_paket.ps1 -Version <Version>
+#   (<Version> = VERSION in desktop\src\shell.rs, siehe 3.)
 #
 # 1. Baut ESP32-OS, Doom und Quake mit `bauen_flashen.ps1 -Release -NurBauen`
 #    (lehnt WLAN-Zugangsdaten, Entwicklungs-Schalter und Spieldaten ab und
@@ -20,6 +21,8 @@
 # 3. Prüft, dass die eingebaute Version (desktop/src/shell.rs, VERSION) mit
 #    -Version beginnt – sonst meldete das Update über WLAN eine falsche
 #    Version.
+# 4. Prüft, dass jedes Abbild in seinen Platz passt (partitions.csv; beim
+#    Guition prüft das werkzeuge\guition_release.py).
 param(
     [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+(\.\d+)?$')][string]$Version
 )
@@ -39,8 +42,20 @@ if ($LASTEXITCODE -ne 0) { throw 'Release-Bau fehlgeschlagen' }
 $ziel = Join-Path $repo "release\v$Version"
 if (Test-Path $ziel) { Remove-Item -Recurse -Force $ziel }
 New-Item -ItemType Directory -Force $ziel | Out-Null
-foreach ($n in 'esp32os', 'doomapp', 'quakeapp') {
-    Copy-Item "C:\eo\$n.bin" (Join-Path $ziel "$n.bin") -Force
+# Grösse der Plätze aus partitions.csv: ein zu grosses Abbild überschriebe
+# beim Aufspielen den nächsten Platz und startete nicht
+$platz = @{}
+foreach ($z in Get-Content -Encoding UTF8 (Join-Path $PSScriptRoot 'partitions.csv')) {
+    $f = $z.Split(',').Trim()
+    if ($f.Count -ge 5 -and $f[1] -eq 'app') { $platz[$f[0]] = [Convert]::ToInt64($f[4], 16) }
+}
+foreach ($a in @(('esp32os', 'esp32os_a'), ('doomapp', 'doomapp'), ('quakeapp', 'quakeapp'))) {
+    $quelle = "C:\eo\$($a[0]).bin"
+    $g = (Get-Item $quelle).Length
+    $max = $platz[$a[1]]
+    if (-not $max) { throw "partitions.csv: Platz $($a[1]) fehlt" }
+    if ($g -gt $max) { throw "$($a[0]).bin: $g Byte passen nicht in $($a[1]) ($max Byte) - kein Paket" }
+    Copy-Item $quelle (Join-Path $ziel "$($a[0]).bin") -Force
 }
 $boot = Get-ChildItem C:\eo\riscv32imafc-esp-espidf\release\build\esp-idf-sys -Filter bootloader.bin -Recurse |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1

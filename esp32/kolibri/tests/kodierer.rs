@@ -18,6 +18,44 @@ fn rundreise(b: &Rgba) -> usize {
     png.len()
 }
 
+/// Stückweise geschrieben und zeilenweise geprüft (Bildschirmfoto): nichts
+/// davon liegt ganz im Speicher; ein Fehler in der Datei fällt auf.
+#[test]
+fn png_in_stuecken() {
+    let mut z = 99u32;
+    // Rauschen in einem Teil des Bilds: mehrere Stücke
+    let b = bild(1280, 300, |x, y| if y < 80 { x * 13 ^ y << 9 } else { x / 40 * 0x0A_0506 });
+    let px: Vec<u32> = b.px.iter().enumerate().map(|(i, &p)| if i < 1280 * 90 { z = z.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); 0xFF00_0000 | z >> 8 } else { p }).collect();
+    let (mut datei, mut stuecke) = (Vec::new(), 0);
+    assert!(kodierer::png_strom(1280, 300, &mut |y, x| px[y * 1280 + x], &mut |d| {
+        datei.extend_from_slice(d);
+        stuecke += 1;
+        true
+    }));
+    assert!(stuecke > 3, "{stuecke} Stücke");
+    let (_, v) = dekoder::dekodieren(&datei).unwrap();
+    assert!((v[0].w, v[0].h) == (1280, 300) && v[0].px == px);
+    let pruefen = |d: &[u8]| {
+        dekoder::png_zeilen(&mut dekoder::Strom::speicher(d), &mut |y, rgb| {
+            rgb.chunks_exact(3).zip(&px[y * 1280..]).all(|(a, b)| u32::from(a[0]) << 16 | u32::from(a[1]) << 8 | u32::from(a[2]) == b & 0xFF_FFFF)
+        })
+    };
+    assert_eq!(pruefen(&datei), Ok((1280, 300)));
+    for ab in [datei.len() / 3, datei.len() / 2] {
+        let mut kaputt = datei.clone();
+        kaputt[ab] ^= 0x10;
+        assert!(pruefen(&kaputt).is_err(), "Fehler bei {ab} fällt auf");
+        assert!(pruefen(&datei[..ab]).is_err(), "abgeschnitten bei {ab}");
+    }
+    // Abbruch beim Schreiben (Karte voll)
+    let mut n = 0;
+    assert!(!kodierer::png_strom(1280, 300, &mut |y, x| px[y * 1280 + x], &mut |_| {
+        n += 1;
+        n < 2
+    }));
+    assert_eq!(n, 2);
+}
+
 #[test]
 fn png_rundreise_und_kompression() {
     // Oberfläche: Flächen, Verlauf, Text-ähnliche Muster

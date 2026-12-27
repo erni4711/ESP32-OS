@@ -1,4 +1,4 @@
-//! Z78: Einstellungen, Termine, Lesezeichen und Spielstände auf die SD-Karte
+//! Z78: Einstellungen, Termine, Lesezeichen, eigene Dateien und Spielstände auf die SD-Karte
 //! sichern und von dort zurückholen (Einstellungen → Speicher, dazu in der
 //! Ersteinrichtung).
 //!
@@ -29,19 +29,41 @@ pub const DATEI: &str = "/sd0/1/ESP32-OS/Sicherung/einstellungen.esb";
 const KOPF: &str = "ESP32OS-SICHERUNG 1 ";
 const INI: &str = "settings/esp32os.ini";
 /// Einzelne Dateien (relativ zu `/sys`, Kleinschreibung).
-const EINZELN: [&str; 4] = ["settings/termine.txt", "settings/wallpaper.rgb", "netsurf/lesezeichen", "welt.bin"];
-/// Ordner mit Spielständen und die erlaubten Endungen (leer = alle).
-const ORDNER_MIT: [(&str, &[&str]); 2] = [("doom/saves", &[]), ("quake/id1", &["sav", "cfg"])];
+const EINZELN: [&str; 5] = ["settings/termine.txt", "settings/wlankarte.txt", "settings/wallpaper.rgb", "netsurf/lesezeichen", "welt.bin"];
+/// Ordner mit Spielständen, Notizen und eigenen Dateien und die erlaubten
+/// Endungen (leer = alle). Was der Browser geladen hat, bleibt draussen.
+const ORDNER_MIT: [(&str, &[&str]); 9] = [
+    ("doom/saves", &[]),
+    ("quake/id1", &["sav", "cfg"]),
+    (NOTIZEN, &["txt"]),
+    ("settings", &[crate::spielstand::ENDUNG]),
+    (EIGENE[0], &[]),
+    (EIGENE[1], &[]),
+    (EIGENE[2], &[]),
+    (EIGENE[3], &[]),
+    (EIGENE[4], &[]),
+];
+/// Eigene Dateien im internen Speicher.
+const EIGENE: [&str; 5] = ["Zeichnungen", "Screenshots", "Fotos", "Dokumente", "Musik"];
+/// Notizen im internen Speicher (die auf der Karte sind schon dort).
+const NOTIZEN: &str = "Notizen";
+/// Spielstand von Pudding-Panik (gibt die Firmware): Er liegt nicht als Datei
+/// da. Zurückgeholt wird er als [`PUDDING_DATEI`], das Spiel übernimmt sie
+/// beim nächsten Start.
+pub static PUDDING: std::sync::OnceLock<fn() -> Option<Vec<u8>>> = std::sync::OnceLock::new();
+pub const PUDDING_DATEI: &str = "settings/pudding.partie";
 /// Schlüssel, die am Gerät bleiben (nicht gesichert, nicht überschrieben).
-const LOKAL: [&str; 3] = ["pin", "clock", "setup"];
+const LOKAL: [&str; 5] = ["pin", "clock", "setup", "running", "update"];
 const MAX_DATEI: u64 = 4 << 20;
-const MAX_ZAHL: usize = 200;
+const MAX_ZAHL: usize = 500;
 /// Grösste Einstellungsdatei (libini nimmt höchstens 256 KB).
 const MAX_INI: u64 = 256 * 1024;
 const BLOCK: usize = 32 * 1024;
 
 /// Automatisch sichern (Einstellungen → Speicher).
 pub static AUTOMATISCH: AtomicBool = AtomicBool::new(false);
+/// Das letzte automatische Sichern ging nicht (Meldung nur einmal).
+static GESCHEITERT: AtomicBool = AtomicBool::new(false);
 /// Nächster Versuch (Sekunden seit dem Start; 0 = noch nicht festgelegt).
 static NAECHSTER: AtomicU32 = AtomicU32::new(0);
 /// Erster Versuch nach dem Start, danach Abstand (Sekunden).
@@ -114,13 +136,13 @@ impl Drop for Allein {
 
 /// CRC-32 (IEEE), fortlaufend; Anfang und Ende mit `!`.
 #[derive(Clone, Copy)]
-struct Crc(u32);
+pub(crate) struct Crc(u32);
 
 impl Crc {
-    fn neu() -> Crc {
+    pub(crate) fn neu() -> Crc {
         Crc(!0)
     }
-    fn dazu(&mut self, d: &[u8]) {
+    pub(crate) fn dazu(&mut self, d: &[u8]) {
         for &b in d {
             self.0 ^= u32::from(b);
             for _ in 0..8 {
@@ -128,7 +150,7 @@ impl Crc {
             }
         }
     }
-    fn wert(self) -> u32 {
+    pub(crate) fn wert(self) -> u32 {
         !self.0
     }
 }
@@ -171,15 +193,19 @@ fn ist_lokal(zeile: &str) -> bool {
     LOKAL.iter().any(|l| schluessel(zeile).eq_ignore_ascii_case(l))
 }
 
+/// So lang (Byte) darf der Name einer Datei sein: In [`Leser::zeile`] passen
+/// 200, mit dem Ordner und der Länge davor.
+const MAX_NAME: usize = 160;
+
 /// Darf eine Sicherung diese Datei zurückschreiben?
 fn erlaubt(name: &str) -> bool {
     let n = name.to_lowercase();
     n == INI
         || EINZELN.contains(&n.as_str())
         || ORDNER_MIT.iter().any(|(o, endungen)| {
-            n.strip_prefix(o).and_then(|r| r.strip_prefix('/')).is_some_and(|r| {
+            n.strip_prefix(o.to_lowercase().as_str()).and_then(|r| r.strip_prefix('/')).is_some_and(|r| {
                 !r.is_empty()
-                    && r.len() <= 64
+                    && r.len() <= MAX_NAME
                     && !r.starts_with('.')
                     // Zwischenfassungen eines abgebrochenen Speicherns
                     && ![".neu", ".alt", ".bak"].iter().any(|e| r.ends_with(e))
@@ -202,9 +228,17 @@ fn quellen() -> Result<(Vec<Quelle>, usize), Fehler> {
         s.push_str("\r\n");
     }
     let mut v = vec![Quelle { name: INI.into(), inhalt: Inhalt::Text(s.into_bytes()) }];
+    // (liegt die Datei noch da, ist sie neuer: eben zurückgeholt. Immer an
+    // derselben Stelle, sonst gälte die Sicherung als geändert)
+    let pudding = groesse(&format!("/sys/{PUDDING_DATEI}")).map(Inhalt::Datei).or_else(|| Some(Inhalt::Text(PUDDING.get()?()?)));
+    if let Some(inhalt) = pudding {
+        v.push(Quelle { name: PUDDING_DATEI.into(), inhalt });
+    }
     let mut ausgelassen = 0;
     let mut dazu = |name: String, n: u64| {
-        if !erlaubt(&name) {
+        // (jede nur einmal; die Einstellungen sind schon da, ohne PIN)
+        if !erlaubt(&name) || v.iter().any(|q| q.name.eq_ignore_ascii_case(&name)) {
+            ausgelassen += usize::from(name.len() > MAX_NAME);
             return;
         }
         if n <= MAX_DATEI && v.len() < MAX_ZAHL {
@@ -310,7 +344,7 @@ fn durchgehen(q: &[Quelle], mut ziel: Option<&mut Schreiber>) -> Result<u32, Feh
     Ok(stand.wert())
 }
 
-fn karte_da() -> bool {
+pub(crate) fn karte_da() -> bool {
     datei::einhaengungen().iter().any(|(p, _)| p == "sd0/1")
 }
 
@@ -496,9 +530,25 @@ fn stueck(pfad: &str, ab: u64, laenge: u64) -> Result<String, Fehler> {
     String::from_utf8(d).map_err(|_| Fehler::Beschaedigt)
 }
 
+/// Wohin die Datei `name` zurückkommt: Notizen dorthin, wo die App neue
+/// anlegt (auf die Karte, wenn es dort einen Ordner dafür gibt).
+fn ziel_von(name: &str) -> String {
+    let karte = "/sd0/1/ESP32-OS/";
+    if in_ordner(name, NOTIZEN) && crate::dateimanager::art(&format!("{karte}Notizen")) == Some(true) { format!("{karte}{name}") } else { format!("/sys/{name}") }
+}
+
+/// Liegt die Datei im Ordner `o`?
+fn in_ordner(name: &str, o: &str) -> bool {
+    name.strip_prefix(o).is_some_and(|r| r.starts_with('/'))
+}
+
+fn ist_eigen(name: &str) -> bool {
+    EIGENE.iter().any(|o| in_ordner(name, o))
+}
+
 /// Eine Datei zurückschreiben: nach `.neu`, gegenlesen, austauschen.
 fn datei_zurueck(pfad: &str, name: &str, ab: u64, laenge: u64) -> Result<(), Fehler> {
-    let ziel = format!("/sys/{name}");
+    let ziel = ziel_von(name);
     let ordner = ziel.rsplit_once('/').map_or("/sys", |(o, _)| o);
     crate::dateimanager::ordner_pfad_anlegen(ordner).map_err(|_| Fehler::Schreiben)?;
     let neu = format!("{ziel}.neu");
@@ -596,8 +646,16 @@ pub fn zurueckholen() -> Result<(usize, usize), Fehler> {
                 continue;
             }
         };
-        if !platz_reicht(&liste) {
-            return Err(Fehler::KeinPlatz);
+        // Eine Notiz oder eigene Datei, die es noch gibt, bleibt: Seit der
+        // Sicherung hat sie vielleicht jemand geändert
+        liste.retain(|(n, _, _)| !(in_ordner(n, NOTIZEN) || ist_eigen(n)) || [ziel_von(n), format!("/sys/{n}")].iter().all(|p| groesse(p).is_none()));
+        // Wird der Platz knapp (die Sicherung eines Geräts mit mehr
+        // Speicher), bleiben eigene Dateien weg, die grössten zuerst
+        let mut zu_gross = 0;
+        while !platz_reicht(&liste) {
+            let Some((i, _)) = liste.iter().enumerate().filter(|(_, (n, _, _))| ist_eigen(n)).max_by_key(|(_, (_, _, l))| *l) else { return Err(Fehler::KeinPlatz) };
+            liste.remove(i);
+            zu_gross += 1;
         }
         // Eine gescheiterte Datei hält die übrigen nicht auf; die
         // Einstellungen zuletzt: erst mit ihnen gilt die Einrichtung als
@@ -615,7 +673,7 @@ pub fn zurueckholen() -> Result<(usize, usize), Fehler> {
         if !libini::ersetzen(konfig::DATEI, |jetzt| zusammenfuehren(&text, jetzt)) {
             return Err(Fehler::Schreiben);
         }
-        return Ok((liste.len() + 1 - gescheitert, gescheitert));
+        return Ok((liste.len() + 1 - gescheitert, gescheitert + zu_gross));
     }
     Err(fehler)
 }
@@ -656,8 +714,17 @@ pub fn programm() {
         let gleich = alt.is_some_and(|a| quellen().and_then(|(q, _)| durchgehen(&q, None)) == Ok(a.stand));
         if !gleich {
             match sichern() {
-                Ok((i, aus)) => sys::debug_text(&format!("Sicherung: {} Dateien, {} Byte, {aus} ausgelassen\n", i.dateien, i.bytes)),
-                Err(f) => sys::debug_text(&format!("Sicherung: {f:?}\n")),
+                Ok((i, aus)) => {
+                    GESCHEITERT.store(false, Relaxed);
+                    sys::debug_text(&format!("Sicherung: {} Dateien, {} Byte, {aus} ausgelassen\n", i.dateien, i.bytes));
+                }
+                Err(f) => {
+                    sys::debug_text(&format!("Sicherung: {f:?}\n"));
+                    if f != Fehler::Laeuft && !GESCHEITERT.swap(true, Relaxed) {
+                        let titel = kern::sprache::t("Automatic backup failed", "Automatische Sicherung gescheitert");
+                        let _ = datei::starten("/sys/@notify", &format!("\"{titel}\\n{}\" -tW >einstellungen storage", f.text()));
+                    }
+                }
             }
         }
     }
@@ -692,12 +759,12 @@ mod tests {
 
     #[test]
     fn nur_bekannte_namen() {
-        for n in ["settings/esp32os.ini", "SETTINGS/Termine.txt", "netsurf/Lesezeichen", "doom/saves/doomsav0.dsg", "quake/id1/S0.SAV", "welt.bin"] {
+        for n in ["settings/esp32os.ini", "SETTINGS/Termine.txt", "netsurf/Lesezeichen", "doom/saves/doomsav0.dsg", "quake/id1/S0.SAV", "welt.bin", "settings/sudoku.partie"] {
             assert!(erlaubt(n), "{n}");
         }
         for n in [
             "", "settings/", "../x", "doom/saves/../../x", "doom/saves/", "doom/saves/a/b", "doom/saves/a\\b", "doom/saves/.", "doom/saves/..", "quake/id1/pak0.pak", "quake/id1/sav",
-            "netsurf/cookies", "netsurf/adressen", "/sys/welt.bin", "doom/saves/a\u{7}", "doom/saves/c:x", "doom/saves/doomsav0.dsg.neu",
+            "netsurf/cookies", "netsurf/adressen", "/sys/welt.bin", "doom/saves/a\u{7}", "doom/saves/c:x", "doom/saves/doomsav0.dsg.neu", "settings/sudoku.partie~",
         ] {
             assert!(!erlaubt(n), "{n}");
         }

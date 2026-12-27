@@ -43,7 +43,7 @@ const NACHT: (u32, u32) = (0x4A5468, 0x1C2230);
 
 /// Neuer Satz: (Stelle in icons32.png, Zeichen, Farbe). Fehlt eine Stelle
 /// (Doom, Quake: ihr Schriftzug ist das Symbol), gilt das alte Symbol.
-const SATZ: [(usize, Zeichen, (u32, u32)); 48] = [
+pub(crate) const SATZ: [(usize, Zeichen, (u32, u32)); 48] = [
     (0, Zeichen::Ordner, BLAU),
     (1, Zeichen::Konsole, NACHT),
     (2, Zeichen::Monitor, GRAU),
@@ -94,10 +94,15 @@ const SATZ: [(usize, Zeichen, (u32, u32)); 48] = [
     (133, Zeichen::Funk, VIOLETT),
 ];
 
+/// Nummern der Symbole, für die der neue Satz eine Zeichnung hat.
+#[cfg(test)]
+pub(crate) fn nummern() -> impl Iterator<Item = usize> {
+    SATZ.iter().map(|s| s.0)
+}
+
 /// Symbol des neuen Satzes, `g` Punkte gross: Platte mit runden Ecken,
 /// Verlauf und Lichtkante oben, darauf die weisse Zeichnung.
 fn neu(was: Zeichen, (oben, unten): (u32, u32), g: i32) -> Rgba {
-    let r = g * 27 / 100;
     // Zeichnung auf Schwarz: der Rotkanal ist ihre Deckung
     let zg = match g {
         ..30 => 16,
@@ -105,8 +110,11 @@ fn neu(was: Zeichen, (oben, unten): (u32, u32), g: i32) -> Rgba {
         36..46 => 24,
         _ => 30,
     };
-    let mut maske = kern::grafik::Puffer::neu(g as usize, g as usize, 0);
+    let mut maske = kern::grafik::Puffer::fuer_display(g as usize, g as usize, 0);
     kern::glatt::zeichen(&mut Zeichner::neu(&mut maske), was, zg, (g - zg) / 2, (g - zg) / 2, 0xFFFFFF);
+    // ab hier Gerätepunkte
+    let (r, kante) = (maske.mass.laenge(g * 27 / 100), maske.mass.laenge(1));
+    let g = maske.gw() as i32;
     let mut px = Vec::with_capacity((g * g) as usize);
     for y in 0..g {
         let grund = kern::thema::misch(oben, unten, y * 256 / g);
@@ -114,13 +122,53 @@ fn neu(was: Zeichen, (oben, unten): (u32, u32), g: i32) -> Rgba {
             let (dx, dy) = (x.min(g - 1 - x), y.min(g - 1 - y));
             let d = if dx < r && dy < r { kern::grafik::eckendeckung(dx, dy, r) } else { 32 };
             // Lichtkante: oben hell, unten ein Hauch
-            let rand = if dy == 0 || (dx < r && dy < r && d < 32) { if y < g / 2 { 90 } else { 20 } } else { 0 };
+            let rand = if dy < kante || (dx < r && dy < r && d < 32) { if y < g / 2 { 90 } else { 20 } } else { 0 };
             let f = kern::thema::misch(grund, 0xFFFFFF, rand);
             let z = kern::grafik::von565(maske.px[(y * g + x) as usize]) & 255;
             px.push((d * 255 / 32) << 24 | kern::thema::misch(f, 0xFFFFFF, z as i32 * 256 / 255));
         }
     }
     Rgba { w: g as u32, h: g as u32, px, delay: 0 }
+}
+
+/// Kalender: Auf seinem Blatt steht der heutige Tag (Klassisch, Auf Glas,
+/// Einfarbig; die übrigen Darstellungen zeigen keine Zahl).
+pub(crate) const KALENDER: usize = 52;
+
+/// Ziffern auf dem Kalenderblatt: 6 × 10 Punkte, Zeile für Zeile.
+const ZIFFERN: [u64; 10] = [
+    0x7A186186186185E, 0x10C50410410411F, 0x7A184108421083F, 0x7A104138104185E, 0x862928A2FC2082,
+    0xFE0820F8104185E, 0x7A1820FA186185E, 0xFC1042084108208, 0x7A18617A186185E, 0x7A186185F04185E,
+];
+
+/// Heutiger Tag im Monat; 0, solange die Uhr nicht gestellt ist.
+pub(crate) fn tag() -> u32 {
+    crate::kalender::heute().map_or(0, |h| h.2)
+}
+
+/// Den Tag `tag` auf das Kalenderblatt schreiben (32 × 32 Punkte): Im Bild
+/// aus KolibriOS steht fest „23“. 0: Kästchen statt einer falschen Zahl.
+#[cfg_attr(target_os = "espidf", optimize(size))]
+pub(crate) fn tag_eintragen(px: &mut [u32], tag: u32) {
+    let (a, b) = if tag < 10 { ((13, tag), (13, tag)) } else { ((9, tag / 10), (17, tag % 10)) };
+    let voll = |x: u32, y: u32| {
+        if tag == 0 {
+            return (9..23).contains(&x) && (14..22).contains(&y) && x % 3 < 2 && y % 3 != 1;
+        }
+        [a, b].iter().any(|&(s, z)| (s..s + 6).contains(&x) && (13..23).contains(&y) && ZIFFERN[z as usize] >> (59 - (y - 13) * 6 - (x - s)) & 1 != 0)
+    };
+    for y in 13..23 {
+        for x in 9..23 {
+            px[(y * 32 + x) as usize] = if voll(x, y) {
+                0xFFF3_0C7E
+            } else if (voll(x - 1, y) || voll(x + 1, y)) && (voll(x, y - 1) || voll(x, y + 1)) {
+                // im Winkel zweier Striche ein halber Punkt, wie im Original
+                0xFFFF_C4D9
+            } else {
+                0xFFFC_FCEC
+            };
+        }
+    }
 }
 
 /// Kubisches Gewicht (Catmull-Rom) im Abstand `t`.
@@ -135,9 +183,53 @@ fn gewicht(t: f32) -> f32 {
     }
 }
 
+/// Ein Punktbild vergrössern, ohne es weich zu machen: Jeder Punkt wird ein
+/// Kästchen; wo eine Kante zwischen zwei Gerätepunkten liegt, zählt der
+/// Anteil.
+pub fn punktbild(b: &Rgba, g: u32) -> Rgba {
+    auf_groesse(b, g, true)
+}
+
 /// Auf `g` × `g` bringen: grösser kubisch, kleiner durch Mitteln. Farbe mit
 /// Alpha gewichtet (kein dunkler Saum an den Kanten).
 pub fn skalieren(b: &Rgba, g: u32) -> Rgba {
+    let mut s = auf_groesse(b, g, false);
+    if !kern::mass::display().eins() && g > b.w {
+        schaerfen(b, &mut s);
+    }
+    s
+}
+
+/// Stark vergrössert wird kubisch weich. Hier werden die Übergänge wieder so
+/// steil, wie sie im Original sind (rund einen Gerätepunkt breit): Jeder
+/// Kanal rückt zum helleren oder dunkleren seiner vier nächsten Punkte.
+fn schaerfen(b: &Rgba, s: &mut Rgba) {
+    let k = b.w as f32 / s.w as f32;
+    let steil = 1.0 / k;
+    let (bw, bh) = (b.w as i32, b.h as i32);
+    // Farbe mal Deckung wie beim Skalieren
+    let kanal = |p: u32, n: u32| if n == 3 { (p >> 24) as f32 } else { (p >> (16 - 8 * n) & 255) as f32 * (p >> 24) as f32 / 255.0 };
+    for y in 0..s.h {
+        for x in 0..s.w {
+            let (fx, fy) = ((x as f32 + 0.5) * k - 0.5, (y as f32 + 0.5) * k - 0.5);
+            let (ix, iy) = (fx.floor() as i32, fy.floor() as i32);
+            let q = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| b.px[((iy + j).clamp(0, bh - 1) * bw + (ix + i).clamp(0, bw - 1)) as usize]);
+            let p = &mut s.px[(y * s.w + x) as usize];
+            let mut c = [0f32; 4];
+            for (n, c) in (0u32..).zip(&mut c) {
+                let v = kanal(*p, n);
+                let (lo, hi) = q.iter().fold((f32::MAX, 0f32), |(a, z), q| (a.min(kanal(*q, n)), z.max(kanal(*q, n))));
+                let spanne = hi - lo;
+                *c = if spanne < 2.0 { v.clamp(lo, hi) } else { lo + spanne * ((((v - lo) / spanne) - 0.5) * steil + 0.5).clamp(0.0, 1.0) };
+            }
+            let a = c[3];
+            let f = |n: usize| if a > 0.5 { (c[n] * 255.0 / a + 0.5).min(255.0) as u32 } else { 0 };
+            *p = ((a + 0.5) as u32).min(255) << 24 | f(0) << 16 | f(1) << 8 | f(2);
+        }
+    }
+}
+
+fn auf_groesse(b: &Rgba, g: u32, punkte: bool) -> Rgba {
     if g == b.w && g == b.h {
         return b.clone();
     }
@@ -145,10 +237,10 @@ pub fn skalieren(b: &Rgba, g: u32) -> Rgba {
     // Stützstellen und Gewichte je Zielpunkt (für beide Richtungen gleich)
     let stufen: Vec<(i32, Vec<f32>)> = (0..g)
         .map(|i| {
-            if k > 1.0 {
+            if k > 1.0 || punkte {
                 let (von, bis) = (i as f32 * k, (i + 1) as f32 * k);
                 let a = von as i32;
-                let v: Vec<f32> = (a..bis.ceil() as i32).map(|j| (((j + 1) as f32).min(bis) - (j as f32).max(von)).max(0.0) / k).collect();
+                let v: Vec<f32> = (a..(bis - 1e-4).ceil() as i32).map(|j| (((j + 1) as f32).min(bis) - (j as f32).max(von)).max(0.0) / k).collect();
                 (a, v)
             } else {
                 let p = (i as f32 + 0.5) * k - 0.5;
@@ -369,7 +461,7 @@ fn kachel_und_bild(f: &Farben, art: u8, z: &mut Zeichner<'_>, b: &Rgba, (cx, cy)
     if art >= GLAS && g >= 26 {
         crate::glassymbole::kachel(z, f, (cx, cy), g);
     }
-    z.bild_alpha(&b.px, b.w as i32, b.h as i32, cx - b.w as i32 / 2, cy - b.h as i32 / 2);
+    z.bild_mitte(&b.px, b.w as i32, b.h as i32, cx, cy);
 }
 
 #[cfg(test)]
@@ -403,6 +495,26 @@ mod tests {
             assert!(b.px[(g * g / 2 + g / 2) as usize] >> 24 == 255, "Mitte deckt");
             assert!(b.px.iter().filter(|p| **p == 0xFFFF_FFFF).count() > 20, "weisse Zeichnung");
         }
+    }
+
+    /// Der 23. sieht aus wie im Original, jeder Tag anders; ohne Uhr keine Zahl.
+    #[test]
+    fn tag_auf_dem_kalenderblatt() {
+        let blatt = |tag: u32| {
+            let mut px = vec![0xFFFC_FCEC; 1024];
+            tag_eintragen(&mut px, tag);
+            px
+        };
+        let zeile = |px: &[u32], y: usize| (8..24).map(|x| match px[y * 32 + x] { 0xFFF3_0C7E => '#', 0xFFFC_FCEC => '.', _ => 'l' }).collect::<String>();
+        let b = blatt(23);
+        assert_eq!([13, 14, 17, 22].map(|y| zeile(&b, y)), [".l####l..l####l.", ".#l..l#..#l..l#.", "....l#l....###l.", ".######..l####l."]);
+        // eine Ziffer steht in der Mitte
+        assert_eq!(zeile(&blatt(7), 13), ".....######.....");
+        let alle: Vec<_> = (0..=31).map(blatt).collect();
+        for (i, a) in alle.iter().enumerate() {
+            assert!(!alle[..i].contains(a), "Tag {i} sieht aus wie ein anderer");
+        }
+        assert_eq!(zeile(&alle[0], 14), ".##.##.##.##.##.");
     }
 
     #[test]

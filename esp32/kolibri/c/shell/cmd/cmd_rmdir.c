@@ -30,7 +30,7 @@ int cmd_rmdir(char dir[]) {
 		k70.p21 = temp;
 	}
 
-	if ( !dir_check(temp) )
+	if ( !dir_check(k70.p21) )
 		return FALSE;
 
 	result = kol_file_70(&k70);

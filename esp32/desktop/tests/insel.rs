@@ -65,7 +65,7 @@ fn sichtbar(name: &str) -> bool {
 
 #[test]
 fn insel_zeigt_und_bedient() {
-    let wurzel = std::env::temp_dir().join("esp32os_z85_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_z85_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     let (sys_dir, sd) = (wurzel.join("sys"), wurzel.join("sd"));
     std::fs::create_dir_all(sys_dir.join("settings")).unwrap();
@@ -125,6 +125,19 @@ fn insel_zeigt_und_bedient() {
     // daneben tippen: zu, die Pille ist wieder da
     f.tippen(100, 60);
     bis(3, || !da("@inselkarte") && sichtbar("@insel"), "Karte zu");
+
+    // Klingelt es, macht die Karte Platz: Der erste Tipp gilt „Stopp“
+    std::thread::sleep(Duration::from_millis(400));
+    f.knopf("@insel", K_OEFFNEN);
+    bis(3, || desktop::ui::knopf_holen("@inselkarte", K_ZEILE).is_some(), "Karte offen");
+    desktop::uhr::KLINGELN.store(1, Relaxed);
+    bis(3, || sichtbar("uhr") && !da("@inselkarte"), "nur noch die Uhr");
+    std::thread::sleep(Duration::from_millis(400));
+    f.knopf("uhr", desktop::uhr::K_STOPP);
+    bis(3, || desktop::uhr::KLINGELN.load(Relaxed) == 0, "gestoppt");
+    weg("uhr");
+    bis(3, || sichtbar("@insel"), "Pille wieder da");
+    std::thread::sleep(Duration::from_millis(400));
 
     // auf der Pille nach oben wischen: die App-Übersicht, wie überall auf der
     // Leiste (nicht die Karte)

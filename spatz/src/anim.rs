@@ -19,13 +19,13 @@ pub struct Spring {
 impl Spring {
     pub const REST: Spring = Spring { x: 0.0, v: 0.0 };
 
-    /// Ein Zeitschritt ohne äußere Kraft.
+    /// Ein Zeitschritt ohne äussere Kraft.
     #[inline]
     pub fn step(&mut self, omega: f32, zeta: f32, dt: f32) {
         self.step_force(0.0, omega, zeta, dt);
     }
 
-    /// Ein Zeitschritt mit zusätzlicher äußerer Beschleunigung `force`.
+    /// Ein Zeitschritt mit zusätzlicher äusserer Beschleunigung `force`.
     #[inline]
     pub fn step_force(&mut self, force: f32, omega: f32, zeta: f32, dt: f32) {
         let a = force - omega * omega * self.x - 2.0 * zeta * omega * self.v;
@@ -33,7 +33,7 @@ impl Spring {
         self.x += self.v * dt;
     }
 
-    /// Stoß: ändert die Geschwindigkeit sofort.
+    /// Stoss: ändert die Geschwindigkeit sofort.
     #[inline]
     pub fn kick(&mut self, dv: f32) {
         self.v += dv;
@@ -46,7 +46,7 @@ impl Spring {
         sqrt(self.x * self.x + w * w)
     }
 
-    /// Begrenzt die Auslenkung; nach außen gerichtete Geschwindigkeit verpufft.
+    /// Begrenzt die Auslenkung; nach aussen gerichtete Geschwindigkeit verpufft.
     #[inline]
     pub fn limit(&mut self, max: f32) {
         if self.x > max {

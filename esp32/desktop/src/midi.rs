@@ -7,6 +7,8 @@
 //! werden beachtet, Programmwechsel, Regler und Tonhöhenrad nicht. Ausgabe
 //! mono mit [`RATE`]; der Player rechnet auf die Ausgaberate um.
 
+use kern::ordnen::Ordnen;
+
 /// Abtastrate der Ausgabe.
 pub const RATE: u32 = 22_050;
 /// Höchstzahl gleichzeitiger Stimmen (älteste wird ersetzt).
@@ -73,12 +75,12 @@ impl MidiLeser {
     /// Ganze Datei einlesen; Fehler in Worten.
     pub fn neu(d: &[u8]) -> Result<MidiLeser, String> {
         if d.get(0..4) != Some(b"MThd") || be32(d, 4) != Some(6) {
-            return Err(kern::sprache::t("not a MIDI file", "keine MIDI-Datei").into());
+            return Err(kern::sprache::t("This is not a MIDI file", "Das ist keine MIDI-Datei").into());
         }
         // Review 27.11.: Kopf ungeprüft gelesen – eine zu kurze Datei liess
         // den Player abstürzen
         let Some(&[f0, f1, s0, s1, t0, t1]) = d.get(8..14) else {
-            return Err(kern::sprache::t("not a MIDI file", "keine MIDI-Datei").into());
+            return Err(kern::sprache::t("This is not a MIDI file", "Das ist keine MIDI-Datei").into());
         };
         let format = u16::from_be_bytes([f0, f1]);
         let spuren = u16::from_be_bytes([s0, s1]);
@@ -159,7 +161,7 @@ impl MidiLeser {
             i = naechste;
         }
         // stabil: gleiche Ticks behalten die Reihenfolge der Datei
-        roh.sort_by_key(|(t, _)| *t);
+        roh.ordnen_je(|(t, _)| *t);
         // Ticks → Abtastwerte mit Tempowechseln (Standard 500000 µs/Viertel)
         let mut us_je_viertel = 500_000f64;
         let (mut letzter_tick, mut zeit_s) = (0u32, 0f64);

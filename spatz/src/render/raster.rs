@@ -288,7 +288,7 @@ pub fn fill_triangle<S: SpanFill>(
     // Liegt der mittlere Vertex links der langen Kante?
     let mid_left = b.x < a.x + s_ac * e1y;
 
-    // Puffergrößen einmal prüfen, danach Zeilenzugriff ohne Bounds-Checks.
+    // Puffergrössen einmal prüfen, danach Zeilenzugriff ohne Bounds-Checks.
     let width = w as usize;
     if fb.color.len() < width * h as usize || fb.depth.len() < width * h as usize {
         return 0;

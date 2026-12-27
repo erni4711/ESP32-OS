@@ -50,6 +50,15 @@ pub fn pfad() -> Option<String> {
     holen(&INHALT).map(|i| i.0)
 }
 
+/// So viel der ersten Zeile wird Name und Titel einer Notiz: höchstens 24
+/// Zeichen, lieber nur ganze Wörter.
+pub(crate) fn namensteil(zeile: &str) -> String {
+    let v: Vec<char> = zeile.trim().chars().take(25).collect();
+    let mitten = v.get(24).is_some_and(|c| !c.is_whitespace());
+    let wort = v.iter().rposition(|c| c.is_whitespace()).filter(|&i| mitten && i >= 8);
+    v[..wort.unwrap_or(v.len().min(24))].iter().collect::<String>().trim_end().to_string()
+}
+
 /// Überschrift und Text: Heisst die Datei wie ihre erste Zeile, steht die nur
 /// einmal da.
 pub(crate) fn aufteilen(name: &str, inhalt: &str) -> NotizKurz {
@@ -58,11 +67,13 @@ pub(crate) fn aufteilen(name: &str, inhalt: &str) -> NotizKurz {
     let stamm = name.rsplit_once('.').map_or(name, |n| n.0);
     let (erste, rest) = inhalt.split_once('\n').unwrap_or((inhalt, ""));
     // der Name entsteht aus der ersten Zeile, Sonderzeichen werden „_“
-    let gleich = |a: &str, b: &str| a.trim().chars().take(24).zip(b.chars()).all(|(a, b)| a == b || b == '_') && a.trim().chars().take(24).count() == b.chars().count();
-    if gleich(erste, stamm) {
+    let gleich = |a: &str, b: &str| a.chars().zip(b.chars()).all(|(a, b)| a == b || b == '_') && a.chars().count() == b.chars().count();
+    let titel = namensteil(erste);
+    // (früher endete der Name nach 24 Zeichen, auch mitten im Wort)
+    if gleich(&titel, stamm) || gleich(&erste.trim().chars().take(24).collect::<String>(), stamm) {
         // nur diese eine lange Zeile: ganz als Text zeigen
         if erste.trim().chars().count() > 24 {
-            return NotizKurz { titel: stamm.replace('_', " ").trim().to_string(), text: inhalt.to_string() };
+            return NotizKurz { titel, text: inhalt.to_string() };
         }
         return NotizKurz { titel: erste.trim().to_string(), text: rest.trim_start_matches('\n').to_string() };
     }
@@ -108,6 +119,14 @@ mod tests {
         let lang = "Den Schlüssel bitte beim Nachbarn abgeben";
         let name: String = lang.chars().take(24).collect::<String>().trim().to_string();
         assert_eq!(k(&format!("{name}.txt"), lang).1, lang);
+        // Name und Titel enden nicht mitten im Wort, auch der alte Name nicht
+        for n in ["Den Schlüssel bitte beim", "Zweite Notiz mit einem", "Zweite Notiz mit einem s"] {
+            let zeile = if n.starts_with('D') { lang } else { "Zweite Notiz mit einem sehr langen Satz" };
+            assert_eq!(k(&format!("{n}.txt"), zeile), (n.trim_end_matches(" s").into(), zeile.into()));
+        }
+        assert_eq!(namensteil("Rindfleischetikettierungsgesetz lesen"), "Rindfleischetikettierung");
+        assert_eq!(namensteil(" An Rindfleischetikettierungsgesetz denken"), "An Rindfleischetikettier");
+        assert_eq!(namensteil("Kurz und gut"), "Kurz und gut");
         assert_eq!(k("leer.txt", ""), ("leer".into(), String::new()));
         // mitten im Zeichen abgeschnitten
         assert_eq!(k("a.txt", "Grüss\u{FFFD}").1, "Grüss");

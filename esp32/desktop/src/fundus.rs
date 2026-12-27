@@ -3,15 +3,20 @@
 //! eigene Ordner). Ein eigener Faden liest das einmal, während die Suche schon
 //! offen ist; danach sucht jeder Buchstabe nur noch im Speicher.
 
+use kern::ordnen::Ordnen;
 use crate::dateimanager::programm_fuer;
 use kern::{datei, sys};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use kern::schloss::Mutex;
+use std::sync::Arc;
 
 /// Grenzen: Der Heap der Suche ist klein, und eine Karte kann Tausende
 /// Fotos haben.
 const NOTIZEN: usize = 80;
 const TEXT: usize = 1500;
+/// So viel Text geht darüber hinaus: Auch was hinten in einer langen Notiz
+/// steht, soll zu finden sein.
+const MEHR_TEXT: usize = 160 * 1024;
 const DATEIEN: usize = 600;
 const JE_ORDNER: usize = 200;
 const ORDNER: usize = 30;
@@ -45,10 +50,7 @@ impl Ding {
     }
 
     pub fn oeffnen(&self) {
-        let r = datei::starten(&format!("/sys/{}", self.programm()), &self.pfad);
-        if r < 0 {
-            sys::debug_text(&format!("Suche: {} nicht zu öffnen ({r})", self.name));
-        }
+        crate::shell::starten_mit(self.programm(), &self.pfad);
     }
 }
 
@@ -64,7 +66,7 @@ pub fn suchen<'a>(q: &str, alle: &'a [Ding], hoechstens: usize) -> Vec<&'a Ding>
             _ => None,
         })
         .collect();
-    v.sort_by(|a, b| (a.0, a.1.sorte).cmp(&(b.0, b.1.sorte)));
+    v.ordnen_nach(|a, b| (a.0, a.1.sorte).cmp(&(b.0, b.1.sorte)));
     v.into_iter().take(hoechstens).map(|(_, d)| d).collect()
 }
 
@@ -78,14 +80,15 @@ fn namen(pfad: &str, max: usize) -> Vec<(String, bool)> {
 
 fn laden(halt: &AtomicBool) -> Vec<Ding> {
     const EIGEN: &str = "/sd0/1/ESP32-OS";
-    let mut v = Vec::new();
+    let (mut v, mut frei) = (Vec::new(), MEHR_TEXT);
     for o in ["/sd0/1/ESP32-OS/Notizen", "/rd/1/Notizen"] {
         for (n, _) in namen(o, NOTIZEN).into_iter().filter(|(n, ordner)| !ordner && n.to_lowercase().ends_with(".txt")) {
             if halt.load(Relaxed) {
                 return v;
             }
             let pfad = format!("{o}/{n}");
-            let text = crate::notizen::anfang(&pfad, TEXT).unwrap_or_default();
+            let text = crate::notizen::anfang(&pfad, TEXT + frei.min(64 * 1024)).unwrap_or_default();
+            frei = frei.saturating_sub(text.len().saturating_sub(TEXT));
             v.push(Ding { sorte: Sorte::Notiz, name: crate::notizkachel::aufteilen(&n, &text).titel, pfad, text: text.to_lowercase() });
         }
     }
@@ -94,8 +97,9 @@ fn laden(halt: &AtomicBool) -> Vec<Ding> {
     for t in crate::termine::alle().into_iter().filter(|t| t.tag >= heute) {
         v.push(Ding { sorte: Sorte::Termin, name: t.titel, pfad: t.tag.to_string(), text: String::new() });
     }
-    // Karte: oberste Ebene, ihre Ordner und die von ESP32-OS; intern die Bilder
-    let mut ordner = vec!["/sd0/1".to_string(), EIGEN.to_string(), "/rd/1/Zeichnungen".to_string(), "/rd/1/Fotos".to_string()];
+    // Karte: oberste Ebene, ihre Ordner und die von ESP32-OS; intern, was der
+    // Browser, „WLAN-Dateien“ und „Malen“ dort ablegen
+    let mut ordner: Vec<String> = ["/sd0/1", EIGEN, "/rd/1/Downloads", "/rd/1/Dokumente", "/rd/1/Zeichnungen", "/rd/1/Fotos", "/rd/1/Musik"].map(Into::into).into();
     let mut i = 0;
     let mut dateien = 0;
     while let Some(o) = ordner.get(i).cloned() {
@@ -141,10 +145,6 @@ impl Fundus {
         };
         let laedt = sys::faden(64, Box::new(faden)) >= 0;
         Fundus { stand, laedt, dinge: Vec::new() }
-    }
-
-    pub fn laedt(&self) -> bool {
-        self.laedt
     }
 
     /// true: eben fertig geworden.

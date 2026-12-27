@@ -416,6 +416,7 @@ static void saveg_read_mobj_t(mobj_t *str)
 
     // struct mobj_s* tracer;
     str->tracer = saveg_readp();
+    str->alt_nummer = 0;
 }
 
 static void saveg_write_mobj_t(mobj_t *str)

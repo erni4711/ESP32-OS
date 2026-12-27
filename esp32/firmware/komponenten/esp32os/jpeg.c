@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include "driver/jpeg_decode.h"
+#include "esp_private/esp_cache_private.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -18,6 +19,12 @@ static StaticSemaphore_t sperre_puffer;
 static portMUX_TYPE sperre_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static int ausrichten(int v, int a) { return (v + a - 1) / a * a; }
+
+// Aus dem Speicher der Programme (firmware/src/jpeg.rs). Er kommt zuerst dran:
+// Beim Start des Guition blieben dem Heap des Systems sonst für 0,2 s nur
+// noch 141 KB, während das WLAN startet (26.12.)
+void *esp32os_jpeg_platz(size_t n);
+void esp32os_jpeg_platz_frei(void *p, size_t n);
 
 // Dekodiert `daten` und ruft für das Ergebnis `fertig(ziel, bytes, breite,
 // hoehe, zeilenbreite, bytes_je_pixel)` auf (3 = YUV444, 2 = RGB565 LE, 1 = grau;
@@ -32,7 +39,8 @@ static int dekodieren(const uint8_t *daten, uint32_t laenge, void *ziel,
     if (sperre == NULL) return ESP_ERR_NO_MEM;
     xSemaphoreTake(sperre, portMAX_DELAY);
     int r = ESP_OK;
-    uint8_t *ein = NULL, *aus = NULL;
+    uint8_t *ein = NULL, *aus = NULL, *geliehen = NULL;
+    size_t geliehen_n = 0;
     if (dekoder == NULL) {
         jpeg_decode_engine_cfg_t cfg = {.intr_priority = 0, .timeout_ms = 2000};
         r = jpeg_new_decoder_engine(&cfg, &dekoder);
@@ -49,10 +57,17 @@ static int dekodieren(const uint8_t *daten, uint32_t laenge, void *ziel,
     int grau = info.sample_method == JPEG_DOWN_SAMPLING_GRAY;
     int bpp = grau ? 1 : rgb565 ? 2 : 3;
     jpeg_decode_memory_alloc_cfg_t ein_cfg = {.buffer_direction = JPEG_DEC_ALLOC_INPUT_BUFFER};
-    jpeg_decode_memory_alloc_cfg_t aus_cfg = {.buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER};
-    size_t ein_n = 0, aus_n = 0;
+    size_t ein_n = 0, aus_n = 0, linie = 0;
     ein = jpeg_alloc_decoder_mem(laenge, &ein_cfg, &ein_n);
-    aus = jpeg_alloc_decoder_mem((size_t)zb * zh * bpp, &aus_cfg, &aus_n);
+    // wie jpeg_alloc_decoder_mem, aber ohne den Puffer (bis 2,8 MB) zu leeren:
+    // Die Einheit beschreibt ihn ganz, gelesen wird er nur, wenn sie fertig ist
+    r = esp_cache_get_alignment(MALLOC_CAP_SPIRAM, &linie);
+    if (r != ESP_OK) goto ende;
+    aus_n = ((size_t)zb * zh * bpp + linie - 1) / linie * linie;
+    geliehen_n = aus_n + linie;
+    geliehen = esp32os_jpeg_platz(geliehen_n);
+    if (geliehen) aus = (uint8_t *)(((uintptr_t)geliehen + linie - 1) / linie * linie);
+    else aus = heap_caps_aligned_alloc(linie, aus_n, MALLOC_CAP_SPIRAM);
     if (ein == NULL || aus == NULL) { r = ESP_ERR_NO_MEM; goto ende; }
     memcpy(ein, daten, laenge);
     jpeg_decode_cfg_t dcfg = {
@@ -67,7 +82,8 @@ static int dekodieren(const uint8_t *daten, uint32_t laenge, void *ziel,
     fertig(ziel, aus, info.width, info.height, zb, bpp);
 ende:
     if (ein) heap_caps_free(ein);
-    if (aus) heap_caps_free(aus);
+    if (geliehen) esp32os_jpeg_platz_frei(geliehen, geliehen_n);
+    else if (aus) heap_caps_free(aus);
     xSemaphoreGive(sperre);
     return r;
 }

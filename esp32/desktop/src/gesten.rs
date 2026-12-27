@@ -5,7 +5,10 @@
 //! * Bewegung in den ersten 300 ms = Wischen → Scrollen (Funktion 37.7,
 //!   Finger nach oben = Inhalt nach unten, wie das Mausrad).
 //!   Mit Schwung losgelassen rollt eine Liste aus (Z81; nicht im Stil
-//!   „KolibriOS“); ein Tipp hält sie an.
+//!   „KolibriOS“); ein Tipp hält sie an. Listen, die sich beim Kern gemeldet
+//!   haben, rollt der ohne ihr Programm (H6, [`kern::rollflaeche`]).
+//!   Seiten (Kalender, PDF, Bilder) schiebt er ebenso zur Seite, sie hängen
+//!   am Finger ([`kern::blaettern`]).
 //! * Vom linken Rand hereinwischen = eine Ebene zurück, wo das Programm es
 //!   anbietet (Z100; nicht im Stil „KolibriOS“).
 //! * Halten 300–600 ms, dann bewegen = Ziehen mit gedrückter linker Taste
@@ -26,6 +29,8 @@
 //!
 //! Koordinaten logisch (640×360). Zeit in ms von aussen (testbar).
 
+use kern::rollflaeche::Griff;
+use kern::schau::Zug;
 use kern::sys::eingabe;
 
 pub const TIPP_MS: u64 = 300;
@@ -33,22 +38,44 @@ pub const HALTEN_MS: u64 = 600;
 pub const DOPPEL_MS: u64 = 450;
 /// Bewegung, ab der kein Tippen mehr vorliegt (logische px, ≈ 1,4 mm).
 pub const SCHWELLE: i32 = 8;
+/// So weit darf ein ruhender Finger auf einer Titelleiste zittern, danach
+/// folgt ihm das Fenster. War es doch ein Tipp, springt es zurück.
+const ZITTERN: i32 = 1;
+/// Bewegt sich ein Finger, ohne dass schon feststeht, was daraus wird (Tipp
+/// oder Wischen)? Für die Messung: Darauf kann nichts reagieren.
+pub static UNENTSCHIEDEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Wischweg je Scrollschritt (logische px).
 pub use kolibri::ui::SCROLL_SCHRITT;
+/// Der Finger zieht ein Fenster oder einen Inhalt, den der Kern selbst rollt,
+/// oder ist kurz davor: Jede Lage braucht ein neues Bild, und das beginnt am
+/// besten genau mit dem Bildwechsel (`pudding_core::bildfolge`).
+pub static HAENGT_AM_FINGER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// So nah am linken Rand beginnt das Zurückwischen.
-pub const RAND: i32 = 14;
+pub const RAND: i32 = kern::blaettern::RAND;
 /// So lange bleibt die Taste bei Tippen/Halten gedrückt (wie ein Mausklick;
 /// Programme fragen den Zustand mit 37.2 ab).
 pub const KLICK_MS: u64 = 80;
+/// So lange wartet ein Tipp höchstens auf die Bildschirmtastatur.
+const TASTATUR_MS: u64 = 400;
+/// Ist das Programm eines Eingabefelds gerade beschäftigt, zählt das erst, wenn
+/// es hinsieht (höchstens so lange nach dem Tipp): Sonst sähe es ihn nie, und
+/// die Bildschirmtastatur bliebe weg.
+const KLICK_WARTET_MS: u64 = 1500;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Zustand {
     Frei,
     Unklar { start: (i32, i32), t0: u64 },
-    Wischen { letzt: (i32, i32) },
+    /// `rolle`: So weit bewegt der Kern den Inhalt selbst; `quer`: Es begann
+    /// eher waagrecht (das erfährt sonst das Programm)
+    Wischen { start: (i32, i32), letzt: (i32, i32), rolle: Zug, quer: bool },
+    /// Eine Seite hängt am Finger, der bei `start` aufsetzte.
+    Blatt { start: (i32, i32), letzt: (i32, i32) },
     /// Z100: vom linken Rand herein, `weg` bisher
     Rand { start: (i32, i32), weg: i32 },
-    Ziehen { letzt: (i32, i32) },
+    /// `start`: Er setzte auf einer Zeichenfläche auf und ruht noch dort (das
+    /// kann ein Tippen sein)
+    Ziehen { start: Option<(i32, i32)>, letzt: (i32, i32) },
     Kopf { slot: usize, start: (i32, i32), letzt: (i32, i32), bewegt: bool },
     /// Hat schon lange gedrückt; liegt noch bei …
     Gehalten((i32, i32)),
@@ -82,6 +109,12 @@ pub struct Gesten {
     letzter_kopf_tipp: Option<(u64, usize)>,
     /// Noch loszulassender Klick: (ab Zeit, Stelle).
     offen: Option<(u64, (i32, i32))>,
+    /// Tipp, der noch wartet (höchstens bis …): Erst schreibt die
+    /// Bildschirmtastatur den Buchstaben davor, sonst fehlte er in dem, was
+    /// der Tipp abschickt. Dazu, was dort lag.
+    spaeter: Option<(u64, (i32, i32), kern::fenster::Tippziel)>,
+    /// Letzter Klick: Zeit, Stelle und was dort lag
+    klick_davor: (u64, (i32, i32), kern::fenster::Tippziel),
     /// Lag im letzten Schritt ein Finger auf?
     vorher: bool,
     /// Z81: Auslaufen nach dem Wischen (am Gerät an; Tests prüfen es eigens)
@@ -93,6 +126,8 @@ pub struct Gesten {
     /// Z75: Finger zeigt direkt auf die Stelle, auch im Touchpad-Modus
     /// (Fernbedienung: dort klickt man auf das Bild selbst)
     pub direkt: bool,
+    /// Zeit des letzten Takts für Listen und Blätter (ms)
+    takt: u64,
 }
 
 impl Default for Gesten {
@@ -103,12 +138,15 @@ impl Default for Gesten {
             letzter_tp_tipp: 0,
             letzter_kopf_tipp: None,
             offen: None,
+            spaeter: None,
+            klick_davor: Default::default(),
             vorher: false,
             mit_schwung: false,
             tempo: (0.0, 0.0),
             bewegt_ab: 0,
             lauf: None,
             direkt: false,
+            takt: 0,
         }
     }
 }
@@ -137,11 +175,49 @@ const SCHWUNG_AB: f32 = 0.25;
 const SCHWUNG_MAX: f32 = 3.0;
 /// Abklingzeit (ms): nach dieser Zeit ist das Tempo auf gut ein Drittel.
 const SCHWUNG_TAU: f32 = 325.0;
+/// Eine Rollfläche nimmt jedes Tempo mit, das kein Zittern ist: Sie bleibt
+/// ohnehin weich stehen.
+const ROLLE_AB: f32 = 0.05;
+
+/// Was vom Weg eines Wischs das Programm erfährt, wenn der Kern `rolle` davon
+/// übernimmt.
+fn rest(rolle: Zug, quer: bool, (x, y): (i32, i32)) -> Option<(i32, i32)> {
+    match rolle {
+        Zug::Nichts => Some((x, y)),
+        Zug::Hoch => quer.then_some((x, 0)),
+        Zug::Beide => None,
+    }
+}
 
 impl Gesten {
     /// Ein Abtastschritt: `t` in ms, bis zu zwei Finger.
     pub fn schritt(&mut self, t: u64, p: [Option<(i32, i32)>; 2]) {
+        let vorher = self.vorher;
+        if let Some(q) = p[0].or(p[1]).filter(|_| !vorher) {
+            eingabe::aufgesetzt(q.0, q.1);
+        }
         self.schritt_innen(t, p);
+        let unentschieden = match self.zustand {
+            Zustand::Unklar { .. } | Zustand::Paar { .. } => vorher && self.vorher,
+            // Ein Finger, der auf der Titelleiste nur ruht, zeigt nichts
+            Zustand::Kopf { start, letzt, .. } => start == letzt,
+            _ => false,
+        };
+        UNENTSCHIEDEN.store(unentschieden, core::sync::atomic::Ordering::Relaxed);
+        let zieht = match (self.zustand, p[0].or(p[1])) {
+            (Zustand::Kopf { .. } | Zustand::Rand { .. }, Some(_)) => true,
+            // (bleibt dem Programm nichts zu tun, bewegt der Kern den Inhalt)
+            (Zustand::Wischen { rolle, quer, .. }, Some(_)) => rest(rolle, quer, (0, 0)).is_none(),
+            (Zustand::Unklar { start, .. }, Some(q)) => abstand(start, q) > 1,
+            _ => false,
+        };
+        HAENGT_AM_FINGER.store(zieht, core::sync::atomic::Ordering::Relaxed);
+        // (was von selbst weiterläuft, rechnet mit der Zeit, zu der das Bild
+        // dran ist)
+        self.takt = self.takt.max(if p == [None, None] { t + kern::bildtakt::voraus_ms() } else { t });
+        let t = self.takt;
+        eingabe::roll_takt(t, matches!(self.zustand, Zustand::Unklar { .. } | Zustand::Wischen { .. }));
+        eingabe::blatt_takt(t, matches!(self.zustand, Zustand::Blatt { .. }));
         // Fingerlage für Rückmeldungen beim Aufsetzen (Bildschirmtastatur) –
         // erst nach Klick und Loslassen dieses Schritts, beim Tippen die
         // Aufsetzstelle (dort klickt es beim Loslassen)
@@ -153,11 +229,39 @@ impl Gesten {
         // Z81: Knopf unter dem Finger hervorheben, solange es ein Tippen sein
         // kann; der Titel eines Fensters zählt mit (Schliessen, Minimieren)
         let finger = p[0].or(p[1]).is_some();
-        eingabe::leuchten(match self.zustand {
-            Zustand::Unklar { start, .. } if finger => Some(start),
-            Zustand::Paar { start, .. } if finger => Some(start[1]),
-            _ => None,
-        });
+        match self.zustand {
+            Zustand::Unklar { start, .. } | Zustand::Ziehen { start: Some(start), .. } if finger => eingabe::leuchten(Some(start)),
+            Zustand::Paar { start, .. } if finger => eingabe::leuchten(Some(start[1])),
+            // (dort leuchtet nichts mehr; ein leeres Fenster auf Vorrat ist
+            // jetzt für die nächste Seite da)
+            Zustand::Blatt { .. } if finger => {}
+            _ if finger => eingabe::leuchten_aus(),
+            _ => eingabe::leuchten(None),
+        }
+    }
+
+    /// Tempo glätten; ohne Bewegung klingt es ab.
+    fn tempo_messen(&mut self, t: u64, letzt: (i32, i32), q: (i32, i32)) {
+        let dt = t.saturating_sub(self.bewegt_ab);
+        if q != letzt || dt > 60 {
+            let d = dt.max(1) as f32;
+            let g = (d / 40.0).min(1.0);
+            let v = ((q.0 - letzt.0) as f32 / d, (q.1 - letzt.1) as f32 / d);
+            self.tempo = (self.tempo.0 + (v.0 - self.tempo.0) * g, self.tempo.1 + (v.1 - self.tempo.1) * g);
+            self.bewegt_ab = t;
+        }
+    }
+
+    /// Zweimal schnell getippt, und dazwischen ging dort ein Fenster auf oder
+    /// zu, ein Dialog davor, oder es steht ein anderer Knopf da: Der zweite
+    /// Tipp galt nicht dem, was jetzt da ist.
+    fn nachgetippt(&mut self, t: u64, p: (i32, i32)) -> bool {
+        let (t0, p0, davor) = self.klick_davor;
+        let ja = t.saturating_sub(t0) < 350 && abstand(p, p0) < 24 && eingabe::tippziel(p0.0, p0.1).anders_als(&davor);
+        if ja {
+            self.klick_davor.0 = t;
+        }
+        ja
     }
 
     /// Tippen an der Stelle `p`; ein noch gedrückter Klick endet vorher.
@@ -165,6 +269,35 @@ impl Gesten {
         if let Some((_, q)) = self.offen.take() {
             eingabe::maus(q.0, q.1, 0);
         }
+        if self.nachgetippt(t, p) {
+            return;
+        }
+        // (wartet schon einer, war er zuerst)
+        self.nachholen(t);
+        if eingabe::tastatur_offen() {
+            self.spaeter = Some((t + TASTATUR_MS, p, eingabe::tippziel(p.0, p.1)));
+        } else {
+            self.klicken(t, p);
+        }
+    }
+
+    /// Der wartende Tipp – ausser, der Buchstabe davor hat das Fenster unter
+    /// ihm geschlossen (Eingabetaste): Dann träfe er das dahinter.
+    fn nachholen(&mut self, t: u64) {
+        if let Some((_, q, ziel)) = self.spaeter.take()
+            && !eingabe::tippziel(q.0, q.1).anderes_fenster(&ziel)
+            && !self.nachgetippt(t, q)
+        {
+            self.klicken(t, q);
+        }
+    }
+
+    fn klicken(&mut self, t: u64, p: (i32, i32)) {
+        // (noch gedrückt, ginge dieser Druck unter)
+        if let Some((_, q)) = self.offen.take() {
+            eingabe::maus(q.0, q.1, 0);
+        }
+        self.klick_davor = (t, p, eingabe::tippziel(p.0, p.1));
         eingabe::maus(p.0, p.1, 1);
         if eingabe::knopf_gedrueckt() {
             // Z95: ein Knopf gilt sofort – er zählt beim Loslassen, und die
@@ -185,7 +318,7 @@ impl Gesten {
                     }
                 }
             }
-            Zustand::Ziehen { letzt } => eingabe::maus(letzt.0, letzt.1, 0),
+            Zustand::Ziehen { letzt, .. } => eingabe::maus(letzt.0, letzt.1, 0),
             Zustand::Rand { .. } => eingabe::zurueck_zeigen(None),
             _ => {}
         }
@@ -216,11 +349,22 @@ impl Gesten {
         let jetzt = p[0].is_some() || p[1].is_some();
         let neu_auf = jetzt && !self.vorher;
         self.vorher = jetzt;
+        if let Some((ab, q)) = &mut self.offen
+            && t < self.klick_davor.0 + KLICK_WARTET_MS
+            && eingabe::druck_wartet(q.0, q.1)
+        {
+            *ab = (*ab).max(t + KLICK_MS);
+        }
         if let Some((ab, q)) = self.offen
             && (t >= ab || neu_auf)
         {
             eingabe::maus(q.0, q.1, 0);
             self.offen = None;
+        }
+        if let Some((bis, ..)) = self.spaeter
+            && (t >= bis || !eingabe::tastatur_offen())
+        {
+            self.nachholen(t);
         }
         if eingabe::touchpad() && !self.direkt {
             self.lauf = None;
@@ -238,7 +382,7 @@ impl Gesten {
                 // Weiterwischen geht
                 self.lauf = None;
                 self.tempo = (0.0, 0.0);
-                self.zustand = Wischen { letzt: q };
+                self.zustand = Wischen { start: q, letzt: q, rolle: Zug::Nichts, quer: false };
                 self.bewegt_ab = t;
                 return;
             } else {
@@ -246,8 +390,13 @@ impl Gesten {
             }
         }
         if self.zustand == Frei
-            && let Some(slot) = p.iter().flatten().find_map(|q| eingabe::finger_fenster(q.0, q.1))
+            && let Some((q, slot)) = p.iter().flatten().find_map(|q| Some((*q, eingabe::finger_fenster(q.0, q.1)?)))
         {
+            if neu_auf && self.nachgetippt(t, q) {
+                // (die Tastatur kam eben erst unter den Finger)
+                self.zustand = Auslaufen;
+                return;
+            }
             self.zustand = Selbst { slot, letzt: [None, None], fremd: [None, None] };
         }
         if let Selbst { slot, letzt, mut fremd } = self.zustand {
@@ -321,7 +470,7 @@ impl Gesten {
                         self.zustand = Zwei { letzter: d };
                     }
                 }
-                Ziehen { letzt } => {
+                Ziehen { letzt, .. } => {
                     eingabe::maus(letzt.0, letzt.1, 0);
                     self.zustand = Zwei { letzter: d };
                 }
@@ -329,23 +478,42 @@ impl Gesten {
                     eingabe::zurueck_zeigen(None);
                     self.zustand = Zwei { letzter: d };
                 }
+                Kopf { .. } => {
+                    eingabe::verschieben_ende();
+                    self.zustand = Zwei { letzter: d };
+                }
                 _ => self.zustand = Zwei { letzter: d },
             }
             return;
         }
         let f = p[0].or(p[1]);
+        let weich = self.mit_schwung && !kern::thema::oldschool();
         self.zustand = match (self.zustand, f) {
             (Frei, None) => Frei,
+            // Finger auf Seiten, die noch wandern: Sie hängen wieder an ihm
+            (Frei, Some(q)) if eingabe::blatt_fassen(q.0, q.1) => {
+                self.tempo = (0.0, 0.0);
+                self.bewegt_ab = t;
+                Blatt { start: q, letzt: q }
+            }
+            // H6: Finger auf einer rollenden Liste: Sie hängt an ihm, kein
+            // Tippen
+            (Frei, Some(q)) if eingabe::roll_fassen(q.0, q.1, t) == Griff::Angehalten => {
+                self.tempo = (0.0, 0.0);
+                self.bewegt_ab = t;
+                Wischen { start: q, letzt: q, rolle: Zug::Beide, quer: false }
+            }
             (Frei, Some(q)) => match eingabe::kopf_bei(q.0, q.1) {
                 Some(slot) => {
                     // Titelleiste berühren aktiviert das Fenster (wie ein Klick darauf)
                     eingabe::aktivieren(slot);
+                    eingabe::greifen(slot);
                     Kopf { slot, start: q, letzt: q, bewegt: false }
                 }
                 // Zeichenfläche (Malprogramm): sofort mit gedrückter Taste ziehen
                 None if eingabe::zeichenflaeche_bei(q.0, q.1) => {
                     eingabe::maus(q.0, q.1, 1);
-                    Ziehen { letzt: q }
+                    Ziehen { start: Some(q), letzt: q }
                 }
                 None => {
                     eingabe::maus(q.0, q.1, 0);
@@ -356,19 +524,32 @@ impl Gesten {
                 let el = t.saturating_sub(t0);
                 if abstand(start, q) > SCHWELLE {
                     let (dx, dy) = (q.0 - start.0, (q.1 - start.1).abs());
-                    if el < TIPP_MS && start.0 < RAND && dx > 2 * dy && eingabe::zurueck_da() {
-                        eingabe::zurueck_zeigen(Some((start.1, dx)));
-                        Rand { start, weg: dx }
-                    } else if el < TIPP_MS {
+                    let quer = dx.abs() > dy;
+                    if el < TIPP_MS {
                         let dt = el.max(1) as f32;
-                        self.tempo = ((q.0 - start.0) as f32 / dt, (q.1 - start.1) as f32 / dt);
+                        self.tempo = (dx as f32 / dt, (q.1 - start.1) as f32 / dt);
                         self.bewegt_ab = t;
-                        eingabe::scroll_px(start.0 - q.0, start.1 - q.1, true);
-                        Wischen { letzt: q }
+                    }
+                    if el < TIPP_MS && start.0 < RAND && dx > 2 * dy && eingabe::zurueck_da() {
+                        if weich && eingabe::blatt_zurueck(dx, t) {
+                            Blatt { start, letzt: q }
+                        } else {
+                            eingabe::zurueck_zeigen(Some((start.1, dx)));
+                            Rand { start, weg: dx }
+                        }
+                    } else if el < TIPP_MS && quer && weich && eingabe::blatt_ziehen(start, dx, t) {
+                        Blatt { start, letzt: q }
+                    } else if el < TIPP_MS {
+                        let weg = (start.0 - q.0, start.1 - q.1);
+                        let rolle = eingabe::roll_ziehen(q, weg, true, weich, t);
+                        if let Some((x, y)) = rest(rolle, quer, weg) {
+                            eingabe::scroll_px(x, y, true);
+                        }
+                        Wischen { start, letzt: q, rolle, quer }
                     } else {
                         eingabe::maus(start.0, start.1, 1);
                         eingabe::maus(q.0, q.1, 1);
-                        Ziehen { letzt: q }
+                        Ziehen { start: None, letzt: q }
                     }
                 } else if el >= HALTEN_MS {
                     eingabe::maus(start.0, start.1, 2);
@@ -400,37 +581,67 @@ impl Gesten {
                 }
                 Frei
             }
-            (Wischen { letzt }, Some(q)) => {
-                // Tempo glätten; ohne Bewegung klingt es ab
-                let dt = t.saturating_sub(self.bewegt_ab);
-                if q != letzt || dt > 60 {
-                    let d = dt.max(1) as f32;
-                    let g = (d / 40.0).min(1.0);
-                    let v = ((q.0 - letzt.0) as f32 / d, (q.1 - letzt.1) as f32 / d);
-                    self.tempo = (self.tempo.0 + (v.0 - self.tempo.0) * g, self.tempo.1 + (v.1 - self.tempo.1) * g);
-                    self.bewegt_ab = t;
+            (Wischen { start, letzt, mut rolle, mut quer }, Some(q)) => {
+                self.tempo_messen(t, letzt, q);
+                let (dx, dy) = (q.0 - start.0, q.1 - start.1);
+                if abstand(start, letzt) <= SCHWELLE && abstand(start, q) > SCHWELLE {
+                    // aus dem Schwung gegriffen: Erst jetzt steht fest, wohin
+                    quer = dx.abs() > dy.abs();
+                }
+                // Seiten lassen sich auch jetzt noch greifen (eben zeichnete
+                // ihr Programm), solange es nicht selbst geblättert hat
+                if quer && weich && dx.abs() > dy.abs() && (SCHWELLE + 1..5 * SCROLL_SCHRITT).contains(&dx.abs()) && eingabe::blatt_ziehen(start, dx, t) {
+                    self.zustand = Blatt { start, letzt: q };
+                    return;
                 }
                 if q != letzt {
-                    eingabe::scroll_px(letzt.0 - q.0, letzt.1 - q.1, false);
+                    if rolle != Zug::Nichts {
+                        rolle = eingabe::roll_ziehen(q, (start.0 - q.0, start.1 - q.1), false, weich, t);
+                    }
+                    if let Some((x, y)) = rest(rolle, quer, (letzt.0 - q.0, letzt.1 - q.1)) {
+                        eingabe::scroll_px(x, y, false);
+                    }
                 }
-                Wischen { letzt: q }
+                Wischen { start, letzt: q, rolle, quer }
             }
-            (Wischen { .. }, None) => {
+            (Wischen { rolle: Zug::Hoch | Zug::Beide, .. }, None) => {
+                let bewegt = weich && t.saturating_sub(self.bewegt_ab) <= 60;
+                let v = |v: f32| if bewegt && v.abs() >= ROLLE_AB { (-v).clamp(-SCHWUNG_MAX, SCHWUNG_MAX) } else { 0.0 };
+                eingabe::roll_los((v(self.tempo.0), v(self.tempo.1)), t);
+                Frei
+            }
+            (Wischen { start, .. }, None) => {
                 // nur die Hauptrichtung, und nur, wenn der Finger bis zuletzt
                 // in Bewegung war
                 let (vx, vy) = self.tempo;
                 let v = if vx.abs() > vy.abs() { (vx, 0.0) } else { (0.0, vy) };
                 let schnell = v.0.abs().max(v.1.abs());
                 // nur Listen rollen aus, nicht Blättern, Lenken, Entsperren
-                let rollt = self.mit_schwung && !kern::thema::oldschool() && eingabe::rollt_aus();
+                let rollt = weich && eingabe::rollt_aus(start.0, start.1);
                 if rollt && schnell >= SCHWUNG_AB && t.saturating_sub(self.bewegt_ab) <= 60 {
                     let k = (SCHWUNG_MAX / schnell).min(1.0);
                     self.lauf = Some(Lauf { v: (v.0 * k, v.1 * k), rest: (0.0, 0.0), t });
                 }
                 Frei
             }
+            (Blatt { start, letzt }, Some(q)) => {
+                self.tempo_messen(t, letzt, q);
+                // (ist sein Fenster weg, schiebt er nichts mehr)
+                if eingabe::blatt_ziehen(start, q.0 - start.0, t) { Blatt { start, letzt: q } } else { Auslaufen }
+            }
+            (Blatt { .. }, None) => {
+                let v = if t.saturating_sub(self.bewegt_ab) <= 60 { self.tempo.0.clamp(-SCHWUNG_MAX, SCHWUNG_MAX) } else { 0.0 };
+                eingabe::blatt_los(v, t);
+                Frei
+            }
             (Rand { start, .. }, Some(q)) => {
                 let weg = (q.0 - start.0).max(0);
+                // (eben wusste sein Programm noch nicht, was darauf liegt)
+                if weich && weg < 5 * SCROLL_SCHRITT && eingabe::blatt_zurueck(weg, t) {
+                    eingabe::zurueck_zeigen(None);
+                    self.zustand = Blatt { start, letzt: q };
+                    return;
+                }
                 eingabe::zurueck_zeigen(Some((start.1, weg)));
                 Rand { start, weg }
             }
@@ -441,23 +652,29 @@ impl Gesten {
                 }
                 Frei
             }
-            (Ziehen { .. }, Some(q)) => {
+            (Ziehen { start, .. }, Some(q)) => {
                 eingabe::maus(q.0, q.1, 1);
-                Ziehen { letzt: q }
+                Ziehen { start: start.filter(|&s| abstand(s, q) <= SCHWELLE), letzt: q }
             }
-            (Ziehen { letzt }, None) => {
+            (Ziehen { letzt, .. }, None) => {
                 eingabe::maus(letzt.0, letzt.1, 0);
                 Frei
             }
             (Kopf { slot, start, letzt, bewegt }, Some(q)) => {
-                if bewegt || abstand(start, q) > SCHWELLE {
+                let weg = abstand(start, q);
+                if q != letzt && (weg > ZITTERN || letzt != start) {
                     eingabe::verschieben(slot, q.0 - letzt.0, q.1 - letzt.1);
-                    Kopf { slot, start, letzt: q, bewegt: true }
+                    Kopf { slot, start, letzt: q, bewegt: bewegt || weg > SCHWELLE }
                 } else {
                     Kopf { slot, start, letzt, bewegt }
                 }
             }
-            (Kopf { slot, start, bewegt, .. }, None) => {
+            (Kopf { slot, start, letzt, bewegt }, None) => {
+                if !bewegt && letzt != start {
+                    eingabe::verschieben(slot, start.0 - letzt.0, start.1 - letzt.1);
+                }
+                // (erst jetzt: Auch das Zurücklegen eben zählte als Ziehen)
+                eingabe::verschieben_ende();
                 if !bewegt {
                     // Tippen auf den Kopf aktiviert; zweimal kurz = maximieren
                     eingabe::maus(start.0, start.1, 1);

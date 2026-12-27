@@ -16,6 +16,7 @@
 #ifndef NS_PROGRAMM_H
 #define NS_PROGRAMM_H
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "ns_abschnitt.h"
@@ -25,6 +26,9 @@ void *kos_calloc(size_t n, size_t g);
 void *kos_realloc(void *p, size_t n);
 void kos_free(void *p);
 void kos_exit(int status);
+/* c/programm_daten.c: merkt sich offene Dateien */
+FILE *ns_fopen(const char *pfad, const char *art);
+int ns_fclose(FILE *f);
 
 /* strdup der C-Laufzeit legte im Speicher der Laufzeit an; strndup bringt
  * NetSurf selbst mit (utils/utils.c, über malloc → Heap des Programms) */
@@ -42,6 +46,8 @@ static inline char *ns_strdup(const char *s)
 #define realloc kos_realloc
 #define free kos_free
 #define exit kos_exit
+#define fopen ns_fopen
+#define fclose ns_fclose
 #define strdup ns_strdup
 #if defined(__riscv)
 /* BR1: strndup der newlib legte im Systemheap an (kleine Blöcke im knappen

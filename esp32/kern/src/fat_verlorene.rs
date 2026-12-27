@@ -124,6 +124,7 @@ pub type Aenderung = (usize, Vec<(u32, Vec<u8>)>);
 
 /// `lesen(sektor, puffer)` liest einen 4096-Byte-Sektor. None = nichts zu tun
 /// oder nicht sicher.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn freigeben(mut lesen: impl FnMut(u32, &mut [u8]) -> bool) -> Option<Aenderung> {
     let mut b = vec![0u8; SEKTOR];
     lesen(0, &mut b).then_some(())?;

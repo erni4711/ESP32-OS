@@ -234,6 +234,29 @@ void Host_InitLocal (void)
 
 /*
 ===============
+Host_Austauschen
+
+Konsole: f hat "<name>.neu" geschrieben. Erst wenn alles auf dem Speicher
+ist, ersetzt es name; ist er voll, bleibt name, wie es ist. Faellt
+dazwischen der Strom aus, macht der naechste Start weiter (src/lib.rs).
+===============
+*/
+qboolean Host_Austauschen (FILE *f, char *name)
+{
+	char	*neu = va("%s.neu", name);
+	int		fehler = ferror (f);
+
+	if (fclose (f) || fehler)
+	{
+		remove (neu);
+		return false;
+	}
+	remove (name);
+	return !rename (neu, name);
+}
+
+/*
+===============
 Host_WriteConfiguration
 
 Writes key bindings and archived cvars to config.cfg
@@ -242,12 +265,14 @@ Writes key bindings and archived cvars to config.cfg
 void Host_WriteConfiguration (void)
 {
 	FILE	*f;
+	char	name[256];
 
 // dedicated servers initialize the host but don't parse and set the
 // config.cfg cvars
 	if (host_initialized & !isDedicated)
 	{
-		f = fopen (va("%s/config.cfg",com_gamedir), "w");
+		sprintf (name, "%s/config.cfg", com_gamedir);
+		f = fopen (va("%s.neu", name), "w");
 		if (!f)
 		{
 			Con_Printf ("Couldn't write config.cfg.\n");
@@ -257,7 +282,8 @@ void Host_WriteConfiguration (void)
 		Key_WriteBindings (f);
 		Cvar_WriteVariables (f);
 
-		fclose (f);
+		if (!Host_Austauschen (f, name))
+			Con_Printf ("Couldn't write config.cfg.\n");
 	}
 }
 

@@ -1,5 +1,5 @@
 # ==========================================================================
-#  Pudding-Panik – Kapitel 8: "Das Dessert-Buffet" (großes Finale)
+#  Pudding-Panik – Kapitel 8: "Das Dessert-Buffet" (grosses Finale)
 #  Ganz oben auf dem Buffet feiern die Desserts – das Ziel ist die
 #  Party-Torte auf dem Gipfel. Über die Pralinen-Treppe, im Takt über
 #  wackelnden Wackelpudding, die Torten-Etagen hinauf, mit Waffel-Fähre und

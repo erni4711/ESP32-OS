@@ -4,6 +4,7 @@
 //! Zertifikatsprüfung (`komponenten/esp32os/update.c`).
 
 use core::ffi::{c_char, c_int, c_void};
+use kern::aktualisierung::{Fortschritt, abgebrochen};
 use std::ffi::CString;
 
 /// Release repository, per board ([`crate::board::UPDATE_REPO`]); override at
@@ -32,7 +33,7 @@ fn neueste_url() -> Result<String, String> {
     match (QUELLE, REPO) {
         (Some(q), _) => Ok(format!("{}/releases/latest", q.trim_end_matches('/'))),
         (None, Some(r)) => Ok(format!("https://api.github.com/repos/{r}/releases/latest")),
-        (None, None) => Err("ESP32OS_UPDATE_REPO".into()),
+        (None, None) => Err(kern::sprache::t("Updates are not available here.", "Updates gibt es hier nicht.").into()),
     }
 }
 
@@ -95,7 +96,7 @@ unsafe extern "C" {
         url: *const c_char,
         label: *const c_char,
         sha: *const u8,
-        fortschritt: Option<unsafe extern "C" fn(c_int, *mut c_void)>,
+        fortschritt: unsafe extern "C" fn(c_int, *mut c_void) -> c_int,
         kontext: *mut c_void,
     ) -> c_int;
     fn esp32os_boot_platz(aus: *mut c_char, n: c_int) -> c_int;
@@ -103,7 +104,7 @@ unsafe extern "C" {
         url: *const c_char,
         label: *const c_char,
         sha: *const u8,
-        fortschritt: Option<unsafe extern "C" fn(c_int, *mut c_void)>,
+        fortschritt: unsafe extern "C" fn(c_int, *mut c_void) -> c_int,
         kontext: *mut c_void,
         startplatz: c_int,
     ) -> c_int;
@@ -121,22 +122,54 @@ pub fn boot_platz() -> String {
     String::from_utf8_lossy(&t).into_owned()
 }
 
-/// Lesbarer Text zu einem negativen Fehler aus `esp32os_https_text`
-/// (negierter esp_err_t von esp_http_client_open bzw. -1/-2 aus update.c).
+/// Was ein negativer Fehler aus `esp32os_https_text` (negierter esp_err_t von
+/// esp_http_client_open bzw. -1/-2 aus update.c) für den Nutzer heisst; die
+/// Zahl steht nur im Log. Alle Sätze passen in eine Zeile (App-Store).
 fn verbindungsfehler(n: c_int) -> &'static str {
     use kern::sprache::t;
     match n {
         // ESP_ERR_HTTP_CONNECT: Namensauflösung, TCP oder TLS gescheitert
         -0x7002 => t(
-            "Server not reachable - does this Wi-Fi have internet access (login page)?",
-            "Server nicht erreichbar - hat dieses WLAN Internet (Anmeldeseite)?",
+            "The server cannot be reached. Does this Wi-Fi have internet access?",
+            "Der Server ist nicht erreichbar. Hat dieses WLAN Internet?",
         ),
         // ESP_ERR_HTTP_CONNECTING / ESP_ERR_HTTP_EAGAIN
-        -0x7006 | -0x7007 => t("Server not answering (timeout)", "Server antwortet nicht (Zeitüberschreitung)"),
-        -0x7001 | -2 => t("Too many redirects", "Zu viele Weiterleitungen"),
-        ZU_GROSS => t("Server answer too large", "Antwort des Servers zu gross"),
-        _ => t("Connection failed", "Verbindung fehlgeschlagen"),
+        -0x7006 | -0x7007 => t("The server is not answering. Try again later.", "Der Server antwortet nicht. Versuche es später nochmals."),
+        // zu viele Weiterleitungen, zu grosse Antwort
+        -0x7001 | -2 | ZU_GROSS => unerwartet(),
+        _ => unterbrochen(),
     }
+}
+
+fn unterbrochen() -> &'static str {
+    kern::sprache::t("The connection was interrupted. Try again.", "Die Verbindung brach ab. Versuche es nochmals.")
+}
+
+fn unerwartet() -> &'static str {
+    kern::sprache::t("Unexpected answer from the server. Try again later.", "Unerwartete Antwort vom Server. Versuche es später nochmals.")
+}
+
+/// Text zu einem HTTP-Status, mit dem es nicht weitergeht; die Zahl steht nur
+/// im Log.
+fn statusfehler(status: i32) -> String {
+    log::warn!("UPDATE: HTTP {status}");
+    match status {
+        // GitHub zählt die Anfragen je Stunde und Anschluss
+        403 | 429 => kern::sprache::t("Too many requests. Try again in an hour.", "Zu viele Anfragen. Versuche es in einer Stunde nochmals."),
+        500..=599 => kern::sprache::t("The server has a problem. Try again later.", "Der Server hat eine Störung. Versuche es später nochmals."),
+        _ => unerwartet(),
+    }
+    .into()
+}
+
+/// Die Prüfsumme fehlt oder ist unlesbar.
+fn ungeprueft() -> String {
+    kern::sprache::t("The download cannot be verified right now. Try again later.", "Der Download lässt sich gerade nicht prüfen. Versuche es später.").into()
+}
+
+/// Text zu Fehlern, die nur ein falscher Aufruf auslöst.
+fn fehlgeschlagen() -> String {
+    kern::sprache::t("Could not be installed. Try again.", "Liess sich nicht installieren. Versuche es nochmals.").into()
 }
 
 /// Antwort passte nicht in den Puffer (update.c, ESP32OS_ZU_GROSS).
@@ -144,7 +177,7 @@ const ZU_GROSS: c_int = -0x7F01;
 
 /// Text über HTTPS holen: (HTTP-Status, Inhalt).
 pub fn https_text(url: &str, json: bool) -> Result<(i32, String), String> {
-    let u = CString::new(url).map_err(|_| "URL".to_string())?;
+    let u = CString::new(url).map_err(|_| kern::sprache::t("The address is not valid.", "Die Adresse ist ungültig.").to_string())?;
     // Über 16 KB: im PSRAM (Release-JSON mit Dateiliste wird gross). Z21:
     // passt die Antwort nicht, einmal mit 512 KB – nie still abgeschnitten
     let mut puffer = Vec::new();
@@ -159,10 +192,12 @@ pub fn https_text(url: &str, json: bool) -> Result<(i32, String), String> {
         }
     }
     if n < 0 {
-        return Err(format!("{} ({n})", verbindungsfehler(n)));
+        log::warn!("HTTPS: Fehler {n}");
+        return Err(verbindungsfehler(n).into());
     }
     puffer.truncate(n as usize);
-    Ok((status, String::from_utf8_lossy(&puffer).into_owned()))
+    // (ältere Nachrichten-Feeds kommen in ISO-8859-1 oder Windows-1252)
+    Ok((status, desktop::musikinfo::fremder_text(&puffer)))
 }
 
 /// Bounded HTTPS text retrieval with a Bearer header. Redirects are not
@@ -362,10 +397,11 @@ fn native_authenticated_get_impl(
     Ok((status, length as usize))
 }
 
-unsafe extern "C" fn fortschritt_c(p: c_int, kontext: *mut c_void) {
-    // SAFETY: Kontext ist der &mut dyn FnMut aus `installieren` (lebt während des Aufrufs).
-    let f = unsafe { &mut *(kontext as *mut &mut dyn FnMut(u32)) };
-    f(p.clamp(0, 100) as u32);
+/// Rückgabe ungleich 0: abbrechen.
+unsafe extern "C" fn fortschritt_c(p: c_int, kontext: *mut c_void) -> c_int {
+    // SAFETY: Kontext ist der `Fortschritt` aus `installieren` (lebt während des Aufrufs).
+    let f = unsafe { &mut *(kontext as *mut Fortschritt) };
+    c_int::from(f(p.clamp(0, 100) as u32))
 }
 
 pub struct GitHub;
@@ -414,23 +450,19 @@ impl kern::aktualisierung::Quelle for GitHub {
         log::info!("UPDATE: Abfrage {url}: HTTP {status}, {} Byte", json.len());
         match status {
             200 => kern::aktualisierung::freigabe_fuer_board(&json, crate::board::DATEI_PRAEFIX, QUELLE.is_some()),
-            404 => Err(kern::sprache::t("No release published yet", "Noch kein Release veröffentlicht").into()),
-            s => Err(format!("HTTP {s}")),
+            404 => Err(kern::sprache::t("There is no update yet.", "Es gibt noch kein Update.").into()),
+            s => Err(statusfehler(s)),
         }
     }
 
-    fn installieren(&self, f: &kern::aktualisierung::Freigabe, fortschritt: &mut dyn FnMut(u32)) -> Result<(), String> {
+    fn installieren(&self, f: &kern::aktualisierung::Freigabe, fortschritt: Fortschritt) -> Result<(), String> {
         let (status, text) = https_text(&f.pruef_url, false)?;
         if status != 200 {
-            return Err(format!("Prüfsumme: HTTP {status}"));
+            log::warn!("UPDATE: Prüfsumme: HTTP {status}");
+            return Err(ungeprueft());
         }
-        let sha = kern::aktualisierung::sha256_aus_text(&text).ok_or("Prüfsummendatei unlesbar")?;
-        log::info!(
-            "UPDATE: {} → {} (laufend {})",
-            f.version,
-            crate::slots::update_platz().to_string_lossy(),
-            crate::slots::laufend()
-        );
+        let sha = kern::aktualisierung::sha256_aus_text(&text).ok_or_else(ungeprueft)?;
+        log::info!("UPDATE: {} → {} (laufend {})", f.version, crate::slots::update_platz().to_string_lossy(), crate::slots::laufend());
         installieren_mit_sha(f, &sha, fortschritt)?;
         crate::slots::update_vormerken();
         log::info!("UPDATE: {} geschrieben und geprüft, Neustart in den neuen Platz", f.version);
@@ -454,7 +486,7 @@ impl kern::aktualisierung::Abbilder for GitHubAbbilder {
         }
     }
 
-    fn installieren(&self, platz: &str, datei: &str, fortschritt: &mut dyn FnMut(u32)) -> Result<(), String> {
+    fn installieren(&self, platz: &str, datei: &str, mut fortschritt: Fortschritt) -> Result<(), String> {
         if !kern::wlan::zustand().verbunden {
             return Err(kern::sprache::t("No Wi-Fi connection", "Keine WLAN-Verbindung").into());
         }
@@ -462,49 +494,47 @@ impl kern::aktualisierung::Abbilder for GitHubAbbilder {
         // guition-SHA256SUMS)
         let (status, json) = https_text(&neueste_url()?, true)?;
         if status != 200 {
-            return Err(format!("HTTP {status}"));
+            return Err(statusfehler(status));
         }
         let http = QUELLE.is_some();
         let datei = format!("{}{datei}", crate::board::DATEI_PRAEFIX);
         let summen_name = format!("{}SHA256SUMS", crate::board::DATEI_PRAEFIX);
-        let bild = kern::aktualisierung::datei_url_fuer(&json, &datei, http)
-            .ok_or_else(|| format!("{} {datei}", kern::sprache::t("Release without", "Release ohne")))?;
-        let summen_url = kern::aktualisierung::datei_url_fuer(&json, &summen_name, http)
-            .ok_or_else(|| format!("Release ohne {summen_name}"))?;
+        let bild = kern::aktualisierung::datei_url_fuer(&json, &datei, http).ok_or_else(|| {
+            log::warn!("APP-STORE: Release ohne {datei}");
+            kern::sprache::t("Not available for this device yet.", "Für dieses Gerät noch nicht verfügbar.").to_string()
+        })?;
+        let summen_url = kern::aktualisierung::datei_url_fuer(&json, &summen_name, http).ok_or_else(ungeprueft)?;
+        // während der Abfrage angetippt?
+        if fortschritt(0) {
+            return Err(abgebrochen());
+        }
         let (status, summen) = https_text(&summen_url, false)?;
         if status != 200 {
-            return Err(format!("{summen_name}: HTTP {status}"));
+            log::warn!("APP-STORE: {summen_name}: HTTP {status}");
+            return Err(ungeprueft());
         }
-        let sha =
-            kern::aktualisierung::sha256_fuer(&summen, &datei).ok_or_else(|| format!("{summen_name} ohne {datei}"))?;
+        let sha = kern::aktualisierung::sha256_fuer(&summen, &datei).ok_or_else(ungeprueft)?;
         log::info!("APP-STORE: {datei} → {platz}");
-        let (url, label) = (CString::new(bild).map_err(|_| "URL")?, CString::new(platz).map_err(|_| "Platz")?);
-        let mut f_ref: &mut dyn FnMut(u32) = fortschritt;
+        let (url, label) = (CString::new(bild).map_err(|_| fehlgeschlagen())?, CString::new(platz).map_err(|_| fehlgeschlagen())?);
         // SAFETY: Zeiger leben während des Aufrufs; Rückruf nur synchron.
-        let r = unsafe {
-            esp32os_bild_von_url(
-                url.as_ptr(),
-                label.as_ptr(),
-                sha.as_ptr(),
-                Some(fortschritt_c),
-                (&mut f_ref as *mut &mut dyn FnMut(u32)).cast(),
-                0,
-            )
-        };
+        let r = unsafe { esp32os_bild_von_url(url.as_ptr(), label.as_ptr(), sha.as_ptr(), fortschritt_c, (&raw mut fortschritt).cast(), 0) };
         ota_fehler(r)?;
         log::info!("APP-STORE: {datei} installiert und geprüft");
         Ok(())
     }
 
     fn entfernen(&self, platz: &str) -> Result<(), String> {
-        let c = CString::new(platz).map_err(|_| "Platz")?;
+        let c = CString::new(platz).map_err(|_| fehlgeschlagen())?;
         // SAFETY: gültige C-Zeichenkette; Flash-Zugriff im Schreib-Task.
         match unsafe { esp32os_bild_loeschen(c.as_ptr()) } {
             0 => {
                 log::info!("APP-STORE: {platz} entfernt");
                 Ok(())
             }
-            e => Err(format!("{} ({e})", kern::sprache::t("Could not remove", "Entfernen fehlgeschlagen"))),
+            e => {
+                log::warn!("APP-STORE: {platz} nicht entfernt: {e}");
+                Err(kern::sprache::t("Could not be removed. Try again.", "Liess sich nicht entfernen. Versuche es nochmals.").into())
+            }
         }
     }
 }
@@ -573,14 +603,9 @@ pub fn selbsttest() {
             let echt = sha256(text.as_bytes());
             let mut falsch = echt;
             falsch[0] ^= 0xFF;
-            let mut ohne = |_p: u32| {};
-            for (name, sha) in [("fremde Datei, falsche Prüfsumme", falsch), ("fremde Datei, richtige Prüfsumme", echt)]
-            {
-                let f = kern::aktualisierung::Freigabe {
-                    version: "test".into(),
-                    bild_url: url.into(),
-                    pruef_url: String::new(),
-                };
+            let mut ohne = |_p: u32| false;
+            for (name, sha) in [("fremde Datei, falsche Prüfsumme", falsch), ("fremde Datei, richtige Prüfsumme", echt)] {
+                let f = kern::aktualisierung::Freigabe { version: "test".into(), bild_url: url.into(), pruef_url: String::new() };
                 let r = installieren_mit_sha(&f, &sha, &mut ohne);
                 log::info!(
                     "UPDATE-TEST: {name}: {}",
@@ -601,41 +626,32 @@ pub fn selbsttest() {
 }
 
 /// OTA mit bekannter Prüfsumme (Kern von `installieren`).
-fn installieren_mit_sha(
-    f: &kern::aktualisierung::Freigabe,
-    sha: &[u8; 32],
-    fortschritt: &mut dyn FnMut(u32),
-) -> Result<(), String> {
+fn installieren_mit_sha(f: &kern::aktualisierung::Freigabe, sha: &[u8; 32], mut fortschritt: Fortschritt) -> Result<(), String> {
     let ziel = crate::slots::update_platz();
-    let url = CString::new(f.bild_url.as_str()).map_err(|_| "URL".to_string())?;
-    let mut f_ref: &mut dyn FnMut(u32) = fortschritt;
+    let url = CString::new(f.bild_url.as_str()).map_err(|_| fehlgeschlagen())?;
     // SAFETY: Zeiger leben während des Aufrufs; Rückruf nur synchron.
-    let r = unsafe {
-        esp32os_ota_von_url(
-            url.as_ptr(),
-            ziel.as_ptr(),
-            sha.as_ptr(),
-            Some(fortschritt_c),
-            (&mut f_ref as *mut &mut dyn FnMut(u32)).cast(),
-        )
-    };
+    let r = unsafe { esp32os_ota_von_url(url.as_ptr(), ziel.as_ptr(), sha.as_ptr(), fortschritt_c, (&raw mut fortschritt).cast()) };
     ota_fehler(r)
 }
 
-/// Ergebnis von `esp32os_ota_von_url`/`esp32os_bild_von_url` in Worten.
+/// Ergebnis von `esp32os_ota_von_url`/`esp32os_bild_von_url` in Worten; die
+/// Zahl steht nur im Log.
 fn ota_fehler(r: c_int) -> Result<(), String> {
-    match r {
-        0 => Ok(()),
-        -4 => Err(kern::sprache::t("Checksum mismatch - not installed", "Prüfsumme falsch - nicht installiert").into()),
-        -3 => Err(kern::sprache::t("Download incomplete", "Download unvollständig").into()),
-        -2 => Err(kern::sprache::t("Connection failed", "Verbindung fehlgeschlagen").into()),
-        -1 => Err(kern::sprache::t("No update slot", "Kein Update-Platz").into()),
-        // update.c: Board-Kennung im Abbild passt nicht (ESP_ERR_INVALID_VERSION)
-        0x10A => Err(kern::sprache::t(
-            "Image is for another board - not installed",
-            "Abbild für ein anderes Board - nicht installiert",
-        )
-        .into()),
-        e => Err(format!("{} (0x{e:x})", kern::sprache::t("Image rejected", "Abbild abgelehnt"))),
+    use kern::sprache::t;
+    if r == 0 {
+        return Ok(());
     }
+    log::warn!("UPDATE: nicht installiert: {r} (0x{r:x})");
+    Err(match r {
+        -5 => abgebrochen(),
+        // Prüfsumme falsch
+        -4 => t("Download damaged, not installed. Try again.", "Download beschädigt, nicht installiert. Versuche es nochmals.").into(),
+        -3 => t("Download incomplete, not installed. Try again.", "Download unvollständig, nicht installiert. Versuche es nochmals.").into(),
+        -2 => unterbrochen().into(),
+        // Partition fehlt oder ist belegt, Speicher knapp
+        -1 => t("No room right now. Restart the device and try again.", "Gerade kein Platz. Starte das Gerät neu und versuche es nochmals.").into(),
+        // update.c: Board-Kennung im Abbild passt nicht (ESP_ERR_INVALID_VERSION)
+        0x10A => t("This file is for another device and was not installed.", "Diese Datei ist für ein anderes Gerät, nicht installiert.").into(),
+        _ => fehlgeschlagen(),
+    })
 }

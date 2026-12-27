@@ -1,4 +1,4 @@
-"""B0: FAT-Abbild der Partition „daten“ (16 MB, mit Verschleißausgleich) für
+"""B0: FAT-Abbild der Partition „daten“ (16 MB, mit Verschleissausgleich) für
 die neue Aufteilung bauen – mit allen Dateien der alten Partition aus einer
 Flash-Sicherung und DOOM1.WAD unter doom/. Prüft das Ergebnis, indem es das
 neue Abbild wieder auspackt und jede Datei per SHA-256 vergleicht.
@@ -36,7 +36,7 @@ subprocess.run([sys.executable, str(FATFS / 'fatfsparse.py'), '--wl-layer', 'ena
 
 
 def baum(wurzel: Path) -> dict:
-    """Relativer Pfad (klein) → (Größe, SHA-256) aller Dateien."""
+    """Relativer Pfad (klein) → (Grösse, SHA-256) aller Dateien."""
     erg = {}
     for p in sorted(wurzel.rglob('*')):
         if p.is_file():
@@ -60,7 +60,7 @@ shutil.copytree(quelle, neu_baum)
 shutil.copyfile(wad, neu_baum / 'doom' / 'DOOM1.WAD')
 erwartet = baum(neu_baum)
 
-# 3) 16-MB-Abbild mit Verschleißausgleich (4096-Byte-Sektoren, lange Namen)
+# 3) 16-MB-Abbild mit Verschleissausgleich (4096-Byte-Sektoren, lange Namen)
 subprocess.run([sys.executable, str(FATFS / 'wl_fatfsgen.py'), '--output_file', ausgabe,
                 '--partition_size', str(NEU_GROESSE), '--sector_size', '4096', '--long_name_support',
                 str(neu_baum)], check=True)

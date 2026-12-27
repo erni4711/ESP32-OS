@@ -10,12 +10,17 @@
  * B5:
  *   „ms:S:px:x:y“ Wischen: um px scrollen (Zeiger bei x, y), wie die Fläche
  *                 am Board über c/touch.c
+ *   „ms:Q:px:x:y“ dasselbe waagrecht
  *   „ms:Z:prozent“ Pinch-Zoom um den Faktor prozent/100
  * B8:
  *   „ms:D:x0:y0:x1:y1“ Ziehen mit gedrückter Taste 1 (Text markieren), wie
  *                 die Geste „Halten, dann Ziehen“ am Board
  * Q2.1: im Text „\l“ / „\r“ = Pfeil links / rechts (Tasten <- und -> der
- *                 Bildschirmtastatur) */
+ *                 Bildschirmtastatur)
+ *
+ * H4: Mit einem Massstab ungleich 1 (ns_probe_lauf, `mass` in Vierteln)
+ * zeichnet NetSurf über c/nativ.c in einen Puffer in Gerätepunkten (RGB565),
+ * wie die Fläche am Board in das Bild ihres Fensters. */
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -29,7 +34,10 @@
 #include "surface.h"
 #include "plot.h"
 
+#include "nativ.h"
+
 int netsurf_fb_main(int argc, char **argv);
+const char *ns_js_konsole(void); /* c/js_quickjs.c */
 
 #ifdef _WIN32
 /* Sleep aus kernel32 (ohne <windows.h>, das u. a. „small“ umdefiniert) */
@@ -49,21 +57,29 @@ static long jetzt_ms(void);
 #define MAX_EREIGNISSE 2048
 static struct {
 	long ms;
-	char art; /* 'K' Tippen, 'T' Text, 'S' Scrollen, 'Z' Zoom, 'D' Ziehen */
+	char art; /* 'K' Tippen, 'T' Text, 'S' Scrollen, 'Q' quer, 'Z' Zoom, 'D' Ziehen, 'J' mit/ohne JavaScript */
 	int x, y, wert, x1, y1;
 	char text[96];
 } schritte[MAX_SCHRITTE];
 
 /* c/touch.c (B5) */
 void ns_touch_scroll_px(int px);
+void ns_touch_quer_px(int px);
 void ns_touch_zoom(double faktor);
+/* Menü „Mit JavaScript laden“ */
+struct browser_window *ns_tab_bw(void);
+void ns_ohne_js_umschalten(struct browser_window *bw);
 static int n_schritte, naechster_schritt;
+/* NS_TEST_ENDE: Steht das in der Konsole, ist der Lauf fertig (sonst nach
+ * seiner Zeit) */
+static const char *ende_text;
 static nsfb_event_t ereignisse[MAX_EREIGNISSE];
 static int erstes, letztes;
 
 static void skript_lesen(void)
 {
 	const char *e = getenv("NS_TEST_EINGABE");
+	ende_text = getenv("NS_TEST_ENDE");
 	n_schritte = naechster_schritt = 0;
 	erstes = letztes = 0;
 	while (e != NULL && *e && n_schritte < MAX_SCHRITTE) {
@@ -86,9 +102,17 @@ static void skript_lesen(void)
 			   &schritte[n_schritte].x, &schritte[n_schritte].y) == 4) {
 			schritte[n_schritte].art = 'S';
 			n_schritte++;
+		} else if (strstr(teil, ":Q:") != NULL &&
+		    sscanf(teil, "%ld:Q:%d:%d:%d", &schritte[n_schritte].ms, &schritte[n_schritte].wert,
+			   &schritte[n_schritte].x, &schritte[n_schritte].y) == 4) {
+			schritte[n_schritte].art = 'Q';
+			n_schritte++;
 		} else if (strstr(teil, ":Z:") != NULL &&
 			   sscanf(teil, "%ld:Z:%d", &schritte[n_schritte].ms, &schritte[n_schritte].wert) == 2) {
 			schritte[n_schritte].art = 'Z';
+			n_schritte++;
+		} else if (strstr(teil, ":J:") != NULL && sscanf(teil, "%ld:J:", &schritte[n_schritte].ms) == 1) {
+			schritte[n_schritte].art = 'J';
 			n_schritte++;
 		} else if (sscanf(teil, "%ld:T:", &schritte[n_schritte].ms) == 1 && strstr(teil, ":T:") != NULL) {
 			schritte[n_schritte].art = 'T';
@@ -169,6 +193,9 @@ static void schritte_ausloesen(void)
 			dazu(NSFB_EVENT_MOVE_ABSOLUTE, 0, x, y);
 			dazu(NSFB_EVENT_KEY_DOWN, rad, 0, 0);
 			dazu(NSFB_EVENT_KEY_UP, rad, 0, 0);
+		} else if (schritte[naechster_schritt].art == 'Q') {
+			ns_touch_quer_px(schritte[naechster_schritt].wert);
+			dazu(NSFB_EVENT_MOVE_ABSOLUTE, 0, x, y);
 		} else if (schritte[naechster_schritt].art == 'D') {
 			/* gedrückt halten, in 10 Schritten hinziehen, loslassen */
 			int x1 = schritte[naechster_schritt].x1, y1 = schritte[naechster_schritt].y1;
@@ -177,6 +204,8 @@ static void schritte_ausloesen(void)
 			for (int i = 1; i <= 10; i++)
 				dazu(NSFB_EVENT_MOVE_ABSOLUTE, 0, x + (x1 - x) * i / 10, y + (y1 - y) * i / 10);
 			dazu(NSFB_EVENT_KEY_UP, NSFB_KEY_MOUSE_1, 0, 0);
+		} else if (schritte[naechster_schritt].art == 'J') {
+			ns_ohne_js_umschalten(ns_tab_bw());
 		} else if (schritte[naechster_schritt].art == 'Z') {
 			ns_touch_zoom(schritte[naechster_schritt].wert / 100.0);
 			/* ein Ereignis, damit die Hauptschleife einen Durchlauf macht */
@@ -205,6 +234,27 @@ static void schritte_ausloesen(void)
 static uint8_t *bild;
 static int bild_b, bild_h, bild_zeile;
 static int updates;
+/* Wann unter der Leiste zum ersten Mal etwas stand (ms, -1: nie) */
+static long sichtbar_ms;
+
+/* H4: Massstab in Vierteln und das Bild in Gerätepunkten */
+static int mass = 4;
+static struct ns_ziel geraet;
+
+static void leihen(ns_zug_fn f, void *pw)
+{
+	struct ns_ziel z = geraet;
+	f(pw, &z);
+}
+
+static int geraet_anlegen(nsfb_t *nsfb)
+{
+	free(geraet.px);
+	geraet = (struct ns_ziel){ .mass = mass, .x1 = nsfb->width * mass / 4, .y1 = nsfb->height * mass / 4 };
+	geraet.zeile = geraet.x1 * 2;
+	geraet.px = calloc((size_t)geraet.x1 * (size_t)geraet.y1, 2);
+	return geraet.px != NULL ? 0 : -1;
+}
 
 static long jetzt_ms(void)
 {
@@ -225,7 +275,10 @@ static int probe_defaults(nsfb_t *nsfb)
 static int probe_initialise(nsfb_t *nsfb)
 {
 	size_t n = (size_t)nsfb->width * nsfb->height * nsfb->bpp / 8;
-	uint8_t *p = realloc(nsfb->ptr, n);
+	uint8_t *p;
+	if (mass != 4)
+		return geraet_anlegen(nsfb);
+	p = realloc(nsfb->ptr, n);
 	if (p == NULL)
 		return -1;
 	memset(p, 0, n);
@@ -243,6 +296,11 @@ static int probe_geometry(nsfb_t *nsfb, int width, int height, enum nsfb_format_
 	if (format != NSFB_FMT_ANY)
 		nsfb->format = format;
 	select_plotters(nsfb);
+	if (mass != 4) {
+		int r = geraet_anlegen(nsfb);
+		ns_nativ_einrichten(nsfb, leihen, NULL);
+		return r;
+	}
 	if (nsfb->ptr != NULL)
 		return probe_initialise(nsfb);
 	nsfb->linelen = nsfb->width * nsfb->bpp / 8;
@@ -253,6 +311,15 @@ static int probe_finalise(nsfb_t *nsfb)
 {
 	size_t n = (size_t)nsfb->linelen * nsfb->height;
 	free(bild);
+	if (mass != 4) {
+		bild = (uint8_t *)geraet.px;
+		bild_b = geraet.x1;
+		bild_h = geraet.y1;
+		bild_zeile = geraet.zeile;
+		geraet.px = NULL;
+		ns_nativ_einrichten(NULL, NULL, NULL);
+		return 0;
+	}
 	bild = malloc(n);
 	if (bild != NULL && nsfb->ptr != NULL) {
 		memcpy(bild, nsfb->ptr, n);
@@ -266,11 +333,13 @@ static int probe_finalise(nsfb_t *nsfb)
 }
 
 void ns_ohne_js_takt(void); /* c/ohne_js.c (Y2) */
+int ns_ohne_js_schlaf(int timeout);
+void ns_transport_probe_beginnt(void); /* c/transport_pc.c */
 
 static bool probe_input(nsfb_t *nsfb, nsfb_event_t *event, int timeout)
 {
 	(void)nsfb;
-	if (jetzt_ms() >= ende_ms) {
+	if (jetzt_ms() >= ende_ms || (ende_text != NULL && *ende_text && strstr(ns_js_konsole(), ende_text) != NULL)) {
 		event->type = NSFB_EVENT_CONTROL;
 		event->value.controlcode = NSFB_CONTROL_QUIT;
 		return true;
@@ -282,16 +351,32 @@ static bool probe_input(nsfb_t *nsfb, nsfb_event_t *event, int timeout)
 		erstes = (erstes + 1) % MAX_EREIGNISSE;
 		return true;
 	}
-	if (timeout != 0)
+	/* NS_TEST_SCHLAFEN: so lange wie am Board, wenn nichts zu tun ist */
+	if (timeout != 0 && getenv("NS_TEST_SCHLAFEN") != NULL) {
+		long bis = jetzt_ms() + (timeout < 0 ? 1000 : ns_ohne_js_schlaf(timeout));
+		while (jetzt_ms() < bis && jetzt_ms() < ende_ms)
+			kurz_warten();
+	} else if (timeout != 0) {
 		kurz_warten();
+	}
 	return false;
 }
 
 static int probe_update(nsfb_t *nsfb, nsfb_bbox_t *box)
 {
-	(void)nsfb;
 	(void)box;
 	updates++;
+	if (sichtbar_ms < 0) {
+		const uint8_t *p = mass != 4 ? (const uint8_t *)geraet.px : nsfb->ptr;
+		const int zeile = mass != 4 ? geraet.zeile : nsfb->linelen, je = mass != 4 ? 2 : 4;
+		const int b = nsfb->width * mass / 4, h = nsfb->height * mass / 4;
+		int anders = 0;
+		for (int y = 40 * mass / 4 + 2; p != NULL && y < h - 24 * mass / 4; y += 2)
+			for (int x = 0; x < b - 24; x += 2)
+				anders += memcmp(p + (size_t)y * zeile + (size_t)x * je, p + (size_t)(h - 24 * mass / 4) * zeile, (size_t)je) != 0;
+		if (anders > 400)
+			sichtbar_ms = jetzt_ms() - start_ms;
+	}
 	return 0;
 }
 
@@ -306,6 +391,11 @@ static const nsfb_surface_rtns_t probe_rtns = {
 
 /* Umgebungsvariable für die C-Laufzeit setzen (unter Windows liest getenv
  * eine eigene Kopie der Umgebung; std::env::set_var erreicht sie nicht). */
+long ns_probe_sichtbar(void)
+{
+	return sichtbar_ms;
+}
+
 int ns_probe_setenv(const char *name, const char *wert)
 {
 #ifdef _WIN32
@@ -318,14 +408,16 @@ int ns_probe_setenv(const char *name, const char *wert)
 /* Seite `url` in einem Fenster breite × hoehe laden, nach `ms` beenden;
  * js != 0 schaltet JavaScript ein (Option enable_javascript).
  * Liefert den Rückgabewert des Frontends; *aus zeigt auf das Bild
- * (XBGR8888, gehört dem Prüflauf bis zum nächsten Aufruf). */
-int ns_probe_lauf(const char *url, int breite, int hoehe, int ms, int js,
+ * (XBGR8888, bei Massstab ungleich 4 RGB565 in Gerätepunkten; gehört dem
+ * Prüflauf bis zum nächsten Aufruf). */
+int ns_probe_lauf(const char *url, int breite, int hoehe, int ms, int js, int m,
 		  const uint8_t **aus, int *b, int *h, int *zeile, int *anzahl_updates)
 {
 	static bool angemeldet;
 	char wtext[16], htext[16], jstext[32];
-	char *argv[] = { "netsurf", jstext, "-f", "probe", "-w", wtext, "-h", htext, (char *)url, NULL };
+	char *argv[] = { "netsurf", jstext, "-f", "probe", "-w", wtext, "-h", htext, "-b", m == 4 ? "32" : "16", (char *)url, NULL };
 	int r;
+	mass = m;
 	snprintf(jstext, sizeof jstext, "--enable_javascript=%d", js ? 1 : 0);
 	if (!angemeldet) {
 		/* Typ ABLE wird sonst nicht gebaut; gewählt wird über den Namen */
@@ -335,10 +427,12 @@ int ns_probe_lauf(const char *url, int breite, int hoehe, int ms, int js,
 	snprintf(wtext, sizeof wtext, "%d", breite);
 	snprintf(htext, sizeof htext, "%d", hoehe);
 	updates = 0;
+	sichtbar_ms = -1;
 	start_ms = jetzt_ms();
+	ns_transport_probe_beginnt();
 	ende_ms = start_ms + ms;
 	skript_lesen();
-	r = netsurf_fb_main(9, argv);
+	r = netsurf_fb_main(11, argv);
 	*aus = bild;
 	*b = bild_b;
 	*h = bild_h;

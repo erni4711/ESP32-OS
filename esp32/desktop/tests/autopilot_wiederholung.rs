@@ -110,3 +110,48 @@ fn abfahrt_knapp_nach_dem_punkt() {
     d.autopilot_ab(500_000);
     assert_eq!(d.autopilot_ms(), 651_482);
 }
+
+static UHR_ZUG_US: AtomicU64 = AtomicU64::new(0);
+
+/// H2: `!zug` bewegt den Finger in jedem Durchgang der Schleife weiter (nicht
+/// in Stufen) und lässt ihn am Ende los; jede neue Lage zählt als Berührung.
+#[test]
+fn zug_bewegt_den_finger_in_jedem_durchgang() {
+    use desktop::konfig::{AP_BEWEGT, MESS_WUNSCH};
+    kern::init(&kern::PC, desktop::PROGRAMME);
+    let mut d = desktop::Desktop::neu(|| UHR_ZUG_US.load(Ordering::SeqCst));
+    d.autopilot("100:!mess Probe scrollen,110:!zug 400 300 400 100 200");
+    let mut lagen = 0;
+    for ms in (90..400).step_by(10) {
+        UHR_ZUG_US.store(ms * 1000, Ordering::SeqCst);
+        let vorher = AP_BEWEGT.load(Ordering::SeqCst);
+        d.fremde_eingabe();
+        lagen += u32::from(AP_BEWEGT.load(Ordering::SeqCst) != vorher);
+        d.update(&pudding_core::input::Input::default(), 0.01);
+    }
+    // 200 ms in Schritten von 10 ms und einmal loslassen
+    assert!((19..=22).contains(&lagen), "{lagen} Lagen");
+    assert!(!d.fremde_eingabe());
+    assert_eq!(MESS_WUNSCH.lock().unwrap().as_deref(), Some("Probe scrollen"));
+}
+
+static UHR_RUNDEN_US: AtomicU64 = AtomicU64::new(0);
+
+/// `!runden anfang n`: die Befehle davor laufen noch n-mal, im selben Abstand.
+#[test]
+fn befehle_laufen_in_runden() {
+    kern::init(&kern::PC, desktop::PROGRAMME);
+    let mut d = desktop::Desktop::neu(|| UHR_RUNDEN_US.load(Ordering::SeqCst));
+    d.autopilot("50:!log davor,100:!zug 10 10 90 10 20,150:!log b,200:!runden 100 3,900:!log danach");
+    let (mut liegt, mut ab) = (false, Vec::new());
+    for ms in 0..1000 {
+        UHR_RUNDEN_US.store(ms * 1000, Ordering::SeqCst);
+        let jetzt = d.fremde_eingabe();
+        if jetzt && !liegt {
+            ab.push(ms);
+        }
+        liegt = jetzt;
+        d.update(&pudding_core::input::Input::default(), 0.001);
+    }
+    assert_eq!(ab, [101, 201, 301, 401]);
+}

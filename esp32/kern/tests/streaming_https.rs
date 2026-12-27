@@ -66,7 +66,7 @@ fn app_main() {
 }
 
 static PROGRAMS: &[ProgrammEintrag] = &[
-    ProgrammEintrag { name: "stream-test", heap_kb: 128, stapel_kb: 64, start: app_main },
+    ProgrammEintrag { name: "stream-test", heap_kb: 128, bild_kb: 0, stapel_kb: 64, start: app_main },
 ];
 
 #[test]

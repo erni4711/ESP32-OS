@@ -1,7 +1,7 @@
 //! Der ganze Ausgabeweg der Firmware am PC nachgestellt: Streifen im kleinen
 //! (internen) Puffer rendern, abwechselnd auf zwei „Kernen“, blockweise
-//! vergrößern, per PPA-Modell gedreht ins hochkant liegende Panel schreiben –
-//! das Ergebnis muss pixelgenau dem ganzen Bild entsprechen, vergrößert und
+//! vergrössern, per PPA-Modell gedreht ins hochkant liegende Panel schreiben –
+//! das Ergebnis muss pixelgenau dem ganzen Bild entsprechen, vergrössert und
 //! gedreht.
 
 use pudding_core::app::{App, MAX_MESH_VERTICES};
@@ -29,7 +29,7 @@ fn app(hires: bool, flip: bool) -> App {
     app
 }
 
-/// Referenz: ganzes Bild rendern, dann in einem Stück vergrößern und drehen.
+/// Referenz: ganzes Bild rendern, dann in einem Stück vergrössern und drehen.
 fn reference(app: &mut App) -> Vec<u16> {
     let (w, h) = app.render_size();
     let (mut c, mut d) = (vec![0u16; w * h], vec![0u16; w * h]);
@@ -42,13 +42,13 @@ fn reference(app: &mut App) -> Vec<u16> {
 }
 
 /// Wie die Firmware: Streifen k auf Kern k % 2, Farbe/Tiefe in kleinen
-/// Puffern; `nearest`: CPU vergrößert blockweise, PPA dreht nur.
+/// Puffern; `nearest`: CPU vergrössert blockweise, PPA dreht nur.
 fn pipeline(app: &mut App, nearest: bool) -> Vec<u16> {
     let (w, h) = app.render_size();
     app.begin_frame(w, h);
     let l = Layout::new(w, h, PANEL_W, PANEL_H, app.settings().flip);
     let mut panel = vec![0u16; PANEL_W * PANEL_H];
-    /// Arbeitsspeicher, Farbe, Tiefe, vergrößerter Block – je „Kern“.
+    /// Arbeitsspeicher, Farbe, Tiefe, vergrösserter Block – je „Kern“.
     type Core = (Scratch, Vec<u16>, Vec<u16>, Vec<u16>);
     let mut cores: Vec<Core> = (0..2)
         .map(|_| (Scratch::with_capacity(MAX_MESH_VERTICES), vec![0; STRIP_PX], vec![0; STRIP_PX], vec![0; CHUNK_PX]))
@@ -66,7 +66,7 @@ fn pipeline(app: &mut App, nearest: bool) -> Vec<u16> {
                 let c = l.cpu_scale();
                 upscale_nearest(&color[(r0 - y0) * w..], w, r1 - r0, c, chunk);
                 let (ox, oy) = l.block_offset(r0, r1);
-                ppa_model(chunk, w * c, (r1 - r0) * c, l.ppa_scale16(), l.flip, &mut panel, PANEL_W, ox, oy);
+                ppa_model(chunk, w * c, (r1 - r0) * c, l.ppa_scale16().0, l.flip, &mut panel, PANEL_W, ox, oy);
                 r0 = r1;
             }
         } else {
@@ -111,7 +111,7 @@ fn native_lcd_x_nearest_strips_match_full_frame() {
                 let scale = l.cpu_scale();
                 upscale_nearest(&frame[r0 * w..], w, r1 - r0, scale, &mut chunk);
                 let (ox, oy) = l.block_offset(r0, r1);
-                ppa_model(&chunk, w * scale, (r1 - r0) * scale, l.ppa_scale16(), flip, &mut panel, h, ox, oy);
+                ppa_model(&chunk, w * scale, (r1 - r0) * scale, l.ppa_scale16().0, flip, &mut panel, h, ox, oy);
                 r0 = r1;
             }
         }

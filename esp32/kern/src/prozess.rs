@@ -17,9 +17,24 @@ pub struct ProgrammEintrag {
     pub name: &'static str,
     /// Heap des Programms in KB.
     pub heap_kb: usize,
+    /// So viel davon sind Bilder in Bildschirmpunkten (gerechnet im Massstab
+    /// 1); auf einem feineren Display wächst dieser Teil mit
+    /// ([`ProgrammEintrag::heap`]).
+    pub bild_kb: usize,
     /// Stapel des Hauptfadens in KB.
     pub stapel_kb: usize,
     pub start: fn(),
+}
+
+impl ProgrammEintrag {
+    /// Heap in KB auf diesem Display. Ein grosses Programm bekommt am Guition
+    /// 2 MB mehr: Dort blieben neben dem Browser 3 MB ungenutzt, während er
+    /// Bilder wegliess.
+    pub fn heap(&self) -> usize {
+        let v = crate::mass::display().viertel() as usize;
+        let mehr = if self.heap_kb >= ELASTISCH_AB_KB && crate::bereichspool::reichlich() { 2048 } else { 0 };
+        self.heap_kb + mehr + self.bild_kb * (v * v - 16) / 16
+    }
 }
 
 /// Warum ein Programm endete.
@@ -63,6 +78,9 @@ pub struct Faden {
     start: Cell<Option<Start>>,
     /// Z95: womit der Faden gerade in sein Fenster zeichnet.
     pub(crate) pinsel: RefCell<Option<crate::pinsel::Pinsel>>,
+    pub(crate) bemalt: crate::pinsel::Bemalt,
+    /// Er rechnet mit dem freien Platz im Heap ([`crate::heap::Heap::halten`]).
+    pub(crate) haelt_heap: Cell<bool>,
     /// Das Programm soll enden (gesetzt, wenn `soll_enden` des Prozesses
     /// gesetzt wird): `pruefe_ende` liest das ohne Kernsperre – sie läuft
     /// bei jeder Systemfunktion, auch bei jedem malloc/free (68.12/68.13),
@@ -103,7 +121,6 @@ struct Prozess {
     name: &'static str,
     anzeige_name: Option<String>,
     basis: *mut u8,
-    laenge: usize,
     heap: *const Heap,
     heap_vorgabe: usize,
     stapel_vorgabe: usize,
@@ -125,6 +142,19 @@ struct Prozess {
 
 // SAFETY: Zeiger werden nur unter der Prozesstabellen-Sperre benutzt.
 unsafe impl Send for Prozess {}
+
+impl Prozess {
+    fn heap(&self) -> &Heap {
+        // SAFETY: Er lebt, bis der Aufräumer den Bereich zurückgibt, und der
+        // nimmt den Prozess vorher aus der Tabelle.
+        unsafe { &*self.heap }
+    }
+
+    /// Länge des Bereichs, wie er jetzt ist ([`heap_abgeben`]).
+    fn laenge(&self) -> usize {
+        self.heap().ende() - self.basis as usize
+    }
+}
 
 struct FadenEintrag {
     tid: u32,
@@ -161,6 +191,29 @@ pub struct ProzessInfo {
 }
 
 impl ProzessInfo {
+    /// Create an empty process-info record for callers that assemble their own
+    /// diagnostics. The display name remains kernel-controlled.
+    pub fn neu(pid: u32, name: &'static str) -> Self {
+        Self {
+            pid,
+            name,
+            anzeige_name: None,
+            faeden: 0,
+            heap_belegt: 0,
+            heap_spitze: 0,
+            heap_groesse: 0,
+            heap_vorgabe: 0,
+            stapel_vorgabe: 0,
+            stapel_groesse: 0,
+            stapel_spitze: None,
+            abbild_groesse: 0,
+            bildpuffer_groesse: 0,
+            fenster_groesse: 0,
+            not_belegt: 0,
+            endet: false,
+        }
+    }
+
     /// Für die Anzeige: bei nativen Apps der Dateiname, sonst der Programmname.
     pub fn anzeigename(&self) -> &str {
         self.anzeige_name.as_deref().unwrap_or(self.name)
@@ -184,6 +237,9 @@ impl ProzessInfo {
     }
 }
 
+/// Von so vielen beendeten Programmen steht noch da, wie sie endeten.
+const PROTOKOLL: usize = 256;
+
 struct Kern {
     pl: &'static Plattform,
     programme: Mutex<&'static [ProgrammEintrag]>,
@@ -194,7 +250,7 @@ struct Kern {
     gemeldet: AtomicU32,
     /// Bereiche beendeter Programme, frei beim nächsten Aufräumen (ein
     /// gleichzeitiges Freigeben kann ihren Heap-Kopf noch kurz lesen).
-    frei_spaeter: Mutex<Vec<(usize, usize)>>,
+    frei_spaeter: Mutex<Vec<(usize, usize, bool)>>,
     naechste_pid: AtomicU32,
 }
 
@@ -214,9 +270,11 @@ pub(crate) fn intern_frei() -> usize {
 }
 
 /// Grösster freier Block für das System: in seinem Heap oder (Z119) im Pool
-/// der Programme, in den grosse Blöcke ausweichen.
+/// der Programme, in den grosse Blöcke ausweichen. Dort hat ein Block keinen
+/// Kopf, für den [`crate::grafik::Puffer`] 1 KB dazurechnet: Ein Fenster passt
+/// genau in die Lücke des alten.
 pub fn system_frei() -> usize {
-    KERN.get().map_or(usize::MAX, |k| (k.pl.system_frei)().max(crate::bereichspool::stand().map_or(0, |s| s.1)))
+    KERN.get().map_or(usize::MAX, |k| (k.pl.system_frei)().max(crate::bereichspool::stand().map_or(0, |s| s.1 + 1024)))
 }
 
 /// Gesamter freier Platz für das System (alle Blöcke); der Pool zählt mit,
@@ -226,9 +284,15 @@ pub(crate) fn system_frei_gesamt() -> usize {
     system_heap_frei().saturating_add(pool)
 }
 
+/// Obergrenze für einen Fensterpuffer des eigenen Programms (Wert für
+/// [`crate::grafik::Puffer::versuche`]).
+pub(crate) fn fenster_frei() -> usize {
+    crate::grafik::fenster_grenze(eigener_ist_dienst(), system_frei(), system_frei_gesamt())
+}
+
 /// Freier Platz im eigenen Heap des Systems, ohne den Pool: Dort liegen alle
 /// kleinen Belegungen.
-fn system_heap_frei() -> usize {
+pub(crate) fn system_heap_frei() -> usize {
     KERN.get().map_or(usize::MAX, |k| (k.pl.system_frei_gesamt)())
 }
 
@@ -427,7 +491,9 @@ pub fn init(pl: &'static Plattform, programme: &'static [ProgrammEintrag]) {
             pl,
             programme: Mutex::new(programme),
             prozesse: Mutex::new(Vec::new()),
-            protokoll: Mutex::new(Vec::new()),
+            // (gleich ganz: Am PC sind das 12 KB. Wüchse sie später, landete
+            // sie bei knappem Heap für immer mitten im Pool)
+            protokoll: Mutex::new(Vec::with_capacity(PROTOKOLL)),
             protokoll_nr: AtomicU32::new(0),
             gemeldet: AtomicU32::new(0),
             frei_spaeter: Mutex::new(Vec::new()),
@@ -469,16 +535,32 @@ pub fn init(pl: &'static Plattform, programme: &'static [ProgrammEintrag]) {
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
     }
-    std::thread::Builder::new()
-        .name("aufraeumer".into())
-        .stack_size(if cfg!(target_os = "espidf") { 12 * 1024 } else { 256 * 1024 })
-        .spawn(|| {
-            loop {
-                aufraeumen();
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-        })
-        .expect("Aufräum-Thread");
+    let da = hilfsfaden(c"aufraeumer", if cfg!(target_os = "espidf") { 12 * 1024 } else { 256 * 1024 }, || {
+        loop {
+            aufraeumen();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
+    assert!(da, "Aufräum-Thread");
+}
+
+/// Startet einen Faden (Name, Stapel, Arbeit); false, wenn es nicht ging.
+pub type FadenStart = fn(&'static core::ffi::CStr, usize, Box<dyn FnOnce() + Send>) -> bool;
+
+/// Plattform: Fäden, deren Stapel nicht schnell sein muss (Board: PSRAM statt
+/// des knappen internen Speichers). Vor [`crate::init`] setzen.
+static HILFSFADEN: OnceLock<FadenStart> = OnceLock::new();
+
+pub fn hilfsfaden_setzen(f: FadenStart) {
+    let _ = HILFSFADEN.set(f);
+}
+
+/// Faden des Systems für etwas, das im Hintergrund wartet oder sucht.
+pub fn hilfsfaden(name: &'static core::ffi::CStr, stapel: usize, f: impl FnOnce() + Send + 'static) -> bool {
+    match HILFSFADEN.get() {
+        Some(start) => start(name, stapel, Box::new(f)),
+        None => std::thread::Builder::new().name(name.to_string_lossy().into()).stack_size(stapel).spawn(f).is_ok(),
+    }
 }
 
 /// Programmtabelle.
@@ -497,6 +579,24 @@ pub fn starte_name(name: &str) -> Result<u32, StartFehler> {
     starte(e)
 }
 
+/// So viel muss am Stück frei bleiben, wenn ein Programm startet: Eines mit
+/// grossem Heap füllt meist den Schirm. Sein Heap wird lieber kleiner, als
+/// dass sein Fenster keinen Platz mehr hat (Waveshare 25.12.: Bildbetrachter
+/// mit 8 MB, für das Fenster von 1,6 MB blieb kein Block). Genau so viel, wie
+/// [`crate::grafik::Puffer`] verlangt: Mit 32 KB mehr startete der Browser
+/// nicht, weil der Block 1824 statt 1832 KB hatte.
+///
+/// Gemessen wie beim Anlegen des Fensters ([`fenster_frei`]): Prüfte der
+/// Start nur den grössten Block, startete der Browser neben der Musik und
+/// endete gleich darauf mit „Speicher voll“ (25.12., Waveshare).
+fn fenster_passt(e: &ProgrammEintrag) -> bool {
+    if e.heap() < ELASTISCH_AB_KB {
+        return system_frei() >= START_RESERVE;
+    }
+    let fenster = crate::mass::display().anzahl(640, crate::fenster::hoehe() as usize).unwrap_or(0) * 2;
+    crate::grafik::fenster_grenze(false, system_frei(), system_frei_gesamt()) >= START_RESERVE.max(fenster + 1024) + crate::grafik::RESERVE
+}
+
 /// Startet ein Programm: eigener Bereich + Heap, Hauptfaden.
 pub fn starte(e: &'static ProgrammEintrag) -> Result<u32, StartFehler> {
     starte_mit(e, "")
@@ -509,7 +609,7 @@ pub fn starte(e: &'static ProgrammEintrag) -> Result<u32, StartFehler> {
 /// bis 1 s erneut versuchen – sonst scheiterte z. B. der PDF-Betrachter
 /// (8 MB) direkt nach dem Schliessen des Musikplayers.
 pub fn starte_mit(e: &'static ProgrammEintrag, argumente: &str) -> Result<u32, StartFehler> {
-    starte_mit_groessen(e, argumente, e.heap_kb, e.stapel_kb, true)
+    starte_mit_groessen(e, argumente, e.heap(), e.stapel_kb, true)
 }
 
 /// Start using validated EApp reservations, without substituting its runner.
@@ -522,20 +622,49 @@ pub fn starte_mit_reservierung(
 fn starte_mit_groessen(
     e: &'static ProgrammEintrag, argumente: &str, heap_kb: usize, stapel_kb: usize, elastisch: bool,
 ) -> Result<u32, StartFehler> {
-    // M8: unter der Start-Reserve einmal aufräumen und erneut prüfen – nicht
-    // 20-mal wiederholen (Review 27.11.: ~1 s blockiert, 21 Protokollzeilen)
-    if !e.name.starts_with('@') && start_zu_knapp() {
+    if !e.name.starts_with('@') {
+        start_merken();
+    }
+    if !e.name.starts_with('@') && LUECKEN.swap(false, Ordering::Relaxed) {
+        // (höchstens so oft: Der Desktop zeichnet vielleicht gerade nach)
+        let _ = (0..100).all(|_| crate::glas::speicher_schaffen() || crate::ablegen::beiseite());
+    }
+    // M8: unter der Start-Reserve aufräumen und erneut prüfen; bis 1 s lang,
+    // aber nur, wenn gleich noch etwas frei wird (Review 27.11.: sonst
+    // blockierte das umsonst)
+    let mut i = 0;
+    while !e.name.starts_with('@') && start_zu_knapp() {
         aufraeumen();
+        while system_frei() < START_RESERVE && heap_abgeben(START_RESERVE) {}
         // fertiges Glas und Symbole sind nur Zwischenspeicher (zusammen über
         // 1 MB)
         while start_zu_knapp() && crate::glas::speicher_schaffen() {}
-        if start_zu_knapp() {
+        if !start_zu_knapp() {
+            break;
+        }
+        if i == 20 || !aufraeumen_ausstehend() {
             crate::sys::debug_text(&format!("Start {}: System-Heap unter {} KB – kein Start", e.name, START_RESERVE / 1024));
             return Err(StartFehler::KeinSpeicher);
         }
+        i += 1;
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    if !e.name.starts_with('@') && e.heap() < ELASTISCH_AB_KB {
+        crate::ablegen::oben_platz(bereich_laenge(heap_kb, stapel_kb));
+    }
+    crate::ablegen::geduld_haben();
     for i in 0..=20 {
-        match starte_mit_einmal(e, argumente, heap_kb, stapel_kb) {
+        if !e.name.starts_with('@') {
+            start_merken();
+        }
+        let mut r = starte_mit_einmal(e, argumente, heap_kb, stapel_kb);
+        // Ein kleines Programm bekommt gleich, was ein grosses nicht benutzt:
+        // Das kostet nichts, Warten und Räumen schon
+        while elastisch && r == Err(StartFehler::KeinSpeicher) && e.heap() < ELASTISCH_AB_KB && !aufraeumen_ausstehend() && heap_abgeben(bereich_laenge(e.heap(), e.stapel_kb) + START_RESERVE) {
+            r = starte_mit_einmal(e, argumente, e.heap(), e.stapel_kb);
+        }
+        match r {
+
             Err(StartFehler::KeinSpeicher) => aufraeumen(),
             r => return r,
         }
@@ -555,10 +684,28 @@ fn starte_mit_groessen(
                 Err(StartFehler::KeinSpeicher) => {}
                 r => return r,
             }
-            return if elastisch {
-                starte_kleiner(e, argumente).unwrap_or(Err(StartFehler::KeinSpeicher))
-            } else {
-                Err(StartFehler::KeinSpeicher)
+            if !elastisch {
+                return Err(StartFehler::KeinSpeicher);
+            }
+            // Ehe es weniger als genug bekommt, werden auch die Bilder der
+            // anderen Programme klein
+            let kleinster = e.heap() * 2 / 3;
+            loop {
+                match starte_bis(e, argumente, kleinster.max(GENUG_KB)) {
+                    Err(StartFehler::KeinSpeicher) if crate::ablegen::ablegen(true) || crate::ablegen::gleich_frei() => {}
+                    Err(StartFehler::KeinSpeicher) => break,
+                    r => return r,
+                }
+            }
+            // Und ehe es gar nicht startet, genügt die Hälfte: Neben dem
+            // Bereich muss auch sein Fenster am Stück Platz haben (Waveshare
+            // 26.12., neben drei Programmen: 9,3 MB frei, und dem Browser
+            // fehlten dafür 60 KB). Später nimmt es sich, was frei wird
+            return loop {
+                match starte_bis(e, argumente, e.heap() / 2) {
+                    Err(StartFehler::KeinSpeicher) if crate::ablegen::wegwerfen() => {}
+                    r => break r,
+                }
             };
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -566,41 +713,156 @@ fn starte_mit_groessen(
     Err(StartFehler::KeinSpeicher)
 }
 
-/// Wartet ein beendetes oder endendes Programm noch aufs Aufräumen (sein
-/// Bereich ist dann noch belegt)?
-fn aufraeumen_ausstehend() -> bool {
-    kern_abschnitt(|| sperre(&kern().prozesse).iter().any(|p| p.soll_enden || (p.faeden == 0 && !p.startet) || p.faeden_liste.iter().any(|f| f.beendet)))
+/// Wie [`starte_mit_einmal`]; fehlt der Speicher, weichen die
+/// Zwischenspeicher (Bild des Startmenüs, Symbole, fertiges Glas) einer nach
+/// dem anderen, bis Bereich und Fenster passen; das Bild des Schreibtischs
+/// wird klein ([`crate::ablegen`]). Ist genug frei, nur nicht am Stück, rücken
+/// zuerst die übrigen Bilder beiseite. Sie liegen im Heap des
+/// Systems oder im Pool und stehen beidem im Weg (Waveshare 25.12.: neben dem
+/// Desktop startete der Browser nie, weil nur für den Bereich geräumt wurde
+/// und nicht für das Fenster). Zuletzt geben andere grosse Programme ab, was
+/// sie nicht benutzen.
+fn starte_mit_raeumen(e: &'static ProgrammEintrag, argumente: &str, heap_kb: usize) -> Result<u32, StartFehler> {
+    start_merken();
+    let laenge = bereich_laenge(heap_kb, e.stapel_kb);
+    let ruecken = crate::ablegen::beiseite;
+    let zerteilt = || crate::bereichspool::stand().is_some_and(|s| s.0 >= laenge && s.1 < laenge);
+    loop {
+        match starte_mit_einmal(e, argumente, heap_kb, e.stapel_kb) {
+            // Umsonst räumen kostet nur Zeit beim nächsten Zeichnen: nicht,
+            // wenn der Bereich auch in einen leeren Pool nicht passte
+            Err(StartFehler::KeinSpeicher) if crate::bereichspool::stand().is_none_or(|s| s.0 + s.2 >= laenge) && (zerteilt() && ruecken() || crate::glas::speicher_schaffen() || ruecken()) => {}
+            Err(StartFehler::KeinSpeicher) if heap_abgeben(laenge) || zerteilt() && crate::ablegen::gleich_frei() => {}
+            r => return r,
+        }
+    }
 }
+
+/// Bis dahin (Hundertstel) gehört der freie Platz einem Programm, das startet.
+static START_BIS: AtomicU32 = AtomicU32::new(0);
+
+/// So lange nach dem letzten Versuch: Das Fenster legt es erst danach an.
+const START_FRIST: u32 = 50;
+
+fn start_merken() {
+    START_BIS.store(crate::sys::zeitzaehler().wrapping_add(START_FRIST), Ordering::Relaxed);
+}
+
+/// Startet gerade ein Programm? Dann baut niemand Zwischenspeicher auf: Der
+/// Start gibt sie frei, um Platz am Stück zu bekommen, und fände ihn nie,
+/// solange sie die Taskleiste in Ruhe gleich wieder füllt (Waveshare 26.12.:
+/// „Bilder“ öffnete nach Malen in 4,2 statt 0,5 s, der Browser neben drei
+/// Programmen gar nicht). Eine Frist statt eines Zählers: Wer startet, kann
+/// selbst mittendrin enden.
+pub fn start_laeuft() -> bool {
+    let rest = START_BIS.load(Ordering::Relaxed).wrapping_sub(crate::sys::zeitzaehler());
+    rest != 0 && rest <= START_FRIST
+}
+
+/// Wartet ein beendetes oder endendes Programm noch aufs Aufräumen (sein
+/// Bereich ist dann noch belegt), oder gibt ein anderes gleich vielleicht etwas
+/// ab ([`Heap::halten`])?
+fn aufraeumen_ausstehend() -> bool {
+    let ich = eigene_pid();
+    kern_abschnitt(|| {
+        let bald = |p: &Prozess| p.soll_enden || (p.faeden == 0 && !p.startet) || p.faeden_liste.iter().any(|f| f.beendet) || p.heap().gehalten() && Some(p.pid) != ich;
+        sperre(&kern().prozesse).iter().any(bald)
+    })
+}
+
+/// Fehlt im Pool Platz, gibt ein grosses Programm am Ende seines Bereichs ab,
+/// was es nicht benutzt ([`Heap::abgeben`]): das, hinter dem danach am meisten
+/// am Stück frei ist. So viel, dass dort `n` Byte Platz haben, mindestens
+/// [`ABGEBEN_SCHRITT`] – wer noch mehr braucht, ruft wieder. false: Keines hat
+/// etwas übrig, oder es reichte doch nicht für `n`.
+///
+/// Waveshare 25.12.: Neben Uhr, Wetter, Notizen und dem Browser startete kein
+/// Programm mehr. Der hielt 9 MB und benutzte davon 2,6.
+///
+/// Nicht aus dem Allokator zu rufen: nimmt die Sperre der Prozesse, darunter
+/// die eines Heaps und darunter die des Pools (überall in dieser Folge).
+#[cfg_attr(target_os = "espidf", optimize(size))]
+pub(crate) fn heap_abgeben(n: usize) -> bool {
+    heap_abgeben_von(n, false)
+}
+
+/// Wie [`heap_abgeben`]; `nebenbei`: nur, was gerade niemand gleich braucht.
+#[cfg_attr(target_os = "espidf", optimize(size))]
+pub(crate) fn heap_abgeben_von(n: usize, nebenbei: bool) -> bool {
+    kern_abschnitt(|| {
+        let Some((_, groesstes, _)) = crate::bereichspool::stand() else { return false };
+        let l = sperre(&kern().prozesse);
+        let platz = |p: &Prozess| {
+            let (uebrig, danach) = (p.heap().entbehrlich(), crate::bereichspool::dahinter(p.heap().ende()).0);
+            (uebrig > 0).then_some((uebrig + danach, danach))
+        };
+        let bester = l.iter().filter(|p| !p.name.starts_with('@') && !(nebenbei && p.heap().arbeitet(false))).filter_map(|p| Some((platz(p)?, p))).max_by_key(|x| x.0.0);
+        let Some(((_, danach), p)) = bester.filter(|b| groesstes >= n || b.0.0 >= n) else { return false };
+        let fehlt = if groesstes < n { n - danach.min(n) } else { 0 };
+        let weg = p.heap().abgeben(fehlt.max(ABGEBEN_SCHRITT));
+        let (name, noch) = (p.name, p.heap().groesse());
+        drop(l);
+        if weg > 0 {
+            crate::sys::debug_text(&format!("Speicher: {name} gibt {} KB ab, behält {} KB", weg / 1024, noch / 1024));
+        }
+        weg > 0
+    })
+}
+
+/// So viel könnten grosse Programme nebenbei abgeben, ausser dem vordersten
+/// (`vorn`), und so viel hat dieses selbst schon abgegeben.
+#[cfg_attr(target_os = "espidf", optimize(size))]
+pub(crate) fn abgebbar(vorn: u32) -> (usize, usize) {
+    kern_abschnitt(|| {
+        let l = sperre(&kern().prozesse);
+        let mehr = l.iter().filter(|p| p.pid != vorn && !p.name.starts_with('@') && !p.heap().arbeitet(false)).map(|p| p.heap().entbehrlich()).sum();
+        (mehr, l.iter().find(|p| p.pid == vorn).map_or(0, |p| p.heap().voll() - p.heap().groesse()))
+    })
+}
+
+/// Kommt das Programm `pid` auch mit weniger Heap aus ([`ELASTISCH_AB_KB`])?
+pub(crate) fn ist_elastisch(pid: u32) -> bool {
+    kern_abschnitt(|| sperre(&kern().prozesse).iter().any(|p| p.pid == pid && p.heap().voll() >= ELASTISCH_AB_KB * 1024))
+}
+
+/// Ein Programm ist zu Ende; gepackte Bilder können zurück, sobald kein
+/// anderes mehr startet.
+static WIEDER_PLATZ: AtomicBool = AtomicBool::new(false);
+
+/// Ein Programm, das Platz abgegeben hatte, ist zu Ende. Dort liegen nun Bilder
+/// und fertiges Glas mitten im Pool: vor dem nächsten Start weg damit oder nach
+/// oben. Sonst legt es sich davor, und dem nächsten grossen fehlt der Platz.
+static LUECKEN: AtomicBool = AtomicBool::new(false);
+
+/// So viel gibt ein Programm mindestens ab, wenn es etwas übrig hat.
+const ABGEBEN_SCHRITT: usize = 256 * 1024;
 
 /// Ab dieser Heap-Grösse (KB) darf ein Programm mit kleinerem Heap starten.
 pub const ELASTISCH_AB_KB: usize = 4096;
 /// Schrittweite (KB) beim Verkleinern.
 const ELASTISCH_SCHRITT_KB: usize = 256;
 
-/// Grosses Programm (Heap ab [`ELASTISCH_AB_KB`]) mit dem grössten Heap
-/// starten, der noch passt – höchstens 1/3 kleiner als vorgesehen. Solche
-/// Programme richten sich nach dem freien Platz (Browser: Cache und
-/// JavaScript, Bild- und PDF-Betrachter: Bildgrösse) und melden, was nicht
-/// mehr passt. None: auch der kleinste Heap passt nicht (oder kein grosses
-/// Programm).
-fn starte_kleiner(e: &'static ProgrammEintrag, argumente: &str) -> Option<Result<u32, StartFehler>> {
-    if e.heap_kb < ELASTISCH_AB_KB {
-        return None;
-    }
-    let min = e.heap_kb * 2 / 3;
-    let mut kb = e.heap_kb - ELASTISCH_SCHRITT_KB;
-    while kb >= min {
-        match starte_mit_einmal(e, argumente, kb, e.stapel_kb) {
-            Err(StartFehler::KeinSpeicher) => kb -= ELASTISCH_SCHRITT_KB,
+/// Damit kommt jedes Programm gut aus (KB).
+const GENUG_KB: usize = 8192;
+
+/// Programm starten; ein grosses (Heap ab [`ELASTISCH_AB_KB`]) mit dem
+/// grössten Heap ab `kleinster` KB, der noch passt. Solche Programme richten
+/// sich nach dem freien Platz (Browser: Cache und JavaScript, Bild- und
+/// PDF-Betrachter: Bildgrösse) und melden, was nicht mehr passt.
+#[cfg_attr(target_os = "espidf", optimize(size))]
+fn starte_bis(e: &'static ProgrammEintrag, argumente: &str, kleinster: usize) -> Result<u32, StartFehler> {
+    let mut kb = e.heap();
+    loop {
+        match starte_mit_raeumen(e, argumente, kb) {
+            Err(StartFehler::KeinSpeicher) if e.heap() >= ELASTISCH_AB_KB && kb >= kleinster + ELASTISCH_SCHRITT_KB => kb -= ELASTISCH_SCHRITT_KB,
             r => {
-                if r.is_ok() {
-                    crate::sys::debug_text(&format!("Start {}: kein Block für {} KB Heap – startet mit {} KB", e.name, e.heap_kb, kb));
+                if r.is_ok() && kb < e.heap() {
+                    crate::sys::debug_text(&format!("Start {}: kein Block für {} KB Heap – startet mit {} KB", e.name, e.heap(), kb));
                 }
-                return Some(r);
+                return r;
             }
         }
     }
-    None
 }
 
 /// M8 (Dauertest 26.11.): unter so viel freiem System-Heap startet kein
@@ -615,7 +877,7 @@ const HEAP_RESERVE: usize = 256 * 1024;
 
 /// Bereich, den ein Programm mit `heap_kb` Heap braucht.
 fn bereich_laenge(heap_kb: usize, stapel_kb: usize) -> usize {
-    (heap_kb + stapel_kb) * 1024 + MIN_BEREICH + 4096
+    ((heap_kb + stapel_kb) * 1024 + MIN_BEREICH + 4096).next_multiple_of(crate::bereichspool::AUSRICHTUNG)
 }
 
 fn starte_mit_einmal(
@@ -630,14 +892,14 @@ fn starte_mit_heapmodus(
     kern_abschnitt(|| {
         let k = kern();
         let arena_kb = if global_heap { 0 } else { heap_kb + stapel_kb };
-        let laenge = arena_kb * 1024 + MIN_BEREICH + 4096;
+        let laenge = bereich_laenge(arena_kb, 0);
         let basis = (k.pl.bereich_holen)(laenge);
         if basis.is_null() {
             return Err(StartFehler::KeinSpeicher);
         }
         // Z119: `system_frei` zählte den Block mit, den das Programm eben
         // bekam – ohne ihn muss noch ein Fenster Platz haben
-        if !e.name.starts_with('@') && start_zu_knapp() {
+        if !e.name.starts_with('@') && (start_zu_knapp() || !fenster_passt(e)) {
             (k.pl.bereich_frei)(basis, laenge);
             return Err(StartFehler::KeinSpeicher);
         }
@@ -653,7 +915,6 @@ fn starte_mit_heapmodus(
             name: e.name,
             anzeige_name: crate::native::anzeigename(e, argumente).map(str::to_owned),
             basis,
-            laenge,
             heap,
             heap_vorgabe: heap_kb * 1024,
             stapel_vorgabe: stapel_kb * 1024,
@@ -674,7 +935,7 @@ fn starte_mit_heapmodus(
             if let Some(i) = l.iter().position(|p| p.pid == pid) {
                 let p = l.remove(i);
                 region_austragen(p.heap);
-                (k.pl.bereich_frei)(p.basis, p.laenge);
+                (k.pl.bereich_frei)(p.basis, p.laenge());
             }
             return Err(StartFehler::TaskFehler);
         }
@@ -752,6 +1013,7 @@ pub unsafe fn stapel_frei(heap: &Heap, pointer: *mut u8) -> bool {
     unsafe { heap.free(pointer) }
 }
 
+#[cfg_attr(target_os = "espidf", optimize(size))]
 fn starte_faden_fuer(pid: u32, tid: Option<u32>, name: &str, stapel_kb: usize, start: Start) -> Option<u32> {
     let k = kern();
     let tid = tid.unwrap_or_else(|| k.naechste_pid.fetch_add(1, Ordering::Relaxed));
@@ -782,6 +1044,8 @@ fn starte_faden_fuer(pid: u32, tid: Option<u32>, name: &str, stapel_kb: usize, s
         panik: RefCell::new(None),
         start: Cell::new(Some(start)),
         pinsel: RefCell::new(None),
+        bemalt: Default::default(),
+        haelt_heap: Cell::new(false),
         ende_flag: AtomicBool::new(false),
         pruef_zaehler: Cell::new(0),
         bibliothek: Cell::new(0),
@@ -906,7 +1170,19 @@ pub fn beende_selbst(grund: Ende) -> ! {
 /// Wird von jeder Systemfunktion eines Programms aufgerufen: beendet den
 /// Faden, wenn das Programm beendet werden soll oder sein Heap voll ist.
 pub fn pruefe_ende() {
+    faden_pruefen(faden());
+}
+
+/// Wie [`pruefe_ende`], dazu der Heap des laufenden Programms (für jedes
+/// malloc und free: nur einmal nach dem Faden fragen).
+pub(crate) fn heap_geprueft() -> Option<&'static Heap> {
     let fd = faden();
+    faden_pruefen(fd);
+    // SAFETY: eigener Faden; Heap lebt, solange der Faden läuft.
+    (!fd.is_null()).then(|| unsafe { &*(*fd).heap })
+}
+
+fn faden_pruefen(fd: *mut Faden) {
     if fd.is_null() {
         return;
     }
@@ -1017,6 +1293,7 @@ unsafe fn frei_anhaltbar(kontext: usize) -> bool {
 /// und Dateien werden gleich danach entfernt; Task, Stapel, Kontext, Heap
 /// und Sockets gibt [`aufraeumen`] frei (räumt auch die Fenster ab, falls
 /// der Aufrufer selbst vorher endet).
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn zwangsbeenden(pid: u32, warte_ms: u32) -> Zwang {
     if eigene_pid() == Some(pid) {
         beende_selbst(Ende::Beendet);
@@ -1313,10 +1590,29 @@ pub fn neue_abstuerze() -> Vec<(String, Ende)> {
     }))
 }
 
+/// Was nach dem Ende eines Programms noch zu tun ist, je Aufgabe ein Eintrag;
+/// 0: gerade für keines.
+static NACH_ENDE: Mutex<Vec<(u32, fn())>> = Mutex::new(Vec::new());
+
+/// `f` rufen, wenn das eigene Programm zu Ende ist, auch wenn es beendet wird
+/// oder sein Speicher voll ist: für das, was ausserhalb von ihm weiterliefe.
+/// `f` hält sich kurz und ruft nichts vom Kern.
+pub fn nach_ende(f: fn()) {
+    let Some(pid) = eigene_pid() else { return };
+    kern_abschnitt(|| {
+        let mut l = sperre(&NACH_ENDE);
+        match l.iter_mut().find(|e| core::ptr::fn_addr_eq(e.1, f)) {
+            Some(e) => e.0 = pid,
+            None => l.push((pid, f)),
+        }
+    });
+}
+
 /// Räumt ab: beendete Fäden einzeln (Stapel und Task-Kopf frei, auch
 /// solange das Programm weiterläuft), beendete Programme ganz (Bereich wird
 /// erst beim nächsten Durchlauf freigegeben). Läuft periodisch im
 /// Aufräum-Thread.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn aufraeumen() {
     kern_abschnitt(|| {
         crate::native_websocket::retry_cleanup();
@@ -1343,6 +1639,12 @@ pub fn aufraeumen() {
             while i < l.len() {
                 let p = &l[i];
                 if p.faeden == 0 && !p.startet && p.faeden_liste.is_empty() {
+                    // (vor dem Austragen: Danach darf es neu starten)
+                    let pid = p.pid;
+                    for e in sperre(&NACH_ENDE).iter_mut().filter(|e| e.0 == pid) {
+                        e.0 = 0;
+                        (e.1)();
+                    }
                     fertig.push(l.remove(i));
                 } else {
                     i += 1;
@@ -1398,19 +1700,30 @@ pub fn aufraeumen() {
                 crate::sys::debug_text(&format!("System-Heap: {} endete, seit seinem Start {:+} KB", p.name, zuwachs / 1024));
             }
             not_freigeben(p.pid);
-            neu_frei.push((p.basis as usize, p.laenge));
+            neu_frei.push((p.basis as usize, p.laenge(), p.heap().geschrumpft()));
             let mut prot = sperre(&k.protokoll);
-            if prot.len() >= 256 {
+            if prot.len() >= PROTOKOLL {
                 prot.remove(0);
             }
             prot.push((p.pid, p.anzeige_name.take().unwrap_or_else(|| p.name.to_owned()), p.ende.unwrap_or(Ende::Normal)));
             k.protokoll_nr.fetch_add(1, Ordering::AcqRel);
             drop(prot);
         }
-        for (b, n) in alt_frei {
+        // (ein Bild lang kann die Ausgabe noch daraus lesen)
+        let (noch, alt_frei): (Vec<_>, Vec<_>) = alt_frei.into_iter().partition(|&(b, n, _)| crate::alloc::geliehen(b, n));
+        neu_frei.extend(noch);
+        let wieder_platz = !alt_frei.is_empty();
+        for (b, n, abgegeben) in alt_frei {
             (k.pl.bereich_frei)(b as *mut u8, n);
+            LUECKEN.fetch_or(abgegeben, Ordering::Relaxed);
         }
         sperre(&k.frei_spaeter).extend(neu_frei);
+        if wieder_platz {
+            WIEDER_PLATZ.store(true, Ordering::Relaxed);
+        }
+        if !start_laeuft() && WIEDER_PLATZ.swap(false, Ordering::Relaxed) {
+            crate::ablegen::zurueck();
+        }
     });
 }
 
@@ -1422,7 +1735,7 @@ mod display_name_tests {
 
     static RELEASE: AtomicBool = AtomicBool::new(false);
     static ENTRY: ProgrammEintrag = ProgrammEintrag {
-        name: "native-app", heap_kb: 64, stapel_kb: 64, start: crash,
+        name: "native-app", heap_kb: 64, bild_kb: 0, stapel_kb: 64, start: crash,
     };
 
     fn crash() {
@@ -1475,7 +1788,7 @@ mod native_heap_tests {
     static CHILD: AtomicBool = AtomicBool::new(false);
     static LEAK: AtomicUsize = AtomicUsize::new(0);
     static ENTRY: ProgrammEintrag =
-        ProgrammEintrag { name: "shared-test", heap_kb: 512, stapel_kb: 64, start: entry };
+        ProgrammEintrag { name: "shared-test", heap_kb: 512, bild_kb: 0, stapel_kb: 64, start: entry };
 
     fn setup() -> std::sync::MutexGuard<'static, ()> {
         let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

@@ -1,6 +1,6 @@
 """Formen der Glas-Symbole (Z81) aus den Material Icons bauen.
 
-    python -I glassymbole_bauen.py <MaterialIcons-Regular.otf> <Ziel.z> [Bogen.png]
+    python -I glassymbole_bauen.py <MaterialIcons-Regular.otf> <Ziel.z> [Bogen.png] [--mass 5|8]
 
 Material Icons: Copyright 2019 Google LLC, Apache License 2.0. Schriftdatei
 wie in Flutter (Zeichen mit Namen, Schnitt „rounded“).
@@ -20,6 +20,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 GROESSEN = (16, 24, 27, 33)
 UEBER = 12
+# Massstab in Vierteln: 4 = ein Punkt, 5 = Guition, 8 = Waveshare
+MASS = 4
 
 FORMEN = {
     0: "folder", 1: "terminal", 2: "web_asset", 4: "calculate", 5: "settings", 6: "tune", 7: "desktop_windows",
@@ -58,7 +60,7 @@ def bauen(datei):
     tabellen, daten = {g: [] for g in GROESSEN}, bytearray()
     for stelle, _, form in formen(datei):
         for g in GROESSEN:
-            x, y, m = zeichnen(form, g)
+            x, y, m = zeichnen(form, (g * MASS + 2) // 4)
             tabellen[g].append((stelle, g, x, y, m.shape[1], m.shape[0], len(daten)))
             for zeile in m:
                 for i in range(0, len(zeile), 2):
@@ -76,6 +78,10 @@ def bauen(datei):
 
 
 if __name__ == "__main__":
+    if "--mass" in sys.argv:
+        i = sys.argv.index("--mass")
+        MASS = int(sys.argv[i + 1])
+        del sys.argv[i:i + 2]
     d = bauen(sys.argv[1])
     c = zlib.compressobj(9, zlib.DEFLATED, -15, 9)
     z = c.compress(d) + c.flush()

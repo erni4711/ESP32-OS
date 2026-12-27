@@ -4,7 +4,7 @@
 //! Rückfrage. Alles über die Gestenerkennung (Tippen, langer Druck =
 //! Kontextmenü); geprüft wird das echte Dateisystem.
 
-use desktop::dateimanager::{K_EINFUEGEN, K_GERAET, K_HOCH, K_KORB, K_LEEREN, K_NEU, LISTE, ZEILE};
+use desktop::dateimanager::{K_ABBRUCH, K_ABLAGE_WEG, K_ALLE, K_AUSSCHNEIDEN, K_EINFUEGEN, K_EINTRAG, K_GERAET, K_HOCH, K_HOLEN, K_KORB, K_LEEREN, K_LOESCHEN, K_NEU, TEST_BREMSE, ZEILE, info_zeile, liste};
 use desktop::gesten::Gesten;
 use desktop::tastatur::{sondertaste, tastenmitte};
 use kern::{KernAlloc, sys};
@@ -49,7 +49,21 @@ impl Finger {
     fn tippen(&mut self, x: i32, y: i32) {
         self.halten(x, y, 80);
     }
+    /// Kurzer Tipp, dem gleich der nächste folgen kann (wie ein Doppeltipp).
+    fn kurz(&mut self, p: (i32, i32)) {
+        for finger in [Some(p), Some(p), None, None] {
+            self.g.schritt(self.t, [finger, None]);
+            self.t += 40;
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        self.t += 600;
+    }
+
     fn knopf(&mut self, id: u32) {
+        if id == JA {
+            // (gleich nach der Frage wäre es ein Doppeltipp und keine Antwort)
+            std::thread::sleep(Duration::from_millis(400));
+        }
         let (x, y) = knopf(id);
         self.tippen(x, y);
     }
@@ -91,9 +105,9 @@ fn titel() -> String {
 }
 
 // Fenster (0, 0), Arbeitsbereich ab (5, 48)
-const LX: i32 = 5 + LISTE.0 + 100;
+const LX: i32 = 5 + 166 + 100;
 fn zeile(i: i32) -> i32 {
-    48 + LISTE.1 + i * ZEILE + ZEILE / 2
+    48 + liste().1 + i * ZEILE + ZEILE / 2
 }
 /// Knopf im obersten Fenster des Dateimanagers (auch in seinen Dialogen).
 fn knopf(id: u32) -> (i32, i32) {
@@ -107,7 +121,7 @@ fn geraet(i: u32) -> (i32, i32) {
 const JA: u32 = 2;
 
 /// Langer Druck auf Zeile `i`, dann Menüeintrag `k` (Öffnen 0, Kopieren 1,
-/// Ausschneiden 2, Umbenennen 3, Löschen 4).
+/// Ausschneiden 2, Umbenennen 3, Löschen 4, Auswählen 5).
 #[track_caller]
 fn menue(f: &mut Finger, i: i32, k: i32, bild: Option<&str>) {
     let vorher = sys::fenster_liste().len();
@@ -155,7 +169,7 @@ fn baum(wurzel: &Path) -> (PathBuf, PathBuf) {
 
 #[test]
 fn dateimanager_per_touch() {
-    let wurzel = std::env::temp_dir().join("esp32os_p1_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_p1_test_{}", std::process::id()));
     let (sd, intern) = baum(&wurzel);
     kern::init(&kern::PC, desktop::PROGRAMME);
     kern::fenster::bildschirm(640, 360);
@@ -207,6 +221,7 @@ fn dateimanager_per_touch() {
     menue(&mut f, 1, 2, None);
     let (gx, gy) = geraet(1);
     f.tippen(gx, gy);
+    bis(|| titel() == "Files - /rd/1", "Gerät intern");
     f.knopf(K_EINFUEGEN);
     bis(|| intern.join("bild.png").exists() && !sd.join("bild.png").exists(), "verschoben");
     assert_eq!(std::fs::metadata(intern.join("bild.png")).unwrap().len(), 100_000);
@@ -243,13 +258,34 @@ fn dateimanager_per_touch() {
     bis(|| sys::tastatur_soll().0, "Tastatur nach Tipp ins Feld wieder da");
     f.knopf(JA);
     bis(|| intern.join("brief.txt").exists() && !intern.join("notiz.txt").exists(), "umbenannt");
+    // Ein Name mit über 255 Bytes kommt ganz in das Feld: Die Endung bleibt
+    let lang = "ж".repeat(135) + ".txt";
+    std::fs::rename(intern.join("brief.txt"), intern.join(&lang)).unwrap();
+    let (gx, gy) = geraet(1);
+    f.tippen(gx, gy);
+    std::thread::sleep(Duration::from_millis(400));
+    let i = zeile_von("/rd/1", &lang);
+    menue(&mut f, i, 3, None);
+    tippe(&mut f, "brief");
+    f.knopf(JA);
+    bis(|| intern.join("brief.txt").exists() && !intern.join(&lang).exists(), "langer Name umbenannt");
 
     // Neuer Ordner
     f.knopf(K_NEU);
     tippe(&mut f, "bilder");
     foto("p1_neuer_ordner");
+    // Ein Zeichen, das in Namen nicht geht (vorher „Datei ist beschädigt“):
+    // Es wird nochmals gefragt, und das Getippte steht noch da
+    tippe(&mut f, "<");
     f.knopf(JA);
-    bis(|| intern.join("bilder").is_dir(), "Ordner angelegt");
+    let fragt = || sys::fenster_liste().iter().any(|w| w.titel.starts_with("Name without"));
+    bis(fragt, "nochmals gefragt");
+    std::thread::sleep(Duration::from_millis(300));
+    foto("dateien_name_zeichen");
+    let (rx, ry) = sondertaste("rueck", 640);
+    f.tippen(rx, desktop::tastatur::oben() + ry);
+    f.knopf(JA);
+    bis(|| intern.join("bilder").is_dir() && !fragt(), "Ordner angelegt");
     bis(|| !sys::tastatur_soll().0, "Tastatur weg nach OK");
 
     // Löschen einer Datei (intern: bilder/, bild.png, brief.txt, notiz (Copy).txt)
@@ -273,8 +309,14 @@ fn dateimanager_per_touch() {
     let (gx, gy) = geraet(1);
     f.tippen(gx, gy);
     bis(|| titel() == "Files - /rd/1", "Gerät intern");
-    menue(&mut f, zeile_von("/rd/1", "notiz (Copy).txt"), 4, None);
-    bis(|| sys::fenster_liste().iter().any(|w| w.titel == "Delete"), "Rückfrage 2");
+    f.halten(LX, zeile(zeile_von("/rd/1", "notiz (Copy).txt")), 700);
+    bis(|| desktop::ui::knopf_mitte("dateimanager", 14).is_some(), "Kontextmenü");
+    std::thread::sleep(Duration::from_millis(100));
+    f.kurz(knopf(14));
+    bis(|| desktop::ui::knopf_mitte("dateimanager", JA).is_some(), "Rückfrage 2");
+    f.kurz(knopf(JA));
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(sys::fenster_liste().iter().any(|w| w.titel == "Delete"), "ein Doppeltipp beantwortet sie nicht");
     f.knopf(JA);
     bis(|| intern.join("Papierkorb/notiz (Copy).txt").exists(), "wieder im Papierkorb");
     f.tippen(kx, ky);
@@ -294,8 +336,18 @@ fn dateimanager_per_touch() {
     bis(|| sys::fenster_liste().iter().any(|w| w.titel == "Delete"), "Rückfrage 3");
     f.knopf(JA);
     bis(|| intern.join("Papierkorb/weg.txt").exists(), "weg.txt im Papierkorb");
+    std::fs::create_dir(intern.join("Papierkorb/alt")).unwrap();
     f.tippen(kx, ky);
     bis(|| titel() == "Files - /rd/1/Papierkorb", "Papierkorb offen 3");
+    // Auch in einem gelöschten Ordner ist man im Papierkorb: hervorgehoben
+    // bleibt er, und einen neuen Ordner legt dort niemand an
+    std::thread::sleep(Duration::from_millis(600));
+    f.tippen(LX, zeile(0));
+    bis(|| titel() == "Files - /rd/1/Papierkorb/alt", "gelöschter Ordner offen");
+    foto("dateien_korb_ordner");
+    assert!(desktop::ui::knopf_mitte("dateimanager", K_NEU).is_none(), "kein neuer Ordner im Papierkorb");
+    f.knopf(K_HOCH);
+    bis(|| titel() == "Files - /rd/1/Papierkorb", "zurück im Papierkorb");
     f.knopf(K_LEEREN);
     bis(|| sys::fenster_liste().iter().any(|w| w.titel == "Empty"), "Rückfrage Leeren");
     f.knopf(JA);
@@ -317,7 +369,8 @@ fn dateimanager_per_touch() {
     foto("p1_ergebnis");
     let mut namen: Vec<String> = std::fs::read_dir(&intern).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     namen.sort();
-    assert_eq!(namen, ["Papierkorb", "bild.png", "bilder", "brief.txt"]);
+    // (getippt war „bilder“: Namen beginnen von selbst gross)
+    assert_eq!(namen, ["Bilder", "Papierkorb", "bild.png", "brief.txt"]);
     assert_eq!(std::fs::read_dir(&sd).unwrap().count(), 0, "SD leer");
 
     // Review 19.12. (Z17): Kopieren schlägt mitten im Ordner fehl (zweite
@@ -349,4 +402,190 @@ fn dateimanager_per_touch() {
     bis(|| intern.join("kaputt/b.txt").exists(), "Kopie vollständig");
     assert_eq!(std::fs::read(intern.join("kaputt/b.txt")).unwrap(), b"b");
     assert!(!intern.join("kaputt (Copy)").exists());
+
+    lange_kopie(&mut f, &sd, &intern);
+    mehrere_auf_einmal(&mut f, &sd, &intern);
+}
+
+fn da(id: u32) -> bool {
+    desktop::ui::knopf_mitte("dateimanager", id).is_some()
+}
+
+fn zu_geraet(f: &mut Finger, i: u32) {
+    let (x, y) = geraet(i);
+    f.tippen(x, y);
+    let soll = ["Files - /sd0/1", "Files - /rd/1"].get(i as usize).copied();
+    bis(|| soll.is_none_or(|s| titel() == s), "anderes Gerät");
+    // (offene Listen lesen nach 0,5 s Ruhe neu)
+    std::thread::sleep(Duration::from_millis(900));
+}
+
+/// Foto, während sich der Kopf noch bewegt (ohne Vergleich der Teilbilder).
+fn schnappschuss(name: &str) {
+    let (w, h, px) = sys::foto();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
+    desktop::bild_schreiben(&dir.join(format!("{name}.png")), &spatz::image::encode_png(w, h, &px));
+}
+
+/// Eine grosse Datei: Der Kopf zeigt, wie weit es ist, weitere Tipps auf
+/// „Einfügen“ zählen nicht, „Abbrechen“ lässt keine halbe Datei und nie eine
+/// fehlende Quelle zurück.
+fn lange_kopie(f: &mut Finger, sd: &Path, intern: &Path) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let gross: Vec<u8> = (0..2_600_000u32).map(|i| (i * 31 % 253) as u8).collect();
+    std::fs::write(sd.join("gross.bin"), &gross).unwrap();
+    zu_geraet(f, 0);
+    menue(f, zeile_von("/sd0/1", "gross.bin"), 1, None);
+    zu_geraet(f, 1);
+    foto("dateien_einfuegen_ziel");
+    TEST_BREMSE.store(30, Relaxed);
+    let (ex, ey) = knopf(K_EINFUEGEN);
+    f.tippen(ex, ey);
+    f.tippen(ex, ey);
+    f.tippen(ex, ey);
+    bis(|| da(K_ABBRUCH) && !da(K_EINFUEGEN), "Kopf zeigt den Stand");
+    std::thread::sleep(Duration::from_millis(500));
+    schnappschuss("dateien_einfuegen_laeuft");
+    bis(|| da(K_EINFUEGEN), "fertig");
+    assert_eq!(std::fs::read(intern.join("gross.bin")).unwrap(), gross);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!intern.join("gross (Copy).bin").exists() && da(K_EINFUEGEN), "die ungeduldigen Tipps zählen nicht");
+
+    // Abbrechen beim Kopieren und beim Verschieben
+    for schneiden in [false, true] {
+        if schneiden {
+            zu_geraet(f, 0);
+            menue(f, zeile_von("/sd0/1", "gross.bin"), 2, None);
+            zu_geraet(f, 1);
+        }
+        f.knopf(K_EINFUEGEN);
+        bis(|| da(K_ABBRUCH), "läuft");
+        std::thread::sleep(Duration::from_millis(1000));
+        assert!(intern.join("gross (Copy).bin").exists(), "mitten drin");
+        // (hell und dunkel gewechselt: Das verdeckte früher jeden Knopf)
+        sys::alle_neu_zeichnen();
+        std::thread::sleep(Duration::from_millis(300));
+        f.knopf(K_ABBRUCH);
+        bis(|| da(K_EINFUEGEN), "angehalten, die Ablage bleibt");
+        assert_eq!(info_zeile(), "Paste: cancelled");
+        assert!(!intern.join("gross (Copy).bin").exists(), "keine halbe Datei");
+        assert_eq!(std::fs::metadata(sd.join("gross.bin")).unwrap().len(), gross.len() as u64, "Quelle bleibt");
+    }
+    TEST_BREMSE.store(0, Relaxed);
+    f.knopf(K_EINFUEGEN);
+    bis(|| !sd.join("gross.bin").exists() && !da(K_EINFUEGEN), "jetzt ganz verschoben");
+    assert_eq!(std::fs::read(intern.join("gross (Copy).bin")).unwrap(), gross);
+
+    // Passt es nicht, steht das gleich da; die Ablage lässt sich leeren
+    std::fs::File::create(sd.join("riesig.bin")).unwrap().set_len(4 << 20).unwrap();
+    zu_geraet(f, 0);
+    menue(f, zeile_von("/sd0/1", "riesig.bin"), 2, None);
+    zu_geraet(f, 1);
+    f.knopf(K_EINFUEGEN);
+    bis(|| info_zeile().starts_with("Paste: storage full"), "zu gross");
+    assert!(sd.join("riesig.bin").exists() && !intern.join("riesig.bin").exists());
+    f.knopf(K_ABLAGE_WEG);
+    bis(|| !da(K_EINFUEGEN), "Ablage leer");
+    std::fs::remove_file(sd.join("riesig.bin")).unwrap();
+    for n in ["gross.bin", "gross (Copy).bin"] {
+        std::fs::remove_file(intern.join(n)).unwrap();
+    }
+}
+
+/// Mehrere Einträge auswählen; Listen folgen, wenn ein anderes Programm etwas
+/// ändert; der Papierkorb zeigt beide Geräte.
+fn mehrere_auf_einmal(f: &mut Finger, sd: &Path, intern: &Path) {
+    std::fs::create_dir_all(sd.join("ESP32-OS")).unwrap();
+    std::fs::create_dir_all(intern.join("viel")).unwrap();
+    zu_geraet(f, 1);
+    f.tippen(LX, zeile(zeile_von("/rd/1", "viel")));
+    bis(|| titel() == "Files - /rd/1/viel", "leerer Ordner");
+    bis(|| info_zeile().starts_with("0 items"), "leer");
+    // (über den Kern, wie es jedes Programm tut)
+    for i in 1..=5 {
+        kern::datei::erstellen(&format!("/rd/1/viel/bild{i}.txt"), b"x");
+    }
+    bis(|| info_zeile().starts_with("5 items"), "Neues erscheint von selbst");
+    kern::datei::loeschen("/rd/1/viel/bild5.txt");
+    bis(|| info_zeile().starts_with("4 items"), "Gelöschtes verschwindet von selbst");
+
+    // drei von vieren auf die Karte
+    menue(f, 0, 5, Some("dateien_menue_auswaehlen"));
+    bis(|| info_zeile() == "1 selected", "Auswählen");
+    f.tippen(LX, zeile(1));
+    f.tippen(LX, zeile(2));
+    f.tippen(LX, zeile(3));
+    bis(|| info_zeile() == "4 selected", "vier gewählt");
+    f.tippen(LX, zeile(1));
+    bis(|| info_zeile() == "3 selected", "einer wieder weg");
+    foto("dateien_auswahl");
+    f.knopf(K_AUSSCHNEIDEN);
+    bis(|| info_zeile() == "Cut: 3 items", "ausgeschnitten");
+    zu_geraet(f, 0);
+    f.knopf(K_EINFUEGEN);
+    bis(|| info_zeile() == "3 pasted", "eingefügt");
+    for (i, dort) in [(1, sd), (2, &intern.join("viel")), (3, sd), (4, sd)] {
+        assert!(dort.join(format!("bild{i}.txt")).exists(), "bild{i}");
+    }
+    assert!(!intern.join("viel/bild1.txt").exists());
+
+    // alle auf der Karte löschen – was dem System gehört, ist nicht dabei
+    menue(f, zeile_von("/sd0/1", "bild1.txt"), 5, None);
+    f.knopf(K_ALLE);
+    bis(|| info_zeile() == "4 selected", "drei Dateien und der Ordner „kaputt“");
+    f.knopf(K_LOESCHEN);
+    bis(|| sys::fenster_liste().iter().any(|w| w.titel == "Delete"), "eine Rückfrage für alle");
+    foto("dateien_auswahl_loeschen");
+    f.knopf(JA);
+    bis(|| info_zeile() == "In the recycle bin: 4 items", "im Papierkorb");
+    assert!(sd.join("ESP32-OS/Papierkorb/bild1.txt").exists() && sd.join("ESP32-OS/Papierkorb/kaputt/a.txt").exists());
+
+    // dazu eine Datei vom internen Speicher und eine, die jemand direkt in
+    // den Papierkorb gelegt hat: alle in einer Liste
+    zu_geraet(f, 1);
+    menue(f, zeile_von("/rd/1", "brief.txt"), 4, None);
+    bis(|| sys::fenster_liste().iter().any(|w| w.titel == "Delete"), "Rückfrage");
+    f.knopf(JA);
+    bis(|| intern.join("Papierkorb/brief.txt").exists(), "Brief im Papierkorb");
+    std::fs::write(sd.join("ESP32-OS/Papierkorb/zugelaufen.txt"), "z").unwrap();
+    std::fs::remove_dir_all(sd.join("ESP32-OS/Papierkorb/kaputt")).unwrap();
+    menue(f, zeile_von("/rd/1", "bild.png"), 2, None);
+    zu_geraet(f, 2);
+    bis(|| titel() == "Files - /rd/1/Papierkorb" && info_zeile().starts_with("5 items"), "beide Geräte");
+    assert!(!da(K_EINFUEGEN), "in den Papierkorb wird nichts eingefügt");
+    foto("dateien_korb_beide");
+    // (bild1, bild3, bild4, brief, zugelaufen)
+    menue(f, 0, 2, None);
+    for i in [3, 4] {
+        f.tippen(LX, zeile(i));
+    }
+    bis(|| info_zeile() == "3 selected", "drei im Papierkorb gewählt");
+    foto("dateien_korb_auswahl");
+    f.knopf(K_HOLEN);
+    bis(|| info_zeile() == "Restored: 3 items", "wiederhergestellt");
+    assert!(sd.join("bild1.txt").exists() && intern.join("brief.txt").exists(), "jede an ihrem Ort");
+    assert!(sd.join("zugelaufen.txt").exists(), "ohne Herkunft: zuoberst auf ihr Gerät");
+    f.knopf(K_LEEREN);
+    bis(|| sys::fenster_liste().iter().any(|w| w.titel == "Empty"), "Rückfrage Leeren");
+    f.knopf(JA);
+    bis(|| std::fs::read_dir(sd.join("ESP32-OS/Papierkorb")).unwrap().count() == 0, "beide leer");
+    bis(|| !da(K_EINTRAG), "Liste leer");
+    assert_eq!(std::fs::read_dir(intern.join("Papierkorb")).unwrap().count(), 0);
+
+    // In einen vollen Ordner eingefügt: Die Liste rollt zur neuen Datei
+    std::fs::create_dir(intern.join("voll")).unwrap();
+    for i in 1..=12 {
+        std::fs::write(intern.join(format!("voll/a{i:02}.txt")), "x").unwrap();
+    }
+    zu_geraet(f, 1);
+    menue(f, zeile_von("/rd/1", "bild.png"), 1, None);
+    f.tippen(LX, zeile(zeile_von("/rd/1", "voll")));
+    bis(|| titel() == "Files - /rd/1/voll", "voller Ordner");
+    f.knopf(K_EINFUEGEN);
+    bis(|| info_zeile() == "1 pasted", "in den vollen eingefügt");
+    std::thread::sleep(Duration::from_millis(400));
+    let (_, y) = knopf(K_EINTRAG + 12);
+    let (oben, hoch) = (48 + liste().1, liste().3);
+    assert!((oben..=oben + hoch).contains(&(y - ZEILE / 2)) && y + ZEILE / 2 <= oben + hoch, "die neue Datei steht ganz in der Sicht: {y} in {oben} + {hoch}");
+    assert!(intern.join("bild.png").exists() && kern::neue_abstuerze().is_empty());
 }

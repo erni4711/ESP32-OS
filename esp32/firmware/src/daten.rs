@@ -1,4 +1,4 @@
-//! FAT-Partition „daten“ (16 MB im Flash ab B0, mit Verschleißausgleich)
+//! FAT-Partition „daten“ (16 MB im Flash ab B0, mit Verschleissausgleich)
 //! unter `/daten`: ESP32-OS-Einstellungen (`/sys`), Doom-WAD,
 //! -Konfiguration und -Spielstände, Quake-Konfiguration, die Würfelwelt.
 
@@ -146,6 +146,26 @@ pub fn vor_dem_wechsel() {
     }
 }
 
+/// Was beim Einbinden schiefging: 1 = das Dateisystem war beschädigt und ist
+/// neu angelegt (alles weg), 2 = der Speicher antwortet nicht.
+pub static VERLOREN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// ESP-IDF legt ein beschädigtes Dateisystem still neu an. Ob vorher schon
+/// Einstellungen da waren, weiss nur ein Merker im NVS.
+fn verlust_pruefen() {
+    use konsole::start::Speicher;
+    const MERKER: &str = "daten_da";
+    let Ok(n) = crate::store::Nvs::open() else { return };
+    let (gemerkt, da) = (n.lesen(MERKER).is_some(), std::path::Path::new("/daten/settings").exists());
+    if gemerkt && !da {
+        log::error!("Interner Speicher war beschädigt und ist neu angelegt");
+        VERLOREN.store(1, Ordering::Relaxed);
+        n.loeschen(MERKER);
+    } else if da && !gemerkt {
+        n.schreiben(MERKER, &[1]);
+    }
+}
+
 /// Einbinden (beim ersten Mal formatieren); mehrfacher Aufruf schadet nicht.
 pub fn einbinden() -> bool {
     if EINGEBUNDEN.load(Ordering::Relaxed) {
@@ -165,10 +185,12 @@ pub fn einbinden() -> bool {
                 log::error!("Journal: nicht angeschlossen – Schreiben ohne Schutz");
             }
             EINGEBUNDEN.store(true, Ordering::Relaxed);
+            verlust_pruefen();
             true
         }
         Err(e) => {
             log::error!("FAT-Partition „daten“: {e} – es wird nichts gespeichert");
+            VERLOREN.store(2, Ordering::Relaxed);
             false
         }
     }

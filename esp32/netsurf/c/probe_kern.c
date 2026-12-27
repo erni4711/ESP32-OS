@@ -76,6 +76,34 @@ long ns_probe_zeichensatz(int richtung, const char *ein, size_t n, const char *e
 	return k;
 }
 
+/* UTF-8 in Stücken durch den Eingabestrom von libparserutils (den Weg jeder
+ * Seite und jedes Stylesheets); `stuecke`: Längen der Reihe nach, wiederholt */
+#include <parserutils/input/inputstream.h>
+long ns_probe_eingabe(const uint8_t *ein, size_t n, const uint8_t *stuecke, size_t m, char *aus, size_t max)
+{
+	parserutils_inputstream *s = NULL;
+	size_t i = 0, k = 0, l = 0, z;
+	const uint8_t *p;
+	parserutils_error f = parserutils_inputstream_create("UTF-8", 0, NULL, &s);
+	while (f == PARSERUTILS_OK && i <= n) {
+		z = stuecke[k++ % m];
+		z = z < n - i ? z : n - i;
+		if (i < n)
+			f = parserutils_inputstream_append(s, ein + i, z);
+		else
+			f = parserutils_inputstream_append(s, NULL, 0);
+		i += i < n ? z : 1;
+		while (f == PARSERUTILS_OK && parserutils_inputstream_peek(s, 0, &p, &z) == PARSERUTILS_OK) {
+			for (size_t j = 0; j < z && l < max; j++)
+				aus[l++] = (char)p[j];
+			parserutils_inputstream_advance(s, z);
+		}
+	}
+	if (s != NULL)
+		parserutils_inputstream_destroy(s);
+	return f == PARSERUTILS_OK ? (long)l : -1;
+}
+
 /* Extremtest 12.12.: Statustext bei vollem Speicher. strdup im Status
  * (desktop/browser_window.c) lieferte NULL, und NULL ging als Text an die
  * Oberfläche (am Board strcmp(NULL) in fbtk_set_text). Füllt den Heap, setzt

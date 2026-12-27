@@ -10,8 +10,10 @@ use desktop::gesten::Gesten;
 use desktop::shell::widget_mitte;
 use desktop::widgets::{self, Kachel};
 use kern::{KernAlloc, sys};
-use std::path::Path;
 use std::time::{Duration, Instant};
+
+mod massstab;
+use massstab::Foto;
 
 #[global_allocator]
 static A: KernAlloc = KernAlloc;
@@ -62,9 +64,7 @@ fn zu(programm: &str) {
 
 fn foto(name: &str) {
     std::thread::sleep(Duration::from_millis(300));
-    let (w, h, px) = sys::foto();
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
-    desktop::bild_schreiben(&dir.join(format!("{name}.png")), &spatz::image::encode_png(w, h, &px));
+    Foto::jetzt().ablegen(name);
 }
 
 /// Himmel über einem Land in der Farbe `c`.
@@ -83,8 +83,7 @@ fn bild(c: u32) -> Vec<u8> {
 /// Mittlere Farbe unten in der Foto-Kachel.
 fn unten() -> (u32, u32, u32) {
     let (x, y) = widget_mitte(Kachel::Foto).unwrap();
-    let (w, _, px) = sys::foto();
-    let c = px[(y as u32 + 50) as usize * w as usize + x as usize];
+    let c = Foto::jetzt().bei(x, y + 50);
     (c >> 16 & 255, c >> 8 & 255, c & 255)
 }
 
@@ -100,6 +99,7 @@ fn notiz_und_foto_per_touch() {
     std::fs::write(notizen.join("Einkauf.txt"), "Einkauf\r\nMilch\r\nBrot\r\nKaffee, ganze Bohnen\r\n").unwrap();
     std::fs::write(notizen.join("Werkstatt.txt"), "Velo zum Service bringen, der Schlauch hinten verliert Luft und das Licht flackert\n\nBatterien AA\nKabelbinder\nSchrauben M3 x 12\nKleber\nSchleifpapier\n").unwrap();
     kern::init(&kern::PC, desktop::PROGRAMME);
+    massstab::setzen();
     kern::fenster::bildschirm(640, 360);
     kern::skin::anwenden(kern::skin::STANDARD, 2).unwrap();
     kern::datei::einhaengen("/sys", &intern);

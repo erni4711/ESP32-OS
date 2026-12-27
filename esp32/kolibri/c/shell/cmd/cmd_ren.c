@@ -20,25 +20,27 @@ int cmd_ren(char param[]) {
     	return FALSE;
     }
 
-    char *new_filename  = (char*)malloc(FILENAME_MAX); new_filename[0] = '\0';
-
-    get_file_dir_loc(argv[0], new_filename);
-    if (strlen(new_filename) > 0)
+    // the kernel renames in place: "ren a.txt A.txt" is the same file, and
+    // nothing has to be copied
+    char *filename = (char*)malloc(FILENAME_MAX); filename[0] = '\0';
+    if (argv[0][0] != '/')
     {
-    	strcat(new_filename, "/");
+        strcpy(filename, cur_dir);
+        strcat(filename, "/");
     }
-    strcat(new_filename, argv[1]);
+    strcat(filename, argv[0]);
 
-    char *mv_params = (char*)malloc(FILENAME_MAX*2 + 1); mv_params[0] = '\0';
-    strcat(mv_params, argv[0]);
-    strcat(mv_params, " ");
-    strcat(mv_params, new_filename);
+    kol_struct70 k70;
+    k70.p00 = 10;
+    k70.p04 = 0;
+    k70.p12 = 0;
+    k70.p16 = (unsigned) argv[1];
+    k70.p20 = 0;
+    k70.p21 = filename;
+    unsigned result = kol_file_70(&k70);
 
-    //printf("(%s)\n", mv_params);
-    int res = cmd_mv(mv_params);
+    parameters_free(argc, argv);
+    free(filename);
 
-    free(new_filename);
-    free(mv_params);
-
-    return res;
+    return (result == 0);
 }

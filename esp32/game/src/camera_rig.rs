@@ -110,7 +110,7 @@ impl CameraRig {
         let kxz = damp_factor(0.06, dt);
         self.target.x += (want.x - self.target.x) * kxz;
         self.target.z += (want.z - self.target.z) * kxz;
-        // Vertikal träger, damit Sprünge nicht wackeln – außer beim tiefen Fallen.
+        // Vertikal träger, damit Sprünge nicht wackeln – ausser beim tiefen Fallen.
         let hl = if p.body.on_ground {
             0.12
         } else if want.y < self.target.y - 2.0 {

@@ -164,8 +164,7 @@ mod tests {
         assert!(entpacken(&[], 0).is_none());
         // Z172: zu wenig Speicher ist kein Absturz
         assert!(entpacken(&[0x4B, 0x4C, 0x4A, 0x4E, 0x04, 0x23, 0x00], isize::MAX as usize).is_none());
-        // dynamischer Baum: die Schriftdatei
-        let d = eingebaut(include_bytes!("../daten/schrift/glatt.z")).unwrap();
-        assert_eq!(&d[..4], b"GLAT");
+        // dynamischer Baum: der eingebaute Skin
+        assert!(eingebaut(include_bytes!("../daten/shkvorka.z")).is_some());
     }
 }

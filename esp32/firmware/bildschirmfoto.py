@@ -51,15 +51,15 @@ def empfangen(s, w, h, baud, gedreht, nr):
     if sum(px) & 0xFFFFFFFF != summe:
         print(f"BILD {nr}: Prüfsumme falsch")
         return
-    # RGB565 → RGB888.
-    rgb = bytearray(w * h * 3)
-    for i in range(w * h):
-        v = px[2 * i] | px[2 * i + 1] << 8
-        r, g, b = v >> 11, (v >> 5) & 63, v & 31
-        rgb[3 * i] = (r << 3) | (r >> 2)
-        rgb[3 * i + 1] = (g << 2) | (g >> 4)
-        rgb[3 * i + 2] = (b << 3) | (b >> 2)
-    img = Image.frombytes("RGB", (w, h), bytes(rgb))
+    # RGB565 → RGB888, je Byte über Tafeln: Punkt für Punkt gerechnet dauerte
+    # es Sekunden, und der Kopf des nächsten Fotos ging verloren.
+    tief, hoch = px[0::2], px[1::2]
+    r = hoch.translate(bytes((v & 0xF8) | v >> 5 for v in range(256)))
+    b = tief.translate(bytes((v << 3 & 0xF8) | (v >> 2 & 7) for v in range(256)))
+    g_hoch = hoch.translate(bytes((v & 7) << 5 | (v & 7) >> 1 for v in range(256)))
+    g_tief = tief.translate(bytes((v >> 5) << 2 for v in range(256)))
+    g = (int.from_bytes(g_hoch, "little") | int.from_bytes(g_tief, "little")).to_bytes(w * h, "little")
+    img = Image.merge("RGB", [Image.frombytes("L", (w, h), k) for k in (r, g, b)])
     # Das Panel zeigt das Querbild 90° (gedreht: 270°) gegen den Uhrzeigersinn.
     img = img.transpose(Image.Transpose.ROTATE_90 if gedreht else Image.Transpose.ROTATE_270)
     pfad = os.path.join(ziel, f"{name}_{nr}.png")
@@ -94,7 +94,9 @@ if s is not None and "--reset" in sys.argv:
 buf = b""
 while s is not None and time.time() < end:
     try:
-        buf += s.read(4096)
+        # nur nehmen, was da ist: Auf 4096 Bytes zu warten kostet bis 200 ms,
+        # so lange lässt das Board zwischen Kopf und Daten nicht viel übrig.
+        buf += s.read(max(1, min(4096, s.in_waiting)))
         *lines, buf = buf.split(b"\n")
         for line in lines:
             t = line.decode("utf-8", errors="replace").rstrip("\r")

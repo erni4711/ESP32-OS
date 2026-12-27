@@ -158,7 +158,7 @@ a window redraw timeout:
 | --- | --- |
 | HATi Panel | 500 ms |
 | HATi Dart | 60 seconds |
-| Other scenes | Normal 100 ms default |
+| Other scenes | Normal 400 ms default |
 
 The service restores the normal timeout after each render pass. Older firmware
 logs the unsupported extension and retains its default. The compositor's own

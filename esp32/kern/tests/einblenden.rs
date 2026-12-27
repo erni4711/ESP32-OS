@@ -25,7 +25,7 @@ fn prog() {
     }
 }
 
-static P: &[ProgrammEintrag] = &[ProgrammEintrag { name: "neu", heap_kb: 256, stapel_kb: 128, start: prog }];
+static P: &[ProgrammEintrag] = &[ProgrammEintrag { name: "neu", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: prog }];
 
 #[test]
 fn fenster_blendet_ein() {
@@ -34,12 +34,12 @@ fn fenster_blendet_ein() {
     kern::fenster::bildschirm(640, 360);
     BEWEGUNG.store(true, SeqCst);
     let mut schirm = Schirm::default();
-    schirm.aktualisieren();
+    schirm.aktualisieren().unwrap();
     let grund = sys::foto().2[200 * 640 + 200] >> 16;
     kern::starte_name("neu").unwrap();
     let (t, mut rot, mut bilder) = (Instant::now(), vec![grund], 0);
     while t.elapsed() < Duration::from_millis(900) {
-        if let Some(i) = schirm.aktualisieren() {
+        if let Some(i) = schirm.aktualisieren().unwrap() {
             bilder += 1;
             let r = kern::grafik::von565(schirm.puffer[i].px[200 * 640 + 200]) >> 16;
             if *rot.last().unwrap() != r {

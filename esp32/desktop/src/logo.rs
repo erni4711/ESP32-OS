@@ -57,31 +57,50 @@ pub fn logo(g: i32) -> Rgba {
 /// Logo für hellen oder dunklen Grund.
 pub fn in_toenen(g: i32, dunkel: bool) -> Rgba {
     let toene = if dunkel { [0x35D4FF, 0x179CF4, 0x0F6CC6] } else { [0x2BD0FF, 0x0A96F0, 0x005CB0] };
+    let mut px = vec![0; (g * g) as usize];
+    feld_fuellen(&mut px, g, &toene, (0, 0), (g.max(1) as u32).next_power_of_two() as i32);
+    Rgba { w: g as u32, h: g as u32, px, delay: 0 }
+}
+
+/// Das Quadrat der Kantenlänge `kante` ab (`x`, `y`): Liegt es ganz in einer
+/// Fläche oder ganz daneben, auf einmal, sonst in vier Vierteln (am Board
+/// dauerte das grosse Logo des Startbilds Punkt für Punkt über 100 ms).
+fn feld_fuellen(px: &mut [u32], g: i32, toene: &[u32; 3], (x, y): (i32, i32), kante: i32) {
+    if x >= g || y >= g {
+        return;
+    }
     let k = 64.0 / g as f32;
-    let mut px = Vec::with_capacity((g * g) as usize);
-    for y in 0..g {
-        for x in 0..g {
-            let feld = |v: i32| v as f32 * k;
-            if let Ok(ton) = ganz((feld(x), feld(y)), (feld(x + 1), feld(y + 1))) {
-                px.push(ton.map_or(0, |t| 0xFF00_0000 | toene[t]));
-                continue;
+    let feld = |v: i32| v as f32 * k;
+    if let Ok(ton) = ganz((feld(x), feld(y)), (feld(x + kante), feld(y + kante))) {
+        if let Some(t) = ton {
+            for zeile in px.chunks_exact_mut(g as usize).skip(y as usize).take(kante as usize) {
+                zeile[x as usize..(x + kante).min(g) as usize].fill(0xFF00_0000 | toene[t]);
             }
-            let (mut n, mut s) = (0u32, [0u32; 3]);
-            for j in 0..FEIN * FEIN {
-                let fein = |v: i32, i: i32| (v as f32 + (i as f32 + 0.5) / FEIN as f32) * k;
-                let p = (fein(x, j % FEIN), fein(y, j / FEIN));
-                if let Some((_, ton)) = BAND.iter().find(|b| darin(b.0, p)) {
-                    let c = toene[*ton];
-                    n += 1;
-                    for (m, v) in s.iter_mut().enumerate() {
-                        *v += c >> (16 - 8 * m) & 255;
-                    }
-                }
+        }
+        return;
+    }
+    if kante > 1 {
+        let h = kante / 2;
+        for (i, j) in [(0, 0), (h, 0), (0, h), (h, h)] {
+            feld_fuellen(px, g, toene, (x + i, y + j), h);
+        }
+        return;
+    }
+    let (mut n, mut s) = (0u32, [0u32; 3]);
+    for j in 0..FEIN * FEIN {
+        let fein = |v: i32, i: i32| (v as f32 + (i as f32 + 0.5) / FEIN as f32) * k;
+        let p = (fein(x, j % FEIN), fein(y, j / FEIN));
+        if let Some((_, ton)) = BAND.iter().find(|b| darin(b.0, p)) {
+            let c = toene[*ton];
+            n += 1;
+            for (m, v) in s.iter_mut().enumerate() {
+                *v += c >> (16 - 8 * m) & 255;
             }
-            px.push(if n == 0 { 0 } else { (n * 255 / (FEIN * FEIN) as u32) << 24 | s[0] / n << 16 | s[1] / n << 8 | s[2] / n });
         }
     }
-    Rgba { w: g as u32, h: g as u32, px, delay: 0 }
+    if n > 0 {
+        px[(y * g + x) as usize] = (n * 255 / (FEIN * FEIN) as u32) << 24 | s[0] / n << 16 | s[1] / n << 8 | s[2] / n;
+    }
 }
 
 #[cfg(test)]

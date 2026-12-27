@@ -29,11 +29,13 @@
 #include "content/fetch.h"
 #include "content/fetchers.h"
 #include "content/urldb.h"
+#include <nsutils/time.h>
 
 #include "transport.h"
 #include "meldung.h"
 #ifdef ESP_PLATFORM
 #include "esp_log.h"
+#include "esp_timer.h"
 #endif
 
 struct abruf {
@@ -46,6 +48,7 @@ struct abruf {
 	bool gesperrt; /* in einem Rückruf (Wiedereintritt) */
 	bool fertig;   /* Ende gemeldet, nur noch freigeben */
 	bool post;
+	const char *methode;
 	char *kopfzeilen;
 	char *koerper;
 	size_t koerper_n;
@@ -54,6 +57,17 @@ struct abruf {
 	struct ns_transport *t;
 	bool html;     /* Content-Type text/html (B10: Grenze) */
 	size_t menge;  /* Bytes des Körpers bisher */
+	struct {
+		uint64_t letzte; /* die letzten acht Zeichen, klein */
+		uint8_t wo, art, ende, zitat, innen;
+		bool gleich;
+	} skript; /* Stelle in ohne_skripte() */
+	bool ohne; /* der Text von Skripten fiel weg */
+	unsigned elemente; /* ns_elemente vor dem ersten Stück */
+	uint64_t wartet_ab; /* html_wartet() */
+#ifdef ESP_PLATFORM
+	int64_t ab_us, rechnen_us; /* seit dem ersten Byte; davon in NetSurf */
+#endif
 };
 
 /* B10: HTML-Dokumente werden abgeschnitten, bevor sie den Heap sprengen:
@@ -74,13 +88,14 @@ struct abruf {
 /* Y2: Statt fester 512 KB entscheidet der freie Heap des Browsers: NetSurf
  * parst das HTML schon beim Empfang, der Heap zeigt also, was DOM und
  * Seite bisher brauchen. Mindestens NS_HTML_MIN kommt immer an; darüber
- * wird abgeschnitten, sobald weniger als NS_HTML_RESERVE frei ist (Platz
- * für CSS, Layout und Bilder danach), höchstens NS_HTML_MAX_STANDARD. Am
+ * wird abgeschnitten, sobald weniger als NS_HTML_RESERVE und
+ * NS_HTML_JE_ELEMENT für jedes Element frei ist (Platz für Kästen, Layout und
+ * Bilder danach), höchstens NS_HTML_MAX_STANDARD. Am
  * PC (64 Bit) ist der freie Heap unbegrenzt – dort greift das nie. Tests:
  * NS_HTML_MIN_TEST / NS_HTML_RESERVE_TEST; NS_HTML_MAX setzt wie bisher
  * eine feste Grenze (dann ohne Heap-Regel). */
 #ifndef NS_HTML_MIN
-#define NS_HTML_MIN (512u * 1024u)
+#define NS_HTML_MIN (128u * 1024u)
 #endif
 /* Z24: längste Cookie-Zeile einer Anfrage (passt mit den übrigen Kopfzeilen
  * in den Sendepuffer des Transports, c/transport_esp.c PUFFER_TX) */
@@ -88,16 +103,25 @@ bool ns_deutsch(void); /* c/meldung.c */
 #ifndef COOKIE_MAX
 #define COOKIE_MAX 8000u
 #endif
-/* Reserve aus Board-Messungen (13.12., Waveshare): nach dem HTML kommen
- * für CSS und Layout noch rund 2,5 MB dazu, danach braucht Scrollen Platz
- * (Wikipedia „RISC-V“ ohne JavaScript: 776 KB HTML angenommen bei 4 MB
- * Reserve, nach dem Layout 1,6 MB frei, beim ersten Scrollen Heap voll –
- * am Board beendet der Kern das Programm dann) */
+/* Gemessen am 26.12. (32 Bit, sechs grosse Seiten): Kästen, Stile und Layout
+ * brauchen nach dem HTML rund 1 KB je Element. Je Byte HTML schwankt es viel
+ * stärker: „Schweiz“ hat neun Elemente je KB, eine Nachrichtenseite mit Daten
+ * für Skripte zwei. Was fehlt, fängt
+ * ns_kasten_voll() auf (c/spaet.c); dazu die Reserve fürs Scrollen. (Wartend
+ * auf die Stylesheets: html_wartet) */
 #ifndef NS_HTML_RESERVE
-#define NS_HTML_RESERVE (5632u * 1024u)
+#define NS_HTML_RESERVE (1024u * 1024u)
+#define NS_HTML_JE_ELEMENT 900u
 #endif
+/* So viel brauchen die Stylesheets einer grossen Seite (Wikipedia: 2,7 MB).
+ * Am Waveshare kamen sie erst nach 343 KB HTML an; dann passte beides nicht
+ * mehr. Wird es sonst knapp, wartet das HTML auf sie, höchstens so lange. */
+#define NS_HTML_STILE (2800u * 1024u)
+#define NS_HTML_WARTET_MS 6000u
+extern unsigned ns_elemente; /* bisher angelegt (dom_parser_kopie) */
 
 size_t ns_programm_frei(void); /* netsurf/src/lib.rs */
+bool ns_ohne_js(struct nsurl *url); /* c/ohne_js.c */
 
 static unsigned gekuerzt;
 
@@ -125,9 +149,12 @@ static bool html_nach_heap(void)
  * noch bei 280 KB – Seite und Layout entstehen erst nach dem Empfang, beim
  * Empfang ist noch viel frei. Am PC (i686) braucht dieselbe Seite bis
  * 280 KB HTML 11,2 MB Heap, das Board hat 10,5 MB. Darum: nach jedem
- * Speicherfehler (c/ohne_js.c) halbiert sich die feste HTML-Grenze dieser
- * Adresse (zuerst die Hälfte des Empfangenen), bis die Seite passt; unter
- * NS_HTML_KUERZEN_MIN gibt es die Fehlerseite. */
+ * Speicherfehler (c/ohne_js.c) sinkt die feste HTML-Grenze dieser Adresse,
+ * bis die Seite passt; unter NS_HTML_KUERZEN_MIN gibt es die Fehlerseite.
+ * Wie weit, sagt der Speicher, den das Empfangene brauchte: Es soll um
+ * NS_HTML_MEHR_FREI mehr übrig bleiben als beim letzten Mal (mindestens die
+ * Hälfte und höchstens 7/8 des HTML). */
+#define NS_HTML_MEHR_FREI (1024u * 1024u)
 #ifndef NS_HTML_KUERZEN_MIN
 #define NS_HTML_KUERZEN_MIN (64u * 1024u)
 #endif
@@ -141,11 +168,14 @@ static size_t streng_grenze;
 static struct {
 	nsurl *url;
 	size_t menge;
+	size_t anfang, frei; /* Heap vor dem ersten und dem letzten Stück */
+	bool ganz; /* alles da, nichts abgeschnitten */
 } mengen[MENGEN];
 static unsigned mengen_naechste;
 
 bool ns_abruf_kuerzen(nsurl *u);
 size_t ns_abruf_grenze(nsurl *u);
+size_t ns_ohne_skripte(uint8_t *d, size_t n);
 
 static void merken(nsurl **ziel, nsurl *u)
 {
@@ -159,26 +189,37 @@ static bool gleich(nsurl *a, nsurl *b)
 	return a != NULL && b != NULL && nsurl_compare(a, b, NSURL_COMPLETE);
 }
 
-static void menge_merken(nsurl *u, size_t menge)
+/* Platz von `u` in mengen[], MENGEN: keiner */
+static unsigned menge_von(nsurl *u)
 {
 	unsigned i;
-	for (i = 0; i < MENGEN; i++) {
-		if (gleich(mengen[i].url, u)) {
-			mengen[i].menge = menge;
-			return;
-		}
-	}
-	i = mengen_naechste++ % MENGEN;
-	merken(&mengen[i].url, u);
-	mengen[i].menge = menge;
+	for (i = 0; i < MENGEN && !gleich(mengen[i].url, u); i++)
+		;
+	return i;
 }
 
-static size_t menge_von(nsurl *u)
+/* `n` Bytes sind gekommen, `menge` mit ihnen */
+static void menge_merken(nsurl *u, size_t menge, size_t n)
 {
-	for (unsigned i = 0; i < MENGEN; i++)
-		if (gleich(mengen[i].url, u))
-			return mengen[i].menge;
-	return 0;
+	unsigned i = menge_von(u);
+	if (i == MENGEN) {
+		i = mengen_naechste++ % MENGEN;
+		merken(&mengen[i].url, u);
+	}
+	mengen[i].menge = menge;
+	mengen[i].frei = ns_programm_frei();
+	mengen[i].ganz = false;
+	if (menge == n)
+		mengen[i].anfang = mengen[i].frei;
+}
+
+/* Kam das HTML von `u` ganz an (und soll es ganz bleiben)? */
+bool ns_abruf_ganz(nsurl *u);
+
+bool ns_abruf_ganz(nsurl *u)
+{
+	const unsigned i = menge_von(u);
+	return i < MENGEN && mengen[i].ganz && ns_abruf_grenze(u) == 0;
 }
 
 /* feste Grenze für `u` aus einem früheren Speicherfehler (0 = keine) */
@@ -187,17 +228,26 @@ size_t ns_abruf_grenze(nsurl *u)
 	return gleich(streng_url, u) ? streng_grenze : 0;
 }
 
-/* nach einem Speicherfehler: Grenze für `u` halbieren; false = schon zu
+/* nach einem Speicherfehler: Grenze für `u` senken; false = schon zu
  * klein, nicht weiter kürzen */
 bool ns_abruf_kuerzen(nsurl *u)
 {
-	size_t basis = ns_abruf_grenze(u);
-	if (basis == 0)
-		basis = menge_von(u);
-	if (basis / 2 < NS_HTML_KUERZEN_MIN)
+	const unsigned i = menge_von(u);
+	size_t basis = ns_abruf_grenze(u), neu;
+	if (basis == 0 && i < MENGEN)
+		basis = mengen[i].menge;
+	neu = basis / 2;
+	if (neu < NS_HTML_KUERZEN_MIN)
 		return false;
+	if (i < MENGEN && mengen[i].anfang > mengen[i].frei) {
+		const size_t kb = (mengen[i].anfang - mengen[i].frei) / 1024; /* brauchte das HTML */
+		if (kb > 2 * NS_HTML_MEHR_FREI / 1024)
+			neu = basis - (size_t)((uint64_t)basis * (NS_HTML_MEHR_FREI / 1024) / kb);
+		if (neu > basis - basis / 8)
+			neu = basis - basis / 8;
+	}
 	merken(&streng_url, u);
-	streng_grenze = basis / 2;
+	streng_grenze = neu;
 	return true;
 }
 
@@ -243,17 +293,20 @@ size_t ns_abruf_grenze_von_text(const char *url)
 }
 
 bool ns_notreserve_da(void); /* c/spaet.c */
+bool ns_alte_seite_weg(nsurl *u); /* c/tabs.c */
 
-/* Darf das HTML über `menge` Bytes hinaus wachsen? */
-static bool html_heap_knapp(size_t menge)
+/* Darf das HTML nach `menge` Bytes mit `elemente` nicht weiter wachsen? (Seinen
+ * Text gibt ns_kasten_voll() her, wenn es knapp wird.) */
+static bool html_heap_knapp(size_t menge, unsigned elemente)
 {
+	const size_t kaesten = (size_t)elemente * NS_HTML_JE_ELEMENT;
 	if (!html_nach_heap())
 		return false;
 	/* Notreserve aufgebraucht: kein weiteres HTML (c/spaet.c) */
 	if (!ns_notreserve_da())
 		return true;
 	return menge > umgebung("NS_HTML_MIN_TEST", NS_HTML_MIN) &&
-	       ns_programm_frei() < umgebung("NS_HTML_RESERVE_TEST", NS_HTML_RESERVE);
+	       ns_programm_frei() < umgebung("NS_HTML_RESERVE_TEST", NS_HTML_RESERVE + (kaesten > menge ? kaesten - menge : 0));
 }
 
 /* Y2: laufende Abrufe (Takt-Protokoll am Board) */
@@ -377,6 +430,7 @@ static void *abruf_setup(struct fetch *griff, struct nsurl *url, bool nur_2xx, b
 	a->url = nsurl_ref(url);
 	a->schema = nsurl_get_component(url, NSURL_SCHEME);
 	a->nur_2xx = nur_2xx;
+	a->methode = post_urlenc != NULL || post_multipart != NULL ? "POST" : "GET";
 	/* Kopfzeilen von NetSurf (Accept, If-Modified-Since …) */
 	for (; headers != NULL && *headers != NULL; headers++) {
 		if (!anhaengen_s(&a->kopfzeilen, &kn, *headers) || !anhaengen_s(&a->kopfzeilen, &kn, "\r\n"))
@@ -405,7 +459,25 @@ static void *abruf_setup(struct fetch *griff, struct nsurl *url, bool nur_2xx, b
 		if (!ok)
 			goto fehler;
 	}
-	if (post_urlenc != NULL) {
+	if (post_urlenc != NULL && post_urlenc[0] == '\1') {
+		/* fetch/XHR mit eigenen Köpfen (g_abruf in c/js_quickjs.c) */
+		static const char *const METHODEN[] = { "POST", "PUT", "PATCH", "DELETE" };
+		const char *z = strchr(post_urlenc, '\n'), *e = z != NULL ? strstr(z, "\r\n\r\n") : NULL;
+		/* (ohne Köpfe kommt die Leerzeile gleich) */
+		e = z != NULL && strncmp(z + 1, "\r\n", 2) == 0 ? z + 1 : e != NULL ? e + 2 : NULL;
+		if (e == NULL)
+			goto fehler;
+		a->methode = "GET"; /* auch für HEAD, wie ohne eigene Köpfe */
+		for (unsigned i = 0; i < sizeof METHODEN / sizeof *METHODEN; i++)
+			if (strncmp(post_urlenc + 1, METHODEN[i], (size_t)(z - post_urlenc) - 1) == 0)
+				a->methode = METHODEN[i];
+		z++;
+		a->post = true;
+		a->koerper = strdup(e + 2);
+		a->koerper_n = strlen(e + 2);
+		if (a->koerper == NULL || !anhaengen(&a->kopfzeilen, &kn, z, (size_t)(e - z)))
+			goto fehler;
+	} else if (post_urlenc != NULL) {
 		a->post = true;
 		a->koerper = strdup(post_urlenc);
 		a->koerper_n = strlen(post_urlenc);
@@ -447,7 +519,7 @@ static bool abruf_start(void *p)
 	 * Fehler; „false“ reihte den Abruf wieder ein und, lief sonst nichts,
 	 * fragte ihn niemand mehr ab („Lädt …“ ohne Ende). */
 	if (!a->abgebrochen)
-		a->t = ns_transport_starten(nsurl_access(a->url), a->post ? "POST" : "GET", a->kopfzeilen, a->koerper,
+		a->t = ns_transport_starten(nsurl_access(a->url), a->methode, a->kopfzeilen, a->koerper,
 					    a->koerper_n, user_agent_string());
 	a->next = alle;
 	alle = a;
@@ -485,11 +557,16 @@ static void abruf_freigeben(void *p)
 	free(a);
 }
 
+/* Was gerade gemeldet wird, ist ohne den Text der Skripte (llcache.c-Kopie) */
+bool ns_skripte_weg;
+
 /* Rückruf an NetSurf; danach kann der Abruf abgebrochen sein */
 static void melden(struct abruf *a, fetch_msg *m)
 {
 	a->gesperrt = true;
+	ns_skripte_weg = a->ohne;
 	fetch_send_callback(m, a->griff);
+	ns_skripte_weg = false;
 	a->gesperrt = false;
 }
 
@@ -545,6 +622,115 @@ static bool kopf_ende(struct abruf *a)
 	return false;
 }
 
+/* Lädt eine Seite ohne JavaScript, kommt der Text ihrer `<script>` nicht erst
+ * in den Speicher: Oft ist er länger als alles Lesbare, und davor wurde die
+ * Seite abgeschnitten. Kürzt `d` an Ort und Stelle, auch über Stücke hinweg;
+ * was als Ende beginnt und keines ist, bleibt stehen und stört nicht. In
+ * Kommentaren, Attributen, `<title>`, `<textarea>` und `<style>` beginnt kein
+ * Skript. */
+enum { AUSSEN, KOMMENTAR, NAME, MARKE, INHALT, SKRIPT };
+
+/* Endet `w` mit `mit` (höchstens acht Zeichen)? */
+static bool endet(uint64_t w, const char *mit)
+{
+	size_t n = strlen(mit);
+	for (; n > 0 && (uint8_t)w == (uint8_t)mit[n - 1]; w >>= 8)
+		n--;
+	return n == 0;
+}
+
+static size_t ohne_skripte(struct abruf *a, uint8_t *d, size_t n)
+{
+	static const char ZU[] = "</script";
+	size_t i, aus = 0;
+	for (i = 0; i < n; i++) {
+		const uint8_t c = d[i], klein = c >= 'A' && c <= 'Z' ? c | 32 : c;
+		const uint64_t davor = a->skript.letzte, w = davor << 8 | klein;
+		bool weg = false;
+		a->skript.letzte = w;
+		switch (a->skript.wo) {
+		case AUSSEN:
+			if (c == '-' && endet(w, "<!--"))
+				a->skript.wo = KOMMENTAR;
+			else if ((uint8_t)davor == '<' && klein >= 'a' && klein <= 'z')
+				a->skript.wo = NAME;
+			break;
+		case KOMMENTAR:
+			if (c == '>' && endet(w, "-->"))
+				a->skript.wo = AUSSEN;
+			break;
+		case NAME:
+			if (c > ' ' && c != '/' && c != '>')
+				break;
+			/* (`<scripts>` ist keines) */
+			a->skript.art = endet(davor, "<script") ? SKRIPT :
+					endet(davor, "<title") || endet(davor, "<style") || endet(davor, "textarea") ? INHALT : AUSSEN;
+			a->skript.wo = MARKE;
+			a->skript.ende = a->skript.zitat = a->skript.innen = 0;
+			a->skript.gleich = false;
+			/* fall through */
+		case MARKE:
+			if (a->skript.zitat != 0) {
+				if (c == a->skript.zitat)
+					a->skript.zitat = 0;
+			} else if (c == '>') {
+				a->skript.wo = a->skript.art;
+			} else if (c > ' ') {
+				if (a->skript.gleich && (c == '"' || c == '\''))
+					a->skript.zitat = c;
+				a->skript.gleich = c == '=';
+			}
+			break;
+		case INHALT:
+			if (c == 'e' || c == 'E' ? endet(w, "</title") || endet(w, "</style") || endet(w, "/textare") : false)
+				a->skript.wo = AUSSEN;
+			break;
+		default:
+			/* in `<!-- -->` darf es selbst eines schreiben */
+			if (c == '-' && endet(w, "<!--"))
+				a->skript.innen = 1;
+			else if (c == '>' && endet(w, "-->"))
+				a->skript.innen = 0;
+			else if (a->skript.innen == 1 && klein == 't' && endet(w, "<script"))
+				a->skript.innen = 2;
+			a->skript.ende = klein == ZU[a->skript.ende] ? a->skript.ende + 1 : c == '<';
+			weg = a->skript.ende == 0 || a->skript.innen == 2;
+			if (a->skript.ende == 8) {
+				a->skript.ende = 0;
+				if (a->skript.innen == 2)
+					a->skript.innen = 1;
+				else
+					a->skript.wo = AUSSEN;
+			}
+		}
+		if (!weg)
+			d[aus++] = c;
+	}
+	return aus;
+}
+
+/* eine ganze Seite auf einmal (llcache.c-Kopie) */
+size_t ns_ohne_skripte(uint8_t *d, size_t n)
+{
+	struct abruf a = { 0 };
+	return ohne_skripte(&a, d, n);
+}
+
+/* für Tests: ohne_skripte() über d[0..n) in Stücken von `stueck` Bytes */
+size_t ns_ohne_skripte_text(uint8_t *d, size_t n, size_t stueck);
+
+size_t ns_ohne_skripte_text(uint8_t *d, size_t n, size_t stueck)
+{
+	struct abruf a = { 0 };
+	size_t i, m, aus = 0;
+	for (i = 0; i < n; i += stueck) {
+		m = ohne_skripte(&a, d + i, n - i < stueck ? n - i : stueck);
+		memmove(d + aus, d + i, m);
+		aus += m;
+	}
+	return aus;
+}
+
 /* Ereignisse eines Abrufs verarbeiten; true = Abruf beendet */
 static bool verarbeiten(struct abruf *a)
 {
@@ -552,6 +738,7 @@ static bool verarbeiten(struct abruf *a)
 	fetch_msg m;
 	char statuszeile[48];
 	int runden = 0;
+	size_t runde_n = 0;
 	if (a->t == NULL) {
 		if (a->abgebrochen)
 			return true;
@@ -561,8 +748,11 @@ static bool verarbeiten(struct abruf *a)
 		return true;
 	}
 	/* je Abfragen höchstens einige Ereignisse: andere Abrufe und das
-	 * Zeichnen kommen auch dran */
-	while (runden++ < 64 && !a->abgebrochen) {
+	 * Zeichnen kommen auch dran. HTML in kleinen Stücken: NetSurf liest es
+	 * erst danach ein (llcache), alles Gesammelte auf einmal. Kam es schnell,
+	 * stand der Browser sekundenlang, und html_heap_knapp sah den Speicher
+	 * noch nicht, den der Rest gleich braucht. */
+	while (runden++ < 64 && runde_n < (a->html ? 32u * 1024u : 256u * 1024u) && !a->abgebrochen) {
 		switch (ns_transport_holen(a->t, &e)) {
 		case NS_T_NICHTS:
 			return false;
@@ -585,31 +775,46 @@ static bool verarbeiten(struct abruf *a)
 			if (a->html && ns_abruf_grenze(a->url) != 0 &&
 			    (grenze == 0 || ns_abruf_grenze(a->url) < grenze))
 				grenze = ns_abruf_grenze(a->url);
-			size_t n = e.n;
+			/* (der Puffer gehört bis zum nächsten Ereignis uns) */
+			size_t n = a->html && ns_ohne_js(a->url) ? ohne_skripte(a, (uint8_t *)e.daten, e.n) : e.n;
+			a->ohne |= n < e.n;
 			bool zu_gross = grenze != 0 && a->menge + n > grenze;
 			if (zu_gross)
 				n = grenze > a->menge ? grenze - a->menge : 0;
 			/* Y2: Heap knapp – dieses Stück noch, dann Schluss */
-			if (!zu_gross && a->html && html_heap_knapp(a->menge)) {
+			if (a->menge == 0)
+				a->elemente = ns_elemente;
+			if (!zu_gross && a->html && html_heap_knapp(a->menge, ns_elemente - a->elemente) &&
+			    (!ns_alte_seite_weg(a->url) || html_heap_knapp(a->menge, ns_elemente - a->elemente))) {
 				zu_gross = true;
 				grenze = a->menge + n;
 			}
 #ifdef ESP_PLATFORM
 			/* Y2: Messkurve HTML-Menge gegen freien Heap (je 128 KB) */
 			if (a->html && (a->menge >> 17) != ((a->menge + n) >> 17))
-				ESP_LOGI("ns_abruf", "HTML %u KB, Heap frei %u KB", (unsigned)((a->menge + n) / 1024),
+				ESP_LOGI("ns_abruf", "HTML %u KB nach %d ms, davon %d gerechnet; Heap frei %u KB", (unsigned)((a->menge + n) / 1024),
+					 (int)((esp_timer_get_time() - a->ab_us) / 1000), (int)(a->rechnen_us / 1000),
 					 (unsigned)(ns_programm_frei() / 1024));
 #endif
 			a->menge += n;
+			runde_n += n;
 			if (a->html)
-				menge_merken(a->url, a->menge);
+				menge_merken(a->url, a->menge, n);
 			/* Q2.4: geladene Menge für „Lädt …“ */
 			ns_meldung_bytes(n);
 			if (n > 0) {
 				m.type = FETCH_DATA;
 				m.data.header_or_data.buf = e.daten;
 				m.data.header_or_data.len = n;
+#ifdef ESP_PLATFORM
+				int64_t jetzt = esp_timer_get_time();
+				if (a->ab_us == 0)
+					a->ab_us = jetzt;
 				melden(a, &m);
+				a->rechnen_us += esp_timer_get_time() - jetzt;
+#else
+				melden(a, &m);
+#endif
 			}
 			if (zu_gross) {
 				/* Rest verwerfen, das Dokument gilt als vollständig */
@@ -635,19 +840,54 @@ static bool verarbeiten(struct abruf *a)
 #ifdef ESP_PLATFORM
 			/* Y2: wie viel HTML ganz angekommen ist */
 			if (a->html)
-				ESP_LOGI("ns_abruf", "HTML ganz: %u KB: %s", (unsigned)(a->menge / 1024), nsurl_access(a->url));
+				ESP_LOGI("ns_abruf", "HTML ganz: %u KB nach %d ms, davon %d gerechnet: %s", (unsigned)(a->menge / 1024),
+					 (int)((esp_timer_get_time() - a->ab_us) / 1000), (int)(a->rechnen_us / 1000), nsurl_access(a->url));
 #endif
+			if (a->html && menge_von(a->url) < MENGEN)
+				mengen[menge_von(a->url)].ganz = true;
+			if (a->menge == 0 && a->status / 100 != 3)
+				ns_meldung_leer(a->url, a->status);
 			m.type = FETCH_FINISHED;
 			melden(a, &m);
 			return true;
 		case NS_T_FEHLER:
+			/* Von der Seite ist schon etwas da: zeigen, mit Hinweis,
+			 * statt der Fehlerseite. Die leere Kopfzeile sagt der
+			 * llcache.c-Kopie, dass sie nicht aufzuheben ist. */
+			if (a->html && a->menge > 1024) {
+				ns_meldung_abgeschnitten(0);
+				m.type = FETCH_HEADER;
+				m.data.header_or_data.buf = (const uint8_t *)"";
+				m.data.header_or_data.len = 0;
+				melden(a, &m);
+				if (!a->abgebrochen) {
+					m.type = FETCH_FINISHED;
+					melden(a, &m);
+				}
+				return true;
+			}
 			m.type = FETCH_ERROR;
-			m.data.error = e.text;
+			m.data.error = e.text != NULL ? e.text : "NoMemory";
 			melden(a, &m);
 			return true;
 		}
 	}
 	return a->abgebrochen;
+}
+
+/* Mit dem nächsten Stück der Seite warten, bis ihre Stylesheets da sind? (Ohne
+ * JavaScript lädt daneben kaum etwas anderes; mit wartet sie auf Skripte.) */
+static bool html_wartet(struct abruf *a)
+{
+	uint64_t jetzt = 0;
+	if (!a->html || a->menge <= NS_HTML_MIN || a->fertig || a->abgebrochen || alle == a && a->next == NULL ||
+	    !html_nach_heap() || !ns_ohne_js(a->url) ||
+	    ns_programm_frei() >= NS_HTML_RESERVE + NS_HTML_STILE + (size_t)(ns_elemente - a->elemente) * NS_HTML_JE_ELEMENT)
+		return false;
+	nsu_getmonotonic_ms(&jetzt);
+	if (a->wartet_ab == 0)
+		a->wartet_ab = jetzt;
+	return jetzt - a->wartet_ab < NS_HTML_WARTET_MS;
 }
 
 static void abruf_abfragen(lwc_string *schema)
@@ -657,6 +897,8 @@ static void abruf_abfragen(lwc_string *schema)
 	for (a = alle; a != NULL; a = next) {
 		next = a->next;
 		if (a->gesperrt || lwc_string_caseless_isequal(a->schema, schema, &gleich) != lwc_error_ok || !gleich)
+			continue;
+		if (html_wartet(a))
 			continue;
 		if (a->fertig || verarbeiten(a)) {
 			/* NetSurf gibt den Abruf frei (ruft abruf_freigeben) */

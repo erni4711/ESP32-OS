@@ -133,6 +133,47 @@ fn prog_maus_spaet() {
     }
 }
 
+/// Tipps ins Fenster „Karten“ (Lage und Bits von 37.3), und ob es noch
+/// beschäftigt ist.
+static TIPPS: std::sync::Mutex<Vec<(i32, i32, u32)>> = std::sync::Mutex::new(Vec::new());
+static BESCHAEFTIGT: AtomicBool = AtomicBool::new(false);
+/// Der nächste Tipp kommt, während es das Drücken (1) oder Loslassen (2) des
+/// vorigen gerade liest.
+static MITTEN: AtomicU32 = AtomicU32::new(0);
+
+/// Dreht nach jedem Tipp eine Karte um, wie die Spiele.
+fn prog_karten() {
+    sys::maske(0x27);
+    loop {
+        match sys::warte_ereignis() {
+            1 => {
+                sys::fenster(100 << 16 | 199, 100 << 16 | 149, 0x34_E0E0E0, 0, Some("Karten"));
+                BEREIT.store(true, Ordering::SeqCst);
+            }
+            6 => {
+                let m = sys::maus(3);
+                LATCH.fetch_or(m, Ordering::SeqCst);
+                let teil = if m & 1 << 8 != 0 { 1 } else { m >> 15 & 2 };
+                if teil != 0 && MITTEN.compare_exchange(teil, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                    sys::eingabe::maus(130, 140, 1);
+                    sys::eingabe::maus(130, 140, 0);
+                }
+                // (mit der rechten Taste will es die Lage nicht wissen; sonst
+                // fragt es immer danach, wie „Paare“)
+                if m & 2 << 8 == 0
+                    && let Some((x, y)) = sys::druck_lage_holen()
+                {
+                    kern::kern_abschnitt(|| TIPPS.lock().unwrap().push((x, y, m & 0x7_071F)));
+                }
+                while BESCHAEFTIGT.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// System-Fenster der obersten Ebene (wie die Bildschirmtastatur)
 fn prog_oben() {
     sys::fenster(110 << 16 | 59, 130 << 16 | 39, 0x01_000000, 0, None);
@@ -206,6 +247,20 @@ fn prog_info() {
         let gut = !q.is_null() && *q.add(999) == 0x5A;
         gut && sys::speicher_frei(q)
     };
+    // Aus C (68.13) meldet eine zweite Freigabe „abgelehnt“ (2) und nicht
+    // „fremder Block“ (0): Den gäbe die C-Bibliothek dem System zurück.
+    #[cfg(target_pointer_width = "32")]
+    let ok2 = ok2 && {
+        let frei = |p: *mut u8| {
+            let mut r = kern::abi::Regs { eax: 68, ebx: 13, ecx: p as usize as u32, ..Default::default() };
+            // SAFETY: gültige Register; der Kern prüft den Block.
+            unsafe { kern::abi::kos_syscall(&mut r) };
+            r.eax
+        };
+        let q = sys::speicher_holen(1000);
+        let mut fremd = 0u8;
+        frei(q) == 1 && frei(q) == 2 && frei(&raw mut fremd) == 0
+    };
     // Stil 48
     let mut f = [0u8; 40];
     sys::stil(3, 0, 40, &mut f);
@@ -227,16 +282,17 @@ fn prog_info() {
 }
 
 static PROGRAMME: &[ProgrammEintrag] = &[
-    ProgrammEintrag { name: "zeichnen", heap_kb: 512, stapel_kb: 128, start: prog_zeichnen },
-    ProgrammEintrag { name: "maus", heap_kb: 256, stapel_kb: 128, start: prog_maus },
-    ProgrammEintrag { name: "maus_spaet", heap_kb: 256, stapel_kb: 128, start: prog_maus_spaet },
-    ProgrammEintrag { name: "oben", heap_kb: 64, stapel_kb: 64, start: prog_oben },
-    ProgrammEintrag { name: "grosses_fenster", heap_kb: 64, stapel_kb: 64, start: prog_grosses_fenster },
-    ProgrammEintrag { name: "zeit", heap_kb: 64, stapel_kb: 64, start: prog_zeit },
-    ProgrammEintrag { name: "zeit2", heap_kb: 64, stapel_kb: 64, start: prog_zeit2 },
-    ProgrammEintrag { name: "info", heap_kb: 256, stapel_kb: 128, start: prog_info },
-    ProgrammEintrag { name: "zeiger", heap_kb: 256, stapel_kb: 128, start: prog_zeiger },
-    ProgrammEintrag { name: "reserve", heap_kb: 256, stapel_kb: 64, start: prog_reserve },
+    ProgrammEintrag { name: "zeichnen", heap_kb: 512, bild_kb: 0, stapel_kb: 128, start: prog_zeichnen },
+    ProgrammEintrag { name: "maus", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: prog_maus },
+    ProgrammEintrag { name: "maus_spaet", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: prog_maus_spaet },
+    ProgrammEintrag { name: "karten", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: prog_karten },
+    ProgrammEintrag { name: "oben", heap_kb: 64, bild_kb: 0, stapel_kb: 64, start: prog_oben },
+    ProgrammEintrag { name: "grosses_fenster", heap_kb: 64, bild_kb: 0, stapel_kb: 64, start: prog_grosses_fenster },
+    ProgrammEintrag { name: "zeit", heap_kb: 64, bild_kb: 0, stapel_kb: 64, start: prog_zeit },
+    ProgrammEintrag { name: "zeit2", heap_kb: 64, bild_kb: 0, stapel_kb: 64, start: prog_zeit2 },
+    ProgrammEintrag { name: "info", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: prog_info },
+    ProgrammEintrag { name: "zeiger", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: prog_zeiger },
+    ProgrammEintrag { name: "reserve", heap_kb: 256, bild_kb: 0, stapel_kb: 64, start: prog_reserve },
 ];
 
 // ------------------------------------------------------------ Hilfen
@@ -409,6 +465,57 @@ fn druck_lage_beim_ziehen() {
     sys::eingabe::maus(190, 170, 0);
     // Arbeitsbereich ab (100+5, 100+22)
     bis(|| DRUCK.load(Ordering::SeqCst) == (45 << 16 | 38), "Lage des Drückens");
+    beenden(pid);
+}
+
+/// Wer schneller tippt, als das Programm zeichnet: Jeder Tipp kommt an, der
+/// Reihe nach und an seiner Stelle. (Vorher galt nur der letzte: Bei „Paare“
+/// blieb die erste von zwei schnell angetippten Karten liegen.)
+#[test]
+fn schnelle_tipps_gelten_alle() {
+    let _g = init();
+    let pid = kern::starte_name("karten").unwrap();
+    bis(|| BEREIT.load(Ordering::SeqCst), "Fenster");
+    let tipps = || TIPPS.lock().unwrap().clone();
+    let tippen = |x: i32, y: i32| {
+        sys::eingabe::maus(x, y, 1);
+        sys::eingabe::maus(x, y, 0);
+    };
+    // Arbeitsbereich ab (100+5, 100+22); gedrückt und schon wieder los
+    const TIPP: u32 = 1 << 8 | 1 << 16;
+    BESCHAEFTIGT.store(true, Ordering::SeqCst);
+    tippen(150, 160);
+    bis(|| tipps().len() == 1, "erster Tipp");
+    // Das Programm zeichnet noch
+    tippen(160, 170);
+    tippen(170, 180);
+    sys::eingabe::maus(180, 190, 1);
+    BESCHAEFTIGT.store(false, Ordering::SeqCst);
+    bis(|| tipps().len() == 4, "alle vier Tipps");
+    // (den ersten las es vielleicht schon vor dem Loslassen)
+    assert_eq!((tipps()[0].0, tipps()[0].1), (45, 38));
+    assert_eq!(tipps()[1..3], [(55, 48, TIPP | 1), (65, 58, TIPP | 1)], "Lage und Tasten");
+    assert_eq!(tipps()[3], (75, 68, 1 << 8 | 1), "Der Finger liegt noch");
+    sys::eingabe::maus(180, 190, 0);
+    // Was es gelesen, aber nicht abgeholt hat, kommt später nicht nach
+    sys::eingabe::maus(150, 200, 2);
+    sys::eingabe::maus(150, 200, 0);
+    bis(|| LATCH.load(Ordering::SeqCst) & 1 << 17 != 0, "rechte Taste gelesen");
+    tippen(200, 210);
+    bis(|| tipps().len() == 5, "Tipp danach");
+    assert_eq!((tipps()[4].0, tipps()[4].1), (95, 88));
+    // Einer kommt genau zwischen Lesen und Abholen
+    MITTEN.store(1, Ordering::SeqCst);
+    tippen(140, 150);
+    bis(|| tipps().len() == 7, "Tipp beim Lesen");
+    // und einer, während es nur das Loslassen liest
+    sys::eingabe::maus(140, 150, 1);
+    bis(|| tipps().len() == 8, "Finger liegt");
+    MITTEN.store(2, Ordering::SeqCst);
+    sys::eingabe::maus(140, 150, 0);
+    bis(|| tipps().len() == 9, "Tipp beim Loslassen");
+    assert_eq!(tipps()[5..].iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), [(35, 28), (25, 18), (35, 28), (25, 18)]);
+    assert!(tipps().iter().all(|t| t.2 & 1 << 8 != 0), "Jede Lage kommt mit ihrem Drücken: {:?}", tipps());
     beenden(pid);
 }
 

@@ -39,8 +39,19 @@ while (1)
 }
 //--------
 
+/* ESP32-OS: function 9 pads the name (11 bytes from +10) with spaces */
+static void name_trim(char buf1k[])
+{
+	int j;
+	for (j = 20; j >= 10 && buf1k[j] == ' '; j--)
+		buf1k[j] = 0;
+}
+
 #include "globals.h"
 #include "prototypes.h"
+
+/* ESP32-OS (kolibri/src/konsole.rs): same file, even if the paths differ? */
+extern int __stdcall kos_gleiche_datei(const char *a, const char *b);
 
 // from main file (shell.c). TODO - in future move to library
 void get_file_dir_loc(char *filepath, char *dir_path);

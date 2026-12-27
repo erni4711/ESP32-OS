@@ -78,5 +78,10 @@ unsigned esp32os_sd_mb(void)
  * Einstellungen (P3): Gesamt und frei in Bytes. 0 = ok. */
 int esp32os_fat_info(const char* ort, uint64_t* gesamt, uint64_t* frei)
 {
+    /* (FAT merkt sich den freien Platz: Auch von einer Karte, die nicht mehr
+     * steckt, wüsste es ihn) */
+    if (karte && strcmp(ort, "/sdcard") == 0 && sdmmc_get_status(karte) != ESP_OK) {
+        return ESP_ERR_NOT_FOUND;
+    }
     return esp_vfs_fat_info(ort, gesamt, frei);
 }

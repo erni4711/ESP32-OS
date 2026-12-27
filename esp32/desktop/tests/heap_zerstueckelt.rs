@@ -52,6 +52,16 @@ fn dateimanager_bei_zerstueckeltem_heap() {
     kern::beende(pid);
     bis(|| !offen("dateimanager"), "Dateimanager zu");
 
+    // 25.12.: Es genügt, dass das Fenster in den grössten Block passt; die
+    // Reserve darf woanders liegen
+    // (Kalender: Fenster 301 KB; darunter startet gar kein Programm mehr)
+    kern::grafik::TEST_SYSTEM_FREI.store(540 * 1024, Relaxed);
+    let pid = kern::starte_name("kalender").unwrap();
+    bis(|| kern::sys::fenster_liste().iter().any(|f| f.pid == pid), "Fenster des Kalenders");
+    assert!(kern::neue_abstuerze().is_empty());
+    kern::beende(pid);
+    bis(|| !offen("kalender"), "Kalender zu");
+
     // wirklich knapp (gesamt kaum über dem Vorbehalt): sauber abgelehnt
     kern::grafik::TEST_SYSTEM_GESAMT.store(kern::grafik::RESERVE + kern::grafik::VORBEHALT_DIENSTE + 16 * 1024, Relaxed);
     kern::starte_name("dateimanager").unwrap();
@@ -59,7 +69,6 @@ fn dateimanager_bei_zerstueckeltem_heap() {
     kern::aufraeumen();
     let a = kern::neue_abstuerze();
     assert!(a.iter().any(|(n, e)| *n == "dateimanager" && *e == kern::Ende::SpeicherVoll), "Dateimanager endet sauber: {a:?}");
-
 
     // Lauf 4: das Startmenü (Dienst) bei zerstückeltem Heap – grösster Block
     // 400 KB (Menü am PC 353 KB, am Board 298 KB), gesamt reichlich: das Menü

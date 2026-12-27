@@ -14,23 +14,23 @@ Thanks for your interest in ESP32-OS! Bug reports, ideas, tests on your own boar
 
 Use the *Bug report* template. The most helpful information is:
 
-- ESP32-OS version (*Settings → System*) and how you installed it (web flasher, espflash, own build)
-- Chip revision of your board (v1.x or v3.x)
+- ESP32-OS version (*Settings → System*; from 1.4 in the styles Liquid Glass and Plain *Settings → Updates*) and how you installed it (web flasher, update over Wi-Fi, espflash, own build)
+- Your board (Waveshare or Guition) and its chip revision (v1.x or v3.x)
 - Exact steps to reproduce, what you expected and what happened
-- The serial log from the USB TO UART port, if you can capture it (for example with `espflash monitor`)
+- The serial log, if you can capture it (for example with `espflash monitor`; Waveshare: port *USB TO UART*, Guition: *USB JTAG/serial debug unit*)
 - A photo or screenshot (the screenshot tool is in the start menu) if it is a display problem
 
 ## Development setup
 
-Requirements and steps are in the README under [Building](README.md#building). On macOS or Linux use `esp32/firmware/build_flash.sh --board waveshare|guition`; the PC tests are set up for Windows. In short, on Windows (Waveshare):
+Requirements and steps are in the README under [Building](README.md#building). On macOS or Linux use `esp32/firmware/build_flash.sh --board waveshare|guition`; the PC tests are set up for Windows. In short, on Windows (for the Guition add `-Board guition` to the last two lines):
 
 ```powershell
-python esp32\netsurf\werkzeuge\quellen_holen.py
-powershell -File esp32\firmware\bauen_flashen.ps1 -NurBauen
-powershell -File esp32\firmware\bauen_flashen.ps1 -Port COM3
+python esp32\netsurf\werkzeuge\quellen_holen.py   # only for the PC tests; the build script does it by itself
+powershell -ExecutionPolicy Bypass -File esp32\firmware\bauen_flashen.ps1 -NurBauen
+powershell -ExecutionPolicy Bypass -File esp32\firmware\bauen_flashen.ps1 -Port COM3
 ```
 
-Run the PC tests (Git Bash) before you open a pull request:
+Run the PC tests (Git Bash; once before: `rustup target add i686-pc-windows-msvc`) before you open a pull request:
 
 ```bash
 bash esp32/werkzeuge/alle_tests.sh
@@ -49,7 +49,7 @@ bash esp32/werkzeuge/alle_tests.sh
 
 - Source code, comments and file names are partly in German. You may write new code and comments in English or German; please stay consistent within a file.
 - Original KolibriOS C programs should run unchanged. Fix compatibility problems in the Rust system functions, not in the KolibriOS programs.
-- Memory is tight (internal RAM, 10 MB for the browser). Mention memory impact in the pull request if your change allocates a lot.
+- Memory is tight (internal RAM, 10.5 MB for the browser, 12.5 MB on the Guition). Mention memory impact in the pull request if your change allocates a lot.
 - Shell scripts must use LF line endings (enforced by `.gitattributes`).
 
 ## Licensing

@@ -72,10 +72,14 @@ pub fn stand() -> (u32, u32, u32, u32) {
 pub fn zeile(sekunden: u64) -> String {
     let (i, ib, p, pb) = stand();
     // SAFETY: reine Abfragen.
-    let (imin, pmin) = unsafe {
+    let (imin, pmin, dma, dmin) = unsafe {
+        // (davon für DMA: ohne das LP-RAM, das nur Stapel aufnimmt)
+        let d = sys::MALLOC_CAP_INTERNAL | sys::MALLOC_CAP_DMA;
         (
             sys::heap_caps_get_minimum_free_size(sys::MALLOC_CAP_INTERNAL) / 1024,
             sys::heap_caps_get_minimum_free_size(sys::MALLOC_CAP_SPIRAM) / 1024,
+            sys::heap_caps_get_free_size(d) / 1024,
+            sys::heap_caps_get_minimum_free_size(d) / 1024,
         )
     };
     let programme: Vec<String> = kern::prozess::speicher_liste()
@@ -84,12 +88,15 @@ pub fn zeile(sekunden: u64) -> String {
         .collect();
     // M6: Anteil der Fensterpuffer am Kern-System
     let fenster = kern::fenster::fensterpuffer();
+    // Was dort sonst liegt: „34×14“ = 14 Blöcke zu 34 KB
+    let grosse: Vec<String> = kern::grosse_bloecke().into_iter().take(12).map(|(kb, n)| if n > 1 { format!("{kb}×{n}") } else { kb.to_string() }).collect();
     let pool = crate::kern_board::pool_stand().map_or(String::new(), |(f, b, g, s)| format!(" Pool {f}/{g} KB (Block {b}, System {s})"));
     format!(
-        "SPEICHER t={sekunden}s intern frei {i} KB (Block {ib}, Min {imin}) PSRAM frei {p} KB (Block {pb}, Min {pmin}){pool} Kern-System {} KB (Fenster {} KB in {}) | {}",
+        "SPEICHER t={sekunden}s intern frei {i} KB (Block {ib}, Min {imin}; für DMA {dma}, Min {dmin}) PSRAM frei {p} KB (Block {pb}, Min {pmin}){pool} Kern-System {} KB (Fenster {} KB in {}; grosse Blöcke {}) | {}",
         kern::system_belegt() / 1024,
         fenster.0 / 1024,
         fenster.1,
+        grosse.join(" "),
         programme.join(", ")
     )
 }

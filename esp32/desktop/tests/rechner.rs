@@ -1,7 +1,7 @@
 //! A2-Nachweis (PC): Rechner per Touch – „12 × 3,5 =“ ergibt 42.
 
 use desktop::gesten::Gesten;
-use desktop::rechner::{FX, FY, anzeige_zuletzt, tastenmitte};
+use desktop::rechner::{anzeige_lage, anzeige_zuletzt, fensterlage, tastenmitte};
 use kern::{KernAlloc, sys};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -40,13 +40,15 @@ impl Finger {
     }
 }
 
-/// Arbeitsbereich des Fensters (Rand 5, Kopf 48).
-const AX: i32 = FX + 5;
-const AY: i32 = FY + 48;
+/// Mitte der Taste `c` auf dem Bildschirm (Rand 5, Kopf 48).
+fn taste(c: char) -> (i32, i32) {
+    let ((fx, fy, ..), (x, y)) = (fensterlage(), tastenmitte(c).unwrap());
+    (fx + 5 + x, fy + 48 + y)
+}
 
 #[test]
 fn rechner_12_mal_3_5() {
-    let wurzel = std::env::temp_dir().join("esp32os_a2_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_a2_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\n").unwrap();
@@ -62,8 +64,8 @@ fn rechner_12_mal_3_5() {
     bis(|| anzeige_zuletzt() == "0", "Rechner offen");
     let mut f = Finger { g: Gesten::default(), t: 1000 };
     for c in "12*3,5=".chars() {
-        let (x, y) = tastenmitte(c).unwrap();
-        f.tippen(AX + x, AY + y);
+        let (x, y) = taste(c);
+        f.tippen(x, y);
     }
     bis(|| anzeige_zuletzt() == "42", "12 × 3,5 = 42");
     std::thread::sleep(Duration::from_millis(300));
@@ -73,17 +75,33 @@ fn rechner_12_mal_3_5() {
 
     // Randfälle aus dem Review (19.12.): Rundungsrest, ± nach einer
     // Rechenart, führende Null nach ±, Ziffer nach %
-    for (tasten, soll) in [("C0,3-0,1-0,2=", "0"), ("C5+n3=", "2"), ("C0n5", "-5"), ("C200+10%5=", "205")] {
+    for (tasten, soll) in [("C0,3-0,1-0,2=", "0"), ("C5+n3=", "2"), ("C0n5", "-5"), ("C200+10%5=", "205"), ("C5/0=+", "Error"), ("7", "7"), ("*6=", "42")] {
         for c in tasten.chars() {
-            let (x, y) = tastenmitte(c).unwrap();
-            f.tippen(AX + x, AY + y);
+            let (x, y) = taste(c);
+            f.tippen(x, y);
         }
         bis(|| anzeige_zuletzt() == soll, tasten);
     }
 
+    // Englisch: Punkt als Dezimalzeichen
+    for c in "C0,1+0,25=".chars() {
+        let (x, y) = taste(c);
+        f.tippen(x, y);
+    }
+    bis(|| anzeige_zuletzt() == "0.35", "0.1 + 0.25 = 0.35");
+    for c in "C205".chars() {
+        let (x, y) = taste(c);
+        f.tippen(x, y);
+    }
+
+    // derselbe Rand wie bei den anderen Fenstern, Tasten hoch genug
+    let (_, y, _, h) = fensterlage();
+    assert_eq!((y, 360 - desktop::shell::LEISTE_H - y - h), (4, 2), "Rand oben und unten");
+    assert!(tastenmitte('7').unwrap().1 - tastenmitte('C').unwrap().1 >= 42, "Tastenreihe");
+
     // Z44: Tipp auf die Anzeige kopiert die Zahl in die Zwischenablage
-    let (x, y, w, h) = desktop::rechner::ANZEIGE;
-    f.tippen(AX + x + w / 2, AY + y + h / 2);
+    let ((fx, fy, ..), (x, y, w, h)) = (fensterlage(), anzeige_lage());
+    f.tippen(fx + 5 + x + w / 2, fy + 48 + y + h / 2);
     bis(|| sys::ablage_text().as_deref() == Some("205"), "Anzeige kopiert");
     std::thread::sleep(Duration::from_millis(200));
     let (w, h, px) = sys::foto();

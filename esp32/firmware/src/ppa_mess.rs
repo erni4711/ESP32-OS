@@ -2,7 +2,7 @@
 //! einen Block in den Bildspeicher, je nach Blockhöhe? Beim Desktop liegt
 //! ein Streifen (8 Quellzeilen → 1280×16 Panelpixel) gedreht als 16 Pixel
 //! breites Band im Bildspeicher, je Panelzeile also nur 32 Byte am Stück.
-//! Gemessen wird bei laufender Anzeige (sie liest den PSRAM mit 55 Hz mit):
+//! Gemessen wird bei laufender Anzeige (sie liest den PSRAM ständig mit):
 //! Quelle im PSRAM, 1280 × {16, 32, 64, 128} gedreht (90°) in einen
 //! Bildspeicher, dazu ungedreht als Vergleich. Ergebnis ins Protokoll.
 

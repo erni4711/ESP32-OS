@@ -65,7 +65,7 @@ fn sudoku_per_finger_loesen() {
     let saat = 7;
     let s = Spiel::neu(saat, 0);
     SAAT.store(saat, Ordering::Relaxed);
-    starten("sudoku", &std::env::temp_dir().join("esp32os_sudoku_loesen"));
+    starten("sudoku", &std::env::temp_dir().join(format!("esp32os_sudoku_loesen_{}", std::process::id())));
     let frei = s.vorgabe.iter().filter(|&&v| !v).count() as u32;
     bis(|| zahl("frei ") == frei, "Rätsel wie berechnet");
     let mut g = Gesten::default();

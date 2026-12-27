@@ -173,6 +173,50 @@
   const AKTUELL = Symbol('aktuell');
   G.__ns_ereignis_proto = () => NativesEreignis.prototype;
 
+  // MutationObserver: meldet in einer Mikroaufgabe, was Skripte umbauen. Erst
+  // der erste Beobachter legt sich vor N.baum und die anderen, ohne ihn kostet
+  // es nichts. Was der Parser anhängt, kommt zusammen bei DOMContentLoaded.
+  const beobachter = new Set();
+  let geplant = false, davor = false;
+  function umbau(type, target, mehr) {
+    for (const b of beobachter) for (const [k, o] of b._z) {
+      if (!o[type] || !(k === target || o.subtree && k.contains(target)) || (o.attributeFilter && mehr.attributeName && !o.attributeFilter.includes(mehr.attributeName))) continue;
+      b._l.push({ type, target, addedNodes: nodeList([]), removedNodes: nodeList([]), previousSibling: null, nextSibling: null, attributeName: null, oldValue: null, ...mehr });
+      break;
+    }
+    if (geplant || !beobachter.size) return;
+    geplant = true;
+    Promise.resolve().then(() => {
+      geplant = false;
+      for (const b of [...beobachter]) {
+        const l = b.takeRecords();
+        if (l.length) try { b._f.call(b, l, b); } catch (e) { melden(e); }
+      }
+    });
+  }
+  function davorLegen() {
+    const { baum, attrSetzen, textSetzen, wertSetzen } = N, kinder = (n) => nodeList(N.kinder(n, false));
+    davor = true;
+    N.baum = (art, p, c, r) => {
+      const neu = art === 2 ? [] : c.nodeType === FRAGMENT ? N.kinder(c, false) : [c], weg = art === 2 ? [c] : art === 3 ? [r] : [];
+      baum(art, p, c, r);
+      umbau('childList', p, { addedNodes: nodeList(neu), removedNodes: nodeList(weg) });
+    };
+    N.attrSetzen = (...a) => { const oldValue = N.attr(a[0], a[1]); attrSetzen(...a); umbau('attributes', a[0], { attributeName: a[1], oldValue }); };
+    N.textSetzen = (n, t) => { const removedNodes = kinder(n); textSetzen(n, t); umbau('childList', n, { addedNodes: kinder(n), removedNodes }); };
+    N.wertSetzen = (n, t) => { const oldValue = N.wert(n); wertSetzen(n, t); umbau('characterData', n, { oldValue }); };
+  }
+  class MutationObserver {
+    constructor(f) { this._f = f; this._z = new Map(); this._l = []; }
+    observe(ziel, o) {
+      this._z.set(ziel, { attributes: !!(o.attributeFilter || o.attributeOldValue), characterData: !!o.characterDataOldValue, ...o });
+      beobachter.add(this);
+      if (!davor) davorLegen();
+    }
+    disconnect() { this._z.clear(); this._l = []; beobachter.delete(this); }
+    takeRecords() { return this._l.splice(0); }
+  }
+
   // Eigene Felder des Skript-Ereignisses (detail, key …) aufs native übertragen
   G.__ns_neues_ereignis = (nativ, eigen) => {
     if (!eigen || typeof eigen !== 'object') return;
@@ -225,7 +269,7 @@
   // on<typ>-Eigenschaften
   const ON = ['click', 'dblclick', 'mousedown', 'mouseup', 'mouseover', 'mouseout', 'mousemove', 'mouseenter', 'mouseleave',
     'keydown', 'keyup', 'keypress', 'input', 'change', 'submit', 'reset', 'focus', 'blur', 'load', 'error', 'scroll', 'resize',
-    'touchstart', 'touchend', 'touchmove', 'pointerdown', 'pointerup', 'pointermove', 'select', 'contextmenu', 'wheel'];
+    'touchstart', 'touchend', 'touchmove', 'pointerdown', 'pointerup', 'pointermove', 'select', 'contextmenu', 'wheel', 'popstate'];
   function onDefinieren(proto) {
     for (const typ of ON) {
       Object.defineProperty(proto, 'on' + typ, {
@@ -415,23 +459,29 @@
   }
   function passtListe(el, liste) { return liste.some(kette => passtKette(el, kette, kette.length - 1)); }
 
-  function* elemente(wurzel) {
-    // Tiefensuche ohne Rekursion
-    let n = wurzel.firstChild;
-    while (n) {
-      if (n.nodeType === ELEMENT) yield n;
-      if (n.firstChild) { n = n.firstChild; continue; }
-      while (n && !n.nextSibling) { n = n.parentNode; if (n === wurzel) return; }
-      if (n) n = n.nextSibling;
+  // Was N.suchen von einem Selektor prüfen kann: je Kette vom letzten Glied
+  // Name, id, Klassen und das erste Attribut. `genau`: Mehr steht nicht darin.
+  function vorauswahl(liste) {
+    if (liste.length > 16) return { genau: false, f: ['', '', '', ''] };
+    let genau = true;
+    const f = [];
+    for (const kette of liste) {
+      const t = kette[kette.length - 1].t;
+      f.push(t.tag && t.tag !== '*' ? t.tag : '', t.id || '', t.klassen.join(' '), t.attr.length ? t.attr[0][0] : '');
+      if (kette.length > 1 || t.pseudo.length || t.klassen.length > 8 || t.attr.length > 1 || t.attr.length && t.attr[0][1] !== null) genau = false;
     }
+    return { genau, f };
   }
   function abfragen(wurzel, sel, alle) {
-    const liste = selParsen(String(sel));
+    const liste = selParsen(String(sel)), { genau, f } = liste.wahl ??= vorauswahl(liste);
+    if (genau) { const r = N.suchen(wurzel, null, f, alle ? 0 : 1); return alle ? r : r.length ? r[0] : null; }
     const r = [];
-    for (const el of elemente(wurzel)) {
-      if (passtListe(el, liste)) { if (!alle) return el; r.push(el); }
+    for (let nach = null, n = alle ? 0 : 8; ; n *= 4) {
+      const da = N.suchen(wurzel, nach, f, n);
+      for (const el of da) if (passtListe(el, liste)) { if (!alle) return el; r.push(el); }
+      if (alle || da.length < n) return alle ? r : null;
+      nach = da[n - 1];
     }
-    return alle ? r : null;
   }
 
   // ------------------------------------------------------------ Serialisieren
@@ -468,7 +518,9 @@
   class NodeList extends Array {
     item(i) { return this[i] ?? null; }
   }
-  function nodeList(a) { const l = new NodeList(); for (const x of a) l.push(x); return l; }
+  // (eine frische Liste, die sonst niemand hat)
+  const LISTE = NodeList.prototype, vererben = Object.setPrototypeOf;
+  function nodeList(a) { return vererben(a, LISTE); }
 
   class Node extends EventTarget {
     get nodeType() { return N.typ(this); }
@@ -483,7 +535,7 @@
     get lastChild() { return N.nachbar(this, 2); }
     get nextSibling() { return N.nachbar(this, 3); }
     get previousSibling() { return N.nachbar(this, 4); }
-    get childNodes() { const a = []; for (let c = this.firstChild; c; c = c.nextSibling) a.push(c); return nodeList(a); }
+    get childNodes() { return nodeList(N.kinder(this, false)); }
     get ownerDocument() { return this.nodeType === DOCUMENT ? null : document; }
     get isConnected() { for (let n = this; n; n = n.parentNode) if (n.nodeType === DOCUMENT) return true; return false; }
     hasChildNodes() { return this.firstChild !== null; }
@@ -518,21 +570,21 @@
 
   // ParentNode/ChildNode-Ergänzungen
   const Eltern = {
-    get children() { const a = []; for (let c = this.firstChild; c; c = c.nextSibling) if (c.nodeType === ELEMENT) a.push(c); return nodeList(a); },
+    get children() { return nodeList(N.kinder(this, true)); },
     get childElementCount() { return this.children.length; },
-    get firstElementChild() { for (let c = this.firstChild; c; c = c.nextSibling) if (c.nodeType === ELEMENT) return c; return null; },
-    get lastElementChild() { for (let c = this.lastChild; c; c = c.previousSibling) if (c.nodeType === ELEMENT) return c; return null; },
+    get firstElementChild() { return N.nachbar(this, 5); },
+    get lastElementChild() { return N.nachbar(this, 6); },
     append(...x) { for (const n of x) this.appendChild(knotenAus(n)); },
     prepend(...x) { const f = this.firstChild; for (const n of x) this.insertBefore(knotenAus(n), f); },
     replaceChildren(...x) { while (this.firstChild) this.removeChild(this.firstChild); this.append(...x); },
     querySelector(s) { return abfragen(this, s, false); },
     querySelectorAll(s) { return nodeList(abfragen(this, s, true)); },
-    getElementsByTagName(t) { t = String(t).toUpperCase(); return nodeList(t === '*' ? [...elemente(this)] : [...elemente(this)].filter(e => e.nodeName === t)); },
-    getElementsByClassName(k) { const ks = String(k).trim().split(/\s+/); return nodeList([...elemente(this)].filter(e => { const c = (e.getAttribute('class') || '').split(/\s+/); return ks.every(x => c.includes(x)); })); },
+    getElementsByTagName(t) { t = String(t).toUpperCase(); return nodeList(N.suchen(this, null, [t === '*' ? '' : t, '', '', ''], 0)); },
+    getElementsByClassName(k) { const ks = String(k).trim().split(/\s+/).join(' '); return nodeList(ks ? N.suchen(this, null, ['', '', ks, ''], 0) : []); },
   };
   const Kind = {
-    get nextElementSibling() { for (let c = this.nextSibling; c; c = c.nextSibling) if (c.nodeType === ELEMENT) return c; return null; },
-    get previousElementSibling() { for (let c = this.previousSibling; c; c = c.previousSibling) if (c.nodeType === ELEMENT) return c; return null; },
+    get nextElementSibling() { return N.nachbar(this, 7); },
+    get previousElementSibling() { return N.nachbar(this, 8); },
     remove() { const p = this.parentNode; if (p) p.removeChild(this); },
     before(...x) { const p = this.parentNode; if (p) for (const n of x) p.insertBefore(knotenAus(n), this); },
     after(...x) { const p = this.parentNode; if (!p) return; const r = this.nextSibling; for (const n of x) p.insertBefore(knotenAus(n), r); },
@@ -580,9 +632,15 @@
   const zuKebab = n => n.startsWith('--') ? n : n.replace(/[A-Z]/g, m => '-' + m.toLowerCase()).replace(/^(webkit|moz|ms)-/, '-$1-');
   function stilLesen(el) {
     const m = new Map();
+    let s = '';
     for (const d of (el.getAttribute('style') || '').split(';')) {
-      const i = d.indexOf(':');
-      if (i > 0) m.set(d.slice(0, i).trim().toLowerCase(), d.slice(i + 1).trim());
+      s = s ? s + ';' + d : d;
+      // „;“ in einer Zeichenkette oder Klammer (data:…;base64) trennt nicht
+      const o = s.replace(/"[^"]*"|'[^']*'/g, '');
+      if (/["']/.test(o) || o.split('(').length > o.split(')').length) continue;
+      const i = s.indexOf(':');
+      if (i > 0) m.set(s.slice(0, i).trim().toLowerCase(), s.slice(i + 1).trim());
+      s = '';
     }
     return m;
   }
@@ -729,7 +787,7 @@
   const P = HTMLElement.prototype;
   for (const [n, a, t] of [['href', 'href', 'url'], ['src', 'src', 'url'], ['action', 'action', 'url'], ['name', 'name'], ['type', 'type'],
     ['alt', 'alt'], ['rel', 'rel'], ['target', 'target'], ['placeholder', 'placeholder'], ['htmlFor', 'for'],
-    ['disabled', 'disabled', 'bool'], ['readOnly', 'readonly', 'bool'], ['required', 'required', 'bool'],
+    ['disabled', 'disabled', 'bool'], ['readOnly', 'readonly', 'bool'], ['required', 'required', 'bool'], ['open', 'open', 'bool'],
     ['multiple', 'multiple', 'bool'], ['width', 'width', 'zahl'], ['height', 'height', 'zahl'], ['method', 'method'], ['content', 'content']])
     attrEigenschaft(P, n, a, t);
   // Formularfelder (B7): libdom hält den aktuellen Wert eines input im
@@ -842,6 +900,42 @@
   // ganzen Text eines Textfelds auswählen (mit Fokus)
   P.select = function () { if (N.feldAuswahl(this)) this.dispatchEvent(new Event('select', { bubbles: true })); };
 
+  // Teile der Adresse eines Verweises (`a.pathname`)
+  for (const k of ['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin']) Object.defineProperty(P, k, {
+    configurable: true,
+    get() { if (this.nodeName === 'A') try { return new URL(this.href)[k]; } catch (e) { return ''; } },
+    set(v) {
+      if (this.nodeName !== 'A') { Object.defineProperty(this, k, { value: v, writable: true, configurable: true }); return; }
+      const u = new URL(this.href); u[k] = v; this.href = u.href;
+    },
+  });
+  P.add = function (o, vor = null) { this.insertBefore(o, typeof vor === 'number' ? this.options[vor] || null : vor); };
+  // <template>: Sein Inhalt gehört nicht zur Seite, sondern in ein Fragment
+  // (libdom hängt ihn an das Element)
+  const INHALT = Symbol('inhalt'), inhalt = Object.getOwnPropertyDescriptor(P, 'content');
+  Object.defineProperty(P, 'content', {
+    ...inhalt,
+    get() {
+      if (this.nodeName !== 'TEMPLATE') return inhalt.get.call(this);
+      if (!this[INHALT] || this.firstChild) {
+        const f = document.createDocumentFragment();
+        f.append(...this.childNodes);
+        Object.defineProperty(this, INHALT, { value: f, configurable: true });
+      }
+      return this[INHALT];
+    },
+  });
+  // <dialog>: zu ist er unsichtbar (res/default.css)
+  P.show = function () { this.open = true; };
+  P.showModal = function () { this.setAttribute('ns-modal', ''); this.open = true; };
+  P.close = function (wert) {
+    if (!this.open) return;
+    this.open = false;
+    this.removeAttribute('ns-modal');
+    if (wert !== undefined) this.returnValue = String(wert);
+    this.dispatchEvent(new Event('close'));
+  };
+
   class DocumentFragment extends Node {}
   mischen(DocumentFragment.prototype, Eltern);
   DocumentFragment.prototype.getElementById = function (id) { return this.querySelector('#' + CSS.escape(id)); };
@@ -856,9 +950,9 @@
     get body() { return this.querySelector('body'); }
     get title() { const t = this.querySelector('title'); return t ? t.textContent.trim() : ''; }
     set title(v) { let t = this.querySelector('title'); if (!t) { t = this.createElement('title'); (this.head || this.documentElement).appendChild(t); } t.textContent = v; }
-    get URL() { return N.adresse(); }
-    get documentURI() { return N.adresse(); }
-    get baseURI() { const b = this.querySelector('base[href]'); return b ? new URL(b.getAttribute('href'), N.adresse()).href : N.adresse(); }
+    get URL() { return adresse(); }
+    get documentURI() { return adresse(); }
+    get baseURI() { const b = this.querySelector('base[href]'); return b ? new URL(b.getAttribute('href'), adresse()).href : adresse(); }
     get location() { return location; }
     set location(v) { location.href = v; }
     get defaultView() { return G; }
@@ -867,8 +961,7 @@
     get charset() { return 'UTF-8'; }
     get contentType() { return 'text/html'; }
     get compatMode() { return 'CSS1Compat'; }
-    // Q3: document.implementation (häufige Abfrage alter Skripte)
-    get implementation() { return { hasFeature: () => true, createHTMLDocument: () => null }; }
+    get implementation() { return { hasFeature: () => true, createHTMLDocument: neuesDokument }; }
     // Q3: document.currentScript – das <script>-Element des laufenden
     // externen Skripts (js_quickjs.c setzt __ns_skript während js_exec).
     // Bundler (webpack/rspack) bestimmen damit ihren Pfad für Nachlade-
@@ -882,7 +975,7 @@
         const a = l[i].getAttribute('src');
         if (!a) continue;
         let ganz = a;
-        try { ganz = new URL(a, N.adresse()).href; } catch (e) { }
+        try { ganz = new URL(a, adresse()).href; } catch (e) { }
         if (ganz === n || a === n) return l[i];
       }
       return { tagName: 'SCRIPT', nodeName: 'SCRIPT', nodeType: 1, src: n, dataset: {}, getAttribute: (k) => (k === 'src' ? n : null), hasAttribute: (k) => k === 'src' };
@@ -891,7 +984,7 @@
     get hidden() { return false; }
     get activeElement() { return N.aktivesFeld() || this.body; }
     get referrer() { return ''; }
-    get domain() { try { return new URL(N.adresse()).hostname; } catch (e) { return ''; } }
+    get domain() { try { return new URL(adresse()).hostname; } catch (e) { return ''; } }
     // http(s): NetSurfs Cookie-Ablage (B7; $Version/$Path
     // der RFC-2965-Form weglassen); sonst nur für diese Seite
     get cookie() {
@@ -915,6 +1008,8 @@
     createTextNode(t) { return N.erzeugen(1, String(t)); }
     createComment(t) { return N.erzeugen(2, String(t)); }
     createDocumentFragment() { return N.erzeugen(3); }
+    importNode(n, tief) { return n.cloneNode(tief); }
+    adoptNode(n) { if (n.parentNode) n.parentNode.removeChild(n); return n; }
     createEvent(t) { return new (/Mouse/.test(t) ? MouseEvent : /Key/.test(t) ? KeyboardEvent : /Custom/.test(t) ? CustomEvent : Event)(''); }
     hasFocus() { return true; }
     write(...t) { const b = this.body || this.documentElement; if (b) b.insertAdjacentHTML('beforeend', t.join('')); }
@@ -926,6 +1021,18 @@
   }
   mischen(Document.prototype, Eltern);
   onDefinieren(Document.prototype);
+  // Ein Dokument neben der Seite, zum Zerlegen von HTML: ein Fragment, das sich
+  // wie ein Dokument benimmt. (Ohne läuft jQuery 3 gar nicht erst an.)
+  function neuesDokument(titel) {
+    const d = Object.setPrototypeOf(document.createDocumentFragment(), Document.prototype), h = d.createElement('html');
+    h.append(d.createElement('head'), d.createElement('body'));
+    d.append(h);
+    d.getElementById = DocumentFragment.prototype.getElementById;
+    if (titel !== undefined) d.title = titel;
+    return d;
+  }
+  class DOMParser { parseFromString(t) { const d = neuesDokument(); d.body.innerHTML = t; return d; } }
+
   Event.prototype.initEvent = function (t, b, c) { this.type = String(t); this.bubbles = !!b; this.cancelable = !!c; };
   CustomEvent.prototype.initCustomEvent = function (t, b, c, d) { this.initEvent(t, b, c); this.detail = d; };
 
@@ -949,6 +1056,15 @@
       if (!k.startsWith('on') || k.length < 3) continue;
       const typ = k.slice(2);
       try {
+        // `onclick="dlg.showModal()"`: Elemente mit `id` heissen auch so
+        for (const n of v.match(/(?<![\w$.])[A-Za-z_$][\w$]*(?=\s*\.)/g) || []) {
+          if (n in G || n === 'this' || n === 'event') continue;
+          Object.defineProperty(G, n, {
+            configurable: true,
+            get: () => document.getElementById(n) || undefined,
+            set(w) { Object.defineProperty(G, n, { value: w, writable: true, configurable: true, enumerable: true }); },
+          });
+        }
         const f = new Function('event', v);
         if (el.nodeName === 'BODY' && (typ === 'load' || typ === 'unload' || typ === 'resize' || typ === 'scroll')) G['on' + typ] = f;
         else {
@@ -967,6 +1083,7 @@
   function dclFeuern() {
     if (dclGefeuert) return;
     dclGefeuert = true;
+    if (document.body) umbau('childList', document.body, { addedNodes: document.body.childNodes });
     bereit = 'interactive';
     document.dispatchEvent(new Event('readystatechange'));
     document.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true }));
@@ -981,6 +1098,34 @@
       ev.target = document;
       fensterAufrufen(ev, 2);
     }
+  };
+
+  // Einträge, die ein Skript in den Verlauf legt (pushState): Sie gehören zur
+  // geladenen Seite, NetSurfs eigener Verlauf kennt sie nicht.
+  const besuche = [{ s: null, u: '' }];
+  let stelle = 0;
+  function adresse() { return besuche[stelle].u || N.adresse(); }
+  const anzeigen = (u, i, n) => N.adresszeile(u, i, n - 1 - i, !document.querySelector('base[href]'));
+  // Eintrag i von danach n
+  const eintragen = (s, u, i, n) => {
+    u = u === undefined || u === null ? adresse() : new URL(String(u), document.baseURI).href;
+    if (!anzeigen(u, i, n)) throw new Error('SecurityError: Adresse einer fremden Herkunft');
+    besuche.length = n;
+    besuche[i] = { s: s === undefined ? null : s, u };
+    stelle = i;
+  };
+  // n Einträge weiter; false: so weit reichen die der Seite nicht
+  G.__ns_verlauf = (n) => {
+    const i = stelle + n;
+    if (!besuche[i]) return false;
+    stelle = i;
+    anzeigen(adresse(), i, besuche.length);
+    setTimeout(() => {
+      const ev = new Event('popstate');
+      ev.state = besuche[stelle].s;
+      fensterAufrufen(ev, 2);
+    }, 0);
+    return true;
   };
 
   // ------------------------------------------------------------ Fenster
@@ -1067,6 +1212,13 @@
     if (w !== undefined) i.setAttribute('width', String(w));
     if (h !== undefined) i.setAttribute('height', String(h));
     return i;
+  };
+  G.Option = function Option(text, wert, vorgabe, an) {
+    const o = document.createElement('option');
+    if (text !== undefined) o.textContent = text;
+    if (wert !== undefined) o.setAttribute('value', wert);
+    if (vorgabe || an) o.setAttribute('selected', '');
+    return o;
   };
 
   // URL und URLSearchParams (QuickJS hat keine)
@@ -1169,18 +1321,18 @@
 
   // location
   const location = {
-    get href() { return N.adresse(); },
+    get href() { return adresse(); },
     set href(v) { N.geheZu(String(v)); },
     assign(v) { N.geheZu(String(v)); },
     replace(v) { N.geheZu(String(v)); },
-    reload() { N.geheZu(N.adresse()); },
-    toString() { return N.adresse(); },
+    reload() { N.geheZu(adresse()); },
+    toString() { return adresse(); },
   };
   for (const k of ['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin']) {
     Object.defineProperty(location, k, {
       enumerable: true,
-      get() { try { return new URL(N.adresse())[k]; } catch (e) { return ''; } },
-      set(v) { if (k === 'origin') return; const u = new URL(N.adresse()); u[k] = v; N.geheZu(u.href); },
+      get() { try { return new URL(adresse())[k]; } catch (e) { return ''; } },
+      set(v) { if (k === 'origin') return; const u = new URL(adresse()); u[k] = v; N.geheZu(u.href); },
     });
   }
   G.location = location;
@@ -1250,12 +1402,16 @@
     if (x !== null && typeof x === 'object') N.rollenNach(a[2] + (x.left || 0), a[3] + (x.top || 0));
     else N.rollenNach(a[2] + (Number(x) || 0), a[3] + (Number(y) || 0));
   };
-  // Verlauf über NetSurf (B7); pushState/replaceState merken nur den
-  // Zustand – die Adresse ändert sich nicht (PLAN B7, Abweichungen)
+  // Verlauf: zuerst die Einträge der Seite, dann NetSurfs (B7)
   G.history = {
-    get length() { return N.verlaufLaenge(); }, state: null, scrollRestoration: 'auto',
-    back() { N.verlauf(-1); }, forward() { N.verlauf(1); }, go(n = 0) { N.verlauf(Math.trunc(Number(n) || 0)); },
-    pushState(s) { this.state = s; }, replaceState(s) { this.state = s; },
+    get length() { return N.verlaufLaenge() + besuche.length - 1; }, get state() { return besuche[stelle].s; }, scrollRestoration: 'auto',
+    back() { this.go(-1); }, forward() { this.go(1); },
+    go(n = 0) {
+      n = Math.trunc(Number(n) || 0);
+      if (n && __ns_verlauf(n)) return;
+      N.verlauf(n < 0 ? n + stelle : n && n - (besuche.length - 1 - stelle));
+    },
+    pushState(s, t, u) { eintragen(s, u, stelle + 1, stelle + 2); }, replaceState(s, t, u) { eintragen(s, u, stelle, besuche.length); },
   };
   G.alert = (t) => N.protokoll('alert', String(t));
   G.confirm = (t) => { N.protokoll('confirm', String(t)); return false; };
@@ -1265,7 +1421,7 @@
   G.print = () => { N.protokoll('warn', 'print(): kein Drucker'); };
   // NetSurf hat ein Fenster, das immer vorn ist: Fokus ändert nichts
   G.focus = G.blur = () => undefined;
-  // Medienabfragen (B7): Fenstergrösse, Ausrichtung, helles Farbschema,
+  // Medienabfragen (B7): Fenstergrösse, Ausrichtung, Design des Systems,
   // keine reduzierte Bewegung, Touch (kein Hover, grober Zeiger);
   // „,“ = oder, „and“ = und, „not“ kehrt eine Abfrage um
   const medienPasst = (q) => String(q).split(',').some((teil) => {
@@ -1287,7 +1443,7 @@
         case 'width': return w === px;
         case 'height': return h === px;
         case 'orientation': return wert === (w >= h ? 'landscape' : 'portrait');
-        case 'prefers-color-scheme': return wert === 'light';
+        case 'prefers-color-scheme': return wert === '' || wert === (N.dunkel() ? 'dark' : 'light');
         case 'prefers-reduced-motion': return wert === 'no-preference';
         case 'hover': case 'any-hover': return wert === 'none';
         case 'pointer': case 'any-pointer': return wert === 'coarse';
@@ -1297,8 +1453,8 @@
     });
     return nicht ? !ok : ok;
   });
-  // Bildschirm und Farbschema ändern sich nie – angemeldete Hörer
-  // werden darum nie gerufen
+  // Der Bildschirm ändert sich nie, und wechselt das Design, lädt die Seite
+  // neu (c/design.c) – angemeldete Hörer werden darum nie gerufen
   G.matchMedia = (q) => {
     const m = new EventTarget();
     Object.defineProperty(m, 'matches', { get: () => medienPasst(q), configurable: true });
@@ -1328,6 +1484,10 @@
         return holen(k.replace(/[A-Z]/g, c => '-' + c.toLowerCase()));
       },
     });
+  };
+  G.crypto = {
+    getRandomValues(a) { const u = new Uint8Array(a.buffer, a.byteOffset, a.byteLength); for (let i = 0; i < u.length; i++) u[i] = N.zufall(); return a; },
+    randomUUID() { return '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, (c) => (c ^ (N.zufall() & 15) >> c / 4).toString(16)); },
   };
   G.CSS = { escape: (s) => String(s).replace(/([^\w-])/g, '\\$1'), supports: () => false };
 
@@ -1417,7 +1577,8 @@
 
   // fetch / XMLHttpRequest (B7): abgerufen über NetSurf (c/js_quickjs.c,
   // g_abruf) – Cookies und HTTPS wie bei der Seite; fremde Herkunft nur mit
-  // Access-Control-Allow-Origin. Methoden GET, HEAD, POST.
+  // Access-Control-Allow-Origin und nur GET, HEAD, POST ohne eigene Köpfe
+  // (dafür müsste der Browser zuerst mit OPTIONS fragen).
   const abrufe = new Map();
   let abrufNr = 0;
   G.__ns_abruf = (id, status, typ, text, daten, fehler) => {
@@ -1426,11 +1587,24 @@
     abrufe.delete(id);
     f({ status, typ, text, daten, fehler });
   };
-  function abrufen(methode, url, rumpf, fertig) {
+  // diese Köpfe setzt nur der Browser
+  const KOPF_GESPERRT = /^(accept-(charset|encoding)|connection|content-length|cookie2?|date|expect|host|keep-alive|origin|referer|te|trailer|transfer-encoding|upgrade|via|proxy-.*|sec-.*|access-control-request-.*)$/;
+  function abrufen(methode, url, rumpf, kopf, fertig) {
     const id = ++abrufNr;
     abrufe.set(id, fertig);
+    let zeilen = '';
+    kopf.forEach((v, k) => {
+      v = v.trim();
+      if (!/^[\w!#$%&'*+.^`|~-]+$/.test(k) || /[\r\n\0]/.test(v)) throw new TypeError(`Ungültiger Kopf: ${k}`);
+      if (!KOPF_GESPERRT.test(k)) zeilen += `${k}: ${v}\r\n`;
+    });
+    if (rumpf != null && !kopf.has('content-type') && (zeilen || !/^(GET|HEAD|POST)$/.test(methode))) {
+      zeilen += `content-type: ${rumpf instanceof URLSearchParams ? 'application/x-www-form-urlencoded' : 'text/plain'};charset=UTF-8\r\n`;
+    }
+    // (mehr passt nicht in den Sendepuffer, c/transport_esp.c)
+    if (zeilen.length > 4000) throw new TypeError('Zu lange Köpfe');
     try {
-      N.abruf(id, String(url), methode, rumpf == null ? null : String(rumpf));
+      N.abruf(id, String(url), methode, rumpf == null ? null : String(rumpf), zeilen);
     } catch (e) {
       abrufe.delete(id);
       throw e;
@@ -1494,7 +1668,7 @@
     const sig = init.signal;
     if (sig && sig.aborted) { nein(sig.reason ?? new DOMException('Abgebrochen', 'AbortError')); return; }
     try {
-      const id = abrufen(r.method, r.url, r.body, (a) => {
+      const id = abrufen(r.method, r.url, r.body, r.headers, (a) => {
         if (sig && sig.removeEventListener) sig.removeEventListener('abort', stopp);
         if (a.fehler !== null) { nein(new TypeError(`Failed to fetch: ${a.fehler}`)); return; }
         const h = new Headers();
@@ -1542,7 +1716,7 @@
       if (this.readyState !== 1) throw new DOMException('send vor open', 'InvalidStateError');
       this._ereignis('loadstart');
       try {
-        this._k.id = abrufen(this._k.methode, this._k.url, rumpf, (a) => {
+        this._k.id = abrufen(this._k.methode, this._k.url, rumpf, this._k.kopf, (a) => {
           this._k.id = 0;
           if (a.fehler !== null) {
             this.readyState = 4; this.status = 0;
@@ -1595,13 +1769,15 @@
   Object.assign(G, {
     EventTarget, Event, CustomEvent, UIEvent, MouseEvent, KeyboardEvent, FocusEvent, InputEvent,
     Node, CharacterData, Text, Comment, Element, HTMLElement, Document, HTMLDocument: Document, DocumentFragment,
-    DocumentType, NodeList, HTMLCollection: NodeList, DOMTokenList, Storage,
+    DocumentType, DOMParser, MutationObserver, SVGElement: class extends Element {}, NodeList, HTMLCollection: NodeList, DOMTokenList, Storage,
     Headers, Request, Response, XMLHttpRequest, AbortController, AbortSignal, DOMException,
     document, window: G, self: G, top: G, parent: G, frames: G, globalThis: G,
   });
   for (const t of ['Div', 'Span', 'Anchor', 'Image', 'Input', 'Button', 'Form', 'Select', 'Option', 'TextArea', 'Script', 'Style', 'Link',
     'Meta', 'Body', 'Head', 'Html', 'Paragraph', 'Heading', 'UList', 'OList', 'LI', 'Table', 'TableRow', 'TableCell', 'Label', 'IFrame',
     'Canvas', 'Video', 'Audio', 'Template', 'Pre', 'BR', 'HR', 'Title']) G[`HTML${t}Element`] = HTMLElement;
+  // Was c/js_quickjs.c hier ruft, ersetzt keine Seite
+  for (const k of Object.keys(G)) if (k.startsWith('__ns_')) Object.defineProperty(G, k, { writable: false, configurable: false, enumerable: false });
   onDefinieren(Object.getPrototypeOf(G) === Object.prototype ? G : G);
   Object.setPrototypeOf(G, EventTarget.prototype);
 })();

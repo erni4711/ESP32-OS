@@ -75,7 +75,7 @@ fn prog() {
     }
 }
 
-static P: &[ProgrammEintrag] = &[ProgrammEintrag { name: "dirty", heap_kb: 256, stapel_kb: 128, start: prog }];
+static P: &[ProgrammEintrag] = &[ProgrammEintrag { name: "dirty", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: prog }];
 
 fn vergleiche(schirm: &mut Schirm) -> i64 {
     // zwei Runden, damit beide Puffer aktuell sind
@@ -121,7 +121,8 @@ fn dirty_rects_gleich_vollbild_und_klein() {
         kern::grafik::TEST_SYSTEM_GESAMT.store(usize::MAX, Ordering::SeqCst);
         assert_eq!(ergebnis, Err(sys::SchirmFehler::SpeicherVoll));
     };
-    let bytes = 1280 * 800 * 2;
+    // Pixel payload plus the allocator's 1 KiB header/alignment margin.
+    let bytes = 1280 * 800 * 2 + 1024;
     fehlversuch(&mut begrenzt, bytes - 1, 8 * 1024 * 1024);
     fehlversuch(&mut begrenzt, bytes, bytes + kern::grafik::RESERVE - 1);
     assert_eq!((begrenzt.puffer[0].w, begrenzt.puffer[0].h), (1, 1));
@@ -143,7 +144,7 @@ fn dirty_rects_gleich_vollbild_und_klein() {
     assert_eq!(erneut, erster);
     assert!(begrenzt.puffer[erneut].px.iter().all(|&p| p == kern::grafik::zu565(0xff0000)));
     kern::fenster::bildschirm(1280, 720);
-    fehlversuch(&mut begrenzt, 1280 * 720 * 2 - 1, 8 * 1024 * 1024);
+    fehlversuch(&mut begrenzt, 1280 * 720 * 2 + 1024 - 1, 8 * 1024 * 1024);
     assert!(begrenzt.puffer.iter().all(|p| (p.w, p.h) == (1280, 800)));
     let resized = begrenzt.aktualisieren().unwrap().unwrap();
     assert_eq!((begrenzt.puffer[resized].w, begrenzt.puffer[resized].h), (1280, 720));
@@ -395,12 +396,12 @@ fn dirty_rects_gleich_vollbild_und_klein() {
         kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| {
             let slot = w.slots.iter().position(|f| f.as_ref().is_some_and(|f| f.pid == pid)).unwrap();
             let f = w.slots[slot].as_ref().unwrap().fenster.as_ref().unwrap();
-            assert_eq!((f.x, f.y, f.w, f.h, f.buf.px.len()), (320, 170, 180, 120, 0));
+            assert_eq!((f.x, f.y, f.w, f.h, f.bild().px.len()), (320, 170, 180, 120, 0));
             w.maximieren_umschalten(slot);
-            assert_eq!(w.slots[slot].as_ref().unwrap().fenster.as_ref().unwrap().buf.px.len(), 0);
+            assert_eq!(w.slots[slot].as_ref().unwrap().fenster.as_ref().unwrap().bild().px.len(), 0);
             w.maximieren_umschalten(slot);
             let f = w.slots[slot].as_ref().unwrap().fenster.as_ref().unwrap();
-            assert_eq!((f.x, f.y, f.w, f.h, f.buf.px.len()), (320, 170, 180, 120, 0));
+            assert_eq!((f.x, f.y, f.w, f.h, f.bild().px.len()), (320, 170, 180, 120, 0));
         }));
         schritt(15);
         schritt(16);
@@ -524,13 +525,9 @@ fn einzelbild_zeichnet_nur_unverdecktes_fenster_und_erhaelt_den_fallback() {
         for (tid, x, y, w, h, farbe) in [(1, 0, 0, 8, 6, 0x112233), (2, 2, 1, 3, 2, 0x00ff00)] {
             welt.faden_neu(tid, tid, "test");
             let slot = welt.slot_von(tid).unwrap();
-            welt.slots[slot].as_mut().unwrap().fenster = Some(Fenster {
-                x, y, w, h, stil: 1, flags: 0, arbeit: 0, kopf: 0, titel: String::new(),
-                buf: Puffer::neu(w as usize, h as usize, farbe),
-                knoepfe: Vec::new(), knoepfe_vorher: Vec::new(), minimiert: tid == 2,
-                vor_max: None, immer_oben: false, unbeweglich: false, ebene: 0,
-                zeiger: 0, zeichenflaeche: None, versatz: 0,
-            });
+            let mut fenster = Fenster::neu(x, y, w, h, farbe);
+            fenster.minimiert = tid == 2;
+            welt.slots[slot].as_mut().unwrap().fenster = Some(fenster);
             welt.stapel.push(slot);
         }
         let panel = welt.slot_von(1).unwrap();
@@ -540,14 +537,14 @@ fn einzelbild_zeichnet_nur_unverdecktes_fenster_und_erhaelt_den_fallback() {
         assert!(welt.einzelbild_zeichnen(panel, &mut framebuffer, flip, |z| z.rechteck(1, 1, 2, 2, 0xff0000)).unwrap());
         let pos = |x: usize, y: usize| if flip { x * 6 + 5 - y } else { (7 - x) * 6 + y };
         assert_eq!(framebuffer[pos(1, 1)], zu565(0xff0000));
-        assert_eq!(welt.slots[panel].as_ref().unwrap().fenster.as_ref().unwrap().buf.px[9], zu565(0xff0000));
+        assert_eq!(welt.slots[panel].as_ref().unwrap().fenster.as_ref().unwrap().bild().px[9], zu565(0xff0000));
         assert!(welt.schmutz.is_empty());
 
         welt.slots[overlay].as_mut().unwrap().fenster.as_mut().unwrap().minimiert = false;
         let before = framebuffer.clone();
         assert!(!welt.einzelbild_zeichnen(panel, &mut framebuffer, flip, |z| z.rechteck(0, 0, 8, 6, 0x0000ff)).unwrap());
         assert_eq!(framebuffer, before, "covered windows must use the compositor");
-        assert_eq!(welt.slots[panel].as_ref().unwrap().fenster.as_ref().unwrap().buf.px[0], zu565(0x0000ff));
+        assert_eq!(welt.slots[panel].as_ref().unwrap().fenster.as_ref().unwrap().bild().px[0], zu565(0x0000ff));
         assert!(!welt.schmutz.is_empty());
         welt.slots[overlay].as_mut().unwrap().fenster.as_mut().unwrap().minimiert = true;
         let mut composed = Puffer::neu(8, 6, 0);
@@ -577,28 +574,7 @@ fn streifen_mit_ueberlappenden_fenstern_und_zeiger() {
     for (tid, x, y, farbe) in [(1, 3, 5, 0xff0000), (2, 20, 33, 0x00ff00)] {
         welt.faden_neu(tid, tid, "test");
         let slot = welt.slot_von(tid).unwrap();
-        welt.slots[slot].as_mut().unwrap().fenster = Some(Fenster {
-            x,
-            y,
-            w: 45,
-            h: 40,
-            stil: 1,
-            flags: 0,
-            arbeit: 0,
-            kopf: 0,
-            titel: String::new(),
-            buf: Puffer::neu(45, 40, farbe),
-            knoepfe: Vec::new(),
-            knoepfe_vorher: Vec::new(),
-            minimiert: false,
-            vor_max: None,
-            immer_oben: false,
-            unbeweglich: false,
-            ebene: 0,
-            zeiger: 0,
-            zeichenflaeche: None,
-            versatz: 0,
-        });
+        welt.slots[slot].as_mut().unwrap().fenster = Some(Fenster::neu(x, y, 45, 40, farbe));
         welt.stapel.push(slot);
     }
     welt.touchpad = true;
@@ -668,11 +644,13 @@ fn streifen_mit_ueberlappenden_fenstern_und_zeiger() {
     assert!(welt.direkt_hintergrund_erneuern(&mut hintergrund, false).unwrap().leer());
     assert!(welt.slots[unten].as_ref().unwrap().redraw);
     assert!(welt.slots[oben].as_ref().unwrap().redraw);
-    assert_eq!(welt.direkt_redraw_status(99_999_999), (true, vec![]));
-    assert_eq!(welt.direkt_redraw_status(100_000_000), (false, vec![1, 2]));
-    assert_eq!(welt.direkt_redraw_status(100_000_001), (false, vec![]));
-    welt.direkt_redraw_anfordern(Clip { x0: 4, y0: 6, x1: 5, y1: 7 }, 100_000_002);
-    assert_eq!(welt.direkt_redraw_status(100_000_003), (true, vec![]));
+    let grenze = kern::fenster::NEUZEICHNEN_HALTEN_NS;
+    assert_eq!(grenze, 400_000_000);
+    assert_eq!(welt.direkt_redraw_status(grenze - 1), (true, vec![]));
+    assert_eq!(welt.direkt_redraw_status(grenze), (false, vec![1, 2]));
+    assert_eq!(welt.direkt_redraw_status(grenze + 1), (false, vec![]));
+    welt.direkt_redraw_anfordern(Clip { x0: 4, y0: 6, x1: 5, y1: 7 }, grenze + 2);
+    assert_eq!(welt.direkt_redraw_status(grenze + 3), (true, vec![]));
     welt.slots[oben].as_mut().unwrap().fenster.as_mut().unwrap().x = 55;
     for slot in [unten, oben] { welt.slots[slot].as_mut().unwrap().redraw = false; }
     welt.aktivieren(unten);
@@ -680,7 +658,8 @@ fn streifen_mit_ueberlappenden_fenstern_und_zeiger() {
     welt.slots[oben].as_mut().unwrap().fenster.as_mut().unwrap().x = 20;
     welt.aktivieren(oben);
     for slot in [unten, oben] {
-        welt.slots[slot].as_mut().unwrap().fenster.as_mut().unwrap().buf = kern::grafik::Puffer::neu(45, 40, 0);
+        welt.slots[slot].as_mut().unwrap().fenster.as_mut().unwrap().buf =
+            kern::fenster::bild_aus(kern::grafik::Puffer::neu(45, 40, 0));
     }
     for flip in [false, true] {
         let mut pixel = vec![0u16; 83 * 79];
@@ -726,8 +705,11 @@ fn streifen_mit_ueberlappenden_fenstern_und_zeiger() {
     f.flags = 1;
     f.arbeit = 0xa0b0c0;
     f.titel = "Window".into();
-    f.buf.px.fill(0x5555);
-    kern::fenster::fenster_zeichnen(f, &skin, false, farbe);
+    {
+        let mut dekor = f.bild();
+        dekor.px.fill(0x5555);
+        kern::fenster::fenster_zeichnen(f, &mut dekor, &skin, false, farbe);
+    }
     for flip in [false, true] {
         let mut pixel = vec![0x5555u16; 83 * 79];
         welt.direkt_zeichnen(oben, &mut pixel, flip, |z| z.rechteck(0, 0, 45, 40, 0x00ff00)).unwrap();
@@ -737,7 +719,7 @@ fn streifen_mit_ueberlappenden_fenstern_und_zeiger() {
                 let expected = if (20..65).contains(&x) && (33..73).contains(&y) {
                     kern::grafik::zu565(0x00ff00)
                 } else if (3..48).contains(&x) && (5..45).contains(&y) {
-                    welt.slots[unten].as_ref().unwrap().fenster.as_ref().unwrap().buf.px[(y - 5) * 45 + x - 3]
+                    welt.slots[unten].as_ref().unwrap().fenster.as_ref().unwrap().bild().px[(y - 5) * 45 + x - 3]
                 } else {
                     0x5555
                 };
@@ -761,7 +743,7 @@ fn streifen_mit_ueberlappenden_fenstern_und_zeiger() {
     assert_eq!(welt.fensterstatistik_wo(|_| true), (2 * 45 * 40 * 2, 2));
     assert_eq!(welt.fensterstatistik_wo(|_| false), (0, 2));
     for slot in [unten, oben] {
-        welt.slots[slot].as_mut().unwrap().fenster.as_mut().unwrap().buf.px = Vec::new();
+        welt.slots[slot].as_mut().unwrap().fenster.as_ref().unwrap().bild().px.clear();
     }
     assert_eq!(welt.fensterstatistik_wo(|_| panic!("empty pixel storage has no address to classify")), (0, 2));
     let mut pixel = vec![0u16; 83 * 79];

@@ -1,15 +1,15 @@
 //! Umrechner: Einheiten umrechnen (Länge, Masse, Temperatur, Volumen,
 //! Fläche, Geschwindigkeit, Daten, Zeit). Oben die Bereiche, links der
 //! eingegebene Wert und darunter das Ergebnis, je mit ihrer Einheit;
-//! Antippen einer Einheit schaltet zur nächsten, der runde Knopf dazwischen
-//! tauscht. Rechts Tasten für den Finger wie im Rechner; Tasten der Tastatur
+//! Antippen einer Einheit zeigt rechts alle zur Wahl, der runde Knopf dazwischen
+//! tauscht. Rechts sonst Tasten für den Finger wie im Rechner; Tasten der Tastatur
 //! (Ziffern, Komma oder Punkt, Rücktaste, Esc) gehen auch.
 
 use kern::glatt;
 use kern::sprache::t;
 use kern::sys;
 
-use crate::rechner::formatieren;
+use crate::rechner::{als_eingabe, formatieren, schreibweise, tastentext, zahl_lesen};
 use crate::ui::{self, Lage, Schrift, Zeichen};
 
 // Fenster (Bildschirmkoordinaten) – Arbeitsbereich 610 × 253
@@ -20,21 +20,28 @@ pub const FH: i32 = 306;
 
 /// Schiene mit den Bereichen
 const REITER: Lage = (8, 0, 594, 42);
-/// Karten für Eingabe und Ergebnis
-const EINGABE: Lage = (8, 52, 302, 74);
-const ERGEBNIS: Lage = (8, 134, 302, 74);
-/// Einheit rechts in der Karte (relativ zu ihr)
-const EINHEIT: Lage = (206, 13, 84, 48);
-/// Runder Knopf „Tauschen“ auf der Fuge zwischen den Karten
-const TAUSCHEN: Lage = (137, 108, 44, 44);
-/// Zeilen unter den Karten: Umrechnung einer Einheit, Bedienung
-const HINWEIS: Lage = (8, 210, 302, 40);
+/// Links: Karten für Eingabe und Ergebnis, runder Knopf „Tauschen“ und zwei
+/// Zeilen Hinweis (Umrechnung einer Einheit, Bedienung)
+fn karten() -> [Lage; 4] {
+    if kern::thema::oldschool() {
+        // wie früher: der Tauschknopf auf der Kante, der Hinweis darunter
+        return [(8, 52, 302, 74), (8, 134, 302, 74), (137, 108, 44, 44), (8, 210, 302, 40)];
+    }
+    // Der Tauschknopf zwischen den beiden Einheiten, die er tauscht, und mit
+    // Abstand zu den Zahlen; links davon der Hinweis
+    let (k, m) = (crate::hoeher(6), crate::hoeher(8));
+    [(8, 52, 302, 70 + k), (8, 174 + crate::hoeher(10), 302, 70 + k), (234, 126 + m, 44, 44), (8, 127 + m, 226, 42)]
+}
+/// Einheit rechts in der Karte: x (relativ zu ihr), Breite, Höhe
+const EINHEIT: (i32, i32, i32) = (206, 84, 48);
 /// Tastenfeld: Zeilen 0–3, Spalten 0–3
 const TASTEN_X: i32 = 326;
 const TASTEN_Y: i32 = 52;
 const TASTE_W: i32 = 66;
-const TASTE_H: i32 = 45;
 const ABSTAND: i32 = 4;
+fn taste_h() -> i32 {
+    45 + crate::hoeher(4)
+}
 /// Tasten: Beschriftung, Zeichen, Spalte, Zeile, Höhe in Zeilen
 pub const TASTEN: [(&str, char, i32, i32, i32); 14] = [
     ("7", '7', 0, 0, 1), ("8", '8', 1, 0, 1), ("9", '9', 2, 0, 1),
@@ -48,7 +55,12 @@ pub const K_BEREICH: u32 = 10;
 pub const K_VON: u32 = 20;
 pub const K_NACH: u32 = 21;
 pub const K_TAUSCHEN: u32 = 22;
+/// Der Wert und das Ergebnis (langer Druck: kopieren, einfügen)
+pub const K_WERT: u32 = 23;
+pub const K_ERGEBNIS: u32 = 24;
 pub const K_TASTE: u32 = 30;
+/// Einheiten zur Wahl, an der Stelle der Tasten
+pub const K_EINHEIT: u32 = 50;
 
 /// Umrechnung einer Einheit: Faktor zur Grundeinheit des Bereichs (Wert ×
 /// Faktor = Grundeinheit); Temperaturen rechnen eigens (`temperatur`).
@@ -152,7 +164,7 @@ fn gerundet(x: f64) -> f64 {
 /// sechs gültigen Stellen („5,78704e-8“), sonst wie im Rechner.
 pub fn anzeigen(x: f64) -> String {
     if x != 0.0 && x.is_finite() && x.abs() < 1e-4 {
-        return format!("{x:.5e}").replace('.', ",");
+        return schreibweise(&crate::rechner::mit_exponent(x, 5));
     }
     formatieren(x)
 }
@@ -162,8 +174,10 @@ pub struct Umrechner {
     pub bereich: usize,
     /// gewählte Einheiten (von, nach) je Bereich
     pub wahl: [(usize, usize); 8],
-    /// Eingabe als Text (Ziffern, Komma, Minus); leer = 0
+    /// Eingabe als Text (Ziffern, Punkt, Minus); leer = 0
     pub eingabe: String,
+    /// Steht noch die Vorgabe da? Die erste Ziffer ersetzt sie.
+    frisch: bool,
 }
 
 impl Default for Umrechner {
@@ -172,17 +186,17 @@ impl Default for Umrechner {
         for (w, b) in wahl.iter_mut().zip(BEREICHE.iter()) {
             *w = b.vorgabe;
         }
-        Umrechner { bereich: 0, wahl, eingabe: "1".into() }
+        Umrechner { bereich: 0, wahl, eingabe: "1".into(), frisch: true }
     }
 }
 
 impl Umrechner {
     pub fn wert(&self) -> f64 {
-        self.eingabe.replace(',', ".").parse().unwrap_or(0.0)
+        kern::zahl::lesen(&self.eingabe).unwrap_or(0.0)
     }
 
     pub fn eingabe_text(&self) -> String {
-        if self.eingabe.is_empty() || self.eingabe == "-" { "0".into() } else { self.eingabe.clone() }
+        if self.eingabe.is_empty() || self.eingabe == "-" { "0".into() } else { schreibweise(&self.eingabe) }
     }
 
     pub fn ergebnis(&self) -> String {
@@ -207,19 +221,24 @@ impl Umrechner {
 
     pub fn bereich_waehlen(&mut self, b: usize) {
         if b < BEREICHE.len() {
+            self.frisch |= b != self.bereich;
             self.bereich = b;
         }
     }
 
-    /// Nächste Einheit (Eingabe- oder Ergebnisseite), am Ende wieder vorn.
-    pub fn einheit_weiter(&mut self, nach: bool) {
-        let n = BEREICHE[self.bereich].einheiten.len();
-        let w = &mut self.wahl[self.bereich];
-        if nach {
-            w.1 = (w.1 + 1) % n;
-        } else {
-            w.0 = (w.0 + 1) % n;
+    /// Einheit `neu` für die Eingabe- oder Ergebnisseite. Ist es die der
+    /// anderen Seite, tauschen beide: „1 °F = 1 °F“ nützt niemandem.
+    pub fn einheit_waehlen(&mut self, nach: bool, neu: usize) {
+        if neu >= BEREICHE[self.bereich].einheiten.len() {
+            return;
         }
+        let w = &mut self.wahl[self.bereich];
+        *w = match nach {
+            true if neu == w.0 => (w.1, neu),
+            true => (w.0, neu),
+            false if neu == w.1 => (neu, w.0),
+            false => (neu, w.1),
+        };
     }
 
     pub fn tauschen(&mut self) {
@@ -229,6 +248,14 @@ impl Umrechner {
 
     /// Eine Taste (Zeichen aus `TASTEN` oder der Tastatur).
     pub fn taste(&mut self, c: char) {
+        // (± vor der ersten Ziffer bleibt)
+        if c != 'n' && c != '-' && core::mem::take(&mut self.frisch) && matches!(c, '0'..='9' | ',' | '.') {
+            self.eingabe.truncate(usize::from(self.eingabe.starts_with('-')));
+        }
+        // eingefügt mit Exponent: Die nächste Ziffer beginnt eine neue Zahl
+        if self.eingabe.contains('e') && !matches!(c, 'n' | '-') {
+            self.eingabe.clear();
+        }
         match c {
             '0'..='9' => {
                 if self.eingabe.chars().filter(|c| c.is_ascii_digit()).count() < 12 {
@@ -241,11 +268,11 @@ impl Umrechner {
                 }
             }
             ',' | '.' => {
-                if !self.eingabe.contains(',') {
+                if !self.eingabe.contains('.') {
                     if self.eingabe.is_empty() || self.eingabe == "-" {
                         self.eingabe.push('0');
                     }
-                    self.eingabe.push(',');
+                    self.eingabe.push('.');
                 }
             }
             'n' | '-' => {
@@ -261,6 +288,17 @@ impl Umrechner {
             'C' => self.eingabe.clear(),
             _ => {}
         }
+    }
+
+    /// Zahl aus der Zwischenablage statt der Eingabe; ohne Zahl darin
+    /// geschieht nichts.
+    pub fn einfuegen(&mut self, text: &str) -> bool {
+        let zahl = zahl_lesen(text);
+        if let Some(x) = zahl {
+            self.eingabe = als_eingabe(x);
+            self.frisch = false;
+        }
+        zahl.is_some()
     }
 
     /// Bereich und Einheiten zum Speichern („2 2-5 2-5 1-0 …“).
@@ -310,17 +348,23 @@ pub fn taste_id(c: char) -> Option<u32> {
 
 fn taste_lage(i: usize) -> Lage {
     let (_, _, sp, ze, n) = TASTEN[i];
-    (TASTEN_X + sp * (TASTE_W + ABSTAND), TASTEN_Y + ze * (TASTE_H + ABSTAND), TASTE_W, n * (TASTE_H + ABSTAND) - ABSTAND)
+    (TASTEN_X + sp * (TASTE_W + ABSTAND), TASTEN_Y + ze * (taste_h() + ABSTAND), TASTE_W, n * (taste_h() + ABSTAND) - ABSTAND)
+}
+
+/// Einheit `i` in der Wahl: zwei Spalten auf dem Platz der Tasten.
+fn wahl_lage(i: usize) -> Lage {
+    let w = 2 * TASTE_W + ABSTAND;
+    (TASTEN_X + i as i32 % 2 * (w + ABSTAND), TASTEN_Y + i as i32 / 2 * (taste_h() + ABSTAND), w, taste_h())
 }
 
 fn einheit_lage(karte: Lage) -> Lage {
-    (karte.0 + EINHEIT.0, karte.1 + EINHEIT.1, EINHEIT.2, EINHEIT.3)
+    (karte.0 + EINHEIT.0, karte.1 + (karte.3 - EINHEIT.2) / 2, EINHEIT.1, EINHEIT.2)
 }
 
 /// Felder der Bereiche: so breit wie ihr Name, mit gleich viel Luft (alle
 /// Namen ausgeschrieben, in einer Schriftgrösse).
 fn reiter_lagen() -> [Lage; 8] {
-    let (x, y, w, h) = REITER;
+    let (x, y, w, h) = ui::reiter_lage(REITER);
     let b = BEREICHE.each_ref().map(|b| glatt::breite(Schrift::TextFett, t(b.name.0, b.name.1)));
     let luft = w - 6 - b.iter().sum::<i32>();
     let mut vor = 0;
@@ -332,7 +376,7 @@ fn reiter_lagen() -> [Lage; 8] {
 }
 
 /// Lange Zahlen in Dreiergruppen („118 800 000“), nur für die Anzeige.
-fn gruppiert(s: &str) -> String {
+pub(crate) fn gruppiert(s: &str) -> String {
     let anfang = s.len() - s.trim_start_matches('-').len();
     let ende = s[anfang..].find(|c: char| !c.is_ascii_digit()).map_or(s.len(), |i| anfang + i);
     let n = ende - anfang;
@@ -357,9 +401,10 @@ fn passend(s: &str, max: i32) -> Schrift {
 fn reiter_zeichnen(u: &Umrechner) {
     let f = ui::farben();
     let felder = reiter_lagen();
-    ui::grund(REITER);
+    let schiene = ui::reiter_lage(REITER);
+    ui::grund(schiene);
     sys::malen(|z| {
-        ui::z_schleier(z, REITER, REITER.3 / 2, f.fuellung);
+        ui::z_schleier(z, schiene, schiene.3 / 2, f.fuellung);
         for (i, (b, l)) in BEREICHE.iter().zip(felder).enumerate() {
             let an = i == u.bereich;
             if an {
@@ -373,26 +418,36 @@ fn reiter_zeichnen(u: &Umrechner) {
 }
 
 /// Karten mit Wert, Ergebnis und Einheiten, darunter der Hinweis.
-fn werte_zeichnen(u: &Umrechner) {
+fn werte_zeichnen(u: &Umrechner, getan: Option<&str>) {
     let f = ui::farben();
-    let (ein, aus, hinweis) = (gruppiert(&u.eingabe_text()), gruppiert(&u.ergebnis()), u.hinweis());
-    ui::grund((EINGABE.0, EINGABE.1, EINGABE.2, HINWEIS.1 + HINWEIS.3 - EINGABE.1));
+    let [ein, aus, hinweis] = [gruppiert(&u.eingabe_text()), gruppiert(&u.ergebnis()), u.hinweis()].map(|s| crate::minus(&s));
+    let [eingabe, ergebnis, tauschen, zeilen] = karten();
+    let unten = (ergebnis.1 + ergebnis.3).max(zeilen.1 + zeilen.3);
+    ui::grund((eingabe.0, eingabe.1, eingabe.2, unten - eingabe.1));
     sys::malen(|z| {
-        for (l, wert, einheit, farbe) in [(EINGABE, &ein, u.von(), f.text), (ERGEBNIS, &aus, u.nach(), kern::thema::akzent_text())] {
+        for (l, wert, einheit, farbe) in [(eingabe, &ein, u.von(), f.text), (ergebnis, &aus, u.nach(), kern::thema::akzent_text())] {
             ui::z_karte(z, f, l);
             let platz = EINHEIT.0 - 22;
             ui::z_rechts(z, l.0 + EINHEIT.0 - 12, l.1 + l.3 / 2, platz, passend(wert, platz), wert, farbe);
             let e = einheit_lage(l);
             ui::z_flaeche(z, f, e, ui::Art::Normal);
             let cy = e.1 + e.3 / 2;
-            let (platz, stil) = (e.2 - 36, if glatt::breite(Schrift::Titel, einheit) <= e.2 - 36 { Schrift::Titel } else { Schrift::TextFett });
-            ui::z_text(z, e.0 + 12, cy, platz, stil, einheit, f.text);
+            // (im runden Ende rückt der Text ein)
+            let rand = if kern::thema::oldschool() { 12 } else { 15 };
+            let platz = e.2 - 24 - rand;
+            let stil = if glatt::breite(Schrift::Titel, einheit) <= platz { Schrift::Titel } else { Schrift::TextFett };
+            ui::z_text(z, e.0 + rand, cy, platz, stil, einheit, f.text);
             ui::z_zeichen(z, e.0 + e.2 - 14, cy, 16, Zeichen::Vor, f.text2);
         }
-        let (x, y, w, h) = TAUSCHEN;
+        let (x, y, w, h) = tauschen;
         tauschen_malen(z, x + w / 2, y + h / 2);
-        ui::z_text(z, HINWEIS.0 + 12, HINWEIS.1 + 12, HINWEIS.2 - 24, Schrift::Klein, &hinweis, f.text2);
-        ui::z_text(z, HINWEIS.0 + 12, HINWEIS.1 + 30, HINWEIS.2 - 24, Schrift::Klein, t("Tap a unit for the next one", "Einheit antippen: nächste Einheit"), f.text2);
+        let (x, y, w, _) = zeilen;
+        ui::z_text(z, x + 12, y + 12, w - 16, Schrift::Klein, &hinweis, f.text2);
+        let (stil, text, farbe) = match getan {
+            Some(g) => (Schrift::KleinFett, g, f.gruen),
+            None => (Schrift::Klein, t("Tap a unit to change it", "Einheit antippen zum Wechseln"), f.text2),
+        };
+        ui::z_text(z, x + 12, y + 30, w - 16, stil, text, farbe);
     });
     ZULETZT.setzen(&u.text());
 }
@@ -413,32 +468,45 @@ fn tauschen_malen(z: &mut kern::grafik::Zeichner<'_>, cx: i32, cy: i32) {
     }
 }
 
-fn zeichnen(u: &Umrechner) {
+fn zeichnen(u: &Umrechner, wahl: Option<bool>) {
     let f = ui::farben();
     sys::neuzeichnen(1);
-    sys::fenster_fuellend((FX, FY, FW, FH), 0xF0F0F0, t("Unit converter", "Umrechner"));
+    sys::fenster_fuellend((FX, FY, FW, FH + crate::hoeher(24)), 0xF0F0F0, t("Unit converter", "Umrechner"));
     ui::seite();
     reiter_zeichnen(u);
+    let (_, y, _, h) = ui::reiter_lage(REITER);
     for (i, l) in reiter_lagen().into_iter().enumerate() {
-        ui::ziel(K_BEREICH + i as u32, (l.0, REITER.1, l.2, REITER.3));
+        ui::ziel(K_BEREICH + i as u32, (l.0, y, l.2, h));
     }
-    werte_zeichnen(u);
-    ui::ziel(K_VON, einheit_lage(EINGABE));
-    ui::ziel(K_NACH, einheit_lage(ERGEBNIS));
-    ui::ziel(K_TAUSCHEN, TAUSCHEN);
+    werte_zeichnen(u, None);
+    let [eingabe, ergebnis, tauschen, _] = karten();
+    ui::ziel(K_WERT, (eingabe.0, eingabe.1, EINHEIT.0 - 6, eingabe.3));
+    ui::ziel(K_ERGEBNIS, (ergebnis.0, ergebnis.1, EINHEIT.0 - 6, ergebnis.3));
+    ui::ziel(K_VON, einheit_lage(eingabe));
+    ui::ziel(K_NACH, einheit_lage(ergebnis));
+    ui::ziel(K_TAUSCHEN, tauschen);
+    if let Some(nach) = wahl {
+        let (von, zu) = u.wahl[u.bereich];
+        for (i, e) in BEREICHE[u.bereich].einheiten.iter().enumerate() {
+            let da = i == if nach { zu } else { von };
+            ui::knopf(K_EINHEIT + i as u32, wahl_lage(i), if da { ui::Art::Haupt } else { ui::Art::Normal }, e.name);
+        }
+        sys::neuzeichnen(2);
+        return;
+    }
     sys::malen(|z| {
-        for (i, (beschriftung, c, ..)) in TASTEN.iter().enumerate() {
+        for (i, (name, c, ..)) in TASTEN.iter().enumerate() {
             let l = taste_lage(i);
             let (cx, cy) = (l.0 + l.2 / 2, l.1 + l.3 / 2);
             if matches!(c, 'C' | '<' | 'n') {
-                ui::z_schleier(z, l, 14, f.fuellung);
+                ui::z_schleier(z, l, ui::KNOPF_R, f.fuellung);
             } else {
-                ui::z_perle(z, l, 14, f.perle);
+                ui::z_perle(z, l, ui::KNOPF_R, f.perle);
             }
             if *c == '<' {
                 ui::z_zeichen(z, cx, cy, 24, Zeichen::Loeschen, f.text);
             } else {
-                ui::z_mitte(z, l.0, cy, l.2, Schrift::Gross, beschriftung, f.text);
+                ui::z_mitte(z, l.0, cy, l.2, Schrift::Gross, tastentext(name), f.text);
             }
         }
     });
@@ -449,25 +517,44 @@ fn zeichnen(u: &Umrechner) {
     sys::neuzeichnen(2);
 }
 
-/// Nur, was sich ändert (die Knöpfe bleiben); `reiter` = anderer Bereich.
-fn teil_zeichnen(u: &Umrechner, reiter: bool) {
+/// Nur, was sich ändert (die Knöpfe bleiben); `reiter` = anderer Bereich,
+/// `getan` steht statt des Hinweises („Kopiert“).
+fn teil_zeichnen(u: &Umrechner, reiter: bool, getan: Option<&str>) {
     sys::neuzeichnen(3);
     if reiter {
         reiter_zeichnen(u);
     }
-    werte_zeichnen(u);
+    werte_zeichnen(u, getan);
     sys::neuzeichnen(2);
+}
+
+/// Menü eines Werts; sagt, was geschah.
+fn wert_menue(u: &mut Umrechner, id: u32) -> Option<&'static str> {
+    let m = sys::maus(0);
+    let alle = [t("Copy", "Kopieren"), t("Paste", "Einfügen")];
+    let namen = if id == K_WERT { &alle[..] } else { &alle[..1] };
+    match kolibri::dialog::kontextmenue((m >> 16) as i32, (m & 0xFFFF) as i32, namen)? {
+        0 => {
+            sys::ablage_text_setzen(&if id == K_WERT { u.eingabe_text() } else { u.ergebnis() });
+            Some(t("Copied", "Kopiert"))
+        }
+        _ if sys::ablage_text().is_some_and(|s| u.einfuegen(&s)) => Some(t("Pasted", "Eingefügt")),
+        _ => Some(t("No number copied", "Keine Zahl kopiert")),
+    }
 }
 
 /// Programm „umrechner“.
 pub fn programm() {
     let gespeichert = crate::konfig::umrechner();
     let mut u = gespeichert.as_deref().map_or_else(Umrechner::default, Umrechner::aus_text);
+    // Seite, deren Einheit gerade gewählt wird (true = Ergebnis)
+    let mut wahl = None;
     loop {
-        let bereich = u.bereich;
+        let (bereich, vorher) = (u.bereich, wahl);
+        let mut getan = None;
         let geaendert = match sys::warte_ereignis() {
             1 => {
-                zeichnen(&u);
+                zeichnen(&u, wahl);
                 false
             }
             2 => {
@@ -484,41 +571,57 @@ pub fn programm() {
                 }
                 true
             }
-            3 => match sys::knopf_id() >> 8 {
-                1 => {
-                    // Bereich und Einheiten fürs nächste Mal (nur bei Änderung)
-                    let t = u.als_text();
-                    if gespeichert.as_deref() != Some(t.as_str()) && !crate::konfig::umrechner_setzen(&t) {
-                        sys::debug_text("Umrechner: Auswahl nicht gespeichert");
+            3 => {
+                let k = sys::knopf_id();
+                match k >> 8 {
+                    id @ (K_WERT | K_ERGEBNIS) => {
+                        getan = (k & 2 != 0).then(|| wert_menue(&mut u, id)).flatten();
+                        getan.is_some()
                     }
-                    return;
+                    1 => {
+                        // Bereich und Einheiten fürs nächste Mal (nur bei Änderung)
+                        let t = u.als_text();
+                        if gespeichert.as_deref() != Some(t.as_str()) && !crate::konfig::umrechner_setzen(&t) {
+                            sys::debug_text("Umrechner: Auswahl nicht gespeichert");
+                        }
+                        return;
+                    }
+                    id @ (K_VON | K_NACH) => {
+                        // (nochmals dieselbe: zurück zu den Tasten)
+                        wahl = Some(id == K_NACH).filter(|w| wahl != Some(*w));
+                        false
+                    }
+                    id if id >= K_EINHEIT => {
+                        if let Some(nach) = wahl.take() {
+                            u.einheit_waehlen(nach, (id - K_EINHEIT) as usize);
+                        }
+                        true
+                    }
+                    K_TAUSCHEN => {
+                        u.tauschen();
+                        wahl = None;
+                        true
+                    }
+                    id if (K_BEREICH..K_BEREICH + 8).contains(&id) => {
+                        u.bereich_waehlen((id - K_BEREICH) as usize);
+                        wahl = None;
+                        true
+                    }
+                    id if (K_TASTE..K_TASTE + 14).contains(&id) => {
+                        u.taste(TASTEN[(id - K_TASTE) as usize].1);
+                        true
+                    }
+                    _ => false,
                 }
-                K_VON => {
-                    u.einheit_weiter(false);
-                    true
-                }
-                K_NACH => {
-                    u.einheit_weiter(true);
-                    true
-                }
-                K_TAUSCHEN => {
-                    u.tauschen();
-                    true
-                }
-                id if (K_BEREICH..K_BEREICH + 8).contains(&id) => {
-                    u.bereich_waehlen((id - K_BEREICH) as usize);
-                    true
-                }
-                id if (K_TASTE..K_TASTE + 14).contains(&id) => {
-                    u.taste(TASTEN[(id - K_TASTE) as usize].1);
-                    true
-                }
-                _ => false,
-            },
+            }
             _ => false,
         };
+        if wahl != vorher {
+            zeichnen(&u, wahl);
+        } else if geaendert {
+            teil_zeichnen(&u, u.bereich != bereich, getan);
+        }
         if geaendert {
-            teil_zeichnen(&u, u.bereich != bereich);
             sys::debug_text(&format!("Umrechner: {}", zuletzt()));
         }
     }
@@ -527,6 +630,7 @@ pub fn programm() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rechner::komma;
 
     fn nah(a: f64, b: f64) -> bool {
         (a - b).abs() <= 1e-9 * b.abs().max(1.0)
@@ -558,7 +662,25 @@ mod tests {
     }
 
     #[test]
+    fn erste_ziffer_ersetzt_die_vorgabe() {
+        let mut u = Umrechner::default();
+        assert_eq!(u.eingabe, "1");
+        u.taste('5');
+        assert_eq!(u.eingabe, "5");
+        u.taste('0');
+        u.bereich_waehlen(1);
+        assert_eq!(u.eingabe, "50", "der Wert bleibt beim Wechseln sichtbar");
+        u.taste('n');
+        u.taste('7');
+        assert_eq!(u.eingabe, "-7");
+        u.taste(',');
+        u.taste('5');
+        assert_eq!(u.eingabe, "-7.5");
+    }
+
+    #[test]
     fn kleine_werte_mit_exponent() {
+        let anzeigen = |x| komma(&super::anzeigen(x));
         assert_eq!(anzeigen(5.0 / 86_400_000.0), "5,78704e-8", "5 ms in d");
         assert_eq!(anzeigen(-0.000_012_345_67), "-1,23457e-5");
         assert_eq!(anzeigen(0.0001), "0,0001");
@@ -566,16 +688,28 @@ mod tests {
         let mut u = Umrechner::default();
         u.bereich_waehlen(7);
         u.wahl[7] = (0, 4);
-        assert_eq!(u.hinweis(), "1 ms = 1,15741e-8 d");
+        assert_eq!(komma(&u.hinweis()), "1 ms = 1,15741e-8 d");
         u.taste('C');
         u.taste('5');
-        assert_eq!(u.ergebnis(), "5,78704e-8");
+        assert_eq!(komma(&u.ergebnis()), "5,78704e-8");
+        // aus der Zwischenablage, wie sie dort steht
+        assert!(u.einfuegen("5,78704e-8 d") && (u.wert() - 5.78704e-8).abs() < 1e-14);
+        assert!(u.einfuegen("2e-20"));
+        u.taste('n');
+        assert!(u.wert() < 0.0);
+        u.taste('3');
+        assert_eq!(u.eingabe, "3", "an einen Exponenten hängt sich nichts an");
+        for text in ["1.234,5", "1,234.5", "1234.5 m", "1\u{202F}234,5"] {
+            assert!(u.einfuegen(text));
+            assert_eq!(u.eingabe, "1234.5", "{text}");
+        }
+        assert!(!u.einfuegen("Text") && u.eingabe == "1234.5");
     }
 
     #[test]
     fn eingabe_und_anzeige() {
         let mut u = Umrechner::default();
-        assert_eq!(u.text(), "0 1 m = 3,280839895 ft");
+        assert_eq!(komma(&u.text()), "0 1 m = 3,280839895 ft");
         for c in "C25,4".chars() {
             u.taste(c);
         }
@@ -583,9 +717,9 @@ mod tests {
         u.wahl[0] = (0, 4);
         assert_eq!(u.ergebnis(), "1", "25,4 mm = 1 in");
         u.taste(',');
-        assert_eq!(u.eingabe, "25,4", "zweites Komma bleibt weg");
+        assert_eq!(u.eingabe, "25.4", "zweites Komma bleibt weg");
         u.taste('n');
-        assert_eq!(u.eingabe_text(), "-25,4");
+        assert_eq!(komma(&u.eingabe_text()), "-25,4");
         u.taste('n');
         u.taste('<');
         u.taste('<');
@@ -598,7 +732,7 @@ mod tests {
         assert_eq!(u.eingabe_text(), "-5");
         u.taste('C');
         u.taste(',');
-        assert_eq!(u.eingabe_text(), "0,");
+        assert_eq!(komma(&u.eingabe_text()), "0,");
         for _ in 0..20 {
             u.taste('9');
         }
@@ -610,20 +744,25 @@ mod tests {
         let mut u = Umrechner::default();
         u.bereich_waehlen(TEMPERATUR);
         assert_eq!((u.von(), u.nach()), ("°C", "°F"));
-        assert_eq!(u.hinweis(), "1 °C = 33,8 °F");
+        assert_eq!(komma(&u.hinweis()), "1 °C = 33,8 °F");
         u.tauschen();
-        assert_eq!(u.hinweis(), "1 °F = -17,2222 °C");
+        assert_eq!(komma(&u.hinweis()), "1 °F = -17,2222 °C");
         assert_eq!((u.von(), u.nach()), ("°F", "°C"));
-        u.einheit_weiter(true);
-        assert_eq!(u.nach(), "°F");
-        u.einheit_weiter(true);
-        u.einheit_weiter(true);
-        assert_eq!(u.nach(), "°C", "nach der letzten wieder die erste");
+        u.einheit_waehlen(true, 2);
+        assert_eq!((u.von(), u.nach()), ("°F", "K"));
+        u.einheit_waehlen(true, 1);
+        assert_eq!((u.von(), u.nach()), ("K", "°F"), "nie auf beiden Seiten dieselbe: getauscht");
+        u.einheit_waehlen(false, 1);
+        assert_eq!((u.von(), u.nach()), ("°F", "K"));
+        u.einheit_waehlen(false, 9);
+        assert_eq!((u.von(), u.nach()), ("°F", "K"), "gibt es nicht");
+        u.tauschen();
+        assert_eq!((u.von(), u.nach()), ("K", "°F"));
         // Wahl je Bereich bleibt beim Wechsel erhalten
         u.bereich_waehlen(0);
         assert_eq!((u.von(), u.nach()), ("m", "ft"));
         u.bereich_waehlen(TEMPERATUR);
-        assert_eq!((u.von(), u.nach()), ("°F", "°C"));
+        assert_eq!((u.von(), u.nach()), ("K", "°F"));
         u.bereich_waehlen(99);
         assert_eq!(u.bereich, TEMPERATUR);
     }
@@ -634,7 +773,7 @@ mod tests {
         u.bereich_waehlen(TEMPERATUR);
         u.tauschen();
         u.bereich_waehlen(6);
-        u.einheit_weiter(true);
+        u.einheit_waehlen(true, u.wahl[6].1 + 1);
         let t = u.als_text();
         assert_eq!(t, "6 2-5 2-5 1-0 1-5 1-4 1-2 2-6 3-2");
         let v = Umrechner::aus_text(&t);
@@ -663,12 +802,13 @@ mod tests {
         u.taste('n');
         for b in 0..BEREICHE.len() {
             u.bereich_waehlen(b);
-            for _ in 0..BEREICHE[b].einheiten.len() {
-                u.einheit_weiter(false);
-                for _ in 0..BEREICHE[b].einheiten.len() {
-                    u.einheit_weiter(true);
+            for von in 0..BEREICHE[b].einheiten.len() {
+                u.einheit_waehlen(false, von);
+                for nach in (0..BEREICHE[b].einheiten.len()).filter(|&n| n != von) {
+                    u.einheit_waehlen(false, von);
+                    u.einheit_waehlen(true, nach);
                     assert!(u.text().len() <= 64, "{}", u.text());
-                    assert!(u.hinweis().chars().count() as i32 * 8 <= HINWEIS.2 - 24, "{}", u.hinweis());
+                    assert!(glatt::breite(Schrift::Klein, &u.hinweis()) <= karten()[3].2 - 16, "{}", u.hinweis());
                 }
             }
         }
@@ -679,8 +819,11 @@ mod tests {
     #[test]
     fn tasten_liegen_im_fenster() {
         let mut alle: Vec<Lage> = (0..TASTEN.len()).map(taste_lage).collect();
-        alle.extend(reiter_lagen().map(|l| (l.0, REITER.1, l.2, REITER.3)));
-        alle.extend([einheit_lage(EINGABE), einheit_lage(ERGEBNIS), TAUSCHEN]);
+        alle.extend(reiter_lagen().map(|l| (l.0, REITER.1, l.2, ui::REITER_H)));
+        let [eingabe, ergebnis, tauschen, _] = karten();
+        alle.extend([einheit_lage(eingabe), einheit_lage(ergebnis), tauschen]);
+        // der Tauschknopf berührt keine der Zahlen
+        assert!(tauschen.1 >= eingabe.1 + eingabe.3 + 4 && ergebnis.1 >= tauschen.1 + tauschen.3 + 4);
         for (i, a) in alle.iter().enumerate() {
             assert!(a.0 >= 0 && a.1 >= 0 && a.0 + a.2 <= FW - 10 && a.1 + a.3 <= FH - 53, "{a:?}");
             assert!(a.2 >= 40 && a.3 >= 40, "{a:?}");

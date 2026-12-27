@@ -12,9 +12,9 @@ pub const LEVEL_COUNT: usize = LEVELS.len();
 const MAGIC: [u8; 4] = *b"PDNG";
 const VERSION: u8 = 4;
 /// Vorige Version (gleiches Format): wird gelesen, nur die Bildeinstellungen
-/// (Auflösung, Vergrößerung) gehen einmalig auf die neuen Standardwerte.
+/// (Auflösung, Vergrösserung) gehen einmalig auf die neuen Standardwerte.
 const VERSION_V3: u8 = 3;
-/// Byte mit Größe (Bit 0–1) und Deckkraft (Bit 2–4) der Touch-Steuerung.
+/// Byte mit Grösse (Bit 0–1) und Deckkraft (Bit 2–4) der Touch-Steuerung.
 const TOUCH_AT: usize = 35;
 const RECORDS_AT: usize = 36;
 const RECORD_SIZE: usize = 8;
@@ -33,13 +33,13 @@ pub struct Settings {
     pub show_fps: bool,
     /// 3D-Bild in 640×360 statt 320×180 („Performance“).
     pub hires: bool,
-    /// Bilineare statt Nearest-Neighbor-Vergrößerung (weicher statt scharf).
+    /// Bilineare statt Nearest-Neighbor-Vergrösserung (weicher statt scharf).
     pub smooth: bool,
     /// Bild um 180° drehen (je nachdem, wie man die Platine hält).
     pub flip: bool,
     /// Display-Helligkeit 1..=10.
     pub brightness: u8,
-    /// Größe der Touch-Steuerung: 0 klein, 1 mittel, 2 groß.
+    /// Grösse der Touch-Steuerung: 0 klein, 1 mittel, 2 gross.
     pub touch_size: u8,
     /// Deckkraft der Touch-Steuerung 1..=5.
     pub touch_alpha: u8,
@@ -56,7 +56,7 @@ impl Default for Settings {
             music_vol: 7,
             sfx_vol: 8,
             show_fps: true,
-            // 640×360, vom PPA weich vergrößert: auf dem ESP32-P4 (v1.3, 360 MHz)
+            // 640×360, vom PPA weich vergrössert: auf dem ESP32-P4 (v1.3, 360 MHz)
             // im Mittel 54,8 FPS in allen Kapiteln (scharf: 53,5, in den
             // schwersten Szenen bis 47). Android setzt beim ersten Start selbst
             // die volle Auflösung und nutzt `smooth` nicht.
@@ -256,14 +256,14 @@ impl SaveData {
     }
 }
 
-const _: () = assert!(RECORDS_AT + LEVEL_COUNT * RECORD_SIZE <= DIFF_AT, "Spielstand zu groß");
+const _: () = assert!(RECORDS_AT + LEVEL_COUNT * RECORD_SIZE <= DIFF_AT, "Spielstand zu gross");
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// Ein Spielstand der Version 3 wird übernommen (Fortschritt, Lautstärke
-    /// …); nur Auflösung und Vergrößerung springen auf die neuen Standardwerte.
+    /// …); nur Auflösung und Vergrösserung springen auf die neuen Standardwerte.
     #[test]
     fn version_3_keeps_progress_and_resets_display_mode() {
         let mut s = SaveData::default();

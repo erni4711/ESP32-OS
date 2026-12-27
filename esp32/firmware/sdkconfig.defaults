@@ -9,11 +9,23 @@ CONFIG_SPIRAM=y
 # Programmcode läuft aus dem PSRAM (schneller als aus dem Flash; Speichern im
 # Flash hält die Kerne nicht an).
 CONFIG_SPIRAM_XIP_FROM_PSRAM=y
+# Kein Schreib- und Lesetest der 32 MB bei jedem Einschalten (0,4 s)
+CONFIG_SPIRAM_MEMTEST=n
 CONFIG_CACHE_L2_CACHE_256KB=y
 CONFIG_CACHE_L2_CACHE_LINE_128B=y
 # Waveshare schaltet hiermit u. a. PSRAM mit 250 MHz frei.
 CONFIG_IDF_EXPERIMENTAL_FEATURES=y
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
+# Treiberfehler ohne eigenen Text an jeder Prüfung (48 KB); der Fehlercode
+# kommt weiter zurück, und wer ihn bekommt, meldet ihn.
+CONFIG_COMPILER_OPTIMIZATION_CHECKS_SILENT=y
+# Ebenso die Prüfungen (assert): Jede bleibt und bricht ab, nur ohne Datei und
+# Ausdruck als Text (67 KB, davon 13 KB interner RAM). Die Absturzmeldung nennt
+# weiter die Adresse, daraus folgt die Zeile.
+CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y
+# Gemeinsame Routinen (im IRAM) sichern die Register: spart Flash, die Bilder
+# in voller Aufloesung brauchen den Platz
+CONFIG_COMPILER_SAVE_RESTORE_LIBCALLS=y
 
 # Interner RAM, den malloc() nicht an das Spiel vergibt: für Thread-Stacks,
 # Treiber und DMA. Kleine Spiel-Allokationen landen sonst so lange intern, bis
@@ -28,11 +40,22 @@ CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024
 CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
 
 # --- System -----------------------------------------------------------------
+# Bis `main` nur Warnungen: Die rund 80 Zeilen von Bootloader und Systemstart
+# warteten einzeln auf die serielle Schnittstelle (115200 Baud), zusammen
+# 0,3 s. Danach gilt wieder „Info“ (hw::log_stufe). Zum Messen des
+# Bootloaders hier auf INFO stellen.
+CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
+CONFIG_LOG_DEFAULT_LEVEL_WARN=y
+CONFIG_LOG_MAXIMUM_LEVEL_INFO=y
 CONFIG_FREERTOS_HZ=1000
 # Wie bei Waveshare: kein Task-Wachhund (die Spielschleife lastet Kern 0 aus).
 CONFIG_ESP_TASK_WDT_EN=n
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=32768
 CONFIG_PTHREAD_TASK_STACK_SIZE_DEFAULT=16384
+# Was nebenher läuft (Speicherwacht, Aufräumer, WLAN), steht unter der
+# Anzeige (5). Die Vorgabe wäre 5: Dann teilte sich ein Faden, der gerade
+# Flash löscht, den Kern reihum mit ihr, und ein Bild dauerte 25 ms.
+CONFIG_PTHREAD_TASK_PRIO_DEFAULT=3
 
 # --- Display: Waveshare-Treiber ohne dessen I²C-Initialisierung ---------------
 # (gehört zu einem anderen Panel; das Board-Support-Paket dieser Platine
@@ -87,12 +110,39 @@ CONFIG_LWIP_TCP_SND_BUF_DEFAULT=14400
 CONFIG_LWIP_TCP_RECVMBOX_SIZE=32
 CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64
 CONFIG_LWIP_TCP_SACK_OUT=y
+# Kein eigener Zugangspunkt, also auch keine Adressen zu vergeben (5 KB)
+CONFIG_LWIP_DHCPS=n
+# ESP32-OS: Die Adresse vom Router gleich benutzen. Die Vorgabe fragt erst mit
+# zwei ARP-Anfragen zu je 0,5 s nach, ob sie schon jemand hat; so lange stand das
+# WLAN nach dem Einschalten später.
+CONFIG_LWIP_DHCP_DOES_NOT_CHECK_OFFERED_IP=y
+# ESP32-OS (H5): Das Netz weicht der Anzeige. Die Aufgaben des WLAN-Treibers
+# (Vorgabe 22) und TCP/IP (18) verdrängten bei jedem Paket das Zeichnen
+# (Priorität 5): Während eines Downloads fielen am Waveshare 590 von 753
+# Bildern aus. 4 liegt unter Anzeige, Touch (10) und Ton (20) und über den
+# Programmen (3). Zwischen zwei Bildern bleibt dem Netz Zeit; steht das Bild,
+# hat es beide Kerne.
+CONFIG_ESP_HOSTED_HOST_DEFLT_TASK_PRIORITY=4
+# ESP32-OS: Antwortet der C6 nicht mehr, startet esp_hosted sonst das ganze
+# Gerät neu (abort). Hier startet nur er neu (src/wlan.rs).
+CONFIG_ESP_HOSTED_HOST_TRANSPORT_RESTART_ON_FAILURE=n
+# Nach dem Rücksetzen des C6 so lange warten, bevor der Bus angesprochen wird
+# (Vorgabe 1500). Antwortet er noch nicht, fragt der Treiber bis zu 15-mal im
+# Abstand von 100 ms nach.
+CONFIG_ESP_HOSTED_HOST_CP_RESET_SETTLE_MS=700
+# ESP32-OS: Die Uhr gleich nach dem Verbinden stellen, nicht erst nach einer
+# zufälligen Pause bis 5 s (gedacht für viele Geräte nach einem Stromausfall)
+CONFIG_LWIP_SNTP_STARTUP_DELAY=n
+CONFIG_LWIP_TCPIP_TASK_PRIO=4
 # ESP32-OS (U1): TLS-Speicher (mbedTLS) im PSRAM – der interne RAM reicht
 # neben Anzeige und WLAN nicht für einen TLS-Handshake. Zertifikatsbündel an
 # (Prüfung der Server-Zertifikate, nie abschalten).
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y
+# Das Board baut TLS-Verbindungen nur auf, es nimmt keine an (Platz im Abbild).
+CONFIG_MBEDTLS_TLS_CLIENT_ONLY=y
+CONFIG_MBEDTLS_PKCS7_C=n
 # ESP32-OS (U1): AES/SHA der TLS-Verbindungen in Software. Die Hardware-AES
 # braucht DMA-fähigen internen RAM für Deskriptoren; der ist neben Anzeige
 # und WLAN aufgebraucht („esp-aes: Failed to allocate … DMA descriptors“,
@@ -104,3 +154,5 @@ CONFIG_MBEDTLS_HARDWARE_SHA=n
 # derselben Kennung (nie die Datei eines anderen Boards)
 CONFIG_APP_PROJECT_VER_FROM_CONFIG=y
 CONFIG_APP_PROJECT_VER="esp32os-waveshare"
+# Sitzungen wiederaufnehmen (komponenten/esp32os/tls.c)
+CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS=y

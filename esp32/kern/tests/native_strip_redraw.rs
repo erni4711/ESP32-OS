@@ -22,7 +22,7 @@ fn panel() {
 }
 
 static P: &[ProgrammEintrag] = &[ProgrammEintrag {
-    name: "native-redraw", heap_kb: 256, stapel_kb: 128, start: panel,
+    name: "native-redraw", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: panel,
 }];
 
 #[test]

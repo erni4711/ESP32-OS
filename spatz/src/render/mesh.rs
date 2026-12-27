@@ -5,18 +5,40 @@ use crate::color::Color;
 use crate::math::{Aabb, Mat4, Sphere, Vec3};
 use alloc::vec::Vec;
 
+/// Stück eines Netzes mit eigenen Eckpunkten: Liegt es neben dem Bild, lässt
+/// der Renderer es am Stück weg. Klein und fest im Netz, damit nicht jedes der
+/// über tausend Netze der Würfelwelt einen Puffer mehr braucht.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Teil {
+    /// Ende seiner Eckpunkte und Dreiecke (es beginnt, wo das vorige endet).
+    pub ecken: u16,
+    pub dreiecke: u16,
+    /// Box, nach aussen auf ganze Einheiten gerundet.
+    min: [i16; 3],
+    max: [i16; 3],
+}
+
+impl Teil {
+    pub fn aabb(&self) -> Aabb {
+        let v = |p: [i16; 3]| Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
+        Aabb { min: v(self.min), max: v(self.max) }
+    }
+}
+
 /// Indiziertes Dreiecksnetz. Normalen und Farben gelten pro Dreieck.
-/// Winding: gegen den Uhrzeigersinn = Vorderseite (von außen gesehen).
+/// Winding: gegen den Uhrzeigersinn = Vorderseite (von aussen gesehen).
 #[derive(Clone, Debug, Default)]
 pub struct Mesh {
     pub positions: Vec<Vec3>,
     pub tris: Vec<[u16; 3]>,
     pub normals: Vec<Vec3>,
     pub colors: Vec<Color>,
-    /// Umschließende Kugel im Modellraum (für Frustum-Culling).
+    /// Umschliessende Kugel im Modellraum (für Frustum-Culling).
     pub bounds: Sphere,
-    /// Umschließende Box im Modellraum.
+    /// Umschliessende Box im Modellraum.
     pub aabb: Aabb,
+    teile: [Teil; 8],
+    teile_zahl: u8,
 }
 
 impl Mesh {
@@ -27,7 +49,7 @@ impl Mesh {
     /// Fügt einen Vertex hinzu und gibt seinen Index zurück.
     #[inline]
     pub fn vertex(&mut self, p: Vec3) -> u16 {
-        assert!(self.positions.len() < u16::MAX as usize, "Mesh zu groß für u16-Indizes");
+        assert!(self.positions.len() < u16::MAX as usize, "Mesh zu gross für u16-Indizes");
         self.positions.push(p);
         (self.positions.len() - 1) as u16
     }
@@ -45,6 +67,41 @@ impl Mesh {
     pub fn quad(&mut self, a: u16, b: u16, c: u16, d: u16, color: Color) {
         self.tri(a, b, c, color);
         self.tri(a, c, d, color);
+    }
+
+    /// Leer: ein Stück. Sonst decken die Teile alle Dreiecke ab.
+    #[inline]
+    pub fn teile(&self) -> &[Teil] {
+        &self.teile[..self.teile_zahl as usize]
+    }
+
+    /// Leert das Netz; seine Puffer bleiben erhalten.
+    pub fn leeren(&mut self) {
+        self.positions.clear();
+        self.tris.clear();
+        self.normals.clear();
+        self.colors.clear();
+        self.teile_zahl = 0;
+    }
+
+    /// Was seit dem letzten Aufruf dazukam, wird ein eigener [`Teil`] (höchstens
+    /// acht). Seine Dreiecke dürfen nur seine Eckpunkte benutzen.
+    pub fn teil_beenden(&mut self) {
+        let (ab, vorher) = self.teile().last().map_or((0, 0), |t| (t.ecken as usize, t.dreiecke as usize));
+        if self.tris.len() == vorher {
+            return;
+        }
+        assert!(self.positions.len().max(self.tris.len()) <= u16::MAX as usize, "Mesh zu gross");
+        let mut b = Aabb::EMPTY;
+        for &p in &self.positions[ab..] {
+            b.grow(p);
+        }
+        let (ecken, dreiecke) = (self.positions.len() as u16, self.tris.len() as u16);
+        // (`as` schneidet zur Null hin ab)
+        let min = [b.min.x, b.min.y, b.min.z].map(|v| v as i16 - (v < v as i16 as f32) as i16);
+        let max = [b.max.x, b.max.y, b.max.z].map(|v| v as i16 + (v > v as i16 as f32) as i16);
+        self.teile[self.teile_zahl as usize] = Teil { ecken, dreiecke, min, max };
+        self.teile_zahl += 1;
     }
 
     #[inline]
@@ -76,7 +133,8 @@ impl Mesh {
     /// berechnet, Bounds aktualisiert.
     pub fn append(&mut self, other: &Mesh, m: &Mat4) {
         let base = self.positions.len();
-        assert!(base + other.positions.len() < u16::MAX as usize, "Mesh zu groß");
+        assert!(base + other.positions.len() < u16::MAX as usize, "Mesh zu gross");
+        self.teile_zahl = 0;
         self.positions.extend(other.positions.iter().map(|&p| m.transform_point(p)));
         let flip = {
             let (a, b, c) = (m.cols[0].xyz(), m.cols[1].xyz(), m.cols[2].xyz());
@@ -148,7 +206,7 @@ impl MeshStore {
     }
 
     /// Gesamtzahl der Dreiecke aller Meshes.
-    /// Vertexzahl des größten Meshes (für [`crate::render::Renderer::reserve`]).
+    /// Vertexzahl des grössten Meshes (für [`crate::render::Renderer::reserve`]).
     pub fn max_vertices(&self) -> usize {
         self.meshes.iter().map(Mesh::vertex_count).max().unwrap_or(0)
     }

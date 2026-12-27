@@ -64,6 +64,12 @@ int cmd_cp(char param[])
         strcat(filename_out, fname);
     }
 
+    // onto itself: nothing to do (writing the first part would cut the source)
+    if (kos_gleiche_datei(filename_in, filename_out))
+    {
+        result = 0;
+        goto lbl_exit;
+    }
 
     k70_in.p00 = 5;
     k70_in.p04 = 0LL;
@@ -76,8 +82,9 @@ int cmd_cp(char param[])
     if ( 0 != result )
     	goto lbl_exit;
 
-    // count buffer size up to 1Mb, but no more than 1/2 of free memory
-    buf_size = 1 << 20; // 1Mb
+    // up to 256 KB: the memory of the console itself is 1 MB, while the free
+    // memory below counts all programs together
+    buf_size = 1 << 18;
     while( ((buf_size >> 10) > kol_system_memfree()) && (buf_size > 4096) )
     	buf_size /= 2;
 

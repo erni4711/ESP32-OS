@@ -10,6 +10,7 @@ pub mod boxlib;
 #[cfg(target_pointer_width = "32")]
 mod ctext;
 pub mod dekoder;
+pub mod jpegraster;
 pub mod jpegschreiber;
 pub mod kodierer;
 pub mod konsole;
@@ -18,6 +19,10 @@ pub mod dialog;
 pub mod libimg;
 pub mod libini;
 pub mod netzwerk;
+pub mod orte;
+pub mod svg;
+mod webp;
+mod webp_tabellen;
 
 macro_rules! programme {
     ($($name:ident: $heap:expr),* $(,)?) => {
@@ -37,17 +42,23 @@ macro_rules! programme {
                     .collect();
                 let mut zeiger: Vec<*mut core::ffi::c_char> = teile.iter_mut().map(|t| t.as_mut_ptr().cast()).collect();
                 zeiger.push(core::ptr::null_mut());
+                match stringify!($name) {
+                    "http_tcp_demo" => konsole::ausgabe(c"Network test", c"Netzwerk-Test"),
+                    "netz_laden" => konsole::ausgabe(c"Download test", c"Download-Test"),
+                    _ => {}
+                }
                 // SAFETY: C-Programm, läuft im eigenen Faden mit eigenem Heap;
                 // argv bleibt bis zum Ende gültig (teile/zeiger leben hier).
                 unsafe {
                     haupt(teile.len() as i32, zeiger.as_ptr());
                 }
+                konsole::kos_konsole_ende();
             }
         )*
         /// Programmtabelle der C-Programme (leer auf 64-Bit-Zielen).
         #[cfg(target_pointer_width = "32")]
         pub static PROGRAMME: &[ProgrammEintrag] = &[
-            $(ProgrammEintrag { name: stringify!($name), heap_kb: $heap, stapel_kb: 128, start: $name },)*
+            $(ProgrammEintrag { name: stringify!($name), heap_kb: $heap, bild_kb: 0, stapel_kb: 128, start: $name },)*
         ];
     };
 }
@@ -62,7 +73,7 @@ programme! {
     // Z3: Passwort-Generator (programs/other/PasswordGen)
     passwordgen: 256,
     // Z3: Prüfsummen MD5/SHA-1/SHA-256 (programs/other/TinyHashView)
-    thashview: 512,
+    thashview: 1024,
     // C1: KolibriOS-Shell (programs/system/shell) in der Konsole
     shell: 1024,
     // C1: fallende Zeichen in der Konsole (eigenes Programm statt kmatrix)

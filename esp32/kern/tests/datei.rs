@@ -124,8 +124,8 @@ fn kind() {
 }
 
 static P: &[ProgrammEintrag] = &[
-    ProgrammEintrag { name: "datei", heap_kb: 512, stapel_kb: 256, start: prog },
-    ProgrammEintrag { name: "kind", heap_kb: 64, stapel_kb: 64, start: kind },
+    ProgrammEintrag { name: "datei", heap_kb: 512, bild_kb: 0, stapel_kb: 256, start: prog },
+    ProgrammEintrag { name: "kind", heap_kb: 64, bild_kb: 0, stapel_kb: 64, start: kind },
 ];
 
 #[test]

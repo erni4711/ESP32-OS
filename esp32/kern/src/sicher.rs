@@ -2,8 +2,10 @@
 //! letzten guten Stand nicht kostet: erst `<pfad>.neu` schreiben und auf den
 //! Datenträger bringen, dann `<pfad>` → `<pfad>.alt`, `<pfad>.neu` → `<pfad>`.
 //! FAT kann nicht auf eine vorhandene Datei umbenennen, darum die Schritte.
-//! Beim Lesen gilt die erste gültige von `<pfad>`, `<pfad>.alt`, `<pfad>.neu`;
-//! ist keine gültig, wird `<pfad>` zu `<pfad>.kaputt` (statt beim nächsten
+//! Beim Lesen gilt die erste gültige von `<pfad>`, `<pfad>.alt`, `<pfad>.neu`.
+//! Fehlt `<pfad>` ganz, brach es zwischen den Umbenennungen ab: Dann ist
+//! `<pfad>.neu` fertig geschrieben und gilt vor `<pfad>.alt`.
+//! Ist keine gültig, wird `<pfad>` zu `<pfad>.kaputt` (statt beim nächsten
 //! Speichern still überschrieben zu werden).
 
 use std::ffi::OsString;
@@ -35,7 +37,9 @@ pub fn schreiben(pfad: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Ersten gültigen Stand lesen (siehe Moduldoku).
 pub fn lesen(pfad: &Path, gueltig: impl Fn(&[u8]) -> bool) -> Option<Vec<u8>> {
-    for p in [pfad.to_path_buf(), mit(pfad, ".alt"), mit(pfad, ".neu")] {
+    let (alt, neu) = (mit(pfad, ".alt"), mit(pfad, ".neu"));
+    let [a, b] = if pfad.exists() { [alt, neu] } else { [neu, alt] };
+    for p in [pfad.to_path_buf(), a, b] {
         if let Ok(d) = fs::read(&p)
             && gueltig(&d)
         {
@@ -75,6 +79,9 @@ mod tests {
         // Abbruch nach dem Umbenennen der alten: Sicherung gilt
         fs::rename(&p, mit(&p, ".alt")).unwrap();
         assert_eq!(lesen(&p, ok).as_deref(), Some(&b"OK 2!"[..]));
+        // genauso, aber die neue Datei ist fertig: Sie gilt, nicht die ältere
+        fs::write(mit(&p, ".neu"), b"OK 3!").unwrap();
+        assert_eq!(lesen(&p, ok).as_deref(), Some(&b"OK 3!"[..]));
         // Hauptdatei kaputt (abgeschnitten): Sicherung gilt
         fs::write(&p, b"OK").unwrap();
         assert_eq!(lesen(&p, ok).as_deref(), Some(&b"OK 2!"[..]));

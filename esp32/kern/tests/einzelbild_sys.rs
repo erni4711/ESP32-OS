@@ -28,7 +28,7 @@ fn panel() {
 }
 
 static PROGRAMS: &[ProgrammEintrag] = &[
-    ProgrammEintrag { name: "panel-test", heap_kb: 256, stapel_kb: 128, start: panel },
+    ProgrammEintrag { name: "panel-test", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: panel },
 ];
 
 fn wait_for(step: u32) {

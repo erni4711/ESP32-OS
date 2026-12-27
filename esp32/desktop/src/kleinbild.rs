@@ -8,7 +8,8 @@ use kern::{datei, sys};
 use kolibri::dekoder::{self, Rgba};
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use kern::schloss::{Mutex, MutexGuard};
+use std::sync::Arc;
 
 /// Anfang der Datei mit EXIF und Massen.
 const KOPF: u64 = 96 * 1024;
@@ -56,7 +57,16 @@ pub fn mit_cover(pfad: &str) -> bool {
 /// aber zu gross für den freien Speicher; `Err(false)`: nicht lesbar (oder
 /// `halt` sagte beim Lesen, dass es aufhören soll; das Ergebnis gilt dann
 /// nicht: Ein JPEG gibt auch halb gelesen ein Bild).
+///
+/// `b` × `h` sind logische Punkte; das Bild besteht aus Gerätepunkten
+/// ([`kern::mass::punkte`]).
 pub fn laden(pfad: &str, (b, h): (i32, i32), reserve: u64, halt: &dyn Fn() -> bool) -> Result<Vec<u16>, bool> {
+    // (gibt bis dahin nichts von dem Platz her, mit dem es rechnet)
+    kern::sys::speicher_behalten(|| laden_innen(pfad, (b, h), reserve, halt))
+}
+
+fn laden_innen(pfad: &str, (b, h): (i32, i32), reserve: u64, halt: &dyn Fn() -> bool) -> Result<Vec<u16>, bool> {
+    let (b, h) = (kern::mass::punkte(b), kern::mass::punkte(h));
     let mut info = [0u8; 40];
     if datei::info(pfad, &mut info) != datei::OK {
         return Err(false);
@@ -87,7 +97,7 @@ pub fn laden(pfad: &str, (b, h): (i32, i32), reserve: u64, halt: &dyn Fn() -> bo
     let masse = dekoder::masse(&kopf);
     let bild = if let Some(v) = eingebettet(&kopf, (b, h), frei(reserve)) {
         dekoder::drehen(ohne_balken(v, masse), dekoder::jpeg_ausrichtung(&kopf))
-    } else if matches!(format, dekoder::Format::Jpeg | dekoder::Format::Png) {
+    } else if matches!(format, dekoder::Format::Jpeg | dekoder::Format::Png | dekoder::Format::Webp) {
         drop(kopf);
         // möglichst stark verkleinern, das Ergebnis muss nur `b` × `h` füllen
         let (w0, h0) = masse.map_or((0, 0), |(w, h)| (u64::from(w), u64::from(h)));
@@ -105,11 +115,25 @@ pub fn laden(pfad: &str, (b, h): (i32, i32), reserve: u64, halt: &dyn Fn() -> bo
     if bild.w == 0 || bild.h == 0 {
         return Err(false);
     }
+    let mut bild = bild;
+    hinterlegen(&mut bild);
     Ok(crate::shell::fuellend565(&bild, b as u32, h as u32))
 }
 
-/// So viele Vorschaubilder hält eine Liste (je 2,3 KB).
-const HALTEN: usize = 64;
+/// Durchsichtige Bilder (PNG, GIF) auf hellen Grund legen: Darunter steht im
+/// Bild meist Schwarz, dunkle Zeichnungen wären in der Vorschau unsichtbar.
+fn hinterlegen(bild: &mut dekoder::Rgba) {
+    if kern::thema::oldschool() {
+        return;
+    }
+    for p in bild.px.iter_mut().filter(|p| **p >> 24 != 255) {
+        *p = 0xFF00_0000 | kern::thema::misch(0xE1E5EC, *p & 0xFF_FFFF, (*p >> 24) as i32 * 256 / 255);
+    }
+}
+
+/// So viele Punkte Vorschaubild hält eine Liste (64 Bilder zu 2,3 KB, auf dem
+/// Waveshare 16); was zu sehen ist, bleibt immer.
+const HALTEN: usize = 64 * (SEITE * SEITE) as usize;
 /// So viel bleibt dem Programm mit der Liste beim Laden frei.
 const RESERVE: u64 = 256 * 1024;
 /// Seite eines Vorschaubilds in einer Liste.
@@ -146,7 +170,7 @@ impl Listenbilder {
     /// Diese Bilder (Schlüssel, Pfad) sind zu sehen: Fehlende laden, was
     /// sonst noch zu laden war, nicht mehr.
     pub fn zeigen(&mut self, sichtbar: Vec<(String, String)>) {
-        if self.bilder.len() > HALTEN {
+        if self.bilder.len() * (kern::mass::punkte(SEITE) as usize).pow(2) > HALTEN {
             self.bilder.retain(|k, _| sichtbar.iter().any(|s| s.0 == *k));
         }
         let mut g = sperre(&self.g);
@@ -173,10 +197,10 @@ impl Listenbilder {
         !g.wunsch.is_empty() || !g.fertig.is_empty()
     }
 
-    /// Fertige übernehmen; true: Es gibt etwas Neues zu zeigen.
-    pub fn abholen(&mut self) -> bool {
+    /// Fertige übernehmen: die Schlüssel, zu denen es jetzt ein Bild gibt.
+    pub fn abholen(&mut self) -> Vec<String> {
         let neu = core::mem::take(&mut sperre(&self.g).fertig);
-        let da = neu.iter().any(|n| n.1.is_some());
+        let da = neu.iter().filter(|n| n.1.is_some()).map(|n| n.0.clone()).collect();
         self.bilder.extend(neu);
         da
     }
@@ -196,7 +220,7 @@ impl kolibri::dialog::Vorschau for Listenbilder {
         Listenbilder::laedt(self)
     }
 
-    fn abholen(&mut self) -> bool {
+    fn abholen(&mut self) -> Vec<String> {
         Listenbilder::abholen(self)
     }
 }

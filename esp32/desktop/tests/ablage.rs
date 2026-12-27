@@ -50,7 +50,7 @@ fn editor() {
     }
 }
 
-static P: &[ProgrammEintrag] = &[ProgrammEintrag { name: "editor", heap_kb: 256, stapel_kb: 128, start: editor }];
+static P: &[ProgrammEintrag] = &[ProgrammEintrag { name: "editor", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: editor }];
 
 fn bis(mut f: impl FnMut() -> bool, was: &str) {
     let t = Instant::now();

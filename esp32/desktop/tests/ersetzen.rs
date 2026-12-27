@@ -1,5 +1,6 @@
 //! Eine Datei ersetzen, während ein anderer sie liest: Danach steht der neue
-//! Stand da und keine Hilfsdatei („…~“) bleibt liegen.
+//! Stand da und keine Hilfsdatei („…~“) bleibt liegen. So entsteht auch das
+//! vorbereitete Hintergrundbild.
 
 use kern::KernAlloc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +38,23 @@ fn keine_hilfsdatei_bleibt() {
     }
     ENDE.store(true, Ordering::Relaxed);
     leser.into_iter().for_each(|l| l.join().unwrap());
+    // Das vorbereitete Hintergrundbild: Geht das neue nicht auf den Speicher
+    // (hier: Die Hilfsdatei lässt sich nicht anlegen), bleibt das alte ganz
+    kern::datei::einhaengen("/sys", &wurzel);
+    let (bild, sperre) = (wurzel.join("settings/wallpaper.rgb"), wurzel.join("settings/wallpaper.rgb~"));
+    std::fs::create_dir_all(sperre.join("x")).unwrap();
+    std::fs::write(&bild, "alt").unwrap();
+    assert!(!desktop::konfig::hintergrund_ablegen(b"neu"));
+    assert_eq!(std::fs::read(&bild).unwrap(), b"alt");
+    std::fs::remove_dir_all(&sperre).unwrap();
+    assert!(desktop::konfig::hintergrund_ablegen(b"neu"));
+    assert_eq!(std::fs::read(&bild).unwrap(), b"neu");
+    assert!(!sperre.exists());
+    // Strom weg zwischen Löschen und Umbenennen: Das neue Bild gilt trotzdem
+    std::fs::write(&sperre, b"\xFF\xD8neu").unwrap();
+    std::fs::remove_file(&bild).unwrap();
+    assert_eq!(desktop::konfig::hintergrund_jpeg().as_deref(), Some(&b"\xFF\xD8neu"[..]));
+    assert!(bild.exists() && !sperre.exists());
     let _ = std::fs::remove_dir_all(&wurzel);
     assert!(falsch.is_empty(), "{} von 300 falsch, z. B. {:?}", falsch.len(), &falsch[..falsch.len().min(4)]);
 }

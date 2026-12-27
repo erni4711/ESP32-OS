@@ -180,7 +180,9 @@ impl Lauf {
     fn warte(&mut self, board_ms: u64) {
         self.schritte.push(Schritt::Warte(board_ms));
         self.board_ms += board_ms;
-        std::thread::sleep(Duration::from_millis((board_ms / 6).clamp(150, 2000)));
+        let ms = (board_ms / 6).clamp(150, 2000);
+        self.t += ms;
+        std::thread::sleep(Duration::from_millis(ms));
     }
 
     fn befehl(&mut self, b: &str) {

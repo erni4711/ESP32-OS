@@ -72,7 +72,7 @@ fn paare_per_finger_gewinnen() {
     let saat = 11;
     let s = Spiel::neu(saat);
     SAAT.store(saat, Ordering::Relaxed);
-    let wurzel = std::env::temp_dir().join("esp32os_paare_gewinnen");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_paare_gewinnen_{}", std::process::id()));
     starten("paare", &wurzel);
     bis(|| zuletzt().contains("Bereit"), "Spiel offen");
     let mut g = Gesten::default();

@@ -7,11 +7,12 @@
 //! gerade im Vordergrund zeigt, steht nicht noch einmal in der Pille. Nicht
 //! im Stil „KolibriOS“.
 
+use kern::ordnen::Ordnen;
 use crate::shell::{LEISTE_H, bildschirm, starten};
 use crate::klangbild::Klangbild;
 use crate::ui::{self, Lage, Schrift, Zeichen};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use kern::glas::Kulisse;
+use kern::glas::{Form, Formglas, Material, Unterlage};
 use kern::glatt;
 use kern::grafik::Zeichner;
 use kern::sprache::t;
@@ -94,7 +95,7 @@ fn zeit(s: u32) -> String {
 /// kommt gekürzt an und endet irgendwo.
 fn ohne_endung(n: &str) -> &str {
     match n.rsplit_once('.') {
-        Some((a, e)) if !a.is_empty() && ["mp3", "wav", "mid", "midi", "ogg", "oga"].iter().any(|x| e.eq_ignore_ascii_case(x)) => a,
+        Some((a, _)) if !a.is_empty() && crate::musik::spielbar(n) => a,
         _ => n,
     }
 }
@@ -166,7 +167,7 @@ pub fn taetigkeiten(nur_hinten: bool) -> Vec<Taetigkeit> {
                     "spielt" if strom.is_empty() => t("Internet radio", "Internetradio").into(),
                     "spielt" => strom,
                     w if w.starts_with("Fehler") => t("No connection", "Keine Verbindung").into(),
-                    _ => t("Connecting ...", "Verbindet ...").into(),
+                    _ => t("Connecting...", "Verbinde...").into(),
                 },
                 titel: name,
                 anteil: None,
@@ -176,7 +177,7 @@ pub fn taetigkeiten(nur_hinten: bool) -> Vec<Taetigkeit> {
         }
     }
     // Laufendes vor Angehaltenem, sonst in der Reihenfolge oben
-    aus.sort_by_key(|a| !a.laeuft);
+    aus.ordnen_je(|a| !a.laeuft);
     aus
 }
 
@@ -270,11 +271,12 @@ fn pille_malen(z: &mut Zeichner<'_>, f: &Farben, x: i32, y: i32, w: i32, alle: &
         let ende = match alle.get(1).filter(|_| w >= PILLE_TEXT + 24) {
             Some(b) => {
                 marke(z, f, x + w - 18, cy, 22, b, klang);
-                w - 34
+                w - 32
             }
-            None => w - 14,
+            None => w - 12,
         };
-        ui::z_text(z, x + 42, cy, ende - 42, Schrift::KleinFett, &a.kurz, f.text);
+        // (mittig: ein kurzer Text liesse sonst nur rechts Platz)
+        ui::z_mitte(z, x + 42, cy, ende - 42, Schrift::KleinFett, &a.kurz, f.text);
     }
 }
 
@@ -299,25 +301,32 @@ pub fn dienst() {
     let mut karte_seit = 0;
     let mut wisch = (0, 0u32);
     let mut klang = Klangbild::default();
-    let mut runde = 0u32;
+    let mut nachgesehen = 0u32;
     loop {
-        // Ton in der vorderen Marke: sie bewegt sich, der Rest wird seltener
-        // angesehen
+        // Ton in der vorderen Marke: sie bewegt sich mit jedem Bild, nach dem
+        // Rest sieht der Dienst fünfmal in der Sekunde
         let ton = !versteckt && gezeigt.as_ref().is_some_and(|(_, a, _)| klingt(&a[0]));
-        let e = sys::warte_ereignis_max(if KARTE.load(Relaxed) { 3 } else if ton && Klangbild::an() { 7 } else { 20 });
+        let e = match KARTE.load(Relaxed) {
+            true => sys::warte_ereignis_max(3),
+            false if ton && Klangbild::an() => sys::warte_bild(),
+            false => sys::warte_ereignis_max(20),
+        };
         // (beim ersten Mal steht dort noch die Note)
         let da = klang.sichtbar();
+        let vorher = klang.balken_hoehen(30);
         if e == 0 && ton && klang.schritt(true) {
-            sys::neuzeichnen(3);
             let (cx, cy) = (4 + PILLE_H / 2, OBEN + PILLE_H / 2);
-            let f = crate::leiste::farben_hier(kern::glas::desktop().as_deref(), bildschirm().0, y0);
-            sys::malen(|z| if da { klang.balken_weiter(z, cx, cy, 30) } else { gezeigt.iter().for_each(|(_, a, _)| marke(z, f, cx, cy, 30, &a[0], &klang)) });
-            sys::neuzeichnen(2);
-            runde += 1;
-            if runde % 3 != 0 {
+            if !da {
+                let f = crate::leiste::farben_hier(kern::glas::desktop().as_deref(), bildschirm().0, y0);
+                sys::malen(|z| gezeigt.iter().for_each(|(_, a, _)| marke(z, f, cx, cy, 30, &a[0], &klang)));
+            } else if klang.balken_hoehen(30) != vorher {
+                sys::malen(|z| klang.balken_weiter(z, cx, cy, 30));
+            }
+            if sys::zeitzaehler().wrapping_sub(nachgesehen) < 20 {
                 continue;
             }
         }
+        nachgesehen = sys::zeitzaehler();
         let auf = match e {
             3 => sys::knopf_id() >> 8 == K_OEFFNEN,
             6 if crate::leiste::nach_oben_gewischt(&mut wisch) => {
@@ -370,11 +379,11 @@ pub fn dienst() {
         if gezeigt.as_ref().is_some_and(|(alt, ..)| *alt != lage) {
             sys::fenster_bewegen(x - 4, y0, fw - 1, LEISTE_H - 1);
         }
-        // (jedes Mal: erst das erledigt das Neuzeichnen-Ereignis)
-        sys::fenster((x as u32 - 4) << 16 | (fw - 1) as u32, (y0 as u32) << 16 | (LEISTE_H - 1) as u32, 0x01_000000, 0, Some("@insel"));
         if gezeigt.is_none() {
             sys::fensterebene(2, u32::MAX, 1);
         }
+        // (jedes Mal: erst das erledigt das Neuzeichnen-Ereignis)
+        sys::fenster((x as u32 - 4) << 16 | (fw - 1) as u32, (y0 as u32) << 16 | (LEISTE_H - 1) as u32, 0x01_000000, 0, Some("@insel"));
         sys::maske(STEHT);
         let k = kern::glas::desktop();
         // (nicht in `malen`: `bildschirm` fragt die Fensterwelt)
@@ -421,9 +430,13 @@ fn karte_hoehe(n: usize) -> i32 {
     n as i32 * ZEILE_H + 2 * LUFT
 }
 
-/// Zwischen Pille und Karte: `s` 0 (Pille) bis 256 (Karte).
-fn form(von: Lage, bis: Lage, s: i32) -> Lage {
-    let m = |a: i32, b: i32| a + (b - a) * s / 256;
+/// Ecken der Karte, Breite ihres Schattens
+const ECKE: i32 = 26;
+const SCHATTEN: i32 = 9;
+
+/// Zwischen Pille und Karte: `s` 0 (Pille) bis 1 (Karte).
+fn form(von: Lage, bis: Lage, s: f32) -> Lage {
+    let m = |a: i32, b: i32| a + ((b - a) as f32 * s).round() as i32;
     (m(von.0, bis.0), m(von.1, bis.1), m(von.2, bis.2), m(von.3, bis.3))
 }
 
@@ -440,7 +453,9 @@ struct Karte {
     sh: i32,
     /// dieselben Farben wie die Pille, aus der sie wächst
     farben: &'static kern::thema::Farben,
-    k: Option<Kulisse>,
+    k: Option<Unterlage>,
+    /// ihr Glas, wenn es welches gibt (sonst eine feste Fläche) und Platz ist
+    glas: Option<Formglas>,
     /// Lage der Pille im Fenster
     pille: Lage,
 }
@@ -457,39 +472,55 @@ impl Karte {
         sys::fenster((x as u32) << 16 | (w - 1) as u32, (y as u32) << 16 | (h - 1) as u32, 0x01_000000, 0, Some("@inselkarte"));
     }
 
-    fn glas(&self, z: &mut Zeichner<'_>, l: Lage) {
-        let f = self.farben;
-        let k = self.k.as_ref();
-        match k {
-            Some(k) => k.einsetzen(z, (0, 0, self.f.2, self.f.3), (self.f.0, self.f.1)),
-            None => z.fuellen565(0, 0, self.f.2, self.f.3, kern::grafik::zu565(f.grund)),
+    /// Die Fläche zwischen Pille und Karte (siehe [`form`]). `davor`: was im
+    /// Bild davor zu sehen war, danach was es jetzt ist; `None` = noch nichts.
+    fn platte_malen(&mut self, z: &mut Zeichner<'_>, (von, bis, s): (Lage, Lage, f32), davor: &mut Option<Form>) {
+        let (fx, fy, fw, fh) = self.f;
+        let k = self.k.as_deref();
+        if davor.is_none() {
+            match k {
+                Some(k) => k.einsetzen(z, (0, 0, fw, fh), (fx, fy)),
+                None => z.fuellen565(0, 0, fw, fh, kern::grafik::zu565(self.farben.grund)),
+            }
         }
-        // Rand weich wie beim Startmenü: gespiegelte Namen der Symbole
-        // darunter sähen wie ein Fehler aus
-        let glas = kern::glas::Material { scharf: 0, ..f.leiste };
-        ui::z_glas(z, l, (l.3 / 2).min(26), &glas, k, (self.f.0, self.f.1), true);
+        let (Some(k), Some(glas)) = (k, &mut self.glas) else {
+            let l = form(von, bis, s);
+            return ui::z_platte(z, l, (l.3 / 2).min(ECKE), &Material { scharf: 0, ..self.farben.leiste }, self.k.as_deref(), (fx, fy));
+        };
+        // in Gerätepunkten: So gleitet jede Kante gleichmässig
+        let neu = z.geraet(|_, u| {
+            let [von, bis, (_, _, fw, fh)] = [von, bis, (0, 0, fw, fh)].map(|(x, y, w, h)| u.kasten(x, y, w, h));
+            let l = form(von, bis, s);
+            // Schatten wie bei [`ui::z_platte`]: Er läuft im Fenster ganz aus
+            let unten = fh - l.1 - l.3;
+            let versatz = (unten / 4).clamp(0, u.l(3));
+            let n = (unten - versatz).min(l.1 + versatz).min(l.0).min(fw - l.0 - l.2).min(u.l(SCHATTEN));
+            Form { l, r: (l.3 / 2).min(u.l(ECKE)), schatten: (n.max(0), versatz, ui::farben().schatten) }
+        });
+        glas.malen(z, &neu, davor.as_ref(), k, (fx, fy));
+        *davor = Some(neu);
     }
 
     /// Bewegung zwischen Pille und Karte mit `n` Zeilen; `auf` = wächst.
-    fn wachsen(&self, n: usize, auf: bool) {
+    fn wachsen(&mut self, n: usize, auf: bool) {
         if !kern::fenster::BEWEGUNG.load(Relaxed) {
             return;
         }
         const DAUER_MS: u64 = 190;
         let ziel = self.platte(n.max(1));
+        let (pille, mut davor) = (self.pille, None);
         let t0 = sys::zeit_ns();
         loop {
-            let ms = (sys::zeit_ns() - t0) / 1_000_000;
-            if ms >= DAUER_MS {
+            let t = sys::bild_zeit().saturating_sub(t0) as f32 / (DAUER_MS * 1_000_000) as f32;
+            if t >= 1.0 {
                 break;
             }
             // schnell los, weich an
-            let rest = 256 - (ms * 256 / DAUER_MS) as i32;
-            let s = 256 - rest * rest / 256;
+            let s = 1.0 - (1.0 - t) * (1.0 - t);
             sys::neuzeichnen(3);
-            sys::malen(|z| self.glas(z, form(self.pille, ziel, if auf { s } else { 256 - s })));
+            sys::malen(|z| self.platte_malen(z, (pille, ziel, if auf { s } else { 1.0 - s }), &mut davor));
             sys::neuzeichnen(2);
-            sys::warte_ereignis_max(1);
+            sys::warten_bild();
         }
     }
 
@@ -504,13 +535,13 @@ impl Karte {
         }
     }
 
-    fn zeichnen(&self, alle: &[Taetigkeit], klang: &Klangbild) {
+    fn zeichnen(&mut self, alle: &[Taetigkeit], klang: &Klangbild) {
         // (vorher: beim Malen ist die Fensterwelt gesperrt)
         let platte = self.platte(alle.len());
         let (px, py, _, _) = platte;
         sys::neuzeichnen(1);
         self.fenster();
-        sys::malen(|z| self.glas(z, platte));
+        sys::malen(|z| self.platte_malen(z, (platte, platte, 1.0), &mut None));
         for (i, a) in alle.iter().enumerate() {
             let y = py + LUFT + i as i32 * ZEILE_H;
             let ta = tasten(a);
@@ -561,16 +592,23 @@ pub fn karte() {
     sys::maske(0x25);
     sys::klappe();
     let farben = crate::leiste::farben_hier(kern::glas::desktop().as_deref(), w, h - LEISTE_H);
-    let k = Karte { f, sh: h, farben, k: sys::unterlage(f.0, f.1, f.2, f.3, 12), pille: (px - x0, h - LEISTE_H + OBEN - y0, pw, PILLE_H) };
+    let mut k = Karte { f, sh: h, farben, k: sys::unterlage(f.0, f.1, f.2, f.3, 12), glas: None, pille: (px - x0, h - LEISTE_H + OBEN - y0, pw, PILLE_H) };
+    // Rand weich wie beim Startmenü: gespiegelte Namen der Symbole darunter
+    // sähen wie ein Fehler aus
+    let (kx, ky, kw, kh) = k.platte(platz);
+    k.glas = kern::thema::klarheit(&farben.leiste).filter(|_| k.k.is_some()).and_then(|m| Formglas::neu(&m, (kx + f.0, ky + f.1, kw, kh), (ECKE, SCHATTEN), kern::mass::display()));
     sys::neuzeichnen(1);
-    k.fenster();
     sys::fensterebene(2, u32::MAX, 1);
-    sys::malen(|z| k.glas(z, k.pille));
+    k.fenster();
+    let pille = k.pille;
+    sys::malen(|z| k.platte_malen(z, (pille, pille, 0.0), &mut None));
     sys::neuzeichnen(2);
     k.wachsen(alle.len(), true);
     let mut klang = Klangbild::default();
+    let mut nachgesehen = 0u32;
     k.zeichnen(&alle, &klang);
-    let zu = |n: usize| {
+    let still = crate::uhr::KLINGELN.load(Relaxed) == 0;
+    let zu = |k: &mut Karte, n: usize| {
         k.wachsen(n, false);
         // die Pille zeigt sich an derselben Stelle, dann geht die Karte
         ende();
@@ -579,9 +617,10 @@ pub fn karte() {
     loop {
         let mut neu = false;
         let ton = alle.iter().position(|a| klingt(a) && a.cover == 0);
-        let da = klang.sichtbar();
+        let (da, vorher) = (klang.sichtbar(), klang.balken_hoehen(40));
         if let Some(i) = ton
             && klang.schritt(true)
+            && !(da && klang.balken_hoehen(40) == vorher)
         {
             sys::neuzeichnen(3);
             let (px, py, _, _) = k.platte(alle.len());
@@ -589,7 +628,9 @@ pub fn karte() {
             sys::malen(|z| if da { klang.balken_weiter(z, cx, cy, 40) } else { k.marke(z, alle.len(), i, &alle[i], &klang) });
             sys::neuzeichnen(2);
         }
-        match sys::warte_ereignis_max(if ton.is_some() && Klangbild::an() { 6 } else { 10 }) {
+        let e = if ton.is_some() && Klangbild::an() { sys::warte_bild() } else { sys::warte_ereignis_max(10) };
+        match e {
+            0 if sys::zeitzaehler().wrapping_sub(nachgesehen) < 10 => continue,
             1 => neu = true,
             3 => {
                 let id = sys::knopf_id() >> 8;
@@ -613,22 +654,24 @@ pub fn karte() {
             }
             _ => {}
         }
+        nachgesehen = sys::zeitzaehler();
         // Druck neben die Karte (auch ein langer): zu
         if sys::maus(3) & 3 << 8 != 0 {
             let p = sys::maus(0);
             let (x, y) = ((p >> 16) as i32 - f.0, (p & 0xFFFF) as i32 - f.1);
             let (kx, ky, kw, kh) = k.platte(alle.len());
             if !(kx..kx + kw).contains(&x) || !(ky..ky + kh).contains(&y) {
-                return zu(alle.len());
+                return zu(&mut k, alle.len());
             }
         }
         let mut jetzt = taetigkeiten(false);
-        if jetzt.is_empty() || kern::thema::oldschool() {
-            return zu(alle.len());
+        // (auch wenn es klingelt: Der erste Tipp auf „Stopp“ gälte sonst ihr)
+        if still && crate::uhr::KLINGELN.load(Relaxed) != 0 || jetzt.is_empty() || kern::thema::oldschool() {
+            return zu(&mut k, alle.len());
         }
         // Zeilen bleiben, wo sie sind (Pause ordnet nicht um); was neu dazu
         // kommt, hat hier keinen Platz
-        jetzt.sort_by_key(|a| alle.iter().position(|b| b.art == a.art).unwrap_or(9));
+        jetzt.ordnen_je(|a| alle.iter().position(|b| b.art == a.art).unwrap_or(9));
         jetzt.truncate(platz);
         if neu || jetzt != alle {
             alle = jetzt;
@@ -660,7 +703,7 @@ mod tests {
     fn karte_liegt_ueber_der_leiste() {
         const { assert!(3 * ZEILE_H + 2 * LUFT + RAND + UNTEN + LEISTE_H < 360) };
         let (p, k) = ((100, 250, 120, 40), (10, 10, KB, 144));
-        assert_eq!((form(p, k, 0), form(p, k, 256)), (p, k));
+        assert_eq!((form(p, k, 0.0), form(p, k, 1.0)), (p, k));
         // drei Tasten und der Text überlappen nicht
         assert!(taste_lage(0, 0, 3).0 >= 64 + (KB - 64 - 20 - 3 * TASTE));
     }

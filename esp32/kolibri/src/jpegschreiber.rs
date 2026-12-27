@@ -48,6 +48,7 @@ struct Schreiber {
 
 impl Schreiber {
     /// Die unteren `l` Bits von `v` (höchstens 16).
+    #[cfg_attr(target_os = "espidf", optimize(speed))]
     fn bits(&mut self, v: u32, l: u8) {
         self.puffer = self.puffer << l | (v & ((1 << l) - 1));
         self.n += u32::from(l);
@@ -62,6 +63,7 @@ impl Schreiber {
     }
 
     /// Koeffizient hinter seinem Code: `l` Bits, negative um eins vermindert.
+    #[cfg_attr(target_os = "espidf", optimize(speed))]
     fn wert(&mut self, v: i32, l: u8) {
         if l > 0 {
             self.bits(if v < 0 { v - 1 } else { v } as u32, l);
@@ -76,6 +78,7 @@ impl Schreiber {
 
     /// Ein Block aus `ebene` ab (x, y): Kosinustransformation, Quantisierung,
     /// Huffman. `vorher` ist der letzte Gleichanteil dieser Ebene.
+    #[cfg_attr(target_os = "espidf", optimize(speed))]
     fn block(&mut self, ebene: &[u8], breite: usize, (x, y): (usize, usize), q: &[f32; 64], cos: &[f32; 64], vorher: &mut i32) {
         let mut a = [0f32; 64];
         for v in 0..8 {
@@ -125,6 +128,7 @@ impl Schreiber {
 /// Bild `w` × `h` als JPEG der Güte 1 bis 100. `zeile(y, puffer)` füllt eine
 /// Zeile (0xRRGGBB); gerechnet wird in Streifen von 16 Zeilen, das ganze
 /// Bild liegt nie im Speicher.
+#[cfg_attr(target_os = "espidf", optimize(speed))]
 pub fn schreiben(w: u16, h: u16, guete: u8, zeile: &mut dyn FnMut(u32, &mut [u32])) -> Vec<u8> {
     let (bw, bh) = (usize::from(w.max(1)), usize::from(h.max(1)));
     let g = i32::from(guete.clamp(1, 100));

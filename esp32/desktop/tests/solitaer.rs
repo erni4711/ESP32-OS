@@ -82,7 +82,7 @@ fn saat_suchen() -> (u32, usize, usize, usize) {
 fn solitaer_per_finger() {
     let (saat, von, nach, ass) = saat_suchen();
     let s = Spiel::neu(saat);
-    let wurzel = std::env::temp_dir().join("esp32os_solitaer_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_solitaer_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\nlanguage=de\n").unwrap();
@@ -100,11 +100,26 @@ fn solitaer_per_finger() {
     let mut g = Gesten::default();
     let mut t = 1000u64;
 
+    // „Zurück“ ist blass, solange es nichts zurückzunehmen gibt
+    let dunkelstes = || {
+        let ((x, y), (w, _, px)) = (knopf(K_ZURUECK), sys::foto());
+        (0..40 * 40).map(|i| kern::dunkel::helligkeit(px[(AY + y - 20 + i / 40) as usize * w + (AX + x - 20 + i % 40) as usize])).min().unwrap()
+    };
+    let blass = dunkelstes();
     // ziehen und zurücknehmen
     tippen(&mut g, &mut t, stapel_mitte());
     bis(|| zahl("St ") == 23 && zahl("Ab ") == 1 && zahl("Zuege ") == 1, "eine Karte gezogen");
+    bis(|| dunkelstes() < blass - 30, "„Zurück“ geht nach dem ersten Zug");
+    // seine Schrift bleibt auf der runden Fläche (Radius 24)
+    let ((x, y), (w, _, px)) = (knopf(K_ZURUECK), sys::foto());
+    let daneben = (0..52 * 52).map(|i| (i % 52 - 26, i / 52 - 26)).filter(|&(dx, dy)| {
+        let ecke = |d: i32| (d.abs() - 2).max(0).pow(2);
+        ecke(dx) + ecke(dy) > 23 * 23 && kern::dunkel::helligkeit(px[(AY + y + dy) as usize * w + (AX + x + dx) as usize]) < 100
+    });
+    assert_eq!(daneben.count(), 0, "„Zurück“ ragt aus dem Knopf");
     tippen(&mut g, &mut t, knopf(K_ZURUECK));
     bis(|| zahl("St ") == 24 && zahl("Ab ") == 0 && zahl("Zuege ") == 0, "zurückgenommen");
+    bis(|| dunkelstes() == blass, "„Zurück“ wieder ausgeschaltet");
 
     // oberste Karte von Spalte `von` wählen: Rahmen in der Akzentfarbe
     tippen(&mut g, &mut t, spalte_karte(&s, von, von));

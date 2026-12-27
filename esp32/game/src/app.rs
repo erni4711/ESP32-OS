@@ -7,7 +7,8 @@
 use crate::audio::{AudioCmd, Sfx, SongId};
 use crate::campaign::{self, Difficulty};
 use crate::level::Theme;
-use crate::gfx::{Canvas, Overlay, hex, logical_h, logical_w, text_width};
+use crate::nativ::{self, Nativ};
+use crate::gfx::{self, Canvas, Overlay, hex, logical_h, logical_w, text_width};
 use crate::hud::{self, HudData, clock};
 use crate::input::{Input, btn};
 use crate::level;
@@ -34,7 +35,7 @@ const DEMO_ENABLED: bool = false;
 const DEMO_AFTER: f32 = 25.0;
 /// Drehgeschwindigkeit der Menü-Kamera um den Pudding (rad/s).
 const ORBIT_SPEED: f32 = 0.18;
-/// Größtes Mesh (gemessen 630 Vertices) mit Reserve – Größe des [`Scratch`].
+/// Grösstes Mesh (gemessen 630 Vertices) mit Reserve – Grösse des [`Scratch`].
 pub const MAX_MESH_VERTICES: usize = 700;
 /// Zeichenaufrufe pro Frame (gemessen höchstens 164) mit Reserve.
 const MAX_ITEMS: usize = 400;
@@ -128,16 +129,23 @@ pub struct FrameData {
     overlay: Overlay,
     /// Bildpunkte je logischer Einheit, mit denen `overlay` aufgezeichnet ist.
     overlay_s: usize,
-    /// Vergrößertes Palettenbild zwischen Hintergrund und Overlay (Doom).
+    /// Bild, für das `overlay` aufgezeichnet ist (Bildpunkte): ohne
+    /// [`crate::nativ`] die Szene, sonst unabhängig von ihr.
+    overlay_px: (usize, usize),
+    /// Anzeigen und Schrift in den Punkten des Displays.
+    nativ: Nativ,
+    /// Farben der Balken neben der Szene, siehe [`FrameData::balken`].
+    balken: Vec<u16>,
+    /// Vergrössertes Palettenbild zwischen Hintergrund und Overlay (Doom).
     pal_bild: Option<alloc::boxed::Box<PalBild>>,
     /// Fertiges RGB565-Vollbild (ESP32-OS-Desktop): Adresse, Breite, Höhe.
     vollbild: Option<(usize, usize, usize)>,
 }
 
 /// Bild mit 8-Bit-Farbindizes (z. B. Doom 320×200, Quake 320×240), in ein
-/// Zielrechteck vergrößert. Zwischenspalten/-zeilen, die zwischen zwei
+/// Zielrechteck vergrössert. Zwischenspalten/-zeilen, die zwischen zwei
 /// Quellpunkte fallen, werden gemittelt – so bleiben die Bildpunkte bei
-/// krummen Faktoren (1,5 und 1,8) gleichmäßig.
+/// krummen Faktoren (1,5 und 1,8) gleichmässig.
 ///
 /// Beim Vorbereiten wird nur das 8-Bit-Bild kopiert; umgerechnet wird erst
 /// beim Zeichnen der Streifen, direkt in den (internen) Streifenspeicher –
@@ -237,10 +245,10 @@ impl PalBild {
 
 impl FrameData {
     pub fn new() -> Self {
-        Self { renderer: Renderer::new(MAX_ITEMS), overlay: Overlay::new(), overlay_s: 1, pal_bild: None, vollbild: None }
+        Self { renderer: Renderer::new(MAX_ITEMS), overlay: Overlay::new(), overlay_s: 1, overlay_px: (0, 0), nativ: Nativ::default(), balken: Vec::new(), pal_bild: None, vollbild: None }
     }
 
-    /// Palettenbild `w`×`h` (Farbindizes `px`, Farben `pal`) vergrößert ins
+    /// Palettenbild `w`×`h` (Farbindizes `px`, Farben `pal`) vergrössert ins
     /// Rechteck `ziel` (x, y, Breite, Höhe in Bildpunkten) – nach
     /// [`FrameData::flach`] aufrufen, gilt bis zum nächsten `flach`.
     /// `nummer` kennzeichnet das Bild: bei gleicher Nummer (und Lage) wird
@@ -308,8 +316,7 @@ impl FrameData {
     /// einmal aufgezeichnet, je Streifen abgespielt.
     pub fn flach(&mut self, w: usize, h: usize, himmel: &dyn Fn(usize) -> u16, zeichne: &mut dyn FnMut(&mut Canvas)) {
         self.renderer.begin_flat(w, h, himmel);
-        self.overlay.clear();
-        self.overlay_s = 1;
+        self.overlay_beginnen(w, h, 1);
         self.vollbild = None;
         if let Some(b) = &mut self.pal_bild {
             b.aktiv = false;
@@ -322,15 +329,15 @@ impl FrameData {
         self.renderer.set_tint(tint);
     }
 
-    /// Zeichnet zusätzlich über das vorbereitete Bild (gleicher Maßstab wie
+    /// Zeichnet zusätzlich über das vorbereitete Bild (gleicher Massstab wie
     /// das bisherige Overlay) – z. B. FPS-Anzeige und Home-Taste der Konsole.
     pub fn dazu(&mut self, zeichne: &mut dyn FnMut(&mut Canvas)) {
-        let (w, h) = self.renderer.size();
+        let (w, h) = self.overlay_px;
         let mut c = Canvas::recorder(&mut self.overlay, w, h, self.overlay_s);
         zeichne(&mut c);
     }
 
-    /// 3D-Bild für Spiele außerhalb dieser Crate, Teil 1: Kamera, Umgebung
+    /// 3D-Bild für Spiele ausserhalb dieser Crate, Teil 1: Kamera, Umgebung
     /// (Himmel, Licht, Nebel) und Zeichenliste sortieren. Danach liefert
     /// [`FrameData::projizieren`] Bildpunkte; [`FrameData::szene_abschliessen`]
     /// zeichnet das Overlay auf und bereitet die Dreiecke auf.
@@ -344,15 +351,17 @@ impl FrameData {
 
     /// Weltpunkt → (x, y, Tiefe) in Bildpunkten (nach `szene_beginnen`).
     pub fn projizieren(&self, p: spatz::math::Vec3) -> Option<(f32, f32, f32)> {
-        self.renderer.project(p)
+        let (x, y, w) = self.renderer.project(p)?;
+        let Some(panel) = nativ::panel() else { return Some((x, y, w)) };
+        let (x, y) = nativ::Masse::neu((gfx::MAX_W, gfx::MAX_H), self.renderer.size(), panel).aus_szene(x, y);
+        Some((x, y, w))
     }
 
     /// Teil 2: Overlay (in Bildpunkten, Faktor 1) aufzeichnen und alle
     /// Dreiecke aufbereiten – danach ist das Bild unabhängig vom Spiel.
     pub fn szene_abschliessen(&mut self, store: &MeshStore, list: &DrawList, zeichne: &mut dyn FnMut(&mut Canvas)) {
-        let (w, h) = self.renderer.size();
-        self.overlay.clear();
-        self.overlay_s = 1;
+        let (w, h) = self.overlay_flaeche();
+        self.overlay_beginnen(w, h, 1);
         {
             let mut c = Canvas::recorder(&mut self.overlay, w, h, 1);
             zeichne(&mut c);
@@ -360,6 +369,56 @@ impl FrameData {
         let tint = self.overlay.hoist_full_tint(w as i32, h as i32);
         self.renderer.set_tint(tint);
         self.renderer.build(store, list);
+    }
+
+    /// Neues Overlay für ein `w` × `h` grosses Bild, `s` Punkte je Einheit.
+    fn overlay_beginnen(&mut self, w: usize, h: usize, s: usize) {
+        self.overlay.clear();
+        self.overlay_s = s;
+        self.overlay_px = (w, h);
+        self.nativ.leeren();
+        self.balken.clear();
+    }
+
+    /// Bild für das Overlay einer 3D-Szene mit eigenen Punkten: in den Punkten
+    /// des Displays immer [`gfx::MAX_W`] × [`gfx::MAX_H`], sonst die Szene.
+    fn overlay_flaeche(&self) -> (usize, usize) {
+        if nativ::panel().is_some() { (gfx::MAX_W, gfx::MAX_H) } else { self.renderer.size() }
+    }
+
+    /// Anzeigen eines flachen Bilds in einem eigenen Raster aufzeichnen statt
+    /// in dem der Szene (Doom: Szene 320×240, Knöpfe in 640×360). Nur mit
+    /// [`nativ::einschalten`]; nach [`FrameData::flach`].
+    pub fn overlay_raster(&mut self, w: usize, h: usize, zeichne: &mut dyn FnMut(&mut Canvas)) {
+        self.overlay_beginnen(w, h, 1);
+        zeichne(&mut Canvas::recorder(&mut self.overlay, w, h, 1));
+    }
+
+    /// Farbe der Balken neben der Szene je Displayzeile (quer).
+    pub fn balken(&mut self, farbe: &dyn Fn(usize) -> u16) {
+        self.balken.clear();
+        if let Some((_, h)) = nativ::panel() {
+            self.balken.extend((0..h).map(farbe));
+        }
+    }
+
+    /// Das Bild ist fertig vorbereitet (letzter Aufruf, nach
+    /// [`FrameData::dazu`]): Anzeigen und Schrift für das Display planen,
+    /// falls [`nativ::einschalten`] aufgerufen wurde.
+    pub fn abschliessen(&mut self) {
+        let Some(panel) = nativ::panel().filter(|_| self.vollbild.is_none()) else { return };
+        let s = self.overlay_s.max(1);
+        let einheiten = (self.overlay_px.0 / s, self.overlay_px.1 / s);
+        let m = nativ::Masse::neu(einheiten, self.renderer.size(), panel);
+        self.nativ.planen(self.overlay.formen(), &m);
+        let farben = &self.balken;
+        self.nativ.balken_farben(&|y| farben.get(y).copied().unwrap_or(0));
+    }
+
+    /// Anzeigen und Schrift dieses Bilds (nach dem Vergrössern der Szene in
+    /// den Bildspeicher zeichnen: [`Nativ::scharf`]).
+    pub fn nativ(&self) -> &Nativ {
+        &self.nativ
     }
 
     /// Bildpunkte je Einheit, in denen das Overlay aufgezeichnet ist (für
@@ -405,9 +464,13 @@ impl FrameData {
             b.zeichne(t);
         }
         let t2 = profile_clock();
-        let scale = self.overlay_s;
-        let mut c = Canvas::scaled(t.color, t.w, t.h, scale, t.row0);
-        self.overlay.replay(&mut c);
+        if self.nativ.an() {
+            self.nativ.weich(t.color, t.w, t.row0);
+        } else {
+            let scale = self.overlay_s;
+            let mut c = Canvas::scaled(t.color, t.w, t.h, scale, t.row0);
+            self.overlay.replay(&mut c);
+        }
         let t3 = profile_clock();
         P[0].fetch_add(t1.wrapping_sub(t0), Relaxed);
         P[1].fetch_add(t2.wrapping_sub(t1), Relaxed);
@@ -443,12 +506,12 @@ pub struct App {
     jump_hold: f32,
     music_toggled: bool,
     /// Touch-Steuerung sichtbar (an, sobald im Spiel getippt wird; aus,
-    /// sobald ein echter Knopf gedrückt wird – außer bei `touch_always`).
+    /// sobald ein echter Knopf gedrückt wird – ausser bei `touch_always`).
     pub touch_ui: bool,
     /// Touch-Steuerung immer zeigen (Konsole ohne Knöpfe).
     pub touch_always: bool,
     /// Handy/Tablet: keine Board-Optionen (Helligkeit, Bild drehen,
-    /// Vergrößern) und kein Hinweis auf den Musik-Schalter per Knopf.
+    /// Vergrössern) und kein Hinweis auf den Musik-Schalter per Knopf.
     pub phone: bool,
     /// Handy: Renderfaktor für die volle Display-Auflösung (Höhe ≈ 180 · Faktor);
     /// 0 = Board (Faktor 1 oder 2 je nach Einstellung „Grafik“).
@@ -473,6 +536,10 @@ pub struct App {
     pub battery: Option<u8>,
     /// Läuft unter ESP32-OS: Hauptmenü bekommt „ZUM DESKTOP“ (Rückweg).
     pub konsole: bool,
+    /// Grösse der 3D-Szene, wenn die Konsole sie wählt (Einstellung „voll“),
+    /// und wie viele Bildwechsel jedes Bild zu sehen ist.
+    pub szene: Option<(usize, usize)>,
+    pub teiler: u32,
     /// „ZUM DESKTOP“ wurde gewählt (einmaliges Signal, siehe [`App::zur_konsole`]).
     zur_konsole: bool,
 }
@@ -527,6 +594,8 @@ impl App {
             perf: Perf::default(),
             battery: None,
             konsole: false,
+            szene: None,
+            teiler: 1,
             zur_konsole: false,
         };
         let s = app.save.settings;
@@ -572,6 +641,9 @@ impl App {
     /// Renderauflösung: 640×360 (scharf) oder 320×180 (schnell).
     pub fn render_size(&self) -> (usize, usize) {
         let hires = self.save.settings.hires;
+        if let Some(s) = self.szene.filter(|_| hires) {
+            return s;
+        }
         let s = if self.native_scale > 0 {
             // Handy: VOLL = Display-Auflösung, SPARSAM = halbe Auflösung.
             if hires { self.native_scale } else { self.native_scale.div_ceil(2) }
@@ -608,11 +680,30 @@ impl App {
         self.pending_save = true;
     }
 
+    /// Das Spiel endet von aussen (ein Wecker klingelt): sichern wie
+    /// „SPEICHERN + MENÜ“. In den Menüs ist `game` nur Kulisse, dort bleibt
+    /// der Fortschritt, wie er ist.
+    pub fn stand_sichern(&mut self) {
+        if matches!(self.screen, Screen::Playing | Screen::Paused) {
+            if self.game.finished_t().is_some() {
+                self.finish_level();
+            } else {
+                self.save.progress = Some(self.game.progress(self.game_level as u8));
+            }
+        }
+        self.request_save();
+    }
+
     // ----------------------------------------------------------------------
     // Aktualisieren
     // ----------------------------------------------------------------------
 
     /// Ein Frame: Eingabe auswerten, Simulation im festen Takt.
+    /// Uhr des laufenden Kapitels (Sekunden).
+    pub fn spielzeit(&self) -> f32 {
+        self.game.time
+    }
+
     pub fn update(&mut self, input: Input, dt: f32) {
         let dt = dt.clamp(0.0, 0.1);
         let touching = input.touching();
@@ -699,7 +790,12 @@ impl App {
                 let tap_pause = neue_finger.iter().flatten().any(|&(x, y)| touchpad::in_pause(x, y));
                 if pressed & btn::MENU != 0 || pause_combo || tap_pause {
                     self.sfx(Sfx::MenuBack);
-                    self.goto(Screen::Paused);
+                    if self.game.finished_t().is_some() {
+                        // schon im Ziel: gleich werten, die Pause verlöre den Sieg
+                        self.finish_level();
+                    } else {
+                        self.goto(Screen::Paused);
+                    }
                 } else if pressed & btn::JUMP != 0 && !self.jump_block {
                     self.jump_latch = true;
                 }
@@ -978,6 +1074,7 @@ impl App {
     // Menüs
     // ----------------------------------------------------------------------
 
+    #[cfg_attr(target_os = "espidf", optimize(size))]
     fn items(&self) -> ([Item; 12], usize) {
         let mut v = [Item::Back; 12];
         let mut n = 0;
@@ -1054,13 +1151,6 @@ impl App {
     fn label(&self, it: Item) -> Label {
         let s = &self.save.settings;
         let onoff = |b: bool| if b { t("ON", "AN") } else { t("OFF", "AUS") };
-        let bar = |v: u8| {
-            let mut t = TextBuf::<12>::new();
-            for i in 0..10 {
-                let _ = t.write_char(if i < v { '#' } else { '-' });
-            }
-            t
-        };
         match it {
             Item::Continue => {
                 let p = self.save.progress.unwrap_or_default();
@@ -1071,26 +1161,23 @@ impl App {
             Item::Options => fmt(format_args!("{}", t("OPTIONS", "OPTIONEN"))),
             Item::Records => fmt(format_args!("{}", t("RECORDS", "REKORDE"))),
             Item::Music => fmt(format_args!("{}: {}", t("MUSIC", "MUSIK"), onoff(s.music))),
-            Item::MusicVol => fmt(format_args!("{}      {}", t("MUSIC", "MUSIK"), bar(s.music_vol).as_str())),
-            Item::SfxVol => fmt(format_args!("{} {}", t("EFFECTS   ", "EFFEKTE   "), bar(s.sfx_vol).as_str())),
+            Item::MusicVol => fmt(format_args!("{}", t("VOLUME", "LAUTSTÄRKE"))),
+            Item::SfxVol => fmt(format_args!("{}", t("EFFECTS", "EFFEKTE"))),
             Item::Fps => fmt(format_args!("{}: {}", t("SHOW FPS", "FPS-ANZEIGE"), onoff(s.show_fps))),
             Item::Graphics if self.native_scale > 0 => {
                 let (w, h) = self.render_size();
                 fmt(format_args!("{}: {} {w}X{h}", t("GRAPHICS", "GRAFIK"), if s.hires { t("FULL", "VOLL") } else { t("SAVING", "SPARSAM") }))
             }
+            Item::Graphics if self.szene.is_some() => {
+                fmt(format_args!("{}: {}", t("GRAPHICS", "GRAFIK"), if s.hires { t("FULL", "VOLL") } else { t("SAVING", "SPARSAM") }))
+            }
             Item::Graphics => fmt(format_args!("{}: {}", t("GRAPHICS", "GRAFIK"), if s.hires { "640X360" } else { "PERFORMANCE 320X180" })),
-            Item::Brightness => fmt(format_args!("{} {}", t("BRIGHTNESS", "HELLIGKEIT"), bar(s.brightness).as_str())),
+            Item::Brightness => fmt(format_args!("{}", t("BRIGHTNESS", "HELLIGKEIT"))),
             Item::Flip => fmt(format_args!("{}: {}", t("FLIP PICTURE", "BILD DREHEN"), onoff(s.flip))),
-            Item::Scaling => fmt(format_args!("{}: {}", t("SCALING", "VERGRÖSSERN"), if s.smooth { t("SMOOTH (BILINEAR)", "WEICH (BILINEAR)") } else { t("SHARP", "SCHARF") })),
+            Item::Scaling => fmt(format_args!("{}: {}", t("SCALING", "VERGRÖSSERN"), if s.smooth { t("SMOOTH", "WEICH") } else { t("SHARP", "SCHARF") })),
             Item::Controls => fmt(format_args!("{}", t("TOUCH CONTROLS >", "TOUCH-STEUERUNG >"))),
             Item::TouchSize => fmt(format_args!("{}: {}", t("SIZE", "GRÖSSE"), touchpad::size_name(s.touch_size as usize))),
-            Item::TouchAlpha => {
-                let mut b = TextBuf::<8>::new();
-                for i in 1..=5 {
-                    let _ = b.write_char(if i <= s.touch_alpha { '#' } else { '-' });
-                }
-                fmt(format_args!("{} {}", t("OPACITY   ", "DECKKRAFT "), b.as_str()))
-            }
+            Item::TouchAlpha => fmt(format_args!("{}", t("OPACITY", "DECKKRAFT"))),
             Item::StickMode => fmt(format_args!("JOYSTICK: {}", if s.stick_fixed { t("FIXED", "FEST") } else { t("FLOATING", "SCHWEBEND") })),
             Item::Hand => fmt(format_args!("HAND: {}", if s.left_handed { t("LEFT-HANDED", "LINKSHÄNDER") } else { t("RIGHT-HANDED", "RECHTSHÄNDER") })),
             Item::Erase => fmt(format_args!("{}", t("ERASE SAVED GAME", "SPIELSTAND LÖSCHEN"))),
@@ -1109,21 +1196,43 @@ impl App {
         }
     }
 
+    /// Punkte mit Regler: Stufe und höchste Stufe.
+    fn stufe(&self, it: Item) -> Option<(u8, u8)> {
+        let s = &self.save.settings;
+        match it {
+            Item::MusicVol => Some((s.music_vol, 10)),
+            Item::SfxVol => Some((s.sfx_vol, 10)),
+            Item::Brightness => Some((s.brightness, 10)),
+            Item::TouchAlpha => Some((s.touch_alpha, 5)),
+            _ => None,
+        }
+    }
+
     fn menu_top(&self) -> i32 {
         match self.screen {
-            Screen::Main => 68,
+            Screen::Main => 60,
             Screen::Options => 26,
             Screen::Controls => 34,
             Screen::Records => 148,
             Screen::ConfirmErase => 96,
             Screen::Paused => 70,
-            Screen::Results => 128,
+            Screen::Results => 126,
             Screen::Difficulty => 62,
             _ => 60,
         }
     }
 
-    const ROW: i32 = 13;
+    /// Höhe einer Zeile: so hoch, wie der Bildschirm sie hergibt. Mit überall
+    /// 13 Punkten (4 mm) traf der Finger im Pause-Menü leicht „KAPITEL NEU
+    /// STARTEN“ statt „WEITER“.
+    fn zeile(&self) -> i32 {
+        match self.screen {
+            // (ausserhalb der Konsole eine Zeile mehr: FPS)
+            Screen::Options => 13 + i32::from(self.konsole),
+            Screen::Controls | Screen::Records | Screen::Results => 16,
+            _ => 20,
+        }
+    }
 
     fn menu_input(&mut self, held: u8, pressed: u8, tap: Option<(u16, u16)>, dt: f32) {
         let (items, n) = self.items();
@@ -1154,17 +1263,21 @@ impl App {
         let mut delta = (pressed & btn::RIGHT != 0) as i32 - (pressed & btn::LEFT != 0) as i32;
         if let Some((x, y)) = tap {
             let top = self.menu_top();
-            let i = (y as i32 - top + 2).div_euclid(Self::ROW);
+            let i = (y as i32 - top + 3).div_euclid(self.zeile());
             if (0..n as i32).contains(&i) {
+                let gewaehlt = self.cursor == i as usize;
                 self.cursor = i as usize;
                 // Sichtbares Feedback: die Zeile leuchtet kurz auf.
-                self.flash = Some((self.screen, top + i * Self::ROW, 0.0));
+                self.flash = Some((self.screen, top + i * self.zeile(), 0.0));
                 // Einstellbare Punkte: linkes/rechtes Drittel = weniger/mehr.
                 let third = logical_w() as u16 / 3;
                 if items[self.cursor].adjustable() && x < third {
                     delta = -1;
                 } else if items[self.cursor].adjustable() && x > 2 * third {
                     delta = 1;
+                } else if !gewaehlt && matches!(items[self.cursor], Item::Diff(_)) {
+                    // (erst lesen, was sie bedeutet; der zweite Tipp startet)
+                    self.sfx(Sfx::MenuMove);
                 } else {
                     activate = true;
                 }
@@ -1223,6 +1336,7 @@ impl App {
         self.sfx(Sfx::MenuMove);
     }
 
+    #[cfg_attr(target_os = "espidf", optimize(size))]
     fn activate(&mut self, item: Item) {
         self.sfx(Sfx::MenuSelect);
         let s = &mut self.save.settings;
@@ -1270,7 +1384,8 @@ impl App {
             }
             Item::Resume => self.goto(Screen::Playing),
             Item::ToCheckpoint => {
-                let melt = self.game.player.melt;
+                // (eben geschmolzen: sonst schmilzt er am Checkpoint gleich wieder)
+                let melt = if self.game.player.alive { self.game.player.melt } else { 0.0 };
                 self.game.respawn();
                 self.game.player.melt = melt;
                 self.goto(Screen::Playing);
@@ -1312,7 +1427,7 @@ impl App {
         }
     }
 
-    /// Bereitet den Frame für ein Bild der Größe `w`×`h` vor (Zeichenliste,
+    /// Bereitet den Frame für ein Bild der Grösse `w`×`h` vor (Zeichenliste,
     /// Kamera, Sortierung). Danach [`App::render_band`] für jeden Streifen –
     /// auch auf zwei Kernen gleichzeitig.
     pub fn begin_frame(&mut self, w: usize, h: usize) {
@@ -1321,6 +1436,7 @@ impl App {
     }
 
     /// Erster Teil von [`App::begin_frame`]: Zeichenliste, Kamera, Sortieren.
+    #[cfg_attr(target_os = "espidf", optimize(size))]
     pub fn prepare_scene(&mut self, w: usize, h: usize) {
         let alpha = (self.acc / SIM_DT).clamp(0.0, 1.0);
         let cam = self.camera(alpha);
@@ -1333,10 +1449,14 @@ impl App {
     /// HUD bzw. Menü und FPS-Anzeige einmal aufzeichnen; jeder Streifen
     /// spielt davon nur ab, was ihn berührt.
     fn record_overlay(&mut self, w: usize, h: usize) {
+        let (w, h, s) = if nativ::panel().is_some() {
+            (logical_w() * gfx::MAX_SCALE, logical_h() * gfx::MAX_SCALE, gfx::MAX_SCALE)
+        } else {
+            (w, h, (w / logical_w()).max(1))
+        };
+        self.frame.overlay_beginnen(w, h, s);
         let mut ov = core::mem::take(&mut self.frame.overlay);
-        ov.clear();
         {
-            self.frame.overlay_s = (w / logical_w()).max(1);
             let mut c = Canvas::recorder(&mut ov, w, h, self.frame.overlay_s);
             self.draw_overlay(&mut c);
             // In der Konsole zeigt der Rahmen die FPS (einheitlich in allen Spielen).
@@ -1385,7 +1505,7 @@ impl App {
         self.scratch.stats.tris_drawn
     }
 
-    /// (größtes Mesh in Vertices, Zeichenaufrufe dieses Frames) – zum
+    /// (grösstes Mesh in Vertices, Zeichenaufrufe dieses Frames) – zum
     /// Bemessen des Renderer-Speichers.
     pub fn debug_sizes(&self) -> (usize, usize) {
         (self.game.store.max_vertices(), self.game.list.items.len())
@@ -1429,7 +1549,7 @@ impl App {
         if self.toast_t > 0.0 {
             let s = self.toast.as_str();
             let tw = text_width(s, 1);
-            c.darken_rect(w / 2 - tw / 2 - 4, 118, tw + 8, 12);
+            c.tafel(w / 2 - tw / 2 - 6, 117, tw + 12, 13, 6.5, 0, 20);
             c.text_centered(w / 2, 120, s, hex(0xFFE14D), 0, 1);
         }
         // Fortschritt beim Halten für den Musik-Schalter.
@@ -1451,7 +1571,8 @@ impl App {
             time: g.finish_time.unwrap_or(g.time),
             melt: g.player.melt,
             hint: g.hint.map(|i| g.world.hints[i].text.as_str()),
-            title_t: g.title_t,
+            // (der Titel stünde hinter der Pause-Tafel)
+            title_t: if self.screen == Screen::Paused { 0.0 } else { g.title_t },
             level_name: level::name(self.game_level),
             demo: self.screen == Screen::Demo,
             dead_t: if let Phase::Dead { t } = g.phase { Some(t) } else { None },
@@ -1470,28 +1591,45 @@ impl App {
 
     fn draw_items(&self, c: &mut Canvas) {
         let (items, n) = self.items();
-        let top = self.menu_top();
+        let (top, zeile) = (self.menu_top(), self.zeile());
         let w = logical_w() as i32;
+        let (x, b) = (w / 2 - 112, 224);
+        // Tafel hinter den Punkten: Die Schrift steht ruhig, die Szene lebt.
+        let rund = zeile as f32 * 0.5;
+        c.tafel(x - 4, top - 7, b + 8, n as i32 * zeile + 8, rund + 3.0, hex(0x1A0A18), 15);
         for (i, &it) in items.iter().take(n).enumerate() {
-            let y = top + i as i32 * Self::ROW;
+            let oben = top - 3 + i as i32 * zeile;
+            let y = oben + (zeile - 7) / 2;
             let label = self.label(it);
             let sel = i == self.cursor;
+            // Gewählt: Pille mit feiner Linie.
             if sel {
-                c.blend_rect(24, y - 3, w - 48, Self::ROW, hex(0xFF5C8A));
+                c.tafel(x, oben, b, zeile, rund, hex(0xFF5C8A), 23);
+                c.tafel_rand(x, oben, b, zeile, rund, 0.5, hex(0xFFD0E0), 24);
             }
             // Angetippt: kurz hell aufleuchten (statt Tastengefühl).
             if let Some((screen, fy, t)) = self.flash
                 && screen == self.screen
-                && fy == y
+                && fy == oben + 3
             {
-                c.tint_rect(24, y - 3, w - 48, Self::ROW, hex(0xFFFFFF), (20.0 * (1.0 - t / FLASH)) as u32);
+                c.tafel(x, oben, b, zeile, rund, hex(0xFFFFFF), (20.0 * (1.0 - t / FLASH)) as u32);
             }
             let col = if sel {
                 hex(0xFFFFFF)
             } else {
                 hex(0xFFE8F0)
             };
-            c.text_centered(w / 2, y, label.as_str(), col, hex(0x301020), 1);
+            let Some((v, voll)) = self.stufe(it) else {
+                c.text_centered(w / 2, y, label.as_str(), col, hex(0x301020), 1);
+                continue;
+            };
+            // Regler: Name links, Schiene mit Knauf rechts der Mitte.
+            c.text_shadow(w / 2 - 62, y, label.as_str(), col, hex(0x301020), 1);
+            let (sx, sw) = (w / 2 + 6, 56);
+            let k = sw * i32::from(v.min(voll)) / i32::from(voll);
+            c.tafel(sx, y + 1, sw, 5, 2.5, hex(0x1A0A18), 24);
+            c.tafel(sx, y + 1, k.max(5), 5, 2.5, hex(0xFFB0C8), 32);
+            c.mix_disc((sx + k) as f32, y as f32 + 3.5, 4.0, hex(0xFFFFFF), 32);
         }
     }
 
@@ -1514,11 +1652,20 @@ impl App {
             }
             Screen::Options => c.text_centered(w / 2, 6, t("OPTIONS", "OPTIONEN"), hex(0xFFE14D), hex(0x80203A), 2),
             Screen::Difficulty => {
-                c.text_centered(w / 2, 14, t("HOW HARD SHOULD IT BE?", "WIE HART SOLL ES SEIN?"), hex(0xFFE14D), hex(0x80203A), 2);
+                c.text_centered(w / 2, 14, t("HOW HARD?", "WIE SCHWER?"), hex(0xFFE14D), hex(0x80203A), 2);
                 if let Some(Item::Diff(d)) = self.items().0.get(self.cursor).copied() {
                     let [a, b] = d.info();
                     c.text_centered(w / 2, 36, a, hex(0xFFFFFF), hex(0x301020), 1);
                     c.text_centered(w / 2, 46, b, hex(0xFFFFFF), hex(0x301020), 1);
+                }
+                if let Some(p) = self.save.progress {
+                    let i = (p.level as usize).min(LEVEL_COUNT - 1) + 1;
+                    let t = if crate::sprache::deutsch() {
+                        fmt::<48>(format_args!("DEIN SPIEL IN KAPITEL {i} WIRD ERSETZT"))
+                    } else {
+                        fmt::<48>(format_args!("YOUR GAME IN CHAPTER {i} WILL BE REPLACED"))
+                    };
+                    c.text_centered(w / 2, 152, t.as_str(), hex(0xFFE14D), hex(0x401020), 1);
                 }
             }
             Screen::Controls => {
@@ -1558,6 +1705,8 @@ impl App {
         self.draw_items(c);
         let hint = if matches!(self.screen, Screen::Options | Screen::Controls) {
             t("TAP TO SELECT, AT THE EDGE: CHANGE VALUE", "ANTIPPEN ZUM WÄHLEN, AM RAND: WERT ÄNDERN")
+        } else if self.screen == Screen::Difficulty {
+            t("TAP AGAIN TO START", "ZUM STARTEN NOCHMAL ANTIPPEN")
         } else {
             t("TAP TO SELECT", "ZUM AUSWÄHLEN ANTIPPEN")
         };
@@ -1603,12 +1752,37 @@ impl App {
         let stars = 1 + (r.cherries == r.total) as i32 + (r.deaths == 0) as i32;
         for i in 0..3 {
             let col = if i < stars { hex(0xFFD23C) } else { hex(0x504050) };
-            c.text_centered(w / 2 - 20 + i * 20, 92, "*", col, 0, 2);
+            stern(c, (w / 2 - 22 + i * 22) as f32, 99.0, 9.0, col);
         }
         if r.new_record && ((self.orbit * 6.0) as i32) % 2 == 0 {
             c.text_centered(w / 2, 111, t("NEW RECORD!", "NEUER REKORD!"), hex(0xFF5C8A), hex(0x401020), 1);
         }
         self.draw_items(c);
+    }
+}
+
+/// Fünfzackiger Stern mit Schatten, Mitte (`x`, `y`), Zacken bis `r`.
+fn stern(c: &mut Canvas, x: f32, y: f32, r: f32, farbe: u16) {
+    // sin und cos der zehn Ecken (alle 36°, oben beginnend)
+    const E: [(f32, f32); 10] = [
+        (0.0, -1.0),
+        (0.588, -0.809),
+        (0.951, -0.309),
+        (0.951, 0.309),
+        (0.588, 0.809),
+        (0.0, 1.0),
+        (-0.588, 0.809),
+        (-0.951, 0.309),
+        (-0.951, -0.309),
+        (-0.588, -0.809),
+    ];
+    for (d, f) in [(1.0, 0), (0.0, farbe)] {
+        let mut p = [(0.0, 0.0); 10];
+        for (i, (p, e)) in p.iter_mut().zip(E).enumerate() {
+            let k = if i % 2 == 0 { r } else { r * 0.45 };
+            *p = (x + d + e.0 * k, y + d + e.1 * k);
+        }
+        c.mix_poly(&p, f, 32);
     }
 }
 
@@ -1696,6 +1870,53 @@ mod tests {
         assert!(app2.game.time >= t - 0.01, "Zeit wird fortgesetzt");
     }
 
+    /// Im Ziel gilt der Sieg, auch wenn jemand während der Schlussanimation
+    /// auf Pause tippt (vorher kam er nie in die Rekorde).
+    #[test]
+    fn pause_im_ziel_verliert_den_sieg_nicht() {
+        for per_touch in [false, true] {
+            let mut app = App::new(None);
+            app.start_chapter(0, Difficulty::Easy);
+            frame(&mut app, 0, 1);
+            app.take_save();
+            app.game.finish_time = Some(30.0);
+            app.game.phase = Phase::Finished { t: 1.0 };
+            if per_touch {
+                touch(&mut app, &[(10, 30)], 1);
+                touch(&mut app, &[], 1);
+            } else {
+                press(&mut app, btn::MENU);
+            }
+            let naechstes = app.save.progress.map(|p| p.level);
+            assert_eq!((app.screen, app.save.records[0].wins, naechstes), (Screen::Results, 1, Some(1)), "Touch: {per_touch}");
+            assert!(app.take_save().is_some());
+        }
+    }
+
+    /// „ZUM CHECKPOINT“ behält die Hitze – ausser der Pudding ist eben
+    /// geschmolzen: Sonst schmilzt er dort gleich noch einmal.
+    #[test]
+    fn zum_checkpoint_nach_dem_schmelzen_kostet_nur_ein_leben() {
+        let mut app = App::new(None);
+        app.start_chapter(0, Difficulty::Hard);
+        app.game.player.melt = 1.0;
+        frame(&mut app, 0, 1);
+        assert!(matches!(app.game.phase, Phase::Dead { .. }));
+        assert_eq!(app.game.player.deaths, 1);
+        press(&mut app, btn::MENU);
+        assert_eq!(app.screen, Screen::Paused);
+        tap(&mut app, 160, 1);
+        frame(&mut app, 0, 5);
+        assert_eq!((app.screen, app.game.player.deaths), (Screen::Playing, 1));
+        assert!(app.game.phase == Phase::Playing && app.game.player.melt < 0.1);
+        // lebend bleibt es heiss
+        app.game.player.melt = 0.7;
+        press(&mut app, btn::MENU);
+        tap(&mut app, 160, 1);
+        assert_eq!((app.screen, app.game.player.deaths), (Screen::Playing, 1));
+        assert!(app.game.player.melt >= 0.7);
+    }
+
     /// Nur mit dem Touchscreen: Menü antippen, mit dem Steuerknüppel laufen,
     /// rechts tippen zum Springen, oben links tippen für die Pause.
     #[test]
@@ -1758,9 +1979,60 @@ mod tests {
 
     /// Ein angetipptes Menüfeld in einem Bildschirm (Zeile `i`, x-Position).
     fn tap(app: &mut App, x: u16, i: i32) {
-        let y = (app.menu_top() + i * App::ROW + 3) as u16;
+        let y = (app.menu_top() + i * app.zeile() + 3) as u16;
         touch(app, &[(x, y)], 1);
         touch(app, &[], 1);
+    }
+
+    /// Jede Zeile so hoch, wie der Platz es zulässt (ein Finger braucht
+    /// ein Zehntel der Höhe), und keine unter dem Rand.
+    #[test]
+    fn menuezeilen_sind_gross_genug() {
+        let mut save = SaveData::default();
+        save.progress = Some(Progress::default());
+        let mut app = App::new(Some(save));
+        app.screen = Screen::Options;
+        assert!(app.menu_top() + 1 + app.items().1 as i32 * app.zeile() <= (H - 11) as i32 + 1);
+        app.konsole = true;
+        for (s, hoch, bis) in [
+            (Screen::Main, 20, H - 11),
+            (Screen::Options, 14, H - 11),
+            (Screen::Controls, 16, H - 11),
+            (Screen::Records, 16, H - 11),
+            (Screen::ConfirmErase, 20, H - 11),
+            (Screen::Difficulty, 20, H - 11),
+            (Screen::Paused, 20, H),
+            (Screen::Results, 16, H),
+        ] {
+            app.screen = s;
+            let (_, n) = app.items();
+            assert!(app.zeile() >= hoch, "{s:?}: Zeile {}", app.zeile());
+            let unten = app.menu_top() + 1 + n as i32 * app.zeile();
+            assert!(unten <= bis as i32, "{s:?}: Tafel bis {unten}");
+        }
+    }
+
+    /// Per Touch sieht man zuerst, was eine Schwierigkeit bedeutet; steht
+    /// schon ein Spiel da, warnt die Seite, dass es ersetzt wird.
+    #[test]
+    fn schwierigkeit_per_touch_erst_lesen_dann_starten() {
+        let bild = |progress: Option<Progress>| {
+            let mut app = App::new(Some(SaveData { progress, ..SaveData::default() }));
+            touch(&mut app, &[(160, 90)], 1);
+            touch(&mut app, &[], 1);
+            tap(&mut app, 160, i32::from(progress.is_some())); // NEUES SPIEL
+            assert_eq!(app.screen, Screen::Difficulty);
+            tap(&mut app, 160, 2); // SCHWER
+            assert_eq!((app.screen, app.cursor), (Screen::Difficulty, 2), "erst nur gewählt");
+            let (mut c, mut d) = (vec![0u16; W * H], vec![0u16; W * H]);
+            app.render_full(&mut Target::new(&mut c, &mut d, W, H));
+            tap(&mut app, 160, 2);
+            assert_eq!((app.screen, app.difficulty), (Screen::Story, Difficulty::Hard));
+            c
+        };
+        let (ohne, mit) = (bild(None), bild(Some(Progress { level: 4, ..Progress::default() })));
+        let streifen = |b: &[u16]| b[W * 148..W * 162].to_vec();
+        assert_ne!(streifen(&ohne), streifen(&mit), "Warnung vor dem Ersetzen");
     }
 
     /// In der Spielekonsole: Hauptmenü-Eintrag „ZUM DESKTOP“ gibt einmal das
@@ -1788,8 +2060,8 @@ mod tests {
         assert!(app.take_save().is_some(), "Spielzeit wird vorher gespeichert");
     }
 
-    /// Palettenbild (Doom): vergrößert ins Zielrechteck, Zwischenspalten
-    /// gemittelt, außerhalb bleibt der Hintergrund; in Streifen gezeichnet.
+    /// Palettenbild (Doom): vergrössert ins Zielrechteck, Zwischenspalten
+    /// gemittelt, ausserhalb bleibt der Hintergrund; in Streifen gezeichnet.
     #[test]
     fn palettenbild_wird_vergroessert() {
         let (w, h) = (64, 24);
@@ -1876,7 +2148,7 @@ mod tests {
         // Untermenü TOUCH-STEUERUNG.
         tap(&mut app, 160, 8);
         assert_eq!(app.screen, Screen::Controls);
-        tap(&mut app, 300, 0); // GRÖSSE: groß
+        tap(&mut app, 300, 0); // GRÖSSE: gross
         assert_eq!(app.settings().touch_size, 2);
         tap(&mut app, 20, 1); // DECKKRAFT: weniger
         assert_eq!(app.settings().touch_alpha, 2);
@@ -1916,14 +2188,17 @@ mod tests {
         assert!((app.game.player.body.pos - start).length() > 0.8, "Knüppel rechts");
     }
 
-    /// Bei 55 Hz Anzeige und 120 Hz Physik rückt pro Bild abwechselnd 2 oder
-    /// 3 Schritte weit vor. Dank Interpolation bewegt sich trotzdem alles
-    /// gleichmäßig: Kamerafahrt im Menü und zeitgesteuerte Animationen
+    /// Bei 66 Hz Anzeige und 120 Hz Physik rückt pro Bild abwechselnd 1 oder
+    /// 2 Schritte weit vor. Dank Interpolation bewegt sich trotzdem alles
+    /// gleichmässig: Kamerafahrt im Menü und zeitgesteuerte Animationen
     /// (Wippen, Drehen, Wellen) rücken pro Bild gleich weit vor.
     #[test]
-    fn motion_is_even_at_55_hz() {
+    fn motion_is_even_at_any_refresh_rate() {
+        [66.06, 60.46, 55.0, 33.03, 30.23].iter().for_each(|&hz| even_motion(1.0 / hz));
+    }
+
+    fn even_motion(dt: f32) {
         let mut app = App::new(None);
-        let dt = 1.0 / 55.0;
         let (mut cam_steps, mut time_steps) = (vec![], vec![]);
         let mut last: Option<(Vec3, f32)> = None;
         for _ in 0..165 {

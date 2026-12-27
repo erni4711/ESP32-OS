@@ -112,7 +112,7 @@ pub struct GifPalette {
 impl GifPalette {
     /// Median-Cut über ein Histogramm mit [`RGB555_BINS`] Fächern (Zähler pro
     /// [`rgb555`]-Farbe): zerlegt den Farbraum so lange in Kästen, bis 255
-    /// Farben vergeben sind – große Spannweiten zuerst, damit auch kleine,
+    /// Farben vergeben sind – grosse Spannweiten zuerst, damit auch kleine,
     /// auffällige Farben (Augen, Kirschen) eine eigene Farbe bekommen.
     pub fn from_histogram(hist: &[u32]) -> Self {
         assert_eq!(hist.len(), RGB555_BINS);
@@ -313,7 +313,7 @@ impl GifEncoder {
         self.frames
     }
 
-    /// Schließt die Datei ab und liefert die Bytes.
+    /// Schliesst die Datei ab und liefert die Bytes.
     pub fn finish(mut self) -> Vec<u8> {
         self.out.push(0x3B);
         self.out

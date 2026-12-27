@@ -3,7 +3,7 @@
 //!
 //! Der Spieler ist ein senkrechter Zylinder. Überlappungen werden pro
 //! Teilschritt aufgelöst: kam der Körper (relativ zum Collider) von oben,
-//! landet er; von unten stößt er sich den Kopf; sonst wird er seitlich
+//! landet er; von unten stösst er sich den Kopf; sonst wird er seitlich
 //! herausgeschoben. Kleine Kanten werden automatisch erstiegen, bewegte
 //! Plattformen tragen den Körper mit.
 
@@ -174,7 +174,7 @@ pub struct MoveResult {
     pub hit_wall: bool,
 }
 
-/// Senkrechter Zylinder als Spielfigur. `pos` = Mitte der Fußfläche.
+/// Senkrechter Zylinder als Spielfigur. `pos` = Mitte der Fussfläche.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CharacterBody {
     pub pos: Vec3,
@@ -266,7 +266,7 @@ impl CharacterBody {
                     self.on_ground = true;
                     self.ground = Some(i);
                 } else if prev.y + self.height <= prev_cmin + EPS && self.vel.y >= 0.0 {
-                    // Von unten: Kopf stoßen.
+                    // Von unten: Kopf stossen.
                     self.pos.y = cmin - self.height;
                     if self.vel.y > 0.0 {
                         self.vel.y = 0.0;
@@ -298,7 +298,7 @@ impl CharacterBody {
         }
     }
 
-    /// Sucht eine Oberkante knapp unter den Füßen.
+    /// Sucht eine Oberkante knapp unter den Füssen.
     fn ground_probe(&self, world: &CollisionWorld, probe: f32) -> Option<(f32, usize)> {
         let mut best: Option<(f32, usize)> = None;
         for (i, c) in world.colliders.iter().enumerate() {

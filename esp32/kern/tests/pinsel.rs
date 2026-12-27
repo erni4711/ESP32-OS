@@ -85,7 +85,7 @@ fn stoerer() {
 }
 
 static PROGRAMME: [ProgrammEintrag; 2] =
-    [ProgrammEintrag { name: "bild", heap_kb: 256, stapel_kb: 64, start: bild }, ProgrammEintrag { name: "stoerer", heap_kb: 256, stapel_kb: 64, start: stoerer }];
+    [ProgrammEintrag { name: "bild", heap_kb: 256, bild_kb: 0, stapel_kb: 64, start: bild }, ProgrammEintrag { name: "stoerer", heap_kb: 256, bild_kb: 0, stapel_kb: 64, start: stoerer }];
 
 #[test]
 fn mit_pinsel_dasselbe_bild() {

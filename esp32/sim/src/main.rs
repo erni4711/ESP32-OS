@@ -48,7 +48,7 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// Vorschaugröße (die volle Renderauflösung; das Display zeigt sie 2× bzw. 4×).
+/// Vorschaugrösse (die volle Renderauflösung; das Display zeigt sie 2× bzw. 4×).
 const OUT_W: usize = MAX_W;
 const OUT_H: usize = MAX_H;
 
@@ -222,9 +222,25 @@ fn gif(path: &Path, secs: f32) -> std::io::Result<()> {
 /// PNG speichern.
 fn konsole_png(path: &Path, rahmen: &mut konsole::Rahmen, fps: f32) -> std::io::Result<()> {
     use pudding_core::app::{FrameData, Perf};
+    let schirm = schirm();
+    if let Some(panel) = schirm {
+        rahmen.display(panel, 60.0);
+        // `STUFE=1`: nächstkleinere Szene, siehe `Spiel::stufen`
+        if let Some(n) = std::env::var("STUFE").ok().and_then(|s| s.parse().ok()) {
+            rahmen.stufe_festhalten(n);
+        }
+    }
     let (w, h) = rahmen.render_size();
     let mut fd = FrameData::new();
     rahmen.bild(&mut fd, &Perf { fps, ..Perf::default() });
+    if let Some(panel) = schirm {
+        let bild = pudding_core::nativ::vorschau(&fd, (w, h), panel, false);
+        let rgb: Vec<u32> = bild.iter().map(|&c| to_rgb888(c)).collect();
+        std::fs::write(path, spatz::image::encode_png(panel.0, panel.1, &rgb))?;
+        let n = fd.nativ();
+        println!("{} (weich {}, scharf {}, höchstens {:.0} Punkte)", path.display(), n.anzahl().0, n.anzahl().1, n.flaeche());
+        return Ok(());
+    }
     let (mut color, mut depth) = (vec![0u16; w * h], vec![0u16; w * h]);
     let mut s = Scratch::default();
     let mut rest = Target::new(&mut color, &mut depth, w, h);
@@ -288,6 +304,37 @@ fn konsole_bilder(dir: &Path) -> std::io::Result<()> {
         warte(&mut p, 55 * 6, Input::default());
         konsole_png(&dir.join(format!("7_pudding_kapitel{}.png", k + 1)), &mut p, 55.0)?;
     }
+    pudding_menues(dir)
+}
+
+/// Alle Menüs von Pudding-Panik und die Pause über den Anzeigen.
+fn pudding_menues(dir: &Path) -> std::io::Result<()> {
+    use konsole::Rahmen;
+    for (name, s) in [
+        ("titel", Screen::Title),
+        ("haupt", Screen::Main),
+        ("optionen", Screen::Options),
+        ("steuerung", Screen::Controls),
+        ("rekorde", Screen::Records),
+        ("loeschen", Screen::ConfirmErase),
+        ("schwierigkeit", Screen::Difficulty),
+        ("geschichte", Screen::Story),
+        ("pause", Screen::Paused),
+    ] {
+        let mut app = konsole::pudding::neu(None);
+        app.touch_always = true;
+        // (mit Spielstand sind Hauptmenü und Auswahl am vollsten)
+        app.save.progress = Some(pudding_core::save::Progress { level: 4, ..Default::default() });
+        if s == Screen::Paused {
+            app.start_chapter(0, pudding_core::campaign::Difficulty::Easy);
+            app.set_autopilot(true);
+            (0..200).for_each(|_| app.update(Input::default(), 1.0 / 60.0));
+        }
+        app.screen = s;
+        (0..80).for_each(|_| app.update(Input::default(), 1.0 / 60.0));
+        app.screen = s;
+        konsole_png(&dir.join(format!("8_{name}.png")), &mut Rahmen::new(Box::new(app)), 60.0)?;
+    }
     Ok(())
 }
 
@@ -300,10 +347,9 @@ fn doom_bilder(dir: &Path) -> std::io::Result<()> {
     let wad = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../doom/wad/DOOM1.WAD"))?;
     let ordner = std::env::temp_dir().join("doom_konsole_sim/");
     std::fs::create_dir_all(&ordner)?;
-    Doom::virtuelle_zeit();
     let mut r = Rahmen::new(Box::new(Doom::starten(Box::leak(wad.into_boxed_slice()), ordner.to_str().unwrap())));
     let dt = 1.0 / 55.0;
-    let mut warte = |r: &mut Rahmen, n: usize, input: Input| {
+    let warte = |r: &mut Rahmen, n: usize, input: Input| {
         for _ in 0..n {
             r.update(&input, dt);
         }
@@ -462,7 +508,7 @@ fn shots(dir: &Path) -> std::io::Result<()> {
     wait(&mut dev, 0.1, btn::JUMP);
     wait(&mut dev, 1.5, 0);
     out.push(shot(&mut dev, "02_hauptmenue")?);
-    for b in [btn::DOWN, btn::DOWN, btn::JUMP] {
+    for b in [btn::DOWN, btn::JUMP] {
         wait(&mut dev, 0.1, b);
         wait(&mut dev, 0.3, 0);
     }
@@ -480,9 +526,10 @@ fn shots(dir: &Path) -> std::io::Result<()> {
     wait(&mut dev, 0.3, 0);
     wait(&mut dev, 0.1, btn::MENU);
     wait(&mut dev, 0.3, 0);
-    for b in [btn::UP, btn::UP, btn::JUMP] {
+    // NEUES SPIEL, LEICHT, Geschichte weg
+    for b in [btn::UP, btn::JUMP, btn::JUMP, btn::JUMP] {
         wait(&mut dev, 0.1, b);
-        wait(&mut dev, 0.3, 0);
+        wait(&mut dev, 1.0, 0);
     }
     dev.app.set_autopilot(true);
     // FPS-Anzeige mit den hier am PC gemessenen Zeiten.
@@ -528,7 +575,7 @@ fn shots(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Testbild des Hardwaretests: so gerendert (quer) und so, wie es nach
-/// Vergrößern und Drehen im hochkant liegenden Panel steht.
+/// Vergrössern und Drehen im hochkant liegenden Panel steht.
 fn testbild(dir: &Path) -> std::io::Result<()> {
     use pudding_core::present::{Layout, ppa_model};
     use pudding_core::testbild::{TestInfo, draw};
@@ -685,7 +732,7 @@ fn mem() {
         (CUR.load(Ordering::Relaxed) - before) as f64 / 1024.0,
         (PEAK.load(Ordering::Relaxed) - before) as f64 / 1024.0
     );
-    println!("Größtes Mesh: {max_v} Vertices, Zeichenaufrufe pro Frame höchstens {max_items}");
+    println!("Grösstes Mesh: {max_v} Vertices, Zeichenaufrufe pro Frame höchstens {max_items}");
     println!("Synth (ohne Heap): {:.1} KB", std::mem::size_of::<Synth>() as f64 / 1024.0);
     let fb = |w: usize, h: usize| (w * h * 2) as f64 / 1024.0;
     println!(
@@ -943,7 +990,20 @@ fn bench() {
     }
 }
 
+/// `SCHIRM=1280x720` (bzw. 800x480): Konsolenbilder wie auf dem Display,
+/// Anzeigen und Schrift in dessen Punkten; `SCHIRM_ALT=1`: alles vergrössert
+/// wie früher.
+fn schirm() -> Option<(usize, usize)> {
+    let s = std::env::var("SCHIRM").ok()?;
+    let (w, h) = s.split_once('x')?;
+    Some((w.parse().ok()?, h.parse().ok()?))
+}
+
 fn main() {
+    if let Some((w, h)) = schirm().filter(|_| std::env::var_os("SCHIRM_ALT").is_none()) {
+        pudding_core::nativ::einschalten(w, h);
+    }
+    pudding_core::sprache::deutsch_setzen(std::env::var_os("DEUTSCH").is_some());
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).map(String::as_str);
     let r = match arg(0) {

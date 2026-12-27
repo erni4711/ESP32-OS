@@ -17,30 +17,38 @@
 use crate::shell::{LEISTE_H, bildschirm};
 use crate::ui::{self, Schrift, Zeichen};
 use core::sync::atomic::Ordering::Relaxed;
+use kern::glas::{Form, Formglas};
+use kern::grafik::Zeichner;
 use kern::sys;
 use std::sync::Mutex;
 
-/// Belegte Plätze (Prozess, Platz): mehrere Meldungen stehen untereinander.
+/// Belegte Plätze (Prozess, erster Platz, wie viele): mehrere Meldungen stehen
+/// untereinander.
 /// Z18: mit der pid – Plätze von Meldungen, die es nicht mehr gibt (von
 /// aussen beendet), werden beim nächsten Start frei. Vorher ein Bitfeld, das
 /// nur zurückgesetzt wurde, wenn kein Meldungsfenster offen war: zwei
 /// Meldungen kurz nacheinander lagen dann auf demselben Platz.
-static PLAETZE: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+static PLAETZE: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
 
-/// Platz für die Meldung `pid` belegen (der kleinste freie).
+/// `n` Plätze für die Meldung `pid` belegen (die obersten freien; was sie
+/// schon hat, behält sie). Eine lange braucht mehrere, sonst läge die nächste
+/// auf ihrem Text.
 ///
 /// Z71: Die Prozessliste erst unter der Sperre holen – sonst fehlt darin
 /// eine Meldung, die ihren Platz gerade eben belegt hat, und verliert ihn
 /// wieder. Beendete Meldungen stehen noch in der Liste, bis der Kern sie
 /// aufräumt (`endet`): Ihr Platz ist frei, sonst rutschen neue Meldungen
 /// immer tiefer und liegen am unteren Rand aufeinander.
-fn platz_belegen(pid: u32) -> u32 {
+fn platz_belegen(pid: u32, n: u32) -> u32 {
     kern::kern_abschnitt(|| {
         let mut v = PLAETZE.lock().unwrap_or_else(|e| e.into_inner());
         let laufend: Vec<u32> = kern::liste().iter().filter(|p| p.name == "@notify" && !p.endet).map(|p| p.pid).collect();
-        v.retain(|(p, _)| laufend.contains(p) && *p != pid);
-        let frei = (0..).find(|n| !v.iter().any(|(_, k)| k == n)).unwrap_or(0);
-        v.push((pid, frei));
+        v.retain(|&(p, _, m)| laufend.contains(&p) && (p != pid || m == n));
+        if let Some(e) = v.iter().find(|e| e.0 == pid) {
+            return e.1;
+        }
+        let frei = (0..).find(|&a| v.iter().all(|&(_, k, m)| a + n <= k || k + m <= a)).unwrap_or(0);
+        v.push((pid, frei, n));
         frei
     })
 }
@@ -54,6 +62,14 @@ const VERLAUF_MAX: usize = 20;
 pub static NUMMER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// Noch nicht in der Liste angesehen (Punkt bei der Uhr der Taskleiste).
 pub static UNGELESEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// So viele davon kamen, während niemand hinsah (gesperrt oder dunkel); das
+/// Sperrbild zeigt sie.
+pub static UNGESEHEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Gesperrt oder dunkel: Eine Mitteilung sieht jetzt niemand.
+fn niemand_da() -> bool {
+    crate::sperre::GESPERRT.load(Relaxed) || crate::sperre::SCHONER.load(Relaxed)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Eintrag {
@@ -66,11 +82,14 @@ pub struct Eintrag {
     pub text: String,
     /// was ein Tipp öffnet (leer: nichts)
     pub ziel: String,
+    /// Quittung für etwas, das man gerade selbst tat
+    pub eigen: bool,
 }
 
-fn merken(n: &Notiz) {
+/// Merkt sich die Mitteilung in der Liste; Rückgabe: ihre Nummer.
+fn merken(n: &Notiz) -> u32 {
     let nr = NUMMER.load(Relaxed).wrapping_add(1) & 0xF_FFFF;
-    let e = Eintrag { nr, zeit: kern::zeit::unix(), symbol: n.symbol, titel: n.ganz.0.clone(), text: n.ganz.1.clone(), ziel: n.ziel.clone() };
+    let e = Eintrag { nr, zeit: kern::zeit::unix(), symbol: n.symbol, titel: n.ganz.0.clone(), text: n.ganz.1.clone(), ziel: n.ziel.clone(), eigen: n.eigen };
     kern::kern_abschnitt(|| {
         let mut v = VERLAUF.lock().unwrap_or_else(|e| e.into_inner());
         v.insert(0, e.clone());
@@ -79,7 +98,18 @@ fn merken(n: &Notiz) {
     NUMMER.store(nr, Relaxed);
     if !n.eigen {
         UNGELESEN.fetch_add(1, Relaxed);
+        if niemand_da() {
+            UNGESEHEN.fetch_add(1, Relaxed);
+        }
     }
+    nr
+}
+
+/// Eine Meldung, für deren Fenster der Speicher nicht mehr reicht: Es klingt,
+/// und sie steht in der Liste (Punkt bei der Uhr der Taskleiste).
+pub(crate) fn nachtragen(titel: &str, text: &str) {
+    merken(&Notiz { ganz: (titel.to_string(), text.replace('\n', " ")), symbol: Some('W'), ..Notiz::default() });
+    crate::toene::hinweis();
 }
 
 /// Kopie der Liste im Heap des Aufrufers.
@@ -93,8 +123,15 @@ pub fn verlauf_leeren() {
     UNGELESEN.store(0, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// Die neuste Quittung ([`Notiz::eigen`]).
+static QUITTUNG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn hat_platz(pid: u32) -> bool {
+    kern::kern_abschnitt(|| PLAETZE.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|e| e.0 == pid))
+}
+
 fn platz_freigeben(pid: u32) {
-    kern::kern_abschnitt(|| PLAETZE.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _)| *p != pid));
+    kern::kern_abschnitt(|| PLAETZE.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.0 != pid));
 }
 const BREITE: i32 = 300;
 /// Höhe eines Platzes (Abstand zur nächsten Meldung).
@@ -206,6 +243,7 @@ pub(crate) fn symbol(s: char) -> (u32, Zeichen) {
     let f = ui::farben();
     match s {
         'I' => (kern::thema::akzent(), Zeichen::Info),
+        'A' => (kern::thema::akzent(), Zeichen::Glocke),
         'E' => (f.rot, Zeichen::Warnung),
         'W' => (0xD9822B, Zeichen::Warnung),
         'O' => (f.gruen, Zeichen::Haken),
@@ -222,16 +260,14 @@ pub(crate) fn symbol(s: char) -> (u32, Zeichen) {
 /// Öffnet das Ziel einer Mitteilung: eine Datei mit ihrem Programm (sonst
 /// ihren Ordner), `einstellungen Seite` oder ein Programm.
 pub fn ziel_oeffnen(ziel: &str) {
+    crate::uebersicht::ZU.store(true, Relaxed);
     if let Some(seite) = ziel.strip_prefix("einstellungen ") {
         let _ = crate::einstellungen::oeffnen(seite);
     } else if let Some((ordner, name)) = ziel.rsplit_once('/') {
-        let r = match crate::dateimanager::programm_fuer(name) {
-            Some(p) => kern::datei::starten(&format!("/sys/{p}"), ziel),
-            None => kern::datei::starten("/sys/dateimanager", ordner),
+        match crate::dateimanager::programm_fuer(name) {
+            Some(p) => crate::shell::starten_mit(p, ziel),
+            None => crate::shell::starten_mit("dateimanager", ordner),
         };
-        if r < 0 {
-            sys::debug_text(&format!("Mitteilung: {ziel} nicht geöffnet ({r})"));
-        }
     } else if !crate::leiste::nach_vorn(ziel) {
         crate::shell::starten(ziel);
     }
@@ -243,7 +279,7 @@ pub fn gespeichert(von: &str, was: &str, pfad: &str) {
     if kern::thema::oldschool() {
         return crate::shell::melden(von, &format!("{was}:\n{pfad}"));
     }
-    let _ = kern::datei::starten("/sys/@notify", &format!("\"{was}\\n{}\" -tqO >{pfad}", kolibri::dialog::weg_dorthin(pfad)));
+    let _ = kern::datei::starten("/sys/@notify", &format!("\"{was}\\n{}\" -tqO >{pfad}", kolibri::orte::weg_dorthin(pfad)));
 }
 
 /// Kurzer Hinweis, dass etwas geschehen ist; ein Tipp öffnet `ziel` (leer:
@@ -251,6 +287,13 @@ pub fn gespeichert(von: &str, was: &str, pfad: &str) {
 pub fn erledigt(was: &str, ziel: &str) {
     let ziel = if ziel.is_empty() { String::new() } else { format!(" >{ziel}") };
     let _ = kern::datei::starten("/sys/@notify", &format!("\"{}\" -qO{ziel}", was.replace('"', "'")));
+}
+
+/// Etwas ging nicht: wie [`erledigt`], mit Warnzeichen; `dazu` sagt, was hilft
+/// (darf leer sein).
+pub fn warnung(was: &str, dazu: &str) {
+    let text = format!("{was}\n{dazu}").replace('"', "'");
+    let _ = kern::datei::starten("/sys/@notify", &format!("\"{}\" {}", text.trim_end(), if dazu.is_empty() { "-qW" } else { "-tqW" }));
 }
 
 /// Zeilenabstand des Textes.
@@ -266,7 +309,15 @@ struct Platte {
     zeilen: Vec<(String, Schrift)>,
     /// Breite von „Öffnen“ samt Abstand (0: ohne Ziel)
     taste: i32,
-    k: Option<kern::glas::Kulisse>,
+    k: Option<kern::glas::Unterlage>,
+    /// für das linke Ende, solange sie wächst
+    glas: Option<Formglas>,
+    /// die ganze Platte ohne Zeichen und Text
+    fertig: ui::Hinten,
+    /// linke Kante, wie zuletzt gezeichnet (Gerätepunkte)
+    links: i32,
+    /// welche Fenster durch das Glas scheinen ([`darunter`])
+    unter: u32,
 }
 
 fn oeffnen_text() -> &'static str {
@@ -274,26 +325,60 @@ fn oeffnen_text() -> &'static str {
 }
 
 impl Platte {
-    fn neu(n: &Notiz, platz: u32) -> Platte {
+    fn neu(n: &Notiz, pid: u32) -> Platte {
         let alt = kern::thema::oldschool();
         let tx = text_x(n);
         let taste = if n.ziel.is_empty() || alt { 0 } else { kern::glatt::breite(Schrift::KleinFett, oeffnen_text()) + LUFT };
         let (zeilen, b) = if alt {
             (n.zeilen.iter().map(|s| (s.clone(), Schrift::Klein)).collect::<Vec<_>>(), BREITE)
         } else {
-            // so breit wie der Text, höchstens BREITE
+            // so breit wie der Text; läuft er um, gleich ganz breit (mehrere
+            // untereinander hatten sonst um ein paar Punkte ungleiche Kanten)
             let mut v = Vec::new();
+            let mut umlauf = false;
             for (i, a) in n.absaetze.iter().filter(|a| !a.trim().is_empty()).enumerate() {
                 let s = if i == 0 && n.titel { Schrift::KleinFett } else { Schrift::Klein };
-                v.extend(kern::glatt::umbrechen(s, a, BREITE - tx - LUFT - taste).into_iter().map(|z| (z, s)));
+                let zeilen = kern::glatt::umbrechen(s, a, BREITE - tx - LUFT - taste);
+                umlauf |= zeilen.len() > 1;
+                v.extend(zeilen.into_iter().map(|z| (z, s)));
             }
             let b = v.iter().map(|(z, s)| kern::glatt::breite(*s, z)).max().unwrap_or(0);
-            (v, (tx + b + LUFT + taste).clamp(2 * KREIS, BREITE))
+            (v, if umlauf { BREITE } else { (tx + b + LUFT + taste).clamp(2 * KREIS, BREITE) })
         };
         let h = (26 + zeilen.len() as i32 * ZEILE).clamp(KREIS, 4 * PLATZ_H);
         let (sw, sh) = bildschirm();
-        let l = (sw - b - 8, (8 + platz as i32 * PLATZ_H).min(sh - LEISTE_H - h).max(0), b, h);
-        Platte { l, zeilen, taste, k: if alt { None } else { sys::unterlage(l.0, l.1, b, h, 14) } }
+        // (ein paar Punkte Abstand zur nächsten)
+        let platz = platz_belegen(pid, ((h + 3) / PLATZ_H + 1) as u32);
+        let mut l = (sw - b - 8, (8 + platz as i32 * PLATZ_H).min(sh - LEISTE_H - h).max(0), b, h);
+        if !alt {
+            l.0 = neben_die_knoepfe(l);
+        }
+        let mut p = Platte { l, zeilen, taste, k: None, glas: None, fertig: ui::Hinten::default(), links: 0, unter: 0 };
+        p.grund_neu();
+        p
+    }
+
+    /// Neu gerechnet, und das Fenster geht mit: Unter der Sperre lag sie
+    /// vielleicht da, wo jetzt Knöpfe sind. `self` geht zuerst weg: Für zwei
+    /// Platten reicht der Speicher am Waveshare nicht.
+    fn neu_hier(self, n: &Notiz, pid: u32) -> Platte {
+        drop(self);
+        let p = Platte::neu(n, pid);
+        sys::fenster_bewegen(p.l.0, p.l.1, p.l.2 - 1, p.l.3 - 1);
+        p
+    }
+
+    /// Glas aus dem, was jetzt darunter liegt.
+    fn grund_neu(&mut self) {
+        if kern::thema::oldschool() {
+            return;
+        }
+        let (x, y, b, h) = self.l;
+        self.unter = darunter(self.l);
+        // (erst die alte Platte weg, siehe [`Platte::neu_hier`])
+        (self.k, self.glas, self.fertig) = (None, None, ui::Hinten::default());
+        self.k = sys::unterlage(x, y, b, h, 14);
+        self.glas = kern::thema::klarheit(&ui::farben().feld).filter(|_| self.k.is_some()).and_then(|m| Formglas::neu(&m, self.l, (ECKE, 0), kern::mass::display()));
     }
 
     /// Fenster anlegen: nur der Bereich, gezeichnet wird alles selbst.
@@ -305,47 +390,82 @@ impl Platte {
         sys::titel(&format!("@notify: {}", n.zeilen.join(" ")));
     }
 
-    /// Glasplatte, vom rechten Rand her `w` breit; das Zeichen fährt links mit.
-    fn malen(&self, n: &Notiz, w: i32) {
+    /// Glasplatte, vom rechten Rand her: `s` = 0 so breit wie das Zeichen, 1 =
+    /// ganz. Zeichen und Text fahren an der linken Kante mit.
+    fn malen(&mut self, n: &Notiz, s: f32) {
         let (x, y, b, h) = self.l;
-        let f = ui::farben();
-        let k = self.k.as_ref();
-        sys::malen(|z| {
+        let (f, m) = (ui::farben(), kern::mass::display());
+        let (k, zeilen, taste, davor) = (self.k.as_deref(), &self.zeilen, self.taste, self.links);
+        let ganz = |z: &mut Zeichner<'_>, links: i32| {
             match k {
                 Some(k) => k.einsetzen(z, (0, 0, b, h), (x, y)),
                 None => z.fuellen565(0, 0, b, h, kern::grafik::zu565(f.grund)),
             }
-            let links = b - w;
-            ui::z_glas(z, (links, 0, w, h), 20.min(w / 2), &f.feld, k, (x, y), false);
-            if let Some(s) = n.symbol {
-                let (farbe, zeichen) = symbol(s);
-                ui::z_schleier(z, (links + 12, 12, 32, 32), 16, (farbe, 256));
-                ui::z_zeichen(z, links + 28, 28, 20, zeichen, 0xFFFFFF);
+            ui::z_glas(z, (links, 0, b - links, h), ECKE, &f.feld, k, (x, y), false);
+        };
+        self.fertig.platz((0, 0, b, h), m);
+        let (fertig, glas) = (&mut self.fertig, &mut self.glas);
+        let links = sys::malen(|z| {
+            // in Gerätepunkten: So gleitet die Kante gleichmässig
+            let l = z.geraet(|_, u| {
+                let (_, _, ganz, hoch) = u.kasten(0, 0, b, h);
+                let links = ((ganz - u.l(KREIS)) as f32 * (1.0 - s)).round() as i32;
+                (links, 0, ganz - links, hoch)
+            });
+            if !fertig.da() || l.0 == 0 {
+                fertig.setzen(z, |z| ganz(z, 0));
             }
-            let alt = z.clip;
-            z.clip = alt.schnitt(kern::grafik::Clip { x0: alt.x0, y0: alt.y0, x1: z.ox + b - 10, y1: alt.y1 });
-            // eine Zeile steht mittig neben dem Symbol
-            let oben = (h - self.zeilen.len() as i32 * ZEILE) / 2 + ZEILE / 2;
-            for (i, (s, stil)) in self.zeilen.iter().enumerate() {
-                // (auch ein Titel über zwei Zeilen bleibt ein Titel)
-                let farbe = if n.titel && !matches!(stil, Schrift::KleinFett) { f.text2 } else { f.text };
-                ui::z_text(z, links + text_x(n), oben + i as i32 * ZEILE, BREITE, *stil, s, farbe);
+            if l.0 > 0 {
+                let links = m.logisch(l.0);
+                match (k, glas) {
+                    // Die ganze Platte liegt fertig da: Neu ist nur ihr linkes
+                    // Ende (unterwegs ohne die Lichtbrechung des Rands, die
+                    // je Bild länger dauerte als die Bewegung)
+                    (Some(k), Some(glas)) if fertig.da() => {
+                        let von = m.logisch(davor.min(l.0)).max(0);
+                        k.einsetzen(z, (von, 0, links + 2 - von, h), (x, y));
+                        z.nur((links, 0, ECKE + 3, h), |z| glas.malen(z, &Form { l, r: m.laenge(ECKE), schatten: (0, 0, 0) }, None, k, (x, y)));
+                        z.nur((links + ECKE + 1, 0, b, h), |z| fertig.setzen(z, |_| ()));
+                    }
+                    _ => ganz(z, links),
+                }
             }
-            if self.taste > 0 {
-                ui::z_text(z, links + b - self.taste, h / 2, BREITE, Schrift::KleinFett, oeffnen_text(), kern::thema::akzent_text());
-            }
-            z.clip = alt;
+            z.nur((0, 0, b - 10, h), |z| z.versetzt((l.0, 0), |z| Self::inhalt_malen(z, n, zeilen, taste, (b, h))));
+            l.0
         });
+        self.links = links.unwrap_or(0);
     }
 
-    fn zeichnen(&self, n: &Notiz) {
+    /// Zeichen, Text und „Öffnen“ auf der ganzen Platte.
+    fn inhalt_malen(z: &mut Zeichner<'_>, n: &Notiz, zeilen: &[(String, Schrift)], taste: i32, (b, h): (i32, i32)) {
+        let f = ui::farben();
+        if let Some(s) = n.symbol {
+            let (farbe, zeichen) = symbol(s);
+            // mittig neben ein, zwei Zeilen, sonst oben beim Titel
+            let oben = if zeilen.len() <= 2 { (h - 32) / 2 } else { 12 };
+            ui::z_schleier(z, (12, oben, 32, 32), 16, (farbe, 256));
+            ui::z_zeichen(z, 28, oben + 16, 20, zeichen, 0xFFFFFF);
+        }
+        // eine Zeile steht mittig neben dem Symbol
+        let oben = (h - zeilen.len() as i32 * ZEILE) / 2 + ZEILE / 2;
+        for (i, (s, stil)) in zeilen.iter().enumerate() {
+            // (auch ein Titel über zwei Zeilen bleibt ein Titel)
+            let farbe = if n.titel && !matches!(stil, Schrift::KleinFett) { f.text2 } else { f.text };
+            ui::z_text(z, text_x(n), oben + i as i32 * ZEILE, BREITE, *stil, s, farbe);
+        }
+        if taste > 0 {
+            ui::z_text(z, b - taste, h / 2, BREITE, Schrift::KleinFett, oeffnen_text(), kern::thema::akzent_text());
+        }
+    }
+
+    fn zeichnen(&mut self, n: &Notiz) {
         let (_, _, b, h) = self.l;
         sys::neuzeichnen(1);
         self.fenster(n);
         if kern::thema::oldschool() {
             crate::alt::notiz_zeichnen(&n.zeilen, n.titel, n.symbol, b, h);
         } else {
-            self.malen(n, b);
+            self.malen(n, 1.0);
         }
         if !n.ziel.is_empty() {
             ui::ziel(K_OEFFNEN, (0, 0, b, h));
@@ -354,30 +474,91 @@ impl Platte {
     }
 
     /// Wächst aus dem Kreis um das Zeichen nach links auf bzw. zurück.
-    fn wachsen(&self, n: &Notiz, auf: bool) {
+    fn wachsen(&mut self, n: &Notiz, auf: bool) {
         if !kern::fenster::BEWEGUNG.load(Relaxed) || kern::thema::oldschool() {
             return;
         }
         const DAUER_MS: u64 = 200;
+        if !auf {
+            // (links von ihr kommt zum Vorschein, was jetzt dort ist)
+            self.grund_neu();
+        }
         let t0 = sys::zeit_ns();
         loop {
-            let ms = (sys::zeit_ns() - t0) / 1_000_000;
-            if ms >= DAUER_MS {
+            let t = sys::bild_zeit().saturating_sub(t0) as f32 / (DAUER_MS * 1_000_000) as f32;
+            if t >= 1.0 {
                 break;
             }
             // schnell los, weich an
-            let rest = 256 - (ms * 256 / DAUER_MS) as i32;
-            let s = 256 - rest * rest / 256;
+            let s = 1.0 - (1.0 - t) * (1.0 - t);
             sys::neuzeichnen(3);
-            self.malen(n, KREIS + (self.l.2 - KREIS) * if auf { s } else { 256 - s } / 256);
+            self.malen(n, if auf { s } else { 1.0 - s });
             sys::neuzeichnen(2);
-            sys::warten(1);
+            sys::warten_bild();
         }
     }
 }
 
+/// So weit links (x) liegt eine Mitteilung bei `l`, damit Minimieren und
+/// Schliessen der Fenster darunter frei bleiben: Neben ihnen verdeckt sie nur
+/// deren Titel, unter ihnen läge sie auf den Knöpfen des Programms.
+#[cfg_attr(target_os = "espidf", optimize(size))]
+fn neben_die_knoepfe((x, y, b, h): (i32, i32, i32, i32)) -> i32 {
+    let mut neu = x;
+    kern::kern_abschnitt(|| {
+        kern::fenster::mit_welt(|w| {
+            let fenster = || w.stapel.iter().rev().filter_map(|&s| w.slots[s].as_ref()).filter(|s| s.name != "@notify").filter_map(|s| s.fenster.as_ref());
+            // nur, was zu sehen ist (nicht unter der Übersicht oder einem Spiel)
+            let frei = |f, k: &(i32, i32, i32, i32)| fenster().find(|o| o.enthaelt(k.0 + k.2 / 2, k.1 + k.3 / 2)).is_some_and(|o| core::ptr::eq(o, f));
+            // (neben dem einen kann schon das nächste liegen)
+            for _ in 0..4 {
+                let knoepfe = fenster().flat_map(|f| f.knoepfe.iter().filter(|k| k.system).map(move |k| (f.x + k.x, f.y + k.y, k.w, k.h)).filter(move |k| frei(f, k)));
+                let links = knoepfe.filter(|k| k.0 < neu + b && k.0 + k.2 > neu && k.1 < y + h && k.1 + k.3 > y).map(|k| k.0).min();
+                let Some(l) = links else { return };
+                neu = l - 8 - b;
+            }
+        })
+    });
+    // (kein Platz: dann doch am Rand)
+    if neu < 8 { x } else { neu }
+}
+
+/// Fingerabdruck der Fenster unter der Mitteilung bei `l`: ändert sich, wenn
+/// dort eines aufgeht, verschwindet, wandert oder etwas anderes zeigt (nach dem
+/// Löschen eines Fotos stand sonst sein Rand noch in ihrem Glas).
+#[cfg_attr(target_os = "espidf", optimize(size))]
+fn darunter((x, y, b, h): (i32, i32, i32, i32)) -> u32 {
+    kern::kern_abschnitt(|| {
+        kern::fenster::mit_welt(|w| {
+            let mut n = 0u32;
+            let mut dazu = |v: i32| n = (n ^ v as u32).wrapping_mul(0x0100_0193).rotate_left(5);
+            // Stichproben: 16 Punkte oben, in der Mitte und unten, je die
+            // Farbe im obersten Fenster dort
+            let mut farben = [0; 48];
+            for s in w.stapel.iter().filter_map(|&s| w.slots[s].as_ref()).filter(|s| s.name != "@notify") {
+                if let Some(f) = s.fenster.as_ref().filter(|f| !f.minimiert && f.x < x + b && x < f.x + f.w && f.y < y + h && y < f.y + f.h) {
+                    [s.pid as i32, f.x, f.y, f.w, f.h].into_iter().for_each(&mut dazu);
+                    // (zeichnet es gerade, gilt es beim nächsten Mal)
+                    let Ok(p) = f.buf.try_lock() else { continue };
+                    for (i, c) in farben.iter_mut().enumerate() {
+                        let i = i as i32;
+                        let (px, py) = (x + b * (2 * (i % 16) + 1) / 32 - f.x, y + (h - 1) * (i / 16) / 2 - f.y);
+                        if (0..f.w).contains(&px) && (0..f.h).contains(&py) {
+                            *c = p.px.get(p.mass.kante(py) as usize * p.gw() + p.mass.kante(px) as usize).map_or(0, |&c| c.into());
+                        }
+                    }
+                }
+            }
+            farben.into_iter().for_each(&mut dazu);
+            n
+        })
+    })
+}
+
 /// Höhe einer Zeile Text und Breite der Platte, wenn sie nur das Zeichen zeigt.
 const KREIS: i32 = 56;
+/// Radius der Ecken.
+const ECKE: i32 = 20;
 
 fn text_x(n: &Notiz) -> i32 {
     if n.symbol.is_some() { 54 } else { LUFT }
@@ -389,7 +570,7 @@ pub fn programm() {
     if n.zeilen.iter().all(|z| z.trim().is_empty()) {
         sys::ende();
     }
-    merken(&n);
+    let nr = merken(&n);
     if !n.eigen {
         crate::toene::hinweis();
     }
@@ -399,11 +580,24 @@ pub fn programm() {
         n.ziel.clear();
     }
     let pid = kern::eigene_pid().unwrap_or(0);
-    let p = Platte::neu(&n, platz_belegen(pid));
-    let start = sys::zeitzaehler();
+    // Quittungen lösen sich ab: Untereinander lägen sie bald auf den Knöpfen der
+    // nächsten Rückfrage (mehrere Bilder nacheinander löschen)
+    let einzeln = n.eigen && !kern::thema::oldschool();
+    if einzeln {
+        let vorige = QUITTUNG.swap(pid, Relaxed);
+        let t = sys::zeitzaehler();
+        while hat_platz(vorige) && sys::zeitzaehler().wrapping_sub(t) < 60 {
+            sys::warten(3);
+        }
+    }
+    let mut p = Platte::neu(&n, pid);
+    let mut start = sys::zeitzaehler();
     sys::maske(0x27);
     let mut erst = true;
     let mut seitlich = 0;
+    // kam unter der Sperre: Das Glas zeigt noch das Sperrbild
+    let mut verdeckt = niemand_da();
+    let mut vorhin = 0;
     loop {
         match sys::warte_ereignis_max(10) {
             1 => {
@@ -412,12 +606,14 @@ pub fn programm() {
                 // hinter dem nächsten Fenster). Im Stil „KolibriOS“ bleibt es
                 // wie früher: auf Ebene 0 färbt der Kern sie dunkel um.
                 if core::mem::take(&mut erst) && !kern::thema::oldschool() {
+                    sys::fensterebene(2, u32::MAX, 1);
                     sys::neuzeichnen(1);
                     p.fenster(&n);
-                    p.malen(&n, KREIS);
+                    p.malen(&n, 0.0);
                     sys::neuzeichnen(2);
-                    sys::fensterebene(2, u32::MAX, 1);
                     p.wachsen(&n, true);
+                } else {
+                    p = p.neu_hier(&n, pid);
                 }
                 p.zeichnen(&n);
             }
@@ -448,7 +644,38 @@ pub fn programm() {
             }
             _ => {}
         }
-        if !n.bleibt && sys::zeitzaehler().wrapping_sub(start) >= ZU_NACH {
+        // Unter der Sperre oder bei dunklem Schirm sieht sie niemand: Die Zeit
+        // läuft erst danach. Höchstens die zwei neusten warten so.
+        if niemand_da() {
+            if NUMMER.load(Relaxed).wrapping_sub(nr) & 0xF_FFFF >= 2 {
+                platz_freigeben(pid);
+                sys::ende();
+            }
+            start = sys::zeitzaehler();
+            verdeckt = true;
+        } else if verdeckt && !crate::sperre::laeuft() {
+            // jetzt sieht sie jemand: mit dem Hintergrund von hier neu auf
+            verdeckt = false;
+            start = sys::zeitzaehler();
+            p = p.neu_hier(&n, pid);
+            p.wachsen(&n, true);
+            p.zeichnen(&n);
+        }
+        // Ein Fenster ging unter ihr auf: von dessen Knöpfen weg
+        if !kern::thema::oldschool() && !verdeckt && neben_die_knoepfe(p.l) < p.l.0 {
+            p = p.neu_hier(&n, pid);
+            p.zeichnen(&n);
+        }
+        // Unter ihr liegt jetzt (und schon eben) etwas anderes als das, was
+        // durch ihr Glas scheint
+        let jetzt = darunter(p.l);
+        if core::mem::replace(&mut vorhin, jetzt) == jetzt && jetzt != p.unter && !verdeckt && !kern::thema::oldschool() {
+            p.grund_neu();
+            p.zeichnen(&n);
+        }
+        // Die Akkuwarnung bleibt, bis er geladen ist (siehe `shell::Akkuwacht`)
+        let geladen = n.bleibt && n.ziel == "einstellungen battery" && (25..=100).contains(&crate::konfig::AKKU.load(Relaxed));
+        if geladen || !n.bleibt && sys::zeitzaehler().wrapping_sub(start) >= ZU_NACH || einzeln && QUITTUNG.load(Relaxed) != pid {
             break;
         }
     }

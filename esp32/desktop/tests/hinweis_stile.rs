@@ -14,7 +14,7 @@ fn da(name: &str) -> bool {
 
 #[test]
 fn hinweis_nach_dem_update_einmal() {
-    let wurzel = std::env::temp_dir().join("esp32os_z89_hinweis");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_z89_hinweis_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     let ini = wurzel.join("settings/esp32os.ini");

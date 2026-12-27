@@ -4,7 +4,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 /// Fixpunkt-Skala der Tiefenwerte: `depth = near / w · DEPTH_SCALE`.
-/// Größer = näher; `0` = leer (Himmel).
+/// Grösser = näher; `0` = leer (Himmel).
 pub const DEPTH_SCALE: f32 = (1u32 << 30) as f32;
 
 /// Farb- und Tiefenpuffer in der internen Renderauflösung.
@@ -44,7 +44,7 @@ impl Framebuffer {
         self.depth_clean = true;
     }
 
-    /// Ändert die Größe (alloziert nur, wenn nötig).
+    /// Ändert die Grösse (alloziert nur, wenn nötig).
     pub fn resize(&mut self, width: usize, height: usize) {
         if width == self.width && height == self.height {
             return;

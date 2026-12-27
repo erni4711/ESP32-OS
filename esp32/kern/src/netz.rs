@@ -56,12 +56,26 @@ const VERBINDEN_MAX: Duration = Duration::from_secs(10);
 /// Häppchen beim Warten (Programmende prüfen).
 const HAEPPCHEN: Duration = Duration::from_millis(100);
 
+/// Eine verschlüsselte Leitung (TLS).
+pub trait Sicher: Send {
+    /// Was schon da ist (0 = die Gegenseite hat geschlossen); sonst gleich
+    /// `EWOULDBLOCK`.
+    fn lesen(&mut self, b: &mut [u8]) -> Result<usize, u32>;
+    /// Alles schicken.
+    fn schreiben(&mut self, b: &[u8]) -> Result<(), u32>;
+}
+
+/// Verschlüsselt mit einem Server verbinden und sein Zertifikat prüfen (am
+/// Board; am PC gibt es das nicht).
+pub static SICHER: std::sync::OnceLock<fn(&str, u16) -> Result<Box<dyn Sicher>, u32>> = std::sync::OnceLock::new();
+
 #[derive(Default)]
 struct Inhalt {
     gebunden: Option<SocketAddrV4>,
     tcp: Option<Arc<TcpStream>>,
     lauscher: Option<Arc<TcpListener>>,
     udp: Option<Arc<UdpSocket>>,
+    sicher: Option<Arc<Mutex<Box<dyn Sicher>>>>,
     nichtblockierend: bool,
 }
 
@@ -263,6 +277,19 @@ fn verbinden_innen(nr: u32, a: SocketAddrV4) -> Result<(), u32> {
     Ok(())
 }
 
+/// Neuer Socket, verschlüsselt verbunden ([`SICHER`]).
+fn sicher_innen(host: &str, port: u16) -> Result<u32, u32> {
+    let auf = SICHER.get().ok_or(EOPNOTSUPP)?;
+    if !intern_reicht() {
+        return Err(ENOMEM);
+    }
+    let pid = eigene_pid();
+    crate::kern_abschnitt(|| {
+        let i = Inhalt { sicher: Some(Arc::new(Mutex::new(auf(host, port)?))), ..Inhalt::default() };
+        Ok(eintragen(Sock { pid, typ: SOCK_STREAM, inhalt: Mutex::new(i) }))
+    })
+}
+
 /// 75.5 Annehmen: neue Socket-Nummer und Gegenstelle.
 fn annehmen_innen(nr: u32) -> Result<(u32, SocketAddrV4), u32> {
     let s = holen(nr)?;
@@ -305,10 +332,13 @@ fn annehmen_innen(nr: u32) -> Result<(u32, SocketAddrV4), u32> {
 /// 75.6 Senden (blockierend: alles; nicht blockierend: so viel wie geht).
 fn senden_innen(nr: u32, daten: &[u8], flags: u32) -> Result<usize, u32> {
     let s = holen(nr)?;
-    let (tcp, udp, nb) = {
+    let (tcp, udp, sicher, nb) = {
         let i = inhalt(&s);
-        (i.tcp.clone(), i.udp.clone(), i.nichtblockierend || flags & MSG_DONTWAIT != 0)
+        (i.tcp.clone(), i.udp.clone(), i.sicher.clone(), i.nichtblockierend || flags & MSG_DONTWAIT != 0)
     };
+    if let Some(l) = sicher {
+        return l.lock().unwrap_or_else(|e| e.into_inner()).schreiben(daten).map(|()| daten.len());
+    }
     if let Some(u) = udp {
         return u.send(daten).map_err(|e| code(&e));
     }
@@ -342,10 +372,22 @@ fn senden_innen(nr: u32, daten: &[u8], flags: u32) -> Result<usize, u32> {
 /// 75.7 Empfangen: Anzahl Bytes, 0 = Gegenseite hat geschlossen.
 fn empfangen_innen(nr: u32, puffer: &mut [u8], flags: u32) -> Result<usize, u32> {
     let s = holen(nr)?;
-    let (tcp, udp, nb) = {
+    let (tcp, udp, sicher, nb) = {
         let i = inhalt(&s);
-        (i.tcp.clone(), i.udp.clone(), i.nichtblockierend || flags & MSG_DONTWAIT != 0)
+        (i.tcp.clone(), i.udp.clone(), i.sicher.clone(), i.nichtblockierend || flags & MSG_DONTWAIT != 0)
     };
+    if let Some(l) = sicher {
+        loop {
+            let r = l.lock().unwrap_or_else(|e| e.into_inner()).lesen(puffer);
+            if r != Err(EWOULDBLOCK) || nb {
+                return r;
+            }
+            if crate::prozess::ende_angefordert() {
+                return Err(ECONNABORTED);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     let peek = flags & MSG_PEEK != 0;
     let einmal = |t: Option<&TcpStream>, u: Option<&UdpSocket>, buf: &mut [u8]| -> std::io::Result<usize> {
         match (t, u) {
@@ -462,10 +504,13 @@ pub fn prozess_ende(pid: u32) {
     });
     crate::kern_abschnitt(|| {
         for s in weg {
-            let (tcp, udp, lauscher) = {
+            let (tcp, udp, lauscher, sicher) = {
                 let mut i = inhalt(&s);
-                (i.tcp.take(), i.udp.take(), i.lauscher.take())
+                (i.tcp.take(), i.udp.take(), i.lauscher.take(), i.sicher.take())
             };
+            // (Lesen und Schreiben sind geschützt: Kein angehaltener Faden
+            // hat sie noch)
+            drop(sicher);
             if let Some(t) = tcp {
                 let _ = t.shutdown(Shutdown::Both);
                 hart_schliessen(t);
@@ -528,6 +573,12 @@ pub fn verbinden(nr: u32, a: SocketAddrV4) -> Result<(), u32> {
     crate::geschuetzt(|| verbinden_innen(nr, a))
 }
 
+/// [`sicher_innen`] im geschützten Abschnitt (Socket-Sperren und TLS).
+/// Braucht [`crate::abruf::STAPEL_TLS`].
+pub fn sicher_verbinden(host: &str, port: u16) -> Result<u32, u32> {
+    crate::geschuetzt(|| sicher_innen(host, port))
+}
+
 /// [`annehmen_innen`] im geschützten Abschnitt (Socket-Sperren und lwIP).
 pub fn annehmen(nr: u32) -> Result<(u32, SocketAddrV4), u32> {
     crate::geschuetzt(|| annehmen_innen(nr))
@@ -554,6 +605,7 @@ pub fn option_holen(nr: u32, ebene: u32, name: u32) -> Result<u8, u32> {
 }
 
 /// [`aufloesen_innen`] im geschützten Abschnitt (Socket-Sperren und lwIP).
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn aufloesen(name: &str, port: u16) -> Result<Vec<SocketAddrV4>, u32> {
     crate::geschuetzt(|| aufloesen_innen(name, port))
 }

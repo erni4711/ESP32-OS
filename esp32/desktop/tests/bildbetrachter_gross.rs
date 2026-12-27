@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 static A: KernAlloc = KernAlloc;
 
 fn titel() -> String {
-    sys::fenster_liste().into_iter().find(|f| f.titel.starts_with("Image Viewer")).map(|f| f.titel).unwrap_or_default()
+    sys::fenster_liste().into_iter().find(|f| f.titel.contains('.')).map(|f| f.titel).unwrap_or_default()
 }
 
 /// Zeigt der Betrachter das? Teile von „3/5 640x480 54% foto.jpg“; der Name

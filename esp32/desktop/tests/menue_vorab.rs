@@ -99,8 +99,17 @@ fn menue_liegt_bereit() {
     assert!(k0.is_some());
     uhr(10, 8, 1);
     warten(1500);
+    // Eine Minute später passt es nicht mehr ganz: Es steht trotzdem sofort
+    // da, das Glas folgt
     let (_, n) = oeffnen();
-    assert_eq!(n, 1, "eine Minute später passt es nicht mehr");
+    assert_eq!(n, 0, "sofort");
+    warten(1000);
+    let gefolgt = bild();
+    schliessen();
+    kern::glas::gemerktes_weg();
+    let (frisch, n) = oeffnen();
+    assert_eq!(n, 1, "nichts gemerkt");
+    assert!(gefolgt == frisch, "das Glas ist gefolgt");
     schliessen();
 
     // Z150: Die Minute wechselt hinter dem offenen Menü. Rand und Glas gehen
@@ -182,7 +191,9 @@ fn menue_liegt_bereit() {
     let k = kern::glas::merkbild_kennung();
     warten(2500);
     assert_eq!(kern::glas::merkbild_kennung(), k, "Menü offen");
-    schliessen();
+    // zwischen den Kapseln der Taskleiste liegt der Desktop: Menü zu
+    tippen((330, 340));
+    bis(|| !kern::liste().iter().any(|p| p.name == "@menu"), "zu nach dem Tipp neben die Kapseln");
     assert!(kern::neue_abstuerze().is_empty());
     let _ = std::fs::remove_dir_all(&wurzel);
 }

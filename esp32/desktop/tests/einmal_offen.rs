@@ -82,7 +82,7 @@ fn ein_tipp_holt_das_offene_nach_vorn() {
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\nstyle=0\nwidgets=0\n").unwrap();
     let mut programme = desktop::PROGRAMME.to_vec();
-    programme.push(ProgrammEintrag { name: "langsam", heap_kb: 256, stapel_kb: 128, start: langsam });
+    programme.push(ProgrammEintrag { name: "langsam", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: langsam });
     kern::init(&kern::PC, programme.leak());
     kern::fenster::bildschirm(640, 360);
     kern::skin::anwenden(kern::skin::STANDARD, 2).unwrap();
@@ -158,7 +158,7 @@ fn ein_tipp_holt_das_offene_nach_vorn() {
     bis(|| fenster("Calculator") == 1, "Rechner offen");
     warten(1200);
     let eintrag = desktop::leiste::fenster_eintrag_mitte(0);
-    let menue = ["Calculator", "New window", "Close"];
+    let menue = ["Show Calculator", "New window", "Close"];
     let hoch = kolibri::dialog::kontextmenue_lage(0, 0, &menue).3;
     let ort = |i| kontextmenue_mitte(eintrag.0 - 40, 360 - desktop::shell::LEISTE_H - 4 - hoch, &menue, i);
     f.druecken(eintrag, 900);
@@ -178,5 +178,12 @@ fn ein_tipp_holt_das_offene_nach_vorn() {
     warten(1200);
     shell::starten("rechner");
     bis(|| fenster("Calculator") == 2, "zweiter Rechner");
+
+    // Auch was eine Liste speichert, darf hier zwei Fenster haben (gespeichert
+    // wird nur die eigene Änderung)
+    shell::starten("wol");
+    bis(|| fenster("Wake-on-LAN") == 1, "Wake-on-LAN offen");
+    shell::starten("wol");
+    bis(|| fenster("Wake-on-LAN") == 2, "zweites Wake-on-LAN");
     let _ = std::fs::remove_dir_all(&wurzel);
 }

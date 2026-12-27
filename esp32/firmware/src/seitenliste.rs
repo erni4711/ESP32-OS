@@ -8,6 +8,8 @@
 //! ERSTE_S + i × Zeit (für die Fotozeiten). Log je Seite: „SEITE i/n: url“
 //! und am Ende Heap des Browsers.
 
+#[cfg(esp32os_heap_trace)]
+use kern::ordnen::Ordnen;
 use std::time::Duration;
 
 /// Start der ersten Seite (s seit dem Einschalten).
@@ -79,7 +81,7 @@ pub(crate) mod spur {
             }
         }
         let mut v: Vec<_> = gruppen.into_iter().collect();
-        v.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+        v.ordnen_nach(|a, b| b.1.1.cmp(&a.1.1));
         let summe: usize = v.iter().map(|x| x.1.1).sum();
         // SAFETY: reine Abfrage
         let n = unsafe { heap_trace_get_count() };

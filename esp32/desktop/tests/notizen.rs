@@ -37,7 +37,20 @@ struct Finger {
 
 impl Finger {
     fn knopf(&mut self, id: u32) {
-        let (x, y) = desktop::ui::knopf_holen("notizen", id).unwrap_or_else(|| panic!("Knopf {id}"));
+        // Geht die Tastatur gerade auf oder zu, wandert der Knopf noch
+        let wo = || (desktop::ui::knopf_holen("notizen", id), sys::tastatur_soll().0);
+        let (mut da, mut seit) = (wo(), Instant::now());
+        bis(
+            || {
+                let jetzt = wo();
+                if jetzt != da {
+                    (da, seit) = (jetzt, Instant::now());
+                }
+                seit.elapsed() > Duration::from_millis(150)
+            },
+            "Knopf steht still",
+        );
+        let (x, y) = da.0.unwrap_or_else(|| panic!("Knopf {id}"));
         self.tippen(x, y);
     }
     fn tippen(&mut self, x: i32, y: i32) {
@@ -54,6 +67,17 @@ impl Finger {
         self.g.schritt(self.t, [None, None]);
         self.t += 600;
         std::thread::sleep(Duration::from_millis(120));
+    }
+
+    /// Zwei Tipps dicht nacheinander, wie ein Doppeltipp.
+    fn doppelt(&mut self, p: (i32, i32)) {
+        for finger in [Some(p), Some(p), None, None, Some(p), Some(p), None, None] {
+            self.g.schritt(self.t, [finger, None]);
+            self.t += 40;
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        self.t += 600;
+        std::thread::sleep(Duration::from_millis(400));
     }
 
     /// Wischen von a nach b in 200 ms (10 Schritte), dann loslassen.
@@ -117,12 +141,27 @@ fn kreuz_von(titel: &str) -> (i32, i32) {
     .expect("Kreuz")
 }
 
+/// „+“: Die Tastatur ist gleich offen.
+fn neue_notiz(f: &mut Finger) {
+    f.knopf(K_NEU);
+    bis(|| hat("New note") && sys::tastatur_soll().0, "neue Notiz mit Tastatur");
+    std::thread::sleep(Duration::from_millis(400));
+}
+
+/// „Weg“ auf der Bildschirmtastatur.
+fn tastatur_weg(f: &mut Finger) {
+    let (x, y) = sondertaste("weg", 640);
+    f.tippen(x, tastatur_oben() + y);
+    bis(|| !sys::tastatur_soll().0, "Tastatur weg");
+    std::thread::sleep(Duration::from_millis(400));
+}
+
 #[test]
 fn notizen_oeffnen_bearbeiten_speichern() {
-    let wurzel = std::env::temp_dir().join("esp32os_a1_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_a1_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("sys/settings")).unwrap();
-    std::fs::write(wurzel.join("sys/settings/esp32os.ini"), "[system]\nsetup=1\n").unwrap();
+    std::fs::write(wurzel.join("sys/settings/esp32os.ini"), "[system]\nsetup=1\nauto_caps=0\n").unwrap();
     std::fs::create_dir_all(wurzel.join("sd/Notizen")).unwrap();
     std::fs::write(wurzel.join("sd/Notizen/Einkauf.txt"), "Milch\nBrot").unwrap();
     // A-Review: zu grosse Datei (300 KB) und mehr Notizen als Listenzeilen
@@ -144,16 +183,22 @@ fn notizen_oeffnen_bearbeiten_speichern() {
     bis(|| hat("New note"), "Notizen offen");
     let mut f = Finger { g: Gesten::default(), t: 1000 };
 
+    // Noch leer: „Tap here to write“ in einer Farbe, die sich gut liest (die
+    // dritte Textfarbe hat zu wenig Kontrast)
+    std::thread::sleep(Duration::from_millis(400));
+    let (b, _, px) = sys::foto();
+    // (der Bildschirm hat 16 Bit je Punkt)
+    let hat_farbe = |c: u32| (100..140).flat_map(|y| (205..610).map(move |x| (x, y))).any(|(x, y)| (px[y * b as usize + x] ^ c) & 0xF8FCF8 == 0);
+    assert!(hat_farbe(kern::thema::HELL.text2) && !hat_farbe(kern::thema::HELL.text3), "Platzhalter in der zweiten Textfarbe");
+
     // vorhandene Notiz öffnen
     f.knopf(K_EINTRAG);
     bis(|| hat("Einkauf"), "Notiz geöffnet");
     foto("a1_geoeffnet");
 
-    // neue Notiz, Text antippen → Tastatur
-    f.knopf(K_NEU);
-    bis(|| hat("New note"), "neue Notiz");
+    // neue Notiz: Tastatur gleich offen, ein Tipp in den Text lässt sie so
+    neue_notiz(&mut f);
     f.knopf(K_TEXT);
-    bis(|| sys::tastatur_soll().0, "Tastatur bei Fokus");
     std::thread::sleep(Duration::from_millis(300));
     tippe_text(&mut f, "Hallo Welt\nZeile 2");
     bis(|| hat("New note *"), "Text geändert");
@@ -201,6 +246,9 @@ fn notizen_oeffnen_bearbeiten_speichern() {
     assert!(hat("Hallo Welt *"), "erstes Antippen verwirft nicht: {:?}", titel());
     f.knopf(K_NEU);
     bis(|| hat("New note"), "zweites Antippen verwirft");
+    bis(|| sys::tastatur_soll().0, "Tastatur zur neuen Notiz");
+    std::thread::sleep(Duration::from_millis(400));
+    tastatur_weg(&mut f);
     assert_eq!(std::fs::read_to_string(wurzel.join("sd/Notizen/Hallo Welt.txt")).unwrap(), "Hallo Welt\nZeile 2", "Datei unverändert");
 
     // A-Review: Datei über 64 KB nur lesen – Tippen ändert nichts,
@@ -209,10 +257,8 @@ fn notizen_oeffnen_bearbeiten_speichern() {
     f.knopf(K_EINTRAG + 1);
     bis(|| hat("Gross"), "grosse Datei geöffnet");
     f.knopf(K_TEXT);
-    bis(|| sys::tastatur_soll().0, "Tastatur bei Fokus");
-    std::thread::sleep(Duration::from_millis(300));
-    tippe_text(&mut f, "a");
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(!sys::tastatur_soll().0, "nur lesen: keine Tastatur, die nichts schreibt");
     assert!(hat("Gross"), "nur lesen, nicht geändert: {:?}", titel());
     f.knopf(K_SPEICHERN);
     std::thread::sleep(Duration::from_millis(500));
@@ -234,10 +280,8 @@ fn notizen_oeffnen_bearbeiten_speichern() {
     f.knopf(K_EINTRAG + 5);
     bis(|| hat("Z3"), "Windows-Datei geöffnet");
     f.knopf(K_TEXT);
-    bis(|| sys::tastatur_soll().0, "Tastatur bei Fokus");
-    std::thread::sleep(Duration::from_millis(300));
-    tippe_text(&mut f, "a");
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(!sys::tastatur_soll().0, "nur lesen: keine Tastatur, die nichts schreibt");
     assert!(hat("Z3"), "kein UTF-8: nur lesen: {:?}", titel());
     f.knopf(K_SPEICHERN);
     std::thread::sleep(Duration::from_millis(500));
@@ -278,15 +322,20 @@ fn notizen_oeffnen_bearbeiten_speichern() {
     assert!(kern::datei::starten("/sys/notizen", "/sd0/1/Notizen/Z1.txt") > 0);
     bis(|| hat("Z1"), "Z1 geöffnet");
     std::thread::sleep(Duration::from_millis(300));
-    f.knopf(K_LOESCHEN);
-    std::thread::sleep(Duration::from_millis(500));
+    // (gleich doppelt: Der zweite Tipp ist noch keine Antwort)
+    f.doppelt(desktop::ui::knopf_holen("notizen", K_LOESCHEN).unwrap());
     assert!(wurzel.join("sd/Notizen/Z1.txt").exists(), "erster Tipp löscht nicht");
     assert!(hat("Z1"), "noch offen: {:?}", titel());
     foto("z41_notiz_loeschen");
+    // (Rest eines Speicherns, bei dem der Strom ausfiel: Er darf die gelöschte
+    // Notiz nicht halb zurückbringen)
+    std::fs::write(wurzel.join("sd/Notizen/Z1.txt~"), "Z").unwrap();
     f.knopf(K_LOESCHEN);
     bis(|| !wurzel.join("sd/Notizen/Z1.txt").exists(), "zweiter Tipp löscht");
     assert_eq!(std::fs::read_to_string(wurzel.join("sd/ESP32-OS/Papierkorb/Z1.txt")).unwrap(), "Z1", "im Papierkorb");
     bis(|| hat("New note"), "danach leere neue Notiz");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!wurzel.join("sd/Notizen/Z1.txt").exists(), "bleibt gelöscht");
     for p in kern::liste().iter().filter(|p| p.name == "notizen") {
         kern::beende(p.pid);
     }
@@ -298,10 +347,23 @@ fn notizen_oeffnen_bearbeiten_speichern() {
     std::fs::write(eigene.join("Velo.txt"), "Velo\n").unwrap();
     std::fs::write(eigene.join("Werkstatt_ Licht.txt"), "Werkstatt: Licht\n\nLampe links flackert, Ersatz bestellen").unwrap();
     let lesen = |n: &str| std::fs::read_to_string(eigene.join(n)).unwrap_or_default();
+    // Woran man zuletzt schrieb, steht oben (bei gleicher Sekunde nach Namen)
+    let eintrag = |n: &str| {
+        let mut v: Vec<_> = std::fs::read_dir(&eigene).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|e| e == "txt")).map(|e| (core::cmp::Reverse(e.metadata().unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()), e.file_name().to_string_lossy().to_lowercase())).collect();
+        v.sort();
+        K_EINTRAG + v.iter().position(|e| e.1 == n.to_lowercase()).unwrap_or_else(|| panic!("{n} fehlt")) as u32
+    };
+    let vor = |n: &str, minuten: u64| std::fs::File::options().write(true).open(eigene.join(n)).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(60 * minuten)).unwrap();
+    vor("Einkauf.txt", 5);
+    vor("Velo.txt", 60);
+    vor("Werkstatt_ Licht.txt", 30);
+    assert_eq!(["Einkauf.txt", "Werkstatt_ Licht.txt", "Velo.txt"].map(eintrag), [0, 1, 2].map(|i| K_EINTRAG + i));
     kern::starte_name("notizen").unwrap();
     bis(|| hat("New note"), "eigene Notizen offen");
     std::thread::sleep(Duration::from_millis(400));
     foto("z141_liste");
+    f.knopf(K_EINTRAG + 1);
+    bis(|| hat("Werkstatt Licht"), "die zweitneueste");
     // beim Ausblenden der Tastatur
     f.knopf(K_EINTRAG);
     bis(|| hat("Einkauf"), "Einkauf offen");
@@ -316,11 +378,7 @@ fn notizen_oeffnen_bearbeiten_speichern() {
     std::thread::sleep(Duration::from_millis(400));
     foto("z141_offen");
     // neue Notiz: der Haken speichert, der Name kommt aus der ersten Zeile
-    f.knopf(K_NEU);
-    bis(|| hat("New note"), "neue Notiz");
-    f.knopf(K_TEXT);
-    bis(|| sys::tastatur_soll().0, "Tastatur");
-    std::thread::sleep(Duration::from_millis(300));
+    neue_notiz(&mut f);
     tippe_text(&mut f, "ideen");
     f.knopf(K_SPEICHERN);
     bis(|| lesen("ideen.txt") == "ideen" && hat("ideen"), "neue Notiz gespeichert");
@@ -369,6 +427,30 @@ fn notizen_oeffnen_bearbeiten_speichern() {
     std::fs::remove_file(eigene.join("Rest.txt")).unwrap();
     bis(|| hat("New note"), "offen");
     std::thread::sleep(Duration::from_millis(400));
+    // Tastatur über die Taskleiste geöffnet, dann ein anderes Programm: sie
+    // verdeckt es nicht
+    sys::tastatur_umschalten();
+    bis(|| sys::tastatur_soll().0, "Tastatur aus der Taskleiste");
+    kern::starte_name("uhr").unwrap();
+    bis(|| !sys::tastatur_soll().0, "Tastatur weg vor dem neuen Fenster");
+    // … und dort geöffnet: Mit diesem Fenster geht auch sie, ob es in die
+    // Leiste kommt oder zu ist
+    bis(|| hat("Clock"), "Uhr offen");
+    std::thread::sleep(Duration::from_millis(400));
+    for links in [44, 0] {
+        sys::tastatur_umschalten();
+        bis(|| sys::tastatur_soll().0, "Tastatur über der Uhr");
+        std::thread::sleep(Duration::from_millis(400));
+        let kreuz = kreuz_von("Clock");
+        f.tippen(kreuz.0 - links, kreuz.1);
+        bis(|| !sys::tastatur_soll().0, "Tastatur geht mit dem Fenster");
+        if links > 0 {
+            let uhr = sys::fenster_liste().iter().find(|w| w.titel == "Clock" && w.minimiert).expect("Uhr in der Leiste").slot;
+            sys::eingabe::aktivieren(uhr);
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    }
+    bis(|| !hat("Clock"), "Uhr zu");
     // Tastatur über die Taskleiste geöffnet, nie in den Text getippt: beim
     // Ausblenden ist auch eine einzige Zeile gespeichert
     sys::tastatur_umschalten();
@@ -383,19 +465,19 @@ fn notizen_oeffnen_bearbeiten_speichern() {
     // Liste: Die neue Notiz kommt vor die anderen, geöffnet wird trotzdem die
     // angetippte
     let tasten = |s: &str| s.bytes().for_each(|c| sys::eingabe::taste(u32::from(c) << 8));
-    f.knopf(K_NEU);
-    bis(|| hat("New note"), "neue Notiz");
+    neue_notiz(&mut f);
+    tastatur_weg(&mut f);
     tasten("aaa");
     bis(|| zeichen_zuletzt() == 3, "getippt");
-    f.knopf(K_EINTRAG + 1);
+    f.knopf(eintrag("Einkauf.txt"));
     bis(|| hat("Einkauf"), "die angetippte Notiz");
     assert_eq!(lesen("aaa.txt"), "aaa");
     // gleicher Anfang wie eine andere Notiz: „aaa 2“, keine „Kopie“
-    f.knopf(K_NEU);
-    bis(|| hat("New note"), "noch eine neue Notiz");
+    neue_notiz(&mut f);
+    tastatur_weg(&mut f);
     tasten("aaa");
     bis(|| zeichen_zuletzt() == 3, "getippt");
-    f.knopf(K_EINTRAG + 2);
+    f.knopf(eintrag("Einkauf.txt"));
     bis(|| hat("Einkauf"), "wieder die angetippte Notiz");
     assert_eq!(lesen("aaa 2.txt"), "aaa", "mit Zahl gespeichert");
     // hier geschrieben und zugleich anderswo geändert: beides bleibt
@@ -435,8 +517,8 @@ fn notizen_oeffnen_bearbeiten_speichern() {
     f.tippen(wx, tastatur_oben() + wy);
     bis(|| !sys::tastatur_soll().0, "Tastatur zu");
     std::thread::sleep(Duration::from_millis(400));
-    f.knopf(K_NEU);
-    bis(|| hat("New note"), "neue Notiz");
+    neue_notiz(&mut f);
+    tastatur_weg(&mut f);
     let vorher = std::fs::read_dir(&eigene).unwrap().count();
     tasten("gar");
     // (eine neue Notiz ohne zweite Zeile wartet länger)
@@ -447,13 +529,65 @@ fn notizen_oeffnen_bearbeiten_speichern() {
     tasten("\rhecke");
     bis(|| lesen("garten.txt") == "garten\nhecke", "zweite Zeile: gleicher Name");
     assert_eq!(std::fs::read_dir(&eigene).unwrap().count(), vorher + 1, "eine einzige Datei");
-    // Z158: Die Liste rollt zu ihr (vorher stand sie unsichtbar weiter unten)
-    let davor = std::fs::read_dir(&eigene).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().to_lowercase().as_str() < "garten.txt").count();
-    assert!(davor >= 4, "weiter unten als die sichtbaren Zeilen: {davor}");
+    // Z158: Die Liste zeigt sie: ganz oben, wie alles frisch Geschriebene
+    let davor = 0;
     // (während das Fenster neu zeichnet, fehlen die Knöpfe einen Augenblick)
     bis(|| knopf_da(K_EINTRAG + davor as u32), "die offene Notiz ist in der Liste zu sehen");
     std::thread::sleep(Duration::from_millis(400));
     foto("z158_liste");
+    // Satzanfänge kommen von selbst gross
+    desktop::tastatur::SATZ_GROSS.store(true, std::sync::atomic::Ordering::Relaxed);
+    neue_notiz(&mut f);
+    // (auch wenn der Satz bei den Sonderzeichen endet)
+    tippe_text(&mut f, "ja.");
+    let (sx, sy) = sondertaste("123", 640);
+    f.tippen(sx, tastatur_oben() + sy);
+    tippe_text(&mut f, " ");
+    std::thread::sleep(Duration::from_millis(300));
+    f.tippen(sx, tastatur_oben() + sy);
+    tippe_text(&mut f, "gut, z. b. 2 eier\nrot");
+    f.knopf(K_SPEICHERN);
+    bis(|| lesen("Ja. Gut, z. b. 2 eier.txt") == "Ja. Gut, z. b. 2 eier\nRot", "Satzanfänge gross");
+    bis(|| hat("Ja. Gut, z. b. 2 eier"), "so heisst sie auch");
+    // länger halten: Menü mit „Löschen“
+    std::thread::sleep(Duration::from_millis(400));
+    let (x, y) = desktop::ui::knopf_holen("notizen", eintrag("Ja. Gut, z. b. 2 eier.txt")).unwrap();
+    for i in 0..20 {
+        f.g.schritt(f.t + i * 50, [Some((x, y)), None]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    f.t += 1000;
+    f.g.schritt(f.t, [None, None]);
+    f.t += 700;
+    bis(|| knopf_da(10), "Menü zur Notiz");
+    foto("z_notiz_menue");
+    let (x, y) = desktop::ui::knopf_holen("notizen", 10).unwrap();
+    f.tippen(x, y);
+    bis(|| !eigene.join("Ja. Gut, z. b. 2 eier.txt").exists() && wurzel.join("sd/ESP32-OS/Papierkorb/Ja. Gut, z. b. 2 eier.txt").exists(), "im Papierkorb");
+    // Ist die gehaltene Notiz fort, kommt kein Menü: „Löschen“ träfe die offene
+    std::thread::sleep(Duration::from_millis(400));
+    let (x, y) = desktop::ui::knopf_holen("notizen", eintrag("Werkstatt_ Licht.txt")).unwrap();
+    std::fs::remove_file(eigene.join("Werkstatt_ Licht.txt")).unwrap();
+    let vorher = sys::fenster_liste().len();
+    for i in 0..60 {
+        f.g.schritt(f.t + i * 20, [Some((x, y)), None]);
+        std::thread::sleep(Duration::from_millis(10));
+        assert_eq!(sys::fenster_liste().len(), vorher, "kein Menü");
+    }
+    f.t += 1200;
+    f.g.schritt(f.t, [None, None]);
+    f.t += 700;
+    // Umbenannt, während sie offen ist: Der Titel folgt, und weiter geht es in
+    // derselben Datei, nicht daneben in einer mit dem alten Namen
+    f.knopf(eintrag("garten.txt"));
+    bis(|| hat("garten"), "Notiz offen");
+    assert_eq!(kern::datei::umbenennen("/sd0/1/ESP32-OS/Notizen/garten.txt", "Wochenende.txt"), kern::datei::OK);
+    std::thread::sleep(Duration::from_millis(1500));
+    tasten("!");
+    bis(|| std::fs::read_dir(&eigene).unwrap().flatten().any(|e| std::fs::read(e.path()).is_ok_and(|t| t == b"garten\nhecke!")), "gespeichert");
+    assert!(!eigene.join("garten.txt").exists(), "keine zweite Notiz");
+    assert_eq!(lesen("Wochenende.txt"), "garten\nhecke!");
+    assert!(hat("Wochenende"), "der Titel folgt");
     for p in kern::liste().iter().filter(|p| p.name == "notizen") {
         kern::beende(p.pid);
     }

@@ -127,7 +127,8 @@ impl EditBox {
     fn zeichen(&self) -> Vec<char> {
         self.dekodiere(self.bytes())
     }
-    /// Zeichen, wie sie zu sehen sind (Passwort verdeckt), ihre Breiten, und
+    /// Zeichen, wie sie zu sehen sind (Passwort verdeckt), ihre Breiten in
+    /// 1/64 Punkten ([`weite`]), und
     /// ob in der glatten Schrift (Z97): hohe Felder der eigenen Oberfläche,
     /// solange sie jedes Zeichen kennt. Felder der C-Programme behalten die
     /// Schrift, die das Programm verlangt.
@@ -137,7 +138,7 @@ impl EditBox {
         if self.flags & ED_PASS != 0 {
             z.fill(if glatt && kern::glatt::kennt(STIL, '•') { '•' } else { '*' });
         }
-        let breite = |c: char| if glatt { kern::glatt::breite(STIL, c.encode_utf8(&mut [0; 4])) } else { self.char_width as i32 };
+        let breite = |c: char| if glatt { kern::glatt::vorschub64(STIL, c) } else { self.char_width as i32 * 64 };
         let b = z.iter().map(|&c| breite(c)).collect();
         (z, b, glatt)
     }
@@ -182,6 +183,11 @@ impl EditBox {
     }
 }
 
+/// Zeichen `a..b` in Punkten, aus den Breiten von `EditBox::sichtbar`.
+fn weite(breiten: &[i32], a: usize, b: usize) -> i32 {
+    (breiten[a.min(b)..b].iter().sum::<i32>() + 32) >> 6
+}
+
 /// Text in der Schrift des Feldes (Bits 28/29 von text_color, Faktor 1).
 fn text_feld(x: i32, y: i32, text: &str, farbe: u32) {
     if text.is_empty() {
@@ -209,6 +215,11 @@ fn rahmen(x: i32, y: i32, w: i32, h: i32, c: u32) {
     rect(x + w - 1, y, 1, h, c);
 }
 
+/// Radius der Ecken eines Eingabefelds der Höhe `h`.
+fn feld_ecke(h: i32) -> i32 {
+    (h * 3 / 10).clamp(5, 12)
+}
+
 /// Grund und Rand eines Eingabefelds: runde Ecken, im Stil „KolibriOS“ das
 /// Rechteck des Originals.
 fn feld_malen((x, y, w, h): (i32, i32, i32, i32), grund: u32, rand: u32) {
@@ -217,7 +228,7 @@ fn feld_malen((x, y, w, h): (i32, i32, i32, i32), grund: u32, rand: u32) {
         rect(x + 1, y + 1, w - 2, h - 2, grund);
         return;
     }
-    let r = (h * 3 / 10).clamp(5, 12);
+    let r = feld_ecke(h);
     // `malen` rechnet Farben nicht um: hier wie die übrigen Aufrufe
     let welt = sys::farbwelt();
     let (rand, grund) = (kern::thema::umrechnen(rand, welt), kern::thema::umrechnen(grund, welt));
@@ -233,16 +244,20 @@ fn maus() -> (i32, i32, bool) {
     ((m >> 16) as i16 as i32, m as i16 as i32, sys::maus(2) & 1 != 0)
 }
 
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn edit_box_draw(ed: &mut EditBox) {
     ed.ordnen();
     ed.masse();
     let (x, y, w, h) = (ed.left as i32, ed.top as i32, ed.width as i32, ed.height as i32);
     let fokus = ed.flags & (ED_FOCUS | ED_ALWAYS_FOCUS) != 0;
     let innen = ed.innen();
+    if ed.flags & ED_DISABLED == 0 {
+        sys::tippfeld_dazu((x, y, w, h), feld_ecke(h));
+    }
     feld_malen((x, y, w, h), if ed.flags & ED_DISABLED != 0 { 0xCACACA } else { ed.color }, if fokus { ed.focus_border_color } else { ed.blur_border_color });
     let platz = w - 2 * innen;
     let (zeichen, breiten, glatt) = ed.sichtbar();
-    let weite = |a: usize, b: usize| breiten[a.min(b)..b].iter().sum::<i32>();
+    let weite = |a: usize, b: usize| weite(&breiten, a, b);
     let zp = ed.zeichen_pos().min(zeichen.len());
     // so weit nach links geschoben, dass der Cursor zu sehen ist
     let mut off = (ed.offset as usize).min(zp);
@@ -317,6 +332,9 @@ fn kontext(ed: &mut EditBox) {
     let m = sys::maus(0);
     let passwort = ed.flags & ED_PASS != 0;
     let wahl = crate::dialog::kontextmenue((m >> 16) as i32, (m & 0xFFFF) as i32, &[kern::sprache::t("Cut", "Ausschneiden"), kern::sprache::t("Copy", "Kopieren"), kern::sprache::t("Paste", "Einfügen"), kern::sprache::t("Select all", "Alles markieren")]);
+    // Der Fokus erst jetzt: er holt die Bildschirmtastatur, und die legte
+    // sich sonst über das offene Menü
+    fokus_setzen(ed, true);
     match wahl {
         // Ausschneiden nur mit Markierung (sonst ginge der ganze Text verloren)
         Some(0) if ed.shift == ed.shift_old => {}
@@ -348,6 +366,7 @@ fn kontext(ed: &mut EditBox) {
     edit_box_draw(ed);
 }
 
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn edit_box_mouse(ed: &mut EditBox) {
     if ed.flags & ED_DISABLED != 0 {
         return;
@@ -360,7 +379,6 @@ pub fn edit_box_mouse(ed: &mut EditBox) {
     let rechts = sys::maus(2) & 2 != 0;
     if rechts && drin && ed.flags & ED_RECHTS == 0 {
         ed.flags |= ED_RECHTS;
-        fokus_setzen(ed, true);
         kontext(ed);
         // Der Finger, der das Menü mit einem Tipp daneben schloss, ist noch
         // unten: Er gilt nicht als Tipp neben das Feld, die Tastatur bleibt
@@ -377,7 +395,7 @@ pub fn edit_box_mouse(ed: &mut EditBox) {
         if drin {
             // vor oder nach dem Zeichen, je nach getroffener Hälfte
             let (_, breiten, _) = ed.sichtbar();
-            let mut px = mx - x - ed.innen();
+            let mut px = (mx - x - ed.innen()) * 64;
             let mut z = (ed.offset as usize).min(breiten.len());
             while z < breiten.len() && px >= breiten[z] - breiten[z] / 2 {
                 px -= breiten[z];
@@ -420,6 +438,7 @@ fn auswahl_loeschen(ed: &mut EditBox) -> bool {
 }
 
 /// Taste aus Funktion 2 (`key_val`: ah = Code, Bits 16–23 Scancode).
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn edit_box_key(ed: &mut EditBox, key_val: u32) {
     if ed.flags & (ED_FOCUS | ED_ALWAYS_FOCUS) == 0 || ed.flags & ED_DISABLED != 0 {
         return;
@@ -592,13 +611,15 @@ pub fn check_box_draw2(cb: &mut CheckBox) {
     let t = als_text(ctext(cb.text), cb.text_color);
     let tx = x + w + cb.ch_text_margin as i32;
     let breite = cb.size_of_str as i32;
+    sys::tippfeld_dazu((x, y, tx + breite - x, h), 5);
     // glatt, wenn der Text in seinen Platz passt (das Programm rechnet mit 8
     // Punkten je Zeichen)
     if kern::thema::oldschool() || klein(cb.text_color) || kern::glatt::breite(crate::ui::Schrift::Text, &t) > breite + 6 {
         text_feld(tx, y + (h - th) / 2, &t, cb.text_color);
     } else {
+        let welt = sys::farbwelt();
         sys::malen(|z| {
-            let farbe = z.textfarbe(cb.text_color & 0xFF_FFFF, tx, y + h / 2);
+            let farbe = kern::thema::textfarbe(cb.text_color & 0xFF_FFFF, z.lesen(tx, y + h / 2), welt);
             crate::ui::z_text(z, tx, y + h / 2, breite + 6, crate::ui::Schrift::Text, &t, farbe);
         });
     }

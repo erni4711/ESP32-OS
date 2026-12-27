@@ -15,7 +15,7 @@ use spatz::math::{abs, round, sin, sqrt};
 pub const KARTE: (i32, i32, i32, i32) = (210, 62, 220, 246);
 /// Abstand der Nachbarkarten zur Mitte.
 pub const NACHBAR_DX: i32 = 250;
-/// Größe der Nachbarkarten relativ zur Mitte.
+/// Grösse der Nachbarkarten relativ zur Mitte.
 const NACHBAR_GROESSE: f32 = 0.78;
 /// Ab so vielen Bildpunkten ist eine Berührung ein Wischen statt ein Tippen.
 const WISCH_SCHWELLE: f32 = 12.0;

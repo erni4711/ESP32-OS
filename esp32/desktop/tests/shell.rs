@@ -12,6 +12,31 @@ fn fnv(px: &[u32]) -> u64 {
     px.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &p| (h ^ u64::from(p)).wrapping_mul(0x100_0000_01b3))
 }
 
+/// Uhrzeit in der Taskleiste ändert sich: Vergleich ohne die rechten 66 px der
+/// Leiste … und im Info-Fenster ohne die Zahl der laufenden Programme (das
+/// Startmenü oder das Startbild kann gerade noch enden).
+fn maske(name: &str, px: &[u32]) -> Vec<u32> {
+    let zahl = |x: usize, y: usize| name == "d1_info" && (500..530).contains(&x) && (200..222).contains(&y);
+    px.iter().enumerate().map(|(i, &p)| if (i % 640 >= 574 && i / 640 >= 320) || zahl(i % 640, i / 640) { 0 } else { p }).collect()
+}
+
+/// Steht `vorher` wieder da? An den runden Ecken mischt sich der Rahmen mit
+/// dem, was schon im Bild des Fensters stand: Nach einem Wechsel der Seite sind
+/// sie bis zu zwei Farbstufen anders.
+fn wieder_da(vorher: &[u32]) {
+    let beginn = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(300));
+        let (a, b) = (maske("d1_info", vorher), maske("d1_info", &sys::foto().2));
+        let anders = |(a, b): (&u32, &u32)| (0..3).any(|k| (a >> (8 * k) & 255).abs_diff(b >> (8 * k) & 255) > 17);
+        let n = a.iter().zip(&b).filter(|p| anders(*p)).count();
+        if n == 0 {
+            return;
+        }
+        assert!(beginn.elapsed() < Duration::from_secs(3), "{n} Punkte anders als vorher");
+    }
+}
+
 fn bild(name: &str) -> Vec<u32> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
     std::fs::create_dir_all(&dir).unwrap();
@@ -21,8 +46,7 @@ fn bild(name: &str) -> Vec<u32> {
     loop {
         std::thread::sleep(Duration::from_millis(300));
         let (w, h, px) = sys::foto();
-        // Uhrzeit in der Taskleiste ändert sich: Vergleich ohne die rechten 66 px der Leiste
-        let maske: Vec<u32> = px.iter().enumerate().map(|(i, &p)| if i % w >= w - 66 && i / w >= h - 40 { 0 } else { p }).collect();
+        let maske = maske(name, &px);
         let ist = format!("{:016x}", fnv(&maske));
         if neu {
             desktop::bild_schreiben(&dir.join(format!("{name}.png")), &spatz::image::encode_png(w, h, &px));
@@ -95,7 +119,26 @@ fn desktop_startet_mit_taskleiste_menue_und_info() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(!titel_da("ESP32-OS"), "Menü schliesst nach Auswahl");
-    bild("d1_info");
+    let info = bild("d1_info");
+    // Anleitung: QR-Code fürs Handy, und wieder zurück
+    let (hx, hy, hb, hh) = desktop::shell::INFO_HILFE;
+    let hilfe = || {
+        let (x, y) = kern::kern_abschnitt(|| {
+            kern::fenster::mit_welt(|w| {
+                let s = w.fenster_liste().into_iter().find(|f| f.titel == "About ESP32-OS").unwrap().slot;
+                let f = w.slots[s].as_ref().unwrap().fenster.as_ref().unwrap();
+                let k = f.knoepfe.iter().find(|k| k.id == 3).expect("Knopf Anleitung");
+                (f.x + k.x + k.w / 2, f.y + k.y + k.h / 2)
+            })
+        });
+        tippen(x, y);
+        std::thread::sleep(Duration::from_millis(400));
+    };
+    assert!(hb >= 100 && hh >= 40 && hx > 160 && hy > 0);
+    hilfe();
+    bild("d1_anleitung");
+    hilfe();
+    wieder_da(&info);
     // OK (Fenster 100,20; Arbeitsbereich +5,+48; Knopf bei 320,182 100×40)
     tippen(100 + 5 + 370, 20 + 48 + 200);
     let t = Instant::now();

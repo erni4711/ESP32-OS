@@ -1,7 +1,9 @@
 //! Z75: Fernbedienung. Der Test spielt den Browser: WebSocket öffnen, Bilder
 //! dekodieren und mit dem Bildschirm vergleichen, mit fernen Tipps das
 //! Startmenü bedienen, mit der fernen Tastatur rechnen, zweiter Browser,
-//! Abriss mit gehaltenem Finger, falscher Schlüssel, Beenden.
+//! Abriss mit gehaltenem Finger, falscher Schlüssel, Beenden. Der Browser
+//! sieht die Gerätepunkte des Displays; derselbe Ablauf läuft auch in den
+//! Massstäben der Boards (H4).
 
 use desktop::{fern, shell};
 use kern::{KernAlloc, sys};
@@ -18,6 +20,17 @@ use std::time::{Duration, Instant};
 static A: KernAlloc = KernAlloc;
 
 const SCHLUESSEL: &str = "esp32test";
+
+/// Massstab in Vierteln, in dem der Ablauf laufen soll (sonst 4 = 1).
+const MASSSTAB: &str = "FERN_MASSSTAB";
+
+/// Die Abläufe teilen sich den Anschluss des Rechners.
+static NACHEINANDER: Mutex<()> = Mutex::new(());
+
+/// Höhe des Bildschirms in logischen Punkten.
+fn hoehe() -> i32 {
+    if kern::mass::display() == kern::mass::Mass::FUENF_VIERTEL { 384 } else { 360 }
+}
 
 fn uhr() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -54,7 +67,9 @@ fn offen(titel: &str) -> bool {
 }
 
 fn foto(name: &str) {
-    if std::env::var_os("FERN_SKIP_SCREENSHOTS").is_some() { return; }
+    if std::env::var_os("FERN_SKIP_SCREENSHOTS").is_some() || !kern::mass::display().eins() {
+        return;
+    }
     std::thread::sleep(Duration::from_millis(300));
     let (w, h, px) = sys::foto();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
@@ -76,6 +91,8 @@ struct Browser {
     bild: Arc<Mutex<Vec<u16>>>,
     /// Zahl der Bilder und Bytes; Verbindung noch offen
     stand: Arc<Mutex<(u32, usize, bool)>>,
+    /// Grund, mit dem das Gerät die Verbindung schloss
+    grund: Arc<Mutex<u16>>,
 }
 
 fn maskiert(m: &str) -> Vec<u8> {
@@ -86,7 +103,7 @@ fn maskiert(m: &str) -> Vec<u8> {
     b
 }
 
-fn zeichnen(d: &[u8], bild: &mut [u16]) {
+fn zeichnen(d: &[u8], breite: usize, bild: &mut [u16]) {
     let zahl = |i: usize| usize::from(u16::from_le_bytes([d[i], d[i + 1]]));
     let mut i = 1;
     while i < d.len() {
@@ -115,7 +132,7 @@ fn zeichnen(d: &[u8], bild: &mut [u16]) {
             }
         }
         for (z, zeile) in p.chunks(b).enumerate() {
-            bild[(y + z) * 640 + x..][..b].copy_from_slice(zeile);
+            bild[(y + z) * breite + x..][..b].copy_from_slice(zeile);
         }
     }
 }
@@ -134,17 +151,20 @@ impl Browser {
         let kopf = String::from_utf8(kopf).unwrap();
         assert!(kopf.starts_with("HTTP/1.1 101 ") && kopf.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"), "{kopf}");
         let mut lesen = s.try_clone().unwrap();
-        let r = Browser { s: Arc::new(Mutex::new(s)), bild: Arc::new(Mutex::new(vec![0; 640 * 360])), stand: Arc::new(Mutex::new((0, 0, true))) };
-        let (s, bild, stand) = (r.s.clone(), r.bild.clone(), r.stand.clone());
+        let r = Browser { s: Arc::new(Mutex::new(s)), bild: Arc::new(Mutex::new(Vec::new())), stand: Arc::new(Mutex::new((0, 0, true))), grund: Arc::default() };
+        let (s, bild, stand, grund) = (r.s.clone(), r.bild.clone(), r.stand.clone(), r.grund.clone());
         std::thread::spawn(move || {
-            let mut rahmen = || -> std::io::Result<Vec<u8>> {
-                let mut d = Vec::new();
-                let mut first = true;
-                loop {
+            // ein Rahmen: letzter der Nachricht?, Inhalt
+            let mut stueck = |erstes: bool| -> std::io::Result<(bool, Vec<u8>)> {
                 let mut k = [0u8; 2];
                 lesen.read_exact(&mut k)?;
-                assert_eq!(k[0] & 0x0f, if first { 2 } else { 0 }, "Binärrahmen und Fortsetzungen");
-                first = false;
+                if k == [0x88, 2] {
+                    lesen.read_exact(&mut k)?;
+                    *grund.lock().unwrap() = u16::from_be_bytes(k);
+                    return Err(std::io::ErrorKind::ConnectionAborted.into());
+                }
+                assert_eq!(k[0] & 0x7F, if erstes { 2 } else { 0 }, "Binärrahmen oder Fortsetzung");
+                let ende = k[0] & 0x80 != 0;
                 let n = match k[1] {
                     126 => {
                         let mut l = [0u8; 2];
@@ -158,18 +178,27 @@ impl Browser {
                     }
                     n => u64::from(n),
                 };
-                let start = d.len();
-                d.resize(start + n as usize, 0);
-                lesen.read_exact(&mut d[start..])?;
-                if k[0] & 0x80 != 0 { return Ok(d); }
-                }
+                let mut d = vec![0u8; n as usize];
+                lesen.read_exact(&mut d)?;
+                Ok((ende, d))
             };
+            let mut rahmen = || -> std::io::Result<Vec<u8>> {
+                let (mut ende, mut d) = stueck(true)?;
+                while !ende {
+                    let (e, mehr) = stueck(false)?;
+                    ende = e;
+                    d.extend(mehr);
+                }
+                Ok(d)
+            };
+            let (gw, gh) = (kern::mass::punkte(640) as usize, kern::mass::punkte(hoehe()) as usize);
             while let Ok(d) = rahmen() {
                 if d[0] == 2 {
-                    assert_eq!(d[1..], [0x80, 0x02, 0x68, 0x01], "640 × 360");
+                    assert_eq!(d[1..], [gw as u8, (gw >> 8) as u8, gh as u8, (gh >> 8) as u8], "{gw} × {gh}");
+                    *bild.lock().unwrap() = vec![0; gw * gh];
                     continue;
                 }
-                zeichnen(&d, &mut bild.lock().unwrap());
+                zeichnen(&d, gw, &mut bild.lock().unwrap());
                 let mut z = stand.lock().unwrap();
                 z.0 += 1;
                 z.1 += d.len();
@@ -185,9 +214,14 @@ impl Browser {
         self.s.lock().unwrap().write_all(&maskiert(m)).unwrap();
     }
 
+    /// Finger auf eine Stelle des Bildschirms; der Browser zählt Gerätepunkte.
+    fn aufsetzen(&self, (x, y): (i32, i32)) {
+        self.sende(&format!("d{},{}", kern::mass::punkte(x), kern::mass::punkte(y)));
+    }
+
     /// Klick wie mit der Maus (Aufsetzen und Loslassen gleich hintereinander)
-    fn klick(&self, (x, y): (i32, i32)) {
-        self.sende(&format!("d{x},{y}"));
+    fn klick(&self, stelle: (i32, i32)) {
+        self.aufsetzen(stelle);
         self.sende("u");
     }
 
@@ -195,8 +229,8 @@ impl Browser {
     /// die Uhr kann dazwischen umspringen)
     fn wie_bildschirm(&self) -> bool {
         let (w, _, px) = sys::foto();
-        let n = w * (360 - shell::LEISTE_H as usize);
-        self.bild.lock().unwrap()[..n].iter().zip(&px).all(|(&a, &b)| kern::grafik::von565(a) == b)
+        let n = w * kern::mass::punkte(hoehe() - shell::LEISTE_H) as usize;
+        self.bild.lock().unwrap().get(..n).is_some_and(|b| b.iter().zip(&px).all(|(&a, &b)| kern::grafik::von565(a) == b))
     }
 
     fn bilder(&self) -> u32 {
@@ -214,7 +248,12 @@ fn aufbauen(name: &str) -> Lauf {
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\nwidgets=0\n").unwrap();
     kern::init(&kern::PC, desktop::PROGRAMME);
-    kern::fenster::bildschirm(640, 360);
+    kern::mass::display_setzen(match std::env::var(MASSSTAB).as_deref() {
+        Ok("5") => kern::mass::Mass::FUENF_VIERTEL,
+        Ok("8") => kern::mass::Mass::ZWEI,
+        _ => kern::mass::Mass::EINS,
+    });
+    kern::fenster::bildschirm(640, hoehe());
     kern::skin::anwenden(kern::skin::STANDARD, 2).unwrap();
     kern::datei::einhaengen("/sys", &wurzel);
     kern::datei::einhaengen("/rd/1", &wurzel);
@@ -238,8 +277,20 @@ fn knopf(titel: &str, id: u32) -> Option<(i32, i32)> {
     })
 }
 
+/// Derselbe Ablauf in den Massstäben der Boards, je in einem eigenen Prozess.
+#[test]
+fn fernbedienung_in_geraetepunkten() {
+    let _nacheinander = NACHEINANDER.lock();
+    for m in ["5", "8"] {
+        let aus = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "fernbedienung", "--nocapture"]).env(MASSSTAB, m).output().unwrap();
+        let text = String::from_utf8_lossy(&aus.stdout) + String::from_utf8_lossy(&aus.stderr);
+        assert!(aus.status.success() && text.contains("1 passed"), "Massstab {m}/4: {text}");
+    }
+}
+
 #[test]
 fn fernbedienung() {
+    let _nacheinander = NACHEINANDER.lock();
     let port = std::net::TcpListener::bind("0.0.0.0:48081").or_else(|_| std::net::TcpListener::bind("127.0.0.1:0")).unwrap().local_addr().unwrap().port();
     fern::TEST_PORT.store(u32::from(port), Relaxed);
     let mut d = aufbauen("z75");
@@ -253,11 +304,11 @@ fn fernbedienung() {
     assert!(http(port, &format!("/{SCHLUESSEL}/x")).starts_with("HTTP/1.1 404 "));
     assert!(http(port, &format!("/{SCHLUESSEL}/ws")).starts_with("HTTP/1.1 400 "), "ohne WebSocket-Kopf");
     let seite = http(port, &format!("/{SCHLUESSEL}/"));
-    assert!(seite.starts_with("HTTP/1.1 200 ") && seite.contains("new WebSocket(") && !seite.contains("@NEU@"), "Seite");
+    assert!(seite.starts_with("HTTP/1.1 200 ") && seite.contains("new WebSocket(") && !seite.replace("@media", "").contains('@'), "Seite");
 
     // verbinden: der Browser zeigt denselben Bildschirm
     let b = Browser::neu(port);
-    d.bis(|| offen("Remote control - connected"), "verbunden");
+    d.bis(|| offen("Remote control – connected"), "verbunden");
     d.bis(|| b.wie_bildschirm(), "gleiches Bild");
     foto("z75_verbunden");
     // Ruhe: ohne Änderung keine Bilder (die Uhr darf einmal umspringen)
@@ -273,7 +324,7 @@ fn fernbedienung() {
     });
     b.klick(mini.expect("Minimieren"));
     d.bis(|| sys::fenster_liste().iter().any(|w| w.titel.starts_with("Remote control") && w.minimiert), "minimiert");
-    b.klick((40, 340));
+    b.klick((40, hoehe() - 20));
     d.bis(|| offen("ESP32-OS"), "Startmenü per Fernklick");
     d.bis(|| b.wie_bildschirm(), "Startmenü im Browser");
     b.klick(shell::menue_eintrag_mitte("rechner").expect("Rechner"));
@@ -291,10 +342,11 @@ fn fernbedienung() {
     let b2 = Browser::neu(port);
     d.bis(|| b2.wie_bildschirm(), "zweiter Browser");
     d.bis(|| !b.verbunden(), "erster getrennt");
+    assert_eq!(*b.grund.lock().unwrap(), 4000, "und er erfährt, warum");
     // Review Z75: Der Browser verschwindet mit gehaltenem Finger, ohne die
     // Verbindung zu schliessen (WLAN weg) – nach 2,5 s ohne Lebenszeichen
     // ist der Finger los; mit Lebenszeichen bleibt er
-    b2.sende("d300,200");
+    b2.aufsetzen((300, 200));
     d.bis(|| sys::eingabe::beruehrung().is_some(), "ferner Finger liegt auf");
     for _ in 0..7 {
         d.warten(500);
@@ -309,7 +361,7 @@ fn fernbedienung() {
     b2.sende("u");
     d.warten(200);
     // Wer am Gerät tippt, hat Vorrang: danach liegt kein ferner Finger mehr
-    b2.sende("d300,200");
+    b2.aufsetzen((300, 200));
     d.bis(|| sys::eingabe::beruehrung().is_some(), "ferner Finger liegt auf");
     let mut echt = Input::default();
     echt.touch[0] = Some((100, 100));
@@ -321,9 +373,11 @@ fn fernbedienung() {
 
     // Touchpad-Modus am Gerät: Fernklicks treffen trotzdem die Stelle
     sys::eingabe::touchpad_setzen(true);
-    b2.klick((40, 340));
+    b2.klick((40, hoehe() - 20));
     d.bis(|| offen("ESP32-OS"), "Startmenü im Touchpad-Modus");
-    b2.klick((40, 340));
+    // (gleich noch einmal wäre ein Doppeltipp: Der gilt einmal)
+    d.warten(400);
+    b2.klick((40, hoehe() - 20));
     d.bis(|| !offen("ESP32-OS"), "wieder zu");
     sys::eingabe::touchpad_setzen(false);
 
@@ -369,15 +423,16 @@ fn fernbedienung() {
     let vorrat: Vec<TcpStream> = (0..3).map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap()).collect();
     d.warten(100);
     let t = Instant::now();
-    b2.klick((40, 340));
+    b2.klick((40, hoehe() - 20));
     d.bis(|| offen("ESP32-OS") && b2.wie_bildschirm(), "bedienbar trotz stummer Verbindungen");
     assert!(t.elapsed() < Duration::from_millis(1500), "{:?}", t.elapsed());
     drop(vorrat);
-    b2.klick((40, 340));
+    d.warten(400);
+    b2.klick((40, hoehe() - 20));
     d.bis(|| !offen("ESP32-OS"), "Menü zu");
 
     // Abriss mit gehaltenem Finger: Der Finger bleibt nicht liegen
-    b2.sende("d300,200");
+    b2.aufsetzen((300, 200));
     d.bis(|| sys::eingabe::beruehrung().is_some(), "ferner Finger liegt auf");
     b2.s.lock().unwrap().shutdown(std::net::Shutdown::Both).unwrap();
     d.bis(|| sys::eingabe::beruehrung().is_none() && !fern::aktiv(), "losgelassen");

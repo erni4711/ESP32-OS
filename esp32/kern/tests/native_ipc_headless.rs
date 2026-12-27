@@ -75,8 +75,8 @@ fn client() {
 }
 
 static PROGRAMS: &[ProgrammEintrag] = &[
-    ProgrammEintrag { name: "headless-sender", heap_kb: 128, stapel_kb: 64, start: sender },
-    ProgrammEintrag { name: "headless-client", heap_kb: 128, stapel_kb: 64, start: client },
+    ProgrammEintrag { name: "headless-sender", heap_kb: 128, bild_kb: 0, stapel_kb: 64, start: sender },
+    ProgrammEintrag { name: "headless-client", heap_kb: 128, bild_kb: 0, stapel_kb: 64, start: client },
 ];
 
 #[test]

@@ -1,13 +1,14 @@
 //! Hardware-JPEG (P2) für `kolibri::dekoder`: JPEG-Einheit des ESP32-P4 über
 //! `komponenten/esp32os/jpeg.c`. Die Einheit liefert YUV444 (bzw. grau); die
-//! Umrechnung nach RGB geschieht hier mit vollem JFIF-Bereich (die DMA2D-
-//! Farbumrechnung rechnet mit TV-Bereich und übersättigt die Farben).
+//! Umrechnung nach RGB (`kolibri::jpegraster`) hat den vollen JFIF-Bereich
+//! (die DMA2D-Farbumrechnung rechnet mit TV-Bereich und übersättigt).
 //! Progressive JPEGs kann die Einheit nicht (Treiber: nur Baseline) →
 //! `None`, der Dekoder nimmt dann die Software.
 //! Native Apps verwenden RGB565-Hardwareausgabe mit anschliessender Skalierung.
 
 use core::ffi::c_void;
 use kolibri::dekoder::Rgba;
+use kolibri::jpegraster::{Raster, YUV_LAGE, ycbcr};
 
 unsafe extern "C" {
     fn esp32os_jpeg_dekodieren(
@@ -24,23 +25,32 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+/// `n` Byte für die Ausgabe der Einheit (1280 × 720: 2,8 MB): `KernAlloc` nimmt
+/// sie aus dem Speicher der Programme, wenn dem Heap des Systems danach zu wenig
+/// bliebe. Ohne das rechnete die Software das Hintergrundbild
+/// beim Start 2,7 s lang (Waveshare, 25.12.).
+#[unsafe(no_mangle)]
+extern "C" fn esp32os_jpeg_platz(n: usize) -> *mut c_void {
+    kern::kern_abschnitt(|| {
+        let mut v: Vec<u8> = Vec::new();
+        if v.try_reserve_exact(n).is_err() {
+            return core::ptr::null_mut();
+        }
+        core::mem::ManuallyDrop::new(v).as_mut_ptr().cast()
+    })
+}
+
+/// # Safety
+/// `p` und `n` wie bei [`esp32os_jpeg_platz`], genau einmal.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn esp32os_jpeg_platz_frei(p: *mut c_void, n: usize) {
+    // SAFETY: laut Vertrag.
+    kern::kern_abschnitt(|| drop(unsafe { Vec::<u8>::from_raw_parts(p.cast(), 0, n) }));
+}
+
 /// ESP-IDF-Codes, mit denen der Treiber progressive JPEGs ablehnt.
 pub const NICHT_GEFUNDEN: i32 = 0x105;
 pub const NICHT_UNTERSTUETZT: i32 = 0x106;
-
-/// Lage von Y, Cb, Cr im gepackten YUV444-Pixel der JPEG-Einheit (am Board
-/// gemessen, siehe `testbilder`: beste Übereinstimmung mit der Software).
-pub const YUV_LAGE: [usize; 3] = [2, 1, 0];
-
-/// YCbCr (JFIF, voller Bereich) → 0xFFRRGGBB.
-pub fn ycbcr(y: u8, cb: u8, cr: u8) -> u32 {
-    let (y, cb, cr) = (i32::from(y) << 16, i32::from(cb) - 128, i32::from(cr) - 128);
-    let k = |v: i32| ((v + (1 << 15)) >> 16).clamp(0, 255) as u32;
-    let r = k(y + 91_881 * cr);
-    let g = k(y - 22_554 * cb - 46_802 * cr);
-    let b = k(y + 116_130 * cb);
-    0xFF00_0000 | r << 16 | g << 8 | b
-}
 
 struct Ziel {
     bild: Option<Rgba>,
@@ -67,6 +77,41 @@ extern "C" fn fertig(ziel: *mut c_void, px: *const u8, w: u32, h: u32, zb: u32, 
         }
     }
     z.bild = Some(Rgba { w, h, px: v, delay: 0 });
+}
+
+/// Ziel von [`gerastert`]: RGB565 mit `w` Punkten je Zeile.
+struct RasterZiel<'a> {
+    w: usize,
+    px: &'a mut [u16],
+    /// Beginn des Umrechnens; None: nicht dazu gekommen
+    ab: Option<i64>,
+}
+
+extern "C" fn raster_fertig(ziel: *mut c_void, px: *const u8, w: u32, h: u32, zb: u32, bpp: u32) {
+    // SAFETY: wie in `fertig`.
+    let z = unsafe { &mut *(ziel as *mut RasterZiel) };
+    let quelle = unsafe { core::slice::from_raw_parts(px, (zb * h * bpp) as usize) };
+    let ab = crate::hw::now_us();
+    if w as usize != z.w || z.px.len() != z.w * h as usize {
+        return;
+    }
+    let Some(r) = Raster::neu() else { return };
+    r.bild(quelle, zb as usize, bpp as usize, z.w, z.px);
+    z.ab = Some(ab);
+}
+
+/// Haken für `kolibri::dekoder::jpeg_hw_raster_setzen`.
+pub fn gerastert(d: &[u8], w: usize, px: &mut [u16]) -> bool {
+    let mut z = RasterZiel { w, px, ab: None };
+    let t0 = crate::hw::now_us();
+    // SAFETY: Puffer gültig während des Aufrufs; der Rückruf schreibt in `z`.
+    let r = unsafe { esp32os_jpeg_dekodieren(d.as_ptr(), d.len() as u32, (&raw mut z).cast(), raster_fertig) };
+    let t1 = crate::hw::now_us();
+    match z.ab {
+        Some(ab) => log::info!("JPEG HW: gerastert in {:.1} ms (Einheit {:.1}, Umrechnen {:.1})", (t1 - t0) as f32 / 1000.0, (ab - t0) as f32 / 1000.0, (t1 - ab) as f32 / 1000.0),
+        None => log::info!("JPEG HW: Rastern geht nicht ({r:#x}) → Software"),
+    }
+    z.ab.is_some()
 }
 
 /// Dekodieren mit gegebener YUV-Lage: (Bild, Fehlercode, µs).

@@ -3,17 +3,17 @@
 //! `cargo run --release --bin hwtest`
 //!
 //! * Schaltet das Display ein und zeigt ein Testbild in 640×360 (bzw.
-//!   320×180), gerendert in Streifen auf beiden Kernen, per PPA vergrößert
+//!   320×180), gerendert in Streifen auf beiden Kernen, per PPA vergrössert
 //!   und gedreht – genau der Weg, den auch das Spiel nimmt.
 //! * **Messung beim Start:** je ~3 s 640×360 scharf/weich und 320×180
 //!   scharf/weich; danach eine Tabelle im seriellen Monitor. Getrennt
-//!   gemessen: Rendern, scharfes Vergrößern (CPU), PPA-Ausgabe, Arbeitszeit
-//!   pro Bild ohne Warten auf VSync – gegen das Budget von ~18,2 ms (55 Hz).
+//!   gemessen: Rendern, scharfes Vergrössern (CPU), PPA-Ausgabe, Arbeitszeit
+//!   pro Bild ohne Warten auf VSync – gegen die Zeit eines Bildwechsels.
 //! * Gibt Touch-Koordinaten aus (Bildschirm und serieller Monitor), dazu
 //!   Knöpfe, den Pegel von GPIO 35 (BOOT?), Chip-Revision, CPU-Takt,
 //!   Speicher, gemessene Bildwiederholrate und – falls eingerichtet – die
 //!   Akkuspannung.
-//! * Unten drei Tippfelder: Auflösung, Vergrößerung (scharf/weich), Drehung.
+//! * Unten drei Tippfelder: Auflösung, Vergrösserung (scharf/weich), Drehung.
 
 use core::fmt::Write as _;
 use pudding_core::gfx::{H, MAX_H, MAX_W, W, hex};
@@ -45,7 +45,7 @@ fn line(args: core::fmt::Arguments) -> Line {
 
 /// Die vier Betriebsarten der Startmessung: (640×360?, weich?).
 const MODES: [(bool, bool); 4] = [(true, false), (true, true), (false, false), (false, true)];
-/// Bilder pro Betriebsart: erst einschwingen, dann messen (~3 s bei 55 Hz).
+/// Bilder pro Betriebsart: erst einschwingen, dann messen (~3 s).
 const WARMUP: u32 = 30;
 const MEASURE: u32 = 150;
 
@@ -87,6 +87,7 @@ fn mode_name(hires: bool, smooth: bool) -> &'static str {
 
 fn main() {
     esp_idf_svc::sys::link_patches();
+    pudding_fw::hw::log_stufe();
     esp_idf_svc::log::EspLogger::initialize_default();
     log::info!("=== Pudding-Panik Hardwaretest ===");
     pudding_fw::log_chip();

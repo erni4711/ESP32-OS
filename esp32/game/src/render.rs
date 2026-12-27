@@ -15,17 +15,19 @@
 //! * **Nebel pro Dreieck** statt pro Pixel (kein eigener Nachbearbeitungs-
 //!   durchlauf), der Himmel wird beim Löschen gleich mit gezeichnet.
 
+use crate::nativ;
 use crate::gfx;
+use crate::vektor::fuellen;
 use alloc::vec::Vec;
 use spatz::color::Color;
 use spatz::math::{Frustum, Mat4, Vec3, Vec4, tan};
 use spatz::render::clip::{ClipPlane, ClipVertex, MAX_CLIP_VERTS, clip_polygon};
 use spatz::render::{Camera, DrawList, DrawMode, DrawParams, Environment, Mesh, MeshStore, Sprite};
 
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::Relaxed};
 
-/// Größte Zahl aufbereiteter Dreiecke, für die vorab Platz geschaffen wird
-/// (eine große Zuteilung – landet auf dem ESP32 im PSRAM statt den knappen
+/// Grösste Zahl aufbereiteter Dreiecke, für die vorab Platz geschaffen wird
+/// (eine grosse Zuteilung – landet auf dem ESP32 im PSRAM statt den knappen
 /// internen RAM schrittweise zu füllen).
 pub const MAX_PRIMS: usize = 4096;
 
@@ -65,7 +67,7 @@ fn clock() -> u32 {
 
 /// Tiefe `near/w ∈ (0, 1]` als 8.8-Fixpunkt eines `u16` (intern i32).
 const DEPTH_ONE: f32 = 65535.0 * 256.0;
-/// Guard-Band: Faktor auf die halbe Bildgröße, ab dem geclippt wird.
+/// Guard-Band: Faktor auf die halbe Bildgrösse, ab dem geclippt wird.
 const GUARD: f32 = 3.0;
 
 const F_NEAR: u8 = 1;
@@ -79,7 +81,7 @@ const CLIP: u8 = F_NEAR | F_GUARD;
 
 /// Ziel eines Frames (oder ein Zeilenstreifen davon): Farbe und Tiefe.
 ///
-/// `color`/`depth` enthalten die Zeilen ab `row0` eines Bildes der Größe
+/// `color`/`depth` enthalten die Zeilen ab `row0` eines Bildes der Grösse
 /// `w`×`h`.
 pub struct Target<'a> {
     pub color: &'a mut [u16],
@@ -123,7 +125,7 @@ pub struct Scratch {
 }
 
 impl Scratch {
-    /// Mit Platz für das größte Mesh.
+    /// Mit Platz für das grösste Mesh.
     pub fn with_capacity(max_vertices: usize) -> Self {
         Self { verts: Vec::with_capacity(max_vertices), ..Self::default() }
     }
@@ -140,7 +142,10 @@ pub struct Stats {
     pub px: u32,
 }
 
+/// (32 Byte: Eine Verschiebung findet den Platz, keiner liegt in zwei Zeilen
+/// des Caches.)
 #[derive(Clone, Copy, Debug, Default)]
+#[repr(align(32))]
 struct Vert {
     x: f32,
     y: f32,
@@ -149,6 +154,17 @@ struct Vert {
     sy: f32,
     z: f32,
     f: u8,
+}
+
+/// Was beim Aufbereiten für ein ganzes Netz gilt: Zeilen der Abbildung, Licht
+/// und Oben in seinem Raum, Umlaufsinn der Vorderseiten.
+struct Lage {
+    mx: Vec4,
+    my: Vec4,
+    mw: Vec4,
+    lm: Vec3,
+    um: Vec3,
+    front_sign: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -165,6 +181,27 @@ struct Entry {
     item: u32,
     y0: i16,
     y1: i16,
+}
+
+/// Nach Tiefe, gleich tiefe wie in der Liste (Shellsort: `sort_unstable_by`
+/// brauchte am Board 4,5 KB Programm, für rund hundert Objekte).
+fn ordnen(v: &mut [Entry]) {
+    let mut schritt = 1;
+    while schritt < v.len() / 3 {
+        schritt = 3 * schritt + 1;
+    }
+    while schritt > 0 {
+        for i in schritt..v.len() {
+            let e = v[i];
+            let mut j = i;
+            while j >= schritt && v[j - schritt].depth.total_cmp(&e.depth).then(v[j - schritt].item.cmp(&e.item)).is_gt() {
+                v[j] = v[j - schritt];
+                j -= schritt;
+            }
+            v[j] = e;
+        }
+        schritt /= 3;
+    }
 }
 
 pub struct Renderer {
@@ -281,14 +318,17 @@ impl Renderer {
         self.cx = w as f32 * 0.5;
         self.cy = h as f32 * 0.5;
         let tan_y = tan(cam.fov_y * 0.5);
-        let tan_x = tan_y * w as f32 / h as f32;
+        // Füllt die Szene ein Display mit anderem Seitenverhältnis (512×320
+        // auf 800×480), sind ihre Punkte nicht quadratisch.
+        let quer = nativ::panel().map_or(1.0, |p| nativ::punkt_verhaeltnis((w, h), p));
+        let tan_x = tan_y * w as f32 / (h as f32 * quer);
         self.focal = self.cy / tan_y;
         self.near = cam.near;
         self.fog_on = env.fog && env.fog_end > env.fog_start;
         self.far = if self.fog_on { cam.far.min(env.fog_end) } else { cam.far };
         let (r, u, f) = cam.basis();
         let p = cam.position;
-        self.rx = Vec4::new(r.x, r.y, r.z, -r.dot(p)) * self.focal;
+        self.rx = Vec4::new(r.x, r.y, r.z, -r.dot(p)) * (self.focal * quer);
         self.ry = Vec4::new(u.x, u.y, u.z, -u.dot(p)) * -self.focal;
         self.rw = Vec4::new(f.x, f.y, f.z, -f.dot(p));
         self.cam_pos = p;
@@ -307,7 +347,7 @@ impl Renderer {
         self.tint = None;
     }
 
-    /// Bildgröße des aktuellen Frames.
+    /// Bildgrösse des aktuellen Frames.
     pub fn size(&self) -> (usize, usize) {
         (self.w, self.h)
     }
@@ -373,16 +413,14 @@ impl Renderer {
     }
 
     /// Himmel in die Zeilen des Streifens und Tiefe dort löschen.
-    #[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1.pudding"))]
     #[inline(never)]
     pub fn clear(&self, t: &mut Target) {
         let (y0, y1) = t.rows();
         let n = (y1 - y0) * t.w;
-        // Tiefe: alles auf einmal, 32 Bit je Schreibzugriff.
-        fill_u16(&mut t.depth[..n], 0);
+        fuellen(&mut t.depth[..n], 0);
         for y in y0..y1 {
             let o = (y - y0) * t.w;
-            fill_u16(&mut t.color[o..o + t.w], self.sky[y]);
+            fuellen(&mut t.color[o..o + t.w], self.sky[y]);
         }
     }
 
@@ -414,7 +452,7 @@ impl Renderer {
             };
             self.order.push(Entry { depth: depth + it.params.sort_bias, item: i as u32, y0, y1 });
         }
-        self.order.sort_unstable_by(|a, b| a.depth.total_cmp(&b.depth));
+        ordnen(&mut self.order);
     }
 
     /// Bereitet alle Dreiecke des Frames einmal auf (transformieren, clippen,
@@ -422,7 +460,6 @@ impl Renderer {
     /// Zeichnen der Streifen. Danach zeichnet [`Renderer::draw`] je Streifen
     /// nur noch die Pixelzeilen der Dreiecke, die ihn berühren (statt jedes
     /// Objekt pro Streifen neu durchzurechnen). Ergebnis bitgleich.
-    #[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1.pudding"))]
     #[inline(never)]
     pub fn build(&mut self, store: &MeshStore, list: &DrawList) {
         self.sprites.clear();
@@ -435,8 +472,10 @@ impl Renderer {
             }
         }
         let mut prims = core::mem::take(&mut self.prims);
+        let mut rows = core::mem::take(&mut self.prim_rows);
         let mut verts = core::mem::take(&mut self.build_verts);
         prims.clear();
+        rows.clear();
         let (w, h) = (self.w as i32, self.h as i32);
         let n = self.order.len();
         for (pass, mode) in [DrawMode::Opaque, DrawMode::Shadow, DrawMode::Blend50].into_iter().enumerate() {
@@ -445,17 +484,18 @@ impl Renderer {
                 let e = self.order[if pass == 2 { n - 1 - j } else { j }];
                 let it = &list.items[e.item as usize];
                 if it.params.mode == mode {
-                    self.emit_mesh(&mut verts, store.get(it.mesh), &it.model, &it.params, &mut |a, b, c, m, col| {
-                        if let Some(p) = Prim::setup(w, h, a, b, c, m, col) {
-                            prims.push(p);
+                    self.emit_mesh(&mut verts, store.get(it.mesh), &it.model, &it.params, &mut |f| {
+                        let passt = Prim::setup(w, h, f, &mut prims);
+                        if let Some(p) = prims.get(rows.len()) {
+                            rows.push(p.zeilen(h));
                         }
+                        passt
                     });
                 }
             }
         }
         self.pass_start[3] = prims.len();
-        self.prim_rows.clear();
-        self.prim_rows.extend(prims.iter().map(|p| (p.y0, p.y1)));
+        self.prim_rows = rows;
         self.fill_bins();
         self.prims = prims;
         self.build_verts = verts;
@@ -487,7 +527,6 @@ impl Renderer {
     /// aufbereitet).
     /// Ordnet die Dreiecke den Bändern zu (Zählen, Aufsummieren, Einsortieren
     /// – die Reihenfolge je Band bleibt die Zeichenreihenfolge).
-    #[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1.pudding"))]
     #[inline(never)]
     fn fill_bins(&mut self) {
         let bins = self.h.div_ceil(BIN_ROWS).max(1);
@@ -516,7 +555,6 @@ impl Renderer {
         }
     }
 
-    #[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1.pudding"))]
     #[inline(never)]
     pub fn draw_built(&self, s: &mut Scratch, t: &mut Target) {
         if s.frame != self.frame {
@@ -601,7 +639,6 @@ impl Renderer {
         }
     }
 
-    #[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1.pudding"))]
     /// Partikel einmal projizieren (gleiche Rundung wie [`Renderer::draw_sprite`]).
     fn sprite_prim(&self, pos: Vec3, size: f32, c: u16) -> Option<SpritePrim> {
         let v = Vec4::from_vec3(pos, 1.0);
@@ -675,107 +712,152 @@ impl Renderer {
         }
         s.stats.objects_drawn += 1;
         let mut verts = core::mem::take(&mut s.verts);
-        let band = s.band;
-        let mut drawn = 0;
-        self.emit_mesh(&mut verts, mesh, model, params, &mut |a, b, c, m, col| {
-            if fill_triangle(t, band, a, b, c, m, col) {
-                drawn += 1;
+        let (w, h, mut prim) = (t.w as i32, t.h as i32, Vec::new());
+        self.emit_mesh(&mut verts, mesh, model, params, &mut |f| {
+            let passt = Prim::setup(w, h, f, &mut prim);
+            if prim.pop().is_some_and(|p| p.raster(t, s.band, &mut Stats::default())) {
+                s.stats.tris_drawn += 1;
             }
+            passt
         });
-        s.stats.tris_drawn += drawn;
         s.verts = verts;
     }
 
-    /// Transformiert, clippt und beleuchtet ein Mesh; gibt jedes sichtbare
-    /// Dreieck (Bildschirmkoordinaten, Modus, Farbe) an `out`.
-    #[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1.pudding"))]
+    /// Transformiert, clippt und beleuchtet ein Mesh; gibt jede sichtbare
+    /// Fläche an `out`: Dreiecke und – wo zwei davon ein ebenes Viereck einer
+    /// Farbe bilden (Würfelseiten) – Vierecke, mit halb so vielen Kanten und
+    /// Zeilenstücken. Lehnt `out` ein Viereck ab (`false`), folgen seine
+    /// Dreiecke einzeln.
     fn emit_mesh(
         &self,
         verts: &mut Vec<Vert>,
         mesh: &Mesh,
         model: &Mat4,
         params: &DrawParams,
-        out: &mut impl FnMut(Sv, Sv, Sv, DrawMode, u16),
+        out: &mut impl FnMut(&Flaeche) -> bool,
     ) {
-        if mesh.positions.is_empty() {
-            return;
-        }
         let comb =
             |r: Vec4| Vec4::new(r.dot(model.cols[0]), r.dot(model.cols[1]), r.dot(model.cols[2]), r.dot(model.cols[3]));
-        let (mx, my, mw) = (comb(self.rx), comb(self.ry), comb(self.rw));
+        let (c0, c1, c2) = (model.cols[0].xyz(), model.cols[1].xyz(), model.cols[2].xyz());
+        // Licht in den Modellraum holen (wie im PC-Renderer).
+        let (mut lm, mut um) = (Vec3::ZERO, Vec3::ZERO);
+        if !params.unlit {
+            let (l0, l1, l2) = (c0.length().max(1e-12), c1.length().max(1e-12), c2.length().max(1e-12));
+            let to_sun = -self.env.sun_dir;
+            lm = Vec3::new(c0.dot(to_sun) / l0, c1.dot(to_sun) / l1, c2.dot(to_sun) / l2);
+            um = Vec3::new(c0.y / l0, c1.y / l1, c2.y / l2);
+        }
+        let front_sign = if c0.cross(c1).dot(c2) < 0.0 { -1.0 } else { 1.0 };
+        let lage = Lage { mx: comb(self.rx), my: comb(self.ry), mw: comb(self.rw), lm, um, front_sign };
+        let teile = mesh.teile();
+        let mut ab = (0, 0);
+        for i in 0..teile.len().max(1) {
+            let t = teile.get(i);
+            let bis = t.map_or((mesh.positions.len(), mesh.tris.len()), |t| (t.ecken as usize, t.dreiecke as usize));
+            let (ecken, dreiecke) = (ab.0..bis.0, ab.1..bis.1);
+            ab = bis;
+            // (ein ganzes Netz hat schon `sort` geprüft)
+            if teile.len() > 1 && t.is_some_and(|t| self.frustum.aabb_neben(&t.aabb().transformed(model))) {
+                continue;
+            }
+            let t0 = clock();
+            self.project_verts(verts, &mesh.positions[ecken.clone()], &lage);
+            let t1 = clock();
+            BUILD_PROFILE[0].fetch_add(t1.wrapping_sub(t0), Relaxed);
+            BUILD_PROFILE[2].fetch_add(dreiecke.len() as u32, Relaxed);
+            BUILD_PROFILE[8].fetch_add(1, Relaxed);
+            let _end = EndClock(t1);
+            self.emit_tris(verts, mesh, ecken.start, dreiecke, &lage, params, out);
+        }
+    }
+
+    /// Eckpunkte projizieren und einordnen (neben dem Bild, zu nah, …).
+    #[inline(never)]
+    fn project_verts(&self, verts: &mut Vec<Vert>, positions: &[Vec3], lage: &Lage) {
         let (cx, cy, near) = (self.cx, self.cy, self.near);
-        let (gx, gy) = (cx * GUARD, cy * GUARD);
-        let t0 = clock();
+        let (mx, my, mw) = (lage.mx, lage.my, lage.mw);
         verts.clear();
-        for p in &mesh.positions {
+        verts.extend(positions.iter().map(|p| {
             let v = Vec4::from_vec3(*p, 1.0);
             let (x, y, w) = (mx.dot(v), my.dot(v), mw.dot(v));
-            let mut f = 0u8;
-            if w < near {
-                f |= F_NEAR;
-            }
-            if x < -cx * w {
-                f |= F_LEFT;
-            }
-            if x > cx * w {
-                f |= F_RIGHT;
-            }
-            if y < -cy * w {
-                f |= F_TOP;
-            }
-            if y > cy * w {
-                f |= F_BOTTOM;
-            }
-            if x < -gx * w || x > gx * w || y < -gy * w || y > gy * w {
-                f |= F_GUARD;
-            }
-            let (sx, sy, z) = if w >= near {
-                let iw = 1.0 / w;
-                (cx + x * iw, cy + y * iw, near * iw)
-            } else {
-                (0.0, 0.0, 0.0)
-            };
-            verts.push(Vert { x, y, w, sx, sy, z, f });
-        }
+            let (rx, ry) = (cx * w, cy * w);
+            let guard = (x.abs() > rx * GUARD) | (y.abs() > ry * GUARD);
+            let f = (w < near) as u8 * F_NEAR
+                | (x < -rx) as u8 * F_LEFT
+                | (x > rx) as u8 * F_RIGHT
+                | (y < -ry) as u8 * F_TOP
+                | (y > ry) as u8 * F_BOTTOM
+                | guard as u8 * F_GUARD;
+            // (bei `F_NEAR` liest das niemand)
+            let iw = 1.0 / w;
+            Vert { x, y, w, sx: cx + x * iw, sy: cy + y * iw, z: near * iw, f }
+        }));
+    }
 
-        // Licht in den Modellraum holen (wie im PC-Renderer).
-        let (c0, c1, c2) = (model.cols[0].xyz(), model.cols[1].xyz(), model.cols[2].xyz());
-        let (l0, l1, l2) = (c0.length().max(1e-12), c1.length().max(1e-12), c2.length().max(1e-12));
-        let to_sun = -self.env.sun_dir;
-        let lm = Vec3::new(c0.dot(to_sun) / l0, c1.dot(to_sun) / l1, c2.dot(to_sun) / l2);
-        let um = Vec3::new(c0.y / l0, c1.y / l1, c2.y / l2);
-        let front_sign = if c0.cross(c1).dot(c2) < 0.0 { -1.0 } else { 1.0 };
-        let planes: [ClipPlane; 5] = [
-            [0.0, 0.0, 1.0, -near],
-            [1.0, 0.0, gx, 0.0],
-            [-1.0, 0.0, gx, 0.0],
-            [0.0, 1.0, gy, 0.0],
-            [0.0, -1.0, gy, 0.0],
-        ];
-        let t1 = clock();
-        BUILD_PROFILE[0].fetch_add(t1.wrapping_sub(t0), Relaxed);
-        BUILD_PROFILE[2].fetch_add(mesh.tris.len() as u32, Relaxed);
-        BUILD_PROFILE[8].fetch_add(1, Relaxed);
-        let _end = EndClock(t1);
-        for (ti, tri) in mesh.tris.iter().enumerate() {
-            let (a, b, c) = (verts[tri[0] as usize], verts[tri[1] as usize], verts[tri[2] as usize]);
+    /// Dreiecke `bereich` von `mesh`, deren Eckpunkte ab `basis` in `verts`
+    /// stehen.
+    #[inline(always)]
+    fn emit_tris(
+        &self,
+        verts: &[Vert],
+        mesh: &Mesh,
+        basis: usize,
+        bereich: core::ops::Range<usize>,
+        lage: &Lage,
+        params: &DrawParams,
+        out: &mut impl FnMut(&Flaeche) -> bool,
+    ) {
+        let (cx, cy, near, mode) = (self.cx, self.cy, self.near, params.mode);
+        let sv = |v: &Vert| Sv { x: v.sx, y: v.sy, z: v.z };
+        let doppelt = |a: Sv, b: Sv, c: Sv| (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        let mut naechstes = bereich.start;
+        while naechstes < bereich.end {
+            let ti = naechstes;
+            naechstes += 1;
+            let tri = mesh.tris[ti];
+            let ecke = |i: u16| &verts[i as usize - basis];
+            let (a, b, c) = (ecke(tri[0]), ecke(tri[1]), ecke(tri[2]));
             if a.f & b.f & c.f & REJECT != 0 {
                 continue;
             }
             if (a.f | b.f | c.f) & CLIP == 0 {
-                let area = (b.sx - a.sx) * (c.sy - a.sy) - (b.sy - a.sy) * (c.sx - a.sx);
-                let front = area * front_sign < 0.0;
+                let (pa, pb, pc) = (sv(a), sv(b), sv(c));
+                let flaeche = doppelt(pa, pb, pc);
+                let front = flaeche * lage.front_sign < 0.0;
                 if !front && !params.double_sided {
                     continue;
                 }
-                let col = self.shade(mesh, ti, lm, um, params, front, (a.w + b.w + c.w) * (1.0 / 3.0));
-                let sv = |v: Vert| Sv { x: v.sx, y: v.sy, z: v.z };
-                out(sv(a), sv(b), sv(c), params.mode, col);
+                if let Some(&[a2, c2, d]) = mesh.tris[..bereich.end].get(naechstes)
+                    && (a2, c2) == (tri[0], tri[2])
+                    && mesh.colors[ti] == mesh.colors[naechstes]
+                    && (params.unlit || mesh.normals[ti] == mesh.normals[naechstes])
+                {
+                    let d = ecke(d);
+                    let pd = sv(d);
+                    // Der Nebel gilt je Fläche: Reicht das Viereck weit in die
+                    // Tiefe, behält jede Hälfte ihren.
+                    let nebel = (b.w - d.w) * self.fog_inv;
+                    // Nach aussen gewölbt: alle vier Ecken drehen gleich herum.
+                    let (acd, abd) = (doppelt(pa, pc, pd), doppelt(pa, pb, pd));
+                    let gleich = |x: f32| x * flaeche > 0.0;
+                    if d.f & CLIP == 0 && nebel.abs() < 0.15 && gleich(acd) && gleich(abd) && gleich(flaeche + acd - abd) {
+                        let col = self.shade(mesh, ti, lage, params, front, (a.w + b.w + c.w + d.w) * 0.25);
+                        if out(&Flaeche { ecken: [pa, pb, pc, pd], viereck: true, flaeche, mode, col }) {
+                            naechstes += 1;
+                            continue;
+                        }
+                    }
+                }
+                let col = self.shade(mesh, ti, lage, params, front, (a.w + b.w + c.w) * (1.0 / 3.0));
+                out(&Flaeche { ecken: [pa, pb, pc, pa], viereck: false, flaeche, mode, col });
             } else {
                 let k0 = clock();
                 let _clip = EndClip(k0);
+                let (gx, gy) = (cx * GUARD, cy * GUARD);
+                let planes: [ClipPlane; 5] =
+                    [[0.0, 0.0, 1.0, -near], [1.0, 0.0, gx, 0.0], [-1.0, 0.0, gx, 0.0], [0.0, 1.0, gy, 0.0], [0.0, -1.0, gy, 0.0]];
                 let mut poly = [ClipVertex::default(); MAX_CLIP_VERTS];
-                let cv = |v: Vert| ClipVertex { x: v.x, y: v.y, w: v.w };
+                let cv = |v: &Vert| ClipVertex { x: v.x, y: v.y, w: v.w };
                 poly[0] = cv(a);
                 poly[1] = cv(b);
                 poly[2] = cv(c);
@@ -793,13 +875,14 @@ impl Renderer {
                     let (p, q) = (sv[k], sv[(k + 1) % n]);
                     area += p.x * q.y - q.x * p.y;
                 }
-                let front = area * front_sign < 0.0;
+                let front = area * lage.front_sign < 0.0;
                 if !front && !params.double_sided {
                     continue;
                 }
-                let col = self.shade(mesh, ti, lm, um, params, front, (a.w + b.w + c.w).max(near) * (1.0 / 3.0));
+                let col = self.shade(mesh, ti, lage, params, front, (a.w + b.w + c.w).max(near) * (1.0 / 3.0));
                 for k in 1..n - 1 {
-                    out(sv[0], sv[k], sv[k + 1], params.mode, col);
+                    let (a, b, c) = (sv[0], sv[k], sv[k + 1]);
+                    out(&Flaeche { ecken: [a, b, c, a], viereck: false, flaeche: doppelt(a, b, c), mode, col });
                 }
             }
         }
@@ -808,8 +891,7 @@ impl Renderer {
     /// Flächenfarbe: Licht (oder eingebrannt), Tönung, Nebel pro Dreieck.
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    #[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1.pudding"))]
-    fn shade(&self, mesh: &Mesh, ti: usize, lm: Vec3, um: Vec3, p: &DrawParams, front: bool, w: f32) -> u16 {
+    fn shade(&self, mesh: &Mesh, ti: usize, lage: &Lage, p: &DrawParams, front: bool, w: f32) -> u16 {
         // Schatten: halb mit (getöntem) Schwarz mischen – ohne Tönung genau
         // `darken` (avg(p, 0) == darken(p)).
         if p.mode == DrawMode::Shadow {
@@ -821,8 +903,8 @@ impl Renderer {
             if p.tint == [1.0, 1.0, 1.0] { base } else { base.mul_rgb(p.tint) }
         } else {
             let n = if front { mesh.normals[ti] } else { -mesh.normals[ti] };
-            let ndl = n.dot(lm).max(0.0);
-            let hemi = n.dot(um) * 0.5 + 0.5;
+            let ndl = n.dot(lage.lm).max(0.0);
+            let hemi = n.dot(lage.um) * 0.5 + 0.5;
             let mut l = [0.0f32; 3];
             for k in 0..3 {
                 let amb = env.ambient_ground[k] + (env.ambient_sky[k] - env.ambient_ground[k]) * hemi;
@@ -872,291 +954,371 @@ impl Drop for EndClock {
     }
 }
 
-/// Füllt `d` mit `v`, zwei Pixel je 32-Bit-Schreibzugriff.
-#[inline]
-fn fill_u16(d: &mut [u16], v: u16) {
-    let (head, mid, tail) = unsafe { d.align_to_mut::<u32>() };
-    head.fill(v);
-    mid.fill(v as u32 | (v as u32) << 16);
-    tail.fill(v);
-}
-
 /// Schnelles `ceil` (ohne Bibliotheksaufruf). Gültig für |x| < 2^31.
 #[inline(always)]
 fn ceil_i32(x: f32) -> i32 {
-    let i = x as i32;
-    if (i as f32) < x { i + 1 } else { i }
+    #[cfg(target_arch = "riscv32")]
+    {
+        let i: i32;
+        // SAFETY: rechnet nur in Registern.
+        unsafe { core::arch::asm!("fcvt.w.s {}, {}, rup", out(reg) i, in(freg) x, options(pure, nomem, nostack)) };
+        i
+    }
+    #[cfg(not(target_arch = "riscv32"))]
+    {
+        let i = x as i32;
+        if (i as f32) < x { i + 1 } else { i }
+    }
+}
+
+/// Wie `x as i32`, ohne die drei Befehle, die dort aus NaN Null machen: Auch
+/// ein sinnloses Ergebnis bleibt beim Rastern im Bild.
+#[inline(always)]
+fn ganz(x: f32) -> i32 {
+    #[cfg(target_arch = "riscv32")]
+    {
+        let i: i32;
+        // SAFETY: rechnet nur in Registern.
+        unsafe { core::arch::asm!("fcvt.w.s {}, {}, rtz", out(reg) i, in(freg) x, options(pure, nomem, nostack)) };
+        i
+    }
+    #[cfg(not(target_arch = "riscv32"))]
+    {
+        x as i32
+    }
 }
 
 const FX: f32 = 65536.0;
+
+/// Bis zu dieser Tiefe (1 = vorderste Ebene) rechnet `esp32os_decken`.
+const NAH: f32 = 0.25;
+
+/// Eine Fläche reicht bis an die Kamera: Bleibt wenigstens ihr Ausschnitt im
+/// Bild (Spalten `x`, Zeilen `y` ab der Ecke mit Tiefe `z`) unter [`NAH`]?
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_os = "espidf", optimize(size))]
+fn im_bild_fern(z: f32, x: [f32; 2], y: [f32; 2], dzdx: f32, dzdy: f32) -> bool {
+    x.iter().all(|x| y.iter().all(|y| (z + dzdx * x + dzdy * y).abs() < DEPTH_ONE * NAH))
+}
 
 /// Zeilen je Band für die Zuordnung der Dreiecke zu Streifen (die
 /// Firmware-Streifen sind 8 bzw. 16 Zeilen hoch und liegen in einem Band).
 const BIN_ROWS: usize = 16;
 
+/// Zahl als Bruch mit 16 Stellen, aus 1/256 (so rechnet die Tiefe). Der ganze
+/// Teil getrennt: Er darf überlaufen wie beim Weiterzählen auch.
 #[inline(always)]
-fn fx(v: f32) -> i32 {
-    (v * FX) as i32
+fn tiefe_fx(v: f32) -> u32 {
+    let i = ganz(v);
+    ((i as u32) << 8).wrapping_add(ganz((v - i as f32) * 256.0) as u32)
 }
 
-#[inline(always)]
-fn slope(dx: f32, dy: f32) -> f32 {
-    if dy > 0.0 { (dx / dy).clamp(-8000.0, 8000.0) } else { 0.0 }
+/// Sichtbare Fläche im Bild: Viereck (konvex, Ecken der Reihe nach) oder
+/// Dreieck (die vierte Ecke ist dann die erste).
+struct Flaeche {
+    ecken: [Sv; 4],
+    viereck: bool,
+    /// Doppelte Fläche der ersten drei Ecken, mit Vorzeichen.
+    flaeche: f32,
+    mode: DrawMode,
+    col: u16,
 }
 
-/// Ein für das Rastern vorbereitetes Dreieck (einmal pro Frame, gilt für alle
-/// Streifen): sortierte Ecken, 16.16-Kanten ab der ersten Zeile, Tiefenebene.
+/// Gerade Kante: Spalte in ihrer ersten Zeile und Schritt je Zeile (16.16).
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+struct Kante {
+    x: i32,
+    d: i32,
+}
+
+/// Ein für das Rastern vorbereitetes Dreieck oder Viereck (einmal pro Frame,
+/// gilt für alle Streifen): links und rechts je höchstens zwei Kanten
+/// untereinander, dazu die Ebene der Tiefe. Höchstens eine Zeile des ersten
+/// Caches: Jeder Streifen holt es sich mit einem Zugriff. (Reihenfolge bis
+/// `col` wie in glas.c.)
 #[derive(Clone, Copy, Debug)]
+#[repr(C, align(64))]
 struct Prim {
-    /// Zeilen `[y0, y1)` im Bild (für den schnellen Streifentest).
-    y0: i16,
-    y1: i16,
-    /// Erste Zeile des Dreiecks (ungeclippt), der unteren Hälfte, Ende.
-    y_top: i32,
-    y_b: i32,
-    y_bot: i32,
-    x_long: i32,
-    d_long: i32,
-    x_ab: i32,
-    d_ab: i32,
-    x_bc: i32,
-    d_bc: i32,
-    ax: f32,
-    ay: f32,
-    za: f32,
-    dzdx: f32,
-    dzdy: f32,
-    dz_step: i32,
+    /// Erste Zeile (ungeclippt), Beginn der unteren Kante links und rechts,
+    /// Ende.
+    y: [i16; 4],
+    links: [Kante; 2],
+    rechts: [Kante; 2],
+    /// Tiefe (16.16, siehe [`span`]) in Spalte 0 der ersten Zeile und ihre
+    /// Schritte. Rechnet modulo 2^32: Nur im Prim selbst muss sie passen.
+    z: u32,
+    dzdx: u32,
+    dzdy: u32,
     col: u16,
     mode: DrawMode,
-    mid_left: bool,
+    /// Tiefe überall klein und flach genug für `esp32os_decken`.
+    flach: bool,
 }
+const _: () = assert!(size_of::<Prim>() == 64);
 
 impl Prim {
-    /// Wie der Anfang des Rasterns, aber ohne Streifen (`w`×`h` = ganzes
-    /// Bild). `None`, wenn das Dreieck nichts bedeckt.
-    #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1.pudding"))]
-    fn setup(w: i32, h: i32, v0: Sv, v1: Sv, v2: Sv, mode: DrawMode, col: u16) -> Option<Prim> {
-        let sh = |v: Sv| Sv { x: v.x - 0.5, y: v.y - 0.5, z: v.z };
-        let (mut a, mut b, mut c) = (sh(v0), sh(v1), sh(v2));
-        if a.y > b.y {
-            core::mem::swap(&mut a, &mut b);
-        }
-        if b.y > c.y {
-            core::mem::swap(&mut b, &mut c);
-        }
-        if a.y > b.y {
-            core::mem::swap(&mut a, &mut b);
-        }
-        let total_h = c.y - a.y;
-        if total_h.is_nan() || total_h <= 0.0 {
-            return None;
-        }
-        let y_top = ceil_i32(a.y);
-        let y_bot = ceil_i32(c.y);
-        let (y0, y1) = (y_top.max(0), y_bot.min(h));
-        if y0 >= y1 {
-            return None;
-        }
-        let x_lo = ceil_i32(a.x.min(b.x).min(c.x)).max(0);
-        let x_hi = ceil_i32(a.x.max(b.x).max(c.x)).min(w);
-        if x_lo >= x_hi {
-            return None;
-        }
-        let (e1x, e1y) = (b.x - a.x, b.y - a.y);
-        let (e2x, e2y) = (c.x - a.x, c.y - a.y);
-        let area = e1x * e2y - e1y * e2x;
-        if area > -1e-6 && area < 1e-6 {
-            return None;
-        }
-        let inv_area = 1.0 / area;
-        let dz1 = (b.z - a.z) * DEPTH_ONE;
-        let dz2 = (c.z - a.z) * DEPTH_ONE;
-        let dzdx = (dz1 * e2y - dz2 * e1y) * inv_area;
-        let dzdy = (dz2 * e1x - dz1 * e2x) * inv_area;
-        let dz_step = if dzdx >= 0.0 { (dzdx + 0.5) as i32 } else { (dzdx - 0.5) as i32 };
-        let s_ac = slope(e2x, total_h);
-        let s_ab = slope(e1x, e1y);
-        let s_bc = slope(c.x - b.x, c.y - b.y);
-        let y_b = ceil_i32(b.y);
-        Some(Prim {
-            y0: y0 as i16,
-            y1: y1 as i16,
-            y_top,
-            y_b,
-            y_bot,
-            x_long: fx(a.x + s_ac * (y_top as f32 - a.y)),
-            d_long: fx(s_ac),
-            x_ab: fx(a.x + s_ab * (y_top as f32 - a.y)),
-            d_ab: fx(s_ab),
-            x_bc: fx(b.x + s_bc * (y_b as f32 - b.y)),
-            d_bc: fx(s_bc),
-            ax: a.x,
-            ay: a.y,
-            za: a.z * DEPTH_ONE,
-            dzdx,
-            dzdy,
-            dz_step,
-            col,
-            mode,
-            mid_left: b.x < a.x + s_ac * e1y,
-        })
+    /// Zeilen `[y0, y1)` im Bild aus `h` Zeilen (für den schnellen Streifentest).
+    fn zeilen(&self, h: i32) -> (i16, i16) {
+        (self.y[0].max(0), self.y[3].min(h as i16))
     }
 
-    /// Rastert die Zeilen `band` (innerhalb der Zeilen von `t`). Die Kanten
-    /// werden immer ab der ersten Dreieckszeile fortgeschrieben – jeder
-    /// Streifen liefert bitgenau dasselbe wie ein Durchgang über das Bild.
-    #[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1.pudding"))]
-    fn raster(&self, t: &mut Target, band: (i32, i32), st: &mut Stats) -> bool {
-        match self.mode {
-            DrawMode::Opaque => self.raster_mode::<0>(t, band, st),
-            // Schatten = halb mit (getöntem) Schwarz mischen, siehe `shade`.
-            DrawMode::Shadow | DrawMode::Blend50 => self.raster_mode::<2>(t, band, st),
+    /// Bereitet `f` für ein `w` × `h` grosses Bild vor und legt es in `aus` ab,
+    /// ausser es bedeckt keinen Punkt. `false`: Das Viereck hat auf einer Seite
+    /// drei Kanten oder ist nicht eben.
+    fn setup(w: i32, h: i32, f: &Flaeche, aus: &mut Vec<Prim>) -> bool {
+        // Bezogen auf die Mitte der Punkte, Spalten gleich in 16.16; dazu die
+        // erste Zeile unter jeder Ecke
+        let v = f.ecken.map(|e| Sv { x: (e.x - 0.5) * FX, y: e.y - 0.5, z: e.z });
+        let zeile = v.map(|v| ceil_i32(v.y));
+        let (mut oben, mut unten) = (0, 0);
+        for i in 1..4 {
+            if v[i].y < v[oben].y {
+                oben = i;
+            }
+            if v[i].y > v[unten].y {
+                unten = i;
+            }
         }
-    }
-
-    /// [`Prim::raster`] für eine Zeichenart (`M`: 0 opak, 1 Schatten,
-    /// 2 halb durchsichtig) – die Art steht so schon beim Übersetzen fest.
-    #[inline(always)]
-    fn raster_mode<const M: u8>(&self, t: &mut Target, band: (i32, i32), st: &mut Stats) -> bool {
-        let y_start = self.y_top.max(band.0);
-        let y_end = self.y_bot.min(band.1);
-        if y_start >= y_end {
-            return false;
+        let (y_top, y_bot) = (zeile[oben], zeile[unten]);
+        if y_top.max(0) >= y_bot.min(h) || f.flaeche.is_nan() || f.flaeche.abs() < 1e-6 {
+            return true;
         }
-        let y_mid = self.y_b.clamp(y_start, y_end);
-        let width = t.w;
-        let row0 = t.row0;
-        // Alle Zeilen liegen im Streifen: y ∈ [y_start, y_end) ⊆ Zeilen von `t`.
-        assert!(
-            y_start as usize >= row0
-                && (y_end as usize - row0) * width <= t.color.len()
-                && (y_end as usize - row0) * width <= t.depth.len()
-        );
-        let r = Rows {
-            cbase: t.color.as_mut_ptr(),
-            zbase: t.depth.as_mut_ptr(),
-            width,
-            row0,
-            w: t.w as i32,
-            mid_left: self.mid_left,
-            za: self.za,
-            dzdx: self.dzdx,
-            dzdy: self.dzdy,
-            ax: self.ax,
-            ay: self.ay,
-            // Tiefe als 16.16-Festkomma (u32): Pixeltiefe = obere 16 Bit –
-            // dieselben Bits wie `(z >> 8) as u16` beim 24-Bit-Wert.
-            dzz: (self.dz_step as u32) << 8,
-            col: self.col,
-            d_long: self.d_long,
-        };
-        let ahead = |from: i32, to: i32, d: i32| (to - from).wrapping_mul(d);
-        let mut x_long = self.x_long.wrapping_add(ahead(self.y_top, y_start, self.d_long));
-        let (mut rows, mut px) = (0u32, 0u32);
-        // SAFETY (beide Hälften): Zeilen im Streifen (assert oben), Spalten in
-        // [0, w) – siehe `Rows::run`.
-        // Obere Hälfte (a → b).
-        if y_mid > y_start {
-            let x_short = self.x_ab.wrapping_add(ahead(self.y_top, y_start, self.d_ab));
-            x_long = unsafe { r.run::<M>(y_start, y_mid, x_long, x_short, self.d_ab, &mut rows, &mut px) };
+        let spalte = |x: f32| ganz(x).wrapping_add(0xFFFF) >> 16;
+        let x_min = v[0].x.min(v[1].x).min(v[2].x).min(v[3].x);
+        let x_max = v[0].x.max(v[1].x).max(v[2].x).max(v[3].x);
+        if spalte(x_min).max(0) >= spalte(x_max).min(w) {
+            return true;
         }
-        // Untere Hälfte (b → c).
-        if y_end > y_mid {
-            let x_short = self.x_bc.wrapping_add(ahead(self.y_b, y_mid, self.d_bc));
-            unsafe { r.run::<M>(y_mid, y_end, x_long, x_short, self.d_bc, &mut rows, &mut px) };
+        // Ebene der Tiefe durch die ersten drei Ecken
+        let d = |i: usize| Sv { x: v[i].x - v[0].x, y: v[i].y - v[0].y, z: v[i].z - v[0].z };
+        let (d1, d2) = (d(1), d(2));
+        let k = DEPTH_ONE / f.flaeche;
+        let dzdx = (d1.z * d2.y - d2.z * d1.y) * k;
+        let dzdy = (d2.z * d1.x - d1.z * d2.x) * (k / FX);
+        // (je 1/65536 Spalte, passend zu `v`)
+        let dzdx_fein = dzdx / FX;
+        if f.viereck {
+            // (auf eine Stufe des Tiefenpuffers genau)
+            let d3 = d(3);
+            let ab = d3.z * DEPTH_ONE - dzdx_fein * d3.x - dzdy * d3.y;
+            if ab.is_nan() || ab.abs() >= 256.0 {
+                return false;
+            }
         }
-        st.rows += rows;
-        st.px += px;
+        // Von der obersten Ecke in beiden Richtungen zur untersten; Kanten
+        // ohne eigene Zeile fallen weg
+        let mut seiten = [([Kante::default(); 2], y_bot); 2];
+        for (seite, (kanten, mitte)) in seiten.iter_mut().enumerate() {
+            let (mut n, mut i) = (0, oben);
+            while i != unten {
+                let j = (i + 1 + 2 * seite) & 3;
+                if zeile[i] < zeile[j] {
+                    if n == 2 {
+                        return false;
+                    }
+                    if n == 1 {
+                        *mitte = zeile[i];
+                    }
+                    let steigung = (v[j].x - v[i].x) / (v[j].y - v[i].y);
+                    kanten[n] = Kante { x: ganz(v[i].x + steigung * (zeile[i] as f32 - v[i].y)), d: ganz(steigung) };
+                    n += 1;
+                }
+                i = j;
+            }
+        }
+        // (im Uhrzeigersinn läuft die erste Seite rechts hinunter)
+        if f.flaeche > 0.0 {
+            seiten.swap(0, 1);
+        }
+        let [(links, yl), (rechts, yr)] = seiten;
+        // Tiefe unter 2^30, dazu je acht Schritte unter 2^26: bleibt unter 2^31.
+        let flach = dzdx.abs() < (1 << 18) as f32
+            && (v.iter().all(|v| v.z < NAH) || {
+                let x = [x_min.max(0.0), x_max.min(w as f32 * FX)].map(|x| x - v[0].x);
+                let y = [y_top.max(0), y_bot.min(h)].map(|y| y as f32 - v[0].y);
+                im_bild_fern(v[0].z * DEPTH_ONE, x, y, dzdx_fein, dzdy)
+            });
+        aus.push(Prim {
+            y: [y_top, yl, yr, y_bot].map(|y| y as i16),
+            links,
+            rechts,
+            z: tiefe_fx(v[0].z * DEPTH_ONE - dzdx_fein * v[0].x + dzdy * (y_top as f32 - v[0].y)),
+            dzdx: tiefe_fx(dzdx),
+            dzdy: tiefe_fx(dzdy),
+            col: f.col,
+            mode: f.mode,
+            flach,
+        });
         true
     }
-}
 
-/// Was das Rastern der Zeilen eines Dreiecks braucht – als Werte (nicht über
-/// Zeiger), damit alles in Registern bleibt.
-struct Rows {
-    cbase: *mut u16,
-    zbase: *mut u16,
-    width: usize,
-    row0: usize,
-    w: i32,
-    mid_left: bool,
-    za: f32,
-    dzdx: f32,
-    dzdy: f32,
-    ax: f32,
-    ay: f32,
-    dzz: u32,
-    col: u16,
-    d_long: i32,
-}
+    /// Rastert die Zeilen `band` (innerhalb der Zeilen von `t`). `false`: keine
+    /// davon.
+    #[inline]
+    fn raster(&self, t: &mut Target, band: (i32, i32), st: &mut Stats) -> bool {
+        let (y, ende) = (band.0.max(self.y[0] as i32), band.1.min(self.y[3] as i32));
+        if y >= ende {
+            return false;
+        }
+        let (w, row0) = (t.w, t.row0);
+        // Alle Zeilen liegen im Streifen: y ∈ [y, ende) ⊆ Zeilen von `t`.
+        assert!(y as usize >= row0 && (ende as usize - row0) * w <= t.color.len() && (ende as usize - row0) * w <= t.depth.len());
+        let o = (y as usize - row0) * w;
+        let (zp, cp) = (t.depth.as_mut_ptr().wrapping_add(o), t.color.as_mut_ptr().wrapping_add(o));
+        #[cfg(target_os = "espidf")]
+        if self.flach && VEKTOR.load(Relaxed) && (zp as usize | cp as usize | 2 * w) & 15 == 0 {
+            let mut gezeichnet = [0; 2];
+            // SAFETY: Zeilen im Streifen (assert oben), ausgerichtet und aus
+            // ganzen Gruppen zu acht.
+            unsafe { esp32os_decken(zp, cp, core::ptr::from_ref(self).cast(), w as i32, y, ende, &mut gezeichnet, self.mode != DrawMode::Opaque) };
+            st.rows += gezeichnet[0];
+            st.px += gezeichnet[1];
+            return true;
+        }
+        // SAFETY: Zeilen im Streifen (assert oben).
+        unsafe { self.malen(zp, cp, w, (y, ende), st) };
+        true
+    }
 
-impl Rows {
-    /// Rastert die Zeilen `[y0, y1)`: lange Kante ab `x_long`, kurze ab
-    /// `x_short` (je 16.16, Schritt `d_long` bzw. `d_short`). Liefert die
-    /// lange Kante nach der letzten Zeile.
+    /// Zeichnet die Zeilen `y..ende` ab `zp` (Tiefe) und `cp` (Farbe). (Eigene
+    /// Funktion, damit `raster` am Board nicht für sie Register sichert.)
     ///
     /// # Safety
-    /// Alle Zeilen müssen im Streifen liegen (`(y − row0)·width` + Breite ≤
-    /// Länge beider Puffer).
+    /// Beide Zeiger müssen für diese Zeilen zu `w` Punkten gültig sein.
+    #[inline(never)]
+    unsafe fn malen(&self, zp: *mut u16, cp: *mut u16, w: usize, zeilen: (i32, i32), st: &mut Stats) {
+        // SAFETY: gibt der Aufrufer weiter.
+        unsafe {
+            match self.mode {
+                DrawMode::Opaque => self.malen_als::<false>(zp, cp, w, zeilen, st),
+                // Schatten = halb mit (getöntem) Schwarz mischen, siehe `shade`.
+                DrawMode::Shadow | DrawMode::Blend50 => self.malen_als::<true>(zp, cp, w, zeilen, st),
+            }
+        }
+    }
+
+    /// [`Prim::malen`] – die Art steht so schon beim Übersetzen fest.
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn run<const M: u8>(
-        &self,
-        y0: i32,
-        y1: i32,
-        mut x_long: i32,
-        mut x_short: i32,
-        d_short: i32,
-        rows: &mut u32,
-        px: &mut u32,
-    ) -> i32 {
-        let (mut nr, mut np) = (0u32, 0u32);
-        for y in y0..y1 {
-            let (xl, xr) = if self.mid_left { (x_short, x_long) } else { (x_long, x_short) };
-            let x0 = (xl.wrapping_add(0xFFFF) >> 16).max(0);
-            let x1 = (xr.wrapping_add(0xFFFF) >> 16).min(self.w);
+    unsafe fn malen_als<const HALB: bool>(&self, mut zp: *mut u16, mut cp: *mut u16, w: usize, (y, ende): (i32, i32), st: &mut Stats) {
+        let [y_top, yl, yr, _] = self.y.map(i32::from);
+        // Kanten in Zeile `y`: die obere oder schon die untere
+        let ab = |k: &[Kante; 2], mitte: i32| {
+            let (k, von) = if y < mitte { (k[0], y_top) } else { (k[1], mitte) };
+            Kante { x: k.x.wrapping_add((y - von).wrapping_mul(k.d)), d: k.d }
+        };
+        let (mut l, mut r) = (ab(&self.links, yl), ab(&self.rechts, yr));
+        let mut z = self.z.wrapping_add(((y - y_top) as u32).wrapping_mul(self.dzdy));
+        for y in y..ende {
+            if y == yl {
+                l = self.links[1];
+            }
+            if y == yr {
+                r = self.rechts[1];
+            }
+            let x0 = (l.x.wrapping_add(0xFFFF) >> 16).max(0);
+            let x1 = (r.x.wrapping_add(0xFFFF) >> 16).min(w as i32);
             if x0 < x1 {
-                nr += 1;
-                np += (x1 - x0) as u32;
-                let z = (self.za + self.dzdx * (x0 as f32 - self.ax) + self.dzdy * (y as f32 - self.ay)) as i32;
-                let o = (y as usize - self.row0) * self.width + x0 as usize;
-                // SAFETY: 0 ≤ x0 < x1 ≤ w, Zeile im Streifen (Aufrufer).
-                unsafe {
-                    span::<M>(self.cbase.add(o), self.zbase.add(o), (x1 - x0) as usize, (z as u32) << 8, self.dzz, self.col);
+                let (x0, n) = (x0 as usize, (x1 - x0) as usize);
+                st.rows += 1;
+                st.px += n as u32;
+                let zz = z.wrapping_add((x0 as u32).wrapping_mul(self.dzdx));
+                // SAFETY: 0 ≤ x0 < x1 ≤ w.
+                unsafe { span::<HALB>(cp.add(x0), zp.add(x0), n, zz, self.dzdx, self.col) };
+            }
+            l.x = l.x.wrapping_add(l.d);
+            r.x = r.x.wrapping_add(r.d);
+            z = z.wrapping_add(self.dzdy);
+            (cp, zp) = (cp.wrapping_add(w), zp.wrapping_add(w));
+        }
+    }
+}
+
+#[cfg(target_os = "espidf")]
+unsafe extern "C" {
+    /// Wie [`Prim::malen`], acht Punkte auf einmal
+    /// (firmware/komponenten/esp32os/glas.c). `p` zeigt auf ein [`Prim`]; C
+    /// liest es nur bis `col`.
+    fn esp32os_decken(z: *mut u16, c: *mut u16, p: *const core::ffi::c_void, breite: i32, y: i32, ende: i32, gezeichnet: &mut [u32; 2], halb: bool);
+}
+
+/// Darf der Renderer `esp32os_decken` benutzen?
+static VEKTOR: AtomicBool = AtomicBool::new(false);
+
+/// Beim Start: Zeichnen die Vektorbefehle Punkt für Punkt dasselbe, benutzt der
+/// Renderer sie ab jetzt. `false`: Sie rechnen anders und bleiben aus.
+#[cfg_attr(target_os = "espidf", optimize(size))]
+pub fn vektor_einsetzen() -> bool {
+    const W: usize = 48;
+    const H: usize = 8;
+    #[derive(Clone, Copy, PartialEq)]
+    #[repr(align(16))]
+    struct Feld([u16; W * H]);
+    let mut x = 0x1357_9BDFu32;
+    let mut zahl = |bis: u32| {
+        x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (x >> 8) % bis
+    };
+    let mut felder = [[Feld([0; W * H]); 2]; 2];
+    let mut prim = Vec::new();
+    let mut gleich = true;
+    for runde in 0..240 {
+        // Alle acht Runden ein neuer Hintergrund; jedes Dreieck kommt zweimal
+        // (gleiche Tiefe, andere Farbe und Art).
+        if runde % 8 == 0 {
+            for i in 0..W * H {
+                let (z, c) = (zahl(0x4000) as u16, zahl(0x1_0000) as u16);
+                for f in &mut felder {
+                    (f[0].0[i], f[1].0[i]) = (z, c);
                 }
             }
-            x_long = x_long.wrapping_add(self.d_long);
-            x_short = x_short.wrapping_add(d_short);
         }
-        *rows += nr;
-        *px += np;
-        x_long
+        if runde % 2 == 0 {
+            let mut ecke = || Sv { x: zahl(96) as f32 - 24.0, y: zahl(80) as f32 * 0.25 - 6.0, z: zahl(0x4000) as f32 / 65536.0 };
+            let [a, b, c] = [ecke(), ecke(), ecke()];
+            let flaeche = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+            let f = Flaeche { ecken: [a, b, c, a], viereck: false, flaeche, mode: DrawMode::Opaque, col: 0 };
+            prim.clear();
+            Prim::setup(W as i32, H as i32, &f, &mut prim);
+        }
+        let Some(p) = prim.first_mut() else { continue };
+        p.mode = if zahl(3) == 0 { DrawMode::Blend50 } else { DrawMode::Opaque };
+        p.col = zahl(0x1_0000) as u16;
+        let mut zaehler = [(0, 0); 2];
+        for (an, f) in felder.iter_mut().enumerate() {
+            VEKTOR.store(an == 1, Relaxed);
+            let [z, c] = f;
+            let mut st = Stats::default();
+            p.raster(&mut Target::new(&mut c.0, &mut z.0, W, H), (0, H as i32), &mut st);
+            zaehler[an] = (st.rows, st.px);
+        }
+        gleich &= felder[0] == felder[1] && zaehler[0] == zaehler[1];
     }
+    VEKTOR.store(gleich, Relaxed);
+    gleich
 }
 
 /// Ein Zeilenstück aus `n` Pixeln ab `cp`/`zp`: Tiefe `zz` (16.16, steigt je
-/// Pixel um `dz`) gegen den Tiefenpuffer prüfen, dann je nach Art `M` Farbe
-/// und Tiefe schreiben (opak), abdunkeln (Schatten) oder mischen.
+/// Pixel um `dz`) gegen den Tiefenpuffer prüfen, dann Farbe und
+/// Tiefe schreiben oder die Farbe zur `HALB` mischen.
 ///
 /// # Safety
 /// `cp` und `zp` müssen für `n` Pixel gültig sein.
 #[inline(always)]
 #[allow(unused_assignments)]
-unsafe fn span<const M: u8>(cp: *mut u16, zp: *mut u16, n: usize, mut zz: u32, dz: u32, col: u16) {
+unsafe fn span<const HALB: bool>(cp: *mut u16, zp: *mut u16, n: usize, mut zz: u32, dz: u32, col: u16) {
     let mut i = 0;
     macro_rules! px {
         ($k:expr) => {{
             let d = (zz >> 16) as u16;
             let (c, z) = (cp.add(i + $k), zp.add(i + $k));
             if d > *z {
-                match M {
-                    0 => {
-                        *z = d;
-                        *c = col;
-                    }
-                    _ => *c = gfx::avg(*c, col),
+                if HALB {
+                    *c = gfx::avg(*c, col);
+                } else {
+                    *z = d;
+                    *c = col;
                 }
             }
             zz = zz.wrapping_add(dz);
@@ -1175,16 +1337,6 @@ unsafe fn span<const M: u8>(cp: *mut u16, zp: *mut u16, n: usize, mut zz: u32, d
             px!(0);
             i += 1;
         }
-    }
-}
-
-/// Rastert ein Dreieck in die Zeilen `band` (Top-Left-Füllregel, Pixel-
-/// zentren bei .5, Kanten als 16.16-Fixpunkt ab dem oberen Endpunkt).
-/// `band` muss innerhalb der Zeilen von `t` liegen.
-fn fill_triangle(t: &mut Target, band: (i32, i32), v0: Sv, v1: Sv, v2: Sv, mode: DrawMode, col: u16) -> bool {
-    match Prim::setup(t.w as i32, t.h as i32, v0, v1, v2, mode, col) {
-        Some(p) => p.raster(t, band, &mut Stats::default()),
-        None => false,
     }
 }
 
@@ -1253,7 +1405,7 @@ mod tests {
                     unsafe {
                         let cp = (cw.as_mut_ptr() as *mut u16).add(off);
                         let zp = (zw.as_mut_ptr() as *mut u16).add(off);
-                        span::<0>(cp, zp, n, zz, dz, col);
+                        span::<false>(cp, zp, n, zz, dz, col);
                         let c1 = core::slice::from_raw_parts(cw.as_ptr() as *const u16, 32);
                         let z1 = core::slice::from_raw_parts(zw.as_ptr() as *const u16, 32);
                         assert_eq!(c1, &cr[..], "Farbe n={n} off={off}");
@@ -1261,6 +1413,75 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Die Startprüfung der Vektorbefehle hält der einfache Weg selbst aus.
+    #[test]
+    fn startpruefung_geht_auf() {
+        assert!(vektor_einsetzen());
+    }
+
+    /// Ein Viereck bedeckt dieselben Punkte mit derselben Tiefe wie seine zwei
+    /// Dreiecke; unebene lehnt `setup` ab.
+    #[test]
+    fn viereck_wie_zwei_dreiecke() {
+        let mut seed = 7u32;
+        let mut zahl = |bis: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) % bis) as f32
+        };
+        let mut gezeichnet = 0;
+        for _ in 0..400 {
+            // Parallelogramm in einer Ebene: konvex, Umlauf beliebig
+            let (a, u, v) = (
+                Sv { x: zahl(300) - 20.0, y: zahl(200) - 20.0, z: 0.2 },
+                Sv { x: zahl(120) - 60.0, y: zahl(120) - 60.0, z: zahl(100) * 1e-4 },
+                Sv { x: zahl(120) - 60.0, y: zahl(120) - 60.0, z: zahl(100) * 1e-4 },
+            );
+            let plus = |a: Sv, b: Sv| Sv { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z };
+            let e = [a, plus(a, u), plus(plus(a, u), v), plus(a, v)];
+            let flaeche = u.x * v.y - u.y * v.x;
+            let bild = |stuecke: &[Flaeche]| {
+                let (mut c, mut d) = (vec![0u16; gfx::W * gfx::H], vec![0u16; gfx::W * gfx::H]);
+                let mut p = Vec::new();
+                assert!(stuecke.iter().all(|f| Prim::setup(gfx::W as i32, gfx::H as i32, f, &mut p)));
+                let mut t = target(&mut c, &mut d);
+                for p in &p {
+                    p.raster(&mut t, (0, gfx::H as i32), &mut Stats::default());
+                }
+                (c, d)
+            };
+            let f = |ecken, viereck| Flaeche { ecken, viereck, flaeche, mode: DrawMode::Opaque, col: 0xFFFF };
+            let ganz = bild(&[f(e, true)]);
+            let halb = bild(&[f([e[0], e[1], e[2], e[0]], false), f([e[0], e[2], e[3], e[0]], false)]);
+            assert!(ganz.0 == halb.0, "gleiche Punkte: {e:?}");
+            assert!(ganz.1.iter().zip(&halb.1).all(|(a, b)| a.abs_diff(*b) <= 1), "gleiche Tiefe: {e:?}");
+            gezeichnet += ganz.0.iter().filter(|&&c| c != 0).count();
+            if flaeche.abs() > 100.0 {
+                let mut schief = e;
+                schief[3].z += 0.01;
+                assert!(!Prim::setup(gfx::W as i32, gfx::H as i32, &f(schief, true), &mut Vec::new()) || ganz.0.iter().all(|&c| c == 0));
+            }
+        }
+        assert!(gezeichnet > 100_000, "{gezeichnet}");
+    }
+
+    #[test]
+    fn ordnen_wie_die_bibliothek() {
+        let mut seed = 3u32;
+        for n in (0..40).chain([135, 700]) {
+            let mut v: Vec<Entry> = (0..n)
+                .map(|item| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    // (oft gleich tief, auch hinter der Kamera)
+                    Entry { depth: (seed >> 26) as f32 * 0.5 - 4.0, item, y0: 0, y1: 1 }
+                })
+                .collect();
+            let mut soll = v.clone();
+            soll.sort_by(|a, b| a.depth.total_cmp(&b.depth));
+            ordnen(&mut v);
+            assert!(v.iter().map(|e| e.item).eq(soll.iter().map(|e| e.item)), "{n}");
         }
     }
 
@@ -1317,8 +1538,13 @@ mod tests {
         let p = |x, y| Sv { x, y, z: 0.5 };
         let (a, b, cc, dd) = (p(10.3, 10.7), p(200.1, 15.2), p(190.6, 140.9), p(20.2, 130.4));
         let band = (0, gfx::H as i32);
-        fill_triangle(&mut t, band, a, b, cc, DrawMode::Blend50, gfx::rgb(255, 255, 255));
-        fill_triangle(&mut t, band, a, cc, dd, DrawMode::Blend50, gfx::rgb(255, 255, 255));
+        for [a, b, c] in [[a, b, cc], [a, cc, dd]] {
+            let flaeche = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+            let f = Flaeche { ecken: [a, b, c, a], viereck: false, flaeche, mode: DrawMode::Blend50, col: gfx::rgb(255, 255, 255) };
+            let mut p = Vec::new();
+            assert!(Prim::setup(gfx::W as i32, gfx::H as i32, &f, &mut p));
+            assert!(p[0].raster(&mut t, band, &mut Stats::default()));
+        }
         // Doppelt gezeichnet → heller als eine Mischung mit Schwarz.
         let once = gfx::avg(0, gfx::rgb(255, 255, 255));
         assert!(c.iter().all(|&px| px == 0 || px == once));

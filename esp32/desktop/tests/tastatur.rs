@@ -10,6 +10,8 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+mod massstab;
+
 #[global_allocator]
 static A: KernAlloc = KernAlloc;
 
@@ -46,9 +48,9 @@ fn editor() {
 }
 
 static P: &[ProgrammEintrag] = &[
-    ProgrammEintrag { name: "editor", heap_kb: 256, stapel_kb: 128, start: editor },
-    ProgrammEintrag { name: "@tastatur", heap_kb: 512, stapel_kb: 128, start: desktop::tastatur::dienst },
-    ProgrammEintrag { name: "@taskbar", heap_kb: 512, stapel_kb: 128, start: desktop::leiste::taskbar },
+    ProgrammEintrag { name: "editor", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: editor },
+    ProgrammEintrag { name: "@tastatur", heap_kb: 512, bild_kb: 0, stapel_kb: 128, start: desktop::tastatur::dienst },
+    ProgrammEintrag { name: "@taskbar", heap_kb: 512, bild_kb: 0, stapel_kb: 128, start: desktop::leiste::taskbar },
 ];
 
 fn fnv(px: &[u32]) -> u64 {
@@ -70,6 +72,10 @@ fn bild(name: &str) {
         if gleich {
             break;
         }
+    }
+    // (Erwartungsbilder gibt es nur im Massstab 1)
+    if !kern::mass::display().eins() {
+        return;
     }
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
     std::fs::create_dir_all(&dir).unwrap();
@@ -117,6 +123,7 @@ fn bis(mut f: impl FnMut() -> bool, was: &str) {
 #[test]
 fn bildschirmtastatur_tippt_umlaute_und_sonderzeichen() {
     kern::init(&kern::PC, P);
+    massstab::setzen();
     kern::fenster::bildschirm(640, 360);
     kern::skin::anwenden(kern::skin::STANDARD, 2).unwrap();
     for p in ["@taskbar", "@tastatur", "editor"] {

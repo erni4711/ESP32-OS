@@ -90,7 +90,7 @@ fn main() {
     let cam = Camera::default();
     let env = Environment::default();
     for (name, dist, spread) in
-        [("nah (groß)", 6.0f32, 6.0f32), ("fern (klein)", 40.0, 30.0), ("hinter Kamera", -60.0, 6.0)]
+        [("nah (gross)", 6.0f32, 6.0f32), ("fern (klein)", 40.0, 30.0), ("hinter Kamera", -60.0, 6.0)]
     {
         let (store, list) = cubes(2000, dist, spread);
         let t = best_of(10, 5, || {

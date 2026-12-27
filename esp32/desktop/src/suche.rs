@@ -9,6 +9,7 @@
 //! zwei Buchstaben auch Notizen (samt Text), Termine und Dateien
 //! ([`crate::fundus`]; nicht im Stil „KolibriOS“).
 
+use kern::ordnen::Ordnen;
 use crate::fundus::{Ding, Fundus};
 use crate::shell::{Anwendung, anwendungen};
 use crate::ui::{self, Art, Lage, Schrift, Zeichen};
@@ -18,7 +19,9 @@ use kolibri::boxlib::{ED_HOCH, EditBox, edit_box_draw, edit_box_key, edit_box_mo
 
 /// Höhe des Suchfensters: füllt den Platz über der Bildschirmtastatur (sie
 /// sitzt solange ganz unten: 360 − 234).
-pub const HOEHE: i32 = 360 - crate::tastatur::HOEHE;
+pub fn feld_hoehe() -> i32 {
+    kern::fenster::hoehe() - crate::tastatur::HOEHE
+}
 const K_ZU: u32 = 2;
 /// Treffer: 100 + Index.
 pub const TREFFER: u32 = 100;
@@ -30,7 +33,7 @@ pub fn treffer_lage(i: usize, breite: i32) -> Lage {
         return crate::alt::treffer_lage(i, breite);
     }
     let w = (breite - 16) / MAX as i32;
-    (8 + i as i32 * w, 50, w, HOEHE - 54)
+    (8 + i as i32 * w, 50, w, feld_hoehe() - 54)
 }
 
 /// Was die Suche findet.
@@ -54,22 +57,81 @@ impl Fund {
             Fund::Ding(d) => format!("#{}", d.name),
         }
     }
-    fn starten(&self) {
+    /// (`q`: was gesucht war)
+    fn starten(&self, q: &str) {
         match self {
-            Fund::Programm(a) => crate::shell::starten(a.programm),
+            Fund::Programm(a) => {
+                if a.programm == "uhr" {
+                    crate::uhr::gesucht(q);
+                }
+                crate::shell::starten(a.programm)
+            }
             Fund::Seite(i) => {
                 let _ = crate::einstellungen::oeffnen(crate::einstellungen::SEITEN[*i].1);
             }
             Fund::Zahl(z) => {
                 sys::ablage_text_setzen(z);
+                crate::notify::erledigt(&format!("{} {z}", t("Copied:", "Kopiert:")), "");
             }
             Fund::Ding(d) => d.oeffnen(),
         }
     }
 }
 
+/// Was im Startmenü unter „System“ steht.
+const BEFEHLE: [Anwendung; 5] = [
+    Anwendung { programm: "taskmanager", titel: "Task manager", titel_de: "Task-Manager", symbol: 57, auf_desktop: false },
+    Anwendung { programm: "@screenshot", titel: "Screenshot", titel_de: "Bildschirmfoto", symbol: 70, auf_desktop: false },
+    Anwendung { programm: "@sperren", titel: "Lock", titel_de: "Sperren", symbol: 132, auf_desktop: false },
+    Anwendung { programm: "@ruhe", titel: "Sleep", titel_de: "Ruhezustand", symbol: 76, auf_desktop: false },
+    Anwendung { programm: "@neustart", titel: "Restart", titel_de: "Neustart", symbol: 12, auf_desktop: false },
+];
+
+/// Wonach man sonst noch sucht (Wortanfang, ab drei Buchstaben), je Seite der
+/// Einstellungen.
+const WORTE: [(&str, &str); 10] = [
+    ("wifi", "wifi internet network netzwerk router passwort password"),
+    ("style", "stil style farbe color akzent accent animationen wallpaper background hintergrund widgets icons symbole theme design dark dunkel light"),
+    ("display", "brightness helligkeit screen bildschirm drehen rotate"),
+    ("sound", "volume lautstärke lautstaerke klingelton ringtone stumm mute mitteilungen notifications"),
+    ("power", "pin screensaver bildschirmschoner always-on"),
+    ("battery", "batterie"),
+    ("touch", "keyboard tastatur touchpad"),
+    ("storage", "backup sicherung sd-karte sd-card"),
+    ("system", "version reset factory zurücksetzen werkszustand"),
+    ("time", "zeitzone timezone uhrzeit clock"),
+];
+
+/// Wie man ein Programm sonst noch nennt (Wortanfang, ab drei Buchstaben).
+const NAMEN: [(&str, &str); 19] = [
+    ("@ruhe", "ausschalten herunterfahren shutdown"),
+    ("info", "anleitung manual hilfe help about"),
+    ("uhr", "wecker alarm timer stoppuhr stopwatch countdown weltzeit"),
+    ("bildbetrachter", "fotos photos galerie gallery album kamera"),
+    ("rechner", "taschenrechner prozent"),
+    ("umrechner", "einheiten währung currency waehrung"),
+    ("browser", "internet webseite website surfen"),
+    ("dateimanager", "ordner folders papierkorb trash recycle explorer"),
+    ("kalender", "termine erinnerung appointments events reminder"),
+    ("notizen", "memo zettel text"),
+    ("malen", "zeichnen zeichnung drawing sketch"),
+    ("wetter", "regen temperatur vorhersage forecast rain"),
+    ("musik", "lieder songs mp3 player audio"),
+    ("radio", "sender stations"),
+    ("rss", "nachrichten news zeitung"),
+    ("solitaer", "karten cards patience klondike"),
+    ("paare", "memory"),
+    ("vier", "connect"),
+    ("taskmanager", "prozesse processes auslastung"),
+];
+
 fn klein(s: &str) -> String {
     s.to_lowercase()
+}
+
+/// Meint `q` den Eintrag `was` einer der Wortlisten?
+fn gemeint(worte: &[(&str, &str)], was: &str, q: &str) -> bool {
+    q.chars().count() >= 3 && worte.iter().any(|w| w.0 == was && w.1.split(' ').any(|w| w.starts_with(q)))
 }
 
 /// Rang eines Namens für die Suche (`None` = passt nicht): 0 Anfang,
@@ -80,7 +142,8 @@ pub(crate) fn rang(name: &str, q: &str) -> Option<u8> {
         Some(0)
     } else if n.split([' ', '-', '_']).any(|w| w.starts_with(q)) {
         Some(1)
-    } else if n.contains(q) {
+    } else if n.contains(q) || n.replace('-', "").contains(q) {
+        // (den Bindestrich in „Wi-Fi“ tippt kaum jemand)
         Some(2)
     } else {
         None
@@ -104,14 +167,16 @@ pub fn treffer(eingabe: &str, alle: &[Anwendung], zuletzt: &[String]) -> Vec<Anw
         v.truncate(MAX);
         return v;
     }
+    let befehle = BEFEHLE.iter().filter(|_| q.chars().count() >= 2);
     let mut v: Vec<(u8, Anwendung)> = alle
         .iter()
+        .chain(befehle)
         .filter_map(|a| {
-            let r = [rang(a.name(), &q), rang(a.titel, &q), rang(a.titel_de, &q), rang(a.programm, &q).map(|r| r + 3)].into_iter().flatten().min()?;
+            let r = [rang(a.name(), &q), rang(a.titel, &q), rang(a.titel_de, &q), rang(a.programm, &q).map(|r| r + 3), gemeint(&NAMEN, a.programm, &q).then_some(1)].into_iter().flatten().min()?;
             Some((r, *a))
         })
         .collect();
-    v.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| klein(a.1.name()).cmp(&klein(b.1.name()))));
+    v.ordnen_nach(|a, b| a.0.cmp(&b.0).then_with(|| klein(a.1.name()).cmp(&klein(b.1.name()))));
     v.into_iter().take(MAX).map(|(_, a)| a).collect()
 }
 
@@ -123,7 +188,7 @@ fn funde(eingabe: &str, alle: &[Anwendung], zuletzt: &[String], dinge: &[Ding]) 
     let q = klein(eingabe.trim());
     if q.chars().count() >= 2 {
         for (i, s) in crate::einstellungen::SEITEN.iter().enumerate().skip(1) {
-            if [rang(s.2, &q), rang(s.3, &q)].into_iter().flatten().any(|r| r < 2) {
+            if [rang(s.2, &q), rang(s.3, &q)].into_iter().flatten().any(|r| r < 2) || gemeint(&WORTE, s.1, &q) {
                 v.push(Fund::Seite(i));
             }
         }
@@ -191,7 +256,7 @@ pub fn rechnen(s: &str) -> Option<f64> {
                     while self.naechstes().is_some_and(|c| c.is_ascii_digit() || c == '.') {
                         self.i += 1;
                     }
-                    self.z[a..self.i].iter().collect::<String>().parse().ok()
+                    kern::zahl::lesen(&self.z[a..self.i].iter().collect::<String>())
                 }
             }
         }
@@ -231,7 +296,7 @@ fn liste_zeichnen(liste: &[Fund], bw: i32) {
         return alte_liste(liste, bw);
     }
     let f = ui::farben();
-    ui::grund((0, 48, bw, HOEHE - 48));
+    ui::grund((0, 48, bw, feld_hoehe() - 48));
     if liste.is_empty() {
         ui::mitte(0, 84, bw, Schrift::Text, t("Nothing found", "Nichts gefunden"), f.text2);
     }
@@ -277,7 +342,10 @@ fn liste_zeichnen(liste: &[Fund], bw: i32) {
                     if let Ok(tag) = d.pfad.parse::<i64>() {
                         // Termin: der Tag, wie auf einem Kalenderblatt
                         let (_, monat, tag) = kern::zeit::datum_aus_tagen(tag);
-                        ui::z_mitte(z, cx - 20, y + 24, 40, Schrift::KleinFett, &format!("{tag}.{monat}."), kern::thema::akzent_text());
+                        let (en, de) = crate::kalender::MONATE[monat as usize - 1];
+                        let kurz: String = t(en, de).chars().take(3).collect();
+                        ui::z_mitte(z, cx - 20, y + 14, 40, Schrift::Klein, &kurz, kern::thema::akzent_text());
+                        ui::z_mitte(z, cx - 20, y + 31, 40, Schrift::TextFett, &tag.to_string(), f.text);
                     } else {
                         ui::z_zeichen(z, cx, y + 24, 24, was, kern::thema::akzent_text());
                     }
@@ -285,14 +353,14 @@ fn liste_zeichnen(liste: &[Fund], bw: i32) {
                 });
             }
         }
-        ui::ziel(TREFFER + i as u32, (x + 1, y, w - 2, HOEHE - y - 2));
+        ui::ziel(TREFFER + i as u32, (x + 1, y, w - 2, feld_hoehe() - y - 2));
     }
     ZULETZT.setzen(&liste.iter().map(Fund::schluessel).collect::<Vec<_>>().join(","));
 }
 
 /// Reihe der Treffer im Stil „KolibriOS“: Knöpfe mit Symbol und Name.
 fn alte_liste(liste: &[Fund], bw: i32) {
-    let grund = |z: &mut kern::grafik::Zeichner<'_>| ui::alt_rechteck(z, (0, 39, bw, crate::alt::SUCHE_H - 40), 0xF4F4F4);
+    let grund = |z: &mut kern::grafik::Zeichner<'_>| ui::alt_rechteck(z, (0, 39, bw, crate::alt::suche_h() - 40), 0xF4F4F4);
     sys::malen(grund);
     if liste.is_empty() {
         ui::text(12, 58, bw - 24, Schrift::Text, t("Nothing found", "Nichts gefunden"), kern::thema::alt(0x606060));
@@ -319,20 +387,21 @@ fn einrichten(feld: &mut EditBox, bw: i32) -> i32 {
     let f = ui::farben();
     let alt = kern::thema::oldschool();
     let rand = if alt { (0x3A7AC0, 0x8A8A8A) } else { (f.flaeche, f.flaeche) };
-    (feld.left, feld.top, feld.width) = if alt { (8, 8, (bw - 140) as u32) } else { (30, 5, (bw - 154) as u32) };
+    // (neu: zwischen den runden Enden der Pille)
+    (feld.left, feld.top, feld.width) = if alt { (8, 8, (bw - 140) as u32) } else { (36, 5, (bw - 172) as u32) };
     // hohes Feld mit der glatten Schrift
     feld.flags = feld.flags & !ED_HOCH | if alt { 0 } else { ED_HOCH };
     (feld.color, feld.text_color) = (f.flaeche, 0x3000_0000 | f.text);
     feld.shift_color = kern::thema::misch(f.flaeche, kern::thema::akzent(), 90);
     (feld.focus_border_color, feld.blur_border_color) = rand;
-    if alt { crate::alt::SUCHE_H } else { HOEHE }
+    if alt { crate::alt::suche_h() } else { feld_hoehe() }
 }
 
 /// Im leeren Feld: was sich finden lässt.
 fn platzhalter(feld: &EditBox) {
     if feld.size == 0 && !kern::thema::oldschool() {
         let text = t("Programs, notes, appointments, files", "Programme, Notizen, Termine, Dateien");
-        ui::text(feld.left as i32 + 17, feld.top as i32 + 20, feld.width as i32 - 30, Schrift::Text, text, ui::farben().text3);
+        ui::text(feld.left as i32 + 17, feld.top as i32 + 20, feld.width as i32 - 30, Schrift::Text, text, ui::farben().text2);
     }
 }
 
@@ -366,6 +435,7 @@ pub fn programm() {
         char_width: 0,
     };
     sys::maske(0x27);
+    sys::startet_programme();
     // eigene Farben für das Eingabefeld (schon passend zum Design)
     sys::hell_bleiben();
     let mut liste: Vec<Fund> = Vec::new();
@@ -373,7 +443,19 @@ pub fn programm() {
     let mut zuletzt_gezeichnet: Option<String> = None;
     let mut hoehe = einrichten(&mut feld, bw);
     let mut fundus = (!kern::thema::oldschool()).then(Fundus::laden);
+    let (eigen, mut war_vorn) = (kern::eigene_tid(), false);
     loop {
+        // Wie das Startmenü: Kommt etwas anderes nach vorn oder tippt jemand
+        // daneben (ohne Tastatur liegt dort der Desktop), geht sie zu
+        if !kern::thema::oldschool() {
+            let vorn = eigen.is_some_and(|t| sys::system(21, t) == sys::system(7, 0));
+            let daneben = sys::maus(3) & 3 << 8 != 0 && (sys::maus(0) & 0xFFFF) as i32 >= hoehe;
+            if war_vorn && (daneben || !vorn && sys::fenster_liste().iter().any(|f| f.aktiv)) {
+                sys::textfeld_fokus(false);
+                return;
+            }
+            war_vorn |= vorn;
+        }
         let jetzt = eingabe(&feld, &puffer);
         // (nicht unter dem Finger: Der Tipp träfe einen anderen Treffer)
         let mehr = sys::maus(2) == 0 && fundus.as_mut().is_some_and(Fundus::abholen);
@@ -395,9 +477,8 @@ pub fn programm() {
                 zuletzt_gezeichnet = Some(jetzt.clone());
             }
         }
-        // (solange der Fundus noch liest: nachsehen, ob er fertig ist)
-        let e = if fundus.as_ref().is_some_and(Fundus::laedt) { sys::warte_ereignis_max(10) } else { sys::warte_ereignis() };
-        match e {
+        // (hin und wieder nachsehen, auch ob der Fundus fertig gelesen ist)
+        match sys::warte_ereignis_max(10) {
             1 => {
                 let f = ui::farben();
                 let h = einrichten(&mut feld, bw);
@@ -413,15 +494,25 @@ pub fn programm() {
                 if kern::thema::oldschool() {
                     crate::alt::suche_grund(K_ZU, bw);
                 } else {
-                    ui::grund((0, 0, bw, HOEHE));
+                    ui::grund((0, 0, bw, feld_hoehe()));
                     sys::malen(|z| {
-                        ui::z_schleier(z, (8, 5, bw - 124, 40), 12, (f.flaeche, 256));
-                        ui::z_zeichen(z, 24, 25, 16, Zeichen::Suche, f.text2);
+                        // Pille und Lupe wie im Startmenü
+                        // (mit Rand: im Dunkeln und in „Schlicht“ ist das Feld
+                        // fast so hell wie der Grund)
+                        ui::z_schleier(z, (7, 4, bw - 122, 42), 21, f.fuellung);
+                        ui::z_schleier(z, (8, 5, bw - 124, 40), 20, (f.flaeche, 256));
+                        ui::z_zeichen(z, 30, 25, 20, Zeichen::Suche, f.text2);
                     });
                     ui::knopf(K_ZU, (bw - 108, 5, 100, 40), Art::Normal, t("Close", "Schliessen"));
                 }
                 edit_box_draw(&mut feld);
                 platzhalter(&feld);
+                if zuletzt_gezeichnet.is_none() && !kern::thema::oldschool() {
+                    // Beim Öffnen gleich zeigen: Die Glassymbole der Treffer
+                    // brauchen am Waveshare noch 150 ms
+                    sys::neuzeichnen(2);
+                    sys::neuzeichnen(3);
+                }
                 liste_zeichnen(&liste, bw);
                 sys::neuzeichnen(2);
                 zuletzt_gezeichnet = Some(jetzt);
@@ -433,7 +524,7 @@ pub fn programm() {
                     if let Some(a) = liste.first() {
                         sys::textfeld_fokus(false);
                         sys::debug_text(&format!("Suche: {} startet (Eingabe)", a.schluessel()));
-                        a.starten();
+                        a.starten(&jetzt);
                         return;
                     }
                 } else if k & 0xFF != 3 && (k >> 8 & 0xFF) == 27 {
@@ -452,7 +543,7 @@ pub fn programm() {
                     if let Some(a) = liste.get((id - TREFFER) as usize) {
                         sys::textfeld_fokus(false);
                         sys::debug_text(&format!("Suche: {} startet", a.schluessel()));
-                        a.starten();
+                        a.starten(&jetzt);
                         return;
                     }
                 }
@@ -480,6 +571,7 @@ mod tests {
             a("zahlenschieber", "Number Slide", "Zahlenschieber", false),
             a("uhr", "Clock", "Uhr", true),
             a("umrechner", "Unit converter", "Umrechner", false),
+            a("dateiserver", "Wi-Fi files", "WLAN-Dateien", false),
         ];
         let p = |v: Vec<Anwendung>| v.iter().map(|a| a.programm).collect::<Vec<_>>();
         // Anfang vor Teil: „ca“ → Calculator, Calendar (Anfang)
@@ -497,6 +589,17 @@ mod tests {
         assert_eq!(s("speicher"), [":storage"]);
         assert_eq!(s("disp"), [":display"]);
         assert_eq!(s("2*21"), ["=42"]);
+        // … und was darin steht
+        assert_eq!([s("hellig"), s("hintergr"), s("pin"), s("lautst")], [[":display"], [":style"], [":power"], [":sound"]]);
+        // … und wie ein Programm sonst noch heisst (ab drei Buchstaben)
+        assert_eq!([s("wecker"), s("stopp"), s("taschenr"), s("termi")], [["uhr"], ["uhr"], ["rechner"], ["kalender"]]);
+        assert!(s("we").is_empty());
+        // Der Stil heisst „Personalisieren“, ganz aus geht das Gerät nicht
+        assert_eq!([s("stil"), s("farbe"), s("batterie"), s("drehen"), s("ausschalten")], [[":style"], [":style"], [":battery"], [":display"], ["@ruhe"]]);
+        // „Wi-Fi“ ohne Bindestrich
+        assert_eq!([s("wifi"), s("wlan")], [["dateiserver", ":wifi"]; 2]);
+        assert_eq!([s("task"), s("prozess")], [["taskmanager"]; 2]);
+        assert_eq!([s("neust"), s("sperr")], [vec!["@neustart"], vec!["@sperren", ":power"]]);
     }
 
     #[test]

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Build and flash ESP32-OS on macOS/Linux.
-# (Windows, Waveshare only: bauen_flashen.ps1.)
+# (Windows, all boards: bauen_flashen.ps1.)
 #
 #   ./build_flash.sh --board guition                             # build all three programs
 #   ./build_flash.sh --board guition --port /dev/cu.usbmodem101  # build, then flash
 #
-#   ./build_flash.sh --board guition --release 1.0.4             # release files, no flashing
+#   ./build_flash.sh --board guition --release <version>         # release files, no flashing
+#   (<version> must match VERSION in ../desktop/src/shell.rs)
 #
 # --release builds without local paths, refuses development switches and
 # checks the images (werkzeuge/guition_release.py); they go to
@@ -29,13 +30,16 @@ while [ $# -gt 0 ]; do
 done
 
 # no default: flashing the other board's image would leave it dark
+# mass: device pixels per logical pixel, in quarters (kern/src/mass.rs, as in
+# bauen_flashen.ps1); without it the desktop is drawn small and enlarged, and
+# the icons of every scale make the image too large for its slot
 case "$board" in
     guition)
-        flash=16mb table=partitions_guition.csv doom_at=0xBC0000 quake_at=0xD80000
+        flash=16mb table=partitions_guition.csv doom_at=0xBC0000 quake_at=0xD80000 mass=5
         defaults="sdkconfig.defaults;sdkconfig.defaults.rev1_3;sdkconfig.defaults.guition"
         board_feature=guition ;;
     waveshare)
-        flash=32mb table=partitions.csv doom_at=0xC00000 quake_at=0xE00000
+        flash=32mb table=partitions.csv doom_at=0xC00000 quake_at=0xE00000 mass=8
         defaults="sdkconfig.defaults;sdkconfig.defaults.rev1_3"
         board_feature="" ;;
     *) echo "--board guition or --board waveshare is required" >&2; exit 2 ;;
@@ -62,6 +66,7 @@ if [ -n "$release" ]; then
     export ESP32OS_HIDE_HOME="$HOME" # C code: komponenten/esp32os/project_include.cmake
     remap=(--config "target.riscv32imafc-esp-espidf.rustflags=['--remap-path-prefix=$HOME=~']")
 fi
+export ESP32OS_MASS="$mass" # after the check above, which refuses ESP32OS_*
 ns_root="$HOME/.cache/esp32os/ns"
 export ESP32OS_EC="${ESP32OS_EC:-$HOME/.cache/esp32os/ec}"
 export NETSURF_QUELLEN="$ns_root/3.11"
@@ -79,10 +84,13 @@ python3 ../netsurf/werkzeuge/quellen_holen.py
 mkdir -p "$target/abbilder"
 for program in esp32os:"" doomapp:doom quakeapp:quake; do
     name="${program%%:*}" feature="${program#*:}"
+    slot="$name"; [ "$name" != esp32os ] || slot=esp32os_a
     features="$board_feature${board_feature:+${feature:+,}}$feature"
     CARGO_TARGET_DIR="$target" cargo build --release --bin pudding-p4 ${remap[@]+"${remap[@]}"} ${features:+--features "$features"}
     cp "$target/riscv32imafc-esp-espidf/release/pudding-p4" "$target/abbilder/$name.elf"
-    espflash save-image --chip esp32p4 --flash-size "$flash" "$target/abbilder/$name.elf" "$target/abbilder/$name.bin"
+    # with the partition table espflash refuses an image that does not fit
+    espflash save-image --chip esp32p4 --flash-freq 80mhz --flash-size "$flash" \
+        --partition-table "$table" --target-app-partition "$slot" "$target/abbilder/$name.elf" "$target/abbilder/$name.bin"
 done
 
 # Bootloader built by ESP-IDF (with rollback support)
@@ -92,7 +100,7 @@ if [ -n "$release" ]; then
 fi
 [ -n "$port" ] || exit 0
 # Erasing otadata makes the board start in esp32os_a.
-espflash flash --port "$port" --baud 921600 --flash-size "$flash" --bootloader "$boot" \
+espflash flash --port "$port" --baud 921600 --flash-freq 80mhz --flash-size "$flash" --bootloader "$boot" \
     --partition-table "$table" --target-app-partition esp32os_a --erase-parts otadata \
     --non-interactive "$target/abbilder/esp32os.elf"
 espflash write-bin --port "$port" --baud 921600 --non-interactive "$doom_at" "$target/abbilder/doomapp.bin"

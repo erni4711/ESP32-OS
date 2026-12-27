@@ -115,7 +115,7 @@ fn app() {
 }
 
 static PROGRAMS: &[ProgrammEintrag] = &[
-    ProgrammEintrag { name: "settings-test", heap_kb: 128, stapel_kb: 64, start: app },
+    ProgrammEintrag { name: "settings-test", heap_kb: 128, bild_kb: 0, stapel_kb: 64, start: app },
 ];
 
 #[test]
@@ -147,7 +147,7 @@ fn legacy_settings_are_accessed_through_owned_namespace() {
     desktop::konfig::hati_eapp_storage_registrieren().unwrap();
     desktop::konfig::native_device_registrieren();
     desktop::taskmanager::speicher_quelle_setzen(|| [(12 * 1024, 32 * 1024), (64 * 1024, 128 * 1024)]);
-    desktop::shell::haken_setzen(desktop::shell::Haken { neustart: reboot, spiel: game });
+    desktop::shell::haken_setzen(desktop::shell::Haken { neustart: reboot, werkszustand: || {}, spiel: game });
     let pid = kern::starte_name("settings-test").unwrap();
     let start = Instant::now();
     loop {

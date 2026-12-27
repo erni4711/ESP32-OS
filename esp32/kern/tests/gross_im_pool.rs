@@ -24,7 +24,7 @@ fn programm() {
     }
 }
 
-static PROGRAMME: &[ProgrammEintrag] = &[ProgrammEintrag { name: "probe", heap_kb: 128, stapel_kb: 48, start: programm }];
+static PROGRAMME: &[ProgrammEintrag] = &[ProgrammEintrag { name: "probe", heap_kb: 128, bild_kb: 0, stapel_kb: 48, start: programm }];
 
 fn im_system() -> usize {
     pool::stand().map_or(0, |s| s.2)

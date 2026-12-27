@@ -22,9 +22,9 @@ fn programm() {
 }
 
 static PROGRAMME: &[ProgrammEintrag] = &[
-    ProgrammEintrag { name: "klein", heap_kb: 512, stapel_kb: 48, start: programm },
-    ProgrammEintrag { name: "mittel", heap_kb: 3700, stapel_kb: 48, start: programm },
-    ProgrammEintrag { name: "gross", heap_kb: 7700, stapel_kb: 48, start: programm },
+    ProgrammEintrag { name: "klein", heap_kb: 512, bild_kb: 0, stapel_kb: 48, start: programm },
+    ProgrammEintrag { name: "mittel", heap_kb: 3700, bild_kb: 0, stapel_kb: 48, start: programm },
+    ProgrammEintrag { name: "gross", heap_kb: 7700, bild_kb: 0, stapel_kb: 48, start: programm },
 ];
 
 static BOARD: Plattform = Plattform {

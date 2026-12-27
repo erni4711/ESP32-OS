@@ -42,8 +42,11 @@ fn zeile(x: i32, y: i32, breite: i32, farbe: u32, text: &str) {
         sys::text((x as u32) << 16 | (y as u32 & 0xFFFF), 0xB000_0000 | farbe, text.as_bytes(), 0, 0);
         return;
     }
+    // (`malen` rechnet nicht um: im dunklen Design bliebe die Schrift schwarz)
+    let welt = sys::farbwelt();
     sys::malen(|z| {
-        let farbe = z.textfarbe(farbe, if breite > 0 { x + breite / 2 } else { x }, y + 8);
+        let grund = z.lesen(if breite > 0 { x + breite / 2 } else { x }, y + 8);
+        let farbe = kern::thema::textfarbe(farbe, grund, welt);
         if breite > 0 {
             crate::ui::z_mitte(z, x + 4, y + 8, breite - 8, crate::ui::Schrift::TextFett, text, farbe);
         } else {

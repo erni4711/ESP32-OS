@@ -33,7 +33,7 @@ fn sender() {
     }
 }
 
-static PROGRAMME: [ProgrammEintrag; 1] = [ProgrammEintrag { name: "sender", heap_kb: 512, stapel_kb: 64, start: sender }];
+static PROGRAMME: [ProgrammEintrag; 1] = [ProgrammEintrag { name: "sender", heap_kb: 512, bild_kb: 0, stapel_kb: 64, start: sender }];
 
 #[test]
 fn blockierendes_senden_laesst_sich_beenden() {

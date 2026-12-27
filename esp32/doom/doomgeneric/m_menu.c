@@ -33,6 +33,7 @@
 #include "i_system.h"
 #include "i_timer.h"
 #include "i_video.h"
+#include "m_config.h"
 #include "m_misc.h"
 #include "v_video.h"
 #include "w_wad.h"
@@ -2040,6 +2041,11 @@ void M_Drawer (void)
 //
 void M_ClearMenus (void)
 {
+    if (menuactive)
+    {
+        // Konsole: Lautstärke und Bildgrösse gleich merken
+        M_SaveDefaults();
+    }
     menuactive = 0;
     // if (!netgame && usergame && paused)
     //       sendpause = true;

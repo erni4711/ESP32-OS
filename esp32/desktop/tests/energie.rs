@@ -4,8 +4,9 @@
 //! Startmenü; Akkustand in der Taskleiste, sobald die Firmware ihn misst.
 //! Das Abschalten/Aufwachen selbst prüft der Board-Lauf.
 
-use core::sync::atomic::Ordering::Relaxed;
-use desktop::einstellungen::{AUS, JETZT_SPERREN, RUHE, SPERREN, Seite, seiten_knopf};
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use desktop::einstellungen::{AUS, JETZT_SPERREN, PIN, PIN_AENDERN, RUHE, SPERREN, Seite, WERKSZUSTAND, seiten_knopf};
+use desktop::sperre;
 use desktop::gesten::Gesten;
 use desktop::konfig;
 use kern::{KernAlloc, sys};
@@ -66,7 +67,7 @@ fn ini(w: &Path) -> String {
 
 #[test]
 fn energie_ruhezustand_akku() {
-    let wurzel = std::env::temp_dir().join("esp32os_p5_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_p5_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\n").unwrap();
@@ -130,6 +131,133 @@ fn energie_ruhezustand_akku() {
     let (x, y) = entsperren();
     f.tippen(x, y);
     bis(|| !gesperrt(), "wieder entsperrt");
+    // „Sperren nach 3 min“ gilt auch, wenn der Bildschirm früher ausgeht
+    sperre::schoner_meldung(true);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!gesperrt(), "dunkel, aber noch keine 3 min");
+    sperre::schoner_meldung(false);
+
+    // PIN auf dem Ziffernfeld: zu kurz, verschieden, dann gesetzt
+    let pin = |f: &mut Finger, ziffern: &[u32]| {
+        std::thread::sleep(Duration::from_millis(500));
+        for z in ziffern {
+            let (x, y) = sperre::knopf_mitte(sperre::ZIFFER + z);
+            f.tippen(x, y);
+        }
+        let (x, y) = sperre::knopf_mitte(sperre::OK);
+        f.tippen(x, y);
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    let gesetzt = |p: &str| sperre::PIN.load(Relaxed) == sperre::pin_pruefsumme(p);
+    let (x, y) = e(PIN);
+    f.tippen(x, y);
+    pin(&mut f, &[1, 2]);
+    foto("z_pin_zu_kurz");
+    pin(&mut f, &[1, 2, 3, 4]);
+    pin(&mut f, &[1, 2, 3, 5]);
+    foto("z_pin_verschieden");
+    pin(&mut f, &[1, 2, 3, 4]);
+    pin(&mut f, &[1, 2, 3, 4]);
+    bis(|| gesetzt("1234"), "PIN gesetzt");
+    foto("z_pin_gesetzt");
+    // auch mit den Tasten einer echten Tastatur: Esc bricht ab
+    let tasten = |s: &str| {
+        std::thread::sleep(Duration::from_millis(500));
+        s.bytes().for_each(|c| sys::eingabe::taste(u32::from(c) << 8));
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    let (x, y) = e(PIN_AENDERN);
+    f.tippen(x, y);
+    tasten("1234\r");
+    tasten("2468\r");
+    tasten("2468\r");
+    bis(|| gesetzt("2468"), "PIN mit Tasten geändert");
+    f.tippen(x, y);
+    tasten("2468\r");
+    tasten("1234\r");
+    tasten("\x1b");
+    assert!(gesetzt("2468"), "Esc bricht ab");
+    f.tippen(x, y);
+    for p in ["2468", "1234", "1234"] {
+        tasten(&format!("{p}\r"));
+    }
+    bis(|| gesetzt("1234"), "PIN wieder wie vorher");
+    // ändern und entfernen nur mit der jetzigen
+    let (x, y) = e(PIN_AENDERN);
+    f.tippen(x, y);
+    pin(&mut f, &[9, 9, 9, 9]);
+    assert!(gesetzt("1234"));
+    pin(&mut f, &[1, 2, 3, 4]);
+    pin(&mut f, &[5, 6, 7, 8]);
+    pin(&mut f, &[5, 6, 7, 8]);
+    bis(|| gesetzt("5678"), "PIN geändert");
+    let (x, y) = e(PIN);
+    f.tippen(x, y);
+    std::thread::sleep(Duration::from_millis(500));
+    let (x, y) = sperre::knopf_mitte(22);
+    f.tippen(x, y);
+    assert!(gesetzt("5678"), "abgebrochen: PIN bleibt");
+    let (x, y) = e(PIN);
+    f.tippen(x, y);
+    pin(&mut f, &[5, 6, 7, 8]);
+    bis(|| sperre::PIN.load(Relaxed) == 0, "PIN entfernt");
+
+    // Werkszustand: erst nach der Rückfrage
+    static WERK: AtomicU32 = AtomicU32::new(0);
+    desktop::shell::haken_setzen(desktop::shell::Haken { neustart: || {}, werkszustand: || _ = WERK.fetch_add(1, Relaxed), spiel: |_| {} });
+    let (x, y) = e(seiten_knopf(Seite::System));
+    f.tippen(x, y);
+    // (ans Ende der Seite wischen)
+    for i in 0..=12 {
+        f.g.schritt(f.t, [Some((420, 280 - 18 * i)), None]);
+        f.t += 20;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    f.g.schritt(f.t, [None, None]);
+    f.t += 700;
+    std::thread::sleep(Duration::from_millis(900));
+    foto("z_werkszustand");
+    for (taste, wie_oft) in [(3, 0), (2, 1)] {
+        let (x, y) = e(WERKSZUSTAND);
+        f.tippen(x, y);
+        std::thread::sleep(Duration::from_millis(500));
+        if taste == 2 {
+            foto("z_werkszustand_frage");
+        }
+        let (x, y) = e(taste);
+        f.tippen(x, y);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(WERK.load(Relaxed), wie_oft);
+    }
+    // Mit PIN kommt vor der Rückfrage das Ziffernfeld, in jedem Stil
+    assert!(konfig::pin_setzen(Some("1234")));
+    let gefragt = || sys::fenster_liste().iter().any(|f| f.titel == "Erase this device?");
+    for stil in kern::thema::REIHE {
+        kern::thema::STIL.store(stil, Relaxed);
+        sys::alle_neu_zeichnen();
+        std::thread::sleep(Duration::from_millis(500));
+        let (x, y) = e(WERKSZUSTAND);
+        f.tippen(x, y);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!gefragt(), "Stil {stil}: Rückfrage ohne PIN");
+        tasten("\x1b");
+        // (die Meldung vom letzten Mal ist weg, die Seite kürzer)
+        let (x, y) = e(WERKSZUSTAND);
+        f.tippen(x, y);
+        tasten("1234\r");
+        bis(gefragt, "Rückfrage nach der PIN");
+        // (so lange gilt ein Tipp noch der Taste davor)
+        std::thread::sleep(Duration::from_millis(500));
+        let (x, y) = e(2);
+        f.tippen(x, y);
+        bis(|| WERK.swap(1, Relaxed) == 2, "mit PIN gelöscht");
+    }
+    kern::thema::STIL.store(kern::thema::GLAS, Relaxed);
+    assert!(konfig::pin_setzen(None));
+    sys::alle_neu_zeichnen();
+    std::thread::sleep(Duration::from_millis(500));
+    let (x, y) = e(seiten_knopf(Seite::Energie));
+    f.tippen(x, y);
     // „Aus“: keine Sperre nach Zeit mehr
     let (x, y) = e(SPERREN);
     f.tippen(x, y);
@@ -179,6 +307,22 @@ fn energie_ruhezustand_akku() {
     // Taskleiste ohne die Uhr (rechte 60 px), sonst stört ein Minutenwechsel
     let leiste = |px: &[u32]| px[(360 - 48) * 640..].iter().enumerate().filter(|(i, _)| i % 640 < 580).map(|(_, p)| *p).collect::<Vec<_>>();
     assert_ne!(leiste(&ohne), leiste(&mit), "Akkuanzeige erscheint");
+    // unter 20 % und unter 10 % je eine Warnung, dazwischen keine
+    let warnungen = || desktop::notify::verlauf().iter().filter(|e| e.titel == "Battery low").count();
+    for (stand, soll) in [(21, 0), (19, 1), (12, 1), (20, 1), (9, 2), (30, 2), (15, 3)] {
+        d.akku(Some(stand));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(warnungen(), soll, "{stand} %");
+        if stand == 9 {
+            foto("z_akku_schwach");
+        }
+        // sie bleibt stehen, bis er geladen ist (sonst stünde „9 %“ noch da,
+        // wenn er voll ist, und beim nächsten Mal käme eine zweite dazu)
+        let steht = kern::liste().iter().any(|p| p.name == "@notify" && !p.endet);
+        assert!(steht || stand != 9, "Warnung bei 9 %");
+        assert!(!steht || stand != 30, "Warnung noch da bei 30 %");
+    }
+    kern::liste().iter().filter(|p| p.name == "@notify").for_each(|p| _ = kern::beende(p.pid));
     d.akku(None);
     std::thread::sleep(Duration::from_millis(800));
     assert_eq!(leiste(&foto("p5_leiste_wieder_ohne")), leiste(&ohne), "ohne Messung keine Anzeige");

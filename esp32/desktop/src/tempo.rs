@@ -163,7 +163,7 @@ fn ablauf(m: &mut Tempo, zeigen: &mut dyn FnMut(&Tempo) -> Weiter) -> Result<boo
     stand!();
     let ziel = match TEST_PORT.load(Relaxed) {
         port if port != 0 => SocketAddrV4::new(Ipv4Addr::from(TEST_IP.load(Relaxed)), port),
-        _ if !kern::wlan::zustand().verbunden => return Err(t("Not connected to Wi-Fi", "Nicht mit einem WLAN verbunden").into()),
+        _ if !kern::wlan::zustand().verbunden => return Err(crate::netzwerk::ohne_wlan()),
         _ => *netz::aufloesen(HOST, 80).ok().as_ref().and_then(|v| v.first()).ok_or_else(|| t("No internet connection", "Keine Internet-Verbindung").to_string())?,
     };
     // Reaktion: der schnellste von vier Verbindungsaufbauten

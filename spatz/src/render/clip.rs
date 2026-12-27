@@ -1,6 +1,6 @@
 //! Polygon-Clipping im homogenen Raum (Sutherland–Hodgman).
 //!
-//! Geclippt wird nur gegen die Near-Ebene und ein großzügiges Guard-Band;
+//! Geclippt wird nur gegen die Near-Ebene und ein grosszügiges Guard-Band;
 //! alles innerhalb des Guard-Bands schneidet der Rasterizer billig pro Zeile
 //! ab. Schnittpunkte werden immer vom inneren Vertex aus berechnet, damit
 //! benachbarte Dreiecke identische Kantenpunkte erhalten.
@@ -14,7 +14,7 @@ pub struct ClipVertex {
     pub w: f32,
 }
 
-/// Maximale Vertexzahl nach dem Clippen (3 + 1 pro Ebene, großzügig).
+/// Maximale Vertexzahl nach dem Clippen (3 + 1 pro Ebene, grosszügig).
 pub const MAX_CLIP_VERTS: usize = 12;
 
 /// Ebene `a·x + b·y + c·w + d >= 0` = innen.

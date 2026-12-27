@@ -27,6 +27,22 @@ fn tippe(g: &mut Gesten, t: &mut u64, text: &str) {
     }
 }
 
+/// Schneller Wisch in der Konsole von `von` nach `bis`, mit Ausrollen.
+fn wische(g: &mut Gesten, t: &mut u64, von: i32, bis: i32) {
+    for i in 0..=6 {
+        g.schritt(*t, [Some((300, von + (bis - von) * i / 6)), None]);
+        *t += 16;
+        warten(16);
+    }
+    for _ in 0..70 {
+        g.schritt(*t, [None, None]);
+        *t += 16;
+        warten(8);
+    }
+    *t += 500;
+    warten(150);
+}
+
 /// Oberkante der sichtbaren Schreibmarke hinter dem `# ` – im Bild gesucht,
 /// über der Tastatur; `None`: Sie ist nicht zu sehen.
 fn marke() -> Option<i32> {
@@ -90,6 +106,37 @@ fn eingabezeile_bleibt_sichtbar() {
         warten(20);
     }
     warten(500);
+    // zurückblättern: Wischen nach unten holt die hinausgerollten Zeilen,
+    // eine Taste führt ans Ende zurück
+    let am_ende = sys::foto().2;
+    let mut bilder = vec![am_ende.clone()];
+    for _ in 0..3 {
+        wische(&mut g, &mut t, 62, 90);
+        let b = sys::foto().2;
+        assert!(marke().is_none(), "zurückgeblättert: keine Schreibmarke");
+        assert!(!bilder.contains(&b), "die Ansicht rollt nicht weiter");
+        bilder.push(b);
+    }
+    foto("z170_konsole_zurueck");
+    // ganz oben steht der Anfang, danach bewegt sich nichts mehr
+    for _ in 0..12 {
+        wische(&mut g, &mut t, 60, 120);
+    }
+    let oben_bild = sys::foto().2;
+    foto("z170_konsole_anfang");
+    wische(&mut g, &mut t, 60, 120);
+    assert!(sys::foto().2 == oben_bild, "über den Anfang hinaus gerollt");
+    // wieder nach vorn und zurück ans Ende
+    wische(&mut g, &mut t, 118, 62);
+    assert!(sys::foto().2 != oben_bild, "nach vorn rollt nichts");
+    // (die Schreibmarke steht hinter dem „v“, gesucht wird sie am Anfang)
+    let vorher = sys::foto().2;
+    tippe(&mut g, &mut t, "v");
+    warten(400);
+    assert!(sys::foto().2 != vorher, "eine Taste führt ans Ende zurück");
+    tippe(&mut g, &mut t, "er\n");
+    warten(300);
+    assert_eq!(marke(), mit, "die Eingabezeile steht wieder über der Tastatur");
     // löschen: wieder ganz oben
     tippe(&mut g, &mut t, "clear\n");
     assert_eq!(oben(), fest, "Tastatur nach clear");

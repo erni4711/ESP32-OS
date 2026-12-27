@@ -14,7 +14,8 @@ const TABELLE: usize = 0x180;
 
 pub struct Satz {
     pub glatt: bool,
-    breiten: Vec<u8>,
+    /// in 1/64 Punkten
+    breiten: Vec<u16>,
 }
 
 /// Kennt die glatte Schrift das Zeichen?
@@ -25,8 +26,8 @@ pub fn kennt(c: char) -> bool {
 impl Satz {
     pub fn fuer(text: &[char]) -> Satz {
         let glatt = !kern::thema::oldschool() && text.iter().all(|&c| kennt(c));
-        let breite = |c: u32| char::from_u32(c).map_or(0, |c| glatt::breite(STIL, c.encode_utf8(&mut [0; 4])));
-        Satz { glatt, breiten: if glatt { (0..TABELLE as u32).map(|c| breite(c).clamp(0, 255) as u8).collect() } else { Vec::new() } }
+        let breite = |c: u32| char::from_u32(c).map_or(0, |c| glatt::vorschub64(STIL, c));
+        Satz { glatt, breiten: if glatt { (0..TABELLE as u32).map(|c| breite(c).clamp(0, 0xFFFF) as u16).collect() } else { Vec::new() } }
     }
 
     /// Passt er noch: anderer Stil, oder ein Zeichen, das er nicht kann?
@@ -39,11 +40,12 @@ impl Satz {
         if self.glatt { 20 } else { 18 }
     }
 
-    pub fn breite(&self, c: char) -> i32 {
+    /// Breite eines Zeichens in 1/64 Punkten.
+    fn breite64(&self, c: char) -> i32 {
         match c {
             '\n' => 0,
-            _ if !self.glatt => 8,
-            _ => self.breiten.get(c as usize).map_or_else(|| glatt::breite(STIL, c.encode_utf8(&mut [0; 4])), |&b| i32::from(b)),
+            _ if !self.glatt => 8 * 64,
+            _ => self.breiten.get(c as usize).map_or_else(|| glatt::vorschub64(STIL, c), |&b| i32::from(b)),
         }
     }
 
@@ -51,6 +53,7 @@ impl Satz {
     /// Zeichens. Die Pixelschrift bricht wie früher nach vollen Zeilen um.
     pub fn zeilen(&self, text: &[char], max: i32) -> Vec<usize> {
         let mut v = vec![0];
+        let max = max * 64;
         // Breite der Zeile bis hier; mögliche Umbruchstelle und Breite ab dort
         let (mut b, mut stelle, mut ab_stelle) = (0, 0, 0);
         for (i, &c) in text.iter().enumerate() {
@@ -59,7 +62,7 @@ impl Satz {
                 (b, stelle, ab_stelle) = (0, i + 1, 0);
                 continue;
             }
-            let cb = self.breite(c);
+            let cb = self.breite64(c);
             if !self.glatt {
                 b += cb;
                 if b + cb > max {
@@ -95,7 +98,7 @@ impl Satz {
 
     /// Weite von `text[a..b]`.
     pub fn weite(&self, text: &[char], a: usize, b: usize) -> i32 {
-        text[a..b].iter().map(|&c| self.breite(c)).sum()
+        (text[a..b].iter().map(|&c| self.breite64(c)).sum::<i32>() + 32) >> 6
     }
 
     /// Stelle im Text bei `x` in der Zeile `a..ende` (`ende` = Anfang der
@@ -104,9 +107,9 @@ impl Satz {
     pub fn stelle_bei(&self, text: &[char], a: usize, ende: usize, x: i32) -> usize {
         // das Zeichen, das die Zeile beendet, zählt nicht dazu
         let ende = if ende > a && ende < text.len() || ende > a && text[ende - 1] == '\n' { ende - usize::from(matches!(text[ende - 1], '\n' | ' ')) } else { ende };
-        let mut px = 0;
+        let (mut px, x) = (0, x * 64);
         for (i, &c) in text[a..ende].iter().enumerate() {
-            let b = self.breite(c);
+            let b = self.breite64(c);
             if x < px + b / 2 {
                 return a + i;
             }

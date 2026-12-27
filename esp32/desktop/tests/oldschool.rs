@@ -157,10 +157,14 @@ fn kolibrios_per_touch_und_zurueck() {
     bis(|| konfig::HELLIGKEIT.load(Relaxed) == vorher, "Helligkeit +");
     f.tippen((es::regler_x(3, 1, 10), es::regler_lage().1));
     bis(|| konfig::HELLIGKEIT.load(Relaxed) == 3 && ini(&wurzel).contains("brightness=3"), "Helligkeit 3");
-    f.knopf(es::WIDGET + 2);
-    bis(|| desktop::widgets::AN.load(Relaxed) == desktop::widgets::Kachel::Akku.bit(), "Akku-Widget an");
-    f.knopf(es::WIDGET + 2);
-    bis(|| desktop::widgets::AN.load(Relaxed) == 0, "Akku-Widget aus");
+    // den Akku gibt es nur, wenn das Gerät seinen Stand kennt
+    assert!(desktop::ui::knopf_mitte("einstellungen", es::WIDGET + 2).is_none());
+    // die unterste Reihe (36 Punkte hoch) endet vor dem Rahmen des Fensters
+    assert!(ui::knopf_mitte("einstellungen", es::WIDGET + 3).unwrap().1 + 18 + 5 <= 360 - shell::LEISTE_H);
+    f.knopf(es::WIDGET + 3);
+    bis(|| desktop::widgets::AN.load(Relaxed) == desktop::widgets::Kachel::Wecker.bit(), "Wecker-Widget an");
+    f.knopf(es::WIDGET + 3);
+    bis(|| desktop::widgets::AN.load(Relaxed) == 0, "Wecker-Widget aus");
     // dunkel und wieder hell über denselben Knopf (aus → an → automatisch)
     f.knopf(es::DESIGN + 1);
     bis(|| kern::dunkel::AN.load(Relaxed), "dunkel");
@@ -182,7 +186,13 @@ fn kolibrios_per_touch_und_zurueck() {
         f.knopf(seiten_knopf(Seite::Start));
         f.knopf(seiten_knopf(s));
         bis(|| ui::knopf_mitte("einstellungen", seiten_knopf(Seite::Start)).is_some() && ui::knopf_mitte("einstellungen", seiten_knopf(Seite::Ton)).is_none(), "Seite");
+        if s == Seite::System {
+            foto("einst_system");
+        }
     }
+    // von der WLAN-Seite zurück („Anderes Netz…“ lag über „<“)
+    f.knopf(seiten_knopf(Seite::Start));
+    bis(|| ui::knopf_mitte("einstellungen", seiten_knopf(Seite::Ton)).is_some(), "von WLAN zurück");
 
     // Taskleiste: Eintrag minimiert und holt zurück; WLAN öffnet die Seite
     f.tippen(shell::fenster_eintrag_mitte(0, 1));
@@ -204,10 +214,12 @@ fn kolibrios_per_touch_und_zurueck() {
     bis(|| fenster("@menu").is_none(), "Startknopf schliesst das Menü");
     f.menue("", "rechner");
     bis(|| vorn("rechner"), "Rechner");
-    let (x0, y0) = (desktop::rechner::FX + 5, desktop::rechner::FY + 48);
+    let taste = |c| {
+        let ((fx, fy, ..), (x, y)) = (desktop::rechner::fensterlage(), desktop::rechner::tastenmitte(c).unwrap());
+        (fx + 5 + x, fy + 48 + y)
+    };
     for c in ['7', '*', '8', '='] {
-        let (x, y) = desktop::rechner::tastenmitte(c).unwrap();
-        f.tippen((x0 + x, y0 + y));
+        f.tippen(taste(c));
     }
     bis(|| desktop::rechner::anzeige_zuletzt() == "56", "7 × 8 = 56");
     foto("rechner");
@@ -249,6 +261,9 @@ fn kolibrios_per_touch_und_zurueck() {
     f.halten(p, 900);
     warten(300);
     foto("kontext");
+    // „Abbrechen“ steht nur hier im Menü
+    let hoch = |namen: &[&str]| kolibri::dialog::kontextmenue_lage(p.0, p.1, namen).3;
+    assert!(hoch(&["Open", "Cancel"]) > hoch(&["Open"]));
     f.tippen(kolibri::dialog::kontextmenue_mitte(p.0, p.1, &["Open", "Arrange desktop", "Cancel"], 0));
     bis(|| fenster("rechner").is_some(), "Rechner über das Kontextmenü");
     f.schliessen("rechner");
@@ -302,8 +317,7 @@ fn kolibrios_per_touch_und_zurueck() {
     f.tippen(shell::fenster_eintrag_mitte(0, 2));
     bis(|| vorn("rechner"), "Rechner nach vorn (Glas)");
     for c in ['C', '6', '+', '1', '='] {
-        let (x, y) = desktop::rechner::tastenmitte(c).unwrap();
-        f.tippen((x0 + x, y0 + y));
+        f.tippen(taste(c));
     }
     bis(|| desktop::rechner::anzeige_zuletzt() == "7", "6 + 1 = 7 (Glas)");
     f.schliessen("rechner");

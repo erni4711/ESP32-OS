@@ -2,10 +2,12 @@
 //! Widgets, per Finger bedient – Design umschalten, beide Regler ziehen,
 //! daneben tippen schliesst.
 
+mod massstab;
+
 use core::sync::atomic::Ordering::Relaxed;
 use desktop::{konfig, notify, schnell};
 use kern::{KernAlloc, sys};
-use std::path::Path;
+use massstab::Foto;
 use std::time::{Duration, Instant};
 
 #[global_allocator]
@@ -29,9 +31,7 @@ fn offen() -> bool {
 
 fn foto(name: &str) {
     warten(500);
-    let (w, h, px) = sys::foto();
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
-    desktop::bild_schreiben(&dir.join(format!("{name}.png")), &spatz::image::encode_png(w, h, &px));
+    Foto::jetzt().ablegen(name);
 }
 
 fn tippen((x, y): (i32, i32)) {
@@ -56,6 +56,7 @@ fn platte_kacheln_regler() {
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     kern::init(&kern::PC, desktop::PROGRAMME);
+    massstab::setzen();
     kern::fenster::bildschirm(640, 360);
     kern::skin::anwenden(kern::skin::STANDARD, 2).unwrap();
     kern::datei::einhaengen("/sys", &wurzel);
@@ -79,10 +80,7 @@ fn platte_kacheln_regler() {
     warten(900);
     foto("z117_schnell_dunkel");
     // rund um die Platte steht der neue Hintergrund, nicht mehr der helle
-    let ecke = || {
-        let (w, _, px) = sys::foto();
-        px[122 * w + 390]
-    };
+    let ecke = || Foto::jetzt().bei(390, 122);
     let mit = ecke();
     kern::starte_name("@schnell").unwrap();
     bis(|| !offen(), "zweiter Aufruf schliesst");
@@ -97,6 +95,19 @@ fn platte_kacheln_regler() {
     bis(|| !kern::dunkel::AN.load(Relaxed), "hell");
     warten(600);
     assert!(offen(), "bleibt offen");
+    // „Automatisch“ bleibt eingestellt, der Tipp gilt bis zum nächsten Wechsel
+    let mittag = kern::zeit::utc_aus_lokal(kern::zeit::tage_aus_datum(2026, 12, 21) * 86_400 + 12 * 3600);
+    kern::zeit::unix_setzen(mittag);
+    let _ = konfig::design_setzen(konfig::Design::Auto);
+    assert!(!konfig::dunkel_soll());
+    tippen(schnell::mitte("design").unwrap());
+    bis(|| kern::dunkel::AN.load(Relaxed), "von Hand dunkel");
+    assert!(konfig::design() == konfig::Design::Auto && konfig::dunkel_soll());
+    kern::zeit::unix_setzen(mittag + 20 * 3600);
+    assert!(!konfig::dunkel_soll(), "am Morgen wieder nach der Uhr");
+    let _ = konfig::design_setzen(konfig::Design::Hell);
+    bis(|| !kern::dunkel::AN.load(Relaxed), "hell");
+    warten(600);
 
     // Regler: nach oben ziehen macht lauter und heller, ganz hinunter leise
     let (ton, hell) = (schnell::mitte("ton").unwrap(), schnell::mitte("hell").unwrap());
@@ -124,5 +135,22 @@ fn platte_kacheln_regler() {
     kern::starte_name("@schnell").unwrap();
     bis(offen, "offen mit Liste");
     foto("z117_schnell_liste");
+
+    // Aus dem offenen Startmenü geöffnet: Am Rand der Platte bleibt vom Menü
+    // nichts stehen (TEST_MASS=5: zwei Bilder passen nicht in den Heap)
+    let rand = || Foto::jetzt().teil((30, 121, 600, 2));
+    let soll = rand();
+    kern::starte_name("@schnell").unwrap();
+    bis(|| !offen(), "zu");
+    kern::starte_name("@menu").unwrap();
+    bis(|| kern::liste().iter().any(|p| p.name == "@menu"), "Startmenü");
+    warten(900);
+    tippen((555, 336));
+    bis(offen, "über die Leiste offen");
+    warten(900);
+    assert!(kern::liste().iter().all(|p| p.name != "@menu"), "Startmenü zu");
+    let ist = rand();
+    let falsch = soll.iter().zip(&ist).filter(|(a, b)| [0, 8, 16].iter().any(|&s| (kanal(**a, s) - kanal(**b, s)).abs() > 12)).count();
+    assert_eq!(falsch, 0, "Reste des Startmenüs am Rand");
     let _ = std::fs::remove_dir_all(&wurzel);
 }

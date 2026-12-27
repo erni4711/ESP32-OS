@@ -1,7 +1,7 @@
 //! Q2.2 (PC): Zwischen „Neuzeichnen beginnen“ (12.1) und „beenden“ (12.2)
 //! übernimmt der Bildschirm ein Fenster nicht – ein halb gezeichnetes
 //! Fenster kommt nie auf den Schirm. Ein Programm, das 12.2 nicht aufruft,
-//! hält den Schirm höchstens 100 ms an.
+//! hält den Schirm höchstens 400 ms an.
 use core::sync::atomic::{AtomicU32, Ordering};
 use kern::{KernAlloc, ProgrammEintrag, sys};
 use std::time::{Duration, Instant};
@@ -41,7 +41,8 @@ fn maler() {
             1 => {
                 sys::neuzeichnen(1);
                 sys::rechteck(200, 100, ROT);
-                std::thread::sleep(Duration::from_millis(60));
+                // (so lange braucht am Waveshare ein grosses Fenster)
+                std::thread::sleep(Duration::from_millis(230));
                 sys::rechteck(200, 100, GRUEN);
                 // 12.1 hat die Knöpfe gelöscht: wie jedes Programm neu anlegen
                 sys::knopf(199, 99, 0x4000_0000 | 5, 0);
@@ -84,7 +85,7 @@ fn maler() {
     }
 }
 
-static P: &[ProgrammEintrag] = &[ProgrammEintrag { name: "maler", heap_kb: 256, stapel_kb: 64, start: maler }];
+static P: &[ProgrammEintrag] = &[ProgrammEintrag { name: "maler", heap_kb: 256, bild_kb: 0, stapel_kb: 64, start: maler }];
 
 /// Farbe in der Mitte des Fensters im zuletzt zusammengesetzten Bild.
 fn mitte(s: &mut sys::Schirm, i: &mut usize) -> u32 {
@@ -169,8 +170,8 @@ fn halb_gezeichnetes_fenster_nie_sichtbar() {
         std::thread::sleep(Duration::from_millis(1));
     }
     // 1d) Review Q2: zeichnet ein Programm ohne Pause neu, zeigt der
-    // Schirm trotzdem mindestens alle 100 ms einen Stand (sonst stünde das
-    // Fenster bis zum Ende still)
+    // Schirm trotzdem laufend einen Stand (sonst stünde das Fenster bis zum
+    // Ende still)
     SCHRITT.store(6, Ordering::SeqCst);
     let mut wechsel = 0;
     let mut letzte = mitte(&mut s, &mut i);
@@ -188,15 +189,61 @@ fn halb_gezeichnetes_fenster_nie_sichtbar() {
         mitte(&mut s, &mut i);
         std::thread::sleep(Duration::from_millis(2));
     }
-    // 2) ohne 12.2: nach höchstens 100 ms (+ Spielraum) trotzdem sichtbar
+    // 1e) H4: Solange der Finger das Fenster zieht, wartet das Programm mit
+    // dem Malen; es bewegt sich weiter und wird danach grün.
+    let zug = |dx: i32| {
+        kern::fenster::mit_welt(|w| {
+            let s = w.slots.iter().position(|f| f.as_ref().is_some_and(|f| f.fenster.is_some())).unwrap();
+            w.verschieben(s, dx, 0);
+        })
+    };
+    zug(1);
+    SCHRITT.store(1, Ordering::SeqCst);
+    for n in 0..20 {
+        zug(if n % 2 == 0 { -1 } else { 1 });
+        std::thread::sleep(Duration::from_millis(10));
+        assert_ne!(FERTIG.load(Ordering::SeqCst), 1, "malt unter dem Finger");
+    }
+    // … auch, wenn er kurz loslässt und nachfasst
+    kern::fenster::mit_welt(|w| w.verschieben_ende());
+    std::thread::sleep(Duration::from_millis(60));
+    assert_ne!(FERTIG.load(Ordering::SeqCst), 1, "malt beim Nachfassen");
+    kern::fenster::mit_welt(|w| {
+        let s = w.slots.iter().position(|f| f.as_ref().is_some_and(|f| f.fenster.is_some())).unwrap();
+        w.greifen(s);
+    });
+    std::thread::sleep(Duration::from_millis(400));
+    assert_ne!(FERTIG.load(Ordering::SeqCst), 1, "malt unter dem ruhenden Finger");
+    // (nur berührt, nicht bewegt: beim Loslassen sofort)
+    kern::fenster::mit_welt(|w| w.verschieben_ende());
+    let t = Instant::now();
+    while FERTIG.load(Ordering::SeqCst) != 1 || mitte(&mut s, &mut i) != GRUEN {
+        assert!(t.elapsed() < Duration::from_millis(500), "malt nach dem Loslassen");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // 1f) Als Antwort auf eine Berührung zählt nur, was sich am berührten
+    // Fenster ändert, nicht eine Uhr daneben
+    kern::fenster::mit_welt(|w| {
+        use kern::fenster::ANDERES;
+        let s = w.slots.iter().position(|f| f.as_ref().is_some_and(|f| f.fenster.is_some())).unwrap();
+        let (r, h) = (w.fenster_rechteck(s), w.fenster_huelle(s));
+        let daneben = kern::grafik::Clip { x0: h.x1 + 8, y0: r.y0, x1: h.x1 + 16, y1: r.y0 + 8 };
+        for (ort, stelle, soll) in [((r.x0 + 9, r.y0 + 9), daneben, false), ((r.x0 + 9, r.y0 + 9), r, true), ((h.x1 + 9, r.y0 + 2), daneben, true)] {
+            w.aufgesetzt(ort.0, ort.1);
+            ANDERES.store(false, Ordering::SeqCst);
+            w.markiere(stelle);
+            assert_eq!(ANDERES.load(Ordering::SeqCst), soll, "Finger bei {ort:?}, neu {stelle:?}");
+        }
+    });
+    // 2) ohne 12.2: nach höchstens 400 ms (+ Spielraum) trotzdem sichtbar
     SCHRITT.store(2, Ordering::SeqCst);
     while FERTIG.load(Ordering::SeqCst) != 2 {
         std::thread::sleep(Duration::from_millis(1));
     }
     let t = Instant::now();
     while mitte(&mut s, &mut i) != ROT {
-        assert!(t.elapsed() < Duration::from_millis(400), "Fenster ohne 12.2 hält den Schirm nicht an");
+        assert!(t.elapsed() < Duration::from_millis(900), "Fenster ohne 12.2 hält den Schirm nicht an");
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert!(t.elapsed() >= Duration::from_millis(60), "erst nach der Haltezeit sichtbar ({:?})", t.elapsed());
+    assert!(t.elapsed() >= Duration::from_millis(300), "erst nach der Haltezeit sichtbar ({:?})", t.elapsed());
 }

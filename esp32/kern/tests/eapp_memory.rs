@@ -79,7 +79,7 @@ fn app() {
 }
 
 static ENTRY: ProgrammEintrag = ProgrammEintrag {
-    name: "memory-test", heap_kb: 512, stapel_kb: 64, start: app
+    name: "memory-test", heap_kb: 512, bild_kb: 0, stapel_kb: 64, start: app
 };
 
 fn large_image_fixture() -> Vec<u8> {
@@ -122,7 +122,7 @@ fn launch_from_small_app() {
 }
 
 static LAUNCHER: ProgrammEintrag = ProgrammEintrag {
-    name: "small-launcher", heap_kb: 128, stapel_kb: 64, start: launch_from_small_app
+    name: "small-launcher", heap_kb: 128, bild_kb: 0, stapel_kb: 64, start: launch_from_small_app
 };
 
 #[test]

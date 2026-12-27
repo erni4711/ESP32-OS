@@ -1,9 +1,9 @@
 //! Autopilot für Messläufe ([`crate::Quake::autopilot`]): Quake spielt sich
 //! selbst – mit simulierten Touch-Eingaben wie eine Spielerin mit zwei
-//! Daumen (laufen, drehen, schießen, springen, Waffe wechseln) – und
+//! Daumen (laufen, drehen, schiessen, springen, Waffe wechseln) – und
 //! wechselt alle [`LEVELZEIT`] Sekunden Spielzeit per `changelevel` zum
 //! nächsten Shareware-Level, danach wieder von vorn. Die „Screen size“
-//! steht dabei auf 120 (volle 3D-Sicht, größter Warp-Puffer unter Wasser);
+//! steht dabei auf 120 (volle 3D-Sicht, grösster Warp-Puffer unter Wasser);
 //! beim Ausschalten kommt der vorige Wert zurück. Gespeichert wird nichts.
 //!
 //! Je Levelwechsel eine Zeile über [`crate::beim_bericht`]: Karte, freier
@@ -20,7 +20,7 @@ pub const KARTEN: [&str; 9] = ["start", "e1m1", "e1m2", "e1m3", "e1m4", "e1m5", 
 pub const LEVELZEIT: f32 = 120.0;
 /// Bilder ohne Eingabe nach einem Kartenbefehl (Laden und Anmelden).
 const LADEPAUSE: u32 = 40;
-/// So lange (s) außerhalb des Spiels – etwa in der Konsole nach einem
+/// So lange (s) ausserhalb des Spiels – etwa in der Konsole nach einem
 /// Host_Error –, dann lädt der Autopilot das Level neu.
 const NICHT_IM_SPIEL: f32 = 10.0;
 /// „Screen size“ während des Autopiloten.
@@ -61,7 +61,7 @@ pub(crate) struct Autopilot {
     zeit: f32,
     /// Bilder seit dem letzten Kartenbefehl.
     bild: u32,
-    /// Spielzeit (s) außerhalb des Spiels am Stück.
+    /// Spielzeit (s) ausserhalb des Spiels am Stück.
     ausserhalb: f32,
     /// Spielzeit (s) seit dem Einschalten.
     gesamt: f32,

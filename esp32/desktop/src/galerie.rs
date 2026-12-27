@@ -6,12 +6,14 @@
 //! sichtbaren: Das Rollen wartet nie auf ein Bild (`kleinbild.rs`). Im Stil
 //! „KolibriOS“ gibt es stattdessen wie früher den Dateidialog.
 
+use kern::ordnen::Ordnen;
 use crate::fotorahmen;
 use crate::shell::LEISTE_H;
 use crate::ui::{self, Art, Bildlauf, Lage, Schrift, Zeichen};
 use kern::sprache::t;
 use kern::{datei, sys};
-use std::sync::{Arc, Mutex, MutexGuard};
+use kern::schloss::{Mutex, MutexGuard};
+use std::sync::Arc;
 
 /// Kachel, Abstand, Kacheln je Reihe.
 const KB: i32 = 146;
@@ -19,8 +21,9 @@ const KH: i32 = 98;
 const L: i32 = 8;
 const SPALTEN: usize = 4;
 const RUND: i32 = 12;
-/// Überschrift eines Abschnitts.
+/// Überschrift eines Abschnitts; in der ersten steht „Datei öffnen“.
 const TITEL_H: i32 = 34;
+const KOPF_H: i32 = 46;
 const X0: i32 = 11;
 /// Breite des Arbeitsbereichs.
 const B: i32 = 630;
@@ -29,8 +32,10 @@ const K_DATEI: u32 = 2;
 /// Bild `i`: K_BILD + i
 pub const K_BILD: u32 = 100;
 
-/// Bildpunkte eines Vorschaubilds.
-const N: usize = (KB * KH) as usize;
+/// Gerätepunkte eines Vorschaubilds.
+fn punkte() -> usize {
+    (kern::mass::punkte(KB) * kern::mass::punkte(KH)) as usize
+}
 /// So viele Vorschaubilder bleiben im Speicher (je 28 KB), und so viele,
 /// während ein Bild offen ist.
 const HALTEN: usize = 48;
@@ -60,13 +65,15 @@ impl Speicher {
     /// So viele Plätze wie möglich, höchstens `n`; die Bilder bleiben.
     fn wachsen(&mut self, n: usize) {
         let mehr = n.saturating_sub(self.wem.len());
-        if mehr > 0 && self.px.try_reserve_exact(mehr * N).is_ok() {
-            self.px.resize((self.wem.len() + mehr) * N, 0);
+        let n = punkte();
+        if mehr > 0 && self.px.try_reserve_exact(mehr * n).is_ok() {
+            self.px.resize((self.wem.len() + mehr) * n, 0);
             self.wem.resize(self.wem.len() + mehr, None);
         }
     }
     fn platz(&self, i: usize) -> &[u16] {
-        &self.px[i * N..][..N]
+        let n = punkte();
+        &self.px[i * n..][..n]
     }
 }
 
@@ -75,6 +82,8 @@ impl Speicher {
 struct Gemeinsam {
     /// gefundene Bilder und Abschnitte (Name, Anzahl)
     gefunden: Option<Gefunden>,
+    /// noch einmal suchen
+    nochmal: bool,
     /// der Reihe nach zu laden
     wunsch: Vec<usize>,
     /// (Bild, Vorschau); sonst: es ist ein Bild, nur ohne Vorschau
@@ -86,18 +95,23 @@ struct Gemeinsam {
     ende: bool,
 }
 
-type Gefunden = (Arc<Vec<String>>, Vec<(&'static str, usize)>);
+type Gefunden = (Arc<Vec<String>>, Vec<(Abschnitt, usize)>);
+
+/// Name eines Abschnitts, englisch und deutsch: Die Sprache kann wechseln,
+/// während das Fenster offen ist.
+type Abschnitt = (&'static str, &'static str);
 
 /// Ein Streifen des Inhalts: Überschrift oder Reihe von Kacheln.
 enum Streifen {
-    Titel(&'static str, usize),
+    /// Name, Zahl der Bilder, Höhe
+    Titel(Abschnitt, usize, i32),
     Reihe(std::ops::Range<usize>),
 }
 
 impl Streifen {
     fn hoehe(&self) -> i32 {
         match self {
-            Streifen::Titel(..) => TITEL_H,
+            Streifen::Titel(.., h) => *h,
             Streifen::Reihe(_) => KH + L,
         }
     }
@@ -113,6 +127,7 @@ pub struct Galerie {
     hoehe: i32,
     lauf: Bildlauf,
     g: Arc<Mutex<Gemeinsam>>,
+    frisch: crate::dateimanager::Frisch,
 }
 
 fn sperre(g: &Mutex<Gemeinsam>) -> MutexGuard<'_, Gemeinsam> {
@@ -121,20 +136,20 @@ fn sperre(g: &Mutex<Gemeinsam>) -> MutexGuard<'_, Gemeinsam> {
 
 /// Name des Abschnitts für einen Ordner aus [`fotorahmen::ORDNER`] bzw. den
 /// Bildschirmfotos.
-fn abschnitt(ordner: &str) -> &'static str {
+fn abschnitt(ordner: &str) -> Abschnitt {
     match ordner.rsplit('/').next().unwrap_or("") {
-        "DCIM" => t("Camera", "Kamera"),
-        "Screenshots" => t("Screenshots", "Bildschirmfotos"),
-        "Zeichnungen" => t("Drawings", "Zeichnungen"),
-        _ => t("Photos", "Fotos"),
+        "DCIM" => ("Camera", "Kamera"),
+        "Screenshots" => ("Screenshots", "Bildschirmfotos"),
+        "Zeichnungen" => ("Drawings", "Zeichnungen"),
+        _ => ("Photos", "Fotos"),
     }
 }
 
 /// Alle Bilder, je Abschnitt das neuste zuerst.
 fn suchen() -> Gefunden {
-    let mut v: Vec<(&str, Vec<((u16, u8, u8), String)>)> = Vec::new();
+    let mut v: Vec<(Abschnitt, Vec<((u16, u8, u8), String)>)> = Vec::new();
     for o in fotorahmen::ORDNER.into_iter().chain(["/sd0/1/Screenshots", "/rd/1/Screenshots"]) {
-        let neu = fotorahmen::bilder_in(o);
+        let neu = fotorahmen::bilder_in(o, true);
         if neu.is_empty() {
             continue;
         }
@@ -147,7 +162,7 @@ fn suchen() -> Gefunden {
     let namen = v.iter().map(|a| (a.0, a.1.len())).collect();
     let mut pfade = Vec::with_capacity(v.iter().map(|a| a.1.len()).sum());
     for (_, mut b) in v {
-        b.sort_by_cached_key(|(d, p)| core::cmp::Reverse((*d, p.to_lowercase())));
+        b.ordnen_je(|(d, p)| core::cmp::Reverse((*d, kern::ordnen::namen(p))));
         pfade.extend(b.into_iter().map(|b| b.1));
     }
     (Arc::new(pfade), namen)
@@ -157,7 +172,8 @@ impl Galerie {
     pub fn neu() -> Galerie {
         let mut speicher = Speicher { px: Vec::new(), wem: Vec::new() };
         speicher.wachsen(HALTEN);
-        let g = Galerie { pfade: None, klein: Vec::new(), speicher, inhalt: Vec::new(), hoehe: 0, lauf: Bildlauf::default(), g: Arc::default() };
+        let mut g = Galerie { pfade: None, klein: Vec::new(), speicher, inhalt: Vec::new(), hoehe: 0, lauf: Bildlauf::default(), g: Arc::default(), frisch: Default::default() };
+        g.frisch.gelesen();
         let gem = g.g.clone();
         if sys::faden(96, Box::new(move || lader(&gem))) < 0 {
             sys::debug_text("Galerie: kein Faden für die Vorschaubilder");
@@ -184,11 +200,20 @@ impl Galerie {
 
     /// Ergebnis der Suche übernehmen; true: ist eben gekommen.
     fn gefunden(&mut self) -> bool {
-        let Some((pfade, namen)) = sperre(&self.g).gefunden.take() else { return false };
+        let (pfade, namen) = {
+            let mut g = sperre(&self.g);
+            let Some(neu) = g.gefunden.take() else { return false };
+            // (die Nummern gelten nicht mehr)
+            g.wunsch.clear();
+            g.fertig.clear();
+            neu
+        };
         let (mut y, mut von) = (4, 0);
+        self.inhalt.clear();
         for (name, n) in namen {
-            self.inhalt.push((y, Streifen::Titel(name, n)));
-            y += TITEL_H;
+            let h = if self.inhalt.is_empty() { KOPF_H } else { TITEL_H };
+            self.inhalt.push((y, Streifen::Titel(name, n, h)));
+            y += h;
             for a in (von..von + n).step_by(SPALTEN) {
                 self.inhalt.push((y, Streifen::Reihe(a..(a + SPALTEN).min(von + n))));
                 y += KH + L;
@@ -197,51 +222,61 @@ impl Galerie {
         }
         self.hoehe = y;
         self.klein = vec![Klein::Offen; pfade.len()];
-        self.pfade = Some(pfade);
+        let alt = self.pfade.replace(pfade.clone()).unwrap_or_default();
+        for (k, wem) in self.speicher.wem.iter_mut().enumerate() {
+            // was noch da ist, behält seine Vorschau
+            *wem = wem.and_then(|i| alt.get(i)).and_then(|p| pfade.iter().position(|q| q == p));
+            if let Some(i) = *wem {
+                self.klein[i] = Klein::Da(k);
+            }
+        }
+        self.lauf.setzen(self.lauf.oben, self.hoehe, Self::sicht().3);
         true
     }
 
     /// Bereich der Kacheln im Arbeitsbereich.
     fn sicht() -> Lage {
         let skin = sys::stil(4, 0, 0, &mut []).0 as i32;
-        (0, 0, B, 360 - LEISTE_H - skin - 5)
+        (0, 0, B, kern::fenster::hoehe() - LEISTE_H - skin - 5)
     }
 
-    /// Lage des Bilds `i` der Reihe bei `y`.
-    fn lage(&self, reihe: &std::ops::Range<usize>, i: usize, y: i32) -> Lage {
-        (X0 + (i - reihe.start) as i32 * (KB + L), y - self.lauf.oben, KB, KH)
+    /// Was gerade zu sehen ist (von, bis im Inhalt), auch mitten im Rollen.
+    fn fenster(&self) -> (i32, i32) {
+        self.rollbild().sichtbar(&self.lauf)
     }
 
-    fn sichtbar(&self) -> impl Iterator<Item = &(i32, Streifen)> {
-        let (oben, h) = (self.lauf.oben, Self::sicht().3);
-        self.inhalt.iter().filter(move |(y, s)| y + s.hoehe() > oben && *y < oben + h)
-    }
-
-    fn malen(&mut self) {
-        let f = ui::farben();
+    fn rollbild(&self) -> ui::Rollbild<'static> {
         let sicht = Self::sicht();
-        self.lauf.setzen(self.lauf.oben, self.hoehe, sicht.3);
+        ui::Rollbild::neu(sicht, self.hoehe).grenzen(self.inhalt.iter().map(|s| s.0)).leiste((B - 7, 6, 4, sicht.3 - 12), 0)
+    }
+
+    /// Alle Bilder als Rollfläche.
+    fn mit_bildern<R>(&mut self, f: impl FnOnce(&ui::Rollbild<'_>, &mut Bildlauf, &mut dyn FnMut(&ui::Teil)) -> R) -> R {
+        let mut lauf = self.lauf;
+        let e = f(&self.rollbild(), &mut lauf, &mut |teil| self.malen(teil));
+        self.lauf = lauf;
         self.wuenschen();
-        let mut kanten = ui::Kanten::neu(sicht, self.lauf.oben, self.hoehe);
-        // Texte vorher: beim Malen nichts belegen
-        let streifen: Vec<_> = self
-            .sichtbar()
-            .map(|(y, s)| (*y, s, if let Streifen::Titel(_, n) = s { n.to_string() } else { String::new() }))
-            .collect();
-        sys::malbereich(Some(sicht));
-        sys::malen(|z| {
-            kern::fenster::grund_malen(z, sicht, kern::thema::Grundart::Grund);
-            kanten.z_merken(z);
-            for (y, s, zahl) in &streifen {
-                match s {
-                    Streifen::Titel(name, _) => {
-                        let cy = y - self.lauf.oben + 17;
-                        let b = ui::z_text(z, X0 + 2, cy, 400, Schrift::TextFett, name, f.text);
-                        ui::z_text(z, X0 + 2 + b + 8, cy, 100, Schrift::Text, zahl, f.text2);
-                    }
-                    Streifen::Reihe(r) => {
+        e
+    }
+
+    fn malen(&self, teil: &ui::Teil) {
+        let f = ui::farben();
+        for (c, s) in self.inhalt.iter().filter(|(c, s)| teil.trifft(*c, s.hoehe())) {
+            let y = teil.y(*c);
+            match s {
+                Streifen::Titel(name, n, h) => {
+                    // Text vorher: beim Malen nichts belegen
+                    let (cy, zahl) = (y + if *h == KOPF_H { 20 } else { 17 }, n.to_string());
+                    sys::malen(|z| {
+                        let b = ui::z_text(z, X0 + 2, cy, 400, Schrift::TextFett, t(name.0, name.1), f.text);
+                        ui::z_text(z, X0 + 2 + b + 8, cy, 100, Schrift::Text, &zahl, f.text2);
+                    });
+                }
+                Streifen::Reihe(r) => {
+                    let lage = |i: usize| (X0 + (i - r.start) as i32 * (KB + L), y, KB, KH);
+                    sys::malen(|z| {
                         for i in r.clone() {
-                            let l = self.lage(r, i, *y);
+                            let l = lage(i);
                             match self.klein[i] {
                                 Klein::Da(p) => z.bild_rund(l.0, l.1, KB, self.speicher.platz(p), RUND),
                                 k => {
@@ -251,81 +286,60 @@ impl Galerie {
                                 }
                             }
                         }
-                    }
-                }
-            }
-            kanten.z_malen(z);
-            ui::z_bildlauf(z, f, (B - 7, 6, 4, sicht.3 - 12), self.hoehe, sicht.3, self.lauf.oben);
-            // liegt über dem Bildlauf, immer an derselben Stelle
-            if self.lauf.oben < TITEL_H {
-                ui::z_knopf(z, f, self.knopf_lage(), Art::Normal, Some(Zeichen::Ordner), t("Open file", "Datei öffnen"));
-            }
-        });
-        sys::malbereich(None);
-    }
-
-    /// „Datei öffnen“ rechts in der ersten Überschrift.
-    fn knopf_lage(&self) -> Lage {
-        (B - 11 - 132, 2 - self.lauf.oben, 132, 32)
-    }
-
-    fn ziele(&self) {
-        let sicht = Self::sicht();
-        for (y, s) in self.sichtbar() {
-            if let Streifen::Reihe(r) = s {
-                for i in r.clone() {
-                    ui::ziel_in(K_BILD + i as u32, self.lage(r, i, *y), sicht);
+                    });
+                    r.clone().for_each(|i| teil.ziel(K_BILD + i as u32, lage(i)));
                 }
             }
         }
-        if self.lauf.oben < TITEL_H {
-            ui::ziel_in(K_DATEI, self.knopf_lage(), sicht);
+        // „Datei öffnen“ rechts in der ersten Überschrift
+        if teil.trifft(4, 40) {
+            let l = (B - 11 - 136, teil.y(4), 136, 40);
+            sys::malen(|z| ui::z_knopf(z, f, l, Art::Normal, Some(Zeichen::Ordner), t("Open file", "Datei öffnen")));
+            teil.ziel(K_DATEI, l);
         }
+    }
+
+    fn leeres_fenster() {
+        sys::fenster(639, (kern::fenster::hoehe() - LEISTE_H - 1) as u32, 0x33 << 24 | ui::fenstergrund(0xF4F4F4), 0, Some(t("Pictures", "Bilder")));
     }
 
     fn zeichnen(&mut self) {
         let titel = t("Pictures", "Bilder");
         sys::neuzeichnen(1);
-        sys::fenster(639, (360 - LEISTE_H - 1) as u32, 0x33 << 24 | ui::fenstergrund(0xF4F4F4), 0, Some(titel));
+        Self::leeres_fenster();
         sys::titel(titel);
         match &self.pfade {
             None => {
                 ui::seite();
                 let (f, m) = (ui::farben(), Self::sicht().3 / 2 - 12);
-                sys::malen(|z| ui::z_mitte(z, 20, m, B - 40, Schrift::Text, t("Looking for pictures …", "Suche Bilder …"), f.text2));
+                sys::malen(|z| ui::z_mitte(z, 20, m, B - 40, Schrift::Text, t("Looking for pictures...", "Suche Bilder..."), f.text2));
             }
             Some(p) if p.is_empty() => self.leer(),
             _ => {
-                self.malen();
-                self.ziele();
+                ui::seite();
+                self.mit_bildern(|r, lauf, malen| r.zeichnen(lauf, malen));
             }
         }
         sys::neuzeichnen(2);
     }
 
     fn leer(&self) {
-        let f = ui::farben();
         ui::seite();
-        let m = Self::sicht().3 / 2 - 16;
         let karte = datei::speicherplatz("/sd0/1").is_some();
-        let satz = if karte { t("Put photos into the folder “Fotos” on the SD card.", "Lege Fotos in den Ordner „Fotos“ der SD-Karte.") } else { t("Screenshots, drawings and photos on an SD card appear here.", "Hier erscheinen Bildschirmfotos, Zeichnungen und Fotos einer SD-Karte.") };
-        sys::malen(|z| {
-            ui::z_schleier(z, (B / 2 - 24, m - 74, 48, 48), 24, f.fuellung);
-            ui::z_zeichen(z, B / 2, m - 50, 24, Zeichen::Bild, f.text2);
-            ui::z_mitte(z, 20, m - 8, B - 40, Schrift::Titel, t("No pictures yet", "Noch keine Bilder"), f.text);
-            ui::z_mitte(z, 20, m + 14, B - 40, Schrift::Klein, satz, f.text2);
-        });
-        ui::knopf_mit(K_DATEI, (B / 2 - 88, m + 38, 176, 42), Art::Haupt, Some(Zeichen::Ordner), t("Open file", "Datei öffnen"));
+        let satz = if karte { t("Put photos into the folder “Fotos” on the SD card.", "Lege Fotos in den Ordner „Fotos“ der SD-Karte.") } else { t("Screenshots, drawings and photos sent with “Wi-Fi files” appear here.", "Hier erscheinen Bildschirmfotos, Zeichnungen und Fotos, die über „WLAN-Dateien“ kommen.") };
+        let l = (20, 0, B - 40, Self::sicht().3 - 16);
+        let y = crate::netzwerk::leerzustand(l, Zeichen::Bild, t("No pictures yet", "Noch keine Bilder"), satz, true);
+        crate::netzwerk::leerknopf(K_DATEI, l, y, None, t("Open file", "Datei öffnen"));
     }
 
     /// Dem Faden sagen, was fehlt: das Sichtbare, dann die nächste Reihe.
     fn wuenschen(&mut self) {
-        let (oben, h) = (self.lauf.oben, Self::sicht().3);
+        let (oben, unten) = self.fenster();
         let mut w: Vec<usize> = Vec::new();
         for (y, s) in &self.inhalt {
             if let Streifen::Reihe(r) = s
                 && y + KH > oben
-                && *y < oben + h + 2 * (KH + L)
+                && *y < unten + 2 * (KH + L)
             {
                 w.extend(r.clone().filter(|&i| self.klein[i] == Klein::Offen));
             }
@@ -339,20 +353,22 @@ impl Galerie {
 
     /// Bilder, die gerade zu sehen sind.
     fn zu_sehen(&self) -> Vec<usize> {
-        self.sichtbar().filter_map(|(_, s)| if let Streifen::Reihe(r) = s { Some(r.clone()) } else { None }).flatten().collect()
+        let (oben, unten) = self.fenster();
+        let sichtbar = self.inhalt.iter().filter(|(y, s)| y + s.hoehe() > oben && *y < unten);
+        sichtbar.filter_map(|(_, s)| if let Streifen::Reihe(r) = s { Some(r.clone()) } else { None }).flatten().collect()
     }
 
-    /// Fertige Vorschaubilder übernehmen; true: eines davon ist zu sehen.
-    fn abholen(&mut self) -> bool {
+    /// Fertige Vorschaubilder übernehmen; liefert, welche es sind.
+    fn abholen(&mut self) -> Vec<usize> {
         let neu = core::mem::take(&mut sperre(&self.g).fertig);
         if neu.is_empty() {
-            return false;
+            return Vec::new();
         }
         let sicht = self.zu_sehen();
         let mitte = sicht.get(sicht.len() / 2).copied().unwrap_or(0);
-        let mut da = false;
+        let mut da = Vec::with_capacity(neu.len());
         for (i, p) in neu {
-            da |= sicht.contains(&i);
+            da.push(i);
             self.klein[i] = match p {
                 Ok(p) => self.ablegen(i, &p, mitte),
                 Err(true) => Klein::Ohne,
@@ -373,7 +389,8 @@ impl Galerie {
         if let Some(alt) = self.speicher.wem[platz].replace(i) {
             self.klein[alt] = Klein::Offen;
         }
-        self.speicher.px[platz * N..][..N].copy_from_slice(p);
+        let n = punkte();
+        self.speicher.px[platz * n..][..n].copy_from_slice(p);
         Klein::Da(platz)
     }
 
@@ -393,9 +410,10 @@ impl Galerie {
         let sicht = self.zu_sehen();
         let mitte = sicht.get(sicht.len() / 2).copied().unwrap_or(0);
         let mut behalten: Vec<usize> = self.speicher.wem.iter().flatten().copied().collect();
-        behalten.sort_by_key(|&i| i.abs_diff(mitte));
+        behalten.ordnen_je(|&i| i.abs_diff(mitte));
         behalten.truncate(HALTEN_KNAPP);
         // auf die vorderen Plätze: Was schon dort liegt, bleibt
+        let n = punkte();
         let vorn = |k: &Klein| matches!(k, Klein::Da(p) if *p < HALTEN_KNAPP);
         for k in 0..self.speicher.wem.len() {
             if let Some(i) = self.speicher.wem[k]
@@ -412,7 +430,7 @@ impl Galerie {
             }
             self.speicher.wem[von] = None;
             self.klein[i] = if let Some(nach) = self.speicher.wem.iter().take(HALTEN_KNAPP).position(|w| w.is_none()) {
-                self.speicher.px.copy_within(von * N..(von + 1) * N, nach * N);
+                self.speicher.px.copy_within(von * n..(von + 1) * n, nach * n);
                 self.speicher.wem[nach] = Some(i);
                 Klein::Da(nach)
             } else {
@@ -420,7 +438,7 @@ impl Galerie {
             };
         }
         self.speicher.wem.truncate(HALTEN_KNAPP);
-        self.speicher.px.truncate(HALTEN_KNAPP * N);
+        self.speicher.px.truncate(HALTEN_KNAPP * n);
         self.speicher.px.shrink_to_fit();
     }
 
@@ -444,6 +462,7 @@ impl Galerie {
         self.speicher.wachsen(HALTEN);
         sperre(&self.g).pause = false;
         sys::maske(0x27);
+        sys::fenster_voraus(&Self::leeres_fenster);
         // meist sind die Bilder gefunden, bevor es etwas zu zeichnen gibt
         for _ in 0..12 {
             if self.pfade.is_some() || self.gefunden() {
@@ -461,60 +480,107 @@ impl Galerie {
                         return None;
                     }
                 }
-                3 => match sys::knopf_id() >> 8 {
-                    1 => return None,
-                    K_DATEI => {
+                3 => match sys::knopf_id() {
+                    // (rechte Taste: länger gehalten)
+                    k if k & 2 != 0 && k >> 8 >= K_BILD => self.menue(((k >> 8) - K_BILD) as usize),
+                    k if k >> 8 == 1 => return None,
+                    k if k >> 8 == K_DATEI => {
                         if let Some(p) = kolibri::dialog::datei_waehlen(kolibri::dialog::BILDER, (10, 10)) {
                             return Some(Err(p));
                         }
                         self.zeichnen();
                     }
-                    id if id >= K_BILD && ((id - K_BILD) as usize) < self.klein.len() => return Some(Ok((id - K_BILD) as usize)),
+                    k if k >> 8 >= K_BILD && (((k >> 8) - K_BILD) as usize) < self.klein.len() => return Some(Ok(((k >> 8) - K_BILD) as usize)),
                     _ => {}
                 },
                 6 => {
-                    let s = sys::rollen().1;
-                    if s != 0 && !self.klein.is_empty() && self.lauf.schieben(s, self.hoehe, Self::sicht().3) {
-                        // sonst wünschte sie Fertiges noch einmal
-                        self.abholen();
-                        // (12.1 nähme auch die Knöpfe der Titelleiste weg)
-                        sys::neuzeichnen(3);
-                        sys::knoepfe_weg(Self::sicht());
-                        self.malen();
-                        sys::malbereich(Some(Self::sicht()));
-                        self.ziele();
-                        sys::malbereich(None);
-                        sys::neuzeichnen(2);
+                    if self.klein.is_empty() {
+                        sys::rollen();
+                    } else {
+                        self.mit_bildern(|r, lauf, malen| r.rollen(lauf, malen));
                     }
                 }
                 _ => {}
             }
+            if self.pfade.is_some() && self.frisch.veraltet() {
+                // ein neues Bildschirmfoto, etwas über WLAN …
+                self.frisch.gelesen();
+                sperre(&self.g).nochmal = true;
+            }
             if self.gefunden() {
                 self.zeichnen();
-            } else if self.abholen() {
-                self.malen();
+            } else {
+                // (jede Reihe einmal)
+                let neu = self.abholen();
+                let reihen = self.inhalt.iter().filter(|(_, s)| matches!(s, Streifen::Reihe(r) if neu.iter().any(|i| r.contains(i))));
+                for y in reihen.map(|s| s.0).collect::<Vec<_>>() {
+                    self.mit_bildern(|r, lauf, malen| r.erneuern(lauf, (y, y + KH), malen));
+                }
             }
         }
     }
 }
 
+impl Galerie {
+    /// Bild länger gehalten: dasselbe Menü wie im geöffneten Bild.
+    #[cfg_attr(target_os = "espidf", optimize(size))]
+    fn menue(&mut self, i: usize) {
+        let Some(pfad) = self.pfade.as_ref().and_then(|p| p.get(i)).cloned() else { return };
+        let m = sys::maus(0);
+        let satz = match crate::shell::kontextmenue((m >> 16) as i32, (m & 0xFFFF) as i32, &[t("Set as wallpaper", "Als Hintergrund"), t("Delete", "Löschen")]) {
+            Some(0) => {
+                // (das Bild auszupacken braucht Platz)
+                self.ruhen();
+                let r = crate::shell::hintergrund_waehlen(&pfad, &mut || {});
+                self.speicher.wachsen(HALTEN);
+                sperre(&self.g).pause = false;
+                match r {
+                    Ok(()) => return crate::notify::erledigt(t("Wallpaper changed", "Hintergrund geändert"), "einstellungen style"),
+                    Err(f) if f.is_empty() => crate::dateimanager::ungespeichert().into(),
+                    Err(f) => f,
+                }
+            }
+            Some(_) => match crate::dateimanager::loeschen_fragen(&pfad, pfad.rsplit('/').next().unwrap_or(&pfad), false) {
+                Some(Ok(satz)) => {
+                    self.frisch.gelesen();
+                    sperre(&self.g).nochmal = true;
+                    satz
+                }
+                Some(Err(satz)) => return crate::notify::warnung(&satz, ""),
+                None => return,
+            },
+            None => return,
+        };
+        crate::notify::erledigt(&satz, "");
+    }
+}
+
 /// Der Faden: Bilder suchen, dann laden, was die Galerie wünscht.
 fn lader(g: &Mutex<Gemeinsam>) {
-    let gefunden = suchen();
-    let pfade = gefunden.0.clone();
-    sperre(g).gefunden = Some(gefunden);
+    let mut pfade = Arc::default();
+    let mut nochmal = true;
+    let mut erste = true;
     loop {
+        if nochmal {
+            let neu = suchen();
+            if core::mem::take(&mut erste) || neu.0 != pfade {
+                pfade = neu.0.clone();
+                sperre(g).gefunden = Some(neu);
+            }
+        }
         let naechstes = {
             let mut g = sperre(g);
             if g.ende {
                 return;
             }
-            let i = g.wunsch.first().copied().filter(|_| !g.pause);
+            nochmal = core::mem::take(&mut g.nochmal);
+            // (bis die Galerie die neue Liste hat, wünscht sie alte Nummern)
+            let i = g.wunsch.first().copied().filter(|_| !g.pause && !nochmal && g.gefunden.is_none());
             g.arbeitet = i.is_some();
             i
         };
         let Some(i) = naechstes else {
-            sys::warten(4);
+            sys::warten(if nochmal { 0 } else { 4 });
             continue;
         };
         let unterbrochen = core::cell::Cell::new(false);
@@ -550,6 +616,6 @@ mod tests {
 
     #[test]
     fn reihe_passt_ins_fenster() {
-        const { assert!(X0 + SPALTEN as i32 * (KB + L) - L <= B - 11 && N * 2 * HALTEN < 3 << 19 && HALTEN_KNAPP >= 3 * SPALTEN) };
+        const { assert!(X0 + SPALTEN as i32 * (KB + L) - L <= B - 11 && (KB * KH) as usize * 2 * HALTEN < 3 << 19 && HALTEN_KNAPP >= 3 * SPALTEN) };
     }
 }

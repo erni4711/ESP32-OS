@@ -9,8 +9,8 @@ static A: KernAlloc = KernAlloc;
 fn unused_program() {}
 
 static TEST_PROGRAMS: &[kern::ProgrammEintrag] = &[
-    kern::ProgrammEintrag { name: "other", heap_kb: 128, stapel_kb: 48, start: unused_program },
-    kern::ProgrammEintrag { name: "browser", heap_kb: 128, stapel_kb: 48, start: unused_program },
+    kern::ProgrammEintrag { name: "other", heap_kb: 128, bild_kb: 0, stapel_kb: 48, start: unused_program },
+    kern::ProgrammEintrag { name: "browser", heap_kb: 128, bild_kb: 0, stapel_kb: 48, start: unused_program },
 ];
 
 fn wait_for(mut condition: impl FnMut() -> bool) {

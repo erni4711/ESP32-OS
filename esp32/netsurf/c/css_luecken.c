@@ -2,7 +2,7 @@
  *
  * Die geprüfte Kopie von libcss/src/parse/language.c (build.rs,
  * css_sprache_kopie) meldet jede verworfene Deklaration:
- * - Art 0: unbekannte Eigenschaft (z. B. „gap“); Präfix-Eigenschaften
+ * - Art 0: unbekannte Eigenschaft (z. B. „transform“); Präfix-Eigenschaften
  *   zusammengefasst („-webkit-*“). Eigene Eigenschaften („--farbe“)
  *   kommen nicht bis hierher (der Lexer von libcss 0.9 liest „--name“
  *   nicht als Namen) – ihr Gebrauch zeigt sich als „var()“;

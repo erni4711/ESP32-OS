@@ -42,9 +42,9 @@ fn editor() {
 }
 
 static P: &[ProgrammEintrag] = &[
-    ProgrammEintrag { name: "editor", heap_kb: 256, stapel_kb: 128, start: editor },
-    ProgrammEintrag { name: "@tastatur", heap_kb: 512, stapel_kb: 128, start: desktop::tastatur::dienst },
-    ProgrammEintrag { name: "@taskbar", heap_kb: 512, stapel_kb: 128, start: desktop::leiste::taskbar },
+    ProgrammEintrag { name: "editor", heap_kb: 256, bild_kb: 0, stapel_kb: 128, start: editor },
+    ProgrammEintrag { name: "@tastatur", heap_kb: 512, bild_kb: 0, stapel_kb: 128, start: desktop::tastatur::dienst },
+    ProgrammEintrag { name: "@taskbar", heap_kb: 512, bild_kb: 0, stapel_kb: 128, start: desktop::leiste::taskbar },
 ];
 
 type P2 = (i32, i32);
@@ -216,6 +216,23 @@ fn zwei_daumen_und_gehaltene_tasten() {
     f.tippen(f.taste('g'));
     f.tippen(f.taste('h'));
     assert_eq!(text(), "éxABcDEfGhêø");
+    // Umschalt macht aus ü ein Ü; langer Druck darauf gibt das È
+    for (c, soll) in [('ü', 'Ü'), ('ö', 'Ö'), ('ä', 'Ä')] {
+        let p = f.taste(c);
+        std::thread::sleep(Duration::from_millis(500));
+        f.tippen(shift);
+        assert_eq!(f.taste(soll), p, "gleiche Taste");
+        if c == 'ü' {
+            foto("tastatur_gross_umlaute");
+        }
+        f.tippen(p);
+        assert!(text().contains(soll), "{} ohne {soll}", text());
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    f.tippen(shift);
+    f.lage([Some(f.taste('Ü')), None], 600);
+    f.lage([None, None], 100);
+    assert_eq!(text(), "éxABcDEfGhÜÖÄÈêø");
 
     // Der ganze Weg am Gerät: Der Touch-Chip meldet Kennungen, das Bild holt
     // sie ab. Der erste Finger hebt ab, während der zweite liegt; der dritte
@@ -231,6 +248,19 @@ fn zwei_daumen_und_gehaltene_tasten() {
     f.lage([Some(rueck), None], 2500);
     f.lage([None, None], 100);
     assert_eq!(text(), "", "leer für den nächsten Teil");
+    // Zahlen gelten nur für dieses Feld: Weg und wieder da, stehen die
+    // Buchstaben da
+    f.tippen(f.sonder("123"));
+    f.tippen(f.sonder("weg"));
+    bis(|| !sys::tastatur_soll().0, "Tastatur weg");
+    std::thread::sleep(Duration::from_millis(300));
+    f.tippen((85, 78));
+    bis(|| sys::tastatur_soll().0, "Tastatur wieder da");
+    std::thread::sleep(Duration::from_millis(400));
+    f.tippen(f.taste('q'));
+    assert_eq!(text(), "q");
+    f.tippen(rueck);
+    assert_eq!(text(), "");
     let mut chip = Chip::default();
     let oben = f.oben;
     let p = |c: char| tastenmitte(c, 640).map(|(_, x, y)| (x, oben + y)).unwrap();

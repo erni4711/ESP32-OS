@@ -134,6 +134,76 @@ static struct box *naechste_box(struct box *b, struct box *wurzel)
 	return b->next;
 }
 
+/* form.c-Kopie: Ein Optionsfeld ausserhalb eines Formulars wird gewählt, die
+ * anderen seiner Gruppe nicht mehr */
+void ns_optionsfeld_allein(struct form_control *radio);
+void ns_optionsfeld_allein(struct form_control *radio)
+{
+	struct box *b, *wurzel = radio->html->layout;
+	for (b = wurzel; b != NULL; b = naechste_box(b, wurzel)) {
+		struct form_control *g = b->gadget;
+		if (g == NULL || g == radio || g->type != GADGET_RADIO || g->form != NULL || !g->selected || g->name == NULL ||
+		    radio->name == NULL || strcmp(g->name, radio->name) != 0)
+			continue;
+		g->selected = false;
+		dom_html_input_element_set_checked(g->node, false);
+		html__redraw_a_box(radio->html, b);
+	}
+}
+
+/* Ist ein Kästchen oder der Eintrag einer Liste anders als am Anfang? (Die
+ * Vorgabe im DOM bleibt, wenn jemand etwas anderes wählt.) */
+static bool anders_gewaehlt(const struct form_control *g)
+{
+	bool an = g->selected;
+	if (g->type == GADGET_SELECT) {
+		/* ohne Vorgabe gilt der erste Eintrag, bei mehreren der letzte */
+		const struct form_option *o, *soll = g->data.select.items;
+		for (o = g->data.select.items; o != NULL; o = o->next) {
+			if (dom_html_option_element_get_default_selected(o->node, &an) != DOM_NO_ERR)
+				continue;
+			if (g->data.select.multiple && an != o->selected)
+				return true;
+			if (an)
+				soll = o;
+		}
+		return !g->data.select.multiple && g->data.select.current != soll;
+	}
+	return (g->type == GADGET_CHECKBOX || g->type == GADGET_RADIO) &&
+	       dom_html_input_element_get_default_checked(g->node, &an) == DOM_NO_ERR && an != g->selected;
+}
+
+/* Hat jemand auf der Seite etwas eingetragen oder gewählt? (c/design.c) */
+bool ns_feld_ausgefuellt(html_content *htmlc);
+bool ns_feld_ausgefuellt(html_content *htmlc)
+{
+	struct box *b;
+	for (b = htmlc->layout; b != NULL; b = naechste_box(b, htmlc->layout)) {
+		struct form_control *g = b->gadget;
+		dom_string *alt;
+		char *jetzt;
+		int n;
+		bool gleich;
+		if (g != NULL && anders_gewaehlt(g))
+			return true;
+		if (g == NULL || !texty(g) || g->data.text.ta == NULL)
+			continue;
+		alt = g->data.text.initial;
+		n = textarea_get_text(g->data.text.ta, NULL, 0); /* (mit der Null am Ende) */
+		if (n <= 0)
+			continue;
+		if ((size_t)n - 1 != (alt != NULL ? dom_string_byte_length(alt) : 0))
+			return true;
+		jetzt = malloc((size_t)n);
+		gleich = jetzt != NULL && textarea_get_text(g->data.text.ta, jetzt, (unsigned)n) == n &&
+			 (n == 1 || memcmp(jetzt, dom_string_data(alt), (size_t)n - 1) == 0);
+		free(jetzt);
+		if (!gleich)
+			return true;
+	}
+	return false;
+}
+
 static bool feld_merken(struct umbau *u, struct box *b)
 {
 	struct feld *f;
@@ -224,9 +294,24 @@ static int objekte_zaehlen(struct content_html_object *o)
 	return n;
 }
 
-/* Objektliste `liste` freigeben (über die Funktionen von object.c, die
- * auch geplante Aufrufe abmelden); offene Abrufe zählen nicht mehr */
-static void objekte_freigeben(html_content *htmlc, struct content_html_object *liste, bool offen)
+void ns_spaet_nur(const void *baum); /* c/spaet.c */
+
+/* Hatte der Baum, der gerade ersetzt wird, das Bild `url`? */
+bool ns_neu_layout_hatte(html_content *htmlc, nsurl *url);
+bool ns_neu_layout_hatte(html_content *htmlc, nsurl *url)
+{
+	const struct umbau *u = umbau_von(htmlc);
+	const struct content_html_object *o;
+	for (o = u != NULL ? u->objekte : NULL; o != NULL; o = o->next)
+		if (o->content != NULL && nsurl_compare(hlcache_handle_get_url(o->content), url, NSURL_COMPLETE))
+			return true;
+	return false;
+}
+
+/* Objektliste `liste` des Baums `baum` freigeben (über die Funktionen von
+ * object.c, die auch geplante Aufrufe abmelden); offene Abrufe zählen nicht
+ * mehr */
+static void objekte_freigeben(html_content *htmlc, struct content_html_object *liste, const void *baum, bool offen)
 {
 	struct content_html_object *behalten = htmlc->object_list, *o;
 	for (o = liste; o != NULL; o = o->next) {
@@ -241,7 +326,10 @@ static void objekte_freigeben(html_content *htmlc, struct content_html_object *l
 	htmlc->object_list = liste;
 	if (offen)
 		html_object_close_objects(htmlc);
+	/* (ein Baum, von dem noch nichts steht, hat auch nichts gemerkt) */
+	ns_spaet_nur(baum != NULL ? baum : &behalten);
 	html_object_free_objects(htmlc);
+	ns_spaet_nur(NULL);
 	htmlc->object_list = behalten;
 }
 
@@ -574,7 +662,7 @@ static void zurueck(struct umbau *u)
 		for (c = fo->controls; c != NULL; c = c->next)
 			c->box = NULL;
 	/* teilweise gebauter neuer Baum und seine Objekte */
-	objekte_freigeben(htmlc, htmlc->object_list, false);
+	objekte_freigeben(htmlc, htmlc->object_list, htmlc->bctx, false);
 	htmlc->object_list = u->objekte;
 	htmlc->num_objects = u->anzahl_objekte;
 	if (htmlc->bctx != NULL && htmlc->bctx != u->bctx)
@@ -737,7 +825,7 @@ static void umbau_fertig(html_content *htmlc, bool ok)
 	}
 
 	/* 4. Alte Objekte und alten Baum freigeben */
-	objekte_freigeben(htmlc, u->objekte, htmlc->bw != NULL);
+	objekte_freigeben(htmlc, u->objekte, u->bctx, htmlc->bw != NULL);
 	htmlc->num_objects = (unsigned)objekte_zaehlen(htmlc->object_list);
 	alte_zeiger_loeschen(u->layout);
 	talloc_free(u->bctx);

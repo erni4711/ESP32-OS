@@ -55,7 +55,7 @@ pub fn is_low(pin: i32) -> bool {
     unsafe { sys::gpio_get_level(pin) == 0 }
 }
 
-/// Wie [`spawn_pinned`], aber mit dem Stapel im PSRAM (für große Stapel,
+/// Wie [`spawn_pinned`], aber mit dem Stapel im PSRAM (für grosse Stapel,
 /// z. B. Quake: einige Funktionen legen über 100 KB lokal an).
 pub fn spawn_pinned_psram(
     name: &'static CStr,
@@ -82,6 +82,25 @@ pub fn spawn_pinned_psram(
         sys::esp_pthread_set_cfg(&cfg);
     }
     handle
+}
+
+/// Je Kern ein Faden, der Programmen auf dem anderen beim Zeichnen hilft
+/// ([`kern::zuzweit`]). Er hat denselben Vorrang wie sie: Bild, Ton und
+/// Eingabe gehen vor. (Einer genügt nicht: Wer mit Kommazahlen oder Vektoren
+/// rechnet, bleibt auf dem Kern, auf dem er damit anfing.)
+pub fn helfer_starten() {
+    const VORRANG: usize = 3;
+    for (kern, name) in [c"hilfe0", c"hilfe1"].into_iter().enumerate() {
+        spawn_pinned_psram(name, kern as i32, VORRANG, 12 * 1024, move || kern::zuzweit::helfen(kern));
+    }
+    kern::zuzweit::WER_HILFT.get_or_init(|| || {
+        // SAFETY: nur Lesen; ein Wechsel des Kerns dazwischen kostet Zeit,
+        // sonst nichts.
+        unsafe {
+            let ich = sys::xTaskGetCurrentTaskHandle();
+            (sys::uxTaskPriorityGet(core::ptr::null_mut()) as usize <= VORRANG).then(|| usize::from(sys::xTaskGetCurrentTaskHandleForCore(0) == ich))
+        }
+    });
 }
 
 /// Startet einen Thread fest auf Kern `core` mit FreeRTOS-Priorität `prio`.
@@ -112,12 +131,20 @@ pub fn spawn_pinned(
     handle
 }
 
+/// Meldungen von ESP-IDF wieder ab „Info“. Bis `main` gelten nur Warnungen
+/// (sdkconfig.defaults): Jede Zeile hielt den Start 4 bis 7 ms auf.
+pub fn log_stufe() {
+    // SAFETY: gültiger Name, jederzeit erlaubt.
+    unsafe { sys::esp_log_level_set(c"*".as_ptr(), sys::esp_log_level_t_ESP_LOG_INFO) };
+}
+
 /// Set up logging: our own logger writes each line into a ring buffer through
 /// the console driver ([`crate::serial`]); an interrupt sends it.
 /// Der Weg über stdout schrieb blockierend mit 115200 Baud – ~9 ms je
 /// Zeile; die Statistik alle 2 s hielt die Spielschleife so ~70 ms an, ein
 /// sichtbarer Hänger. Ohne Treiber bleibt es beim Logger von ESP-IDF.
 pub fn log_einrichten() {
+    log_stufe();
     match crate::serial::init() {
         Ok(()) => {
             static LOGGER: SerialLog = SerialLog;

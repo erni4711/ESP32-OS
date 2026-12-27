@@ -18,6 +18,8 @@ use std::sync::Mutex;
 pub const BREITE: i32 = 196;
 /// Eckradius einer Kachel.
 pub const RUND: i32 = 22;
+/// So viel bleibt zwischen Temperatur und Wetterlage frei.
+const LUFT: i32 = 4;
 /// Abstand zum Rand und zwischen den Kacheln.
 pub const RAND: i32 = 8;
 
@@ -44,6 +46,15 @@ pub const ALLE: [Kachel; 9] = [Kachel::Uhr, Kachel::Wetter, Kachel::Akku, Kachel
 const ORDNUNG: [Kachel; 9] = [Kachel::Uhr, Kachel::Monat, Kachel::Notiz, Kachel::Foto, Kachel::Musik, Kachel::Wetter, Kachel::Akku, Kachel::Wecker, Kachel::Termin];
 /// So viele der ersten gibt es im Stil „KolibriOS“.
 pub const ALLE_ALT: usize = 4;
+
+/// Was die Einstellungen anbieten, mit der Stelle in [`ALLE`]: den Akku nur,
+/// wenn das Gerät seinen Stand kennt, sonst schaltete man etwas ein, das nie
+/// erscheint.
+pub fn angeboten() -> impl Iterator<Item = (usize, Kachel)> {
+    let n = if kern::thema::oldschool() { ALLE_ALT } else { ALLE.len() };
+    let akku = crate::konfig::AKKU.load(Relaxed) <= 100;
+    ALLE.into_iter().take(n).enumerate().filter(move |k| k.1 != Kachel::Akku || akku)
+}
 
 impl Kachel {
     pub fn bit(self) -> u16 {
@@ -86,10 +97,14 @@ impl Kachel {
     pub fn inhalt(self, s: &Stand) -> (Option<i64>, String) {
         match self {
             Kachel::Uhr => (s.minute, String::new()),
-            Kachel::Wetter => (None, format!("{:?}{:?}", s.ort, s.wetter)),
+            // der Stand altert, und ohne Daten zählt, ob WLAN da ist
+            Kachel::Wetter => {
+                let w = s.wetter.as_ref().map(|w| w.alt(s.minute)).unwrap_or_else(|| (None, kern::wlan::verbunden_mit().is_some()));
+                (None, format!("{:?}{:?}{w:?}", s.ort, s.wetter))
+            }
             Kachel::Akku => (s.akku.map(i64::from), String::new()),
             // „heute“ oder „morgen“ hängt an der Uhrzeit
-            Kachel::Wecker => (s.wecker.map(i64::from), wecker_tag(s)),
+            Kachel::Wecker => (s.schlummert.or(s.wecker).map(i64::from), wecker_kopf(s)),
             Kachel::Termin => (None, format!("{:?}", s.termin)),
             Kachel::Monat => (s.monat.map(|m| m.0), s.monat.map_or(String::new(), |m| m.1.to_string())),
             Kachel::Notiz => (None, format!("{:?}", s.notiz)),
@@ -103,6 +118,14 @@ impl Kachel {
 fn wecker_tag(s: &Stand) -> String {
     let naechstes = s.minute.zip(s.wecker).and_then(|(l, w)| Some((l / 60, crate::uhr::naechstes(l / 60, w, s.wecker_tage)?)));
     naechstes.map_or(String::new(), |(jetzt, dann)| crate::uhr::tag_text(jetzt, dann))
+}
+
+/// Über der Zeit; schlummert der Wecker, gilt die, bis zu der er schlummert.
+fn wecker_kopf(s: &Stand) -> String {
+    match s.schlummert {
+        Some(_) => t("Snoozing until", "Schlummert bis").into(),
+        None => format!("{} {}", t("Alarm", "Wecker"), wecker_tag(s)),
+    }
 }
 
 /// Höhe einer Kachel (eine Zeile des Rasters mit Luft).
@@ -122,6 +145,38 @@ pub struct WetterKurz {
     pub stand: String,
     /// Z128: am Ort ist es dunkel (Mond statt Sonne)
     pub nacht: bool,
+    /// Wann abgerufen (Unix-Sekunden, 0 = unbekannt)
+    pub um: u32,
+}
+
+impl WetterKurz {
+    /// Alter in Minuten zur Ortszeit `jetzt` (Sekunden seit 1970).
+    fn alter(&self, jetzt: Option<i64>) -> i64 {
+        jetzt.map_or(0, |j| (j - kern::zeit::lokal(i64::from(self.um))).div_euclid(60))
+    }
+
+    /// Von wann er ist, wenn er nicht mehr als Wetter von jetzt gilt; grau?
+    fn alt(&self, jetzt: Option<i64>) -> (Option<String>, bool) {
+        (jetzt.filter(|_| !self.frisch(jetzt)).map(|j| von_wann(self.um, j)), self.alter(jetzt) >= 24 * 60)
+    }
+
+    /// Gilt der Stand noch als Wetter von jetzt?
+    pub fn frisch(&self, jetzt: Option<i64>) -> bool {
+        self.alter(jetzt) < 3 * 60
+    }
+}
+
+/// Von wann ein alter Wert ist: „von 14:30“, „von gestern“, „vom 22.12.“.
+fn von_wann(um: u32, jetzt: i64) -> String {
+    let l = kern::zeit::lokal(i64::from(um));
+    let tag = l.div_euclid(86_400);
+    let (_, m, d) = kern::zeit::datum_aus_tagen(tag);
+    match jetzt.div_euclid(86_400) - tag {
+        _ if um == 0 => t("outdated", "veraltet").into(),
+        0 => format!("{} {:02}:{:02}", t("from", "von"), l.rem_euclid(86_400) / 3600, l.rem_euclid(3600) / 60),
+        1 => t("from yesterday", "von gestern").into(),
+        _ => format!("{} {d:02}.{m:02}.", t("from", "vom")),
+    }
 }
 
 static WETTER: Mutex<Option<WetterKurz>> = Mutex::new(None);
@@ -136,23 +191,24 @@ static NAECHSTER_ABRUF: AtomicU32 = AtomicU32::new(0);
 
 const SCHLUESSEL_WETTER: &str = "widget_weather";
 
-/// Text für die Konfiguration („temp;code;stand“, nachts mit „;n“).
+/// Text für die Konfiguration („temp;code;stand;n;um“, n nur nachts).
 pub fn wetter_text(w: &WetterKurz) -> String {
-    format!("{:.1};{};{}{}", w.temp, w.code, w.stand, if w.nacht { ";n" } else { "" })
+    format!("{:.1};{};{};{};{}", w.temp, w.code, w.stand, if w.nacht { "n" } else { "" }, w.um)
 }
 
 pub fn wetter_aus_text(s: &str) -> Option<WetterKurz> {
-    let mut t = s.trim().splitn(4, ';');
-    let temp = t.next()?.parse().ok()?;
+    let mut t = s.trim().splitn(5, ';');
+    let temp = kern::zahl::lesen(t.next()?)?;
     let code = t.next()?.parse().ok()?;
     let stand = t.next().unwrap_or("").chars().take(5).collect();
-    Some(WetterKurz { temp, code, stand, nacht: t.next() == Some("n") })
+    let nacht = t.next() == Some("n");
+    Some(WetterKurz { temp, code, stand, nacht, um: t.next().and_then(|u| u.parse().ok()).unwrap_or(0) })
 }
 
 /// Neuer Wetterstand (aus der Wetter-App oder dem Abruf der Kachel):
 /// merken und für den nächsten Start speichern.
 pub fn wetter_merken(w: &crate::wetter::Wetter) {
-    let k = WetterKurz { temp: w.temp, code: w.code, stand: w.stand.clone().unwrap_or_default(), nacht: w.nacht };
+    let k = WetterKurz { temp: w.temp, code: w.code, stand: w.stand.clone().unwrap_or_default(), nacht: w.nacht, um: kern::zeit::unix().max(0) as u32 };
     crate::konfig::widget_speichern(SCHLUESSEL_WETTER, &wetter_text(&k));
     setzen(&WETTER, Some(k));
     WETTER_GELESEN.store(true, Relaxed);
@@ -160,7 +216,7 @@ pub fn wetter_merken(w: &crate::wetter::Wetter) {
 
 /// Wetterstand ohne Abruf setzen (Tests).
 pub fn wetter_setzen_test(temp: f64, code: u32) {
-    setzen(&WETTER, Some(WetterKurz { temp, code, stand: "07:00".into(), nacht: false }));
+    setzen(&WETTER, Some(WetterKurz { temp, code, stand: "07:00".into(), nacht: false, um: kern::zeit::unix().max(0) as u32 }));
     WETTER_GELESEN.store(true, Relaxed);
 }
 
@@ -193,6 +249,11 @@ fn ort() -> Option<String> {
     holen(&ORT)
 }
 
+/// Nur die Stadt: „Zürich, Kanton Zürich, Schweiz“ passt in keine Kachel.
+fn stadt(ort: &str) -> &str {
+    ort.split(',').next().unwrap_or(ort).trim()
+}
+
 fn wetter() -> Option<WetterKurz> {
     if !WETTER_GELESEN.swap(true, Relaxed) {
         let w = crate::konfig::widget_lesen(SCHLUESSEL_WETTER).and_then(|s| wetter_aus_text(&s));
@@ -214,6 +275,8 @@ pub struct Stand {
     pub wecker: Option<u32>,
     /// Z133: an welchen Tagen (`konfig::WECKER_TAGE`)
     pub wecker_tage: u8,
+    /// Bis zu dieser Minute des Tages schlummert er
+    pub schlummert: Option<u32>,
     /// Nächster Termin heute oder morgen.
     pub termin: Option<TerminKurz>,
     /// Monatsblatt: heute (Tage seit 1970), Tage mit Terminen (Bit 0 = der 1.)
@@ -269,8 +332,12 @@ fn monat(heute: i64) -> (i64, u32) {
 
 impl Stand {
     /// Weckzeit für den Sperrbildschirm: nur, wenn er in den nächsten 24
-    /// Stunden klingelt (oder die Uhr nicht gestellt ist).
+    /// Stunden klingelt (oder die Uhr nicht gestellt ist); schlummert er,
+    /// wann er wieder klingelt.
     pub fn wecker_bald(&self) -> Option<u32> {
+        if self.schlummert.is_some() {
+            return self.schlummert;
+        }
         let w = self.wecker?;
         let Some(jetzt) = self.minute.map(|l| l / 60) else { return Some(w) };
         crate::uhr::naechstes(jetzt, w, self.wecker_tage).filter(|n| n - jetzt <= 1440).map(|_| w)
@@ -297,6 +364,7 @@ pub fn stand() -> Stand {
         akku: (akku <= 100).then_some(akku),
         wecker: (w & 1 << 16 != 0).then_some(w & 0xFFFF),
         wecker_tage: crate::konfig::WECKER_TAGE.load(Relaxed),
+        schlummert: crate::uhr::schlummer_lokal().map(|m| m.rem_euclid(1440) as u32),
         termin: minute.filter(|_| neu(Kachel::Termin)).and_then(|m| termin(m / 60)),
         monat: minute.filter(|_| neu(Kachel::Monat)).map(|m| monat(m.div_euclid(86_400))),
         notiz: neu(Kachel::Notiz).then(|| crate::notizkachel::kurz(unix.div_euclid(60) as u32)).flatten(),
@@ -316,7 +384,7 @@ pub fn kacheln(s: &Stand, y0: i32, hoehe: i32) -> Vec<(Kachel, i32, i32)> {
         let da = s.an & k.bit() != 0
             && match k {
                 Kachel::Akku => s.akku.is_some(),
-                Kachel::Wecker => s.wecker.is_some(),
+                Kachel::Wecker => s.schlummert.or(s.wecker).is_some(),
                 Kachel::Termin => s.termin.is_some(),
                 Kachel::Monat => s.monat.is_some(),
                 Kachel::Notiz | Kachel::Foto | Kachel::Musik => !kern::thema::oldschool(),
@@ -364,10 +432,7 @@ pub fn malen(art: Kachel, l: ui::Lage, s: &Stand, k: Option<&Kulisse>) {
     GEZEICHNET.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     // vor dem Zeichnen: das belegt Speicher
     let foto = (art == Kachel::Foto).then(|| crate::fotorahmen::kachel_puffer(l.2, l.3)).flatten();
-    let zeilen = match &s.notiz {
-        Some(n) if art == Kachel::Notiz => kern::glatt::umbrechen(Schrift::Klein, &n.text, l.2 - 32),
-        _ => Vec::new(),
-    };
+    let zeilen = notizzeilen(art, l, s);
     let musik = s.musik.as_ref().filter(|_| art == Kachel::Musik).map(|m| {
         (m, zwei_zeilen(Schrift::KleinFett, &m.titel, l.2 - MUSIK_TEXT - MUSIK_RAND_R), if m.cover != 0 { crate::musik::cover_gross() } else { None })
     });
@@ -387,15 +452,24 @@ pub fn malen(art: Kachel, l: ui::Lage, s: &Stand, k: Option<&Kulisse>) {
     });
 }
 
-/// Text auf höchstens zwei Zeilen, nur zwischen Wörtern getrennt; was zu
-/// breit bleibt, kürzt das Zeichnen mit „…“.
-fn zwei_zeilen(stil: Schrift, s: &str, platz: i32) -> Vec<String> {
-    let s = s.trim();
-    if kern::glatt::breite(stil, s) <= platz {
-        return vec![s.to_string()];
+fn notizzeilen(art: Kachel, l: ui::Lage, s: &Stand) -> Vec<String> {
+    match &s.notiz {
+        Some(n) if art == Kachel::Notiz => kern::glatt::umbrechen(Schrift::Klein, &n.text, l.2 - 32),
+        _ => Vec::new(),
     }
-    let trennung = s.match_indices(' ').map(|(i, _)| i).take_while(|&i| kern::glatt::breite(stil, &s[..i]) <= platz).last().or_else(|| s.find(' '));
-    trennung.map_or_else(|| vec![s.to_string()], |i| vec![s[..i].to_string(), s[i + 1..].to_string()])
+}
+
+/// Nur die Schriftzeichen eines Widgets holen, ehe es gezeichnet wird: `z`
+/// liegt daneben (`shell::start`).
+pub fn vorwaermen(z: &mut Zeichner<'_>, art: Kachel, l: ui::Lage, s: &Stand) {
+    zeichnen(z, art, l, s, None, (0, 0));
+    z_notiz(z, farben_bei(l, None, (0, 0)), l, &notizzeilen(art, l, s));
+}
+
+/// [`ui::zwei_zeilen`] als Liste von einer oder zwei Zeilen.
+fn zwei_zeilen(stil: Schrift, s: &str, platz: i32) -> Vec<String> {
+    let (a, b) = ui::zwei_zeilen(stil, s, platz);
+    if b.is_empty() { vec![a.to_string()] } else { vec![a.to_string(), b.to_string()] }
 }
 
 const MUSIK_RAND: i32 = 14;
@@ -489,20 +563,26 @@ pub fn zeichnen(z: &mut Zeichner<'_>, art: Kachel, l: ui::Lage, s: &Stand, k: Op
                 Some(l) => (format!("{:02}:{:02}", l.rem_euclid(86_400) / 3600, l.rem_euclid(3600) / 60), datum_text(l)),
                 None => ("--:--".to_string(), t("Clock not set", "Uhr nicht gestellt").to_string()),
             };
-            kopf(z, &d, platz);
-            ui::z_text(z, tx - 2, unten, platz + 4, Schrift::Mittel, &hm, f.text);
+            // (die Ziffern sind höher als in den übrigen Kacheln)
+            ui::z_text(z, tx, oben - 2, platz, Schrift::KleinFett, &d, f.text2);
+            ui::z_text(z, tx - 2, unten + 2, platz + 4, Schrift::Mittel, &hm, f.text);
         }
         Kachel::Wetter => match (&s.ort, &s.wetter) {
             (Some(o), Some(w0)) => {
-                kopf(z, o, platz - 56);
+                kopf(z, stadt(o), platz - 44);
                 let tt = crate::wetter::temp(w0.temp);
-                let b = ui::z_text(z, tx - 1, unten, 90, Schrift::Riesig, &tt, f.text);
-                ui::z_text(z, tx + b + 6, unten + 4, platz - b - 62, Schrift::Klein, crate::wetter::art_text(w0.code), f.text2);
-                crate::wetterbild::malen_mit(z, (x + w - 64, y + (h - 52) / 2, 52), w0.code, w0.nacht, None, crate::wetter::farbsatz(f));
+                // alte Werte nicht als Wetter von jetzt ausgeben
+                let (alt, grau) = w0.alt(s.minute);
+                let b = ui::z_text(z, tx - 1, unten, 90, Schrift::Riesig, &tt, if grau { f.text2 } else { f.text });
+                // (unter dem Bild: daneben blieb für „Thunderstorm“ kein Platz;
+                // das Gradzeichen steht höher und stört nicht)
+                let b = b - kern::glatt::breite(Schrift::Riesig, "°");
+                ui::z_rechts(z, tx + platz, y + h - 15, platz - b - LUFT, Schrift::Klein, alt.as_deref().unwrap_or(crate::wetter::art_text(w0.code)), f.text2);
+                crate::wetterbild::malen_mit(z, (tx + platz - 38, y + 6, 40), w0.code, w0.nacht, None, crate::wetter::farbsatz(f));
             }
             (Some(o), None) => {
-                kopf(z, o, platz);
-                ui::z_text(z, tx, unten, platz, Schrift::Text, t("Waiting for Wi-Fi", "Wartet auf WLAN"), f.text);
+                kopf(z, stadt(o), platz);
+                ui::z_text(z, tx, unten, platz, Schrift::Text, if kern::wlan::verbunden_mit().is_some() { t("No data yet", "Noch keine Daten") } else { t("Waiting for Wi-Fi", "Wartet auf WLAN") }, f.text);
             }
             (None, _) => {
                 kopf(z, t("Weather", "Wetter"), platz);
@@ -518,18 +598,23 @@ pub fn zeichnen(z: &mut Zeichner<'_>, art: Kachel, l: ui::Lage, s: &Stand, k: Op
             ui::z_schleier(z, (bx, cy - 13, 48, 26), 8, f.bahn);
             ui::z_schleier(z, (bx + 50, cy - 5, 4, 10), 2, f.bahn);
             let b = (42 * i32::from(p.min(100)) / 100).max(6);
-            ui::z_schleier(z, (bx + 3, cy - 10, b, 20), 5, (if p < 20 { f.rot } else { f.gruen }, 256));
+            ui::z_schleier(z, (bx + 3, cy - 10, b, 20), 5, (if p < 20 { f.rot } else { kern::thema::GRUEN_FLAECHE }, 256));
         }
         Kachel::Wecker => {
-            let m = s.wecker.unwrap_or(0);
-            kopf(z, &format!("{} {}", t("Alarm", "Wecker"), wecker_tag(s)), platz);
+            let m = s.schlummert.or(s.wecker).unwrap_or(0);
+            kopf(z, &wecker_kopf(s), platz);
             ui::z_text(z, tx - 1, unten, 120, Schrift::Riesig, &format!("{:02}:{:02}", m / 60, m % 60), f.text);
             ui::z_zeichen(z, x + w - 40, y + h / 2, 24, Zeichen::Glocke, kern::thema::akzent_text_auf(f));
         }
         Kachel::Termin => {
             let Some(e) = &s.termin else { return };
             kopf(z, &format!("{} {}", if e.morgen { t("Tomorrow", "Morgen") } else { t("Today", "Heute") }, e.zeit), platz - 34);
-            ui::z_text(z, tx, unten, platz, Schrift::Titel, &e.titel, f.text);
+            // gross, wenn es in eine Zeile passt
+            let stil = if kern::glatt::breite(Schrift::Titel, &e.titel) <= platz { Schrift::Titel } else { Schrift::TextFett };
+            let (a, b) = ui::zwei_zeilen(stil, &e.titel, platz);
+            let d = if b.is_empty() { 0 } else { 9 };
+            ui::z_text(z, tx, unten - d, platz, stil, a, f.text);
+            ui::z_text(z, tx, unten + d, platz, stil, b, f.text);
             ui::z_zeichen(z, x + w - 26, oben + 1, 20, Zeichen::Kalender, kern::thema::akzent_text_auf(f));
         }
         Kachel::Monat => {
@@ -644,6 +729,11 @@ fn wetter_abrufen(o: &crate::wetter::Ort, jetzt: u32) -> bool {
         _ => None,
     };
     kern::sys::debug_text(&format!("Widget Wetter: {:?}", neu.as_ref().map(|w| (w.temp, w.code))));
+    // Inzwischen ein anderer Ort (Wetter-App)? Dann gilt es nicht, und der
+    // neue ist gleich an der Reihe
+    if crate::konfig::wetter_ort().as_ref() != Some(o) {
+        return false;
+    }
     match neu {
         Some(w) => {
             wetter_merken(&w);
@@ -672,19 +762,75 @@ mod tests {
         assert_eq!(z(""), [""]);
     }
 
+    /// Neben der Temperatur steht die Wetterlage immer ganz da („Partly
+    /// cloudy“ und „outdated“ waren abgeschnitten).
+    #[test]
+    fn wetterlage_nie_abgeschnitten() {
+        let platz = BREITE - 32 - kern::glatt::breite(Schrift::Riesig, "−28") - LUFT;
+        // (die Sprache gilt für alle Tests zugleich, darum Deutsch von Hand)
+        let deutsch = ["Klar", "Teils bewölkt", "Bewölkt", "Nebel", "Nieselregen", "Regen", "Schnee", "Gewitter"];
+        let alt = ["outdated", "veraltet", "from 20:00", "von 20:00", "from yesterday", "von gestern", "from 28.12.", "vom 28.12."];
+        for text in [0, 2, 3, 45, 51, 61, 71, 95].map(crate::wetter::art_text).into_iter().chain(deutsch).chain(alt) {
+            let b = kern::glatt::breite(Schrift::Klein, text);
+            println!("{text}: {b} von {platz}");
+            assert!(b <= platz, "„{text}“: {b} von {platz}");
+        }
+    }
+
+    /// Während der Abruf läuft, wählt jemand einen anderen Ort: Das Wetter
+    /// des alten stand dann bis zu 30 Minuten unter dem neuen Namen.
+    #[test]
+    fn anderer_ort_waehrend_des_abrufs() {
+        use crate::wetter::Ort;
+        static FALL: AtomicU32 = AtomicU32::new(0);
+        struct Netz;
+        impl kern::abruf::Abrufer for Netz {
+            fn text(&self, _: &str) -> Result<(i32, String), String> {
+                let fall = FALL.load(Relaxed);
+                if fall > 0 {
+                    crate::konfig::wetter_ort_setzen(&Ort { name: "Bern".into(), lat: 46.948, lon: 7.4474 });
+                }
+                if fall == 2 {
+                    return Err("Zeitüberschreitung".into());
+                }
+                Ok((200, r#"{"current":{"time":"2026-11-25T14:30","temperature_2m":4.6,"relative_humidity_2m":81,"weather_code":61,"wind_speed_10m":12.3},"daily":{"time":["2026-11-25"],"weather_code":[61],"temperature_2m_max":[6.1],"temperature_2m_min":[1.2]}}"#.into()))
+            }
+        }
+        let tmp = std::env::temp_dir().join(format!("esp32os_widget_ort_{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join("settings")).unwrap();
+        kern::datei::einhaengen("/sys", &tmp);
+        assert!(kern::abruf::abrufer_setzen(Box::new(Netz)));
+        let alt = Ort { name: "Zürich".into(), lat: 47.3769, lon: 8.5417 };
+        let mut ist = Vec::new();
+        for fall in 0..3 {
+            assert!(crate::konfig::wetter_ort_setzen(&alt));
+            FALL.store(fall, Relaxed);
+            let neu = wetter_abrufen(&crate::konfig::wetter_ort().unwrap(), 1000);
+            ist.push((neu, wetter().is_some(), NAECHSTER_ABRUF.load(Relaxed)));
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        // gleicher Ort; anderer Ort; anderer Ort und kein Netz: gleich nochmals
+        assert_eq!(ist, [(true, true, 2800), (false, false, 0), (false, false, 0)]);
+    }
+
     #[test]
     fn wetter_text_hin_und_zurueck() {
         for nacht in [false, true] {
-            let w = WetterKurz { temp: -3.4, code: 61, stand: "14:30".into(), nacht };
+            let w = WetterKurz { temp: -3.4, code: 61, stand: "14:30".into(), nacht, um: 1_798_000_000 };
             assert_eq!(wetter_aus_text(&wetter_text(&w)), Some(w));
         }
+        // ein Stand ohne Zeit (alte Fassung) gilt als alt
+        assert!(wetter_aus_text("5.0;3;14:30;n").is_some_and(|w| w.nacht && w.um == 0 && !w.frisch(Some(1_800_000_000))));
+        let um = 1_797_940_800; // 22.12.2026 12:00 UTC
+        let jetzt = kern::zeit::lokal(i64::from(um));
+        assert_eq!([2, 5, 20, 50].map(|h| von_wann(um, jetzt + h * 3600)), ["from 13:00", "from 13:00", "from yesterday", "from 22.12."]);
         assert_eq!(wetter_aus_text("x;1;"), None);
         assert_eq!(wetter_aus_text("5.0;3;").map(|w| w.stand), Some(String::new()));
     }
 
     #[test]
     fn kacheln_je_nach_stand() {
-        let mut s = Stand { an: 0x0F, minute: Some(0), ort: None, wetter: None, akku: None, wecker: None, wecker_tage: 127, termin: None, monat: None, notiz: None, foto: Default::default(), musik: None };
+        let mut s = Stand { an: 0x0F, minute: Some(0), ort: None, wetter: None, akku: None, wecker: None, wecker_tage: 127, schlummert: None, termin: None, monat: None, notiz: None, foto: Default::default(), musik: None };
         let k: Vec<Kachel> = kacheln(&s, 8, 400).iter().map(|k| k.0).collect();
         assert_eq!(k, [Kachel::Uhr, Kachel::Wetter], "ohne Akkumessung und Wecker");
         s.akku = Some(80);
@@ -705,7 +851,7 @@ mod tests {
     /// Neu gezeichnet wird nur, was sich geändert hat.
     #[test]
     fn inhalt_je_kachel() {
-        let a = Stand { an: 0x0F, minute: Some(6 * 3600), ort: None, wetter: None, akku: Some(80), wecker: Some(7 * 60), wecker_tage: 127, termin: None, monat: None, notiz: None, foto: Default::default(), musik: None };
+        let a = Stand { an: 0x0F, minute: Some(6 * 3600), ort: None, wetter: None, akku: Some(80), wecker: Some(7 * 60), wecker_tage: 127, schlummert: None, termin: None, monat: None, notiz: None, foto: Default::default(), musik: None };
         let mut b = a.clone();
         b.minute = Some(6 * 3600 + 60);
         let anders = |x: &Stand, y: &Stand| ALLE.into_iter().filter(|k| k.inhalt(x) != k.inhalt(y)).collect::<Vec<_>>();
@@ -719,6 +865,21 @@ mod tests {
         assert_eq!((wecker_tag(&c).as_str(), c.wecker_bald()), ("Mon", None));
         c.minute = Some(3 * 86_400 + 8 * 3600);
         assert_eq!((wecker_tag(&c).as_str(), c.wecker_bald()), ("tomorrow", Some(7 * 60)));
+        // schlummert er, steht dort, wann er wieder klingelt (auch ein
+        // Wecker, der nur einmal klingelt und schon aus ist)
+        c.schlummert = Some(7 * 60 + 10);
+        assert_eq!(c.wecker_bald(), Some(7 * 60 + 10));
+        c.wecker = None;
+        assert_eq!(c.wecker_bald(), Some(7 * 60 + 10));
+        // und die Kachel auf dem Desktop bleibt, mit derselben Zeit
+        assert!(c.sichtbar().contains(&Kachel::Wecker));
+        assert_eq!(Kachel::Wecker.inhalt(&c), (Some(7 * 60 + 10), "Snoozing until".into()));
+        // ohne neuen Abruf (kein WLAN) altert das Wetter: nach drei Stunden
+        // steht dort, von wann es ist, nach einem Tag wird es grau
+        c.wetter = Some(WetterKurz { temp: 5.0, code: 61, stand: String::new(), nacht: false, um: 1_797_940_800 });
+        let nach = |h: i64| Stand { minute: Some(kern::zeit::lokal(1_797_940_800) + h * 3600), ..c.clone() };
+        let wetter = |a, b| Kachel::Wetter.inhalt(&nach(a)) == Kachel::Wetter.inhalt(&nach(b));
+        assert_eq!([wetter(0, 2), wetter(2, 4), wetter(4, 5), wetter(5, 20), wetter(20, 25)], [true, false, true, false, false]);
     }
 
     #[test]

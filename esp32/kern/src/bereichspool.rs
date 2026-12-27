@@ -14,16 +14,51 @@
 //! ([`gross_holen`]). Dauerlauf 23.12.: 2,6 MB frei, grösster Block 488 KB –
 //! kein Programm startete mehr, während im Pool 14 MB leer standen.
 //!
+//! Was ein grosses Programm nicht benutzt, kommt bei Bedarf vom Ende seines
+//! Bereichs hierher zurück ([`crate::heap::Heap::abgeben`]). Neues liegt dann
+//! möglichst nicht gleich dahinter, damit er wieder wachsen kann.
+//!
 //! Reine Buchhaltung über Adressen (kein Zugriff auf den Speicher selbst):
 //! am PC prüfbar.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-/// Bereiche darunter gelten als klein (vom oberen Ende).
-pub const GRENZE_KLEIN: usize = 2 * 1024 * 1024;
+/// Bereiche darunter gelten als klein (vom oberen Ende): alle, die nicht mit
+/// weniger Heap starten können. Mit 2 MB als Grenze lag der Musikplayer unten
+/// zwischen den Fensterbildern, und neben ihm war für den Browser kein Platz.
+pub const GRENZE_KLEIN: usize = 4 * 1024 * 1024;
 /// Ausrichtung der Bereiche.
-pub const AUSRICHTUNG: usize = 64;
+pub const AUSRICHTUNG: usize = 128;
+
+/// So viel vom freien PSRAM bleibt beim Anlegen des Pools neben ihm, für das
+/// System: Fensterbilder, Hintergrund, Glas, Abrufe. Mit 4 MB blieben im
+/// Dauertest 0,4–1,3 MB. Reicht es nicht, weichen grosse Blöcke in den Pool
+/// aus ([`gross_holen`]) – umgekehrt geht es nicht: Mit 9,5 MB in 1280 × 720
+/// passte der Bereich des Browsers (10,9 MB) neben den Diensten nie ganz in
+/// den Pool, mit 7,5 MB neben einem Programm auch mit dem kleinsten Heap nicht.
+/// (Was nur in den Heap kann, sind Belegungen der Firmware und kleine Blöcke:
+/// zusammen keine 2 MB.)
+pub fn system_reserve() -> usize {
+    9 * 512 * 1024
+}
+
+/// So viel lässt ein Programm, dessen Bereich wieder wächst, am Stück übrig:
+/// Startmenü und Meldungen sollen auch neben ihm noch Platz finden.
+const REST: usize = 512 * 1024;
+
+/// Bis hier ist ein Block des Systems ein Krümel: Er passt auch in dessen Heap,
+/// wenn der fast voll ist.
+const KRUEMEL: usize = 16 * 1024;
+
+/// Grösse des Pools bei `block` Bytes freiem PSRAM am Stück.
+pub fn groesse(block: usize) -> usize {
+    // Wo die Bilder klein sind (Guition), hat der Pool reichlich, und dem
+    // System blieben beim Laden grosser Webseiten nur 91 KB: Die Puffer der
+    // Verbindungen nehmen dort kurz über 400 KB
+    let mehr = block.saturating_sub(21 << 20) / 4;
+    block.saturating_sub(system_reserve() + mehr) / 1024 * 1024
+}
 
 /// Reservierung nach dem Speicherbedarf der aktivierten Programme begrenzen.
 pub fn reservierung(block: usize, reserve: usize, browser_an: bool) -> usize {
@@ -64,29 +99,46 @@ impl Pool {
         if n < GRENZE_KLEIN {
             self.von_oben(n)
         } else {
-            // gross: niedrigstes passendes Stück, vom unteren Ende
-            let i = self.frei.iter().position(|&(_, l)| l >= n)?;
-            let (a, l) = self.frei[i];
-            if l == n {
-                self.frei.remove(i);
-            } else {
-                self.frei[i] = (a + n, l - n);
-            }
-            Some(a)
+            // gross: das kleinste passende Stück (bei gleichen das unterste),
+            // vom unteren Ende – so bleibt das grösste für das Fenster und
+            // das nächste Programm ganz
+            let i = (0..self.frei.len()).filter(|&i| self.frei[i].1 >= n).min_by_key(|&i| self.frei[i].1)?;
+            Some(self.aus(i, n, false))
         }
+    }
+
+    /// `n` Bytes aus dem Stück `i`, vom oberen oder unteren Ende. Hat es ein
+    /// Programm abgegeben, immer vom oberen: Es braucht es vielleicht wieder.
+    fn aus(&mut self, i: usize, n: usize, oben: bool) -> usize {
+        let (a, l) = self.frei[i];
+        let oben = oben || crate::alloc::abgegeben(a);
+        if l == n {
+            self.frei.remove(i);
+            return a;
+        }
+        self.frei[i] = if oben { (a, l - n) } else { (a + n, l - n) };
+        if oben { a + l - n } else { a }
+    }
+
+    /// Block für das System ([`gross_holen`]). Was oben bleibt, füllt zuerst
+    /// das kleinste passende Stück: So schliessen sich Lücken. Was weichen
+    /// kann, geht dagegen immer ganz nach unten: In einer Lücke zwischen den
+    /// Programmen drängte es das nächste davon ab. Ein Krümel, der lange
+    /// bleibt, kommt nicht dorthin, wo ein Programm Platz abgegeben hat: Ist
+    /// das zu Ende, teilte er den Pool.
+    fn holen_an(&mut self, n: usize, ort: Ort) -> Option<usize> {
+        let n = aufrunden(n.max(1));
+        let ab = if let Ort::Ueber(p) = ort { self.frei.partition_point(|&(a, _)| a <= p) } else { 0 };
+        let mut passend = (ab..self.frei.len()).filter(|&i| self.frei[i].1 >= n);
+        let i = if let Ort::Unten | Ort::Unter(_) = ort { passend.next().filter(|&i| if let Ort::Unter(p) = ort { self.frei[i].0 < p } else { true })? } else { passend.rev().filter(|&i| ort != Ort::Oben || n >= KRUEMEL || !crate::alloc::abgegeben(self.frei[i].0)).min_by_key(|&i| self.frei[i].1)? };
+        Some(self.aus(i, n, !matches!(ort, Ort::Unten | Ort::Unter(_))))
     }
 
     /// Vom oberen Ende des höchsten passenden Stücks.
     fn von_oben(&mut self, n: usize) -> Option<usize> {
         let n = aufrunden(n.max(1));
         let i = self.frei.iter().rposition(|&(_, l)| l >= n)?;
-        let (a, l) = self.frei[i];
-        if l == n {
-            self.frei.remove(i);
-        } else {
-            self.frei[i] = (a, l - n);
-        }
-        Some(a + l - n)
+        Some(self.aus(i, n, true))
     }
 
     /// Bereich zurückgeben (mit den Nachbarn verschmelzen).
@@ -106,6 +158,31 @@ impl Pool {
         }
     }
 
+    /// Freies Stück, das bei `ende` beginnt, und wie viel davon ein Programm
+    /// nehmen darf, dessen Bereich dort endet ([`REST`]).
+    fn dahinter(&self, ende: usize) -> (usize, usize) {
+        let l = self.frei.iter().find(|f| f.0 == ende).map_or(0, |f| f.1);
+        let genug = self.frei.iter().any(|f| f.0 != ende && f.1 >= REST);
+        (l, if genug { l } else { l.saturating_sub(REST) })
+    }
+
+    /// Hängt an einen Bereich, der bei `ende` aufhört, mindestens `min` und
+    /// höchstens `max` Byte an (Vielfache der Ausrichtung); so viele waren es,
+    /// 0: kein Platz.
+    fn anhaengen(&mut self, ende: usize, min: usize, max: usize) -> usize {
+        let n = self.dahinter(ende).1.min(max / AUSRICHTUNG * AUSRICHTUNG);
+        if n == 0 || n < min {
+            return 0;
+        }
+        self.frei.retain_mut(|f| {
+            if f.0 == ende {
+                *f = (ende + n, f.1 - n);
+            }
+            f.1 > 0
+        });
+        n
+    }
+
     /// Freie Bytes und grösstes freies Stück.
     pub fn stand(&self) -> (usize, usize) {
         (self.frei.iter().map(|&(_, l)| l).sum(), self.frei.iter().map(|&(_, l)| l).max().unwrap_or(0))
@@ -121,6 +198,28 @@ struct Gemeinsam {
     pool: Pool,
     /// Blöcke des Systems (Adresse, Länge): nur sie nimmt [`gross_frei`]
     gross: Vec<(usize, usize)>,
+}
+
+impl Gemeinsam {
+    /// Ein kleiner Bereich von `n` Byte läge weiter unten als nötig: Blöcke des
+    /// Systems, an deren Stelle er Platz hätte, die obersten zuerst (0: keiner
+    /// mehr).
+    #[cfg_attr(target_os = "espidf", optimize(size))]
+    fn im_weg(&self, n: usize) -> [usize; 4] {
+        let (n, frei) = (aufrunden(n.max(1)), &self.pool.frei);
+        let jetzt = frei.iter().rfind(|f| f.1 >= n).map_or(0, |f| f.0 + f.1 - n);
+        // (samt dem freien Platz davor und danach)
+        let platz = |&(a, l): &(usize, usize)| {
+            let e = a + aufrunden(l);
+            e - a + frei.iter().filter(|f| f.0 + f.1 == a || f.0 == e).map(|f| f.1).sum::<usize>()
+        };
+        let (mut aus, mut bis) = ([0; 4], usize::MAX);
+        for a in &mut aus {
+            bis = self.gross.iter().filter(|b| b.0 > jetzt && b.0 < bis && platz(b) >= n).map(|b| b.0).max().unwrap_or(0);
+            *a = bis;
+        }
+        aus
+    }
 }
 
 /// Der Pool des Boards; am PC nur in Tests angelegt. Die Sperre ist ein
@@ -151,6 +250,12 @@ pub fn angelegt() -> bool {
     BIS.load(Ordering::Acquire) != 0
 }
 
+/// Hat der Pool mehr, als ein grosses Programm und die Bilder brauchen?
+/// (Guition 18,1 MB, Waveshare 15,4 MB)
+pub(crate) fn reichlich() -> bool {
+    BIS.load(Ordering::Acquire) - VON.load(Ordering::Acquire) > 17 << 20
+}
+
 /// Bereich für ein Programm; None: kein Pool oder kein Platz.
 pub fn bereich_holen(n: usize) -> Option<usize> {
     crate::kern_abschnitt(|| pool().as_mut()?.pool.holen(n))
@@ -167,6 +272,16 @@ pub fn bereich_frei(p: usize, n: usize) -> bool {
     })
 }
 
+/// Wie [`Pool::dahinter`].
+pub(crate) fn dahinter(ende: usize) -> (usize, usize) {
+    crate::kern_abschnitt(|| pool().as_ref().map_or((0, 0), |g| g.pool.dahinter(ende)))
+}
+
+/// Wie [`Pool::anhaengen`].
+pub(crate) fn anhaengen(ende: usize, min: usize, max: usize) -> usize {
+    crate::kern_abschnitt(|| pool().as_mut().map_or(0, |g| g.pool.anhaengen(ende, min, max)))
+}
+
 /// Freie Bytes, grösstes freies Stück und Bytes in Blöcken des Systems.
 pub fn stand() -> Option<(usize, usize, usize)> {
     if !angelegt() {
@@ -175,26 +290,65 @@ pub fn stand() -> Option<(usize, usize, usize)> {
     crate::kern_abschnitt(|| pool().as_ref().map(|g| (g.pool.stand().0, g.pool.stand().1, g.gross.iter().map(|&(_, l)| l).sum())))
 }
 
+/// Der Pool der Reihe nach (für Tests): Abstand vom Anfang und Länge in KB,
+/// `S` ein Block des Systems, `-` frei; was fehlt, gehört Programmen.
+#[cfg(not(target_os = "espidf"))]
+pub fn karte() -> String {
+    crate::kern_abschnitt(|| {
+        let g = pool();
+        let Some(g) = g.as_ref() else { return String::new() };
+        let mut v: Vec<(usize, usize, char)> = g.gross.iter().map(|&(a, l)| (a, l, 'S')).chain(g.pool.frei.iter().map(|&(a, l)| (a, l, '-'))).collect();
+        crate::ordnen::Ordnen::ordnen_je(&mut v[..], |b| b.0);
+        v.iter().map(|&(a, l, c)| format!("{}{c}{} ", (a - g.pool.anfang) / 1024, l / 1024)).collect()
+    })
+}
+
+/// Wo im Pool ein Block des Systems liegen soll.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ort {
+    /// Bei den kleinen Programmen: was vielleicht lange bleibt.
+    Oben,
+    /// Wo sonst grosse Programme liegen: Fensterbilder und Zwischenspeicher.
+    /// Braucht eines den Platz, weichen sie ([`crate::ablegen`]); bei den
+    /// kleinen Programmen hinterliessen sie Lücken, die niemand mehr
+    /// schliessen kann.
+    Unten,
+    /// Wie `Oben`, aber nur über dieser Adresse.
+    Ueber(usize),
+    /// Wie `Unten`, aber nur unter dieser Adresse.
+    Unter(usize),
+}
+
+/// Wie [`Gemeinsam::im_weg`].
+pub(crate) fn im_weg(n: usize) -> [usize; 4] {
+    crate::kern_abschnitt(|| pool().as_ref().map_or([0; 4], |g| g.im_weg(n)))
+}
+
 /// Block für das System; null: kein Pool oder kein Platz.
-pub(crate) fn gross_holen(n: usize) -> *mut u8 {
+pub(crate) fn gross_holen(n: usize, ort: Ort) -> *mut u8 {
     if !angelegt() {
         return core::ptr::null_mut();
     }
     let p = crate::kern_abschnitt(|| {
         let mut g = pool();
         let g = g.as_mut().filter(|g| g.gross.len() < MAX_GROSS)?;
-        let p = g.pool.von_oben(n)?;
+        let p = g.pool.holen_an(n, ort)?;
         g.gross.push((p, n));
         Some(p)
     });
     p.map_or(core::ptr::null_mut(), |p| p as *mut u8)
 }
 
+/// Liegt die Adresse im Pool?
+pub(crate) fn enthaelt(p: usize) -> bool {
+    (VON.load(Ordering::Acquire)..BIS.load(Ordering::Acquire)).contains(&p)
+}
+
 /// Block des Systems zurückgeben; None: Die Adresse liegt nicht im Pool.
 /// Some(false): Sie liegt darin, ist aber kein Block des Systems (doppelt
 /// freigegeben, oder das Programm, dem er gehörte, ist beendet).
 pub(crate) fn gross_frei(p: usize) -> Option<bool> {
-    if !(VON.load(Ordering::Acquire)..BIS.load(Ordering::Acquire)).contains(&p) {
+    if !enthaelt(p) {
         return None;
     }
     crate::kern_abschnitt(|| {
@@ -249,6 +403,65 @@ mod tests {
         p.frei(tastatur, 560 * 1024);
         p.frei(taskleiste, 560 * 1024);
         assert_eq!(p.stand(), (16 * MB, 16 * MB));
+    }
+
+    /// Blöcke des Systems: Fensterbilder unten, anderes oben und zuerst in
+    /// Lücken; ein Bild rückt nur nach oben.
+    #[test]
+    fn bloecke_des_systems() {
+        const A: usize = 0x1000_0000;
+        let mut p = Pool::neu(A, 16 * MB);
+        let dienst = p.holen(MB).unwrap();
+        let bild = p.holen_an(2 * MB, Ort::Unten).unwrap();
+        let zweites = p.holen_an(2 * MB, Ort::Unten).unwrap();
+        assert_eq!((bild, zweites), (A, A + 2 * MB));
+        assert_eq!(p.holen_an(MB, Ort::Oben), Some(dienst - MB));
+        p.frei(bild, 2 * MB);
+        // die Lücke, auch für das, was sonst oben läge
+        assert_eq!(p.holen_an(MB, Ort::Unten), Some(A));
+        assert_eq!(p.holen_an(MB / 2, Ort::Oben), Some(A + 3 * MB / 2));
+        // nach oben, nicht in die Lücke darunter
+        assert_eq!(p.holen_an(MB / 2, Ort::Ueber(zweites)), Some(dienst - 3 * MB / 2));
+        assert!(p.holen_an(16 * MB, Ort::Unten).is_none() && p.holen_an(1, Ort::Ueber(dienst)).is_none());
+        // nach unten, nicht in die Lücke darüber
+        assert!(p.holen_an(3 * MB, Ort::Unter(zweites)).is_none() && p.holen_an(MB / 4, Ort::Unter(zweites)) == Some(A + MB));
+    }
+
+    /// Ein kleines Programm soll bei den anderen liegen. Was dort im Weg
+    /// steht, nennt der Pool, und wäre es fort, läge es dort.
+    /// Beide Boards: Waveshare wie bisher, Guition mit etwa einem halben MB
+    /// mehr fürs System.
+    #[test]
+    fn groesse_des_pools() {
+        assert_eq!(groesse(20924 << 10), 16316 << 10);
+        assert!((500 << 10..600 << 10).contains(&((19117 << 10) - groesse(23725 << 10))));
+        assert_eq!(groesse(1 << 20), 0);
+    }
+
+    #[test]
+    fn was_im_weg_steht() {
+        const A: usize = 0x1000_0000;
+        let mut g = Gemeinsam { pool: Pool::neu(A, 16 * MB), gross: Vec::new() };
+        let dienst = g.pool.holen(MB).unwrap();
+        let mut belegen = |g: &mut Gemeinsam, n, ort| {
+            let p = g.pool.holen_an(n, ort).unwrap();
+            g.gross.push((p, n));
+            p
+        };
+        let unten = belegen(&mut g, 2 * MB, Ort::Unten);
+        assert_eq!(g.im_weg(MB), [0; 4], "oben ist frei");
+        // gleich unter dem Dienst ein Bild, darüber nur ein kleiner Rest
+        let rest = g.pool.holen(MB / 2).unwrap();
+        let bild = belegen(&mut g, 2 * MB, Ort::Oben);
+        g.pool.frei(rest, MB / 2);
+        assert_eq!(g.im_weg(MB), [bild, 0, 0, 0]);
+        assert_eq!(g.im_weg(MB / 2), [0; 4], "der Rest genügt");
+        assert_eq!(g.im_weg(14 * MB), [0; 4], "dafür reicht es auch so nicht");
+        // Es weicht nach unten, und das Programm liegt beim Dienst
+        let neu = belegen(&mut g, 2 * MB, Ort::Unter(bild));
+        g.gross.retain(|b| b.0 != bild);
+        g.pool.frei(bild, 2 * MB);
+        assert_eq!((neu, g.im_weg(MB), g.pool.holen(MB)), (unten + 2 * MB, [0; 4], Some(dienst - MB)));
     }
 
     #[test]

@@ -68,7 +68,7 @@ impl Aabb {
     pub fn closest_point(&self, p: Vec3) -> Vec3 {
         p.max(self.min).min(self.max)
     }
-    /// Umschließende Box nach Transformation (Arvo).
+    /// Umschliessende Box nach Transformation (Arvo).
     pub fn transformed(&self, m: &Mat4) -> Aabb {
         let c = m.transform_point(self.center());
         let h = self.half_extents();
@@ -178,6 +178,16 @@ impl Frustum {
     #[inline]
     pub fn sphere_visible(&self, s: &Sphere) -> bool {
         self.planes.iter().all(|pl| pl.distance(s.center) >= -s.radius)
+    }
+
+    /// `true`, wenn die Box ganz neben dem Bild oder hinter der Kamera liegt.
+    /// Die hintere Ebene zählt nicht: Was der Nebel schon ganz verdeckt, steht
+    /// noch als Umriss vor dem Himmel.
+    pub fn aabb_neben(&self, b: &Aabb) -> bool {
+        let (c, h) = (b.center(), b.half_extents());
+        self.planes.iter().enumerate().any(|(i, pl)| {
+            i != 1 && pl.distance(c) < -(h.x * abs(pl.n.x) + h.y * abs(pl.n.y) + h.z * abs(pl.n.z))
+        })
     }
 
     /// `true`, wenn die Box (teilweise) sichtbar sein kann.

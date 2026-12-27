@@ -50,10 +50,16 @@ const FLAECHEN: [([i32; 3], [i32; 3], [i32; 3], [i32; 3]); 6] = [
     ([0, 0, -1], [0, 1, 0], [1, 0, 0], [0, 0, 0]),
 ];
 
+/// Jedes Netz besteht aus Teilwürfeln dieser Kantenlänge mit eigenen Ecken.
+/// Von nahen Abschnitten ist meist nur ein Stück im Bild; so entfällt rund die
+/// Hälfte der Dreiecke am Stück. (Mit 4 sind es zwar noch weniger, aber dann
+/// kostet das Prüfen der Teile mehr, als es spart.)
+const TEIL: i32 = 8;
+
 const KANTE: usize = (ABSCHNITT + 1) as usize;
 
 /// Teilt Eckpunkte innerhalb eines Netzes (Gitter 17³). Statt die Tabelle
-/// je Abschnitt zu leeren, trägt jeder Eintrag die Nummer des Durchlaufs.
+/// je Abschnitt zu leeren, trägt jeder Eintrag die Nummer des Durchlaufs (einer je Teil).
 struct Ecken {
     /// (Durchlauf << 16) | Eckpunkt-Index.
     index: Vec<u32>,
@@ -78,7 +84,7 @@ impl Ecken {
 }
 
 /// Wiederverwendbarer Arbeitsspeicher für [`abschnitt`] (keine Zuteilung
-/// und kein Leeren großer Tabellen je Abschnitt).
+/// und kein Leeren grosser Tabellen je Abschnitt).
 pub struct Bauer {
     ecken: [Ecken; 8],
     lauf: u32,
@@ -182,12 +188,24 @@ pub fn abschnitt(w: &Welt, a: (i32, i32, i32), bauer: &mut Bauer) -> Abschnittsn
 /// Hunderte Zuteilungen je Abschnitt kosteten dort mehrere Millisekunden.
 pub fn abschnitt_in(w: &Welt, a: (i32, i32, i32), bauer: &mut Bauer, netze: &mut Abschnittsnetze) {
     for m in netze.alle_mut() {
-        m.positions.clear();
-        m.tris.clear();
-        m.normals.clear();
-        m.colors.clear();
+        m.leeren();
     }
     let basis = [a.0 * ABSCHNITT, a.1 * ABSCHNITT, a.2 * ABSCHNITT];
+    let je = ABSCHNITT / TEIL;
+    for teil in 0..je * je * je {
+        let ab = [teil % je * TEIL, teil / (je * je) * TEIL, teil / je % je * TEIL];
+        teil_in(w, basis, ab, bauer, netze);
+        for m in netze.alle_mut() {
+            m.teil_beenden();
+        }
+    }
+    for m in netze.alle_mut() {
+        m.compute_bounds();
+    }
+}
+
+/// Ein Teilwürfel ab `ab` (im Abschnitt ab `basis`).
+fn teil_in(w: &Welt, basis: [i32; 3], ab: [i32; 3], bauer: &mut Bauer, netze: &mut Abschnittsnetze) {
     // Geteilte Ecken je Netz: 6 Richtungen, durchscheinend, leuchtend.
     bauer.lauf = (bauer.lauf + 1) & 0xFFFF;
     if bauer.lauf == 0 {
@@ -198,9 +216,9 @@ pub fn abschnitt_in(w: &Welt, a: (i32, i32, i32), bauer: &mut Bauer, netze: &mut
     }
     let lauf = bauer.lauf;
     let ecken = &mut bauer.ecken;
-    for ly in 0..ABSCHNITT {
-        for lz in 0..ABSCHNITT {
-            for lx in 0..ABSCHNITT {
+    for ly in ab[1]..ab[1] + TEIL {
+        for lz in ab[2]..ab[2] + TEIL {
+            for lx in ab[0]..ab[0] + TEIL {
                 let (x, y, z) = (basis[0] + lx, basis[1] + ly, basis[2] + lz);
                 let b = w.block(x, y, z);
                 if b == Block::Luft {
@@ -266,9 +284,6 @@ pub fn abschnitt_in(w: &Welt, a: (i32, i32, i32), bauer: &mut Bauer, netze: &mut
             }
         }
     }
-    for m in netze.alle_mut() {
-        m.compute_bounds();
-    }
 }
 
 #[cfg(test)]
@@ -289,7 +304,7 @@ mod tests {
             assert_eq!(m.positions.len(), 4, "Ecken geteilt");
             for (t, nrm) in m.tris.iter().zip(&m.normals) {
                 let p = m.positions[t[0] as usize];
-                assert!((p - mitte).dot(*nrm) > 0.0, "Normale zeigt nach außen");
+                assert!((p - mitte).dot(*nrm) > 0.0, "Normale zeigt nach aussen");
                 let d = RICHTUNGEN[r];
                 assert!((nrm.x - d[0] as f32).abs() + (nrm.y - d[1] as f32).abs() + (nrm.z - d[2] as f32).abs() < 1e-4, "Richtung {r}");
             }
@@ -330,6 +345,33 @@ mod tests {
             assert_eq!(m.colors, n.colors);
             assert_eq!(m.bounds.radius, n.bounds.radius);
         }
+    }
+
+    /// Die Teile decken jedes Netz lückenlos ab, benutzen nur ihre eigenen
+    /// Ecken, und ihre Box umschliesst sie.
+    #[test]
+    fn teile_sind_vollstaendig_und_getrennt() {
+        let w = Welt::erzeugen(9);
+        let mut b = Bauer::new();
+        let mut mehrere = 0;
+        for ay in 0..NY {
+            let mut n = abschnitt(&w, (4, ay, 4), &mut b);
+            for m in n.alle_mut() {
+                let (mut e, mut d) = (0, 0);
+                for t in m.teile() {
+                    let (e2, d2) = (t.ecken as usize, t.dreiecke as usize);
+                    assert!(m.tris[d..d2].iter().flatten().all(|&i| (e..e2).contains(&(i as usize))));
+                    let k = t.aabb();
+                    assert!(m.positions[e..e2].iter().all(|p| {
+                        p.x >= k.min.x && p.y >= k.min.y && p.z >= k.min.z && p.x <= k.max.x && p.y <= k.max.y && p.z <= k.max.z
+                    }));
+                    (e, d) = (e2, d2);
+                }
+                assert_eq!((e, d), (m.positions.len(), m.tris.len()));
+                mehrere += (m.teile().len() > 1) as u32;
+            }
+        }
+        assert!(mehrere > 5, "{mehrere}");
     }
 
     /// Wiederverwendeter Arbeitsspeicher liefert dasselbe Netz wie frischer.

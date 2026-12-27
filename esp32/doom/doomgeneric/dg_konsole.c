@@ -343,6 +343,7 @@ music_module_t DG_music_module =
 
 #include "doomkeys.h"
 #include "doomstat.h"
+#include "m_config.h"
 #include "m_controls.h"
 #include "p_saveg.h"
 
@@ -403,7 +404,7 @@ int DG_Modus(void)
 
 // Tipp ins Menü bei (x, y) in Doom-Koordinaten (320×200): wählt den Eintrag.
 // Rückgabe: 1 = bestätigen (Enter), 2 = Schieber kleiner, 3 = Schieber
-// größer, 0 = nur ausgewählt bzw. nichts getroffen.
+// grösser, 0 = nur ausgewählt bzw. nichts getroffen.
 int DG_MenueTipp(int x, int y)
 {
     int i;
@@ -453,15 +454,130 @@ void DG_Einstellen(void)
     joybspeed = 29;
 }
 
+// ---- Weiterspielen nach der Home-Taste: Beim Verlassen sichert Doom selbst
+// auf Platz 8 (das Menü zeigt 0-5, der Speichertest nimmt 6 und 7), beim
+// Start geht es dort weiter, angehalten im Menü.
+#include <stdio.h>
+#include "d_main.h"
+#include "g_game.h"
+#include "nur_lesen.h"
+
+#define K_AUTO 8
+#define K_AUTO_LAEDT 9
+// (wie SAVEGAME_EOF in p_saveg.c)
+#define K_ENDE 0x1d
+
+extern boolean usergame;
+extern boolean advancedemo;
+extern boolean sendsave;
+extern int vanilla_savegame_limit;
+void G_DoLoadLevel(void);
+void G_DoWorldDone(void);
+void G_DoLoadGame(void);
+void G_DoSaveGame(void);
+void M_StartControlPanel(void);
+
+void DG_AutoSichern(void)
+{
+    int grenze = vanilla_savegame_limit;
+
+    if (DG_Gesperrt())
+    {
+        return;
+    }
+    M_SaveDefaults();
+    if (!usergame || gamestate == GS_FINALE)
+    {
+        // Titel, Partie beendet oder durchgespielt: nichts weiterzuspielen
+        remove(P_SaveGameFile(K_AUTO));
+        return;
+    }
+    if (gamestate == GS_INTERMISSION)
+    {
+        // Level geschafft: gleich an den Anfang des nächsten
+        G_DoWorldDone();
+    }
+    else if (gamestate == GS_LEVEL && players[consoleplayer].playerstate != PST_LIVE)
+    {
+        // tot: das Level von vorn, wie nach einem Druck auf „Benutzen“
+        G_DoLoadLevel();
+    }
+    if (gamestate != GS_LEVEL)
+    {
+        return;
+    }
+    // (ein grosser Stand soll nicht mit I_Error enden)
+    vanilla_savegame_limit = 0;
+    G_SaveGame(K_AUTO, "AUTO");
+    sendsave = false;
+    G_DoSaveGame();
+    vanilla_savegame_limit = grenze;
+}
+
+void DG_AutoLaden(void)
+{
+    char auto_pfad[256], laedt[256], alt[256];
+    FILE *f;
+    int ende = -1;
+
+    if (DG_Gesperrt())
+    {
+        return;
+    }
+    // Fiel beim Speichern der Strom aus, bevor der neue Stand an seinem Platz
+    // war (G_DoSaveGame), gilt der vorige wieder.
+    for (int i = 0; i <= K_AUTO; i++)
+    {
+        const char *pfad = P_SaveGameFile(i);
+        snprintf(alt, sizeof alt, "%s.alt", pfad);
+        f = fopen(pfad, "rb");
+        if (f == NULL)
+        {
+            rename(alt, pfad);
+        }
+        else
+        {
+            fclose(f);
+            remove(alt);
+        }
+    }
+    snprintf(auto_pfad, sizeof auto_pfad, "%s", P_SaveGameFile(K_AUTO));
+    snprintf(laedt, sizeof laedt, "%s", P_SaveGameFile(K_AUTO_LAEDT));
+    f = fopen(auto_pfad, "rb");
+    if (f == NULL)
+    {
+        return;
+    }
+    if (fseek(f, -1, SEEK_END) == 0)
+    {
+        ende = fgetc(f);
+    }
+    fclose(f);
+    // Beim Laden heisst die Datei anders: Bringt sie Doom doch zum Absturz,
+    // beginnt der nächste Start im Titel statt wieder hier.
+    remove(laedt);
+    if (rename(auto_pfad, laedt) != 0 || ende != K_ENDE)
+    {
+        return;
+    }
+    advancedemo = false;
+    G_LoadGame(laedt);
+    G_DoLoadGame();
+    if (gamestate != GS_LEVEL || !usergame)
+    {
+        D_StartTitle();
+        return;
+    }
+    rename(laedt, auto_pfad);
+    M_StartControlPanel();
+}
+
 // ---- Entwicklungs-Build DOOM_SPEICHERTEST (Flash-Sperre, 22.11.): neues
 // Spiel E1M1, dann während das Level läuft 8-mal alle 2 s speichern
 // (Spielstand 0..5 im Wechsel), jeden Spielstand auf der FAT-Partition
 // prüfen (Datei vorhanden, Grösse > 0), danach Doom regulär beenden.
 // Wird je Tic aufgerufen; `tic` = Tics seit dem Start.
-#include <stdio.h>
 #include <sys/stat.h>
-#include "d_main.h"
-#include "g_game.h"
 
 void DG_Beenden(void);
 

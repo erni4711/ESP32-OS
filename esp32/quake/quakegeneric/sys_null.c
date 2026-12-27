@@ -117,6 +117,9 @@ int Sys_FileOpenWrite (char *path)
 	i = findhandle ();
 
 	f = fopen(path, "wb");
+	// Konsole: im Messlauf gesperrt (qnamen.h); die Aufrufer kennen -1
+	if (!f && QG_Gesperrt())
+		return -1;
 	if (!f)
 		Sys_Error ("Error opening %s: %s", path,strerror(errno));
 	sys_handles[i] = f;

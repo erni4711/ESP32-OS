@@ -115,20 +115,20 @@ fn gross() {
 }
 
 static PROGRAMME: &[ProgrammEintrag] = &[
-    ProgrammEintrag { name: "gross", heap_kb: 6144, stapel_kb: 64, start: gross },
-    ProgrammEintrag { name: "vielefaeden", heap_kb: 256, stapel_kb: 64, start: viele_faeden },
-    ProgrammEintrag { name: "normal", heap_kb: 512, stapel_kb: 64, start: normal },
-    ProgrammEintrag { name: "absturz", heap_kb: 64, stapel_kb: 64, start: absturz },
-    ProgrammEintrag { name: "endlos", heap_kb: 64, stapel_kb: 64, start: endlos },
-    ProgrammEintrag { name: "gierig", heap_kb: 256, stapel_kb: 64, start: gierig },
-    ProgrammEintrag { name: "sparsam", heap_kb: 256, stapel_kb: 64, start: sparsam },
-    ProgrammEintrag { name: "selbst", heap_kb: 64, stapel_kb: 64, start: selbst_ende },
-    ProgrammEintrag { name: "faden", heap_kb: 256, stapel_kb: 64, start: mit_faden },
-    ProgrammEintrag { name: "@dienst", heap_kb: 64, stapel_kb: 64, start: selbst_ende },
+    ProgrammEintrag { name: "gross", heap_kb: 6144, bild_kb: 0, stapel_kb: 64, start: gross },
+    ProgrammEintrag { name: "vielefaeden", heap_kb: 256, bild_kb: 0, stapel_kb: 64, start: viele_faeden },
+    ProgrammEintrag { name: "normal", heap_kb: 512, bild_kb: 0, stapel_kb: 64, start: normal },
+    ProgrammEintrag { name: "absturz", heap_kb: 64, bild_kb: 0, stapel_kb: 64, start: absturz },
+    ProgrammEintrag { name: "endlos", heap_kb: 64, bild_kb: 0, stapel_kb: 64, start: endlos },
+    ProgrammEintrag { name: "gierig", heap_kb: 256, bild_kb: 0, stapel_kb: 64, start: gierig },
+    ProgrammEintrag { name: "sparsam", heap_kb: 256, bild_kb: 0, stapel_kb: 64, start: sparsam },
+    ProgrammEintrag { name: "selbst", heap_kb: 64, bild_kb: 0, stapel_kb: 64, start: selbst_ende },
+    ProgrammEintrag { name: "faden", heap_kb: 256, bild_kb: 0, stapel_kb: 64, start: mit_faden },
+    ProgrammEintrag { name: "@dienst", heap_kb: 64, bild_kb: 0, stapel_kb: 64, start: selbst_ende },
 ];
 
 static NATIVE_RUNNER: ProgrammEintrag =
-    ProgrammEintrag { name: "native-app", heap_kb: 64, stapel_kb: 64, start: endlos };
+    ProgrammEintrag { name: "native-app", heap_kb: 64, bild_kb: 0, stapel_kb: 64, start: endlos };
 
 fn init() -> std::sync::MutexGuard<'static, ()> {
     let g = SERIELL.lock().unwrap_or_else(|e| e.into_inner());

@@ -5,16 +5,22 @@
 use core::ffi::{c_char, c_int, c_uchar, c_uint};
 use std::collections::VecDeque;
 use std::ffi::CString;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
 
 unsafe extern "C" {
     pub fn doomgeneric_Create(argc: c_int, argv: *mut *mut c_char);
     pub fn doomgeneric_Tick();
     /// Doom-Zeit in Tics (35 je Sekunde).
     pub fn I_GetTime() -> c_int;
+    /// Dieselbe Zeit in Millisekunden.
+    pub fn I_GetTimeMS() -> c_int;
+    // zwischenbild.c
+    pub fn DG_Anteil(anteil: c_int);
+    pub fn DG_Zwischenbild() -> c_int;
     pub fn M_SaveDefaults();
+    pub fn DG_AutoSichern();
+    pub fn DG_AutoLaden();
     // dg_konsole.c
     pub fn DG_Maus(dx: c_int, dy: c_int);
     pub fn DG_Lauf(dy: c_int);
@@ -26,6 +32,9 @@ unsafe extern "C" {
     pub fn DG_Einstellen();
     /// Entwicklungs-Build DOOM_SPEICHERTEST (dg_konsole.c).
     pub fn DG_Speichertest(tic: c_int) -> c_int;
+    // nur_lesen.c
+    fn DG_NurLesen(an: c_int);
+    fn DG_Verhindert() -> c_int;
     /// 320×200 Farbindizes (CMAP256), nach jedem `DG_DrawFrame` aktuell.
     pub static mut DG_ScreenBuffer: *mut u8;
     /// Palette (je Eintrag b | g << 8 | r << 16).
@@ -51,10 +60,22 @@ pub(crate) fn gemeinsam() -> std::sync::MutexGuard<'static, Gemeinsam> {
     GEMEINSAM.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Messlauf: Doom schreibt, löscht und benennt keine Datei mehr um
+/// (Einstellungen, Spielstände). Vor [`crate::Doom::starten`] aufrufen.
+pub fn nur_lesen(an: bool) {
+    // SAFETY: setzt nur einen Merker; Doom läuft noch nicht bzw. auf diesem Kern.
+    unsafe { DG_NurLesen(an.into()) };
+}
+
+/// Von [`nur_lesen`] verhinderte Schreibversuche.
+pub fn verhindert() -> u32 {
+    // SAFETY: reine Abfrage.
+    unsafe { DG_Verhindert() as u32 }
+}
+
 static KONFIG: OnceLock<CString> = OnceLock::new();
-static START: OnceLock<Instant> = OnceLock::new();
-/// Simulation/Tests: Zeit läuft nur mit `update` (und `DG_SleepMs`) weiter.
-pub(crate) static VIRTUELL: AtomicBool = AtomicBool::new(false);
+/// Dooms Uhr: läuft nur mit `update` weiter, in den Bildwechseln des Displays
+/// (und mit `DG_SleepMs`, damit Doom nie auf sich selbst wartet).
 pub(crate) static ZEIT_MS: AtomicU32 = AtomicU32::new(0);
 /// Wird beim Beenden aus dem Doom-Menü aufgerufen (Firmware: Neustart).
 static BEENDEN: OnceLock<fn()> = OnceLock::new();
@@ -63,7 +84,6 @@ pub(crate) fn einrichten(wad: &'static [u8], ordner: &str) {
     gemeinsam().wad = Some(wad);
     crate::musik::wad_klaenge(wad);
     let _ = KONFIG.set(CString::new(ordner).expect("Ordner ohne Nullbyte"));
-    START.get_or_init(Instant::now);
 }
 
 /// Haken für „Spiel beenden“ im Doom-Menü (sonst kehrt nur `update` zur
@@ -89,20 +109,12 @@ pub extern "C" fn DG_DrawFrame() {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn DG_SleepMs(ms: u32) {
-    if VIRTUELL.load(Relaxed) {
-        ZEIT_MS.fetch_add(ms.max(1), Relaxed);
-    } else {
-        std::thread::sleep(std::time::Duration::from_millis(ms as u64));
-    }
+    ZEIT_MS.fetch_add(ms.max(1), Relaxed);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn DG_GetTicksMs() -> u32 {
-    if VIRTUELL.load(Relaxed) {
-        ZEIT_MS.load(Relaxed)
-    } else {
-        START.get_or_init(Instant::now).elapsed().as_millis() as u32
-    }
+    ZEIT_MS.load(Relaxed)
 }
 
 /// Nächstes Tastenereignis (1 = vorhanden).

@@ -1,0 +1,159 @@
+MESSUNG start: 20.0 s, 39 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 7.4 ms, max 26.7 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG @menu auf: 1.5 s, 11 Bilder, 4 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 20.3 ms, max 27.1 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG @menu zu: 1.4 s, 8 Bilder, 1 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 17.4 ms, max 25.0 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG @schnell auf: 1.5 s, 18 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 6.6 ms, max 9.7 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG @schnell zu: 1.4 s, 10 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 7.4 ms, max 10.2 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG einstellungen style auf: 2.0 s, 8 Bilder, 4 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 28.7 ms, max 35.8 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG einstellungen style ziehen: 1.3 s, 46 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 12.2 ms, max 22.9 ms; 45 Berührungen, zu sehen nach 3.4 (max 8) Bildwechseln, 31 zu spät
+MESSUNG einstellungen style schwung: 1.4 s, 14 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 11.3 ms, max 16.3 ms; 6 Berührungen, zu sehen nach 2.7 (max 4) Bildwechseln, 3 zu spät
+MESSUNG einstellungen style zurueck: 1.5 s, 12 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 11.0 ms, max 15.9 ms; 9 Berührungen, zu sehen nach 3.2 (max 4) Bildwechseln, 7 zu spät
+MESSUNG einstellungen style titel: 1.7 s, 50 Bilder, 34 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 27.3 ms, max 32.3 ms; 46 Berührungen, zu sehen nach 4.6 (max 7) Bildwechseln, 46 zu spät
+MESSUNG einstellungen style zu: 1.3 s, 12 Bilder, 3 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 13.3 ms, max 28.7 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG einstellungen display auf: 2.0 s, 8 Bilder, 3 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 28.4 ms, max 35.6 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG einstellungen display titel: 1.7 s, 46 Bilder, 33 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 28.8 ms, max 31.9 ms; 46 Berührungen, zu sehen nach 4.7 (max 8) Bildwechseln, 46 zu spät
+MESSUNG einstellungen display zu: 1.3 s, 14 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 13.2 ms, max 28.5 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG einstellungen storage auf: 2.0 s, 8 Bilder, 4 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 28.0 ms, max 36.0 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG einstellungen storage ziehen: 1.3 s, 9 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 11.0 ms, max 16.1 ms; 8 Berührungen, zu sehen nach 3.4 (max 6) Bildwechseln, 6 zu spät
+MESSUNG einstellungen storage schwung: 1.4 s, 4 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 4.6 ms, max 10.5 ms; 3 Berührungen, zu sehen nach 4.3 (max 8) Bildwechseln, 2 zu spät
+MESSUNG einstellungen storage zurueck: 1.5 s, 2 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 11.7 ms, max 15.1 ms; 2 Berührungen, zu sehen nach 4.0 (max 5) Bildwechseln, 2 zu spät
+MESSUNG einstellungen storage titel: 1.7 s, 46 Bilder, 33 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 28.9 ms, max 32.4 ms; 46 Berührungen, zu sehen nach 4.6 (max 7) Bildwechseln, 46 zu spät
+MESSUNG einstellungen storage zu: 1.3 s, 16 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 11.7 ms, max 28.5 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG dateimanager /sys auf: 2.0 s, 12 Bilder, 6 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 21.3 ms, max 35.4 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG dateimanager /sys ziehen: 1.3 s, 42 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 10.7 ms, max 16.9 ms; 40 Berührungen, zu sehen nach 3.5 (max 6) Bildwechseln, 26 zu spät
+MESSUNG dateimanager /sys schwung: 1.4 s, 6 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 7.0 ms, max 14.3 ms; 5 Berührungen, zu sehen nach 3.2 (max 6) Bildwechseln, 2 zu spät
+MESSUNG dateimanager /sys zurueck: 1.5 s, 7 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 8.4 ms, max 14.4 ms; 6 Berührungen, zu sehen nach 3.8 (max 9) Bildwechseln, 3 zu spät
+MESSUNG dateimanager /sys titel: 1.7 s, 46 Bilder, 33 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 28.8 ms, max 32.0 ms; 46 Berührungen, zu sehen nach 4.6 (max 7) Bildwechseln, 46 zu spät
+MESSUNG dateimanager /sys zu: 1.3 s, 6 Bilder, 1 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 23.0 ms, max 28.7 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG notizen auf: 2.0 s, 18 Bilder, 6 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 16.1 ms, max 35.8 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG notizen titel: 1.7 s, 46 Bilder, 33 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 28.8 ms, max 31.9 ms; 46 Berührungen, zu sehen nach 4.7 (max 8) Bildwechseln, 46 zu spät
+MESSUNG notizen zu: 1.3 s, 6 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 23.1 ms, max 28.2 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG rechner auf: 2.0 s, 9 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 20.1 ms, max 26.3 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG rechner ziehen: 1.3 s, 4 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 3.2 ms, max 9.0 ms; 2 Berührungen, zu sehen nach 6.5 (max 12) Bildwechseln, 1 zu spät
+MESSUNG rechner schwung: 1.4 s, 4 Bilder, 0 ausgelassen, längster Abstand 0 Bildwechsel, Arbeit Mittel 1.3 ms, max 1.7 ms; 3 Berührungen, zu sehen nach 5.7 (max 9) Bildwechseln, 2 zu spät
+MESSUNG rechner zurueck: 1.5 s, 4 Bilder, 0 ausgelassen, längster Abstand 0 Bildwechsel, Arbeit Mittel 1.2 ms, max 1.6 ms; 4 Berührungen, zu sehen nach 2.8 (max 8) Bildwechseln, 1 zu spät
+MESSUNG rechner titel: 1.7 s, 77 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 17.0 ms, max 18.8 ms; 77 Berührungen, zu sehen nach 3.1 (max 7) Bildwechseln, 77 zu spät
+MESSUNG rechner zu: 1.3 s, 17 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 8.7 ms, max 16.8 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG uhr auf: 2.0 s, 16 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 13.4 ms, max 26.3 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG uhr ziehen: 1.3 s, 8 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 4.7 ms, max 8.1 ms; 5 Berührungen, zu sehen nach 15.0 (max 60) Bildwechseln, 3 zu spät
+MESSUNG uhr schwung: 1.4 s, 6 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 3.8 ms, max 7.4 ms; 3 Berührungen, zu sehen nach 6.7 (max 10) Bildwechseln, 2 zu spät
+MESSUNG uhr zurueck: 1.5 s, 2 Bilder, 0 ausgelassen, längster Abstand 0 Bildwechsel, Arbeit Mittel 4.5 ms, max 6.5 ms; 1 Berührungen, zu sehen nach 31.0 (max 31) Bildwechseln, 1 zu spät
+MESSUNG uhr titel: 1.7 s, 63 Bilder, 18 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 20.7 ms, max 22.7 ms; 62 Berührungen, zu sehen nach 3.7 (max 7) Bildwechseln, 61 zu spät
+MESSUNG uhr zu: 1.3 s, 13 Bilder, 1 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 10.1 ms, max 20.3 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG kalender auf: 2.0 s, 13 Bilder, 6 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 18.8 ms, max 31.9 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG kalender ziehen: 1.3 s, 5 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 26.0 ms, max 28.9 ms; 5 Berührungen, zu sehen nach 10.2 (max 34) Bildwechseln, 5 zu spät
+MESSUNG kalender schwung: 1.4 s, 4 Bilder, 0 ausgelassen, längster Abstand 0 Bildwechsel, Arbeit Mittel 3.8 ms, max 12.1 ms; 3 Berührungen, zu sehen nach 17.7 (max 43) Bildwechseln, 2 zu spät
+MESSUNG kalender zurueck: 1.5 s, 17 Bilder, 1 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 10.1 ms, max 29.6 ms; 7 Berührungen, zu sehen nach 3.9 (max 10) Bildwechseln, 5 zu spät
+MESSUNG kalender titel: 1.7 s, 54 Bilder, 28 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 24.8 ms, max 28.7 ms; 53 Berührungen, zu sehen nach 4.2 (max 7) Bildwechseln, 52 zu spät
+MESSUNG kalender zu: 1.3 s, 16 Bilder, 1 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 10.0 ms, max 26.0 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG wetter auf: 2.0 s, 13 Bilder, 6 ausgelassen, längster Abstand 4 Bildwechsel, Arbeit Mittel 27.5 ms, max 57.2 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG wetter ziehen: 1.3 s, 10 Bilder, 0 ausgelassen, längster Abstand 0 Bildwechsel, Arbeit Mittel 2.0 ms, max 10.5 ms; 5 Berührungen, zu sehen nach 15.4 (max 24) Bildwechseln, 4 zu spät
+MESSUNG wetter schwung: 1.4 s, 8 Bilder, 0 ausgelassen, längster Abstand 0 Bildwechsel, Arbeit Mittel 1.4 ms, max 3.2 ms; 4 Berührungen, zu sehen nach 3.0 (max 4) Bildwechseln, 2 zu spät
+MESSUNG wetter zurueck: 1.5 s, 10 Bilder, 0 ausgelassen, längster Abstand 0 Bildwechsel, Arbeit Mittel 1.1 ms, max 3.1 ms; 6 Berührungen, zu sehen nach 3.3 (max 5) Bildwechseln, 3 zu spät
+MESSUNG wetter titel: 1.7 s, 80 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 16.3 ms, max 17.5 ms; 80 Berührungen, zu sehen nach 3.0 (max 6) Bildwechseln, 78 zu spät
+MESSUNG wetter zu: 1.3 s, 17 Bilder, 1 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 12.3 ms, max 30.9 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG musik auf: 2.0 s, 8 Bilder, 3 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 27.6 ms, max 35.8 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG musik titel: 1.7 s, 46 Bilder, 34 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 29.1 ms, max 32.4 ms; 46 Berührungen, zu sehen nach 4.7 (max 7) Bildwechseln, 46 zu spät
+MESSUNG musik zu: 1.3 s, 12 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 16.9 ms, max 29.1 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG radio auf: 2.0 s, 16 Bilder, 6 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 16.5 ms, max 34.7 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG radio ziehen: 1.3 s, 2 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 8.6 ms, max 16.2 ms; 1 Berührungen, zu sehen nach 3.0 (max 3) Bildwechseln, 1 zu spät
+MESSUNG radio titel: 1.7 s, 46 Bilder, 34 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 29.2 ms, max 34.4 ms; 46 Berührungen, zu sehen nach 4.7 (max 8) Bildwechseln, 46 zu spät
+MESSUNG radio zu: 1.3 s, 16 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 11.8 ms, max 28.9 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG rss auf: 2.0 s, 10 Bilder, 4 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 25.8 ms, max 36.7 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG rss ziehen: 1.3 s, 21 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 10.5 ms, max 18.4 ms; 20 Berührungen, zu sehen nach 5.4 (max 9) Bildwechseln, 18 zu spät
+MESSUNG rss schwung: 1.4 s, 5 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 10.1 ms, max 17.9 ms; 3 Berührungen, zu sehen nach 4.7 (max 9) Bildwechseln, 2 zu spät
+MESSUNG rss zurueck: 1.5 s, 5 Bilder, 0 ausgelassen, längster Abstand 0 Bildwechsel, Arbeit Mittel 9.7 ms, max 17.8 ms; 4 Berührungen, zu sehen nach 5.0 (max 9) Bildwechseln, 2 zu spät
+MESSUNG rss titel: 1.7 s, 46 Bilder, 34 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 29.1 ms, max 32.1 ms; 46 Berührungen, zu sehen nach 4.7 (max 7) Bildwechseln, 46 zu spät
+MESSUNG rss zu: 1.3 s, 16 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 11.7 ms, max 28.6 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG malen auf: 2.0 s, 8 Bilder, 4 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 27.9 ms, max 35.9 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG malen titel: 1.7 s, 46 Bilder, 34 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 29.1 ms, max 32.0 ms; 46 Berührungen, zu sehen nach 4.7 (max 7) Bildwechseln, 46 zu spät
+MESSUNG malen zu: 1.3 s, 14 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 13.2 ms, max 28.2 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG bildbetrachter /sys/logo.png auf: 2.0 s, 12 Bilder, 6 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 21.7 ms, max 35.2 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG bildbetrachter /sys/logo.png titel: 1.7 s, 46 Bilder, 34 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 29.1 ms, max 32.2 ms; 46 Berührungen, zu sehen nach 4.7 (max 8) Bildwechseln, 46 zu spät
+MESSUNG bildbetrachter /sys/logo.png zu: 1.3 s, 16 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 11.6 ms, max 28.2 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG pdfbetrachter auf: 2.0 s, 12 Bilder, 4 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 19.4 ms, max 30.2 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG pdfbetrachter ziehen: 1.3 s, 11 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 16.7 ms, max 25.2 ms; 10 Berührungen, zu sehen nach 9.3 (max 14) Bildwechseln, 10 zu spät
+MESSUNG pdfbetrachter schwung: 1.4 s, 14 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 5.8 ms, max 25.5 ms; 2 Berührungen, zu sehen nach 5.0 (max 7) Bildwechseln, 2 zu spät
+MESSUNG pdfbetrachter zurueck: 1.5 s, 5 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 12.4 ms, max 25.1 ms; 4 Berührungen, zu sehen nach 5.2 (max 10) Bildwechseln, 2 zu spät
+MESSUNG pdfbetrachter titel: 1.7 s, 54 Bilder, 26 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 24.6 ms, max 28.1 ms; 54 Berührungen, zu sehen nach 4.1 (max 8) Bildwechseln, 54 zu spät
+MESSUNG pdfbetrachter zu: 1.3 s, 17 Bilder, 1 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 9.8 ms, max 24.4 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG umrechner auf: 2.0 s, 12 Bilder, 6 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 21.7 ms, max 35.0 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG umrechner ziehen: 1.3 s, 4 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 4.8 ms, max 15.9 ms; 2 Berührungen, zu sehen nach 6.5 (max 11) Bildwechseln, 1 zu spät
+MESSUNG umrechner schwung: 1.4 s, 4 Bilder, 0 ausgelassen, längster Abstand 0 Bildwechsel, Arbeit Mittel 1.2 ms, max 1.7 ms; 3 Berührungen, zu sehen nach 5.7 (max 9) Bildwechseln, 2 zu spät
+MESSUNG umrechner zurueck: 1.5 s, 4 Bilder, 0 ausgelassen, längster Abstand 0 Bildwechsel, Arbeit Mittel 1.2 ms, max 1.7 ms; 3 Berührungen, zu sehen nach 3.3 (max 8) Bildwechseln, 1 zu spät
+MESSUNG umrechner titel: 1.7 s, 46 Bilder, 33 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 29.1 ms, max 32.8 ms; 46 Berührungen, zu sehen nach 4.7 (max 8) Bildwechseln, 46 zu spät
+MESSUNG umrechner zu: 1.3 s, 15 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 12.5 ms, max 28.7 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG appstore auf: 2.0 s, 8 Bilder, 4 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 28.1 ms, max 35.5 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG appstore ziehen: 1.3 s, 14 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 11.5 ms, max 21.4 ms; 13 Berührungen, zu sehen nach 7.5 (max 14) Bildwechseln, 13 zu spät
+MESSUNG appstore schwung: 1.4 s, 3 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 13.1 ms, max 21.0 ms; 1 Berührungen, zu sehen nach 10.0 (max 10) Bildwechseln, 1 zu spät
+MESSUNG appstore zurueck: 1.5 s, 3 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 13.2 ms, max 21.6 ms; 2 Berührungen, zu sehen nach 8.5 (max 10) Bildwechseln, 2 zu spät
+MESSUNG appstore titel: 1.7 s, 46 Bilder, 34 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 29.1 ms, max 32.1 ms; 46 Berührungen, zu sehen nach 4.7 (max 7) Bildwechseln, 46 zu spät
+MESSUNG appstore zu: 1.3 s, 16 Bilder, 1 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 11.7 ms, max 28.7 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG info auf: 2.0 s, 18 Bilder, 4 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 13.7 ms, max 28.0 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG info titel: 1.7 s, 56 Bilder, 23 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 23.5 ms, max 26.0 ms; 56 Berührungen, zu sehen nach 4.0 (max 7) Bildwechseln, 56 zu spät
+MESSUNG info zu: 1.3 s, 17 Bilder, 1 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 9.4 ms, max 22.4 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG taskmanager auf: 2.0 s, 14 Bilder, 6 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 19.7 ms, max 34.6 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG taskmanager ziehen: 1.3 s, 2 Bilder, 0 ausgelassen, längster Abstand 0 Bildwechsel, Arbeit Mittel 5.4 ms, max 9.6 ms; 1 Berührungen, zu sehen nach 3.0 (max 3) Bildwechseln, 1 zu spät
+MESSUNG taskmanager schwung: 1.4 s, 2 Bilder, 0 ausgelassen, längster Abstand 0 Bildwechsel, Arbeit Mittel 1.9 ms, max 2.7 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG taskmanager zurueck: 1.5 s, 4 Bilder, 0 ausgelassen, längster Abstand 0 Bildwechsel, Arbeit Mittel 3.1 ms, max 5.5 ms; 4 Berührungen, zu sehen nach 3.0 (max 9) Bildwechseln, 1 zu spät
+MESSUNG taskmanager titel: 1.7 s, 46 Bilder, 33 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 29.1 ms, max 32.5 ms; 46 Berührungen, zu sehen nach 4.7 (max 8) Bildwechseln, 46 zu spät
+MESSUNG taskmanager zu: 1.3 s, 6 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 23.1 ms, max 27.8 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG netzwerk auf: 2.0 s, 8 Bilder, 4 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 28.3 ms, max 35.7 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG netzwerk titel: 1.7 s, 46 Bilder, 34 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 29.1 ms, max 32.0 ms; 46 Berührungen, zu sehen nach 4.7 (max 7) Bildwechseln, 46 zu spät
+MESSUNG netzwerk zu: 1.3 s, 16 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 11.8 ms, max 28.4 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG wlananalyse auf: 2.0 s, 8 Bilder, 3 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 28.2 ms, max 35.4 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG wlananalyse ziehen: 1.3 s, 2 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 11.3 ms, max 18.7 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG wlananalyse titel: 1.7 s, 46 Bilder, 34 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 29.1 ms, max 32.2 ms; 46 Berührungen, zu sehen nach 4.6 (max 7) Bildwechseln, 46 zu spät
+MESSUNG wlananalyse zu: 1.3 s, 17 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 12.3 ms, max 29.2 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG wol auf: 2.0 s, 8 Bilder, 4 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 27.3 ms, max 36.9 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG wol titel: 1.7 s, 46 Bilder, 33 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 29.1 ms, max 32.6 ms; 46 Berührungen, zu sehen nach 4.7 (max 8) Bildwechseln, 46 zu spät
+MESSUNG wol zu: 1.3 s, 6 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 23.1 ms, max 28.2 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG schach auf: 2.0 s, 9 Bilder, 5 ausgelassen, längster Abstand 3 Bildwechsel, Arbeit Mittel 26.5 ms, max 36.4 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG schach titel: 1.7 s, 46 Bilder, 34 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 29.0 ms, max 33.2 ms; 46 Berührungen, zu sehen nach 4.7 (max 7) Bildwechseln, 46 zu spät
+MESSUNG schach zu: 1.3 s, 15 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 12.6 ms, max 28.7 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG minenfeld auf: 2.0 s, 9 Bilder, 5 ausgelassen, längster Abstand 3 Bildwechsel, Arbeit Mittel 26.3 ms, max 37.8 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG minenfeld titel: 1.7 s, 46 Bilder, 34 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 29.1 ms, max 32.1 ms; 46 Berührungen, zu sehen nach 4.6 (max 7) Bildwechseln, 46 zu spät
+MESSUNG minenfeld zu: 1.3 s, 14 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 13.3 ms, max 28.6 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG sudoku auf: 2.0 s, 14 Bilder, 6 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 19.8 ms, max 34.7 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG sudoku titel: 1.7 s, 48 Bilder, 34 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 28.2 ms, max 34.4 ms; 46 Berührungen, zu sehen nach 4.7 (max 7) Bildwechseln, 46 zu spät
+MESSUNG sudoku zu: 1.3 s, 6 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 23.3 ms, max 28.6 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG vier auf: 2.0 s, 14 Bilder, 6 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 19.1 ms, max 35.5 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG vier titel: 1.7 s, 46 Bilder, 34 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 29.0 ms, max 32.1 ms; 46 Berührungen, zu sehen nach 4.7 (max 7) Bildwechseln, 46 zu spät
+MESSUNG vier zu: 1.3 s, 10 Bilder, 1 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 15.2 ms, max 29.0 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG schlange auf: 2.0 s, 10 Bilder, 6 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 25.5 ms, max 36.7 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG schlange titel: 1.7 s, 46 Bilder, 34 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 29.1 ms, max 31.9 ms; 46 Berührungen, zu sehen nach 4.7 (max 8) Bildwechseln, 46 zu spät
+MESSUNG schlange zu: 1.3 s, 16 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 11.7 ms, max 28.6 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG paare auf: 2.0 s, 9 Bilder, 5 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 25.9 ms, max 36.5 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG paare titel: 1.7 s, 46 Bilder, 34 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 29.2 ms, max 32.3 ms; 46 Berührungen, zu sehen nach 4.6 (max 7) Bildwechseln, 46 zu spät
+MESSUNG paare zu: 1.3 s, 12 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 16.9 ms, max 28.5 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG solitaer auf: 2.0 s, 8 Bilder, 4 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 27.8 ms, max 35.8 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG solitaer titel: 1.7 s, 46 Bilder, 33 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 29.1 ms, max 32.4 ms; 46 Berührungen, zu sehen nach 4.7 (max 8) Bildwechseln, 46 zu spät
+MESSUNG solitaer zu: 1.3 s, 14 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 13.2 ms, max 28.2 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG zahlenschieber auf: 2.0 s, 14 Bilder, 4 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 17.3 ms, max 27.4 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG zahlenschieber titel: 1.7 s, 57 Bilder, 22 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 23.0 ms, max 24.9 ms; 57 Berührungen, zu sehen nach 3.9 (max 7) Bildwechseln, 57 zu spät
+MESSUNG zahlenschieber zu: 1.3 s, 13 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 11.9 ms, max 21.6 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG passwordgen auf: 2.0 s, 12 Bilder, 4 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 18.8 ms, max 30.0 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG passwordgen zurueck: 1.5 s, 4 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 3.7 ms, max 11.1 ms; 4 Berührungen, zu sehen nach 3.5 (max 8) Bildwechseln, 2 zu spät
+MESSUNG passwordgen titel: 1.7 s, 70 Bilder, 19 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 19.5 ms, max 23.7 ms; 62 Berührungen, zu sehen nach 3.7 (max 7) Bildwechseln, 61 zu spät
+MESSUNG passwordgen zu: 1.3 s, 19 Bilder, 1 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 8.5 ms, max 23.2 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG thashview auf: 2.0 s, 15 Bilder, 6 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 17.5 ms, max 29.8 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG thashview ziehen: 1.3 s, 12 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 17.4 ms, max 25.9 ms; 11 Berührungen, zu sehen nach 8.7 (max 14) Bildwechseln, 11 zu spät
+MESSUNG thashview schwung: 1.4 s, 33 Bilder, 1 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 10.9 ms, max 23.0 ms; 4 Berührungen, zu sehen nach 4.2 (max 7) Bildwechseln, 4 zu spät
+MESSUNG thashview titel: 1.7 s, 48 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 14.0 ms, max 16.0 ms; 48 Berührungen, zu sehen nach 3.6 (max 38) Bildwechseln, 35 zu spät
+MESSUNG dateiserver auf: 2.0 s, 7 Bilder, 4 ausgelassen, längster Abstand 3 Bildwechsel, Arbeit Mittel 37.1 ms, max 44.4 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG dateiserver ziehen: 1.3 s, 4 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 4.9 ms, max 15.6 ms; 2 Berührungen, zu sehen nach 6.5 (max 11) Bildwechseln, 1 zu spät
+MESSUNG dateiserver schwung: 1.4 s, 4 Bilder, 0 ausgelassen, längster Abstand 0 Bildwechsel, Arbeit Mittel 1.5 ms, max 2.4 ms; 3 Berührungen, zu sehen nach 6.0 (max 8) Bildwechseln, 2 zu spät
+MESSUNG dateiserver titel: 1.7 s, 41 Bilder, 38 ausgelassen, längster Abstand 3 Bildwechsel, Arbeit Mittel 32.5 ms, max 35.7 ms; 41 Berührungen, zu sehen nach 5.1 (max 8) Bildwechseln, 41 zu spät
+MESSUNG dateiserver zu: 1.3 s, 15 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 14.1 ms, max 48.1 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG fern auf: 2.0 s, 7 Bilder, 3 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 34.8 ms, max 44.1 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG fern titel: 1.7 s, 41 Bilder, 37 ausgelassen, längster Abstand 3 Bildwechsel, Arbeit Mittel 32.6 ms, max 35.9 ms; 41 Berührungen, zu sehen nach 5.1 (max 8) Bildwechseln, 41 zu spät
+MESSUNG fern zu: 1.3 s, 5 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 29.4 ms, max 33.0 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG meshtastic auf: 2.0 s, 21 Bilder, 4 ausgelassen, längster Abstand 3 Bildwechsel, Arbeit Mittel 13.1 ms, max 43.2 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG meshtastic ziehen: 1.3 s, 4 Bilder, 0 ausgelassen, längster Abstand 0 Bildwechsel, Arbeit Mittel 2.6 ms, max 3.6 ms; 2 Berührungen, zu sehen nach 7.0 (max 12) Bildwechseln, 1 zu spät
+MESSUNG meshtastic schwung: 1.4 s, 4 Bilder, 0 ausgelassen, längster Abstand 0 Bildwechsel, Arbeit Mittel 2.6 ms, max 4.1 ms; 3 Berührungen, zu sehen nach 3.7 (max 9) Bildwechseln, 1 zu spät
+MESSUNG meshtastic titel: 1.7 s, 41 Bilder, 37 ausgelassen, längster Abstand 3 Bildwechsel, Arbeit Mittel 32.4 ms, max 36.6 ms; 41 Berührungen, zu sehen nach 5.0 (max 8) Bildwechseln, 41 zu spät
+MESSUNG meshtastic zu: 1.3 s, 15 Bilder, 3 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 12.8 ms, max 33.2 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG browser auf: 6.0 s, 24 Bilder, 9 ausgelassen, längster Abstand 3 Bildwechsel, Arbeit Mittel 20.8 ms, max 44.9 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät
+MESSUNG browser ziehen: 1.3 s, 10 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 18.3 ms, max 21.8 ms; 10 Berührungen, zu sehen nach 5.1 (max 10) Bildwechseln, 9 zu spät
+MESSUNG browser zurueck: 1.5 s, 6 Bilder, 0 ausgelassen, längster Abstand 1 Bildwechsel, Arbeit Mittel 17.9 ms, max 22.4 ms; 6 Berührungen, zu sehen nach 3.5 (max 4) Bildwechseln, 6 zu spät
+MESSUNG browser titel: 1.7 s, 41 Bilder, 39 ausgelassen, längster Abstand 3 Bildwechsel, Arbeit Mittel 33.1 ms, max 41.5 ms; 41 Berührungen, zu sehen nach 5.2 (max 8) Bildwechseln, 41 zu spät
+MESSUNG browser zu: 1.3 s, 15 Bilder, 2 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 12.8 ms, max 33.1 ms; 0 Berührungen, zu sehen nach 0.0 (max 0) Bildwechseln, 0 zu spät

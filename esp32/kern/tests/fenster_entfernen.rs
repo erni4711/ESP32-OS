@@ -56,8 +56,8 @@ fn vorne() {
 }
 
 static PROGRAMME: [ProgrammEintrag; 2] = [
-    ProgrammEintrag { name: "hinten", heap_kb: 256, stapel_kb: 64, start: hinten },
-    ProgrammEintrag { name: "vorne", heap_kb: 256, stapel_kb: 64, start: vorne },
+    ProgrammEintrag { name: "hinten", heap_kb: 256, bild_kb: 0, stapel_kb: 64, start: hinten },
+    ProgrammEintrag { name: "vorne", heap_kb: 256, bild_kb: 0, stapel_kb: 64, start: vorne },
 ];
 
 fn bis(mut f: impl FnMut() -> bool, was: &str) {

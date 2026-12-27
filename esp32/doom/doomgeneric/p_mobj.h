@@ -276,6 +276,14 @@ typedef struct mobj_s
 
     // Thing being chased/attacked for tracers.
     struct mobj_s*	tracer;	
+
+    // Konsole: Lage vor dem Tic alt_nummer (zwischenbild.c), nicht im
+    // Spielstand.
+    fixed_t		alt_x;
+    fixed_t		alt_y;
+    fixed_t		alt_z;
+    angle_t		alt_winkel;
+    int			alt_nummer;
     
 } mobj_t;
 

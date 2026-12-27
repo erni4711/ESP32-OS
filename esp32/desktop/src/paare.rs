@@ -8,6 +8,7 @@
 use crate::konfig;
 use crate::schlange::{spielkarte, z_wert};
 use crate::shell::symbol_eigen;
+use crate::spielstand::{Stand, Uhr};
 use crate::ui::{self, Art, Lage, Schrift};
 use kern::grafik::Zeichner;
 use kern::sprache::t;
@@ -27,16 +28,22 @@ pub const KARTEN: usize = SPALTEN * ZEILEN;
 pub const BX: i32 = 10;
 pub const BY: i32 = 8;
 pub const KW: i32 = 66;
-pub const KH: i32 = 54;
+pub fn kh() -> i32 {
+    54 + crate::hoeher(24) / ZEILEN as i32
+}
 pub const LUECKE: i32 = 8;
 /// Alle Karten zusammen
-const FELD: Lage = (BX, BY, SPALTEN as i32 * (KW + LUECKE) - LUECKE, ZEILEN as i32 * (KH + LUECKE) - LUECKE);
+fn spielfeld() -> Lage {
+    (BX, BY, SPALTEN as i32 * (KW + LUECKE) - LUECKE, ZEILEN as i32 * (kh() + LUECKE) - LUECKE)
+}
 /// Spalte rechts: Werte in zwei Spalten, unten „Neues Spiel“
-const SX: i32 = BX + FELD.2 + 14;
+const SX: i32 = BX + SPALTEN as i32 * (KW + LUECKE) - LUECKE + 14;
 const SW: i32 = 160;
 /// „12/12“ und „12:34“ sind in der grossen Pixelschrift genau so breit
 const WERT_W: i32 = SW / 2;
-const NEU: Lage = (SX, BY + FELD.3 - 44, SW, 44);
+fn neu_lage() -> Lage {
+    (SX, BY + spielfeld().3 - 44, SW, 44)
+}
 pub const K_NEU: u32 = 10;
 /// Symbolgrösse auf der Karte
 const BILD: u32 = 44;
@@ -105,6 +112,31 @@ impl Spiel {
         }
     }
 
+    /// Für die Datei: Zeit, Züge, die zwölf Symbole, je Karte Motiv und ob
+    /// gefunden; leer, wenn nichts angefangen ist.
+    pub fn packen(&self, uhr: &Uhr) -> Vec<u8> {
+        if self.zustand != Zustand::Laeuft {
+            return Vec::new();
+        }
+        let mut v = uhr.bytes().to_vec();
+        v.extend(self.zuege.to_le_bytes());
+        v.extend(self.motive.iter().map(|&m| m as u8));
+        v.extend(self.karte.iter().zip(&self.gefunden).map(|(&k, &g)| k | u8::from(g) << 7));
+        v
+    }
+
+    pub fn auspacken(d: &[u8]) -> Option<(Spiel, Uhr)> {
+        let d: &[u8; 8 + KARTEN / 2 + KARTEN] = d.try_into().ok()?;
+        let mut s = Spiel::neu(sys::zeitzaehler());
+        s.zuege = u32::from_le_bytes([d[4], d[5], d[6], d[7]]);
+        s.motive = core::array::from_fn(|i| d[8 + i].into());
+        let karten = &d[8 + KARTEN / 2..];
+        s.karte = core::array::from_fn(|i| (karten[i] & 127) % (KARTEN / 2) as u8);
+        s.gefunden = core::array::from_fn(|i| karten[i] >> 7 != 0);
+        s.zustand = Zustand::Laeuft;
+        Some((s, Uhr::aus([d[0], d[1], d[2], d[3]])))
+    }
+
     pub fn paare(&self) -> usize {
         self.gefunden.iter().filter(|&&g| g).count() / 2
     }
@@ -161,53 +193,43 @@ pub fn zuletzt() -> String {
 /// Mitte von Karte `i` – für Tests.
 pub fn karte_mitte(i: usize) -> (i32, i32) {
     let (x, y) = karte_lage(i);
-    (x + KW / 2, y + KH / 2)
+    (x + KW / 2, y + kh() / 2)
 }
 
 fn karte_lage(i: usize) -> (i32, i32) {
-    (BX + (i % SPALTEN) as i32 * (KW + LUECKE), BY + (i / SPALTEN) as i32 * (KH + LUECKE))
+    (BX + (i % SPALTEN) as i32 * (KW + LUECKE), BY + (i / SPALTEN) as i32 * (kh() + LUECKE))
 }
 
 fn karte_bei(x: i32, y: i32) -> Option<usize> {
     (0..KARTEN).find(|&i| {
         let (kx, ky) = karte_lage(i);
-        x >= kx && y >= ky && x < kx + KW && y < ky + KH
+        x >= kx && y >= ky && x < kx + KW && y < ky + kh()
     })
 }
 
-/// Bilder der Motive (einmal je Spiel entpackt und vergrössert).
-type Bilder = Vec<kolibri::dekoder::Rgba>;
+/// Bild je Motiv (einmal je Spiel entpackt und vergrössert), sobald es
+/// gebraucht wird: Zu Beginn liegen alle Karten verdeckt, und zwölf Symbole
+/// auspacken dauert am Board eine Viertelsekunde.
+type Bilder = [Option<kolibri::dekoder::Rgba>; KARTEN / 2];
 
 /// Karte `i` samt ihrem Schatten neu: verdeckt in der Akzentfarbe getönt,
-/// offen eine helle Karte mit Ring, gefunden flach und grünlich.
-fn karte_malen(z: &mut Zeichner<'_>, f: &Farben, s: &Spiel, bilder: &Bilder, i: usize) {
-    seite_malen(z, f, s, bilder, i, s.sichtbar(i), KW);
-}
-
-/// Bild `b` auf `w` Punkte Breite gestaucht.
-fn schmal(b: &kolibri::dekoder::Rgba, w: u32) -> kolibri::dekoder::Rgba {
-    let px = (0..b.w * b.h).filter(|i| i % b.w < w).map(|i| b.px[(i / b.w * b.w + i % b.w * b.w / w) as usize]).collect();
-    kolibri::dekoder::Rgba { w, h: b.h, px, delay: 0 }
-}
-
-/// Z134: Bild- (`offen`) oder Rückseite von Karte `i`, `breite` Punkte breit
-/// (beim Umdrehen schmaler).
-fn seite_malen(z: &mut Zeichner<'_>, f: &Farben, s: &Spiel, bilder: &Bilder, i: usize, offen: bool, breite: i32) {
+/// offen eine helle Karte mit Ring, gefunden flach und grünlich. (Ihre Ränder
+/// stossen aneinander: Im frischen Fenster ist kein Grund zu füllen.)
+fn karte_malen(z: &mut Zeichner<'_>, f: &Farben, s: &Spiel, bilder: &Bilder, i: usize, frisch: bool) {
     let (x, y) = karte_lage(i);
-    let l = (x + (KW - breite) / 2, y, breite, KH);
-    let rand = LUECKE / 2;
-    kern::fenster::grund_malen(z, (x - rand, y - rand, KW + LUECKE, KH + LUECKE), Grundart::Grund);
+    let l = (x, y, KW, kh());
+    if !frisch {
+        kern::fenster::grund_malen(z, mit_rand(i), Grundart::Grund);
+    }
     let akzent = kern::thema::akzent();
-    if !offen {
+    if !s.sichtbar(i) {
         if oldschool() {
             ui::z_perle(z, l, 0, (misch(f.grund, akzent, 110), 256));
         } else {
             ui::z_schleier(z, l, 12, (akzent, if f.dunkel { 104 } else { 72 }));
         }
         let stern = if f.dunkel { misch(akzent, 0xFFFFFF, 70) } else { misch(akzent, f.grund, 100) };
-        if breite > KW / 2 {
-            ui::z_zeichen(z, x + KW / 2, y + KH / 2, 24, ui::Zeichen::SternVoll, stern);
-        }
+        ui::z_zeichen(z, x + KW / 2, y + kh() / 2, 24, ui::Zeichen::SternVoll, stern);
         return;
     }
     // auch im dunklen Design eine helle Karte: viele Symbole sind dunkel
@@ -216,40 +238,110 @@ fn seite_malen(z: &mut Zeichner<'_>, f: &Farben, s: &Spiel, bilder: &Bilder, i: 
         ui::z_schleier(z, l, 12, (misch(papier, f.gruen, 56), 256));
     } else {
         ui::z_perle(z, l, 12, (akzent, 256));
-        ui::z_schleier(z, (l.0 + 2, y + 2, breite - 4, KH - 4), 10, (papier, 256));
+        ui::z_schleier(z, (x + 2, y + 2, KW - 4, kh() - 4), 10, (papier, 256));
     }
-    if let Some(b) = bilder.get(s.karte[i] as usize) {
-        let w = (b.w as i32 * breite / KW).max(1);
-        let (bx, by) = (x + (KW - w) / 2, y + (KH - b.h as i32) / 2);
-        if breite == KW {
-            ui::z_symbol(z, b, bx, by);
-        } else {
-            ui::z_symbol(z, &schmal(b, w as u32), bx, by);
-        }
+    if let Some(b) = &bilder[s.karte[i] as usize] {
+        z.bild_mitte(&b.px, b.w as i32, b.h as i32, x + KW / 2, y + kh() / 2);
     }
 }
 
+/// Karte `i` samt Schatten.
+fn mit_rand(i: usize) -> ui::Lage {
+    let ((x, y), rand) = (karte_lage(i), LUECKE / 2);
+    (x - rand, y - rand, KW + LUECKE, kh() + LUECKE)
+}
+
 /// Z134: So lange dreht sich eine Karte um (ms).
-const DREHEN: i32 = 220;
+const DREHEN: f32 = 220.0;
+
+/// Eine Karte, die sich umdreht: Beide Seiten stehen fertig da, für jedes
+/// Bild werden sie nur noch schmaler.
+struct Gedreht {
+    i: usize,
+    /// Punkte des Grunds, der alten und der neuen Seite
+    px: Vec<u16>,
+}
+
+impl Gedreht {
+    /// Belegt Platz (vor [`sys::malen`]); `None`: keiner da.
+    fn neu(i: usize) -> Option<Gedreht> {
+        let (mass, (_, _, b, h)) = (kern::mass::display(), mit_rand(i));
+        let n = 3 * ((mass.laenge(b) + 1) * (mass.laenge(h) + 1)) as usize;
+        Some(Gedreht { i, px: ui::punkte(n)? })
+    }
+
+    /// Die alte Seite steht noch da; `neue` malt die andere darüber.
+    fn merken(&mut self, z: &mut Zeichner<'_>, neue: impl FnOnce(&mut Zeichner<'_>)) {
+        let l = mit_rand(self.i);
+        let mut lesen = |z: &mut Zeichner<'_>, teil: usize| {
+            z.geraet(|g, m| {
+                let (x, y, b, h) = m.kasten(l.0, l.1, l.2, l.3);
+                for (j, zeile) in (y..y + h).zip(self.px[teil * (b * h) as usize..].chunks_exact_mut(b as usize)) {
+                    g.zeile_lesen(x, j, zeile);
+                }
+            });
+        };
+        lesen(z, 1);
+        neue(z);
+        lesen(z, 2);
+        kern::fenster::grund_malen(z, l, Grundart::Grund);
+        lesen(z, 0);
+    }
+
+    /// Alte oder neue Seite auf `anteil` (0–1) ihrer Breite gestaucht.
+    fn malen(&self, z: &mut Zeichner<'_>, neue: bool, anteil: f32) {
+        let l = mit_rand(self.i);
+        z.geraet(|g, m| {
+            let (x, y, b, h) = m.kasten(l.0, l.1, l.2, l.3);
+            let (breit, n) = (b as usize, (b * h) as usize);
+            // je Spalte: aus welchen zwei Punkten der Seite (Anteil des
+            // zweiten in 32steln); ausserhalb der Grund
+            let mitte = b as f32 / 2.0;
+            let spalten: Vec<Option<(usize, u32)>> = (0..b)
+                .map(|i| {
+                    let q = (i as f32 + 0.5 - mitte) / anteil + mitte - 0.5;
+                    (q >= 0.0 && q < (b - 1) as f32).then(|| (q as usize, (q.fract() * 32.0) as u32))
+                })
+                .collect();
+            let mut zeile = vec![0u16; breit];
+            let seite = &self.px[if neue { 2 * n } else { n }..];
+            for (j, (grund, seite)) in (y..y + h).zip(self.px[..n].chunks_exact(breit).zip(seite.chunks_exact(breit))) {
+                for ((q, g), s) in zeile.iter_mut().zip(grund).zip(&spalten) {
+                    *q = s.map_or(*g, |(i, a)| kern::grafik::mischen565(seite[i], seite[i + 1], a));
+                }
+                g.zeile565(x, j, &zeile);
+            }
+        });
+    }
+}
 
 /// Die Karten drehen sich um; `s` ist der Stand danach.
 fn umdrehen_zeigen(s: &Spiel, bilder: &Bilder, karten: &[usize]) {
     let f = ui::farben();
+    let Some(mut gedreht) = karten.iter().map(|&i| Gedreht::neu(i)).collect::<Option<Vec<_>>>() else { return };
+    sys::neuzeichnen(3);
+    sys::malen(|z| {
+        for g in &mut gedreht {
+            let i = g.i;
+            g.merken(z, |z| karte_malen(z, f, s, bilder, i, false));
+            g.malen(z, false, 1.0);
+        }
+    });
+    sys::neuzeichnen(2);
     let t0 = sys::zeit_ns();
     loop {
-        let t = ((sys::zeit_ns() - t0) / 1_000_000) as i32;
-        if t >= DREHEN {
+        let t = sys::bild_zeit().saturating_sub(t0) as f32 / (DREHEN * 1e6);
+        if t >= 1.0 {
             return;
         }
-        let winkel = t as f32 / DREHEN as f32 * core::f32::consts::PI;
-        let breite = ((winkel.cos().abs() * KW as f32) as i32).max(6) & !1;
+        // (ganz von der Seite wäre sie einen Augenblick weg)
+        let anteil = (t * core::f32::consts::PI).cos().abs().max(0.08);
         sys::malen(|z| {
-            for &i in karten {
-                // erst die alte Seite, ab der Hälfte die neue
-                seite_malen(z, f, s, bilder, i, s.sichtbar(i) == (2 * t >= DREHEN), breite);
+            for g in &gedreht {
+                g.malen(z, t >= 0.5, anteil);
             }
         });
-        sys::warten(1);
+        sys::warten_bild();
     }
 }
 
@@ -267,26 +359,28 @@ fn werte_zeichnen(s: &Spiel, sekunden: u32, bester: u32, nur_zeit: bool) {
         sys::malen(|z| z_wert(z, f, (SX, y2, WERT_W), t("Time", "Zeit"), &zeit));
     } else {
         let (zuege, paare) = (s.zuege.to_string(), format!("{}/{}", s.paare(), KARTEN / 2));
-        let best = if bester > 0 { bester.to_string() } else { "-".into() };
+        let best = if bester > 0 { bester.to_string() } else { if kern::thema::oldschool() { "-" } else { "–" }.into() };
         ui::grund((SX, BY, SW, 84));
         sys::malen(|z| {
             z_wert(z, f, (SX, BY, WERT_W), t("Moves", "Züge"), &zuege);
             z_wert(z, f, (x2, BY, WERT_W), t("Pairs", "Paare"), &paare);
             z_wert(z, f, (SX, y2, WERT_W), t("Time", "Zeit"), &zeit);
-            z_wert(z, f, (x2, y2, WERT_W), t("Best", "Bestwert"), &best);
+            z_wert(z, f, (x2, y2, WERT_W), t("Best", "Rekord"), &best);
         });
     }
     ZULETZT.setzen(&format!("Zuege {}, Paare {}, offen {}, Zeit {sekunden}, {:?}", s.zuege, s.paare(), s.offen.len(), s.zustand));
 }
 
-fn zeichnen(s: &Spiel, bilder: &Bilder, sekunden: u32, bester: u32, neuer_bestwert: bool) {
+fn zeichnen(s: &Spiel, stand: &Stand, bilder: &Bilder, sekunden: u32, bester: u32, neuer_bestwert: bool) {
     sys::neuzeichnen(1);
-    sys::fenster((FX as u32) << 16 | (FW - 1) as u32, (FY as u32) << 16 | (FH - 1) as u32, 0x33 << 24 | 0xE8EAEE, 0, Some(t("Pairs", "Paare")));
+    sys::fenster((FX as u32) << 16 | (FW - 1) as u32, (FY as u32) << 16 | (FH + crate::hoeher(24) - 1) as u32, 0x33 << 24 | 0xE8EAEE, 0, Some(t("Pairs", "Paare")));
+    let anzahl = if s.zustand == Zustand::Gewonnen { (0, 0) } else { (SPALTEN as i32, ZEILEN as i32) };
+    sys::tippfelder(&[kern::fenster::Tippfeld { lage: (BX, BY, KW, kh()), schritt: (KW + LUECKE, kh() + LUECKE), anzahl, rund: 8 }]);
     ui::seite();
     let f = ui::farben();
     sys::malen(|z| {
         for i in 0..KARTEN {
-            karte_malen(z, f, s, bilder, i);
+            karte_malen(z, f, s, bilder, i, true);
         }
     });
     if s.zustand != Zustand::Gewonnen {
@@ -297,24 +391,32 @@ fn zeichnen(s: &Spiel, bilder: &Bilder, sekunden: u32, bester: u32, neuer_bestwe
             }
         });
     }
-    ui::knopf(K_NEU, NEU, Art::Normal, t("New game", "Neues Spiel"));
+    ui::knopf(K_NEU, neu_lage(), Art::Normal, stand.text(K_NEU, t("New game", "Neues Spiel")));
     if s.zustand == Zustand::Gewonnen {
         let zuege = format!("{} {}", s.zuege, t("moves", "Züge"));
-        let zeile = if neuer_bestwert { format!("{zuege}, {}", t("new best", "neuer Bestwert")) } else { format!("{zuege} in {}", zeit_text(sekunden)) };
-        spielkarte(K_NEU, FELD, 12, t("All pairs found", "Alle Paare gefunden"), &zeile, t("Play again", "Nochmal"));
+        let zeile = if neuer_bestwert { format!("{zuege}, {}", t("new best", "neuer Rekord")) } else { format!("{zuege} in {}", zeit_text(sekunden)) };
+        spielkarte(K_NEU, spielfeld(), 12, t("All pairs found", "Alle Paare gefunden"), &zeile, t("Play again", "Nochmal"));
     }
     werte_zeichnen(s, sekunden, bester, false);
     sys::neuzeichnen(2);
 }
 
-fn bilder_laden(s: &Spiel) -> Bilder {
+fn bild_laden(m: usize) -> kolibri::dekoder::Rgba {
     // eigene Kopien (nicht im gemeinsamen Zwischenspeicher des System-Heaps)
-    let form = |m: usize| {
+    let form = || {
         let i = MOTIVE.iter().position(|&x| x == m).filter(|_| neue_symbole())?;
         // (die Karte ist auch im dunklen Design hell)
         crate::glassymbole::holen(FORMEN[i], BILD as i32, crate::glassymbole::Farbe::Bunt, false)
     };
-    s.motive.iter().map(|&m| form(m).unwrap_or_else(|| symbol_eigen(m, BILD))).collect()
+    form().unwrap_or_else(|| symbol_eigen(m, BILD))
+}
+
+/// Die Bilder aller offenen Karten bereitlegen (vor dem Zeichnen).
+fn bilder_bereit(s: &Spiel, bilder: &mut Bilder) {
+    for i in (0..KARTEN).filter(|&i| s.sichtbar(i)) {
+        let m = s.karte[i] as usize;
+        bilder[m].get_or_insert_with(|| bild_laden(s.motive[m]));
+    }
 }
 
 fn neue_symbole() -> bool {
@@ -326,30 +428,53 @@ fn neue_symbole() -> bool {
 pub fn programm() {
     let mut bester = konfig::bestwert_paare();
     let saat = SAAT.swap(0, core::sync::atomic::Ordering::Relaxed);
+    let (mut stand, da) = Stand::laden("paare");
     let mut s = Spiel::neu(if saat != 0 { saat } else { sys::zeitzaehler() ^ 0x85EB_CA6B });
-    let mut bilder = bilder_laden(&s);
+    let mut uhr = Uhr::default();
+    if saat == 0
+        && let Some(da) = Spiel::auspacken(&da)
+    {
+        (s, uhr) = da;
+        uhr.los();
+    }
+    let mut bilder = Bilder::default();
     let mut neu = neue_symbole();
     let mut neuer_bestwert = false;
-    let mut start: Option<u32> = None;
-    let mut ende: Option<u32> = None;
     // zuletzt gezeigte Sekunde
     let mut gezeigt = 0;
     // Zeitpunkt, zu dem zwei falsche Karten umgedreht werden
     let mut zudecken_um: Option<u32> = None;
-    let sekunden = |start: Option<u32>, ende: Option<u32>| start.map_or(0, |a| ende.unwrap_or_else(sys::zeitzaehler).wrapping_sub(a) / 100);
     sys::maske(0xC000_0027);
     loop {
+        // die übrigen Bilder nebenher, eines je Runde
+        let fehlt = bilder.iter().position(Option::is_none);
         let warten = match zudecken_um {
+            _ if fehlt.is_some() => 1,
             Some(z) => z.wrapping_sub(sys::zeitzaehler()).clamp(1, ZEIGEN),
             None => 50,
         };
         let vorher: [bool; KARTEN] = core::array::from_fn(|i| s.sichtbar(i));
-        let geaendert: Vec<usize> = match sys::warte_ereignis_max(warten) {
+        let ereignis = sys::warte_ereignis_max(warten);
+        if stand.takt(&mut uhr) {
+            stand.sichern(s.packen(&uhr));
+        }
+        let geaendert: Vec<usize> = match ereignis {
+            0 if stand.frage_vorbei() => {
+                zeichnen(&s, &stand, &bilder, uhr.sekunden(), bester, neuer_bestwert);
+                Vec::new()
+            }
+            0 => {
+                if let Some(m) = fehlt {
+                    bilder[m] = Some(bild_laden(s.motive[m]));
+                }
+                Vec::new()
+            }
             1 => {
                 if core::mem::replace(&mut neu, neue_symbole()) != neue_symbole() {
-                    bilder = bilder_laden(&s);
+                    bilder = Bilder::default();
                 }
-                zeichnen(&s, &bilder, sekunden(start, ende), bester, neuer_bestwert);
+                bilder_bereit(&s, &mut bilder);
+                zeichnen(&s, &stand, &bilder, uhr.sekunden(), bester, neuer_bestwert);
                 Vec::new()
             }
             2 => {
@@ -357,12 +482,18 @@ pub fn programm() {
                 Vec::new()
             }
             3 => match sys::knopf_id() >> 8 {
-                1 => return,
+                1 => {
+                    stand.sichern(s.packen(&uhr));
+                    return;
+                }
                 K_NEU => {
-                    s = Spiel::neu(sys::zeitzaehler() ^ s.zufall);
-                    bilder = bilder_laden(&s);
-                    (start, ende, zudecken_um) = (None, None, None);
-                    zeichnen(&s, &bilder, 0, bester, false);
+                    if stand.darf(K_NEU, s.zustand == Zustand::Laeuft) {
+                        s = Spiel::neu(sys::zeitzaehler() ^ s.zufall);
+                        bilder = Bilder::default();
+                        (uhr, zudecken_um) = (Uhr::default(), None);
+                    }
+                    bilder_bereit(&s, &mut bilder);
+                    zeichnen(&s, &stand, &bilder, uhr.sekunden(), bester, false);
                     Vec::new()
                 }
                 _ => Vec::new(),
@@ -372,8 +503,8 @@ pub fn programm() {
                 match sys::druck_lage_holen().and_then(|(px, py)| karte_bei(px, py)) {
                     Some(i) if m & 3 << 8 != 0 => {
                         let neu = s.tippen(i);
-                        if !neu.is_empty() && start.is_none() {
-                            start = Some(sys::zeitzaehler());
+                        if !neu.is_empty() && !uhr.laeuft() {
+                            uhr.los();
                         }
                         neu
                     }
@@ -383,6 +514,7 @@ pub fn programm() {
             _ => Vec::new(),
         };
         let mut neu = geaendert;
+        bilder_bereit(&s, &mut bilder);
         // zwei falsche offen: nach der Zeigezeit umdrehen
         if s.offen.len() == 2 {
             match zudecken_um {
@@ -402,8 +534,8 @@ pub fn programm() {
                 umdrehen_zeigen(&s, &bilder, &gedreht);
             }
         }
-        if s.zustand == Zustand::Gewonnen && ende.is_none() {
-            ende = Some(sys::zeitzaehler());
+        if s.zustand == Zustand::Gewonnen && uhr.laeuft() {
+            uhr.halt();
             neuer_bestwert = bester == 0 || s.zuege < bester;
             if neuer_bestwert {
                 bester = s.zuege;
@@ -411,18 +543,18 @@ pub fn programm() {
                     sys::debug_text("Paare: Bestwert nicht gespeichert");
                 }
             }
-            zeichnen(&s, &bilder, sekunden(start, ende), bester, neuer_bestwert);
+            zeichnen(&s, &stand, &bilder, uhr.sekunden(), bester, neuer_bestwert);
         } else if !neu.is_empty() {
             let f = ui::farben();
             sys::malen(|z| {
                 for &i in &neu {
-                    karte_malen(z, f, &s, &bilder, i);
+                    karte_malen(z, f, &s, &bilder, i, false);
                 }
             });
-            werte_zeichnen(&s, sekunden(start, ende), bester, false);
-            gezeigt = sekunden(start, ende);
-        } else if start.is_some() && ende.is_none() && gezeigt != sekunden(start, ende) {
-            gezeigt = sekunden(start, ende);
+            werte_zeichnen(&s, uhr.sekunden(), bester, false);
+            gezeigt = uhr.sekunden();
+        } else if uhr.laeuft() && gezeigt != uhr.sekunden() {
+            gezeigt = uhr.sekunden();
             werte_zeichnen(&s, gezeigt, bester, true);
         }
         if !neu.is_empty() {
@@ -494,6 +626,6 @@ mod tests {
         assert_eq!(karte_bei(karte_mitte(13).0, karte_mitte(13).1), Some(13));
         assert_eq!(karte_bei(BX + KW + 1, BY + 1), None, "Lücke");
         let (x, y) = karte_lage(KARTEN - 1);
-        assert!(x + KW < SX && y + KH <= 259);
+        assert!(x + KW < SX && y + kh() <= 259);
     }
 }

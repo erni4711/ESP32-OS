@@ -12,6 +12,7 @@
  */
 #ifndef NS_TRANSPORT_H
 #define NS_TRANSPORT_H
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -35,7 +36,7 @@ struct ns_transport_ereignis {
 	size_t n;
 };
 
-/* Startet die Anfrage. methode: "GET" oder "POST"; kopfzeilen: zusätzliche
+/* Startet die Anfrage. methode: "GET", "POST", "PUT", "PATCH" oder "DELETE"; kopfzeilen: zusätzliche
  * Kopfzeilen „Name: Wert\r\n…“ (oder NULL); koerper/koerper_n: Inhalt bei
  * POST; agent: User-Agent. NULL = konnte nicht gestartet werden. */
 struct ns_transport *ns_transport_starten(const char *url, const char *methode, const char *kopfzeilen,
@@ -49,5 +50,7 @@ enum ns_transport_art ns_transport_holen(struct ns_transport *t, struct ns_trans
 void ns_transport_freigeben(struct ns_transport *t);
 /* Neue Browser-Sitzung (beim Start): Abrufe früherer Sitzungen verwerfen */
 void ns_transport_neue_sitzung(void);
+/* Hat das WLAN eine Adresse? */
+bool ns_transport_wlan(void);
 
 #endif

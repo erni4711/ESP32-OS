@@ -117,7 +117,7 @@ impl Mat4 {
         self.cols[3].xyz()
     }
 
-    /// Größter Skalierungsfaktor der 3x3-Teilmatrix (für Bounding-Spheres).
+    /// Grösster Skalierungsfaktor der 3x3-Teilmatrix (für Bounding-Spheres).
     pub fn max_scale(&self) -> f32 {
         let a = self.cols[0].xyz().length_sq();
         let b = self.cols[1].xyz().length_sq();

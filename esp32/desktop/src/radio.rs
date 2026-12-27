@@ -1,4 +1,4 @@
-//! Z72: Internetradio – MP3-Sender (Icecast/Shoutcast) über HTTP, Titel aus
+//! Z72: Internetradio – MP3- und AAC-Sender (Icecast/Shoutcast) über HTTP, Titel aus
 //! dem Strom (ICY-Metadaten), Ausgabe über [`kern::ton`] wie der
 //! Musikplayer.
 //!
@@ -12,16 +12,20 @@
 //! der Puffer aus, danach wird neu verbunden (höchstens [`MAX_VERSUCHE`]
 //! Mal nacheinander; ohne WLAN wartet das Radio, bis es wieder da ist).
 //!
-//! Grenzen: nur MP3 (kein AAC, kein Ogg, kein HLS) und nur
-//! unverschlüsselt: `https://` wird als `http://` versucht, was die meisten
-//! Sender anbieten. Solange ein Dialog offen ist (Sender hinzufügen, entfernen),
+//! `https://` geht zuerst verschlüsselt; klappt das nicht (kein Speicher,
+//! ungültiges Zertifikat), unverschlüsselt.
+//!
+//! Grenzen: MP3 und AAC (HE-AAC ohne die hohen Töne aus SBR, [`crate::aac`]),
+//! kein Ogg, kein HLS. Solange ein Dialog offen ist (Sender hinzufügen, entfernen),
 //! füllt niemand den Ring – der Ton setzt nach 0,7 s aus und läuft danach
 //! weiter. Ein Verbindungsaufbau blockiert höchstens 10 s je Adresse, so
 //! lange wirkt „Stopp“ verzögert.
 
+use crate::aac::{self, Dekoder};
 use crate::musik::{self, FH, FW, FX, FY, RW, RX, STREIFEN, Wandler, ZEILE_H};
 use crate::ui::{self, Art, Bildlauf, Lage, Schrift, Zeichen};
 use core::sync::atomic::Ordering::Relaxed;
+use kern::abruf::Nebenher;
 use kern::netz;
 use kern::sprache::t;
 use kern::sys;
@@ -29,8 +33,14 @@ use std::net::SocketAddrV4;
 
 /// Senderliste, darunter „+ Sender“ und der Papierkorb.
 const LISTE: Lage = (8, 4, 224, 189);
-const NEU: Lage = (8, 201, 172, 44);
-const ENTFERNEN: Lage = (188, 201, 44, 44);
+fn liste() -> Lage {
+    musik::oben_buendig((LISTE.0, LISTE.1, LISTE.2, LISTE.3 + musik::mehr()))
+}
+/// Knöpfe unter der Liste: hinzufügen, entfernen.
+fn knoepfe() -> [Lage; 2] {
+    let y = 201 + musik::mehr();
+    [(8, y, 172, 44), (188, y, 44, 44)]
+}
 
 pub const K_VORIGER: u32 = 2;
 pub const K_SPIELEN: u32 = 3;
@@ -50,14 +60,14 @@ pub const VORGABEN: [(&str, &str); 4] = [
     ("Radio Paradise", "http://stream.radioparadise.com/mp3-128"),
 ];
 
-/// Höchstens so viele MP3-Bytes im Voraus (128 kbit/s: 12 s).
+/// Höchstens so viele Bytes Ton im Voraus (128 kbit/s: 12 s).
 const PUFFER_MAX: usize = 192 * 1024;
 /// So viel braucht der Decoder, um Frames sicher zu erkennen (nanomp3).
 const DECODER_MIN: usize = 16 * 1024;
 /// Im Gleichlauf genügen zwei ganze Frames (je höchstens 1441 Byte).
 const GLEICHLAUF_MIN: usize = 4 * 1024;
-/// So viele Bytes ohne einen einzigen MP3-Frame: kein MP3 (z. B. MP2, das
-/// auch als `audio/mpeg` kommt).
+/// So viele Bytes ohne einen einzigen Frame: weder MP3 noch AAC (z. B. MP2,
+/// das auch als `audio/mpeg` kommt).
 const MUELL_MAX: usize = 64 * 1024;
 /// Längste Adresse (auch aus Umleitungen).
 const URL_MAX: usize = 2048;
@@ -77,9 +87,12 @@ const STILL_FRIST: u32 = 1000;
 const PAUSE: u32 = 200;
 
 /// Vor dem Start gepuffert: 3 s über dem, was der Decoder zurückhält (am
-/// Board mit schwachem WLAN stockte es mit 1 s Reserve).
-fn vorlauf(kbit: usize) -> usize {
-    (kbit * 125 * 3 + DECODER_MIN).clamp(24 * 1024, PUFFER_MAX * 3 / 4)
+/// Board mit schwachem WLAN stockte es mit 1 s Reserve). Der für AAC hält
+/// nichts zurück: Diese Sender haben oft nur 32 bis 64 kbit/s, die Menge für
+/// MP3 dauerte dort 7 s.
+fn vorlauf(kbit: usize, aac: bool) -> usize {
+    let (rest, mindestens) = if aac { (0, 8) } else { (DECODER_MIN, 24) };
+    (kbit * 125 * 3 + rest).clamp(mindestens * 1024, PUFFER_MAX * 3 / 4)
 }
 
 /// Nächster Versuch nach einem Fehlschlag: (Nummer, Wartezeit), `None` =
@@ -105,9 +118,11 @@ pub struct Ziel {
     pub host: String,
     pub port: u16,
     pub pfad: String,
+    /// `https://`
+    pub sicher: bool,
 }
 
-/// URL zerlegen; `https://` gilt als `http://` (siehe Modulkopf).
+/// URL zerlegen.
 pub fn ziel(url: &str) -> Result<Ziel, String> {
     let falsch = || t("Invalid address", "Ungültige Adresse").to_string();
     let url = url.trim();
@@ -115,7 +130,8 @@ pub fn ziel(url: &str) -> Result<Ziel, String> {
         return Err(falsch());
     }
     let (schema, rest) = url.split_once("://").ok_or_else(falsch)?;
-    if !schema.eq_ignore_ascii_case("http") && !schema.eq_ignore_ascii_case("https") {
+    let sicher = schema.eq_ignore_ascii_case("https");
+    if !sicher && !schema.eq_ignore_ascii_case("http") {
         return Err(falsch());
     }
     // Leer- und Steuerzeichen gingen sonst in die Anfrage ein
@@ -127,26 +143,27 @@ pub fn ziel(url: &str) -> Result<Ziel, String> {
     let (host, pfad) = rest.split_at(ende);
     let (host, port) = match host.split_once(':') {
         Some((h, p)) => (h, p.parse::<u16>().ok().filter(|&p| p != 0).ok_or_else(falsch)?),
-        None => (host, 80),
+        None => (host, if sicher { 443 } else { 80 }),
     };
     if host.is_empty() || !host.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '-' || c == '_') {
         return Err(falsch());
     }
     let pfad = if pfad.starts_with('/') { pfad.to_string() } else { format!("/{pfad}") };
-    Ok(Ziel { host: host.to_string(), port, pfad })
+    Ok(Ziel { host: host.to_string(), port, pfad, sicher })
 }
 
 /// Umleitung: `Location` kann vollständig, `//host/…` oder nur ein Pfad sein.
 pub fn umleitung(alt: &Ziel, ort: &str) -> Result<Ziel, String> {
     // nur am Anfang: `/play?u=http://…` ist ein Pfad
     let klein = ort.get(..8).unwrap_or(ort).to_ascii_lowercase();
+    let schema = if alt.sicher { "https" } else { "http" };
     if klein.starts_with("http://") || klein.starts_with("https://") {
         ziel(ort)
     } else if let Some(rest) = ort.strip_prefix("//") {
-        ziel(&format!("http://{rest}"))
+        ziel(&format!("{schema}://{rest}"))
     } else {
         let basis = if ort.starts_with('/') { "" } else { &alt.pfad[..alt.pfad.split('?').next().unwrap_or("").rfind('/').map_or(0, |i| i + 1)] };
-        ziel(&format!("http://{}:{}{basis}{ort}", alt.host, alt.port))
+        ziel(&format!("{schema}://{}:{}{basis}{ort}", alt.host, alt.port))
     }
 }
 
@@ -252,7 +269,7 @@ enum Stueck {
     Schluss,
 }
 
-/// Nimmt Stücke (chunked) und Metadaten aus dem Strom, übrig bleibt MP3.
+/// Nimmt Stücke (chunked) und Metadaten aus dem Strom, übrig bleibt der Ton.
 pub struct Filter {
     stuecke: Option<Stueck>,
     metaint: usize,
@@ -273,7 +290,7 @@ impl Filter {
         self.stuecke == Some(Stueck::Schluss)
     }
 
-    /// `ein` verarbeiten, MP3-Bytes an `aus` hängen; liefert den letzten
+    /// `ein` verarbeiten, die Bytes des Tons an `aus` hängen; liefert den letzten
     /// neuen Titel.
     pub fn durch(&mut self, mut ein: &[u8], aus: &mut Vec<u8>) -> Option<String> {
         let mut titel = None;
@@ -359,17 +376,35 @@ impl Drop for Leitung {
     }
 }
 
+fn kein_wlan() -> String {
+    t("No Wi-Fi (Settings > Wi-Fi)", "Kein WLAN (Einstellungen > WLAN)").into()
+}
+
 fn verbinden(z: &Ziel) -> Result<Leitung, String> {
-    let adressen = netz::aufloesen(&z.host, z.port).map_err(|_| format!("{} {}", t("Server not found:", "Server nicht gefunden:"), z.host))?;
+    // gleich melden: Nach einem Abriss wartete die Auflösung des Namens 14 s
+    if wlan_fehlt() {
+        return Err(kein_wlan());
+    }
+    // eigene Zeile je Kopfzeile; HTTP/1.0, damit der Server den Strom am
+    // Stück schickt
+    let anfrage = |port: u16, ueblich: u16| {
+        let p = if port == ueblich { String::new() } else { format!(":{port}") };
+        format!("GET {} HTTP/1.0\r\nHost: {}{p}\r\nUser-Agent: ESP32-OS\r\nAccept: audio/mpeg, audio/aac, */*\r\nIcy-MetaData: 1\r\nConnection: close\r\n\r\n", z.pfad, z.host)
+    };
+    if z.sicher {
+        let r = netz::sicher_verbinden(&z.host, z.port).map(Leitung).and_then(|l| netz::senden(l.0, anfrage(z.port, 443).as_bytes(), 0).map(|_| l));
+        if let Ok(l) = r {
+            return Ok(l);
+        }
+        sys::debug_text(&format!("Radio: {} geht nicht verschlüsselt", z.host));
+    }
+    let port = if z.sicher && z.port == 443 { 80 } else { z.port };
+    let adressen = netz::aufloesen(&z.host, port).map_err(|_| format!("{} {}", t("Server not found:", "Server nicht gefunden:"), z.host))?;
     let mut fehler = 0;
     for a in adressen.into_iter().take(2) {
         match oeffnen(a) {
             Ok(l) => {
-                // eigene Zeile je Kopfzeile; HTTP/1.0, damit der Server den
-                // Strom am Stück schickt
-                let port = if z.port == 80 { String::new() } else { format!(":{}", z.port) };
-                let anfrage = format!("GET {} HTTP/1.0\r\nHost: {}{port}\r\nUser-Agent: ESP32-OS\r\nAccept: audio/mpeg, */*\r\nIcy-MetaData: 1\r\nConnection: close\r\n\r\n", z.pfad, z.host);
-                match netz::senden(l.0, anfrage.as_bytes(), 0) {
+                match netz::senden(l.0, anfrage(port, 80).as_bytes(), 0) {
                     Ok(_) => return Ok(l),
                     Err(e) => fehler = e,
                 }
@@ -398,6 +433,13 @@ enum Runde {
     Fehler(String),
 }
 
+/// Der Decoder zu dem, was wirklich kommt (manche Sender nennen auch AAC
+/// `audio/mpeg`).
+enum Decoder {
+    Mp3(Box<nanomp3::Decoder>),
+    Aac(Box<Dekoder>),
+}
+
 struct Strom {
     leitung: Option<Leitung>,
     ziel: Ziel,
@@ -406,14 +448,17 @@ struct Strom {
     roh: Vec<u8>,
     liste: bool,
     filter: Option<Filter>,
-    /// MP3-Bytes, davon verbraucht bis `ab`
-    mp3: Vec<u8>,
+    /// Bytes des Tons, davon verbraucht bis `ab`
+    ton: Vec<u8>,
     ab: usize,
-    decoder: Box<nanomp3::Decoder>,
+    /// steht fest, sobald genug gepuffert ist
+    decoder: Option<Decoder>,
     pcm: Vec<i16>,
     wandler: Option<Wandler>,
     rate: u32,
     kbit: u32,
+    /// Bitrate laut Sender: Bei AAC schwankt die gemessene
+    kbit_sender: u32,
     /// fertige Frames, für die im Ring kein Platz war
     rest: Vec<u32>,
     /// so viel puffern, bevor es losgeht (siehe [`vorlauf`])
@@ -424,7 +469,7 @@ struct Strom {
     laeuft: bool,
     /// seit wann Ton aus diesem Strom kommt (nur dann lohnt neu verbinden)
     seit: Option<u32>,
-    /// ohne einen einzigen Frame verworfene Bytes (kein MP3?)
+    /// ohne einen einzigen Frame verworfene Bytes (kein MP3 oder AAC?)
     muell: usize,
     letzte: u32,
     titel: Option<String>,
@@ -432,8 +477,18 @@ struct Strom {
 }
 
 impl Strom {
-    /// Verbindet und schickt die Anfrage (blockiert höchstens etwa 10 s je
-    /// Adresse, `netz::verbinden`).
+    /// Verbindet, schickt die Anfrage und folgt Umleitungen und Senderlisten,
+    /// bis Ton kommt (blockiert höchstens etwa 10 s je Adresse,
+    /// `netz::verbinden`; deshalb in einem eigenen Faden).
+    fn gefunden(url: &str) -> Result<Box<Strom>, String> {
+        let mut s = Strom::neu(url)?;
+        while s.filter.is_none() && s.leitung.is_some() {
+            s.holen()?;
+            sys::warten(2);
+        }
+        Ok(s)
+    }
+
     #[inline(never)]
     fn neu(url: &str) -> Result<Box<Strom>, String> {
         let z = ziel(url)?;
@@ -445,15 +500,16 @@ impl Strom {
             roh: Vec::new(),
             liste: false,
             filter: None,
-            mp3: Vec::with_capacity(PUFFER_MAX / 2),
+            ton: Vec::with_capacity(PUFFER_MAX / 2),
             ab: 0,
-            decoder: Box::new(nanomp3::Decoder::new()),
+            decoder: None,
             pcm: vec![0; nanomp3::MAX_SAMPLES_PER_FRAME],
             wandler: None,
             rate: 0,
             kbit: 0,
+            kbit_sender: 0,
             rest: Vec::new(),
-            vorlauf: vorlauf(128),
+            vorlauf: vorlauf(128, false),
             gleichlauf: false,
             laeuft: false,
             seit: None,
@@ -465,15 +521,14 @@ impl Strom {
     }
 
     fn vorrat(&self) -> usize {
-        self.mp3.len() - self.ab
+        self.ton.len() - self.ab
     }
 
     /// Weiter zu einer anderen Adresse (Umleitung, Senderliste).
     fn weiter(&mut self, z: Ziel) -> Result<(), String> {
         self.wege += 1;
         if self.wege > MAX_WEGE {
-            // z. B. http → https → http …: nur verschlüsselt erreichbar
-            return Err(t("Too many redirects (HTTPS only?)", "Zu viele Umleitungen (nur HTTPS?)").into());
+            return Err(t("This address only leads in circles", "Diese Adresse führt nur im Kreis").into());
         }
         // alte Verbindung zuerst schliessen (interner RAM)
         self.leitung = None;
@@ -528,7 +583,7 @@ impl Strom {
 
     fn annehmen(&mut self, b: &[u8]) -> Result<(), String> {
         if let Some(f) = self.filter.as_mut() {
-            if let Some(s) = f.durch(b, &mut self.mp3) {
+            if let Some(s) = f.durch(b, &mut self.ton) {
                 self.titel = Some(s);
             }
             if f.zu_ende() {
@@ -541,7 +596,7 @@ impl Strom {
             return if self.roh.len() > KOPF_MAX { self.liste_fertig() } else { Ok(()) };
         }
         let Some((k, laenge)) = kopf_lesen(&self.roh) else {
-            return if self.roh.len() > KOPF_MAX { Err(t("Unknown answer from the server", "Unverständliche Antwort des Servers").into()) } else { Ok(()) };
+            return if self.roh.len() > KOPF_MAX { Err(t("There is no radio station at this address", "Unter dieser Adresse ist kein Radiosender").into()) } else { Ok(()) };
         };
         match k.status {
             301 | 302 | 303 | 307 | 308 => {
@@ -557,20 +612,35 @@ impl Strom {
                     self.liste = true;
                     return Ok(());
                 }
-                let mp3 = k.typ.is_empty() || k.typ.contains("mpeg") || k.typ.contains("mp3") || k.typ.contains("octet-stream");
-                if !mp3 {
-                    let typ = k.typ.split(';').next().unwrap_or("").trim().to_string();
-                    return Err(format!("{} ({typ})", t("Only MP3 stations", "Nur MP3-Sender")));
+                // („audio/aac“, „audio/aacp“, „audio/x-aac“; ein Strom aus MP4
+                // heisst anders)
+                let aac = k.typ.contains("aac");
+                if !(aac || k.typ.is_empty() || k.typ.contains("mpeg") || k.typ.contains("mp3") || k.typ.contains("octet-stream")) {
+                    let typ = k.typ.split(';').next().unwrap_or("").trim();
+                    if typ.starts_with("text/") {
+                        return Err(t("There is no radio station at this address", "Unter dieser Adresse ist kein Radiosender").into());
+                    }
+                    let typ = typ.rsplit('/').next().unwrap_or(typ);
+                    return Err(format!("{} {typ}", t("Only MP3 and AAC, this station sends", "Nur MP3 und AAC, dieser Sender sendet")));
                 }
                 self.name = k.name.clone();
-                if k.kbit > 0 {
-                    self.vorlauf = vorlauf(k.kbit);
+                self.kbit_sender = k.kbit as u32;
+                if k.kbit > 0 || aac {
+                    self.vorlauf = vorlauf(if k.kbit > 0 { k.kbit } else { 64 }, aac);
                 }
                 self.roh = Vec::new();
                 self.filter = Some(Filter::neu(&k));
                 self.annehmen(&rest)
             }
-            s => Err(format!("{} (HTTP {s})", t("Station not available", "Sender nicht erreichbar"))),
+            s => {
+                // (die Zahl hilft nur im Log)
+                sys::debug_text(&format!("Radio: HTTP {s}"));
+                Err(match s {
+                    404 | 410 => t("The station is no longer at this address.", "Den Sender gibt es unter dieser Adresse nicht mehr."),
+                    _ => t("The station doesn't answer. Try again later.", "Der Sender antwortet nicht. Versuche es später nochmals."),
+                }
+                .into())
+            }
         }
     }
 
@@ -580,7 +650,7 @@ impl Strom {
         let url = if text.contains("#EXT-X-") { None } else { aus_liste(&text) };
         match url {
             Some(u) => self.weiter(ziel(&u)?),
-            None => Err(t("No MP3 station in this playlist", "Kein MP3-Sender in dieser Liste").into()),
+            None => Err(t("No station to play in this playlist", "Kein spielbarer Sender in dieser Liste").into()),
         }
     }
 
@@ -588,34 +658,48 @@ impl Strom {
     fn dekodieren(&mut self) -> bool {
         let vorrat = self.vorrat();
         let offen = self.leitung.is_some();
-        if vorrat == 0 || (offen && vorrat < if self.gleichlauf { GLEICHLAUF_MIN } else { DECODER_MIN }) {
+        if vorrat == 0 {
             return false;
         }
-        let bis = self.ab + vorrat.min(DECODER_MIN);
-        let (n, r) = self.decoder.decode(&self.mp3[self.ab..bis], &mut self.pcm);
-        // ohne Fortschritt (sollte nicht vorkommen) ein Byte weiter
-        self.ab += n.max(1);
-        self.gleichlauf = r.is_ok();
-        match r {
-            Ok(i) => {
-                let k = usize::from(i.channels.num());
-                if self.wandler.is_none() || self.rate != i.sample_rate {
-                    self.wandler = Some(Wandler::neu(i.sample_rate));
-                    self.rate = i.sample_rate;
-                }
-                self.kbit = i.bitrate;
-                self.muell = 0;
-                if let Some(w) = self.wandler.as_mut() {
-                    w.einspeisen(&self.pcm[..i.samples_produced * k], k);
-                }
+        let ein = &self.ton[self.ab..self.ab + vorrat.min(DECODER_MIN)];
+        let decoder = self.decoder.get_or_insert_with(|| match aac::erkennen(ein) {
+            Some(_) => Decoder::Aac(Dekoder::neu()),
+            None => Decoder::Mp3(Box::new(nanomp3::Decoder::new())),
+        });
+        // (verbrauchte Bytes, gut; Rate, Werte je Kanal, Kanäle, Bitrate)
+        let (n, gut, r) = match decoder {
+            Decoder::Mp3(_) if offen && vorrat < if self.gleichlauf { GLEICHLAUF_MIN } else { DECODER_MIN } => return false,
+            Decoder::Mp3(d) => {
+                let (n, r) = d.decode(ein, &mut self.pcm);
+                self.gleichlauf = r.is_ok();
+                // ohne Fortschritt (sollte nicht vorkommen) ein Byte weiter
+                (n.max(1), r.is_ok(), r.ok().map(|i| (i.sample_rate, i.samples_produced, usize::from(i.channels.num()), i.bitrate)))
             }
-            // auch Frames, die der Decoder nicht kann (MP2) oder die kaputt
-            // sind: kommt lange nichts Hörbares, ist es kein MP3-Sender
-            Err(_) => self.muell += n.max(1),
+            Decoder::Aac(d) => match d.dekodieren(ein, &mut self.pcm) {
+                // der Rahmen ist noch nicht ganz da
+                (0, None) if offen && vorrat < DECODER_MIN => return false,
+                (0, None) => (ein.len(), false, None),
+                // (auch kaputt spielt er, als Stille: Das hält das Tempo)
+                (n, r) => (n, r.is_some_and(|r| r.gut), r.map(|r| (r.rate, aac::WERTE_JE_RAHMEN, r.kanaele, if self.kbit_sender > 0 { self.kbit_sender } else { r.kbit }))),
+            },
+        };
+        self.ab += n;
+        // auch Frames, die der Decoder nicht kann (MP2) oder die kaputt sind:
+        // kommt lange nichts Hörbares, ist es kein Sender für uns
+        self.muell = if gut { 0 } else { self.muell + n };
+        if let Some((rate, werte, k, kbit)) = r {
+            if self.wandler.is_none() || self.rate != rate {
+                self.wandler = Some(Wandler::neu(rate));
+                self.rate = rate;
+            }
+            self.kbit = kbit;
+            if let Some(w) = self.wandler.as_mut() {
+                w.einspeisen(&self.pcm[..werte * k], k);
+            }
         }
         // Verbrauchtes gesammelt wegräumen
         if self.ab > 32 * 1024 {
-            self.mp3.drain(..self.ab);
+            self.ton.drain(..self.ab);
             self.ab = 0;
         }
         true
@@ -648,13 +732,14 @@ impl Strom {
                             break;
                         }
                         if self.muell > MUELL_MAX {
-                            return Runde::Fehler(t("No MP3 data from this station", "Keine MP3-Daten von diesem Sender").into());
+                            return Runde::Fehler(t("Nothing from this station plays here", "Von diesem Sender spielt hier nichts").into());
                         }
                     }
                 }
             }
             let k = kern::ton::schreiben(frames);
-            if k > 0 && self.seit.is_none() {
+            // (kaputte Rahmen klingen als Stille: Davon läuft noch kein Sender)
+            if k > 0 && self.muell == 0 && self.seit.is_none() {
                 self.seit = Some(sys::zeitzaehler());
             }
             if k < frames.len() {
@@ -673,14 +758,18 @@ impl Strom {
         Runde::Weiter
     }
 
-    /// Gepufferte Sekunden (MP3 und fertige Frames).
+    /// Gepufferte Sekunden (Strom und fertige Frames).
     fn sekunden(&self) -> u32 {
-        let mp3 = if self.kbit > 0 { self.vorrat() as u32 / (self.kbit * 125) } else { 0 };
-        mp3 + kern::ton::belegt() as u32 / kern::ton::RATE
+        let strom = if self.kbit > 0 { self.vorrat() as u32 / (self.kbit * 125) } else { 0 };
+        strom + kern::ton::belegt() as u32 / kern::ton::RATE
     }
 }
 
 // --------------------------------------------------------------- Programm
+
+type Suche = Nebenher<Result<Box<Strom>, String>>;
+/// So viele aufgegebene Verbindungen dürfen noch auslaufen.
+const VERWORFEN_MAX: usize = 2;
 
 #[derive(Default)]
 struct Zustand {
@@ -688,6 +777,9 @@ struct Zustand {
     /// gewählter Sender
     aktuell: Option<usize>,
     strom: Option<Box<Strom>>,
+    /// Die Verbindung, die gerade entsteht, und frühere, die niemand mehr will
+    kommt: Option<Suche>,
+    verworfen: Vec<Suche>,
     /// spielen gewünscht (auch während neu verbunden wird)
     an: bool,
     /// nächster Versuch ab diesem Zeitzähler
@@ -700,6 +792,9 @@ struct Zustand {
     klang: crate::klangbild::Klangbild,
     /// zuletzt gezeichnet: Sender und Titel, Zustand
     gezeigt: (String, String),
+    /// Die offene Frage nach einem neuen Sender (`true`) oder ob dieser weg
+    /// soll. Sie läuft nebenher, sonst verstummte solange das Radio
+    frage: Option<Nebenher<Option<(bool, (String, String))>>>,
 }
 
 static STAND: crate::Textmerker = crate::Textmerker::neu();
@@ -733,9 +828,9 @@ impl Zustand {
                 (format!("{} {p} %", t("Buffering", "Puffert")), "puffert", Some(p))
             }
             None if !self.an => (t("Stopped", "Gestoppt").into(), "aus", None),
-            None if self.warten.is_some() && wlan_fehlt() => (t("Waiting for Wi-Fi ...", "Warte auf WLAN ...").into(), "wartet", None),
-            _ if self.versuche > 0 => (format!("{} ({}/{MAX_VERSUCHE})", t("Reconnecting ...", "Verbinde neu ..."), self.versuche), "verbindet", None),
-            _ => (t("Connecting ...", "Verbinde ...").into(), "verbindet", None),
+            None if self.warten.is_some() && wlan_fehlt() => (t("Waiting for Wi-Fi...", "Warte auf WLAN...").into(), "wartet", None),
+            _ if self.versuche > 0 => (format!("{} ({}/{MAX_VERSUCHE})", t("Reconnecting...", "Verbinde neu..."), self.versuche), "verbindet", None),
+            _ => (t("Connecting...", "Verbinde...").into(), "verbindet", None),
         }
     }
 
@@ -754,8 +849,7 @@ fn anzeige_zeichnen(z: &mut Zustand, allein: bool) {
     let unten = match (name.is_empty(), z.sender.len()) {
         _ if beim_sender => lage.clone(),
         (true, 0) => t("Add a station on the left.", "Links einen Sender hinzufügen.").to_string(),
-        (true, 1) => t("1 station", "1 Sender").to_string(),
-        (true, n) => format!("{n} {}", t("stations", "Sender")),
+        (true, n) => crate::anzahl(n, ("station", "Sender"), ("stations", "Sender")),
         _ => crate::rss::darstellbar(&z.titel),
     };
     let oben = format!("{}|{unten}|{}", z.aktuell.map_or(-1, |i| i as i32), puffert.is_some());
@@ -834,56 +928,55 @@ fn anzeige_zeichnen(z: &mut Zustand, allein: bool) {
     }
 }
 
-fn zeichnen(z: &mut Zustand) {
-    zeichnen_teil(z, true);
-}
-
-/// `alles` false: nur die Liste malen (Bildlauf); die Knöpfe entstehen neu.
-fn zeichnen_teil(z: &mut Zustand, alles: bool) {
-    sys::neuzeichnen(1);
-    if alles {
-        sys::fenster_fuellend((FX, FY, FW, FH), 0xF4F4F4, "Radio");
-        ui::seite();
-    } else {
-        sys::malbereich(Some(LISTE));
-    }
-    let namen: Vec<String> = z.sender.iter().map(|s| crate::rss::darstellbar(&s.0)).collect();
+/// Die Sender; `f` bekommt sie mit einer Kopie des Bildlaufs.
+fn mit_sendern<R>(z: &mut Zustand, f: impl FnOnce(&musik::Glasliste<'_>, &mut Bildlauf) -> R) -> R {
     let was = match (z.an, &z.fehler) {
         (true, _) => Zeichen::Lautsprecher,
         (_, Some(_)) => Zeichen::Warnung,
         _ => Zeichen::Stopp,
     };
-    musik::liste_zeichnen(LISTE, &z.lauf, namen.len(), &|i| (namen[i].clone(), String::new()), z.aktuell.map(|i| (i, was)));
-    musik::liste_ziele(LISTE, &z.lauf, namen.len(), K_SENDER);
-    if namen.is_empty() {
-        let (x, y, w, h) = LISTE;
+    let zeile = |i: usize| (crate::rss::darstellbar(&z.sender[i].0), String::new());
+    let mut lauf = z.lauf;
+    let e = f(&musik::Glasliste { l: liste(), n: z.sender.len(), zeile: &zeile, gewaehlt: z.aktuell.map(|i| (i, was)), id: K_SENDER }, &mut lauf);
+    z.lauf = lauf;
+    e
+}
+
+fn zeichnen(z: &mut Zustand) {
+    z.klang.neu();
+    sys::neuzeichnen(1);
+    sys::fenster_fuellend((FX, FY, FW, FH + crate::hoeher(24)), 0xF4F4F4, "Radio");
+    ui::seite();
+    mit_sendern(z, |l, lauf| l.zeichnen(lauf));
+    if z.sender.is_empty() {
+        let (x, y, w, h) = liste();
         sys::malen(|m| ui::z_zeichen(m, x + w / 2, y + h / 2, 30, Zeichen::Funk, ui::farben().text3));
     }
-    // ohne Sender ist Hinzufügen das Einzige, was man hier will
-    let neu = match namen.len() {
-        0 => Art::Haupt,
-        MAX_SENDER.. => Art::Aus,
-        _ => Art::Normal,
-    };
-    ui::knopf_mit(K_NEU, NEU, neu, Some(Zeichen::Plus), t("Station", "Sender"));
-    ui::knopf_mit(K_ENTFERNEN, ENTFERNEN, if z.aktuell.is_some() { Art::Normal } else { Art::Aus }, Some(Zeichen::Papierkorb), "");
-    sys::malen(|m| z.klang.malen(m, musik::MITTE));
-    tasten_zeichnen(z);
-    if alles {
-        z.laut.zeigen(true);
-        z.gezeigt = Default::default();
-        anzeige_zeichnen(z, false);
+    // ohne Sender ist Hinzufügen das Einzige, was man hier will (ist die Liste
+    // voll, sagt es der Knopf)
+    let neu = if z.sender.is_empty() { Art::Haupt } else { Art::Normal };
+    let [l_neu, l_entfernen] = knoepfe();
+    // (die alten Knöpfe zeigen kein Plus)
+    let name = if kern::thema::oldschool() { t("Add station", "Sender hinzufügen") } else { t("Station", "Sender") };
+    ui::knopf_mit(K_NEU, l_neu, neu, Some(Zeichen::Plus), name);
+    ui::knopf_mit(K_ENTFERNEN, l_entfernen, if z.aktuell.is_some() { Art::Normal } else { Art::Aus }, Some(Zeichen::Papierkorb), "");
+    sys::malen(|m| z.klang.malen(m, musik::mitte()));
+    for (id, wo, art, was) in tasten(z) {
+        musik::taste(id, wo, art, was);
     }
-    sys::malbereich(None);
+    z.laut.zeigen(true);
+    z.gezeigt = Default::default();
+    anzeige_zeichnen(z, false);
     sys::neuzeichnen(2);
 }
 
-fn tasten_zeichnen(z: &Zustand) {
-    musik::tasten([K_VORIGER, K_SPIELEN, K_NAECHSTER], if z.an { Zeichen::Stopp } else { Zeichen::Start }, !z.sender.is_empty() || z.an);
+fn tasten(z: &Zustand) -> [musik::Taste; 3] {
+    musik::tasten([K_VORIGER, K_SPIELEN, K_NAECHSTER], if z.an { Zeichen::Stopp } else { Zeichen::Start }, !z.sender.is_empty() || z.an)
 }
 
 fn stoppen(z: &mut Zustand) {
     z.strom = None;
+    z.verworfen.extend(z.kommt.take());
     z.an = false;
     z.warten = None;
     z.versuche = 0;
@@ -906,74 +999,136 @@ fn gescheitert(z: &mut Zustand, grund: Option<String>) {
     } else {
         stoppen(z);
         z.fehler = Some(match grund {
-            _ if wlan_fehlt() => t("No Wi-Fi (Settings > Wi-Fi)", "Kein WLAN (Einstellungen > WLAN)").into(),
+            _ if wlan_fehlt() => kein_wlan(),
             Some(g) => g,
             None => t("Connection lost", "Verbindung verloren").into(),
         });
     }
 }
 
-/// Verbindung zum gewählten Sender aufbauen.
+/// Verbindung zum gewählten Sender aufbauen, während die Bedienung weitergeht.
 fn verbinden_mit(z: &mut Zustand) {
     let Some((_, url)) = z.aktuell.and_then(|i| z.sender.get(i)).cloned() else { return };
+    // (wer schnell durch die Sender springt, öffnet nicht alle zugleich)
+    z.verworfen.retain(|v| v.fertig().is_none());
+    if z.verworfen.len() >= VERWORFEN_MAX {
+        z.warten = Some(sys::zeitzaehler().wrapping_add(20));
+        return;
+    }
     z.warten = None;
-    // „Verbinde ...“ zeigen, bevor der Aufruf blockiert
-    zeichnen(z);
-    match Strom::neu(&url) {
+    z.kommt = Some(Nebenher::neu(kern::abruf::STAPEL_TLS, move || Strom::gefunden(&url)));
+}
+
+/// Steht die Verbindung (oder scheiterte sie)?
+fn verbunden(z: &mut Zustand) {
+    let Some(ergebnis) = z.kommt.as_ref().and_then(Nebenher::fertig) else { return };
+    z.kommt = None;
+    match ergebnis {
         Ok(s) => z.strom = Some(s),
         Err(e) => gescheitert(z, Some(e)),
     }
+    zeichnen(z);
 }
 
 fn starten(z: &mut Zustand, i: usize) {
     stoppen(z);
     z.fehler = None;
     z.aktuell = Some(i);
-    z.lauf.zeigen_frei(i as i32, ZEILE_H, z.sender.len() as i32 * ZEILE_H, musik::liste_sicht(LISTE));
-    if !kern::ton::belegen() {
-        z.fehler = Some(t("Sound is in use by another program", "Ton ist von anderem Programm belegt").into());
-        return;
-    }
+    z.lauf.zeigen_frei(i as i32, ZEILE_H, z.sender.len() as i32 * ZEILE_H, musik::liste_sicht(liste()));
+    kern::ton::uebernehmen();
     z.an = true;
     verbinden_mit(z);
 }
 
-fn speichern(z: &Zustand) {
-    crate::konfig::radio_setzen(&crate::rss::feeds_text(&z.sender));
+/// Diese Sender zeigen; der gewählte bleibt gewählt, auch an anderer Stelle.
+fn uebernehmen(z: &mut Zustand, sender: Vec<(String, String)>) {
+    let gewaehlt = z.aktuell.and_then(|i| z.sender.get(i)).cloned();
+    z.sender = sender;
+    z.aktuell = gewaehlt.and_then(|g| z.sender.iter().position(|s| *s == g));
+    // in einem zweiten Fenster entfernt
+    if z.aktuell.is_none() && z.an {
+        stoppen(z);
+    }
+}
+
+/// Frisch lesen, ändern, speichern: Ein zweites Fenster kann inzwischen
+/// selbst etwas gespeichert haben.
+fn aendern(z: &mut Zustand, f: impl FnOnce(&mut Vec<(String, String)>)) {
+    let mut v = sender_lesen(crate::konfig::radio().as_deref());
+    f(&mut v);
+    let text = crate::rss::feeds_text(&v);
+    crate::konfig::radio_setzen(&text);
+    uebernehmen(z, sender_lesen(Some(&text)));
+}
+
+/// (als Meldung: Was gerade spielt, spielt weiter)
+fn voll() {
+    crate::notify::warnung(t("List is full", "Liste ist voll"), t("Remove a station first.", "Entferne zuerst einen Sender."));
 }
 
 fn neu(z: &mut Zustand) {
-    let Some(url) = crate::dateimanager::name_dialog(t("Station address (MP3 stream or .m3u)", "Sender-Adresse (MP3-Strom oder .m3u)"), "http://") else { return };
-    let url = url.trim();
-    let url = if url.contains("://") { url.to_string() } else { format!("http://{url}") };
-    if let Err(e) = ziel(&url) {
-        z.fehler = Some(e);
+    uebernehmen(z, sender_lesen(crate::konfig::radio().as_deref()));
+    if z.sender.len() >= MAX_SENDER {
+        voll();
         return;
     }
+    z.frage = Some(Nebenher::neu(32, || Some((true, sender_fragen()?))));
+}
+
+/// Adresse und Name eines neuen Senders.
+fn sender_fragen() -> Option<(String, String)> {
+    // vertippt: nochmals fragen, das Getippte bleibt stehen
+    let (mut frage, mut getippt) = (t("Station address (stream or .m3u)", "Adresse des Senders (Stream oder .m3u)").to_string(), String::from("http://"));
+    let url = loop {
+        let s = crate::dateimanager::name_dialog(&frage, &getippt)?;
+        let url = if s.contains("://") { s.clone() } else { format!("http://{s}") };
+        match ziel(&url) {
+            Ok(_) => break url,
+            Err(_) => (frage, getippt) = (t("Not an address, e.g. http://radio.com/live", "Keine Adresse, z. B. http://radio.ch/live").to_string(), s),
+        }
+    };
     let vorgabe = crate::rss::name_aus_url(&url);
-    let Some(name) = crate::dateimanager::name_dialog(t("Name of the station", "Name des Senders"), &vorgabe) else { return };
+    let name = crate::dateimanager::titel_dialog(t("Name of the station", "Name des Senders"), &vorgabe)?;
     let name = name.replace([';', '='], " ").trim().to_string();
-    if name.is_empty() {
+    (!name.is_empty()).then_some((name, url))
+}
+
+fn dazu(z: &mut Zustand, sender: (String, String)) {
+    let mut platz = true;
+    aendern(z, |v| {
+        platz = v.len() < MAX_SENDER;
+        if platz {
+            v.push(sender);
+        }
+    });
+    if !platz {
+        voll();
         return;
     }
-    z.sender.push((name, url));
-    speichern(z);
     let i = z.sender.len() - 1;
     starten(z, i);
 }
 
 fn entfernen(z: &mut Zustand) {
-    let Some(i) = z.aktuell.filter(|&i| i < z.sender.len()) else { return };
-    let (x, y) = kern::kern_abschnitt(|| ui::knopf_mitte("radio", K_ENTFERNEN)).unwrap_or((FX + 5 + ENTFERNEN.0, FY + ENTFERNEN.1));
-    if kolibri::dialog::kontextmenue(x, y, &[t("Remove station", "Sender entfernen"), t("Cancel", "Abbrechen")]) != Some(0) {
-        return;
+    let Some(sender) = z.aktuell.and_then(|i| z.sender.get(i)).cloned() else { return };
+    let (x, y) = kern::kern_abschnitt(|| ui::knopf_mitte("radio", K_ENTFERNEN)).unwrap_or((FX + 5 + knoepfe()[1].0, FY + knoepfe()[1].1));
+    z.frage = Some(Nebenher::neu(32, move || {
+        // (über dem Knopf: Ein Doppeltipp darauf trifft „Entfernen“ nicht)
+        (kolibri::dialog::kontextmenue(x, y - 77, &[t("Remove station", "Sender entfernen"), t("Cancel", "Abbrechen")]) == Some(0)).then_some((false, sender))
+    }));
+}
+
+fn weg(z: &mut Zustand, sender: (String, String)) {
+    // (ist er noch der gewählte, hält ihn `uebernehmen` an)
+    aendern(z, |v| {
+        if let Some(i) = v.iter().position(|s| *s == sender) {
+            v.remove(i);
+        }
+    });
+    if z.aktuell.is_none() {
+        z.fehler = None;
     }
-    stoppen(z);
-    z.sender.remove(i);
-    z.aktuell = None;
-    z.fehler = None;
-    z.lauf.setzen(z.lauf.oben, z.sender.len() as i32 * ZEILE_H, musik::liste_sicht(LISTE));
-    speichern(z);
+    z.lauf.setzen(z.lauf.oben, z.sender.len() as i32 * ZEILE_H, musik::liste_sicht(liste()));
 }
 
 fn lautstaerke() -> f32 {
@@ -981,22 +1136,47 @@ fn lautstaerke() -> f32 {
     v * v
 }
 
-/// Programm „radio“.
+/// Programm „radio“. Mit einer Adresse als Argument spielt es gleich diesen
+/// Sender; in die gespeicherte Liste kommt er dabei nicht.
 pub fn programm() {
     let mut z = Zustand { sender: sender_lesen(crate::konfig::radio().as_deref()), ..Default::default() };
+    let adresse = kern::argumente();
+    if adresse.contains("://") {
+        let i = z.sender.iter().position(|s| s.1 == adresse).unwrap_or_else(|| {
+            z.sender.insert(0, (crate::rss::name_aus_url(&adresse), adresse));
+            0
+        });
+        starten(&mut z, i);
+    }
     sys::debug_text(&format!("Radio: {} Sender", z.sender.len()));
     // Rad/Wischen (Ereignis 6) blättert die Senderliste
     // Finger nur, solange das Fenster vorn ist (Lautstärke, siehe musik.rs)
     sys::maske(0x8000_0027);
     let mut frames = Vec::with_capacity(kern::ton::FRAMES);
     let mut log = 0u32;
+    let mut zu = false;
     loop {
         // Finger auf dem Regler: auch ohne Ereignis nachsehen (Loslassen)
         let e = match (z.an || z.klang.sichtbar(), z.laut.aktiv()) {
+            (true, _) if crate::klangbild::Klangbild::an() => sys::warte_bild(),
+            (_, true) => sys::warte_bild(),
             (true, _) => sys::warte_ereignis_max(2),
-            (_, true) => sys::warte_ereignis_max(5),
+            _ if z.frage.is_some() => sys::warte_ereignis_max(5),
             _ => sys::warte_ereignis(),
         };
+        if let Some(antwort) = z.frage.as_ref().and_then(Nebenher::fertig) {
+            z.frage = None;
+            match antwort {
+                Some((true, s)) => dazu(&mut z, s),
+                Some((_, s)) => weg(&mut z, s),
+                None => {}
+            }
+            if zu {
+                stoppen(&mut z);
+                return;
+            }
+            zeichnen(&mut z);
+        }
         match e {
             1 => zeichnen(&mut z),
             2 => while sys::taste() & 0xFF != 1 {},
@@ -1004,9 +1184,13 @@ pub fn programm() {
                 let id = sys::knopf_id() >> 8;
                 let n = z.sender.len();
                 match id {
+                    // (erst die Antwort: Der neue Sender ginge verloren)
                     1 => {
                         stoppen(&mut z);
-                        return;
+                        zu = true;
+                        if z.frage.is_none() {
+                            return;
+                        }
                     }
                     K_SPIELEN if z.an => stoppen(&mut z),
                     K_SPIELEN if n > 0 => {
@@ -1021,7 +1205,8 @@ pub fn programm() {
                         };
                         starten(&mut z, i);
                     }
-                    K_NEU if n < MAX_SENDER => neu(&mut z),
+                    K_NEU | K_ENTFERNEN if z.frage.is_some() => {}
+                    K_NEU => neu(&mut z),
                     K_ENTFERNEN => entfernen(&mut z),
                     k if k >= K_SENDER && ((k - K_SENDER) as usize) < n => starten(&mut z, (k - K_SENDER) as usize),
                     _ => {}
@@ -1029,18 +1214,22 @@ pub fn programm() {
                 zeichnen(&mut z);
             }
             6 => {
-                let s = sys::rollen().1;
-                if s != 0 && z.lauf.schieben(s, z.sender.len() as i32 * ZEILE_H, musik::liste_sicht(LISTE)) {
-                    zeichnen_teil(&mut z, false);
-                }
+                mit_sendern(&mut z, |l, lauf| l.mit(lauf, |r, lauf, malen| r.rollen(lauf, malen)));
             }
             _ => {}
         }
-        z.laut.schritt();
+        // die Musik spielt jetzt
+        if z.an && !kern::ton::meiner() {
+            stoppen(&mut z);
+            zeichnen(&mut z);
+        }
+        // (was sich bewegt, in einem Bild)
+        let mut bild = ui::Bild::default();
+        z.laut.schritt(&mut bild);
         let spielt = z.an && z.strom.as_ref().is_some_and(|s| s.seit.is_some());
-        let mut klang = core::mem::take(&mut z.klang);
-        musik::klang_schritt(&mut klang, spielt, || tasten_zeichnen(&z));
-        z.klang = klang;
+        let tasten = tasten(&z);
+        musik::klang_schritt(&mut bild, &mut z.klang, spielt, &tasten);
+        drop(bild);
         if !z.an {
             continue;
         }
@@ -1057,7 +1246,11 @@ pub fn programm() {
             anzeige_zeichnen(&mut z, true);
             continue;
         }
-        let Some(s) = z.strom.as_mut() else { continue };
+        verbunden(&mut z);
+        let Some(s) = z.strom.as_mut() else {
+            anzeige_zeichnen(&mut z, true);
+            continue;
+        };
         let lief = s.seit.is_some();
         let r = s.runde(lautstaerke(), &mut frames);
         if let Some(titel) = s.titel.take() {
@@ -1103,15 +1296,18 @@ mod tests {
 
     #[test]
     fn adressen() {
-        let z = |h: &str, p: u16, pf: &str| Ziel { host: h.into(), port: p, pfad: pf.into() };
+        let z = |h: &str, p: u16, pf: &str| Ziel { host: h.into(), port: p, pfad: pf.into(), sicher: false };
+        let sicher = |z: Ziel| Ziel { sicher: true, ..z };
         assert_eq!(ziel("http://a.b/x?y=1#z"), Ok(z("a.b", 80, "/x?y=1")));
-        assert_eq!(ziel(" https://A.b:8000 "), Ok(z("A.b", 8000, "/")));
+        assert_eq!(ziel(" https://A.b:8000 "), Ok(sicher(z("A.b", 8000, "/"))));
         assert_eq!(ziel("http://a.b?x"), Ok(z("a.b", 80, "/?x")));
         for f in ["a.b/x", "ftp://a/b", "http://", "http://a b/", "http://a/\r\nX: y", "http://a:0/", "http://a:99999/", "http://u:p@a/"] {
             assert!(ziel(f).is_err(), "{f:?}");
         }
         let alt = z("a.b", 8000, "/radio/live?x=/1");
-        assert_eq!(umleitung(&alt, "https://c.d/y"), Ok(z("c.d", 80, "/y")));
+        assert_eq!(umleitung(&alt, "https://c.d/y"), Ok(sicher(z("c.d", 443, "/y"))));
+        assert_eq!(umleitung(&sicher(alt.clone()), "//c.d/y"), Ok(sicher(z("c.d", 443, "/y"))));
+        assert_eq!(umleitung(&sicher(alt.clone()), "/y"), Ok(sicher(z("a.b", 8000, "/y"))));
         assert_eq!(umleitung(&alt, "//c.d/y"), Ok(z("c.d", 80, "/y")));
         assert_eq!(umleitung(&alt, "/y"), Ok(z("a.b", 8000, "/y")));
         assert_eq!(umleitung(&alt, "y.mp3"), Ok(z("a.b", 8000, "/radio/y.mp3")));
@@ -1135,8 +1331,9 @@ mod tests {
         }
         assert_eq!(pausen, [0, 200, 400, 800, 1600]);
         assert_eq!(naechster_versuch(2, false), Some((3, 400)), "nach einem Abriss auch ohne Ton weiter");
-        assert_eq!((vorlauf(128), vorlauf(32), vorlauf(320)), (64_384, 28_384, 136_384));
-        assert!(vorlauf(1000) < PUFFER_MAX);
+        assert_eq!([128, 32, 320].map(|k| vorlauf(k, false)), [64_384, 28_384, 136_384]);
+        assert_eq!([128, 32, 16].map(|k| vorlauf(k, true)), [48_000, 12_000, 8192]);
+        assert!(vorlauf(1000, false) < PUFFER_MAX && vorlauf(1000, true) < PUFFER_MAX);
     }
 
     #[test]

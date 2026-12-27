@@ -24,6 +24,7 @@ mod ccitt;
 #[path = "pdf_schrift.rs"]
 mod schrift;
 
+use kern::ordnen::Ordnen;
 use kern::sprache::t;
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -87,8 +88,9 @@ pub struct Leser<'a> {
     tiefe: u32,
 }
 
-/// Tiefste Schachtelung von [ ] und << >> (danach: kaputt).
-const MAX_SCHACHTELUNG: u32 = 64;
+/// Tiefste Schachtelung von [ ] und << >> (danach: kaputt). 64 brauchten am PC
+/// 41 KB Stapel; das Programm hat 48 KB, und der Seitenbaum steht auch darauf.
+const MAX_SCHACHTELUNG: u32 = 32;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Wort {
@@ -349,10 +351,10 @@ fn zahl(w: &[u8]) -> Option<f64> {
         return None;
     }
     let s = std::str::from_utf8(w).ok()?;
-    s.parse::<f64>().ok().or_else(|| {
+    kern::zahl::lesen(s).or_else(|| {
         // „--5“ oder „5.“ u. ä. tolerant lesen
         let t: String = s.chars().skip_while(|c| *c == '-' && s.starts_with("--")).collect();
-        t.trim_end_matches('.').parse().ok()
+        kern::zahl::lesen(t.trim_end_matches('.'))
     })
 }
 
@@ -520,7 +522,7 @@ impl Pdf {
         {
             let kopf = d.fenster(0, 1100);
             if !kopf.starts_with(b"%PDF") && !kopf.windows(5).take(1024).any(|w| w == b"%PDF-") {
-                return Err(t("not a PDF file", "keine PDF-Datei").into());
+                return Err(t("This is not a PDF file", "Das ist keine PDF-Datei").into());
             }
         }
         let mut p = Pdf { d, xref: BTreeMap::new(), trailer: BTreeMap::new(), seiten: Vec::new(), seiten_gekuerzt: false, objektstroeme: RefCell::new(Vec::new()), aufloesungen: std::cell::Cell::new(0) };
@@ -543,9 +545,13 @@ impl Pdf {
             }
         }
         if verschluesselt(&p) {
-            return Err(t("encrypted PDF file (not supported)", "verschlüsselte PDF-Datei (nicht unterstützt)").into());
+            return Err(t("This PDF has a password and can't be opened here", "Diese PDF-Datei hat ein Passwort und lässt sich hier nicht öffnen").into());
         }
-        let mut liste = liste?;
+        // (woran es genau liegt, steht im Protokoll)
+        let mut liste = liste.map_err(|f| {
+            kern::sys::debug_text(&format!("PDF: {f}\n"));
+            t("This PDF file is damaged", "Diese PDF-Datei ist beschädigt")
+        })?;
         // Z20: mehr als MAX_SEITEN Seiten – der Betrachter zeigt es an
         p.seiten_gekuerzt = liste.len() > MAX_SEITEN;
         liste.truncate(MAX_SEITEN);
@@ -561,7 +567,7 @@ impl Pdf {
         let mut liste = Vec::new();
         self.seiten_sammeln(&seiten, (None, None), None, 0, &mut liste, 0, &mut std::collections::BTreeSet::new());
         if liste.is_empty() {
-            return Err(t("no pages", "keine Seiten").into());
+            return Err("ohne Seiten".into());
         }
         Ok(liste)
     }
@@ -819,9 +825,10 @@ impl Pdf {
                 e
             }
         };
-        // Teil-Lesen: Ströme, die nicht in den Speicher passen, bleiben leer
-        // (Bild → Ersatzfläche) statt das Programm zu beenden
-        let daten = if matches!(self.d, Daten::Teile { .. }) && !speicher_reicht((ende - a) as u64 * 2) {
+        // Ströme, die nicht in den Speicher passen, bleiben leer (Bild →
+        // Ersatzfläche) statt das Programm zu beenden. Auch wenn die Datei
+        // ganz im Speicher liegt: Das hier ist eine Kopie davon
+        let daten = if !speicher_reicht((ende - a) as u64 * 2) {
             Vec::new()
         } else {
             self.d.fenster(a, ende - a).into_owned()
@@ -1865,6 +1872,58 @@ pub struct Leinwand {
     pub w: usize,
     pub h: usize,
     pub px: Vec<u32>,
+    /// H4: statt `px` in der Farbtiefe des Bildschirms (RGB565). In
+    /// Gerätepunkten ist eine Seite bis zu viermal so gross, so bleibt es
+    /// beim Doppelten.
+    pub px565: Vec<u16>,
+}
+
+impl Leinwand {
+    /// `a`/255 von `farbe` über den Bildpunkt `i` legen.
+    #[inline]
+    fn ueber(&mut self, i: usize, farbe: u32, a: u32) {
+        let m = |d: u32| {
+            let m = |s: u32| ((farbe >> s & 255) * a + (d >> s & 255) * (255 - a)) / 255;
+            m(16) << 16 | m(8) << 8 | m(0)
+        };
+        if self.px565.is_empty() {
+            let d = &mut self.px[i];
+            *d = 0xFF00_0000 | m(*d);
+        } else {
+            let d = &mut self.px565[i];
+            *d = kern::grafik::zu565(if a >= 255 { farbe } else { m(kern::grafik::von565(*d)) });
+        }
+    }
+
+    /// Bildpunkt mit `farbe` übermalen (oberstes Byte = Deckkraft).
+    #[inline]
+    fn malen(&mut self, i: usize, farbe: u32) {
+        match farbe >> 24 {
+            0 => {}
+            a => self.ueber(i, farbe, a),
+        }
+    }
+
+    /// Ebenso die Bildpunkte `von..bis`.
+    fn reihe(&mut self, von: usize, bis: usize, farbe: u32) {
+        if farbe >> 24 < 255 {
+            (von..bis).for_each(|i| self.malen(i, farbe));
+        } else if self.px565.is_empty() {
+            self.px[von..bis].fill(farbe);
+        } else {
+            self.px565[von..bis].fill(kern::grafik::zu565(farbe));
+        }
+    }
+}
+
+/// H4: Teil einer Seite, die am Stück nicht in den Speicher passt (Bildpunkte
+/// der ganzen Seite); entsteht in RGB565.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Stueck {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
 }
 
 /// Abbildung (a b c d e f) wie in PDF: x' = a x + c y + e, y' = b x + d y + f.
@@ -1937,6 +1996,8 @@ pub enum Buchstabe {
     /// Geglättete Schrift: Glyphe, Grundlinie ab Zeilenoberkante,
     /// Schriftgrösse, für die sie gerechnet ist
     Glatt(kern::glatt::Glyphe<'static>, i32, f32),
+    /// Umriss im Textraum und sein Vorschub
+    Umriss(schrift::Umriss, f32),
 }
 
 /// Buchstabe für Zeichen, Schnitt und Höhe in Bildpunkten – vom Aufrufer,
@@ -1956,12 +2017,37 @@ pub fn systemschrift(c: char, s: Schnitt, hoehe: f32) -> Buchstabe {
             (_, true) => &[(11, 13.0), (13, 15.0), (14, 17.0), (15, 24.0), (23, 34.0)],
         };
         let ab = satz.iter().position(|&(_, g)| g >= hoehe * 0.95).unwrap_or(satz.len() - 1);
-        let hol = |&(k, g): &(u8, f32)| glatt::glyphe(k, c as u32).map(|q| Buchstabe::Glatt(q, glatt::grund_von(k), g));
+        let umrisse = kern::umriss::an();
+        let hol = |&(k, g): &(u8, f32)| {
+            if umrisse {
+                return umriss_holen(k, c, hoehe);
+            }
+            glatt::glyphe(k, c as u32).map(|q| Buchstabe::Glatt(q, glatt::grund_von(k), g))
+        };
         if let Some(b) = satz[ab..].iter().find_map(hol).or_else(|| satz[..ab].iter().rev().find_map(hol)).or_else(|| hol(&(1, 40.0 / 3.0))) {
             return b;
         }
     }
     Buchstabe::Pixel(kern::schrift::glyphe(c))
+}
+
+/// H4: Zeichen der Systemschrift `kennung` als Umriss, so fein geteilt, wie es
+/// `hoehe` Bildpunkte brauchen.
+fn umriss_holen(kennung: u8, c: char, hoehe: f32) -> Option<Buchstabe> {
+    let hoehe = hoehe.clamp(4.0, 400.0);
+    let mut u = schrift::Umriss::new();
+    let mut ende = None;
+    let vorschub = kern::umriss::form(kennung, c, hoehe, |a, b| {
+        let t = |p: (f32, f32)| (p.0 / hoehe, -p.1 / hoehe);
+        if ende != Some(a) {
+            u.push(vec![t(a)]);
+        }
+        if let Some(zug) = u.last_mut() {
+            zug.push(t(b));
+        }
+        ende = Some(b);
+    })?;
+    Some(Buchstabe::Umriss(u, vorschub / hoehe))
 }
 
 struct Zeichner<'a> {
@@ -2008,16 +2094,38 @@ pub fn seite_zeichnen_voll(pdf: &Pdf, i: usize, skala: f64, glyphe: GlyphenQuell
 
 /// Wie [`seite_zeichnen_voll`], mit der Zeitgrenze als Wert (für Tests).
 fn seite_zeichnen_frist(pdf: &Pdf, i: usize, skala: f64, glyphe: GlyphenQuelle<'_>, grenze_ms: u32) -> Ergebnis<(Leinwand, Vec<TextStueck>, bool)> {
+    seite_rastern(pdf, i, skala, None, glyphe, grenze_ms)
+}
+
+/// H4: nur den Teil `stueck` der Seite.
+pub fn stueck_zeichnen(pdf: &Pdf, i: usize, skala: f64, stueck: Stueck, glyphe: GlyphenQuelle<'_>) -> Ergebnis<(Leinwand, Vec<TextStueck>, bool)> {
+    seite_rastern(pdf, i, skala, Some(stueck), glyphe, ZEIT_GRENZE_MS)
+}
+
+/// Grösse der Seite `i` in Bildpunkten, ungerundet.
+pub fn seite_masse(pdf: &Pdf, i: usize, skala: f64) -> Option<(f64, f64)> {
+    let s = pdf.seiten.get(i)?;
+    let (bw, bh) = ((s.kasten[2] - s.kasten[0]) * skala, (s.kasten[3] - s.kasten[1]) * skala);
+    Some(if s.drehung == 90 || s.drehung == 270 { (bh, bw) } else { (bw, bh) })
+}
+
+fn seite_rastern(pdf: &Pdf, i: usize, skala: f64, stueck: Option<Stueck>, glyphe: GlyphenQuelle<'_>, grenze_ms: u32) -> Ergebnis<(Leinwand, Vec<TextStueck>, bool)> {
     let s = pdf.seiten.get(i).ok_or("keine solche Seite")?;
-    let [x0, y0, x1, y1] = s.kasten;
-    let (bw, bh) = ((x1 - x0) * skala, (y1 - y0) * skala);
-    let quer = s.drehung == 90 || s.drehung == 270;
-    let (w, h) = if quer { (bh, bw) } else { (bw, bh) };
-    let (w, h) = (w.round().clamp(1.0, 4000.0) as usize, h.round().clamp(1.0, 4000.0) as usize);
-    if !speicher_reicht((w * h * 4) as u64) {
-        return Err(format!("{} ({w}×{h})", t("not enough memory for the page", "zu wenig Speicher für die Seite")));
+    let [x0, _, _, y1] = s.kasten;
+    let (w, h) = seite_masse(pdf, i, skala).ok_or("keine solche Seite")?;
+    let max = if stueck.is_some() { 32_000.0 } else { 4000.0 };
+    let (w, h) = (w.round().clamp(1.0, max) as usize, h.round().clamp(1.0, max) as usize);
+    let teil = stueck.unwrap_or(Stueck { x: 0, y: 0, w, h });
+    let (lw, lh) = (teil.w.max(1), teil.h.max(1));
+    if !speicher_reicht((lw * lh * if stueck.is_some() { 2 } else { 4 }) as u64) {
+        return Err(format!("{} ({lw}×{lh})", t("not enough memory for the page", "zu wenig Speicher für die Seite")));
     }
-    let mut l = Leinwand { w, h, px: vec![0xFFFF_FFFF; w * h] };
+    let mut l = Leinwand { w: lw, h: lh, px: Vec::new(), px565: Vec::new() };
+    if stueck.is_some() {
+        l.px565 = vec![0xFFFF; lw * lh];
+    } else {
+        l.px = vec![0xFFFF_FFFF; lw * lh];
+    }
     // Seite → Bildpunkte: verschieben, skalieren, y umdrehen, drehen.
     // /Rotate dreht im Uhrzeigersinn: bei 90 wird die linke Kante oben,
     // (u, v) → (w − v, u); bei 270 (u, v) → (v, h − u).
@@ -2029,7 +2137,7 @@ fn seite_zeichnen_frist(pdf: &Pdf, i: usize, skala: f64, glyphe: GlyphenQuelle<'
         _ => M::EINS,
     };
     let start = Zustand {
-        ctm: basis.mal(dreh),
+        ctm: basis.mal(dreh).mal(M([1.0, 0.0, 0.0, 1.0, -(teil.x as f64), -(teil.y as f64)])),
         fuellfarbe: 0xFF00_0000,
         strichfarbe: 0xFF00_0000,
         fuell_raum: Raum::Grau,
@@ -2421,6 +2529,10 @@ impl Zeichner<'_> {
                             match (self.glyphe)(ch, s.schnitt, hoehe) {
                                 Buchstabe::Pixel(g) => glyphe_zeichnen(self.l, g, &trm, breite / 1000.0, farbe),
                                 Buchstabe::Glatt(g, grund, em) => glatt_zeichnen(self.l, &g, grund, em, &trm, breite / 1000.0, farbe),
+                                Buchstabe::Umriss(mut u, natur) => {
+                                    umriss_einpassen(&mut u, natur, (breite / 1000.0) as f32);
+                                    umriss_zeichnen(self.l, &u, &trm, farbe);
+                                }
                             }
                         }
                     }
@@ -2628,17 +2740,6 @@ fn mit_deckkraft(farbe: u32, a: f64) -> u32 {
     (farbe & 0xFF_FFFF) | ((a.clamp(0.0, 1.0) * 255.0).round() as u32) << 24
 }
 
-/// Bildpunkt mit `farbe` übermalen (oberstes Byte = Deckkraft).
-fn malen(d: &mut u32, farbe: u32) {
-    let a = farbe >> 24;
-    if a >= 255 {
-        *d = farbe;
-    } else if a > 0 {
-        let m = |s: u32| ((farbe >> s & 255) * a + (*d >> s & 255) * (255 - a)) / 255;
-        *d = 0xFF00_0000 | m(16) << 16 | m(8) << 8 | m(0);
-    }
-}
-
 /// Pfad nach Strichmuster (Längen in Bildpunkten, an/aus im Wechsel) in
 /// sichtbare Stücke teilen; jeder Teilpfad beginnt das Muster neu bei
 /// `phase` (PDF 8.4.3.6). Ungerade Länge: Muster doppelt.
@@ -2759,7 +2860,7 @@ fn fuellen(l: &mut Leinwand, pfad: &[Vec<(f64, f64)>], farbe: u32, gerade_ungera
                 schnitte.push((x0 + (yc - lo) * steigung, r));
             }
         }
-        schnitte.sort_by(|p, q| p.0.total_cmp(&q.0));
+        schnitte.ordnen_nach(|p, q| p.0.total_cmp(&q.0));
         let mut wind = 0;
         for i in 0..schnitte.len() {
             wind = if gerade_ungerade { wind ^ 1 } else { wind + schnitte[i].1 };
@@ -2769,12 +2870,7 @@ fn fuellen(l: &mut Leinwand, pfad: &[Vec<(f64, f64)>], farbe: u32, gerade_ungera
                 let xa = (schnitte[i].0 + 0.5).floor().max(0.0) as usize;
                 let xb = ((n.0 + 0.5).floor().max(0.0) as usize).min(l.w);
                 if xa < xb {
-                    let zeile = &mut l.px[y * l.w + xa..y * l.w + xb];
-                    if farbe >> 24 >= 255 {
-                        zeile.fill(farbe);
-                    } else {
-                        zeile.iter_mut().for_each(|p| malen(p, farbe));
-                    }
+                    l.reihe(y * l.w + xa, y * l.w + xb, farbe);
                 }
             }
         }
@@ -2818,11 +2914,23 @@ fn linie(l: &mut Leinwand, a: (f64, f64), b: (f64, f64), farbe: u32) {
     let (mut x, mut y) = (a.0 as f32, a.1 as f32);
     for _ in 0..=n {
         if x >= 0.0 && y >= 0.0 && (x as usize) < l.w && (y as usize) < l.h {
-            malen(&mut l.px[y as usize * l.w + x as usize], farbe);
+            l.malen(y as usize * l.w + x as usize, farbe);
         }
         x += dx;
         y += dy;
     }
+}
+
+/// Buchstaben der Systemschrift auf die Breite bringen, die das PDF für das
+/// Zeichen vorsieht: gestaucht oder gedehnt (in Grenzen), der Rest wird als
+/// Rand verteilt.
+fn umriss_einpassen(u: &mut schrift::Umriss, natur: f32, breite: f32) {
+    if natur <= 0.0 {
+        return;
+    }
+    let dehnung = (breite / natur).clamp(0.6, 1.2);
+    let rand = (breite - natur * dehnung) / 2.0;
+    u.iter_mut().flatten().for_each(|p| p.0 = rand + p.0 * dehnung);
 }
 
 /// Y4: Umriss einer eingebetteten Glyphe (Textraum) mit `trm` abbilden und
@@ -2862,7 +2970,6 @@ fn fuellen_glatt(l: &mut Leinwand, pfad: &[Vec<(f32, f32)>], farbe: u32) {
     let mut abd = vec![0f32; bx1 - bx0];
     let mut schnitte: Vec<(f32, i32)> = Vec::new();
     let alpha = (farbe >> 24) as f32 / 255.0;
-    let (r, g, b) = (farbe >> 16 & 255, farbe >> 8 & 255, farbe & 255);
     for y in y0.floor().max(0.0) as usize..(y1.ceil().max(0.0) as usize).min(l.h) {
         abd.iter_mut().for_each(|v| *v = 0.0);
         for s in 0..4 {
@@ -2873,7 +2980,7 @@ fn fuellen_glatt(l: &mut Leinwand, pfad: &[Vec<(f32, f32)>], farbe: u32) {
                     schnitte.push((xa + (yc - lo) * steigung, r));
                 }
             }
-            schnitte.sort_by(|p, q| p.0.total_cmp(&q.0));
+            schnitte.ordnen_nach(|p, q| p.0.total_cmp(&q.0));
             let mut wind = 0;
             for i in 0..schnitte.len() {
                 wind += schnitte[i].1;
@@ -2898,14 +3005,11 @@ fn fuellen_glatt(l: &mut Leinwand, pfad: &[Vec<(f32, f32)>], farbe: u32) {
                 }
             }
         }
-        let zeile = &mut l.px[y * l.w + bx0..y * l.w + bx1];
-        for (d, &v) in zeile.iter_mut().zip(&abd) {
+        for (i, &v) in (y * l.w + bx0..).zip(&abd) {
             let a = ((v / 4.0).min(1.0) * alpha * 255.0) as u32;
-            if a == 0 {
-                continue;
+            if a > 0 {
+                l.ueber(i, farbe, a);
             }
-            let m = |q: u32, z: u32| (q * a + z * (255 - a)) / 255;
-            *d = 0xFF00_0000 | m(r, *d >> 16 & 255) << 16 | m(g, *d >> 8 & 255) << 8 | m(b, *d & 255);
         }
     }
 }
@@ -2934,7 +3038,6 @@ fn glyphe_zeichnen(l: &mut Leinwand, g: [u8; 16], trm: &M, breite: f64, farbe: u
         let (ox, oy) = (((k % 4) as f32 + 0.5) / 4.0, ((k / 4) as f32 + 0.5) / 4.0);
         *p = (sa * ox + sc * oy, ta * ox + tc * oy);
     }
-    let (r, gr, b) = (farbe >> 16 & 255, farbe >> 8 & 255, farbe & 255);
     for py in y0.floor().max(0.0) as usize..(y1.ceil() as usize).min(l.h) {
         for px in x0.floor().max(0.0) as usize..(x1.ceil() as usize).min(l.w) {
             let (s0, t0) = (sa * px as f32 + sc * py as f32 + se, ta * px as f32 + tc * py as f32 + tf);
@@ -2948,9 +3051,7 @@ fn glyphe_zeichnen(l: &mut Leinwand, g: [u8; 16], trm: &M, breite: f64, farbe: u
             }
             let a = treffer * 255 / 16 * (farbe >> 24) / 255;
             if a > 0 {
-                let d = &mut l.px[py * l.w + px];
-                let m = |q: u32, z: u32| (q * a + z * (255 - a)) / 255;
-                *d = 0xFF00_0000 | m(r, *d >> 16 & 255) << 16 | m(gr, *d >> 8 & 255) << 8 | m(b, *d & 255);
+                l.ueber(py * l.w + px, farbe, a);
             }
         }
     }
@@ -2989,7 +3090,6 @@ fn glatt_zeichnen(l: &mut Leinwand, g: &kern::glatt::Glyphe<'_>, grund: i32, em:
         }
         f32::from(g.px[t as usize * je_zeile + s as usize / 2] >> (4 * (s & 1)) & 15)
     };
-    let (r, gr, bl) = (farbe >> 16 & 255, farbe >> 8 & 255, farbe & 255);
     let voll = (farbe >> 24) as f32 / (4.0 * 15.0);
     for py in y0.floor().max(0.0) as usize..(y1.ceil().max(0.0) as usize + 1).min(l.h) {
         for px in x0.floor().max(0.0) as usize..(x1.ceil().max(0.0) as usize + 1).min(l.w) {
@@ -3010,9 +3110,7 @@ fn glatt_zeichnen(l: &mut Leinwand, g: &kern::glatt::Glyphe<'_>, grund: i32, em:
             }
             let a = (summe * voll) as u32;
             if a > 0 {
-                let d = &mut l.px[py * l.w + px];
-                let m = |q: u32, z: u32| (q * a + z * (255 - a)) / 255;
-                *d = 0xFF00_0000 | m(r, *d >> 16 & 255) << 16 | m(gr, *d >> 8 & 255) << 8 | m(bl, *d & 255);
+                l.ueber(py * l.w + px, farbe, a);
             }
         }
     }
@@ -3160,6 +3258,11 @@ fn bild_roh(pdf: &Pdf, x: &Obj, fuell: u32, als_maske: bool) -> Option<kolibri::
     // Z20: ohne Überlauf auf 32 Bit (sonst zu kurze Zeilen und ein Zugriff
     // ausserhalb); passt die Rechnung nicht, bleibt das Bild durchsichtig
     let zeile = (w as usize).checked_mul(n).and_then(|v| v.checked_mul(bpc)).map_or(usize::MAX / 2, |v| v.div_ceil(8));
+    // Die entpackten Daten liegen jetzt neben dem fertigen Bild: nochmals
+    // schauen, ob es Platz hat
+    if kern::sys::programm_speicher_groesster_block().is_some_and(|g| (g as u64) < bytes + 64 * 1024) {
+        return None;
+    }
     let mut px = Vec::with_capacity((w * h) as usize);
     let mut werte = vec![0.0f64; n];
     // Häufige Fälle ohne Fliesskomma je Bildpunkt: eine Komponente bis 8 Bit
@@ -3226,8 +3329,8 @@ fn bild_ersatz(l: &mut Leinwand, ctm: &M) {
     }
 }
 
-/// Bild in das Einheitsquadrat der Abbildung `ctm` zeichnen (nächster
-/// Nachbar, auch gedreht).
+/// Bild in das Einheitsquadrat der Abbildung `ctm` zeichnen, auch gedreht:
+/// nächster Nachbar, in Gerätepunkten (RGB565) gefiltert.
 fn bild_zeichnen(l: &mut Leinwand, b: &kolibri::dekoder::Rgba, ctm: &M, deckkraft: f64) {
     let deck = (deckkraft.clamp(0.0, 1.0) * 255.0).round() as u32;
     let ecken = [ctm.punkt(0.0, 0.0), ctm.punkt(1.0, 0.0), ctm.punkt(1.0, 1.0), ctm.punkt(0.0, 1.0)];
@@ -3243,18 +3346,54 @@ fn bild_zeichnen(l: &mut Leinwand, b: &kolibri::dekoder::Rgba, ctm: &M, deckkraf
     let (sa, sc, se) = ((a * bw) as f32, (c * bw) as f32, ((0.5 * a + 0.5 * c + e) * bw) as f32);
     let (ta, tc, tf) = ((-bb * bh) as f32, (-d * bh) as f32, ((1.0 - (0.5 * bb + 0.5 * d + f)) * bh) as f32);
     let (bwf, bhf) = (b.w as f32, b.h as f32);
+    let glatt = !l.px565.is_empty();
+    // Bildpunkte der Quelle je Punkt der Seite: verkleinert mehrere Proben
+    let fein = sa.abs().max(sc.abs()).max(ta.abs()).max(tc.abs());
+    let n = (fein.ceil() as i32).clamp(1, 4);
+    let punkt = |x: i32, y: i32| b.px[(y.clamp(0, b.h as i32 - 1) as u32 * b.w + x.clamp(0, b.w as i32 - 1) as u32) as usize];
+    // Farbe an der Stelle (s, t) der Quelle, gewichtet mit der Deckkraft
+    let probe = |s: f32, t: f32| -> u32 {
+        let (mut summe, mut deckung) = ([0f32; 3], 0f32);
+        let mut dazu = |c: u32, g: f32| {
+            let g = g * (c >> 24) as f32;
+            deckung += g;
+            for (i, v) in summe.iter_mut().enumerate() {
+                *v += (c >> (8 * i) & 255) as f32 * g;
+            }
+        };
+        if fein <= 1.0 {
+            let (s, t) = (s - 0.5, t - 0.5);
+            let (i, j) = (s.floor(), t.floor());
+            let (u, v) = (s - i, t - j);
+            for (dx, dy, g) in [(0, 0, (1.0 - u) * (1.0 - v)), (1, 0, u * (1.0 - v)), (0, 1, (1.0 - u) * v), (1, 1, u * v)] {
+                dazu(punkt(i as i32 + dx, j as i32 + dy), g);
+            }
+        } else {
+            let g = 1.0 / (n * n) as f32;
+            let f = |k: i32| (k as f32 + 0.5) / n as f32 - 0.5;
+            for k in 0..n * n {
+                let (u, v) = (f(k % n), f(k / n));
+                dazu(punkt((s + sa * u + sc * v).floor() as i32, (t + ta * u + tc * v).floor() as i32), g);
+            }
+        }
+        if deckung < 0.5 {
+            return 0;
+        }
+        let k = |i: usize| (summe[i] / deckung + 0.5) as u32 & 255;
+        ((deckung + 0.5) as u32).min(255) << 24 | k(2) << 16 | k(1) << 8 | k(0)
+    };
     for py in y0..y1 {
         let (mut s, mut t) = (sa * x0 as f32 + sc * py as f32 + se, ta * x0 as f32 + tc * py as f32 + tf);
         for px in x0..x1 {
             let innen = s >= 0.0 && s < bwf && t > 0.0 && t <= bhf;
-            let (bx, by) = (s as u32, (t as u32).min(b.h - 1));
+            let (bs, bt) = (s, t);
             s += sa;
             t += ta;
             if !innen {
                 continue;
             }
-            let c = b.px[(by * b.w + bx.min(b.w - 1)) as usize];
-            malen(&mut l.px[py * l.w + px], (c & 0xFF_FFFF) | ((c >> 24) * deck / 255) << 24);
+            let c = if glatt { probe(bs, bt) } else { b.px[((bt as u32).min(b.h - 1) * b.w + (bs as u32).min(b.w - 1)) as usize] };
+            l.malen(py * l.w + px, (c & 0xFF_FFFF) | ((c >> 24) * deck / 255) << 24);
         }
     }
 }
@@ -3493,6 +3632,16 @@ mod tests {
     /// Type 1: Klartext und verschlüsselter Teil; „A“ als Quadrat, das
     /// über ein Unterprogramm geschlossen wird
     fn type1_quadrat() -> (Vec<u8>, usize, usize) {
+        type1_mit(&mut |_| ())
+    }
+
+    /// `f` ändert jedes Stück vor dem Verschlüsseln.
+    fn type1_mit(f: &mut dyn FnMut(&mut Vec<u8>)) -> (Vec<u8>, usize, usize) {
+        let mut type1_verschluesseln = |d: &[u8], r| {
+            let mut d = d.to_vec();
+            f(&mut d);
+            type1_verschluesseln(&d, r)
+        };
         let klar = b"%!PS-AdobeFont-1.0: Q 001\n/FontMatrix [0.001 0 0 0.001 0 0] readonly def\n/Encoding StandardEncoding def\ncurrentfile eexec\n".to_vec();
         let sub = type1_verschluesseln(&cs(&[&[-500, 6], &[9], &[11]]), 4330);
         let a = type1_verschluesseln(&cs(&[&[100, 700, 13], &[0, 0, 21], &[500, 6], &[700, 7], &[0, 10], &[14]]), 4330);
@@ -3511,6 +3660,51 @@ mod tests {
         let mut d = klar;
         d.extend_from_slice(&geheim);
         (d, l1, l2)
+    }
+
+    /// Beschädigte Schriften: kein Absturz, kein Hänger (Zufall mit fester
+    /// Saat; TrueType prüft `tests/kaputte_daten.rs` mit echten).
+    #[test]
+    fn schriften_beschaedigt() {
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut z = move |n: usize| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 11) as usize % n.max(1)
+        };
+        let mut kaputt = |d: &mut Vec<u8>| {
+            for _ in 0..z(3) {
+                let i = z(d.len());
+                match z(6) {
+                    0 => d.truncate(i),
+                    1 if i + 4 < d.len() => d[i..i + 4].copy_from_slice(&[[0xFF; 4], [0x7F, 0xFF, 0xFF, 0xFF], [0, 0, 0xFF, 0xFF], [0; 4]][z(4)]),
+                    2 => d.insert(i.min(d.len()), z(256) as u8),
+                    // Operatoren der Umrisse
+                    3 if i < d.len() => d[i] = z(32) as u8,
+                    _ if i < d.len() => d[i] ^= 1 << z(8),
+                    _ => {}
+                }
+            }
+        };
+        for i in 0..20_000 {
+            let (art, d) = if i % 2 == 0 {
+                let mut d = cff_quadrat();
+                kaputt(&mut d);
+                (schrift::Format::Cff, d)
+            } else {
+                let (d, l1, l2) = type1_mit(&mut kaputt);
+                (schrift::Format::Type1(l1, l2), d)
+            };
+            let t = std::time::Instant::now();
+            if let Some(p) = schrift::Programm::laden(art, d) {
+                let _ = (p.nach_name(b"A"), p.nach_zeichen('A'), p.nach_code(65), p.nach_cid(1), p.anzahl());
+                for g in [0, 1, 2, 65_535, u32::MAX] {
+                    let _ = p.umriss(g);
+                }
+            }
+            assert!(t.elapsed().as_secs() < 2, "Fall {i}: {:?}", t.elapsed());
+        }
     }
 
     #[test]
@@ -3832,7 +4026,7 @@ mod tests {
     #[test]
     fn glatter_ersatz_sitzt_auf_der_grundlinie() {
         for (groesse, breite) in [(12.0, 0.722), (40.0, 0.722), (40.0, 0.5)] {
-            let mut l = Leinwand { w: 80, h: 80, px: vec![0xFFFF_FFFF; 6400] };
+            let mut l = Leinwand { w: 80, h: 80, px: vec![0xFFFF_FFFF; 6400], px565: Vec::new() };
             let Buchstabe::Glatt(g, grund, em) = systemschrift('H', Schnitt::default(), groesse as f32) else { panic!("glatte Schrift") };
             // Grundlinie bei y = 60, links bei x = 10 (Bild: y nach unten)
             glatt_zeichnen(&mut l, &g, grund, em, &M([groesse, 0.0, 0.0, -groesse, 10.0, 60.0]), breite, 0xFF00_0000);

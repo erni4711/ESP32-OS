@@ -159,7 +159,14 @@ impl Steuerung {
                 }
             }
         }
-        paare.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // (höchstens 25: einfügen braucht 5 KB weniger Code als `sort_by`)
+        for i in 1..paare.len() {
+            let mut j = i;
+            while j > 0 && paare[j].0 < paare[j - 1].0 {
+                paare.swap(j, j - 1);
+                j -= 1;
+            }
+        }
         let mut zu: [Option<usize>; MAX_TOUCH] = [None; MAX_TOUCH];
         for (_, i, j) in paare {
             if zu[i].is_none() && !benutzt[j] {

@@ -24,10 +24,16 @@
 //! der Kern den ganzen Bereich auf einmal frei – Lecks des Programms bleiben
 //! dadurch folgenlos.
 //!
-//! Blockaufbau (alle Grenzen auf `GRAN` ausgerichtet):
-//! `[b] = Blockgröße | BELEGT`, Nutzzeiger `p = align_up(b + GRAN, align)`,
-//! `[p - W] = b`. Freie Blöcke tragen `[b] = Größe` (ohne `BELEGT`),
-//! `[b + W] = nächster`.
+//! Blockaufbau: ein Wort Kopf `[b] = Blockgrösse | BELEGT`, gleich dahinter
+//! die Nutzfläche. Darum liegt jede Blockgrenze ein Wort vor einer durch
+//! `GRAN` teilbaren Adresse. Bei grösserer Ausrichtung beginnt die Nutzfläche
+//! später, und davor steht, wo der Block anfängt: `[p - W] = b` (ohne
+//! `BELEGT`, so sind beide zu unterscheiden). Freie Blöcke tragen
+//! `[b] = Grösse` (ohne `BELEGT`), `[b + W] = nächster`.
+//!
+//! Bis 26.12. belegte der Kopf 16 Byte und jeder Block ein Vielfaches davon:
+//! Eine Webseite besteht aus rund 130 000 Blöcken von meist 8 bis 40 Byte, und
+//! im Heap des Browsers (10,5 MB) gingen so über 2 MB verloren.
 //!
 //! Doppelte Freigabe (Extremtest 07.12.): Das Kennzeichen `BELEGT` im Kopf
 //! fehlt einem schon freien Block – `free` lehnt ihn ab, statt ihn ein
@@ -36,18 +42,24 @@
 //! rekursiv bis zum Stapelüberlauf (Browser am PC mit dem Heap des Boards,
 //! am Board Abstürze an zufälligen Stellen). Erkannt wird jede Freigabe,
 //! deren Block seit der ersten Freigabe nicht neu belegt wurde.
+//!
+//! Der Bereich kann am Ende schrumpfen und wieder wachsen (Waveshare 25.12.:
+//! Der Browser hielt 9 MB und benutzte 2,6; daneben startete nicht einmal der
+//! Rechner). First-Fit füllt von unten, der ungenutzte Rest liegt also oben.
+//! Braucht ihn jemand anderes, geht er an den Pool ([`Heap::abgeben`]); fehlt
+//! er dem Programm später selbst, nimmt `alloc` ihn zurück, soweit er noch
+//! frei ist ([`Heap::wachsen`]). Beides geschieht unter der Sperre des Heaps,
+//! darunter nur noch die des Pools.
 
+use crate::bereichspool as pool;
 use core::cell::UnsafeCell;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 const W: usize = core::mem::size_of::<usize>();
-/// Ausrichtung aller Blockgrenzen – mindestens 16: Programme belegen über
-/// Funktion 68.12 mit Ausrichtung 16; so liegt jeder Nutzzeiger `b + GRAN`
-/// von selbst richtig und kleine Blöcke kommen aus ihrer Klasse (auch auf
-/// 32 Bit, wo 2 × W nur 8 wäre).
-const GRAN: usize = if 2 * W > 16 { 2 * W } else { 16 };
-/// Kleinster Block: Kopf + Freilisten-Knoten.
+/// Ausrichtung jeder Nutzfläche und Raster der Blockgrössen.
+const GRAN: usize = 2 * W;
+/// Kleinster Block: Er muss frei einen [`Knoten`] fassen.
 const MIN_BLOCK: usize = 2 * GRAN;
 /// Grösste Blockgrösse (samt Kopf) mit eigener Freiliste.
 const KLEIN_MAX: usize = 1024;
@@ -73,8 +85,11 @@ struct Knoten {
 const _: () = assert!(core::mem::size_of::<Knoten>() <= MIN_BLOCK);
 
 /// Kennzeichen „belegt“ im Kopfwort eines Blocks (Blockgrössen sind
-/// Vielfache von `GRAN`, Bit 0 ist sonst immer 0).
-const BELEGT: usize = 1;
+/// Vielfache von `GRAN`, Bit 0 ist sonst immer 0). Die obersten vier Bits
+/// halten Zahlen und Text aus den Daten eines Programms auseinander von einem
+/// Kopf: Ein falscher Zeiger soll auffallen.
+const BELEGT: usize = 0xA << (usize::BITS - 4) | 1;
+const KENNUNG: usize = 0xF << (usize::BITS - 4) | (GRAN - 1);
 
 /// Abgelehnte Freigaben aller Heaps (doppelt oder kein belegter Block).
 static ABGELEHNT: AtomicUsize = AtomicUsize::new(0);
@@ -229,10 +244,30 @@ unsafe fn zaehlen_im_baum(k: *mut Knoten) -> usize {
     if k.is_null() { 0 } else { unsafe { 1 + zaehlen_im_baum((*k).links) + zaehlen_im_baum((*k).rechts) } }
 }
 
+/// So viel behält ein Programm, das Platz abgibt, am Ende am Stück frei …
+const HALTEN_STUECK: usize = 1536 * 1024;
+/// … und insgesamt (unter 2 MB lädt der Browser keine Bilder mehr:
+/// `NS_BILD_RESERVE`).
+const HALTEN_FREI: usize = 2560 * 1024;
+/// Abgegeben wird in Vielfachen davon (und von [`pool::AUSRICHTUNG`]).
+const ABGEBEN_STUFE: usize = 64 * 1024;
+/// So viel mehr als nötig nimmt ein Heap, der wieder wächst: Nicht jede
+/// Belegung soll den Pool fragen.
+const WACHSEN_VORRAT: usize = 512 * 1024;
+
 /// Heap über einem festen Bereich. Thread-sicher (kurze Spin-Sperre).
 pub struct Heap {
     arena_start: usize,
-    arena_ende: usize,
+    /// Ende des Bereichs. Geändert nur unter `sperre`; gelesen auch ohne: Wo
+    /// ein belegter Block liegt, verschiebt es sich nicht über ihn hinweg.
+    arena_ende: AtomicUsize,
+    /// Ende beim Anlegen: Weiter wächst der Bereich nie.
+    arena_voll: usize,
+    /// So viele Fäden rechnen gerade mit dem Platz ([`Heap::halten`]).
+    gehalten: AtomicU32,
+    /// Zuletzt hatte das Programm viel vor (Hundertstel, 0: noch nie;
+    /// [`Heap::arbeitet`]).
+    gearbeitet: AtomicU32,
     /// grosse freie Blöcke: Treap nach Adresse, verschmolzen (M7)
     frei: UnsafeCell<*mut Knoten>,
     /// kleine freie Blöcke je Grösse
@@ -280,6 +315,13 @@ const fn align_down(x: usize, a: usize) -> usize {
     x & !(a - 1)
 }
 
+/// Blockgrösse, die sicher reicht: Kopf und Nutzfläche auf `GRAN` gerundet,
+/// Ausgleich für die Ausrichtung (bei `GRAN` keiner – dann genau dieselbe Wahl
+/// wie First-Fit). None: Überlauf (malloc(-1)), passt nicht.
+fn noetig(groesse: usize, align: usize) -> Option<usize> {
+    (groesse.checked_add(W + GRAN - 1)? & !(GRAN - 1)).checked_add(align - GRAN)
+}
+
 /// Kleinste Bereichsgrösse, in der ein Heap mit Nutzfläche Platz hat.
 pub const MIN_BEREICH: usize = core::mem::size_of::<Heap>() + 4 * GRAN + MIN_BLOCK;
 
@@ -291,20 +333,23 @@ impl Heap {
     /// `MIN_BEREICH` gross sein und so lange leben wie der zurückgegebene Heap.
     pub unsafe fn anlegen(basis: *mut u8, laenge: usize) -> *const Heap {
         let kopf = align_up(basis as usize, core::mem::align_of::<Heap>().max(GRAN));
-        let start = align_up(kopf + core::mem::size_of::<Heap>(), GRAN);
+        let start = align_up(kopf + core::mem::size_of::<Heap>(), GRAN) + W;
         let ende = align_down(basis as usize + laenge, GRAN);
-        assert!(ende > start && ende - start >= MIN_BLOCK, "Heap-Bereich zu klein");
+        assert!(ende > start && ende - start >= MIN_BLOCK + W, "Heap-Bereich zu klein");
         let erster = start as *mut Knoten;
         // SAFETY: Bereich laut Vertrag gültig und exklusiv.
         unsafe {
-            (*erster).groesse = ende - start;
+            (*erster).groesse = ende - W - start;
             (*erster).links = ptr::null_mut();
             (*erster).rechts = ptr::null_mut();
-            (*erster).max = ende - start;
+            (*erster).max = ende - W - start;
             let h = kopf as *mut Heap;
             h.write(Heap {
                 arena_start: start,
-                arena_ende: ende,
+                arena_ende: AtomicUsize::new(ende),
+                arena_voll: ende,
+                gehalten: AtomicU32::new(0),
+                gearbeitet: AtomicU32::new(0),
                 frei: UnsafeCell::new(erster),
                 klassen: UnsafeCell::new([ptr::null_mut(); KLASSEN]),
                 belegt: AtomicUsize::new(0),
@@ -376,17 +421,14 @@ impl Heap {
     /// Belegt `groesse` Bytes mit Ausrichtung `align` (Zweierpotenz). Null, wenn voll.
     pub fn alloc(&self, groesse: usize, align: usize) -> *mut u8 {
         let align = align.max(GRAN);
-        let groesse = groesse.max(1);
+        let groesse = groesse.max(MIN_BLOCK - W);
         if !self.sperren() {
             return ptr::null_mut();
         }
         // SAFETY: Freilisten nur unter Sperre, Knoten liegen in der Arena.
         let p = unsafe {
             // kleiner Block ohne besondere Ausrichtung: aus seiner Klasse
-            let klein = (align == GRAN)
-                .then(|| groesse.checked_add(GRAN - 1).map(|g| GRAN + (g & !(GRAN - 1))))
-                .flatten()
-                .filter(|&s| s <= KLEIN_MAX);
+            let klein = noetig(groesse, align).filter(|&s| align == GRAN && s <= KLEIN_MAX);
             let mut p = ptr::null_mut();
             if let Some(s) = klein {
                 let liste = &mut (*self.klassen.get())[s / GRAN];
@@ -395,17 +437,19 @@ impl Heap {
                     *liste = (*blk).next;
                     let b = blk as usize;
                     *(b as *mut usize) = s | BELEGT;
-                    *((b + GRAN - W) as *mut usize) = b;
                     let neu = self.belegt.fetch_add(s, Ordering::Relaxed) + s;
                     self.spitze.fetch_max(neu, Ordering::Relaxed);
                     self.zaehlen(0);
-                    p = (b + GRAN) as *mut u8;
+                    p = (b + W) as *mut u8;
                 }
             }
             if p.is_null() {
                 p = self.gross_suchen(groesse, align);
             }
             if p.is_null() && self.zusammenfuehren() {
+                p = self.gross_suchen(groesse, align);
+            }
+            if p.is_null() && self.wachsen(groesse, align) {
                 p = self.gross_suchen(groesse, align);
             }
             p
@@ -419,14 +463,7 @@ impl Heap {
     /// # Safety
     /// Nur unter Sperre.
     unsafe fn gross_suchen(&self, groesse: usize, align: usize) -> *mut u8 {
-        // Blockgrösse, die sicher reicht: Kopf, Ausgleich für die Ausrichtung
-        // (bei `GRAN` keiner – dann genau dieselbe Wahl wie First-Fit), Nutz-
-        // fläche auf `GRAN` gerundet. Überlauf (malloc(-1)) = passt nicht.
-        let Some(noetig) = groesse
-            .checked_add(GRAN - 1)
-            .map(|g| g & !(GRAN - 1))
-            .and_then(|g| g.checked_add(GRAN + (align - GRAN)))
-        else {
+        let Some(noetig) = noetig(groesse, align) else {
             self.zaehlen(0);
             return ptr::null_mut();
         };
@@ -443,25 +480,11 @@ impl Heap {
                 let (l, r) = teilen(*wurzel, b);
                 let (_, r) = ersten_abtrennen(r);
                 *wurzel = verbinden(l, r);
-                let p = (b + GRAN + align - 1) & !(align - 1);
-                let ende = (p + groesse + GRAN - 1) & !(GRAN - 1);
-                let rest = b + s - ende;
-                let nutz = if rest >= MIN_BLOCK && rest <= KLEIN_MAX {
-                    // kleiner Rest: in seine Klasse
-                    let r = ende as *mut Frei;
-                    let liste = &mut (*self.klassen.get())[rest / GRAN];
-                    (*r).groesse = rest;
-                    (*r).next = *liste;
-                    *liste = r;
-                    ende - b
-                } else if rest >= MIN_BLOCK {
-                    self.gross_einfuegen(ende, rest);
-                    ende - b
-                } else {
-                    s
-                };
-                *(b as *mut usize) = nutz | BELEGT;
+                let p = align_up(b + W, align);
+                let ende = align_up(p + groesse + W, GRAN) - W;
+                // (vor dem Kopf: Ohne Ausgleich ist es dasselbe Wort)
                 *((p - W) as *mut usize) = b;
+                let nutz = self.belegen(b, s, ende);
                 let neu = self.belegt.fetch_add(nutz, Ordering::Relaxed) + nutz;
                 self.spitze.fetch_max(neu, Ordering::Relaxed);
                 p as *mut u8
@@ -469,6 +492,74 @@ impl Heap {
         };
         AUFRUFE.fetch_add(1, Ordering::Relaxed);
         p
+    }
+
+    /// Von den freien `s` Bytes ab `b` gehört `[b, ende)` ab jetzt zu einem
+    /// belegten Block, der Rest bleibt frei. So gross ist der Block.
+    ///
+    /// # Safety
+    /// Nur unter Sperre; `[b, b + s)` steht in keiner Freiliste.
+    unsafe fn belegen(&self, b: usize, s: usize, ende: usize) -> usize {
+        let rest = b + s - ende;
+        // SAFETY: laut Vertrag.
+        unsafe {
+            let nutz = if rest < MIN_BLOCK {
+                s
+            } else {
+                if rest <= KLEIN_MAX {
+                    // kleiner Rest: in seine Klasse
+                    let r = ende as *mut Frei;
+                    let liste = &mut (*self.klassen.get())[rest / GRAN];
+                    (*r).groesse = rest;
+                    (*r).next = *liste;
+                    *liste = r;
+                } else {
+                    self.gross_einfuegen(ende, rest);
+                }
+                ende - b
+            };
+            *(b as *mut usize) = nutz | BELEGT;
+            nutz
+        }
+    }
+
+    /// Den Block hinter `p` an Ort und Stelle auf `groesse` Bytes bringen:
+    /// Reicht er schon oder liegt genug Freies dahinter, bleibt der Inhalt, wo
+    /// er ist. false: Er muss umziehen. (Umziehen kostet die Kopie, und
+    /// solange liegen beide Blöcke da: Eine Seite von 1 MB brauchte 2.)
+    ///
+    /// # Safety
+    /// `p` liegt in der Arena dieses Heaps und gehört dem Aufrufer.
+    pub unsafe fn vergroessern(&self, p: *mut u8, groesse: usize) -> bool {
+        // SAFETY: laut Vertrag in der Arena.
+        let Some((b, s)) = (unsafe { self.kopf(p as usize) }) else { return false };
+        let Some(ende) = (p as usize).checked_add(groesse).and_then(|e| e.checked_add(W)?.checked_next_multiple_of(GRAN)) else { return false };
+        let ende = ende - W;
+        let nach = b + s;
+        if ende <= nach {
+            return true;
+        }
+        if !self.sperren() {
+            return false;
+        }
+        // SAFETY: unter Sperre; am Ende eines Blocks beginnt der nächste oder
+        // die Arena ist zu Ende. Freie Blöcke über KLEIN_MAX stehen im Baum.
+        let da = unsafe {
+            let sn = if nach + W < self.ende() { *(nach as *const usize) } else { BELEGT };
+            let da = sn & BELEGT == 0 && sn > KLEIN_MAX && ende <= nach + sn;
+            if da {
+                let wurzel = self.frei.get();
+                let (l, r) = teilen(*wurzel, nach);
+                let (_, r) = ersten_abtrennen(r);
+                *wurzel = verbinden(l, r);
+                let dazu = self.belegen(b, s + sn, ende) - s;
+                let neu = self.belegt.fetch_add(dazu, Ordering::Relaxed) + dazu;
+                self.spitze.fetch_max(neu, Ordering::Relaxed);
+            }
+            da
+        };
+        self.entsperren();
+        da
     }
 
     /// Block `[b, b + s)` in den Baum, mit den freien Nachbarn verschmolzen.
@@ -538,18 +629,30 @@ impl Heap {
     /// # Safety
     /// `p` liegt in der Arena (die gelesenen Wörter sind lesbar).
     unsafe fn kopf(&self, p: usize) -> Option<(usize, usize)> {
-        if p < self.arena_start + GRAN || p > self.arena_ende || p % GRAN != 0 {
+        let ende = self.ende() - W;
+        if p < self.arena_start + W || p > ende || p % GRAN != 0 {
             return None;
         }
         // SAFETY: p - W liegt in der Arena (geprüft).
-        let b = unsafe { *((p - W) as *const usize) };
-        if b < self.arena_start || b % GRAN != 0 || b + GRAN > p {
+        let b = unsafe { Self::anfang(p) };
+        if b < self.arena_start || b % GRAN != W || b + W > p {
             return None;
         }
         // SAFETY: b liegt in der Arena (geprüft).
         let k = unsafe { *(b as *const usize) };
-        let s = k & !BELEGT;
-        (k & BELEGT != 0 && s >= MIN_BLOCK && b + s > p && b + s <= self.arena_ende).then_some((b, s))
+        let s = k & !KENNUNG;
+        (k & KENNUNG == BELEGT && s >= MIN_BLOCK && b + s > p && b + s <= ende).then_some((b, s))
+    }
+
+    /// Wo der Block hinter `p` anfängt: ein Wort davor, oder dort, wo es das
+    /// Wort davor sagt.
+    ///
+    /// # Safety
+    /// Das Wort vor `p` ist lesbar.
+    unsafe fn anfang(p: usize) -> usize {
+        // SAFETY: laut Vertrag.
+        let w = unsafe { *((p - W) as *const usize) };
+        if w & KENNUNG == BELEGT { p - W } else { w }
     }
 
     /// Gibt einen von `alloc` gelieferten Zeiger zurück. false = abgelehnt:
@@ -595,8 +698,8 @@ impl Heap {
     pub unsafe fn nutzgroesse(&self, p: *mut u8) -> usize {
         // SAFETY: Kopf laut Vertrag gültig.
         unsafe {
-            let b = *((p as usize - W) as *const usize);
-            b + (*(b as *const usize) & !BELEGT) - p as usize
+            let b = Self::anfang(p as usize);
+            b + (*(b as *const usize) & !KENNUNG) - p as usize
         }
     }
 
@@ -616,14 +719,178 @@ impl Heap {
         self.spitze.load(Ordering::Relaxed)
     }
 
-    /// Nutzbare Grösse der Arena.
+    /// Ende des Bereichs, wie er jetzt ist.
+    pub fn ende(&self) -> usize {
+        self.arena_ende.load(Ordering::Relaxed)
+    }
+
+    /// Nutzbare Grösse der Arena, wie sie jetzt ist.
     pub fn groesse(&self) -> usize {
-        self.arena_ende - self.arena_start
+        self.ende() - self.arena_start
+    }
+
+    /// Freie Bytes insgesamt, samt dem, was der Heap wieder dazunehmen könnte.
+    pub fn frei(&self) -> usize {
+        self.groesse().saturating_sub(self.belegt()) + self.zuwachs()
+    }
+
+    /// Hat der Heap Platz abgegeben (und kann also wieder wachsen)?
+    pub(crate) fn geschrumpft(&self) -> bool {
+        self.ende() < self.arena_voll
+    }
+
+    /// Lag `p` in dem Teil des Bereichs, den der Heap abgegeben hat?
+    pub(crate) fn gab_ab(&self, p: usize) -> bool {
+        (self.ende()..self.arena_voll).contains(&p)
+    }
+
+    /// So viel könnte der Heap am Ende wieder dazunehmen.
+    fn zuwachs(&self) -> usize {
+        if self.geschrumpft() { pool::dahinter(self.ende()).1.min(self.arena_voll - self.ende()) } else { 0 }
+    }
+
+    /// Grösse des freien Blocks am Ende der Arena (0: Dort ist belegt).
+    ///
+    /// # Safety
+    /// Nur unter Sperre.
+    unsafe fn am_ende(&self) -> usize {
+        // SAFETY: laut Vertrag; der letzte Knoten hat die höchste Adresse.
+        unsafe {
+            let mut k = *self.frei.get();
+            while !k.is_null() && !(*k).rechts.is_null() {
+                k = (*k).rechts;
+            }
+            if !k.is_null() && k as usize + (*k).groesse + W == self.ende() { (*k).groesse } else { 0 }
+        }
+    }
+
+    /// Den Bereich so weit wieder vergrössern, dass ein Block von `groesse`
+    /// Byte Platz hat; false: nie geschrumpft, oder dahinter ist belegt.
+    ///
+    /// # Safety
+    /// Nur unter Sperre, nach [`Heap::zusammenfuehren`].
+    #[cfg_attr(target_os = "espidf", optimize(size))]
+    unsafe fn wachsen(&self, groesse: usize, align: usize) -> bool {
+        let ende = self.ende();
+        let Some(n) = noetig(groesse, align).filter(|_| self.geschrumpft()) else { return false };
+        // (im Kern-Abschnitt, damit niemand den Faden dazwischen anhält:
+        // `zwangsbeenden`)
+        crate::kern_abschnitt(|| {
+            // SAFETY: laut Vertrag; der neue Platz gehört ab hier zur Arena.
+            unsafe {
+                let fehlt = n.saturating_sub(self.am_ende());
+                let dazu = pool::anhaengen(ende, fehlt, fehlt.saturating_add(WACHSEN_VORRAT).min(self.arena_voll - ende));
+                if dazu > 0 {
+                    self.arena_ende.store(ende + dazu, Ordering::Relaxed);
+                    self.gross_einfuegen(ende - W, dazu);
+                }
+                dazu > 0
+            }
+        })
+    }
+
+    /// Was am Ende über die Reserven hinaus frei ist. 0 auch, wenn der Bereich
+    /// nicht aus dem Pool kommt, das Programm klein ist (es rechnet fest mit
+    /// seinem Heap, [`crate::prozess::ELASTISCH_AB_KB`]) oder seinen Platz
+    /// gerade braucht ([`Heap::halten`]).
+    ///
+    /// # Safety
+    /// Nur unter Sperre.
+    unsafe fn uebrig(&self) -> usize {
+        if self.arena_voll - self.arena_start < crate::prozess::ELASTISCH_AB_KB * 1024 || self.gehalten() || !pool::enthaelt(self.arena_start) {
+            return 0;
+        }
+        // SAFETY: laut Vertrag.
+        let stueck = unsafe { self.am_ende() };
+        let sonst = self.groesse() - self.belegt() - stueck;
+        stueck.saturating_sub(HALTEN_STUECK.max(HALTEN_FREI.saturating_sub(sonst))) / ABGEBEN_STUFE * ABGEBEN_STUFE
+    }
+
+    /// So gross war er am Anfang.
+    pub(crate) fn voll(&self) -> usize {
+        self.arena_voll - self.arena_start
+    }
+
+    /// So viel könnte das Programm jetzt abgeben ([`Heap::abgeben`]).
+    pub fn entbehrlich(&self) -> usize {
+        if !self.sperren() {
+            return 0;
+        }
+        // SAFETY: unter Sperre.
+        let n = unsafe {
+            // War der Heap einmal voll, liegen am Ende vielleicht noch kleine
+            // freie Blöcke, unverschmolzen
+            if self.uebrig() == 0 && self.groesse() - self.belegt() > HALTEN_FREI + ABGEBEN_STUFE {
+                self.zusammenfuehren();
+            }
+            self.uebrig()
+        };
+        self.entsperren();
+        n
+    }
+
+    /// Gibt am Ende `n` Byte (aufgerundet) an den Pool zurück, höchstens was
+    /// entbehrlich ist; so viel war es. Nur die Grenze rückt, nichts wird
+    /// verschoben: Das Programm merkt davon nichts.
+    /// (Im Kern-Abschnitt zu rufen, wie `wachsen`.)
+    #[cfg_attr(target_os = "espidf", optimize(size))]
+    pub fn abgeben(&self, n: usize) -> usize {
+        if !self.sperren() {
+            return 0;
+        }
+        // SAFETY: unter Sperre; was abgeht, ist frei und liegt hinter dem Kopf
+        // des letzten Blocks.
+        let n = unsafe {
+            let n = n.div_ceil(ABGEBEN_STUFE).saturating_mul(ABGEBEN_STUFE).min(self.uebrig());
+            if n > 0 {
+                let (rest, k) = letzten_abtrennen(*self.frei.get());
+                (*k).groesse -= n;
+                (*k).max = (*k).groesse;
+                *self.frei.get() = verbinden(rest, k);
+                // (erst die Grenze, dann der Pool: Sobald er den Platz hat,
+                // gehört dort vielleicht schon etwas jemand anderem)
+                let ende = self.ende() - n;
+                self.arena_ende.store(ende, Ordering::Relaxed);
+                pool::bereich_frei(ende, n);
+            }
+            n
+        };
+        self.entsperren();
+        n
+    }
+
+    /// Ein Faden des Programms rechnet ab jetzt mit dem Platz, nach dem er
+    /// gefragt hat (`an`), oder nicht mehr. Solange es einer tut, gibt es
+    /// nichts ab. false: Der Heap ist verworfen.
+    pub(crate) fn halten(&self, an: bool) -> bool {
+        // (unter der Sperre: Wer gerade nimmt, soll vorher fertig sein)
+        let da = self.sperren();
+        if da {
+            let n = self.gehalten.load(Ordering::Relaxed);
+            self.gehalten.store(if an { n + 1 } else { n.saturating_sub(1) }, Ordering::Relaxed);
+            self.entsperren();
+        }
+        da
+    }
+
+    pub(crate) fn gehalten(&self) -> bool {
+        self.gehalten.load(Ordering::Relaxed) > 0
+    }
+
+    /// Das Programm hat die nächsten zwei Sekunden viel vor (`an`: es sagt es
+    /// gerade) und braucht seinen freien Platz vielleicht gleich.
+    pub(crate) fn arbeitet(&self, an: bool) -> bool {
+        let jetzt = crate::zeit::hundertstel();
+        if an {
+            self.gearbeitet.store(jetzt.max(1), Ordering::Relaxed);
+        }
+        let zuletzt = self.gearbeitet.load(Ordering::Relaxed);
+        zuletzt != 0 && jetzt.wrapping_sub(zuletzt) < 200
     }
 
     /// Liegt `p` in der Arena dieses Heaps?
     pub fn enthaelt(&self, p: *const u8) -> bool {
-        (self.arena_start..self.arena_ende).contains(&(p as usize))
+        (self.arena_start..self.ende()).contains(&(p as usize))
     }
 
     /// Anzahl freier Blöcke nach dem Zusammenführen der kleinen Blöcke
@@ -689,6 +956,7 @@ impl Heap {
     /// der kleinen): passt eine grosse Belegung am Stück? (O1: ein Bild im
     /// Browser bei zerstückeltem Heap – vorher zählte nur der freie Platz
     /// insgesamt, die Belegung scheiterte und beendete das Programm.)
+    /// Was am Ende wieder dazukommen könnte, zählt mit.
     pub fn groesster_freier_block(&self) -> usize {
         if !self.sperren() {
             return 0;
@@ -696,10 +964,11 @@ impl Heap {
         // SAFETY: unter Sperre.
         let g = unsafe {
             self.zusammenfuehren();
-            max_von(*self.frei.get())
+            max_von(*self.frei.get()).max(self.am_ende() + self.zuwachs())
         };
         self.entsperren();
-        g.saturating_sub(GRAN)
+        // (Kopf und Ausgleich: grosse Blöcke will Funktion 68.12 auf 16)
+        g.saturating_sub(16)
     }
 }
 
@@ -828,6 +1097,39 @@ mod tests {
         assert!(unsafe { h.free(alles) });
     }
 
+    /// Ein Block kostet ein Wort Kopf und das Aufrunden, sonst nichts: Der
+    /// Browser hält davon über hunderttausend.
+    #[test]
+    fn kleine_bloecke_kosten_wenig() {
+        let (_v, h) = bereich(256 * 1024);
+        let h = unsafe { &*h };
+        for g in [1, W, 12, 20, 24, 28, 40, 100, 1000] {
+            let vorher = h.belegt();
+            let p = h.alloc(g, W);
+            assert_eq!(p as usize % GRAN, 0, "{g}");
+            assert_eq!(h.belegt() - vorher, align_up(g + W, GRAN).max(MIN_BLOCK), "{g}");
+            assert!(unsafe { h.nutzgroesse(p) } >= g);
+            unsafe { p.write_bytes(0xFF, h.nutzgroesse(p)) };
+            assert!(!h.alloc(g, W).is_null(), "Nachbar von {g}");
+            assert!(unsafe { h.free(p) }, "{g}");
+        }
+    }
+
+    /// Ein Zeiger mitten in einen Block fällt auf, auch wenn davor eine Zahl,
+    /// Text oder eine Adresse steht.
+    #[test]
+    fn falscher_zeiger_abgelehnt() {
+        let (_v, h) = bereich(64 * 1024);
+        let h = unsafe { &*h };
+        let p = h.alloc(256, 8);
+        for w in [0usize, 17, 33, 65, u32::from_le_bytes(*b"a=1&") as usize, p as usize, usize::MAX] {
+            unsafe { p.add(64 - W).cast::<usize>().write(w) };
+            assert_eq!(unsafe { h.free(p.add(64)) }, false, "{w:x}");
+        }
+        assert!(unsafe { h.free(p) });
+        assert_eq!(h.belegt(), 0);
+    }
+
     #[test]
     fn ausrichtung() {
         let (_v, h) = bereich(256 * 1024);
@@ -835,7 +1137,8 @@ mod tests {
         for a in [1, 2, 8, 16, 64, 256, 4096] {
             let p = h.alloc(10, a);
             assert_eq!(p as usize % a, 0, "align {a}");
-            unsafe { h.free(p) };
+            assert!(unsafe { h.nutzgroesse(p) } >= 10);
+            assert!(unsafe { h.free(p) }, "align {a}");
         }
         assert_eq!(h.freie_bloecke(), 1);
     }
@@ -871,6 +1174,70 @@ mod tests {
         let h = unsafe { &*(h as *const Heap) };
         assert_eq!(h.belegt(), 0);
         assert_eq!(h.freie_bloecke(), 1);
+    }
+
+    /// Wachsen an Ort und Stelle: Inhalt und Nachbarn bleiben heil, ein
+    /// belegter Nachbar verhindert es, am Schluss ist alles wieder ein Block.
+    #[test]
+    fn waechst_am_ort() {
+        let (_v, h) = bereich(1024 * 1024);
+        let h = unsafe { &*h };
+        let p = h.alloc(5000, 16);
+        assert!(unsafe { h.vergroessern(p, 200_000) }, "dahinter ist alles frei");
+        assert!(unsafe { h.nutzgroesse(p) } >= 200_000);
+        let q = h.alloc(5000, 16);
+        assert!(!unsafe { h.vergroessern(p, 300_000) }, "dahinter liegt q");
+        assert!(!unsafe { h.vergroessern(q, 2 << 20) }, "mehr als der Heap");
+        assert!(!unsafe { h.vergroessern(q, usize::MAX - 8) });
+        unsafe { h.free(p) };
+        assert!(!unsafe { h.vergroessern(p, 10) }, "schon frei");
+        unsafe { h.free(q) };
+        assert_eq!((h.belegt(), h.freie_bloecke()), (0, 1));
+        // zufällig: jeder Block trägt sein Muster
+        let mut z = 0x2545_F491u32;
+        let mut naechste = move || {
+            z ^= z << 13;
+            z ^= z >> 17;
+            z ^= z << 5;
+            z as usize
+        };
+        let mut lebend: Vec<(*mut u8, usize, u8)> = Vec::new();
+        let (mut ort, mut nicht) = (0, 0);
+        for k in 0..40_000usize {
+            match naechste() % 4 {
+                0 if !lebend.is_empty() => {
+                    let (p, n, m) = lebend.swap_remove(naechste() % lebend.len());
+                    assert!(unsafe { core::slice::from_raw_parts(p, n) }.iter().all(|&b| b == m), "Inhalt");
+                    assert!(unsafe { h.free(p) });
+                }
+                1 | 2 if !lebend.is_empty() => {
+                    let i = naechste() % lebend.len();
+                    let (p, n, m) = lebend[i];
+                    let neu = n + naechste() % 9000;
+                    if unsafe { h.vergroessern(p, neu) } {
+                        ort += 1;
+                        unsafe { p.add(n).write_bytes(m, neu - n) };
+                        lebend[i].1 = neu;
+                    } else {
+                        nicht += 1;
+                    }
+                }
+                _ => {
+                    let n = 1 + naechste() % if k % 7 == 0 { 20_000 } else { 600 };
+                    let p = h.alloc(n, 1 << (naechste() % 8));
+                    if !p.is_null() {
+                        unsafe { p.write_bytes(k as u8, n) };
+                        lebend.push((p, n, k as u8));
+                    }
+                }
+            }
+        }
+        assert!(ort > 500 && nicht > 500, "{ort} am Ort, {nicht} nicht");
+        for (p, n, m) in lebend {
+            assert!(unsafe { core::slice::from_raw_parts(p, n) }.iter().all(|&b| b == m), "Inhalt");
+            assert!(unsafe { h.free(p) });
+        }
+        assert_eq!((h.belegt(), h.freie_bloecke()), (0, 1));
     }
 
     /// Kleine Blöcke kommen ohne Suche aus ihrer Klasse; gleich grosse

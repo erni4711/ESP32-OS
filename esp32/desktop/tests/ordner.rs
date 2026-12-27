@@ -271,7 +271,7 @@ fn ordner_per_touch() {
     }
     let (x, y) = sondertaste("enter", 640);
     f.tippen((x, oben + y));
-    bis(|| gespeichert()[0].name == "alltag", "umbenannt");
+    bis(|| gespeichert()[0].name == "Alltag", "umbenannt, von selbst gross");
     bis(|| !sys::tastatur_soll().0, "Tastatur weg");
     foto("z125_umbenannt");
 
@@ -296,19 +296,20 @@ fn ordner_per_touch() {
     assert!(symbol_mitte("kalender").is_some() && symbol_mitte("notizen").is_some());
     warten(600);
 
-    // Startmenü: langer Druck auf „Umrechner“ → auf den Desktop
-    assert!(symbol_mitte("umrechner").is_none());
+    // Startmenü: langer Druck auf „App-Store“ → auf den Desktop
+    assert!(symbol_mitte("appstore").is_none());
     f.tippen((40, 340));
     bis(|| offen("ESP32-OS"), "Startmenü");
     warten(400);
-    let p = desktop::shell::menue_eintrag_mitte("umrechner").expect("Umrechner im Startmenü");
+    let p = desktop::shell::menue_eintrag_mitte("appstore").expect("App-Store im Startmenü");
     f.halten(p, 700);
     warten(300);
     foto("z125_startmenue");
     f.tippen(knopf("@menu", 11));
-    bis(|| symbol_mitte("umrechner").is_some(), "Umrechner auf dem Desktop");
-    assert_eq!(desktop::konfig::desktop_apps(), "+umrechner");
+    bis(|| symbol_mitte("appstore").is_some(), "App-Store auf dem Desktop");
+    assert_eq!(desktop::konfig::desktop_apps(), "+appstore");
     assert!(laeuft("@menu"), "das Menü bleibt offen");
+    bis(|| kern::fenster::mit_welt(|w| w.slots.iter().flatten().any(|f| f.name == "@notify" && f.fenster.is_some())), "Hinweis");
     warten(500);
     foto("z125_dazu");
     // Kontextmenü über dem Startmenü: Ein Tipp daneben, auf ein anderes
@@ -330,10 +331,10 @@ fn ordner_per_touch() {
     assert!(!laeuft("uhr") && sys::fenster_liste().iter().all(|w| w.ebene != 0), "nichts gestartet");
     warten(300);
     // und wieder weg, diesmal vom Desktop aus
-    f.halten(symbol_mitte("umrechner").unwrap(), 700);
+    f.halten(symbol_mitte("appstore").unwrap(), 700);
     warten(300);
     f.tippen(knopf("@icon", 12));
-    bis(|| symbol_mitte("umrechner").is_none(), "Umrechner weg");
+    bis(|| symbol_mitte("appstore").is_none(), "App-Store weg");
     assert_eq!(desktop::konfig::desktop_apps(), "");
 
     // voller Desktop: Ein Ordner mit vier Programmen löst sich nicht auf,

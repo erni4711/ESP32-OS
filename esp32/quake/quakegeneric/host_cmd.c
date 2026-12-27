@@ -34,6 +34,8 @@ Host_Quit_f
 
 extern void M_Menu_Quit_f (void);
 
+int QG_ImSpiel (void);
+
 void Host_Quit_f (void)
 {
 	if (key_dest != key_console && cls.state != ca_dedicated)
@@ -41,6 +43,9 @@ void Host_Quit_f (void)
 		M_Menu_Quit_f ();
 		return;
 	}
+	// ESP32-OS: dasselbe Spiel geht beim naechsten Start weiter
+	if (QG_ImSpiel ())
+		Cmd_ExecuteString ("save auto_neu", src_command);
 	CL_Disconnect ();
 	Host_ShutdownServer(false);		
 
@@ -474,7 +479,7 @@ void Host_Savegame_f (void)
 	COM_DefaultExtension (name, ".sav");
 	
 	Con_Printf ("Saving game to %s...\n", name);
-	f = fopen (name, "w");
+	f = fopen (va("%s.neu", name), "w");
 	if (!f)
 	{
 		Con_Printf ("ERROR: couldn't open.\n");
@@ -507,8 +512,10 @@ void Host_Savegame_f (void)
 		ED_Write (f, EDICT_NUM(i));
 		fflush (f);
 	}
-	fclose (f);
-	Con_Printf ("done.\n");
+	if (Host_Austauschen (f, name))
+		Con_Printf ("done.\n");
+	else
+		Con_Printf ("ERROR: not saved, storage is full.\n");
 }
 
 

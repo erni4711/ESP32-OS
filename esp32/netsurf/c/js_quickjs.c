@@ -36,15 +36,18 @@
 
 #include "utils/errors.h"
 #include "utils/log.h"
+#include "utils/corestrings.h"
 #include "utils/nsoption.h"
 #include "utils/nsurl.h"
 #include "netsurf/misc.h"
 #include "netsurf/browser_window.h"
+#include "netsurf/content.h"
 #include "desktop/gui_internal.h"
 #include "content/content.h"
 #include "html/private.h"
 #include "javascript/js.h"
 #include "javascript/content.h"
+#include "content/hlcache.h"
 #include "content/llcache.h"
 #include "content/urldb.h"
 
@@ -118,6 +121,9 @@ struct jsthread {
 	bool geladen;
 	/* Zeitpunkt der letzten DOM-Änderung (Ruhe abwarten) */
 	int64_t letzte_aenderung_ms;
+	/* pushState: so viele Einträge der Seite liegen vor und nach der Stelle */
+	int32_t zurueck, vor;
+	struct nsurl *adresse; /* … und ihre Adresse ohne `#…`, NULL: die geladene */
 };
 
 bool ns_neu_layout(html_content *htmlc);
@@ -283,11 +289,16 @@ static int unterbrechen(JSRuntime *rt, void *pw)
 	return h->ende_ms != 0 && jetzt_ms() > h->ende_ms;
 }
 
+/* Seit dem äussersten Eintritt bekam JavaScript einmal keinen Speicher */
+static bool js_abgelehnt;
+
 /* Vor jedem Eintritt in JavaScript; die Zeitgrenze gilt ab dem äussersten */
 static void eintreten(jsthread *t)
 {
-	if (t->heap->tiefe++ == 0)
+	if (t->heap->tiefe++ == 0) {
 		t->heap->ende_ms = jetzt_ms() + t->heap->timeout_ms;
+		js_abgelehnt = false;
+	}
 }
 
 static void ausnahme_melden(JSContext *cx)
@@ -302,8 +313,11 @@ static void ausnahme_melden(JSContext *cx)
 	/* Skript hat die Speichergrenze der Seite gesprengt: Rückfallebene,
 	 * die Seite ohne JavaScript neu laden (c/ohne_js.c) */
 	/* B10: Ist selbst für das Fehlerobjekt kein Speicher mehr da, kommt die
-	 * Ausnahme als null an – ebenfalls die Speichergrenze */
-	if (JS_IsNull(e) || (s != NULL && strstr(s, "out of memory") != NULL)) {
+	 * Ausnahme als null an – ebenfalls die Speichergrenze. Fehlt er beim
+	 * Übersetzen, nennt QuickJS das einen Schreibfehler („invalid
+	 * assignment left-hand side“, swissmilk.ch) */
+	if (JS_IsNull(e) || (s != NULL && (strstr(s, "out of memory") != NULL ||
+					   (js_abgelehnt && strncmp(s, "SyntaxError", 11) == 0)))) {
 		jsthread *t = thread_von(cx);
 		if (t != NULL && t->htmlc != NULL)
 			ns_ohne_js_anfordern(t->bw, t->htmlc);
@@ -438,6 +452,21 @@ static void layout_faellig(void *p)
 	}
 }
 
+/* Ein Tippen hat das DOM geändert (c/erzeugt.c): ohne Ruhezeit */
+void ns_js_getippt(html_content *htmlc);
+void ns_js_getippt(html_content *htmlc)
+{
+	jsthread *t = htmlc->jsthread;
+	if (t == NULL) {
+		ns_neu_layout(htmlc);
+		return;
+	}
+	t->aenderungen++;
+	t->letzte_aenderung_ms = 0;
+	if (t->geladen)
+		layout_planen(t, 0);
+}
+
 /* Von c/neu_layout.c nach einem Umbau */
 void ns_js_neu_layout_fertig(html_content *htmlc)
 {
@@ -514,9 +543,9 @@ static JSValue huelle(jsthread *t, dom_node *n)
 		dom_string_unref(name);
 	proto = rufen(t, "__ns_proto", 2, arg);
 	JS_FreeValue(t->cx, arg[1]);
-	/* Z25: __ns_proto ist Skript (eine Seite kann es ersetzen) – hat es
-	 * für diesen Knoten selbst schon eine Hülle angelegt, diese nehmen
-	 * (sonst überschriebe die zweite den Tabelleneintrag der ersten) */
+	/* Z25: __ns_proto ist Skript – hätte es für diesen Knoten selbst schon
+	 * eine Hülle angelegt, diese nehmen (sonst überschriebe die zweite den
+	 * Tabelleneintrag der ersten) */
 	da = tabelle_finden(&t->knoten, n);
 	if (da != NULL) {
 		JS_FreeValue(t->cx, proto);
@@ -700,7 +729,11 @@ static JSValue g_text_setzen(ARGS)
 	return e == DOM_NO_ERR ? JS_UNDEFINED : fehler(cx, "textContent", e);
 }
 
-/* Nachbarn: 0 Eltern, 1 erstes Kind, 2 letztes Kind, 3 nächstes, 4 voriges */
+static bool ist_element(dom_node *n);
+
+/* Nachbarn: 0 Eltern, 1 erstes Kind, 2 letztes Kind, 3 nächstes, 4 voriges;
+ * 5 bis 8 dasselbe wie 1 bis 4, aber nur Elemente (die Texte dazwischen
+ * bekommen dann keine Hülle) */
 static JSValue g_nachbar(ARGS)
 {
 	dom_node *n = knoten(cx, argv[0]), *r = NULL;
@@ -713,16 +746,199 @@ static JSValue g_nachbar(ARGS)
 	JS_ToInt32(cx, &welcher, argv[1]);
 	switch (welcher) {
 	case 0: e = dom_node_get_parent_node(n, &r); break;
-	case 1: e = dom_node_get_first_child(n, &r); break;
-	case 2: e = dom_node_get_last_child(n, &r); break;
-	case 3: e = dom_node_get_next_sibling(n, &r); break;
+	case 1: case 5: e = dom_node_get_first_child(n, &r); break;
+	case 2: case 6: e = dom_node_get_last_child(n, &r); break;
+	case 3: case 7: e = dom_node_get_next_sibling(n, &r); break;
 	default: e = dom_node_get_previous_sibling(n, &r); break;
+	}
+	while (welcher > 4 && e == DOM_NO_ERR && r != NULL && !ist_element(r)) {
+		dom_node *w = NULL;
+		e = welcher % 2 ? dom_node_get_next_sibling(r, &w) : dom_node_get_previous_sibling(r, &w);
+		dom_node_unref(r);
+		r = w;
 	}
 	if (e != DOM_NO_ERR || r == NULL)
 		return JS_NULL;
 	v = huelle(thread_von(cx), r);
 	dom_node_unref(r);
 	return v;
+}
+
+/* Hülle von `n` hinten an die Liste; gibt `n` nicht frei */
+static bool anfuegen(JSContext *cx, JSValue liste, uint32_t *zahl, dom_node *n)
+{
+	JSValue v = huelle(thread_von(cx), n);
+	return !JS_IsException(v) && JS_DefinePropertyValueUint32(cx, liste, (*zahl)++, v, JS_PROP_C_W_E) >= 0;
+}
+
+/* Kinder als Liste: kinder(n, nur Elemente) */
+static JSValue g_kinder(ARGS)
+{
+	dom_node *n = knoten(cx, argv[0]), *k = NULL, *w;
+	const bool nur = JS_ToBool(cx, argv[1]) > 0;
+	JSValue liste = JS_NewArray(cx);
+	uint32_t zahl = 0;
+	UNBENUTZT;
+	if (JS_IsException(liste) || n == NULL || dom_node_get_first_child(n, &k) != DOM_NO_ERR)
+		return liste;
+	while (k != NULL) {
+		if ((!nur || ist_element(k)) && !anfuegen(cx, liste, &zahl, k)) {
+			dom_node_unref(k);
+			JS_FreeValue(cx, liste);
+			return JS_EXCEPTION;
+		}
+		w = NULL;
+		if (dom_node_get_next_sibling(k, &w) != DOM_NO_ERR)
+			w = NULL;
+		dom_node_unref(k);
+		k = w;
+	}
+	return liste;
+}
+
+/* Elementsuche für querySelector, getElementsBy…: geht den Baum hier durch.
+ * Im Skript kostete jeder Knoten eine Hülle und rund zehn Aufrufe – die
+ * Startseite von Wikipedia rechnete daran am Gerät 8 s. */
+#define SUCH_KLASSEN 8
+#define SUCH_FILTER 16
+struct suchfilter {
+	dom_string *name, *id, *attribut; /* NULL: egal */
+	lwc_string *klassen[SUCH_KLASSEN];
+	unsigned n_klassen;
+};
+
+/* Text `i` der Liste, NULL wenn leer */
+static dom_string *filter_text(JSContext *cx, JSValueConst liste, uint32_t i)
+{
+	JSValue v = JS_GetPropertyUint32(cx, liste, i);
+	dom_string *s = JS_IsString(v) ? zu_dom(cx, v) : NULL;
+	JS_FreeValue(cx, v);
+	if (s != NULL && dom_string_byte_length(s) == 0) {
+		dom_string_unref(s);
+		s = NULL;
+	}
+	return s;
+}
+
+static bool filter_passt(const struct suchfilter *f, dom_node *n)
+{
+	dom_string *s = NULL;
+	bool ja = true;
+	unsigned i;
+	if (f->name != NULL) {
+		if (dom_node_get_node_name(n, &s) != DOM_NO_ERR || s == NULL)
+			return false;
+		ja = dom_string_isequal(s, f->name);
+		dom_string_unref(s);
+	}
+	for (i = 0; ja && i < f->n_klassen; i++) {
+		ja = false;
+		if (dom_element_has_class((dom_element *)n, f->klassen[i], &ja) != DOM_NO_ERR)
+			ja = false;
+	}
+	if (ja && f->id != NULL) {
+		s = NULL;
+		ja = dom_element_get_attribute((dom_element *)n, corestring_dom_id, &s) == DOM_NO_ERR && s != NULL &&
+		     dom_string_isequal(s, f->id);
+		if (s != NULL)
+			dom_string_unref(s);
+	}
+	if (ja && f->attribut != NULL) {
+		s = NULL;
+		ja = dom_element_get_attribute((dom_element *)n, f->attribut, &s) == DOM_NO_ERR && s != NULL;
+		if (s != NULL)
+			dom_string_unref(s);
+	}
+	return ja;
+}
+
+/* Der nächste Knoten in der Reihenfolge des Dokuments; `n` geht über */
+static dom_node *suche_weiter(dom_node *n, const dom_node *wurzel)
+{
+	dom_node *w = NULL;
+	if (dom_node_get_first_child(n, &w) == DOM_NO_ERR && w != NULL) {
+		dom_node_unref(n);
+		return w;
+	}
+	while (n != NULL && n != wurzel) {
+		w = NULL;
+		if (dom_node_get_next_sibling(n, &w) == DOM_NO_ERR && w != NULL) {
+			dom_node_unref(n);
+			return w;
+		}
+		w = NULL;
+		if (dom_node_get_parent_node(n, &w) != DOM_NO_ERR)
+			w = NULL;
+		dom_node_unref(n);
+		n = w;
+	}
+	if (n != NULL)
+		dom_node_unref(n);
+	return NULL;
+}
+
+/* suchen(wurzel, nach, filter, n): die nächsten n Elemente (0: alle) unter
+ * `wurzel`, hinter `nach` (null: von vorn), auf die einer der Filter passt.
+ * Je Filter vier Texte: Name (gross), id, Klassen, Attribut; leer: egal. */
+static JSValue g_suchen(ARGS)
+{
+	dom_node *wurzel = knoten(cx, argv[0]), *n = knoten(cx, argv[1]);
+	struct suchfilter f[SUCH_FILTER];
+	unsigned n_f = 0, i, j;
+	uint32_t zahl = 0, laenge = 0, hoechstens = 0;
+	JSValue liste = JS_NewArray(cx), v;
+	bool gut = true;
+	UNBENUTZT;
+	if (JS_IsException(liste) || wurzel == NULL)
+		return liste;
+	v = JS_GetPropertyStr(cx, argv[2], "length");
+	JS_ToUint32(cx, &laenge, v);
+	JS_FreeValue(cx, v);
+	JS_ToUint32(cx, &hoechstens, argv[3]);
+	for (; n_f < SUCH_FILTER && n_f * 4 + 3 < laenge; n_f++) {
+		dom_string *k = filter_text(cx, argv[2], n_f * 4 + 2);
+		memset(&f[n_f], 0, sizeof f[n_f]);
+		f[n_f].name = filter_text(cx, argv[2], n_f * 4);
+		f[n_f].id = filter_text(cx, argv[2], n_f * 4 + 1);
+		f[n_f].attribut = filter_text(cx, argv[2], n_f * 4 + 3);
+		if (k != NULL) {
+			const char *p = dom_string_data(k), *ende = p + dom_string_byte_length(k);
+			while (p < ende && f[n_f].n_klassen < SUCH_KLASSEN) {
+				const char *q = memchr(p, ' ', (size_t)(ende - p));
+				const size_t l = (size_t)((q ? q : ende) - p);
+				if (l > 0 && lwc_intern_string(p, l, &f[n_f].klassen[f[n_f].n_klassen]) == lwc_error_ok)
+					f[n_f].n_klassen++;
+				p += l + 1;
+			}
+			dom_string_unref(k);
+		}
+	}
+	n = suche_weiter(dom_node_ref(n != NULL ? n : wurzel), wurzel);
+	while (n != NULL && gut) {
+		if (ist_element(n)) {
+			for (i = 0; i < n_f && !filter_passt(&f[i], n); i++) { }
+			if (i < n_f)
+				gut = anfuegen(cx, liste, &zahl, n) && (hoechstens == 0 || zahl < hoechstens);
+		}
+		n = suche_weiter(n, wurzel);
+	}
+	if (n != NULL)
+		dom_node_unref(n);
+	for (i = 0; i < n_f; i++) {
+		if (f[i].name != NULL)
+			dom_string_unref(f[i].name);
+		if (f[i].id != NULL)
+			dom_string_unref(f[i].id);
+		if (f[i].attribut != NULL)
+			dom_string_unref(f[i].attribut);
+		for (j = 0; j < f[i].n_klassen; j++)
+			lwc_string_unref(f[i].klassen[j]);
+	}
+	if (JS_HasException(cx)) {
+		JS_FreeValue(cx, liste);
+		return JS_EXCEPTION;
+	}
+	return liste;
 }
 
 /* Baumänderung: 0 anhängen(p,c), 1 einfügen(p,c,ref), 2 entfernen(p,c),
@@ -1240,8 +1456,11 @@ static JSValue g_zeitgeber_weg(ARGS)
  * erlaubt. NetSurf schickt vorhandene Cookies immer mit – dann gilt wie
  * bei Anfragen mit Anmeldedaten: genau die Herkunft der Seite und
  * Access-Control-Allow-Credentials: true; „*“ nur ohne Cookies. Sonst
- * könnte eine Seite fremde Inhalte mit der Anmeldung des Nutzers lesen. Methoden: GET, HEAD, POST (Rumpf als
- * Text, Content-Type application/x-www-form-urlencoded wie bei NetSurf). */
+ * könnte eine Seite fremde Inhalte mit der Anmeldung des Nutzers lesen.
+ *
+ * Eigene Köpfe, PUT, PATCH und DELETE (an die eigene Herkunft) kennt llcache
+ * nicht. Sie reisen als Rumpf eines POST bis c/abruf.c: `\1METHODE\n`, die
+ * Kopfzeilen, eine leere Zeile, der Rumpf. (Ein Formular beginnt nie mit \1.) */
 
 long ns_llcache_http_code(const llcache_handle *h);
 
@@ -1350,35 +1569,72 @@ static nserror abruf_ereignis(llcache_handle *h, const llcache_event *e, void *p
 	return NSERROR_OK;
 }
 
-/* N.abruf(id, url, methode, rumpf|null) – Fehler beim Start: Ausnahme */
+/* Besteht `k` nur aus Zeilen „…\r\n“, keine davon leer? */
+static bool zeilen_ganz(const char *k)
+{
+	while (*k != '\0') {
+		const size_t n = strcspn(k, "\r\n");
+		if (n == 0 || k[n] != '\r' || k[n + 1] != '\n')
+			return false;
+		k += n + 2;
+	}
+	return true;
+}
+
+/* N.abruf(id, url, methode, rumpf|null, kopfzeilen) – Fehler beim Start:
+ * Ausnahme. Was vorspann.js schon prüfte, kann die Seite verändert haben. */
 static JSValue g_abruf(ARGS)
 {
 	jsthread *t = thread_von(cx);
 	int32_t id = 0;
-	const char *url = NULL, *methode = NULL, *rumpf = NULL;
+	const char *url = NULL, *methode = NULL, *rumpf = NULL, *kopf = NULL;
+	char *paket = NULL;
 	nsurl *basis, *ziel = NULL;
 	struct abruf *a = NULL;
 	llcache_post_data post;
 	nserror err;
 	JSValue r = JS_UNDEFINED;
+	bool einfach; /* GET, HEAD, POST */
+	bool eigene, verpackt;
 	UNBENUTZT;
 	JS_ToInt32(cx, &id, argv[0]);
 	url = JS_ToCString(cx, argv[1]);
 	methode = JS_ToCString(cx, argv[2]);
 	if (!JS_IsNull(argv[3]) && !JS_IsUndefined(argv[3]))
 		rumpf = JS_ToCString(cx, argv[3]);
-	if (url == NULL || methode == NULL || t->htmlc == NULL) {
+	kopf = JS_ToCString(cx, argv[4]);
+	if (url == NULL || methode == NULL || kopf == NULL || t->htmlc == NULL || !zeilen_ganz(kopf)) {
 		r = JS_ThrowTypeError(cx, "fetch: ungültige Anfrage");
 		goto ende;
 	}
-	if (strcmp(methode, "GET") != 0 && strcmp(methode, "HEAD") != 0 && strcmp(methode, "POST") != 0) {
-		r = JS_ThrowTypeError(cx, "fetch: Methode %s nicht unterstützt (GET, HEAD, POST)", methode);
+	einfach = strcmp(methode, "GET") == 0 || strcmp(methode, "HEAD") == 0 || strcmp(methode, "POST") == 0;
+	if (!einfach && strcmp(methode, "PUT") != 0 && strcmp(methode, "PATCH") != 0 && strcmp(methode, "DELETE") != 0) {
+		r = JS_ThrowTypeError(cx, "fetch: Methode %s nicht unterstützt", methode);
 		goto ende;
 	}
 	basis = t->htmlc->base_url ? t->htmlc->base_url : content_get_url(&t->htmlc->base);
 	if (basis == NULL || nsurl_join(basis, url, &ziel) != NSERROR_OK) {
 		r = JS_ThrowTypeError(cx, "fetch: ungültige Adresse %s", url);
 		goto ende;
+	}
+	/* Ein Rumpf, der selbst mit \1 beginnt, kommt immer ins Paket: Sonst
+	 * wären seine Zeilen in c/abruf.c Kopfzeilen, auch bei fremder Herkunft */
+	verpackt = einfach && rumpf != NULL && rumpf[0] == '\1' && strcmp(methode, "POST") == 0;
+	if (!einfach || kopf[0] != '\0' || verpackt) {
+		eigene = nsurl_compare(content_get_url(&t->htmlc->base), ziel, NSURL_SCHEME | NSURL_HOST | NSURL_PORT);
+		if (eigene || verpackt) {
+			const char *k = eigene && kopf[0] != '\0' ? kopf : verpackt ? "Content-Type: application/x-www-form-urlencoded\r\n" : "";
+			const size_t n = strlen(methode) + strlen(k) + (rumpf ? strlen(rumpf) : 0) + 6;
+			paket = malloc(n);
+			if (paket == NULL) {
+				r = JS_ThrowOutOfMemory(cx);
+				goto ende;
+			}
+			snprintf(paket, n, "\1%s\n%s\r\n%s", methode, k, rumpf ? rumpf : "");
+		} else if (!einfach) {
+			r = JS_ThrowTypeError(cx, "fetch: %s an fremde Herkunft nicht unterstützt", methode);
+			goto ende;
+		}
 	}
 	a = calloc(1, sizeof *a);
 	if (a == NULL) {
@@ -1394,10 +1650,10 @@ static JSValue g_abruf(ARGS)
 		free(c);
 	}
 	post.type = LLCACHE_POST_URL_ENCODED;
-	post.data.urlenc = (char *)(rumpf ? rumpf : "");
+	post.data.urlenc = paket ? paket : (char *)(rumpf ? rumpf : "");
 	/* ohne LLCACHE_RETRIEVE_NO_ERROR_PAGES: auch 404 usw. kommen als Antwort */
 	err = llcache_handle_retrieve(ziel, 0, content_get_url(&t->htmlc->base),
-			strcmp(methode, "POST") == 0 ? &post : NULL, abruf_ereignis, a, &a->h);
+			paket != NULL || strcmp(methode, "POST") == 0 ? &post : NULL, abruf_ereignis, a, &a->h);
 	if (err != NSERROR_OK) {
 		free(a);
 		r = JS_ThrowTypeError(cx, "fetch: Abruf von %s nicht möglich", nsurl_access(ziel));
@@ -1411,6 +1667,8 @@ ende:
 	JS_FreeCString(cx, url);
 	JS_FreeCString(cx, methode);
 	JS_FreeCString(cx, rumpf);
+	JS_FreeCString(cx, kopf);
+	free(paket);
 	return r;
 }
 
@@ -1596,6 +1854,14 @@ static int speicher_platz(const char *pfad, const char *herkunft, FILE **f_aus)
 	size_t lk = strlen(SPEICHER_KOPF), lh = strlen(herkunft);
 	FILE *f = fopen(pfad, "rb");
 	*f_aus = NULL;
+	if (f == NULL) {
+		/* Strom weg zwischen Löschen und Umbenennen (g_speicher_schreiben)?
+		 * Dann ist „.neu“ ganz: zu Ende bringen */
+		char neu[310];
+		snprintf(neu, sizeof neu, "%s.neu", pfad);
+		if (rename(neu, pfad) == 0)
+			f = fopen(pfad, "rb");
+	}
 	if (f == NULL)
 		return 0;
 	if (fgets(kopf, sizeof kopf, f) == NULL || strncmp(kopf, SPEICHER_KOPF, lk) != 0) {
@@ -1983,6 +2249,33 @@ static JSValue g_verlauf(ARGS)
 	return JS_UNDEFINED;
 }
 
+/* N.dunkel(): dunkles Design? */
+bool ns_dunkel(void); /* src/aussehen.rs */
+static JSValue g_dunkel(ARGS)
+{
+	(void)this_val; (void)argc; (void)argv;
+	return JS_NewBool(cx, ns_dunkel());
+}
+
+/* N.zufall() → 32 zufällige Bit, für `crypto` */
+#ifdef ESP_PLATFORM
+uint32_t esp_random(void);
+#else
+int rand_s(unsigned *z);
+#endif
+static JSValue g_zufall(ARGS)
+{
+	uint32_t z = 0;
+	(void)this_val; (void)argc; (void)argv;
+#ifdef ESP_PLATFORM
+	z = esp_random();
+#else
+	if (rand_s(&z) != 0)
+		return JS_ThrowInternalError(cx, "Zufall");
+#endif
+	return JS_NewUint32(cx, z);
+}
+
 /* N.verlaufLaenge() → Einträge zurück + aktueller + vor (history.length) */
 static JSValue g_verlauf_laenge(ARGS)
 {
@@ -2000,6 +2293,7 @@ static JSValue g_verlauf_laenge(ARGS)
 /* ------------------------------------------------ Formularfelder (B7) */
 
 void ns_feld_vorgabe_sichern(dom_node *n);
+void ns_auswahl_nachziehen(struct form_control *g, bool zurueck);
 
 static dom_html_element_type elementart(dom_node *n)
 {
@@ -2173,22 +2467,14 @@ static bool optionen_aktuell(dom_node *sel, struct form_option *o)
 	return ok && o == NULL;
 }
 
-static JSValue g_auswahl_nachziehen(ARGS)
+void ns_auswahl_nachziehen(struct form_control *g, bool zurueck)
 {
-	jsthread *t = thread_von(cx);
-	dom_node *n = knoten(cx, argv[0]);
-	bool zurueck = JS_ToBool(cx, argv[1]);
-	struct form_control *g;
+	dom_node *n = g != NULL ? g->node : NULL;
 	struct form_option *o;
 	int i, erste = -1;
-	UNBENUTZT;
-	if (elementart(n) != DOM_HTML_ELEMENT_TYPE_SELECT)
-		return JS_UNDEFINED;
-	g = bedienelement(t, n);
-	if (g == NULL || g->type != GADGET_SELECT || g->box == NULL)
-		return JS_UNDEFINED;
-	if (!optionen_aktuell(n, g->data.select.items))
-		return JS_UNDEFINED;
+	if (elementart(n) != DOM_HTML_ELEMENT_TYPE_SELECT || g->type != GADGET_SELECT || g->box == NULL ||
+	    !optionen_aktuell(n, g->data.select.items))
+		return;
 	for (i = 0, o = g->data.select.items; o != NULL; i++, o = o->next) {
 		bool im_dom = false;
 		if (zurueck)
@@ -2207,6 +2493,13 @@ static JSValue g_auswahl_nachziehen(ARGS)
 	 * sonst die erste Option (Standard) */
 	if (!g->data.select.multiple && g->data.select.items != NULL)
 		form_select_process_selection(g, erste < 0 ? 0 : erste);
+	return;
+}
+
+static JSValue g_auswahl_nachziehen(ARGS)
+{
+	UNBENUTZT;
+	ns_auswahl_nachziehen(bedienelement(thread_von(cx), knoten(cx, argv[0])), JS_ToBool(cx, argv[1]));
 	return JS_UNDEFINED;
 }
 
@@ -2303,6 +2596,75 @@ static JSValue g_adresse(ARGS)
 	return u ? JS_NewString(cx, nsurl_access(u)) : JS_NewString(cx, "about:blank");
 }
 
+/* N.adresszeile(url, zurück, vor, basis) nach pushState → false: fremde
+ * Herkunft. Verweise und Abrufe der Seite beziehen sich dann darauf (basis:
+ * es gibt kein <base>). */
+static JSValue g_adresszeile(ARGS)
+{
+	jsthread *t = thread_von(cx);
+	const char *s = JS_ToCString(cx, argv[0]);
+	nsurl *u = NULL;
+	bool gut;
+	UNBENUTZT;
+	if (s == NULL)
+		return JS_EXCEPTION;
+	gut = t->htmlc != NULL && nsurl_create(s, &u) == NSERROR_OK &&
+	      nsurl_compare(content_get_url(&t->htmlc->base), u, NSURL_SCHEME | NSURL_HOST | NSURL_PORT);
+	JS_FreeCString(cx, s);
+	if (gut) {
+		JS_ToInt32(cx, &t->zurueck, argv[1]);
+		JS_ToInt32(cx, &t->vor, argv[2]);
+		if (t->adresse != NULL)
+			nsurl_unref(t->adresse);
+		if (nsurl_defragment(u, &t->adresse) != NSERROR_OK)
+			t->adresse = NULL;
+		if (JS_ToBool(cx, argv[3]) && t->htmlc->base_url != NULL) {
+			nsurl_unref(t->htmlc->base_url);
+			t->htmlc->base_url = nsurl_ref(u);
+		}
+		if (t->bw != NULL && t->bw->window != NULL)
+			guit->window->set_url(t->bw->window, u);
+	}
+	if (u != NULL)
+		nsurl_unref(u);
+	return JS_NewBool(cx, gut);
+}
+
+static jsthread *thread_in(const struct browser_window *bw)
+{
+	if (bw == NULL || bw->current_content == NULL || content_get_type(bw->current_content) != CONTENT_HTML)
+		return NULL;
+	return ((html_content *)hlcache_handle_get_content(bw->current_content))->jsthread;
+}
+
+/* Adresse der Seite in `bw`, wie sie dasteht (ohne `#…`) */
+nsurl *ns_js_adresse(const struct browser_window *bw);
+nsurl *ns_js_adresse(const struct browser_window *bw)
+{
+	const jsthread *t = thread_in(bw);
+	return t != NULL && t->adresse != NULL ? t->adresse : hlcache_handle_get_url(bw->current_content);
+}
+
+/* Zurück und Vor der Werkzeugleiste: Hat die Seite in `bw` dafür einen
+ * eigenen Eintrag? Mit `gehen` wechselt sie dorthin; geht das nicht, ist
+ * NetSurfs Verlauf an der Reihe. */
+bool ns_js_verlauf(struct browser_window *bw, int n, bool gehen);
+bool ns_js_verlauf(struct browser_window *bw, int n, bool gehen)
+{
+	jsthread *t = thread_in(bw);
+	bool gut = t != NULL && !t->geschlossen && (n < 0 ? t->zurueck : t->vor) > 0;
+	if (gut && gehen) {
+		JSValue a, r;
+		eintreten(t);
+		a = JS_NewInt32(t->cx, n);
+		r = rufen(t, "__ns_verlauf", 1, &a);
+		gut = JS_ToBool(t->cx, r) > 0;
+		JS_FreeValue(t->cx, r);
+		austreten(t);
+	}
+	return gut;
+}
+
 static JSValue g_gehe_zu(ARGS)
 {
 	jsthread *t = thread_von(cx);
@@ -2313,7 +2675,7 @@ static JSValue g_gehe_zu(ARGS)
 		return JS_EXCEPTION;
 	if (t->bw != NULL && t->htmlc != NULL) {
 		basis = content_get_url(&t->htmlc->base);
-		if (nsurl_join(basis, s, &ziel) == NSERROR_OK) {
+		if (nsurl_join(t->htmlc->base_url ? t->htmlc->base_url : basis, s, &ziel) == NSERROR_OK) {
 			browser_window_navigate(t->bw, ziel, basis, BW_NAVIGATE_HISTORY, NULL, NULL, NULL);
 			nsurl_unref(ziel);
 		}
@@ -2336,6 +2698,8 @@ static const JSCFunctionListEntry grundfunktionen[] = {
 	JS_CFUNC_DEF("text", 1, g_text),
 	JS_CFUNC_DEF("textSetzen", 2, g_text_setzen),
 	JS_CFUNC_DEF("nachbar", 2, g_nachbar),
+	JS_CFUNC_DEF("kinder", 2, g_kinder),
+	JS_CFUNC_DEF("suchen", 4, g_suchen),
 	JS_CFUNC_DEF("baum", 4, g_baum),
 	JS_CFUNC_DEF("klonen", 2, g_klonen),
 	JS_CFUNC_DEF("attr", 2, g_attr),
@@ -2353,8 +2717,9 @@ static const JSCFunctionListEntry grundfunktionen[] = {
 	JS_CFUNC_DEF("protokoll", 2, g_protokoll),
 	JS_CFUNC_DEF("adresse", 0, g_adresse),
 	JS_CFUNC_DEF("geheZu", 1, g_gehe_zu),
+	JS_CFUNC_DEF("adresszeile", 4, g_adresszeile),
 	JS_CFUNC_DEF("aenderungen", 0, g_aenderungen),
-	JS_CFUNC_DEF("abruf", 4, g_abruf),
+	JS_CFUNC_DEF("abruf", 5, g_abruf),
 	JS_CFUNC_DEF("cookie", 0, g_cookie),
 	JS_CFUNC_DEF("cookieSetzen", 1, g_cookie_setzen),
 	JS_CFUNC_DEF("speicherLesen", 0, g_speicher_lesen),
@@ -2376,6 +2741,8 @@ static const JSCFunctionListEntry grundfunktionen[] = {
 	JS_CFUNC_DEF("auswahlNachziehen", 2, g_auswahl_nachziehen),
 	JS_CFUNC_DEF("verlauf", 1, g_verlauf),
 	JS_CFUNC_DEF("verlaufLaenge", 0, g_verlauf_laenge),
+	JS_CFUNC_DEF("dunkel", 0, g_dunkel),
+	JS_CFUNC_DEF("zufall", 0, g_zufall),
 };
 
 /* ------------------------------------------------------------ js.h */
@@ -2406,7 +2773,8 @@ void js_finalise(void)
  * bekommt weniger als vorher, auch das Anlegen einer Laufzeit scheitert
  * nicht an ihr; darüber darf JS so viel nehmen, wie die Seite übrig lässt –
  * bis NS_JS_SPEICHER. 0 = keine Reserve. Gezählt wird je Laufzeit über ihr
- * Opaque (Zeiger auf `belegt` im jsthread bzw. jsheap). */
+ * Opaque (Zeiger auf `belegt` im jsthread bzw. jsheap). Auch NS_JS_SPEICHER
+ * gilt hier statt über JS_SetMemoryLimit: So ist jede Ablehnung bekannt. */
 #ifndef NS_JS_RESERVE
 #define NS_JS_RESERVE 0u
 #endif
@@ -2427,6 +2795,8 @@ void ns_js_reserve_setzen(size_t r)
 static bool js_platz(const size_t *z, size_t n)
 {
 	size_t frei;
+	if (z != NULL && (n > NS_JS_SPEICHER || *z > NS_JS_SPEICHER - n))
+		return false;
 	if (js_reserve == 0)
 		return true;
 	if (z != NULL && *z <= NS_JS_GRUND && n <= NS_JS_GRUND - *z)
@@ -2439,11 +2809,11 @@ static void *js_m(void *o, size_t n)
 {
 	size_t *p;
 	size_t *z = o;
-	if (!js_platz(z, n))
+	p = js_platz(z, n) ? malloc(n + KOPF) : NULL;
+	if (p == NULL) {
+		js_abgelehnt = true;
 		return NULL;
-	p = malloc(n + KOPF);
-	if (p == NULL)
-		return NULL;
+	}
 	p[0] = n;
 	if (z != NULL)
 		*z += n;
@@ -2483,11 +2853,11 @@ static void *js_r(void *o, void *p, size_t n)
 		return NULL;
 	}
 	alt = *(const size_t *)((const char *)p - KOPF);
-	if (n > alt && !js_platz(o, n - alt))
+	q = n <= alt || js_platz(o, n - alt) ? realloc((char *)p - KOPF, n + KOPF) : NULL;
+	if (q == NULL) {
+		js_abgelehnt = true;
 		return NULL;
-	q = realloc((char *)p - KOPF, n + KOPF);
-	if (q == NULL)
-		return NULL;
+	}
 	q[0] = n;
 	if (o != NULL)
 		*(size_t *)o = *(size_t *)o - alt + n;
@@ -2513,7 +2883,6 @@ static JSRuntime *laufzeit_neu(jsheap *h, size_t *zaehler)
 	if (rt == NULL)
 		return NULL;
 	JS_SetRuntimeOpaque(rt, h);
-	JS_SetMemoryLimit(rt, NS_JS_SPEICHER);
 	JS_SetMaxStackSize(rt, NS_JS_STAPEL);
 	JS_SetInterruptHandler(rt, unterbrechen, h);
 	if (JS_NewClass(rt, h->knoten_klasse, &knoten_def) < 0 ||
@@ -2535,7 +2904,6 @@ nserror js_newheap(int timeout, jsheap **heap)
 		return NSERROR_NOMEM;
 	}
 	JS_SetRuntimeOpaque(h->rt, h);
-	JS_SetMemoryLimit(h->rt, NS_JS_SPEICHER);
 	JS_SetMaxStackSize(h->rt, NS_JS_STAPEL);
 	h->timeout_ms = (timeout > 0 ? timeout : 10) * 1000;
 	/* Prüfhaken (PC-Tests): Zeitgrenze in Millisekunden */
@@ -2694,6 +3062,8 @@ void js_destroythread(jsthread *thread)
 	JS_FreeRuntime(thread->rt);
 	thread->rt = NULL;
 	dom_event_listener_unref(thread->hoerer);
+	if (thread->adresse != NULL)
+		nsurl_unref(thread->adresse);
 	free(thread);
 	h->threads--;
 	if (h->weg && h->threads == 0)

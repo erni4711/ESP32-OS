@@ -6,7 +6,7 @@
 # * Doom und Quake je eigenes Programm (kein interner RAM in den anderen);
 #   alle Programme unter 16 MB, otadata ebenfalls (24-Bit-Adressen).
 # * nvs unverändert (Spielstände bleiben beim Umbau erhalten).
-# * daten: FAT mit Verschleißausgleich, 16 MB: Einstellungen, DOOM1.WAD,
+# * daten: FAT mit Verschleissausgleich, 16 MB: Einstellungen, DOOM1.WAD,
 #   Doom-/Quake-Konfiguration, Würfelwelt. Die Quake-PAK (18,7 MB) liegt
 #   auf der SD-Karte (ESP32-OS/quake/pak0.pak).
 nvs,        data, nvs,       0x9000,     0x6000

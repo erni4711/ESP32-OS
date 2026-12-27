@@ -56,6 +56,20 @@ impl Finger {
         std::thread::sleep(Duration::from_millis(150));
     }
 
+    /// Über diese Punkte streichen und liegen bleiben.
+    fn streichen(&mut self, punkte: &[(i32, i32)]) {
+        for &p in punkte {
+            self.g.schritt(self.t, [Some(p), None]);
+            self.t += 20;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn los(&mut self) {
+        self.g.schritt(self.t, [None, None]);
+        self.t += 700;
+    }
+
     /// Von der Taskleiste nach oben wischen.
     fn hoch(&mut self) {
         self.ziehen((330, 345), (330, 240), 7);
@@ -84,7 +98,7 @@ fn aktiv() -> String {
 
 #[test]
 fn uebersicht_waehlt_und_schliesst() {
-    let wurzel = std::env::temp_dir().join("esp32os_z86_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_z86_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\n").unwrap();
@@ -119,6 +133,22 @@ fn uebersicht_waehlt_und_schliesst() {
         assert!((n..8).all(|i| karte_mitte(i).is_none()), "genau {n} Karten");
     };
 
+    // Sie geht schon beim Wischen auf, folgt dem Finger und mit ihm zurück
+    let farben = || sys::foto().2.iter().step_by(97).fold(0u64, |a, &c| a.wrapping_mul(31).wrapping_add(c.into()));
+    let weg_nach_oben: Vec<_> = (0..=6).map(|i| (330, 345 - 12 * i)).collect();
+    f.streichen(&weg_nach_oben);
+    bis(3, || da("@uebersicht"), "Übersicht schon unter dem Finger");
+    std::thread::sleep(Duration::from_millis(500));
+    let halb = farben();
+    f.streichen(&[(330, 265), (330, 255), (330, 245), (330, 235)]);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_ne!(farben(), halb, "die Karten hängen am Finger");
+    let zurueck: Vec<_> = (0..=8).map(|i| (330, 235 + 13 * i)).collect();
+    f.streichen(&zurueck);
+    f.los();
+    bis(3, || !da("@uebersicht"), "zurück auf der Leiste: wieder zu");
+    assert_eq!((aktiv(), offen().len()), (vorn.clone(), 4));
+
     // neben die Karten tippen: alles wie vorher
     auf(&mut f, 4);
     assert_eq!(aktiv(), vorn, "die Übersicht nimmt den Fokus nicht");
@@ -134,6 +164,15 @@ fn uebersicht_waehlt_und_schliesst() {
     f.tippen(24, 336);
     bis(3, || !da("@menu"), "Startmenü zu");
     std::thread::sleep(Duration::from_millis(300));
+
+    // ein Eintrag der Taskleiste holt sein Programm, auch das zuletzt aktive:
+    // Es ginge sonst weg, und ein anderes läge da
+    auf(&mut f, 4);
+    let (x, y) = desktop::leiste::fenster_eintrag_mitte(offen().iter().position(|t| *t == vorn).unwrap());
+    f.tippen(x, y);
+    bis(3, || !da("@uebersicht"), "zu");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(aktiv(), vorn, "geholt statt minimiert");
 
     // Review: am Kreuz angesetzt und seitlich weggezogen schliesst nichts
     auf(&mut f, 4);
@@ -194,7 +233,7 @@ fn uebersicht_waehlt_und_schliesst() {
     {
         use desktop::sperre;
         use std::sync::atomic::Ordering::Relaxed;
-        let modus = sperre::MODUS.swap(sperre::SPERRE_AN, Relaxed);
+        let modus = sperre::MODUS.swap(sperre::SPERRE_AN | sperre::ALWAYS_ON, Relaxed);
         sperre::schoner_meldung(true);
         bis(5, || sperre::GESPERRT.load(Relaxed), "gesperrt");
         sperre::schoner_meldung(false);
@@ -206,6 +245,101 @@ fn uebersicht_waehlt_und_schliesst() {
         assert!(da("rechner") && da("uhr"), "Programme bleiben offen");
         sperre::MODUS.store(modus, Relaxed);
     }
+    auf(&mut f, 2);
+
+    // „Öffnen“ in einer Mitteilung darüber: Das Programm ist gleich zu sehen
+    // und nicht nur seine Karte
+    kern::datei::starten("/sys/@notify", "'Speicher fast voll' -I >info");
+    bis(3, || desktop::ui::knopf_holen("@notify", 2).is_some(), "Mitteilung mit Ziel");
+    std::thread::sleep(Duration::from_millis(500));
+    let (x, y) = desktop::ui::knopf_holen("@notify", 2).unwrap();
+    f.tippen(x, y);
+    bis(5, || sichtbar("info") && !da("@uebersicht"), "Info vorn");
+    kern::liste().iter().filter(|q| q.name == "info").for_each(|q| _ = kern::beende(q.pid));
+    bis(3, || !da("info"), "Info zu");
+    auf(&mut f, 2);
+
+    // Ein Programm mit Ungespeichertem wird weggewischt: Es kommt mit seiner
+    // Warnung nach vorn, statt dass die Karte stumm zurückkehrt
+    f.tippen(320, 5);
+    bis(3, || !da("@uebersicht"), "zu");
+    std::fs::write(wurzel.join("fremd.txt"), "eins").unwrap();
+    kern::datei::starten("/sys/notizen", "/rd/1/fremd.txt");
+    bis(10, || sichtbar("notizen"), "Notizen");
+    std::thread::sleep(Duration::from_millis(600));
+    sys::eingabe::taste(u32::from(b'x') << 8);
+    std::thread::sleep(Duration::from_millis(400));
+    kern::starte_name("umrechner").unwrap();
+    bis(10, || sichtbar("umrechner"), "Umrechner davor");
+    std::thread::sleep(Duration::from_millis(400));
+    auf(&mut f, 4);
+    let (x, y) = karte_mitte(2).unwrap();
+    f.ziehen((x, y), (x, y - 90), 8);
+    bis(4, || !da("@uebersicht"), "Übersicht macht der Warnung Platz");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(da("notizen") && aktiv().starts_with("fremd"), "vorn: {}", aktiv());
+    let (w, h, px) = sys::foto();
+    let bilder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
+    desktop::bild_schreiben(&bilder.join("z_uebersicht_warnt.png"), &spatz::image::encode_png(w, h, &px));
+    for p in ["notizen", "umrechner"] {
+        kern::liste().iter().filter(|q| q.name == p).for_each(|q| _ = kern::beende(q.pid));
+    }
+    bis(3, || !da("notizen") && !da("umrechner"), "beide zu");
+    // Liegt hinter dem geschlossenen Fenster ein offenes Textfeld, kommt die
+    // Tastatur erst, wenn die Übersicht weg ist (sie lag sonst über den Karten)
+    f.tippen(320, 5);
+    bis(3, || !da("@uebersicht"), "zu");
+    kern::starte_name("notizen").unwrap();
+    bis(10, || sichtbar("notizen"), "Notizen");
+    std::thread::sleep(Duration::from_millis(600));
+    f.tippen(400, 200);
+    bis(5, || sichtbar("@tastatur"), "Tastatur");
+    kern::starte_name("umrechner").unwrap();
+    bis(10, || sichtbar("umrechner") && !sichtbar("@tastatur"), "Umrechner davor");
+    std::thread::sleep(Duration::from_millis(400));
+    auf(&mut f, 4);
+    let (x, y) = karte_mitte(3).unwrap();
+    f.ziehen((x, y), (x, y - 90), 8);
+    bis(4, || !da("umrechner"), "Umrechner geschlossen");
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(da("@uebersicht") && !sichtbar("@tastatur"), "Tastatur über der Übersicht");
+    let (x, y) = karte_mitte(2).unwrap();
+    f.tippen(x, y);
+    bis(5, || !da("@uebersicht") && sichtbar("@tastatur"), "mit der Notiz kommt sie");
+    kern::liste().iter().filter(|q| q.name == "notizen").for_each(|q| _ = kern::beende(q.pid));
+    bis(3, || !da("notizen") && !sichtbar("@tastatur"), "Notizen zu");
+    auf(&mut f, 2);
+    // Die Uhr mit laufendem Timer geht beim Wegwischen in die Leiste: Ihre
+    // Karte kommt wieder, und die Übersicht bleibt
+    use desktop::uhr;
+    f.tippen(320, 5);
+    bis(3, || !da("@uebersicht"), "zu");
+    let vorholen = || _ = sys::minimieren(3, kern::liste().iter().find(|p| p.name == "uhr" && !p.endet).unwrap().pid);
+    let knopf = |k: u32| {
+        let ((x, y), l) = (uhr::knopf_mitte(k), kern::vorschau::lage(slot("uhr")).unwrap());
+        (l.0 + 5 + x, l.1 + 48 + y)
+    };
+    vorholen();
+    std::thread::sleep(Duration::from_millis(500));
+    for k in [uhr::K_REITER + 2, uhr::K_T_WAHL + 1, uhr::K_T_START] {
+        let (x, y) = knopf(k);
+        f.tippen(x, y);
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    bis(5, || uhr::timer_stand().is_some_and(|t| t.2), "Timer läuft");
+    auf(&mut f, 2);
+    let (x, y) = karte_mitte(1).unwrap();
+    f.ziehen((x, y), (x, y - 90), 8);
+    let in_leiste = || sys::fenster_liste().iter().any(|f| f.titel == "Clock" && f.minimiert);
+    bis(3, in_leiste, "Uhr in der Leiste");
+    std::thread::sleep(Duration::from_millis(1800));
+    assert!(da("@uebersicht") && uhr::timer_stand().is_some_and(|t| t.2), "bleibt offen, Timer läuft");
+    f.tippen(x, y);
+    bis(3, || !da("@uebersicht") && !in_leiste(), "die Karte ist wieder da und holt sie");
+    std::thread::sleep(Duration::from_millis(500));
+    let (x, y) = knopf(uhr::K_T_ZURUECK);
+    f.tippen(x, y);
+    bis(3, || uhr::timer_stand().is_none_or(|t| !t.2), "Timer zurückgesetzt");
     auf(&mut f, 2);
 
     // alle schliessen: die Übersicht geht mit

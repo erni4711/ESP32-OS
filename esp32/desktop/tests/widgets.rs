@@ -70,6 +70,15 @@ fn knopf(titel: &str, id: u32) -> (i32, i32) {
     })
 }
 
+/// Steht das Symbol `b` irgendwo auf dem Schreibtisch bzw. in der Leiste?
+fn zu_sehen(b: &kolibri::dekoder::Rgba, leiste: bool) -> bool {
+    let (w, h, px) = sys::foto();
+    let gleich = |a: u32, b: u32| [16, 8, 0].iter().all(|s| (a >> s & 255).abs_diff(b >> s & 255) < 10);
+    let (von, bis) = if leiste { (h - 50, h) } else { (0, h - 50) };
+    let (bw, bh) = (b.w as usize, b.h as usize);
+    (von..=bis - bh).any(|y| (0..w - bw).any(|x| b.px.iter().enumerate().filter(|(_, p)| **p >> 24 == 255).all(|(i, p)| gleich(*p, px[(y + i / bw) * w + x + i % bw]))))
+}
+
 fn schliessen(f: &mut Finger, titel: &str) {
     f.tippen(knopf(titel, 1));
     bis(|| !offen(titel), titel);
@@ -174,6 +183,30 @@ fn widgets_per_touch() {
     f.tippen(desktop::shell::widget_mitte(Kachel::Monat).unwrap());
     bis(|| offen("Calendar"), "Kalender offen");
     schliessen(&mut f, "Calendar");
+    // Das Symbol des Kalenders zeigt den heutigen Tag, auf dem Schreibtisch
+    // und in der Leiste, und um Mitternacht den neuen – auch ohne Widgets
+    let _ = desktop::konfig::symbole_setzen(desktop::symbole::KLASSISCH);
+    let an = widgets::AN.swap(0, Relaxed);
+    f.tippen(desktop::shell::symbol_mitte("kalender").unwrap());
+    bis(|| offen("Calendar"), "Kalender offen");
+    std::thread::sleep(Duration::from_millis(400));
+    for w in sys::fenster_liste().iter().filter(|w| w.titel == "Calendar") {
+        sys::minimieren(0, w.slot as u32);
+    }
+    let tag_stellen = |tag, h: i64, s: i64| kern::zeit::unix_setzen(kern::zeit::utc_aus_lokal(kern::zeit::tage_aus_datum(2026, 12, tag) * 86_400 + h * 3600 + s));
+    let ueberall = |was: &str| {
+        for (g, teil) in [(48, "Schreibtisch"), (28, "Leiste")] {
+            bis(|| zu_sehen(&desktop::shell::symbol_eigen(52, g), g == 28), &format!("{was}: {teil}"));
+        }
+    };
+    ueberall("der 20.");
+    tag_stellen(23, 23, 3598);
+    ueberall("der 23.");
+    let davor = desktop::shell::symbol_eigen(52, 48);
+    bis(|| desktop::shell::symbol_eigen(52, 48).px != davor.px, "Mitternacht");
+    ueberall("der 24.");
+    foto("z92_kalendertag");
+    widgets::AN.store(an, Relaxed);
     // nach einem Neustart gilt es weiter
     widgets::AN.store(0, Relaxed);
     desktop::konfig::laden();

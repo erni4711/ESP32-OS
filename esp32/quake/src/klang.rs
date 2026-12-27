@@ -6,7 +6,7 @@ use core::ffi::c_int;
 use pudding_core::audio::{CmdQueue, Klangquelle};
 use std::sync::atomic::{AtomicU32, Ordering::*};
 
-/// Ringgröße in Stereo-Frames (~0,19 s; Quake mischt 0,1 s voraus).
+/// Ringgrösse in Stereo-Frames (~0,19 s; Quake mischt 0,1 s voraus).
 pub const RING: usize = 4096;
 
 struct Ring(core::cell::UnsafeCell<[i16; RING * 2]>);

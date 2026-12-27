@@ -1,4 +1,4 @@
-//! Bildausgabe auf beiden Kernen: Streifen rendern, vergrößern, drehen.
+//! Bildausgabe auf beiden Kernen: Streifen rendern, vergrössern, drehen.
 //!
 //! Das Bild (640×360 oder 320×180, quer) wird in Streifen geteilt
 //! ([`pudding_core::present::Layout`]); Kern 0 rendert die geraden, Kern 1
@@ -7,7 +7,7 @@
 //!
 //! * Farbe und Tiefe für einen Streifen (je 10 KB) – der Tiefenpuffer
 //!   verlässt den internen RAM nie.
-//! * ein Block für die Nearest-Neighbor-Vergrößerung (40 KB); bei „weich“
+//! * ein Block für die Nearest-Neighbor-Vergrösserung (40 KB); bei „weich“
 //!   liegen darin zwei Farbstreifen, die der PPA direkt liest.
 //!
 //! Der interne RAM ist knapp und schnell: Was hier nicht liegt, bleibt dem
@@ -17,16 +17,16 @@
 //! Bildspeicher (PSRAM) schreibt, während der Kern schon den nächsten rendert:
 //!
 //! * **Scharf** (Standard): Die CPU verdoppelt die Pixel in einen Block, der
-//!   PPA dreht ihn und vergrößert bei 320×180 noch einmal ×2 (bilinear auf
+//!   PPA dreht ihn und vergrössert bei 320×180 noch einmal ×2 (bilinear auf
 //!   verdoppelten Pixeln). Das sind 4-mal weniger PPA-Aufträge als ×4 auf der
 //!   CPU; vorher wartete jeder Kern 5–8 ms pro Bild auf freie Puffer.
 //! * Der PPA gibt im Hintergrund aus ([`Pipeline::render_async`]), während
 //!   Kern 0 schon das nächste Bild simuliert; [`Pipeline::finish`] vor dem
 //!   Anzeigen.
-//! * **Weich**: Der PPA vergrößert (bilinear) und dreht den Streifen direkt.
+//! * **Weich**: Der PPA vergrössert (bilinear) und dreht den Streifen direkt.
 
 use crate::board::{LCD_H, LCD_W};
-use crate::display::FB_BYTES;
+use crate::display::{FB_BYTES, FB_COUNT};
 use crate::hw::{alloc_pixels, now_us, spawn_pinned, zeroed};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
@@ -51,7 +51,7 @@ static BUSY: [[AtomicBool; SLOTS]; 2] = [const { [const { AtomicBool::new(false)
 static NEXT_STRIP: AtomicUsize = AtomicUsize::new(0);
 
 /// Wo jeder Kern gerade steht (Fehlersuche, siehe `main.rs`): 0 frei,
-/// 1 rendert, 2 wartet auf PPA-Slot, 3 vergrößert, 4 beauftragt PPA,
+/// 1 rendert, 2 wartet auf PPA-Slot, 3 vergrössert, 4 beauftragt PPA,
 /// 5 wartet auf Auftrag; dazu fertige Streifen.
 pub static STAGE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 pub static STRIPS_DONE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
@@ -73,7 +73,7 @@ pub fn debug_state() -> String {
 
 /// Fehler im PPA-Treiber von ESP-IDF 5.5 (`ppa_core.c`, nicht blockierend):
 /// Ein Auftrag wird eingereiht und versucht dann ohne Warten, die Einheit zu
-/// belegen. Schließt genau dazwischen der Interrupt auf dem anderen Kern den
+/// belegen. Schliesst genau dazwischen der Interrupt auf dem anderen Kern den
 /// vorigen Auftrag ab (Warteschlange war für ihn noch leer), bleibt der neue
 /// liegen, bis irgendein weiterer Auftrag kommt – am Ende eines Bildes kommt
 /// keiner mehr, und alles wartet für immer. Hängt ein Auftrag länger als
@@ -118,7 +118,7 @@ impl StripSource for FrameData {
     }
 }
 
-/// Ein Frame: Renderauflösung, Vergrößerungsart, Drehung, Ziel-Bildspeicher.
+/// Ein Frame: Renderauflösung, Vergrösserungsart, Drehung, Ziel-Bildspeicher.
 #[derive(Clone, Copy)]
 pub struct Frame {
     pub w: usize,
@@ -160,11 +160,11 @@ pub struct Placement {
 struct CoreCtx {
     core: usize,
     scratch: Scratch,
-    /// Farbe des Streifens (scharf: die CPU vergrößert ihn sofort in den
+    /// Farbe des Streifens (scharf: die CPU vergrössert ihn sofort in den
     /// Block, der PPA liest ihn nie).
     color: &'static mut [u16],
     depth: &'static mut [u16],
-    /// Vergrößerter Block für den PPA; weich: vier Farbstreifen, die der PPA
+    /// Vergrösserter Block für den PPA; weich: vier Farbstreifen, die der PPA
     /// direkt liest (mehr Plätze = seltener auf den PPA warten).
     chunk: &'static mut [u16],
     /// Zweiter Block (nur Kern 1, der etwa zwei Drittel der Streifen rendert):
@@ -324,8 +324,8 @@ impl CoreCtx {
         }
     }
 
-    /// PPA-Auftrag: Block `bw`×`bh` aus `src` um `scale` vergrößern, drehen,
-    /// bei (`ox`, `oy`) in den Bildspeicher `fb` schreiben. Kehrt sofort
+    /// PPA-Auftrag: Block `bw`×`bh` aus `src` vergrössern (`scale16`: Breite und
+    /// Höhe des Blocks, in Sechzehnteln), drehen, bei (`ox`, `oy`) in den Bildspeicher `fb` schreiben. Kehrt sofort
     /// zurück; `busy[slot]` wird frei, wenn der PPA fertig ist.
     #[allow(clippy::too_many_arguments)]
     fn submit(
@@ -334,7 +334,7 @@ impl CoreCtx {
         src: &[u16],
         bw: usize,
         bh: usize,
-        scale: f32,
+        scale16: (usize, usize),
         flip: bool,
         fb: *mut u16,
         ox: usize,
@@ -367,8 +367,9 @@ impl CoreCtx {
             } else {
                 sys::ppa_srm_rotation_angle_t_PPA_SRM_ROTATION_ANGLE_90
             };
-            op.scale_x = scale;
-            op.scale_y = scale;
+            // (vor der Drehung: entlang der Quelle)
+            op.scale_x = scale16.0 as f32 / 16.0;
+            op.scale_y = scale16.1 as f32 / 16.0;
             op.mode = sys::ppa_trans_mode_t_PPA_TRANS_MODE_NON_BLOCKING;
             op.user_data = (&self.busy[slot] as *const AtomicBool).cast_mut().cast();
             self.busy[slot].store(true, Ordering::Release);
@@ -454,11 +455,11 @@ impl CoreCtx {
                     _ => (self.chunk, ci),
                 };
                 let src = &blk[j * platz..j * platz + (y1 - y0) * f.w];
-                self.submit(ci, src, f.w, y1 - y0, l.scale16 as f32 / 16.0, f.flip, f.fb, ox, oy);
+                self.submit(ci, src, f.w, y1 - y0, (l.scale16, l.scale16_kurz), f.flip, f.fb, ox, oy);
                 st.output_us += (now_us() - t2) as u32;
                 continue;
             }
-            // Scharf: Streifen einzeln; die CPU vergrößert, der PPA dreht.
+            // Scharf: Streifen einzeln; die CPU vergrössert, der PPA dreht.
             let (y0, y1) = l.strip(u);
             let Some(spalten) = f.noetig(y0, y1) else { continue };
             let n = (y1 - y0) * f.w;
@@ -530,7 +531,7 @@ impl CoreCtx {
                     (Some(b), true) => b,
                     _ => self.chunk,
                 };
-                self.submit(slot, &src[..bw * bh], bw, bh, l.ppa_scale16() as f32 / 16.0, f.flip, f.fb, ox, oy);
+                self.submit(slot, &src[..bw * bh], bw, bh, l.ppa_scale16(), f.flip, f.fb, ox, oy);
                 st.scale_us += (t5 - t4) as u32;
                 st.output_us += ((t4 - t3) + (now_us() - t5)) as u32;
                 r0 = r1;
@@ -560,7 +561,7 @@ fn einheiten(f: &Frame) -> usize {
 pub struct CoreStats {
     /// Streifen rendern (3D + HUD bzw. Testbild).
     pub render_us: u32,
-    /// Scharfes Vergrößern durch die CPU (0 bei „weich“).
+    /// Scharfes Vergrössern durch die CPU (0 bei „weich“).
     pub scale_us: u32,
     /// PPA beauftragen (inkl. Cache-Abgleich) und auf ihn warten.
     pub output_us: u32,
@@ -586,7 +587,7 @@ impl FrameStats {
         self.cores.iter().map(|c| c.render_us).max().unwrap_or(0) as f32 / 1000.0
     }
 
-    /// Längste Vergrößerungszeit der beiden Kerne in ms.
+    /// Längste Vergrösserungszeit der beiden Kerne in ms.
     pub fn scale_ms(&self) -> f32 {
         self.cores.iter().map(|c| c.scale_us).max().unwrap_or(0) as f32 / 1000.0
     }
@@ -616,6 +617,40 @@ fn run_claim_erased<S: StripSource>(src: *const (), ctx: &mut CoreCtx, f: &Frame
     ctx.run_claim(src, f)
 }
 
+/// Anzeigen und Schrift eines Bilds, siehe [`Pipeline::anzeigen`].
+struct Anzeigen<'a> {
+    bild: &'a FrameData,
+    /// Auch die Balken neben der Szene zeichnen.
+    balken: bool,
+}
+
+/// Zeilen des Bildspeichers je Stück: ganze Cachezeilen, damit sich die Kerne
+/// nicht in die Quere kommen.
+const STUECK: usize = 32;
+
+fn anzeigen_erased(src: *const (), _ctx: &mut CoreCtx, f: &Frame) -> CoreStats {
+    // SAFETY: `src` stammt aus `&Anzeigen` in `Pipeline::anzeigen`, das wartet.
+    let a = unsafe { &*(src as *const Anzeigen<'_>) };
+    let start = now_us();
+    loop {
+        let y0 = NEXT_STRIP.fetch_add(1, Ordering::Relaxed) * STUECK;
+        if y0 >= LCD_H {
+            break;
+        }
+        let n = STUECK.min(LCD_H - y0);
+        // SAFETY: `fb` ist ein ganzer Bildspeicher, der gerade nicht angezeigt
+        // wird; der PPA ist fertig, und jedes Stück holt sich nur ein Kern.
+        let px = unsafe { core::slice::from_raw_parts_mut(f.fb.add(y0 * LCD_W), n * LCD_W) };
+        if a.bild.nativ().scharf(px, LCD_W, LCD_H, y0, f.flip, a.balken) {
+            // Nur was berührt ist, steht im Cache: Gleich hinausschreiben
+            // (beide Kerne) statt beim Umschalten das ganze Bild abzusuchen.
+            // SAFETY: ganze Cachezeilen (siehe `STUECK`) des Bildspeichers.
+            unsafe { sys::esp_cache_msync(px.as_mut_ptr().cast(), core::mem::size_of_val(px), (crate::hw::CACHE_MSYNC_DIR_C2M | crate::hw::CACHE_MSYNC_UNALIGNED) as _) };
+        }
+    }
+    CoreStats { total_us: (now_us() - start) as u32, ..CoreStats::default() }
+}
+
 /// Ein mit [`Pipeline::start`] begonnener Frame.
 struct Active {
     job: Job,
@@ -630,6 +665,13 @@ pub struct Pipeline {
     /// Pufferlage beider Kerne (Kern 1 meldet sich nach dem ersten Frame).
     pub placement: [Placement; 2],
     active: Option<Active>,
+    /// Das zuletzt mit [`Pipeline::join`] beendete Bild.
+    letztes: Option<Frame>,
+    /// Was in den Balken jedes Bildspeichers steht (siehe
+    /// [`pudding_core::nativ::Nativ::balken_kennung`]).
+    balken: [(*mut u16, u32); FB_COUNT],
+    /// Vom letzten Bild steht nichts mehr nur im Cache.
+    sauber: bool,
 }
 
 impl Pipeline {
@@ -655,7 +697,7 @@ impl Pipeline {
             }
         });
         let placement = [local.placement, Placement::default()];
-        Ok(Self { local, jobs, done, placement, active: None })
+        Ok(Self { local, jobs, done, placement, active: None, letztes: None, balken: [(core::ptr::null_mut(), 0); FB_COUNT], sauber: false })
     }
 
     /// Rendert den Frame auf beiden Kernen und gibt ihn über den PPA in den
@@ -714,6 +756,7 @@ impl Pipeline {
         let Some(a) = self.active.take() else {
             return FrameStats::default();
         };
+        self.letztes = Some(a.job.frame);
         let c0 = (a.job.run)(a.job.src, &mut self.local, &a.job.frame);
         let c1 = match self.done.recv() {
             Ok((p, c1)) => {
@@ -733,5 +776,43 @@ impl Pipeline {
             self.local.wait_flag(flag);
         }
         (now_us() - start) as u32
+    }
+
+    /// Anzeigen und Schrift von `bild` – dem Bild, das [`Pipeline::join`]
+    /// beendet hat – in Displaypunkten darüber zeichnen, auf beiden Kernen.
+    /// Erst nach [`Pipeline::finish`]: Jeder PPA-Auftrag verwirft vorher den
+    /// Cache über den ganzen Bildspeicher, noch nicht zurückgeschriebene
+    /// Punkte der CPU gingen verloren. Was gezeichnet ist, steht danach im
+    /// Speicher ([`Pipeline::sauber`]). Liefert die Zeit in µs.
+    pub fn anzeigen(&mut self, bild: &FrameData) -> u32 {
+        self.sauber = false;
+        let Some(frame) = self.letztes.take().filter(|_| bild.nativ().an()) else { return 0 };
+        let start = now_us();
+        // Balken: Der PPA schreibt dort nie; steht in diesem Bildspeicher
+        // schon dasselbe, bleibt es stehen.
+        let kennung = bild.nativ().balken_kennung() ^ u32::from(frame.flip) << 31;
+        let platz = self.balken.iter().position(|b| b.0 == frame.fb).or_else(|| self.balken.iter().position(|b| b.0.is_null()));
+        let neu = platz.is_none_or(|i| self.balken[i] != (frame.fb, kennung));
+        if let Some(i) = platz {
+            self.balken[i] = (frame.fb, kennung);
+        }
+        let a = Anzeigen { bild, balken: neu };
+        let src: *const () = (&raw const a).cast();
+        NEXT_STRIP.store(0, Ordering::Relaxed);
+        let beide = self.jobs.send(Job { src, run: anzeigen_erased, frame }).is_ok();
+        anzeigen_erased(src, &mut self.local, &frame);
+        // `a` und `bild` müssen leben, bis auch Kern 1 fertig ist
+        if beide && let Ok((p, _)) = self.done.recv() {
+            self.placement[1] = p;
+        }
+        // (die Szene selbst schreibt der PPA am Cache vorbei, die CPU nicht)
+        self.sauber = !frame.cpu;
+        (now_us() - start) as u32
+    }
+
+    /// Steht das Bild nach [`Pipeline::anzeigen`] ganz im Speicher? Dann
+    /// genügt [`crate::display::Display::present_sauber`].
+    pub fn sauber(&self) -> bool {
+        self.sauber
     }
 }

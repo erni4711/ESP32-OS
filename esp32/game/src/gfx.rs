@@ -16,7 +16,7 @@ use spatz::render::font::{ADVANCE, GLYPH_H, glyph};
 /// Logische Auflösung (Layout von Menüs und HUD), 16:9.
 pub const W: usize = 320;
 pub const H: usize = 180;
-/// Größte logische Breite für breite Displays (448×180 ≈ 22,4:9).
+/// Grösste logische Breite für breite Displays (448×180 ≈ 22,4:9).
 pub const MAX_LOGICAL_W: usize = 448;
 
 static LOGICAL_W: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(W);
@@ -33,7 +33,7 @@ pub fn set_logical_w(w: usize) {
     LOGICAL_W.store(w.clamp(W, MAX_LOGICAL_W) & !1, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// Größte logische Höhe für Displays schmaler als 16:9 (320×256 = 5:4).
+/// Grösste logische Höhe für Displays schmaler als 16:9 (320×256 = 5:4).
 pub const MAX_LOGICAL_H: usize = 256;
 
 static LOGICAL_H: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(H);
@@ -49,9 +49,9 @@ pub fn logical_h() -> usize {
 pub fn set_logical_h(h: usize) {
     LOGICAL_H.store(h.clamp(H, MAX_LOGICAL_H) & !1, core::sync::atomic::Ordering::Relaxed);
 }
-/// Größter Faktor zwischen Render- und logischer Auflösung.
+/// Grösster Faktor zwischen Render- und logischer Auflösung.
 pub const MAX_SCALE: usize = 2;
-/// Größte Renderauflösung (640×360).
+/// Grösste Renderauflösung (640×360).
 pub const MAX_W: usize = W * MAX_SCALE;
 pub const MAX_H: usize = H * MAX_SCALE;
 
@@ -145,7 +145,7 @@ pub struct Canvas<'a> {
     stride: usize,
     /// Erste physische Zeile, die in `px` liegt.
     row0: i32,
-    /// Zeichenbereich (physische Zeilen) – alles außerhalb bleibt unberührt.
+    /// Zeichenbereich (physische Zeilen) – alles ausserhalb bleibt unberührt.
     y_min: i32,
     y_max: i32,
 }
@@ -158,7 +158,7 @@ impl<'a> Canvas<'a> {
     }
 
     /// Zeichnet nichts, sondern zeichnet die Befehle für ein Bild der
-    /// physischen Größe `pw`×`ph` mit Faktor `s` in `ov` auf.
+    /// physischen Grösse `pw`×`ph` mit Faktor `s` in `ov` auf.
     pub fn recorder(ov: &'a mut Overlay, pw: usize, ph: usize, s: usize) -> Self {
         let s = s.max(1);
         Self {
@@ -202,7 +202,7 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Streifen eines Bildes der physischen Größe `pw`×`ph` mit Faktor `s`:
+    /// Streifen eines Bildes der physischen Grösse `pw`×`ph` mit Faktor `s`:
     /// `px` enthält die Zeilen ab `row0`.
     pub fn scaled(px: &'a mut [u16], pw: usize, ph: usize, s: usize, row0: usize) -> Self {
         let rows = (px.len() / pw.max(1)).min(ph.saturating_sub(row0));
@@ -243,7 +243,6 @@ impl<'a> Canvas<'a> {
     }
 
     /// Rechteck füllen.
-    #[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1.pudding"))]
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: u16) {
         if self.record(y, y + h, Op::Fill { x, y, w, h, c }) {
             return;
@@ -354,6 +353,32 @@ impl<'a> Canvas<'a> {
         });
     }
 
+    /// Tafel: Rechteck mit runden Ecken (Radius `r`), Farbe `c` mit Anteil
+    /// `t` (0..=32), Kanten geglättet.
+    pub fn tafel(&mut self, x: i32, y: i32, w: i32, h: i32, r: f32, c: u16, t: u32) {
+        self.rund(x as f32, y as f32, w as f32, h as f32, r, 0.0, c, t);
+    }
+
+    /// Linie am Rand einer Tafel, `dicke` Einheiten breit.
+    pub fn tafel_rand(&mut self, x: i32, y: i32, w: i32, h: i32, r: f32, dicke: f32, c: u16, t: u32) {
+        self.rund(x as f32, y as f32, w as f32, h as f32, r, dicke, c, t);
+    }
+
+    fn rund(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, dicke: f32, c: u16, t: u32) {
+        if t == 0 || w <= 0.0 || h <= 0.0 || self.record_disc(y + h * 0.5, h * 0.5, Op::Rund { x, y, w, h, r, dicke, c, t }) {
+            return;
+        }
+        let s = self.s as f32;
+        let (von, bis) = (self.y_min, self.y_max);
+        let o = (von - self.row0).max(0) as usize * self.stride;
+        let e = (bis - self.row0).max(0) as usize * self.stride;
+        if o >= e {
+            return;
+        }
+        let mut f = crate::nativ::Flaeche::streifen(&mut self.px[o..e], self.stride, von as usize, 1.0);
+        f.rund([x * s, y * s, (x + w) * s, (y + h) * s], r * s, dicke * s, c, t.min(32));
+    }
+
     /// Rahmen.
     pub fn frame(&mut self, x: i32, y: i32, w: i32, h: i32, c: u16) {
         self.fill_rect(x, y, w, 1, c);
@@ -444,9 +469,8 @@ impl<'a> Canvas<'a> {
         self.fill_rect(x, y, 1, 1, c);
     }
 
-    #[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1.pudding"))]
     fn glyph5x7(&mut self, rows: &[u8; 7], gx: i32, gy: i32, c: u16, sc: i32) {
-        // Ganze Glyphe außerhalb des Bandes → nichts zu tun.
+        // Ganze Glyphe ausserhalb des Bandes → nichts zu tun.
         if gy * self.s >= self.y_max || (gy + GLYPH_H * sc) * self.s <= self.y_min {
             return;
         }
@@ -469,8 +493,7 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Text im 5×7-Zeichensatz (Großbuchstaben, Umlaute, Ziffern, Zeichen).
-    #[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1.pudding"))]
+    /// Text im 5×7-Zeichensatz (Grossbuchstaben, Umlaute, Ziffern, Zeichen).
     pub fn text(&mut self, x: i32, y: i32, s: &str, c: u16, scale: i32) {
         let sc = scale.max(1);
         if let Some(r) = self.rec.as_deref_mut() {
@@ -490,7 +513,7 @@ impl<'a> Canvas<'a> {
                 _ => None,
             };
             if let Some(b) = base {
-                // Umlaut: großer Grundbuchstabe, Punkte darüber (nicht verkleinert).
+                // Umlaut: grosser Grundbuchstabe, Punkte darüber (nicht verkleinert).
                 self.glyph5x7(&glyph(b), cx, y, c, sc);
                 self.fill_rect(cx + sc, y - 2 * sc, sc, sc, c);
                 self.fill_rect(cx + 3 * sc, y - 2 * sc, sc, sc, c);
@@ -515,7 +538,6 @@ impl<'a> Canvas<'a> {
     }
 
     /// Winzige 3×5-Schrift (für die FPS-Anzeige).
-    #[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1.pudding"))]
     pub fn tiny(&mut self, x: i32, y: i32, s: &str, c: u16) {
         if let Some(r) = self.rec.as_deref_mut() {
             let at = r.text.len() as u32;
@@ -572,6 +594,8 @@ enum Op {
     Tiny { x: i32, y: i32, at: u32, len: u32, c: u16 },
     /// Vieleck: Ecken `pts[at..at + len]` in [`Overlay`], Anteil `t`.
     Poly { at: u32, len: u32, c: u16, t: u32 },
+    /// Tafel (`dicke` 0) bzw. ihre Randlinie.
+    Rund { x: f32, y: f32, w: f32, h: f32, r: f32, dicke: f32, c: u16, t: u32 },
 }
 
 /// Befehl mit den physischen Zeilen `[y0, y1)`, die er höchstens berührt.
@@ -652,14 +676,36 @@ impl Overlay {
                 Op::Text { x, y, at, len, c, scale } => Op::Text { x, y, at, len, c: m(c), scale },
                 Op::Tiny { x, y, at, len, c } => Op::Tiny { x, y, at, len, c: m(c) },
                 Op::Poly { at, len, c, t } => Op::Poly { at, len, c: m(c), t },
+                Op::Rund { x, y, w, h, r, dicke, c, t } => Op::Rund { x, y, w, h, r, dicke, c: m(c), t },
             };
         }
         self.ops.remove(k);
         Some((c, t))
     }
 
+    /// Alle Befehle als Formen mit Farbe und Anteil (0..=32), in Einheiten der
+    /// Anzeigen – für die Ausgabe in den Punkten des Displays.
+    pub fn formen(&self) -> impl Iterator<Item = (crate::nativ::Form<'_>, u16, u32)> {
+        use crate::nativ::{Form, Satz};
+        let kasten = |x: i32, y: i32, w: i32, h: i32| Form::Rund(x as f32, y as f32, w as f32, h as f32, 0.0, 0.0);
+        let text = |x, y, at: u32, len: u32, satz, faktor: i32| Form::Text { x, y, text: &self.text[at as usize..(at + len) as usize], satz, faktor };
+        self.ops.iter().map(move |r| match r.op {
+            Op::Fill { x, y, w, h, c } => (kasten(x, y, w, h), c, 32),
+            Op::Blend { x, y, w, h, c } => (kasten(x, y, w, h), c, 16),
+            Op::Darken { x, y, w, h } => (kasten(x, y, w, h), 0, 16),
+            Op::Tint { x, y, w, h, c, t } => (kasten(x, y, w, h), c, t),
+            Op::BlendDisc { cx, cy, r, c } => (Form::Scheibe(cx, cy, r, 0.0), c, 16),
+            Op::Ring { cx, cy, r, thick, c } => (Form::Scheibe(cx, cy, r, (r - thick).max(0.0)), c, 32),
+            Op::MixDisc { cx, cy, r, c, t } => (Form::Scheibe(cx, cy, r, 0.0), c, t),
+            Op::MixRing { cx, cy, r, thick, c, t } => (Form::Scheibe(cx, cy, r, (r - thick).max(0.0)), c, t),
+            Op::Text { x, y, at, len, c, scale } => (text(x, y, at, len, Satz::Gross, scale.max(1)), c, 32),
+            Op::Tiny { x, y, at, len, c } => (text(x, y, at, len, Satz::Winzig, 1), c, 32),
+            Op::Poly { at, len, c, t } => (Form::Vieleck(&self.pts[at as usize..(at + len) as usize]), c, t),
+            Op::Rund { x, y, w, h, r, dicke, c, t } => (Form::Rund(x, y, w, h, r, dicke), c, t),
+        })
+    }
+
     /// Spielt alle Befehle ab, die die Zeilen von `c` berühren.
-    #[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1.pudding"))]
     #[inline(never)]
     pub fn replay(&self, c: &mut Canvas) {
         for r in &self.ops {
@@ -680,6 +726,7 @@ impl Overlay {
                 }
                 Op::Tiny { x, y, at, len, c: col } => c.tiny(x, y, &self.text[at as usize..(at + len) as usize], col),
                 Op::Poly { at, len, c: col, t } => c.mix_poly(&self.pts[at as usize..(at + len) as usize], col, t),
+                Op::Rund { x, y, w, h, r, dicke, c: col, t } => c.rund(x, y, w, h, r, dicke, col, t),
             }
         }
     }
@@ -698,7 +745,7 @@ pub fn tiny_width(s: &str) -> i32 {
 }
 
 /// 3×5-Glyphen (Bit 2 = linke Spalte).
-fn tiny_glyph(c: char) -> [u8; 5] {
+pub(crate) fn tiny_glyph(c: char) -> [u8; 5] {
     match c.to_ascii_uppercase() {
         '0' => [7, 5, 5, 5, 7],
         '1' => [2, 6, 2, 2, 7],
@@ -853,7 +900,7 @@ mod tests {
         c.fill_poly(&[(10.0, 10.0), (30.0, 10.0), (10.0, 30.0)], 7);
         assert_eq!(px[12 * 40 + 12], 7, "innen");
         assert_eq!(px[11 * 40 + 20], 7, "oben innen");
-        assert_eq!(px[28 * 40 + 28], 0, "außerhalb der Schräge");
+        assert_eq!(px[28 * 40 + 28], 0, "ausserhalb der Schräge");
         assert_eq!(px[9 * 40 + 15], 0, "über dem Dreieck");
         assert_eq!(px[20 * 40 + 9], 0, "links daneben");
     }

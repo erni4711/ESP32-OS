@@ -1,6 +1,6 @@
 //! Ausgabe auf das hochkant eingebaute Panel (720×1280): Aufteilung des
-//! Bildes in Streifen, Lage jedes Blocks nach Vergrößern und Drehen durch den
-//! PPA des ESP32-P4, Nearest-Neighbor-Vergrößerung und ein Rechenmodell des
+//! Bildes in Streifen, Lage jedes Blocks nach Vergrössern und Drehen durch den
+//! PPA des ESP32-P4, Nearest-Neighbor-Vergrösserung und ein Rechenmodell des
 //! PPA für Tests am PC.
 //!
 //! Ablauf pro Streifen (siehe Firmware, `pipeline.rs`):
@@ -9,14 +9,14 @@
 //!   [`STRIP_PX`] Pixel); der Tiefenpuffer verlässt ihn nie.
 //! * **Scharf (Nearest-Neighbor):** Die CPU vergrößert die Pixel blockweise
 //!   ([`upscale_nearest`], je [`CHUNK_PX`] Pixel, ebenfalls intern); der PPA
-//!   dreht den Block und vergrößert bei 320×180 noch einmal ×2 (bilinear auf
+//!   dreht den Block und vergrössert bei 320×180 noch einmal ×2 (bilinear auf
 //!   schon verdoppelten Pixeln – bleibt fast scharf, siehe [`Layout::cpu_scale`]).
-//! * **Weich (bilinear):** Der PPA vergrößert und dreht den Streifen direkt.
+//! * **Weich (bilinear):** Der PPA vergrössert und dreht den Streifen direkt.
 
 /// Pixel eines Render-Streifens (Farbe bzw. Tiefe, je 2 Byte = 20 KB):
 /// 16 Zeilen bei 640, 32 Zeilen bei 320 Pixeln Breite.
 pub const STRIP_PX: usize = 640 * 8;
-/// Pixel eines vergrößerten Blocks (40 KB): 1280×16 Panelpixel, also
+/// Pixel eines vergrösserten Blocks (40 KB): 1280×16 Panelpixel, also
 /// 8 Quellzeilen bei Faktor 2 bzw. 4 bei Faktor 4.
 pub const CHUNK_PX: usize = 1280 * 16;
 
@@ -29,6 +29,9 @@ pub struct Layout {
     /// Scale factor in sixteenths, the PPA's resolution (32 = ×2 for 640×360
     /// on 720×1280, 20 = ×1.25 on 480×800).
     pub scale16: usize,
+    /// The same for the lines (along `panel_w`). Differs by a few percent
+    /// where only that fills the panel (512×320 on 480×800: 25 and 24).
+    pub scale16_kurz: usize,
     /// Panel (hochkant), z. B. 480×800.
     pub panel_w: usize,
     pub panel_h: usize,
@@ -42,8 +45,12 @@ impl Layout {
     /// as a whole number of panel lines, or there would be gaps between them.
     pub fn new(w: usize, h: usize, panel_w: usize, panel_h: usize, flip: bool) -> Self {
         let scale16 = (panel_h * 16 / w.max(1)).min(panel_w * 16 / h.max(1));
-        let l = Self { w, h, scale16, panel_w, panel_h, flip };
-        let ganz = |rows: usize| (rows * scale16).is_multiple_of(16);
+        // Exactly filled with two nearly equal factors? Then without bars.
+        let (lang, kurz) = (panel_h * 16 / w.max(1), panel_w * 16 / h.max(1));
+        let voll = lang * w == panel_h * 16 && kurz * h == panel_w * 16 && lang.abs_diff(kurz) * 20 <= lang;
+        let (scale16, scale16_kurz) = if voll { (lang, kurz) } else { (scale16, scale16) };
+        let l = Self { w, h, scale16, scale16_kurz, panel_w, panel_h, flip };
+        let ganz = |rows: usize| (rows * scale16_kurz).is_multiple_of(16);
         let letzter = |step: usize| if h % step == 0 { step } else { h % step };
         assert!(
             (w * scale16).is_multiple_of(16)
@@ -58,6 +65,11 @@ impl Layout {
         n * self.scale16 / 16
     }
 
+    /// `n` source lines in panel lines.
+    pub fn scaled_kurz(&self, n: usize) -> usize {
+        n * self.scale16_kurz / 16
+    }
+
     /// Left/right bar with the panel in landscape (along `panel_h`).
     pub fn margin_long(&self) -> usize {
         (self.panel_h - self.scaled(self.w)) / 2
@@ -65,12 +77,15 @@ impl Layout {
 
     /// Top/bottom bar with the panel in landscape (along `panel_w`).
     pub fn margin_short(&self) -> usize {
-        (self.panel_w - self.scaled(self.h)) / 2
+        (self.panel_w - self.scaled_kurz(self.h)) / 2
     }
 
     /// Zeilen pro Render-Streifen.
     pub fn strip_rows(&self) -> usize {
-        (STRIP_PX / self.w).clamp(1, self.h)
+        // as many as fit, but only whole panel lines
+        let r = (STRIP_PX / self.w).max(1);
+        let schritt = (1..=16).find(|s| (s * self.scale16_kurz).is_multiple_of(16)).unwrap_or(1);
+        (r / schritt * schritt).max(schritt).min(self.h)
     }
 
     /// Anzahl der Streifen.
@@ -85,29 +100,33 @@ impl Layout {
         (y0, (y0 + r).min(self.h))
     }
 
-    /// Sharp upscaling by the CPU; native-size output needs no enlargement.
+    /// Sharp upscaling by the CPU (nearest neighbour): ×2. The PPA does the
+    /// rest (bilinear; on doubled pixels it stays nearly sharp, even when it
+    /// scales down again as for ×1.25). An odd factor (512 → 800: 25/16)
+    /// cannot be halved, the PPA then does all of it.
     pub fn cpu_scale(&self) -> usize {
-        if self.scale16 == 16 { 1 } else { 2 }
+        if (self.scale16 | self.scale16_kurz).is_multiple_of(2) { 2 } else { 1 }
     }
 
-    /// The remaining factor (sixteenths) the PPA applies to each block.
-    pub fn ppa_scale16(&self) -> usize {
-        self.scale16 / self.cpu_scale()
+    /// The remaining factors (sixteenths; along the picture's width and
+    /// height) the PPA applies to each block.
+    pub fn ppa_scale16(&self) -> (usize, usize) {
+        (self.scale16 / self.cpu_scale(), self.scale16_kurz / self.cpu_scale())
     }
 
-    /// Quellzeilen pro vergrößertem Block (Nearest-Neighbor um [`Layout::cpu_scale`]).
+    /// Quellzeilen pro vergrössertem Block (Nearest-Neighbor um [`Layout::cpu_scale`]).
     pub fn chunk_rows(&self) -> usize {
         let c = self.cpu_scale();
         (CHUNK_PX / (self.w * c * c)).max(1)
     }
 
-    /// Stelle (x, y) im Panel, an die der PPA den (vergrößerten, gedrehten)
+    /// Stelle (x, y) im Panel, an die der PPA den (vergrösserten, gedrehten)
     /// Block der Quellzeilen `[y0, y1)` schreibt. 90° gegen den
     /// Uhrzeigersinn: quer (X, Y) → hochkant (Y, Breite−1−X); 270°:
     /// (Höhe−1−Y, X).
     pub fn block_offset(&self, y0: usize, y1: usize) -> (usize, usize) {
         let (long, short) = (self.margin_long(), self.margin_short());
-        if self.flip { (self.panel_w - short - self.scaled(y1), long) } else { (short + self.scaled(y0), long) }
+        if self.flip { (self.panel_w - short - self.scaled_kurz(y1), long) } else { (short + self.scaled_kurz(y0), long) }
     }
 }
 
@@ -180,7 +199,6 @@ impl Geaendert {
 /// # Safety
 /// `fb` zeigt auf panel_w × 2w Pixel, 4-Byte-ausgerichtet; 2·(y0+rows) ≤
 /// panel_w; `src` hat mindestens w·rows Pixel.
-#[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1.pudding"))]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn drehen_verdoppelt(src: &[u16], w: usize, rows: usize, spalten: (usize, usize), fb: *mut u16, y0: usize, panel_w: usize, flip: bool) {
@@ -237,7 +255,6 @@ fn kante(a: u32, b: u32) -> u32 {
 ///
 /// # Safety
 /// Wie [`drehen_verdoppelt`]; `y0 + rows` Zeilen liegen im Bild.
-#[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1.pudding"))]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn drehen_verdoppelt_glatt(bild: &[u16], w: usize, rows: usize, spalten: (usize, usize), fb: *mut u16, y0: usize, panel_w: usize, flip: bool) {
@@ -348,7 +365,6 @@ pub unsafe fn drehen_verdoppelt_glatt(bild: &[u16], w: usize, rows: usize, spalt
 /// # Safety
 /// `fb` zeigt auf `l.panel_w` × `l.panel_h` Pixel; `src` hat mindestens
 /// `l.w`·`rows` Pixel; `y0 + rows` ≤ `l.h`.
-#[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1.pudding"))]
 #[inline(never)]
 pub unsafe fn drehen_skaliert(src: &[u16], rows: usize, spalten: (usize, usize), fb: *mut u16, y0: usize, l: &Layout, glatt: bool) {
     let w = l.w;
@@ -411,7 +427,6 @@ fn fuenf_aus_vier(q: [u32; 4]) -> [u32; 5] {
 ///
 /// # Safety
 /// `ziel` hat Platz für den Block (rows · 5/4 breit, w · 5/4 hoch).
-#[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1.pudding"))]
 #[inline(never)]
 unsafe fn drehen_fuenfviertel(src: &[u16], rows: usize, gruppen: (usize, usize), ziel: *mut u16, zeile: usize, w: usize, flip: bool) {
     let (bb, bh) = (w / 4 * 5, rows / 4 * 5);
@@ -451,9 +466,8 @@ unsafe fn drehen_fuenfviertel(src: &[u16], rows: usize, gruppen: (usize, usize),
     }
 }
 
-/// Nearest-Neighbor-Vergrößerung um den ganzzahligen Faktor `s`: `rows`
+/// Nearest-Neighbor-Vergrösserung um den ganzzahligen Faktor `s`: `rows`
 /// Zeilen zu je `w` Pixeln aus `src` → `dst` mit (w·s)×(rows·s) Pixeln.
-#[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1.pudding"))]
 #[inline(never)]
 pub fn upscale_nearest(src: &[u16], w: usize, rows: usize, s: usize, dst: &mut [u16]) {
     let ow = w * s;
@@ -560,13 +574,13 @@ pub fn ppa_model(
     }
 }
 
-/// Gleichmäßiger Spieltakt bei VSync.
+/// Gleichmässiger Spieltakt bei VSync.
 ///
 /// Statt der gemessenen CPU-Zeit (die je nach Renderdauer um einige ms
 /// schwankt) rückt die Spielzeit pro angezeigtem Bild um genau die Zahl der
 /// Bildwechsel des Panels seit dem vorigen Bild × Bilddauer vor. Bei stabiler
 /// Bildrate ist das jedes Mal exakt eine Bilddauer – die Bewegung wirkt
-/// gleichmäßig. Fällt ein Bild aus (Rendern länger als eine Bilddauer), rückt
+/// gleichmässig. Fällt ein Bild aus (Rendern länger als eine Bilddauer), rückt
 /// das nächste um zwei Bilddauern vor, die Spielgeschwindigkeit bleibt also
 /// richtig. Die Bilddauer wird laufend aus Zähler und Uhr nachgemessen.
 #[derive(Clone, Debug)]
@@ -1063,7 +1077,7 @@ mod tests {
                 assert_eq!(next, h);
                 assert!(cols.iter().all(|&c| c), "Panel lückenlos");
                 assert!(w * l.cpu_scale() * l.chunk_rows() * l.cpu_scale() <= CHUNK_PX);
-                assert_eq!(l.cpu_scale() * l.ppa_scale16(), l.scale16);
+                assert_eq!(l.cpu_scale() * l.ppa_scale16().0, l.scale16);
             }
         }
     }
@@ -1085,7 +1099,7 @@ mod tests {
                         let (ox, oy) = l.block_offset(r0, r1);
                         assert_eq!(oy, 0);
                         // how the PPA computes the block height
-                        let out = (r1 - r0) * l.cpu_scale() * l.ppa_scale16() / 16;
+                        let out = (r1 - r0) * l.cpu_scale() * l.ppa_scale16().1 / 16;
                         cols[ox..ox + out].iter_mut().for_each(|c| *c += 1);
                         r0 = r1;
                     }
@@ -1117,7 +1131,7 @@ mod tests {
     fn lcd_x_native_frame_covers_the_panel_without_scaling() {
         for flip in [false, true] {
             let l = Layout::new(1280, 800, 800, 1280, flip);
-            assert_eq!((l.scale16, l.cpu_scale(), l.ppa_scale16()), (16, 1, 16));
+            assert_eq!((l.scale16, l.cpu_scale(), l.ppa_scale16()), (16, 2, (8, 8)));
             assert_eq!((l.margin_long(), l.margin_short()), (0, 0));
             let mut covered = vec![false; 800];
             for k in 0..l.strips() {
@@ -1143,7 +1157,7 @@ mod tests {
             for k in 0..l.strips() {
                 let (y0, y1) = l.strip(k);
                 // SAFETY: out covers the entire panel and src covers the strip.
-                unsafe { super::drehen_skaliert(&src[y0 * w..y1 * w], y1 - y0, out.as_mut_ptr(), y0, &l) };
+                unsafe { super::drehen_skaliert(&src[y0 * w..y1 * w], y1 - y0, (0, w), out.as_mut_ptr(), y0, &l, false) };
             }
             for y in 0..h {
                 for x in 0..w {

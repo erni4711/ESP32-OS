@@ -127,6 +127,16 @@ fn desktop_anordnen_per_touch() {
     f.halten(desktop::shell::symbol_mitte("info").unwrap(), 700);
     std::thread::sleep(Duration::from_millis(300));
     foto("z55_kontextmenue");
+    // ein Tipp auf den Startknopf schliesst es: Es läge sonst über dem
+    // Startmenü
+    let menues = || kern::fenster::mit_welt(|w| w.slots.iter().flatten().filter(|f| f.klappe && f.fenster.is_some()).map(|f| f.name.clone()).collect::<Vec<_>>());
+    assert_eq!(menues(), ["@icon"]);
+    f.tippen((24, 340));
+    bis(|| menues() == ["@menu"], "nur noch das Startmenü");
+    f.tippen((24, 340));
+    bis(|| menues().is_empty(), "Startmenü zu");
+    f.halten(desktop::shell::symbol_mitte("info").unwrap(), 700);
+    std::thread::sleep(Duration::from_millis(300));
     f.tippen(menue_eintrag(1));
     bis(|| desktop::shell::ORDNEN.load(Relaxed), "Modus Anordnen");
     foto("z55_anordnen");
@@ -161,6 +171,20 @@ fn desktop_anordnen_per_touch() {
     f.ziehen((X0 + ZW + 20, zelle(0, 3).1), (X0 + 5 * ZW + 20, zelle(0, 3).1));
     assert_eq!(desktop::shell::widget_mitte(Kachel::Uhr), Some((X0 + 5 * ZW, zelle(0, 3).1)), "rechter Rand: Spalten 4–5");
 
+    // Der Lautstärkeregler der Schnelleinstellungen liegt über der Uhr:
+    // Dort zu ziehen verschiebt sie nicht
+    let schnell = || kern::liste().iter().any(|p| p.name == "@schnell" && !p.endet);
+    let laut = desktop::konfig::LAUTSTAERKE.load(Relaxed);
+    kern::starte_name("@schnell").unwrap();
+    bis(|| schnell() && desktop::ui::knopf_holen("@schnell", 2).is_some(), "Schnelleinstellungen");
+    std::thread::sleep(Duration::from_millis(500));
+    f.ziehen((600, 260), (600, 160));
+    assert_ne!(desktop::konfig::LAUTSTAERKE.load(Relaxed), laut, "der Regler ging mit");
+    assert_eq!(desktop::shell::widget_mitte(Kachel::Uhr), Some((X0 + 5 * ZW, zelle(0, 3).1)), "die Uhr darunter bleibt");
+    kern::starte_name("@schnell").unwrap();
+    bis(|| !schnell(), "Schnelleinstellungen zu");
+    assert!(desktop::shell::ORDNEN.load(Relaxed));
+
     // Review Z55: Wetter bis über die Taskleiste ziehen – das Loslassen
     // kommt beim Desktop nicht an; der nächste Tipp schliesst den Zug ab
     // (Wetter landet in der letzten Zelle, Würfelwelt tauscht) und beendet
@@ -181,6 +205,21 @@ fn desktop_anordnen_per_touch() {
     assert!(lage.contains("wetter@2,3") && lage.contains("@spiel_wuerfelwelt@2,0"), "{lage}");
     f.tippen(desktop::shell::symbol_mitte("rechner").unwrap());
     bis(|| offen("Calculator"), "Rechner startet");
+
+    // Widget lang drücken: „Widget entfernen“
+    kern::liste().iter().filter(|p| p.name == "rechner").for_each(|p| _ = kern::beende(p.pid));
+    std::thread::sleep(Duration::from_millis(600));
+    let w = desktop::shell::widget_mitte(Kachel::Uhr).unwrap();
+    f.halten(w, 700);
+    std::thread::sleep(Duration::from_millis(400));
+    foto("z_widget_menue");
+    let menue = ["Open", "Arrange desktop", "Remove widget", "Cancel"];
+    f.tippen(kolibri::dialog::kontextmenue_mitte(w.0, w.1, &menue, 2));
+    bis(|| desktop::shell::widget_mitte(Kachel::Uhr).is_none(), "Widget entfernt");
+    // (die Mitteilung dazu läge sonst da, wo gleich der Finger ansetzt)
+    let mitteilung = || kern::liste().iter().any(|p| p.name == "@notify" && !p.endet);
+    bis(mitteilung, "Mitteilung");
+    bis(|| !mitteilung(), "Mitteilung weg");
 
     // Z92: Monatsblatt zwischen gespeicherten Symbolen: es erscheint, zwei
     // Zeilen hoch. An der unteren Hälfte angefasst folgt es dem Finger
@@ -210,6 +249,30 @@ fn desktop_anordnen_per_touch() {
         assert!(!(z.0 <= 1 && z.1 >= 2), "{p} unter dem Monatsblatt");
     }
     foto("z92_verschoben");
+    // Im Modus geht ein Widget weg und kommt wieder (Einstellungen über die
+    // Taskleiste): Es verschwindet und erscheint gleich, nicht erst am Ende
+    let monat = || {
+        let (w, _, px) = sys::foto();
+        (Y0 + 2 * ZH..Y0 + 4 * ZH).flat_map(|y| px[y as usize * w + X0 as usize..][..2 * ZW as usize].to_vec()).collect::<Vec<u32>>()
+    };
+    let da = monat();
+    let anders = |b: &[u32]| b.iter().zip(&da).filter(|(a, b)| a != b).count();
+    assert!(desktop::konfig::widgets_setzen(Kachel::Uhr.bit()));
+    bis(|| anders(&monat()) > 2000, "Monatsblatt verschwindet im Modus");
+    // … ein ganz neues, das beim Beginn des Modus nicht dabei war, erscheint
+    std::thread::sleep(Duration::from_millis(600));
+    let vor = sys::foto().2;
+    assert!(desktop::konfig::widgets_setzen(Kachel::Uhr.bit() | Kachel::Wetter.bit()));
+    bis(|| desktop::shell::widget_mitte(Kachel::Wetter).is_some(), "Platz für das Wetter");
+    let (mx, my) = desktop::shell::widget_mitte(Kachel::Wetter).unwrap();
+    let neu = || {
+        let (w, _, px) = sys::foto();
+        (my - ZH / 3..my + ZH / 3).flat_map(|y| (mx - ZW * 3 / 4..mx + ZW * 3 / 4).map(move |x| y as usize * w + x as usize)).filter(|&i| px[i] != vor[i]).count()
+    };
+    bis(|| neu() > 500, "neues Widget erscheint im Modus");
+    assert!(desktop::shell::ORDNEN.load(Relaxed), "Modus läuft weiter");
+    assert!(desktop::konfig::widgets_setzen(Kachel::Uhr.bit() | Kachel::Monat.bit()));
+    bis(|| anders(&monat()) == 0, "Monatsblatt ist im Modus wieder da");
     // Modus beenden: ein Tipp auf eine leere Zelle
     let leer = (0..SPALTEN).flat_map(|c| (0..4).map(move |r| zelle(c, r))).find(|&q| sys::eingabe::zeichenflaeche_bei(q.0, q.1) && vorher.iter().all(|p| desktop::shell::symbol_mitte(p) != Some(q)) && q.1 < zelle(0, 2).1 && q.0 < zelle(4, 0).0);
     if let Some(q) = leer {

@@ -47,7 +47,7 @@ fn knopf(g: &mut Gesten, t: &mut u64, id: u32) {
 
 #[test]
 fn malen_strich_und_speichern() {
-    let wurzel = std::env::temp_dir().join("esp32os_malen_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_malen_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\nlanguage=de\n").unwrap();
@@ -64,6 +64,19 @@ fn malen_strich_und_speichern() {
     std::thread::sleep(Duration::from_millis(300));
     let mut g = Gesten::default();
     let mut t = 1000u64;
+    // Strichstärke: ein Punkt in echter Grösse, jeder Tipp zeigt die nächste
+    let breit = || {
+        let (x, y) = desktop::ui::knopf_mitte("malen", K_STAERKE).expect("Stärke");
+        let (w, _, px) = sys::foto();
+        (x - 20..x + 20).filter(|x| px[((y - 1) * w as i32 + x) as usize] >> 8 & 255 < 60).count()
+    };
+    let mut punkte = vec![breit()];
+    for _ in STAERKEN {
+        knopf(&mut g, &mut t, K_STAERKE);
+        std::thread::sleep(Duration::from_millis(200));
+        punkte.push(breit());
+    }
+    assert!(punkte[1] >= 18 && punkte[2] <= 4 && (8..=10).contains(&punkte[0]) && punkte[3] == punkte[0], "Punkte: {punkte:?}");
     // Farbe Rot
     knopf(&mut g, &mut t, K_FARBE + 2);
     bis(|| zuletzt().contains("E53935"), "Rot gewählt");
@@ -208,6 +221,34 @@ fn malen_strich_und_speichern() {
     bis(|| zuletzt() == "neue Leinwand" || zuletzt() == "new canvas", "neue Leinwand");
     std::thread::sleep(Duration::from_millis(200));
     assert!(punkt(250, 100) & 0xF8F8F8 == 0xF8F8F8, "Leinwand leer: {:06X}", punkt(250, 100));
+    // Schliessen speichert, was noch nicht gespeichert ist
+    tippen(&mut g, &mut t, AX + LX + 60, AY + LY + 180);
+    std::thread::sleep(Duration::from_millis(200));
+    let schliessen = kern::kern_abschnitt(|| {
+        kern::fenster::mit_welt(|w| {
+            let f = w.slots.iter().flatten().filter(|f| f.name == "malen").find_map(|f| f.fenster.as_ref()).unwrap();
+            let k = f.knoepfe.iter().find(|k| k.id == 1).unwrap();
+            (f.x + k.x + k.w / 2, f.y + k.y + k.h / 2)
+        })
+    });
+    // Geht das nicht, bleibt sie offen, auch beim Doppeltipp
+    let ordner = wurzel.join(desktop::malen::ordner().strip_prefix("/rd/1/").unwrap());
+    let beiseite = ordner.with_extension("alt");
+    std::fs::rename(&ordner, &beiseite).unwrap();
+    std::fs::write(&ordner, "kein Ordner").unwrap();
+    for finger in [Some(schliessen), Some(schliessen), None, None, Some(schliessen), Some(schliessen), None, None] {
+        g.schritt(t, [finger, None]);
+        t += 40;
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    t += 600;
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(kern::liste().iter().any(|p| p.name == "malen" && !p.endet), "die Zeichnung ist noch da: {}", zuletzt());
+    std::fs::remove_file(&ordner).unwrap();
+    std::fs::rename(&beiseite, &ordner).unwrap();
+    tippen(&mut g, &mut t, schliessen.0, schliessen.1);
+    bis(|| !kern::liste().iter().any(|p| p.name == "malen" && !p.endet), "Malen zu");
+    assert!(zuletzt().starts_with("gespeichert") || zuletzt().starts_with("saved"), "{}", zuletzt());
 }
 
 /// Gleich bis auf die Rundung des Bildspeichers (RGB565).

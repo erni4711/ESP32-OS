@@ -52,7 +52,7 @@ fn wischen(g: &mut Gesten, t: &mut u64, dx: i32, dy: i32) {
 
 #[test]
 fn zahlenschieber_wischen() {
-    let wurzel = std::env::temp_dir().join("esp32os_zahlenschieber_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_zahlenschieber_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\nlanguage=de\n").unwrap();
@@ -132,6 +132,24 @@ fn zahlenschieber_wischen() {
     let nochmal = knoepfe("zahlenschieber", K_NEU)[1];
     tipp(&mut g, &mut t, nochmal);
     bis(|| !zuletzt().contains("vorbei") && knoepfe("zahlenschieber", K_NEU).len() == 1, "neues Spiel");
+
+    // Rekord erreicht, Zug zurückgenommen, neues Spiel: Er bleibt
+    for p in kern::liste().iter().filter(|p| p.name == "zahlenschieber").map(|p| p.pid).collect::<Vec<_>>() {
+        kern::zwangsbeenden(p, 2000);
+    }
+    assert_eq!(desktop::konfig::rekord_zahlenschieber(), 0, "noch kein Rekord");
+    START[0].store(0x1100_0000, std::sync::atomic::Ordering::Relaxed);
+    kern::starte_name("zahlenschieber").unwrap();
+    bis(|| zuletzt().starts_with("Punkte 0, grösster 2, "), "zwei gleiche Steine");
+    std::thread::sleep(Duration::from_millis(300));
+    wischen(&mut g, &mut t, 1, 0);
+    bis(|| zuletzt().starts_with("Punkte 4, "), "zusammengeschoben");
+    tipp(&mut g, &mut t, zurueck);
+    bis(|| zuletzt().starts_with("Punkte 0, "), "zurückgenommen");
+    let neu = knoepfe("zahlenschieber", K_NEU)[0];
+    tipp(&mut g, &mut t, neu);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(desktop::konfig::rekord_zahlenschieber(), 4, "der gezeigte Rekord ist gespeichert");
 
     // Z134: mit Animationen gleiten die Steine; am Ende steht dasselbe Bild
     // wie ohne

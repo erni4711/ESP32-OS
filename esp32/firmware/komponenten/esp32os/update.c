@@ -8,15 +8,18 @@
 
 #include <stdbool.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <strings.h>
 #include "esp_crt_bundle.h"
 #include "esp_app_desc.h"
+#include "esp_netif.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_heap_caps.h"
 #include "esp_partition.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -56,7 +59,8 @@ static esp_err_t kopf_merken(esp_http_client_event_t *e) {
 // Kopf gelesen) oder NULL; *status = HTTP-Status bzw. negativer Fehler.
 static esp_http_client_handle_t oeffnen(
     const char *url, int json, const char *authorization, const char *ca, int64_t *laenge, int *status,
-    int (*active)(void *), void *context, const char *hostname, const char *authority, bool no_redirect) {
+    int (*active)(void *), void *context, const char *hostname, const char *authority, bool no_redirect,
+    int64_t ab) {
     esp_http_client_config_t c;
     memset(&c, 0, sizeof c);
     c.url = url;
@@ -110,6 +114,16 @@ static esp_http_client_handle_t oeffnen(
     } else if (json) {
         esp_http_client_set_header(h, "Accept", "application/vnd.github+json");
     }
+    if (ab > 0) {
+        char bereich[32];
+        snprintf(bereich, sizeof bereich, "bytes=%ld-", (long)ab);
+        esp_err_t r = esp_http_client_set_header(h, "Range", bereich);
+        if (r != ESP_OK) {
+            *status = -(int)r;
+            esp_http_client_cleanup(h);
+            return NULL;
+        }
+    }
     for (int i = 0; i < 7; i++) {
         if (active && !active(context)) {
             *status = NATIVE_GET_CANCELLED;
@@ -137,7 +151,7 @@ static esp_http_client_handle_t oeffnen(
             return NULL;
         }
         if (*laenge < 0) {
-            *status = -1;
+            *status = (int)*laenge;
             esp_http_client_close(h);
             esp_http_client_cleanup(h);
             return NULL;
@@ -170,20 +184,22 @@ static esp_http_client_handle_t oeffnen(
 // Text holen (JSON der Release-Abfrage, Prüfsummendatei). Rückgabe: Länge
 // (≥ 0) oder negativer Fehler; *status = HTTP-Status. Z21: passt die Antwort
 // nicht in den Puffer, kommt ESP32OS_ZU_GROSS statt eines still
-// abgeschnittenen Textes.
+// abgeschnittenen Textes. Reisst die Verbindung mitten in der Antwort ab,
+// ist das ebenfalls ein Fehler (sonst hiess es „für dieses Gerät gibt es noch
+// kein Update“).
 #define ESP32OS_ZU_GROSS (-0x7F01)
 int esp32os_https_text(const char *url, int json, char *puffer, int max, int *status) {
     int64_t laenge = 0;
-    esp_http_client_handle_t h = oeffnen(url, json, NULL, NULL, &laenge, status, NULL, NULL, NULL, NULL, false);
+    esp_http_client_handle_t h = oeffnen(url, json, NULL, NULL, &laenge, status, NULL, NULL, NULL, NULL, false, 0);
     if (!h) return *status < 0 ? *status : -1;
-    int n = 0;
-    while (n < max - 1) {
-        int k = esp_http_client_read(h, puffer + n, max - 1 - n);
-        if (k <= 0) break;
-        n += k;
-    }
+    int n = 0, k = 1;
+    // 0 = vollständig (auch ohne Längenangabe, wenn der Server schliesst)
+    while (n < max - 1 && (k = esp_http_client_read(h, puffer + n, max - 1 - n)) > 0) n += k;
     puffer[n] = 0;
-    if (n >= max - 1) {
+    if (k < 0) {
+        ESP_LOGW(TAG, "Antwort unvollständig: %d Byte (%d)", n, k);
+        n = k;
+    } else if (n >= max - 1) {
         char rest;
         if (esp_http_client_read(h, &rest, 1) > 0) n = ESP32OS_ZU_GROSS;
     }
@@ -222,7 +238,7 @@ static esp_http_client_handle_t native_open(
         authority = target->authority;
     }
     esp_http_client_handle_t h = oeffnen(url, binary ? 2 : 0, authorization, ca, length, status,
-                                         active, context, hostname, authority, true);
+                                         active, context, hostname, authority, true, 0);
     if (h && active && esp_http_client_set_timeout_ms(h, NATIVE_GET_READ_TIMEOUT_MS) != ESP_OK) {
         *status = -1;
         esp_http_client_close(h);
@@ -604,12 +620,50 @@ void esp32os_ota_push_abort(void *handle) {
     ota_push_stop(push);
 }
 
+typedef int (*fortschritt_t)(int, void *);
+#define WACH_MS 500
+// So lange darf der Server beim Abbild schweigen
+#define STILL_US (20 * 1000000LL)
+
+static bool wlan_verbunden(void) {
+    esp_netif_ip_info_t ip;
+    return esp_netif_get_ip_info(esp_netif_get_handle_from_ifkey("WIFI_STA_DEF"), &ip) == ESP_OK && ip.ip.addr != 0;
+}
+
+// Der Download des Abbilds riss nach `n` von `laenge` Byte ab: warten, bis das
+// WLAN wieder da ist (höchstens 30 s), und den Rest verlangen, bis zu dreimal.
+// Immer von der ersten Adresse aus: Das Ziel der Weiterleitung gilt bei GitHub
+// nur kurze Zeit. NULL = ging nicht; *halt = abgebrochen.
+static esp_http_client_handle_t weiterladen(const char *url, int64_t n, int64_t laenge,
+                                            fortschritt_t fortschritt, void *kontext, int *halt) {
+    for (int versuch = 1; versuch <= 3; versuch++) {
+        for (int i = 0; i < 300 && (i < 10 || !wlan_verbunden()); i++) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            if ((*halt = fortschritt((int)(n * 100 / laenge), kontext))) return NULL;
+        }
+        int64_t rest = 0;
+        int status = 0;
+        esp_http_client_handle_t h = oeffnen(url, 0, NULL, NULL, &rest, &status, NULL, NULL, NULL, NULL, false, n);
+        ESP_LOGW(TAG, "Abbild: weiter ab Byte %ld, Versuch %d: Status %d", (long)n, versuch, status);
+        // nur genau der Rest: 200 hiesse von vorn
+        if (h && status == 206 && rest == laenge - n) {
+            esp_http_client_set_timeout_ms(h, WACH_MS);
+            return h;
+        }
+        esp_http_client_cleanup(h);
+    }
+    return NULL;
+}
+
 // Abbild in den App-Platz `label` laden. `sha` = erwartete SHA-256 (32
-// Byte). fortschritt(prozent, kontext) wird alle paar Prozent gerufen.
+// Byte). fortschritt(prozent, kontext) wird nach jedem Block gerufen und
+// mindestens alle WACH_MS, auch wenn nichts kommt: Das Fenster bleibt
+// bedienbar. Ungleich 0 bricht ab.
 // Rückgabe 0 = geschrieben, geprüft, Startplatz gesetzt; sonst Fehler:
-// -1 Platz fehlt, -2 Verbindung, -3 Länge, -4 Prüfsumme, sonst esp_err_t.
+// -1 Platz fehlt, -2 Verbindung, -3 Länge, -4 Prüfsumme, -5 abgebrochen,
+// sonst esp_err_t.
 static int bild_von_url(const char *url, const char *label, const unsigned char *sha,
-                        void (*fortschritt)(int, void *), void *kontext, int startplatz) {
+                        fortschritt_t fortschritt, void *kontext, int startplatz) {
     const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, label);
     if (!p) return -1;
     if (p == esp_ota_get_running_partition()) return -1;
@@ -617,7 +671,7 @@ static int bild_von_url(const char *url, const char *label, const unsigned char 
     if (!startplatz && ist_startplatz(p)) return -1;
     int64_t laenge = 0;
     int status = 0;
-    esp_http_client_handle_t h = oeffnen(url, 0, NULL, NULL, &laenge, &status, NULL, NULL, NULL, NULL, false);
+    esp_http_client_handle_t h = oeffnen(url, 0, NULL, NULL, &laenge, &status, NULL, NULL, NULL, NULL, false, 0);
     if (!h) return -2;
     if (status != 200 || laenge <= 0 || laenge > (int64_t)p->size) {
         ESP_LOGW(TAG, "Abbild: Status %d, Länge %lld (Platz %lu)", status, (long long)laenge, (unsigned long)p->size);
@@ -647,10 +701,27 @@ static int bild_von_url(const char *url, const char *label, const unsigned char 
     mbedtls_sha256_init(&s);
     mbedtls_sha256_starts(&s, 0);
     int64_t n = 0;
-    int zuletzt = -1;
-    while (n < laenge) {
+    int64_t zuletzt = esp_timer_get_time();
+    int fehler = 0;
+    esp_http_client_set_timeout_ms(h, WACH_MS);
+    for (;;) {
+        if (fortschritt((int)(n * 100 / laenge), kontext)) {
+            fehler = -5;
+            break;
+        }
+        if (n >= laenge) break;
         int k = esp_http_client_read(h, puffer, 4096);
-        if (k <= 0) break;
+        if (k == -ESP_ERR_HTTP_EAGAIN && esp_timer_get_time() - zuletzt < STILL_US) continue;
+        if (k <= 0) {
+            int halt = 0;
+            esp_http_client_cleanup(h);
+            h = weiterladen(url, n, laenge, fortschritt, kontext, &halt);
+            if (halt) fehler = -5;
+            if (!h) break;
+            zuletzt = esp_timer_get_time();
+            continue;
+        }
+        zuletzt = esp_timer_get_time();
         mbedtls_sha256_update(&s, (const unsigned char *)puffer, k);
         a.befehl = OTA_SCHREIBEN;
         a.daten = puffer;
@@ -658,20 +729,15 @@ static int bild_von_url(const char *url, const char *label, const unsigned char 
         r = ota_ausfuehren(&a);
         if (r != ESP_OK) break;
         n += k;
-        int pz = (int)(n * 100 / laenge);
-        if (fortschritt && pz / 5 != zuletzt) {
-            zuletzt = pz / 5;
-            fortschritt(pz, kontext);
-        }
     }
-    esp_http_client_close(h);
     esp_http_client_cleanup(h);
     free(puffer);
     unsigned char ist[32];
     mbedtls_sha256_finish(&s, ist);
     mbedtls_sha256_free(&s);
-    int fehler = 0;
-    if (r != ESP_OK || n != laenge) {
+    if (fehler) {
+        ESP_LOGI(TAG, "Abbild: abgebrochen nach %lld von %lld Byte", (long long)n, (long long)laenge);
+    } else if (r != ESP_OK || n != laenge) {
         ESP_LOGW(TAG, "Abbild unvollständig: %lld von %lld Byte (%s)", (long long)n, (long long)laenge, esp_err_to_name(r));
         fehler = r != ESP_OK ? r : -3;
     } else if (memcmp(ist, sha, 32) != 0) {
@@ -704,7 +770,7 @@ static int bild_von_url(const char *url, const char *label, const unsigned char 
 }
 
 int esp32os_bild_von_url(const char *url, const char *label, const unsigned char *sha,
-                         void (*fortschritt)(int, void *), void *kontext, int startplatz) {
+                         fortschritt_t fortschritt, void *kontext, int startplatz) {
     ota_sperren(portMAX_DELAY);
     int r = bild_von_url(url, label, sha, fortschritt, kontext, startplatz);
     ota_freigeben();
@@ -713,7 +779,7 @@ int esp32os_bild_von_url(const char *url, const char *label, const unsigned char
 
 /* Update der Firmware: Abbild schreiben und als Startplatz setzen. */
 int esp32os_ota_von_url(const char *url, const char *label, const unsigned char *sha,
-                        void (*fortschritt)(int, void *), void *kontext) {
+                        fortschritt_t fortschritt, void *kontext) {
     return esp32os_bild_von_url(url, label, sha, fortschritt, kontext, 1);
 }
 

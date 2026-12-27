@@ -5,7 +5,7 @@
 //! * **Springen** auf der anderen Hälfte: Trefferfläche ist die ganze Hälfte,
 //!   der sichtbare Kreis nur die Markierung.
 //! * **Pause** oben links (Feld [`PAUSE_W`]×[`PAUSE_H`]).
-//! * Einstellbar: Größe, Deckkraft, fester/schwebender Knüppel,
+//! * Einstellbar: Grösse, Deckkraft, fester/schwebender Knüppel,
 //!   Links-/Rechtshänder (Seiten getauscht).
 //! * Sichtbares Feedback statt Tastengefühl: Knüppel „ploppt“ beim Aufsetzen
 //!   auf und leuchtet, der Sprungknopf füllt sich und sendet einen Ring aus.
@@ -25,7 +25,7 @@ pub const PAUSE_H: u16 = 50;
 const MARGIN: f32 = 14.0;
 /// Darunter bleibt die Tippzeile des HUD frei.
 pub const BOTTOM: f32 = 16.0;
-/// Namen der Größenstufen (Einstellung `touch_size`).
+/// Namen der Grössenstufen (Einstellung `touch_size`).
 pub fn size_name(i: usize) -> &'static str {
     [t("SMALL", "KLEIN"), t("MEDIUM", "MITTEL"), t("LARGE", "GROSS")][i.min(2)]
 }
@@ -38,7 +38,7 @@ const PULSE: f32 = 0.25;
 /// Dauer des Aufploppens des Knüppels (s).
 const POP: f32 = 0.1;
 
-/// Lage, Größe und Aussehen aus den Einstellungen.
+/// Lage, Grösse und Aussehen aus den Einstellungen.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Layout {
     pub stick_r: f32,
@@ -92,7 +92,7 @@ impl Layout {
         (self.side(lx), ly)
     }
 
-    /// Größter Bereich (x0, y0, x1, y1), den die sichtbaren Elemente je
+    /// Grösster Bereich (x0, y0, x1, y1), den die sichtbaren Elemente je
     /// einnehmen können (Knüppel an jeder möglichen Stelle, Sprungknopf).
     pub fn extents(&self) -> [(f32, f32, f32, f32); 2] {
         let r = self.stick_r;
@@ -220,10 +220,10 @@ impl TouchPad {
         // Pause-Knopf unter der FPS-Anzeige.
         if pause {
             let (px, py) = (4, 30);
-            c.darken_rect(px, py, 18, 16);
-            c.frame(px, py, 18, 16, light);
-            c.fill_rect(px + 5, py + 4, 3, 8, hex(0xFFFFFF));
-            c.fill_rect(px + 10, py + 4, 3, 8, hex(0xFFFFFF));
+            c.tafel(px, py, 18, 16, 5.0, hex(0x101018), 18);
+            c.tafel_rand(px, py, 18, 16, 5.0, 0.75, light, 26);
+            c.tafel(px + 5, py + 4, 3, 8, 1.0, hex(0xFFFFFF), 32);
+            c.tafel(px + 10, py + 4, 3, 8, 1.0, hex(0xFFFFFF), 32);
         }
     }
 }

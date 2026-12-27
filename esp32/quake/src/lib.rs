@@ -1,5 +1,5 @@
 //! Quake als Spiel der Konsole: quakegeneric (WinQuake, GPL-2) mit der
-//! Shareware-Episode, Bild 320×240 als vergrößertes Palettenbild (4:3) in
+//! Shareware-Episode, Bild 320×240 als vergrössertes Palettenbild (4:3) in
 //! der Mitte, Touch-Steuerung ([`steuerung`]), Ton über den WinQuake-Mischer
 //! ([`klang`]); für Messläufe ein Autopilot ([`autopilot`]).
 
@@ -11,12 +11,14 @@ pub mod steuerung;
 use autopilot::Autopilot;
 use core::ffi::c_char;
 use ffi::{BREITE, HOEHE};
-pub use ffi::{Pak, befehl, beim_beenden, beim_bericht, beim_fehler, fehlermeldung};
-use konsole::{Spiel, SpielId, Wechsel};
+pub use ffi::{Pak, befehl, beim_beenden, beim_bericht, beim_fehler, fehlermeldung, nur_lesen, verhindert};
+use konsole::{Spiel, SpielId, Stufe, Wechsel, ui};
 use pudding_core::app::{FrameData, Perf};
 use pudding_core::audio::AudioCmd;
 use pudding_core::gfx::{Canvas, hex};
 use pudding_core::input::Input;
+use pudding_core::nativ;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use steuerung::{BILD, Modus, Steuerung};
@@ -25,6 +27,8 @@ pub use klang::QuakeKlang;
 
 pub const W: usize = 640;
 pub const H: usize = 360;
+/// Quakes Bild, 4:3.
+pub const SZENE: (usize, usize) = (BREITE, HOEHE);
 
 /// Einstellungen für die Touch-Steuerung (Achsen des Knüppels, Maus-Blick)
 /// – bei jedem Start.
@@ -37,7 +41,55 @@ joyforwardsensitivity -1\njoysidesensitivity 1\njoyadvancedupdate\n+mlook\nlooks
 /// Start zurück.
 const VORGABEN: &str = "cl_forwardspeed 400\ncl_backspeed 400\ncl_sidespeed 350\nsensitivity 5\nvolume 0.8\ngamma 0.8\n";
 
-/// Startet einen Thread mit großem Stapel und führt `f` darin aus (Board:
+/// Spielstand fürs Weiterspielen nach der Home-Taste (das Menü zeigt nur
+/// s0–s11) und wie er beim Laden heisst: Bringt er Quake zum Absturz, beginnt
+/// der nächste Start mit der Vorführung statt wieder hier.
+const AUTO: &str = "id1/auto.sav";
+const AUTO_LAEDT: &str = "id1/auto_laedt.sav";
+/// Dorthin sichert Quake; gültig ist der Stand erst, wenn er ganz ist
+/// ([`stand_austauschen`]).
+const AUTO_NEU: &str = "id1/auto_neu.sav";
+const KONFIG: &str = "id1/config.cfg";
+
+/// Fertig geschrieben? Ein Stand endet mit der Klammer des letzten Objekts,
+/// die Einstellungen mit einem Anführungszeichen.
+fn ganz(datei: &Path, ende: &[u8]) -> bool {
+    std::fs::read(datei).is_ok_and(|d| d.trim_ascii_end().ends_with(ende))
+}
+
+fn stand_ganz(datei: &Path) -> bool {
+    ganz(datei, b"}")
+}
+
+/// `neu` gelten lassen, wenn es ganz ist. Sonst bleibt `ziel`, wie es ist.
+fn austauschen(neu: &Path, ziel: &Path, ende: &[u8]) {
+    if ganz(neu, ende) {
+        // (auf der FAT-Partition ersetzt das Umbenennen nichts)
+        let _ = std::fs::remove_file(ziel);
+        let _ = std::fs::rename(neu, ziel);
+    } else {
+        let _ = std::fs::remove_file(neu);
+    }
+}
+
+/// Den eben gesicherten Stand gelten lassen. (Nicht ganz: tot, Auswertung
+/// oder Speicher voll.)
+fn stand_austauschen(ordner: &Path) {
+    austauschen(&ordner.join(AUTO_NEU), &ordner.join(AUTO), b"}");
+}
+
+/// Quake schreibt neben die alte Datei und tauscht dann aus
+/// (`Host_Austauschen` in host.c). Fiel dabei der Strom aus: zu Ende bringen.
+fn unterbrochenes_austauschen(ordner: &Path) {
+    let eins = |name: &str, ende: &[u8]| austauschen(&ordner.join(format!("{name}.neu")), &ordner.join(name), ende);
+    for i in 0..12 {
+        eins(&format!("id1/s{i}.sav"), b"}");
+    }
+    eins(AUTO_NEU, b"}");
+    eins(KONFIG, b"\"");
+}
+
+/// Startet einen Thread mit grossem Stapel und führt `f` darin aus (Board:
 /// Stapel im PSRAM). Quake legt in einigen Funktionen über 100 KB lokal an
 /// und verschachtelt sie (~250 KB beim Zeichnen).
 pub type Starter = fn(Box<dyn FnOnce() + Send + 'static>);
@@ -47,7 +99,7 @@ fn std_starter(f: Box<dyn FnOnce() + Send + 'static>) {
     std::thread::Builder::new().name("quake".into()).stack_size(4 << 20).spawn(f).expect("Quake-Thread");
 }
 
-/// Stapelgröße, die ein [`Starter`] mindestens bereitstellen soll.
+/// Stapelgrösse, die ein [`Starter`] mindestens bereitstellen soll.
 pub const STAPEL: usize = 512 * 1024;
 
 pub struct Quake {
@@ -59,6 +111,13 @@ pub struct Quake {
     auftrag: SyncSender<f64>,
     fertig: Receiver<()>,
     autopilot: Option<Autopilot>,
+    ordner: PathBuf,
+    /// Karte, deren Anfang schon gesichert ist
+    karte: String,
+    /// Der gesicherte Stand lädt noch
+    laedt: bool,
+    /// So viele Bildwechsel ist jedes Bild zu sehen.
+    teiler: u32,
 }
 
 impl Quake {
@@ -72,6 +131,17 @@ impl Quake {
     /// Wie [`Quake::starten`], Thread über `starter` (mindestens [`STAPEL`]).
     pub fn starten_mit(pak: Pak, pak_datei: &str, ordner: &str, starter: Starter) -> Self {
         ffi::einrichten(pak, pak_datei);
+        let wo = PathBuf::from(ordner);
+        if !ffi::NUR_LESEN.load(Relaxed) {
+            // (nach „Quit“ im Menü, oder der Strom fiel beim Austauschen aus)
+            unterbrochenes_austauschen(&wo);
+            stand_austauschen(&wo);
+        }
+        let laedt = !ffi::NUR_LESEN.load(Relaxed) && stand_ganz(&wo.join(AUTO)) && {
+            // (auf der FAT-Partition ersetzt das Umbenennen nichts)
+            let _ = std::fs::remove_file(wo.join(AUTO_LAEDT));
+            std::fs::rename(wo.join(AUTO), wo.join(AUTO_LAEDT)).is_ok()
+        };
         let ordner = ordner.to_string();
         let (auftrag_tx, auftrag_rx) = sync_channel::<f64>(1);
         let (fertig_tx, fertig_rx) = sync_channel::<()>(1);
@@ -85,10 +155,14 @@ impl Quake {
             ffi::stapel_merken();
             // SAFETY: argv bleibt für immer gültig; Quake läuft nur in diesem Thread.
             unsafe { ffi::QG_Create(4, argv.as_mut_ptr()) };
-            if !std::path::Path::new(&ordner).join("id1/config.cfg").exists() {
+            // (leer: früher schrieb Quake sie an Ort und Stelle)
+            if !std::fs::metadata(Path::new(&ordner).join(KONFIG)).is_ok_and(|m| m.len() > 0) {
                 befehl(VORGABEN);
             }
             befehl(EINSTELLUNGEN);
+            if laedt {
+                befehl("load auto_laedt\n");
+            }
             let _ = fertig_tx.send(());
             while let Ok(dt) = auftrag_rx.recv() {
                 // SAFETY: wie oben.
@@ -106,6 +180,10 @@ impl Quake {
             auftrag: auftrag_tx,
             fertig: fertig_rx,
             autopilot: None,
+            ordner: wo,
+            karte: String::new(),
+            laedt,
+            teiler: 2,
         }
     }
 
@@ -152,6 +230,24 @@ impl Spiel for Quake {
             }
             None => input,
         };
+        // Er ist da: angehalten im Menü warten, bis der Spieler so weit ist
+        if self.laedt && ffi::im_spiel() {
+            self.laedt = false;
+            let _ = std::fs::rename(self.ordner.join(AUTO_LAEDT), self.ordner.join(AUTO));
+            self.karte = ffi::karte();
+            if self.modus == Modus::Spiel {
+                befehl("togglemenu\n");
+            }
+        }
+        // Jedes neue Level gleich sichern: Tot oder auf der Auswertung geht es
+        // nicht mehr, dann ginge es sonst beim vorletzten Mal weiter
+        let sichert = !self.laedt && !ffi::NUR_LESEN.load(Relaxed) && self.modus == Modus::Spiel && ffi::im_spiel() && ffi::karte() != self.karte;
+        if sichert {
+            self.karte = ffi::karte();
+            // (der vorige gilt schon: So liegen nie drei nebeneinander)
+            stand_austauschen(&self.ordner);
+            befehl("save auto_neu\n");
+        }
         let a = self.st.update(input, self.modus, dt);
         {
             let mut g = ffi::gemeinsam();
@@ -170,17 +266,42 @@ impl Spiel for Quake {
     }
 
     fn render_size(&self) -> (usize, usize) {
-        (W, H)
+        if nativ::panel().is_some() { SZENE } else { (W, H) }
+    }
+
+    fn touch_raster(&self) -> (u16, u16) {
+        (W as u16, H as u16)
+    }
+
+    /// Quake rechnet je Bild 20–36 ms auf einem Kern: fest jeder zweite
+    /// Bildwechsel (33 bzw. 30 Bilder/s); hält eine Karte den nicht, jeder
+    /// dritte – das wirkt gleichmässiger als ein schwankender Takt.
+    fn stufen(&self, _panel: (usize, usize)) -> Vec<Stufe> {
+        let s = |teiler| Stufe::neu(SZENE.0, SZENE.1, teiler);
+        vec![s(2), s(3)]
+    }
+
+    fn stufe(&mut self, s: Stufe) {
+        self.teiler = s.teiler;
     }
 
     fn bild(&mut self, fd: &mut FrameData, _perf: &Perf) {
         let st = &self.st;
-        fd.flach(W, H, &rand_farbe, &mut |c: &mut Canvas| {
-            let (x, y, w, h) = BILD;
-            c.fill_rect(x - 2, y, 2, h, hex(0x262028));
-            c.fill_rect(x + w, y, 2, h, hex(0x262028));
+        let mut anzeigen = |c: &mut Canvas| {
+            ui::bild_kanten(c, ui::bild_im_raster(BILD, SZENE), hex(0x262028));
             st.zeichne(c);
-        });
+        };
+        // In Displaypunkten geht Quakes Bild in einem Schritt auf den Schirm
+        // (PPA genau ×3 bzw. ×2) statt erst gemittelt auf 480×360.
+        let ziel = if let Some((_, hoch)) = nativ::panel() {
+            fd.flach(SZENE.0, SZENE.1, &|_| 0, &mut |_| {});
+            fd.overlay_raster(W, H, &mut anzeigen);
+            fd.balken(&|y| rand_farbe(y * H / hoch));
+            (0, 0, SZENE.0 as i32, SZENE.1 as i32)
+        } else {
+            fd.flach(W, H, &rand_farbe, &mut anzeigen);
+            BILD
+        };
         let (bild, nummer) = {
             let g = ffi::gemeinsam();
             (g.bild, g.bilder)
@@ -188,7 +309,7 @@ impl Spiel for Quake {
         if bild != 0 {
             // SAFETY: Quakes Bildpuffer (statisch), beschrieben nur in `QG_Tick` (gleicher Kern).
             let px = unsafe { core::slice::from_raw_parts(bild as *const u8, BREITE * HOEHE) };
-            fd.palettenbild(px, BREITE, HOEHE, &self.pal, BILD, nummer as u64);
+            fd.palettenbild(px, BREITE, HOEHE, &self.pal, ziel, nummer as u64);
         }
     }
 
@@ -198,15 +319,29 @@ impl Spiel for Quake {
         None
     }
 
-    /// Z21: Einstellungen sichern (Wechsel zurück in die Konsole).
+    /// Z21: Einstellungen sichern (Wechsel zurück in die Konsole), dazu das
+    /// Spiel zum Weiterspielen. (Tot, zwischen zwei Leveln und in der
+    /// Vorführung sichert Quake nicht, dann bleibt der Anfang des Levels.)
     fn beenden(&mut self) {
         ffi::konfig_schreiben();
+        if ffi::NUR_LESEN.load(Relaxed) {
+            return;
+        }
+        if self.laedt {
+            // (noch nicht geladen: Der Stand gilt weiter)
+            let _ = std::fs::rename(self.ordner.join(AUTO_LAEDT), self.ordner.join(AUTO));
+        } else if ffi::im_spiel() {
+            stand_austauschen(&self.ordner);
+            befehl("save auto_neu\n");
+            if self.auftrag.send(0.1).is_ok() {
+                let _ = self.fertig.recv();
+            }
+            stand_austauschen(&self.ordner);
+        }
     }
 
-    /// Quake braucht je Bild 20–40 ms: fester Takt (27,5 Bilder/s) wirkt
-    /// gleichmäßiger als schwankende 25–48.
     fn bildrate_teiler(&self) -> u32 {
-        2
+        self.teiler
     }
 }
 
@@ -219,7 +354,42 @@ fn rand_farbe(y: usize) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
+
+    #[test]
+    fn nur_ein_ganzer_stand_wird_geladen() {
+        let d = std::env::temp_dir().join(format!("quake_auto_{}.sav", std::process::id()));
+        for (inhalt, ganz) in [("5\nE1M1\n{\n\"a\" \"1\"\n}\n", true), ("5\nE1M1\n{\n\"a\" \"1", false), ("", false)] {
+            std::fs::write(&d, inhalt).unwrap();
+            assert_eq!(stand_ganz(&d), ganz, "{inhalt:?}");
+        }
+        std::fs::remove_file(&d).unwrap();
+        assert!(!stand_ganz(&d), "fehlt");
+    }
+
+    /// Fiel beim Austauschen der Strom aus, gilt eine ganze Nebendatei; eine
+    /// halbe ist weg, und die alte Datei bleibt.
+    #[test]
+    fn unterbrochenes_speichern_wird_zu_ende_gebracht() {
+        let ordner = std::env::temp_dir().join(format!("quake_austauschen_{}", std::process::id()));
+        std::fs::create_dir_all(ordner.join("id1")).unwrap();
+        let (stand, konfig) = ("5\nE1M1\n{\n\"a\" \"1\"\n}\n", "volume \"0.3\"\n");
+        for (name, inhalt) in [
+            ("s0.sav.neu", stand),
+            ("s1.sav", "alt"),
+            ("s1.sav.neu", stand),
+            ("s2.sav", "alt"),
+            ("s2.sav.neu", &stand[..9]),
+            ("s11.sav.neu", ""),
+            ("config.cfg.neu", konfig),
+        ] {
+            std::fs::write(ordner.join("id1").join(name), inhalt).unwrap();
+        }
+        unterbrochenes_austauschen(&ordner);
+        let da = |name: &str| std::fs::read_to_string(ordner.join("id1").join(name)).ok();
+        assert_eq!([da("s0.sav"), da("s1.sav"), da("s2.sav"), da("s11.sav"), da("config.cfg")], [Some(stand.into()), Some(stand.into()), Some("alt".into()), None, Some(konfig.into())]);
+        assert_eq!(std::fs::read_dir(ordner.join("id1")).unwrap().count(), 4, "keine Nebendatei übrig");
+        std::fs::remove_dir_all(&ordner).unwrap();
+    }
 
     /// Ganzer Ablauf mit der echten PAK (falls vorhanden): Vorführung →
     /// Menü per Tipp → Bild kommt an. Ein Test: Quake gibt es nur einmal je Prozess.
@@ -231,6 +401,7 @@ mod tests {
             return;
         };
         let ordner = std::env::temp_dir().join("quake_konsole_test");
+        let _ = std::fs::remove_dir_all(&ordner);
         std::fs::create_dir_all(ordner.join("id1")).unwrap();
         Quake::virtuelle_zeit();
         let mut q = Quake::starten(Pak::Speicher(Box::leak(pak.into_boxed_slice())), pfad.to_str().unwrap(), ordner.to_str().unwrap());
@@ -247,8 +418,15 @@ mod tests {
             q.update(&Input::default(), dt);
         }
         assert_eq!(q.modus(), Modus::Menue);
-        // Bilder für die Durchsicht (nur mit QUAKE_BILDER=Ordner).
+        // Bilder für die Durchsicht (nur mit QUAKE_BILDER=Ordner; mit
+        // SCHIRM=1280x720 wie auf dem Display).
         let Ok(ziel) = std::env::var("QUAKE_BILDER") else { return };
+        if let Some((w, h)) = std::env::var("SCHIRM").ok().and_then(|s| {
+            let (w, h) = s.split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        }) {
+            nativ::einschalten(w, h);
+        }
         let ziel = Path::new(&ziel);
         std::fs::create_dir_all(ziel).unwrap();
         let mut r = konsole::Rahmen::new(Box::new(q));
@@ -278,6 +456,12 @@ mod tests {
         let (w, h) = r.render_size();
         let mut fd = FrameData::new();
         r.bild(&mut fd, &Perf { fps: 30.0, ..Perf::default() });
+        if let Some((pw, ph)) = nativ::panel() {
+            let v = nativ::vorschau(&fd, (w, h), (pw, ph), false);
+            let rgb: Vec<u32> = v.iter().map(|&c| pudding_core::gfx::to_rgb888(c)).collect();
+            std::fs::write(pfad, spatz::image::encode_png(pw, ph, &rgb)).unwrap();
+            return;
+        }
         let (mut farbe, mut tiefe) = (vec![0u16; w * h], vec![0u16; w * h]);
         let mut s = Scratch::default();
         let mut rest = Target::new(&mut farbe, &mut tiefe, w, h);

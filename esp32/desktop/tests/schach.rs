@@ -7,7 +7,7 @@
 //! in der Konfiguration.
 
 use desktop::gesten::Gesten;
-use desktop::schach::{self, FX, FY, K_FARBE, K_NEU, K_UMWANDLUNG, K_ZURUECK, WAHL, ZIEL, feld_mitte, zuletzt};
+use desktop::schach::{self, FX, FY, K_FARBE, K_NEU, K_STUFE, K_UMWANDLUNG, K_ZURUECK, WAHL, ZIEL, feld_mitte, zuletzt};
 use kern::{KernAlloc, sys};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -146,6 +146,7 @@ fn schach_per_touch() {
     foto("z63_auswahl");
     f.tippen(b(feld_mitte("e4", true)));
     bis(|| zuletzt().starts_with("Zug 2, DuDran"), "Computer antwortet");
+    bis(|| desktop::ui::knopf_mitte("schach", K_ZURUECK).is_some(), "„Zug zurück“ geht nach dem ersten eigenen Zug");
     foto("z63_partie");
     assert!(ini(&wurzel).contains("schach=1;w;"), "gespeichert");
     assert!(!ini(&wurzel).contains("schach=1;w;rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP"), "nicht mehr die Startstellung");
@@ -172,8 +173,24 @@ fn schach_per_touch() {
     kern::starte_name("schach").unwrap();
     bis(|| offen() && zuletzt() == vorher, "Partie mit letztem Zug wieder da");
 
+    // „Neues Spiel“ und eine andere Stufe, dann schliessen: Das alte Spiel ist
+    // noch da, die Stufe aber die neue
+    let zeile = || ini(&wurzel).lines().find(|l| l.starts_with("schach=")).unwrap_or("").to_string();
+    let alt = zeile();
+    f.tippen(knopf(K_NEU));
+    bis(|| zuletzt().starts_with("Zug 0, DuDran"), "neues Spiel");
+    f.tippen(knopf(K_STUFE));
+    bis(|| zeile() == alt.replace("schach=1;", "schach=2;"), "Stufe gespeichert, Partie auch");
+    schliessen(&mut f);
+    kern::starte_name("schach").unwrap();
+    bis(|| offen() && zuletzt() == vorher, "altes Spiel wieder da");
+    f.tippen(knopf(K_STUFE));
+    f.tippen(knopf(K_STUFE));
+    bis(|| zeile() == alt, "wieder Stufe 1");
+
     // Zurück: eigener Zug und Antwort
-    f.tippen(knopf(K_ZURUECK));
+    let zurueck = knopf(K_ZURUECK);
+    f.tippen(zurueck);
     bis(|| zuletzt().starts_with("Zug 0, DuDran"), "zurückgenommen");
     assert!(ini(&wurzel).contains("schach=1;w;rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
 
@@ -208,7 +225,8 @@ fn schach_per_touch() {
     // nur der Zug des Computers: nichts zurückzunehmen (er zöge sonst gleich
     // wieder)
     let eroeffnet = zuletzt();
-    f.tippen(knopf(K_ZURUECK));
+    assert!(desktop::ui::knopf_mitte("schach", K_ZURUECK).is_none(), "„Zug zurück“ ausgeschaltet");
+    f.tippen(zurueck);
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(zuletzt(), eroeffnet);
     // auf dem gedrehten Brett tippen: e7–e5
@@ -264,8 +282,10 @@ fn schach_per_touch() {
     let ueber: Vec<_> = bilder.iter().filter(|p| feld(p, "d5") != frei && feld(p, "d5") != leer).collect();
     assert!(!ueber.is_empty(), "Dame unterwegs in {} Bildern", bilder.len());
     // auf d8 steht so lange noch die geschlagene (die Mitte ohne Zielring)
+    // (das angetippte Feld klingt noch aus: ein wenig dunkler)
     let mitte = |v: &[u32]| -> Vec<u32> { (6..14).flat_map(|y| (6..14).map(move |x| y * 20 + x)).map(|i| v[i]).collect() };
-    assert!(ueber.iter().any(|p| mitte(&feld(p, "d8")) == mitte(&dame)), "geschlagene Dame bleibt stehen");
+    let nah = |a: u32, b: u32| [0, 8, 16].iter().all(|s| (a >> s & 255).abs_diff(b >> s & 255) <= 44);
+    assert!(ueber.iter().any(|p| mitte(&feld(p, "d8")).iter().zip(mitte(&dame)).all(|(&a, b)| nah(a, b))), "geschlagene Dame bleibt stehen");
     kern::fenster::BEWEGUNG.store(false, std::sync::atomic::Ordering::Relaxed);
     let danach = sys::foto().2;
     kern::kern_abschnitt(|| kern::fenster::mit_welt(kern::fenster::Welt::alle_neu_zeichnen));

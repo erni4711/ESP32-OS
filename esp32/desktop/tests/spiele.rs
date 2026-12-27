@@ -62,7 +62,7 @@ fn menue_offen() -> bool {
 
 #[test]
 fn spiele_im_desktop() {
-    let wurzel = std::env::temp_dir().join("esp32os_s0_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_s0_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(wurzel.join("settings")).unwrap();
     std::fs::write(wurzel.join("settings/esp32os.ini"), "[system]\nsetup=1\n").unwrap();
@@ -75,7 +75,7 @@ fn spiele_im_desktop() {
     std::fs::create_dir_all(&sd).unwrap();
     kern::datei::einhaengen("/sd0/1", &sd);
     desktop::shell::anwendungen_setzen(&desktop::anwendungen());
-    desktop::shell::haken_setzen(desktop::shell::Haken { neustart: || {}, spiel: |id| GESTARTET.store(u32::from(id) + 1, Relaxed) });
+    desktop::shell::haken_setzen(desktop::shell::Haken { neustart: || {}, werkszustand: || {}, spiel: |id| GESTARTET.store(u32::from(id) + 1, Relaxed) });
     kern::starte_name("@start").unwrap();
     std::thread::sleep(Duration::from_millis(2500));
 
@@ -132,6 +132,29 @@ fn spiele_im_desktop() {
     bis(menue_offen, "Ordner Spiele");
     f.tippen(desktop::shell::menue_eintrag_mitte_in("spiele", "@spiel_doom").unwrap());
     bis(|| GESTARTET.load(Relaxed) == u32::from(SpielId::Doom.als_u8()) + 1, "Doom über das Menü");
+
+    // Offene Programme schliessen sich vor dem Spiel und sichern dabei
+    GESTARTET.store(0, Relaxed);
+    kern::starte_name("rechner").unwrap();
+    bis(|| sys::fenster_liste().iter().any(|w| w.titel == "Calculator"), "Rechner offen");
+    desktop::shell::starten("@spiel_pudding");
+    bis(|| GESTARTET.load(Relaxed) == u32::from(SpielId::Pudding.als_u8()) + 1, "Pudding startet");
+    assert!(!sys::fenster_liste().iter().any(|w| w.titel == "Calculator"), "Rechner vorher zu");
+
+    // Klingelt bald der Wecker, sagt das eine Mitteilung vor dem Spiel
+    GESTARTET.store(0, Relaxed);
+    let jetzt = kern::zeit::lokal(kern::zeit::unix()).div_euclid(60);
+    desktop::konfig::WECKER.store((jetzt + 60).rem_euclid(1440) as u32 | 1 << 16, Relaxed);
+    let vorher = desktop::konfig::WECKER_TAGE.swap(127, Relaxed);
+    desktop::shell::starten("@spiel_pudding");
+    bis(|| kern::liste().iter().any(|p| p.name == "@notify" && !p.endet), "Hinweis Wecker");
+    std::thread::sleep(Duration::from_millis(700));
+    foto("z_spiel_wecker");
+    assert_eq!(GESTARTET.load(Relaxed), 0, "erst nach dem zweiten Tipp");
+    desktop::shell::starten("@spiel_pudding");
+    bis(|| GESTARTET.load(Relaxed) == u32::from(SpielId::Pudding.als_u8()) + 1, "zweiter Tipp startet");
+    desktop::konfig::WECKER.store(0, Relaxed);
+    desktop::konfig::WECKER_TAGE.store(vorher, Relaxed);
 
     // Desktop-Symbole: jedes Spiel startet
     for (p, id) in [("@spiel_pudding", SpielId::Pudding), ("@spiel_wuerfelwelt", SpielId::Wuerfelwelt), ("@spiel_quake", SpielId::Quake)] {

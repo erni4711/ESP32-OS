@@ -13,6 +13,8 @@ use crate::konfig::{self, Design, Hintergrund, VERLAEUFE};
 use crate::shell::{LEISTE_H, MOTIVE, NAME, VERSION, bildschirm, starten};
 use crate::ui::{self, Art, Bildlauf, Lage, Schrift, Zeichen, Zug, Zugbild};
 use core::sync::atomic::Ordering::Relaxed;
+use std::rc::Rc;
+use kern::abruf::Nebenher;
 use kern::glatt;
 use kern::sprache::{Sprache, t};
 use kern::thema;
@@ -33,6 +35,8 @@ pub const NTP: u32 = 51;
 pub const FELD_PLUS: u32 = 30;
 pub const FELD_MINUS: u32 = 40;
 pub const UEBERNEHMEN: u32 = 50;
+/// Zeitzone: Liste öffnen und schliessen; Zone 501 + Index in `zonen::ZONEN`.
+pub const ZONE: u32 = 500;
 pub const TOUCHPAD: u32 = 60;
 pub const BEWEGUNG: u32 = 61;
 /// Tastaturlayout: 70 + i (CH, US).
@@ -45,6 +49,8 @@ pub const LEISTE_SPEICHER: u32 = 168;
 /// Z140: Weckton (Reihe `toene::NAMEN`); leise beginnen, Tasten, Mitteilungen.
 pub const WECKTON: u32 = 400;
 pub const TON: u32 = 64;
+/// Satzanfänge gross (in einer Reihe mit [`TON`])
+pub const SATZ_GROSS: u32 = 67;
 /// Sprache: 80 Englisch, 81 Deutsch.
 pub const SPRACHE: u32 = 80;
 /// „Licht aus nach“ 90 + i, „Ruhezustand nach“ 100 + i.
@@ -72,7 +78,11 @@ pub const WETTER_ORT: u32 = 180;
 pub const ALWAYS_ON: u32 = 185;
 pub const PIN: u32 = 182;
 pub const JETZT_SPERREN: u32 = 183;
-/// Z67: „Sperren nach“ 190 + Index in `konfig::SPERREN_WAHL` (190 = Aus).
+pub const PIN_AENDERN: u32 = 184;
+/// Seite „Updates“: alles Eigene im Gerät löschen.
+pub const WERKSZUSTAND: u32 = 181;
+pub const KARTE_SUCHEN: u32 = 188;
+/// Z67: „Sperren nach“ 190 + Index in `konfig::SPERREN_WAHL` (190 = Nie).
 pub const SPERREN: u32 = 190;
 /// Personalisieren: Stil 300 + i, Design 310 + i, Glas 320 + i, Akzent
 /// 330 + i, Symbole 340 + i, Motiv 350 + i, Verlauf 360 + i, eigenes Bild.
@@ -177,6 +187,8 @@ enum Zeile {
     Titel(&'static str),
     /// Fliesstext, umbrochen
     Text(String),
+    /// Stand einer Arbeit mit Zeichen davor (true: kein Fehler)
+    Stand(String, bool),
     Wert {
         id: u32,
         name: &'static str,
@@ -187,6 +199,8 @@ enum Zeile {
         name: &'static str,
         an: bool,
     },
+    /// Seite, die nichts zu zeigen hat: Zeichen und ein Satz, mittig
+    Leer { was: Zeichen, titel: &'static str, satz: &'static str },
     /// Regler mit Namen und Wert (höchstens einer je Seite)
     Regler {
         name: &'static str,
@@ -243,8 +257,12 @@ enum Zeile {
 fn mass() -> (i32, i32) {
     if thema::oldschool() { (20, 590) } else { (198, 420) }
 }
-/// Seitenleiste.
-pub(crate) const LEISTE: Lage = (2, 0, 184, 258);
+/// Abstand des Texts vom Rand in [`Zeile::Stand`].
+const STAND_TEXT: i32 = 30;
+/// Seitenleiste, bis zum selben Rand unten wie die Seite (auch auf 384 Punkten).
+pub(crate) fn leiste() -> Lage {
+    (2, 0, 184, hoehe_seite())
+}
 
 impl Zeile {
     fn hoehe(&self) -> i32 {
@@ -252,23 +270,42 @@ impl Zeile {
             Zeile::Titel(_) => 32,
             Zeile::Text(s) => glatt::umbrechen(Schrift::Klein, s, mass().1).len() as i32 * 18 + 10,
             Zeile::Wert { .. } | Zeile::Schalter { .. } | Zeile::Haken { .. } => 46,
+            Zeile::Stand(s, _) => glatt::umbrechen(Schrift::Text, s, mass().1 - STAND_TEXT).len() as i32 * 20 + 16,
             Zeile::Regler { .. } => 82,
             Zeile::Wahl { .. } => 78,
             Zeile::Farben { .. } => 52,
             Zeile::Kacheln { spalten, hoch, kacheln } => (kacheln.len() as i32 + spalten - 1) / spalten * (hoch + 8),
             Zeile::Knoepfe(_) => 54,
-            Zeile::Balken { .. } => 50,
+            Zeile::Balken { belegt, .. } => if belegt.is_some() { 50 } else { 34 },
             Zeile::Geraet => 78,
             Zeile::Akku(_) => 96,
             Zeile::Uhr(_) => 128,
             // mit dem Rand unten (6) mindestens so hoch wie die Sicht
             Zeile::Wlan(h) => (sicht_hoehe() - 6).max(*h),
+            Zeile::Leer { .. } => sicht_hoehe() - 6,
+        }
+    }
+}
+
+impl Zeile {
+    /// Wo ein Streifen des Inhalts enden darf, wenn die Zeile bei `c` beginnt.
+    fn grenzen(&self, c: i32, aus: &mut Vec<i32>) {
+        match self {
+            // unter dem Bild einer Kachel steht noch ihr Name
+            Zeile::Kacheln { hoch, .. } => aus.extend((c..c + self.hoehe()).step_by((hoch + 8) as usize).flat_map(|c| [c, c + hoch - 20])),
+            Zeile::Wlan(_) => {
+                aus.push(c);
+                aus.extend((c + crate::wlan::KOPF..c + self.hoehe()).step_by(crate::wlan::ZEILE_H as usize));
+            }
+            _ => aus.push(c),
         }
     }
 }
 
 /// Höhe des Arbeitsbereichs.
-const HOCH: i32 = 360 - LEISTE_H - 48 - 6;
+fn hoehe_seite() -> i32 {
+    kern::fenster::hoehe() - LEISTE_H - 48 - 6
+}
 
 /// Oberkante der sichtbaren Zeilen: im Stil „KolibriOS“ unter dem Kopf.
 fn oberkante() -> i32 {
@@ -277,7 +314,7 @@ fn oberkante() -> i32 {
 
 /// Höhe der sichtbaren Seite.
 fn sicht_hoehe() -> i32 {
-    HOCH - oberkante()
+    hoehe_seite() - oberkante()
 }
 
 /// Datum/Uhrzeit-Felder: Tag, Monat, Jahr, Stunde, Minute.
@@ -286,9 +323,17 @@ pub const FELDER: usize = 5;
 pub(crate) struct Zustand {
     pub(crate) seite: Seite,
     lauf: Bildlauf,
+    /// Die Zeilen, wie sie zuletzt gezeichnet wurden (beim Rollen dieselben)
+    zeilen: Rc<Vec<Zeile>>,
     leiste: Bildlauf,
     /// Eingestellte Ortszeit (Tag, Monat, Jahr, Stunde, Minute).
     pub(crate) zeit: [i64; FELDER],
+    /// daran gedreht, aber noch nicht gestellt
+    zeit_geaendert: bool,
+    /// Update liegt bereit, es fehlt nur der Neustart
+    pub(crate) update_fertig: bool,
+    /// Seite „Datum & Zeit“: Die Liste der Zeitzonen ist offen
+    zonen: bool,
     pub(crate) meldung: String,
     /// Die Meldung ist kein Fehler
     pub(crate) meldung_gut: bool,
@@ -296,8 +341,27 @@ pub(crate) struct Zustand {
     /// System (U1): gefundene neuere Version, Stand der Suche/Installation.
     pub(crate) update: Option<kern::aktualisierung::Freigabe>,
     pub(crate) update_text: String,
+    /// `update_text` ist kein Fehler
+    pub(crate) update_gut: bool,
+    /// geladene Prozent, solange installiert wird
+    pub(crate) update_laedt: Option<u32>,
+    /// sucht oder installiert gerade
+    pub(crate) update_arbeitet: bool,
+    /// Die Suche nach Updates läuft nebenher: Ohne Internet dauert sie lange
+    sucht: Option<Nebenher<Result<Option<kern::aktualisierung::Freigabe>, String>>>,
     /// Z78: Zurückholen einmal angetippt (der zweite Tipp gilt)
-    pub(crate) zurueck_frage: bool,
+    pub(crate) zurueck_frage: Option<u32>,
+    /// Ende der letzten Sicherung (1/100 s)
+    gesichert: u32,
+    /// Bildschirm im Kleinen und der Stand des Desktops dazu: Er entsteht aus
+    /// jedem Punkt des Hintergrundbilds, das soll nicht bei jedem Rollen sein
+    klein: core::cell::RefCell<Option<(u32, kern::grafik::Puffer)>>,
+    /// Stellung des Reglers unter dem Finger (0–1000)
+    stelle: Option<i32>,
+    /// Schalter oder Wahl unterwegs: Kennung und Stelle in Tausendsteln
+    gleitet: Option<(u32, i32)>,
+    /// Suche nach der SD-Karte, wie gezeigt ([`kartenstand`])
+    karte: (bool, bool),
 }
 
 pub(crate) fn dauer(s: u32) -> String {
@@ -326,14 +390,21 @@ pub(crate) fn platz_text(pfad: &str) -> Option<(String, i32)> {
 
 /// Angaben zur letzten Sicherung.
 pub(crate) fn sicherung_text(i: &crate::sicherung::Info) -> String {
-    let n = if i.dateien == 1 { t("file", "Datei") } else { t("files", "Dateien") };
-    format!(
-        "{} {}, {} {n}, {}",
-        t("Last:", "Letzte:"),
-        crate::sicherung::zeit_text(i),
-        i.dateien,
-        mb(i.bytes.max(1024))
-    )
+    let n = crate::anzahl(i.dateien as usize, ("file", "Datei"), ("files", "Dateien"));
+    format!("{} {}, {n}, {}", t("Last:", "Letzte:"), crate::sicherung::zeit_text(i), mb(i.bytes.max(1024)))
+}
+
+/// Was ohne SD-Karte zu tun ist.
+pub(crate) fn ohne_karte() -> &'static str {
+    t("Insert an SD card (FAT32). Then settings, appointments, notes and saved games can be backed up here.", "SD-Karte (FAT32) einlegen. Dann lassen sich hier Einstellungen, Termine, Notizen und Spielstände sichern.")
+}
+
+/// Wo das eigene Hintergrundbild liegt, wie es in „Dateien“ steht.
+fn bild_ort(pfad: &str) -> String {
+    match pfad.rsplit_once('/') {
+        Some((_, name)) if !thema::oldschool() => format!("{} / {name}", kolibri::orte::weg_dorthin(pfad)),
+        _ => pfad.into(),
+    }
 }
 
 /// Zeilen der Seite.
@@ -354,7 +425,7 @@ fn aufbau(z: &Zustand) -> Vec<Zeile> {
                     wert: format!("{akku} %"),
                 });
             }
-            let sd = platz_text("/sd0/1").map_or_else(|| t("None inserted", "Keine eingelegt").to_string(), |p| p.0);
+            let sd = platz_text("/sd0/1").map_or_else(|| t("None found", "Keine gefunden").to_string(), |p| p.0);
             v.push(Zeile::Wert { id: seiten_knopf(Seite::Speicher), name: t("SD card", "SD-Karte"), wert: sd });
             let sprache = if kern::sprache::aktuell() == Sprache::Deutsch { "Deutsch" } else { "English" };
             v.push(Zeile::Wert {
@@ -369,11 +440,7 @@ fn aufbau(z: &Zustand) -> Vec<Zeile> {
                 wert: t(stil.0, stil.1).into(),
             });
         }
-        // steht unten eine Meldung, ist dahinter noch Platz: sonst verdeckte
-        // sie das letzte Netz
-        Seite::Wlan => {
-            v.push(Zeile::Wlan(crate::wlan::hoehe(&z.wlan) + if z.wlan.meldung.is_empty() { 0 } else { 36 }))
-        }
+        Seite::Wlan => v.push(Zeile::Wlan(crate::wlan::hoehe(&z.wlan))),
         Seite::Stil => personalisieren(&mut v),
         Seite::Anzeige => {
             v.push(Zeile::Regler {
@@ -398,7 +465,7 @@ fn aufbau(z: &Zustand) -> Vec<Zeile> {
             });
             v.push(Zeile::Wert {
                 id: seiten_knopf(Seite::Energie),
-                name: t("Screen off", "Bildschirm aus"),
+                name: aus_name(dauerhaft(crate::sperre::MODUS.load(Relaxed))),
                 wert: dauer(konfig::BILDSCHIRM_AUS.load(Relaxed)),
             });
         }
@@ -439,14 +506,8 @@ fn aufbau(z: &Zustand) -> Vec<Zeile> {
         Seite::Energie => energie(&mut v),
         Seite::Akku => match konfig::AKKU.load(Relaxed) {
             255 => {
-                v.push(Zeile::Titel(t("Not measurable", "Nicht messbar")));
-                v.push(Zeile::Text(
-                    t(
-                        "This board charges the battery but does not measure its voltage.",
-                        "Diese Platine lädt den Akku, misst seine Spannung aber nicht.",
-                    )
-                    .into(),
-                ));
+                let satz = t("This device charges the battery but cannot tell how full it is.", "Dieses Gerät lädt den Akku, kann aber nicht messen, wie voll er ist.");
+                v.push(Zeile::Leer { was: Zeichen::AkkuRahmen, titel: t("Battery level unknown", "Ladestand unbekannt"), satz });
             }
             p => {
                 v.push(Zeile::Akku(p));
@@ -457,6 +518,11 @@ fn aufbau(z: &Zustand) -> Vec<Zeile> {
                 });
             }
         },
+        Seite::Zeit if z.zonen => {
+            let da = crate::zonen::gewaehlt();
+            v.push(Zeile::Knoepfe(vec![(ZONE, Art::Normal, t("Back", "Zurück").into())]));
+            v.extend(crate::zonen::ZONEN.iter().enumerate().map(|(i, o)| Zeile::Haken { id: ZONE + 1 + i as u32, name: o.name(), an: i == da }));
+        }
         Seite::Zeit => {
             // Internetzeit (W3b): ein/aus, letzter Abgleich
             let an = kern::zeit::ntp_an();
@@ -467,16 +533,18 @@ fn aufbau(z: &Zustand) -> Vec<Zeile> {
                     let l = zeit::lokal(u).rem_euclid(86_400);
                     Some(format!("{} {:02}:{:02}", t("Last set at", "Zuletzt gestellt um"), l / 3600, l / 60 % 60))
                 }
-                (true, None) if kern::wlan::zustand().verbunden => {
-                    Some(t("Waiting for the time server.", "Wartet auf den Zeitserver.").to_string())
-                }
+                (true, None) if kern::wlan::zustand().verbunden => Some(t("The clock is about to set itself.", "Die Uhr stellt sich gleich von selbst.").to_string()),
                 (true, None) => Some(t("Needs Wi-Fi.", "Braucht WLAN.").to_string()),
             };
             if let Some(s) = status {
                 v.push(Zeile::Text(s));
             }
-            v.push(Zeile::Uhr(z.zeit));
-            v.push(Zeile::Knoepfe(vec![(UEBERNEHMEN, Art::Haupt, t("Set clock", "Uhr stellen").into())]));
+            v.push(Zeile::Wert { id: ZONE, name: t("Time zone", "Zeitzone"), wert: crate::zonen::ZONEN[crate::zonen::gewaehlt()].name().into() });
+            // (von Hand nur, wenn es sonst niemand tut)
+            if !an || kern::zeit::ntp_gestellt_um().is_none() {
+                v.push(Zeile::Uhr(z.zeit));
+                v.push(Zeile::Knoepfe(vec![(UEBERNEHMEN, if z.zeit_geaendert { Art::Haupt } else { Art::Normal }, t("Set clock", "Uhr stellen").into())]));
+            }
         }
         Seite::Touch => {
             v.push(Zeile::Schalter {
@@ -499,6 +567,9 @@ fn aufbau(z: &Zustand) -> Vec<Zeile> {
                 gewaehlt: Some(usize::from(us)),
                 aktiv: true,
             });
+            if !thema::oldschool() {
+                v.push(Zeile::Schalter { id: SATZ_GROSS, name: t("Capitalise sentences", "Satzanfänge gross"), an: crate::tastatur::SATZ_GROSS.load(Relaxed) });
+            }
         }
         Seite::Sprache => {
             let s = kern::sprache::aktuell();
@@ -506,8 +577,10 @@ fn aufbau(z: &Zustand) -> Vec<Zeile> {
             v.push(Zeile::Haken { id: SPRACHE + 1, name: "Deutsch", an: s == Sprache::Deutsch });
         }
         Seite::Speicher => {
+            let karte = crate::sicherung::karte_da();
             for (pfad, name) in [("/sd0/1", t("SD card", "SD-Karte")), ("/rd/1", t("Internal", "Intern"))] {
                 match platz_text(pfad) {
+                    None if pfad == "/sd0/1" && !karte => v.push(Zeile::Balken { name, text: t("None found (FAT32 only)", "Keine gefunden (nur FAT32)").into(), belegt: None }),
                     Some((text, belegt)) => v.push(Zeile::Balken { name, text, belegt: Some(belegt) }),
                     None => {
                         v.push(Zeile::Balken {
@@ -518,12 +591,18 @@ fn aufbau(z: &Zustand) -> Vec<Zeile> {
             }
             // Z78: Sicherung auf die SD-Karte
             v.push(Zeile::Titel(t("Backup on the SD card", "Sicherung auf der SD-Karte")));
+            if !karte {
+                v.push(Zeile::Text(ohne_karte().into()));
+                let sucht = kern::datei::KARTE_SUCHT.load(Relaxed);
+                v.push(Zeile::Knoepfe(vec![(KARTE_SUCHEN, if sucht { Art::Aus } else { Art::Haupt }, if sucht { t("Searching...", "Suche...") } else { t("Look for the card", "Karte suchen") }.into())]));
+                return v;
+            }
             let i = crate::sicherung::info();
             v.push(Zeile::Text(match &i {
                 Some(i) => sicherung_text(i),
-                None => t("No backup yet. Holds settings, appointments, bookmarks and saved games, never the Wi-Fi password or the PIN.", "Noch keine Sicherung. Enthält Einstellungen, Termine, Lesezeichen und Spielstände, nie WLAN-Passwort oder PIN.").into(),
+                None => t("No backup yet. Holds settings, appointments, notes, your files and saved games, never the Wi-Fi password or the PIN.", "Noch keine Sicherung. Enthält Einstellungen, Termine, Notizen, eigene Dateien und Spielstände, nie WLAN-Passwort oder PIN.").into(),
             }));
-            let zurueck = if z.zurueck_frage {
+            let zurueck = if z.zurueck_frage.is_some() {
                 (ZURUECKHOLEN, Art::Gefahr, t("Tap again", "Nochmals tippen").to_string())
             } else {
                 (
@@ -542,24 +621,24 @@ fn aufbau(z: &Zustand) -> Vec<Zeile> {
         Seite::System => {
             v.push(Zeile::Wert { id: 0, name: NAME, wert: format!("Version {VERSION}") });
             let geht = kern::aktualisierung::vorhanden();
-            v.push(Zeile::Text(
-                t(
-                    "Updates come from the GitHub release. Connection and checksum are verified.",
-                    "Updates kommen vom GitHub-Release. Verbindung und Prüfsumme werden geprüft.",
-                )
-                .into(),
-            ));
-            if !z.update_text.is_empty() {
-                v.push(Zeile::Titel(""));
-                v.push(Zeile::Text(z.update_text.clone()));
+            v.push(Zeile::Text(t("Updates come from the project page on GitHub and are checked before they are installed.", "Updates kommen von der Projektseite auf GitHub und werden vor dem Installieren geprüft.").into()));
+            // Stand: erst suchen, dann laden mit Balken
+            if let (Some(p), Some(f)) = (z.update_laedt, &z.update) {
+                v.push(Zeile::Balken { name: t("Downloading", "Wird geladen"), text: format!("{}, {p} %", nummer(&f.version)), belegt: Some(p as i32 * 10) });
+            } else if !z.update_text.is_empty() {
+                v.push(Zeile::Stand(z.update_text.replace("...", "…"), z.update_gut));
             }
-            let mut k = vec![(
-                UPDATE_SUCHEN,
-                if geht { Art::Normal } else { Art::Aus },
-                t("Check for updates", "Nach Updates suchen").to_string(),
-            )];
+            // (während der Arbeit nimmt die Seite nur „Abbrechen“ an)
+            let frei = geht && !z.update_arbeitet;
+            let mut k = vec![(UPDATE_SUCHEN, if frei && !z.update_fertig { Art::Normal } else { Art::Aus }, t("Check for updates", "Nach Updates suchen").to_string())];
             if let Some(f) = &z.update {
-                k.push((UPDATE_INSTALLIEREN, Art::Haupt, format!("{} {}", t("Install", "Installieren:"), f.version)));
+                let text = if z.update_fertig {
+                    t("Restart now", "Jetzt neu starten").to_string()
+                } else if kern::sprache::aktuell() == Sprache::Deutsch { format!("{} installieren", nummer(&f.version)) } else { format!("Install {}", nummer(&f.version)) };
+                k.push(match z.update_laedt {
+                    Some(_) => (UPDATE_INSTALLIEREN, Art::Normal, t("Cancel", "Abbrechen").to_string()),
+                    None => (UPDATE_INSTALLIEREN, if frei { Art::Haupt } else { Art::Aus }, text),
+                });
             }
             v.push(Zeile::Knoepfe(k));
             if !geht {
@@ -586,9 +665,17 @@ fn aufbau(z: &Zustand) -> Vec<Zeile> {
             )]));
             #[cfg(feature = "experimental-hati-eapps")]
             v.push(Zeile::Knoepfe(vec![(HATI_ADMIN, Art::Normal, t("Start HATi Admin", "HATi Admin starten").into())]));
+            v.push(Zeile::Titel(t("Factory settings", "Werkszustand")));
+            v.push(Zeile::Text(t("Deletes settings, notes, appointments, pictures, saved games, Wi-Fi passwords and the PIN. The SD card stays as it is.", "Löscht Einstellungen, Notizen, Termine, Bilder, Spielstände, WLAN-Passwörter und PIN. Die SD-Karte bleibt, wie sie ist.").into()));
+            v.push(Zeile::Knoepfe(vec![(WERKSZUSTAND, Art::Gefahr, t("Erase this device", "Gerät zurücksetzen").into())]));
         }
     }
     v
+}
+
+/// „v1.5“ (so heisst die Freigabe) wie die eigene Version: „1.5“.
+fn nummer(version: &str) -> &str {
+    version.trim_start_matches('v')
 }
 
 /// Kacheln zur Wahl des Stils, KolibriOS zuerst; Kennungen `ab` + Stil.
@@ -686,13 +773,11 @@ fn personalisieren(v: &mut Vec<Zeile>) {
     kacheln.push((BILD, t("Own picture", "Eigenes Bild"), Kachelbild::Datei, matches!(akt, Hintergrund::Bild(_))));
     v.push(Zeile::Kacheln { spalten: 3, hoch: 100, kacheln });
     if let Hintergrund::Bild(pfad) = &akt {
-        v.push(Zeile::Text(format!("{} {pfad}", t("Own picture:", "Eigenes Bild:"))));
+        v.push(Zeile::Text(format!("{} {}", t("Own picture:", "Eigenes Bild:"), bild_ort(pfad))));
     }
     v.push(Zeile::Titel(t("Widgets on the desktop", "Widgets auf dem Desktop")));
     let bits = crate::widgets::AN.load(Relaxed);
-    // (im Stil „KolibriOS“ gibt es nur die ersten)
-    let n = if stil == thema::OLDSCHOOL { crate::widgets::ALLE_ALT } else { crate::widgets::ALLE.len() };
-    for (i, k) in crate::widgets::ALLE[..n].iter().enumerate() {
+    for (i, k) in crate::widgets::angeboten() {
         v.push(Zeile::Schalter { id: WIDGET + i as u32, name: k.name(), an: bits & k.bit() != 0 });
     }
     if stil != thema::OLDSCHOOL {
@@ -702,57 +787,44 @@ fn personalisieren(v: &mut Vec<Zeile>) {
     v.push(Zeile::Wert { id: WETTER_ORT, name: t("Place for the weather", "Ort für das Wetter"), wert: ort });
 }
 
+/// „Dauerhaft anzeigen“: 0 aus, 1 Uhr, 2 Fotos.
+fn dauerhaft(m: u8) -> usize {
+    use crate::sperre::*;
+    if m & (SPERRE_AN | ALWAYS_ON) != SPERRE_AN | ALWAYS_ON { 0 } else { 1 + usize::from(m & FOTOS != 0) }
+}
+
+/// Was nach der Zeit ohne Berührung kommt: Bei „Dauerhaft anzeigen“ geht der
+/// Bildschirm nicht aus.
+fn aus_name(stufe: usize) -> &'static str {
+    [t("Screen off after", "Bildschirm aus nach"), t("Show clock after", "Uhr zeigen nach"), t("Show photos after", "Fotos zeigen nach")][stufe]
+}
+
 /// Seite „Sperre & Energie“ (Z67: Zeiten wie bei Windows – erst sperren,
 /// später Licht aus bzw. Always-on, dann Ruhezustand; alles ohne Berührung).
 fn energie(v: &mut Vec<Zeile>) {
     let m = crate::sperre::MODUS.load(Relaxed);
     let sperre = m & crate::sperre::SPERRE_AN != 0;
-    let aod = sperre && m & crate::sperre::ALWAYS_ON != 0;
     let kurz = |s: u32, null: &str| if s == 0 { null.to_string() } else { dauer(s) };
     let nach = crate::sperre::SPERREN_NACH.load(Relaxed);
     let gewaehlt = if sperre { konfig::SPERREN_WAHL.iter().position(|&s| s == nach && s != 0) } else { Some(0) };
-    v.push(Zeile::Wahl {
-        id: SPERREN,
-        name: t("Lock after", "Sperren nach"),
-        texte: konfig::SPERREN_WAHL.iter().map(|&s| kurz(s, t("Off", "Aus"))).collect(),
-        gewaehlt,
-        aktiv: true,
-    });
-    let stufe = match (aod, m & crate::sperre::FOTOS != 0) {
-        (false, _) => 0,
-        (true, false) => 1,
-        (true, true) => 2,
-    };
-    v.push(Zeile::Wahl {
-        id: ALWAYS_ON,
-        name: t("Always-on display", "Always-on-Anzeige"),
-        texte: vec![t("Off", "Aus").into(), t("Clock", "Uhr").into(), t("Photos", "Fotos").into()],
-        gewaehlt: Some(stufe),
-        aktiv: true,
-    });
+    v.push(Zeile::Wahl { id: SPERREN, name: t("Lock after", "Sperren nach"), texte: konfig::SPERREN_WAHL.iter().map(|&s| kurz(s, t("Never", "Nie"))).collect(), gewaehlt, aktiv: true });
+    let stufe = dauerhaft(m);
+    v.push(Zeile::Wahl { id: ALWAYS_ON, name: t("Always-on display", "Dauerhaft anzeigen"), texte: vec![t("Off", "Aus").into(), t("Clock", "Uhr").into(), t("Photos", "Fotos").into()], gewaehlt: Some(stufe), aktiv: true });
     let aus = konfig::BILDSCHIRM_AUS.load(Relaxed);
-    let name = if aod { t("Always-on after", "Always-on nach") } else { t("Screen off after", "Bildschirm aus nach") };
-    v.push(Zeile::Wahl {
-        id: AUS,
-        name,
-        texte: konfig::AUS_WAHL.iter().map(|&s| kurz(s, t("Never", "Nie"))).collect(),
-        gewaehlt: konfig::AUS_WAHL.iter().position(|&s| s == aus),
-        aktiv: true,
-    });
+    v.push(Zeile::Wahl { id: AUS, name: aus_name(stufe), texte: konfig::AUS_WAHL.iter().map(|&s| kurz(s, t("Never", "Nie"))).collect(), gewaehlt: konfig::AUS_WAHL.iter().position(|&s| s == aus), aktiv: true });
     // mit Always-on gibt es keinen Ruhezustand
     let ruhe = konfig::RUHE_NACH.load(Relaxed);
-    v.push(Zeile::Wahl {
-        id: RUHE,
-        name: t("Sleep after", "Ruhezustand nach"),
-        texte: konfig::RUHE_WAHL.iter().map(|&s| kurz(s, t("Never", "Nie"))).collect(),
-        gewaehlt: konfig::RUHE_WAHL.iter().position(|&s| s == ruhe),
-        aktiv: !aod,
-    });
+    v.push(Zeile::Wahl { id: RUHE, name: t("Sleep after", "Ruhezustand nach"), texte: konfig::RUHE_WAHL.iter().map(|&s| kurz(s, t("Never", "Nie"))).collect(), gewaehlt: konfig::RUHE_WAHL.iter().position(|&s| s == ruhe), aktiv: stufe == 0 });
+    if stufe != 0 {
+        v.push(Zeile::Text(t("The device does not sleep while the always-on display is on.", "Solange „Dauerhaft anzeigen“ an ist, geht das Gerät nicht in den Ruhezustand.").into()));
+    }
     let pin = crate::sperre::PIN.load(Relaxed) != 0;
-    v.push(Zeile::Knoepfe(vec![
-        (PIN, Art::Normal, if pin { t("Remove PIN", "PIN entfernen") } else { t("Set a PIN", "PIN festlegen") }.into()),
-        (JETZT_SPERREN, Art::Normal, t("Lock now", "Jetzt sperren").into()),
-    ]));
+    let mut k = vec![(PIN, Art::Normal, if pin { t("Remove PIN", "PIN entfernen") } else { t("Set a PIN", "PIN festlegen") }.to_string())];
+    if pin {
+        k.push((PIN_AENDERN, Art::Normal, t("Change PIN", "PIN ändern").into()));
+    }
+    k.push((JETZT_SPERREN, Art::Normal, t("Lock now", "Jetzt sperren").into()));
+    v.push(Zeile::Knoepfe(k));
     v.push(Zeile::Titel(t("Clock on the lock screen", "Uhr auf dem Sperrbildschirm")));
     let uhr = crate::uhrstile::gewaehlt();
     let kacheln = crate::uhrstile::NAMEN
@@ -843,8 +915,10 @@ pub fn regler_x(v: u8, min: u8, max: u8) -> i32 {
 /// Kleines Bild eines Hintergrunds (Kachel, Gerät) in den Zeichner.
 pub(crate) struct Kleinbilder {
     motive: Vec<kern::grafik::Puffer>,
-    /// der jetzige Hintergrund (Vorschau der Stile)
-    grund: Option<kern::grafik::Puffer>,
+    /// der jetzige Hintergrund (Vorschau der Stile), mit dem Stand, für den
+    /// er gilt: den ganzen Desktop dafür zu lesen kostet am Gerät mehr als
+    /// die halbe Seite, darum bleibt er
+    grund: Option<(Grundstand, kern::grafik::Puffer)>,
     /// Z95: Symbole der Vorschau, je Satz drei, mit dem Aussehen, für das sie
     /// gelten: sie bei jedem Rollschritt neu auszupacken kostete am Board so
     /// viel wie alles Zeichnen
@@ -853,6 +927,13 @@ pub(crate) struct Kleinbilder {
 
 const KB: i32 = 128;
 const KH: i32 = 72;
+
+/// Hintergrund und Design, für die ein Vorschaubild gilt.
+type Grundstand = (u32, bool);
+
+fn grundstand(dunkel: bool) -> Grundstand {
+    (kern::glas::DESKTOP_STAND.load(Relaxed), dunkel)
+}
 
 impl Kleinbilder {
     pub(crate) fn neu() -> Kleinbilder {
@@ -865,10 +946,18 @@ impl Kleinbilder {
     /// des Desktops verkleinert, ohne etwas zu laden (die Ersteinrichtung
     /// hat dafür zu wenig Speicher).
     pub(crate) fn laden_erstes(&mut self, dunkel: bool) {
-        self.grund = Some(match kern::glas::desktop() {
-            Some(k) => k.verkleinert(KB as usize, KH as usize),
-            None => crate::shell::hintergrund_puffer(&Hintergrund::Verlauf(0), dunkel, KB, KH),
-        });
+        if self.veraltet(dunkel) {
+            // (den alten zuerst weg: Speicher)
+            self.grund = None;
+            let stand = grundstand(dunkel);
+            self.grund = Some((stand, match kern::glas::desktop() {
+                Some(k) => k.verkleinert(KB as usize, KH as usize),
+                None => crate::shell::hintergrund_puffer(&Hintergrund::Verlauf(0), dunkel, KB, KH),
+            }));
+        }
+    }
+    fn veraltet(&self, dunkel: bool) -> bool {
+        self.grund.as_ref().is_none_or(|g| g.0 != grundstand(dunkel))
     }
     /// Für die Seite „Personalisieren“: sofort der jetzige Hintergrund, die
     /// Motive (je ein JPEG) danach einzeln mit [`Self::naechstes`] – die
@@ -880,14 +969,15 @@ impl Kleinbilder {
     fn unvollstaendig(&self) -> bool {
         self.grund.is_some() && self.motive.len() < MOTIVE.len()
     }
-    /// Das nächste Motiv verkleinern; true, wenn das das letzte war.
-    fn naechstes(&mut self, dunkel: bool) -> bool {
+    /// Das nächste Motiv verkleinern.
+    fn naechstes(&mut self, dunkel: bool) {
         let i = self.motive.len();
         self.motive.push(crate::shell::hintergrund_puffer(&Hintergrund::Motiv(i), dunkel, KB, KH));
-        !self.unvollstaendig()
     }
+    /// Nur der kleine Grund bleibt: Damit steht „Personalisieren“ beim
+    /// nächsten Mal sofort.
     fn weg(&mut self) {
-        *self = Kleinbilder::neu();
+        *self = Kleinbilder { grund: self.grund.take(), ..Kleinbilder::neu() };
     }
     /// Symbole des Satzes `art` auspacken, wenn sie noch fehlen (vor dem
     /// Zeichnen: das belegt Speicher).
@@ -896,14 +986,14 @@ impl Kleinbilder {
         let mut v = self.symbole.borrow_mut();
         v.retain(|s| s.1 == stand);
         if !v.iter().any(|s| s.0 == art) {
-            v.push((art, stand, [0usize, 9, 65].map(|i| crate::symbole::holen_als(art, i, 40))));
+            v.push((art, stand, [0usize, 9, 65].map(|i| crate::symbole::holen_als(art, i, if thema::oldschool() { 40 } else { 32 }))));
         }
     }
 }
 
 /// Puffer mit runden Ecken einsetzen (im Stil „KolibriOS“ eckig).
 pub(crate) fn z_bild_rund(z: &mut kern::grafik::Zeichner<'_>, p: &kern::grafik::Puffer, x: i32, y: i32, r: i32) {
-    z.bild_rund(x, y, p.w as i32, &p.px, if thema::oldschool() { 0 } else { r });
+    z.puffer_rund(p, x, y, if thema::oldschool() { 0 } else { r });
 }
 
 /// Farbkreis „automatisch“: alle Farben rundherum, innen die jetzige `c`.
@@ -912,7 +1002,9 @@ fn z_farbrad(z: &mut kern::grafik::Zeichner<'_>, (cx, cy): (i32, i32), r: i32, c
     // zusammenpassen
     const RUND: [usize; 8] = [5, 6, 7, 1, 0, 2, 3, 4];
     let farben = RUND.map(|i| kern::grafik::zu565(thema::akzent_von(i)));
-    for y in -r..r {
+    z.geraet(|z, l| {
+        let (cx, cy, r) = (l.x(cx), l.y(cy), l.l(r));
+        for y in -r..r {
         for x in -r..r {
             let deckung = kern::grafik::eckendeckung(
                 if x < 0 { x + r } else { r - 1 - x },
@@ -929,7 +1021,8 @@ fn z_farbrad(z: &mut kern::grafik::Zeichner<'_>, (cx, cy): (i32, i32), r: i32, c
             };
             z.mischen565_bei(cx + x, cy + y, farben[achtel], deckung);
         }
-    }
+        }
+    });
     ui::z_schleier(z, (cx - r + 6, cy - r + 6, 2 * r - 12, 2 * r - 12), r - 6, (c, 256));
 }
 
@@ -976,10 +1069,11 @@ fn z_stilbild(z: &mut kern::grafik::Zeichner<'_>, (x, y, w, h): Lage, stil: u8) 
 }
 
 #[allow(non_snake_case)]
-fn zeile_zeichnen(z: &Zustand, k: &Kleinbilder, zeile: &Zeile, y: i32, letzte: bool) {
+fn zeile_zeichnen(z: &Zustand, k: &Kleinbilder, zeile: &Zeile, y: i32, letzte: bool, teil: &ui::Teil) {
     let f = ui::farben();
-    let sicht = sicht_lage();
+    let sicht = teil.sicht;
     let (X, B) = mass();
+    let gleitet = |id: u32, ruht: i32| z.gleitet.filter(|g| g.0 == id).map_or(ruht * 1000, |g| g.1);
     match zeile {
         Zeile::Titel(s) => ui::text(X, y + 19, B, Schrift::KleinFett, s, f.text2),
         Zeile::Text(s) => {
@@ -990,8 +1084,18 @@ fn zeile_zeichnen(z: &Zustand, k: &Kleinbilder, zeile: &Zeile, y: i32, letzte: b
                 }
             });
         }
+        Zeile::Stand(s, gut) => {
+            let zeilen = glatt::umbrechen(Schrift::Text, s, B - STAND_TEXT);
+            sys::malen(|m| {
+                let (was, farbe) = if *gut { (Zeichen::Info, thema::akzent_text()) } else { (Zeichen::Warnung, f.orange) };
+                ui::z_zeichen(m, X + 10, y + 17, 20, was, farbe);
+                for (i, s) in zeilen.iter().enumerate() {
+                    ui::z_text(m, X + STAND_TEXT, y + 17 + i as i32 * 20, B, Schrift::Text, s, f.text);
+                }
+            });
+        }
         Zeile::Wert { id, name, wert } => ui::wert_zeile_in(*id, (X, y, B, 46), name, wert, !letzte, sicht),
-        Zeile::Schalter { id, name, an } => ui::schalter_zeile_in(*id, (X, y, B, 46), name, *an, !letzte, sicht),
+        Zeile::Schalter { id, name, an } => ui::schalter_zeile_in(*id, (X, y, B, 46), name, gleitet(*id, i32::from(*an)), !letzte, sicht),
         Zeile::Haken { id, name, an } => {
             sys::malen(|m| {
                 ui::z_text(m, X, y + 23, B - 40, Schrift::Text, name, f.text);
@@ -1005,7 +1109,7 @@ fn zeile_zeichnen(z: &Zustand, k: &Kleinbilder, zeile: &Zeile, y: i32, letzte: b
         Zeile::Regler { name, wert, min, max, links, rechts } => {
             let (rx, ry, rw, rh) = regler_flaeche(y);
             let cy = ry + rh / 2;
-            let stelle = i32::from(wert - min) * 1000 / i32::from(max - min);
+            let stelle = z.stelle.unwrap_or(i32::from(wert - min) * 1000 / i32::from(max - min));
             sys::malen(|m| {
                 ui::z_text(m, X, y + 20, B - 60, Schrift::Text, name, f.text);
                 ui::z_rechts(
@@ -1026,9 +1130,12 @@ fn zeile_zeichnen(z: &Zustand, k: &Kleinbilder, zeile: &Zeile, y: i32, letzte: b
             });
         }
         Zeile::Wahl { id, name, texte, gewaehlt, aktiv } => {
-            ui::text(X, y + 15, B, Schrift::Text, name, if *aktiv { f.text } else { f.text3 });
+            // wie die Überschrift über Kacheln: Name, darunter die Wahl
+            let (stil, farbe) = if thema::oldschool() { (Schrift::Text, f.text) } else { (Schrift::KleinFett, f.text2) };
+            ui::text(X, y + 15, B, stil, name, if *aktiv { farbe } else { f.text3 });
             let t: Vec<&str> = texte.iter().map(String::as_str).collect();
-            ui::reiter_in(*id, (X, y + 30, B, 40), &t, *gewaehlt, *aktiv, sicht);
+            let l = if thema::oldschool() { (X, y + 30, B, 40) } else { (X, y + 28, B, ui::REITER_H) };
+            ui::reiter_in(*id, l, &t, gewaehlt.map(|i| gleitet(*id, i as i32)), *aktiv, sicht);
         }
         Zeile::Farben { id, gewaehlt } => {
             let n = thema::AKZENTE.len();
@@ -1054,11 +1161,12 @@ fn zeile_zeichnen(z: &Zustand, k: &Kleinbilder, zeile: &Zeile, y: i32, letzte: b
                 ui::ziel_in(id + i as u32, (X + schritt * i, y, schritt, 48), sicht);
             }
         }
-        Zeile::Kacheln { spalten, hoch, kacheln } => kacheln_zeichnen(k, (X, B), *spalten, *hoch, kacheln, y, sicht),
+        Zeile::Kacheln { spalten, hoch, kacheln } => kacheln_zeichnen(k, (X, B), *spalten, *hoch, kacheln, y, teil),
         Zeile::Knoepfe(v) => {
             let b = (B - (v.len() as i32 - 1) * 10) / v.len().max(1) as i32;
-            // ein Knopf allein wirkt über die ganze Breite zu wuchtig
-            let b = if v.len() == 1 { b.min(220) } else { b };
+            // ein Knopf allein wirkt über die ganze Breite zu wuchtig: so
+            // breit wie einer von zweien
+            let b = if v.len() == 1 { b.min(if thema::oldschool() { 220 } else { (B - 10) / 2 }) } else { b };
             for (i, (id, art, s)) in v.iter().enumerate() {
                 let l = (X + i as i32 * (b + 10), y + 6, b, 42);
                 sys::malen(|m| ui::z_knopf(m, f, l, *art, None, s));
@@ -1069,31 +1177,37 @@ fn zeile_zeichnen(z: &Zustand, k: &Kleinbilder, zeile: &Zeile, y: i32, letzte: b
         Zeile::Balken { name, text, belegt } => sys::malen(|m| {
             ui::z_text(m, X, y + 14, 160, Schrift::Text, name, f.text);
             ui::z_rechts(m, X + B, y + 14, B - 170, Schrift::Klein, text, f.text2);
-            ui::z_balken(m, f, (X, y + 28, B, 10), belegt.unwrap_or(0));
+            // ohne Speicher gibt es nichts zu füllen: kein leerer Balken
+            if let Some(b) = belegt {
+                ui::z_balken(m, f, (X, y + 28, B, 10), *b);
+            }
         })
         .unwrap_or(()),
         Zeile::Geraet => {
-            let bild = kern::glas::desktop();
+            // Bildschirm im Kleinen
+            let mut bild = z.klein.borrow_mut();
+            let k = kern::glas::desktop();
+            if bild.as_ref().map(|b| b.0) != k.as_ref().map(|k| k.stand()) {
+                *bild = k.map(|k| geraet_bild(&k));
+            }
             sys::malen(|m| {
                 m.rund(X, y + 4, 106, 64, kern::grafik::Ecken::rund(if thema::oldschool() { 0 } else { 9 }), 0x10151F);
-                if let Some(k) = &bild {
-                    // Bildschirm im Kleinen: jeder 6. bis 7. Punkt
-                    for j in 0..54 {
-                        for i in 0..96 {
-                            m.setzen565(X + 5 + i, y + 9 + j, k.punkt(i * 640 / 96 + 3, j * 360 / 54 + 3));
-                        }
-                    }
+                if let Some((_, p)) = &*bild {
+                    m.puffer_rund(p, X + 5, y + 9, 0);
                 }
                 ui::z_text(m, X + 124, y + 26, B - 130, Schrift::Gross, NAME, f.text);
                 ui::z_text(m, X + 124, y + 50, B - 130, Schrift::Klein, &format!("Version {VERSION}"), f.text2);
             });
+        }
+        Zeile::Leer { was, titel, satz } => {
+            crate::netzwerk::leerzustand((X, y, B, sicht_hoehe() - 16), *was, titel, satz, false);
         }
         Zeile::Akku(p) => sys::malen(|m| {
             let (bx, by) = (X, y + 14);
             ui::z_schleier(m, (bx, by, 124, 60), 16, f.bahn);
             ui::z_schleier(m, (bx + 127, by + 20, 7, 20), 3, f.bahn);
             let b = (112 * i32::from(*p) / 100).max(12);
-            ui::z_schleier(m, (bx + 6, by + 6, b, 48), 11, (if *p < 20 { f.rot } else { f.gruen }, 256));
+            ui::z_schleier(m, (bx + 6, by + 6, b, 48), 11, (if *p < 20 { f.rot } else { thema::GRUEN_FLAECHE }, 256));
             ui::z_text(m, bx + 156, by + 22, 200, Schrift::Riesig, &format!("{p} %"), f.text);
             ui::z_text(
                 m,
@@ -1107,7 +1221,31 @@ fn zeile_zeichnen(z: &Zustand, k: &Kleinbilder, zeile: &Zeile, y: i32, letzte: b
         })
         .unwrap_or(()),
         Zeile::Uhr(w) => uhr_zeichnen((X, y, B), w, FELD_PLUS, FELD_MINUS, sicht),
-        Zeile::Wlan(_) => crate::wlan::zeichnen(&z.wlan, (X, y, B), sicht, WLAN_ZEILEN, WLAN),
+        Zeile::Wlan(_) => crate::wlan::zeichnen(&z.wlan, (X, y, B), teil, WLAN_ZEILEN, WLAN),
+    }
+}
+
+/// Der Schreibtisch im Kleinen ([`Zeile::Geraet`]) und zu welchem Stand er
+/// gehört. Ihn zu rechnen dauert am Waveshare 67 ms.
+static GERAET: std::sync::Mutex<Option<(u32, kern::grafik::Puffer)>> = std::sync::Mutex::new(None);
+
+/// Das Bild von `k` für [`Zeile::Geraet`]: das vorbereitete, sonst ein neues.
+fn geraet_bild(k: &kern::glas::Kulisse) -> (u32, kern::grafik::Puffer) {
+    crate::shell::sperre_vorbereiten(&GERAET);
+    // (nur mit Platz für die Kopie: Wer mit der Sperre in der Hand an „Speicher
+    // voll“ endet, gibt sie nie mehr her)
+    let passt = kern::sys::programm_speicher_groesster_block().is_none_or(|b| b >= 2 * kern::mass::display().anzahl(96, 54).unwrap_or(0) + 4096);
+    let da = passt.then(|| kern::geschuetzt(|| GERAET.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|b| b.0 == k.stand()).cloned()));
+    da.flatten().unwrap_or_else(|| (k.stand(), k.verkleinert(96, 54)))
+}
+
+/// In Ruhe von der Taskleiste gerufen: das nächste Mal öffnen sich die
+/// Einstellungen ohne diese Wartezeit.
+pub(crate) fn geraet_vorbereiten() {
+    let Some(k) = kern::glas::desktop() else { return };
+    let b = geraet_bild(&k);
+    if kern::sys::system_belegung_moeglich(2 * b.1.px.len()) {
+        kern::kern_abschnitt(|| *GERAET.lock().unwrap_or_else(|e| e.into_inner()) = Some(b.clone()));
     }
 }
 
@@ -1116,11 +1254,11 @@ fn zeile_zeichnen(z: &Zustand, k: &Kleinbilder, zeile: &Zeile, y: i32, letzte: b
 pub(crate) fn uhr_zeichnen((x0, y, b0): (i32, i32, i32), w: &[i64; FELDER], plus: u32, minus: u32, sicht: Lage) {
     let f = ui::farben();
     let namen = [t("Day", "Tag"), t("Month", "Monat"), t("Year", "Jahr"), t("Hour", "Stunde"), t("Minute", "Minute")];
-    let b = b0 / FELDER as i32;
     for (i, name) in namen.iter().enumerate() {
-        let x = x0 + b * i as i32;
         let wert = if i == 2 { format!("{}", w[i]) } else { format!("{:02}", w[i]) };
         if thema::oldschool() {
+            let b = b0 / FELDER as i32;
+            let x = x0 + b * i as i32;
             // früher: Name, darunter + und − als Knöpfe
             sys::malen(|m| {
                 ui::z_mitte(m, x, y + 8, b, Schrift::Text, name, f.text2);
@@ -1130,15 +1268,18 @@ pub(crate) fn uhr_zeichnen((x0, y, b0): (i32, i32, i32), w: &[i64; FELDER], plus
             ui::knopf(minus + i as u32, (x + 3, y + 86, b - 6, 42), Art::Normal, "-");
             continue;
         }
+        // von Rand zu Rand, 6 Punkte dazwischen
+        let schritt = (b0 + 6) / FELDER as i32;
+        let (x, b) = (x0 + schritt * i as i32, schritt - 6);
         sys::malen(|m| {
-            ui::z_schleier(m, (x + 3, y + 2, b - 6, 122), 16, f.fuellung);
+            ui::z_schleier(m, (x, y + 2, b, 122), 16, f.fuellung);
             ui::z_zeichen(m, x + b / 2, y + 20, 20, Zeichen::Hoch, f.text2);
             ui::z_mitte(m, x, y + 54, b, Schrift::Gross, &wert, f.text);
             ui::z_mitte(m, x, y + 77, b, Schrift::Klein, name, f.text2);
             ui::z_zeichen(m, x + b / 2, y + 106, 20, Zeichen::Runter, f.text2);
         });
-        ui::ziel_in(plus + i as u32, (x + 3, y + 2, b - 6, 44), sicht);
-        ui::ziel_in(minus + i as u32, (x + 3, y + 84, b - 6, 40), sicht);
+        ui::ziel_in(plus + i as u32, (x, y + 2, b, 44), sicht);
+        ui::ziel_in(minus + i as u32, (x, y + 84, b, 40), sicht);
     }
 }
 
@@ -1151,27 +1292,34 @@ pub(crate) fn kacheln_zeichnen(
     hoch: i32,
     kacheln: &[(u32, &'static str, Kachelbild, bool)],
     y: i32,
-    sicht: Lage,
+    teil: &ui::Teil,
 ) {
     let f = ui::farben();
     let bb = (b0 - (spalten - 1) * 10) / spalten;
     let kulisse = kern::glas::desktop();
     for (i, (id, name, bild, an)) in kacheln.iter().enumerate() {
         let (x, ky) = (x0 + i as i32 % spalten * (bb + 10), y + i as i32 / spalten * (hoch + 8));
-        if ky + hoch < 0 || ky > HOCH {
+        // (der Rahmen der gewählten steht etwas über)
+        if !teil.zeigt(ky - 2, hoch + 2) {
             continue;
         }
-        let bild_h = hoch - 24;
-        let (bx, by) = (x + (bb - KB) / 2, ky + 2);
+        // die Bilder reichen von Rand zu Rand wie alles andere auf der Seite,
+        // alle gleich hoch wie die Motive
+        let alt = thema::oldschool();
+        let bild_h = hoch - if alt { 24 } else { 26 };
+        let (bx, by) = (if alt || spalten < 2 { x + (bb - KB) / 2 } else { x0 + i as i32 % spalten * (b0 - KB) / (spalten - 1) }, ky + 2);
+        let x = if alt { x } else { bx - (bb - KB) / 2 };
         if let Kachelbild::Symbole(a) = bild {
             k.symbole_bereit(*a);
         }
         let symbole = k.symbole.borrow();
         sys::malen(|m| {
-            if *an {
-                ui::z_schleier(m, (bx - 4, by - 4, KB + 8, bild_h + 6), 16, (thema::akzent(), 256));
-            }
             let l = (bx, by, KB, bild_h - 2);
+            if *an && alt {
+                ui::z_schleier(m, (bx - 4, by - 4, KB + 8, bild_h + 6), 16, (thema::akzent(), 256));
+            } else if *an {
+                m.ring((bx - 4, by - 4, KB + 8, bild_h + 6), 16, 2, thema::akzent());
+            }
             match bild {
                 Kachelbild::Motiv(n) => {
                     if let Some(p) = k.motive.get(*n) {
@@ -1180,13 +1328,14 @@ pub(crate) fn kacheln_zeichnen(
                 }
                 Kachelbild::Verlauf(n) => {
                     let v = VERLAEUFE[*n];
-                    let r = if thema::oldschool() { 0 } else { 12 };
-                    m.rund_mit(bx, by, KB, bild_h - 2, kern::grafik::Ecken::rund(r), 32, &|j| {
-                        kern::grafik::zu565(thema::misch(v.2, v.3, j * 256 / KH))
-                    });
+                    if alt {
+                        m.rund_mit(bx, by, KB, bild_h - 2, kern::grafik::Ecken::rund(0), 32, &|j| kern::grafik::zu565(thema::misch(v.2, v.3, j * 256 / KH)));
+                    } else {
+                        m.verlauf(l, 12, v.2, v.3);
+                    }
                 }
                 Kachelbild::Stil(s) => {
-                    if let Some(p) = k.grund.as_ref() {
+                    if let Some((_, p)) = k.grund.as_ref() {
                         z_bild_rund(m, p, bx, by, 12);
                     }
                     let alt = m.clip;
@@ -1205,6 +1354,9 @@ pub(crate) fn kacheln_zeichnen(
                     }
                     ui::z_schleier(m, l, 12, f.fuellung);
                     let schirm = (m.schirm.0 + m.ox, m.schirm.1 + m.oy);
+                    // 32 Punkte: so gross sind die klassischen Symbole, sie
+                    // bleiben scharf, und die Platten der neuen berühren sich nicht
+                    let g = if alt { 36 } else { 32 };
                     for (n, s) in symbole.iter().filter(|s| s.0 == *a).flat_map(|s| &s.2).enumerate() {
                         crate::symbole::zeichnen_als(
                             *a,
@@ -1212,7 +1364,7 @@ pub(crate) fn kacheln_zeichnen(
                             s,
                             bx + 24 + n as i32 * 40,
                             by + (bild_h - 2) / 2,
-                            36,
+                            g,
                             kulisse.as_deref(),
                             schirm,
                             true,
@@ -1221,9 +1373,7 @@ pub(crate) fn kacheln_zeichnen(
                 }
                 Kachelbild::Uhr(n) => {
                     // Sperrbild angedeutet: dunkles Blau, zehn nach zehn
-                    m.rund_mit(bx, by, KB, bild_h - 2, kern::grafik::Ecken::rund(12), 32, &|j| {
-                        kern::grafik::zu565(thema::misch(0x3D5A9C, 0x182850, j * 256 / KH))
-                    });
+                    m.verlauf(l, 12, 0x3D5A9C, 0x182850);
                     let farben = crate::uhrstile::Farben {
                         text: 0xFFFFFF,
                         blass: 0x8495BC,
@@ -1248,12 +1398,17 @@ pub(crate) fn kacheln_zeichnen(
             }
             ui::z_mitte(m, x, ky + hoch - 10, bb, if *an { Schrift::KleinFett } else { Schrift::Klein }, name, f.text);
         });
-        ui::ziel_in(*id, (x, ky, bb, hoch), sicht);
+        teil.ziel(*id, (x, ky, bb, hoch));
     }
 }
 
+/// Wird die SD-Karte gerade gesucht, und ist eine da?
+fn kartenstand() -> (bool, bool) {
+    (kern::datei::KARTE_SUCHT.load(Relaxed), crate::sicherung::karte_da())
+}
+
 fn zeichnen(z: &mut Zustand, k: &Kleinbilder) {
-    let f = ui::farben();
+    z.karte = kartenstand();
     let titel = t("Settings", "Einstellungen");
     let alt = thema::oldschool();
     if alt && z.seite != Seite::Stil {
@@ -1269,137 +1424,188 @@ fn zeichnen(z: &mut Zustand, k: &Kleinbilder) {
         sys::neuzeichnen(2);
         return;
     }
-    let sicht_h = sicht_hoehe();
-    let zeilen = aufbau(z);
-    let inhalt: i32 = zeilen.iter().map(Zeile::hoehe).sum::<i32>() + 6;
-    z.lauf.setzen(z.lauf.oben, inhalt, sicht_h);
     sys::neuzeichnen(1);
     let (sw, sh) = bildschirm();
     sys::fenster((sw - 1) as u32, (sh - LEISTE_H - 1) as u32, 0x33 << 24 | 0xF0F0F0, 0, Some(titel));
     sys::titel(titel);
+    // (erst jetzt: Wie viel auf der Karte frei ist, weiss sie erst nach rund
+    // 80 ms, und so lange steht das leere Fenster schon da)
+    z.zeilen = Rc::new(aufbau(z));
     ui::seite();
-    let gewaehlt = stelle(z.seite);
-    let namen: Vec<_> = SEITEN.iter().map(|s| ui::Seite { was: s.4, name: t(s.2, s.3) }).collect();
-    let oben = z.leiste.oben;
     if alt {
         crate::alt::seiten::kopf(z.seite);
     } else {
-        let mut ziele = Vec::with_capacity(namen.len());
-        let mut kanten = ui::leisten_kanten(LEISTE, namen.len(), oben);
-        sys::malen(|m| {
-            ui::z_seitenleiste(m, LEISTE, &namen, gewaehlt, oben, &mut kanten, &mut ziele);
-            let (x, y, w, h) = LEISTE;
-            ui::z_bildlauf(m, f, (x + w - 6, y + 8, 3, h - 16), namen.len() as i32 * ui::SEITE_ZEILE + 10, h, oben);
-        });
-        for (i, l) in ziele {
-            ui::ziel_in(SEITE + i as u32, l, LEISTE);
-        }
+        let mut lauf = z.leiste;
+        mit_leiste(z, |l| l.zeichnen(&mut lauf));
+        z.leiste = lauf;
     }
-    zeilen_zeichnen(z, k, &zeilen, inhalt);
-    meldung_zeichnen(z);
+    let meldung = meldung(z);
+    mit_seite(z, k, |r, lauf, malen| r.zeichnen(lauf, malen));
+    if let Some((text, gut)) = meldung {
+        let (x0, b0) = mass();
+        ui::meldung((x0, hoehe_seite() - 36, b0, 32), &text, gut);
+    }
+    if z.zonen {
+        // („Zurück“ steht über der Liste, und die öffnet weiter unten)
+        sys::zurueck_setzen(ZONE);
+    }
     sys::neuzeichnen(2);
 }
 
-/// Nur die Zeilen neu (Wischen): Leiste, Titel und Rahmen bleiben stehen.
-fn seite_rollen(z: &mut Zustand, k: &Kleinbilder, zeilen: &[Zeile], inhalt: i32) {
-    let (x, y, w, h) = sicht_lage();
-    sys::neuzeichnen(3);
-    sys::knoepfe_weg((x, y, w + 8, h));
-    ui::grund((x, y, w + 8, h));
-    zeilen_zeichnen(z, k, zeilen, inhalt);
-    meldung_zeichnen(z);
-    sys::neuzeichnen(2);
+/// Seitenleiste mit den Namen der Seiten.
+fn mit_leiste<R>(z: &Zustand, f: impl FnOnce(&ui::Rollleiste<'_>) -> R) -> R {
+    let namen: Vec<_> = SEITEN.iter().map(|s| ui::Seite { was: s.4, name: t(s.2, s.3) }).collect();
+    f(&ui::Rollleiste { l: leiste(), eintraege: &namen, gewaehlt: stelle(z.seite), basis: SEITE })
 }
 
-/// Zeilen der Seite und Bildlaufleiste auf den schon gemalten Grund.
-fn zeilen_zeichnen(z: &Zustand, k: &Kleinbilder, zeilen: &[Zeile], inhalt: i32) {
-    let f = ui::farben();
+/// Die Zeilen der Seite als Rollfläche. Eine Meldung unten nimmt ihr Platz
+/// weg, statt die letzten Zeilen zu verdecken.
+fn mit_seite<R>(z: &mut Zustand, k: &Kleinbilder, f: impl FnOnce(&ui::Rollbild<'_>, &mut Bildlauf, &mut dyn FnMut(&ui::Teil)) -> R) -> R {
+    let zeilen = z.zeilen.clone();
     let (x0, b0) = mass();
-    let (sicht, sicht_h, oberkante) = (sicht_lage(), sicht_hoehe(), oberkante());
-    let mut regler = None;
-    let mut y = oberkante - z.lauf.oben;
-    // Zeilen auf die Sicht beschneiden: halbe Zeilen oben und unten
-    let kanten = ui::Kanten::merken(sicht, z.lauf.oben, inhalt);
-    sys::malbereich(Some(sicht));
-    let n = zeilen.len();
+    let (x, y, w, h) = sicht_lage();
+    let h = h - if meldung(z).is_some() { 38 } else { 0 };
+    let mut grenzen = Vec::with_capacity(zeilen.len());
+    let mut c = 0;
+    for zeile in zeilen.iter() {
+        zeile.grenzen(c, &mut grenzen);
+        c += zeile.hoehe();
+    }
+    let r = ui::Rollbild::neu((x, y, w, h), c + 6).nr(0, stelle(z.seite) as u32).grenzen(grenzen).leiste((x0 + b0 + 6, y + 6, 3, h - 12), 0);
+    let mut lauf = z.lauf;
+    let e = f(&r, &mut lauf, &mut |teil| zeilen_zeichnen(z, k, &zeilen, teil));
+    z.lauf = lauf;
+    // Der Regler ist immer die erste Zeile
+    let regler = zeilen.first().filter(|r| matches!(r, Zeile::Regler { .. }) && lauf.oben < r.hoehe());
+    sys::zeichenflaeche_setzen(regler.map(|_| regler_flaeche(y - lauf.oben)));
+    e
+}
+
+fn zeilen_zeichnen(z: &Zustand, k: &Kleinbilder, zeilen: &[Zeile], teil: &ui::Teil) {
+    let mut c = 0;
     for (i, zeile) in zeilen.iter().enumerate() {
         let h = zeile.hoehe();
-        if y + h > oberkante && y < HOCH {
+        if teil.trifft(c - 2, h + 2) {
             // Linie nur zwischen gewöhnlichen Zeilen
-            let folgt = |z: &Zeile| {
-                matches!(z, Zeile::Wert { .. } | Zeile::Schalter { .. } | Zeile::Haken { .. } | Zeile::Regler { .. })
-            };
-            let letzte = i + 1 == n || !folgt(&zeilen[i + 1]);
-            zeile_zeichnen(z, k, zeile, y, letzte);
-            if matches!(zeile, Zeile::Regler { .. }) {
-                regler = Some(regler_flaeche(y));
-            }
+            let folgt = |z: &Zeile| matches!(z, Zeile::Wert { .. } | Zeile::Schalter { .. } | Zeile::Haken { .. } | Zeile::Regler { .. });
+            let letzte = !zeilen.get(i + 1).is_some_and(folgt);
+            zeile_zeichnen(z, k, zeile, teil.y(c), letzte, teil);
         }
-        y += h;
+        c += h;
     }
-    kanten.malen();
-    sys::malbereich(None);
-    let oben = z.lauf.oben;
-    sys::malen(|m| ui::z_bildlauf(m, f, (x0 + b0 + 6, oberkante + 6, 3, sicht_h - 12), inhalt, sicht_h, oben));
-    sys::zeichenflaeche_setzen(regler);
 }
 
-/// Meldung unten, wenn es eine gibt; sie schwebt über der Liste.
-fn meldung_zeichnen(z: &Zustand) {
-    let (x0, b0) = mass();
-    let (text, gut) = if z.seite == Seite::Wlan && z.meldung.is_empty() {
-        (z.wlan.meldung.clone(), z.wlan.meldung_ok || z.wlan.meldung.ends_with("..."))
-    } else {
-        (z.meldung.clone(), z.meldung_gut)
+/// Meldung unten, wenn es eine gibt (und ob sie eine gute ist).
+fn meldung(z: &Zustand) -> Option<(String, bool)> {
+    let (text, gut) = match &z.wlan {
+        w if z.seite == Seite::Wlan && z.meldung.is_empty() => (&w.meldung, w.meldung_ok || w.meldung.ends_with("...")),
+        _ => (&z.meldung, z.meldung_gut),
     };
-    if !text.is_empty() {
-        // bis zum Rand: unter der Meldung schaute sonst die nächste Zeile hervor
-        ui::grund((x0 - 8, HOCH - 38, b0 + 16, 38));
-        ui::meldung((x0, HOCH - 36, b0, 32), &text, gut);
-    }
+    (!text.is_empty()).then(|| (text.clone(), gut))
 }
 
 /// Regler unter dem Finger: gleich anwenden, erst beim Loslassen speichern.
 fn regler_ziehen(z: &mut Zustand, k: &Kleinbilder, fx: i32) -> u8 {
     let (min, max) = if z.seite == Seite::Anzeige { (1, 10) } else { (0, 10) };
     let (x, _, w, _) = regler_flaeche(0);
-    let v = (min + (ui::regler_stelle(x, w, fx) * (max - min) + 500) / 1000) as u8;
+    let stelle = ui::regler_stelle(x, w, fx);
+    let v = (min + (stelle * (max - min) + 500) / 1000) as u8;
     let ziel = if z.seite == Seite::Anzeige { &konfig::HELLIGKEIT } else { &konfig::LAUTSTAERKE };
-    if ziel.swap(v, Relaxed) != v {
-        if thema::oldschool() {
+    let neu = ziel.swap(v, Relaxed) != v;
+    if thema::oldschool() {
+        if neu {
             zeichnen(z, k);
-            return v;
         }
-        // nur diese Zeile neu (die Seite steht oben: ein Regler ist immer
-        // die erste Zeile)
-        let y = -z.lauf.oben;
-        let zeilen = aufbau(z);
-        sys::neuzeichnen(3);
-        sys::malbereich(Some(sicht_lage()));
-        let (x, b) = mass();
-        ui::grund((x - 4, y, b + 8, 80));
-        let kanten = ui::Kanten::merken(sicht_lage(), z.lauf.oben, zeilen.iter().map(Zeile::hoehe).sum::<i32>() + 6);
-        zeile_zeichnen(z, k, &zeilen[0], y, true);
-        kanten.malen();
-        sys::malbereich(None);
-        sys::neuzeichnen(2);
+        return v;
+    }
+    if neu {
+        z.zeilen = Rc::new(aufbau(z));
+    }
+    // (der Griff folgt dem Finger, der Wert geht von Stufe zu Stufe)
+    let vorher = z.stelle.replace(stelle);
+    if neu || vorher != Some(stelle) {
+        regler_neu(z, k, vorher.filter(|_| !neu));
     }
     v
 }
 
+/// Nur den Regler von der Stellung `vorher` weiter; None: die ganze Zeile.
+fn regler_neu(z: &mut Zustand, k: &Kleinbilder, vorher: Option<i32>) {
+    let (x, y, w, h) = regler_flaeche(0);
+    let hoehe = z.zeilen[0].hoehe();
+    let teil = vorher.zip(z.stelle).map(|(a, b)| ui::regler_teil(x, w, a, b));
+    match teil {
+        Some(_) => stueck_neu(z, k, (y, y + h), teil),
+        None => stueck_neu(z, k, (0, hoehe), None),
+    }
+}
+
+/// Die Seite von `von` bis `bis` neu, davon nur `teil` (x, Breite) oder alles.
+#[inline(never)]
+fn stueck_neu(z: &mut Zustand, k: &Kleinbilder, von_bis: (i32, i32), teil: Option<(i32, i32)>) {
+    mit_seite(z, k, |r, lauf, malen| match teil {
+        Some(teil) => r.erneuern_teil(lauf, von_bis, teil, malen),
+        None => r.erneuern(lauf, von_bis, malen),
+    });
+}
+
+/// Losgelassen: auf die Stufe, die jetzt gilt.
+fn regler_los(z: &mut Zustand, k: &Kleinbilder) {
+    let (Some(von), Some(&Zeile::Regler { wert, min, max, .. })) = (z.stelle, z.zeilen.first()) else { return };
+    let nach = i32::from(wert - min) * 1000 / i32::from(max - min);
+    ui::einrasten(von, nach, &mut |s| {
+        let vorher = z.stelle.replace(s);
+        regler_neu(z, k, vorher);
+    });
+    z.stelle = None;
+}
+
+/// Schalter oder Wahl angetippt: Erst gleitet die Zeile auf ihren neuen Stand,
+/// dann gilt er (Speichern und neu zeichnen brauchen am Board länger).
+fn gleiten(z: &mut Zustand, k: &Kleinbilder, id: u32) {
+    let zeilen = z.zeilen.clone();
+    let mut c = 0;
+    for zeile in zeilen.iter().filter(|_| !thema::oldschool()) {
+        let weg = match zeile {
+            Zeile::Schalter { id: i, an, .. } if *i == id => Some((id, i32::from(*an), i32::from(!an), (0, 46))),
+            Zeile::Wahl { id: i, texte, gewaehlt: Some(g), .. } if (*i..*i + texte.len() as u32).contains(&id) => Some((*i, *g as i32, (id - i) as i32, (26, 74))),
+            _ => None,
+        };
+        if let Some((i, von, nach, (a, b))) = weg {
+            ui::einrasten(von * 1000, nach * 1000, &mut |s| {
+                z.gleitet = Some((i, s));
+                stueck_neu(z, k, (c + a, c + b), None);
+            });
+            z.gleitet = None;
+        }
+        c += zeile.hoehe();
+    }
+}
+
+/// Das eben geladene Vorschaubild zeigen.
+fn motiv_erneuern(z: &mut Zustand, k: &Kleinbilder) {
+    let neu = k.motive.len().saturating_sub(1);
+    let zeilen = z.zeilen.clone();
+    let mut c = 0;
+    for zeile in zeilen.iter() {
+        if let Zeile::Kacheln { spalten, hoch, kacheln } = zeile
+            && let Some(i) = kacheln.iter().position(|a| matches!(a.2, Kachelbild::Motiv(n) if n == neu))
+        {
+            let ab = c + i as i32 / spalten * (hoch + 8);
+            stueck_neu(z, k, (ab, ab + hoch), None);
+        }
+        c += zeile.hoehe();
+    }
+}
+
+/// Liegt auf der Seite ein Finger, der gleich rollen könnte?
+fn seite_gefasst(z: &mut Zustand, k: &Kleinbilder) -> bool {
+    mit_seite(z, k, |r, _, _| r.gefasst())
+}
+
 /// Zwischenstand der WLAN-Liste zeichnen (Suchen, Verbinden).
 fn wlan_neu(z: &mut Zustand, k: &Kleinbilder, l: &crate::wlan::Liste) {
-    let alt = core::mem::replace(
-        &mut z.wlan,
-        crate::wlan::Liste {
-            netze: l.netze.clone(),
-            erste: l.erste,
-            meldung: l.meldung.clone(),
-            meldung_ok: l.meldung_ok,
-            gesucht: l.gesucht,
-            suche: l.suche,
-        },
-    );
+    let alt = core::mem::replace(&mut z.wlan, l.clone());
     zeichnen(z, k);
     z.wlan = alt;
 }
@@ -1417,7 +1623,7 @@ pub(crate) fn zurueck_text(gescheitert: usize) -> String {
 }
 
 fn gespeichert(ok: bool) -> String {
-    if ok { String::new() } else { t("Could not save the setting", "Einstellung nicht gespeichert").to_string() }
+    if ok { String::new() } else { crate::dateimanager::ungespeichert().to_string() }
 }
 
 #[cfg(feature = "experimental-hati-eapps")]
@@ -1564,18 +1770,26 @@ pub fn oeffnen(name: &str) -> i32 {
         kern::fenster::neu_zeichnen(f.pid);
         return f.pid as i32;
     }
-    kern::datei::starten("/sys/einstellungen", name)
+    crate::shell::starten_mit("einstellungen", name)
 }
 
 /// Seite wechseln: von vorn, mit dem Eintrag der Leiste im Bild.
 fn seite_oeffnen(z: &mut Zustand, k: &mut Kleinbilder, s: Seite) {
     z.seite = s;
+    z.zonen = false;
     z.lauf = Bildlauf::default();
     let n = SEITEN.len() as i32;
-    z.leiste.zeigen_frei(stelle(s) as i32, ui::SEITE_ZEILE, n * ui::SEITE_ZEILE + 10, LEISTE.3);
+    z.leiste.zeigen_frei(stelle(s) as i32, ui::SEITE_ZEILE, n * ui::SEITE_ZEILE + 10, leiste().3);
     match s {
-        Seite::Zeit => z.zeit = ortszeit_felder(),
+        Seite::Zeit => (z.zeit, z.zeit_geaendert) = (ortszeit_felder(), false),
         Seite::Stil => k.laden(ui::farben().dunkel),
+        // vielleicht steckt inzwischen eine Karte
+        Seite::Speicher => {
+            k.weg();
+            kern::datei::karte_suchen();
+        }
+        // (beim ersten Mal tut es die Suche)
+        Seite::Wlan if z.wlan.gesucht => kern::wlan::jetzt_versuchen(),
         // Bilder nur halten, solange man sie sieht
         _ => k.weg(),
     }
@@ -1592,6 +1806,32 @@ fn zum_abschnitt(z: &mut Zustand, a: u32) {
         // (das Zeichnen begrenzt am Ende der Seite)
         z.lauf.oben = zeilen[..i].iter().map(Zeile::hoehe).sum();
     }
+}
+
+/// Ein Update ist installiert und wartet auf den Neustart, auch wenn das
+/// Fenster inzwischen zu war.
+static UPDATE_BEREIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn installiert_text() -> String {
+    t("Installed. It starts with the next restart.", "Installiert. Gilt ab dem nächsten Neustart.").to_string()
+}
+
+/// Ist die Suche nach Updates fertig? Dann steht das Ergebnis im Zustand.
+fn update_abholen(z: &mut Zustand) -> bool {
+    let Some(r) = z.sucht.as_ref().and_then(Nebenher::fertig) else { return false };
+    z.sucht = None;
+    (z.update_gut, z.update_arbeitet) = (r.is_ok(), false);
+    z.update_text = match r {
+        Ok(Some(f)) => {
+            let s = format!("{} {}", t("New version available:", "Neue Version verfügbar:"), nummer(&f.version));
+            z.update = Some(f);
+            s
+        }
+        Ok(None) => t("ESP32-OS is up to date.", "ESP32-OS ist aktuell.").to_string(),
+        Err(e) => e,
+    };
+    sys::debug_text(&format!("Update: {}\n", z.update_text));
+    true
 }
 
 /// Knopf auf einer Seite; true = gehört dazu.
@@ -1620,7 +1860,11 @@ fn knopf(z: &mut Zustand, k: &mut Kleinbilder, id: u32) {
     } else if let Some(i) = in_reihe(UHRSTIL, crate::uhrstile::NAMEN.len()) {
         z.meldung = gespeichert(konfig::uhrstil_setzen(i as u8));
     } else if let Some(i) = in_reihe(SPERREN, konfig::SPERREN_WAHL.len()) {
-        z.meldung = gespeichert(konfig::sperren_nach_setzen(konfig::SPERREN_WAHL[i]));
+        // (ohne Sperre gilt die PIN nicht mehr: Das darf nur, wer sie kennt)
+        let s = konfig::SPERREN_WAHL[i];
+        if s != 0 || crate::sperre::MODUS.load(Relaxed) & crate::sperre::SPERRE_AN == 0 || crate::sperre::pin_pruefen() {
+            z.meldung = gespeichert(konfig::sperren_nach_setzen(s));
+        }
     } else if let Some(i) = in_reihe(AUS, konfig::AUS_WAHL.len()) {
         z.meldung = gespeichert(konfig::bildschirm_aus_setzen(konfig::AUS_WAHL[i]));
     } else if let Some(i) = in_reihe(RUHE, konfig::RUHE_WAHL.len()) {
@@ -1629,16 +1873,38 @@ fn knopf(z: &mut Zustand, k: &mut Kleinbilder, id: u32) {
         always_on(z, i);
     } else if let Some(i) = in_reihe(WECKTON, crate::toene::NAMEN.len()) {
         z.meldung = gespeichert(konfig::weckton_setzen(i as u8));
-    } else if let Some(i) = in_reihe(TON, 3) {
+    } else if let Some(i) = in_reihe(TON, 4) {
         z.meldung = gespeichert(konfig::ton_umschalten(i));
     } else if let Some(i) = in_reihe(LAYOUT, 2) {
         z.meldung = gespeichert(konfig::layout_setzen([crate::tastatur::Layout::Ch, crate::tastatur::Layout::Us][i]));
     } else if let Some(i) = in_reihe(FELD_PLUS, FELDER) {
         feld_aendern(&mut z.zeit, i, 1);
+        z.zeit_geaendert = true;
     } else if let Some(i) = in_reihe(FELD_MINUS, FELDER) {
         feld_aendern(&mut z.zeit, i, -1);
+        z.zeit_geaendert = true;
+    } else if id == ZONE && thema::oldschool() {
+        // (ein Knopf, der weiterschaltet)
+        z.meldung = gespeichert(crate::zonen::setzen((crate::zonen::gewaehlt() + 1) % crate::zonen::ZONEN.len()));
+        z.zeit = ortszeit_felder();
+    } else if id == ZONE {
+        z.zonen = !z.zonen;
+        z.lauf = Bildlauf::default();
+        if z.zonen {
+            // die gewählte in der Mitte
+            let bis: i32 = aufbau(z).iter().take(crate::zonen::gewaehlt() + 2).map(Zeile::hoehe).sum();
+            z.lauf.oben = (bis - sicht_hoehe() / 2).max(0);
+        }
+    } else if let Some(i) = in_reihe(ZONE + 1, crate::zonen::ZONEN.len()) {
+        z.meldung = gespeichert(crate::zonen::setzen(i));
+        z.zeit = ortszeit_felder();
+        z.zonen = false;
+        z.lauf = Bildlauf::default();
     } else if let Some(i) = in_reihe(SPRACHE, 2) {
         z.meldung = gespeichert(konfig::sprache_setzen([Sprache::Englisch, Sprache::Deutsch][i]));
+        // was auf den anderen Seiten steht, ist noch in der alten
+        z.wlan.meldung.clear();
+        z.update_text = if z.update_fertig { installiert_text() } else { String::new() };
     } else {
         einzeln(z, k, id, frage);
     }
@@ -1656,24 +1922,27 @@ fn always_on(z: &mut Zustand, stufe: usize) {
     };
     z.meldung = gespeichert(konfig::sperre_setzen(neu));
     if stufe == 2 && z.meldung.is_empty() && crate::fotorahmen::bilder().is_empty() {
-        z.meldung = t(
-            "No pictures yet: put them into ESP32-OS/Fotos on the card",
-            "Noch keine Bilder: auf der Karte in ESP32-OS/Fotos ablegen",
-        )
-        .to_string();
+        z.meldung = t("No pictures yet. Put photos into the folder “Fotos” on the SD card.", "Noch keine Bilder. Lege Fotos in den Ordner „Fotos“ der SD-Karte.").to_string();
         z.meldung_gut = true;
     }
 }
 
 /// Knöpfe ohne Reihe.
-fn einzeln(z: &mut Zustand, k: &mut Kleinbilder, id: u32, frage: bool) {
+fn einzeln(z: &mut Zustand, k: &mut Kleinbilder, id: u32, frage: Option<u32>) {
     match id {
         UEBERNEHMEN => {
             // Die Taskleiste zeigt die neue Zeit beim nächsten Takt (0,5 s)
             let ok = konfig::uhr_setzen(felder_zu_utc(&z.zeit));
             z.meldung = gespeichert(ok);
+            if ok {
+                (z.zeit_geaendert, z.meldung_gut) = (false, true);
+                z.meldung = format!("{} {:02}:{:02}", t("Clock set:", "Uhr gestellt:"), z.zeit[3], z.zeit[4]);
+            }
         }
-        NTP => z.meldung = gespeichert(konfig::ntp_setzen(!kern::zeit::ntp_an())),
+        NTP => {
+            z.meldung = gespeichert(konfig::ntp_setzen(!kern::zeit::ntp_an()));
+            (z.zeit, z.zeit_geaendert) = (ortszeit_felder(), false);
+        }
         MINUS | PLUS => {
             // − und + neben dem Regler (Stil „KolibriOS“)
             let d = if id == PLUS { 1 } else { -1 };
@@ -1694,15 +1963,34 @@ fn einzeln(z: &mut Zustand, k: &mut Kleinbilder, id: u32, frage: bool) {
         JETZT_SPERREN => crate::sperre::sperren(),
         WETTER_ORT => {
             // Ortssuche der Wetter-App (Touch, Bildschirmtastatur)
-            let r = kern::datei::starten("/sys/wetter", "ort");
-            if r <= 0 {
-                // Start gescheitert (z. B. Speicher): sichtbar melden (Q1 Fund 1)
-                z.meldung = crate::dateimanager::startfehler(t("Weather", "Wetter"), r);
+            crate::shell::starten_mit("wetter", "ort");
+        }
+        PIN if !thema::oldschool() && crate::sperre::PIN.load(Relaxed) != 0 => {
+            if crate::sperre::pin_pruefen() {
+                let ok = konfig::pin_setzen(None);
+                z.meldung = if ok { t("PIN removed", "PIN entfernt").into() } else { gespeichert(false) };
+                z.meldung_gut = ok;
             }
         }
-        PIN if crate::sperre::PIN.load(Relaxed) != 0 => z.meldung = gespeichert(konfig::pin_setzen(None)),
+        PIN | PIN_AENDERN if !thema::oldschool() => {
+            if crate::sperre::pin_pruefen()
+                && let Some(p) = crate::sperre::pin_waehlen()
+            {
+                // PIN ohne Sperrbildschirm wäre wirkungslos: mit einschalten
+                let m = crate::sperre::MODUS.load(Relaxed);
+                let ok = konfig::pin_setzen(Some(&p)) && konfig::sperre_setzen(m | crate::sperre::SPERRE_AN);
+                z.meldung = if ok { t("PIN set. Keep it safe: nobody can look it up.", "PIN gesetzt. Gut merken: Niemand kann sie nachsehen.").into() } else { gespeichert(false) };
+                z.meldung_gut = ok;
+            }
+        }
+        PIN if crate::sperre::PIN.load(Relaxed) != 0 => {
+            if crate::sperre::pin_pruefen() {
+                z.meldung = gespeichert(konfig::pin_setzen(None));
+            }
+        }
         PIN => {
-            if let Some(p) = crate::dateimanager::name_dialog(t("New PIN (4-8 digits)", "Neue PIN (4-8 Ziffern)"), "") {
+            let frage = if thema::oldschool() { t("New PIN (4-8 digits)", "Neue PIN (4-8 Ziffern)") } else { t("New PIN (4–8 digits)", "Neue PIN (4–8 Ziffern)") };
+            if let Some(p) = crate::dateimanager::name_dialog(frage, "") {
                 let p = p.trim().to_string();
                 z.meldung = if !crate::sperre::pin_gueltig(&p) {
                     t("PIN: 4 to 8 digits", "PIN: 4 bis 8 Ziffern").to_string()
@@ -1720,14 +2008,13 @@ fn einzeln(z: &mut Zustand, k: &mut Kleinbilder, id: u32, frage: bool) {
         }
         BILD => {
             if let Some(p) = kolibri::dialog::datei_waehlen(kolibri::dialog::BILDER, (100, 6)) {
-                let (sw, sh) = crate::shell::bildschirm();
                 // Platz für das Foto schaffen
                 k.weg();
-                z.meldung = match crate::bildbetrachter::laden(&p) {
-                    Ok(v) if konfig::hintergrund_vorbereiten(&v[0], sw as u32, sh as u32) => {
-                        gespeichert(konfig::hintergrund_setzen(Hintergrund::Bild(p)))
-                    }
-                    Ok(_) => gespeichert(false),
+                z.meldung = t("Preparing the picture...", "Bild wird vorbereitet...").to_string();
+                zeichnen(z, k);
+                z.meldung = match crate::shell::hintergrund_waehlen(&p, &mut || ()) {
+                    Ok(()) => gespeichert(true),
+                    Err(f) if f.is_empty() => gespeichert(false),
                     Err(f) => f,
                 };
                 k.laden(ui::farben().dunkel);
@@ -1738,37 +2025,85 @@ fn einzeln(z: &mut Zustand, k: &mut Kleinbilder, id: u32, frage: bool) {
             crate::wlan::knopf_behandeln(&mut wl, id, WLAN, WLAN_ZEILEN, &mut |l| wlan_neu(z, k, l));
             z.wlan = wl;
         }
-        UPDATE_SUCHEN if kern::aktualisierung::vorhanden() => {
+        // (im Stil „KolibriOS“ sieht der Knopf auch dann normal aus)
+        UPDATE_SUCHEN if kern::aktualisierung::vorhanden() && !z.update_arbeitet && !z.update_fertig => {
             z.update = None;
             z.update_text = t("Checking for updates...", "Suche nach Updates...").to_string();
-            zeichnen(z, k);
-            z.update_text = match kern::aktualisierung::pruefen(VERSION) {
-                Ok(Some(f)) => {
-                    let s = format!("{} {}", t("New version available:", "Neue Version verfügbar:"), f.version);
-                    z.update = Some(f);
-                    s
-                }
-                Ok(None) => t("ESP32-OS is up to date.", "ESP32-OS ist aktuell.").to_string(),
-                Err(e) => e,
-            };
-            sys::debug_text(&format!("Update: {}\n", z.update_text));
+            (z.update_gut, z.update_arbeitet) = (true, true);
+            z.sucht = Some(Nebenher::neu(kern::abruf::STAPEL_TLS, || kern::aktualisierung::pruefen(VERSION)));
+        }
+        UPDATE_INSTALLIEREN if z.update_fertig => {
+            if !crate::shell::neustart_sanft() {
+                sys::debug_text("Update: Neustart wartet auf ein offenes Programm\n");
+            }
+        }
+        WERKSZUSTAND => {
+            let text = t(
+                "Everything you saved on this device is deleted for good. A backup on the SD card stays.",
+                "Alles, was auf diesem Gerät gespeichert ist, wird endgültig gelöscht. Eine Sicherung auf der SD-Karte bleibt.",
+            );
+            if crate::sperre::pin_pruefen() && crate::dateimanager::frage(t("Erase this device?", "Gerät zurücksetzen?"), text, t("Erase", "Löschen")) {
+                crate::shell::werkszustand();
+                z.meldung = t("That did not work. Nothing was deleted.", "Das ging nicht. Es wurde nichts gelöscht.").into();
+            }
         }
         UPDATE_INSTALLIEREN => {
             if let Some(f) = z.update.clone() {
                 let laden = t("Downloading", "Lade");
-                let r = kern::aktualisierung::installieren(&f, &mut |p| {
-                    z.update_text = format!("{laden} {} ... {p} %", f.version);
+                z.update_arbeitet = true;
+                let (mut halt, mut zu) = (false, false);
+                let zeigen = |z: &mut Zustand, p: u32| {
+                    z.update_text = format!("{laden} {}... {p} %", nummer(&f.version));
+                    z.update_laedt = Some(p);
                     zeichnen(z, k);
+                };
+                zeigen(z, 0);
+                // (der zweite Tipp eines Doppeltipps träfe schon „Abbrechen“)
+                let ab = sys::zeitzaehler();
+                while crate::doppeltipp(ab) {
+                    match sys::pruefe_ereignis() {
+                        1 => zeigen(z, 0),
+                        3 if sys::knopf_id() >> 8 == 1 => sys::ende(),
+                        _ => {}
+                    }
+                    sys::warten(2);
+                }
+                let r = kern::aktualisierung::installieren(&f, &mut |p| {
+                    let e = sys::pruefe_ereignis();
+                    match e {
+                        2 => while sys::taste() & 0xFF != 1 {},
+                        3 => {
+                            let id = sys::knopf_id() >> 8;
+                            zu |= id == 1;
+                            halt |= zu || id == UPDATE_INSTALLIEREN;
+                        }
+                        6 => wischen(z, k),
+                        _ => {}
+                    }
+                    // (die ganze Seite: nur alle 5 %)
+                    if e == 1 || z.update_laedt.is_none_or(|v| v / 5 != p / 5) {
+                        zeigen(z, p);
+                    }
+                    halt
                 });
                 let ok = r.is_ok();
+                if zu && !ok {
+                    sys::ende();
+                }
+                (z.update_gut, z.update_laedt) = (ok || halt, None);
+                (z.update_arbeitet, z.update_fertig) = (false, ok);
                 z.update_text = match r {
-                    Ok(()) => t("Installed, restarting...", "Installiert, Neustart...").to_string(),
+                    Ok(()) => installiert_text(),
                     Err(e) => e,
                 };
                 sys::debug_text(&format!("Update: {}\n", z.update_text));
-                zeichnen(z, k);
                 if ok {
-                    starten("@neustart");
+                    UPDATE_BEREIT.store(true, Relaxed);
+                    let _ = konfig::update_merken(&f.version);
+                    // nicht jeder schaut dem Balken bis zum Ende zu
+                    if !sys::fenster_liste().iter().any(|w| w.aktiv && Some(w.pid) == kern::eigene_pid()) {
+                        crate::notify::erledigt(t("Update installed. Restart to use it", "Update installiert. Zum Benutzen neu starten"), "einstellungen system");
+                    }
                 }
             }
         }
@@ -1794,6 +2129,7 @@ fn einzeln(z: &mut Zustand, k: &mut Kleinbilder, id: u32, frage: bool) {
             z.meldung_gut = true;
             zeichnen(z, k);
             let r = crate::sicherung::sichern();
+            z.gesichert = sys::zeitzaehler();
             z.meldung_gut = r.is_ok();
             z.meldung = match r {
                 Ok((_, 0)) => t("Backup saved.", "Sicherung gespeichert.").to_string(),
@@ -1807,19 +2143,21 @@ fn einzeln(z: &mut Zustand, k: &mut Kleinbilder, id: u32, frage: bool) {
                 Err(f) => f.text().to_string(),
             };
         }
-        ZURUECKHOLEN if !frage => {
+        ZURUECKHOLEN if frage.is_none_or(crate::doppeltipp) => {
             if crate::sicherung::info().is_some() {
-                z.zurueck_frage = true;
-                z.meldung = t(
-                    "Replaces settings and saved games, then restarts.",
-                    "Ersetzt Einstellungen und Spielstände, dann Neustart.",
-                )
-                .to_string();
+                z.zurueck_frage = frage.or_else(|| Some(sys::zeitzaehler()));
+                z.meldung = t("Replaces settings, appointments and saved games, then restarts.", "Ersetzt Einstellungen, Termine und Spielstände, dann Neustart.").to_string();
             } else {
                 z.meldung = crate::sicherung::Fehler::KeineSicherung.text().to_string();
             }
         }
         ZURUECKHOLEN => {
+            // Schliessende Programme sichern noch: Das darf die zurückgeholten
+            // Dateien nicht wieder überschreiben
+            if !crate::shell::bereit_zum_neustart(None) {
+                z.zurueck_frage = frage;
+                return;
+            }
             z.meldung = t("Restoring...", "Hole zurück...").to_string();
             z.meldung_gut = true;
             zeichnen(z, k);
@@ -1827,7 +2165,7 @@ fn einzeln(z: &mut Zustand, k: &mut Kleinbilder, id: u32, frage: bool) {
                 Ok((_, gescheitert)) => {
                     z.meldung = zurueck_text(gescheitert);
                     zeichnen(z, k);
-                    starten("@neustart");
+                    crate::shell::neustart();
                 }
                 Err(f) => {
                     z.meldung = f.text().to_string();
@@ -1835,27 +2173,65 @@ fn einzeln(z: &mut Zustand, k: &mut Kleinbilder, id: u32, frage: bool) {
                 }
             }
         }
-        AUTO_SICHERN => {
-            z.meldung = gespeichert(konfig::sicherung_automatisch_setzen(!crate::sicherung::AUTOMATISCH.load(Relaxed)))
+        KARTE_SUCHEN => {
+            if !kern::datei::KARTE_SUCHT.load(Relaxed) {
+                kern::datei::karte_suchen();
+            }
         }
+        AUTO_SICHERN => z.meldung = gespeichert(konfig::sicherung_automatisch_setzen(!crate::sicherung::AUTOMATISCH.load(Relaxed))),
         _ => {}
     }
+}
+
+/// Wischen: die Seite oder die Leiste, je nachdem, wo der Finger ist.
+fn wischen(z: &mut Zustand, k: &Kleinbilder) {
+    let alt = thema::oldschool();
+    if alt && z.seite != Seite::Stil {
+        return;
+    }
+    mit_seite(z, k, |r, lauf, malen| r.auftraege(lauf, malen));
+    let mut leiste = z.leiste;
+    if !alt {
+        mit_leiste(z, |l| l.auftraege(&mut leiste));
+    }
+    let s = sys::rollen().1;
+    if s != 0 && !alt && ((sys::maus(1) >> 16) as i16 as i32) < mass().0 - 8 {
+        mit_leiste(z, |l| l.schieben(s, &mut leiste));
+    } else {
+        mit_seite(z, k, |r, lauf, malen| r.schieben(s, lauf, malen));
+    }
+    z.leiste = leiste;
 }
 
 /// Programm „einstellungen“ (Parameter: Seite, z. B. „language“).
 pub fn programm() {
     WUNSCH.store(0, Relaxed);
+    let bereit = UPDATE_BEREIT.load(Relaxed);
     let mut z = Zustand {
         seite: Seite::Start,
         lauf: Bildlauf::default(),
+        zeilen: Rc::default(),
         leiste: Bildlauf::default(),
         zeit: ortszeit_felder(),
+        zeit_geaendert: false,
+        update_fertig: bereit,
+        zonen: false,
         meldung: String::new(),
         meldung_gut: false,
         wlan: Default::default(),
-        update: None,
-        update_text: String::new(),
-        zurueck_frage: false,
+        // (auf dem Knopf steht dann nur „Jetzt neu starten“)
+        update: bereit.then(Default::default),
+        update_text: if bereit { installiert_text() } else { String::new() },
+        update_gut: true,
+        update_laedt: None,
+        update_arbeitet: false,
+        sucht: None,
+        zurueck_frage: None,
+        gesichert: 0,
+        klein: Default::default(),
+        stelle: None,
+        gleitet: None,
+        karte: (false, false),
     };
     let mut k = Kleinbilder::neu();
     let wunsch = kern::argumente();
@@ -1869,7 +2245,8 @@ pub fn programm() {
     let mut zug = Zug::neu((0, 0, 0, 0));
     let mut haelt: Option<u8> = None;
     let mut bilder_dunkel = ui::farben().dunkel;
-    let mut bild_stand = kern::glas::DESKTOP_STAND.load(Relaxed);
+    // ein verkleinertes Motiv ist fertig, aber noch nicht gezeichnet
+    let mut motiv_offen = false;
     // Datum & Zeit: Minute und Stand der Internetzeit, wie gezeigt
     let zeitstand = || (zeit::unix() / 60, zeit::ntp_gestellt_um(), kern::wlan::zustand().verbunden);
     let mut zeit_gezeigt = zeitstand();
@@ -1887,10 +2264,9 @@ pub fn programm() {
             crate::wlan::suchen(&mut z.wlan);
             zeichnen(&mut z, &k);
         }
-        let warten = match (zug.aktiv(), z.seite == Seite::Stil && k.unvollstaendig()) {
-            (true, _) => 5,
-            (false, true) => 1,
-            _ if z.wlan.suche.is_some() => 10,
+        let warten = match z.seite == Seite::Stil && (k.unvollstaendig() || motiv_offen) {
+            true => 1,
+            _ if z.wlan.wartet() || z.sucht.is_some() || z.seite == Seite::Speicher && kern::datei::KARTE_SUCHT.load(Relaxed) => 10,
             _ => 50,
         };
         // Z95: Die Suche läuft nebenher; das Ergebnis kommt an, auch wenn
@@ -1898,14 +2274,36 @@ pub fn programm() {
         if crate::wlan::suche_abholen(&mut z.wlan) && z.seite == Seite::Wlan {
             zeichnen(&mut z, &k);
         }
-        match sys::warte_ereignis_max(warten) {
-            0 if z.seite == Seite::Stil && k.unvollstaendig() => {
-                // Die Motive stehen weiter unten: nur neu zeichnen, wenn
-                // schon gerollt wurde
-                if k.naechstes(ui::farben().dunkel) && z.lauf.oben > 0 {
-                    zeichnen(&mut z, &k);
+        if update_abholen(&mut z) && z.seite == Seite::System {
+            zeichnen(&mut z, &k);
+        }
+        // Verbindungsaufbau, solange man die Seite sieht
+        if z.seite == Seite::Wlan {
+            let mut wl = core::mem::take(&mut z.wlan);
+            let neu = crate::wlan::nachsehen(&mut wl, &mut |l| wlan_neu(&mut z, &k, l));
+            z.wlan = wl;
+            if neu {
+                zeichnen(&mut z, &k);
+            }
+        } else {
+            crate::wlan::verlassen(&mut z.wlan);
+        }
+        let ereignis = if zug.aktiv() { sys::warte_bild() } else { sys::warte_ereignis_max(warten) };
+        match ereignis {
+            // (unter dem Finger wartet es: Sonst bliebe die Seite beim ersten
+            // Wischen stehen, bis das kleine Bild da ist)
+            0 if z.seite == Seite::Stil && (k.unvollstaendig() || motiv_offen) => {
+                if !motiv_offen && !seite_gefasst(&mut z, &k) {
+                    k.naechstes(ui::farben().dunkel);
+                    motiv_offen = true;
+                }
+                if motiv_offen && !seite_gefasst(&mut z, &k) {
+                    motiv_erneuern(&mut z, &k);
+                    motiv_offen = false;
                 }
             }
+            // in Ruhe, damit „Personalisieren“ gleich steht, wenn es kommt
+            0 if !thema::oldschool() && k.veraltet(ui::farben().dunkel) => k.laden_erstes(ui::farben().dunkel),
             0 if z.seite == Seite::Wlan => {
                 // Zustand (Verbindung, Signal) alle 0,5 s prüfen
                 let neu = kern::wlan::zustand();
@@ -1914,20 +2312,24 @@ pub fn programm() {
                     zeichnen(&mut z, &k);
                 }
             }
+            // (auch wenn die Suche fertig war, bevor es die Seite zeigte)
+            0 if z.seite == Seite::Speicher && kartenstand() != z.karte => zeichnen(&mut z, &k),
             0 if z.seite == Seite::Zeit && zeitstand() != zeit_gezeigt => {
                 zeit_gezeigt = zeitstand();
+                if !z.zeit_geaendert {
+                    z.zeit = ortszeit_felder();
+                }
                 zeichnen(&mut z, &k);
             }
             1 => {
                 // Design umgeschaltet: Vorschaubilder passend dazu
-                let stand = kern::glas::DESKTOP_STAND.load(Relaxed);
                 if z.seite == Seite::Stil && ui::farben().dunkel != bilder_dunkel {
                     k.laden(ui::farben().dunkel);
-                } else if z.seite == Seite::Stil && stand != bild_stand {
-                    // anderer Hintergrund: nur die Vorschau der Stile
+                } else if z.seite == Seite::Stil {
+                    // anderer Hintergrund? dann nur die Vorschau der Stile
                     k.laden_erstes(ui::farben().dunkel);
                 }
-                (bilder_dunkel, bild_stand) = (ui::farben().dunkel, stand);
+                bilder_dunkel = ui::farben().dunkel;
                 zeichnen(&mut z, &k);
             }
             3 => {
@@ -1935,8 +2337,14 @@ pub fn programm() {
                 if id == 1 {
                     sys::ende();
                 }
+                // (ein Tipp, der während des Sicherns kam, sicherte nochmals:
+                // Die vorletzte wäre weg, und „Gesichert.“ gleich auch)
+                if id == SICHERN && crate::doppeltipp(z.gesichert) {
+                    continue;
+                }
                 z.meldung.clear();
                 z.meldung_gut = false;
+                gleiten(&mut z, &k, id);
                 knopf(&mut z, &mut k, id);
                 if !z.meldung.is_empty() {
                     sys::debug_text(&format!("Einstellungen: {}\n", z.meldung));
@@ -1948,30 +2356,17 @@ pub fn programm() {
             }
             _ => {}
         }
-        // Wischen: die Seite oder die Leiste, je nachdem, wo der Finger ist
-        let s = sys::rollen().1;
-        if s != 0 {
-            let x = (sys::maus(1) >> 16) as i16 as i32;
-            let alt = thema::oldschool();
-            if !alt && x < mass().0 - 8 {
-                if z.leiste.schieben(s, SEITEN.len() as i32 * ui::SEITE_ZEILE + 10, LEISTE.3) {
-                    zeichnen(&mut z, &k);
-                }
-            } else if !alt || z.seite == Seite::Stil {
-                let zeilen = aufbau(&z);
-                let inhalt = zeilen.iter().map(Zeile::hoehe).sum::<i32>() + 6;
-                if z.lauf.schieben(s, inhalt, sicht_hoehe()) {
-                    seite_rollen(&mut z, &k, &zeilen, inhalt);
-                }
-            }
+        if ereignis == 6 {
+            wischen(&mut z, &k);
         }
         // Regler (erste Zeile von Anzeige und Ton)
         let mit_regler = matches!(z.seite, Seite::Anzeige | Seite::Ton);
-        zug.flaeche = if mit_regler { regler_flaeche(-z.lauf.oben) } else { (0, 0, 0, 0) };
+        zug.flaeche = if mit_regler { regler_flaeche(oberkante() - z.lauf.oben) } else { (0, 0, 0, 0) };
         match zug.schritt(sys::maus(3)) {
             Zugbild::Zieht(fx, _) if mit_regler => haelt = Some(regler_ziehen(&mut z, &k, fx)),
             Zugbild::Los => {
                 if let Some(v) = haelt.take() {
+                    regler_los(&mut z, &k);
                     let ok = if z.seite == Seite::Anzeige {
                         konfig::helligkeit_setzen(v)
                     } else {
@@ -1993,6 +2388,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn neue_version_steht_da_wie_die_eigene() {
+        assert_eq!((nummer("v1.5"), nummer("1.5")), ("1.5", "1.5"));
+    }
+
+    #[test]
     fn seiten_aus_dem_parameter() {
         for s in SEITEN {
             assert_eq!(seite_von(s.1), s.0);
@@ -2001,6 +2401,31 @@ mod tests {
             [seite_von("wallpaper"), seite_von("widgets"), seite_von("gibtsnicht")],
             [Seite::Stil, Seite::Stil, Seite::Start]
         );
+    }
+
+    /// Beide Seiten nennen dasselbe: Bei „Dauerhaft anzeigen“ stand unter
+    /// „Anzeige“ noch „Bildschirm aus“.
+    #[test]
+    fn name_der_zeit_ohne_beruehrung() {
+        use crate::sperre::{ALWAYS_ON, FOTOS, SPERRE_AN};
+        let namen = [0, SPERRE_AN, ALWAYS_ON, SPERRE_AN | ALWAYS_ON, SPERRE_AN | ALWAYS_ON | FOTOS].map(|m| aus_name(dauerhaft(m)));
+        let aus = t("Screen off after", "Bildschirm aus nach");
+        assert_eq!(namen, [aus, aus, aus, t("Show clock after", "Uhr zeigen nach"), t("Show photos after", "Fotos zeigen nach")]);
+        // Damit ist „Ruhezustand nach“ grau: Ein Satz sagt, warum
+        let saetze = [SPERRE_AN, SPERRE_AN | ALWAYS_ON].map(|m| {
+            crate::sperre::MODUS.store(m, Relaxed);
+            let mut v = Vec::new();
+            energie(&mut v);
+            v.iter().filter(|z| matches!(z, Zeile::Text(_))).count()
+        });
+        crate::sperre::MODUS.store(0, Relaxed);
+        assert_eq!(saetze, [0, 1]);
+    }
+
+    #[test]
+    fn eigenes_bild_ohne_geraetepfad() {
+        assert_eq!(bild_ort("/sd0/1/Fotos/See.jpg"), format!("{} / Fotos / See.jpg", t("SD card", "SD-Karte")));
+        assert_eq!(bild_ort("/sd0/1/See.jpg"), format!("{} / See.jpg", t("SD card", "SD-Karte")));
     }
 
     #[test]
@@ -2036,11 +2461,12 @@ mod tests {
             (UHRSTIL, crate::uhrstile::NAMEN.len()),
             (LAYOUT, 2),
             (WECKTON, crate::toene::NAMEN.len()),
-            (TON, 3),
+            (TON, 4),
             (FELD_PLUS, FELDER),
             (FELD_MINUS, FELDER),
             (SPRACHE, 2),
-            (WLAN, 4),
+            (ZONE, crate::zonen::ZONEN.len() + 1),
+            (WLAN, 5),
             (WLAN + crate::wlan::ZEILE, 100),
             (WLAN + crate::wlan::VERGESSEN, 100),
         ] {
@@ -2063,6 +2489,9 @@ mod tests {
             AUTO_SICHERN,
             WETTER_ORT,
             PIN,
+            PIN_AENDERN,
+            WERKSZUSTAND,
+            KARTE_SUCHEN,
             JETZT_SPERREN,
             BILD,
         ]);

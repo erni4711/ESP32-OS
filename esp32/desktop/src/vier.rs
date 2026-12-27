@@ -2,10 +2,12 @@
 //! antippen (oder Taste 1–7) wirft einen roten Stein ein, der Computer
 //! antwortet mit Gelb. Wer zuerst vier in einer Reihe hat (waagrecht,
 //! senkrecht oder schräg), gewinnt. Drei Stufen (Suchtiefe 2, 4, 6 Züge
-//! mit Alpha-Beta-Suche); wer beginnt, wechselt mit jedem Spiel.
+//! mit Alpha-Beta-Suche); wer beginnt, wechselt mit jedem Spiel. Stufe,
+//! Zählerstand und eine angefangene Partie bleiben beim Schliessen liegen.
 
+use crate::spielstand::{Stand, Uhr};
 use crate::ui::{self, Art, Lage, Schrift};
-use kern::grafik::{Ecken, Zeichner, zu565};
+use kern::grafik::{Ecken, Zeichner, mischen565, zu565};
 use kern::sprache::t;
 use kern::sys;
 
@@ -20,16 +22,33 @@ pub const REIHEN: usize = 6;
 /// Spielfeld (Arbeitsbereich-Koordinaten): Felder, rundum 4 Punkte Rahmen
 pub const BX: i32 = 12;
 pub const BY: i32 = 6;
-pub const ZELLE: i32 = 40;
-const RAHMEN: Lage = (BX - 4, BY - 4, SPALTEN as i32 * ZELLE + 8, REIHEN as i32 * ZELLE + 8);
+
+/// Kantenlänge eines Felds: 40, auf dem höheren Schirm 42.
+pub fn zelle() -> i32 {
+    40 + crate::hoeher(12) / 6
+}
+
+fn rahmen() -> Lage {
+    let z = zelle();
+    (BX - 4, BY - 4, SPALTEN as i32 * z + 8, REIHEN as i32 * z + 8)
+}
+
 /// Tafel rechts: Zähler, Stand, Stufe, Neues Spiel (oben und unten bündig
-/// mit dem Spielfeld)
-const SX: i32 = RAHMEN.0 + RAHMEN.2 + 16;
-const SW: i32 = FW - 10 - SX - 8;
-const ZAEHLER: Lage = (SX, RAHMEN.1, SW, 60);
-const STAND: Lage = (SX, ZAEHLER.1 + ZAEHLER.3 + 10, SW, 46);
-const NEU: Lage = (SX, RAHMEN.1 + RAHMEN.3 - 44, SW, 44);
-const STUFEN: Lage = (SX, NEU.1 - 10 - 40, SW, 40);
+/// mit dem Spielfeld).
+struct Tafel {
+    zaehler: Lage,
+    stand: Lage,
+    stufen: Lage,
+    neu: Lage,
+}
+
+fn tafel() -> Tafel {
+    let (rx, ry, rb, rh) = rahmen();
+    let x = rx + rb + 16;
+    let b = FW - 10 - x - 8;
+    let neu = ry + rh - 44;
+    Tafel { zaehler: (x, ry, b, 60), stand: (x, ry + 70, b, 46), stufen: (x, neu - 50, b, 40), neu: (x, neu, b, 44) }
+}
 /// Stufe `i`: Kennung `K_STUFE + i`.
 pub const K_STUFE: u32 = 10;
 const K_STUFE_ENDE: u32 = K_STUFE + 2;
@@ -253,12 +272,14 @@ pub fn zuletzt() -> String {
 
 /// Mitte des Felds (Spalte, Reihe) – für Tests.
 pub fn feld_mitte(x: usize, y: usize) -> (i32, i32) {
-    (BX + x as i32 * ZELLE + ZELLE / 2, BY + y as i32 * ZELLE + ZELLE / 2)
+    let z = zelle();
+    (BX + x as i32 * z + z / 2, BY + y as i32 * z + z / 2)
 }
 
 fn spalte_bei(x: i32, y: i32) -> Option<usize> {
-    let sp = (x - BX).div_euclid(ZELLE);
-    (x >= BX && sp < SPALTEN as i32 && y >= BY && y < BY + REIHEN as i32 * ZELLE).then_some(sp as usize)
+    let z = zelle();
+    let sp = (x - BX).div_euclid(z);
+    (x >= BX && sp < SPALTEN as i32 && y >= BY && y < BY + REIHEN as i32 * z).then_some(sp as usize)
 }
 
 /// Farben von Brett und Steinen: (Fläche, Rand), hell und dunkel gleich.
@@ -281,8 +302,10 @@ fn brettfarben() -> (u32, u32, u32) {
 
 /// Leeres Loch: oben der Schatten der Kante.
 fn loch_malen(z: &mut Zeichner<'_>, mx: i32, my: i32, loch: u32, tiefe: u32) {
-    z.scheibe(mx, my, 32, tiefe);
-    z.rund(mx - 15, my - 13, 30, 29, Ecken::rund(15), loch);
+    let d = zelle() - 8;
+    let r = d / 2 - 1;
+    z.scheibe(mx, my, d, tiefe);
+    z.rund(mx - r, my - r + 2, 2 * r, 2 * r - 1, Ecken::rund(r), loch);
 }
 
 /// Deckung (0–32) eines Kreises vom Durchmesser `d` um 0 im Punkt (x, y).
@@ -296,18 +319,18 @@ fn kreis(x: i32, y: i32, d: i32) -> u32 {
 
 /// Z134: Höhe über dem Ziel, `ms` nach dem Loslassen: freier Fall über
 /// `weg` Punkte, dann ein kleiner Sprung. `None`: liegt.
-fn fall(weg: i32, ms: i32) -> Option<i32> {
+fn fall(weg: i32, ms: f32) -> Option<f32> {
     /// Punkte je ms²
     const G: f32 = 0.0044;
-    let (weg, ms) = (weg as f32, ms as f32);
+    let weg = weg as f32;
     let unten = (2.0 * weg / G).sqrt();
     if ms < unten {
-        return Some((weg - G * ms * ms / 2.0) as i32);
+        return Some(weg - G * ms * ms / 2.0);
     }
     // ein Viertel des Tempos bleibt
     let (v, t) = (G * unten / 4.0, ms - unten);
     let h = v * t - G * t * t / 2.0;
-    (h > 0.0).then_some(h as i32)
+    (h > 0.0).then_some(h)
 }
 
 /// Z134: Der oberste Stein der Spalte `sp` fällt hinter dem Brett an seinen
@@ -319,42 +342,59 @@ fn fallen_zeigen(b: &Brett, sp: usize) {
     let (farbe, rand) = if wer == DU { ROT } else { GELB };
     let (farbe, rand) = (zu565(farbe), zu565(rand));
     let (mx, unten) = feld_mitte(sp, ziel);
-    let weg = unten - BY + ZELLE / 2;
+    // Durchmesser von Loch und Stein samt Rand
+    let d = zelle() - 8;
+    let weg = unten - BY + zelle() / 2;
+    // Einmal gerechnet (in Gerätepunkten): wie weit das Loch offen ist, und
+    // der Stein mit seiner Deckung
+    let mass = kern::mass::display();
+    let (n, innen) = (mass.laenge(d) / 2 * 2, mass.laenge(d - 6) / 2 * 2);
+    let punkte = || (0..n * n).map(|i| (i % n - n / 2, i / n - n / 2));
+    let rund: Vec<u32> = punkte().map(|(x, y)| kreis(x, y, n)).collect();
+    let stein: Vec<u16> = punkte().map(|(x, y)| mischen565(rand, farbe, kreis(x, y, innen))).collect();
+    let mut leer = vec![0u16; (n * n) as usize];
+    let mut zeile = vec![0u16; n as usize];
+    sys::malen(|z| {
+        for y in 0..=ziel {
+            let ly = feld_mitte(sp, y).1;
+            z.rechteck(mx - d / 2 - 1, ly - d / 2 - 1, d + 2, d + 2, brett);
+            loch_malen(z, mx, ly, loch, tiefe);
+        }
+        z.geraet(|z, l| (l.y(unten) - n / 2..).zip(leer.chunks_exact_mut(n as usize)).for_each(|(y, zeile)| z.zeile_lesen(l.x(mx) - n / 2, y, zeile)));
+    });
     let t0 = sys::zeit_ns();
-    let mut vorher = 0..0;
-    while let Some(hoehe) = fall(weg, ((sys::zeit_ns() - t0) / 1_000_000) as i32) {
-        let my = unten - hoehe;
-        // nur die Löcher, die der Stein jetzt oder im vorigen Bild berührt
-        let jetzt = my - 32..my + 32;
+    // Mitte des Steins im vorigen Bild
+    let mut vorher = i32::MIN / 2;
+    while let Some(hoehe) = fall(weg, sys::bild_zeit().saturating_sub(t0) as f32 / 1e6) {
+        let hoehe = (hoehe * mass.faktor()).round() as i32;
         sys::neuzeichnen(3);
         sys::malen(|z| {
-            for y in 0..=ziel {
-                let ly = feld_mitte(sp, y).1;
-                if !jetzt.contains(&ly) && !vorher.contains(&ly) && !vorher.is_empty() {
-                    continue;
-                }
-                z.rechteck(mx - 17, ly - 17, 34, 34, brett);
-                loch_malen(z, mx, ly, loch, tiefe);
-                if !jetzt.contains(&ly) {
-                    continue;
-                }
-                for dy in -16..16 {
-                    for dx in -16..16 {
-                        let offen = kreis(dx, dy, 32);
-                        let sy = ly + dy - my;
-                        for (d, c) in [(32, rand), (26, farbe)] {
-                            let a = kreis(dx, sy, d) * offen / 32;
-                            if a != 0 {
-                                z.mischen565_bei(mx + dx, ly + dy, c, a);
+            z.geraet(|z, l| {
+                let (x, my) = (l.x(mx) - n / 2, l.y(unten) - hoehe);
+                // nur die Löcher, die der Stein jetzt oder im vorigen Bild berührt
+                for ly in (0..=ziel).map(|y| l.y(feld_mitte(sp, y).1)).filter(|ly| (ly - my).abs() < n || (ly - vorher).abs() < n) {
+                    for (dy, (leer, offen)) in (0..n).zip(leer.chunks_exact(n as usize).zip(rund.chunks_exact(n as usize))) {
+                        zeile.copy_from_slice(leer);
+                        // Zeile des Steins an dieser Stelle
+                        let sy = dy + ly - my;
+                        if (0..n).contains(&sy) {
+                            let ab = (sy * n) as usize;
+                            for ((p, &loch), i) in zeile.iter_mut().zip(offen).zip(ab..) {
+                                match (loch * rund[i]) >> 5 {
+                                    0 => {}
+                                    32 => *p = stein[i],
+                                    a => *p = mischen565(*p, stein[i], a),
+                                }
                             }
                         }
+                        z.zeile565(x, ly - n / 2 + dy, &zeile);
                     }
                 }
-            }
+                vorher = my;
+            });
         });
         sys::neuzeichnen(2);
-        vorher = jetzt;
-        sys::warten(1);
+        sys::warten_bild();
     }
 }
 
@@ -363,11 +403,13 @@ fn fallen_zeigen(b: &Brett, sp: usize) {
 fn brett_zeichnen(s: &Spiel) {
     let (brett, loch, tiefe) = brettfarben();
     sys::malen(|z| {
-        let (x, y, w, h) = RAHMEN;
+        let (x, y, w, h) = rahmen();
+        // Durchmesser der Steine
+        let d = zelle() - 8;
         let r = if kern::thema::oldschool() { 0 } else { 16 };
         for (x, y) in [(x, y), (x + w - r, y), (x, y + h - r), (x + w - r, y + h - r)] {
             // hinter den runden Ecken das Glas
-            kern::fenster::grund_malen(z, (x, y, r, r), kern::thema::Grundart::Grund);
+            ui::z_grund(z, (x, y, r, r));
         }
         z.rund(x, y, w, h, Ecken::rund(r), brett);
         for y in 0..REIHEN {
@@ -380,12 +422,12 @@ fn brett_zeichnen(s: &Spiel) {
                 }
                 let gewinnt = s.reihe.is_some_and(|r| r.contains(&(x, y)));
                 if gewinnt {
-                    z.scheibe(mx, my, 38, 0xFFFFFF);
+                    z.scheibe(mx, my, d + 6, 0xFFFFFF);
                 }
-                stein(z, mx, my, 32, wer);
+                stein(z, mx, my, d, wer);
                 if s.reihe.is_some() && !gewinnt {
                     let c = zu565(brett);
-                    z.rund_mit(mx - 16, my - 16, 32, 32, Ecken::rund(16), 9, &|_| c);
+                    z.rund_mit(mx - d / 2, my - d / 2, d, d, Ecken::rund(d / 2), 9, &|_| c);
                 }
             }
         }
@@ -409,10 +451,11 @@ fn leiste_zeichnen(s: &Spiel, du: u32, computer: u32) {
         Zustand::Unentschieden => (t("Draw", "Unentschieden"), t("The board is full.", "Das Brett ist voll."), f.text),
     };
     let zahlen = [du.to_string(), computer.to_string()];
-    ui::grund((SX, ZAEHLER.1, SW, STAND.1 + STAND.3 - ZAEHLER.1));
+    let Tafel { zaehler, stand, .. } = tafel();
+    ui::grund((zaehler.0, zaehler.1, zaehler.2, stand.1 + stand.3 - zaehler.1));
     sys::malen(|z| {
-        ui::z_karte(z, f, ZAEHLER);
-        let (x, y, w, h) = ZAEHLER;
+        ui::z_karte(z, f, zaehler);
+        let (x, y, w, h) = zaehler;
         let cy = y + h / 2;
         for (i, (name, wer)) in [(t("You", "Du"), DU), ("Computer", COMPUTER)].into_iter().enumerate() {
             let x = x + i as i32 * w / 2;
@@ -421,30 +464,70 @@ fn leiste_zeichnen(s: &Spiel, du: u32, computer: u32) {
             ui::z_text(z, x + 52, cy + 8, w / 2 - 58, Schrift::Gross, &zahlen[i], f.text);
         }
         ui::z_senkrecht(z, f, x + w / 2, y + 12, h - 24);
-        let (x, y, w, _) = STAND;
+        let (x, y, w, _) = stand;
         ui::z_text(z, x + 4, y + 12, w - 8, Schrift::Titel, titel, farbe);
         ui::z_text(z, x + 4, y + 33, w - 8, Schrift::Text, zusatz, f.text2);
     });
     ZULETZT.setzen(&format!("Zuege {}, du {du}, Computer {computer}, {}, {:?}", s.zuege, stufe_name(s.stufe), s.zustand));
 }
 
-fn zeichnen(s: &Spiel, du: u32, computer: u32) {
+fn stufen() -> [&'static str; 3] {
+    [0, 1, 2].map(stufe_name)
+}
+
+fn zeichnen(s: &Spiel, stand: &Stand, [_, du, computer]: [u32; 3]) {
     sys::neuzeichnen(1);
-    sys::fenster_fuellend((FX, FY, FW, FH), 0xF0F0F0, t("Four in a Row", "Viererreihe"));
+    sys::fenster_fuellend((FX, FY, FW, FH + crate::hoeher(24)), 0xF0F0F0, t("Four in a Row", "Viererreihe"));
+    // (eingeworfen wird in eine Spalte)
+    let g = zelle();
+    let anzahl = if vorbei(s) { (0, 0) } else { (SPALTEN as i32, 1) };
+    sys::tippfelder(&[kern::fenster::Tippfeld { lage: (BX, BY, g, REIHEN as i32 * g), schritt: (g, 1000), anzahl, rund: 8 }]);
     ui::seite();
-    ui::reiter(K_STUFE, STUFEN, &[stufe_name(0), stufe_name(1), stufe_name(2)], s.stufe);
-    ui::knopf(K_NEU, NEU, if vorbei(s) { Art::Haupt } else { Art::Normal }, t("New game", "Neues Spiel"));
+    let l = tafel();
+    ui::reiter(K_STUFE, l.stufen, &stufen(), s.stufe);
+    ui::knopf(K_NEU, l.neu, if vorbei(s) { Art::Haupt } else { Art::Normal }, stand.text(K_NEU, t("New game", "Neues Spiel")));
     brett_zeichnen(s);
     leiste_zeichnen(s, du, computer);
     sys::neuzeichnen(2);
 }
 
+fn angefangen(s: &Spiel) -> bool {
+    !vorbei(s) && s.brett.iter().flatten().any(|&f| f == DU)
+}
+
+/// Für die Datei: Stufe, [Spiele, du, Computer], dann das Brett, wenn eine
+/// Partie angefangen ist.
+fn packen(s: &Spiel, zaehler: [u32; 3]) -> Vec<u8> {
+    let mut v = vec![s.stufe as u8];
+    // (nach einer fertigen beginnt beim nächsten Mal der andere)
+    v.extend((zaehler[0] + u32::from(vorbei(s))).to_le_bytes());
+    v.extend(zaehler[1..].iter().flat_map(|z| z.to_le_bytes()));
+    if angefangen(s) {
+        v.extend(s.brett.iter().flatten());
+    }
+    v
+}
+
+fn auspacken(d: &[u8]) -> Option<(Spiel, [u32; 3])> {
+    let (&stufe, rest) = d.split_first()?;
+    let (zaehler, brett) = rest.split_first_chunk::<12>()?;
+    let zaehler: [u32; 3] = core::array::from_fn(|i| u32::from_le_bytes(core::array::from_fn(|k| zaehler[i * 4 + k])));
+    let mut s = Spiel::neu(stufe.into(), zaehler[0] % 2 == 1);
+    if let Some(brett) = brett.first_chunk::<{ SPALTEN * REIHEN }>() {
+        s.brett = core::array::from_fn(|y| core::array::from_fn(|x| brett[y * SPALTEN + x]));
+        s.zuege = brett.iter().filter(|&&f| f != 0).count() as u32;
+        // (gleich viele Steine: Dran ist, wer begonnen hat)
+        let du = brett.iter().filter(|&&f| f == DU).count() as u32;
+        s.zustand = if 2 * du > s.zuege || (2 * du == s.zuege && zaehler[0] % 2 == 1) { Zustand::ComputerDran } else { Zustand::DuDran };
+    }
+    Some((s, zaehler))
+}
+
 /// Programm „vier“.
 pub fn programm() {
-    let mut stufe = 1;
-    let mut spiele = 0u32;
-    let mut s = Spiel::neu(stufe, false);
-    let (mut du, mut computer) = (0u32, 0u32);
+    let (mut stand, da) = Stand::laden("vier");
+    // zaehler: Spiele, du, Computer
+    let (mut s, mut zaehler) = auspacken(&da).unwrap_or_else(|| (Spiel::neu(1, false), [0; 3]));
     // Computer zieht erst beim nächsten Leerlauf: der eigene Stein ist dann schon zu sehen
     sys::maske(0xC000_0027);
     loop {
@@ -452,10 +535,18 @@ pub fn programm() {
         let warten = if s.zustand != Zustand::ComputerDran { 100 } else if crate::bewegt() { 5 } else { 25 };
         let ende_vorher = vorbei(&s);
         let steine = s.brett;
-        let gezogen = match sys::warte_ereignis_max(warten) {
+        let ereignis = sys::warte_ereignis_max(warten);
+        if stand.takt(&mut Uhr::default()) {
+            stand.sichern(packen(&s, zaehler));
+        }
+        let gezogen = match ereignis {
+            0 if stand.frage_vorbei() => {
+                zeichnen(&s, &stand, zaehler);
+                false
+            }
             0 => s.computer().is_some(),
             1 => {
-                zeichnen(&s, du, computer);
+                zeichnen(&s, &stand, zaehler);
                 false
             }
             2 => {
@@ -472,16 +563,26 @@ pub fn programm() {
                 g
             }
             3 => match sys::knopf_id() >> 8 {
-                1 => return,
+                1 => {
+                    stand.sichern(packen(&s, zaehler));
+                    return;
+                }
                 // die gewählte Stufe nochmals angetippt: das Spiel läuft weiter
                 id if id == K_STUFE + s.stufe as u32 => false,
                 id @ (K_STUFE..=K_STUFE_ENDE | K_NEU) => {
+                    let mut stufe = s.stufe;
                     if id != K_NEU {
                         stufe = (id - K_STUFE) as usize;
+                        ui::reiter_gleiten(K_STUFE, tafel().stufen, &stufen(), s.stufe, stufe);
                     }
-                    spiele += 1;
-                    s = Spiel::neu(stufe, spiele % 2 == 1);
-                    zeichnen(&s, du, computer);
+                    if id != K_NEU && angefangen(&s) {
+                        // mitten in der Partie: Sie geht auf der neuen Stufe weiter
+                        s.stufe = stufe;
+                    } else if stand.darf(id, angefangen(&s)) {
+                        zaehler[0] += 1;
+                        s = Spiel::neu(stufe, zaehler[0] % 2 == 1);
+                    }
+                    zeichnen(&s, &stand, zaehler);
                     sys::debug_text(&format!("Vier: neu → {}", zuletzt()));
                     false
                 }
@@ -500,8 +601,8 @@ pub fn programm() {
         if gezogen {
             if !ende_vorher {
                 match s.zustand {
-                    Zustand::Gewonnen => du += 1,
-                    Zustand::Verloren => computer += 1,
+                    Zustand::Gewonnen => zaehler[1] += 1,
+                    Zustand::Verloren => zaehler[2] += 1,
                     _ => {}
                 }
             }
@@ -512,11 +613,11 @@ pub fn programm() {
             }
             if vorbei(&s) {
                 // „Neues Spiel“ wird zum Hauptknopf
-                zeichnen(&s, du, computer);
+                zeichnen(&s, &stand, zaehler);
             } else {
                 sys::neuzeichnen(3);
                 brett_zeichnen(&s);
-                leiste_zeichnen(&s, du, computer);
+                leiste_zeichnen(&s, zaehler[1], zaehler[2]);
                 sys::neuzeichnen(2);
             }
             sys::debug_text(&format!("Vier: Zug → {}", zuletzt()));
@@ -527,6 +628,28 @@ pub fn programm() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn datei_hin_und_zurueck() {
+        for spiele in 0..2 {
+            // wer beginnt, wechselt; dran ist immer der Richtige
+            let mut s = Spiel::neu(2, spiele == 1);
+            let n = auspacken(&packen(&s, [spiele, 3, 4])).unwrap();
+            assert_eq!((n.0.stufe, n.0.zuege, n.0.zustand, n.1), (2, 0, s.zustand, [spiele, 3, 4]), "nur Stufe und Zähler");
+            for (i, spalte) in [3, 3, 2].into_iter().enumerate() {
+                let du = (i as u32 + spiele) % 2 == 0;
+                fallen(&mut s.brett, spalte, if du { DU } else { COMPUTER });
+                s.zuege += 1;
+                if !angefangen(&s) {
+                    continue; // (nur der Computer hat gezogen)
+                }
+                let (n, _) = auspacken(&packen(&s, [spiele, 0, 0])).unwrap();
+                assert_eq!((n.brett, n.zuege), (s.brett, s.zuege));
+                assert_eq!(n.zustand == Zustand::ComputerDran, du, "nach Stein {i} bei {spiele}");
+            }
+        }
+        assert!(auspacken(&[1, 2]).is_none(), "zu kurz");
+    }
 
     #[test]
     fn viererreihen_und_sieg() {
@@ -556,14 +679,14 @@ mod tests {
     /// Z134: Der Stein fällt immer schneller, springt einmal kurz und liegt.
     #[test]
     fn stein_faellt() {
-        let h: Vec<i32> = (0..).map_while(|t| fall(240, t * 10)).collect();
+        let h: Vec<i32> = (0..).map_while(|t| fall(240, t as f32 * 10.0)).map(|h| h as i32).collect();
         assert_eq!(h[0], 240);
         let auf = h.iter().position(|&h| h == 0).unwrap();
         let schritt: Vec<i32> = h[..auf].windows(2).map(|w| w[0] - w[1]).collect();
         assert!(schritt.windows(2).all(|w| w[1] >= w[0] - 1), "immer schneller: {schritt:?}");
         assert!((5..30).contains(h[auf..].iter().max().unwrap()), "kleiner Sprung: {:?}", &h[auf..]);
         assert!((40..60).contains(&h.len()), "etwa eine halbe Sekunde: {}", h.len());
-        assert!(fall(40, 210).is_none(), "ein kurzer Weg dauert kürzer");
+        assert!(fall(40, 210.0).is_none(), "ein kurzer Weg dauert kürzer");
     }
 
     #[test]
@@ -633,6 +756,7 @@ mod tests {
         }
         assert_eq!(spalte_bei(feld_mitte(4, 2).0, feld_mitte(4, 2).1), Some(4));
         assert_eq!(spalte_bei(BX - 1, BY), None);
-        assert_eq!(spalte_bei(BX, BY + REIHEN as i32 * ZELLE), None);
+        assert_eq!(spalte_bei(BX, BY + REIHEN as i32 * zelle()), None);
+
     }
 }

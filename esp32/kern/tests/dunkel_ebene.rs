@@ -32,7 +32,7 @@ fn oben() {
     }
 }
 
-static PROGRAMME: [ProgrammEintrag; 1] = [ProgrammEintrag { name: "oben", heap_kb: 256, stapel_kb: 64, start: oben }];
+static PROGRAMME: [ProgrammEintrag; 1] = [ProgrammEintrag { name: "oben", heap_kb: 256, bild_kb: 0, stapel_kb: 64, start: oben }];
 
 fn pixel(x: usize, y: usize) -> u32 {
     let (w, _, px) = sys::foto();

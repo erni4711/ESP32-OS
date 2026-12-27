@@ -17,6 +17,14 @@ fn wait_phase(phase: u32) {
 
 fn panel() {
     sys::fenster(7, 5, 0x01000000, 0, Some("frame"));
+    fenster::mit_welt(|world| {
+        let slot = world.slot_von(kern::eigene_tid().unwrap()).unwrap();
+        let window = world.slots[slot].as_ref().unwrap().fenster.as_ref().unwrap();
+        assert_eq!((window.w, window.h), (8, 6));
+        let retained = window.bild();
+        assert_eq!((retained.w, retained.h, retained.px.len(), retained.mass),
+            (0, 0, 0, kern::mass::Mass::EINS), "direct scanout has no retained window pixel buffer");
+    });
     let mut table: *const c_void = core::ptr::null();
     unsafe {
         assert_eq!((native::API.get_interface)(native::CAP_RGB565, 1, &mut table), 0);
@@ -62,7 +70,7 @@ fn panel() {
 }
 
 static PROGRAMS: &[ProgrammEintrag] = &[
-    ProgrammEintrag { name: "frame-test", heap_kb: 128, stapel_kb: 64, start: panel },
+    ProgrammEintrag { name: "frame-test", heap_kb: 128, bild_kb: 0, stapel_kb: 64, start: panel },
 ];
 
 #[test]
@@ -70,7 +78,7 @@ fn completed_frames_commit_once_and_preserve_pixels_outside_dirty_region() {
     kern::init(&kern::PC, PROGRAMS);
     fenster::bildschirm(8, 6);
     fenster::mit_welt(|world| world.direkt_redraw_einschalten(0));
-    let mut pixels = vec![0u16; 48];
+    let mut pixels = vec![0u16; 8 * 6];
     let pid = fenster::mit_direkt_ziel(&mut pixels, false, |_| {
         let pid = kern::starte_name("frame-test").unwrap();
         wait_phase(1);

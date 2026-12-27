@@ -16,7 +16,8 @@ fn wait_phase(phase: u32) {
 }
 
 fn music() {
-    assert!(ton::belegen());
+    ton::uebernehmen();
+    assert!(ton::meiner());
     assert_eq!(ton::schreiben(&[ton::frame(1000, 1000); 1024]), 1024);
     PHASE.store(1, Ordering::SeqCst);
     wait_phase(3);
@@ -27,19 +28,19 @@ fn music() {
 
 fn touch() {
     wait_phase(1);
-    assert!(!ton::belegen());
+    assert!(!ton::meiner());
     let app = unsafe { App::from_raw(core::ptr::addr_of!(native::API).cast()).unwrap() };
     app.audio().unwrap().switch_click().unwrap();
     app.audio().unwrap().knock().unwrap();
     app.audio().unwrap().click().unwrap();
-    assert!(!ton::belegen());
+    assert!(!ton::meiner());
     PHASE.store(2, Ordering::SeqCst);
     wait_phase(3);
 }
 
 static PROGRAMS: &[ProgrammEintrag] = &[
-    ProgrammEintrag { name: "audio-music", heap_kb: 128, stapel_kb: 64, start: music },
-    ProgrammEintrag { name: "audio-touch", heap_kb: 128, stapel_kb: 64, start: touch },
+    ProgrammEintrag { name: "audio-music", heap_kb: 128, bild_kb: 0, stapel_kb: 64, start: music },
+    ProgrammEintrag { name: "audio-touch", heap_kb: 128, bild_kb: 0, stapel_kb: 64, start: touch },
 ];
 
 #[test]

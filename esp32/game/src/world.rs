@@ -21,7 +21,7 @@ pub const CRUMBLE_DELAY: f32 = 0.7;
 /// So lange bleibt es weg (s).
 pub const CRUMBLE_BACK: f32 = 3.5;
 
-/// Herdplatte: glüht im Takt (heiß in der ersten Hälfte jeder Periode).
+/// Herdplatte: glüht im Takt (heiss in der ersten Hälfte jeder Periode).
 #[derive(Clone, Copy, Debug)]
 pub struct Heat {
     pub period: f32,
@@ -65,12 +65,14 @@ pub struct Platform {
     pub detail: Option<MeshId>,
     pub collider: usize,
     pub origin: Vec3,
+    /// Umkreis um den Ursprung (unbekannt: unendlich).
+    pub umkreis: f32,
     pub motion: Option<Motion>,
     pub offset: Vec3,
     pub prev_offset: Vec3,
     /// Nachfedern nach einer Landung (rein optisch): < 0 = gestaucht.
     pub wobble: Spring,
-    /// Weichheit (Kuchen weich, Kekse/Schokolade härter, große Teile träger).
+    /// Weichheit (Kuchen weich, Kekse/Schokolade härter, grosse Teile träger).
     pub softness: f32,
     /// Herdplatte.
     pub heat: Option<Heat>,
@@ -179,9 +181,33 @@ impl Fridge {
     }
 }
 
+/// Wo die Kamera steht und wie weit sie sieht: Was dahinter oder zu weit weg
+/// liegt (meist mehr als die Hälfte eines Levels), kommt gar nicht erst in die
+/// Zeichenliste. Der Renderer verwürfe es beim Sortieren ohnehin.
+pub struct Sicht {
+    pub von: Vec3,
+    pub blick: Vec3,
+    pub weit: f32,
+}
+
+impl Sicht {
+    /// Kann etwas im Umkreis `r` um `p` zu sehen sein, das höchstens bis zur
+    /// Blicktiefe `weit` gezeichnet wird?
+    #[inline(never)]
+    fn nah(&self, p: Vec3, r: f32, weit: f32) -> bool {
+        let d = (p - self.von).dot(self.blick);
+        d > -r && d < self.weit.min(weit) + r
+    }
+}
+
+/// Umkreis von Kirsche, Eis, Kakao und Donut samt Bewegung.
+const KLEIN: f32 = 4.0;
+
 pub struct Deco {
     pub mesh: MeshId,
     pub model: Mat4,
+    /// Umkreis um den Ursprung (unbekannt: unendlich).
+    pub umkreis: f32,
     /// Mesh gehört nur dieser Deko → Licht kann eingebrannt werden.
     pub unique: bool,
     pub baked: bool,
@@ -224,7 +250,16 @@ pub struct World {
     pub last_dt: f32,
 }
 
+/// So weit reicht ein Mesh um seinen Ursprung, `s`-fach vergrössert (mit
+/// etwas Luft für das Runden).
+#[inline(never)]
+fn umkreis(store: &MeshStore, m: MeshId, s: f32) -> f32 {
+    let b = store.get(m).bounds;
+    (b.center.length() + b.radius) * s + 0.5
+}
+
 impl World {
+    #[cfg_attr(target_os = "espidf", optimize(size))]
     pub fn build(def: &LevelDef, store: &mut MeshStore, a: &Assets) -> World {
         let mut w = World {
             collision: CollisionWorld::new(),
@@ -351,11 +386,11 @@ impl World {
                 }
                 Def::PropBox { pos, size, color } => {
                     let mesh = store.add(assets::prop_box(*size, Color::hex(*color)));
-                    w.decos.push(Deco { mesh, model: Mat4::translation(*pos), unique: true, baked: false });
+                    w.decos.push(Deco { mesh, model: Mat4::translation(*pos), umkreis: f32::INFINITY, unique: true, baked: false });
                 }
                 Def::PropCyl { pos, r, h, color } => {
                     let mesh = store.add(assets::prop_cyl(*r, *h, Color::hex(*color)));
-                    w.decos.push(Deco { mesh, model: Mat4::translation(*pos), unique: true, baked: false });
+                    w.decos.push(Deco { mesh, model: Mat4::translation(*pos), umkreis: f32::INFINITY, unique: true, baked: false });
                 }
                 Def::HotPlate { pos, r, period, phase } => {
                     let h = 0.4;
@@ -384,16 +419,17 @@ impl World {
                 Def::Cane { pos, h } => {
                     let mesh = store.add(assets::candy_cane(*h));
                     let model = Mat4::from_trs(*pos, Quat::from_rotation_y(seed as f32), Vec3::ONE);
-                    w.decos.push(Deco { mesh, model, unique: true, baked: false });
+                    w.decos.push(Deco { mesh, model, umkreis: f32::INFINITY, unique: true, baked: false });
                 }
                 Def::Lolly { pos, h, color } => {
                     let mesh = store.add(assets::lolly(*h, Color::hex(*color)));
                     let model = Mat4::from_trs(*pos, Quat::from_rotation_y(0.4), Vec3::ONE);
-                    w.decos.push(Deco { mesh, model, unique: true, baked: false });
+                    w.decos.push(Deco { mesh, model, umkreis: f32::INFINITY, unique: true, baked: false });
                 }
                 Def::Cupcake { pos, s } => w.decos.push(Deco {
                     mesh: a.cupcake,
                     model: Mat4::from_trs(*pos, Quat::from_rotation_y(seed as f32 * 0.1), Vec3::splat(*s)),
+                    umkreis: f32::INFINITY,
                     unique: false,
                     baked: false,
                 }),
@@ -429,7 +465,7 @@ impl World {
         tag: Option<u32>,
     ) {
         let tag = tag.unwrap_or(if motion.is_some() { TAG_MOVING } else { TAG_STATIC });
-        // Große Plattformen sind träger und wackeln weniger.
+        // Grosse Plattformen sind träger und wackeln weniger.
         let ext = shape.aabb().max - shape.aabb().min;
         let softness = softness / (1.0 + 0.08 * ext.x.max(ext.z));
         let collider = self.collision.add(Collider::new(shape, tag));
@@ -441,6 +477,7 @@ impl World {
             detail,
             collider,
             origin,
+            umkreis: f32::INFINITY,
             motion,
             offset: Vec3::ZERO,
             prev_offset: Vec3::ZERO,
@@ -454,17 +491,17 @@ impl World {
     /// Brennt das Licht in alle unbeweglich ausgerichteten Meshes ein
     /// (Plattformen werden nur verschoben, nie gedreht). Spart pro Frame die
     /// Beleuchtung tausender Flächen.
+    #[cfg_attr(target_os = "espidf", optimize(size))]
     pub fn bake_static(&mut self, store: &mut MeshStore, env: &Environment) {
-        for p in &self.platforms {
-            spatz::render::bake_lighting(store.get_mut(p.mesh), &Mat4::IDENTITY, env);
-            if let Some(h) = p.heat {
-                spatz::render::bake_lighting(store.get_mut(h.hot_mesh), &Mat4::IDENTITY, env);
-            }
-            if let Some(d) = p.detail {
-                spatz::render::bake_lighting(store.get_mut(d), &Mat4::IDENTITY, env);
+        for p in &mut self.platforms {
+            p.umkreis = 0.0;
+            for m in [Some(p.mesh), p.heat.map(|h| h.hot_mesh), p.detail].into_iter().flatten() {
+                spatz::render::bake_lighting(store.get_mut(m), &Mat4::IDENTITY, env);
+                p.umkreis = p.umkreis.max(umkreis(store, m, 1.0));
             }
         }
         for d in &mut self.decos {
+            d.umkreis = umkreis(store, d.mesh, d.model.max_scale());
             if d.unique && !d.baked {
                 spatz::render::bake_lighting(store.get_mut(d.mesh), &d.model, env);
                 d.baked = true;
@@ -557,8 +594,8 @@ impl World {
     /// Zeit für zeitgesteuerte Animationen (Wippen, Drehen, Wellen) zwischen
     /// den Simulationsschritten – passend zu den interpolierten Positionen
     /// (`prev + alpha · (jetzt − prev)` liegt um `(1 − alpha)` Schritte zurück).
-    /// So laufen Animationen auch bei 55 Hz Anzeige und 120 Hz Physik
-    /// gleichmäßig statt abwechselnd 2 und 3 Schritte weit.
+    /// So laufen Animationen auch bei 66 Hz Anzeige und 120 Hz Physik
+    /// gleichmässig statt abwechselnd 2 und 3 Schritte weit.
     pub fn render_time(&self, alpha: f32) -> f32 {
         self.time - (1.0 - alpha.clamp(0.0, 1.0)) * self.last_dt
     }
@@ -655,7 +692,7 @@ impl World {
     }
 
     /// Fügt alle Weltobjekte der Zeichenliste hinzu.
-    pub fn draw(&self, list: &mut DrawList, a: &Assets, alpha: f32) {
+    pub fn draw(&self, list: &mut DrawList, a: &Assets, alpha: f32, sicht: &Sicht) {
         let t = self.render_time(alpha);
         // Plattformen tragen eingebranntes Licht → unbeleuchtet zeichnen.
         let baked = DrawParams::unlit();
@@ -675,6 +712,10 @@ impl World {
                     off.y -= f * f * 14.0;
                 }
             }
+            // (beim Nachfedern wächst sie)
+            if p.wobble == Spring::REST && !sicht.nah(p.origin + off, p.umkreis, f32::INFINITY) {
+                continue;
+            }
             let mesh = match p.heat {
                 Some(h) if h.hot(t) => h.hot_mesh,
                 _ => p.mesh,
@@ -692,7 +733,7 @@ impl World {
                 list.push(d, model, baked.with_lod(DETAIL_LOD));
             }
         }
-        for d in &self.decos {
+        for d in self.decos.iter().filter(|d| sicht.nah(d.model.cols[3].xyz(), d.umkreis, SMALL_LOD)) {
             let params = if d.baked { baked } else { DrawParams::OPAQUE };
             list.push(d.mesh, d.model, params.with_lod(SMALL_LOD));
         }
@@ -701,7 +742,7 @@ impl World {
             list.add(a.cloud, Mat4::from_trs(p, Quat::from_rotation_y(c.phase), Vec3::splat(c.scale)));
         }
         for i in &self.items {
-            if i.taken && i.pop > 0.25 {
+            if i.taken && i.pop > 0.25 || !sicht.nah(i.pos, KLEIN, SMALL_LOD) {
                 continue;
             }
             let bob = sin(t * 2.5 + i.phase) * 0.12;
@@ -713,7 +754,9 @@ impl World {
                 ItemKind::Cherry => {
                     let m = Mat4::from_trs(p, Quat::from_rotation_y(t * 2.0 + i.phase), s);
                     // Zwei Detailstufen: nah rund, fern als Oktaeder.
-                    list.push(a.cherry, m, DrawParams::lod(CHERRY_LOD));
+                    if sicht.nah(p, KLEIN, CHERRY_LOD) {
+                        list.push(a.cherry, m, DrawParams::lod(CHERRY_LOD));
+                    }
                     list.push(a.cherry_far, m, DrawParams::OPAQUE.with_lod_range(CHERRY_LOD, SMALL_LOD));
                 }
                 ItemKind::Ice => {
@@ -728,10 +771,10 @@ impl World {
             }
         }
         for d in &self.donuts {
-            if !d.alive {
+            let pos = d.prev_pos.lerp(d.pos, alpha);
+            if !d.alive || !sicht.nah(pos, KLEIN, f32::INFINITY) {
                 continue;
             }
-            let pos = d.prev_pos.lerp(d.pos, alpha);
             let yaw = d.prev_facing + spatz::math::angle_diff(d.prev_facing, d.facing) * alpha;
             let (sy, sxz) = if d.squash > 0.0 {
                 let k = (d.squash / 0.15).min(1.0);

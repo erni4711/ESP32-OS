@@ -2,6 +2,8 @@
 //! Taskleiste und über das Startmenü – PNG im Ordner Screenshots der
 //! SD-Karte, gelesen und mit dem Bildschirm verglichen. Z35: ein kurzer
 //! Tipp auf die Uhr öffnet den Kalender (offen: nach vorne, kein zweiter).
+//! Derselbe Ablauf läuft auch in den Massstäben der Boards (H4): Das Foto hat
+//! dann alle Punkte des Displays.
 
 use desktop::gesten::Gesten;
 use kern::{KernAlloc, sys};
@@ -45,7 +47,13 @@ impl Finger {
     }
 }
 
+/// Massstab in Vierteln, in dem der Ablauf laufen soll (sonst 4 = 1).
+const MASSSTAB: &str = "FOTO_MASSSTAB";
+
 fn foto(name: &str) {
+    if !kern::mass::display().eins() {
+        return;
+    }
     let (w, h, px) = sys::foto();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet");
     desktop::bild_schreiben(&dir.join(format!("{name}.png")), &spatz::image::encode_png(w, h, &px));
@@ -58,14 +66,23 @@ fn dateien(o: &Path) -> Vec<std::path::PathBuf> {
 }
 
 fn pruefen(datei: &Path) {
-    let d = std::fs::read(datei).unwrap();
+    // die Datei entsteht in Stücken: bis zum Ende (IEND) warten
+    let mut d = Vec::new();
+    bis(
+        || {
+            d = std::fs::read(datei).unwrap();
+            d.ends_with(b"IEND\xAE\x42\x60\x82")
+        },
+        "ganze Datei",
+    );
     let (_, v) = kolibri::dekoder::dekodieren(&d).expect("PNG lesbar");
-    assert_eq!((v[0].w, v[0].h), (640, 360));
+    let g = |l: i32| kern::mass::punkte(l) as usize;
+    assert_eq!((v[0].w as usize, v[0].h as usize), (g(640), g(360)));
     // Desktop rechts (unter dem Hinweis) und die Taskleiste links sind im Bild wie am Schirm.
     // Bis zu 2 s lang vergleichen: läuft gerade ein Neuzeichnen (z. B. die
     // Meldung erscheint, Startknopf hell), stimmt ein einzelnes Foto nicht
     // (einmal rot im Gesamtlauf 14.12.)
-    let punkte = [(600usize, 150usize), (20, 340)];
+    let punkte = [(g(600), g(150)), (g(20), g(340))];
     let t = Instant::now();
     loop {
         let (w, _, px) = sys::foto();
@@ -78,12 +95,27 @@ fn pruefen(datei: &Path) {
     }
 }
 
+/// In den Massstäben der Boards, je in einem eigenen Prozess.
+#[test]
+fn bildschirmfoto_in_geraetepunkten() {
+    for m in ["5", "8"] {
+        let aus = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "bildschirmfoto_per_uhr_und_menue", "--nocapture"]).env(MASSSTAB, m).output().unwrap();
+        let text = String::from_utf8_lossy(&aus.stdout) + String::from_utf8_lossy(&aus.stderr);
+        assert!(aus.status.success() && text.contains("1 passed"), "Massstab {m}/4: {text}");
+    }
+}
+
 #[test]
 fn bildschirmfoto_per_uhr_und_menue() {
-    let wurzel = std::env::temp_dir().join("esp32os_p6_test");
+    let wurzel = std::env::temp_dir().join(format!("esp32os_p6_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wurzel);
     std::fs::create_dir_all(&wurzel).unwrap();
     kern::init(&kern::PC, desktop::PROGRAMME);
+    kern::mass::display_setzen(match std::env::var(MASSSTAB).as_deref() {
+        Ok("5") => kern::mass::Mass::FUENF_VIERTEL,
+        Ok("8") => kern::mass::Mass::ZWEI,
+        _ => kern::mass::Mass::EINS,
+    });
     kern::fenster::bildschirm(640, 360);
     kern::skin::anwenden(kern::skin::STANDARD, 2).unwrap();
     kern::datei::einhaengen("/sd0/1", &wurzel);
@@ -108,7 +140,8 @@ fn bildschirmfoto_per_uhr_und_menue() {
     assert!(m.ziel.starts_with("/sd0/1/Screenshots/") && m.ziel.ends_with(".png"), "{}", m.ziel);
     let n = std::fs::metadata(&dateien(&ordner)[0]).unwrap().len();
     // mit dem weichen Hintergrundbild rund 190 KB
-    assert!(n < 260_000, "PNG klein: {n} Bytes");
+    let eins = kern::mass::display().eins();
+    assert!(n < if eins { 260_000 } else { 800_000 }, "PNG klein: {n} Bytes");
     bis(|| desktop::ui::knopf_holen("@notify", 2).is_some(), "Hinweis antippbar");
     std::thread::sleep(Duration::from_millis(400));
     foto("z107_hinweis");
@@ -137,9 +170,12 @@ fn bildschirmfoto_per_uhr_und_menue() {
     // Das Menü ist auf dem Foto nicht mehr zu sehen (vor der Aufnahme geschlossen)
     let d = std::fs::read(&zweites).unwrap();
     let (_, v) = kolibri::dekoder::dekodieren(&d).unwrap();
-    assert!(v[0].px[160 * 640 + 100] & 0xFF_FFFF != 0xF4F4F4, "Menü nicht im Bild");
+    let (x, y) = (kern::mass::punkte(100) as usize, kern::mass::punkte(160) as usize);
+    assert!(v[0].px[y * v[0].w as usize + x] & 0xFF_FFFF != 0xF4F4F4, "Menü nicht im Bild");
     let ziel = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/erwartet/p6_screenshot.png");
-    std::fs::copy(&zweites, ziel).unwrap();
+    if eins {
+        std::fs::copy(&zweites, ziel).unwrap();
+    }
 
     // Z35: kurzer Tipp auf die Uhr → Kalender
     let kalender = || sys::fenster_liste().into_iter().filter(|w| w.titel == "Calendar" || w.titel == "Kalender").collect::<Vec<_>>();

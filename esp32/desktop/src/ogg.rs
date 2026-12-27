@@ -112,7 +112,7 @@ impl<R: Read> OggLeser<R> {
             }
             // mehr vom Anfang der Datei nötig – sonst kaputt
             if fehler != MEHR_DATEN || l.datei_zu_ende || l.ende - l.an >= FENSTER_MAX {
-                return Err(format!("{} ({fehler})", kern::sprache::t("not an Ogg Vorbis file", "keine Ogg-Vorbis-Datei")));
+                return Err(kern::sprache::t("This Ogg file is damaged or uses another codec than Vorbis", "Diese Ogg-Datei ist beschädigt oder enthält kein Vorbis").to_string());
             }
         }
         // SAFETY: `v` gültig.
