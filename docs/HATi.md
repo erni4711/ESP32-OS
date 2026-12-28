@@ -136,13 +136,18 @@ one `lv_display_flush_ready()` call. This releases LVGL's flush work; it does
 firmware control display submission and scanout. Redraw timeouts can expose
 an incomplete update, so submission timing is not panel-visible completion.
 
-For LCD-X, the native-resolution profile enables `ESP32OS_NATIVE_LCD_X=1` and
-`ESP32OS_DIRECT_LCD_X=1`: a 1280 x 800 landscape desktop is composed in strips
-and rotated into the portrait LCD framebuffer. Fixed two-framebuffer scanout
-is a separate firmware option. The configured 10 MiB LCD-X program pool,
+LCD-X uses a normal 640 x 400 desktop at 2x scaling. The legacy native-resolution
+desktop/strip, atomic, bufferless and single-framebuffer variants have been
+removed; their old environment settings and build switches are rejected.
+Fixed two-framebuffer allocation remains available. The configured 10 MiB LCD-X program pool,
 per-app heaps/stacks, kernel window pixels, and LVGL's 256 KiB pool are distinct
 memory budgets; actual program-pool reservation depends on available contiguous
 PSRAM and the retained system reserves.
+
+The opt-in `LVGL_NATIVE_DIRECT=1` mode retains the normal 640 x 400 LCD-X
+desktop at 2x scaling while LVGL owns a 1280 x 800 scanout. HTTP screenshots
+use device-pixel dimensions for capture, PNG output, and memory checks in
+both native scanout and the scaled desktop, including compact low-memory capture.
 
 Native bitmap fonts use the kernel's shared font cache, bounded to 2 MiB.
 Roboto Mono, mapped Material Symbols, and optional native-size Inter files are
@@ -166,7 +171,10 @@ disables boot launch, and makes the UI setting unavailable without erasing it.
 Disabling the setting affects the next boot, not already running apps.
 
 Return to OS closes Panel but leaves Services running. Admin is started
-separately and is not launched by Panel autostart. Missing executables,
+separately and is not launched by Panel autostart. In Panel Settings, **Admin
+auto** independently enables Admin at the next boot. It defaults off and is
+also disabled by `experimental-hati-eapps-no-autostart`. Disabling it does
+not stop an already running Admin. Missing executables,
 readiness failures, and peer failures are reported; there is no built-in
 HATi fallback.
 
@@ -176,6 +184,13 @@ With the matching HTTPS firmware support, Admin serves
 `https://<device-ip>/admin` on port 443 while its app is running. The editor
 uses document/settings routes and the Services-backed admin authentication
 policy. The Home Assistant token is not returned by settings reads.
+Panel Settings **Admin PIN** enables or changes the existing browser-admin
+PIN. Enter a 4–8 digit PIN twice, or confirm a blank PIN twice to disable it.
+The PIN is masked on screen and is never persisted as plaintext. System
+settings retain a random-salt PBKDF2-HMAC-SHA256 verifier; an existing
+plaintext PIN is migrated automatically on the next settings load.
+Without a PIN the admin API is unprotected; even with one, use a trusted
+network. The browser API applies a one-minute lockout after five failures.
 
 HTTPS HA connections validate certificates and hostnames; a private CA can
 be installed as `/sys/hati/ha-ca.pem`. An explicitly configured HTTP HA URL

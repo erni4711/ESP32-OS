@@ -158,15 +158,20 @@ pub struct NetzAufnahme {
 pub fn netz_aufnahme() -> Result<NetzAufnahme, String> {
     let g = sys::bildschirmgroesse();
     let (w, h) = ((g >> 16) as usize + 1, (g & 0xFFFF) as usize + 1);
-    match netz_streifen(w, h) {
+    let mut aufnahme = match netz_streifen(w, h) {
         Ok(Some(aufnahme)) => Ok(aufnahme),
         Ok(None) => netz_kompakt(w, h),
         Err(error) => Err(error),
-    }
+    }?;
+    let mass = kern::mass::display();
+    aufnahme.breite = mass.kante(w as i32) as usize;
+    aufnahme.hoehe = mass.kante(h as i32) as usize;
+    Ok(aufnahme)
 }
 
 fn netz_streifen(w: usize, h: usize) -> Result<Option<NetzAufnahme>, String> {
-    let bytes = w.checked_mul(h).and_then(|n| n.checked_mul(2))
+    let mass = kern::mass::display();
+    let bytes = mass.anzahl(w, h).and_then(|n| n.checked_mul(2))
         .and_then(|n| n.checked_add(KODIER_RESERVE))
         .ok_or_else(|| t("Image too large", "Bild zu gross").to_string())?;
     if !sys::system_belegung_gesamt_moeglich(bytes) {
@@ -176,7 +181,7 @@ fn netz_streifen(w: usize, h: usize) -> Result<Option<NetzAufnahme>, String> {
     if streifen.try_reserve_exact(h.div_ceil(64)).is_err() { return Ok(None); }
     for y in (0..h).step_by(64) {
         let rows = (h - y).min(64);
-        let size = w.checked_mul(rows).and_then(|n| n.checked_mul(2))
+        let size = mass.anzahl(w, rows).and_then(|n| n.checked_mul(2))
             .ok_or_else(|| t("Image too large", "Bild zu gross").to_string())?;
         if !sys::system_belegung_moeglich(size) {
             return Ok(None);
@@ -192,7 +197,7 @@ fn netz_streifen(w: usize, h: usize) -> Result<Option<NetzAufnahme>, String> {
 
 fn netz_kompakt(w: usize, h: usize) -> Result<NetzAufnahme, String> {
     let rows = h.min(16);
-    let strip_bytes = w.checked_mul(rows).and_then(|n| n.checked_mul(2))
+    let strip_bytes = kern::mass::display().anzahl(w, rows).and_then(|n| n.checked_mul(2))
         .ok_or_else(|| t("Image too large", "Bild zu gross").to_string())?;
     let total = KOMPAKT_MAX_BYTES.checked_add(strip_bytes).and_then(|n| n.checked_add(KODIER_RESERVE))
         .ok_or_else(|| t("Image too large", "Bild zu gross").to_string())?;
@@ -226,7 +231,7 @@ fn netz_kompakt(w: usize, h: usize) -> Result<NetzAufnahme, String> {
     let mut count = 0u16;
     let mut words = 0usize;
     let captured = sys::foto_streifen_mit(&mut strip, h, |strip| {
-        for &pixel in &strip.px[..strip.w * strip.h] {
+        for &pixel in &strip.px[..strip.gw() * strip.gh()] {
             if last == Some(pixel) && count < u16::MAX {
                 count += 1;
             } else {

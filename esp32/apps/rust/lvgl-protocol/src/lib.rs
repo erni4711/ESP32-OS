@@ -36,6 +36,7 @@ const SCENE_POINTER_EVENTS: u8 = 26;
 const SCENE_LABEL_TEXT: u8 = 27;
 const SCENE_VALUE_CONTROL: u8 = 28;
 const SCENE_CONTROL_PREVIEW: u8 = 29;
+const SCENE_SIZE: u8 = 30;
 pub const CONTROL_ARC: u8 = 0;
 pub const CONTROL_SLIDER: u8 = 1;
 pub const SCENE_ROOT: u8 = 255;
@@ -153,6 +154,7 @@ pub enum Request<'a> {
     SetDemoCount(u32),
     UpdateDart(DartState<'a>),
     SceneClear,
+    SceneSize,
     SceneClearReleased,
     SceneBeginFrame,
     ScenePresentFrame,
@@ -589,6 +591,7 @@ pub fn decode_request(data: &[u8]) -> Result<Request<'_>, WireError> {
             })
         }
         SCENE_CLEAR if body.is_empty() => Ok(Request::SceneClear),
+        SCENE_SIZE if body.is_empty() => Ok(Request::SceneSize),
         SCENE_CLEAR_RELEASED if body.is_empty() => Ok(Request::SceneClearReleased),
         SCENE_BEGIN_FRAME if body.is_empty() => Ok(Request::SceneBeginFrame),
         SCENE_PRESENT_FRAME if body.is_empty() => Ok(Request::ScenePresentFrame),
@@ -823,6 +826,12 @@ fn bool_byte(value: u8) -> Result<bool, WireError> {
         1 => Ok(true),
         _ => Err(WireError::Invalid),
     }
+}
+
+pub fn encode_scene_size(output: &mut [u8]) -> Result<&[u8], WireError> {
+    let output = output.get_mut(..1).ok_or(WireError::Invalid)?;
+    output[0] = SCENE_SIZE;
+    Ok(output)
 }
 
 pub fn encode_reply(output: &mut [u8], status: i32) -> Result<&[u8], WireError> {

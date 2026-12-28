@@ -1,4 +1,5 @@
 #include "esp32os_lvgl.h"
+#include "esp32os_scanout.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,8 +25,102 @@ static bool support_direct;
 static bool support_redraw_timeout;
 static uint32_t redraw_timeout_ms;
 static int32_t draw_error;
+static bool support_native, native_entered, native_live, native_invalid_free;
+static uint16_t native_frames[2][WIDTH * HEIGHT];
+static uint32_t native_scanning, native_target, native_id, native_generation;
+static uint32_t native_presents, native_cancels, native_enters;
+static uint32_t native_busy_acquires;
+static uint32_t native_orientation = ESP32OS_SCANOUT_LANDSCAPE_LEFT;
+static uint64_t native_scanning_hash;
+static bool native_bad_descriptor;
+
+static uint64_t frame_hash(const uint16_t *pixels)
+{
+    uint64_t hash = 0;
+    for (size_t i = 0; i < WIDTH * HEIGHT; ++i) hash = hash * 31u + pixels[i];
+    return hash;
+}
+
+static int32_t scanout_query(esp32os_scanout_info *info)
+{
+    *info = (esp32os_scanout_info) {
+        WIDTH, HEIGHT, HEIGHT, WIDTH, HEIGHT * 2u, WIDTH * HEIGHT * 2u,
+        2, native_bad_descriptor ? 1u : 2u, ESP32OS_SCANOUT_RGB565, native_orientation,
+    };
+    return 0;
+}
+
+static int32_t scanout_enter(void)
+{
+    if (native_entered) return -35;
+    native_entered = true;
+    ++native_enters;
+    ++native_generation;
+    return 0;
+}
+
+static int32_t scanout_acquire(esp32os_scanout_lease *lease)
+{
+    if (native_busy_acquires != 0) {
+        --native_busy_acquires;
+        return -35;
+    }
+    if (!native_entered || native_live) return -35;
+    native_target = 1u - native_scanning;
+    native_scanning_hash = frame_hash(native_frames[native_scanning]);
+    native_live = true;
+    *lease = (esp32os_scanout_lease) {(uintptr_t)native_frames[native_target], ++native_id, native_generation};
+    return 0;
+}
+
+static int32_t scanout_present(uint32_t id, uint32_t generation, esp32os_scanout_metrics *metrics)
+{
+    if (!native_live || id != native_id || generation != native_generation ||
+        native_scanning == native_target || frame_hash(native_frames[native_scanning]) != native_scanning_hash)
+        return -33;
+    if (draw_error != 0) return draw_error;
+    native_scanning = native_target;
+    native_live = false;
+    ++native_presents;
+    *metrics = (esp32os_scanout_metrics){0};
+    // The fixture projects confirmed physical pixels for existing logical assertions.
+    for (uint32_t y = 0; y < HEIGHT; ++y)
+        for (uint32_t x = 0; x < WIDTH; ++x) {
+            size_t i = native_orientation == ESP32OS_SCANOUT_LANDSCAPE_LEFT ?
+                (WIDTH - 1u - x) * HEIGHT + y : x * HEIGHT + HEIGHT - 1u - y;
+            framebuffer[y * WIDTH + x] = native_frames[native_scanning][i];
+        }
+    return 0;
+}
+
+static int32_t scanout_cancel(uint32_t id, uint32_t generation)
+{
+    if (!native_live || id != native_id || generation != native_generation) return -33;
+    native_live = false;
+    ++native_cancels;
+    return 0;
+}
+
+static int32_t scanout_leave(void)
+{
+    if (native_live || !native_entered) return -35;
+    native_entered = false;
+    return 0;
+}
+
+static int32_t scanout_pointer(esp32os_event *output)
+{
+    *output = (esp32os_event){.kind = ESP32OS_EVENT_POINTER};
+    return 0;
+}
+
+static const esp32os_scanout_v1 scanout_api = {
+    1, sizeof(esp32os_scanout_v1), scanout_query, scanout_enter, scanout_acquire,
+    scanout_present, scanout_cancel, scanout_leave, scanout_pointer,
+};
 
 static uint64_t clock_now(void) { return now; }
+static int32_t sleep_ms(uint32_t ms) { now += (uint64_t)ms * 1000000u; return 0; }
 static int32_t window(int32_t x, int32_t y, uint32_t w, uint32_t h, const char *title, uint32_t len)
 {
     (void)x; (void)y; (void)w; (void)h; (void)title; (void)len;
@@ -62,7 +157,15 @@ static int32_t draw(int32_t x, int32_t y, uint32_t w, uint32_t h, const void *pi
     if (draw_error != 0) return draw_error;
     return copy_pixels(x, y, w, h, pixels, len, w * 2u);
 }
-static int32_t release(void *pointer) { free(pointer); return 0; }
+static int32_t release(void *pointer)
+{
+    if (pointer == native_frames[0] || pointer == native_frames[1]) {
+        native_invalid_free = true;
+        return -33;
+    }
+    free(pointer);
+    return 0;
+}
 static void *allocate(uint32_t size) { return malloc(size); }
 static int32_t log_message(const char *text, uint32_t len) { (void)text; (void)len; return 0; }
 static int32_t file_write(const char *name, uint32_t name_len, const void *data, uint32_t len)
@@ -71,6 +174,7 @@ static int32_t file_write(const char *name, uint32_t name_len, const void *data,
     return (int32_t)len;
 }
 static const esp32os_clock_v1 clock_api = {1, sizeof(esp32os_clock_v1), clock_now};
+static const esp32os_clock_v2 clock_api_v2 = {2, sizeof(esp32os_clock_v2), clock_now, sleep_ms};
 static const esp32os_rgb565_v1 rgb_api = {1, sizeof(esp32os_rgb565_v1), draw};
 static int32_t set_redraw_timeout(uint32_t timeout_ms)
 {
@@ -155,9 +259,11 @@ static void record_flush(lv_event_t *event)
 static int32_t interface(uint32_t id, uint32_t version, const void **output)
 {
     if (id == ESP32OS_CAP_CLOCK && version == 1) *output = &clock_api;
+    else if (id == ESP32OS_CAP_CLOCK && version == 2) *output = &clock_api_v2;
     else if (id == ESP32OS_CAP_RGB565 && version == 1 && support_rgb565) *output = &rgb_api;
     else if (id == ESP32OS_CAP_RGB565 && version == 3 && support_rgb565 && support_direct) *output = &rgb_api_v3;
     else if (id == ESP32OS_CAP_PARTIAL_REDRAW && version == 2 && support_redraw_timeout) *output = &redraw_api;
+    else if (id == ESP32OS_CAP_SCANOUT && version == 1 && support_native) *output = &scanout_api;
     else return -34;
     return 0;
 }
@@ -176,7 +282,7 @@ static int settle(esp32os_lvgl *context)
     return 0;
 }
 
-static int compare_render_paths(void)
+static int compare_render_paths(bool physical)
 {
     uint16_t *reference = malloc(sizeof(framebuffer));
     CHECK(reference != NULL);
@@ -194,15 +300,23 @@ static int compare_render_paths(void)
         {.header = {.magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_XRGB8888,
                     .w = 2, .h = 4, .stride = 65532}, .data_size = 4u * 65532u, .data = xrgb},
     };
-    for (unsigned direct = 0; direct < 2; ++direct) {
-        support_direct = direct != 0;
+    for (unsigned direct = 0; direct < (physical ? 3u : 2u); ++direct) {
+        support_direct = !physical && direct != 0;
+        support_native = physical && direct != 0;
+        native_orientation = direct == 2 ? ESP32OS_SCANOUT_LANDSCAPE_RIGHT : ESP32OS_SCANOUT_LANDSCAPE_LEFT;
         memset(framebuffer, 0, sizeof(framebuffer));
         esp32os_lvgl *context = NULL;
         lv_obj_t *screen = NULL;
-        CHECK(esp32os_lvgl_create_direct(&api, "Parity", 6, 0, &context) == 0);
+        uint32_t before_legacy = legacy_draws, before_blend = blend_draws;
+        CHECK((support_native ? esp32os_lvgl_create_native(&api, "Parity", 6, &context) :
+               esp32os_lvgl_create_direct(&api, "Parity", 6, 0, &context)) == 0);
+        CHECK(esp32os_lvgl_dimensions(context) == ((uint32_t)WIDTH << 16 | HEIGHT));
         CHECK(esp32os_lvgl_screen_create(context, &screen) == 0);
         CHECK(esp32os_lvgl_scene_clear(context, screen) == 0);
         CHECK(esp32os_lvgl_scene_rect(context, screen, 10, 10, 100, 80, 8, 0x18437c) == 0);
+        CHECK(esp32os_lvgl_scene_label_box(context, screen, 120, 15, 400, 26, 0xffffff,
+                                          14, 0, 0, "Native framebuffer parity", 25) == 0);
+        CHECK(esp32os_lvgl_scene_rect(context, screen, WIDTH - 13, HEIGHT - 19, 11, 17, 0, 0xff00ff) == 0);
         CHECK(esp32os_lvgl_scene_value_control(context, screen, 0, 20, 120, 120, 120,
                                               0xffb84d, 0x777777, 630) == 0);
         for (unsigned i = 0; i < 2; ++i) {
@@ -214,6 +328,14 @@ static int compare_render_paths(void)
         }
         CHECK(esp32os_lvgl_screen_show(context, screen) == 0);
         CHECK(settle(context) == 0);
+        if (support_native) {
+            CHECK(legacy_draws == before_legacy && blend_draws == before_blend);
+            uint32_t presents = native_presents, cancels = native_cancels;
+            native_busy_acquires = 2;
+            CHECK(settle(context) == 0);
+            CHECK(native_busy_acquires == 0);
+            CHECK(native_presents == presents && native_cancels > cancels);
+        }
         if (direct == 0) memcpy(reference, framebuffer, sizeof(framebuffer));
         else {
             for (size_t i = 0; i < WIDTH * HEIGHT; ++i) {
@@ -225,11 +347,25 @@ static int compare_render_paths(void)
                     return 1;
                 }
             }
+            if (physical) {
+                lv_obj_t *nested = NULL;
+                CHECK(esp32os_lvgl_screen_create(context, &nested) == 0);
+                CHECK(esp32os_lvgl_scene_clear(context, nested) == 0);
+                CHECK(esp32os_lvgl_scene_rect(context, nested, 3, 7, 11, 13, 0, 0x00ff00) == 0);
+                CHECK(esp32os_lvgl_screen_show(context, nested) == 0);
+                CHECK(settle(context) == 0);
+                CHECK(framebuffer[7 * WIDTH + 3] == 0x07e0);
+                CHECK(esp32os_lvgl_screen_show(context, screen) == 0);
+                CHECK(settle(context) == 0);
+                CHECK(memcmp(reference, framebuffer, sizeof(framebuffer)) == 0);
+                esp32os_lvgl_screen_destroy(context, nested);
+            }
         }
         esp32os_lvgl_screen_destroy(context, screen);
         esp32os_lvgl_destroy(context);
+        CHECK(!native_entered && !native_live && !native_invalid_free);
     }
-    CHECK(large_stride_chunks >= 4);
+    if (!physical) CHECK(large_stride_chunks >= 4);
     free(reference);
     free(xrgb);
     return 0;
@@ -237,6 +373,32 @@ static int compare_render_paths(void)
 
 int main(int argc, char **argv)
 {
+    if (argc > 1 && strcmp(argv[1], "native") == 0) {
+        CHECK(compare_render_paths(true) == 0);
+        support_native = true;
+        esp32os_lvgl *native = NULL;
+        uint32_t enters = native_enters;
+        native_bad_descriptor = true;
+        CHECK(esp32os_lvgl_create_native(&api, "Invalid", 7, &native) == -33 && native == NULL);
+        CHECK(native_enters == enters);
+        native_bad_descriptor = false;
+        native_busy_acquires = 2001;
+        CHECK(esp32os_lvgl_create_native(&api, "Pinned", 6, &native) == ESP32OS_IPC_TIMEOUT && native == NULL);
+        CHECK(!native_entered && !native_live && !native_invalid_free);
+        native_busy_acquires = 0;
+        CHECK(esp32os_lvgl_create_native(&api, "Failure", 7, &native) == 0);
+        uint32_t presents = native_presents;
+        uint64_t confirmed = frame_hash(native_frames[native_scanning]);
+        draw_error = -38;
+        esp32os_event output;
+        CHECK(esp32os_lvgl_run_once(native, 0, &output) == -38);
+        CHECK(native_presents == presents && frame_hash(native_frames[native_scanning]) == confirmed);
+        esp32os_lvgl_destroy(native);
+        CHECK(!native_entered && !native_live && !native_invalid_free);
+        CHECK(native_presents >= 2 && native_cancels > 0 && native_enters == enters + 2);
+        puts("Physical FULL rendering, both orientations, rebind/cancel and failure parity passed");
+        return 0;
+    }
     support_direct = argc > 1 && strcmp(argv[1], "direct") == 0;
     esp32os_lvgl *context = NULL;
     lv_obj_t *screen = NULL;
@@ -408,7 +570,7 @@ int main(int argc, char **argv)
         CHECK(esp32os_lvgl_run_once(context, 0, &output) == 0);
         CHECK(legacy_draws > previous_legacy && blend_draws == previous_blends);
         esp32os_lvgl_destroy(context);
-        CHECK(compare_render_paths() == 0);
+        CHECK(compare_render_paths(false) == 0);
     }
     puts("Native LVGL click, damage bounds and overlapping group order passed");
     return 0;

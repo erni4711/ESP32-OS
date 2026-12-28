@@ -15,7 +15,32 @@ POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
 
 @unittest.skipUnless(POWERSHELL, "PowerShell is required")
 class BuildWrapperTests(unittest.TestCase):
-    def run_prefix(self, revision, foreign=False, build_only=True):
+    def test_supported_profiles_keep_their_desktop_scale(self):
+        command = (
+            "$tokens = $null; $errors = $null; "
+            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{SCRIPT}', "
+            "[ref]$tokens, [ref]$errors); "
+            "if ($errors.Count) { throw $errors[0] }; "
+            "$assignment = $ast.Find({ param($node) "
+            "$node -is [System.Management.Automation.Language.AssignmentStatementAst] -and "
+            "$node.Left.Extent.Text -eq '$env:ESP32OS_MASS' }, $true); "
+            "& ([scriptblock]::Create($assignment.Extent.Text)); "
+            'Write-Output "SCALE=$env:ESP32OS_MASS"'
+        )
+        for board, expected in (
+            ("waveshare-lcd-x", "8"),
+            ("waveshare", "8"),
+            ("guition", "5"),
+        ):
+            with self.subTest(board=board):
+                result = subprocess.run(
+                    [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", f"$Board = '{board}'; " + command],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"SCALE={expected}", result.stdout)
+
+    def run_prefix(self, revision, foreign=False, build_only=True, removed=None, option="", native=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             script = root / "esp32" / "firmware" / "build.ps1"
@@ -26,12 +51,16 @@ class BuildWrapperTests(unittest.TestCase):
             script.write_text(prefix + '\nWrite-Output "BUILD_REPO=$bauRepo"\n', encoding="utf-8-sig")
             mapped = other if foreign else root
             command = (
-                "function subst { if ($args.Count) { throw 'Unexpected drive mutation' }; "
+                (f"$env:{removed} = '0'; " if removed else "")
+                + ("$env:LVGL_NATIVE_DIRECT = '1'; " if native else "")
+                + "function subst { if ($args.Count) { throw 'Unexpected drive mutation' }; "
                 f"'O:\\: => {mapped}' }}; "
                 f"& '{script}' -Board waveshare-lcd-x -ChipRevision {revision} "
                 "-Nur esp32os -HatiPreview -NativeApps "
                 "-FixedFramebuffers "
                 + ("-NurBauen " if build_only else "")
+                + ("-HatiLayout12M -HatiEapps " if native else "")
+                + option
             )
             result = subprocess.run(
                 [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", command],
@@ -55,6 +84,30 @@ class BuildWrapperTests(unittest.TestCase):
         result, _ = self.run_prefix("rev3_x", build_only=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("FixedFramebuffers requires", result.stderr)
+
+    def test_removed_display_environment_options_fail_explicitly(self):
+        for option in (
+            "ESP32OS_NATIVE_LCD_X", "ESP32OS_DIRECT_LCD_X", "ESP32OS_BUFFERLOS_LCD_X",
+            "ESP32OS_HATI_SINGLE_FRAME", "ESP32OS_ATOMIC_FRAMEBUFFERS", "ESP32OS_BUFFERLOS_TRACE",
+        ):
+            with self.subTest(option=option):
+                result, _ = self.run_prefix("rev1_3", removed=option)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{option} has been removed", result.stderr)
+
+    def test_removed_display_switches_are_not_accepted(self):
+        for option in ("-BufferlessLcdX", "-HatiSingleFramebuffer"):
+            with self.subTest(option=option):
+                result, _ = self.run_prefix("rev1_3", option=option)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(option[1:], result.stderr)
+
+    def test_native_lvgl_accepts_both_chip_profiles(self):
+        for revision in ("rev1_3", "rev3_x"):
+            with self.subTest(revision=revision):
+                result, root = self.run_prefix(revision, native=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"BUILD_REPO={root}", result.stdout)
 
 
 class IsolatedSourceTests(unittest.TestCase):

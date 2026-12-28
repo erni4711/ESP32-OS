@@ -71,6 +71,14 @@ The protocol provides three UI entry points: a demo, the dedicated Dart view,
 and general scenes. Panel uses the scene model and its HATi-specific redraw
 policy.
 
+After opening a scene, Panel queries its actual dimensions through `SceneSize`
+(operation 30). Its four-byte reply contains positive `(width << 16) | height`,
+or a negative error; only an open scene may query it. Existing requests and
+replies are unchanged. Panel uses that size for its loading screen, tile grid,
+popups, previews, and touch hit testing instead of retaining the native OS
+splash window's dimensions. This matters when the OS remains 640 x 400 while
+the native LVGL display is 1280 x 800.
+
 Scene requests can create or update:
 
 - Labels, clipped text boxes, buttons, and rounded rectangles.
@@ -128,7 +136,7 @@ when RGB565 capability version 3 is available, falling back to strips on older
 firmware. The renderer choice applies to the whole service, including nested
 sessions; it does not enlarge the draw buffer or LVGL pool.
 
-Each render pass follows this sequence:
+Each default/comparison render pass follows this sequence:
 
 1. Begin the window redraw transaction with `redraw(1)`.
 2. Run `lv_timer_handler()`, including any damaged-area rendering and flushes.
@@ -144,10 +152,54 @@ The window redraw transaction normally holds composition until rendering
 finishes, but a timeout can expose an incomplete update. This is distinct from
 the physical framebuffer handoff and its completion deadline.
 
-The LCD-X native-resolution strip compositor is a separate firmware setting
-(`ESP32OS_NATIVE_LCD_X=1` and `ESP32OS_DIRECT_LCD_X=1`). It composes and rotates
-window content into the portrait LCD framebuffer. Enabling the LVGL service's
-strip renderer does not by itself enable that firmware display profile.
+The default strip renderer uses normal desktop composition. The separate legacy
+LCD-X native-resolution strip compositor and its dependent experiments have
+been removed; they are not required for either supported LVGL mode.
+
+### Physical FULL mode (opt-in)
+
+Set `LVGL_NATIVE_DIRECT=1` when building both the firmware and service.
+This selects capability 22, version 1, instead of a window pixel buffer.
+The service fails explicitly before exclusive entry when the capability or
+geometry is incompatible; it does not silently fall back to strips.
+
+The kernel leases one non-scanning, non-queued, unpinned RGB565 framebuffer
+to the service PID. LVGL renders a complete 1280 x 800 landscape frame directly
+into the physical 800 x 1280 storage. A local rotation-aware blend backend
+handles both landscape orientations without a full-frame rotation destination.
+It reuses the pinned RGB565 software blending, including masks and
+RGB565/XRGB8888 images. The framebuffer count, 256 KiB LVGL pool, and
+512/64 KiB service heap/stack reservations are unchanged.
+
+Every native flush is acknowledged. The last flush synchronously publishes
+CPU writes, submits the leased address, and waits for two subsequent display
+callbacks before calling `lv_display_flush_ready()`. Thus this mode's final
+acknowledgment follows conservative scanout confirmation, unlike the default
+strip renderer. The 250 ms confirmation deadline starts after submission,
+not around the entire LVGL render.
+
+Before another render, LVGL is rebound while idle to a safe lease. Temporary
+snapshot contention retries acquisition for up to two seconds without consuming
+input events; a timeout is reported explicitly. A no-change refresh cancels
+its unused lease. The adapter never frees kernel framebuffer storage.
+
+The OS suspends pixel composition but retains a metadata-only service window.
+Physical touch is mapped through the negotiated orientation, while nested
+session behavior and client IPC remain unchanged. Leaving resumes a full OS
+redraw. Home/overlays stop the writer before reclaiming storage; process cleanup
+waits for verified task termination. Ambiguous driver failures quarantine
+ownership and require restart rather than exposing partial pixels.
+
+Native logs include `cache_us`, `submit_us`, and `confirmed_us`. The service
+also saves its first 32 successful rendered-frame samples in
+`native-timings.csv` in its application data directory, writing after samples
+1, 8, 16, 24, and 32. Columns are timer time excluding flush callbacks,
+acquisition, cache writeback, submission, confirmation, and total render time,
+in microseconds. Diagnostic file I/O is outside the measured render interval.
+These startup samples are not input-to-visible latency or a matched baseline.
+Physical acceptance is user-confirmed. Matched measurements and incremental
+evaluation remain open; no performance improvement is claimed from startup
+samples alone. The legacy display experiments have been retired separately.
 
 ## Timing and responsiveness
 
@@ -231,6 +283,24 @@ anything. Host ELF validation does not execute the RISC-V service.
 For isolated strip/direct comparison builds, use the
 [shared-service build instructions](../esp32/apps/README.md#shared-lvgl-service).
 
+For the physical FULL implementation:
+
+```powershell
+$env:LVGL_NATIVE_DIRECT = '1'
+.\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -ChipRevision rev1_3 -Nur esp32os -NurBauen -HatiPreview -HatiLayout12M -NativeApps -HatiEapps -HatiEappHttps -HatiEappWebSocket -HatiEappStreamHttp -FixedFramebuffers
+.\esp32\apps\rust\build.ps1 -Lvgl
+cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\lvgl-service.eapp
+```
+
+Leave the old native/direct/bufferless flags and wrapper options unset.
+Use `-ChipRevision rev3_x` for revision 3.x builds. Building does not deploy.
+Install the paired, validated firmware and packaged service together, retaining
+known-good recovery copies; replacing only the service on older firmware fails
+capability discovery. Only `lvgl-service.eapp` may enter exclusive ownership;
+ordinary clients continue to use IPC. The Rust SDK's scoped `Scanout` and
+`ScanoutFrame` guards expose the same service-only lease contract, with
+`present()` returning cache/submission/confirmation metrics.
+
 Install the packaged service at `/sys/apps/lvgl-service.eapp`
 (FTP `/apps/lvgl-service.eapp`) and install the matching clients. Fonts are
 separate assets. The clients normally start the service on demand.
@@ -238,6 +308,8 @@ separate assets. The clients normally start the service on demand.
 Replacing the file does not update a resident service. Close all clients and
 restart the service, or reboot after replacing shared-service binaries.
 Simply reopening Panel can otherwise reconnect to the old process.
+Install the updated Panel and service together: Panel requires `SceneSize`
+support and reports an error instead of guessing dimensions on an older service.
 The standalone C LVGL example is a statically linked reference adapter, not
 another client of this shared service.
 
@@ -248,3 +320,4 @@ another client of this shared service.
 - [Complete LVGL service and protocol guide](../esp32/apps/README.md#shared-lvgl-service)
 - [Firmware display profiles](../esp32/firmware/README.md)
 - [Rendering optimization plan](development/LVGL-Renderoptimized.md)
+- [Direct physical LCD framebuffer implementation plan](development/LVGL-Direct-Framebuffer.md)

@@ -52,7 +52,8 @@ all LVGL configurations are infeasible.
 - The baseline and native-prototype images were built offline with
   `cargo build --offline --release --bin pudding-p4 --features waveshare-lcd-x`
   from `esp32/firmware`, with the LCD-X SDK/component configuration and
-  `ESP32OS_NATIVE_LCD_X=1`, `ESP32OS_DIRECT_LCD_X=1`. The LVGL experiment
+  `ESP32OS_NATIVE_LCD_X=1`, `ESP32OS_DIRECT_LCD_X=1` (historical flags, now
+  removed; not current build instructions). The LVGL experiment
   used `cargo rustc` with the same build configuration and linker `-u` roots
   for display, input, button, label, event, tick, initialization and cleanup
   functions. Sizes were obtained with `espflash save-image` and checked
@@ -62,8 +63,9 @@ all LVGL configurations are infeasible.
 Physical touch, real panel frame time, peak internal RAM and PSRAM during HA
 traffic, forced termination, and end-to-end HATi compatibility remain
 unverified. LVGL 9.6.1 compatibility with the actual HATi source is also
-unverified. The native-resolution desktop remains experimental in
-[`firmware/README.md`](../../esp32/firmware/README.md).
+unverified. The legacy native-resolution desktop has since been retired;
+current rendering profiles are documented in
+[`firmware/README.md`](../../esp32/firmware/README.md#lcd-x-rendering-profiles).
 
 ## Native implementation status and compatibility inventory
 

@@ -37,7 +37,7 @@ pub enum EntityDetail {
     Weather { temperature: Option<f64>, condition: String },
     DailyForecast(Vec<ForecastDay>),
     HourlyForecast(Vec<ForecastHour>),
-    Media { title: String, artist: String, volume: Option<f64> },
+    Media { title: String, artist: String, volume: Option<f64>, muted: Option<bool> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -175,6 +175,13 @@ impl<'a> JsonRef<'a> {
         match self {
             Self::Serde(value) => value.as_f64(),
             Self::Bounded(value) => value.as_f64(),
+        }
+    }
+
+    fn as_bool(self) -> Option<bool> {
+        match self {
+            Self::Serde(value) => value.as_bool(),
+            Self::Bounded(value) => value.as_bool(),
         }
     }
 
@@ -400,6 +407,7 @@ pub(crate) fn entity_state_fields(
             title: try_text_prefix(text("media_title"), 96)?,
             artist: try_text_prefix(text("media_artist"), 96)?,
             volume,
+            muted: attributes.and_then(|a| a.get("is_volume_muted")).and_then(JsonRef::as_bool),
         })
     } else {
         None
@@ -560,6 +568,10 @@ pub enum Command {
     ClimateRange { low: f64, high: f64 },
     ClimateMode(String),
     MediaVolume(u8),
+    MediaPrevious,
+    MediaPlayPause,
+    MediaNext,
+    MediaMute(bool),
 }
 
 impl From<LightCommand> for Command {
@@ -586,6 +598,10 @@ fn command_service(entity_id: &str, command: &Command) -> Result<&'static str, P
         }
         Command::ClimateMode(mode) if domain == "climate" && valid_hvac_mode(mode) => "set_hvac_mode",
         Command::MediaVolume(value) if domain == "media_player" && *value <= 100 => "volume_set",
+        Command::MediaPrevious if domain == "media_player" => "media_previous_track",
+        Command::MediaPlayPause if domain == "media_player" => "media_play_pause",
+        Command::MediaNext if domain == "media_player" => "media_next_track",
+        Command::MediaMute(_) if domain == "media_player" => "volume_mute",
         _ => return Err(ProtocolError::InvalidCommand),
     })
 }
@@ -625,6 +641,7 @@ pub fn service_message(id: u64, entity_id: &str, command: impl Into<Command>) ->
             let mut buffer = zmij::Buffer::new();
             write!(output, r#","volume_level":{}"#, buffer.format_finite(f64::from(value) / 100.0))
         }
+        Command::MediaMute(value) => write!(output, r#","is_volume_muted":{value}"#),
         Command::ClimateRange { low, high } => {
             let mut low_buffer = zmij::Buffer::new();
             let mut high_buffer = zmij::Buffer::new();
@@ -800,7 +817,7 @@ mod tests {
             br#"{"entity_id":"media_player.office","state":"playing","attributes":{"media_title":"Track","media_artist":"Artist","volume_level":0.5}}"#,
             "media_player.office",
         ).unwrap();
-        assert_eq!(media.detail, Some(EntityDetail::Media { title: "Track".into(), artist: "Artist".into(), volume: Some(0.5) }));
+        assert_eq!(media.detail, Some(EntityDetail::Media { title: "Track".into(), artist: "Artist".into(), volume: Some(0.5), muted: None }));
     }
 
     #[test]
@@ -870,8 +887,32 @@ mod tests {
             assert_eq!(message["service"], "volume_set");
             assert_eq!(message["service_data"]["volume_level"].as_f64(), Some(f64::from(percent) / 100.0));
         }
+
         assert!(service_message(2, "media_player.room", Command::MediaVolume(101)).is_err());
         assert!(service_message(2, "light.room", Command::MediaVolume(50)).is_err());
+    }
+
+    #[test]
+    fn media_transport_and_mute_use_home_assistant_services() {
+        for (command, service, muted) in [
+            (Command::MediaPrevious, "media_previous_track", None),
+            (Command::MediaPlayPause, "media_play_pause", None),
+            (Command::MediaNext, "media_next_track", None),
+            (Command::MediaMute(true), "volume_mute", Some(true)),
+            (Command::MediaMute(false), "volume_mute", Some(false)),
+        ] {
+            let message: Value = serde_json::from_str(&service_message(2, "media_player.room", command.clone()).unwrap()).unwrap();
+            assert_eq!(message["service"], service);
+            assert_eq!(message["service_data"]["is_volume_muted"].as_bool(), muted);
+            assert!(service_message(2, "light.room", command).is_err());
+        }
+        for muted in [true, false] {
+            let data = serde_json::to_vec(&json!({
+                "entity_id":"media_player.room", "state":"playing", "attributes":{"is_volume_muted":muted}
+            })).unwrap();
+            let state = parse_initial_state(&data, "media_player.room").unwrap();
+            assert!(matches!(state.detail, Some(EntityDetail::Media { muted: Some(value), .. }) if value == muted));
+        }
     }
 
     #[test]

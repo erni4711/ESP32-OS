@@ -7,6 +7,31 @@ use std::time::{Duration, Instant};
 static ALLOCATOR: KernAlloc = KernAlloc;
 static PHASE: AtomicU32 = AtomicU32::new(0);
 
+#[test]
+fn physical_leases_bind_owner_generation_and_require_quiescent_exit() {
+    use kern::native_scanout::Session;
+    let mut session = Session::default();
+    session.enter(2).unwrap();
+    assert_eq!(session.enter(3), Err(-35));
+    assert!(session.acquire(3, 0x1000).is_err());
+    assert!(session.acquire(2, 3).is_err());
+    let first = session.acquire(2, 0x1000).unwrap();
+    assert_eq!(session.acquire(2, 0x2000).unwrap_err(), -35);
+    assert_eq!(session.leave(2), Err(-35));
+    assert!(session.complete(3, first).is_err());
+    session.complete(2, first).unwrap();
+    assert!(session.complete(2, first).is_err());
+    session.leave(2).unwrap();
+    session.enter(3).unwrap();
+    let next = session.acquire(3, 0x2000).unwrap();
+    assert_ne!(first.generation, next.generation);
+    assert!(session.complete(3, first).is_err());
+    session.writer_stopped(2);
+    assert_eq!(session.leave(3), Err(-35));
+    session.writer_stopped(3);
+    session.leave(3).unwrap();
+}
+
 fn wait_phase(phase: u32) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while PHASE.load(Ordering::SeqCst) != phase {

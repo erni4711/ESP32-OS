@@ -19,6 +19,8 @@ fn app() {
     sys::fenster(7, 5, 0x01000000, 0, Some("redraw timeout"));
     let mut table: *const c_void = core::ptr::null();
     unsafe {
+        assert_eq!((native::API.get_interface)(native::CAP_SINGLE_FRAMEBUFFER, 1, &mut table), native::UNSUPPORTED);
+        assert!(table.is_null(), "retired framebuffer capability must not expose an interface");
         assert_eq!((native::API.get_interface)(native::CAP_PARTIAL_REDRAW, 2, &mut table), 0);
         let api = &*table.cast::<native::PartialRedrawInterfaceV2>();
         assert_eq!((api.set_timeout_ms)(99), native::INVALID_APP);

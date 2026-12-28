@@ -27,7 +27,7 @@ pub const CAP_AUDIO: u32 = 16;
 pub const CAP_PARTIAL_REDRAW: u32 = 17;
 pub const CAP_IMAGE_BUFFER: u32 = 18;
 pub const CAP_HARDWARE_JPEG: u32 = 19;
-pub const CAP_SINGLE_FRAMEBUFFER: u32 = 20;
+pub const CAP_SINGLE_FRAMEBUFFER: u32 = 20; // Retired; keep the ABI number reserved.
 pub const CAP_FRAME_COPY_BENCHMARK: u32 = 21;
 const MAX_IO: usize = 64 * 1024;
 const MAX_TEXT: usize = 4096;
@@ -608,11 +608,6 @@ static PARTIAL_REDRAW_V2: PartialRedrawInterfaceV2 = PartialRedrawInterfaceV2 {
         begin: partial_redraw,
     },
     set_timeout_ms: redraw_timeout,
-};
-static SINGLE_FRAMEBUFFER: SingleFramebufferInterface = SingleFramebufferInterface {
-    version: 1,
-    struct_size: core::mem::size_of::<SingleFramebufferInterface>() as u32,
-    enable: single_framebuffer,
 };
 static PROCESS: ProcessInterface = ProcessInterface {
     version: 1,
@@ -1255,15 +1250,6 @@ extern "C" fn redraw_timeout(timeout_ms: u32) -> i32 {
         return invalid("redraw timeout requires a window");
     }
     0
-}
-
-extern "C" fn single_framebuffer() -> i32 {
-    match sys::einzelbild_anmelden() {
-        Ok(()) => 0,
-        Err(crate::fenster::DirektZielFehler::NichtAktiv) => UNSUPPORTED,
-        Err(crate::fenster::DirektZielFehler::BereitsBelegt) => crate::native_ipc::BUSY,
-        Err(_) => invalid("invalid single framebuffer"),
-    }
 }
 
 extern "C" fn rectangle(x: i32, y: i32, width: u32, height: u32, color: u32) -> i32 {
@@ -2453,11 +2439,12 @@ unsafe extern "C" fn get_interface(id: u32, version: u32, output: *mut *const c_
         (CAP_AUDIO, 4) => core::ptr::from_ref(&AUDIO_V4).cast(),
         (CAP_PARTIAL_REDRAW, 1) => core::ptr::from_ref(&PARTIAL_REDRAW).cast(),
         (CAP_PARTIAL_REDRAW, 2) => core::ptr::from_ref(&PARTIAL_REDRAW_V2).cast(),
-        (CAP_SINGLE_FRAMEBUFFER, 1) => core::ptr::from_ref(&SINGLE_FRAMEBUFFER).cast(),
         (CAP_IMAGE_BUFFER, 1) => core::ptr::from_ref(&IMAGE_BUFFER).cast(),
         (CAP_HARDWARE_JPEG, 1) if crate::native_jpeg::available() => core::ptr::from_ref(&HARDWARE_JPEG).cast(),
         (CAP_FRAME_COPY_BENCHMARK, 1) if crate::native_frame_copy::available() =>
             core::ptr::from_ref(&FRAME_COPY_BENCHMARK).cast(),
+        (crate::native_scanout::CAPABILITY, 1) if crate::native_scanout::available() =>
+            core::ptr::from_ref(&crate::native_scanout::INTERFACE).cast(),
         (CAP_PROCESS, 1) => core::ptr::from_ref(&PROCESS).cast(),
         (CAP_PROCESS, 2) => core::ptr::from_ref(&PROCESS_V2).cast(),
         (CAP_TEXT_WEBSOCKET, 1) => core::ptr::from_ref(&TEXT_WEBSOCKET).cast(),

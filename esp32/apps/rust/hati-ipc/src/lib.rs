@@ -295,6 +295,19 @@ impl LvglScene {
         Ok(Self { peer })
     }
 
+    pub fn dimensions<E: Events>(&self, transport: &mut DocumentTransport<'_, E>) -> Result<(u32, u32), ExchangeError> {
+        let mut bytes = [0; 1];
+        let request = esp32os_lvgl_protocol::encode_scene_size(&mut bytes).map_err(|_| invalid_exchange())?;
+        let status = lvgl_exchange_status(transport, self.peer, request)?;
+        if status < 0 {
+            return Err(ExchangeError { cause: Error(status), cancellation: None });
+        }
+        let width = (status as u32) >> 16;
+        let height = (status as u32) & 0xFFFF;
+        if width == 0 || height == 0 || height > 32767 { return Err(invalid_exchange()); }
+        Ok((width, height))
+    }
+
     pub fn clear<E: Events>(&self, transport: &mut DocumentTransport<'_, E>) -> Result<(), ExchangeError> {
         let mut bytes = [0; 1];
         let request = esp32os_lvgl_protocol::encode_scene_clear(&mut bytes).map_err(|_| invalid_exchange())?;
@@ -536,10 +549,18 @@ fn lvgl_exchange<E: Events>(
     peer: u32,
     request: &[u8],
 ) -> Result<(), ExchangeError> {
+    let status = lvgl_exchange_status(transport, peer, request)?;
+    if status == 0 { Ok(()) } else { Err(ExchangeError { cause: Error(status), cancellation: None }) }
+}
+
+fn lvgl_exchange_status<E: Events>(
+    transport: &mut DocumentTransport<'_, E>,
+    peer: u32,
+    request: &[u8],
+) -> Result<i32, ExchangeError> {
     let mut response = [0; esp32os_app::IPC_MAX_PAYLOAD];
     let length = transport.exchange_with_peer_timeout(peer, request, &mut response, transport.lvgl_timeout_ms)?;
-    let status = esp32os_lvgl_protocol::decode_reply(&response[..length]).map_err(|_| invalid_exchange())?;
-    if status == 0 { Ok(()) } else { Err(ExchangeError { cause: Error(status), cancellation: None }) }
+    esp32os_lvgl_protocol::decode_reply(&response[..length]).map_err(|_| invalid_exchange())
 }
 
 #[cfg(test)]

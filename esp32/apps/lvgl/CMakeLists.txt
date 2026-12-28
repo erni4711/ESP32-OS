@@ -26,7 +26,10 @@ target_compile_options(esp32os_lvgl_runtime PRIVATE
     -fno-stack-protector -ffunction-sections -fdata-sections -Wall -Wextra -Werror)
 set_target_properties(esp32os_lvgl_runtime PROPERTIES ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 
-add_library(esp32os_lvgl STATIC esp32os_lvgl.c)
+add_library(esp32os_lvgl STATIC esp32os_lvgl.c esp32os_lvgl_native.c)
+if(LVGL_NATIVE_DIRECT)
+    target_compile_definitions(esp32os_lvgl PRIVATE LVGL_NATIVE_DIRECT=1)
+endif()
 target_include_directories(esp32os_lvgl PUBLIC
     "${CMAKE_CURRENT_LIST_DIR}"
     "${CMAKE_CURRENT_LIST_DIR}/../include")

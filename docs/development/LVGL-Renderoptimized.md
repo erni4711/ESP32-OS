@@ -360,6 +360,10 @@ pending; a successful upload alone does not establish those results.
 
 ### Native-resolution firmware build
 
+Historical result: this desktop/strip profile has since been removed. The flags
+below document that measurement, not a supported current build command.
+Use `LVGL_NATIVE_DIRECT=1` for the separate physical FULL-mode service.
+
 At the user's subsequent request, the same firmware profile was rebuilt with
 `ESP32OS_NATIVE_LCD_X=1` and `ESP32OS_DIRECT_LCD_X=1`, enabling the documented
 native-resolution 1280 x 800 landscape strip compositor. The 10 MiB program-pool

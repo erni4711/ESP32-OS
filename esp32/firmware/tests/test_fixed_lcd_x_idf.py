@@ -1,4 +1,4 @@
-"""Check generated one- and two-buffer IDF layouts without ESP-IDF or a device."""
+"""Check the two-buffer IDF layout without ESP-IDF or a device."""
 
 from pathlib import Path
 import re
@@ -83,18 +83,24 @@ class FixedFramebufferTests(unittest.TestCase):
         self.assertNotIn("heap_caps_calloc(", lcd)
         return reserve, heap_end
 
-    def test_single_buffer_reclaims_one_slot_without_overlapping_scanout(self):
-        dual_reserve, dual_heap_end = self.read_layout(2)
-        single_reserve, single_heap_end = self.read_layout(1)
-        self.assertEqual(dual_reserve - single_reserve, 2 * 1024 * 1024)
-        self.assertEqual(single_heap_end - dual_heap_end, 2 * 1024 * 1024)
-
-    def test_profiles_are_repeatable_and_refuse_overwriting_another_layout(self):
-        self.read_layout(1)
+    def test_single_buffer_layout_is_rejected(self):
         destination = self.root / "buffers-1"
-        files = {path.relative_to(destination): path.read_bytes() for path in destination.rglob("*") if path.is_file()}
-        repeated = self.generate(1, destination)
+        result = self.generate(1, destination)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid choice", result.stderr)
+        self.assertFalse(destination.exists())
+
+    def test_dual_layout_is_repeatable_and_refuses_overwriting_modified_sources(self):
+        self.read_layout(2)
+        destination = self.root / "buffers-2"
+        repeated = subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.idf), str(destination)],
+            capture_output=True, text=True, check=False,
+        )
         self.assertEqual(repeated.returncode, 0, repeated.stderr)
+        modified = destination / "esp_lcd" / "dsi" / "esp_lcd_panel_dpi.c"
+        modified.write_text(modified.read_text() + "\n/* external change */\n")
+        files = {path.relative_to(destination): path.read_bytes() for path in destination.rglob("*") if path.is_file()}
         conflicting = self.generate(2, destination)
         self.assertNotEqual(conflicting.returncode, 0)
         self.assertIn("refusing to overwrite", conflicting.stderr)

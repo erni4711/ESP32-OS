@@ -25,6 +25,12 @@ fn run(command: &mut Command, name: &str) {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=LVGL_NATIVE_DIRECT");
+    let native = match env::var("LVGL_NATIVE_DIRECT").as_deref() {
+        Ok("1") => "ON",
+        Ok("0") | Err(env::VarError::NotPresent) => "OFF",
+        _ => panic!("LVGL_NATIVE_DIRECT must be 0, 1, or unset"),
+    };
     let target = env::var("TARGET").expect("Cargo did not provide TARGET");
     if target != "riscv32imac-unknown-none-elf" {
         return;
@@ -43,6 +49,7 @@ fn main() {
     track_tree(&hati_dart_ui);
     println!("cargo:rerun-if-changed={}", toolchain.display());
     println!("cargo:rerun-if-changed={}", apps.join("include/esp32os_app.h").display());
+    println!("cargo:rerun-if-changed={}", apps.join("include/esp32os_scanout.h").display());
 
     run(
         Command::new("cmake")
@@ -52,6 +59,7 @@ fn main() {
             .arg(&build)
             .args(["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release"])
             .arg(format!("-DESP32OS_LVGL_COMPACT={compact}"))
+            .arg(format!("-DLVGL_NATIVE_DIRECT={native}"))
             .arg(format!("-DCMAKE_TOOLCHAIN_FILE={}", toolchain.display())),
         "LVGL CMake configure",
     );

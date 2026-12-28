@@ -10,6 +10,7 @@ pub const PIN_REQUIRED: u8 = 35;
 pub const FINGERPRINT: u8 = 36;
 pub const MAX_AUTHORIZATION: usize = 1024;
 pub const FINGERPRINT_BYTES: usize = 64;
+pub const MAX_STORED_PIN: usize = 128;
 const REQUEST_HEADER: usize = 5;
 
 pub trait Store {
@@ -69,7 +70,7 @@ impl Service {
             _ => return Err(ServiceError::Malformed),
         };
         if output.len() < RESPONSE_HEADER + 1 { return Err(ServiceError::OutputTooSmall); }
-        let mut stored = [0; 8];
+        let mut stored = [0; MAX_STORED_PIN];
         let pin = match store.read_pin(&mut stored).map_err(ServiceError::Storage)? {
             None => None,
             Some(size) => {
@@ -78,13 +79,13 @@ impl Service {
                     None
                 } else {
                     let text = core::str::from_utf8(bytes).map_err(|_| ServiceError::InvalidStored)?;
-                    Some(admin::pin_code(text).ok_or(ServiceError::InvalidStored)?)
+                    Some(admin::stored_pin(text).ok_or(ServiceError::InvalidStored)?)
                 }
             }
         };
         let value = match op {
             PIN_REQUIRED => u8::from(pin.is_some()),
-            VERIFY => match self.auth.check(pin, authorization, Duration::from_nanos(now_ns)) {
+            VERIFY => match self.auth.check_stored(pin, authorization, Duration::from_nanos(now_ns)) {
                 Access::Allowed => 0,
                 Access::Unauthorized => 1,
                 Access::Locked => 2,
@@ -248,5 +249,20 @@ mod tests {
         assert_eq!(client.verify(Some("Bearer 1234")).unwrap(), Access::Allowed);
         let size = store.service.borrow_mut().dispatch(&store, &[VERSION, PIN_REQUIRED], 0, &mut output).unwrap();
         assert!(!output[..size].windows(4).any(|window| window == b"1234"));
+    }
+
+    #[test]
+    fn verifier_storage_authenticates_without_plaintext_pin() {
+        let encoded = admin::pin_verifier("1234", [0x33; 16], admin::PIN_VERIFIER_ROUNDS).unwrap();
+        let store = Loopback {
+            pin: RefCell::new(Some(encoded.into_bytes())), fail: Cell::new(false),
+            now: Cell::new(0), service: RefCell::new(Service::default()),
+        };
+        let mut client = Client::new(&store);
+        assert!(client.pin_required().unwrap());
+        assert_eq!(client.verify(Some("Bearer 1234")).unwrap(), Access::Allowed);
+        assert_eq!(client.verify(Some("Bearer 1235")).unwrap(), Access::Unauthorized);
+        let stored = store.pin.borrow();
+        assert!(!stored.as_ref().unwrap().windows(4).any(|window| window == b"1234"));
     }
 }

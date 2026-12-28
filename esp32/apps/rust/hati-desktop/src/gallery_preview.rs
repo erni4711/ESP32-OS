@@ -4,8 +4,41 @@ use hati_core::{
     gallery,
     gallery_worker::{self, AppKind, Message},
     grid::Grid,
-    layout::layout_tiles,
+    layout::{TileRect, layout_tiles},
 };
+
+fn settings(kind: AppKind, tile: &serde_json::Value) -> Result<gallery::Settings<'_>, gallery::Error> {
+    if kind == AppKind::Gallery
+        && tile.get("type").and_then(serde_json::Value::as_i64) == Some(hati_core::tile::TILE_MEDIA)
+    {
+        let entity = hati_core::tile::tile_entity(tile)
+            .filter(|entity| entity.starts_with("media_player.") && hati_core::ha::valid_entity_id(entity))
+            .ok_or(gallery::Error::InvalidImageEntity)?;
+        return Ok(gallery::Settings {
+            source: gallery::Source::ImageEntity(entity),
+            interval_seconds: gallery::DEFAULT_INTERVAL_SECONDS,
+        });
+    }
+    kind.settings(tile)
+}
+
+fn viewport(tile: &serde_json::Value, rect: TileRect, width: i32, height: i32) -> Option<TileRect> {
+    if tile.get("type").and_then(serde_json::Value::as_i64) == Some(hati_core::tile::TILE_MEDIA) {
+        let art = crate::media::artwork(rect)?;
+        let popup = crate::media::artwork(crate::media::Popup::layout((
+            u32::try_from(width).ok()?, u32::try_from(height).ok()?,
+        )))?;
+        let side = art.width.min(popup.width);
+        Some(TileRect { width: side, height: side, ..art })
+    } else {
+        Some(rect)
+    }
+}
+
+pub fn has_tiles(kind: AppKind, grid: &Grid, width: i32, height: i32) -> bool {
+    layout_tiles(grid, width, height).into_iter()
+        .any(|tile| settings(kind, tile.data).is_ok() && viewport(tile.data, tile.rect, width, height).is_some())
+}
 
 pub enum PreviewBuffer<'a> {
     Heap(Vec<u8>),
@@ -164,19 +197,21 @@ impl Worker {
         width: i32,
         height: i32,
     ) -> Result<(), Error> {
-        let count =
-            layout_tiles(grid, width, height).into_iter().filter(|tile| self.kind.settings(tile.data).is_ok()).count();
+        let count = layout_tiles(grid, width, height).into_iter()
+            .filter(|tile| settings(self.kind, tile.data).is_ok()
+                && viewport(tile.data, tile.rect, width, height).is_some()).count();
         let mut starts = Vec::new();
         starts.try_reserve_exact(count).map_err(|_| Error::NoMemory)?;
         let mut generation = self.next_generation;
         if count != 0 {
             let mut pixels = 0usize;
             for tile in layout_tiles(grid, width, height) {
-                let Ok(gallery::Settings { source, interval_seconds }) = self.kind.settings(tile.data) else {
+                let Ok(gallery::Settings { source, interval_seconds }) = settings(self.kind, tile.data) else {
                     continue;
                 };
-                let w = u32::try_from(tile.rect.width).map_err(|_| Error::Invalid)?;
-                let h = u32::try_from(tile.rect.height).map_err(|_| Error::Invalid)?;
+                let Some(rect) = viewport(tile.data, tile.rect, width, height) else { continue };
+                let w = u32::try_from(rect.width).map_err(|_| Error::Invalid)?;
+                let h = u32::try_from(rect.height).map_err(|_| Error::Invalid)?;
                 if w == 0 || h == 0 {
                     return Err(Error::Invalid);
                 }
@@ -467,7 +502,7 @@ impl<'a> Previews<'a> {
 
     pub fn unavailable_tiles(&mut self, grid: &Grid, kind: AppKind, error: i32) {
         for (index, tile) in grid.tiles().iter().enumerate() {
-            if kind.settings(tile).is_ok() {
+            if settings(kind, tile).is_ok() {
                 self.tile_errors[index] = Some(error);
             }
         }
@@ -530,6 +565,32 @@ mod tests {
             panic!("missing start")
         };
         assert_eq!((i32::from(width), i32::from(height)), (rect.width, rect.height));
+    }
+
+    #[test]
+    fn media_artwork_uses_entity_picture_with_a_bounded_viewport() {
+        let grid = Grid::from_json(br#"[
+            {"type":15,"entity_id":"media_player.room","col":0,"row":0,"span_w":3,"span_h":3},
+            {"type":15,"entity_id":"sensor.room","col":4,"row":0}
+        ]"#).unwrap();
+        let rect = layout_tiles(&grid, 1280, 800)[0].rect;
+        let art = crate::media::artwork(rect).unwrap();
+        let popup = crate::media::artwork(crate::media::Popup::layout((1280, 800))).unwrap();
+        let mut previews = Previews::new(4 * 1280 * 800);
+        let mut worker = Worker::new(7);
+        worker.configure(&mut previews, &grid, 1280, 800).unwrap();
+        worker.ready = true;
+        let mut bytes = [0; esp32os_app::IPC_MAX_PAYLOAD];
+        let size = worker.next(&mut bytes).unwrap().unwrap();
+        assert_eq!(gallery_worker::decode(&bytes[..size]), Some(Message::StartHa {
+            generation: 1, width: art.width.min(popup.width) as u16, height: art.height.min(popup.height) as u16,
+            interval: gallery::DEFAULT_INTERVAL_SECONDS, source: gallery::Source::ImageEntity("media_player.room"),
+        }));
+        worker.accepted();
+        assert_eq!(worker.next(&mut bytes), Ok(None));
+        assert!(previews.reserved <= 150 * 150 * 4);
+        assert!(!has_tiles(AppKind::Gallery, &grid, 320, 460),
+            "compact media tiles must not start an unused artwork worker");
     }
 
     #[test]

@@ -134,7 +134,7 @@ struct Fullscreen {
 
 impl PendingEvents<'_> {
     fn configure_worker(&mut self, app: &App<'_>, kind: AppKind, grid: &Grid, width: i32, height: i32) -> Result<()> {
-        let has_tiles = grid.tiles().iter().any(|tile| kind.settings(tile).is_ok());
+        let has_tiles = gallery_preview::has_tiles(kind, grid, width, height);
         let slot = match kind {
             AppKind::Gallery => &mut self.worker,
             AppKind::Camera => &mut self.camera_worker,
@@ -294,6 +294,12 @@ impl Events for PendingEvents<'_> {
 }
 
 trait DesktopTransport: Transport {
+    fn draw_media(
+        &mut self, app: &App<'_>, popup: &mut media::Popup, size: (u32, u32), fonts: &visual::Fonts<'_>,
+        state: Option<&EntityState>, base: u32,
+    ) -> Result<()> {
+        popup.draw(app, fonts, size, state, base, self.previews())
+    }
     fn draw_climate(
         &mut self, app: &App<'_>, popup: &mut climate::Popup, size: (u32, u32), fonts: &visual::Fonts<'_>,
         state: Option<&EntityState>, base: u32,
@@ -414,11 +420,12 @@ fn render_popup_frame(
 fn draw_loading_splash(
     app: &App<'_>,
     transport: &mut DocumentTransport<'_, PendingEvents<'_>>,
-    size: (u32, u32),
-) -> Result<()> {
+) -> Result<(u32, u32)> {
     open_popup_scene(transport, app, "HATi Panel")?;
     let (peer, scene) = transport.events_mut().popup_scene.take().ok_or(Error::INVALID)?;
     let result = (|| {
+        let size = scene.dimensions(transport).map_err(|error| error.cause)?;
+        if size.0 < 160 || size.1 <= 48 { return Err(Error::INVALID); }
         let width = u16::try_from(size.0).map_err(|_| Error::INVALID)?;
         let height = u16::try_from(size.1).map_err(|_| Error::INVALID)?;
         let center = i16::try_from(size.1 / 2).map_err(|_| Error::INVALID)?;
@@ -431,13 +438,38 @@ fn draw_loading_splash(
         scene.label_box(transport, hati_ipc::LvglLabelBox {
             x: 0, y: center + 4, width, height: 24, color: 0xA7B2BD,
             font_size: 14, alignment: 1, center_y: true,
-        }, "Loading...").map_err(|error| error.cause)
+        }, "Loading...").map_err(|error| error.cause)?;
+        Ok(size)
     })();
     transport.events_mut().popup_scene = Some((peer, scene));
     result
 }
 
 impl DesktopTransport for DocumentTransport<'_, PendingEvents<'_>> {
+    fn draw_media(
+        &mut self, app: &App<'_>, popup: &mut media::Popup, size: (u32, u32), fonts: &visual::Fonts<'_>,
+        state: Option<&EntityState>, base: u32,
+    ) -> Result<()> {
+        if self.events().popup_scene.is_some()
+            && !popup.needs_lvgl_draw(size, state, base, Some(&self.events().previews)) { return Ok(()); }
+        open_popup_scene(self, app, "Media")?;
+        let preview = render::PreviewSnapshot::copy(app, &self.events().previews, popup.index)?;
+        let (peer, scene) = self.events_mut().popup_scene.take().ok_or(Error::INVALID)?;
+        let result = if popup.needs_full_draw(size, base) {
+            render_popup_frame(app, self, &scene, |transport, scene| {
+                popup.draw_lvgl(app, transport, scene, size, fonts, state, base, Some(&preview))
+            })
+        } else {
+            popup.draw_lvgl(app, self, &scene, size, fonts, state, base, Some(&preview))
+        };
+        if result.is_ok() { popup.mark_drawn(size, state, base, Some(&preview)); }
+        self.events_mut().popup_scene = Some((peer, scene));
+        match result {
+            Err(Error::CANCELLED) if self.events().close => Ok(()),
+            result => result,
+        }
+    }
+
     fn draw_climate(
         &mut self, app: &App<'_>, popup: &mut climate::Popup, size: (u32, u32), fonts: &visual::Fonts<'_>,
         state: Option<&EntityState>, base: u32,
@@ -930,13 +962,21 @@ fn draw_tile(
     if tile.data.get("type").and_then(serde_json::Value::as_i64) == Some(TILE_CLOCK) {
         visual::clock(app, fonts, rect, tile.data, battery)?;
     }
-    if let Some(image) = previews.and_then(|previews| previews.image(tile.index)) {
+    let kind = tile.data.get("type").and_then(serde_json::Value::as_i64);
+    if kind == Some(TILE_MEDIA) {
+        if let Some(art) = media::artwork(rect) {
+            if let Some(error) = previews.and_then(|previews| previews.error(tile.index)) {
+                app.text(art.x, art.y + 32, 0xA7B2BD, &fit_text(&format!("Art unavailable ({error})"), art.width))?;
+            } else if let Some(image) = previews.and_then(|previews| previews.image(tile.index)) {
+                app.image(art, tile.index, &image)?;
+            }
+        }
+    } else if let Some(image) = previews.and_then(|previews| previews.image(tile.index)) {
         app.image(rect, tile.index, &image)?;
     }
     if is_settings {
         visual::settings_battery(app, fonts, rect, tile.data, battery)?;
     }
-    let kind = tile.data.get("type").and_then(serde_json::Value::as_i64);
     if matches!(kind, Some(gallery::TILE_GALLERY | TILE_CAMERA)) {
         let app_kind = if kind == Some(TILE_CAMERA) { AppKind::Camera } else { AppKind::Gallery };
         let name = if app_kind == AppKind::Camera { "Camera" } else { "Gallery" };
@@ -1219,6 +1259,7 @@ where
     let mut popup: Option<settings::Popup> = None;
     let mut energy_popup: Option<energy_popup::Popup> = None;
     let mut climate_popup: Option<climate::Popup> = None;
+    let mut media_popup: Option<media::Popup> = None;
     let mut inline_climate: Option<(usize, climate::Controls)> = None;
     let mut inline_media: Option<(usize, media::Controls)> = None;
     let mut climate_click = None;
@@ -1264,7 +1305,7 @@ where
     loop {
         if close_requested(transport) { return Ok(()); }
         live_dirty |= transport.take_live_notification();
-        let folder_pending = popup.is_none() && energy_popup.is_none() && climate_popup.is_none()
+        let folder_pending = popup.is_none() && energy_popup.is_none() && climate_popup.is_none() && media_popup.is_none()
             && dart.is_none() && renderer.has_pending();
         let timeout = if transport.fullscreen_active() {
             250
@@ -1336,6 +1377,7 @@ where
             inline_climate = None;
             inline_media = None;
             if let Some(open) = climate_popup.as_mut() { open.controls.cancel(); }
+            if let Some(open) = media_popup.as_mut() { open.controls.cancel(); open.invalidate(); }
             if let Some(open) = popup.as_mut() {
                 open.invalidate();
             }
@@ -1345,6 +1387,7 @@ where
         if popup.is_none()
             && energy_popup.is_none()
             && climate_popup.is_none()
+            && media_popup.is_none()
             && grid.tiles().iter().any(|tile| tile.get("type").and_then(serde_json::Value::as_i64) == Some(TILE_CLOCK))
         {
             let minute = wall_clock
@@ -1367,7 +1410,13 @@ where
                 climate_click = None;
                 media_click = None;
             }
-            if let Some(open) = climate_popup.as_mut() {
+            if let Some(open) = media_popup.as_mut() {
+                let state = climate_ready.then(|| grid.tiles().get(open.index)
+                    .and_then(|tile| live_driver.as_ref().and_then(|driver| tile_state(tile, driver)))).flatten();
+                if let Some(action) = open.controls.pointer(event, media::Popup::layout((screen_width, screen_height)), state) {
+                    media_action = Some((open.index, action));
+                }
+            } else if let Some(open) = climate_popup.as_mut() {
                 let state = climate_ready.then(|| grid.tiles().get(open.index)
                     .and_then(|tile| live_driver.as_ref().and_then(|driver| tile_state(tile, driver)))).flatten();
                 if climate::Layout::inline(climate::Popup::layout((screen_width, screen_height)).rect)
@@ -1419,7 +1468,16 @@ where
             }
         }
         if event.kind == EVENT_BUTTON && dart.is_none() {
-            if let Some(open) = climate_popup.as_mut() {
+            if media_popup.is_some() {
+                if event.value.checked_sub(button_base(generation)?) == Some(media::CLOSE) {
+                    transport.close_popup_scene(app)?;
+                    media_popup = None;
+                    generation = generation.checked_add(1).ok_or(Error::INVALID)?;
+                    button_base(generation)?;
+                    renderer.invalidate();
+                    redraw = true;
+                }
+            } else if let Some(open) = climate_popup.as_mut() {
                 if let Some(action) = event.value.checked_sub(button_base(generation)?)
                     .filter(|&id| id < climate::BUTTON_COUNT)
                 {
@@ -1527,6 +1585,13 @@ where
                             dart_notice = Some("Could not launch HATi Dart; see log");
                         }
                     }
+                    redraw = true;
+                } else if tile.get("type").and_then(serde_json::Value::as_i64) == Some(TILE_MEDIA) {
+                    generation = generation.checked_add(1).ok_or(Error::INVALID)?;
+                    button_base(generation)?;
+                    media_popup = Some(media::Popup::new(index, tile));
+                    inline_media = None;
+                    renderer.invalidate();
                     redraw = true;
                 } else if tile.get("type").and_then(serde_json::Value::as_i64) == Some(TILE_CLIMATE) {
                     generation = generation.checked_add(1).ok_or(Error::INVALID)?;
@@ -1769,13 +1834,20 @@ where
         if let Some((index, action)) = media_action {
             let mut notice = None;
             match action {
+                media::Action::Stay => {}
                 media::Action::Preview(value) => {
-                    let tile = layout_tiles(&grid, screen_width as i32, screen_height as i32)
-                        .into_iter().find(|tile| tile.index == index).ok_or(Error::INVALID)?;
-                    if let Err(error) = transport.preview_media(app, u8::try_from(index).map_err(|_| Error::INVALID)?,
-                        tile.rect, value)
+                    let (slot, rect) = if let Some(open) = media_popup.as_mut() {
+                        open.invalidate_preview();
+                        (0, media::Popup::layout((screen_width, screen_height)))
+                    } else {
+                        let tile = layout_tiles(&grid, screen_width as i32, screen_height as i32)
+                            .into_iter().find(|tile| tile.index == index).ok_or(Error::INVALID)?;
+                        (u8::try_from(index).map_err(|_| Error::INVALID)?, tile.rect)
+                    };
+                    if let Err(error) = transport.preview_media(app, slot, rect, value)
                     {
                         app.log(&format!("HATi Panel: volume preview failed ({}); gesture cancelled", error.0))?;
+                        if let Some(open) = media_popup.as_mut() { open.controls.cancel(); }
                         inline_media = None;
                         notice = Some("Volume preview unavailable; gesture cancelled");
                         renderer.invalidate_tile(index);
@@ -1787,16 +1859,17 @@ where
                         grid.tiles().get(index).and_then(tile_entity), &command, now())?);
                 }
                 media::Action::Message(message) => {
-                    app.log(&format!("HATi Panel: volume control: {message}"))?;
+                    app.log(&format!("HATi Panel: media control: {message}"))?;
                     notice = Some(message);
                 }
             }
             if let Some(message) = notice {
+                if let Some(open) = media_popup.as_mut() { open.message(message); }
                 status = message;
                 overlay.set(status, now());
                 redraw = true;
             }
-            if event.value == hati_ipc::PointerPhase::Release as u32 {
+            if event.kind == EVENT_POINTER && event.value == hati_ipc::PointerPhase::Release as u32 {
                 renderer.invalidate_tile(index);
                 redraw = true;
             }
@@ -1927,6 +2000,7 @@ where
                                                 if let Some(notice) = notice {
                                                     app.log(&format!("HATi Panel: {notice}"))?;
                                                     if let Some(open) = climate_popup.as_mut() { open.message(notice); }
+                                                    if let Some(open) = media_popup.as_mut() { open.message(notice); }
                                                     status = notice;
                                                     overlay.set(status, Some(now()));
                                                     climate_notice = Some(notice);
@@ -1974,6 +2048,7 @@ where
         ) {
             app.log(&format!("HATi Panel: {notice}"))?;
             if let Some(open) = climate_popup.as_mut() { open.message(notice); }
+            if let Some(open) = media_popup.as_mut() { open.message(notice); }
             status = notice;
             overlay.set(status, now());
             climate_notice = Some(notice);
@@ -2065,6 +2140,7 @@ where
             continue;
         }
         if climate_popup.as_ref().is_some_and(|open| open.controls.dragging())
+            || media_popup.as_ref().is_some_and(|open| open.controls.dragging())
             || inline_climate.as_ref().is_some_and(|(_, controls)| controls.dragging())
             || inline_media.as_ref().is_some_and(|(_, controls)| controls.dragging())
         {
@@ -2072,7 +2148,19 @@ where
             continue;
         }
         if redraw || status_changed {
-            if let Some(open) = climate_popup.as_mut() {
+            if let Some(open) = media_popup.as_mut() {
+                let state = (live_enabled && was_ready && disabled_epoch != live_epoch)
+                    .then(|| grid.tiles().get(open.index).and_then(|tile| live_driver.as_ref()
+                        .and_then(|driver| tile_state(tile, driver)))).flatten();
+                match transport.draw_media(app, open, (screen_width, screen_height), &fonts, state, button_base(generation)?) {
+                    Ok(()) => {}
+                    Err(Error::BUSY) => { pending_redraw = true; continue; }
+                    Err(error) => {
+                        app.log(&format!("HATi Panel: media rendering failed ({})", error.0))?;
+                        return Err(error);
+                    }
+                }
+            } else if let Some(open) = climate_popup.as_mut() {
                 let state = (live_enabled && was_ready && disabled_epoch != live_epoch)
                     .then(|| grid.tiles().get(open.index).and_then(|tile| live_driver.as_ref()
                         .and_then(|driver| tile_state(tile, driver)))).flatten();
@@ -2187,11 +2275,6 @@ fn draw_native_splash(app: &App<'_>) -> Result<(u32, u32)> {
     if size.0 < 160 || size.1 <= 48 {
         return Err(Error::INVALID);
     }
-    match app.single_framebuffer() {
-        Ok(()) => app.log("HATi Panel: experimental single-framebuffer drawing enabled")?,
-        Err(Error::UNSUPPORTED) => {}
-        Err(error) => app.log(&format!("HATi Panel: single-framebuffer drawing unavailable ({})", error.0))?,
-    }
     // Raising a new fullscreen window requests a redraw; acknowledge it before
     // the LVGL service takes focus so it cannot interrupt every tile group.
     let size = app.fullscreen("HATi Panel")?;
@@ -2214,7 +2297,7 @@ fn run(app: &App<'_>, arguments: &str) -> Result<()> {
     unsafe {
         ALLOCATOR.initialize(app)?;
     }
-    let size = draw_native_splash(app)?;
+    draw_native_splash(app)?;
     let ipc = match app.ipc() {
         Ok(ipc) => ipc,
         Err(error) => {
@@ -2273,16 +2356,19 @@ fn run(app: &App<'_>, arguments: &str) -> Result<()> {
         }
     };
     transport.set_lvgl_timeout(60_000)?;
-    let mut loading_renderer = render::Renderer::with_size(size);
-    if let Err(error) = draw_loading_splash(app, &mut transport, size) {
-        if error == Error::CANCELLED && transport.events().close {
+    let size = match draw_loading_splash(app, &mut transport) {
+        Ok(size) => size,
+        Err(error) => {
+            if error == Error::CANCELLED && transport.events().close {
+                transport.close_popup_scene(app)?;
+                return Ok(());
+            }
+            app.log(&format!("HATi Panel: LVGL service unavailable ({})", error.0))?;
             transport.close_popup_scene(app)?;
-            return Ok(());
+            return Err(error);
         }
-        app.log(&format!("HATi Panel: LVGL service unavailable ({})", error.0))?;
-        transport.close_popup_scene(app)?;
-        return Err(error);
-    }
+    };
+    let mut loading_renderer = render::Renderer::with_size(size);
     let loaded = load_grid(&mut transport, 0);
     let mut live_enabled = false;
     let result = if transport.events().close {

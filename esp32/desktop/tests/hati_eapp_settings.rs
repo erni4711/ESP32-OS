@@ -50,7 +50,15 @@ fn app() {
         check(read("hati_admin_pin", &mut out) == -5, "missing PIN");
         check(write("hati_admin_pin", b"0123") == 0, "set PIN");
         check(read("hati_admin_pin", &mut out[..2]) == -37, "small output");
-        check(read("hati_admin_pin", &mut out) == 4 && &out[..4] == b"0123", "read PIN");
+        let verifier_len = read("hati_admin_pin", &mut out);
+        check(
+            verifier_len == hati_core::admin::PIN_VERIFIER_LENGTH as i32
+                && &out[..hati_core::admin::PIN_VERIFIER_LENGTH] != b"0123"
+                && core::str::from_utf8(&out[..verifier_len.max(0) as usize]).is_ok_and(|value|
+                    matches!(hati_core::admin::stored_pin(value), Some(hati_core::admin::StoredPin::Verifier { .. })))
+                && !out[..verifier_len.max(0) as usize].windows(4).any(|window| window == b"0123"),
+            "read salted PIN verifier, never plaintext PIN",
+        );
         check(write("hati_admin_pin", b"12") == -33, "reject malformed PIN");
         check(write("hati_admin_pin", b"off") == 0, "disable PIN");
         check(read("hati_admin_pin", &mut out) == 3 && &out[..3] == b"off", "disabled PIN");
@@ -58,6 +66,37 @@ fn app() {
         if table.is_null() { return; }
         let device = &*table.cast::<native::DeviceInterface>();
         let mut initial = -1;
+        if cfg!(feature = "experimental-hati-eapps-no-autostart") {
+            check((device.read)(kern::native_device::HATI_ADMIN_AUTOSTART, &mut initial) == native::UNSUPPORTED,
+                "admin autostart unavailable in disabled build");
+            check((device.write)(kern::native_device::HATI_ADMIN_AUTOSTART, 1) == native::UNSUPPORTED,
+                "admin autostart cannot be enabled in disabled build");
+        } else {
+            check((device.read)(kern::native_device::HATI_ADMIN_AUTOSTART, &mut initial) == 0 && initial == 0,
+                "admin autostart defaults off");
+            check((device.write)(kern::native_device::HATI_ADMIN_AUTOSTART, 1) == 0, "enable admin autostart");
+            check((device.read)(kern::native_device::HATI_ADMIN_AUTOSTART, &mut initial) == 0 && initial == 1,
+                "read enabled admin autostart");
+            check((device.write)(kern::native_device::HATI_ADMIN_AUTOSTART, 2) == -33, "reject invalid admin autostart");
+            check(kolibri::libini::schreiben(desktop::konfig::DATEI, "system", "hati_admin_autostart", "invalid"),
+                "write malformed admin autostart");
+            check((device.read)(kern::native_device::HATI_ADMIN_AUTOSTART, &mut initial) == -33,
+                "reject malformed stored admin autostart");
+            check((device.write)(kern::native_device::HATI_ADMIN_AUTOSTART, 1) == 0, "restore admin autostart");
+        }
+        check((device.read)(kern::native_device::HATI_ADMIN_PIN, &mut initial) == 0 && initial == 0, "admin PIN initially off");
+        let pin = hati_core::admin::pin_code("0123").unwrap() as i32;
+        check((device.write)(kern::native_device::HATI_ADMIN_PIN, pin) == 0, "set admin PIN with leading zero");
+        check((device.read)(kern::native_device::HATI_ADMIN_PIN, &mut initial) == 0 && initial == 1, "read PIN presence only");
+        let verifier_len = read("hati_admin_pin", &mut out);
+        check(verifier_len == hati_core::admin::PIN_VERIFIER_LENGTH as i32
+            && !out[..verifier_len.max(0) as usize].windows(4).any(|window| window == b"0123"),
+            "admin PIN verifier preserved for service");
+        check((device.write)(kern::native_device::HATI_ADMIN_PIN, 123) == -33, "reject invalid encoded PIN");
+        let unchanged = read("hati_admin_pin", &mut out);
+        check(unchanged == hati_core::admin::PIN_VERIFIER_LENGTH as i32,
+            "invalid PIN does not change existing verifier");
+        check((device.write)(kern::native_device::HATI_ADMIN_PIN, 0) == 0, "disable admin PIN");
         if cfg!(feature = "experimental-hati-eapps-no-autostart") {
             check((device.read)(kern::native_device::HATI_AUTOSTART, &mut initial) == native::UNSUPPORTED,
                 "autostart device property unavailable in disabled build");
@@ -174,6 +213,14 @@ fn legacy_settings_are_accessed_through_owned_namespace() {
     assert_eq!(kern::sprache::aktuell(), kern::sprache::Sprache::Deutsch);
     assert_eq!(desktop::konfig::hati_home_assistant().unwrap(), Some(("https://example.test".into(), "token".into())));
     assert_eq!(kolibri::libini::lesen(desktop::konfig::DATEI, "system", "setup").as_deref(), Some("unchanged"));
+    assert!(kolibri::libini::schreiben(desktop::konfig::DATEI, "system", "hati_admin_pin", "0123"));
+    desktop::konfig::laden();
+    assert_eq!(desktop::konfig::hati_admin_pin(), Ok(Some(1)));
+    let migrated = kolibri::libini::lesen(desktop::konfig::DATEI, "system", "hati_admin_pin").unwrap();
+    assert_eq!(migrated.len(), hati_core::admin::PIN_VERIFIER_LENGTH);
+    assert!(!migrated.contains("0123"));
+    assert!(matches!(hati_core::admin::stored_pin(&migrated), Some(hati_core::admin::StoredPin::Verifier { .. })));
+    assert_eq!(desktop::konfig::hati_admin_pin_setzen(None), Ok(()));
     assert_eq!(std::fs::read(root.join("hati").join("t_f0.json")).unwrap(), b"new");
     std::fs::remove_file(root.join("hati").join("t_f0.json")).unwrap();
     std::fs::remove_dir(root.join("hati")).unwrap();

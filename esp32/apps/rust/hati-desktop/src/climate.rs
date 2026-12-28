@@ -514,7 +514,7 @@ impl Popup {
     }
 }
 
-fn draw_group(
+pub(super) fn draw_group(
     app: &App<'_>,
     transport: &mut hati_ipc::DocumentTransport<'_, crate::PendingEvents<'_>>,
     scene: &hati_ipc::LvglScene,
@@ -534,7 +534,7 @@ fn draw_group(
     }.and_then(|()| scene.present_group(transport).map_err(|error| error.cause));
     if let Err(error) = result {
         if let Err(cleanup) = scene.abort_group(transport) {
-            app.log(&format!("HATi Panel: climate group failed ({}), abort failed ({})", error.0, cleanup.cause.0))?;
+            app.log(&format!("HATi Panel: popup group failed ({}), abort failed ({})", error.0, cleanup.cause.0))?;
             return Err(cleanup.cause);
         }
     }
@@ -564,25 +564,26 @@ impl Commands {
         T::Error: core::fmt::Debug,
     {
         if let Some((_, _, _, volume)) = self.pending {
-            return Ok(if volume { "Waiting for the previous volume command" } else { "Waiting for the previous climate command" });
+            return Ok(if volume { "Waiting for the previous media command" } else { "Waiting for the previous climate command" });
         }
-        let volume = matches!(command, Command::MediaVolume(_));
+        let volume = matches!(command, Command::MediaVolume(_) | Command::MediaPrevious | Command::MediaPlayPause
+            | Command::MediaNext | Command::MediaMute(_));
         let (Some(epoch), Some(entity), Some(now)) = (epoch.filter(|epoch| *epoch != 0), entity, now) else {
             app.log(if volume {
-                "HATi Panel: volume command unavailable without a live Home Assistant session"
+                "HATi Panel: media command unavailable without a live Home Assistant session"
             } else { "HATi Panel: climate command unavailable without a live Home Assistant session" })?;
             return Ok(if volume { "Home Assistant or player unavailable" } else { "Home Assistant or thermostat unavailable" });
         };
         match ha_commands::Client::new(transport).send(epoch, entity, command) {
             Ok(id) => {
                 self.pending = Some((id, epoch, now, volume));
-                Ok(if volume { "Volume command queued; waiting for Home Assistant" }
+                Ok(if volume { "Media command queued; waiting for Home Assistant" }
                     else { "Climate command queued; waiting for Home Assistant" })
             }
             Err(error) => {
                 app.log(&format!("HATi Panel: {} command failed: {error:?}; outcome may be uncertain",
-                    if volume { "volume" } else { "climate" }))?;
-                Ok(if volume { "Volume command failed; check live state before retrying" }
+                    if volume { "media" } else { "climate" }))?;
+                Ok(if volume { "Media command failed; check live state before retrying" }
                     else { "Climate command failed; check live state before retrying" })
             }
         }
@@ -594,9 +595,9 @@ impl Commands {
             Some(ha::MessageHeader::Result { id, success }) if id == expected => {
                 self.pending = None;
                 Ok(Some(if volume && success {
-                    "Volume command accepted; live state confirms changes"
+                    "Media command accepted; live state confirms changes"
                 } else if volume {
-                    "Volume command rejected by Home Assistant"
+                    "Media command rejected by Home Assistant"
                 } else if success {
                     "Climate command accepted; live state confirms changes"
                 } else {
@@ -611,11 +612,11 @@ impl Commands {
         let (_, expected_epoch, since, volume) = self.pending?;
         if epoch != Some(expected_epoch) {
             self.pending = None;
-            Some(if volume { "Home Assistant disconnected; volume command outcome unknown" }
+            Some(if volume { "Home Assistant disconnected; media command outcome unknown" }
                 else { "Home Assistant disconnected; climate command outcome unknown" })
         } else if now.is_some_and(|now| now.saturating_sub(since) >= 30_000_000_000) {
             self.pending = None;
-            Some(if volume { "Volume command timed out; check live state before retrying" }
+            Some(if volume { "Media command timed out; check live state before retrying" }
                 else { "Climate command timed out; check live state before retrying" })
         } else {
             None

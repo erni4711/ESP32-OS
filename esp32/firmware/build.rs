@@ -1,5 +1,20 @@
 // Gibt die Link- und Umgebungsdaten von ESP-IDF an Cargo weiter.
 fn main() {
+    for removed in [
+        "ESP32OS_NATIVE_LCD_X", "ESP32OS_DIRECT_LCD_X", "ESP32OS_BUFFERLOS_LCD_X",
+        "ESP32OS_HATI_SINGLE_FRAME", "ESP32OS_ATOMIC_FRAMEBUFFERS", "ESP32OS_BUFFERLOS_TRACE",
+    ] {
+        println!("cargo:rerun-if-env-changed={removed}");
+        assert!(std::env::var_os(removed).is_none(),
+            "{removed} has been removed; unset it and use LVGL_NATIVE_DIRECT=1 for native LVGL scanout");
+    }
+    println!("cargo:rerun-if-env-changed=LVGL_NATIVE_DIRECT");
+    println!("cargo:rustc-check-cfg=cfg(lvgl_native_direct)");
+    match std::env::var("LVGL_NATIVE_DIRECT").as_deref() {
+        Ok("1") => println!("cargo:rustc-cfg=lvgl_native_direct"),
+        Ok("0") | Err(std::env::VarError::NotPresent) => (),
+        _ => panic!("LVGL_NATIVE_DIRECT must be 0, 1, or unset"),
+    }
     embuild::espidf::sysenv::output();
     // used by the board check in src/lib.rs
     println!("cargo:rustc-check-cfg=cfg(esp_idf_esp_console_usb_serial_jtag)");

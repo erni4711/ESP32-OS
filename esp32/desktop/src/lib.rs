@@ -297,13 +297,8 @@ use pudding_core::audio::AudioCmd;
 use pudding_core::input::Input;
 
 /// Logische Auflösung (quer). Das Panel (1280×720 quer) zeigt sie ×2.
-/// Experimental LCD-X path; normal builds retain 640×360.
-pub const NATIV_LCD_X_TEST: bool = cfg!(feature = "waveshare-lcd-x") && option_env!("ESP32OS_NATIVE_LCD_X").is_some();
-/// Direct LCD-X framebuffer output for the experimental path.
-pub const DIREKT_LCD_X_TEST: bool = NATIV_LCD_X_TEST && option_env!("ESP32OS_DIRECT_LCD_X").is_some();
-/// Logical landscape resolution.
-pub const BREITE: usize = if NATIV_LCD_X_TEST { 1280 } else { 640 };
-pub const HOEHE: usize = if NATIV_LCD_X_TEST { 800 } else { 360 };
+pub const BREITE: usize = 640;
+pub const HOEHE: usize = 360;
 
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 

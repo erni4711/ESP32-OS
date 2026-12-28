@@ -31,7 +31,7 @@ use pudding_core::gfx::hex;
 use pudding_core::input::{Input, panel_to_raster};
 use pudding_core::present::{FramePacer, Geaendert};
 use pudding_fw::board::{BATTERY, BUTTONS_ENABLED, I2C_PORT, I2C_SCL, I2C_SDA, LCD_H, LCD_W, PANEL_HZ};
-use pudding_fw::display::{DirectTrace, Display};
+use pudding_fw::display::Display;
 use pudding_fw::pipeline::{Frame, FrameStats, Pipeline};
 use pudding_fw::{audio, battery, codec, hw, i2c, slots, store, touch};
 #[cfg(feature = "doom")]
@@ -793,93 +793,27 @@ fn main() {
     if pudding_fw::display::COPY_BENCHMARK {
         disp.benchmark_copy();
     }
-    // The full-resolution tiled renderer is the default. Native LCD-X
-    // experiments select their original compositor/strip/direct paths.
-    let native_desktop = desktop_start && (desktop::NATIV_LCD_X_TEST || desktop::DIREKT_LCD_X_TEST);
-    let mut kacheln = (desktop_start && !native_desktop).then(pudding_fw::kacheln::Kacheln::neu).flatten();
-    assert!(!desktop_start || native_desktop || kacheln.is_some(), "Kein interner RAM für die Bildausgabe");
-    assert!(kacheln.is_none() || pudding_fw::display::FB_COUNT >= 2, "Kachelausgabe benötigt mindestens zwei Bildspeicher");
-    let mut pipeline = (!desktop_start || (native_desktop && !desktop::DIREKT_LCD_X_TEST
-        && option_env!("ESP32OS_BUFFERLOS_LCD_X").is_none())).then(|| Pipeline::new().expect("PPA"));
-    if desktop_start {
-        hw::helfer_starten();
-    }
-    let bufferlos = desktop_start && desktop::NATIV_LCD_X_TEST && option_env!("ESP32OS_BUFFERLOS_LCD_X").is_some();
-    let doppelpuffer = desktop_start && desktop::DIREKT_LCD_X_TEST
-        && option_env!("ESP32OS_ATOMIC_FRAMEBUFFERS").is_some()
-        && option_env!("ESP32OS_HATI_SINGLE_FRAME").is_none();
-    let direkt_zeichnen = bufferlos || doppelpuffer;
-    let mut nativer_schirm = if desktop_start && desktop::NATIV_LCD_X_TEST {
-        log::warn!("Experimenteller LCD-X-Desktop: {}x{}", desktop::BREITE, desktop::HOEHE);
-        kern::fenster::bildschirm(desktop::BREITE as i32, desktop::HOEHE as i32);
-        if desktop::DIREKT_LCD_X_TEST || bufferlos {
-            None
-        } else {
-            let mut schirm = kern::sys::Schirm::default();
-            if let Err(e) = schirm.aktualisieren().and_then(|_| schirm.aktualisieren()) {
-                log::error!("Native Compositor-Puffer: {e:?}; versuche später erneut");
-            }
-            log_heap("Native Compositor-Puffer");
-            Some(schirm)
-        }
-    } else {
-        None
-    };
-    let mut direkt_streifen = if desktop_start && desktop::DIREKT_LCD_X_TEST && !direkt_zeichnen {
-        log::warn!("Experimentelle LCD-X-Streifenausgabe aktiviert");
-        Some(kern::grafik::Puffer::versuche(desktop::BREITE, 8, 0, usize::MAX).expect("LCD-X-Streifenpuffer"))
-    } else {
-        None
-    };
-    let direkt_display = if direkt_zeichnen {
-        let direkt = disp.enable_direct().expect("LCD-X direct display");
-        if kern::sys::direkt_fotoquelle_setzen(std::sync::Arc::new(direkt.clone())).is_err() {
-            panic!("LCD-X direct screenshot source already registered");
-        }
-        kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| {
-            w.direkt_redraw_einschalten(kern::zeit::nanos());
-            if bufferlos {
-                w.app_zeichenpuffer_einschalten()
-                    .expect("LCD-X shared application pixel buffer");
-            }
-        }));
-        log::warn!("LCD-X atomic two-framebuffer renderer enabled (DMA2D seed)");
-        if bufferlos {
-            log::info!("LCD-X: legacy shared application pixel buffer enabled");
-        } else {
-            log::info!("LCD-X: drawing directly into the backbuffer; no kernel application pixel buffer");
-        }
-        Some(direkt)
-    } else {
-        None
-    };
-    if desktop_start && desktop::DIREKT_LCD_X_TEST
+    if desktop_start && cfg!(feature = "waveshare-lcd-x")
         && !kern::native_frame_copy::register(pudding_fw::display::measure_app_copy)
     {
         panic!("LCD-X framebuffer benchmark already registered");
     }
-    let einzelbild = if desktop_start && desktop::DIREKT_LCD_X_TEST
-        && !direkt_zeichnen && option_env!("ESP32OS_HATI_SINGLE_FRAME").is_some()
-    {
-        // SAFETY: Display outlives the guard. App rendering and compositor
-        // access to this framebuffer are serialized by the world mutex.
-        let wache = unsafe {
-            kern::fenster::einzelbild_installieren(
-                disp.gezeigt().cast_mut(), LCD_W * LCD_H, false,
-            )
-        }.expect("experimental HATi framebuffer");
-        log::warn!("Experimental HATi single-framebuffer drawing enabled; tearing is possible");
-        Some(wache)
-    } else {
-        None
-    };
-    let mut einzelbild_bestaetigt = false;
-    let streifen_dma2d = direkt_streifen.is_some() && einzelbild.is_none();
-    if streifen_dma2d {
-        disp.enable_seeded_strips().expect("LCD-X strip framebuffer copier");
-        log::info!("LCD-X: dirty strips with confirmed VSync and DMA2D backbuffer seeding");
+    let mut kacheln = desktop_start.then(pudding_fw::kacheln::Kacheln::neu).flatten();
+    assert!(!desktop_start || kacheln.is_some(), "Kein interner RAM für die Bildausgabe");
+    assert!(kacheln.is_none() || pudding_fw::display::FB_COUNT >= 2, "Kachelausgabe benötigt mindestens zwei Bildspeicher");
+    let mut pipeline = (!desktop_start).then(|| Pipeline::new().expect("PPA"));
+    let lvgl_scanout = if cfg!(lvgl_native_direct) && desktop_start {
+        assert!(cfg!(feature = "waveshare-lcd-x") && kacheln.is_some()
+            && pudding_fw::display::FB_COUNT >= 2, "LVGL_NATIVE_DIRECT requires the normal two-buffer LCD-X desktop");
+        let controller = std::sync::Arc::new(pudding_fw::native_scanout::Controller::new());
+        if kern::native_scanout::register(controller.clone()).is_err() {
+            panic!("native LVGL scanout controller already registered");
+        }
+        Some(controller)
+    } else { None };
+    if desktop_start {
+        hw::helfer_starten();
     }
-    let mut streifen_grundiert = false;
     // M4: Programm-Pool erst jetzt (Bildspeicher von Anzeige und Pipeline
     // liegen schon) – nur im Desktop (Spiele haben ihre eigenen Abbilder)
     if ziel == SpielId::Konsole {
@@ -1086,10 +1020,7 @@ fn main() {
             log::info!("ESP32-OS-Desktop startet ({prog})");
             // Uhr ohne die Fotopausen (Autopilot-Schritte bleiben im Takt)
             let uhr = || hw::now_us() as u64 - pudding_fw::foto::pause_us();
-            let mut d = match nativer_schirm.take() {
-                Some(schirm) => desktop::Desktop::mit_schirm(uhr, schirm),
-                None => desktop::Desktop::neu(uhr),
-            };
+            let mut d = desktop::Desktop::neu(uhr);
             if let Some(a) = AUTOPILOT {
                 #[cfg(all(any(esp32os_autopilot_datei, esp32os_autopilot_sd, esp32os_autopilot_flash), not(any(feature = "doom", feature = "quake"))))]
                 let a = &autopilot_datei();
@@ -1255,9 +1186,6 @@ fn main() {
     let mut bewegt_um = 0i64;
     let mut verlauf: [Option<Geaendert>; pudding_fw::display::FB_COUNT] = [None; pudding_fw::display::FB_COUNT];
     let mut desktop_log = hw::now_us();
-    let mut direkt_fenster_gesehen = false;
-    let mut direkt_flip = None;
-    let mut direkt_trace = DirectTrace::new();
     let mut kachel_log = pudding_fw::kacheln::Protokoll::default();
     log_heap("Spiel geladen");
     if slots::hier(SpielId::Konsole) {
@@ -1279,9 +1207,10 @@ fn main() {
     let mut lange_bilder = 0u8;
     let mut finger_liegt = false;
     loop {
+        let native_exclusive = lvgl_scanout.as_ref().is_some_and(|c| c.pump(&mut disp));
         // vor dem Lesen der Berührung warten, nicht danach
-        let ziel_fb = kacheln.is_some().then(|| disp.frei(folge.gleich(finger_liegt)));
-        if kacheln.is_some() {
+        let ziel_fb = (kacheln.is_some() && !native_exclusive).then(|| disp.frei(folge.gleich(finger_liegt)));
+        if kacheln.is_some() && !native_exclusive {
             kern::fenster::bild_in_arbeit(true);
         }
         kern::bildtakt::beginnt(disp.voraus((pacer.period() * 1e6) as u32));
@@ -1315,6 +1244,9 @@ fn main() {
             // Die frühere Ursache (verlorene „losgelassen“-Meldung im Treiber)
             // ist in touch.rs behoben (V1); ausgeblendet wird nichts mehr.
             let erster = roh.first().copied().flatten();
+            if let Some(controller) = lvgl_scanout.as_ref() {
+                controller.touch(erster, flip);
+            }
             match (erster, klemmt) {
                 (Some(p), Some((q, _, _))) if p.0.abs_diff(q.0) <= 3 && p.1.abs_diff(q.1) <= 3 => {}
                 (Some(p), _) => klemmt = Some((p, start, false)),
@@ -1661,6 +1593,19 @@ fn main() {
             rahmen.akku(mv.and_then(pudding_core::battery::percent));
         }
 
+        if native_exclusive {
+            if let Some(n) = desktop::konfig::FOTO_WUNSCH.swap(0, Ordering::Relaxed).checked_sub(1) {
+                match kern::native_scanout::snapshot_frame() {
+                    Ok(Some((_, bild))) => pudding_fw::foto::senden(bild.pixel().as_ptr(), n, bild.flip()),
+                    Ok(None) => log::error!("Native LVGL screenshot: exclusive frame unavailable"),
+                    Err(e) => log::error!("Native LVGL screenshot failed: {e}"),
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            dt = pacer.period();
+            continue;
+        }
+
         // H5: Desktop – gleich in den freien Bildspeicher, dann zeigen
         if let (Some(k), Some((ziel, fb))) = (kacheln.as_mut(), ziel_fb) {
             LOOP_STAGE.store(4, Ordering::Relaxed);
@@ -1736,231 +1681,6 @@ fn main() {
                 let ms = if hw::now_us() - zuletzt_neu < 100_000 { 1 } else { 4 };
                 std::thread::sleep(std::time::Duration::from_millis(ms));
                 dt = pacer.period();
-            }
-            continue;
-        }
-
-        if let Some(direkt) = direkt_display.as_ref() {
-            direkt_trace.report();
-            if foto_nr < foto_zeiten.len() && foto_uhr() - foto_start >= foto_zeiten[foto_nr] {
-                match direkt.snapshot() {
-                    Ok(bild) => pudding_fw::foto::senden(bild.pixels().as_ptr(), foto_nr as u32, bild.flip()),
-                    Err(e) => log::error!("LCD-X direct screenshot failed: {e:?}"),
-                }
-                foto_nr += 1;
-            }
-            if let Some(n) = desktop::konfig::FOTO_WUNSCH.swap(0, Ordering::Relaxed).checked_sub(1) {
-                match direkt.snapshot() {
-                    Ok(bild) => pudding_fw::foto::senden(bild.pixels().as_ptr(), n, bild.flip()),
-                    Err(e) => log::error!("LCD-X direct screenshot failed: {e:?}"),
-                }
-            }
-            if direkt_flip != Some(flip) {
-                kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.alles()));
-                direkt_flip = Some(flip);
-            }
-            let arbeit = kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.direkt_arbeit_offen(direkt_fenster_gesehen)));
-            if !arbeit {
-                std::thread::sleep(std::time::Duration::from_millis(4));
-                dt = pacer.period();
-                continue;
-            }
-            let acquire_start = DirectTrace::clock();
-            let mut frame = match direkt.acquire() {
-                Ok(frame) => frame,
-                Err(pudding_fw::display::DirectDisplayError::Ownership(pudding_core::present::FrameOwnershipError::Busy)) => {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                    continue;
-                }
-                Err(e) => {
-                    log::error!("LCD-X direct acquire failed: {e:?}");
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                    continue;
-                }
-            };
-            let redraw_start = DirectTrace::clock();
-            let fertig = kern::fenster::mit_direkt_ziel(frame.pixels(), flip, |sitzung| {
-                // Give waiting app tasks a chance to start drawing.
-                std::thread::sleep(std::time::Duration::from_millis(4));
-                loop {
-                    match sitzung.abschliessen(kern::zeit::nanos(), direkt_fenster_gesehen)? {
-                        kern::fenster::DirektAbschluss::Warten(warnungen) => {
-                            for tid in warnungen { log::warn!("LCD-X: window thread {tid} exceeded its redraw timeout"); }
-                            std::thread::sleep(std::time::Duration::from_millis(1));
-                        }
-                        kern::fenster::DirektAbschluss::Fertig { geaendert, fenster, warnungen } => {
-                            for tid in warnungen { log::warn!("LCD-X: window thread {tid} exceeded its redraw timeout"); }
-                            return Ok::<_, kern::fenster::DirektZeichenfehler>((geaendert, fenster));
-                        }
-                    }
-                }
-            });
-            let (geaendert, fenster) = match fertig {
-                Ok(Ok(ergebnis)) => ergebnis,
-                Ok(Err(e)) => {
-                    log::error!("LCD-X direct frame failed: {e:?}");
-                    kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.alles()));
-                    continue;
-                }
-                Err(e) => {
-                    log::error!("LCD-X direct target failed: {e:?}");
-                    kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.alles()));
-                    continue;
-                }
-            };
-            let redraw_end = DirectTrace::clock();
-            direkt_fenster_gesehen |= fenster;
-            if !geaendert {
-                direkt_trace.record(redraw_start - acquire_start, redraw_end - redraw_start, 0, false);
-                dt = pacer.period();
-                continue;
-            }
-            if let Err(e) = frame.zeiger_zeichnen(flip) {
-                log::error!("LCD-X direct cursor failed: {e:?}");
-                kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.alles()));
-                continue;
-            }
-            let ende = std::time::Instant::now() + std::time::Duration::from_millis(250);
-            let present_start = DirectTrace::clock();
-            let angezeigt = loop {
-                match frame.present(&mut disp, flip) {
-                    Ok(()) => break true,
-                    Err(pudding_fw::display::DirectDisplayError::Ownership(pudding_core::present::FrameOwnershipError::Busy))
-                        if std::time::Instant::now() < ende =>
-                    {
-                        std::thread::sleep(std::time::Duration::from_millis(2));
-                    }
-                    Err(e) => {
-                        log::error!("LCD-X direct present failed: {e:?}");
-                        break false;
-                    }
-                }
-            };
-            direkt_trace.record(
-                redraw_start - acquire_start, redraw_end - redraw_start,
-                DirectTrace::clock() - present_start, angezeigt,
-            );
-            if !angezeigt {
-                kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.alles()));
-                continue;
-            }
-            dt = pacer.frame(pudding_fw::display::refreshes(), hw::now_us());
-            continue;
-        }
-
-        if let Some(streifen) = direkt_streifen.as_mut() {
-            if !direkt_fenster_gesehen {
-                direkt_fenster_gesehen = kern::fenster::mit_welt(|w| !w.fenster_liste().is_empty());
-                if !direkt_fenster_gesehen {
-                    std::thread::sleep(std::time::Duration::from_millis(4));
-                    continue;
-                }
-            }
-            if direkt_flip != Some(flip) {
-                kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.alles()));
-                direkt_flip = Some(flip);
-            }
-            let layout = pudding_core::present::Layout::new(desktop::BREITE, desktop::HOEHE, LCD_W, LCD_H, flip);
-            if einzelbild.is_some() {
-                if !einzelbild_bestaetigt && kern::sys::einzelbild_aufrufe() != 0 {
-                    einzelbild_bestaetigt = true;
-                    log::info!("HATi single-framebuffer direct drawing observed");
-                }
-                let result = kern::sys::einzelbild_ausgeben(streifen, flip, |y, p, fb| {
-                    // SAFETY: the target has native panel dimensions and is
-                    // exclusively borrowed under the world mutex.
-                    unsafe {
-                        pudding_core::present::drehen_skaliert(
-                            &p.px, p.h, (0, p.w), fb.as_mut_ptr(), y, &layout, !kern::thema::oldschool(),
-                        )
-                    };
-                    Ok::<(), i32>(())
-                }, |fb| {
-                    // SAFETY: the world lock excludes CPU framebuffer writes.
-                    let code = unsafe {
-                        esp_idf_svc::sys::esp_cache_msync(
-                            fb.as_mut_ptr().cast(), pudding_fw::display::FB_BYTES,
-                            hw::CACHE_MSYNC_DIR_C2M as _,
-                        )
-                    };
-                    if code == 0 { Ok(()) } else { Err(code) }
-                });
-                match result {
-                    Ok(true) => dt = pacer.frame(pudding_fw::display::refreshes().wrapping_add(1), hw::now_us()),
-                    Ok(false) => {
-                        std::thread::sleep(std::time::Duration::from_millis(4));
-                        dt = pacer.period();
-                    }
-                    Err(code) => {
-                        log::error!("LCD-X single-framebuffer cache flush failed ({code})");
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                        continue;
-                    }
-                }
-                if foto_nr < foto_zeiten.len() && foto_uhr() - foto_start >= foto_zeiten[foto_nr] {
-                    einzelbild_foto(disp.gezeigt(), foto_nr as u32, flip);
-                    foto_nr += 1;
-                }
-                if let Some(n) = desktop::konfig::FOTO_WUNSCH.swap(0, Ordering::Relaxed).checked_sub(1) {
-                    einzelbild_foto(disp.gezeigt(), n, flip);
-                }
-                continue;
-            }
-            let fb = disp.acquire();
-            let mut fern_schmutz = [false; LCD_W.div_ceil(kern::sys::FERN_STREIFEN_H)];
-            let gezeichnet = kern::sys::streifen_ausgeben(streifen, streifen_grundiert, |y, p| {
-                // SAFETY: acquire liefert einen freien Panelpuffer; Layout und
-                // Streifen stimmen mit den nativen Panelmassen überein.
-                unsafe {
-                    pudding_core::present::drehen_skaliert(&p.px, p.h, (0, p.w), fb, y, &layout, !kern::thema::oldschool())
-                };
-                for dirty in &mut fern_schmutz[y / kern::sys::FERN_STREIFEN_H..(y + p.h).div_ceil(kern::sys::FERN_STREIFEN_H)] {
-                    *dirty = true;
-                }
-                Ok::<(), core::convert::Infallible>(())
-            })
-            .unwrap_or_else(|nie| match nie {});
-            if gezeichnet {
-                // SAFETY: fb ist der vollständige, noch nicht angezeigte Panelpuffer.
-                let fehler = unsafe {
-                    esp_idf_svc::sys::esp_cache_msync(
-                        fb.cast(),
-                        pudding_fw::display::FB_BYTES,
-                        hw::CACHE_MSYNC_DIR_C2M as _,
-                    )
-                };
-                if fehler != 0 {
-                    log::error!("LCD-X-Streifenausgabe: Cache-Abgleich fehlgeschlagen ({fehler})");
-                    streifen_grundiert = false;
-                    kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.alles()));
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                    continue;
-                }
-                let shown_at = if streifen_dma2d {
-                    match disp.present_seeded_strips_nach(rahmen.bildrate_teiler(), flip, &fern_schmutz) {
-                        Ok(counter) => {
-                            streifen_grundiert = true;
-                            counter
-                        }
-                        Err(error) => {
-                            log::error!("LCD-X strip handoff/seed failed: {error}; restarting before framebuffer reuse");
-                            unsafe { esp_idf_svc::sys::esp_restart() };
-                        }
-                    }
-                } else {
-                    disp.present_nach(rahmen.bildrate_teiler())
-                };
-                dt = pacer.frame(shown_at, hw::now_us());
-            } else {
-                std::thread::sleep(std::time::Duration::from_millis(4));
-                dt = pacer.period();
-            }
-            if foto_nr < foto_zeiten.len() && foto_uhr() - foto_start >= foto_zeiten[foto_nr] {
-                pudding_fw::foto::senden(disp.gezeigt(), foto_nr as u32, flip);
-                foto_nr += 1;
-            }
-            if let Some(n) = desktop::konfig::FOTO_WUNSCH.swap(0, Ordering::Relaxed).checked_sub(1) {
-                pudding_fw::foto::senden(disp.gezeigt(), n, flip);
             }
             continue;
         }
@@ -2269,23 +1989,6 @@ enum Daten {
     Doom(&'static [u8]),
     #[cfg(feature = "quake")]
     Quake(quake::Pak),
-}
-
-fn einzelbild_foto(fb: *const u16, nummer: u32, flip: bool) {
-    kern::kern_abschnitt(|| kern::fenster::mit_welt(|_| {
-        // SAFETY: the world lock excludes all CPU writes to this framebuffer.
-        let code = unsafe {
-            esp_idf_svc::sys::esp_cache_msync(
-                fb.cast_mut().cast(), pudding_fw::display::FB_BYTES,
-                hw::CACHE_MSYNC_DIR_C2M as _,
-            )
-        };
-        if code != 0 {
-            log::error!("LCD-X single-framebuffer screenshot flush failed ({code})");
-            return;
-        }
-        pudding_fw::foto::senden(fb, nummer, flip);
-    }));
 }
 
 fn daten_laden(ziel: SpielId) -> Daten {

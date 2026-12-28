@@ -220,15 +220,7 @@ pub fn pool_anlegen(vorab: usize) {
     }
     // SAFETY: reine Abfrage.
     let block = unsafe { sys::heap_caps_get_largest_free_block(sys::MALLOC_CAP_SPIRAM) };
-    let extra_reserve = if desktop::DIREKT_LCD_X_TEST {
-        let bild = desktop::BREITE * desktop::HOEHE * 2;
-        // Platz für native Fenster lassen, ohne den Browser-Pool zu stark zu verkleinern.
-        bild + bild / 2
-    } else {
-        0
-    };
     let groesse = kern::bereichspool::groesse(block.saturating_add(vorab))
-        .saturating_sub(extra_reserve)
         .min(block);
     // LCD-X reserviert genau 10 MiB; weitere Programmbereiche nutzen den System-Rueckfall.
     let groesse = if cfg!(feature = "waveshare-lcd-x") { groesse.min(POOL_MIN) } else { groesse };

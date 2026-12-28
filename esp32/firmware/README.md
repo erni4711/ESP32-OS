@@ -18,8 +18,8 @@ It is not a guarantee that every complex image can be captured in low memory.
 
 For a measurement-only build, set `ESP32OS_FRAME_COPY_BENCH=1` alongside the
 existing build flags and use `-Board waveshare-lcd-x -Nur esp32os -NurBauen`.
-Keep the normal renderer, native/direct settings and flash layout unchanged.
-This option rejects release and single-framebuffer builds.
+Keep the selected supported renderer and flash layout unchanged.
+This option rejects release builds and uses LCD-X's two framebuffers.
 
 Before any framebuffer is acquired, it benchmarks copies from the initial
 scanout buffer into the inactive DMA buffer. LCD scanout continues; no other
@@ -72,14 +72,15 @@ All entries below are **minimum / median / maximum in milliseconds**:
   bytes using linked DMA descriptors and 128-byte bursts, leaving the CPU free.
 - **DMA2D framebuffer copy:** a framebuffer-specific, two-dimensional DMA
   transfer without PPA processing. It uses the pinned IDF LCD copy implementation
-  behind the C adapter and is selected for backbuffer seeding.
+  behind the C adapter. The retired seeded renderer used this engine;
+  physical LVGL FULL mode does not seed backbuffers.
 
 For DMA methods, the copy column includes source writeback, destination
 pre-invalidation, submission and completion waiting. The cache column is only
 the final destination invalidation for CPU reads (M2C); **it is not the total
 DMA cache-maintenance cost**. These measurements used 1-ms completion polling.
-The renderer instead uses a completion semaphore; its complete swap latency
-has not been measured. Combined statistics are calculated per sample, so
+The retired seeded renderer used a completion semaphore; these measurements
+do not establish its complete swap latency. Combined statistics are calculated per sample, so
 independently reported medians need not add exactly.
 
 DMA2D reduced median copy-plus-cache time by **46.3% (1.86x throughput)**.
@@ -89,11 +90,9 @@ worst-case loaded-application or complete atomic-handoff latency guarantee.
 
 #### On-demand timing EApp
 
-Matching native/direct LCD-X builds expose the optional framebuffer benchmark
+LCD-X desktop builds expose the optional framebuffer benchmark
 capability without `ESP32OS_FRAME_COPY_BENCH`, independently of the renderer.
-The normal strip-based profile supports it; do not enable
-`ESP32OS_ATOMIC_FRAMEBUFFERS` just to run measurements. The
-[`fb-timings.eapp`](../apps/README.md#framebuffer-timing-eapp) app calculates fresh
+The [`fb-timings.eapp`](../apps/README.md#framebuffer-timing-eapp) app calculates fresh
 measurements using the same four engines, warmup/sample counts, verification
 and polling-based timing method, but uses two private full-frame-sized PSRAM
 scratch buffers, not the displayed buffers. Results therefore need not match
@@ -172,8 +171,7 @@ unexpected PSRAM layout and does not automatically flash a device. For the
 HATi configuration used on the test device:
 
 ```powershell
-$env:ESP32OS_NATIVE_LCD_X = '1'
-$env:ESP32OS_DIRECT_LCD_X = '1'
+$env:LVGL_NATIVE_DIRECT = '1'
 .\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -ChipRevision rev1_3 -Nur esp32os -HatiPreview -HatiLayout12M -NativeApps -HatiEapps -HatiEappHttps -HatiEappWebSocket -HatiEappStreamHttp -FixedFramebuffers -NurBauen
 ```
 
@@ -191,21 +189,6 @@ checkout, as with the other boards.
 In this build, `display_pixels` is outside the registered heap and is not
 subtracted from `heap_other_est`; `nonheap` includes the 4 MiB reservation.
 
-### Experimental HATi single-framebuffer drawing
-
-Add `-HatiSingleFramebuffer` to the build command above and install a matching
-HATi Panel app. This profile allocates only one framebuffer, reserving physical
-offsets `0x01E00000–0x02000000` and mapping them to `0x4BC00000–0x4BE00000`.
-It returns the other 2 MiB slot to the contiguous PSRAM heap, whose upper
-boundary becomes `0x49E00000`. The remaining slot holds 2,048,000 pixel bytes
-plus 48 KiB padding. Overrides are isolated in `C:\p4fx1c`, and build output
-uses the `1f` suffix to avoid reusing the earlier two-allocation experiment.
-Only the displayed framebuffer is used for scanout updates. HATi Panel draws into that
-framebuffer when unobscured, while retaining its normal window backing store.
-Overlapping windows and the touchpad cursor use the compositor instead. Other
-applications always use the compositor. The experiment may tear and is not
-enabled in normal builds; rebuild without this option to revert.
-
 ## Boards
 
 | | Waveshare ESP32-P4-WIFI6-Touch-LCD-5 (default) | Guition JC4880P443C_I_W (`--features guition`) |
@@ -217,7 +200,7 @@ enabled in normal builds; rebuild without this option to revert.
 
 Board differences live in `src/board/` and `src/serial/`. The Guition build also needs `sdkconfig.defaults.guition`; a mismatch with the Cargo feature is a compile error.
 
-**Waveshare ESP32-P4-WIFI6-Touch-LCD-10.1** (experimental, contributed by erni4711): JD9365 panel, 800×1280, 32 MB flash. erni4711 runs it on boards with chip revision 1.3 and 3.2 and reports that picture, touch, sound, battery level and the SHT3x sensor work; the maintainer has no such board. Chips with revision v3.x need their own build (`-ChipRevision rev3_x`). The desktop is drawn natively at scale 2 and fills all 1280×800 pixels (not checked on a board yet). It builds only with `bauen_flashen.ps1 -Board waveshare-lcd-x` (Cargo feature `waveshare-lcd-x`, `sdkconfig.defaults.lcd-x`, `extra_components_lcd_x.toml`) into its own folder and uses Waveshare's board package for the display. The battery level is estimated from the voltage at GPIO 20 (divider 200 kΩ / 100 kΩ); a plausible value does not prove that a battery is connected. There are no release files, and updates over Wi-Fi are off. Never flash the images of another board. A printable stand is in [`../gehaeuse/lcd-x-stand`](../gehaeuse/lcd-x-stand).
+**Waveshare ESP32-P4-WIFI6-Touch-LCD-10.1** (experimental, contributed by erni4711): JD9365 panel, 800×1280, 32 MB flash. erni4711 runs it on boards with chip revision 1.3 and 3.2 and reports that picture, touch, sound, battery level and the SHT3x sensor work; the maintainer has no such board. Chips with revision v3.x need their own build (`-ChipRevision rev3_x`). The normal desktop is 640×400 at 2x scaling; opt-in native LVGL renders 1280×800 directly into scanout. It builds only with `bauen_flashen.ps1 -Board waveshare-lcd-x` (Cargo feature `waveshare-lcd-x`, `sdkconfig.defaults.lcd-x`, `extra_components_lcd_x.toml`) into its own folder and uses Waveshare's board package for the display. The battery level is estimated from the voltage at GPIO 20 (divider 200 kΩ / 100 kΩ); a plausible value does not prove that a battery is connected. There are no release files, and updates over Wi-Fi are off. Never flash the images of another board. A printable stand is in [`../gehaeuse/lcd-x-stand`](../gehaeuse/lcd-x-stand).
 
 **Room sensor (optional, all boards):** an SHT3x (SHT30/31/35 module) on the I²C pins (GPIO 7 SDA, GPIO 8 SCL, 3.3 V, address 0x44) shows the temperature and humidity of the room in Weather. It is looked for once at start-up; without it nothing runs. Contributed by erni4711.
 
@@ -279,126 +262,25 @@ level is estimated from voltage, not measured by a fuel gauge; verify the
 reading against a multimeter. A plausible voltage alone does not prove that a
 battery is connected.
 
-For the native-resolution LCD-X desktop with the working strip-based renderer,
-set both build-time variables before the LCD-X build:
+### LCD-X rendering profiles
 
-```powershell
-$env:ESP32OS_NATIVE_LCD_X = '1'
-$env:ESP32OS_DIRECT_LCD_X = '1'
-.\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os -NurBauen
-```
+The normal desktop uses tiled composition at 640 x 400 and 2x scaling.
+The default LVGL service renders strips into its kernel window. For fullscreen
+1280 x 800 LVGL rendering directly into leased physical LCD buffers, set
+`LVGL_NATIVE_DIRECT=1` for both firmware and service and use the fixed
+two-framebuffer build above. This FULL-mode path performs no framebuffer seeding
+or full-frame rotation copy; normal desktop composition resumes on exit.
+See the [service guide](../../docs/lvgl-service.md#physical-full-mode-opt-in).
 
-For experimental atomic two-framebuffer drawing, additionally set
-`ESP32OS_ATOMIC_FRAMEBUFFERS=1`. This is not needed for the timing EApp.
-
-The retained-window strip profile first composes a complete landscape image
-in 8-row strips, rotating them into the inactive portrait LCD buffer.
-Presentation selects that registered buffer, waits for two frame-complete
-callbacks to confirm scanout, then uses DMA2D to copy the new front into the
-retired front buffer. The world mutex excludes rendering and benchmark
-submission across submission, confirmation and seeding; interrupts stay enabled.
-Only after DMA completion and destination-cache invalidation can the seeded
-backbuffer be acquired again.
-
-Fern remote control reads the confirmed scanout in 16-row landscape strips.
-At 1280 × 800 its reusable RGB565 strip and worst-case encoded fragment
-reserve about 100 KiB together, rather than full-screen snapshot, encoding
-and previous-image buffers. Per-strip revisions send only regions redrawn
-since the client's last update. A capture holds scanout access only while
-copying a strip, never while writing to the network. The existing browser
-receives one fragmented WebSocket message per update and acknowledges it
-before the next one. If the screen changes during an update, its strips can
-come from different displayed frames; subsequent updates reconcile them.
-Other display modes use bounded strip composition or their existing direct
-snapshot source.
-
-Subsequent frames compose and rotate only strips intersecting dirty rectangles.
-Before checking for dirty regions, the strip compositor advances window
-appearance, closing and highlight animations, just like the standard renderer.
-Without this tick, a completed Glass window can remain invisible until another
-interaction changes the animation state. The host regression is
-`cargo test --manifest-path esp32\kern\Cargo.toml --test native_strip_redraw`.
-Unchanged areas survive through the DMA2D seed; moving the cursor invalidates
-both its old and new areas. Initial frames and full invalidations still compose
-the whole image. Retained window pixels remain allocated: this does not enable
-the separate direct-drawing experiment below. A submission, VSync-confirmation
-or DMA-copy failure restarts before any potentially active buffer is reused.
-
-Both physical LCD buffers are 800 x 1280 portrait RGB565; the logical UI is
-1280 x 800 landscape. The strip rotation still runs on the CPU because the
-pinned DMA2D copy interface cannot rotate. Full-frame seeding uses the same
-DMA2D engine measured by the timing EApp, but semaphore completion rather than
-its 1-ms polling; VSync waiting is additional handoff latency.
-
-**Atomic renderer deployment blocked:** the 2026-12-24 test on `.26` reached
-live frame submission and DMA2D copies, but its captured output remained a
-uniform dark background. Do not deploy this experimental renderer until that
-regression is resolved; passing builds and ownership tests alone do not
-validate its output.
-
-The atomic profile draws kernel/window operations directly into the inactive
-portrait framebuffer using landscape coordinates. It has exactly two physical
-RGB565 framebuffers (4,096,000 pixel bytes total), without per-window backing
-stores, a strip compositor or a shared full-screen kernel application buffer.
-Application-owned buffers, such as LVGL's completed-frame storage, are separate
-and unchanged.
-
-Before presentation, the scoped draw target is withdrawn and existing
-screenshot pins must drain. The world and display-metadata mutexes then
-exclude CPU framebuffer users across cache writeback, driver submission,
-confirmed VSync handoff and DMA2D copying of the new scanout into the old front
-buffer. Cursor-underlay restoration removes the copied cursor from the next
-draw buffer. Only the initialized buffer can be borrowed for drawing again.
-Interrupts remain enabled while waiting/copying. Copy or scanout-completion
-failure blocks further framebuffer access and is reported; there is no silent
-CPU-copy fallback. Buffer roles use ownership/indices, not runtime MMU remapping.
-The separate single-framebuffer experiment and other board profiles are unchanged.
-
-`-BufferlessLcdX` retains the older shared-application-buffer variant on top
-of the same atomic two-framebuffer handoff. This build-only switch enables
-`ESP32OS_NATIVE_LCD_X`, `ESP32OS_DIRECT_LCD_X` and `ESP32OS_BUFFERLOS_LCD_X`,
-and adds a `b` suffix to the output directory so buffered and bufferless
-images remain separate. The legacy `ESP32OS_BUFFERLOS_LCD_X` environment
-flag is also recognized by the script. Requires the LCD-X OS target,
-`-NurBauen`, and no `-Release`.
-When feature suffixes would make the build directory name longer than ten
-characters, the script shortens only the board/revision prefix to satisfy
-ESP-IDF's Windows path limit; the feature suffixes remain intact.
-
-```powershell
-.\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os -BufferlessLcdX -NurBauen
-```
-
-It replaces per-window pixel allocations with one shared application drawing
-buffer and retains two LCD scanout framebuffers. There is no separate
-display backbuffer and no 100-ms copy limit. The next drawing framebuffer is
-seeded during handoff from the confirmed scanout image, preserving inactive windows and dialogs.
-Application drawing is serialized through the shared, row-major pixel buffer;
-only changed, visible parts of the drawing window are blitted into the reserved
-framebuffer. A window taking ownership seeds its visible pixels from that
-framebuffer so inversion and alpha blending keep the existing image. Newly
-exposed background windows may use the same application buffer for redraw.
-Kernel decorations and the cursor compose into the reserved framebuffer.
-Neither scanning, queued nor screenshot-pinned framebuffers are modified.
-At 800 by 1280 RGB565, scanout storage is 4,096,000 bytes and the one application
-pixel buffer is 2,048,000 bytes, totaling 6,144,000 bytes. The latter is reported
-in `window_pixels`, counted once regardless of window count. Other renderer
-configurations are unchanged. This remains an experimental renderer.
-Apps need to redraw their complete visible contents on a redraw event; older
-apps are best-effort and may leave artifacts. Without this flag, the
-native/direct profile draws straight into the inactive framebuffer instead.
-
-For temporary bufferless display diagnostics, set
-`$env:ESP32OS_BUFFERLOS_TRACE = '1'` before the same `-BufferlessLcdX` build.
-Every ten seconds, `[DEBUG-cyan]` reports frame counts and maximum acquire,
-redraw, present, scanout-seeding copy (`seed_copy_max_us`), cache-flush, driver-submission and
-frame-completion-gap times in microseconds. `handoff_gaps` and
-`handoff_gap_min_us/avg_us/max_us` measure intervals between successful software
-framebuffer handoffs, including idle time between submissions. These are not
-physical LCD scanout-switch timestamps. The previous handoff timestamp survives
-each ten-second reporting boundary; zero gaps means no interval was sampled.
-It adds no pixel buffers and does not change buffer ownership.
-Remove the environment variable and rebuild to disable this instrumentation.
+The legacy native-resolution desktop/strip, atomic, bufferless and
+single-framebuffer experiments have been removed. The wrapper and direct Cargo
+builds reject `ESP32OS_NATIVE_LCD_X`, `ESP32OS_DIRECT_LCD_X`,
+`ESP32OS_BUFFERLOS_LCD_X`, `ESP32OS_HATI_SINGLE_FRAME`,
+`ESP32OS_ATOMIC_FRAMEBUFFERS` and `ESP32OS_BUFFERLOS_TRACE` when present,
+including values such as `0`. Unset them rather than disabling them by value.
+The removed `-BufferlessLcdX` and `-HatiSingleFramebuffer` switches are invalid.
+Fixed two-framebuffer allocation, copy benchmarks, screenshots and normal
+desktop/Fern capture remain available.
 
 HATi now runs only as separately installed native apps. The old built-in
 **HATi panel preview**, its launcher/autostart, dedicated HA workers and
@@ -411,8 +293,6 @@ boot autostart regardless of the stored setting; the Autostart setting is
 unavailable in that build and its persisted value is left unchanged.
 
 ```powershell
-$env:ESP32OS_NATIVE_LCD_X = '1'
-$env:ESP32OS_DIRECT_LCD_X = '1'
 .\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os -HatiPreview -HatiLayout12M -NativeApps -HatiEapps -HatiEappsNoAutostart -HatiEappHttps -HatiEappWebSocket -HatiEappStreamHttp -NurBauen
 ```
 
@@ -618,8 +498,6 @@ For example, the LCD-X HATi Eapp firmware can be built with Rust size
 optimization instead of the default speed optimization:
 
 ```powershell
-$env:ESP32OS_NATIVE_LCD_X = '1'
-$env:ESP32OS_DIRECT_LCD_X = '1'
 $env:CARGO_PROFILE_RELEASE_OPT_LEVEL = 's'
 .\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -HatiPreview -HatiLayout12M -NativeApps -HatiEapps -Nur esp32os -NurBauen
 Remove-Item Env:CARGO_PROFILE_RELEASE_OPT_LEVEL
@@ -638,8 +516,6 @@ places Doom and Quake at `0x1000000` and `0x1200000`, and moves the 12 MiB
 To build all three images and the table without accessing a device:
 
 ```powershell
-$env:ESP32OS_NATIVE_LCD_X = '1'
-$env:ESP32OS_DIRECT_LCD_X = '1'
 .\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -HatiPreview -HatiLayout12M -NurBauen
 ```
 

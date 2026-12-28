@@ -650,7 +650,7 @@ unsafe extern "C" fn ipc_request(peer: u32, id: u32, _: u32, data: *const u8, le
         gallery::ENTITY_FETCH_OPEN => {
             let (epoch, entity) = gallery::decode_entity_fetch_open(request).unwrap();
             assert_eq!(epoch, 1);
-            assert_eq!(entity, "camera.garden");
+            assert!(matches!(entity, "camera.garden" | "media_player.room"));
             media.camera_fetches.push(String::from(entity));
             media.offset = 0;
             body.extend_from_slice(&2u32.to_le_bytes());
@@ -2291,6 +2291,7 @@ fn worker_fetches_ha_sources_without_a_window_and_resumes_the_fullscreen_selecti
     let _guard = TEST_LOCK.lock().unwrap();
     for (source, bytes, handoff, fail_eof) in [
         (Source::ImageEntity("camera.garden"), PNG, false, false),
+        (Source::ImageEntity("media_player.room"), PNG, false, false),
         (Source::MediaFolder("media-source://media_source/local"), BASELINE_JPEG, true, false),
         (Source::ImageEntity("camera.garden"), ANIMATED_GIF, false, false),
         (Source::MediaFolder("media-source://media_source/local"), PNG, false, true),

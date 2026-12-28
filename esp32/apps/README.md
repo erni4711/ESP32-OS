@@ -88,10 +88,10 @@ AXI-GDMA and DMA2D measurements, displaying minimum/median/maximum copy,
 post-copy cache and combined times in milliseconds. There is no automatic
 measurement, installation, flashing, or desktop shortcut metadata.
 
-It requires **native/direct LCD-X firmware** exposing optional
+It requires **LCD-X desktop firmware** exposing optional
 capability 21, version 1 (`App::frame_copy_benchmark()`). This is independent of
-the renderer: the working strip-based profile supports fresh measurements,
-without enabling the experimental atomic renderer. Firmware predating this
+the renderer; no retired native/direct/atomic display option is needed.
+Firmware predating this
 capability still needs an update; the app does not substitute stored boot-time
 results. Older or unsupported firmware displays an explicit unavailable
 message. Each synchronous `measure`
@@ -283,7 +283,22 @@ touch input. Opening a session raises the service window above native windows;
 after the last session closes or its client exits, the service removes its
 window and releases its display and LVGL heap. It stays running without covering
 the OS desktop; the next client creates a fresh window. Window-control failures
-are reported.
+are reported. Shared LVGL Service and HATi Admin do not appear as desktop
+shortcuts; their installed apps remain available through storage and their
+normal launch paths.
+
+`LVGL_NATIVE_DIRECT=1` opts the shared service and compatible LCD-X firmware
+into physical FULL-mode rendering. LVGL writes into a PID/generation-bound
+kernel framebuffer lease, with landscape destination mapping and no strip,
+window composition, seeding, or full-frame rotation copy. The final native
+flush waits for conservative scanout confirmation before acknowledgment.
+The default remains unchanged. Build and install the matching firmware/service
+together; see [the physical FULL-mode guide](../../docs/lvgl-service.md#physical-full-mode-opt-in)
+for constraints, diagnostics, and pending hardware acceptance.
+
+Panel queries the shared service's scene dimensions before laying out its
+loading screen and tiles. Install matching Panel/service builds with `SceneSize`
+support; the scaled OS splash window must not determine a native LVGL layout.
 
 All enabled LVGL controls receive local touch-down feedback through a noninteractive
 LVGL top-layer highlight, so decorative tile drawing cannot hide it. Releasing,
@@ -319,8 +334,7 @@ Push-Location esp32\apps\rust
 try {
     cargo build --manifest-path lvgl-service\Cargo.toml --features strip-renderer --release --bin lvgl-service --target riscv32imac-unknown-none-elf --target-dir ..\..\target\lvgl-render-comparison
     if ($LASTEXITCODE -ne 0) { throw 'Strip comparison build failed' }
-    python ..\desktop_icon.py ..\..\target\lvgl-render-comparison\riscv32imac-unknown-none-elf\release\lvgl-service --name 'Shared LVGL Service' --icon ..\..\desktop\daten\hati-icon.png --output ..\..\target\lvgl-render-comparison\lvgl-service.eapp
-    if ($LASTEXITCODE -ne 0) { throw 'Strip comparison packaging failed' }
+    Copy-Item ..\..\target\lvgl-render-comparison\riscv32imac-unknown-none-elf\release\lvgl-service ..\..\target\lvgl-render-comparison\lvgl-service.eapp
 } finally {
     Pop-Location
 }
@@ -815,9 +829,9 @@ user-facing HATi apps receive desktop shortcut metadata.
 Add new output names to its copy list, or use the manual command above. The
 firmware does not need rebuilding for new apps.
 
-HATi Panel can opt into the firmware's experimental single-framebuffer mode;
-on ordinary firmware it continues to use the compositor. See the firmware
-README for build requirements and the tearing trade-off.
+HATi Panel uses the normal compositor or the shared LVGL service's opt-in
+physical FULL mode. Single-framebuffer drawing has been retired; capability
+20 remains reserved for ABI compatibility but is unsupported by current firmware.
 
 ## Write a C app
 
@@ -974,6 +988,13 @@ In experimental HATi eapp mode, the writable HATi Autostart property accepts
 0 or 1 and shares the existing `hati_autostart` setting; other firmware modes
 report it as unsupported. Builds using `-HatiEappsNoAutostart` also report it
 as unsupported and reject attempts to enable it.
+The separate HATi Admin Autostart property also accepts 0 or 1, defaults off,
+and observes the same build-time override. The Admin PIN property reads 0 or 1
+for absence or presence; write 0 to disable or `(digit_count << 27) | value`
+to set 4–8 decimal digits, preserving leading zeroes via the digit count.
+These operations are available to trusted native apps and do not return the
+PIN. The setting stores a versioned random-salt PBKDF2-HMAC-SHA256 verifier,
+not the PIN, and legacy plaintext values migrate on settings load.
 As with the built-in settings UI, a persistence failure is reported but the
 live value may already have changed. This interface does not provide Wi-Fi
 configuration or desktop-ready notifications.
@@ -1050,16 +1071,16 @@ shutdown, request framing and actual device behavior remain unverified. A
 stuck transport may prevent restarting the listener until it exits. This is
 not production-ready; the separately installed HATi Admin app owns its listener.
 
-For the LCD-X native-resolution desktop and the HTTPS opt-in together:
+For LCD-X physical FULL-mode LVGL and the HTTPS opt-in together:
 
 ```powershell
-$env:ESP32OS_NATIVE_LCD_X = '1'
-$env:ESP32OS_DIRECT_LCD_X = '1'
-.\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os -HatiPreview -HatiLayout12M -NativeApps -HatiEapps -HatiEappHttps -NurBauen
+$env:LVGL_NATIVE_DIRECT = '1'
+.\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os -HatiPreview -HatiLayout12M -NativeApps -HatiEapps -HatiEappHttps -FixedFramebuffers -NurBauen
 ```
 
 These are build-time settings; installing the image requires a separate
-firmware update. The 1280×800 desktop and direct output remain experimental.
+firmware update. Build the shared LVGL service with the same environment setting;
+the normal desktop remains 640 x 400 at 2x scaling.
 
 For the HATi Services live Home Assistant connection, additionally opt in
 with `-HatiEappWebSocket`. With both HTTPS and WebSocket options, revision 1.3
@@ -1309,8 +1330,18 @@ Media shows track metadata and volume, retaining its layout when
 unavailable. Its volume slider follows held pointer moves, updating the fill,
 knob and percentage together. Release sends one `media_player.volume_set`
 command; unavailable or changed live volume cancels submission. Live state
-restores the displayed volume after release. Transport shapes remain decorative.
-Unknown volume displays `--%`. WLED shows brightness
+restores the displayed volume after release. Previous, play/pause, next and the
+speaker mute control send Home Assistant media-player commands on release.
+Mute requires the live `is_volume_muted` state; unknown state is reported rather
+than guessed. Tapping the rest of the tile opens a media controls screen with
+the same controls. Command failures are shown and logged; displayed state
+continues to follow Home Assistant. Both the tile and controls screen show
+album art from the player's `entity_picture` using the bounded Gallery worker;
+it refreshes every 10 seconds, and a failed fetch clears the old art. This
+requires HATi Gallery and HATi Services with `experimental-gallery` enabled.
+The controls screen does not yet include a seek control. Install and restart both HATi Panel and HATi Services
+when updating these controls, because the new commands require the updated
+Services command decoder. Unknown volume displays `--%`. WLED shows brightness
 and its preset. Cover
 tiles subscribe to both current and legacy entity fields. Energy tiles request
 today's statistics through the shared Services cycle, serialize visible targets,
@@ -2120,35 +2151,11 @@ reserve, rather than a private heap's remaining capacity.
 Existing kernel and built-in program-pool reservations still reduce the
 shared PSRAM available to native apps; this option does not resize them.
 
-### LCD-X bufferless drawing
-
-The shared-heap option does not itself change rendering. Add
-`-BufferlessLcdX` to an experimental LCD-X OS build to share one application
-pixel buffer instead of allocating an RGB565 pixel buffer for every window.
-The switch is build-only and not available with `-Release`. It uses the
-direct-display compositor, not the strip compositor.
-
-For the HATi/shared-heap configuration:
-
-```powershell
-.\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os -HatiPreview -HatiLayout12M -NativeApps -NativeGlobalHeap -BufferlessLcdX -HatiEapps -HatiEappHttps -HatiEappWebSocket -HatiEappStreamHttp -NurBauen
-```
-
-Streaming HTTP is enabled here for Gallery media requests; it is independent
-of bufferless drawing. The output is `C:\h1nehwsgb` (overlong build paths use
-a short board/revision prefix to stay within ESP-IDF's Windows limit).
-A 1280x800 window no longer needs its own 2,048,000-byte pixel allocation.
-Three panel scanout buffers (6,144,000 bytes) and one shared application pixel
-buffer (2,048,000 bytes) total 8,192,000 bytes. There is no separate display
-backbuffer or 100-ms copy limit. Only one window draws through the application
-buffer at a time; changed visible regions are blitted into a free framebuffer,
-seeded from the last coherent composed image. Inactive windows remain visible;
-exposed background windows also reuse the single buffer for redraw. Kernel
-decorations and the cursor compose directly into the reserved framebuffer.
-Scanning, queued and screenshot-pinned buffers remain read-only. Apps must
-honor redraw events; no native ABI or app rebuild is required. The boot log must say
-`Experimental LCD-X bufferless renderer enabled`; strip output alone does
-not confirm bufferless operation.
+The shared-heap option does not itself change rendering. The legacy LCD-X
+bufferless/atomic/single-framebuffer variants are no longer available.
+Normal window composition and the shared service's
+[physical FULL mode](../../docs/lvgl-service.md#physical-full-mode-opt-in)
+are independent of shared-heap allocation.
 
 ## Executable contract
 

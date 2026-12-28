@@ -31,6 +31,11 @@ unsafe extern "C" {
         output: *mut *mut NativeContext,
     ) -> i32;
     fn esp32os_lvgl_destroy(context: *mut NativeContext);
+    fn esp32os_lvgl_dimensions(context: *const NativeContext) -> u32;
+    fn esp32os_lvgl_create_native(
+        api: *const esp32os_app::raw::Api, title: *const u8, title_len: u32,
+        output: *mut *mut NativeContext,
+    ) -> i32;
     fn esp32os_lvgl_run_once(context: *mut NativeContext, max_wait_ms: u32, output: *mut Event) -> i32;
     fn esp32os_lvgl_set_redraw_timeout(context: *mut NativeContext, timeout_ms: u32) -> i32;
     fn esp32os_lvgl_screen_create(context: *mut NativeContext, output: *mut *mut c_void) -> i32;
@@ -179,6 +184,11 @@ pub struct Lvgl<'app> {
 }
 
 impl<'app> Lvgl<'app> {
+    pub fn dimensions(&self) -> (u16, u16) {
+        let packed = unsafe { esp32os_lvgl_dimensions(self.context.as_ptr()) };
+        ((packed >> 16) as u16, packed as u16)
+    }
+
     pub fn set_redraw_timeout(&self, timeout_ms: u32) -> Result<()> {
         status(unsafe { esp32os_lvgl_set_redraw_timeout(self.context.as_ptr(), timeout_ms) })
     }
@@ -195,6 +205,14 @@ impl<'app> Lvgl<'app> {
         let mut context = core::ptr::null_mut();
         status(unsafe {
             esp32os_lvgl_create_direct(app.raw_api(), title.as_ptr(), text_length(title)?, buffer_lines, &mut context)
+        })?;
+        Ok(Self { context: NonNull::new(context).ok_or(Error::INVALID)?, _app: PhantomData })
+    }
+
+    pub fn new_native(app: &'app App<'_>, title: &str) -> Result<Self> {
+        let mut context = core::ptr::null_mut();
+        status(unsafe {
+            esp32os_lvgl_create_native(app.raw_api(), title.as_ptr(), text_length(title)?, &mut context)
         })?;
         Ok(Self { context: NonNull::new(context).ok_or(Error::INVALID)?, _app: PhantomData })
     }

@@ -13,3 +13,4 @@ gallery-png = ["dep:miniz_oxide"]
 serde_json = { version = "1", default-features = false, features = ["alloc", "arbitrary_precision"] }
 zmij = "1"
 miniz_oxide = { version = "0.8", default-features = false, optional = true }
+sha2 = { version = "0.10", default-features = false }

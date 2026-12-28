@@ -45,6 +45,12 @@ fn discovers_both_media_refreshes_and_opens_launcher() {
     assert_eq!((&shortcuts[1].path[..], &shortcuts[1].title[..]), ("/sd0/1/ESP32-OS/apps/Counter.EAPP", "SD counter"));
     assert_eq!((shortcuts[0].icon.w, shortcuts[0].icon.h), (48, 48));
     assert!(shortcuts[0].icon.px.iter().any(|pixel| *pixel >> 24 != 0));
+    std::fs::write(internal.join("hati-admin.eapp"), with_desktop_icon("HATi Admin", icon)).unwrap();
+    std::fs::write(sd.join("LVGL-SERVICE.EAPP"), with_desktop_icon("Shared LVGL Service", icon)).unwrap();
+    assert_eq!(desktop::apps::discover().unwrap().len(), 4, "apps remain available through storage");
+    assert_eq!(desktop::apps::desktop_apps().unwrap().len(), 2, "service shortcuts stay hidden even with old metadata");
+    std::fs::remove_file(internal.join("hati-admin.eapp")).unwrap();
+    std::fs::remove_file(sd.join("LVGL-SERVICE.EAPP")).unwrap();
     let mut invalid = with_desktop_icon("broken", icon);
     let end = invalid.len();
     invalid[end - 4..].copy_from_slice(&u32::MAX.to_le_bytes());

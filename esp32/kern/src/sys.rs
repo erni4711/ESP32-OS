@@ -94,6 +94,11 @@ impl DirektAufnahme {
 }
 
 fn direkt_aufnahme() -> Result<Option<DirektAufnahme>, String> {
+    if let Some((info, bild)) = crate::native_scanout::snapshot_frame()? {
+        return Ok(Some(DirektAufnahme {
+            breite: info.width as usize, hoehe: info.height as usize, bild,
+        }));
+    }
     let (aktiv, w, h) = kern_abschnitt(|| fenster::mit_welt(|welt| (welt.direkt_redraw_aktiv, welt.w, welt.h)));
     if !aktiv { return Ok(None); }
     let breite = usize::try_from(w).map_err(|_| "invalid direct screen width".to_string())?;
@@ -401,7 +406,8 @@ fn fenster_setzen(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>, m
     if (5..=15).contains(&stil) {
         return;
     }
-    let gepuffert = mit_faden(|w, _| !w.direkt_redraw_aktiv && w.direkt_ziel.is_none()).unwrap_or(false);
+    let metadata_only = crate::native_scanout::owns_current();
+    let gepuffert = !metadata_only && mit_faden(|w, _| !w.direkt_redraw_aktiv && w.direkt_ziel.is_none()).unwrap_or(false);
     let (mut tausch, mut fertig) = if gepuffert && bild.is_none() {
         crate::ablegen::eigenes_holen(false);
         kern_abschnitt(|| {
@@ -473,7 +479,7 @@ fn fenster_setzen(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>, m
             let fh = fh.max(1);
             let buf = if let Some(p) = bild.take() {
                 p
-            } else if ziel.is_some() {
+            } else if ziel.is_some() || metadata_only {
                 Puffer::neu(0, 0, 0)
             } else if let Some((buf, v)) = crate::vorrat::fuer_neues((fw, fh)) {
                 fertig = Some(v);
@@ -538,8 +544,10 @@ fn fenster_setzen(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>, m
                 w.einreihen(s);
             } else {
                 let _ = w.aktivieren_mit(s, false);
-                w.einblenden_beginnen(s, crate::zeit::nanos());
-                leer_zeigen = w.startbild_kommt(s);
+                if !metadata_only {
+                    w.einblenden_beginnen(s, crate::zeit::nanos());
+                    leer_zeigen = w.startbild_kommt(s);
+                }
             }
         } else if let Some(puffer) = tausch.take() {
             w.abgang_tauschen(s, puffer);
@@ -568,7 +576,7 @@ fn fenster_setzen(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>, m
             titel_neu = f.titel != t;
             (f.titel, f.titel_zuletzt) = (t.into(), t.into());
         }
-        let leer = if ziel.is_none() && !f.abgelegt() {
+        let leer = if ziel.is_none() && !metadata_only && !f.abgelegt() {
             let mut p = f.bild();
             let mut leer = None;
             if !fertig.is_some_and(|v| v.beenden(f, &mut p, &skin, aktiv, titel_farbe, &mut leer)) {
@@ -579,7 +587,7 @@ fn fenster_setzen(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>, m
         } else {
             None
         };
-        f.grund_frisch = ziel.is_none() && !f.abgelegt() && matches!(stil, 3 | 4) && f.flags & 4 == 0
+        f.grund_frisch = ziel.is_none() && !metadata_only && !f.abgelegt() && matches!(stil, 3 | 4) && f.flags & 4 == 0
             && f.h >= 26 && (grund == crate::thema::Grundart::Grund || crate::thema::oldschool());
         pinsel::grund_gilt(f.grund_frisch);
         f.knoepfe.retain(|k| !k.system);
@@ -602,7 +610,7 @@ fn fenster_setzen(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>, m
             }
             w.markiere_fenster(s);
         }
-        w.rahmen_nachholen(s);
+        if !metadata_only { w.rahmen_nachholen(s); }
         if titel_neu {
             w.liste_geaendert();
         }
@@ -3508,25 +3516,27 @@ pub fn foto_in(ziel: &mut Puffer) -> bool {
 }
 
 /// Compose one consistent snapshot into preallocated screen-width strips.
+/// Strip sizes are logical; direct scanout is copied in device pixels.
 /// Pending dirty regions are left untouched.
 pub fn foto_streifen(streifen: &mut [Puffer]) -> bool {
     match direkt_aufnahme() {
         Ok(Some(aufnahme)) => {
             let mut y = 0usize;
             for bild in streifen.iter() {
-                if bild.w != aufnahme.breite || bild.h == 0
-                    || bild.w.checked_mul(bild.h) != Some(bild.px.len())
+                if bild.gw() != aufnahme.breite || bild.h == 0
+                    || bild.mass.anzahl(bild.w, bild.h) != Some(bild.px.len())
                 {
                     return false;
                 }
-                let Some(neu) = y.checked_add(bild.h) else { return false };
+                let Some(neu) = y.checked_add(bild.gh()) else { return false };
                 y = neu;
             }
             if y != aufnahme.hoehe { return false; }
             y = 0;
             for bild in streifen {
-                aufnahme.kopiere(&mut bild.px, y, bild.h);
-                y += bild.h;
+                let hoehe = bild.gh();
+                aufnahme.kopiere(&mut bild.px, y, hoehe);
+                y += hoehe;
             }
             return true;
         }
@@ -3546,7 +3556,7 @@ pub fn foto_streifen(streifen: &mut [Puffer]) -> bool {
             let mut hoehe = 0usize;
             for bild in streifen.iter() {
                 if bild.w != w.w as usize || bild.h == 0
-                    || bild.w.checked_mul(bild.h) != Some(bild.px.len())
+                    || bild.mass.anzahl(bild.w, bild.h) != Some(bild.px.len())
                 {
                     return false;
                 }
@@ -3571,6 +3581,7 @@ pub fn foto_streifen(streifen: &mut [Puffer]) -> bool {
 /// Compose one consistent snapshot through a reusable strip. The callback
 /// runs under the world lock in buffered mode and must not call kernel
 /// functions or block in that mode. Direct mode uses a pinned frame instead.
+/// Strip sizes and `erwartete_hoehe` are logical, with scaled pixel storage.
 pub fn foto_streifen_mit<E>(
     streifen: &mut Puffer,
     erwartete_hoehe: usize,
@@ -3578,16 +3589,19 @@ pub fn foto_streifen_mit<E>(
 ) -> Result<bool, E> {
     match direkt_aufnahme() {
         Ok(Some(aufnahme)) => {
-            if streifen.w != aufnahme.breite || erwartete_hoehe != aufnahme.hoehe
-                || streifen.h == 0 || streifen.h > aufnahme.hoehe
-                || streifen.w.checked_mul(streifen.h) != Some(streifen.px.len())
+            if streifen.gw() != aufnahme.breite
+                || streifen.mass.anzahl(streifen.w, erwartete_hoehe) != Some(aufnahme.breite * aufnahme.hoehe)
+                || streifen.h == 0 || streifen.h > erwartete_hoehe
+                || streifen.mass.anzahl(streifen.w, streifen.h) != Some(streifen.px.len())
             {
                 return Ok(false);
             }
             let hoehe = streifen.h;
-            for y in (0..aufnahme.hoehe).step_by(hoehe) {
-                streifen.h = hoehe.min(aufnahme.hoehe - y);
-                aufnahme.kopiere(&mut streifen.px, y, streifen.h);
+            for y in (0..erwartete_hoehe).step_by(hoehe) {
+                streifen.h = hoehe.min(erwartete_hoehe - y);
+                let start_y = streifen.mass.kante(y as i32) as usize;
+                let zeilen = streifen.gh();
+                aufnahme.kopiere(&mut streifen.px, start_y, zeilen);
                 let result = ausgabe(streifen);
                 streifen.h = hoehe;
                 result?;
@@ -3609,7 +3623,7 @@ pub fn foto_streifen_mit<E>(
             }
             if streifen.w != w.w as usize || erwartete_hoehe != w.h as usize
                 || streifen.h == 0 || streifen.h > w.h as usize
-                || streifen.w.checked_mul(streifen.h) != Some(streifen.px.len())
+                || streifen.mass.anzahl(streifen.w, streifen.h) != Some(streifen.px.len())
             {
                 return Ok(false);
             }

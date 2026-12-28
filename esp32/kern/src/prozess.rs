@@ -1679,6 +1679,7 @@ pub fn aufraeumen() {
             // Offene Sockets des Programms schließen (W9)
             crate::netz::prozess_ende(p.pid);
             crate::native_ipc::process_end(p.pid);
+            crate::native_scanout::process_end(p.pid);
             crate::native_font_cache::process_end(p.pid);
             crate::native_image_buffer::process_end(p.pid);
             crate::native_storage::process_end(p.pid);

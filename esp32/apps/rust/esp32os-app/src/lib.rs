@@ -3,6 +3,8 @@
 
 mod allocator;
 pub mod raw;
+mod scanout;
+pub use scanout::{Scanout, ScanoutFrame};
 #[cfg(feature = "allocation-stats")]
 pub use allocator::AllocationStats;
 pub use allocator::AppAllocator;
@@ -227,7 +229,7 @@ impl<'a> App<'a> {
         Ok(())
     }
 
-    /// Opt this window into experimental single-framebuffer drawing.
+    /// Compatibility with old firmware; current firmware returns `UNSUPPORTED`.
     pub fn single_framebuffer(&self) -> Result<()> {
         let api: &raw::SingleFramebufferV1 = interface(self.api, CAP_SINGLE_FRAMEBUFFER, 1)?;
         checked(unsafe { (api.enable)() }).map(|_| ())
@@ -1003,6 +1005,8 @@ pub enum DeviceProperty {
     PsramTotalKib = 12,
     Reboot = 13,
     HatiAutostart = 14,
+    HatiAdminAutostart = 15,
+    HatiAdminPin = 16,
 }
 
 pub struct Device<'a> {
@@ -2114,9 +2118,8 @@ mod tests {
     }
     unsafe extern "C" fn unused_font_free(_: *mut c_void) {}
 
-    #[test]
-    fn public_stream_uses_version_four_without_a_token() {
-        let extension = raw::DiscoveryExtension {
+    fn test_api(get_interface: unsafe extern "C" fn(u32, u32, *mut *const c_void) -> i32) -> raw::DiscoveryExtension {
+        raw::DiscoveryExtension {
             font: raw::FontExtension {
                 base: raw::Api {
                     abi_version: ABI_VERSION,
@@ -2137,8 +2140,106 @@ mod tests {
                 font_draw: unused_font_draw,
                 font_free: unused_font_free,
             },
-            get_interface: public_interface,
-        };
+            get_interface,
+        }
+    }
+
+    static SCANOUT_ADDRESS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    static SCANOUT_MODE: AtomicU32 = AtomicU32::new(0);
+    static SCANOUT_QUERIES: AtomicU32 = AtomicU32::new(0);
+    static SCANOUT_ENTERS: AtomicU32 = AtomicU32::new(0);
+    static SCANOUT_PRESENTS: AtomicU32 = AtomicU32::new(0);
+    static SCANOUT_CANCELS: AtomicU32 = AtomicU32::new(0);
+    static SCANOUT_LEAVES: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "C" fn scanout_query(output: *mut raw::ScanoutInfo) -> i32 {
+        let query = SCANOUT_QUERIES.fetch_add(1, Ordering::SeqCst);
+        let mode = SCANOUT_MODE.load(Ordering::SeqCst);
+        unsafe { output.write(raw::ScanoutInfo {
+            width: 3, height: 2, physical_width: 2, physical_height: 3,
+            stride: if mode == 4 && query == 1 { 6 } else { 4 }, bytes: 12,
+            alignment: 2, buffers: if mode == 1 { 1 } else { 2 }, format: 1, orientation: 1,
+        }) };
+        0
+    }
+    unsafe extern "C" fn scanout_enter() -> i32 {
+        SCANOUT_ENTERS.fetch_add(1, Ordering::SeqCst);
+        0
+    }
+    unsafe extern "C" fn scanout_acquire(output: *mut raw::ScanoutLease) -> i32 {
+        unsafe { output.write(raw::ScanoutLease {
+            address: if SCANOUT_MODE.load(Ordering::SeqCst) == 2 { 3 } else { SCANOUT_ADDRESS.load(Ordering::SeqCst) },
+            id: 7, generation: 3,
+        }) };
+        0
+    }
+    unsafe extern "C" fn scanout_present(id: u32, generation: u32, metrics: *mut raw::ScanoutMetrics) -> i32 {
+        assert_eq!((id, generation), (7, 3));
+        SCANOUT_PRESENTS.fetch_add(1, Ordering::SeqCst);
+        unsafe { metrics.write(raw::ScanoutMetrics { cache_us: 11, submit_us: 17, confirmed_us: 23 }) };
+        if SCANOUT_MODE.load(Ordering::SeqCst) == 3 { -38 } else { 0 }
+    }
+    unsafe extern "C" fn scanout_cancel(id: u32, generation: u32) -> i32 {
+        assert_eq!((id, generation), (7, 3));
+        SCANOUT_CANCELS.fetch_add(1, Ordering::SeqCst);
+        0
+    }
+    unsafe extern "C" fn scanout_leave() -> i32 {
+        SCANOUT_LEAVES.fetch_add(1, Ordering::SeqCst);
+        0
+    }
+    static SCANOUT: raw::ScanoutV1 = raw::ScanoutV1 {
+        version: 1, struct_size: core::mem::size_of::<raw::ScanoutV1>() as u32,
+        query: scanout_query, enter: scanout_enter, acquire: scanout_acquire,
+        present: scanout_present, cancel: scanout_cancel, leave: scanout_leave, pointer: unused_event_pointer,
+    };
+    unsafe extern "C" fn unused_event_pointer(_: *mut raw::Event) -> i32 { 0 }
+    unsafe extern "C" fn scanout_interface(id: u32, version: u32, output: *mut *const c_void) -> i32 {
+        if (id, version) != (22, 1) { return -34; }
+        unsafe { output.write(core::ptr::from_ref(&SCANOUT).cast()) };
+        0
+    }
+
+    #[test]
+    fn scanout_guards_submit_cancel_validate_and_leave_without_freeing_pixels() {
+        let extension = test_api(scanout_interface);
+        let app = App { api: &extension.font.base };
+        let mut pixels = [0u16; 6];
+        SCANOUT_ADDRESS.store(pixels.as_mut_ptr() as usize, Ordering::SeqCst);
+        SCANOUT_MODE.store(1, Ordering::SeqCst);
+        assert_eq!(app.enter_scanout().err(), Some(Error::INVALID));
+        assert_eq!(SCANOUT_ENTERS.load(Ordering::SeqCst), 0);
+        SCANOUT_MODE.store(0, Ordering::SeqCst);
+        let mut display = app.enter_scanout().unwrap();
+        let mut frame = display.acquire().unwrap();
+        frame.pixels()[5] = 0x07e0;
+        assert_eq!(frame.present().unwrap(),
+            raw::ScanoutMetrics { cache_us: 11, submit_us: 17, confirmed_us: 23 });
+        drop(display.acquire().unwrap());
+        display.acquire().unwrap().cancel().unwrap();
+        SCANOUT_MODE.store(2, Ordering::SeqCst);
+        assert_eq!(display.acquire().err(), Some(Error::INVALID));
+        display.leave().unwrap();
+        assert_eq!(pixels[5], 0x07e0);
+        assert_eq!(SCANOUT_PRESENTS.load(Ordering::SeqCst), 1);
+        assert_eq!(SCANOUT_CANCELS.load(Ordering::SeqCst), 3);
+        assert_eq!(SCANOUT_LEAVES.load(Ordering::SeqCst), 1);
+        SCANOUT_MODE.store(3, Ordering::SeqCst);
+        {
+            let mut display = app.enter_scanout().unwrap();
+            assert_eq!(display.acquire().unwrap().present(), Err(Error::TIMEOUT));
+        }
+        assert_eq!(SCANOUT_CANCELS.load(Ordering::SeqCst), 4);
+        assert_eq!(SCANOUT_LEAVES.load(Ordering::SeqCst), 2);
+        SCANOUT_QUERIES.store(0, Ordering::SeqCst);
+        SCANOUT_MODE.store(4, Ordering::SeqCst);
+        assert_eq!(app.enter_scanout().err(), Some(Error::INVALID));
+        assert_eq!(SCANOUT_LEAVES.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn public_stream_uses_version_four_without_a_token() {
+        let extension = test_api(public_interface);
         let app = App { api: &extension.font.base };
         let stream = app.streaming_public_get("https://media.test/image", b"ca", true, 10_000, 500).unwrap();
         assert_eq!(stream.handle, 5);

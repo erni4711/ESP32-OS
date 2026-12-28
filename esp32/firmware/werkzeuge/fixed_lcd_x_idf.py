@@ -9,7 +9,7 @@ import tempfile
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("idf", type=Path)
 parser.add_argument("destination", type=Path)
-parser.add_argument("--buffers", type=int, choices=(1, 2), default=2)
+parser.add_argument("--buffers", type=int, choices=(2,), default=2)
 args = parser.parse_args()
 idf = args.idf
 requested = args.destination
@@ -30,9 +30,7 @@ def layout(text):
     }
     for token, value in values.items():
         text = text.replace(token, f"0x{value:08x}")
-    return text.replace("@BUFFERS@", str(args.buffers)).replace(
-        "@BUFFER_LABEL@", "one" if args.buffers == 1 else "two"
-    )
+    return text.replace("@BUFFERS@", str(args.buffers)).replace("@BUFFER_LABEL@", "two")
 
 
 temporary = tempfile.TemporaryDirectory(prefix="lcd-x-idf-") if requested.exists() else None

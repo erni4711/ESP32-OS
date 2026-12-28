@@ -12,7 +12,6 @@ try {
         'hati-desktop' = 'HATi Panel'
         'hati-gallery' = 'HATi Gallery'
         'hati-camera' = 'HATi Camera'
-        'hati-admin' = 'HATi Admin'
     }
     # Conservative profiles for small clients; retain the existing stack default.
     $memory = @{
@@ -48,10 +47,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Shared LVGL service build failed' }
         $image = Join-Path $targetDir 'lvgl-service.eapp'
         $inputImage = Join-Path $targetDir 'riscv32imac-unknown-none-elf\release\lvgl-service'
-        $temporary = "$image.new"
-        python $packer $inputImage --name 'Shared LVGL Service' --icon $icon --output $temporary
-        if ($LASTEXITCODE -ne 0) { throw 'Shared LVGL service packaging failed' }
-        Move-Item -LiteralPath $temporary -Destination $image -Force
+        Copy-Item -LiteralPath $inputImage -Destination $image -Force
         Write-Output "Shared LVGL service: $image"
 
         cargo build --manifest-path (Join-Path $PSScriptRoot 'lvgl-remote\Cargo.toml') --release --example lvgl-demo --target riscv32imac-unknown-none-elf --target-dir $targetDir

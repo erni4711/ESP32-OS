@@ -26,6 +26,7 @@ mod native_font_cache;
 mod native_image_buffer;
 pub mod native_jpeg;
 pub mod native_frame_copy;
+pub mod native_scanout;
 pub mod bewegung;
 pub mod bildtakt;
 pub mod blaettern;

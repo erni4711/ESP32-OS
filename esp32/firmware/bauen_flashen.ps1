@@ -18,8 +18,6 @@
 #   powershell -File esp32\firmware\bauen_flashen.ps1 -NurBauen       # nichts aufspielen
 #   powershell -File esp32\firmware\bauen_flashen.ps1 -NativeApps -Nur esp32os -NurBauen
 #     Native Apps nur aus vertrauenswuerdiger Quelle; PSRAM-Heap wird ausfuehrbar.
-#   powershell -File esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os -BufferlessLcdX -NurBauen
-#     Direkt in Display-Backbuffer zeichnen, ohne Pixelpuffer pro Fenster.
 #   powershell -File esp32\firmware\bauen_flashen.ps1 -Monitor 60     # 60 s Log mitschreiben
 #   powershell -File esp32\firmware\bauen_flashen.ps1 -Anhalten       # danach nicht starten
 #   powershell -File esp32\firmware\bauen_flashen.ps1 -Daten abbild.bin # FAT-Abbild „daten“ aufspielen
@@ -62,6 +60,7 @@
 # espflash --locked, LLVM, Python 3 mit Pillow und Git für Windows (sein Perl
 # brauchen die Quellen des Browsers). Einzeln steht es in der README im
 # Abschnitt „Building“.
+[CmdletBinding()]
 param(
     [ValidateSet('pudding-p4', 'hwtest', 'panelmess')][string]$Bin = 'pudding-p4',
     # Board (PR #3): waveshare (ESP32-P4-WIFI6-Touch-LCD-5, 32 MB) oder
@@ -79,10 +78,6 @@ param(
     [switch]$NativeApps,
     # Native Apps ohne feste Prozess-Heap-Quote; gemeinsamer PSRAM-Heap.
     [switch]$NativeGlobalHeap,
-    # Experimenteller LCD-X-Direktzeichner ohne Fenster-Pixelpuffer; nur bauen.
-    [switch]$BufferlessLcdX,
-    # Experimenteller HATi-Zeichner auf dem angezeigten LCD-X-Bildspeicher.
-    [switch]$HatiSingleFramebuffer,
     # Experimentelle feste LCD-X-Bildspeicher am Ende des PSRAM; nur bauen.
     [switch]$FixedFramebuffers,
     # Experimentelle 12-MiB-Datenpartition: ausschließlich bauen, nie flashen.
@@ -109,35 +104,30 @@ param(
 $danach = @()
 if ($Anhalten) { $danach = @('--after', 'no-reset') }
 $ErrorActionPreference = 'Stop'
+foreach ($removed in @('ESP32OS_NATIVE_LCD_X', 'ESP32OS_DIRECT_LCD_X', 'ESP32OS_BUFFERLOS_LCD_X',
+    'ESP32OS_HATI_SINGLE_FRAME', 'ESP32OS_ATOMIC_FRAMEBUFFERS', 'ESP32OS_BUFFERLOS_TRACE')) {
+    if (Test-Path "Env:$removed") {
+        throw "$removed has been removed; unset it and use LVGL_NATIVE_DIRECT=1 for native LVGL scanout"
+    }
+}
+if ($env:LVGL_NATIVE_DIRECT -and $env:LVGL_NATIVE_DIRECT -notin @('0', '1')) {
+    throw 'LVGL_NATIVE_DIRECT must be 0, 1, or unset'
+}
+if ($env:LVGL_NATIVE_DIRECT -eq '1' -and
+    ($Board -ne 'waveshare-lcd-x' -or $Bin -ne 'pudding-p4' -or $Nur -notin @('esp32os', 'factory') -or
+     -not $NurBauen -or -not $NativeApps -or -not $HatiEapps -or
+     $Release)) {
+    throw 'LVGL_NATIVE_DIRECT requires a build-only native HATi LCD-X OS with two buffers'
+}
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if ($ChipRevision -eq 'rev3_x' -and $Board -eq 'guition') { throw 'ChipRevision rev3_x gibt es nur für waveshare und waveshare-lcd-x' }
 
 if ((Test-Path Env:ESP32OS_FRAME_COPY_BENCH) -and
     ($Board -ne 'waveshare-lcd-x' -or $Bin -ne 'pudding-p4' -or
-     $Nur -notin @('esp32os', 'factory') -or -not $NurBauen -or $Release -or $HatiSingleFramebuffer)) {
+     $Nur -notin @('esp32os', 'factory') -or -not $NurBauen -or $Release)) {
     throw 'ESP32OS_FRAME_COPY_BENCH requires a two-framebuffer LCD-X OS build with -NurBauen and without -Release'
 }
 
-if (Test-Path Env:ESP32OS_BUFFERLOS_LCD_X) { $BufferlessLcdX = $true }
-if ($BufferlessLcdX -and ($Board -ne 'waveshare-lcd-x' -or $Bin -ne 'pudding-p4' -or $Nur -notin @('esp32os', 'factory') -or -not $NurBauen -or $Release)) {
-    throw 'BufferlessLcdX requires -Board waveshare-lcd-x -Nur esp32os (or factory) -NurBauen without -Release'
-}
-if ($BufferlessLcdX) {
-    $env:ESP32OS_NATIVE_LCD_X = '1'
-    $env:ESP32OS_DIRECT_LCD_X = '1'
-    $env:ESP32OS_BUFFERLOS_LCD_X = '1'
-}
-if (Test-Path Env:ESP32OS_HATI_SINGLE_FRAME) {
-    throw 'Set -HatiSingleFramebuffer instead of ESP32OS_HATI_SINGLE_FRAME'
-}
-if ($HatiSingleFramebuffer -and ($BufferlessLcdX -or -not $HatiEapps -or -not $FixedFramebuffers -or $Board -ne 'waveshare-lcd-x' -or -not $NurBauen -or $Release)) {
-    throw 'HatiSingleFramebuffer requires -HatiEapps -FixedFramebuffers -Board waveshare-lcd-x -NurBauen without -BufferlessLcdX or -Release'
-}
-if ($HatiSingleFramebuffer) {
-    $env:ESP32OS_NATIVE_LCD_X = '1'
-    $env:ESP32OS_DIRECT_LCD_X = '1'
-    $env:ESP32OS_HATI_SINGLE_FRAME = '1'
-}
 if (Test-Path Env:ESP32OS_FIXED_FRAMEBUFFER) {
     throw 'Set -FixedFramebuffers instead of ESP32OS_FIXED_FRAMEBUFFER'
 }
@@ -281,8 +271,6 @@ if ($HatiEappHttps) { $eo += 'h' }
 if ($HatiEappWebSocket) { $eo += 'w' }
 if ($HatiEappStreamHttp) { $eo += 's' }
 if ($NativeGlobalHeap) { $eo += 'g' }
-if ($BufferlessLcdX) { $eo += 'b' }
-if ($HatiSingleFramebuffer) { $eo += '1' }
 if ($FixedFramebuffers) { $eo += 'f' }
 # ESP-IDF erlaubt unter Windows maximal zehn Zeichen im Build-Ordnernamen.
 if ((Split-Path $eo -Leaf).Length -gt 10) {
@@ -321,22 +309,14 @@ if ($NativeApps) {
     $env:ESP_IDF_SDKCONFIG_DEFAULTS += ";$bauFirmware\sdkconfig.defaults.native_apps"
     Write-Warning 'NativeApps enables execution from PSRAM heap; run trusted apps only'
 }
-if ($HatiSingleFramebuffer) {
-    $env:ESP_IDF_SDKCONFIG_DEFAULTS += ";$bauFirmware\sdkconfig.defaults.hati_single_fb"
-}
 if ($Board -eq 'waveshare-lcd-x') {
     $env:ESP_IDF_SYS_EXTRA_COMPONENTS_FILE = "$bauFirmware\extra_components_lcd_x.toml"
     if ($FixedFramebuffers) {
         $env:IDF_PATH = Join-Path $env:USERPROFILE '.espressif\esp-idf\v5.5.5'
-        $fbCount = if ($HatiSingleFramebuffer) { 1 } else { 2 }
         $fbOverrides = "$eo\fixed"
-        python (Join-Path $PSScriptRoot 'werkzeuge\fixed_lcd_x_idf.py') $env:IDF_PATH $fbOverrides --buffers $fbCount
+        python (Join-Path $PSScriptRoot 'werkzeuge\fixed_lcd_x_idf.py') $env:IDF_PATH $fbOverrides
         if ($LASTEXITCODE -ne 0) { throw 'Fixed framebuffer ESP-IDF override preparation failed' }
-        $env:ESP_IDF_SYS_EXTRA_COMPONENTS_FILE = if ($HatiSingleFramebuffer) {
-            "$bauFirmware\extra_components_lcd_x_single_fb.toml"
-        } else {
-            "$bauFirmware\extra_components_lcd_x_fixed_fb.toml"
-        }
+        $env:ESP_IDF_SYS_EXTRA_COMPONENTS_FILE = "$bauFirmware\extra_components_lcd_x_fixed_fb.toml"
         $env:ESP32OS_FIXED_FRAMEBUFFER = '1'
         $env:ESP32OS_PSRAM_ADDRESSES = '1'
     }
@@ -347,7 +327,7 @@ if ($isoliert) {
     New-Item -ItemType Directory -Force $eo | Out-Null
     $components = (Get-Content -Raw $env:ESP_IDF_SYS_EXTRA_COMPONENTS_FILE).Replace('O:', $bauRepo)
     if ($FixedFramebuffers) {
-        $components = $components.Replace('C:\p4fx1c', $fbOverrides).Replace('C:\p4fxc', $fbOverrides)
+        $components = $components.Replace('C:\p4fxc', $fbOverrides)
     }
     $env:ESP_IDF_SYS_EXTRA_COMPONENTS_FILE = "$eo\extra-components.toml"
     if (-not (Test-Path $env:ESP_IDF_SYS_EXTRA_COMPONENTS_FILE) -or

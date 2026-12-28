@@ -6,7 +6,7 @@ use hati_core::{
     grid::{Grid, MAX_TILES},
     ha_entity_driver::EntityDriver,
     layout::{PositionedTile, TileRect, layout_tiles},
-    tile::{TILE_CLOCK, TILE_ENERGY, TILE_SETTINGS, TILE_WEATHER, tile_entity},
+    tile::{TILE_CLOCK, TILE_ENERGY, TILE_MEDIA, TILE_SETTINGS, TILE_WEATHER, tile_entity},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -41,7 +41,7 @@ fn tile_version(
         auxiliary: auxiliary.as_deref().and_then(&version),
         hourly: if kind == Some(TILE_WEATHER) { version("sensor.owm_onecall_hourly") } else { None },
         preview: previews.and_then(|previews| previews.image(tile.index)).map(|image| image.frame),
-        preview_error: if matches!(kind, Some(hati_core::gallery::TILE_GALLERY | hati_core::tile::TILE_CAMERA)) {
+        preview_error: if matches!(kind, Some(hati_core::gallery::TILE_GALLERY | hati_core::tile::TILE_CAMERA | TILE_MEDIA)) {
             previews.and_then(|previews| previews.error(tile.index))
         } else {
             None
@@ -470,7 +470,8 @@ impl Renderer {
                 if painted[tile.index] {
                     let button = (full || self.versions[tile.index].is_none()).then_some(base + tile.index as u32);
                     let start = clock.as_ref().map(|clock| clock.monotonic_ns());
-                    let preview_update = if !full && !(status_changed && intersects(tile.rect, overlay)) {
+                    let preview_update = if !full && tile.data.get("type").and_then(serde_json::Value::as_i64) != Some(TILE_MEDIA)
+                        && !(status_changed && intersects(tile.rect, overlay)) {
                         self.versions[tile.index].zip(versions[tile.index]).and_then(|(old, mut next)| {
                             let previous = old.preview?;
                             let current = next.preview?;
@@ -554,7 +555,7 @@ impl Renderer {
     }
 }
 
-struct PreviewSnapshot<'a> {
+pub(super) struct PreviewSnapshot<'a> {
     tile: usize,
     image: Option<hati_core::gallery_frame::Image<gallery_preview::PreviewBuffer<'a>>>,
     error: Option<i32>,
@@ -562,7 +563,7 @@ struct PreviewSnapshot<'a> {
 }
 
 impl<'a> PreviewSnapshot<'a> {
-    fn copy(app: &'a App<'_>, previews: &dyn gallery_preview::PreviewAccess, tile: usize) -> Result<Self> {
+    pub(super) fn copy(app: &'a App<'_>, previews: &dyn gallery_preview::PreviewAccess, tile: usize) -> Result<Self> {
         let image = if let Some(image) = previews.image(tile) {
             let length = image.pixels.len();
             let mut buffer = match app.image_buffer(length.checked_add(3).ok_or(Error::INVALID)? / 4) {

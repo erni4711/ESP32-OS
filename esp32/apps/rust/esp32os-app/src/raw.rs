@@ -51,6 +51,50 @@ pub struct ClockV1 {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScanoutInfo {
+    pub width: u32,
+    pub height: u32,
+    pub physical_width: u32,
+    pub physical_height: u32,
+    pub stride: u32,
+    pub bytes: u32,
+    pub alignment: u32,
+    pub buffers: u32,
+    pub format: u32,
+    pub orientation: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScanoutLease {
+    pub address: usize,
+    pub id: u32,
+    pub generation: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScanoutMetrics {
+    pub cache_us: u32,
+    pub submit_us: u32,
+    pub confirmed_us: u32,
+}
+
+#[repr(C)]
+pub struct ScanoutV1 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub query: unsafe extern "C" fn(*mut ScanoutInfo) -> i32,
+    pub enter: unsafe extern "C" fn() -> i32,
+    pub acquire: unsafe extern "C" fn(*mut ScanoutLease) -> i32,
+    pub present: unsafe extern "C" fn(u32, u32, *mut ScanoutMetrics) -> i32,
+    pub cancel: unsafe extern "C" fn(u32, u32) -> i32,
+    pub leave: unsafe extern "C" fn() -> i32,
+    pub pointer: unsafe extern "C" fn(*mut Event) -> i32,
+}
+
+#[repr(C)]
 pub struct ImageBufferV1 {
     pub version: u32,
     pub struct_size: u32,

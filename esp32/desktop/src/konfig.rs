@@ -561,7 +561,17 @@ pub fn hati_autostart_setzen(_an: bool) -> bool {
 
 #[cfg(all(feature = "experimental-hati-eapps", not(feature = "experimental-hati-eapps-no-autostart")))]
 pub(crate) fn hati_autostart_geprueft() -> Result<bool, i32> {
-    match libini::lesen_geprueft(DATEI, SEKTION, "hati_autostart").map_err(|_| -9)? {
+    hati_startwert_geprueft("hati_autostart")
+}
+
+#[cfg(all(feature = "experimental-hati-eapps", not(feature = "experimental-hati-eapps-no-autostart")))]
+pub(crate) fn hati_admin_autostart_geprueft() -> Result<bool, i32> {
+    hati_startwert_geprueft("hati_admin_autostart")
+}
+
+#[cfg(all(feature = "experimental-hati-eapps", not(feature = "experimental-hati-eapps-no-autostart")))]
+fn hati_startwert_geprueft(name: &str) -> Result<bool, i32> {
+    match libini::lesen_geprueft(DATEI, SEKTION, name).map_err(|_| -9)? {
         None => Ok(false),
         Some(value) => value.trim().parse::<i64>().map(|value| value != 0).map_err(|_| -33),
     }
@@ -602,7 +612,17 @@ pub fn hati_admin_pin() -> Result<Option<u32>, &'static str> {
             {
                 None => 0,
                 Some(pin) if pin == "off" => 0,
-                Some(pin) => hati_admin_pin_code(&pin).ok_or("Invalid stored admin PIN")?,
+                Some(pin) => match hati_core::admin::stored_pin(&pin) {
+                    Some(hati_core::admin::StoredPin::Verifier { .. }) => 1,
+                    Some(hati_core::admin::StoredPin::Legacy(_)) => {
+                        let verifier = hati_admin_pin_verifier(&pin)?;
+                        if !speichern("hati_admin_pin", &verifier) {
+                            return Err("Could not migrate admin PIN");
+                        }
+                        1
+                    }
+                    None => return Err("Invalid stored admin PIN"),
+                },
             };
             HATI_ADMIN_PIN.store(code, Ordering::Release);
         }
@@ -612,18 +632,30 @@ pub fn hati_admin_pin() -> Result<Option<u32>, &'static str> {
 
 #[cfg(feature = "hati")]
 pub fn hati_admin_pin_setzen(pin: Option<&str>) -> Result<(), &'static str> {
-    let code = match pin {
-        Some(pin) => hati_admin_pin_code(pin).ok_or("PIN must contain 4 to 8 digits")?,
-        None => 0,
+    let stored = match pin {
+        Some(pin) => hati_admin_pin_verifier(pin)?,
+        None => "off".into(),
     };
+    let code = u32::from(pin.is_some());
     kern::geschuetzt(|| {
         let _guard = HATI_ADMIN_PIN_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        if !speichern("hati_admin_pin", pin.unwrap_or("off")) {
+        if !speichern("hati_admin_pin", &stored) {
             return Err("Could not save admin PIN");
         }
         HATI_ADMIN_PIN.store(code, Ordering::Release);
         Ok(())
     })
+}
+
+#[cfg(feature = "hati")]
+fn hati_admin_pin_verifier(pin: &str) -> Result<String, &'static str> {
+    hati_admin_pin_code(pin).ok_or("PIN must contain 4 to 8 digits")?;
+    let mut salt = [0; 16];
+    for chunk in salt.chunks_exact_mut(8) {
+        chunk.copy_from_slice(&kern::zufall::zahl().to_le_bytes());
+    }
+    hati_core::admin::pin_verifier(pin, salt, hati_core::admin::PIN_VERIFIER_ROUNDS)
+        .ok_or("Could not create admin PIN verifier")
 }
 
 #[cfg(feature = "hati")]
@@ -749,6 +781,13 @@ pub fn laden_zum_start() {
 /// Gespeicherte Einstellungen übernehmen (Standard: Englisch, Layout CH,
 /// Helligkeit 8, Lautstärke 6, Touchpad aus, blauer Verlauf).
 pub fn laden() {
+    #[cfg(feature = "hati")]
+    {
+        HATI_ADMIN_PIN.store(u32::MAX, Ordering::Release);
+        if let Err(error) = hati_admin_pin() {
+            kern::sys::debug_text(&format!("HATi Admin PIN migration failed: {error}\n"));
+        }
+    }
     // D3: im App-Store entfernte Programme
     crate::appstore::laden(&lesen("hidden_apps").unwrap_or_default());
     // Entwicklungs-Builds (`ESP32OS_SPRACHE=en`, z. B. Pressefotos): feste
@@ -1126,9 +1165,13 @@ fn native_device_read(key: u32) -> Result<i32, i32> {
         device::BRIGHTNESS => i32::from(HELLIGKEIT.load(Ordering::Relaxed)),
         device::SCREEN_TIMEOUT => i32::try_from(BILDSCHIRM_AUS.load(Ordering::Relaxed)).map_err(|_| -33)?,
         #[cfg(feature = "experimental-hati-eapps-no-autostart")]
-        device::HATI_AUTOSTART => return Err(kern::native::UNSUPPORTED),
+        device::HATI_AUTOSTART | device::HATI_ADMIN_AUTOSTART => return Err(kern::native::UNSUPPORTED),
         #[cfg(all(feature = "experimental-hati-eapps", not(feature = "experimental-hati-eapps-no-autostart")))]
         device::HATI_AUTOSTART => i32::from(hati_autostart_geprueft()?),
+        #[cfg(all(feature = "experimental-hati-eapps", not(feature = "experimental-hati-eapps-no-autostart")))]
+        device::HATI_ADMIN_AUTOSTART => i32::from(hati_admin_autostart_geprueft()?),
+        #[cfg(feature = "experimental-hati-eapps")]
+        device::HATI_ADMIN_PIN => i32::from(hati_admin_pin().map_err(|_| -9)?.is_some()),
         device::WIFI_IPV4 => {
             let state = kern::wlan::zustand();
             if state.verbunden { u32::from_be_bytes(state.ip) as i32 } else { 0 }
@@ -1167,9 +1210,32 @@ fn native_device_write(key: u32, value: i32) -> Result<(), i32> {
             bildschirm_aus_setzen(value as u32)
         }
         #[cfg(feature = "experimental-hati-eapps-no-autostart")]
-        device::HATI_AUTOSTART => return Err(kern::native::UNSUPPORTED),
+        device::HATI_AUTOSTART | device::HATI_ADMIN_AUTOSTART => return Err(kern::native::UNSUPPORTED),
         #[cfg(all(feature = "experimental-hati-eapps", not(feature = "experimental-hati-eapps-no-autostart")))]
         device::HATI_AUTOSTART if matches!(value, 0 | 1) => hati_autostart_setzen(value == 1),
+        #[cfg(all(feature = "experimental-hati-eapps", not(feature = "experimental-hati-eapps-no-autostart")))]
+        device::HATI_ADMIN_AUTOSTART if matches!(value, 0 | 1) => {
+            speichern("hati_admin_autostart", if value == 1 { "1" } else { "0" })
+        }
+        #[cfg(feature = "experimental-hati-eapps")]
+        device::HATI_ADMIN_PIN => {
+            if value == 0 {
+                hati_admin_pin_setzen(None).map_err(|_| -9)?;
+            } else {
+                let code = u32::try_from(value).map_err(|_| -33)?;
+                let length = (code >> 27) as usize;
+                let digits = code & ((1 << 27) - 1);
+                if !(4..=8).contains(&length) || digits >= 10_u32.pow(length as u32) {
+                    return Err(-33);
+                }
+                let pin = format!("{digits:0length$}");
+                if hati_admin_pin_code(&pin) != Some(code) {
+                    return Err(-33);
+                }
+                hati_admin_pin_setzen(Some(&pin)).map_err(|_| -9)?;
+            }
+            return Ok(());
+        }
         device::REBOOT if value == 1 => {
             return if crate::shell::neustart_anfordern() { Ok(()) } else { Err(-34) };
         }

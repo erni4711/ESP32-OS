@@ -28,6 +28,11 @@ fn typed_commands_round_trip_and_client_returns_assigned_id() {
         ("media_player.room", Command::MediaVolume(0)),
         ("media_player.room", Command::MediaVolume(55)),
         ("media_player.room", Command::MediaVolume(100)),
+        ("media_player.room", Command::MediaPrevious),
+        ("media_player.room", Command::MediaPlayPause),
+        ("media_player.room", Command::MediaNext),
+        ("media_player.room", Command::MediaMute(true)),
+        ("media_player.room", Command::MediaMute(false)),
     ];
     for (entity, command) in commands {
         let mut frame = [0; MAX_FRAME];
@@ -48,6 +53,10 @@ fn rejects_malformed_parameters_and_incompatible_entities() {
     assert_eq!(encode(1, "climate.room", &Command::ClimateTemperature(f64::NAN), &mut frame), None);
     assert_eq!(encode(1, "media_player.room", &Command::MediaVolume(101), &mut frame), None);
     assert_eq!(encode(1, "light.room", &Command::MediaVolume(50), &mut frame), None);
+    assert_eq!(encode(1, "light.room", &Command::MediaNext, &mut frame), None);
+    let size = encode(1, "media_player.room", &Command::MediaMute(true), &mut frame).unwrap();
+    frame[size - 1] = 2;
+    assert_eq!(decode(&frame[..size]), Err(DecodeError::Invalid));
     assert_eq!(encode(1, "light.room", &Command::Light(LightCommand::Brightness(0)), &mut frame), None);
     assert_eq!(encode(0, "light.room", &Command::Light(LightCommand::TurnOn), &mut frame), None);
     assert_eq!(decode(&[VERSION, SEND, 0, 20]), Err(DecodeError::Invalid));

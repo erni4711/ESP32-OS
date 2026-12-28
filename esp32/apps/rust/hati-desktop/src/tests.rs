@@ -35,6 +35,8 @@ mod lvgl_settings {
         delayed_group_reply: bool,
         restore_scene_before_ack: bool,
         dart_launch_fails: bool,
+        scene_size: Option<(u16, u16)>,
+        scene_size_error: Option<i32>,
     }
     static STATE: Mutex<Option<State>> = Mutex::new(None);
 
@@ -56,7 +58,10 @@ mod lvgl_settings {
         state.requests.push(frame.to_vec());
         state.request_timeouts.push(timeout_ms);
         let mut reply = [0; 4];
-        let status = if matches!(decoded, wire::Request::OpenScene { .. }) && state.open_error.is_some() {
+        let status = if decoded == wire::Request::SceneSize {
+            let (width, height) = state.scene_size.unwrap_or((1280, 800));
+            state.scene_size_error.unwrap_or(i32::from(width) << 16 | i32::from(height))
+        } else if matches!(decoded, wire::Request::OpenScene { .. }) && state.open_error.is_some() {
             state.open_error.unwrap().0
         } else if decoded == wire::Request::ScenePresentFrame && core::mem::take(&mut state.present_busy_once)
             || decoded == wire::Request::SceneGroupPresent && core::mem::take(&mut state.group_busy_once) {
@@ -263,6 +268,111 @@ mod lvgl_settings {
     }
 
     #[test]
+    fn media_popup_previews_volume_in_its_own_group_and_restores_live_state() {
+        let _guard = DRAW_TEST.lock().unwrap();
+        *STATE.lock().unwrap() = Some(State::default());
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        let tile = serde_json::json!({"type":15,"title":"Media","entity_id":"media_player.room"});
+        let mut popup = media::Popup::new(0, &tile);
+        let state = hati_core::ha::parse_initial_state(br#"{"entity_id":"media_player.room","state":"playing","attributes":{"volume_level":0.5}}"#, "media_player.room").unwrap();
+        transport.draw_media(&app, &mut popup, (1280, 800), &visual::fallback(), Some(&state), 200).unwrap();
+        let before = STATE.lock().unwrap().as_ref().unwrap().requests.len();
+        transport.draw_media(&app, &mut popup, (1280, 800), &visual::fallback(), Some(&state), 200).unwrap();
+        assert_eq!(STATE.lock().unwrap().as_ref().unwrap().requests.len(), before);
+        let rect = media::Popup::layout((1280, 800));
+        transport.preview_media(&app, 0, rect, 75).unwrap();
+        popup.invalidate_preview();
+        transport.draw_media(&app, &mut popup, (1280, 800), &visual::fallback(), Some(&state), 200).unwrap();
+        let state = STATE.lock().unwrap();
+        let requests: Vec<_> = state.as_ref().unwrap().requests[before..].iter()
+            .map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+        assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneControlPreview(preview)
+            if preview.slot == 0 && preview.value == 750)));
+        assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneGroupBegin { slot:0, .. })));
+        assert!(!requests.iter().any(|request| matches!(request, wire::Request::SceneBeginFrame | wire::Request::ScenePresentFrame)));
+    }
+
+    #[test]
+    fn media_artwork_is_bounded_and_updates_tile_and_popup_without_stale_images() {
+        use hati_core::gallery_frame::{self, Frame, Request};
+        let _guard = DRAW_TEST.lock().unwrap();
+        *DRAW.lock().unwrap() = DrawState::default();
+        *STATE.lock().unwrap() = Some(State::default());
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut previews = gallery_preview::Previews::new(8);
+        previews.register(7, 0, 1, (2, 1), 8).unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews,
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        let grid = Grid::from_json(br#"[{"type":15,"title":"Media","entity_id":"media_player.room","span_w":3,"span_h":2}]"#).unwrap();
+        let mut renderer = render::Renderer::new();
+        transport.draw_panel(&mut renderer, &app, Some(&grid), "", 0, None, &visual::fallback(), None, None, None).unwrap();
+        let frame = Frame { generation: 1, sequence: 1, width: 2, height: 1 };
+        for request in [Request::Begin(frame), Request::Write { frame, offset: 0, data: &[0, 0xf8, 0xe0, 7] }, Request::Publish(frame)] {
+            let mut bytes = [0; 128];
+            let len = gallery_frame::encode(&request, &mut bytes).unwrap();
+            transport.events_mut().previews.receive(7, &bytes[..len]).unwrap();
+        }
+        let before = STATE.lock().unwrap().as_ref().unwrap().requests.len();
+        transport.draw_panel(&mut renderer, &app, Some(&grid), "", 0, None, &visual::fallback(), None, None, None).unwrap();
+        {
+            let state = STATE.lock().unwrap();
+            let requests: Vec<_> = state.as_ref().unwrap().requests[before..].iter()
+                .map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+            let rect = layout_tiles(&grid, 1280, 800)[0].rect;
+            let target = preview_bounds(media::artwork(rect).unwrap(), frame).unwrap();
+            assert!(requests.iter().any(|request| matches!(request, wire::Request::ImageBeginSlot { slot:0,x,y,width,height }
+                if i32::from(*x) == target.x - rect.x && i32::from(*y) == target.y - rect.y
+                    && i32::from(*width) == target.width && i32::from(*height) == target.height)));
+        }
+        transport.close_popup_scene(&app).unwrap();
+        let mut popup = media::Popup::new(0, &grid.tiles()[0]);
+        let before = STATE.lock().unwrap().as_ref().unwrap().requests.len();
+        transport.draw_media(&app, &mut popup, (1280, 800), &visual::fallback(), None, 200).unwrap();
+        {
+            let state = STATE.lock().unwrap();
+            let requests: Vec<_> = state.as_ref().unwrap().requests[before..].iter()
+                .map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+            assert!(requests.iter().any(|request| matches!(request, wire::Request::ImageBeginSlot { slot:0, .. })));
+        }
+        transport.events_mut().previews.fail(7, 1, -9).unwrap();
+        let before = STATE.lock().unwrap().as_ref().unwrap().requests.len();
+        transport.draw_media(&app, &mut popup, (1280, 800), &visual::fallback(), None, 200).unwrap();
+        {
+            let state = STATE.lock().unwrap();
+            let requests: Vec<_> = state.as_ref().unwrap().requests[before..].iter()
+                .map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+            assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneGroupPresent)));
+            assert!(!requests.iter().any(|request| matches!(request, wire::Request::ImageBeginSlot { .. })),
+                "failed artwork must not keep showing the previous image");
+        }
+        let next = Frame { sequence: 2, ..frame };
+        for request in [Request::Begin(next), Request::Write { frame: next, offset: 0, data: &[0x1f, 0, 0, 0] }, Request::Publish(next)] {
+            let mut bytes = [0; 128];
+            let len = gallery_frame::encode(&request, &mut bytes).unwrap();
+            transport.events_mut().previews.receive(7, &bytes[..len]).unwrap();
+        }
+        let before = STATE.lock().unwrap().as_ref().unwrap().requests.len();
+        transport.draw_media(&app, &mut popup, (1280, 800), &visual::fallback(), None, 200).unwrap();
+        let state = STATE.lock().unwrap();
+        assert!(state.as_ref().unwrap().requests[before..].iter().any(|bytes|
+            matches!(wire::decode_request(bytes), Ok(wire::Request::ImageBeginSlot { slot:0, .. }))));
+    }
+
+    #[test]
     fn tile_visuals_emit_lvgl_objects_without_row_by_row_rounded_rectangles() {
         let _guard = DRAW_TEST.lock().unwrap();
         *STATE.lock().unwrap() = Some(State::default());
@@ -464,6 +574,52 @@ mod lvgl_settings {
     }
 
     #[test]
+    fn loading_scene_uses_service_dimensions_instead_of_scaled_native_window() {
+        unsafe extern "C" fn scaled_window(_: i32, _: i32, _: u32, _: u32, _: *const u8, _: u32) -> i32 {
+            640 << 16 | 400
+        }
+        let _guard = DRAW_TEST.lock().unwrap();
+        *DRAW.lock().unwrap() = DrawState::default();
+        *STATE.lock().unwrap() = Some(State::default());
+        let mut api = live_api();
+        api.get_interface = interface;
+        api.font.base.window = scaled_window;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        assert_eq!(app.fullscreen("HATi Panel").unwrap(), (640, 400));
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        assert_eq!(draw_loading_splash(&app, &mut transport).unwrap(), (1280, 800));
+        let state = STATE.lock().unwrap();
+        let requests: Vec<_> = state.as_ref().unwrap().requests.iter()
+            .map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+        assert!(requests.iter().any(|request| matches!(request,
+            wire::Request::SceneRect { x: 0, y: 0, width: 1280, height: 800, .. })),
+            "Panel must fill the native LVGL scene, not its scaled OS splash window");
+        assert!(DRAW.lock().unwrap().rectangles.is_empty());
+        drop(state);
+
+        *STATE.lock().unwrap() = Some(State { scene_size: Some((640, 400)), ..State::default() });
+        assert_eq!(draw_loading_splash(&app, &mut transport).unwrap(), (640, 400));
+        let state = STATE.lock().unwrap();
+        assert!(state.as_ref().unwrap().requests.iter().any(|bytes| matches!(wire::decode_request(bytes),
+            Ok(wire::Request::SceneRect { x: 0, y: 0, width: 640, height: 400, .. }))));
+        drop(state);
+
+        for error in [None, Some(Error::UNSUPPORTED.0)] {
+            *STATE.lock().unwrap() = Some(State {
+                scene_size: Some((0, 800)), scene_size_error: error, ..State::default()
+            });
+            assert_eq!(draw_loading_splash(&app, &mut transport), Err(if error.is_some() {
+                Error::UNSUPPORTED
+            } else { Error::INVALID }));
+        }
+    }
+
+    #[test]
     fn startup_reveals_one_complete_tile_per_turn_and_retries_busy_groups() {
         let _guard = DRAW_TEST.lock().unwrap();
         *DRAW.lock().unwrap() = DrawState::default();
@@ -477,7 +633,7 @@ mod lvgl_settings {
             preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
             worker_exited: None, selection: None, fullscreen: None,
         }).unwrap();
-        draw_loading_splash(&app, &mut transport, (1280, 800)).unwrap();
+        draw_loading_splash(&app, &mut transport).unwrap();
         {
             let mut state = STATE.lock().unwrap();
             let state = state.as_mut().unwrap();
@@ -547,7 +703,7 @@ mod lvgl_settings {
             preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
             worker_exited: None, selection: None, fullscreen: None,
         }).unwrap();
-        draw_loading_splash(&app, &mut transport, (1280, 800)).unwrap();
+        draw_loading_splash(&app, &mut transport).unwrap();
         STATE.lock().unwrap().as_mut().unwrap().group_busy_once = true;
         let grid = Grid::from_json(br#"[{"type":7,"title":"Settings"}]"#).unwrap();
         browse_with_size(&app, &mut transport, grid, false, |_| false, (1280, 800), true).unwrap();
@@ -591,14 +747,14 @@ mod lvgl_settings {
         api.font.base.window = latched_window;
         api.font.base.event = latched_event;
         let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
-        let size = draw_native_splash(&app).unwrap();
+        draw_native_splash(&app).unwrap();
         let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
             close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
             live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
             preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
             worker_exited: None, selection: None, fullscreen: None,
         }).unwrap();
-        draw_loading_splash(&app, &mut transport, size).unwrap();
+        let size = draw_loading_splash(&app, &mut transport).unwrap();
         let grid = Grid::from_json(br#"[{"type":10,"title":"First","col":0,"row":0},{"type":10,"title":"Second","col":1,"row":0}]"#).unwrap();
         browse_with_size(&app, &mut transport, grid, false, |transport| transport.events().close, size, true).unwrap();
         let state = STATE.lock().unwrap();
@@ -631,7 +787,7 @@ mod lvgl_settings {
             preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
             worker_exited: None, selection: None, fullscreen: None,
         }).unwrap();
-        draw_loading_splash(&app, &mut transport, (1280, 800)).unwrap();
+        draw_loading_splash(&app, &mut transport).unwrap();
         let mut renderer = render::Renderer::with_size((1280, 800));
         wait_for_close_scene(&app, &mut transport, &mut renderer, "Could not load root grid; see log").unwrap();
         let state = STATE.lock().unwrap();
@@ -656,7 +812,7 @@ mod lvgl_settings {
                 preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
                 worker_exited: None, selection: None, fullscreen: None,
             }).unwrap();
-            draw_loading_splash(&app, &mut transport, (1280, 800)).unwrap();
+            draw_loading_splash(&app, &mut transport).unwrap();
             {
                 let mut state = STATE.lock().unwrap();
                 let state = state.as_mut().unwrap();
@@ -707,6 +863,39 @@ mod lvgl_settings {
         let requests: Vec<_> = state.as_ref().unwrap().requests.iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
         assert_eq!(requests.iter().filter(|request| matches!(request, wire::Request::OpenScene { .. })).count(), 2);
         assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneButton { id, .. } if *id == button_base(2).unwrap())));
+    }
+
+    #[test]
+    fn admin_pin_keypad_is_rendered_in_the_shared_scene_without_digits() {
+        let _guard = DRAW_TEST.lock().unwrap();
+        *DRAW.lock().unwrap() = DrawState::default();
+        *DEVICE_STATE.lock().unwrap() = DeviceState::default();
+        *STATE.lock().unwrap() = Some(State::default());
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let device = app.device().unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        let mut popup = settings::Popup::new(&app, Some(&device)).unwrap();
+        let base = settings_button_base(1).unwrap();
+        popup.action(&app, Some(&device), settings::ADMIN_PIN).unwrap();
+        for digit in [0, 1, 2, 3] { popup.action(&app, Some(&device), 13 + digit).unwrap(); }
+        transport.draw_settings(&app, &mut popup, (640, 360), "", base).unwrap();
+        let state = STATE.lock().unwrap();
+        let requests: Vec<_> = state.as_ref().unwrap().requests.iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+        assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneLabel { text: "****", .. })));
+        assert!(!requests.iter().any(|request| matches!(request, wire::Request::SceneLabel { text: "0123", .. })));
+        assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneButton { text: "OK", .. })));
+        for request in requests {
+            if let wire::Request::SceneButton { x, y, width, height, .. } = request {
+                assert!(x >= 0 && y >= 0 && i32::from(x) + i32::from(width) <= 640 && i32::from(y) + i32::from(height) <= 360);
+            }
+        }
     }
 
     #[test]
@@ -1429,6 +1618,8 @@ struct DeviceState {
     brightness: i32,
     timeout: i32,
     autostart: i32,
+    admin_autostart: i32,
+    admin_pin: i32,
     writes: Vec<(u32, i32)>,
     fail_write: bool,
     old_firmware: bool,
@@ -1438,6 +1629,8 @@ static DEVICE_STATE: Mutex<DeviceState> = Mutex::new(DeviceState {
     brightness: 8,
     timeout: 60,
     autostart: 0,
+    admin_autostart: 0,
+    admin_pin: 0,
     writes: Vec::new(),
     fail_write: false,
     old_firmware: false,
@@ -1461,6 +1654,8 @@ unsafe extern "C" fn device_read(key: u32, output: *mut i32) -> i32 {
         11 => 2048,
         12 => 8192,
         14 => state.autostart,
+        15 => state.admin_autostart,
+        16 => i32::from(state.admin_pin != 0),
         _ => return -33,
     };
     unsafe {
@@ -1483,6 +1678,8 @@ unsafe extern "C" fn device_write(key: u32, value: i32) -> i32 {
         5 => state.timeout = value,
         13 => {}
         14 if matches!(value, 0 | 1) => state.autostart = value,
+        15 if matches!(value, 0 | 1) => state.admin_autostart = value,
+        16 => state.admin_pin = value,
         _ => return -33,
     }
     0
@@ -1562,7 +1759,7 @@ fn settings_refresh_on_legacy_firmware_preserves_buttons_without_full_clear() {
     popup.draw(&app, "offline", base).unwrap();
     let state = DRAW.lock().unwrap();
     assert!(!state.rectangles.iter().any(|&(x, y, w, h, _)| (x, y, w, h) == (0, 0, 1280, 800)));
-    assert_eq!(state.buttons.len(), settings::BUTTON_COUNT as usize);
+    assert_eq!(state.buttons.len(), (settings::ADMIN_PIN - settings::BACK + 1) as usize);
 }
 
 #[test]
@@ -1662,6 +1859,8 @@ fn narrow_settings_shows_complete_unavailable_and_exit_labels() {
     let state = DRAW.lock().unwrap();
     assert!(state.texts.iter().any(|text| text == "Autostart: n/a"));
     assert!(state.texts.iter().any(|text| text == "Return to OS"));
+    assert!(state.texts.iter().any(|text| text == "Admin auto n/a"));
+    assert!(state.texts.iter().any(|text| text == "Admin PIN: n/a"));
 }
 
 #[test]
@@ -1687,7 +1886,7 @@ fn settings_controls_fit_the_standard_resolution() {
     {
         let state = DRAW.lock().unwrap();
         assert!(!state.texts.iter().any(|text| text == "Screen too small"));
-        for id in 0..settings::BUTTON_COUNT {
+        for id in 0..=settings::ADMIN_PIN - settings::BACK {
             assert!(state.buttons.contains(&(base + id)), "missing settings button {id}");
         }
         assert!(state.texts.iter().any(|text| text == "Return to OS"));
@@ -1718,6 +1917,59 @@ fn settings_autostart_toggles_and_reports_write_failure() {
     let state = DRAW.lock().unwrap();
     assert!(state.texts.iter().any(|text| text == "Autostart: off"));
     assert!(state.texts.iter().any(|text| text == "Setting failed (-9); see log"));
+}
+
+#[test]
+fn settings_admin_autostart_is_independent_and_reports_errors() {
+    let _guard = DRAW_TEST.lock().unwrap();
+    *DEVICE_STATE.lock().unwrap() = DeviceState::default();
+    *DRAW.lock().unwrap() = DrawState::default();
+    let api = live_api();
+    let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+    let device = app.device().unwrap();
+    let mut popup = settings::Popup::new(&app, Some(&device)).unwrap();
+    popup.action(&app, Some(&device), settings::ADMIN_AUTOSTART).unwrap();
+    assert_eq!(DEVICE_STATE.lock().unwrap().writes, [(15, 1)]);
+    assert_eq!(DEVICE_STATE.lock().unwrap().autostart, 0);
+    DEVICE_STATE.lock().unwrap().fail_write = true;
+    popup.action(&app, Some(&device), settings::ADMIN_AUTOSTART).unwrap();
+    popup.draw(&app, "offline", settings_button_base(0).unwrap()).unwrap();
+    assert!(DRAW.lock().unwrap().texts.iter().any(|text| text == "Setting failed (-9); see log"));
+    assert_eq!(DEVICE_STATE.lock().unwrap().admin_autostart, 1);
+}
+
+#[test]
+fn settings_admin_pin_confirms_masks_and_can_disable() {
+    let _guard = DRAW_TEST.lock().unwrap();
+    *DEVICE_STATE.lock().unwrap() = DeviceState::default();
+    *DRAW.lock().unwrap() = DrawState::default();
+    let api = live_api();
+    let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+    let device = app.device().unwrap();
+    let mut popup = settings::Popup::new(&app, Some(&device)).unwrap();
+    let base = settings_button_base(0).unwrap();
+    popup.action(&app, Some(&device), settings::ADMIN_PIN).unwrap();
+    popup.action(&app, Some(&device), 13 + 1).unwrap();
+    popup.action(&app, Some(&device), 24).unwrap();
+    assert!(DEVICE_STATE.lock().unwrap().writes.is_empty());
+    popup.action(&app, Some(&device), 23).unwrap();
+    for digit in [0, 1, 2, 3] { popup.action(&app, Some(&device), 13 + digit).unwrap(); }
+    popup.draw(&app, "offline", base).unwrap();
+    assert!(DRAW.lock().unwrap().texts.iter().any(|text| text == "****"));
+    assert!(!DRAW.lock().unwrap().texts.iter().any(|text| text.contains("0123")));
+    popup.action(&app, Some(&device), 24).unwrap();
+    for digit in [0, 1, 2, 4] { popup.action(&app, Some(&device), 13 + digit).unwrap(); }
+    popup.action(&app, Some(&device), 24).unwrap();
+    assert!(DEVICE_STATE.lock().unwrap().writes.is_empty());
+    for digit in [0, 1, 2, 3] { popup.action(&app, Some(&device), 13 + digit).unwrap(); }
+    popup.action(&app, Some(&device), 24).unwrap();
+    for digit in [0, 1, 2, 3] { popup.action(&app, Some(&device), 13 + digit).unwrap(); }
+    popup.action(&app, Some(&device), 24).unwrap();
+    assert_eq!(DEVICE_STATE.lock().unwrap().admin_pin as u32, hati_core::admin::pin_code("0123").unwrap());
+    popup.action(&app, Some(&device), settings::ADMIN_PIN).unwrap();
+    popup.action(&app, Some(&device), 24).unwrap();
+    popup.action(&app, Some(&device), 24).unwrap();
+    assert_eq!(DEVICE_STATE.lock().unwrap().admin_pin, 0);
 }
 
 #[test]
@@ -2505,6 +2757,32 @@ mod media_controls {
     use super::*;
     use hati_ipc::PointerPhase;
 
+    #[test]
+    fn tapping_media_tile_opens_player_controls() {
+        struct T { step: u8 }
+        impl Transport for T {
+            type Error = ();
+            fn exchange(&mut self, _: &[u8], _: &mut [u8]) -> core::result::Result<usize, ()> { Err(()) }
+        }
+        impl DesktopTransport for T {
+            fn next_ui_event(&mut self, _: &App<'_>, _: u32) -> Result<Event> {
+                self.step += 1;
+                if self.step == 2 {
+                    assert!(DRAW.lock().unwrap().texts.iter().any(|text| text == "Media controls"),
+                        "media controls did not open");
+                }
+                Ok(Event { kind: EVENT_BUTTON, value: if self.step == 1 { button_base(0)? } else { CLOSE_BUTTON },
+                    ..Event::default() })
+            }
+        }
+        let _guard = DRAW_TEST.lock().unwrap();
+        *DRAW.lock().unwrap() = DrawState::default();
+        let api = live_api();
+        let app = unsafe { App::from_raw(&api.font.base) }.unwrap();
+        let grid = Grid::from_json(br#"[{"type":15,"title":"Media","entity_id":"media_player.room"}]"#).unwrap();
+        browse(&app, &mut T { step: 0 }, grid, false, |_| false).unwrap();
+    }
+
     fn state(volume: f64) -> EntityState {
         hati_core::ha::parse_initial_state(&serde_json::to_vec(&serde_json::json!({
             "entity_id":"media_player.room", "state":"playing", "attributes":{"volume_level":volume},
@@ -2550,6 +2828,127 @@ mod media_controls {
         assert!(matches!(controls.pointer(pointer(PointerPhase::Release, track.x, track.y),
             rect, Some(&state(0.5))), Some(media::Action::Message(_))));
         assert!(!controls.dragging());
+    }
+
+    #[test]
+    fn media_buttons_send_on_release_and_mute_uses_live_state() {
+        let rect = TileRect { x: 100, y: 100, width: 348, height: 240 };
+        let playing = hati_core::ha::parse_initial_state(br#"{"entity_id":"media_player.room","state":"playing","attributes":{"volume_level":0.5,"is_volume_muted":false}}"#, "media_player.room").unwrap();
+        let mut controls = media::Controls::default();
+        for (x, y, expected) in [
+            (rect.x + rect.width / 4, rect.y + rect.height - 25, Command::MediaPrevious),
+            (rect.x + rect.width / 2, rect.y + rect.height - 25, Command::MediaPlayPause),
+            (rect.x + rect.width * 3 / 4, rect.y + rect.height - 25, Command::MediaNext),
+            (rect.x + 18, rect.y + rect.height - 59, Command::MediaMute(true)),
+        ] {
+            assert!(matches!(controls.pointer(pointer(PointerPhase::Press, x, y), rect, Some(&playing)), Some(media::Action::Stay)));
+            assert!(matches!(controls.pointer(pointer(PointerPhase::Release, x, y), rect, Some(&playing)),
+                Some(media::Action::Command(command)) if command == expected));
+        }
+        let x = rect.x + rect.width / 4;
+        let y = rect.y + rect.height - 25;
+        controls.pointer(pointer(PointerPhase::Press, x, y), rect, Some(&playing));
+        assert!(matches!(controls.pointer(pointer(PointerPhase::Release, x + 40, y), rect, Some(&playing)),
+            Some(media::Action::Stay)));
+        controls.pointer(pointer(PointerPhase::Press, rect.x + 18, rect.y + rect.height - 59), rect, Some(&playing));
+        assert!(matches!(controls.pointer(pointer(PointerPhase::Release, rect.x + 18, rect.y + rect.height - 59),
+            rect, Some(&state(0.5))), Some(media::Action::Message(_))));
+    }
+
+    #[test]
+    fn browse_dispatches_inline_and_popup_media_buttons() {
+        struct T {
+            inbox: Inbox, following: VecDeque<Vec<u8>>, subscribed: u64, sent: Vec<Command>,
+            rendered: bool, phase: u8, steps: u32, rect: TileRect, popup: bool,
+        }
+        impl T {
+            fn queue(&mut self, data: Vec<u8>) {
+                if self.inbox.is_empty() { self.inbox.push(data).unwrap(); } else { self.following.push_back(data); }
+            }
+        }
+        impl Transport for T {
+            type Error = ();
+            fn exchange(&mut self, request: &[u8], response: &mut [u8]) -> core::result::Result<usize, ()> {
+                let op = request[1];
+                if op == ha_subscriptions::SUBSCRIBE_FRESH {
+                    let Some(ha_subscriptions::Request::SubscribeFresh { entity, .. }) = ha_subscriptions::decode(request)
+                        else { panic!("unexpected subscription") };
+                    self.subscribed += 1;
+                    let id = self.subscribed;
+                    self.queue(serde_json::to_vec(&serde_json::json!({"id":id,"type":"result","success":true})).unwrap());
+                    self.queue(serde_json::to_vec(&serde_json::json!({"type":"event","id":id,
+                        "event":{"a":{(entity):{"s":"playing","a":{"volume_level":0.5,"is_volume_muted":false}}}}})).unwrap());
+                    return Ok(document_wire::encode_response(response, op, 0, &id.to_le_bytes()).unwrap());
+                }
+                if op == ha_commands::SEND {
+                    let (_, entity, command) = ha_commands::decode(request).unwrap();
+                    assert_eq!(entity, "media_player.room");
+                    self.sent.push(command);
+                    self.queue(br#"{"type":"result","id":100,"success":true}"#.to_vec());
+                    return Ok(document_wire::encode_response(response, op, 0, &100u64.to_le_bytes()).unwrap());
+                }
+                let size = self.inbox.dispatch(Some(1), 1, Connection::Ready, request, response).ok_or(())?;
+                if op == ha_events::ACK && self.inbox.is_empty() && let Some(data) = self.following.pop_front() {
+                    self.inbox.push(data).unwrap();
+                }
+                Ok(size)
+            }
+        }
+        impl DesktopTransport for T {
+            fn draw_panel(&mut self, renderer: &mut render::Renderer, app: &App<'_>, grid: Option<&Grid>,
+                status: &str, generation: u32, live: Option<&EntityDriver>, fonts: &visual::Fonts<'_>,
+                battery: Option<i32>, energy: Option<&energy::Energy>, minute: Option<i64>) -> Result<()> {
+                self.rendered |= live.and_then(|driver| driver.get("media_player.room").ok().flatten())
+                    .and_then(|sub| sub.state()).is_some();
+                renderer.draw(app, grid, status, generation, live, fonts, battery, None, energy, minute)
+            }
+            fn next_ui_event(&mut self, _: &App<'_>, _: u32) -> Result<Event> {
+                self.steps += 1;
+                assert!(self.steps < 60, "media interactions must progress through browse");
+                let (x, y) = if self.popup {
+                    (self.rect.x + 18, self.rect.y + self.rect.height - 59)
+                } else {
+                    (self.rect.x + self.rect.width * 3 / 4, self.rect.y + self.rect.height - 25)
+                };
+                match self.phase {
+                    0 if self.rendered => {
+                        self.phase = 1;
+                        Ok(if self.popup { Event { kind: EVENT_BUTTON, value: button_base(0)?, ..Event::default() } }
+                            else { Event::default() })
+                    }
+                    1 => { self.phase = 2; Ok(pointer(PointerPhase::Press, x, y)) }
+                    2 => { self.phase = 3; Ok(pointer(PointerPhase::Release, x, y)) }
+                    3 => {
+                        self.phase = 4;
+                        Ok(if self.popup { Event::default() }
+                            else { Event { kind: EVENT_BUTTON, value: button_base(0)?, ..Event::default() } })
+                    }
+                    4 if self.sent == [if self.popup { Command::MediaMute(true) } else { Command::MediaNext }]
+                        && self.inbox.is_empty() && self.following.is_empty() => {
+                        assert_eq!(DRAW.lock().unwrap().texts.iter().any(|text| text == "Media controls"), self.popup,
+                            "an inline control click must not open the popup");
+                        self.phase = 5;
+                        Ok(Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() })
+                    }
+                    _ => Ok(Event::default()),
+                }
+            }
+        }
+        let _guard = DRAW_TEST.lock().unwrap();
+        for popup in [false, true] {
+            *DRAW.lock().unwrap() = DrawState::default();
+            let api = live_api();
+            let app = unsafe { App::from_raw(&api.font.base) }.unwrap();
+            let grid = Grid::from_json(br#"[{"type":15,"title":"Media","entity_id":"media_player.room","span_w":3,"span_h":2}]"#).unwrap();
+            let rect = if popup { media::Popup::layout((1280, 800)) } else { layout_tiles(&grid, 1280, 800)[0].rect };
+            let mut inbox = Inbox::default();
+            inbox.clear().unwrap();
+            let mut transport = T { inbox, following: VecDeque::new(), subscribed: 1, sent: Vec::new(),
+                rendered: false, phase: 0, steps: 0, rect, popup };
+            browse(&app, &mut transport, grid, true, |_| false).unwrap();
+            assert_eq!(transport.sent, [if popup { Command::MediaMute(true) } else { Command::MediaNext }]);
+            assert_eq!(transport.phase, 5);
+        }
     }
 }
 
@@ -3777,6 +4176,7 @@ fn media_displays_separate_title_artist_and_volume() {
             title: "Track".into(),
             artist: "Artist".into(),
             volume: Some(0.42),
+            muted: None,
         }),
     };
     visual::tile_live(

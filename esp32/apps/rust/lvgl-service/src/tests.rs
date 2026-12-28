@@ -36,6 +36,7 @@ struct Mock {
     close_status: i32,
     create_status: i32,
     direct_creates: usize,
+    native_creates: usize,
     expire_update_on_render: bool,
     update_timed_out: bool,
     render_calls: usize,
@@ -76,6 +77,7 @@ static MOCK: Mutex<Mock> = Mutex::new(Mock {
     close_status: 0,
     create_status: 0,
     direct_creates: 0,
+    native_creates: 0,
     expire_update_on_render: false,
     update_timed_out: false,
     render_calls: 0,
@@ -289,6 +291,17 @@ unsafe extern "C" fn esp32os_lvgl_create_direct(
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn esp32os_lvgl_destroy(_: *mut c_void) {}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn esp32os_lvgl_dimensions(_: *const c_void) -> u32 {
+    if cfg!(lvgl_native_direct) { 1280 << 16 | 800 } else { 640 << 16 | 400 }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn esp32os_lvgl_create_native(
+    api: *const raw::Api, title: *const u8, title_len: u32, output: *mut *mut c_void,
+) -> i32 {
+    MOCK.lock().unwrap().native_creates += 1;
+    unsafe { esp32os_lvgl_create(api, title, title_len, 0, output) }
+}
 #[unsafe(no_mangle)]
 unsafe extern "C" fn esp32os_lvgl_run_once(_: *mut c_void, _: u32, output: *mut raw::Event) -> i32 {
     let mut mock = MOCK.lock().unwrap();
@@ -589,6 +602,26 @@ fn extended_redraw_is_scoped_to_active_screen_and_reset_after_errors() {
 }
 
 #[test]
+fn scene_size_reports_the_service_display_and_rejects_unopened_peers() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    *MOCK.lock().unwrap() = Mock::default();
+    let app = unsafe { App::from_raw(&API.font.base) }.unwrap();
+    let ipc = app.ipc_with_headless_wait().unwrap();
+    let mut bytes = [0; 256];
+    let panel = wire::encode_open_scene(&mut bytes, "HATi Panel").unwrap().to_vec();
+    let size = wire::encode_scene_size(&mut bytes).unwrap().to_vec();
+    let close = wire::encode_close(&mut bytes).unwrap().to_vec();
+    MOCK.lock().unwrap().messages.extend([
+        message(1, 2, &size), message(2, 1, &size), message(1, 3, &close),
+    ]);
+    serve_sessions(&app, &ipc, message(1, 1, &panel).0, scene_kind("HATi Panel"), "HATi Panel").unwrap();
+    let mock = MOCK.lock().unwrap();
+    let expected = if cfg!(lvgl_native_direct) { 1280 << 16 | 800 } else { 640 << 16 | 400 };
+    assert!(mock.replies.contains(&(1, 2, expected)));
+    assert!(mock.replies.contains(&(2, 1, INVALID)));
+}
+
+#[test]
 fn nested_panel_uses_500ms_only_while_active() {
     let _guard = TEST_LOCK.lock().unwrap();
     *MOCK.lock().unwrap() = Mock::default();
@@ -628,7 +661,8 @@ fn dart_initial_update_is_acknowledged_before_a_slow_first_render() {
     MOCK.lock().unwrap().messages.extend([message(1, 2, &update), message(1, 3, &close)]);
     serve_sessions(&app, &ipc, message(1, 1, &open).0, UiKind::Dart, "Dart").unwrap();
     let mock = MOCK.lock().unwrap();
-    assert_eq!(mock.direct_creates, usize::from(!cfg!(feature = "strip-renderer")));
+    assert_eq!(mock.direct_creates, usize::from(!cfg!(feature = "strip-renderer") && !cfg!(lvgl_native_direct)));
+    assert_eq!(mock.native_creates, usize::from(cfg!(lvgl_native_direct)));
     assert!(!mock.update_timed_out, "initial update timed out during the first render");
     assert!(mock.replies.contains(&(1, 2, 0)));
     drop(mock);

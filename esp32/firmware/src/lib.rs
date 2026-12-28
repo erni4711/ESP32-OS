@@ -9,6 +9,7 @@ pub mod board;
 pub mod codec;
 pub mod daten;
 pub mod display;
+pub mod native_scanout;
 pub mod durchsatz;
 pub mod seitenliste;
 pub mod flash_sperre;

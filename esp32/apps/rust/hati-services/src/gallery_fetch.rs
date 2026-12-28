@@ -255,6 +255,24 @@ mod tests {
     }
 
     #[test]
+    fn media_player_artwork_uses_the_correct_authentication_origin() {
+        for (metadata, external) in [
+            (br#"{"entity_id":"media_player.room","state":"playing","attributes":{"entity_picture":"/api/media_player_proxy/room"}}"#.as_slice(), false),
+            (br#"{"entity_id":"media_player.room","state":"playing","attributes":{"entity_picture":"https://cdn.example/cover"}}"#.as_slice(), true),
+        ] {
+            let (metadata_state, transfer) = make_transfer(metadata);
+            let mut fetch = Fetch::new_entity("media_player.room", || Ok(transfer)).unwrap();
+            while fetch.entity_metadata_pending() { fetch.advance_entity().unwrap(); }
+            assert!(metadata_state.borrow().released);
+            let (_, image) = make_transfer(b"\xff\xd8jpeg");
+            fetch.start_stream("https://ha.example", |url| {
+                assert_eq!(matches!(url, MediaUrl::External(_)), external);
+                Ok(image)
+            }).unwrap();
+        }
+    }
+
+    #[test]
     fn entity_fallback_and_metadata_failures_release_the_transfer() {
         let (state, transfer) = make_transfer(br#"{"entity_id":"image.front","state":"ok","attributes":{}}"#);
         let mut fetch = Fetch::new_entity("image.front", || Ok(transfer)).unwrap();

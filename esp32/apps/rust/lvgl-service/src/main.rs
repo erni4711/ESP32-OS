@@ -298,9 +298,11 @@ fn serve_sessions(app: &App<'_>, ipc: &Ipc<'_>, first: IpcMessage, kind: UiKind,
             return Ok(());
         }
     };
-    #[cfg(feature = "strip-renderer")]
+    #[cfg(lvgl_native_direct)]
+    let renderer = Lvgl::new_native(app, title);
+    #[cfg(all(feature = "strip-renderer", not(lvgl_native_direct)))]
     let renderer = Lvgl::new(app, title, 0);
-    #[cfg(not(feature = "strip-renderer"))]
+    #[cfg(all(not(feature = "strip-renderer"), not(lvgl_native_direct)))]
     let renderer = Lvgl::new_direct(app, title, 0);
     let lvgl = match renderer {
         Ok(lvgl) => lvgl,
@@ -492,6 +494,13 @@ fn serve_attached(
         }
         let index = sessions.find(message.peer);
         let status = match request {
+            Request::SceneSize => match index.and_then(|i| sessions.items[i].as_ref()) {
+                Some(Session { ui: Ui::Scene(_), .. }) => {
+                    let (width, height) = lvgl.dimensions();
+                    i32::try_from(u32::from(width) << 16 | u32::from(height)).unwrap_or(INVALID)
+                }
+                _ => INVALID,
+            },
             Request::OpenDemo { .. } | Request::OpenDart { .. } | Request::OpenScene { .. } => {
                 pointer_down = false;
                 let kind = match request {

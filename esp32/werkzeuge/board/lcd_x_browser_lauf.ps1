@@ -1,8 +1,7 @@
 # LCD-X: Start von Einstellungen und Browser mit begrenztem Programm-Pool.
 # Zuerst einen Test-Build mit diesen Umgebungsvariablen erstellen und nach
 # ausdrücklicher Freigabe auf esp32os_a flashen:
-#   ESP32OS_NATIVE_LCD_X=1
-#   ESP32OS_DIRECT_LCD_X=1
+# Normalen LCD-X-Desktop verwenden; keine alten Native/Direct-Flags setzen.
 #   ESP32OS_AUTOPILOT=12000:!start einstellungen,19000:!pruef 97,22000:!ende einstellungen,28000:!start browser,43000:!pruef 99
 # Danach dieses Skript mit -Port COM3 ausführen. Es setzt das Board zurück,
 # flasht aber nichts. Der Browser kann dabei seine Startseite laden und den

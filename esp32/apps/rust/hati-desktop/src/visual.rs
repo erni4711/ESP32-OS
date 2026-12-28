@@ -1642,7 +1642,7 @@ pub fn tile_live(
     if !specialized {
         return Ok(());
     }
-    if kind == TILE_MEDIA && rect.width >= 220 && rect.height >= 180 {
+    if kind == TILE_MEDIA && crate::media::supports(rect) {
         return media_tile(app, fonts, rect, data, state);
     }
     if kind == TILE_CLIMATE && rect.width >= 220 && rect.height >= 220 {
@@ -1795,7 +1795,7 @@ pub fn tile_live(
             }
         }
         TILE_MEDIA => {
-            if let Some(EntityDetail::Media { title, artist, volume }) = &state.detail {
+            if let Some(EntityDetail::Media { title, artist, volume, .. }) = &state.detail {
                 tile_line(
                     app,
                     fonts,
@@ -2002,7 +2002,7 @@ pub(super) fn climate_tile(
     Ok(())
 }
 
-fn media_tile(
+pub(super) fn media_tile(
     app: &dyn Surface,
     fonts: &Fonts<'_>,
     rect: TileRect,
@@ -2013,7 +2013,7 @@ fn media_tile(
         fonts.icon_at(app, rect, rect.x + 8, rect.y + 12, code, 0x26A69A)?;
     }
     let detail = state.and_then(|state| match &state.detail {
-        Some(EntityDetail::Media { title, artist, volume }) => Some((title.as_str(), artist.as_str(), *volume)),
+        Some(EntityDetail::Media { title, artist, volume, .. }) => Some((title.as_str(), artist.as_str(), *volume)),
         _ => None,
     });
     let title = detail.map(|detail| detail.0).filter(|text| !text.is_empty()).unwrap_or("--");
@@ -2045,6 +2045,14 @@ fn media_tile(
         let width = 12 - (row - 15).abs().min(12);
         if width > 0 {
             app.rectangle(rect.x + 18, speaker_y + row, width as u32, 1, 0xA7B2BD)?;
+        }
+    }
+    if matches!(state.and_then(|state| state.detail.as_ref()),
+        Some(EntityDetail::Media { muted: Some(true), .. }))
+    {
+        for i in 0..12 {
+            app.rectangle(rect.x + 32 + i, speaker_y + 9 + i, 2, 2, 0xFF6060)?;
+            app.rectangle(rect.x + 43 - i, speaker_y + 9 + i, 2, 2, 0xFF6060)?;
         }
     }
     for (index, direction) in [(0, -1), (1, 1), (2, 1)] {

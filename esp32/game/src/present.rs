@@ -742,6 +742,22 @@ impl<const N: usize> Default for ScanoutFrames<N> {
 }
 
 impl<const N: usize> ScanoutFrames<N> {
+    /// Adopt a legacy front only after the driver has confirmed its scanout.
+    pub fn from_confirmed(index: usize) -> Result<Self, FrameOwnershipError> {
+        if N < 2 || index >= N {
+            return Err(FrameOwnershipError::InvalidBuffer);
+        }
+        Ok(Self { scanning: index, ..Self::default() })
+    }
+
+    pub fn confirmed_index(&self) -> usize {
+        self.scanning
+    }
+
+    pub fn idle(&self) -> bool {
+        self.rendering.is_none() && self.queued.is_none() && self.pins.iter().all(Option::is_none)
+    }
+
     /// Begin rendering into a free buffer; returns (target, stable source).
     pub fn acquire(&mut self) -> Result<(usize, usize), FrameOwnershipError> {
         if self.rendering.is_some() {
@@ -1018,6 +1034,35 @@ mod tests {
         assert_eq!(frames.acquire().unwrap(), (0, 1));
         frames.cancel(0).unwrap();
         assert_eq!(frames.acquire().unwrap(), (0, 1));
+    }
+
+    #[test]
+    fn fullscreen_adopts_the_confirmed_legacy_front_without_seeding() {
+        let mut frames = ScanoutFrames::<2>::from_confirmed(1).unwrap();
+        assert!(frames.idle());
+        assert_eq!(frames.confirmed_index(), 1);
+        assert_eq!(frames.acquire_for_submission().unwrap(), (0, 1));
+        assert!(!frames.idle());
+        frames.submitted(0, u32::MAX).unwrap();
+        assert!(!frames.frame_complete(0));
+        assert_eq!(frames.confirmed_index(), 1);
+        assert!(frames.frame_complete(1));
+        assert_eq!(frames.confirmed_index(), 0);
+        let pin = frames.pin_confirmed().unwrap();
+        assert!(!frames.idle());
+        assert_eq!(frames.acquire_for_submission().unwrap(), (1, 0));
+        frames.cancel(1).unwrap();
+        assert!(!frames.idle());
+        frames.unpin(pin).unwrap();
+        assert!(frames.idle());
+    }
+
+    #[test]
+    fn fullscreen_rejects_an_invalid_initial_front() {
+        assert!(matches!(ScanoutFrames::<2>::from_confirmed(2),
+            Err(FrameOwnershipError::InvalidBuffer)));
+        assert!(matches!(ScanoutFrames::<1>::from_confirmed(0),
+            Err(FrameOwnershipError::InvalidBuffer)));
     }
 
     #[test]

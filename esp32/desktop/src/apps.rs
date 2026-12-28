@@ -110,6 +110,9 @@ fn desktop_metadata(path: &str) -> Result<Option<DesktopApp>, String> {
 pub fn desktop_apps() -> Result<Vec<DesktopApp>, String> {
     let mut result = Vec::new();
     for app in discover()? {
+        if ["hati-admin.eapp", "lvgl-service.eapp"].iter().any(|name| app.name.eq_ignore_ascii_case(name)) {
+            continue;
+        }
         match desktop_metadata(&app.path) {
             Ok(Some(app)) => result.push(app),
             Ok(None) => {}
