@@ -13,6 +13,7 @@
 #include <strings.h>
 #include "esp_crt_bundle.h"
 #include "esp_app_desc.h"
+#include "esp_app_format.h"
 #include "esp_netif.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
@@ -434,9 +435,13 @@ typedef struct {
     int startplatz;      /* OTA_ENDE: auch Startplatz setzen (Firmware-Update) */
     int startplatz_unveraendert; /* OTA push: don't override another boot request */
     unsigned char kopf;  /* OTA_KOPF_LESEN: erstes Byte */
+    char *fassung;       /* OTA_KOPF_LESEN: die 16 Byte nach der Beschreibung */
 } ota_auftrag_t;
 static QueueHandle_t ota_schlange;
 static SemaphoreHandle_t ota_fertig;
+
+/* Köpfe des Abbilds und seines ersten Teils, dann die Beschreibung */
+#define FASSUNG_AB (sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t))
 
 static int gleiches_board(const esp_partition_t *p, int startplatz) {
     esp_app_desc_t neu;
@@ -484,7 +489,11 @@ static void ota_schreiber(void *arg) {
             break;
         case OTA_ABBRUCH: a->ergebnis = esp_ota_abort(a->ota); break;
         case OTA_KOPF_LOESCHEN: a->ergebnis = esp_partition_erase_range(a->p, 0, 4096); break;
-        case OTA_KOPF_LESEN: a->ergebnis = esp_partition_read(a->p, 0, &a->kopf, 1); break;
+        case OTA_KOPF_LESEN:
+            a->ergebnis = esp_partition_read(a->p, 0, &a->kopf, 1);
+            if (a->ergebnis == ESP_OK && a->fassung)
+                a->ergebnis = esp_partition_read(a->p, FASSUNG_AB, a->fassung, 16);
+            break;
         default: a->ergebnis = ESP_OK; break;
         }
         esp32os_flash_freigeben();
@@ -786,9 +795,9 @@ int esp32os_ota_von_url(const char *url, const char *label, const unsigned char 
 /* D3: Kopf eines App-Abbilds löschen (App-Store „Entfernen“): ohne gültigen
  * Kopf startet es nicht und gilt als nicht installiert. Nie der laufende
  * Platz. 0 = ok. */
-static int kopf_auftrag(const esp_partition_t *p, int befehl, unsigned char *kopf) {
+static int kopf_auftrag(const esp_partition_t *p, int befehl, unsigned char *kopf, char *fassung) {
     if (ota_schreiber_starten() != 0) return -1;
-    ota_auftrag_t a = { .befehl = befehl, .p = p };
+    ota_auftrag_t a = { .befehl = befehl, .p = p, .fassung = fassung };
     esp_err_t r = ota_ausfuehren(&a);
     if (kopf) *kopf = a.kopf;
     ota_auftrag_t stopp = { .befehl = OTA_STOPP };
@@ -802,20 +811,21 @@ int esp32os_bild_loeschen(const char *label) {
     if (p == esp_ota_get_running_partition() || ist_startplatz(p)) return -1;
     // Flash nur aus dem Schreib-Task (interner Stapel, Flash gesperrt)
     ota_sperren(portMAX_DELAY);
-    int r = kopf_auftrag(p, OTA_KOPF_LOESCHEN, NULL);
+    int r = kopf_auftrag(p, OTA_KOPF_LOESCHEN, NULL, NULL);
     ota_freigeben();
     return r;
 }
 
 /* D3: liegt ein Abbild im Platz? (erstes Byte 0xE9 = ESP-Abbild) – 1 ja,
- * 0 nein, -1 Platz fehlt. */
-int esp32os_bild_vorhanden(const char *label) {
+ * 0 nein, -1 Platz fehlt. K287: `fassung` (16 Byte, NULL: nicht gefragt)
+ * bekommt, was in firmware/src/lib.rs als FASSUNG steht. */
+int esp32os_bild_vorhanden(const char *label, char *fassung) {
     const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, label);
     if (!p) return -1;
     unsigned char b = 0;
     // läuft gerade ein Update/Download: unbekannt statt warten
     if (!ota_sperren(0)) return -1;
-    int r = kopf_auftrag(p, OTA_KOPF_LESEN, &b);
+    int r = kopf_auftrag(p, OTA_KOPF_LESEN, &b, fassung);
     ota_freigeben();
     if (r != 0) return -1;
     return b == 0xE9 ? 1 : 0;

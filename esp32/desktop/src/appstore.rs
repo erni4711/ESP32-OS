@@ -126,6 +126,8 @@ const KNOPF_H: i32 = 40;
 pub const K_ZEILE: u32 = 0x100;
 /// Öffnen
 pub const K_OEFFNEN: u32 = 0x200;
+/// Neue Version laden (statt „Öffnen“, die Zeile daneben öffnet weiter)
+pub const K_NEU: u32 = 0x300;
 /// Papierkorb neben „Öffnen“
 const KORB_W: i32 = 40;
 
@@ -172,6 +174,8 @@ pub fn knopf_bei_versatz(zeile: usize, oben: i32) -> (i32, i32) {
 struct Zustand {
     lauf: Bildlauf,
     abbilder: Vec<Option<bool>>,
+    /// Dieses Abbild ist von einer älteren Version
+    alt: Vec<bool>,
     /// Meldung und ob alles gut ist
     status: Option<(String, bool)>,
     /// Abbild, dessen Entfernen noch bestätigt werden muss (zweites Tippen;
@@ -238,6 +242,9 @@ fn liste_malen(l: &Zustand, teil: &ui::Teil) {
             // (die ganze Zeile öffnet, nur der Papierkorb nicht)
             teil.ziel(K_OEFFNEN + i as u32, (X, y, x + b - KORB_W - 4 - X, ZEILE_H));
             teil.ziel(K_ZEILE + i as u32, (x + b - KORB_W, oben, KORB_W, KNOPF_H));
+            if l.alt[i] {
+                teil.ziel(K_NEU + i as u32, (x, oben, b - KORB_W - 8, KNOPF_H));
+            }
         } else {
             teil.ziel(K_ZEILE + i as u32, (x, oben, b, KNOPF_H));
         }
@@ -269,7 +276,14 @@ fn zeile_zeichnen(l: &Zustand, i: usize, y: i32) {
     let da = installiert(e, &l.abbilder);
     let laedt = l.laedt.filter(|l| l.0 == i).map(|l| l.1);
     let mut info = t(e.info.0, e.info.1).to_string();
-    if e.abbild.is_some() {
+    if l.alt[i] && da {
+        // („KolibriOS“ hat je Zeile nur einen Knopf, dort „Entfernen“)
+        info = if kern::thema::oldschool() {
+            t("Old version: remove and reinstall", "Alt: entfernen, neu installieren").into()
+        } else {
+            t("New version available", "Neue Version verfügbar").into()
+        };
+    } else if e.abbild.is_some() {
         info.push_str(" · ");
         info.push_str(t(GROESSE.0, GROESSE.1));
     }
@@ -314,7 +328,8 @@ fn zeile_zeichnen(l: &Zustand, i: usize, y: i32) {
             }
         }
         if oeffnen {
-            ui::z_knopf(z, f, (kx, cy - KNOPF_H / 2, kb - KORB_W - 8, KNOPF_H), Art::Normal, None, t("Open", "Öffnen"));
+            let (art, was) = if l.alt[i] { (Art::Gewaehlt, "Update") } else { (Art::Normal, t("Open", "Öffnen")) };
+            ui::z_knopf(z, f, (kx, cy - KNOPF_H / 2, kb - KORB_W - 8, KNOPF_H), art, None, was);
             ui::z_knopf(z, f, (kx + kb - KORB_W, cy - KNOPF_H / 2, KORB_W, KNOPF_H), Art::Normal, Some(Zeichen::Papierkorb), "");
         } else {
             ui::z_knopf(z, f, (kx, cy - KNOPF_H / 2, kb, KNOPF_H), art, None, knopf);
@@ -382,12 +397,13 @@ fn beim_laden(l: &mut Zustand, i: usize) -> (bool, bool) {
     (false, false)
 }
 
-/// Installieren bzw. Entfernen von KATALOG[i]; true = Fenster schliessen.
-fn umschalten(l: &mut Zustand, i: usize) -> bool {
+/// Installieren (`neu`: die neue Version über die alte) bzw. Entfernen von
+/// KATALOG[i]; true = Fenster schliessen.
+fn umschalten(l: &mut Zustand, i: usize, neu: bool) -> bool {
     let mut zu = false;
     let e = &KATALOG[i];
     let name = t(e.titel, e.titel_de);
-    let da = installiert(e, &l.abbilder);
+    let da = installiert(e, &l.abbilder) && !neu;
     let gefragt = l.bestaetigen.take().filter(|b| b.0 == i);
     let bestaetigt = gefragt.is_some_and(|b| !crate::doppeltipp(b.1));
     match (e.abbild, da) {
@@ -430,11 +446,15 @@ fn umschalten(l: &mut Zustand, i: usize) -> bool {
             l.laedt = None;
             match r {
                 Ok(()) => {
-                    l.abbilder[i] = Some(true);
+                    (l.abbilder[i], l.alt[i]) = (Some(true), false);
                     setzen(e.programm, true);
                     l.status = Some(ergebnis(name, "installed", "installiert"));
                 }
-                Err(f) => l.status = Some((format!("{name}: {f}"), halt)),
+                Err(f) => {
+                    // (vom alten Spiel ist dann vielleicht nichts mehr da)
+                    l.abbilder[i] = kern::aktualisierung::abbild_vorhanden(platz).or(l.abbilder[i]);
+                    l.status = Some((format!("{name}: {f}"), halt));
+                }
             }
         }
         (None, true) => {
@@ -453,8 +473,9 @@ fn umschalten(l: &mut Zustand, i: usize) -> bool {
 
 /// Programm „appstore“.
 pub fn programm() {
+    let alt = KATALOG.iter().map(|e| e.abbild.is_some_and(|(platz, _)| kern::aktualisierung::abbild_alt(platz, crate::shell::VERSION))).collect();
     let abbilder = KATALOG.iter().map(|e| e.abbild.and_then(|(platz, _)| kern::aktualisierung::abbild_vorhanden(platz))).collect();
-    let mut l = Zustand { lauf: Bildlauf::default(), abbilder, status: None, bestaetigen: None, laedt: None, symbole: Default::default(), aussehen: 0 };
+    let mut l = Zustand { lauf: Bildlauf::default(), abbilder, alt, status: None, bestaetigen: None, laedt: None, symbole: Default::default(), aussehen: 0 };
     // Neuzeichnen, Tasten, Knöpfe, Maus (Wischen)
     sys::maske(0x27);
     let mut fehlen = true;
@@ -474,12 +495,17 @@ pub fn programm() {
                 let id = sys::knopf_id() >> 8;
                 match id {
                     1 => return,
+                    k if k >= K_NEU && ((k - K_NEU) as usize) < KATALOG.len() => {
+                        if umschalten(&mut l, (k - K_NEU) as usize, true) {
+                            return;
+                        }
+                    }
                     k if k >= K_OEFFNEN && ((k - K_OEFFNEN) as usize) < KATALOG.len() => {
                         crate::shell::starten(KATALOG[(k - K_OEFFNEN) as usize].programm);
                         continue;
                     }
                     k if k >= K_ZEILE && ((k - K_ZEILE) as usize) < KATALOG.len() => {
-                        if umschalten(&mut l, (k - K_ZEILE) as usize) {
+                        if umschalten(&mut l, (k - K_ZEILE) as usize, false) {
                             return;
                         }
                     }

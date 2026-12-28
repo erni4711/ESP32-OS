@@ -1,7 +1,9 @@
 /* ESP32-OS: microSD-Karte (SDMMC-Slot 0, 4 Bit, feste IO-MUX-Pins des P4)
  * als FAT einhängen. Versorgung optional über den internen LDO-Kanal 4. */
+#include <stdbool.h>
 #include <string.h>
 #include "esp_vfs_fat.h"
+#include "diskio_sdmmc.h"
 #include "sdmmc_cmd.h"
 #include "driver/sdmmc_host.h"
 #include "sd_pwr_ctrl_by_on_chip_ldo.h"
@@ -12,6 +14,23 @@ static sdmmc_card_t* karte;
 static sd_pwr_ctrl_handle_t versorgung;
 /* Z21: LDO-Kanal liess sich nicht belegen (nur dann lohnt ein Versuch ohne) */
 static int ldo_fehlte;
+
+/* Eine beschädigte Karte kann eine Dateitabelle nennen, die grösser ist als
+ * die ganze Karte. FatFs rechnet dabei mit 32 Bit und nimmt sie an; Ordner und
+ * Dateien lägen dann mitten in der Tabelle, und Schreiben zerstörte sie. */
+static bool tabelle_passt(void)
+{
+    BYTE laufwerk = ff_diskio_get_pdrv_card(karte);
+    char ort[] = { (char)('0' + laufwerk), ':', '/', 0 };
+    FF_DIR wurzel;
+    if (laufwerk == 0xFF || f_opendir(&wurzel, ort) != FR_OK) {
+        return true; /* nicht lesbar: meldet sich beim Benutzen */
+    }
+    const FATFS* fs = wurzel.obj.fs;
+    bool passt = (uint64_t)fs->fsize * fs->n_fats <= (uint64_t)(fs->database - fs->fatbase);
+    f_closedir(&wurzel);
+    return passt;
+}
 
 /* Liefert ESP_OK (0) oder einen esp_err_t. */
 int esp32os_sd_einbinden(const char* ort, int mit_ldo)
@@ -38,7 +57,13 @@ int esp32os_sd_einbinden(const char* ort, int mit_ldo)
     host.pwr_ctrl_handle = mit_ldo ? versorgung : NULL;
     sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
     slot.width = 4;
-    return esp_vfs_fat_sdmmc_mount(ort, &host, &slot, &cfg, &karte);
+    esp_err_t e = esp_vfs_fat_sdmmc_mount(ort, &host, &slot, &cfg, &karte);
+    if (e == ESP_OK && !tabelle_passt()) {
+        esp_vfs_fat_sdcard_unmount(ort, karte);
+        karte = NULL;
+        e = ESP_FAIL;
+    }
+    return e;
 }
 
 /* 1, wenn der letzte Versuch mit LDO schon am Belegen des Kanals scheiterte. */

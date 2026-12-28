@@ -152,7 +152,19 @@ pub fn pfad_text(roh: &[u8], kodierung: u32) -> String {
             String::from_utf16_lossy(&b[..n].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>())
         }
         3 => String::from_utf8_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]).into_owned(),
-        _ => b.iter().take_while(|&&c| c != 0).map(|&c| char::from_u32(cp866_zu_uni(c)).unwrap_or('?')).collect(),
+        _ => {
+            // In cp866 gibt es kein ä. Dafür stehen seine zwei Bytes in UTF-8,
+            // wie die Konsole sie tippt; als cp866 wäre das erste ein Strich
+            // für Rahmen, und den hat kein Dateiname.
+            let mut b = b.iter().copied().take_while(|&c| c != 0).peekable();
+            let mut text = String::new();
+            while let Some(c) = b.next() {
+                let zweites = if matches!(c, 0xC2 | 0xC3) { b.next_if(|z| (0x80..0xC0).contains(z)) } else { None };
+                let u = zweites.map_or_else(|| cp866_zu_uni(c), |z| u32::from(c & 0x1F) << 6 | u32::from(z & 0x3F));
+                text.push(char::from_u32(u).unwrap_or('?'));
+            }
+            text
+        }
     }
 }
 
@@ -737,6 +749,14 @@ pub fn verknuepfung() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Umlaute ohne Kennbyte: UTF-8 bleibt ganz, cp866 (кот) auch.
+    #[test]
+    fn pfad_mit_umlaut() {
+        assert_eq!(pfad_text("/rd/1/Prüfung à.txt\0x".as_bytes(), 0), "/rd/1/Prüfung à.txt");
+        assert_eq!(pfad_text(b"/sys/\xAA\xAE\xE2", 0), "/sys/кот");
+        assert_eq!(pfad_text(&[0xC3, 0xC4, 0xC2], 0), "├─┬");
+    }
 
     /// Karte gezogen (FATFS: ENODEV, EIO): nicht „Datei ist beschädigt“.
     #[test]

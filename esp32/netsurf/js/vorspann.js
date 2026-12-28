@@ -30,11 +30,18 @@
     return l;
   }
 
+  // „load“ der Bilder: NetSurf meldet es nicht, und Seiten zeigen manches Bild
+  // erst danach. Es kommt darum bald nach dem Setzen von `src`, für Bilder im
+  // HTML vor dem „load“ der Seite.
+  const bilder = new Set();
+  function bildDa(el) { bilder.delete(el); stellen(() => el.dispatchEvent(new Event('load')), 0, [], false); }
+
   // Bei libdom je (Knoten, Typ) einmal für beide Phasen anmelden; Hörer
   // am Fenster laufen über das Dokument (Ende des libdom-Pfads).
   function anmelden(ziel, typ) {
     if (ziel === G) ziel = document;
     if (!(ziel instanceof Node)) return;
+    if (typ === 'load' && ziel.nodeName === 'IMG' && bereit !== 'complete') bilder.add(ziel);
     let s = ziel[ANGEMELDET];
     if (!s) { s = new Set(); Object.defineProperty(ziel, ANGEMELDET, { value: s }); }
     if (s.has(typ)) return;
@@ -244,7 +251,9 @@
   // in Phase 2 je Anmeldung; ausserdem sprudelt libdom auch Ereignisse mit
   // bubbles = false. Hier wird das auf die DOM-Regeln gebracht.
   const AM_ZIEL = Symbol('amZiel');
+  let getippt = -1e4;
   G.__ns_feuern = (knoten, ev, phase) => {
+    if (ev.type === 'click') getippt = performance.now();
     if (knoten === ev.target) {
       if (phase !== 2 || ev[AM_ZIEL]) return;
       Object.defineProperty(ev, AM_ZIEL, { value: true });
@@ -287,9 +296,16 @@
   // ------------------------------------------------------------ Selektoren
   // Unterstützt: * typ #id .klasse [a] [a=w] [a~=w] [a|=w] [a^=w] [a$=w]
   // [a*=w] :first-child :last-child :only-child :nth-child() :nth-last-child()
-  // :first-of-type :last-of-type :not() :checked :disabled :enabled :empty
-  // :root, Kombinatoren " " > + ~ und Listen mit ",".
+  // :first-of-type :last-of-type :only-of-type :not() :is() :where() :has()
+  // :checked :disabled :enabled :empty :root :scope, Kombinatoren " " > + ~ und Listen mit ",".
   const selCache = new Map();
+  // Gültig, aber hier nie erfüllt. Alles andere Unbekannte ist ein Fehler, wie
+  // im Standard: jQuery wertet :visible, :first, :eq() … dann selbst aus.
+  const NIE = new Set(('hover focus active visited focus-within focus-visible target lang dir indeterminate required optional read-only read-write ' +
+    'valid invalid in-range out-of-range placeholder-shown default defined autofill -webkit-autofill fullscreen modal open popover-open host host-context ' +
+    'user-valid user-invalid playing paused target-within before after first-line first-letter').split(' '));
+  const KENNT = new Set(('not is where has first-child last-child only-child first-of-type last-of-type only-of-type nth-child nth-last-child ' +
+    'nth-of-type nth-last-of-type checked disabled enabled empty root scope link any-link').split(' '));
   function selParsen(text) {
     let c = selCache.get(text);
     if (c) return c;
@@ -349,8 +365,10 @@
         }
         if (s[i] === ':') {
           i++;
-          if (s[i] === ':') i++;
+          const teil = s[i] === ':';
+          if (teil) i++;
           const p = name().toLowerCase();
+          if (!teil && !NIE.has(p) && !KENNT.has(p)) throw new SyntaxError(`Selektor nicht verstanden: ${text}`);
           let arg = null;
           if (s[i] === '(') {
             let tiefe = 1, a = '';
@@ -363,7 +381,9 @@
             i++;
             arg = a;
           }
-          if (p === 'not' || p === 'is' || p === 'where') t.pseudo.push([p, selParsen(arg)]);
+          if (teil) t.pseudo.push(['', null]);
+          else if (p === 'not' || p === 'is' || p === 'where') t.pseudo.push([p, selParsen(arg)]);
+          else if (p === 'has') t.pseudo.push([p, selParsen(arg.replace(/(^|,)\s*(?=[>+~])/g, '$1:scope'))]);
           else if (p.startsWith('nth')) t.pseudo.push([p, nth(arg)]);
           else t.pseudo.push([p, arg]);
           irgendwas = true;
@@ -434,13 +454,16 @@
         case 'nth-child': if (!passtNth(arg, geschwisterIndex(el, false, false))) return false; break;
         case 'nth-last-child': if (!passtNth(arg, geschwisterIndex(el, false, true))) return false; break;
         case 'nth-of-type': if (!passtNth(arg, geschwisterIndex(el, true, false))) return false; break;
+        case 'nth-last-of-type': if (!passtNth(arg, geschwisterIndex(el, true, true))) return false; break;
+        case 'only-of-type': if (geschwisterIndex(el, true, false) !== 1 || geschwisterIndex(el, true, true) !== 1) return false; break;
+        case 'scope': if (el !== bezug) return false; break;
+        case 'has': if (!enthaelt(el, arg)) return false; break;
         case 'checked': if (el.getAttribute('checked') === null && el.getAttribute('selected') === null) return false; break;
         case 'disabled': if (el.getAttribute('disabled') === null) return false; break;
         case 'enabled': if (el.getAttribute('disabled') !== null) return false; break;
         case 'empty': if (el.firstChild) return false; break;
         case 'root': if (el.parentNode !== document) return false; break;
         case 'link': case 'any-link': if (el.nodeName !== 'A' || el.getAttribute('href') === null) return false; break;
-        case 'hover': case 'focus': case 'active': case 'visited': case 'focus-within': case 'focus-visible': return false;
         default: return false;
       }
     }
@@ -458,6 +481,18 @@
     return false;
   }
   function passtListe(el, liste) { return liste.some(kette => passtKette(el, kette, kette.length - 1)); }
+  // :scope beim Prüfen; :has() sucht in el und bei + und ~ auch dahinter
+  let bezug = null;
+  function mitBezug(b, f) { const alt = bezug; bezug = b; try { return f(); } finally { bezug = alt; } }
+  function enthaelt(el, liste) {
+    return mitBezug(el, () => {
+      const in_ = (x) => { for (let c = x.firstElementChild; c; c = c.nextElementSibling) if (passtListe(c, liste) || in_(c)) return true; return false; };
+      if (in_(el)) return true;
+      if (liste.some(k => k.some(g => g.komb === '+' || g.komb === '~')))
+        for (let n = el.nextElementSibling; n; n = n.nextElementSibling) if (passtListe(n, liste) || in_(n)) return true;
+      return false;
+    });
+  }
 
   // Was N.suchen von einem Selektor prüfen kann: je Kette vom letzten Glied
   // Name, id, Klassen und das erste Attribut. `genau`: Mehr steht nicht darin.
@@ -472,7 +507,8 @@
     }
     return { genau, f };
   }
-  function abfragen(wurzel, sel, alle) {
+  function abfragen(wurzel, sel, alle) { return mitBezug(wurzel.nodeType === ELEMENT ? wurzel : document.documentElement, () => suchen(wurzel, sel, alle)); }
+  function suchen(wurzel, sel, alle) {
     const liste = selParsen(String(sel)), { genau, f } = liste.wahl ??= vorauswahl(liste);
     if (genau) { const r = N.suchen(wurzel, null, f, alle ? 0 : 1); return alle ? r : r.length ? r[0] : null; }
     const r = [];
@@ -536,7 +572,12 @@
     get nextSibling() { return N.nachbar(this, 3); }
     get previousSibling() { return N.nachbar(this, 4); }
     get childNodes() { return nodeList(N.kinder(this, false)); }
-    get ownerDocument() { return this.nodeType === DOCUMENT ? null : document; }
+    get ownerDocument() {
+      if (this instanceof Document) return null;
+      // nur wenn es Dokumente neben der Seite gibt, danach suchen
+      const w = nebenher ? this.getRootNode() : null;
+      return w instanceof Document ? w : document;
+    }
     get isConnected() { for (let n = this; n; n = n.parentNode) if (n.nodeType === DOCUMENT) return true; return false; }
     hasChildNodes() { return this.firstChild !== null; }
     appendChild(c) { N.baum(0, this, c); return c; }
@@ -547,7 +588,19 @@
     contains(o) { for (; o; o = o.parentNode) if (o === this) return true; return false; }
     isSameNode(o) { return o === this; }
     getRootNode() { let n = this; while (n.parentNode) n = n.parentNode; return n; }
-    compareDocumentPosition(o) { return this.contains(o) ? 20 : o.contains(this) ? 10 : 4; }
+    // 1 getrennt, 2 davor, 4 dahinter, 8 enthält mich, 16 in mir
+    compareDocumentPosition(o) {
+      if (o === this) return 0;
+      const weg = (n) => { const w = []; for (; n; n = n.parentNode) w.unshift(n); return w; };
+      const a = weg(this), b = weg(o);
+      if (a[0] !== b[0]) return 37;
+      let i = 1;
+      while (i < a.length && i < b.length && a[i] === b[i]) i++;
+      if (i === a.length) return 20;
+      if (i === b.length) return 10;
+      for (let n = a[i]; n; n = n.nextSibling) if (n === b[i]) return 4;
+      return 2;
+    }
     // benachbarte Textknoten zusammenlegen, leere entfernen (rekursiv)
     normalize() {
       let k = this.firstChild;
@@ -645,12 +698,13 @@
     return m;
   }
   function stilSchreiben(el, m) {
-    el.setAttribute('style', [...m].map(([k, v]) => `${k}: ${v}`).join('; '));
+    el.setAttribute('style', [...m].map(([k, v]) => `${k}: ${v};`).join(' '));
   }
   function stilObjekt(el) {
     const ziel = {
-      getPropertyValue(n) { return stilLesen(el).get(zuKebab(n)) || ''; },
-      setProperty(n, v) { const m = stilLesen(el); const k = zuKebab(n); if (v === null || v === '') m.delete(k); else m.set(k, String(v)); stilSchreiben(el, m); },
+      getPropertyValue(n) { return (stilLesen(el).get(zuKebab(n)) || '').replace(/\s*!important$/i, ''); },
+      getPropertyPriority(n) { return /!important$/i.test(stilLesen(el).get(zuKebab(n))) ? 'important' : ''; },
+      setProperty(n, v, vorrang) { const m = stilLesen(el); const k = zuKebab(n); if (v === null || v === '') m.delete(k); else m.set(k, v + (vorrang ? ' !important' : '')); stilSchreiben(el, m); },
       removeProperty(n) { const m = stilLesen(el); const k = zuKebab(n); const alt = m.get(k) || ''; m.delete(k); stilSchreiben(el, m); return alt; },
       get cssText() { return el.getAttribute('style') || ''; },
       set cssText(t) { el.setAttribute('style', String(t)); },
@@ -682,7 +736,29 @@
     get localName() { return this.nodeName.toLowerCase(); }
     get namespaceURI() { return 'http://www.w3.org/1999/xhtml'; }
     getAttribute(n) { return N.attr(this, String(n).toLowerCase()); }
-    setAttribute(n, v) { N.attrSetzen(this, String(n).toLowerCase(), String(v)); }
+    setAttribute(n, v) {
+      n = String(n).toLowerCase();
+      N.attrSetzen(this, n, String(v));
+      if (n === 'src' && this.nodeName === 'IMG') bildDa(this);
+    }
+    setAttributeNS(raum, n, v) { this.setAttribute(n, v); }
+    getAttributeNS(raum, n) { return this.getAttribute(n); }
+    hasAttributeNS(raum, n) { return this.hasAttribute(n); }
+    removeAttributeNS(raum, n) { this.removeAttribute(n); }
+    getAttributeNode(n) { const v = this.getAttribute(n); return v === null ? null : { name: n, nodeName: n, value: v, specified: true }; }
+    webkitMatchesSelector(s) { return this.matches(s); }
+    checkVisibility() { return angezeigt(this); }
+    get clientTop() { return 0; }
+    get clientLeft() { return 0; }
+    get prefix() { return null; }
+    get shadowRoot() { return null; }
+    getAnimations() { return []; }
+    scrollTo() { }
+    scrollBy() { }
+    scroll() { }
+    setPointerCapture() { }
+    releasePointerCapture() { }
+    hasPointerCapture() { return false; }
     removeAttribute(n) { N.attrSetzen(this, String(n).toLowerCase()); }
     hasAttribute(n) { return this.getAttribute(n) !== null; }
     hasAttributes() { return N.attrs(this).length > 0; }
@@ -693,12 +769,22 @@
       return soll;
     }
     getAttributeNames() { return N.attrs(this).map(([k]) => k); }
-    get attributes() { const a = N.attrs(this).map(([name, value]) => ({ name, value, nodeName: name, nodeValue: value })); a.getNamedItem = n => a.find(x => x.name === n) || null; return a; }
+    get attributes() {
+      const a = N.attrs(this).map(([name, value]) => ({ name, value, nodeName: name, nodeValue: value }));
+      const fest = (n, value) => { if (!(n in a)) Object.defineProperty(a, n, { value }); };
+      fest('item', i => a[i] || null);
+      fest('getNamedItem', n => a.find(x => x.name === n) || null);
+      fest('setNamedItem', x => { this.setAttribute(x.name, x.value); });
+      fest('removeNamedItem', n => { this.removeAttribute(n); });
+      for (const x of a) fest(x.name, x); // attributes.lang.value
+      return a;
+    }
     get id() { return this.getAttribute('id') || ''; }
     set id(v) { this.setAttribute('id', v); }
     get className() { return this.getAttribute('class') || ''; }
     set className(v) { this.setAttribute('class', v); }
     get classList() { return new DOMTokenList(this, 'class'); }
+    set classList(v) { this.className = v; }
     get innerHTML() { let s = ''; for (let c = this.firstChild; c; c = c.nextSibling) s += serialisieren(c, this); return s; }
     set innerHTML(h) {
       while (this.firstChild) this.removeChild(this.firstChild);
@@ -735,8 +821,11 @@
     get title() { return this.getAttribute('title') || ''; }
     set title(v) { this.setAttribute('title', v); }
     get lang() { return this.getAttribute('lang') || ''; }
+    set lang(v) { this.setAttribute('lang', v); }
     get dir() { return this.getAttribute('dir') || ''; }
-    get tabIndex() { return +(this.getAttribute('tabindex') || -1); }
+    set dir(v) { this.setAttribute('dir', v); }
+    get tabIndex() { return +(this.getAttribute('tabindex') ?? (/^(A|BUTTON|INPUT|SELECT|TEXTAREA|IFRAME|SUMMARY)$/.test(this.nodeName) ? 0 : -1)); }
+    set tabIndex(v) { this.setAttribute('tabindex', v); }
     click() { this.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); }
     // Textfelder bekommen bzw. verlieren NetSurfs Schreibmarke (B7)
     focus() { if (N.aktivesFeld() === this) return; N.feldFokus(this, true); this.dispatchEvent(new FocusEvent('focus')); }
@@ -747,7 +836,7 @@
       const m = N.masse(this), a = N.ansicht();
       return m ? rechteck(m[0] - a[2], m[1] - a[3], m[2], m[3]) : rechteck(0, 0, 0, 0);
     }
-    getClientRects() { const r = this.getBoundingClientRect(); return r.width || r.height ? [r] : []; }
+    getClientRects() { return angezeigt(this) ? [this.getBoundingClientRect()] : []; }
     get offsetWidth() { const m = N.masse(this); return m ? m[2] : 0; }
     get offsetHeight() { const m = N.masse(this); return m ? m[3] : 0; }
     get offsetLeft() { const m = N.masse(this); return m ? m[0] : 0; }
@@ -760,6 +849,7 @@
     get scrollTop() { return this === document.documentElement || this === document.body ? N.ansicht()[3] : 0; }
     set scrollTop(v) { if (this === document.documentElement || this === document.body) N.rollenNach(N.ansicht()[2], Number(v) || 0); }
     get scrollLeft() { return this === document.documentElement || this === document.body ? N.ansicht()[2] : 0; }
+    set scrollLeft(v) { if (this === document.documentElement || this === document.body) N.rollenNach(Number(v) || 0, N.ansicht()[3]); }
     scrollIntoView() { const m = N.masse(this); if (m) N.rollenNach(N.ansicht()[2], m[1]); }
   }
   mischen(Element.prototype, Eltern);
@@ -775,6 +865,7 @@
         if (art === 'bool') return v !== null;
         if (art === 'url') return v === null ? '' : new URL(v, document.baseURI).href;
         if (art === 'zahl') return v === null ? 0 : +v;
+        if (art === 'eins') return +v || 1;
         return v === null ? '' : v;
       },
       set(v) {
@@ -783,11 +874,44 @@
       },
     });
   }
+  // Hat el eine Box oder bekäme es eine? Vor dem ersten Layout zählt der Stil.
+  function angezeigt(el) {
+    if (!el.isConnected) return false;
+    for (let e = el; e && e.nodeType === ELEMENT; e = e.parentNode) {
+      if (N.masse(e)) return true;
+      if ((N.stil(e) || e.style).display === 'none') return false;
+    }
+    return true;
+  }
+  // Listen, aus denen man auch mit id oder name greift; gleichnamige
+  // Optionsfelder zusammen, mit dem Wert des gewählten
+  function benannt(l) {
+    for (const e of [...l]) for (const a of ['id', 'name']) {
+      const k = e.getAttribute(a);
+      if (!k || /^\d+$/.test(k)) continue;
+      const da = Object.getOwnPropertyDescriptor(l, k);
+      if (!da) { if (!(k in l)) Object.defineProperty(l, k, { value: e, configurable: true }); continue; }
+      if (da.value === e || !da.value || a === 'id') continue;
+      if (Array.isArray(da.value)) { if (!da.value.includes(e)) da.value.push(e); continue; }
+      const g = nodeList([da.value, e]);
+      Object.defineProperty(g, 'value', {
+        get() { const o = this.find(x => x.checked); return o ? o.value : ''; },
+        set(v) { const o = this.find(x => x.value === String(v)); if (o) o.checked = true; },
+      });
+      Object.defineProperty(l, k, { value: g, configurable: true });
+    }
+    return l;
+  }
   class HTMLElement extends Element {}
   const P = HTMLElement.prototype;
   for (const [n, a, t] of [['href', 'href', 'url'], ['src', 'src', 'url'], ['action', 'action', 'url'], ['name', 'name'], ['type', 'type'],
     ['alt', 'alt'], ['rel', 'rel'], ['target', 'target'], ['placeholder', 'placeholder'], ['htmlFor', 'for'],
     ['disabled', 'disabled', 'bool'], ['readOnly', 'readonly', 'bool'], ['required', 'required', 'bool'], ['open', 'open', 'bool'],
+    ...['srcset', 'sizes', 'loading', 'decoding', 'fetchPriority', 'crossOrigin', 'media', 'as', 'integrity', 'nonce', 'poster', 'download', 'rel', 'hreflang', 'pattern', 'min', 'max', 'step',
+      'autocomplete', 'inputMode', 'enctype', 'label', 'scope', 'headers', 'align', 'accessKey', 'role', 'popover', 'slot', 'draggable', 'spellcheck', 'translate'].map(n => [n, n.toLowerCase()]),
+    ...['ariaLabel', 'ariaExpanded', 'ariaHidden', 'ariaSelected', 'ariaPressed', 'ariaCurrent', 'ariaDisabled'].map(n => [n, 'aria-' + n.slice(4).toLowerCase()]),
+    ...['noValidate', 'autofocus', 'autoplay', 'controls', 'loop', 'inert', 'async', 'defer', 'noModule'].map(n => [n, n.toLowerCase(), 'bool']),
+    ['colSpan', 'colspan', 'eins'], ['rowSpan', 'rowspan', 'eins'], ['maxLength', 'maxlength', 'zahl'], ['minLength', 'minlength', 'zahl'], ['size', 'size', 'zahl'],
     ['multiple', 'multiple', 'bool'], ['width', 'width', 'zahl'], ['height', 'height', 'zahl'], ['method', 'method'], ['content', 'content']])
     attrEigenschaft(P, n, a, t);
   // Formularfelder (B7): libdom hält den aktuellen Wert eines input im
@@ -813,6 +937,7 @@
   Object.defineProperty(P, 'defaultChecked', {
     configurable: true,
     get() { return this.nodeName === 'INPUT' ? N.vorgabe(this)[1] : false; },
+    set(v) { this.toggleAttribute('checked', !!v); },
   });
   // Auswahllisten: selected der option-Elemente ist der Stand (libdom),
   // NetSurfs Liste zieht nach (N.auswahlNachziehen)
@@ -877,9 +1002,55 @@
       else this.setAttribute('value', v);
     },
   });
-  Object.defineProperty(P, 'options', { configurable: true, get() { return this.querySelectorAll('option'); } });
-  Object.defineProperty(P, 'elements', { configurable: true, get() { return this.querySelectorAll('input,select,textarea,button'); } });
+  // `options.length = 0` leert die Liste, `options[0] = new Option(…)` füllt sie
+  Object.defineProperty(P, 'options', {
+    configurable: true,
+    get() {
+      const s = this;
+      return new Proxy(s.querySelectorAll('option'), {
+        set(l, k, v) {
+          if (k === 'length') { for (const o of l.slice(v)) o.remove(); } else if (k === 'selectedIndex') s.selectedIndex = v; else if (l[k]) { if (v) l[k].replaceWith(v); else l[k].remove(); } else if (v) s.appendChild(v);
+          return Reflect.set(l, k, v);
+        },
+        get(l, k) { return k === 'selectedIndex' ? s.selectedIndex : k === 'add' ? (o, vor) => s.add(o, vor) : k === 'remove' ? (i) => s.remove(i) : l[k]; },
+      });
+    },
+  });
+  Object.defineProperty(P, 'elements', { configurable: true, get() { return benannt(this.querySelectorAll('input,select,textarea,button')); } });
+  // form.feld: Felder auch unter ihrem Namen (alte Seiten)
+  const formular = new Proxy(Object.create(P, { length: { get() { return this.elements.length; } } }), {
+    get(z, k, wer) { return typeof k !== 'string' || k in z ? Reflect.get(z, k, wer) : wer.elements[k]; },
+  });
   Object.defineProperty(P, 'form', { configurable: true, get() { return this.closest('form'); } });
+  const auswahlliste = Object.create(P, Object.getOwnPropertyDescriptors({
+    get length() { return this.options.length; },
+    set length(n) { this.options.length = n; },
+    get selectedOptions() { return nodeList([...this.options].filter(o => o.selected)); },
+    item(i) { return this.options[i] || null; },
+    namedItem(n) { return benannt(this.options)[n] || null; },
+    remove(i) { if (i === undefined) Kind.remove.call(this); else if (this.options[i]) this.options[i].remove(); },
+  }));
+  Object.defineProperty(P, 'text', {
+    configurable: true,
+    get() { return this.nodeName === 'OPTION' ? this.textContent.trim().replace(/\s+/g, ' ') : ['A', 'SCRIPT', 'TITLE'].includes(this.nodeName) ? this.textContent : undefined; },
+    set(v) { if (this.text !== undefined) this.textContent = v; else Object.defineProperty(this, 'text', { value: v, writable: true, configurable: true }); },
+  });
+  Object.defineProperty(P, 'index', { configurable: true, get() { const s = this.nodeName === 'OPTION' && liste(this); return s ? [...s.options].indexOf(this) : this.nodeName === 'OPTION' ? 0 : undefined; } });
+  for (const [k, f] of Object.entries({
+    complete: () => true, decode: () => () => Promise.resolve(), currentSrc: (b) => b.src,
+    naturalWidth: (b) => { const m = N.masse(b); return (m && m[6]) || b.width || 1; },
+    naturalHeight: (b) => { const m = N.masse(b); return (m && m[7]) || b.height || 1; },
+  })) Object.defineProperty(P, k, { configurable: true, get() { return this.nodeName === 'IMG' ? f(this) : undefined; } });
+  for (const [k, w] of Object.entries({ paused: true, currentTime: 0, readyState: 0, ended: false, muted: true, pause() { }, load() { }, canPlayType: () => '' }))
+    Object.defineProperty(P, k, { configurable: true, get() { return this.nodeName === 'VIDEO' || this.nodeName === 'AUDIO' ? w : undefined; }, set() { } });
+  // Seltenes: js/nachschub.js, erst beim ersten Zugriff
+  for (const k of ('rows tBodies tHead tFoot caption cells rowIndex sectionRowIndex cellIndex createTHead createTBody createTFoot insertRow deleteRow insertCell deleteCell ' +
+    'validity validationMessage willValidate setCustomValidity checkValidity reportValidity labels animate play').split(' ')) Object.defineProperty(P, k, {
+    configurable: true,
+    get() { return mehr('teilVon')(k, this); },
+    set(v) { if (k === 'rows') this.setAttribute(k, v); else Object.defineProperty(this, k, { value: v, writable: true, configurable: true }); },
+  });
+  Node.prototype.isEqualNode = function (o) { return mehr('el').isEqualNode.call(this, o); };
   // submit() schickt ohne Ereignis ab (wie im Standard), requestSubmit()
   // erst nach „submit“, das ein Skript abbrechen kann
   P.submit = function () { if (this.nodeName === 'FORM') N.absenden(this); };
@@ -906,6 +1077,7 @@
     get() { if (this.nodeName === 'A') try { return new URL(this.href)[k]; } catch (e) { return ''; } },
     set(v) {
       if (this.nodeName !== 'A') { Object.defineProperty(this, k, { value: v, writable: true, configurable: true }); return; }
+      if (!this.href) return;
       const u = new URL(this.href); u[k] = v; this.href = u.href;
     },
   });
@@ -985,6 +1157,7 @@
     get activeElement() { return N.aktivesFeld() || this.body; }
     get referrer() { return ''; }
     get domain() { try { return new URL(adresse()).hostname; } catch (e) { return ''; } }
+    set domain(v) { }
     // http(s): NetSurfs Cookie-Ablage (B7; $Version/$Path
     // der RFC-2965-Form weglassen); sonst nur für diese Seite
     get cookie() {
@@ -996,8 +1169,8 @@
       if (N.cookieSetzen(String(s)) !== null) return;
       const [kv] = String(s).split(';'); const i = kv.indexOf('='); if (i > 0) cookies.set(kv.slice(0, i).trim(), kv.slice(i + 1).trim());
     }
-    get forms() { return this.querySelectorAll('form'); }
-    get images() { return this.querySelectorAll('img'); }
+    get forms() { return benannt(this.querySelectorAll('form')); }
+    get images() { return benannt(this.querySelectorAll('img')); }
     get links() { return this.querySelectorAll('a[href],area[href]'); }
     get scripts() { return this.querySelectorAll('script'); }
     get styleSheets() { return []; }
@@ -1011,6 +1184,22 @@
     importNode(n, tief) { return n.cloneNode(tief); }
     adoptNode(n) { if (n.parentNode) n.parentNode.removeChild(n); return n; }
     createEvent(t) { return new (/Mouse/.test(t) ? MouseEvent : /Key/.test(t) ? KeyboardEvent : /Custom/.test(t) ? CustomEvent : Event)(''); }
+    createRange() { return new G.Range(); }
+    createTreeWalker(w, was, f) { return new G.TreeWalker(w, was, f); }
+    createNodeIterator(w, was, f) { return new G.NodeIterator(w, was, f); }
+    getSelection() { return mehr('auswahl'); }
+    get scrollingElement() { return this.documentElement; }
+    get doctype() { return null; }
+    get fullscreenElement() { return null; }
+    get fullscreenEnabled() { return false; }
+    get anchors() { return this.querySelectorAll('a[name]'); }
+    get dir() { return this.documentElement.dir; }
+    set dir(v) { this.documentElement.dir = v; }
+    get lastModified() { return new Date().toLocaleString('en-US'); }
+    get fonts() { return { ready: Promise.resolve(this), status: 'loaded', size: 0, load: () => Promise.resolve([]), check: () => true, add() { }, forEach() { }, addEventListener() { }, removeEventListener() { } }; }
+    execCommand() { return false; }
+    queryCommandSupported() { return false; }
+    elementsFromPoint() { return []; }
     hasFocus() { return true; }
     write(...t) { const b = this.body || this.documentElement; if (b) b.insertAdjacentHTML('beforeend', t.join('')); }
     writeln(...t) { this.write(...t, '\n'); }
@@ -1023,7 +1212,9 @@
   onDefinieren(Document.prototype);
   // Ein Dokument neben der Seite, zum Zerlegen von HTML: ein Fragment, das sich
   // wie ein Dokument benimmt. (Ohne läuft jQuery 3 gar nicht erst an.)
+  let nebenher = false;
   function neuesDokument(titel) {
+    nebenher = true;
     const d = Object.setPrototypeOf(document.createDocumentFragment(), Document.prototype), h = d.createElement('html');
     h.append(d.createElement('head'), d.createElement('body'));
     d.append(h);
@@ -1038,7 +1229,7 @@
 
   G.__ns_proto = (typ, name) => {
     switch (typ) {
-      case ELEMENT: return HTMLElement.prototype;
+      case ELEMENT: return name === 'FORM' ? formular : name === 'SELECT' ? auswahlliste : HTMLElement.prototype;
       case TEXT: case CDATA: return Text.prototype;
       case COMMENT: return Comment.prototype;
       case DOCUMENT: return Document.prototype;
@@ -1092,6 +1283,8 @@
     if (typ === 'DOMContentLoaded') dclFeuern();
     if (typ === 'load') {
       dclFeuern();
+      for (const b of bilder) if (b.isConnected) b.dispatchEvent(new Event('load'));
+      bilder.clear();
       bereit = 'complete';
       document.dispatchEvent(new Event('readystatechange'));
       const ev = new Event('load');
@@ -1266,7 +1459,8 @@
   class URL {
     constructor(url, basis) {
       url = String(url).trim();
-      let m = URL_RE.exec(url);
+      // (eingebettete Bilder sind oft Hunderte KB lang: zu viel für den Ausdruck)
+      let m = /^data:/i.test(url) ? [url, 'data', , , , , url.slice(5)] : URL_RE.exec(url);
       if (!m) {
         if (basis === undefined) throw new TypeError(`Ungültige URL: ${url}`);
         const b = basis instanceof URL ? basis : new URL(basis);
@@ -1299,6 +1493,7 @@
     get port() { return this._port; }
     set port(v) { this._port = String(v); }
     get host() { return this._host + (this._port ? ':' + this._port : ''); }
+    set host(v) { const [h, p] = String(v).split(':'); this.hostname = h; if (p !== undefined) this.port = p; }
     get origin() { return this._hierarchisch ? `${this._protokoll}//${this.host}` : 'null'; }
     get pathname() { return this._pfad; }
     set pathname(v) { this._pfad = pfadAufloesen(String(v)); }
@@ -1765,6 +1960,20 @@
   }
   class AbortController { constructor() { this.signal = new AbortSignal(); } abort(grund) { this.signal._abbrechen(grund); } }
 
+  // Seltenes liegt in js/nachschub.js: erst beim ersten Zugriff übersetzt
+  let nachschub;
+  function mehr(k) { return (nachschub ??= N.nachschub()(G, feldArt))[k]; }
+  for (const k of ['Intl', 'FormData', 'NodeFilter', 'TreeWalker', 'NodeIterator', 'Range', 'structuredClone', 'TextEncoder', 'TextDecoder']) Object.defineProperty(G, k, {
+    configurable: true,
+    get: () => mehr(k),
+    set(v) { Object.defineProperty(G, k, { value: v, writable: true, configurable: true }); },
+  });
+  G.getSelection = () => mehr('auswahl');
+  Number.prototype.toLocaleString = function (l, o) { return mehr('zahl')(this, l, o); };
+  Date.prototype.toLocaleDateString = function (l, o) { return mehr('datum')(this, l, o, true, false); };
+  Date.prototype.toLocaleTimeString = function (l, o) { return mehr('datum')(this, l, o, false, true); };
+  Date.prototype.toLocaleString = function (l, o) { return mehr('datum')(this, l, o, true, true); };
+
   // Klassen und Fensterobjekte global
   Object.assign(G, {
     EventTarget, Event, CustomEvent, UIEvent, MouseEvent, KeyboardEvent, FocusEvent, InputEvent,
@@ -1775,7 +1984,29 @@
   });
   for (const t of ['Div', 'Span', 'Anchor', 'Image', 'Input', 'Button', 'Form', 'Select', 'Option', 'TextArea', 'Script', 'Style', 'Link',
     'Meta', 'Body', 'Head', 'Html', 'Paragraph', 'Heading', 'UList', 'OList', 'LI', 'Table', 'TableRow', 'TableCell', 'Label', 'IFrame',
-    'Canvas', 'Video', 'Audio', 'Template', 'Pre', 'BR', 'HR', 'Title']) G[`HTML${t}Element`] = HTMLElement;
+    'Canvas', 'Video', 'Audio', 'Template', 'Pre', 'BR', 'HR', 'Title', 'Media', 'Unknown', 'FieldSet', 'Picture', 'Source', 'Slot', 'Dialog', 'Details', 'Object', 'Embed', 'Track', 'TableSection']) G[`HTML${t}Element`] = HTMLElement;
+  for (const t of ['Pointer', 'Wheel', 'Drag']) G[t + 'Event'] = class extends MouseEvent { constructor(a, i) { super(a, i); Object.assign(this, { pointerId: 1, pointerType: 'mouse', deltaX: 0, deltaY: 0, deltaMode: 0 }, i); } };
+  for (const t of ['Touch', 'Composition']) G[t + 'Event'] = class extends UIEvent { constructor(a, i) { super(a, i); Object.assign(this, { touches: [], changedTouches: [], targetTouches: [] }, i); } };
+  for (const t of ['Animation', 'Transition', 'Error', 'PromiseRejection', 'PopState', 'HashChange', 'Message', 'Storage', 'Submit', 'Progress', 'PageTransition', 'Clipboard', 'Toggle'])
+    G[t + 'Event'] = class extends Event { constructor(a, i) { super(a, i); for (const k of Object.keys(i || {})) if (!(k in this)) this[k] = i[k]; } };
+  // Eigene Elemente: Wir nehmen die Anmeldung an, bauen sie aber nicht um. Ihr
+  // Inhalt aus dem HTML bleibt stehen, und das Skript läuft weiter.
+  const eigene = new Map();
+  G.customElements = { define(n, k) { eigene.set(n, k); }, get: (n) => eigene.get(n), whenDefined: (n) => eigene.has(n) ? Promise.resolve(eigene.get(n)) : new Promise(() => { }), upgrade() { } };
+  G.PerformanceObserver = class { observe() { } disconnect() { } takeRecords() { return []; } static get supportedEntryTypes() { return []; } };
+  G.XMLSerializer = class { serializeToString(n) { return serialisieren(n); } };
+  G.visualViewport = Object.assign(new EventTarget(), { scale: 1, offsetLeft: 0, offsetTop: 0, pageLeft: 0, pageTop: 0 });
+  for (const k of ['width', 'height']) Object.defineProperty(G.visualViewport, k, { get: () => N.ansicht()[k === 'width' ? 0 : 1] });
+  Object.assign(G, { closed: false, opener: null, name: '', status: '', length: 0, isSecureContext: N.adresse().startsWith('https:'), open: fenster, close() { }, stop() { }, reportError: melden });
+  // Ein neues Fenster gibt es nicht: Nach einem Tippen öffnet es hier, von
+  // allein (Werbung) gar nicht
+  function fenster(u) { if (u && performance.now() - getippt < 1000) location.href = new URL(u, document.baseURI).href; return null; }
+  // Alte Namen am Ereignis
+  for (const E of [Event, NativesEreignis]) Object.defineProperties(E.prototype, {
+    srcElement: { configurable: true, get() { return this.target; } },
+    returnValue: { configurable: true, get() { return !this.defaultPrevented; }, set(v) { if (v === false) this.preventDefault(); } },
+    cancelBubble: { configurable: true, get() { return !!this[STOPP]; }, set(v) { if (v) this.stopPropagation(); } },
+  });
   // Was c/js_quickjs.c hier ruft, ersetzt keine Seite
   for (const k of Object.keys(G)) if (k.startsWith('__ns_')) Object.defineProperty(G, k, { writable: false, configurable: false, enumerable: false });
   onDefinieren(Object.getPrototypeOf(G) === Object.prototype ? G : G);

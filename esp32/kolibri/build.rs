@@ -19,6 +19,9 @@ fn main() {
         let mut b = cc::Build::new();
         b.compiler("C:/Program Files/LLVM/bin/clang-cl.exe");
         b.flag("-Wno-everything").include("include");
+        // Was nie einen Wert bekam, darf niemand lesen: Am PC geht es oft gut,
+        // auf dem Gerät stürzte `echo` daran ab.
+        b.flag("-Werror=uninitialized").flag("-Werror=sometimes-uninitialized");
         b
     };
     let mut z = neu();

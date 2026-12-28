@@ -301,7 +301,7 @@ fn symbole_raeumen() -> bool {
         let mut c = SYMBOL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let (vorher, jetzt) = (c.len(), kern::zeit::hundertstel());
         c.retain(|b| jetzt.wrapping_sub(b.t) < 200);
-        c.len() < vorher || c.iter_mut().any(|b| kern::im_pool_hoeher(&mut b.bild.px))
+        c.len() < vorher || c.iter_mut().any(|b| kern::im_pool_hoeher(&mut b.bild.px)) || crate::glassymbole::kacheln_ruecken() || crate::einstellungen::geraet_ruecken()
     })
 }
 
@@ -1871,6 +1871,37 @@ struct Griff {
     hinein: Option<usize>,
 }
 
+/// Was von `ganz` übrig bleibt, wenn `teile` fehlen.
+#[cfg_attr(target_os = "espidf", optimize(size))]
+fn ohne_teile(ganz: ui::Lage, teile: &[ui::Lage]) -> Vec<ui::Lage> {
+    let mut rest = vec![ganz];
+    for &(x, y, w, h) in teile {
+        let mut neu = Vec::with_capacity(rest.len() + 3);
+        for (rx, ry, rw, rh) in rest {
+            let (x0, y0, x1, y1) = (x.max(rx), y.max(ry), (x + w).min(rx + rw), (y + h).min(ry + rh));
+            if x0 >= x1 || y0 >= y1 {
+                neu.push((rx, ry, rw, rh));
+                continue;
+            }
+            neu.extend([(rx, ry, rw, y0 - ry), (rx, y0, x0 - rx, y1 - y0), (x1, y0, rx + rw - x1, y1 - y0), (rx, y1, rw, ry + rh - y1)].into_iter().filter(|l| l.2 > 0 && l.3 > 0));
+        }
+        rest = neu;
+    }
+    rest
+}
+
+/// So lange wartet der Schreibtisch vor jedem Teil (ms, nur Tests).
+#[cfg(not(target_os = "espidf"))]
+pub static TEST_BREMSE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn test_bremse() {
+    #[cfg(not(target_os = "espidf"))]
+    match TEST_BREMSE.load(R) {
+        0 => {}
+        ms => std::thread::sleep(std::time::Duration::from_millis(ms.into())),
+    }
+}
+
 /// Desktop zeichnen; true = Widgets sind zu sehen (Z50). `ordnen`: im
 /// Modus „Anordnen“ (Z55) mit dem gerade gezogenen Teil – dann Raster statt
 /// Knöpfen; der ganze Desktop ist Zeichenfläche (Finger zieht).
@@ -1894,7 +1925,29 @@ fn icon_zeichnen(
     let k = kulisse.as_deref();
     sys::neuzeichnen(1);
     sys::fenster((w - 1) as u32, (h - 1) as u32, 0x41_000000, 0, None);
-    grund_malen(w, h, k, ersatz);
+    // Dauert es lange (Speicher geräumt, ein anderes Programm rechnet), zeigt
+    // der Bildschirm den Stand mittendrin. Darum bleibt jedes Teil stehen, bis
+    // sein neues da ist: Den Grund darunter malt es selbst, der Rest zuerst.
+    let programme = desktop_programme();
+    let kacheln = lage.plaetze(stand);
+    let einzeln_ab = k.filter(|_| ordnen.is_none() && !alt);
+    match einzeln_ab {
+        Some(k) => {
+            let mut teile: Vec<ui::Lage> = kacheln.iter().map(|p| p.l).collect();
+            teile.extend(programme.iter().enumerate().filter_map(|(i, a)| lage.app(i, a.programm)));
+            if let Lage::Frei(a) = lage {
+                teile.extend(a.teile.iter().filter(|t| matches!(t.0, Teil::Ordner(_))).map(|&(t, c, r)| crate::anordnung::rechteck(t, c, r)));
+            }
+            let rest = ohne_teile((0, 0, w, h), &teile);
+            sys::malen(|z| rest.iter().for_each(|&l| k.einsetzen(z, l, (0, 0))));
+        }
+        None => grund_malen(w, h, k, ersatz),
+    }
+    let grund = |z: &mut kern::grafik::Zeichner<'_>, l: ui::Lage| {
+        if let Some(k) = einzeln_ab {
+            k.einsetzen(z, l, (0, 0));
+        }
+    };
     // Z55: im Modus „Anordnen“ leere Zellen und Teile sanft hinterlegt, das
     // gezogene kräftig
     if let (Some(Griff { gezogen, hinein }), Lage::Frei(a)) = (ordnen, lage) {
@@ -1926,7 +1979,6 @@ fn icon_zeichnen(
         });
     }
     let mut knoepfe = Vec::new();
-    let programme = desktop_programme();
     // Zeiten fürs Log: Symbolbilder holen, alle Programme, Ordner, Widgets
     let (t_grund, mut symbole, mut einzeln) = (sys::zeit_ns(), 0, String::new());
     for (i, a) in programme.iter().enumerate() {
@@ -1943,7 +1995,9 @@ fn icon_zeichnen(
             continue;
         }
         let farbe = name_farbe(k, (x, y, zw, zh));
+        test_bremse();
         sys::malen(|z| {
+            grund(z, (x, y, zw, zh));
             s.mit(|s| crate::symbole::zeichnen_auf(sf, z, s, (x + zw / 2, y + 6 + SYM / 2), SYM, k));
             z_name(z, (x, y, zw, zh), a.name(), farbe);
         });
@@ -1973,6 +2027,7 @@ fn icon_zeichnen(
             }
             let (bilder, farbe, titel) = (crate::ordner::kachelbilder(&o.programme()), name_farbe(k, l), o.titel());
             sys::malen(|z| {
+                grund(z, l);
                 crate::ordner::z_kachel(z, &bilder, (l.0 + l.2 / 2, l.1 + 6 + SYM / 2), SYM, k);
                 z_name(z, l, &titel, farbe);
             });
@@ -1980,10 +2035,10 @@ fn icon_zeichnen(
     }
     let t_ordner = sys::zeit_ns();
     // Z50/Z55: Widgets an ihrer Stelle im Raster
-    let kacheln = lage.plaetze(stand);
     STAPEL_DA.store(kacheln.iter().any(|p| p.arten.len() > 1), R);
     for p in &kacheln {
         let t = sys::zeit_ns();
+        test_bremse();
         p.malen(stand, k);
         einzeln += &format!(" {:?} {}", p.art(), (sys::zeit_ns() - t) / 1_000_000);
         if let (Some(Griff { gezogen: Some(i), .. }), Lage::Frei(a), false) = (ordnen, lage, alt)
@@ -2831,10 +2886,35 @@ pub fn waechter() {
         if !matches!(name.as_str(), "@meldung" | "@fotos" | "@hintergrund") {
             absturz_melden(&name, &grund);
         }
+        // (was in `…` steht, kann aus einer Datei des Nutzers sein)
+        absturz_aufschreiben(&format!("{name}: {}{genauer}", grund.split('`').next().unwrap_or_default()));
         if DIENSTE.contains(&name.as_str()) {
             let _ = kern::starte_name(&name);
         }
     }
+}
+
+/// Board, Fassung und Prüfsumme des laufenden Abbilds (setzt die Firmware).
+pub static ABBILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// So oft je Start, damit ein Dienst, der immer wieder abstürzt, nicht
+/// dauernd in den Flash schreibt.
+const BERICHTE: u32 = 10;
+
+/// Damit sich ein Absturz auch später noch untersuchen lässt: Fassung, Grund
+/// und Codeadressen in eine Datei (keine Namen, keine Adressen von Seiten).
+/// Die letzten paar bleiben.
+pub fn absturz_aufschreiben(was: &str) {
+    const DATEI: &str = "/sys/settings/crash.txt";
+    static ZAHL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    if ZAHL.fetch_add(1, core::sync::atomic::Ordering::Relaxed) >= BERICHTE {
+        return;
+    }
+    crate::dateimanager::nachholen(DATEI);
+    let alt = crate::notizen::anfang(DATEI, 8192).unwrap_or_default();
+    let ab = alt.len().saturating_sub(3000);
+    let ab = if ab == 0 { 0 } else { alt.get(ab..).and_then(|r| r.find("\n\n")).map_or(alt.len(), |i| ab + i + 2) };
+    let neu = format!("{}{}\n{was}\n\n", &alt[ab..], ABBILD.get().map_or("PC", |a| a));
+    crate::dateimanager::ersetzen(DATEI, neu.as_bytes());
 }
 
 /// Grund, wenn der Speicher des Programms nicht reichte.

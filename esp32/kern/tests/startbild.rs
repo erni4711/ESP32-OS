@@ -351,17 +351,27 @@ fn tipps(a: &mut Anzeige, m: Mass) {
         }
     };
     for (nach, klicks) in [(60, 0), (260, 1)] {
-        let pid = leeres(a, 500, 0);
-        bild(a, nach);
+        // (auf einem vollen Rechner kommt der frühe Tipp vielleicht zu spät:
+        // dann noch einmal)
+        let (pid, auf) = loop {
+            let auf = Instant::now();
+            let pid = leeres(a, 500, 0);
+            bild(a, nach);
+            if klicks > 0 || auf.elapsed() < Duration::from_millis(150) {
+                break (pid, auf);
+            }
+            beenden(a, pid);
+        };
         let vorher = KLICKS.load(SeqCst);
         let ort = knopf(pid, 7);
         sys::eingabe::leuchten(Some(ort));
         assert!(!a.bild("Tipp") || nach < 200, "{m:?}: Im leeren Fenster leuchtet ein Knopf");
         sys::eingabe::leuchten(None);
         tippen(ort);
+        let getippt = auf.elapsed();
         assert_eq!(STAND.load(SeqCst), 1, "{m:?}: Es malt noch");
         a.ruhe("Tipp");
-        assert_eq!(KLICKS.load(SeqCst) - vorher, klicks, "{m:?}, Tipp nach {nach} ms");
+        assert_eq!(KLICKS.load(SeqCst) - vorher, klicks, "{m:?}, Tipp nach {nach} ms ({getippt:?})");
         // Danach gilt wieder jeder
         tippen(ort);
         a.ruhe("Tipp");

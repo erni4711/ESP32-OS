@@ -131,9 +131,9 @@ fn hinterlegen(bild: &mut dekoder::Rgba) {
     }
 }
 
-/// So viele Punkte Vorschaubild hält eine Liste (64 Bilder zu 2,3 KB, auf dem
-/// Waveshare 16); was zu sehen ist, bleibt immer.
-const HALTEN: usize = 64 * (SEITE * SEITE) as usize;
+/// So viele Punkte Vorschaubild hält eine Liste (96 Bilder zu 2,3 KB, auf dem
+/// Waveshare 24); was sie wünscht, bleibt immer.
+const HALTEN: usize = 96 * (SEITE * SEITE) as usize;
 /// So viel bleibt dem Programm mit der Liste beim Laden frei.
 const RESERVE: u64 = 256 * 1024;
 /// Seite eines Vorschaubilds in einer Liste.

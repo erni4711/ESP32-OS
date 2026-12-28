@@ -1521,7 +1521,7 @@ pub fn programm() {
                 }
                 mit_text(&mut z, |r, lauf, malen| r.auftraege(lauf, malen));
                 let px = sys::rollen().1;
-                if (sys::maus(1) >> 16) as u16 as i16 as i32 >= mass().text.0 - 6 || z.modus.get() {
+                if sys::wisch_x() >= mass().text.0 - 6 || z.modus.get() {
                     // über dem Text: ihn rollen (ohne Schreibmarke)
                     if core::mem::take(&mut z.tippt) {
                         text_zeichnen(&mut z);

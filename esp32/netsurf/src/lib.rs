@@ -499,15 +499,16 @@ fn bild_passt(_pixel: u64, _dazu: u64) -> bool {
 /// Y1: Speicher, den ein verkleinertes Dekodieren (siehe [`dekodieren_in`])
 /// höchstens brauchen darf – am Board, was frei und am Stück frei ist,
 /// abzüglich der Reserven wie in [`bild_passt`]; am PC unbegrenzt.
+/// `in_stuecken`: Der Dekoder braucht nichts Grosses am Stück (JPEG).
 #[cfg(target_pointer_width = "32")]
-fn bild_budget() -> u64 {
-    let gesamt = kern::sys::programm_speicher_frei().map_or(u64::MAX, |f| (f as u64).saturating_sub(512 * 1024) / 2);
+fn bild_budget(in_stuecken: bool) -> u64 {
+    let frei = kern::sys::programm_speicher_frei().map_or(u64::MAX, |f| (f as u64).saturating_sub(512 * 1024));
     let am_stueck = kern::sys::programm_speicher_groesster_block().map_or(u64::MAX, |g| (g as u64).saturating_sub(64 * 1024));
-    gesamt.min(am_stueck)
+    if in_stuecken && am_stueck >= 128 * 1024 { frei } else { am_stueck.min(frei / 2) }
 }
 
 #[cfg(not(target_pointer_width = "32"))]
-fn bild_budget() -> u64 {
+fn bild_budget(_in_stuecken: bool) -> u64 {
     u64::MAX
 }
 
@@ -545,7 +546,7 @@ pub unsafe extern "C-unwind" fn ns_bild_dekodieren(
     let Some((w, h)) = kolibri::dekoder::masse(d) else { return -1 };
     kern::sys::speicher_behalten(|| {
         let voll = teiler > 0 && bild_passt(u64::from(w) * u64::from(h), 64);
-        dekodieren_in(d, aus, (breite, hoehe), zeile, teiler, [r, g, b, a], voll, bild_budget())
+        dekodieren_in(d, aus, (breite, hoehe), zeile, teiler, [r, g, b, a], voll, bild_budget(kolibri::dekoder::format(d) == Some(kolibri::dekoder::Format::Jpeg)))
     })
 }
 
@@ -568,23 +569,40 @@ pub unsafe extern "C-unwind" fn ns_svg_masse(daten: *const u8, laenge: usize, br
 /// `daten` zeigt auf `laenge` lesbare Bytes, `ziel` auf `breite` · `hoehe`
 /// beschreibbare Bildpunkte.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn ns_svg_zeichnen(daten: *const u8, laenge: usize, ziel: *mut u32, breite: u32, hoehe: u32) -> bool {
+pub unsafe extern "C-unwind" fn ns_svg_zeichnen(daten: *const u8, laenge: usize, ziel: *mut u32, breite: u32, hoehe: u32, mass: f32) -> bool {
     // SAFETY: laut Aufrufer.
     let (d, aus) = unsafe { (core::slice::from_raw_parts(daten, laenge), core::slice::from_raw_parts_mut(ziel, (breite * hoehe) as usize)) };
     // (für den Anfang: Ein kleines Symbol braucht wenig, auf fast vollem Heap
     // fehlten sonst Menü, Suche und Pfeile. Wachsen die Listen einer
     // aufwendigen Zeichnung, prüft kolibri/src/svg.rs weiter.)
-    bild_passt(u64::from(breite * hoehe).max(laenge as u64).clamp(1024, 32 * 1024), 32) && kern::sys::speicher_behalten(|| kolibri::svg::zeichnen(d, aus, (breite, hoehe)))
+    bild_passt(u64::from(breite * hoehe).max(laenge as u64).clamp(1024, 32 * 1024), 32) && kern::sys::speicher_behalten(|| kolibri::svg::zeichnen_mass(d, aus, (breite, hoehe), mass))
 }
 
 /// Kern von [`ns_bild_dekodieren`]. `voll`: das Bild passt in voller Grösse
 /// in den Speicher (schneller Weg, am Board JPEG über die JPEG-Einheit).
 /// Sonst (Y1, z. B. ein 800×640-Titelbild bei 20min.ch auf fast vollem
-/// Heap) wird es stückweise gelesen und schon beim Dekodieren verkleinert
-/// (JPEG in der IDCT um 1/2–1/8, PNG und WebP zeilenweise), so dass höchstens
-/// `budget` Byte gebraucht werden, und dann auf die Bitmap gemittelt.
+/// Heap) kommt ein JPEG Zeile für Zeile gleich in die Bitmap; PNG und WebP
+/// werden schon beim Dekodieren verkleinert, so dass höchstens `budget` Byte
+/// gebraucht werden, und dann auf die Bitmap gemittelt.
 #[allow(clippy::too_many_arguments)]
 fn dekodieren_in(d: &[u8], aus: &mut [u8], (breite, hoehe): (u32, u32), zeile: usize, teiler: u32, lage: [u8; 4], voll: bool, budget: u64) -> i32 {
+    if !voll && kolibri::dekoder::format(d) == Some(kolibri::dekoder::Format::Jpeg) {
+        let Some((w, h)) = kolibri::dekoder::masse(d) else { return -1 };
+        let t = if teiler > 0 { teiler } else { w.div_ceil(breite.max(1)).max(1) };
+        if (w.div_ceil(t), h.div_ceil(t)) != (breite, hoehe) {
+            return -2;
+        }
+        return match kolibri::dekoder::jpeg_zeilen(d, t, budget, &mut |y, punkte| {
+            for (p, &c) in aus.get_mut(y as usize * zeile..).unwrap_or_default().chunks_exact_mut(4).zip(punkte) {
+                let [cb, cg, cr, _] = c.to_le_bytes();
+                (p[usize::from(lage[0])], p[usize::from(lage[1])], p[usize::from(lage[2])], p[usize::from(lage[3])]) = (cr, cg, cb, 0xFF);
+            }
+        }) {
+            Ok(()) => 1,
+            Err(kolibri::dekoder::Fehler::ZuGross) => -3,
+            Err(_) => -1,
+        };
+    }
     let bild = if voll {
         match kolibri::dekoder::dekodieren(d) {
             Ok((_, mut v)) if !v.is_empty() => v.swap_remove(0),
@@ -999,6 +1017,91 @@ mod tests {
         f();
     }
 
+    /// Ein Absturz im Prüflauf nennt seine Stelle: Codeadressen vom Stapel,
+    /// ab dem Anfang der Datei gezählt.
+    #[cfg(target_pointer_width = "32")]
+    fn absturz_zeigen() {
+        unsafe extern "system" {
+            fn AddVectoredExceptionHandler(erster: u32, f: unsafe extern "system" fn(*const [*const u32; 2]) -> i32) -> *mut core::ffi::c_void;
+            fn GetModuleHandleA(name: *const u8) -> usize;
+        }
+        unsafe extern "system" fn falle(p: *const [*const u32; 2]) -> i32 {
+            // SAFETY: Windows übergibt gültige Zeiger (EXCEPTION_RECORD und
+            // CONTEXT, 32 Bit); der Stapel ist über Esp hinaus lesbar.
+            unsafe {
+                let [r, c] = *p;
+                let code = *r;
+                if ![0xC000_0005, 0xC000_00FD, 0xC000_001D, 0xC000_0094].contains(&code) {
+                    return 0;
+                }
+                let basis = GetModuleHandleA(core::ptr::null());
+                let (eip, esp) = (*c.add(46) as usize, *c.add(49) as usize);
+                eprintln!("ABSTURZ {code:08x} bei {:x}, Zugriff {} auf {:08x}, Register {:x?}", eip.wrapping_sub(basis), *r.add(5), *r.add(6), core::slice::from_raw_parts(c.add(39), 7));
+                let oben: usize;
+                core::arch::asm!("mov {}, fs:[4]", out(reg) oben);
+                let mut z = String::new();
+                for i in (esp..oben.min(esp + 24_000)).step_by(4) {
+                    let v = (*(i as *const usize)).wrapping_sub(basis);
+                    if (0x1000..0x0200_0000).contains(&v) {
+                        z += &format!(" {v:x}");
+                    }
+                }
+                eprintln!("STAPEL{z}");
+                std::process::exit(78);
+            }
+        }
+        // SAFETY: Die Funktion lebt so lange wie der Prozess.
+        unsafe { AddVectoredExceptionHandler(1, falle) };
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    static MIT_POOL: kern::Plattform = kern::Plattform {
+        bereich_holen: |n| kern::bereichspool::bereich_holen(n).map_or(core::ptr::null_mut(), |a| a as *mut u8),
+        bereich_frei: |p, n| assert!(kern::bereichspool::bereich_frei(p as usize, n), "Bereich nicht aus dem Pool"),
+        ..kern::PC
+    };
+
+    /// Nimmt sich immer wieder Platz, den das Programm abgeben muss, und sieht
+    /// nach, ob dort jemand anderes schreibt.
+    #[cfg(target_pointer_width = "32")]
+    fn stoeren() {
+        let mut z = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() | 1;
+        let mut zufall = move |bis: usize| {
+            z ^= z << 13;
+            z ^= z >> 17;
+            z ^= z << 5;
+            z as usize % bis
+        };
+        let (mut da, mut mal) = (Vec::<(usize, usize)>::new(), 0);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(1 + zufall(150) as u64));
+            let n = (256 + zufall(12) * 256) * 1024;
+            let ort = kern::bereichspool::bereich_holen(n).or_else(|| {
+                (0..3).any(|_| kern::prozess::heap_abgeben_test(n)).then(|| kern::bereichspool::bereich_holen(n)).flatten()
+            });
+            if let Some(ort) = ort {
+                // SAFETY: eben geholt.
+                unsafe { core::ptr::write_bytes(ort as *mut u8, 0xAA, n) };
+                da.push((ort, n));
+                mal += 1;
+                if mal % 50 == 0 {
+                    println!("Pool: {mal}-mal gestört, {:?}", kern::bereichspool::stand());
+                }
+            }
+            while !da.is_empty() && (ort.is_none() || zufall(3) == 0) {
+                let (ort, n) = da.swap_remove(zufall(da.len()));
+                // SAFETY: gehört noch uns.
+                let s = unsafe { core::slice::from_raw_parts_mut(ort as *mut u8, n) };
+                if let Some(i) = s.iter().position(|&b| b != 0xAA) {
+                    println!("FREMD GESCHRIEBEN bei {i} von {n}: {:02x?}", &s[i..(i + 32).min(n)]);
+                    std::process::exit(77);
+                }
+                s.fill(0x55);
+                assert!(kern::bereichspool::bereich_frei(ort, n));
+            }
+        }
+    }
+
     #[cfg(target_pointer_width = "32")]
     fn c(f: fn()) {
         use std::time::{Duration, Instant};
@@ -1014,18 +1117,47 @@ mod tests {
             let r = std::panic::catch_unwind(f).map(|()| n).map_err(|e| {
                 e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default()
             });
+            if std::env::var_os("NS_STAPEL").is_some() {
+                let (oben, unten): (usize, usize);
+                // SAFETY: Windows, 32 Bit: Im TEB stehen der Anfang des Stapels
+                // und die tiefste je benutzte Seite (die Wache davor zählt mit).
+                unsafe { core::arch::asm!("mov {}, fs:[4]", "mov {}, fs:[8]", out(reg) oben, out(reg) unten) };
+                println!("STAPEL {} KB", (oben - unten) / 1024);
+            }
             *ERGEBNIS.lock().unwrap() = Some(r);
         }
         // (NS_HEAP: KB, um eine Seite wie am Board zu laden)
         static EINTRAG: std::sync::LazyLock<kern::ProgrammEintrag> = std::sync::LazyLock::new(|| {
             let heap_kb = std::env::var("NS_HEAP").ok().and_then(|v| v.parse().ok()).unwrap_or(128 * 1024);
-            kern::ProgrammEintrag { name: "netsurf_test", heap_kb, bild_kb: 0, stapel_kb: 2048, start }
+            // (NS_STAPEL: KB; am Board sind es 384)
+            let stapel_kb = std::env::var("NS_STAPEL").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
+            kern::ProgrammEintrag { name: "netsurf_test", heap_kb, bild_kb: 0, stapel_kb, start }
         });
         let _a = allein();
-        kern::init(&kern::PC, kolibri::PROGRAMME);
+        // NS_POOL (MB): Der Bereich kommt wie am Board aus einem Pool, und das
+        // System nimmt dem Programm unterwegs Platz weg und gibt ihn zurück
+        let pool: Option<usize> = std::env::var("NS_POOL").ok().and_then(|v| v.parse().ok());
+        kern::init(if pool.is_some() { &MIT_POOL } else { &kern::PC }, kolibri::PROGRAMME);
+        if let Some(mb) = pool {
+            let n = mb << 20;
+            kern::bereichspool::anlegen(Vec::leak(vec![0u64; n / 8 + 8]).as_ptr() as usize, n);
+        }
         *AUFTRAG.lock().unwrap() = Some(f);
         *ERGEBNIS.lock().unwrap() = None;
         let pid = kern::starte(&EINTRAG).expect("Programm startet");
+        if pool.is_some() {
+            std::thread::spawn(stoeren);
+        }
+        absturz_zeigen();
+        // NS_AUSFALL (n): Nach zwei Sekunden scheitert eine von n Anfragen um
+        // Speicher, und Freigegebenes wird unbrauchbar gemacht
+        if let Some(n) = std::env::var("NS_AUSFALL").ok().and_then(|v| v.parse::<usize>().ok()) {
+            kern::heap::TEST_GIFT.store(true, std::sync::atomic::Ordering::Relaxed);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(2));
+                kern::heap::TEST_AUSFALL.store(n, std::sync::atomic::Ordering::Relaxed);
+            });
+        }
         let t = Instant::now();
         loop {
             kern::aufraeumen();
@@ -1433,6 +1565,10 @@ setTimeout(() => history.go(-2), 3400);
         let l = log.lock().unwrap();
         assert_eq!(l.iter().filter(|a| a.starts_with("GET / ")).count(), 1, "nicht neu geladen");
         assert!(l.iter().any(|a| a.starts_with("GET /a/daten ")), "Abruf bezieht sich auf die neue Adresse");
+        // K270: Seiten verlangen HTML, Skripte und Bilder nehmen alles
+        let annahme = |anfang: &str| l.iter().find(|a| a.starts_with(anfang)).and_then(|a| a.lines().find(|z| z.starts_with("Accept: "))).map(str::to_string);
+        assert_eq!(annahme("GET / ").as_deref(), Some("Accept: text/html,application/xhtml+xml,*/*;q=0.8"));
+        assert_eq!(annahme("GET /a/daten ").as_deref(), Some("Accept: */*"));
     }
 
     /// 22.12.: Ein Skript baut die Seite um, während der Server auf ein Bild
@@ -1647,7 +1783,8 @@ new IntersectionObserver(e => console.log('schnitt', e[0].isIntersecting, e[0].i
                 ("calc(100vh - 60px)", "calc(100vh - 60px)"),
                 ("min(100%, 20rem)", "20rem"),
                 ("min(100%, 60rem)", "100%"),
-                ("min(100% - 2rem, 60rem)", "auto"),
+                // (Prozent und Masse gemischt: verschlüsselt, das Layout rechnet)
+                ("min(100% - 2rem, 60rem)", "1032281.000244%"),
                 ("max(12px, 1rem)", "1rem"),
                 ("calc(max(calc(1rem - 4px), 10px))", "0.75rem"),
                 ("clamp(1rem, 2vw + 1rem, 3rem)", "1.8rem"),
@@ -2481,6 +2618,27 @@ setTimeout(() => { console.log('sichtbar', s.value, s.options.length, document.g
         // darunter nichts (die zweite Liste steht tiefer)
         assert!(zeile(150, 190) > 0, "Menü mit Zeilen: {baender:?}");
         assert_eq!(zeile(194, 255), 0, "keine weiteren Zeilen im Menü: {baender:?}");
+    }
+
+    /// Was Skriptbibliotheken ohne nachzufragen benutzen (jQuery 3 baut aus
+    /// `textContent = ''` jedes neue Element, `:visible` muss ein Fehler sein
+    /// …): Jede Zeile der Seite nennt, was herauskommen soll.
+    #[test]
+    fn javascript_schnittstellen() {
+        c(javascript_schnittstellen_innen);
+    }
+
+    fn javascript_schnittstellen_innen() {
+        if im_eigenen_prozess("javascript_schnittstellen") {
+            return;
+        }
+        ressourcen();
+        js_konsole(true);
+        let port = pruefserver(|_| (200, "Content-Type: text/html; charset=utf-8\r\n", include_str!("../tests/schnittstellen.html").into()));
+        let (r, _bild) = lauf_mit(&format!("http://127.0.0.1:{port}/"), 480, 320, 2500, true).expect("Bild");
+        assert_eq!(r, 0);
+        let k = js_konsole(true);
+        assert!(k.contains("Schnittstellen: 75 gut, 0 falsch"), "{k}");
     }
 
     /// Z25: Grundfunktionen prüfen die Art des Knotens – Attribute an einem
@@ -3364,6 +3522,15 @@ setTimeout(() => {
         if let Ok(e) = std::env::var("NS_TEST_EINGABE") {
             assert!(c_umgebung("NS_TEST_EINGABE", &e));
         }
+        // Wie am Board (build.rs): So viel lässt JavaScript für die Seite übrig
+        #[cfg(target_pointer_width = "32")]
+        {
+            unsafe extern "C" {
+                fn ns_js_reserve_setzen(r: usize);
+            }
+            // SAFETY: setzt eine Zahl, bevor NetSurf läuft.
+            unsafe { ns_js_reserve_setzen(3 << 20) };
+        }
         let t = std::time::Instant::now();
         // NS_JS=0: ohne JavaScript (Y2: Speicherbedarf einer Seite ohne JS)
         let js = std::env::var("NS_JS").map_or(true, |v| v != "0");
@@ -3454,8 +3621,8 @@ document.getElementById('r').innerHTML = '<div style="width:200px;height:100px;b
         // Skript übersetzen
         let port = pruefserver(|_| {
             let html = format!(
-                "<html><body>Inhalt<script>var a=[];for(var i=0;i<1780;i++)a.push(new Array(1000).fill(i));</script>\
-                 <script>function f(o){{{}}}</script></body></html>",
+                "<html><body>Inhalt<script>var a=[];for(var i=0;i<1830;i++)a.push(new Array(1000).fill(i));console.log('voll')</script>\
+                 <script>function f(o){{{}}}console.log('übersetzt')</script></body></html>",
                 "o.a[o.b]=o.c;".repeat(20_000)
             );
             (200, "Content-Type: text/html\r\n", html)
@@ -3463,7 +3630,7 @@ document.getElementById('r').innerHTML = '<div style="width:200px;height:100px;b
         let (r, _) = lauf_mit(&format!("http://127.0.0.1:{port}/"), 480, 320, 4000, true).expect("Bild");
         assert_eq!(r, 0);
         let k = js_konsole(true);
-        assert!(k.contains("SyntaxError"), "die Füllung trifft das Übersetzen nicht mehr: {k}");
+        assert!(k.contains("log: voll") && !k.contains("übersetzt"), "die Füllung trifft das Übersetzen nicht mehr: {k}");
         assert_eq!(ohne_js_rueckfaelle(), 1, "ein Rückfall: {k}");
     }
 
@@ -3556,6 +3723,51 @@ const a = []; while (true) a.push(new Array(1000).fill(1));
             }
         });
         (port, log)
+    }
+
+    /// K283: Eine Seite mit Passwort (viele Router): Name und Passwort
+    /// eingeben, zuerst falsch. Danach weisen sich auch ihre Teile aus.
+    #[test]
+    fn anmelden_am_router() {
+        c(anmelden_am_router_innen);
+    }
+
+    fn anmelden_am_router_innen() {
+        if im_eigenen_prozess("anmelden_am_router") {
+            return;
+        }
+        ressourcen();
+        js_konsole(true);
+        let (port, log) = mitschreibender_server(|anfrage| {
+            let pfad = anfrage.split(' ').nth(1).unwrap_or("");
+            // admin:geheim
+            let rein = anfrage.contains("Authorization: Basic YWRtaW46Z2VoZWlt\r\n");
+            let (kopf, inhalt) = match pfad {
+                _ if !rein => ("401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"x\", nonce=\"1\"\r\nWWW-Authenticate: basic realm=\"Mein <b>Router\"\r\nContent-Type: text/html", "<html><body style='background:red'>401</body></html>"),
+                "/a/stil.css" => ("200 OK\r\nContent-Type: text/css", "body{background:#00ff00}"),
+                "/a/" => ("200 OK\r\nContent-Type: text/html", "<html><head><link rel=stylesheet href=stil.css></head><body>drin<script>fetch('../b/daten').then(r=>console.log('daten',r.status))</script></body></html>"),
+                _ => ("200 OK\r\nContent-Type: text/plain", "x"),
+            };
+            format!("HTTP/1.1 {kopf}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{inhalt}", inhalt.len())
+        });
+        let url = format!("http://127.0.0.1:{port}/a/");
+        // Name, falsches Passwort, „Anmelden“; danach steht beides noch da:
+        // das Passwort löschen und richtig eingeben
+        let eingabe = "1500:360:218;1600:T:admin;2000:360:261;2100:T:falsch;2500:450:326;\
+                       4500:500:261;4600:T:\\b\\b\\b\\b\\b\\bgeheim;5200:450:326";
+        assert!(c_umgebung("NS_TEST_EINGABE", if std::env::var_os("NS_ZEIGEN").is_some_and(|v| v == "2") { &eingabe[..62] } else { eingabe }));
+        let (r, bild) = lauf_mit(&url, 640, 400, 7500, true).expect("Bild");
+        assert!(c_umgebung("NS_TEST_EINGABE", ""));
+        zeigen(&bild, "anmelden");
+        let (log, k) = (log.lock().unwrap(), js_konsole(true));
+        let seite: Vec<_> = log.iter().filter(|a| a.starts_with("GET /a/ ")).map(|a| a.lines().find_map(|z| z.strip_prefix("Authorization: Basic ")).unwrap_or("-")).collect();
+        // (falsch schickt NetSurf ein zweites Mal, ehe es wieder fragt)
+        assert!(seite[0] == "-" && seite[1..seite.len() - 1].iter().all(|a| *a == "YWRtaW46ZmFsc2No") && seite.last() == Some(&"YWRtaW46Z2VoZWlt"), "{seite:?}");
+        assert!(r == 0 && k.contains("daten 200"), "{k}");
+        assert_eq!(log.iter().filter(|a| a.starts_with("GET /a/stil.css ")).count(), 1, "gleich mit Ausweis");
+        assert_eq!(bild.px[300 * bild.breite + 320] & 0xFF_FFFF, 0x00_FF00, "Stil der Seite");
+        // (nur „Lädt …“; nach Name und Passwort zu fragen, ist kein Fehler)
+        assert!(!meldung().contains("Fehler"), "{}", meldung());
     }
 
     /// Z24 (Review der Browser-Anbindung): Startet der Transport einen
@@ -4203,14 +4415,17 @@ const a = []; while (true) a.push(new Array(1000).fill(1));
             None => 0..2,
         };
         for i in faelle {
-            DESIGN_FALL.store(i, core::sync::atomic::Ordering::Relaxed);
+            LAEDT_FALL.store(i, core::sync::atomic::Ordering::Relaxed);
             c(meldungsleiste_laedt_innen);
         }
     }
 
+    /// (nicht DESIGN_FALL: Das verstellt ein anderer Test, der gleichzeitig wartet)
+    static LAEDT_FALL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
     fn meldungsleiste_laedt_innen() {
         // (1: dunkles Design)
-        let fall = DESIGN_FALL.load(core::sync::atomic::Ordering::Relaxed);
+        let fall = LAEDT_FALL.load(core::sync::atomic::Ordering::Relaxed);
         if im_eigenen_prozess_mit("meldungsleiste_laedt", &[("NS_FALL", &fall.to_string())]) {
             return;
         }
@@ -4286,10 +4501,10 @@ const a = []; while (true) a.push(new Array(1000).fill(1));
             return;
         }
         ressourcen();
-        const LEER: &str = "Diese Seite ist leer, oder sie braucht einen grösseren Browser";
+        const LEER: &str = "Diese Website zeigt hier nichts an. Versuche es am Handy oder Computer.";
         let port = pruefserver(|pfad| {
             let rumpf = match pfad {
-                "/app" => "<div id=root style='height:300px;background:#fff url(/warten.svg)'></div><p style='visibility:hidden'>a</p><a style='position:absolute;left:-9999px'>Zum Inhalt</a><script>1</script>",
+                "/app" => "<style>body { background: #fbfbfd }</style><div id=root style='height:300px;background:#fff url(/warten.svg)'></div><p style='visibility:hidden'>a</p><a style='position:absolute;left:-9999px'>Zum Inhalt</a><script>1</script>",
                 "/spaet" => "<div id=root></div><script>setTimeout(() => { document.getElementById('root').textContent = 'da' }, 4500)</script>",
                 "/warten.svg" => return (200, "Content-Type: image/svg+xml\r\n", "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'></svg>".into()),
                 "/bild" => "<div style='height:50px;background:#048'></div>",
@@ -4302,6 +4517,60 @@ const a = []; while (true) a.push(new Array(1000).fill(1));
         let (r, bild) = lauf_mit(&format!("http://127.0.0.1:{port}{pfad}"), 640, 360, ms, true).expect("Bild");
         assert_eq!(r, 0);
         assert_eq!((meldung() == LEER, leiste_sichtbar(&bild, Meldungsfarbe::Hinweis)), (gezeigt, da), "{pfad}: {}", meldung());
+    }
+
+    /// Voller Speicher mitten beim Laden (K303): Seiten mit Stylesheets,
+    /// Klassen, Cookies und Bildern gehen in schneller Folge auf, während
+    /// immer wieder eine Anfrage um Speicher scheitert. Der Browser darf
+    /// dabei nicht abstürzen und zeigt danach wieder ganze Seiten.
+    #[test]
+    fn voller_speicher() {
+        c(voller_speicher_innen);
+    }
+
+    fn voller_speicher_innen() {
+        if im_eigenen_prozess("voller_speicher") {
+            return;
+        }
+        ressourcen();
+        struct Aus;
+        impl Drop for Aus {
+            fn drop(&mut self) {
+                kern::heap::TEST_AUSFALL.store(0, std::sync::atomic::Ordering::Relaxed);
+                kern::heap::TEST_GIFT.store(false, std::sync::atomic::Ordering::Relaxed);
+                c_umgebung("NS_TEST_EINGABE", "");
+            }
+        }
+        let _aus = Aus;
+        let port = pruefserver(|pfad| {
+            let nr = pfad.rsplit('/').next().unwrap_or("");
+            if pfad == "/ende" {
+                return (200, "Content-Type: text/html\r\n", "<!DOCTYPE html><body style='margin:0'><div style='height:300px;background:#0a0'></div>".into());
+            }
+            if pfad.starts_with("/stil") {
+                return (200, "Content-Type: text/css\r\n", (0..80).map(|i| format!(".k{i}x{nr} {{ color: #123; margin: {i}px; background-image: url(/bild/{i}x{nr}) }}")).collect());
+            }
+            if pfad.starts_with("/bild") {
+                return (200, "Content-Type: image/svg+xml\r\n", "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><circle r='9' cx='9' cy='9' fill='red'/></svg>".into());
+            }
+            let stile: String = (0..4).map(|i| format!("<link rel=stylesheet href=/stil/{nr}{i}>")).collect();
+            let teile: String = (0..120).map(|i| format!("<div id=d{i} class='k{i}x{nr}0 teil a{nr} b{i}'><a href='http://rechner{i}.example/{nr}'>Text {i}</a><img src=/bild/{nr}y{i}></div>")).collect();
+            (200, "Content-Type: text/html\r\nSet-Cookie: s=1; Path=/\r\n", format!("<!DOCTYPE html><html><head><title>{nr}</title>{stile}</head><body>{teile}</body></html>"))
+        });
+        let mut schritte: Vec<String> = (0..24).map(|i| format!("{}:A:http://127.0.0.1:{port}/s/{i}", 1500 + i * 400)).collect();
+        schritte.push(format!("12500:A:http://127.0.0.1:{port}/ende"));
+        assert!(c_umgebung("NS_TEST_EINGABE", &schritte.join(";")));
+        kern::heap::TEST_GIFT.store(true, std::sync::atomic::Ordering::Relaxed);
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(1400));
+            kern::heap::TEST_AUSFALL.store(300, std::sync::atomic::Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(10_000));
+            kern::heap::TEST_AUSFALL.store(0, std::sync::atomic::Ordering::Relaxed);
+        });
+        let (r, bild) = lauf_mit(&format!("http://127.0.0.1:{port}/s/anfang"), 640, 360, 16_000, false).expect("Bild");
+        assert_eq!(r, 0);
+        zeigen(&bild, "voller_speicher");
+        assert_eq!(seite_farbe(&bild, 320, 150), 0x00_AA00, "danach wieder eine ganze Seite");
     }
 
     /// Schickt der Server nur den Fehler und keinen Inhalt, bliebe die Seite
@@ -4547,6 +4816,26 @@ document.getElementById('r').innerHTML = '<div style="width:200px;height:100px;b
         assert_eq!((farbe(65), farbe(115)), (0x00_FF00, 0x00_00FF), "{:06x} {:06x}", farbe(65), farbe(115));
     }
 
+    /// Von Haus aus dunkel, ein Skript setzt `html.light` (lichess.org): Die
+    /// hellen Farben gelten nur mit der Klasse.
+    #[test]
+    fn design_per_klasse() {
+        c(design_per_klasse_innen);
+    }
+
+    fn design_per_klasse_innen() {
+        if im_eigenen_prozess("design_per_klasse") {
+            return;
+        }
+        ressourcen();
+        let html = "<!DOCTYPE html><html><head><script>document.documentElement.classList.add('light')</script>\
+            <style>html.light{--g:#00ff00}html.transp{--h:#ff0000}:root{--g:#000000;--h:#0000ff}\
+            body{margin:0;background:var(--g)}p{margin:0;height:60px;background:var(--h)}</style></head><body><p></p></body></html>";
+        let (r, bild) = lauf_mit(&data_url(html), 480, 200, 1500, true).expect("Bild");
+        let farbe = |y: usize| bild.px[y * bild.breite as usize + 200] & 0xFF_FFFF;
+        assert_eq!((r, farbe(70), farbe(150)), (0, 0x00_00FF, 0x00_FF00), "{:06x} {:06x}", farbe(70), farbe(150));
+    }
+
     /// `vh` misst an der Höhe der Seite, `vw` an ihrer Breite.
     #[test]
     fn vh_und_vw() {
@@ -4602,8 +4891,7 @@ document.getElementById('r').innerHTML = '<div style="width:200px;height:100px;b
             None => 0..15,
         };
         for i in faelle {
-            DESIGN_FALL.store(i, core::sync::atomic::Ordering::Relaxed);
-            c(dunkles_design_innen);
+            c_fall(i, dunkles_design_innen);
         }
     }
 
@@ -4664,14 +4952,16 @@ document.getElementById('r').innerHTML = '<div style="width:200px;height:100px;b
 .f { background: #0f0; margin: 240px 0 0 200px; transform: translate(100%) }
 .g { position: fixed; top: 200px; right: 0; visibility: hidden; transform: none }
 .h { background: #0f0; position: fixed; bottom: 0; left: 50%; transform: translate(-50%, 100%) }
+.i { position: absolute; top: 300px; left: 0; height: calc(100vh - 340px); transform: translate(-100%); transition: transform .2s }
+.k { background: #0f0; position: absolute; top: 300px; left: 100px; transform: translate(-100%); transition: transform .2s; height: 40px }
 </style></head><body><input type=checkbox id=zu><input type=checkbox id=auf checked>
-<nav class=a><u>x</u></nav><nav class=b></nav><nav class=c>x</nav><nav class=d></nav><nav class=e></nav><nav class=f></nav><nav class=g>x</nav><nav class=h></nav></body></html>";
+<nav class=a><u>x</u></nav><nav class=b></nav><nav class=c>x</nav><nav class=d></nav><nav class=e></nav><nav class=f></nav><nav class=g>x</nav><nav class=h></nav><nav class=i>x</nav><nav class=k></nav></body></html>";
         let (r, bild) = lauf_mit(&data_url(seite), 480, 440, 1500, true).expect("Bild");
         assert_eq!(r, 0);
         zeigen(&bild, "menue_neben_dem_schirm");
-        // zu: rechts, unten; offen: links; unberührt: d, e, f; weiter unsichtbar: g;
-        // mittig bleibt h, es käme mit `translate(-50%, 0)` nicht wieder
-        for (x, y, soll) in [(470, 20, 0xFF_FFFF), (10, 390, 0xFF_FFFF), (10, 20, 0x00_FF00), (190, 85, 0x00_FF00), (245, 100, 0xFF_FFFF), (215, 390, 0x00_FF00), (130, 220, 0x00_FF00), (230, 260, 0x00_FF00), (470, 220, 0xFF_FFFF)] {
+        // zu: rechts, unten, h; offen: links; verschoben: d, e; unberührt: f (im
+        // Textfluss); weiter unsichtbar: g
+        for (x, y, soll) in [(470, 20, 0xFF_FFFF), (10, 390, 0xFF_FFFF), (10, 20, 0x00_FF00), (190, 85, 0x00_FF00), (245, 100, 0xFF_FFFF), (215, 390, 0xFF_FFFF), (130, 220, 0xFF_FFFF), (70, 220, 0x00_FF00), (230, 260, 0x00_FF00), (20, 320, 0xFF_FFFF), (70, 320, 0x00_FF00), (470, 220, 0xFF_FFFF)] {
             assert_eq!(seite_farbe(&bild, x, y), soll, "({x}, {y})");
         }
     }
@@ -4828,18 +5118,27 @@ document.getElementById('r').innerHTML = '<div style="width:200px;height:100px;b
             return;
         }
         ressourcen();
-        kaesten("raster_bereiche", ".q { display: grid; grid-template-areas: \"a a\" \"b c\"; grid-template-columns: 100px 1fr } .l { display: grid; grid-template-areas: \"a b\" } .t { display: grid; grid-template: \"a b\" auto / 100px 1fr } .o { display: grid; grid-template-areas: \"a b\"; grid-template-columns: 1fr 1fr }", &[
+        kaesten("raster_bereiche", ".z { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)) } .s10 { grid-column: span 10 / span 10 } .ganz { grid-column: 1 / -1 } .s3e { grid-column: span 3 / -1 } .a2 { grid-column-start: 2 } .h2 { grid-row: span 2 / span 2 } .z2 { grid-row-start: 2 } .q { display: grid; grid-template-areas: \"a a\" \"b c\"; grid-template-columns: 100px 1fr } .l { display: grid; grid-template-areas: \"a b\" } .t { display: grid; grid-template: \"a b\" auto / 100px 1fr } .o { display: grid; grid-template-areas: \"a b\"; grid-template-columns: 1fr 1fr }", &[
             ("' class='q", "<i class='g w' style='grid-area:b'></i><i class='b w' style='grid-area:c'></i><i class='r w' style='grid-area:a'></i>", &[(470, 5, 'r'), (5, 15, 'g'), (105, 15, 'b'), (470, 15, 'b')]),
             ("' class='l", "<i class='r w' style='grid-area:b'></i><i class='g w' style='grid-area:a'></i>", &[(5, 5, 'g'), (245, 5, 'r'), (5, 15, ' ')]),
             ("' class='t", "<i class='r w' style='grid-area:b'></i><i class='g w' style='grid-area:a'></i>", &[(95, 5, 'g'), (105, 5, 'r')]),
             ("' class='o", "<p style='grid-area:b;display:grid;grid-template-columns:1fr 1fr;margin:0'><i class='r w'></i><i class='g w'></i></p>", &[(5, 5, ' '), (245, 5, 'r'), (365, 5, 'g'), (470, 5, 'g')]),
             ("display:grid;grid-template-columns:1fr 1fr", "<i class='r w' style='grid-row:2;grid-column:1'></i><i class='g w' style='grid-column:2;grid-row:1'></i>", &[(5, 5, ' '), (5, 15, 'r'), (245, 5, 'g'), (245, 15, ' ')]),
             ("display:grid;grid-template-columns:1fr 1fr", "<i class='r w' style='grid-row:1 / 3;height:auto'></i><i class='g w'></i><i class='b w'></i>", &[(5, 5, 'r'), (5, 15, 'r'), (5, 21, ' '), (245, 5, 'g'), (245, 15, 'b')]),
-            ("display:grid;grid-template-columns:1fr 1fr;gap:4px 0", "<i class='g w'></i><i class='r w' style='grid-row:span 2;height:30px'></i><i class='b w'></i>", &[(245, 5, 'r'), (245, 25, 'r'), (5, 5, 'g'), (5, 12, ' '), (5, 16, 'b')]),
+            ("display:grid;grid-template-columns:1fr 1fr;gap:4px 0", "<i class='g w'></i><i class='r w' style='grid-row:span 2;height:30px'></i><i class='b w'></i>", &[(245, 5, 'r'), (245, 25, 'r'), (5, 5, 'g'), (5, 12, ' '), (5, 16, ' '), (5, 19, 'b')]),
             ("display:grid", "<i class='r w' style='grid-area:1 / 1'></i><i class=g style='grid-area:1 / 1'></i>", &[(5, 5, 'g'), (100, 5, 'r'), (5, 15, ' ')]),
             ("display:grid;grid-template-columns:[voll-start] 40px [mitte-start] 1fr [mitte-end] 40px [voll-end]", "<i class='r w' style='grid-column:mitte'></i><i class='g w' style='grid-column:voll'></i><i class='b w' style='grid-column:mitte-start / voll-end'></i>", &[(5, 5, ' '), (45, 5, 'r'), (435, 5, 'r'), (445, 5, ' '), (5, 15, 'g'), (470, 15, 'g'), (35, 25, ' '), (470, 25, 'b')]),
             ("display:grid;place-content:center;height:40px", "<i class=r></i>", &[(215, 20, ' '), (225, 20, 'r'), (240, 12, ' ')]),
             ("display:grid;grid-template-columns:1fr 1fr;align-items:end", "<i class=r style='height:30px'></i><i class='g'></i>", &[(245, 15, ' '), (245, 25, 'g')]),
+            // Anfang und Ende einzeln, wie Tailwind sie verteilt (twint.ch)
+            ("' class='z", "<i class='r w s10 a2'></i>", &[(35, 5, ' '), (45, 5, 'r'), (435, 5, 'r'), (445, 5, ' ')]),
+            ("' class='z", "<i class='g w a2 s10'></i><i class='r w ganz a2'></i>", &[(45, 5, 'g'), (435, 5, 'g'), (445, 5, ' '), (35, 15, ' '), (45, 15, 'r'), (475, 15, 'r')]),
+            ("' class='z", "<i class='b w s3e'></i><i class='g w' style='grid-column-start:2;grid-column-end:5'></i>", &[(355, 5, ' '), (365, 5, 'b'), (475, 5, 'b'), (35, 15, ' '), (45, 15, 'g'), (155, 15, 'g'), (165, 15, ' ')]),
+            ("display:grid;grid-template-columns:1fr 1fr", "<i class='r w h2 z2' style='height:20px;grid-column:1'></i><i class='g w' style='grid-column:2;grid-row:1'></i>", &[(5, 5, ' '), (5, 15, 'r'), (5, 25, 'r'), (245, 5, 'g')]),
+            // „. .main. .“ sind fünf Felder; minmax schrumpft auf den Platz (lichess.org)
+            ("display:grid;grid-template-areas:&quot;. .main. .&quot;;grid-template-columns:10px 1fr minmax(auto,1300px) 1fr 10px", "<i class='r w' style='grid-area:main'></i>", &[(5, 5, ' '), (15, 5, 'r'), (465, 5, 'r'), (475, 5, ' ')]),
+            ("display:grid;grid-template-columns:1fr minmax(auto,100px) 1fr", "<i class='g w'></i><i class='r w'></i><i class='b w'></i>", &[(185, 5, 'g'), (195, 5, 'r'), (285, 5, 'r'), (295, 5, 'b')]),
+            ("display:grid;grid-template-columns:minmax(0,100px) minmax(200px,900px) [ende] 80px", "<i class='g w'></i><i class='r w'></i><i class='b w' style='grid-column:ende'></i>", &[(95, 5, 'g'), (105, 5, 'r'), (395, 5, 'r'), (405, 5, 'b')]),
         ]);
     }
 
@@ -4873,12 +5172,94 @@ document.getElementById('r').innerHTML = '<div style="width:200px;height:100px;b
         spatz::image::encode_png(breite, hoehe, &vec![farbe; breite * hoehe]).iter().fold("data:image/png,".into(), |u: String, b| u + &format!("%{b:02X}"))
     }
 
+    /// Kachel mit Bild unter der Schlagzeile (orf.at): Höhen in Prozent durch
+    /// Link, Kasten und `<picture>` hindurch, `height=""` am Bild.
+    #[test]
+    fn kachel_mit_picture() {
+        c(kachel_mit_picture_innen);
+    }
+
+    fn kachel_mit_picture_innen() {
+        if im_eigenen_prozess("kachel_mit_picture") {
+            return;
+        }
+        ressourcen();
+        let rot = bild_url(8, 4, 0xFF_0000);
+        let kachel = |links: i32, innen: String| format!("<div class=k style='left:{links}px'><a href=x><div class=b>{innen}</div><div class=t><h1>Titel</h1></div></a></div>");
+        let bild = format!("<img src='{rot}' width=347 height=''>");
+        let html = format!(
+            "<html><style>body{{margin:0}}.o{{position:relative;width:100%;height:50vw;background:#0000ff}}.k{{position:absolute;top:0;width:20%;height:49%}}\
+             .k>a{{display:block;width:100%;height:100%}}.b{{width:100%;height:100%}}.b img{{width:100%;height:100%;display:block}}\
+             .t h1{{margin:0;color:#fff;font-size:14px}}.t{{position:absolute;bottom:0;left:0}}</style><body><div class=o>{}{}{}</div></body></html>",
+            kachel(0, bild.clone()),
+            kachel(120, format!("<picture>{bild}</picture>")),
+            kachel(240, format!("<picture><source media='(max-width: 100px)' srcset='about:blank 1x'>{bild}</picture>")),
+        );
+        let (r, bild) = lauf_mit(&data_url(&html), 480, 400, 5000, true).expect("Bild");
+        assert_eq!(r, 0);
+        zeigen(&bild, "kachel_mit_picture");
+        // je 96 × 117 Punkte
+        for x in [0, 120, 240] {
+            assert_eq!([(x + 5, 5), (x + 90, 5), (x + 90, 110), (x + 90, 122), (x + 100, 50)].map(|(x, y)| seite_farbe(&bild, x, y)), [0xFF_0000, 0xFF_0000, 0xFF_0000, 0xFF, 0xFF], "Kachel bei {x}");
+        }
+    }
+
+    /// Ein GIF, für das der Speicher nicht reicht (16 MB), fehlt nur, auch wenn
+    /// die Seite danach nochmals gezeichnet wird (nzz.ch am Waveshare).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn gif_ohne_platz() {
+        c(|| {
+            ressourcen();
+            struct Zuruecksetzen(Vec<*mut u8>);
+            impl Drop for Zuruecksetzen {
+                fn drop(&mut self) {
+                    c_umgebung("NS_TEST_EINGABE", "");
+                    for &p in &self.0 {
+                        // SAFETY: unten geholt, noch nicht freigegeben.
+                        unsafe { kern::sys::speicher_frei(p) };
+                    }
+                }
+            }
+            let mut z = Zuruecksetzen(Vec::new());
+            // Freier Platz zuletzt unter 16 MB, wie bei vollem Browser
+            while super::ns_programm_frei() > 14 << 20 {
+                let p = kern::sys::speicher_holen(4 << 20);
+                assert!(!p.is_null(), "Speicher füllen");
+                z.0.push(p);
+            }
+            let gif = b"GIF89a\0\x08\0\x08\x80\0\0\xff\0\0\xff\xff\xff,\0\0\0\0\0\x08\0\x08\0\x02\x02\x44\x01\0;";
+            let gif: String = gif.iter().map(|b| format!("%{b:02X}")).collect();
+            let html = format!("<body style='margin:0'><img src='data:image/gif,{gif}' width=300 height=100 style='display:block'><div style='height:900px;background:#0f0'></div></body>");
+            assert!(c_umgebung("NS_TEST_EINGABE", "900:S:30:200:200;1300:S:-30:200:200;1700:S:30:200:200;2100:S:-30:200:200"));
+            let (r, bild) = lauf_mit(&data_url(&html), 480, 320, 3000, true).expect("Bild");
+            assert_eq!((r, seite_farbe(&bild, 300, 180)), (0, 0x00_FF00));
+        });
+    }
+
     /// Was ohne Zutun unsichtbar ist (`hidden`, `<template>`, zu gebliebenes
     /// `<dialog>`), welche Stylesheets gelten (`media`, erst mit `onload`
     /// eingeschaltete), `max-width: 100%` in einem Kasten nach Inhalt.
     #[test]
     fn vorgaben_und_stylesheets() {
         c(vorgaben_und_stylesheets_innen);
+    }
+
+    /// Eine Seite versteckt sich, bis ihre Skripte so weit sind, und setzt ihre
+    /// Farben am <body>: alles gleich da, in der Farbe des <body>.
+    #[test]
+    fn seite_versteckt_sich_nicht() {
+        c(|| {
+            ressourcen();
+            let seite = "<html><head><style>:root { --f: #f00 } html:not(.fertig) { visibility: hidden } .js body, body:not(.da) { opacity: 0 }
+                body { margin: 0; display: none } b { display: block; height: 40px; background: var(--f, #f00) }
+                body > .fort, body .fort { visibility: hidden } body.x .weg, body::before { display: none }</style></head>
+                <body class='x' style='color: #000; --f: var(--g); --g: #0f0'><b></b><b class=fort></b><b class=weg></b><b></b></body></html>";
+            let (r, bild) = lauf_mit(&data_url(seite), 480, 240, 1500, true).expect("Bild");
+            assert_eq!(r, 0);
+            let gruen: Vec<bool> = (0..4).map(|i| bild.px[(40 + 20 + i * 40) * bild.breite + 200] & 0xFF_FFFF == 0x00_FF00).collect();
+            assert_eq!(gruen, [true, false, true, false]);
+        });
     }
 
     fn vorgaben_und_stylesheets_innen() {
@@ -4916,6 +5297,20 @@ document.getElementById('r').innerHTML = '<div style="width:200px;height:100px;b
             (format!("<b class=g></b><section style='{lage};opacity:0;position:fixed'>x</section>"), da),
             (format!("<b></b><section style='{lage};opacity:0;background:#0f0;animation:a 1s'></section>"), da),
             ("<section style='opacity:0;height:30px;background:#0f0'></section>".to_string(), da),
+            // Eine Animation nimmt die Abdeckung am Ende weg (swissinfo.ch) …
+            (format!("<style>@keyframes weg1{{to{{width:0;height:0}}}}.a1{{animation:1ms 3s linear weg1 forwards!important;display:block!important;{lage}}}</style><b class=g></b><section class=a1></section>"), da),
+            (format!("<style>.a2{{{lage};animation-name:weg-2;animation-fill-mode:both}}@-webkit-keyframes weg-2{{0%{{opacity:1}}50%,100%{{opacity:0}}}}</style><b class=g></b><section class=a2></section>"), da),
+            // … oder nur für einen Augenblick, immer wieder, oder eine andere
+            (format!("<style>.a3{{{lage};background:#0f0;animation:weg1 1s}}</style><b></b><section class=a3></section>"), da),
+            (format!("<style>.a4{{{lage};background:#0f0;animation:weg1 1s infinite both}}</style><b></b><section class=a4></section>"), da),
+            (format!("<style>@keyframes her{{from{{opacity:0}}to{{opacity:1}}}}.a5{{{lage};background:#0f0;animation:her 1s forwards}}</style><b></b><section class=a5></section>"), da),
+            // Text, den ein Skript beim Rollen einblendet, steht gleich da (gibb.ch) …
+            ("<style>i:not(.x) .slide-up{transform:translateY(2rem);visibility:hidden}</style><i class=r1><b class='g slide-up'></b></i>".to_string(), da),
+            ("<style>[data-aos^=fade][data-aos^=fade],.r2{visibility:hidden}</style><b class=g data-aos=fade-up></b>".to_string(), da),
+            // … aber nicht, was darüber läge, was darin steht oder nur so ähnlich heisst
+            (format!("<style>.reveal{{{lage};visibility:hidden}}</style><b class=g></b><section class=reveal></section>"), da),
+            ("<style>.fade-in .r3{visibility:hidden}</style><i class=fade-in><b class='g r3'></b></i>".to_string(), fort),
+            ("<style>.slide-up-menu{visibility:hidden}</style><b class='g slide-up-menu'></b>".to_string(), fort),
         ];
         faelle.extend(schleier.iter().map(|(l, s)| ("", l.as_str(), *s)));
         faelle.extend(links.iter().map(|(l, s)| ("", l.as_str(), *s)));
@@ -4961,6 +5356,7 @@ s.add(new Option('A'), 0);
 v.href = 'https://a.example:81/b/c.html?d=e#f';
 v.search = 'neu';
 log('verweis', s.textContent, v.host, v.pathname, v.hash, v.href, document.createElement('p').search);
+log('attribute', d.attributes.id.value, d.attributes.item(0).name, 'lang' in d.attributes, d.attributes.length, Object.keys(d.attributes).join());
 new MutationObserver((l) => log('umbau', l.map((m) => [m.type, m.target.id || m.target.nodeName, m.addedNodes.length, m.removedNodes.length, m.attributeName, m.oldValue].join(' ')).join(' | ')))
   .observe($('a'), { childList: true, subtree: true, attributes: true, attributeFilter: ['class'], characterData: true });
 const b = $('a').firstChild;
@@ -4987,6 +5383,7 @@ $('a').textContent = 'neu';
                 "log: zu false ja",
                 "log: option <option value=\"1\" selected=\"\">Eins</option>",
                 "log: verweis AB a.example:81 /b/c.html #f https://a.example:81/b/c.html?neu#f undefined",
+                "log: attribute d id false 1 0",
                 "log: umbau attributes nicht 0 0 class  | characterData #text 0 0  1 | childList a 0 1   | childList a 1 2  ",
                 "log: vom parser",
             ]
@@ -5003,7 +5400,7 @@ $('a').textContent = 'neu';
         }
         seite.push_str("</body></html>");
         let seite = seite.replace("@g", &bild_url(40, 20, 0x00_FF00)).replace("@b", &bild_url(40, 20, 0x00_00FF)).replace("@G", &bild_url(200, 100, 0x00_FF00));
-        let (r, bild) = lauf_mit(&data_url(&seite), 480, 40 + faelle.len() as i32 * 40, 1500, true).expect("Bild");
+        let (r, bild) = lauf_mit(&data_url(&seite), 480, 40 + faelle.len() as i32 * 40, if seite.len() > 100_000 { 8000 } else { 1500 }, true).expect("Bild");
         assert_eq!(r, 0);
         zeigen(&bild, name);
         let farbe = |x: usize, y: usize| match bild.px[(40 + y) * bild.breite + x] & 0xFF_FFFF {
@@ -5325,6 +5722,49 @@ $('a').textContent = 'neu';
         assert!(neu.is_some_and(|n| n > menge / 2 && n <= menge - menge / 8), "{menge} auf {neu:?}");
     }
 
+    /// Wird der Speicher knapp, gehen die Texte fertiger Stylesheets
+    /// (ns_stil_texte_weg in c/spaet.c). Die Seite bleibt gestaltet, und die
+    /// nächste mit denselben Stylesheets holt sie neu statt leer aus dem Speicher.
+    #[test]
+    fn stylesheets_ohne_text() {
+        c(ohne_text_innen);
+    }
+
+    fn ohne_text_innen() {
+        if im_eigenen_prozess("stylesheets_ohne_text") {
+            return;
+        }
+        ressourcen();
+        struct Zuruecksetzen;
+        impl Drop for Zuruecksetzen {
+            fn drop(&mut self) {
+                c_umgebung("NS_STIL_TEXTE_TEST", "");
+            }
+        }
+        let _z = Zuruecksetzen;
+        assert!(c_umgebung("NS_STIL_TEXTE_TEST", "4000000000"));
+        let (port, log) = mitschreibender_server(|a| {
+            let seite = |weiter: &str| format!("<html><head>{weiter}<title>Titel</title><link rel=stylesheet href=/a.css><link rel=stylesheet href=/b.css></head><body><p class=a>x</p><p class=b>x</p></body></html>");
+            let (art, t) = match a.split(' ').nth(1).unwrap_or("") {
+                "/a.css" => ("text/css", "body{margin:0;background:#fff} p{margin:0;height:100px;color:transparent} .a{background:#0f0}".into()),
+                "/b.css" => ("text/css", ":root{--b:#00f} .b{background:var(--b)}".into()),
+                "/zwei" => ("text/html", seite("")),
+                _ => ("text/html", seite("<meta http-equiv=refresh content='1;url=/zwei'>")),
+            };
+            format!("HTTP/1.0 200 OK\r\nContent-Type: {art}\r\nCache-Control: max-age=600\r\nContent-Length: {}\r\n\r\n{t}", t.len())
+        });
+        let (r, bild) = lauf_mit(&format!("http://127.0.0.1:{port}/"), 640, 360, 4000, false).expect("Bild");
+        assert_eq!(r, 0);
+        zeigen(&bild, "stylesheets_ohne_text");
+        for farbe in [0x00_FF00, 0x00_00FF] {
+            assert!(bild.px.iter().filter(|&&p| p & 0xFF_FFFF == farbe).count() >= 600 * 95, "Farbe {farbe:06x} fehlt");
+        }
+        let log = log.lock().unwrap().join("\n");
+        // (64 Bit: Der Speicher ist nie knapp, die Texte bleiben)
+        let mal = if cfg!(target_pointer_width = "32") { 2 } else { 1 };
+        assert_eq!((log.matches("GET /zwei").count(), log.matches("GET /a.css").count()), (1, mal), "{log}");
+    }
+
     /// Der Text der `<script>` einer Seite, die ohne JavaScript lädt, zählt
     /// nicht zum HTML – auch über Stücke des Abrufs hinweg (c/abruf.c).
     #[test]
@@ -5354,6 +5794,40 @@ $('a').textContent = 'neu';
                 assert_eq!(std::str::from_utf8(&d[..n]), Ok(soll), "Stücke zu {stueck}");
             }
         }
+        // K267: Von einem riesigen Stil bleibt der Anfang, das nächste ist ganz da
+        assert!(c_umgebung("NS_STIL_MAX_TEST", "10"));
+        for stueck in [1, 3, 1000] {
+            let mut d = b"<style>a{b:c}d{e:f}g<h</STYLE>i<style>j{}</style>k<script>l</script>".to_vec();
+            // SAFETY: wie oben.
+            let n = unsafe { ns_ohne_skripte_text(d.as_mut_ptr(), d.len(), stueck) };
+            assert_eq!(std::str::from_utf8(&d[..n]), Ok("<style>a{b:c}d{e:<</STYLE>i<style>j{}</style>k<script></script>"), "Stücke zu {stueck}");
+        }
+        // Ein riesiger `<header>`: Danach bleiben Kästen darin leer, der Rest ist ganz da
+        assert!(c_umgebung("NS_KOPF_MAX_TEST", "20"));
+        for (html, soll) in [
+            ("<header><div>Logo und mehr</div><div><div>a</div><p>b</p></div><ul class='x'><li>c<ul></ul></ul><p>d</p></header><main><div>Inhalt</div></main>",
+             "<header><div>Logo und mehr</div><div></div><ul class='x'></ul><p>d</p></header><main><div>Inhalt</div></main>"),
+            ("<div>a</div><header><b>kurz</b></header><div>b</div>", "<div>a</div><header><b>kurz</b></header><div>b</div>"),
+            ("<header><p>1234567890123</p><nav><script>a('</nav>')</script></nav><i>z</i></header>", "<header><p>1234567890123</p><nav></nav><i>z</i></header>"),
+        ] {
+            for stueck in [1, 3, 7, 1000] {
+                let mut d = html.as_bytes().to_vec();
+                // SAFETY: wie oben.
+                let n = unsafe { ns_ohne_skripte_text(d.as_mut_ptr(), d.len(), stueck) };
+                assert_eq!(std::str::from_utf8(&d[..n]), Ok(soll), "Stücke zu {stueck}");
+            }
+        }
+        c_umgebung("NS_KOPF_MAX_TEST", "");
+        // die Grenze mitten in `</style`
+        for grenze in 6..14 {
+            assert!(c_umgebung("NS_STIL_MAX_TEST", &grenze.to_string()));
+            let mut d = b"<style>a{b:c}</style>k<script>l</script>".to_vec();
+            // SAFETY: wie oben.
+            let n = unsafe { ns_ohne_skripte_text(d.as_mut_ptr(), d.len(), 1000) };
+            let soll = format!("<style>{}</style>k<script></script>", &"a{b:c}"[..6.min(grenze)]);
+            assert_eq!(std::str::from_utf8(&d[..n]), Ok(soll.as_str()), "Grenze {grenze}");
+        }
+        c_umgebung("NS_STIL_MAX_TEST", "");
     }
 
     /// Neben der alten Seite ist kaum Speicher frei (c/spaet.c): Sie macht der
@@ -5971,7 +6445,7 @@ setTimeout(() => { __ns_verlauf = () => {}; console.log('noch da', wo()); }, 310
         for (svg, soll) in [(klein, true), (&gross, false), (klein, true)] {
             let vorher = kern::sys::notreserve_benutzt();
             // SAFETY: Zeiger und Längen der beiden Puffer.
-            let gut = unsafe { ns_svg_zeichnen(svg.as_ptr(), svg.len(), px.as_mut_ptr(), 24, 24) };
+            let gut = unsafe { ns_svg_zeichnen(svg.as_ptr(), svg.len(), px.as_mut_ptr(), 24, 24, 0.0) };
             assert_eq!((gut, kern::sys::notreserve_benutzt() - vorher), (soll, 0), "grösster Block {}", groesster());
         }
         for p in voll {
@@ -5979,7 +6453,7 @@ setTimeout(() => { __ns_verlauf = () => {}; console.log('noch da', wo()); }, 310
             assert!(unsafe { kern::sys::speicher_frei(p) });
         }
         // SAFETY: wie oben.
-        assert!(unsafe { ns_svg_zeichnen(gross.as_ptr(), gross.len(), px.as_mut_ptr(), 24, 24) }, "mit genug Platz geht es");
+        assert!(unsafe { ns_svg_zeichnen(gross.as_ptr(), gross.len(), px.as_mut_ptr(), 24, 24, 0.0) }, "mit genug Platz geht es");
     }
 
     /// `::after` mit `opacity: 0` über der Seite (Schleier für ein Menü): erst
@@ -6027,6 +6501,13 @@ div::after { content: ''; display: block; position: absolute; top: 0; left: 0; w
             (c"https://nicht-cookielaw.org/a.js", false),
             (c"https://www.google.com/a.js", false),
             (c"data:text/javascript,1", false),
+            (c"data:text/javascript,'/gtm.js'", false),
+            (c"https://cdn.tinypass.com/api/tinypass.min.js", true),
+            (c"https://example.org/ac-analytics/a.js", true),
+            (c"https://example.org/stats/matomo.js", true),
+            (c"https://example.org/x/launch-d1193b509421.min.js", true),
+            (c"https://example.org/x/launch-app.js", false),
+            (c"https://example.org/x/launch-d1193b509421/", false),
         ] {
             // SAFETY: nullterminierte Adresse, NetSurf läuft nicht mehr.
             assert_eq!(unsafe { ns_fremdskript_text(adresse.as_ptr()) }, soll, "{adresse:?}");
@@ -6216,6 +6697,9 @@ div::after { content: ''; display: block; position: absolute; top: 0; left: 0; w
             ("", &format!("{R}<i class=g style='position:absolute;z-index:3'></i>"), &[(5, 5, 'g')]),
             ("", "<i class=r style='position:absolute;z-index:calc(9995 + 1)'></i><i class=g style='position:absolute;z-index:9995'></i>", &[(5, 5, 'r')]),
             ("", "<i class=r style='z-index:3;margin-bottom:-10px'></i><i class=g></i>", &[(5, 5, 'g')]),
+            // In einem Raster zählt es auch ohne `position`
+            ("display:grid", "<i class=g style='grid-area:1/1;z-index:1'></i><i class=r style='grid-area:1/1'></i>", &[(5, 5, 'g')]),
+            ("display:flex", "<i class=g style='width:40px;z-index:1'></i><i class=r style='width:40px;margin-left:-40px'></i>", &[(5, 5, 'g')]),
             ("", &format!("<b style='position:relative;z-index:0;height:0'>{R}</b><i class=g style='position:relative'></i>"), &[(5, 5, 'g')]),
             ("", &format!("<b style='position:absolute;z-index:4;width:60px' class=b>{R}</b><i class=g style='position:absolute;z-index:1;width:80px'></i>"), &[(5, 5, 'r'), (50, 5, 'b'), (70, 5, 'g')]),
             // Aus dem Bild geschoben: nicht zuoberst (verschoben wird nichts)
@@ -6369,6 +6853,13 @@ for (const n of 'abcd') document.getElementById(n).click();
             ("' class='u", "", &[(5, 15, ' ')]),
             ("background-image:linear-gradient(90deg,#f00,#00f);background-size:cover;background-repeat:no-repeat", "", &[(5, 15, 'r')]),
             ("display:grid;grid-template-columns:repeat( auto-fit , minmax( 100px , 1fr ) );gap:20px", "<i class='r w'></i><i class='g w'></i>", &[(5, 5, 'r'), (228, 5, 'r'), (240, 5, ' '), (252, 5, 'g'), (470, 5, 'g')]),
+            // die Farbe unter dem Verlauf, Farbton mit Einheit (lichess.org)
+            ("background:#f00 linear-gradient(to bottom, #00f, #f00 12px) no-repeat", "", &[(5, 15, 'r')]),
+            ("background:linear-gradient(rgba(0,0,255,.2), transparent) #0f0", "", &[(5, 15, 'g')]),
+            ("background:linear-gradient(#f00, #00f) no-repeat", "", &[(5, 5, 'r')]),
+            ("background:linear-gradient(#f00, #f00) no-repeat 0 100% / 2px 100%", "", &[(5, 5, ' ')]),
+            ("background:hsl(240deg 100% 50%)", "", &[(5, 5, 'b')]),
+            ("background:hsla(.33333turn, 100%, 50%, 1)", "", &[(5, 5, 'g')]),
             ("display:grid;grid-template-columns:19999fr 19999fr 19999fr", "<i class='r w'></i><i class='g w'></i><i class='b w'></i>", &[(155, 5, 'r'), (165, 5, 'g'), (325, 5, 'b'), (470, 5, 'b')]),
         ]);
     }
@@ -6380,9 +6871,17 @@ for (const n of 'abcd') document.getElementById(n).click();
             fn ns_css_ende(k: *const core::ffi::c_void, aus_n: *mut usize) -> *mut u8;
             #[cfg(not(target_pointer_width = "32"))]
             fn free(p: *mut core::ffi::c_void);
+            fn ns_css_variablen_leeren();
+            static mut ns_css_ort: bool;
         }
         let schluessel = 0x5933usize as *const core::ffi::c_void;
         let mut text = String::new();
+        // SAFETY: Schalter der C-Seite, die Tests laufen nacheinander.
+        unsafe {
+            // (64 Bit: ein Prozess für alle Tests, die Reihenfolge wechselt)
+            ns_css_variablen_leeren();
+            ns_css_ort = false
+        };
         for teil in [css.as_bytes(), b""] {
             let mut n = 0usize;
             // SAFETY: gültiger Puffer, Ergebnis mit malloc.
@@ -6400,6 +6899,8 @@ for (const n of 'abcd') document.getElementById(n).click();
                 };
             }
         }
+        // SAFETY: wie oben.
+        unsafe { ns_css_ort = true };
         text
     }
 
@@ -6477,7 +6978,7 @@ for (const n of 'abcd') document.getElementById(n).click();
     fn css_flex_gross() {
         c(|| {
             let text = css_text("a{flex:1 1 1e300px}b{flex:1 1 2e1px}");
-            assert!(text.contains("flex-basis:1e300px") && text.contains("flex-basis:20.0000px"), "{text}");
+            assert!(text.contains("flex-basis:1e300px") && text.contains("flex-basis:20.000000px"), "{text}");
         });
     }
 
@@ -6839,10 +7340,11 @@ for (const n of 'abcd') document.getElementById(n).click();
             return;
         }
         ressourcen();
-        let html = "<html><head><style>body { margin: 0 } input, textarea { display: block; box-sizing: border-box; width: 480px; height: 40px; margin: 0; border: 0; padding: 4px; font-size: 20px; overflow: hidden }</style></head>
-<body><input placeholder='Wonach suchst du?'><textarea placeholder='Nachricht schreiben'></textarea><input type=password placeholder='Passwort'><input placeholder='Wonach suchst du?'><input value='x' placeholder='Vorname'><input value='x'></body></html>";
+        let html = "<html><head><style>body { margin: 0 } input, textarea { display: block; box-sizing: border-box; width: 480px; height: 40px; margin: 0; border: 0; padding: 4px; font-size: 20px; overflow: hidden }
+.a::placeholder, .b .c::-webkit-input-placeholder { color: transparent; font-size: 30px } .d::placeholder { opacity: 0 } .a::placeholder { color: #f00 } .e, .e::placeholder { color: transparent } .e { color: #000 }</style></head>
+<body><input class=a placeholder='Wonach suchst du?'><textarea placeholder='Nachricht schreiben'></textarea><input type=password placeholder='Passwort'><input placeholder='Wonach suchst du?'><input value='x' placeholder='Vorname'><input value='x'><div class=b><input class=c placeholder='Versteckt'></div><input class=d placeholder='Versteckt'><input><input class=e placeholder='Sichtbar'></body></html>";
         assert!(c_umgebung("NS_TEST_EINGABE", "600:200:180;900:T:x;1200:200:300"));
-        let (r, bild) = lauf_mit(&data_url(html), 480, 300, 2000, true).expect("Bild");
+        let (r, bild) = lauf_mit(&data_url(html), 480, 460, 2000, true).expect("Bild");
         c_umgebung("NS_TEST_EINGABE", "");
         assert_eq!(r, 0);
         zeigen(&bild, "platzhalter");
@@ -6855,6 +7357,9 @@ for (const n of 'abcd') document.getElementById(n).click();
         let feld = |i: usize| bild.px[(42 + i * 40) * bild.breite..(78 + i * 40) * bild.breite].iter().enumerate().filter(|(n, _)| n % bild.breite > 24).map(|x| *x.1).collect::<Vec<_>>();
         assert!(feld(3) == feld(5), "nach dem Schreiben bleibt nichts stehen");
         assert!(feld(4) == feld(5), "gefülltes Feld ohne Platzhalter");
+        // Manche Seite versteckt den Platzhalter und legt eigenen Text darüber
+        assert!(feld(6) == feld(8) && feld(7) == feld(8), "`::placeholder` durchsichtig");
+        assert!(feld(9) != feld(8), "in einer Liste mit anderen: wie bisher");
     }
 
     /// Je zwei Zeilen zu 40 Punkten, die gleich aussehen müssen.
@@ -7199,7 +7704,11 @@ for (const n of 'abcd') document.getElementById(n).click();
             ("' class='q", "<i class='r w' style='grid-column:c'></i>", &[(5, 5, ' '), (10, 5, 'r'), (469, 5, 'r'), (474, 5, ' ')]),
             ("display:grid;grid-template-columns:min(900px, 50% - 40px) 1fr", "<i class='r w'></i><i class='g w'></i>", &[(195, 5, 'r'), (205, 5, 'g')]),
             ("", "<i class=r style='float:left;width:calc(50% - 8px);margin:0 4px'></i><i class=g style='float:left;width:calc((100% - 32px) / 2)'></i>", &[(225, 5, 'r'), (240, 5, 'g'), (450, 5, 'g')]),
-            ("", "<i class=r style='width:calc(100% - 20px)'></i>", &[(5, 5, 'r'), (470, 5, 'r')]),
+            ("", "<i class=r style='width:calc(100% - 20px)'></i>", &[(5, 5, 'r'), (457, 5, 'r'), (463, 5, ' ')]),
+            ("display:flex", "<i class='r w' style='flex:0 0 auto;width:calc((100% + 0px) / 1 - 24px)'>Ein langer Text, der hier nicht in eine Zeile passt und darum umbricht, statt den Kasten breiter zu machen</i><i class='g w' style='flex:0 0 calc(5% - 4px)'></i>", &[(453, 5, 'r'), (459, 5, 'g'), (473, 5, 'g'), (478, 5, ' ')]),
+            ("", "<i class=r style='position:absolute;left:calc(50% + 100px);width:calc(25% - 40px)'></i><i class=g style='margin-left:calc(50% - 200px);width:calc(100% - 900px);min-width:calc(10% + 2px)'></i>", &[(338, 5, ' '), (343, 5, 'r'), (417, 5, 'r'), (423, 5, ' '), (37, 5, ' '), (43, 5, 'g'), (87, 5, 'g'), (93, 5, ' ')]),
+            ("display:flex", "<i class='r w' style='flex:0 0 auto;width:calc((100% + 0px) / var(--n, 1) - 0px);margin-right:-10px'>Ein langer Text, der hier nicht in eine Zeile passt und darum umbricht, statt den Kasten breiter zu machen</i><i class=g></i>", &[(465, 5, 'r'), (475, 5, 'g')]),
+            ("", "<table cellspacing=0 cellpadding=0 width=400><tr><td class=r style='width:calc(75% - 8px);height:10px'></td><td class=g></td></table>", &[(295, 5, 'r'), (305, 5, 'g')]),
         ]);
     }
 
@@ -7233,13 +7742,529 @@ for (const n of 'abcd') document.getElementById(n).click();
             }
             ressourcen();
             const AB: &str = "position:absolute;width:40px;height:20px";
-            kaesten("mittig_verschoben", ".m { transform: translate(-50%, -50%) } .n { transform: none } .x { transform: translateX(-50%) } .y { transform: translateY(-50%) rotate(0deg) } p { margin: 0 }", &[
+            const TW: &str = "transform:translate(var(--tw-translate-x),var(--tw-translate-y)) rotate(var(--tw-rotate)) scaleX(var(--tw-scale-x))";
+            let stil = format!("*,::before,::after {{ --tw-translate-x:0; --tw-translate-y:0; --tw-rotate:0; --tw-scale-x:1 }} \
+                .m {{ transform: translate(-50%, -50%) }} .n {{ transform: none }} .x {{ transform: translateX(-50%) }} .y {{ transform: translateY(-50%) rotate(0deg) }} p {{ margin: 0 }} \
+                .tx {{ --tw-translate-x:-50% }} .tx,.tz {{ {TW} }} .ty,.tz {{ {TW} }} .ty {{ --tw-translate-y:-50% }} .t0 {{ --tw-translate-y:0px;{TW} }} .tn {{ transform:none }} \
+                .vx {{ --tw-translate-x:calc(calc(1/2 * 100%) * -1); translate:var(--tw-translate-x) var(--tw-translate-y) }} .vy {{ --tw-translate-y:calc(calc(1/2 * 100%) * -1); translate:var(--tw-translate-x) var(--tw-translate-y) }} \
+                .f {{ background: #0f0 fixed }} .q {{ --m:20px; margin:0 var(--m); position:relative; left:50%; height:20px; transform:translateX(calc(-50% - var(--m))) }}");
+            kaesten("mittig_verschoben", &stil, &[
+                // Mit einem Rest: 20 Punkte Rand links und rechts
+                ("height:40px", "<p class='g q'></p>", &[(22, 10, 'g'), (457, 10, 'g'), (17, 10, ' '), (463, 10, ' ')]),
+                // Tailwind: jede Richtung in einer eigenen Klasse
+                ("height:40px", &format!("<p class='g tx ty' style='{AB};left:50%;top:50%'></p>"), &[(222, 12, 'g'), (258, 28, 'g'), (218, 20, ' '), (262, 20, ' '), (240, 8, ' '), (240, 32, ' ')]),
+                ("height:40px", &format!("<p class='g vx vy' style='{AB};left:50%;top:50%'></p>"), &[(222, 12, 'g'), (258, 28, 'g'), (218, 20, ' '), (262, 20, ' '), (240, 8, ' '), (240, 32, ' ')]),
+                ("height:40px", &format!("<p class='g ty' style='{AB};left:0;top:50%'></p>"), &[(2, 12, 'g'), (38, 28, 'g'), (20, 8, ' '), (20, 32, ' ')]),
+                ("height:40px", &format!("<p class='g tx ty t0' style='{AB};left:50%;top:0'></p>"), &[(222, 2, 'g'), (258, 18, 'g'), (218, 10, ' '), (240, 22, ' ')]),
+                ("height:40px", &format!("<p class='g tx ty tn' style='{AB};left:0;top:0'></p>"), &[(2, 2, 'g'), (38, 18, 'g'), (20, 22, ' ')]),
+                ("height:40px", &format!("<p class=f style='{AB};left:0;top:10px'></p>"), &[(2, 12, 'g'), (38, 28, 'g'), (20, 8, ' ')]),
                 ("height:40px", &format!("<p class='g m' style='{AB};left:50%;top:50%'></p>"), &[(222, 12, 'g'), (258, 28, 'g'), (218, 20, ' '), (262, 20, ' '), (240, 8, ' '), (240, 32, ' ')]),
                 ("height:40px", &format!("<p class='g x' style='{AB};left:50%'></p>"), &[(222, 2, 'g'), (262, 10, ' '), (240, 18, 'g')]),
                 ("height:40px", &format!("<p class='g y' style='{AB};left:0;top:50%;padding:0 10px'></p>"), &[(2, 12, 'g'), (58, 28, 'g'), (5, 8, ' '), (5, 32, ' ')]),
                 ("height:40px", &format!("<p class='g m n' style='{AB};left:50%;top:50%'></p>"), &[(242, 22, 'g'), (278, 38, 'g'), (238, 25, ' ')]),
                 ("height:40px", "<p class='g x' style='position:relative;left:50%;width:100px;height:20px'></p>", &[(192, 10, 'g'), (288, 10, 'g'), (188, 10, ' '), (292, 10, ' ')]),
             ]);
+        });
+    }
+
+    /// Was erst ein Skript aufdecken würde, steht ohne JavaScript gleich da.
+    #[test]
+    fn platzhalter_ohne_js() {
+        c(|| {
+            if im_eigenen_prozess("platzhalter_ohne_js") {
+                return;
+            }
+            ressourcen();
+            let zeilen: String = [
+                "<p class='x skeleton-active'><b></b></p>",
+                "<p class='is-loading'><b></b></p>",
+                "<b v-cloak></b>",
+                "<b style='visibility: hidden'></b>",
+                "<b style='visibility:hidden;'></b>",
+                // Anderes bleibt, wie es ist
+                "<b style='visibility:hidden;position:absolute'></b>",
+            ]
+            .iter()
+            .enumerate()
+            .map(|(i, f)| format!("<div style='position:absolute;top:{}px'>{f}</div>", i * 20))
+            .collect();
+            let seite = format!("<html><head><style>body, p {{ margin: 0 }} b {{ display: block; width: 40px; height: 10px; background: #0f0 }} .skeleton-active b, .is-loading b, [v-cloak] {{ display: none }} .invisible {{ visibility: hidden }}</style></head><body class=invisible>{zeilen}</body></html>");
+            let (r, bild) = lauf_mit(&data_url(&seite), 480, 200, 1500, false).expect("Bild");
+            assert_eq!(r, 0);
+            let da: Vec<bool> = (0..6).map(|i| bild.px[(45 + i * 20) * bild.breite + 5] & 0xFF_FFFF == 0x00_FF00).collect();
+            assert_eq!(da, [true, true, true, true, true, false]);
+        });
+    }
+
+    /// K260: Bei „load“ steht die Seite, Masse sind keine Nullen mehr.
+    #[test]
+    fn load_nach_dem_layout() {
+        c(|| {
+            if im_eigenen_prozess("load_nach_dem_layout") {
+                return;
+            }
+            ressourcen();
+            let seite = "<style>body{margin:0}#a{width:200px;height:20px}#b{height:20px;background:#0f0}</style><div id=a></div><div id=b></div>\
+                         <script>addEventListener('load',function(){var a=document.getElementById('a');document.getElementById('b').style.width=a.offsetWidth/2+a.getBoundingClientRect().height+'px'})</script>";
+            let (r, bild) = lauf_mit(&data_url(seite), 480, 200, 1500, true).expect("Bild");
+            assert_eq!(r, 0);
+            zeigen(&bild, "load_nach_dem_layout");
+            let gruen = (0..480).filter(|&x| bild.px[(40 + 25) * bild.breite + x] & 0xff_ffff == 0x00_ff00).count();
+            assert_eq!(gruen, 120, "die Breite aus dem Layout");
+        });
+    }
+
+    /// K261: Schrift sitzt in hohen Zeilen in der Mitte und wird in engen
+    /// oben nicht abgeschnitten.
+    #[test]
+    fn schrift_mitten_in_der_zeile() {
+        c(|| {
+            if im_eigenen_prozess("schrift_mitten_in_der_zeile") {
+                return;
+            }
+            ressourcen();
+            let seite = "<style>body{margin:0;background:#fff;color:#000}p{margin:0;font-size:16px;overflow:hidden}</style>\
+                         <p style='line-height:60px'>HHH<p style='line-height:20px'>HHH<p style='font-size:32px;line-height:1'>HHH";
+            let (r, bild) = lauf_mit(&data_url(seite), 480, 200, 600, false).expect("Bild");
+            assert_eq!(r, 0);
+            zeigen(&bild, "schrift_mitten_in_der_zeile");
+            // Zeilen mit Schrift von `ab` bis vor `bis` (Punkte der Seite)
+            let schrift = |ab: usize, bis: usize| {
+                let y: Vec<usize> = (ab..bis).filter(|y| (0..30).any(|x| bild.px[(40 + y) * bild.breite + x] & 0xff < 0x60)).collect();
+                (y[0] - ab, y[y.len() - 1] + 1 - ab)
+            };
+            let (oben, unten) = schrift(0, 60);
+            assert!((58..=62).contains(&(oben + unten)), "60 hoch: {oben} bis {unten}");
+            let (oben, unten) = schrift(60, 80);
+            assert!((18..=22).contains(&(oben + unten)), "20 hoch: {oben} bis {unten}");
+            let (oben, unten) = schrift(80, 110);
+            assert!((24..=29).contains(&unten), "eng: {oben} bis {unten}");
+        });
+    }
+
+    /// K266: Eine Farbe aus einer eigenen Eigenschaft gilt so, wie sie der
+    /// nächste Vorfahr setzt.
+    #[test]
+    fn farbe_am_ort() {
+        c(|| {
+            if im_eigenen_prozess("farbe_am_ort") {
+                return;
+            }
+            ressourcen();
+            const P: &str = "height:40px;";
+            const X: &str = "<b class=x></b>";
+            let in_dk = format!("<section class=dk><p>{X}</p></section>");
+            let innen = format!("<section class=dk><p><span class=hl>{X}</span></p></section>");
+            let gruppe = format!("<section class=zwei>{X}</section>");
+            let hoch = "<i class=g style='grid-area:1/1'></i><i class=b style='grid-area:2/1'></i><p class=r style='grid-row:1/3;grid-column:2;width:40px;height:40px'></p>".to_string();
+            kaesten(
+                "farbe_am_ort",
+                "p{margin:0}span{display:block}:root{--h:#00f;--gruen:rgb(0 255 0)}.x{background:var(--f,#00f)}.y{background-color:var(--h)}.z{color:var(--h)}.z b{background:currentColor}.dk{--f:var(--gruen);--h:#0f0}.hl{--f:red;--f:#f00}.eins,.zwei{--f:#0f0}",
+                &[
+                    (P, X, &[(5, 5, 'b')]),
+                    (P, &in_dk, &[(5, 5, 'g')]),
+                    (P, &innen, &[(5, 5, 'r')]),
+                    (P, &gruppe, &[(5, 5, 'g')]),
+                    (P, "<b class=y></b>", &[(5, 5, 'b')]),
+                    (P, "<section class=dk><b class=y></b></section>", &[(5, 5, 'g')]),
+                    (P, "<section class=z><b></b></section>", &[(5, 5, 'b')]),
+                    (P, "<section class=dk><section class=z><b></b></section></section>", &[(5, 5, 'g')]),
+                    (P, "<b class=dk style='background:var(--h)'></b>", &[(5, 5, 'g')]),
+                    (P, "<b style='background:rgb(from var(--h) r g b)'></b>", &[(5, 5, 'b')]),
+                    (P, "<b style='background:rgb(from rgb(0,255,0) r g b / 100%)'></b>", &[(5, 5, 'g')]),
+                    (P, "<b style='background:rgb(from #0f0 r g b / 0)'></b>", &[(5, 5, ' ')]),
+                    // Zeilen von hinten gezählt: das Rote liegt unter beiden
+                    ("height:40px;display:grid", "<p class=r style='grid-row:1/-1;grid-column:1;height:40px'></p><b class=g style='grid-row:1;grid-column:1;width:50px'></b><b class=b style='grid-row:2;grid-column:1;width:50px'></b>", &[(5, 5, 'g'), (5, 25, 'b'), (60, 5, 'r'), (60, 35, 'r')]),
+                    // Was über zwei Zeilen reicht: gleich verteilt oder nach `fr`
+                    ("height:40px;display:grid;grid-template-columns:auto 40px", &hoch, &[(5, 5, 'g'), (5, 15, ' '), (5, 25, 'b'), (5, 35, ' '), (460, 5, 'r'), (460, 35, 'r')]),
+                    ("height:40px;display:grid;grid-template-columns:auto 40px;grid-template-rows:auto 1fr", &hoch, &[(5, 5, 'g'), (5, 15, 'b'), (5, 25, ' ')]),
+                    ("height:40px;display:grid;grid-template-columns:auto 40px;grid-template-rows:minmax(0,1fr) auto", &hoch, &[(5, 5, 'g'), (5, 15, ' '), (5, 35, 'b')]),
+                ],
+            );
+        });
+    }
+
+    /// K264: `<source>` und `<track>` haben keinen Inhalt, was nach dem Video
+    /// kommt, liegt nicht darin. `poster` ist zu sehen.
+    #[test]
+    fn nach_dem_video() {
+        c(|| {
+            if im_eigenen_prozess("nach_dem_video") {
+                return;
+            }
+            ressourcen();
+            const P: &str = "height:40px;";
+            kaesten(
+                "nach_dem_video",
+                "video.weg,audio.weg{display:none}.k>i{background:#0f0;width:60px}",
+                &[
+                    (P, "<video class=weg><source src=x.mp4></video><b class=g></b>", &[(5, 5, 'g')]),
+                    (P, "<audio class=weg><source src=x.mp3><track src=y></audio><b class=g></b>", &[(5, 5, 'g')]),
+                    (P, "<section class=k><picture><source media='(max-width:1px)' srcset='@b'><img src='@g'></picture><i></i></section>", &[(5, 5, 'g'), (50, 24, 'g')]),
+                    (P, "<video poster='@g' style='width:40px;height:20px'><source src=x.mp4>Fehlt</video><i class=b></i>", &[(5, 5, 'g'), (35, 15, 'g'), (60, 5, ' ')]),
+                    // K268: ohne Vorschaubild dunkel, die Schrift darauf ist meist weiss
+                    (P, "<video style='position:absolute;width:60px;height:30px'><source src=x.mp4></video><i class=b style='position:relative'></i>", &[(5, 5, 'b'), (50, 5, '?'), (50, 25, '?'), (70, 5, ' ')]),
+                ],
+            );
+        });
+    }
+
+    /// K269: Eigene Eigenschaften aus Medienabfragen zählen nur, wenn die
+    /// Abfrage auf dem Gerät gilt (640 Punkte breit).
+    #[test]
+    fn eigene_eigenschaften_nach_breite() {
+        c(|| {
+            if im_eigenen_prozess("eigene_eigenschaften_nach_breite") {
+                return;
+            }
+            let faelle = [
+                // nur in einer Abfrage, die nicht gilt: nicht gesetzt
+                ("@media (width>=50em){:root{--k1:#f00}}", "--k1", "#0f0"),
+                ("@media (min-width:800px){.a{--k2:#f00}}", "--k2", "#0f0"),
+                ("@media screen and (max-width: 30rem){:root{--k3:#f00}}", "--k3", "#0f0"),
+                ("@media print{:root{--k4:#f00}}", "--k4", "#0f0"),
+                ("@media (900px < width){:root{--k5:#f00}}", "--k5", "#0f0"),
+                ("@media (min-width:10px) and (min-width:calc(40em + 1px)){:root{--k6:#f00}}", "--k6", "#0f0"),
+                (".a{color:red;@media (width>50em){--k7:#f00}}", "--k7", "#0f0"),
+                // gilt: geht vor, was davor steht
+                (":root{--l1:#f00}@media (min-width:40em){:root{--l1:#0f0}}", "--l1", "#0f0"),
+                (":root{--l2:#f00}@media screen and (width<=640px){:root{--l2:#0f0}}", "--l2", "#0f0"),
+                (":root{--l3:#f00}@media (30em<=width<60em){:root{--l3:#0f0}}", "--l3", "#0f0"),
+                (":root{--l4:#f00}@media print,(max-width:1200px){:root{--l4:#0f0}}", "--l4", "#0f0"),
+                // fragt nach anderem: wie bisher, was überall gilt geht vor
+                (":root{--m1:#0f0}@media (hover:hover){:root{--m1:#f00}}", "--m1", "#0f0"),
+                (":root{--m2:#0f0}@media (min-width:1px) and (orientation:portrait){:root{--m2:#f00}}", "--m2", "#0f0"),
+                ("@media (hover:hover){:root{--m3:#0f0}}", "--m3", "#0f0"),
+                (":root{--m4:#0f0}@media not all and (width>1px){:root{--m4:#f00}}", "--m4", "#0f0"),
+                (":root{--m5:#0f0}@media (device-width:640px){:root{--m5:#f00}}", "--m5", "#0f0"),
+            ];
+            for (css, name, soll) in faelle {
+                let aus = css_text(&format!("{css}b{{color:var({name},#0f0)}}"));
+                assert!(aus.contains(&format!("b{{color:{soll}")), "{css}: {aus}");
+            }
+        });
+    }
+
+    /// K271: Reihenfolge, unsichtbar geschrumpft, Kasten ohne Kasten,
+    /// Werte aus dem `style`, Schleier, Bezugskasten (galaxus.ch, esphome.io)
+    #[test]
+    fn reihenfolge_und_schleier() {
+        c(|| {
+            if im_eigenen_prozess("reihenfolge_und_schleier") {
+                return;
+            }
+            ressourcen();
+            const F: &str = "display:flex;height:40px;";
+            const P: &str = "height:40px;";
+            kaesten(
+                "reihenfolge_und_schleier",
+                "*::after{margin:0} p{margin:0} u{display:block;width:40px;height:10px} .o1{order:1}.o2{order:2}.m1{order:-1} .weg{position:absolute;inset:0;background:red;transform:scaleY(0)} \
+                 .weg2{position:absolute;inset:0;background:red;scale:0} .da{position:absolute;inset:0;background:lime;transform:scale(1)} \
+                 .con{display:contents} .rand{margin-left:var(--rand)} .rand2{margin-left:var(--rand2,0);width:20px} .rand2{width:40px} \
+                 .sch:before{content:'';position:absolute;inset:0;width:100%;height:100%;background:#000;opacity:.5} .sch{background:#fff;position:absolute;width:100px;height:20px;padding:10px;display:flex} \
+                 .st{fill:none;stroke:lime;stroke-width:10px} .vh{width:40px;aspect-ratio:var(--gibtsnicht3)}",
+                &[
+                    (F, "<u class='r o2'></u><u class='g o1'></u><u class=b></u>", &[(10, 5, 'b'), (50, 5, 'g'), (90, 5, 'r')]),
+                    (F, "<u class=r></u><u class='g m1'></u><u class='b o1'></u><u class=r></u>", &[(10, 5, 'g'), (50, 5, 'r'), (90, 5, 'r'), (130, 5, 'b')]),
+                    (P, "<b class=g></b><p class=weg></p>", &[(10, 5, 'g')]),
+                    (P, "<b class=g></b><p class=weg2></p>", &[(10, 5, 'g')]),
+                    (P, "<b class=r></b><p class=da></p>", &[(10, 5, 'g')]),
+                    ("display:flex;height:40px;justify-content:space-between;width:200px;", "<p class=con style='margin:0'><u class=g></u><u class=b></u></p>", &[(10, 5, 'g'), (100, 5, ' '), (190, 5, 'b')]),
+                    (P, "<u class='g rand' style='--rand:60px'></u>", &[(10, 5, ' '), (70, 5, 'g')]),
+                    (P, "<u class='g rand2' style='--rand2:60px'></u>", &[(10, 5, ' '), (70, 5, 'g'), (110, 5, ' ')]),
+                    (P, "<u class='g rand2'></u>", &[(10, 5, 'g'), (50, 5, ' ')]),
+                    (P, "<section class=sch><u class=g></u></section>", &[(3, 3, 'h'), (117, 37, 'h'), (80, 20, 'h'), (123, 20, ' ')]),
+                    (P, "<svg width=40 height=20 viewBox='0 0 40 20'><line x1=0 y1=10 x2=40 y2=10 class=st></line></svg>", &[(20, 10, 'g')]),
+                ],
+            );
+        });
+    }
+
+    /// K272: Endet die Seite im `<style>`, wartete der Umbruch ohne JavaScript
+    /// für immer darauf, dass noch etwas kommt (migrosbank.ch)
+    #[test]
+    fn stil_am_ende() {
+        c(|| {
+            if im_eigenen_prozess("stil_am_ende") {
+                return;
+            }
+            ressourcen();
+            let seite = "<!doctype html><html><head><title>t</title><style>body{margin:0;background:lime}body:after{display:none;content:'mobile'}</style></head><body><div><style>p{color:red}</style></div></body></html>";
+            let (r, bild) = lauf(&data_url(seite), 200, 200, 2500).expect("Bild");
+            assert_eq!(r, 0);
+            zeigen(&bild, "stil_am_ende");
+            assert!(bild.px[60 * bild.breite..100 * bild.breite].iter().all(|p| p & 0xFF_FFFF == 0x00_FF00), "leer oder mit „mobile“");
+        });
+    }
+
+    /// K273: Endet ein Stück gleich hinter `@layer a{…}`, verlor die nächste
+    /// Regel ihren Anfang (esphome.io)
+    #[test]
+    fn regel_nach_stueckgrenze() {
+        c(|| {
+            if im_eigenen_prozess("regel_nach_stueckgrenze") {
+                return;
+            }
+            ressourcen();
+            let voll = "/*".to_string() + &".".repeat(40_000) + "*/";
+            let seite = format!("<!DOCTYPE html><meta charset=utf-8><style>body{{margin:0}}@layer a{{.x{{top:0}}}}{voll}.ziel{{background:#0f0;height:200px}}{voll}</style><div class=ziel></div>");
+            let (r, bild) = lauf(&data_url(&seite), 200, 200, 8000).expect("Bild");
+            assert_eq!(r, 0);
+            zeigen(&bild, "regel_nach_stueckgrenze");
+            assert_eq!(bild.px[100 * bild.breite + 20] & 0xFF_FFFF, 0x00_FF00);
+        });
+    }
+
+    /// K274: `:root,::backdrop` ist die Wurzel; `:root[data-theme=light]`, das
+    /// ein Skript setzt, geht vor (esphome.io)
+    #[test]
+    fn design_mit_backdrop() {
+        c(|| {
+            if im_eigenen_prozess("design_mit_backdrop") {
+                return;
+            }
+            ressourcen();
+            let seite = "<!DOCTYPE html><html data-theme=dark><head><script>document.documentElement.dataset.theme='light'</script><style>.karte .marke{--g:#f00}:root,::backdrop{--g:#101010}\
+                         :root[data-theme=light],[data-theme=light] ::backdrop{--g:#0f0}body{margin:0;background:var(--g)}</style></head><body><p>&nbsp;</p></body></html>";
+            let (r, bild) = lauf_mit(&data_url(seite), 200, 200, 2500, true).expect("Bild");
+            assert_eq!(r, 0);
+            zeigen(&bild, "design_mit_backdrop");
+            assert_eq!(bild.px[100 * bild.breite + 20] & 0xFF_FFFF, 0x00_FF00);
+        });
+    }
+
+    /// K275: Funde der Durchsicht vom 27.12. an den Umschreibungen des CSS
+    #[test]
+    fn durchsicht_css() {
+        c(|| {
+            if im_eigenen_prozess("durchsicht_css") {
+                return;
+            }
+            for (css, da, nicht) in [
+                // Adressen bleiben, wie sie sind
+                (".a{background-image:url(/m/3e5fa1.png)}", "/m/3e5fa1.png", "300000"),
+                (".a{margin-left:-1e4px}", "-10000px", "1e4"),
+                // `rem` nach der Schrift an <html>
+                ("html{font-size:62.5%}.a{margin-left:calc(20px + 2rem)}.b{width:calc(100% - 32rem)}", ".b{width:", "xx"),
+                // was in `::placeholder` steckt, gilt nicht für das Feld
+                (".f::placeholder{color:#999;.dunkel &{color:#fff}&:hover{opacity:0}}.g{color:red}", ".g{color:red", "hover"),
+                (".f::placeholder{color:#999;.dunkel &{color:#fff}}.g{color:red}", ".g{color:red", "dunkel"),
+                // Zeile mit `fr` und runde Ecken in einer Regel
+                (".k{border-radius:12px;display:grid;grid-template-rows:auto 1fr}", "break-inside:avoid-column", "page-break-before:avoid"),
+                (".k{display:grid;grid-template-rows:auto auto 1fr auto}", "page-break-before:right", "page-break-before:avoid"),
+            ] {
+                let aus = css_text(css);
+                assert!(aus.contains(da) && !aus.contains(nicht), "{css}: {aus}");
+            }
+            // SAFETY: C-Funktionen mit gültigen Puffern; Ergebnisse mit malloc.
+            unsafe {
+                unsafe extern "C" {
+                    fn ns_css_vorab(k: *const core::ffi::c_void, s: *const u8, n: usize);
+                    fn ns_css_stueck(k: *const core::ffi::c_void, s: *const u8, n: usize, aus_n: *mut usize) -> *mut u8;
+                    fn ns_css_ende(k: *const core::ffi::c_void, aus_n: *mut usize) -> *mut u8;
+                }
+                // ein zweites, grosses Stück beginnt mitten in `:root{…}`
+                let k = 0x5944usize as *const core::ffi::c_void;
+                let mut aus = String::new();
+                let mut n = 0;
+                let mut dazu = |p: *mut u8, n: usize| {
+                    if !p.is_null() {
+                        aus.push_str(&String::from_utf8_lossy(core::slice::from_raw_parts(p, n)));
+                    }
+                };
+                let eins = b":root{--vorab1:1px;--vorab2:";
+                let zwei = b"7px;--vorab3:9px}.z{top:var(--vorab2);left:var(--vorab3)}";
+                dazu(ns_css_stueck(k, eins.as_ptr(), eins.len(), &mut n), n);
+                ns_css_vorab(k, zwei.as_ptr(), zwei.len());
+                dazu(ns_css_stueck(k, zwei.as_ptr(), zwei.len(), &mut n), n);
+                ns_css_vorab(core::ptr::null(), core::ptr::null(), 0);
+                dazu(ns_css_ende(k, &mut n), n);
+                assert!(aus.contains("7px") && aus.contains("9px"), "{aus}");
+            }
+            ressourcen();
+            const P: &str = "height:40px;";
+            kaesten(
+                "durchsicht_css",
+                "html{font-size:10px}.r{background:red}.calc{width:calc(100% - 20rem);height:10px} :root{--t:transparent}",
+                &[
+                    (P, "<p class='g calc' style='margin:0'></p>", &[(270, 5, 'g'), (290, 5, ' ')]),
+                    ("display:grid;height:40px;grid-template-columns:minmax(200px,10%) 1fr;", "<i class='g w'></i><i class='b w'></i>", &[(190, 5, 'g'), (210, 5, 'b')]),
+                    ("height:40px;overflow:hidden;width:100px;", "<p class=g style='width:8215%;height:10px;margin:0'></p>", &[(10, 5, 'g'), (90, 5, 'g')]),
+                    (P, "<img src=@g style='height:20px;width:fit-content;display:block'>", &[(35, 10, 'g'), (45, 10, ' ')]),
+                ],
+            );
+        });
+    }
+
+    /// K277, K279, K280: Symbole ohne `viewBox`, Bezug `sticky`, Vorlesetext in der Zeile,
+    /// Farben je Ort in `rgb(var(--x))` (bs.ch, rtr.ch, zeitzone.ch)
+    #[test]
+    fn symbole_und_farben_am_ort() {
+        c(|| {
+            if im_eigenen_prozess("symbole_und_farben_am_ort") {
+                return;
+            }
+            ressourcen();
+            const P: &str = "height:40px;";
+            kaesten(
+                "symbole_und_farben_am_ort",
+                ".s{display:block;width:30px;height:30px} p{margin:0;height:20px} .leiste{position:sticky;height:20px;width:60px} .leiste:before{content:'';position:absolute;inset:0;background:lime} \
+                 .vor{position:absolute;width:1px;height:1px;clip:rect(0,0,0,0);overflow:hidden;margin:0} .z{display:inline-block;width:20px;height:20px} \
+                 :root,.hell{--f:255,0,0;--h:0,0,0} .gut{--f:0,255,0} .rot{--f:255,0,0} .t{background:rgb(var(--f))} .t2{background:rgba(var(--f),1)} \
+                 .knopf{--k:var(--r)} :root{--r:#f00} .innen{--r:#0f0} .t3{background:var(--k)} .blau{--f:0,0,255}",
+                &[
+                    (P, "<svg class=s><rect width=30 height=30 fill=lime></rect></svg>", &[(2, 2, 'g'), (28, 28, 'g')]),
+                    (P, "<svg class=s><defs><symbol id=q viewBox='0 0 20 20'><rect width=20 height=20 fill=lime></rect></symbol></defs><use href='#q'></use></svg>", &[(2, 2, 'g'), (28, 28, 'g')]),
+                    (P, "<p>&nbsp;</p><p class=leiste></p>", &[(10, 5, ' '), (10, 25, 'g'), (55, 38, 'g'), (70, 25, ' ')]),
+                    (P, "<section style='width:200px;font-size:0'><span class='z g'></span><h3 class=vor>Text</h3><span class='z b'></span></section>", &[(5, 10, 'g'), (25, 10, 'b')]),
+                    (P, "<section class=gut><p class=t></p></section>", &[(5, 10, 'g')]),
+                    (P, "<section class=gut><p class=t2></p></section>", &[(5, 10, 'g')]),
+                    (P, "<section class=blau><section class=hell><p class=t></p></section></section>", &[(5, 10, 'r')]),
+                    (P, "<section class=innen><p class='knopf t3'></p></section>", &[(5, 10, 'g')]),
+                    (P, "<p class='knopf t3'></p>", &[(5, 10, 'r')]),
+                ],
+            );
+        });
+    }
+
+    /// K278: Ein Ladebild, das nur ein Skript wegnimmt, liegt ohne JavaScript
+    /// nicht für immer über der Seite (zvb.ch)
+    #[test]
+    fn ladebild_ohne_skript() {
+        c(|| {
+            if im_eigenen_prozess("ladebild_ohne_skript") {
+                return;
+            }
+            ressourcen();
+            let text = "Die Seite unter dem Ladebild hat genug Text, damit klar ist, dass es hier etwas zu lesen gibt: Abfahrten, Tickets, Abos und Meldungen.";
+            let seite = format!(
+                "<!DOCTYPE html><html class=loader><head><style>body{{margin:0;background:lime}}.load{{position:absolute;top:0;right:0;bottom:0;left:0;z-index:9999;background:#313131}}.fest{{position:fixed!important}}\
+                 .loaded .load{{opacity:0;visibility:hidden}}</style></head><body><div class='load fest'><span><b></b></span></div><p>{text}</p></body></html>"
+            );
+            let (r, bild) = lauf(&data_url(&seite), 300, 300, 2500).expect("Bild");
+            assert_eq!(r, 0);
+            zeigen(&bild, "ladebild_ohne_skript");
+            assert_eq!(bild.px[290 * bild.breite + 290] & 0xFF_FFFF, 0x00_FF00);
+        });
+    }
+
+    /// K275: getComputedStyle() für Verstecktes sieht die Klassen, die ein
+    /// Skript eben erst gesetzt hat
+    #[test]
+    fn stil_sofort_nach_klasse() {
+        c(|| {
+            if im_eigenen_prozess("stil_sofort_nach_klasse") {
+                return;
+            }
+            ressourcen();
+            let seite = "<!doctype html><style>body{margin:0}.menu{display:none}.open .menu{display:block}.hide{display:none}</style><div class=menu id=m></div><ul><li class=hide id=a>A</li><li class=hide id=b>B</li></ul>\
+                         <script>setTimeout(function(){var g=function(i){return getComputedStyle(document.getElementById(i)).display};var v=g('m')+g('b');document.body.classList.add('open');\
+                         document.getElementById('a').classList.remove('hide');document.getElementById('b').classList.remove('hide');var n=g('m')+' '+(g('b')!='none');\
+                         for(var i=0;i<2000;i++)g('m');document.body.style.background=v=='nonenone'&&n=='block true'?'lime':'red'},300)</script>";
+            let (r, bild) = lauf_mit(&data_url(seite), 200, 200, 3000, true).expect("Bild");
+            assert_eq!(r, 0);
+            zeigen(&bild, "stil_sofort_nach_klasse");
+            assert_eq!(bild.px[180 * bild.breite + 190] & 0xFF_FFFF, 0x00_FF00);
+        });
+    }
+
+    /// K262, K263: `inset`, Abstände nach der Schreibrichtung, Breite nach dem
+    /// Inhalt, Zahlen wie `1e4px`.
+    #[test]
+    fn kurze_abstaende() {
+        c(|| {
+            if im_eigenen_prozess("kurze_abstaende") {
+                return;
+            }
+            ressourcen();
+            const P: &str = "height:40px;";
+            kaesten(
+                "kurze_abstaende",
+                ".p{position:absolute}.m{height:20px}.k{width:100px;height:20px}",
+                &[
+                    (P, "<p class='g p' style='inset:0;margin:0'></p>", &[(2, 2, 'g'), (477, 37, 'g')]),
+                    (P, "<p class='g p' style='inset:10px 20px;margin:0'></p>", &[(240, 8, ' '), (18, 20, ' '), (21, 11, 'g'), (458, 28, 'g'), (462, 20, ' '), (240, 32, ' ')]),
+                    (P, "<p class='g p' style='inset:auto 0 0 auto;width:50px;height:10px;margin:0'></p>", &[(470, 35, 'g'), (470, 25, ' '), (400, 35, ' ')]),
+                    (P, "<p class='g p' style='inset-inline:30px;margin:0;height:20px'></p>", &[(28, 10, ' '), (32, 10, 'g'), (448, 10, 'g'), (452, 10, ' ')]),
+                    (P, "<b class=g style='margin-inline:20px 40px'></b>", &[(18, 10, ' '), (22, 10, 'g'), (438, 10, 'g'), (442, 10, ' ')]),
+                    (P, "<b class=g style='margin-inline:auto;width:80px'></b>", &[(198, 10, ' '), (202, 10, 'g'), (278, 10, 'g'), (282, 10, ' ')]),
+                    (P, "<section style='padding-inline:calc(10px * 2.5)'><b class=g></b></section>", &[(23, 10, ' '), (27, 10, 'g'), (453, 10, 'g'), (457, 10, ' ')]),
+                    (P, "<section style='padding-block:10px;padding-left:10px'><b class=g></b></section>", &[(20, 8, ' '), (20, 12, 'g'), (8, 12, ' ')]),
+                    (P, "<b style='border-inline:10px solid #00f'></b>", &[(5, 10, 'b'), (15, 10, ' '), (475, 10, 'b')]),
+                    (P, "<section class=g style='width:fit-content'><b style='width:70px'></b></section>", &[(68, 10, 'g'), (72, 10, ' ')]),
+                    (P, "<section class=g style='width:max-content;margin:0 auto'><b style='width:80px'></b></section>", &[(198, 10, ' '), (202, 10, 'g'), (278, 10, 'g'), (282, 10, ' ')]),
+                    (P, "<section class=g style='width:fit-content'><b style='width:900px'></b></section>", &[(470, 10, 'g')]),
+                    (P, "<section class=g style='width:min-content;font-size:10px;line-height:13px;color:#0f0'>HHHH HHHH HHHH</section>", &[(10, 5, 'g'), (60, 5, ' '), (10, 35, 'g')]),
+                    (P, "<p class='r p' style='left:-1e4px;margin:0;width:100px;height:20px'></p><b class=g style='width:1e2px'></b>", &[(50, 10, 'g'), (98, 10, 'g'), (102, 10, ' ')]),
+                    (P, "<b style='background:#1e3a00;width:100px'></b><b class=g style='width:calc(1e2px + 20px)'></b>", &[(50, 10, '?'), (118, 30, 'g')]),
+                ],
+            );
+        });
+    }
+
+    /// Sprungverweise, die `clip-path` ganz wegschneidet (jobs.ch), bleiben
+    /// unsichtbar; echte Formen nicht.
+    #[test]
+    fn form_schneidet_alles_weg() {
+        c(|| {
+            if im_eigenen_prozess("form_schneidet_alles_weg") {
+                return;
+            }
+            ressourcen();
+            const AB: &str = "position:absolute;width:100px;height:20px;left:0;top:0;clip-path:";
+            let faelle: Vec<(String, char)> = [
+                ("polygon(0 0,0 0,0 0,0 0)", ' '),
+                ("polygon(0 0, 0px 0px, 0% 0%)", ' '),
+                ("inset(50%)", ' '),
+                ("inset(100%)", ' '),
+                ("circle(0)", ' '),
+                ("circle(0% at 100% 50%)", ' '),
+                ("polygon(0 0,100% 0,100% 100%,0 100%)", 'g'),
+                ("inset(0)", 'g'),
+                ("circle(90%)", 'g'),
+                ("none", 'g'),
+            ]
+            .iter()
+            .map(|(f, soll)| (format!("<p class=g style='{AB}{f}'></p>"), *soll))
+            .collect();
+            let punkte: Vec<_> = faelle.iter().map(|f| [(50, 10, f.1)]).collect();
+            let liste: Vec<(&str, &str, &[(usize, usize, char)])> = faelle.iter().zip(&punkte).map(|(f, p)| ("height:40px", f.0.as_str(), &p[..])).collect();
+            kaesten("form_schneidet_alles_weg", "p { margin: 0 }", &liste);
+        });
+    }
+
+    /// Um die ganze eigene Grösse verschoben: Schubladen und Sprunglinks warten
+    /// neben ihrem Platz und machen die Seite nicht breiter, eine Auswahl hängt
+    /// unter ihrem Knopf. Was eine Bewegung hereinholt, ist da.
+    #[test]
+    fn ganz_verschoben() {
+        c(|| {
+            if im_eigenen_prozess("ganz_verschoben") {
+                return;
+            }
+            ressourcen();
+            const AB: &str = "position:absolute;width:100px;height:20px";
+            let weg: Vec<(String, String)> = ["left:0;top:0'|xl", "right:0;top:0'|xr", "left:0;top:0'|yo", "left:0;top:0'|ca", "left:0;top:0'|vw", "left:0;top:0'|tw3", "left:0;top:0'|tw4"]
+                .iter()
+                .map(|z| z.split_once('|').expect("Fall"))
+                .flat_map(|(ort, k)| [("absolute", ort, k), ("fixed", ort, k)])
+                .map(|(lage, ort, k)| ("height:40px".to_string(), format!("<p class='g {k}' style='position:{lage};width:100px;height:20px;{ort}></p>")))
+                .collect();
+            let mut faelle: Vec<(&str, &str, &[(usize, usize, char)])> = weg.iter().map(|(s, h)| (s.as_str(), h.as_str(), &[(2, 2, ' '), (98, 18, ' '), (382, 2, ' '), (470, 18, ' ')][..])).collect();
+            let unten = format!("<p class='g yu' style='{AB};left:0;bottom:0'></p>");
+            let offen = format!("<p class='g xl auf' style='{AB};left:0;top:0'></p>");
+            let bewegt = format!("<p class='g xl an' style='{AB};left:0;top:0'></p>");
+            faelle.push(("height:20px", &unten, &[(2, 2, ' '), (98, 18, ' '), (2, 22, 'g'), (98, 38, 'g'), (102, 30, ' ')]));
+            faelle.push(("height:40px", &offen, &[(2, 2, 'g'), (98, 18, 'g')]));
+            faelle.push(("height:40px", &bewegt, &[(2, 2, 'g'), (98, 18, 'g')]));
+            kaesten(
+                "ganz_verschoben",
+                ".xl { transform: translateX(-100%) } .xr { transform: translateX(100%) } .yo { transform: translateY(-100%) } .yu { transform: translateY(100%) } \
+                 .ca { transform: translateX(calc(-100% - 16px)) } .vw { transform: translate3d(100vw, 0, 0) } .auf { transform: translateX(0) } \
+                 .tw3 { --tx: -100%; transform: translate(var(--tx), 0) rotate(0deg) } .tw4 { --tx: -100%; translate: var(--tx) 0 } \
+                 .an { transform: translateX(-100%); animation: rein 1s forwards } p { margin: 0 }",
+                &faelle,
+            );
         });
     }
 
@@ -7270,6 +8295,9 @@ for (const n of 'abcd') document.getElementById(n).click();
             ("", "<p style='aspect-ratio:6;margin:10px 0'></p><i class=b></i>", &[(5, 5, ' '), (5, 15, 'r'), (5, 25, ' '), (5, 35, 'b')]),
             ("", "<p style='min-height:10px;margin-bottom:10px'></p><i class=b></i>", &[(5, 5, 'r'), (5, 15, ' '), (5, 25, 'b')]),
             ("display:grid;grid-template-columns:60px 1fr", "<p style='aspect-ratio:3'></p><i class=b></i>", &[(5, 15, 'r'), (5, 25, ' '), (65, 5, 'b')]),
+            // `height: 100%` ohne Höhe darum herum ist `auto`
+            ("", &format!("<section style='display:flex'><p style='position:relative;aspect-ratio:2;height:100%'>{FREI}</p></section>"), &[(5, 5, 'g'), (55, 28, 'g'), (5, 32, ' ')]),
+            ("height:10px", &format!("<p style='position:relative;aspect-ratio:2;height:100%'>{FREI}</p>"), &[(5, 5, 'g'), (5, 15, ' ')]),
         ]);
     }
 
@@ -7290,6 +8318,77 @@ for (const n of 'abcd') document.getElementById(n).click();
             ("", &format!("{BILD}<i class=b></i>"), &[(5, 5, 'g'), (35, 15, 'g'), (5, 25, 'b')]),
             ("", &format!("<p>{BILD}<i class=b></i></p>"), &[(5, 5, 'g'), (35, 15, 'g'), (5, 25, 'b')]),
             ("display:flex", &format!("{BILD}<i class=b></i>"), &[(5, 5, 'g'), (35, 15, 'g'), (45, 5, 'b')]),
+        ]);
+    }
+
+    /// `all: unset` nimmt Knöpfen und Feldern das eigene Aussehen; was die
+    /// Regel danach setzt, gilt.
+    #[test]
+    fn knopf_ohne_aussehen() {
+        c(knopf_ohne_aussehen_innen);
+    }
+
+    fn knopf_ohne_aussehen_innen() {
+        if im_eigenen_prozess("knopf_ohne_aussehen") {
+            return;
+        }
+        ressourcen();
+        const STIL: &str = "button { all: unset; cursor: pointer } .g { all: unset; background: #0f0; padding: 5px } .e { all: initial !important; border: 9px solid #00f }";
+        kaesten("knopf_ohne_aussehen", STIL, &[
+            ("", "<button><i class=r></i></button>", &[(0, 0, 'r'), (39, 9, 'r'), (42, 5, ' '), (5, 12, ' ')]),
+            ("", "<button class=g><i class=r></i></button>", &[(1, 1, 'g'), (5, 5, 'r'), (47, 5, 'g'), (55, 5, ' ')]),
+            ("", "<button class=e><i class=r></i></button>", &[(0, 0, 'r'), (42, 5, ' ')]),
+            ("background:#00f", "<button><i class=r></i></button>", &[(1, 1, 'r'), (60, 5, 'b')]),
+            ("", "<input type=submit value='' class=g>", &[(2, 2, 'g')]),
+        ]);
+    }
+
+    /// Die verbreitete Rücksetzung für alles wiegt nichts: Jede Regel der Seite
+    /// schlägt sie, und Bilder behalten ihre Masse.
+    #[test]
+    fn ruecksetzung_fuer_alles() {
+        c(ruecksetzung_fuer_alles_innen);
+    }
+
+    fn ruecksetzung_fuer_alles_innen() {
+        if im_eigenen_prozess("ruecksetzung_fuer_alles") {
+            return;
+        }
+        ressourcen();
+        const STIL: &str = "*:where(:not(html, iframe, canvas, img, svg, video, audio, .tw *):not(svg *, symbol *)), #x, #x * { all: unset; display: revert } .k { width: 60px; height: 10px; background: #0f0 }";
+        kaesten("ruecksetzung_fuer_alles", STIL, &[
+            ("", "<p class=k></p>", &[(2, 5, 'g'), (55, 5, 'g'), (62, 5, ' '), (5, 15, ' ')]),
+            ("", "<h1><i class=r></i></h1>", &[(2, 2, 'r'), (38, 8, 'r')]),
+            ("", "<img src=@g width=20 height=10 style='display:block'>", &[(15, 5, 'g'), (25, 5, ' '), (5, 15, ' ')]),
+            ("", "<button><i class=r></i></button>", &[(0, 0, 'r'), (42, 5, ' ')]),
+        ]);
+    }
+
+    /// `column-reverse` ohne feste Höhe: die Kästen von unten nach oben, im
+    /// Behälter und nicht weit über der Seite; dazu Abstand und Innenabstand
+    #[test]
+    fn umgekehrt_ohne_hoehe() {
+        c(umgekehrt_ohne_hoehe_innen);
+    }
+
+    fn umgekehrt_ohne_hoehe_innen() {
+        if im_eigenen_prozess("umgekehrt_ohne_hoehe") {
+            return;
+        }
+        ressourcen();
+        const ZWEI: &str = "<i class=r></i><i class=b></i>";
+        kaesten("umgekehrt_ohne_hoehe", "section { display: flex; flex-direction: column-reverse } .z { flex-direction: row-reverse } .s { display: block } .s::after { content: ''; display: block; height: 20px; background: #00f; filter: blur(120px) }", &[
+            ("", &format!("<section>{ZWEI}</section><i class=g></i>"), &[(5, 5, 'b'), (5, 15, 'r'), (5, 25, 'g')]),
+            ("", &format!("<section style='height:calc(100% - 9px)'>{ZWEI}</section><i class=g></i>"), &[(5, 5, 'b'), (5, 15, 'r'), (5, 25, 'g')]),
+            ("", &format!("<section style='gap:5px;padding:3px 0 0 6px'>{ZWEI}</section>"), &[(8, 1, ' '), (8, 5, 'b'), (8, 15, ' '), (8, 20, 'r')]),
+            ("", &format!("<section style='min-height:35px'>{ZWEI}</section>"), &[(5, 5, ' '), (5, 18, 'b'), (5, 30, 'r')]),
+            ("", &format!("<section style='height:30px;padding-bottom:5px'>{ZWEI}</section>"), &[(5, 5, ' '), (5, 13, 'b'), (5, 25, 'r')]),
+            ("", &format!("<section class=z style='width:100px;padding:0 7px'>{ZWEI}</section>"), &[(105, 5, 'r'), (65, 5, 'b'), (109, 5, ' '), (25, 5, ' ')]),
+            // Die Mitte bleibt die Mitte, auch wenn mehr darin steht
+            ("", "<section class='z g' style='align-items:center;height:4px;padding:14px 0;width:60px'><i class=r></i></section>", &[(5, 5, 'g'), (30, 9, 'g'), (30, 13, 'r'), (30, 19, 'r'), (30, 23, 'g')]),
+            ("", "<section class='z g' style='align-items:center;min-height:4px;width:60px'><i class=r></i></section>", &[(30, 1, 'r'), (30, 8, 'r'), (30, 12, ' ')]),
+            // Ein farbiger Schein hinter der Schrift ist keine Fläche
+            ("", "<section class=s><i class=r></i></section>", &[(5, 5, 'r'), (5, 15, ' ')]),
         ]);
     }
 
@@ -7386,8 +8485,7 @@ input:checked + label { background: #0f0 } input:checked ~ p { display: block } 
             None => 0..7,
         };
         for i in faelle {
-            DESIGN_FALL.store(i, core::sync::atomic::Ordering::Relaxed);
-            c(dunkle_felder_innen);
+            c_fall(i, dunkle_felder_innen);
         }
     }
 
@@ -7437,8 +8535,7 @@ input, select, button, textarea {{ display: block; box-sizing: border-box; width
             None => 0..2,
         };
         for i in faelle {
-            DESIGN_FALL.store(i, core::sync::atomic::Ordering::Relaxed);
-            c(dunkle_listen_innen);
+            c_fall(i, dunkle_listen_innen);
         }
     }
 
@@ -7467,6 +8564,14 @@ input, select, button, textarea {{ display: block; box-sizing: border-box; width
 
     /// Ein Fall je Start (64 Bit: je Kindprozess, siehe `im_eigenen_prozess`)
     static DESIGN_FALL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+    /// `f` für den Fall `i`; andere Tests mit Fällen warten so lange
+    fn c_fall(i: usize, f: fn()) {
+        static SPERRE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _s = SPERRE.lock().unwrap_or_else(|e| e.into_inner());
+        DESIGN_FALL.store(i, core::sync::atomic::Ordering::Relaxed);
+        c(f);
+    }
 
     /// `f` für die Fälle 0 bis n - 1, je in einem eigenen Start; im
     /// Kindprozess nur für seinen (NS_FALL)
@@ -8605,6 +9710,10 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
                 "<img alt=x src='@leer' data-src='/g.svg'>",
                 "<img alt=x src='@leer' loading=lazy data-srcset='/b.svg 100w, /g.svg 600w, /b.svg 2000w'>",
                 "<img alt=x src='/g.svg' srcset='/b.svg 600w'>",
+                // Steht in `src` die grösste der Liste, genügt eine kleinere
+                "<img alt=x src='/r.svg?a=1,2' srcset='/r.svg 320w, /g.svg 750w, /b.svg 1920w, /r.svg?a=1,2 3840w'>",
+                "<img alt=x src='/g.svg' srcset='/b.svg 320w, /g.svg 750w, /b.svg 1920w'>",
+                "<img alt=x src='/g.svg' srcset='/b.svg 1x, /g.svg 2x'>",
                 "<img alt=x src='@leer'>",
             ]
             .iter()
@@ -8621,7 +9730,7 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
                     _ => (200, "Content-Type: text/html\r\n", SEITE.get().unwrap().clone()),
                 }
             });
-            let (r, bild) = lauf_mit(&format!("http://127.0.0.1:{port}/"), 480, 340, 3000, false).expect("Bild");
+            let (r, bild) = lauf_mit(&format!("http://127.0.0.1:{port}/"), 480, 430, 3000, false).expect("Bild");
             assert_eq!(r, 0);
             zeigen(&bild, "bilder_ohne_src");
             let ist: Vec<u32> = (0..faelle.len()).map(|i| bild.px[(40 + i * 30 + 10) * bild.breite + 20] & 0xFF_FFFF).collect();
@@ -8678,9 +9787,9 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
             let mut schnell = vec![0u8; zeile * bh as usize];
             let mut klein = vec![0u8; zeile * bh as usize];
             let r1 = dekodieren_in(&d, &mut schnell, (bw, bh), zeile, t, [0, 1, 2, 3], true, u64::MAX);
-            // Budget unter dem der vollen Grösse (JPEG ~5,5 Byte je Punkt,
-            // dazu 2 × 256 KB Lesepuffer): erzwingt 1/2 oder kleiner
-            let budget = 2 * u64::from(w) * u64::from(h) + 512 * 1024;
+            // Budget unter dem der vollen Grösse (4 Byte je Punkt): erzwingt
+            // 1/2 oder kleiner
+            let budget = 2 * u64::from(w) * u64::from(h) + 256 * 1024;
             let r2 = dekodieren_in(&d, &mut klein, (bw, bh), zeile, t, [0, 1, 2, 3], false, budget);
             assert!(r1 >= 0 && r2 == r1, "{datei}/{t}: schnell {r1}, verkleinert {r2}");
             let abw: u64 = schnell.iter().zip(&klein).map(|(&a, &b)| u64::from(a.abs_diff(b))).sum();
@@ -8689,10 +9798,14 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
             assert!(mittel < 12.0, "{datei}/{t}: verkleinert weicht ab ({mittel:.2})");
             let r3 = dekodieren_in(&d, &mut klein, (bw, bh), zeile, t, [0, 1, 2, 3], false, 1024);
             assert_eq!(r3, -3, "{datei}: zu wenig Speicher gemeldet");
-            // Budget nur für 1/8 (80×60 für eine 320×240-Bitmap): kein Mosaik
-            if datei == "foto.jpg" && t == 2 {
-                let r4 = dekodieren_in(&d, &mut klein, (bw, bh), zeile, t, [0, 1, 2, 3], false, 600_000);
-                assert_eq!(r4, -3, "{datei}: unter halber Grösse leer statt Mosaik");
+            // Ein gewöhnliches JPEG kommt mit zwei Blockreihen aus, auch in
+            // voller Grösse; ein progressives braucht die Werte aller Blöcke
+            if datei.ends_with(".jpg") {
+                let genug = if datei == "foto.jpg" { 100_000 } else { 7 * u64::from(w) * u64::from(h) + 100_000 };
+                let (mut soll, mut ganz) = (vec![0u8; (w * h * 4) as usize], vec![0u8; (w * h * 4) as usize]);
+                assert_eq!(dekodieren_in(&d, &mut soll, (w, h), w as usize * 4, 1, [2, 1, 0, 3], true, 0), 1);
+                assert_eq!(dekodieren_in(&d, &mut ganz, (w, h), w as usize * 4, 0, [2, 1, 0, 3], false, genug), 1, "{datei}");
+                assert!(soll == ganz, "{datei}: zeilenweise anders");
             }
         }
     }
@@ -8905,6 +10018,44 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
         assert_eq!((n(0), n(1), n(2)), (0, 0, 0), "bei knappem Speicher keine Bilder");
         let gruen = bild.px.iter().filter(|&&p| p & 0xFF_FFFF == 0x00_FF00).count();
         assert!(gruen > 800 * 200, "Seite trotzdem geladen (grüner Hintergrund): {gruen}");
+        assert!(!meldungen().contains("Bilder fehlen"), "ohne JavaScript hilft der Rat nicht: {}", meldungen());
+    }
+
+    /// … und mit JavaScript lädt die Seite ohne neu (K265): Bilder sind mehr
+    /// wert als Skripte.
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn bilder_knapp_mit_javascript() {
+        c(|| {
+            ressourcen();
+            let (port, _) = spaet_server();
+            assert!(c_umgebung("NS_BILD_RESERVE_TEST", "4000000000"));
+            let lauf = lauf_mit(&format!("http://127.0.0.1:{port}/"), 800, 480, 6000, true);
+            assert!(c_umgebung("NS_BILD_RESERVE_TEST", ""));
+            assert_eq!(lauf.expect("Bild").0, 0);
+            assert!(meldungen().contains("ohne JavaScript angezeigt"), "{}", meldungen());
+        });
+    }
+
+    /// War der Speicher beim Aufbau der Seite knapp, kommt eine Zeichnung aus
+    /// der Seite (Logo, Symbole) danach von selbst; vorher fehlte sie für immer.
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn bilder_knapp_zeichnung_kommt_nach() {
+        c(|| {
+            ressourcen();
+            assert!(c_umgebung("NS_BILD_RESERVE_TEST", "4000000000"));
+            let knapp = std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                assert!(c_umgebung("NS_BILD_RESERVE_TEST", ""));
+            });
+            let seite = "<html><body style='margin:0'><svg width=100 height=100><rect width=100 height=100 fill='#0000ff'/></svg></body></html>";
+            let lauf = lauf_mit(&data_url(seite), 480, 240, 4000, false);
+            knapp.join().unwrap();
+            let (r, bild) = lauf.expect("Bild");
+            assert_eq!(r, 0);
+            assert_eq!(bild.px[(40 + 50) * bild.breite + 50] & 0xFF_FFFF, 0x00_00FF);
+        });
     }
 
     /// In einer Bilderreihe zum Schieben kommen nur die Bilder in der Nähe.
@@ -9065,11 +10216,35 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
         let seite = data_url("<html><body style='margin:0;font-size:32px'><p style='margin:0'>Erste Zeile</p><p style='margin:0'>Hallo Welt Ablage</p></body></html>");
         // Zeile ab y = 40 (unter der Werkzeugleiste), von links über den Text
         assert!(c_umgebung("NS_TEST_EINGABE", "600:314:-23;800:D:5:92:700:92"));
-        let (r, _bild) = lauf_mit(&seite, 800, 480, 2000, false).expect("Bild");
+        let (r, bild) = lauf_mit(&seite, 800, 480, 2000, false).expect("Bild");
         assert_eq!(r, 0);
+        let blau = bild.px.iter().filter(|&&p| p & 0xFF_FFFF == 0x10_63EB).count();
+        assert!(blau > 4000, "markiert ist blau: {blau}");
         let t = ablage_inhalt();
         println!("Zwischenablage: {t:?}");
         assert!(t.starts_with("Hallo Welt Ablage"), "markierter Text in der Zwischenablage: {t:?}");
+    }
+
+    /// Länger auf ein Wort halten markiert und kopiert es, wie in Notizen.
+    #[test]
+    fn wort_halten() {
+        c(wort_halten_innen);
+    }
+
+    fn wort_halten_innen() {
+        if im_eigenen_prozess("wort_halten") {
+            return;
+        }
+        ressourcen();
+        let seite = data_url("<html><body style='margin:0;font-size:32px'><p style='margin:0'>Erste Zeile</p><p style='margin:0;width:300px'>Hallo Zürich, Ablage und noch mehr Text</p></body></html>");
+        // (die Zeile ist umbrochen: Danach kam ein Leerzeichen mit)
+        assert!(c_umgebung("NS_TEST_EINGABE", "800:R:140:92"));
+        let (r, bild) = lauf_mit(&seite, 800, 480, 2000, false).expect("Bild");
+        c_umgebung("NS_TEST_EINGABE", "");
+        assert_eq!(r, 0);
+        let blau = bild.px.iter().filter(|&&p| p & 0xFF_FFFF == 0x10_63EB).count();
+        assert_eq!(ablage_inhalt(), "Zürich");
+        assert!((1000..8000).contains(&blau), "nur das Wort ist blau: {blau}");
     }
 
     /// B8: Tabs – ein Link mit target="_blank" öffnet einen zweiten Tab

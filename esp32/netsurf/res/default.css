@@ -161,6 +161,10 @@ mark {
 	color: black;
 }
 
+/* K268: Videos laufen hier nicht. Dunkel wie ein Film, denn auf Videos steht
+   die Schrift meist weiss (luzern.com) */
+video { background-color: #1c1c1e; color: #ddd; }
+
 /* Seiten, die `color-scheme` mit `dark` nennen (c/design.c) */
 html[ns-dunkel] { background-color: #121212; color: #fff; }
 html[ns-dunkel] a:link { color: #9ecbff; }

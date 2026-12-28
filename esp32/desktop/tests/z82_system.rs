@@ -393,7 +393,7 @@ fn leiste(s: &mut S) {
                 s.ziehen((p.0, p.1 - 60), p);
                 s.los();
             }
-        } else {
+        } else if !kern::thema::oldschool() {
             println!("Übersicht öffnet nicht");
         }
         s.alle_zu();
@@ -401,16 +401,17 @@ fn leiste(s: &mut S) {
             start(n, "");
         }
         s.foto("leiste_3_viele");
-        start("@uebersicht", "");
-        warten(500);
-        s.foto("uebersicht_10");
-        s.alle_zu();
-        for n in ["rechner"] {
-            start(n, "");
+        // (der Stil KolibriOS hat keine Übersicht)
+        if !kern::thema::oldschool() {
+            start("@uebersicht", "");
+            warten(500);
+            s.foto("uebersicht_10");
+            s.alle_zu();
+            start("rechner", "");
+            start("@uebersicht", "");
+            warten(500);
+            s.foto("uebersicht_1");
         }
-        start("@uebersicht", "");
-        warten(500);
-        s.foto("uebersicht_1");
         s.alle_zu();
     }
     if s.dran("zustand") {
@@ -506,7 +507,8 @@ fn mitteilungen(s: &mut S) {
 }
 
 fn insel(s: &mut S) {
-    if !s.dran("insel") {
+    // (der Stil KolibriOS hat keine Pille)
+    if !s.dran("insel") || kern::thema::oldschool() {
         return;
     }
     kern::starte_name("uhr").unwrap();
@@ -687,6 +689,11 @@ fn einstellungsseiten(s: &mut S) {
         s.knopf("einstellungen", einstellungen::WLAN + desktop::wlan::ZEILE + 1);
         warten(900);
         s.foto("einst_x_wlan_passwort_falsch");
+        if kern::thema::oldschool() {
+            // dort blättern Pfeilknöpfe, vier Netze sind zu sehen
+            s.knopf("einstellungen", einstellungen::WLAN + desktop::wlan::RUNTER);
+            warten(300);
+        }
         s.knopf("einstellungen", einstellungen::WLAN + desktop::wlan::ZEILE + 4);
         warten(500);
         s.foto("einst_x_wlan_firma");
@@ -731,7 +738,8 @@ fn einstellungsseiten(s: &mut S) {
         }
         konfig::AKKU.store(76, Relaxed);
     }
-    if s.dran("einst_x_fotos") {
+    // KolibriOS hat dafür nur einen Umschalter
+    if s.dran("einst_x_fotos") && !kern::thema::oldschool() {
         s.einst("power");
         s.knopf("einstellungen", einstellungen::ALWAYS_ON + 2);
         warten(400);

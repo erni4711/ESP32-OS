@@ -941,6 +941,7 @@ fn main() {
                 log::error!("Skin: {e}");
             }
             // Absturz vor dem Neustart? Dann melden und kein Testprogramm starten.
+            _ = desktop::shell::ABBILD.set(pudding_fw::abbild());
             let absturz = pudding_fw::absturz::holen();
             if let Err(e) = kern::starte_name("@start") {
                 log::error!("@start: {e:?}");
@@ -1331,6 +1332,10 @@ fn main() {
         let gemessen = wunsch.is_some();
         if wunsch.is_some() || (fluss_name.is_empty() && start - fluss_seit >= 30_000_000) {
             let gebremst = kern::bewegung::GEBREMST.swap(0, Ordering::Relaxed);
+            let [gerollt, luecken] = kern::rollflaeche::GEROLLT.each_ref().map(|z| z.swap(0, Ordering::Relaxed));
+            if gerollt > 0 {
+                log::info!("ROLLEN {fluss_name}: {gerollt} Bilder, {luecken} mit leeren Reihen");
+            }
             if fluss.bilder > 0 {
                 log::info!(
                     "MESSUNG {fluss_name}: {:.1} s, {} Bilder, {} ausgelassen, längster Abstand {} Bildwechsel, Arbeit Mittel {:.1} ms, max {:.1} ms; {} Berührungen, zu sehen nach {:.1} (max {}) Bildwechseln, {} zu spät, {gebremst} gebremst",

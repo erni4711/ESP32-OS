@@ -18,6 +18,9 @@
 #ifndef _WIN32
 #define localtime_r ns_localtime_r
 #endif
+#include <stdbool.h>
+bool ns_js_voll; /* c/js_quickjs.c hat eine Belegung abgelehnt */
+bool ns_js_ohne_text; /* Quelltext der Funktionen beim Übersetzen nicht aufheben */
 #include <quickjs-amalgam.c>
 
 #ifndef _WIN32

@@ -132,6 +132,10 @@ fn gruppen(q: &Path, aus: &Path, board: bool) -> Vec<Gruppe> {
                 g.f(eingabefilter_kopie(&bib(n), &aus.join("dom")));
                 continue;
             }
+            if f.ends_with("src/treebuilder/in_body.c") {
+                g.f(hubbub_leere_kopie(&bib(n), &aus.join("dom")));
+                continue;
+            }
             if f.ends_with("src/charset/aliases.c") {
                 g.f(zeichensatz_kopie(&bib(n), &aus.join("dom")));
                 continue;
@@ -165,7 +169,7 @@ fn gruppen(q: &Path, aus: &Path, board: bool) -> Vec<Gruppe> {
         // Q3: language.c als geprüfte Kopie (meldet verworfene Deklarationen);
         // Extremtest 07.12.: select/select.c als Kopie (Fehlerpfad);
         // select/unit.c: vh und vw; arena.c, helpers.c: Zähler (css_zaehler_kopien)
-        if ["src/parse/language.c", "src/parse/mq.c", "src/stylesheet.c", "src/select/select.c", "src/select/hash.c", "src/select/unit.c", "src/select/arena.c", "src/select/properties/helpers.c", "src/parse/properties/utils.c", "src/parse/properties/stroke_opacity.c"].iter().any(|k| f.ends_with(k)) {
+        if ["src/parse/language.c", "src/parse/parse.c", "src/parse/mq.c", "src/stylesheet.c", "src/select/select.c", "src/select/hash.c", "src/select/unit.c", "src/select/arena.c", "src/select/properties/clip.c", "src/select/properties/helpers.c", "src/parse/properties/utils.c", "src/parse/properties/stroke_opacity.c"].iter().any(|k| f.ends_with(k)) {
             continue;
         }
         g.f(f);
@@ -174,6 +178,7 @@ fn gruppen(q: &Path, aus: &Path, board: bool) -> Vec<Gruppe> {
     g.f(css_medien_kopie(&bib("libcss"), &aus.join("css"))).f(css_rang_kopie(&bib("libcss"), &aus.join("css")));
     g.f(css_auswahl_kopie(&bib("libcss"), &aus.join("css"))).f(css_hash_kopie(&bib("libcss"), &aus.join("css")));
     g.f(css_einheiten_kopie(&bib("libcss"), &aus.join("css"))).f(css_ebene_kopie(&bib("libcss"), &aus.join("css")));
+    g.f(css_zerleger_kopie(&bib("libcss"), &aus.join("css")));
     for f in css_zaehler_kopien(&bib("libcss"), &aus.join("css")) {
         g.f(f);
     }
@@ -184,6 +189,20 @@ fn gruppen(q: &Path, aus: &Path, board: bool) -> Vec<Gruppe> {
         let mut g = Gruppe::neu(name, Modus::Voll);
         g.p(bib(n).join("include")).p(bib(n).join("src")).standard();
         for f in dir_sources(&bib(n)) {
+            // Fand ein GIF keinen Platz, versucht es das nächste Zeichnen wieder
+            if n == "libnsgif" && f.ends_with("gif.c") {
+                g.f(kopie_aus(
+                    &bib(n),
+                    aus,
+                    "src/gif.c",
+                    "nsgif_bild.c",
+                    &[(
+                        "\tgif->decoded_frame = frame_idx;\n\n\tbitmap = nsgif__bitmap_get(gif);\n\tif (bitmap == NULL) {\n\t\treturn NSGIF_ERR_OOM;\n\t}\n",
+                        "\tbitmap = nsgif__bitmap_get(gif);\n\tif (bitmap == NULL) {\n\t\treturn NSGIF_ERR_OOM;\n\t}\n\tgif->decoded_frame = frame_idx;\n",
+                    )],
+                ));
+                continue;
+            }
             g.f(f);
         }
         v.push(g);
@@ -212,7 +231,75 @@ fn gruppen(q: &Path, aus: &Path, board: bool) -> Vec<Gruppe> {
     // (Laufzeit je Dokument seit B10) – lieber ein kleines Leck
     // Z74: über c/qjs/quickjs-amalgam.c (bindet das Amalgam ein und reicht
     // dessen Unicode-Tabellen an utils/idna.c durch)
-    g.p(&qjs).d("NDEBUG", None).f(c("qjs/quickjs-amalgam.c"));
+    let qjs_kopie = aus.join("qjs");
+    // Den Quelltext der Funktionen nicht immer aufheben (js_quickjs.c,
+    // `text_noetig`)
+    lokale_aenderungen(
+        &kopie_aus(&qjs, &qjs_kopie, "quickjs-amalgam.c", "quickjs-amalgam.c", &[
+            // Keine Sperre für Atomics: Es gibt nur einen Faden mit JavaScript,
+            // `Atomics.wait` ist verboten. Jeder Start des Browsers legte sonst
+            // eine an, die im internen Speicher liegen blieb.
+            ("static void js__atomics_init(void) {\n    js_mutex_init(&js_atomics_mutex);\n", "static void js__atomics_init(void) {\n"),
+            ("        js_mutex_lock(&js_atomics_mutex);\n        init_list_head(&waiter_list);\n", "        init_list_head(&waiter_list);\n"),
+            ("        js_mutex_unlock(&js_atomics_mutex);\n    }\n    return js_int32(n);\n", "    }\n    return js_int32(n);\n"),
+            (
+                "s->last_ptr - ptr;\n            fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);\n            if (!fd->source)\n                goto fail;\n",
+                "s->last_ptr - ptr;\n            fd->source = ns_js_ohne_text ? NULL : js_strndup(ctx, (const char *)ptr, fd->source_len);\n            if (fd->source == NULL && ns_js_ohne_text)\n                fd->source_len = 0;\n            else if (!fd->source)\n                goto fail;\n",
+            ),
+            (
+                "s->buf_ptr - ptr;\n        fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);\n        if (!fd->source)\n            goto fail;\n",
+                "s->buf_ptr - ptr;\n        fd->source = ns_js_ohne_text ? NULL : js_strndup(ctx, (const char *)ptr, fd->source_len);\n        if (fd->source == NULL && ns_js_ohne_text)\n            fd->source_len = 0;\n        else if (!fd->source)\n            goto fail;\n",
+            ),
+            (
+                "    ctor_fd->source = js_strndup(ctx, (const char *)class_start_ptr, ctor_fd->source_len);\n    if (!ctor_fd->source)\n        goto fail;\n",
+                "    ctor_fd->source = ns_js_ohne_text ? NULL : js_strndup(ctx, (const char *)class_start_ptr, ctor_fd->source_len);\n    if (ctor_fd->source == NULL && ns_js_ohne_text)\n        ctor_fd->source_len = 0;\n    else if (!ctor_fd->source)\n        goto fail;\n",
+            ),
+            // Auch keine Zeilen und Spalten: 9 Bytes je Stelle beim Übersetzen
+            (
+                "    DynBuf *bc = &fd->byte_code;\n\n    dbuf_putc(bc, OP_source_loc);\n",
+                "    DynBuf *bc = &fd->byte_code;\n\n    if (ns_js_ohne_text)\n        return;\n    dbuf_putc(bc, OP_source_loc);\n",
+            ),
+            // Puffer fertig gelesener Funktionen auf ihr Mass kürzen (sie warten
+            // auf die äusserste)
+            (
+                "done:\n    s->cur_func = fd->parent;\n",
+                "done:\n    if (fd->byte_code.size > 0 && fd->byte_code.allocated_size > fd->byte_code.size) {\n        uint8_t *kurz = js_realloc_rt(ctx->rt, fd->byte_code.buf, fd->byte_code.size);\n        if (kurz != NULL) {\n            fd->byte_code.buf = kurz;\n            fd->byte_code.allocated_size = fd->byte_code.size;\n        }\n    }\n    s->cur_func = fd->parent;\n",
+            ),
+            // Eigene 4-KB-Fächer für kleine Blöcke: Nach grossen Skripten blieb
+            // ein Drittel davon ungenutzt belegt. Nur Objekte und noch Kleineres
+            // liegen darin (ganz ohne liefen Skripte dreimal so lange); den Rest
+            // fasst der Heap des Programms zusammen.
+            (
+                "#define JS_ARENA_MAX_SMALL_SIZE    512\n",
+                "#define JS_ARENA_MAX_SMALL_SIZE    72\n",
+            ),
+            // Die Verwaltungssätze der Funktionen (rund 400 B) leben nur beim
+            // Übersetzen, die fertigen Funktionen dazwischen bleiben. Einzeln
+            // liessen sie Tausende kleiner Löcher zurück; darum in Gruppen.
+            (
+                "    JSArenaState arena_state;\n    const char *rt_info;\n",
+                "    JSArenaState arena_state;\n    struct NsFach *ns_fach; /* angefangene Gruppe von JSFunctionDef */\n    const char *rt_info;\n",
+            ),
+            (
+                "static JSFunctionDef *js_new_function_def(JSContext *ctx,\n                                          JSFunctionDef *parent,\n                                          bool is_eval,\n                                          bool is_func_expr,\n                                          const char *filename,\n                                          int line_num,\n                                          int col_num);\n",
+                "static JSFunctionDef *js_new_function_def(JSContext *ctx,\n                                          JSFunctionDef *parent,\n                                          bool is_eval,\n                                          bool is_func_expr,\n                                          const char *filename,\n                                          int line_num,\n                                          int col_num);\n\n/* Gruppe von JSFunctionDef: der Reihe nach vergeben, freigegeben mit dem\n   letzten Satz */\n#define NS_FACH_ZAHL 10\ntypedef struct NsFach {\n    int vergeben, belegt;\n    struct NsFachSatz {\n        struct NsFach *fach;\n        JSFunctionDef fd;\n    } satz[NS_FACH_ZAHL];\n} NsFach;\n\nstatic JSFunctionDef *ns_fd_neu(JSContext *ctx)\n{\n    JSRuntime *rt = ctx->rt;\n    NsFach *f = rt->ns_fach;\n    struct NsFachSatz *s;\n\n    if (f == NULL || f->vergeben == NS_FACH_ZAHL) {\n        f = js_malloc(ctx, sizeof(*f));\n        if (f == NULL)\n            return NULL;\n        f->vergeben = f->belegt = 0;\n        rt->ns_fach = f;\n    }\n    s = &f->satz[f->vergeben++];\n    f->belegt++;\n    s->fach = f;\n    memset(&s->fd, 0, sizeof(s->fd));\n    return &s->fd;\n}\n\nstatic void ns_fd_weg(JSContext *ctx, JSFunctionDef *fd)\n{\n    NsFach *f = container_of(fd, struct NsFachSatz, fd)->fach;\n\n    if (--f->belegt > 0)\n        return;\n    if (ctx->rt->ns_fach == f)\n        ctx->rt->ns_fach = NULL;\n    js_free(ctx, f);\n}\n",
+            ),
+            (
+                "    fd = js_mallocz(ctx, sizeof(*fd));\n",
+                "    fd = ns_fd_neu(ctx);\n",
+            ),
+            (
+                "        /* remove in parent list */\n        list_del(&fd->link);\n    }\n    js_free(ctx, fd);\n",
+                "        /* remove in parent list */\n        list_del(&fd->link);\n    }\n    ns_fd_weg(ctx, fd);\n",
+            ),
+            (
+                "        list_del(&fd->link);\n    }\n\n    js_free(ctx, fd);\n    return JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b);\n",
+                "        list_del(&fd->link);\n    }\n\n    ns_fd_weg(ctx, fd);\n    return JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b);\n",
+            ),
+        ]),
+        "js_fix.local.txt",
+    );
+    g.p(&qjs_kopie).p(&qjs).d("NDEBUG", None).f(c("qjs/quickjs-amalgam.c"));
     g.proben.push(c("probe_js.c"));
     v.push(g);
 
@@ -292,6 +379,21 @@ fn gruppen(q: &Path, aus: &Path, board: bool) -> Vec<Gruppe> {
             }
             if *dir == "content/handlers/html" && f == "layout.c" {
                 g.f(layout_kopie(q, aus));
+                continue;
+            }
+            // „50% - 8px“ als Breite einer Zelle: nur die Prozente
+            if *dir == "content/handlers/html" && f == "table.c" {
+                g.f(kopie_mit(
+                    q,
+                    aus,
+                    "content/handlers/html/table.c",
+                    f,
+                    &[
+                        ("#include \"html/table.h\"\n", "#include \"html/table.h\"\n#include \"ns_raster.h\"\n"),
+                        ("\t\t\t\t\tcol[i].width = FIXTOINT(value);\n\t\t\t\t\tif (col[i].width < 0)\n", "\t\t\t\t\tcol[i].width = ns_prozent(value, 100, false);\n\t\t\t\t\tif (col[i].width < 0)\n"),
+                        ("\t\t\t\t\tint width = (FIXTOFLT(value) -\n", "\t\t\t\t\tint width = (ns_prozent(value, 100, false) -\n"),
+                    ],
+                ));
                 continue;
             }
             if *dir == "content/handlers/html" && f == "box_construct.c" {
@@ -486,7 +588,16 @@ fn gruppen(q: &Path, aus: &Path, board: bool) -> Vec<Gruppe> {
     g.f(event_kopie(q, aus)).f(text_kopie(q, aus));
     // bitmap.c als geprüfte Kopie (Z27: Symbole mittig in höheren Knöpfen)
     g.f(fbtk_bild_kopie(q, aus));
-    for f in "fill.c user.c window.c osk.c".split_whitespace() {
+    // user.c und window.c ebenso (voller Speicher: nichts anlegen)
+    g.f(kopie_mit(
+        q,
+        aus,
+        "frontends/framebuffer/fbtk/user.c",
+        "fbtk_user.c",
+        &[("\tneww->u.user.pw = pw;\n", "\tif (neww == NULL)\n\t\treturn NULL;\n\tneww->u.user.pw = pw;\n")],
+    ));
+    g.f(kopie_mit(q, aus, "frontends/framebuffer/fbtk/window.c", "fbtk_window.c", &[("\n\tneww->bg = bg;\n", "\tif (neww == NULL)\n\t\treturn NULL;\n\tneww->bg = bg;\n")]));
+    for f in "fill.c osk.c".split_whitespace() {
         g.f(fe.join("fbtk").join(f));
     }
     g.f(c("getopt.c"));
@@ -613,7 +724,18 @@ fn ressourcen_liste(q: &Path) {
         ("de", "BadURL", "Diese Adresse ist nicht gültig."),
         ("de", "Form_Drop", "Hier nicht möglich"),
         ("de", "FetchFailedToFinish", "Der Abruf wurde nicht fertig"),
+        ("de", "NoMemory", "Dafür reicht der Speicher nicht."),
+        ("de", "LoginTitle", "Anmelden"),
+        ("de", "LoginDescription", "%s (%s) verlangt einen Namen und ein Passwort."),
+        ("de", "LoginAgain", "%s (%s): Name oder Passwort ist falsch."),
+        ("de", "Login", "Anmelden"),
+        ("de", "Cancel", "Abbrechen"),
+        ("en", "LoginTitle", "Sign in"),
+        ("en", "LoginDescription", "%s (%s) asks for a name and a password."),
+        ("en", "LoginAgain", "%s (%s): The name or password is wrong."),
+        ("en", "Login", "Sign in"),
         ("en", "FetchErrorTitle", "Page not available"),
+        ("en", "NoMemory", "There is not enough memory for this."),
         ("en", "FetchErrorDescription", "No connection to %s"),
         ("en", "BadRedirect", "The page keeps redirecting to another one."),
         ("en", "BadURL", "This address is not valid."),
@@ -709,7 +831,7 @@ fn gui_kopie(q: &Path, ziel: &Path) -> PathBuf {
              void ns_touch_zoom_neu(void);\n\
              /* ESP32-OS (B8): Zwischenablage des Systems (c/ablage.c) */\n\
              extern struct gui_clipboard_table ns_ablage_tabelle;\n\
-             unsigned ns_ablage_zaehler(void);\n\
+             void ns_markiertes_kopieren(struct gui_window *gw, struct browser_window *bw);\n\
              /* ESP32-OS (B8): Tabs (c/tabs.c) */\n\
              void ns_tab_stern_setzen(struct gui_window *gw, fbtk_widget_t *knopf);\n\
              void ns_merken_knopf_neu(void);\n\
@@ -748,7 +870,7 @@ fn gui_kopie(q: &Path, ziel: &Path) -> PathBuf {
         (
             "\tgw = calloc(1, sizeof(struct gui_window));\n\n\tif (gw == NULL)\n\t\treturn NULL;\n",
             "\t/* ESP32-OS (Z24): höchstens 5 Tabs, auch für target=_blank/window.open */\n\
-             \tif (ns_tab_voll())\n\t\treturn NULL;\n\n\
+             \tif (ns_tab_voll())\n\t\treturn NULL;\n\t/* Ein Tab entsteht ganz oder gar nicht: Platz für alle Bedienelemente */\n\t{\n\t\tvoid *volatile platz = malloc(24576);\n\t\tif (platz == NULL)\n\t\t\treturn NULL;\n\t\tfree(platz);\n\t}\n\n\
              \tgw = calloc(1, sizeof(struct gui_window));\n\n\tif (gw == NULL)\n\t\treturn NULL;\n",
         ),
         (
@@ -779,17 +901,16 @@ fn gui_kopie(q: &Path, ziel: &Path) -> PathBuf {
              \t\t\t/* This is a click;\n\t\t\t * clear PRESSED state and pass to core */\n\
              \t\t\tgui_drag.state = GUI_DRAG_NONE;\n\t\t\tmouse = BROWSER_MOUSE_CLICK_1;\n",
             "\t\t\t\t/* Tell core */\n\t\t\t\tbrowser_window_mouse_track(gw->bw, 0, x, y);\n\
-             \t\t\t\t/* ESP32-OS (B8): Markiertes gleich in die Zwischenablage */\n\
-             \t\t\t\t/* (die Auswahl der Seite – auch wenn das Fenster sie\n\
-             \t\t\t\t * noch nicht kennt; ohne Auswahl wird nichts kopiert) */\n\
-             \t\t\t\t{\n\t\t\t\t\tunsigned vorher = ns_ablage_zaehler();\n\
-             \t\t\t\t\tbrowser_window_key_press(gw->bw, NS_KEY_COPY_SELECTION);\n\
-             \t\t\t\t\tif (ns_ablage_zaehler() != vorher)\n\
-             \t\t\t\t\t\tns_meldung_kurz(gw, getenv(\"LANGUAGE\") != NULL && strncmp(getenv(\"LANGUAGE\"), \"de\", 2) == 0 ? \"Text kopiert\" : \"Text copied\");\n\
-             \t\t\t\t}\n\
+             \t\t\t\tns_markiertes_kopieren(gw, gw->bw);\n\
              \t\t\t\tbreak;\n\t\t\t}\n\
              \t\t\t/* This is a click;\n\t\t\t * clear PRESSED state and pass to core */\n\
              \t\t\tgui_drag.state = GUI_DRAG_NONE;\n\t\t\tmouse = BROWSER_MOUSE_CLICK_1;\n",
+        ),
+        // Länger halten markiert ein Wort (interaction.c)
+        (
+            "\t\t\tbrowser_window_mouse_click(gw->bw, mouse, x, y);\n\t\t}\n\n\t\tlast_click.time = time_now;\n",
+            "\t\t\tbrowser_window_mouse_click(gw->bw, mouse, x, y);\n\t\t\tif (mouse & BROWSER_MOUSE_CLICK_2)\n\
+             \t\t\t\tns_markiertes_kopieren(gw, gw->bw);\n\t\t}\n\n\t\tlast_click.time = time_now;\n",
         ),
         ("\terror = nsurl_create(text, &url);\n", "\terror = ns_eingabe_zu_url(text, &url);\n"),
         // Adressfeld (c/adressfeld.c)
@@ -1197,6 +1318,15 @@ fn html_kopie(q: &Path, ziel: &Path) -> PathBuf {
              bool ns_auswahl_rollen(struct form_control *control, int x, int y, int scry);\n",
         ),
         ("(nsoption_bool(prefer_dark_mode)) ?\n", "ns_dunkel() ?\n"),
+        // Voller Speicher: eine halb angelegte Seite ganz aufräumen
+        (
+            "\terror = html_css_new_stylesheets(html);\n\tif (error != NSERROR_OK) {\n\t\tcontent_broadcast_error(&html->base, error, NULL);\n\t\tfree(html);\n\t\treturn error;\n\t}\n",
+            "\terror = html_css_new_stylesheets(html);\n\tif (error != NSERROR_OK) {\n\t\tcontent_broadcast_error(&html->base, error, NULL);\n\t\thtml_destroy(&html->base);\n\t\tlwc_string_unref(html->base.mime_type);\n\t\tfree(html->base.user_list);\n\t\tfree(html->base.title);\n\t\tfree(html->base.fallback_charset);\n\t\tfree(html);\n\t\treturn error;\n\t}\n",
+        ),
+        (
+            "static nserror\nhtml_create(const content_handler *handler,\n",
+            "static void html_destroy(struct content *c);\n\nstatic nserror\nhtml_create(const content_handler *handler,\n",
+        ),
         // Eine offene Auswahlliste liegt über der Seite (form.c-Kopie)
         (
             "\t/* TODO: invert order; visit deepest box first */\n",
@@ -1258,6 +1388,15 @@ fn html_kopie(q: &Path, ziel: &Path) -> PathBuf {
             "\t/* fire a simple event that bubbles named DOMContentLoaded at\n\t * the Document.\n\t */\n\
              \tif (htmlc->jsthread != NULL) /* ESP32-OS (B7) */\n\
              \t\tjs_fire_event(htmlc->jsthread, \"DOMContentLoaded\", htmlc->document, NULL);\n",
+        ),
+        // K260: „load“ nach dem ersten Layout (ns_js_vor_layout, c/js_quickjs.c)
+        (
+            "		js_fire_event(htmlc->jsthread, \"load\", htmlc->document, NULL);\n",
+            "		extern void ns_js_vor_layout(struct jsthread *thread);\n		ns_js_vor_layout(htmlc->jsthread);\n",
+        ),
+        (
+            "	content_set_ready(&c->base);\n\n	html_proceed_to_done(c);\n",
+            "	content_set_ready(&c->base);\n\n	if (c->jsthread != NULL)\n		js_fire_event(c->jsthread, \"load\", c->document, NULL);\n\n	html_proceed_to_done(c);\n",
         ),
     ] {
         assert_eq!(t.matches(alt).count(), 1, "html.c: Originaltext nicht (genau einmal) gefunden: {alt:?}");
@@ -1466,8 +1605,31 @@ fn kopie_aus(wurzel: &Path, ziel: &Path, rel: &str, name: &str, ersetzungen: &[(
 ///
 /// `utils.c`: Farben mit Deckkraft (`#0000`, `#11223344`); die Angabe fiel sonst
 /// ganz weg.
-fn css_zaehler_kopien(libcss: &Path, ziel: &Path) -> [PathBuf; 3] {
+fn css_zaehler_kopien(libcss: &Path, ziel: &Path) -> [PathBuf; 4] {
     [
+        // `grid-row-start` oder `-end` allein, wie bei den Spalten (helpers.c)
+        kopie_aus(
+            libcss,
+            ziel,
+            "src/select/properties/clip.c",
+            "clip.c",
+            &[(
+                "\t\treturn set_clip(state->computed, value, &rect);\n",
+                "\t\tcss_computed_clip_rect alt;\n\
+                 \t\tif (value == CSS_CLIP_RECT && (rect.left == INTTOFIX(-7777) || rect.left == INTTOFIX(-7778))) {\n\
+                 \t\t\tif (get_clip(state->computed, &alt) == CSS_CLIP_RECT) {\n\
+                 \t\t\t\tif (rect.left == INTTOFIX(-7777))\n\
+                 \t\t\t\t\trect.right = alt.right;\n\
+                 \t\t\t\telse\n\
+                 \t\t\t\t\trect.top = alt.top;\n\
+                 \t\t\t\tif (rect.bottom == 0)\n\
+                 \t\t\t\t\trect.bottom = alt.bottom;\n\
+                 \t\t\t}\n\
+                 \t\t\trect.left = 0;\n\
+                 \t\t}\n\
+                 \t\treturn set_clip(state->computed, value, &rect);\n",
+            )],
+        ),
         kopie_aus(
             libcss,
             ziel,
@@ -1486,6 +1648,50 @@ fn css_zaehler_kopien(libcss: &Path, ziel: &Path) -> [PathBuf; 3] {
                 "\t\tcase COUNTER_INCREMENT_NAMED:\n\t\t{\n\t\t\tuint32_t v = getValue(opv);\n",
                 "\t\tcase COUNTER_INCREMENT_NAMED:\n\t\t{\n\t\t\tuint32_t v = getValue(opv);\n\t\t\tvalue = CSS_COUNTER_INCREMENT_NAMED;\n",
             ),
+            ("css_error css__cascade_counter_increment_reset(uint32_t opv, css_style *style,\n",
+             "/* ESP32-OS: `grid-column-start` oder `-end` allein („ns-teil 0“, „ns-teil 1“,\n\
+                  * c/css_vorbereitung.c, lage()) ersetzt nur seine Linie; der Rest eines\n\
+                  * früheren `grid-column` gilt weiter. */\n\
+                 static bool ns_heisst(lwc_string *s, const char *name)\n\
+                 {\n\
+                 \treturn lwc_string_length(s) == strlen(name) && memcmp(lwc_string_data(s), name, strlen(name)) == 0;\n\
+                 }\n\
+                 \n\
+                 static css_error ns_teil(const css_computed_style *stil, css_computed_counter **neu, uint32_t *n)\n\
+                 {\n\
+                 \tconst css_computed_counter *alt = NULL;\n\
+                 \tcss_computed_counter *z;\n\
+                 \tuint32_t k = 0, i, j = 0;\n\
+                 \tbool ende, breit = false;\n\
+                 \tif (*n == 0 || !ns_heisst((*neu)[0].name, \"ns-teil\"))\n\
+                 \t\treturn CSS_OK;\n\
+                 \tende = (*neu)[0].value != 0;\n\
+                 \tfor (i = 1; i < *n; i++)\n\
+                 \t\tbreit = breit || ns_heisst((*neu)[i].name, \"breit\");\n\
+                 \tif (get_counter_increment(stil, &alt) == CSS_COUNTER_INCREMENT_NAMED && alt != NULL)\n\
+                 \t\twhile (alt[k].name != NULL)\n\
+                 \t\t\tk++;\n\
+                 \tz = malloc((k + *n) * sizeof(*z));\n\
+                 \tif (z == NULL)\n\
+                 \t\treturn CSS_NOMEM;\n\
+                 \tfor (i = 0; i < k; i++) {\n\
+                 \t\tconst char *s = lwc_string_data(alt[i].name);\n\
+                 \t\tif (!ns_heisst(alt[i].name, ende ? \"bis\" : \"ab\") && !(breit && ns_heisst(alt[i].name, \"breit\")) && strncmp(s, ende ? \"w-\" : \"v-\", 2) != 0)\n\
+                 \t\t\tz[j++] = alt[i];\n\
+                 \t}\n\
+                 \tfor (i = 1; i < *n; i++)\n\
+                 \t\tz[j++] = (*neu)[i];\n\
+                 \tz[j].name = NULL;\n\
+                 \tz[j].value = 0;\n\
+                 \tfree(*neu);\n\
+                 \t*neu = z;\n\
+                 \t*n = j;\n\
+                 \treturn CSS_OK;\n\
+                 }\n\
+                 \n\
+                 css_error css__cascade_counter_increment_reset(uint32_t opv, css_style *style,\n"),
+            ("\t\tcss_error error;\n\n\t\terror = fun(state->computed, value, counters);\n\t\tif (error != CSS_OK && n_counters > 0)\n",
+             "\t\tcss_error error = ns_teil(state->computed, &counters, &n_counters);\n\n\t\tif (error == CSS_OK && n_counters == 0 && counters != NULL) {\n\t\t\tfree(counters);\n\t\t\tcounters = NULL;\n\t\t}\n\t\tif (error == CSS_OK)\n\t\t\terror = fun(state->computed, value, counters);\n\t\tif (error != CSS_OK && n_counters > 0)\n"),
             // `orphans` (Unschärfe der Schatten, c/ecken.c) und `widows`
             // (`filter: invert()`): Die Zahl galt immer als geerbt, und sie
             // steht im Bytecode als Festkommazahl
@@ -1510,6 +1716,23 @@ fn css_zaehler_kopien(libcss: &Path, ziel: &Path) -> [PathBuf; 3] {
             )],
         ),
     ]
+}
+
+/// libhubbub `src/treebuilder/in_body.c` als geprüfte Kopie (K264): `<source>`
+/// und `<track>` haben keinen Inhalt. Hubbub kennt sie nicht und liess sie
+/// offen: `</video>` und `</picture>` schlossen dann nur sie, und der Rest der
+/// Seite lag im Video.
+fn hubbub_leere_kopie(hubbub: &Path, ziel: &Path) -> PathBuf {
+    kopie_aus(
+        hubbub,
+        ziel,
+        "src/treebuilder/in_body.c",
+        "in_body.c",
+        &[(
+            "\terr = reconstruct_active_formatting_list(treebuilder);\n\tif (err != HUBBUB_OK)\n\t\treturn err;\n\n\treturn insert_element(treebuilder, &token->data.tag, true);\n}\n\n/**\n * Process a body end tag as if in \"in body\"\n",
+            "\tconst hubbub_string *ns_name = &token->data.tag.name;\n\tconst bool ns_leer = (ns_name->len == 6 && memcmp(ns_name->ptr, \"source\", 6) == 0) ||\n\t\t\t     (ns_name->len == 5 && memcmp(ns_name->ptr, \"track\", 5) == 0);\n\n\terr = reconstruct_active_formatting_list(treebuilder);\n\tif (err != HUBBUB_OK)\n\t\treturn err;\n\n\treturn insert_element(treebuilder, &token->data.tag, !ns_leer);\n}\n\n/**\n * Process a body end tag as if in \"in body\"\n",
+        )],
+    )
 }
 
 /// `libparserutils/src/input/filter.c` als geprüfte Kopie: Der Text geht in
@@ -1692,6 +1915,29 @@ fn css_auswahl_kopie(libcss: &Path, ziel: &Path) -> PathBuf {
         "src/select/select.c",
         "css_select_select.c",
         &[
+            // getComputedStyle() fragt mitten im Skript: Filter und Stile vom
+            // letzten Umbruch kennen die neuen Klassen noch nicht
+            (
+                "static css_error css__get_parent_bloom(void *parent,\n\t\tcss_select_handler *handler, void *pw,\n\t\tcss_bloom **parent_bloom)\n{\n\tstruct css_node_data *node_data = NULL;\n\tcss_bloom *bloom = NULL;\n\tcss_error error;\n",
+                "bool ns_css_frisch;\nstatic css_error css__get_parent_bloom(void *parent,\n\t\tcss_select_handler *handler, void *pw,\n\t\tcss_bloom **parent_bloom)\n{\n\tstruct css_node_data *node_data = NULL;\n\tcss_bloom *bloom = NULL;\n\tcss_error error;\n\n\tif (ns_css_frisch) {\n\t\tstatic css_bloom voll[CSS_BLOOM_SIZE];\n\t\tmemset(voll, 0xff, sizeof voll);\n\t\t*parent_bloom = voll;\n\t\treturn CSS_OK;\n\t}\n",
+            ),
+            (
+                "\t*sharable_node_data = NULL;\n\n\t/* TODO: move this test to caller? */\n",
+                "\t*sharable_node_data = NULL;\n\tif (ns_css_frisch)\n\t\treturn CSS_OK;\n\n\t/* TODO: move this test to caller? */\n",
+            ),
+            (
+                "\terror = css__set_node_data(node, &state, handler, pw);\n",
+                "\terror = ns_css_frisch ? CSS_OK : css__set_node_data(node, &state, handler, pw);\n",
+            ),
+            // K266: Farben aus eigenen Eigenschaften nach dem Ort (css_vorbereitung.c)
+            (
+                "		error = css__arena_intern_style(&state.results->styles[j]);\n		if (error != CSS_OK) {\n			goto cleanup;\n",
+                "		{\n			struct css_computed_style_i *const f = &state.results->styles[j]->i;\n			ns_farbe_am_ort(&f->color, node, handler, pw);\n			ns_farbe_am_ort(&f->background_color, node, handler, pw);\n			ns_farbe_am_ort(&f->border_top_color, node, handler, pw);\n			ns_farbe_am_ort(&f->border_right_color, node, handler, pw);\n			ns_farbe_am_ort(&f->border_bottom_color, node, handler, pw);\n			ns_farbe_am_ort(&f->border_left_color, node, handler, pw);\n		}\n		error = css__arena_intern_style(&state.results->styles[j]);\n		if (error != CSS_OK) {\n			goto cleanup;\n",
+            ),
+            (
+                "css_error css_select_style(css_select_ctx *ctx, void *node,\n",
+                "void ns_farbe_am_ort(uint32_t *farbe, void *knoten, css_select_handler *h, void *pw);\ncss_error css_select_style(css_select_ctx *ctx, void *node,\n",
+            ),
             (
                 "				/* Set parent node bloom filter */
 				error = handler->set_libcss_node_data(pw,
@@ -1871,7 +2117,36 @@ fn css_ebene_kopie(libcss: &Path, ziel: &Path) -> PathBuf {
 }
 
 fn css_rang_kopie(libcss: &Path, ziel: &Path) -> PathBuf {
-    kopie_aus(libcss, ziel, "src/stylesheet.c", "css_stylesheet.c", &[("sel->specificity = CSS_SPECIFICITY_A;", "sel->specificity = UINT32_MAX;")])
+    kopie_aus(libcss, ziel, "src/stylesheet.c", "css_stylesheet.c", &[
+        ("sel->specificity = CSS_SPECIFICITY_A;", "sel->specificity = UINT32_MAX;"),
+        // Voller Speicher: eine Regel, die nicht fertig wurde
+        ("\t\tlwc_string_unref(charset->encoding);\n", "\t\tif (charset->encoding != NULL)\n\t\t\tlwc_string_unref(charset->encoding);\n"),
+        ("\t\tlwc_string_unref(import->url);\n", "\t\tif (import->url != NULL)\n\t\t\tlwc_string_unref(import->url);\n"),
+    ])
+}
+
+/// `libcss/src/parse/parse.c` als geprüfte Kopie: Endete ein Stück aus dem
+/// Netz gleich hinter einer unbekannten @-Regel oder einem verworfenen
+/// Selektor, verlor die nächste Regel ihren Anfang (esphome.io).
+fn css_zerleger_kopie(libcss: &Path, ziel: &Path) -> PathBuf {
+    let weiter = |ende: &str| {
+        let alt = format!("\t}}\n\n\t/* Consume any trailing whitespace after the {ende} */\n");
+        let neu = format!("\t\tstate->substate = WS;\n\t\t/* Fall through */\n\tcase WS:\n\t\tbreak;\n{alt}");
+        (alt, neu)
+    };
+    let (regel, satz) = (weiter("at-rule"), weiter("ruleset"));
+    kopie_aus(
+        libcss,
+        ziel,
+        "src/parse/parse.c",
+        "css_parse.c",
+        &[
+            ("css_error parseMalformedAtRule(css_parser *parser)\n{\n\tenum { Initial = 0, Go = 1 };", "css_error parseMalformedAtRule(css_parser *parser)\n{\n\tenum { Initial = 0, Go = 1, WS = 2 };"),
+            (&regel.0, &regel.1),
+            ("css_error parseMalformedSelector(css_parser *parser)\n{\n\tenum { Initial = 0, Go = 1 };", "css_error parseMalformedSelector(css_parser *parser)\n{\n\tenum { Initial = 0, Go = 1, WS = 2 };"),
+            (&satz.0, &satz.1),
+        ],
+    )
 }
 
 /// `libcss/src/parse/language.c` als geprüfte Kopie (Q3): jede verworfene
@@ -2001,11 +2276,20 @@ fn css_inhalt_kopie(q: &Path, ziel: &Path) -> PathBuf {
         &[
             (
                 "#include \"css/internal.h\"\n",
-                "#include \"css/internal.h\"\n\n/* ESP32-OS Q3: c/css_vorbereitung.c */\n#include <stdlib.h>\nsize_t ns_programm_frei(void); /* netsurf/src/lib.rs */\nchar *ns_css_stueck(const void *k, const char *s, size_t n, size_t *aus_n);\nchar *ns_css_ende(const void *k, size_t *aus_n);\nvoid ns_css_vergessen(const void *k);\nvoid ns_css_dabei(const void *k, const char *s, size_t n);\nbool ns_css_nochmal(const void *k);\n",
+                "#include \"css/internal.h\"\n\n/* ESP32-OS Q3: c/css_vorbereitung.c */\n#include <stdlib.h>\nsize_t ns_programm_frei(void); /* netsurf/src/lib.rs */\nchar *ns_css_stueck(const void *k, const char *s, size_t n, size_t *aus_n);\nchar *ns_css_ende(const void *k, size_t *aus_n);\nvoid ns_css_vorab(const void *k, const char *s, size_t n);\nvoid ns_css_vergessen(const void *k);\nvoid ns_css_dabei(const void *k, const char *s, size_t n);\nbool ns_css_nochmal(const void *k);\n",
             ),
             (
                 "\treturn css_stylesheet_append_data(c->sheet,\n\t\t\t(const uint8_t *) data, size);\n}\n",
-                "\tsize_t n;\n\tcss_error e;\n\tchar *t = ns_css_stueck(c, data, size, &n);\n\tif (t == NULL)\n\t\treturn n == 0 ? CSS_NEEDDATA : css_stylesheet_append_data(c->sheet, (const uint8_t *) data, size);\n\te = n > 0 ? css_stylesheet_append_data(c->sheet, (const uint8_t *) t, n) : CSS_NEEDDATA;\n\tfree(t);\n\treturn e;\n}\n",
+                "\t/* Mehrere hundert KB am Stück brauchten beim Umschreiben ein Vielfaches davon */\n\
+                 \tcss_error e = CSS_NEEDDATA;\n\tunsigned int ab, m;\n\n\
+                 \tif (size > 65536)\n\t\tns_css_vorab(c, data, size);\n\
+                 \tfor (ab = 0; ab < size && (e == CSS_OK || e == CSS_NEEDDATA); ab += m) {\n\
+                 \t\tsize_t n;\n\t\tchar *t;\n\
+                 \t\tm = size - ab > 65536 ? 32768 : size - ab;\n\
+                 \t\tt = ns_css_stueck(c, data + ab, m, &n);\n\
+                 \t\tif (t == NULL && n > 0)\n\t\t\te = css_stylesheet_append_data(c->sheet, (const uint8_t *) data + ab, m);\n\
+                 \t\telse\n\t\t\te = n > 0 ? css_stylesheet_append_data(c->sheet, (const uint8_t *) t, n) : CSS_NEEDDATA;\n\
+                 \t\tfree(t);\n\t}\n\tns_css_vorab(NULL, NULL, 0);\n\treturn e;\n}\n",
             ),
             (
                 "\terror = css_stylesheet_data_done(c->sheet);\n",
@@ -2017,14 +2301,16 @@ fn css_inhalt_kopie(q: &Path, ziel: &Path) -> PathBuf {
                 "/**\n * Clean up a CSS content\n",
                 "static void ns_fertig(struct content_css_data *c, void *pw)\n{\n}\n\n\
                  /* Erst `sammeln` für alle Stylesheets der Seite, dann ohne */\n\
-                 void ns_css_nachholen(struct content *c, bool sammeln);\n\
-                 void ns_css_nachholen(struct content *c, bool sammeln)\n{\n\
+                 void ns_css_nachholen(struct content *c, bool sammeln, unsigned selbst);\n\
+                 bool ns_css_text_offen(const void *k); /* c/css_vorbereitung.c */\nbool ns_css_text_noetig(struct content *c);\n\
+                 bool ns_css_text_noetig(struct content *c)\n{\n\treturn ns_css_text_offen(&((nscss_content *) c)->data);\n}\n\n\
+                 void ns_css_nachholen(struct content *c, bool sammeln, unsigned selbst)\n{\n\
                  \tstruct content_css_data *d = &((nscss_content *) c)->data, neu;\n\
                  \tconst char *url;\n\tsize_t n = 0;\n\
                  \tconst char *s = (const char *) content__get_source_data(c, &n);\n\n\
                  \tif (s == NULL || n == 0)\n\t\treturn;\n\
                  \tif (sammeln) {\n\t\tns_css_dabei(d, s, n);\n\t\treturn;\n\t}\n\
-                 \tif (content_count_users(c) > 1 || ns_programm_frei() < 2 * 1024 * 1024 + 12 * n || d->import_count > 0 || d->sheet == NULL ||\n\
+                 \tif (content_count_users(c) > selbst || ns_programm_frei() < 1024 * 1024 + 4 * n || d->import_count > 0 || d->sheet == NULL ||\n\
                  \t    css_stylesheet_get_url(d->sheet, &url) != CSS_OK || !ns_css_nochmal(d))\n\t\treturn;\n\
                  \tif (nscss_create_css_data(&neu, url, d->charset, c->quirks, ns_fertig, NULL) == NSERROR_OK) {\n\
                  \t\tcss_error e = nscss_process_css_data(&neu, s, n);\n\
@@ -2058,7 +2344,21 @@ fn html_css_kopie(q: &Path, ziel: &Path) -> PathBuf {
         "content/handlers/html/css.c",
         "html_css.c",
         &[
-            ("#include \"html/css.h\"\n", "#include \"html/css.h\"\n\n/* ESP32-OS: c/css_vorbereitung.c, c/design.c */\nbool ns_medien_schirm(const char *media);\nvoid ns_design_farben(html_content *c);\n/* css_inhalt.c */\nvoid ns_css_nachholen(struct content *c, bool sammeln);\n\
+            (
+                "\t\tNSLOG(netsurf, INFO, \"done stylesheet slot %d '%s'\", i,\n",
+                "\t\t{\n\t\t\textern void ns_stil_texte_weg(html_content *c); /* c/spaet.c */\n\t\t\tns_stil_texte_weg(parent);\n\t\t}\n\
+                 \t\tNSLOG(netsurf, INFO, \"done stylesheet slot %d '%s'\", i,\n",
+            ),
+            (
+                // Ging beim Empfang der Speicher aus, ist es leer, und die Seite
+                // stünde ohne Abstände und mit Titel und Skripten als Text da
+                "\t\tif (sheet != NULL) {\n\t\t\t/* TODO: Pass the sheet's full media query, instead of\n",
+                "\t\tif (i == STYLESHEET_BASE) {\n\t\t\tsize_t n = 0;\n\
+                 \t\t\tif (sheet == NULL || css_stylesheet_size(sheet, &n) != CSS_OK || n < 8192) {\n\
+                 \t\t\t\tcss_select_ctx_destroy(select_ctx);\n\t\t\t\treturn NSERROR_NOMEM;\n\t\t\t}\n\t\t}\n\n\
+                 \t\tif (sheet != NULL) {\n\t\t\t/* TODO: Pass the sheet's full media query, instead of\n",
+            ),
+            ("#include \"html/css.h\"\n", "#include \"html/css.h\"\n\n/* ESP32-OS: c/css_vorbereitung.c, c/design.c */\nbool ns_medien_schirm(const char *media);\nvoid ns_design_farben(html_content *c);\n/* css_inhalt.c */\nvoid ns_css_nachholen(struct content *c, bool sammeln, unsigned selbst);\n\
                 void ns_hlcache_leeren(void); /* hlcache.c */\nbool ns_llcache_da(const struct llcache_handle *h); /* llcache.c */\n\n\
                 /* `rel=\"preload\" onload=\"this.rel='stylesheet'\"`, `media=\"print\"\n\
                  * onload=\"this.media='all'\"`: Es gilt, sobald es da ist. */\n\
@@ -2066,12 +2366,20 @@ fn html_css_kopie(q: &Path, ziel: &Path) -> PathBuf {
                 \tif (dom_element_get_attribute(node, corestring_dom_onload, &s) != DOM_NO_ERR || s == NULL)\n\t\treturn false;\n\
                 \tja = strstr(dom_string_data(s), \"stylesheet\") != NULL || strstr(dom_string_data(s), \"media\") != NULL;\n\
                 \tdom_string_unref(s);\n\treturn ja;\n}\n"),
+            // Reicht der Platz für den Text nicht (ein Stück, oft 300 KB), fehlte
+            // die ganze Gestaltung: erst die Texte hergeben, die niemand braucht
+            (
+                "\texc = dom_node_get_text_content(node, &style);\n\tif ((exc != DOM_NO_ERR) || (style == NULL)) {\n\t\tNSLOG(netsurf, INFO, \"No text content\");\n",
+                "\texc = dom_node_get_text_content(node, &style);\n\tif (exc == DOM_NO_MEM_ERR) {\n\t\textern void llcache_clean(bool purge);\n\t\tllcache_clean(true);\n\t\texc = dom_node_get_text_content(node, &style);\n\t}\n\tif ((exc != DOM_NO_ERR) || (style == NULL)) {\n\t\tNSLOG(netsurf, INFO, \"No text content\");\n",
+            ),
             (
                 "\t/* Create selection context */\n\tcss_ret = css_select_ctx_create(&select_ctx);\n",
                 "\tfor (i = STYLESHEET_START; c->select_ctx == NULL && i < 2 * c->stylesheet_count; i++) {\n\
                  \t\tconst uint32_t k = i % c->stylesheet_count;\n\n\
-                 \t\tif (k >= STYLESHEET_START && c->stylesheets[k].sheet != NULL && content_get_type(c->stylesheets[k].sheet) == CONTENT_CSS)\n\
-                 \t\t\tns_css_nachholen(hlcache_handle_get_content(c->stylesheets[k].sheet), i == k);\n\
+                 \t\tif (k >= STYLESHEET_START && c->stylesheets[k].sheet != NULL && content_get_type(c->stylesheets[k].sheet) == CONTENT_CSS) {\n\
+                 \t\t\tstruct content *b = hlcache_handle_get_content(c->stylesheets[k].sheet);\n\t\t\tunsigned j, selbst = 0; /* zweimal verlinkt: beide Nutzer sind von hier */\n\
+                 \t\t\tfor (j = STYLESHEET_START; j < c->stylesheet_count; j++)\n\t\t\t\tselbst += c->stylesheets[j].sheet != NULL && hlcache_handle_get_content(c->stylesheets[j].sheet) == b;\n\
+                 \t\t\tns_css_nachholen(b, i == k, selbst);\n\t\t}\n\
                  \t}\n\
                  \tns_design_farben(c);\n\n\t/* Create selection context */\n\tcss_ret = css_select_ctx_create(&select_ctx);\n",
             ),
@@ -2081,7 +2389,7 @@ fn html_css_kopie(q: &Path, ziel: &Path) -> PathBuf {
                  /* ESP32-OS: Kommt der Text eines <style> noch an? Sonst las jedes Stück aus\n \
                  * dem Netz das ganze Stylesheet neu. Offen ist es, solange danach nichts kam. */\n\
                  static bool noch_offen(html_content *c, dom_node *style)\n{\n\
-                 \tdom_node *n = dom_node_ref(style), *m;\n\tbool offen = !c->parse_completed;\n\n\
+                 \tdom_node *n = dom_node_ref(style), *m;\n\tbool offen = !c->parse_completed && !ns_llcache_da(c->base.llcache);\n\n\
                  \twhile (offen && n != NULL) {\n\
                  \t\tm = NULL;\n\
                  \t\tif (dom_node_get_next_sibling(n, &m) == DOM_NO_ERR && m != NULL) {\n\
@@ -2285,11 +2593,20 @@ fn css_select_kopie(q: &Path, ziel: &Path) -> PathBuf {
             (
                 "#include \"css/select.h\"\n",
                 "#include \"css/select.h\"\n\n/* ESP32-OS Q3: c/css_vorbereitung.c */\n#include <stdlib.h>\nchar *ns_css_inline(const char *s, size_t n, size_t *aus_n);\n\
-                 /* c/erzeugt.c */\nbool ns_gewaehlt(dom_node *n);\n",
+                 /* c/erzeugt.c */\nbool ns_gewaehlt(dom_node *n);\nbool ns_stil_allein;\n",
             ),
             (
                 "\t/** \\todo Support checked nodes */\n\n\t*match = false;\n",
                 "\t*match = ns_gewaehlt(node);\n",
+            ),
+            (
+                "\tfor (pseudo_element = CSS_PSEUDO_ELEMENT_NONE + 1;\n",
+                "\t/* ESP32-OS: Teile eines <svg> (c/svg.c) haben keinen Vorfahren, an dem sich\n\t * `*::after` ausrechnen liesse */\n\tif (ns_stil_allein)\n\t\treturn styles;\n\n\tfor (pseudo_element = CSS_PSEUDO_ELEMENT_NONE + 1;\n",
+            ),
+            // Erneute Wahl am selben Knoten: Die alten Daten blieben liegen
+            (
+                "\tassert(old_node_data == NULL);\n",
+                "\tif (old_node_data != NULL && libcss_node_data != NULL)\n\t\tcss_libcss_node_data_handler(&selection_handler, CSS_NODE_DELETED, NULL, n, NULL, old_node_data);\n",
             ),
             (
                 "\tint32_t cnt = 0;\n",
@@ -2426,14 +2743,45 @@ fn hlcache_kopie(q: &Path, ziel: &Path) -> PathBuf {
             "#include \"content/content_factory.h\"\n",
             "#include \"content/content_factory.h\"\n\n\
              /* ESP32-OS (Y1): freigegebene verlassene Seiten (Messprotokoll, Test) */\n\
-             unsigned ns_hlcache_verlassen;\n",
+             unsigned ns_hlcache_verlassen;\n\n\
+             /* neuer Inhalt, für dessen Benutzer der Speicher fehlte */\n\
+             static struct hlcache_entry *ns_halb;\n",
         ),
         (
             "/**\n * Determine if the specified MIME type is acceptable\n",
             "/* ESP32-OS: jetzt aufräumen (ns_alte_seite_weg in c/tabs.c) */\n\
              void ns_hlcache_leeren(void)\n{\n\thlcache_clean(NULL);\n}\n\n\
              /**\n * Determine if the specified MIME type is acceptable\n",
-        )],
+        ),
+        // Bilder, Skripte und Stylesheets einer Seite stehen in der Liste vor ihr
+        // und werden erst frei, wenn sie weg ist: noch einmal durchgehen. Sonst
+        // blieben nach einem Seitenwechsel mehrere MB verstreut liegen.
+        (
+            "\tfor (entry = hlcache->content_list; entry != NULL; entry = next) {\n\t\tnext = entry->next;\n\n\t\tif (entry->content == NULL)\n\t\t\tcontinue;\n\n\t\tif (content_count_users(entry->content) != 0)\n",
+            "\tfor (bool weg = true; weg; ) {\n\tweg = false;\n\tfor (entry = hlcache->content_list; entry != NULL; entry = next) {\n\t\tnext = entry->next;\n\n\t\tif (entry->content == NULL)\n\t\t\tcontinue;\n\n\t\tif (content_count_users(entry->content) != 0)\n",
+        ),
+        (
+            "\t\t/* Destroy entry */\n\t\tfree(entry);\n\t}\n\n\t/* Attempt to clean the llcache */\n",
+            "\t\t/* Destroy entry */\n\t\tfree(entry);\n\t\tweg = true;\n\t}\n\t}\n\n\t/* Attempt to clean the llcache */\n",
+        ),
+        // Voller Speicher: ganz eintragen oder gar nicht
+        (
+            "\t\t/* Insert into cache */\n\t\tentry->prev = NULL;\n",
+            "\t\t/* ESP32-OS: erst den Benutzer eintragen, sonst bliebe bei vollem\n\t\t * Speicher ein Eintrag ohne Benutzer und ohne Abruf zurück\n\t\t * (hlcache_migrate_ctx räumt ihn auf) */\n\t\tif (content_add_user(entry->content,\n\t\t\t\thlcache_content_callback, ctx->handle) == false) {\n\t\t\tns_halb = entry;\n\t\t\treturn NSERROR_NOMEM;\n\t\t}\n\n\t\t/* Insert into cache */\n\t\tentry->prev = NULL;\n",
+        ),
+        (
+            "\t\t/* Found a suitable content: no longer need low-level handle */\n\t\tllcache_handle_release(ctx->llcache);\n\t\thlcache->hit_count++;\n\t}\n\n\t/* Associate handle with content */\n\tif (content_add_user(entry->content,\n\t\t\thlcache_content_callback, ctx->handle) == false)\n\t\treturn NSERROR_NOMEM;\n",
+            "\t\t/* Associate handle with content */\n\t\tif (content_add_user(entry->content,\n\t\t\t\thlcache_content_callback, ctx->handle) == false)\n\t\t\treturn NSERROR_NOMEM;\n\n\t\t/* Found a suitable content: no longer need low-level handle */\n\t\tllcache_handle_release(ctx->llcache);\n\t\thlcache->hit_count++;\n\t}\n",
+        ),
+        (
+            "\t\t\t\t\t\tctx->handle->pw);\n\t\t\t}\n\n\t\t\tllcache_handle_abort(ctx->llcache);\n\t\t\tllcache_handle_release(ctx->llcache);\n\t\t}\n\t} else if (type == CONTENT_NONE &&\n",
+            "\t\t\t\t\t\tctx->handle->pw);\n\t\t\t}\n\n\t\t\tllcache_handle_abort(ctx->llcache);\n\t\t\tif (halb != NULL) {\n\t\t\t\tcontent_destroy(halb->content);\n\t\t\t\tfree(halb);\n\t\t\t} else {\n\t\t\t\tllcache_handle_release(ctx->llcache);\n\t\t\t}\n\t\t}\n\t} else if (type == CONTENT_NONE &&\n",
+        ),
+        (
+            "\t\terror = hlcache_find_content(ctx, effective_type);\n",
+            "\t\terror = hlcache_find_content(ctx, effective_type);\n\t\thlcache_entry *halb = ns_halb;\n\t\tns_halb = NULL;\n",
+        ),
+        ],
     )
 }
 
@@ -2449,7 +2797,7 @@ fn schedule_kopie(q: &Path, ziel: &Path) -> PathBuf {
         &[
             (
                 "\tnscb = calloc(1, sizeof(struct nscallback));\n\n\tgettimeofday(&nscb->tv, NULL);",
-                "\tnscb = calloc(1, sizeof(struct nscallback));\n\tif (nscb == NULL) {\n\t\treturn NSERROR_NOMEM; /* ESP32-OS (BR2) */\n\t}\n\n\tns_jetzt(&nscb->tv);",
+                "\tnscb = ns_frist_neu();\n\tif (nscb == NULL) {\n\t\treturn NSERROR_NOMEM; /* ESP32-OS (BR2) */\n\t}\n\n\tns_jetzt(&nscb->tv);",
             ),
             (
                 "\tnexttime = cur_nscb->tv;\n\n\tgettimeofday(&tv, NULL);\n",
@@ -2463,6 +2811,20 @@ fn schedule_kopie(q: &Path, ziel: &Path) -> PathBuf {
                 "#include \"framebuffer/schedule.h\"\n",
                 "#include \"framebuffer/schedule.h\"\n\n/* ESP32-OS: Fristen nach der Zeit seit dem Start. Die Uhr stellt sich nach dem\n * Verbinden von selbst, dann war auf einmal alles fällig oder lange nichts. */\nstatic void ns_jetzt(struct timeval *tv)\n{\n#ifdef ESP_PLATFORM\n\tstruct timespec t;\n\tclock_gettime(CLOCK_MONOTONIC, &t);\n\ttv->tv_sec = t.tv_sec;\n\ttv->tv_usec = t.tv_nsec / 1000;\n#else\n\tgettimeofday(tv, NULL);\n#endif\n}\n",
             ),
+        // Fristen aus einem festen Vorrat: Fehlt sonst bei vollem Speicher eine
+        // einzige, wartet der Browser für immer (Laden, Zeichnen)
+        (
+            "                        free (unlnk_nscb);\n",
+            "                        ns_frist_frei(unlnk_nscb);\n",
+        ),
+        (
+            "                        free(unlnk_nscb);\n",
+            "                        ns_frist_frei(unlnk_nscb);\n",
+        ),
+        (
+            "\tstruct timeval tv;\n\tvoid (*callback)(void *p);\n\tvoid *p;\n};\n",
+            "\tstruct timeval tv;\n\tvoid (*callback)(void *p);\n\tvoid *p;\n};\n\n/* ESP32-OS: Vorrat an Fristen, beim ersten Mal geholt; erst darüber hinaus\n * einzeln. Frei ist, wer keine Funktion hat. */\n#define NS_FRISTEN 48\nstatic struct nscallback *ns_fristen;\n\nstatic struct nscallback *ns_frist_neu(void)\n{\n\tif (ns_fristen == NULL)\n\t\tns_fristen = calloc(NS_FRISTEN, sizeof *ns_fristen);\n\tfor (int i = 0; ns_fristen != NULL && i < NS_FRISTEN; i++)\n\t\tif (ns_fristen[i].callback == NULL)\n\t\t\treturn &ns_fristen[i];\n\treturn calloc(1, sizeof(struct nscallback));\n}\n\nstatic void ns_frist_frei(struct nscallback *f)\n{\n\tif (ns_fristen != NULL && f >= ns_fristen && f < ns_fristen + NS_FRISTEN)\n\t\tf->callback = NULL;\n\telse\n\t\tfree(f);\n}\n",
+        ),
         ],
     )
 }
@@ -2918,7 +3280,26 @@ fn box_construct_kopie(q: &Path, ziel: &Path) -> PathBuf {
         "content/handlers/html/box_construct.c",
         "box_construct.c",
         &[
-            ("#include \"html/form_internal.h\"\n", "#include \"html/form_internal.h\"\n#include \"ns_erzeugt.h\"\nbool ns_kasten_voll(struct html_content *c, unsigned n);\nstatic bool ns_ende; /* ns_kasten_voll() */\n"),
+            // Text nur für Vorleseprogramme (`clip: rect(0 0 0 0)`) bricht die Zeile nicht um
+            (
+                "\t\t\t(css_display == CSS_DISPLAY_INLINE ||\n\t\t\t css_display == CSS_DISPLAY_INLINE_BLOCK ||\n",
+                "\t\t\t(css_display == CSS_DISPLAY_INLINE ||\n\t\t\t (css_display == CSS_DISPLAY_BLOCK && props.inline_container != NULL &&\n\t\t\t  css_computed_clip(box->style, &(css_computed_clip_rect){ 0 }) == CSS_CLIP_RECT) ||\n\t\t\t css_display == CSS_DISPLAY_INLINE_BLOCK ||\n",
+            ),
+            // `display: contents`: kein Kasten, die Kinder gehören zum Vorfahren
+            (
+                "\tstyles = box_get_style(ctx->content, props.parent_style, root_style,\n\t\t\tctx->n);\n\tif (styles == NULL)\n\t\treturn false;\n",
+                "\tstyles = box_get_style(ctx->content, props.parent_style, root_style,\n\t\t\tctx->n);\n\tif (styles == NULL)\n\t\treturn false;\n\tif (!props.node_is_root && ns_computed_display_static(styles->styles[CSS_PSEUDO_ELEMENT_NONE]) == CSS_DISPLAY_RUN_IN) {\n\t\tcss_select_results_destroy(styles);\n\t\treturn true;\n\t}\n",
+            ),
+            // `var()` in Regeln mit Werten aus dem `style` (c/css_vorbereitung.c)
+            (
+                "\t\tinline_style = nscss_create_inline_style(\n",
+                "\t\tdom_string *k = NULL;\n\t\tif (dom_element_get_attribute(n, corestring_dom_class, &k) == DOM_NO_ERR && k != NULL)\n\t\t\tns_css_element(dom_string_data(k), dom_string_byte_length(k));\n\t\tinline_style = nscss_create_inline_style(\n",
+            ),
+            (
+                "\t\tdom_string_unref(s);\n\n\t\tif (inline_style == NULL)\n",
+                "\t\tns_css_element(NULL, 0);\n\t\tif (k != NULL)\n\t\t\tdom_string_unref(k);\n\t\tdom_string_unref(s);\n\n\t\tif (inline_style == NULL)\n",
+            ),
+            ("#include \"html/form_internal.h\"\n", "#include \"html/form_internal.h\"\n#include \"ns_erzeugt.h\"\nvoid ns_css_element(const char *k, size_t n); /* c/css_vorbereitung.c */\nbool ns_kasten_voll(struct html_content *c, unsigned n);\nstatic bool ns_ende; /* ns_kasten_voll() */\n"),
             ("\tint *bctx;\t\t\t/**< talloc context */\n};\n", "\tint *bctx;\t\t\t/**< talloc context */\n\tunsigned ns_zahl; /* Elemente bisher */\n};\n"),
             // `text-transform` auch für Umlaute und andere Schriften („EINTRÄGE“);
             // was dabei länger würde, bleibt
@@ -3015,7 +3396,7 @@ fn box_construct_kopie(q: &Path, ziel: &Path) -> PathBuf {
             ),
             (
                 "\tif (convert_special_elements(ctx->n,\n\t\t\t\t     ctx->content,\n",
-                "\tif (props.node_is_root == false && ns_zugeklappt(ctx->n))\n\
+                "\tif (props.node_is_root == false && (ns_zugeklappt(ctx->n) ||\n\t\t\tns_ladebild(ctx->content, ctx->n, box->style, props.parent_style, props.containing_block)))\n\
                  \t\tbox->type = BOX_NONE;\n\
                  \tif (convert_special_elements(ctx->n,\n\t\t\t\t     ctx->content,\n",
             ),
@@ -3048,6 +3429,20 @@ fn layout_masse_kopie(q: &Path, ziel: &Path) {
         "content/handlers/html/layout_internal.h",
         "ns_layout_masse.h",
         &[
+            // „100% - 24px“ in einer Zahl (c/raster.c)
+            ("#define FPCT_OF_INT_TOINT(a, b) (FIXTOINT(FDIV((a * b), F_100)))\n", "#include \"ns_raster.h\"\n#define FPCT_OF_INT_TOINT(a, b) ns_prozent(a, b, true)\n"),
+            (
+                "\t\t\tif (unit == CSS_UNIT_PCT) {\n\t\t\t\t*frac += FIXTOFLT(FDIV(value, F_100));\n",
+                "\t\t\tif (unit == CSS_UNIT_PCT) {\n\t\t\t\t*fixed += ns_prozent(value, 0, true);\n\t\t\t\t*frac += ns_prozent(value, 10000, false) / 10000.f;\n",
+            ),
+            (
+                "\t\tif (unit == CSS_UNIT_PCT) {\n\t\t\t*frac += FIXTOFLT(FDIV(value, F_100));\n",
+                "\t\tif (unit == CSS_UNIT_PCT) {\n\t\t\t*fixed += ns_prozent(value, 0, true);\n\t\t\t*frac += ns_prozent(value, 10000, false) / 10000.f;\n",
+            ),
+            ("\t\t\t\t*width = FPCT_OF_INT_TOINT(\n\t\t\t\t\t\tvalue, available_width);\n", "\t\t\t\t*width = max(0, FPCT_OF_INT_TOINT(\n\t\t\t\t\t\tvalue, available_width));\n"),
+            ("\t\t\t\t\t*height = FPCT_OF_INT_TOINT(value,\n\t\t\t\t\t\t\tviewport_height);\n", "\t\t\t\t\t*height = max(0, FPCT_OF_INT_TOINT(value,\n\t\t\t\t\t\t\tviewport_height));\n"),
+            ("\t\t\t\t*max_width = FPCT_OF_INT_TOINT(value,\n\t\t\t\t\t\tavailable_width);\n", "\t\t\t\t*max_width = max(0, FPCT_OF_INT_TOINT(value,\n\t\t\t\t\t\tavailable_width));\n"),
+            ("\t\t\t\tpadding[i] = FPCT_OF_INT_TOINT(value,\n\t\t\t\t\t\tavailable_width);\n", "\t\t\t\tpadding[i] = max(0, FPCT_OF_INT_TOINT(value,\n\t\t\t\t\t\tavailable_width));\n"),
             ("\t\t\t\tenum css_height_e cbhtype;\n", "\t\t\t\tenum css_height_e cbhtype;\n\t\t\t\tint ns_h = AUTO;\n"),
             (
                 "\t\t\t\t\t\t\tcontaining_block->style,\n\t\t\t\t\t\t\t&f, &u);\n",
@@ -3059,7 +3454,7 @@ fn layout_masse_kopie(q: &Path, ziel: &Path) {
                  \t\t\t\t\t}\n",
             ),
             ("\t\t\t\t\tcontaining_block->height != AUTO &&\n", "\t\t\t\t\tns_h != AUTO &&\n"),
-            ("\t\t\t\t\t\tcontaining_block->height);\n", "\t\t\t\t\t\tns_h);\n"),
+            ("\t\t\t\t\t*height = FPCT_OF_INT_TOINT(value,\n\t\t\t\t\t\tcontaining_block->height);\n", "\t\t\t\t\t*height = max(0, FPCT_OF_INT_TOINT(value,\n\t\t\t\t\t\tns_h));\n"),
         ],
     );
 }
@@ -3089,6 +3484,15 @@ fn layout_flex_kopie(q: &Path, ziel: &Path) -> PathBuf {
             (
                 "\t\t\tremaining_free_main -= item->target_main_size;\n",
                 "\t\t\tremaining_free_main -= lh__box_is_absolute(item->box) ? 0 : item->target_main_size;\n",
+            ),
+            // `order` (reihenfolge() in c/css_vorbereitung.c)
+            (
+                "\t\tlayout_flex__base_and_main_sizes(ctx, item, available_width);\n\t}\n}\n",
+                "\t\tlayout_flex__base_and_main_sizes(ctx, item, available_width);\n\t}\n\n\tfor (size_t k = 1; k < i && !ns_ist_raster(flex); k++) {\n\t\tstruct flex_item_data d = ctx->item.data[k];\n\t\tconst int r = ns_reihe(d.box);\n\t\tsize_t j = k;\n\n\t\tfor (; j > 0 && ns_reihe(ctx->item.data[j - 1].box) > r; j--)\n\t\t\tctx->item.data[j] = ctx->item.data[j - 1];\n\t\tctx->item.data[j] = d;\n\t}\n}\n",
+            ),
+            (
+                "static void layout_flex_ctx__populate_item_data(\n",
+                "static int ns_reihe(const struct box *b)\n{\n\tint v;\n\n\tif (b->style == NULL)\n\t\treturn 0;\n\tv = (css_computed_break_before(b->style) - CSS_BREAK_BEFORE_AUTO) * 9 + css_computed_break_after(b->style) - CSS_BREAK_AFTER_AUTO;\n\treturn v > 40 ? v - 81 : v;\n}\n\nstatic void layout_flex_ctx__populate_item_data(\n",
             ),
             // `aspect-ratio`
             ("\tavailable_width = min(available_width, flex->width);\n", "\tflex->height = flex->height == AUTO && ns_verhaeltnis(flex, 0) > 0 ? max(ns_verhaeltnis(flex, 0), min_height) : flex->height;\n\n\tavailable_width = min(available_width, flex->width);\n"),
@@ -3209,6 +3613,24 @@ fn layout_flex_kopie(q: &Path, ziel: &Path) -> PathBuf {
                  \tint ns_richtung = ctx->main_reversed ? -1 : 1, ns_vorn = 0, ns_dazwischen = ctx->ns_abstand;\n\
                  \n\
                  \tif (ctx->main_reversed) {\n",
+            ),
+            // Umgekehrt beginnt es am Ende des Inhalts. Steht die Höhe noch
+            // nicht fest, sind es die Kästen (NetSurf rechnete mit AUTO: Alles
+            // lag weit über der Seite); der Innenabstand vorn zählt dazu.
+            (
+                "\t\tmain_pos = lh__box_size_main(ctx->horizontal, ctx->flex) -\n\t\t\t\tmain_pos;\n",
+                "\t\tint gross = lh__box_size_main(ctx->horizontal, ctx->flex);\n\
+                 \t\tif (gross == AUTO) {\n\
+                 \t\t\tgross = line->ns_luecken;\n\
+                 \t\t\tfor (size_t i = line->first; i < item_count; i++) {\n\
+                 \t\t\t\tstruct box *b = ctx->item.data[i].box;\n\
+                 \t\t\t\tif (!lh__box_is_absolute(b))\n\
+                 \t\t\t\t\tgross += lh__box_size_main(ctx->horizontal, b) + lh__delta_outer_main(ctx->flex, b);\n\
+                 \t\t\t}\n\
+                 \t\t\tif (ctx->available_main != AUTO && ctx->available_main > gross)\n\
+                 \t\t\t\tgross = ctx->available_main;\n\
+                 \t\t}\n\
+                 \t\tmain_pos = ctx->flex->padding[ctx->horizontal ? LEFT : TOP] + gross;\n",
             ),
             (
                 "\t    ctx->available_main > line->used_main_size) {\n\t\tif (line->main_auto_margin_count > 0) {\n\t\t\textra = ctx->available_main - line->used_main_size;\n",
@@ -3384,9 +3806,16 @@ fn layout_flex_kopie(q: &Path, ziel: &Path) -> PathBuf {
                 "\t\tcross_free_space = line->cross_size + extra - *box_size_cross -\n",
                 "\t\tcross_free_space = ns_zeilen(ctx, line, item->ns_hoch) + extra * max(item->ns_hoch, 1) - *box_size_cross -\n",
             ),
+            // Eine einzige Zeile ist so hoch wie ihr Behälter, auch wenn mehr
+            // darin steht: Die Mitte bleibt seine Mitte (Knöpfe auf go.dev)
             (
                 "\t\tswitch (lh__box_align_self(ctx->flex, b)) {\n",
-                "\t\tswitch (ns_lage(ctx, b)) {\n",
+                "\t\tif (ctx->horizontal && ctx->wrap == CSS_FLEX_WRAP_NOWRAP && ctx->flex->height != AUTO && ctx->available_cross == ctx->flex->height &&\n\
+                 \t\t\t\tctx->available_cross < line->cross_size && !ns_ist_raster(ctx->flex) &&\n\
+                 \t\t\t\t(ns_lage(ctx, b) == CSS_ALIGN_SELF_CENTER || ns_lage(ctx, b) == CSS_ALIGN_SELF_FLEX_END))\n\
+                 \t\t\tcross_free_space += ctx->available_cross - line->cross_size;\n\
+                 \n\
+                 \t\tswitch (ns_lage(ctx, b)) {\n",
             ),
             (
                 "\t\t\tif (lh__box_size_cross_is_auto(ctx->horizontal, b)) {\n\t\t\t\t*box_size_cross += cross_free_space;\n\n\t\t\t\t/* Relayout children for stretch. */\n\t\t\t\tif (!layout_flex_item(ctx, item, b->width)) {\n",
@@ -3530,12 +3959,15 @@ fn layout_flex_kopie(q: &Path, ziel: &Path) -> PathBuf {
                  \t\tif (!fest && z[i].hoch == 1)\n\
                  \t\t\tline->cross_size = max(line->cross_size, b->height + lh__delta_outer_height(b));\n\
                  \t}\n\
-                 \t/* über mehrere Zeilen: Was fehlt, bekommt die letzte */\n\
+                 \t/* über mehrere Zeilen: Was fehlt, bekommen alle oder die mit `fr` */\n\
                  \tfor (i = 0; gut && i < ctx->item.count; i++) {\n\
                  \t\tstruct box *b = ctx->item.data[i].box;\n\
                  \t\tfehlt = z[i].hoch > 1 ? b->height + lh__delta_outer_height(b) - ns_zeilen(ctx, &ctx->line.data[z[i].zeile], z[i].hoch) : 0;\n\
-                 \t\tif (fehlt > 0)\n\
-                 \t\t\tctx->line.data[z[i].zeile + z[i].hoch - 1].cross_size += fehlt;\n\
+                 \t\tif (fehlt > 0) {\n\
+                 \t\t\tint k, fr = ns_zeile_fr(flex, z[i].zeile, z[i].hoch);\n\
+                 \t\t\tfor (k = 0; k < z[i].hoch; k++)\n\
+                 \t\t\t\tctx->line.data[z[i].zeile + k].cross_size += fr < 0 ? fehlt * (k + 1) / z[i].hoch - fehlt * k / z[i].hoch : z[i].zeile + k == fr ? fehlt : 0;\n\
+                 \t\t}\n\
                  \t}\n\
                  \tfor (i = 0; i < ctx->line.count; i++)\n\
                  \t\tctx->cross_size += ctx->line.data[i].cross_size;\n\
@@ -3579,6 +4011,59 @@ fn layout_kopie(q: &Path, ziel: &Path) -> PathBuf {
         "content/handlers/html/layout.c",
         "layout.c",
         &[
+            // auch `position: sticky` ist Bezug für `absolute` (rtr.ch, srf.ch)
+            (
+                "\t\t} else if (c->style && css_computed_position(c->style) ==\n\t\t\t\tCSS_POSITION_RELATIVE) {\n",
+                "\t\t} else if (c->style && (css_computed_position(c->style) ==\n\t\t\t\tCSS_POSITION_RELATIVE ||\n\t\t\t\tcss_computed_position(c->style) == CSS_POSITION_STICKY)) {\n",
+            ),
+            // Bezugskasten für `position: absolute` ist auch bei Flex die Innenkante,
+            // Prozentbreiten zählen von ihr aus
+            (
+                "/**\n * Layout and position an absolutely positioned box.\n",
+                "/* ESP32-OS: Kästen, deren Innenabstand zum Bezugskasten gehört */\nstatic bool ns_bezug(const struct box *b)\n{\n\treturn b->type == BOX_BLOCK || b->type == BOX_FLEX || b->type == BOX_INLINE_FLEX || b->type == BOX_INLINE_BLOCK || b->type == BOX_TABLE_CELL;\n}\n\n/**\n * Layout and position an absolutely positioned box.\n",
+            ),
+            (
+                "\tbox->float_container = containing_block;\n\tlayout_find_dimensions(&content->unit_len_ctx, available_width, -1,\n",
+                "\tbox->float_container = containing_block;\n\tlayout_find_dimensions(&content->unit_len_ctx, containing_block->width, -1,\n",
+            ),
+            (
+                "\tif (containing_block->type == BOX_BLOCK ||\n\t\t\tcontaining_block->type == BOX_INLINE_BLOCK ||\n\t\t\tcontaining_block->type == BOX_TABLE_CELL) {\n\t\t/* Block level container => temporarily increase",
+                "\tif (ns_bezug(containing_block)) {\n\t\t/* Block level container => temporarily increase",
+            ),
+            (
+                "\tif (containing_block->type == BOX_BLOCK ||\n\t\t\tcontaining_block->type == BOX_INLINE_BLOCK ||\n\t\t\tcontaining_block->type == BOX_TABLE_CELL) {\n\t\t/* Block-level ancestor => reset container's width */",
+                "\tif (ns_bezug(containing_block)) {\n\t\t/* Block-level ancestor => reset container's width */",
+            ),
+            (
+                "\tif (containing_block->type == BOX_BLOCK ||\n\t\t\tcontaining_block->type == BOX_INLINE_BLOCK ||\n\t\t\tcontaining_block->type == BOX_TABLE_CELL) {\n\t\t/* Block-level ancestor => reset container's height */",
+                "\tif (ns_bezug(containing_block)) {\n\t\t/* Block-level ancestor => reset container's height */",
+            ),
+            // K262: Breite nach dem Inhalt (ns_raster.h)
+            (
+                "	/* set whether the minimum width is of any interest for this box */\n	if (((block->parent && lh__box_is_float_box(block->parent)) ||\n",
+                "	if (ns_breite_art(block->style) != 0)\n		block->flags |= NEED_MIN;\n\n	/* set whether the minimum width is of any interest for this box */\n	if (((block->parent && lh__box_is_float_box(block->parent)) ||\n",
+            ),
+            (
+                "	if (max < min) {\n		min = max;\n	}\n\n	calculate_mbp_width(&content->unit_len_ctx, block->style, LEFT,\n			true, false, false, &extra_fixed, &extra_frac);\n",
+                "	if (max < min) {\n		min = max;\n	}\n	if (ns_breite_art(block->style) == 2)\n		min = max;\n	else if (ns_breite_art(block->style) == 3)\n		max = min;\n\n	calculate_mbp_width(&content->unit_len_ctx, block->style, LEFT,\n			true, false, false, &extra_fixed, &extra_frac);\n",
+            ),
+            (
+                "	box->width = layout_solve_width(box, available_width, width, lm, rm,\n			max_width, min_width);\n	box->height = height;\n",
+                "	if (width == AUTO && ns_breite_art(style) != 0 && box->max_width != UNKNOWN_MAX_WIDTH) {\n		const int rand = (margin[LEFT] == AUTO ? 0 : margin[LEFT]) + (margin[RIGHT] == AUTO ? 0 : margin[RIGHT]) +\n				 padding[LEFT] + padding[RIGHT] + border[LEFT].width + border[RIGHT].width;\n		width = box->max_width - rand;\n		if (ns_breite_art(style) == 1 && width > available_width - lm - rm - rand)\n			width = max(box->min_width, available_width - lm - rm) - rand;\n		width = max(width, 0);\n	}\n\n	box->width = layout_solve_width(box, available_width, width, lm, rm,\n			max_width, min_width);\n	box->height = height;\n",
+            ),
+            // K261: gemeinsame Grundlinie verschieden grosser Schrift (c/ecken.c)
+            (
+                "	/** \\todo  proper vertical alignment handling */\n	for (d = first; d != b; d = d->next) {\n",
+                "	/** \\todo  proper vertical alignment handling */\n	const float ns_grund = ns_zeile_grund(first, b, first->parent->parent->style, used_height);\n	for (d = first; d != b; d = d->next) {\n",
+            ),
+            (
+                "				d->y += 0.75 * (used_height - d->height);\n",
+                "				d->y += ns_zeile_versatz(d, ns_grund, used_height);\n",
+            ),
+            (
+                "/**\n * Position a line of boxes in inline formatting context.\n",
+                "float ns_zeile_grund(const struct box *d, const struct box *ende, const css_computed_style *zeile, int hoch); /* c/ecken.c */\nint ns_zeile_versatz(const struct box *d, float grund, int hoch);\n\n/**\n * Position a line of boxes in inline formatting context.\n",
+            ),
             (
                 // Ein Wort, breiter als die ganze Zeile (lange Adressen in
                 // Foren), schob die Seite in die Breite oder lief über das
@@ -3622,16 +4107,32 @@ fn layout_kopie(q: &Path, ziel: &Path) -> PathBuf {
             (
                 "#include \"html/layout_internal.h\"\n",
                 "#include \"ns_raster.h\"\n#include \"ns_layout_masse.h\"\n\n\
-                 /* `translate(-50%, -50%)`: um die halbe eigene Grösse zurück\n\
+                 /* `translate(-50%, -50%)`: um die halbe eigene Grösse zurück; um die\n\
+                 \x20* ganze (Bit 5 bis 8) nur, was frei steht. Was dabei rechts aus der Seite\n\
+                 \x20* fiele, machte sie breiter und geht darum links hinaus\n\
                  \x20* (verschoben in c/css_vorbereitung.c) */\n\
                  static void ns_mittig(const struct box *b, int *x, int *y)\n\
                  {\n\
                  \tcss_color c = 0;\n\
+                 \tint w = b->border[LEFT].width + b->padding[LEFT] + b->width + b->padding[RIGHT] + b->border[RIGHT].width;\n\
+                 \tint h = b->border[TOP].width + b->padding[TOP] + b->height + b->padding[BOTTOM] + b->border[BOTTOM].width;\n\
+                 \tuint8_t lage = css_computed_position(b->style);\n\
+                 \tif (css_computed_background_attachment(b->style) == CSS_BACKGROUND_ATTACHMENT_FIXED && b->height > 0)\n\t\t*y -= h / 2;\n\
                  \tif (css_computed_outline_color(b->style, &c) != CSS_OUTLINE_COLOR_COLOR)\n\t\treturn;\n\
-                 \tif (c & 8 && b->width > 0)\n\
-                 \t\t*x -= (b->border[LEFT].width + b->padding[LEFT] + b->width + b->padding[RIGHT] + b->border[RIGHT].width) / 2;\n\
-                 \tif (c & 16 && b->height > 0)\n\
-                 \t\t*y -= (b->border[TOP].width + b->padding[TOP] + b->height + b->padding[BOTTOM] + b->border[BOTTOM].width) / 2;\n\
+                 \tif (c & 8 && b->width > 0)\n\t\t*x -= w / 2;\n\
+                 \tif (c >> 10 & 255)\n\t\t*x += (int)(c >> 10 & 255) - 128;\n\
+                 \tif (c & 16 && b->height > 0)\n\t\t*y -= h / 2;\n\
+                 \tif ((c & 0x3e0) == 0 || (lage != CSS_POSITION_ABSOLUTE && lage != CSS_POSITION_FIXED))\n\t\treturn;\n\
+                 \tif (c & 0x20)\n\t\t*x -= w;\n\
+                 \tif (c & 0x240) {\n\
+                 \t\tconst struct box *r = b;\n\
+                 \t\tint px, py;\n\
+                 \t\twhile (r->parent != NULL)\n\t\t\tr = r->parent;\n\
+                 \t\tbox_coords(b, &px, &py);\n\
+                 \t\t*x += c & 0x200 || px + w >= r->width ? -px - 2 * w : w;\n\
+                 \t}\n\
+                 \tif (c & 0x80)\n\t\t*y -= h;\n\
+                 \tif (c & 0x100)\n\t\t*y += lage == CSS_POSITION_FIXED ? -2 * h - *y : h;\n\
                  }\n\n\
                  /* Breite des Leerzeichens nach `b` (c/erzeugt.c), auch hinter Bild und Kasten */\n\
                  static int ns_leer(html_content *content, struct box *b)\n\
@@ -3878,7 +4379,10 @@ fn interaction_kopie(q: &Path, ziel: &Path) -> PathBuf {
                  void ns_formular_zuruecksetzen(struct form *form);\n\
                  bool ns_verdeckt(const struct box *b, const struct box *oben); /* c/raster.c */\n\
                  /* Kästchen/Optionsfeld beim letzten Klick umgeschaltet */\n\
-                 static bool ns_umgeschaltet;\n",
+                 static bool ns_umgeschaltet;\n\
+                 /* Teil eines Wortes (Umlaute sind Bytes ab 0x80) */\n\
+                 static bool ns_im_wort(unsigned char c)\n{\n\
+                 \treturn c >= 0x80 || c == '-' || c == '_' || (c >= '0' && c <= '9') || ((c | 0x20) >= 'a' && (c | 0x20) <= 'z');\n}\n",
             ),
             // `z-index` und `pointer-events: none`: der Tipp gilt dem, was oben liegt
             ("\tint box_y = 0;\n\n\t/* initialise the mouse action state data */\n", "\tint box_y = 0;\n\tconst struct box *ns_oben = html->layout;\n\n\t/* initialise the mouse action state data */\n"),
@@ -3919,6 +4423,21 @@ fn interaction_kopie(q: &Path, ziel: &Path) -> PathBuf {
                  \t\t}\n\
                  \t\tns_umgeschaltet = false;\n\
                  \t}\n",
+            ),
+            (
+                // Länger halten (rechte Taste) markiert das Wort unter dem
+                // Finger; upstream verschob es die nächste Grenze der Auswahl
+                "\t\t\tif (selection_click(html->sel,\n",
+                "\t\t\tif (mouse & BROWSER_MOUSE_CLICK_2) {\n\
+                 \t\t\t\tconst char *t = mas->text.box->text;\n\
+                 \t\t\t\tsize_t von = idx, bis = idx;\n\
+                 \t\t\t\twhile (von > 0 && ns_im_wort(t[von - 1]))\n\t\t\t\t\tvon--;\n\
+                 \t\t\t\twhile (bis < mas->text.box->length && ns_im_wort(t[bis]))\n\t\t\t\t\tbis++;\n\
+                 \t\t\t\tselection_clear(html->sel, true);\n\
+                 \t\t\t\tif (von < bis)\n\
+                 \t\t\t\t\tselection_set_position(html->sel, mas->text.box->byte_offset + von, mas->text.box->byte_offset + bis);\n\
+                 \t\t\t\tdone = true;\n\
+                 \t\t\t} else if (selection_click(html->sel,\n",
             ),
             (
                 "\tcase ACTION_SUBMIT:\n\t\tres = form_submit(content_get_url(c),\n",
@@ -4095,11 +4614,13 @@ fn dom_parser_kopie(q: &Path, ziel: &Path) -> PathBuf {
             ("#include \"parser.h\"\n#include \"utils.h\"\n", "#include \"bindings/hubbub/parser.h\"\n#include \"bindings/hubbub/utils.h\"\n"),
             (
                 "\t/* By now, we MUST have constructed an element */\n",
-                "\tns_elemente++;\n\t/* By now, we MUST have constructed an element */\n",
+                "\tns_elemente++;\n\
+                 \tns_fotos += tag->name.len == 7 && memcmp(tag->name.ptr, \"picture\", 7) == 0;\n\
+                 \t/* By now, we MUST have constructed an element */\n",
             ),
             (
                 "\tvoid *mctx;\t\t/**< Pointer to client data */\n};\n\n/* Forward",
-                "\tvoid *mctx;\t\t/**< Pointer to client data */\n\tbool ns_sparsam; /* ohne JavaScript: ns_unnoetig() */\n};\n\nunsigned ns_elemente; /* bisher angelegt (c/abruf.c) */\n\n/* Forward",
+                "\tvoid *mctx;\t\t/**< Pointer to client data */\n\tbool ns_sparsam; /* ohne JavaScript: ns_unnoetig() */\n};\n\nunsigned ns_elemente, ns_fotos; /* bisher angelegt (c/abruf.c) */\n\n/* Forward",
             ),
             (
                 "\tbinding->doc = NULL;\n\tbinding->encoding = params->enc;\n",
@@ -4126,10 +4647,33 @@ fn dom_parser_kopie(q: &Path, ziel: &Path) -> PathBuf {
                  \x20* Hälfte (29 000 bei „Schweiz“): JSON und lange Werte in `data-…`, `on…`, RDFa, die Nummern\n\
                  \x20* jedes Elements (`id=\"mwAb\"`) und der Titel eines Verweises (steht in der\n\
                  \x20* Adresse, zu sehen nur mit einer Maus). */\n\
-                 static bool ns_unnoetig(const hubbub_attribute *a, bool verweis)\n\
+                 static bool ns_koerper(void *node)\n\
+                 {\n\
+                 \tdom_string *n = NULL;\n\
+                 \tconst bool ja = dom_node_get_node_name((struct dom_node *)node, &n) == DOM_NO_ERR && n != NULL && strcasecmp(dom_string_data(n), \"body\") == 0;\n\
+                 \tif (n != NULL)\n\
+                 \t\tdom_string_unref(n);\n\
+                 \treturn ja;\n\
+                 }\n\
+                 static bool ns_unnoetig(const hubbub_attribute *a, bool verweis, void *node)\n\
                  {\n\
                  \tconst char *n = (const char *)a->name.ptr, *w = (const char *)a->value.ptr;\n\
                  \tconst size_t m = a->name.len, l = a->value.len;\n\
+                 \t/* Was erst ein Skript aufdeckt, bliebe für immer verborgen: ein Platzhalter\n\
+                 \x20\t * statt des Titels (css.ch, postfinance.ch) */\n\
+                 \tif (m == 5 && memcmp(n, \"class\", 5) == 0) {\n\
+                 \t\tstatic const char *const W[] = { \"skeleton-active\", \"is-loading\", \"invisible\" };\n\
+                 \t\tfor (size_t k = 0; k < 3; k++) {\n\
+                 \t\t\tconst size_t z = strlen(W[k]);\n\
+                 \t\t\tfor (size_t i = 0; i + z <= l; i++)\n\
+                 \t\t\t\tif (w[i] == W[k][0] && memcmp(w + i, W[k], z) == 0 && (i == 0 || w[i - 1] == ' ') && (i + z == l || w[i + z] == ' ') && (k < 2 || ns_koerper(node)))\n\
+                 \t\t\t\t\tmemset((char *)w + i, ' ', z);\n\
+                 \t\t}\n\
+                 \t}\n\
+                 \tif (m == 5 && memcmp(n, \"style\", 5) == 0 && l > 16 && l < 20 && memcmp(w, \"visibility:\", 11) == 0)\n\
+                 \t\treturn memcmp(w + 11 + (w[11] == ' '), \"hidden\", 6) == 0;\n\
+                 \tif (m == 7 && memcmp(n, \"v-cloak\", 7) == 0)\n\
+                 \t\treturn true;\n\
                  \tif (m > 5 && memcmp(n, \"data-\", 5) == 0 && (m < 8 || memcmp(n, \"data-src\", 8) != 0))\n\
                  \t\treturn l > 40 || (l > 0 && (w[0] == '{' || w[0] == '['));\n\
                  \tif (m == 2 && memcmp(n, \"id\", 2) == 0)\n\
@@ -4155,7 +4699,7 @@ fn dom_parser_kopie(q: &Path, ziel: &Path) -> PathBuf {
                  \tfor (i = 0; i < n_attributes; i++) {\n\
                  \t\tdom_string *name, *value;\n\
                  \n\
-                 \t\tif (dom_parser->ns_sparsam && ns_unnoetig(&attributes[i], verweis))\n\
+                 \t\tif (dom_parser->ns_sparsam && ns_unnoetig(&attributes[i], verweis, node))\n\
                  \t\t\tcontinue;\n\
                  ",
             ),
@@ -4281,6 +4825,20 @@ fn dom_element_kopie(q: &Path, ziel: &Path) -> PathBuf {
         "../libdom/src/core/element.c",
         "dom_core_element.c",
         &[
+            // Voller Speicher: Der Listeneintrag hält Name und Namensraum noch nicht
+            (
+                "\t\tif (DOM_NO_ERR != _dom_attr_get_value(attr, &value)) {\n\t\t\t_dom_element_attr_list_node_destroy(new_list_node);\n",
+                "\t\tif (DOM_NO_ERR != _dom_attr_get_value(attr, &value)) {\n\t\t\tfree(new_list_node);\n",
+            ),
+            (
+                "\t\t\t_dom_element_attr_list_node_destroy(new_list_node);\n\t\t\tdom_string_unref(value);\n",
+                "\t\t\tfree(new_list_node);\n\t\t\tdom_string_unref(value);\n",
+            ),
+            // Voller Speicher: die gescheiterte Klasse zählt nicht mit
+            (
+                "\t\t\t\tif (lwc_intern_string(s, pos - s, \n\t\t\t\t\t\t&classes[n_classes++]) !=\n\t\t\t\t\t\tlwc_error_ok)\n\t\t\t\t\tgoto error;\n",
+                "\t\t\t\tif (lwc_intern_string(s, pos - s, \n\t\t\t\t\t\t&classes[n_classes]) !=\n\t\t\t\t\t\tlwc_error_ok)\n\t\t\t\t\tgoto error;\n\t\t\t\tn_classes++;\n",
+            ),
             (
             "\t\terr = dom_attr_set_value(match->attr, value);\n\t\tif (err != DOM_NO_ERR)\n\t\t\treturn err;\n",
             "\t\terr = dom_attr_set_value(match->attr, value);\n\t\tif (err != DOM_NO_ERR)\n\t\t\treturn err;\n\n\
@@ -4555,6 +5113,15 @@ fn idna_kopie(q: &Path, ziel: &Path) -> PathBuf {
                 "\tucs4_len = utf8proc_normalize_utf32(ucs4, u_ucs4_len,\n\t\tUTF8PROC_STABLE | UTF8PROC_COMPOSE);\n",
                 "\tucs4_len = ns_nfc(&ucs4, u_ucs4_len);\n",
             ),
+            // Voller Speicher
+            (
+                "\t*ace_host = strdup(fqdn);\n",
+                "\t*ace_host = strdup(fqdn);\n\tif (*ace_host == NULL)\n\t\treturn NSERROR_NOMEM;\n",
+            ),
+            (
+                "\t*host = strdup(fqdn);\n",
+                "\t*host = strdup(fqdn);\n\tif (*host == NULL)\n\t\treturn NSERROR_NOMEM;\n",
+            ),
         ],
     );
     lokale_aenderungen(&datei, "idna_fix.local.txt");
@@ -4766,6 +5333,16 @@ fn urldb_kopie(q: &Path, ziel: &Path) -> PathBuf {
         assert_eq!(t.matches(z[0]).count(), anzahl, "urldb.c: Stellen für urldb_fix.local.txt nicht wie erwartet");
         t = t.replace(z[0], z[1]);
         println!("cargo:rustc-cfg=ns_cookie_fix");
+    }
+    // Voller Speicher: was fehlt, wird nicht eingetragen
+    for (alt, neu) in [
+        ("\t\t/* 4.2.2:i Cookie must have NAME and VALUE */\n\t\tif (!c->name || !c->value) {\n", "\t\tif (!c->name || !c->value || !c->path || !c->domain) {\n"),
+        ("\tassert(scheme && host && url);\n\n\td = (struct path_data *) &host->paths;\n", "\tif (path_query == NULL)\n\t\treturn NULL;\n\td = (struct path_data *) &host->paths;\n"),
+        ("\t\td = urldb_add_host_node(host, d);\n\n", "\t\td = urldb_add_host_node(host, d);\n\t\tif (d == NULL)\n\t\t\treturn NULL;\n\n"),
+        ("\t\t\t\tassert(p->url);\n\n\t\t\t\tif (!url_callback(p->url,\n", "\t\t\t\tif (p->url != NULL && !url_callback(p->url,\n"),
+    ] {
+        assert_eq!(t.matches(alt).count(), 1, "urldb.c: Originaltext nicht (genau einmal) gefunden");
+        t = t.replacen(alt, neu, 1);
     }
     let t = format!("/* Erzeugt von esp32/netsurf/build.rs (urldb_kopie) aus content/urldb.c. */\n{t}");
     let datei = ziel.join("urldb.c");
@@ -4990,11 +5567,12 @@ fn spaet_kopie(q: &Path, ziel: &Path, datei: &str) -> PathBuf {
                 ),
                 (
                     "#include \"html/form_internal.h\"\n",
-                    "#include \"html/form_internal.h\"\n\
+                    "#include \"html/form_internal.h\"\n#include \"ns_raster.h\"\n\
                      /* ESP32-OS (Y1): c/spaet.c */\n\
                      bool ns_bild_speicher_knapp(html_content *c);\n\
                      bool ns_spaet_attribut(dom_node *n);\n\
                      dom_string *ns_bildadresse(dom_node *n);\n\
+                     bool ns_ist_video(dom_node *n);\n\
                      bool ns_spaet_merken(html_content *c, struct box *box, nsurl *url, content_type typen);\n\
                      /* c/svg.c */\n\
                      bool ns_svg_in_seite(dom_node *n, html_content *c, struct box *box, bool *kinder);\n",
@@ -5002,7 +5580,7 @@ fn spaet_kopie(q: &Path, ziel: &Path, datei: &str) -> PathBuf {
                 (
                     "\t\tres = box_textarea(node, content, box, convert_children);\n\t\tbreak;\n\n\tdefault:\n",
                     "\t\tres = box_textarea(node, content, box, convert_children);\n\t\tbreak;\n\n\
-                     \tcase DOM_HTML_ELEMENT_TYPE__UNKNOWN:\n\t\tres = ns_svg_in_seite(node, content, box, convert_children);\n\t\tbreak;\n\n\tdefault:\n",
+                     \tcase DOM_HTML_ELEMENT_TYPE_VIDEO:\n\tcase DOM_HTML_ELEMENT_TYPE__UNKNOWN:\n\t\tif (ns_ist_video(node)) {\n\t\t\tres = box_image(node, content, box, convert_children);\n\t\t\t*convert_children = false;\n\t\t} else {\n\t\t\tres = ns_svg_in_seite(node, content, box, convert_children);\n\t\t}\n\t\tbreak;\n\n\tdefault:\n",
                 ),
                 (
                     // Z25: box_select gibt das Feld bei Fehler oder ohne
@@ -5079,6 +5657,46 @@ fn spaet_kopie(q: &Path, ziel: &Path, datei: &str) -> PathBuf {
             &rel,
             &name,
             &[
+                // Markierter Text: weiss auf Blau wie im System (sonst ein
+                // Balken in der Farbe des Textes, meist schwarz)
+                ("			pstyle_fill_hback.fill_colour = fstyle->foreground;\n", "			pstyle_fill_hback.fill_colour = 0xEB6310; /* BGR */\n"),
+                // K261: Text auf der Grundlinie der Schrift (c/ecken.c)
+                (
+                    "					     &plot_fstyle,\n					     x,\n					     y + (int)(height * 0.75 * scale),\n",
+                    "					     &plot_fstyle,\n					     x,\n					     y + (int)(ns_grundlinie(fstyle, height) * scale),\n",
+                ),
+                (
+                    "					     &fstyle_hback,\n					     x,\n					     y + (int)(height * 0.75 * scale),\n",
+                    "					     &fstyle_hback,\n					     x,\n					     y + (int)(ns_grundlinie(fstyle, height) * scale),\n",
+                ),
+                (
+                    "							      x,\n							      y + (int)(height * 0.75 * scale),\n",
+                    "							      x,\n							      y + (int)(ns_grundlinie(fstyle, height) * scale),\n",
+                ),
+                (
+                    "				      y + (int) (height * 0.75 * scale),\n",
+                    "				      y + (int)(ns_grundlinie(fstyle, height) * scale),\n",
+                ),
+                (
+                    "	res = ctx->plot->text(ctx, &fstyle, x, y + height * 0.75, text, length);\n",
+                    "	res = ctx->plot->text(ctx, &fstyle, x, y + ns_grundlinie(&fstyle, height), text, length);\n",
+                ),
+                (
+                    "\n		rect.y0 = (y + c->y + c->height * ratio) * scale;\n",
+                    "\n		rect.y0 = (y + c->y + ns_strich(c, ratio)) * scale;\n",
+                ),
+                (
+                    "\n		rect.y1 = (y + c->y + c->height * ratio) * scale;\n",
+                    "\n		rect.y1 = (y + c->y + ns_strich(c, ratio)) * scale;\n",
+                ),
+                (
+                    "\n			rect.y0 = (y + c->y + c->height * ratio) * scale;\n",
+                    "\n			rect.y0 = (y + c->y + ns_strich(c, ratio)) * scale;\n",
+                ),
+                (
+                    "\n			rect.y1 = (y + c->y + c->height * ratio) * scale;\n",
+                    "\n			rect.y1 = (y + c->y + ns_strich(c, ratio)) * scale;\n",
+                ),
                 (
                     "#include \"html/layout.h\"\n",
                     "#include \"html/layout.h\"\n\
@@ -5086,6 +5704,9 @@ fn spaet_kopie(q: &Path, ziel: &Path, datei: &str) -> PathBuf {
                      void ns_spaet_pruefen(html_content *c, const struct content_redraw_data *data, const struct rect *clip);\n\
                      /* ESP32-OS (Y3): c/ecken.c */\n\
                      int ns_ecken_ueberstand(const struct box *box, const css_unit_ctx *u, float scale);\n\
+                     float ns_grundlinie(const plot_font_style_t *f, int hoehe);\n\
+                     float ns_grundlinie_stil(const css_computed_style *s, int hoehe);\n\
+                     float ns_strich(const struct box *b, float anteil);\n\
                      void ns_ecken_schatten(const struct redraw_context *ctx, const struct box *box, const css_unit_ctx *u, float scale,\n\
                      \t\t\t int x0, int y0, int x1, int y1, const struct rect *clip, const struct rect *r);\n\
                      struct ns_ecken;\n\
@@ -5401,7 +6022,7 @@ fn spaet_kopie(q: &Path, ziel: &Path, datei: &str) -> PathBuf {
                      \t\tpx = 0;\n\
                      \t}\n\
                      \tf.size *= scale;\n\
-                     \tctx->plot->text(ctx, &f, x + (int)(px * scale), y + (int)(box->height * 0.75 * scale), punkte, 3);\n\
+                     \tctx->plot->text(ctx, &f, x + (int)(px * scale), y + (int)(ns_grundlinie_stil(box->style, box->height) * scale), punkte, 3);\n\
                      \treturn n;\n\
                      }\n\
                      \n\
@@ -5472,6 +6093,34 @@ fn llcache_kopie(q: &Path, ziel: &Path) -> PathBuf {
     println!("cargo:rerun-if-changed={}", quelle.display());
     let mut t = std::fs::read_to_string(&quelle).expect("llcache.c").replace("\r\n", "\n");
     for (alt, neu) in [
+        // K270: Nur Seiten verlangen HTML (Accept, c/abruf.c)
+        (
+            "\tres = fetch_start(object->url,\n",
+            "\textern bool ns_abruf_seite;\n\
+             \tns_abruf_seite = (object->fetch.flags & LLCACHE_RETRIEVE_VERIFIABLE) != 0;\n\
+             \tres = fetch_start(object->url,\n",
+        ),
+        // K267: Reicht der Speicher für die Datei nicht, erfährt es die Seite
+        // (sonst „Lädt …“ für immer, edition.cnn.com)
+            (
+                "			object->fetch.state = LLCACHE_FETCH_COMPLETE;\n		}\n	}\n\n	/* There may be users which are not caught up so schedule ourselves */\n",
+                "			object->fetch.state = LLCACHE_FETCH_COMPLETE;\n		}\n		if (error == NSERROR_NOMEM && msg->type == FETCH_DATA) {\n			event.type = LLCACHE_EVENT_ERROR;\n			event.data.error.code = NSERROR_NOMEM;\n			event.data.error.msg = messages_get(\"NoMemory\");\n			(void) llcache_send_event_to_users(object, &event);\n		}\n	}\n\n	/* There may be users which are not caught up so schedule ourselves */\n",
+            ),
+        // Hinter dem Text steht immer ein Nullbyte: QuickJS liest Skripte so
+        // ohne Abschrift (js_exec)
+        (
+            "\t\ttemp = realloc(object->source_data,\n\t\t\t\tobject->source_len);\n",
+            "\t\ttemp = realloc(object->source_data, object->source_len + (object->source_len > 0));\n",
+        ),
+        (
+            "\t\t\tobject->source_data = temp;\n\t\t\tobject->source_alloc = object->source_len;\n\t\t}\n\n\t\tllcache_object_cache_update(object);\n",
+            "\t\t\tobject->source_data = temp;\n\t\t\tobject->source_alloc = object->source_len + (object->source_len > 0);\n\t\t}\n\
+             \t\tif (object->source_len > 0)\n\t\t\tobject->source_data[object->source_len] = 0;\n\n\t\tllcache_object_cache_update(object);\n",
+        ),
+        (
+            "\t\tnewobj->source_data = malloc(newobj->source_alloc);\n",
+            "\t\tnewobj->source_data = calloc(1, ++newobj->source_alloc);\n",
+        ),
         (
             // c/abruf.c: nur ein Teil kam an – anzeigen, aber nicht aufheben
             "\t\tobject->fetch.state = LLCACHE_FETCH_HEADERS;\n\n",
@@ -5492,6 +6141,25 @@ fn llcache_kopie(q: &Path, ziel: &Path) -> PathBuf {
              * festgehalten, siehe llcache_fetch_callback; 0 = unbekannt) */\n\
              long ns_llcache_http_code(const llcache_handle *h)\n{\n\
              \treturn (h != NULL && h->object != NULL) ? h->object->ns_http_code : 0;\n}\n\n\
+             /* ESP32-OS: Die Seite lädt ohne JavaScript neu (c/ohne_js.c): Skripte, die\n \
+             * niemand mehr braucht, geben ihren Platz gleich her, nicht erst später */\n\
+             static void ns_skripte_raeumen(llcache_object **liste)\n{\n\
+             \tllcache_object *o, *n;\n\n\
+             \tfor (o = *liste; o != NULL; o = n) {\n\
+             \t\tbool js = false;\n\n\
+             \t\tn = o->next;\n\
+             \t\tif (o->users != NULL || o->candidate_count > 0 || o->fetch.fetch != NULL || o->store_state == LLCACHE_STATE_DISC)\n\
+             \t\t\tcontinue;\n\
+             \t\tfor (size_t i = 0; i < o->num_headers && !js; i++)\n\
+             \t\t\tjs = strcasecmp(o->headers[i].name, \"Content-Type\") == 0 && strcasestr(o->headers[i].value, \"javascript\") != NULL;\n\
+             \t\tif (js) {\n\
+             \t\t\tllcache_object_remove_from_list(o, liste);\n\
+             \t\t\tllcache_object_destroy(o);\n\
+             \t\t}\n\t}\n}\n\n\
+             void ns_llcache_skripte_weg(void);\n\
+             void ns_llcache_skripte_weg(void)\n{\n\
+             \tns_skripte_raeumen(&llcache->cached_objects);\n\
+             \tns_skripte_raeumen(&llcache->uncached_objects);\n}\n\n\
              void llcache_clean(bool purge)\n{\n",
         ),
         (
@@ -5545,6 +6213,21 @@ fn llcache_kopie(q: &Path, ziel: &Path) -> PathBuf {
              \t\t/* 301, 302, 303 redirects are all unconditional GET requests */\n\
              \t\tpost = ns_get ? post : NULL;\n\
              \t} else if ((http_code != 307 && http_code != 308) || (post != NULL && !ns_get)) {\n",
+        ),
+        (
+            // 64 KB Vorrat je Datei sind bei zwanzig Stylesheets zugleich über 1 MB
+            "\t\tconst size_t new_len = object->source_len + len + 64 * 1024;\n\
+             \t\tuint8_t *temp = realloc(object->source_data, new_len);\n\
+             \t\tif (temp == NULL)\n\t\t\treturn NSERROR_NOMEM;\n",
+            "\t\textern size_t ns_programm_frei(void); /* netsurf/src/lib.rs */\n\
+             \t\tsize_t new_len = object->source_len + len + (ns_programm_frei() < 3 * 1024 * 1024 ? 4 : 64) * 1024;\n\
+             \t\tuint8_t *temp = realloc(object->source_data, new_len);\n\
+             \t\tif (temp == NULL) {\n\
+             \t\t\tllcache_clean(true);\n\
+             \t\t\tnew_len = object->source_len + len + 1;\n\
+             \t\t\ttemp = realloc(object->source_data, new_len);\n\
+             \t\t}\n\
+             \t\tif (temp == NULL)\n\t\t\treturn NSERROR_NOMEM;\n",
         ),
         (
             "\tremaining_lifetime = llcache_object_rfc2616_remaining_lifetime(cd);\n\n\tNSLOG(llcache, DEBUG, \"%p: (%d > 0 || %d != %d)\", object,\n",
@@ -5773,19 +6456,23 @@ const KERN: &[(&str, &str)] = &[
     ),
 ];
 
-/// `js/vorspann.js` komprimiert (zlib) als C-Feld – Z74: 24 statt 82 KB im
-/// Abbild; `vorspann_laden` in c/js_quickjs.c packt es aus.
+/// `js/vorspann.js` und `js/nachschub.js` komprimiert (zlib) als C-Felder –
+/// Z74: 24 statt 82 KB im Abbild; `auspacken` in c/js_quickjs.c packt sie aus.
 fn vorspann_erzeugen(ziel: &Path) {
-    let js = std::fs::read("js/vorspann.js").expect("js/vorspann.js");
-    let z = miniz_oxide::deflate::compress_to_vec_zlib(&js, 10);
-    let mut t = format!("/* erzeugt von build.rs aus js/vorspann.js (zlib) */\n#define NS_VORSPANN_LAENGE {}u\nstatic const unsigned char ns_vorspann_z[] = {{\n", js.len());
-    for z in z.chunks(24) {
-        for b in z {
-            t.push_str(&format!("{b},"));
+    let mut t = String::from("/* erzeugt von build.rs aus js/vorspann.js und js/nachschub.js (zlib) */\n");
+    for name in ["vorspann", "nachschub"] {
+        let quelle = format!("js/{name}.js");
+        let js = std::fs::read(&quelle).expect(&quelle);
+        let z = miniz_oxide::deflate::compress_to_vec_zlib(&js, 10);
+        t.push_str(&format!("#define NS_{}_LAENGE {}u\nstatic const unsigned char ns_{name}_z[] = {{\n", name.to_uppercase(), js.len()));
+        for z in z.chunks(24) {
+            for b in z {
+                t.push_str(&format!("{b},"));
+            }
+            t.push('\n');
         }
-        t.push('\n');
+        t.push_str("};\n");
     }
-    t.push_str("};\n");
     if std::fs::read_to_string(ziel).ok().as_deref() != Some(t.as_str()) {
         std::fs::write(ziel, t).expect("vorspann.h");
     }

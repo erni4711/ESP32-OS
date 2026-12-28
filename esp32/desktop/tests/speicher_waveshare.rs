@@ -316,6 +316,10 @@ fn grosse_programme_starten_neben_dem_desktop() {
     }
     assert!(tastatur(), "Die Tastatur liegt nicht bereit: {}", stand());
     let (pid, _) = d.starten_mit("einstellungen", "style");
+    // … und schon vorher, sobald die Seite ruht (K302)
+    d.warten(1500);
+    let bereit = kern::rollflaeche::bereit();
+    assert!(bereit.is_some_and(|b| b.0 == b.1), "„Stil“ liegt vor dem ersten Wisch nicht bereit ({bereit:?}): {} {}", stand(), kern::bereichspool::karte());
     let im_ring = d.rollt((400, 280));
     println!("Rollt im Ring {im_ring}, Tastatur noch da {}; {}", tastatur(), stand());
     assert!(im_ring, "„Stil“ rollt ohne Ring");

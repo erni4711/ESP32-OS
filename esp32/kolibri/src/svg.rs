@@ -1176,15 +1176,21 @@ fn groesse(m: &Marke) -> (f32, f32, bool) {
 
 /// Bild in `w` × `h` Punkten nach `px` (0xAARRGGBB, Farben schon mit der
 /// Deckkraft malgenommen). false: kein SVG oder zu wenig Speicher.
-pub fn zeichnen(d: &[u8], px: &mut [u32], (w, h): (u32, u32)) -> bool {
+pub fn zeichnen(d: &[u8], px: &mut [u32], g: (u32, u32)) -> bool {
+    zeichnen_mass(d, px, g, 0.0)
+}
+
+/// Wie [`zeichnen`]; `mass`: Bildpunkte je Punkt der Seite, 0: unbekannt.
+/// Ohne `viewBox` und eigene Grösse ist der Kasten auf der Seite das Fenster.
+pub fn zeichnen_mass(d: &[u8], px: &mut [u32], (w, h): (u32, u32), mass: f32) -> bool {
     let Some((m, mut l)) = wurzel(d) else { return false };
     let (w, h) = (w as usize, h as usize);
     if w == 0 || h == 0 || px.len() < w * h || w > SEITE as usize || h > SEITE as usize {
         return false;
     }
     px.fill(0);
-    let (b, hoch, _) = groesse(&m);
-    let v = sicht(&m).unwrap_or([0.0, 0.0, b, hoch]);
+    let (b, hoch, frei) = groesse(&m);
+    let v = sicht(&m).unwrap_or(if frei && mass > 0.0 { [0.0, 0.0, w as f32 / mass, h as f32 / mass] } else { [0.0, 0.0, b, hoch] });
     let mut regeln = Vec::new();
     let mut s = Leser { d, p: 0 };
     while regeln.len() < 8

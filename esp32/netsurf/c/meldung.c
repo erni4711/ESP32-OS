@@ -308,6 +308,15 @@ void ns_meldung_pflichtfeld(struct gui_window *gw)
 	ns_meldung_nicht(gw, TEXT("Bitte zuerst die Pflichtfelder ausfüllen", "Please fill in the required fields first"));
 }
 
+/* spaet.c: Neben dem JavaScript der Seite hat kein Bild mehr Platz */
+void ns_meldung_bilder_fehlen(struct gui_window *gw)
+{
+	struct leiste *l = finden(gw);
+	if (l != NULL)
+		hinweis(l, TEXT("Speicher voll, Bilder fehlen. Im Menü hilft „Ohne JavaScript laden“", "Memory full, pictures are missing. Try “Load without JavaScript” in the menu"),
+			HINWEIS, HINWEIS_MS);
+}
+
 /* Stand eines Downloads: `weit` = Fortschritt (0–1000, -1 = unbekannt),
  * NS_DL_FERTIG oder NS_DL_FEHLER */
 void ns_meldung_download(struct gui_window *gw, const char *text, int weit)
@@ -384,8 +393,9 @@ static void sichern(void *p)
 	ns_daten_zwischenspeichern();
 }
 
-/* Zeigt der Kasten `b` selbst etwas? Weisse Flächen zählen nicht, Bilder
- * dahinter auch nicht (Wartezeichen, das hier stillsteht oder fehlt). */
+/* Zeigt der Kasten `b` selbst etwas? Fast weisse Flächen zählen nicht, der
+ * Grund der ganzen Seite in keiner Farbe (archive.org: #fbfbfd), Bilder dahinter
+ * auch nicht (Wartezeichen, das hier stillsteht oder fehlt). */
 static bool zu_sehen(struct box *b)
 {
 	css_color f;
@@ -396,7 +406,8 @@ static bool zu_sehen(struct box *b)
 	if (b->width <= 0 || b->height <= 0 || x + b->width <= 0 || y + b->height <= 0)
 		return false;
 	return b->object != NULL || b->iframe != NULL || b->gadget != NULL || (b->text != NULL && b->length > 0) ||
-	       (css_computed_background_color(b->style, &f) == CSS_BACKGROUND_COLOR_COLOR && f >> 24 != 0 && (f & 0xffffff) != 0xffffff);
+	       (b->parent != NULL && b->parent->parent != NULL &&
+		css_computed_background_color(b->style, &f) == CSS_BACKGROUND_COLOR_COLOR && f >> 24 != 0 && (f & 0xf0f0f0) != 0xf0f0f0);
 }
 
 /* Seiten, die erst ihr JavaScript zeichnet, blieben ohne ein Wort weiss
@@ -417,7 +428,7 @@ static void leer_pruefen(void *p)
 	}
 	if (b == NULL && l->ruhe[0] == '\0') {
 		snprintf(l->ruhe, sizeof l->ruhe, "%s",
-			 TEXT("Diese Seite ist leer, oder sie braucht einen grösseren Browser", "This page is empty, or it needs a bigger browser"));
+			 TEXT("Diese Website zeigt hier nichts an. Versuche es am Handy oder Computer.", "This website shows nothing on this device. Try it on a phone or computer."));
 		l->ruhe_art = HINWEIS;
 		l->ruhe_weit = -1;
 	} else if (b != NULL && l->ruhe_art == HINWEIS) {
@@ -446,7 +457,9 @@ void ns_meldung_laden(struct gui_window *gw, struct browser_window *bw, bool an)
 			 * (Review Q2), ist das ein gewöhnliches neues Laden */
 			nsurl *u = hlcache_handle_get_url(h);
 			l->fehlerseite_folgt = false;
-			if (u != NULL && strncmp(nsurl_access(u), "about:", 6) == 0) {
+			/* (K283: Name und Passwort zu verlangen, ist kein Fehler) */
+			if (u != NULL && strncmp(nsurl_access(u), "about:", 6) == 0 &&
+			    strcmp(nsurl_access(u), "about:query/auth") != 0) {
 				/* Fehlerseite: die rote Leiste bleibt stehen */
 				l->laedt = false;
 				return;

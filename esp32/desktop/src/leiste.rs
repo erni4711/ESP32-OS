@@ -435,9 +435,11 @@ pub fn eintrag_menue() {
     eintraege.push(t("Close", "Schliessen"));
     let (_, h) = bildschirm();
     let hoch = kolibri::dialog::kontextmenue_lage(0, 0, &eintraege).3;
-    let wahl = kolibri::dialog::kontextmenue((sys::maus(0) >> 16) as i32 - 40, h - LEISTE_H - 4 - hoch, &eintraege);
     // (im Slot kann inzwischen ein anderes Programm sein)
-    if von(slot).is_none_or(|g| g.pid != f.pid) {
+    let pid = f.pid;
+    let da = move || von(slot).is_some_and(|g| g.pid == pid);
+    let wahl = kolibri::dialog::kontextmenue_solange((sys::maus(0) >> 16) as i32 - 40, h - LEISTE_H - 4 - hoch, &eintraege, da);
+    if !da() {
         return;
     }
     match (wahl, app) {

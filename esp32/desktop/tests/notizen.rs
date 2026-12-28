@@ -584,9 +584,9 @@ fn notizen_oeffnen_bearbeiten_speichern() {
     assert_eq!(kern::datei::umbenennen("/sd0/1/ESP32-OS/Notizen/garten.txt", "Wochenende.txt"), kern::datei::OK);
     std::thread::sleep(Duration::from_millis(1500));
     tasten("!");
-    bis(|| std::fs::read_dir(&eigene).unwrap().flatten().any(|e| std::fs::read(e.path()).is_ok_and(|t| t == b"garten\nhecke!")), "gespeichert");
+    // (Gesichert wird unter einem Zwischennamen: erst der richtige zählt)
+    bis(|| std::fs::read(eigene.join("Wochenende.txt")).is_ok_and(|t| t == b"garten\nhecke!"), "gespeichert");
     assert!(!eigene.join("garten.txt").exists(), "keine zweite Notiz");
-    assert_eq!(lesen("Wochenende.txt"), "garten\nhecke!");
     assert!(hat("Wochenende"), "der Titel folgt");
     for p in kern::liste().iter().filter(|p| p.name == "notizen") {
         kern::beende(p.pid);

@@ -332,14 +332,15 @@ impl Galerie {
         crate::netzwerk::leerknopf(K_DATEI, l, y, None, t("Open file", "Datei öffnen"));
     }
 
-    /// Dem Faden sagen, was fehlt: das Sichtbare, dann die nächste Reihe.
+    /// Dem Faden sagen, was fehlt: das Sichtbare, dann die nächsten
+    /// Reihen (ein schneller Wisch läuft zwei Seiten weit).
     fn wuenschen(&mut self) {
         let (oben, unten) = self.fenster();
         let mut w: Vec<usize> = Vec::new();
         for (y, s) in &self.inhalt {
             if let Streifen::Reihe(r) = s
                 && y + KH > oben
-                && *y < unten + 2 * (KH + L)
+                && *y < unten + 4 * (KH + L)
             {
                 w.extend(r.clone().filter(|&i| self.klein[i] == Klein::Offen));
             }

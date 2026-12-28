@@ -1987,6 +1987,69 @@ pub struct TextStueck {
     pub text: String,
     pub x: f64,
     pub y: f64,
+    /// Ende der Grundlinie und Schriftgrösse (Bildpunkte)
+    pub ende: (f64, f64),
+    pub h: f64,
+    /// je Zeichen von `text`: Breite bis zu seinem Ende (nur im Verhältnis)
+    pub breiten: Vec<f32>,
+}
+
+/// K282: für den Vergleich: klein, ohne Leerraum (Dateien setzen Wörter oft
+/// aus Stücken zusammen) und ohne weiche Trennstriche
+pub fn suchtext(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace() && *c != '\u{AD}').flat_map(char::to_lowercase).collect()
+}
+
+/// Wo `gesucht` ([`suchtext`]) steht: je Fund das erste und das letzte
+/// Zeichen als (Textstück, wievieltes Zeichen darin).
+pub fn fundstellen(texte: &[TextStueck], gesucht: &str) -> Vec<[(u32, u32); 2]> {
+    // zu jedem Byte des verglichenen Textes, woher es kommt
+    let (mut ganz, mut orte) = (String::new(), Vec::new());
+    for (i, t) in texte.iter().enumerate() {
+        for (k, c) in t.text.chars().enumerate() {
+            ganz += &suchtext(c.encode_utf8(&mut [0; 4]));
+            orte.resize(ganz.len(), (i as u32, k as u32));
+        }
+    }
+    let mut funde = Vec::new();
+    let mut ab = 0;
+    while !gesucht.is_empty() && let Some(i) = ganz[ab..].find(gesucht).map(|i| i + ab) {
+        ab = i + gesucht.len();
+        funde.push([orte[i], orte[ab - 1]]);
+    }
+    funde
+}
+
+/// Text der Seite `i` samt Lage in Punkten von oben links, ohne sie zu zeigen.
+pub fn seitentext(pdf: &Pdf, i: usize) -> Vec<TextStueck> {
+    let nichts = |_: char, _: Schnitt, _: f32| Buchstabe::Pixel([0; 16]);
+    stueck_zeichnen(pdf, i, 1.0, Stueck { x: 0, y: 0, w: 1, h: 1 }, &nichts).map_or(Vec::new(), |r| r.1)
+}
+
+/// Fundstellen gelb hinterlegen.
+pub fn markieren(l: &mut Leinwand, texte: &[TextStueck], gesucht: &str) {
+    let funde = fundstellen(texte, gesucht);
+    for (n, t, [von, bis]) in funde.iter().flat_map(|f| (f[0].0..=f[1].0).filter_map(|n| Some((n, texte.get(n as usize)?, *f)))) {
+        let lage = |a: f64, b: f64, max: usize| (a.max(0.0) as usize).min(max)..(b.max(0.0).ceil() as usize).min(max);
+        // Ende des Zeichens `k` (−1: Anfang) auf der Grundlinie
+        let bei = |k: isize| {
+            let w = |k: isize| usize::try_from(k).ok().and_then(|k| t.breiten.get(k)).map_or(0.0, |w| f64::from(*w));
+            let anteil = w(k) / w(t.breiten.len() as isize - 1).max(1e-6);
+            (t.x + (t.ende.0 - t.x) * anteil, t.y + (t.ende.1 - t.y) * anteil)
+        };
+        let a = bei(if n == von.0 { von.1 as isize - 1 } else { -1 });
+        let b = bei(if n == bis.0 { bis.1 as isize } else { t.breiten.len() as isize - 1 });
+        let (x, y) = ((a.0.min(b.0), a.0.max(b.0)), (a.1.min(b.1), a.1.max(b.1)));
+        for zeile in lage(y.0 - t.h * 0.85, y.1 + t.h * 0.25, l.h) {
+            for i in lage(x.0, x.1, l.w).map(|s| zeile * l.w + s) {
+                if l.px565.is_empty() {
+                    l.px[i] = l.px[i] & 0xFFFF_FF00 | (l.px[i] & 255) / 4;
+                } else {
+                    l.px565[i] = l.px565[i] & 0xFFE0 | (l.px565[i] & 31) / 4;
+                }
+            }
+        }
+    }
 }
 
 /// Ersatz für ein Zeichen, dessen Schrift im PDF fehlt.
@@ -2495,6 +2558,7 @@ impl Zeichner<'_> {
         // sich sonst im Speicher), dazu die Zeitgrenze der Seite
         let codes = self.schriften[si].1.codes(&t[..t.len().min(65_536)]);
         let mut stueck = TextStueck::default();
+        let mut weit = 0.0;
         for (nr, c) in codes.into_iter().enumerate() {
             if nr % 64 == 63 && self.zeit_um() {
                 break;
@@ -2509,6 +2573,7 @@ impl Zeichner<'_> {
             if stueck.text.is_empty() {
                 stueck.x = gx;
                 stueck.y = gy;
+                stueck.h = trm.0[2].hypot(trm.0[3]);
             }
             stueck.text.push_str(&zeichen);
             // Tr 3/7 unsichtbar (z. B. OCR-Ebene), 1/5 nur gezogen (Strichfarbe),
@@ -2541,8 +2606,11 @@ impl Zeichner<'_> {
             let wort = if !self.schriften[si].1.zwei_byte && c == 32 { gs.wortabstand } else { 0.0 };
             let dx = (breite / 1000.0 * gs.groesse + gs.zeichenabstand + wort) * gs.hskala;
             *tm = M([1.0, 0.0, 0.0, 1.0, dx, 0.0]).mal(*tm);
+            weit += dx;
+            stueck.breiten.extend(zeichen.chars().map(|_| weit as f32));
         }
         if !stueck.text.is_empty() && self.texte.len() < MAX_TEXTE {
+            stueck.ende = tm.mal(gs.ctm).punkt(0.0, gs.hebung);
             self.texte.push(stueck);
         }
     }
@@ -4059,6 +4127,32 @@ mod tests {
     /// und ein CCITT-G4-Faxbild aus einem inkrementellen Update. Die
     /// Glyphen kommen aus der Schrift (die Ersatz-Glyphenquelle `voll`
     /// zeichnete volle Kästchen); das Faxbild hat Rahmen und Schrift.
+    /// K282: Suche über Textstücke, Zeilen und Gross/klein hinweg
+    #[test]
+    fn suche_im_text() {
+        let p = Pdf::oeffnen(include_bytes!("../tests/pdf/schrift.pdf").to_vec()).expect("schrift.pdf");
+        let texte = seitentext(&p, 0);
+        let f = fundstellen(&texte, &suchtext("GRÜSSE aus köln"));
+        assert_eq!(f.len(), 1);
+        let (_, gezeichnet) = seite_zeichnen(&p, 0, 1.0, &voll).expect("Seite");
+        let (t, g) = (&texte[f[0][0].0 as usize], &gezeichnet[f[0][0].0 as usize]);
+        assert_eq!((texte.len(), t.y as i32), (gezeichnet.len(), g.y as i32), "gleiche Lage wie gezeichnet");
+        assert!(t.ende.0 > t.x && t.h > 5.0 && texte.iter().all(|t| t.breiten.len() == t.text.chars().count()));
+        assert!(fundstellen(&texte, "gibtesnicht").is_empty() && fundstellen(&texte, "").is_empty() && fundstellen(&[], "a").is_empty());
+        let st = |s: &str| TextStueck { text: s.into(), ..Default::default() };
+        assert_eq!(fundstellen(&[st("Ab"), st(""), st("c ab"), st("cab")], "abc"), vec![[(0, 0), (2, 0)], [(2, 2), (3, 0)]]);
+        // gelb: Blau geht zurück, sonst nichts
+        let (mut l, t) = seite_zeichnen(&p, 0, 1.0, &voll).expect("Seite");
+        let vorher = l.px.clone();
+        markieren(&mut l, &t, &suchtext("Köln"));
+        let anders = vorher.iter().zip(&l.px).filter(|(a, b)| a != b).count();
+        assert!((50..20_000).contains(&anders) && vorher.iter().zip(&l.px).all(|(a, b)| a >> 8 == b >> 8), "{anders}");
+        if std::env::var_os("PDF_TEXT").is_some() {
+            let b = Pdf::oeffnen(include_bytes!("../tests/pdf/bericht.pdf").to_vec()).expect("bericht.pdf");
+            (0..b.seiten.len()).for_each(|i| println!("{i}: {:?}", seitentext(&b, i).iter().map(|t| t.text.as_str()).collect::<Vec<_>>()));
+        }
+    }
+
     #[test]
     fn schrift_pdf_dejavu_und_fax() {
         let p = Pdf::oeffnen(include_bytes!("../tests/pdf/schrift.pdf").to_vec()).expect("schrift.pdf");

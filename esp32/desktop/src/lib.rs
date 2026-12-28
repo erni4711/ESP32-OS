@@ -25,6 +25,7 @@ pub mod gesten;
 pub mod glassymbole;
 #[cfg(feature = "hati")]
 pub mod hati_ha;
+mod hls;
 pub mod insel;
 pub mod kalender;
 pub mod klangbild;
@@ -725,6 +726,10 @@ impl Desktop {
                     konfig::PANEL_TIPP.store(1 << 31 | (x & 0x7FFF) << 16 | (y & 0xFFFF), Relaxed);
                 }
             }
+            // K303: ins aktive Fenster tippen, am Ende Enter (`!tippen text`)
+            "tippen" => arg.chars().chain(['\r']).for_each(tastatur::senden),
+            // K302: Rollen ohne Vorrat, wie es vorher war (`!vorrat 0|1`)
+            "vorrat" => kern::rollflaeche::BEREIT_AUS.store(arg.trim() == "0", Relaxed),
             // Ausgangszustand der Drehung festlegen (`!drehen 0|1`), damit ein
             // Ablauf mit Umschalten per Touch nicht vom gespeicherten Stand abhängt
             "drehen" => {

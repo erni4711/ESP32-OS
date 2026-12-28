@@ -227,23 +227,51 @@ pub struct Verkleinert {
     pub teiler: u32,
 }
 
-/// Speicher für ein JPEG, um `f` verkleinert: Ebenen (n×n je Block),
-/// Ergebnis, progressiv Masken und Werte.
+/// Arbeitsspeicher für ein JPEG, um `f` verkleinert, ohne das Ergebnis: zwei
+/// Blockreihen, Stützstellen, progressiv Masken und Werte.
 fn jpeg_bedarf(w: u32, h: u32, f: u32, progressiv: bool, bloecke: u64) -> u64 {
     let n = u64::from(8 / f);
-    let px = u64::from(w.div_ceil(f)) * u64::from(h.div_ceil(f));
-    bloecke * n * n + px * 4 + if progressiv { bloecke * (8 + 2 * n * n) } else { 0 }
+    16 * 1024 + (u64::from(w) * 80 + u64::from(h) * 24).div_ceil(u64::from(f)) + if progressiv { bloecke * (8 + 2 * n * n) } else { 0 }
+}
+
+/// Bytes für das fertige Bild (4 je Punkt).
+fn bild_bytes(w: u32, h: u32, f: u32) -> u64 {
+    u64::from(w.div_ceil(f)) * u64::from(h.div_ceil(f)) * 4
 }
 
 /// JPEG aus dem Speicher, so stark verkleinert (1/2, 1/4, 1/8), wie es
 /// mindestens `min` gross bleibt, in höchstens `max_bytes` Speicher; ohne
 /// EXIF-Drehung.
 pub fn jpeg_klein(d: &[u8], min: (u32, u32), max_bytes: u64) -> Result<Rgba, Fehler> {
-    let wahl = |w: u32, h: u32, progressiv: bool, bloecke: u64| -> Option<u32> {
+    let wahl = |w: u32, h: u32, progressiv: bool, bloecke: u64| {
         let f = [8u32, 4, 2].into_iter().find(|&f| w.div_ceil(f) >= min.0 && h.div_ceil(f) >= min.1).unwrap_or(1);
-        (jpeg_bedarf(w, h, f, progressiv, bloecke) <= max_bytes).then_some(f)
+        Some((f, max_bytes.checked_sub(jpeg_bedarf(w, h, f, progressiv, bloecke) + bild_bytes(w, h, f))?))
     };
-    jpeg_strom(&mut Strom::speicher(d), &wahl, false).map(|(b, _, _)| b)
+    jpeg_strom(&mut Strom::speicher(d), &wahl, false, None).map(|(b, _, _)| b)
+}
+
+/// JPEG aus dem Speicher, um `t` verkleinert, Zeile für Zeile an `aus`; ohne
+/// EXIF-Drehung. Das Bild liegt so nur dort, wo es hinsoll (Browser), und
+/// der Dekoder braucht neben höchstens `max_bytes` nichts, in Stücken von
+/// zwei Blockreihen.
+pub fn jpeg_zeilen(d: &[u8], t: u32, max_bytes: u64, aus: Abnehmer) -> Result<(), Fehler> {
+    let (w, h) = masse(d).filter(|_| format(d) == Some(Format::Jpeg)).ok_or(Fehler::Format)?;
+    // in Zweierschritten verkleinert schon die IDCT, den Rest das Mittel
+    let f = [8u32, 4, 2].into_iter().find(|&f| t % f == 0).unwrap_or(1);
+    let wahl = |w: u32, h: u32, progressiv: bool, bloecke: u64| Some((f, max_bytes.checked_sub(jpeg_bedarf(w, h, f, progressiv, bloecke))?));
+    let mut m = Mittel::neu(w.div_ceil(f), h.div_ceil(f), t / f, false);
+    let breite = w.div_ceil(f) as usize;
+    let mut klein = vec![0u32; breite.div_ceil(m.f)];
+    let mut grob = false;
+    let nach: Abnehmer = &mut |y, zeile| {
+        // (Reichten `max_bytes` nicht, käme das Bild noch kleiner.)
+        grob |= zeile.len() != breite;
+        if !grob && m.zeile_in(&mut klein, y, zeile) {
+            aus(y / (t / f), &klein);
+        }
+    };
+    jpeg_strom(&mut Strom::speicher(d), &wahl, false, Some(nach))?;
+    if grob { Err(Fehler::ZuGross) } else { Ok(()) }
 }
 
 /// Grosses JPEG, PNG oder WebP stückweise lesen und beim Dekodieren
@@ -264,15 +292,17 @@ pub fn verkleinert_aus(d: &[u8], max_px: u64, max_bytes: u64) -> Result<Verklein
 }
 
 fn verkleinert_strom(s: &mut Strom, max_px: u64, max_bytes: u64) -> Result<Verkleinert, Fehler> {
+    // Liegt die Datei im Speicher, gibt es keinen Lesepuffer.
+    let puffer = if s.quelle.is_some() { STROM_PUFFER as u64 } else { 0 };
     match (s.schauen(0), s.schauen(1)) {
         (Some(0xFF), Some(0xD8)) => {
-            let wahl = |w: u32, h: u32, progressiv: bool, bloecke: u64| -> Option<u32> {
-                [1u32, 2, 4, 8].into_iter().find(|&f| {
-                    let px = u64::from(w.div_ceil(f)) * u64::from(h.div_ceil(f));
-                    px <= max_px && jpeg_bedarf(w, h, f, progressiv, bloecke) + 2 * STROM_PUFFER as u64 <= max_bytes
+            let wahl = |w: u32, h: u32, progressiv: bool, bloecke: u64| {
+                [1u32, 2, 4, 8].into_iter().filter(|&f| bild_bytes(w, h, f) / 4 <= max_px).find_map(|f| {
+                    let bedarf = jpeg_bedarf(w, h, f, progressiv, bloecke) + bild_bytes(w, h, f) + 2 * puffer;
+                    Some((f, max_bytes.checked_sub(bedarf)?))
                 })
             };
-            let (bild, original, teiler) = jpeg_strom(s, &wahl, true)?;
+            let (bild, original, teiler) = jpeg_strom(s, &wahl, true, None)?;
             Ok(Verkleinert { bild, format: Format::Jpeg, original, teiler })
         }
         (Some(0x89), Some(b'P')) => {
@@ -280,7 +310,7 @@ fn verkleinert_strom(s: &mut Strom, max_px: u64, max_bytes: u64) -> Result<Verkl
                 (1u32..=64).find(|&f| {
                     let (ow, oh) = (u64::from(w.div_ceil(f)), u64::from(h.div_ceil(f)));
                     // Ergebnis, Zeilen (bis 8 Byte je Punkt), Summen, Fenster
-                    let bedarf = ow * oh * 4 + u64::from(w) * 20 + ow * 20 + 4 * FENSTER as u64 + STROM_PUFFER as u64;
+                    let bedarf = ow * oh * 4 + u64::from(w) * 20 + ow * 20 + 4 * FENSTER as u64 + puffer;
                     ow * oh <= max_px && bedarf <= max_bytes
                 })
             };
@@ -409,14 +439,18 @@ impl Mittel {
     }
 
     /// Zeile `y` des grossen Bilds dazunehmen; `px` ist das kleine.
-    #[cfg_attr(target_os = "espidf", optimize(speed))]
     pub(crate) fn zeile(&mut self, px: &mut [u32], y: u32, zeile: &[u32]) {
         let breite = self.summe.len() / 5;
-        let ziel = &mut px[y as usize / self.f * breite..][..breite];
+        self.zeile_in(&mut px[y as usize / self.f * breite..][..breite], y, zeile);
+    }
+
+    /// Dasselbe in die eine Zeile `ziel` des kleinen; true: Sie ist fertig.
+    #[cfg_attr(target_os = "espidf", optimize(speed))]
+    fn zeile_in(&mut self, ziel: &mut [u32], y: u32, zeile: &[u32]) -> bool {
         let setzen = |p: &mut u32, c: u32| *p = if self.deckkraft_bleibt { *p & 0xFF00_0000 | c & 0xFF_FFFF } else { c };
         if self.f == 1 {
             ziel.iter_mut().zip(zeile).for_each(|(p, &c)| setzen(p, c));
-            return;
+            return true;
         }
         for (s, punkte) in self.summe.chunks_exact_mut(5).zip(zeile.chunks(self.f)) {
             for &c in punkte {
@@ -427,13 +461,15 @@ impl Mittel {
             }
             s[4] += punkte.len() as u32;
         }
-        if (y as usize + 1) % self.f == 0 || y + 1 == self.h {
+        let fertig = (y as usize + 1) % self.f == 0 || y + 1 == self.h;
+        if fertig {
             for (p, s) in ziel.iter_mut().zip(self.summe.chunks_exact_mut(5)) {
                 let n = s[4].max(1);
                 setzen(p, argb(s[0] / n, s[1] / n, s[2] / n, s[3] / n));
                 s.fill(0);
             }
         }
+        fertig
     }
 }
 
@@ -1699,9 +1735,10 @@ struct Komp {
     ebene: Vec<u8>,
     breite: usize,
     /// Progressiv: je Block die Koeffizienten ≠ 0 (Bit = natürlicher Index)
-    /// und die behaltenen n×n Werte (nicht dequantisiert)
+    /// und die behaltenen n×n Werte (nicht dequantisiert), diese je
+    /// Blockreihe für sich: Am Stück braucht ein Foto bis zu 1 MB
     masken: Vec<u64>,
-    werte: Vec<i16>,
+    werte: Vec<Vec<i16>>,
     /// Blöcke je Zeile (mit MCU-Auffüllung)
     bw_voll: usize,
 }
@@ -1746,29 +1783,69 @@ type JpegErgebnis = (Rgba, (u32, u32), u32);
 fn jpeg(d: &[u8]) -> Result<Rgba, Fehler> {
     let mut s = Strom::speicher(d);
     // libimg: Rohbild ohne EXIF-Drehung, volle Grösse
-    jpeg_strom(&mut s, &|w, h, _, _| (w <= 16384 && h <= 16384).then_some(1), false).map(|(b, _, _)| b)
+    jpeg_strom(&mut s, &|w, h, _, _| (w <= 16384 && h <= 16384).then_some((1, u64::MAX)), false, None).map(|(b, _, _)| b)
 }
 
 /// Wählt den Verkleinerungsfaktor: (Breite, Höhe, progressiv, Blöcke aller
-/// Komponenten) → 1, 2, 4, 8 oder None (zu gross).
-type TeilerWahl<'t> = &'t dyn Fn(u32, u32, bool, u64) -> Option<u32>;
-
-/// JPEG (Baseline und progressiv) aus `s`. Mit dem Faktor von `teiler`
-/// rechnet die IDCT gleich auf 8/Faktor Bildpunkte je Block; der Speicher
-/// wächst nur mit dem verkleinerten Bild. `drehen`: EXIF-Ausrichtung
-/// anwenden (beim Umrechnen in RGB, ohne zweiten Puffer).
-fn jpeg_strom(s: &mut Strom, teiler: TeilerWahl, drehen: bool) -> Result<JpegErgebnis, Fehler> {
-    jpeg_strom_in(s, teiler, drehen, None)
-}
+/// Komponenten) → 1, 2, 4, 8 und wie viele Bytes dann noch frei sind (für
+/// ein JPEG, das jede Farbe für sich speichert) oder None (zu gross).
+type TeilerWahl<'t> = &'t dyn Fn(u32, u32, bool, u64) -> Option<(u32, u64)>;
 
 /// Nimmt die Zeilen eines Bilds der Reihe nach ab: (Zeile, 0xFFRRGGBB).
 type Abnehmer<'a> = &'a mut dyn FnMut(u32, &[u32]);
 
+/// Rechnet die Ebenen in RGB um, sobald die Zeilen da sind, und legt sie ab:
+/// bei `ziel` oder nach der EXIF-Ausrichtung `o` gedreht in `px`.
+struct JpegAusgabe<'a> {
+    u: Umrechnung,
+    ziel: Option<Abnehmer<'a>>,
+    px: Vec<u32>,
+    masse: (u32, u32),
+    o: u16,
+    naechste: usize,
+    zeile: Vec<u32>,
+}
+
+impl<'a> JpegAusgabe<'a> {
+    fn neu(komp: &[Komp], (w, h): (u32, u32), adobe: Option<u8>, o: u16, ziel: Option<Abnehmer<'a>>) -> JpegAusgabe<'a> {
+        let px = vec![0u32; if ziel.is_some() { 0 } else { (w * h) as usize }];
+        JpegAusgabe { u: Umrechnung::neu(komp, w, h, adobe), ziel, px, masse: (w, h), o, naechste: 0, zeile: vec![0; w as usize] }
+    }
+
+    /// Alle Zeilen, deren Stützstellen da sind: Von jeder Komponente gibt es
+    /// `reihen` · v Blockreihen zu `n` Zeilen.
+    #[cfg_attr(target_os = "espidf", optimize(speed))]
+    fn bis(&mut self, komp: &[Komp], reihen: u32, n: usize) {
+        let (w, h) = (self.masse.0 as usize, self.masse.1 as usize);
+        while self.naechste < h && (0..komp.len()).all(|ki| self.u.braucht(ki, self.naechste) < (reihen * komp[ki].v) as usize * n) {
+            let y = self.naechste;
+            self.naechste += 1;
+            self.u.zeile(komp, y, &mut self.zeile);
+            if let Some(ziel) = &mut self.ziel {
+                ziel(y as u32, &self.zeile);
+            } else if self.o <= 1 {
+                self.px[y * w..][..w].copy_from_slice(&self.zeile);
+            } else {
+                let zw = if self.o >= 5 { h } else { w };
+                for (x, c) in self.zeile.iter().enumerate() {
+                    let (zx, zy) = gedreht(x, y, w, h, self.o);
+                    self.px[zy * zw + zx] = *c;
+                }
+            }
+        }
+    }
+
+    fn fertig(self) -> Rgba {
+        let (w, h) = if self.o >= 5 { (self.masse.1, self.masse.0) } else { self.masse };
+        Rgba { w, h, px: self.px, delay: 0 }
+    }
+}
+
 /// JPEG in voller Grösse, gleich gerastert nach RGB565, in `ziel` mit `w`
 /// Punkten je Zeile (so breit muss das Bild sein). Der Dekoder hält nur zwei
 /// Blockreihen: Ein Bild so gross wie das Display (1280 × 720) braucht rund
-/// 60 KB statt 5 MB. Nur gewöhnliche JPEG (Baseline, verschachtelt, ohne
-/// Drehung), sonst `NichtUnterstuetzt`. Mit der JPEG-Einheit (H5) viel
+/// 60 KB statt 5 MB. Nur gewöhnliche JPEG (Baseline, verschachtelt), sonst
+/// `ZuGross`. Mit der JPEG-Einheit (H5) viel
 /// schneller, wenn der Speicher dafür reicht ([`crate::jpegraster`]).
 pub fn jpeg_gerastert(d: &[u8], w: usize, ziel: &mut [u16]) -> Result<(), Fehler> {
     if JPEG_HW_RASTER.get().is_some_and(|hw| kern::geschuetzt(|| hw(d, w, ziel))) {
@@ -1779,11 +1856,16 @@ pub fn jpeg_gerastert(d: &[u8], w: usize, ziel: &mut [u16]) -> Result<(), Fehler
             *p = kern::glas::raster565((q >> 16 & 255) as i32, (q >> 8 & 255) as i32, (q & 255) as i32, x as i32, y as i32);
         }
     };
-    jpeg_strom_in(&mut Strom::speicher(d), &|_, _, progressiv, _| (!progressiv).then_some(1), false, Some(aus)).map(|_| ())
+    jpeg_strom(&mut Strom::speicher(d), &|_, _, progressiv, _| (!progressiv).then_some((1, 0)), false, Some(aus)).map(|_| ())
 }
 
+/// JPEG (Baseline und progressiv) aus `s`. Mit dem Faktor von `teiler`
+/// rechnet die IDCT gleich auf 8/Faktor Bildpunkte je Block; der Speicher
+/// wächst nur mit dem verkleinerten Bild. `drehen`: EXIF-Ausrichtung
+/// anwenden (beim Umrechnen in RGB, ohne zweiten Puffer). Mit `ziel` gehen
+/// die Zeilen dorthin, und das Bild im Ergebnis ist leer.
 #[cfg_attr(target_os = "espidf", optimize(speed))]
-fn jpeg_strom_in(s: &mut Strom, teiler: TeilerWahl, drehen: bool, mut aus: Option<Abnehmer>) -> Result<JpegErgebnis, Fehler> {
+fn jpeg_strom(s: &mut Strom, teiler: TeilerWahl, drehen: bool, mut ziel: Option<Abnehmer>) -> Result<JpegErgebnis, Fehler> {
     if s.byte() != Some(0xFF) || s.byte() != Some(0xD8) {
         return Err(Fehler::Format);
     }
@@ -1798,6 +1880,7 @@ fn jpeg_strom_in(s: &mut Strom, teiler: TeilerWahl, drehen: bool, mut aus: Optio
     let mut progressiv = false;
     let mut f = 1u32;
     let mut n = 8usize;
+    let (mut frei, mut alle_bloecke) = (0u64, 0u64);
     let mut koeff_bereit = false;
     // Z21: Zahl der Scans (progressiv höchstens MAX_SCANS)
     let mut scans = 0u32;
@@ -1892,8 +1975,8 @@ fn jpeg_strom_in(s: &mut Strom, teiler: TeilerWahl, drehen: bool, mut aus: Optio
                 let hmax = komp.iter().map(|k| k.h).max().unwrap_or(1);
                 let vmax = komp.iter().map(|k| k.v).max().unwrap_or(1);
                 let (mx, my) = (u64::from(w.div_ceil(8 * hmax)), u64::from(h.div_ceil(8 * vmax)));
-                let bloecke: u64 = komp.iter().map(|k| mx * u64::from(k.h) * my * u64::from(k.v)).sum();
-                f = teiler(w, h, progressiv, bloecke).ok_or(Fehler::ZuGross)?;
+                alle_bloecke = komp.iter().map(|k| mx * u64::from(k.h) * my * u64::from(k.v)).sum();
+                (f, frei) = teiler(w, h, progressiv, alle_bloecke).ok_or(Fehler::ZuGross)?;
                 if !matches!(f, 1 | 2 | 4 | 8) {
                     return Err(Fehler::NichtUnterstuetzt);
                 }
@@ -1958,9 +2041,9 @@ fn jpeg_strom_in(s: &mut Strom, teiler: TeilerWahl, drehen: bool, mut aus: Optio
                     if !koeff_bereit {
                         for k in komp.iter_mut() {
                             k.bw_voll = (mx * k.h) as usize;
-                            let bloecke = k.bw_voll * (my * k.v) as usize;
-                            k.masken = vec![0u64; bloecke];
-                            k.werte = vec![0i16; bloecke * n * n];
+                            let reihen = (my * k.v) as usize;
+                            k.masken = vec![0u64; k.bw_voll * reihen];
+                            k.werte = (0..reihen).map(|_| vec![0i16; k.bw_voll * n * n]).collect();
                         }
                         koeff_bereit = true;
                     }
@@ -1986,8 +2069,7 @@ fn jpeg_strom_in(s: &mut Strom, teiler: TeilerWahl, drehen: bool, mut aus: Optio
                                 }
                                 zaehler += 1;
                                 let k = &mut komp[ki];
-                                let i = by * k.bw_voll + bx;
-                                let mut blk = Block { maske: &mut k.masken[i], werte: &mut k.werte[i * n * n..(i + 1) * n * n], n };
+                                let mut blk = Block { maske: &mut k.masken[by * k.bw_voll + bx], werte: &mut k.werte[by][bx * n * n..(bx + 1) * n * n], n };
                                 prog_block(&mut b, &mut blk, &scan, &dc[k.dc], &ac[k.ac], &mut k.pred, &mut eobrun)?;
                             }
                         }
@@ -2007,8 +2089,8 @@ fn jpeg_strom_in(s: &mut Strom, teiler: TeilerWahl, drehen: bool, mut aus: Optio
                                     let k = &mut komp[ki];
                                     for by in 0..k.v {
                                         for bx in 0..k.h {
-                                            let i = ((my_i * k.v + by) as usize) * k.bw_voll + (mx_i * k.h + bx) as usize;
-                                            let mut blk = Block { maske: &mut k.masken[i], werte: &mut k.werte[i * n * n..(i + 1) * n * n], n };
+                                            let (x, y) = ((mx_i * k.h + bx) as usize, (my_i * k.v + by) as usize);
+                                            let mut blk = Block { maske: &mut k.masken[y * k.bw_voll + x], werte: &mut k.werte[y][x * n * n..(x + 1) * n * n], n };
                                             prog_block(&mut b, &mut blk, &scan, &dc[k.dc], &ac[0], &mut k.pred, &mut eobrun)?;
                                         }
                                     }
@@ -2023,16 +2105,19 @@ fn jpeg_strom_in(s: &mut Strom, teiler: TeilerWahl, drehen: bool, mut aus: Optio
                 // in die Ebenen schreiben. Z21: nur die Komponenten dieses
                 // Scans – ein Scan mit einer Komponente ist nicht verschachtelt
                 // (eigenes Blockraster, z. B. Graustufen mit Abtastung 2×2),
-                // weitere Komponenten folgen in eigenen Scans
-                let zeilenweise = aus.is_some();
-                if zeilenweise && (im_scan.len() != komp.len() || komp.len() < 2 || f != 1) {
-                    return Err(Fehler::NichtUnterstuetzt);
-                }
+                // weitere Komponenten folgen in eigenen Scans. Sind alle in
+                // einem, genügt ein Ring aus zwei Blockreihen
+                let ring = im_scan.len() == komp.len() && im_scan.len() > 1;
                 if !ebenen_bereit {
+                    while !ring && alle_bloecke * (n * n) as u64 > frei {
+                        if f == 8 {
+                            return Err(Fehler::ZuGross);
+                        }
+                        (f, n) = (f * 2, n / 2);
+                    }
                     for k in komp.iter_mut() {
                         k.breite = (mx * k.h) as usize * n;
-                        // zeilenweise: ein Ring aus zwei Blockreihen
-                        k.ebene = vec![0; k.breite * (if zeilenweise { 2 } else { my } * k.v) as usize * n];
+                        k.ebene = vec![0; k.breite * (if ring { 2 } else { my } * k.v) as usize * n];
                     }
                     komp_fertig = vec![false; komp.len()];
                     ebenen_bereit = true;
@@ -2062,9 +2147,7 @@ fn jpeg_strom_in(s: &mut Strom, teiler: TeilerWahl, drehen: bool, mut aus: Optio
                         }
                     }
                 } else {
-                    let umrechnung = aus.as_ref().map(|_| (Umrechnung::neu(&komp, w, h, adobe), vec![0u32; w as usize]));
-                    let (umrechnung, mut zeile) = umrechnung.map_or((None, Vec::new()), |(u, z)| (Some(u), z));
-                    let mut naechste = 0;
+                    let mut aus = ring.then(|| JpegAusgabe::neu(&komp, (w.div_ceil(f), h.div_ceil(f)), adobe, if drehen { ausrichtung } else { 1 }, ziel.take()));
                     for my_i in 0..my {
                         for mx_i in 0..mx {
                             if restart > 0 && zaehler > 0 && zaehler % restart == 0 {
@@ -2079,32 +2162,25 @@ fn jpeg_strom_in(s: &mut Strom, teiler: TeilerWahl, drehen: bool, mut aus: Optio
                                 let (tdc, tac, tq) = (&dc[k.dc], &ac[k.ac], &q[k.q]);
                                 for by in 0..k.v {
                                     for bx in 0..k.h {
-                                        let (x, y) = ((mx_i * k.h + bx) as usize, ((if zeilenweise { my_i % 2 } else { my_i }) * k.v + by) as usize);
+                                        let (x, y) = ((mx_i * k.h + bx) as usize, ((if ring { my_i % 2 } else { my_i }) * k.v + by) as usize);
                                         baseline_block(&mut b, k, tdc, tac, tq, n, x, y)?;
                                     }
                                 }
                             }
                         }
-                        if let (Some(u), Some(aus)) = (&umrechnung, &mut aus) {
-                            // alle Zeilen, deren Stützstellen jetzt da sind
-                            while naechste < h && (0..komp.len()).all(|ki| u.braucht(ki, naechste as usize) < ((my_i + 1) * komp[ki].v) as usize * n) {
-                                u.zeile(&komp, naechste as usize, &mut zeile);
-                                aus(naechste, &zeile);
-                                naechste += 1;
-                            }
+                        if let Some(aus) = &mut aus {
+                            aus.bis(&komp, my_i + 1, n);
                         }
                     }
-                    if zeilenweise {
-                        return Ok((Rgba { w: 0, h: 0, px: Vec::new(), delay: 0 }, (w, h), 1));
+                    if let Some(aus) = aus {
+                        return Ok((aus.fertig(), (w, h), f));
                     }
                 }
                 for &ki in &im_scan {
                     komp_fertig[ki] = true;
                 }
                 if komp_fertig.iter().all(|&f| f) {
-                    let (ws, hs) = (w.div_ceil(f), h.div_ceil(f));
-                    let bild = farbe(&komp, ws, hs, adobe, if drehen { ausrichtung } else { 1 });
-                    return Ok((bild, (w, h), f));
+                    break;
                 }
                 b.zum_marker();
                 continue;
@@ -2112,42 +2188,46 @@ fn jpeg_strom_in(s: &mut Strom, teiler: TeilerWahl, drehen: bool, mut aus: Optio
             _ => {}
         }
     }
-    // Z21: Baseline, deren weitere Scans fehlen: zeigen, was da ist
-    if !progressiv && ebenen_bereit {
-        let (ws, hs) = (w.div_ceil(f), h.div_ceil(f));
-        return Ok((farbe(&komp, ws, hs, adobe, if drehen { ausrichtung } else { 1 }), (w, h), f));
-    }
-    if !progressiv || !koeff_bereit {
+    if !(if progressiv { koeff_bereit } else { ebenen_bereit }) {
         return Err(Fehler::Format);
     }
-    // Progressiv: dequantisieren, IDCT, in die Ebenen schreiben
     let vmax = komp.iter().map(|k| k.v).max().unwrap_or(1);
     let my = h.div_ceil(8 * vmax);
+    let mut aus = JpegAusgabe::neu(&komp, (w.div_ceil(f), h.div_ceil(f)), adobe, if drehen { ausrichtung } else { 1 }, ziel.take());
+    if !progressiv {
+        // (Z21: fehlen weitere Scans, zeigen, was da ist)
+        aus.bis(&komp, my, n);
+        return Ok((aus.fertig(), (w, h), f));
+    }
+    // Progressiv: dequantisieren, IDCT, in einen Ring aus zwei Blockreihen
     for k in komp.iter_mut() {
+        k.masken = Vec::new();
         k.breite = k.bw_voll * n;
-        let zeilen = (my * k.v) as usize;
-        k.ebene = vec![0; k.breite * zeilen * n];
-        let mut deq = [0i32; 64];
-        let mut blk = [0u8; 64];
-        for i in 0..k.masken.len() {
-            for r in 0..n {
-                for c in 0..n {
-                    let z = r * 8 + c;
-                    deq[z] = i32::from(k.werte[i * n * n + r * n + c]).wrapping_mul(q[k.q][z]);
+        k.ebene = vec![0; k.breite * 2 * k.v as usize * n];
+    }
+    let mut deq = [0i32; 64];
+    let mut blk = [0u8; 64];
+    for my_i in 0..my {
+        for k in komp.iter_mut() {
+            for by in 0..k.v {
+                let werte = core::mem::take(&mut k.werte[(my_i * k.v + by) as usize]);
+                let y0 = (my_i % 2 * k.v + by) as usize * n;
+                for (bx, w) in werte.chunks_exact(n * n).enumerate() {
+                    for (r, w) in w.chunks_exact(n).enumerate() {
+                        for (c, &w) in w.iter().enumerate() {
+                            deq[r * 8 + c] = i32::from(w).wrapping_mul(q[k.q][r * 8 + c]);
+                        }
+                    }
+                    idct_n(&deq, n, &mut blk);
+                    for (yy, z) in blk.chunks_exact(n).take(n).enumerate() {
+                        k.ebene[(y0 + yy) * k.breite + bx * n..][..n].copy_from_slice(z);
+                    }
                 }
             }
-            idct_n(&deq, n, &mut blk);
-            let (x0, y0) = ((i % k.bw_voll) * n, (i / k.bw_voll) * n);
-            for yy in 0..n {
-                let a = (y0 + yy) * k.breite + x0;
-                k.ebene[a..a + n].copy_from_slice(&blk[yy * n..yy * n + n]);
-            }
         }
-        k.masken = Vec::new();
-        k.werte = Vec::new();
+        aus.bis(&komp, my_i + 1, n);
     }
-    let (ws, hs) = (w.div_ceil(f), h.div_ceil(f));
-    Ok((farbe(&komp, ws, hs, adobe, if drehen { ausrichtung } else { 1 }), (w, h), f))
+    Ok((aus.fertig(), (w, h), f))
 }
 
 /// Parameter eines progressiven Scans (Spektralauswahl Ss..Se,
@@ -2341,36 +2421,11 @@ fn gedreht(x: usize, y: usize, w: usize, h: usize, o: u16) -> (usize, usize) {
     }
 }
 
-/// Ebenen hochrechnen (unterabgetastete Komponenten zentriert-bilinear wie
-/// libjpegs „fancy upsampling“), in RGB umwandeln und gleich nach der
-/// EXIF-Ausrichtung `o` ablegen (kein zweiter Bildpuffer).
-#[cfg_attr(target_os = "espidf", optimize(speed))]
-fn farbe(komp: &[Komp], w: u32, h: u32, adobe: Option<u8>, o: u16) -> Rgba {
-    let u = Umrechnung::neu(komp, w, h, adobe);
-    let mut px = vec![0u32; (w * h) as usize];
-    let (wu, hu) = (w as usize, h as usize);
-    let quer = (5..=8).contains(&o);
-    let zw = if quer { hu } else { wu };
-    let mut zeile = vec![0u32; wu];
-    for y in 0..hu {
-        u.zeile(komp, y, &mut zeile);
-        if o <= 1 {
-            px[y * wu..(y + 1) * wu].copy_from_slice(&zeile);
-            continue;
-        }
-        for (x, c) in zeile.iter().enumerate() {
-            let (zx, zy) = gedreht(x, y, wu, hu, o);
-            px[zy * zw + zx] = *c;
-        }
-    }
-    let (rw, rh) = if quer { (h, w) } else { (w, h) };
-    Rgba { w: rw, h: rh, px, delay: 0 }
-}
-
 /// Stützstellen und Gewicht einer unterabgetasteten Achse.
 type Stelle = (usize, usize, f32);
 
-/// Ebenen eines JPEG in RGB umrechnen. Unterabgetastete Komponenten bilinear;
+/// Ebenen eines JPEG in RGB umrechnen. Unterabgetastete Komponenten
+/// zentriert-bilinear wie libjpegs „fancy upsampling“;
 /// Stützstellen und Gewichte je Spalte und Zeile einmal vorab (nicht je
 /// Bildpunkt teilen).
 struct Umrechnung {

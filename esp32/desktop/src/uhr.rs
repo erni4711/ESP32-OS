@@ -1275,7 +1275,7 @@ pub fn programm() {
             6 => {
                 let weg = sys::rollen().1;
                 if stellbar(&z) {
-                    drehen(&mut z, usize::from((sys::maus(1) >> 16) as i32 > IW / 2), weg);
+                    drehen(&mut z, usize::from(sys::wisch_x() > IW / 2), weg);
                 } else if z.reiter == 3 && z.klingeln_seit.is_none() {
                     let u = &mut z.stoppuhr;
                     let vorher = u.lauf / RUNDE_H;

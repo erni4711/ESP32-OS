@@ -11,7 +11,7 @@ target_include_directories(${COMPONENT_LIB} PRIVATE "${esp_lcd_dir}/priv_include
 # (wie der Heap selbst übersetzt ist; sonst fehlt ihm der Typ seiner Sperre)
 set_source_files_properties("heap.c" PROPERTIES COMPILE_DEFINITIONS MULTI_HEAP_FREERTOS)
 target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_clk_tree_src_get_freq_hz" "-Wl,--wrap=sdmmc_io_read_blocks"
-                      "-Wl,--wrap=heap_caps_get_largest_free_block" "-Wl,--wrap=heap_caps_aligned_alloc_default" "-Wl,--wrap=pthread_internal_local_storage_destructor_callback" "-Wl,--wrap=esp_tls_conn_new_sync"
+                      "-Wl,--wrap=heap_caps_get_largest_free_block" "-Wl,--wrap=heap_caps_aligned_alloc_default" "-Wl,--wrap=pthread_internal_local_storage_destructor_callback" "-Wl,--wrap=_reclaim_reent" "-Wl,--wrap=esp_tls_conn_new_sync"
                       "-Wl,--wrap=mbedtls_mpi_mul_mpi" "-Wl,--wrap=mbedtls_ecp_muladd_restartable")
 
 # Der Programmbereich ist knapp. ESP-IDF ist als Ganzes auf Tempo übersetzt

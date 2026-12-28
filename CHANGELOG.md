@@ -120,6 +120,8 @@ The default style *KolibriOS* keeps its look. Unless noted otherwise, what is ne
 - **Thumbnails in Files (new):** pictures show a small preview in the list, in the styles Liquid Glass and Plain.
 - **Your own wallpaper is sharp:** it was stored at half the resolution and looked soft; now it is kept at full screen size and takes less space. If there is no room for a new one, the old one stays.
 - **Long sessions:** when memory is short, caches of icons and glass make room first, so another window still opens next to several others. Fragmented memory no longer keeps programs from starting after hours of use.
+- **Crashes stay small:** web pages that used up all the memory could crash the browser, and sometimes the whole device. Now loading stops instead. If a program does crash, the desktop keeps running, and `SETTINGS/CRASH.TXT` holds the reason for a bug report.
+- **Scrolling:** the next rows of a list are drawn before you scroll, so nothing appears late at the edge. Widgets no longer vanish for a moment when you return to the desktop.
 - **PDF viewer:** text without an embedded font (common in invoices and forms) is drawn in the smooth system font, bold where the file says so, with the right letter spacing.
 - **Task manager:** icons and names as in the start menu, memory as bars. *End program* lets the program save first; if something stays unsaved, it asks for a second tap.
 - **Paint:** choosing a colour or tool answers at once, and a drawing you have not saved yet is still there after a power cut.

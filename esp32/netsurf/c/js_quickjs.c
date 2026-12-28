@@ -50,6 +50,7 @@
 #include "content/hlcache.h"
 #include "content/llcache.h"
 #include "content/urldb.h"
+#include "css/select.h"
 
 #include <zlib.h>
 #include "vorspann.h"
@@ -291,10 +292,17 @@ static int unterbrechen(JSRuntime *rt, void *pw)
 
 /* Seit dem äussersten Eintritt bekam JavaScript einmal keinen Speicher */
 static bool js_abgelehnt;
+size_t ns_programm_frei(void);
+/* Fenster, dessen JavaScript gerade läuft, und das Skript, das es liest */
+static jsthread *js_drin;
+static const uint8_t *js_text;
+bool ns_texte_weg(html_content *c, size_t soll, const uint8_t *nicht); /* c/spaet.c */
+extern bool ns_js_voll, ns_js_ohne_text; /* c/qjs/quickjs-amalgam.c */
 
 /* Vor jedem Eintritt in JavaScript; die Zeitgrenze gilt ab dem äussersten */
 static void eintreten(jsthread *t)
 {
+	js_drin = t;
 	if (t->heap->tiefe++ == 0) {
 		t->heap->ende_ms = jetzt_ms() + t->heap->timeout_ms;
 		js_abgelehnt = false;
@@ -316,11 +324,14 @@ static void ausnahme_melden(JSContext *cx)
 	 * Ausnahme als null an – ebenfalls die Speichergrenze. Fehlt er beim
 	 * Übersetzen, nennt QuickJS das einen Schreibfehler („invalid
 	 * assignment left-hand side“, swissmilk.ch) */
-	if (JS_IsNull(e) || (s != NULL && (strstr(s, "out of memory") != NULL ||
+	if ((js_abgelehnt && JS_IsNull(e)) || (s != NULL && (strstr(s, "out of memory") != NULL ||
 					   (js_abgelehnt && strncmp(s, "SyntaxError", 11) == 0)))) {
 		jsthread *t = thread_von(cx);
-		if (t != NULL && t->htmlc != NULL)
+		if (t != NULL && t->htmlc != NULL) {
+			snprintf(text, sizeof text, "JavaScript belegt %u KB, im Programm frei %u KB", (unsigned)(t->belegt / 1024), (unsigned)(ns_programm_frei() / 1024));
+			protokoll("Speicher", text);
 			ns_ohne_js_anfordern(t->bw, t->htmlc);
+		}
 	}
 	if (st)
 		JS_FreeCString(cx, st);
@@ -358,8 +369,10 @@ static void auftraege_stoppen(jsthread *t)
 static void austreten(jsthread *t)
 {
 	int64_t runde;
+	js_drin = NULL;
 	if (--t->heap->tiefe > 0)
 		return;
+	js_drin = t;
 	runde = jetzt_ms() + AUFTRAEGE_MS;
 	for (;;) {
 		JSContext *c2;
@@ -381,6 +394,7 @@ static void austreten(jsthread *t)
 		}
 	}
 	t->heap->ende_ms = 0;
+	js_drin = NULL;
 	layout_pruefen(t);
 }
 
@@ -724,6 +738,18 @@ static JSValue g_text_setzen(ARGS)
 		return JS_UNDEFINED;
 	}
 	e = dom_node_set_text_content(n, s);
+	/* Leerer Text heisst: kein Kind. libdom legt einen leeren Textknoten an,
+	 * den jQuery 3 dann für den ersten Inhalt hält ($('<div>') war so leer). */
+	if (e == DOM_NO_ERR && dom_string_byte_length(s) == 0) {
+		dom_node_type typ;
+		dom_node *kind = NULL, *weg = NULL;
+		if (dom_node_get_node_type(n, &typ) == DOM_NO_ERR && (typ == DOM_ELEMENT_NODE || typ == DOM_DOCUMENT_FRAGMENT_NODE) &&
+		    dom_node_get_first_child(n, &kind) == DOM_NO_ERR && kind != NULL) {
+			if (dom_node_remove_child(n, kind, &weg) == DOM_NO_ERR && weg != NULL)
+				dom_node_unref(weg);
+			dom_node_unref(kind);
+		}
+	}
 	dom_string_unref(s);
 	geaendert(thread_von(cx));
 	return e == DOM_NO_ERR ? JS_UNDEFINED : fehler(cx, "textContent", e);
@@ -2078,6 +2104,75 @@ static const char *farbe_text(css_color c, char *buf, size_t n)
 	return buf;
 }
 
+static const char *anzeige_text(uint8_t anzeige)
+{
+	switch (anzeige) {
+	case CSS_DISPLAY_INLINE: return "inline";
+	case CSS_DISPLAY_BLOCK: return "block";
+	case CSS_DISPLAY_LIST_ITEM: return "list-item";
+	case CSS_DISPLAY_RUN_IN: return "contents"; /* c/css_vorbereitung.c */
+	case CSS_DISPLAY_INLINE_BLOCK: return "inline-block";
+	case CSS_DISPLAY_TABLE: return "table";
+	case CSS_DISPLAY_INLINE_TABLE: return "inline-table";
+	case CSS_DISPLAY_TABLE_ROW_GROUP: return "table-row-group";
+	case CSS_DISPLAY_TABLE_HEADER_GROUP: return "table-header-group";
+	case CSS_DISPLAY_TABLE_FOOTER_GROUP: return "table-footer-group";
+	case CSS_DISPLAY_TABLE_ROW: return "table-row";
+	case CSS_DISPLAY_TABLE_COLUMN_GROUP: return "table-column-group";
+	case CSS_DISPLAY_TABLE_COLUMN: return "table-column";
+	case CSS_DISPLAY_TABLE_CELL: return "table-cell";
+	case CSS_DISPLAY_TABLE_CAPTION: return "table-caption";
+	case CSS_DISPLAY_NONE: return "none";
+	case CSS_DISPLAY_FLEX: return "flex";
+	case CSS_DISPLAY_INLINE_FLEX: return "inline-flex";
+	case CSS_DISPLAY_GRID: return "grid";
+	case CSS_DISPLAY_INLINE_GRID: return "inline-grid";
+	default: return "";
+	}
+}
+
+/* Ein Element ohne Box: wegen display:none, oder weil es neu ist. Nur
+ * `display`, frisch aus den Stylesheets gewählt; jQuerys show() und toggle()
+ * fragen danach. */
+extern bool ns_css_frisch; /* css_select_select.c (build.rs): nichts vom letzten Umbruch benutzen */
+static JSValue stil_ohne_box(JSContext *cx, jsthread *t, dom_node *n)
+{
+	html_content *c = t->htmlc;
+	dom_string *s = NULL;
+	css_stylesheet *eigen = NULL;
+	css_select_results *r;
+	nscss_select_ctx wahl;
+	dom_node_type typ;
+	JSValue o = JS_NULL;
+	if (n == NULL || c == NULL || c->select_ctx == NULL || !im_dokument(n) || ns_neu_layout_laeuft(c) ||
+	    dom_node_get_node_type(n, &typ) != DOM_NO_ERR || typ != DOM_ELEMENT_NODE ||
+	    dom_element_get_attribute(n, corestring_dom_style, &s) != DOM_NO_ERR)
+		return JS_NULL;
+	if (s != NULL) {
+		eigen = nscss_create_inline_style((const uint8_t *)dom_string_data(s), dom_string_byte_length(s), c->encoding,
+						  nsurl_access(c->base_url), c->quirks != DOM_DOCUMENT_QUIRKS_MODE_NONE);
+		dom_string_unref(s);
+		if (eigen == NULL)
+			return JS_NULL;
+	}
+	wahl.ctx = c->select_ctx;
+	wahl.quirks = c->quirks == DOM_DOCUMENT_QUIRKS_MODE_FULL;
+	wahl.base_url = c->base_url;
+	wahl.universal = c->universal;
+	wahl.root_style = wahl.parent_style = NULL;
+	ns_css_frisch = true;
+	r = nscss_get_style(&wahl, n, &c->media, &c->unit_len_ctx, eigen);
+	ns_css_frisch = false;
+	if (eigen != NULL)
+		css_stylesheet_destroy(eigen);
+	if (r != NULL) {
+		o = JS_NewObject(cx);
+		JS_SetPropertyStr(cx, o, "display", JS_NewString(cx, anzeige_text(css_computed_display(r->styles[CSS_PSEUDO_ELEMENT_NONE], false))));
+		css_select_results_destroy(r);
+	}
+	return o;
+}
+
 /* N.stil(knoten) → {display, visibility, position, color, backgroundColor,
  * fontSize} aus dem berechneten Stil der Box oder null */
 static JSValue g_stil(ARGS)
@@ -2094,31 +2189,9 @@ static JSValue g_stil(ARGS)
 	UNBENUTZT;
 	b = box_von(t, knoten(cx, argv[0]));
 	if (b == NULL || b->style == NULL)
-		return JS_NULL;
+		return stil_ohne_box(cx, t, knoten(cx, argv[0]));
 	st = b->style;
-	switch (css_computed_display(st, b->parent == NULL)) {
-	case CSS_DISPLAY_INLINE: anz = "inline"; break;
-	case CSS_DISPLAY_BLOCK: anz = "block"; break;
-	case CSS_DISPLAY_LIST_ITEM: anz = "list-item"; break;
-	case CSS_DISPLAY_RUN_IN: anz = "run-in"; break;
-	case CSS_DISPLAY_INLINE_BLOCK: anz = "inline-block"; break;
-	case CSS_DISPLAY_TABLE: anz = "table"; break;
-	case CSS_DISPLAY_INLINE_TABLE: anz = "inline-table"; break;
-	case CSS_DISPLAY_TABLE_ROW_GROUP: anz = "table-row-group"; break;
-	case CSS_DISPLAY_TABLE_HEADER_GROUP: anz = "table-header-group"; break;
-	case CSS_DISPLAY_TABLE_FOOTER_GROUP: anz = "table-footer-group"; break;
-	case CSS_DISPLAY_TABLE_ROW: anz = "table-row"; break;
-	case CSS_DISPLAY_TABLE_COLUMN_GROUP: anz = "table-column-group"; break;
-	case CSS_DISPLAY_TABLE_COLUMN: anz = "table-column"; break;
-	case CSS_DISPLAY_TABLE_CELL: anz = "table-cell"; break;
-	case CSS_DISPLAY_TABLE_CAPTION: anz = "table-caption"; break;
-	case CSS_DISPLAY_NONE: anz = "none"; break;
-	case CSS_DISPLAY_FLEX: anz = "flex"; break;
-	case CSS_DISPLAY_INLINE_FLEX: anz = "inline-flex"; break;
-	case CSS_DISPLAY_GRID: anz = "grid"; break;
-	case CSS_DISPLAY_INLINE_GRID: anz = "inline-grid"; break;
-	default: break;
-	}
+	anz = anzeige_text(css_computed_display(st, b->parent == NULL));
 	switch (css_computed_visibility(st)) {
 	case CSS_VISIBILITY_VISIBLE: sicht = "visible"; break;
 	case CSS_VISIBILITY_HIDDEN: sicht = "hidden"; break;
@@ -2690,7 +2763,23 @@ static JSValue g_aenderungen(ARGS)
 	return JS_NewInt32(cx, (int32_t)thread_von(cx)->aenderungen);
 }
 
+static char *auspacken(const unsigned char *z, size_t zn, uLongf laenge);
+
+/* N.nachschub(): js/nachschub.js übersetzen; Wert ist dessen Funktion */
+static JSValue g_nachschub(ARGS)
+{
+	char *s = auspacken(ns_nachschub_z, sizeof ns_nachschub_z, NS_NACHSCHUB_LAENGE);
+	JSValue r;
+	(void)this_val; (void)argc; (void)argv;
+	ns_js_ohne_text = true;
+	r = s != NULL ? JS_Eval(cx, s, NS_NACHSCHUB_LAENGE, "nachschub.js", JS_EVAL_TYPE_GLOBAL) : JS_ThrowOutOfMemory(cx);
+	ns_js_ohne_text = false;
+	free(s);
+	return r;
+}
+
 static const JSCFunctionListEntry grundfunktionen[] = {
+	JS_CFUNC_DEF("nachschub", 0, g_nachschub),
 	JS_CFUNC_DEF("typ", 1, g_typ),
 	JS_CFUNC_DEF("name", 1, g_name),
 	JS_CFUNC_DEF("wert", 1, g_wert),
@@ -2781,8 +2870,13 @@ void js_finalise(void)
 #ifndef NS_JS_GRUND
 #define NS_JS_GRUND (2u * 1024u * 1024u)
 #endif
-size_t ns_programm_frei(void);
 static size_t js_reserve = NS_JS_RESERVE;
+/* Beim Übersetzen darf es tiefer gehen: Das meiste davon ist gleich wieder
+ * frei. Bleibt danach zu wenig, scheitert die nächste Belegung. */
+#ifndef NS_JS_RESERVE_LESEN
+#define NS_JS_RESERVE_LESEN (1280u * 1024u)
+#endif
+static bool js_liest;
 
 /* Tests (32 Bit, Programm im Kern): Reserve setzen */
 void ns_js_reserve_setzen(size_t r)
@@ -2795,6 +2889,7 @@ void ns_js_reserve_setzen(size_t r)
 static bool js_platz(const size_t *z, size_t n)
 {
 	size_t frei;
+	const size_t soll = (js_liest && js_reserve > NS_JS_RESERVE_LESEN ? NS_JS_RESERVE_LESEN : js_reserve) + n + KOPF;
 	if (z != NULL && (n > NS_JS_SPEICHER || *z > NS_JS_SPEICHER - n))
 		return false;
 	if (js_reserve == 0)
@@ -2802,7 +2897,7 @@ static bool js_platz(const size_t *z, size_t n)
 	if (z != NULL && *z <= NS_JS_GRUND && n <= NS_JS_GRUND - *z)
 		return true;
 	frei = ns_programm_frei();
-	return frei >= js_reserve && frei - js_reserve >= n + KOPF;
+	return frei >= soll || (js_drin != NULL && js_drin->htmlc != NULL && ns_texte_weg(js_drin->htmlc, soll, js_text));
 }
 
 static void *js_m(void *o, size_t n)
@@ -2811,7 +2906,7 @@ static void *js_m(void *o, size_t n)
 	size_t *z = o;
 	p = js_platz(z, n) ? malloc(n + KOPF) : NULL;
 	if (p == NULL) {
-		js_abgelehnt = true;
+		js_abgelehnt = ns_js_voll = true;
 		return NULL;
 	}
 	p[0] = n;
@@ -2855,7 +2950,7 @@ static void *js_r(void *o, void *p, size_t n)
 	alt = *(const size_t *)((const char *)p - KOPF);
 	q = n <= alt || js_platz(o, n - alt) ? realloc((char *)p - KOPF, n + KOPF) : NULL;
 	if (q == NULL) {
-		js_abgelehnt = true;
+		js_abgelehnt = ns_js_voll = true;
 		return NULL;
 	}
 	q[0] = n;
@@ -2938,15 +3033,15 @@ void js_destroyheap(jsheap *heap)
 		heap->weg = true;
 }
 
-/* Z74: js/vorspann.js liegt komprimiert im Abbild. Ausgepackt mit Nullbyte
+/* Z74: js/vorspann.js und js/nachschub.js liegen komprimiert im Abbild. Ausgepackt mit Nullbyte
  * (das verlangt QuickJS); NULL = kein Speicher. */
-static char *vorspann_laden(void)
+static char *auspacken(const unsigned char *z, size_t zn, uLongf laenge)
 {
-	uLongf n = NS_VORSPANN_LAENGE;
-	char *s = malloc(NS_VORSPANN_LAENGE + 1);
+	uLongf n = laenge;
+	char *s = malloc(laenge + 1);
 	if (s == NULL)
 		return NULL;
-	if (uncompress((Bytef *)s, &n, ns_vorspann_z, sizeof ns_vorspann_z) != Z_OK || n != NS_VORSPANN_LAENGE) {
+	if (uncompress((Bytef *)s, &n, z, zn) != Z_OK || n != laenge) {
 		free(s);
 		return NULL;
 	}
@@ -2992,8 +3087,10 @@ nserror js_newthread(jsheap *heap, void *win_priv, void *doc_priv, jsthread **th
 	if (vt != NULL && vt[0] != '\0')
 		r = JS_Eval(t->cx, vorspann_test, sizeof(vorspann_test) - 1, "vorspann.js", JS_EVAL_TYPE_GLOBAL);
 	else {
-		char *v = vorspann_laden();
+		char *v = auspacken(ns_vorspann_z, sizeof ns_vorspann_z, NS_VORSPANN_LAENGE);
+		ns_js_ohne_text = true;
 		r = v != NULL ? JS_Eval(t->cx, v, NS_VORSPANN_LAENGE, "vorspann.js", JS_EVAL_TYPE_GLOBAL) : JS_ThrowOutOfMemory(t->cx);
+		ns_js_ohne_text = false;
 		free(v);
 	}
 	ok = !JS_IsException(r);
@@ -3070,19 +3167,39 @@ void js_destroythread(jsthread *thread)
 		heap_freigeben(h);
 }
 
+/* QuickJS hebt zu jeder Funktion ihren Quelltext auf, für `toString()`. In
+ * gebündelten Skripten liegen sechs, acht Funktionen ineinander, jede mit dem
+ * Text aller inneren: ein Vielfaches des Skripts, das kaum eine Seite je liest.
+ * Aufgehoben wird er nur, wo Bibliotheken Parameter oder Aufrufe herauslesen
+ * (AngularJS, RequireJS, Prototype). */
+static bool text_noetig(const char *s)
+{
+	static const char *const w[] = { "angular.module(", "define(function", "requirejs", "$super", ".toString().match(" };
+	unsigned i;
+	for (i = 0; i < sizeof(w) / sizeof(w[0]); i++)
+		if (strstr(s, w[i]) != NULL)
+			return true;
+	return false;
+}
+
 bool js_exec(jsthread *thread, const uint8_t *txt, size_t txtlen, const char *name)
 {
-	char *quelle;
+	/* QuickJS verlangt ein Nullbyte hinter dem Quelltext. Bei Dateien steht es
+	 * dort (llcache.c-Kopie), bei Skripten in der Seite auch (dom_string). */
+	const char *quelle = (const char *)txt;
+	char *kopie = NULL;
 	JSValue r;
-	if (thread == NULL || thread->geschlossen)
+	if (thread == NULL || thread->geschlossen || txt == NULL)
 		return false;
-	/* QuickJS verlangt ein Nullbyte hinter dem Quelltext */
-	quelle = malloc(txtlen + 1);
-	if (quelle == NULL)
-		return false;
-	memcpy(quelle, txt, txtlen);
-	quelle[txtlen] = '\0';
+	if (quelle[txtlen] != '\0') {
+		quelle = kopie = malloc(txtlen + 1);
+		if (kopie == NULL)
+			return false;
+		memcpy(kopie, txt, txtlen);
+		kopie[txtlen] = '\0';
+	}
 	eintreten(thread);
+	js_text = txt;
 #ifdef ESP_PLATFORM
 	int64_t beginn = esp_timer_get_time();
 #endif
@@ -3090,7 +3207,13 @@ bool js_exec(jsthread *thread, const uint8_t *txt, size_t txtlen, const char *na
 		/* Q3: Adresse des laufenden Skripts für document.currentScript */
 		JSValue g = JS_GetGlobalObject(thread->cx);
 		JS_SetPropertyStr(thread->cx, g, "__ns_skript", name ? JS_NewString(thread->cx, name) : JS_UNDEFINED);
-		r = JS_Eval(thread->cx, quelle, txtlen, name ? name : "<skript>", JS_EVAL_TYPE_GLOBAL);
+		ns_js_ohne_text = !text_noetig(quelle);
+		js_liest = true;
+		r = JS_Eval(thread->cx, quelle, txtlen, name ? name : "<skript>", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+		js_liest = ns_js_ohne_text = false;
+		js_text = NULL;
+		if (!JS_IsException(r))
+			r = JS_EvalFunction(thread->cx, r);
 		JS_SetPropertyStr(thread->cx, g, "__ns_skript", JS_UNDEFINED);
 		JS_FreeValue(thread->cx, g);
 	}
@@ -3098,12 +3221,27 @@ bool js_exec(jsthread *thread, const uint8_t *txt, size_t txtlen, const char *na
 	ESP_LOGI("ns_js", "Skript %u Byte, %lld ms: %.80s", (unsigned)txtlen, (long long)((esp_timer_get_time() - beginn) / 1000),
 		 name ? name : "<skript>");
 #endif
-	free(quelle);
+	free(kopie);
 	if (JS_IsException(r))
 		ausnahme_melden(thread->cx);
 	JS_FreeValue(thread->cx, r);
 	austreten(thread);
 	return true;
+}
+
+/* html.c-Kopie: NetSurf baut jetzt den Box-Baum aus dem DOM, bis hier ist
+ * alles enthalten. „load“ folgt erst nach dem ersten Layout (K260): Vorher
+ * waren alle Masse 0, und Bildwechsler oder gleich hohe Spalten machten sich
+ * unsichtbar. */
+void ns_js_vor_layout(jsthread *thread);
+void ns_js_vor_layout(jsthread *thread)
+{
+	unsigned ladend;
+	if (thread == NULL || thread->geschlossen || thread->htmlc == NULL)
+		return;
+	thread->geladen = true;
+	thread->stand = thread->aenderungen;
+	ns_stylesheets_zaehlen(thread->htmlc, &thread->css_fertig, &ladend);
 }
 
 bool js_fire_event(jsthread *thread, const char *type, struct dom_document *doc, struct dom_node *target)
@@ -3118,14 +3256,6 @@ bool js_fire_event(jsthread *thread, const char *type, struct dom_document *doc,
 	JS_FreeValue(thread->cx, rufen(thread, "__ns_fenster_ereignis", 2, a));
 	JS_FreeValue(thread->cx, a[0]);
 	JS_FreeValue(thread->cx, a[1]);
-	if (strcmp(type, "load") == 0 && thread->htmlc != NULL) {
-		/* NetSurf baut direkt danach den Box-Baum aus dem DOM (html.c,
-		 * html_begin_conversion): bis hier ist alles enthalten */
-		unsigned ladend;
-		thread->geladen = true;
-		thread->stand = thread->aenderungen;
-		ns_stylesheets_zaehlen(thread->htmlc, &thread->css_fertig, &ladend);
-	}
 	austreten(thread);
 	return true;
 }

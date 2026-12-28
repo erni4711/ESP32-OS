@@ -5,8 +5,10 @@ kann.
 Der PC-Transport schickt mit NS_PROXY=127.0.0.1:<port> jede http- und
 https-Anfrage als „GET <ganze Adresse> HTTP/1.0“ hierher. Der Proxy holt die
 Seite mit Python (TLS mit Zertifikatsprüfung), folgt keinen Weiterleitungen
-(das macht NetSurf selbst), verlangt unkomprimierte Antworten und gibt
-Status, Kopfzeilen und Inhalt zurück.
+(das macht NetSurf selbst), verlangt wie das Gerät gzip (manche Server
+antworten sonst mit 406) und gibt den Inhalt entpackt zurück, dazu Status,
+Kopfzeilen. Mit SSL_CERT_FILE=<cacrt_all.pem von ESP-IDF> gelten dieselben
+Stammzertifikate wie auf dem Gerät.
 
 Mit --ablage ORDNER werden Antworten gespeichert und beim nächsten Mal von
 dort geliefert (gleiche Seite, gleiche Bytes – wiederholbar); mit
@@ -80,7 +82,7 @@ class Proxy(http.server.BaseHTTPRequestHandler):
             self.antworten(504, [("Content-Type", "text/plain")], b"Proxy: nicht in der Ablage")
             return
         kopf = {k: v for k, v in self.headers.items() if k.lower() not in WEG}
-        kopf["Accept-Encoding"] = "identity"
+        kopf["Accept-Encoding"] = "gzip"
         anfrage = urllib.request.Request(url, data=koerper if methode == "POST" else None, headers=kopf, method=methode)
         try:
             with OEFFNER.open(anfrage, timeout=30) as r:
@@ -91,10 +93,10 @@ class Proxy(http.server.BaseHTTPRequestHandler):
             self.log_message("%s %s → Fehler %s", methode, url[:100], e)
             self.antworten(502, [("Content-Type", "text/plain")], f"Proxy: {e}".encode())
             return
-        # manche Server packen trotz „identity“
         if any(k.lower() == "content-encoding" and v.lower() == "gzip" for k, v in rkopf):
             inhalt = gzip.decompress(inhalt)
-        if datei:
+        # Weiterleitungen nicht: Welche kommt, hängt oft am Cookie (tagesanzeiger.ch)
+        if datei and not 300 <= status < 400:
             with open(datei + ".json", "w", encoding="utf-8") as f:
                 json.dump({"url": url, "status": status, "kopf": rkopf}, f)
             with open(datei + ".bin", "wb") as f:

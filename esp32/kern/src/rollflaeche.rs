@@ -26,6 +26,11 @@
 //!   gibt den Ring frei. So stimmt jeder Punkt mit einem frisch gezeichneten
 //!   Fenster überein, und bis dahin geht jeder neue Wisch sofort weiter.
 //! * Ohne Platz für den Ring rollt alles wie früher (`sys::rollen`).
+//! * Liegt kein Finger auf und zeichnet das Programm gerade nichts, entsteht
+//!   der Ring schon vorher, so gross, wie der Speicher es hergibt
+//!   ([`Welt::rolle_vorbereiten`]): Dann steht alles schon da, wenn der Finger
+//!   kommt, und nichts erscheint erst beim Rollen. Er weicht, sobald jemand
+//!   den Platz braucht ([`bereite_weg`]).
 //!
 //! Sperren: Der Zustand steht in der Fensterwelt, der Compositor liest ihn
 //! und den Ring unter ihrer Sperre. Das Programm schreibt in den Ring ohne sie,
@@ -51,6 +56,12 @@ pub(crate) type Kasten = (i32, i32, i32, i32);
 
 /// Nie einen Ring anlegen (Tests und Messung: der alte Weg).
 pub static AUS: AtomicBool = AtomicBool::new(false);
+/// Keinen auf Vorrat anlegen (Tests und Messung: wie es vorher war).
+pub static BEREIT_AUS: AtomicBool = AtomicBool::new(false);
+
+/// Messung: Bilder, in denen der Inhalt rollte, und die davon, in denen eine
+/// Reihe noch nicht gezeichnet war (dort stand nur Grund).
+pub static GEROLLT: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
 /// Messung: wie lange der letzte Ring auf sich warten liess (µs): vom
 /// Aufsetzen bis zum Auftrag, dann Platz, Grund, Inhalt.
@@ -318,8 +329,11 @@ pub fn rollt() -> bool {
 /// da). true: Die Rollfläche holt sie neu; false: selbst zeichnen.
 pub fn erneuern(nr: u32, von: i32, bis: i32) -> bool {
     crate::sys::mit_eigenem(|w, s| {
-        let r = w.rolle.as_mut().filter(|r| r.slot == s && r.sicht.nr == nr && r.zeigt() && !r.ruht())?;
+        let r = w.rolle.as_mut().filter(|r| r.slot == s && r.sicht.nr == nr)?;
         r.veraltet(von, bis);
+        if !r.zeigt() || r.ruht() {
+            return None;
+        }
         w.rolle_wecken();
         Some(())
     })
@@ -347,7 +361,7 @@ pub fn inhalt_setzen(nr: u32, inhalt: i32) {
 /// [`auftrag`].
 pub fn gefasst(nr: u32) -> Option<(u32, (i32, i32))> {
     crate::sys::mit_eigenem(|w, s| {
-        let r = w.rolle.as_ref().filter(|r| r.slot == s && r.sicht.nr == nr && r.ring.is_none() && !r.klassisch)?;
+        let r = w.rolle.as_ref().filter(|r| r.slot == s && r.sicht.nr == nr && r.ring.is_none() && !r.klassisch && !r.bereit)?;
         Some((FINGER.load(Relaxed), (r.bei.0 - r.fenster.0 - r.masse.ursprung.0, r.bei.1 - r.fenster.1 - r.masse.ursprung.1)))
     })
 }
@@ -383,7 +397,7 @@ pub fn abgeben() -> bool {
     });
     crate::sys::mit_eigenem(|w, s| {
         w.rolle_wecken();
-        w.slots[s].as_ref().map(|f| f.redraw || !f.tasten.is_empty() || !f.gedrueckte_knoepfe.is_empty() || f.maus_ereignisse & 0x7_0700 != 0)
+        w.slots[s].as_ref().map(|f| f.redraw || !f.tasten.is_empty() || !f.gedrueckte_knoepfe.is_empty() || f.maus_neu & 0x7_0700 != 0)
     })
     .unwrap_or(false)
 }
@@ -443,6 +457,47 @@ pub fn auftrag(nr: u32) -> Auftrag {
     })
 }
 
+/// Speicher wird gebraucht: hergeben, was nur bereitliegt.
+pub(crate) fn bereite_weg() -> bool {
+    kern_abschnitt(|| {
+        let Some(r) = fenster::mit_welt(|w| w.rolle.take_if(|r| r.bereit)) else { return false };
+        let (ring, tid) = (r.ring.clone(), r.tid);
+        drop(r);
+        // (zeichnet sein Programm gerade einen Streifen, hält der den Ring noch)
+        let andere = eigene_tid() != Some(tid);
+        if let Some(ring) = ring {
+            for _ in 0..20 {
+                if !andere || Arc::strong_count(&ring) == 1 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        true
+    })
+}
+
+/// Fehlt der Seite vorne noch etwas, das gleich vorbereitet wird? Bis dahin
+/// soll niemand den Platz dafür nehmen (das Bild des Startmenüs entstand am
+/// 27.12. zugleich mit einer eben geöffneten Seite, die danach ruckelte).
+pub fn steht_an() -> bool {
+    fenster::mit_welt(|w| {
+        let Some((s, fz)) = w.aktiv().and_then(|s| Some((s, w.slots[s].as_ref()?))) else { return false };
+        let rollt = fz.maske & 32 != 0 && fz.sichten.iter().any(|g| g.sicht.inhalt > g.sicht.l.3 && bereit_geht(&g.sicht));
+        rollt && fz.bereit_umsonst < BEREIT_UMSONST && w.rolle.as_ref().is_none_or(|r| r.slot == s && r.bereit && (r.ring.is_none() || r.naechster().is_some()))
+    })
+}
+
+/// Was bereitliegt (Tests): Einheiten im Ring, und wie viele davon schon
+/// gezeichnet sind.
+pub fn bereit() -> Option<(i32, i32)> {
+    fenster::mit_welt(|w| {
+        let r = w.rolle.as_deref().filter(|r| r.bereit && r.ring.is_some())?;
+        let (von, bis) = r.ganze();
+        Some((r.frisch.len() as i32, (von..bis).filter(|u| r.frisch[u.rem_euclid(r.frisch.len() as i32) as usize]).count() as i32))
+    })
+}
+
 /// Wie der Inhalt gerade steht (Tests, Messung).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stand {
@@ -461,7 +516,7 @@ pub struct Stand {
 pub fn stand() -> Option<Stand> {
     kern_abschnitt(|| {
         fenster::mit_welt(|w| {
-            let r = w.rolle.as_deref()?;
+            let r = w.rolle.as_deref().filter(|r| !r.bereit)?;
             let k = r.frisch.len() as i32;
             let (lo, hi) = r.masse.sichtbar(r.a.d);
             let (von, bis) = r.ganze();
@@ -516,6 +571,13 @@ const IM_POOL_GRUND: usize = 96 * 1024;
 /// So viel behält ein Programm, das den Ring oder seinen Grund selbst hält.
 const IM_PROGRAMM_REST: usize = 2 * 1024 * 1024;
 
+/// So viel bleibt im Pool neben einem Ring, der nur bereitliegt.
+const BEREIT_REST: usize = 2 * 1024 * 1024;
+
+/// Bei dieser Berührung ([`fenster::BERUEHRT`]) räumte zuletzt
+/// [`Feld::mit_raeumen`].
+static GERAEUMT: AtomicU32 = AtomicU32::new(u32::MAX);
+
 /// Punkte je Zugriff auf den Speicher
 const ZUG: usize = 64;
 
@@ -531,6 +593,30 @@ impl Feld {
         crate::sys::system_platz_fuer(n, n + 700 * 1024).then(|| Platz::im_system(n / 2))?
     }
 
+    /// Platz für etwas, das nur bereitliegt, wenn im Pool daneben noch `rest`
+    /// Byte am Stück bleiben.
+    fn platz_bereit(b: usize, h: usize, rest: usize) -> Option<Platz> {
+        Feld::platz(b, h).or_else(|| Platz::im_pool(Feld::bytes(b, h) / 2, rest))
+    }
+
+    /// Was das Fenster vorn bereitlegt, geht vor: Findet `holen` keinen Platz,
+    /// weichen nacheinander die fertig gezeichnete Bildschirmtastatur,
+    /// Übersicht und Startmenü, wie sonst erst unter dem Finger. Sie zeichnen
+    /// sich in Ruhe wieder, wenn daneben noch Platz ist. Vorher zerteilten sie
+    /// am Waveshare den Pool (3,1 MB frei, am Stück 1,3), und beim ersten Wisch
+    /// durch die Einstellungen lud die Seite sichtbar nach (27.12.).
+    fn mit_raeumen<T>(mut holen: impl FnMut() -> Option<T>) -> Option<T> {
+        let mut da = holen();
+        // (zwischen zwei Berührungen nur einmal, sonst ginge es hin und her)
+        let jetzt = fenster::BERUEHRT.load(Relaxed);
+        if da.is_none() && GERAEUMT.swap(jetzt, Relaxed) != jetzt {
+            while da.is_none() && (crate::ablegen::bereite_weg() || crate::glas::merkbild_weg()) {
+                da = holen();
+            }
+        }
+        da
+    }
+
     /// Platz nur, solange es rollt: im System, im Programm (dem dann noch
     /// `rest` Byte bleiben) oder im Pool. Was bloss bereitliegt, weicht dafür.
     pub(crate) fn platz_kurz(b: usize, h: usize, rest: Option<usize>) -> Option<Platz> {
@@ -541,7 +627,7 @@ impl Feld {
             if px.is_some() {
                 return px;
             }
-            if crate::ablegen::bereite_weg() {
+            if bereite_weg() || crate::ablegen::bereite_weg() {
                 continue;
             }
             if rest.is_none() {
@@ -613,7 +699,7 @@ impl Grund {
     /// anders ausgerichtet: Die Stücke beginnen an den Spalten des Fensters,
     /// und versetzt holt es die DMA langsamer (am Waveshare 1 bis 2 ms je
     /// Bild). Es wird darum abgeschrieben, das dauert ein Bild lang.
-    fn ausrechnen(self, (x, y, w, h): Kasten, gerade: i32) -> Grund {
+    fn ausrechnen(self, (x, y, w, h): Kasten, gerade: i32, bereit: bool) -> Grund {
         let fertig = match &self {
             Grund::Farbe(_) => true,
             Grund::Feld { f, x: fx, .. } => f.gerade(gerade - fx),
@@ -624,7 +710,11 @@ impl Grund {
         }
         let (b, hoch) = (w as usize, h as usize);
         let n = Feld::bytes(b, hoch) / 2;
-        let px = Feld::platz_kurz(b, hoch, None).or_else(|| Platz::im_programm(n, IM_PROGRAMM_REST)).or_else(|| Platz::im_pool(n, IM_POOL_GRUND));
+        let px = if bereit {
+            Feld::mit_raeumen(|| Feld::platz_bereit(b, hoch, IM_POOL_NOT))
+        } else {
+            Feld::platz_kurz(b, hoch, None).or_else(|| Platz::im_programm(n, IM_PROGRAMM_REST)).or_else(|| Platz::im_pool(n, IM_POOL_GRUND))
+        };
         let Some(px) = px else {
             crate::sys::debug_text(&format!("Rollen ohne Grund: {} KB fehlen", 2 * n / 1024));
             return self;
@@ -785,15 +875,27 @@ pub(crate) struct Ring {
 unsafe impl Sync for Ring {}
 
 impl Ring {
-    fn neu(b: usize, k: i32, grund: Grund) -> Option<Ring> {
+    /// Platz für einen Ring mit `k` Reihen. Ein grosses Programm hat fast allen
+    /// Speicher selbst; der Ring steht nur, solange es rollt. Sonst im Pool: Der
+    /// Heap des Systems behält 700 KB und seine Reserve, und dann rollte ein
+    /// mittleres Programm (Nachrichten) ohne Ring, 17 von 18 Berührungen kamen
+    /// am Board zu spät an.
+    fn platz(b: usize, k: i32) -> Option<Platz> {
+        Feld::platz_kurz(b, k as usize + Ring::doppelt(k), Some(IM_PROGRAMM_REST))
+    }
+
+    /// … für einen, der bereitliegt: Reihen und Platz.
+    fn platz_bereit(m: &Masse) -> Option<(i32, Platz)> {
+        let holen = |k: i32, rest| Some((k * m.e, Feld::platz_bereit(m.b, (k * m.e) as usize + Ring::doppelt(k * m.e), rest)?));
+        let ganz = m.ringhoehen_bereit().next()?;
+        // (reicht es auch dann nicht für den ganzen Inhalt: für weniger)
+        let da = Feld::mit_raeumen(|| holen(ganz, BEREIT_REST)).or_else(|| m.ringhoehen_bereit().find_map(|k| holen(k, BEREIT_REST)));
+        da.or_else(|| holen(m.ringhoehen_bereit().last()?, IM_POOL_NOT))
+    }
+
+    fn neu(b: usize, k: i32, grund: Grund, px: Platz) -> Option<Ring> {
         let doppelt = Ring::doppelt(k);
-        // (ein grosses Programm hat fast allen Speicher selbst; der Ring steht
-        // nur, solange es rollt)
-        let (h, rest) = (k as usize + doppelt, IM_PROGRAMM_REST);
-        // Sonst im Pool: Der Heap des Systems behält 700 KB und seine
-        // Reserve, und dann rollte ein mittleres Programm (Nachrichten) ohne
-        // Ring, 17 von 18 Berührungen kamen am Board zu spät an.
-        let px = Feld::neu(Feld::platz_kurz(b, h, Some(rest))?, b, h, 0);
+        let px = Feld::neu(px, b, k as usize + doppelt, 0);
         let mut art = Vec::new();
         let m = b.div_ceil(BLOCK) * k as usize;
         art.try_reserve_exact(m).ok()?;
@@ -1132,6 +1234,9 @@ const RESERVE: i32 = 48;
 const RESERVE_MIN: i32 = 28;
 /// Höchstens so viele Punkte im Ring (knapp 2 MB).
 const RING_PUNKTE: usize = 1_000_000;
+/// … und in einem, der bereitliegt (knapp 5 MB: am Waveshare eine Seite der
+/// Einstellungen von gut 900 Punkten Höhe, meist also die ganze).
+const BEREIT_PUNKTE: usize = 2_500_000;
 
 impl Masse {
     /// Die Sicht im Fenster, Gerätepunkte.
@@ -1228,6 +1333,15 @@ impl Masse {
         let hoechstens = (RING_PUNKTE / self.b.max(1)) as i32 / self.e;
         let k = (sicht + RESERVE).min(hoechstens);
         (k >= sicht + RESERVE_MIN).then_some(k)
+    }
+
+    /// Dasselbe für einen, der bereitliegt: der ganze Inhalt, wenn es geht,
+    /// sonst weniger; der Reihe nach zu versuchen.
+    fn ringhoehen_bereit(&self) -> impl Iterator<Item = i32> {
+        let klein = self.ringhoehe();
+        let hoechstens = (BEREIT_PUNKTE / self.b.max(1)) as i32 / self.e;
+        let gross = self.n.min(hoechstens);
+        [gross, gross * 2 / 3, gross / 2].into_iter().filter(move |&k| klein.is_some_and(|klein| k > klein)).chain(klein)
     }
 
     /// Logische Lage zum Versatz `d`.
@@ -1330,6 +1444,8 @@ pub(crate) struct Plan {
     /// Grund des Fensters im Stil „KolibriOS“ und Farbwelt
     farben: (Option<u32>, Farbwelt),
     oben: i32,
+    /// Es liegt kein Finger auf.
+    bereit: bool,
 }
 
 enum Ziel {
@@ -1399,16 +1515,21 @@ impl Plan {
     /// Ring anlegen und mit dem füllen, was das Fenster zeigt.
     fn bauen(&self, grund: Grund) -> Option<Ring> {
         let m = &self.masse;
-        let k = m.ringhoehe()? * m.e;
         let t0 = us();
-        crate::vorrat::weg();
         if AUS.load(Relaxed) {
             return None;
         }
-        let mut ring = Ring::neu(m.b, k, grund)?;
+        let (k, px) = if self.bereit {
+            Ring::platz_bereit(m)?
+        } else {
+            let k = m.ringhoehe()? * m.e;
+            crate::vorrat::weg();
+            (k, Ring::platz(m.b, k)?)
+        };
+        let mut ring = Ring::neu(m.b, k, grund, px)?;
         let t1 = us();
         let f = m.m.clip(self.flaeche());
-        ring.grund = ring.grund.ausrechnen((f.x0, f.y0, f.x1 - f.x0, f.y1 - f.y0), m.x);
+        ring.grund = ring.grund.ausrechnen((f.x0, f.y0, f.x1 - f.x0, f.y1 - f.y0), m.x, self.bereit);
         ring.daneben = self.sicht.deckend.map(|_| self.fenstergrund());
         let t2 = us();
         let d = m.m.kante(self.oben);
@@ -1641,6 +1762,18 @@ impl Streifenarbeit {
 /// Länger wartet die Ruhelage nicht auf ihr Programm.
 const GEDULD_NS: u64 = 3_000_000_000;
 
+/// So lange muss ein Programm nichts gezeichnet haben, bis es für den nächsten
+/// Wisch vorarbeitet: Dann steht seine Seite, und nichts blendet mehr ein.
+const STILL_NS: u64 = 250_000_000;
+/// So oft darf das umsonst gewesen sein, bis wieder ein Finger kommt.
+const BEREIT_UMSONST: u8 = 3;
+
+/// Lohnt sich für diese Sicht ein Ring auf Vorrat? (Eine Webseite rollt über
+/// ihr eigenes Bild und ändert sich, solange sie lädt.)
+fn bereit_geht(s: &Sicht) -> bool {
+    s.deckend.is_none() && !BEREIT_AUS.load(Relaxed)
+}
+
 static NUMMER: AtomicU32 = AtomicU32::new(1);
 /// So viele Streifen haben Programme gezeichnet (Tests, Messung).
 pub static STREIFEN_ZAHL: AtomicU32 = AtomicU32::new(0);
@@ -1689,6 +1822,11 @@ pub(crate) struct Rolle {
     a: Achse,
     /// Hat sich je bewegt: Der Ring zeigt anderes als das Fensterbild.
     bewegt: bool,
+    /// Es liegt kein Finger auf, und bewegt hat sich nichts: Der Ring füllt
+    /// sich nur schon einmal ([`Welt::rolle_vorbereiten`]).
+    bereit: bool,
+    /// Er entstand erst unter dem Finger, also klein.
+    klein: bool,
     /// Versätze (kleinster, grösster) seit dem letzten Bild der Anzeige;
     /// None: Darin war der Ring noch nicht.
     seit: Option<(i32, i32)>,
@@ -1758,6 +1896,8 @@ impl Rolle {
             oben: g.oben,
             a: masse.achse(d),
             bewegt: false,
+            bereit: false,
+            klein: true,
             seit: None,
             gerollt: false,
             bild_neu: false,
@@ -1794,6 +1934,24 @@ impl Rolle {
         fz.fenster.as_ref().filter(|f| (f.w, f.h) == (self.fenster.2, self.fenster.3) && Arc::ptr_eq(&f.buf, &self.bild))
     }
 
+    /// Von nun an liegt der Ring nur bereit; das Fensterbild zeigt den Inhalt
+    /// ab `oben` (logisch), wie er.
+    fn bereitlegen(&mut self, oben: i32) {
+        let d = self.masse.m.kante(oben).clamp(0, self.masse.max);
+        self.a = self.masse.achse(d);
+        self.a.anhalten();
+        self.a.setzen(d);
+        (self.oben, self.bewegt, self.bereit, self.stand_offen, self.bild_neu, self.gerollt) = (oben, false, true, false, false, false);
+        (self.seit, self.festsetzen, self.einsetzen, self.ruht_seit) = (None, None, 0, 0);
+        self.neue_knoepfe.clear();
+    }
+
+    /// Ein Finger setzt bei `bei` auf, was bereitliegt.
+    fn aufnehmen(&mut self, bei: (i32, i32), t: u64) {
+        self.a = self.masse.achse(self.a.d);
+        (self.bereit, self.bei, self.t) = (false, bei, t);
+    }
+
     /// Steht der Inhalt anders auf dem Schirm als im Fensterbild?
     fn zeigt(&self) -> bool {
         self.bewegt && (self.ring.is_some() || self.wandert)
@@ -1807,6 +1965,15 @@ impl Rolle {
     /// So weit ist es gewandert (Gerätepunkte).
     fn weg(&self) -> i32 {
         self.a.d - self.masse.m.kante(self.oben)
+    }
+
+    /// Steht irgendwo in der Sicht nur Grund, weil dort noch nichts
+    /// gezeichnet ist?
+    fn mit_luecke(&self) -> bool {
+        let (m, oben) = (&self.masse, self.masse.m.kante(self.oben));
+        let da = if self.ring.is_some() { self.gilt } else { (oben, oben + m.h) };
+        let (von, bis) = (self.a.d.max(0), (self.a.d + m.h).min(m.n * m.e));
+        von < bis && (von < da.0 || bis > da.1)
     }
 
     fn ruht(&self) -> bool {
@@ -1880,6 +2047,11 @@ impl Rolle {
         let (von, bis) = self.ganze();
         let reserve = k - m.h / m.e - 2;
         let (hinten, vorn) = match self.a.richtung {
+            // (weiter geht es meistens nach unten)
+            _ if self.bereit => {
+                let hinten = (reserve / 3).min(lo);
+                (hinten, reserve - hinten)
+            }
             _ if self.ruht() => (0, 0),
             0 => (reserve / 2, reserve / 2),
             _ => (reserve / 4, reserve - reserve / 4),
@@ -2503,8 +2675,10 @@ impl Welt {
     fn rolle_gemeldet(&mut self, s: usize, sicht: Sicht, oben: i32) {
         let Some(fz) = self.slots[s].as_mut() else { return };
         let neu = Gemeldet { sicht, oben, bekannt: oben, frisch: true };
+        // (12.3: neu ist nur, was davon gemalt wurde, [`Welt::rolle_beruehrt`])
+        let mut teil = false;
         match fz.sichten.iter_mut().find(|g| g.sicht.nr == sicht.nr) {
-            Some(g) => *g = neu,
+            Some(g) => teil = core::mem::replace(g, neu).frisch,
             None => fz.sichten.push(neu),
         }
         fz.lage_offen = fz.lage_offen.filter(|l| l.0 != sicht.nr);
@@ -2512,6 +2686,12 @@ impl Welt {
         if (Sicht { inhalt: 0, ..r.sicht }) != (Sicht { inhalt: 0, ..sicht }) || r.klassisch {
             self.rolle_weg();
             return;
+        }
+        if !r.bewegt && teil && r.ring.is_some() && r.oben == oben {
+            return r.hoehe(sicht.inhalt);
+        }
+        if r.bereit {
+            return self.rolle_weg();
         }
         // Gezeichnet ist nun das Fenster, nicht der Ring: Was darin steht,
         // holt sich der Ring neu, solange er noch rollt
@@ -2553,6 +2733,10 @@ impl Welt {
         self.schau_zeichnen_beginnt(s);
         if let Some(fz) = self.slots[s].as_mut() {
             fz.sichten.iter_mut().for_each(|g| g.frisch = false);
+            // (wer immer wieder alles neu zeichnet, braucht nichts Bereites)
+            if self.rolle.take_if(|r| r.slot == s && r.bereit).is_some() {
+                fz.bereit_umsonst = fz.bereit_umsonst.saturating_add(1);
+            }
         }
     }
 
@@ -2560,6 +2744,7 @@ impl Welt {
     pub(crate) fn rolle_zeichnen_fertig(&mut self, s: usize, ganz: bool) {
         self.schau_zeichnen_fertig(s, ganz);
         let Some(fz) = self.slots[s].as_mut() else { return };
+        fz.still_ab = crate::zeit::nanos();
         if ganz && fz.sichten.iter().any(|g| !g.frisch) {
             fz.sichten.retain(|g| g.frisch);
             self.ecken_neu(s);
@@ -2576,7 +2761,10 @@ impl Welt {
 
     /// Das Programm in Slot `s` hat selbst in sein Fenster gezeichnet.
     pub(crate) fn rolle_beruehrt(&mut self, s: usize, b: &[Clip]) {
-        let Some(r) = self.rolle.as_mut().filter(|r| r.slot == s && r.zeigt()) else { return };
+        if let Some(fz) = self.slots[s].as_mut().filter(|_| b.iter().any(|b| !b.leer())) {
+            fz.still_ab = crate::zeit::nanos();
+        }
+        let Some(r) = self.rolle.as_mut().filter(|r| r.slot == s && (r.zeigt() || r.ring.is_some())) else { return };
         let sicht = kasten_clip(r.masse.l);
         let oben = r.oben - sicht.y0;
         for b in b.iter().map(|b| b.schnitt(sicht)).filter(|b| !b.leer()) {
@@ -2649,7 +2837,8 @@ impl Welt {
 
     /// Programm wecken, wenn es etwas zu zeichnen gibt.
     fn rolle_wecken(&mut self) {
-        let Some(r) = &self.rolle else { return };
+        // (was nur bereitliegt, wartet, bis das Programm nichts zu tun hat)
+        let Some(r) = self.rolle.as_ref().filter(|r| !r.bereit) else { return };
         let anlegen = r.ring.is_none() && !r.klassisch;
         let etwas = anlegen || r.stand_offen && r.ruht() || r.ruht() && r.bewegt || r.naechster().is_some();
         if let Some(fz) = self.slots.get_mut(r.slot).and_then(Option::as_mut).filter(|_| etwas) {
@@ -2689,17 +2878,20 @@ impl Welt {
             fz.maus_ev = true;
             return None;
         }
+        if r.bereit && (fz.redraw || !fz.tasten.is_empty() || fz.maus_ev || crate::zeit::nanos().saturating_sub(fz.still_ab) < STILL_NS) {
+            return None;
+        }
         let (fx, fy) = (r.fenster.0, r.fenster.1);
         let Some(ring) = r.ring.clone() else {
             if r.klassisch {
                 return None;
             }
-            return Some(Schritt::Anlegen(Plan { id: r.id, masse: r.masse, sicht: r.sicht, bild: r.bild.clone(), fenster: (fx, fy), farben, oben: r.oben }));
+            return Some(Schritt::Anlegen(Plan { id: r.id, masse: r.masse, sicht: r.sicht, bild: r.bild.clone(), fenster: (fx, fy), farben, oben: r.oben, bereit: r.bereit }));
         };
         let puffer = r.puffer.take();
         let (id, masse) = (r.id, r.masse);
         let arbeit = |ziel, oben, von, bis| Box::new(Streifenarbeit { id, masse, ring, ziel, fenster: (fx, fy), farben, oben, von, bis });
-        if r.ruht() {
+        if r.ruht() && !r.bereit {
             if !r.bewegt || r.festsetzen.is_some() {
                 r.puffer = puffer;
                 return None;
@@ -2734,8 +2926,20 @@ impl Welt {
         let jetzt = self.rolle.as_ref().is_some_and(|r| r.passt(self));
         let Some(r) = self.rolle.as_mut().filter(|r| r.id == p.id && r.oben == p.oben && r.ring.is_none() && jetzt) else { return };
         let Some(ring) = ring else {
-            return self.rolle_klassisch();
+            if !p.bereit {
+                return self.rolle_klassisch();
+            }
+            if r.bereit {
+                let s = r.slot;
+                self.rolle = None;
+                if let Some(fz) = self.slots[s].as_mut() {
+                    fz.bereit_ab = crate::zeit::nanos() + 8 * STILL_NS;
+                }
+            }
+            // (inzwischen liegt ein Finger auf: noch einmal, mit allen Mitteln)
+            return self.rolle_wecken();
         };
+        r.klein = !p.bereit;
         let m = r.masse;
         let k = ring.k / m.e;
         let d = m.m.kante(p.oben);
@@ -2851,6 +3055,7 @@ impl Welt {
         let mut r = self.rolle.take()?;
         self.markiere(r.bereich());
         self.stuecke_weg(r.slot, r.masse.l);
+        let slot = r.slot;
         let l = kasten_clip(r.masse.l);
         let Some(fz) = self.slots.get_mut(r.slot).and_then(Option::as_mut) else { return Some(r) };
         if let Some(g) = fz.sichten.iter_mut().find(|g| g.sicht.nr == r.sicht.nr) {
@@ -2859,6 +3064,15 @@ impl Welt {
         if let Some(f) = &mut fz.fenster {
             f.knoepfe.retain(|k| k.system || !(l.x0..l.x1).contains(&(k.x + k.w / 2)) || !(l.y0..l.y1).contains(&(k.y + k.h / 2)));
             r.neue_knoepfe.drain(..).for_each(|k| f.knopf_eintragen(k));
+        }
+        // Der Ring bleibt für das nächste Mal liegen
+        if bereit_geht(&r.sicht) && r.passt(self) && !r.versetzt() {
+            r.bereitlegen(a.oben);
+            self.rolle = Some(r);
+            if let Some(fz) = self.slots[slot].as_mut() {
+                fz.still_ab = crate::zeit::nanos();
+            }
+            return None;
         }
         Some(r)
     }
@@ -2876,6 +3090,48 @@ impl Welt {
         let zeile = |g: &&Gemeldet| (g.sicht.l.1..g.sicht.l.1 + g.sicht.l.3).contains(&py);
         let v = &fz.sichten;
         v.iter().find(|g| spalte(g) && zeile(g)).or_else(|| v.iter().find(|g| spalte(g) && g.sicht.nr != 0)).or_else(|| v.iter().find(|g| g.sicht.nr == 0)).copied()
+    }
+
+    /// Das Programm in Slot `s` wartet gerade und hat nichts zu tun: Kann es
+    /// schon zeichnen, was ein Finger gleich braucht? true: Ja, es bekommt dafür
+    /// ein Ereignis 6.
+    pub(crate) fn rolle_vorbereiten(&mut self, s: usize) -> bool {
+        let jetzt = crate::zeit::nanos();
+        let Some(fz) = self.slots[s].as_ref() else { return false };
+        let still = !fz.sichten.is_empty() && fz.maske & 32 != 0 && fz.neuzeichnen_seit.is_none() && jetzt.saturating_sub(fz.still_ab) >= STILL_NS && jetzt >= fz.bereit_ab;
+        // (entsteht gerade das Bild des Startmenüs, ist sein Platz gleich frei)
+        let menue = self.slots.iter().flatten().any(|f| f.name == "@menubild");
+        if !still || menue || fz.bereit_umsonst >= BEREIT_UMSONST || self.schau.is_some() || self.aktiv() != Some(s) || AUS.load(Relaxed) || BEREIT_AUS.load(Relaxed) {
+            return false;
+        }
+        let da = match self.rolle.as_ref() {
+            Some(r) if !r.bereit => return false,
+            Some(r) => (r.slot == s && r.passt(self) && !r.versetzt() && !r.klein).then(|| r.ring.is_none() || r.naechster().is_some()),
+            None => None,
+        };
+        match da {
+            Some(false) => return false,
+            Some(true) => {}
+            None => {
+                // die Hauptsicht, sonst die erste, in der es etwas zu rollen gibt
+                let rollt = |g: &&Gemeldet| g.sicht.inhalt > g.sicht.l.3 && bereit_geht(&g.sicht);
+                let Some(g) = fz.sichten.iter().filter(rollt).min_by_key(|g| g.sicht.nr).copied() else { return false };
+                let neu = Rolle::neu(self, s, &g, (0, 0), 0).map(|mut r| {
+                    r.bereitlegen(g.oben);
+                    Box::new(r)
+                });
+                if neu.is_none() {
+                    return false;
+                }
+                self.rolle = neu;
+            }
+        }
+        if let Some(fz) = self.slots[s].as_mut() {
+            // (holt das Programm den Auftrag nicht, nicht gleich wieder)
+            fz.bereit_ab = jetzt + STILL_NS;
+            fz.maus_ev = true;
+        }
+        true
     }
 
     /// Rollt der Inhalt des aktiven Fensters bei (x, y) nach einem Wisch aus?
@@ -2924,9 +3180,16 @@ impl Welt {
         if let Some(r) = &self.schau {
             self.schau_abbrechen(r.slot);
         }
+        if let Some(fz) = self.slots[s].as_mut() {
+            fz.bereit_umsonst = 0;
+        }
         if let Some(r) = self.rolle.as_ref() {
             let gleich = (r.slot, r.sicht) == (s, g.sicht);
             if gleich && !r.klassisch && r.passt(self) && !r.versetzt() {
+                if let Some(r) = self.rolle.as_mut().filter(|r| r.bereit) {
+                    r.aufnehmen((x, y), t);
+                    self.rolle_wecken();
+                }
                 return Griff::Da;
             }
             self.rolle_abbrechen(r.slot);
@@ -2967,7 +3230,13 @@ impl Welt {
         self.schau_los(v, t);
         let Some(r) = self.rolle.as_mut() else { return };
         if r.klassisch || !r.bewegt {
-            self.rolle = None;
+            // (der Ring steht nun einmal da: Vielleicht wischt er gleich)
+            if !r.klassisch && r.ring.is_some() && bereit_geht(&r.sicht) {
+                let oben = r.oben;
+                r.bereitlegen(oben);
+            } else {
+                self.rolle = None;
+            }
             return;
         }
         r.a.los(v.1 * r.masse.m.faktor());
@@ -3047,6 +3316,12 @@ impl Welt {
         self.schau_takt(t, wischt);
         let Some(r) = &self.rolle else { return };
         let s = r.slot;
+        if r.bereit {
+            if !r.passt(self) || self.aktiv() != Some(s) {
+                self.rolle = None;
+            }
+            return;
+        }
         if !wischt && r.a.liegt() {
             // aus dem Finger ist etwas anderes geworden (Tippen, Halten, Zoom)
             return self.rolle_los((0.0, 0.0), t);
@@ -3076,6 +3351,8 @@ impl Welt {
             r.neue_knoepfe.clear();
         }
         if r.zeigt() && r.a.d != vorher {
+            GEROLLT[0].fetch_add(1, Relaxed);
+            GEROLLT[1].fetch_add(r.mit_luecke() as u32, Relaxed);
             if let Some((min, max)) = &mut r.seit {
                 (*min, *max) = ((*min).min(r.a.d), (*max).max(r.a.d));
                 r.gerollt = true;
@@ -3248,11 +3525,11 @@ mod tests {
             *v = i as u16;
         }
         let bild = Grund::Bild { p, x: 0, y: 0 };
-        let schirm = bild.ausrechnen((0, 0, 200, 6), 0);
+        let schirm = bild.ausrechnen((0, 0, 200, 6), 0, false);
         // Spalte 37 des Fensters: abschreiben, Spalte 64: er bleibt, wo er ist
         for (gerade, bleibt) in [(64, true), (37, false)] {
             let Grund::Feld { f, .. } = &schirm else { panic!("kein Feld") };
-            let g = Grund::Feld { f: f.clone(), x: 0, y: 0 }.ausrechnen((20, 1, 150, 4), gerade);
+            let g = Grund::Feld { f: f.clone(), x: 0, y: 0 }.ausrechnen((20, 1, 150, 4), gerade, false);
             let Grund::Feld { f: n, x, y } = &g else { panic!("kein Feld") };
             assert_eq!(Arc::ptr_eq(f, n), bleibt, "Spalte {gerade}");
             assert!(n.gerade(gerade - x), "Spalte {gerade} liegt schief");
@@ -3298,6 +3575,8 @@ mod tests {
             bild: Arc::new(Mutex::new(Puffer::neu(4, 4, 0))),
             stand: (0, 0, false),
             ring: None,
+            bereit: false,
+            klein: false,
             wandert: false,
             quelle: None,
             luecke: Grund::Farbe(0),

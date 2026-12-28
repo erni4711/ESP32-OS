@@ -29,8 +29,9 @@
  *    verwirft die Deklaration wie vorher).
  * 3. `calc(…)` ausrechnen, wenn alle Glieder dieselbe Einheit haben bzw.
  *    Faktoren ohne Einheit sind (`calc(2 * 8px)` → `16px`); `50% - 10px`
- *    ungefähr als Prozent, in Rasterspalten genau (spur()), andere
- *    gemischte Einheiten bleiben; `100% - 10px` wird `auto`.
+ *    als eine Zahl, mit der der Seitenaufbau genau rechnet (rechnet_genau()),
+ *    in Rasterspalten genau (spur()), sonst ungefähr als Prozent; andere
+ *    gemischte Einheiten bleiben.
  * 4. `rgb(a b c / d)` → `rgba(a,b,c,d)`, `rgb(a b c)` → `rgb(a,b,c)`
  *    (ebenso hsl).
  * 5. Logische Eigenschaften (links nach rechts) auf die physischen:
@@ -62,6 +63,8 @@
 #include <string.h>
 #include <strings.h>
 
+#include <libwapcaplet/libwapcaplet.h>
+#include <libcss/libcss.h>
 #include "utils/config.h"
 #include "aussehen.h"
 
@@ -99,6 +102,8 @@ static void p_platz(struct puffer *p, size_t mehr)
 	while (neu < p->n + mehr + 1)
 		neu *= 2;
 	d = realloc(p->d, neu);
+	if (d == NULL) /* knapp: nur, was es wirklich braucht */
+		d = realloc(p->d, neu = p->n + mehr + 1);
 	if (d == NULL) {
 		p->fehler = true;
 		return;
@@ -189,6 +194,7 @@ enum vorrang {
 	V_WURZEL_MEDIA,
 	V_WURZEL,
 	V_WURZEL_DESIGN, /* `[data-…]` im Block des geltenden Designs */
+	V_WURZEL_STIL, /* `style` von <html> oder <body> */
 };
 
 struct variable {
@@ -216,10 +222,14 @@ struct luecke {
 	const void *schluessel;
 	uint32_t seite; /* für diese Seite sind seine Eigenschaften gesammelt */
 	uint32_t n, namen[24];
+	bool eigen; /* setzt eigene Eigenschaften ein */
 };
 static struct luecke *luecken, *dabei; /* dabei: das, das gerade gelesen wird */
 static struct luecke *nochmal;	       /* … zum zweiten Mal */
 static uint32_t seite_nr;
+static uint32_t stil_seite, stil_html; /* für diese Seite ist der Stil von <body>, <html> gelesen */
+static double rem_px = 16; /* `html { font-size: 62.5% }` */
+static bool stil_spaet;	    /* … erst nach dem ersten Stylesheet */
 
 static struct luecke **luecke_von(const void *k)
 {
@@ -287,6 +297,112 @@ static char *kopie2(const char *s, size_t n, const char *t, size_t m)
 }
 
 static bool namenszeichen(char c);
+
+/* K266: `a { color: var(--link) }`, `.dunkel { --link: white }`: Welche Farbe
+ * gilt, hängt davon ab, wo das Element steht (dw.com, theguardian.com: dunkle
+ * Schrift auf dunklem Grund). In der Regel steht dafür ein Merker,
+ * `rgba(90,h,l,0)`. Wählt libcss den Stil eines Elements (select.c-Kopie), sucht
+ * ns_farbe_am_ort den nächsten Vorfahren, der die Eigenschaft setzt.
+ * Die Merker bleiben über Seiten hinweg: libcss behält gelesene Stylesheets. */
+#define ORT_FARBEN 8192 /* höchstens; wächst zu je 256 (2 KB) */
+#define ORT_SETZER 512
+#define ORT_MERKER 0x005A0000u
+
+static struct {
+	uint32_t name, farbe; /* Streuwert des Namens; Farbe ohne Setzer */
+} *ort_farben;
+static size_t ort_farben_n;
+bool ns_css_ort = true; /* aus: nur für Tests, die den Text vergleichen */
+
+static struct ort_setzer {
+	uint32_t name, farbe;
+	lwc_string *klasse;
+	char *wert;    /* bis zur ersten Frage */
+	uint32_t weiter; /* `--a: var(--b)`: Streuwert von --b */
+	bool gelesen, gueltig;
+	bool tripel;     /* `255, 255, 255` für `rgb(var(--x))` */
+} *ort_setzer;
+static size_t ort_setzer_n;
+
+static void setzer_leeren(void)
+{
+	while (ort_setzer_n > 0) {
+		ort_setzer_n--;
+		lwc_string_unref(ort_setzer[ort_setzer_n].klasse);
+		free(ort_setzer[ort_setzer_n].wert);
+	}
+}
+
+static bool farbe_lesen(const char *s, size_t n, uint32_t *f);
+
+/* `255, 255, 255`, wie es in `rgb(var(--x))` steht */
+static bool tripel_lesen(const char *s, size_t n, uint32_t *f)
+{
+	char t[48];
+	size_t i;
+	while (n > 0 && isspace((unsigned char)*s)) {
+		s++;
+		n--;
+	}
+	if (n < 5 || n > 40)
+		return false;
+	for (i = 0; i < n; i++)
+		if (!isdigit((unsigned char)s[i]) && !isspace((unsigned char)s[i]) && s[i] != ',' && s[i] != '.' && s[i] != '%')
+			return false;
+	memcpy(t, "rgb(", 4);
+	memcpy(t + 4, s, n);
+	t[n + 4] = ')';
+	return farbe_lesen(t, n + 5, f);
+}
+
+/* `--name: wert` in der Regel `sel`: für jede einzelne Klasse darin merken.
+ * Bit 0 des Streuwerts ist frei: In ort_farben heisst es „steht in rgb()“ */
+static void setzer_merken(const char *name, size_t nn, const char *wert, size_t wn, const char *sel, size_t sn)
+{
+	const uint32_t h = hash(name, nn) & ~1u;
+	uint32_t f;
+	size_t i, e, k;
+	while (wn > 0 && isspace((unsigned char)*wert)) {
+		wert++;
+		wn--;
+	}
+	while (wn > 0 && isspace((unsigned char)wert[wn - 1]))
+		wn--;
+	if (wn == 0 || wn > 80 || (*wert != '#' && !isalpha((unsigned char)*wert) && !tripel_lesen(wert, wn, &f)))
+		return;
+	for (i = 0; i < sn; i = e + 1) {
+		lwc_string *klasse;
+		char *w;
+		size_t a = i, b;
+		for (e = i; e < sn && sel[e] != ','; e++)
+			;
+		for (b = e; b > a && isspace((unsigned char)sel[b - 1]); b--)
+			;
+		while (a < b && isspace((unsigned char)sel[a]))
+			a++;
+		for (k = a + 1; k < b && namenszeichen(sel[k]); k++)
+			;
+		if (b - a < 2 || sel[a] != '.' || k != b)
+			continue;
+		if (ort_setzer == NULL && (ort_setzer = malloc(ORT_SETZER * sizeof *ort_setzer)) == NULL)
+			return;
+		if (lwc_intern_string(sel + a + 1, b - a - 1, &klasse) != lwc_error_ok)
+			return;
+		for (k = 0; k < ort_setzer_n && (ort_setzer[k].name != h || ort_setzer[k].klasse != klasse); k++)
+			;
+		if (k == ORT_SETZER || (w = kopie(wert, wn)) == NULL) {
+			lwc_string_unref(klasse);
+			return;
+		}
+		if (k < ort_setzer_n) {
+			lwc_string_unref(ort_setzer[k].klasse);
+			free(ort_setzer[k].wert);
+		} else {
+			ort_setzer_n++;
+		}
+		ort_setzer[k] = (struct ort_setzer){ .name = h, .klasse = klasse, .wert = w };
+	}
+}
 
 static void var_setzen(const char *name, size_t nn, const char *wert, size_t wn, uint8_t vorrang, const char *wo, size_t wo_n)
 {
@@ -389,6 +505,7 @@ enum block { B_REGEL, B_REGEL_WURZEL, B_MEDIA, B_DURCHLAESSIG, B_ANDERE };
 static bool wurzel_selektor(const char *s, size_t n)
 {
 	size_t i = 0, a;
+	bool ja = false;
 	/* jeder Teil der Liste muss :root, html, body oder * sein */
 	while (i < n) {
 		while (i < n && (isspace((unsigned char)s[i]) || s[i] == ','))
@@ -400,13 +517,17 @@ static bool wurzel_selektor(const char *s, size_t n)
 			size_t e = i;
 			while (e > a && isspace((unsigned char)s[e - 1]))
 				e--;
+			/* `:root,::backdrop`; allein ist es keine Wurzel */
+			if (e - a == 10 && strncmp(s + a, "::backdrop", 10) == 0)
+				continue;
+			ja = true;
 			if (!((e - a == 5 && strncmp(s + a, ":root", 5) == 0) || (e - a == 4 && strncmp(s + a, "html", 4) == 0) ||
 			      (e - a == 4 && strncmp(s + a, "body", 4) == 0) || (e - a == 1 && s[a] == '*') ||
 			      (e - a == 5 && strncmp(s + a, ":host", 5) == 0)))
 				return false;
 		}
 	}
-	return true;
+	return ja;
 }
 
 /* kommt `w` in s[0..n) vor? (memmem gibt es nicht überall) */
@@ -643,13 +764,17 @@ struct umfeld {
 	bool media;
 	bool fremd; /* gehört zum Design, das nicht gilt */
 	bool design; /* … zu dem, das gilt: wie ausserhalb jeder Abfrage */
+	bool nie; /* die Abfrage gilt auf diesem Gerät nie */
 };
+
+static int breite_abfrage(const char *s, size_t n);
 
 /* Block mit dem Vorspann s[0..n) im Umfeld `u` */
 static struct umfeld hinein(struct umfeld u, enum block b, const char *s, size_t n)
 {
-	int d = b == B_MEDIA ? design_abfrage(s, n) : 0;
-	u.media |= b == B_MEDIA;
+	const int d = b == B_MEDIA ? design_abfrage(s, n) : 0, breite = b == B_MEDIA ? breite_abfrage(s, n) : 0;
+	u.media |= b == B_MEDIA && breite <= 0;
+	u.nie |= breite < 0;
 	if (d != 0) {
 		u.fremd |= d < 0;
 		u.design |= d > 0;
@@ -681,6 +806,11 @@ static uint8_t vorrang_von(struct umfeld u, const char *s, size_t n)
 			if (!wurzel_passt(s, n, false))
 				return V_FREMD;
 			wurzel = wurzel_passt(s, n, true);
+		} else if (n > 5 && (strncasecmp(s, "html", 4) == 0 || strncasecmp(s, ":root", 5) == 0) &&
+			   (memchr(s, '.', n) != NULL || memchr(s, '[', n) != NULL) && wurzel_passt(s, n, true)) {
+			/* von Haus aus dunkel, `html.light` oder `:root[data-theme=light]`
+			 * setzt ein Skript (lichess.org, esphome.io) */
+			return V_WURZEL_DESIGN;
 		}
 	}
 	/* Helle und dunkle Farben in eigenen Stylesheets: Welches zuerst ankommt,
@@ -722,19 +852,76 @@ static const char *klasse_von(const char *s, size_t n, int vorrang, size_t *kn)
 
 static size_t wert_ende(const char *s, size_t n, size_t i);
 
+/* Animationen (@keyframes), an deren Ende nichts mehr zu sehen ist. Hier läuft
+ * keine; eine weisse Abdeckung, die sich nach 3 s wegblendet, bliebe sonst für
+ * immer über der Seite (swissinfo.ch). */
+static char ausblender[256]; /* „name1 name2 “ */
+
+static bool laenge(const char *s, size_t n, double *zahl, char *einheit, size_t platz);
+static bool gleich_wort(const char *s, size_t n, const char *w);
+static void trimmen(const char **s, size_t *n);
+
+/* Schrift an <html>: Danach zählt `rem` in `calc(100% - 32rem)` */
+static void wurzel_rem(const char *sel, size_t sn, const char *w, size_t wn)
+{
+	double z;
+	char e[8];
+	trimmen(&sel, &sn);
+	trimmen(&w, &wn);
+	if (!(gleich_wort(sel, sn, "html") || gleich_wort(sel, sn, ":root")) || !laenge(w, wn, &z, e, sizeof e) || z <= 0)
+		return;
+	if (e[0] == '%')
+		rem_px = z * .16;
+	else if (strcasecmp(e, "px") == 0)
+		rem_px = z;
+	else if (strcasecmp(e, "rem") == 0 || strcasecmp(e, "em") == 0)
+		rem_px = z * 16;
+}
+
+static void ausblender_merken(const char *kopf, size_t n, const char *sel, size_t sn, const char *name, size_t nn, const char *w, size_t wn)
+{
+	size_t a = 0, da = strlen(ausblender);
+	while (wn > 0 && isspace((unsigned char)*w)) {
+		w++;
+		wn--;
+	}
+	while (sn > 0 && isspace((unsigned char)sel[sn - 1]))
+		sn--;
+	if (!(enthaelt(sel, sn, "100%") || (sn >= 2 && strncasecmp(sel + sn - 2, "to", 2) == 0)))
+		return;
+	if (!((nn == 7 && strncasecmp(name, "opacity", 7) == 0) || (nn == 5 && strncasecmp(name, "width", 5) == 0) ||
+	      (nn == 6 && strncasecmp(name, "height", 6) == 0)
+		      ? wn > 0 && w[0] == '0' && strtod(w, NULL) == 0
+		      : (nn == 10 && strncasecmp(name, "visibility", 10) == 0 && enthaelt(w, wn, "hidden")) ||
+				(nn == 7 && strncasecmp(name, "display", 7) == 0 && enthaelt(w, wn, "none"))))
+		return;
+	/* „@keyframes name“ */
+	while (n > 0 && isspace((unsigned char)kopf[n - 1]))
+		n--;
+	for (a = n; a > 0 && !isspace((unsigned char)kopf[a - 1]);)
+		a--;
+	if (n - a + 2 < sizeof ausblender - da && !wort_in(ausblender, kopf + a, n - a)) {
+		memcpy(ausblender + da, kopf + a, n - a);
+		memcpy(ausblender + da + n - a, " ", 2);
+	}
+}
+
 /* Eigene Eigenschaften im Text sammeln; `inline` = style-Attribut (eine
  * Deklarationsliste ohne Selektor, V_REGEL) */
+static bool von_wurzel; /* der Text ist das `style` von <html> oder <body> */
+
 static void sammeln(const char *s, size_t n, bool inline_stil)
 {
 	struct umfeld stapel[TIEFE];
-	const struct umfeld oben = { false, false, false };
+	const struct umfeld oben = { 0 };
 	size_t tiefe = 0, i = 0, vorspann = 0;
 	bool in_regel = inline_stil;
 	/* Selektor der Regel; ihr Vorrang erst, wenn sie eine Eigenschaft setzt */
 	size_t sel = 0, sel_n = 0;
-	int vorrang = V_REGEL;
+	int vorrang = von_wurzel ? V_WURZEL_STIL : V_REGEL;
 	const char *wo = "";
 	size_t wo_n = 0;
+	size_t bild = 0, bild_n = 0, bild_tiefe = 0; /* in @keyframes: ihr Kopf */
 	while (i < n) {
 		size_t j = ueberspringen(s, n, i);
 		if (j != i) {
@@ -788,14 +975,21 @@ static void sammeln(const char *s, size_t n, bool inline_stil)
 				i++;
 				continue;
 			}
-			if (s[k - 1] != ':')
+			if (s[k - 1] != ':' || (tiefe > 0 && stapel[tiefe - 1].nie))
 				continue;
+			if (bild_tiefe != 0)
+				ausblender_merken(s + bild, bild_n, s + sel, sel_n, s + a, e - a, s + k, i - k);
 			if (e - a > 2 && s[a] == '-' && s[a + 1] == '-') {
 				if (vorrang < 0)
 					vorrang = vorrang_von(tiefe > 0 ? stapel[tiefe - 1] : oben, s + sel, sel_n);
 				if (wo == NULL)
 					wo = klasse_von(s + sel, sel_n, vorrang, &wo_n);
 				var_setzen(s + a, e - a, s + k, i - k, (uint8_t)vorrang, wo, wo_n);
+				/* (auch die Klasse neben :root: `:root, .hell { … }`) */
+				if ((wo_n > 1 || (!inline_stil && vorrang >= V_WURZEL)) && vorrang != V_FREMD)
+					setzer_merken(s + a, e - a, s + k, i - k, s + sel, sel_n);
+			} else if (!inline_stil && (tiefe == 0 || !(stapel[tiefe - 1].media || stapel[tiefe - 1].fremd || stapel[tiefe - 1].design)) && e - a == 9 && strncasecmp(s + a, "font-size", 9) == 0) {
+				wurzel_rem(s + sel, sel_n, s + k, i - k);
 			} else if (!inline_stil && e - a == 12 && strncasecmp(s + a, "color-scheme", 12) == 0) {
 				if (vorrang < 0)
 					vorrang = vorrang_von(tiefe > 0 ? stapel[tiefe - 1] : oben, s + sel, sel_n);
@@ -811,6 +1005,11 @@ static void sammeln(const char *s, size_t n, bool inline_stil)
 			struct umfeld u = hinein(tiefe > 0 ? stapel[tiefe - 1] : oben, b, s + vorspann, i - vorspann);
 			if (tiefe < TIEFE)
 				stapel[tiefe++] = u;
+			if (b == B_ANDERE && enthaelt(s + vorspann, i - vorspann, "keyframes")) {
+				bild = vorspann;
+				bild_n = i - vorspann;
+				bild_tiefe = tiefe;
+			}
 			if (b == B_REGEL || b == B_REGEL_WURZEL) {
 				in_regel = true;
 				sel = vorspann;
@@ -822,6 +1021,8 @@ static void sammeln(const char *s, size_t n, bool inline_stil)
 			continue;
 		}
 		if (s[i] == '}') {
+			if (tiefe == bild_tiefe)
+				bild_tiefe = 0;
 			if (tiefe > 0)
 				tiefe--;
 			vorspann = ++i;
@@ -936,6 +1137,8 @@ static bool ein_var(struct puffer *aus, const char *s, size_t n, size_t a, size_
 	var_rest -= e - a + 32;
 	if (e >= n || tiefe > 32)
 		return false;
+	if (dabei != NULL)
+		dabei->eigen = true;
 	while (i < e && isspace((unsigned char)s[i]))
 		i++;
 	nb = i;
@@ -1238,8 +1441,33 @@ static struct wert ausdruck(struct leser *l)
 static bool gemischt(const struct wert *w, double *px)
 {
 	const bool em = strcmp(w->einheit, "em") == 0 || strcmp(w->einheit, "rem") == 0;
-	*px = w->z * (em ? 16 : 1);
+	*px = w->z * (em ? w->einheit[0] == 'r' ? rem_px : 16 : 1);
 	return w->p != 0 && (em || strcmp(w->einheit, "px") == 0);
+}
+
+/* Rechnet der Seitenaufbau bei dieser Eigenschaft Prozent und Punkte zusammen? */
+static bool rechnet_genau(const char *name, size_t n)
+{
+	static const char *const A[] = { "margin", "padding", "flex", "left", "right", "top", "bottom", "inset", "text-indent", "width", "height", "min-width", "max-width" };
+	for (size_t i = 0; i < sizeof A / sizeof A[0]; i++) {
+		size_t m = strlen(A[i]);
+		if (n >= m && strncasecmp(name, A[i], m) == 0 && (n == m || (i < 3 && name[m] == '-')))
+			return true;
+	}
+	return false;
+}
+
+static bool genau; /* calc_rechnen() darf prozent_punkte() liefern */
+
+/* „p% + px“ in einer Zahl, siehe ns_prozent() in c/raster.c. libcss schneidet
+ * nach 1/1024 ab, darum ein Viertel davon mehr. */
+static bool prozent_punkte(struct wert *w, double px)
+{
+	const double v = floor(px * 4 + 1e-6), p = floor(w->p * 256 + 1e-6);
+	if (!genau || fabs(v) > 8000 || fabs(p) > 65000)
+		return false;
+	w->z = (((v + 8192) * 131072) + p + 65536 + .25) / 1024;
+	return true;
 }
 
 /* calc-Inhalt s[0..n) ausrechnen; true und Text nach `aus` */
@@ -1249,6 +1477,7 @@ static bool calc_rechnen(const char *s, size_t n, struct puffer *aus)
 	struct wert w = ausdruck(&l);
 	char t[48];
 	double px;
+	int stellen = 4;
 	l_leer(&l);
 	if (!w.ok || l.i != n)
 		return false;
@@ -1257,16 +1486,21 @@ static bool calc_rechnen(const char *s, size_t n, struct puffer *aus)
 		 * Rest noch alles in die Zeile passt */
 		if (!gemischt(&w, &px))
 			return false;
-		if (w.p >= 99) {
+		if (px == 0) {
+			w.z = w.p;
+		} else if (prozent_punkte(&w, px)) {
+			stellen = 6;
+		} else if (w.p >= 99) {
 			p_text(aus, "auto", 4);
 			return true;
+		} else {
+			w.z = w.p + px / (px < 0 ? 3.2 : 6.4);
+			if (w.z <= 0)
+				return false;
 		}
-		w.z = w.p + px / (px < 0 ? 3.2 : 6.4);
-		if (w.z <= 0)
-			return false;
 		strcpy(w.einheit, "%");
 	}
-	snprintf(t, sizeof t, "%.4f", w.z);
+	snprintf(t, sizeof t, "%.*f", stellen, w.z);
 	/* Nullen am Ende weg */
 	{
 		size_t k = strlen(t);
@@ -1284,17 +1518,87 @@ static bool calc_rechnen(const char *s, size_t n, struct puffer *aus)
 
 /* ------------------------------------- rgb()/hsl() und Eigenschaften */
 
-/* Leerzeichen-Schreibweise „rgb(a b c / d)“ → „rgba(a,b,c,d)“; Inhalt
- * s[0..n) ohne Kommas, sonst false */
+/* Farbton mit Einheit („37deg“, „.5turn“) in Grad; false: ohne Einheit */
+static bool farbton(const char *s, size_t n, double *grad)
+{
+	static const struct {
+		const char *name;
+		double mal;
+	} e[] = { { "deg", 1 }, { "grad", 0.9 }, { "rad", 57.29578 }, { "turn", 360 } };
+	char z[24], *ende;
+	size_t i;
+	if (n >= sizeof z)
+		return false;
+	memcpy(z, s, n);
+	z[n] = 0;
+	*grad = strtod(z, &ende);
+	for (i = 0; ende != z && i < sizeof e / sizeof e[0]; i++) {
+		if (strcasecmp(ende, e[i].name) == 0) {
+			*grad *= e[i].mal;
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool farbe_lesen(const char *s, size_t n, uint32_t *f);
+
+/* `rgb(from #012 r g b / .9)`: dieselbe Farbe mit anderer Deckkraft (dw.com) */
+static bool farbe_von(const char *s, size_t n, struct puffer *aus)
+{
+	size_t a = 5, e, k;
+	uint32_t f;
+	double d = 1;
+	char t[40];
+	const char *const RGB = "rgb";
+	if (n < 12 || strncasecmp(s, "from ", 5) != 0)
+		return false;
+	while (a < n && isspace((unsigned char)s[a]))
+		a++;
+	for (e = a; e < n && !isspace((unsigned char)s[e]); e++)
+		if (s[e] == '(')
+			e = klammer_ende(s, n, e + 1);
+	if (e >= n || !farbe_lesen(s + a, e - a, &f))
+		return false;
+	for (k = 0; k < 3; k++) {
+		while (e < n && isspace((unsigned char)s[e]))
+			e++;
+		if (e >= n || (s[e++] | 32) != RGB[k])
+			return false;
+	}
+	while (e < n && (isspace((unsigned char)s[e]) || s[e] == '/'))
+		e++;
+	if (e < n) {
+		char z[24], *ende;
+		if (n - e >= sizeof z)
+			return false;
+		memcpy(z, s + e, n - e);
+		z[n - e] = 0;
+		d = strtod(z, &ende);
+		if (ende == z)
+			return false;
+		d = *ende == '%' ? d / 100 : d;
+	} else {
+		d = (f >> 24) / 255.0;
+	}
+	snprintf(t, sizeof t, "rgba(%u,%u,%u,%.3g)", (unsigned)(f >> 16 & 255), (unsigned)(f >> 8 & 255), (unsigned)(f & 255), d < 0 ? 0 : d > 1 ? 1 : d);
+	p_text(aus, t, strlen(t));
+	return true;
+}
+
+/* Leerzeichen-Schreibweise „rgb(a b c / d)“ → „rgba(a,b,c,d)“, Farbton ohne
+ * Einheit; Inhalt s[0..n). false: bleibt, wie es ist */
 static bool farbe_umschreiben(const char *name, size_t nn, const char *s, size_t n, struct puffer *aus)
 {
 	const char *teil[4];
 	size_t laenge[4], k = 0, i = 0;
-	bool alpha = false;
-	if (memchr(s, ',', n) != NULL)
-		return false;
+	bool alpha = false, ton;
+	double grad = 0;
+	const bool komma = memchr(s, ',', n) != NULL;
+	if ((name[0] | 32) == 'r' && farbe_von(s, n, aus))
+		return true;
 	while (i < n && k < 4) {
-		while (i < n && isspace((unsigned char)s[i]))
+		while (i < n && (isspace((unsigned char)s[i]) || s[i] == ','))
 			i++;
 		if (i < n && s[i] == '/') {
 			if (k != 3)
@@ -1306,14 +1610,15 @@ static bool farbe_umschreiben(const char *name, size_t nn, const char *s, size_t
 		if (i >= n)
 			break;
 		teil[k] = s + i;
-		while (i < n && !isspace((unsigned char)s[i]) && s[i] != '/')
+		while (i < n && !isspace((unsigned char)s[i]) && s[i] != '/' && s[i] != ',')
 			i++;
 		laenge[k] = (size_t)(s + i - teil[k]);
 		k++;
 	}
 	while (i < n && isspace((unsigned char)s[i]))
 		i++;
-	if (i != n || k < 3 || (k == 4) != alpha)
+	ton = k > 0 && (name[0] == 'h' || name[0] == 'H') && farbton(teil[0], laenge[0], &grad);
+	if (i != n || k < 3 || (komma ? !ton : (k == 4) != alpha))
 		return false;
 	p_text(aus, name, nn);
 	if (k == 4 && name[nn - 1] != 'a')
@@ -1329,6 +1634,10 @@ static bool farbe_umschreiben(const char *name, size_t nn, const char *s, size_t
 			memcpy(z, teil[3], m);
 			z[m] = 0;
 			snprintf(t, sizeof t, "%.3g", strtod(z, NULL) / 100.0);
+			p_text(aus, t, strlen(t));
+		} else if (i == 0 && ton) {
+			char t[24];
+			snprintf(t, sizeof t, "%.5g", fmod(grad, 360) + (grad < 0 ? 360 : 0));
 			p_text(aus, t, strlen(t));
 		} else {
 			p_text(aus, teil[i], laenge[i]);
@@ -1350,6 +1659,11 @@ static const char *const LOGISCH[][2] = {
 	{ "min-block-size", "min-height" },         { "max-block-size", "max-height" },
 	{ "border-inline-start", "border-left" },   { "border-inline-end", "border-right" },
 	{ "border-block-start", "border-top" },     { "border-block-end", "border-bottom" },
+	{ "border-inline-start-width", "border-left-width" }, { "border-inline-end-width", "border-right-width" },
+	{ "border-inline-start-style", "border-left-style" }, { "border-inline-end-style", "border-right-style" },
+	{ "border-inline-start-color", "border-left-color" }, { "border-inline-end-color", "border-right-color" },
+	{ "border-block-start-width", "border-top-width" },   { "border-block-end-width", "border-bottom-width" },
+	{ "border-block-start-color", "border-top-color" },   { "border-block-end-color", "border-bottom-color" },
 };
 
 static unsigned calc_gerechnet, farben_umgeschrieben, logisch_umbenannt;
@@ -1700,6 +2014,17 @@ static void spur(struct puffer *aus, const char *s, size_t n, int tiefe)
 	struct wert m;
 	double z = 0, px = 0;
 	char t[40];
+	/* minmax(auto, 1300px): höchstens b, wo es enger ist weniger (c/raster.c) */
+	if (tiefe == 0 && klammer(s, n, "minmax", &innen, &innen_n)) {
+		zerlegen(innen, innen_n, ',', &w);
+		if (w.n == 2 && w.l[1] > 2 && !gleich_wort(w.w[1] + w.l[1] - 2, 2, "fr") &&
+		    (isdigit((unsigned char)w.w[1][0]) || w.w[1][0] == '.' || w.w[1][w.l[1] - 1] == ')')) {
+			spur(aus, w.w[1], w.l[1], 1);
+			p_text(aus, " min 0", 6);
+			spur(aus, w.w[0], w.l[0], 1);
+			return;
+		}
+	}
 	/* minmax(a, b): b gilt; min()/max()/clamp(): das letzte Mass */
 	if (tiefe < 4 && (klammer(s, n, "minmax", &innen, &innen_n) || klammer(s, n, "min", &innen, &innen_n) ||
 			  klammer(s, n, "max", &innen, &innen_n) || klammer(s, n, "clamp", &innen, &innen_n))) {
@@ -1835,10 +2160,13 @@ static void lage(struct puffer *aus, const char *name, size_t nn, const char *s,
 	struct puffer r = { 0 }, namen = { 0 };
 	long z[3] = { 0 }, y[3] = { 0 };
 	const bool flaeche = enthaelt(name, nn, "area"), zeile = enthaelt(name, nn, "row"), ende = enthaelt(name, nn, "end");
+	const bool teil = ende || enthaelt(name, nn, "start"); /* ersetzt nur seine Linie (build.rs, ns_teil) */
 	bool erste = true;
 	size_t k;
 	char t[48];
 	zerlegen(s, n, '/', &l);
+	if (teil && !zeile)
+		p_text(&r, ende ? " ns-teil 1" : " ns-teil 0", 10);
 	if (flaeche && l.n == 1 && !isdigit((unsigned char)s[0])) {
 		/* Bereich aus `grid-template-areas` */
 		if (!gleich_wort(s, n, "auto") && name_ende(s, n, 0) == n && n < 48) {
@@ -1861,7 +2189,7 @@ static void lage(struct puffer *aus, const char *name, size_t nn, const char *s,
 	else if (!zeile)
 		dekl_s(aus, &erste, "counter-increment", "none", wichtig);
 	if (zeile || flaeche) {
-		snprintf(t, sizeof t, "rect(%ldpx,%ldpx,%ldpx,0px)", y[0], y[1], y[2]);
+		snprintf(t, sizeof t, "rect(%ldpx,%ldpx,%ldpx,%dpx)", y[0], y[1], y[2], !teil ? 0 : ende ? -7778 : -7777);
 		dekl_s(aus, &erste, "clip", t, wichtig);
 	}
 	free(r.d);
@@ -1979,6 +2307,80 @@ static void regel_um(const char *s, const char *s0, size_t n0, const char **a, c
 		;
 }
 
+/* Trifft die Regel um `s` nur <html> oder <body>? Manche Seite versteckt sich
+ * ganz, bis ihre Skripte so weit sind (`html:not(.hydrated)`), hier also oft
+ * für immer. */
+static bool ganze_seite(const char *s, const char *s0, size_t n0)
+{
+	const char *a, *e, *b, *w;
+	int klammern = 0;
+	bool neu = true;
+	regel_um(s, s0, n0, &a, &e);
+	if (a <= s0 || a[-1] != '{')
+		return false;
+	a--;
+	for (b = a; b > s0 && a - b < 600 && strchr("{};/", b[-1]) == NULL; b--)
+		;
+	/* `w`: Anfang des letzten Elements im Teil der Liste */
+	for (w = b; b <= a; b++) {
+		if (b == a || (klammern == 0 && *b == ',')) {
+			size_t l = strncasecmp(w, ":root", 5) == 0 ? 5 : strncasecmp(w, "html", 4) == 0 || strncasecmp(w, "body", 4) == 0 ? 4 : 0;
+			if (l == 0 || namenszeichen(w[l]))
+				return false;
+			neu = true;
+			continue;
+		}
+		klammern += (*b == '(' || *b == '[') - (*b == ')' || *b == ']');
+		if (klammern == 0 && *b == ':' && (b[1] == ':' || strncasecmp(b + 1, "before", 6) == 0 || strncasecmp(b + 1, "after", 5) == 0))
+			return false;
+		if (klammern == 0 && (isspace((unsigned char)*b) || strchr(">+~", *b) != NULL)) {
+			neu = true;
+		} else if (neu) {
+			w = b;
+			neu = false;
+		}
+	}
+	return true;
+}
+
+/* Versteckt die Regel um `s` (visibility), was erst beim Rollen erscheint (`.slide-up`,
+ * `[data-aos]` …)? Das Skript dafür läuft hier oft nicht (Modul, Speicher
+ * voll): Es ist gleich da, sonst bliebe die Seite leer. Was über anderem liegt
+ * (Menü, Hinweis), bleibt versteckt. */
+static bool erscheint_beim_rollen(const char *s, const char *s0, size_t n0)
+{
+	static const char *const woerter[] = {
+		"slide-up", "slide-down", "slide-left", "slide-right", "slide-in", "slide-in-up", "slide-in-left", "slide-in-right",
+		"fade-in", "fade-up", "fade-in-up", "fade-in-down", "fade-in-left", "fade-in-right", "fadein", "fadeinup",
+		"zoom-in", "zoom-in-out", "reveal", "scroll-reveal", "js-reveal", "animate-on-scroll", "wow", "data-aos",
+	};
+	const char *a, *e, *b;
+	regel_um(s, s0, n0, &a, &e);
+	if (a <= s0 || a[-1] != '{' || enthaelt(a, (size_t)(e - a), "position") || enthaelt(a, (size_t)(e - a), "display"))
+		return false;
+	a--;
+	for (b = a; b > s0 && a - b < 600 && strchr("{};/", b[-1]) == NULL; b--)
+		;
+	for (; b < a; b++) {
+		if (*b != '.' && *b != '[')
+			continue;
+		for (size_t i = 0; i < sizeof woerter / sizeof *woerter; i++) {
+			const char *k = b + 1 + strlen(woerter[i]);
+			int klammern = 0;
+			if (k > a || strncasecmp(b + 1, woerter[i], strlen(woerter[i])) != 0 || isalnum((unsigned char)*k) || *k == '-' || *k == '_')
+				continue;
+			/* nur, was die Regel selbst trifft: danach kommt kein anderes Element */
+			for (k = b; k < a && *k != ',' && (klammern > 0 || (!isspace((unsigned char)*k) && strchr(">+~", *k) == NULL)); k++)
+				klammern += (*k == '(' || *k == '[') - (*k == ')' || *k == ']');
+			while (k < a && isspace((unsigned char)*k))
+				k++;
+			if (k == a || *k == ',')
+				return true;
+		}
+	}
+	return false;
+}
+
 /* Nennt die Regel um `s` eine Maske und keinen Verlauf dafür? */
 static bool maske_da(const char *s, const char *s0, size_t n0)
 {
@@ -2054,6 +2456,25 @@ static const char *verlauf_farbe(const char *s, size_t n, size_t *farbe_n)
 		*farbe_n = l;
 	}
 	return farbe;
+}
+
+/* Farbe neben dem Verlauf in der Kurzform: „#222 linear-gradient(…) no-repeat“ */
+static const char *neben_verlauf(const char *s, size_t n, size_t *farbe_n)
+{
+	struct woerter w;
+	size_t k;
+	zerlegen(s, n, ' ', &w);
+	for (k = 0; k < w.n; k++) {
+		const char *c = w.w[k];
+		const size_t l = w.l[k];
+		if (l == 0 || enthaelt(c, l, "gradient(") || !(c[0] == '#' || isalpha((unsigned char)c[0])) || enthaelt(c, l, "repeat") ||
+		    enthaelt(c, l, "-box") || enthaelt(c, l, "calc(") ||
+		    wort_in("left right top bottom center fixed scroll local cover contain auto round space none", c, l) || !deckend(c, l))
+			continue;
+		*farbe_n = l;
+		return c;
+	}
+	return NULL;
 }
 
 static void umschreiben(struct puffer *aus, const char *s, size_t n);
@@ -2184,8 +2605,23 @@ static bool hintergrund(struct puffer *aus, size_t nn, const char *s, size_t n, 
 		free(q.d);
 	} else if (k > 0) {
 		dekl(&p, &erste, nn > 10 ? "background-image" : "background", lagen.w[k - 1], lagen.l[k - 1], wichtig);
-	} else if (lagen.n > 0 && !nur_stueck(s, s0, n0)) {
-		const char *farbe = verlauf_farbe(lagen.w[0], lagen.l[0], &l);
+	} else if (lagen.n > 0) {
+		/* Die Farbe darunter gilt, wo der Verlauf nur ein Stück deckt oder
+		 * durchscheint, sonst seine erste */
+		size_t dn = 0;
+		const char *darunter = nn == 10 ? neben_verlauf(lagen.w[lagen.n - 1], lagen.l[lagen.n - 1], &dn) : NULL;
+		const char *farbe = NULL;
+		struct woerter w;
+		if (!nur_stueck(s, s0, n0) && !(darunter != NULL && enthaelt(lagen.w[0], lagen.l[0], "px"))) {
+			zerlegen(lagen.w[0], lagen.l[0], ' ', &w);
+			for (k = 0; k < w.n && !enthaelt(w.w[k], w.l[k], "gradient("); k++)
+				;
+			farbe = k < w.n ? verlauf_farbe(w.w[k], w.l[k], &l) : NULL;
+		}
+		if (farbe == NULL) {
+			farbe = darunter;
+			l = dn;
+		}
 		if (farbe != NULL)
 			dekl(&p, &erste, "background-color", farbe, l, wichtig);
 	}
@@ -2255,7 +2691,7 @@ static const char *const HILFE[] = {
 	"column-rule-style", "column-rule-width", "column-fill", "column-span", "orphans", "widows",
 	"page-break-before", "page-break-after", "page-break-inside", "break-before", "break-after",
 	"break-inside", "outline", "outline-width", "outline-style", "outline-color", "unicode-bidi", "counter-reset", "counter-increment",
-	"table-layout", "quotes", "order", "fill-opacity",
+	"table-layout", "quotes", "order", "fill-opacity", "background-attachment",
 };
 
 /* Steht `name: wert…` in der Regel s[0..n)? */
@@ -2328,16 +2764,106 @@ static bool schublade_wahl(const char *a, const char *s0, bool merken)
 
 /* `translate(-50%, …)` für Kästen in der Mitte (`left:50%`): Der Umbruch
  * schiebt um die halbe eigene Breite und Höhe (Bit 3 und 4 in
- * `outline-color`, ns_mittig in build.rs; Bit 0 bis 2: c/raster.c) */
+ * `outline-color`, ns_mittig in build.rs; Bit 0 bis 2: c/raster.c). Ebenso
+ * um die ganze (`translateX(100%)`, Bit 5 bis 8: links, rechts, oben, unten;
+ * Bit 9: um den ganzen Schirm; Bit 10 bis 17: Rest in Punkten + 128):
+ * Schubladen und Sprunglinks warten so neben ihrem Platz. */
 static bool mittig; /* gibt es auf dieser Seite */
+/* Tailwind schreibt jede Richtung in eine eigene Klasse (`--tw-translate-x`);
+ * angaben_ersetzen() reicht sie einzeln weiter. Damit sich beide nicht
+ * verdrängen, steht die halbe Höhe dann in `background-attachment: fixed`. */
+static bool mittig_y, ganz_y;
+static const char TW[] = "--tw-translate-";
 
-static void verschoben(struct puffer *aus, const char *s, size_t n, bool wichtig, const char *s0, size_t n0)
+/* Verschiebung um mindestens die ganze eigene Grösse (±1, auch `calc(-100% -
+ * 1rem)`) oder um den ganzen Schirm (2)? */
+static int ganz_weg(const char *s, size_t n)
+{
+	double z;
+	char ein[8];
+	if (laenge(s, n, &z, ein, sizeof ein))
+		return fabs(z) < 100 ? 0 : ein[0] == '%' ? (z > 0 ? 1 : -1) : strcasecmp(ein, "vw") == 0 || strcasecmp(ein, "vh") == 0 ? 2 : 0;
+	if (n > 12 && strncasecmp(s, "calc(", 5) == 0)
+		return enthaelt(s + 5, 7, "-100% -") ? -1 : enthaelt(s + 5, 6, "100% +") ? 1 : 0;
+	return 0;
+}
+
+/* Macht `scale(0)`, `scaleX(0)` oder `scaleY(0)` den Kasten unsichtbar? */
+static bool auf_null(const char *s, size_t n)
+{
+	size_t i, k;
+	for (i = 0; i + 7 < n; i++) {
+		if (strncasecmp(s + i, "scale", 5) != 0 || (s[i + 5] | 32) == 'z')
+			continue;
+		for (k = i + 5; k < n && s[k] != '('; k++)
+			;
+		for (k++; k < n && s[k] != ')';) {
+			char *e;
+			const double z = strtod(s + k, &e);
+			if (e == s + k)
+				break;
+			if (z == 0)
+				return true;
+			for (k = (size_t)(e - s); k < n && (isspace((unsigned char)s[k]) || s[k] == ',' || s[k] == '%'); k++)
+				;
+		}
+	}
+	return false;
+}
+
+/* `order`: libcss kennt es nicht. `break-before` und `break-after` liest sonst
+ * niemand: zwei Ziffern zur Basis 9 (ns_reihe() in layout_flex_kopie) */
+static void reihenfolge(struct puffer *aus, const char *s, size_t n, bool wichtig)
+{
+	static const char *const Z[] = { "auto", "avoid", "always", "left", "right", "page", "column", "avoid-page", "avoid-column" };
+	bool erste = true;
+	char t[16], *e;
+	long z;
+	n = n < sizeof t ? n : sizeof t - 1;
+	memcpy(t, s, n);
+	t[n] = 0;
+	z = strtol(t, &e, 10);
+	if (e == t)
+		return;
+	z = z < -40 ? -40 : z > 40 ? 40 : z;
+	if (z < 0)
+		z += 81;
+	dekl_s(aus, &erste, "break-before", Z[z / 9], wichtig);
+	dekl_s(aus, &erste, "break-after", Z[z % 9], wichtig);
+}
+
+/* `calc(-50% - 16px)`: die halbe Grösse und ein Rest in Punkten (swr.de) */
+static bool halb_und(const char *s, size_t n, int *px)
+{
+	char t[64], *e, *f;
+	double z;
+	if (n >= sizeof t || !beginnt(s, 0, n, "calc("))
+		return false;
+	n -= s[n - 1] == ')'; /* verschoben() trennt an der ersten Klammer */
+	memcpy(t, s, n);
+	t[n] = 0;
+	if (strtod(t + 5, &e) != -50 || *e++ != '%')
+		return false;
+	e += strspn(e, " ");
+	if (*e != '+' && *e != '-')
+		return *e == 0;
+	z = strtod(e + 1, &f) * (*e == '-' ? -1 : 1);
+	if (strcasecmp(f, "rem") == 0 || strcasecmp(f, "em") == 0)
+		z *= 16;
+	else if (strcasecmp(f, "px") != 0)
+		return false;
+	*px = z < -127 ? -127 : z > 127 ? 127 : (int)z;
+	return true;
+}
+
+static void verschoben(struct puffer *aus, const char *s, size_t n, bool wichtig, const char *ort, const char *s0, size_t n0, char achse)
 {
 	const char *a, *e, *rand = NULL;
 	bool erste = true, null, halb[2] = { false, false };
+	int weg = 0, rest[2] = { 0, 0 };
 	while (n > 0 && isspace((unsigned char)s[n - 1])) /* vor !important */
 		n--;
-	null = gleich_wort(s, n, "none");
+	null = gleich_wort(s, n, "none") || gleich_wort(s, n, "inherit") || gleich_wort(s, n, "initial") || gleich_wort(s, n, "unset");
 	if (n > 11 && strncasecmp(s, "translate", 9) == 0 && s[n - 1] == ')') {
 		const char art = (char)tolower((unsigned char)s[9]), *auf = memchr(s, '(', n);
 		struct woerter w = { 0 };
@@ -2348,8 +2874,15 @@ static void verschoben(struct puffer *aus, const char *s, size_t n, bool wichtig
 		for (k = 0; art != 'z' && k < w.n && k < 2; k++) {
 			double z;
 			char ein[8];
-			if (!laenge(w.w[k], w.l[k], &z, ein, sizeof ein))
-				return;
+			const int g = ganz_weg(w.w[k], w.l[k]);
+			if (g != 0)
+				weg |= g == 2 ? 0x200 : (g < 0 ? 0x20 : 0x40) << (k == 1 || art == 'y' ? 2 : 0);
+			if (!laenge(w.w[k], w.l[k], &z, ein, sizeof ein)) {
+				if (halb_und(w.w[k], w.l[k], &rest[k == 1 || art == 'y']))
+					halb[k == 1 || art == 'y'] = true;
+				null = false;
+				continue;
+			}
 			if (null && ein[0] == '%' && fabs(z) >= 100)
 				rand = k == 1 || art == 'y' ? (z > 0 ? "bottom" : "top") : z > 0 ? "right" : "left";
 			if (ein[0] == '%' && z == -50)
@@ -2357,22 +2890,49 @@ static void verschoben(struct puffer *aus, const char *s, size_t n, bool wichtig
 			null &= z == 0;
 		}
 	}
-	if (halb[0] || halb[1] || (null && mittig)) {
+	if (auf_null(s, n)) {
+		weg |= 0x200;
+		null = false;
+	} else if (n > 6 && strncasecmp(s, "scale", 5) == 0) {
+		null = true; /* `scale(1)` holt ihn zurück */
+	}
+	if (weg != 0) {
+		/* Eine Bewegung holt den Kasten herein; hier liefe sie nicht */
+		regel_um(ort, s0, n0, &a, &e);
+		if (steht(a, (size_t)(e - a), "animation", "") || steht(a, (size_t)(e - a), "animation-name", ""))
+			null = true, halb[0] = halb[1] = false, rand = NULL;
+	}
+	if (achse != 'x' && mittig_y | (achse == 'y' && halb[1])) {
+		dekl_s(aus, &erste, "background-attachment", achse == 'y' && halb[1] ? "fixed" : "scroll", wichtig);
+		p_zeichen(aus, ';');
+		erste = mittig_y = true;
+	}
+	if (achse == 'y') {
+		ganz_y |= weg != 0;
+		halb[1] = false;
+		null &= ganz_y;
+	}
+	if (halb[0] || halb[1] || weg != 0 || (null && mittig)) {
+		char farbe[8];
 		mittig = true;
-		dekl_s(aus, &erste, "outline-color", null ? "#000" : !halb[1] ? "#000008" : halb[0] ? "#000018" : "#000010", wichtig);
+		snprintf(farbe, sizeof farbe, "#%06x", null ? 0u : (unsigned)(weg | (halb[0] ? 8 : 0) | (halb[1] ? 16 : 0) | (rest[0] != 0 ? (rest[0] + 128) << 10 : 0)));
+		dekl_s(aus, &erste, "outline-color", farbe, wichtig);
 		p_zeichen(aus, ';');
 		erste = true;
 	}
 	if (rand == NULL && !(null && schublade))
 		return;
-	regel_um(s, s0, n0, &a, &e);
+	regel_um(ort, s0, n0, &a, &e);
 	if (rand == NULL) {
 		if (!steht(a, (size_t)(e - a), "visibility", "") && schublade_wahl(a, s0, false))
 			dekl_s(aus, &erste, "visibility", "visible", wichtig);
 		else
 			return;
-	} else if (steht(a, (size_t)(e - a), "position", "fixed") &&
-		   (steht(a, (size_t)(e - a), rand, "0") || steht(a, (size_t)(e - a), "inset", "0"))) {
+	} else if ((steht(a, (size_t)(e - a), "position", "fixed") &&
+		    (steht(a, (size_t)(e - a), rand, "0") || steht(a, (size_t)(e - a), "inset", "0"))) ||
+		   /* ein Menü über die ganze Höhe, in einem festen Kopf (focus.de) */
+		   ((rand[0] == 'l' || rand[0] == 'r') && steht(a, (size_t)(e - a), "transition", "") &&
+		    (steht(a, (size_t)(e - a), "height", "100vh") || steht(a, (size_t)(e - a), "height", "calc(100vh")))) {
 		dekl_s(aus, &erste, "visibility", "hidden", wichtig);
 		schublade = true;
 		schublade_wahl(a, s0, true);
@@ -2411,6 +2971,117 @@ static void svg_farben(struct puffer *aus, const char *name, size_t nn, const ch
 
 /* Deklaration `name: wert` (Wert s[0..n)) aus dem Text s0[0..n0) umschreiben;
  * false = nicht zuständig */
+/* Schneidet diese Form alles weg? `polygon(0 0, 0 0, 0 0)`, `inset(50%)`,
+ * `circle(0)`: so verschwinden Sprungverweise und zugeklappte Menüs. */
+static bool form_leer(const char *s, size_t n)
+{
+	size_t k;
+	if (n > 8 && (strncasecmp(s, "polygon(", 8) == 0 || strncasecmp(s, "circle(0", 8) == 0)) {
+		for (k = 7; k < n && s[k] != ')' && strncasecmp(s + k, " at ", 4) != 0; k++)
+			if (s[k] >= '1' && s[k] <= '9')
+				return false;
+		return k < n;
+	}
+	return gleich_wort(s, n, "inset(50%)") || gleich_wort(s, n, "inset(100%)");
+}
+
+/* K262: Kurzformen nach der Schreibrichtung und `inset`, die libcss nicht
+ * kennt. Tailwind 4 setzt damit jeden seitlichen Abstand. */
+static const struct {
+	const char *kurz;
+	const char *lang[4]; /* oben, rechts, unten, links bzw. Anfang, Ende */
+	bool ganz;	     /* jeder Seite der ganze Wert */
+} SEITEN[] = {
+	{ "inset", { "top", "right", "bottom", "left" }, false },
+	{ "inset-inline", { "left", "right" }, false },
+	{ "inset-block", { "top", "bottom" }, false },
+	{ "margin-inline", { "margin-left", "margin-right" }, false },
+	{ "margin-block", { "margin-top", "margin-bottom" }, false },
+	{ "padding-inline", { "padding-left", "padding-right" }, false },
+	{ "padding-block", { "padding-top", "padding-bottom" }, false },
+	{ "border-inline", { "border-left", "border-right" }, true },
+	{ "border-block", { "border-top", "border-bottom" }, true },
+	{ "border-inline-width", { "border-left-width", "border-right-width" }, false },
+	{ "border-block-width", { "border-top-width", "border-bottom-width" }, false },
+	{ "border-inline-style", { "border-left-style", "border-right-style" }, false },
+	{ "border-block-style", { "border-top-style", "border-bottom-style" }, false },
+	{ "border-inline-color", { "border-left-color", "border-right-color" }, false },
+	{ "border-block-color", { "border-top-color", "border-bottom-color" }, false },
+	{ "border-start-start-radius", { "border-top-left-radius" }, true },
+	{ "border-start-end-radius", { "border-top-right-radius" }, true },
+	{ "border-end-start-radius", { "border-bottom-left-radius" }, true },
+	{ "border-end-end-radius", { "border-bottom-right-radius" }, true },
+};
+
+static bool seiten(struct puffer *aus, const char *name, size_t nn, const char *s, size_t n, bool wichtig)
+{
+	struct puffer p = { 0 }, w = { 0 };
+	const char *wort[4];
+	const char *const svg = svg_regel;
+	const bool g = genau;
+	size_t lang[4], k, i, anzahl = 0, namen = 0;
+	if (nn < 5 || (name[0] | 32) == 'w')
+		return false;
+	for (k = 0; k < sizeof SEITEN / sizeof SEITEN[0] && !gleich_wort(name, nn, SEITEN[k].kurz); k++)
+		;
+	if (k == sizeof SEITEN / sizeof SEITEN[0])
+		return false;
+	while (namen < 4 && SEITEN[k].lang[namen] != NULL)
+		namen++;
+	for (i = 0; i < n && !SEITEN[k].ganz; ) {
+		size_t tiefe = 0, ab;
+		while (i < n && isspace((unsigned char)s[i]))
+			i++;
+		for (ab = i; i < n && (tiefe > 0 || !isspace((unsigned char)s[i])); i++)
+			tiefe += s[i] == '(' ? 1 : s[i] == ')' && tiefe > 0 ? -1 : 0;
+		if (i == ab)
+			break;
+		if (anzahl == namen)
+			return true; /* zu viele: ungültig */
+		wort[anzahl] = s + ab;
+		lang[anzahl++] = i - ab;
+	}
+	if (SEITEN[k].ganz) {
+		wort[0] = s;
+		lang[0] = n;
+		anzahl = 1;
+	}
+	if (anzahl == 0)
+		return true;
+	for (i = 0; i < namen; i++) {
+		/* 1, 2, 3 oder 4 Angaben wie bei `margin` */
+		const size_t v = i < anzahl ? i : i == 3 && anzahl > 1 ? 1 : 0;
+		if (i > 0)
+			p_zeichen(&p, ';');
+		p_text(&p, SEITEN[k].lang[i], strlen(SEITEN[k].lang[i]));
+		p_zeichen(&p, ':');
+		p_text(&p, wort[v], lang[v]);
+		if (wichtig)
+			p_text(&p, "!important", 10);
+	}
+	umschreiben(&w, p.d ? p.d : "", p.n);
+	p_text(aus, w.d ? w.d : "", w.n);
+	free(p.d);
+	free(w.d);
+	svg_regel = svg;
+	genau = g;
+	logisch_umbenannt++;
+	return true;
+}
+
+/* K262: `fit-content`, `max-content`, `min-content`: 1, 2, 3; 0: keines */
+static int nach_inhalt(const char *s, size_t n)
+{
+	size_t k;
+	if (n > 5 && strncasecmp(s, "-moz-", 5) == 0)
+		s += 5, n -= 5;
+	else if (n > 8 && strncasecmp(s, "-webkit-", 8) == 0)
+		s += 8, n -= 8;
+	k = n > 4 ? n : 0;
+	return gleich_wort(s, k, "fit-content") || (n > 12 && strncasecmp(s, "fit-content(", 12) == 0) ? 1 :
+	       gleich_wort(s, k, "max-content") ? 2 : gleich_wort(s, k, "min-content") ? 3 : 0;
+}
+
 static bool y3_deklaration(struct puffer *aus, const char *name, size_t nn, const char *s, size_t n, const char *s0, size_t n0)
 {
 	size_t k, m = n;
@@ -2429,7 +3100,18 @@ static bool y3_deklaration(struct puffer *aus, const char *name, size_t nn, cons
 		if (b > 0 && s[b - 1] == '!') {
 			wichtig = true;
 			m = b - 1;
+			while (m > 0 && isspace((unsigned char)s[m - 1]))
+				m--;
 		}
+	}
+	/* aus einer Regel für `::placeholder` (ebnen): Nur ob er zu sehen ist,
+	 * merkt sich das Feld, für ns_platzhalter (c/formular.c) */
+	if (nn > 3 && strncmp(name, "ns-", 3) == 0) {
+		const bool farbe = gleich_wort(name + 3, nn - 3, "color");
+		if (farbe || gleich_wort(name + 3, nn - 3, "opacity"))
+			dekl_s(aus, &erste, "column-span",
+			       (farbe ? gleich_wort(s, m, "transparent") : m > 0 && strtod(s, NULL) == 0) ? "all" : "none", wichtig);
+		return true;
 	}
 	/* Eine Animation blendet es ein: Hier gibt es keine, es ist gleich da */
 	if (gleich_wort(name, nn, "opacity") && m > 0 && strtod(s, NULL) == 0) {
@@ -2437,6 +3119,33 @@ static bool y3_deklaration(struct puffer *aus, const char *name, size_t nn, cons
 		regel_um(s, s0, n0, &a, &e);
 		if (enthaelt(a, (size_t)(e - a), "animation"))
 			return true;
+	}
+	if (gleich_wort(name, nn, "visibility") && gleich_wort(s, m, "hidden") && (erscheint_beim_rollen(s, s0, n0) || ganze_seite(s, s0, n0)))
+		return true;
+	if (((gleich_wort(name, nn, "opacity") && gleich_wort(s, m, "0")) || (gleich_wort(name, nn, "display") && gleich_wort(s, m, "none"))) &&
+	    ganze_seite(s, s0, n0))
+		return true;
+	/* … oder blendet es für immer aus (ausblender_merken) */
+	if (ausblender[0] != '\0' && (gleich_wort(name, nn, "animation") || gleich_wort(name, nn, "animation-name"))) {
+		const char *a, *e;
+		size_t w = 0;
+		regel_um(s, s0, n0, &a, &e);
+		for (k = 0; k <= m; k++) {
+			if (k < m && !isspace((unsigned char)s[k]) && s[k] != ',')
+				continue;
+			if (wort_in(ausblender, s + w, k - w) && (enthaelt(a, (size_t)(e - a), "forwards") || enthaelt(a, (size_t)(e - a), "both")) &&
+			    !enthaelt(a, (size_t)(e - a), "infinite") && !enthaelt(a, (size_t)(e - a), "reverse") &&
+			    !enthaelt(a, (size_t)(e - a), "animation-timeline")) {
+				dekl_s(aus, &erste, "visibility", "hidden", true);
+				return true;
+			}
+			w = k + 1;
+		}
+	}
+	/* (`clip` gilt nur für freie Kästen, und fast nur die verstecken so) */
+	if (gleich_wort(name, nn, "clip-path") && form_leer(s, m)) {
+		dekl_s(aus, &erste, "clip", "rect(0,0,0,0)", wichtig);
+		return true;
 	}
 	/* Auswahl mit eigenem Pfeil (ns_auswahl_pfeil in c/formular.c) */
 	if ((gleich_wort(name, nn, "appearance") || gleich_wort(name, nn, "-webkit-appearance")) && gleich_wort(s, m, "none")) {
@@ -2448,12 +3157,28 @@ static bool y3_deklaration(struct puffer *aus, const char *name, size_t nn, cons
 		dekl_s(aus, &erste, "min-width", ".01px", wichtig);
 		return true;
 	}
+	if (seiten(aus, name, nn, s, m, wichtig))
+		return true;
+	if ((gleich_wort(name, nn, "width") || gleich_wort(name, nn, "inline-size")) && nach_inhalt(s, m) != 0) {
+		/* (ns_breite_art, ns_raster.h) */
+		static const char *const W[] = { "2000001px", "2000002px", "2000003px" };
+		dekl_s(aus, &erste, "width", W[nach_inhalt(s, m) - 1], wichtig);
+		return true;
+	}
+	if ((gleich_wort(name, nn, "height") || gleich_wort(name, nn, "block-size")) && nach_inhalt(s, m) != 0) {
+		dekl_s(aus, &erste, "height", "auto", wichtig);
+		return true;
+	}
 	if (gleich_wort(name, nn, "gap") || gleich_wort(name, nn, "grid-gap")) {
 		abstand(aus, 'g', s, m, wichtig);
 		return true;
 	}
 	if (nn > 6 && strncasecmp(name + nn - 4, "-gap", 4) == 0) {
 		abstand(aus, enthaelt(name, nn, "row") ? 'r' : 'c', s, m, wichtig);
+		return true;
+	}
+	if (gleich_wort(name, nn, "order")) {
+		reihenfolge(aus, s, m, wichtig);
 		return true;
 	}
 	for (k = 0; k < sizeof HILFE / sizeof HILFE[0]; k++)
@@ -2469,6 +3194,26 @@ static bool y3_deklaration(struct puffer *aus, const char *name, size_t nn, cons
 		radius(aus, s, m, wichtig);
 		return true;
 	}
+	/* `all: unset` nimmt vor allem Knöpfen und Feldern das Aussehen aus
+	 * res/default.css. `display` bleibt: Ein Knopf ist auch so ein Kasten. */
+	if (gleich_wort(name, nn, "all")) {
+		static const char *const WEG[][2] = {
+			{ "background", "transparent none" }, { "border", "0 none" }, { "margin", "0" }, { "padding", "0" },
+			{ "width", "auto" }, { "height", "auto" }, { "overflow", "visible" }, { "box-sizing", "content-box" },
+			{ "text-decoration", "none" }, { "color", "inherit" }, { "font", "inherit" }, { "text-align", "inherit" },
+		};
+		if (gleich_wort(s, m, "unset") || gleich_wort(s, m, "initial")) {
+			const char *a, *e;
+			regel_um(s, s0, n0, &a, &e);
+			for (e = a -= a > s0; a > s0 && strchr("{};", a[-1]) == NULL; a--)
+				;
+			/* für alles: Bilder behalten ihre Masse (`width="…"`) */
+			for (k = 0; k < sizeof WEG / sizeof WEG[0]; k++)
+				if ((k != 4 && k != 5) || memchr(a, '*', (size_t)(e - a)) == NULL)
+					dekl_s(aus, &erste, WEG[k][0], WEG[k][1], wichtig);
+		}
+		return true;
+	}
 	if (nn > 14 && nn < 30 && strncasecmp(name, "border-", 7) == 0 && strncasecmp(name + nn - 7, "-radius", 7) == 0 &&
 	    (enthaelt(name, nn, "top") || enthaelt(name, nn, "bottom"))) {
 		radius_ecke(aus, name, nn, s, m, wichtig);
@@ -2480,6 +3225,18 @@ static bool y3_deklaration(struct puffer *aus, const char *name, size_t nn, cons
 		static uint8_t tiefe;
 		const char *regel = svg_regel;
 		bool da = false;
+		struct woerter w = { 0 };
+		zerlegen(s, m, ' ', &w);
+		for (k = 0; k < w.n; k++)
+			if (gleich_wort(w.w[k], w.l[k], "fixed") || gleich_wort(w.w[k], w.l[k], "scroll") || gleich_wort(w.w[k], w.l[k], "local")) {
+				struct puffer p = { 0 };
+				p_text(&p, s, (size_t)(w.w[k] - s));
+				p_text(&p, w.w[k] + w.l[k], (size_t)(s + m - w.w[k]) - w.l[k]);
+				if (!p.fehler && !y3_deklaration(aus, name, nn, p.d, p.n, p.d, p.n))
+					dekl(aus, &erste, "background", p.d, p.n, wichtig);
+				free(p.d);
+				return true;
+			}
 		if (tiefe < 2) {
 			tiefe++;
 			da = hintergrund(aus, nn, s, m, wichtig, s0, n0);
@@ -2548,6 +3305,8 @@ static bool y3_deklaration(struct puffer *aus, const char *name, size_t nn, cons
 	if (gleich_wort(name, nn, "aspect-ratio")) {
 		char t[48], *e;
 		double b, h = 1;
+		if (enthaelt(s, m, "var(")) /* nicht ersetzt: ungültig */
+			return true;
 		for (k = 0; k < m && !isdigit((unsigned char)s[k]) && s[k] != '.'; k++)
 			;
 		m = m - k < sizeof t ? m - k : sizeof t - 1;
@@ -2575,15 +3334,17 @@ static bool y3_deklaration(struct puffer *aus, const char *name, size_t nn, cons
 		if (w.n < 2)
 			return false;
 		for (k = 0; k < w.n; k++) {
+			genau = true;
 			const bool gut = mass(w.w[k], w.l[k], &z, e, sizeof e);
+			genau = false;
 			if (gut && e[0] == 0 && zahlen < 2) {
 				dekl(aus, &erste, zahlen++ > 0 ? "flex-shrink" : "flex-grow", w.w[k], w.l[k], wichtig);
 				continue;
 			}
 			basis = w.w[k];
 			basis_n = w.l[k];
-			if (gut && fabs(z) < 1e6) {
-				basis_n = (size_t)snprintf(t, sizeof t, "%.4f%s", z, e[0] != 0 ? e : "px");
+			if (gut && fabs(z) < 3e6) {
+				basis_n = (size_t)snprintf(t, sizeof t, "%.6f%s", z, e[0] != 0 ? e : "px");
 				basis = t;
 			}
 		}
@@ -2594,11 +3355,17 @@ static bool y3_deklaration(struct puffer *aus, const char *name, size_t nn, cons
 	}
 	/* `filter: invert()`: Im dunklen Design machen Seiten so aus schwarzen
 	 * Zeichen weisse. Vererbt wie die Wirkung, gezeichnet in der Kopie von
-	 * framebuffer.c (umkehren) */
+	 * framebuffer.c (umkehren). Ein farbiger Schein (`::before` mit
+	 * `blur(120px)`) wäre eine harte Fläche hinter der Schrift: besser keiner */
 	if (gleich_wort(name, nn, "filter")) {
 		double z = 0;
 		for (k = 0; k + 7 < m; k++)
-			if (strncasecmp(s + k, "invert(", 7) == 0) {
+			if (strncasecmp(s + k, "blur(", 5) == 0 && strtod(s + k + 5, NULL) >= 24) {
+				const char *a, *e;
+				regel_um(s, s0, n0, &a, &e);
+				if (enthaelt(a, (size_t)(e - a), "content:"))
+					dekl_s(aus, &erste, "visibility", "hidden", wichtig);
+			} else if (strncasecmp(s + k, "invert(", 7) == 0) {
 				char *e;
 				z = s[k + 7] == ')' ? 1 : strtod(s + k + 7, &e);
 				z = s[k + 7] != ')' && *e == '%' ? z / 100 : z;
@@ -2608,6 +3375,40 @@ static bool y3_deklaration(struct puffer *aus, const char *name, size_t nn, cons
 	}
 	if (gleich_wort(name, nn, "color") && (enthaelt(s, m, "transparent") || gleich_wort(s, m, "#0000")))
 		return true;
+	if (gleich_wort(name, nn, "scale")) {
+		char t[48];
+		if (m < sizeof t - 8) {
+			snprintf(t, sizeof t, "scale(%.*s)", (int)m, s);
+			verschoben(aus, t, strlen(t), wichtig, s, s0, n0, 0);
+		}
+		return true;
+	}
+	if (nn == 4 && memcmp(name, "-w-", 3) == 0) {
+		char t[96];
+		struct puffer r = { 0 };
+		/* `calc(calc(1/2 * 100%) * -1)` */
+		if (rechnung(s, 0, m) > 0 && calc_rechnen(s, m, &r) && !r.fehler)
+			m = r.n;
+		if (m < sizeof t - 16) {
+			snprintf(t, sizeof t, "translate%c(%.*s)", name[3] - 32, (int)m, r.n > 0 ? r.d : s);
+			verschoben(aus, t, strlen(t), wichtig, s, s0, n0, name[3]);
+		}
+		free(r.d);
+		return true;
+	}
+	/* `translate: -100% 0` ist dasselbe wie `transform: translate(-100%, 0)` */
+	if (gleich_wort(name, nn, "translate")) {
+		struct woerter w = { 0 };
+		char t[96];
+		zerlegen(s, m, ' ', &w);
+		if (w.n > 0 && w.n < 4 && m < sizeof t - 16 && !gleich_wort(s, m, "none")) {
+			snprintf(t, sizeof t, "translate(%.*s%s%.*s)", (int)w.l[0], w.w[0], w.n > 1 ? "," : "", w.n > 1 ? (int)w.l[1] : 0, w.n > 1 ? w.w[1] : "");
+			verschoben(aus, t, strlen(t), wichtig, s, s0, n0, 0);
+		} else if (gleich_wort(s, m, "none")) {
+			verschoben(aus, s, m, wichtig, s, s0, n0, 0);
+		}
+		return false;
+	}
 	if (gleich_wort(name, nn, "transform")) {
 		const char *a, *e;
 		regel_um(s, s0, n0, &a, &e);
@@ -2619,7 +3420,7 @@ static bool y3_deklaration(struct puffer *aus, const char *name, size_t nn, cons
 			svg_farben(aus, name, nn, s, m, wichtig, s0);
 			p_zeichen(aus, ';');
 		}
-		verschoben(aus, s, m, wichtig, s0, n0);
+		verschoben(aus, s, m, wichtig, s, s0, n0, 0);
 		return false; /* bleibt als Lücke gezählt (c/css_luecken.c) */
 	}
 	/* `overflow: hidden auto` und `clip`: verwarf libcss */
@@ -2645,6 +3446,12 @@ static bool y3_deklaration(struct puffer *aus, const char *name, size_t nn, cons
 	if (gleich_wort(name, nn, "display")) {
 		struct woerter w;
 		zerlegen(s, m, ' ', &w);
+		/* libcss kennt `contents` nicht, `run-in` nutzt niemand
+		 * (box_construct_kopie in build.rs) */
+		if (w.n == 1 && gleich_wort(w.w[0], w.l[0], "contents")) {
+			dekl_s(aus, &erste, "display", "run-in", wichtig);
+			return true;
+		}
 		if (w.n == 1 && (gleich_wort(w.w[0], w.l[0], "grid") || gleich_wort(w.w[0], w.l[0], "inline-grid") ||
 				 gleich_wort(w.w[0], w.l[0], "flex") || gleich_wort(w.w[0], w.l[0], "inline-flex"))) {
 			dekl_s(aus, &erste, "display", w.l[0] == 4 ? "flex" : "inline-flex", wichtig);
@@ -2655,6 +3462,35 @@ static bool y3_deklaration(struct puffer *aus, const char *name, size_t nn, cons
 	}
 	if (gleich_wort(name, nn, "grid-template-columns")) {
 		spalten(aus, s, m, wichtig);
+		return true;
+	}
+	if (gleich_wort(name, nn, "grid-template-rows")) {
+		/* Welche Zeile nimmt, was übrig ist (`auto auto 1fr`)? Keine oder
+		 * mehrere: alle gleich viel (raster.c, ns_zeile_fr) */
+		static const char *const FR[] = { "auto", "avoid", "avoid-page", "auto", "avoid-column" };
+		struct woerter w;
+		size_t k, j, z = 0, fr = 0, zahl = 0;
+		zerlegen(s, m, ' ', &w);
+		for (k = 0; k < w.n; k++) {
+			if (w.l[k] == 0 || w.w[k][0] == '[')
+				continue;
+			z++;
+			for (j = 1; j + 1 < w.l[k]; j++) {
+				if ((w.w[k][j] | 32) == 'f' && (w.w[k][j + 1] | 32) == 'r' && isdigit((unsigned char)w.w[k][j - 1])) {
+					fr = z;
+					zahl += beginnt(w.w[k], 0, w.l[k], "repeat(") ? 2 : 1;
+					break;
+				}
+			}
+		}
+		k = zahl != 1 ? 0 : fr == z && z > 1 ? 4 : fr < 4 ? fr : 0;
+		dekl_s(aus, &erste, "break-inside", FR[k], wichtig);
+		if (k == 3) { /* (daran hängen sonst runde Ecken, c/ecken.c) */
+			const char *a, *e;
+			regel_um(s, s0, n0, &a, &e);
+			if (!enthaelt(a, (size_t)(e - a), "-radius"))
+				dekl_s(aus, &erste, "page-break-before", "right", wichtig);
+		}
 		return true;
 	}
 	if (gleich_wort(name, nn, "grid-column") || gleich_wort(name, nn, "grid-column-start") || gleich_wort(name, nn, "grid-column-end") ||
@@ -2705,7 +3541,7 @@ struct ebenen {
 		uint32_t ab; /* p.n vor dem Block */
 		uint32_t sel, sel_n, med, med_n; /* in p; n = 0: keiner */
 		uint8_t rang; /* Schicht, 0: keine */
-		bool weg;
+		bool weg, platz; /* platz: nur für `::placeholder` */
 	} e[EBENEN];
 	uint32_t n, tiefer; /* offene Blöcke; weitere, die niemand braucht */
 	bool regel, medium; /* offen in der Ausgabe */
@@ -2795,6 +3631,20 @@ static const char PSEUDO[] = "first-child link visited hover active focus lang f
 
 /* So viele Zeichen dürfen die Selektoren eines Texts ausgeschrieben kosten */
 static size_t sel_rest;
+
+/* Die Regel gilt nur `::placeholder`: selektoren() gibt die Felder selbst aus */
+static bool platzhalter;
+
+static bool nur_platzhalter(const char *s, size_t n)
+{
+	size_t i, j;
+	for (i = 0; i < n; i = j + 1) {
+		j = teil_ende(s, n, i);
+		if (!enthaelt(s + i, j - i, "::placeholder") && !enthaelt(s + i, j - i, "::-webkit-input-placeholder"))
+			return false;
+	}
+	return n > 0;
+}
 
 static void einzeln(struct puffer *aus, const char *s, size_t n, int tiefe);
 
@@ -2907,6 +3757,12 @@ static void einzeln(struct puffer *aus, const char *s, size_t n, int tiefe)
 			size_t j, m, zu = e - 1;
 			if (s[zu] != ')')
 				return;
+			/* `*:where(:not(html, img, svg …)) { all: unset }`: eine Rücksetzung
+			 * für alles. Sie wiegt nichts; `:not()` wöge mehr als jede Klasse. */
+			if ((i == 0 || (i == 1 && s[0] == '*')) && beginnt(s, 0, n, i == 0 ? ":where(:not(" : "*:where(:not(") && enthaelt(s + k, zu - k, "svg")) {
+				ersetzt(aus, s, n, 0, "*", 1, e, tiefe);
+				return;
+			}
 			for (; k < zu; k = j + 1) {
 				const char *r = s + k;
 				struct puffer t = { 0 };
@@ -2933,6 +3789,10 @@ static void einzeln(struct puffer *aus, const char *s, size_t n, int tiefe)
 		k = i + 1 + (i + 1 < n && s[i + 1] == ':');
 		if (gleich_wort(s + k, e - k, "any-link")) {
 			ersetzt(aus, s, n, i, ":link", 5, e, tiefe);
+			return;
+		}
+		if (platzhalter && k == i + 2 && (gleich_wort(s + k, e - k, "placeholder") || gleich_wort(s + k, e - k, "-webkit-input-placeholder"))) {
+			ersetzt(aus, s, n, i, i > gruppe ? "" : "input", i > gruppe ? 0 : 5, e, tiefe);
 			return;
 		}
 		if (!wort_in(PSEUDO, s + k, name_ende(s, n, k) - k) || (name_ende(s, n, k) < e && s[e - 1] != ')'))
@@ -3040,6 +3900,117 @@ static bool bedingung(struct puffer *aus, const char *s, size_t n)
 	return true;
 }
 
+/* Länge s[0..n) in Pixeln */
+static bool breite_px(const char *s, size_t n, double *px)
+{
+	char einheit[8];
+	trimmen(&s, &n);
+	if (n == 0 || !mass(s, n, px, einheit, sizeof einheit))
+		return false;
+	*px *= einheit[0] != '\0' ? je_einheit(einheit) : 0;
+	return *px >= 0;
+}
+
+/* `a < b`, `a >= b` … mit dem Zeichen op[0..n): 1, −1, 0: unbekannt */
+static int breite_vergleich(double a, const char *op, size_t n, double b)
+{
+	bool ja;
+	if (n == 0 || n > 2 || (n == 2 && op[1] != '='))
+		return 0;
+	if (op[0] == '<')
+		ja = n == 2 ? a <= b : a < b;
+	else if (op[0] == '>')
+		ja = n == 2 ? a >= b : a > b;
+	else
+		return 0;
+	return ja ? 1 : -1;
+}
+
+/* Inhalt einer Klammer: `min-width: 50em`, `width >= 50em`,
+ * `30em < width <= 50em`. 1: gilt, −1: gilt nicht, 0: fragt nach anderem */
+static int breite_klammer(const char *s, size_t n)
+{
+	const double schirm = 640; /* wie je_einheit() */
+	double v;
+	size_t i, a, e;
+	int links = 1, rechts = 1;
+	trimmen(&s, &n);
+	if (beginnt(s, 0, n, "min-width") || beginnt(s, 0, n, "max-width")) {
+		for (i = 9; i < n && isspace((unsigned char)s[i]); i++)
+			;
+		if (i >= n || s[i] != ':' || !breite_px(s + i + 1, n - i - 1, &v))
+			return 0;
+		return ((s[1] | 32) == 'i' ? schirm >= v : schirm <= v) ? 1 : -1;
+	}
+	for (i = 0; i < n && !beginnt(s, i, n, "width"); i++)
+		;
+	e = i + 5;
+	if (i >= n || (e < n && namenszeichen(s[e])))
+		return 0;
+	while (i > 0 && isspace((unsigned char)s[i - 1]))
+		i--;
+	while (e < n && isspace((unsigned char)s[e]))
+		e++;
+	if (i == 0 && e == n)
+		return 0;
+	if (i > 0) {
+		for (a = i; a > 0 && strchr("<>=", s[a - 1]) != NULL; a--)
+			;
+		if (!breite_px(s, a, &v))
+			return 0;
+		links = breite_vergleich(v, s + a, i - a, schirm);
+	}
+	if (e < n) {
+		for (a = e; a < n && strchr("<>=", s[a]) != NULL; a++)
+			;
+		if (!breite_px(s + a, n - a, &v))
+			return 0;
+		rechts = breite_vergleich(schirm, s + e, a - e, v);
+	}
+	return links == 0 || rechts == 0 ? 0 : links < 0 || rechts < 0 ? -1 : 1;
+}
+
+/* K269: Steht fest, ob „@media …“ s[0..n) auf diesem Gerät gilt (Bildschirm,
+ * Breite)? 1: gilt immer, −1: nie, 0: Es fragt auch nach anderem.
+ * Eigene Eigenschaften ersetzen wir, bevor libcss die Abfragen prüft:
+ * `@media (width >= 50em) { :root { --rand: 18rem } }` schob sonst die Seite
+ * um eine Spalte zur Seite, die es gar nicht gibt (esphome.io). */
+static int breite_abfrage(const char *s, size_t n)
+{
+	bool offen = false;
+	size_t i, j;
+	trimmen(&s, &n);
+	if (n <= 6)
+		return 0;
+	for (i = 6; i < n; i = j + 1) {
+		struct puffer p = { 0 };
+		struct woerter w = { 0 };
+		int gilt = 1;
+		j = teil_ende(s, n, i);
+		if (!bedingung(&p, s + i, j - i))
+			gilt = leer(s + i, j - i) ? 0 : -1;
+		else if (p.n > 0)
+			zerlegen(p.d, p.n, ' ', &w);
+		for (size_t k = 0; k < w.n; k++) {
+			const bool klammer_ = w.w[k][0] == '(' && w.l[k] > 2 && w.w[k][w.l[k] - 1] == ')';
+			const int r = klammer_ ? breite_klammer(w.w[k] + 1, w.l[k] - 2) : 0;
+			if (!klammer_ && !gleich_wort(w.w[k], w.l[k], "and")) {
+				gilt = 0;
+				break;
+			}
+			if (klammer_ && gilt >= 0)
+				gilt = r < 0 ? -1 : r == 0 ? 0 : gilt;
+		}
+		if (p.fehler || w.n == WOERTER)
+			gilt = 0;
+		free(p.d);
+		if (gilt > 0)
+			return 1;
+		offen |= gilt == 0;
+	}
+	return offen ? 0 : -1;
+}
+
 /* Gilt ein Stylesheet mit diesem media-Attribut für den Bildschirm? Breiten
  * misst je_einheit(); was wir nicht kennen, gilt. */
 bool ns_medien_schirm(const char *m);
@@ -3126,7 +4097,7 @@ static bool kann(const char *s, size_t n, int tiefe)
 {
 	static const char NAMEN[] = "display gap grid-gap row-gap column-gap grid-template-columns flex flex-wrap flex-direction color background "
 				    "background-color background-size width height margin padding position float opacity border-radius box-shadow aspect-ratio";
-	static const char *const FEHLT[] = { "sticky", "lab", "lch", "color-mix", "color(", "subgrid", "masonry", "contents" };
+	static const char *const FEHLT[] = { "sticky", "lab", "lch", "color-mix", "color(", "subgrid", "masonry" };
 	struct woerter w;
 	size_t k, j;
 	bool ja = false, umgekehrt = false, und = false, erste = true;
@@ -3292,10 +4263,12 @@ static void hinab(struct ebenen *k, struct puffer *aus, const char *s, size_t n)
 			s += a < n ? a + 1 : n;
 			n = z < n ? z - a - 1 : 0;
 		}
+		platzhalter = e.platz = nur_platzhalter(s, n);
 		selektoren(&t, s, n, p + o.sel, o.sel_n);
+		platzhalter = false;
 		e.sel = e.ab;
 		e.sel_n = (uint32_t)t.n;
-		e.weg = t.n == 0;
+		e.weg = t.n == 0 || o.platz; /* in `::placeholder` trifft `&` nichts */
 	} else if (beginnt(s, 0, n, "@media") || beginnt(s, 0, n, "@container")) {
 		const size_t a = s[1] == 'm' || s[1] == 'M' ? 6 : 10;
 		e.weg = !abfrage(&t, s + a, n - a, p + o.med, o.med_n, a == 10);
@@ -3405,6 +4378,7 @@ static void ebnen(struct ebenen *k, struct puffer *aus, const char *s, size_t n)
 			p_zeichen(aus, '{');
 			k->regel = true;
 		}
+		p_text(aus, "ns-", e->platz ? 3 : 0);
 		p_text(aus, s + a, i - a);
 		p_zeichen(aus, ';');
 	}
@@ -3458,16 +4432,217 @@ static size_t bauteil(const char *s, size_t n)
 
 /* Angaben s[0..n) ohne eigene Eigenschaften ersetzt nach `aus`; `nur`: nur
  * die, in denen eine aus ort.text vorkommt */
+/* Farbe s[0..n) als 0xAARRGGBB: `#…`, rgb(), rgba(), weiss, schwarz, durchsichtig */
+static bool farbe_lesen(const char *s, size_t n, uint32_t *f)
+{
+	size_t i, k;
+	while (n > 0 && isspace((unsigned char)*s)) {
+		s++;
+		n--;
+	}
+	while (n > 0 && isspace((unsigned char)s[n - 1]))
+		n--;
+	if (n > 3 && n <= 9 && s[0] == '#') {
+		uint32_t w = 0;
+		for (i = 1; i < n; i++) {
+			const char c = s[i] | 32;
+			if (!isxdigit((unsigned char)c))
+				return false;
+			w = w << 4 | (uint32_t)(c <= '9' ? c - '0' : c - 'a' + 10);
+			if (n <= 5)
+				w = w << 4 | (w & 15);
+		}
+		if (n == 6 || n == 8)
+			return false;
+		*f = n == 4 || n == 7 ? 0xFF000000u | w : w >> 8 | w << 24;
+		return true;
+	}
+	if (n >= 10 && n < 60 && strncasecmp(s, "rgb", 3) == 0 && s[n - 1] == ')') {
+		char t[60], *p = t, *e;
+		double z[4] = { 0, 0, 0, 1 };
+		memcpy(t, s, n - 1);
+		t[n - 1] = 0;
+		p += s[3] == '(' ? 4 : 5;
+		for (k = 0; k < 4; k++) {
+			while (isspace((unsigned char)*p) || *p == ',' || *p == '/')
+				p++;
+			const double w = strtod(p, &e);
+			if (e == p)
+				break;
+			z[k] = w;
+			p = e;
+			if (*p == '%') {
+				z[k] *= k == 3 ? .01 : 2.55;
+				p++;
+			}
+		}
+		if (k < 3 || *p != 0)
+			return false;
+		for (*f = 0, i = 0; i < 4; i++) {
+			const double w = i == 0 ? z[3] * 255 : z[i - 1];
+			*f = *f << 8 | (uint32_t)(w < 0 ? 0 : w > 255 ? 255 : w + .5);
+		}
+		return true;
+	}
+	*f = gleich_wort(s, n, "white") ? 0xFFFFFFFFu : gleich_wort(s, n, "black") ? 0xFF000000u : 0;
+	return *f != 0 || gleich_wort(s, n, "transparent");
+}
+
+/* `color: var(--x)` und ihre Geschwister s[0..n) mit Merker nach `aus` */
+static bool farbe_merken(struct puffer *aus, const char *s, size_t n)
+{
+	static const char *const NAMEN[] = { "color", "background-color", "background", "border-color", "border-top-color", "border-bottom-color" };
+	struct puffer p = { 0 };
+	size_t d = 0, a, b, k, i;
+	uint32_t f, h;
+	char t[32];
+	bool gut, schrift, rgb;
+	size_t v, e, na, ne, wn;
+	const char *w;
+	while (n > 0 && isspace((unsigned char)*s)) {
+		s++;
+		n--;
+	}
+	while (d < n && s[d] != ':')
+		d++;
+	for (k = d; k > 0 && isspace((unsigned char)s[k - 1]); k--)
+		;
+	for (i = 0; i < sizeof NAMEN / sizeof NAMEN[0] && !gleich_wort(s, k, NAMEN[i]); i++)
+		;
+	if (i == sizeof NAMEN / sizeof NAMEN[0])
+		return false;
+	schrift = i == 0;
+	for (a = d + 1; a < n && isspace((unsigned char)s[a]); a++)
+		;
+	/* auch `rgb(var(--x))` und `rgba(var(--x), .75)` */
+	rgb = beginnt(s, a, n, "rgb(") || beginnt(s, a, n, "rgba(");
+	for (v = rgb ? a + (s[a + 3] == '(' ? 4 : 5) : a; v < n && isspace((unsigned char)s[v]); v++)
+		;
+	if (!beginnt(s, v, n, "var(") || (e = klammer_ende(s, n, v + 4)) >= n)
+		return false;
+	b = rgb ? klammer_ende(s, n, e + 1) : e;
+	if (b >= n)
+		return false;
+	b++;
+	for (na = v + 4; isspace((unsigned char)s[na]); na++)
+		;
+	for (ne = na; namenszeichen(s[ne]); ne++)
+		;
+	for (i = b; i < n && isspace((unsigned char)s[i]); i++)
+		;
+	if (i < n && s[i] != '!')
+		return false;
+	var_ersetzen(&p, s + a, b - a, 0);
+	/* (`color: transparent` lässt y3_deklaration weg: Schrift aus einem Verlauf) */
+	/* (`--alpha` in derselben Regel hindert `rgba(var(--x), var(--alpha))` nicht) */
+	gut = !p.fehler && (rgb ? !eigen_suchen(s + na, ne - na, &w, &wn) : !ort.treffer) && p.d != NULL && farbe_lesen(p.d, p.n, &f) && !(schrift && f >> 24 == 0);
+	free(p.d);
+	if (!gut)
+		return false;
+	h = (hash(s + na, ne - na) & ~1u) | rgb;
+	for (d = ort_farben_n; d > 0 && (ort_farben[d - 1].name != h || ort_farben[d - 1].farbe != f); d--)
+		;
+	if (d-- == 0) {
+		d = ort_farben_n;
+		if (d == ORT_FARBEN)
+			return false;
+		if (d % 256 == 0) {
+			void *neu = realloc(ort_farben, (d + 256) * sizeof *ort_farben);
+			if (neu == NULL)
+				return false;
+			ort_farben = neu;
+		}
+		ort_farben[d].name = h;
+		ort_farben[d].farbe = f;
+		ort_farben_n++;
+	}
+	p_text(aus, s, k);
+	snprintf(t, sizeof t, ":rgba(90,%u,%u,0)", (unsigned)(d >> 8), (unsigned)(d & 255));
+	p_text(aus, t, strlen(t));
+	p_text(aus, s + i, n - i);
+	return true;
+}
+
+/* select.c-Kopie: Farbe eines fertig gewählten Stils */
+void ns_farbe_am_ort(uint32_t *farbe, void *knoten, css_select_handler *h, void *pw);
+void ns_farbe_am_ort(uint32_t *farbe, void *knoten, css_select_handler *h, void *pw)
+{
+	const size_t nr = *farbe & 0xFFFF;
+	uint16_t passt[32];
+	uint32_t name;
+	size_t k, n, tief;
+	bool rgb;
+	int sprung = 0;
+	if ((*farbe & 0xFFFF0000u) != ORT_MERKER || nr >= ort_farben_n)
+		return;
+	*farbe = ort_farben[nr].farbe;
+	name = ort_farben[nr].name & ~1u;
+	rgb = ort_farben[nr].name & 1;
+suchen:
+	for (n = 0, k = ort_setzer_n; k-- > 0 && n < sizeof passt / sizeof passt[0]; )
+		if (ort_setzer[k].name == name)
+			passt[n++] = (uint16_t)k;
+	for (tief = 0; n > 0 && knoten != NULL && tief < 100; tief++) {
+		for (k = 0; k < n; k++) {
+			struct ort_setzer *z = &ort_setzer[passt[k]];
+			bool ja = false;
+			if (h->node_has_class(pw, knoten, z->klasse, &ja) != CSS_OK || !ja)
+				continue;
+			if (!z->gelesen) {
+				struct puffer p = { 0 };
+				const size_t wl = strlen(z->wert);
+				/* `--knopf: var(--schrift)`: Was --schrift ist, sagt wieder der Ort */
+				if (beginnt(z->wert, 0, wl, "var(") && klammer_ende(z->wert, wl, 4) == wl - 1) {
+					size_t i = 4, e;
+					while (isspace((unsigned char)z->wert[i]))
+						i++;
+					for (e = i; namenszeichen(z->wert[e]); e++)
+						;
+					z->weiter = hash(z->wert + i, e - i) & ~1u;
+				}
+				ort.sel_n = ort.text_n = 0;
+				var_rest = 1u << 14;
+				var_ersetzen(&p, z->wert, strlen(z->wert), 0);
+				z->gueltig = !p.fehler && p.d != NULL && ((z->tripel = tripel_lesen(p.d, p.n, &z->farbe)) || farbe_lesen(p.d, p.n, &z->farbe));
+				z->gelesen = true;
+				free(p.d);
+				free(z->wert);
+				z->wert = NULL;
+			}
+			if (z->gueltig && z->tripel == rgb)
+				*farbe = rgb ? (*farbe & 0xFF000000u) | (z->farbe & 0xFFFFFFu) : z->farbe;
+			if (z->weiter != 0 && sprung++ < 4) {
+				name = z->weiter; /* am selben Element beginnend */
+				goto suchen;
+			}
+			return;
+		}
+		if (h->parent_node(pw, knoten, &knoten) != CSS_OK)
+			return;
+	}
+}
+
 static void angaben_ersetzen(struct puffer *aus, const char *s, size_t n, bool nur)
 {
 	size_t i, e, vor;
+	const char *w;
+	const bool klein = eigen_suchen("--tw-scale-x", 12, &w, &vor); /* `scale-0` */
 	for (i = 0; i < n && !aus->fehler; i = e + 1) {
 		e = wert_ende(s, n, i);
-		if (e == i || (s[i] == '-' && s[i + 1] == '-'))
-			continue;
 		vor = aus->n;
+		if (e - i > sizeof TW + 1 && memcmp(s + i, TW, sizeof TW - 1) == 0 && (s[i + sizeof TW - 1] | 1) == 'y' && s[i + sizeof TW] == ':' && !nur) {
+			p_text(aus, "-w-", 3);
+			var_ersetzen(aus, s + i + sizeof TW - 1, e - i - sizeof TW + 1, 0);
+			p_zeichen(aus, ';');
+			continue;
+		}
+		if (e == i || (s[i] == '-' && s[i + 1] == '-') || (!klein && enthaelt(s + i, e - i, "var(--tw-translate-")))
+			continue;
 		ort.treffer = false;
-		var_ersetzen(aus, s + i, e - i, 0);
+		if (nur || !ns_css_ort || !farbe_merken(aus, s + i, e - i)) {
+			ort.treffer = false;
+			var_ersetzen(aus, s + i, e - i, 0);
+		}
 		p_zeichen(aus, ';');
 		if (nur && !ort.treffer && !aus->fehler)
 			aus->d[aus->n = vor] = 0;
@@ -3509,6 +4684,40 @@ static void merken(const char *sel, size_t sn, const char *t, size_t tn)
 			*(staemme[i] != NULL ? stamm_ende[i] : &staemme[i]) = x;
 			stamm_ende[i] = &x->naechster;
 		}
+	}
+}
+
+/* Klassen des Elements, dessen `style` gerade gelesen wird (box_construct.c) */
+static const char *el_klassen;
+static size_t el_klassen_n;
+
+void ns_css_element(const char *k, size_t n)
+{
+	el_klassen = k;
+	el_klassen_n = n;
+}
+
+/* `style="--x: 126px"` und `.a { margin-top: var(--x) }`: Die Angaben der
+ * Klassen, in denen eine Eigenschaft aus ort.text vorkommt */
+static void klassen_angaben(struct puffer *a)
+{
+	size_t i, e;
+	char w[128];
+	for (i = 0; i < el_klassen_n; i = e) {
+		const struct stamm *x;
+		size_t l;
+		while (i < el_klassen_n && isspace((unsigned char)el_klassen[i]))
+			i++;
+		for (e = i; e < el_klassen_n && !isspace((unsigned char)el_klassen[e]); e++)
+			;
+		l = e - i + 1;
+		if (l < 2 || l > sizeof w)
+			continue;
+		w[0] = '.';
+		memcpy(w + 1, el_klassen + i, l - 1);
+		for (x = staemme[hash(w, bauteil(w, l)) % 64]; x != NULL; x = x->naechster)
+			if (x->ab == 0 && x->bis == l && x->sel_n == l && memcmp(x->sel, w, l) == 0)
+				angaben_ersetzen(a, x->text, x->text_n, true);
 	}
 }
 
@@ -3580,6 +4789,7 @@ SCHNELL static void regeln(struct puffer *aus, const char *s, size_t n, bool med
 			tn = wert_ende(t, n - i - 1, b);
 			if (t[b] == '-' && t[b + 1] == '-') {
 				eigen = true;
+				andere |= tn - b > sizeof TW && memcmp(t + b, TW, sizeof TW - 1) == 0;
 				continue;
 			}
 			andere = true;
@@ -3636,6 +4846,7 @@ SCHNELL static void umschreiben(struct puffer *aus, const char *s, size_t n)
 					continue;
 				}
 				wert_ab = v1;
+				genau = rechnet_genau(s + a, i - a);
 			}
 			for (k = 0; k < sizeof LOGISCH / sizeof LOGISCH[0]; k++) {
 				size_t m = strlen(LOGISCH[k][0]);
@@ -3656,7 +4867,7 @@ SCHNELL static void umschreiben(struct puffer *aus, const char *s, size_t n)
 			continue;
 		}
 		if (s[i] == '{' || s[i] == ';')
-			name_erwartet = true;
+			name_erwartet = true, genau = false;
 		else if (!isspace((unsigned char)s[i]))
 			name_erwartet = false;
 		if (i >= calc_ab && rechnung(s, i, n) > 0 && (i == 0 || !namenszeichen(s[i - 1]))) {
@@ -3680,7 +4891,26 @@ SCHNELL static void umschreiben(struct puffer *aus, const char *s, size_t n)
 				}
 			}
 		}
+		/* Adressen bleiben, wie sie sind (`url(/m/3e5fa1.png)`) */
+		if (i < wert_ab && beginnt(s, i, n, "url(")) {
+			const size_t e = klammer_ende(s, n, i + 4);
+			p_text(aus, s + i, e - i);
+			i = e;
+			continue;
+		}
+		/* K263: `-1e4px`, so kürzen Werkzeuge -10000px */
+		if (i < wert_ab && isdigit((unsigned char)s[i]) && i + 2 < n && (s[i + 1] | 32) == 'e' && s[i + 2] > '0' && s[i + 2] < '7' &&
+		    (i + 3 >= n || !isdigit((unsigned char)s[i + 3])) && i > 0 && (s[i - 1] == '-' ? i < 2 || !namenszeichen(s[i - 2]) : !namenszeichen(s[i - 1])) && s[i - 1] != '#' && s[i - 1] != '.') {
+			p_zeichen(aus, s[i]);
+			p_text(aus, "000000", (size_t)(s[i + 2] - '0'));
+			i += 3;
+			continue;
+		}
 		p_zeichen(aus, s[i]);
+		if (s[i] == '-' && i + 1 < n && isdigit((unsigned char)s[i + 1])) {
+			i++;
+			continue;
+		}
 		/* mitten in einem Wort beginnt nichts davon: am Stück */
 		if (namenszeichen(s[i++])) {
 			size_t a = i;
@@ -3718,18 +4948,67 @@ SCHNELL static void ohne_kommentare(struct puffer *a, const char *s, size_t n)
 		p_text(a, s + ab, n - ab);
 }
 
+/* `<body style="--farbe: …">` (zoo.ch gibt so jeder Seite ihre Farben) geht
+ * den Stylesheets vor. Bis <body> da ist, fragt es jedes Stück. */
+static void wurzel_stil(void)
+{
+	const size_t max = 4096;
+	char *t;
+	if (stil_seite == seite_nr || (t = malloc(max)) == NULL)
+		return;
+	for (int body = 0; body < 2; body++) {
+		uint32_t *const gelesen = body ? &stil_seite : &stil_html;
+		if (*gelesen == seite_nr || !ns_wurzel_attribut(body, "style", 5, t, max))
+			continue;
+		*gelesen = seite_nr;
+		if (strstr(t, "--") == NULL)
+			continue;
+		von_wurzel = true;
+		sammeln(t, strlen(t), true);
+		von_wurzel = false;
+		for (const struct luecke *l = luecken; l != NULL; l = l->naechste)
+			stil_spaet |= l->seite == seite_nr && l->eigen;
+	}
+	free(t);
+}
+
+static bool vorab;
+
+/* Ein langer Text kommt auf einmal (<style>, aus dem Speicher) und geht in
+ * Stücken durch: seine Eigenschaften zuerst, aus dem ganzen Text. Nur am
+ * Anfang des Stylesheets `k`, denn später beginnt ein Stück aus dem Netz mitten
+ * in einer Regel, und nur bis zum letzten `}`. NULL: fertig */
+struct rest;
+static struct rest **rest_von(const void *k);
+
+void ns_css_vorab(const void *k, const char *s, size_t n)
+{
+	vorab = s != NULL && nochmal == NULL && *rest_von(k) == NULL && memchr(s, 0, n) == NULL;
+	while (vorab && n > 0 && s[n - 1] != '}')
+		n--;
+	if (vorab) {
+		wurzel_stil();
+		sammeln(s, n, false);
+	}
+}
+
 /* Ganzer Text: sammeln, einebnen (`k`: Stylesheet), var() ersetzen,
  * umschreiben. Ergebnis mit malloc (Aufrufer gibt frei) oder NULL (kein
  * Speicher). Ein zu grosses Stylesheet bleibt, wie es ist, ohne @-Regeln. */
 static char *vorbereiten(const char *s, size_t n, struct ebenen **k, size_t *aus_n)
 {
 	struct puffer a = { 0 }, b = { 0 };
-	if (nochmal == NULL)
+	if (nochmal == NULL && !vorab) {
+		if (k != NULL)
+			wurzel_stil();
 		sammeln(s, n, k == NULL);
+	}
 	var_rest = 8 * n + (1u << 20);
 	if (k == NULL) {
 		ort.text = s;
 		ort.text_n = n <= EIGEN_MAX ? n : 0;
+		if (ort.text_n > 0 && el_klassen_n > 0 && enthaelt(s, n, "--"))
+			klassen_angaben(&a);
 		angaben_ersetzen(&a, s, n, false);
 		ort.text_n = 0;
 	} else {
@@ -3894,6 +5173,7 @@ void ns_css_dabei(const void *k, const char *s, size_t n)
 {
 	struct luecke *l = *luecke_von(k);
 	struct puffer p = { 0 };
+	wurzel_stil();
 	if (l == NULL || l->seite == seite_nr)
 		return;
 	l->seite = seite_nr;
@@ -3913,6 +5193,11 @@ bool ns_css_nochmal(const void *k)
 	struct luecke *l = k != NULL ? *luecke_von(k) : NULL;
 	uint32_t i, j;
 	nochmal = NULL;
+	if (l != NULL && l->eigen && stil_spaet) {
+		l->n = 0;
+		nochmal = l;
+		return true;
+	}
 	for (i = 0; l != NULL && vars != NULL && i < l->n; i++)
 		for (j = l->namen[i] & (VAR_PLAETZE - 1); vars[j].name != NULL; j = (j + 1) & (VAR_PLAETZE - 1))
 			if ((hash(vars[j].name, strlen(vars[j].name)) & ~FREMD) == (l->namen[i] & ~FREMD) && (l->namen[i] < FREMD || vars[j].vorrang != V_FREMD)) {
@@ -3921,6 +5206,13 @@ bool ns_css_nochmal(const void *k)
 				return true;
 			}
 	return false;
+}
+
+/* Braucht ns_css_nochmal() (oder ns_css_dabei()) den Text von `k` vielleicht noch? */
+bool ns_css_text_offen(const void *k)
+{
+	const struct luecke *l = *luecke_von(k);
+	return l != NULL && (l->n > 0 || (l->eigen && stil_spaet) || l->seite != seite_nr);
 }
 
 /* Stylesheet `k` verworfen (Abbruch): Platz freigeben */
@@ -3947,10 +5239,12 @@ void ns_css_variablen_leeren(void)
 {
 	size_t i;
 	seite_nr++;
+	stil_spaet = false;
+	rem_px = 16;
 	schema = -1;
 	schema_vorrang = 0;
-	schublade = mittig = ns_css_svg = false;
-	schublade_namen[0] = 0;
+	schublade = mittig = mittig_y = ganz_y = ns_css_svg = false;
+	schublade_namen[0] = ausblender[0] = 0;
 	schichten.n = 0;
 	while (angaben != NULL) {
 		struct angaben *g = angaben;
@@ -3964,6 +5258,7 @@ void ns_css_variablen_leeren(void)
 			free(x);
 		}
 	stamm_bytes = 0;
+	setzer_leeren();
 	if (vars == NULL)
 		return;
 	for (i = 0; i < VAR_PLAETZE; i++) {

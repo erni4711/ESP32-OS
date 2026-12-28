@@ -15,8 +15,10 @@
  * B8:
  *   „ms:D:x0:y0:x1:y1“ Ziehen mit gedrückter Taste 1 (Text markieren), wie
  *                 die Geste „Halten, dann Ziehen“ am Board
+ *   „ms:R:x:y“    länger halten (rechte Maustaste)
  * Q2.1: im Text „\l“ / „\r“ = Pfeil links / rechts (Tasten <- und -> der
  *                 Bildschirmtastatur)
+ *   „ms:A:adresse“ Adresse öffnen, wie über die Adressleiste
  *
  * H4: Mit einem Massstab ungleich 1 (ns_probe_lauf, `mass` in Vierteln)
  * zeichnet NetSurf über c/nativ.c in einen Puffer in Gerätepunkten (RGB565),
@@ -33,6 +35,10 @@
 #include "nsfb.h"
 #include "surface.h"
 #include "plot.h"
+
+#include "utils/errors.h"
+#include "utils/nsurl.h"
+#include "netsurf/browser_window.h"
 
 #include "nativ.h"
 
@@ -57,7 +63,7 @@ static long jetzt_ms(void);
 #define MAX_EREIGNISSE 2048
 static struct {
 	long ms;
-	char art; /* 'K' Tippen, 'T' Text, 'S' Scrollen, 'Q' quer, 'Z' Zoom, 'D' Ziehen, 'J' mit/ohne JavaScript */
+	char art; /* 'K' Tippen, 'T' Text, 'A' Adresse, 'S' Scrollen, 'Q' quer, 'Z' Zoom, 'D' Ziehen, 'J' mit/ohne JavaScript */
 	int x, y, wert, x1, y1;
 	char text[96];
 } schritte[MAX_SCHRITTE];
@@ -69,12 +75,22 @@ void ns_touch_zoom(double faktor);
 /* Menü „Mit JavaScript laden“ */
 struct browser_window *ns_tab_bw(void);
 void ns_ohne_js_umschalten(struct browser_window *bw);
+static void adresse_oeffnen(const char *adresse);
 static int n_schritte, naechster_schritt;
 /* NS_TEST_ENDE: Steht das in der Konsole, ist der Lauf fertig (sonst nach
  * seiner Zeit) */
 static const char *ende_text;
 static nsfb_event_t ereignisse[MAX_EREIGNISSE];
 static int erstes, letztes;
+
+static void adresse_oeffnen(const char *adresse)
+{
+	nsurl *url;
+	if (nsurl_create(adresse, &url) == NSERROR_OK) {
+		browser_window_navigate(ns_tab_bw(), url, NULL, BW_NAVIGATE_HISTORY, NULL, NULL, NULL);
+		nsurl_unref(url);
+	}
+}
 
 static void skript_lesen(void)
 {
@@ -97,6 +113,10 @@ static void skript_lesen(void)
 			   &schritte[n_schritte].y, &schritte[n_schritte].x1, &schritte[n_schritte].y1) == 5) {
 			schritte[n_schritte].art = 'D';
 			n_schritte++;
+		} else if (strstr(teil, ":R:") != NULL &&
+		    sscanf(teil, "%ld:R:%d:%d", &schritte[n_schritte].ms, &schritte[n_schritte].x, &schritte[n_schritte].y) == 3) {
+			schritte[n_schritte].art = 'R';
+			n_schritte++;
 		} else if (strstr(teil, ":S:") != NULL &&
 		    sscanf(teil, "%ld:S:%d:%d:%d", &schritte[n_schritte].ms, &schritte[n_schritte].wert,
 			   &schritte[n_schritte].x, &schritte[n_schritte].y) == 4) {
@@ -113,6 +133,9 @@ static void skript_lesen(void)
 			n_schritte++;
 		} else if (strstr(teil, ":J:") != NULL && sscanf(teil, "%ld:J:", &schritte[n_schritte].ms) == 1) {
 			schritte[n_schritte].art = 'J';
+			n_schritte++;
+		} else if (strstr(teil, ":A:") != NULL && sscanf(teil, "%ld:A:%95s", &schritte[n_schritte].ms, schritte[n_schritte].text) == 2) {
+			schritte[n_schritte].art = 'A';
 			n_schritte++;
 		} else if (sscanf(teil, "%ld:T:", &schritte[n_schritte].ms) == 1 && strstr(teil, ":T:") != NULL) {
 			schritte[n_schritte].art = 'T';
@@ -185,6 +208,10 @@ static void schritte_ausloesen(void)
 			dazu(NSFB_EVENT_MOVE_ABSOLUTE, 0, x, y);
 			dazu(NSFB_EVENT_KEY_DOWN, NSFB_KEY_MOUSE_1, 0, 0);
 			dazu(NSFB_EVENT_KEY_UP, NSFB_KEY_MOUSE_1, 0, 0);
+		} else if (schritte[naechster_schritt].art == 'R') {
+			dazu(NSFB_EVENT_MOVE_ABSOLUTE, 0, x, y);
+			dazu(NSFB_EVENT_KEY_DOWN, NSFB_KEY_MOUSE_3, 0, 0);
+			dazu(NSFB_EVENT_KEY_UP, NSFB_KEY_MOUSE_3, 0, 0);
 		} else if (schritte[naechster_schritt].art == 'S') {
 			/* wie die Fläche am Board: Pixel sammeln, ein Mausrad-Ereignis */
 			int px = schritte[naechster_schritt].wert;
@@ -206,6 +233,9 @@ static void schritte_ausloesen(void)
 			dazu(NSFB_EVENT_KEY_UP, NSFB_KEY_MOUSE_1, 0, 0);
 		} else if (schritte[naechster_schritt].art == 'J') {
 			ns_ohne_js_umschalten(ns_tab_bw());
+		} else if (schritte[naechster_schritt].art == 'A') {
+			adresse_oeffnen(t);
+			dazu(NSFB_EVENT_MOVE_ABSOLUTE, 0, x, y);
 		} else if (schritte[naechster_schritt].art == 'Z') {
 			ns_touch_zoom(schritte[naechster_schritt].wert / 100.0);
 			/* ein Ereignis, damit die Hauptschleife einen Durchlauf macht */
@@ -415,7 +445,9 @@ int ns_probe_lauf(const char *url, int breite, int hoehe, int ms, int js, int m,
 {
 	static bool angemeldet;
 	char wtext[16], htext[16], jstext[32];
-	char *argv[] = { "netsurf", jstext, "-f", "probe", "-w", wtext, "-h", htext, "-b", m == 4 ? "32" : "16", (char *)url, NULL };
+	/* NS_LOG=1: ausführliches Protokoll von NetSurf (stderr) */
+	const int v = getenv("NS_LOG") != NULL;
+	char *argv[] = { "netsurf", "-v", jstext, "-f", "probe", "-w", wtext, "-h", htext, "-b", m == 4 ? "32" : "16", (char *)url, NULL };
 	int r;
 	mass = m;
 	snprintf(jstext, sizeof jstext, "--enable_javascript=%d", js ? 1 : 0);
@@ -432,7 +464,9 @@ int ns_probe_lauf(const char *url, int breite, int hoehe, int ms, int js, int m,
 	ns_transport_probe_beginnt();
 	ende_ms = start_ms + ms;
 	skript_lesen();
-	r = netsurf_fb_main(11, argv);
+	if (!v)
+		argv[1] = argv[0];
+	r = netsurf_fb_main(11 + v, argv + !v);
 	*aus = bild;
 	*b = bild_b;
 	*h = bild_h;

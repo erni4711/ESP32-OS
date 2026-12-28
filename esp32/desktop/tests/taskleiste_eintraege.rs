@@ -97,5 +97,16 @@ fn alle_fenster_feste_reihenfolge_ohne_menue() {
     bis(|| sys::fenster_liste().iter().any(|f| f.pid == menue), "Menü offen");
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(eintraege(leiste), 4, "Startmenü ohne Eintrag in der Taskleiste");
+    kern::beende(menue);
+    // Menü eines Eintrags: Endet sein Programm, geht auch das Menü zu
+    let slot = sys::fenster_liste().iter().find(|f| f.pid == pids[1]).expect("Fenster der Uhr").slot;
+    let m = kern::datei::starten("/sys/@leistenmenue", &slot.to_string());
+    assert!(m > 0, "Menü: {m}");
+    let offen = || kern::liste().iter().any(|p| p.pid == m as u32 && !p.endet);
+    bis(|| sys::fenster_liste().iter().any(|f| f.ebene != 0 && f.pid == m as u32) || !offen(), "Menü des Eintrags");
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(offen(), "das Menü bleibt offen, solange das Programm läuft");
+    kern::beende(pids[1]);
+    bis(|| !offen(), "Menü zu, sobald das Programm endet");
     desktop::konfig::TASKLEISTE_SPEICHER.store(false, Relaxed);
 }

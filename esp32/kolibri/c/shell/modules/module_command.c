@@ -46,6 +46,37 @@ char * insert_string( char s1[], unsigned int pos, const char s2[] )
 
 
 
+/* Dort beginnt das Zeichen vor Byte pos */
+static unsigned zeichen_davor(unsigned pos)
+{
+    unsigned i = 0;
+
+    while (i + zeichen_laenge(CMD + i) < pos)
+        i += zeichen_laenge(CMD + i);
+    return i;
+}
+
+/* Die ganze Zeile vom Schirm nehmen; die Schreibmarke steht bei Byte pos */
+static void zeile_weg(unsigned pos, unsigned len)
+{
+    unsigned i;
+
+    for (i = zeichen_zahl(CMD + pos, len - pos); i > 0; i--)
+        printf(" ");
+    for (i = zeichen_zahl(CMD, len); i > 0; i--)
+        printf("%c %c", 8, 8);
+}
+
+/* Die ganze Zeile zeigen, die Schreibmarke danach bei Byte pos */
+static void zeile_zeigen(unsigned pos, unsigned len)
+{
+    unsigned i;
+
+    printf("%s", CMD);
+    for (i = zeichen_zahl(CMD + pos, len - pos); i > 0; i--)
+        printf("%c", 8);
+}
+
 void command_get()
 {
     unsigned key;
@@ -65,10 +96,7 @@ void command_get()
             key &= 0xff;
             switch (key) {
                 case 27: // ESC
-                    for (i = cmdPos; i < cmdLen; i++)
-                        printf(" ");
-                    for (i = cmdLen; i > 0; i--)
-                        printf("%c %c", 8, 8);
+                    zeile_weg(cmdPos, cmdLen);
                     cmdLen = 0;
                     cmdPos = 0;
                     CMD[0] = '\0';
@@ -82,21 +110,12 @@ void command_get()
                 case 8: // BACKSPACE
                     if (cmdPos > 0)
                         {
-                        for (i = cmdPos-1; i < cmdLen; i++)
-                                            CMD[i] = CMD[i+1];
-                        for (i = 0; i < cmdLen-cmdPos; i++)
-                            printf (" ");
-
-                        for (i = 0; i < cmdLen; i++)
-                            printf ("%c %c", 8, 8);
-
-                        printf("%s", CMD);
-
-                        for (i = 0; i < cmdLen-cmdPos; i++)
-                            printf("%c", 8);
-
-                        cmdPos--;
-                        cmdLen--;
+                        zeile_weg(cmdPos, cmdLen);
+                        i = zeichen_davor(cmdPos);
+                        memmove(CMD + i, CMD + cmdPos, cmdLen - cmdPos + 1);
+                        cmdLen -= cmdPos - i;
+                        cmdPos = i;
+                        zeile_zeigen(cmdPos, cmdLen);
                         }
                     break;
 
@@ -117,19 +136,16 @@ void command_get()
                                 {
                                 if ((int)*(clipBuf+8)==1) // 866 encoding?
                                     {
-                                        // clear previous text
-                                        for (i = cmdPos; i < cmdLen; i++)
-                                            printf(" ");
-                                        for (i = cmdLen; i > 0; i--)
-                                            printf("%c %c", 8, 8);
-
                                         char *pasteText = clipBuf + 12;
                                         int pasteLen = strlen(pasteText);
+                                        // (eine Zeile hat höchstens 255 Bytes, wie beim Tippen)
+                                        if (cmdLen + pasteLen > 255)
+                                            break;
+                                        zeile_weg(cmdPos, cmdLen);
                                         insert_string(CMD, cmdPos, pasteText);
                                         cmdLen = strlen(CMD);
                                         cmdPos += pasteLen;
-                                        printf("%s", CMD);
-                                        for (i = 0; i < cmdLen-cmdPos; i++) printf("%c", 8); // rewind the internal console cursor
+                                        zeile_zeigen(cmdPos, cmdLen);
                                     }
                                 }
                             }
@@ -163,21 +179,16 @@ void command_get()
                             else
                                 key = toupper(key);
 
+                        for (i = zeichen_zahl(CMD, cmdPos); i > 0; i--)
+                            printf("%c %c", 8, 8);
+
                         for (i = cmdLen+1; i > cmdPos; i--)
                             CMD[i] = CMD[i-1];
 
                         CMD[cmdPos] = key;
-
-                        for (i = cmdPos; i > 0; i--)
-                            printf("%c %c", 8, 8);
-
-                        printf("%s", CMD);
-
-                        for (i = 0; i < cmdLen-cmdPos; i++)
-                            printf("%c", 8);
-
                         cmdPos++;
                         cmdLen++;
+                        zeile_zeigen(cmdPos, cmdLen);
                         }
                     break;
 
@@ -191,29 +202,20 @@ void command_get()
                 case 83: // Del
                     if (cmdPos < cmdLen)
                         {
-                            for (i = cmdPos; i < cmdLen; i++)
-                                CMD[i] = CMD[i+1];
-
-                            for (i = 0; i < cmdLen-cmdPos; i++)
-                                printf(" ");
-
-                            for (i = 0; i < cmdLen-cmdPos; i++)
-                                printf("%c", 8);
-
-                            for (i = cmdPos; i < cmdLen; i++)
-                                printf("%c", CMD[i]);
-
-                            for (i = 0; i < cmdLen-cmdPos; i++)
-                                printf("%c", 8);
-
-                            cmdLen--;
+                            zeile_weg(cmdPos, cmdLen);
+                            i = zeichen_laenge(CMD + cmdPos);
+                            memmove(CMD + cmdPos, CMD + cmdPos + i, cmdLen - cmdPos - i + 1);
+                            cmdLen -= i;
+                            zeile_zeigen(cmdPos, cmdLen);
                         }
                     break;
 
 
                 case 0x47: // Home
                     // move internal cursor and cmdPos to the beginning of the line
-                    for (;cmdPos > 0; cmdPos--) {printf("%c", 8);}
+                    for (i = zeichen_zahl(CMD, cmdPos); i > 0; i--)
+                        printf("%c", 8);
+                    cmdPos = 0;
                     break;
 
                 case 0x4F: // End
@@ -225,7 +227,7 @@ void command_get()
                     if (cmdPos > 0)
                         {
                             printf("%c", 8);
-                            cmdPos--;
+                            cmdPos = zeichen_davor(cmdPos);
                         }
                     break;
 
@@ -233,8 +235,9 @@ void command_get()
                 case 77: // Right
                     if (cmdPos < cmdLen)
                         {
-                            printf("%c", CMD[cmdPos]);
-                            cmdPos++;
+                            i = zeichen_laenge(CMD + cmdPos);
+                            for (; i > 0; i--)
+                                printf("%c", CMD[cmdPos++]);
                         }
                     break;
 
@@ -243,11 +246,7 @@ void command_get()
                     if (CMD_HISTORY_NUM_REAL > 0 && CMD_NUM >= -1)
                         {
 
-                        for (i = cmdPos; i < cmdLen; i++)
-                            printf(" ");
-
-                        for (i = cmdLen; i > 0; i--)
-                            printf("%c %c", 8, 8);
+                        zeile_weg(cmdPos, cmdLen);
 
                         if (CMD_NUM < CMD_HISTORY_NUM_REAL-1)
                             CMD_NUM++;
@@ -268,11 +267,7 @@ void command_get()
                     if (CMD_HISTORY_NUM_REAL > 0 && CMD_NUM >= 0)
                         {
 
-                        for (i = cmdPos; i < cmdLen; i++)
-                            printf(" ");
-
-                        for (i = cmdLen; i > 0; i--)
-                            printf("%c %c", 8, 8);
+                        zeile_weg(cmdPos, cmdLen);
 
                         if (CMD_NUM > 0)
                             CMD_NUM--;

@@ -213,6 +213,14 @@ pub fn kachel(z: &mut Zeichner<'_>, f: &thema::Farben, (cx, cy): (i32, i32), g: 
     });
 }
 
+/// Eine Kachel, die im Pool der Programme liegt, nach oben rücken (true): Beim
+/// Rollen der Einstellungen entstanden, lag eine mitten im freien Platz, und
+/// der Browser startete daneben mit 7 statt 10,5 MB (27.12.).
+pub(crate) fn kacheln_ruecken() -> bool {
+    // (wer gerade eine rechnet, hält die Sperre)
+    kern::kern_abschnitt(|| KACHELN.try_lock().is_ok_and(|mut v| v.iter_mut().any(|k| kern::im_pool_hoeher(&mut k.2.px))))
+}
+
 /// Gerechnete Kacheln (Grösse, dunkel, Bild mit Schatten).
 static KACHELN: std::sync::Mutex<Vec<(i32, bool, Rgba)>> = std::sync::Mutex::new(Vec::new());
 /// Platz für den Schatten: 6 Punkte weich, 3 nach unten.

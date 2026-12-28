@@ -24,7 +24,7 @@ int cmd_echo(char text[])
     int text_len = strlen(text);
     int out_len = text_len;
     int i, redirect = 0, redirect_mode = 0; // if redirect = 0 echo to screen, if 1 to file. If redirect_mode = 0 rewrite the file, if 1 append to the file
-    char *filename; // pointer to name of the file redirect to
+    char *filename = ""; // pointer to name of the file redirect to
     int ignore_redir_char = 0;
 
     for (i = 0; i < text_len; i++)
@@ -61,8 +61,8 @@ int cmd_echo(char text[])
     while (out_len > 0 && text[out_len - 1] == ' ') { out_len--; }
 
     // delete quotes if present
-    if (text[out_len - 1] == '"') { out_len--; }
-    if (text[0] == '"') { text++; out_len--; }
+    if (out_len > 0 && text[out_len - 1] == '"') { out_len--; }
+    if (out_len > 0 && text[0] == '"') { text++; out_len--; }
 
 
     if (redirect == 0) // echo to screen
@@ -72,6 +72,9 @@ int cmd_echo(char text[])
     } else
     {
 	    char *filename_out = (char*) malloc(FILENAME_MAX); // abs path
+
+	    if (!filename_out)
+	        return FALSE;
 
 	    if (filename[0] != '/')
 	    {

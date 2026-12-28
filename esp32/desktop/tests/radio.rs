@@ -63,6 +63,43 @@ fn senden(mut s: TcpStream, mp3: &[u8]) {
     OFFEN.fetch_sub(1, SeqCst);
 }
 
+static HLS_STUECKE: AtomicU32 = AtomicU32::new(0);
+
+/// K281: HLS mit laufender Liste, alle 3 s ein Stück (3 s HE-AAC in MPEG-TS)
+fn hls(mut s: TcpStream, pfad: &str) {
+    static ANFANG: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let nr = 100 + ANFANG.get_or_init(Instant::now).elapsed().as_secs() / 3;
+    let (typ, inhalt) = match pfad {
+        "haupt.m3u8" => ("application/vnd.apple.mpegurl", b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=48000,CODECS=\"mp4a.40.5\"\nstuecke/liste.m3u8\n".to_vec()),
+        "geheim.m3u8" => ("audio/mpegurl", b"#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:3,\na.ts\n".to_vec()),
+        "stuecke/liste.m3u8" => {
+            let zeilen: String = (nr..nr + 5).map(|i| format!("#EXTINF:3.0,\ns{i}.ts\n")).collect();
+            ("application/x-mpegurl", format!("#EXTM3U\n#EXT-X-TARGETDURATION:3\n#EXT-X-MEDIA-SEQUENCE:{nr}\n{zeilen}").into_bytes())
+        }
+        _ => {
+            HLS_STUECKE.fetch_add(1, SeqCst);
+            let mut ts = Vec::new();
+            for block in include_bytes!("daten/aac_he.aac").chunks(1500) {
+                let mut pes = b"\0\0\x01\xC0\0\0\x80\x80\x05\x21\0\x01\0\x01".to_vec();
+                pes.extend_from_slice(block);
+                for (i, teil) in pes.chunks(184).enumerate() {
+                    let mut p = vec![0x47, if i == 0 { 0x41 } else { 1 }, 0, 0x10];
+                    if teil.len() < 184 {
+                        p[3] = 0x30;
+                        p.push(183 - teil.len() as u8);
+                        p.resize(188 - teil.len(), 0xFF);
+                    }
+                    p.extend_from_slice(teil);
+                    ts.extend(p);
+                }
+            }
+            ("video/mp2t", ts)
+        }
+    };
+    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {typ}\r\nContent-Length: {}\r\n\r\n", inhalt.len()).as_bytes());
+    let _ = s.write_all(&inhalt);
+}
+
 fn server(mp3: Vec<u8>) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
@@ -89,6 +126,9 @@ fn server(mp3: Vec<u8>) -> u16 {
                     frame[..4].copy_from_slice(&[0xFF, 0xFD, 0x84, 0x00]);
                     while s.write_all(&frame.repeat(10)).is_ok() {}
                     return;
+                }
+                if let Some(p) = kopf.strip_prefix("GET /hls/") {
+                    return hls(s, p.split(' ').next().unwrap());
                 }
                 let antwort = match kopf.split(' ').nth(1).unwrap() {
                     "/sender" => return senden(s, &mp3),
@@ -467,6 +507,25 @@ fn radio_per_touch() {
     bis(|| radio::stand().ends_with("|spielt") && !radio::stand().starts_with("Testfunk"), "neuer Sender aus der Adresse");
     kern::beende(pid as u32);
     bis(|| !offen("Radio") && OFFEN.load(SeqCst) == 0, "Fenster zu");
+
+    // K281: HLS: Hauptliste, laufende Liste, Stücke; ohne Lücke über mehrere
+    let pid = kern::datei::starten("/sys/radio", &format!("{u}/hls/haupt.m3u8"));
+    bis(|| radio::stand().ends_with("|spielt"), "HLS spielt");
+    std::thread::sleep(Duration::from_millis(1000));
+    let (anfang, vorher) = (Instant::now(), HLS_STUECKE.load(SeqCst));
+    while anfang.elapsed() < Duration::from_secs(10) {
+        // (die Probe selbst ist bis 0,3 s fast still; ein Neupuffern dauert Sekunden)
+        assert!(rms(&m, 700) > 200.0, "Lücke nach {:?}", anfang.elapsed());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(HLS_STUECKE.load(SeqCst) >= vorher + 2, "holt neue Stücke");
+    foto("radio_hls");
+    kern::beende(pid as u32);
+    bis(|| !offen("Radio"), "Fenster zu");
+    let pid = kern::datei::starten("/sys/radio", &format!("{u}/hls/geheim.m3u8"));
+    bis(|| radio::stand().ends_with("|Fehler: Encrypted or unknown format"), "verschlüsselt");
+    kern::beende(pid as u32);
+    bis(|| !offen("Radio"), "Fenster zu");
 
     // Ohne WLAN: gleich melden, den Server gar nicht erst suchen
     assert!(kern::wlan::treiber_setzen(Box::new(kern::wlan::Simulation::neu(Vec::new()))));

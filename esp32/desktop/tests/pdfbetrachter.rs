@@ -321,7 +321,7 @@ startxref
     bis(|| zeigt("1/3 100% bericht.pdf"), "vorn", "bericht");
     foto("pdf_seitenzahl");
     f.knopf(K_SEITE);
-    let dialog = || sys::fenster_liste().iter().any(|w| w.titel == "Go to page (1–3)");
+    let dialog = || sys::fenster_liste().iter().any(|w| w.titel == "Page (1–3) or text to find");
     bis(dialog, "Dialog", "");
     std::thread::sleep(Duration::from_millis(300));
     // (die jetzige Seite ist markiert: Tippen ersetzt sie; „9“ gibt es nicht)
@@ -331,6 +331,25 @@ startxref
     tippen("\r");
     bis(|| zeigt("3/3 100% bericht.pdf"), "letzte Seite", "bericht");
     f.knopf(K_ZURUECK);
+    bis(|| zeigt("2/3"), "Seite 2", "bericht");
+    // K282: Text statt einer Zahl: suchen, gelb zeigen, weitersuchen
+    let suchen = |f: &mut Finger, s: &str| {
+        f.knopf(K_SEITE);
+        bis(dialog, "Dialog", "");
+        std::thread::sleep(Duration::from_millis(300));
+        tippen(s);
+        tippen("\r");
+        // der Finger auf der Seite stört die Suche nicht
+        f.tippen(200, 200);
+    };
+    suchen(&mut f, "VON mupdf");
+    bis(|| zeigt("1/3 100% bericht.pdf"), "Fund auf Seite 1", "bericht");
+    std::thread::sleep(Duration::from_millis(600));
+    foto("pdf_suche");
+    suchen(&mut f, "gibtesnicht");
+    bis(|| sys::fenster_liste().iter().any(|w| w.titel.starts_with("@notify: Not found")), "nicht gefunden", "");
+    assert!(zeigt("1/3 100% bericht.pdf"), "bleibt auf der Seite: {}", stand());
+    f.knopf(K_WEITER);
     bis(|| zeigt("2/3"), "Seite 2", "bericht");
     let merke = || std::fs::read_to_string(tmp.join("settings/pdfseiten.txt")).unwrap_or_default();
     assert_eq!(merke(), "", "noch wird geblättert");

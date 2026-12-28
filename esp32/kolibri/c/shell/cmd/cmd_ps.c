@@ -13,7 +13,7 @@ int cmd_ps(char param[])
 
 	sel = param && strlen(param) > 0;
 
-	printf ("      PID        NAME RAM KB\n\r", PID, buf1k+10);
+	printf ("      PID        NAME RAM KB\n\r");
 
 	for (i = 1;;i++) {
 		n = kol_process_info(i, buf1k);

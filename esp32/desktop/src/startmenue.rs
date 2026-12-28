@@ -657,11 +657,13 @@ pub(crate) struct Ruhe {
 /// So lange (1/100 s) muss alles still sein: Übergänge sind dann vorbei, und
 /// wer ein Programm schliesst, will oft gleich das nächste.
 const RUHE_ZEIT: u32 = 40;
+/// So lange höchstens, solange die Seite vorne sich noch vorbereitet.
+const RUHE_LANG: u32 = 200;
 
 impl Ruhe {
     /// Steht das Vorzeichnen gleich an?
     pub(crate) fn gleich(&self) -> bool {
-        !self.fertig && sys::zeitzaehler().wrapping_sub(self.seit) < 2 * RUHE_ZEIT
+        !self.fertig && sys::zeitzaehler().wrapping_sub(self.seit) < RUHE_LANG + RUHE_ZEIT
     }
 
     /// Bei jedem Durchgang der Taskleiste: Hat sich etwas geändert (der
@@ -680,7 +682,8 @@ impl Ruhe {
             *self = Ruhe { stand: (unten, fenster.to_vec(), aussehen, tipps), seit: jetzt, fertig: false };
             return;
         }
-        let still = jetzt.wrapping_sub(self.seit) >= RUHE_ZEIT && sys::maus(2) == 0 && !kern::start_laeuft();
+        let seit = jetzt.wrapping_sub(self.seit);
+        let still = seit >= RUHE_ZEIT && (seit >= RUHE_LANG || !kern::rollflaeche::steht_an()) && sys::maus(2) == 0 && !kern::start_laeuft();
         if self.fertig || !still || MENUE_ZUSTAND.load(R) != MENUE_SCHLIESST || GESPERRT.load(R) || SCHONER.load(R) || SCHLAEFT.load(R) {
             return;
         }

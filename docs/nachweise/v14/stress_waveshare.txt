@@ -1,0 +1,25 @@
+30 Minuten Stresstest, Waveshare, Entwicklungsstand von 1.4 (pl, 28.12.2026)
+
+Laufzeit 30.3 min, 16 Runden, 1 Starts, 0 Abstürze, 1 Fehlerzeilen
+   E () eh_init_evt: major version mismatch — OTA coprocessor from host
+Bilder: 1756.4 s, 47122 Bilder, 336 ausgelassen, längster Abstand 4 Bildwechsel, Arbeit Mittel 10.2 ms, max 62.0 ms; 15783 Berührungen, zu sehen nach 2.0 (max 18) Bildwechseln, 348 zu spät, 299 gebremst
+  t=  129 s  intern  100 KB  PSRAM  1888 KB  Pool   9428 KB
+  t=  238 s  intern   99 KB  PSRAM  1857 KB  Pool   9428 KB
+  t=  348 s  intern   99 KB  PSRAM  1752 KB  Pool   9428 KB
+  t=  458 s  intern   99 KB  PSRAM  1856 KB  Pool   9428 KB
+  t=  567 s  intern   99 KB  PSRAM  1856 KB  Pool   9428 KB
+  t=  677 s  intern   99 KB  PSRAM  1751 KB  Pool   9428 KB
+  t=  786 s  intern   99 KB  PSRAM  1786 KB  Pool   9428 KB
+  t=  896 s  intern   99 KB  PSRAM  1818 KB  Pool   9428 KB
+  t= 1006 s  intern   98 KB  PSRAM  1749 KB  Pool   9428 KB
+  t= 1115 s  intern   99 KB  PSRAM  1853 KB  Pool   9428 KB
+  t= 1225 s  intern   98 KB  PSRAM  1853 KB  Pool   9428 KB
+  t= 1335 s  intern   98 KB  PSRAM  1818 KB  Pool   9428 KB
+  t= 1444 s  intern   98 KB  PSRAM  1783 KB  Pool   9428 KB
+  t= 1554 s  intern   99 KB  PSRAM  1853 KB  Pool   9428 KB
+  t= 1662 s  intern   98 KB  PSRAM  1783 KB  Pool   9428 KB
+  t= 1773 s  intern   98 KB  PSRAM  1818 KB  Pool   7628 KB
+Verlust je Runde intern: +0.00 KB (erlaubt 0.3)
+Verlust je Runde PSRAM: +0.30 KB (erlaubt 3.0)
+Verlust je Runde Pool: +0.00 KB (erlaubt 8.0)
+BESTANDEN

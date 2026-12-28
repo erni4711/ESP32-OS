@@ -82,7 +82,7 @@ The web flasher works too. Leave *Erase device* unticked: ticking it deletes eve
 <details>
 <summary>Doom and Quake, and Guition boards with version 1.0.x</summary>
 
-- **Doom and Quake** are separate programs and not part of the update over Wi-Fi. For their new version, open the *App store*, tap the bin next to the game, then *Remove* and then *Install* (in the style KolibriOS and up to version 1.3: *Remove* twice, then *Install*). Your saved games stay. The web flasher updates them along with everything else.
+- **Doom and Quake** are separate programs and not part of the update over Wi-Fi. If the *App store* shows *New version available* at a game, tap *Update* there (in the style KolibriOS and up to version 1.3: *Remove* twice, then *Install*). Your saved games stay. The web flasher updates them along with everything else.
 - **Guition with 1.0.x:** update once with the web flasher. The memory layout changed in 1.1, so the settings are lost this one time.
 
 </details>
@@ -334,14 +334,16 @@ On real boards. Unless noted otherwise: Waveshare, chip revision v1.x, 360 MHz, 
 | | Value | Evidence |
 |---|---|---|
 | Power-on to desktop | 3.5 s with a microSD card, about 6.5 s without (the Waveshare waits 3 s for one); Guition 2.9 s | [o4_1_apps_log.txt](docs/nachweise/o4/o4_1_apps_log.txt), [starttest_release_v1.3.txt](docs/nachweise/v13/starttest_release_v1.3.txt) |
-| Power-on to desktop, *1.4* | 2.6 s (Waveshare) and 2.0 s (Guition), without a microSD card. From the start screen to the desktop it takes 0.79 s and 0.51 s | [start_entwicklungsstand.txt](docs/nachweise/v14/start_entwicklungsstand.txt) |
+| Power-on to desktop, *1.4* | 2.6 s (Waveshare) and 2.1 s (Guition). From the start screen to the desktop it takes 0.66 s and 0.52 s | [start_entwicklungsstand.txt](docs/nachweise/v14/start_entwicklungsstand.txt) |
 | Display, *1.4* | 1280×720 at 66.1 Hz (Waveshare), 800×480 at 60.5 Hz (Guition) | [h1/](docs/nachweise/h1/) |
-| Smooth movement, *1.4* | Dropped pictures while opening, dragging and scrolling, automatic run with about 150 movements: Guition 0 of 4,558, Waveshare 23 of 5,701 | [PLAN.md](docs/development/PLAN.md), H5 (German) |
+| Smooth movement, *1.4* | Dropped pictures while opening, dragging and scrolling, automatic run with about 150 movements: Guition 0 of 4,938, Waveshare 7 of 6,762 | [Guition](docs/nachweise/h3/guition_vergleich.md), [Waveshare](docs/nachweise/h3/waveshare_vergleich.md) (German, before and after) |
 | Browser scrolling | 32 frames/s (Wikipedia article) | [o1_scroll_log.txt](docs/nachweise/o1/o1_scroll_log.txt) |
 | PDF page (A4 with photo, text, shapes) | 0.24 s | [z1_board_log.txt](docs/nachweise/z1/z1_board_log.txt) |
 | Games | Pudding Panic 55, Doom 55 (the limit of the display before 1.4), Cube World 27.6, Quake 27.5 frames/s | [o4/](docs/nachweise/o4/) |
+| Games, *1.4* | Guition: Pudding Panic 60, Cube World 30 frames/s, both at 640×384 | [PLAN.md](docs/development/PLAN.md) (German) |
 | Wi-Fi throughput (TCP) | 11.6 Mbit/s to the board, 9.8 Mbit/s from the board | [w8_durchsatz.txt](docs/nachweise/w8_durchsatz.txt) |
 | Endurance | 40 + 35 min with release 1.3 on the Guition (34 programs, menu, browser; 928 program starts): 0 crashes, 0 resets, internal RAM stable (197 → 204 KB) | [dauerlauf_guition_v1.3.txt](docs/nachweise/v13/dauerlauf_guition_v1.3.txt) |
+| Stress test, *1.4* | 30 min on both boards at the same time, programs opened, dragged and closed without a pause: 0 crashes, 0 resets, no memory lost | [Waveshare](docs/nachweise/v14/stress_waveshare.txt), [Guition](docs/nachweise/v14/stress_guition.txt) (German) |
 
 ## Limitations
 

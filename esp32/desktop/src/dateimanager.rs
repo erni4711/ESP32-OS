@@ -1545,8 +1545,9 @@ fn vorschau_wuenschen(z: &mut Zustand, (von, bis): (i32, i32)) {
         return;
     }
     z.gewuenscht = Some((z.stand, a, b));
-    // zuerst, was zu sehen ist, dann die nächsten
-    let bilder = (a..b).chain(b..(b + 3).min(n)).map(|i| &z.liste[i]).filter(|e| !e.ordner && (programm_fuer(&e.name) == Some("bildbetrachter") || kleinbild::mit_cover(&e.name)));
+    // zuerst, was zu sehen ist, dann die nächsten und die davor: Wer rollt,
+    // soll sie nicht erst erscheinen sehen (K302)
+    let bilder = (a..b).chain(b..(b + 10).min(n)).chain((a.saturating_sub(4)..a).rev()).map(|i| &z.liste[i]).filter(|e| !e.ordner && (programm_fuer(&e.name) == Some("bildbetrachter") || kleinbild::mit_cover(&e.name)));
     let bilder = bilder.map(|e| (vorschau_schluessel(z.ordner_von(e), e), z.voll(e))).collect();
     z.klein.zeigen(bilder);
 }

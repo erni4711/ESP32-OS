@@ -406,6 +406,7 @@ fn fenster_setzen(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>, m
     if (5..=15).contains(&stil) {
         return;
     }
+    pruefe_ende();
     let metadata_only = crate::native_scanout::owns_current();
     let gepuffert = !metadata_only && mit_faden(|w, _| !w.direkt_redraw_aktiv && w.direkt_ziel.is_none()).unwrap_or(false);
     let (mut tausch, mut fertig) = if gepuffert && bild.is_none() {
@@ -420,218 +421,235 @@ fn fenster_setzen(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>, m
     } else {
         (None, None)
     };
-    // gewöhnliche Programme lassen den Diensten (Menü, Meldung) Platz
-    let system_frei = crate::grafik::fenster_grenze(prozess::eigener_ist_dienst(), prozess::system_frei(), prozess::system_frei_gesamt());
-    let mut kein_speicher = None;
+    let mut geduld = 50;
     let mut direkt_fehler = None;
-    mit_faden_und_ziel(|w, s, ziel| {
-        // Farbe des Arbeitsbereichs umrechnen (normale Fenster; ein neues
-        // Fenster ist normal)
-        let farbwelt = w.slots[s].as_ref().map_or(crate::grafik::Farbwelt::Echt, |fz| fenster::farbwelt(fz.ebene(), fz.hell));
-        // Die Dialoge des Systems zeichnen in eigenen Farben (`hell_bleiben`),
-        // stehen aber auf demselben Glas: gleich damit füllen, sonst täten sie
-        // es gleich noch einmal (am Board 50 ms)
-        let dialog = |fz: &fenster::FadenZ| fz.hell && fz.ebene() == 0 && !crate::thema::oldschool();
-        let grund = if edx & 0x8000_0000 != 0 {
-            crate::thema::Grundart::Farbe
-        } else if edx & 0xFF_FFFF == 0xF0F0F0 && w.slots[s].as_ref().is_some_and(dialog) {
-            crate::thema::Grundart::Grund
-        } else {
-            crate::thema::grund_art(edx, farbwelt)
-        };
-        let edx = match w.slots[s].as_ref() {
-            Some(fz) => edx & 0xFF00_0000 | crate::thema::umrechnen(edx & 0xFF_FFFF, fenster::farbwelt(fz.ebene(), fz.hell)),
-            _ => edx,
-        };
-        let (sw, sh) = (w.w, w.h);
-        let skin = w.skin.clone();
-        let titel_farbe = w.titel_farbe();
-        let neu = w.slots[s].as_ref().is_some_and(|f| f.fenster.is_none());
-        let mut leer_zeigen = None;
-        if neu {
-            let (mut x, mut y) = (hoch(ebx), hoch(ecx));
-            // S5: KolibriOS-Programme ohne Flag „relativ“ rechnen mit der
-            // Titelleiste des KolibriOS-Skins (Höhe ohne Touch-Faktor)
-            let versatz = if matches!(stil, 3 | 4) && (edx >> 28) & 2 == 0 { skin.hoehe - skin.hoehe / skin.skala.max(1) } else { 0 };
-            let (mut fw, mut fh) = bild.as_ref().map_or((tief(ebx) + 1, tief(ecx) + 1 + versatz), |p| (p.w as i32, p.h as i32));
-            if x < 0 || x + fw > sw {
-                x = 0;
-                if fw > sw {
-                    fw = sw;
-                }
-            }
-            if y < 0 || y + fh > sh {
-                y = 0;
-                if fh > sh {
-                    fh = sh;
-                }
-            }
-            // Rundgang 1.0.4: Programmfenster nicht hinter die Taskleiste
-            // legen (Bild-Demo, PasswordGen: untere Knöpfe verdeckt) – nach
-            // oben schieben, soweit die Arbeitsfläche reicht
-            if matches!(stil, 3 | 4) {
-                let (_, o, _, u) = w.arbeitsflaeche;
-                if y + fh > u + 1 {
-                    y = (u + 1 - fh).max(o).max(0);
-                }
-            }
-            let fw = fw.max(1);
-            let fh = fh.max(1);
-            let buf = if let Some(p) = bild.take() {
-                p
-            } else if ziel.is_some() || metadata_only {
-                Puffer::neu(0, 0, 0)
-            } else if let Some((buf, v)) = crate::vorrat::fuer_neues((fw, fh)) {
-                fertig = Some(v);
-                buf
-            } else {
-                let Some(buf) = Puffer::versuche(fw as usize, fh as usize, edx & 0xFF_FFFF, system_frei) else {
-                    kein_speicher = Some(fw as usize * fh as usize * 2);
-                    return;
+    loop {
+        let warten = kern_abschnitt(|| loop {
+            let mut braucht = None;
+            mit_faden_und_ziel(|w, s, ziel| {
+                // Farbe des Arbeitsbereichs umrechnen (normale Fenster; ein neues
+                // Fenster ist normal)
+                let farbwelt = w.slots[s].as_ref().map_or(crate::grafik::Farbwelt::Echt, |fz| fenster::farbwelt(fz.ebene(), fz.hell));
+                // Die Dialoge des Systems zeichnen in eigenen Farben (`hell_bleiben`),
+                // stehen aber auf demselben Glas: gleich damit füllen, sonst täten sie
+                // es gleich noch einmal (am Board 50 ms)
+                let dialog = |fz: &fenster::FadenZ| fz.hell && fz.ebene() == 0 && !crate::thema::oldschool();
+                let grund = if edx & 0x8000_0000 != 0 {
+                    crate::thema::Grundart::Farbe
+                } else if edx & 0xFF_FFFF == 0xF0F0F0 && w.slots[s].as_ref().is_some_and(dialog) {
+                    crate::thema::Grundart::Grund
+                } else {
+                    crate::thema::grund_art(edx, farbwelt)
                 };
-                buf
-            };
-            // Z116: hat das Programm schon ein Fenster, gehört dieses dazu.
-            // Auch eine Frage oder Meldung allein hat kein „−“: Sie will eine
-            // Antwort
-            let pid = w.slots[s].as_ref().map(|f| f.pid);
-            let zugehoerig = w.slots[s].as_ref().is_some_and(|f| f.rueckfrage || f.name == "@meldung")
-                || w.slots.iter().flatten().any(|f| Some(f.pid) == pid && f.fenster.as_ref().is_some_and(|f| f.ebene == 0 && matches!(f.stil, 3 | 4)));
-            let fz = w.slots[s].as_mut().unwrap_or_else(|| unreachable!());
-            let ebene = fz.ebene_vorab;
-            let verborgen = core::mem::take(&mut fz.verborgen_vorab);
-            fz.fenster = Some(Fenster {
-                x,
-                y,
-                w: fw,
-                h: fh,
-                stil,
-                flags: edx >> 28,
-                arbeit: edx & 0x80FF_FFFF,
-                kopf: esi,
-                titel: titel.unwrap_or("").into(),
-                titel_zuletzt: titel.unwrap_or("").into(),
-                buf: fenster::bild_aus(buf),
-                gepackt: None,
-                gepackt_bei: Default::default(),
-                packt_schlecht: false,
-                nachmalen: None,
-                ungefaehr: false,
-                rahmen_offen: false,
-                knoepfe: Vec::new(),
-                knoepfe_vorher: Vec::new(),
-                minimiert: verborgen,
-                vor_max: None,
-                innenrand: fz.innenrand,
-                immer_oben: ebene >= 1,
-                unbeweglich: esi >> 24 & 0xF == 1,
-                zugehoerig,
-                ebene,
-                zeiger: 0,
-                zeichenflaeche: None,
-                zeichenflaeche2: None,
-                tippfelder: Vec::new(),
-                versatz,
-                umriss_rahmen: Default::default(),
-                grund,
-                malbereich: None,
-                grund_frisch: false,
-            });
-            // aktivieren reiht ein; der Kopf des bisher aktiven Fensters wird
-            // unten inaktiv gezeichnet, wenn die Welt wieder frei ist (am
-            // Board 15 bis 30 ms)
-            if verborgen {
-                w.einreihen(s);
-            } else {
-                let _ = w.aktivieren_mit(s, false);
-                if !metadata_only {
-                    w.einblenden_beginnen(s, crate::zeit::nanos());
-                    leer_zeigen = w.startbild_kommt(s);
+                let edx = match w.slots[s].as_ref() {
+                    Some(fz) => edx & 0xFF00_0000 | crate::thema::umrechnen(edx & 0xFF_FFFF, fenster::farbwelt(fz.ebene(), fz.hell)),
+                    _ => edx,
+                };
+                let (sw, sh) = (w.w, w.h);
+                let skin = w.skin.clone();
+                let titel_farbe = w.titel_farbe();
+                let neu = w.slots[s].as_ref().is_some_and(|f| f.fenster.is_none());
+                let mut leer_zeigen = None;
+                if neu {
+                    let (mut x, mut y) = (hoch(ebx), hoch(ecx));
+                    // S5: KolibriOS-Programme ohne Flag „relativ“ rechnen mit der
+                    // Titelleiste des KolibriOS-Skins (Höhe ohne Touch-Faktor)
+                    let versatz = if matches!(stil, 3 | 4) && (edx >> 28) & 2 == 0 { skin.hoehe - skin.hoehe / skin.skala.max(1) } else { 0 };
+                    let (mut fw, mut fh) = bild.as_ref().map_or((tief(ebx) + 1, tief(ecx) + 1 + versatz), |p| (p.w as i32, p.h as i32));
+                    if x < 0 || x + fw > sw {
+                        x = 0;
+                        if fw > sw {
+                            fw = sw;
+                        }
+                    }
+                    if y < 0 || y + fh > sh {
+                        y = 0;
+                        if fh > sh {
+                            fh = sh;
+                        }
+                    }
+                    // Rundgang 1.0.4: Programmfenster nicht hinter die Taskleiste
+                    // legen (Bild-Demo, PasswordGen: untere Knöpfe verdeckt) – nach
+                    // oben schieben, soweit die Arbeitsfläche reicht
+                    if matches!(stil, 3 | 4) {
+                        let (_, o, _, u) = w.arbeitsflaeche;
+                        if y + fh > u + 1 {
+                            y = (u + 1 - fh).max(o).max(0);
+                        }
+                    }
+                    let fw = fw.max(1);
+                    let fh = fh.max(1);
+                    let buf = if let Some(p) = bild.take() {
+                        p
+                    } else if ziel.is_some() || metadata_only {
+                        Puffer::neu(0, 0, 0)
+                    } else {
+                        let farbe = if grund == crate::thema::Grundart::Grund { crate::thema::umrechnen(0xF0F0F0, farbwelt) } else { edx & 0xFF_FFFF };
+                        braucht = Some((fw, fh, farbe, fenster::rand_offen(&skin, stil, edx >> 28, (fw, fh))));
+                        return;
+                    };
+                    // Z116: hat das Programm schon ein Fenster, gehört dieses dazu.
+                    // Auch eine Frage oder Meldung allein hat kein „−“: Sie will eine
+                    // Antwort
+                    let pid = w.slots[s].as_ref().map(|f| f.pid);
+                    let zugehoerig = w.slots[s].as_ref().is_some_and(|f| f.rueckfrage || f.name == "@meldung")
+                        || w.slots.iter().flatten().any(|f| Some(f.pid) == pid && f.fenster.as_ref().is_some_and(|f| f.ebene == 0 && matches!(f.stil, 3 | 4)));
+                    let fz = w.slots[s].as_mut().unwrap_or_else(|| unreachable!());
+                    let ebene = fz.ebene_vorab;
+                    let verborgen = core::mem::take(&mut fz.verborgen_vorab);
+                    fz.fenster = Some(Fenster {
+                        x,
+                        y,
+                        w: fw,
+                        h: fh,
+                        stil,
+                        flags: edx >> 28,
+                        arbeit: edx & 0x80FF_FFFF,
+                        kopf: esi,
+                        titel: titel.unwrap_or("").into(),
+                        titel_zuletzt: titel.unwrap_or("").into(),
+                        buf: fenster::bild_aus(buf),
+                        gepackt: None,
+                        gepackt_bei: Default::default(),
+                        packt_schlecht: false,
+                        nachmalen: None,
+                        ungefaehr: false,
+                        rahmen_offen: false,
+                        knoepfe: Vec::new(),
+                        knoepfe_vorher: Vec::new(),
+                        minimiert: verborgen,
+                        vor_max: None,
+                        innenrand: fz.innenrand,
+                        immer_oben: ebene >= 1,
+                        unbeweglich: esi >> 24 & 0xF == 1,
+                        zugehoerig,
+                        ebene,
+                        zeiger: 0,
+                        zeichenflaeche: None,
+                        zeichenflaeche2: None,
+                        tippfelder: Vec::new(),
+                        versatz,
+                        umriss_rahmen: Default::default(),
+                        grund,
+                        malbereich: None,
+                        grund_frisch: false,
+                    });
+                    // aktivieren reiht ein; der Kopf des bisher aktiven Fensters wird
+                    // unten inaktiv gezeichnet, wenn die Welt wieder frei ist (am
+                    // Board 15 bis 30 ms)
+                    if verborgen {
+                        w.einreihen(s);
+                    } else {
+                        let _ = w.aktivieren_mit(s, false);
+                        if !metadata_only {
+                            w.einblenden_beginnen(s, crate::zeit::nanos());
+                            leer_zeigen = w.startbild_kommt(s);
+                        }
+                    }
+                } else if let Some(puffer) = tausch.take() {
+                    w.abgang_tauschen(s, puffer);
                 }
+                let aktiv = w.aktiv() == Some(s);
+                let fz = w.slots[s].as_mut().unwrap_or_else(|| unreachable!());
+                let voraus = fz.voraus.take().filter(|_| !neu && fz.fenster.as_ref().is_some_and(|f| f.grund_frisch));
+                let fertig = fertig.take().or(voraus);
+                fz.redraw = false;
+                let f = fz.fenster.as_mut().unwrap_or_else(|| unreachable!());
+                f.stil = stil;
+                f.flags = edx >> 28;
+                f.arbeit = if edx & 0x8000_0000 != 0 { edx & 0xFF_FFFF | 0x8000_0000 } else { edx & 0xFF_FFFF };
+                f.kopf = esi;
+                f.umriss_rahmen = f.umriss(sw);
+                f.grund = grund;
+                f.innenrand = fz.innenrand;
+                fenster::lage_neu();
+                // Z159: Ein anderer Titel als beim letzten Mal gilt (die Sprache hat
+                // gewechselt); derselbe überschreibt keinen, den das Programm
+                // inzwischen mit Funktion 71 gesetzt hat
+                let mut titel_neu = false;
+                if let Some(t) = titel
+                    && (f.titel.is_empty() || f.titel_zuletzt != t)
+                {
+                    titel_neu = f.titel != t;
+                    (f.titel, f.titel_zuletzt) = (t.into(), t.into());
+                }
+                let leer = if ziel.is_none() && !metadata_only && !f.abgelegt() {
+                    let mut p = f.bild();
+                    let mut leer = None;
+                    if !fertig.is_some_and(|v| v.beenden(f, &mut p, &skin, aktiv, titel_farbe, &mut leer)) {
+                        fenster_zeichnen(f, &mut p, &skin, aktiv, titel_farbe);
+                    }
+                    let da = leer.as_ref().is_some_and(|l| l.px.len() == p.px.len());
+                    leer_zeigen.filter(|zeigen| *zeigen || da).and_then(|_| crate::startbild::kopie(leer, &p, skin.hoehe + 1))
+                } else {
+                    None
+                };
+                f.grund_frisch = ziel.is_none() && !metadata_only && !f.abgelegt() && matches!(stil, 3 | 4) && f.flags & 4 == 0
+                    && f.h >= 26 && (grund == crate::thema::Grundart::Grund || crate::thema::oldschool());
+                pinsel::grund_gilt(f.grund_frisch);
+                f.knoepfe.retain(|k| !k.system);
+                if matches!(stil, 3 | 4) {
+                    let fw = f.w;
+                    let min = !(skin.modern && f.zugehoerig);
+                    for (b, id) in [Some((skin.knopf_zu, 1)), min.then_some((skin.knopf_min, 0xFFFF))].into_iter().flatten() {
+                        let x = if b.0 < 0 { fw + b.0 } else { b.0 };
+                        f.knoepfe.push(Knopf { id, x, y: b.1, w: b.2, h: b.3, kein_rahmen: false, system: true });
+                    }
+                }
+                if let Some((pixel, flip)) = ziel {
+                    match w.direkt_fenster_zeichnen(s, pixel, flip) {
+                        Ok(b) => w.markiere(b),
+                        Err(e) => direkt_fehler = Some(e),
+                    }
+                } else {
+                    if leer_zeigen.is_some() {
+                        w.startbild_setzen(s, leer);
+                    }
+                    w.markiere_fenster(s);
+                }
+                if !metadata_only { w.rahmen_nachholen(s); }
+                if titel_neu {
+                    w.liste_geaendert();
+                }
+            });
+            if let Some(ref e) = direkt_fehler {
+                debug_text(&format!("Direct window decoration failed: {e:?}"));
             }
-        } else if let Some(puffer) = tausch.take() {
-            w.abgang_tauschen(s, puffer);
-        }
-        let aktiv = w.aktiv() == Some(s);
-        let fz = w.slots[s].as_mut().unwrap_or_else(|| unreachable!());
-        let voraus = fz.voraus.take().filter(|_| !neu && fz.fenster.as_ref().is_some_and(|f| f.grund_frisch));
-        let fertig = fertig.take().or(voraus);
-        fz.redraw = false;
-        let f = fz.fenster.as_mut().unwrap_or_else(|| unreachable!());
-        f.stil = stil;
-        f.flags = edx >> 28;
-        f.arbeit = if edx & 0x8000_0000 != 0 { edx & 0xFF_FFFF | 0x8000_0000 } else { edx & 0xFF_FFFF };
-        f.kopf = esi;
-        f.umriss_rahmen = f.umriss(sw);
-        f.grund = grund;
-        f.innenrand = fz.innenrand;
-        fenster::lage_neu();
-        // Z159: Ein anderer Titel als beim letzten Mal gilt (die Sprache hat
-        // gewechselt); derselbe überschreibt keinen, den das Programm
-        // inzwischen mit Funktion 71 gesetzt hat
-        let mut titel_neu = false;
-        if let Some(t) = titel
-            && (f.titel.is_empty() || f.titel_zuletzt != t)
-        {
-            titel_neu = f.titel != t;
-            (f.titel, f.titel_zuletzt) = (t.into(), t.into());
-        }
-        let leer = if ziel.is_none() && !metadata_only && !f.abgelegt() {
-            let mut p = f.bild();
-            let mut leer = None;
-            if !fertig.is_some_and(|v| v.beenden(f, &mut p, &skin, aktiv, titel_farbe, &mut leer)) {
-                fenster_zeichnen(f, &mut p, &skin, aktiv, titel_farbe);
+            let Some((w, h, farbe, rand)) = braucht else { return false };
+            if let Some((puffer, v)) = crate::vorrat::fuer_neues((w, h)) {
+                bild = Some(puffer);
+                fertig = Some(v);
+                continue;
             }
-            let da = leer.as_ref().is_some_and(|l| l.px.len() == p.px.len());
-            leer_zeigen.filter(|zeigen| *zeigen || da).and_then(|_| crate::startbild::kopie(leer, &p, skin.hoehe + 1))
-        } else {
-            None
-        };
-        f.grund_frisch = ziel.is_none() && !metadata_only && !f.abgelegt() && matches!(stil, 3 | 4) && f.flags & 4 == 0
-            && f.h >= 26 && (grund == crate::thema::Grundart::Grund || crate::thema::oldschool());
-        pinsel::grund_gilt(f.grund_frisch);
-        f.knoepfe.retain(|k| !k.system);
-        if matches!(stil, 3 | 4) {
-            let fw = f.w;
-            let min = !(skin.modern && f.zugehoerig);
-            for (b, id) in [Some((skin.knopf_zu, 1)), min.then_some((skin.knopf_min, 0xFFFF))].into_iter().flatten() {
-                let x = if b.0 < 0 { fw + b.0 } else { b.0 };
-                f.knoepfe.push(Knopf { id, x, y: b.1, w: b.2, h: b.3, kein_rahmen: false, system: true });
+            let frei = prozess::fenster_frei();
+            let bald = geduld > 0 && prozess::endet_eines();
+            bild = match rand {
+                Some(rand) => Puffer::versuche_rand(w as usize, h as usize, farbe, frei, rand),
+                None => Puffer::versuche(w as usize, h as usize, farbe, frei),
+            };
+            if bild.is_some() { continue; }
+            let n = crate::mass::display().anzahl(w as usize, h as usize).unwrap_or(0) * 2;
+            let platz = if bald { prozess::heap_abgeben(n) } else { crate::ablegen::platz_schaffen(n) };
+            if platz { continue; }
+            if bald {
+                geduld -= 1;
+                return true;
             }
-        }
-        if let Some((pixel, flip)) = ziel {
-            match w.direkt_fenster_zeichnen(s, pixel, flip) {
-                Ok(b) => w.markiere(b),
-                Err(e) => direkt_fehler = Some(e),
-            }
-        } else {
-            if leer_zeigen.is_some() {
-                w.startbild_setzen(s, leer);
-            }
-            w.markiere_fenster(s);
-        }
-        if !metadata_only { w.rahmen_nachholen(s); }
-        if titel_neu {
-            w.liste_geaendert();
-        }
-    });
-    if let Some(e) = direkt_fehler {
-        debug_text(&format!("Direct window decoration failed: {e:?}"));
-    }
-    if kein_speicher.is_some() && crate::glas::speicher_schaffen() {
-        // ein Zwischenspeicher (Glas, Symbole) war im Weg: noch einmal
-        return fenster_setzen(ebx, ecx, edx, esi, titel, bild);
-    }
-    if let Some(n) = kein_speicher {
-        // kein Fenster ohne Puffer: Programm endet mit „Speicher voll“ (bei
-        // der nächsten Systemfunktion), das System läuft weiter
-        debug_text(&format!(
-            "Fenster: zu wenig Systemspeicher ({} KB gebraucht, grösster Block {} KB, gesamt {} KB) – Programm wird beendet",
-            n / 1024,
-            prozess::system_frei() / 1024,
-            prozess::system_frei_gesamt() / 1024
-        ));
-        prozess::speicher_voll_melden();
+            // kein Fenster ohne Puffer: Programm endet mit „Speicher voll“ (bei
+            // der nächsten Systemfunktion), das System läuft weiter
+            debug_text(&format!(
+                "Fenster: zu wenig Systemspeicher ({} KB gebraucht, grösster Block {} KB, gesamt {} KB) – Programm wird beendet",
+                n / 1024,
+                prozess::system_frei() / 1024,
+                prozess::system_frei_gesamt() / 1024
+            ));
+            prozess::speicher_voll_melden();
+            return false;
+        });
+        if !warten { return; }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        prozess::aufraeumen();
+        pruefe_ende();
     }
 }
 
@@ -1655,7 +1673,7 @@ fn ereignis_holen(w: &mut Welt, s: usize) -> u32 {
     // Der Druck zuerst, wie wenn der Finger noch läge: Die Schlange nahm sonst
     // den Tipp auf „Weiter“ auch als Richtung.
     // H6: Vor dem Knopf erfährt ein Programm, wohin seine Liste gerollt ist.
-    let druck_offen = m & 32 != 0 && fz.maus_ev && (gerollt || fz.maus_ereignisse & 0x700 != 0);
+    let druck_offen = m & 32 != 0 && fz.maus_ev && (gerollt || fz.maus_neu & 0x700 != 0);
     if m & 4 != 0 && !fz.gedrueckte_knoepfe.is_empty() && !druck_offen {
         return 3;
     }
@@ -1664,7 +1682,7 @@ fn ereignis_holen(w: &mut Welt, s: usize) -> u32 {
         return 5;
     }
     if m & 32 != 0 && (fz.maus_ev || !fz.finger.is_empty()) {
-        fz.maus_ev = false;
+        (fz.maus_ev, fz.maus_neu) = (false, 0);
         return 6;
     }
     if m & 64 != 0 && fz.ipc_ev {
@@ -1728,6 +1746,9 @@ fn warten_auf_mit_ipc(ms: Option<u64>, native_ipc_pid: Option<u32>) -> u32 {
                 drop(g);
                 crate::handuhr::wach();
                 crate::vorrat::arbeiten();
+                return None;
+            }
+            if w.rolle_vorbereiten(s) {
                 return None;
             }
             let rest = match ende {
@@ -2428,9 +2449,26 @@ pub fn rollen() -> (i32, i32) {
             fz.scroll_px = (0, 0);
         }
         let ((x, y), (sx, sy)) = (core::mem::take(&mut fz.scroll_px), core::mem::take(&mut fz.scroll));
-        (x + sx * fenster::SCROLL_SCHRITT, y + sy * fenster::SCROLL_SCHRITT)
+        let weg = (x + sx * fenster::SCROLL_SCHRITT, y + sy * fenster::SCROLL_SCHRITT);
+        if weg == (0, 0) {
+            fz.scroll_x = w.maus.x;
+        }
+        weg
     })
     .unwrap_or((0, 0))
+}
+
+/// ESP32-OS: Wo (x im Fenster, wie Funktion 37.1) der Wisch lag, den [`rollen`]
+/// eben meldete. Wo der Finger jetzt ist, sagt das nicht: Tippte er gleich
+/// danach auf die Leiste der Einstellungen, rollte der Wisch über die Seite
+/// sie unter ihm weg, und der Tipp traf einen anderen Eintrag.
+pub fn wisch_x() -> i32 {
+    mit_faden(|w, s| {
+        let f = w.slots[s].as_ref()?;
+        Some(f.scroll_x - f.fenster.as_ref().map_or(0, |f| f.x + f.clientbox(&w.skin).0))
+    })
+    .flatten()
+    .unwrap_or(0)
 }
 
 /// ESP32-OS (Z110): Nummer des Wischs, zu dem [`rollen`] gehört: Sie ändert
@@ -2967,6 +3005,10 @@ pub fn notreserve_benutzt() -> usize {
 /// Funktion 68.12: Speicherblock im Heap des Programms.
 pub fn speicher_holen(groesse: usize) -> *mut u8 {
     pruefe_ende();
+    #[cfg(not(target_os = "espidf"))]
+    if crate::heap::test_ausfall(groesse) {
+        return core::ptr::null_mut();
+    }
     #[cfg(feature = "native-global-heap")]
     if let Some(heap) = prozess::eigener_global_heap() {
         return core::alloc::Layout::from_size_align(groesse.max(1), 16)
@@ -3035,6 +3077,10 @@ pub unsafe fn speicher_neu(p: *mut u8, alt: usize, neu: usize) -> *mut u8 {
     // Block bleibt) bei knappem Speicher, und `p = realloc(p, kleiner)`
     // verlor den Zeiger
     if !p.is_null() && neu <= alt && neu > 0 {
+        if let Some(h) = prozess::eigener_heap().filter(|h| h.enthaelt(p)) {
+            // SAFETY: Vertrag des Aufrufers.
+            return unsafe { h.verkleinern(p, neu) };
+        }
         return p;
     }
     if !p.is_null()

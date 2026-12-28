@@ -584,11 +584,17 @@ pub fn kontextmenue_mitte(x: i32, y: i32, namen: &[&str], i: usize) -> (i32, i32
 /// oder daneben getippt wurde. Läuft als eigener Faden mit eigenem Fenster
 /// der obersten Ebene; nutzbar von jedem Programm (Desktop, box_lib).
 pub fn kontextmenue(x: i32, y: i32, eintraege: &[&str]) -> Option<usize> {
+    kontextmenue_solange(x, y, eintraege, || true)
+}
+
+/// Wie [`kontextmenue`]; das Menü geht auch zu, sobald `da` false meldet
+/// (das Programm, um das es geht, hat sich inzwischen beendet).
+pub fn kontextmenue_solange(x: i32, y: i32, eintraege: &[&str], da: impl Fn() -> bool + Send + 'static) -> Option<usize> {
     use std::sync::Arc;
     let namen: Vec<String> = km_zeilen(eintraege).iter().map(|s| s.to_string()).collect();
     let ergebnis: Arc<Mutex<Option<Option<usize>>>> = Arc::new(Mutex::new(None));
     let e2 = ergebnis.clone();
-    if sys::faden(48, Box::new(move || *e2.lock().unwrap_or_else(|e| e.into_inner()) = Some(km_lauf(x, y, &namen)))) < 0 {
+    if sys::faden(48, Box::new(move || *e2.lock().unwrap_or_else(|e| e.into_inner()) = Some(km_lauf(x, y, &namen, &da)))) < 0 {
         return None;
     }
     loop {
@@ -599,7 +605,7 @@ pub fn kontextmenue(x: i32, y: i32, eintraege: &[&str]) -> Option<usize> {
     }
 }
 
-fn km_lauf(x: i32, y: i32, namen: &[String]) -> Option<usize> {
+fn km_lauf(x: i32, y: i32, namen: &[String], gilt: &dyn Fn() -> bool) -> Option<usize> {
     let kurz: Vec<&str> = namen.iter().map(String::as_str).collect();
     let (x, y, b, mh) = kontextmenue_lage(x, y, &kurz);
     let spalte = km_spalte(&kurz);
@@ -623,7 +629,7 @@ fn km_lauf(x: i32, y: i32, namen: &[String]) -> Option<usize> {
         match sys::warte_ereignis_max(20) {
             // Ein anderes Fenster kam nach vorn, etwa der Wecker: Der nächste
             // Tipp gilt dort und nicht mehr dem Menü
-            0 if gezeigt && vorn().is_some_and(|p| !da.contains(&Some(p))) => return None,
+            0 if gezeigt && (!gilt() || vorn().is_some_and(|p| !da.contains(&Some(p)))) => return None,
             1 => {
                 let f = ui::farben();
                 sys::neuzeichnen(1);

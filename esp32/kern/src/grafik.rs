@@ -2360,30 +2360,33 @@ struct Schattentafel {
 
 impl Schattentafel {
     /// Grösster Radius samt Breite des Schattens und grösste Zahl der Tafeln
-    /// (je höchstens 21 KB).
+    /// (je höchstens 21 KB); die am längsten unbenutzte weicht einer neuen.
     const WEIT: i32 = 80;
     const TAFELN: usize = 12;
 
-    fn holen(r: i32, n: i32, staerke: u32) -> Option<&'static Schattentafel> {
-        static TAFELN: std::sync::Mutex<Vec<&'static Schattentafel>> = std::sync::Mutex::new(Vec::new());
+    fn holen(r: i32, n: i32, staerke: u32) -> Option<std::sync::Arc<Schattentafel>> {
+        static TAFELN: std::sync::Mutex<Vec<std::sync::Arc<Schattentafel>>> = std::sync::Mutex::new(Vec::new());
         if r < 0 || n <= 0 || r + n > Self::WEIT || staerke > 32 {
             return None;
         }
         crate::prozess::kern_abschnitt(|| {
             let mut alle = TAFELN.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(t) = alle.iter().find(|t| t.masse == (r, n, staerke)) {
-                return Some(*t);
-            }
-            if alle.len() >= Self::TAFELN {
-                return None;
-            }
-            let t: &'static Schattentafel = Box::leak(Box::new(Schattentafel::neu(r, n, staerke)));
-            alle.push(t);
+            let t = match alle.iter().position(|t| t.masse == (r, n, staerke)) {
+                Some(i) => alle.remove(i),
+                None => {
+                    if alle.len() >= Self::TAFELN {
+                        alle.remove(0);
+                    }
+                    std::sync::Arc::new(Schattentafel::neu(r, n, staerke)?)
+                }
+            };
+            alle.push(t.clone());
             Some(t)
         })
     }
 
-    fn neu(r: i32, n: i32, staerke: u32) -> Schattentafel {
+    /// None: kein Speicher dafür frei.
+    fn neu(r: i32, n: i32, staerke: u32) -> Option<Schattentafel> {
         let weit = r + n;
         // Deckung im Abstand `d` vom geraden Teil der Kante (r = Kante) in
         // Sechzehnteln; unter einer halben Stufe nichts
@@ -2392,11 +2395,10 @@ impl Schattentafel {
             let a = if t <= 0.0 { 0 } else { (staerke as f32 * 16.0 * t * t) as u16 };
             512 - if a < 8 { 0 } else { a }
         };
-        // (sie bleibt für immer)
-        let mut px = crate::alloc::im_system(((weit + 1) * (2 * weit + 1)) as usize).unwrap_or_default();
+        let mut px = crate::alloc::im_system(((weit + 1) * (2 * weit + 1)) as usize)?;
         px.extend((0..=weit).flat_map(|ey| (-weit..=weit).map(move |ex| (ex, ey))).map(|(ex, ey)| bleibt(if ex == 0 { ey as f32 } else if ey == 0 { ex.abs() as f32 } else { ((ex * ex + ey * ey) as f32).sqrt() })));
         let tief = (0..r).map(|dv| (0..r).take_while(|&du| eckendeckung(du, dv, r) < 16).count() as i32).collect();
-        Schattentafel { masse: (r, n, staerke), px, tief }
+        Some(Schattentafel { masse: (r, n, staerke), px, tief })
     }
 
     /// Zeile im Abstand `ey` von der geraden Kante; die Mitte steht bei r + n.
@@ -2913,6 +2915,16 @@ mod tests {
                     assert_eq!(z.lesen(x as i32, y as i32), von565(reference.px[y * w + x]), "flip={flip}, x={x}, y={y}");
                 }
             }
+        }
+    }
+
+    /// Nach vielen verschiedenen Schatten kommt der nächste noch immer aus
+    /// der Tafel. (Waveshare 28.12.: Nach zwölf rechnete der Compositor jeden
+    /// weiteren bei jedem Bild Punkt für Punkt, 4 ms, bis zum Neustart.)
+    #[test]
+    fn schattentafel_nie_voll() {
+        for n in 1..=40 {
+            assert!(Schattentafel::holen(10, n, 5).is_some_and(|t| t.masse == (10, n, 5)), "Schatten {n}");
         }
     }
 

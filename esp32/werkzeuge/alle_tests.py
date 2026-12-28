@@ -170,7 +170,7 @@ def main():
             erster = lauf.aus
             lauf.los()
             if lauf.rueckgabe == 0:
-                grund = " ".join(gruende(erster)[:2])
+                grund = " ".join(gruende(erster)[:6])[:900]
                 print(f"  {lauf.schluessel()}: erst allein grün. {grund}", flush=True)
     for suite, _ in suiten:
         v = [l for l in fertig if l.suite == suite]

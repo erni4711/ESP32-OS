@@ -11,6 +11,7 @@
  * gibt ESP-IDF frei. Der Aufbau der Listen steht in pthread_local_storage.c.
  */
 #include <pthread.h>
+#include <reent.h>
 #include <stdlib.h>
 #include <sys/queue.h>
 #include "freertos/FreeRTOS.h"
@@ -114,4 +115,22 @@ void esp32os_faden_werte_weg(TaskHandle_t tot)
     __wrap_pthread_internal_local_storage_destructor_callback(NULL);
     /* (ohne Rückruf: Der Aufräumer des Kerns endet nie) */
     vTaskSetThreadLocalStoragePointer(NULL, PTHREAD_TLS_INDEX, meine);
+}
+
+/* Umrechnen zwischen Text und Kommazahl legt je Faden eine Kette mit den
+ * Potenzen von 5 an (625, 625², …; im internen Speicher). newlib gibt beim
+ * Ende des Fadens alles frei, nur diese Kette nicht. */
+void __real__reclaim_reent(struct _reent *r);
+void __wrap__reclaim_reent(struct _reent *r)
+{
+    if (r != _GLOBAL_REENT && r->_mp != NULL) {
+        struct _Bigint *b = r->_mp->_p5s;
+        r->_mp->_p5s = NULL;
+        while (b != NULL) {
+            struct _Bigint *danach = b->_next;
+            _free_r(r, b);
+            b = danach;
+        }
+    }
+    __real__reclaim_reent(r);
 }

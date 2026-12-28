@@ -681,8 +681,14 @@ unsafe impl GlobalAlloc for KernAlloc {
         // SAFETY: p stammt aus diesem Heap und gehört dem Aufrufer; sonst wie
         // die Vorgabe von `GlobalAlloc`.
         unsafe {
-            if neu > l.size() && programm_heap().is_some_and(|(h, _)| h.enthaelt(p) && h.vergroessern(p, neu)) {
-                return p;
+            if let Some((h, _)) = programm_heap().filter(|(h, _)| h.enthaelt(p)) {
+                if neu > l.size() {
+                    if h.vergroessern(p, neu) {
+                        return p;
+                    }
+                } else if l.size() - neu >= 4096 && l.align() <= 16 {
+                    return h.verkleinern(p, neu);
+                }
             }
             let q = self.alloc(Layout::from_size_align_unchecked(neu, l.align()));
             if !q.is_null() {

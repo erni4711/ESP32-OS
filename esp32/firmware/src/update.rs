@@ -109,7 +109,7 @@ unsafe extern "C" {
         startplatz: c_int,
     ) -> c_int;
     fn esp32os_bild_loeschen(label: *const c_char) -> c_int;
-    fn esp32os_bild_vorhanden(label: *const c_char) -> c_int;
+    fn esp32os_bild_vorhanden(label: *const c_char, fassung: *mut c_char) -> c_int;
 }
 
 /// Startplatz für den nächsten Neustart (sicher auch aus Fäden mit
@@ -479,11 +479,21 @@ impl kern::aktualisierung::Abbilder for GitHubAbbilder {
     fn vorhanden(&self, platz: &str) -> Option<bool> {
         let c = CString::new(platz).ok()?;
         // SAFETY: gültige C-Zeichenkette; Flash-Zugriff im Schreib-Task (update.c).
-        match unsafe { esp32os_bild_vorhanden(c.as_ptr()) } {
+        match unsafe { esp32os_bild_vorhanden(c.as_ptr(), core::ptr::null_mut()) } {
             1 => Some(true),
             0 => Some(false),
             _ => None,
         }
+    }
+
+    fn fassung(&self, platz: &str) -> Option<String> {
+        let c = CString::new(platz).ok()?;
+        let mut f = [0u8; 16];
+        // SAFETY: wie oben; schreibt genau 16 Byte.
+        (unsafe { esp32os_bild_vorhanden(c.as_ptr(), f.as_mut_ptr().cast()) } == 1).then_some(())?;
+        // (Abbilder von vor 1.4 haben dort irgendetwas)
+        let text = f.strip_prefix(b"OS ").map(|t| t.split(|b| *b == 0).next().unwrap_or(t));
+        Some(String::from_utf8_lossy(text.unwrap_or(b"")).into_owned())
     }
 
     fn installieren(&self, platz: &str, datei: &str, mut fortschritt: Fortschritt) -> Result<(), String> {

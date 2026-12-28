@@ -261,7 +261,9 @@ void ns_platzhalter(const struct redraw_context *ctx, const struct box *box, con
 	dom_string *name = NULL, *text = NULL;
 	plot_font_style_t stil;
 	struct rect r = *clip;
-	if (g->node == NULL || g->data.text.ta == NULL || textarea_get_text(g->data.text.ta, NULL, 0) > 1)
+	/* (`::placeholder { color: transparent }`: c/css_vorbereitung.c) */
+	if (g->node == NULL || g->data.text.ta == NULL || textarea_get_text(g->data.text.ta, NULL, 0) > 1 ||
+	    css_computed_column_span(box->style) == CSS_COLUMN_SPAN_ALL)
 		return;
 	if (dom_string_create((const uint8_t *)"placeholder", 11, &name) != DOM_NO_ERR)
 		return;

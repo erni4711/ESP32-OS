@@ -142,6 +142,24 @@ bool ns_alte_seite_weg(nsurl *u)
 	return false;
 }
 
+/* Vor dem Neuladen ohne JavaScript (c/ohne_js.c): Die gescheiterte Fassung
+ * ganz weg, ob angezeigt oder noch beim Laden. Die neue kommt sofort aus dem
+ * Zwischenspeicher und läge sonst in ihren Lücken; danach fände kein Bild mehr
+ * Platz am Stück (orf.at: 5 MB frei, höchstens 575 KB davon zusammen). */
+void ns_llcache_skripte_weg(void); /* llcache.c-Kopie */
+void ns_seite_raeumen(struct browser_window *bw);
+void ns_seite_raeumen(struct browser_window *bw)
+{
+	browser_window_stop(bw);
+	if (bw->current_content != NULL) {
+		content_close(bw->current_content);
+		hlcache_handle_release(bw->current_content);
+		bw->current_content = NULL;
+	}
+	ns_hlcache_leeren();
+	ns_llcache_skripte_weg();
+}
+
 /* höchste Zahl gleichzeitiger Tabs (für Tests) */
 static int hoechststand;
 

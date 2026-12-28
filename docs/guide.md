@@ -90,11 +90,11 @@ The device asks a few questions, one per page. You can change every answer later
 | Music | MP3, AAC (.aac, .m4a), WAV, Ogg and MIDI. Drag the bar to skip within a track. |
 | Radio | Internet radio in MP3 and AAC. Four stations are preset, and you can add your own. |
 | News | Up to four RSS or Atom feeds. |
-| Browser | Web pages with tabs, bookmarks (the star), history and downloads. Very long pages are cut off, and a message says so. Very large web applications do not load. If a page does not work, choose *Load without JavaScript* in the menu with the three dots. Downloads are in *Files*, internal storage, folder *Downloads*. Uploading a file to a web page is not possible. |
+| Browser | Web pages with tabs, bookmarks (the star), history and downloads. Very long pages are cut off, and a message says so. Very large web applications do not load. Hold a word to copy it; for more text, hold briefly and then drag across it. If a page does not work or its pictures are missing, choose *Load without JavaScript* in the menu with the three dots. Downloads are in *Files*, internal storage, folder *Downloads*. Uploading a file to a web page is not possible. |
 | Paint | Draw with your finger; saves as PNG. A drawing you have not saved yet is still there after a power cut. |
 | Calculator, Unit converter | The calculator copies the result when you tap the display. |
 | Pictures | All photos, drawings and screenshots (JPEG, PNG, GIF, BMP and WebP). Press and hold one to set it as wallpaper or delete it. |
-| PDF viewer | Tap the page number to jump to a page. A file opens where you stopped reading. |
+| PDF viewer | Tap the page number to jump to a page or to find text: type a word instead of a number. *OK* once more shows the next place. A file opens where you stopped reading. |
 | App store | Removes and installs games and small programs. Doom and Quake are downloaded; the others are only hidden and shown again. |
 | Info | Device, version and free memory. *User guide* shows a QR code that opens this guide on your phone. |
 | Task manager | Shows the running programs and how much memory they use. *End program* closes one that hangs; it can save its work first if it still answers. |
@@ -180,7 +180,7 @@ Settings, files, saved games and Wi-Fi networks stay. Every update is checked be
 
 After updating from 1.3, choose your time zone in *Settings → Date & time* if the clock is wrong, and a new look in *Settings → Personalise* if you like.
 
-Doom and Quake are not part of this update. For their new version, open the *App store*, tap the bin next to the game, then *Remove* and then *Install* (in the style *KolibriOS* and up to version 1.3: *Remove* twice, then *Install*). Your saved games stay.
+Doom and Quake are not part of this update. If the *App store* shows *New version available* at a game, tap *Update* there. (In the style *KolibriOS* and up to version 1.3: *Remove* twice, then *Install*.) Your saved games stay.
 
 You can also update with the [web flasher](https://theunkn0wnc0de.github.io/ESP32-OS/). Leave *Erase device* unticked: ticking it deletes everything on the internal storage. A Guition with version 1.0.x has to be updated this way once, and loses its settings that one time.
 
@@ -224,6 +224,7 @@ Download the files of that version from the [releases](https://github.com/TheUnk
 | **“Storage almost full”** | Empty the recycle bin and move files to the card. Settings and notes also need this space. |
 | **A program does not start** | Memory is short: close the program that the message names. If that does not help, restart the device. |
 | **Doom or Quake asks for a file** | Copy the game file to the [right folder](#files-and-the-microsd-card) on the card. |
+| **A program closed by itself** | Open it again. The reason is in the file `SETTINGS/CRASH.TXT` in the internal storage (open it with *Files*). It holds the version, the program and technical details, and helps us if you attach it to a bug report. |
 | **An update fails** | Check the Wi-Fi and try again. The version you have keeps working. |
 | **I forgot the PIN** | There is no way around it. [Install again](#start-over-or-go-back) with *Erase device* ticked, and restore your backup in the first-run setup. |
 

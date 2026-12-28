@@ -91,6 +91,47 @@ const _: () = assert!(core::mem::size_of::<Knoten>() <= MIN_BLOCK);
 const BELEGT: usize = 0xA << (usize::BITS - 4) | 1;
 const KENNUNG: usize = 0xF << (usize::BITS - 4) | (GRAN - 1);
 
+/// Prüfläufe am PC: Freigegebenes wird unbrauchbar gemacht, damit auffällt,
+/// wer es noch benutzt.
+#[cfg(not(target_os = "espidf"))]
+pub static TEST_GIFT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Prüfläufe am PC: Von so vielen Anfragen eines C-Programms scheitert eine
+/// (0: keine).
+#[cfg(not(target_os = "espidf"))]
+pub static TEST_AUSFALL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Soll diese Anfrage scheitern ([`TEST_AUSFALL`])? Mal eine einzelne, mal
+/// eine Weile lang alle grösseren.
+#[cfg(not(target_os = "espidf"))]
+pub(crate) fn test_ausfall(groesse: usize) -> bool {
+    static Z: AtomicUsize = AtomicUsize::new(0);
+    static NOCH: AtomicUsize = AtomicUsize::new(0);
+    let rate = TEST_AUSFALL.load(Ordering::Relaxed);
+    if rate == 0 {
+        return false;
+    }
+    let mut z = Z.load(Ordering::Relaxed) as u32;
+    if z == 0 {
+        z = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.subsec_nanos()) | 1;
+    }
+    z ^= z << 13;
+    z ^= z >> 17;
+    z ^= z << 5;
+    Z.store(z as usize, Ordering::Relaxed);
+    let noch = NOCH.load(Ordering::Relaxed);
+    if noch > 0 {
+        NOCH.store(noch - 1, Ordering::Relaxed);
+        return groesse > (noch & 0xFF);
+    }
+    if (z as usize).is_multiple_of(rate) {
+        if (z >> 24) & 3 == 0 {
+            NOCH.store((z >> 16) as usize & 0x7FF, Ordering::Relaxed);
+        }
+        return true;
+    }
+    false
+}
+
 /// Abgelehnte Freigaben aller Heaps (doppelt oder kein belegter Block).
 static ABGELEHNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -272,6 +313,8 @@ pub struct Heap {
     frei: UnsafeCell<*mut Knoten>,
     /// kleine freie Blöcke je Grösse
     klassen: UnsafeCell<[*mut Frei; KLASSEN]>,
+    /// Ein Bit je Klasse: 0 = sie ist sicher leer.
+    gefuellt: UnsafeCell<[u32; KLASSEN.div_ceil(32)]>,
     belegt: AtomicUsize,
     spitze: AtomicUsize,
     sperre: AtomicBool,
@@ -352,6 +395,7 @@ impl Heap {
                 gearbeitet: AtomicU32::new(0),
                 frei: UnsafeCell::new(erster),
                 klassen: UnsafeCell::new([ptr::null_mut(); KLASSEN]),
+                gefuellt: UnsafeCell::new([0; KLASSEN.div_ceil(32)]),
                 belegt: AtomicUsize::new(0),
                 spitze: AtomicUsize::new(0),
                 sperre: AtomicBool::new(false),
@@ -393,6 +437,12 @@ impl Heap {
         true
     }
 
+    /// Sperre nehmen und nicht mehr hergeben (Tests).
+    #[cfg(not(target_os = "espidf"))]
+    pub(crate) fn sperre_halten_test(&self) {
+        assert!(self.sperren());
+    }
+
     /// Heap verwerfen (Zwangsbeenden: ein angehaltener Faden kann die
     /// Sperre halten). Danach liefert `alloc` null und `free` tut nichts.
     pub fn verwerfen(&self) {
@@ -432,11 +482,15 @@ impl Heap {
             let mut p = ptr::null_mut();
             if let Some(s) = klein {
                 let liste = &mut (*self.klassen.get())[s / GRAN];
-                let blk = *liste;
+                let mut blk = *liste;
                 if !blk.is_null() {
                     *liste = (*blk).next;
+                } else {
+                    blk = self.klasse_suchen(s + MIN_BLOCK);
+                }
+                if !blk.is_null() {
                     let b = blk as usize;
-                    *(b as *mut usize) = s | BELEGT;
+                    let s = self.belegen(b, (*blk).groesse, b + s);
                     let neu = self.belegt.fetch_add(s, Ordering::Relaxed) + s;
                     self.spitze.fetch_max(neu, Ordering::Relaxed);
                     self.zaehlen(0);
@@ -456,6 +510,52 @@ impl Heap {
         };
         self.entsperren();
         p
+    }
+
+    /// Kleiner freier Block ab `ab` Bytes, der knappste zuerst: Kleines, das
+    /// bleibt, füllt zuerst die Lücken, die Kleines hinterliess. (Bis 27.12.
+    /// schnitt es jeder Block aus dem grossen Stück: Beim Laden grosser
+    /// Seiten lag am Ende 1 MB frei, das längste Stück aber mass 3 KB.)
+    ///
+    /// # Safety
+    /// Nur unter Sperre.
+    unsafe fn klasse_suchen(&self, ab: usize) -> *mut Frei {
+        let mut i = ab / GRAN;
+        // SAFETY: laut Vertrag unter Sperre.
+        let (klassen, gefuellt) = unsafe { (&mut *self.klassen.get(), &mut *self.gefuellt.get()) };
+        while i < KLASSEN {
+            let w = gefuellt[i / 32] >> (i % 32);
+            if w == 0 {
+                i = (i / 32 + 1) * 32;
+                continue;
+            }
+            i += w.trailing_zeros() as usize;
+            let blk = klassen[i];
+            if !blk.is_null() {
+                // SAFETY: Blöcke der Klassen liegen frei in der Arena.
+                klassen[i] = unsafe { (*blk).next };
+                return blk;
+            }
+            gefuellt[i / 32] &= !(1 << (i % 32));
+        }
+        ptr::null_mut()
+    }
+
+    /// Freien Block ab `b` in seine Klasse legen.
+    ///
+    /// # Safety
+    /// Nur unter Sperre; `[b, b + s)` steht in keiner Freiliste.
+    unsafe fn klein_einfuegen(&self, b: usize, s: usize) {
+        let neu = b as *mut Frei;
+        let i = s / GRAN;
+        // SAFETY: laut Vertrag.
+        unsafe {
+            let liste = &mut (*self.klassen.get())[i];
+            (*neu).groesse = s;
+            (*neu).next = *liste;
+            *liste = neu;
+            (*self.gefuellt.get())[i / 32] |= 1 << (i % 32);
+        }
     }
 
     /// First-Fit nach Adresse im Baum.
@@ -508,11 +608,7 @@ impl Heap {
             } else {
                 if rest <= KLEIN_MAX {
                     // kleiner Rest: in seine Klasse
-                    let r = ende as *mut Frei;
-                    let liste = &mut (*self.klassen.get())[rest / GRAN];
-                    (*r).groesse = rest;
-                    (*r).next = *liste;
-                    *liste = r;
+                    self.klein_einfuegen(ende, rest);
                 } else {
                     self.gross_einfuegen(ende, rest);
                 }
@@ -560,6 +656,58 @@ impl Heap {
         };
         self.entsperren();
         da
+    }
+
+    /// Den Block hinter `p` auf `groesse` Bytes kürzen; liefert, wo er danach
+    /// liegt. Passt er weiter vorn in eine Lücke, zieht er dorthin: So bleibt
+    /// hinten Platz am Stück (ein Bild braucht zum Auspacken bis zu 2 MB).
+    /// Nur bei grossen Blöcken, die mindestens 256 Bytes hergeben: Kleinere
+    /// Reste zerstückelten den Heap mehr, als sie brächten. (Nicht für mehr
+    /// als 16 Bytes Ausrichtung.)
+    /// (Der Browser holt jede Datei in einen Puffer mit 64 KB Vorrat und
+    /// kürzt ihn am Schluss. Das tat nichts, und eine Seite mit 60 kleinen
+    /// Bildern belegte fast 4 MB zu viel.)
+    ///
+    /// # Safety
+    /// Wie [`Self::vergroessern`].
+    pub unsafe fn verkleinern(&self, p: *mut u8, groesse: usize) -> *mut u8 {
+        // SAFETY: laut Vertrag in der Arena.
+        let Some((b, s)) = (unsafe { self.kopf(p as usize) }) else { return p };
+        let Some(ende) = (p as usize).checked_add(groesse).and_then(|e| e.checked_add(W)?.checked_next_multiple_of(GRAN)) else { return p };
+        let ende = (ende - W).max(b + MIN_BLOCK);
+        if s <= KLEIN_MAX || ende + 256 > b + s {
+            return p;
+        }
+        // (nicht über `alloc`: Dafür soll der Heap nicht wachsen)
+        let mut q = ptr::null_mut();
+        if self.sperren() {
+            // SAFETY: unter Sperre.
+            q = unsafe { self.gross_suchen(groesse.max(MIN_BLOCK - W), if p as usize % 16 == 0 { 16 } else { GRAN }) };
+            self.entsperren();
+        }
+        if !q.is_null() {
+            let weiter_vorn = q < p;
+            // SAFETY: beide Blöcke sind belegt und überlappen sich nicht;
+            // jeder fasst `groesse` Bytes. Der, den keiner mehr braucht, geht.
+            unsafe {
+                if weiter_vorn {
+                    ptr::copy_nonoverlapping(p, q, groesse);
+                }
+                self.free(if weiter_vorn { p } else { q });
+            }
+            if weiter_vorn {
+                return q;
+            }
+        }
+        if !self.sperren() {
+            return p;
+        }
+        // SAFETY: unter Sperre; der Block gehört dem Aufrufer und steht in
+        // keiner Freiliste.
+        let weg = unsafe { s - self.belegen(b, s, ende) };
+        self.belegt.fetch_sub(weg, Ordering::Relaxed);
+        self.entsperren();
+        p
     }
 
     /// Block `[b, b + s)` in den Baum, mit den freien Nachbarn verschmolzen.
@@ -670,6 +818,11 @@ impl Heap {
         if !self.sperren() {
             return true;
         }
+        #[cfg(not(target_os = "espidf"))]
+        if TEST_GIFT.load(Ordering::Relaxed) {
+            // SAFETY: gehört bis hier dem Aufrufer.
+            unsafe { p.write_bytes(0xDD, b + s - p as usize) };
+        }
         // SAFETY: Freilisten nur unter Sperre.
         unsafe {
             // frei: ohne Kennzeichen (auch wenn der Block gleich mit seinem
@@ -677,11 +830,7 @@ impl Heap {
             *(b as *mut usize) = s;
             self.belegt.fetch_sub(s, Ordering::Relaxed);
             if s <= KLEIN_MAX {
-                let neu = b as *mut Frei;
-                let liste = &mut (*self.klassen.get())[s / GRAN];
-                (*neu).groesse = s;
-                (*neu).next = *liste;
-                *liste = neu;
+                self.klein_einfuegen(b, s);
                 self.zaehlen(0);
             } else {
                 self.gross_einfuegen(b, s);
@@ -1117,6 +1266,42 @@ mod tests {
 
     /// Ein Zeiger mitten in einen Block fällt auf, auch wenn davor eine Zahl,
     /// Text oder eine Adresse steht.
+    /// Kleines, das bleibt, füllt die Lücken und nicht das grosse Stück am
+    /// Ende (Funktionssätze und Puffer beim Übersetzen von Skripten).
+    #[test]
+    fn kleines_fuellt_luecken() {
+        let _z = ZAEHLER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (_speicher, h) = bereich(256 * 1024);
+        // SAFETY: Heap lebt bis zum Testende.
+        let h = unsafe { &*h };
+        let lang: Vec<_> = (0..300).map(|_| (h.alloc(400, 8), h.alloc(24, 8))).collect();
+        assert!(lang.iter().all(|x| !x.0.is_null() && !x.1.is_null()));
+        for x in &lang {
+            // SAFETY: eben belegt.
+            assert!(unsafe { h.free(x.0) });
+        }
+        let vorher = h.ende() - lang.last().unwrap().1 as usize;
+        let mut alle = std::collections::BTreeSet::new();
+        for _ in 0..1500 {
+            let p = h.alloc(40, 8);
+            assert!(!p.is_null() && alle.insert(p as usize), "doppelt vergeben");
+            // SAFETY: 40 Bytes gehören uns.
+            unsafe { p.write_bytes(0x5a, 40) };
+        }
+        let nachher = h.groesster_freier_block();
+        assert!(nachher + 1024 > vorher, "das grosse Stück schrumpfte von {vorher} auf {nachher}");
+        for p in alle {
+            // SAFETY: oben belegt.
+            assert!(unsafe { h.free(p as *mut u8) });
+        }
+        for x in &lang {
+            // SAFETY: oben belegt.
+            assert!(unsafe { h.free(x.1) });
+        }
+        assert_eq!(h.belegt(), 0);
+        assert_eq!(h.freie_bloecke(), 1, "nicht wieder am Stück");
+    }
+
     #[test]
     fn falscher_zeiger_abgelehnt() {
         let (_v, h) = bereich(64 * 1024);
@@ -1189,7 +1374,13 @@ mod tests {
         assert!(!unsafe { h.vergroessern(p, 300_000) }, "dahinter liegt q");
         assert!(!unsafe { h.vergroessern(q, 2 << 20) }, "mehr als der Heap");
         assert!(!unsafe { h.vergroessern(q, usize::MAX - 8) });
+        let vorher = h.belegt();
+        assert_eq!(unsafe { h.verkleinern(p, 500) }, p, "davor ist nichts frei");
+        assert!(vorher - h.belegt() > 199_000, "der Rest ist frei");
+        unsafe { h.verkleinern(p, 300) };
+        assert!(vorher - h.belegt() < 199_600, "kleine Blöcke bleiben");
         unsafe { h.free(p) };
+        unsafe { h.verkleinern(p, 10) };
         assert!(!unsafe { h.vergroessern(p, 10) }, "schon frei");
         unsafe { h.free(q) };
         assert_eq!((h.belegt(), h.freie_bloecke()), (0, 1));
@@ -1202,9 +1393,20 @@ mod tests {
             z as usize
         };
         let mut lebend: Vec<(*mut u8, usize, u8)> = Vec::new();
-        let (mut ort, mut nicht) = (0, 0);
+        let (mut ort, mut nicht, mut kuerzer, mut vorn) = (0, 0, 0, 0);
         for k in 0..40_000usize {
-            match naechste() % 4 {
+            match naechste() % 5 {
+                4 if !lebend.is_empty() => {
+                    let i = naechste() % lebend.len();
+                    let (p, n, _) = lebend[i];
+                    let neu = 1 + naechste() % n;
+                    let vorher = h.belegt();
+                    let q = unsafe { h.verkleinern(p, neu) };
+                    vorn += usize::from(q != p);
+                    assert!(q <= p);
+                    kuerzer += vorher - h.belegt();
+                    (lebend[i].0, lebend[i].1) = (q, neu);
+                }
                 0 if !lebend.is_empty() => {
                     let (p, n, m) = lebend.swap_remove(naechste() % lebend.len());
                     assert!(unsafe { core::slice::from_raw_parts(p, n) }.iter().all(|&b| b == m), "Inhalt");
@@ -1232,7 +1434,7 @@ mod tests {
                 }
             }
         }
-        assert!(ort > 500 && nicht > 500, "{ort} am Ort, {nicht} nicht");
+        assert!(ort > 500 && nicht > 500 && kuerzer > 1 << 20 && vorn > 100, "{ort} am Ort, {nicht} nicht, {kuerzer} Bytes weniger, {vorn} zogen um");
         for (p, n, m) in lebend {
             assert!(unsafe { core::slice::from_raw_parts(p, n) }.iter().all(|&b| b == m), "Inhalt");
             assert!(unsafe { h.free(p) });
@@ -1245,6 +1447,20 @@ mod tests {
     #[test]
     fn kleine_bloecke_ohne_suche() {
         let _z = ZAEHLER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        // Die Zähler gelten für alle Heaps, andere Tests zählen mit: Es gilt
+        // ein Durchgang, in dem gerade keiner rechnet.
+        let mut stand = (0, 0);
+        for _ in 0..200 {
+            stand = kleine_wieder();
+            if stand.1 < stand.0 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("Schritte {} bei {} Aufrufen", stand.1, stand.0);
+    }
+
+    fn kleine_wieder() -> (usize, usize) {
         let (_v, h) = bereich(1024 * 1024);
         let h = unsafe { &*h };
         // Blöcke verschiedener Grösse freigeben (Lücken), dann gleich
@@ -1262,8 +1478,7 @@ mod tests {
         }
         let (aufrufe, schritte) = zaehler(false);
         assert!(aufrufe >= 1000);
-        // andere Heaps (parallele Tests) zählen mit: nur grobe Grenze
-        assert!(schritte < aufrufe, "Schritte {schritte} bei {aufrufe} Aufrufen");
+        (aufrufe, schritte)
     }
 
     /// Grosser Block passt erst, wenn die kleinen freien Blöcke wieder

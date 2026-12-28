@@ -28,11 +28,17 @@ static WARTET: AtomicBool = AtomicBool::new(false);
 /// Der Download kommt beschädigt an.
 static KAPUTT: AtomicBool = AtomicBool::new(false);
 
+/// Version der Abbilder, soweit bekannt
+static ALT: Mutex<Vec<(&str, &str)>> = Mutex::new(Vec::new());
+
 struct Simuliert;
 
 impl kern::aktualisierung::Abbilder for Simuliert {
     fn vorhanden(&self, platz: &str) -> Option<bool> {
         ABBILD_DA.lock().unwrap().iter().find(|(p, _)| p == platz).map(|(_, d)| *d)
+    }
+    fn fassung(&self, platz: &str) -> Option<String> {
+        ALT.lock().unwrap().iter().find(|(p, _)| *p == platz).map(|(_, f)| f.to_string())
     }
     fn installieren(&self, platz: &str, datei: &str, fortschritt: kern::aktualisierung::Fortschritt) -> Result<(), String> {
         while STUMM.load(Relaxed) {
@@ -295,6 +301,28 @@ fn app_store_entfernen_und_installieren() {
     // andere Sprache: Die Meldung stünde sonst weiter auf Englisch da
     assert!(desktop::konfig::sprache_setzen(kern::sprache::Sprache::Deutsch));
     bis(|| desktop::appstore::status_zuletzt().is_empty(), "Meldung der alten Sprache weg");
+    kern::zwangsbeenden(pid, 2000);
+
+    // K284: Doom ist von früher (ohne Angabe), Quake so neu wie das System
+    assert!(desktop::konfig::sprache_setzen(kern::sprache::Sprache::Englisch));
+    *ALT.lock().unwrap() = vec![("doomapp", ""), ("quakeapp", desktop::shell::VERSION)];
+    let vorher = vorgaenge().len();
+    let pid = kern::starte_name("appstore").unwrap();
+    bis(|| desktop::ui::knopf_holen("appstore", desktop::appstore::K_NEU).is_some(), "neue Version für Doom");
+    assert!(desktop::ui::knopf_holen("appstore", desktop::appstore::K_NEU + 1).is_none(), "Quake ist neu");
+    // (die Suche nach Quakes Knopf rollte bis ans Ende)
+    desktop::ui::knopf_holen("appstore", desktop::appstore::K_NEU);
+    std::thread::sleep(Duration::from_millis(900));
+    bild("k284_neue_version");
+    KAPUTT.store(true, Relaxed);
+    f.tippen(desktop::ui::knopf_holen("appstore", desktop::appstore::K_NEU).unwrap());
+    bis(|| desktop::appstore::status_zuletzt().contains("damaged"), "Download kaputt");
+    KAPUTT.store(false, Relaxed);
+    std::thread::sleep(Duration::from_millis(900));
+    f.tippen(desktop::ui::knopf_holen("appstore", desktop::appstore::K_NEU).expect("nochmals"));
+    bis(|| desktop::appstore::status_zuletzt().ends_with("installed"), "neue Version da");
+    assert_eq!(vorgaenge()[vorher..], ["installieren doomapp doomapp.bin"], "nicht erst entfernt");
+    bis(|| desktop::ui::knopf_holen("appstore", desktop::appstore::K_NEU).is_none(), "nichts Neues mehr");
     kern::zwangsbeenden(pid, 2000);
     let _ = std::fs::remove_dir_all(&wurzel);
 }

@@ -413,7 +413,8 @@ impl Geraet {
         e.streifen = rollflaeche::STREIFEN_ZAHL.load(Relaxed) - streifen;
         assert!(rollflaeche::stand().is_none(), "{name}: der Ring ist wieder frei");
         assert!(bilder.len() > 60, "{name}: nur {} Bilder aus dem Ring", bilder.len());
-        assert!((1..120).contains(&e.streifen), "{name}: {} Streifen gezeichnet", e.streifen);
+        // (0: Es lag schon alles bereit)
+        assert!(e.streifen < 120, "{name}: {} Streifen gezeichnet", e.streifen);
         e.bilder = bilder.len();
         e.unfrisch = bilder.iter().filter(|b| !b.frisch).count();
         bilder.retain(|b| b.frisch && b.drin);

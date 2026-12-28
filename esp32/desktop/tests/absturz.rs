@@ -40,6 +40,9 @@ static P: &[ProgrammEintrag] = &[
 #[test]
 fn absturz_wird_gemeldet() {
     kern::init(&kern::PC, P);
+    let ordner = std::env::temp_dir().join(format!("absturz_{}", std::process::id()));
+    std::fs::create_dir_all(&ordner).unwrap();
+    kern::datei::einhaengen("/sys/settings", &ordner);
     kern::fenster::bildschirm(640, 360);
     kern::skin::anwenden(kern::skin::STANDARD, 2).unwrap();
     kern::starte_name("@taskbar").unwrap();
@@ -65,6 +68,11 @@ fn absturz_wird_gemeldet() {
         let meldungen: Vec<_> = w.slots.iter().flatten().filter_map(|s| s.fenster.as_ref()).filter(|f| f.titel == "Program crashed").collect();
         assert!(meldungen.iter().all(|f| f.knoepfe.iter().filter(|k| k.system).count() == 1));
     });
+    // Der Grund bleibt in einer Datei, für einen Fehlerbericht
+    let mut b = [0; 4096];
+    let (c, n) = kern::datei::lesen("/sys/settings/crash.txt", 0, &mut b);
+    let bericht = String::from_utf8_lossy(&b[..n as usize]).into_owned();
+    assert!(matches!(c, kern::datei::OK | kern::datei::EOF) && bericht.contains("wackelig: ") && bericht.contains("index is 3") && bericht.contains("@icon: Dienst kaputt"), "{c}: {bericht:?}");
     let grund = "index out of bounds: the len is 0 but the index is 3";
     for (name, rat) in [("wackelig", "You can open it again"), ("@icon", "was restarted")] {
         let text = desktop::shell::absturztext(name, grund);

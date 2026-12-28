@@ -47,6 +47,7 @@
 #include "netsurf/browser_window.h"
 #include "netsurf/content.h"
 #include "netsurf/misc.h"
+#include "netsurf/window.h"
 #include "content/content.h"
 #include "content/hlcache.h"
 #include "desktop/browser_private.h"
@@ -111,9 +112,12 @@ static int finden(nsurl *u)
 static struct { char art, name[64]; } rechner[MAX_RECHNER];
 static unsigned n_rechner;
 
-/* Schon das Startskript jedes Artikels braucht mehr als die 2 MB, die eine
- * Seite für JavaScript hat */
-static const char OHNE_JS_BEKANNT[] = "wikipedia.org";
+/* wikipedia.org: Schon das Startskript jedes Artikels braucht mehr als die
+ * 2 MB, die eine Seite für JavaScript hat. hackaday.com: Der Bildwechsler
+ * misst seine Höhe, bevor es ein Layout gibt, und macht sich unsichtbar.
+ * fooby.ch: Das Skript für alte Browser ersetzt die Seite durch einen Rat an
+ * ihre Entwickler. */
+static const char *const OHNE_JS_BEKANNT[] = { "wikipedia.org", "hackaday.com", "fooby.ch" };
 
 FILE *ns_daten_lesen(const char *name);                    /* c/lesezeichen.c */
 void ns_daten_schreiben(const char *name, const char *text);
@@ -150,7 +154,20 @@ static const char *const FREMD[] = {
 	"connect.facebook.net", "adsrvr.org", "amazon-adsystem.com", "criteo.net", "taboola.com", "outbrain.com", "hotjar.com", "clarity.ms",
 	"adobedtm.com", "omtrdc.net", "demdex.net", "tiqcdn.com", "quantummetric.com", "scorecardresearch.com", "chartbeat.com",
 	"newrelic.com", "nr-data.net", "matomo.cloud", "mouseflow.com", "trustarc.com", "bat.bing.com", "analytics.tiktok.com",
+	"tinypass.com", "piano.io",
 };
+
+/* Dieselben Zählskripte vom Rechner der Seite selbst (apple.com: 463 KB) */
+static bool zaehlt(const char *adresse)
+{
+	static const char *const PFAD[] = { "/ac-analytics", "/matomo.js", "/piwik.js", "/gtm.js", "/gtag/js" };
+	const char *l = strstr(adresse, "/launch-"); /* Adobe: launch-d1193b509421.min.js */
+	unsigned i;
+	for (i = 0; i < sizeof PFAD / sizeof PFAD[0]; i++)
+		if (strstr(adresse, PFAD[i]) != NULL)
+			return true;
+	return l != NULL && strspn(l + 8, "0123456789abcdef") >= 10 && strstr(l, ".js") != NULL;
+}
 
 bool ns_fremdskript(struct nsurl *url);
 
@@ -162,7 +179,7 @@ bool ns_fremdskript(struct nsurl *url)
 		return false;
 	for (i = 0; i < sizeof FREMD / sizeof FREMD[0] && !gehoert_zu(name, FREMD[i]); i++)
 		;
-	return i < sizeof FREMD / sizeof FREMD[0];
+	return i < sizeof FREMD / sizeof FREMD[0] || zaehlt(nsurl_access(url));
 }
 
 static bool rechner_ohne(nsurl *u)
@@ -173,7 +190,9 @@ static bool rechner_ohne(nsurl *u)
 	bool ohne;
 	if (!name_von(u, name, sizeof name))
 		return false;
-	ohne = gehoert_zu(name, OHNE_JS_BEKANNT);
+	ohne = false;
+	for (i = 0; i < sizeof OHNE_JS_BEKANNT / sizeof OHNE_JS_BEKANNT[0]; i++)
+		ohne = ohne || gehoert_zu(name, OHNE_JS_BEKANNT[i]);
 	for (i = 0; i < n_rechner; i++)
 		if (strlen(rechner[i].name) > laenge && gehoert_zu(name, rechner[i].name)) {
 			laenge = strlen(rechner[i].name);
@@ -273,6 +292,8 @@ static void entfernen(nsurl *u)
 static nsurl *seite(struct browser_window *bw);
 static void neu_laden(struct browser_window *bw, nsurl *u);
 
+void ns_seite_raeumen(struct browser_window *bw); /* c/tabs.c */
+
 static void laden(void)
 {
 	struct browser_window *bw = lade_bw;
@@ -283,6 +304,7 @@ static void laden(void)
 	if (bw == NULL || u == NULL)
 		return;
 	eben_geladen = true;
+	ns_seite_raeumen(bw);
 	{
 		nserror r = browser_window_navigate(bw, u, NULL, (enum browser_window_nav_flags)0, NULL, NULL, NULL);
 		MELDEN("neu laden (%d): %s", (int)r, nsurl_access(u));
@@ -571,6 +593,19 @@ void ns_ohne_js_anfordern(struct browser_window *bw, html_content *htmlc)
 	/* Q2.4: Hinweis „JavaScript-Speicher voll“ nach dem Neuladen */
 	ns_meldung_merken(NS_MELDUNG_OHNE_JS_SPEICHER);
 	neu_laden(bw, u);
+}
+
+/* K265: Neben den Skripten hat kein Bild Platz (tagesschau.de). Steht die Seite
+ * noch am Anfang und schreibt niemand in ein Feld, lädt sie ohne JavaScript
+ * neu; sonst bleibt es beim Rat in der Leiste. */
+bool ns_ohne_js_fuer_bilder(struct browser_window *bw, html_content *c);
+bool ns_ohne_js_fuer_bilder(struct browser_window *bw, html_content *c)
+{
+	int x = 0, y = 0;
+	if (bw != c->bw || c->focus_type == HTML_FOCUS_TEXTAREA || !guit->window->get_scroll(bw->window, &x, &y) || y > 0)
+		return false;
+	ns_ohne_js_anfordern(bw, c);
+	return true;
 }
 
 /* Y2 (Board 13.12., Wikipedia „RISC-V“, 1,09 MB HTML): eine Seite mit

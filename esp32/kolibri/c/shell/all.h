@@ -82,6 +82,29 @@ void get_file_dir_loc(char *filepath, char *dir_path);
 #define gets con_gets
 #define getch con_getch2
 
+/* ESP32-OS: Umlaute stehen als UTF-8 da, mit mehreren Bytes für ein Zeichen.
+   Dieselbe Regel wie in src/konsole.rs (zeichen_laenge). */
+static unsigned zeichen_laenge(const char *s)
+{
+    const unsigned char *b = (const unsigned char *)s;
+
+    if ((b[0] == 0xC2 || b[0] == 0xC3) && (b[1] & 0xC0) == 0x80)
+        return 2;
+    if (b[0] == 0xE2 && (b[1] == 0x80 || b[1] == 0x82) && (b[2] & 0xC0) == 0x80)
+        return 3;
+    return 1;
+}
+
+/* So viele Zeichen stehen in den ersten n Bytes */
+static unsigned zeichen_zahl(const char *s, unsigned n)
+{
+    unsigned i, zahl = 0;
+
+    for (i = 0; i < n; zahl++)
+        i += zeichen_laenge(s + i);
+    return zahl;
+}
+
 #include "cmd/cmd_about.c"
 #include "cmd/cmd_help.c"
 #include "cmd/cmd_ver.c"

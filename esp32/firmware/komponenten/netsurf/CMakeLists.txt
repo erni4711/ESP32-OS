@@ -78,4 +78,9 @@ foreach(q ${NS_QUELLEN})
     if(q MATCHES "utils/hashtable\\.c$")
         set_property(SOURCE "${q}" APPEND PROPERTY COMPILE_OPTIONS "-Dgzclose=gzclose_r")
     endif()
+    # Lesen mit sscanf nur ganze Zahlen: siscanf kann das auch, ohne den Teil
+    # für Kommazahlen (8 KB), den sonst niemand braucht
+    if(q MATCHES "llcache\\.c$|utils/(nsoption|time)\\.c$")
+        set_property(SOURCE "${q}" APPEND PROPERTY COMPILE_OPTIONS "-Dsscanf=siscanf")
+    endif()
 endforeach()

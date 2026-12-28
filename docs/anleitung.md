@@ -90,11 +90,11 @@ Das Gerät stellt ein paar Fragen, eine je Seite. Jede Antwort kannst du später
 | Musik | MP3, AAC (.aac, .m4a), WAV, Ogg und MIDI. Ziehe den Balken, um im Titel zu springen. |
 | Radio | Internetradio in MP3 und AAC. Vier Sender sind eingetragen, eigene kannst du hinzufügen. |
 | Nachrichten | Bis zu vier Feeds (RSS oder Atom). |
-| Browser | Webseiten mit Tabs, Lesezeichen (der Stern), Verlauf und Downloads. Sehr lange Seiten werden abgeschnitten, eine Meldung sagt es dir. Sehr grosse Web-Anwendungen laden nicht. Geht eine Seite nicht, wähle im Menü mit den drei Punkten *Ohne JavaScript laden*. Downloads liegen in *Dateien*, interner Speicher, Ordner *Downloads*. Dateien auf eine Webseite hochladen geht nicht. |
+| Browser | Webseiten mit Tabs, Lesezeichen (der Stern), Verlauf und Downloads. Sehr lange Seiten werden abgeschnitten, eine Meldung sagt es dir. Sehr grosse Web-Anwendungen laden nicht. Halte ein Wort länger, um es zu kopieren; für mehr Text halte kurz und zieh dann darüber. Geht eine Seite nicht oder fehlen ihre Bilder, wähle im Menü mit den drei Punkten *Ohne JavaScript laden*. Downloads liegen in *Dateien*, interner Speicher, Ordner *Downloads*. Dateien auf eine Webseite hochladen geht nicht. |
 | Malen | Zeichnen mit dem Finger; speichert als PNG. Eine noch nicht gespeicherte Zeichnung ist auch nach einem Stromausfall noch da. |
 | Rechner, Umrechner | Der Rechner kopiert das Ergebnis, wenn du auf die Anzeige tippst. |
 | Bilder | Alle Fotos, Zeichnungen und Bildschirmfotos (JPEG, PNG, GIF, BMP und WebP). Halte eines länger, um es als Hintergrund zu setzen oder zu löschen. |
-| PDF-Betrachter | Ein Tipp auf die Seitenzahl springt zu einer Seite. Eine Datei öffnet sich dort, wo du aufgehört hast. |
+| PDF-Betrachter | Ein Tipp auf die Seitenzahl springt zu einer Seite oder sucht einen Text: Gib statt der Zahl ein Wort ein. Nochmals *OK* zeigt die nächste Stelle. Eine Datei öffnet sich dort, wo du aufgehört hast. |
 | App-Store | Entfernt und installiert Spiele und kleine Programme. Doom und Quake werden heruntergeladen; die anderen werden nur versteckt und wieder gezeigt. |
 | Info | Gerät, Version und freier Speicher. *Anleitung* zeigt einen QR-Code, der diese Anleitung auf deinem Handy öffnet. |
 | Task-Manager | Zeigt die laufenden Programme und wie viel Speicher sie brauchen. *Beenden* schliesst eines, das hängt; antwortet es noch, kann es vorher speichern. |
@@ -180,7 +180,7 @@ Einstellungen, Dateien, Spielstände und WLAN-Netze bleiben. Jedes Update wird g
 
 Nach dem Update von 1.3: Geht die Uhr falsch, wähle deine Zeitzone unter *Einstellungen → Datum & Zeit*. Ein neues Aussehen gibt es unter *Einstellungen → Aussehen*.
 
-Doom und Quake gehören nicht zu diesem Update. Für ihre neue Version öffne den *App-Store*, tippe beim Spiel auf den Papierkorb, dann auf *Entfernen* und dann auf *Installieren* (im Stil *KolibriOS* und bis Version 1.3: zweimal *Entfernen*, dann *Installieren*). Deine Spielstände bleiben.
+Doom und Quake gehören nicht zu diesem Update. Steht im *App-Store* bei einem Spiel *Neue Version verfügbar*, tippe dort auf *Update*. (Im Stil *KolibriOS* und bis Version 1.3: zweimal *Entfernen*, dann *Installieren*.) Deine Spielstände bleiben.
 
 Du kannst auch mit dem [Web-Flasher](https://theunkn0wnc0de.github.io/ESP32-OS/) aktualisieren. Lass *Erase device* ohne Häkchen: Mit Häkchen wird alles im internen Speicher gelöscht. Ein Guition mit Version 1.0.x muss einmal so aktualisiert werden und verliert dabei dieses eine Mal seine Einstellungen.
 
@@ -224,6 +224,7 @@ Lade die Dateien dieser Version bei den [Releases](https://github.com/TheUnkn0wn
 | **«Speicher fast voll»** | Leere den Papierkorb und verschiebe Dateien auf die Karte. Auch Einstellungen und Notizen brauchen diesen Platz. |
 | **Ein Programm startet nicht** | Der Arbeitsspeicher ist knapp: Schliesse das Programm, das die Meldung nennt. Hilft das nicht, starte das Gerät neu. |
 | **Doom oder Quake verlangt eine Datei** | Kopiere die Spieldatei in den [richtigen Ordner](#dateien-und-microsd-karte) auf der Karte. |
+| **Ein Programm wurde einfach beendet** | Öffne es wieder. Der Grund steht in der Datei `SETTINGS/CRASH.TXT` im internen Speicher (öffne sie mit *Dateien*). Darin stehen Version, Programm und technische Angaben. Hänge sie an, wenn du den Fehler meldest, das hilft uns. |
 | **Ein Update klappt nicht** | Prüfe das WLAN und versuche es nochmals. Deine jetzige Version läuft weiter. |
 | **Ich habe die PIN vergessen** | Daran führt kein Weg vorbei. [Installiere neu](#neu-beginnen-oder-zurück) mit dem Häkchen bei *Erase device* und hole deine Sicherung bei der Ersteinrichtung zurück. |
 

@@ -196,7 +196,9 @@ fn mitteilungen_bleiben_in_der_liste() {
             assert_eq!(knoepfe.len(), 2, "Minimieren und Schliessen: {knoepfe:?}");
             assert!(knoepfe.iter().all(|k| k.0 >= x + 300 || k.0 + k.2 <= x || k.1 >= y + h), "verdeckt: {knoepfe:?} von {x},{y}");
         } else {
-            assert_eq!((x + 300, y), (640 - 8, 8), "ohne Fenster in der Ecke");
+            // (sie rückt nach, sobald das Fenster darunter wirklich weg ist)
+            bis(|| lage("@notify").is_some_and(|l| (l.1 + 300, l.0) == (640 - 8, 8)), "ohne Fenster in der Ecke");
+            let x = 640 - 8 - 300;
             // geht jetzt eines auf, macht sie ihm Platz
             kern::starte_name("kalender").unwrap();
             bis(|| lage("@notify").is_some_and(|l| l.1 < x), "weicht aus");

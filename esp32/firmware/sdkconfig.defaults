@@ -112,6 +112,8 @@ CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64
 CONFIG_LWIP_TCP_SACK_OUT=y
 # Kein eigener Zugangspunkt, also auch keine Adressen zu vergeben (5 KB)
 CONFIG_LWIP_DHCPS=n
+# Alle Verbindungen gehen über IPv4 (kern/src/netz.rs); IPv6 kostete 19 KB
+CONFIG_LWIP_IPV6=n
 # ESP32-OS: Die Adresse vom Router gleich benutzen. Die Vorgabe fragt erst mit
 # zwei ARP-Anfragen zu je 0,5 s nach, ob sie schon jemand hat; so lange stand das
 # WLAN nach dem Einschalten später.

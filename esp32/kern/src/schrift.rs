@@ -140,9 +140,9 @@ pub fn glyphe(c: char) -> [u8; 16] {
 
 /// Glyphe der kleinen Systemschrift 6×9 (cp866) – Zeile 0 oben, Bit 0
 /// links (Konsole, C1).
-pub fn glyphe_klein(b: u8) -> [u8; 9] {
+pub fn glyphe_klein(c: u32) -> [u8; 9] {
     let mut g = [0u8; 9];
-    g.copy_from_slice(glyph(u32::from(b), Kodierung::Cp866Klein));
+    g.copy_from_slice(glyph(c, Kodierung::Cp866Klein));
     g
 }
 
@@ -150,9 +150,59 @@ pub fn glyphe_klein(b: u8) -> [u8; 9] {
 static EURO: [u8; 16] = [0, 0, 0, 0x38, 0x44, 0x02, 0x1F, 0x02, 0x0F, 0x02, 0x44, 0x38, 0, 0, 0, 0];
 static AUSLASSUNG: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x49, 0x49, 0, 0, 0, 0];
 
+/// Deutsche Buchstaben fehlen der kleinen Schrift (cp866), hier im selben
+/// Strich. Die Konsole gibt sie ab [`UNI_KLEIN`] als Unicode an.
+static UMLAUTE: [(u8, [u8; 9]); 7] = [
+    (0xC4, [0x0A, 0x04, 0x0A, 0x11, 0x1F, 0x11, 0x11, 0, 0]),
+    (0xD6, [0x0A, 0x0E, 0x11, 0x11, 0x11, 0x11, 0x0E, 0, 0]),
+    (0xDC, [0x0A, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E, 0, 0]),
+    (0xDF, [0x06, 0x09, 0x09, 0x05, 0x09, 0x11, 0x0D, 0, 0]),
+    (0xE4, [0x0A, 0, 0x0E, 0x10, 0x1E, 0x11, 0x1E, 0, 0]),
+    (0xF6, [0x0A, 0, 0x0E, 0x11, 0x11, 0x11, 0x0E, 0, 0]),
+    (0xFC, [0x0A, 0, 0x11, 0x11, 0x11, 0x19, 0x16, 0, 0]),
+];
+
+/// Kleine Schrift: Zeichen ab hier sind Unicode + `UNI_KLEIN`, darunter cp866.
+pub const UNI_KLEIN: u32 = 0x4000;
+
+/// Was die kleine Schrift statt des Zeichens `u` zeigt, wenn es ihr fehlt.
+fn klein_ersatz(u: u32) -> u8 {
+    match u {
+        0xC0..=0xC5 => b'A',
+        0xC7 => b'C',
+        0xC8..=0xCB => b'E',
+        0xCC..=0xCF => b'I',
+        0xD1 => b'N',
+        0xD2..=0xD6 => b'O',
+        0xD9..=0xDC => b'U',
+        0xE0..=0xE5 => b'a',
+        0xE7 => b'c',
+        0xE8..=0xEB => b'e',
+        0xEC..=0xEF => b'i',
+        0xF1 => b'n',
+        0xF2..=0xF6 => b'o',
+        0xF9..=0xFC => b'u',
+        0x2010..=0x2015 => b'-',
+        0x2018..=0x201A => b'\'',
+        0x201C..=0x201E | 0xAB | 0xBB => b'"',
+        0x2026 => b'.',
+        _ => match char::from_u32(u).map(uni_zu_cp866) {
+            Some(b) => b,
+            None => b'?',
+        },
+    }
+}
+
 /// Glyph-Zeilen eines Zeichens (nach `zeichen`).
 fn glyph(c: u32, k: Kodierung) -> &'static [u8] {
     match k {
+        Kodierung::Cp866Klein if c >= UNI_KLEIN => {
+            let u = c - UNI_KLEIN;
+            match UMLAUTE.iter().find(|(z, _)| u32::from(*z) == u) {
+                Some((_, g)) => g,
+                None => zeilen(usize::from(klein_ersatz(u)) * 9, 9),
+            }
+        }
         Kodierung::Cp866Klein => {
             zeilen((c as usize & 0xFF) * 9, 9)
         }
@@ -271,7 +321,11 @@ pub fn glatt_zeichnen(z: &mut crate::grafik::Zeichner<'_>, zeichen: &[u32], k: K
     }
     let zelle = if klein { crate::umriss::ZELLE_KLEIN } else { crate::umriss::ZELLE };
     for c in zeichen {
-        let uni = if matches!(k, Kodierung::Cp866 | Kodierung::Cp866Klein) { cp866_zu_uni(*c as u8) } else { *c };
+        let uni = match k {
+            Kodierung::Cp866Klein if *c >= UNI_KLEIN => *c - UNI_KLEIN,
+            Kodierung::Cp866 | Kodierung::Cp866Klein => cp866_zu_uni(*c as u8),
+            _ => *c,
+        };
         // H4: in der Grösse des Displays gerastert
         if umriss && z.geraet(|g, l| crate::umriss::zelle(g, zelle, l.mass, mult, l.x(px), l.y(y), uni, farbe)) {
             px += zw * mult;

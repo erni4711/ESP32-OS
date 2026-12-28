@@ -26,9 +26,11 @@
 #include "utils/nsurl.h"
 #include "utils/corestrings.h"
 #include "utils/useragent.h"
+#include "utils/nsoption.h"
 #include "content/fetch.h"
 #include "content/fetchers.h"
 #include "content/urldb.h"
+#include <nsutils/base64.h>
 #include <nsutils/time.h>
 
 #include "transport.h"
@@ -54,16 +56,23 @@ struct abruf {
 	size_t koerper_n;
 	long status;
 	char *location;
+	bool seite;    /* eine Seite, kein Teil davon */
+	char *bereich; /* K283: Name des geschützten Bereichs (401, „Basic“) */
 	struct ns_transport *t;
 	bool html;     /* Content-Type text/html (B10: Grenze) */
 	size_t menge;  /* Bytes des Körpers bisher */
 	struct {
 		uint64_t letzte; /* die letzten acht Zeichen, klein */
 		uint8_t wo, art, ende, zitat, innen;
-		bool gleich;
+		bool gleich, stil;
+		size_t rest; /* so viel darf der `<style>` noch */
+		uint32_t kopf;   /* Bytes seit `<header>`, 0: ausserhalb */
+		uint16_t tiefe;  /* so tief im weggelassenen Teil */
+		int8_t auf;      /* welches Element beginnt gerade (K_AUF) */
+		uint8_t was, zu; /* welches wegfällt; sein Ende-Tag bis hier */
 	} skript; /* Stelle in ohne_skripte() */
 	bool ohne; /* der Text von Skripten fiel weg */
-	unsigned elemente; /* ns_elemente vor dem ersten Stück */
+	unsigned elemente, fotos; /* ns_elemente, ns_fotos vor dem ersten Stück */
 	uint64_t wartet_ab; /* html_wartet() */
 #ifdef ESP_PLATFORM
 	int64_t ab_us, rechnen_us; /* seit dem ersten Byte; davon in NetSurf */
@@ -118,7 +127,12 @@ bool ns_deutsch(void); /* c/meldung.c */
  * mehr. Wird es sonst knapp, wartet das HTML auf sie, höchstens so lange. */
 #define NS_HTML_STILE (2800u * 1024u)
 #define NS_HTML_WARTET_MS 6000u
-extern unsigned ns_elemente; /* bisher angelegt (dom_parser_kopie) */
+/* Eine Seite mit so vielen `<picture>` lebt von ihren Fotos: Diesen Platz
+ * brauchen sie zum Entpacken. Sonst stand ein langer Text ohne ein einziges
+ * Bild da (stern.de am Waveshare). */
+#define NS_HTML_FOTOS_AB 4u
+#define NS_HTML_FOTOS (2048u * 1024u)
+extern unsigned ns_elemente, ns_fotos; /* bisher angelegt (dom_parser_kopie) */
 
 size_t ns_programm_frei(void); /* netsurf/src/lib.rs */
 bool ns_ohne_js(struct nsurl *url); /* c/ohne_js.c */
@@ -213,13 +227,16 @@ static void menge_merken(nsurl *u, size_t menge, size_t n)
 		mengen[i].anfang = mengen[i].frei;
 }
 
-/* Kam das HTML von `u` ganz an (und soll es ganz bleiben)? */
+/* Kam das HTML von `u` ganz an (und soll es ganz bleiben)? Ein grosses lädt
+ * besser neu: ohne den Text seiner Skripte und nur, soweit der Speicher reicht
+ * (theguardian.com, 1 MB: aus dem Zwischenspeicher blieb die Seite leer) */
+#define NS_HTML_HALTEN (512u * 1024u)
 bool ns_abruf_ganz(nsurl *u);
 
 bool ns_abruf_ganz(nsurl *u)
 {
 	const unsigned i = menge_von(u);
-	return i < MENGEN && mengen[i].ganz && ns_abruf_grenze(u) == 0;
+	return i < MENGEN && mengen[i].ganz && mengen[i].menge <= NS_HTML_HALTEN && ns_abruf_grenze(u) == 0;
 }
 
 /* feste Grenze für `u` aus einem früheren Speicherfehler (0 = keine) */
@@ -297,7 +314,7 @@ bool ns_alte_seite_weg(nsurl *u); /* c/tabs.c */
 
 /* Darf das HTML nach `menge` Bytes mit `elemente` nicht weiter wachsen? (Seinen
  * Text gibt ns_kasten_voll() her, wenn es knapp wird.) */
-static bool html_heap_knapp(size_t menge, unsigned elemente)
+static bool html_heap_knapp(size_t menge, unsigned elemente, unsigned fotos)
 {
 	const size_t kaesten = (size_t)elemente * NS_HTML_JE_ELEMENT;
 	if (!html_nach_heap())
@@ -306,7 +323,8 @@ static bool html_heap_knapp(size_t menge, unsigned elemente)
 	if (!ns_notreserve_da())
 		return true;
 	return menge > umgebung("NS_HTML_MIN_TEST", NS_HTML_MIN) &&
-	       ns_programm_frei() < umgebung("NS_HTML_RESERVE_TEST", NS_HTML_RESERVE + (kaesten > menge ? kaesten - menge : 0));
+	       ns_programm_frei() < umgebung("NS_HTML_RESERVE_TEST", NS_HTML_RESERVE + (kaesten > menge ? kaesten - menge : 0) +
+					     (fotos >= NS_HTML_FOTOS_AB ? umgebung("NS_HTML_FOTOS_TEST", NS_HTML_FOTOS) : 0));
 }
 
 /* Y2: laufende Abrufe (Takt-Protokoll am Board) */
@@ -417,6 +435,55 @@ static bool abruf_annehmbar(const struct nsurl *url)
 	return true;
 }
 
+/* Der nächste Abruf ist eine Seite, kein Teil davon (Kopie von llcache.c) */
+bool ns_abruf_seite;
+
+/* K283: Name und Passwort mitschicken, die für diesen Teil des Servers
+ * eingegeben wurden (Seite about:query/auth von NetSurf). Sie stehen nur im
+ * Speicher des Browsers. */
+static bool ausweisen(struct abruf *a, size_t *kn)
+{
+	const char *wer = urldb_get_auth_details(a->url, NULL);
+	uint8_t *b64 = NULL;
+	size_t n = 0;
+	bool ok;
+	nsurl *ordner;
+	/* (NetSurf merkt sie sich für „/a/“, nicht für „/a/bild.png“) */
+	if (wer == NULL && nsurl_join(a->url, ".", &ordner) == NSERROR_OK) {
+		wer = urldb_get_auth_details(ordner, NULL);
+		nsurl_unref(ordner);
+	}
+	if (wer == NULL)
+		return true;
+	if (nsu_base64_encode_alloc((const uint8_t *)wer, strlen(wer), &b64, &n) != NSUERROR_OK)
+		return false;
+	ok = anhaengen_s(&a->kopfzeilen, kn, "Authorization: Basic ") && anhaengen(&a->kopfzeilen, kn, b64, n) &&
+	     anhaengen_s(&a->kopfzeilen, kn, "\r\n");
+	free(b64);
+	return ok;
+}
+
+/* „WWW-Authenticate: Basic realm="Router"“: den Namen merken. (Andere
+ * Verfahren wie Digest nicht: Dann steht da, was der Server dazu schreibt.) */
+static void bereich_merken(struct abruf *a, const char *w)
+{
+	const char *r;
+	size_t n = 0;
+	for (; *w != '\0' && strncasecmp(w, "Basic", 5) != 0; w++)
+		;
+	if (*w == '\0' || (w[5] != ' ' && w[5] != '\0') || a->bereich != NULL)
+		return;
+	for (r = w; *r != '\0' && strncasecmp(r, "realm=", 6) != 0; r++)
+		;
+	r += *r != '\0' ? 6 : 0;
+	r += *r == '"' ? 1 : 0;
+	a->bereich = calloc(1, 65);
+	/* (NetSurf setzt ihn ungeprüft in seine Seite) */
+	for (; a->bereich != NULL && *r != '\0' && *r != '"' && n < 64; r++)
+		if (strchr("<>&'%", *r) == NULL)
+			a->bereich[n++] = *r;
+}
+
 static void *abruf_setup(struct fetch *griff, struct nsurl *url, bool nur_2xx, bool downgrade_tls, const char *post_urlenc,
 			 const struct fetch_multipart_data *post_multipart, const char **headers)
 {
@@ -430,6 +497,7 @@ static void *abruf_setup(struct fetch *griff, struct nsurl *url, bool nur_2xx, b
 	a->url = nsurl_ref(url);
 	a->schema = nsurl_get_component(url, NSURL_SCHEME);
 	a->nur_2xx = nur_2xx;
+	a->seite = ns_abruf_seite;
 	a->methode = post_urlenc != NULL || post_multipart != NULL ? "POST" : "GET";
 	/* Kopfzeilen von NetSurf (Accept, If-Modified-Since …) */
 	for (; headers != NULL && *headers != NULL; headers++) {
@@ -437,6 +505,11 @@ static void *abruf_setup(struct fetch *griff, struct nsurl *url, bool nur_2xx, b
 			goto fehler;
 	}
 	if (!anhaengen_s(&a->kopfzeilen, &kn, "Accept-Language: de, en;q=0.7\r\n"))
+		goto fehler;
+	/* K270: Ohne „text/html“ antwortet crates.io auch auf seine Startseite
+	 * mit 404. (fetch/XHR mit eigenen Köpfen setzt es selbst.) */
+	if ((post_urlenc == NULL || post_urlenc[0] != '\1') &&
+	    !anhaengen_s(&a->kopfzeilen, &kn, ns_abruf_seite ? "Accept: text/html,application/xhtml+xml,*/*;q=0.8\r\n" : "Accept: */*\r\n"))
 		goto fehler;
 	/* Cookies aus der Ablage von NetSurf */
 	cookie = urldb_get_cookie(url, true);
@@ -459,6 +532,8 @@ static void *abruf_setup(struct fetch *griff, struct nsurl *url, bool nur_2xx, b
 		if (!ok)
 			goto fehler;
 	}
+	if ((post_urlenc == NULL || post_urlenc[0] != '\1') && !ausweisen(a, &kn))
+		goto fehler;
 	if (post_urlenc != NULL && post_urlenc[0] == '\1') {
 		/* fetch/XHR mit eigenen Köpfen (g_abruf in c/js_quickjs.c) */
 		static const char *const METHODEN[] = { "POST", "PUT", "PATCH", "DELETE" };
@@ -476,6 +551,11 @@ static void *abruf_setup(struct fetch *griff, struct nsurl *url, bool nur_2xx, b
 		a->koerper = strdup(e + 2);
 		a->koerper_n = strlen(e + 2);
 		if (a->koerper == NULL || !anhaengen(&a->kopfzeilen, &kn, z, (size_t)(e - z)))
+			goto fehler;
+		/* (nicht, wenn die Seite sich selbst ausweist) */
+		while (z < e && strncasecmp(z, "Authorization:", 14) != 0)
+			z = strchr(z, '\n') + 1;
+		if (z >= e && !ausweisen(a, &kn))
 			goto fehler;
 	} else if (post_urlenc != NULL) {
 		a->post = true;
@@ -552,6 +632,7 @@ static void abruf_freigeben(void *p)
 	free(a->kopfzeilen);
 	free(a->koerper);
 	free(a->location);
+	free(a->bereich);
 	lwc_string_unref(a->schema);
 	nsurl_unref(a->url);
 	free(a);
@@ -595,6 +676,8 @@ static void kopf_melden(struct abruf *a, const char *text)
 		while (*w == ' ' || *w == '\t')
 			w++;
 		fetch_set_cookie(a->griff, w);
+	} else if (a->status == 401 && l > 17 && strncasecmp(text, "WWW-Authenticate:", 17) == 0) {
+		bereich_merken(a, text + 17);
 	}
 }
 
@@ -610,6 +693,13 @@ static bool kopf_ende(struct abruf *a)
 	if (a->status >= 300 && a->status < 400 && a->location != NULL) {
 		m.type = FETCH_REDIRECT;
 		m.data.redirect = a->location;
+		melden(a, &m);
+		return true;
+	}
+	/* Teile einer Seite fragen nicht, sie holen sich nur, was schon da ist */
+	if (a->bereich != NULL && (a->seite || urldb_get_auth_details(a->url, a->bereich) != NULL)) {
+		m.type = FETCH_AUTH;
+		m.data.auth.realm = a->bereich;
 		melden(a, &m);
 		return true;
 	}
@@ -630,6 +720,18 @@ static bool kopf_ende(struct abruf *a)
  * Skript. */
 enum { AUSSEN, KOMMENTAR, NAME, MARKE, INHALT, SKRIPT };
 
+/* Soviel behält ein `<style>`. edition.cnn.com bringt eines mit 3 MB; gelesen
+ * wäre es sechsmal so gross. Ohne den Rest steht wenigstens der Text da. */
+#define NS_STIL_MAX (768u * 1024u)
+
+/* Soviel behält ein `<header>`. Auf migrosbank.ch stecken darin 800 KB
+ * zugeklappte Menüs, und vom Inhalt der Seite kam nichts mehr an. Danach
+ * bleiben seine Kästen leer; ihre Tags bleiben, sonst läge der Inhalt im Menü. */
+#define NS_KOPF_MAX (64u * 1024u)
+static const char *const K_AUF[] = { "<div", "<ul", "<nav" };
+static const char *const K_ZU[] = { "</div", "</ul", "</nav" };
+static const char *const K_ENDE[] = { "</div>", "</ul>", "</nav>" };
+
 /* Endet `w` mit `mit` (höchstens acht Zeichen)? */
 static bool endet(uint64_t w, const char *mit)
 {
@@ -646,7 +748,9 @@ static size_t ohne_skripte(struct abruf *a, uint8_t *d, size_t n)
 	for (i = 0; i < n; i++) {
 		const uint8_t c = d[i], klein = c >= 'A' && c <= 'Z' ? c | 32 : c;
 		const uint64_t davor = a->skript.letzte, w = davor << 8 | klein;
+		const bool fort = a->skript.tiefe > 0;
 		bool weg = false;
+		int k;
 		a->skript.letzte = w;
 		switch (a->skript.wo) {
 		case AUSSEN:
@@ -654,6 +758,12 @@ static size_t ohne_skripte(struct abruf *a, uint8_t *d, size_t n)
 				a->skript.wo = KOMMENTAR;
 			else if ((uint8_t)davor == '<' && klein >= 'a' && klein <= 'z')
 				a->skript.wo = NAME;
+			else if (c == '>' && a->skript.kopf != 0) {
+				if (endet(davor, "</header"))
+					a->skript.kopf = a->skript.tiefe = 0;
+				else if (fort && endet(davor, K_ZU[a->skript.was]))
+					a->skript.tiefe--;
+			}
 			break;
 		case KOMMENTAR:
 			if (c == '>' && endet(w, "-->"))
@@ -665,6 +775,16 @@ static size_t ohne_skripte(struct abruf *a, uint8_t *d, size_t n)
 			/* (`<scripts>` ist keines) */
 			a->skript.art = endet(davor, "<script") ? SKRIPT :
 					endet(davor, "<title") || endet(davor, "<style") || endet(davor, "textarea") ? INHALT : AUSSEN;
+			a->skript.stil = endet(davor, "<style");
+			a->skript.rest = umgebung("NS_STIL_MAX_TEST", NS_STIL_MAX);
+			a->skript.auf = -1;
+			for (k = 0; k < 3; k++)
+				if (endet(davor, K_AUF[k]))
+					a->skript.auf = k;
+			if (a->skript.kopf == 0 && endet(davor, "<header"))
+				a->skript.kopf = 1;
+			if (fort && a->skript.auf == a->skript.was && a->skript.tiefe < UINT16_MAX)
+				a->skript.tiefe++;
 			a->skript.wo = MARKE;
 			a->skript.ende = a->skript.zitat = a->skript.innen = 0;
 			a->skript.gleich = false;
@@ -675,6 +795,11 @@ static size_t ohne_skripte(struct abruf *a, uint8_t *d, size_t n)
 					a->skript.zitat = 0;
 			} else if (c == '>') {
 				a->skript.wo = a->skript.art;
+				if (!fort && a->skript.kopf != 0 && a->skript.auf >= 0 && a->skript.kopf > umgebung("NS_KOPF_MAX_TEST", NS_KOPF_MAX)) {
+					a->skript.was = (uint8_t)a->skript.auf;
+					a->skript.tiefe = 1;
+					a->skript.zu = 0;
+				}
 			} else if (c > ' ') {
 				if (a->skript.gleich && (c == '"' || c == '\''))
 					a->skript.zitat = c;
@@ -682,6 +807,18 @@ static size_t ohne_skripte(struct abruf *a, uint8_t *d, size_t n)
 			}
 			break;
 		case INHALT:
+			if (a->skript.stil) {
+				/* der Anfang von `</style` bleibt, wie beim Skript, auch
+				 * wenn die Grenze mitten hinein fällt */
+				static const char STIL_ZU[] = "</style";
+				a->skript.ende = klein == STIL_ZU[a->skript.ende] ? a->skript.ende + 1 : c == '<';
+				if (a->skript.rest > 0)
+					a->skript.rest--;
+				else
+					weg = a->skript.ende == 0;
+				if (a->skript.ende == 7)
+					a->skript.ende = 0;
+			}
 			if (c == 'e' || c == 'E' ? endet(w, "</title") || endet(w, "</style") || endet(w, "/textare") : false)
 				a->skript.wo = AUSSEN;
 			break;
@@ -703,8 +840,14 @@ static size_t ohne_skripte(struct abruf *a, uint8_t *d, size_t n)
 					a->skript.wo = AUSSEN;
 			}
 		}
-		if (!weg)
+		if (fort) {
+			/* (das Ende-Tag ist nie länger als das Weggelassene) */
+			if (K_ENDE[a->skript.was][a->skript.zu] != 0)
+				d[aus++] = (uint8_t)K_ENDE[a->skript.was][a->skript.zu++];
+		} else if (!weg) {
 			d[aus++] = c;
+			a->skript.kopf += a->skript.kopf != 0;
+		}
 	}
 	return aus;
 }
@@ -729,6 +872,12 @@ size_t ns_ohne_skripte_text(uint8_t *d, size_t n, size_t stueck)
 		aus += m;
 	}
 	return aus;
+}
+
+/* Laufen auf dieser Seite keine Skripte, auch weil sie überall aus sind? */
+static bool skriptlos(nsurl *u)
+{
+	return ns_ohne_js(u) || !nsoption_bool(enable_javascript);
 }
 
 /* Ereignisse eines Abrufs verarbeiten; true = Abruf beendet */
@@ -776,16 +925,16 @@ static bool verarbeiten(struct abruf *a)
 			    (grenze == 0 || ns_abruf_grenze(a->url) < grenze))
 				grenze = ns_abruf_grenze(a->url);
 			/* (der Puffer gehört bis zum nächsten Ereignis uns) */
-			size_t n = a->html && ns_ohne_js(a->url) ? ohne_skripte(a, (uint8_t *)e.daten, e.n) : e.n;
+			size_t n = a->html && skriptlos(a->url) ? ohne_skripte(a, (uint8_t *)e.daten, e.n) : e.n;
 			a->ohne |= n < e.n;
 			bool zu_gross = grenze != 0 && a->menge + n > grenze;
 			if (zu_gross)
 				n = grenze > a->menge ? grenze - a->menge : 0;
 			/* Y2: Heap knapp – dieses Stück noch, dann Schluss */
 			if (a->menge == 0)
-				a->elemente = ns_elemente;
-			if (!zu_gross && a->html && html_heap_knapp(a->menge, ns_elemente - a->elemente) &&
-			    (!ns_alte_seite_weg(a->url) || html_heap_knapp(a->menge, ns_elemente - a->elemente))) {
+				a->elemente = ns_elemente, a->fotos = ns_fotos;
+			if (!zu_gross && a->html && html_heap_knapp(a->menge, ns_elemente - a->elemente, ns_fotos - a->fotos) &&
+			    (!ns_alte_seite_weg(a->url) || html_heap_knapp(a->menge, ns_elemente - a->elemente, ns_fotos - a->fotos))) {
 				zu_gross = true;
 				grenze = a->menge + n;
 			}
@@ -881,7 +1030,7 @@ static bool html_wartet(struct abruf *a)
 {
 	uint64_t jetzt = 0;
 	if (!a->html || a->menge <= NS_HTML_MIN || a->fertig || a->abgebrochen || alle == a && a->next == NULL ||
-	    !html_nach_heap() || !ns_ohne_js(a->url) ||
+	    !html_nach_heap() || !skriptlos(a->url) ||
 	    ns_programm_frei() >= NS_HTML_RESERVE + NS_HTML_STILE + (size_t)(ns_elemente - a->elemente) * NS_HTML_JE_ELEMENT)
 		return false;
 	nsu_getmonotonic_ms(&jetzt);

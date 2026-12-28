@@ -16,12 +16,13 @@
 //! ungültiges Zertifikat), unverschlüsselt.
 //!
 //! Grenzen: MP3 und AAC (HE-AAC ohne die hohen Töne aus SBR, [`crate::aac`]),
-//! kein Ogg, kein HLS. Solange ein Dialog offen ist (Sender hinzufügen, entfernen),
+//! kein Ogg; HLS (`.m3u8`) über [`crate::hls`]. Solange ein Dialog offen ist (Sender hinzufügen, entfernen),
 //! füllt niemand den Ring – der Ton setzt nach 0,7 s aus und läuft danach
 //! weiter. Ein Verbindungsaufbau blockiert höchstens 10 s je Adresse, so
 //! lange wirkt „Stopp“ verzögert.
 
 use crate::aac::{self, Dekoder};
+use crate::hls::Hls;
 use crate::musik::{self, FH, FW, FX, FY, RW, RX, STREIFEN, Wandler, ZEILE_H};
 use crate::ui::{self, Art, Bildlauf, Lage, Schrift, Zeichen};
 use core::sync::atomic::Ordering::Relaxed;
@@ -78,11 +79,11 @@ const STABIL: u32 = 1000;
 /// Antwortkopf bzw. Senderliste höchstens.
 const KOPF_MAX: usize = 16 * 1024;
 /// Umleitungen und Senderlisten je Verbindung.
-const MAX_WEGE: u32 = 5;
+pub(crate) const MAX_WEGE: u32 = 5;
 /// Verbindungsversuche nacheinander, bevor das Radio aufgibt.
 pub const MAX_VERSUCHE: u32 = 5;
 /// Keine Daten so lange: Verbindung gilt als abgerissen (Hundertstel).
-const STILL_FRIST: u32 = 1000;
+pub(crate) const STILL_FRIST: u32 = 1000;
 /// Pause vor dem zweiten Versuch (Hundertstel), danach jedes Mal doppelt.
 const PAUSE: u32 = 200;
 
@@ -368,7 +369,13 @@ impl Filter {
 
 /// Offener Socket; schliesst sich beim Verwerfen (beim Programmende tut es
 /// der Kern).
-struct Leitung(u32);
+pub(crate) struct Leitung(u32);
+
+impl Leitung {
+    pub(crate) fn nummer(&self) -> u32 {
+        self.0
+    }
+}
 
 impl Drop for Leitung {
     fn drop(&mut self) {
@@ -380,7 +387,7 @@ fn kein_wlan() -> String {
     t("No Wi-Fi (Settings > Wi-Fi)", "Kein WLAN (Einstellungen > WLAN)").into()
 }
 
-fn verbinden(z: &Ziel) -> Result<Leitung, String> {
+pub(crate) fn verbinden(z: &Ziel) -> Result<Leitung, String> {
     // gleich melden: Nach einem Abriss wartete die Auflösung des Namens 14 s
     if wlan_fehlt() {
         return Err(kein_wlan());
@@ -442,6 +449,8 @@ enum Decoder {
 
 struct Strom {
     leitung: Option<Leitung>,
+    /// statt der Leitung: Liste mit Stücken
+    hls: Option<Box<Hls>>,
     ziel: Ziel,
     wege: u32,
     /// Antwortkopf bzw. Senderliste, solange `filter` fehlt
@@ -495,6 +504,7 @@ impl Strom {
         let leitung = verbinden(&z)?;
         Ok(Box::new(Strom {
             leitung: Some(leitung),
+            hls: None,
             ziel: z,
             wege: 0,
             roh: Vec::new(),
@@ -524,6 +534,11 @@ impl Strom {
         self.ton.len() - self.ab
     }
 
+    /// Es kann noch Ton kommen.
+    fn offen(&self) -> bool {
+        self.leitung.is_some() || self.hls.is_some()
+    }
+
     /// Weiter zu einer anderen Adresse (Umleitung, Senderliste).
     fn weiter(&mut self, z: Ziel) -> Result<(), String> {
         self.wege += 1;
@@ -542,6 +557,13 @@ impl Strom {
 
     /// Daten aus dem Netz holen, solange im Puffer Platz ist.
     fn holen(&mut self) -> Result<(), String> {
+        let platz = self.vorrat() < PUFFER_MAX / 2;
+        if let Some(h) = self.hls.as_mut() {
+            if !h.schritt(platz, &mut self.ton)? {
+                self.hls = None;
+            }
+            return Ok(());
+        }
         let mut puffer = [0u8; 4096];
         for _ in 0..8 {
             let Some(l) = &self.leitung else { return Ok(()) };
@@ -607,7 +629,7 @@ impl Strom {
             200 => {
                 let rest = self.roh.split_off(laenge);
                 let pfad = self.ziel.pfad.split('?').next().unwrap_or("").to_ascii_lowercase();
-                if k.typ.contains("mpegurl") || k.typ.contains("scpls") || pfad.ends_with(".m3u") || pfad.ends_with(".pls") {
+                if k.typ.contains("mpegurl") || k.typ.contains("scpls") || pfad.ends_with(".m3u") || pfad.ends_with(".m3u8") || pfad.ends_with(".pls") {
                     self.roh = rest;
                     self.liste = true;
                     return Ok(());
@@ -646,8 +668,20 @@ impl Strom {
 
     fn liste_fertig(&mut self) -> Result<(), String> {
         let text = latin_oder_utf8(&self.roh);
-        // HLS (Stücke zu wenigen Sekunden) ist kein Strom
-        let url = if text.contains("#EXT-X-") { None } else { aus_liste(&text) };
+        // HLS: eine Liste von Ausgaben oder schon die mit den Stücken
+        if let Some((kbit, u)) = crate::hls::ausgabe(&text) {
+            self.kbit_sender = kbit;
+            return self.weiter(umleitung(&self.ziel, &u)?);
+        }
+        if text.contains("#EXT-X-") {
+            self.leitung = None;
+            self.hls = Some(Box::new(Hls::neu(self.ziel.clone(), &text)?));
+            self.vorlauf = vorlauf(self.kbit_sender.max(64) as usize, true);
+            self.filter = Some(Filter::neu(&Kopf::default()));
+            self.roh = Vec::new();
+            return Ok(());
+        }
+        let url = aus_liste(&text);
         match url {
             Some(u) => self.weiter(ziel(&u)?),
             None => Err(t("No station to play in this playlist", "Kein spielbarer Sender in dieser Liste").into()),
@@ -657,7 +691,7 @@ impl Strom {
     /// Einen Frame dekodieren; false = zu wenig Daten.
     fn dekodieren(&mut self) -> bool {
         let vorrat = self.vorrat();
-        let offen = self.leitung.is_some();
+        let offen = self.offen();
         if vorrat == 0 {
             return false;
         }
@@ -711,10 +745,10 @@ impl Strom {
             return Runde::Fehler(e);
         }
         if self.filter.is_none() {
-            return if self.leitung.is_some() { Runde::Weiter } else { Runde::Ende };
+            return if self.offen() { Runde::Weiter } else { Runde::Ende };
         }
         if !self.laeuft {
-            if self.vorrat() < self.vorlauf && self.leitung.is_some() {
+            if self.vorrat() < self.vorlauf && self.offen() {
                 return Runde::Weiter;
             }
             self.laeuft = true;
@@ -747,10 +781,10 @@ impl Strom {
             }
         }
         if kern::ton::belegt() == 0 && self.rest.is_empty() {
-            if self.leitung.is_none() && self.vorrat() == 0 {
+            if !self.offen() && self.vorrat() == 0 {
                 return Runde::Ende;
             }
-            if self.leitung.is_some() {
+            if self.offen() {
                 // Netz zu langsam: neu puffern statt stottern
                 self.laeuft = false;
             }

@@ -623,9 +623,8 @@ fn markieren(d: &mut Geraet, port: u16) {
         println!("Massstab {}/4, gerollt {rollen}, Zoom {zoom}: „{t}“", d.m.viertel());
         assert!(t.starts_with("Zeile ") && !t.contains('\n') && !t[6..].contains("Zeile"), "genau eine Zeile: „{t}“");
         // Der blaue Balken beginnt beim ersten Buchstaben, endet beim Finger
-        // und ist nur in dieser Zeile. (Die Schrift ist gleich blau, füllt
-        // aber keine halbe Zeile.)
-        let blau = |d: &Geraet, x: i32, y: i32| farbe(d, x, y) == 0x00_00F8;
+        // und ist nur in dieser Zeile.
+        let blau = |d: &Geraet, x: i32, y: i32| farbe(d, x, y) == 0x10_60E8;
         let balken = |d: &Geraet, x: i32| (-hoch..=hoch).filter(|y| blau(d, x, von.1 + y)).count() as i32;
         let (da, weg) = (balken(d, links + 1), balken(d, bis_x + 30));
         assert!(da > hoch * 2 / 3 && da < hoch * 3 / 2 && weg < hoch / 2, "Balken {da} hoch, daneben {weg}");

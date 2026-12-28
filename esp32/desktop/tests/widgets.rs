@@ -200,9 +200,12 @@ fn widgets_per_touch() {
         }
     };
     ueberall("der 20.");
-    tag_stellen(23, 23, 3598);
+    tag_stellen(23, 12, 0);
     ueberall("der 23.");
     let davor = desktop::shell::symbol_eigen(52, 48);
+    // (erst jetzt kurz vor Mitternacht: Auf einem vollen Rechner war sie sonst
+    // schon vorbei, bevor das alte Symbol festgehalten war)
+    tag_stellen(23, 23, 3598);
     bis(|| desktop::shell::symbol_eigen(52, 48).px != davor.px, "Mitternacht");
     ueberall("der 24.");
     foto("z92_kalendertag");

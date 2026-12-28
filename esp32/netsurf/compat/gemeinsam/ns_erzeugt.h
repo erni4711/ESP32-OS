@@ -12,6 +12,7 @@ void ns_erzeugt(struct dom_node *n, struct html_content *c, struct box *box, str
 
 /* `<details>`: zugeklappter Inhalt, Tippen, Pfeil */
 bool ns_zugeklappt(struct dom_node *n);
+bool ns_ladebild(struct html_content *c, struct dom_node *n, const css_computed_style *s, const css_computed_style *eltern, const struct box *um);
 void ns_klappen(struct html_content *c, struct dom_node *n);
 void ns_klappzeichen(struct dom_node *n, struct html_content *c, struct box *box);
 /* `:checked`, Kästchen umgeschaltet */

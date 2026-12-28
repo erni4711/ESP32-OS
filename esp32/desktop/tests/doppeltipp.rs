@@ -54,18 +54,24 @@ fn schnell_getippt() {
         }
     };
 
-    // Wisch über eine kurze Seite neben der rollenden Seitenleiste
-    let pid = d.starten("einstellungen", "display");
-    for i in 0..6 {
-        d.bild(Some((400, 300 - 30 * i)));
+    // Wisch über eine kurze Seite neben der rollenden Seitenleiste. Der Finger
+    // tippt so rasch danach, dass die Einstellungen den Wisch oft erst lesen,
+    // wenn er schon auf der Leiste liegt: Sie darf trotzdem nicht rollen.
+    // (Vorher traf der Tipp in 10 von 25 Fällen einen anderen Eintrag.)
+    for _ in 0..10 {
+        let pid = d.starten("einstellungen", "display");
+        for i in 0..6 {
+            d.bild(Some((400, 300 - 30 * i)));
+        }
+        d.bild(None);
+        d.bild(None);
+        let ton = knopf_mitte("einstellungen", seiten_knopf(Seite::Ton)).expect("Ton");
+        d.tippen(ton);
+        d.ruhe(500);
+        pruefen(knopf_mitte("einstellungen", seiten_knopf(Seite::Ton)) == Some(ton), "Wisch über eine kurze Seite rollt die Leiste daneben");
+        pruefen(knopf_mitte("einstellungen", WECKTON).is_some(), "Tipp nach dem Wisch über eine kurze Seite");
+        d.beenden(pid);
     }
-    d.bild(None);
-    d.bild(None);
-    let ton = knopf_mitte("einstellungen", seiten_knopf(Seite::Ton)).expect("Ton");
-    d.tippen(ton);
-    d.ruhe(500);
-    pruefen(knopf_mitte("einstellungen", WECKTON).is_some(), "Tipp nach dem Wisch über eine kurze Seite");
-    d.beenden(pid);
 
     // Doppeltipp auf einen Ordner öffnet nur ihn
     for pause in [1, 8] {

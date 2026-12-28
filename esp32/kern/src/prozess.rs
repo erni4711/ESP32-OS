@@ -339,19 +339,37 @@ pub fn hw_fehler_abfangen(ursache: u32, pc: u32, adresse: u32, ra: u32) -> bool 
     if f.im_kern.load(Relaxed) != 0 || f.geschuetzt.load(Relaxed) != 0 {
         return false;
     }
-    // Fehler mitten in malloc/free des Programms (Heap gesperrt): das Ende
-    // bräuchte den Heap und stünde für immer (Review 24.11.) – Neustart
     // SAFETY: Heap des Fadens lebt, solange der Faden lebt.
-    if unsafe { (*f.heap).gesperrt() } {
+    let heap = unsafe { &*f.heap };
+    // Hält ein anderer Faden die Sperre, steht dieser vielleicht in ihrem
+    // Weg: Neustart (Review 24.11.)
+    // (ist er schon verworfen, wartet niemand mehr auf sie)
+    let gesperrt = heap.gesperrt() && !heap.ist_verworfen();
+    if gesperrt && heap.sperre_halter() != fd as usize {
         return false;
     }
     if f.hw_fehler.swap(ursache + 1, Relaxed) != 0 {
         return false;
     }
+    // Mitten in malloc oder free: Die Verwaltung des Heaps ist beschädigt, und
+    // die Sperre bleibt zu. Benutzt wird er nicht mehr, auch nicht zum
+    // Aufräumen; der Bereich geht als Ganzes zurück. (Bis 27.12. startete das
+    // ganze Gerät neu.)
+    if gesperrt {
+        heap.verwerfen();
+    }
     f.hw_pc.store(pc, Relaxed);
     f.hw_adresse.store(adresse, Relaxed);
     f.hw_ra.store(ra, Relaxed);
     true
+}
+
+/// Die Sperre des eigenen Heaps nehmen und behalten, wie wenn mitten in malloc
+/// ein Fehler geschieht (Tests).
+#[cfg(not(target_os = "espidf"))]
+pub fn heap_sperren_test() {
+    // SAFETY: eigener Faden, sein Heap lebt.
+    unsafe { (*(*faden()).heap).sperre_halten_test() };
 }
 
 /// D5: nach einem abgefangenen Hardware-Fehler (der Ausnahme-Handler hat
@@ -369,6 +387,7 @@ pub fn hw_fehler_beenden() -> ! {
         5 => "Load access fault",
         6 => "Store address misaligned",
         7 => "Store access fault",
+        100 => "Stack overflow",
         _ => "CPU exception",
     };
     // Text im System-Heap: er landet im Protokoll und überlebt den Bereich
@@ -639,10 +658,11 @@ fn starte_mit_groessen(
         // fertiges Glas und Symbole sind nur Zwischenspeicher (zusammen über
         // 1 MB)
         while start_zu_knapp() && crate::glas::speicher_schaffen() {}
+        let bald = aufraeumen_ausstehend();
         if !start_zu_knapp() {
             break;
         }
-        if i == 20 || !aufraeumen_ausstehend() {
+        if i == 20 || !bald {
             crate::sys::debug_text(&format!("Start {}: System-Heap unter {} KB – kein Start", e.name, START_RESERVE / 1024));
             return Err(StartFehler::KeinSpeicher);
         }
@@ -764,9 +784,23 @@ pub fn start_laeuft() -> bool {
 /// ab ([`Heap::halten`])?
 fn aufraeumen_ausstehend() -> bool {
     let ich = eigene_pid();
+    endet_eines() || kern_abschnitt(|| sperre(&kern().prozesse).iter().any(|p| p.heap().gehalten() && Some(p.pid) != ich))
+}
+
+/// So viele Programme sind schon aus der Liste, ihr Bereich ist aber noch
+/// belegt: Er wird erst eine Runde später frei. Steigt unter der Sperre der
+/// Liste, damit jedes Programm entweder dort steht oder hier zählt. (Waveshare
+/// 28.12.: Genau dazwischen fand ein Fenster keinen Platz und niemanden, auf
+/// den es warten könnte; der Umrechner endete mit „Speicher voll“.)
+static NOCH_BELEGT: AtomicU32 = AtomicU32::new(0);
+
+/// Wartet ein beendetes oder endendes Programm noch aufs Aufräumen? (Wer
+/// danach Speicher sucht, fragt vor dem Versuch: Sonst wird er vielleicht
+/// genau dazwischen frei.)
+pub(crate) fn endet_eines() -> bool {
     kern_abschnitt(|| {
-        let bald = |p: &Prozess| p.soll_enden || (p.faeden == 0 && !p.startet) || p.faeden_liste.iter().any(|f| f.beendet) || p.heap().gehalten() && Some(p.pid) != ich;
-        sperre(&kern().prozesse).iter().any(bald)
+        let l = sperre(&kern().prozesse);
+        NOCH_BELEGT.load(Ordering::SeqCst) > 0 || l.iter().any(|p| p.soll_enden || (p.faeden == 0 && !p.startet) || p.faeden_liste.iter().any(|f| f.beendet))
     })
 }
 
@@ -784,6 +818,12 @@ fn aufraeumen_ausstehend() -> bool {
 #[cfg_attr(target_os = "espidf", optimize(size))]
 pub(crate) fn heap_abgeben(n: usize) -> bool {
     heap_abgeben_von(n, false)
+}
+
+/// Wie wenn das System dringend `n` Byte braucht (Tests).
+#[cfg(not(target_os = "espidf"))]
+pub fn heap_abgeben_test(n: usize) -> bool {
+    heap_abgeben(n)
 }
 
 /// Wie [`heap_abgeben`]; `nebenbei`: nur, was gerade niemand gleich braucht.
@@ -1122,7 +1162,7 @@ fn faden_ende(grund: Ende) {
     }
     kern_abschnitt(|| {
         // SAFETY: eigener Faden.
-        let (pid, tid) = unsafe { ((*fd).pid, (*fd).tid) };
+        let (pid, tid, verworfen) = unsafe { ((*fd).pid, (*fd).tid, (*(*fd).heap).ist_verworfen()) };
         if grund == Ende::SpeicherVoll {
             if let Some(info) = speicher_liste().into_iter().find(|p| p.pid == pid) {
                 // SAFETY: the context belongs to this thread until faden_ende returns.
@@ -1151,7 +1191,10 @@ fn faden_ende(grund: Ende) {
                 p.soll_enden = true;
                 faeden_flaggen(p);
             }
-            if p.ende.is_none() || (p.ende == Some(Ende::Normal) && grund != Ende::Normal) {
+            // Ein Absturz in malloc verwirft den Heap: Die anderen Fäden
+            // bekommen dann keinen Speicher und enden vielleicht vor diesem
+            let folge = verworfen && p.ende == Some(Ende::SpeicherVoll) && matches!(grund, Ende::Absturz(_));
+            if p.ende.is_none() || (p.ende == Some(Ende::Normal) && grund != Ende::Normal) || folge {
                 p.ende = Some(grund);
             }
         }
@@ -1646,6 +1689,7 @@ pub fn aufraeumen() {
                         (e.1)();
                     }
                     fertig.push(l.remove(i));
+                    NOCH_BELEGT.fetch_add(1, Ordering::SeqCst);
                 } else {
                     i += 1;
                 }
@@ -1716,6 +1760,7 @@ pub fn aufraeumen() {
         let wieder_platz = !alt_frei.is_empty();
         for (b, n, abgegeben) in alt_frei {
             (k.pl.bereich_frei)(b as *mut u8, n);
+            NOCH_BELEGT.fetch_sub(1, Ordering::SeqCst);
             LUECKEN.fetch_or(abgegeben, Ordering::Relaxed);
         }
         sperre(&k.frei_spaeter).extend(neu_frei);

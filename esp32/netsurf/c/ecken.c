@@ -152,9 +152,76 @@ static bool rand_farbe(const css_computed_style *s, int seite, colour hinter, ui
 	return c >> 24 != 0;
 }
 
+/* K261: Wo in einer Zeile die Schrift steht. NetSurf setzte sie immer auf drei
+ * Viertel der Höhe: In einem 60 Punkte hohen Menü sass sie 9 Punkte zu tief,
+ * in einer Überschrift mit `line-height: 1` fehlte oben ein Stück. Richtig
+ * ist die Mitte der Zeile auf der Mitte der Schrift (Ober- und Unterlänge der
+ * Inter: 0.969 und 0.241 der Schriftgrösse). */
+static float grundlinie(float em, float hoehe)
+{
+	return hoehe * .5f + em * .364f;
+}
+
+float ns_grundlinie(const plot_font_style_t *f, int hoehe);
+float ns_grundlinie(const plot_font_style_t *f, int hoehe)
+{
+	return grundlinie(FIXTOFLT(nscss_screen_dpi) / 72 * f->size / PLOT_STYLE_SCALE, hoehe);
+}
+
+/* Schriftgrösse in Punkten der Seite; 0: nur aus dem Fenster zu errechnen */
+static float em_von(const css_computed_style *s)
+{
+	css_fixed l = 0;
+	css_unit e = CSS_UNIT_PX;
+	if (s == NULL)
+		return 0;
+	css_computed_font_size(s, &l, &e);
+	return e == CSS_UNIT_PX || e == CSS_UNIT_PT ? FIXTOFLT(l) * FIXTOFLT(nscss_screen_dpi) / (e == CSS_UNIT_PX ? 96 : 72) : 0;
+}
+
+float ns_grundlinie_stil(const css_computed_style *s, int hoehe);
+float ns_grundlinie_stil(const css_computed_style *s, int hoehe)
+{
+	const float em = em_von(s);
+	return em > 0 ? grundlinie(em, hoehe) : hoehe * .75f;
+}
+
+/* Strich unter (NetSurf: 0.9 der Höhe), über oder durch den Text */
+float ns_strich(const struct box *b, float anteil);
+float ns_strich(const struct box *b, float anteil)
+{
+	const float em = b->type == BOX_TEXT ? em_von(b->style) : 0;
+	return em > 0 ? grundlinie(em, b->height) + em * (anteil > .8f ? .16f : anteil < .2f ? -.95f : -.27f) : b->height * anteil;
+}
+
+/* Gemeinsame Grundlinie der Boxen von `d` bis vor `ende` in einer Zeile;
+ * -1: Ein Bild oder Kasten macht sie so hoch. `zeile`: Stil des Absatzes */
+float ns_zeile_grund(const struct box *d, const struct box *ende, const css_computed_style *zeile, int hoch);
+float ns_zeile_grund(const struct box *d, const struct box *ende, const css_computed_style *zeile, int hoch)
+{
+	float g = -1;
+	bool kasten = false;
+	for (; d != ende; d = d->next) {
+		if (d->type == BOX_TEXT && d->height == hoch)
+			g = fmaxf(g, ns_grundlinie_stil(d->style, hoch));
+		else if (d->type == BOX_INLINE_BLOCK || (d->type == BOX_INLINE && d->inline_end == NULL))
+			kasten = kasten || d->margin[TOP] + d->border[TOP].width + d->padding[TOP] + d->height + d->padding[BOTTOM] +
+						   d->border[BOTTOM].width + d->margin[BOTTOM] >= hoch;
+	}
+	return g < 0 && !kasten ? ns_grundlinie_stil(zeile, hoch) : g;
+}
+
+/* So viel tiefer als der Anfang der Zeile sitzt die Box */
+int ns_zeile_versatz(const struct box *d, float grund, int hoch);
+int ns_zeile_versatz(const struct box *d, float grund, int hoch)
+{
+	const float v = grund < 0 ? (hoch - d->height) * .75f : grund - ns_grundlinie_stil(d->style, d->height);
+	return v > 0 ? (int)(v + (grund < 0 ? 0 : .5f)) : 0;
+}
+
 /* H6: So weit ragt etwas höchstens über die Box hinaus (Gerätepunkte): bei
- * Text die Schrift in einer engen Zeile (Grundlinie bei drei Vierteln der
- * Zeile, NetSurf), sonst ein Schatten üblicher Grösse. */
+ * Text die Schrift in einer engen Zeile, sonst ein Schatten üblicher
+ * Grösse. */
 int ns_ecken_ueberstand(const struct box *box, const css_unit_ctx *u, float scale)
 {
 	css_fixed l = 0;
@@ -165,7 +232,7 @@ int ns_ecken_ueberstand(const struct box *box, const css_unit_ctx *u, float scal
 	css_computed_font_size(box->style, &l, &e);
 	px = FIXTOINT(css_unit_len2device_px(box->style, u, l, e));
 	/* (kleinste Schrift: font_min_size) */
-	px = (px > 12 ? px : 12) - box->height * 3 / 4;
+	px = (px > 12 ? px : 12) - (int)ns_grundlinie_stil(box->style, box->height);
 	return (int)((px > 0 ? px : 0) * scale) + 1;
 }
 

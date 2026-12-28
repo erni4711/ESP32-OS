@@ -6,6 +6,7 @@ use core::ffi::c_char;
 unsafe extern "C" {
     fn esp32os_absturz_holen(name: *mut c_char, nl: i32, grund: *mut c_char, gl: i32) -> i32;
     fn esp32os_absturz_speicher(aus: *mut u32) -> i32;
+    fn esp32os_absturz_spur(aus: *mut u32, n: i32) -> i32;
     fn esp32os_absturz_merken(name: *const c_char, grund: *const c_char);
 }
 
@@ -29,6 +30,9 @@ pub fn neustart_haengt() -> ! {
 /// (Programm/Task, Grund) des Absturzes vor dem letzten Neustart; der Merker
 /// wird dabei gelöscht.
 pub fn holen() -> Option<(String, String)> {
+    let mut spur = [0u32; 28];
+    // SAFETY: Puffer mit angegebener Länge.
+    let zahl = unsafe { esp32os_absturz_spur(spur.as_mut_ptr(), spur.len() as i32) } as usize;
     // M1: Speicherstand zur Zeit des Absturzes (letzte Sekunde) an den Grund
     let mut st = [0u32; 5];
     // SAFETY: Puffer mit 5 Werten.
@@ -43,5 +47,9 @@ pub fn holen() -> Option<(String, String)> {
     // SAFETY: Puffer mit angegebener Länge.
     let da = unsafe { esp32os_absturz_holen(n.as_mut_ptr().cast(), 24, g.as_mut_ptr().cast(), 64) } == 1;
     let s = |b: &[u8]| String::from_utf8_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]).into_owned();
-    da.then(|| (s(&n), format!("{}{}", s(&g), speicher.unwrap_or_default())))
+    let (name, grund) = da.then(|| (s(&n), format!("{}{}", s(&g), speicher.unwrap_or_default())))?;
+    let spur: String = spur[..zahl.min(spur.len())].iter().map(|a| format!(" {a:08x}")).collect();
+    log::warn!("Spur:{spur}");
+    desktop::shell::absturz_aufschreiben(&format!("{name}: {grund}\n{spur}"));
+    Some((name, grund))
 }

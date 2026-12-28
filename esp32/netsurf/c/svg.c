@@ -44,10 +44,10 @@
 
 /* netsurf/src/lib.rs */
 int ns_svg_masse(const uint8_t *daten, size_t laenge, uint32_t *breite, uint32_t *hoehe);
-bool ns_svg_zeichnen(const uint8_t *daten, size_t laenge, uint32_t *ziel, uint32_t breite, uint32_t hoehe);
+bool ns_svg_zeichnen(const uint8_t *daten, size_t laenge, uint32_t *ziel, uint32_t breite, uint32_t hoehe, float mass);
 /* framebuffer.c-Kopie (build.rs), c/spaet.c */
 struct nsfb_s *ns_flaeche_jetzt(void);
-bool ns_bild_speicher_knapp(html_content *c);
+bool ns_svg_speicher_knapp(html_content *c);
 /* image_cache.c-Kopie */
 void ns_bild_platz_fuer(const struct content *c, size_t n);
 
@@ -65,6 +65,7 @@ struct ns_svg {
 	struct content base;
 	int b, h;  /* Grösse der Bitmap */
 	bool frei; /* nennt keine eigene Grösse */
+	float mass; /* Bildpunkte je Punkt der Seite, 0: unbekannt */
 	css_color farbe; /* alles in dieser Farbe (Maske), 0: in den eigenen */
 };
 
@@ -110,7 +111,7 @@ static struct bitmap *svg_malen(struct content *c)
 	if (bitmap == NULL)
 		return NULL;
 	px = guit->bitmap->get_buffer(bitmap);
-	if (px == NULL || guit->bitmap->get_rowstride(bitmap) != (size_t)s->b * 4 || !ns_svg_zeichnen(d, n, px, s->b, s->h)) {
+	if (px == NULL || guit->bitmap->get_rowstride(bitmap) != (size_t)s->b * 4 || !ns_svg_zeichnen(d, n, px, s->b, s->h, s->mass)) {
 		guit->bitmap->destroy(bitmap);
 		return NULL;
 	}
@@ -185,6 +186,7 @@ static bool svg_redraw(struct content *c, struct content_redraw_data *data, cons
 		return true;
 	while ((float)data->width * m * (float)data->height * m > (float)NS_BILD_MAX_BITMAP)
 		m *= .75f;
+	s->mass = m * data->scale;
 	b = (int)((float)data->width * m + .99f);
 	h = (int)((float)data->height * m + .99f);
 	if (b != s->b || h != s->h || ns_maske != s->farbe) {
@@ -281,7 +283,9 @@ static struct sammlung {
 } *sammlungen;
 
 /* Gab es eine Regel mit `fill` oder `stroke` (c/css_vorbereitung.c)? */
+#include "ns_raster.h" /* `width: max-content` ist hier `auto` */
 extern bool ns_css_svg;
+extern bool ns_stil_allein; /* css_select.c (build.rs) */
 
 /* s[0..n), wie es ist; NULL: kein Platz */
 static char *roh(struct text *t, const char *s, size_t n)
@@ -473,7 +477,10 @@ static void element(struct text *t, dom_node *n, const css_computed_style *style
 		dazu(t, "", aus_regeln(style), "\"");
 	} else if (ns_css_svg) {
 		nscss_select_ctx wahl = { .ctx = t->c->select_ctx, .base_url = t->c->base_url, .universal = t->c->universal };
-		css_select_results *r = nscss_get_style(&wahl, n, &t->c->media, &t->c->unit_len_ctx, NULL);
+		css_select_results *r;
+		ns_stil_allein = true;
+		r = nscss_get_style(&wahl, n, &t->c->media, &t->c->unit_len_ctx, NULL);
+		ns_stil_allein = false;
 		if (r != NULL) {
 			dazu(t, " css=\"", aus_regeln(r->styles[CSS_PSEUDO_ELEMENT_NONE]), "\"");
 			css_select_results_destroy(r);
@@ -565,8 +572,14 @@ bool ns_svg_in_seite(dom_node *n, html_content *c, struct box *box, bool *kinder
 	if (fest)
 		box->flags |= REPLACE_DIM;
 	/* Sammlungen für `<use>` haben keine Fläche */
-	if ((fest && (b == 0 || h == 0)) || !nsoption_bool(foreground_images) || ns_bild_speicher_knapp(c))
+	if ((fest && (b == 0 || h == 0)) || !nsoption_bool(foreground_images))
 		return true;
+	if (ns_svg_speicher_knapp(c)) {
+		url = content_get_url(&c->base);
+		ok = ns_spaet_merken(c, box, url, CONTENT_NONE);
+		ns_spaet_da(c, url);
+		return ok;
+	}
 	mass = strstr(aus_regeln(box->style), "transform:scale(");
 	if (mass != NULL)
 		snprintf(gross, sizeof gross, "%.*s)", (int)strcspn(mass + 10, ")"), mass + 10);

@@ -405,7 +405,7 @@ int cmd_wc(char arg[])
 static int zs_kopf_schwanz(char arg[], int schwanz)
 {
     char opt[16];
-    int zahl = 10, n, k, i;
+    int zahl = 10, n = 0, k = 0, i;
     char* p = zs_optionen(arg, opt, sizeof opt, &zahl);
     char* t = zs_eingabe(p, &n);
     char** z = t ? zs_zeilen(t, n, &k) : NULL;

@@ -1,0 +1,27 @@
+30 Minuten Stresstest, Guition, Entwicklungsstand von 1.4 (pl, 28.12.2026)
+
+Laufzeit 30.1 min, 16 Runden, 1 Starts, 0 Abstürze, 3 Fehlerzeilen
+   E () eh_init_evt: major version mismatch — OTA coprocessor from host
+   E () sdmmc_common: sdmmc_init_ocr: send_op_cond () returned 0x107
+   E () vfs_fat_sdmmc: sdmmc_card_init failed (0x107).
+Bilder: 1756.4 s, 37747 Bilder, 1 ausgelassen, längster Abstand 2 Bildwechsel, Arbeit Mittel 6.8 ms, max 32.6 ms; 16567 Berührungen, zu sehen nach 1.2 (max 5) Bildwechseln, 66 zu spät, 0 gebremst
+  t=  129 s  intern  166 KB  PSRAM  2052 KB  Pool  16077 KB
+  t=  238 s  intern  166 KB  PSRAM  2052 KB  Pool  16077 KB
+  t=  348 s  intern  165 KB  PSRAM  2015 KB  Pool  16077 KB
+  t=  457 s  intern  166 KB  PSRAM  2052 KB  Pool  15297 KB
+  t=  567 s  intern  166 KB  PSRAM  2052 KB  Pool  15297 KB
+  t=  677 s  intern  166 KB  PSRAM  2052 KB  Pool  16077 KB
+  t=  786 s  intern  166 KB  PSRAM  2052 KB  Pool  16077 KB
+  t=  896 s  intern  166 KB  PSRAM  2052 KB  Pool  16077 KB
+  t= 1006 s  intern  166 KB  PSRAM  2052 KB  Pool  15297 KB
+  t= 1115 s  intern  166 KB  PSRAM  2052 KB  Pool  16077 KB
+  t= 1225 s  intern  166 KB  PSRAM  2052 KB  Pool  16077 KB
+  t= 1335 s  intern  166 KB  PSRAM  2052 KB  Pool  16077 KB
+  t= 1442 s  intern  166 KB  PSRAM  2052 KB  Pool  16077 KB
+  t= 1554 s  intern  166 KB  PSRAM  2052 KB  Pool  16077 KB
+  t= 1664 s  intern  166 KB  PSRAM  2052 KB  Pool  16077 KB
+  t= 1772 s  intern  166 KB  PSRAM  2052 KB  Pool  16077 KB
+Verlust je Runde intern: +0.00 KB (erlaubt 0.3)
+Verlust je Runde PSRAM: +0.00 KB (erlaubt 3.0)
+Verlust je Runde Pool: +0.00 KB (erlaubt 8.0)
+BESTANDEN

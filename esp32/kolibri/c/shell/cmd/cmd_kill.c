@@ -26,6 +26,7 @@ int cmd_kill(char param[])
 				return TRUE;
 		}
 	}
+	return FALSE;
 
 }
 

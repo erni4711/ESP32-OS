@@ -1750,7 +1750,7 @@ pub static SPEICHER_KNAPP: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLo
 /// Startmenüs, Symbole, das des Schreibtischs), dann die Glasflächen, zuletzt
 /// die Fensterrahmen – das nächste Fenster braucht sie gleich wieder.
 pub(crate) fn speicher_schaffen() -> bool {
-    crate::vorrat::weg() || crate::ablegen::bereite_weg() || crate::blaettern::vergessen() || crate::glasbild::weg() || merkbild_weg() || SPEICHER_KNAPP.get().is_some_and(|f| f()) || crate::ablegen::ablegen(false) || stuecke_weg(false) || stuecke_weg(true)
+    crate::vorrat::weg() || crate::rollflaeche::bereite_weg() || crate::ablegen::bereite_weg() || crate::blaettern::vergessen() || crate::glasbild::weg() || merkbild_weg() || SPEICHER_KNAPP.get().is_some_and(|f| f()) || crate::ablegen::ablegen(false) || stuecke_weg(false) || stuecke_weg(true)
 }
 
 /// Alle Zwischenspeicher ([`Stueck`], Startmenü) freigeben (neuer

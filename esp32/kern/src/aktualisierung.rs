@@ -188,6 +188,8 @@ pub fn freigabe_fuer_board(json: &str, praefix: &str, http_erlaubt: bool) -> Res
 pub trait Abbilder: Send + Sync {
     /// Liegt ein gültiges Abbild im Platz? None = Platz fehlt / unbekannt.
     fn vorhanden(&self, platz: &str) -> Option<bool>;
+    /// Version des Abbilds; leer: von vor 1.4, None: unbekannt.
+    fn fassung(&self, platz: &str) -> Option<String>;
     /// Aus dem neuesten Release laden (HTTPS, Zertifikat geprüft), SHA-256
     /// gegen `SHA256SUMS`, in den Platz schreiben – ohne Startplatz-Wechsel.
     fn installieren(&self, platz: &str, datei: &str, fortschritt: Fortschritt) -> Result<(), String>;
@@ -204,6 +206,12 @@ pub fn abbilder_setzen(a: Box<dyn Abbilder>) -> bool {
 
 pub fn abbild_vorhanden(platz: &str) -> Option<bool> {
     ABBILDER.get()?.vorhanden(platz)
+}
+
+/// K284: Das Abbild im Platz ist älter als `version` (ein Update über WLAN
+/// erneuert nur das System, nicht die Spiele).
+pub fn abbild_alt(platz: &str, version: &str) -> bool {
+    ABBILDER.get().is_some_and(|a| a.vorhanden(platz) == Some(true) && a.fassung(platz).is_some_and(|f| neuer(&f, version)))
 }
 
 fn abbilder() -> Result<&'static dyn Abbilder, String> {
@@ -341,6 +349,7 @@ mod tests {
         assert!(neuer("1.0-dev (2026-11-21)", "v1.0"));
         assert!(!neuer("1.0.0", "v1.0.0"));
         assert!(neuer("1.0.0", "v1.0.1"));
+        assert!(neuer("", "1.4") && !neuer("1.4", "1.4"), "Spiele (abbild_alt)");
         assert!(neuer("1.9.9", "v1.10.0"), "Zahlen, nicht Text");
         assert!(!neuer("1.10.0", "v1.9.9"));
         assert!(!neuer("1.0.0", "v1.0.0-rc1"), "Vorabversion älter");

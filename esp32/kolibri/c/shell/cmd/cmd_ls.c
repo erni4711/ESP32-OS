@@ -13,7 +13,8 @@ int cmd_ls(char dir[]) {
 
 
 	k70.p00 = 1;
-	k70.p04 = 0;
+	/* ESP32-OS: Namen als UTF-8 (cp866 kennt keine Umlaute), Einträge zu 560 Bytes */
+	k70.p04 = 3ULL << 32;
 	//k70.p08 = 0;
 	k70.p12 = 2;  // just for test exist & read number of entries
 	k70.p16 =  (unsigned) malloc(32+k70.p12*560);
@@ -81,8 +82,8 @@ int cmd_ls(char dir[]) {
 	_SINGLE_COLUMN_MODE:
 		for (i = 0; i < num_of_file; i++)
 		{
-		printf ("  %s", k70.p16+32+40+(264+40)*i);
-		t =  (unsigned*) (k70.p16+32+(264+40)*i);
+		printf ("  %s", k70.p16+32+40+560*i);
+		t =  (unsigned*) (k70.p16+32+560*i);
 		type_of_file = *t;
 		if ( (0x10 == (type_of_file&0x10)) || (8 == (type_of_file&8)) )
 			printf ("/");
@@ -96,7 +97,8 @@ int cmd_ls(char dir[]) {
 		for (i = 0; i < num_of_file; i++)
 			{
 			int current_name_len;
-			current_name_len = strlen( (char*)k70.p16+32+40+(264+40)*i);
+			char *name = (char*)k70.p16+32+40+560*i;
+			current_name_len = zeichen_zahl(name, strlen(name));
 			if (current_name_len > longest_name_len) longest_name_len = current_name_len;
 			}
 
@@ -108,16 +110,16 @@ int cmd_ls(char dir[]) {
 		for (i = 0; i < num_of_file; i++)
 			{
 			char cur_file[2048];
-			strncpy(cur_file, (char*)k70.p16+32+40+(304)*i, sizeof(cur_file)-2);
+			strncpy(cur_file, (char*)k70.p16+32+40+560*i, sizeof(cur_file)-2);
 
-			t =  (unsigned*) (k70.p16+32+(304)*i);
+			t =  (unsigned*) (k70.p16+32+560*i);
 			type_of_file = *t;
 			
 			int is_folder = 0;
 			if ( (0x10 == (type_of_file&0x10)) || (8 == (type_of_file&8)) ) { is_folder = 1; strcat(cur_file, "/"); }
 
 			if (is_folder) { printf("\033[0;36m"); } // set cyan for folder
-			printf ("%*s", -longest_name_len, cur_file);
+			printf ("%s%*s", cur_file, longest_name_len - (int)zeichen_zahl(cur_file, strlen(cur_file)), "");
 			if (is_folder) { printf("\033[0m"); } // is had been set, reset
 
 			if ((i>0) && ((i+1)%columns_max == 0)) printf ("\n\r");

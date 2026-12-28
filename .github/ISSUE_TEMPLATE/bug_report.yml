@@ -85,8 +85,8 @@ body:
   - type: textarea
     id: log
     attributes:
-      label: Serial log
-      description: "Output of `espflash monitor`, if available (Waveshare: port USB TO UART, Guition: USB JTAG/serial debug unit)."
+      label: Crash file or serial log
+      description: "After a crash: the text of `SETTINGS/CRASH.TXT` from the internal storage (from version 1.4). Or the output of `espflash monitor`, if available (Waveshare: port USB TO UART, Guition: USB JTAG/serial debug unit)."
       render: text
   - type: textarea
     id: extra

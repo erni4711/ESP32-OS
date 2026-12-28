@@ -82,15 +82,55 @@ fn seite_merken(datei: &str, seite: usize) {
     }
 }
 
-/// Zu welcher Seite?
+/// K282: Suche nach einem Text, eine Seite nach der anderen.
+struct Suche {
+    text: String,
+    seite: usize,
+    /// so viele Seiten noch
+    rest: usize,
+    /// auf der ersten Seite erst nach so vielen Fundstellen
+    ab: usize,
+}
+
+/// Zu welcher Seite, oder welcher Text?
 fn seite_waehlen(z: &mut Zustand) {
     let n = z.seiten();
-    let frage = format!("{} (1–{n})", t("Go to page", "Gehe zu Seite"));
-    while let Some(s) = crate::dateimanager::name_dialog(&frage, &(z.seite + 1).to_string()) {
-        if let Ok(k) = s.parse::<usize>() {
-            return z.gehe_zu(k.clamp(1, n) as isize - 1, 0.0);
-        }
+    let frage = format!("{} (1–{n}) {}", t("Page", "Seite"), t("or text to find", "oder Suchtext"));
+    // (nach einem Fund steht der Text da: OK sucht die nächste Stelle)
+    let gefunden = z.fund.as_ref().filter(|f| f.1 == z.seite).cloned();
+    let vorgabe = gefunden.as_ref().map_or_else(|| (z.seite + 1).to_string(), |f| f.0.clone());
+    let Some(s) = crate::dateimanager::name_dialog(&frage, &vorgabe) else { return };
+    if let Ok(k) = s.parse::<usize>()
+        && (k <= n || gefunden.is_none())
+    {
+        z.fund = None;
+        return z.gehe_zu(k.clamp(1, n) as isize - 1, 0.0);
     }
+    let ab = gefunden.filter(|f| f.0 == s).map_or(0, |f| f.2 + 1);
+    z.suche = Some(Suche { text: s, seite: z.seite, rest: n + 1, ab });
+}
+
+/// Die nächste Seite durchsuchen; true: Es gibt etwas Neues zu sehen.
+fn weitersuchen(z: &mut Zustand) -> bool {
+    let (Some(mut s), Some(p)) = (z.suche.take(), z.pdf.as_ref()) else { return false };
+    let texte = pdf::seitentext(p, s.seite);
+    let funde = pdf::fundstellen(&texte, &pdf::suchtext(&s.text));
+    if let Some(t) = funde.get(s.ab).and_then(|f| texte.get(f[0].0 as usize)) {
+        // ein Drittel des Bereichs darüber
+        let oben = (t.y - t.h) * z.grundskala_von(s.seite) * z.zoom - f64::from(bereich_geraet().1) / 3.0;
+        z.fund = Some((s.text, s.seite, s.ab));
+        z.gehe_zu(s.seite as isize, oben);
+        return true;
+    }
+    s.rest -= 1;
+    if s.rest == 0 {
+        z.fund = None;
+        crate::notify::warnung(t("Not found", "Nicht gefunden"), &s.text);
+        return true;
+    }
+    (s.seite, s.ab) = ((s.seite + 1) % z.seiten().max(1), 0);
+    z.suche = Some(s);
+    false
 }
 
 fn seiten_grenze() -> f64 {
@@ -158,6 +198,9 @@ struct Zustand {
     zoom_t: u32,
     /// Z20: die Seite ist gekürzt gezeichnet (Zeitgrenze, zu viel Inhalt)
     gekuerzt: bool,
+    suche: Option<Suche>,
+    /// Letzter Fund: Text, Seite, der wievielte dort (gelb hinterlegt)
+    fund: Option<(String, usize, usize)>,
     /// Gezeichnet: Titel, Seite und Prozent (ändern sie sich nicht, bleibt
     /// beim Rollen alles neben der Seite stehen)
     titel: String,
@@ -173,7 +216,11 @@ const ZOOM_RUHE: u32 = 25;
 impl Zustand {
     /// Bildpunkte je Punkt der Seite, damit sie im Zoom 1 den Bereich füllt.
     fn grundskala(&self) -> f64 {
-        let masse = self.pdf.as_ref().and_then(|p| pdf::seite_masse(p, self.seite, 1.0));
+        self.grundskala_von(self.seite)
+    }
+
+    fn grundskala_von(&self, seite: usize) -> f64 {
+        let masse = self.pdf.as_ref().and_then(|p| pdf::seite_masse(p, seite, 1.0));
         f64::from(bereich_geraet().0) / masse.map_or(1.0, |m| m.0.max(1.0))
     }
 
@@ -222,6 +269,9 @@ impl Zustand {
                     (sys::zeit_ns() - t0) / 1_000_000,
                     texte.len()
                 ));
+                if let Some(f) = self.fund.as_ref().filter(|f| f.1 == self.seite) {
+                    pdf::markieren(&mut l, &texte, &pdf::suchtext(&f.0));
+                }
                 if kern::mass::display().eins() {
                     self.bild = Some(l);
                 } else {
@@ -406,6 +456,9 @@ pub fn stand() -> String {
 
 fn titel(z: &Zustand) -> String {
     let mut s = crate::dateititel(t("PDF Viewer", "PDF-Betrachter"), &z.name);
+    if let Some(f) = &z.suche {
+        s = format!("{} „{}“", t("Searching for", "Suche"), f.text);
+    }
     if z.gekuerzt {
         // Z20: die Seite ist gekürzt gezeichnet (Zeitgrenze, zu viel Inhalt)
         s += t(" (page incomplete)", " (Seite unvollständig)");
@@ -680,7 +733,7 @@ fn lauf() {
         }
     }
     let name = pfad.rsplit('/').next().unwrap_or(&pfad).to_string();
-    let mut z = Zustand { name, pdf: None, seite: 0, zoom: 1.0, bild: None, vorlage: None, masse: (0.0, 0.0), stueck: Stueck::default(), dichte: 1.0, vx: 0.0, vy: 0.0, fehler: String::new(), wisch_x: 0, wisch_t: 0, zuletzt: (usize::MAX, 1.0, 0.0), ueber: 0, wisch_fertig: false, wisch_sperre: 0, zoom_offen: 1.0, zoom_t: 0, gekuerzt: false, titel: String::new(), gezeigt: (usize::MAX, 0) };
+    let mut z = Zustand { name, pdf: None, seite: 0, zoom: 1.0, bild: None, vorlage: None, masse: (0.0, 0.0), stueck: Stueck::default(), dichte: 1.0, vx: 0.0, vy: 0.0, fehler: String::new(), wisch_x: 0, wisch_t: 0, zuletzt: (usize::MAX, 1.0, 0.0), ueber: 0, wisch_fertig: false, wisch_sperre: 0, zoom_offen: 1.0, zoom_t: 0, gekuerzt: false, suche: None, fund: None, titel: String::new(), gezeigt: (usize::MAX, 0) };
     let t0 = sys::zeit_ns();
     let mut b = [0u8; 40];
     datei::info(&pfad, &mut b);
@@ -710,6 +763,7 @@ fn lauf() {
     loop {
         // (die Seite merken, sobald jemand eine Weile darauf bleibt)
         let ereignis = match () {
+            _ if z.suche.is_some() => sys::warte_ereignis_max(1),
             _ if z.zoom_offen != 1.0 => sys::warte_ereignis_max(5),
             _ if gemerkt != z.seite => sys::warte_ereignis_max(2000),
             _ => sys::warte_ereignis(),
@@ -723,6 +777,18 @@ fn lauf() {
             let f = std::mem::replace(&mut z.zoom_offen, 1.0);
             z.zoomen(f);
             zeichnen(&mut z);
+        }
+        // (jeder Knopf bricht die Suche ab. Der Finger nicht: Vom OK im Dialog
+        // kommt noch ein Ereignis nach, das sie sonst gleich beendete)
+        match ereignis {
+            0 if z.suche.is_some() => {
+                if weitersuchen(&mut z) {
+                    zeichnen(&mut z);
+                }
+                continue;
+            }
+            3 => z.suche = None,
+            _ => {}
         }
         match ereignis {
             1 => zeichnen(&mut z),

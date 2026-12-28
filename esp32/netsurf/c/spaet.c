@@ -38,6 +38,8 @@
 #include "content/llcache.h"
 #include "content/hlcache.h"
 #include "desktop/gui_internal.h"
+#include "netsurf/browser_window.h"
+#include "desktop/browser_private.h"
 #include <nsutils/time.h>
 #include "html/html.h"
 #include "html/private.h"
@@ -69,17 +71,26 @@ struct ns_spaet {
 	content_type typen;
 	bool hintergrund;
 	bool faellig; /* in Reichweite, wird beim nächsten Planerlauf geholt */
+	bool bereit;  /* `<svg>`: seine Datei ist da */
 };
 
 static struct ns_spaet *liste;
 static const void *nur_baum; /* ns_spaet_vergessen: nur Einträge dieses Baums */
 static unsigned ns_spaet_gemerkt, ns_spaet_geholt, ns_bild_ausgelassen;
 
-/* Reserve für Tests per Umgebung (NS_BILD_RESERVE_TEST, Byte) */
-static size_t reserve(void)
+/* `soll`, für Tests per Umgebung (NS_BILD_RESERVE_TEST, Byte) */
+static size_t reserve(size_t soll)
 {
 	const char *e = getenv("NS_BILD_RESERVE_TEST");
-	return e != NULL && e[0] != '\0' ? (size_t)strtoul(e, NULL, 10) : NS_BILD_RESERVE;
+	return e != NULL && e[0] != '\0' ? (size_t)strtoul(e, NULL, 10) : soll;
+}
+
+/* So viel lassen Bilder frei. Steht die Seite und läuft kein Skript, wächst
+ * kaum noch etwas: Dann reicht die Hälfte. Lange Seiten (heise.de) werden bis
+ * auf NS_KASTEN_RESERVE aufgebaut und zeigten sonst kein einziges Foto. */
+static size_t bild_reserve(const html_content *c)
+{
+	return reserve(c->enable_scripting || c->layout == NULL ? NS_BILD_RESERVE : NS_BILD_RESERVE / 2);
 }
 
 /* Y2 (Board 13.12., Wikipedia „RISC-V“ ohne JavaScript): nach dem Layout
@@ -144,6 +155,76 @@ static void quellen_weg(html_content *c, bool html)
 			ns_llcache_quelle_weg(content_get_llcache_handle(hlcache_handle_get_content(c->stylesheets[i].sheet)));
 }
 
+/* Ein Stylesheet ist fertig gelesen (html_css.c-Kopie). Wird es eng, gehen die
+ * Texte der fertigen: github.com hielt 1,9 MB davon fest, während die letzten
+ * Stylesheets keinen Platz mehr fanden, und stand ohne Gestaltung da. Was
+ * ns_css_nachholen noch einmal lesen will, bleibt länger. */
+#ifndef NS_STIL_TEXTE
+#define NS_STIL_TEXTE (2u * 1024u * 1024u)
+#endif
+bool ns_css_text_noetig(struct content *c); /* css_inhalt.c */
+void ns_stil_texte_weg(html_content *c);
+void ns_stil_texte_weg(html_content *c)
+{
+	const char *e = getenv("NS_STIL_TEXTE_TEST");
+	const size_t soll = e != NULL && e[0] != '\0' ? (size_t)strtoul(e, NULL, 10) : NS_STIL_TEXTE;
+	unsigned i, runde;
+	for (runde = 0; runde < 2; runde++)
+		for (i = 0; i < c->stylesheet_count && ns_programm_frei() < soll >> runde; i++) {
+			struct hlcache_handle *h = c->stylesheets[i].sheet;
+			if (h == NULL || content_get_type(h) != CONTENT_CSS || content_get_status(h) != CONTENT_STATUS_DONE ||
+			    (runde == 0 && ns_css_text_noetig(hlcache_handle_get_content(h))))
+				continue;
+			ns_llcache_quelle_weg(content_get_llcache_handle(hlcache_handle_get_content(h)));
+		}
+}
+
+/* Text von `h`, wenn er weg kann; `weg`: hergeben */
+static size_t text_von(const struct llcache_handle *h, const uint8_t *nicht, bool weg)
+{
+	size_t n = 0;
+	const uint8_t *t = h != NULL ? llcache_handle_get_source_data(h, &n) : NULL;
+	if (t == NULL || t == nicht)
+		return 0;
+	if (weg)
+		ns_llcache_quelle_weg(h);
+	return n;
+}
+
+/* JavaScript bekommt keinen Speicher mehr (c/js_quickjs.c). Bevor die Seite
+ * ohne JavaScript neu lädt, gehen die Texte, die niemand mehr liest: gelaufene
+ * Skripte, fertige Stylesheets, zuletzt die Seite selbst. Auf zkb.ch sind das
+ * 2 MB. Reicht auch das nicht für `soll` freie Bytes, bleibt alles liegen; das
+ * Neuladen braucht es dann. `nicht`: Skript, das gerade gelesen wird. */
+bool ns_texte_weg(html_content *c, size_t soll, const uint8_t *nicht);
+bool ns_texte_weg(html_content *c, size_t soll, const uint8_t *nicht)
+{
+	size_t da = ns_programm_frei();
+	unsigned i, runde;
+	for (runde = 0; runde < 2; runde++) {
+		const bool weg = runde == 1;
+		for (i = 0; i < c->scripts_count && !(weg && ns_programm_frei() >= soll); i++) {
+			const struct html_script *s = &c->scripts[i];
+			if (s->type != HTML_SCRIPT_INLINE && s->already_started && s->data.handle != NULL &&
+			    content_get_status(s->data.handle) == CONTENT_STATUS_DONE &&
+			    content_count_users(hlcache_handle_get_content(s->data.handle)) == 1) /* sonst braucht ihn noch jemand */
+				da += text_von(content_get_llcache_handle(hlcache_handle_get_content(s->data.handle)), nicht, weg);
+		}
+		for (i = 0; i < c->stylesheet_count && !(weg && ns_programm_frei() >= soll); i++) {
+			struct hlcache_handle *h = c->stylesheets[i].sheet;
+			if (h != NULL && content_get_type(h) == CONTENT_CSS && content_get_status(h) == CONTENT_STATUS_DONE &&
+			    content_count_users(hlcache_handle_get_content(h)) == 1 && !ns_css_text_noetig(hlcache_handle_get_content(h)))
+				da += text_von(content_get_llcache_handle(hlcache_handle_get_content(h)), nicht, weg);
+		}
+		/* (solange der Parser läuft, liest er darin) */
+		if (c->parse_completed && !(weg && ns_programm_frei() >= soll))
+			da += text_von(c->base.llcache, nicht, weg);
+		if (!weg && da < soll)
+			return false;
+	}
+	return ns_programm_frei() >= soll;
+}
+
 bool ns_bild_datei_weg(struct content *c);         /* c/bild.c */
 bool ns_bild_liegt(const struct content *c);       /* image_cache.c-Kopie */
 
@@ -197,7 +278,7 @@ static void ferne_weg(html_content *c)
 
 static bool zu_wenig(html_content *c)
 {
-	size_t soll = reserve();
+	size_t soll = bild_reserve(c);
 	struct content_html_object *o;
 	for (o = c->object_list; o != NULL; o = o->next)
 		if (o->content != NULL && content_get_status(o->content) != CONTENT_STATUS_DONE)
@@ -222,6 +303,13 @@ bool ns_bild_speicher_knapp(html_content *c)
 	if (knapp)
 		ns_bild_ausgelassen++;
 	return knapp;
+}
+
+/* Ein `<svg>` aus der Seite lädt nichts nach und braucht wenig: Das Logo (uzh.ch)
+ * soll nicht fehlen, weil Fotos den Platz füllen. Die Notreserve bleibt. */
+bool ns_svg_speicher_knapp(html_content *c)
+{
+	return ns_bild_speicher_knapp(c) && (ns_programm_frei() < reserve(NS_BILD_RESERVE / 4) || !reserve_da);
 }
 
 /* Reicht der Speicher ohne JavaScript nicht für die Kästen der ganzen Seite,
@@ -290,14 +378,16 @@ bool ns_spaet_attribut(dom_node *n)
 	return attribut_hat(n, "loading", "lazy") || attribut_hat(n, "data-src", "");
 }
 
-/* Eine Adresse aus `srcset`: die kleinste ab 480 Punkten Breite, sonst die
- * breiteste; ohne Breiten (`1x, 2x`) die erste */
-static dom_string *aus_satz(dom_node *n, const char *name)
+/* Eine Adresse aus `srcset`: die kleinste ab `ab` Punkten Breite, sonst die
+ * breiteste; ohne Breiten (`1x, 2x`) die erste. Mit `statt` nur, wenn diese
+ * Adresse in der Liste breiter als 1000 Punkte ist. */
+static dom_string *aus_satz(dom_node *n, const char *name, int ab, dom_string *statt)
 {
 	dom_string *satz = attribut(n, name), *neu = NULL;
 	const char *p, *gut = NULL;
 	size_t laenge = 0;
 	int breite = 0;
+	bool gross = statt == NULL;
 	if (satz == NULL)
 		return NULL;
 	for (p = dom_string_data(satz); *(p += strspn(p, " \t\r\n,")) != '\0'; ) {
@@ -312,13 +402,14 @@ static dom_string *aus_satz(dom_node *n, const char *name)
 			b = m > 0 && memchr(p, 'w', m) != NULL ? atoi(p) : 0;
 			p += m;
 		}
-		if (gut == NULL || (b > breite ? breite < 480 : b >= 480)) {
+		gross = gross || (b > 1000 && l == dom_string_byte_length(statt) && memcmp(u, dom_string_data(statt), l) == 0);
+		if (gut == NULL || (b > breite ? breite < ab : b >= ab)) {
 			gut = u;
 			laenge = l;
 			breite = b;
 		}
 	}
-	if (gut != NULL && dom_string_create((const uint8_t *)gut, laenge, &neu) != DOM_NO_ERR)
+	if (gut != NULL && gross && dom_string_create((const uint8_t *)gut, laenge, &neu) != DOM_NO_ERR)
 		neu = NULL;
 	dom_string_unref(satz);
 	return neu;
@@ -326,8 +417,7 @@ static dom_string *aus_satz(dom_node *n, const char *name)
 
 bool ns_medien_schirm(const char *media); /* c/css_vorbereitung.c */
 
-/* Das <source> vor `n` in <picture> (ohne Schrägstrich liegt, was folgt, für
- * den Parser darin); gibt `n` frei */
+/* Das <source> vor `n` in <picture>; gibt `n` frei */
 static dom_node *quelle_davor(dom_node *n)
 {
 	while (n != NULL) {
@@ -352,23 +442,47 @@ static dom_node *quelle_davor(dom_node *n)
 	return NULL;
 }
 
+/* K264: `<video poster>` zeigt sein Vorschaubild */
+bool ns_ist_video(dom_node *n);
+bool ns_ist_video(dom_node *n)
+{
+	dom_string *name = NULL, *bild;
+	const bool video = dom_node_get_node_name(n, &name) == DOM_NO_ERR && name != NULL && strcasecmp(dom_string_data(name), "video") == 0;
+	bool da = false;
+	if (name != NULL)
+		dom_string_unref(name);
+	if (video && (bild = attribut(n, "poster")) != NULL) {
+		da = dom_string_byte_length(bild) > 0;
+		dom_string_unref(bild);
+	}
+	return da;
+}
+
 /* Adresse des Bilds an <img>. Fehlt `src` oder ist es nur ein Platzhalter
  * (`data:`), steht sie in `srcset`, in `data-src` (ein Skript setzte sie beim
  * Rollen ein) oder am ersten passenden <source> (<picture>). */
 dom_string *ns_bildadresse(dom_node *n);
 dom_string *ns_bildadresse(dom_node *n)
 {
-	dom_string *src = attribut(n, "src"), *w;
+	dom_string *src, *w;
 	dom_node *q;
-	if (src != NULL && strncasecmp(dom_string_data(src), "data:", 5) != 0)
-		return src;
-	if ((w = aus_satz(n, "srcset")) == NULL && (w = aus_satz(n, "data-srcset")) == NULL)
+	if (ns_ist_video(n))
+		return attribut(n, "poster");
+	src = attribut(n, "src");
+	if (src != NULL && strncasecmp(dom_string_data(src), "data:", 5) != 0) {
+		/* Next.js und Nuxt nennen dort die grösste (3840 Punkte) */
+		if ((w = aus_satz(n, "srcset", 640, src)) == NULL)
+			return src;
+		dom_string_unref(src);
+		return w;
+	}
+	if ((w = aus_satz(n, "srcset", 480, NULL)) == NULL && (w = aus_satz(n, "data-srcset", 480, NULL)) == NULL)
 		w = attribut(n, "data-src");
 	for (q = quelle_davor(dom_node_ref(n)); q != NULL; q = quelle_davor(q)) {
 		dom_string *media = attribut(q, "media"), *s = NULL;
 		if ((media == NULL || ns_medien_schirm(dom_string_data(media))) && !attribut_hat(q, "type", "avif") &&
-		    !attribut_hat(q, "type", "jxl") && (s = aus_satz(q, "srcset")) == NULL)
-			s = aus_satz(q, "data-srcset");
+		    !attribut_hat(q, "type", "jxl") && (s = aus_satz(q, "srcset", 480, NULL)) == NULL)
+			s = aus_satz(q, "data-srcset", 480, NULL);
 		if (media != NULL)
 			dom_string_unref(media);
 		if (s != NULL && w != NULL)
@@ -444,12 +558,18 @@ static void ersetzte_weg(html_content *c)
  * die Seite fertig, zeichnet nichts mehr, und das Bild bliebe leer. */
 #define NS_SPAET_VERSUCHE 10
 
+void ns_meldung_bilder_fehlen(struct gui_window *gw); /* c/meldung.c */
+bool ns_ohne_js_fuer_bilder(struct browser_window *bw, html_content *c); /* c/ohne_js.c */
+/* für diese Seite: Versuche ohne Erfolg, schon gemeldet */
+static unsigned versuche;
+static bool gemeldet;
+
 static void ns_spaet_laden(void *p)
 {
-	static unsigned versuche; /* ohne Erfolg */
 	html_content *c = p;
 	struct ns_spaet **z = &liste;
-	bool offen = false;
+	bool offen = false, knapp[2] = { false, false };
+	const bool umbau = ns_neu_layout_laeuft(c);
 	if (abgelegt > 0 && !ns_neu_layout_laeuft(c))
 		ersetzte_weg(c);
 	while (*z != NULL) {
@@ -458,10 +578,12 @@ static void ns_spaet_laden(void *p)
 			z = &s->next;
 			continue;
 		}
+		const bool svg = s->typen == CONTENT_NONE;
+		knapp[svg] = knapp[svg] || (!umbau && (svg ? ns_svg_speicher_knapp(c) : ns_bild_speicher_knapp(c)));
 		/* (im Umbau käme es in die Liste des neuen Baums) */
-		if (ns_neu_layout_laeuft(c) || ns_bild_speicher_knapp(c)) {
+		if (umbau || knapp[svg]) {
 			/* bleibt gemerkt, spätestens das nächste Zeichnen versucht es wieder */
-			s->faellig = !ns_neu_layout_laeuft(c) && versuche < NS_SPAET_VERSUCHE;
+			s->faellig = !umbau && versuche < NS_SPAET_VERSUCHE;
 			offen |= s->faellig;
 			z = &s->next;
 			continue;
@@ -469,7 +591,7 @@ static void ns_spaet_laden(void *p)
 		versuche = 0;
 		*z = s->next;
 		ns_spaet_geholt++;
-		if (!(s->typen == CONTENT_NONE ? ns_svg_in_seite(s->box->node, c, s->box, &(bool){ false }) :
+		if (!(svg ? ns_svg_in_seite(s->box->node, c, s->box, &(bool){ false }) :
 						 html_fetch_object(c, s->url, s->box, s->typen, s->hintergrund)))
 			NSLOG(netsurf, WARNING, "spätes Bild nicht geholt: %s", nsurl_access(s->url));
 		nsurl_unref(s->url);
@@ -478,6 +600,13 @@ static void ns_spaet_laden(void *p)
 	versuche = offen ? versuche + 1 : 0;
 	if (offen)
 		guit->misc->schedule(1000, ns_spaet_laden, c);
+	/* Drei Sekunden lang kein Platz: Der gehört den Skripten, und das bleibt so */
+	if (versuche == 3 && c->enable_scripting && c->bw != NULL && !gemeldet) {
+		struct browser_window *bw = browser_window_get_root(c->bw);
+		gemeldet = true;
+		if (bw != NULL && bw->window != NULL && !ns_ohne_js_fuer_bilder(bw, c))
+			ns_meldung_bilder_fehlen(bw->window);
+	}
 }
 
 /* Die Datei `url` ist da: Wer auf sie wartete, kommt an die Reihe */
@@ -487,7 +616,7 @@ void ns_spaet_da(html_content *c, nsurl *url)
 	struct ns_spaet *s;
 	for (s = liste; s != NULL; s = s->next)
 		if (s->c == c && s->typen == CONTENT_NONE && nsurl_compare(s->url, url, NSURL_COMPLETE))
-			s->faellig = true;
+			s->faellig = s->bereit = true;
 	guit->misc->schedule(0, ns_spaet_laden, c);
 }
 
@@ -540,7 +669,7 @@ void ns_spaet_pruefen(html_content *c, const struct content_redraw_data *data, c
 	if (sicht_rechts < c->base.available_width - data->x)
 		sicht_rechts = c->base.available_width - data->x;
 	/* Gleich braucht das Auspacken Platz für ein Bild samt Arbeitsspeicher */
-	if (ns_programm_frei() < reserve() + 1024 * 1024) {
+	if (ns_programm_frei() < bild_reserve(c) + 1024 * 1024) {
 		static uint64_t zuletzt;
 		uint64_t jetzt;
 		nsu_getmonotonic_ms(&jetzt);
@@ -554,7 +683,7 @@ void ns_spaet_pruefen(html_content *c, const struct content_redraw_data *data, c
 	if (abgelegt > 0)
 		neu = abgelegte_pruefen(c, rand);
 	for (s = liste; s != NULL; s = s->next)
-		if (s->c == c && !s->faellig && s->typen != CONTENT_NONE && in_reichweite(s->box, rand))
+		if (s->c == c && !s->faellig && (s->typen != CONTENT_NONE || s->bereit) && in_reichweite(s->box, rand))
 			s->faellig = neu = true;
 	if (neu)
 		guit->misc->schedule(0, ns_spaet_laden, c);
@@ -584,6 +713,8 @@ void ns_spaet_vergessen(html_content *c)
 	if (sicht_c == c)
 		sicht_c = NULL;
 	if (nur_baum == NULL) {
+		gemeldet = false;
+		versuche = 0;
 		guit->misc->schedule(-1, ns_spaet_laden, c);
 		guit->misc->schedule(-1, ns_spaet_nochmals, c);
 		guit->misc->schedule(-1, ns_spaet_umbrechen, c);
