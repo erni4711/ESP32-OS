@@ -2,17 +2,30 @@
 
 ESP-IDF firmware for the boards below: display (MIPI-DSI, tiles through the 2D-DMA), touch, audio, Wi-Fi through the ESP32-C6 (`esp_hosted`), microSD, flash file systems, OTA slots and the hardware JPEG decoder. It hosts the ESP32-OS kernel (`../kern`) and desktop (`../desktop`); Doom and Quake are built as separate images (`doomapp`, `quakeapp`). This is its own Cargo workspace with a pinned toolchain (`rust-toolchain.toml`).
 
-When Wi-Fi is connected, `http://<device-ip>/screenshot` (also
-`/screenshot.png`) returns the current ESP32-OS screen as a PNG. **This
-endpoint is always enabled, unencrypted, and unauthenticated**: anyone who can
-reach the device can view sensitive screen contents. Use only on a trusted
-network; it is independent of the FTP and HATi admin access settings.
+With HATi Admin running, **Capture screenshot** in `https://<device-ip>/admin`
+requests `https://<device-ip>/admin/screenshot` as a PNG. If an Admin PIN is
+configured, the request uses the PIN held in the Admin page's memory. Direct
+navigation does not supply that PIN; use the button after signing in. The
+Admin landing page, static assets and status endpoint remain public so that
+the login page can load; screenshot data is protected. The previous
+unauthenticated HTTP `/screenshot` and `/screenshot.png` routes are removed.
+This feature requires matching updated firmware and Admin EApp.
 If a full RGB565 snapshot does not fit, capture falls back to a bounded
 512 KiB lossless run buffer in 32 KiB blocks and one 16-row strip. Screen updates pause while
 that consistent frame is captured; PNG encoding and network transfer happen
 afterward. The fallback retains the normal system and encoder reserves and
 returns HTTP 503 if memory is insufficient or the image exceeds the run buffer.
 It is not a guarantee that every complex image can be captured in low memory.
+
+With HATi Admin running, `https://<device-ip>/admin/remote` provides remote
+screen, touch, mouse and keyboard access. Sign in with the Admin PIN when it
+is enabled; the PIN stays in the page's memory and is checked for each request.
+The remote login page is public, but screen data and input require Admin
+authorization. A newly connected controller replaces either the previous
+Admin remote or the separate HTTP remote-control app; physical touch and the
+desktop lock screen retain their existing priority. Disconnecting or timing
+out releases any held touch. This requires matching updated firmware and Admin
+EApp; the existing HTTP remote remains available separately.
 
 ### LCD-X framebuffer copy measurement
 
@@ -240,12 +253,12 @@ LCD-X with a v3.x chip; this uses a separate build directory and does not
 change the default profile.
 LCD-X uses two RGB565 scanout framebuffers (4,096,000 bytes at 800 by 1280),
 saving 2,048,000 bytes compared with three buffers. Other boards retain three.
-LCD-X reserves a fixed 10 MiB program pool when the existing system-memory
+LCD-X reserves a fixed 8 MiB program pool when the existing system-memory
 reserve permits it. Further program allocations use the existing system-heap
 fallback, retaining its 2 MiB safety reserve. Other boards keep their existing
-pool sizing. Compared with the previous 6 MiB pool, this moves 4 MiB of PSRAM
-from the system heap into the program pool. If the largest free PSRAM block
-cannot accommodate the 10 MiB pool plus the existing reserves, startup logs
+pool sizing. Compared with the previous 10 MiB pool, this returns 2 MiB of PSRAM
+to the system heap. If the largest free PSRAM block
+cannot accommodate the 8 MiB pool plus the existing reserves, startup logs
 a warning and continues without a pool. Native EApps using NativeGlobalHeap, when
 enabled, still allocate outside it.
 Native EApps can select private heap/main-stack reservations through optional
@@ -348,6 +361,11 @@ Selecting an unused grid cell opens fresh Empty-tile settings, including when
 an older saved Empty entry occupied that cell. Applying a nonempty type creates
 the tile; saving omits all Empty entries while preserving other tiles' positions,
 unknown fields and document wrappers.
+Use the copy, paste and delete icons beside the tile list to edit the grid.
+Copy includes unapplied form edits and remains available when switching folders.
+Select an empty cell or a tile as the paste destination; replacing or deleting
+a tile requires confirmation. Paste checks the full tile size for bounds and
+overlaps. Save each changed folder to persist its changes.
 Select
 **Save tiles**; reopen HATi Panel or navigate away and
 back to reload a saved grid. Folder tiles select their destination by folder
@@ -377,6 +395,14 @@ Panel together to enable helper discovery, selection and control.
 Climate tiles likewise offer a **Home Assistant climate entity** dropdown with
 **Refresh entities**, limited to 512 `climate.*` entities and using the same
 connection, display-name and ID-storage behavior.
+Sensor tiles offer the same dropdown and refresh behavior for up to 512
+`sensor.*` and `binary_sensor.*` entities. Manual entity ID entry remains
+available, including when discovery fails. Sensor discovery requires updated
+Admin and Gallery-enabled Services EApps. Media tiles likewise offer a
+dropdown for up to 512 `media_player.*` entities, while retaining manual entry;
+they require matching updated Admin and Gallery-enabled Services EApps.
+WLED tiles offer a dropdown of `light.*` entities from the shared switch/light
+discovery (up to 512 combined entries), with manual ID entry still available.
 Camera tiles offer a **Home Assistant camera**
 dropdown populated through the same discovery API as HATi Camera, plus
 **Refresh cameras** to reload it. Discovery requires matching HATi Services
@@ -563,8 +589,8 @@ configured but has not been validated on this layout.
 
 **Security:** authentication does not encrypt or authenticate the firmware
 stream. An active network attacker can tamper with an upload. Use only a
-trusted, isolated network. The existing unauthenticated screenshot service
-can expose the password if its entry dialog's **Show** button is used.
+trusted, isolated network. Screenshots can expose the password if its entry
+dialog's **Show** button is used.
 The listener temporarily blocks connections after five failed sessions.
 
 For an ESPHome installation supporting prebuilt uploads, create the ignored

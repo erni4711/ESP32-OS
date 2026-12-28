@@ -13,6 +13,7 @@ pub(super) const BACKGROUND: u32 = 0x0A0A0A;
 pub(super) trait Surface {
     fn fixed_label(&self, _: TileRect, _: &str, _: u32) -> Result<bool> { Ok(false) }
     fn value_control(&self, _: u8, _: TileRect, _: Option<f64>, _: u32, _: u32) -> Result<bool> { Ok(false) }
+    fn feedback(&self, _: u8, _: TileRect) -> Result<()> { Ok(()) }
     fn rectangle(&self, x: i32, y: i32, width: u32, height: u32, color: u32) -> Result<()>;
     fn rounded(&self, rect: TileRect, color: u32, radius: i32) -> Result<()>;
     fn button(&self, x: i32, y: i32, width: u32, height: u32, id: u32, color: u32) -> Result<()>;
@@ -137,6 +138,14 @@ impl<'a, 'app, 'ipc, E: hati_ipc::Events> LvglSurface<'a, 'app, 'ipc, E> {
 }
 
 impl<E: hati_ipc::Events> Surface for LvglSurface<'_, '_, '_, E> {
+    fn feedback(&self, kind: u8, rect: TileRect) -> Result<()> {
+        self.finish()?;
+        let (x, y) = self.position(rect.x, rect.y)?;
+        self.scene.feedback(&mut self.transport.borrow_mut(), kind, x, y,
+            u16::try_from(rect.width).map_err(|_| Error::INVALID)?,
+            u16::try_from(rect.height).map_err(|_| Error::INVALID)?).map_err(|error| error.cause)
+    }
+
     fn value_control(&self, kind: u8, rect: TileRect, ratio: Option<f64>, track: u32, color: u32) -> Result<bool> {
         self.finish()?;
         let (x, y) = self.position(rect.x, rect.y)?;
@@ -2025,7 +2034,11 @@ pub(super) fn media_tile(
     let volume =
         detail.and_then(|detail| detail.2).filter(|value| value.is_finite()).map(|value| value.clamp(0.0, 1.0));
     let track = crate::media::track(rect);
-    if track.width >= 12 && !app.value_control(hati_ipc::CONTROL_SLIDER, track, volume, 0x183B52, 0x26A69A)? {
+    let native_slider = track.width >= 12 && app.value_control(hati_ipc::CONTROL_SLIDER, track, volume, 0x183B52, 0x26A69A)?;
+    if native_slider && crate::media::volume(state).is_some() {
+        app.feedback(hati_ipc::FEEDBACK_SLIDER, track)?;
+    }
+    if track.width >= 12 && !native_slider {
         rounded_rect(app, track, 0x183B52, 6)?;
         if let Some(volume) = volume {
             let fill = (track.width as f64 * volume) as i32;
@@ -2034,6 +2047,10 @@ pub(super) fn media_tile(
             }
             circle(app, track.x + fill - 10, track.y - 4, 20, 0xFFFFFF)?;
         }
+    }
+    app.feedback(hati_ipc::FEEDBACK_RECT, crate::media::mute_rect(rect))?;
+    for index in 0..3 {
+        app.feedback(hati_ipc::FEEDBACK_RECT, crate::media::button_rect(rect, index))?;
     }
     let label = volume.map_or_else(|| String::from("--%"), |value| format!("{:.0}%", value * 100.0));
     if !app.fixed_label(crate::media::label(rect), &label, 0xA7B2BD)? {

@@ -6,6 +6,7 @@ pub use esp32os_lvgl_protocol::LabelBox as LvglLabelBox;
 pub use esp32os_lvgl_protocol::{MAX_RECT_BATCH as LVGL_MAX_RECT_BATCH, PointerPhase, Rect as LvglRect};
 pub use esp32os_lvgl_protocol::SCENE_ROOT as LVGL_SCENE_ROOT;
 pub use esp32os_lvgl_protocol::{CONTROL_ARC, CONTROL_SLIDER, ControlPreview, ValueControl};
+pub use esp32os_lvgl_protocol::{FEEDBACK_ARC, FEEDBACK_IGNORE, FEEDBACK_RECT, FEEDBACK_SLIDER};
 use hati_core::document_client::Transport;
 
 /// Dispatch other events while a document exchange is pending. Implementations
@@ -366,6 +367,15 @@ impl LvglScene {
     ) -> Result<(), ExchangeError> {
         let mut bytes = [0; 20];
         let request = esp32os_lvgl_protocol::encode_scene_value_control(&mut bytes, control)
+            .map_err(|_| invalid_exchange())?;
+        lvgl_exchange(transport, self.peer, request)
+    }
+
+    pub fn feedback<E: Events>(
+        &self, transport: &mut DocumentTransport<'_, E>, kind: u8, x: i16, y: i16, width: u16, height: u16,
+    ) -> Result<(), ExchangeError> {
+        let mut bytes = [0; 10];
+        let request = esp32os_lvgl_protocol::encode_scene_feedback(&mut bytes, kind, x, y, width, height)
             .map_err(|_| invalid_exchange())?;
         lvgl_exchange(transport, self.peer, request)
     }

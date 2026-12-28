@@ -16,4 +16,10 @@ The shell and the system programs of ESP32-OS. What they do for the user is in t
 
 The list of all programs with their names is `anwendungen()` in `src/lib.rs`.
 
+Remote input transports share `fern::FernSitzung`: starting an authenticated
+session takes over from the previous one, releases its held touch, and rejects
+its subsequent input. A transport must stop sending screen data after takeover
+and drop its session on disconnect or timeout. The manager does not itself
+authenticate clients; HATi Admin verifies authorization before using it.
+
 Test (in `esp32/`): `cargo test --release -p desktop`. The tests drive the programs with touch input and write screenshots to `tests/erwartet/`; image checksums (`.fnv`) are renewed with `ERWARTET_NEU=1`. Tests that need the KolibriOS C programs run in 32 bits only, for example `cargo test --release -p desktop --target i686-pc-windows-msvc --test c_programme`. The tests that `alle_tests.sh` runs in 32 bits are listed under `DESKTOP_32` in [`../werkzeuge/alle_tests.py`](../werkzeuge/alle_tests.py).

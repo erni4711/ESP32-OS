@@ -425,24 +425,32 @@ fn draw_loading_splash(
     let (peer, scene) = transport.events_mut().popup_scene.take().ok_or(Error::INVALID)?;
     let result = (|| {
         let size = scene.dimensions(transport).map_err(|error| error.cause)?;
-        if size.0 < 160 || size.1 <= 48 { return Err(Error::INVALID); }
-        let width = u16::try_from(size.0).map_err(|_| Error::INVALID)?;
-        let height = u16::try_from(size.1).map_err(|_| Error::INVALID)?;
-        let center = i16::try_from(size.1 / 2).map_err(|_| Error::INVALID)?;
         scene.clear(transport).map_err(|error| error.cause)?;
-        scene.rect(transport, 0, 0, width, height, 0, visual::BACKGROUND).map_err(|error| error.cause)?;
-        scene.label_box(transport, hati_ipc::LvglLabelBox {
-            x: 0, y: center - 40, width, height: 40, color: 0xFFFFFF,
-            font_size: 28, alignment: 1, center_y: true,
-        }, "HATi Panel").map_err(|error| error.cause)?;
-        scene.label_box(transport, hati_ipc::LvglLabelBox {
-            x: 0, y: center + 4, width, height: 24, color: 0xA7B2BD,
-            font_size: 14, alignment: 1, center_y: true,
-        }, "Loading...").map_err(|error| error.cause)?;
+        draw_loading_contents(transport, &scene, size)?;
         Ok(size)
     })();
     transport.events_mut().popup_scene = Some((peer, scene));
     result
+}
+
+fn draw_loading_contents(
+    transport: &mut DocumentTransport<'_, PendingEvents<'_>>,
+    scene: &LvglScene,
+    size: (u32, u32),
+) -> Result<()> {
+    if size.0 < 160 || size.1 <= 48 { return Err(Error::INVALID); }
+    let width = u16::try_from(size.0).map_err(|_| Error::INVALID)?;
+    let height = u16::try_from(size.1).map_err(|_| Error::INVALID)?;
+    let center = i16::try_from(size.1 / 2).map_err(|_| Error::INVALID)?;
+    scene.rect(transport, 0, 0, width, height, 0, visual::BACKGROUND).map_err(|error| error.cause)?;
+    scene.label_box(transport, hati_ipc::LvglLabelBox {
+        x: 0, y: center - 40, width, height: 40, color: 0xFFFFFF,
+        font_size: 28, alignment: 1, center_y: true,
+    }, "HATi Panel").map_err(|error| error.cause)?;
+    scene.label_box(transport, hati_ipc::LvglLabelBox {
+        x: 0, y: center + 4, width, height: 24, color: 0xA7B2BD,
+        font_size: 14, alignment: 1, center_y: true,
+    }, "Loading...").map_err(|error| error.cause)
 }
 
 impl DesktopTransport for DocumentTransport<'_, PendingEvents<'_>> {
@@ -959,10 +967,23 @@ fn draw_tile(
         hourly,
         energy.and_then(|energy| energy.get(tile.data)),
     )?;
+    let kind = tile.data.get("type").and_then(serde_json::Value::as_i64);
+    if !matches!(kind, Some(TILE_DART | TILE_MEDIA | TILE_CLIMATE | TILE_ENERGY | TILE_SETTINGS
+        | TILE_SCENE | TILE_SWITCH | TILE_WLED | gallery::TILE_GALLERY | TILE_CAMERA))
+        && navigation_target(tile.data).is_none()
+    {
+        app.feedback(hati_ipc::FEEDBACK_IGNORE, rect)?;
+    }
+    if kind == Some(TILE_CLIMATE) && rect.width >= 220 && rect.height >= 220 && !climate::range(state) {
+        let layout = climate::Layout { rect };
+        app.feedback(hati_ipc::FEEDBACK_ARC, layout.arc())?;
+        for id in [climate::MODE, climate::MINUS, climate::PLUS, climate::PRESET16, climate::PRESET21] {
+            app.feedback(hati_ipc::FEEDBACK_RECT, layout.button(id))?;
+        }
+    }
     if tile.data.get("type").and_then(serde_json::Value::as_i64) == Some(TILE_CLOCK) {
         visual::clock(app, fonts, rect, tile.data, battery)?;
     }
-    let kind = tile.data.get("type").and_then(serde_json::Value::as_i64);
     if kind == Some(TILE_MEDIA) {
         if let Some(art) = media::artwork(rect) {
             if let Some(error) = previews.and_then(|previews| previews.error(tile.index)) {
@@ -1345,7 +1366,16 @@ where
             return Ok(());
         }
         if renderer.initial_panel_pending() && matches!(event.kind, EVENT_BUTTON | EVENT_POINTER) {
-            event.kind = EVENT_TIMEOUT;
+            let visible_navigation = event.kind == EVENT_BUTTON
+                && event.value.checked_sub(button_base(generation)?)
+                    .and_then(|index| usize::try_from(index).ok())
+                    .filter(|&index| renderer.tile_visible(generation, index))
+                    .and_then(|index| grid.tiles().get(index))
+                    .and_then(navigation_target)
+                    .is_some();
+            if !visible_navigation {
+                event.kind = EVENT_TIMEOUT;
+            }
         }
         let mut dart_notice = None;
         let mut climate_notice = None;
@@ -1875,7 +1905,7 @@ where
             }
         }
 
-        if dart.is_none() && !transport.has_pending_ui() {
+        if dart.is_none() && !renderer.initial_panel_pending() && !transport.has_pending_ui() {
             redraw |= transport.poll_previews(app)?;
             if close_requested(transport) { return Ok(()); }
             live_dirty |= transport.take_live_notification();
@@ -1884,7 +1914,8 @@ where
             continue;
         }
 
-        if live_enabled && !transport.has_pending_ui() && (live_dirty || !transport.event_driven_live()) {
+        if live_enabled && !renderer.initial_panel_pending()
+            && !transport.has_pending_ui() && (live_dirty || !transport.event_driven_live()) {
             live_dirty = false;
             let live_status = ha_events::Client::new(&mut *transport).status();
             if close_requested(transport) {
@@ -2078,6 +2109,7 @@ where
         }
 
         if energy_popup.is_none()
+            && !renderer.initial_panel_pending()
             && live_enabled
             && was_ready
             && !transport.has_pending_ui()

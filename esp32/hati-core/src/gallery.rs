@@ -16,6 +16,8 @@ pub const MAX_MEDIA_IMAGES: usize = 4096;
 pub const MAX_CAMERAS: usize = 128;
 pub const MAX_SWITCHES: usize = 512;
 pub const MAX_CLIMATES: usize = 512;
+pub const MAX_SENSORS: usize = 512;
+pub const MAX_MEDIA_PLAYERS: usize = 512;
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_STREAMED_JPEG_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_IMAGE_ENTITY_BYTES: usize = 512 * 1024;
@@ -46,6 +48,9 @@ pub const CATALOG_CAMERA_START: u8 = 92;
 pub const CATALOG_SWITCH_START: u8 = 94;
 pub const CATALOG_ENTITY_NAME: u8 = 95;
 pub const CATALOG_CLIMATE_START: u8 = 96;
+pub const CATALOG_SENSOR_START: u8 = 97;
+pub const CATALOG_MEDIA_PLAYER_START: u8 = 98;
+pub const CATALOG_OTHER_ENTITIES_START: u8 = 99;
 const MEDIA_HEADER: usize = 13;
 
 pub fn encode_catalog_start(epoch: u64, root: &str, output: &mut [u8]) -> Option<usize> {
@@ -53,8 +58,8 @@ pub fn encode_catalog_start(epoch: u64, root: &str, output: &mut [u8]) -> Option
 }
 
 pub fn encode_catalog_start_op(op: u8, epoch: u64, root: &str, output: &mut [u8]) -> Option<usize> {
-    if !matches!(op, CATALOG_START | CATALOG_BROWSE_START | CATALOG_CAMERA_START | CATALOG_SWITCH_START | CATALOG_CLIMATE_START) { return None; }
-    if epoch == 0 || if matches!(op, CATALOG_CAMERA_START | CATALOG_SWITCH_START | CATALOG_CLIMATE_START) { !root.is_empty() } else { !valid_media_id(root) } { return None; }
+    if !matches!(op, CATALOG_START | CATALOG_BROWSE_START | CATALOG_CAMERA_START | CATALOG_SWITCH_START | CATALOG_CLIMATE_START | CATALOG_SENSOR_START | CATALOG_MEDIA_PLAYER_START | CATALOG_OTHER_ENTITIES_START) { return None; }
+    if epoch == 0 || if matches!(op, CATALOG_CAMERA_START | CATALOG_SWITCH_START | CATALOG_CLIMATE_START | CATALOG_SENSOR_START | CATALOG_MEDIA_PLAYER_START | CATALOG_OTHER_ENTITIES_START) { !root.is_empty() } else { !valid_media_id(root) } { return None; }
     let length = 12usize.checked_add(root.len())?;
     if length > crate::document_wire::MAX_FRAME { return None; }
     let out = output.get_mut(..length)?;
@@ -74,12 +79,12 @@ pub fn decode_catalog_start(frame: &[u8]) -> Option<(u64, &str)> {
 pub fn decode_catalog_start_op(frame: &[u8]) -> Option<(u8, u64, &str)> {
     if frame.len() < 12 || frame.len() > crate::document_wire::MAX_FRAME
         || frame[0] != crate::document_wire::VERSION
-        || !matches!(frame[1], CATALOG_START | CATALOG_BROWSE_START | CATALOG_CAMERA_START | CATALOG_SWITCH_START | CATALOG_CLIMATE_START) { return None; }
+        || !matches!(frame[1], CATALOG_START | CATALOG_BROWSE_START | CATALOG_CAMERA_START | CATALOG_SWITCH_START | CATALOG_CLIMATE_START | CATALOG_SENSOR_START | CATALOG_MEDIA_PLAYER_START | CATALOG_OTHER_ENTITIES_START) { return None; }
     let epoch = u64::from_le_bytes(frame[2..10].try_into().ok()?);
     let length = usize::from(u16::from_le_bytes(frame[10..12].try_into().ok()?));
     if epoch == 0 || frame.len() != 12 + length { return None; }
     let root = core::str::from_utf8(&frame[12..]).ok()?;
-    (if matches!(frame[1], CATALOG_CAMERA_START | CATALOG_SWITCH_START | CATALOG_CLIMATE_START) { root.is_empty() } else { valid_media_id(root) })
+    (if matches!(frame[1], CATALOG_CAMERA_START | CATALOG_SWITCH_START | CATALOG_CLIMATE_START | CATALOG_SENSOR_START | CATALOG_MEDIA_PLAYER_START | CATALOG_OTHER_ENTITIES_START) { root.is_empty() } else { valid_media_id(root) })
         .then_some((frame[1], epoch, root))
 }
 
@@ -612,6 +617,18 @@ impl<T: crate::document_client::Transport> MediaClient<T> {
 
     pub fn start_climates(&mut self, epoch: u64) -> Result<u32, MediaClientError<T::Error>> {
         self.start_catalog_mode(CATALOG_CLIMATE_START, epoch, "")
+    }
+
+    pub fn start_sensors(&mut self, epoch: u64) -> Result<u32, MediaClientError<T::Error>> {
+        self.start_catalog_mode(CATALOG_SENSOR_START, epoch, "")
+    }
+
+    pub fn start_media_players(&mut self, epoch: u64) -> Result<u32, MediaClientError<T::Error>> {
+        self.start_catalog_mode(CATALOG_MEDIA_PLAYER_START, epoch, "")
+    }
+
+    pub fn start_other_entities(&mut self, epoch: u64) -> Result<u32, MediaClientError<T::Error>> {
+        self.start_catalog_mode(CATALOG_OTHER_ENTITIES_START, epoch, "")
     }
 
     fn start_catalog_mode(&mut self, op: u8, epoch: u64, root: &str) -> Result<u32, MediaClientError<T::Error>> {

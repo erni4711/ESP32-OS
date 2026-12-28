@@ -439,7 +439,7 @@ mod tests {
                 .unwrap();
             let padding = "x".repeat(hati_core::ha::MAX_MESSAGE_BYTES + 100);
             script.incoming.push_back(alloc::format!(
-                r#"{{"type":"result","id":{id},"success":true,"result":[{{"entity_id":"sensor.private","state":"secret","attributes":{{"padding":"{padding}"}}}},{{"entity_id":"camera.front","attributes":{{"friendly_name":"Front door"}}}},{{"entity_id":"camera.back"}},{{"entity_id":"switch.fan","attributes":{{"friendly_name":"Fan"}}}},{{"entity_id":"light.kitchen","attributes":{{"friendly_name":"Kitchen light"}}}},{{"entity_id":"climate.office","attributes":{{"friendly_name":"Office"}}}},{{"entity_id":"climate.bedroom"}}]}}"#
+                r#"{{"type":"result","id":{id},"success":true,"result":[{{"entity_id":"sensor.private","state":"secret","attributes":{{"padding":"{padding}"}}}},{{"entity_id":"binary_sensor.door","attributes":{{"friendly_name":"Door"}}}},{{"entity_id":"media_player.lounge","attributes":{{"friendly_name":"Lounge"}}}},{{"entity_id":"media_player.office"}},{{"entity_id":"camera.front","attributes":{{"friendly_name":"Front door"}}}},{{"entity_id":"camera.back"}},{{"entity_id":"switch.fan","attributes":{{"friendly_name":"Fan"}}}},{{"entity_id":"light.kitchen","attributes":{{"friendly_name":"Kitchen light"}}}},{{"entity_id":"climate.office","attributes":{{"friendly_name":"Office"}}}},{{"entity_id":"climate.bedroom"}}]}}"#
             ).into_bytes());
         }
         #[cfg(feature = "experimental-gallery")]
@@ -2438,6 +2438,26 @@ mod tests {
     }
 
     #[cfg(feature = "experimental-gallery")]
+    #[test]
+    fn sensor_catalog_uses_shared_socket_and_scopes_names_and_ids_to_the_owner() {
+        check_entity_catalog(
+            gallery::CATALOG_SENSOR_START,
+            [b"sensor.private", b"binary_sensor.door"],
+            [b"sensor.private", b"Door"],
+        );
+    }
+
+    #[cfg(feature = "experimental-gallery")]
+    #[test]
+    fn media_player_catalog_uses_shared_socket_and_scopes_names_and_ids_to_the_owner() {
+        check_entity_catalog(
+            gallery::CATALOG_MEDIA_PLAYER_START,
+            [b"media_player.lounge", b"media_player.office"],
+            [b"Lounge", b"media_player.office"],
+        );
+    }
+
+    #[cfg(feature = "experimental-gallery")]
     fn check_entity_catalog(op: u8, expected: [&[u8]; 2], names: [&[u8]; 2]) {
         let _test = TEST_LOCK.lock().unwrap();
         *WEBSOCKET_MOCK.lock().unwrap() = WebSocketMock {
@@ -4095,6 +4115,9 @@ fn run(app: &App<'_>, arguments: &str) -> Result<()> {
                             | &gallery::CATALOG_CAMERA_START
                             | &gallery::CATALOG_SWITCH_START
                             | &gallery::CATALOG_CLIMATE_START
+                            | &gallery::CATALOG_SENSOR_START
+                            | &gallery::CATALOG_MEDIA_PLAYER_START
+                            | &gallery::CATALOG_OTHER_ENTITIES_START
                     )
                 ) {
                     let op = request[1];
@@ -4109,6 +4132,15 @@ fn run(app: &App<'_>, arguments: &str) -> Result<()> {
                         }
                         Some((gallery::CATALOG_CLIMATE_START, _, _)) if ha.connection() == Connection::Ready => {
                             ha.gallery.start_climates(message.peer)
+                        }
+                        Some((gallery::CATALOG_SENSOR_START, _, _)) if ha.connection() == Connection::Ready => {
+                            ha.gallery.start_sensors(message.peer)
+                        }
+                        Some((gallery::CATALOG_MEDIA_PLAYER_START, _, _)) if ha.connection() == Connection::Ready => {
+                            ha.gallery.start_media_players(message.peer)
+                        }
+                        Some((gallery::CATALOG_OTHER_ENTITIES_START, _, _)) if ha.connection() == Connection::Ready => {
+                            ha.gallery.start_other_entities(message.peer)
                         }
                         Some((gallery::CATALOG_BROWSE_START, _, root)) if ha.connection() == Connection::Ready => {
                             ha.gallery.start_browser(message.peer, root)

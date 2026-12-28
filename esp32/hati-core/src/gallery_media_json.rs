@@ -383,6 +383,18 @@ pub fn climates<I: Input>(input: &mut I, expected_id: u64) -> Result<Vec<EntityC
     entity_ids(input, expected_id, &["climate."], crate::gallery::MAX_CLIMATES)
 }
 
+pub fn sensors<I: Input>(input: &mut I, expected_id: u64) -> Result<Vec<EntityChoice>, Error<I::Error, ()>> {
+    entity_ids(input, expected_id, &["sensor.", "binary_sensor."], crate::gallery::MAX_SENSORS)
+}
+
+pub fn media_players<I: Input>(input: &mut I, expected_id: u64) -> Result<Vec<EntityChoice>, Error<I::Error, ()>> {
+    entity_ids(input, expected_id, &["media_player."], crate::gallery::MAX_MEDIA_PLAYERS)
+}
+
+pub fn other_entities<I: Input>(input: &mut I, expected_id: u64) -> Result<Vec<EntityChoice>, Error<I::Error, ()>> {
+    entity_ids(input, expected_id, &["scene.", "script.", "weather.", "cover.", "image.", "camera."], 512)
+}
+
 fn entity_ids<I: Input>(
     input: &mut I, expected_id: u64, prefixes: &[&str], limit: usize,
 ) -> Result<Vec<EntityChoice>, Error<I::Error, ()>> {
@@ -812,6 +824,46 @@ mod tests {
         assert_eq!(climates(&mut input(alloc::format!("{data}]}}").as_bytes(), 7), 42).unwrap().len(), 512);
         data.push_str(r#",{"entity_id":"climate.extra"}]}"#);
         assert_eq!(climates(&mut input(data.as_bytes(), 7), 42), Err(Error::TooLarge));
+    }
+
+    #[test]
+    fn media_player_catalog_filters_domains_and_enforces_the_limit() {
+        let data = br#"{"id":42,"type":"result","success":true,"result":[{"entity_id":"sensor.private"},{"entity_id":"media_player.lounge","attributes":{"friendly_name":"Lounge"}},{"entity_id":"media_player.office"}]}"#;
+        for chunk in [1, 7, 512] {
+            let entries = media_players(&mut input(data, chunk), 42).unwrap();
+            assert_eq!(entries.iter().map(|entity| entity.id.as_str()).collect::<Vec<_>>(), ["media_player.lounge", "media_player.office"]);
+            assert_eq!(entries[0].name, "Lounge");
+        }
+        assert_eq!(media_players(&mut input(data, 7), 43), Err(Error::Invalid));
+        assert_eq!(media_players(&mut input(br#"{"id":42,"type":"result","success":true,"result":[{"entity_id":"media_player.bad name"}]}"#, 7), 42), Err(Error::Invalid));
+        let mut data = String::from(r#"{"id":42,"type":"result","success":true,"result":["#);
+        for index in 0..crate::gallery::MAX_MEDIA_PLAYERS {
+            if index > 0 { data.push(','); }
+            data.push_str(&alloc::format!(r#"{{"entity_id":"media_player.p{index}"}}"#));
+        }
+        assert_eq!(media_players(&mut input(alloc::format!("{data}]}}").as_bytes(), 7), 42).unwrap().len(), crate::gallery::MAX_MEDIA_PLAYERS);
+        data.push_str(r#",{"entity_id":"media_player.extra"}]}"#);
+        assert_eq!(media_players(&mut input(data.as_bytes(), 7), 42), Err(Error::TooLarge));
+    }
+
+    #[test]
+    fn sensor_catalog_filters_domains_and_enforces_the_limit() {
+        let data = br#"{"id":42,"type":"result","success":true,"result":[{"entity_id":"light.private"},{"entity_id":"sensor.room","attributes":{"friendly_name":"Room"}},{"entity_id":"binary_sensor.door"}]}"#;
+        for chunk in [1, 7, 512] {
+            let entries = sensors(&mut input(data, chunk), 42).unwrap();
+            assert_eq!(entries.iter().map(|entity| entity.id.as_str()).collect::<Vec<_>>(), ["sensor.room", "binary_sensor.door"]);
+            assert_eq!(entries[0].name, "Room");
+        }
+        assert_eq!(sensors(&mut input(data, 7), 43), Err(Error::Invalid));
+        assert_eq!(sensors(&mut input(br#"{"id":42,"type":"result","success":true,"result":[{"entity_id":"sensor.bad name"}]}"#, 7), 42), Err(Error::Invalid));
+        let mut data = String::from(r#"{"id":42,"type":"result","success":true,"result":["#);
+        for index in 0..crate::gallery::MAX_SENSORS {
+            if index > 0 { data.push(','); }
+            data.push_str(&alloc::format!(r#"{{"entity_id":"sensor.s{index}"}}"#));
+        }
+        assert_eq!(sensors(&mut input(alloc::format!("{data}]}}").as_bytes(), 7), 42).unwrap().len(), crate::gallery::MAX_SENSORS);
+        data.push_str(r#",{"entity_id":"binary_sensor.extra"}]}"#);
+        assert_eq!(sensors(&mut input(data.as_bytes(), 7), 42), Err(Error::TooLarge));
     }
 
     #[test]

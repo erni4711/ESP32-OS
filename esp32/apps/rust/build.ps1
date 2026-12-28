@@ -12,29 +12,38 @@ try {
         'hati-desktop' = 'HATi Panel'
         'hati-gallery' = 'HATi Gallery'
         'hati-camera' = 'HATi Camera'
+        'hati-admin' = 'HATi Admin'
     }
-    # Conservative profiles for small clients; retain the existing stack default.
     $memory = @{
-        'rust-counter' = 64
-        'fb-timings' = 64
-        'hatidart' = 128
+        'rust-counter' = 32
+        'fb-timings' = 32
+        'hatidart' = 32
+        'hati-admin' = 256
+        'hati-services' = 256
+        'hati-desktop' = 256
+    }
+    $stack = @{
+        'rust-counter' = 32
+        'fb-timings' = 32
+        'hatidart' = 32
+        'hati-desktop' = 64
     }
     $packer = Join-Path $PSScriptRoot '..\desktop_icon.py'
     $icon = Join-Path $PSScriptRoot '..\..\desktop\daten\hati-icon.png'
     foreach ($name in $apps) {
         $image = Join-Path $targetDir "$name.eapp"
         $inputImage = Join-Path $targetDir "riscv32imac-unknown-none-elf\release\$name"
-        if ($titles.ContainsKey($name) -or $memory.ContainsKey($name)) {
-            $temporary = "$image.new"
-            $packageArgs = @($inputImage, '--output', $temporary)
-            if ($titles.ContainsKey($name)) { $packageArgs += @('--name', $titles[$name], '--icon', $icon) }
-            if ($memory.ContainsKey($name)) { $packageArgs += @('--heap-kb', $memory[$name], '--stack-kb', 64) }
-            python $packer @packageArgs
-            if ($LASTEXITCODE -ne 0) { throw "EApp packaging failed for $name" }
-            Move-Item -LiteralPath $temporary -Destination $image -Force
-        } else {
-            Copy-Item -LiteralPath $inputImage -Destination $image -Force
-        }
+        $temporary = "$image.new"
+        $packageArgs = @($inputImage, '--output', $temporary)
+        if ($titles.ContainsKey($name)) { $packageArgs += @('--name', $titles[$name], '--icon', $icon) }
+        if ($memory.ContainsKey($name)) { $packageArgs += @('--heap-kb', $memory[$name]) }
+        else { $packageArgs += @('--heap-kb', 64) }
+        if ($stack.ContainsKey($name)) { $packageArgs += @('--stack-kb', $stack[$name]) }
+        else { $packageArgs += @('--stack-kb', 32) }
+
+        python $packer @packageArgs
+        if ($LASTEXITCODE -ne 0) { throw "EApp packaging failed for $name" }
+        Move-Item -LiteralPath $temporary -Destination $image -Force
         Write-Output "Rust app: $image"
         if ($name -eq 'hatidart') {
             $sharedImage = Join-Path $targetDir 'hatidart-lvgl.eapp'

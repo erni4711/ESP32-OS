@@ -1,4 +1,5 @@
     (() => {
+      const { skipSpace, valueEnd, objectMembers, patchObject } = hatiAdminJson;
       let token = "";
       let loadedFolder = null;
       let loadedTiles = "";
@@ -18,12 +19,20 @@
       let initialFolderFields = null;
       let folderFormDirty = false;
       let galleryBrowser = null;
+      let tileActions = null;
       const byId = id => document.getElementById(id);
       const entityKeys = { 1: "sensor_entity", 2: "scene_alias", 5: "switch_entity",
-        12: "weather_entity", 15: "media_entity", 17: "climate_entity", 18: "camera_entity", 21: "wled_entity", 22: "gallery_entity" };
+        12: "weather_entity", 14: "energy_entity", 15: "media_entity",
+        17: "climate_entity", 18: "camera_entity", 19: "cover_entity",
+        21: "wled_entity", 22: "gallery_entity" };
+      const entityAliasKeys = { 1: ["sensor_entity"], 2: ["scene_alias", "scene_entity"],
+        5: ["switch_entity"], 12: ["weather_entity"], 14: ["energy_entity"],
+        15: ["media_entity"], 17: ["climate_entity"], 18: ["camera_entity"],
+        19: ["cover_entity"], 21: ["wled_entity"], 22: ["gallery_entity", "sensor_entity"] };
       const message = text => { byId("message").textContent = text; };
 
       function updateSaveButtons() {
+        tileActions?.update();
         byId("apply-tile").disabled = tileBusy || !tileFormDirty || !initialFields;
         byId("apply-folder").disabled = folderBusy || !folderFormDirty || !initialFolderFields;
         byId("save-tiles").disabled = tileBusy || loadedFolder === null ||
@@ -35,7 +44,7 @@
       }
 
       function tileFormSnapshot() {
-        return JSON.stringify(Array.from(byId("tile-editor").querySelectorAll("input, select:not(#tile-camera):not(#tile-switch):not(#tile-climate), textarea"),
+        return JSON.stringify(Array.from(byId("tile-editor").querySelectorAll("input, select:not(#tile-camera):not(#tile-switch):not(#tile-climate):not(#tile-sensor):not(#tile-energy):not(#tile-media-player):not(#tile-wled):not(#tile-scene):not(#tile-weather):not(#tile-cover):not(#tile-gallery-entity), textarea"),
           input => input.type === "checkbox" ? input.checked : input.value));
       }
 
@@ -70,6 +79,7 @@
         if (!response.ok) {
           if (response.status === 401) {
             token = "";
+            tileActions?.clear();
             byId("login").hidden = false;
             byId("editor").hidden = true;
           }
@@ -81,9 +91,12 @@
       }
 
       const galleryApi = body => api("/admin/gallery/browse", { method: "PUT", body: JSON.stringify(body) });
-      const showCameraPicker = hatiEntityPicker(byId, galleryApi, updateTileFormDirty, message, "cameras");
-      const showSwitchPicker = hatiEntityPicker(byId, galleryApi, updateTileFormDirty, message, "switches");
-      const showClimatePicker = hatiEntityPicker(byId, galleryApi, updateTileFormDirty, message, "climates");
+      const showEntityPickers = hatiEntityPickers(byId, galleryApi, updateTileFormDirty, message);
+      tileActions = hatiTileActions({ byId, state: () => ({ visual, initialFields, selectedTile, draftCell, tileFormDirty, tileBusy }),
+        readTileFields, tileChanges, patchObject, gridPosition, compactTiles, refreshVisual, message });
+      hatiScreenshot(byId, () => token, message, () => {
+        token = ""; tileActions.clear(); byId("login").hidden = false; byId("editor").hidden = true;
+      });
 
       async function releaseGalleryBrowser(state) {
         if (!state?.token) return;
@@ -280,54 +293,6 @@
         }
       }
 
-      function skipSpace(source, pos) {
-        while (/\s/.test(source[pos] || "") && pos < source.length) pos++;
-        return pos;
-      }
-
-      function valueEnd(source, start) {
-        const first = source[start];
-        if (first === '"') {
-          let pos = start + 1;
-          while (pos < source.length) {
-            if (source[pos] === "\\") pos += 2;
-            else if (source[pos++] === '"') return pos;
-          }
-        } else if (first === "{" || first === "[") {
-          const stack = [first];
-          for (let pos = start + 1; pos < source.length; pos++) {
-            if (source[pos] === '"') pos = valueEnd(source, pos) - 1;
-            else if (source[pos] === "{" || source[pos] === "[") stack.push(source[pos]);
-            else if (source[pos] === "}" || source[pos] === "]") {
-              stack.pop();
-              if (!stack.length) return pos + 1;
-            }
-          }
-        } else {
-          let pos = start;
-          while (pos < source.length && !/[\s,\]}]/.test(source[pos])) pos++;
-          return pos;
-        }
-        throw new Error("Invalid JSON.");
-      }
-
-      function objectMembers(source, start) {
-        const members = [];
-        let pos = skipSpace(source, start + 1);
-        while (source[pos] !== "}") {
-          const keyEnd = valueEnd(source, pos);
-          const key = JSON.parse(source.slice(pos, keyEnd));
-          pos = skipSpace(source, keyEnd);
-          if (source[pos++] !== ":") throw new Error("Invalid JSON object.");
-          const valueStart = skipSpace(source, pos);
-          const end = valueEnd(source, valueStart);
-          members.push({ key, start: valueStart, end });
-          pos = skipSpace(source, end);
-          if (source[pos] === ",") pos = skipSpace(source, pos + 1);
-        }
-        return members;
-      }
-
       function documentRanges(source, key, limit) {
         const parsed = JSON.parse(source);
         const start = skipSpace(source, 0);
@@ -392,23 +357,6 @@
           ids.add(folder.id);
         }
         return result;
-      }
-
-      function patchObject(source, range, changes) {
-        const members = objectMembers(source, range.start);
-        const edits = [];
-        const additions = [];
-        for (const [key, value] of Object.entries(changes)) {
-          const member = members.filter(item => item.key === key).pop();
-          if (member) edits.push({ start: member.start, end: member.end, text: JSON.stringify(value) });
-          else additions.push(`${JSON.stringify(key)}:${JSON.stringify(value)}`);
-        }
-        if (additions.length)
-          edits.push({ start: range.end - 1, end: range.end - 1, text: `${members.length ? "," : ""}${additions.join(",")}` });
-        edits.sort((a, b) => b.start - a.start);
-        for (const edit of edits)
-          source = source.slice(0, edit.start) + edit.text + source.slice(edit.end);
-        return source;
       }
 
       function selectFolder() {
@@ -589,6 +537,13 @@
         const changes = {};
         for (const [key, value] of Object.entries(fields))
           if (value !== initial[key]) changes[key] = value;
+        const aliases = entityAliasKeys[fields.type] || [];
+        const canonicalSelected = Object.hasOwn(changes, "entity_id") ||
+          Object.hasOwn(tile, "entity_id");
+        if (canonicalSelected) {
+          for (const alias of aliases)
+            if (Object.hasOwn(tile, alias)) changes[alias] = undefined;
+        }
         if (fields.type === 9 && ("clock_show_time" in changes || "clock_show_date" in changes)) {
           changes.clock_show_time = fields.clock_show_time;
           changes.clock_show_date = fields.clock_show_date;
@@ -612,10 +567,8 @@
         byId("tile-gallery-sd-fields").hidden = gallerySource === "1" || gallerySource === "2";
         byId("tile-gallery-media-fields").hidden = gallerySource !== "2";
         byId("tile-gallery-ha-hint").hidden = gallerySource !== "1" && gallerySource !== "2";
-        byId("tile-entity-fields").hidden = type === "18" || type === "5" || type === "17" || !Object.hasOwn(entityKeys, type) || (type === "22" && gallerySource !== "1");
-        showCameraPicker(type === "18");
-        showSwitchPicker(type === "5");
-        showClimatePicker(type === "17");
+        byId("tile-entity-fields").hidden = true;
+        showEntityPickers(type);
         byId("tile-entity").placeholder = type === "22"
           ? "image.family or camera.front_door" : "sensor.temperature, light.living_room or climate.room";
         byId("tile-sensor-fields").hidden = type !== "1";
@@ -923,6 +876,8 @@
             throw new Error("Scene tiles require a scene or script entity.");
           if (fields.type === 17 && !/^climate\./.test(fields.entity_id))
             throw new Error("Climate tiles require a climate entity.");
+          if (fields.type === 14 && !/^sensor\./.test(fields.entity_id))
+            throw new Error("Energy tiles require a sensor entity.");
           const domain = { 12: "weather", 15: "media_player", 18: "camera", 21: "light" }[fields.type];
           if (!unchangedExtra && domain && !fields.entity_id.startsWith(`${domain}.`))
             throw new Error(`This tile requires a ${domain} entity.`);

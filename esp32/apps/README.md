@@ -441,6 +441,10 @@ its numeric label in one service request, using parent-relative positions.
 Missing/ambiguous objects, invalid values and staged frames are rejected
 before any visual mutation. No control or touch target is replaced during
 a preview, and the update itself does not send a Home Assistant command.
+`LvglScene::feedback` (opcode 31) registers a parent-relative action rectangle,
+passive rectangle, slider or arc in the current group. The service highlights
+the smallest registered target immediately on press; a dragged knob's highlight
+follows in-place previews. These markers do not receive clicks or send commands.
 Only the active subscribed scene receives the stream; stationary samples
 and hover are omitted. Subscribing during a held touch waits for the next
 press. A held gesture is not transferred across focus changes or subscription
@@ -664,22 +668,28 @@ The 512 KiB file limit includes both trailers. Older firmware ignores this
 trailer and continues using its defaults. The runner rechecks the file and
 reservation before execution, rejecting replacement with different metadata.
 
-`rust\build.ps1` uses conservative profiles for the small stack-buffer clients:
+`rust\build.ps1` assigns these profiles to its EApps:
 
 | EApp | Heap KiB | Main stack KiB | Reservation saved versus 512/64 |
 | --- | ---: | ---: | ---: |
-| Rust counter | 64 | 64 | 448 KiB |
-| Framebuffer timings | 64 | 64 | 448 KiB |
-| HATi Dart, including `hatidart-lvgl.eapp` | 128 | 64 | 384 KiB |
+| Rust counter | 32 | 32 | 512 KiB |
+| Framebuffer timings | 32 | 32 | 512 KiB |
+| HATi Dart, including `hatidart-lvgl.eapp` | 32 | 32 | 512 KiB |
+| HATi Admin | 256 | 32 | 288 KiB |
+| HATi Services | 256 | 32 | 288 KiB |
+| HATi Panel | 256 | 64 | 256 KiB |
+| Other workspace EApps | 64 | 32 | 480 KiB |
 
-The current packages are about 4, 10 and 12 KiB respectively. Their existing
-host interaction tests exercise these clients without an app-heap allocator.
-Launch validation temporarily buffers the child package in kernel-owned memory,
-not the launching app's heap. The child loader still needs its own heap space
-to buffer the package at startup. Complex
-HATi clients and the shared LVGL service retain 512/64; no physical stack
-reservation is reduced based on host measurements. Device peak measurements
-are still required before reducing those budgets further.
+The optional shared LVGL service retains the runner defaults unless packaged
+separately. These reduced workspace profiles require device validation;
+insufficient runtime heap or stack can still prevent an app from working.
+Admin PIN entry has been exercised at 256/32 KiB, but this is not a guarantee
+that all Admin workloads fit. Panel startup has been exercised at 256/64 KiB;
+other Panel workloads still require validation.
+Launch validation buffers the package in kernel-owned memory, not the
+launching app's heap. During loading, a separately allocated process-owned
+buffer holds the package and is released after loading or process termination.
+The executable has its own separate PSRAM allocation.
 
 Task Manager retains used/reserved memory in each row. Select an app to see
 arena peak, attributed RAM, stack peak/reservation, nominal heap/main-stack
@@ -1070,6 +1080,8 @@ only when HATi Admin starts. Use only on a trusted network: stalled TLS I/O,
 shutdown, request framing and actual device behavior remain unverified. A
 stuck transport may prevent restarting the listener until it exits. This is
 not production-ready; the separately installed HATi Admin app owns its listener.
+The listener's lifecycle worker uses a PSRAM stack to conserve internal RAM;
+the WebSocket internal-memory safety reserve remains unchanged.
 
 For LCD-X physical FULL-mode LVGL and the HTTPS opt-in together:
 
@@ -1246,15 +1258,15 @@ Initial load, folder navigation, window redraw requests, return from Gallery
 fullscreen and closing Settings still reconstruct the full folder. Firmware
 without partial-redraw support logs the limitation and uses full redraws.
 
-A folder navigation request immediately invalidates old button IDs, hides old
-entity state and blanks the screen before folder access checks or document
-loading. Pending paints are discarded and all new visible tiles start dirty.
+A folder navigation request immediately invalidates old button IDs and replaces
+the old folder with the "HATi Panel / Loading..." screen before folder access
+checks or document loading. Pending paints are discarded and all new visible tiles start dirty.
 Old subscription messages are still acknowledged to preserve inbox ordering,
 but cannot update the display. Subscriptions are retired asynchronously and
 fresh subscriptions requested, including for entities shared by both folders;
 retirement need not wait for an old subscription's initial state.
-The new folder is then painted one dirty tile per event-loop turn, without
-waiting for all Home Assistant states. Tiles awaiting state show placeholders.
+The new folder is staged without waiting for Home Assistant states and displayed
+all at once. Tiles awaiting state show placeholders.
 Fresh updates coalesce to the latest state, and a tile's dirty flag is cleared
 only after its paint transaction succeeds. A rotating cursor prevents a busy
 tile from starving the remaining tiles. Each turn checks input before further
@@ -1326,6 +1338,10 @@ after replacing the service binaries: merely reopening Panel can reuse an old
 LVGL service still held by another client, causing new control requests to return
 `-33` even though the updated file is installed.
 
+Actionable tiles and controls show held-touch feedback. Media and climate knobs,
+their control areas and buttons take priority over the surrounding tile;
+read-only tiles do not receive a highlight.
+
 Media shows track metadata and volume, retaining its layout when
 unavailable. Its volume slider follows held pointer moves, updating the fill,
 knob and percentage together. Release sends one `media_player.volume_set`
@@ -1379,12 +1395,12 @@ memory, brightness, screen timeout, Autostart and Return to OS controls, and a
 two-step reboot with a red confirmation button. On the standard 640x360 desktop,
 the settings page uses a compact layout with brightness and timeout controls side
 by side; all buttons remain visible.
-At startup, HATi Panel displays a loading splash while it reads the root grid and
-prepares the panel. It then replaces the splash with the panel background and
-reveals one completed LVGL tile group per drawing turn, rather than staging
-one full-screen frame. Tile controls remain inactive until all initial tiles
-and the status group are ready. Later live updates retain their existing
-incremental behavior. Missing or invalid root
+At startup and during folder navigation, HATi Panel displays a loading splash
+while it reads the grid and stages the panel. It then presents the completed
+folder at once, without waiting for Home Assistant state. Navigation and other
+controls work once the folder is visible. Live status and preview polling
+resume after this initial painting.
+Later live updates retain their existing incremental behavior. Missing or invalid root
 grids still display their existing error status.
 If the shared LVGL service cannot initialize the panel at startup, HATi Panel logs
 the error and exits instead of waiting on an error screen.

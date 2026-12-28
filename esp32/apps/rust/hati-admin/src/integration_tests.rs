@@ -38,6 +38,7 @@ struct Reply {
     status: u32,
     length: usize,
     body: Vec<u8>,
+    headers: Vec<u8>,
 }
 
 const TRACE_ACCEPT: u8 = 254;
@@ -123,14 +124,15 @@ unsafe extern "C" fn read(handle: u32, id: u32, offset: u32, out: *mut u8, cap: 
     state.reads.push((id, offset as u32, count));
     count as i32
 }
-unsafe extern "C" fn begin(handle: u32, id: u32, status: u32, _: *const u8, _: u32, len: u32) -> i32 {
+unsafe extern "C" fn begin(handle: u32, id: u32, status: u32, headers: *const u8, header_len: u32, len: u32) -> i32 {
     if handle != 9 {
         return -33;
     }
     if id == 2 {
         return -43;
     }
-    STATE.lock().unwrap().as_mut().unwrap().replies.push(Reply { status, length: len as usize, body: Vec::new() });
+    let headers = unsafe { core::slice::from_raw_parts(headers, header_len as usize) }.to_vec();
+    STATE.lock().unwrap().as_mut().unwrap().replies.push(Reply { status, length: len as usize, body: Vec::new(), headers });
     0
 }
 unsafe extern "C" fn write(handle: u32, _: u32, offset: u32, data: *const u8, len: u32) -> i32 {
@@ -353,6 +355,19 @@ fn actual_admin_loop_checks_pin_before_reading_large_body_and_updates_settings()
     let long_headers = [headers[0], headers[1], Header { name: "X-Extra", value: &extra }];
     let mut invalid_length = frame(&headers, body);
     invalid_length[8..12].copy_from_slice(&((http_wire::MAX_BODY + 1) as u32).to_le_bytes());
+    let screenshot = |headers: &[Header<'_>]| {
+        let mut frame = vec![0; 1024];
+        let size = http_wire::encode_request("GET", "/admin/screenshot", headers, &[], &mut frame).unwrap();
+        frame.truncate(size);
+        frame
+    };
+    let remote_step = |headers: &[Header<'_>]| {
+        let body = b"0123456789abcdef0123456789abcdef,1\nd10,20";
+        let mut frame = vec![0; 1024];
+        let size = http_wire::encode_request("PUT", "/admin/remote/step", headers, body, &mut frame).unwrap();
+        frame.truncate(size);
+        frame
+    };
     *STATE.lock().unwrap() = Some(State {
         frames: vec![
             frame(&[], &vec![b' '; 12_000]),
@@ -362,6 +377,11 @@ fn actual_admin_loop_checks_pin_before_reading_large_body_and_updates_settings()
             frame(&headers, body),
             vec![0; http_wire::REQUEST_PREFIX - 1],
             invalid_length,
+            screenshot(&[]),
+            screenshot(&headers),
+            remote_step(&[]),
+            remote_step(&headers),
+            remote_step(&headers[..1]),
         ],
         next: 0,
         reads: Vec::new(),
@@ -419,10 +439,15 @@ fn actual_admin_loop_checks_pin_before_reading_large_body_and_updates_settings()
             service_settings::SET_HOME_ASSISTANT,
             admin_security::VERIFY,
             service_settings::SET_HOME_ASSISTANT,
+            admin_security::VERIFY,
+            admin_security::VERIFY,
+            admin_security::VERIFY,
+            admin_security::VERIFY,
+            admin_security::VERIFY,
         ]
     );
-    assert_eq!(state.ids, [1, 2, 3, 4, 5, 6, 7]);
-    assert_eq!(state.accepted, [4, 5]);
+    assert_eq!(state.ids, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    assert_eq!(state.accepted, [4, 5, 11]);
     assert!(state.simulated_empty);
     for id in [4, 5] {
         let position = |step| state.trace.iter().position(|event| *event == (step, id)).unwrap();
@@ -457,7 +482,16 @@ fn actual_admin_loop_checks_pin_before_reading_large_body_and_updates_settings()
             .collect::<Vec<_>>(),
         [(0, http_wire::REQUEST_PREFIX)]
     );
-    assert_eq!(state.replies.iter().map(|reply| reply.status).collect::<Vec<_>>(), [401, 413, 200, 200, 400, 400]);
+    assert_eq!(state.replies.iter().map(|reply| reply.status).collect::<Vec<_>>(), [401, 413, 200, 200, 400, 400, 401, 204, 401, 200, 403]);
+    let denied_headers = http_wire::decode_response_headers(&state.replies[6].headers).unwrap();
+    assert!(!http_wire::is_screenshot_response("GET", "/admin/screenshot", 0, 401, 0, denied_headers));
+    let allowed_headers = http_wire::decode_response_headers(&state.replies[7].headers).unwrap();
+    assert!(http_wire::is_screenshot_response("GET", "/admin/screenshot", 0, 204, 0, allowed_headers));
+    let remote_body = b"0123456789abcdef0123456789abcdef,1\nd10,20";
+    assert!(!state.accepted.contains(&10) && !state.accepted.contains(&12));
+    let remote_headers = http_wire::decode_response_headers(&state.replies[9].headers).unwrap();
+    assert!(http_wire::is_remote_response("PUT", "/admin/remote/step", remote_body.len(), 200, remote_body.len(), remote_headers));
+    assert_eq!(state.replies[9].body, remote_body);
     assert!(!state.replies[3].body.windows(4).any(|bytes| bytes == b"0123"));
     assert!(!state.replies[3].body.windows(b"private-token".len()).any(|bytes| bytes == b"private-token"));
     assert_eq!(state.settings.0.lock().unwrap().as_deref(), Some(&br#"["https://ha.test","private-token"]"#[..]));

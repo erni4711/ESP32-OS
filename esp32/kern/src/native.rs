@@ -972,7 +972,7 @@ extern "C" fn clock_sleep_ms(ms: u32) -> i32 {
     0
 }
 
-fn read_image(path: &str) -> Result<Vec<u8>, i32> {
+fn image_file_size(path: &str) -> Result<usize, i32> {
     let mut info = [0u8; 40];
     let status = datei::info(path, &mut info);
     if status != datei::OK {
@@ -983,18 +983,70 @@ fn read_image(path: &str) -> Result<Vec<u8>, i32> {
         sys::debug_text(&format!("Native app {path}: invalid file size or directory"));
         return Err(INVALID_APP);
     }
+    Ok(size as usize)
+}
+
+fn read_image_bytes(path: &str, bytes: &mut [u8]) -> Result<(), i32> {
+    let (status, count) = datei::lesen(path, 0, bytes);
+    if status != datei::OK || count as usize != bytes.len() {
+        sys::debug_text(&format!("Native app {path}: incomplete read ({status}, {count}/{})", bytes.len()));
+        return Err(-(datei::FS_FEHLER as i32));
+    }
+    Ok(())
+}
+
+fn read_image(path: &str) -> Result<Vec<u8>, i32> {
+    let size = image_file_size(path)?;
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(size as usize).map_err(|_| {
+    bytes.try_reserve_exact(size).map_err(|_| {
         sys::debug_text("Native app: insufficient memory to read image");
         -30
     })?;
-    bytes.resize(size as usize, 0);
-    let (status, count) = datei::lesen(path, 0, &mut bytes);
-    if status != datei::OK || count as usize != bytes.len() {
-        sys::debug_text(&format!("Native app {path}: incomplete read ({status}, {count}/{size})"));
-        return Err(-(datei::FS_FEHLER as i32));
-    }
+    bytes.resize(size, 0);
+    read_image_bytes(path, &mut bytes)?;
     Ok(bytes)
+}
+
+#[cfg(any(test, all(target_os = "espidf", target_arch = "riscv32")))]
+struct RunnerImage {
+    owner: u32,
+    pointer: *mut u8,
+    size: usize,
+}
+
+#[cfg(any(test, all(target_os = "espidf", target_arch = "riscv32")))]
+impl RunnerImage {
+    fn read(path: &str) -> Result<Self, i32> {
+        let size = image_file_size(path)?;
+        let owner = prozess::eigene_pid().ok_or_else(|| {
+            sys::debug_text("Native app: image read requires a process");
+            INVALID_APP
+        })?;
+        let pointer = crate::native_image_buffer::allocate(owner, size);
+        if pointer.is_null() {
+            sys::debug_text("Native app: insufficient memory to read image");
+            return Err(-30);
+        }
+        let image = Self { owner, pointer, size };
+        // SAFETY: this process owns an exclusive allocation of exactly `size` bytes.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(image.pointer, image.size) };
+        read_image_bytes(path, bytes)?;
+        Ok(image)
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: the process owns the allocation until this value is dropped.
+        unsafe { core::slice::from_raw_parts(self.pointer, self.size) }
+    }
+}
+
+#[cfg(any(test, all(target_os = "espidf", target_arch = "riscv32")))]
+impl Drop for RunnerImage {
+    fn drop(&mut self) {
+        if !crate::native_image_buffer::release(self.owner, self.pointer) {
+            sys::debug_text("Native app: failed to release image buffer");
+        }
+    }
 }
 
 fn validate(bytes: &[u8], path: &str) -> Result<crate::native_image::MemoryRequirements, i32> {
@@ -1100,9 +1152,9 @@ fn programm() {
         let request = prozess::argumente();
         let (path, arguments) = request.split_once('\0').expect("native app request");
         let entry = prozess::geschuetzt(|| -> Result<usize, String> {
-            let bytes = read_image(path).map_err(|code| format!("read failed ({code})"))?;
-            let image = Image::parse(&bytes).map_err(|error| error.to_string())?;
-            let memory = crate::native_image::MemoryRequirements::parse(&bytes).map_err(|error| error.to_string())?;
+            let bytes = RunnerImage::read(path).map_err(|code| format!("read failed ({code})"))?;
+            let image = Image::parse(bytes.bytes()).map_err(|error| error.to_string())?;
+            let memory = crate::native_image::MemoryRequirements::parse(bytes.bytes()).map_err(|error| error.to_string())?;
             if prozess::eigene_speichervorgabe() != Some((memory.heap_kb(), memory.stack_kb())) {
                 return Err("EApp memory metadata changed after launch validation".into());
             }
@@ -2477,6 +2529,47 @@ unsafe extern "C" fn get_interface(id: u32, version: u32, output: *mut *const c_
 
 #[cfg(test)]
 mod tests {
+    fn read_large_runner_image() {
+        let owner = crate::prozess::eigene_pid().unwrap();
+        let image = super::RunnerImage::read("/runner-image-test/large.eapp").unwrap();
+        assert_eq!(image.bytes().len(), 384 * 1024);
+        assert!(image.bytes().iter().all(|&byte| byte == 0x5a));
+        assert_eq!(crate::native_image_buffer::bytes(owner), 384 * 1024);
+        assert!(!crate::prozess::ende_angefordert());
+        drop(image);
+        assert_eq!(crate::native_image_buffer::bytes(owner), 0);
+        assert!(super::RunnerImage::read("/runner-image-test/missing.eapp").is_err());
+        assert_eq!(crate::native_image_buffer::bytes(owner), 0);
+    }
+
+    #[test]
+    fn runner_reads_large_image_outside_small_process_arena() {
+        use std::time::{Duration, Instant};
+
+        static ENTRY: crate::ProgrammEintrag = crate::ProgrammEintrag {
+            name: "runner-image-test", heap_kb: 32, bild_kb: 0, stapel_kb: 32,
+            start: read_large_runner_image,
+        };
+        crate::init(&crate::PC, &[]);
+        let root = std::env::temp_dir().join(format!("esp32os-runner-image-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("large.eapp"), vec![0x5a; 384 * 1024]).unwrap();
+        crate::datei::einhaengen("/runner-image-test", &root);
+        let pid = crate::prozess::starte_mit_reservierung(
+            &ENTRY, "", crate::native_image::MemoryRequirements::new(32, 32).unwrap(),
+        ).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = loop {
+            crate::aufraeumen();
+            if let Some(result) = crate::ende_von(pid) { break result; }
+            assert!(Instant::now() < deadline, "runner image test did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        std::fs::remove_file(root.join("large.eapp")).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        assert_eq!(result, crate::Ende::Normal);
+    }
+
     #[test]
     fn native_error_messages_explain_failures_without_codes() {
         for (operation, code, expected) in [

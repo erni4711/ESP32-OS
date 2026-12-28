@@ -1,10 +1,11 @@
-//! Unauthenticated HTTP screenshots for trusted networks.
+//! Screenshot encoding and the optional framebuffer benchmark HTTP service.
 
 use esp_idf_svc::http::Method;
 use esp_idf_svc::http::server::{Configuration, EspHttpConnection, EspHttpServer, Request};
 use std::time::Duration;
 
 pub fn start() {
+    if !crate::display::COPY_BENCHMARK { return; }
     if let Err(error) = std::thread::Builder::new().name("screenshot_http".into()).stack_size(8192).spawn(service_loop)
     {
         log::error!("Screenshot HTTP: could not start service thread: {error}");
@@ -31,20 +32,16 @@ fn serve(ip: [u8; 4]) -> Result<(), String> {
         ctrl_port: 32769,
         max_sessions: 1,
         max_open_sockets: 2,
-        max_uri_handlers: if crate::display::COPY_BENCHMARK { 3 } else { 2 },
+        max_uri_handlers: 1,
         stack_size: 16 * 1024,
         task_caps: esp_idf_svc::sys::MALLOC_CAP_SPIRAM | esp_idf_svc::sys::MALLOC_CAP_8BIT,
         session_timeout: Duration::from_secs(30),
         ..Default::default()
     };
     let mut server = EspHttpServer::new(&configuration).map_err(|error| error.to_string())?;
-    server.fn_handler("/screenshot", Method::Get, screenshot).map_err(|error| error.to_string())?;
-    server.fn_handler("/screenshot.png", Method::Get, screenshot).map_err(|error| error.to_string())?;
-    if crate::display::COPY_BENCHMARK {
-        server.fn_handler("/framebuffer-copy-benchmark", Method::Get, copy_benchmark)
-            .map_err(|error| error.to_string())?;
-    }
-    log::warn!("Screenshot HTTP: unauthenticated screenshots enabled on port 80");
+    server.fn_handler("/framebuffer-copy-benchmark", Method::Get, copy_benchmark)
+        .map_err(|error| error.to_string())?;
+    log::warn!("Framebuffer benchmark HTTP enabled on port 80");
     loop {
         std::thread::sleep(Duration::from_secs(2));
         let state = kern::wlan::zustand();
@@ -75,7 +72,7 @@ fn copy_benchmark(request: Request<&mut EspHttpConnection<'_>>) -> Result<(), St
     Ok(())
 }
 
-fn screenshot(request: Request<&mut EspHttpConnection<'_>>) -> Result<(), String> {
+pub(crate) fn screenshot(request: Request<&mut EspHttpConnection<'_>>) -> Result<(), String> {
     let image = match desktop::bildschirmfoto::netz_aufnahme() {
         Ok(image) => image,
         Err(error) => return unavailable(request, &error),

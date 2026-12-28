@@ -699,6 +699,12 @@ fn serve_attached(
                 }
                 _ => INVALID,
             },
+            Request::SceneFeedback { kind, x, y, width, height } => match index.and_then(|i| sessions.items[i].as_ref()) {
+                Some(Session { ui: Ui::Scene(_), screen, frame, .. }) =>
+                    frame.as_ref().unwrap_or(screen).scene_feedback(kind, x, y, width, height)
+                        .err().map_or(0, |error| error.0),
+                _ => INVALID,
+            },
             Request::SceneControlPreview(preview) => match index.and_then(|i| sessions.items[i].as_ref()) {
                 Some(Session { ui: Ui::Scene(_), screen, frame: None, .. }) => {
                     screen.scene_control_preview(esp32os_lvgl::ControlPreview {
@@ -802,8 +808,13 @@ fn serve_attached(
                 _ => INVALID,
             },
             Request::Close if index.is_some() => {
-                if reply_status(ipc, message.peer, message.request_id, 0).is_err() {
+                app.log("LVGL service [DIAG-CLOSE]: request received")?;
+                let reply = reply_status(ipc, message.peer, message.request_id, 0);
+                if reply.is_err() {
+                    app.log("LVGL service [DIAG-CLOSE]: reply failed")?;
                     app.log("LVGL service: unable to acknowledge client close")?;
+                } else {
+                    app.log("LVGL service [DIAG-CLOSE]: reply sent")?;
                 }
                 sessions.remove(ipc, index.ok_or(Error::INVALID)?, false)?;
                 pointer_down = false;

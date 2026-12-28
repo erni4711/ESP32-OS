@@ -18,6 +18,9 @@ enum Source {
     Cameras,
     Switches,
     Climates,
+    Sensors,
+    MediaPlayers,
+    OtherEntities,
 }
 
 struct Session {
@@ -176,7 +179,7 @@ mod tests {
                     &[]
                 }
                 gallery::CATALOG_BROWSE_START => &1u32.to_le_bytes(),
-                gallery::CATALOG_CAMERA_START | gallery::CATALOG_SWITCH_START | gallery::CATALOG_CLIMATE_START => {
+                gallery::CATALOG_CAMERA_START | gallery::CATALOG_SWITCH_START | gallery::CATALOG_CLIMATE_START | gallery::CATALOG_SENSOR_START | gallery::CATALOG_MEDIA_PLAYER_START => {
                     self.camera_mode = true;
                     &1u32.to_le_bytes()
                 }
@@ -296,6 +299,49 @@ mod tests {
                 assert_eq!(body["names"], json!(["Office"]));
             }
             assert!(service.calls.contains(&gallery::CATALOG_CLIMATE_START));
+            assert!(!service.acquired);
+        }
+    }
+
+    #[test]
+    fn media_player_discovery_validates_domains_and_releases_the_lease() {
+        for (title, status) in [
+            (&b"media_player.lounge"[..], 200),
+            (&b"sensor.room"[..], 503),
+        ] {
+            let mut browser = Browser::default();
+            let mut service = Service { camera_count: 1, camera_title: Some(title), ..Service::default() };
+            assert_eq!(request(&mut browser, &mut service, br#"{"source":"media_players","action":"start"}"#).status, 200);
+            let response = request(&mut browser, &mut service, br#"{"source":"media_players","action":"status","token":1}"#);
+            assert_eq!(response.status, status);
+            if status == 200 {
+                let body: Value = serde_json::from_slice(response.body.bytes()).unwrap();
+                assert_eq!(body["entities"][0], "media_player.lounge");
+                assert_eq!(body["names"][0], "Friendly name");
+            }
+            assert!(service.calls.contains(&gallery::CATALOG_MEDIA_PLAYER_START));
+            assert!(!service.acquired);
+        }
+    }
+
+    #[test]
+    fn sensor_discovery_validates_domains_and_releases_the_lease() {
+        for (title, status) in [
+            (&b"sensor.room"[..], 200),
+            (&b"binary_sensor.door"[..], 200),
+            (&b"light.room"[..], 503),
+        ] {
+            let mut browser = Browser::default();
+            let mut service = Service { camera_count: 1, camera_title: Some(title), ..Service::default() };
+            assert_eq!(request(&mut browser, &mut service, br#"{"source":"sensors","action":"start"}"#).status, 200);
+            let response = request(&mut browser, &mut service, br#"{"source":"sensors","action":"status","token":1}"#);
+            assert_eq!(response.status, status);
+            if status == 200 {
+                let body: Value = serde_json::from_slice(response.body.bytes()).unwrap();
+                assert_eq!(body["entities"][0], core::str::from_utf8(title).unwrap());
+                assert_eq!(body["names"][0], "Friendly name");
+            }
+            assert!(service.calls.contains(&gallery::CATALOG_SENSOR_START));
             assert!(!service.acquired);
         }
     }
@@ -579,6 +625,9 @@ impl Browser {
             Some("cameras") => self.media(transport, now, &input, Source::Cameras),
             Some("switches") => self.media(transport, now, &input, Source::Switches),
             Some("climates") => self.media(transport, now, &input, Source::Climates),
+            Some("sensors") => self.media(transport, now, &input, Source::Sensors),
+            Some("media_players") => self.media(transport, now, &input, Source::MediaPlayers),
+            Some("entities") => self.media(transport, now, &input, Source::OtherEntities),
             _ => error(400, br#"{"error":"Invalid gallery source"}"#),
         }
     }
@@ -644,6 +693,9 @@ impl Browser {
                 Source::Cameras => client.start_cameras(status.epoch),
                 Source::Switches => client.start_switches(status.epoch),
                 Source::Climates => client.start_climates(status.epoch),
+                Source::Sensors => client.start_sensors(status.epoch),
+                Source::MediaPlayers => client.start_media_players(status.epoch),
+                Source::OtherEntities => client.start_other_entities(status.epoch),
                 Source::Media => client.start_browser(status.epoch, "media-source://"),
             };
             session.catalog = match started {
@@ -664,6 +716,8 @@ impl Browser {
                         let limit = match source {
                             Source::Cameras => gallery::MAX_CAMERAS,
                             Source::Climates => gallery::MAX_CLIMATES,
+                            Source::Sensors => gallery::MAX_SENSORS,
+                            Source::MediaPlayers => gallery::MAX_MEDIA_PLAYERS,
                             _ => gallery::MAX_SWITCHES,
                         };
                         if count > limit {
@@ -684,6 +738,18 @@ impl Browser {
                                 }
                                 Source::Climates => {
                                     hati_core::ha::valid_entity_id(entity) && entity.starts_with("climate.")
+                                }
+                                Source::Sensors => {
+                                    hati_core::ha::valid_entity_id(entity)
+                                        && (entity.starts_with("sensor.") || entity.starts_with("binary_sensor."))
+                                }
+                                Source::MediaPlayers => {
+                                    hati_core::ha::valid_entity_id(entity) && entity.starts_with("media_player.")
+                                }
+                                Source::OtherEntities => {
+                                    hati_core::ha::valid_entity_id(entity)
+                                        && ["scene.", "script.", "weather.", "cover.", "image.", "camera."]
+                                            .iter().any(|prefix| entity.starts_with(prefix))
                                 }
                                 Source::Media => false,
                             };

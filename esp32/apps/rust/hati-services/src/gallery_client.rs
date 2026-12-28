@@ -129,6 +129,18 @@ impl<'a> Gallery<'a> {
         self.start_entities(peer, Catalog::climates)
     }
 
+    pub fn start_sensors(&mut self, peer: u32) -> Result<u32, i32> {
+        self.start_entities(peer, Catalog::sensors)
+    }
+
+    pub fn start_media_players(&mut self, peer: u32) -> Result<u32, i32> {
+        self.start_entities(peer, Catalog::media_players)
+    }
+
+    pub fn start_other_entities(&mut self, peer: u32) -> Result<u32, i32> {
+        self.start_entities(peer, Catalog::other_entities)
+    }
+
     fn start_entities(&mut self, peer: u32, create: fn() -> Result<Catalog, Error>) -> Result<u32, i32> {
         if peer == 0 || self.owner() != Some(peer) {
             return Err(Error::NO_PEER.0);

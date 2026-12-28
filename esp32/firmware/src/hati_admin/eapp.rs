@@ -4,7 +4,7 @@ use esp_idf_svc::handle::RawHandle;
 use esp32os_http_wire::{
     FramingError, Header, decode_response_headers, encode_request_head, encoded_request_len, request_body_length,
 };
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 static LIFECYCLE: kern::native_https::TransportLifecycle = kern::native_https::TransportLifecycle::new();
 
@@ -27,7 +27,35 @@ fn start(listener: u32, encoded_names: &[u8]) -> Result<(), i32> {
         name.push_str(header.name);
         owned.push(name);
     }
-    LIFECYCLE.start(listener, move |ready, stop| worker(listener, Arc::new(owned), ready, stop))
+    use esp_idf_svc::sys;
+    let mut previous = unsafe { sys::esp_pthread_get_default_config() };
+    let status = unsafe { sys::esp_pthread_get_cfg(&mut previous) };
+    if status == sys::ESP_ERR_NOT_FOUND as i32 {
+        previous = unsafe { sys::esp_pthread_get_default_config() };
+    } else if status != sys::ESP_OK {
+        log::error!("eapp HTTPS: cannot read pthread configuration ({status})");
+        return Err(-9);
+    }
+    let mut config = previous;
+    config.inherit_cfg = false;
+    config.stack_alloc_caps = sys::MALLOC_CAP_SPIRAM | sys::MALLOC_CAP_8BIT;
+    let status = unsafe { sys::esp_pthread_set_cfg(&config) };
+    if status != sys::ESP_OK {
+        log::error!("eapp HTTPS: cannot configure PSRAM thread stack ({status})");
+        return Err(-30);
+    }
+    let result = LIFECYCLE.start(listener, move |ready, stop| worker(listener, Arc::new(owned), ready, stop));
+    let status = unsafe { sys::esp_pthread_set_cfg(&previous) };
+    if status != sys::ESP_OK {
+        log::error!("eapp HTTPS: cannot restore pthread configuration ({status})");
+        if result.is_ok() {
+            if let Err(error) = LIFECYCLE.stop(listener) {
+                log::error!("eapp HTTPS: cannot stop listener after configuration failure ({error})");
+            }
+        }
+        return Err(-9);
+    }
+    result
 }
 
 fn stop(listener: u32) -> Result<(), i32> {
@@ -43,7 +71,8 @@ fn worker(
         return;
     }
     let mut ip = state.ip;
-    let mut server = match create_server(ip, listener, &names) {
+    let remote = Arc::new(Mutex::new(desktop::fern_admin::AdminRemote::default()));
+    let mut server = match create_server(ip, listener, &names, &remote) {
         Ok(server) => server,
         Err(error) => {
             log::error!("eapp HTTPS: listener start failed: {error}");
@@ -57,9 +86,11 @@ fn worker(
             Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
+        remote.lock().expect("Admin remote lock").expire();
         let state = kern::wlan::zustand();
         if state.verbunden && state.ip == ip { continue; }
         drop(server);
+        *remote.lock().expect("Admin remote lock") = desktop::fern_admin::AdminRemote::default();
         loop {
             match stop.recv_timeout(Duration::from_secs(2)) {
                 Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -67,7 +98,7 @@ fn worker(
             }
             let state = kern::wlan::zustand();
             if !state.verbunden || state.ip == [0; 4] { continue; }
-            match create_server(state.ip, listener, &names) {
+            match create_server(state.ip, listener, &names, &remote) {
                 Ok(restarted) => {
                     server = restarted;
                     ip = state.ip;
@@ -79,7 +110,10 @@ fn worker(
     }
 }
 
-fn create_server(ip: [u8; 4], listener: u32, names: &Arc<Vec<String>>) -> Result<EspHttpServer<'static>, String> {
+fn create_server(
+    ip: [u8; 4], listener: u32, names: &Arc<Vec<String>>,
+    remote: &Arc<Mutex<desktop::fern_admin::AdminRemote>>,
+) -> Result<EspHttpServer<'static>, String> {
     let identity = super::load_or_create_identity(ip)?;
     let config = Configuration {
         https_port: 443,
@@ -99,7 +133,8 @@ fn create_server(ip: [u8; 4], listener: u32, names: &Arc<Vec<String>>) -> Result
         (Method::Delete, "DELETE"), (Method::Patch, "PATCH"),
     ] {
         let names = Arc::clone(names);
-        server.fn_handler("/*", method, move |request| handle_request(request, listener, name, &names))
+        let remote = Arc::clone(remote);
+        server.fn_handler("/*", method, move |request| handle_request(request, listener, name, &names, &remote))
             .map_err(|error: EspError| error.to_string())?;
     }
     Ok(server)
@@ -170,6 +205,7 @@ fn header_present(raw: *mut esp_idf_svc::sys::httpd_req_t, name: &core::ffi::CSt
 
 fn handle_request(
     mut request: Request<&mut EspHttpConnection<'_>>, listener: u32, method: &str, names: &[String],
+    remote: &Mutex<desktop::fern_admin::AdminRemote>,
 ) -> Result<(), String> {
     let raw = request.connection().handle();
     if raw.is_null() { return Err("HTTPS request is unavailable".into()); }
@@ -264,6 +300,16 @@ fn handle_request(
         Ok(decoded) => decoded,
         Err(_) => return super::respond(request, 500, "text/plain", b"Invalid response headers"),
     };
+    if esp32os_http_wire::is_screenshot_response(
+        method, request.uri(), length, response.status, response.body.len(), decoded,
+    ) {
+        return crate::screenshot_http::screenshot(request);
+    }
+    if received == length && esp32os_http_wire::is_remote_response(
+        method, request.uri(), length, response.status, response.body.len(), decoded,
+    ) {
+        return handle_remote(request, &response.body, remote);
+    }
     let mut outgoing = Vec::new();
     if outgoing.try_reserve_exact(decoded.clone().count() + usize::from(received < length)).is_err() {
         return super::respond(request, 503, "text/plain", b"Response header allocation failed");
@@ -281,4 +327,36 @@ fn handle_request(
         offset += count;
     }
     Ok(())
+}
+
+fn handle_remote(
+    request: Request<&mut EspHttpConnection<'_>>, body: &[u8],
+    remote: &Mutex<desktop::fern_admin::AdminRemote>,
+) -> Result<(), String> {
+    use desktop::fern_admin::Error;
+    let mut remote = remote.lock().expect("Admin remote lock");
+    let result = match request.uri() {
+        "/admin/remote/start" if body.is_empty() => {
+            let mut random = [0u8; 16];
+            unsafe { esp_idf_svc::sys::esp_fill_random(random.as_mut_ptr().cast(), random.len()); }
+            let id = super::hex(&random);
+            remote.start(id.clone()).map(|(width, height)| {
+                ("application/json", format!("{{\"id\":\"{id}\",\"width\":{width},\"height\":{height}}}").into_bytes())
+            })
+        }
+        "/admin/remote/step" => remote.step(body).map(|data| ("application/octet-stream", data.to_vec())),
+        "/admin/remote/close" => std::str::from_utf8(body).map_err(|_| Error::Invalid)
+            .and_then(|id| remote.close(id)).map(|()| ("application/json", b"{}".to_vec())),
+        _ => Err(Error::Invalid),
+    };
+    drop(remote);
+    match result {
+        Ok((content_type, data)) => super::respond(request, 200, content_type, &data),
+        Err(Error::Invalid) => super::respond(request, 400, "text/plain", b"Invalid remote request"),
+        Err(Error::Ended | Error::OutOfOrder) => super::respond(request, 409, "text/plain", b"Remote session ended or was replaced"),
+        Err(Error::Capture(error)) => {
+            log::error!("Admin remote screen capture failed: {error}");
+            super::respond(request, 503, "text/plain", b"Remote screen capture failed")
+        }
+    }
 }

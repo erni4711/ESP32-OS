@@ -21,6 +21,9 @@
     .tabs button[aria-selected="true"] { background: #315d82; box-shadow: inset 0 -3px #8bd1f2; }
     .editor-layout { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(18rem, 1fr); gap: 1.25rem; align-items: start; }
     .tile-panel { min-width: 0; }
+    .tile-actions { display: flex; gap: .35rem; }
+    .tile-actions button { padding: .5rem; }
+    .tile-actions svg { display: block; width: 1.25rem; height: 1.25rem; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
     @media (max-width: 760px) { .editor-layout { grid-template-columns: 1fr; } }
     .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .5rem; }
     .fields label { margin: 0; }
@@ -72,6 +75,9 @@
   </section>
 
   <main id="editor" hidden>
+    <p><a href="/admin/remote">Remote control</a></p>
+    <button id="capture-screenshot" type="button">Capture screenshot</button>
+    <img id="screenshot-preview" alt="Current panel screenshot" style="display:block;max-width:100%" hidden>
     <nav class="tabs" role="tablist" aria-label="Admin configuration">
       <button id="tab-tiles" type="button" role="tab" aria-controls="panel-tiles" aria-selected="true">Tiles</button>
       <button id="tab-folders" type="button" role="tab" aria-controls="panel-folders" aria-selected="false" tabindex="-1">Folders</button>
@@ -127,6 +133,11 @@
       <label for="tile-list">Tile</label>
       <select id="tile-list"></select>
       <button id="add-tile" type="button">Add tile</button>
+      <div class="tile-actions" role="group" aria-label="Tile actions">
+        <button id="copy-tile" type="button" aria-label="Copy tile" title="Copy tile" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg></button>
+        <button id="paste-tile" type="button" aria-label="Paste tile" title="Paste tile" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5H6a2 2 0 0 0-2 2v13h14v-3M15 5h3a2 2 0 0 1 2 2v2"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M10 14h10m-3-3 3 3-3 3"/></svg></button>
+        <button id="delete-tile" type="button" aria-label="Delete tile" title="Delete tile" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"/></svg></button>
+      </div>
       <div id="tile-editor" hidden>
         <label for="tile-type">Type
           <select id="tile-type">
@@ -203,6 +214,46 @@
           <select id="tile-camera"></select>
           <button id="refresh-cameras" type="button">Refresh cameras</button>
           <p id="camera-status" class="hint" role="status" aria-live="polite"></p>
+        </div>
+        <div id="tile-sensor-picker-fields" hidden>
+          <label for="tile-sensor">Home Assistant sensor</label>
+          <select id="tile-sensor"></select>
+          <button id="refresh-sensors" type="button">Refresh entities</button>
+          <p id="sensor-status" class="hint" role="status" aria-live="polite"></p>
+        </div>
+        <div id="tile-energy-fields" hidden>
+          <label for="tile-energy">Home Assistant energy sensor</label>
+          <select id="tile-energy"></select>
+          <button id="refresh-energy" type="button">Refresh entities</button>
+          <p id="energy-status" class="hint" role="status" aria-live="polite"></p>
+        </div>
+        <div id="tile-media-player-fields" hidden>
+          <label for="tile-media-player">Home Assistant media player</label>
+          <select id="tile-media-player"></select>
+          <button id="refresh-media_players" type="button">Refresh entities</button>
+          <p id="media-player-status" class="hint" role="status" aria-live="polite"></p>
+        </div>
+        <div id="tile-wled-fields" hidden>
+          <label for="tile-wled">Home Assistant WLED light</label>
+          <select id="tile-wled"></select>
+          <button id="refresh-wled" type="button">Refresh entities</button>
+          <p id="wled-status" class="hint" role="status" aria-live="polite"></p>
+        </div>
+        <div id="tile-scene-fields" hidden>
+          <label for="tile-scene">Home Assistant scene or script</label><select id="tile-scene"></select>
+          <button id="refresh-scene" type="button">Refresh entities</button><p id="scene-status" class="hint" role="status" aria-live="polite"></p>
+        </div>
+        <div id="tile-weather-fields" hidden>
+          <label for="tile-weather">Home Assistant weather</label><select id="tile-weather"></select>
+          <button id="refresh-weather" type="button">Refresh entities</button><p id="weather-status" class="hint" role="status" aria-live="polite"></p>
+        </div>
+        <div id="tile-cover-fields" hidden>
+          <label for="tile-cover">Home Assistant cover</label><select id="tile-cover"></select>
+          <button id="refresh-cover" type="button">Refresh entities</button><p id="cover-status" class="hint" role="status" aria-live="polite"></p>
+        </div>
+        <div id="tile-gallery-entity-fields" hidden>
+          <label for="tile-gallery-entity">Home Assistant image or camera</label><select id="tile-gallery-entity"></select>
+          <button id="refresh-gallery-entity" type="button">Refresh entities</button><p id="gallery-entity-status" class="hint" role="status" aria-live="polite"></p>
         </div>
         <div id="tile-entity-fields" hidden>
           <label for="tile-entity">Home Assistant entity ID</label>
@@ -291,6 +342,7 @@
   </main>
 
   <script src="hati_admin_camera.js"></script>
+  <script src="hati_admin_tiles.js"></script>
   <script src="hati_admin.js"></script>
 </body>
 </html>

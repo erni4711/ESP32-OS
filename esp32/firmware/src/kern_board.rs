@@ -177,8 +177,8 @@ fn fortsetzen(g: usize) {
     unsafe { sys::vTaskResume(g.handle) };
 }
 
-/// LCD-X keeps a 10 MiB pool; other boards retain the upstream minimum.
-const POOL_MIN: usize = if cfg!(feature = "waveshare-lcd-x") { 10 * 1024 * 1024 } else { 8 * 1024 * 1024 };
+/// Minimum pool size; LCD-X also uses this as its fixed pool size.
+const POOL_MIN: usize = 8 * 1024 * 1024;
 /// So viel grösster freier PSRAM-Block bleibt dem System, wenn ein Bereich
 /// am Pool vorbei aus dem System-Heap kommt.
 const RUECKFALL_RESERVE: usize = 2 * 1024 * 1024;
@@ -222,7 +222,7 @@ pub fn pool_anlegen(vorab: usize) {
     let block = unsafe { sys::heap_caps_get_largest_free_block(sys::MALLOC_CAP_SPIRAM) };
     let groesse = kern::bereichspool::groesse(block.saturating_add(vorab))
         .min(block);
-    // LCD-X reserviert genau 10 MiB; weitere Programmbereiche nutzen den System-Rueckfall.
+    // LCD-X reserviert genau 8 MiB; weitere Programmbereiche nutzen den System-Rueckfall.
     let groesse = if cfg!(feature = "waveshare-lcd-x") { groesse.min(POOL_MIN) } else { groesse };
     if groesse < POOL_MIN {
         log::warn!("Programm-Pool: PSRAM-Block nur {} KB – ohne Pool", block / 1024);

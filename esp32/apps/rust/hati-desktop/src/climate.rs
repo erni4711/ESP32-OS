@@ -418,7 +418,8 @@ impl Popup {
                 }
                 selected
             });
-        visual::climate_tile(surface, fonts, layout.rect, &Value::Null, selected.as_ref().or(state), None)
+        visual::climate_tile(surface, fonts, layout.rect, &Value::Null, selected.as_ref().or(state), None)?;
+        surface.feedback(hati_ipc::FEEDBACK_ARC, layout.arc())
     }
 
     fn draw_selectors(

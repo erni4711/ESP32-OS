@@ -37,6 +37,11 @@ const SCENE_LABEL_TEXT: u8 = 27;
 const SCENE_VALUE_CONTROL: u8 = 28;
 const SCENE_CONTROL_PREVIEW: u8 = 29;
 const SCENE_SIZE: u8 = 30;
+const SCENE_FEEDBACK: u8 = 31;
+pub const FEEDBACK_RECT: u8 = 0;
+pub const FEEDBACK_IGNORE: u8 = 1;
+pub const FEEDBACK_SLIDER: u8 = 2;
+pub const FEEDBACK_ARC: u8 = 3;
 pub const CONTROL_ARC: u8 = 0;
 pub const CONTROL_SLIDER: u8 = 1;
 pub const SCENE_ROOT: u8 = 255;
@@ -164,6 +169,7 @@ pub enum Request<'a> {
     ScenePointerEvents { enabled: bool },
     SceneLabelText { slot: u8, x: i16, y: i16, text: &'a str },
     SceneValueControl(ValueControl),
+    SceneFeedback { kind: u8, x: i16, y: i16, width: u16, height: u16 },
     SceneControlPreview(ControlPreview<'a>),
     SceneRect { x: i16, y: i16, width: u16, height: u16, radius: u16, color: u32 },
     SceneRectBatch(&'a [u8]),
@@ -282,6 +288,22 @@ pub fn encode_scene_value_control(output: &mut [u8], control: ValueControl) -> R
     output[10..14].copy_from_slice(&control.color.to_le_bytes());
     output[14..18].copy_from_slice(&control.track.to_le_bytes());
     output[18..20].copy_from_slice(&control.value.to_le_bytes());
+    Ok(output)
+}
+
+pub fn encode_scene_feedback(
+    output: &mut [u8], kind: u8, x: i16, y: i16, width: u16, height: u16,
+) -> Result<&[u8], WireError> {
+    if kind > FEEDBACK_ARC || width == 0 || height == 0 || width > 32767 || height > 32767 {
+        return Err(WireError::Invalid);
+    }
+    let output = output.get_mut(..10).ok_or(WireError::Invalid)?;
+    output[0] = SCENE_FEEDBACK;
+    output[1] = kind;
+    output[2..4].copy_from_slice(&x.to_le_bytes());
+    output[4..6].copy_from_slice(&y.to_le_bytes());
+    output[6..8].copy_from_slice(&width.to_le_bytes());
+    output[8..10].copy_from_slice(&height.to_le_bytes());
     Ok(output)
 }
 
@@ -609,6 +631,17 @@ pub fn decode_request(data: &[u8]) -> Result<Request<'_>, WireError> {
                 text: scene_text(body, 5)?,
             })
         }
+        SCENE_FEEDBACK if body.len() == 9 => {
+            let kind = body[0];
+            let x = i16::from_le_bytes([body[1], body[2]]);
+            let y = i16::from_le_bytes([body[3], body[4]]);
+            let width = u16::from_le_bytes([body[5], body[6]]);
+            let height = u16::from_le_bytes([body[7], body[8]]);
+            if kind > FEEDBACK_ARC || width == 0 || height == 0 || width > 32767 || height > 32767 {
+                return Err(WireError::Invalid);
+            }
+            Ok(Request::SceneFeedback { kind, x, y, width, height })
+        }
         SCENE_VALUE_CONTROL if body.len() == 19 => {
             let control = ValueControl {
                 kind: body[0],
@@ -909,6 +942,20 @@ pub fn decode_event(data: &[u8]) -> Result<ServiceEvent, WireError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feedback_regions_round_trip_and_reject_invalid_geometry() {
+        let mut bytes = [0; 10];
+        for kind in FEEDBACK_RECT..=FEEDBACK_ARC {
+            let frame = encode_scene_feedback(&mut bytes, kind, -3, 5, 200, 12).unwrap();
+            assert_eq!(decode_request(frame), Ok(Request::SceneFeedback {
+                kind, x: -3, y: 5, width: 200, height: 12,
+            }));
+            assert_eq!(decode_request(&frame[..9]), Err(WireError::Invalid));
+        }
+        assert_eq!(encode_scene_feedback(&mut bytes, 4, 0, 0, 1, 1), Err(WireError::Invalid));
+        assert_eq!(encode_scene_feedback(&mut bytes, 0, 0, 0, 0, 1), Err(WireError::Invalid));
+    }
 
     #[test]
     fn value_controls_and_atomic_previews_validate_geometry_and_payload() {

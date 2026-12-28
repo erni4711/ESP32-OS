@@ -73,6 +73,10 @@ unsafe extern "C" {
         context: *mut NativeContext, screen: *mut c_void, kind: u32,
         x: i32, y: i32, width: u32, height: u32, color: u32, track: u32, value: i32,
     ) -> i32;
+    fn esp32os_lvgl_scene_feedback(
+        context: *mut NativeContext, screen: *mut c_void, kind: u32,
+        x: i32, y: i32, width: u32, height: u32,
+    ) -> i32;
     fn esp32os_lvgl_scene_control_preview(
         context: *mut NativeContext, screen: *mut c_void, slot: u32,
         x: i32, y: i32, value: i32, label_x: i32, label_y: i32, text: *const u8, text_len: u32,
@@ -384,6 +388,13 @@ impl Screen<'_> {
                 i32::from(control.x), i32::from(control.y), u32::from(control.width), u32::from(control.height),
                 control.color, control.track, i32::from(control.value),
             )
+        })
+    }
+
+    pub fn scene_feedback(&self, kind: u8, x: i16, y: i16, width: u16, height: u16) -> Result<()> {
+        status(unsafe {
+            esp32os_lvgl_scene_feedback(self.context.as_ptr(), self.object.as_ptr(), u32::from(kind),
+                i32::from(x), i32::from(y), u32::from(width), u32::from(height))
         })
     }
 

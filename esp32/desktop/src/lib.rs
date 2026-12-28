@@ -12,6 +12,8 @@ pub mod dateimanager;
 pub mod einstellungen;
 pub mod ersteinrichtung;
 pub mod fern;
+#[cfg(feature = "hati")]
+pub mod fern_admin;
 pub mod ftp;
 /// Z79: Always-on mit Fotos von der SD-Karte
 pub mod filter;

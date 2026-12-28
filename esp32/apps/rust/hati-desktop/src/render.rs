@@ -76,6 +76,8 @@ pub struct Renderer {
     timings: Option<Timings>,
     lvgl_status_dirty: bool,
     lvgl_busy: bool,
+    lvgl_staging: bool,
+    lvgl_loading_needs_clear: bool,
     initial_panel_pending: bool,
 }
 
@@ -94,6 +96,8 @@ impl Renderer {
             timings: None,
             lvgl_status_dirty: false,
             lvgl_busy: false,
+            lvgl_staging: false,
+            lvgl_loading_needs_clear: false,
             initial_panel_pending: false,
         }
     }
@@ -111,6 +115,11 @@ impl Renderer {
 
     pub fn initial_panel_pending(&self) -> bool {
         self.initial_panel_pending
+    }
+
+    pub fn tile_visible(&self, generation: u32, index: usize) -> bool {
+        !self.full && !self.lvgl_staging && self.generation == Some(generation)
+            && self.versions.get(index).is_some_and(Option::is_some)
     }
 
     pub fn invalidate(&mut self) {
@@ -173,17 +182,13 @@ impl Renderer {
         self.invalidate();
         self.dirty = [true; MAX_TILES];
         self.versions = [None; MAX_TILES];
+        self.initial_panel_pending = true;
+        self.lvgl_loading_needs_clear = true;
         super::open_popup_scene(transport, app, "HATi Panel")?;
         let (peer, scene) = transport.events_mut().popup_scene.take().ok_or(Error::INVALID)?;
-        let result = scene.clear_released(transport).map_err(|error| error.cause);
+        let result = super::draw_loading_contents(transport, &scene, self.size);
         transport.events_mut().popup_scene = Some((peer, scene));
-        match result {
-            Err(Error::BUSY) => {
-                self.lvgl_busy = true;
-                Ok(())
-            }
-            other => other,
-        }
+        result
     }
 
     pub fn draw_lvgl(
@@ -212,6 +217,16 @@ impl Renderer {
                 && !self.lvgl_status_dirty
                 && !self.dirty.iter().any(|dirty| *dirty)
             {
+                if self.lvgl_staging {
+                    match scene.present_frame(transport) {
+                        Ok(()) => self.lvgl_staging = false,
+                        Err(error) if error.cause == Error::BUSY => {
+                            self.lvgl_busy = true;
+                            return Ok(());
+                        }
+                        Err(error) => return Err(error.cause),
+                    }
+                }
                 self.initial_panel_pending = false;
                 transport.events_mut().ui.retain(|event| !matches!(
                     event.kind, esp32os_app::EVENT_POINTER | esp32os_app::EVENT_BUTTON
@@ -219,6 +234,14 @@ impl Renderer {
             }
             Ok(())
         })();
+        if result.is_err() && self.lvgl_staging && !transport.events().close {
+            if let Err(cleanup) = scene.abort_frame(transport) {
+                transport.events_mut().popup_scene = Some((peer, scene));
+                app.log(&alloc::format!("HATi Panel: folder frame abort failed ({})", cleanup.cause.0))?;
+                return Err(cleanup.cause);
+            }
+            self.lvgl_staging = false;
+        }
         transport.events_mut().popup_scene = Some((peer, scene));
         result
     }
@@ -245,14 +268,36 @@ impl Renderer {
         }
         let tiles = grid.map(|grid| layout_tiles(grid, width as i32, height as i32)).unwrap_or_default();
         if full {
-            match scene.clear_released(transport) {
-                Ok(()) => {}
-                Err(error) if error.cause == Error::BUSY => {
-                    self.lvgl_busy = true;
-                    self.dirty[0] = true;
-                    return Ok(());
+            if self.lvgl_staging {
+                scene.abort_frame(transport).map_err(|error| error.cause)?;
+                self.lvgl_staging = false;
+            }
+            if self.initial_panel_pending {
+                if self.lvgl_loading_needs_clear {
+                    match scene.clear_released(transport) {
+                        Ok(()) => {}
+                        Err(error) if error.cause == Error::BUSY => {
+                            self.lvgl_busy = true;
+                            self.dirty[0] = true;
+                            return Ok(());
+                        }
+                        Err(error) => return Err(error.cause),
+                    }
+                    super::draw_loading_contents(transport, scene, self.size)?;
+                    self.lvgl_loading_needs_clear = false;
                 }
-                Err(error) => return Err(error.cause),
+                scene.begin_frame(transport).map_err(|error| error.cause)?;
+                self.lvgl_staging = true;
+            } else {
+                match scene.clear_released(transport) {
+                    Ok(()) => {}
+                    Err(error) if error.cause == Error::BUSY => {
+                        self.lvgl_busy = true;
+                        self.dirty[0] = true;
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error.cause),
+                }
             }
             scene
                 .rect(

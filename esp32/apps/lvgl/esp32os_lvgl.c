@@ -46,6 +46,8 @@ struct esp32os_lvgl {
     lv_obj_t *base_screen;
     lv_obj_t *press_overlay;
     lv_obj_t *pressed_control;
+    lv_obj_t *feedback_control;
+    bool feedback_knob;
     esp32os_lvgl_hati_font fonts[4];
     void *draw_buffer;
     void *lvgl_pool;
@@ -150,9 +152,14 @@ static void pressed_control_event(lv_event_t *event);
 static void clear_pressed_feedback(esp32os_lvgl *context)
 {
     lv_obj_t *control = context->pressed_control;
+    lv_obj_t *feedback = context->feedback_control;
     context->pressed_control = NULL;
+    context->feedback_control = NULL;
+    context->feedback_knob = false;
     if (control != NULL)
         lv_obj_remove_event_cb_with_user_data(control, pressed_control_event, context);
+    if (feedback != NULL && feedback != control)
+        lv_obj_remove_event_cb_with_user_data(feedback, pressed_control_event, context);
     if (context->press_overlay != NULL)
         lv_obj_add_flag(context->press_overlay, LV_OBJ_FLAG_HIDDEN);
 }
@@ -160,12 +167,91 @@ static void clear_pressed_feedback(esp32os_lvgl *context)
 static void pressed_control_event(lv_event_t *event)
 {
     esp32os_lvgl *context = lv_event_get_user_data(event);
-    if (lv_event_get_target(event) != context->pressed_control) return;
+    lv_obj_t *target = lv_event_get_target(event);
+    if (target != context->pressed_control && target != context->feedback_control) return;
     const lv_event_code_t code = lv_event_get_code(event);
-    if (code == LV_EVENT_DELETE || code == LV_EVENT_PRESS_LOST) {
-        if (code == LV_EVENT_DELETE) context->pressed_control = NULL;
+    if (code == LV_EVENT_DELETE || (code == LV_EVENT_PRESS_LOST && !context->feedback_knob)) {
+        if (code == LV_EVENT_DELETE) {
+            if (target == context->pressed_control) context->pressed_control = NULL;
+            if (target == context->feedback_control) context->feedback_control = NULL;
+        }
         clear_pressed_feedback(context);
     }
+}
+
+static lv_area_t feedback_knob_bounds(lv_obj_t *control)
+{
+    lv_area_t area;
+    lv_obj_get_coords(control, &area);
+    int32_t width = lv_area_get_width(&area), height = lv_area_get_height(&area);
+    if (lv_obj_check_type(control, &lv_slider_class)) {
+        int32_t x = area.x1 + (int32_t)((int64_t)(width - 1) * lv_slider_get_value(control) / 1000);
+        int32_t size = height + 8;
+        return (lv_area_t){x - size / 2, area.y1 - 4, x - size / 2 + size - 1, area.y2 + 4};
+    }
+    int32_t thickness = width / 10;
+    if (thickness < 2) thickness = 2;
+    int32_t radius = (width - thickness) / 2;
+    int32_t angle = 135 + 270 * lv_arc_get_value(control) / 1000;
+    int32_t x = area.x1 + width / 2 + (int32_t)((int64_t)lv_trigo_cos(angle) * radius / 32767);
+    int32_t y = area.y1 + height / 2 + (int32_t)((int64_t)lv_trigo_sin(angle) * radius / 32767);
+    int32_t size = thickness + 10;
+    return (lv_area_t){x - size / 2, y - size / 2, x - size / 2 + size - 1, y - size / 2 + size - 1};
+}
+
+static void show_feedback_bounds(esp32os_lvgl *context, lv_area_t bounds)
+{
+    lv_obj_set_pos(context->press_overlay, bounds.x1, bounds.y1);
+    lv_obj_set_size(context->press_overlay, lv_area_get_width(&bounds), lv_area_get_height(&bounds));
+}
+
+typedef struct {
+    lv_obj_t *object;
+    lv_area_t bounds;
+    uint64_t area;
+    bool knob;
+    bool ignore;
+    uint8_t priority;
+} feedback_match;
+
+static void find_feedback(lv_obj_t *parent, lv_point_t point, feedback_match *best)
+{
+    if (lv_obj_has_flag(parent, LV_OBJ_FLAG_HIDDEN)) return;
+    if (lv_obj_has_flag(parent, LV_OBJ_FLAG_USER_1)) {
+        uintptr_t kind = (uintptr_t)lv_obj_get_user_data(parent) - 1u;
+        lv_area_t bounds;
+        lv_obj_get_coords(parent, &bounds);
+        bool knob = false, hit = false;
+        if (kind >= 2u) {
+            lv_area_t kb = feedback_knob_bounds(parent);
+            knob = lv_obj_get_style_bg_opa(parent, LV_PART_KNOB) != LV_OPA_TRANSP &&
+                point.x >= kb.x1 && point.x <= kb.x2 && point.y >= kb.y1 && point.y <= kb.y2;
+            if (knob) bounds = kb;
+            else if (kind == 2u) {
+                bounds.x1 -= 10; bounds.x2 += 10;
+                bounds.y1 -= 10; bounds.y2 += 10;
+            } else {
+                int32_t dx = point.x - (bounds.x1 + lv_area_get_width(&bounds) / 2);
+                int32_t dy = point.y - (bounds.y1 + lv_area_get_height(&bounds) / 2);
+                int32_t radius = lv_area_get_width(&bounds) / 2;
+                int32_t band = radius / 4 > 12 ? radius / 4 : 12;
+                int64_t d = (int64_t)dx * dx + (int64_t)dy * dy;
+                hit = d >= (int64_t)(radius - band) * (radius - band)
+                    && d <= (int64_t)(radius + 8) * (radius + 8)
+                    && !(dy >= 0 && dy > (dx < 0 ? -dx : dx));
+            }
+        }
+        if (kind != 3u || knob)
+            hit = point.x >= bounds.x1 && point.x <= bounds.x2 && point.y >= bounds.y1 && point.y <= bounds.y2;
+        uint64_t size = (uint64_t)lv_area_get_width(&bounds) * lv_area_get_height(&bounds);
+        uint8_t priority = knob ? 2u : kind == 2u ? 1u : 0u;
+        if (hit && (priority > best->priority || (priority == best->priority && size <= best->area))) {
+            *best = (feedback_match){parent, bounds, size, knob, kind == 1u, priority};
+        }
+    }
+    uint32_t count = lv_obj_get_child_count(parent);
+    for (uint32_t i = 0; i < count; ++i)
+        find_feedback(lv_obj_get_child(parent, (int32_t)i), point, best);
 }
 
 static void press_overlay_deleted(lv_event_t *event)
@@ -184,16 +270,35 @@ static void pointer_feedback(lv_event_t *event)
     } else if (code == LV_EVENT_PRESSED) {
         clear_pressed_feedback(context);
         lv_obj_t *control = lv_event_get_param(event);
-        if (control == NULL || lv_obj_get_parent(control) == NULL || context->press_overlay == NULL) return;
+        if (control == NULL || context->press_overlay == NULL) return;
+        lv_point_t point;
+        lv_indev_get_point(context->pointer, &point);
+        lv_obj_t *parent = lv_obj_get_parent(control);
+        lv_area_t control_bounds;
+        lv_obj_get_coords(control, &control_bounds);
+        feedback_match match = {.area = parent == NULL ? UINT64_MAX :
+            (uint64_t)lv_area_get_width(&control_bounds) * lv_area_get_height(&control_bounds)};
+        find_feedback(parent == NULL ? control : parent, point, &match);
+        if (match.ignore) return;
+        if (match.object == NULL && parent == NULL) return;
         lv_area_t bounds;
-        lv_obj_get_coords(control, &bounds);
+        if (match.object != NULL) bounds = match.bounds;
+        else bounds = control_bounds;
         if (lv_obj_add_event_cb(control, pressed_control_event, LV_EVENT_ALL, context) == NULL) {
             context->input_error = ESP32OS_LVGL_NO_MEMORY;
             return;
         }
         context->pressed_control = control;
-        lv_obj_set_pos(context->press_overlay, bounds.x1, bounds.y1);
-        lv_obj_set_size(context->press_overlay, lv_area_get_width(&bounds), lv_area_get_height(&bounds));
+        if (match.object != NULL && match.object != control) {
+            if (lv_obj_add_event_cb(match.object, pressed_control_event, LV_EVENT_ALL, context) == NULL) {
+                clear_pressed_feedback(context);
+                context->input_error = ESP32OS_LVGL_NO_MEMORY;
+                return;
+            }
+            context->feedback_control = match.object;
+        }
+        context->feedback_knob = match.knob;
+        show_feedback_bounds(context, bounds);
         lv_display_enable_invalidation(context->display, false);
         lv_obj_move_foreground(context->press_overlay);
         lv_display_enable_invalidation(context->display, true);
@@ -1402,6 +1507,40 @@ int32_t esp32os_lvgl_scene_value_control(esp32os_lvgl *context, lv_obj_t *screen
     return 0;
 }
 
+int32_t esp32os_lvgl_scene_feedback(esp32os_lvgl *context, lv_obj_t *screen, uint32_t kind,
+                                   int32_t x, int32_t y, uint32_t width, uint32_t height)
+{
+    if (!valid_screen(context, screen) || kind > 3u || width == 0 || height == 0 ||
+        width > 32767 || height > 32767) return ESP32OS_LVGL_INVALID;
+    lv_obj_t *parent = scene_target(screen);
+    lv_obj_t *object = NULL;
+    if (kind >= 2u) {
+        uint32_t count = lv_obj_get_child_count(parent);
+        for (uint32_t i = 0; i < count; ++i) {
+            lv_obj_t *child = lv_obj_get_child(parent, (int32_t)i);
+            if (lv_obj_get_style_x(child, LV_PART_MAIN) == x && lv_obj_get_style_y(child, LV_PART_MAIN) == y &&
+                lv_obj_get_style_width(child, LV_PART_MAIN) == (int32_t)width &&
+                lv_obj_get_style_height(child, LV_PART_MAIN) == (int32_t)height &&
+                lv_obj_check_type(child, kind == 2u ? &lv_slider_class : &lv_arc_class)) {
+                if (object != NULL) return ESP32OS_LVGL_INVALID;
+                object = child;
+            }
+        }
+        if (object == NULL) return ESP32OS_LVGL_INVALID;
+    } else {
+        if (esp32os_lvgl_largest_free(context) < 8192u) return ESP32OS_LVGL_NO_MEMORY;
+        object = lv_obj_create(parent);
+        if (object == NULL) return ESP32OS_LVGL_NO_MEMORY;
+        lv_obj_remove_style_all(object);
+        lv_obj_clear_flag(object, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_pos(object, x, y);
+        lv_obj_set_size(object, (int32_t)width, (int32_t)height);
+    }
+    lv_obj_add_flag(object, LV_OBJ_FLAG_USER_1);
+    lv_obj_set_user_data(object, (void *)(uintptr_t)(kind + 1u));
+    return 0;
+}
+
 int32_t esp32os_lvgl_scene_control_preview(esp32os_lvgl *context, lv_obj_t *screen, uint32_t slot,
                                           int32_t x, int32_t y, int32_t value, int32_t label_x, int32_t label_y,
                                           const char *text, uint32_t text_len)
@@ -1443,6 +1582,8 @@ int32_t esp32os_lvgl_scene_control_preview(esp32os_lvgl *context, lv_obj_t *scre
     }
     lv_obj_set_style_bg_opa(control, LV_OPA_COVER, LV_PART_KNOB);
     lv_obj_set_style_border_opa(control, LV_OPA_COVER, LV_PART_KNOB);
+    if (context->feedback_knob && context->feedback_control == control && context->press_overlay != NULL)
+        show_feedback_bounds(context, feedback_knob_bounds(control));
     lv_label_set_text(label, copy);
     lv_free(copy);
     return 0;

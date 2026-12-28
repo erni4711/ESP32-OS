@@ -25,6 +25,7 @@ mod lvgl_settings {
         watched: bool,
         present_busy_once: bool,
         group_busy_once: bool,
+        clear_busy_once: bool,
         group_error_once: Option<Error>,
         click_after_present: Option<u32>,
         close_on_group_begin: bool,
@@ -37,6 +38,10 @@ mod lvgl_settings {
         dart_launch_fails: bool,
         scene_size: Option<(u16, u16)>,
         scene_size_error: Option<i32>,
+        documents: Option<Service<FolderMemory>>,
+        live_inbox: Option<Inbox>,
+        live_source: Option<LiveTransport>,
+        live_requests_at: Vec<usize>,
     }
     static STATE: Mutex<Option<State>> = Mutex::new(None);
 
@@ -48,6 +53,24 @@ mod lvgl_settings {
     }
     unsafe extern "C" fn request(peer: u32, id: u32, timeout_ms: u32, data: *const u8, len: u32) -> i32 {
         let frame = unsafe { core::slice::from_raw_parts(data, len as usize) };
+        if peer == 9 {
+            let mut state = STATE.lock().unwrap();
+            let state = state.as_mut().unwrap();
+            let mut reply = [0; esp32os_app::IPC_MAX_PAYLOAD];
+            let size = if let Some(live) = state.live_source.as_mut() {
+                live.exchange(frame, &mut reply).unwrap()
+            } else if let Some(inbox) = state.live_inbox.as_mut() {
+                state.live_requests_at.push(state.requests.len());
+                inbox.dispatch(Some(1), 1, Connection::Offline, frame, &mut reply).unwrap()
+            } else {
+                let service = state.documents.as_mut().expect("unexpected document request");
+                document_dispatch::dispatch(service, 1, 0, frame, &mut reply).unwrap()
+            };
+            state.queue.push_back((IpcMessage {
+                kind: esp32os_app::IPC_REPLY, peer, request_id: id, status: 0, length: size as u32,
+            }, reply[..size].to_vec()));
+            return 0;
+        }
         assert_eq!(peer, 73);
         let decoded = wire::decode_request(frame).unwrap();
         let mut state = STATE.lock().unwrap();
@@ -64,6 +87,7 @@ mod lvgl_settings {
         } else if matches!(decoded, wire::Request::OpenScene { .. }) && state.open_error.is_some() {
             state.open_error.unwrap().0
         } else if decoded == wire::Request::ScenePresentFrame && core::mem::take(&mut state.present_busy_once)
+            || decoded == wire::Request::SceneClearReleased && core::mem::take(&mut state.clear_busy_once)
             || decoded == wire::Request::SceneGroupPresent && core::mem::take(&mut state.group_busy_once) {
             Error::BUSY.0
         } else if decoded == wire::Request::SceneGroupPresent && state.group_error_once.is_some() {
@@ -224,6 +248,8 @@ mod lvgl_settings {
                     if (i32::from(bounds.x),i32::from(bounds.y)) == (x-layout.rect.x,y-layout.rect.y))));
             assert!(requests[..before].iter().any(|request| matches!(request,
                 wire::Request::SceneValueControl(control) if control.kind == wire::CONTROL_ARC)));
+            assert!(requests[..before].iter().any(|request| matches!(request,
+                wire::Request::SceneFeedback { kind: wire::FEEDBACK_ARC, .. })));
             let arc = layout.arc();
             assert_eq!(requests[before..], [wire::Request::SceneControlPreview(wire::ControlPreview {
                 slot:climate::BODY_SLOT, x:(arc.x-layout.rect.x) as i16, y:(arc.y-layout.rect.y) as i16,
@@ -284,6 +310,17 @@ mod lvgl_settings {
         let mut popup = media::Popup::new(0, &tile);
         let state = hati_core::ha::parse_initial_state(br#"{"entity_id":"media_player.room","state":"playing","attributes":{"volume_level":0.5}}"#, "media_player.room").unwrap();
         transport.draw_media(&app, &mut popup, (1280, 800), &visual::fallback(), Some(&state), 200).unwrap();
+        {
+            let state = STATE.lock().unwrap();
+            let requests: Vec<_> = state.as_ref().unwrap().requests.iter()
+                .map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+            assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneFeedback {
+                kind: wire::FEEDBACK_SLIDER, x: 72, width: 372, height: 12, ..
+            })));
+            assert_eq!(requests.iter().filter(|request| matches!(request, wire::Request::SceneFeedback {
+                kind: wire::FEEDBACK_RECT, ..
+            })).count(), 4);
+        }
         let before = STATE.lock().unwrap().as_ref().unwrap().requests.len();
         transport.draw_media(&app, &mut popup, (1280, 800), &visual::fallback(), Some(&state), 200).unwrap();
         assert_eq!(STATE.lock().unwrap().as_ref().unwrap().requests.len(), before);
@@ -298,6 +335,30 @@ mod lvgl_settings {
             if preview.slot == 0 && preview.value == 750)));
         assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneGroupBegin { slot:0, .. })));
         assert!(!requests.iter().any(|request| matches!(request, wire::Request::SceneBeginFrame | wire::Request::ScenePresentFrame)));
+    }
+
+    #[test]
+    fn panel_marks_read_only_tiles_as_passive_without_removing_their_click_target() {
+        let _guard = DRAW_TEST.lock().unwrap();
+        *STATE.lock().unwrap() = Some(State::default());
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        let grid = Grid::from_json(br#"[{"type":10,"col":0,"row":0},{"type":7,"col":1,"row":0}]"#).unwrap();
+        let mut renderer = render::Renderer::new();
+        transport.draw_panel(&mut renderer, &app, Some(&grid), "", 0, None, &visual::fallback(), None, None, None).unwrap();
+        let state = STATE.lock().unwrap();
+        let requests: Vec<_> = state.as_ref().unwrap().requests.iter()
+            .map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+        assert_eq!(requests.iter().filter(|request| matches!(request,
+            wire::Request::SceneFeedback { kind: wire::FEEDBACK_IGNORE, .. })).count(), 1);
+        assert_eq!(requests.iter().filter(|request| matches!(request, wire::Request::SceneButton { .. })).count(), 2);
     }
 
     #[test]
@@ -620,7 +681,7 @@ mod lvgl_settings {
     }
 
     #[test]
-    fn startup_reveals_one_complete_tile_per_turn_and_retries_busy_groups() {
+    fn startup_stages_the_folder_and_retries_busy_groups_before_presenting() {
         let _guard = DRAW_TEST.lock().unwrap();
         *DRAW.lock().unwrap() = DrawState::default();
         *STATE.lock().unwrap() = Some(State::default());
@@ -638,6 +699,7 @@ mod lvgl_settings {
             let mut state = STATE.lock().unwrap();
             let state = state.as_mut().unwrap();
             state.group_busy_once = true;
+            state.present_busy_once = true;
         }
         let grid = Grid::from_json(br#"[{"type":10,"title":"First","col":0,"row":0},{"type":10,"title":"Second","col":1,"row":0}]"#).unwrap();
         let mut renderer = render::Renderer::new();
@@ -651,7 +713,8 @@ mod lvgl_settings {
         {
             let state = STATE.lock().unwrap();
             let requests: Vec<_> = state.as_ref().unwrap().requests.iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
-            assert!(!requests.contains(&wire::Request::SceneBeginFrame));
+            assert!(requests.contains(&wire::Request::SceneBeginFrame));
+            assert!(!requests.contains(&wire::Request::ScenePresentFrame));
             let slots: Vec<_> = requests.iter().filter_map(|request| match request {
                 wire::Request::SceneGroupBegin { slot, .. } => Some(*slot),
                 _ => None,
@@ -661,6 +724,9 @@ mod lvgl_settings {
         }
         transport.draw_panel(&mut renderer, &app, Some(&grid), "Offline", 0, None, &visual::fallback(), None, None, None).unwrap();
         assert!(renderer.initial_panel_pending());
+        transport.draw_panel(&mut renderer, &app, Some(&grid), "Offline", 0, None, &visual::fallback(), None, None, None).unwrap();
+        assert!(renderer.initial_panel_pending(), "busy frame presentation must be retried");
+        assert_eq!(renderer.pending_wait_ms(), 50);
         transport.draw_panel(&mut renderer, &app, Some(&grid), "Offline", 0, None, &visual::fallback(), None, None, None).unwrap();
         assert!(!renderer.initial_panel_pending());
         assert!(!renderer.has_pending());
@@ -675,8 +741,8 @@ mod lvgl_settings {
             _ => None,
         }).collect();
         assert_eq!(slots, [0, 0, 1, 35]);
-        assert!(!requests.contains(&wire::Request::SceneBeginFrame));
-        assert!(!requests.contains(&wire::Request::ScenePresentFrame));
+        assert_eq!(requests.iter().filter(|request| **request == wire::Request::SceneBeginFrame).count(), 1);
+        assert_eq!(requests.iter().filter(|request| **request == wire::Request::ScenePresentFrame).count(), 2);
     }
 
     #[test]
@@ -709,9 +775,158 @@ mod lvgl_settings {
         browse_with_size(&app, &mut transport, grid, false, |_| false, (1280, 800), true).unwrap();
         let state = STATE.lock().unwrap();
         let requests: Vec<_> = state.as_ref().unwrap().requests.iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
-        assert!(!requests.contains(&wire::Request::SceneBeginFrame));
+        assert!(requests.contains(&wire::Request::SceneBeginFrame));
         assert!(!requests.contains(&wire::Request::ScenePresentFrame));
         assert!(requests.contains(&wire::Request::SceneGroupPresent));
+    }
+
+    #[test]
+    fn navigation_works_once_the_folder_is_presented() {
+        let _guard = DRAW_TEST.lock().unwrap();
+        *DRAW.lock().unwrap() = DrawState {
+            script: vec![
+                Event::default(), Event::default(),
+                Event { kind: EVENT_BUTTON, value: button_base(0).unwrap(), ..Event::default() },
+                Event::default(), Event::default(), Event::default(),
+                Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() },
+            ],
+            ..DrawState::default()
+        };
+        *STATE.lock().unwrap() = Some(State {
+            documents: Some(Service::new(FolderMemory { protected: false, nested: false })),
+            clear_busy_once: true,
+            ..State::default()
+        });
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        draw_loading_splash(&app, &mut transport).unwrap();
+        let grid = Grid::from_json(br#"[
+            {"type":4,"title":"Next","navigate_target":1,"col":0,"row":0},
+            {"type":10,"title":"Must not paint","col":1,"row":0}
+        ]"#).unwrap();
+        browse_with_size(&app, &mut transport, grid, false, |_| false, (1280, 800), true).unwrap();
+        let state = STATE.lock().unwrap();
+        let requests: Vec<_> = state.as_ref().unwrap().requests.iter()
+            .map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+        assert!(requests.iter().any(|request| matches!(request,
+            wire::Request::SceneLabel { text: "Child", .. })), "navigation must show the destination");
+        let next = requests.iter().position(|request| matches!(request,
+            wire::Request::SceneLabel { text: "Next", .. })).unwrap();
+        let loading = requests.iter().enumerate().find(|(index, request)| *index > next && matches!(request,
+            wire::Request::SceneLabelBox { text: "Loading...", .. })).map(|(index, _)| index)
+            .expect("folder navigation must show the loading screen");
+        let child = requests.iter().position(|request| matches!(request,
+            wire::Request::SceneLabel { text: "Child", .. })).unwrap();
+        assert!(loading < child);
+        assert_eq!(requests.iter().filter(|request| **request == wire::Request::ScenePresentFrame).count(), 2);
+        assert_eq!(requests.iter().filter(|request| **request == wire::Request::SceneClearReleased).count(), 2);
+    }
+
+    #[test]
+    fn startup_ignores_navigation_for_an_unpresented_tile() {
+        let _guard = DRAW_TEST.lock().unwrap();
+        *DRAW.lock().unwrap() = DrawState {
+            script: vec![
+                Event { kind: EVENT_BUTTON, value: button_base(0).unwrap() + 1, ..Event::default() },
+                Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() },
+            ],
+            ..DrawState::default()
+        };
+        *STATE.lock().unwrap() = Some(State::default());
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        draw_loading_splash(&app, &mut transport).unwrap();
+        let grid = Grid::from_json(br#"[
+            {"type":10,"title":"First","col":0,"row":0},
+            {"type":4,"title":"Not yet visible","navigate_target":1,"col":1,"row":0}
+        ]"#).unwrap();
+        browse_with_size(&app, &mut transport, grid, false, |_| false, (1280, 800), true).unwrap();
+        let state = STATE.lock().unwrap();
+        let requests: Vec<_> = state.as_ref().unwrap().requests.iter()
+            .map(|bytes| wire::decode_request(bytes).unwrap()).collect();
+        assert!(requests.iter().any(|request| matches!(request,
+            wire::Request::SceneLabel { text: "Not yet visible", .. })));
+        assert_eq!(requests.iter().filter(|request| matches!(request,
+            wire::Request::SceneLabelBox { text: "Loading...", .. })).count(), 1);
+    }
+
+    #[test]
+    fn startup_paints_tiles_before_requesting_live_status() {
+        let _guard = DRAW_TEST.lock().unwrap();
+        *DRAW.lock().unwrap() = DrawState {
+            script: vec![
+                Event::default(), Event::default(), Event::default(),
+                Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() },
+            ],
+            ..DrawState::default()
+        };
+        let mut inbox = Inbox::default();
+        inbox.clear().unwrap();
+        *STATE.lock().unwrap() = Some(State { live_inbox: Some(inbox), ..State::default() });
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        draw_loading_splash(&app, &mut transport).unwrap();
+        let grid = Grid::from_json(br#"[
+            {"type":10,"title":"First","entity_id":"sensor.first","col":0,"row":0},
+            {"type":10,"title":"Second","entity_id":"sensor.second","col":1,"row":0}
+        ]"#).unwrap();
+        browse_with_size(&app, &mut transport, grid, true, |_| false, (1280, 800), true).unwrap();
+        let state = STATE.lock().unwrap();
+        let state = state.as_ref().unwrap();
+        let second = state.requests.iter().position(|bytes| matches!(
+            wire::decode_request(bytes), Ok(wire::Request::SceneLabel { text: "Second", .. })
+        )).unwrap();
+        let first_live_request = *state.live_requests_at.first().expect("live polling must resume");
+        assert!(second < first_live_request, "tiles must paint before requesting live status");
+    }
+
+    #[test]
+    fn startup_subscribes_and_displays_live_state_in_the_lvgl_scene() {
+        let _guard = DRAW_TEST.lock().unwrap();
+        *DRAW.lock().unwrap() = DrawState {
+            script: [vec![Event::default(); 20], vec![
+                Event { kind: EVENT_BUTTON, value: CLOSE_BUTTON, ..Event::default() },
+            ]].concat(),
+            ..DrawState::default()
+        };
+        *STATE.lock().unwrap() = Some(State { live_source: Some(LiveTransport::new()), ..State::default() });
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: true, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        draw_loading_splash(&app, &mut transport).unwrap();
+        let grid = Grid::from_json(br#"[{"type":1,"title":"Room","sensor_entity":"sensor.room"}]"#).unwrap();
+        browse_with_size(&app, &mut transport, grid, true, |_| false, (1280, 800), true).unwrap();
+        let state = STATE.lock().unwrap();
+        assert!(state.as_ref().unwrap().requests.iter().any(|bytes| matches!(
+            wire::decode_request(bytes), Ok(wire::Request::SceneLabel { text: "23", .. })
+        )), "live entity state must appear after startup");
     }
 
     #[test]
@@ -827,6 +1042,7 @@ mod lvgl_settings {
             let requests: Vec<_> = state.as_ref().unwrap().requests.iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
             assert!(!requests.contains(&wire::Request::ScenePresentFrame));
             assert_eq!(requests.contains(&wire::Request::SceneGroupAbort), !close);
+            assert_eq!(requests.contains(&wire::Request::SceneAbortFrame), !close);
             assert_eq!(requests.iter().filter(|request| **request == wire::Request::SceneGroupPresent).count(), usize::from(!close));
         }
     }

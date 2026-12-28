@@ -425,6 +425,10 @@ unsafe extern "C" fn esp32os_lvgl_scene_value_control(
     _: *mut c_void, _: *mut c_void, _: u32, _: i32, _: i32, _: u32, _: u32, _: u32, _: u32, _: i32,
 ) -> i32 { 0 }
 #[unsafe(no_mangle)]
+unsafe extern "C" fn esp32os_lvgl_scene_feedback(
+    _: *mut c_void, _: *mut c_void, _: u32, _: i32, _: i32, _: u32, _: u32,
+) -> i32 { 0 }
+#[unsafe(no_mangle)]
 unsafe extern "C" fn esp32os_lvgl_scene_control_preview(
     context: *mut c_void, screen: *mut c_void, slot: u32, x: i32, y: i32, value: i32,
     label_x: i32, label_y: i32, text: *const u8, len: u32,

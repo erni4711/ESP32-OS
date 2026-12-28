@@ -224,4 +224,31 @@ fn fern_streamt_rauschen_mit_nativer_aufloesung() {
     let prozess = kern::liste().into_iter().find(|p| p.name == "fern").expect("Fern läuft");
     assert!(prozess.heap_spitze < 512 * 1024, "Fern-Heap-Spitze: {} Byte", prozess.heap_spitze);
     assert!(kern::neue_abstuerze().is_empty(), "Fern muss auch mit verbundenem Browser in seinen Heap passen");
+
+    #[cfg(feature = "hati")]
+    {
+        let token = "0123456789abcdef0123456789abcdef";
+        let mut remote = desktop::fern_admin::AdminRemote::default();
+        assert_eq!(remote.start(token.into()).unwrap(), (1280, 800));
+        let mut captured = vec![0; 1280 * 800];
+        let mut rows = 0;
+        for sequence in 1..=50 {
+            let request = format!("{token},{sequence}\n");
+            let reply = remote.step(request.as_bytes()).unwrap().to_vec();
+            assert!(reply.len() <= 64 * 1024);
+            assert_eq!(remote.step(request.as_bytes()).unwrap(), reply);
+            rows += dekodieren(&reply, &mut captured);
+        }
+        assert_eq!(rows, 800);
+        assert_eq!(captured, pixels);
+        {
+            let mut state = scanout.0.lock().unwrap();
+            state.0[0] ^= 0x1234;
+            state.1[0] += 1;
+        }
+        let reply = remote.step(format!("{token},51\n").as_bytes()).unwrap();
+        assert_eq!(dekodieren(reply, &mut captured), 16);
+        assert_eq!(captured[1279], scanout.0.lock().unwrap().0[0]);
+        assert_eq!(remote.step(format!("{token},52\n").as_bytes()).unwrap(), &[1]);
+    }
 }

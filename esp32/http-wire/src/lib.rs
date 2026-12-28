@@ -12,6 +12,12 @@ pub const MAX_REQUEST: usize = 72 * 1024;
 pub const MAX_REQUEST_HEAD: usize = 12 + MAX_METHOD + MAX_URI + MAX_HEADER_BLOCK;
 pub const REQUEST_PREFIX: usize = 12;
 
+/// Internal HTTPS transport request from an authorized app, never sent to the client.
+pub const SCREENSHOT_HEADER: &str = "X-ESP32OS-Screenshot";
+pub const SCREENSHOT_VALUE: &str = "capture";
+pub const REMOTE_HEADER: &str = "X-ESP32OS-Remote";
+pub const REMOTE_VALUE: &str = "authorized";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Invalid,
@@ -52,6 +58,24 @@ pub fn request_body_length(
 pub struct Header<'a> {
     pub name: &'a str,
     pub value: &'a str,
+}
+
+pub fn is_screenshot_response(
+    method: &str, uri: &str, request_length: usize, status: u16, body_length: usize, headers: Headers<'_>,
+) -> bool {
+    let path = uri.split_once('?').map_or(uri, |(path, _)| path);
+    method == "GET" && path == "/admin/screenshot" && request_length == 0 && status == 204 && body_length == 0
+        && headers.filter(|header| header.name.eq_ignore_ascii_case(SCREENSHOT_HEADER)
+            && header.value == SCREENSHOT_VALUE).count() == 1
+}
+
+pub fn is_remote_response(
+    method: &str, uri: &str, request_length: usize, status: u16, body_length: usize, headers: Headers<'_>,
+) -> bool {
+    method == "PUT" && matches!(uri, "/admin/remote/start" | "/admin/remote/step" | "/admin/remote/close")
+        && request_length <= 4096 && body_length == request_length && status == 200
+        && headers.filter(|header| header.name.eq_ignore_ascii_case(REMOTE_HEADER)
+            && header.value == REMOTE_VALUE).count() == 1
 }
 
 #[derive(Clone, Copy)]
@@ -292,6 +316,52 @@ mod tests {
     use super::*;
     use std::string::String;
     use std::vec;
+
+    #[test]
+    fn screenshot_transport_command_requires_exact_authorized_response_shape() {
+        let mut bytes = [0; 256];
+        let marker = [Header { name: SCREENSHOT_HEADER, value: SCREENSHOT_VALUE }];
+        let size = encode_response_headers(&marker, &mut bytes).unwrap();
+        let headers = decode_response_headers(&bytes[..size]).unwrap();
+        assert!(is_screenshot_response("GET", "/admin/screenshot", 0, 204, 0, headers));
+        assert!(is_screenshot_response("GET", "/admin/screenshot?x=1", 0, 204, 0, headers));
+        for (method, path, request_len, status, response_len) in [
+            ("POST", "/admin/screenshot", 0, 204, 0),
+            ("GET", "/admin/screenshot/other", 0, 204, 0),
+            ("GET", "/screenshot", 0, 204, 0),
+            ("GET", "/admin/screenshot", 1, 204, 0),
+            ("GET", "/admin/screenshot", 0, 401, 0),
+            ("GET", "/admin/screenshot", 0, 204, 1),
+        ] {
+            assert!(!is_screenshot_response(method, path, request_len, status, response_len, headers));
+        }
+        let size = encode_response_headers(&[], &mut bytes).unwrap();
+        assert!(!is_screenshot_response("GET", "/admin/screenshot", 0, 204, 0,
+            decode_response_headers(&bytes[..size]).unwrap()));
+    }
+
+    #[test]
+    fn remote_transport_command_requires_exact_authorized_response_shape() {
+        let mut bytes = [0; 256];
+        let size = encode_response_headers(&[Header { name: REMOTE_HEADER, value: REMOTE_VALUE }], &mut bytes).unwrap();
+        let headers = decode_response_headers(&bytes[..size]).unwrap();
+        for path in ["/admin/remote/start", "/admin/remote/step", "/admin/remote/close"] {
+            assert!(is_remote_response("PUT", path, 12, 200, 12, headers));
+        }
+        for (method, path, request_len, status, response_len) in [
+            ("GET", "/admin/remote/step", 12, 200, 12),
+            ("PUT", "/admin/remote/step?x=1", 12, 200, 12),
+            ("PUT", "/admin/settings", 12, 200, 12),
+            ("PUT", "/admin/remote/step", 4097, 200, 4097),
+            ("PUT", "/admin/remote/step", 12, 401, 12),
+            ("PUT", "/admin/remote/step", 12, 200, 11),
+        ] {
+            assert!(!is_remote_response(method, path, request_len, status, response_len, headers));
+        }
+        let size = encode_response_headers(&[], &mut bytes).unwrap();
+        assert!(!is_remote_response("PUT", "/admin/remote/start", 0, 200, 0,
+            decode_response_headers(&bytes[..size]).unwrap()));
+    }
 
     #[test]
     fn body_framing_must_match_the_transport_parser() {

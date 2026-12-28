@@ -3,7 +3,7 @@
 
 extern crate alloc;
 mod gallery_browser;
-use alloc::{format, vec::Vec};
+use alloc::{format, vec, vec::Vec};
 use esp32os_app::http_wire::{self, Header, RequestHead};
 use esp32os_app::{App, ClockWithSleep, Error, HttpsListener, HttpsRequest, Result};
 use hati_core::document_client::Transport;
@@ -22,9 +22,12 @@ mod integration_tests;
 const HTML: &[u8] = include_bytes!("../../../../firmware/src/hati_admin.html");
 const SCRIPT: &[u8] = include_bytes!("../../../../firmware/src/hati_admin.js");
 const CAMERA_SCRIPT: &[u8] = include_bytes!("../../../../firmware/src/hati_admin_camera.js");
+const TILE_SCRIPT: &[u8] = include_bytes!("../../../../firmware/src/hati_admin_tiles.js");
+const REMOTE_HTML: &[u8] = include_bytes!("../../../../firmware/src/hati_admin_remote.html");
+const REMOTE_SCRIPT: &[u8] = include_bytes!("../../../../firmware/src/hati_admin_remote.js");
 const JSON: &str = "application/json; charset=utf-8";
 const HTML_TYPE: &str = "text/html; charset=utf-8";
-const CSP: &str = "default-src 'self'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+const CSP: &str = "default-src 'self'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; img-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 
 enum Body {
     Static(&'static [u8]),
@@ -65,6 +68,10 @@ fn header<'a>(head: &RequestHead<'a>, name: &str) -> Option<&'a str> {
 fn static_route(method: &str, uri: &str) -> Option<Response> {
     match (method, path(uri)) {
         ("GET", "/admin") => Some(Response { status: 200, content_type: HTML_TYPE, body: Body::Static(HTML) }),
+        ("GET", "/admin/remote") => Some(Response { status: 200, content_type: HTML_TYPE, body: Body::Static(REMOTE_HTML) }),
+        ("GET", "/hati_admin_remote.js") => Some(Response {
+            status: 200, content_type: "text/javascript; charset=utf-8", body: Body::Static(REMOTE_SCRIPT),
+        }),
         ("GET", "/hati_admin.js") => {
             Some(Response { status: 200, content_type: "text/javascript; charset=utf-8", body: Body::Static(SCRIPT) })
         }
@@ -73,13 +80,24 @@ fn static_route(method: &str, uri: &str) -> Option<Response> {
             content_type: "text/javascript; charset=utf-8",
             body: Body::Static(CAMERA_SCRIPT),
         }),
+        ("GET", "/hati_admin_tiles.js") => Some(Response {
+            status: 200,
+            content_type: "text/javascript; charset=utf-8",
+            body: Body::Static(TILE_SCRIPT),
+        }),
         (_, "/admin") => Some(error(404, br#"{"error":"not found"}"#)),
         (method, "/admin/status") if method != "GET" => Some(error(404, br#"{"error":"not found"}"#)),
         (method, "/admin/settings" | "/admin/tiles" | "/admin/folders") if matches!(method, "GET" | "PUT") => None,
         ("PUT", "/admin/gallery/browse") => None,
+        ("PUT", "/admin/remote/start" | "/admin/remote/step" | "/admin/remote/close") => None,
+        ("GET", "/admin/screenshot") => None,
         ("GET", "/admin/status") => None,
         _ => Some(error(404, br#"{"error":"not found"}"#)),
     }
+}
+
+fn screenshot_response() -> Response {
+    Response { status: 204, content_type: "image/png", body: Body::Static(&[]) }
 }
 
 fn authorize<T: Transport>(transport: &mut T, head: &RequestHead<'_>) -> Option<Response> {
@@ -139,13 +157,19 @@ impl Events for NoEvents {
 }
 
 fn send(listener: &HttpsListener<'_>, request: u32, response: &Response) -> Result<()> {
-    let headers = [
+    let mut headers = vec![
         Header { name: "Content-Type", value: response.content_type },
         Header { name: "Cache-Control", value: "no-store" },
         Header { name: "X-Content-Type-Options", value: "nosniff" },
         Header { name: "X-Frame-Options", value: "DENY" },
         Header { name: "Content-Security-Policy", value: CSP },
     ];
+    if response.status == 204 && response.content_type == "image/png" {
+        headers.push(Header { name: http_wire::SCREENSHOT_HEADER, value: http_wire::SCREENSHOT_VALUE });
+    }
+    if response.status == 200 && response.content_type == "application/x-esp32os-remote" {
+        headers.push(Header { name: http_wire::REMOTE_HEADER, value: http_wire::REMOTE_VALUE });
+    }
     let mut encoded = [0; 1024];
     let length = http_wire::encode_response_headers(&headers, &mut encoded).map_err(|_| Error::INVALID)?;
     let body = response.body.bytes();
@@ -254,6 +278,7 @@ fn handle<'a>(
                     "/admin/settings" => hati_core::settings::MAX_ADMIN_SETTINGS_BYTES,
                     "/admin/folders" => hati_core::folders::MAX_FOLDER_BYTES,
                     "/admin/gallery/browse" => 4096,
+                    "/admin/remote/start" | "/admin/remote/step" | "/admin/remote/close" => 4096,
                     _ => hati_core::documents::MAX_STORED_GRID_BYTES,
                 };
                 if head.body_length > limit {
@@ -267,7 +292,11 @@ fn handle<'a>(
             } else {
                 Vec::new()
             };
-            if path(head.uri) == "/admin/gallery/browse" {
+            if path(head.uri) == "/admin/screenshot" {
+                screenshot_response()
+            } else if matches!(head.uri, "/admin/remote/start" | "/admin/remote/step" | "/admin/remote/close") {
+                Response { status: 200, content_type: "application/x-esp32os-remote", body: Body::Owned(body) }
+            } else if path(head.uri) == "/admin/gallery/browse" {
                 browser.request(app, &mut transport, clock.monotonic_ns(), &body)
             } else {
                 service_route(&mut transport, &head, &body)
@@ -382,7 +411,7 @@ mod tests {
         if let Some(response) = authorize(mock, &head) {
             return response;
         }
-        service_route(mock, &head, body)
+        if path(head.uri) == "/admin/screenshot" { screenshot_response() } else { service_route(mock, &head, body) }
     }
 
     #[test]
@@ -400,6 +429,10 @@ mod tests {
         let camera_script = request(&mut mock, "GET", "/hati_admin_camera.js", &[], &[]);
         assert_eq!(camera_script.status, 200);
         assert_eq!(camera_script.body.bytes(), CAMERA_SCRIPT);
+        let tile_script = request(&mut mock, "GET", "/hati_admin_tiles.js", &[], &[]);
+        assert_eq!(tile_script.status, 200);
+        assert_eq!(tile_script.body.bytes(), TILE_SCRIPT);
+        assert_eq!(request(&mut mock, "POST", "/hati_admin_tiles.js", &[], &[]).status, 404);
         assert_eq!(request(&mut mock, "POST", "/hati_admin_camera.js", &[], &[]).status, 404);
         assert_eq!(request(&mut mock, "POST", "/hati_admin.js", &[], &[]).status, 404);
         assert!(CSP.contains("script-src 'self'"));
@@ -430,6 +463,22 @@ mod tests {
         mock.access = 2;
         assert_eq!(request(&mut mock, "GET", "/admin/settings", &[], &[]).status, 429);
         assert_eq!(request(&mut mock, "GET", "/unknown", &[], &[]).status, 404);
+    }
+
+    #[test]
+    fn screenshot_requires_the_same_admin_pin_as_other_data() {
+        let mut mock = Mock { access: 1, fail: None, operations: vec![] };
+        assert_eq!(request(&mut mock, "GET", "/admin/screenshot", &[], &[]).status, 401);
+        assert_eq!(mock.operations, [admin_security::VERIFY]);
+        mock.operations.clear();
+        mock.access = 2;
+        assert_eq!(request(&mut mock, "GET", "/admin/screenshot", &[], &[]).status, 429);
+        mock.access = 0;
+        let headers = [Header { name: "Authorization", value: "Bearer 0123" }];
+        assert_eq!(request(&mut mock, "GET", "/admin/screenshot", &headers, &[]).status, 204);
+        assert_eq!(request(&mut mock, "POST", "/admin/screenshot", &headers, &[]).status, 404);
+        mock.fail = Some(admin_security::VERIFY);
+        assert_eq!(request(&mut mock, "GET", "/admin/screenshot", &headers, &[]).status, 503);
     }
 
     #[test]

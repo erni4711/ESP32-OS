@@ -26,6 +26,9 @@ enum EntityKind {
     Cameras,
     Switches,
     Climates,
+    Sensors,
+    MediaPlayers,
+    OtherEntities,
 }
 
 pub struct Catalog {
@@ -98,6 +101,24 @@ impl Catalog {
     pub fn climates() -> Result<Self, Error> {
         let mut catalog = Self::cameras()?;
         catalog.entity_kind = EntityKind::Climates;
+        Ok(catalog)
+    }
+
+    pub fn sensors() -> Result<Self, Error> {
+        let mut catalog = Self::cameras()?;
+        catalog.entity_kind = EntityKind::Sensors;
+        Ok(catalog)
+    }
+
+    pub fn media_players() -> Result<Self, Error> {
+        let mut catalog = Self::cameras()?;
+        catalog.entity_kind = EntityKind::MediaPlayers;
+        Ok(catalog)
+    }
+
+    pub fn other_entities() -> Result<Self, Error> {
+        let mut catalog = Self::cameras()?;
+        catalog.entity_kind = EntityKind::OtherEntities;
         Ok(catalog)
     }
 
@@ -189,6 +210,9 @@ impl Catalog {
                 EntityKind::Cameras => gallery_media_json::cameras(input, id),
                 EntityKind::Switches => gallery_media_json::switches(input, id),
                 EntityKind::Climates => gallery_media_json::climates(input, id),
+                EntityKind::Sensors => gallery_media_json::sensors(input, id),
+                EntityKind::MediaPlayers => gallery_media_json::media_players(input, id),
+                EntityKind::OtherEntities => gallery_media_json::other_entities(input, id),
             };
             return match entities {
                 Ok(entities) => {

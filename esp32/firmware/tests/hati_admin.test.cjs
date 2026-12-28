@@ -5,7 +5,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 test("embedded admin assets fit the 64 KiB HTTPS response limit", () => {
-  for (const name of ["hati_admin.html", "hati_admin.js", "hati_admin_camera.js"]) {
+  for (const name of ["hati_admin.html", "hati_admin.js", "hati_admin_camera.js", "hati_admin_tiles.js", "hati_admin_remote.html", "hati_admin_remote.js"]) {
     const size = fs.statSync(path.join(__dirname, "..", "src", name)).size;
     assert.ok(size <= 64 * 1024, `${name} is ${size} bytes`);
   }
@@ -28,6 +28,7 @@ function editorHelpers() {
     fetch: async () => ({ json: async () => ({ version: "test", certificate_sha256: "test" }) })
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "..", "src", "hati_admin_camera.js"), "utf8"), context);
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "..", "src", "hati_admin_tiles.js"), "utf8"), context);
   vm.runInNewContext(script, context);
   return { ...context.helpers, elements };
 }
@@ -343,7 +344,7 @@ test("weather, media, camera and WLED editors preserve legacy data and validate 
     setVisual(grid);
     elements.get("tile-list").value = "0";
     selectTile();
-    assert.equal(elements.get("tile-entity-fields").hidden, type === 18);
+    assert.equal(elements.get("tile-entity-fields").hidden, true);
     assert.equal(elements.get("tile-camera-fields").hidden, type !== 18);
     assert.equal(elements.get("tile-entity").value, original);
     assert.equal(patchObject(source, grid.ranges[0], tileChanges(grid.tiles[0], initial(), readTileFields())), source);
@@ -384,7 +385,8 @@ test("gallery settings load all sources and preserve unrelated and inactive fiel
     elements.get("tile-list").value = "0";
     selectTile();
     assert.equal(elements.get("tile-gallery-fields").hidden, false);
-    assert.equal(elements.get("tile-entity-fields").hidden, !entityVisible);
+    assert.equal(elements.get("tile-entity-fields").hidden, true);
+    assert.equal(elements.get("tile-gallery-entity-fields").hidden, !entityVisible);
     assert.equal(elements.get("tile-gallery-sd-fields").hidden, !sdVisible);
     assert.equal(elements.get("tile-gallery-media-fields").hidden, !mediaVisible);
     assert.equal(elements.get("tile-entity").value, "camera.front");
@@ -463,7 +465,10 @@ async function adminPage(pinRequired, fixtures = {}) {
   let required = pinRequired, acceptedPin = "0123", confirmResult = true, confirmations = 0;
   const element = () => ({
     value: "", dataset: {}, style: {}, options: [], events: {}, attributes: {}, hidden: false, disabled: false,
-    addEventListener(type, handler) { this.events[type] = handler; },
+    addEventListener(type, handler) {
+      const previous = this.events[type];
+      this.events[type] = previous ? (...args) => { previous(...args); return handler(...args); } : handler;
+    },
     setAttribute(name, value) { this.attributes[name] = value; },
     querySelector() { return this.options.find(child => child.className === "grid-tile" && child.attributes["aria-pressed"] === "true") || null; },
     querySelectorAll() { return []; },
@@ -472,7 +477,8 @@ async function adminPage(pinRequired, fixtures = {}) {
     replaceChildren() { this.options = []; this.value = ""; }
   });
   const context = {
-    Headers, URLSearchParams, TextEncoder, setTimeout: fixtures.setTimeout || setTimeout,
+    Headers, URLSearchParams, TextEncoder, URL: { createObjectURL: () => "blob:test-screenshot", revokeObjectURL() {} },
+    setTimeout: fixtures.setTimeout || setTimeout,
     document: {
       getElementById(id) {
         if (!elements.has(id)) {
@@ -491,8 +497,12 @@ async function adminPage(pinRequired, fixtures = {}) {
     fetch: async (url, options = {}) => {
       requests.push({ url, options });
       if (url === "/admin/status") return { ok: true, json: async () => ({ pin_required: required, version: "test", certificate_sha256: "test" }) };
-      const authorized = !required || options.headers.get("Authorization") === `Bearer ${acceptedPin}`;
+      const authorized = !required || new Headers(options.headers).get("Authorization") === `Bearer ${acceptedPin}`;
       if (!authorized) return { ok: false, status: 401, text: async () => '{"error":"Incorrect admin PIN"}' };
+      if (url === "/admin/screenshot" && fixtures.screenshot)
+        return { ok: true, status: fixtures.screenshot === "unsupported" ? 204 : 200,
+          headers: new Headers({ "Content-Type": fixtures.screenshot === "unsupported" ? "text/plain" : "image/png" }),
+          blob: async () => ({}) };
       if (url === "/admin/gallery/browse" && fixtures.gallery) {
         const result = await fixtures.gallery(JSON.parse(options.body));
         return { ok: !result.status || result.status === 200, status: result.status || 200,
@@ -508,6 +518,7 @@ async function adminPage(pinRequired, fixtures = {}) {
     }
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "..", "src", "hati_admin_camera.js"), "utf8"), context);
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "..", "src", "hati_admin_tiles.js"), "utf8"), context);
   vm.runInNewContext(script, context);
   await new Promise(resolve => setImmediate(resolve));
   return {
@@ -570,6 +581,323 @@ test("HTTP Home Assistant settings require warning confirmation", async () => {
 
 const flushGallery = () => new Promise(resolve => setImmediate(resolve));
 
+test("entity tiles show one picker and retain configured IDs until names load", async () => {
+  for (const [type, id, picker, source] of [
+    [1, "sensor.room", "sensor", "sensors"],
+    [2, "scene.evening", "scene", "entities"],
+    [12, "weather.home", "weather", "entities"],
+    [14, "sensor.energy_total", "energy", "sensors"],
+    [15, "media_player.room", "media-player", "media_players"],
+    [17, "climate.office", "climate", "climates"],
+    [18, "camera.front", "camera", "cameras"],
+    [19, "cover.window", "cover", "entities"],
+    [21, "light.strip", "wled", "switches"],
+    [22, "image.photo", "gallery-entity", "entities"]
+  ]) {
+    let finish;
+    const pending = new Promise(resolve => { finish = resolve; });
+    const page = await adminPage(false, {
+      tiles: { 0: JSON.stringify([{ type, entity_id: id, gallery_source: 1 }]) },
+      gallery: async request => {
+        assert.equal(request.source, source);
+        if (request.action === "start") return { body: { token: 1 } };
+        await pending;
+        return { body: { pending: false, ...(source === "cameras" ? { cameras: [id] } : { entities: [id] }),
+          names: ["Friendly name"] } };
+      }
+    });
+    const { elements } = page;
+    assert.equal(elements.get("tile-entity-fields").hidden, true, `type ${type} shows a duplicate ID field`);
+    const select = elements.get(`tile-${picker}`);
+    assert.equal(select.value, id, `type ${type} must retain its ID before discovery`);
+    assert.equal(select.options.find(option => option.value === id)?.textContent, id);
+    finish();
+    await flushGallery();
+    await flushGallery();
+    assert.equal(select.options.find(option => option.value === id)?.textContent, "Friendly name");
+    assert.equal(elements.get("tile-entity").value, id);
+  }
+});
+
+test("all entity pickers show names and save one canonical entity ID", async () => {
+  const cases = [
+    [1, "sensor_entity", "sensor.old", "sensor.new", "sensor", "sensors", "entities"],
+    [2, "scene_alias", "scene.old", "scene.new", "scene", "entities", "entities"],
+    [5, "switch_entity", "switch.old", "light.new", "switch", "switches", "entities"],
+    [12, "weather_entity", "weather.old", "weather.new", "weather", "entities", "entities"],
+    [14, "energy_entity", "sensor.energy_old", "sensor.energy_new", "energy", "sensors", "entities"],
+    [15, "media_entity", "media_player.old", "media_player.new", "media-player", "media_players", "entities"],
+    [17, "climate_entity", "climate.old", "climate.new", "climate", "climates", "entities"],
+    [18, "camera_entity", "camera.old", "camera.new", "camera", "cameras", "cameras"],
+    [19, "cover_entity", "cover.old", "cover.new", "cover", "entities", "entities"],
+    [21, "wled_entity", "light.old", "light.new", "wled", "switches", "entities"],
+    [22, "gallery_entity", "image.old", "image.new", "gallery-entity", "entities", "entities"]
+  ];
+  for (const [type, legacy, oldId, newId, picker, source, responseKey] of cases) {
+    const tile = { type, [legacy]: oldId, gallery_source: 1, future: "18446744073709551616" };
+    if (type === 2) tile.scene_entity = "scene.older";
+    if (type === 22) tile.sensor_entity = "camera.older";
+    const { elements, requests } = await adminPage(false, {
+      tiles: { 0: JSON.stringify([tile]).replace('"18446744073709551616"', "18446744073709551616") },
+      gallery: async request => {
+        assert.equal(request.source, source);
+        return { body: request.action === "start" ? { token: 7 }
+          : { pending: false, [responseKey]: [newId], names: ["Friendly name"] } };
+      }
+    });
+    const select = elements.get(`tile-${picker}`);
+    assert.equal(select.options.find(option => option.value === newId)?.textContent, "Friendly name");
+    select.value = newId;
+    select.events.change();
+    elements.get("apply-tile").events.click();
+    await elements.get("save-tiles").events.click();
+    const saved = requests.find(r => r.url === "/admin/tiles?folder=0" && r.options.method === "PUT");
+    const result = JSON.parse(saved.options.body)[0];
+    assert.equal(result.entity_id, newId, `type ${type}`);
+    assert.equal(result[legacy], undefined, `type ${type} retained ${legacy}`);
+    assert.equal(result.scene_entity, undefined, `type ${type} retained scene_entity`);
+    assert.equal(result.sensor_entity, undefined, `type ${type} retained sensor_entity`);
+  }
+});
+
+test("copy includes unapplied edits and pastes across folders without changing the source", async () => {
+  const { elements, requests } = await adminPage(false, {
+    tiles: {
+      0: '[{"type":10,"title":"Source","span_w":2,"extra":18446744073709551616}]',
+      1: '{"future":18446744073709551616,"tiles":[{"type":10,"title":"Existing"}]}'
+    }
+  });
+  elements.get("tile-title").value = "Edited";
+  elements.get("tile-editor").events.input();
+  elements.get("copy-tile").events.click();
+  assert.equal(JSON.parse(elements.get("tiles").value)[0].title, "Source");
+  elements.get("folder").value = "1";
+  await elements.get("folder").events.change();
+  elements.get("tile-grid").options[10].events.click();
+  elements.get("paste-tile").events.click();
+  const text = elements.get("tiles").value;
+  const grid = JSON.parse(text);
+  assert.equal(grid.tiles[0].title, "Existing");
+  assert.equal(grid.tiles[1].title, "Edited");
+  assert.equal(grid.tiles[1].col, 3);
+  assert.equal(grid.tiles[1].row, 1);
+  assert.equal(grid.tiles[1].span_w, 2);
+  assert.match(text, /"extra":18446744073709551616/);
+  assert.match(text, /"future":18446744073709551616/);
+  await elements.get("save-tiles").events.click();
+  assert.equal(requests.find(r => r.url === "/admin/tiles?folder=1" && r.options.method === "PUT").options.body, text);
+});
+
+test("copy includes a new unapplied tile draft", async () => {
+  const { elements } = await adminPage(false, { tiles: { 0: "[]" } });
+  elements.get("tile-grid").options[0].events.click();
+  elements.get("tile-type").value = "10";
+  elements.get("tile-title").value = "Draft";
+  elements.get("tile-type").events.change();
+  elements.get("tile-editor").events.change();
+  elements.get("copy-tile").events.click();
+  assert.equal(elements.get("tiles").value, "[]");
+  elements.get("tile-grid").options[2].events.click();
+  elements.get("paste-tile").events.click();
+  const tiles = JSON.parse(elements.get("tiles").value);
+  assert.equal(tiles.length, 1);
+  assert.equal(tiles[0].title, "Draft");
+  assert.equal(tiles[0].col, 2);
+});
+
+test("pasting replaces only after confirmation and preserves the destination position", async () => {
+  const page = await adminPage(false, { tiles: { 0: '[{"type":10,"title":"Source"},{"type":10,"title":"Destination"}]' } });
+  const { elements } = page;
+  elements.get("copy-tile").events.click();
+  elements.get("tile-grid").options.find(option => option.className === "grid-tile" &&
+    option.style.gridColumn === "2 / span 1").events.click();
+  const before = elements.get("tiles").value;
+  page.setConfirm(false);
+  elements.get("paste-tile").events.click();
+  assert.equal(elements.get("tiles").value, before);
+  page.setConfirm(true);
+  elements.get("paste-tile").events.click();
+  const tiles = JSON.parse(elements.get("tiles").value);
+  assert.equal(tiles[1].title, "Source");
+  assert.equal(tiles[1].col, 1);
+  assert.equal(tiles[1].row, 0);
+});
+
+test("paste rejects overlapping and out-of-bounds tile spans", async () => {
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":10,"col":0,"row":0,"span_w":2},{"type":10,"col":4,"row":1}]' }
+  });
+  elements.get("copy-tile").events.click();
+  const before = elements.get("tiles").value;
+  elements.get("tile-grid").options[6].events.click();
+  elements.get("paste-tile").events.click();
+  assert.match(elements.get("message").textContent, /beyond/);
+  assert.equal(elements.get("tiles").value, before);
+  elements.get("tile-grid").options[10].events.click();
+  elements.get("paste-tile").events.click();
+  assert.match(elements.get("message").textContent, /overlaps/);
+  assert.equal(elements.get("tiles").value, before);
+});
+
+test("delete confirms and preserves the implicit positions of remaining tiles", async () => {
+  const page = await adminPage(false, {
+    tiles: { 0: '{"future":18446744073709551616,"tiles":[{"type":10,"title":"Delete"},{"type":10,"title":"Keep","extra":18446744073709551616}]}' }
+  });
+  const { elements } = page, before = elements.get("tiles").value;
+  page.setConfirm(false);
+  elements.get("delete-tile").events.click();
+  assert.equal(elements.get("tiles").value, before);
+  page.setConfirm(true);
+  elements.get("delete-tile").events.click();
+  const text = elements.get("tiles").value;
+  const tiles = JSON.parse(text).tiles;
+  assert.equal(tiles.length, 1);
+  assert.equal(tiles[0].title, "Keep");
+  assert.equal(tiles[0].col, 1);
+  assert.match(text, /"extra":18446744073709551616/);
+  assert.match(text, /"future":18446744073709551616/);
+  assert.equal(elements.get("save-tiles").disabled, false);
+});
+
+test("WLED tiles offer discovered lights and save the selected entity ID", async () => {
+  const { elements, requests } = await adminPage(false, {
+    tiles: { 0: '[{"type":21,"wled_entity":"light.missing","future":18446744073709551616}]' },
+    gallery: async request => {
+      assert.equal(request.source, "switches");
+      return { body: request.action === "start" ? { token: 7 }
+        : { pending: false, entities: ["switch.fan", "light.strip", "input_boolean.mode"], names: ["Fan", "Strip", "Mode"] } };
+    }
+  });
+  const select = elements.get("tile-wled");
+  assert.ok(select, "WLED tiles must have an entity selector");
+  assert.equal(elements.get("tile-wled-fields").hidden, false);
+  assert.equal(select.options.find(option => option.value === "light.strip")?.textContent, "Strip");
+  assert.equal(select.options.some(option => option.value === "switch.fan"), false);
+  assert.equal(select.value, "light.missing");
+  select.value = "light.strip";
+  select.events.change();
+  elements.get("apply-tile").events.click();
+  await elements.get("save-tiles").events.click();
+  const saved = requests.find(r => r.url === "/admin/tiles?folder=0" && r.options.method === "PUT");
+  assert.equal(JSON.parse(saved.options.body)[0].entity_id, "light.strip");
+  assert.equal(JSON.parse(saved.options.body)[0].wled_entity, undefined);
+  assert.match(saved.options.body, /"future":18446744073709551616/);
+});
+
+test("WLED discovery retries and preserves manually entered IDs", async () => {
+  let valid = false;
+  const { elements, requests } = await adminPage(false, {
+    tiles: { 0: '[{"type":21,"entity_id":"light.old"}]' },
+    gallery: async request => ({ body: request.action === "start" ? { token: 7 }
+      : request.action === "close" ? { closed: true }
+      : { pending: false, entities: valid ? ["switch.fan"] : ["camera.wrong"] } })
+  });
+  assert.equal(elements.get("wled-status").textContent, "Invalid light entity list");
+  assert.ok(requests.some(r => r.url === "/admin/gallery/browse" &&
+    JSON.parse(r.options.body).source === "switches" && JSON.parse(r.options.body).action === "close"));
+  const input = elements.get("tile-entity"), select = elements.get("tile-wled");
+  input.value = "light.manual";
+  input.events.input();
+  assert.equal(select.value, "light.manual");
+  valid = true;
+  elements.get("refresh-wled").events.click();
+  await flushGallery();
+  assert.equal(elements.get("wled-status").textContent, "No lights found.");
+  assert.equal(select.value, "light.manual");
+  elements.get("apply-tile").events.click();
+  assert.equal(JSON.parse(elements.get("tiles").value)[0].entity_id, "light.manual");
+});
+
+test("media tiles offer discovered media players and save the selected entity ID", async () => {
+  const { elements, requests } = await adminPage(false, {
+    tiles: { 0: '[{"type":15,"media_entity":"media_player.missing","future":18446744073709551616}]' },
+    gallery: async request => {
+      assert.equal(request.source, "media_players");
+      return { body: request.action === "start" ? { token: 7 }
+        : { pending: false, entities: ["media_player.lounge"], names: ["Lounge"] } };
+    }
+  });
+  const select = elements.get("tile-media-player");
+  assert.ok(select, "media tiles must have an entity selector");
+  assert.equal(elements.get("tile-media-player-fields").hidden, false);
+  assert.equal(select.options.find(option => option.value === "media_player.lounge")?.textContent, "Lounge");
+  assert.equal(select.value, "media_player.missing");
+  select.value = "media_player.lounge";
+  select.events.change();
+  elements.get("apply-tile").events.click();
+  await elements.get("save-tiles").events.click();
+  const saved = requests.find(r => r.url === "/admin/tiles?folder=0" && r.options.method === "PUT");
+  assert.equal(JSON.parse(saved.options.body)[0].entity_id, "media_player.lounge");
+  assert.equal(JSON.parse(saved.options.body)[0].media_entity, undefined);
+  assert.match(saved.options.body, /"future":18446744073709551616/);
+});
+
+test("media player discovery can be retried without losing manual entry", async () => {
+  let valid = false;
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":15,"entity_id":"media_player.old"}]' },
+    gallery: async request => ({ body: request.action === "start" ? { token: 7 }
+      : { pending: false, entities: valid ? ["media_player.lounge"] : ["light.room"] } })
+  });
+  assert.equal(elements.get("media-player-status").textContent, "Invalid media player entity list");
+  const input = elements.get("tile-entity"), select = elements.get("tile-media-player");
+  input.value = "media_player.manual";
+  input.events.input();
+  assert.equal(select.value, "media_player.manual");
+  valid = true;
+  elements.get("refresh-media_players").events.click();
+  await flushGallery();
+  assert.equal(select.value, "media_player.manual");
+  elements.get("apply-tile").events.click();
+  assert.equal(JSON.parse(elements.get("tiles").value)[0].entity_id, "media_player.manual");
+});
+
+test("sensor tiles offer discovered sensors and save the selected entity ID", async () => {
+  const { elements, requests } = await adminPage(false, {
+    tiles: { 0: '[{"type":1,"sensor_entity":"sensor.missing","future":18446744073709551616}]' },
+    gallery: async request => {
+      assert.equal(request.source, "sensors");
+      return { body: request.action === "start" ? { token: 7 }
+        : { pending: false, entities: ["sensor.room", "binary_sensor.door"], names: ["Room temperature", "Door"] } };
+    }
+  });
+  const select = elements.get("tile-sensor");
+  assert.ok(select, "sensor tiles must have an entity selector");
+  assert.equal(elements.get("tile-sensor-picker-fields").hidden, false);
+  assert.equal(elements.get("tile-entity-fields").hidden, true);
+  assert.equal(select.options.find(option => option.value === "sensor.room")?.textContent, "Room temperature");
+  assert.equal(select.options.find(option => option.value === "binary_sensor.door")?.textContent, "Door");
+  assert.equal(select.value, "sensor.missing");
+  select.value = "sensor.room";
+  select.events.change();
+  elements.get("apply-tile").events.click();
+  await elements.get("save-tiles").events.click();
+  const saved = requests.find(r => r.url === "/admin/tiles?folder=0" && r.options.method === "PUT");
+  assert.equal(JSON.parse(saved.options.body)[0].entity_id, "sensor.room");
+  assert.equal(JSON.parse(saved.options.body)[0].sensor_entity, undefined);
+  assert.match(saved.options.body, /"future":18446744073709551616/);
+});
+
+test("sensor discovery errors retain manual entry and can be retried", async () => {
+  let valid = false;
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":1,"entity_id":"sensor.old"}]' },
+    gallery: async request => ({ body: request.action === "start" ? { token: 7 }
+      : { pending: false, entities: valid ? ["sensor.room"] : ["light.room"] } })
+  });
+  assert.equal(elements.get("sensor-status").textContent, "Invalid sensor entity list");
+  const input = elements.get("tile-entity"), select = elements.get("tile-sensor");
+  input.value = "input_number.custom";
+  input.events.input();
+  assert.equal(select.value, "input_number.custom");
+  valid = true;
+  elements.get("refresh-sensors").events.click();
+  await flushGallery();
+  assert.equal(select.value, "input_number.custom");
+  elements.get("apply-tile").events.click();
+  assert.equal(JSON.parse(elements.get("tiles").value)[0].entity_id, "input_number.custom");
+});
+
 test("switch tiles select HA switches or lights without changing legacy or unknown data", async () => {
   const { elements, requests } = await adminPage(false, {
     tiles: { 0: '[{"type":5,"switch_entity":"switch.missing","future":18446744073709551616}]' },
@@ -591,7 +919,7 @@ test("switch tiles select HA switches or lights without changing legacy or unkno
   elements.get("apply-tile").events.click();
   const source = elements.get("tiles").value;
   assert.equal(JSON.parse(source)[0].entity_id, "light.kitchen");
-  assert.equal(JSON.parse(source)[0].switch_entity, "switch.missing");
+  assert.equal(JSON.parse(source)[0].switch_entity, undefined);
   assert.match(source, /"future":18446744073709551616/);
   await elements.get("save-tiles").events.click();
   const saved = requests.find(r => r.url === "/admin/tiles?folder=0" && r.options.method === "PUT");
@@ -618,7 +946,7 @@ test("switch tiles discover and save boolean helpers", async () => {
   await elements.get("save-tiles").events.click();
   const saved = requests.find(r => r.url === "/admin/tiles?folder=0" && r.options.method === "PUT");
   assert.equal(JSON.parse(saved.options.body)[0].entity_id, "input_boolean.guest_mode");
-  assert.equal(JSON.parse(saved.options.body)[0].switch_entity, "switch.missing");
+  assert.equal(JSON.parse(saved.options.body)[0].switch_entity, undefined);
   assert.match(saved.options.body, /"future":18446744073709551616/);
 });
 
@@ -794,7 +1122,7 @@ test("climate tiles offer friendly-name choices, preserve legacy fields and stor
   await elements.get("save-tiles").events.click();
   const saved = requests.find(request => request.url === "/admin/tiles?folder=0" && request.options.method === "PUT");
   assert.equal(JSON.parse(saved.options.body)[0].entity_id, "climate.bedroom");
-  assert.equal(JSON.parse(saved.options.body)[0].climate_entity, "climate.missing");
+  assert.equal(JSON.parse(saved.options.body)[0].climate_entity, undefined);
   assert.match(saved.options.body, /"future":18446744073709551616/);
   assert.ok(!saved.options.body.includes("Bedroom"));
 });
@@ -840,7 +1168,7 @@ test("camera tiles discover HA cameras, preserve unavailable selections and save
   const source = elements.get("tiles").value;
   assert.equal(JSON.parse(source)[0].entity_id, "camera.garden");
   assert.match(source, /"future":18446744073709551616/);
-  assert.equal(JSON.parse(source)[0].camera_entity, "camera.missing");
+  assert.equal(JSON.parse(source)[0].camera_entity, undefined);
   await elements.get("save-tiles").events.click();
   const saved = requests.find(r => r.url === "/admin/tiles?folder=0" && r.options.method === "PUT");
   assert.equal(JSON.parse(saved.options.body)[0].entity_id, "camera.garden");
@@ -1150,6 +1478,32 @@ test("admin opens without a PIN and adds the anti-CSRF header on writes", async 
   await elements.get("save-tiles").events.click();
   const write = requests.find(request => request.options.method === "PUT");
   assert.equal(write.options.headers.get("X-HATi-Admin"), "1");
+});
+
+test("screenshot button requests a PNG using the in-memory Admin PIN", async () => {
+  const { elements, requests } = await adminPage(true, { screenshot: true });
+  if (!elements.has("token")) elements.set("token", { value: "" });
+  elements.get("token").value = "0123";
+  await elements.get("login-form").events.submit({ preventDefault() {} });
+  await elements.get("capture-screenshot").events.click();
+  const request = requests.find(request => request.url === "/admin/screenshot");
+  assert.equal(new Headers(request.options.headers).get("Authorization"), "Bearer 0123");
+  assert.equal(elements.get("screenshot-preview").src, "blob:test-screenshot");
+  assert.equal(elements.get("screenshot-preview").hidden, false);
+});
+
+test("screenshot reports firmware mismatch and returns to login when the PIN changes", async () => {
+  const { elements, setPin } = await adminPage(true, { screenshot: "unsupported" });
+  if (!elements.has("token")) elements.set("token", { value: "" });
+  elements.get("token").value = "0123";
+  await elements.get("login-form").events.submit({ preventDefault() {} });
+  await elements.get("capture-screenshot").events.click();
+  assert.equal(elements.get("message").textContent, "Screenshot requires updated firmware.");
+  setPin("9999");
+  await elements.get("capture-screenshot").events.click();
+  assert.equal(elements.get("login").hidden, false);
+  assert.equal(elements.get("editor").hidden, true);
+  assert.equal(elements.get("message").textContent, "Screenshot request failed (401)");
 });
 
 test("admin requires the PIN and returns to login after a PIN change", async () => {

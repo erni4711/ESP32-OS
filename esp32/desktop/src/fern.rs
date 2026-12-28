@@ -28,6 +28,7 @@ use kern::netz::{self, fehler::EWOULDBLOCK};
 use kern::sprache::t;
 use kern::sys;
 use std::collections::VecDeque;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 8081;
@@ -67,8 +68,8 @@ pub fn stand() -> String {
 
 // --------------------------------------------------------------- Eingabe
 
-/// Finger aus der Ferne: Ring mit einem Schreiber (dieses Programm) und
-/// einem Leser (`Desktop::update`). Eintrag: [`UNTEN`] | x << 16 | y, 0 = los.
+/// Finger aus der Ferne: Schreiber und Leser werden durch `SITZUNG` serialisiert.
+/// Eintrag: [`UNTEN`] | x << 16 | y, 0 = los.
 static RING: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
 static SCHREIB: AtomicU32 = AtomicU32::new(0);
 static LESE: AtomicU32 = AtomicU32::new(0);
@@ -88,30 +89,53 @@ const MINDESTENS: u32 = 60;
 static PULS: AtomicU32 = AtomicU32::new(0);
 const STILL: u32 = 250;
 
-fn einreihen(e: u32, bewegung: bool) {
+struct Sitzungsstand {
+    naechste: u64,
+    aktuelle: Option<u64>,
+    los_melden: bool,
+}
+
+static SITZUNG: Mutex<Sitzungsstand> = Mutex::new(Sitzungsstand {
+    naechste: 0,
+    aktuelle: None,
+    los_melden: false,
+});
+
+fn einreihen(e: u32, bewegung: bool) -> bool {
     let s = SCHREIB.load(Relaxed);
     // Bewegungen dürfen ausfallen, Aufsetzen und Loslassen nicht (dafür
     // bleiben 16 Plätze frei)
     if s.wrapping_sub(LESE.load(Acquire)) >= if bewegung { 48 } else { 64 } {
-        return;
+        return false;
     }
     RING[(s % 64) as usize].store(e, Relaxed);
     SCHREIB.store(s.wrapping_add(1), Release);
+    true
 }
 
-/// Ferne Berührung beenden und alles Wartende verwerfen (nur der Leser,
-/// `Desktop::update`): jemand tippt am Gerät.
-pub fn loslassen() {
+fn loslassen_intern() {
     LESE.store(SCHREIB.load(Acquire), Release);
     AKTUELL.store(0, Relaxed);
+}
+
+/// Ferne Berührung beenden und alles Wartende verwerfen: jemand tippt am Gerät.
+pub fn loslassen() {
+    let _sitzung = SITZUNG.lock().expect("Fernbedienung: Sitzungslock");
+    loslassen_intern();
 }
 
 /// Lage des fernen Fingers für dieses Bild (`ms` = Zeit der Gesten); vom
 /// Desktop einmal je Bild gerufen.
 pub fn finger(ms: u64) -> Option<(i32, i32)> {
     let ms = ms as u32;
+    let mut sitzung = SITZUNG.lock().expect("Fernbedienung: Sitzungslock");
+    if sitzung.los_melden {
+        sitzung.los_melden = false;
+        SEIT.store(ms, Relaxed);
+        return None;
+    }
     if AKTUELL.load(Relaxed) & UNTEN != 0 && LESE.load(Relaxed) == SCHREIB.load(Acquire) && sys::zeitzaehler().wrapping_sub(PULS.load(Relaxed)) > STILL {
-        loslassen();
+        loslassen_intern();
         SEIT.store(ms, Relaxed);
     }
     let mut l = LESE.load(Relaxed);
@@ -151,6 +175,76 @@ enum Taste {
     Code(u32),
 }
 
+/// Ownership of remote input, shared by all transports.
+///
+/// The transport must authenticate its client before calling `beginnen`, and
+/// must drop the session on disconnect or timeout. A new session invalidates
+/// the old one; callers must stop sending screen data when `ist_aktiv` is false.
+pub struct FernSitzung {
+    id: u64,
+    unten: bool,
+    tasten: VecDeque<Taste>,
+}
+
+impl FernSitzung {
+    pub fn beginnen() -> Self {
+        let mut stand = SITZUNG.lock().expect("Fernbedienung: Sitzungslock");
+        stand.los_melden |= AKTUELL.load(Relaxed) & UNTEN != 0;
+        loslassen_intern();
+        stand.naechste = stand.naechste.checked_add(1).expect("Fernbedienung: Sitzungsnummern erschoepft");
+        stand.aktuelle = Some(stand.naechste);
+        Self { id: stand.naechste, unten: false, tasten: VecDeque::new() }
+    }
+
+    pub fn ist_aktiv(&self) -> bool {
+        SITZUNG.lock().expect("Fernbedienung: Sitzungslock").aktuelle == Some(self.id)
+    }
+
+    /// Returns `None` after takeover, otherwise whether a frame was acknowledged.
+    pub fn nachricht(&mut self, m: &str) -> Option<bool> {
+        let mut stand = SITZUNG.lock().expect("Fernbedienung: Sitzungslock");
+        if stand.aktuelle != Some(self.id) { return None; }
+        let unten = self.unten;
+        let schreib = SCHREIB.load(Relaxed);
+        let bestaetigt = nachricht(m, &mut self.unten, &mut self.tasten);
+        if unten && !self.unten && schreib == SCHREIB.load(Relaxed) {
+            stand.los_melden |= AKTUELL.load(Relaxed) & UNTEN != 0;
+            loslassen_intern();
+        }
+        self.tasten.truncate(4096);
+        Some(bestaetigt)
+    }
+
+    /// Deliver queued keys, returning false if another session took over.
+    pub fn tippen(&mut self) -> bool {
+        let stand = SITZUNG.lock().expect("Fernbedienung: Sitzungslock");
+        if stand.aktuelle != Some(self.id) { return false; }
+        let mut frei = if self.tasten.is_empty() { 0 } else { sys::eingabe::tasten_frei().saturating_sub(TASTEN_RESERVE) };
+        while frei > 0
+            && let Some(t) = self.tasten.pop_front()
+        {
+            match t {
+                Taste::Zeichen(c) => crate::tastatur::senden(c),
+                Taste::Code(c) => sys::eingabe::taste(c),
+            }
+            frei -= 1;
+        }
+        true
+    }
+}
+
+impl Drop for FernSitzung {
+    fn drop(&mut self) {
+        let mut stand = SITZUNG.lock().expect("Fernbedienung: Sitzungslock");
+        if stand.aktuelle != Some(self.id) { return; }
+        if self.unten && !einreihen(0, false) {
+            stand.los_melden |= AKTUELL.load(Relaxed) & UNTEN != 0;
+            loslassen_intern();
+        }
+        stand.aktuelle = None;
+    }
+}
+
 /// Tastencode (Funktion 2) zu einem Tastennamen des Browsers.
 fn taste(name: &str) -> Option<u32> {
     Some(match name {
@@ -179,7 +273,7 @@ fn logisch(x: i32, y: i32) -> (i32, i32) {
 }
 
 /// Eine Nachricht des Browsers; Tasten kommen nach `tasten` (siehe
-/// [`Gast::tippen`]). Liefert true bei „z“ (Bild gezeichnet). „p“ ist nur
+/// [`FernSitzung::tippen`]). Liefert true bei „z“ (Bild gezeichnet). „p“ ist nur
 /// ein Lebenszeichen.
 fn nachricht(m: &str, unten: &mut bool, tasten: &mut VecDeque<Taste>) -> bool {
     let mut z = m.chars();
@@ -202,12 +296,12 @@ fn nachricht(m: &str, unten: &mut bool, tasten: &mut VecDeque<Taste>) -> bool {
             {
                 *unten = true;
                 let (x, y) = logisch(x, y);
-                einreihen(UNTEN | (x as u32) << 16 | y as u32, art == 'm');
+                let _ = einreihen(UNTEN | (x as u32) << 16 | y as u32, art == 'm');
             }
         }
         'u' if *unten => {
             *unten = false;
-            einreihen(0, false);
+            let _ = einreihen(0, false);
         }
         'w' => {
             // nicht, während irgendwo ein Finger aufliegt (das Rad liesse
@@ -452,9 +546,7 @@ struct Gast {
     ein: Vec<u8>,
     /// letztes Bild ist gezeichnet
     bereit: bool,
-    unten: bool,
-    /// Tasten, die noch auf Platz im Programm warten
-    tasten: VecDeque<Taste>,
+    sitzung: FernSitzung,
     /// Letzte übertragene Revision jedes Streifens.
     streifen_gesehen: Vec<Option<u32>>,
     /// Nächste Zeile und ob ein fragmentiertes Bild begonnen wurde.
@@ -471,33 +563,10 @@ struct Gast {
     zeiten: [u32; 3],
 }
 
-impl Drop for Gast {
-    fn drop(&mut self) {
-        // ein gehaltener Finger bliebe sonst für immer liegen
-        if self.unten {
-            einreihen(0, false);
-        }
-    }
-}
-
 impl Gast {
     /// `alt`: Prüfwerte der leeren, schwarzen Zeichenfläche im Browser
     fn neu(v: Verbindung, von: String, ein: Vec<u8>, alt: Vec<u64>, hoehe: usize) -> Gast {
-        Gast { v, von, ein, bereit: true, unten: false, tasten: VecDeque::new(), alt, gesehen: None, streifen_gesehen: vec![None; hoehe.div_ceil(STREIFEN)], lauf: None, zuletzt: Instant::now(), bilder: 0, bytes: 0, zeiten: [0; 3] }
-    }
-
-    /// Wartende Tasten weitergeben, solange das Programm Platz hat.
-    fn tippen(&mut self) {
-        let mut frei = if self.tasten.is_empty() { 0 } else { sys::eingabe::tasten_frei().saturating_sub(TASTEN_RESERVE) };
-        while frei > 0
-            && let Some(t) = self.tasten.pop_front()
-        {
-            match t {
-                Taste::Zeichen(c) => crate::tastatur::senden(c),
-                Taste::Code(c) => sys::eingabe::taste(c),
-            }
-            frei -= 1;
-        }
+        Gast { v, von, ein, bereit: true, sitzung: FernSitzung::beginnen(), alt, gesehen: None, streifen_gesehen: vec![None; hoehe.div_ceil(STREIFEN)], lauf: None, zuletzt: Instant::now(), bilder: 0, bytes: 0, zeiten: [0; 3] }
     }
 
     /// Nachrichten lesen; false = Verbindung zu Ende.
@@ -522,10 +591,12 @@ impl Gast {
             ab += n;
             match art {
                 1 => {
-                    if let Ok(m) = core::str::from_utf8(&inhalt)
-                        && nachricht(m, &mut self.unten, &mut self.tasten)
-                    {
-                        self.bereit = true;
+                    if let Ok(m) = core::str::from_utf8(&inhalt) {
+                        match self.sitzung.nachricht(m) {
+                            Some(true) => self.bereit = true,
+                            Some(false) => {}
+                            None => return false,
+                        }
                     }
                 }
                 8 => return false,
@@ -540,10 +611,7 @@ impl Gast {
             }
         }
         self.ein.drain(..ab);
-        // eine Seite schickt höchstens 500 eingefügte Zeichen am Stück
-        self.tasten.truncate(4096);
-        self.tippen();
-        true
+        self.sitzung.tippen()
     }
 
     /// Einen Streifen senden; Netz-I/O findet nie während der Aufnahme statt.
@@ -875,7 +943,7 @@ pub fn programm() {
             }
         }
         if let Some(g) = &mut gast {
-            let weiter = g.lesen() && if kern::mass::display().eins() {
+            let weiter = g.sitzung.ist_aktiv() && g.lesen() && if kern::mass::display().eins() {
                 g.bild_nativ(&mut puffer, h, &mut aus)
             } else {
                 g.bild_skaliert(&mut puffer, &mut feld, &mut aus)
@@ -889,6 +957,9 @@ pub fn programm() {
                 sys::debug_text(&format!("Fernbedienung: {} (je Bild lesen {l}, kodieren {v}, senden {s} ms)", STAND.holen()));
             }
             if !weiter {
+                if !g.sitzung.ist_aktiv() {
+                    let _ = netz::senden(g.v.nr, &[0x88, 2, 0x0F, 0xA0], netz::MSG_DONTWAIT);
+                }
                 sys::debug_text(&format!("Fernbedienung: getrennt nach {} Bildern, {} KB", g.bilder, g.bytes / 1024));
                 gast = None;
                 STAND.setzen("wartet");

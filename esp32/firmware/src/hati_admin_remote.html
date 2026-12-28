@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>ESP32-OS Remote</title>
+  <style>
+    :root { color-scheme: dark; font: 16px system-ui, sans-serif; background: #101820; color: #e7edf3; }
+    body { margin: 0; }
+    header { display: flex; align-items: center; gap: .75rem; padding: .6rem; }
+    #status { flex: 1; }
+    button, input { font: inherit; padding: .5rem; }
+    #login { padding: 1rem; }
+    #screen { display: flex; justify-content: center; align-items: center; }
+    canvas { touch-action: none; max-width: 100%; max-height: calc(100vh - 5rem); outline: none; }
+    #keyboard-input { position: fixed; left: -100px; opacity: 0; }
+    [hidden] { display: none !important; }
+  </style>
+  <script src="/hati_admin_remote.js" defer></script>
+</head>
+<body>
+  <header><strong>ESP32-OS Remote</strong><span id="status" role="status">Connecting...</span>
+    <button id="keyboard" type="button" hidden>Keyboard</button>
+    <button id="reconnect" type="button" hidden>Reconnect</button>
+  </header>
+  <form id="login" hidden>
+    <label>Admin PIN <input id="pin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" minlength="4" maxlength="8" autocomplete="off" required></label>
+    <button type="submit">Connect</button>
+  </form>
+  <div id="screen"><canvas id="canvas" tabindex="0" hidden></canvas></div>
+  <input id="keyboard-input" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false">
+</body>
+</html>

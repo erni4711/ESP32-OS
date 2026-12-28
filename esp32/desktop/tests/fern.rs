@@ -438,6 +438,90 @@ fn fernbedienung() {
     d.bis(|| sys::eingabe::beruehrung().is_none() && !fern::aktiv(), "losgelassen");
     d.bis(|| fern::stand() == "wartet", "wieder frei");
 
+    #[cfg(feature = "hati")]
+    {
+        use desktop::fern_admin::{AdminRemote, Error};
+        let token = "0123456789abcdef0123456789abcdef";
+        let mut remote = AdminRemote::default();
+        let (width, height) = remote.start(token.into()).unwrap();
+        let mut image = vec![0; width * height];
+        let mut sequence = 0u32;
+        let mut matched = false;
+        for _ in 0..100 {
+            sequence += 1;
+            let body = format!("{token},{sequence}\n");
+            let reply = remote.step(body.as_bytes()).unwrap();
+            zeichnen(reply, width, &mut image);
+            let (w, _, pixels) = sys::foto();
+            let n = w * kern::mass::punkte(hoehe() - shell::LEISTE_H) as usize;
+            if image[..n].iter().zip(&pixels[..n]).all(|(&a, &b)| kern::grafik::von565(a) == b) {
+                matched = true;
+                break;
+            }
+            d.takt();
+        }
+        assert!(matched, "Admin remote reproduces the screen");
+        sequence += 1;
+        let down = format!("{token},{sequence}\nd{},{}", kern::mass::punkte(300), kern::mass::punkte(200));
+        let first = remote.step(down.as_bytes()).unwrap().to_vec();
+        assert_eq!(remote.step(down.as_bytes()).unwrap(), first);
+        assert!(matches!(remote.step(format!("{token},{sequence}\nu").as_bytes()), Err(Error::OutOfOrder)));
+        d.bis(|| sys::eingabe::beruehrung().is_some(), "Admin remote input");
+        sequence += 1;
+        assert!(remote.step(format!("{token},{sequence}\nu").as_bytes()).is_ok());
+        d.bis(|| sys::eingabe::beruehrung().is_none(), "Admin remote release");
+        sequence += 1;
+        assert!(remote.step(format!("{token},{sequence}\nd300,200").as_bytes()).is_ok());
+        d.bis(|| sys::eingabe::beruehrung().is_some(), "Admin remote holds touch");
+        assert!(matches!(remote.close("ffffffffffffffffffffffffffffffff"), Err(Error::Ended)));
+        assert!(remote.close(token).is_ok());
+        d.bis(|| sys::eingabe::beruehrung().is_none(), "Admin remote close releases touch");
+        remote.start(token.into()).unwrap();
+        let newer = fern::FernSitzung::beginnen();
+        assert!(matches!(remote.step(format!("{token},1\n").as_bytes()), Err(Error::Ended)));
+        drop(newer);
+    }
+
+    // Ein anderer Transport und der HTTP-Browser teilen dieselbe Sitzung.
+    let mut andere = fern::FernSitzung::beginnen();
+    assert_eq!(andere.nachricht(&format!("d{},{}", kern::mass::punkte(300), kern::mass::punkte(200))), Some(false));
+    d.bis(|| sys::eingabe::beruehrung().is_some(), "anderer Transport beruehrt");
+    let mut neuer = fern::FernSitzung::beginnen();
+    assert!(!andere.ist_aktiv());
+    assert_eq!(andere.nachricht("d1,1"), None);
+    assert_eq!(andere.nachricht("tX"), None);
+    assert!(!andere.tippen());
+    d.bis(|| sys::eingabe::beruehrung().is_none(), "Uebernahme laesst alten Finger los");
+    assert_eq!(neuer.nachricht(&format!("d{},{}", kern::mass::punkte(300), kern::mass::punkte(200))), Some(false));
+    d.bis(|| sys::eingabe::beruehrung().is_some(), "neuer Transport beruehrt");
+    drop(andere);
+    d.warten(100);
+    assert!(sys::eingabe::beruehrung().is_some(), "alte Sitzung laesst neuen Finger nicht los");
+
+    let b_extern = Browser::neu(port);
+    d.bis(|| !neuer.ist_aktiv() && sys::eingabe::beruehrung().is_none(), "HTTP uebernimmt anderen Transport");
+    assert_eq!(neuer.nachricht("d1,1"), None);
+    d.bis(|| b_extern.bilder() > 0, "HTTP nach Uebernahme verbunden");
+    b_extern.aufsetzen((300, 200));
+    d.bis(|| sys::eingabe::beruehrung().is_some(), "HTTP haelt Finger");
+    let mut letzte = fern::FernSitzung::beginnen();
+    d.bis(|| !b_extern.verbunden() && sys::eingabe::beruehrung().is_none(), "anderer Transport uebernimmt HTTP");
+    assert_eq!(*b_extern.grund.lock().unwrap(), 4000);
+    assert_eq!(letzte.nachricht(&format!("d{},{}", kern::mass::punkte(300), kern::mass::punkte(200))), Some(false));
+    d.bis(|| sys::eingabe::beruehrung().is_some(), "letzte Sitzung beruehrt");
+    drop(neuer);
+    d.warten(100);
+    assert!(sys::eingabe::beruehrung().is_some(), "abgeloeste Sitzung beeinflusst neue nicht");
+    for _ in 0..64 {
+        assert_eq!(letzte.nachricht("d10,10"), Some(false));
+    }
+    assert_eq!(letzte.nachricht("u"), Some(false));
+    d.bis(|| sys::eingabe::beruehrung().is_none(), "Loslassen trotz vollem Ring");
+    assert_eq!(letzte.nachricht(&format!("d{},{}", kern::mass::punkte(300), kern::mass::punkte(200))), Some(false));
+    d.bis(|| sys::eingabe::beruehrung().is_some(), "erneut beruehrt");
+    drop(letzte);
+    d.bis(|| sys::eingabe::beruehrung().is_none(), "Ende der Sitzung laesst Finger los");
+
     // Unsinn statt eines Rahmens: Verbindung zu, das Programm läuft weiter
     let b3 = Browser::neu(port);
     d.bis(|| b3.bilder() > 0, "dritter Browser");

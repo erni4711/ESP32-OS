@@ -16,6 +16,19 @@ pub fn label(rect: TileRect) -> TileRect {
     TileRect { x: rect.x + rect.width - 65, y: rect.y + rect.height - 71, width: 57, height: 26 }
 }
 
+pub fn mute_rect(rect: TileRect) -> TileRect {
+    TileRect { x: rect.x, y: rect.y + rect.height - 80, width: 45, height: 42 }
+}
+
+pub fn button_rect(rect: TileRect, index: i32) -> TileRect {
+    let center = rect.x + rect.width * (index + 1) / 4;
+    TileRect { x: center - 24, y: rect.y + rect.height - 45, width: 49, height: 45 }
+}
+
+fn contains(rect: TileRect, x: i32, y: i32) -> bool {
+    x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
+}
+
 pub fn supports(rect: TileRect) -> bool { rect.width >= 220 && rect.height >= 180 }
 
 pub fn artwork(rect: TileRect) -> Option<TileRect> {
@@ -24,7 +37,7 @@ pub fn artwork(rect: TileRect) -> Option<TileRect> {
     (side > 0).then_some(TileRect { x: rect.x + 8, y: rect.y + 8, width: side, height: side })
 }
 
-fn volume(state: Option<&EntityState>) -> Option<f64> {
+pub(super) fn volume(state: Option<&EntityState>) -> Option<f64> {
     let state = state.filter(|state| !matches!(state.state.as_str(), "unavailable" | "unknown"))?;
     let Some(EntityDetail::Media { volume, .. }) = &state.detail else { return None };
     volume.filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
@@ -47,14 +60,11 @@ fn hit(rect: TileRect, x: i32, y: i32) -> Option<Hit> {
         && y >= track.y - 10 && y < track.y + track.height + 10 {
         return Some(Hit::Volume);
     }
-    if x >= rect.x && x < rect.x + 45 && y >= rect.y + rect.height - 80 && y < rect.y + rect.height - 38 {
+    if contains(mute_rect(rect), x, y) {
         return Some(Hit::Mute);
     }
-    if y >= rect.y + rect.height - 45 && y < rect.y + rect.height {
-        for (index, action) in [Hit::Previous, Hit::PlayPause, Hit::Next].into_iter().enumerate() {
-            let center = rect.x + rect.width * (index as i32 + 1) / 4;
-            if (x - center).abs() <= 24 { return Some(action); }
-        }
+    for (index, action) in [Hit::Previous, Hit::PlayPause, Hit::Next].into_iter().enumerate() {
+        if contains(button_rect(rect, index as i32), x, y) { return Some(action); }
     }
     None
 }
