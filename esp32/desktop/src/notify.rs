@@ -565,6 +565,7 @@ fn text_x(n: &Notiz) -> i32 {
 }
 
 /// Programm „@notify“ (Parameter wie notify3).
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn programm() {
     let mut n = zerlegen(&kern::argumente());
     if n.zeilen.iter().all(|z| z.trim().is_empty()) {

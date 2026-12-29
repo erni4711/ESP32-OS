@@ -1172,6 +1172,7 @@ fn lautstaerke() -> f32 {
 
 /// Programm „radio“. Mit einer Adresse als Argument spielt es gleich diesen
 /// Sender; in die gespeicherte Liste kommt er dabei nicht.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn programm() {
     let mut z = Zustand { sender: sender_lesen(crate::konfig::radio().as_deref()), ..Default::default() };
     let adresse = kern::argumente();

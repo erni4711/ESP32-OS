@@ -304,8 +304,8 @@ fn viele_starts_ohne_leck() {
 
 /// X4 (Waveshare: Browser neben Musik und Dateimanager): Findet ein grosses
 /// Programm (ab 4 MB Heap) keinen so grossen Bereich, startet es mit dem
-/// grössten, der passt – höchstens 1/3 kleiner, sofort (kein Warten, wenn
-/// nichts mehr aufzuräumen ist). Kleine Programme und zu wenig Platz: „kein
+/// grössten, der passt – notfalls mit drei Achteln davon (28.12.), sofort
+/// (kein Warten, wenn nichts mehr aufzuräumen ist). Kleine Programme und zu wenig Platz: „kein
 /// Speicher“ wie bisher.
 #[test]
 fn grosses_programm_startet_mit_kleinerem_heap() {
@@ -321,8 +321,8 @@ fn grosses_programm_startet_mit_kleinerem_heap() {
     let t = Instant::now();
     let r = kern::starte_name("gross");
     let dauer = t.elapsed();
-    // nur 3 MB: kein Start (weniger als 2/3)
-    grenze.store(3 * 1024 * 1024, Ordering::SeqCst);
+    // nur 2 MB: kein Start (weniger als drei Achtel)
+    grenze.store(2 * 1024 * 1024, Ordering::SeqCst);
     let r3 = kern::starte_name("gross");
     // kleines Programm wird nicht verkleinert
     grenze.store(256 * 1024, Ordering::SeqCst);

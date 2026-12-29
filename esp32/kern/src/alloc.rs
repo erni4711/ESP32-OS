@@ -239,6 +239,10 @@ pub(crate) fn system_zaehlen(p: *mut u8, n: usize) -> *mut u8 {
         SYSTEM_BYTES.fetch_add(n as isize, Ordering::Relaxed);
         gross_zaehlen(n, true);
         #[cfg(not(target_os = "espidf"))]
+        if crate::bereichspool::enthaelt(p as usize) {
+            crate::bereichspool::UNGEZAEHLT.fetch_sub(n, Ordering::SeqCst);
+        }
+        #[cfg(not(target_os = "espidf"))]
         spur::belegt(p, n);
         #[cfg(not(target_os = "espidf"))]
         spur::pc_belegt(p, n);
@@ -429,10 +433,25 @@ pub(crate) fn im_pool<T: Copy>(n: usize, ort: Ort) -> Option<Vec<T>> {
 }
 
 /// Liegt ein Bild des Systems im Pool der Programme und ist weiter oben Platz
-/// dafür, zieht es dorthin um (true). Der Rufer hält, was es schützt.
+/// dafür, zieht es dorthin um (true), auch in die Lücke gleich über ihm, die
+/// kleiner ist als es selbst. Der Rufer hält, was es schützt.
 pub fn im_pool_hoeher<T: Copy>(v: &mut Vec<T>) -> bool {
     let ab = v.as_ptr() as usize;
-    crate::bereichspool::enthaelt(ab) && im_pool_nach(v, Ort::Ueber(ab))
+    if !crate::bereichspool::enthaelt(ab) || im_pool_nach(v, Ort::Ueber(ab)) {
+        return crate::bereichspool::enthaelt(ab);
+    }
+    let da = crate::bereichspool::umweg(ab) && im_pool_nach(v, Ort::Unter(ab));
+    if da {
+        // (nimmt eben jemand den Platz, rückt es das nächste Mal)
+        im_pool_nach(v, Ort::Um(ab));
+    }
+    da
+}
+
+/// Kleines, das immer bleibt, aus dem Pool holen: in den Heap des Systems,
+/// solange der es verträgt, sonst weiter nach oben (true: es zog um).
+pub fn aus_dem_weg<T: Copy>(v: &mut Vec<T>) -> bool {
+    aus_dem_pool(v) || im_pool_hoeher(v)
 }
 
 /// Dasselbe dorthin, wo `ort` sagt.
@@ -475,11 +494,11 @@ pub(crate) fn im_system<T>(n: usize) -> Option<Vec<T>> {
 }
 
 /// Liegt `v` im Pool, zieht es in den Heap des Systems um (true).
-pub(crate) fn aus_dem_pool<T: Copy>(v: &mut Vec<T>) -> bool {
+pub(crate) fn aus_dem_pool<T>(v: &mut Vec<T>) -> bool {
     crate::bereichspool::enthaelt(v.as_ptr() as usize)
         && crate::kern_abschnitt(|| {
             let Some(mut neu) = im_system(v.capacity()) else { return false };
-            neu.extend_from_slice(v);
+            neu.append(v);
             *v = neu;
             true
         })
@@ -530,7 +549,7 @@ impl Platz {
         // SAFETY: eigener Faden; sein Heap lebt, solange er läuft.
         let h = unsafe { f.as_ref()?.heap.as_ref()? };
         let l = Layout::array::<u16>(n).ok().filter(|l| l.size() > 0)?;
-        if h.frei() < l.size() + rest || h.groesster_freier_block() < l.size() + 1024 {
+        if h.frei() < l.size() + rest || !h.passt_am_stueck(l.size() + 1024) {
             return None;
         }
         crate::kern_abschnitt(|| {

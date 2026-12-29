@@ -68,6 +68,7 @@ pub mod umriss;
 pub(crate) mod pinsel;
 pub mod heap;
 pub mod memory_stats;
+pub mod nachher;
 pub mod netz;
 pub mod native;
 pub mod native_http;
@@ -115,7 +116,7 @@ pub mod zeiger;
 pub mod zufall;
 pub mod zuzweit;
 
-pub use alloc::{KernAlloc, grosse_bloecke, im_pool_hoeher, letzte_volle_belegung, notbelegungen, regionen, system_belegt};
+pub use alloc::{KernAlloc, aus_dem_weg, grosse_bloecke, im_pool_hoeher, letzte_volle_belegung, notbelegungen, regionen, system_belegt};
 #[cfg(not(target_os = "espidf"))]
 pub use alloc::spur::{AB_GROESSE as SPUR_AB_GROESSE, BEOBACHTER as SPUR_BEOBACHTER, pc_plattform_belegt, spur_offen, spur_starten};
 

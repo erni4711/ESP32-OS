@@ -15,6 +15,10 @@ static SCHLEIFE: AtomicBool = AtomicBool::new(false);
 static FOLGE: AtomicU32 = AtomicU32::new(0);
 static PAUSE: AtomicBool = AtomicBool::new(false);
 static LAUTSTAERKE: AtomicU32 = AtomicU32::new(100);
+/// Wer die Lautstärke braucht oder ändert (Tests laufen nebeneinander: Doom
+/// stellte sie leiser, während ein anderer die Musik mass).
+#[cfg(test)]
+pub(crate) static ALLEIN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static LAEUFT: AtomicBool = AtomicBool::new(false);
 /// GENMIDI-Lump der WAD (beim Start von Doom gesetzt).
 static GENMIDI: OnceLock<&'static [u8]> = OnceLock::new();
@@ -392,6 +396,8 @@ mod tests {
     #[test]
     fn e1m1_klingt() {
         let Some(w) = wad() else { return };
+        let _allein = ALLEIN.lock().unwrap_or_else(|e| e.into_inner());
+        LAUTSTAERKE.store(100, Relaxed);
         let mut m = MusikSpieler::new();
         m.spiele(lump(w, b"D_E1M1").expect("D_E1M1"), lump(w, b"GENMIDI").expect("GENMIDI"), true);
         let mut out = vec![0i16; 22050 * 4];

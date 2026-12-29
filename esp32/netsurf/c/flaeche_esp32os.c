@@ -18,6 +18,7 @@
  * KolibriOS-sys/socket.h, das gui.c fälschlich fände) */
 #include "../../kolibri/include/sys/ksys.h"
 
+#include <nsutils/time.h>
 #include <libnsfb.h>
 #include <libnsfb_plot.h>
 #include <libnsfb_event.h>
@@ -36,8 +37,11 @@ int netsurf_fb_main(int argc, char **argv);
 
 static int fx, fy, fw, fh;	/* Fenster (aussen) */
 static bool zu;			/* Schliessen gedrückt */
+static bool vom_rand;		/* Z100: vom Rand gewischt, noch nicht gemeldet */
 void ns_ende_schritt(const char *was);
 void ns_fenster_entfernen(void);
+extern void (*ns_zwischen)(void); /* c/spaet.c */
+extern bool ns_geht_zu;
 static uint32_t knoepfe;	/* letzter Stand der Maustasten */
 static int mx = -1, my = -1;	/* letzte Mausposition im Arbeitsbereich */
 /* Warteschlange: ein Kern-Ereignis kann mehrere nsfb-Ereignisse ergeben */
@@ -206,6 +210,35 @@ static void fenster_anlegen(int *breite, int *hoehe)
 	*hoehe = info.clientheight > 0 ? info.clientheight : 360;
 }
 
+/* Ein Knopf des Fensters: Kreuz oder Wischen vom Rand */
+static void knopf_holen(void)
+{
+	uint32_t id = _ksys_get_button();
+	if (id == 90)
+		vom_rand = true;
+	if (id == 1 && !zu) {
+		zu = ns_geht_zu = true; /* Schliessen-Knopf */
+		ns_ende_schritt(NULL);
+		/* Fenster gleich weg: das Sichern danach dauert (bis 4,7 s) */
+		ns_fenster_entfernen();
+	}
+}
+
+/* K350: Mitten in langer Arbeit gerufen (ns_zwischendurch). Eine Seite neu
+ * anzuordnen dauert am Board bis 1,1 s, und so lange blieb das Fenster nach
+ * dem Tipp auf das Kreuz stehen. Nur dieser Knopf: Alles andere könnte
+ * ändern, was gerade in Arbeit ist. */
+static void kreuz_pruefen(void)
+{
+	static uint64_t zuletzt;
+	uint64_t jetzt;
+	nsu_getmonotonic_ms(&jetzt);
+	if (zu || jetzt - zuletzt < 20)
+		return;
+	zuletzt = jetzt;
+	knopf_holen();
+}
+
 static int e_initialise(nsfb_t *nsfb)
 {
 	/* nsfb->width/height: vom Frontend (-w/-h = Arbeitsbereich) */
@@ -213,7 +246,8 @@ static int e_initialise(nsfb_t *nsfb)
 	nsfb->format = NSFB_FMT_RGB565;
 	nsfb->bpp = 16;
 	zeichner_waehlen(nsfb);
-	zu = false;
+	zu = ns_geht_zu = vom_rand = false;
+	ns_zwischen = kreuz_pruefen;
 	knoepfe = 0;
 	s_anfang = s_ende = 0;
 	fenster_zeichnen();
@@ -590,6 +624,13 @@ static bool e_input(nsfb_t *nsfb, nsfb_event_t *event, int timeout)
 	 * (ohne Scheduler, siehe c/ohne_js.c) */
 	ns_notreserve_takt();
 	ns_ohne_js_takt();
+	if (vom_rand) {
+		/* auf „Zurück“ tippen */
+		vom_rand = false;
+		bewegung(NS_ZURUECK_X, NS_ZURUECK_Y);
+		einreihen(NSFB_EVENT_KEY_DOWN, NSFB_KEY_MOUSE_1);
+		einreihen(NSFB_EVENT_KEY_UP, NSFB_KEY_MOUSE_1);
+	}
 	if (holen(event))
 		return true;
 	if (ns_wunsch_takt())
@@ -639,22 +680,9 @@ static bool e_input(nsfb_t *nsfb, nsfb_event_t *event, int timeout)
 		}
 		break;
 	}
-	case KSYS_EVENT_BUTTON: {
-		uint32_t id = _ksys_get_button();
-		if (id == 90) {
-			/* Z100: vom Rand gewischt – auf „Zurück“ tippen */
-			bewegung(NS_ZURUECK_X, NS_ZURUECK_Y);
-			einreihen(NSFB_EVENT_KEY_DOWN, NSFB_KEY_MOUSE_1);
-			einreihen(NSFB_EVENT_KEY_UP, NSFB_KEY_MOUSE_1);
-		}
-		if (id == 1 && !zu) {
-			zu = true; /* Schliessen-Knopf */
-			ns_ende_schritt(NULL);
-			/* Fenster gleich weg: das Sichern danach dauert (bis 4,7 s) */
-			ns_fenster_entfernen();
-		}
+	case KSYS_EVENT_BUTTON:
+		knopf_holen();
 		break;
-	}
 	default:
 		break;
 	}

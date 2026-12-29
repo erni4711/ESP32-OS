@@ -18,7 +18,7 @@
 //! Tipps gehen denselben Weg wie die des Bildschirms: [`finger`] liefert
 //! sie der Gestenerkennung in `Desktop::update`.
 
-use crate::dateiserver::{FH, FY, K_STOPP, K_WLAN, Verbindung, antwort, eigene_adresse, neuer_schluessel, stand_lage, stopp_lage};
+use crate::dateiserver::{FH, FY, K_STOPP, K_WLAN, STILL_FRIST, Verbindung, antwort, eigene_adresse, neuer_schluessel, stand_lage, stopp_lage};
 use crate::ui::{self, Art, Schrift};
 use core::sync::atomic::{
     AtomicBool, AtomicU32,
@@ -41,6 +41,9 @@ const FELD: usize = 16;
 /// Wird das kodierte Bild grösser, geht es in Teilen hinaus. So viel braucht
 /// im Massstab 1 das schlimmste Bild (Rauschen über den ganzen Bildschirm).
 const TEIL: usize = 500 * 1024;
+/// So viel geht auf einmal hinaus (der Sendepuffer am Board); dazwischen wird
+/// gelesen, was der Browser schickt.
+const PORTION: usize = 14400;
 /// Bestätigt der Browser ein Bild so lange nicht, ist er weg.
 const BILD_FRIST: Duration = Duration::from_secs(10);
 /// So lange darf eine Anfrage unvollständig sein (Browser öffnen gern
@@ -87,6 +90,12 @@ const MINDESTENS: u32 = 60;
 /// als losgelassen – sonst läge er für immer auf und das Gerät wäre nicht
 /// mehr zu bedienen.
 static PULS: AtomicU32 = AtomicU32::new(0);
+/// So lange braucht ein Streifen des Bilds mindestens (Tests).
+#[cfg(not(target_os = "espidf"))]
+pub static TEST_STREIFEN_MS: AtomicU32 = AtomicU32::new(0);
+/// So lange braucht das WLAN mindestens für [`PORTION`] (Tests).
+#[cfg(not(target_os = "espidf"))]
+pub static TEST_SENDEN_MS: AtomicU32 = AtomicU32::new(0);
 const STILL: u32 = 250;
 
 struct Sitzungsstand {
@@ -555,6 +564,10 @@ struct Gast {
     alt: Vec<u64>,
     /// Änderungszähler des letzten Bildes
     gesehen: Option<u32>,
+    /// Mitten in einem Rahmen darf kein anderer hinaus
+    mitten: bool,
+    /// Antwort auf ein Ping, die noch hinaus muss
+    pong: Vec<u8>,
     zuletzt: Instant,
     bilder: u32,
     bytes: u64,
@@ -566,7 +579,7 @@ struct Gast {
 impl Gast {
     /// `alt`: Prüfwerte der leeren, schwarzen Zeichenfläche im Browser
     fn neu(v: Verbindung, von: String, ein: Vec<u8>, alt: Vec<u64>, hoehe: usize) -> Gast {
-        Gast { v, von, ein, bereit: true, sitzung: FernSitzung::beginnen(), alt, gesehen: None, streifen_gesehen: vec![None; hoehe.div_ceil(STREIFEN)], lauf: None, zuletzt: Instant::now(), bilder: 0, bytes: 0, zeiten: [0; 3] }
+        Gast { v, von, ein, bereit: true, sitzung: FernSitzung::beginnen(), alt, gesehen: None, streifen_gesehen: vec![None; hoehe.div_ceil(STREIFEN)], lauf: None, mitten: false, pong: Vec::new(), zuletzt: Instant::now(), bilder: 0, bytes: 0, zeiten: [0; 3] }
     }
 
     /// Nachrichten lesen; false = Verbindung zu Ende.
@@ -601,21 +614,24 @@ impl Gast {
                 }
                 8 => return false,
                 9 => {
-                    let mut k = rahmen(10, inhalt.len());
-                    k.extend(inhalt);
-                    if !self.v.schreiben(&k) {
-                        return false;
-                    }
+                    self.pong = rahmen(10, inhalt.len());
+                    self.pong.extend(inhalt);
                 }
                 _ => {}
             }
         }
         self.ein.drain(..ab);
+        if !self.mitten && !self.pong.is_empty() && !self.v.schreiben(&core::mem::take(&mut self.pong)) {
+            return false;
+        }
         self.sitzung.tippen()
     }
 
     /// Einen Streifen senden; Netz-I/O findet nie während der Aufnahme statt.
     fn bild_nativ(&mut self, p: &mut kern::grafik::Puffer, hoehe: usize, aus: &mut Vec<u8>) -> bool {
+        if kern::start_laeuft() {
+            return true;
+        }
         if self.lauf.is_none() {
             if !self.bereit {
                 return self.zuletzt.elapsed() < BILD_FRIST;
@@ -625,6 +641,8 @@ impl Gast {
             }
         }
         let (y, mut begonnen) = self.lauf.unwrap_or((0, false));
+        #[cfg(not(target_os = "espidf"))]
+        std::thread::sleep(Duration::from_millis(TEST_STREIFEN_MS.load(Relaxed).into()));
         let zeilen = STREIFEN.min(hoehe - y);
         p.h = zeilen;
         let t = Instant::now();
@@ -637,6 +655,9 @@ impl Gast {
         };
         self.zeiten[0] += t.elapsed().as_micros() as u32;
         let ende = y + zeilen == hoehe;
+        if ende && (begonnen || stand.is_some()) {
+            self.bereit = false;
+        }
         if let Some(stand) = stand {
             aus.clear();
             aus.resize(RAHMEN_MAX, 0);
@@ -644,21 +665,17 @@ impl Gast {
             let t = Instant::now();
             kodieren(0, y, p.w, &p.px[..p.w * zeilen], aus);
             self.zeiten[1] += t.elapsed().as_micros() as u32;
-            let kopf = rahmen_teil(if begonnen { 0 } else { 2 }, aus.len() - RAHMEN_MAX, ende);
-            let ab = RAHMEN_MAX - kopf.len();
-            aus[ab..RAHMEN_MAX].copy_from_slice(&kopf);
-            self.bytes += (aus.len() - ab) as u64;
-            let t = Instant::now();
-            let ok = self.v.schreiben(&aus[ab..]);
-            self.zeiten[2] += t.elapsed().as_micros() as u32;
-            if !ok { return false; }
+            if !self.teil_senden(aus, begonnen, ende) { return false; }
             self.streifen_gesehen[y / STREIFEN] = Some(stand);
             begonnen = true;
         }
         if ende {
             if begonnen {
-                if stand.is_none() && !self.v.schreiben(&rahmen_teil(0, 0, true)) { return false; }
-                self.bereit = false;
+                if stand.is_none() {
+                    aus.clear();
+                    aus.resize(RAHMEN_MAX, 0);
+                    if !self.teil_senden(aus, true, true) { return false; }
+                }
                 self.bilder += 1;
             }
             self.lauf = None;
@@ -689,12 +706,24 @@ impl Gast {
         let mut begonnen = false;
         let mut geaendert = false;
         for s in 0..self.alt.len() / felder {
+            #[cfg(not(target_os = "espidf"))]
+            std::thread::sleep(Duration::from_millis(TEST_STREIFEN_MS.load(Relaxed).into()));
+            // Das ganze Bild dauert am Waveshare 0,45 s: Kommt so lange nicht
+            // an, dass der Finger weg ist, wird aus dem Tipp langes Drücken
+            if !self.lesen() {
+                return false;
+            }
             // der letzte Streifen reicht vielleicht über den Rand: dann höher
             // ansetzen
             let y = (s * STREIFEN).min(hoehe - STREIFEN);
             let t = Instant::now();
+            // Ein Programm, das startet, schafft Platz und braucht dafür immer
+            // wieder kurz die Fenster. Wer hier Streifen um Streifen liest,
+            // hält sie am Waveshare fast ohne Pause (28.12.: Der Browser
+            // startete erst nach 4,4 s oder gar nicht)
+            let start = kern::start_laeuft();
             // die Änderungen gelten ab dem Stand des ersten Streifens
-            let Some(stand) = sys::mitlesen_streifen(p, y as i32, self.gesehen.filter(|_| s == 0)) else {
+            let Some(stand) = (if start { None } else { sys::mitlesen_streifen(p, y as i32, self.gesehen.filter(|_| s == 0)) }) else {
                 if s == 0 {
                     return true;
                 }
@@ -727,6 +756,32 @@ impl Gast {
         self.teil_senden(aus, begonnen, true)
     }
 
+    /// Alles schreiben und dabei weiter lesen: Ein Bild braucht am Waveshare im
+    /// Mittel 0,4 s, stockt das WLAN, länger. Kam das Loslassen erst danach an,
+    /// wurde aus dem Tipp langes Drücken (29.12.: 1 von 795).
+    fn hinaus(&mut self, daten: &[u8]) -> bool {
+        let (mut n, mut fort) = (0, Instant::now());
+        while n < daten.len() {
+            match netz::senden(self.v.nr, &daten[n..daten.len().min(n + PORTION)], netz::MSG_DONTWAIT) {
+                Ok(k) if k > 0 => {
+                    #[cfg(not(target_os = "espidf"))]
+                    std::thread::sleep(Duration::from_millis(TEST_SENDEN_MS.load(Relaxed).into()));
+                    (n, fort) = (n + k, Instant::now());
+                }
+                Ok(_) | Err(EWOULDBLOCK) => {
+                    if fort.elapsed() > STILL_FRIST || self.v.warten() {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+            if !self.lesen() {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Schicken, was in `aus` steht (hinter dem Platz für den Rahmen), und
     /// `aus` für den nächsten Teil leeren.
     fn teil_senden(&mut self, aus: &mut Vec<u8>, begonnen: bool, ende: bool) -> bool {
@@ -735,7 +790,9 @@ impl Gast {
         aus[ab..RAHMEN_MAX].copy_from_slice(&kopf);
         self.bytes += (aus.len() - ab) as u64;
         let t = Instant::now();
-        let ok = self.v.schreiben(&aus[ab..]);
+        self.mitten = true;
+        let ok = self.hinaus(&aus[ab..]);
+        self.mitten = false;
         self.zeiten[2] += t.elapsed().as_micros() as u32;
         aus.truncate(RAHMEN_MAX);
         ok
@@ -934,8 +991,11 @@ pub fn programm() {
             neu |= v.neu;
             if neuer_gast {
                 sys::debug_text(&format!("Fernbedienung: verbunden mit {von}"));
-                // löst einen anderen Browser ab und sagt es ihm (Grund 4000)
-                if let Some(g) = gast.take() {
+                // löst einen anderen Browser ab und sagt es ihm (Grund 4000).
+                // (Wartet noch Ungelesenes, bricht das Schliessen die
+                // Verbindung ab, und der Grund kommt nicht an)
+                if let Some(mut g) = gast.take() {
+                    g.lesen();
                     let _ = netz::senden(g.v.nr, &[0x88, 2, 0x0F, 0xA0], netz::MSG_DONTWAIT);
                 }
                 gast = Some(Gast::neu(v, von, rest, schwarz(w, h, puffer.gh()), h));

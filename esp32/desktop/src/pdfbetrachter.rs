@@ -537,6 +537,7 @@ fn stueck_zeigen(z: &Zustand, v: &Vorlage) {
 }
 
 /// Ausschnitt der Seite (daneben der Grund des Fensters) in den Bildbereich.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 fn seite_zeigen(z: &Zustand) {
     let (aw, ah) = bereich();
     if let Some(v) = &z.vorlage {

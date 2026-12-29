@@ -31,16 +31,49 @@ fn der_reihe_nach() -> MutexGuard<'static, ()> {
     REIHE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Räumt gerade niemand? (Der Finger wartet nicht darauf.)
+pub(crate) fn reihe_frei() -> bool {
+    crate::kern_abschnitt(|| REIHE.try_lock().is_ok())
+}
+
 /// Ein Bild wäre gewichen, aber eben zeichnete jemand hinein oder daraus.
 static BESETZT: AtomicBool = AtomicBool::new(false);
 /// So oft wartet ein Start darauf noch.
 static GEDULD: AtomicU32 = AtomicU32::new(0);
 
-/// Ein Programm startet und braucht Platz: bis 200 ms Geduld mit Bildern, die
-/// gerade jemand in der Hand hat.
+/// So viele suchen Platz für ein Fenster oder haben ein gepacktes Bild in der
+/// Hand und brauchen dafür kurz die Welt ([`Eilig`]).
+static EILIG: AtomicU32 = AtomicU32::new(0);
+
+struct Eilig;
+
+impl Eilig {
+    fn neu() -> Eilig {
+        EILIG.fetch_add(1, Relaxed);
+        Eilig
+    }
+}
+
+impl Drop for Eilig {
+    fn drop(&mut self) {
+        EILIG.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Wer den Bildschirm nur mitliest ([`crate::sys::mitlesen`]), lässt den
+/// anderen den Vortritt: Die Fernbedienung hielt die Welt am Waveshare fast
+/// ohne Pause, jedes gepackte Bild (0,2 s Rechenzeit) wurde verworfen, und dem
+/// Startmenü fehlte der Platz (28.12.).
+pub(crate) fn eilig() -> bool {
+    EILIG.load(Relaxed) > 0
+}
+
+/// Ein Programm startet und braucht Platz: bis 0,5 s Geduld mit Bildern, die
+/// gerade jemand in der Hand hat (am Waveshare zeichnet ein grosses Fenster 230
+/// ms, unter Last länger).
 pub(crate) fn geduld_haben() {
     BESETZT.store(false, Relaxed);
-    GEDULD.store(50, Relaxed);
+    GEDULD.store(125, Relaxed);
 }
 
 /// War seit dem letzten Mal ein Bild besetzt, kurz warten: Es ist gleich
@@ -71,9 +104,27 @@ fn leeres_bild() -> Bild {
 /// Platz für ein Bild von `n` Byte: zuerst, was grosse Programme nicht
 /// benutzen ([`prozess::heap_abgeben`]), dann Zwischenspeicher räumen
 /// ([`glas::speicher_schaffen`]), dann Bilder zusammenrücken, dann
-/// Fensterbilder ablegen; false, wenn nichts mehr zu holen ist.
+/// Fensterbilder ablegen; false, wenn nichts mehr zu holen ist. War nur gerade
+/// eines besetzt, bis 200 ms darauf warten: Bei false endet das Programm.
 pub(crate) fn platz_schaffen(n: usize) -> bool {
-    platz_ohne_verlust(n) || ablegen(true) || wegwerfen()
+    let _eilig = Eilig::neu();
+    BESETZT.store(false, Relaxed);
+    for _ in 0..50 {
+        if platz_ohne_verlust(n) || ablegen(true) || wegwerfen() {
+            return true;
+        }
+        if !BESETZT.swap(false, Relaxed) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    false
+}
+
+/// Wie wenn einem Fenster `n` Byte fehlen (Tests).
+#[cfg(not(target_os = "espidf"))]
+pub fn platz_schaffen_test(n: usize) -> bool {
+    platz_schaffen(n)
 }
 
 /// Dasselbe, ohne dass ein Programm sein Fenster später neu holen muss: für
@@ -90,10 +141,97 @@ pub(crate) fn zusammenruecken(n: usize) -> bool {
     crate::bereichspool::stand().is_some_and(|s| s.0 >= n && s.1 < n) && beiseite()
 }
 
+/// Punkte der Arbeitsfläche in Byte: So gross ist das Bild fast jedes Fensters.
+fn ganzes_bild() -> usize {
+    let (l, o, r, u) = mit_welt(|w| w.arbeitsflaeche);
+    2 * crate::mass::display().anzahl((r - l + 1) as usize, (u - o + 1) as usize).unwrap_or(0)
+}
+
+/// Neben diesem Fenster vorn und so vielen anderen musste das zweite weichen
+/// ([`platz_fuer_vorn`]): Es bleibt gepackt, bis sich daran etwas ändert.
+static ENG: AtomicU32 = AtomicU32::new(0);
+
+fn vorn_und_wie_viele() -> u32 {
+    mit_welt(|w| {
+        let offen = w.slots.iter().flatten().filter(|f| f.fenster.is_some() && !f.name.starts_with('@')).count();
+        w.aktiv().and_then(|s| w.slots[s].as_ref()).map_or(0, |f| f.tid << 8 | offen as u32)
+    })
+}
+
+/// In Ruhe: Findet das Fenster vorn keinen Platz zum Rollen oder Blättern, die Bilder derer
+/// packen, von denen nichts zu sehen ist. Das zweite von vorn bleibt, wie es
+/// ist: Es kommt beim Verschieben zum Vorschein ([`hervorholen`]). (Waveshare
+/// 28.12., Einstellungen über Uhr, Wetter und Notizen: 14 statt 80 Bilder in
+/// 1,3 s, und zwei verdeckte Fenster hielten je 1,5 MB.)
+#[cfg_attr(target_os = "espidf", optimize(size))]
+pub fn platz_fuer_vorn() {
+    let genug = 2 * ganzes_bild() + 1024 * 1024;
+    let ab = |bleiben: usize| {
+        move |w: &Welt, s: usize| {
+            let zu_sehen = |&&t: &&usize| w.slots[t].as_ref().is_some_and(|f| !f.name.starts_with('@') && f.fenster.as_ref().is_some_and(|f| !f.minimiert));
+            w.verdeckt(s) && !w.stapel.iter().rev().filter(zu_sehen).take(bleiben).any(|&t| t == s)
+        }
+    };
+    let fehlt = || if crate::rollflaeche::ohne_ring() || crate::blaettern::steht_an() { Some(genug) } else { crate::rollflaeche::ohne_grund() };
+    while !crate::start_laeuft()
+        && let Some(genug) = fehlt()
+        && let Some(s) = crate::bereichspool::stand().filter(|s| s.1 < genug)
+    {
+        // (zuletzt rückt auch zusammen, was für alles nicht reicht: Neben drei
+        // Programmen waren im App-Store 3,2 MB frei, 2,3 fehlten zum Rollen,
+        // und das grösste Stück hatte 1,2)
+        if zusammenruecken(genug) || ablegen_von(true, &ab(2)) || zusammenruecken(s.0) {
+            continue;
+        }
+        // (kleine Stücke, die niemand verschieben kann, liegen verstreut:
+        // Neben drei Programmen waren 5,7 MB frei, am Stück 1,4, und der
+        // Kalender sprang um. Dann muss auch das zweite weichen)
+        let ring = crate::rollflaeche::ring_fehlt();
+        // (vorher das Startmenü: Es entsteht danach neu, wenn es noch passt. Es
+        // lag mitten im freien Platz, am Stück waren 1,8 MB, und Dateien,
+        // Taskmanager und App-Store rollten ohne Ring)
+        if s.1 < ring + 1024 && glas::merkbild_weg() {
+            continue;
+        }
+        if s.1 > ganzes_bild().max(ring) + 1024 && !crate::blaettern::steht_an() || !ablegen_von(true, &ab(1)) {
+            break;
+        }
+        ENG.store(vorn_und_wie_viele(), Relaxed);
+    }
+    // (neu anlegen, jetzt mit Glas darunter)
+    if crate::rollflaeche::ohne_grund().is_some_and(|n| crate::bereichspool::stand().is_none_or(|s| s.1 >= n)) {
+        crate::rollflaeche::bereite_weg();
+    }
+    crate::blaettern::glas_nachholen();
+    // (es versuchte es eben noch umsonst und wartete sonst 2 s)
+    mit_welt(|w| w.aktiv().and_then(|s| w.slots[s].as_mut()).map(|f| f.bereit_ab = 0));
+    fenster::wecken();
+}
+
+/// In Ruhe: Platz für ein zweites Bild eines grossen Fensters am Stück, wenn
+/// insgesamt genug frei ist. Ohne ihn hängt keine Seite am Finger, und nach
+/// einem Tipp fehlt der Übergang. (Waveshare 28.12., Kalender neben Startmenü,
+/// Übersicht und Tastatur, alle vorgezeichnet: 4 MB frei, am Stück 1,5.)
+#[cfg_attr(target_os = "espidf", optimize(size))]
+pub fn luft() {
+    let n = ganzes_bild();
+    // (etwas mehr als genau: Dann rückt es auch zusammen, wenn nur die Lücke
+    // eines anderen Bilds da ist)
+    while crate::abgang::an() && !eilig() && !crate::abgang::platz_fuer_bild(n + 1) && (kern_abschnitt(|| glas::merkbild_hinab(0)) || zusammenruecken(n + 1025)) {}
+}
+
 /// Etwas, das im Pool der Programme im Weg liegt, beiseite rücken.
 #[cfg_attr(target_os = "espidf", optimize(size))]
 pub(crate) fn beiseite() -> bool {
-    ruecken() || glas::desktop_ruecken() || gepackte_ruecken()
+    ruecken() || glas::desktop_ruecken() || gepackte_ruecken() || glas::kleines_ruecken() || slots_ruecken()
+}
+
+/// Dasselbe für die Liste der Fenster: Sie wächst mit der Zahl der Fäden, kam
+/// dabei in den Pool, wenn der Heap des Systems gerade knapp war, und blieb
+/// dort. (Waveshare 28.12.: 24 KB mitten im freien Platz; 8,8 MB waren frei,
+/// und der Browser, der 7,3 braucht, startete nicht.)
+fn slots_ruecken() -> bool {
+    kern_abschnitt(|| mit_welt(|w| crate::alloc::aus_dem_pool(&mut w.slots)))
 }
 
 /// Dasselbe für abgelegte Bilder, eines nach dem anderen: Ihre kleinen Stücke
@@ -122,6 +260,12 @@ fn gepackte_ruecken() -> bool {
 /// nach vorn, brauchen sie den Platz zurück.
 #[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn ablegen(alle: bool) -> bool {
+    ablegen_von(alle, &|_, _| true)
+}
+
+/// Dasselbe unter den Fenstern, für die `nur` gilt.
+#[cfg_attr(target_os = "espidf", optimize(size))]
+fn ablegen_von(alle: bool, nur: &dyn Fn(&Welt, usize) -> bool) -> bool {
     kern_abschnitt(|| {
         let _reihe = der_reihe_nach();
         let faelle: Vec<(usize, Bild, bool)> = mit_welt(|w| {
@@ -129,7 +273,7 @@ pub fn ablegen(alle: bool) -> bool {
                 let fz = w.slots[s].as_ref()?;
                 Some((s, fz.fenster.as_ref()?.buf.clone(), fz.name == "@icon"))
             };
-            w.stapel.iter().filter(|&&s| w.ablegbar(s, alle)).filter_map(fall).collect()
+            w.stapel.iter().filter(|&&s| nur(w, s) && w.ablegbar(s, alle)).filter_map(fall).collect()
         });
         let grund = glas::desktop_teilen();
         let da = faelle.into_iter().any(|(s, bild, genau)| {
@@ -140,6 +284,7 @@ pub fn ablegen(alle: bool) -> bool {
             // Nun zur Welt, mit dem Bild in der Hand: dazwischen darf niemand
             // hineinzeichnen. Umgekehrt wartet vielleicht jemand mit der Welt
             // auf das Bild, darum nur versuchen
+            let _eilig = Eilig::neu();
             for _ in 0..40 {
                 if let Some(mut g) = fenster::welt_versuchen() {
                     let Some(w) = g.as_mut() else { return false };
@@ -162,6 +307,7 @@ pub fn ablegen(alle: bool) -> bool {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
+            BESETZT.store(true, Relaxed);
             false
         });
         rahmen_nachholen();
@@ -178,6 +324,7 @@ fn rahmen_nachholen() {
 /// Letzter Ausweg: ein Bild, das niemand sieht und das auch gepackt zu gross
 /// ist (Fotos), vergessen. Kommt sein Fenster wieder zum Vorschein, malt sein
 /// Programm es neu; so lange steht da eine Fläche.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub(crate) fn wegwerfen() -> bool {
     kern_abschnitt(|| {
         let _reihe = der_reihe_nach();
@@ -186,6 +333,7 @@ pub(crate) fn wegwerfen() -> bool {
             let Some(f) = w.slots[s].as_mut().and_then(|f| f.fenster.as_mut()) else { return false };
             let Some(farbe) = f.bild_frei().map(|q| q.px[q.px.len() / 2]) else { return false };
             if Arc::strong_count(&f.buf) > 1 {
+                BESETZT.store(true, Relaxed);
                 return false;
             }
             let Some(g) = Gepackt::flaeche(f.w as usize, f.h as usize, crate::mass::display(), farbe) else { return false };
@@ -334,10 +482,12 @@ pub fn hervorholen() {
     if !crate::gepackt::gibt_es() {
         return;
     }
+    let eng = ENG.load(Relaxed);
+    let zwei = if eng != 0 && eng == vorn_und_wie_viele() { 1 } else { 2 };
     kern_abschnitt(|| {
         let oben: Vec<(u32, u32, Option<Arc<Gepackt>>)> = mit_welt(|w| {
             let programme = w.stapel.iter().rev().filter_map(|&s| w.slots[s].as_ref()).filter(|f| !f.name.starts_with('@'));
-            programme.filter_map(|f| Some((f.pid, f.tid, f.fenster.as_ref().filter(|f| !f.minimiert)?.gepackt.clone()))).take(2).collect()
+            programme.filter_map(|f| Some((f.pid, f.tid, f.fenster.as_ref().filter(|f| !f.minimiert)?.gepackt.clone()))).take(zwei).collect()
         });
         let Some(vorn) = oben.first().map(|o| o.0) else { return };
         let abgeben = !prozess::ist_elastisch(vorn);
@@ -393,7 +543,10 @@ pub fn ruecken() -> bool {
 /// rücken nach unten. Bereiche bleiben, wo sie sind; weicht das Bild erst
 /// später, ist da ein Loch, solange beide laufen (Waveshare 26.12., neben Uhr,
 /// Wetter und Notizen: 10,9 MB frei, davon 1,6 in so einem Loch, und der
-/// Browser startete nicht).
+/// Browser startete nicht). Ist unten kein Platz, weichen dafür
+/// Zwischenspeicher und verdeckte Bilder (28.12.: Der Pool war voll, „Dateien“
+/// lag dann mitten darin, und der Browser startete in 1 von 38 Versuchen
+/// nicht).
 #[cfg_attr(target_os = "espidf", optimize(size))]
 pub(crate) fn oben_platz(n: usize) {
     kern_abschnitt(|| {
@@ -401,38 +554,70 @@ pub(crate) fn oben_platz(n: usize) {
         // gleich wieder frei: Ein einziger Versuch liess das Loch am Board
         // trotzdem entstehen
         let mut versuche = 50;
-        for ab in crate::bereichspool::im_weg(n) {
-            if ab == 0 || glas::desktop_liegt(ab) || glas::merkbild_hinab(ab) {
+        glas::stuecke_hinab();
+        // Was nicht rückt: das Bild des Schreibtischs und was sonst niemand
+        // verschieben kann
+        let mut fest = [glas::desktop_bei(), 0, 0, 0];
+        let mut feste = 1;
+        while feste < fest.len() {
+            let ab = crate::bereichspool::im_weg(n, &fest);
+            if ab == 0 {
+                break;
+            }
+            if glas::merkbild_hinab(ab) {
                 continue;
             }
-            while !fenster_hinab(ab) && versuche > 0 {
-                versuche -= 1;
-                std::thread::sleep(std::time::Duration::from_millis(2));
+            match fenster_hinab(ab) {
+                Hinab::Besetzt if versuche > 0 => {
+                    versuche -= 1;
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Hinab::Da => {}
+                // Lieber jetzt als erst beim Start: Dort entstünde der Platz
+                // weiter unten, und das Programm läge genau darin
+                Hinab::KeinPlatz if glas::speicher_schaffen() || ablegen(true) => {}
+                _ => {
+                    fest[feste] = ab;
+                    feste += 1;
+                }
             }
             rahmen_nachholen();
         }
     })
 }
 
-/// Das Fensterbild bei `ab` weiter nach unten rücken; false: Es ist vielleicht
-/// eines, das gerade jemand benutzt.
+/// Ergebnis von [`fenster_hinab`].
+enum Hinab {
+    Da,
+    /// Vielleicht ist es eines, das gerade jemand benutzt.
+    Besetzt,
+    /// Weiter unten passt es nirgends hin.
+    KeinPlatz,
+    /// Dort liegt kein Fensterbild.
+    Anderes,
+}
+
+/// Das Fensterbild bei `ab` weiter nach unten rücken.
 #[cfg_attr(target_os = "espidf", optimize(size))]
-fn fenster_hinab(ab: usize) -> bool {
+fn fenster_hinab(ab: usize) -> Hinab {
     let _reihe = der_reihe_nach();
     let bilder: Vec<Bild> = mit_welt(|w| w.slots.iter().flatten().filter_map(|f| f.fenster.as_ref()).map(|f| f.buf.clone()).collect());
-    bilder.iter().fold(true, |frei, b| match wenn_frei(b) {
-        None => false,
-        Some(mut q) if q.px.as_ptr() as usize == ab => {
-            // (wie in `ruecken`)
-            let meins = Arc::strong_count(b) <= 2;
-            if meins {
+    let mut r = Hinab::Anderes;
+    for b in &bilder {
+        match wenn_frei(b) {
+            None => r = Hinab::Besetzt,
+            Some(mut q) if q.px.as_ptr() as usize == ab => {
+                // (wie in `ruecken`)
+                if Arc::strong_count(b) > 2 {
+                    return Hinab::Besetzt;
+                }
                 fenster::im_griff();
-                crate::alloc::im_pool_nach(&mut q.px, crate::bereichspool::Ort::Unter(ab));
+                return if crate::alloc::im_pool_nach(&mut q.px, crate::bereichspool::Ort::Unter(ab)) { Hinab::Da } else { Hinab::KeinPlatz };
             }
-            meins && frei
+            _ => {}
         }
-        _ => frei,
-    })
+    }
+    r
 }
 
 impl Gepackt {
@@ -533,10 +718,11 @@ impl Welt {
     }
 
     /// Abgelegte Fenster, die inzwischen anders aussehen sollten und wieder
-    /// zu sehen sind: neu zeichnen lassen.
+    /// zu sehen sind: neu zeichnen lassen. Hängt ein Fenster am Finger, erst
+    /// danach: Der Schreibtisch hielt es am Waveshare 0,2 s auf (29.12.).
     #[cfg_attr(target_os = "espidf", optimize(size))]
     pub(crate) fn abgelegte_wecken(&mut self) {
-        if !crate::gepackt::gibt_es() {
+        if !crate::gepackt::gibt_es() || self.zieht_eines() {
             return;
         }
         let jetzt = spaeter(0);

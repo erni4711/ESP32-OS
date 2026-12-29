@@ -921,6 +921,10 @@ pub struct FadenZ {
     pub rollt: (bool, bool),
     /// Rollt immer aus (Browser: eigene Bildlaufleisten).
     pub schwung: bool,
+    /// Wischschritte, seit das Programm zuletzt etwas gemalt hat: Steht seine
+    /// Seite (sie passt ganz ins Fenster oder ist am Ende), hält ein Finger
+    /// nichts an, sein Tipp gilt ([`Welt::rollt_ins_leere`]).
+    pub rad_umsonst: u8,
     /// Z81: letzter Knopfdruck, dessen Folgen noch nicht gezeichnet sind
     /// (ns), und der Weg des nächsten Übergangs (`sys::uebergang`).
     pub knopf_um: Option<u64>,
@@ -2617,6 +2621,7 @@ impl Welt {
             ungezeigt: false,
             rollt: (false, false),
             schwung: false,
+            rad_umsonst: 0,
             knopf_um: None,
             uebergang: 0,
             abgang_offen: None,
@@ -3094,7 +3099,10 @@ impl Welt {
             let (w, h) = (self.w as usize, self.h as usize);
             // (Fotos kommen in voller Auflösung an: jeder Gerätepunkt holt sich
             // seinen eigenen Bildpunkt)
-            let mut p = Puffer::fuer_display(w, h, 0);
+            // (ohne Platz bleibt das alte)
+            let Some(mut p) = Puffer::versuche(w, h, 0, crate::prozess::system_frei()) else {
+                return crate::sys::debug_text("Hintergrund: zu wenig Systemspeicher");
+            };
             let (w, h) = (p.gw(), p.gh());
             for y in 0..h {
                 for x in 0..w {
@@ -3249,6 +3257,27 @@ impl Welt {
         }
     }
 
+    /// Die Liste der Fenster mitten in den grössten freien Platz des Pools
+    /// legen (für Tests); wo sie liegt.
+    #[cfg(not(target_os = "espidf"))]
+    pub fn test_slots_im_pool(&mut self) -> Option<usize> {
+        use crate::bereichspool::Ort::Um;
+        crate::kern_abschnitt(|| {
+            let (ab, frei) = crate::bereichspool::test_groesste_luecke()?;
+            // (ein Block liegt immer oben in der Lücke)
+            let _oben = crate::alloc::im_pool::<u16>(frei / 4, Um(ab))?;
+            let bytes = self.slots.capacity() * size_of::<Option<FadenZ>>();
+            let platz = crate::alloc::im_pool::<u64>(bytes.div_ceil(8), Um(ab))?;
+            let mut platz = core::mem::ManuallyDrop::new(platz);
+            // SAFETY: frischer Block des Systems, gross genug und (128 Byte)
+            // gerade; `KernAlloc` gibt ihn nach der Adresse zurück.
+            let mut neu = unsafe { Vec::from_raw_parts(platz.as_mut_ptr().cast(), 0, self.slots.capacity()) };
+            neu.append(&mut self.slots);
+            self.slots = neu;
+            Some(self.slots.as_ptr() as usize)
+        })
+    }
+
     #[cfg(not(target_os = "espidf"))]
     pub(crate) fn beschreibung(&self) -> String {
         let mut t = String::new();
@@ -3278,6 +3307,21 @@ impl Welt {
                 !f.minimiert && self.steht(s, teil) && f.umriss(self.w).bedeckt((f.x, f.y, f.w, f.h), teil, mass)
             })
         })
+    }
+
+    /// Ist vom Fenster in Slot `s` im Rechteck `r` nichts zu sehen, weil dort
+    /// eines davor steht, das sich nicht bewegt (eines aus `stehen_still`)?
+    /// Dann muss niemand auf sein Bild warten. (Waveshare
+    /// 29.12.: Packte das System das Bild des verdeckten Schreibtischs, stand
+    /// auch das Fenster davor bis 0,45 s still.)
+    pub(crate) fn davor_gedeckt(&self, s: usize, r: Clip, stehen_still: &[usize]) -> bool {
+        // (als Karte ist auch ein verdecktes zu sehen)
+        if self.karten.is_some() {
+            return false;
+        }
+        let Some(k) = self.bedeckt(crate::mass::display(), r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0) else { return false };
+        let davor = self.stapel[k];
+        self.stapel.iter().position(|&x| x == s).is_some_and(|i| i < k) && stehen_still.contains(&davor)
     }
 
     /// Steht das Fenster in Slot `s` im Rechteck `r` schon ganz da (oder
@@ -4030,6 +4074,24 @@ impl Welt {
         passt
     }
 
+    /// Dasselbe, ohne auf ein Programm zu warten, das gerade zeichnet: dann
+    /// auch false. Der Aufrufer hält die Welt gesperrt, und so lange stünden
+    /// Anzeige und Eingabe (Waveshare 28.12., Fernbedienung offen: 449 ms).
+    pub(crate) fn komponieren_wenn_frei(&mut self, ziel: &mut Puffer, y: i32) -> bool {
+        let mut bilder = self.sichtbare_bilder();
+        bilder.extend(self.blatt_neues());
+        let (frei, besetzt) = bilder_sperren(&bilder);
+        if !besetzt.is_empty() {
+            return false;
+        }
+        self.fest = frei.iter().map(|(s, g)| (*s, &**g as *const Puffer as usize)).collect();
+        self.rolle_quelle();
+        let da = self.komponieren_ab(ziel, y);
+        self.fest.clear();
+        self.rolle_quelle();
+        da
+    }
+
     // ---------------------------------------------------------- Eingabe
 
     /// Z125: Liegt (x, y) neben dem obersten offenen Menü (Startmenü,
@@ -4316,7 +4378,12 @@ impl Welt {
     /// Hängt das Fenster in Slot `s` gerade am Finger? (Ruht der Finger lange
     /// darauf, darf das Programm wieder malen.)
     pub(crate) fn wird_gezogen(&self, s: usize) -> bool {
-        self.gezogen.as_ref().is_some_and(|z| z.slot == s && crate::zeit::nanos() < z.bis)
+        self.zieht_eines() && self.gezogen.as_ref().is_some_and(|z| z.slot == s)
+    }
+
+    /// Hängt gerade irgendein Fenster am Finger?
+    pub(crate) fn zieht_eines(&self) -> bool {
+        self.gezogen.as_ref().is_some_and(|z| crate::zeit::nanos() < z.bis)
     }
 
     /// Maximieren bzw. wiederherstellen (Doppeltipp auf die Titelleiste).
@@ -4401,6 +4468,7 @@ impl Welt {
     /// nur Schritte kennt, bekommt sie je [`SCROLL_SCHRITT`] Punkte.
     pub fn scroll_px(&mut self, dx: i32, dy: i32, neu: bool) {
         let Some(fz) = self.scroll_ziel().and_then(|s| self.slots[s].as_mut()) else { return };
+        fz.rad_umsonst = if neu { 0 } else { fz.rad_umsonst.saturating_add(1) };
         if neu {
             fz.wisch_nr = fz.wisch_nr.wrapping_add(1);
             if !fz.px_rollen {

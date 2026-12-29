@@ -439,6 +439,7 @@ fn melden(w: &Werkzeug) {
 }
 
 /// Was unter den Reitern steht; `knoepfe`: auch die Knöpfe darin anlegen.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 fn inhalt_zeichnen(w: &Werkzeug, knoepfe: bool) {
     match w.reiter {
         0 => info_zeichnen(w, knoepfe),
@@ -727,6 +728,7 @@ fn knopf(w: &mut Werkzeug, id: u32) -> Option<u32> {
 const GERATEN: &str = "192.168.1.1";
 
 /// Programm „netzwerk“ (Argument: Ziel, z. B. eine IP).
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn programm() {
     let z = kern::wlan::zustand();
     let arg = kern::argumente();

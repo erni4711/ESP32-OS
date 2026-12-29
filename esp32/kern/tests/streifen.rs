@@ -59,6 +59,26 @@ fn streifen_wie_am_stueck() {
             }
             // passt nicht: neben dem Raster oder über den Rand
             assert!(sys::mitlesen_streifen(&mut stueck, 2, None).is_none() && sys::mitlesen_streifen(&mut stueck, h - 12, None).is_none());
+            // Ein zeichnendes Programm darf das Mitlesen nicht blockieren.
+            let bild = fenster::mit_welt(|w| w.slots.iter().flatten().find_map(|f| f.fenster.as_ref()).unwrap().buf.clone());
+            let zeichnet = bild.lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let nebenan = std::thread::spawn(move || tx.send(sys::mitlesen_streifen(&mut Puffer::fuer_display(640, h as usize, 3), 0, None).is_none()));
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true), "Mitlesen wartet auf ein Programm, das zeichnet");
+            nebenan.join().unwrap().unwrap();
+            if m.eins() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let nebenan = std::thread::spawn(move || {
+                    tx.send(sys::fern_streifen(&mut Puffer::fuer_display(640, h as usize, 3), 0, h as usize, None))
+                });
+                assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Ok(None)), "Native Fernaufnahme wartet auf ein zeichnendes Programm");
+                nebenan.join().unwrap().unwrap();
+            }
+            drop(zeichnet);
+            assert!(sys::mitlesen_streifen(&mut ganz, 0, None).is_some());
+            if m.eins() {
+                assert!(sys::fern_streifen(&mut ganz, 0, h as usize, None).unwrap().is_some());
+            }
             for pid in pids {
                 kern::beende(pid);
             }

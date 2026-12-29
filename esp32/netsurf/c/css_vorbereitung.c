@@ -492,6 +492,16 @@ SCHNELL static size_t ueberspringen_ab(const char *s, size_t n, size_t i)
 	return i;
 }
 
+void ns_zwischendurch(void); /* c/spaet.c */
+/* K350: Die Stylesheets einer grossen Seite umzuschreiben dauert am Board über
+ * eine Sekunde; dazwischen wirkt das Kreuz */
+static inline void luft(void)
+{
+	static unsigned n;
+	if ((++n & 255) == 0)
+		ns_zwischendurch();
+}
+
 /* (steht vor jedem Zeichen eines Stylesheets, fast nie gibt es etwas) */
 static inline size_t ueberspringen(const char *s, size_t n, size_t i)
 {
@@ -923,6 +933,7 @@ static void sammeln(const char *s, size_t n, bool inline_stil)
 	size_t wo_n = 0;
 	size_t bild = 0, bild_n = 0, bild_tiefe = 0; /* in @keyframes: ihr Kopf */
 	while (i < n) {
+		luft();
 		size_t j = ueberspringen(s, n, i);
 		if (j != i) {
 			/* (ein Kommentar davor gehört nicht zum Selektor) */
@@ -4292,6 +4303,7 @@ static void ebnen(struct ebenen *k, struct puffer *aus, const char *s, size_t n)
 {
 	size_t i = 0, a, j;
 	while (i < n && !aus->fehler && !k->p.fehler) {
+		luft();
 		const struct ebene *e = k->n > 0 ? &k->e[k->n - 1] : NULL;
 		size_t tiefe = 0;
 		if (isspace((unsigned char)s[i]) || s[i] == ';') {
@@ -4772,6 +4784,7 @@ SCHNELL static void regeln(struct puffer *aus, const char *s, size_t n, bool med
 {
 	size_t i = 0, j, a;
 	while (i < n && !aus->fehler) {
+		luft();
 		const char *t;
 		size_t tn, k;
 		bool eigen = false, nutzt = false, andere = false;
@@ -4825,6 +4838,7 @@ SCHNELL static void umschreiben(struct puffer *aus, const char *s, size_t n)
 	size_t wert_ab = 0, calc_ab = 0, farbe_ab = 0;
 	svg_regel = NULL;
 	while (i < n) {
+		luft();
 		size_t j = ueberspringen(s, n, i);
 		if (j != i) {
 			p_text(aus, s + i, j - i);

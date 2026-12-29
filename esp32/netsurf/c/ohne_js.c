@@ -306,7 +306,11 @@ static void laden(void)
 	eben_geladen = true;
 	ns_seite_raeumen(bw);
 	{
-		nserror r = browser_window_navigate(bw, u, NULL, (enum browser_window_nav_flags)0, NULL, NULL, NULL);
+		/* Scheiterte der erste Versuch, ehe die Seite stand, fehlt sie noch
+		 * im Verlauf, auch dem für „Zurück“ */
+		const struct history_entry *da = bw->history != NULL ? bw->history->current : NULL;
+		bool neu = da == NULL || !nsurl_compare(da->page.url, u, NSURL_COMPLETE);
+		nserror r = browser_window_navigate(bw, u, NULL, neu ? BW_NAVIGATE_HISTORY : BW_NAVIGATE_NONE, NULL, NULL, NULL);
 		MELDEN("neu laden (%d): %s", (int)r, nsurl_access(u));
 		ns_llcache_halten(NULL);
 	}

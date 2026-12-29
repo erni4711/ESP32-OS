@@ -345,6 +345,7 @@ mod tests {
 
     #[test]
     fn doom_startet_und_laesst_sich_per_touch_bedienen() {
+        let _allein = musik::ALLEIN.lock().unwrap_or_else(|e| e.into_inner());
         let pfad = Path::new(env!("CARGO_MANIFEST_DIR")).join("wad/DOOM1.WAD");
         let Ok(wad) = std::fs::read(&pfad) else {
             eprintln!("DOOM1.WAD fehlt ({}) – Test übersprungen", pfad.display());

@@ -1,0 +1,25 @@
+Standby mit der ausgelieferten Version (28.12.2026)
+
+Bedient über die Fernbedienung, im Browser steht Wikipedia offen. Fünfmal „Ruhezustand“ im
+Startmenü, dann einmal von selbst (nach 120 s geht das Licht aus, nach weiteren 300 s schläft
+das Gerät). Geweckt mit einem Tipp von 120 ms; die Zeit zählt ab dem Aufsetzen des Fingers.
+
+Waveshare
+  Schlaf     geschlafen   wach nach   WLAN
+  Startmenü      20 s      282 ms   verbunden
+  Startmenü       6 s      344 ms   verbunden
+  Startmenü       6 s      232 ms   verbunden
+  Startmenü       6 s      437 ms   verbunden
+  Startmenü       6 s      432 ms   verbunden
+  von selbst    430 s      286 ms   verbunden
+  Danach steht die Seite an derselben Stelle, sie rollt weiter, die Uhr stimmt.
+
+Guition
+  Schlaf     geschlafen   wach nach   WLAN
+  Startmenü      20 s      341 ms   verbunden
+  Startmenü       6 s      278 ms   verbunden
+  Startmenü       6 s      280 ms   verbunden
+  Startmenü       6 s      279 ms   verbunden
+  Startmenü       6 s      329 ms   verbunden
+  von selbst    430 s      438 ms   verbunden
+  Danach steht die Seite an derselben Stelle, sie rollt weiter, die Uhr stimmt.

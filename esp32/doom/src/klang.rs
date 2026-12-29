@@ -223,6 +223,8 @@ mod tests {
     /// sind global.)
     #[test]
     fn effekt_spielt_endet_und_stoppt() {
+        // (auch das Spiel im anderen Test benutzt sie)
+        let _allein = crate::musik::ALLEIN.lock().unwrap_or_else(|e| e.into_inner());
         let k = 13;
         let mut m = DoomKlang::new();
         start(k, &TON, 11_025, 127);

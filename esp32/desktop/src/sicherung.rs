@@ -614,6 +614,7 @@ fn platz_reicht(liste: &[(String, u64, u64)]) -> bool {
 /// Sicherung zurückholen (die neueste heile). Danach neu starten, damit alle
 /// Programme die Einstellungen neu lesen. Liefert (zurückgeholte Dateien,
 /// gescheiterte Dateien); die Einstellungen selbst sind bei Ok immer da.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn zurueckholen() -> Result<(usize, usize), Fehler> {
     if !karte_da() {
         return Err(Fehler::KeineKarte);

@@ -562,7 +562,7 @@ const KOPF_FRIST: Duration = Duration::from_secs(10);
 /// leere hielte die nächste Anfrage sonst bis [`KOPF_FRIST`] auf.
 const ERSTE_FRIST: Duration = Duration::from_millis(1500);
 /// Frist ohne Fortschritt beim Senden und Empfangen.
-const STILL_FRIST: Duration = Duration::from_secs(15);
+pub(crate) const STILL_FRIST: Duration = Duration::from_secs(15);
 
 /// Eine angenommene Verbindung über die Socket-Schicht des Kerns (das
 /// Programmende schliesst sie auch beim Zwangsbeenden). Gewartet wird in
@@ -589,7 +589,7 @@ impl Verbindung {
 
     /// Kurz warten (1 ms, damit volle Sendepuffer die Rate nicht drücken)
     /// und alle 50 ms die Fensterereignisse ansehen; true = abbrechen.
-    fn warten(&mut self) -> bool {
+    pub(crate) fn warten(&mut self) -> bool {
         std::thread::sleep(Duration::from_millis(1));
         if self.geschaut.elapsed() >= Duration::from_millis(50) {
             self.geschaut = Instant::now();
@@ -1259,6 +1259,7 @@ fn zeichnen(adresse: Option<&str>, port: u16, schluessel: &str, z: &Zustand, get
 }
 
 /// Programm „dateiserver“.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn programm() {
     // blieb stehen, wenn das Programm mitten in einer Übertragung endete
     FORTSCHRITT.setzen("");

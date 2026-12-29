@@ -249,7 +249,7 @@ fn mehrere_faeden() {
                 })
             })
             .collect();
-        for i in 0..2u32 {
+        let stoeren: Vec<_> = (0..2u32).map(|i| {
             let (heaps, fertig) = (&heaps, &fertig);
             s.spawn(move || {
                 let mut z = Zufall(1234 + i);
@@ -271,13 +271,16 @@ fn mehrere_faeden() {
                     b.pruefen();
                     assert!(pool::bereich_frei(b.0, b.1));
                 }
-            });
-        }
+            })
+        }).collect();
         let programme: Vec<Programm> = rechnen.into_iter().map(|t| t.join()).collect::<Result<_, _>>().unwrap_or_else(|e| {
             fertig.store(true, Relaxed);
             std::panic::resume_unwind(e)
         });
         fertig.store(true, Relaxed);
+        // Wie im Kern: Wessen Bereich frei wird, dem nimmt niemand mehr etwas
+        // weg (`aufraeumen` trägt ein Programm vorher aus)
+        stoeren.into_iter().for_each(|t| t.join().unwrap());
         programme.into_iter().for_each(Programm::ende);
     });
     assert_eq!(pool::stand().unwrap(), leer);

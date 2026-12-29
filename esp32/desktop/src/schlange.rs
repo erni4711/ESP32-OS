@@ -617,6 +617,7 @@ fn rekord_merken(s: &Spiel, rekord: &mut u32) {
 }
 
 /// Programm „schlange“.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn programm() {
     let mut rekord = konfig::rekord_schlange();
     let saat = SAAT.swap(0, core::sync::atomic::Ordering::Relaxed);

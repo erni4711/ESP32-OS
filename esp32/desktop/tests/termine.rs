@@ -221,7 +221,8 @@ fn termine_per_touch() {
     f.doppelt(f.wo(kalender::K_LOESCHEN));
     assert!(std::fs::read_to_string(&datei).unwrap().contains("Zahnarzt"), "ein Tipp, auch ein doppelter, löscht nicht");
     f.knopf(kalender::K_LOESCHEN);
-    bis(|| !std::fs::read_to_string(&datei).unwrap_or_default().contains("Zahnarzt"), "gelöscht");
+    // (beim Ersetzen fehlt die Datei einen Augenblick)
+    bis(|| std::fs::read_to_string(&datei).is_ok_and(|s| !s.contains("Zahnarzt")), "gelöscht");
     assert!(std::fs::read_to_string(&datei).unwrap().contains("Weihnachtsessen"), "anderer Termin bleibt");
     assert!(std::fs::read_to_string(&datei).unwrap().contains("Bluttest"), "Termin des anderen Fensters bleibt");
     f.knopf(kalender::K_LOESCHEN);

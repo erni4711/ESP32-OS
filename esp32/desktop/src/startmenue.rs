@@ -623,6 +623,9 @@ pub fn vorzeichnen() {
     if ruhig() && !crate::leiste::programmfenster(kern::eigene_pid().unwrap_or(0)).is_empty() {
         crate::uebersicht::vorzeichnen(&ruhig);
     }
+    if ruhig() {
+        kern::ablegen::luft();
+    }
 }
 
 fn erste_seite(ruhig: &dyn Fn() -> bool) {
@@ -651,6 +654,8 @@ fn erste_seite(ruhig: &dyn Fn() -> bool) {
 pub(crate) struct Ruhe {
     stand: (u32, Vec<(usize, bool, bool)>, u32, u32),
     seit: u32,
+    platz: bool,
+    nochmal: u32,
     fertig: bool,
 }
 
@@ -679,10 +684,23 @@ impl Ruhe {
         let unten = crate::widgets::GEZEICHNET.load(R);
         let s = &self.stand;
         if (s.0, s.2, s.3) != (unten, aussehen, tipps) || s.1 != fenster {
-            *self = Ruhe { stand: (unten, fenster.to_vec(), aussehen, tipps), seit: jetzt, fertig: false };
+            *self = Ruhe { stand: (unten, fenster.to_vec(), aussehen, tipps), seit: jetzt, ..Ruhe::default() };
             return;
         }
+        if !self.fertig && kern::blaettern::in_bewegung() {
+            self.seit = jetzt;
+        }
         let seit = jetzt.wrapping_sub(self.seit);
+        if !self.platz && seit >= RUHE_ZEIT && !kern::start_laeuft() {
+            self.platz = true;
+            kern::ablegen::platz_fuer_vorn();
+        } else if self.platz && self.nochmal < 2 && (kern::rollflaeche::ohne_grund().is_some() || seit >= (2 + self.nochmal) * RUHE_ZEIT && kern::rollflaeche::ohne_ring()) && !kern::start_laeuft() {
+            // (sie entstand, während hier noch Platz wurde: Dann fehlt ihr das
+            // Glas, oder es gab sie gar nicht. Ihr Programm versuchte es erst
+            // nach 2 s wieder, und da nahm das Startmenü den Platz)
+            self.nochmal += 1;
+            kern::ablegen::platz_fuer_vorn();
+        }
         let still = seit >= RUHE_ZEIT && (seit >= RUHE_LANG || !kern::rollflaeche::steht_an()) && sys::maus(2) == 0 && !kern::start_laeuft();
         if self.fertig || !still || MENUE_ZUSTAND.load(R) != MENUE_SCHLIESST || GESPERRT.load(R) || SCHONER.load(R) || SCHLAEFT.load(R) {
             return;
@@ -695,7 +713,7 @@ impl Ruhe {
         let bild = 2 * kern::mass::display().anzahl(FW as usize, FH as usize).unwrap_or(0);
         let passt = || {
             let neu = if kern::glas::merkbild_kennung().is_some() { 0 } else { bild };
-            kern::bereichspool::stand().is_none_or(|s| s.1 >= bild.max(700 * 1024) && s.0 >= bild + neu + 700 * 1024)
+            kern::bereichspool::stand().is_none_or(|s| s.1 >= bild.max(700 * 1024) && s.0 >= bild + neu + 700 * 1024 + kern::blaettern::vorn_braucht())
         };
         // (das der Übersicht schon: Es entsteht danach wieder, wenn es passt)
         if (passt() || kern::glas::merkbild_uebersicht_weg() > 0 && passt()) && kern::glas::merkbild_passt(FW as usize, FH as usize) {
@@ -791,9 +809,12 @@ pub fn menu() {
             MENUE_PID.store(pid, R);
         }
     }
-    // erst zu, dann starten (ein Tipp genau jetzt öffnet neu)
-    let zu_und_starten = |p: &str| {
+    // Erst zu, dann starten (ein Tipp genau jetzt öffnet neu). Die Kulisse
+    // braucht es nicht mehr: am Waveshare 1,4 MB, und neben Dateien und Uhr
+    // fehlten dem Browser 0,7 (28.12.)
+    let zu_und_starten = |p: &str, kulisse: (Option<kern::grafik::Puffer>, Option<Kulisse>)| {
         MENUE_ZUSTAND.store(MENUE_SCHLIESST, R);
+        drop(kulisse);
         starten(p);
     };
     loop {
@@ -851,9 +872,9 @@ pub fn menu() {
                         MENUE_ZUSTAND.store(MENUE_SCHLIESST, R);
                         return;
                     }
-                    K_SUCHE => return zu_und_starten("@suche"),
-                    K_SPERREN => return zu_und_starten("@sperren"),
-                    K_RUHE => return zu_und_starten("@ruhe"),
+                    K_SUCHE => return zu_und_starten("@suche", (bild, k)),
+                    K_SPERREN => return zu_und_starten("@sperren", (bild, k)),
+                    K_RUHE => return zu_und_starten("@ruhe", (bild, k)),
                     K_ZURUECK => {
                         a = Ansicht::neu(ordner_weg(&a.ordner).last().map_or("", |w| w.0));
                         sys::uebergang(ZURUECK_WEG);
@@ -867,7 +888,7 @@ pub fn menu() {
                         let p = a.eintraege.get(i).map(|e| e.1).or_else(|| a.spalte.get(i.wrapping_sub(a.eintraege.len())).copied());
                         match p.map(|p| (p, ordner_von(p))) {
                             // jeder Ordner ist ein eigenes Fenster
-                            Some((p, Some(_))) if alt => return zu_und_starten(p),
+                            Some((p, Some(_))) if alt => return zu_und_starten(p, (bild, k)),
                             Some((_, Some(o))) => {
                                 a = Ansicht::neu(o);
                                 sys::uebergang(-ZURUECK_WEG);
@@ -876,9 +897,10 @@ pub fn menu() {
                             }
                             Some((p, None)) if rechts && !alt && shell::anwendungen().iter().any(|a| a.programm == p) => {
                                 match desktop_wahl(p) {
-                                    Some(false) => return zu_und_starten(p),
+                                    Some(false) => return zu_und_starten(p, (bild, k)),
                                     Some(true) => {
                                         MENUE_ZUSTAND.store(MENUE_SCHLIESST, R);
+                                        drop((bild, k));
                                         return shell::neu_starten(p);
                                     }
                                     None => {}
@@ -888,7 +910,7 @@ pub fn menu() {
                                 war_unten = true;
                                 continue;
                             }
-                            Some((p, None)) => return zu_und_starten(p),
+                            Some((p, None)) => return zu_und_starten(p, (bild, k)),
                             None => {}
                         }
                     }

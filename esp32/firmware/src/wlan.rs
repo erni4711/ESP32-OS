@@ -420,6 +420,14 @@ pub fn abwarten() {
 /// Passwort.
 pub fn im_hintergrund_starten() {
     kern::wlan::start_melden(false);
+    // Den IP-Stapel vor allen Programmen: Der Funkteil braucht rund eine
+    // Sekunde (und kommt vielleicht nie). Ein Socket davor bräche in lwIP mit
+    // abort() ab und risse das ganze Gerät mit.
+    // SAFETY: darf mehrmals gerufen werden (`esp32os_wlan_start` tut es auch).
+    let r = unsafe { esp_idf_svc::sys::esp_netif_init() };
+    if r != 0 {
+        log::error!("WLAN: IP-Stapel startet nicht, Code 0x{r:x}");
+    }
     // Startwächter: Ein hängender Start (z. B. kein interner RAM) soll im Log
     // auffallen statt still zu bleiben.
     // (die Stapel hier liegen im PSRAM: Diese Fäden warten fast nur)

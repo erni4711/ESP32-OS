@@ -1104,7 +1104,7 @@ fn lauflaenge(d: &[u8], max: usize) -> Vec<u8> {
 /// Ohne eigenen Heap (Werkzeuge am PC) immer.
 pub fn speicher_reicht(bytes: u64) -> bool {
     let frei = kern::sys::programm_speicher_frei().is_none_or(|f| f as u64 >= bytes + 512 * 1024);
-    let am_stueck = kern::sys::programm_speicher_groesster_block().is_none_or(|g| g as u64 >= bytes + 64 * 1024);
+    let am_stueck = kern::sys::programm_passt_am_stueck(bytes + 64 * 1024);
     frei && am_stueck
 }
 
@@ -1427,6 +1427,7 @@ struct Schrift {
 }
 
 impl Schrift {
+    #[cfg_attr(target_os = "espidf", optimize(size))]
     fn laden(pdf: &Pdf, o: &Obj) -> Schrift {
         let o = pdf.aufloesen(o);
         let art = o.get("Subtype").and_then(Obj::name).unwrap_or(b"");
@@ -3328,7 +3329,7 @@ fn bild_roh(pdf: &Pdf, x: &Obj, fuell: u32, als_maske: bool) -> Option<kolibri::
     let zeile = (w as usize).checked_mul(n).and_then(|v| v.checked_mul(bpc)).map_or(usize::MAX / 2, |v| v.div_ceil(8));
     // Die entpackten Daten liegen jetzt neben dem fertigen Bild: nochmals
     // schauen, ob es Platz hat
-    if kern::sys::programm_speicher_groesster_block().is_some_and(|g| (g as u64) < bytes + 64 * 1024) {
+    if !kern::sys::programm_passt_am_stueck(bytes + 64 * 1024) {
         return None;
     }
     let mut px = Vec::with_capacity((w * h) as usize);

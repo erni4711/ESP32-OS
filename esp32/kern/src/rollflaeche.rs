@@ -48,7 +48,7 @@ use crate::pinsel::{self, Pinsel};
 use crate::prozess::{self, eigene_tid, kern_abschnitt};
 use crate::schau::{Laeufer, Zug};
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
 /// x, y, Breite, Höhe in logischen Punkten
@@ -322,7 +322,7 @@ pub fn gezeichnet(x: i32, y: i32) -> Option<i32> {
 /// Rollt gerade etwas im eigenen Fenster? Was nur ab und zu nachzusehen ist,
 /// kann so lange warten.
 pub fn rollt() -> bool {
-    crate::sys::mit_eigenem(|w, s| w.rolle.as_ref().map(|r| r.slot == s && r.bewegt && !r.ruht())).unwrap_or(false)
+    crate::sys::mit_eigenem(|w, s| w.rolle.as_ref().map(|r| r.slot == s && r.unterwegs())).unwrap_or(false)
 }
 
 /// Punkte `von..bis` des Inhalts sehen jetzt anders aus (ein Vorschaubild ist
@@ -433,7 +433,10 @@ pub fn auftrag(nr: u32) -> Auftrag {
                         },
                     },
                 };
-                let ring = grund.and_then(|g| p.bauen(g));
+                // Der Puffer für die Streifen zuerst: Der Ring nimmt, was
+                // daneben Platz hat (sonst nach ihm: Er macht sich Platz)
+                let puffer = p.masse.puffer();
+                let ring = grund.and_then(|g| p.bauen(g)).and_then(|r| Some((r, puffer.or_else(|| p.masse.puffer())?)));
                 fenster::mit_welt(|w| {
                     w.rolle_angelegt(&p, ring);
                     // (beim Kopieren in den Ring war das Bild gesperrt)
@@ -449,7 +452,11 @@ pub fn auftrag(nr: u32) -> Auftrag {
                 Some(Schritt::Neu(o)) => return Auftrag::Neu(o),
                 Some(Schritt::Streifen(a, p)) => {
                     let s = Streifen { oben: a.oben, von: a.von, bis: a.bis };
-                    pinsel::zurueck(a.beginnen(p));
+                    let Some(pinsel) = a.beginnen(p) else {
+                        fenster::mit_welt(|w| w.rolle_ohne_puffer(tid));
+                        return Auftrag::Nichts;
+                    };
+                    pinsel::zurueck(pinsel);
                     return Auftrag::Streifen(s);
                 }
             }
@@ -481,10 +488,50 @@ pub(crate) fn bereite_weg() -> bool {
 /// soll niemand den Platz dafür nehmen (das Bild des Startmenüs entstand am
 /// 27.12. zugleich mit einer eben geöffneten Seite, die danach ruckelte).
 pub fn steht_an() -> bool {
+    fehlt_noch(true)
+}
+
+/// Hat die Seite vorne noch gar keine Rollfläche?
+pub fn ohne_ring() -> bool {
+    fehlt_noch(false)
+}
+
+/// (`leer`: Auch was noch nicht gezeichnet ist, zählt.)
+fn fehlt_noch(leer: bool) -> bool {
     fenster::mit_welt(|w| {
         let Some((s, fz)) = w.aktiv().and_then(|s| Some((s, w.slots[s].as_ref()?))) else { return false };
         let rollt = fz.maske & 32 != 0 && fz.sichten.iter().any(|g| g.sicht.inhalt > g.sicht.l.3 && bereit_geht(&g.sicht));
-        rollt && fz.bereit_umsonst < BEREIT_UMSONST && w.rolle.as_ref().is_none_or(|r| r.slot == s && r.bereit && (r.ring.is_none() || r.naechster().is_some()))
+        rollt && fz.bereit_umsonst < BEREIT_UMSONST && w.rolle.as_ref().is_none_or(|r| r.slot == s && r.bereit && (r.ring.is_none() || leer && r.naechster().is_some()))
+    })
+}
+
+/// Liegt sie bereit, aber unter ihr fehlt das fertige Glas? Es zu rechnen
+/// kostet beim Rollen jedes zweite Bild (Waveshare 28.12., Einstellungen über
+/// drei Programmen: 51 von 100 fielen aus, 903 KB fehlten). So viele Byte am
+/// Stück braucht es dafür.
+pub fn ohne_grund() -> Option<usize> {
+    fenster::mit_welt(|w| {
+        let r = w.rolle.as_deref().filter(|r| r.bereit)?;
+        let ring = r.ring.as_ref()?;
+        (!ring.grund.fertig(r.masse.x)).then(|| GRUND_FEHLT.load(Relaxed) + IM_POOL_NOT)
+    })
+}
+
+/// So viele Byte fehlten zuletzt.
+static GRUND_FEHLT: AtomicUsize = AtomicUsize::new(0);
+/// … und dem kleinsten Ring, der bereitliegen sollte (0: Er fand Platz).
+static RING_FEHLT: AtomicUsize = AtomicUsize::new(0);
+
+/// So viel am Stück braucht die Rollfläche vorn, die es noch nicht gibt.
+pub(crate) fn ring_fehlt() -> usize {
+    if ohne_ring() { RING_FEHLT.load(Relaxed) } else { 0 }
+}
+
+/// Liegt unter der Rollfläche fertiges Glas oder eine Farbe (Tests)?
+pub fn grund_fertig() -> Option<bool> {
+    fenster::mit_welt(|w| {
+        let r = w.rolle.as_deref()?;
+        Some(r.ring.as_ref()?.grund.fertig(r.masse.x))
     })
 }
 
@@ -578,6 +625,12 @@ const BEREIT_REST: usize = 2 * 1024 * 1024;
 /// [`Feld::mit_raeumen`].
 static GERAEUMT: AtomicU32 = AtomicU32::new(u32::MAX);
 
+/// Als hätte es bei dieser Berührung schon geräumt (Tests).
+#[cfg(not(target_os = "espidf"))]
+pub fn test_geraeumt() {
+    GERAEUMT.store(fenster::BERUEHRT.load(Relaxed).wrapping_add(FINGER.load(Relaxed)), Relaxed);
+}
+
 /// Punkte je Zugriff auf den Speicher
 const ZUG: usize = 64;
 
@@ -595,7 +648,7 @@ impl Feld {
 
     /// Platz für etwas, das nur bereitliegt, wenn im Pool daneben noch `rest`
     /// Byte am Stück bleiben.
-    fn platz_bereit(b: usize, h: usize, rest: usize) -> Option<Platz> {
+    pub(crate) fn platz_bereit(b: usize, h: usize, rest: usize) -> Option<Platz> {
         Feld::platz(b, h).or_else(|| Platz::im_pool(Feld::bytes(b, h) / 2, rest))
     }
 
@@ -605,10 +658,12 @@ impl Feld {
     /// sich in Ruhe wieder, wenn daneben noch Platz ist. Vorher zerteilten sie
     /// am Waveshare den Pool (3,1 MB frei, am Stück 1,3), und beim ersten Wisch
     /// durch die Einstellungen lud die Seite sichtbar nach (27.12.).
-    fn mit_raeumen<T>(mut holen: impl FnMut() -> Option<T>) -> Option<T> {
+    pub(crate) fn mit_raeumen<T>(mut holen: impl FnMut() -> Option<T>) -> Option<T> {
         let mut da = holen();
-        // (zwischen zwei Berührungen nur einmal, sonst ginge es hin und her)
-        let jetzt = fenster::BERUEHRT.load(Relaxed);
+        // (zwischen zwei Berührungen nur einmal, sonst ginge es hin und her;
+        // ein Wisch zählt auch: Nach dem ersten lag das Startmenü wieder da,
+        // und der nächste blätterte nicht am Finger)
+        let jetzt = fenster::BERUEHRT.load(Relaxed).wrapping_add(FINGER.load(Relaxed));
         if da.is_none() && GERAEUMT.swap(jetzt, Relaxed) != jetzt {
             while da.is_none() && (crate::ablegen::bereite_weg() || crate::glas::merkbild_weg()) {
                 da = holen();
@@ -692,6 +747,16 @@ impl Feld {
 }
 
 impl Grund {
+    /// Ist nichts mehr zu rechnen, und liegt es so, wie es die DMA schnell
+    /// holt?
+    fn fertig(&self, gerade: i32) -> bool {
+        match self {
+            Grund::Farbe(_) => true,
+            Grund::Feld { f, x, .. } => f.gerade(gerade - x),
+            Grund::Glas { .. } | Grund::Bild { .. } => false,
+        }
+    }
+
     /// Als fertiges Bild: `w` × `h` Punkte ab (`x`, `y`), Spalte `gerade` des
     /// Fensters ausgerichtet. Ohne Platz bleibt er, wie er ist.
     ///
@@ -700,12 +765,7 @@ impl Grund {
     /// und versetzt holt es die DMA langsamer (am Waveshare 1 bis 2 ms je
     /// Bild). Es wird darum abgeschrieben, das dauert ein Bild lang.
     fn ausrechnen(self, (x, y, w, h): Kasten, gerade: i32, bereit: bool) -> Grund {
-        let fertig = match &self {
-            Grund::Farbe(_) => true,
-            Grund::Feld { f, x: fx, .. } => f.gerade(gerade - fx),
-            Grund::Glas { .. } | Grund::Bild { .. } => false,
-        };
-        if fertig {
+        if self.fertig(gerade) {
             return self;
         }
         let (b, hoch) = (w as usize, h as usize);
@@ -716,6 +776,7 @@ impl Grund {
             Feld::platz_kurz(b, hoch, None).or_else(|| Platz::im_programm(n, IM_PROGRAMM_REST)).or_else(|| Platz::im_pool(n, IM_POOL_GRUND))
         };
         let Some(px) = px else {
+            GRUND_FEHLT.store(2 * n, Relaxed);
             crate::sys::debug_text(&format!("Rollen ohne Grund: {} KB fehlen", 2 * n / 1024));
             return self;
         };
@@ -884,13 +945,26 @@ impl Ring {
         Feld::platz_kurz(b, k as usize + Ring::doppelt(k), Some(IM_PROGRAMM_REST))
     }
 
-    /// … für einen, der bereitliegt: Reihen und Platz.
-    fn platz_bereit(m: &Masse) -> Option<(i32, Platz)> {
-        let holen = |k: i32, rest| Some((k * m.e, Feld::platz_bereit(m.b, (k * m.e) as usize + Ring::doppelt(k * m.e), rest)?));
+    /// … für einen, der bereitliegt: Reihen und Platz. Daneben soll noch das
+    /// Glas darunter passen (Breite und Höhe, wenn es fehlt): lieber weniger
+    /// Reihen und dafür das Glas. (App-Store über drei Programmen: Der Ring
+    /// nahm 3,7 MB, 2,3 genügen, und für das Glas blieb nichts am Stück.)
+    fn platz_bereit(m: &Masse, glas: Option<(usize, usize)>) -> Option<(i32, Platz)> {
+        let holen = |k: i32, rest, glas: Option<(usize, usize)>| {
+            let px = Feld::platz_bereit(m.b, (k * m.e) as usize + Ring::doppelt(k * m.e), rest)?;
+            glas.is_none_or(|(b, h)| Feld::platz_bereit(b, h, IM_POOL_NOT).is_some()).then_some((k * m.e, px))
+        };
         let ganz = m.ringhoehen_bereit().next()?;
-        // (reicht es auch dann nicht für den ganzen Inhalt: für weniger)
-        let da = Feld::mit_raeumen(|| holen(ganz, BEREIT_REST)).or_else(|| m.ringhoehen_bereit().find_map(|k| holen(k, BEREIT_REST)));
-        da.or_else(|| holen(m.ringhoehen_bereit().last()?, IM_POOL_NOT))
+        let suchen = |glas| {
+            // (reicht es auch dann nicht für den ganzen Inhalt: für weniger)
+            let da = Feld::mit_raeumen(|| holen(ganz, BEREIT_REST, glas)).or_else(|| m.ringhoehen_bereit().find_map(|k| holen(k, BEREIT_REST, glas)));
+            da.or_else(|| holen(m.ringhoehen_bereit().last()?, IM_POOL_NOT, glas))
+        };
+        let da = glas.and_then(|g| suchen(Some(g))).or_else(|| suchen(None));
+        // (der kleinste: So viel fehlt)
+        let n = m.ringhoehen_bereit().last().filter(|_| da.is_none()).map_or(0, |k| Feld::bytes(m.b, (k * m.e) as usize + Ring::doppelt(k * m.e)));
+        RING_FEHLT.store(n, Relaxed);
+        da
     }
 
     fn neu(b: usize, k: i32, grund: Grund, px: Platz) -> Option<Ring> {
@@ -1519,8 +1593,9 @@ impl Plan {
         if AUS.load(Relaxed) {
             return None;
         }
+        let f = m.m.clip(self.flaeche());
         let (k, px) = if self.bereit {
-            Ring::platz_bereit(m)?
+            Ring::platz_bereit(m, (!grund.fertig(m.x)).then_some(((f.x1 - f.x0) as usize, (f.y1 - f.y0) as usize)))?
         } else {
             let k = m.ringhoehe()? * m.e;
             crate::vorrat::weg();
@@ -1528,7 +1603,6 @@ impl Plan {
         };
         let mut ring = Ring::neu(m.b, k, grund, px)?;
         let t1 = us();
-        let f = m.m.clip(self.flaeche());
         ring.grund = ring.grund.ausrechnen((f.x0, f.y0, f.x1 - f.x0, f.y1 - f.y0), m.x, self.bereit);
         ring.daneben = self.sicht.deckend.map(|_| self.fenstergrund());
         let t2 = us();
@@ -1606,6 +1680,17 @@ pub(crate) fn knopf_gewandert(knoepfe: &[Knopf], l: Kasten, weg: i32, x: i32, y:
     Some(Knopf { y: k.y - weg, ..k.clone() })
 }
 
+impl Masse {
+    /// Puffer für einen Streifen ([`Streifenarbeit::beginnen`]), am Waveshare
+    /// 300 KB. Er muss da sein, bevor es einen Ring gibt: Früher holte ihn der
+    /// erste Streifen ungefragt, und neben drei Programmen stürzte der
+    /// App-Store beim Öffnen ab (28.12.).
+    fn puffer(&self) -> Option<Puffer> {
+        let (x, _, w, _) = self.l;
+        puffer((x + w - (x & !3) + 3) & !3, 4 * self.streifen + 4)
+    }
+}
+
 /// Puffer für ein Stück Fenster; None ohne Platz.
 fn puffer(w: i32, h: i32) -> Option<Puffer> {
     let mass = mass::display();
@@ -1640,14 +1725,11 @@ impl Streifenarbeit {
     }
 
     /// Grund legen; mit dem Pinsel zeichnet das Programm den Streifen.
-    fn beginnen(self: Box<Self>, alt: Option<Puffer>) -> Pinsel {
+    /// None: Es gibt keinen Puffer mehr und auch keinen Platz für einen.
+    fn beginnen(self: Box<Self>, alt: Option<Puffer>) -> Option<Pinsel> {
         let (x, y, w, _) = self.masse.l;
         let (bx, by) = self.ecke();
-        let (pw, ph) = ((x + w - bx + 3) & !3, 4 * self.masse.streifen + 4);
-        let mut p = match alt.filter(|p| (p.w as i32, p.h as i32, p.mass) == (pw, ph, self.masse.m)) {
-            Some(p) => p,
-            None => Puffer::im_mass(pw as usize, ph as usize, 0, self.masse.m),
-        };
+        let mut p = alt.or_else(|| self.masse.puffer())?;
         let (r0, r1) = self.reihen();
         let mut grund = self.ring.grund.leser(self.masse.x, self.masse.b);
         for r in r0..r1 {
@@ -1658,7 +1740,7 @@ impl Streifenarbeit {
         let clip = Clip { x0: x - bx, y0: y + self.von - self.oben - by, x1: x + w - bx, y1: y + self.bis - self.oben - by };
         let (ox, oy) = self.masse.ursprung;
         let (schirm, farben) = ((self.fenster.0 + bx, self.fenster.1 + by), self.farben);
-        Pinsel::fuer(p, schirm, (ox - bx, oy - by), clip, farben, Arbeit::Streifen(self))
+        Some(Pinsel::fuer(p, schirm, (ox - bx, oy - by), clip, farben, Arbeit::Streifen(self)))
     }
 
     /// Gezeichneten Streifen übernehmen; `knoepfe` in Koordinaten des Puffers.
@@ -1974,6 +2056,10 @@ impl Rolle {
         let da = if self.ring.is_some() { self.gilt } else { (oben, oben + m.h) };
         let (von, bis) = (self.a.d.max(0), (self.a.d + m.h).min(m.n * m.e));
         von < bis && (von < da.0 || bis > da.1)
+    }
+
+    pub(crate) fn unterwegs(&self) -> bool {
+        self.bewegt && !self.ruht()
     }
 
     fn ruht(&self) -> bool {
@@ -2921,11 +3007,24 @@ impl Welt {
         Some(Schritt::Streifen(arbeit(ziel, oben, 4 * a, 4 * b), puffer))
     }
 
-    /// Der Ring nach `p` ist da (oder es gibt keinen).
-    fn rolle_angelegt(&mut self, p: &Plan, ring: Option<Ring>) {
+    /// Für den nächsten Streifen des Programms `tid` ist kein Platz: Das
+    /// Fenster behält, was der Ring schon zeigt, und den Rest zeichnet es
+    /// selbst. Bereitlegen will es etwas später wieder.
+    #[cfg_attr(target_os = "espidf", optimize(size))]
+    fn rolle_ohne_puffer(&mut self, tid: u32) {
+        let Some(s) = self.rolle.as_ref().filter(|r| r.tid == tid).map(|r| r.slot) else { return };
+        self.rolle_abbrechen(s);
+        if let Some(fz) = self.slots[s].as_mut() {
+            fz.bereit_ab = crate::zeit::nanos() + 8 * STILL_NS;
+        }
+    }
+
+    /// Der Ring nach `p` ist da (oder es gibt keinen), samt dem Puffer für
+    /// seine Streifen.
+    fn rolle_angelegt(&mut self, p: &Plan, ring: Option<(Ring, Puffer)>) {
         let jetzt = self.rolle.as_ref().is_some_and(|r| r.passt(self));
         let Some(r) = self.rolle.as_mut().filter(|r| r.id == p.id && r.oben == p.oben && r.ring.is_none() && jetzt) else { return };
-        let Some(ring) = ring else {
+        let Some((ring, puffer)) = ring else {
             if !p.bereit {
                 return self.rolle_klassisch();
             }
@@ -2939,7 +3038,7 @@ impl Welt {
             // (inzwischen liegt ein Finger auf: noch einmal, mit allen Mitteln)
             return self.rolle_wecken();
         };
-        r.klein = !p.bereit;
+        (r.klein, r.puffer) = (!p.bereit, Some(puffer));
         let m = r.masse;
         let k = ring.k / m.e;
         let d = m.m.kante(p.oben);
@@ -3134,9 +3233,30 @@ impl Welt {
         true
     }
 
+    /// Steht das, was im aktiven Fenster bei (x, y) liegt, auch still, wenn
+    /// sein Inhalt rollt? (Waveshare 28.12.: Rollte im Browser die Seite noch
+    /// aus, hielt ein Tipp auf das Kreuz sie nur an.)
+    #[cfg_attr(target_os = "espidf", optimize(size))]
+    pub(crate) fn fest_bei(&self, x: i32, y: i32) -> bool {
+        self.aktiv().and_then(|s| self.slots[s].as_ref()).is_some_and(|fz| {
+            let Some(f) = &fz.fenster else { return false };
+            let (px, py) = (x - f.x, y - f.y);
+            let (ox, oy) = f.ursprung(&self.skin);
+            let drin = |g: &Gemeldet| (0..g.sicht.l.2).contains(&(px - ox - g.sicht.l.0)) && (0..g.sicht.l.3).contains(&(py - oy - g.sicht.l.1));
+            f.knoepfe.iter().any(|k| k.system && k.enthaelt(px, py)) || !fz.sichten.is_empty() && !fz.sichten.iter().any(drin)
+        })
+    }
+
     /// Rollt der Inhalt des aktiven Fensters bei (x, y) nach einem Wisch aus?
     pub(crate) fn rollt_bei(&self, x: i32, y: i32) -> bool {
         self.aktiv().is_some_and(|s| self.slots[s].as_ref().is_some_and(|f| f.schwung || f.rollt.0 && (f.sichten.is_empty() || self.sicht_bei(s, x, y).is_some_and(|g| g.sicht.inhalt > g.sicht.l.3))))
+    }
+
+    /// Rollt das aktive Fenster nur noch der Form nach? So viele Wischschritte
+    /// (einer je Bild, zusammen gut 0,2 s) blieben ohne ein neues Bild.
+    pub(crate) fn rollt_ins_leere(&self) -> bool {
+        const UMSONST: u8 = 16;
+        self.aktiv().and_then(|s| self.slots[s].as_ref()).is_some_and(|f| f.rad_umsonst >= UMSONST)
     }
 
     /// Ein Finger setzt bei (x, y) auf. `vorab`: Er hat noch nicht gewischt;

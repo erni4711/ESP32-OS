@@ -337,6 +337,17 @@ fn fernbedienung() {
     }
     d.bis(|| desktop::rechner::anzeige_zuletzt() == "15", "12+3=15");
     d.bis(|| b.wie_bildschirm(), "Rechner im Browser");
+    // Solange ein Programm startet, liest sie nicht mit: Sonst kommt der Start
+    // am Waveshare nicht an die Fenster (28.12.: Browser erst nach 4,4 s)
+    let t = Instant::now();
+    let uhr = kern::starte_name("uhr").unwrap();
+    d.bis(|| offen("Clock"), "Uhr offen");
+    d.warten(150);
+    assert!(!b.wie_bildschirm() || t.elapsed() > Duration::from_millis(400), "liest während des Starts mit ({:?})", t.elapsed());
+    d.bis(|| b.wie_bildschirm(), "danach wieder gleich");
+    kern::beende(uhr);
+    d.bis(|| !kern::liste().iter().any(|p| p.pid == uhr), "Uhr zu");
+    d.bis(|| b.wie_bildschirm(), "ohne Uhr");
 
     // ein zweiter Browser löst den ersten ab
     let b2 = Browser::neu(port);
@@ -430,6 +441,48 @@ fn fernbedienung() {
     d.warten(400);
     b2.klick((40, hoehe() - 20));
     d.bis(|| !offen("ESP32-OS"), "Menü zu");
+
+    // Ein Bild dauert am Waveshare fast eine halbe Sekunde. Ein Tipp bleibt
+    // auch dann ein Tipp: Wer erst nach dem Bild liest, dass der Finger weg
+    // ist, macht langes Drücken daraus (28.12.: Kontextmenü statt Browser)
+    fern::TEST_STREIFEN_MS.store(30, Relaxed);
+    let mut laengster = Duration::ZERO;
+    for _ in 0..4 {
+        b2.aufsetzen((40, hoehe() - 20));
+        d.bis(|| sys::eingabe::beruehrung().is_some(), "ferner Finger liegt auf");
+        let t = Instant::now();
+        d.warten(60);
+        b2.sende("u");
+        d.bis(|| sys::eingabe::beruehrung().is_none(), "ferner Finger ist weg");
+        laengster = laengster.max(t.elapsed());
+        d.warten(900);
+    }
+    fern::TEST_STREIFEN_MS.store(0, Relaxed);
+    println!("längster Tipp: {laengster:?}");
+    assert!(laengster < Duration::from_millis(300), "aus dem Tipp wurde langes Drücken: {laengster:?}");
+    d.bis(|| b2.wie_bildschirm(), "wieder gleiches Bild");
+
+    // Auch während ein Bild durchs WLAN geht, das gerade stockt (29.12.: 1
+    // von 795 Tipps). Das erste Bild einer Verbindung ist das grösste
+    let mut b2 = b2;
+    fern::TEST_SENDEN_MS.store(60, Relaxed);
+    let mut laengster = Duration::ZERO;
+    for _ in 0..4 {
+        b2 = Browser::neu(port);
+        b2.aufsetzen((40, hoehe() - 20));
+        d.bis(|| sys::eingabe::beruehrung().is_some(), "ferner Finger liegt auf");
+        let t = Instant::now();
+        d.warten(60);
+        b2.sende("u");
+        d.bis(|| sys::eingabe::beruehrung().is_none(), "ferner Finger ist weg");
+        laengster = laengster.max(t.elapsed());
+        d.bis(|| b2.bilder() > 0, "das Bild kommt trotzdem ganz an");
+        d.warten(600);
+    }
+    fern::TEST_SENDEN_MS.store(0, Relaxed);
+    println!("längster Tipp beim Senden: {laengster:?}");
+    assert!(laengster < Duration::from_millis(300), "aus dem Tipp wurde langes Drücken: {laengster:?}");
+    d.bis(|| b2.wie_bildschirm(), "wieder gleiches Bild");
 
     // Abriss mit gehaltenem Finger: Der Finger bleibt nicht liegen
     b2.aufsetzen((300, 200));

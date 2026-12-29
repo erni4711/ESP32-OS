@@ -525,6 +525,7 @@ fn bestzeit_setzen(stufe: usize, sekunden: u32) -> bool {
 }
 
 /// Programm „minenfeld“.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn programm() {
     // ohne Wahl: wer schon eine Bestzeit hat, behält das grosse Feld
     let vorgabe = if konfig::bestzeit_minenfeld() > 0 { SCHWER } else { LEICHT };

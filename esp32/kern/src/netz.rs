@@ -250,6 +250,7 @@ fn intern_reicht() -> bool {
     frei >= NETZ_RESERVE_INTERN
 }
 
+#[cfg_attr(target_os = "espidf", optimize(size))]
 fn verbinden_innen(nr: u32, a: SocketAddrV4) -> Result<(), u32> {
     let s = holen(nr)?;
     if s.typ == SOCK_DGRAM {
@@ -569,6 +570,7 @@ pub fn lauschen(nr: u32, rueckstau: u32) -> Result<(), u32> {
 }
 
 /// [`verbinden_innen`] im geschützten Abschnitt (Socket-Sperren und lwIP).
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn verbinden(nr: u32, a: SocketAddrV4) -> Result<(), u32> {
     crate::geschuetzt(|| verbinden_innen(nr, a))
 }

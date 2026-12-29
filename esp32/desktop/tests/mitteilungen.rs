@@ -183,7 +183,10 @@ fn mitteilungen_bleiben_in_der_liste() {
             for p in kern::liste().iter().filter(|p| ["einstellungen", "kalender"].contains(&&*p.name)) {
                 kern::beende(p.pid);
             }
-            bis(|| !da("einstellungen") && !da("kalender"), "alle Fenster zu");
+            // (auch das Fenster selbst: Am ausgelasteten PC stand es noch
+            // da, als das Programm schon beendet war, und sie wich ihm aus)
+            let zu = |n: &str| kern::fenster::mit_welt(|w| !w.slots.iter().flatten().any(|s| s.name == n && s.fenster.is_some()));
+            bis(|| zu("einstellungen") && zu("kalender"), "alle Fenster zu");
         }
         kern::datei::starten("/sys/@notify", "\"Eine Mitteilung\nmit einem Text, der über mehr als eine Zeile läuft\" -tdI");
         bis(|| lage("@notify").is_some(), "Mitteilung da");
@@ -196,7 +199,6 @@ fn mitteilungen_bleiben_in_der_liste() {
             assert_eq!(knoepfe.len(), 2, "Minimieren und Schliessen: {knoepfe:?}");
             assert!(knoepfe.iter().all(|k| k.0 >= x + 300 || k.0 + k.2 <= x || k.1 >= y + h), "verdeckt: {knoepfe:?} von {x},{y}");
         } else {
-            // (sie rückt nach, sobald das Fenster darunter wirklich weg ist)
             bis(|| lage("@notify").is_some_and(|l| (l.1 + 300, l.0) == (640 - 8, 8)), "ohne Fenster in der Ecke");
             let x = 640 - 8 - 300;
             // geht jetzt eines auf, macht sie ihm Platz

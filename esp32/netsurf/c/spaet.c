@@ -108,6 +108,32 @@ static size_t bild_reserve(const html_content *c)
 bool ns_notreserve_anlegen(size_t groesse); /* netsurf/src/lib.rs */
 unsigned ns_notreserve_benutzt(void);
 
+/* Mitten in langer Arbeit (Seite lesen, Kästen bauen, anordnen) gerufen,
+ * damit das Kreuz sofort wirkt; die Fläche des Kerns trägt sich ein
+ * (c/flaeche_esp32os.c) */
+void (*ns_zwischen)(void);
+bool ns_geht_zu; /* Kreuz getippt, das Fenster ist schon weg */
+void ns_zwischendurch(void);
+void ns_zwischendurch(void)
+{
+#ifndef ESP_PLATFORM
+	/* Test desktop/tests/browser_kreuz.rs: so langsam wie am Board */
+	static int bremse = -1;
+	static unsigned n;
+	if (bremse < 0)
+		bremse = getenv("NS_BREMSE") != NULL;
+	if (bremse && ++n % 4 == 0) {
+		uint64_t ab, jetzt;
+		nsu_getmonotonic_ms(&ab);
+		do
+			nsu_getmonotonic_ms(&jetzt);
+		while (jetzt == ab);
+	}
+#endif
+	if (ns_zwischen != NULL)
+		ns_zwischen();
+}
+
 static bool reserve_da = true; /* bis zum ersten Takt: nichts bremsen */
 static unsigned reserve_gesehen, reserve_runde;
 

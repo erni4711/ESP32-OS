@@ -621,7 +621,10 @@ static struct {
 	int port;
 } zuletzt_erklaert;
 
-static void verbindung_erklaeren(struct ns_transport *t, char *m, size_t n)
+/* `tls`: Die Verbindung stand, erst die Verschlüsselung scheiterte. true: Der
+ * Server ist jetzt erreichbar und am Zertifikat lag es nicht, ein neuer Versuch
+ * lohnt sich (nur mit `nochmal`; dann steht nichts in `m`) */
+static bool verbindung_erklaeren(struct ns_transport *t, bool tls, bool nochmal, char *m, size_t n)
 {
 	const char *url = t->url;
 	char rechner[128];
@@ -643,19 +646,19 @@ static void verbindung_erklaeren(struct ns_transport *t, char *m, size_t n)
 	}
 	if (!url_rechner(url, rechner, sizeof rechner, &port)) {
 		snprintf(m, n, SPRACHE("Verbindung gescheitert%s", "Connection failed%s"), wlan);
-		return;
+		return false;
 	}
 	taskENTER_CRITICAL(&sperre);
 	if (zuletzt_erklaert.zeit != 0 && esp_timer_get_time() - zuletzt_erklaert.zeit < 30 * 1000 * 1000 &&
 	    strcmp(zuletzt_erklaert.rechner, rechner) == 0) {
 		snprintf(m, n, "%s", zuletzt_erklaert.meldung);
 		taskEXIT_CRITICAL(&sperre);
-		return;
+		return false;
 	}
 	taskEXIT_CRITICAL(&sperre);
 	if (t->abgebrochen || verwaist(t)) {
 		snprintf(m, n, "%s", SPRACHE("Abgebrochen", "Cancelled"));
-		return;
+		return false;
 	}
 	memset(&hinweis, 0, sizeof hinweis);
 	hinweis.ai_family = AF_INET;
@@ -676,7 +679,7 @@ static void verbindung_erklaeren(struct ns_transport *t, char *m, size_t n)
 	inet_ntoa_r(ziel.sin_addr, ziel_text, sizeof ziel_text);
 	if (t->abgebrochen || verwaist(t)) {
 		snprintf(m, n, "%s", SPRACHE("Abgebrochen", "Cancelled"));
-		return;
+		return false;
 	}
 	s = lwip_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 	if (s >= 0) {
@@ -702,6 +705,8 @@ static void verbindung_erklaeren(struct ns_transport *t, char *m, size_t n)
 	} else {
 		fehler = ENOMEM;
 	}
+	if (fehler == 0 && nochmal && !tls)
+		return true;
 	if (fehler == ECONNREFUSED) {
 		snprintf(m, n, SPRACHE("Der Server %s (%s) lehnt die Verbindung auf Port %d ab.", "The server %s (%s) refuses the connection on port %d."), rechner, ziel_text, port);
 	} else if (fehler != 0) {
@@ -711,7 +716,7 @@ static void verbindung_erklaeren(struct ns_transport *t, char *m, size_t n)
 				 "No connection to the internet: %s (%s) does not answer. The Wi-Fi is connected%s but lets "
 				 "nothing through – Wi-Fi login page (hotel, train, café) or router without internet?"),
 			 rechner, ziel_text, wlan);
-	} else if (port == 443 || strncmp(url, "https", 5) == 0) {
+	} else if (tls) {
 		snprintf(m, n,
 			 SPRACHE("Sichere Verbindung zu %s gescheitert (TLS): Zertifikat ungültig, abgelaufen oder die Uhrzeit "
 				 "stimmt nicht.",
@@ -728,6 +733,7 @@ merken:
 	zuletzt_erklaert.unerreichbar = fehler != 0;
 	zuletzt_erklaert.port = port;
 	taskEXIT_CRITICAL(&sperre);
+	return false;
 }
 
 /* Hat das WLAN eine Adresse? Beim Trennen setzt esp_netif sie auf 0; die
@@ -806,7 +812,7 @@ static void ablauf(struct ns_transport *t)
 	struct verbindung v = {0};
 	struct ns_entpacker *e = NULL;
 	char ursprung[160] = "";
-	bool wieder;
+	bool wieder, nochmal = true, tls = false;
 	int64_t verbunden, geantwortet;
 	esp_err_t r;
 	char meldung[384];
@@ -891,12 +897,19 @@ von_vorn:
 		goto von_vorn;
 	}
 	if (r != ESP_OK) {
+		int kode = 0, zertifikat = 0;
+		esp_http_client_get_and_clear_last_tls_error(v.cl, &kode, &zertifikat);
+		tls = kode != 0 || zertifikat != 0;
 		/* Verbindung erst aufräumen (interner RAM), dann erklären */
 		verbindung_zu(&v);
 	erklaeren:
 		if (t->abgebrochen || verwaist(t))
 			return;
-		verbindung_erklaeren(t, meldung, sizeof meldung);
+		if (verbindung_erklaeren(t, tls, nochmal, meldung, sizeof meldung)) {
+			ESP_LOGW(TAG, "%s, neuer Versuch: %.100s", esp_err_to_name(r), t->url);
+			nochmal = tls = false;
+			goto von_vorn;
+		}
 		ESP_LOGW(TAG, "%s: %s", esp_err_to_name(r), meldung);
 		melden(t, NS_T_FEHLER, 0, meldung, NULL, 0);
 		return;

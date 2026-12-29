@@ -225,9 +225,16 @@ pub(crate) fn kopie(q: &Puffer) -> Option<Puffer> {
     Some(Puffer { w: q.w, h: q.h, px, mass: q.mass })
 }
 
-/// Ist für ein zweites Bild von `bytes` Platz?
+/// Ist für ein zweites Bild von `bytes` Platz? Im Pool genügt die Lücke, die
+/// eines gleicher Grösse liess ([`crate::prozess::system_frei`]).
 pub(crate) fn platz_fuer_bild(bytes: usize) -> bool {
-    crate::sys::system_platz_fuer(bytes + 1024, bytes + PLATZ)
+    crate::sys::system_platz_fuer(bytes + 1023, bytes + PLATZ)
+}
+
+/// Dasselbe (Tests).
+#[cfg(not(target_os = "espidf"))]
+pub fn platz_fuer_bild_test(bytes: usize) -> bool {
+    platz_fuer_bild(bytes)
 }
 
 /// Vor dem ersten Strich nach 12.1 ([`Welt::abgang_vormerken`]): Eine Kopie

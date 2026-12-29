@@ -1509,6 +1509,7 @@ fn tippen(z: &mut Zustand, feld: u8) -> bool {
 }
 
 /// Programm „schach“.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn programm() {
     sys::fenster_voraus(&fenster);
     let mut z = laden();

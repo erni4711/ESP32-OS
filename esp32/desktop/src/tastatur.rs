@@ -773,7 +773,7 @@ impl Ruhe {
         use core::sync::atomic::Ordering::Relaxed;
         let (tipps, jetzt) = (kern::fenster::BERUEHRT.load(Relaxed), sys::zeitzaehler());
         let seit = match self.seit {
-            Some((n, seit)) if n == tipps => seit,
+            Some((n, seit)) if n == tipps && !kern::blaettern::in_bewegung() => seit,
             _ => {
                 self.seit = Some((tipps, jetzt));
                 jetzt
@@ -784,7 +784,7 @@ impl Ruhe {
             && ![&GESPERRT, &SCHLAEFT, &SCHONER].iter().any(|a| a.load(Relaxed))
             // (nur mit reichlich Platz: Ihr Bild braucht am Waveshare 1 MB.
             // Am Stück muss nur das passen; braucht jemand mehr, weicht sie)
-            && kern::bereichspool::stand().is_none_or(|s| s.0 >= 4 * 1024 * 1024 && s.1 >= 2 * 1024 * 1024)
+            && kern::bereichspool::stand().is_none_or(|s| s.0 >= 4 * 1024 * 1024 + kern::blaettern::vorn_braucht() && s.1 >= 2 * 1024 * 1024)
     }
 }
 

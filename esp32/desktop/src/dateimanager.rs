@@ -1965,6 +1965,7 @@ fn neuer_ordner(z: &mut Zustand) {
 }
 
 /// Programm „dateimanager“ (Parameter: Startordner).
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn programm() {
     let geraete = geraete();
     let a = kern::argumente();

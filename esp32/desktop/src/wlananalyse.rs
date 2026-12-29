@@ -659,6 +659,7 @@ fn karte_schritt(a: &mut Analyse, zug: &mut ui::Zug, signal: &mut (i32, u32)) ->
 }
 
 /// Programm „wlananalyse“.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn programm() {
     let mut a = Analyse { netze: Vec::new(), verlauf: Vec::new(), reiter: 0, auto: true, lauf: Default::default(), meldung: None, suche: None, naechste: 0, suchen: 0, namen: Default::default(), karte: Default::default() };
     // Neuzeichnen, Tasten, Knöpfe, Maus (Wischen in der Liste)

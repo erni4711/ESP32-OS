@@ -196,6 +196,7 @@ pub(crate) fn anzeige(name: &str) -> &str {
         "@suche" => t("Search", "Suche"),
         "@screenshot" => t("Screenshot", "Bildschirmfoto"),
         "taskmanager" => t("Task manager", "Task-Manager"),
+        "ersteinrichtung" => t("Setup", "Einrichtung"),
         _ => crate::shell::anwendungen().iter().find(|a| a.programm == name).map_or(name, |a| a.name()),
     }
 }
@@ -517,6 +518,7 @@ fn zeichnen(l: &mut Stand, v: &[kern::ProzessInfo]) {
 }
 
 /// Programm „taskmanager“.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn programm() {
     let eigen = kern::eigene_pid();
     // Neuzeichnen, Tasten, Knöpfe, Maus (Wischen)

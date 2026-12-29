@@ -463,6 +463,7 @@ impl<const N: usize> Kachelschirm<N> {
                 let mut streifen = LEER;
                 // (hängt das Fenster am Finger?)
                 let gezogen: Vec<bool> = arbeit.iter().map(|&(s, _)| vorher(s) != w.fenster_rechteck(s)).collect();
+                let stehen_still: Vec<usize> = if arbeit.is_empty() { Vec::new() } else { self.lagen.iter().filter(|l| l.1 == w.fenster_rechteck(l.0)).map(|l| l.0).collect() };
                 for i in 0..self.offen[ziel].len() {
                     let r = &self.offen[ziel][i].clone();
                     if r.leer() {
@@ -470,7 +471,7 @@ impl<const N: usize> Kachelschirm<N> {
                     }
                     // (H6: Ein Inhalt, der rollt, steht nicht im Fensterbild. Aber
                     // wird das Fenster gezogen, springt er mit dem Rahmen)
-                    let gehalten = !neu && arbeit.iter().zip(&gezogen).any(|((s, a), gezogen)| !a.schnitt(*r).leer() && (*gezogen || !w.rolle_deckt(*s, *r) || w.rolle_wandert(*s) || w.einblenden_laeuft(*s)));
+                    let gehalten = !neu && arbeit.iter().zip(&gezogen).any(|((s, a), gezogen)| !a.schnitt(*r).leer() && (*gezogen || !w.rolle_deckt(*s, *r) || w.rolle_wandert(*s) || w.einblenden_laeuft(*s)) && !w.davor_gedeckt(*s, *r, &stehen_still));
                     if gehalten {
                         self.gehalten.push(i);
                         // (nebeneinander am Stück: Jeder Auftrag an die DMA

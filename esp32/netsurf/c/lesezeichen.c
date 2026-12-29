@@ -41,6 +41,7 @@
 #include "netsurf/url_db.h"
 #include "netsurf/cookie_db.h"
 #include "content/hlcache.h"
+#include "content/llcache.h"
 #include "content/urldb.h"
 #include "content/fetchers/about/private.h"
 #include "desktop/browser_private.h"
@@ -53,6 +54,7 @@ nserror ns_eingabe_zu_url(const char *text, struct nsurl **url);
 
 #ifdef ESP_PLATFORM
 #include "esp_log.h"
+#include "esp_timer.h"
 #define MELDEN(...) ESP_LOGI("ns_lesezeichen", __VA_ARGS__)
 #else
 #define MELDEN(...) NSLOG(netsurf, INFO, __VA_ARGS__)
@@ -200,10 +202,169 @@ bool ns_datei_ersetzen(const char *ziel)
 	return false;
 }
 
+bool ns_sichern(const char *ziel, const char *text, size_t lang); /* src/lib.rs */
+size_t ns_sichern_wartet(const char *ziel, char *text, size_t platz);
+void ns_sichern_abwarten(void);
+
+/* Verlauf und Cookies: urldb.c (Kopie, build.rs) schreibt sie hiermit in den
+ * Speicher, und das System bringt sie danach in den Flash. Das dauert am
+ * Waveshare 3 bis 4 s; so lange hielt der Browser früher seinen Speicher fest,
+ * obwohl sein Fenster zu war, und nach dem Laden einer Seite stand er still.
+ * Fehlt der Platz dafür, schreibt er wie früher selbst. */
+struct ns_datei {
+	FILE *f; /* gelesen, oder doch selbst geschrieben */
+	char *text;
+	size_t lang, platz, gelesen;
+	bool schreibt, fehler;
+	char ziel[256];
+};
+
+static bool datei_selbst(struct ns_datei *d)
+{
+	char neu[280];
+	neu_pfad(neu, sizeof neu, d->ziel);
+	d->f = fopen(neu, "w");
+	if (d->f == NULL || (d->lang > 0 && fwrite(d->text, 1, d->lang, d->f) != d->lang))
+		d->fehler = true;
+	free(d->text);
+	d->text = NULL;
+	return !d->fehler;
+}
+
+struct ns_datei *ns_datei_auf(const char *name, const char *art)
+{
+	struct ns_datei *d = calloc(1, sizeof *d);
+	if (d == NULL)
+		return NULL;
+	snprintf(d->ziel, sizeof d->ziel, "%s", name);
+	d->schreibt = art[0] == 'w';
+	if (d->schreibt)
+		return d;
+	/* Der Browser war eben erst offen: Der neue Stand ist noch unterwegs */
+	d->lang = ns_sichern_wartet(name, NULL, 0);
+	if (d->lang > 0) {
+		d->text = malloc(d->lang);
+		if (d->text != NULL && ns_sichern_wartet(name, d->text, d->lang) == d->lang)
+			return d;
+		free(d->text);
+		d->text = NULL;
+		d->lang = 0;
+		ns_sichern_abwarten();
+	}
+	d->f = fopen(name, art);
+	if (d->f == NULL) {
+		free(d);
+		return NULL;
+	}
+	return d;
+}
+
+int ns_datei_druck(struct ns_datei *d, const char *form, ...)
+{
+	va_list a;
+	int n = -1;
+	if (d->f == NULL && !d->fehler) {
+		size_t frei = d->platz - d->lang, platz = d->platz > 0 ? d->platz : 4096;
+		char *t;
+		va_start(a, form);
+		n = vsnprintf(d->text != NULL ? d->text + d->lang : NULL, frei, form, a);
+		va_end(a);
+		if (n >= 0 && (size_t)n < frei) {
+			d->lang += n;
+			return n;
+		}
+		while (n >= 0 && platz - d->lang <= (size_t)n)
+			platz *= 2;
+		t = n >= 0 ? realloc(d->text, platz) : NULL;
+		if (t != NULL) {
+			d->text = t;
+			d->platz = platz;
+			va_start(a, form);
+			n = vsnprintf(t + d->lang, platz - d->lang, form, a);
+			va_end(a);
+			d->lang += n;
+			return n;
+		}
+		datei_selbst(d);
+	}
+	if (d->f != NULL && !d->fehler) {
+		va_start(a, form);
+		n = vfprintf(d->f, form, a);
+		va_end(a);
+	}
+	d->fehler |= n < 0;
+	return n;
+}
+
+char *ns_datei_zeile(char *s, int n, struct ns_datei *d)
+{
+	const char *ab, *ende;
+	size_t l = d->lang - d->gelesen;
+	if (d->f != NULL)
+		return fgets(s, n, d->f);
+	if (n < 2 || l == 0)
+		return NULL;
+	ab = d->text + d->gelesen;
+	if (l > (size_t)n - 1)
+		l = (size_t)n - 1;
+	ende = memchr(ab, '\n', l);
+	if (ende != NULL)
+		l = (size_t)(ende - ab) + 1;
+	memcpy(s, ab, l);
+	s[l] = '\0';
+	d->gelesen += l;
+	return s;
+}
+
+/* Verlauf und Cookies kommen gleich nacheinander, und während der Verlauf in
+ * den Flash geht, wartet jede Frage an das Dateisystem (Waveshare: bis 1,3 s,
+ * so lange endete der Browser nicht). Für beide genügt eine. */
+static uint64_t frei_eben(const char *ziel)
+{
+#ifdef ESP_PLATFORM
+	static uint64_t frei;
+	static int64_t wann;
+	int64_t jetzt = esp_timer_get_time();
+	if (wann == 0 || jetzt - wann > 3000000) {
+		frei = platz_frei(ziel);
+		wann = jetzt;
+	}
+	return frei;
+#else
+	return platz_frei(ziel);
+#endif
+}
+
+int ns_datei_zu(struct ns_datei *d)
+{
+	if (d->schreibt && d->f == NULL && !d->fehler && d->lang > 0) {
+		uint64_t frei = frei_eben(d->ziel);
+		if (frei < PLATZ_RESERVE || frei - PLATZ_RESERVE < d->lang)
+			MELDEN("%s nicht ersetzt (Speicher voll)", d->ziel);
+		else if (!ns_sichern(d->ziel, d->text, d->lang))
+			datei_selbst(d);
+	}
+	if (d->f != NULL && fclose(d->f) != 0)
+		d->fehler = true;
+	if (d->schreibt && d->f != NULL) {
+		char neu[280];
+		neu_pfad(neu, sizeof neu, d->ziel);
+		if (d->fehler)
+			remove(neu);
+		else
+			ns_datei_ersetzen(d->ziel);
+	}
+	free(d->text);
+	free(d);
+	return 0;
+}
+
 static void wiederherstellen(const char *ziel)
 {
 	char neu[280];
 	struct stat st;
+	if (ns_sichern_wartet(ziel, NULL, 0) > 0)
+		return; /* `.neu` entsteht gerade */
 	neu_pfad(neu, sizeof neu, ziel);
 	if (stat(neu, &st) != 0)
 		return;
@@ -306,7 +467,9 @@ void ns_daten_start(void)
 	nserror e;
 	if (pfad(p, sizeof p, "Adressen"))
 		wiederherstellen(p);
-	if (pfad(p, sizeof p, "Adressen") && stat(p, &st) == 0)
+	/* (Vom letzten Mal vielleicht noch unterwegs: Dann gibt es die Datei
+	 * beim ersten Mal noch nicht, und beim Ersetzen kurz nicht) */
+	if (pfad(p, sizeof p, "Adressen") && (ns_sichern_wartet(p, NULL, 0) > 0 || stat(p, &st) == 0))
 		urldb_load(p);
 	if (pfad(p, sizeof p, "Lesezeichen")) {
 		wiederherstellen(p);
@@ -339,14 +502,9 @@ void ns_daten_start(void)
 
 static void adressen_speichern(void)
 {
-	char p[256], neu[280];
-	if (!pfad(p, sizeof p, "Adressen"))
-		return;
-	neu_pfad(neu, sizeof neu, p);
-	if (urldb_save(neu) == NSERROR_OK)
-		ns_datei_ersetzen(p);
-	else
-		remove(neu);
+	char p[256];
+	if (pfad(p, sizeof p, "Adressen"))
+		urldb_save(p);
 }
 
 /* Beim Beenden (gui.c-Kopie, statt urldb_save_cookies) und zwischendurch:
@@ -354,15 +512,11 @@ static void adressen_speichern(void)
  * cookie_jar */
 static void cookies_speichern(void)
 {
-	char p[256], neu[280];
-	if (!pfad(p, sizeof p, "Cookies")) {
-		if (nsoption_charp(cookie_jar) != NULL)
-			urldb_save_cookies(nsoption_charp(cookie_jar));
-		return;
-	}
-	neu_pfad(neu, sizeof neu, p);
-	urldb_save_cookies(neu);
-	ns_datei_ersetzen(p);
+	char p[256];
+	if (pfad(p, sizeof p, "Cookies"))
+		urldb_save_cookies(p);
+	else if (nsoption_charp(cookie_jar) != NULL)
+		urldb_save_cookies(nsoption_charp(cookie_jar));
 }
 
 void ns_cookies_speichern(void)
@@ -393,6 +547,7 @@ void ns_daten_zwischenspeichern(void)
 
 /* Beim Beenden (gui_quit der gui.c-Kopie) */
 void ns_downloads_ende(void); /* c/download.c */
+
 
 void ns_daten_ende(void)
 {
@@ -888,10 +1043,6 @@ bool ns_lesezeichen_hat(const char *adresse)
 /* Beenden messen (Extremtest 7.12.: Schliessen beim Laden dauerte
  * Sekunden): `was` NULL = Schliessen-Knopf gedrückt (Zeit merken), sonst ein
  * Schritt des Beendens mit der Zeit seit dem Knopf (Board-Log „ns_ende“) */
-#ifdef ESP_PLATFORM
-#include "esp_log.h"
-#include "esp_timer.h"
-#endif
 void ns_ende_schritt(const char *was);
 void ns_ende_schritt(const char *was)
 {

@@ -634,6 +634,7 @@ fn funk_starten() -> Result<Sx1262, Fehler> {
 }
 
 /// Programm „meshtastic“.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn programm() {
     let (ich, lang, kurz) = eigene_daten();
     let mut z = Zustand { mesh: Mesh::neu(ich, &lang, &kurz, zufall()), funk: funk_starten(), reiter: Reiter::Chat, oben: 0, meldung: None, sendet: None, entwurf: String::new(), blasen: Vec::new(), blasen_von: (0, 0, 0, false, false) };

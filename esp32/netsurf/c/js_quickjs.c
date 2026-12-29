@@ -283,11 +283,15 @@ static int64_t jetzt_ms(void)
 	return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+void ns_zwischendurch(void); /* c/spaet.c */
+extern bool ns_geht_zu;
+
 static int unterbrechen(JSRuntime *rt, void *pw)
 {
 	jsheap *h = pw;
 	(void)rt;
-	return h->ende_ms != 0 && jetzt_ms() > h->ende_ms;
+	ns_zwischendurch();
+	return ns_geht_zu || (h->ende_ms != 0 && jetzt_ms() > h->ende_ms);
 }
 
 /* Seit dem äussersten Eintritt bekam JavaScript einmal keinen Speicher */

@@ -42,7 +42,7 @@ fn wachsen<T>(v: &mut Vec<T>, mehr: usize) -> bool {
     let neu = (v.len() + mehr).max(2 * v.capacity()).max(64);
     let bytes = neu * size_of::<T>();
     // (nach dem grössten Block zu fragen, dauert: nicht für jedes kleine Symbol)
-    let frei = bytes <= 4096 || kern::sys::programm_speicher_groesster_block().is_none_or(|g| g >= bytes + 16 * 1024);
+    let frei = bytes <= 4096 || kern::sys::programm_passt_am_stueck(bytes + 16 * 1024);
     frei && v.try_reserve_exact(neu - v.len()).is_ok()
 }
 

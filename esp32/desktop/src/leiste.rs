@@ -534,6 +534,7 @@ pub(crate) fn nach_oben_gewischt(wisch: &mut (i32, u32)) -> bool {
 }
 
 /// Taskleiste: immer oben, Arbeitsfläche ohne Leiste.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn taskbar() {
     let (w, h) = bildschirm();
     let y0 = h - LEISTE_H;

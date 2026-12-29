@@ -254,8 +254,11 @@ impl Geraet {
             self.ohne_mitteilung();
             sys_neu();
             self.ruhe(100);
+            // (das Display wartet, bis ein Fenster fertig gemalt ist, dieses
+            // Bild nicht: Unter Last fehlte darin sonst die halbe Liste)
+            let halb = malt_gerade();
             kern::sys::komponieren(&mut p, true);
-            if !mitteilung_offen() {
+            if !halb && !malt_gerade() && !mitteilung_offen() {
                 break;
             }
         }
@@ -291,6 +294,11 @@ impl Geraet {
 
 fn mitteilung_offen() -> bool {
     kern::liste().iter().any(|p| p.name == "@notify")
+}
+
+/// Malt gerade ein Programm sein Fenster neu?
+fn malt_gerade() -> bool {
+    kern::kern_abschnitt(|| kern::fenster::mit_welt(|w| w.slots.iter().flatten().any(|f| f.neuzeichnen_seit.is_some())))
 }
 
 pub fn sys_neu() {

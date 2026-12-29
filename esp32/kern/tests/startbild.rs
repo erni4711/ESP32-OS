@@ -350,12 +350,14 @@ fn tipps(a: &mut Anzeige, m: Mass) {
             warten(4);
         }
     };
-    for (nach, klicks) in [(60, 0), (260, 1)] {
+    // (die Schonzeit zählt, seit das Fenster zu sehen ist; auf einem vollen
+    // Rechner kommt sein erstes Bild später)
+    for (nach, klicks, malt) in [(60, 0, 500), (600, 1, 1000)] {
         // (auf einem vollen Rechner kommt der frühe Tipp vielleicht zu spät:
         // dann noch einmal)
         let (pid, auf) = loop {
             let auf = Instant::now();
-            let pid = leeres(a, 500, 0);
+            let pid = leeres(a, malt, 0);
             bild(a, nach);
             if klicks > 0 || auf.elapsed() < Duration::from_millis(150) {
                 break (pid, auf);

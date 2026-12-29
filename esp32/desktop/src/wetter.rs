@@ -1249,6 +1249,7 @@ fn ort_aus_argument(a: &str) -> Option<Ort> {
 
 /// Programm „wetter“ (Argument „ort“: gleich die Ortssuche, „zeigen:…“ siehe
 /// [`ort_aus_argument`], sonst der Ort aus den Einstellungen).
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn programm() {
     let mut z = Zustand { ort: ort_aus_argument(&kern::argumente()).or_else(crate::konfig::wetter_ort), beginn: sys::zeit_ns(), innen: messung(), ..Default::default() };
     sys::maske(0x27);

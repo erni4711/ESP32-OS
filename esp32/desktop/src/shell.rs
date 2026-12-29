@@ -293,16 +293,24 @@ fn im_speicher<R>(i: usize, g: u32, f: impl FnOnce(&Rgba) -> R) -> Option<R> {
 /// Speicher knapp (`kern::glas::SPEICHER_KNAPP`): Bilder, die seit zwei
 /// Sekunden niemand brauchte, freigeben – nach vielen Programmen liegt hier
 /// ein halbes MB, das sonst dem nächsten Fenster fehlt. Jüngere bleiben: Wer
-/// gerade zeichnet, hat sie eben bereitgelegt. Im Pool der Programme rücken sie
-/// aber nach oben: Mitten darin stünden sie dem nächsten im Weg.
+/// gerade zeichnet, hat sie eben bereitgelegt.
 fn symbole_raeumen() -> bool {
     sperre_vorbereiten(&SYMBOL_CACHE);
     kern::kern_abschnitt(|| {
         let mut c = SYMBOL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let (vorher, jetzt) = (c.len(), kern::zeit::hundertstel());
         c.retain(|b| jetzt.wrapping_sub(b.t) < 200);
-        c.len() < vorher || c.iter_mut().any(|b| kern::im_pool_hoeher(&mut b.bild.px)) || crate::glassymbole::kacheln_ruecken() || crate::einstellungen::geraet_ruecken()
+        c.len() < vorher
     })
+}
+
+/// Liegen Bilder mitten im Pool der Programme, stehen sie den grossen im Weg:
+/// eines beiseite rücken (`kern::glas::KLEINES_RUECKEN`). Neben drei Programmen
+/// waren 5,7 MB frei, am Stück aber nur 1,4 (Waveshare 28.12.).
+fn kleines_ruecken() -> bool {
+    sperre_vorbereiten(&SYMBOL_CACHE);
+    let symbole = || SYMBOL_CACHE.try_lock().is_ok_and(|mut c| c.iter_mut().any(|b| kern::im_pool_hoeher(&mut b.bild.px)));
+    kern::kern_abschnitt(symbole) || crate::glassymbole::kacheln_ruecken() || crate::einstellungen::geraet_ruecken()
 }
 
 /// Symbol `i` in Grösse `g`.
@@ -335,7 +343,7 @@ pub fn gemerkt(i: usize, g: u32, erzeugen: impl FnOnce() -> Rgba) -> Rgba {
     // ohne Zwischenspeicher neu entpacken
     // Glas-Symbole bringen ihren Schatten mit und sind bis 14 Punkte grösser
     let bytes = (kern::mass::punkte(g as i32 + 14) as usize).pow(2).saturating_mul(4);
-    let passt = kern::sys::programm_speicher_groesster_block().is_none_or(|b| b >= bytes + 4096);
+    let passt = kern::sys::programm_passt_am_stueck(bytes + 4096);
     let gespeichert = if passt { kern::geschuetzt(|| im_speicher(i, g, Rgba::clone)) } else { None };
     if let Some(b) = gespeichert {
         return b;
@@ -349,6 +357,7 @@ pub fn gemerkt(i: usize, g: u32, erzeugen: impl FnOnce() -> Rgba) -> Rgba {
     }
     kern::kern_abschnitt(|| {
         let _ = kern::glas::SPEICHER_KNAPP.set(symbole_raeumen);
+        let _ = kern::glas::KLEINES_RUECKEN.set(kleines_ruecken);
         let mut c = SYMBOL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if !c.iter().any(|b| b.i == i && b.g == g) {
             c.push(Gemerktes { i, g, t: kern::zeit::hundertstel(), bild: b.clone() });
@@ -536,7 +545,22 @@ pub(crate) fn starten_mit(programm: &str, parameter: &str) -> i32 {
     if programm == "musik" && crate::musik::spielen(parameter) {
         return 0;
     }
-    let r = kern::datei::starten(&format!("/sys/{programm}"), parameter);
+    let los = || kern::datei::starten(&format!("/sys/{programm}"), parameter);
+    // Startmenü und Suche schliessen ohnehin gleich. Ein grosses Programm
+    // räumt am Waveshare erst bis zu 1 s lang Platz frei, und so lange stand
+    // das Menü nach dem Tipp noch da (28.12.): Es geht vorher
+    let ich = kern::eigene_pid();
+    let menue = kern::liste().iter().any(|p| Some(p.pid) == ich && matches!(p.name, "@menu" | "@suche"));
+    if menue && kern::programme().iter().any(|e| e.name == programm && e.heap() >= 4096) {
+        sys::fenster_weg();
+    }
+    let mut r = los();
+    // Fehlt der Speicher trotzdem, warten sie, bis auch ihr Bild fort ist (am
+    // Waveshare 1,4 bis 1,6 MB)
+    if r == -30 && menue {
+        sys::fenster_weichen();
+        r = los();
+    }
     if r < 0 {
         sys::debug_text(&format!("Start {programm}: Fehler {}", -r));
         melden(kern::sprache::t("Program not started", "Programm nicht gestartet"), &startfehler(name_von(programm), r, groesstes(programm)));
@@ -558,7 +582,7 @@ pub fn im_browser(adresse: &str) {
 
 /// Name eines Programms, wie er auf dem Desktop steht.
 fn name_von(programm: &str) -> &str {
-    anwendungen().into_iter().find(|a| a.programm == programm).map_or(programm, |a| a.name())
+    anwendungen().into_iter().find(|a| a.programm == programm).map_or_else(|| crate::taskmanager::anzeige(programm), |a| a.name())
 }
 
 /// Offenes Programm mit dem grössten Bereich: Es zu schliessen hilft am
@@ -3129,6 +3153,8 @@ mod tests {
         assert!(startfehler("Browser", -30, None).lines().count() == 2);
         assert!(!startfehler("Browser", -(kern::datei::NICHT_GEFUNDEN as i32), Some("Musik")).contains("Musik"));
         assert!(startfehler("Browser", -31, None).contains("31"));
+        // auch eines ohne Symbol auf dem Desktop heisst, wie es der Nutzer kennt
+        assert!(kern::thema::oldschool() || ["Setup", "Einrichtung"].contains(&name_von("ersteinrichtung")), "{}", name_von("ersteinrichtung"));
     }
 
     #[test]

@@ -128,6 +128,8 @@ struct Prozess {
     global_heap: Option<crate::native_heap::Owned>,
     faeden: u32,
     soll_enden: bool,
+    /// Sein Fenster ist zu, es sichert noch und endet dann von selbst.
+    geht: bool,
     /// Fäden des Programms: Task-Griff (sobald erzeugt), schon beendet?
     faeden_liste: Vec<FadenEintrag>,
     /// Start läuft noch – nicht aufräumen.
@@ -629,6 +631,7 @@ pub fn starte(e: &'static ProgrammEintrag) -> Result<u32, StartFehler> {
 /// beim Aufräumen frei (asynchron). Fehlt der Speicher, zuerst aufräumen und
 /// bis 1 s erneut versuchen – sonst scheiterte z. B. der PDF-Betrachter
 /// (8 MB) direkt nach dem Schliessen des Musikplayers.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn starte_mit(e: &'static ProgrammEintrag, argumente: &str) -> Result<u32, StartFehler> {
     starte_mit_groessen(e, argumente, e.heap(), e.stapel_kb, true)
 }
@@ -660,11 +663,11 @@ fn starte_mit_groessen(
         // fertiges Glas und Symbole sind nur Zwischenspeicher (zusammen über
         // 1 MB)
         while start_zu_knapp() && crate::glas::speicher_schaffen() {}
-        let bald = aufraeumen_ausstehend();
+        let (bald, geht) = (aufraeumen_ausstehend(), geht_eines());
         if !start_zu_knapp() {
             break;
         }
-        if i == 20 || !bald {
+        if !bald || i >= 20 && !(i < GEHT_VERSUCHE && geht) {
             crate::sys::debug_text(&format!("Start {}: System-Heap unter {} KB – kein Start", e.name, START_RESERVE / 1024));
             return Err(StartFehler::KeinSpeicher);
         }
@@ -675,10 +678,11 @@ fn starte_mit_groessen(
         crate::ablegen::oben_platz(bereich_laenge(heap_kb, stapel_kb));
     }
     crate::ablegen::geduld_haben();
-    for i in 0..=20 {
+    for i in 0..=GEHT_VERSUCHE {
         if !e.name.starts_with('@') {
             start_merken();
         }
+        let geht = geht_eines();
         let mut r = starte_mit_einmal(e, argumente, heap_kb, stapel_kb);
         // Ein kleines Programm bekommt gleich, was ein grosses nicht benutzt:
         // Das kostet nichts, Warten und Räumen schon
@@ -697,7 +701,7 @@ fn starte_mit_groessen(
         // Musik und Dateimanager gar nicht
         // mindestens 150 ms warten: ein gerade geschlossenes Programm ist
         // erst nach seinem eigenen exit zum Aufräumen markiert (M4, Review X4)
-        if i == 20 || (i >= 3 && !aufraeumen_ausstehend()) {
+        if i >= 20 || (i >= 3 && !aufraeumen_ausstehend()) {
             // Z119: fertiges Glas und Symbole können im Pool liegen, wo der
             // Bereich des Programms fehlt
             let laenge = bereich_laenge(heap_kb, stapel_kb);
@@ -722,13 +726,32 @@ fn starte_mit_groessen(
             // Und ehe es gar nicht startet, genügt die Hälfte: Neben dem
             // Bereich muss auch sein Fenster am Stück Platz haben (Waveshare
             // 26.12., neben drei Programmen: 9,3 MB frei, und dem Browser
-            // fehlten dafür 60 KB). Später nimmt es sich, was frei wird
-            return loop {
-                match starte_bis(e, argumente, e.heap() / 2) {
-                    Err(StartFehler::KeinSpeicher) if crate::ablegen::wegwerfen() => {}
-                    r => break r,
+            // fehlten dafür 60 KB). Später nimmt es sich, was frei wird.
+            // Zuletzt drei Achtel: Liegt mitten im freien Platz ein Block, der
+            // nicht rücken kann, passen Bereich und Fenster sonst nicht
+            // nebeneinander (28.12.: 8,8 MB frei, gebraucht 7,3). Startmenü
+            // und Suche schliessen aber erst und versuchen es noch einmal:
+            // Dann ist es meistens doch mehr
+            let schliesst = kern_abschnitt(|| {
+                let ich = eigene_pid();
+                crate::fenster::mit_welt(|w| w.slots.iter().flatten().any(|s| Some(s.pid) == ich && matches!(&s.name[..], "@menu" | "@suche") && (s.fenster.is_some() || !w.abgaenge.is_empty())))
+            });
+            let mut r = Err(StartFehler::KeinSpeicher);
+            // Ehe es ganz aufgibt, noch einmal Geduld: Zeichnet ein Programm
+            // länger, liess sich dessen Bild oben nicht packen (28.12.: „zu
+            // wenig Speicher“ in einem von 14 Starts)
+            crate::ablegen::geduld_haben();
+            for achtel in (if schliesst { 4 } else { 3 }..=4).rev() {
+                while r == Err(StartFehler::KeinSpeicher) {
+                    r = starte_bis(e, argumente, e.heap() * achtel / 8);
+                    if r != Err(StartFehler::KeinSpeicher) || !(crate::ablegen::wegwerfen() || crate::ablegen::ablegen(true) || crate::ablegen::gleich_frei()) {
+                        break;
+                    }
                 }
-            };
+            }
+            if r != Err(StartFehler::KeinSpeicher) || !geht {
+                return r;
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
@@ -744,6 +767,7 @@ fn starte_mit_groessen(
 /// Desktop startete der Browser nie, weil nur für den Bereich geräumt wurde
 /// und nicht für das Fenster). Zuletzt geben andere grosse Programme ab, was
 /// sie nicht benutzen.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 fn starte_mit_raeumen(e: &'static ProgrammEintrag, argumente: &str, heap_kb: usize) -> Result<u32, StartFehler> {
     start_merken();
     let laenge = bereich_laenge(heap_kb, e.stapel_kb);
@@ -802,9 +826,30 @@ static NOCH_BELEGT: AtomicU32 = AtomicU32::new(0);
 pub(crate) fn endet_eines() -> bool {
     kern_abschnitt(|| {
         let l = sperre(&kern().prozesse);
-        NOCH_BELEGT.load(Ordering::SeqCst) > 0 || l.iter().any(|p| p.soll_enden || (p.faeden == 0 && !p.startet) || p.faeden_liste.iter().any(|f| f.beendet))
+        NOCH_BELEGT.load(Ordering::SeqCst) > 0 || l.iter().any(|p| p.soll_enden || p.geht || (p.faeden == 0 && !p.startet) || p.faeden_liste.iter().any(|f| f.beendet))
     })
 }
+
+/// Das eigene Programm hat sein Fenster geschlossen, sichert noch und endet.
+pub(crate) fn geht_gleich() {
+    let ich = eigene_pid();
+    kern_abschnitt(|| sperre(&kern().prozesse).iter_mut().filter(|p| Some(p.pid) == ich).for_each(|p| p.geht = true));
+}
+
+/// Tut das gerade eines? Dann lohnt sich Warten länger als sonst: Der Browser
+/// sichert nach dem Schliessen 2 bis 4 s lang Verlauf und Cookies und hält
+/// dabei bis 11 MB. (Guition 28.12.: „Malen“ gleich danach meldete „zu wenig
+/// Speicher“, 0,6 s später waren 12 MB frei.) Auch, wenn es schon fort ist und
+/// nur sein Bereich noch frei wird.
+pub(crate) fn geht_eines() -> bool {
+    kern_abschnitt(|| {
+        let l = sperre(&kern().prozesse);
+        NOCH_BELEGT.load(Ordering::SeqCst) > 0 || l.iter().any(|p| p.geht)
+    })
+}
+
+/// So oft versucht ein Start es dann, alle 50 ms.
+const GEHT_VERSUCHE: u32 = 120;
 
 /// Fehlt im Pool Platz, gibt ein grosses Programm am Ende seines Bereichs ab,
 /// was es nicht benutzt ([`Heap::abgeben`]): das, hinter dem danach am meisten
@@ -964,6 +1009,7 @@ fn starte_mit_heapmodus(
             global_heap: global_heap.then(crate::native_heap::Owned::new),
             faeden: 0,
             soll_enden: false,
+            geht: false,
             faeden_liste: Vec::new(),
             startet: true,
             ende: None,

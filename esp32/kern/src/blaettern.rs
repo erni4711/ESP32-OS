@@ -149,12 +149,38 @@ pub fn selbst(n: i32) -> bool {
     if suchen.is_some() {
         merken();
     }
+    gewischt(n)
+}
+
+/// Wie [`selbst`], aber nur, wenn schon gesucht ist: Ein Wisch wartet nicht.
+pub fn gewischt(n: i32) -> bool {
     crate::sys::mit_eigenem(|w, s| Some(w.blatt_selbst(s, n))).unwrap_or(false)
+}
+
+/// Nach 12.2: Das Programm sucht schon, sobald es wartet, nicht erst unter dem
+/// Finger. (Am Waveshare dauert das länger, als ein schneller Wisch braucht:
+/// Der Monat hing dann nicht am Finger und kam 3 bis 4 Bilder zu spät.)
+#[cfg_attr(target_os = "espidf", optimize(size))]
+pub fn vorbereiten() {
+    crate::sys::mit_eigenem(|w, s| {
+        let frei = w.blaetterer.is_none() && crate::abgang::an();
+        let blatt = w.slots[s].as_ref()?.blatt.filter(|b| frei && w.blatt_lage(s, b).is_none())?;
+        w.blatt_suchen(s, blatt);
+        Some(())
+    });
 }
 
 /// Wandern im eigenen Fenster gerade Seiten? (Eine Animation darin wartet.)
 pub fn wandert() -> bool {
     crate::sys::mit_eigenem(|w, s| Some(w.blatt_flaeche(s).is_some())).unwrap_or(false)
+}
+
+/// Liegt ein Finger auf, wandert eine Seite oder rollt eine Liste aus? Was nur
+/// vorbereitet, wartet dann: Es nähme dem Bild Rechenzeit und Speichertakt.
+#[cfg_attr(target_os = "espidf", optimize(size))]
+pub fn in_bewegung() -> bool {
+    crate::sys::eingabe::beruehrung().is_some()
+        || crate::kern_abschnitt(|| fenster::mit_welt(|w| w.blaetterer.as_ref().is_some_and(|b| b.ruht().is_none()) || w.rolle.as_ref().is_some_and(|r| r.unterwegs())))
 }
 
 /// Faden, der sich [`Inhalt`] merken soll: Ein Finger liegt auf seinem
@@ -226,6 +252,76 @@ pub(crate) fn lesend<R>(b: &fenster::Bild, f: impl FnOnce(&Puffer) -> R) -> R {
     f(&p)
 }
 
+/// Fehlt dem Fenster vorn der Platz, um am Finger zu blättern: für das zweite
+/// Bild und dazu für das Glas unter der Seite? (War nur Ersteres da, rechnete
+/// der Waveshare es in jedem Bild neu, 25 statt 10 ms.)
+#[cfg_attr(target_os = "espidf", optimize(size))]
+pub(crate) fn steht_an() -> bool {
+    if !crate::abgang::an() {
+        return false;
+    }
+    crate::kern_abschnitt(|| {
+        let was = fenster::mit_welt(|w| {
+            let s = w.aktiv()?;
+            let fz = w.slots[s].as_ref()?;
+            let (f, blatt) = (fz.fenster.as_ref()?, fz.blatt?);
+            if !w.blatt_platz(s) {
+                return Some(None);
+            }
+            let ohne = blatt.bogen.is_some() || blatt.grund.is_some() || fz.inhalt.as_ref().is_some_and(|i| i.glas.is_some());
+            if ohne { None } else { Seitenlage::neu(f, blatt.l, None).map(Some) }
+        });
+        match was {
+            None => false,
+            Some(None) => true,
+            Some(Some(lage)) => {
+                let unten = Untergrund::neu(None);
+                unten.glas.is_some() && unten.fertig().is_none() && Inhalt::platz(&lage, false).is_none()
+            }
+        }
+    })
+}
+
+/// In Ruhe: Fehlt der Seite vorn nur das Glas, weil beim Suchen noch kein
+/// Platz war, und jetzt ist welcher da, sucht ihr Programm noch einmal. (Sonst
+/// blieb sie so, bis sich ihr Inhalt änderte: Waveshare 28.12., Kalender über
+/// drei Programmen, gleich nach dem Öffnen.)
+#[cfg_attr(target_os = "espidf", optimize(size))]
+pub(crate) fn glas_nachholen() {
+    if steht_an() {
+        return;
+    }
+    crate::kern_abschnitt(|| {
+        let unten = Untergrund::neu(None);
+        if unten.glas.is_none() || unten.fertig().is_some() {
+            return;
+        }
+        fenster::mit_welt(|w| {
+            let Some(s) = w.aktiv().filter(|_| w.blaetterer.is_none()) else { return };
+            let Some(fz) = w.slots[s].as_ref() else { return };
+            let ohne = fz.blatt_gesucht.is_none() && fz.inhalt.as_ref().is_some_and(|i| i.glas.is_none());
+            if let Some(blatt) = fz.blatt.filter(|b| ohne && b.bogen.is_none() && b.grund.is_none()) {
+                w.blatt_suchen(s, blatt);
+            }
+        });
+    });
+}
+
+/// So viele Byte soll frei lassen, wer etwas nur vorzeichnet: das zweite Bild
+/// des Fensters vorn und das Glas unter seiner Seite, wenn es blättert.
+#[cfg_attr(target_os = "espidf", optimize(size))]
+pub fn vorn_braucht() -> usize {
+    crate::kern_abschnitt(|| {
+        fenster::mit_welt(|w| {
+            let fz = w.slots[w.aktiv()?].as_ref()?;
+            let (f, blatt) = (fz.fenster.as_ref()?, fz.blatt?);
+            let lage = Seitenlage::neu(f, blatt.l, blatt.grund)?;
+            Some(2 * lage.m.anzahl(f.w as usize, f.h as usize)? + Feld::bytes(lage.b as usize, lage.h as usize))
+        })
+        .unwrap_or(0)
+    })
+}
+
 /// Hat der eigene Faden (er wartet gerade auf Ereignisse) hier etwas zu tun?
 pub(crate) fn faellig(tid: u32) -> bool {
     MERKEN.load(Relaxed) == tid
@@ -235,6 +331,17 @@ pub(crate) fn faellig(tid: u32) -> bool {
 #[cfg(not(target_os = "espidf"))]
 pub fn sucht() -> bool {
     crate::kern_abschnitt(|| fenster::mit_welt(|w| w.slots.iter().flatten().any(|f| f.blatt_gesucht.is_some())))
+}
+
+/// Hat eines schon gesucht (Tests)?
+#[cfg(not(target_os = "espidf"))]
+pub fn gesucht() -> bool {
+    crate::kern_abschnitt(|| fenster::mit_welt(|w| w.slots.iter().flatten().any(|f| f.inhalt.is_some())))
+}
+
+/// Liegt unter den Seiten, die gerade wandern, fertiges Glas (Tests)?
+pub fn glas_fertig() -> Option<bool> {
+    crate::kern_abschnitt(|| fenster::mit_welt(|w| w.blaetterer.as_ref().map(|b| b.glas.is_some())))
 }
 
 /// Speicher wird gebraucht: Was kein Finger gerade zieht, ist schnell wieder
@@ -271,7 +378,8 @@ pub(crate) fn merken() {
                 Some(b) => (b.l, b.grund, fz.blatt.filter(|n| n.l == b.l).and_then(|n| n.bogen)),
                 None => fz.blatt_gesucht.map(|n| (n.l, n.grund, n.bogen))?,
             };
-            Some((Seitenlage::neu(f, l, grund)?, bogen.map(|b| b.wo), b.map(|b| b.unten.clone()), f.buf.clone()))
+            let da = b.map(|b| (b.unten.clone(), b.glas.clone(), b.neu_da));
+            Some((Seitenlage::neu(f, l, grund)?, bogen.map(|b| b.wo), da, f.buf.clone()))
         };
         let was = crate::sys::mit_eigenem(|w, s| {
             let was = lage(w, s);
@@ -280,13 +388,30 @@ pub(crate) fn merken() {
             }
             was
         });
-        let Some((lage, bogen, unten, bild)) = was else { return };
-        let unten = unten.unwrap_or_else(|| Untergrund::neu(lage.grund));
-        let inhalt = Inhalt::suchen(lage, unten, bogen, &bild).map(Arc::new);
+        let Some((lage, bogen, da, bild)) = was else { return };
+        let (unten, glas, zwei) = da.unwrap_or_else(|| (Untergrund::neu(lage.grund), None, false));
+        // Die Seite daneben braucht Platz für ein zweites Bild, und das Glas
+        // unter beiden soll fertig sein: Vorgezeichnetes weicht dafür
+        let fertig = glas.or_else(|| unten.fertig());
+        let fehlt = fertig.is_none() && unten.glas.is_some() && bogen.is_none();
+        let mut neu = None;
+        Feld::mit_raeumen(|| {
+            crate::sys::mit_eigenem(|w, s| (w.blaetterer.is_some() || w.blatt_platz(s)).then_some(()))?;
+            neu = if fehlt { Inhalt::platz(&lage, zwei) } else { None };
+            (!fehlt || neu.is_some()).then_some(())
+        });
+        if fehlt && neu.is_none() {
+            crate::sys::debug_text(&format!("Blättern ohne Glas, zweites Bild da: {zwei}"));
+        }
+        let inhalt = Inhalt::suchen(lage, unten, bogen, &bild, fertig, neu).map(Arc::new);
         crate::sys::mit_eigenem(|w, s| {
+            let glas = inhalt.as_ref().and_then(|i| i.glas.clone());
             let fz = w.slots[s].as_mut()?;
             (fz.inhalt, fz.blatt_gesucht) = (inhalt, None);
-            if let Some(b) = w.blaetterer.as_mut().filter(|b| b.slot == s && b.neu_da) {
+            let b = w.blaetterer.as_mut().filter(|b| b.slot == s)?;
+            // (für den Rest des Wegs)
+            b.glas = b.glas.take().or(glas);
+            if b.neu_da {
                 // (jemand hat noch einmal hineingezeichnet)
                 (b.gezeigt, b.offen) = (None, true);
                 w.geaendert();
@@ -338,6 +463,11 @@ struct Untergrund {
     farbe: u16,
 }
 
+/// Fertiges Glas, und welcher Punkt des Displays links oben darin liegt: das
+/// des ganzen Schirms ([`crate::glasbild`]) oder, wenn dafür kein Platz ist,
+/// nur das unter der Seite ([`Inhalt::glas`]).
+type Fertig = (Arc<Feld>, (i32, i32));
+
 /// Das Glas, das zuletzt gebraucht wurde: Es gilt für alle Fenster.
 static GLAS: Mutex<Option<Arc<Untergrund>>> = Mutex::new(None);
 
@@ -355,14 +485,18 @@ impl Untergrund {
         merk.insert(Arc::new(Untergrund { glas: Some(g), farbe })).clone()
     }
 
+    /// Sein fertiges Bild für den ganzen Schirm, falls es eines gibt.
+    fn fertig(&self) -> Option<Fertig> {
+        Some((crate::glasbild::fuer(self.glas.as_ref()?)?, (0, 0)))
+    }
+
     /// Für Zeilen zu `n` Punkten ab dem Punkt `x` des Displays; gerufen mit
     /// der Zeile des Displays und dem ersten Punkt darin.
-    fn reihen(&self, x: i32, n: usize) -> impl FnMut(i32, usize, &mut [u16]) + '_ {
-        let fertig = self.glas.as_ref().and_then(crate::glasbild::fuer);
+    fn reihen(&self, fertig: Option<Fertig>, x: i32, n: usize) -> impl FnMut(i32, usize, &mut [u16]) + '_ {
         let mut glas = None;
         move |y, ab, ziel| {
-            // SAFETY: `glasbild` gibt es erst fertig her.
-            if let Some(q) = fertig.as_ref().and_then(|f| unsafe { f.punkte(x + ab as i32, y, ziel.len()) }) {
+            // SAFETY: `glasbild` und [`Inhalt::suchen`] geben es erst fertig her.
+            if let Some(q) = fertig.as_ref().and_then(|(f, l)| unsafe { f.punkte(x + ab as i32 - l.0, y - l.1, ziel.len()) }) {
                 return ziel.copy_from_slice(q);
             }
             match &self.glas {
@@ -377,6 +511,10 @@ impl Untergrund {
 pub(crate) struct Inhalt {
     lage: Seitenlage,
     unten: Arc<Untergrund>,
+    /// Das Glas unter der Seite, wenn das ganze ([`Untergrund::fertig`]) fehlt.
+    /// Ohne beides entstünde es in jedem Bild neu (Waveshare 28.12., Kalender
+    /// neben drei Programmen: 20 statt 12 ms, 17 von 200 Bildern fielen aus).
+    glas: Option<Fertig>,
     bogen: Option<Clip>,
     /// Wörter je Reihe
     n: usize,
@@ -396,9 +534,27 @@ fn anders(a: &[u16], b: &[u16]) -> u32 {
 }
 
 impl Inhalt {
-    /// (im Rechteck `bogen` liegt überall etwas)
+    /// Platz für das Glas unter der Seite, wenn das zweite Bild des Fensters
+    /// daneben noch hineinpasst oder schon da ist (`zwei`).
     #[cfg_attr(target_os = "espidf", optimize(size))]
-    fn suchen(lage: Seitenlage, unten: Arc<Untergrund>, bogen: Option<Clip>, bild: &fenster::Bild) -> Option<Inhalt> {
+    fn platz(lage: &Seitenlage, zwei: bool) -> Option<Feld> {
+        let (b, h) = (lage.b as usize, lage.h as usize);
+        let (.., w, hoch) = lage.fenster;
+        let punkte = lage.m.anzahl(w as usize, hoch as usize)?;
+        // (Die Lücke fürs Bild so lange besetzen: Das Glas nahm sonst oft genau
+        // diese, und es fehlte, obwohl für beide Platz war)
+        let frei = if zwei { None } else { crate::alloc::im_pool::<u16>(punkte, crate::bereichspool::Ort::Oben) };
+        let px = Feld::platz_bereit(b, h, 0)?;
+        drop(frei);
+        // (gleich ausgerichtet wie der Schirm: So holt es die DMA schneller)
+        let f = Feld::neu(px, b, h, (-lage.auf_schirm().x0).rem_euclid(64) as usize);
+        (zwei || crate::abgang::platz_fuer_bild(2 * punkte)).then_some(f)
+    }
+
+    /// (im Rechteck `bogen` liegt überall etwas; `fertig`: das Glas liegt schon
+    /// da; `neu`: hier hinein kommt es)
+    #[cfg_attr(target_os = "espidf", optimize(size))]
+    fn suchen(lage: Seitenlage, unten: Arc<Untergrund>, bogen: Option<Clip>, bild: &fenster::Bild, fertig: Option<Fertig>, neu: Option<Feld>) -> Option<Inhalt> {
         let (n, worte) = (lage.b as usize, (lage.b as usize).div_ceil(32));
         if worte > 64 {
             return None;
@@ -408,7 +564,9 @@ impl Inhalt {
         let mut in_reihen = Vec::with_capacity(lage.h as usize);
         let mut grob = Vec::with_capacity((lage.h as usize).div_ceil(REIHEN as usize));
         let s = lage.auf_schirm();
-        let mut zeile = unten.reihen(s.x0, n);
+        // (das ganze behält nur, wer gerade blättert)
+        let eigen = fertig.clone().filter(|f| f.0.masse() == (n, lage.h as usize));
+        let mut zeile = unten.reihen(fertig, s.x0, n);
         let mut glas = vec![0u16; n * REIHEN as usize];
         // Spalten des Bogens in der Reihe `v`
         let voll = |v: i32| bogen.filter(|c| (c.y0..c.y1).contains(&v)).map_or((0, 0), |c| (c.x0.clamp(0, lage.b), c.x1.clamp(0, lage.b)));
@@ -420,6 +578,11 @@ impl Inhalt {
                     if a < b {
                         zeile(s.y0 + v, a as usize, &mut g[a as usize..b as usize]);
                     }
+                }
+                if let Some(f) = &neu {
+                    // SAFETY: eine ganze Reihe des neuen Felds; bis alle
+                    // dastehen, kennt es niemand sonst.
+                    unsafe { f.reihe(v as usize).copy_from_nonoverlapping(g.as_ptr(), n) };
                 }
             }
             grob.push(lesend(bild, |p| {
@@ -442,7 +605,8 @@ impl Inhalt {
             }));
         }
         drop(zeile);
-        (bits.len() == worte * lage.h as usize).then(|| Inhalt { lage, unten, bogen, n: worte, bits, reihen: in_reihen, grob })
+        let glas = neu.map(|f| (Arc::new(f), (s.x0, s.y0))).or(eigen);
+        (bits.len() == worte * lage.h as usize).then(|| Inhalt { lage, unten, glas, bogen, n: worte, bits, reihen: in_reihen, grob })
     }
 
     /// Bits der Reihe `y` ab dem Punkt `x` der Seite (daneben ist nichts).
@@ -576,8 +740,7 @@ pub(crate) struct Blaetterer {
     weite: i32,
     grund: Option<u32>,
     unten: Arc<Untergrund>,
-    /// Sein fertiges Bild für den ganzen Schirm, falls es eines gibt
-    glas: Option<Arc<Feld>>,
+    glas: Option<Fertig>,
     /// So sieht eine Seite aus, die es noch nicht gibt.
     leer: Option<(Clip, u16)>,
     rund: Rundung,
@@ -675,7 +838,7 @@ impl Blaetterer {
             weite: b + if blatt.bogen.is_some() { m.kante(ABSTAND) } else { 0 },
             grund: blatt.grund,
             unten: fz.inhalt.as_ref()?.unten.clone(),
-            glas: fz.inhalt.as_ref()?.unten.glas.as_ref().and_then(crate::glasbild::fuer),
+            glas: fz.inhalt.as_ref().and_then(|i| i.glas.clone().or_else(|| i.unten.fertig())),
             leer: blatt.bogen.and_then(Bogen::leer),
             rund: Rundung::neu(m, (x, y, b, h), (f.w, f.h), u, 1)?,
             innen,
@@ -891,8 +1054,8 @@ impl Blaetterer {
     /// Punkt für Punkt aus dem PSRAM zu lesen, dauerte beim Kalender am
     /// Waveshare länger als ein Bild.)
     fn glas_teil(&self, v: Clip) -> Option<Stueck> {
-        let (f, s) = (self.glas.as_ref()?, self.auf_schirm());
-        let g = v.verschoben(s.x0, s.y0);
+        let ((f, l), s) = (self.glas.as_ref()?, self.auf_schirm());
+        let g = v.verschoben(s.x0 - l.0, s.y0 - l.1);
         (g.x0 >= 0 && g.y0 >= 0 && f.hat(g.x1, g.y1)).then(|| f.stueck((g.x0 as usize, g.y0 as usize), (0, 0), ((g.x1 - g.x0) as usize, (g.y1 - g.y0) as usize)))
     }
 
@@ -1096,15 +1259,16 @@ impl Blaetterer {
             (k * self.weite - self.d, seite, leer)
         });
         let inhalte = (da.alt.map(|s| s.inhalt), da.neu.map(|s| s.inhalt));
-        // Beinahe jede Kachel: reines Glas, eine Seite, die ganz da ist und
-        // schon daneben liegt
+        // Beinahe jede Kachel: reines Glas, eine Seite, die schon daneben liegt
+        // (auch wenn sie erst erscheint: Reihe für Reihe dauerten diese acht
+        // Bilder am Waveshare 16 statt 13 ms, und je Wisch fiel eines aus)
         if let (true, Some((i, q))) = (glas && hart.0 <= v.x0 && v.x1 <= hart.1, geholt)
-            && let ((ab, Some((s, 32..)), _), (andere, ..)) = (seiten[i], seiten[1 - i])
+            && let ((ab, Some((s, erschienen)), None), (andere, ..)) = (seiten[i], seiten[1 - i])
             && (v.x1 <= andere || v.x0 >= andere + self.b)
             && gw % 8 == 0
             && (px.as_ptr() as usize | q.as_ptr() as usize).is_multiple_of(16)
         {
-            return self.seite_am_stueck((Acht::gruppen_mut(px), Acht::gruppen(q)), (gw, null), v, ab, s.inhalt);
+            return self.seite_am_stueck((Acht::gruppen_mut(px), Acht::gruppen(q)), (gw, null), v, ab, (s.inhalt, erschienen as u32));
         }
         for x in (v.x0..v.x1).step_by(FELD) {
             let bis = (x + FELD as i32).min(v.x1);
@@ -1174,7 +1338,7 @@ impl Blaetterer {
                     let (a, z) = (32 * a + weg[a].trailing_zeros() as usize, 32 * z + 32 - weg[z].leading_zeros() as usize);
                     // (am Stück: Dazwischen steht schon genau dieser Grund,
                     // oder es kommt gleich etwas darüber, das ganz deckt)
-                    grund.get_or_insert_with(|| self.unten.reihen(x_schirm + x, breit))(y_schirm + y, a, &mut ziel[a..z]);
+                    grund.get_or_insert_with(|| self.unten.reihen(self.glas.clone(), x_schirm + x, breit))(y_schirm + y, a, &mut ziel[a..z]);
                 }
                 for (i, (ab, seite, leer)) in seiten.iter().enumerate().filter(|(i, _)| da[*i] || papier[*i]) {
                     let am_rand = |von: usize, n: usize| x + (von as i32) < hart.0 || x + (von + n) as i32 > hart.1;
@@ -1217,11 +1381,11 @@ impl Blaetterer {
 }
 
 impl Blaetterer {
-    /// Den `inhalt` einer Seite, die bei `ab` beginnt, aus `q` nach `px`:
-    /// beide gleich aufgeteilt, `gw` Punkte je Reihe, die Sicht bei `null`.
+    /// Den `inhalt` einer Seite, die bei `ab` beginnt und zu `da`/32
+    /// erschienen ist, aus `q` nach `px`: beide gleich aufgeteilt, `gw` Punkte je Reihe, die Sicht bei `null`.
     /// Reihe für Reihe in Achtergruppen, was nicht dazugehört, bleibt.
     #[inline(never)]
-    fn seite_am_stueck(&self, (px, q): (&mut [Acht], &[Acht]), (gw, null): (usize, (i32, i32)), v: Clip, ab: i32, inhalt: &Inhalt) {
+    fn seite_am_stueck(&self, (px, q): (&mut [Acht], &[Acht]), (gw, null): (usize, (i32, i32)), v: Clip, ab: i32, (inhalt, da): (&Inhalt, u32)) {
         let v = Clip { x0: v.x0.max(ab), x1: v.x1.min(ab + self.b), ..v };
         if v.leer() {
             return;
@@ -1245,7 +1409,15 @@ impl Blaetterer {
                 if bits != [0; 4] {
                     let n = ((x1 - von + 7) as usize / 8).min(16);
                     let g = ((y + null.1) as usize * gw + (von + null.0) as usize) / 8;
-                    (crate::glas::vektor().maskiert)(&mut px[g..g + n], &q[g..g + n], &bits);
+                    let (ziel, q, wie) = (&mut px[g..g + n], &q[g..g + n], crate::glas::vektor());
+                    if da < 32 {
+                        let mut halb = [Acht([0; 8]); 16];
+                        halb[..n].copy_from_slice(ziel);
+                        (wie.anteil)(&mut halb[..n], q, da);
+                        (wie.maskiert)(ziel, &halb[..n], &bits);
+                    } else {
+                        (wie.maskiert)(ziel, q, &bits);
+                    }
                 }
                 von += 128;
             }
@@ -1501,8 +1673,13 @@ impl Welt {
                 fz.inhalt = None;
             }
         }
-        if let Some((s, blatt)) = da.filter(|(s, b)| self.blatt_lage(*s, b).is_none()) {
-            self.blatt_suchen(s, blatt);
+        if let Some((s, blatt)) = da {
+            if self.blatt_lage(s, &blatt).is_none() {
+                self.blatt_suchen(s, blatt);
+            } else if let Some(fz) = self.slots[s].as_ref().filter(|_| !self.blatt_platz(s)) {
+                MERKEN.store(fz.tid, Relaxed);
+                fenster::wecken();
+            }
         }
     }
 

@@ -31,8 +31,7 @@ static SONST: AtomicUsize = AtomicUsize::new(0);
 const RESERVE: usize = 256 * KB;
 
 fn frei_gesamt() -> usize {
-    let im_pool = kern::bereichspool::stand().map_or(0, |s| s.2);
-    let belegt = (kern::system_belegt().max(0) as usize).saturating_sub(im_pool + TEST);
+    let belegt = kern::bereichspool::system_ausserhalb().saturating_sub(TEST);
     (PSRAM - kern::bereichspool::groesse(PSRAM) - FIRMWARE).saturating_sub(belegt + SONST.load(Relaxed))
 }
 
@@ -128,10 +127,15 @@ impl Lauf {
         let e = eintrag(name);
         let vorher = stand();
         let pid = kern::starte_mit(e, parameter).unwrap_or_else(|f| panic!("{name}: {f:?}, vorher {vorher}, jetzt {}, {}", stand(), kern::bereichspool::karte()));
+        // (am ausgelasteten PC kommt es auch später)
+        let da = || sys::fenster_liste().iter().any(|f| f.pid == pid);
+        while !da() && beginn.elapsed() < Duration::from_secs(20) && kern::liste().iter().any(|p| p.pid == pid) {
+            self.ruhe(20);
+        }
         self.ruhe(700);
         assert!(frei_gesamt() >= RESERVE, "{name}: dem System bleibt zu wenig, {}", stand());
         let p = kern::liste().into_iter().find(|p| p.pid == pid).unwrap_or_else(|| panic!("{name} endete: {:?}", kern::neue_abstuerze()));
-        assert!(sys::fenster_liste().iter().any(|f| f.pid == pid), "{name}: Fenster");
+        assert!(da(), "{name}: Fenster");
         println!("{name}: {} von {} KB; vorher {vorher}; danach {} KARTE {}", p.heap_groesse / KB, e.heap(), stand(), kern::bereichspool::karte());
         (pid, p.heap_groesse / KB)
     }
@@ -191,7 +195,7 @@ fn grosse_programme_starten_neben_dem_desktop() {
     // SAFETY: gültige Grösse, lebt bis zum Ende des Tests.
     let pool = unsafe { System.alloc_zeroed(Layout::from_size_align(n, 64).unwrap()) };
     assert!(!pool.is_null());
-    let programme = desktop::PROGRAMME.iter().map(|e| ProgrammEintrag { heap_kb: if e.name == "@icon" { desktop::ICON_KB } else { e.heap_kb }, ..*e });
+    let programme = desktop::PROGRAMME.iter().filter(|e| e.name != "browser").chain([&BROWSER]).map(|e| ProgrammEintrag { heap_kb: if e.name == "@icon" { desktop::ICON_KB } else { e.heap_kb }, ..*e });
     kern::init(&GERAET, Box::leak(programme.collect::<Box<[_]>>()));
     kern::fenster::bildschirm(640, 360);
     // (ihre Bilder vor dem Pool, sonst lägen sie darin)
@@ -201,7 +205,12 @@ fn grosse_programme_starten_neben_dem_desktop() {
     kern::datei::einhaengen("/sys", &wurzel);
     kern::datei::einhaengen("/rd/1", &wurzel);
     desktop::konfig::laden();
-    desktop::shell::anwendungen_setzen(&desktop::anwendungen());
+    // (den Browser gibt es nur mit 32 Bit; ins Menü gehört er hier immer)
+    let mut im_menue = desktop::anwendungen();
+    if !im_menue.iter().any(|a| a.programm == "browser") {
+        im_menue.insert(3, desktop::shell::Anwendung { programm: "browser", titel: "Browser", titel_de: "Browser", symbol: 0, auf_desktop: true });
+    }
+    desktop::shell::anwendungen_setzen(&im_menue);
     desktop::startmenue::VORZEICHNEN.store(true, std::sync::atomic::Ordering::Relaxed);
     kern::starte_name("@start").unwrap();
     d.ruhe(2500);
@@ -215,17 +224,24 @@ fn grosse_programme_starten_neben_dem_desktop() {
     SONST.store(frei_gesamt().saturating_sub(1150 * KB), Relaxed);
     // Beim Start der Notizen hält die Bildausgabe das Fenster des Wetters: Das
     // Loch entsteht trotzdem nicht. Ist doch eines da, startet der Browser auch
-    // daneben, nur kleiner
+    // daneben, nur kleiner. Liegt ein gemerktes Stück Rahmen über dem Bild, das
+    // den Notizen weichen soll, starten sie trotzdem darüber. Und zeichnet das
+    // Wetter gerade, wartet der Browser auf sein Bild, statt mit weniger
+    // auszukommen (am Waveshare braucht ein grosses Fenster dafür 230 ms)
     const LOCH: usize = 1586 * KB;
     const TEILER: usize = 300 * KB;
-    for (halten, loch, genug) in [(0, false, 8 * 1024), (25, false, 8 * 1024), (0, true, 10752 / 2)] {
-        let (mut wetter, mut teiler) = (0, core::ptr::null_mut());
+    for (halten, beim, stueck, loch, genug) in [(0, "", true, false, 9 * 1024), (0, "", false, false, 9 * 1024), (25, "notizen", false, false, 9 * 1024), (500, "browser", false, false, 9 * 1024), (0, "", false, true, 10752 / 2)] {
+        let (mut wetter, mut teiler) = (0, core::ptr::null_mut::<u8>());
         let vier: Vec<(u32, usize)> = ["uhr", "wetter", "notizen", "browser"]
             .map(|n| {
-                let hand = (n == "notizen" && halten > 0).then(|| {
+                let hand = (n == beim).then(|| {
                     // (80 ms wartet `starten` vor dem Start)
                     std::thread::spawn(move || kern::fenster::test_halten(wetter, Duration::from_millis(80 + halten)))
                 });
+                if n == "notizen" && stueck {
+                    assert!(kern::glas::test_stueck_dazwischen(), "{}", kern::bereichspool::karte());
+                    println!("Stück dazwischen: KARTE {}", kern::bereichspool::karte());
+                }
                 if n == "browser" && loch {
                     // (der Teiler ist wie der Bereich eines Programms)
                     let mut weg: *mut u8 = core::ptr::null_mut();
@@ -233,8 +249,12 @@ fn grosse_programme_starten_neben_dem_desktop() {
                         weg = bereich_holen(LOCH);
                         assert!(!weg.is_null() || kern::ablegen::ablegen(true), "{}", kern::bereichspool::karte());
                     }
-                    teiler = bereich_holen(TEILER);
-                    assert!(!teiler.is_null(), "{}", kern::bereichspool::karte());
+                    // (alles liegt dicht: Auch dafür weicht etwas, wie beim Start
+                    // eines Programms)
+                    while teiler.is_null() {
+                        teiler = bereich_holen(TEILER);
+                        assert!(!teiler.is_null() || kern::ablegen::platz_schaffen_test(TEILER), "{}", kern::bereichspool::karte());
+                    }
                     bereich_frei(weg, LOCH);
                 }
                 let p = d.starten(n);
@@ -246,8 +266,8 @@ fn grosse_programme_starten_neben_dem_desktop() {
                 p
             })
             .into();
-        println!("Browser neben drei Programmen unter Last ({halten} ms gehalten, Loch {loch}): {} KB; {} KARTE {}", vier[3].1, stand(), kern::bereichspool::karte());
-        assert!(vier[3].1 >= genug, "Browser neben drei Programmen unter Last ({halten} ms gehalten, Loch {loch}): nur {} KB", vier[3].1);
+        println!("Browser neben drei Programmen unter Last ({halten} ms gehalten, Stück {stueck}, Loch {loch}): {} KB; {} KARTE {}", vier[3].1, stand(), kern::bereichspool::karte());
+        assert!(vier[3].1 >= genug, "Browser neben drei Programmen unter Last ({halten} ms gehalten, Stück {stueck}, Loch {loch}): nur {} KB", vier[3].1);
         if !teiler.is_null() {
             bereich_frei(teiler, TEILER);
         }
@@ -319,7 +339,9 @@ fn grosse_programme_starten_neben_dem_desktop() {
     // … und schon vorher, sobald die Seite ruht (K302)
     d.warten(1500);
     let bereit = kern::rollflaeche::bereit();
-    assert!(bereit.is_some_and(|b| b.0 == b.1), "„Stil“ liegt vor dem ersten Wisch nicht bereit ({bereit:?}): {} {}", stand(), kern::bereichspool::karte());
+    // (zwei Einheiten lässt der Ring frei, `rollflaeche::naechster`: Je nach
+    // Höhe der Zeilen füllt der letzte Streifen sie mit)
+    assert!(bereit.is_some_and(|b| b.1 + 2 >= b.0), "„Stil“ liegt vor dem ersten Wisch nicht bereit ({bereit:?}): {} {}", stand(), kern::bereichspool::karte());
     let im_ring = d.rollt((400, 280));
     println!("Rollt im Ring {im_ring}, Tastatur noch da {}; {}", tastatur(), stand());
     assert!(im_ring, "„Stil“ rollt ohne Ring");
@@ -353,6 +375,26 @@ fn grosse_programme_starten_neben_dem_desktop() {
     }
     for p in kern::liste().iter().filter(|p| ["pdfbetrachter", "@meldung"].contains(&p.name)) {
         d.beenden(p.pid);
+    }
+    d.ruhe(1500);
+    // Aus dem offenen Startmenü (überall sonst startet hier der Test selbst):
+    // Es hielt noch seine Kulisse und sein Fenster, zusammen 2,7 MB, und neben
+    // Dateien und Uhr startete der Browser nicht (Waveshare 28.12.)
+    // Mitten im freien Platz liegt dazu die Liste der Fenster (sie wuchs, als
+    // der Heap des Systems knapp war): Sie weicht
+    let offen: Vec<u32> = ["dateimanager", "uhr", "wetter", "notizen"].map(|n| d.starten(n).0).into();
+    let slots = kern::fenster::mit_welt(|w| w.test_slots_im_pool()).unwrap();
+    println!("Liste der Fenster im Pool: KARTE {}", kern::bereichspool::karte());
+    kern::starte_name("@menu").unwrap();
+    d.warten(2000);
+    let (x, y) = desktop::startmenue::menue_eintrag_mitte("browser").expect("Browser im Startmenü");
+    d.tippen(x, y);
+    d.warten(3000);
+    println!("Browser aus dem Menü: {:?} KB; {}", laeuft("browser").map(|p| p.heap_groesse / KB), stand());
+    d.beenden(laeuft("browser").unwrap_or_else(|| panic!("Browser aus dem Menü startet nicht: {}", kern::bereichspool::karte())).pid);
+    assert_ne!(kern::fenster::mit_welt(|w| w.slots.as_ptr() as usize), slots, "Liste der Fenster liegt noch im Pool");
+    for pid in offen {
+        d.beenden(pid);
     }
     d.ruhe(1500);
     // Das Hintergrundbild liegt mitten im Pool: Es entstand neu, während ein

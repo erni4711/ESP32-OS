@@ -232,6 +232,9 @@ impl Pinsel {
         w.rolle_beruehrt(s, &b);
         if b.iter().any(|b| !b.leer()) {
             w.blatt_beruehrt(s);
+            if let Some(fz) = w.slots[s].as_mut() {
+                fz.rad_umsonst = 0;
+            }
         }
         if sichtbar && w.noch_unsichtbar(s) {
             b.iter().filter(|b| !b.leer()).for_each(|b| w.abgang_auch(s, *b));

@@ -197,6 +197,11 @@ impl Gesten {
             eingabe::aufgesetzt(q.0, q.1);
         }
         self.schritt_innen(t, p);
+        // (auch ein Wisch ist eine Berührung: Er zählte nicht, und mitten im
+        // Blättern zeichneten sich Startmenü und Tastatur vor)
+        if self.vorher != vorher {
+            kern::fenster::BERUEHRT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
         let unentschieden = match self.zustand {
             Zustand::Unklar { .. } | Zustand::Paar { .. } => vorher && self.vorher,
             // Ein Finger, der auf der Titelleiste nur ruht, zeigt nichts

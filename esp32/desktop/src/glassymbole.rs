@@ -213,12 +213,12 @@ pub fn kachel(z: &mut Zeichner<'_>, f: &thema::Farben, (cx, cy): (i32, i32), g: 
     });
 }
 
-/// Eine Kachel, die im Pool der Programme liegt, nach oben rücken (true): Beim
+/// Eine Kachel, die im Pool der Programme liegt, von dort wegholen (true): Beim
 /// Rollen der Einstellungen entstanden, lag eine mitten im freien Platz, und
 /// der Browser startete daneben mit 7 statt 10,5 MB (27.12.).
 pub(crate) fn kacheln_ruecken() -> bool {
     // (wer gerade eine rechnet, hält die Sperre)
-    kern::kern_abschnitt(|| KACHELN.try_lock().is_ok_and(|mut v| v.iter_mut().any(|k| kern::im_pool_hoeher(&mut k.2.px))))
+    kern::kern_abschnitt(|| KACHELN.try_lock().is_ok_and(|mut v| v.iter_mut().any(|k| kern::aus_dem_weg(&mut k.2.px))))
 }
 
 /// Gerechnete Kacheln (Grösse, dunkel, Bild mit Schatten).

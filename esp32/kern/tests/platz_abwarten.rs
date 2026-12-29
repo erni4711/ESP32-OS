@@ -22,7 +22,8 @@ fn traege() {
     // (weit unter der Sekunde, die ein Fenster wartet: Unter Last dauert es länger)
     std::thread::sleep(Duration::from_micros(LESEN_US.load(Relaxed)));
     drop(voll);
-    sys::warten(1);
+    // (lange genug, dass der Test es beendet, ehe es von selbst endet)
+    sys::warten(300);
 }
 
 fn neu() {

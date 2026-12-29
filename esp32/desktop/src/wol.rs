@@ -245,6 +245,7 @@ fn neu(z: &mut Zustand) {
 }
 
 /// Programm „wol“.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn programm() {
     let mut z = Zustand { geraete: geraete_lesen(&crate::konfig::wol()), loeschen: None, meldung: None, lauf: Default::default() };
     // Neuzeichnen, Tasten, Knöpfe, Maus (Wischen in der Liste)

@@ -408,6 +408,7 @@ fn bild_ort(pfad: &str) -> String {
 }
 
 /// Zeilen der Seite.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 fn aufbau(z: &Zustand) -> Vec<Zeile> {
     let mut v = Vec::new();
     match z.seite {
@@ -1240,14 +1241,14 @@ fn geraet_bild(k: &kern::glas::Kulisse) -> (u32, kern::grafik::Puffer) {
     crate::shell::sperre_vorbereiten(&GERAET);
     // (nur mit Platz für die Kopie: Wer mit der Sperre in der Hand an „Speicher
     // voll“ endet, gibt sie nie mehr her)
-    let passt = kern::sys::programm_speicher_groesster_block().is_none_or(|b| b >= 2 * kern::mass::display().anzahl(96, 54).unwrap_or(0) + 4096);
+    let passt = kern::sys::programm_passt_am_stueck(2 * kern::mass::display().anzahl(96, 54).unwrap_or(0) + 4096);
     let da = passt.then(|| kern::geschuetzt(|| GERAET.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|b| b.0 == k.stand()).cloned()));
     da.flatten().unwrap_or_else(|| (k.stand(), k.verkleinert(96, 54)))
 }
 
 /// Wie [`crate::glassymbole::kacheln_ruecken`] für dieses Bild.
 pub(crate) fn geraet_ruecken() -> bool {
-    kern::kern_abschnitt(|| GERAET.try_lock().is_ok_and(|mut b| b.as_mut().is_some_and(|b| kern::im_pool_hoeher(&mut b.1.px))))
+    kern::kern_abschnitt(|| GERAET.try_lock().is_ok_and(|mut b| b.as_mut().is_some_and(|b| kern::aus_dem_weg(&mut b.1.px))))
 }
 
 /// In Ruhe von der Taskleiste gerufen: das nächste Mal öffnen sich die
@@ -2211,6 +2212,7 @@ fn wischen(z: &mut Zustand, k: &Kleinbilder) {
 }
 
 /// Programm „einstellungen“ (Parameter: Seite, z. B. „language“).
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn programm() {
     WUNSCH.store(0, Relaxed);
     let bereit = UPDATE_BEREIT.load(Relaxed);

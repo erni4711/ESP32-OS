@@ -5,13 +5,16 @@
 use kern::grafik::{Puffer, TEST_SYSTEM_FREI, TEST_SYSTEM_GESAMT};
 use kern::rollflaeche::{self, Auftrag, Deckend, Grenzen, Sicht};
 use kern::{KernAlloc, ProgrammEintrag, fenster, sys, zeit};
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 #[global_allocator]
 static A: KernAlloc = KernAlloc;
 
 const KB: usize = 1024;
+
+/// So viele Streifen zeichnete die Liste.
+static STREIFEN: AtomicU32 = AtomicU32::new(0);
 
 fn liste() {
     let l = (0, 0, 600, 260);
@@ -42,7 +45,10 @@ fn liste() {
             match rollflaeche::auftrag(0) {
                 Auftrag::Nichts => break,
                 Auftrag::Grund => {}
-                Auftrag::Streifen(t) => malen(t.oben, t.von, t.bis),
+                Auftrag::Streifen(t) => {
+                    STREIFEN.fetch_add(1, SeqCst);
+                    malen(t.oben, t.von, t.bis);
+                }
                 Auftrag::Stand(o) => oben = o,
                 Auftrag::Neu(o) => {
                     oben = o;
@@ -115,6 +121,30 @@ fn ring_im_heap_des_programms() {
     assert!(rollflaeche::stand().is_some_and(|s| s.zeigt) && mehr > ring, "{} KB im Programm", mehr / KB);
     sys::eingabe::roll_los((0.0, 0.0), ms());
     warten("Der Ring bleibt im Programm", || {
+        sys::eingabe::roll_takt(ms(), false);
+        rollflaeche::stand().is_none() && belegt() < vorher + 100 * KB
+    });
+
+    // Für den Ring reicht es (im Programm), für den Streifen nicht, den das
+    // Programm zeichnet (am Stück im System): Es rollt selbst weiter.
+    // Vorher holte das System ihn ungefragt, und der App-Store stürzte ab
+    // (Waveshare 28.12., neben drei offenen Programmen)
+    TEST_SYSTEM_FREI.store(64 * KB, SeqCst);
+    let streifen = STREIFEN.load(SeqCst);
+    wischen(&mut voll);
+    assert_eq!(STREIFEN.load(SeqCst), streifen, "Streifen ohne Platz");
+    assert!(rollflaeche::stand().is_none_or(|s| !s.zeigt), "{:?}", rollflaeche::stand());
+    sys::eingabe::roll_los((0.0, 0.0), ms());
+    warten("Die Liste rollt noch", || {
+        sys::eingabe::roll_takt(ms(), false);
+        rollflaeche::stand().is_none()
+    });
+    // (ist wieder Platz, rollt es wie zuvor)
+    frei(1800 * KB);
+    wischen(&mut voll);
+    assert!(rollflaeche::stand().is_some_and(|s| s.zeigt) && STREIFEN.load(SeqCst) > streifen);
+    sys::eingabe::roll_los((0.0, 0.0), ms());
+    warten("Der Ring bleibt nach dem Engpass", || {
         sys::eingabe::roll_takt(ms(), false);
         rollflaeche::stand().is_none() && belegt() < vorher + 100 * KB
     });

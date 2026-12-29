@@ -569,6 +569,7 @@ impl Wiedergabe {
     /// Öffnen, gleich im Heap: der Leser ist ~23 KB gross; mehrfach auf dem
     /// Stapel verschoben sprengte das den Stapel am Board.
     #[inline(never)]
+    #[cfg_attr(target_os = "espidf", optimize(size))]
     fn oeffnen(pfad: &str) -> Result<Box<Wiedergabe>, String> {
         let mut d = KDatei::oeffnen(pfad).ok_or_else(|| t("not found", "nicht gefunden").to_string())?;
         let klein = pfad.to_lowercase();
@@ -1557,6 +1558,7 @@ fn weiter(z: &mut Zustand, f: Folge) {
 }
 
 /// Programm „musik“.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn programm() {
     let arg = kern::argumente();
     // was ein früheres Fenster nicht mehr spielte, gilt nicht mehr

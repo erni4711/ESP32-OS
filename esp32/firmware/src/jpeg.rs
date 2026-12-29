@@ -7,13 +7,14 @@
 //! Native Apps verwenden RGB565-Hardwareausgabe mit anschliessender Skalierung.
 
 use core::ffi::c_void;
-use kolibri::dekoder::Rgba;
+use kolibri::dekoder::{Abnehmer, Rgba};
 use kolibri::jpegraster::{Raster, YUV_LAGE, ycbcr};
 
 unsafe extern "C" {
     fn esp32os_jpeg_dekodieren(
         daten: *const u8,
         laenge: u32,
+        dicht: bool,
         ziel: *mut c_void,
         fertig: extern "C" fn(*mut c_void, *const u8, u32, u32, u32, u32),
     ) -> i32;
@@ -67,16 +68,73 @@ extern "C" fn fertig(ziel: *mut c_void, px: *const u8, w: u32, h: u32, zb: u32, 
     if v.try_reserve_exact((w * h) as usize).is_err() {
         return;
     }
-    let [iy, iu, iv] = z.lage;
     for y in 0..h {
-        let zeile = &quelle[(y * zb * bpp) as usize..((y * zb + w) * bpp) as usize];
-        if bpp == 1 {
-            v.extend(zeile.iter().map(|&g| 0xFF00_0000 | u32::from(g) * 0x01_0101));
-        } else {
-            v.extend(zeile.chunks_exact(3).map(|p| ycbcr(p[iy], p[iu], p[iv])));
-        }
+        farben(&quelle[(y * zb * bpp) as usize..((y * zb + w) * bpp) as usize], bpp, z.lage, &mut v);
     }
     z.bild = Some(Rgba { w, h, px: v, delay: 0 });
+}
+
+/// Eine Zeile der Einheit in RGB, angehängt an `v`
+fn farben(zeile: &[u8], bpp: u32, [iy, iu, iv]: [usize; 3], v: &mut Vec<u32>) {
+    if bpp == 1 {
+        v.extend(zeile.iter().map(|&g| 0xFF00_0000 | u32::from(g) * 0x01_0101));
+    } else {
+        v.extend(zeile.chunks_exact(3).map(|p| ycbcr(p[iy], p[iu], p[iv])));
+    }
+}
+
+/// 4:2:0 der Einheit: je zwei Punkte 3 Byte, eine Farbe und zweimal die
+/// Helligkeit. Von zwei Zeilen trägt die obere die eine Farbe und die untere
+/// die andere. Lage: (Farbe, Punkt links, Punkt rechts, oben steht Cb).
+type DichtLage = (usize, usize, usize, bool);
+const DICHT_LAGE: DichtLage = (0, 1, 2, true);
+
+fn dicht_farben(zeile: &[u8], oben: &[u8], unten: &[u8], w: usize, (c, y0, y1, cb_oben): DichtLage, v: &mut Vec<u32>) {
+    let (cb, cr) = if cb_oben { (oben, unten) } else { (unten, oben) };
+    for ((p, u), k) in zeile.chunks_exact(3).zip(cb.chunks_exact(3)).zip(cr.chunks_exact(3)).take(w.div_ceil(2)) {
+        v.extend([ycbcr(p[y0], u[c], k[c]), ycbcr(p[y1], u[c], k[c])]);
+    }
+    v.truncate(w);
+}
+
+/// Ziel von [`zeilen`]
+struct ZeilenZiel<'a> {
+    aus: Abnehmer<'a>,
+    fertig: bool,
+}
+
+extern "C" fn zeilen_fertig(ziel: *mut c_void, px: *const u8, w: u32, h: u32, zb: u32, bpp: u32) {
+    let dicht = bpp == 2;
+    // SAFETY: wie in `fertig`; `dicht` hat zb × 1,5 Byte je Zeile.
+    let z = unsafe { &mut *(ziel as *mut ZeilenZiel) };
+    let zs = if dicht { zb / 2 * 3 } else { zb * bpp } as usize;
+    let quelle = unsafe { core::slice::from_raw_parts(px, zs * if dicht { h.next_multiple_of(2) } else { h } as usize) };
+    let mut v: Vec<u32> = Vec::new();
+    if v.try_reserve_exact(w as usize + 1).is_err() {
+        return;
+    }
+    for y in 0..h {
+        v.clear();
+        if dicht {
+            let zeile = |y: u32| &quelle[y as usize * zs..][..zs];
+            dicht_farben(zeile(y), zeile(y & !1), zeile(y | 1), w as usize, DICHT_LAGE, &mut v);
+        } else {
+            farben(&quelle[y as usize * zs..][..(w * bpp) as usize], bpp, YUV_LAGE, &mut v);
+        }
+        (z.aus)(y, &v);
+    }
+    z.fertig = true;
+}
+
+/// Haken für `kolibri::dekoder::jpeg_hw_zeilen_setzen`.
+pub fn zeilen(d: &[u8], aus: Abnehmer) -> bool {
+    let mut z = ZeilenZiel { aus, fertig: false };
+    // SAFETY: Puffer gültig während des Aufrufs; der Rückruf schreibt in `z`.
+    let r = unsafe { esp32os_jpeg_dekodieren(d.as_ptr(), d.len() as u32, true, (&raw mut z).cast(), zeilen_fertig) };
+    if !z.fertig && r != NICHT_UNTERSTUETZT && r != NICHT_GEFUNDEN {
+        log::warn!("JPEG HW: Fehler {r:#x} → Software");
+    }
+    z.fertig
 }
 
 /// Ziel von [`gerastert`]: RGB565 mit `w` Punkten je Zeile.
@@ -105,7 +163,7 @@ pub fn gerastert(d: &[u8], w: usize, px: &mut [u16]) -> bool {
     let mut z = RasterZiel { w, px, ab: None };
     let t0 = crate::hw::now_us();
     // SAFETY: Puffer gültig während des Aufrufs; der Rückruf schreibt in `z`.
-    let r = unsafe { esp32os_jpeg_dekodieren(d.as_ptr(), d.len() as u32, (&raw mut z).cast(), raster_fertig) };
+    let r = unsafe { esp32os_jpeg_dekodieren(d.as_ptr(), d.len() as u32, false, (&raw mut z).cast(), raster_fertig) };
     let t1 = crate::hw::now_us();
     match z.ab {
         Some(ab) => log::info!("JPEG HW: gerastert in {:.1} ms (Einheit {:.1}, Umrechnen {:.1})", (t1 - t0) as f32 / 1000.0, (ab - t0) as f32 / 1000.0, (t1 - ab) as f32 / 1000.0),
@@ -119,7 +177,7 @@ pub fn dekodieren_lage(d: &[u8], lage: [usize; 3]) -> (Option<Rgba>, i32, i64) {
     let mut z = Ziel { bild: None, lage };
     let t0 = crate::hw::now_us();
     // SAFETY: Puffer gültig während des Aufrufs; `fertig` schreibt in `z`.
-    let r = unsafe { esp32os_jpeg_dekodieren(d.as_ptr(), d.len() as u32, (&raw mut z).cast(), fertig) };
+    let r = unsafe { esp32os_jpeg_dekodieren(d.as_ptr(), d.len() as u32, false, (&raw mut z).cast(), fertig) };
     (if r == 0 { z.bild } else { None }, r, crate::hw::now_us() - t0)
 }
 

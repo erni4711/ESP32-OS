@@ -1700,13 +1700,56 @@ pub fn merkbild_da(kennung: u64) -> bool {
     crate::kern_abschnitt(|| merkbild(Fuer::Menue).as_ref().is_some_and(|m| m.zu.kennung == kennung))
 }
 
-/// Liegt eines der gemerkten Bilder bei `ab` im Pool, zieht es weiter nach
-/// unten um (true).
+/// Liegt eines der gemerkten Bilder bei `ab` im Pool (0: irgendwo), zieht es
+/// weiter nach unten um (true). Passt es da nirgends hin, weicht das bei `ab`.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub(crate) fn merkbild_hinab(ab: usize) -> bool {
     MERKBILDER.iter().any(|m| {
-        let mut m = m.try_lock();
-        let m = m.as_mut().ok().and_then(|m| m.as_mut()).filter(|m| m.px.as_ptr() as usize == ab);
-        m.is_some_and(|m| crate::alloc::im_pool_nach(&mut m.px, crate::bereichspool::Ort::Unter(ab)))
+        let Ok(mut m) = m.try_lock() else { return false };
+        let Some(b) = m.as_mut() else { return false };
+        let da = b.px.as_ptr() as usize;
+        if if ab == 0 { !crate::bereichspool::enthaelt(da) } else { da != ab } {
+            return false;
+        }
+        let hinab = crate::alloc::im_pool_nach(&mut b.px, crate::bereichspool::Ort::Unter(da));
+        if !hinab && ab != 0 {
+            *m = None;
+        }
+        hinab || ab != 0
+    })
+}
+
+/// Ein gemerktes Stück zwischen das oberste Bild im Pool und den freien Platz
+/// darüber legen (für Tests).
+#[cfg(not(target_os = "espidf"))]
+pub fn test_stueck_dazwischen() -> bool {
+    use crate::bereichspool::Ort::Um;
+    crate::kern_abschnitt(|| {
+        let mut g = STUECKE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(px) = g.1.iter_mut().flat_map(|s| s.kaesten.iter_mut()).map(|k| &mut k.1).max_by_key(|px| px.len()) else { return false };
+        let Some((ab, frei)) = crate::bereichspool::test_luecke() else { return false };
+        // (ein Block liegt immer oben in der Lücke: Darum füllt sie zuerst ein
+        // anderer bis auf dieses Stück)
+        let rest = frei.saturating_sub((2 * px.len()).next_multiple_of(crate::bereichspool::AUSRICHTUNG)) / 2;
+        let _oben = crate::alloc::im_pool::<u16>(rest, Um(ab));
+        crate::alloc::im_pool_nach(px, Um(ab)) && px.as_ptr() as usize == ab
+    })
+}
+
+/// Die gemerkten Stücke, die im Pool liegen, weiter nach unten ziehen, wo
+/// Platz ist: Eines von 59 KB lag zwischen einem Fensterbild und dem freien
+/// Platz darüber. „Notizen“ startete deshalb darunter, teilte den Pool, und der
+/// Browser daneben bekam 8,1 statt 9,3 MB.
+#[cfg_attr(target_os = "espidf", optimize(size))]
+pub(crate) fn stuecke_hinab() {
+    crate::kern_abschnitt(|| {
+        let mut g = STUECKE.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, px) in g.1.iter_mut().flat_map(|s| s.kaesten.iter_mut()) {
+            let ab = px.as_ptr() as usize;
+            if crate::bereichspool::enthaelt(ab) {
+                crate::alloc::im_pool_nach(px, crate::bereichspool::Ort::Unter(ab));
+            }
+        }
     })
 }
 
@@ -1744,6 +1787,22 @@ pub fn kennung(p: &Puffer, dazu: &str) -> u64 {
 /// Desktops); true, wenn etwas darin war. Gerufen, wenn für ein Fenster oder
 /// einen Programmstart der Speicher fehlt ([`speicher_schaffen`]).
 pub static SPEICHER_KNAPP: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
+/// Verschiebt ein kleines Bild des Desktops, das im Pool der Programme liegt
+/// (Symbole, Kacheln); false, wenn keines mehr im Weg ist.
+pub static KLEINES_RUECKEN: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
+/// Erst wenn das Hintergrundbild oben liegt: Wechselte es, nahm die Kachel der
+/// Symbole (39 KB, sie bleibt immer) seinen Platz am oberen Ende. Es passte
+/// dort nicht mehr hin, und der Browser bekam 9,3 statt 10,6 MB.
+#[cfg_attr(target_os = "espidf", optimize(size))]
+pub(crate) fn kleines_ruecken() -> bool {
+    let hinauf = |k: std::sync::Arc<Kulisse>| {
+        let ab = k.scharf.px.as_ptr() as usize;
+        crate::bereichspool::enthaelt(ab) && (crate::bereichspool::umweg(ab) || crate::alloc::im_pool::<u16>(k.scharf.px.len(), crate::bereichspool::Ort::Ueber(ab)).is_some())
+    };
+    !crate::kern_abschnitt(|| desktop_teilen().is_some_and(hinauf)) && KLEINES_RUECKEN.get().is_some_and(|f| f())
+}
 
 /// Speicher knapp: den nächsten Zwischenspeicher räumen; false, wenn es
 /// nichts mehr zu räumen gibt. Zuerst, was viel Platz bringt (Bild des
@@ -1874,9 +1933,9 @@ pub(crate) fn desktop_teilen() -> Option<std::sync::Arc<Kulisse>> {
     mit_desktop(|v| v.iter().find(|s| !s.alt).map(|s| s.kulisse.clone()))
 }
 
-/// Liegt das Hintergrundbild bei `ab`?
-pub(crate) fn desktop_liegt(ab: usize) -> bool {
-    desktop_teilen().is_some_and(|k| k.scharf.px.as_ptr() as usize == ab)
+/// Wo das Hintergrundbild liegt (0: Es gibt keines).
+pub(crate) fn desktop_bei() -> usize {
+    desktop_teilen().map_or(0, |k| k.scharf.px.as_ptr() as usize)
 }
 
 /// Das Hintergrundbild im Pool der Programme dorthin verschieben, wo weiter
@@ -1885,11 +1944,26 @@ pub(crate) fn desktop_liegt(ab: usize) -> bool {
 /// schon gut, oder jemand zeichnet gerade daraus.
 #[cfg_attr(target_os = "espidf", optimize(size))]
 pub(crate) fn desktop_ruecken() -> bool {
+    use crate::bereichspool::Ort::{Ueber, Um, Unter};
+    let Some(ab) = crate::kern_abschnitt(|| desktop_teilen().map(|k| k.scharf.px.as_ptr() as usize)) else { return false };
+    if desktop_nach(Ueber(ab)) {
+        return true;
+    }
+    // (wie `alloc::im_pool_hoeher`; bleibt es unten, rückt es das nächste Mal)
+    let da = crate::bereichspool::umweg(ab) && desktop_nach(Unter(ab));
+    if da {
+        desktop_nach(Um(ab));
+    }
+    da
+}
+
+#[cfg_attr(target_os = "espidf", optimize(size))]
+fn desktop_nach(ort: crate::bereichspool::Ort) -> bool {
     use std::sync::Arc;
     crate::kern_abschnitt(|| {
         let Some(k) = desktop_teilen() else { return false };
         let ab = k.scharf.px.as_ptr() as usize;
-        let platz = crate::bereichspool::enthaelt(ab).then(|| crate::alloc::im_pool(k.scharf.px.len(), crate::bereichspool::Ort::Ueber(ab)));
+        let platz = crate::bereichspool::enthaelt(ab).then(|| crate::alloc::im_pool(k.scharf.px.len(), ort));
         let Some(mut neu) = platz.flatten() else { return false };
         // (der Kern hält es auch: das fertige Fensterglas, gemerkte Seiten.
         // Beide sind schnell wieder da)

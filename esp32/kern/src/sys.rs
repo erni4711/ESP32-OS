@@ -421,7 +421,8 @@ fn fenster_setzen(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>, m
     } else {
         (None, None)
     };
-    let mut geduld = 50;
+    let anfang = if prozess::geht_eines() { 300 } else { 50 };
+    let mut geduld = anfang;
     let mut direkt_fehler = None;
     loop {
         let warten = kern_abschnitt(|| loop {
@@ -629,7 +630,12 @@ fn fenster_setzen(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>, m
             };
             if bild.is_some() { continue; }
             let n = crate::mass::display().anzahl(w as usize, h as usize).unwrap_or(0) * 2;
-            let platz = if bald { prozess::heap_abgeben(n) } else { crate::ablegen::platz_schaffen(n) };
+            let platz = if bald {
+                prozess::heap_abgeben(n) || (anfang - geduld) % 10 == 3
+                    && (crate::ablegen::platz_ohne_verlust(n) || crate::ablegen::ablegen(true))
+            } else {
+                crate::ablegen::platz_schaffen(n)
+            };
             if platz { continue; }
             if bald {
                 geduld -= 1;
@@ -2149,7 +2155,15 @@ pub fn knopf_id() -> u32 {
 /// (ESP32-OS-Erweiterung, siehe [`fenster::Welt::fenster_entfernen`]): ein
 /// Programm, das nach dem Schliessen noch Daten sichert, verschwindet gleich
 /// vom Schirm. Zeichnet es danach wieder (Funktion 0), erscheint es neu.
+/// Bis es endet, wartet, wem Speicher fehlt ([`prozess::geht_eines`]).
 pub fn fenster_entfernen() {
+    prozess::geht_gleich();
+    fenster_weg();
+}
+
+/// Dasselbe, ohne dass jemand auf den Speicher wartet: Das Startmenü macht
+/// Platz und startet gleich noch ein Programm.
+pub fn fenster_weg() {
     pinsel::weg();
     if mit_faden(|w, s| {
         let tid = w.slots[s].as_ref().map_or(0, |f| f.tid);
@@ -2158,6 +2172,18 @@ pub fn fenster_entfernen() {
     .is_some()
     {
         fenster::wecken();
+    }
+}
+
+/// Dasselbe, um einem Programm Platz zu machen, das der eigene Faden gleich
+/// startet: kehrt zurück, wenn auch das Bild fort ist (es blendet noch aus).
+pub fn fenster_weichen() {
+    fenster_weg();
+    for _ in 0..40 {
+        if fenster::mit_welt(|w| w.abgaenge.is_empty()) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
@@ -2968,6 +2994,18 @@ pub fn speicher_behalten<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Umgekehrt: Während `f` läuft, rechnet dieser Faden nicht mit dem freien
+/// Platz, auch mitten in [`speicher_behalten`] nicht. Für ein Programm, das
+/// auf seinen eigenen Dialog wartet. (Waveshare 28.12.: Der PDF-Betrachter
+/// hielt bei offener Dateiauswahl 5,6 MB und benutzte 0,2; daneben ging nicht
+/// einmal das Startmenü auf.)
+pub fn speicher_loslassen<R>(f: impl FnOnce() -> R) -> R {
+    let hielt = heap_halten(false);
+    let r = f();
+    heap_halten(hielt);
+    r
+}
+
 /// Der Browser lädt eine Seite: Zwei Sekunden lang gibt das Programm nichts
 /// ab, nur damit ein Bild im Hintergrund ausgepackt liegen kann. (Startet ein
 /// anderes Programm, gibt es weiterhin ab, was es nicht benutzt.)
@@ -2986,6 +3024,18 @@ pub fn programm_speicher_groesster_block() -> Option<usize> {
             prozess::system_frei_gesamt().saturating_sub(crate::native_heap::RESERVE)));
     }
     prozess::eigener_heap().map(|h| h.groesster_freier_block())
+}
+
+/// Passt eine Belegung von `n` Byte am Stück in den Heap des eigenen
+/// Programms (true ohne eigenen Heap)? Schneller als nach dem grössten Block
+/// zu fragen: [`crate::heap::Heap::passt_am_stueck`].
+pub fn programm_passt_am_stueck(n: impl TryInto<usize>) -> bool {
+    let Ok(n) = n.try_into() else { return false };
+    #[cfg(feature = "native-global-heap")]
+    if prozess::eigener_global_heap().is_some() {
+        return programm_speicher_groesster_block().is_none_or(|frei| frei >= n);
+    }
+    prozess::eigener_heap().is_none_or(|h| h.passt_am_stueck(n))
 }
 
 /// Y2: Notreserve von `groesse` Byte im Heap des eigenen Programms anlegen
@@ -3234,7 +3284,7 @@ pub fn ablage_text() -> Option<String> {
     // `blob` bliebe im System liegen. (Beim Umwandeln wächst er durch
     // Verdoppeln, der alte Block liegt so lange daneben)
     let mal = if k == 1 || k == 2 || core::str::from_utf8(t).is_err() { 7 } else { 1 };
-    if programm_speicher_groesster_block().is_some_and(|b| b < mal * t.len() + 16 * 1024) {
+    if !programm_passt_am_stueck(mal * t.len() + 16 * 1024) {
         return None;
     }
     Some(match k {
@@ -3304,7 +3354,12 @@ pub mod eingabe {
     /// Ein Finger setzt bei (x, y) auf: Wandern dort Seiten
     /// ([`crate::blaettern`]), hält er sie an.
     pub fn blatt_fassen(x: i32, y: i32) -> bool {
-        kern_abschnitt(|| fenster::mit_welt(|w| w.blatt_fassen(x, y)))
+        kern_abschnitt(|| {
+            // (für die Seite daneben ist gleich Platz, nicht erst, wenn ihr
+            // Programm drankommt: Ein schneller Wisch ist dann schon vorbei)
+            while crate::blaettern::steht_an() && (crate::ablegen::reihe_frei() && crate::ablegen::bereite_weg() || crate::glas::merkbild_weg()) {}
+            fenster::mit_welt(|w| w.blatt_fassen(x, y))
+        })
     }
 
     /// Der Finger setzte bei `p` auf und ist seither um `weg` Punkte nach
@@ -3342,9 +3397,11 @@ pub mod eingabe {
     }
 
     /// Z81: Liegt (x, y) im aktiven Fenster auf dem Inhalt, der rollt? (Ein
-    /// Finger hält ihn dort an; anderswo ist es ein gewöhnlicher Tipp.)
+    /// Finger hält ihn dort an; anderswo ist es ein gewöhnlicher Tipp, auch auf
+    /// dem Kreuz und in der Werkzeugleiste desselben Fensters, und auf einer
+    /// Seite, die sich gar nicht bewegt.)
     pub fn im_aktiven(x: i32, y: i32) -> bool {
-        kern_abschnitt(|| fenster::mit_welt(|w| w.aktiv().is_some_and(|s| w.fenster_bei(x, y) == Some(s)) && w.kopf_bei(x, y).is_none() && !w.zeichenflaeche_bei(x, y) && w.rollt_bei(x, y)))
+        kern_abschnitt(|| fenster::mit_welt(|w| w.aktiv().is_some_and(|s| w.fenster_bei(x, y) == Some(s)) && w.kopf_bei(x, y).is_none() && !w.zeichenflaeche_bei(x, y) && w.rollt_bei(x, y) && !w.fest_bei(x, y) && !w.rollt_ins_leere()))
     }
 
     /// Was ein Tipp bei (x, y) jetzt träfe.
@@ -3773,6 +3830,9 @@ pub fn streifen_ausgeben<E>(
 /// Read one strip for remote control. A scanout source takes precedence; on
 /// buffered displays, compose only the requested strip under the world lock.
 pub fn fern_streifen(ziel: &mut Puffer, y: usize, hoehe: usize, gesehen: Option<u32>) -> Result<Option<u32>, String> {
+    if crate::ablegen::eilig() {
+        return Ok(None);
+    }
     if let Some(quelle) = FERN_SCANOUT.get() {
         return kern_abschnitt(|| quelle.streifen(ziel, y, hoehe, gesehen));
     }
@@ -3800,8 +3860,7 @@ pub fn fern_streifen(ziel: &mut Puffer, y: usize, hoehe: usize, gesehen: Option<
         if gesehen == Some(w.aenderungen) || w.zeichnet_gerade(crate::zeit::nanos()) {
             return Ok(None);
         }
-        w.komponieren_streifen(ziel, y);
-        Ok(Some(w.aenderungen))
+        Ok(w.komponieren_wenn_frei(ziel, y as i32).then_some(w.aenderungen))
     }))
 }
 
@@ -3813,12 +3872,15 @@ pub fn fern_streifen(ziel: &mut Puffer, y: usize, hoehe: usize, gesehen: Option<
 /// ein Fenster gerade halb gezeichnet ist (gleich noch einmal fragen) oder
 /// `ziel` nicht passt ([`Welt::komponieren_ab`]).
 pub fn mitlesen_streifen(ziel: &mut Puffer, y: i32, gesehen: Option<u32>) -> Option<u32> {
+    if crate::ablegen::eilig() {
+        return None;
+    }
     kern_abschnitt(|| {
         fenster::mit_welt(|w| {
             if gesehen == Some(w.aenderungen) || w.zeichnet_gerade(crate::zeit::nanos()) {
                 return None;
             }
-            w.komponieren_ab(ziel, y).then_some(w.aenderungen)
+            w.komponieren_wenn_frei(ziel, y).then_some(w.aenderungen)
         })
     })
 }

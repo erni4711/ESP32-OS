@@ -282,6 +282,49 @@ pub extern "C-unwind" fn ns_programm_laedt() {
     kern::sys::speicher_gleich_gebraucht();
 }
 
+/// gui.c (Kopie, build.rs), wenn Verlauf und Cookies übergeben sind: Als
+/// Programm endet der Browser hier. Seite, Bilder und Skripte einzeln
+/// freizugeben dauerte am Waveshare 2 s, und sein Speicher wird ohnehin als
+/// Ganzes frei. (Die Tests hier rufen ihn auf und prüfen danach weiter; sie
+/// räumen wie bisher alles einzeln weg.)
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn ns_programm_fertig() {
+    if cfg!(not(test)) && kern::eigene_pid().is_some() {
+        kern::sys::ende();
+    }
+}
+
+/// c/lesezeichen.c: Verlauf oder Cookies sichern, ohne darauf zu warten
+/// ([`kern::nachher`]). false: kein Platz dafür, er schreibt selbst.
+///
+/// # Safety
+/// `ziel` endet mit 0, `text` hat `lang` Byte.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn ns_sichern(ziel: *const core::ffi::c_char, text: *const u8, lang: usize) -> bool {
+    let (ziel, text) = unsafe { (core::ffi::CStr::from_ptr(ziel), core::slice::from_raw_parts(text, lang)) };
+    ziel.to_str().is_ok_and(|z| kern::nachher::sichern(z, text))
+}
+
+/// c/lesezeichen.c: warten, bis alles im Flash steht.
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn ns_sichern_abwarten() {
+    kern::nachher::fertig();
+}
+
+/// c/lesezeichen.c: So viele Byte von `ziel` stehen noch nicht im Flash (0:
+/// keine); passen sie in `platz`, stehen sie danach in `text`.
+///
+/// # Safety
+/// `ziel` endet mit 0, `text` hat `platz` Byte.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn ns_sichern_wartet(ziel: *const core::ffi::c_char, text: *mut u8, platz: usize) -> usize {
+    let Some(v) = unsafe { core::ffi::CStr::from_ptr(ziel) }.to_str().ok().and_then(kern::nachher::wartet) else { return 0 };
+    if v.inhalt.len() <= platz {
+        unsafe { core::ptr::copy_nonoverlapping(v.inhalt.as_ptr(), text, v.inhalt.len()) };
+    }
+    v.inhalt.len()
+}
+
 /// Y2 (c/spaet.c): Notreserve des Browsers im Kern anlegen (Board und
 /// i686-Tests: im Heap des Programms; 64 Bit ohne Programm-Heap: nichts zu
 /// tun, gilt als vorhanden).
@@ -487,8 +530,7 @@ pub unsafe extern "C-unwind" fn ns_bild_masse(daten: *const u8, laenge: usize, b
 #[cfg(target_pointer_width = "32")]
 fn bild_passt(pixel: u64, dazu: u64) -> bool {
     let gesamt = kern::sys::programm_speicher_frei().is_none_or(|frei| frei as u64 >= pixel * 16 + 512 * 1024);
-    let am_stueck = kern::sys::programm_speicher_groesster_block().is_none_or(|g| g as u64 >= pixel * 6 + dazu * 1024);
-    gesamt && am_stueck
+    gesamt && kern::sys::programm_passt_am_stueck(pixel * 6 + dazu * 1024)
 }
 
 #[cfg(not(target_pointer_width = "32"))]
@@ -503,8 +545,11 @@ fn bild_passt(_pixel: u64, _dazu: u64) -> bool {
 #[cfg(target_pointer_width = "32")]
 fn bild_budget(in_stuecken: bool) -> u64 {
     let frei = kern::sys::programm_speicher_frei().map_or(u64::MAX, |f| (f as u64).saturating_sub(512 * 1024));
+    if in_stuecken && kern::sys::programm_passt_am_stueck(192 * 1024) {
+        return frei;
+    }
     let am_stueck = kern::sys::programm_speicher_groesster_block().map_or(u64::MAX, |g| (g as u64).saturating_sub(64 * 1024));
-    if in_stuecken && am_stueck >= 128 * 1024 { frei } else { am_stueck.min(frei / 2) }
+    am_stueck.min(frei / 2)
 }
 
 #[cfg(not(target_pointer_width = "32"))]
@@ -544,9 +589,17 @@ pub unsafe extern "C-unwind" fn ns_bild_dekodieren(
     // SAFETY: laut Aufrufer.
     let aus = unsafe { core::slice::from_raw_parts_mut(ziel, zeile * hoehe as usize) };
     let Some((w, h)) = kolibri::dekoder::masse(d) else { return -1 };
+    let einheit = kolibri::dekoder::format(d) == Some(kolibri::dekoder::Format::Jpeg);
+    let einheit = if einheit { mit_einheit(d, aus, (w, h), (breite, hoehe), zeile, teiler, [r, g, b, a]) } else { None };
+    if einheit == Some(true) {
+        return 1;
+    }
     kern::sys::speicher_behalten(|| {
-        let voll = teiler > 0 && bild_passt(u64::from(w) * u64::from(h), 64);
-        dekodieren_in(d, aus, (breite, hoehe), zeile, teiler, [r, g, b, a], voll, bild_budget(kolibri::dekoder::format(d) == Some(kolibri::dekoder::Format::Jpeg)))
+        // Kann die JPEG-Einheit das Bild nicht (progressiv), braucht die
+        // Software zeilenweise weniger Speicher und Zeit
+        let voll = einheit.is_none() && teiler > 0 && bild_passt(u64::from(w) * u64::from(h), 64);
+        let budget = if voll { u64::MAX } else { bild_budget(kolibri::dekoder::format(d) == Some(kolibri::dekoder::Format::Jpeg)) };
+        dekodieren_in(d, aus, (breite, hoehe), zeile, teiler, [r, g, b, a], voll, budget)
     })
 }
 
@@ -576,6 +629,45 @@ pub unsafe extern "C-unwind" fn ns_svg_zeichnen(daten: *const u8, laenge: usize,
     // fehlten sonst Menü, Suche und Pfeile. Wachsen die Listen einer
     // aufwendigen Zeichnung, prüft kolibri/src/svg.rs weiter.)
     bild_passt(u64::from(breite * hoehe).max(laenge as u64).clamp(1024, 32 * 1024), 32) && kern::sys::speicher_behalten(|| kolibri::svg::zeichnen_mass(d, aus, (breite, hoehe), mass))
+}
+
+/// K351: Ein JPEG von der JPEG-Einheit zeilenweise in die Bitmap, je Punkt der
+/// Mittelwert aus `teiler`². Vorher ging das nur, wenn das ganze Bild noch
+/// zweimal in den Speicher passte; sonst rechnete die Software ein Foto mit
+/// 500×333 Punkten 0,7 s lang, und so lange blieb beim Wischen ein Stück der
+/// Seite leer. None: Das Gerät hat keine Einheit; Some(false): Sie kann das
+/// Bild nicht, oder es ist kein Platz.
+fn mit_einheit(d: &[u8], aus: &mut [u8], (w, h): (u32, u32), (breite, hoehe): (u32, u32), zeile: usize, teiler: u32, lage: [u8; 4]) -> Option<bool> {
+    let t = if teiler > 0 { teiler } else { w.div_ceil(breite.max(1)).max(1) };
+    // 3 Byte je Punkt für die Ausgabe der Einheit, dazu ihre Kopie der Datei
+    let bedarf = 3 * (u64::from(w) + 16) * (u64::from(h) + 16) + d.len() as u64 + 512 * 1024;
+    if (w.div_ceil(t), h.div_ceil(t)) != (breite, hoehe) || kern::sys::programm_speicher_frei().is_some_and(|frei| (frei as u64) < bedarf) {
+        return kolibri::dekoder::jpeg_hw_da().then_some(false);
+    }
+    let lage = lage.map(usize::from);
+    let mut summen = vec![[0u32; 3]; if t > 1 { breite as usize } else { 0 }];
+    kolibri::dekoder::jpeg_hw_zeilen(d, &mut |y, punkte| {
+        if y >= h || punkte.len() < w as usize {
+            return;
+        }
+        let ziel = aus[(y / t) as usize * zeile..][..breite as usize * 4].chunks_exact_mut(4);
+        let setzen = |p: &mut [u8], rgb: [u8; 3]| (p[lage[0]], p[lage[1]], p[lage[2]], p[lage[3]]) = (rgb[0], rgb[1], rgb[2], 0xFF);
+        if t == 1 {
+            ziel.zip(punkte).for_each(|(p, &c)| setzen(p, [(c >> 16) as u8, (c >> 8) as u8, c as u8]));
+            return;
+        }
+        for (s, p) in summen.iter_mut().zip(punkte[..w as usize].chunks(t as usize)) {
+            for &c in p {
+                *s = [s[0] + (c >> 16 & 0xFF), s[1] + (c >> 8 & 0xFF), s[2] + (c & 0xFF)];
+            }
+        }
+        if (y + 1) % t == 0 || y + 1 == h {
+            for (x, (p, s)) in ziel.zip(&mut summen).enumerate() {
+                let n = (y % t + 1) * (w - x as u32 * t).min(t);
+                setzen(p, core::mem::take(s).map(|s| (s / n) as u8));
+            }
+        }
+    })
 }
 
 /// Kern von [`ns_bild_dekodieren`]. `voll`: das Bild passt in voller Grösse
@@ -776,6 +868,7 @@ pub fn lauf_mit(url: &str, breite: i32, hoehe: i32, ms: i32, js: bool) -> Option
     // SAFETY: Zeiger auf lokale Variablen; das Bild bleibt bis zum nächsten
     // Lauf gültig und wird sofort kopiert.
     let r = unsafe { ns_probe_lauf(u.as_ptr(), breite, hoehe, ms, i32::from(js), mass.viertel(), &mut p, &mut b, &mut h, &mut z, &mut n) };
+    kern::nachher::fertig();
     if p.is_null() || b <= 0 || h <= 0 {
         return None;
     }
@@ -9807,6 +9900,41 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
                 assert_eq!(dekodieren_in(&d, &mut ganz, (w, h), w as usize * 4, 0, [2, 1, 0, 3], false, genug), 1, "{datei}");
                 assert!(soll == ganz, "{datei}: zeilenweise anders");
             }
+        }
+    }
+
+    /// K351: Zeilenweise von der JPEG-Einheit (hier nachgestellt) kommt
+    /// dasselbe in die Bitmap wie auf dem schnellen Weg, auch verkleinert.
+    /// Was sie nicht kann, rechnet die Software.
+    #[test]
+    fn jpeg_einheit_schreibt_gleich_in_die_bitmap() {
+        kolibri::dekoder::jpeg_hw_zeilen_setzen(|d, aus| {
+            let b = kolibri::dekoder::jpeg_software(d).expect("Testbild");
+            // wie die Einheit: Progressives lehnt sie ab
+            let geht = !d.windows(2).any(|p| p == [0xFF, 0xC2]);
+            if geht {
+                b.px.chunks(b.w as usize).enumerate().for_each(|(y, z)| aus(y as u32, z));
+            }
+            geht
+        });
+        let ordner = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../desktop/tests/bilder");
+        for (datei, geht) in [("foto.jpg", true), ("progressiv.jpg", false)] {
+            let d = std::fs::read(ordner.join(datei)).expect("Testbild");
+            let (w, h) = kolibri::dekoder::masse(&d).expect("Masse");
+            for t in [1u32, 2, 3, 7] {
+                let (bw, bh) = (w.div_ceil(t), h.div_ceil(t));
+                let zeile = bw as usize * 4 + 8;
+                let (mut soll, mut ist) = (vec![7u8; zeile * bh as usize], vec![7u8; zeile * bh as usize]);
+                assert_eq!(dekodieren_in(&d, &mut soll, (bw, bh), zeile, t, [2, 1, 0, 3], true, u64::MAX), 1);
+                assert_eq!(mit_einheit(&d, &mut ist, (w, h), (bw, bh), zeile, t, [2, 1, 0, 3]), Some(geht), "{datei}/{t}");
+                if geht {
+                    assert!(soll == ist, "{datei}/{t}: anders als auf dem schnellen Weg");
+                } else {
+                    assert!(ist.iter().all(|&b| b == 7), "{datei}/{t}: abgelehnt, aber geschrieben");
+                }
+            }
+            // falsche Masse: nichts schreiben
+            assert_eq!(mit_einheit(&d, &mut vec![0; 400], (w, h), (10, 10), 40, 1, [2, 1, 0, 3]), Some(false));
         }
     }
 

@@ -76,6 +76,28 @@ pub fn jpeg_hw_raster_setzen(f: JpegHwRaster) {
     let _ = JPEG_HW_RASTER.set(f);
 }
 
+/// Dasselbe Zeile für Zeile (0xFFRRGGBB, ohne EXIF-Drehung): Das ganze Bild
+/// liegt dann nie ein zweites Mal im Speicher. false: nichts abgegeben,
+/// → Software.
+pub type JpegHwZeilen = fn(&[u8], Abnehmer) -> bool;
+
+static JPEG_HW_ZEILEN: std::sync::OnceLock<JpegHwZeilen> = std::sync::OnceLock::new();
+
+/// Hardware-JPEG für [`jpeg_hw_zeilen`] festlegen (einmal beim Systemstart).
+pub fn jpeg_hw_zeilen_setzen(f: JpegHwZeilen) {
+    let _ = JPEG_HW_ZEILEN.set(f);
+}
+
+/// Hat das Gerät eine JPEG-Einheit für [`jpeg_hw_zeilen`]?
+pub fn jpeg_hw_da() -> bool {
+    JPEG_HW_ZEILEN.get().is_some()
+}
+
+/// Mit der JPEG-Einheit zeilenweise nach `aus`; None: Das Gerät hat keine.
+pub fn jpeg_hw_zeilen(d: &[u8], aus: Abnehmer) -> Option<bool> {
+    JPEG_HW_ZEILEN.get().map(|hw| kern::geschuetzt(|| hw(d, aus)))
+}
+
 /// Alle Einzelbilder (mehrere nur bei animiertem GIF).
 #[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn dekodieren(d: &[u8]) -> Result<(Format, Vec<Rgba>), Fehler> {
@@ -1619,7 +1641,8 @@ const ZIGZAG: [usize; 64] = [
     50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
-/// Kosinus-Tabelle der IDCT mit `n` Punkten: cos((2x+1)uπ/(2n)).
+/// Kosinus-Tabelle der IDCT mit `n` Punkten: cos((2x+1)uπ/(2n)), der
+/// Gleichanteil (u = 0) schon mal √½.
 fn cos_tabelle(n: usize) -> &'static [[f32; 8]; 8] {
     static TAB: [std::sync::OnceLock<[[f32; 8]; 8]>; 4] =
         [std::sync::OnceLock::new(), std::sync::OnceLock::new(), std::sync::OnceLock::new(), std::sync::OnceLock::new()];
@@ -1630,6 +1653,7 @@ fn cos_tabelle(n: usize) -> &'static [[f32; 8]; 8] {
             for (u, c) in z.iter_mut().enumerate().take(n) {
                 *c = ((2 * x + 1) as f32 * u as f32 * core::f32::consts::PI / (2 * n) as f32).cos();
             }
+            z[0] = core::f32::consts::FRAC_1_SQRT_2;
         }
         t
     })
@@ -1652,25 +1676,43 @@ fn idct_n(k: &[i32; 64], n: usize, out: &mut [u8; 64]) {
         out[0] = runden_u8(k[0] as f32 / 8.0 + 128.0);
         return;
     }
-    let c = |u: usize| if u == 0 { core::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
+    // K352: Fast alle Blöcke eines Fotos haben nur ein paar tiefe Frequenzen.
+    // Gerechnet wird bis zur letzten davon, und Punkt x und n−1−x teilen sich
+    // die Summen: gerade u zählen bei beiden gleich, ungerade mit anderem
+    // Vorzeichen. Alle n³ Produkte auszurechnen dauerte am Board bei einem
+    // Bild mit 500×333 Punkten 0,6 s.
     let cos = cos_tabelle(n);
-    let mut t = [0f32; 64];
+    let haelften = |f: &[f32; 8], letzte: usize, x: usize| {
+        let (c, mut gerade, mut ungerade) = (&cos[x], 0.0, 0.0);
+        for (f, c) in f.chunks_exact(2).zip(c.chunks_exact(2)).take(letzte / 2 + 1) {
+            gerade += f[0] * c[0];
+            ungerade += f[1] * c[1];
+        }
+        ((gerade + ungerade) / 2.0, (gerade - ungerade) / 2.0)
+    };
+    // je Frequenzzeile v die n Punkte, spaltenweise abgelegt
+    let (mut t, mut unten) = ([[0f32; 8]; 8], 0);
     for v in 0..n {
-        for x in 0..n {
-            let mut s = 0.0;
-            for u in 0..n {
-                s += c(u) * k[v * 8 + u] as f32 * cos[x][u];
-            }
-            t[v * 8 + x] = s / 2.0;
+        let z = &k[v * 8..][..n];
+        let Some(letzte) = z.iter().rposition(|&k| k != 0) else { continue };
+        unten = v;
+        let mut f = [0f32; 8];
+        for (f, &k) in f.iter_mut().zip(&z[..=letzte]) {
+            *f = k as f32;
+        }
+        if letzte == 0 {
+            let s = f[0] * cos[0][0] / 2.0;
+            t[..n].iter_mut().for_each(|t| t[v] = s);
+            continue;
+        }
+        for x in 0..n / 2 {
+            (t[x][v], t[n - 1 - x][v]) = haelften(&f, letzte, x);
         }
     }
     for x in 0..n {
-        for y in 0..n {
-            let mut s = 0.0;
-            for v in 0..n {
-                s += c(v) * t[v * 8 + x] * cos[y][v];
-            }
-            out[y * n + x] = runden_u8(s / 2.0 + 128.0);
+        for y in 0..n / 2 {
+            let (o, u) = haelften(&t[x], unten, y);
+            (out[y * n + x], out[(n - 1 - y) * n + x]) = (runden_u8(o + 128.0), runden_u8(u + 128.0));
         }
     }
 }
@@ -1792,7 +1834,7 @@ fn jpeg(d: &[u8]) -> Result<Rgba, Fehler> {
 type TeilerWahl<'t> = &'t dyn Fn(u32, u32, bool, u64) -> Option<(u32, u64)>;
 
 /// Nimmt die Zeilen eines Bilds der Reihe nach ab: (Zeile, 0xFFRRGGBB).
-type Abnehmer<'a> = &'a mut dyn FnMut(u32, &[u32]);
+pub type Abnehmer<'a> = &'a mut dyn FnMut(u32, &[u32]);
 
 /// Rechnet die Ebenen in RGB um, sobald die Zeilen da sind, und legt sie ab:
 /// bei `ziel` oder nach der EXIF-Ausrichtung `o` gedreht in `px`.
@@ -2434,6 +2476,26 @@ struct Umrechnung {
     /// leer: volle Auflösung
     spalten: Vec<Vec<Stelle>>,
     zeilen: Vec<Vec<Stelle>>,
+    /// Zwischenzeilen: senkrecht gemischt, je Komponente auf Bildbreite
+    gemischt: Vec<f32>,
+    breit: [Vec<u8>; 4],
+}
+
+/// Zeile `y` einer Komponente. Ihre Ebene darf ein Ring sein.
+fn reihe(k: &Komp, y: usize) -> &[u8] {
+    let n = (k.ebene.len() / k.breite.max(1)).max(1);
+    &k.ebene[y % n * k.breite..][..k.breite]
+}
+
+/// Waagrecht auf die Bildbreite gemischt
+#[cfg_attr(target_os = "espidf", optimize(speed))]
+fn strecken(quelle: impl Iterator<Item = f32>, spalten: &[Stelle], gemischt: &mut Vec<f32>, aus: &mut Vec<u8>) {
+    let braucht = spalten.last().map_or(0, |s| s.1 + 1);
+    gemischt.clear();
+    gemischt.extend(quelle.take(braucht));
+    let g = &gemischt[..];
+    aus.clear();
+    aus.extend(spalten.iter().map(|&(x0, x1, ax)| (g[x0] * (1.0 - ax) + g[x1] * ax + 0.5) as u8));
 }
 
 impl Umrechnung {
@@ -2459,6 +2521,8 @@ impl Umrechnung {
             mit_k: komp.len() == 4 && matches!(adobe, Some(0 | 2)),
             spalten: komp.iter().map(|k| if k.h == hmax { Vec::new() } else { achse(w, k.h, hmax) }).collect(),
             zeilen: komp.iter().map(|k| if k.v == vmax { Vec::new() } else { achse(h, k.v, vmax) }).collect(),
+            gemischt: Vec::new(),
+            breit: Default::default(),
         }
     }
 
@@ -2470,54 +2534,100 @@ impl Umrechnung {
     /// Bildzeile `y` (0xFFRRGGBB). Die Ebenen dürfen Ringe sein: Es zählt die
     /// Zeile modulo ihrer Höhe.
     #[cfg_attr(target_os = "espidf", optimize(speed))]
-    fn zeile(&self, komp: &[Komp], y: usize, aus: &mut [u32]) {
-        // je Komponente: obere und untere Reihe, Gewicht, Spalten
-        let reihe = |ki: usize| {
-            let k = &komp[ki];
-            let n = (k.ebene.len() / k.breite.max(1)).max(1);
-            let (y0, y1, ay) = self.zeilen[ki].get(y).copied().unwrap_or((y, y, 0.0));
-            (&k.ebene[y0 % n * k.breite..][..k.breite], &k.ebene[y1 % n * k.breite..][..k.breite], ay, self.spalten[ki].as_slice(), self.zeilen[ki].is_empty())
-        };
-        type Reihe<'a> = (&'a [u8], &'a [u8], f32, &'a [Stelle], bool);
-        let probe = |r: &Reihe<'_>, x: usize| -> i32 {
-            let (o, u, ay, spalten, voll) = *r;
-            if spalten.is_empty() && voll {
-                return i32::from(o[x]);
+    fn zeile(&mut self, komp: &[Komp], y: usize, aus: &mut [u32]) {
+        // K352: erst jede Komponente auf Bildbreite bringen (senkrecht, dann
+        // waagrecht gemischt), dann die Farben. Beides je Punkt zugleich zu
+        // rechnen dauerte am Board ein Mehrfaches.
+        let b = aus.len();
+        let ebenen = if komp.len() < 3 { 1 } else { 3 + usize::from(self.mit_k) };
+        for (ki, k) in komp.iter().enumerate().take(ebenen) {
+            let spalten = &self.spalten[ki];
+            let Some(&(y0, y1, ay)) = self.zeilen[ki].get(y) else {
+                if !spalten.is_empty() {
+                    strecken(reihe(k, y).iter().map(|&p| f32::from(p)), spalten, &mut self.gemischt, &mut self.breit[ki]);
+                }
+                continue;
+            };
+            let zwei = reihe(k, y0).iter().zip(reihe(k, y1)).map(|(&o, &u)| f32::from(o) * (1.0 - ay) + f32::from(u) * ay);
+            if spalten.is_empty() {
+                self.breit[ki].clear();
+                self.breit[ki].extend(zwei.take(b).map(|v| (v + 0.5) as u8));
+            } else {
+                strecken(zwei, spalten, &mut self.gemischt, &mut self.breit[ki]);
             }
-            let (x0, x1, ax) = if spalten.is_empty() { (x, x, 0.0) } else { spalten[x] };
-            let p = |z: &[u8], x: usize| f32::from(z[x]);
-            let oben = p(o, x0) * (1.0 - ax) + p(o, x1) * ax;
-            let unten = p(u, x0) * (1.0 - ax) + p(u, x1) * ax;
-            (oben * (1.0 - ay) + unten * ay + 0.5) as i32
+        }
+        let zeile = |ki: usize| {
+            let direkt = self.spalten[ki].is_empty() && self.zeilen[ki].is_empty();
+            if direkt { &reihe(&komp[ki], y)[..b] } else { &self.breit[ki][..b] }
         };
-        let r0 = reihe(0);
+        let z0 = zeile(0);
         if komp.len() < 3 {
-            for (x, c) in aus.iter_mut().enumerate() {
-                let g = probe(&r0, x) as u32;
-                *c = argb(255, g, g, g);
+            for (c, &g) in aus.iter_mut().zip(z0) {
+                *c = argb(255, g.into(), g.into(), g.into());
             }
             return;
         }
-        let (r1, r2) = (reihe(1), reihe(2));
-        let r3 = self.mit_k.then(|| reihe(3));
-        for (x, c) in aus.iter_mut().enumerate() {
-            let (yy, cb, cr) = (probe(&r0, x), probe(&r1, x) - 128, probe(&r2, x) - 128);
-            let (r, g, bl) = if self.adobe_rgb {
-                (yy.clamp(0, 255) as u32, (cb + 128).clamp(0, 255) as u32, (cr + 128).clamp(0, 255) as u32)
-            } else {
-                let r = u32::from(runden_u8(yy as f32 + 1.402 * cr as f32));
-                let g = u32::from(runden_u8(yy as f32 - 0.344_136 * cb as f32 - 0.714_136 * cr as f32));
-                let bl = u32::from(runden_u8(yy as f32 + 1.772 * cb as f32));
-                (r, g, bl)
-            };
-            *c = if let Some(r3) = &r3 {
-                let k = probe(r3, x).clamp(0, 255) as u32;
-                // CMYK: gespeichert ist 255−C usw.; YCCK: Umwandlung ergibt C, M, Y
-                let (r, g, bl) = if self.adobe_rgb { (r, g, bl) } else { (255 - r, 255 - g, 255 - bl) };
-                argb(255, (r * k + 127) / 255, (g * k + 127) / 255, (bl * k + 127) / 255)
-            } else {
-                argb(255, r, g, bl)
-            };
+        let farbig = z0.iter().zip(zeile(1)).zip(zeile(2)).map(|((&yy, &cb), &cr)| {
+            if self.adobe_rgb {
+                return (u32::from(yy), u32::from(cb), u32::from(cr));
+            }
+            let (yy, cb, cr) = (f32::from(yy), f32::from(cb) - 128.0, f32::from(cr) - 128.0);
+            let r = u32::from(runden_u8(yy + 1.402 * cr));
+            let g = u32::from(runden_u8(yy - 0.344_136 * cb - 0.714_136 * cr));
+            let bl = u32::from(runden_u8(yy + 1.772 * cb));
+            (r, g, bl)
+        });
+        if !self.mit_k {
+            aus.iter_mut().zip(farbig).for_each(|(c, (r, g, bl))| *c = argb(255, r, g, bl));
+            return;
+        }
+        for ((c, (r, g, bl)), &k) in aus.iter_mut().zip(farbig).zip(zeile(3)) {
+            let k = u32::from(k);
+            // CMYK: gespeichert ist 255−C usw.; YCCK: Umwandlung ergibt C, M, Y
+            let (r, g, bl) = if self.adobe_rgb { (r, g, bl) } else { (255 - r, 255 - g, 255 - bl) };
+            *c = argb(255, (r * k + 127) / 255, (g * k + 127) / 255, (bl * k + 127) / 255);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Die IDCT nach der Formel, alle n³ Produkte
+    fn nach_formel(k: &[i32; 64], n: usize) -> Vec<f64> {
+        let c = |u: usize| if u == 0 { 0.5f64.sqrt() } else { 1.0 };
+        let cos = |x: usize, u: usize| ((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI / (2 * n) as f64).cos();
+        let punkt = |x: usize, y: usize| -> f64 {
+            let teil = |v: usize| (0..n).map(|u| c(u) * f64::from(k[v * 8 + u]) * cos(x, u)).sum::<f64>();
+            (0..n).map(|v| c(v) * teil(v) * cos(y, v)).sum::<f64>() / 4.0
+        };
+        (0..n * n).map(|i| (punkt(i % n, i / n) + 128.0).clamp(0.0, 255.0)).collect()
+    }
+
+    /// K352: Die kurze Rechnung ergibt dasselbe Bild, bei jeder Grösse und
+    /// gleich, wie viele Frequenzen ein Block hat.
+    #[test]
+    fn idct_wie_nach_formel() {
+        let mut z = 1u32;
+        let mut zufall = |n: u32| {
+            z = z.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (z >> 8) % n
+        };
+        for runde in 0..4000 {
+            let mut k = [0i32; 64];
+            k[0] = zufall(2000) as i32 - 1000;
+            for _ in 0..[0, 1, 3, 8, 40][runde % 5] {
+                k[zufall(if runde % 2 == 0 { 64 } else { 12 }) as usize] = zufall(400) as i32 - 200;
+            }
+            for n in [1, 2, 4, 8] {
+                let mut aus = [0u8; 64];
+                idct_n(&k, n, &mut aus);
+                for (i, (&a, s)) in aus.iter().zip(nach_formel(&k, n)).enumerate() {
+                    // genau auf der Mitte darf es auf beide Seiten runden
+                    assert!((f64::from(a) - s).abs() < 0.501, "Runde {runde}, n {n}, Punkt {i}: {a} statt {s}");
+                }
+            }
         }
     }
 }

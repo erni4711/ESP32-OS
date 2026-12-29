@@ -385,6 +385,13 @@ fn klingelt_text() -> String {
     if tage == 0 { s + kern::sprache::t(", once", ", einmal") } else { s }
 }
 
+/// Hat der Wecker die Uhrzeit von eben gesehen? (Tests: Am ausgelasteten PC
+/// dauerte das länger als die 1,5 s, die sie warteten.)
+#[cfg(not(target_os = "espidf"))]
+pub fn test_geprueft() -> bool {
+    lokal_jetzt().is_some_and(|l| l.div_euclid(60) as u32 == GEPRUEFT.load(Relaxed))
+}
+
 /// Wecker prüfen (Taskleiste, alle 0,5 s): Weckzeit erreicht → klingeln,
 /// die Uhr starten, wenn sie nicht läuft.
 pub fn wecker_pruefen() {
@@ -1115,6 +1122,7 @@ pub(crate) fn gesucht(q: &str) {
 }
 
 /// Programm „uhr“.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn programm() {
     sys::maske(0x27);
     let mut z = Zustand { reiter: 0, timer: Timer::default(), stoppuhr: Stoppuhr::default(), klingeln_seit: None, letzter_ton: 0, gezeichnet: String::new(), ring: 0, weniger: false, rad: (0, 0) };

@@ -315,6 +315,8 @@ pub struct Heap {
     klassen: UnsafeCell<[*mut Frei; KLASSEN]>,
     /// Ein Bit je Klasse: 0 = sie ist sicher leer.
     gefuellt: UnsafeCell<[u32; KLASSEN.div_ceil(32)]>,
+    /// So viele Blöcke liegen in den Klassen.
+    kleine: UnsafeCell<usize>,
     belegt: AtomicUsize,
     spitze: AtomicUsize,
     #[cfg(feature = "hati-memory-stats")]
@@ -402,6 +404,7 @@ impl Heap {
                 frei: UnsafeCell::new(erster),
                 klassen: UnsafeCell::new([ptr::null_mut(); KLASSEN]),
                 gefuellt: UnsafeCell::new([0; KLASSEN.div_ceil(32)]),
+                kleine: UnsafeCell::new(0),
                 belegt: AtomicUsize::new(0),
                 spitze: AtomicUsize::new(0),
                 #[cfg(feature = "hati-memory-stats")]
@@ -505,6 +508,7 @@ impl Heap {
                 let mut blk = *liste;
                 if !blk.is_null() {
                     *liste = (*blk).next;
+                    *self.kleine.get() -= 1;
                 } else {
                     blk = self.klasse_suchen(s + MIN_BLOCK);
                 }
@@ -575,6 +579,8 @@ impl Heap {
             if !blk.is_null() {
                 // SAFETY: Blöcke der Klassen liegen frei in der Arena.
                 klassen[i] = unsafe { (*blk).next };
+                // SAFETY: unter Sperre.
+                unsafe { *self.kleine.get() -= 1 };
                 return blk;
             }
             gefuellt[i / 32] &= !(1 << (i % 32));
@@ -596,6 +602,7 @@ impl Heap {
             (*neu).next = *liste;
             *liste = neu;
             (*self.gefuellt.get())[i / 32] |= 1 << (i % 32);
+            *self.kleine.get() += 1;
         }
     }
 
@@ -801,20 +808,110 @@ impl Heap {
     /// # Safety
     /// Nur unter Sperre.
     unsafe fn zusammenfuehren(&self) -> bool {
-        let mut gab = false;
         // SAFETY: laut Vertrag unter Sperre; alle Knoten in der Arena.
         unsafe {
+            let n = *self.kleine.get();
+            // Einzeln kostet ein Block am Board rund 25 µs, der Gang durch
+            // die ganze Arena rund 12 ms je MB
+            if n > self.groesse() / 2048 && self.neu_aufbauen() {
+                return true;
+            }
+            self.einzeln_einfuegen();
+            n > 0
+        }
+    }
+
+    /// Jeden kleinen freien Block für sich in den Baum.
+    ///
+    /// # Safety
+    /// Nur unter Sperre.
+    unsafe fn einzeln_einfuegen(&self) {
+        // SAFETY: laut Vertrag unter Sperre; alle Knoten in der Arena.
+        unsafe {
+            *self.kleine.get() = 0;
             for i in 0..KLASSEN {
                 let mut x = core::mem::replace(&mut (*self.klassen.get())[i], ptr::null_mut());
                 while !x.is_null() {
                     let n = (*x).next;
                     self.gross_einfuegen(x as usize, (*x).groesse);
-                    gab = true;
                     x = n;
                 }
             }
         }
-        gab
+    }
+
+    /// Grösse und Zustand (belegt?) des Blocks, dessen Kopf bei `b` liegt;
+    /// None: Dort steht kein Kopf.
+    ///
+    /// # Safety
+    /// `b` liegt in der Arena, nur unter Sperre.
+    unsafe fn block(&self, b: usize) -> Option<(usize, bool)> {
+        // SAFETY: laut Vertrag.
+        let k = unsafe { *(b as *const usize) };
+        let (s, belegt) = (k & !KENNUNG, k & KENNUNG == BELEGT);
+        ((belegt || k & KENNUNG == 0) && s >= MIN_BLOCK && s <= self.ende() - W - b).then_some((s, belegt))
+    }
+
+    /// Den Baum aus der Arena neu aufbauen, Block für Block von unten: Was
+    /// nebeneinander frei ist, wird ein Knoten. (K353: Nach einem
+    /// Seitenwechsel im Browser lagen 40 000 kleine freie Blöcke da. Einzeln
+    /// eingefügt dauerte das am Board über 1 s, und das vor dem nächsten
+    /// Bild.) false: Ein Kopf ist überschrieben, nichts verändert.
+    ///
+    /// # Safety
+    /// Nur unter Sperre.
+    unsafe fn neu_aufbauen(&self) -> bool {
+        let ende = self.ende() - W;
+        // SAFETY: Köpfe und Knoten liegen in der Arena; der erste Gang prüft
+        // jeden Kopf, bevor der zweite etwas schreibt.
+        unsafe {
+            let mut b = self.arena_start;
+            while b < ende {
+                let Some((s, _)) = self.block(b) else { return false };
+                b += s;
+            }
+            // Die Knoten kommen nach Adresse geordnet, also immer rechts
+            // unten dazu. Solange einer dort noch wachsen kann, steht in
+            // `max` sein Elternknoten.
+            let mut unten: *mut Knoten = ptr::null_mut();
+            let fertig = |k: *mut Knoten| {
+                let eltern = (*k).max as *mut Knoten;
+                neu_rechnen(k);
+                eltern
+            };
+            b = self.arena_start;
+            while b < ende {
+                let Some((mut s, belegt)) = self.block(b) else { break };
+                if !belegt {
+                    while b + s < ende {
+                        let Some((dazu, false)) = self.block(b + s) else { break };
+                        s += dazu;
+                    }
+                    let k = b as *mut Knoten;
+                    let mut darunter = ptr::null_mut();
+                    while !unten.is_null() && prio(unten) <= prio(k) {
+                        darunter = unten;
+                        unten = fertig(unten);
+                    }
+                    k.write(Knoten { groesse: s, links: darunter, rechts: ptr::null_mut(), max: unten as usize });
+                    if !unten.is_null() {
+                        (*unten).rechts = k;
+                    }
+                    unten = k;
+                }
+                b += s;
+            }
+            let mut wurzel = ptr::null_mut();
+            while !unten.is_null() {
+                wurzel = unten;
+                unten = fertig(unten);
+            }
+            *self.frei.get() = wurzel;
+            *self.klassen.get() = [ptr::null_mut(); KLASSEN];
+            *self.gefuellt.get() = [0; KLASSEN.div_ceil(32)];
+            *self.kleine.get() = 0;
+        }
+        true
     }
 
     /// Kopf des belegten Blocks hinter `p`: (Blockanfang, Grösse), oder
@@ -1197,11 +1294,137 @@ impl Heap {
         // (Kopf und Ausgleich: grosse Blöcke will Funktion 68.12 auf 16)
         g.saturating_sub(16)
     }
+
+    /// Passt eine Belegung von `n` Byte am Stück? Wie
+    /// [`Heap::groesster_freier_block`]` >= n`, aber die kleinen Blöcke
+    /// verschmelzen dafür nur, wenn es ohne sie nicht reicht. (Der Browser
+    /// fragt vor jedem Bild.)
+    pub fn passt_am_stueck(&self, n: usize) -> bool {
+        if !self.sperren() {
+            return false;
+        }
+        // SAFETY: unter Sperre.
+        let passt = unsafe {
+            let reicht = || max_von(*self.frei.get()).max(self.am_ende() + self.zuwachs()).saturating_sub(16) >= n;
+            reicht() || (self.zusammenfuehren() && reicht())
+        };
+        self.entsperren();
+        passt
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Freie Blöcke im Baum (Abstand zum Anfang der Arena, Grösse), der
+    /// Reihe nach; prüft dabei die Ordnung und jedes `max`.
+    fn baum(h: &Heap) -> Vec<(usize, usize)> {
+        unsafe fn gang(k: *mut Knoten, von: usize, aus: &mut Vec<(usize, usize)>) -> usize {
+            if k.is_null() {
+                return 0;
+            }
+            unsafe {
+                let (l, r) = ((*k).links, (*k).rechts);
+                assert!((l.is_null() || prio(l) <= prio(k)) && (r.is_null() || prio(r) <= prio(k)), "Priorität");
+                let ml = gang(l, von, aus);
+                aus.push((k as usize - von, (*k).groesse));
+                let max = ml.max((*k).groesse).max(gang(r, von, aus));
+                assert_eq!((*k).max, max, "max");
+                max
+            }
+        }
+        let mut aus = Vec::new();
+        unsafe { gang(*h.frei.get(), h.arena_start, &mut aus) };
+        assert!(aus.windows(2).all(|p| p[0].0 + p[0].1 < p[1].0), "geordnet und verschmolzen");
+        aus
+    }
+
+    /// K353: Der Baum in einem Zug aus der Arena ist derselbe, wie wenn jeder
+    /// kleine Block einzeln dazukommt.
+    #[test]
+    fn neu_aufbauen_wie_einzeln() {
+        let (_a, a) = bereich(1 << 20);
+        let (_b, b) = bereich(1 << 20);
+        let (a, b) = unsafe { (&*a, &*b) };
+        // (gleich weit bis zur nächsten durch 64 teilbaren Adresse)
+        let rand = |h: &Heap| h.arena_start % 64;
+        let mut z = 7u32;
+        let mut zufall = |n: u32| {
+            z = z.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (z >> 8) % n
+        };
+        let mut da: Vec<(*mut u8, *mut u8)> = Vec::new();
+        for runde in 0..60 {
+            for _ in 0..zufall(4000) {
+                if zufall(5) < 3 {
+                    let n = if zufall(40) == 0 { zufall(20_000) } else { zufall(300) } as usize;
+                    let al = if rand(a) == rand(b) && zufall(30) == 0 { 64 } else { 1 };
+                    let (p, q) = (a.alloc(n, al), b.alloc(n, al));
+                    assert_eq!(p.is_null(), q.is_null());
+                    if !p.is_null() {
+                        da.push((p, q));
+                    }
+                } else if !da.is_empty() {
+                    let (p, q) = da.swap_remove(zufall(da.len() as u32) as usize);
+                    assert!(unsafe { a.free(p) && b.free(q) });
+                }
+            }
+            let klein = unsafe { *a.kleine.get() };
+            let gezaehlt: usize = unsafe { (*a.klassen.get()).iter() }
+                .map(|&k| core::iter::successors(core::ptr::NonNull::new(k), |k| unsafe { core::ptr::NonNull::new((*k.as_ptr()).next) }).count())
+                .sum();
+            assert_eq!(klein, gezaehlt, "Zähler der kleinen Blöcke");
+            unsafe {
+                assert!(a.neu_aufbauen());
+                b.einzeln_einfuegen();
+                assert_eq!((*a.kleine.get(), *b.kleine.get()), (0, 0));
+            }
+            assert_eq!(baum(a), baum(b), "Runde {runde}");
+        }
+        for (p, q) in da {
+            assert!(unsafe { a.free(p) && b.free(q) });
+        }
+        assert!(unsafe { a.neu_aufbauen() });
+        assert_eq!((baum(a).len(), a.belegt()), (1, 0));
+    }
+
+    /// Ein überschriebener Kopf: Nichts verändern, der langsame Weg bleibt.
+    #[test]
+    fn neu_aufbauen_laesst_kaputtes_stehen() {
+        let (_v, h) = bereich(1 << 16);
+        let h = unsafe { &*h };
+        let p: Vec<_> = (0..100).map(|_| h.alloc(40, 1)).collect();
+        for p in p.iter().step_by(2) {
+            assert!(unsafe { h.free(*p) });
+        }
+        let kopf = (p[51] as usize - W) as *mut usize;
+        let gut = unsafe { kopf.replace(0x4141_4141) };
+        let vorher = baum(h);
+        assert!(!unsafe { h.neu_aufbauen() });
+        assert_eq!((baum(h), unsafe { *h.kleine.get() }), (vorher, 50));
+        unsafe { kopf.write(gut) };
+        assert!(unsafe { h.neu_aufbauen() });
+        assert_eq!(baum(h).len(), 51);
+    }
+
+    /// Die Frage nach einem kleinen Stück räumt nicht auf, die nach einem
+    /// grossen erst, wenn es nötig ist.
+    #[test]
+    fn passt_am_stueck_ohne_aufraeumen() {
+        let (_v, h) = bereich(1 << 20);
+        let h = unsafe { &*h };
+        let p: Vec<_> = (0..9000).map(|_| h.alloc(80, 1)).collect();
+        for p in p {
+            assert!(unsafe { h.free(p) });
+        }
+        let kleine = || unsafe { *h.kleine.get() };
+        assert_eq!(kleine(), 9000);
+        assert!(h.passt_am_stueck(1000) && kleine() == 9000);
+        assert!(h.passt_am_stueck(900 << 10) && kleine() == 0);
+        let g = h.groesster_freier_block();
+        assert!(h.passt_am_stueck(g) && !h.passt_am_stueck(g + 1));
+    }
 
     /// Tests, die die globalen Zähler (`zaehler`) messen, nacheinander –
     /// sonst zählt der eine die Schritte des anderen mit.

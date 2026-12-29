@@ -1134,6 +1134,7 @@ fn zeichnen(s: &Spiel, tisch: &mut Tisch, formen: &Formen, hinweis: bool, beste:
 }
 
 /// Programm „solitaer“.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn programm() {
     sys::fenster_voraus(&fenster);
     let mut beste = konfig::bestzeit_solitaer();

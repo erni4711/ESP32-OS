@@ -41,6 +41,17 @@ fn titel() -> String {
     sys::fenster_liste().into_iter().find(|f| f.titel == "Files").map(|_| format!("Files - {}", desktop::dateimanager::pfad_zuletzt())).unwrap_or_default()
 }
 
+/// Das volle Bild, und ob das Teilbild davor schon alles enthält. Zeichnete
+/// ein Programm dazwischen, bleibt das für das nächste Teilbild gemerkt
+/// (`sys::foto` vergisst es: Unter Last fehlte es dann im Vergleich).
+fn vollbild() -> (Vec<u32>, bool) {
+    kern::fenster::mit_welt(|w| {
+        let mut p = kern::grafik::Puffer::fuer_display(w.w as usize, w.h as usize, 0);
+        w.komponieren(&mut p);
+        (p.px.iter().map(|&c| kern::grafik::von565(c)).collect(), w.alles_gezeigt())
+    })
+}
+
 /// Bild, sobald es sich 150 ms nicht mehr ändert; das Teilbild aus den
 /// Dirty-Rects muss dem Vollbild gleichen.
 fn ruhiges_bild(s: &mut kern::sys::Schirm) -> Vec<u32> {
@@ -50,8 +61,8 @@ fn ruhiges_bild(s: &mut kern::sys::Schirm) -> Vec<u32> {
     loop {
         std::thread::sleep(Duration::from_millis(15));
         let i = s.aktualisieren().expect("Bildpuffer");
-        let (_, _, px) = sys::foto();
-        if let Some(i) = i {
+        let (px, gezeigt) = vollbild();
+        if let Some(i) = i.filter(|_| gezeigt) {
             let teil: Vec<u32> = s.puffer[i].px.iter().map(|&c| kern::grafik::von565(c)).collect();
             assert!(teil == px, "Teilbild (Dirty-Rects) weicht vom Vollbild ab");
         }

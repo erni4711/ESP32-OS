@@ -1,0 +1,39 @@
+Browser und Startmenü am Waveshare mit der ausgelieferten Version (29.12.2026)
+
+Der PC bedient das Gerät über die Fernbedienung wie ein Mensch mit dem Finger; der Programmcode ist
+Byte für Byte der ausgelieferte. Offen sind daneben Dateien, Kalender und Uhr bzw. Dateien und Uhr.
+
+Vorher (28.12.): Browser schliessen, gleich danach das Startmenü öffnen
+  Runde  Browser startet mit  Browser zu Ende nach  Startmenü steht nach
+      1              5120 KB               3693 ms               2270 ms
+      2              5376 KB               3938 ms               2240 ms
+      3              5376 KB               3449 ms               1824 ms
+      4              5376 KB               3344 ms               1766 ms
+      5              6400 KB               7535 ms               7655 ms
+      6              5376 KB               3374 ms               1897 ms
+      7              5376 KB               2741 ms                412 ms
+      8              5376 KB               3366 ms               1755 ms
+
+Nachher
+  Runde  Browser startet mit  Browser zu Ende nach  Startmenü steht nach
+      1              5888 KB                 57 ms               1033 ms
+      2              5376 KB                283 ms               1021 ms
+      3              5376 KB                342 ms                753 ms
+      4              5376 KB                 28 ms               1107 ms
+      5              5376 KB                273 ms               1194 ms
+      6              5376 KB                 11 ms                685 ms
+      7              5120 KB                119 ms                886 ms
+      8              5376 KB                316 ms                685 ms
+
+Zehnmal frisch eingeschaltet, Dateien und Uhr geöffnet, dann der Browser aus dem Startmenü
+  Start  Browser startet mit  Startmenü davor
+      1              6400 KB  648, 447 ms
+      2              6400 KB  615, 418 ms
+      3              6400 KB  527, 448 ms
+      4              6400 KB  596, 452 ms
+      5              6400 KB  633, 440 ms
+      6              6400 KB  556, 508 ms
+      7              6144 KB  482 ms
+      8              6400 KB  636, 465 ms
+      9              6400 KB  621, 446 ms
+     10              5888 KB  449 ms

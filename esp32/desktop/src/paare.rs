@@ -425,6 +425,7 @@ fn neue_symbole() -> bool {
 }
 
 /// Programm „paare“.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn programm() {
     let mut bester = konfig::bestwert_paare();
     let saat = SAAT.swap(0, core::sync::atomic::Ordering::Relaxed);

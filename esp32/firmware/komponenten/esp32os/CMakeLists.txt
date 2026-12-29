@@ -14,6 +14,10 @@ target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_clk_tree_src_ge
                       "-Wl,--wrap=heap_caps_get_largest_free_block" "-Wl,--wrap=heap_caps_aligned_alloc_default" "-Wl,--wrap=pthread_internal_local_storage_destructor_callback" "-Wl,--wrap=_reclaim_reent" "-Wl,--wrap=esp_tls_conn_new_sync"
                       "-Wl,--wrap=mbedtls_mpi_mul_mpi" "-Wl,--wrap=mbedtls_ecp_muladd_restartable")
 
+# Anschlussnummern für TCP: siehe tcp_nummern.h
+idf_component_get_property(lwip lwip COMPONENT_LIB)
+target_compile_options(${lwip} PRIVATE "SHELL:-include \"${COMPONENT_DIR}/tcp_nummern.h\"")
+
 # Der Programmbereich ist knapp. ESP-IDF ist als Ganzes auf Tempo übersetzt
 # (Speicher, Cache, DMA, Netz brauchen es); diese Teile laufen nur beim Start,
 # beim Verbindungsaufbau oder selten und werden darum auf Grösse übersetzt.

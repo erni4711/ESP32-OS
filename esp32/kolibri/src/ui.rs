@@ -1245,7 +1245,7 @@ impl Hinten {
 /// Platz für `n` Bildpunkte, wenn das Programm ihn hat (und etwas übrig
 /// behält). Erst fragen: Eine Belegung, die nicht geht, beendet es.
 pub fn punkte(n: usize) -> Option<Vec<u16>> {
-    sys::programm_speicher_groesster_block().is_none_or(|g| g >= 2 * n + 48 * 1024).then(|| vec![0; n])
+    sys::programm_passt_am_stueck(2 * n + 48 * 1024).then(|| vec![0; n])
 }
 
 /// Was unter Bewegtem liegt (Karten und Steine im Flug): gelesen, bevor es

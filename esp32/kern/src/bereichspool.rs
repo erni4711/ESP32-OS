@@ -128,6 +128,10 @@ impl Pool {
     /// das zu Ende, teilte er den Pool.
     fn holen_an(&mut self, n: usize, ort: Ort) -> Option<usize> {
         let n = aufrunden(n.max(1));
+        if let Ort::Um(p) = ort {
+            let i = self.frei.iter().position(|&(a, l)| (a..a + l).contains(&p) && l >= n)?;
+            return Some(self.aus(i, n, true));
+        }
         let ab = if let Ort::Ueber(p) = ort { self.frei.partition_point(|&(a, _)| a <= p) } else { 0 };
         let mut passend = (ab..self.frei.len()).filter(|&i| self.frei[i].1 >= n);
         let i = if let Ort::Unten | Ort::Unter(_) = ort { passend.next().filter(|&i| if let Ort::Unter(p) = ort { self.frei[i].0 < p } else { true })? } else { passend.rev().filter(|&i| ort != Ort::Oben || n >= KRUEMEL || !crate::alloc::abgegeben(self.frei[i].0)).min_by_key(|&i| self.frei[i].1)? };
@@ -200,25 +204,45 @@ struct Gemeinsam {
     gross: Vec<(usize, usize)>,
 }
 
+/// So gross muss eine Lücke sein, damit sich der Umweg lohnt.
+const UMWEG: usize = 256 * 1024;
+
 impl Gemeinsam {
-    /// Ein kleiner Bereich von `n` Byte läge weiter unten als nötig: Blöcke des
-    /// Systems, an deren Stelle er Platz hätte, die obersten zuerst (0: keiner
-    /// mehr).
+    /// Gleich über dem Block des Systems bei `p` ist eine Lücke, kleiner als er
+    /// selbst: Hinauf kommt er dann nur, wenn er zuerst nach unten weicht. Ist
+    /// dort Platz?
     #[cfg_attr(target_os = "espidf", optimize(size))]
-    fn im_weg(&self, n: usize) -> [usize; 4] {
-        let (n, frei) = (aufrunden(n.max(1)), &self.pool.frei);
-        let jetzt = frei.iter().rfind(|f| f.1 >= n).map_or(0, |f| f.0 + f.1 - n);
-        // (samt dem freien Platz davor und danach)
-        let platz = |&(a, l): &(usize, usize)| {
-            let e = a + aufrunden(l);
-            e - a + frei.iter().filter(|f| f.0 + f.1 == a || f.0 == e).map(|f| f.1).sum::<usize>()
-        };
-        let (mut aus, mut bis) = ([0; 4], usize::MAX);
-        for a in &mut aus {
-            bis = self.gross.iter().filter(|b| b.0 > jetzt && b.0 < bis && platz(b) >= n).map(|b| b.0).max().unwrap_or(0);
-            *a = bis;
+    fn umweg(&self, p: usize) -> bool {
+        self.gross.iter().find(|b| b.0 == p).is_some_and(|&(_, n)| {
+            let n = aufrunden(n);
+            self.pool.dahinter(p + n).0 >= UMWEG && self.pool.frei.iter().any(|f| f.0 < p && f.1 >= n)
+        })
+    }
+
+    /// Ein kleiner Bereich von `n` Byte gehört ganz nach oben zu den anderen.
+    /// Der oberste Block des Systems, der da noch liegt (0: Es ist Platz, oder
+    /// er entstünde auch so nicht). Blöcke in `fest` rücken nicht.
+    ///
+    /// Von oben her: Stücke aus Freiem und Blöcken, die rücken können, von
+    /// Bereichen begrenzt; das erste, das lang genug ist, wird oben frei.
+    #[cfg_attr(target_os = "espidf", optimize(size))]
+    fn im_weg(&self, n: usize, fest: &[usize]) -> usize {
+        let n = aufrunden(n.max(1));
+        let (mut ende, mut ab, mut block) = (0, 0, 0);
+        while ende - ab < n {
+            // das nächste Stück darunter
+            let bloecke = self.gross.iter().filter(|b| !fest.contains(&b.0)).map(|&(a, l)| (a, a + aufrunden(l), a));
+            let unter = if ende == 0 { usize::MAX } else { ab };
+            let Some((a, e, b)) = bloecke.chain(self.pool.frei.iter().map(|&(a, l)| (a, a + l, 0))).filter(|s| s.1 <= unter).max() else { return 0 };
+            if e != ab {
+                (ende, block) = (e, 0);
+            }
+            ab = a;
+            if block == 0 {
+                block = b;
+            }
         }
-        aus
+        block
     }
 }
 
@@ -303,6 +327,43 @@ pub fn karte() -> String {
     })
 }
 
+/// Schon im Pool, aber in `alloc` noch nicht mitgezählt. Am PC rechnen Tests
+/// den freien Heap des Systems aus beidem aus; dazwischen schien er um ein
+/// ganzes Bild grösser, und ein anderer Faden belegte zu viel.
+#[cfg(not(target_os = "espidf"))]
+pub(crate) static UNGEZAEHLT: AtomicUsize = AtomicUsize::new(0);
+
+/// Was das System in seinem eigenen Heap belegt, ohne die Blöcke im Pool (für
+/// Tests).
+#[cfg(not(target_os = "espidf"))]
+pub fn system_ausserhalb() -> usize {
+    loop {
+        let im_pool = || (stand().map_or(0, |s| s.2), UNGEZAEHLT.load(Ordering::SeqCst));
+        let vorher = im_pool();
+        let belegt = crate::system_belegt().max(0) as usize;
+        if vorher == im_pool() {
+            return (belegt + vorher.1).saturating_sub(vorher.0);
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// Das oberste freie Stück gleich über einem Block des Systems (für Tests).
+#[cfg(not(target_os = "espidf"))]
+pub(crate) fn test_luecke() -> Option<(usize, usize)> {
+    crate::kern_abschnitt(|| {
+        let g = pool();
+        let g = g.as_ref()?;
+        g.pool.frei.iter().rev().find(|f| g.gross.iter().any(|b| b.0 + aufrunden(b.1) == f.0)).copied()
+    })
+}
+
+/// Das grösste freie Stück (für Tests).
+#[cfg(not(target_os = "espidf"))]
+pub(crate) fn test_groesste_luecke() -> Option<(usize, usize)> {
+    crate::kern_abschnitt(|| pool().as_ref()?.pool.frei.iter().max_by_key(|f| f.1).copied())
+}
+
 /// Wo im Pool ein Block des Systems liegen soll.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Ort {
@@ -317,11 +378,18 @@ pub(crate) enum Ort {
     Ueber(usize),
     /// Wie `Unten`, aber nur unter dieser Adresse.
     Unter(usize),
+    /// Am oberen Ende des freien Stücks, in dem diese Adresse liegt.
+    Um(usize),
+}
+
+/// Wie [`Gemeinsam::umweg`].
+pub(crate) fn umweg(p: usize) -> bool {
+    crate::kern_abschnitt(|| pool().as_ref().is_some_and(|g| g.umweg(p)))
 }
 
 /// Wie [`Gemeinsam::im_weg`].
-pub(crate) fn im_weg(n: usize) -> [usize; 4] {
-    crate::kern_abschnitt(|| pool().as_ref().map_or([0; 4], |g| g.im_weg(n)))
+pub(crate) fn im_weg(n: usize, fest: &[usize]) -> usize {
+    crate::kern_abschnitt(|| pool().as_ref().map_or(0, |g| g.im_weg(n, fest)))
 }
 
 /// Block für das System; null: kein Pool oder kein Platz.
@@ -334,6 +402,8 @@ pub(crate) fn gross_holen(n: usize, ort: Ort) -> *mut u8 {
         let g = g.as_mut().filter(|g| g.gross.len() < MAX_GROSS)?;
         let p = g.pool.holen_an(n, ort)?;
         g.gross.push((p, n));
+        #[cfg(not(target_os = "espidf"))]
+        UNGEZAEHLT.fetch_add(n, Ordering::SeqCst);
         Some(p)
     });
     p.map_or(core::ptr::null_mut(), |p| p as *mut u8)
@@ -449,19 +519,63 @@ mod tests {
             p
         };
         let unten = belegen(&mut g, 2 * MB, Ort::Unten);
-        assert_eq!(g.im_weg(MB), [0; 4], "oben ist frei");
+        assert_eq!(g.im_weg(MB, &[]), 0, "oben ist frei");
         // gleich unter dem Dienst ein Bild, darüber nur ein kleiner Rest
         let rest = g.pool.holen(MB / 2).unwrap();
         let bild = belegen(&mut g, 2 * MB, Ort::Oben);
         g.pool.frei(rest, MB / 2);
-        assert_eq!(g.im_weg(MB), [bild, 0, 0, 0]);
-        assert_eq!(g.im_weg(MB / 2), [0; 4], "der Rest genügt");
-        assert_eq!(g.im_weg(14 * MB), [0; 4], "dafür reicht es auch so nicht");
+        assert_eq!(g.im_weg(MB, &[]), bild);
+        assert_eq!(g.im_weg(MB, &[bild]), 0, "es rückt nicht, darunter ist Platz");
+        assert_eq!(g.im_weg(MB / 2, &[]), 0, "der Rest genügt");
+        assert_eq!(g.im_weg(16 * MB, &[]), 0, "dafür reicht es auch so nicht");
         // Es weicht nach unten, und das Programm liegt beim Dienst
         let neu = belegen(&mut g, 2 * MB, Ort::Unter(bild));
         g.gross.retain(|b| b.0 != bild);
         g.pool.frei(bild, 2 * MB);
-        assert_eq!((neu, g.im_weg(MB), g.pool.holen(MB)), (unten + 2 * MB, [0; 4], Some(dienst - MB)));
+        assert_eq!((neu, g.im_weg(MB, &[]), g.pool.holen(MB)), (unten + 2 * MB, 0, Some(dienst - MB)));
+    }
+
+    /// Die Karte vom Waveshare (28.12., KB), als „Dateien“ aus dem Startmenü
+    /// startete: Zwei Bilder liegen im Weg, das oberste zuerst.
+    #[test]
+    fn mehrere_bilder_im_weg() {
+        const KB: usize = 1024;
+        const A: usize = 0x1000_0000;
+        let mut g = Gemeinsam { pool: Pool::neu(A, 15_804 * KB), gross: Vec::new() };
+        g.pool.frei = [(1170, 195), (4095, 53), (10_651, 81)].map(|(a, l)| (A + a * KB, l * KB)).to_vec();
+        g.gross = [(0, 1170), (1365, 1365), (2730, 1365), (4148, 1823), (5971, 1560), (7531, 1560), (9091, 1560), (13_439, 1800)].map(|(a, l)| (A + a * KB, l * KB)).to_vec();
+        let desktop = A + 13_439 * KB;
+        assert_eq!(g.im_weg(1756 * KB, &[desktop]), A + 9091 * KB);
+        // Das oberste ist hinab: Nun liegt noch das zweite im Weg
+        g.gross.retain(|b| b.0 != A + 9091 * KB && b.0 != A);
+        g.pool.frei = [(0, 1365), (4095, 53), (9091, 1641)].map(|(a, l)| (A + a * KB, l * KB)).to_vec();
+        assert_eq!(g.im_weg(1756 * KB, &[desktop]), A + 7531 * KB);
+        assert_eq!(g.im_weg(1641 * KB, &[desktop]), 0, "dafür reicht es schon");
+        // Rückt es nicht, gilt der Platz darunter
+        assert_eq!(g.im_weg(1756 * KB, &[desktop, A + 7531 * KB]), A + 5971 * KB);
+    }
+
+    /// Über einem Bild ist eine Lücke, kleiner als es selbst: Es kommt über
+    /// einen Umweg hinauf. (Der Browser startete neben drei Programmen mit 8,1
+    /// statt 9,3 MB: 1,8 MB lagen unter einer Lücke von 1,1.)
+    #[test]
+    fn hinauf_ueber_einen_umweg() {
+        const A: usize = 0x1000_0000;
+        let mut g = Gemeinsam { pool: Pool::neu(A, 16 * MB), gross: Vec::new() };
+        let dienst = g.pool.holen(MB).unwrap();
+        let luecke = g.pool.holen(MB).unwrap();
+        let bild = g.pool.holen_an(2 * MB, Ort::Oben).unwrap();
+        g.gross.push((bild, 2 * MB));
+        assert!(!g.umweg(bild), "darüber ist nichts frei");
+        g.pool.frei(luecke, MB);
+        assert!(g.umweg(bild) && g.pool.holen_an(2 * MB, Ort::Ueber(bild)).is_none());
+        let unten = g.pool.holen_an(2 * MB, Ort::Unter(bild)).unwrap();
+        g.pool.frei(bild, 2 * MB);
+        let oben = g.pool.holen_an(2 * MB, Ort::Um(bild)).unwrap();
+        g.pool.frei(unten, 2 * MB);
+        assert_eq!((oben, g.pool.stand()), (dienst - 2 * MB, (13 * MB, 13 * MB)));
+        g.gross[0].0 = oben;
+        assert!(!g.umweg(oben), "jetzt liegt es ganz oben");
     }
 
     #[test]

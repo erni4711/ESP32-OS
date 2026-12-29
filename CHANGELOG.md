@@ -79,6 +79,7 @@ The default style *KolibriOS* keeps its look. Unless noted otherwise, what is ne
 - **Browser, round corners:** round photos, cards and labels have smooth edges, and shadows fade out softly.
 - **Browser, scripts we have no letters for** (Chinese, Arabic ...) show one quiet box per character instead of a tiny number code. The notice above a page goes away with a tap.
 - **Browser, faster answers:** without Wi-Fi it says so at once and loads the page by itself as soon as Wi-Fi is there, and a server that does not answer holds it up for 8 instead of 20 seconds.
+- **Browser, while a page builds:** the close button works at once instead of up to a second late, photos appear about ten times sooner, and swiping right after a page change no longer stalls. If the very first connection fails, the browser tries again by itself.
 - **Programs open faster:** the window is prepared while your finger is still on the icon. In Liquid Glass and Plain.
 - **Room temperature (new):** with an SHT3x sensor on the I²C pins, Weather also shows the temperature and humidity of your room, even without a place or Wi-Fi. Contributed by erni4711; not tried with a real sensor here yet.
 - **Free memory in the taskbar (new):** Settings > Personalise, off at first. Tap it to open the task manager. Not in the style KolibriOS. After an idea by erni4711.

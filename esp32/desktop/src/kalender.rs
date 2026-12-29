@@ -204,6 +204,7 @@ fn fenster() {
 }
 
 /// `verschiebt`: Der nächste Tipp gibt einem Termin seinen neuen Tag.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 fn zeichnen(j: i64, m: u32, termine: &[Termin], verschiebt: bool) {
     let f = ui::farben();
     sys::neuzeichnen(1);
@@ -296,6 +297,7 @@ fn zeichnen(j: i64, m: u32, termine: &[Termin], verschiebt: bool) {
     }
     blaettern::anmelden(blatt(j, m), true, true, None);
     sys::neuzeichnen(2);
+    blaettern::vorbereiten();
     TAG_OFFEN.store(0, Relaxed);
     ANGEZEIGT.store((j * 12 + i64::from(m) - 1) as u32, Relaxed);
     sys::debug_text(&format!("Kalender: {titel}"));
@@ -321,6 +323,7 @@ impl Tag {
     }
 }
 
+#[cfg_attr(target_os = "espidf", optimize(size))]
 fn zeichnen_tag(j: i64, m: u32, tag: &Tag, termine: &[Termin]) {
     let f = ui::farben();
     let (iw, ih) = innen();
@@ -486,6 +489,7 @@ fn termin_speichern(alt: Option<&Termin>, neu: Termin, tag: &mut Tag, entwurf: &
 }
 
 /// Programm „kalender“.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn programm() {
     // Ereignisse: Neuzeichnen, Tasten, Knöpfe, Maus (Wischen = Scrollen)
     sys::maske(0x27);
@@ -645,7 +649,9 @@ pub fn programm() {
                     if !fertig && wisch.abs() >= 5 {
                         fertig = true;
                         n = wisch.signum();
-                        sys::uebergang(-24 * n);
+                        if !blaettern::gewischt(n) {
+                            sys::uebergang(-24 * n);
+                        }
                     }
                 }
                 match tag.as_mut() {

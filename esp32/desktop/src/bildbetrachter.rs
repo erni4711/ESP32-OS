@@ -43,8 +43,7 @@ pub const MAX_PIXEL: u64 = 2_100_000;
 fn passt_in_speicher(w: u32, h: u32, datei: u64) -> bool {
     let bild = u64::from(w) * u64::from(h) * 4;
     let gesamt = kern::sys::programm_speicher_frei().is_none_or(|f| f as u64 >= datei + 2 * bild + 1024 * 1024);
-    let am_stueck =
-        kern::sys::programm_speicher_groesster_block().is_none_or(|g| g as u64 >= bild.max(datei) + 64 * 1024);
+    let am_stueck = kern::sys::programm_passt_am_stueck(bild.max(datei) + 64 * 1024);
     gesamt && am_stueck
 }
 const MAX_DATEI: u64 = 16 << 20;

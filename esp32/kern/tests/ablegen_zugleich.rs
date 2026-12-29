@@ -3,7 +3,7 @@
 //! Ein zweiter, dem auch Speicher fehlt, findet noch etwas (sonst endet sein
 //! Programm mit „Speicher voll“), und ein Fenster, das gerade aktiv oder
 //! inaktiv wird, bekommt seinen Rahmen.
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use kern::grafik::{TEST_SYSTEM_FREI, TEST_SYSTEM_GESAMT};
 use kern::mass::{self, Mass};
 use kern::{KernAlloc, Plattform, ProgrammEintrag, ablegen, bereichspool as pool, fenster, sys};
@@ -174,6 +174,29 @@ fn nichts_geht_verloren() {
         leer += da.iter().filter(|&&da| !da).count();
     }
     assert_eq!(leer, 0, "fand nichts, obwohl etwas da war");
+
+    // Liest derweil jemand ohne Pause den Bildschirm mit (Fernbedienung), kommt
+    // der Kern trotzdem dazwischen (Waveshare 28.12.: Das Startmenü endete
+    // neben dem Browser mit „Speicher voll“)
+    let ende = AtomicBool::new(false);
+    let leer = std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut ganz = kern::grafik::Puffer::fuer_display(640, 360, 0);
+            while !ende.load(Relaxed) {
+                if sys::mitlesen(&mut ganz, 0, None).is_none() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        let leer = (0..10).filter(|_| {
+            p.iter().for_each(|&p| frisch(p));
+            !ablegen::platz_schaffen_test(KB)
+        });
+        let leer = leer.count();
+        ende.store(true, Relaxed);
+        leer
+    });
+    assert_eq!(leer, 0, "kam neben dem Mitlesen nicht dazwischen");
 
     // Das Programm zeichnet seinen Rahmen selbst, weil es aktiv wurde
     rahmen_dazwischen("sein Programm zeichnet ihn", p[0], || {

@@ -166,6 +166,35 @@ fn knoepfe(d: &mut Geraet, f: &Fall<'_>) {
     }
 }
 
+/// Ein schneller Wisch, kaum dass der Finger aufliegt (Waveshare 28.12.): Zur
+/// Seite hängt der Monat sofort an ihm, nach oben und unten wandert er gleich
+/// los, statt auf das neue Bild zu warten.
+fn schnell(d: &mut Geraet, f: &Fall<'_>) {
+    use std::sync::atomic::Ordering::SeqCst;
+    for ((dx, dy), was) in [((-90, 0), "schnell"), ((90, 0), "schnell_zurueck"), ((0, -90), "hoch"), ((0, 90), "runter")] {
+        let seit = Instant::now();
+        while !blaettern::gesucht() {
+            assert!(seit.elapsed() < Duration::from_secs(20), "{} {was}: Niemand bereitet die Seite vor", f.name);
+            d.bild(None);
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let (start, vorher) = ((f.stand)(), blaettern::GEBLAETTERT.load(SeqCst));
+        d.bild(Some(f.p));
+        d.bild(Some((f.p.0 + dx / 3, f.p.1 + dy / 3)));
+        assert_eq!(blaettern::lage().is_some(), dx != 0, "{} {was}: beim zweiten Bild", f.name);
+        d.bild(Some((f.p.0 + dx, f.p.1 + dy)));
+        let seit = Instant::now();
+        while blaettern::lage().is_none() {
+            assert!(seit.elapsed() < Duration::from_secs(5), "{} {was}: nichts wandert", f.name);
+            d.bild(Some((f.p.0 + dx, f.p.1 + dy)));
+        }
+        loslassen(d, f, was);
+        assert_eq!(blaettern::GEBLAETTERT.load(SeqCst), vorher + 1, "{} {was}: nicht genau einmal geblättert", f.name);
+        assert_ne!((f.stand)(), start, "{} {was}", f.name);
+        wie_frisch(d, f, was);
+    }
+}
+
 /// Bei `p` eine Ebene tiefer, dann vom linken Rand zurück: erst nur
 /// angezogen, dann ganz.
 fn vom_rand(d: &mut Geraet, name: &str, p: (i32, i32)) {
@@ -210,6 +239,7 @@ fn am_finger() {
     let monat = || format!("{:?}", desktop::kalender::monat_zuletzt());
     let f = Fall { name: "kalender", p: (420, 180), stand: &monat };
     blaettern_am_finger(&mut d, &f);
+    schnell(&mut d, &f);
     // Ein Tag, und vom Rand zurück zum Monat
     vom_rand(&mut d, "kalender_tag", (420, 180));
     d.beenden(pid);

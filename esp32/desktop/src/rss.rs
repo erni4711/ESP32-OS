@@ -893,6 +893,7 @@ fn feed_menue(z: &mut Zustand, id: u32) {
 }
 
 /// Programm „rss“.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn programm() {
     let feeds = feeds_lesen(crate::konfig::rss().as_deref());
     let mut z = Zustand { geladen: vec![None; feeds.len()], feeds, ..Default::default() };

@@ -1255,6 +1255,7 @@ fn taste(z: &mut Zustand, code: u32) -> bool {
 }
 
 /// Programm „notizen“.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn programm() {
     let arg = kern::argumente();
     let arg = arg.trim();

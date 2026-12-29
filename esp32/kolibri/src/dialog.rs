@@ -153,6 +153,19 @@ pub fn datei_waehlen(endungen: &'static [&'static str], lage: (u32, u32)) -> Opt
     dialog(Modus::Oeffnen, start, "", (420, 300), lage, if kern::thema::oldschool() { &[] } else { endungen })
 }
 
+/// Wartet, bis der Faden eines Dialogs sein Ergebnis hinlegt. So lange
+/// braucht das Programm nichts von seinem freien Speicher.
+fn abwarten<T>(ergebnis: &Mutex<Option<T>>) -> T {
+    sys::speicher_loslassen(|| {
+        loop {
+            if let Some(r) = ergebnis.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                return r;
+            }
+            sys::warten(2);
+        }
+    })
+}
+
 #[cfg_attr(target_os = "espidf", optimize(size))]
 fn dialog(modus: Modus, start: &str, name: &str, groesse: (u32, u32), lage: (u32, u32), endungen: &'static [&'static str]) -> Option<String> {
     let ergebnis: Arc<Mutex<Option<Option<String>>>> = Arc::new(Mutex::new(None));
@@ -170,12 +183,7 @@ fn dialog(modus: Modus, start: &str, name: &str, groesse: (u32, u32), lage: (u32
     if tid < 0 {
         return None;
     }
-    loop {
-        if let Some(r) = ergebnis.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            return r;
-        }
-        sys::warten(2);
-    }
+    abwarten(&ergebnis)
 }
 
 /// Farben eines Eingabefelds nach dem Design von jetzt (es kann wechseln,
@@ -597,12 +605,7 @@ pub fn kontextmenue_solange(x: i32, y: i32, eintraege: &[&str], da: impl Fn() ->
     if sys::faden(48, Box::new(move || *e2.lock().unwrap_or_else(|e| e.into_inner()) = Some(km_lauf(x, y, &namen, &da)))) < 0 {
         return None;
     }
-    loop {
-        if let Some(r) = ergebnis.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            return r;
-        }
-        sys::warten(2);
-    }
+    abwarten(&ergebnis)
 }
 
 fn km_lauf(x: i32, y: i32, namen: &[String], gilt: &dyn Fn() -> bool) -> Option<usize> {
@@ -760,12 +763,7 @@ pub fn farb_dialog(lage: (u32, u32)) -> Option<u32> {
     if sys::faden(64, Box::new(lauf)) < 0 {
         return None;
     }
-    loop {
-        if let Some(r) = ergebnis.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            return r;
-        }
-        sys::warten(2);
-    }
+    abwarten(&ergebnis)
 }
 
 fn farb_lauf(lage: (u32, u32)) -> Option<u32> {

@@ -27,13 +27,16 @@ fn kreuz_schliesst_die_einrichtung_ab() {
     assert!(desktop::konfig::einrichtung_noetig(), "frisches System braucht die Einrichtung");
     let pid = kern::starte_name("ersteinrichtung").unwrap();
     bis(|| sys::fenster_liste().iter().any(|f| f.titel == "Welcome to ESP32-OS"), "Assistent erscheint");
-    // Kreuz (Systemknopf 1) des Assistenten
-    let (x, y) = kern::fenster::mit_welt(|w| {
-        let s = *w.stapel.iter().rev().find(|&&s| w.slots[s].as_ref().is_some_and(|z| z.pid == pid)).expect("Fenster");
-        let f = w.slots[s].as_ref().and_then(|z| z.fenster.as_ref()).expect("Fenster");
-        let k = f.knoepfe.iter().find(|k| k.system && k.id == 1).expect("Kreuz");
-        (f.x + k.x + k.w / 2, f.y + k.y + k.h / 2)
-    });
+    // Kreuz (Systemknopf 1) des Assistenten; es entsteht erst, wenn er zeichnet
+    let kreuz = || {
+        kern::fenster::mit_welt(|w| {
+            let f = w.slots.iter().flatten().find(|z| z.pid == pid)?.fenster.as_ref()?;
+            let k = f.knoepfe.iter().find(|k| k.system && k.id == 1)?;
+            Some((f.x + k.x + k.w / 2, f.y + k.y + k.h / 2))
+        })
+    };
+    bis(|| kreuz().is_some(), "Kreuz");
+    let (x, y) = kreuz().unwrap();
     sys::eingabe::maus(x, y, 1);
     std::thread::sleep(Duration::from_millis(40));
     sys::eingabe::maus(x, y, 0);

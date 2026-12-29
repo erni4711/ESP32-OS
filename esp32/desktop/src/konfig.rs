@@ -358,6 +358,7 @@ pub fn schreiber_neu() {
 
 /// Alles Wartende jetzt schreiben (vor einem Neustart, vor einer Sicherung).
 pub fn sichern() -> bool {
+    kern::nachher::fertig();
     kern::kern_abschnitt(|| {
         let _g = SCHREIBT.lock().unwrap_or_else(|e| e.into_inner());
         let v = WARTEND.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1339,7 +1340,7 @@ pub fn hintergrund_jpeg() -> Option<Vec<u8>> {
 /// arbeiten kann, sonst im System-Heap. So reserviert der Schreibtisch nicht
 /// dauernd ein MB für den Augenblick, in dem er sein Bild liest.
 fn datei_platz(n: usize) -> Option<Vec<u8>> {
-    let eigen = kern::sys::programm_speicher_groesster_block().is_none_or(|b| b >= n + 320 * 1024);
+    let eigen = kern::sys::programm_passt_am_stueck(n + 320 * 1024);
     let anlegen = || {
         let mut d = Vec::new();
         d.try_reserve_exact(n).ok()?;
