@@ -4,9 +4,12 @@ const os = require("node:os");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 
-test("native JPEG selects RGB565 with smaller buffers and preserves legacy output and cleanup", () => {
+test("native RGB565 and compact YUV420 select expected formats and clean up", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "esp32os-jpeg-"));
-  const headers = ["driver/jpeg_decode.h", "esp_heap_caps.h", "freertos/FreeRTOS.h", "freertos/semphr.h"];
+  const headers = [
+    "driver/jpeg_decode.h", "esp_heap_caps.h", "esp_private/esp_cache_private.h",
+    "freertos/FreeRTOS.h", "freertos/semphr.h", "hal/efuse_hal.h",
+  ];
   const executable = path.join(directory, process.platform === "win32" ? "test.exe" : "test");
   try {
     for (const header of headers) {
@@ -20,11 +23,7 @@ test("native JPEG selects RGB565 with smaller buffers and preserves legacy outpu
     ], { stdio: "pipe" });
     execFileSync(executable, { stdio: "pipe" });
   } finally {
-    for (const header of headers) fs.unlinkSync(path.join(directory, header));
-    if (fs.existsSync(executable)) fs.unlinkSync(executable);
-    fs.rmdirSync(path.join(directory, "driver"));
-    fs.rmdirSync(path.join(directory, "freertos"));
-    fs.rmdirSync(directory);
+    fs.rmSync(directory, { recursive: true, force: true });
   }
 });
 
