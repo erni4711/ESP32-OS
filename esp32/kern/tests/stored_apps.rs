@@ -424,12 +424,133 @@ fn exercise() {
                         "named storage rejects traversal");
                     check((storage.replace)(first, b"x.BAK".as_ptr(), 5, b"bad".as_ptr(), 3) == native::INVALID_APP,
                         "named storage rejects reserved sidecars");
+                    let cache_name = b"ha.cache/sensors.json";
+                    check((storage.replace)(first, cache_name.as_ptr(), cache_name.len() as u32, b"[]".as_ptr(), 2)
+                        == native::INVALID_APP, "other namespaces cannot access the HATi cache folder");
                     check((storage.release)(first) == 0, "named storage release succeeds");
                     check((storage.read)(first, name.as_ptr(), name.len() as u32, 0, out.as_mut_ptr(), 8) == -36,
                         "released handles are invalid");
                     let second = (storage.claim)(namespace.as_ptr(), namespace.len() as u32);
                     check(second > 0 && second as u32 != first, "reclaimed handle is new");
                     // Leave this claim for process cleanup to release.
+                }
+                let hati = (storage.claim)(b"hati".as_ptr(), 4);
+                check(hati > 0, "HATi namespace can be claimed");
+                if hati > 0 {
+                    let name = b"ha.cache/sensors.json";
+                    let mut out = [0; 8];
+                    check((storage.replace)(hati as u32, name.as_ptr(), name.len() as u32, b"[]".as_ptr(), 2) == 0,
+                        "HATi can write a cache page");
+                    check((storage.read)(hati as u32, name.as_ptr(), name.len() as u32, 0, out.as_mut_ptr(), 8) == 2
+                        && &out[..2] == b"[]", "HATi can read a cache page");
+                    let traversal = b"ha.cache/../grid.json";
+                    check((storage.replace)(hati as u32, traversal.as_ptr(), traversal.len() as u32, b"x".as_ptr(), 1)
+                        == native::INVALID_APP, "cache paths reject traversal");
+                    check((storage.release)(hati as u32) == 0, "HATi namespace can be released");
+                }
+            }
+        }
+        {
+            let mut capability = core::ptr::null();
+            check((native::API.get_interface)(native::CAP_HATI_CACHE, 1, &mut capability) == 0
+                && !capability.is_null(), "HATi cache capability is available");
+            if !capability.is_null() {
+                let cache = &*capability.cast::<native::HatiCacheInterface>();
+                let handle = (cache.claim)();
+                check(handle > 0 && (cache.claim)() == -35, "cache claim is exclusive");
+                if handle > 0 {
+                    let handle = handle as u32;
+                    let name = b"g0-c3.json";
+                    let mut out = [0; 32];
+                    check((cache.read)(handle, b"manifest.json".as_ptr(), 13, 0, out.as_mut_ptr(), 32) == -5,
+                        "missing manifest is reported as not found");
+                    check((cache.reset)(handle, name.as_ptr(), name.len() as u32) == 0, "cache file reset");
+                    check((cache.append)(handle, name.as_ptr(), name.len() as u32, 0, b"[".as_ptr(), 1) == 0,
+                        "cache first append");
+                    check((cache.append)(handle, name.as_ptr(), name.len() as u32, 0, b"x".as_ptr(), 1) == -33,
+                        "cache rejects repeated or out-of-order append");
+                    check((cache.append)(handle, name.as_ptr(), name.len() as u32, 1, b"]".as_ptr(), 1) == 0,
+                        "cache next append");
+                    check((cache.read)(handle, name.as_ptr(), name.len() as u32, 0, out.as_mut_ptr(), 32) == 2
+                        && &out[..2] == b"[]", "cache reads complete category JSON");
+                    check((cache.reset)(handle, b"../grid.json".as_ptr(), 12) == -33,
+                        "cache rejects paths outside its directory");
+                    let index_name = b"g0-c3.idx";
+                    check((cache.reset)(handle, index_name.as_ptr(), index_name.len() as u32) == 0,
+                        "cache index file reset");
+                    check((cache.append)(handle, index_name.as_ptr(), index_name.len() as u32, 0,
+                        b"\x01\x00\x00\x00".as_ptr(), 4) == 0, "cache writes category index");
+                    check((cache.read)(handle, index_name.as_ptr(), index_name.len() as u32, 0,
+                        out.as_mut_ptr(), 32) == 4 && &out[..4] == b"\x01\x00\x00\x00",
+                        "cache reads category index");
+                    check((cache.reset)(handle, b"g0-c6.idx".as_ptr(), 9) == -33,
+                        "cache rejects invalid index category");
+                    check(datei::loeschen("/sys/hati/ha.cache/g0-c3.idx") == datei::OK,
+                        "remove index fixture");
+                    check((cache.manifest)(handle, b"{}".as_ptr(), 2) == 0, "cache manifest published");
+                    check((cache.read)(handle, b"manifest.json".as_ptr(), 13, 0, out.as_mut_ptr(), 32) == 2
+                        && &out[..2] == b"{}", "cache manifest read");
+
+                    let quota_files = [
+                        "/sys/hati/ha.cache/g1-c0.json",
+                        "/sys/hati/ha.cache/g1-c1.json",
+                        "/sys/hati/ha.cache/g1-c2.json",
+                        "/sys/hati/ha.cache/g1-c3.json",
+                    ];
+                    for (index, path) in quota_files.iter().enumerate() {
+                        check(datei::erstellen(path, &[]).0 == datei::OK, "create quota fixture");
+                        let size = if index == 3 { 1024 * 1024 - 7 } else { 1024 * 1024 };
+                        check(datei::groesse_setzen(path, size) == datei::OK, "size quota fixture");
+                    }
+                    let sidecar = "/sys/hati/ha.cache/manifest.json.tmp";
+                    check(datei::erstellen(sidecar, b"x").0 == datei::OK, "create quota sidecar");
+                    let target = b"g0-c4.idx";
+                    check((cache.reset)(handle, target.as_ptr(), target.len() as u32) == 0, "reset quota target");
+                    check((cache.append)(handle, target.as_ptr(), target.len() as u32, 0, b"x".as_ptr(), 1) == -44,
+                        "cache quota counts both generations and temporary sidecars");
+                    check((cache.manifest)(handle, b"x".as_ptr(), 1) == -44,
+                        "manifest replacement reserves space for the atomic temporary file");
+
+                    let mut named = core::ptr::null();
+                    check((native::API.get_interface)(native::CAP_NAMED_STORAGE, 1, &mut named) == 0,
+                        "named storage available for quota test");
+                    if !named.is_null() {
+                        let storage = &*named.cast::<native::NamedStorageInterface>();
+                        let named_handle = (storage.claim)(b"hati".as_ptr(), 4);
+                        check(named_handle > 0, "claim HATi named storage for quota test");
+                        if named_handle > 0 {
+                            let name = b"ha.cache/extra.json";
+                            check((storage.replace)(named_handle as u32, name.as_ptr(), name.len() as u32,
+                                b"x".as_ptr(), 1) == -44, "named storage cannot bypass cache quota");
+                            check((storage.release)(named_handle as u32) == 0, "release HATi named storage");
+                        }
+                    }
+                    check(datei::loeschen(sidecar) == datei::OK, "remove quota sidecar");
+                    check((cache.append)(handle, target.as_ptr(), target.len() as u32, 0, b"x".as_ptr(), 1) == 0,
+                        "cache accepts a write exactly up to the quota");
+                    check((cache.append)(handle, target.as_ptr(), target.len() as u32, 1, b"x".as_ptr(), 1) == -44,
+                        "cache rejects a write above the quota");
+                    check((cache.read)(handle, b"manifest.json".as_ptr(), 13, 0, out.as_mut_ptr(), 32) == 2
+                        && &out[..2] == b"{}", "quota failure preserves the previous manifest");
+                    for path in quota_files {
+                        check(datei::loeschen(path) == datei::OK, "remove quota fixture");
+                    }
+                    check(datei::loeschen("/sys/hati/ha.cache/g0-c4.idx") == datei::OK, "remove quota target");
+                    let large_name = b"g0-c5.json";
+                    check((cache.reset)(handle, large_name.as_ptr(), large_name.len() as u32) == 0,
+                        "reset large cache file");
+                    let chunk = [b'x'; 4096];
+                    for part in 0..257 {
+                        check((cache.append)(handle, large_name.as_ptr(), large_name.len() as u32,
+                            part * 4096, chunk.as_ptr(), chunk.len() as u32) == 0,
+                            "cache supports a file larger than one MiB");
+                    }
+                    check(datei::loeschen("/sys/hati/ha.cache/g0-c5.json") == datei::OK,
+                        "remove large cache fixture");
+                    check((cache.release)(handle) == 0, "cache release");
+                    check((cache.reset)(handle, name.as_ptr(), name.len() as u32) == -36,
+                        "released cache handle rejected");
+                    check((cache.claim)() > 0, "cache can be reclaimed before process exit");
                 }
             }
         }
@@ -776,6 +897,20 @@ fn reclaim_storage() {
                 && &out[..5] == b"saved", "new owner reads prior data");
             check((storage.release)(handle as u32) == 0, "new owner releases namespace");
         }
+        let mut cache_capability = core::ptr::null();
+        check((native::API.get_interface)(native::CAP_HATI_CACHE, 1, &mut cache_capability) == 0
+            && !cache_capability.is_null(), "cache interface available after process exit");
+        if !cache_capability.is_null() {
+            let cache = &*cache_capability.cast::<native::HatiCacheInterface>();
+            let handle = (cache.claim)();
+            check(handle > 0, "process exit released the cache");
+            if handle > 0 {
+                let mut out = [0; 8];
+                check((cache.read)(handle as u32, b"g0-c3.json".as_ptr(), 10, 0, out.as_mut_ptr(), 8) == 2
+                    && &out[..2] == b"[]", "new cache owner reads persisted data");
+                check((cache.release)(handle as u32) == 0, "new cache owner releases cache");
+            }
+        }
     }
 }
 
@@ -898,6 +1033,7 @@ fn stored_apps_and_persistent_files_on_both_media() {
     datei::einhaengen("/sys", root.join("internal"));
     datei::einhaengen("/sd0/1", root.join("sd"));
     kern::native_storage::register("fixture", "/sys/shared").unwrap();
+    kern::native_storage::register("hati", "/sys/hati").unwrap();
     kern::native_storage::register_settings("fixture", kern::native_storage::Settings {
         read: read_setting, write: write_setting,
     }).unwrap();

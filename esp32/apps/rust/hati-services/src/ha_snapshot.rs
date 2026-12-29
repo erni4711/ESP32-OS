@@ -49,6 +49,11 @@ impl<T> Default for Snapshots<T> {
 }
 
 impl<T: Transfer> Snapshots<T> {
+    #[cfg(feature = "experimental-gallery")]
+    pub fn transfer_active(&self) -> bool {
+        self.active.as_ref().is_some_and(|active| active.transfer.is_some())
+    }
+
     fn dispose(active: &mut Active<T>) -> Result<(), Error> {
         if let Some(transfer) = active.transfer.take() { transfer.release() } else { Ok(()) }
     }
@@ -64,12 +69,12 @@ impl<T: Transfer> Snapshots<T> {
         Ok(())
     }
 
-    pub fn tick(&mut self) -> Result<(), Error> {
+    pub fn tick(&mut self, buffer: &mut [u8; 4096]) -> Result<(), Error> {
         let Some(active) = &mut self.active else { return Ok(()) };
         if !matches!(active.phase, Phase::Pending) {
             return Ok(());
         }
-        let result = Self::advance(active);
+        let result = Self::advance(active, buffer);
         if let Err(error) = result {
             active.bytes.clear();
             active.phase = Phase::Failed(error.0);
@@ -79,7 +84,7 @@ impl<T: Transfer> Snapshots<T> {
         Ok(())
     }
 
-    fn advance(active: &mut Active<T>) -> Result<(), Error> {
+    fn advance(active: &mut Active<T>, buffer: &mut [u8; 4096]) -> Result<(), Error> {
         let transfer = active.transfer.as_ref().ok_or(Error::INVALID)?;
         let observation = transfer.poll()?;
         active.http_status = observation.http_status;
@@ -93,7 +98,6 @@ impl<T: Transfer> Snapshots<T> {
             _ => {}
         }
         if observation.available != 0 {
-            let mut buffer = [0; ha_events::MAX_CHUNK];
             let count = transfer.read(&mut buffer[..(observation.available as usize).min(ha_events::MAX_CHUNK)])?;
             if count == 0 || count > ha::MAX_MESSAGE_BYTES.saturating_sub(active.bytes.len()) {
                 return Err(Error::INVALID);
@@ -251,6 +255,7 @@ mod tests {
         failed: bool,
         http_status: u16,
         released: usize,
+        buffer: Option<usize>,
     }
 
     #[derive(Clone)]
@@ -273,6 +278,10 @@ mod tests {
         }
         fn read(&self, output: &mut [u8]) -> Result<usize, Error> {
             let mut state = self.0.borrow_mut();
+            if let Some(buffer) = state.buffer {
+                let pointer = output.as_ptr() as usize;
+                assert!(pointer >= buffer && pointer + output.len() <= buffer + 4096);
+            }
             let count = output.len().min(state.data.len() - state.offset);
             output[..count].copy_from_slice(&state.data[state.offset..state.offset + count]);
             state.offset += count;
@@ -304,7 +313,7 @@ mod tests {
     fn setup(data: Vec<u8>) -> (Rc<RefCell<Snapshots<Fake>>>, Rc<RefCell<State>>, ha_snapshot::Client<Adapter>) {
         let snapshots = Rc::new(RefCell::new(Snapshots::default()));
         snapshots.borrow_mut().invalidate(1).unwrap();
-        let state = Rc::new(RefCell::new(State { data, offset: 0, failed: false, http_status: 200, released: 0 }));
+        let state = Rc::new(RefCell::new(State { data, offset: 0, failed: false, http_status: 200, released: 0, buffer: None }));
         let client = ha_snapshot::Client::new(Adapter {
             snapshots: snapshots.clone(),
             transfer: Fake(state.clone()),
@@ -332,8 +341,10 @@ mod tests {
         });
         assert!(matches!(other.status(), Err(ha_snapshot::ClientError::Remote(-36))));
         assert!(matches!(other.release(id), Err(ha_snapshot::ClientError::Remote(-36))));
+        let mut transfer_buffer = [0; 4096];
+        state.borrow_mut().buffer = Some(transfer_buffer.as_ptr() as usize);
         while client.status().unwrap().phase == ha_snapshot::Phase::Pending {
-            snapshots.borrow_mut().tick().unwrap();
+            snapshots.borrow_mut().tick(&mut transfer_buffer).unwrap();
         }
         let status = client.status().unwrap();
         assert_eq!(
@@ -359,8 +370,8 @@ mod tests {
     fn failed_partial_wrong_identity_and_epoch_change_never_expose_data() {
         let (snapshots, state, mut client) = setup(br#"{"entity_id":"sensor.other","state":"ok"}"#.to_vec());
         let id = client.start(1, "sensor.room").unwrap();
-        snapshots.borrow_mut().tick().unwrap();
-        assert_eq!(snapshots.borrow_mut().tick(), Err(Error::INVALID));
+        snapshots.borrow_mut().tick(&mut [0; 4096]).unwrap();
+        assert_eq!(snapshots.borrow_mut().tick(&mut [0; 4096]), Err(Error::INVALID));
         assert_eq!(client.status().unwrap().phase, ha_snapshot::Phase::Failed(-33));
         assert!(client.read(id, 0, &mut [0; 8]).is_err());
         client.release(id).unwrap();
@@ -370,9 +381,9 @@ mod tests {
             state.failed = false;
         }
         let id = client.start(1, "sensor.room").unwrap();
-        snapshots.borrow_mut().tick().unwrap();
+        snapshots.borrow_mut().tick(&mut [0; 4096]).unwrap();
         state.borrow_mut().failed = true;
-        assert_eq!(snapshots.borrow_mut().tick(), Err(Error::IO));
+        assert_eq!(snapshots.borrow_mut().tick(&mut [0; 4096]), Err(Error::IO));
         assert_eq!(client.status().unwrap().phase, ha_snapshot::Phase::Failed(-9));
         assert!(client.read(id, 0, &mut [0; 8]).is_err());
         snapshots.borrow_mut().invalidate(2).unwrap();
@@ -391,7 +402,7 @@ mod tests {
         let (snapshots, state, mut client) = setup(data);
         let id = client.start(1, "sensor.room").unwrap();
         while client.status().unwrap().phase == ha_snapshot::Phase::Pending {
-            snapshots.borrow_mut().tick().unwrap();
+            snapshots.borrow_mut().tick(&mut [0; 4096]).unwrap();
         }
         assert_eq!(client.status().unwrap().length as usize, ha::MAX_MESSAGE_BYTES);
         client.release(id).unwrap();
@@ -403,7 +414,7 @@ mod tests {
         let id = client.start(1, "sensor.room").unwrap();
         let mut failed = false;
         for _ in 0..=(ha::MAX_MESSAGE_BYTES / ha_events::MAX_CHUNK + 2) {
-            if snapshots.borrow_mut().tick().is_err() {
+            if snapshots.borrow_mut().tick(&mut [0; 4096]).is_err() {
                 failed = true;
                 break;
             }
@@ -418,7 +429,7 @@ mod tests {
             state.http_status = 401;
         }
         let id = client.start(1, "sensor.room").unwrap();
-        assert_eq!(snapshots.borrow_mut().tick(), Err(Error::IO));
+        assert_eq!(snapshots.borrow_mut().tick(&mut [0; 4096]), Err(Error::IO));
         let status = client.status().unwrap();
         assert_eq!((status.phase, status.http_status), (ha_snapshot::Phase::Failed(-9), Some(401)));
         assert!(client.read(id, 0, &mut [0; 8]).is_err());

@@ -8,6 +8,9 @@ rust-version.workspace = true
 default = ["experimental-rest-snapshot"]
 experimental-rest-snapshot = []
 experimental-gallery = []
+HATI_DEBUG_STATES_SD = ["experimental-gallery"]
+memory-stats = ["esp32os-app/allocation-stats"]
+memory-limit = ["esp32os-app/allocation-limit"]
 
 [dependencies]
 esp32os-app = { path = "../esp32os-app" }

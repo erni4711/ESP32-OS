@@ -302,8 +302,9 @@ switch still enables shared HATi configuration and HTTPS support; it does not
 provide an application by itself. Use `-HatiEapps` for native-app storage,
 launching and autostart, and the explicit transport switches as needed.
 Add `-HatiEappsNoAutostart` to keep EApps manually launchable while disabling
-boot autostart regardless of the stored setting; the Autostart setting is
-unavailable in that build and its persisted value is left unchanged.
+boot autostart of HATi Panel, Admin and Services regardless of the stored
+settings; the Autostart settings are unavailable in that build and their
+persisted values are left unchanged.
 
 ```powershell
 .\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os -HatiPreview -HatiLayout12M -NativeApps -HatiEapps -HatiEappsNoAutostart -HatiEappHttps -HatiEappWebSocket -HatiEappStreamHttp -NurBauen
@@ -383,7 +384,8 @@ up to 512 switch/light/boolean-helper entity IDs and their display-only `friendl
 exposing states or other attributes. Switch/light, climate and camera dropdowns display
 friendly names alphabetically, fall back to IDs when names are unavailable, and
 disambiguate duplicate names with IDs. Only the entity ID is stored in the tile.
-The Home Assistant discovery response remains limited to 1 MiB. Larger lists,
+The Home Assistant discovery REST response is limited to 32 MiB, with a 128 KiB
+limit per state object. Larger responses or objects,
 connection failures and unavailable Services are reported explicitly. The
 configured entity remains selectable if missing from Home Assistant. Loading
 or refreshing the list does not change the tile; select an entity, apply the
@@ -395,10 +397,19 @@ Panel together to enable helper discovery, selection and control.
 Climate tiles likewise offer a **Home Assistant climate entity** dropdown with
 **Refresh entities**, limited to 512 `climate.*` entities and using the same
 connection, display-name and ID-storage behavior.
-Sensor tiles offer the same dropdown and refresh behavior for up to 512
+Sensor tiles offer the same dropdown and refresh behavior for up to 1024
 `sensor.*` and `binary_sensor.*` entities. Manual entity ID entry remains
 available, including when discovery fails. Sensor discovery requires updated
-Admin and Gallery-enabled Services EApps. Media tiles likewise offer a
+Admin and Gallery-enabled Services EApps and firmware with the dedicated HATi
+discovery-cache capability. Filtered category JSON files are written under
+`/sys/hati/ha.cache` and streamed to the browser through bounded buffers.
+The updated Admin EApp requires HTTPS listener capability version 3 in the
+matching firmware. Energy tiles list configured Energy statistics rather than
+every sensor. The Energy picker also looks up sensor friendly names using the
+sensor discovery cache, rebuilding it if necessary. If that lookup fails, it
+reports the failure and keeps the configured IDs selectable. Non-sensor
+statistics without a supplied name continue to display their ID.
+Media tiles likewise offer a
 dropdown for up to 512 `media_player.*` entities, while retaining manual entry;
 they require matching updated Admin and Gallery-enabled Services EApps.
 WLED tiles offer a dropdown of `light.*` entities from the shared switch/light

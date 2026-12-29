@@ -31,6 +31,18 @@
         19: ["cover_entity"], 21: ["wled_entity"], 22: ["gallery_entity", "sensor_entity"] };
       const message = text => { byId("message").textContent = text; };
 
+      byId("wifi-files").addEventListener("click", event => {
+        const key = window.prompt("Enter the session key shown in Files over Wi-Fi on the device.");
+        if (key === null) { event.preventDefault(); return; }
+        const trimmed = key.trim();
+        if (!/^[a-z0-9]{1,32}$/.test(trimmed)) {
+          event.preventDefault();
+          message("Enter the session key shown on the device.");
+          return;
+        }
+        byId("wifi-files").href = `http://${window.location.hostname}:8080/${trimmed}/`;
+      });
+
       function updateSaveButtons() {
         tileActions?.update();
         byId("apply-tile").disabled = tileBusy || !tileFormDirty || !initialFields;
@@ -69,14 +81,14 @@
         }
       }
 
-      async function api(path, options = {}, raw = false) {
+      async function api(path, options = {}, raw = false, onEntries = null) {
         const headers = new Headers(options.headers || {});
         headers.set("Authorization", `Bearer ${token}`);
         if (options.method === "PUT") headers.set("X-HATi-Admin", "1");
         if (options.body) headers.set("Content-Type", "application/json");
         const response = await fetch(path, { ...options, headers, cache: "no-store" });
-        const text = await response.text();
         if (!response.ok) {
+          const text = await response.text();
           if (response.status === 401) {
             token = "";
             tileActions?.clear();
@@ -87,10 +99,13 @@
           if (text) reason = JSON.parse(text).error || reason;
           throw new Error(reason);
         }
+        if (onEntries && response.body?.getReader) return hatiReadEntityResponse(response, onEntries);
+        const text = await response.text();
         return raw ? text : text ? JSON.parse(text) : null;
       }
 
-      const galleryApi = body => api("/admin/gallery/browse", { method: "PUT", body: JSON.stringify(body) });
+      const galleryApi = (body, onEntries) =>
+        api("/admin/gallery/browse", { method: "PUT", body: JSON.stringify(body) }, false, onEntries);
       const showEntityPickers = hatiEntityPickers(byId, galleryApi, updateTileFormDirty, message);
       tileActions = hatiTileActions({ byId, state: () => ({ visual, initialFields, selectedTile, draftCell, tileFormDirty, tileBusy }),
         readTileFields, tileChanges, patchObject, gridPosition, compactTiles, refreshVisual, message });
@@ -868,16 +883,15 @@
             fields.type === initialFields.type && enteredEntity === String(initialFields.entity_id) &&
             (fields.type !== 22 || fields.gallery_source === initialFields.gallery_source);
           fields.entity_id = unchangedExtra ? initialFields.entity_id : enteredEntity.trim();
-          if (!unchangedExtra && (fields.entity_id.length > 255 || !/^[a-z0-9_]+\.[a-z0-9_]+$/.test(fields.entity_id)))
-            throw new Error("Enter a valid Home Assistant entity ID.");
+          if (!unchangedExtra && (fields.entity_id.length > 255 ||
+              !(fields.type === 14 ? /^[!-~]+$/ : /^[a-z0-9_]+\.[a-z0-9_]+$/).test(fields.entity_id)))
+            throw new Error(fields.type === 14 ? "Enter a valid energy statistic ID." : "Enter a valid Home Assistant entity ID.");
           if (fields.type === 5 && !/^(switch|light|input_boolean)\./.test(fields.entity_id))
             throw new Error("Switch tiles require a switch, light or boolean helper entity.");
           if (fields.type === 2 && !/^(scene|script)\./.test(fields.entity_id))
             throw new Error("Scene tiles require a scene or script entity.");
           if (fields.type === 17 && !/^climate\./.test(fields.entity_id))
             throw new Error("Climate tiles require a climate entity.");
-          if (fields.type === 14 && !/^sensor\./.test(fields.entity_id))
-            throw new Error("Energy tiles require a sensor entity.");
           const domain = { 12: "weather", 15: "media_player", 18: "camera", 21: "light" }[fields.type];
           if (!unchangedExtra && domain && !fields.entity_id.startsWith(`${domain}.`))
             throw new Error(`This tile requires a ${domain} entity.`);

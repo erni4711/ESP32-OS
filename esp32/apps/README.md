@@ -215,7 +215,9 @@ The original component is not modified.
 
 The service opens a fullscreen LVGL screen using the display's actual dimensions.
 On wide landscape displays, the board is flanked by the score and controls;
-other displays use a compact centered layout. **Close** returns to the desktop.
+other displays use a compact centered layout. The 640×400 logical desktop uses
+a compact three-column layout; smaller displays are not supported. **Close**
+returns to the desktop.
 **THIS VISIT** shows three numbered dart slots, each marked **Empty** until a
 dart is entered. Entered slots show the score and a **D** for a double. The
 slots clear when the visit ends; ordinary scoring updates do not clear the screen.
@@ -677,7 +679,7 @@ reservation before execution, rejecting replacement with different metadata.
 | HATi Dart, including `hatidart-lvgl.eapp` | 32 | 32 | 512 KiB |
 | HATi Admin | 256 | 32 | 288 KiB |
 | HATi Services | 256 | 32 | 288 KiB |
-| HATi Panel | 256 | 64 | 256 KiB |
+| HATi Panel | 500 | 64 | 12 KiB |
 | Other workspace EApps | 64 | 32 | 480 KiB |
 
 The optional shared LVGL service retains the runner defaults unless packaged
@@ -685,7 +687,7 @@ separately. These reduced workspace profiles require device validation;
 insufficient runtime heap or stack can still prevent an app from working.
 Admin PIN entry has been exercised at 256/32 KiB, but this is not a guarantee
 that all Admin workloads fit. Panel startup has been exercised at 256/64 KiB;
-other Panel workloads still require validation.
+the 500/64 KiB Panel profile and other workloads still require device validation.
 Launch validation buffers the package in kernel-owned memory, not the
 launching app's heap. During loading, a separately allocated process-owned
 buffer holds the package and is released after loading or process termination.
@@ -1034,22 +1036,23 @@ The `hati-services` Rust target is an **incomplete development image**, not
 the finished HATiServices app. The opt-in firmware feature
 `experimental-hati-eapps` registers the `hati` namespace and legacy settings
 adapter at boot. It maps `/sys/hati` to the existing `/daten/hati` directory,
-without a built-in HATi fallback. When HATi
-Desktop's Settings Autostart is enabled and system setup is complete, boot starts
-`/sys/apps/hati-services.eapp`, waits up to 10 seconds for its endpoint, then
-starts `/sys/apps/hati-desktop.eapp`. It does not start Web Admin. Missing apps,
-startup failures, and readiness timeouts are reported in the system log and a
-dialog. Disabling Autostart does not stop running apps; it takes effect at the
-next boot. Return to OS exits Desktop, leaving Services running. Older firmware
+without a built-in HATi fallback. When a HATi Panel, Admin, Gallery or Camera
+app is installed, boot starts `/sys/apps/hati-services.eapp`. When Desktop's
+Settings Autostart is enabled and system setup is complete, boot waits for
+its endpoint, then starts `/sys/apps/hati-desktop.eapp`. Admin has a separate
+autostart setting. Missing apps, startup failures, and readiness timeouts are
+reported in the system log and a dialog. Disabling Autostart does not stop
+running apps; it takes effect at the next boot. Return to OS exits Desktop,
+leaving Services running. Older firmware
 shows Autostart as unavailable. Registration failures are logged and leave the
 namespace unavailable. This mode is for controlled experiments only: back up
 HATi data first, and do not edit it concurrently through FTP, File Manager or
 other code. The `-HatiEappsNoAutostart` build option keeps storage and manual
-launch enabled but suppresses boot launch regardless of the persisted setting;
-it makes Autostart unavailable without changing that setting. The native apps
-remain incomplete. Default firmware behavior is unchanged. Home Assistant
-configuration, admin PIN verification and an experimental WebSocket
-authentication/subscription handshake and bounded message delivery are
+launch enabled but suppresses boot launch of Panel, Admin and Services regardless
+of the persisted settings; it makes Autostart unavailable without changing those
+settings. The native apps remain incomplete. Default firmware behavior is
+unchanged. Home Assistant configuration, admin PIN verification and an
+experimental WebSocket authentication/subscription handshake and bounded message delivery are
 implemented. An experimental typed command queue is also present. Initial
 state, energy and Camera snapshots are experimental; Camera requires the optional
 media transport described above. Remaining settings, supervision, production
@@ -1059,6 +1062,11 @@ When `hati-admin.eapp` and its experimental HTTPS firmware support are
 installed, Settings > System offers Start HATi Admin. It ensures
 `/sys/apps/hati-services.eapp` is ready first, then launches `hati-admin.eapp`
 from either supported apps folder.
+The Admin page's WiFi Files link opens the existing file server. It shares the
+SD card, or selected internal folders when no card is present. First start Files
+over Wi-Fi on the device, then enter its displayed session key when prompted.
+The file server uses unencrypted HTTP, so use it only on a trusted network;
+closing its device window stops access.
 The Services loop loads the existing
 optional CA file and validates its size and PEM envelope before connecting.
 An internal HTTPS request broker and experimental firmware adapter are under
@@ -1080,8 +1088,9 @@ only when HATi Admin starts. Use only on a trusted network: stalled TLS I/O,
 shutdown, request framing and actual device behavior remain unverified. A
 stuck transport may prevent restarting the listener until it exits. This is
 not production-ready; the separately installed HATi Admin app owns its listener.
-The listener's lifecycle worker uses a PSRAM stack to conserve internal RAM;
-the WebSocket internal-memory safety reserve remains unchanged.
+The listener's lifecycle worker and HTTPS server task use PSRAM stacks to
+conserve internal RAM; the WebSocket internal-memory safety reserve remains
+unchanged. This server-task placement still requires device validation.
 
 For LCD-X physical FULL-mode LVGL and the HTTPS opt-in together:
 
@@ -1115,6 +1124,14 @@ previously measured build, the default Services image loaded 128,208 bytes.
 The loader now allows 262,144 loaded bytes, but this does not establish a safe
 runtime memory budget or make either image production-ready. Older firmware
 still enforces the previous 128 KiB limit.
+The Services EApp package reserves 123 KiB for its private heap; the additional
+arena bookkeeping/growth space is included in the private-heap peak counter, so
+this reservation leaves headroom below the 128 KiB acceptance ceiling. It does
+not bound system-owned TLS/transport memory, and a nonzero spill/reserve-use
+counter still invalidates a device measurement. The package reserves a 64 KiB
+stack after a device run overflowed its previous 32 KiB native-app stack while
+resolving a filesystem path; this reservation change still needs device
+validation.
 
 The optional Services feature `experimental-gallery` provides an early
 owner-scoped Gallery lease sharing Desktop's serialized Home Assistant socket.
@@ -1191,6 +1208,113 @@ heap before reaching those limits. A `--media media-source://...`
 argument plays a different HA Media root directly. `--entity camera.example` opens
 an HA image entity's PNG or JPEG artwork (512 KiB and 1920 × 1088 total pixels
 maximum). Both HA paths are experimental and have not been verified on a device.
+Admin discovery includes both `sensor` and `binary_sensor` entities.
+Services queues `get_states` on the shared Home Assistant WebSocket session and
+incrementally parses its response while continuing to route Panel events.
+If an unsolicited event places a top-level `result` before its identity,
+Services discards that unrelated value while preserving the event data.
+Discovery requires WebSocket interface version 6; older firmware reports it
+as unsupported while retaining the legacy connection for other features.
+Irrelevant attributes are skipped without buffering whole state objects.
+Services uses a dedicated cache capability to incrementally write one JSON
+array and a page-offset index per entity category and generation under
+`/sys/hati/ha.cache`. The indexes remain on storage rather than growing the
+Services heap with the catalog. Services logs cache file resets, the first
+write and one-byte readback of each file, manifest publication and readback,
+and write failures with their status codes. These diagnostics do not log
+entity data or credentials; successful readback verifies only the first byte,
+not the complete file. It
+publishes a manifest only after a complete response. The manifest binds the
+cache to the configured Home Assistant URL and token without storing the token
+in the manifest; older unbound caches are refreshed rather than exposed offline.
+Admin validates a persisted cache incrementally and can stream it while offline,
+marking the results as potentially stale. Refresh explicitly starts a new scan;
+when no valid cache is available, a scan starts once Home Assistant connects.
+New entries are streamed to the browser as the scan progresses, before the
+replacement is published. A failed or incomplete scan retains the previous
+manifest and marks partial browser results as incomplete. An oversized
+required record or a full cache quota fails the refresh without publishing the
+replacement.
+Admin uses bounded IPC reads and an 8 KiB HTTPS response queue for this streaming
+path. Entity-discovery status requests must request a stream; older non-streaming
+clients receive an explicit error. The bounded Energy statistics picker is unchanged.
+The firmware limits cache-capability and HATi named-storage writes under
+`ha.cache` to 4 MiB total, including both generations and atomic sidecars;
+atomic replacements require room for the new file alongside existing files.
+A category file may exceed 1 MiB within that combined quota. Other filesystem
+writers must not modify the cache directory concurrently. Cache reads and
+writes are issued in chunks of at most 4 KiB.
+
+Explicit refreshes and automatic scans both categorize `get_states` on the
+existing authenticated WebSocket. They do not issue a REST states request.
+The optional Services Cargo feature `HATI_DEBUG_STATES_SD` (or
+`build.ps1 -HatiDebugStatesSd`) additionally writes the complete successful
+WebSocket response, including its JSON envelope, to `/sdcard/api.states.json`
+while the same response is categorized. This requires firmware with the HATi
+export capability. Export errors are logged and do not stop categorization.
+The export is limited to 32 MiB and uses transactional sidecars; an existing
+snapshot is replaced only after a complete successful response. With the
+feature disabled, existing snapshots and sidecars are left untouched.
+
+**Privacy:** a snapshot is unencrypted and contains all Home Assistant states
+and attributes, not just discovery categories. Anyone with SD card access or
+access through Files over Wi-Fi may read it.
+
+This requires matching firmware and Admin and Services EApps. The Energy picker lists configured
+Home Assistant Energy statistics, including the synthetic household total when
+electricity sources are configured.
+Services can optionally be built with `memory-stats` to log current and
+process-lifetime peak allocator-request bytes every five seconds. This feature
+is disabled by default; enable it together with `experimental-gallery` when
+building Services (the build script's `-HatiMemoryStats` switch). These figures
+include allocator alignment overhead, but not
+kernel heap metadata, the app stack, or firmware-owned network buffers, and do
+not by themselves establish the 128 KiB acceptance limit. With firmware
+supporting Process v3, the same log also reports the process heap's current
+and lifetime-peak occupied bytes and the current stack reservation. The
+process figures include heap block overhead and stack allocations; they are
+accompanied by separate private-heap current and peak counters that include
+block and fixed allocator overhead but exclude stack blocks. These private-heap counters cover
+Services heap when `native-global-heap` is disabled; they do not include
+global-heap allocations, emergency fallback allocations, executable images or
+firmware-owned buffers. Build that firmware with `-HatiMemoryStats`; without
+it, Process v3 is unavailable and heap instrumentation is disabled. A nonzero
+`reserve_uses` or an exhausted arena invalidates the limit measurement. With `native-global-heap`, the
+peak combines independently observed peaks and excludes platform allocator
+metadata. The diagnostic also logs global free PSRAM and internal RAM snapshots
+separately; these include unrelated system activity and do not measure
+firmware-owned network allocations. The WebSocket broker receive-buffer
+current and peak totals are measured separately across all broker sockets,
+including simultaneous old and replacement buffers during a resize. They count
+buffer capacity, not allocator metadata or ESP-IDF transport and TLS
+allocations; snapshots are not atomic with allocation and release.
+Older firmware logs that process memory accounting is unavailable. The build
+script enables the `memory-limit` feature, which caps live Services allocator
+requests at 128 KiB including alignment overhead and in-flight requests; it
+excludes host heap metadata and allocations outside that allocator. The SDK
+routes Rust allocation-failure panics to Process v4's out-of-memory exit when
+the matching firmware supports it; unrelated panics still trap. This does not
+bound emergency fallback or firmware-owned allocations, so those counters and
+the measured private-heap peak remain required acceptance checks. When both
+instrumentation features are enabled, the peak also includes in-flight
+allocation requests.
+Admin and Services log sensor discovery phase changes, catalog counts, and
+error codes without logging entity details or Home Assistant credentials.
+WebSocket receives, snapshot reads, entity-metadata reads, Gallery fetch reads,
+and discovery IPC reads use one shared 4 KiB service-loop buffer. The disabled
+legacy REST states export does not allocate its separate 8 KiB buffer; when
+enabled it also uses the 8 KiB HTTP broker interface. The optional WebSocket
+SD capture uses the shared input buffer. A snapshot and a
+discovery or Gallery transfer cannot overlap; conflicting starts return busy.
+WebSocket discovery reuses that buffer for filtered records and cache metadata
+after processing each input chunk, yielding between bounded cache operations so
+IPC requests can be served while the catalog is being built. Normal WebSocket
+messages still use a 32 KiB receive buffer to preserve compatibility; the
+discovery streaming receive buffer is 4 KiB. Admin category responses retain
+their 110-second overall deadline, so unusually slow discoveries may still
+time out. Other storage and socket paths still need
+review, so this is not yet a single service-wide transfer buffer. The 128 KiB
+peak target has not been verified on hardware.
 Gallery and Camera show readable image errors in both native and shared-LVGL
 views. Their logs retain the numeric error and, for HA entities, the entity ID.
 Services logs the fetch phase, available HTTP status and received byte count
@@ -1843,6 +1967,12 @@ for production until that backend support and device memory tests exist.
 `ESP32OS_CAP_AUTHENTICATED_GET` version 3 is a separate streaming-GET
 prototype, disabled by default and not for production. It uses an 8 KiB
 bounded queue and backpressure, with a caller-selected limit up to 32 MiB.
+The streaming HTTP and asynchronous WebSocket worker stacks use the registered
+external-stack starter when available; otherwise they use ordinary threads.
+Their internal-memory checks still preserve the network reserve and count the
+stack when no external starter is registered. An external stack also requires
+enough PSRAM to preserve the graphics reserve. These checks are best-effort,
+not reservations against concurrent allocations.
 The non-streaming interfaces retain their 256 KiB limit. Rust uses `App::streaming_authenticated_get`;
 C uses `esp32os_authenticated_get_v3`. Poll reports response status when
 headers arrive, queued bytes, operation state and whether the worker still
@@ -1862,6 +1992,12 @@ callers must check the HTTP status and discard partial data on failure. HTTPS
 uses the trust bundle or the supplied CA. Signed URLs must be kept out of
 logs and IPC. This transport has host tests and a build-only firmware check,
 but no live-server or device verification.
+
+Version 5 retains the version 4 layout and provides a 32 KiB queue and
+32 KiB maximum read for authenticated streams started through its `start`.
+Public streams continue to use an 8 KiB queue. Rust uses
+`App::streaming_authenticated_get_large`; C uses `esp32os_authenticated_get_v5`.
+Versions 3 and 4 retain their existing 8 KiB limits.
 
 Clock capability version 2 adds cooperative `sleep_ms` for background apps
 that have no window. It accepts 0 through 1,000 ms and rounds up to the
@@ -1923,6 +2059,17 @@ wait for success before sending a request that needs the new size. Allocation
 can fail while retaining the old buffer. Rust exposes
 `App::resizable_async_text_websocket`; C uses `esp32os_text_websocket_v5`.
 Resizing temporarily requires both buffers and remains experimental.
+Version 6 adds an exclusive, bounded streaming socket with a 4 KiB
+firmware-owned receive buffer. Rust exposes
+`App::streaming_async_text_websocket`; C uses `esp32os_text_websocket_v6`.
+Each receive consumes one chunk and reports message start/end flags; UTF-8 is
+validated incrementally and characters may span chunks. `EMPTY` means no
+chunk is ready; zero-length messages are valid, so
+callers must attempt a receive after a wake even when the reported length is
+zero. `App::switchable_async_text_websocket` can switch between chunks and
+complete messages on the same connection. Retry mode changes after `BUSY` and
+drain pending messages; switching back restores a 32 KiB receive buffer.
+This transport is not yet used by Services discovery.
 The experimental firmware connector resolves hostnames through the shared
 two-slot callback-based DNS resolver. A transport adapter connects to the
 resolved address while passing the original hostname to the WebSocket

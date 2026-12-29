@@ -59,6 +59,12 @@ pub fn einhaengen(kolibri: &str, host: impl Into<PathBuf>) {
     });
 }
 
+pub(crate) fn sd_karte_eingehaengt() -> bool {
+    kern_abschnitt(|| sperre(&EINHAENGUNGEN).iter().any(|(prefix, host)| {
+        prefix == "sd0/1" && host == std::path::Path::new("/sdcard")
+    }))
+}
+
 /// Plattform: (Gesamt, frei) in Bytes für einen Host-Pfad (Board: FAT-Info).
 pub type SpeicherInfo = fn(&std::path::Path) -> Option<(u64, u64)>;
 static SPEICHER_INFO: OnceLock<SpeicherInfo> = OnceLock::new();

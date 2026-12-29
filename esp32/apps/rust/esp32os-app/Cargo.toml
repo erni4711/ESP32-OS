@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [features]
 allocation-stats = []
+allocation-limit = []
 
 [dependencies]
 esp32os-http-wire = { path = "../../../http-wire" }

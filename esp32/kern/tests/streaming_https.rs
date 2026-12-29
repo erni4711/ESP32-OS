@@ -16,7 +16,7 @@ fn stop(_: u32) -> Result<(), i32> { Ok(()) }
 
 fn app_main() {
     let app = unsafe { esp32os_app::App::from_raw(core::ptr::from_ref(&native::API).cast()) }.unwrap();
-    let listener = app.streaming_https_listener(&[0, 0]).unwrap();
+    let listener = app.response_streaming_https_listener(&[0, 0]).unwrap();
     for expected in [401, 200] {
         let deadline = Instant::now() + Duration::from_secs(3);
         let request = loop {
@@ -58,10 +58,31 @@ fn app_main() {
         listener.finish_response(request.id).unwrap();
     }
     let deadline = Instant::now() + Duration::from_secs(3);
-    while RESPONSES.load(Ordering::Acquire) != 2 && Instant::now() < deadline {
+    let request = loop {
+        match listener.claim() {
+            Ok(request) => break request,
+            Err(esp32os_app::Error::EMPTY) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
+            other => panic!("stream claim failed: {other:?}"),
+        }
+    };
+    let body = [42; 1024];
+    let length = 70 * 1024;
+    listener.begin_stream(request.id, 200, &[0, 0], length).unwrap();
+    for offset in (0..length).step_by(body.len()) {
+        loop {
+            match listener.write_stream(request.id, offset as u32, &body) {
+                Ok(()) => break,
+                Err(esp32os_app::Error::BUSY) if Instant::now() < deadline =>
+                    std::thread::sleep(Duration::from_millis(1)),
+                other => panic!("stream write failed: {other:?}"),
+            }
+        }
+    }
+    listener.finish_stream(request.id).unwrap();
+    while RESPONSES.load(Ordering::Acquire) != 3 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(RESPONSES.load(Ordering::Acquire), 2);
+    assert_eq!(RESPONSES.load(Ordering::Acquire), 3);
     listener.close().unwrap();
 }
 
@@ -79,6 +100,8 @@ fn sdk_and_native_abi_stream_only_after_acceptance() {
     assert_eq!(unsafe { (native::API.get_interface)(native::CAP_HTTPS_LISTENER, 1, &mut capability) }, native::UNSUPPORTED);
     assert_eq!(unsafe { (native::API.get_interface)(native::CAP_HTTPS_LISTENER, 2, &mut capability) }, 0);
     assert!(!capability.is_null());
+    assert_eq!(unsafe { (native::API.get_interface)(native::CAP_HTTPS_LISTENER, 3, &mut capability) }, 0);
+    assert!(!capability.is_null());
 
     let client = std::thread::spawn(|| {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -95,6 +118,7 @@ fn sdk_and_native_abi_stream_only_after_acceptance() {
             loop {
                 match pending.wait_input(&mut || Ok(true)).unwrap() {
                     native_https::InputAction::Response => break,
+                    native_https::InputAction::Stream => panic!("unexpected streamed response"),
                     native_https::InputAction::ReadBody { capacity } => {
                         assert_eq!(expected, 200);
                         let count = capacity.min(12_000 - sent);
@@ -107,6 +131,20 @@ fn sdk_and_native_abi_stream_only_after_acceptance() {
             assert_eq!(pending.wait().unwrap().status, expected);
             RESPONSES.fetch_add(1, Ordering::Release);
         }
+        let pending = native_https::BROKER.enqueue_request_head(listener, &head[..size], size + 12_000, 3_000).unwrap();
+        assert_eq!(pending.wait_input(&mut || Ok(true)), Ok(native_https::InputAction::Stream));
+        let (status, _, length) = pending.stream_head().unwrap();
+        assert_eq!((status, length), (200, 70 * 1024));
+        let mut received = 0;
+        let mut data = [0; 1024];
+        loop {
+            let count = pending.read_stream(&mut data, &mut || Ok(true)).unwrap();
+            if count == 0 { break; }
+            assert!(data[..count].iter().all(|byte| *byte == 42));
+            received += count;
+        }
+        assert_eq!(received, length);
+        RESPONSES.fetch_add(1, Ordering::Release);
     });
     let pid = kern::starte_name("stream-test").unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);

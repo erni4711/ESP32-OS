@@ -18,6 +18,15 @@ typedef struct {
     char address[64];
     int (*active)(void *);
     void *context;
+    int receive_mode;
+    bool stream_failed;
+    bool stream_started;
+    bool stream_first;
+    bool stream_fin;
+    int stream_remaining;
+    int64_t stream_deadline;
+    int64_t stream_delivered_at;
+    bool stream_delivery_pending;
 } hati_websocket;
 
 static bool bridge_active(hati_websocket *socket) {
@@ -254,9 +263,19 @@ static int read_timeout_ms(int64_t deadline) {
     return (int)((remaining + 999) / 1000);
 }
 
+int esp32os_ws_set_streaming(void *handle, int enabled) {
+    hati_websocket *socket = handle;
+    if (!socket || (enabled != 0 && enabled != 1)) return NATIVE_DNS_INVALID;
+    if (socket->stream_failed || (socket->receive_mode == 2 && socket->stream_started)) return -1;
+    socket->receive_mode = enabled ? 2 : 1;
+    return 0;
+}
+
 static int websocket_receive(void *handle, char *buffer, int capacity, int (*active)(void *), void *context) {
     hati_websocket *socket = handle;
     if (!socket || !buffer || capacity <= 0) return -1;
+    if (socket->receive_mode == 2) return -1;
+    socket->receive_mode = 1;
     if (active && !active(context)) return NATIVE_DNS_CANCELLED;
     int ready = esp_transport_poll_read(socket->ws, 250);
     if (active && !active(context)) return NATIVE_DNS_CANCELLED;
@@ -309,6 +328,107 @@ static int websocket_receive(void *handle, char *buffer, int capacity, int (*act
         }
         if (esp_transport_ws_get_fin_flag(socket->ws)) return used;
     }
+}
+
+// Returns one bounded chunk with start/end flags, zero while idle, or an error.
+int esp32os_ws_receive_chunk_controlled(void *handle, char *buffer, int capacity,
+                                        int *length, int *flags,
+                                        int (*active)(void *), void *context) {
+    hati_websocket *socket = handle;
+    if (!socket || !buffer || capacity < 4 || capacity > 4096 || !length || !flags || !active) return NATIVE_DNS_INVALID;
+    if (socket->receive_mode == 1 || socket->stream_failed) return -1;
+    socket->receive_mode = 2;
+    *length = 0;
+    *flags = 0;
+    if (!active(context)) return NATIVE_DNS_CANCELLED;
+    if (socket->stream_delivery_pending) {
+        int64_t elapsed = esp_timer_get_time() - socket->stream_delivered_at;
+        if (elapsed > 0) socket->stream_deadline += elapsed;
+        socket->stream_delivery_pending = false;
+    }
+    if (socket->stream_started && esp_timer_get_time() >= socket->stream_deadline) {
+        socket->stream_failed = true;
+        return -1;
+    }
+    socket->active = active;
+    socket->context = context;
+    int ready = esp_transport_poll_read(socket->ws, 250);
+    if (!active(context)) {
+        socket->active = NULL;
+        socket->context = NULL;
+        return NATIVE_DNS_CANCELLED;
+    }
+    if (ready <= 0) {
+        socket->active = NULL;
+        socket->context = NULL;
+        if (ready < 0 || (socket->stream_started && esp_timer_get_time() >= socket->stream_deadline)) {
+            socket->stream_failed = true;
+            return -1;
+        }
+        return 0;
+    }
+    int timeout = socket->stream_started ? read_timeout_ms(socket->stream_deadline) : 5000;
+    if (!timeout) {
+        socket->stream_failed = true;
+        socket->active = NULL;
+        socket->context = NULL;
+        return -1;
+    }
+    bool new_frame = socket->stream_remaining == 0;
+    int n = esp_transport_read(socket->ws, buffer, capacity, timeout);
+    socket->active = NULL;
+    socket->context = NULL;
+    if (!active(context)) {
+        socket->stream_failed = true;
+        return NATIVE_DNS_CANCELLED;
+    }
+    if (n < 0 || n > capacity ||
+        (socket->stream_started && esp_timer_get_time() >= socket->stream_deadline)) {
+        socket->stream_failed = true;
+        return -1;
+    }
+    if (new_frame) {
+        int opcode = esp_transport_ws_get_read_opcode(socket->ws);
+        if (n == 0 && (opcode == WS_TRANSPORT_OPCODES_NONE || opcode == WS_TRANSPORT_OPCODES_PING ||
+                       opcode == WS_TRANSPORT_OPCODES_PONG)) return 0;
+        if ((!socket->stream_started && opcode != WS_TRANSPORT_OPCODES_TEXT) ||
+            (socket->stream_started && opcode != WS_TRANSPORT_OPCODES_CONT)) {
+            socket->stream_failed = true;
+            return -1;
+        }
+        int frame_len = esp_transport_ws_get_read_payload_len(socket->ws);
+        if (frame_len < n) {
+            socket->stream_failed = true;
+            return -1;
+        }
+        if (!socket->stream_started) {
+            socket->stream_started = true;
+            socket->stream_first = true;
+            socket->stream_deadline = esp_timer_get_time() + 60000000;
+        }
+        socket->stream_fin = esp_transport_ws_get_fin_flag(socket->ws);
+        socket->stream_remaining = frame_len - n;
+    } else {
+        if (n > socket->stream_remaining) {
+            socket->stream_failed = true;
+            return -1;
+        }
+        socket->stream_remaining -= n;
+    }
+    if (n == 0 && socket->stream_remaining != 0) return 0;
+    *length = n;
+    if (socket->stream_first) {
+        *flags |= 1;
+        socket->stream_first = false;
+    }
+    if (socket->stream_remaining == 0 && socket->stream_fin) {
+        *flags |= 2;
+        socket->stream_started = false;
+    } else {
+        socket->stream_delivered_at = esp_timer_get_time();
+        socket->stream_delivery_pending = true;
+    }
+    return 1;
 }
 
 int hati_ws_receive(void *handle, char *buffer, int capacity) {

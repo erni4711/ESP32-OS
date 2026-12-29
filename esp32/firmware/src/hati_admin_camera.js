@@ -102,6 +102,62 @@ function hatiScreenshot(byId, getToken, message, logout) {
   });
 }
 
+async function hatiReadEntityResponse(response, onEntries) {
+  const reader = response.body.getReader(), decoder = new TextDecoder("utf-8", { fatal: true });
+  let mode = "start", text = "", entry = "", depth = 0, quoted = false, escaped = false;
+  const feed = input => {
+    const entries = [];
+    for (const char of input) {
+      if (mode === "object") {
+        text += char;
+        if (text.length > 60000) throw new Error("Discovery response is too large");
+      } else if (mode === "pair") {
+        entry += char;
+        if (entry.length > 8192) throw new Error("Discovery entry is too large");
+        if (quoted) {
+          if (escaped) escaped = false;
+          else if (char === "\\") escaped = true;
+          else if (char === '"') quoted = false;
+        } else if (char === '"') quoted = true;
+        else if (char === "[") depth++;
+        else if (char === "]" && --depth === 0) {
+          entries.push(JSON.parse(entry));
+          entry = "";
+          mode = "separator";
+        }
+      } else if (char === " " || char === "\t" || char === "\r" || char === "\n") {
+        continue;
+      } else if (mode === "start") {
+        if (char === "[") mode = "first";
+        else { mode = "object"; text = char; }
+      } else if ((mode === "first" || mode === "item") && char === "[") {
+        mode = "pair"; entry = "["; depth = 1; quoted = false; escaped = false;
+      } else if (mode === "first" && char === "]") mode = "done";
+      else if (mode === "separator" && char === ",") mode = "item";
+      else if (mode === "separator" && char === "]") mode = "done";
+      else throw new Error("Invalid entity discovery stream");
+    }
+    if (entries.length) onEntries(entries);
+  };
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      feed(decoder.decode(value, { stream: true }));
+    }
+    feed(decoder.decode());
+    if (mode === "object") return JSON.parse(text);
+    if (mode !== "done") throw new Error("Incomplete entity discovery stream");
+    return { streamed: true, pending: false, stale: response.headers?.get("X-HATi-Discovery-Cache") === "stale" };
+  } catch (error) {
+    try { await reader.cancel(); }
+    catch (cancelError) { throw new Error(`${error.message}; stream cancellation failed: ${cancelError.message}`); }
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 function hatiEntityPickers(byId, request, changed, message) {
   const pickers = [["cameras", "18"], ["switches", "5"], ["climates", "17"],
     ["sensors", "1"], ["energy", "14"], ["media_players", "15"], ["wled", "21"],
@@ -124,9 +180,9 @@ function hatiEntityPicker(byId, request, changed, message, source) {
     : source === "climates"
       ? { id: "climate", type: "17", key: "entities", label: "climate entities", choice: "a climate entity", error: "climate entity", limit: 512, valid: /^climate\.[a-z0-9_]+$/ }
       : source === "energy"
-        ? { id: "energy", type: "14", key: "entities", label: "energy sensors", choice: "an energy sensor", error: "energy sensor entity", limit: 512, valid: /^sensor\.[a-z0-9_]+$/ }
+        ? { id: "energy", type: "14", key: "entities", label: "energy sources", choice: "an energy source", error: "energy source", limit: 71, valid: /^[!-~]{1,255}$/ }
         : source === "sensors"
-        ? { id: "sensor", type: "1", key: "entities", label: "sensors", choice: "a sensor", error: "sensor entity", limit: 512, valid: /^(sensor|binary_sensor)\.[a-z0-9_]+$/ }
+        ? { id: "sensor", type: "1", key: "entities", label: "sensors", choice: "a sensor", error: "sensor entity", limit: 1024, valid: /^(sensor|binary_sensor)\.[a-z0-9_]+$/ }
         : source === "media_players"
           ? { id: "media-player", type: "15", key: "entities", label: "media players", choice: "a media player", error: "media player entity", limit: 512, valid: /^media_player\.[a-z0-9_]+$/ }
           : source === "wled"
@@ -143,7 +199,6 @@ function hatiEntityPicker(byId, request, changed, message, source) {
     const label = id => names.get(id) || id;
     const counts = new Map();
     for (const id of ids) counts.set(label(id), (counts.get(label(id)) || 0) + 1);
-    if (names.size) ids.sort((a, b) => label(a).localeCompare(label(b)) || a.localeCompare(b));
     for (const id of ["", ...ids]) {
       const option = document.createElement("option");
       option.value = id;
@@ -154,45 +209,133 @@ function hatiEntityPicker(byId, request, changed, message, source) {
     select.value = selected;
   }
 
-  async function load() {
+  async function resolveEnergyNames() {
+    const unresolved = new Set((choices || []).filter(id =>
+      /^(sensor|binary_sensor)\.[a-z0-9_]+$/.test(id) && (!names.has(id) || names.get(id) === id)));
+    if (!unresolved.size) return;
+    let token = null;
+    try {
+      const start = await request({ source: "sensors", action: "start", cache: true, refresh: false });
+      if (!Number.isSafeInteger(start.token) || start.token <= 0) throw new Error("Invalid sensor discovery session");
+      token = start.token;
+      const receive = pairs => {
+        for (const pair of pairs) {
+          if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" ||
+              !/^(sensor|binary_sensor)\.[a-z0-9_]+$/.test(pair[0]) ||
+              typeof pair[1] !== "string" || pair[1].length > 255)
+            throw new Error("Invalid sensor entity list");
+          if (unresolved.has(pair[0]) && pair[1].trim()) {
+            names.set(pair[0], pair[1].trim());
+            unresolved.delete(pair[0]);
+          }
+        }
+        if (byId("tile-type").value === config.type) options();
+      };
+      const deadline = Date.now() + 60000;
+      while (Date.now() < deadline) {
+        const result = await request({ source: "sensors", action: "status", token, stream: true, offset: 0 }, receive);
+        if (result.streamed === true) { token = null; return result.stale === true; }
+        if (Array.isArray(result)) { receive(result); token = null; return; }
+        if (!result.pending) throw new Error("Invalid sensor discovery response");
+        await new Promise(resolve => setTimeout(resolve, result.phase === "cache-validating" ? 10 : 500));
+      }
+      throw new Error("Sensor discovery timed out");
+    } finally {
+      if (token) await request({ source: "sensors", action: "close", token });
+    }
+  }
+
+  async function load(forceRefresh = false) {
     if (loading) return;
     loading = attempted = true;
     refresh.disabled = true;
     status.textContent = `Loading Home Assistant ${config.label}...`;
-    let session = null;
+    let session = null, partial = false;
     try {
-      const discoverySource = extra[source] ? "entities" : source === "energy" ? "sensors" : source === "wled" ? "switches" : source;
-      const start = await request({ source: discoverySource, action: "start" });
+      const discoverySource = extra[source] ? "entities" : source === "wled" ? "switches" : source;
+      const start = await request({ source: discoverySource, action: "start",
+        ...(discoverySource !== "energy" ? { cache: !forceRefresh, refresh: forceRefresh } : {}) });
       if (!Number.isSafeInteger(start.token) || start.token <= 0) throw new Error(`Invalid ${config.error} discovery session`);
       session = start.token;
-      for (let attempt = 0; attempt < 120; attempt++) {
-        const result = await request({ source: discoverySource, action: "status", token: session });
+      const collected = [], collectedNames = [];
+      let offset = 0, haveNames = false;
+      const updateChoices = () => {
+        choices = extra[source] ? collected.filter(id => config.valid.test(id))
+          : source === "wled" ? collected.filter(id => id.startsWith("light.")) : [...collected];
+        names = new Map(haveNames ? collected.map((id, index) => [id, collectedNames[index].trim() || id]) : []);
+        if (byId("tile-type").value === config.type) options();
+      };
+      const receive = pairs => {
+        for (const pair of pairs) {
+          if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" ||
+              pair[0].length > 255 || !(extra[source] ? /^(scene|script|weather|cover|image|camera)\.[a-z0-9_]+$/ : config.valid).test(pair[0]) ||
+              typeof pair[1] !== "string" || pair[1].length > 255 || collected.length >= 4 * 1024 * 1024)
+            throw new Error(`Invalid ${config.error} list`);
+          collected.push(pair[0]);
+          collectedNames.push(pair[1]);
+          haveNames = true;
+        }
+        partial = true;
+        updateChoices();
+        status.textContent = `Loading ${config.label}: ${choices.length} received (incomplete).`;
+      };
+      const deadline = Date.now() + 60000;
+      for (let waited = 0; waited < 60000 && Date.now() < deadline;) {
+        let result = await request({ source: discoverySource, action: "status", token: session,
+          ...(discoverySource !== "energy" ? { stream: true } : {}),
+          ...(discoverySource === "sensors" ? { offset } : {}) },
+          discoverySource !== "energy" ? receive : undefined);
+        if (result.streamed === true) {
+          session = null;
+          updateChoices();
+          const label = choices.length ? `${choices.length} ${config.label} available.` : `No ${config.label} found.`;
+          status.textContent = result.stale ? `${label} Cached results may be stale; refresh to update.` : label;
+          return;
+        }
+        if (Array.isArray(result)) {
+          if (result.some(pair => !Array.isArray(pair) || pair.length !== 2))
+            throw new Error(`Invalid ${config.error} list`);
+          result = { pending: false, [config.key]: result.map(pair => pair[0]), names: result.map(pair => pair[1]) };
+        }
         if (!result.pending) {
           const entities = result[config.key];
-          if (!Array.isArray(entities) || entities.length > config.limit ||
+          if (!Array.isArray(entities) || collected.length + entities.length > config.limit ||
               entities.some(id => typeof id !== "string" || id.length > 255 ||
-                !(extra[source] ? /^(scene|script|weather|cover|image|camera)\.[a-z0-9_]+$/ :
-                  source === "energy" ? /^(sensor|binary_sensor)\.[a-z0-9_]+$/ : config.valid).test(id)))
+                !(extra[source] ? /^(scene|script|weather|cover|image|camera)\.[a-z0-9_]+$/ : config.valid).test(id)))
             throw new Error(`Invalid ${config.error} list`);
           if (result.names !== undefined && (!Array.isArray(result.names) || result.names.length !== entities.length ||
               result.names.some(name => typeof name !== "string" || name.length > 255)))
             throw new Error(`Invalid ${config.error} names`);
+          collected.push(...entities);
+          collectedNames.push(...(result.names || entities));
+          haveNames ||= result.names !== undefined;
+          if (result.next_offset !== undefined) {
+            if (discoverySource !== "sensors" || !Number.isSafeInteger(result.next_offset) ||
+                result.next_offset !== offset + entities.length || !entities.length || result.next_offset >= config.limit)
+              throw new Error(`Invalid ${config.error} page`);
+            offset = result.next_offset;
+            continue;
+          }
           session = null;
-          choices = extra[source] ? entities.filter(id => config.valid.test(id))
-            : source === "energy" ? entities.filter(id => id.startsWith("sensor."))
-            : source === "wled" ? entities.filter(id => id.startsWith("light.")) : entities;
-          names = new Map(result.names ? entities.map((id, index) => [id, result.names[index].trim() || id]) : []);
-          if (byId("tile-type").value === config.type) options();
+          updateChoices();
           status.textContent = choices.length ? `${choices.length} ${config.label} available.` : `No ${config.label} found.`;
+          if (source === "energy") {
+            try {
+              if (await resolveEnergyNames()) status.textContent += " Cached sensor names may be stale.";
+            }
+            catch (error) { status.textContent += ` Sensor names unavailable: ${error.message}`; }
+          }
           return;
         }
-        await new Promise(resolve => setTimeout(resolve, 500));
+        const delay = result.phase === "cache-validating" ? 10 : 500;
+        waited += delay;
+        await new Promise(resolve => setTimeout(resolve, delay));
       }
       throw new Error(`${config.error[0].toUpperCase() + config.error.slice(1)} discovery timed out`);
-    } catch (error) { status.textContent = error.message; }
+    } catch (error) { status.textContent = error.message + (partial ? " (results may be incomplete)" : ""); }
     finally {
       if (session) {
-        try { await request({ source: extra[source] ? "entities" : source === "energy" ? "sensors" : source === "wled" ? "switches" : source, action: "close", token: session }); }
+        try { await request({ source: extra[source] ? "entities" : source === "wled" ? "switches" : source, action: "close", token: session }); }
         catch (error) { message(`Entity discovery close failed: ${error.message}`); }
       }
       loading = false;
@@ -207,7 +350,7 @@ function hatiEntityPicker(byId, request, changed, message, source) {
   if (source === "sensors" || source === "media_players" || source === "wled") byId("tile-entity").addEventListener("input", () => {
     if (byId("tile-type").value === config.type) options();
   });
-  refresh.addEventListener("click", () => void load());
+  refresh.addEventListener("click", () => void load(true));
 
   return visible => {
     byId(source === "sensors" ? "tile-sensor-picker-fields" : `tile-${config.id}-fields`).hidden = !visible;

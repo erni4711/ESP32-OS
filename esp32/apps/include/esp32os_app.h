@@ -169,6 +169,20 @@ typedef struct esp32os_text_websocket_v5 {
     int32_t (*resize_receive)(uint32_t handle, uint32_t capacity);
 } esp32os_text_websocket_v5;
 
+#define ESP32OS_WS_CHUNK_START 1u
+#define ESP32OS_WS_CHUNK_END 2u
+/* Receive one chunk with a 1..4096-byte buffer; EMPTY means no chunk is ready.
+ * The nonnegative return is the byte count; flags mark message boundaries.
+ * Chunks may split UTF-8 characters. Switch modes explicitly, retrying BUSY
+ * and draining pending messages; transitions occur at message boundaries. */
+typedef struct esp32os_text_websocket_v6 {
+    esp32os_text_websocket_v5 base;
+    int32_t (*start_stream)(const char *key, uint32_t key_len, const char *url, uint32_t url_len,
+                            const void *ca, uint32_t ca_len, uint32_t timeout_ms);
+    int32_t (*receive_chunk)(uint32_t handle, void *output, uint32_t capacity, uint32_t *flags);
+    int32_t (*set_streaming)(uint32_t handle, uint32_t enabled);
+} esp32os_text_websocket_v6;
+
 typedef struct esp32os_authenticated_get_v1 {
     uint32_t version;
     uint32_t struct_size;
@@ -225,6 +239,10 @@ typedef struct esp32os_authenticated_get_v4 {
     int32_t (*start_public)(const char *url, uint32_t url_len, const void *ca, uint32_t ca_len,
                             uint32_t image, uint32_t max_bytes, uint32_t timeout_ms);
 } esp32os_authenticated_get_v4;
+
+/* Version 5 retains the v4 layout. Authenticated start uses a 32 KiB queue
+ * and permits reads up to 32 KiB; public starts retain the v4 8 KiB queue. */
+typedef esp32os_authenticated_get_v4 esp32os_authenticated_get_v5;
 
 typedef struct esp32os_https_request {
     uint32_t id;
@@ -430,6 +448,30 @@ typedef struct esp32os_process_v2 {
     int32_t (*close_window)(void);
 } esp32os_process_v2;
 
+/* Total accounting includes stack allocations. With global_heap set, peak_bytes
+   combines separate peaks and excludes platform allocator metadata.
+   Private-heap counters exclude stacks and all global-heap allocations.
+   System free-byte snapshots are unattributed; UINT32_MAX means unavailable.
+   A nonzero private_heap_reserve_uses invalidates the private-heap peak.
+   WebSocket receive counters cover all broker buffers, not transport or TLS. */
+typedef struct esp32os_process_memory {
+    uint32_t current_bytes, peak_bytes, stack_bytes, global_heap;
+    uint32_t private_heap_current_bytes, private_heap_peak_bytes;
+    uint32_t system_psram_free_bytes, system_internal_free_bytes;
+    uint32_t private_heap_reserve_uses;
+    uint32_t websocket_receive_current_bytes, websocket_receive_peak_bytes;
+} esp32os_process_memory;
+
+typedef struct esp32os_process_v3 {
+    esp32os_process_v2 base;
+    int32_t (*memory)(esp32os_process_memory *output);
+} esp32os_process_v3;
+
+typedef struct esp32os_process_v4 {
+    esp32os_process_v2 base;
+    void (*terminate_out_of_memory)(void);
+} esp32os_process_v4;
+
 typedef struct esp32os_font_info {
     uint32_t size, height, format;
 } esp32os_font_info;
@@ -541,10 +583,13 @@ static_assert(ESP32OS_APP_BASE_API_SIZE == 52 && ESP32OS_APP_FONT_API_SIZE == 64
               sizeof(esp32os_frame_copy_benchmark_v1) == 12 && sizeof(esp32os_frame_copy_timings) == 56 &&
               sizeof(esp32os_process_v1) == 20 &&
               sizeof(esp32os_process_v2) == 24 &&
+              sizeof(esp32os_process_v3) == 28 && sizeof(esp32os_process_v4) == 28 &&
+              sizeof(esp32os_process_memory) == 44 &&
               sizeof(esp32os_clock_v2) == 16 && sizeof(esp32os_text_websocket_v1) == 24 &&
               sizeof(esp32os_font_glyph) == 20 && sizeof(esp32os_font_metrics_v2) == 24 &&
               sizeof(esp32os_text_websocket_v2) == 36 && sizeof(esp32os_text_websocket_v3) == 40 &&
               sizeof(esp32os_text_websocket_v4) == 52 && sizeof(esp32os_text_websocket_v5) == 56 &&
+              sizeof(esp32os_text_websocket_v6) == 68 &&
               sizeof(esp32os_async_websocket_info) == 24 &&
               sizeof(esp32os_authenticated_get_v1) == 12 && sizeof(esp32os_authenticated_get_v2) == 28 &&
               sizeof(esp32os_async_http_info) == 20 && sizeof(esp32os_stream_http_info) == 20 &&
@@ -569,10 +614,13 @@ _Static_assert(ESP32OS_APP_BASE_API_SIZE == 52 && ESP32OS_APP_FONT_API_SIZE == 6
                sizeof(esp32os_frame_copy_benchmark_v1) == 12 && sizeof(esp32os_frame_copy_timings) == 56 &&
                sizeof(esp32os_process_v1) == 20 &&
                sizeof(esp32os_process_v2) == 24 &&
+               sizeof(esp32os_process_v3) == 28 && sizeof(esp32os_process_v4) == 28 &&
+               sizeof(esp32os_process_memory) == 44 &&
                sizeof(esp32os_clock_v2) == 16 && sizeof(esp32os_text_websocket_v1) == 24 &&
                sizeof(esp32os_font_glyph) == 20 && sizeof(esp32os_font_metrics_v2) == 24 &&
                sizeof(esp32os_text_websocket_v2) == 36 && sizeof(esp32os_text_websocket_v3) == 40 &&
                sizeof(esp32os_text_websocket_v4) == 52 && sizeof(esp32os_text_websocket_v5) == 56 &&
+               sizeof(esp32os_text_websocket_v6) == 68 &&
                sizeof(esp32os_async_websocket_info) == 24 &&
                sizeof(esp32os_authenticated_get_v1) == 12 && sizeof(esp32os_authenticated_get_v2) == 28 &&
                sizeof(esp32os_async_http_info) == 20 && sizeof(esp32os_stream_http_info) == 20 &&

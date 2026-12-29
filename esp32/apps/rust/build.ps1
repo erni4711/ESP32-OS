@@ -1,10 +1,13 @@
-param([switch]$HatiCamera, [switch]$Lvgl)
+param([switch]$HatiCamera, [switch]$Lvgl, [switch]$HatiMemoryStats, [switch]$HatiDebugStatesSd)
 
 $ErrorActionPreference = 'Stop'
 $targetDir = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\target\native-rust-apps'))
 Push-Location $PSScriptRoot
 try {
-    cargo build --workspace --release --target riscv32imac-unknown-none-elf --target-dir $targetDir --features hati-services/experimental-gallery
+    $servicesFeatures = 'hati-services/experimental-gallery,hati-services/memory-limit'
+    if ($HatiMemoryStats) { $servicesFeatures += ',hati-services/memory-stats' }
+    if ($HatiDebugStatesSd) { $servicesFeatures += ',hati-services/HATI_DEBUG_STATES_SD' }
+    cargo build --workspace --release --target riscv32imac-unknown-none-elf --target-dir $targetDir --features $servicesFeatures
     if ($LASTEXITCODE -ne 0) { throw 'Rust app build failed' }
     $apps = @('rust-counter', 'fb-timings', 'hatidart', 'hati-services', 'hati-desktop', 'hati-gallery', 'hati-camera', 'hati-admin')
     $titles = @{
@@ -19,13 +22,14 @@ try {
         'fb-timings' = 32
         'hatidart' = 32
         'hati-admin' = 256
-        'hati-services' = 256
-        'hati-desktop' = 256
+        'hati-services' = 123
+        'hati-desktop' = 500
     }
     $stack = @{
         'rust-counter' = 32
         'fb-timings' = 32
         'hatidart' = 32
+        'hati-services' = 64
         'hati-desktop' = 64
     }
     $packer = Join-Path $PSScriptRoot '..\desktop_icon.py'

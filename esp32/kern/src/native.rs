@@ -29,6 +29,8 @@ pub const CAP_IMAGE_BUFFER: u32 = 18;
 pub const CAP_HARDWARE_JPEG: u32 = 19;
 pub const CAP_SINGLE_FRAMEBUFFER: u32 = 20; // Retired; keep the ABI number reserved.
 pub const CAP_FRAME_COPY_BENCHMARK: u32 = 21;
+pub const CAP_HATI_CACHE: u32 = 23;
+pub const CAP_HATI_EXPORT: u32 = 24;
 const MAX_IO: usize = 64 * 1024;
 const MAX_TEXT: usize = 4096;
 
@@ -155,6 +157,28 @@ pub struct AtomicStorageInterface {
     pub struct_size: u32,
     pub read: unsafe extern "C" fn(*const u8, u32, u32, *mut u8, u32) -> i32,
     pub replace: unsafe extern "C" fn(*const u8, u32, *const u8, u32) -> i32,
+}
+
+#[repr(C)]
+pub struct HatiCacheInterface {
+    pub version: u32,
+    pub struct_size: u32,
+    pub claim: extern "C" fn() -> i32,
+    pub release: extern "C" fn(u32) -> i32,
+    pub read: unsafe extern "C" fn(u32, *const u8, u32, u32, *mut u8, u32) -> i32,
+    pub reset: unsafe extern "C" fn(u32, *const u8, u32) -> i32,
+    pub append: unsafe extern "C" fn(u32, *const u8, u32, u32, *const u8, u32) -> i32,
+    pub manifest: unsafe extern "C" fn(u32, *const u8, u32) -> i32,
+}
+
+#[repr(C)]
+pub struct HatiExportInterface {
+    pub version: u32,
+    pub struct_size: u32,
+    pub begin: extern "C" fn() -> i32,
+    pub append: unsafe extern "C" fn(u32, u32, *const u8, u32) -> i32,
+    pub finish: extern "C" fn(u32) -> i32,
+    pub abort: extern "C" fn(u32) -> i32,
 }
 
 #[repr(C)]
@@ -292,6 +316,34 @@ pub struct ProcessInterfaceV2 {
 }
 
 #[repr(C)]
+#[derive(Default)]
+pub struct ProcessMemory {
+    pub current_bytes: u32,
+    pub peak_bytes: u32,
+    pub stack_bytes: u32,
+    pub global_heap: u32,
+    pub private_heap_current_bytes: u32,
+    pub private_heap_peak_bytes: u32,
+    pub system_psram_free_bytes: u32,
+    pub system_internal_free_bytes: u32,
+    pub private_heap_reserve_uses: u32,
+    pub websocket_receive_current_bytes: u32,
+    pub websocket_receive_peak_bytes: u32,
+}
+
+#[repr(C)]
+pub struct ProcessInterfaceV3 {
+    pub base: ProcessInterfaceV2,
+    pub memory: unsafe extern "C" fn(*mut ProcessMemory) -> i32,
+}
+
+#[repr(C)]
+pub struct ProcessInterfaceV4 {
+    pub base: ProcessInterfaceV2,
+    pub terminate_out_of_memory: extern "C" fn() -> !,
+}
+
+#[repr(C)]
 pub struct TextWebSocketInterface {
     pub version: u32,
     pub struct_size: u32,
@@ -343,6 +395,14 @@ pub struct BoundedAsyncTextWebSocketInterface {
 pub struct ResizableAsyncTextWebSocketInterface {
     pub base: BoundedAsyncTextWebSocketInterface,
     pub resize_receive: extern "C" fn(u32, u32) -> i32,
+}
+
+#[repr(C)]
+pub struct StreamingAsyncTextWebSocketInterface {
+    pub base: ResizableAsyncTextWebSocketInterface,
+    pub start_stream: unsafe extern "C" fn(*const u8, u32, *const u8, u32, *const u8, u32, u32) -> i32,
+    pub receive_chunk: unsafe extern "C" fn(u32, *mut u8, u32, *mut u32) -> i32,
+    pub set_streaming: extern "C" fn(u32, u32) -> i32,
 }
 
 #[repr(C)]
@@ -419,6 +479,15 @@ pub struct HttpsListenerInterface {
 pub struct StreamingHttpsListenerInterface {
     pub base: HttpsListenerInterface,
     pub accept_body: extern "C" fn(u32, u32) -> i32,
+}
+
+#[repr(C)]
+pub struct ResponseStreamingHttpsListenerInterface {
+    pub base: StreamingHttpsListenerInterface,
+    pub begin_stream: unsafe extern "C" fn(u32, u32, u32, *const u8, u32, u32) -> i32,
+    pub write_stream: unsafe extern "C" fn(u32, u32, u32, *const u8, u32) -> i32,
+    pub finish_stream: extern "C" fn(u32, u32) -> i32,
+    pub abort_stream: extern "C" fn(u32, u32) -> i32,
 }
 
 #[repr(C)]
@@ -508,6 +577,24 @@ static ATOMIC_STORAGE: AtomicStorageInterface = AtomicStorageInterface {
     struct_size: core::mem::size_of::<AtomicStorageInterface>() as u32,
     read: atomic_read,
     replace: atomic_replace,
+};
+static HATI_CACHE: HatiCacheInterface = HatiCacheInterface {
+    version: 1,
+    struct_size: core::mem::size_of::<HatiCacheInterface>() as u32,
+    claim: hati_cache_claim,
+    release: hati_cache_release,
+    read: hati_cache_read,
+    reset: hati_cache_reset,
+    append: hati_cache_append,
+    manifest: hati_cache_manifest,
+};
+static HATI_EXPORT: HatiExportInterface = HatiExportInterface {
+    version: 1,
+    struct_size: core::mem::size_of::<HatiExportInterface>() as u32,
+    begin: hati_export_begin,
+    append: hati_export_append,
+    finish: hati_export_finish,
+    abort: hati_export_abort,
 };
 static SD_MEDIA: SdMediaInterface = SdMediaInterface {
     version: 1,
@@ -626,6 +713,33 @@ static PROCESS_V2: ProcessInterfaceV2 = ProcessInterfaceV2 {
     },
     close_window: process_close_window,
 };
+#[cfg(feature = "hati-memory-stats")]
+static PROCESS_V3: ProcessInterfaceV3 = ProcessInterfaceV3 {
+    base: ProcessInterfaceV2 {
+        base: ProcessInterface {
+            version: 3,
+            struct_size: core::mem::size_of::<ProcessInterfaceV3>() as u32,
+            launch: process_launch,
+            status: process_status,
+            window_layer: process_window_layer,
+        },
+        close_window: process_close_window,
+    },
+    memory: process_memory,
+};
+static PROCESS_V4: ProcessInterfaceV4 = ProcessInterfaceV4 {
+    base: ProcessInterfaceV2 {
+        base: ProcessInterface {
+            version: 4,
+            struct_size: core::mem::size_of::<ProcessInterfaceV4>() as u32,
+            launch: process_launch,
+            status: process_status,
+            window_layer: process_window_layer,
+        },
+        close_window: process_close_window,
+    },
+    terminate_out_of_memory: process_terminate_out_of_memory,
+};
 static TEXT_WEBSOCKET: TextWebSocketInterface = TextWebSocketInterface {
     version: 1,
     struct_size: core::mem::size_of::<TextWebSocketInterface>() as u32,
@@ -700,6 +814,33 @@ static RESIZABLE_ASYNC_TEXT_WEBSOCKET: ResizableAsyncTextWebSocketInterface = Re
     },
     resize_receive: async_websocket_resize_receive,
 };
+static STREAMING_ASYNC_TEXT_WEBSOCKET: StreamingAsyncTextWebSocketInterface = StreamingAsyncTextWebSocketInterface {
+    base: ResizableAsyncTextWebSocketInterface {
+        base: BoundedAsyncTextWebSocketInterface {
+            base: ExclusiveAsyncTextWebSocketInterface {
+                base: AsyncTextWebSocketInterface {
+                    version: 6,
+                    struct_size: core::mem::size_of::<StreamingAsyncTextWebSocketInterface>() as u32,
+                    start: async_websocket_start,
+                    poll: async_websocket_poll,
+                    send: async_websocket_send,
+                    take_send_result: async_websocket_take_send_result,
+                    receive: async_websocket_receive,
+                    close: async_websocket_close,
+                    release: async_websocket_release,
+                },
+                start_exclusive: async_websocket_start_exclusive,
+            },
+            start_bounded: async_websocket_start_bounded,
+            receive_part: async_websocket_receive_part,
+            acknowledge: async_websocket_acknowledge,
+        },
+        resize_receive: async_websocket_resize_receive,
+    },
+    start_stream: async_websocket_start_stream,
+    receive_chunk: async_websocket_receive_chunk,
+    set_streaming: async_websocket_set_streaming,
+};
 static AUTHENTICATED_GET: AuthenticatedGetInterface = AuthenticatedGetInterface {
     version: 1,
     struct_size: core::mem::size_of::<AuthenticatedGetInterface>() as u32,
@@ -735,6 +876,18 @@ static STREAM_PUBLIC_GET: StreamPublicGetInterface = StreamPublicGetInterface {
     },
     start_public: stream_public_http_start,
 };
+static LARGE_STREAM_GET: StreamPublicGetInterface = StreamPublicGetInterface {
+    base: StreamAuthenticatedGetInterface {
+        version: 5,
+        struct_size: core::mem::size_of::<StreamPublicGetInterface>() as u32,
+        start: stream_http_start_large,
+        poll: stream_http_poll,
+        read: stream_http_read_large,
+        cancel: stream_http_cancel,
+        release: stream_http_release,
+    },
+    start_public: stream_public_http_start,
+};
 static HTTPS_LISTENER: HttpsListenerInterface = HttpsListenerInterface {
     version: 1,
     struct_size: core::mem::size_of::<HttpsListenerInterface>() as u32,
@@ -759,6 +912,26 @@ static STREAMING_HTTPS_LISTENER: StreamingHttpsListenerInterface = StreamingHttp
         finish_response: https_finish_response,
     },
     accept_body: https_accept_body,
+};
+static RESPONSE_STREAMING_HTTPS_LISTENER: ResponseStreamingHttpsListenerInterface = ResponseStreamingHttpsListenerInterface {
+    base: StreamingHttpsListenerInterface {
+        base: HttpsListenerInterface {
+            version: 3,
+            struct_size: core::mem::size_of::<ResponseStreamingHttpsListenerInterface>() as u32,
+            start: https_start,
+            stop: https_stop,
+            claim: https_claim,
+            read: https_read,
+            begin_response: https_begin_response,
+            write_response: https_write_response,
+            finish_response: https_finish_response,
+        },
+        accept_body: https_accept_body,
+    },
+    begin_stream: https_begin_stream,
+    write_stream: https_write_stream,
+    finish_stream: https_finish_stream,
+    abort_stream: https_abort_stream,
 };
 static FONT_METRICS: FontMetricsInterface = FontMetricsInterface {
     version: 1,
@@ -943,12 +1116,16 @@ const _: () = {
     assert!(core::mem::size_of::<Rgb565Blend>() == 52);
     assert!(core::mem::size_of::<ProcessInterface>() == 20);
     assert!(core::mem::size_of::<ProcessInterfaceV2>() == 24);
+    assert!(core::mem::size_of::<ProcessInterfaceV3>() == 28);
+    assert!(core::mem::size_of::<ProcessInterfaceV4>() == 28);
+    assert!(core::mem::size_of::<ProcessMemory>() == 44);
     assert!(core::mem::size_of::<ClockInterfaceV2>() == 16);
     assert!(core::mem::size_of::<TextWebSocketInterface>() == 24);
     assert!(core::mem::size_of::<AsyncTextWebSocketInterface>() == 36);
     assert!(core::mem::size_of::<ExclusiveAsyncTextWebSocketInterface>() == 40);
     assert!(core::mem::size_of::<BoundedAsyncTextWebSocketInterface>() == 52);
     assert!(core::mem::size_of::<ResizableAsyncTextWebSocketInterface>() == 56);
+    assert!(core::mem::size_of::<StreamingAsyncTextWebSocketInterface>() == 68);
     assert!(core::mem::size_of::<AuthenticatedGetInterface>() == 12);
     assert!(core::mem::size_of::<AsyncAuthenticatedGetInterface>() == 28);
     assert!(core::mem::size_of::<AsyncHttpInfo>() == 20);
@@ -957,6 +1134,7 @@ const _: () = {
     assert!(core::mem::size_of::<StreamPublicGetInterface>() == 32);
     assert!(core::mem::size_of::<HttpsListenerInterface>() == 36);
     assert!(core::mem::size_of::<StreamingHttpsListenerInterface>() == 40);
+    assert!(core::mem::size_of::<ResponseStreamingHttpsListenerInterface>() == 56);
     assert!(core::mem::size_of::<crate::native_https::RequestInfo>() == 8);
 };
 
@@ -1446,6 +1624,84 @@ unsafe extern "C" fn atomic_replace(name: *const u8, name_len: u32, buffer: *con
     datei::atomar_ersetzen(name, bytes)
 }
 
+extern "C" fn hati_cache_claim() -> i32 {
+    match prozess::eigene_pid().ok_or(INVALID_APP).and_then(crate::native_hati_cache::claim) {
+        Ok(handle) => handle as i32,
+        Err(code) => code,
+    }
+}
+
+extern "C" fn hati_cache_release(handle: u32) -> i32 {
+    match prozess::eigene_pid().ok_or(INVALID_APP).and_then(|pid| crate::native_hati_cache::release(pid, handle)) {
+        Ok(()) => 0,
+        Err(code) => code,
+    }
+}
+
+unsafe extern "C" fn hati_cache_read(
+    handle: u32, name: *const u8, name_len: u32, offset: u32, output: *mut u8, capacity: u32,
+) -> i32 {
+    let Ok(name) = (unsafe { utf8(name, name_len, 32) }) else { return INVALID_APP };
+    if capacity as usize > MAX_IO || (capacity != 0 && output.is_null()) { return INVALID_APP; }
+    let Some(pid) = prozess::eigene_pid() else { return INVALID_APP };
+    let output = if capacity == 0 { &mut [] } else { unsafe { core::slice::from_raw_parts_mut(output, capacity as usize) } };
+    crate::native_hati_cache::read(pid, handle, name, offset, output)
+}
+
+unsafe extern "C" fn hati_cache_reset(handle: u32, name: *const u8, name_len: u32) -> i32 {
+    let Ok(name) = (unsafe { utf8(name, name_len, 32) }) else { return INVALID_APP };
+    let Some(pid) = prozess::eigene_pid() else { return INVALID_APP };
+    crate::native_hati_cache::reset(pid, handle, name)
+}
+
+unsafe extern "C" fn hati_cache_append(
+    handle: u32, name: *const u8, name_len: u32, offset: u32, data: *const u8, len: u32,
+) -> i32 {
+    let Ok(name) = (unsafe { utf8(name, name_len, 32) }) else { return INVALID_APP };
+    if len as usize > MAX_IO || (len != 0 && data.is_null()) { return INVALID_APP; }
+    let Some(pid) = prozess::eigene_pid() else { return INVALID_APP };
+    let data = if len == 0 { &[] } else { unsafe { core::slice::from_raw_parts(data, len as usize) } };
+    crate::native_hati_cache::append(pid, handle, name, offset, data)
+}
+
+unsafe extern "C" fn hati_cache_manifest(handle: u32, data: *const u8, len: u32) -> i32 {
+    if len as usize > MAX_IO || (len != 0 && data.is_null()) { return INVALID_APP; }
+    let Some(pid) = prozess::eigene_pid() else { return INVALID_APP };
+    let data = if len == 0 { &[] } else { unsafe { core::slice::from_raw_parts(data, len as usize) } };
+    crate::native_hati_cache::manifest(pid, handle, data)
+}
+
+extern "C" fn hati_export_begin() -> i32 {
+    match prozess::eigene_pid().ok_or(INVALID_APP).and_then(crate::native_hati_export::begin) {
+        Ok(handle) => handle as i32,
+        Err(code) => code,
+    }
+}
+
+unsafe extern "C" fn hati_export_append(handle: u32, offset: u32, data: *const u8, len: u32) -> i32 {
+    if len == 0 || len as usize > crate::native_hati_export::MAX_CHUNK || data.is_null() { return INVALID_APP; }
+    let Some(pid) = prozess::eigene_pid() else { return INVALID_APP };
+    let bytes = unsafe { core::slice::from_raw_parts(data, len as usize) };
+    match crate::native_hati_export::append(pid, handle, offset, bytes) {
+        Ok(()) => 0,
+        Err(code) => code,
+    }
+}
+
+extern "C" fn hati_export_finish(handle: u32) -> i32 {
+    match prozess::eigene_pid().ok_or(INVALID_APP).and_then(|pid| crate::native_hati_export::finish(pid, handle)) {
+        Ok(()) => 0,
+        Err(code) => code,
+    }
+}
+
+extern "C" fn hati_export_abort(handle: u32) -> i32 {
+    match prozess::eigene_pid().ok_or(INVALID_APP).and_then(|pid| crate::native_hati_export::abort(pid, handle)) {
+        Ok(()) => 0,
+        Err(code) => code,
+    }
+}
+
 fn sd_media_status(result: Result<usize, i32>) -> i32 {
     match result {
         Ok(value) => i32::try_from(value).unwrap_or(INVALID_APP),
@@ -1529,7 +1785,7 @@ unsafe extern "C" fn named_read(
     handle: u32, name: *const u8, name_len: u32, offset: u32, buffer: *mut u8, capacity: u32,
 ) -> i32 {
     let Ok(name) = (unsafe { utf8(name, name_len, 64) }) else { return INVALID_APP };
-    if !crate::native_storage::valid_file_name(name) || capacity as usize > MAX_IO
+    if !crate::native_storage::valid_relative_file_name(name) || capacity as usize > MAX_IO
         || (capacity != 0 && buffer.is_null())
     {
         return invalid("invalid named storage read");
@@ -1545,7 +1801,7 @@ unsafe extern "C" fn named_replace(
     handle: u32, name: *const u8, name_len: u32, buffer: *const u8, len: u32,
 ) -> i32 {
     let Ok(name) = (unsafe { utf8(name, name_len, 64) }) else { return INVALID_APP };
-    if !crate::native_storage::valid_file_name(name) || len as usize > MAX_IO
+    if !crate::native_storage::valid_relative_file_name(name) || len as usize > MAX_IO
         || (len != 0 && buffer.is_null())
     {
         return invalid("invalid named storage replacement");
@@ -1845,6 +2101,21 @@ unsafe extern "C" fn stream_public_http_start(
         .map_or_else(|code| code, |handle| handle as i32)
 }
 
+unsafe extern "C" fn stream_http_start_large(
+    url: *const u8, url_len: u32, token: *const u8, token_len: u32, ca: *const u8, ca_len: u32,
+    image: u32, max_bytes: u32, timeout_ms: u32,
+) -> i32 {
+    let Ok(url) = (unsafe { utf8(url, url_len, crate::native_http::MAX_URL) }) else { return INVALID_APP };
+    let Ok(token) = (unsafe { utf8(token, token_len, 255) }) else { return INVALID_APP };
+    if ca_len as usize > crate::native_websocket::MAX_CA || (ca_len != 0 && ca.is_null()) || image > 1 {
+        return invalid("invalid streaming HTTP request");
+    }
+    let Some(pid) = prozess::eigene_pid() else { return invalid("HTTP requires a process") };
+    let ca = if ca_len == 0 { &[] } else { unsafe { core::slice::from_raw_parts(ca, ca_len as usize) } };
+    crate::native_stream_http::BROKER.start_large(pid, url, token, ca, image != 0, max_bytes as usize, timeout_ms)
+        .map_or_else(|code| code, |handle| handle as i32)
+}
+
 unsafe extern "C" fn stream_http_poll(handle: u32, output: *mut StreamHttpInfo) -> i32 {
     if output.is_null() || !output.is_aligned() { return invalid("invalid streaming HTTP status output"); }
     unsafe { output.write(StreamHttpInfo::default()) };
@@ -1872,6 +2143,15 @@ unsafe extern "C" fn stream_http_poll(handle: u32, output: *mut StreamHttpInfo) 
 
 unsafe extern "C" fn stream_http_read(handle: u32, output: *mut u8, capacity: u32) -> i32 {
     if capacity == 0 || capacity as usize > crate::native_stream_http::MAX_CHUNK || output.is_null() {
+        return invalid("invalid streaming HTTP read buffer");
+    }
+    let Some(pid) = prozess::eigene_pid() else { return invalid("HTTP requires a process") };
+    let output = unsafe { core::slice::from_raw_parts_mut(output, capacity as usize) };
+    crate::native_stream_http::BROKER.read(pid, handle, output).map_or_else(|code| code, |count| count as i32)
+}
+
+unsafe extern "C" fn stream_http_read_large(handle: u32, output: *mut u8, capacity: u32) -> i32 {
+    if capacity == 0 || capacity as usize > crate::native_stream_http::LARGE_CHUNK || output.is_null() {
         return invalid("invalid streaming HTTP read buffer");
     }
     let Some(pid) = prozess::eigene_pid() else { return invalid("HTTP requires a process") };
@@ -1928,6 +2208,21 @@ unsafe extern "C" fn async_websocket_start_bounded(
     let Some(pid) = prozess::eigene_pid() else { return invalid("WebSocket requires a process") };
     let ca = if ca_len == 0 { &[] } else { unsafe { core::slice::from_raw_parts(ca, ca_len as usize) } };
     crate::native_async_websocket::BROKER.start_exclusive_bounded(pid, key, url, ca, timeout_ms, capacity as usize)
+        .map_or_else(|code| code, |handle| handle as i32)
+}
+
+unsafe extern "C" fn async_websocket_start_stream(
+    key: *const u8, key_len: u32, url: *const u8, url_len: u32,
+    ca: *const u8, ca_len: u32, timeout_ms: u32,
+) -> i32 {
+    let Ok(key) = (unsafe { utf8(key, key_len, crate::native_async_websocket::MAX_EXCLUSIVE_KEY) }) else { return INVALID_APP };
+    let Ok(url) = (unsafe { utf8(url, url_len, crate::native_websocket::MAX_URL) }) else { return INVALID_APP };
+    if ca_len as usize > crate::native_websocket::MAX_CA || (ca_len != 0 && ca.is_null()) {
+        return invalid("invalid asynchronous WebSocket CA buffer");
+    }
+    let Some(pid) = prozess::eigene_pid() else { return invalid("WebSocket requires a process") };
+    let ca = if ca_len == 0 { &[] } else { unsafe { core::slice::from_raw_parts(ca, ca_len as usize) } };
+    crate::native_async_websocket::BROKER.start_exclusive_stream(pid, key, url, ca, timeout_ms)
         .map_or_else(|code| code, |handle| handle as i32)
 }
 
@@ -1998,6 +2293,28 @@ unsafe extern "C" fn async_websocket_receive_part(handle: u32, offset: u32, outp
     let output = unsafe { core::slice::from_raw_parts_mut(output, capacity as usize) };
     crate::native_async_websocket::BROKER.receive_part(pid, handle, offset as usize, output)
         .map_or_else(|code| code, |size| size as i32)
+}
+
+unsafe extern "C" fn async_websocket_receive_chunk(handle: u32, output: *mut u8, capacity: u32, flags: *mut u32) -> i32 {
+    if capacity == 0 || capacity > 4096 || output.is_null() || flags.is_null() || !flags.is_aligned() {
+        return invalid("invalid streaming WebSocket receive buffer");
+    }
+    let Some(pid) = prozess::eigene_pid() else { return invalid("WebSocket requires a process") };
+    let output = unsafe { core::slice::from_raw_parts_mut(output, capacity as usize) };
+    match crate::native_async_websocket::BROKER.receive_chunk(pid, handle, output) {
+        Ok(chunk) => {
+            unsafe { flags.write(u32::from(chunk.start) | (u32::from(chunk.end) << 1)) };
+            chunk.length as i32
+        }
+        Err(code) => code,
+    }
+}
+
+extern "C" fn async_websocket_set_streaming(handle: u32, enabled: u32) -> i32 {
+    if enabled > 1 { return invalid("invalid streaming WebSocket mode"); }
+    let Some(pid) = prozess::eigene_pid() else { return invalid("WebSocket requires a process") };
+    crate::native_async_websocket::BROKER.set_streaming(pid, handle, enabled != 0)
+        .map_or_else(|code| code, |()| 0)
 }
 
 extern "C" fn async_websocket_acknowledge(handle: u32) -> i32 {
@@ -2098,6 +2415,42 @@ extern "C" fn process_close_window() -> i32 {
         return invalid("closing a window requires a process");
     }
     sys::fenster_entfernen();
+    0
+}
+
+extern "C" fn process_terminate_out_of_memory() -> ! {
+    prozess::beende_selbst(prozess::Ende::SpeicherVoll)
+}
+
+#[cfg(feature = "hati-memory-stats")]
+unsafe extern "C" fn process_memory(output: *mut ProcessMemory) -> i32 {
+    if output.is_null() || !output.is_aligned() {
+        return invalid("process memory requires an aligned output");
+    }
+    let Some((current, peak, stack, global, heap_current, heap_peak)) = prozess::eigene_heap_metriken() else {
+        return invalid("process memory requires a process");
+    };
+    let (Ok(current_bytes), Ok(peak_bytes), Ok(stack_bytes)) =
+        (u32::try_from(current), u32::try_from(peak), u32::try_from(stack)) else {
+            return invalid("process memory counters exceed ABI limits");
+        };
+    let (Ok(private_heap_current_bytes), Ok(private_heap_peak_bytes)) =
+        (u32::try_from(heap_current), u32::try_from(heap_peak)) else {
+            return invalid("process memory counters exceed ABI limits");
+        };
+    let (receive_current, receive_peak) = crate::native_async_websocket::receive_buffer_stats();
+    let (Ok(websocket_receive_current_bytes), Ok(websocket_receive_peak_bytes)) =
+        (u32::try_from(receive_current), u32::try_from(receive_peak)) else {
+            return invalid("WebSocket receive counters exceed ABI limits");
+        };
+    unsafe { output.write(ProcessMemory {
+        current_bytes, peak_bytes, stack_bytes, global_heap: u32::from(global),
+        private_heap_current_bytes, private_heap_peak_bytes,
+        system_psram_free_bytes: u32::try_from(prozess::system_heap_frei()).unwrap_or(u32::MAX),
+        system_internal_free_bytes: u32::try_from(prozess::intern_frei()).unwrap_or(u32::MAX),
+        private_heap_reserve_uses: u32::try_from(sys::notreserve_benutzt()).unwrap_or(u32::MAX),
+        websocket_receive_current_bytes, websocket_receive_peak_bytes,
+    }); }
     0
 }
 
@@ -2355,6 +2708,33 @@ extern "C" fn https_accept_body(handle: u32, id: u32) -> i32 {
     https_status(ipc_pid().and_then(|pid| crate::native_https::BROKER.accept_body(pid, handle, id)))
 }
 
+unsafe extern "C" fn https_begin_stream(
+    handle: u32, id: u32, status: u32, metadata: *const u8, len: u32, body_len: u32,
+) -> i32 {
+    https_status((|| {
+        let status = u16::try_from(status).map_err(|_| INVALID_APP)?;
+        let metadata = unsafe { https_bytes(metadata, len, crate::native_https::MAX_RESPONSE_METADATA) }?;
+        crate::native_https::BROKER.begin_stream(ipc_pid()?, handle, id, status, metadata, body_len as usize)
+    })())
+}
+
+unsafe extern "C" fn https_write_stream(handle: u32, id: u32, offset: u32, data: *const u8, len: u32) -> i32 {
+    let result = (|| {
+        let data = unsafe { https_bytes(data, len, crate::native_https::MAX_CHUNK) }?;
+        crate::native_https::BROKER.write_stream(ipc_pid()?, handle, id, offset as usize, data)
+    })();
+    if result == Err(crate::native_ipc::BUSY) { return crate::native_ipc::BUSY; }
+    https_status(result)
+}
+
+extern "C" fn https_finish_stream(handle: u32, id: u32) -> i32 {
+    https_status(ipc_pid().and_then(|pid| crate::native_https::BROKER.finish_stream(pid, handle, id)))
+}
+
+extern "C" fn https_abort_stream(handle: u32, id: u32) -> i32 {
+    https_status(ipc_pid().and_then(|pid| crate::native_https::BROKER.abort_stream(pid, handle, id)))
+}
+
 fn ipc_status(result: Result<(), i32>) -> i32 {
     match result {
         Ok(()) => 0,
@@ -2478,6 +2858,8 @@ unsafe extern "C" fn get_interface(id: u32, version: u32, output: *mut *const c_
         (CAP_IPC, 4) => core::ptr::from_ref(&IPC_V4).cast(),
         (CAP_WALL_CLOCK, 1) => core::ptr::from_ref(&WALL_CLOCK).cast(),
         (CAP_ATOMIC_STORAGE, 1) => core::ptr::from_ref(&ATOMIC_STORAGE).cast(),
+        (CAP_HATI_CACHE, 1) => core::ptr::from_ref(&HATI_CACHE).cast(),
+        (CAP_HATI_EXPORT, 1) if crate::native_sd_media::available() => core::ptr::from_ref(&HATI_EXPORT).cast(),
         (CAP_SD_MEDIA, 1) if crate::native_sd_media::available() => core::ptr::from_ref(&SD_MEDIA).cast(),
         (CAP_SD_MEDIA, 2) if crate::native_sd_media::available() => core::ptr::from_ref(&SD_MEDIA_V2).cast(),
         (CAP_NAMED_STORAGE, 1) => core::ptr::from_ref(&NAMED_STORAGE).cast(),
@@ -2499,6 +2881,9 @@ unsafe extern "C" fn get_interface(id: u32, version: u32, output: *mut *const c_
             core::ptr::from_ref(&crate::native_scanout::INTERFACE).cast(),
         (CAP_PROCESS, 1) => core::ptr::from_ref(&PROCESS).cast(),
         (CAP_PROCESS, 2) => core::ptr::from_ref(&PROCESS_V2).cast(),
+        #[cfg(feature = "hati-memory-stats")]
+        (CAP_PROCESS, 3) => core::ptr::from_ref(&PROCESS_V3).cast(),
+        (CAP_PROCESS, 4) => core::ptr::from_ref(&PROCESS_V4).cast(),
         (CAP_TEXT_WEBSOCKET, 1) => core::ptr::from_ref(&TEXT_WEBSOCKET).cast(),
         (CAP_TEXT_WEBSOCKET, 2) if crate::native_async_websocket::available() =>
             core::ptr::from_ref(&ASYNC_TEXT_WEBSOCKET).cast(),
@@ -2508,6 +2893,8 @@ unsafe extern "C" fn get_interface(id: u32, version: u32, output: *mut *const c_
             core::ptr::from_ref(&BOUNDED_ASYNC_TEXT_WEBSOCKET).cast(),
         (CAP_TEXT_WEBSOCKET, 5) if crate::native_async_websocket::available() =>
             core::ptr::from_ref(&RESIZABLE_ASYNC_TEXT_WEBSOCKET).cast(),
+        (CAP_TEXT_WEBSOCKET, 6) if crate::native_async_websocket::available() =>
+            core::ptr::from_ref(&STREAMING_ASYNC_TEXT_WEBSOCKET).cast(),
         (CAP_AUTHENTICATED_GET, 1) => core::ptr::from_ref(&AUTHENTICATED_GET).cast(),
         (CAP_AUTHENTICATED_GET, 2) if crate::native_async_http::available() =>
             core::ptr::from_ref(&ASYNC_AUTHENTICATED_GET).cast(),
@@ -2515,9 +2902,13 @@ unsafe extern "C" fn get_interface(id: u32, version: u32, output: *mut *const c_
             core::ptr::from_ref(&STREAM_AUTHENTICATED_GET).cast(),
         (CAP_AUTHENTICATED_GET, 4) if crate::native_stream_http::public_available() =>
             core::ptr::from_ref(&STREAM_PUBLIC_GET).cast(),
+        (CAP_AUTHENTICATED_GET, 5) if crate::native_stream_http::public_available() =>
+            core::ptr::from_ref(&LARGE_STREAM_GET).cast(),
         (CAP_HTTPS_LISTENER, 1) if crate::native_https::available() => core::ptr::from_ref(&HTTPS_LISTENER).cast(),
         (CAP_HTTPS_LISTENER, 2) if crate::native_https::streaming_available() =>
             core::ptr::from_ref(&STREAMING_HTTPS_LISTENER).cast(),
+        (CAP_HTTPS_LISTENER, 3) if crate::native_https::streaming_available() =>
+            core::ptr::from_ref(&RESPONSE_STREAMING_HTTPS_LISTENER).cast(),
         _ => {
             sys::debug_text(&format!("Native app: unsupported capability {id} version {version}"));
             return UNSUPPORTED;

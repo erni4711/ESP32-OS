@@ -8,6 +8,7 @@ unsafe extern "C" {
         context: *mut c_void, output: *mut *mut c_void,
     ) -> c_int;
     fn hati_ws_close(socket: *mut c_void);
+    fn esp32os_ws_set_streaming(socket: *mut c_void, enabled: c_int) -> c_int;
     fn hati_ws_send(socket: *mut c_void, message: *mut c_char, len: c_int) -> c_int;
     fn hati_ws_receive(socket: *mut c_void, buffer: *mut c_char, capacity: c_int) -> c_int;
     fn esp32os_ws_send_controlled(
@@ -16,6 +17,10 @@ unsafe extern "C" {
     ) -> c_int;
     fn esp32os_ws_receive_controlled(
         socket: *mut c_void, buffer: *mut c_char, capacity: c_int,
+        active: unsafe extern "C" fn(*mut c_void) -> c_int, context: *mut c_void,
+    ) -> c_int;
+    fn esp32os_ws_receive_chunk_controlled(
+        socket: *mut c_void, buffer: *mut c_char, capacity: c_int, length: *mut c_int, flags: *mut c_int,
         active: unsafe extern "C" fn(*mut c_void) -> c_int, context: *mut c_void,
     ) -> c_int;
 }
@@ -65,6 +70,34 @@ impl kern::native_websocket::Socket for NativeSocket {
                 websocket_active, (&mut active as *mut &dyn Fn() -> bool).cast())
         };
         if result == -43 { Err(result) } else if result < 0 { Err(-9) } else { Ok(result as usize) }
+    }
+
+    fn receive_chunk_controlled(
+        &mut self, output: &mut [u8], mut active: &dyn Fn() -> bool,
+    ) -> Result<Option<kern::native_websocket::ReceiveChunk>, i32> {
+        if !(4..=4096).contains(&output.len()) { return Err(-33); }
+        let mut length = 0;
+        let mut flags = 0;
+        let result = unsafe {
+            esp32os_ws_receive_chunk_controlled(
+                self.handle, output.as_mut_ptr().cast(), output.len() as c_int, &mut length, &mut flags,
+                websocket_active, (&mut active as *mut &dyn Fn() -> bool).cast(),
+            )
+        };
+        match result {
+            0 => Ok(None),
+            1 if length >= 0 && length as usize <= output.len() && flags & !3 == 0 =>
+                Ok(Some(kern::native_websocket::ReceiveChunk {
+                    length: length as usize, start: flags & 1 != 0, end: flags & 2 != 0,
+                })),
+            -43 => Err(result),
+            _ => Err(-9),
+        }
+    }
+
+    fn set_streaming(&mut self, enabled: bool) -> Result<(), i32> {
+        let result = unsafe { esp32os_ws_set_streaming(self.handle, c_int::from(enabled)) };
+        if result == 0 { Ok(()) } else if result == -33 { Err(result) } else { Err(-9) }
     }
 }
 

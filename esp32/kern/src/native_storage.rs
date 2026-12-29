@@ -71,11 +71,14 @@ impl State {
         Ok(handle)
     }
 
-    fn root(&self, pid: u32, handle: u32) -> Result<&'static str, i32> {
-        self.namespaces.iter().flatten()
+    fn file_root(&self, pid: u32, handle: u32, name: &str) -> Result<&'static str, i32> {
+        let entry = self.namespaces.iter().flatten()
             .find(|entry| pid != 0 && handle != 0 && entry.owner == pid && entry.handle == handle)
-            .map(|entry| entry.root)
-            .ok_or(crate::native_ipc::NO_PEER)
+            .ok_or(crate::native_ipc::NO_PEER)?;
+        let valid = valid_file_name(name) || (entry.name.eq_ignore_ascii_case("hati")
+            && name.strip_prefix("ha.cache/").is_some_and(valid_file_name));
+        if !valid { return Err(crate::native_ipc::INVALID); }
+        Ok(entry.root)
     }
 
     fn settings(&self, pid: u32, handle: u32) -> Result<Settings, i32> {
@@ -130,6 +133,11 @@ pub(crate) fn valid_file_name(name: &str) -> bool {
         && !name.as_bytes().get(name.len().saturating_sub(4)..).unwrap_or_default().eq_ignore_ascii_case(b".bak")
 }
 
+pub(crate) fn valid_relative_file_name(name: &str) -> bool {
+    name.len() <= 64 && (valid_file_name(name)
+        || name.strip_prefix("ha.cache/").is_some_and(valid_file_name))
+}
+
 static STATE: Mutex<State> = Mutex::new(State::new());
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
@@ -171,16 +179,17 @@ pub(crate) fn process_end(pid: u32) {
 }
 
 pub(crate) fn read(pid: u32, handle: u32, name: &str, offset: u32, output: &mut [u8]) -> i32 {
-    if !valid_file_name(name) { return crate::native_ipc::INVALID; }
-    with_state(|state| match state.root(pid, handle) {
+    with_state(|state| match state.file_root(pid, handle, name) {
         Ok(root) => crate::datei::atomar_lesen(&format!("{root}/{name}"), u64::from(offset), output),
         Err(error) => error,
     })
 }
 
 pub(crate) fn replace(pid: u32, handle: u32, name: &str, data: &[u8]) -> i32 {
-    if !valid_file_name(name) { return crate::native_ipc::INVALID; }
-    with_state(|state| match state.root(pid, handle) {
+    with_state(|state| match state.file_root(pid, handle, name) {
+        Ok(root) if root.eq_ignore_ascii_case("/sys/hati") && name.starts_with("ha.cache/") => {
+            crate::native_hati_cache::replace_named(&name["ha.cache/".len()..], data)
+        }
         Ok(root) => crate::datei::atomar_ersetzen(&format!("{root}/{name}"), data),
         Err(error) => error,
     })
@@ -232,14 +241,14 @@ mod tests {
         assert!(matches!(state.settings(2, old), Err(crate::native_ipc::UNSUPPORTED)));
         assert_eq!(state.register_settings("hati", settings), Err(crate::native_ipc::BUSY));
         assert_eq!(state.claim(3, "hati"), Err(crate::native_ipc::BUSY));
-        assert_eq!(state.root(3, old), Err(crate::native_ipc::NO_PEER));
+        assert_eq!(state.file_root(3, old, "file"), Err(crate::native_ipc::NO_PEER));
         state.process_end(2);
         let new = state.claim(3, "hati").unwrap();
         assert_ne!(old, new);
-        assert_eq!(state.root(3, old), Err(crate::native_ipc::NO_PEER));
-        assert_eq!(state.root(3, new), Ok("/daten/hati"));
+        assert_eq!(state.file_root(3, old, "file"), Err(crate::native_ipc::NO_PEER));
+        assert_eq!(state.file_root(3, new, "file"), Ok("/daten/hati"));
         state.release(3, new).unwrap();
-        assert_eq!(state.root(3, new), Err(crate::native_ipc::NO_PEER));
+        assert_eq!(state.file_root(3, new, "file"), Err(crate::native_ipc::NO_PEER));
         assert!(state.register_settings("HATI", settings).is_ok());
         assert_eq!(state.register_settings("hati", settings), Err(crate::native_ipc::BUSY));
         let current = state.claim(4, "hati").unwrap();
@@ -255,5 +264,20 @@ mod tests {
             assert!(!valid_file_name(name), "{name}");
         }
         assert!(valid_file_name("t_f0.json"));
+    }
+
+    #[test]
+    fn only_hati_can_access_valid_cache_files() {
+        let mut state = State::new();
+        state.register("hati", "/sys/hati").unwrap();
+        state.register("other", "/sys/other").unwrap();
+        let hati = state.claim(1, "hati").unwrap();
+        let other = state.claim(2, "other").unwrap();
+        assert_eq!(state.file_root(1, hati, "ha.cache/sensors.json"), Ok("/sys/hati"));
+        for path in ["ha.cache/../secret", "ha.cache/x/y", "ha.cache/file.tmp", "ha.cache/", "HA.CACHE/file"] {
+            assert_eq!(state.file_root(1, hati, path), Err(crate::native_ipc::INVALID));
+        }
+        assert_eq!(state.file_root(2, other, "ha.cache/sensors.json"), Err(crate::native_ipc::INVALID));
+        assert_eq!(state.file_root(2, hati, "ha.cache/sensors.json"), Err(crate::native_ipc::NO_PEER));
     }
 }

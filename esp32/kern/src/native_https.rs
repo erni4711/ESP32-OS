@@ -18,6 +18,8 @@ pub const MAX_REQUEST_BYTES: usize = 72 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 pub const MAX_RESPONSE_METADATA: usize = 4096;
 pub const MAX_CHUNK: usize = 8192;
+pub const MAX_STREAM_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub const STREAM_LENGTH_UNKNOWN: usize = u32::MAX as usize;
 pub const CANCELLED: i32 = -43;
 const MAX_TIMEOUT_MS: u32 = 120_000;
 
@@ -190,6 +192,10 @@ enum Stage {
     Queued,
     Claimed,
     Writing { status: u16, metadata: Vec<u8>, body: Vec<u8>, written: usize },
+    Streaming {
+        status: u16, metadata: Option<Vec<u8>>, body: VecDeque<u8>,
+        length: usize, written: usize, finished: bool,
+    },
     Ready(Response),
     Failed(i32),
 }
@@ -268,6 +274,7 @@ pub struct PendingRequest<'a> {
 pub enum InputAction {
     ReadBody { capacity: usize },
     Response,
+    Stream,
 }
 
 impl PendingRequest<'_> {
@@ -297,6 +304,7 @@ impl PendingRequest<'_> {
                     .ok_or(crate::native_ipc::NO_PEER)?;
                 match request.stage {
                     Stage::Ready(_) => return Ok(InputAction::Response),
+                    Stage::Streaming { .. } => return Ok(InputAction::Stream),
                     Stage::Failed(code) => return Err(code),
                     _ => {}
                 }
@@ -311,6 +319,53 @@ impl PendingRequest<'_> {
                 drop(self.broker.changed.wait_timeout(state, remaining.min(Duration::from_millis(100)))
                     .unwrap_or_else(|error| error.into_inner()).0);
             }
+        }))
+    }
+
+    pub fn stream_head(&self) -> Result<(u16, Vec<u8>, usize), i32> {
+        crate::prozess::geschuetzt(|| crate::prozess::kern_abschnitt(|| {
+            let mut state = self.broker.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.expire(Instant::now());
+            let request = state.requests.iter_mut().find(|request|
+                request.listener == self.listener && request.id == self.id)
+                .ok_or(crate::native_ipc::NO_PEER)?;
+            match &mut request.stage {
+                Stage::Streaming { status, metadata, length, .. } =>
+                    Ok((*status, metadata.take().ok_or(crate::native_ipc::INVALID)?, *length)),
+                Stage::Failed(code) => Err(*code),
+                _ => Err(crate::native_ipc::INVALID),
+            }
+        }))
+    }
+
+    pub fn read_stream(&self, output: &mut [u8], check: &mut dyn FnMut() -> Result<bool, i32>) -> Result<usize, i32> {
+        if output.is_empty() || output.len() > MAX_CHUNK { return Err(crate::native_ipc::INVALID); }
+        crate::prozess::geschuetzt(|| crate::prozess::kern_abschnitt(|| loop {
+            if !check()? { return Err(CANCELLED); }
+            let mut state = self.broker.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.expire(Instant::now());
+            let request = state.requests.iter_mut().find(|request|
+                request.listener == self.listener && request.id == self.id)
+                .ok_or(crate::native_ipc::NO_PEER)?;
+            match &mut request.stage {
+                Stage::Streaming { metadata: None, body, finished, .. } => {
+                    if !body.is_empty() {
+                        let count = output.len().min(body.len());
+                        for item in &mut output[..count] {
+                            *item = body.pop_front().ok_or(crate::native_ipc::INVALID)?;
+                        }
+                        self.broker.changed.notify_all();
+                        return Ok(count);
+                    }
+                    if *finished { return Ok(0); }
+                }
+                Stage::Failed(code) => return Err(*code),
+                _ => return Err(crate::native_ipc::INVALID),
+            }
+            let remaining = request.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() { continue; }
+            drop(self.broker.changed.wait_timeout(state, remaining.min(Duration::from_millis(100)))
+                .unwrap_or_else(|error| error.into_inner()).0);
         }))
     }
 
@@ -646,6 +701,59 @@ impl Broker {
                 std::mem::replace(&mut request.stage, Stage::Claimed)
             else { return Err(crate::native_ipc::INVALID) };
             request.stage = Stage::Ready(Response { status, metadata, body });
+            Ok(())
+        })
+    }
+
+    pub fn begin_stream(&self, owner: u32, listener: u32, id: u32, status: u16, metadata: &[u8], length: usize) -> Result<(), i32> {
+        if !(200..=599).contains(&status) || matches!(status, 204 | 205 | 304)
+            || metadata.len() > MAX_RESPONSE_METADATA
+            || (length != STREAM_LENGTH_UNKNOWN && length > MAX_STREAM_RESPONSE_BYTES)
+        { return Err(crate::native_ipc::INVALID); }
+        self.request(owner, listener, id, |request| {
+            if !matches!(request.stage, Stage::Claimed) || request.incoming.is_none() {
+                return Err(crate::native_ipc::BUSY);
+            }
+            let mut copied = crate::prozess::system_puffer(metadata.len()).ok_or(crate::native_ipc::NO_MEMORY)?;
+            copied.copy_from_slice(metadata);
+            esp32os_http_wire::decode_response_headers(&copied).map_err(|_| crate::native_ipc::INVALID)?;
+            let mut body = VecDeque::new();
+            body.try_reserve_exact(MAX_CHUNK).map_err(|_| crate::native_ipc::NO_MEMORY)?;
+            request.stage = Stage::Streaming { status, metadata: Some(copied), body, length, written: 0, finished: false };
+            Ok(())
+        })
+    }
+
+    pub fn write_stream(&self, owner: u32, listener: u32, id: u32, offset: usize, data: &[u8]) -> Result<(), i32> {
+        if data.is_empty() || data.len() > MAX_CHUNK { return Err(crate::native_ipc::INVALID); }
+        self.request(owner, listener, id, |request| {
+            let Stage::Streaming { body, length, written, finished, .. } = &mut request.stage
+                else { return Err(crate::native_ipc::INVALID) };
+            let limit = if *length == STREAM_LENGTH_UNKNOWN { MAX_STREAM_RESPONSE_BYTES } else { *length };
+            if *finished || offset != *written || data.len() > limit.saturating_sub(*written) {
+                return Err(crate::native_ipc::INVALID);
+            }
+            if data.len() > MAX_CHUNK - body.len() { return Err(crate::native_ipc::BUSY); }
+            body.extend(data.iter().copied());
+            *written += data.len();
+            Ok(())
+        })
+    }
+
+    pub fn finish_stream(&self, owner: u32, listener: u32, id: u32) -> Result<(), i32> {
+        self.request(owner, listener, id, |request| {
+            let Stage::Streaming { length, written, finished, .. } = &mut request.stage
+                else { return Err(crate::native_ipc::INVALID) };
+            if *finished || (*length != STREAM_LENGTH_UNKNOWN && *written != *length) { return Err(crate::native_ipc::INVALID); }
+            *finished = true;
+            Ok(())
+        })
+    }
+
+    pub fn abort_stream(&self, owner: u32, listener: u32, id: u32) -> Result<(), i32> {
+        self.request(owner, listener, id, |request| {
+            if !matches!(request.stage, Stage::Streaming { .. }) { return Err(crate::native_ipc::INVALID); }
+            request.stage = Stage::Failed(CANCELLED);
             Ok(())
         })
     }

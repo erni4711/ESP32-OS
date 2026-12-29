@@ -97,6 +97,23 @@ static void test_display(int32_t width, int32_t height, const char *image)
     assert(hatidart_ui_update(ui, &state) == 0);
     render();
     check_bounds(ui->root, width, height);
+    if (width == 640 && height == 400) {
+        state.warning = "Save unavailable - choose New game to replace saved state";
+        state.over = 1;
+        assert(hatidart_ui_update(ui, &state) == 0);
+        render();
+        check_bounds(ui->root, width, height);
+        lv_area_t notice, warning, winner, next_player;
+        lv_obj_get_coords(ui->notice, &notice);
+        lv_obj_get_coords(ui->warning, &warning);
+        lv_obj_get_coords(ui->players[0], &winner);
+        lv_obj_get_coords(ui->players[1], &next_player);
+        assert(notice.y2 < warning.y1 && warning.y2 < winner.y1 && winner.y2 < next_player.y1);
+        state.warning = "";
+        state.over = 0;
+        assert(hatidart_ui_update(ui, &state) == 0);
+        render();
+    }
     assert(flush_count > 0);
     flush_count = flushed_pixels = 0;
     assert(hatidart_ui_update(ui, &state) == 0);
@@ -344,8 +361,25 @@ static void test_display(int32_t width, int32_t height, const char *image)
     lv_deinit();
 }
 
+static void test_display_too_small(int32_t width, int32_t height)
+{
+    lv_init();
+    lv_display_t *display = lv_display_create(width, height);
+    assert(display);
+    void *ui = (void *) 1;
+    assert(hatidart_ui_create(&ui) == INVALID && ui == NULL);
+    lv_display_delete(display);
+    lv_deinit();
+}
+
 int main(int argc, char **argv)
 {
+    test_display_too_small(639, 400);
+    test_display_too_small(640, 399);
+    test_display(640, 400, NULL);
+    flush_count = flushed_pixels = 0;
+    test_display(800, 480, NULL);
+    flush_count = flushed_pixels = 0;
     test_display(1280, 720, argc > 1 ? argv[1] : NULL);
     flush_count = flushed_pixels = 0;
     test_display(690, 668, NULL);

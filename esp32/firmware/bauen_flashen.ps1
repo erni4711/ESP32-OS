@@ -92,6 +92,10 @@ param(
     [switch]$HatiEappWebSocket,
     # Unverifizierter HTTP-Streaming-Client; nur mit HatiEapps.
     [switch]$HatiEappStreamHttp,
+    # Optional process-heap diagnostics for HATi Services.
+    [switch]$HatiMemoryStats,
+    [string]$BuildDirectory = '',
+    [string]$ComponentCachePath = 'C:\ec',
     # Release-Firmware: ohne WLAN-Zugangsdaten, mit Prüfung (siehe Kopf)
     [switch]$Release,
     # Board nach dem Aufspielen nicht starten (erster Start erst beim
@@ -160,6 +164,9 @@ if ($HatiEappWebSocket -and -not $HatiEapps) {
 }
 if ($HatiEappStreamHttp -and -not $HatiEapps) {
     throw 'HatiEappStreamHttp requires -HatiEapps'
+}
+if ($HatiMemoryStats -and -not $HatiEapps) {
+    throw 'HatiMemoryStats requires -HatiEapps'
 }
 if ($ChipRevision -eq 'rev3_x' -and $Board -ne 'waveshare-lcd-x') {
     throw 'ChipRevision rev3_x is supported by this script only for waveshare-lcd-x'
@@ -230,6 +237,7 @@ function Test-ReleasePfade([string]$pfad) {
     Write-Host "Release-Pruefung $(Split-Path -Leaf $pfad): keine lokalen Pfade"
 }
 $isoliert = $Board -eq 'waveshare-lcd-x'
+if ($BuildDirectory -and -not $isoliert) { throw 'BuildDirectory is supported only for isolated LCD-X builds' }
 $bauRepo = if ($isoliert) { $repo } else { 'O:' }
 # LCD-X-Bauten teilen weder ein Laufwerk noch erzeugte Dateien mit anderen Checkouts.
 if (-not $isoliert -or $repo.Contains('%') -or $repo.Contains("'")) {
@@ -270,6 +278,7 @@ if ($HatiEappsNoAutostart) { $eo += 'd' }
 if ($HatiEappHttps) { $eo += 'h' }
 if ($HatiEappWebSocket) { $eo += 'w' }
 if ($HatiEappStreamHttp) { $eo += 's' }
+if ($HatiMemoryStats) { $eo += 'm' }
 if ($NativeGlobalHeap) { $eo += 'g' }
 if ($FixedFramebuffers) { $eo += 'f' }
 # ESP-IDF erlaubt unter Windows maximal zehn Zeichen im Build-Ordnernamen.
@@ -279,9 +288,18 @@ if ((Split-Path $eo -Leaf).Length -gt 10) {
     $eo = "C:\$kurzBoard$kurzRevision$($eo.Substring($eoBasis.Length))"
 }
 if ($isoliert) {
-    $cacheKey = [Text.Encoding]::UTF8.GetBytes("$($repo.ToLowerInvariant())|$eo")
-    $cacheHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($cacheKey)).Replace('-', '').Substring(0, 8).ToLowerInvariant()
-    $eo = "C:\e$cacheHash"
+    if ($BuildDirectory) {
+        $requestedBuild = [IO.Path]::GetFullPath($BuildDirectory)
+        if ([IO.Path]::GetDirectoryName($requestedBuild) -ne 'C:\' -or
+            (Split-Path -Leaf $requestedBuild).Length -gt 10) {
+            throw 'BuildDirectory must be a direct child of C:\ with a name of at most 10 characters'
+        }
+        $eo = $requestedBuild
+    } else {
+        $cacheKey = [Text.Encoding]::UTF8.GetBytes("$($repo.ToLowerInvariant())|$eo")
+        $cacheHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($cacheKey)).Replace('-', '').Substring(0, 8).ToLowerInvariant()
+        $eo = "C:\e$cacheHash"
+    }
     Write-Host "Isolated LCD-X build: $eo"
 }
 $groesse = if ($Board -eq 'guition') { '16mb' } else { '32mb' }
@@ -352,7 +370,13 @@ if ($Board -eq 'waveshare-lcd-x') {
 }
 # Zwischenspeicher des Komponenten-Managers mit kurzem Pfad: esp_hosted
 # enthält Beispiele mit sehr tiefen Ordnern (Windows-Grenze 260 Zeichen).
-$env:IDF_COMPONENT_CACHE_PATH = 'C:\ec'
+$componentCachePath = [IO.Path]::GetFullPath($ComponentCachePath)
+if ($ComponentCachePath -ne 'C:\ec' -and
+    $componentCachePath.Length -gt 10) {
+    throw 'A custom ComponentCachePath must have at most 10 characters'
+}
+$env:ESP32OS_EC = $componentCachePath
+$env:IDF_COMPONENT_CACHE_PATH = $componentCachePath
 # Testnetz (W0): nur aus der lokalen Datei wlan.local, nie ausgeben
 Remove-Item Env:ESP32OS_WLAN_SSID, Env:ESP32OS_WLAN_PASSWORT -ErrorAction SilentlyContinue
 if ($Wlan) {
@@ -386,6 +410,9 @@ if ($HatiPreview) {
 }
 if ($NativeGlobalHeap) {
     foreach ($p in $programme | Where-Object { $_.Name -eq 'esp32os' }) { $p.Merkmal += ',native-global-heap' }
+}
+if ($HatiMemoryStats) {
+    foreach ($p in $programme | Where-Object { $_.Name -eq 'esp32os' }) { $p.Merkmal += ',hati-memory-stats' }
 }
 if ($HatiLayout12M) {
     foreach ($p in $programme) { $p.Merkmal += ',experimental-hati-layout-12m' }
@@ -457,7 +484,7 @@ try {
     $stempel = "$eo\doom_c.stamp"
     New-Item -ItemType Directory -Force $eo | Out-Null
     # (auch die angepasste esp_hosted-Kopie unter C:\ec, siehe komponenten_holen.py)
-    $neuste = Get-ChildItem "$bauRepo\esp32\doom\doomgeneric", "$bauRepo\esp32\quake\quakegeneric", "$bauFirmware\komponenten", "$bauRepo\esp32\kolibri\kolibri_c", "$bauRepo\esp32\kolibri\c", "$bauRepo\esp32\kolibri\include", "$bauRepo\esp32\netsurf\c", C:\ec\v3.1.0 -File -Recurse | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    $neuste = Get-ChildItem "$bauRepo\esp32\doom\doomgeneric", "$bauRepo\esp32\quake\quakegeneric", "$bauFirmware\komponenten", "$bauRepo\esp32\kolibri\kolibri_c", "$bauRepo\esp32\kolibri\c", "$bauRepo\esp32\kolibri\include", "$bauRepo\esp32\netsurf\c", "$componentCachePath\v3.1.0" -File -Recurse | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if (-not (Test-Path $stempel) -or $neuste.LastWriteTime -gt (Get-Item $stempel).LastWriteTime) {
         (Get-Item "$bauFirmware\sdkconfig.defaults").LastWriteTime = Get-Date
         New-Item -ItemType File -Force $stempel | Out-Null

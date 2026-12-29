@@ -16,6 +16,73 @@ static INVALID_RESULT: AtomicI32 = AtomicI32::new(0);
 static LAUNCH_MEMORY_FAILURE: AtomicBool = AtomicBool::new(false);
 const KB: usize = 1024;
 
+#[cfg(all(feature = "hati-memory-stats", not(feature = "native-global-heap")))]
+#[test]
+fn heap_peak_excludes_stack_blocks_and_tracks_reallocation() {
+    let mut region = vec![0u64; 128 * KB / 8];
+    let heap = unsafe { &*Heap::anlegen(region.as_mut_ptr().cast(), 128 * KB) };
+    let first = heap.alloc(KB, 16);
+    let before_stack = heap.heap_belegt();
+    let stack = unsafe { prozess::stapel_holen(0, heap, 32 * KB) };
+    assert!(!first.is_null() && !stack.is_null());
+    assert_eq!(heap.heap_belegt(), before_stack);
+    assert_eq!(heap.heap_spitze(), before_stack);
+    let second = heap.alloc(2 * KB, 8);
+    let both = heap.heap_belegt();
+    assert!(both >= before_stack + 2 * KB);
+    assert_eq!(heap.heap_spitze(), both);
+    assert!(unsafe { prozess::stapel_frei(heap, stack) });
+    assert_eq!(heap.heap_belegt(), both);
+    assert!(unsafe { heap.free(second) });
+    assert_eq!(heap.heap_belegt(), before_stack);
+    assert_eq!(heap.heap_spitze(), both);
+    assert!(unsafe { heap.vergroessern(first, 4 * KB) });
+    assert!(heap.heap_belegt() >= 4 * KB);
+    assert_eq!(heap.heap_spitze(), both.max(heap.heap_belegt()));
+    assert!(unsafe { heap.free(first) });
+    assert_eq!(heap.heap_belegt(), 0);
+}
+
+#[cfg(all(feature = "hati-memory-stats", not(feature = "native-global-heap")))]
+#[test]
+fn heap_peak_includes_temporary_blocks_during_shrink() {
+    let mut region = vec![0u64; 128 * KB / 8];
+    let heap = unsafe { &*Heap::anlegen(region.as_mut_ptr().cast(), 128 * KB) };
+    let block = heap.alloc(8 * KB, 16);
+    assert!(!block.is_null());
+    let initial = heap.heap_belegt();
+    let shrunk = unsafe { heap.verkleinern(block, 4 * KB) };
+    assert!(heap.heap_spitze() >= initial + 4 * KB);
+    assert!(unsafe { heap.free(shrunk) });
+    assert_eq!(heap.heap_belegt(), 0);
+}
+
+#[cfg(all(feature = "hati-memory-stats", not(feature = "native-global-heap")))]
+#[test]
+fn heap_accounting_remains_consistent_during_concurrent_stack_changes() {
+    let mut region = vec![0u64; 512 * KB / 8];
+    let heap = unsafe { &*Heap::anlegen(region.as_mut_ptr().cast(), 512 * KB) };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..500 {
+                let stack = unsafe { prozess::stapel_holen(0, heap, 16 * KB) };
+                assert!(!stack.is_null());
+                assert!(unsafe { prozess::stapel_frei(heap, stack) });
+            }
+        });
+        scope.spawn(|| {
+            for _ in 0..500 {
+                let block = heap.alloc(KB, 16);
+                assert!(!block.is_null());
+                assert!(unsafe { heap.free(block) });
+            }
+        });
+    });
+    assert_eq!(heap.belegt(), 0);
+    assert_eq!(heap.heap_belegt(), 0);
+    assert!(heap.heap_spitze() >= KB && heap.heap_spitze() < 2 * KB);
+}
+
 fn capture_debug(line: &str) {
     DEBUG_LINES.lock().unwrap().push(line.to_owned());
 }
@@ -61,6 +128,57 @@ fn app() {
     let peak = vec![9u8; 24 * KB];
     std::hint::black_box(&peak);
     drop(peak);
+    #[cfg(feature = "hati-memory-stats")]
+    {
+        let mut process_table: *const c_void = core::ptr::null();
+        assert_eq!(unsafe { (native::API.get_interface)(native::CAP_PROCESS, 3, &mut process_table) }, 0);
+        let process = unsafe { &*process_table.cast::<native::ProcessInterfaceV3>() };
+        assert_eq!(unsafe { (process.memory)(core::ptr::null_mut()) }, native::INVALID_APP);
+        kern::grafik::TEST_SYSTEM_GESAMT.store(7 * 1024 * KB, SeqCst);
+        kern::netz::TEST_INTERN_FREI.store(256 * KB, SeqCst);
+        let mut memory = native::ProcessMemory::default();
+        assert_eq!(unsafe { (process.memory)(&mut memory) }, 0);
+        assert_eq!(memory.system_psram_free_bytes, 7 * 1024 * KB as u32);
+        assert_eq!(memory.system_internal_free_bytes, 256 * KB as u32);
+        assert_eq!(memory.private_heap_reserve_uses, kern::sys::notreserve_benutzt() as u32);
+        assert_eq!(memory.websocket_receive_current_bytes, 0);
+        assert_eq!(memory.websocket_receive_peak_bytes, 0);
+        assert_eq!(memory.stack_bytes, 48 * KB as u32);
+        assert!(memory.current_bytes >= 8 * KB as u32);
+        assert!(memory.peak_bytes >= memory.current_bytes + 20 * KB as u32);
+        assert!(memory.private_heap_current_bytes >= 8 * KB as u32);
+        assert!(memory.private_heap_peak_bytes >= memory.private_heap_current_bytes + 20 * KB as u32);
+        assert!(memory.current_bytes >= memory.stack_bytes);
+        assert!(memory.private_heap_current_bytes > memory.current_bytes - memory.stack_bytes);
+        assert!(memory.private_heap_current_bytes < memory.current_bytes);
+        assert_eq!(memory.global_heap, 0);
+        let sdk = unsafe { esp32os_app::App::from_raw(core::ptr::from_ref(&native::API).cast()) }.unwrap();
+        let sdk_memory = sdk.process().unwrap().memory().unwrap();
+        assert_eq!(sdk_memory.current_bytes, memory.current_bytes);
+        assert_eq!(sdk_memory.peak_bytes, memory.peak_bytes);
+        assert_eq!(sdk_memory.stack_bytes, memory.stack_bytes);
+        assert_eq!(sdk_memory.global_heap, memory.global_heap);
+        assert_eq!(sdk_memory.private_heap_current_bytes, memory.private_heap_current_bytes);
+        assert_eq!(sdk_memory.private_heap_peak_bytes, memory.private_heap_peak_bytes);
+        assert_eq!(sdk_memory.system_psram_free_bytes, memory.system_psram_free_bytes);
+        assert_eq!(sdk_memory.system_internal_free_bytes, memory.system_internal_free_bytes);
+        assert_eq!(sdk_memory.private_heap_reserve_uses, memory.private_heap_reserve_uses);
+        assert_eq!(sdk_memory.websocket_receive_current_bytes, memory.websocket_receive_current_bytes);
+        assert_eq!(sdk_memory.websocket_receive_peak_bytes, memory.websocket_receive_peak_bytes);
+        assert!(sys::notreserve_anlegen(KB));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let heap_address = loop {
+            if let Some(address) = STACKS.lock().unwrap().first().map(|stack| stack.2) {
+                break address;
+            }
+            assert!(Instant::now() < deadline, "waiting for process heap");
+            std::thread::yield_now();
+        };
+        assert!(unsafe { &*(heap_address as *const Heap) }.notreserve_freigeben());
+        assert_eq!(sdk.process().unwrap().memory().unwrap().private_heap_reserve_uses, 1);
+        kern::grafik::TEST_SYSTEM_GESAMT.store(usize::MAX, SeqCst);
+        kern::netz::TEST_INTERN_FREI.store(usize::MAX, SeqCst);
+    }
     sys::fenster(39, 29, 0x01000000, 0, Some("memory"));
     let mut table: *const c_void = core::ptr::null();
     let images = unsafe {
@@ -129,6 +247,16 @@ static LAUNCHER: ProgrammEintrag = ProgrammEintrag {
 fn reservations_diagnostics_and_external_memory_follow_the_process_lifetime() {
     kern::init(&BOARD, &[]);
     sys::debug_ausgabe_setzen(capture_debug);
+    let sdk = unsafe { esp32os_app::App::from_raw(core::ptr::from_ref(&native::API).cast()) }.unwrap();
+    let mut process_v4 = core::ptr::null();
+    assert_eq!(unsafe { (native::API.get_interface)(native::CAP_PROCESS, 4, &mut process_v4) }, 0);
+    let process_v4 = unsafe { &*process_v4.cast::<native::ProcessInterfaceV4>() };
+    assert_eq!(process_v4.base.base.version, 4);
+    assert_eq!(process_v4.base.base.struct_size as usize, core::mem::size_of::<native::ProcessInterfaceV4>());
+    #[cfg(feature = "hati-memory-stats")]
+    assert_eq!(sdk.process().unwrap().memory(), Err(esp32os_app::Error::INVALID));
+    #[cfg(not(feature = "hati-memory-stats"))]
+    assert_eq!(sdk.process().unwrap().memory(), Err(esp32os_app::Error::UNSUPPORTED));
     kern::fenster::bildschirm(80, 60);
     let memory = MemoryRequirements::new(96, 48).unwrap();
     let pid = prozess::starte_mit_reservierung(&ENTRY, "", memory).unwrap();

@@ -808,13 +808,8 @@ fn serve_attached(
                 _ => INVALID,
             },
             Request::Close if index.is_some() => {
-                app.log("LVGL service [DIAG-CLOSE]: request received")?;
-                let reply = reply_status(ipc, message.peer, message.request_id, 0);
-                if reply.is_err() {
-                    app.log("LVGL service [DIAG-CLOSE]: reply failed")?;
+                if reply_status(ipc, message.peer, message.request_id, 0).is_err() {
                     app.log("LVGL service: unable to acknowledge client close")?;
-                } else {
-                    app.log("LVGL service [DIAG-CLOSE]: reply sent")?;
                 }
                 sessions.remove(ipc, index.ok_or(Error::INVALID)?, false)?;
                 pointer_down = false;

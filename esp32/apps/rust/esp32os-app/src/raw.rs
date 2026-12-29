@@ -192,6 +192,14 @@ pub struct TextWebSocketV5 {
 }
 
 #[repr(C)]
+pub struct TextWebSocketV6 {
+    pub base: TextWebSocketV5,
+    pub start_stream: unsafe extern "C" fn(*const u8, u32, *const u8, u32, *const u8, u32, u32) -> i32,
+    pub receive_chunk: unsafe extern "C" fn(u32, *mut u8, u32, *mut u32) -> i32,
+    pub set_streaming: unsafe extern "C" fn(u32, u32) -> i32,
+}
+
+#[repr(C)]
 pub struct AuthenticatedGetV1 {
     pub version: u32,
     pub struct_size: u32,
@@ -273,6 +281,15 @@ pub struct HttpsListenerV2 {
 }
 
 #[repr(C)]
+pub struct HttpsListenerV3 {
+    pub base: HttpsListenerV2,
+    pub begin_stream: unsafe extern "C" fn(u32, u32, u32, *const u8, u32, u32) -> i32,
+    pub write_stream: unsafe extern "C" fn(u32, u32, u32, *const u8, u32) -> i32,
+    pub finish_stream: unsafe extern "C" fn(u32, u32) -> i32,
+    pub abort_stream: unsafe extern "C" fn(u32, u32) -> i32,
+}
+
+#[repr(C)]
 pub struct WallClockV1 {
     pub version: u32,
     pub struct_size: u32,
@@ -286,6 +303,28 @@ pub struct AtomicStorageV1 {
     pub struct_size: u32,
     pub read: unsafe extern "C" fn(*const u8, u32, u32, *mut u8, u32) -> i32,
     pub replace: unsafe extern "C" fn(*const u8, u32, *const u8, u32) -> i32,
+}
+
+#[repr(C)]
+pub struct HatiCacheV1 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub claim: unsafe extern "C" fn() -> i32,
+    pub release: unsafe extern "C" fn(u32) -> i32,
+    pub read: unsafe extern "C" fn(u32, *const u8, u32, u32, *mut u8, u32) -> i32,
+    pub reset: unsafe extern "C" fn(u32, *const u8, u32) -> i32,
+    pub append: unsafe extern "C" fn(u32, *const u8, u32, u32, *const u8, u32) -> i32,
+    pub manifest: unsafe extern "C" fn(u32, *const u8, u32) -> i32,
+}
+
+#[repr(C)]
+pub struct HatiExportV1 {
+    pub version: u32,
+    pub struct_size: u32,
+    pub begin: unsafe extern "C" fn() -> i32,
+    pub append: unsafe extern "C" fn(u32, u32, *const u8, u32) -> i32,
+    pub finish: unsafe extern "C" fn(u32) -> i32,
+    pub abort: unsafe extern "C" fn(u32) -> i32,
 }
 
 #[repr(C)]
@@ -405,6 +444,34 @@ pub struct ProcessV2 {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct ProcessMemory {
+    pub current_bytes: u32,
+    pub peak_bytes: u32,
+    pub stack_bytes: u32,
+    pub global_heap: u32,
+    pub private_heap_current_bytes: u32,
+    pub private_heap_peak_bytes: u32,
+    pub system_psram_free_bytes: u32,
+    pub system_internal_free_bytes: u32,
+    pub private_heap_reserve_uses: u32,
+    pub websocket_receive_current_bytes: u32,
+    pub websocket_receive_peak_bytes: u32,
+}
+
+#[repr(C)]
+pub struct ProcessV3 {
+    pub base: ProcessV2,
+    pub memory: unsafe extern "C" fn(*mut ProcessMemory) -> i32,
+}
+
+#[repr(C)]
+pub struct ProcessV4 {
+    pub base: ProcessV2,
+    pub terminate_out_of_memory: unsafe extern "C" fn() -> !,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct FontInfo {
     pub size: u32,
     pub height: u32,
@@ -502,16 +569,21 @@ const _: () = {
     assert!(core::mem::size_of::<FrameCopyBenchmarkV1>() == 12);
     assert!(core::mem::size_of::<FrameCopyTimings>() == 56);
     assert!(core::mem::size_of::<ProcessV1>() == 20);
+    assert!(core::mem::size_of::<ProcessV2>() == 24);
+    assert!(core::mem::size_of::<ProcessV3>() == 28);
+    assert!(core::mem::size_of::<ProcessMemory>() == 44);
     assert!(core::mem::size_of::<ClockV2>() == 16);
     assert!(core::mem::size_of::<TextWebSocketV1>() == 24);
     assert!(core::mem::size_of::<TextWebSocketV2>() == 36);
     assert!(core::mem::size_of::<TextWebSocketV3>() == 40);
     assert!(core::mem::size_of::<TextWebSocketV4>() == 52);
     assert!(core::mem::size_of::<TextWebSocketV5>() == 56);
+    assert!(core::mem::size_of::<TextWebSocketV6>() == 68);
     assert!(core::mem::size_of::<AsyncWebSocketInfo>() == 24);
     assert!(core::mem::size_of::<HttpsRequest>() == 8);
     assert!(core::mem::size_of::<HttpsListenerV1>() == 36);
     assert!(core::mem::size_of::<HttpsListenerV2>() == 40);
+    assert!(core::mem::size_of::<HttpsListenerV3>() == 56);
     assert!(core::mem::size_of::<AuthenticatedGetV1>() == 12);
     assert!(core::mem::size_of::<AuthenticatedGetV2>() == 28);
     assert!(core::mem::size_of::<AuthenticatedGetV3>() == 28);

@@ -34,6 +34,13 @@ impl Drop for SocketPermit {
 
 pub(crate) static SOCKET_POOL: SocketPool = SocketPool::new();
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReceiveChunk {
+    pub length: usize,
+    pub start: bool,
+    pub end: bool,
+}
+
 /// Adapters own all connection data and must not retain caller buffers.
 pub trait Socket: Send {
     fn send(&mut self, data: &[u8]) -> Result<(), i32>;
@@ -46,6 +53,14 @@ pub trait Socket: Send {
     fn receive_controlled(&mut self, output: &mut [u8], active: &dyn Fn() -> bool) -> Result<usize, i32> {
         if !active() { return Err(crate::native_https::CANCELLED); }
         self.receive(output)
+    }
+    fn receive_chunk_controlled(
+        &mut self, _output: &mut [u8], _active: &dyn Fn() -> bool,
+    ) -> Result<Option<ReceiveChunk>, i32> {
+        Err(crate::native_ipc::UNSUPPORTED)
+    }
+    fn set_streaming(&mut self, _enabled: bool) -> Result<(), i32> {
+        Err(crate::native_ipc::UNSUPPORTED)
     }
 }
 

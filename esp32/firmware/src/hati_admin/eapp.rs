@@ -123,6 +123,7 @@ fn create_server(
         max_resp_headers: esp32os_http_wire::MAX_HEADERS + 1,
         uri_match_wildcard: true,
         session_timeout: Duration::from_secs(120),
+        task_caps: esp_idf_svc::sys::MALLOC_CAP_SPIRAM | esp_idf_svc::sys::MALLOC_CAP_8BIT,
         server_certificate: Some(super::server_pem(&identity.certificate)),
         private_key: Some(super::server_pem(&identity.private_key)),
         ..Default::default()
@@ -252,7 +253,8 @@ fn handle_request(
         Ok(size) => size,
         Err(_) => return reject_unread(request, 400, b"Invalid request metadata"),
     };
-    let pending = match kern::native_https::BROKER.enqueue_request_head(listener, &frame[..size], total, 30_000) {
+    let timeout = if request.uri().split('?').next() == Some("/admin/gallery/browse") { 120_000 } else { 30_000 };
+    let pending = match kern::native_https::BROKER.enqueue_request_head(listener, &frame[..size], total, timeout) {
         Ok(pending) => pending,
         Err(-35) => return reject_unread(request, 503, b"Server busy"),
         Err(_) => return reject_unread(request, 503, b"Service unavailable"),
@@ -263,6 +265,36 @@ fn handle_request(
     loop {
         match pending.wait_input(&mut || client_alive(socket)) {
             Ok(kern::native_https::InputAction::Response) => break,
+            Ok(kern::native_https::InputAction::Stream) => {
+                if received < length { prevent_drain(&mut request)?; }
+                let (status, metadata, expected) = pending.stream_head().map_err(|error| error.to_string())?;
+                let decoded = decode_response_headers(&metadata).map_err(|_| "Invalid response headers".to_owned())?;
+                let mut outgoing = Vec::new();
+                outgoing.try_reserve_exact(decoded.clone().count() + usize::from(received < length))
+                    .map_err(|_| "Response header allocation failed".to_owned())?;
+                outgoing.extend(decoded.map(|header| (header.name, header.value)));
+                if received < length { outgoing.push(("Connection", "close")); }
+                let mut output = request.into_response(status, Some(super::status_text(status)), &outgoing)
+                    .map_err(|error| error.to_string())?;
+                let mut sent = 0usize;
+                let mut data = [0u8; 1024];
+                loop {
+                    let size = pending.read_stream(&mut data, &mut || client_alive(socket))
+                        .map_err(|error| format!("HTTPS response stream failed ({error})"))?;
+                    if size == 0 { break; }
+                    let mut offset = 0;
+                    while offset < size {
+                        let written = output.write(&data[offset..size]).map_err(|error| error.to_string())?;
+                        if written == 0 { return Err("HTTP response accepted a zero-byte write".to_owned()); }
+                        offset += written;
+                    }
+                    sent += size;
+                }
+                if expected != kern::native_https::STREAM_LENGTH_UNKNOWN && sent != expected {
+                    return Err("Truncated HTTPS response stream".to_owned());
+                }
+                return Ok(());
+            }
             Ok(kern::native_https::InputAction::ReadBody { capacity }) => {
                 let limit = chunk.len().min(capacity);
                 let count = match request.read(&mut chunk[..limit]) {

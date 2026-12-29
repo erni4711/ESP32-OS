@@ -516,6 +516,86 @@ int main(void) {
     scenario(closed, 2);
     assert(hati_ws_receive(&socket, buffer, 8) == 0);
     assert(hati_ws_receive(&socket, buffer, 8) == -1);
+
+    hati_websocket stream = {0};
+    int length, flags;
+    const read_step chunks[] = {
+        {4, WS_TRANSPORT_OPCODES_TEXT, 10, false, "abcd", 0},
+        {4, WS_TRANSPORT_OPCODES_TEXT, 10, false, "efgh", 0},
+        {2, WS_TRANSPORT_OPCODES_TEXT, 10, false, "ij", 0},
+        {0, WS_TRANSPORT_OPCODES_NONE, 0, true, NULL, 0},
+        {1, WS_TRANSPORT_OPCODES_CONT, 1, true, "k", 0},
+    };
+    scenario(chunks, 5);
+    assert(esp32os_ws_receive_chunk_controlled(&stream, buffer, 4, &length, &flags, active, &active_value) == 1);
+    assert(length == 4 && flags == 1 && memcmp(buffer, "abcd", 4) == 0);
+    assert(esp32os_ws_set_streaming(&stream, 0) == -1);
+    assert(esp32os_ws_receive_chunk_controlled(&stream, buffer, 4, &length, &flags, active, &active_value) == 1);
+    assert(length == 4 && flags == 0 && memcmp(buffer, "efgh", 4) == 0);
+    assert(esp32os_ws_receive_chunk_controlled(&stream, buffer, 4, &length, &flags, active, &active_value) == 1);
+    assert(length == 2 && flags == 0 && memcmp(buffer, "ij", 2) == 0);
+    assert(esp32os_ws_receive_chunk_controlled(&stream, buffer, 4, &length, &flags, active, &active_value) == 0);
+    assert(esp32os_ws_receive_chunk_controlled(&stream, buffer, 4, &length, &flags, active, &active_value) == 1);
+    assert(length == 1 && flags == 2 && buffer[0] == 'k');
+    assert(hati_ws_receive(&stream, buffer, 8) == -1);
+    assert(esp32os_ws_receive_chunk_controlled(&socket, buffer, 4, &length, &flags, active, &active_value) == -1);
+    assert(esp32os_ws_set_streaming(&stream, 0) == 0);
+    scenario(empty_fragments, 3);
+    assert(hati_ws_receive(&stream, buffer, 8) == 3);
+    assert(esp32os_ws_set_streaming(&stream, 1) == 0);
+
+    static char source_5000[5000], chunk_4096[4096];
+    memset(source_5000, 'z', sizeof(source_5000));
+    const read_step oversized_frame[] = {
+        {4096, WS_TRANSPORT_OPCODES_TEXT, 5000, true, source_5000, 0},
+        {904, WS_TRANSPORT_OPCODES_TEXT, 5000, true, source_5000 + 4096, 0},
+    };
+    hati_websocket large_stream = {0};
+    scenario(oversized_frame, 2);
+    assert(esp32os_ws_receive_chunk_controlled(&large_stream, chunk_4096, sizeof(chunk_4096), &length, &flags, active, &active_value) == 1);
+    assert(length == 4096 && flags == 1 && memcmp(chunk_4096, source_5000, 4096) == 0);
+    assert(esp32os_ws_receive_chunk_controlled(&large_stream, chunk_4096, sizeof(chunk_4096), &length, &flags, active, &active_value) == 1);
+    assert(length == 904 && flags == 2 && memcmp(chunk_4096, source_5000 + 4096, 904) == 0);
+    assert(esp32os_ws_receive_chunk_controlled(&large_stream, chunk_4096, 4097, &length, &flags, active, &active_value) == NATIVE_DNS_INVALID);
+
+    hati_websocket empty_stream = {0};
+    const read_step empty[] = {{0, WS_TRANSPORT_OPCODES_TEXT, 0, true, NULL, 0}};
+    scenario(empty, 1);
+    assert(esp32os_ws_receive_chunk_controlled(&empty_stream, buffer, 4, &length, &flags, active, &active_value) == 1);
+    assert(length == 0 && flags == 3);
+    assert(esp32os_ws_receive_chunk_controlled(&empty_stream, buffer, 3, &length, &flags, active, &active_value) == NATIVE_DNS_INVALID);
+
+    hati_websocket delayed_stream = {0};
+    const read_step delayed_payload[] = {
+        {0, WS_TRANSPORT_OPCODES_TEXT, 1, true, NULL, 0},
+        {1, WS_TRANSPORT_OPCODES_TEXT, 1, true, "x", 0},
+    };
+    scenario(delayed_payload, 2);
+    assert(esp32os_ws_receive_chunk_controlled(&delayed_stream, buffer, 4, &length, &flags, active, &active_value) == 0);
+    assert(esp32os_ws_receive_chunk_controlled(&delayed_stream, buffer, 4, &length, &flags, active, &active_value) == 1);
+    assert(length == 1 && flags == 3 && buffer[0] == 'x');
+
+    hati_websocket cancelled_stream = {0};
+    scenario(chunks, 5);
+    active_budget = 2;
+    assert(esp32os_ws_receive_chunk_controlled(&cancelled_stream, buffer, 4, &length, &flags, active, &active_value) == NATIVE_DNS_CANCELLED);
+    assert(step_index == 1 && !cancelled_stream.active && !cancelled_stream.context);
+    active_budget = -1;
+    assert(esp32os_ws_receive_chunk_controlled(&cancelled_stream, buffer, 4, &length, &flags, active, &active_value) == -1);
+
+    hati_websocket failed_stream = {0};
+    scenario(binary, 1);
+    assert(esp32os_ws_receive_chunk_controlled(&failed_stream, buffer, 4, &length, &flags, active, &active_value) == -1);
+    assert(esp32os_ws_receive_chunk_controlled(&failed_stream, buffer, 4, &length, &flags, active, &active_value) == -1);
+    hati_websocket timed_stream = {0};
+    scenario(chunks, 5);
+    assert(esp32os_ws_receive_chunk_controlled(&timed_stream, buffer, 4, &length, &flags, active, &active_value) == 1);
+    now = 60000000;
+    assert(esp32os_ws_receive_chunk_controlled(&timed_stream, buffer, 4, &length, &flags, active, &active_value) == 1);
+    poll_result = 0;
+    assert(esp32os_ws_receive_chunk_controlled(&timed_stream, buffer, 4, &length, &flags, active, &active_value) == 0);
+    now = 120000000;
+    assert(esp32os_ws_receive_chunk_controlled(&timed_stream, buffer, 4, &length, &flags, active, &active_value) == -1);
     puts("HATi WebSocket transport tests passed");
     return 0;
 }

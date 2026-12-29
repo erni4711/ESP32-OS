@@ -566,13 +566,15 @@ pub fn init(pl: &'static Plattform, programme: &'static [ProgrammEintrag]) {
 /// Startet einen Faden (Name, Stapel, Arbeit); false, wenn es nicht ging.
 pub type FadenStart = fn(&'static core::ffi::CStr, usize, Box<dyn FnOnce() + Send>) -> bool;
 
-/// Plattform: Fäden, deren Stapel nicht schnell sein muss (Board: PSRAM statt
-/// des knappen internen Speichers). Vor [`crate::init`] setzen.
+/// Plattformstarter für Fäden mit einem externen Stapel (Board: PSRAM).
+/// Ein erfolgreicher Start muss den Stapel extern belegen. Vor [`crate::init`] setzen.
 static HILFSFADEN: OnceLock<FadenStart> = OnceLock::new();
 
 pub fn hilfsfaden_setzen(f: FadenStart) {
     let _ = HILFSFADEN.set(f);
 }
+
+pub(crate) fn hilfsfaden_hat_externen_stapel() -> bool { HILFSFADEN.get().is_some() }
 
 /// Faden des Systems für etwas, das im Hintergrund wartet oder sucht.
 pub fn hilfsfaden(name: &'static core::ffi::CStr, stapel: usize, f: impl FnOnce() + Send + 'static) -> bool {
@@ -1040,7 +1042,7 @@ pub unsafe fn stapel_holen(_fd: usize, heap: &Heap, size: usize) -> *mut u8 {
                 .map_or(core::ptr::null_mut(), |layout| owner.alloc(layout));
         }
     }
-    heap.alloc(size, 16)
+    heap.alloc_stapel(size, 16)
 }
 
 /// Return a platform task's stack after the task has stopped.
@@ -1050,7 +1052,7 @@ pub unsafe fn stapel_holen(_fd: usize, heap: &Heap, size: usize) -> *mut u8 {
 pub unsafe fn stapel_frei(heap: &Heap, pointer: *mut u8) -> bool {
     #[cfg(feature = "native-global-heap")]
     if crate::native_heap::free(pointer, None) { return true; }
-    unsafe { heap.free(pointer) }
+    unsafe { heap.free_stapel(pointer) }
 }
 
 #[cfg_attr(target_os = "espidf", optimize(size))]
@@ -1519,6 +1521,29 @@ pub fn speicher_liste() -> Vec<ProzessInfo> {
     entries
 }
 
+#[cfg(feature = "hati-memory-stats")]
+pub(crate) fn eigene_heap_metriken() -> Option<(usize, usize, usize, bool, usize, usize)> {
+    let pid = eigene_pid()?;
+    kern_abschnitt(|| {
+        let prozesse = sperre(&kern().prozesse);
+        let p = prozesse.iter().find(|p| p.pid == pid)?;
+        let h = p.heap();
+        #[cfg(feature = "native-global-heap")]
+        let (shared, peak, global) = p.global_heap.as_ref().map_or((0, 0, false), |heap| (heap.used(), heap.peak(), true));
+        #[cfg(not(feature = "native-global-heap"))]
+        let (shared, peak, global) = (0, 0, false);
+        let overhead = h.verwaltungs_groesse(p.basis);
+        Some((
+            h.belegt().saturating_add(shared),
+            h.spitze().saturating_add(peak),
+            p.faeden_liste.iter().map(|thread| thread.stapel).sum(),
+            global,
+            h.heap_belegt().saturating_add(overhead),
+            h.heap_spitze().saturating_add(overhead),
+        ))
+    })
+}
+
 pub(crate) fn speicher_fehler_loggen(kind: &str, request: usize) {
     kern_abschnitt(|| {
         let Some(pid) = eigene_pid() else {
@@ -1727,6 +1752,8 @@ pub fn aufraeumen() {
             crate::native_font_cache::process_end(p.pid);
             crate::native_image_buffer::process_end(p.pid);
             crate::native_storage::process_end(p.pid);
+            crate::native_hati_cache::process_end(p.pid);
+            crate::native_hati_export::process_end(p.pid);
             crate::native_sd_media::process_end(p.pid);
             crate::native_https::process_end(p.pid);
             crate::native_async_http::BROKER.process_end(p.pid);

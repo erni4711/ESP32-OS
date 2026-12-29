@@ -62,6 +62,7 @@ log = "0.4"
 [features]
 default = []
 native-global-heap = ["kern/native-global-heap"]
+hati-memory-stats = ["kern/hati-memory-stats"]
 # Guition JC4880P443C_I_W instead of Waveshare (src/board/). Goes with
 # sdkconfig.defaults.guition and partitions_guition.csv (build_flash.sh).
 guition = ["desktop/guition"]

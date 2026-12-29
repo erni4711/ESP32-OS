@@ -121,6 +121,7 @@ mod tests {
         status: StreamingHttpStatus,
         http_status: Option<u16>,
         released: bool,
+        buffer: Option<usize>,
     }
     struct Mock(Rc<RefCell<State>>);
     impl Transfer for Mock {
@@ -135,6 +136,10 @@ mod tests {
         }
         fn read(&self, output: &mut [u8]) -> Result<usize, Error> {
             let mut state = self.0.borrow_mut();
+            if let Some(buffer) = state.buffer {
+                let pointer = output.as_ptr() as usize;
+                assert!(pointer >= buffer && pointer + output.len() <= buffer + 4096);
+            }
             let count = output.len().min(state.bytes.len() - state.offset);
             output[..count].copy_from_slice(&state.bytes[state.offset..state.offset + count]);
             state.offset += count;
@@ -153,6 +158,7 @@ mod tests {
             status: StreamingHttpStatus::Complete,
             http_status: Some(200),
             released: false,
+            buffer: None,
         }));
         (state.clone(), Mock(state))
     }
@@ -238,12 +244,15 @@ mod tests {
         let (metadata_state, transfer) = make_transfer(metadata);
         let mut fetch = Fetch::new_entity("image.front", || Ok(transfer)).unwrap();
         assert_eq!(fetch.stream_limit(), gallery::MAX_IMAGE_ENTITY_BYTES);
+        let mut transfer_buffer = [0; 4096];
+        metadata_state.borrow_mut().buffer = Some(transfer_buffer.as_ptr() as usize);
         while fetch.entity_metadata_pending() {
-            fetch.advance_entity().unwrap();
+            fetch.advance_entity(&mut transfer_buffer).unwrap();
         }
         assert!(metadata_state.borrow().released);
         assert!(fetch.resolved());
-        let (_, image) = make_transfer(b"\xff\xd8jpeg");
+        let (image_state, image) = make_transfer(b"\xff\xd8jpeg");
+        image_state.borrow_mut().buffer = Some(transfer_buffer.as_ptr() as usize);
         fetch
             .start_stream("https://ha.example", |url| {
                 assert!(matches!(url, MediaUrl::External(_)));
@@ -251,7 +260,7 @@ mod tests {
             })
             .unwrap();
         fetch.bytes = gallery::MAX_IMAGE_ENTITY_BYTES - 1;
-        assert_eq!(fetch.read(&mut [0; 8]), Err(Error::MEDIA_TOO_LARGE));
+        assert_eq!(fetch.read(&mut transfer_buffer[..8]), Err(Error::MEDIA_TOO_LARGE));
     }
 
     #[test]
@@ -262,7 +271,7 @@ mod tests {
         ] {
             let (metadata_state, transfer) = make_transfer(metadata);
             let mut fetch = Fetch::new_entity("media_player.room", || Ok(transfer)).unwrap();
-            while fetch.entity_metadata_pending() { fetch.advance_entity().unwrap(); }
+            while fetch.entity_metadata_pending() { fetch.advance_entity(&mut [0; 4096]).unwrap(); }
             assert!(metadata_state.borrow().released);
             let (_, image) = make_transfer(b"\xff\xd8jpeg");
             fetch.start_stream("https://ha.example", |url| {
@@ -277,7 +286,7 @@ mod tests {
         let (state, transfer) = make_transfer(br#"{"entity_id":"image.front","state":"ok","attributes":{}}"#);
         let mut fetch = Fetch::new_entity("image.front", || Ok(transfer)).unwrap();
         while fetch.entity_metadata_pending() {
-            fetch.advance_entity().unwrap();
+            fetch.advance_entity(&mut [0; 4096]).unwrap();
         }
         assert!(state.borrow().released);
         let (_, image) = make_transfer(b"\xff\xd8jpeg");
@@ -293,7 +302,7 @@ mod tests {
             let (state, transfer) = make_transfer(bytes);
             let mut fetch = Fetch::new_entity("image.front", || Ok(transfer)).unwrap();
             while fetch.entity_metadata_pending() {
-                if fetch.advance_entity().is_err() {
+                if fetch.advance_entity(&mut [0; 4096]).is_err() {
                     break;
                 }
             }
@@ -311,7 +320,7 @@ mod tests {
         let (state, transfer) = make_transfer(b"private response body");
         state.borrow_mut().http_status = Some(401);
         let mut fetch = Fetch::new_entity("camera.front", || Ok(transfer)).unwrap();
-        assert_eq!(fetch.advance_entity(), Err(Error::IO));
+        assert_eq!(fetch.advance_entity(&mut [0; 4096]), Err(Error::IO));
         assert_eq!(fetch.take_failure(), Some(FailureDetail {
             phase: "entity_metadata", code: Error::IO.0, http_status: Some(401), bytes: 0,
         }));
@@ -324,7 +333,7 @@ mod tests {
         let (state, transfer) = make_transfer(metadata);
         let mut fetch = Fetch::new_entity("camera.front", || Ok(transfer)).unwrap();
         while fetch.entity_metadata_pending() {
-            fetch.advance_entity().unwrap();
+            fetch.advance_entity(&mut [0; 4096]).unwrap();
         }
         assert!(state.borrow().released);
         let (_, image) = make_transfer(b"\xff\xd8jpeg");
@@ -343,7 +352,7 @@ mod tests {
         let (state, transfer) = make_transfer(&bytes);
         let mut fetch = Fetch::new_entity("image.front", || Ok(transfer)).unwrap();
         while fetch.entity_metadata_pending() {
-            if fetch.advance_entity().is_err() {
+            if fetch.advance_entity(&mut [0; 4096]).is_err() {
                 break;
             }
         }
@@ -397,7 +406,7 @@ impl<T: Transfer> Fetch<T> {
     }
 
     /// Progress an entity state request without exposing its metadata to IPC.
-    pub fn advance_entity(&mut self) -> Result<(), Error> {
+    pub fn advance_entity(&mut self, buffer: &mut [u8; 4096]) -> Result<(), Error> {
         if !self.entity_metadata_pending() {
             return Err(Error::INVALID);
         }
@@ -433,8 +442,7 @@ impl<T: Transfer> Fetch<T> {
                     return Err(Error::INVALID);
                 }
                 let remaining = hati_core::ha::MAX_MESSAGE_BYTES.saturating_sub(bytes.len());
-                let mut buffer = [0; 1024];
-                let capacity = buffer.len().min(observation.available as usize).min(remaining.saturating_add(1));
+                let capacity = 1024.min(observation.available as usize).min(remaining.saturating_add(1));
                 let count = match transfer.read(&mut buffer[..capacity]) {
                     Ok(count) if count > 0 && count <= capacity => count,
                     Ok(_) => return Err(Error::INVALID),

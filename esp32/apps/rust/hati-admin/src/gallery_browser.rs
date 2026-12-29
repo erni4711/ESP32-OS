@@ -19,6 +19,7 @@ enum Source {
     Switches,
     Climates,
     Sensors,
+    Energy,
     MediaPlayers,
     OtherEntities,
 }
@@ -29,12 +30,70 @@ struct Session {
     catalog: u32,
     expires: u64,
     source: Source,
+    cache: bool,
+    refresh: bool,
+}
+
+impl Source {
+    fn category(self) -> Option<u8> {
+        match self {
+            Self::Cameras => Some(0), Self::Switches => Some(1), Self::Climates => Some(2),
+            Self::Sensors => Some(3), Self::MediaPlayers => Some(4), Self::OtherEntities => Some(5),
+            Self::Media | Self::Energy => None,
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct Browser {
     session: Option<Session>,
     next_token: u32,
+    sensor_log_phase: Option<SensorLogPhase>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SensorLogPhase {
+    Started,
+    Connecting,
+    Scanning,
+    Streaming,
+    Complete,
+    Failed,
+    Closed,
+}
+
+impl SensorLogPhase {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Started => "HATi Admin: sensor discovery started",
+            Self::Connecting => "HATi Admin: sensor discovery waiting for Home Assistant connection",
+            Self::Scanning => "HATi Admin: sensor discovery waiting for Home Assistant response",
+            Self::Streaming => "HATi Admin: sensor discovery streaming",
+            Self::Complete => "HATi Admin: sensor discovery complete",
+            Self::Failed => "HATi Admin: sensor discovery request failed",
+            Self::Closed => "HATi Admin: sensor discovery closed",
+        }
+    }
+}
+
+fn sensor_log_phase(input: &Value, response: &Response) -> Option<SensorLogPhase> {
+    if input.get("source")?.as_str()? != "sensors" { return None; }
+    if response.status != 200 { return Some(SensorLogPhase::Failed); }
+    match input.get("action")?.as_str()? {
+        "start" => Some(SensorLogPhase::Started),
+        "close" => Some(SensorLogPhase::Closed),
+        "status" => {
+            if matches!(&response.body, Body::Stream { .. } | Body::LiveStream { .. }) {
+                return Some(SensorLogPhase::Streaming);
+            }
+            let bytes = response.body.bytes();
+            let has = |needle: &[u8]| bytes.windows(needle.len()).any(|part| part == needle);
+            if has(br#""phase":"connecting""#) { Some(SensorLogPhase::Connecting) }
+            else if has(br#""pending":true"#) { Some(SensorLogPhase::Scanning) }
+            else { Some(SensorLogPhase::Complete) }
+        }
+        _ => None,
+    }
 }
 
 trait Directories {
@@ -109,6 +168,29 @@ mod tests {
     use alloc::vec;
     use hati_core::document_wire;
 
+    #[test]
+    fn sensor_discovery_log_phases_follow_responses_without_exposing_entities() {
+        let status = json!({"source":"sensors","action":"status","token":1});
+        let response = |status, body| Response { status, content_type: JSON, body: Body::Static(body) };
+        assert_eq!(
+            sensor_log_phase(&json!({"source":"sensors","action":"start"}), &response(200, b"{}")),
+            Some(SensorLogPhase::Started)
+        );
+        assert_eq!(
+            sensor_log_phase(&status, &response(200, br#"{"pending":true,"phase":"connecting"}"#)),
+            Some(SensorLogPhase::Connecting)
+        );
+        assert_eq!(sensor_log_phase(&status, &response(200, br#"{"pending":true}"#)), Some(SensorLogPhase::Scanning));
+        let streaming = Response { status: 200, content_type: JSON, body: Body::LiveStream { epoch: 1, catalog: 1 } };
+        assert_eq!(sensor_log_phase(&status, &streaming), Some(SensorLogPhase::Streaming));
+        assert_eq!(
+            sensor_log_phase(&status, &response(200, br#"{"pending":false,"entities":["sensor.private"]}"#)),
+            Some(SensorLogPhase::Complete)
+        );
+        assert_eq!(sensor_log_phase(&status, &response(503, b"{}")), Some(SensorLogPhase::Failed));
+        assert_eq!(sensor_log_phase(&json!({"source":"cameras","action":"status"}), &response(200, b"{}")), None);
+    }
+
     struct Sd;
     impl Directories for Sd {
         fn list(&self, path: &str) -> Result<Vec<String>, Error> {
@@ -135,6 +217,7 @@ mod tests {
         connecting_once: bool,
         unsupported_browser: bool,
         catalog_error: i32,
+        cache_mode: u8,
         calls: Vec<u8>,
     }
 
@@ -147,6 +230,20 @@ mod tests {
             let mut camera_status = [1, 0, 0, 0, 0];
             camera_status[1..].copy_from_slice(&self.camera_count.to_le_bytes());
             let body: &[u8] = match op {
+                gallery::CATALOG_CACHE_OPEN if self.cache_mode == 2 => {
+                    self.cache_mode = 1;
+                    status = Error::BUSY.0;
+                    &[]
+                }
+                gallery::CATALOG_CACHE_OPEN if self.cache_mode == 1 => b"\x01\x00\x00\x00\x01\x00\x00\x00\x19\x00\x00\x00",
+                gallery::CATALOG_CACHE_OPEN => {
+                    status = Error::NOT_FOUND.0;
+                    &[]
+                }
+                gallery::CATALOG_REFRESH_START => {
+                    self.camera_mode = true;
+                    &1u32.to_le_bytes()
+                }
                 gallery::MEDIA_ACQUIRE => {
                     if self.acquired {
                         status = Error::BUSY.0;
@@ -179,7 +276,7 @@ mod tests {
                     &[]
                 }
                 gallery::CATALOG_BROWSE_START => &1u32.to_le_bytes(),
-                gallery::CATALOG_CAMERA_START | gallery::CATALOG_SWITCH_START | gallery::CATALOG_CLIMATE_START | gallery::CATALOG_SENSOR_START | gallery::CATALOG_MEDIA_PLAYER_START => {
+                gallery::CATALOG_CAMERA_START | gallery::CATALOG_SWITCH_START | gallery::CATALOG_CLIMATE_START | gallery::CATALOG_SENSOR_START | gallery::CATALOG_MEDIA_PLAYER_START | gallery::CATALOG_OTHER_ENTITIES_START | gallery::CATALOG_ENERGY_START => {
                     self.camera_mode = true;
                     &1u32.to_le_bytes()
                 }
@@ -189,6 +286,7 @@ mod tests {
                 }
                 gallery::CATALOG_STATUS if self.camera_mode => &camera_status,
                 gallery::CATALOG_STATUS => &[1, 0, 0, 0, 0],
+                gallery::CATALOG_BYTES => b"\x19\x00\x00\x00[[\"sensor.x\",\"Sensor X\"]]",
                 gallery::CATALOG_IMAGE_TITLE if self.camera_mode => self.camera_title.unwrap_or(b"camera.front"),
                 gallery::CATALOG_ENTITY_NAME => self.entity_name.unwrap_or(b"Friendly name"),
                 gallery::CATALOG_CHILD if input[18..22] == [0, 0, 0, 0] => b"\x01\x00\x00\x00Photos",
@@ -209,8 +307,106 @@ mod tests {
         }
     }
 
+    #[test]
+    fn category_stream_keeps_the_scoped_lease_until_delivery_finishes() {
+        let mut browser = Browser::default();
+        let mut service = Service { camera_count: 5000, ..Service::default() };
+        assert_eq!(request(&mut browser, &mut service, br#"{"source":"sensors","action":"start"}"#).status, 200);
+        let response = request(&mut browser, &mut service, br#"{"source":"sensors","action":"status","token":1,"stream":true}"#);
+        assert!(matches!(response.body, Body::Stream { epoch: 1, catalog: 1, length: 25, cached: false }));
+        assert!(!service.calls.contains(&gallery::CATALOG_IMAGE_TITLE));
+        assert!(!service.calls.contains(&gallery::CATALOG_ENTITY_NAME));
+        assert!(service.acquired);
+        assert_eq!(request(&mut browser, &mut service, br#"{"source":"switches","action":"status","token":1,"stream":true}"#).status, 409);
+        browser.release(&mut service).unwrap();
+        assert!(!service.acquired);
+    }
+
+    #[test]
+    fn offline_cache_stream_waits_for_validation_without_checking_connection() {
+        let mut browser = Browser::default();
+        let mut service = Service { cache_mode: 2, connecting_once: true, ..Service::default() };
+        assert_eq!(request(&mut browser, &mut service, br#"{"source":"sensors","action":"start","cache":true}"#).status, 200);
+        let first = request(&mut browser, &mut service, br#"{"source":"sensors","action":"status","token":1,"stream":true}"#);
+        assert_eq!(serde_json::from_slice::<Value>(first.body.bytes()).unwrap()["phase"], "cache-validating");
+        let ready = request(&mut browser, &mut service, br#"{"source":"sensors","action":"status","token":1,"stream":true}"#);
+        assert!(matches!(ready.body, Body::Stream { epoch: 0, catalog: 1, length: 25, cached: true }));
+        assert!(!service.calls.contains(&gallery::MEDIA_STATUS));
+        browser.release(&mut service).unwrap();
+    }
+
+    #[test]
+    fn missing_cache_and_explicit_refresh_start_a_new_scan() {
+        for start in [
+            br#"{"source":"sensors","action":"start","cache":true}"#.as_slice(),
+            br#"{"source":"sensors","action":"start","refresh":true}"#.as_slice(),
+        ] {
+            let mut browser = Browser::default();
+            let mut service = Service { camera_count: 1, ..Service::default() };
+            assert_eq!(request(&mut browser, &mut service, start).status, 200);
+            let response = request(&mut browser, &mut service, br#"{"source":"sensors","action":"status","token":1,"stream":true}"#);
+            assert!(matches!(response.body, Body::Stream { cached: false, .. }));
+            assert!(service.calls.contains(&gallery::CATALOG_REFRESH_START));
+            browser.release(&mut service).unwrap();
+        }
+    }
+
+    #[test]
+    fn new_discovery_starts_streaming_while_the_scan_is_pending() {
+        let mut browser = Browser::default();
+        let mut service = Service { pending_once: true, ..Service::default() };
+        assert_eq!(request(&mut browser, &mut service, br#"{"source":"sensors","action":"start","refresh":true}"#).status, 200);
+        let response = request(&mut browser, &mut service, br#"{"source":"sensors","action":"status","token":1,"stream":true}"#);
+        assert!(matches!(response.body, Body::LiveStream { epoch: 1, catalog: 1 }));
+        assert!(service.acquired);
+        browser.release(&mut service).unwrap();
+    }
+
+    #[test]
+    fn entity_categories_require_streaming_and_leave_cleanup_available() {
+        for source in ["cameras", "switches", "climates", "sensors", "media_players", "entities"] {
+            let mut browser = Browser::default();
+            let mut service = Service::default();
+            let start = alloc::format!(r#"{{"source":"{source}","action":"start"}}"#);
+            assert_eq!(request(&mut browser, &mut service, start.as_bytes()).status, 200);
+            let status = alloc::format!(r#"{{"source":"{source}","action":"status","token":1}}"#);
+            let response = request(&mut browser, &mut service, status.as_bytes());
+            assert_eq!(response.status, 400);
+            assert!(!service.calls.contains(&gallery::MEDIA_STATUS));
+            let close = alloc::format!(r#"{{"source":"{source}","action":"close","token":1}}"#);
+            assert_eq!(request(&mut browser, &mut service, close.as_bytes()).status, 200);
+            assert!(!service.acquired);
+        }
+    }
+
+    #[test]
+    fn entity_categories_start_a_live_refresh_when_no_cache_exists() {
+        for source in ["cameras", "switches", "climates", "sensors", "media_players", "entities"] {
+            let mut browser = Browser::default();
+            let mut service = Service { pending_once: true, ..Service::default() };
+            let start = alloc::format!(r#"{{"source":"{source}","action":"start"}}"#);
+            assert_eq!(request(&mut browser, &mut service, start.as_bytes()).status, 200);
+            let status = alloc::format!(r#"{{"source":"{source}","action":"status","token":1,"stream":true}}"#);
+            assert!(matches!(request(&mut browser, &mut service, status.as_bytes()).body, Body::LiveStream { .. }));
+            assert!(service.calls.contains(&gallery::CATALOG_CACHE_OPEN));
+            assert!(service.calls.contains(&gallery::CATALOG_REFRESH_START));
+            browser.release(&mut service).unwrap();
+        }
+    }
+
     fn request(browser: &mut Browser, service: &mut Service, body: &[u8]) -> Response {
         browser.request_with(&Sd, service, 10, body)
+    }
+
+    #[test]
+    fn energy_discovery_accepts_configured_statistic_ids() {
+        let mut browser = Browser::default();
+        let mut service = Service { camera_count: 1, camera_title: Some(b"utility:import"), ..Service::default() };
+        assert_eq!(request(&mut browser, &mut service, br#"{"source":"energy","action":"start"}"#).status, 200);
+        let response = request(&mut browser, &mut service, br#"{"source":"energy","action":"status","token":1}"#);
+        assert_eq!(response.status, 200);
+        assert_eq!(serde_json::from_slice::<Value>(response.body.bytes()).unwrap()["entities"][0], "utility:import");
+        assert!(service.calls.contains(&gallery::CATALOG_ENERGY_START));
     }
 
     #[test]
@@ -227,132 +423,12 @@ mod tests {
     }
 
     #[test]
-    fn switch_discovery_waits_for_connection_is_scoped_and_releases_the_lease() {
-        let mut browser = Browser::default();
-        let mut service = Service {
-            connecting_once: true,
-            camera_count: 512,
-            camera_title: Some(b"light.kitchen"),
-            ..Service::default()
-        };
-        assert_eq!(request(&mut browser, &mut service, br#"{"source":"switches","action":"start"}"#).status, 200);
-        assert_eq!(
-            request(&mut browser, &mut service, br#"{"source":"cameras","action":"status","token":1}"#).status,
-            409
-        );
-        let pending = request(&mut browser, &mut service, br#"{"source":"switches","action":"status","token":1}"#);
-        assert_eq!(serde_json::from_slice::<Value>(pending.body.bytes()).unwrap()["pending"], true);
-        assert!(service.acquired);
-        assert!(!service.calls.contains(&gallery::CATALOG_SWITCH_START));
-        let ready = request(&mut browser, &mut service, br#"{"source":"switches","action":"status","token":1}"#);
-        assert_eq!(ready.status, 200);
-        assert_eq!(serde_json::from_slice::<Value>(ready.body.bytes()).unwrap()["entities"][0], "light.kitchen");
-        assert_eq!(serde_json::from_slice::<Value>(ready.body.bytes()).unwrap()["names"][0], "Friendly name");
-        assert_eq!(
-            serde_json::from_slice::<Value>(ready.body.bytes()).unwrap()["entities"].as_array().unwrap().len(),
-            512
-        );
-        assert!(service.calls.contains(&gallery::CATALOG_SWITCH_START));
-        assert!(!service.acquired);
-    }
-
-    #[test]
-    fn switch_discovery_accepts_boolean_helpers() {
-        let mut browser = Browser::default();
-        let mut service = Service {
-            camera_count: 1,
-            camera_title: Some(b"input_boolean.guest_mode"),
-            ..Service::default()
-        };
-        assert_eq!(request(&mut browser, &mut service, br#"{"source":"switches","action":"start"}"#).status, 200);
-        let ready = request(&mut browser, &mut service, br#"{"source":"switches","action":"status","token":1}"#);
-        assert_eq!(ready.status, 200);
-        assert_eq!(serde_json::from_slice::<Value>(ready.body.bytes()).unwrap()["entities"][0], "input_boolean.guest_mode");
-        assert!(!service.acquired);
-    }
-
-    #[test]
-    fn climate_discovery_validates_domains_limits_and_source_then_releases() {
-        for (count, title, status) in [
-            (1, &b"climate.office"[..], 200),
-            (1, &b"light.office"[..], 503),
-            (1, &b"climate.bad name"[..], 503),
-            (513, &b"climate.office"[..], 503),
-        ] {
-            let mut browser = Browser::default();
-            let mut service = Service {
-                camera_count: count,
-                camera_title: Some(title),
-                entity_name: Some(b"Office"),
-                ..Service::default()
-            };
-            assert_eq!(request(&mut browser, &mut service, br#"{"source":"climates","action":"start"}"#).status, 200);
-            assert_eq!(
-                request(&mut browser, &mut service, br#"{"source":"switches","action":"status","token":1}"#).status,
-                409
-            );
-            let ready = request(&mut browser, &mut service, br#"{"source":"climates","action":"status","token":1}"#);
-            assert_eq!(ready.status, status);
-            if status == 200 {
-                let body: Value = serde_json::from_slice(ready.body.bytes()).unwrap();
-                assert_eq!(body["entities"], json!(["climate.office"]));
-                assert_eq!(body["names"], json!(["Office"]));
-            }
-            assert!(service.calls.contains(&gallery::CATALOG_CLIMATE_START));
-            assert!(!service.acquired);
-        }
-    }
-
-    #[test]
-    fn media_player_discovery_validates_domains_and_releases_the_lease() {
-        for (title, status) in [
-            (&b"media_player.lounge"[..], 200),
-            (&b"sensor.room"[..], 503),
-        ] {
-            let mut browser = Browser::default();
-            let mut service = Service { camera_count: 1, camera_title: Some(title), ..Service::default() };
-            assert_eq!(request(&mut browser, &mut service, br#"{"source":"media_players","action":"start"}"#).status, 200);
-            let response = request(&mut browser, &mut service, br#"{"source":"media_players","action":"status","token":1}"#);
-            assert_eq!(response.status, status);
-            if status == 200 {
-                let body: Value = serde_json::from_slice(response.body.bytes()).unwrap();
-                assert_eq!(body["entities"][0], "media_player.lounge");
-                assert_eq!(body["names"][0], "Friendly name");
-            }
-            assert!(service.calls.contains(&gallery::CATALOG_MEDIA_PLAYER_START));
-            assert!(!service.acquired);
-        }
-    }
-
-    #[test]
-    fn sensor_discovery_validates_domains_and_releases_the_lease() {
-        for (title, status) in [
-            (&b"sensor.room"[..], 200),
-            (&b"binary_sensor.door"[..], 200),
-            (&b"light.room"[..], 503),
-        ] {
-            let mut browser = Browser::default();
-            let mut service = Service { camera_count: 1, camera_title: Some(title), ..Service::default() };
-            assert_eq!(request(&mut browser, &mut service, br#"{"source":"sensors","action":"start"}"#).status, 200);
-            let response = request(&mut browser, &mut service, br#"{"source":"sensors","action":"status","token":1}"#);
-            assert_eq!(response.status, status);
-            if status == 200 {
-                let body: Value = serde_json::from_slice(response.body.bytes()).unwrap();
-                assert_eq!(body["entities"][0], core::str::from_utf8(title).unwrap());
-                assert_eq!(body["names"][0], "Friendly name");
-            }
-            assert!(service.calls.contains(&gallery::CATALOG_SENSOR_START));
-            assert!(!service.acquired);
-        }
-    }
-
-    #[test]
     fn switch_discovery_reports_services_error_codes_and_keeps_cleanup_available() {
         for code in [Error::MEDIA_TOO_LARGE.0, Error::INVALID.0, Error::TIMEOUT.0] {
             let mut browser = Browser::default();
             let mut service = Service { catalog_error: code, ..Service::default() };
             request(&mut browser, &mut service, br#"{"source":"switches","action":"start"}"#);
-            let response = request(&mut browser, &mut service, br#"{"source":"switches","action":"status","token":1}"#);
+            let response = request(&mut browser, &mut service, br#"{"source":"switches","action":"status","token":1,"stream":true}"#);
             assert_eq!(response.status, 503);
             let body = serde_json::from_slice::<Value>(response.body.bytes()).unwrap();
             assert_eq!(body["code"], code);
@@ -360,20 +436,6 @@ mod tests {
             assert_eq!(
                 request(&mut browser, &mut service, br#"{"source":"switches","action":"close","token":1}"#).status,
                 200
-            );
-            assert!(!service.acquired);
-        }
-    }
-
-    #[test]
-    fn switch_discovery_rejects_wrong_domains_and_excess_results() {
-        for (count, title) in [(1, &b"camera.front"[..]), (1, &b"switch.bad name"[..]), (513, &b"switch.fan"[..])] {
-            let mut browser = Browser::default();
-            let mut service = Service { camera_count: count, camera_title: Some(title), ..Service::default() };
-            request(&mut browser, &mut service, br#"{"source":"switches","action":"start"}"#);
-            assert_eq!(
-                request(&mut browser, &mut service, br#"{"source":"switches","action":"status","token":1}"#).status,
-                503
             );
             assert!(!service.acquired);
         }
@@ -504,75 +566,7 @@ mod tests {
         assert_eq!(service.calls, [gallery::MEDIA_ACQUIRE, gallery::MEDIA_RELEASE]);
     }
 
-    #[test]
-    fn camera_discovery_reuses_camera_catalog_and_releases_when_ready() {
-        let mut browser = Browser::default();
-        let mut service = Service { camera_count: 1, pending_once: true, ..Service::default() };
-        assert_eq!(request(&mut browser, &mut service, br#"{"source":"cameras","action":"start"}"#).status, 200);
-        assert!(!service.calls.contains(&gallery::CATALOG_BROWSE_START));
-        assert_eq!(
-            request(&mut browser, &mut service, br#"{"source":"media","action":"status","token":1}"#).status,
-            409
-        );
-        assert_eq!(
-            request(&mut browser, &mut service, br#"{"source":"cameras","action":"status","token":2}"#).status,
-            409
-        );
-        assert_eq!(
-            request(&mut browser, &mut service, br#"{"source":"cameras","action":"enter","token":1,"directory":1}"#)
-                .status,
-            400
-        );
-        let pending = request(&mut browser, &mut service, br#"{"source":"cameras","action":"status","token":1}"#);
-        assert!(service.calls.contains(&gallery::CATALOG_CAMERA_START));
-        assert_eq!(serde_json::from_slice::<Value>(pending.body.bytes()).unwrap()["pending"], true);
-        assert!(service.acquired);
-        let response = request(&mut browser, &mut service, br#"{"source":"cameras","action":"status","token":1}"#);
-        assert_eq!(response.status, 200);
-        assert_eq!(serde_json::from_slice::<Value>(response.body.bytes()).unwrap()["cameras"], json!(["camera.front"]));
-        assert!(!service.acquired);
-        assert!(browser.session.is_none());
-    }
 
-    #[test]
-    fn camera_results_are_bounded_validated_and_always_released() {
-        for (count, title, expected) in
-            [(0, None, 200), (128, None, 200), (129, None, 503), (1, Some(&b"sensor.private"[..]), 503)]
-        {
-            let mut browser = Browser::default();
-            let mut service = Service { camera_count: count, camera_title: title, ..Service::default() };
-            request(&mut browser, &mut service, br#"{"source":"cameras","action":"start"}"#);
-            let response = request(&mut browser, &mut service, br#"{"source":"cameras","action":"status","token":1}"#);
-            assert_eq!(response.status, expected);
-            assert!(!service.acquired);
-            assert!(!response.body.bytes().windows(b"sensor.private".len()).any(|part| part == b"sensor.private"));
-        }
-    }
-
-    #[test]
-    fn camera_discovery_waits_for_connection_and_rejects_previous_sessions() {
-        let mut browser = Browser::default();
-        let mut service = Service { connecting_once: true, ..Service::default() };
-        request(&mut browser, &mut service, br#"{"source":"cameras","action":"start"}"#);
-        let response = request(&mut browser, &mut service, br#"{"source":"cameras","action":"status","token":1}"#);
-        assert_eq!(serde_json::from_slice::<Value>(response.body.bytes()).unwrap()["pending"], true);
-        assert!(service.acquired);
-        assert!(!service.calls.contains(&gallery::CATALOG_CAMERA_START));
-        let response = request(&mut browser, &mut service, br#"{"source":"cameras","action":"status","token":1}"#);
-        assert_eq!(response.status, 200);
-        assert!(!service.acquired);
-        request(&mut browser, &mut service, br#"{"source":"cameras","action":"start"}"#);
-        assert_eq!(
-            request(&mut browser, &mut service, br#"{"source":"cameras","action":"close","token":1}"#).status,
-            409
-        );
-        assert!(service.acquired);
-        assert_eq!(
-            request(&mut browser, &mut service, br#"{"source":"cameras","action":"close","token":2}"#).status,
-            200
-        );
-        assert!(!service.acquired);
-    }
 }
 
 impl Browser {
@@ -593,10 +587,21 @@ impl Browser {
         }
     }
 
-    pub fn request<T: Transport>(&mut self, app: &App<'_>, transport: &mut T, now: u64, body: &[u8]) -> Response {
-        self.request_with(app, transport, now, body)
+    pub fn request<T: Transport>(&mut self, app: &App<'_>, transport: &mut T, now: u64, body: &[u8]) -> Result<Response, Error> {
+        let Ok(input) = serde_json::from_slice::<Value>(body) else {
+            return Ok(error(400, br#"{"error":"Invalid folder browser request"}"#));
+        };
+        let response = self.dispatch(app, transport, now, &input);
+        if let Some(phase) = sensor_log_phase(&input, &response) {
+            if self.sensor_log_phase != Some(phase) {
+                app.log(phase.message())?;
+                self.sensor_log_phase = Some(phase);
+            }
+        }
+        Ok(response)
     }
 
+    #[cfg(test)]
     fn request_with<D: Directories, T: Transport>(
         &mut self,
         directories: &D,
@@ -607,6 +612,16 @@ impl Browser {
         let Ok(input) = serde_json::from_slice::<Value>(body) else {
             return error(400, br#"{"error":"Invalid folder browser request"}"#);
         };
+        self.dispatch(directories, transport, now, &input)
+    }
+
+    fn dispatch<D: Directories, T: Transport>(
+        &mut self,
+        directories: &D,
+        transport: &mut T,
+        now: u64,
+        input: &Value,
+    ) -> Response {
         match input.get("source").and_then(Value::as_str) {
             Some("sd") => {
                 let Some(path) = input.get("path").and_then(Value::as_str) else {
@@ -621,13 +636,14 @@ impl Browser {
                     Err(_) => error(503, br#"{"error":"Cannot list SD folders; check the SD card and folder"}"#),
                 }
             }
-            Some("media") => self.media(transport, now, &input, Source::Media),
-            Some("cameras") => self.media(transport, now, &input, Source::Cameras),
-            Some("switches") => self.media(transport, now, &input, Source::Switches),
-            Some("climates") => self.media(transport, now, &input, Source::Climates),
-            Some("sensors") => self.media(transport, now, &input, Source::Sensors),
-            Some("media_players") => self.media(transport, now, &input, Source::MediaPlayers),
-            Some("entities") => self.media(transport, now, &input, Source::OtherEntities),
+            Some("media") => self.media(transport, now, input, Source::Media),
+            Some("cameras") => self.media(transport, now, input, Source::Cameras),
+            Some("switches") => self.media(transport, now, input, Source::Switches),
+            Some("climates") => self.media(transport, now, input, Source::Climates),
+            Some("sensors") => self.media(transport, now, input, Source::Sensors),
+            Some("energy") => self.media(transport, now, input, Source::Energy),
+            Some("media_players") => self.media(transport, now, input, Source::MediaPlayers),
+            Some("entities") => self.media(transport, now, input, Source::OtherEntities),
             _ => error(400, br#"{"error":"Invalid gallery source"}"#),
         }
     }
@@ -647,7 +663,7 @@ impl Browser {
                 if !matches!(err, MediaClientError::Remote(_)) {
                     // A timed-out acquire may already have granted the lease.
                     self.session =
-                        Some(Session { epoch: 0, token: 0, catalog: 0, expires: now.saturating_add(IDLE_NS), source });
+                        Some(Session { epoch: 0, token: 0, catalog: 0, expires: now.saturating_add(IDLE_NS), source, cache: false, refresh: false });
                     if self.release(transport).is_err() {
                         return error(503, br#"{"error":"Gallery lease status is uncertain; release failed"}"#);
                     }
@@ -657,7 +673,10 @@ impl Browser {
             // Keep the lease recorded while waiting for Home Assistant.
             self.next_token += 1;
             let token = self.next_token;
-            self.session = Some(Session { epoch: 0, token, catalog: 0, expires: now.saturating_add(IDLE_NS), source });
+            let refresh = input.get("refresh").and_then(Value::as_bool) == Some(true)
+                || (source.category().is_some() && input.get("cache").and_then(Value::as_bool) == Some(false));
+            let cache = source.category().is_some() && !refresh;
+            self.session = Some(Session { epoch: 0, token, catalog: 0, expires: now.saturating_add(IDLE_NS), source, cache, refresh });
             return reply(json!({ "token": token }));
         }
         let Some(token) = input.get("token").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()) else {
@@ -677,9 +696,30 @@ impl Browser {
         if source != Source::Media && action != "status" {
             return error(400, br#"{"error":"Invalid entity discovery action"}"#);
         }
+        if source.category().is_some() && input.get("stream").and_then(Value::as_bool) != Some(true) {
+            return error(400, br#"{"error":"Entity discovery requires streaming"}"#);
+        }
         if session.catalog == 0 {
             if action != "status" {
                 return error(409, br#"{"error":"Home Assistant browser is still connecting"}"#);
+            }
+            if session.cache && input.get("stream").and_then(Value::as_bool) == Some(true) {
+                let category = source.category().expect("cache applies only to discovery categories");
+                match MediaClient::new(&mut *transport).open_cached(category) {
+                    Ok((catalog, _, length)) => {
+                        session.catalog = catalog;
+                        return Response { status: 200, content_type: JSON,
+                            body: Body::Stream { epoch: 0, catalog, length, cached: true } };
+                    }
+                    Err(MediaClientError::Remote(code)) if code == Error::BUSY.0 =>
+                        return reply(json!({ "pending": true, "phase": "cache-validating" })),
+                    Err(MediaClientError::Remote(code)) if code == Error::NOT_FOUND.0
+                        || code == Error::INVALID.0 || code == Error::MEDIA_TOO_LARGE.0 => {
+                        session.cache = false;
+                        session.refresh = true;
+                    }
+                    Err(err) => return failure(err),
+                }
             }
             let status = match gallery::media_events(&mut *transport).status() {
                 Ok(status) => status,
@@ -689,15 +729,18 @@ impl Browser {
                 return reply(json!({ "pending": true, "phase": "connecting" }));
             }
             let mut client = MediaClient::new(&mut *transport);
-            let started = match source {
+            let started = if session.refresh && source.category().is_some() {
+                client.start_refresh(status.epoch, source.category().expect("checked above"))
+            } else { match source {
                 Source::Cameras => client.start_cameras(status.epoch),
                 Source::Switches => client.start_switches(status.epoch),
                 Source::Climates => client.start_climates(status.epoch),
                 Source::Sensors => client.start_sensors(status.epoch),
+                Source::Energy => client.start_energy(status.epoch),
                 Source::MediaPlayers => client.start_media_players(status.epoch),
                 Source::OtherEntities => client.start_other_entities(status.epoch),
                 Source::Media => client.start_browser(status.epoch, "media-source://"),
-            };
+            }};
             session.catalog = match started {
                 Ok(catalog) => catalog,
                 Err(err) => return failure(err),
@@ -708,19 +751,31 @@ impl Browser {
         let catalog = session.catalog;
         let mut client = MediaClient::new(&mut *transport);
         match action {
-            "status" => match client.catalog_status(epoch, catalog) {
+            "status" => match if source.category().is_some() && input.get("stream").and_then(Value::as_bool) == Some(true) {
+                client.discovery_status(epoch, catalog)
+            } else {
+                client.catalog_status(epoch, catalog)
+            } {
+                Ok(CatalogStatus::Scanning) if session.refresh && source.category().is_some()
+                    && input.get("stream").and_then(Value::as_bool) == Some(true) =>
+                    Response { status: 200, content_type: JSON, body: Body::LiveStream { epoch, catalog } },
                 Ok(CatalogStatus::Scanning) => reply(json!({ "pending": true })),
                 Err(MediaClientError::Remote(code)) if code == Error::BUSY.0 => reply(json!({ "pending": true })),
                 Ok(CatalogStatus::Ready(count)) if source != Source::Media => {
-                    let result = (|| {
-                        let limit = match source {
-                            Source::Cameras => gallery::MAX_CAMERAS,
-                            Source::Climates => gallery::MAX_CLIMATES,
-                            Source::Sensors => gallery::MAX_SENSORS,
-                            Source::MediaPlayers => gallery::MAX_MEDIA_PLAYERS,
-                            _ => gallery::MAX_SWITCHES,
+                    if source.category().is_some() {
+                        let mut first = [0; 1024];
+                        return match client.catalog_bytes(epoch, catalog, 0, &mut first) {
+                            Ok((length, _)) => Response { status: 200, content_type: JSON,
+                                body: Body::Stream { epoch, catalog, length, cached: false } },
+                            Err(err) => {
+                                let response = failure(err);
+                                if let Err(err) = self.release(transport) { return failure(err); }
+                                response
+                            }
                         };
-                        if count > limit {
+                    }
+                    let result = (|| {
+                        if count > hati_core::energy::MAX_SOURCES + 1 {
                             return Err(MediaClientError::Protocol);
                         }
                         let mut entities = Vec::new();
@@ -728,50 +783,22 @@ impl Browser {
                         let mut name = [0; 255];
                         for index in 0..count {
                             let entity = client.catalog_image_title(epoch, catalog, index as u32, &mut name)?;
-                            let valid = match source {
-                                Source::Cameras => hati_core::gallery_worker::valid_camera(entity),
-                                Source::Switches => {
-                                    hati_core::ha::valid_entity_id(entity)
-                                        && (entity.starts_with("switch.")
-                                            || entity.starts_with("light.")
-                                            || entity.starts_with("input_boolean."))
-                                }
-                                Source::Climates => {
-                                    hati_core::ha::valid_entity_id(entity) && entity.starts_with("climate.")
-                                }
-                                Source::Sensors => {
-                                    hati_core::ha::valid_entity_id(entity)
-                                        && (entity.starts_with("sensor.") || entity.starts_with("binary_sensor."))
-                                }
-                                Source::MediaPlayers => {
-                                    hati_core::ha::valid_entity_id(entity) && entity.starts_with("media_player.")
-                                }
-                                Source::OtherEntities => {
-                                    hati_core::ha::valid_entity_id(entity)
-                                        && ["scene.", "script.", "weather.", "cover.", "image.", "camera."]
-                                            .iter().any(|prefix| entity.starts_with(prefix))
-                                }
-                                Source::Media => false,
-                            };
-                            if !valid {
+                            if !hati_core::energy::valid_id(entity) {
                                 return Err(MediaClientError::Protocol);
                             }
                             entities.push(json!(entity));
                             names.push(json!(client.catalog_entity_name(epoch, catalog, index as u32, &mut name)?));
                         }
-                        Ok(if source == Source::Cameras {
-                            json!({ "pending": false, "cameras": entities, "names": names })
-                        } else {
-                            json!({ "pending": false, "entities": entities, "names": names })
-                        })
+                        Ok(json!({ "pending": false, "entities": entities, "names": names }))
                     })();
+                    let response = match result {
+                        Ok(value) => reply(value),
+                        Err(err) => failure(err),
+                    };
                     if let Err(err) = self.release(transport) {
                         return failure(err);
                     }
-                    match result {
-                        Ok(value) => reply(value),
-                        Err(err) => failure(err),
-                    }
+                    response
                 }
                 Ok(CatalogStatus::Ready(_)) => {
                     let mut children = Vec::new();

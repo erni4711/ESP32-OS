@@ -6,17 +6,69 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "hati-memory-stats")]
+use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
 use crate::native_ipc::{BUSY, EMPTY, INVALID, NO_MEMORY, NO_PEER, TIMEOUT};
-use crate::native_websocket::{self, Connector, ControlledConnector, Socket, SocketPermit, SocketPool, MAX_RECEIVE, MAX_SEND, MAX_SOCKETS};
+use crate::native_websocket::{self, Connector, ControlledConnector, ReceiveChunk, Socket, SocketPermit, SocketPool, MAX_RECEIVE, MAX_SEND, MAX_SOCKETS};
 
 const MAX_TIMEOUT_MS: u32 = 120_000;
 const WORKER_STACK: usize = 16 * 1024;
 pub const MAX_EXCLUSIVE_KEY: usize = 48;
 pub const MAX_LARGE_RECEIVE: usize = 1024 * 1024;
+const STREAM_RECEIVE: usize = 4096;
 const CANCELLED: i32 = crate::native_https::CANCELLED;
 static ENABLED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "hati-memory-stats")]
+static RECEIVE_CURRENT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "hati-memory-stats")]
+static RECEIVE_PEAK: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(feature = "hati-memory-stats")]
+struct ReceiveBuffer(Vec<u8>);
+
+#[cfg(feature = "hati-memory-stats")]
+impl core::ops::Deref for ReceiveBuffer {
+    type Target = [u8];
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+#[cfg(feature = "hati-memory-stats")]
+impl core::ops::DerefMut for ReceiveBuffer {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 }
+}
+
+#[cfg(feature = "hati-memory-stats")]
+impl Drop for ReceiveBuffer {
+    fn drop(&mut self) {
+        let capacity = self.0.capacity();
+        drop(core::mem::take(&mut self.0));
+        RECEIVE_CURRENT.fetch_sub(capacity, Ordering::Relaxed);
+    }
+}
+
+#[cfg(not(feature = "hati-memory-stats"))]
+type ReceiveBuffer = Vec<u8>;
+
+fn receive_buffer(capacity: usize) -> Option<ReceiveBuffer> {
+    let buffer = crate::prozess::system_puffer(capacity)?;
+    #[cfg(feature = "hati-memory-stats")]
+    {
+        let current = RECEIVE_CURRENT.fetch_add(buffer.capacity(), Ordering::Relaxed) + buffer.capacity();
+        RECEIVE_PEAK.fetch_max(current, Ordering::Relaxed);
+        Some(ReceiveBuffer(buffer))
+    }
+    #[cfg(not(feature = "hati-memory-stats"))]
+    Some(buffer)
+}
+
+#[cfg(feature = "hati-memory-stats")]
+pub(crate) fn receive_buffer_stats() -> (usize, usize) {
+    let current = RECEIVE_CURRENT.load(Ordering::Relaxed);
+    (current, RECEIVE_PEAK.load(Ordering::Relaxed).max(current))
+}
 
 /// This prototype must not be enabled as a production networking interface.
 pub fn enable_experimental() -> bool {
@@ -49,6 +101,7 @@ pub struct Observation {
     pub status: Status,
     pub send: SendStatus,
     pub receive_length: usize,
+    pub receive_chunk: Option<ReceiveChunk>,
     pub worker_running: bool,
 }
 
@@ -66,17 +119,43 @@ struct Entry {
     status: Status,
     connect_deadline: Instant,
     send: Send,
-    receive: Option<Vec<u8>>,
+    receive: Option<ReceiveBuffer>,
     receive_length: usize,
+    receive_ready: bool,
+    receive_chunk: Option<ReceiveChunk>,
+    streaming: bool,
+    in_message: bool,
+    utf8_tail: [u8; 4],
+    utf8_tail_len: usize,
     receive_capacity: usize,
     resize_pending: Option<usize>,
     resize_error: Option<(usize, i32)>,
+    mode_pending: Option<bool>,
+    mode_error: Option<i32>,
     worker_running: bool,
     released: bool,
     exclusive_key: Option<String>,
 }
 
 impl Entry {
+    fn validate_chunk(&mut self, chunk: ReceiveChunk, data: &[u8]) -> Result<(), i32> {
+        if chunk.length != data.len() || chunk.start == self.in_message { return Err(INVALID); }
+        for &byte in data {
+            if self.utf8_tail_len == 0 && byte.is_ascii() { continue; }
+            if self.utf8_tail_len == self.utf8_tail.len() { return Err(INVALID); }
+            self.utf8_tail[self.utf8_tail_len] = byte;
+            self.utf8_tail_len += 1;
+            match core::str::from_utf8(&self.utf8_tail[..self.utf8_tail_len]) {
+                Ok(_) => self.utf8_tail_len = 0,
+                Err(error) if error.error_len().is_none() => {}
+                Err(_) => return Err(INVALID),
+            }
+        }
+        if chunk.end && self.utf8_tail_len != 0 { return Err(INVALID); }
+        self.in_message = !chunk.end;
+        Ok(())
+    }
+
     fn expire(&mut self, now: Instant) {
         let timed_out = self.status == Status::Connecting && now >= self.connect_deadline
             || matches!(&self.send, Send::Queued(_, deadline) | Send::InFlight(deadline) if now >= *deadline);
@@ -91,6 +170,8 @@ impl Entry {
             self.send = Send::Complete(Err(code));
         }
         self.receive_length = 0;
+        self.receive_ready = false;
+        self.receive_chunk = None;
     }
 
     fn observation(&self) -> Observation {
@@ -99,7 +180,8 @@ impl Entry {
             Send::Queued(..) | Send::InFlight(..) => SendStatus::Pending,
             Send::Complete(result) => SendStatus::Complete(*result),
         };
-        Observation { status: self.status, send, receive_length: self.receive_length, worker_running: self.worker_running }
+        Observation { status: self.status, send, receive_length: self.receive_length,
+            receive_chunk: self.receive_chunk, worker_running: self.worker_running }
     }
 }
 
@@ -127,8 +209,9 @@ impl Drop for Completion {
 enum Work {
     Stop,
     Send(Vec<u8>),
-    Receive(Vec<u8>),
-    Resize(Vec<u8>, usize),
+    Receive(ReceiveBuffer, bool),
+    Resize(ReceiveBuffer, usize),
+    ChangeMode(ReceiveBuffer, bool),
     Wait,
 }
 
@@ -167,8 +250,13 @@ impl Broker {
     }
 
     fn start_bounded(&'static self, owner: u32, url: &str, ca: &[u8], timeout_ms: u32, key: Option<&str>, capacity: usize, connector: Connect) -> Result<u32, i32> {
+        self.start_internal(owner, url, ca, timeout_ms, key, capacity, connector, false)
+    }
+
+    fn start_internal(&'static self, owner: u32, url: &str, ca: &[u8], timeout_ms: u32, key: Option<&str>, capacity: usize, connector: Connect, streaming: bool) -> Result<u32, i32> {
         native_websocket::validate(owner, url, ca)?;
-        if !(1..=MAX_TIMEOUT_MS).contains(&timeout_ms) || !(MAX_RECEIVE..=MAX_LARGE_RECEIVE).contains(&capacity) {
+        if !(1..=MAX_TIMEOUT_MS).contains(&timeout_ms) ||
+            if streaming { capacity != STREAM_RECEIVE } else { !(MAX_RECEIVE..=MAX_LARGE_RECEIVE).contains(&capacity) } {
             return Err(INVALID);
         }
         if key.is_some_and(|key| key.is_empty() || key.len() > MAX_EXCLUSIVE_KEY
@@ -182,12 +270,18 @@ impl Broker {
                     return Err(BUSY);
                 }
                 let overhead = url.len().saturating_add(ca.len())
-                    .saturating_add(key.map_or(0, str::len)).saturating_add(WORKER_STACK + 4096);
+                    .saturating_add(key.map_or(0, str::len))
+                    .saturating_add(if crate::prozess::hilfsfaden_hat_externen_stapel() { 0 } else { WORKER_STACK })
+                    .saturating_add(4096);
                 if crate::prozess::intern_frei().saturating_sub(overhead) < crate::netz::NETZ_RESERVE_INTERN {
                     return Err(NO_MEMORY);
                 }
+                if crate::prozess::hilfsfaden_hat_externen_stapel()
+                    && WORKER_STACK.saturating_add(crate::grafik::RESERVE) > crate::prozess::system_frei() {
+                    return Err(NO_MEMORY);
+                }
                 let permit = self.pool.reserve()?;
-                let receive = crate::prozess::system_puffer(capacity).ok_or(NO_MEMORY)?;
+                let receive = receive_buffer(capacity).ok_or(NO_MEMORY)?;
                 state.entries.try_reserve_exact(1).map_err(|_| NO_MEMORY)?;
                 let exclusive_key = if let Some(key) = key {
                     let mut copy = String::new();
@@ -202,7 +296,10 @@ impl Broker {
                     owner, handle, status: Status::Connecting,
                     connect_deadline: Instant::now() + Duration::from_millis(u64::from(timeout_ms)),
                     send: Send::Idle, receive: Some(receive), receive_length: 0,
+                    receive_ready: false, receive_chunk: None, streaming, in_message: false,
+                    utf8_tail: [0; 4], utf8_tail_len: 0,
                     receive_capacity: capacity, resize_pending: None, resize_error: None,
+                    mode_pending: None, mode_error: None,
                     worker_running: true, released: false, exclusive_key,
                 });
                 handle
@@ -213,7 +310,7 @@ impl Broker {
                 url_copy.push_str(url);
                 let mut ca_copy = crate::prozess::system_puffer(ca.len()).ok_or(NO_MEMORY)?;
                 ca_copy.copy_from_slice(ca);
-                std::thread::Builder::new().name("eapp_ws".into()).stack_size(WORKER_STACK).spawn(move || {
+                if !crate::prozess::hilfsfaden(c"eapp_ws", WORKER_STACK, move || {
                     let _completion = Completion { broker: self, handle };
                     if !self.connecting(handle) { return; }
                     let ca = (!ca_copy.is_empty()).then_some(ca_copy.as_slice());
@@ -229,7 +326,7 @@ impl Broker {
                         }
                         Err(code) => self.fail(handle, error(code)),
                     }
-                }).map_err(|_| NO_MEMORY)?;
+                }) { return Err(NO_MEMORY); }
                 Ok::<(), i32>(())
             })();
             if let Err(code) = spawned {
@@ -259,6 +356,13 @@ impl Broker {
             .or_else(|| native_websocket::connector().map(Connect::Ordinary))
             .ok_or(crate::native_ipc::UNSUPPORTED)?;
         self.start_bounded(owner, url, ca, timeout_ms, Some(key), capacity, connector)
+    }
+
+    pub fn start_exclusive_stream(&'static self, owner: u32, key: &str, url: &str, ca: &[u8], timeout_ms: u32) -> Result<u32, i32> {
+        let connector = native_websocket::controlled_connector().map(Connect::Controlled)
+            .or_else(|| native_websocket::connector().map(Connect::Ordinary))
+            .ok_or(crate::native_ipc::UNSUPPORTED)?;
+        self.start_internal(owner, url, ca, timeout_ms, Some(key), STREAM_RECEIVE, connector, true)
     }
 
     fn with_entry<T>(&self, owner: u32, handle: u32, f: impl FnOnce(&mut Entry) -> Result<T, i32>) -> Result<T, i32> {
@@ -306,7 +410,7 @@ impl Broker {
             || !(1..=MAX_TIMEOUT_MS).contains(&timeout_ms) { return Err(INVALID); }
         self.with_entry(owner, handle, |entry| {
             if entry.status != Status::Connected { return Err(NO_PEER); }
-            if !matches!(entry.send, Send::Idle) || entry.resize_pending.is_some() { return Err(BUSY); }
+            if !matches!(entry.send, Send::Idle) || entry.resize_pending.is_some() || entry.mode_pending.is_some() { return Err(BUSY); }
             let mut copy = crate::prozess::system_puffer(data.len()).ok_or(NO_MEMORY)?;
             copy.copy_from_slice(data);
             entry.send = Send::Queued(copy, Instant::now() + Duration::from_millis(u64::from(timeout_ms)));
@@ -326,12 +430,14 @@ impl Broker {
         if output.is_empty() || output.len() > MAX_RECEIVE { return Err(INVALID); }
         self.with_entry(owner, handle, |entry| {
             if entry.status != Status::Connected { return Err(NO_PEER); }
-            if entry.receive_length == 0 { return Err(EMPTY); }
+            if entry.streaming { return Err(INVALID); }
+            if !entry.receive_ready { return Err(EMPTY); }
             if output.len() < entry.receive_length { return Err(crate::native_ipc::TOO_SMALL); }
             let size = entry.receive_length;
             let buffer = entry.receive.as_ref().ok_or(-9)?;
             output[..size].copy_from_slice(&buffer[..size]);
             entry.receive_length = 0;
+            entry.receive_ready = false;
             Ok(size)
         })
     }
@@ -342,7 +448,8 @@ impl Broker {
         if output.is_empty() || output.len() > MAX_RECEIVE { return Err(INVALID); }
         self.with_entry(owner, handle, |entry| {
             if entry.status != Status::Connected { return Err(NO_PEER); }
-            if entry.receive_length == 0 { return Err(EMPTY); }
+            if entry.streaming { return Err(INVALID); }
+            if !entry.receive_ready { return Err(EMPTY); }
             if offset > entry.receive_length { return Err(INVALID); }
             let size = output.len().min(entry.receive_length - offset);
             let buffer = entry.receive.as_ref().ok_or(-9)?;
@@ -354,9 +461,27 @@ impl Broker {
     pub fn acknowledge(&self, owner: u32, handle: u32) -> Result<(), i32> {
         self.with_entry(owner, handle, |entry| {
             if entry.status != Status::Connected { return Err(NO_PEER); }
-            if entry.receive_length == 0 { return Err(EMPTY); }
+            if entry.streaming { return Err(INVALID); }
+            if !entry.receive_ready { return Err(EMPTY); }
             entry.receive_length = 0;
+            entry.receive_ready = false;
             Ok(())
+        })
+    }
+
+    pub fn receive_chunk(&self, owner: u32, handle: u32, output: &mut [u8]) -> Result<ReceiveChunk, i32> {
+        if output.len() > STREAM_RECEIVE { return Err(INVALID); }
+        self.with_entry(owner, handle, |entry| {
+            if entry.status != Status::Connected { return Err(NO_PEER); }
+            if !entry.streaming { return Err(INVALID); }
+            let chunk = entry.receive_chunk.ok_or(EMPTY)?;
+            if output.len() < chunk.length { return Err(crate::native_ipc::TOO_SMALL); }
+            let buffer = entry.receive.as_ref().ok_or(-9)?;
+            output[..chunk.length].copy_from_slice(&buffer[..chunk.length]);
+            entry.receive_length = 0;
+            entry.receive_ready = false;
+            entry.receive_chunk = None;
+            Ok(chunk)
         })
     }
 
@@ -366,11 +491,28 @@ impl Broker {
         if !(MAX_RECEIVE..=MAX_LARGE_RECEIVE).contains(&capacity) { return Err(INVALID); }
         self.with_entry(owner, handle, |entry| {
             if entry.status != Status::Connected { return Err(NO_PEER); }
+            if entry.streaming { return Err(INVALID); }
+            if entry.mode_pending.is_some() { return Err(BUSY); }
             if !matches!(entry.send, Send::Idle) { return Err(BUSY); }
             if let Some((_, code)) = entry.resize_error.take() { return Err(code); }
             if entry.resize_pending.is_some() { return Err(BUSY); }
             if entry.receive_capacity == capacity { return Ok(()); }
             entry.resize_pending = Some(capacity);
+            Err(BUSY)
+        })
+    }
+
+    /// Retry after BUSY and drain all held messages before changing modes.
+    pub fn set_streaming(&self, owner: u32, handle: u32, enabled: bool) -> Result<(), i32> {
+        self.with_entry(owner, handle, |entry| {
+            if entry.status != Status::Connected { return Err(NO_PEER); }
+            if let Some(code) = entry.mode_error.take() { return Err(code); }
+            if entry.mode_pending.is_some() || entry.resize_pending.is_some() { return Err(BUSY); }
+            if entry.streaming == enabled { return Ok(()); }
+            if entry.receive_ready || entry.in_message || !matches!(entry.send, Send::Idle) {
+                return Err(BUSY);
+            }
+            entry.mode_pending = Some(enabled);
             Err(BUSY)
         })
     }
@@ -453,11 +595,15 @@ impl Broker {
                 entry.send = Send::InFlight(deadline);
                 return (Work::Send(data), false);
             }
-            if entry.receive_length == 0 {
+            if !entry.receive_ready {
                 if let Some(buffer) = entry.receive.take() {
                     return (match entry.resize_pending {
                         Some(capacity) => Work::Resize(buffer, capacity),
-                        None => Work::Receive(buffer),
+                        None => match entry.mode_pending {
+                            Some(_) if entry.in_message => Work::Receive(buffer, entry.streaming),
+                            Some(enabled) => Work::ChangeMode(buffer, enabled),
+                            None => Work::Receive(buffer, entry.streaming),
+                        },
                     }, false);
                 }
             }
@@ -472,7 +618,7 @@ impl Broker {
                 Work::Wait => std::thread::sleep(Duration::from_millis(10)),
                 Work::Resize(buffer, capacity) => {
                     let replacement = crate::prozess::geschuetzt(|| crate::prozess::kern_abschnitt(||
-                        crate::prozess::system_puffer(capacity)));
+                        receive_buffer(capacity)));
                     if self.with_worker_entry(handle, |entry| {
                         entry.resize_pending = None;
                         match replacement {
@@ -488,6 +634,29 @@ impl Broker {
                         ((), true)
                     }).is_none() { break; }
                 }
+                Work::ChangeMode(buffer, enabled) => {
+                    let capacity = if enabled { STREAM_RECEIVE } else { MAX_RECEIVE };
+                    let replacement = crate::prozess::geschuetzt(|| crate::prozess::kern_abschnitt(||
+                        receive_buffer(capacity)));
+                    let result = if replacement.is_some() { socket.set_streaming(enabled).map_err(error) }
+                        else { Err(NO_MEMORY) };
+                    if self.with_worker_entry(handle, |entry| {
+                        entry.mode_pending = None;
+                        match (result, replacement) {
+                            (Ok(()), Some(replacement)) => {
+                                entry.streaming = enabled;
+                                entry.receive_capacity = capacity;
+                                entry.receive = Some(replacement);
+                            }
+                            (Err(code), _) => {
+                                entry.mode_error = Some(code);
+                                entry.receive = Some(buffer);
+                            }
+                            _ => unreachable!(),
+                        }
+                        ((), true)
+                    }).is_none() { break; }
+                }
                 Work::Send(data) => {
                     let result = socket.send_controlled(&data, &|| self.active(handle)).map_err(error);
                     if self.with_worker_entry(handle, |entry| {
@@ -499,21 +668,37 @@ impl Broker {
                         ((), false)
                     }).is_none() { break; }
                 }
-                Work::Receive(mut buffer) => {
-                    let result = socket.receive_controlled(&mut buffer, &|| self.active(handle)).map_err(error).and_then(|length| {
-                        if length > buffer.len() || core::str::from_utf8(&buffer[..length]).is_err() { Err(INVALID) }
-                        else { Ok(length) }
-                    });
-                    let idle = matches!(result, Ok(0));
+                Work::Receive(mut buffer, streaming) => {
+                    let result = if streaming {
+                        socket.receive_chunk_controlled(&mut buffer, &|| self.active(handle)).map_err(error)
+                    } else {
+                        socket.receive_controlled(&mut buffer, &|| self.active(handle)).map_err(error).and_then(|length| {
+                            if length > buffer.len() || core::str::from_utf8(&buffer[..length]).is_err() { Err(INVALID) }
+                            else if length == 0 { Ok(None) }
+                            else { Ok(Some(ReceiveChunk { length, start: true, end: true })) }
+                        })
+                    };
+                    let idle = matches!(result, Ok(None));
                     if self.with_worker_entry(handle, |entry| {
                         entry.expire(Instant::now());
-                        entry.receive = Some(buffer);
                         if entry.status == Status::Connected {
                             match result {
-                                Ok(length) => entry.receive_length = length,
+                                Ok(Some(chunk)) => {
+                                    let valid = chunk.length <= buffer.len() &&
+                                        (!streaming || entry.validate_chunk(chunk, &buffer[..chunk.length]).is_ok());
+                                    if valid {
+                                        entry.receive_length = chunk.length;
+                                        entry.receive_ready = true;
+                                        entry.receive_chunk = streaming.then_some(chunk);
+                                    } else {
+                                        entry.stop(Status::Failed(INVALID), INVALID);
+                                    }
+                                }
+                                Ok(None) => {}
                                 Err(code) => entry.stop(Status::Failed(code), code),
                             }
                         }
+                        entry.receive = Some(buffer);
                         ((), false)
                     }).is_none() { break; }
                     if idle { std::thread::sleep(Duration::from_millis(10)); }

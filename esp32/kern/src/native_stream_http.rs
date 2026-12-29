@@ -1,11 +1,13 @@
 //! Experimental bounded streaming GET broker. Not exposed as an eapp capability.
 use std::collections::VecDeque;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub const MAX_CHUNK: usize = 8192;
 const CAPACITY: usize = MAX_CHUNK;
+pub const LARGE_CHUNK: usize = 32 * 1024;
 const WORKER_STACK: usize = 16 * 1024;
 const MAX_TIMEOUT_MS: u32 = 120_000;
 const MAX_OPERATIONS: usize = 2;
@@ -22,6 +24,29 @@ pub fn available() -> bool {
 
 pub fn public_available() -> bool {
     available() && crate::native_http::public_streamer_available()
+}
+
+fn diagnostic_no_memory(stage: &str) -> i32 {
+    let mut bytes = [0; 256];
+    let mut output = std::io::Cursor::new(bytes.as_mut_slice());
+    let result = write!(
+        &mut output,
+        "[DEBUG-ha-rest] stage={stage} internal_free={} network_reserve={} system_largest={} system_reserve={}",
+        crate::prozess::intern_frei(),
+        crate::netz::NETZ_RESERVE_INTERN,
+        crate::prozess::system_frei(),
+        crate::grafik::RESERVE,
+    );
+    let length = output.position() as usize;
+    if result.is_ok() {
+        match std::str::from_utf8(&bytes[..length]) {
+            Ok(message) => crate::sys::debug_text(message),
+            Err(_) => crate::sys::debug_text("[DEBUG-ha-rest] invalid diagnostic output"),
+        }
+    } else {
+        crate::sys::debug_text("[DEBUG-ha-rest] diagnostic output too large");
+    }
+    crate::native_ipc::NO_MEMORY
 }
 
 pub enum Event<'a> {
@@ -63,6 +88,7 @@ struct Entry {
     status: Status,
     http_status: Option<u16>,
     buffer: VecDeque<u8>,
+    capacity: usize,
     total: usize,
     limit: usize,
     worker_running: bool,
@@ -114,7 +140,7 @@ impl Broker {
         timeout_ms: u32,
         worker: Worker,
     ) -> Result<u32, i32> {
-        self.start_with_mode(owner, url, token, ca, image, limit, timeout_ms, false, worker)
+        self.start_with_mode(owner, url, token, ca, image, limit, timeout_ms, false, CAPACITY, worker)
     }
 
     fn start_with_mode(
@@ -127,6 +153,7 @@ impl Broker {
         limit: usize,
         timeout_ms: u32,
         public: bool,
+        capacity: usize,
         worker: Worker,
     ) -> Result<u32, i32> {
         if owner == 0
@@ -154,29 +181,32 @@ impl Broker {
                     .len()
                     .saturating_add(token.len())
                     .saturating_add(ca.len())
-                    .saturating_add(WORKER_STACK + CAPACITY + 4096);
+                    .saturating_add(if crate::prozess::hilfsfaden_hat_externen_stapel() { 0 } else { WORKER_STACK })
+                    .saturating_add(capacity + 4096);
                 if crate::prozess::intern_frei().saturating_sub(overhead) < crate::netz::NETZ_RESERVE_INTERN {
-                    return Err(crate::native_ipc::NO_MEMORY);
+                    return Err(diagnostic_no_memory("internal-reserve"));
                 }
-                if CAPACITY.saturating_add(crate::grafik::RESERVE) > crate::prozess::system_frei() {
-                    return Err(crate::native_ipc::NO_MEMORY);
+                let external_stack = if crate::prozess::hilfsfaden_hat_externen_stapel() { WORKER_STACK } else { 0 };
+                if capacity.saturating_add(external_stack).saturating_add(crate::grafik::RESERVE)
+                    > crate::prozess::system_frei() {
+                    return Err(diagnostic_no_memory("system-reserve"));
                 }
                 let mut url_copy = String::new();
-                url_copy.try_reserve_exact(url.len()).map_err(|_| crate::native_ipc::NO_MEMORY)?;
+                url_copy.try_reserve_exact(url.len()).map_err(|_| diagnostic_no_memory("url-allocation"))?;
                 url_copy.push_str(url);
                 let mut token_copy = String::new();
-                token_copy.try_reserve_exact(token.len()).map_err(|_| crate::native_ipc::NO_MEMORY)?;
+                token_copy.try_reserve_exact(token.len()).map_err(|_| diagnostic_no_memory("token-allocation"))?;
                 token_copy.push_str(token);
-                let mut ca_copy = crate::prozess::system_puffer(ca.len()).ok_or(crate::native_ipc::NO_MEMORY)?;
+                let mut ca_copy = crate::prozess::system_puffer(ca.len()).ok_or_else(|| diagnostic_no_memory("ca-allocation"))?;
                 ca_copy.copy_from_slice(ca);
                 let mut buffer = VecDeque::new();
-                buffer.try_reserve_exact(CAPACITY).map_err(|_| crate::native_ipc::NO_MEMORY)?;
+                buffer.try_reserve_exact(capacity).map_err(|_| diagnostic_no_memory("buffer-allocation"))?;
                 let handle = {
                     let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if state.entries.len() >= MAX_OPERATIONS || state.next_handle > i32::MAX as u32 {
                         return Err(crate::native_ipc::BUSY);
                     }
-                    state.entries.try_reserve_exact(1).map_err(|_| crate::native_ipc::NO_MEMORY)?;
+                    state.entries.try_reserve_exact(1).map_err(|_| diagnostic_no_memory("entry-allocation"))?;
                     let handle = state.next_handle;
                     state.next_handle += 1;
                     state.entries.push(Entry {
@@ -186,6 +216,7 @@ impl Broker {
                         status: Status::Pending,
                         http_status: None,
                         buffer,
+                        capacity,
                         total: 0,
                         limit,
                         worker_running: true,
@@ -193,7 +224,7 @@ impl Broker {
                     });
                     handle
                 };
-                let spawn = std::thread::Builder::new().name("eapp_http_stream".into()).stack_size(WORKER_STACK).spawn(
+                let spawn = crate::prozess::hilfsfaden(c"eapp_http_stream", WORKER_STACK,
                     move || {
                         struct Finish {
                             broker: &'static Broker,
@@ -218,10 +249,10 @@ impl Broker {
                         finish.handle = 0;
                     },
                 );
-                if spawn.is_err() {
+                if !spawn {
                     let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     state.entries.retain(|entry| entry.handle != handle);
-                    return Err(crate::native_ipc::NO_MEMORY);
+                    return Err(diagnostic_no_memory("worker-spawn"));
                 }
                 Ok(handle)
             })
@@ -250,7 +281,20 @@ impl Broker {
         limit: usize,
         timeout_ms: u32,
     ) -> Result<u32, i32> {
-        self.start_with_mode(owner, url, "", ca, image, limit, timeout_ms, true, crate::native_http::stream_public_controlled)
+        self.start_with_mode(owner, url, "", ca, image, limit, timeout_ms, true, CAPACITY, crate::native_http::stream_public_controlled)
+    }
+
+    pub fn start_large(
+        &'static self,
+        owner: u32,
+        url: &str,
+        token: &str,
+        ca: &[u8],
+        image: bool,
+        limit: usize,
+        timeout_ms: u32,
+    ) -> Result<u32, i32> {
+        self.start_with_mode(owner, url, token, ca, image, limit, timeout_ms, false, LARGE_CHUNK, crate::native_http::stream_controlled)
     }
 
     fn active(&self, handle: u32) -> bool {
@@ -296,7 +340,7 @@ impl Broker {
                     if entry.released || entry.status != Status::Pending {
                         return Err(entry.error());
                     }
-                    let count = bytes.len().min(CAPACITY - entry.buffer.len());
+                    let count = bytes.len().min(entry.capacity - entry.buffer.len());
                     entry.buffer.extend(&bytes[..count]);
                     entry.total += count;
                     bytes = &bytes[count..];
@@ -370,7 +414,7 @@ impl Broker {
     }
 
     pub fn read(&self, owner: u32, handle: u32, output: &mut [u8]) -> Result<usize, i32> {
-        if output.is_empty() || output.len() > CAPACITY {
+        if output.is_empty() || output.len() > LARGE_CHUNK {
             return Err(crate::native_ipc::INVALID);
         }
         self.with_entry(owner, handle, |e| {

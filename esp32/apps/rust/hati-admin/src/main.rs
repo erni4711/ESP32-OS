@@ -32,6 +32,8 @@ const CSP: &str = "default-src 'self'; style-src 'unsafe-inline'; script-src 'se
 enum Body {
     Static(&'static [u8]),
     Owned(Vec<u8>),
+    Stream { epoch: u64, catalog: u32, length: u32, cached: bool },
+    LiveStream { epoch: u64, catalog: u32 },
 }
 
 impl Body {
@@ -39,6 +41,7 @@ impl Body {
         match self {
             Self::Static(bytes) => bytes,
             Self::Owned(bytes) => bytes,
+            Self::Stream { .. } | Self::LiveStream { .. } => &[],
         }
     }
 }
@@ -180,6 +183,80 @@ fn send(listener: &HttpsListener<'_>, request: u32, response: &Response) -> Resu
     listener.finish_response(request)
 }
 
+fn send_category<T: Transport>(
+    listener: &HttpsListener<'_>, clock: &ClockWithSleep<'_>, request: u32, response: &Response,
+    transport: &mut T, epoch: u64, catalog: u32, length: u32, cached: bool, live: bool,
+) -> Result<()> {
+    let mut headers = vec![
+        Header { name: "Content-Type", value: response.content_type },
+        Header { name: "Cache-Control", value: "no-store" },
+        Header { name: "X-Content-Type-Options", value: "nosniff" },
+        Header { name: "X-Frame-Options", value: "DENY" },
+        Header { name: "Content-Security-Policy", value: CSP },
+    ];
+    if cached { headers.push(Header { name: "X-HATi-Discovery-Cache", value: "stale" }); }
+    let mut encoded = [0; 1024];
+    let size = http_wire::encode_response_headers(&headers, &mut encoded).map_err(|_| Error::INVALID)?;
+    let body_length = if live { esp32os_app::HTTPS_STREAM_UNKNOWN_LENGTH } else { length as usize };
+    if let Err(failure) = listener.begin_stream(request, response.status, &encoded[..size], body_length) {
+        if failure != Error::NO_PEER && failure != Error::TIMEOUT && failure != Error::CANCELLED {
+            send(listener, request, &error(503, br#"{"error":"Cannot start category stream"}"#))?;
+        }
+        return Err(failure);
+    }
+    let result = (|| {
+        let mut offset = 0u32;
+        let mut data = [0; 1024];
+        let deadline = clock.monotonic_ns().saturating_add(110_000_000_000);
+        while live || offset < length {
+            if clock.monotonic_ns() >= deadline { return Err(Error::TIMEOUT); }
+            let mut client = hati_core::gallery::MediaClient::new(&mut *transport);
+            let (done, count) = if live {
+                match client.live_read(epoch, catalog, offset, &mut data) {
+                    Ok(result) => result,
+                    Err(hati_core::gallery::MediaClientError::Remote(code)) if code == Error::BUSY.0 => {
+                        clock.sleep_ms(10)?;
+                        continue;
+                    }
+                    Err(_) => return Err(Error::IO),
+                }
+            } else {
+                let (total, count) = if cached {
+                    client.read_cached(catalog, offset, &mut data)
+                } else {
+                    client.catalog_bytes(epoch, catalog, offset, &mut data)
+                }.map_err(|_| Error::IO)?;
+                if total != length || count == 0 { return Err(Error::IO); }
+                (offset + count as u32 == length, count)
+            };
+            if count == 0 && !done {
+                clock.sleep_ms(10)?;
+                continue;
+            }
+            loop {
+                if count == 0 { break; }
+                if clock.monotonic_ns() >= deadline { return Err(Error::TIMEOUT); }
+                match listener.write_stream(request, offset, &data[..count]) {
+                    Ok(()) => break,
+                    Err(Error::BUSY) => clock.sleep_ms(5)?,
+                    Err(error) => return Err(error),
+                }
+            }
+            offset += count as u32;
+            if done { break; }
+        }
+        listener.finish_stream(request)
+    })();
+    if result.is_err() {
+        if let Err(error) = listener.abort_stream(request) {
+            if error != Error::NO_PEER && error != Error::TIMEOUT && error != Error::CANCELLED {
+                return Err(error);
+            }
+        }
+    }
+    result
+}
+
 fn read_body(
     listener: &HttpsListener<'_>,
     clock: &ClockWithSleep<'_>,
@@ -297,14 +374,31 @@ fn handle<'a>(
             } else if matches!(head.uri, "/admin/remote/start" | "/admin/remote/step" | "/admin/remote/close") {
                 Response { status: 200, content_type: "application/x-esp32os-remote", body: Body::Owned(body) }
             } else if path(head.uri) == "/admin/gallery/browse" {
-                browser.request(app, &mut transport, clock.monotonic_ns(), &body)
+                browser.request(app, &mut transport, clock.monotonic_ns(), &body)?
             } else {
                 service_route(&mut transport, &head, &body)
             }
         }
     };
+    let result = match response.body {
+        Body::Stream { epoch, catalog, length, cached } => {
+            let result = send_category(listener, clock, request.id, &response, &mut transport, epoch, catalog, length, cached, false);
+            let released = browser.release(&mut transport);
+            if released.is_err() { app.log("HATi Admin: Gallery stream lease release failed")?; }
+            if result.is_err() { app.log("HATi Admin: Gallery category stream failed")?; }
+            Ok(())
+        }
+        Body::LiveStream { epoch, catalog } => {
+            let result = send_category(listener, clock, request.id, &response, &mut transport, epoch, catalog, 0, false, true);
+            let released = browser.release(&mut transport);
+            if released.is_err() { app.log("HATi Admin: Gallery stream lease release failed")?; }
+            if result.is_err() { app.log("HATi Admin: Gallery category stream failed")?; }
+            Ok(())
+        }
+        _ => send(listener, request.id, &response),
+    };
     *next_id = transport.next_request_id();
-    send(listener, request.id, &response)
+    result
 }
 
 fn run<'a>(app: &'a App<'a>, arguments: &str) -> Result<()> {
@@ -321,7 +415,7 @@ fn run<'a>(app: &'a App<'a>, arguments: &str) -> Result<()> {
     let names = [Header { name: "Authorization", value: "" }, Header { name: "X-HATi-Admin", value: "" }];
     let mut encoded = [0; 128];
     let length = http_wire::encode_response_headers(&names, &mut encoded).map_err(|_| Error::INVALID)?;
-    let listener = app.streaming_https_listener(&encoded[..length])?;
+    let listener = app.response_streaming_https_listener(&encoded[..length])?;
     let result = (|| -> Result<()> {
         app.log("HATi Admin ready (experimental)")?;
         let mut next_id = 1;

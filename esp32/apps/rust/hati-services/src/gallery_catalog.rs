@@ -5,6 +5,7 @@ use esp32os_app::Error;
 use hati_core::{
     gallery::MAX_MEDIA_ID_BYTES,
     gallery_index,
+    ha_discovery_cache::{Category, Manifest},
     gallery_media_json::{self, Input},
     gallery_scan::{self, Scanner},
 };
@@ -20,6 +21,7 @@ pub enum Status {
 pub enum Request<'a> {
     Browse(&'a str),
     Cameras,
+    Energy,
 }
 
 enum EntityKind {
@@ -29,6 +31,7 @@ enum EntityKind {
     Sensors,
     MediaPlayers,
     OtherEntities,
+    Energy,
 }
 
 pub struct Catalog {
@@ -41,6 +44,7 @@ pub struct Catalog {
     ancestors: Vec<String>,
     entities: Option<Vec<gallery_media_json::EntityChoice>>,
     entity_kind: EntityKind,
+    cached: Option<Manifest>,
 }
 
 fn scan_error(error: gallery_scan::Error<gallery_index::Error>) -> Error {
@@ -67,6 +71,7 @@ impl Catalog {
             ancestors: Vec::new(),
             entities: None,
             entity_kind: EntityKind::Cameras,
+            cached: None,
         })
     }
 
@@ -83,6 +88,7 @@ impl Catalog {
             ancestors: Vec::new(),
             entities: None,
             entity_kind: EntityKind::Cameras,
+            cached: None,
         })
     }
 
@@ -122,6 +128,42 @@ impl Catalog {
         Ok(catalog)
     }
 
+    pub fn energy() -> Result<Self, Error> {
+        let mut catalog = Self::cameras()?;
+        catalog.entity_kind = EntityKind::Energy;
+        Ok(catalog)
+    }
+
+    pub fn is_energy_catalog(&self) -> bool {
+        self.entities.is_some() && matches!(self.entity_kind, EntityKind::Energy)
+    }
+
+    pub fn ingest_energy(&mut self, id: u64, message: &[u8]) -> Result<(), Error> {
+        self.received(id)?;
+        let result = (|| {
+            let (success, preferences) = hati_core::ha_energy::result(message, id)
+                .map_err(|_| Error::INVALID)?.ok_or(Error::INVALID)?;
+            if !success { return Err(Error::IO); }
+            let sources = hati_core::energy::sources(&preferences).map_err(|_| Error::INVALID)?;
+            let mut entities = Vec::new();
+            entities.try_reserve_exact(sources.len() + 1).map_err(|_| Error(-30))?;
+            if sources.iter().any(|source| source.electricity)
+                && !sources.iter().any(|source| source.id == "consumption_total") {
+                entities.push(gallery_media_json::EntityChoice {
+                    id: String::from("consumption_total"), name: String::from("House consumed"),
+                });
+            }
+            for source in sources {
+                entities.push(gallery_media_json::EntityChoice { name: source.id.clone(), id: source.id });
+            }
+            self.status = Status::Ready(entities.len());
+            self.entities = Some(entities);
+            Ok(())
+        })();
+        if let Err(error) = result { self.fail(error); }
+        result
+    }
+
     pub fn status(&self) -> Status {
         self.status
     }
@@ -132,6 +174,49 @@ impl Catalog {
 
     pub fn pending(&self) -> Option<u64> {
         self.pending
+    }
+
+    pub fn received(&mut self, id: u64) -> Result<(), Error> {
+        if self.pending != Some(id) { return Err(Error::INVALID); }
+        self.pending = None;
+        Ok(())
+    }
+
+    pub fn is_sensor_catalog(&self) -> bool {
+        self.entities.is_some() && matches!(self.entity_kind, EntityKind::Sensors)
+    }
+
+    pub fn cache_category(&self) -> Option<Category> {
+        self.entities.as_ref()?;
+        Some(match self.entity_kind {
+            EntityKind::Cameras => Category::Cameras,
+            EntityKind::Switches => Category::Switches,
+            EntityKind::Climates => Category::Climates,
+            EntityKind::Sensors => Category::Sensors,
+            EntityKind::MediaPlayers => Category::MediaPlayers,
+            EntityKind::OtherEntities => Category::OtherEntities,
+            EntityKind::Energy => return None,
+        })
+    }
+
+    pub fn cached(&self) -> Option<(&Manifest, Category)> {
+        Some((self.cached.as_ref()?, self.cache_category()?))
+    }
+
+    pub fn set_cached(&mut self, manifest: Manifest) -> Result<(), Error> {
+        let category = self.cache_category().ok_or(Error::INVALID)?;
+        self.pending = None;
+        self.status = if manifest.overflowed(category) {
+            Status::Failed(Error::MEDIA_TOO_LARGE)
+        } else {
+            Status::Ready(manifest.count(category))
+        };
+        self.cached = Some(manifest);
+        Ok(())
+    }
+
+    pub fn fail_cache(&mut self, error: Error) {
+        self.fail(error);
     }
 
     fn fail(&mut self, error: Error) {
@@ -148,7 +233,7 @@ impl Catalog {
             return;
         }
         if self.entities.is_some() {
-            match queue(Request::Cameras) {
+            match queue(if self.is_energy_catalog() { Request::Energy } else { Request::Cameras }) {
                 Ok(id) if id >= 2 => self.pending = Some(id),
                 Ok(_) => self.fail(Error::INVALID),
                 Err(code) if code == Error::BUSY.0 => {}
@@ -213,6 +298,7 @@ impl Catalog {
                 EntityKind::Sensors => gallery_media_json::sensors(input, id),
                 EntityKind::MediaPlayers => gallery_media_json::media_players(input, id),
                 EntityKind::OtherEntities => gallery_media_json::other_entities(input, id),
+                EntityKind::Energy => Err(gallery_media_json::Error::Invalid),
             };
             return match entities {
                 Ok(entities) => {

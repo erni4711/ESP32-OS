@@ -553,19 +553,40 @@ impl kern::aktualisierung::Abbilder for GitHubAbbilder {
 /// RAM ist neben Anzeige und WLAN knapp – siehe W7).
 pub fn psram_faden(name: &'static core::ffi::CStr, stapel: usize, f: impl FnOnce() + Send + 'static) -> bool {
     use esp_idf_svc::sys;
-    // SAFETY: Konfiguration nur für das folgende pthread_create dieses Fadens.
-    unsafe {
-        let mut cfg = sys::esp_pthread_get_default_config();
-        cfg.stack_size = stapel;
-        cfg.stack_alloc_caps = sys::MALLOC_CAP_SPIRAM | sys::MALLOC_CAP_8BIT;
-        cfg.thread_name = name.as_ptr();
-        sys::esp_pthread_set_cfg(&cfg);
+    let mut previous = unsafe { sys::esp_pthread_get_default_config() };
+    let status = unsafe { sys::esp_pthread_get_cfg(&mut previous) };
+    if status == sys::ESP_ERR_NOT_FOUND as i32 {
+        previous = unsafe { sys::esp_pthread_get_default_config() };
+    } else if status != sys::ESP_OK {
+        log::error!("PSRAM worker: cannot read pthread configuration ({status})");
+        return false;
     }
+    let mut cfg = previous;
+    cfg.stack_size = stapel;
+    cfg.stack_alloc_caps = sys::MALLOC_CAP_SPIRAM | sys::MALLOC_CAP_8BIT;
+    cfg.inherit_cfg = false;
+    cfg.thread_name = name.as_ptr();
+    let status = unsafe { sys::esp_pthread_set_cfg(&cfg) };
+    if status != sys::ESP_OK {
+        log::error!("PSRAM worker: cannot configure pthread stack ({status})");
+        return false;
+    }
+
+    let mut verified = unsafe { sys::esp_pthread_get_default_config() };
+    let status = unsafe { sys::esp_pthread_get_cfg(&mut verified) };
+    if status != sys::ESP_OK || verified.stack_alloc_caps != cfg.stack_alloc_caps || verified.stack_size != stapel {
+        log::error!("PSRAM worker: configured pthread stack could not be verified ({status})");
+        let restore = unsafe { sys::esp_pthread_set_cfg(&previous) };
+        if restore != sys::ESP_OK {
+            log::error!("PSRAM worker: cannot restore pthread configuration ({restore})");
+        }
+        return false;
+    }
+
     let ok = std::thread::Builder::new().stack_size(stapel).spawn(f).is_ok();
-    // SAFETY: zurück auf die Vorgabe.
-    unsafe {
-        let d = sys::esp_pthread_get_default_config();
-        sys::esp_pthread_set_cfg(&d);
+    let status = unsafe { sys::esp_pthread_set_cfg(&previous) };
+    if status != sys::ESP_OK {
+        log::error!("PSRAM worker: cannot restore pthread configuration ({status})");
     }
     ok
 }

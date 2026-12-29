@@ -195,12 +195,12 @@ static int make_board(dart_ui *ui, int32_t x, int32_t y, int32_t diameter)
     return ui->bull == NULL ? NO_MEMORY : 0;
 }
 
-static int make_controls(dart_ui *ui, int32_t x, int32_t y, int32_t w, int32_t h)
+static int make_controls(dart_ui *ui, int32_t x, int32_t y, int32_t w, int32_t h, int32_t max_text_size)
 {
     int32_t gap = max32(3, w / 30);
     int32_t third = (w - 2 * gap) / 3;
     int32_t row = h / 8;
-    int32_t text_size = min32(20, row * 42 / 100);
+    int32_t text_size = min32(max_text_size, row * 42 / 100);
     for (int i = 0; i < 3; ++i) {
         char title[3] = {'x', (char) ('1' + i), '\0'};
         ui->multipliers[i] = button(ui, ui->root, x + i * (third + gap), y, third, row - gap,
@@ -250,6 +250,29 @@ static int make_info(dart_ui *ui, int32_t x, int32_t y, int32_t width, int32_t h
     return 0;
 }
 
+static int make_compact_info(dart_ui *ui, int32_t x, int32_t y, int32_t width, int32_t height)
+{
+    ui->player = label(ui->root, x, y, width, 14, GOLD, "");
+    ui->score = label(ui->root, x, y + 18, width, 28, WHITE, "");
+    ui->visit = label(ui->root, x, y + 50, width, 14, WHITE, "THIS VISIT");
+    if (!ui->player || !ui->score || !ui->visit) return NO_MEMORY;
+    for (int i = 0; i < 3; ++i) {
+        lv_obj_t *slot = container(ui->root, x, y + 68 + i * 23, width, 21);
+        if (!slot) return NO_MEMORY;
+        background(slot, PANEL, 4);
+        ui->dart_slots[i] = label(slot, 4, 3, width - 8, 14, MUTED, "");
+        if (!ui->dart_slots[i]) return NO_MEMORY;
+    }
+    ui->notice = label(ui->root, x, y + 140, width, 14, GOLD, "");
+    ui->warning = label(ui->root, x, y + 204, width, 14, 0xFF9A9A, "");
+    if (!ui->notice || !ui->warning) return NO_MEMORY;
+    for (int i = 0; i < 6; ++i) {
+        ui->players[i] = label(ui->root, x, y + height - 108 + i * 18, width, 14, WHITE, "");
+        if (!ui->players[i]) return NO_MEMORY;
+    }
+    return 0;
+}
+
 static int make_modal(dart_ui *ui, int32_t w, int32_t h)
 {
     ui->modal = container(ui->root, 0, 0, w, h);
@@ -280,7 +303,7 @@ int32_t hatidart_ui_create(void **output)
     if (display == NULL) return INVALID;
     int32_t w = lv_display_get_horizontal_resolution(display);
     int32_t h = lv_display_get_vertical_resolution(display);
-    if (w < 690 || h < 668) return INVALID;
+    if (w < 640 || h < 400) return INVALID;
     dart_ui *ui = lv_malloc_zeroed(sizeof(*ui));
     if (ui == NULL) return NO_MEMORY;
     ui->multiplier = ui->double_enabled = ui->choosing = 255;
@@ -295,18 +318,26 @@ int32_t hatidart_ui_create(void **output)
         int32_t board_x = info_w + (w - info_w - control_w - diameter) / 2;
         status = make_board(ui, board_x, (h - diameter) / 2, diameter);
         if (!status) status = make_controls(ui, w - control_w + 8, (h - min32(h - 16, 640)) / 2,
-                                            control_w - 16, min32(h - 16, 640));
+                                            control_w - 16, min32(h - 16, 640), 20);
         if (!status) status = make_info(ui, 12, 12, info_w - 20, h - 24, 1);
-    } else {
+    } else if (w >= 690 && h >= 668) {
         int32_t scale = min32(w * 1024 / 690, h * 1024 / 668);
         int32_t left = (w - 690 * scale / 1024) / 2;
         int32_t top = (h - 668 * scale / 1024) / 2;
         status = make_board(ui, left + 10 * scale / 1024, top + 16 * scale / 1024,
                             430 * scale / 1024);
         if (!status) status = make_controls(ui, left + 456 * scale / 1024, top + 8 * scale / 1024,
-                                            220 * scale / 1024, 448 * scale / 1024);
+                                            220 * scale / 1024, 448 * scale / 1024, 20);
         if (!status) status = make_info(ui, left + 14 * scale / 1024, top + 468 * scale / 1024,
                                         662 * scale / 1024, 190 * scale / 1024, 0);
+    } else {
+        int32_t info_w = 165;
+        int32_t control_w = 155;
+        int32_t diameter = min32(h - 16, w - info_w - control_w - 16);
+        int32_t board_x = info_w + (w - info_w - control_w - diameter) / 2;
+        status = make_board(ui, board_x, (h - diameter) / 2, diameter);
+        if (!status) status = make_controls(ui, w - control_w + 4, 8, control_w - 8, h - 16, 14);
+        if (!status) status = make_compact_info(ui, 8, 8, info_w - 16, h - 16);
     }
     if (!status) status = make_modal(ui, w, h);
     if (status) { lv_obj_delete(ui->root); lv_free(ui); return status; }

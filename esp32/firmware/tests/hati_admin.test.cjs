@@ -477,7 +477,7 @@ async function adminPage(pinRequired, fixtures = {}) {
     replaceChildren() { this.options = []; this.value = ""; }
   });
   const context = {
-    Headers, URLSearchParams, TextEncoder, URL: { createObjectURL: () => "blob:test-screenshot", revokeObjectURL() {} },
+    Headers, URLSearchParams, TextEncoder, TextDecoder, URL: { createObjectURL: () => "blob:test-screenshot", revokeObjectURL() {} },
     setTimeout: fixtures.setTimeout || setTimeout,
     document: {
       getElementById(id) {
@@ -493,7 +493,11 @@ async function adminPage(pinRequired, fixtures = {}) {
       },
       createElement: element
     },
-    window: { confirm: () => { confirmations++; return confirmResult; } },
+    window: {
+      confirm: () => { confirmations++; return confirmResult; },
+      prompt: () => fixtures.wifiKey ?? null,
+      location: { hostname: fixtures.hostname || "192.0.2.26" }
+    },
     fetch: async (url, options = {}) => {
       requests.push({ url, options });
       if (url === "/admin/status") return { ok: true, json: async () => ({ pin_required: required, version: "test", certificate_sha256: "test" }) };
@@ -506,6 +510,8 @@ async function adminPage(pinRequired, fixtures = {}) {
       if (url === "/admin/gallery/browse" && fixtures.gallery) {
         const result = await fixtures.gallery(JSON.parse(options.body));
         return { ok: !result.status || result.status === 200, status: result.status || 200,
+          body: result.stream,
+          headers: new Headers(result.headers),
           text: async () => JSON.stringify(result.body) };
       }
       if (fixtures.failedFolder && url.startsWith(`/admin/tiles?folder=${fixtures.failedFolder}&`))
@@ -581,12 +587,31 @@ test("HTTP Home Assistant settings require warning confirmation", async () => {
 
 const flushGallery = () => new Promise(resolve => setImmediate(resolve));
 
+test("WiFi Files link uses the device hostname and session key", async () => {
+  const { elements } = await adminPage(false, { wifiKey: "  abc234xy  ", hostname: "panel.local" });
+  let prevented = false;
+  elements.get("wifi-files").events.click({ preventDefault() { prevented = true; } });
+  assert.equal(prevented, false);
+  assert.equal(elements.get("wifi-files").href, "http://panel.local:8080/abc234xy/");
+});
+
+test("WiFi Files link rejects invalid keys and permits cancellation", async () => {
+  for (const wifiKey of [null, "../other", "abc/key", "ABC234XY", ""]) {
+    const { elements } = await adminPage(false, { wifiKey });
+    let prevented = false;
+    elements.get("wifi-files").events.click({ preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(elements.get("wifi-files").href, undefined);
+    if (wifiKey !== null) assert.match(elements.get("message").textContent, /session key/);
+  }
+});
+
 test("entity tiles show one picker and retain configured IDs until names load", async () => {
   for (const [type, id, picker, source] of [
     [1, "sensor.room", "sensor", "sensors"],
     [2, "scene.evening", "scene", "entities"],
     [12, "weather.home", "weather", "entities"],
-    [14, "sensor.energy_total", "energy", "sensors"],
+    [14, "sensor.energy_total", "energy", "energy"],
     [15, "media_player.room", "media-player", "media_players"],
     [17, "climate.office", "climate", "climates"],
     [18, "camera.front", "camera", "cameras"],
@@ -625,7 +650,7 @@ test("all entity pickers show names and save one canonical entity ID", async () 
     [2, "scene_alias", "scene.old", "scene.new", "scene", "entities", "entities"],
     [5, "switch_entity", "switch.old", "light.new", "switch", "switches", "entities"],
     [12, "weather_entity", "weather.old", "weather.new", "weather", "entities", "entities"],
-    [14, "energy_entity", "sensor.energy_old", "sensor.energy_new", "energy", "sensors", "entities"],
+    [14, "energy_entity", "sensor.energy_old", "sensor.energy_new", "energy", "energy", "entities"],
     [15, "media_entity", "media_player.old", "media_player.new", "media-player", "media_players", "entities"],
     [17, "climate_entity", "climate.old", "climate.new", "climate", "climates", "entities"],
     [18, "camera_entity", "camera.old", "camera.new", "camera", "cameras", "cameras"],
@@ -878,6 +903,284 @@ test("sensor tiles offer discovered sensors and save the selected entity ID", as
   assert.match(saved.options.body, /"future":18446744073709551616/);
 });
 
+test("sensor picker loads every page of a large sensor catalog", async () => {
+  const entities = Array.from({ length: 951 }, (_, index) =>
+    `${index < 828 ? "sensor" : "binary_sensor"}.entity_${index}`);
+  const offsets = [];
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":1,"entity_id":"sensor.entity_827"}]' },
+    gallery: async request => {
+      if (request.action === "start") return { body: { token: 7 } };
+      assert.equal(request.source, "sensors");
+      offsets.push(request.offset);
+      const end = Math.min(request.offset + 64, entities.length);
+      return { body: { pending: false, entities: entities.slice(request.offset, end),
+        names: entities.slice(request.offset, end), ...(end < entities.length ? { next_offset: end } : {}) } };
+    }
+  });
+  await flushGallery();
+  const options = elements.get("tile-sensor").options;
+  assert.equal(offsets.length, 15);
+  assert.equal(offsets[14], 896);
+  assert.equal(options.filter(option => option.value.startsWith("sensor.")).length, 828);
+  assert.ok(options.some(option => option.value === "sensor.entity_827"));
+  assert.ok(options.some(option => option.value.startsWith("binary_sensor.")));
+  assert.equal(elements.get("sensor-status").textContent, "951 sensors available.");
+});
+
+test("sensor picker consumes a streamed category with names in one response", async () => {
+  let statuses = 0;
+  const pairs = Array.from({ length: 951 }, (_, index) => [`sensor.entity_${index}`, `Sensor ${index}`]);
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":1,"entity_id":"sensor.entity_827"}]' },
+    gallery: async request => {
+      if (request.action === "start") return { body: { token: 7 } };
+      assert.equal(request.action, "status");
+      assert.equal(request.stream, true);
+      statuses++;
+      return { body: pairs };
+    }
+  });
+  await flushGallery();
+  assert.equal(statuses, 1);
+  assert.equal(elements.get("tile-sensor").options.find(option => option.value === "sensor.entity_827")?.textContent, "Sensor 827");
+  assert.equal(elements.get("sensor-status").textContent, "951 sensors available.");
+});
+
+test("sensor picker renders arriving stream entries before the response completes", async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const encoded = new TextEncoder().encode('[["sensor.z","Zulu"],["sensor.a","Ä"]]');
+  const split = encoded.indexOf(0xc3) + 1;
+  const chunks = [encoded.subarray(0, split), encoded.subarray(split)];
+  let read = 0;
+  const stream = { getReader: () => ({
+    async read() {
+      if (read === 1) await gate;
+      return read < chunks.length ? { value: chunks[read++], done: false } : { done: true };
+    },
+    async cancel() {},
+    releaseLock() {},
+  }) };
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":1}]' },
+    gallery: async request => request.action === "start" ? { body: { token: 7 } } : { stream },
+  });
+  await flushGallery();
+  assert.ok(elements.get("tile-sensor").options.some(option => option.value === "sensor.z"));
+  assert.match(elements.get("sensor-status").textContent, /1 received \(incomplete\)/);
+  release();
+  await flushGallery();
+  const options = elements.get("tile-sensor").options.filter(option => option.value);
+  assert.deepEqual(options.map(option => option.value), ["sensor.z", "sensor.a"]);
+  assert.equal(options[1].textContent, "Ä");
+  assert.equal(elements.get("sensor-status").textContent, "2 sensors available.");
+});
+
+test("streamed sensors can exceed the old category limit", async () => {
+  const pairs = Array.from({ length: 1100 }, (_, index) => [`sensor.entity_${index}`, `Sensor ${index}`]);
+  const encoded = new TextEncoder().encode(JSON.stringify(pairs));
+  let offset = 0;
+  const stream = { getReader: () => ({
+    async read() {
+      if (offset >= encoded.length) return { done: true };
+      const value = encoded.subarray(offset, offset + 4096);
+      offset += value.length;
+      return { value, done: false };
+    },
+    async cancel() {},
+    releaseLock() {},
+  }) };
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":1,"entity_id":"sensor.entity_1099"}]' },
+    gallery: async request => request.action === "start" ? { body: { token: 7 } } : { stream },
+  });
+  await flushGallery();
+  assert.equal(elements.get("tile-sensor").options.find(option => option.value === "sensor.entity_1099")?.textContent, "Sensor 1099");
+  assert.equal(elements.get("sensor-status").textContent, "1100 sensors available.");
+});
+
+test("cached discovery is marked stale and refresh explicitly requests a new scan", async () => {
+  const starts = [];
+  const stream = () => {
+    let read = false;
+    return { getReader: () => ({
+      async read() {
+        if (read) return { done: true };
+        read = true;
+        return { value: new TextEncoder().encode('[["sensor.x","X"]]'), done: false };
+      },
+      async cancel() {},
+      releaseLock() {},
+    }) };
+  };
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":1}]' },
+    gallery: async request => {
+      if (request.action === "start") { starts.push(request); return { body: { token: starts.length } }; }
+      return { stream: stream(), headers: starts.length === 1 ? { "X-HATi-Discovery-Cache": "stale" } : {} };
+    },
+  });
+  await flushGallery();
+  assert.equal(starts[0].cache, true);
+  assert.match(elements.get("sensor-status").textContent, /Cached results may be stale/);
+  elements.get("refresh-sensors").events.click();
+  await flushGallery();
+  assert.equal(starts[1].refresh, true);
+  assert.equal(starts[1].cache, false);
+  assert.equal(elements.get("sensor-status").textContent, "1 sensors available.");
+});
+
+test("sensor picker retains and marks partial results when a stream fails", async () => {
+  let read = 0, closed = false, cancelled = false;
+  const chunks = ['[["sensor.ok","OK"],', '["sensor.bad","Broken"]'];
+  const stream = { getReader: () => ({
+    async read() {
+      return read < chunks.length ? { value: new TextEncoder().encode(chunks[read++]), done: false } : { done: true };
+    },
+    async cancel() { cancelled = true; },
+    releaseLock() {},
+  }) };
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":1}]' },
+    gallery: async request => {
+      if (request.action === "start") return { body: { token: 7 } };
+      if (request.action === "close") { closed = true; return { body: { closed: true } }; }
+      return { stream };
+    },
+  });
+  await flushGallery();
+  assert.ok(elements.get("tile-sensor").options.some(option => option.value === "sensor.ok"));
+  assert.match(elements.get("sensor-status").textContent, /Incomplete.*results may be incomplete/);
+  assert.equal(cancelled, true);
+  assert.equal(closed, true);
+});
+
+test("sensor picker rejects invalid streamed entries and closes its session", async () => {
+  let closed = false;
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":1,"entity_id":"sensor.old"}]' },
+    gallery: async request => {
+      if (request.action === "start") return { body: { token: 7 } };
+      if (request.action === "close") { closed = true; return { body: { closed: true } }; }
+      return { body: [["switch.wrong", "Wrong"]] };
+    }
+  });
+  await flushGallery();
+  assert.equal(elements.get("sensor-status").textContent, "Invalid sensor entity list");
+  assert.equal(elements.get("tile-sensor").value, "sensor.old");
+  assert.equal(closed, true);
+});
+
+test("energy picker accepts configured statistics and synthetic consumption", async () => {
+  const { elements, requests } = await adminPage(false, {
+    tiles: { 0: '[{"type":14,"entity_id":"consumption_total"}]' },
+    gallery: async request => {
+      assert.equal(request.source, "energy");
+      if (request.action === "start") return { body: { token: 7 } };
+      return { body: { pending: false, entities: ["consumption_total", "utility:import", "sensor.solar"],
+        names: ["House consumed", "Grid", "Solar"] } };
+    }
+  });
+  await flushGallery();
+  const options = elements.get("tile-energy").options;
+  assert.ok(options.some(option => option.value === "consumption_total"));
+  assert.ok(options.some(option => option.value === "utility:import"));
+  assert.equal(elements.get("energy-status").textContent, "3 energy sources available.");
+  elements.get("tile-energy").value = "utility:import";
+  elements.get("tile-energy").events.change();
+  elements.get("apply-tile").events.click();
+  await elements.get("save-tiles").events.click();
+  const saved = requests.find(r => r.url === "/admin/tiles?folder=0" && r.options.method === "PUT");
+  assert.equal(JSON.parse(saved.options.body)[0].entity_id, "utility:import");
+});
+
+test("energy picker resolves configured sensors to friendly names", async () => {
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":14,"entity_id":"sensor.solar"}]' },
+    gallery: async request => {
+      if (request.source === "energy") {
+        return { body: request.action === "start" ? { token: 7 }
+          : { pending: false, entities: ["consumption_total", "sensor.solar", "utility:import"],
+              names: ["House consumed", "sensor.solar", "utility:import"] } };
+      }
+      assert.equal(request.source, "sensors");
+      if (request.action === "start") return { body: { token: 8 } };
+      assert.equal(request.stream, true);
+      return { body: [["sensor.solar", "Solar production"], ["sensor.other", "Other"]] };
+    }
+  });
+  await flushGallery();
+  const options = elements.get("tile-energy").options;
+  assert.equal(options.find(option => option.value === "sensor.solar")?.textContent, "Solar production");
+  assert.equal(options.find(option => option.value === "utility:import")?.textContent, "utility:import");
+  assert.ok(!options.some(option => option.value === "sensor.other"));
+});
+
+test("energy picker resolves names from streamed sensor discovery", async () => {
+  const chunks = [
+    new TextEncoder().encode('[["sensor.solar","Solar '),
+    new TextEncoder().encode('production"],["sensor.other","Other"]]'),
+  ];
+  let index = 0;
+  const stream = { getReader: () => ({
+    async read() { return index < chunks.length ? { value: chunks[index++], done: false } : { done: true }; },
+    async cancel() {},
+    releaseLock() {},
+  }) };
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":14,"entity_id":"sensor.solar"}]' },
+    gallery: async request => {
+      if (request.source === "energy") {
+        return { body: request.action === "start" ? { token: 7 }
+          : { pending: false, entities: ["sensor.solar"], names: ["sensor.solar"] } };
+      }
+      return request.action === "start" ? { body: { token: 8 } } : { stream };
+    }
+  });
+  await flushGallery();
+  assert.equal(elements.get("tile-energy").options.find(option => option.value === "sensor.solar")?.textContent, "Solar production");
+});
+
+test("energy picker keeps configured sources selectable when sensor name lookup fails", async () => {
+  let closed = false;
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":14,"entity_id":"sensor.solar"}]' },
+    gallery: async request => {
+      if (request.source === "energy") {
+        return { body: request.action === "start" ? { token: 7 }
+          : { pending: false, entities: ["sensor.solar"], names: ["sensor.solar"] } };
+      }
+      if (request.action === "start") return { body: { token: 8 } };
+      if (request.action === "close") { closed = true; return { body: { closed: true } }; }
+      throw new Error("Sensor cache unavailable");
+    }
+  });
+  await flushGallery();
+  assert.equal(elements.get("tile-energy").options.find(option => option.value === "sensor.solar")?.textContent, "sensor.solar");
+  assert.match(elements.get("energy-status").textContent, /Sensor names unavailable/);
+  assert.equal(closed, true);
+});
+
+test("sensor picker rejects invalid pagination and closes the session", async () => {
+  let closed = false;
+  const { elements } = await adminPage(false, {
+    tiles: { 0: '[{"type":1,"entity_id":"sensor.old"}]' },
+    gallery: async request => {
+      if (request.action === "start") return { body: { token: 7 } };
+      if (request.action === "close") {
+        closed = true;
+        return { body: { closed: true } };
+      }
+      return { body: { pending: false, entities: ["sensor.room"], next_offset: 2 } };
+    }
+  });
+  await flushGallery();
+  assert.equal(elements.get("sensor-status").textContent, "Invalid sensor entity page");
+  assert.equal(elements.get("tile-sensor").value, "sensor.old");
+  assert.equal(closed, true);
+});
+
 test("sensor discovery errors retain manual entry and can be retried", async () => {
   let valid = false;
   const { elements } = await adminPage(false, {
@@ -1114,7 +1417,7 @@ test("climate tiles offer friendly-name choices, preserve legacy fields and stor
   assert.ok(select, "climate tiles must have an entity selector");
   assert.equal(elements.get("tile-climate-fields").hidden, false);
   assert.equal(elements.get("tile-entity-fields").hidden, true);
-  assert.deepEqual(select.options.map(option => option.textContent), ["Select a climate entity", "Bedroom", "climate.missing", "Office"]);
+  assert.deepEqual(select.options.map(option => option.textContent), ["Select a climate entity", "Office", "Bedroom", "climate.missing"]);
   assert.equal(select.value, "climate.missing");
   assert.equal(elements.get("save-tiles").disabled, true, "discovery must not make the tile dirty");
   select.value = "climate.bedroom";

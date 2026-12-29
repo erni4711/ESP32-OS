@@ -165,19 +165,25 @@ unsafe extern "C" fn accept_body(handle: u32, id: u32) -> i32 {
     state.trace.push((TRACE_ACCEPT, id));
     0
 }
-static HTTPS: raw::HttpsListenerV2 = raw::HttpsListenerV2 {
-    base: raw::HttpsListenerV1 {
-        version: 2,
-        struct_size: core::mem::size_of::<raw::HttpsListenerV2>() as u32,
-        start,
-        stop,
-        claim,
-        read,
-        begin_response: begin,
-        write_response: write,
-        finish_response: finish,
+static HTTPS: raw::HttpsListenerV3 = raw::HttpsListenerV3 {
+    base: raw::HttpsListenerV2 {
+        base: raw::HttpsListenerV1 {
+            version: 3,
+            struct_size: core::mem::size_of::<raw::HttpsListenerV3>() as u32,
+            start,
+            stop,
+            claim,
+            read,
+            begin_response: begin,
+            write_response: write,
+            finish_response: finish,
+        },
+        accept_body,
     },
-    accept_body,
+    begin_stream: begin,
+    write_stream: write,
+    finish_stream: finish,
+    abort_stream: finish,
 };
 
 unsafe extern "C" fn publish(_: *const u8, _: u32, _: u32) -> i32 {
@@ -282,7 +288,7 @@ unsafe extern "C" fn interface(id: u32, version: u32, out: *mut *const c_void) -
     let pointer = match (id, version) {
         (esp32os_app::CAP_IPC, 1) => core::ptr::from_ref(&IPC).cast(),
         (esp32os_app::CAP_CLOCK, 2) => core::ptr::from_ref(&CLOCK).cast(),
-        (esp32os_app::CAP_HTTPS_LISTENER, 2) => core::ptr::from_ref(&HTTPS).cast(),
+        (esp32os_app::CAP_HTTPS_LISTENER, 3) => core::ptr::from_ref(&HTTPS).cast(),
         _ => return -34,
     };
     unsafe {

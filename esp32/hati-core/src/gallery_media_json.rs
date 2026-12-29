@@ -265,6 +265,37 @@ impl<I: Input, S> Parser<'_, I, S> {
         }
     }
 
+    fn entity_choice(&mut self) -> Result<EntityChoice, Error<I::Error, S>> {
+        let mut entity = None;
+        let mut name = String::new();
+        let mut attributes = false;
+        self.object(|parser, key| {
+            if key == "entity_id" {
+                if entity.is_some() { return Err(Error::Invalid); }
+                let mut value = String::new();
+                parser.string(Some((&mut value, false)))?;
+                entity = Some(value);
+                Ok(())
+            } else if key == "attributes" {
+                if attributes { return Err(Error::Invalid); }
+                attributes = true;
+                parser.whitespace()?;
+                if parser.peek()? == Some(b'n') { return parser.literal(b"null"); }
+                let mut named = false;
+                parser.object(|parser, key| {
+                    if key != "friendly_name" { return parser.skip(4); }
+                    if named { return Err(Error::Invalid); }
+                    named = true;
+                    parser.whitespace()?;
+                    if parser.peek()? == Some(b'n') { parser.literal(b"null") }
+                    else { parser.string_with_prefix(None, Some(&mut name)) }
+                })
+            } else { parser.skip(3) }
+        })?;
+        name.retain(|character| !character.is_control());
+        Ok(EntityChoice { id: entity.ok_or(Error::Invalid)?, name })
+    }
+
     fn child<T: Store<Error = S>>(&mut self, scanner: &mut Scanner, store: &mut T) -> Result<(), Error<I::Error, S>> {
         let mut id = String::new();
         let mut title = String::new();
@@ -369,6 +400,162 @@ pub struct EntityChoice {
     pub name: String,
 }
 
+pub fn state_choice<I: Input>(input: &mut I, limit: usize) -> Result<EntityChoice, Error<I::Error, ()>> {
+    let mut parser = Parser {
+        input, buffer: [0; BUFFER], offset: 0, length: 0, total: 0, limit,
+        marker: core::marker::PhantomData,
+    };
+    let choice = parser.entity_choice()?;
+    parser.whitespace()?;
+    if parser.peek()?.is_some() { return Err(Error::Invalid); }
+    Ok(choice)
+}
+
+#[derive(Clone, Copy)]
+enum EntityStage {
+    Open,
+    FirstField,
+    Field,
+    FieldSeparator,
+    FirstEntity,
+    Entity,
+    EntitySeparator,
+    Done,
+}
+
+pub enum EntityStep {
+    Progress,
+    Choice(EntityChoice),
+    Complete,
+}
+
+/// Incrementally parse a seekable `get_states` result. Each input must begin
+/// at `offset()`; a returned choice is provisional until `Complete`.
+pub struct EntityReader {
+    offset: usize,
+    expected_id: u64,
+    stage: EntityStage,
+    id: Option<u64>,
+    success: Option<bool>,
+    kind: Option<String>,
+    result: bool,
+}
+
+impl EntityReader {
+    pub fn new(expected_id: u64) -> Result<Self, Error<(), ()>> {
+        if expected_id == 0 { return Err(Error::Invalid); }
+        Ok(Self {
+            offset: 0,
+            expected_id,
+            stage: EntityStage::Open,
+            id: None,
+            success: None,
+            kind: None,
+            result: false,
+        })
+    }
+
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    pub fn step<I: Input>(&mut self, input: &mut I) -> Result<EntityStep, Error<I::Error, ()>> {
+        let mut parser = Parser {
+            input,
+            buffer: [0; BUFFER],
+            offset: 0,
+            length: 0,
+            total: 0,
+            limit: MAX_MEDIA_BROWSE_MESSAGE_BYTES.saturating_sub(self.offset),
+            marker: core::marker::PhantomData,
+        };
+        let outcome = match self.stage {
+            EntityStage::Open => {
+                parser.expect(b'{')?;
+                self.stage = EntityStage::FirstField;
+                EntityStep::Progress
+            }
+            EntityStage::FirstField | EntityStage::Field => {
+                parser.whitespace()?;
+                if matches!(self.stage, EntityStage::FirstField) && parser.peek()? == Some(b'}') {
+                    return Err(Error::Invalid);
+                }
+                let mut key = String::new();
+                parser.string(Some((&mut key, false)))?;
+                parser.expect(b':')?;
+                self.stage = EntityStage::FieldSeparator;
+                match key.as_str() {
+                    "id" => {
+                        if self.id.is_some() { return Err(Error::Invalid); }
+                        self.id = Some(parser.request_id()?);
+                    }
+                    "success" => {
+                        if self.success.is_some() { return Err(Error::Invalid); }
+                        self.success = Some(parser.boolean()?);
+                    }
+                    "type" => {
+                        if self.kind.is_some() { return Err(Error::Invalid); }
+                        let mut kind = String::new();
+                        parser.string(Some((&mut kind, false)))?;
+                        self.kind = Some(kind);
+                    }
+                    "result" => {
+                        if self.result { return Err(Error::Invalid); }
+                        self.result = true;
+                        parser.expect(b'[')?;
+                        self.stage = EntityStage::FirstEntity;
+                    }
+                    _ => parser.skip(1)?,
+                }
+                EntityStep::Progress
+            }
+            EntityStage::FieldSeparator => {
+                parser.whitespace()?;
+                match parser.take()? {
+                    b',' => self.stage = EntityStage::Field,
+                    b'}' => {
+                        parser.whitespace()?;
+                        if parser.peek()?.is_some() || self.id != Some(self.expected_id)
+                            || self.kind.as_deref() != Some("result") || self.success.is_none() || !self.result
+                        {
+                            return Err(Error::Invalid);
+                        }
+                        if self.success != Some(true) { return Err(Error::RemoteFailure); }
+                        self.stage = EntityStage::Done;
+                    }
+                    _ => return Err(Error::Invalid),
+                }
+                if matches!(self.stage, EntityStage::Done) { EntityStep::Complete } else { EntityStep::Progress }
+            }
+            EntityStage::FirstEntity | EntityStage::Entity => {
+                parser.whitespace()?;
+                if matches!(self.stage, EntityStage::FirstEntity) && parser.peek()? == Some(b']') {
+                    parser.take()?;
+                    self.stage = EntityStage::FieldSeparator;
+                    EntityStep::Progress
+                } else {
+                    let entity = parser.entity_choice()?;
+                    self.stage = EntityStage::EntitySeparator;
+                    EntityStep::Choice(entity)
+                }
+            }
+            EntityStage::EntitySeparator => {
+                parser.whitespace()?;
+                match parser.take()? {
+                    b',' => self.stage = EntityStage::Entity,
+                    b']' => self.stage = EntityStage::FieldSeparator,
+                    _ => return Err(Error::Invalid),
+                }
+                EntityStep::Progress
+            }
+            EntityStage::Done => return Err(Error::Invalid),
+        };
+        let consumed = parser.total - (parser.length - parser.offset);
+        self.offset = self.offset.checked_add(consumed).ok_or(Error::TooLarge)?;
+        Ok(outcome)
+    }
+}
+
 /// Extract camera IDs and display names without exposing unrelated entity state.
 pub fn cameras<I: Input>(input: &mut I, expected_id: u64) -> Result<Vec<EntityChoice>, Error<I::Error, ()>> {
     entity_ids(input, expected_id, &["camera."], crate::gallery::MAX_CAMERAS)
@@ -398,6 +585,26 @@ pub fn other_entities<I: Input>(input: &mut I, expected_id: u64) -> Result<Vec<E
 fn entity_ids<I: Input>(
     input: &mut I, expected_id: u64, prefixes: &[&str], limit: usize,
 ) -> Result<Vec<EntityChoice>, Error<I::Error, ()>> {
+    let mut entities = Vec::new();
+    visit_entities(input, expected_id, |entity, name| {
+        if prefixes.iter().any(|prefix| entity.starts_with(prefix)) {
+            if !crate::ha::valid_entity_id(&entity) { return Err(Error::Invalid); }
+            if entities.len() == limit { return Err(Error::TooLarge); }
+            entities.try_reserve(1).map_err(|_| Error::NoMemory)?;
+            entities.push(EntityChoice { id: entity, name });
+        }
+        Ok(())
+    })?;
+    Ok(entities)
+}
+
+/// Visit state IDs and names as they are decoded. Callers must not publish
+/// output until this function validates the entire response.
+pub fn visit_entities<I: Input>(
+    input: &mut I,
+    expected_id: u64,
+    mut visit: impl FnMut(String, String) -> Result<(), Error<I::Error, ()>>,
+) -> Result<(), Error<I::Error, ()>> {
     if expected_id == 0 { return Err(Error::Invalid); }
     let mut parser = Parser { input, buffer: [0; BUFFER], offset: 0, length: 0, total: 0, limit: MAX_MEDIA_BROWSE_MESSAGE_BYTES, marker: core::marker::PhantomData };
     let mut id = None;
@@ -424,45 +631,12 @@ fn entity_ids<I: Input>(
         }
         "result" => {
             if result.is_some() { return Err(Error::Invalid); }
-            let mut entities = Vec::new();
             parser.expect(b'[')?;
             parser.whitespace()?;
             if parser.peek()? != Some(b']') {
                 loop {
-                    let mut entity = None;
-                    let mut name = String::new();
-                    let mut attributes = false;
-                    parser.object(|parser, key| {
-                        if key == "entity_id" {
-                            if entity.is_some() { return Err(Error::Invalid); }
-                            let mut value = String::new();
-                            parser.string(Some((&mut value, false)))?;
-                            entity = Some(value);
-                            Ok(())
-                        } else if key == "attributes" {
-                            if attributes { return Err(Error::Invalid); }
-                            attributes = true;
-                            parser.whitespace()?;
-                            if parser.peek()? == Some(b'n') { return parser.literal(b"null"); }
-                            let mut named = false;
-                            parser.object(|parser, key| {
-                                if key != "friendly_name" { return parser.skip(4); }
-                                if named { return Err(Error::Invalid); }
-                                named = true;
-                                parser.whitespace()?;
-                                if parser.peek()? == Some(b'n') { parser.literal(b"null") }
-                                else { parser.string_with_prefix(None, Some(&mut name)) }
-                            })
-                        } else { parser.skip(3) }
-                    })?;
-                    let entity = entity.ok_or(Error::Invalid)?;
-                    if prefixes.iter().any(|prefix| entity.starts_with(prefix)) {
-                        if !crate::ha::valid_entity_id(&entity) { return Err(Error::Invalid); }
-                        if entities.len() == limit { return Err(Error::TooLarge); }
-                        entities.try_reserve(1).map_err(|_| Error::NoMemory)?;
-                        name.retain(|character| !character.is_control());
-                        entities.push(EntityChoice { id: entity, name });
-                    }
+                    let entity = parser.entity_choice()?;
+                    visit(entity.id, entity.name)?;
                     parser.whitespace()?;
                     match parser.peek()? {
                         Some(b',') => { parser.take()?; }
@@ -472,7 +646,7 @@ fn entity_ids<I: Input>(
                 }
             }
             parser.expect(b']')?;
-            result = Some(entities);
+            result = Some(());
             Ok(())
         }
         _ => parser.skip(1),
@@ -684,6 +858,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn entity_reader_resumes_across_chunks_and_validates_the_complete_result() {
+        let body = br#"{"result":[{"entity_id":"sensor.one","attributes":{"friendly_name":"One"}},{"entity_id":"camera.front"}],"success":true,"id":7,"type":"result"}"#;
+        for chunk in [1, 7, 512] {
+            let mut reader = EntityReader::new(7).unwrap();
+            let mut choices = Vec::new();
+            loop {
+                let mut input = Bytes { data: body, offset: reader.offset(), chunk, fail_after: None };
+                match reader.step(&mut input).unwrap() {
+                    EntityStep::Progress => {}
+                    EntityStep::Choice(choice) => choices.push(choice),
+                    EntityStep::Complete => break,
+                }
+            }
+            assert_eq!(reader.offset(), body.len());
+            assert_eq!(choices.len(), 2);
+            assert_eq!(choices[0].name, "One");
+            assert_eq!(choices[1].id, "camera.front");
+        }
+        for body in [
+            br#"{"id":7,"type":"result","success":true,"result":[{"entity_id":"sensor.one"},]}"#.as_slice(),
+            br#"{"id":7,"type":"result","success":true,"result":[],"id":7}"#.as_slice(),
+            br#"{"id":7,"type":"result","success":true,"result":["#.as_slice(),
+        ] {
+            let mut reader = EntityReader::new(7).unwrap();
+            loop {
+                let mut input = Bytes { data: body, offset: reader.offset(), chunk: 5, fail_after: None };
+                match reader.step(&mut input) {
+                    Ok(EntityStep::Complete) => panic!("malformed result was accepted"),
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
     #[derive(Default)]
     struct Memory {
         directories: BTreeSet<String>,
@@ -864,6 +1074,20 @@ mod tests {
         assert_eq!(sensors(&mut input(alloc::format!("{data}]}}").as_bytes(), 7), 42).unwrap().len(), crate::gallery::MAX_SENSORS);
         data.push_str(r#",{"entity_id":"binary_sensor.extra"}]}"#);
         assert_eq!(sensors(&mut input(data.as_bytes(), 7), 42), Err(Error::TooLarge));
+    }
+
+    #[test]
+    fn sensor_catalog_supports_large_home_assistant_installations() {
+        let mut data = String::from(r#"{"id":42,"type":"result","success":true,"result":["#);
+        for index in 0..951 {
+            if index > 0 { data.push(','); }
+            let domain = if index < 828 { "sensor" } else { "binary_sensor" };
+            data.push_str(&alloc::format!(r#"{{"entity_id":"{domain}.entity_{index}","attributes":{{"friendly_name":"Entity {index}"}}}}"#));
+        }
+        data.push_str("]}");
+        let entities = sensors(&mut input(data.as_bytes(), 512), 42).unwrap();
+        assert_eq!(entities.len(), 951);
+        assert_eq!(entities[950].id, "binary_sensor.entity_950");
     }
 
     #[test]

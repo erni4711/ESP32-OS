@@ -1,6 +1,9 @@
 //! Freestanding Rust apps for ESP32-OS's ABI-1 native loader.
 #![no_std]
 
+#[cfg(all(target_os = "none", target_arch = "riscv32"))]
+use core::sync::atomic::{AtomicPtr, Ordering};
+
 mod allocator;
 pub mod raw;
 mod scanout;
@@ -42,6 +45,8 @@ pub const CAP_IMAGE_BUFFER: u32 = 18;
 pub const CAP_HARDWARE_JPEG: u32 = 19;
 pub const CAP_SINGLE_FRAMEBUFFER: u32 = 20;
 pub const CAP_FRAME_COPY_BENCHMARK: u32 = 21;
+pub const CAP_HATI_CACHE: u32 = 23;
+pub const CAP_HATI_EXPORT: u32 = 24;
 pub const CAP_HTTPS_LISTENER: u32 = 13;
 pub const CAP_SD_MEDIA: u32 = 14;
 pub const CAP_TEMP_MEDIA: u32 = 15;
@@ -51,6 +56,9 @@ pub const IPC_EVENT: u32 = 3;
 pub const IPC_FAILURE: u32 = 4;
 pub const IPC_PEER_EXIT: u32 = 5;
 pub const IPC_MAX_PAYLOAD: usize = 2048;
+
+#[cfg(all(target_os = "none", target_arch = "riscv32"))]
+static PANIC_API: AtomicPtr<raw::Api> = AtomicPtr::new(core::ptr::null_mut());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Error(pub i32);
@@ -77,6 +85,8 @@ pub type Result<T> = core::result::Result<T, Error>;
 fn checked(status: i32) -> Result<usize> {
     if status < 0 { Err(Error(status)) } else { Ok(status as usize) }
 }
+
+pub const HTTPS_STREAM_UNKNOWN_LENGTH: usize = u32::MAX as usize;
 
 fn length(len: usize) -> Result<u32> {
     u32::try_from(len).map_err(|_| Error::INVALID)
@@ -306,6 +316,20 @@ impl<'a> App<'a> {
         Ok(AtomicStorage { api: interface(self.api, CAP_ATOMIC_STORAGE, 1)? })
     }
 
+    pub fn claim_hati_cache(&self) -> Result<HatiCache<'_>> {
+        let api: &raw::HatiCacheV1 = interface(self.api, CAP_HATI_CACHE, 1)?;
+        let handle = checked(unsafe { (api.claim)() })?;
+        if handle == 0 { return Err(Error::INVALID); }
+        Ok(HatiCache { api, handle: handle as u32 })
+    }
+
+    pub fn begin_hati_export(&self) -> Result<HatiExport<'_>> {
+        let api: &raw::HatiExportV1 = interface(self.api, CAP_HATI_EXPORT, 1)?;
+        let handle = checked(unsafe { (api.begin)() })?;
+        if handle == 0 { return Err(Error::INVALID); }
+        Ok(HatiExport { api, handle: handle as u32, offset: 0 })
+    }
+
     pub fn image_buffer(&self, pixels: usize) -> Result<ImageBuffer<'_>> {
         let api: &raw::ImageBufferV1 = interface(self.api, CAP_IMAGE_BUFFER, 1)?;
         let bytes = pixels.checked_mul(core::mem::size_of::<u32>()).ok_or(Error::MEDIA_TOO_LARGE)?;
@@ -521,6 +545,47 @@ impl<'a> App<'a> {
         })
     }
 
+    /// Exclusive WebSocket receiving text messages in bounded chunks.
+    pub fn streaming_async_text_websocket(
+        &self, key: &str, url: &str, ca: &[u8], timeout_ms: u32,
+    ) -> Result<StreamingAsyncTextWebSocket<'_>> {
+        let api: &raw::TextWebSocketV6 = interface(self.api, CAP_TEXT_WEBSOCKET, 6)?;
+        let handle = checked(unsafe {
+            (api.start_stream)(
+                key.as_ptr(), length(key.len())?, url.as_ptr(), length(url.len())?,
+                ca.as_ptr(), length(ca.len())?, timeout_ms,
+            )
+        })?;
+        if handle == 0 { return Err(Error::INVALID); }
+        Ok(StreamingAsyncTextWebSocket {
+            socket: AsyncTextWebSocket { api: &api.base.base.base.base, handle: handle as u32 },
+            api,
+        })
+    }
+
+    /// Exclusive socket that can switch between complete messages and chunks.
+    pub fn switchable_async_text_websocket(
+        &self, key: &str, url: &str, ca: &[u8], timeout_ms: u32,
+    ) -> Result<SwitchableAsyncTextWebSocket<'_>> {
+        let api: &raw::TextWebSocketV6 = interface(self.api, CAP_TEXT_WEBSOCKET, 6)?;
+        let handle = checked(unsafe {
+            (api.base.base.start_bounded)(
+                key.as_ptr(), length(key.len())?, url.as_ptr(), length(url.len())?,
+                ca.as_ptr(), length(ca.len())?, timeout_ms, 32 * 1024,
+            )
+        })?;
+        if handle == 0 { return Err(Error::INVALID); }
+        Ok(SwitchableAsyncTextWebSocket {
+            socket: BoundedAsyncTextWebSocket {
+                socket: AsyncTextWebSocket { api: &api.base.base.base.base, handle: handle as u32 },
+                api: &api.base.base,
+                capacity: 1024 * 1024,
+                resize: Some(&api.base),
+            },
+            api,
+        })
+    }
+
     /// Header names are encoded as a response-header block with empty values.
     pub fn https_listener(&self, headers: &[u8]) -> Result<HttpsListener<'_>> {
         let api: &raw::HttpsListenerV1 = interface(self.api, CAP_HTTPS_LISTENER, 1)?;
@@ -528,7 +593,7 @@ impl<'a> App<'a> {
         if handle == 0 {
             return Err(Error::INVALID);
         }
-        Ok(HttpsListener { api, handle: handle as u32, accept_body: None })
+        Ok(HttpsListener { api, handle: handle as u32, accept_body: None, stream: None })
     }
 
     /// Starts an experimental listener whose request bodies are received only
@@ -539,7 +604,16 @@ impl<'a> App<'a> {
         if handle == 0 {
             return Err(Error::INVALID);
         }
-        Ok(HttpsListener { api: &api.base, handle: handle as u32, accept_body: Some(api.accept_body) })
+        Ok(HttpsListener { api: &api.base, handle: handle as u32, accept_body: Some(api.accept_body), stream: None })
+    }
+
+    pub fn response_streaming_https_listener(&self, headers: &[u8]) -> Result<HttpsListener<'_>> {
+        let api: &raw::HttpsListenerV3 = interface(self.api, CAP_HTTPS_LISTENER, 3)?;
+        let handle = checked(unsafe { (api.base.base.start)(headers.as_ptr(), length(headers.len())?) })?;
+        if handle == 0 { return Err(Error::INVALID); }
+        Ok(HttpsListener {
+            api: &api.base.base, handle: handle as u32, accept_body: Some(api.base.accept_body), stream: Some(api),
+        })
     }
 
     /// Performs a bounded authenticated GET; `output` reserves one trailing
@@ -632,7 +706,28 @@ impl<'a> App<'a> {
         if handle == 0 {
             return Err(Error::INVALID);
         }
-        Ok(StreamingAuthenticatedGet { api, handle: handle as u32 })
+        Ok(StreamingAuthenticatedGet { api, handle: handle as u32, max_chunk: 8192 })
+    }
+
+    /// Streaming authenticated GET with a 32 KiB broker buffer (interface v5).
+    pub fn streaming_authenticated_get_large(
+        &self,
+        url: &str,
+        token: &str,
+        ca: &[u8],
+        image: bool,
+        max_bytes: u32,
+        timeout_ms: u32,
+    ) -> Result<StreamingAuthenticatedGet<'_>> {
+        let api: &raw::AuthenticatedGetV4 = interface(self.api, CAP_AUTHENTICATED_GET, 5)?;
+        let handle = checked(unsafe {
+            (api.base.start)(
+                url.as_ptr(), length(url.len())?, token.as_ptr(), length(token.len())?,
+                ca.as_ptr(), length(ca.len())?, u32::from(image), max_bytes, timeout_ms,
+            )
+        })?;
+        if handle == 0 { return Err(Error::INVALID); }
+        Ok(StreamingAuthenticatedGet { api: &api.base, handle: handle as u32, max_chunk: 32 * 1024 })
     }
 
     /// Experimental streaming GET without an Authorization header.
@@ -660,7 +755,7 @@ impl<'a> App<'a> {
         if handle == 0 {
             return Err(Error::INVALID);
         }
-        Ok(StreamingAuthenticatedGet { api: &api.base, handle: handle as u32 })
+        Ok(StreamingAuthenticatedGet { api: &api.base, handle: handle as u32, max_chunk: 8192 })
     }
 
     pub fn ipc(&self) -> Result<Ipc<'_>> {
@@ -785,6 +880,81 @@ impl WallClock<'_> {
 
 pub struct AtomicStorage<'a> {
     api: &'a raw::AtomicStorageV1,
+}
+
+pub struct HatiCache<'a> {
+    api: &'a raw::HatiCacheV1,
+    handle: u32,
+}
+
+pub struct HatiExport<'a> {
+    api: &'a raw::HatiExportV1,
+    handle: u32,
+    offset: u32,
+}
+
+impl HatiExport<'_> {
+    pub fn append(&mut self, data: &[u8]) -> Result<()> {
+        let size = length(data.len())?;
+        let next = self.offset.checked_add(size).ok_or(Error::MEDIA_TOO_LARGE)?;
+        checked(unsafe { (self.api.append)(self.handle, self.offset, data.as_ptr(), size) })?;
+        self.offset = next;
+        Ok(())
+    }
+
+    pub fn finish(&mut self) -> Result<()> {
+        checked(unsafe { (self.api.finish)(self.handle) })?;
+        self.handle = 0;
+        Ok(())
+    }
+
+    pub fn abort(&mut self) -> Result<()> {
+        checked(unsafe { (self.api.abort)(self.handle) })?;
+        self.handle = 0;
+        Ok(())
+    }
+}
+
+impl Drop for HatiExport<'_> {
+    fn drop(&mut self) {
+        if self.handle != 0 { unsafe { (self.api.abort)(self.handle) }; }
+    }
+}
+
+impl HatiCache<'_> {
+    pub fn read(&self, name: &str, offset: u32, output: &mut [u8]) -> Result<usize> {
+        let count = checked(unsafe {
+            (self.api.read)(self.handle, name.as_ptr(), length(name.len())?, offset, output.as_mut_ptr(), length(output.len())?)
+        })?;
+        if count > output.len() { return Err(Error::INVALID); }
+        Ok(count)
+    }
+
+    pub fn reset(&self, name: &str) -> Result<()> {
+        checked(unsafe { (self.api.reset)(self.handle, name.as_ptr(), length(name.len())?) }).map(|_| ())
+    }
+
+    pub fn append(&self, name: &str, offset: u32, data: &[u8]) -> Result<()> {
+        checked(unsafe {
+            (self.api.append)(self.handle, name.as_ptr(), length(name.len())?, offset, data.as_ptr(), length(data.len())?)
+        }).map(|_| ())
+    }
+
+    pub fn publish_manifest(&self, data: &[u8]) -> Result<()> {
+        checked(unsafe { (self.api.manifest)(self.handle, data.as_ptr(), length(data.len())?) }).map(|_| ())
+    }
+
+    pub fn close(mut self) -> Result<()> {
+        checked(unsafe { (self.api.release)(self.handle) })?;
+        self.handle = 0;
+        Ok(())
+    }
+}
+
+impl Drop for HatiCache<'_> {
+    fn drop(&mut self) {
+        if self.handle != 0 { unsafe { (self.api.release)(self.handle) }; }
+    }
 }
 
 pub struct SdMediaFolder<'a> {
@@ -1192,6 +1362,68 @@ pub struct BoundedAsyncTextWebSocket<'a> {
     resize: Option<&'a raw::TextWebSocketV5>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WebSocketChunk {
+    pub length: usize,
+    pub start: bool,
+    pub end: bool,
+}
+
+pub struct StreamingAsyncTextWebSocket<'a> {
+    socket: AsyncTextWebSocket<'a>,
+    api: &'a raw::TextWebSocketV6,
+}
+
+impl StreamingAsyncTextWebSocket<'_> {
+    pub fn poll(&self) -> Result<AsyncWebSocketObservation> { self.socket.poll_bounded(4096) }
+    pub fn send(&self, text: &str, timeout_ms: u32) -> Result<()> { self.socket.send(text, timeout_ms) }
+    pub fn take_send_result(&self) -> Result<()> { self.socket.take_send_result() }
+    pub fn close(&self) -> Result<()> { self.socket.close() }
+    pub fn release(self) -> Result<()> { self.socket.release() }
+
+    /// Consumes one chunk, including empty messages; returns `EMPTY` if none is ready.
+    pub fn receive_chunk(&self, output: &mut [u8]) -> Result<WebSocketChunk> {
+        receive_websocket_chunk(self.api, self.socket.handle, output)
+    }
+}
+
+pub struct SwitchableAsyncTextWebSocket<'a> {
+    socket: BoundedAsyncTextWebSocket<'a>,
+    api: &'a raw::TextWebSocketV6,
+}
+
+impl SwitchableAsyncTextWebSocket<'_> {
+    pub fn poll(&self) -> Result<AsyncWebSocketObservation> { self.socket.poll() }
+    pub fn send(&self, text: &str, timeout_ms: u32) -> Result<()> { self.socket.send(text, timeout_ms) }
+    pub fn take_send_result(&self) -> Result<()> { self.socket.take_send_result() }
+    pub fn receive(&self, output: &mut [u8]) -> Result<usize> { self.socket.socket.receive(output) }
+    pub fn receive_part(&self, offset: u32, output: &mut [u8]) -> Result<usize> { self.socket.receive_part(offset, output) }
+    pub fn acknowledge(&self) -> Result<()> { self.socket.acknowledge() }
+    pub fn resize_receive(&self, capacity: u32) -> Result<()> { self.socket.resize_receive(capacity) }
+    pub fn receive_chunk(&self, output: &mut [u8]) -> Result<WebSocketChunk> {
+        receive_websocket_chunk(self.api, self.socket.socket.handle, output)
+    }
+    /// Retry after `BUSY`, draining pending messages or chunks between attempts.
+    pub fn set_streaming(&self, enabled: bool) -> Result<()> {
+        if checked(unsafe { (self.api.set_streaming)(self.socket.socket.handle, u32::from(enabled)) })? != 0 {
+            return Err(Error::INVALID);
+        }
+        Ok(())
+    }
+    pub fn close(&self) -> Result<()> { self.socket.close() }
+    pub fn release(self) -> Result<()> { self.socket.release() }
+}
+
+fn receive_websocket_chunk(api: &raw::TextWebSocketV6, handle: u32, output: &mut [u8]) -> Result<WebSocketChunk> {
+    if output.is_empty() || output.len() > 4096 { return Err(Error::INVALID); }
+    let mut flags = 0;
+    let count = checked(unsafe {
+        (api.receive_chunk)(handle, output.as_mut_ptr(), length(output.len())?, &mut flags)
+    })?;
+    if count > output.len() || flags & !3 != 0 { return Err(Error::INVALID); }
+    Ok(WebSocketChunk { length: count, start: flags & 1 != 0, end: flags & 2 != 0 })
+}
+
 impl BoundedAsyncTextWebSocket<'_> {
     pub fn poll(&self) -> Result<AsyncWebSocketObservation> {
         self.socket.poll_bounded(self.capacity)
@@ -1351,6 +1583,7 @@ pub struct StreamingHttpObservation {
 pub struct StreamingAuthenticatedGet<'a> {
     api: &'a raw::AuthenticatedGetV3,
     handle: u32,
+    max_chunk: usize,
 }
 
 pub type StreamingGet<'a> = StreamingAuthenticatedGet<'a>;
@@ -1360,7 +1593,7 @@ impl StreamingAuthenticatedGet<'_> {
         let mut info = raw::StreamHttpInfo::default();
         if checked(unsafe { (self.api.poll)(self.handle, &mut info) })? != 0
             || info.worker_running > 1
-            || info.available > 8192
+            || info.available as usize > self.max_chunk
         {
             return Err(Error::INVALID);
         }
@@ -1392,7 +1625,7 @@ impl StreamingAuthenticatedGet<'_> {
 
     /// Reads sequentially; BUSY means no data yet, and zero means successful EOF.
     pub fn read(&self, output: &mut [u8]) -> Result<usize> {
-        if output.is_empty() || output.len() > 8192 {
+        if output.is_empty() || output.len() > self.max_chunk {
             return Err(Error::INVALID);
         }
         let count = checked(unsafe { (self.api.read)(self.handle, output.as_mut_ptr(), length(output.len())?) })?;
@@ -1430,6 +1663,7 @@ pub struct HttpsListener<'a> {
     api: &'a raw::HttpsListenerV1,
     handle: u32,
     accept_body: Option<unsafe extern "C" fn(u32, u32) -> i32>,
+    stream: Option<&'a raw::HttpsListenerV3>,
 }
 
 impl HttpsListener<'_> {
@@ -1478,6 +1712,28 @@ impl HttpsListener<'_> {
 
     pub fn finish_response(&self, request: u32) -> Result<()> {
         checked(unsafe { (self.api.finish_response)(self.handle, request) }).map(|_| ())
+    }
+
+    pub fn begin_stream(&self, request: u32, status: u16, headers: &[u8], body_len: usize) -> Result<()> {
+        let api = self.stream.ok_or(Error::UNSUPPORTED)?;
+        checked(unsafe { (api.begin_stream)(self.handle, request, u32::from(status), headers.as_ptr(),
+            length(headers.len())?, length(body_len)?) }).map(|_| ())
+    }
+
+    pub fn write_stream(&self, request: u32, offset: u32, data: &[u8]) -> Result<()> {
+        let api = self.stream.ok_or(Error::UNSUPPORTED)?;
+        checked(unsafe { (api.write_stream)(self.handle, request, offset, data.as_ptr(), length(data.len())?) })
+            .map(|_| ())
+    }
+
+    pub fn finish_stream(&self, request: u32) -> Result<()> {
+        let api = self.stream.ok_or(Error::UNSUPPORTED)?;
+        checked(unsafe { (api.finish_stream)(self.handle, request) }).map(|_| ())
+    }
+
+    pub fn abort_stream(&self, request: u32) -> Result<()> {
+        let api = self.stream.ok_or(Error::UNSUPPORTED)?;
+        checked(unsafe { (api.abort_stream)(self.handle, request) }).map(|_| ())
     }
 
     /// Closing invalidates the handle even if the transport reports an error.
@@ -1563,6 +1819,22 @@ impl Process<'_> {
     pub fn close_window(&self) -> Result<()> {
         let api: &raw::ProcessV2 = interface(self.base, CAP_PROCESS, 2)?;
         checked(unsafe { (api.close_window)() }).map(|_| ())
+    }
+
+    /// Process-owned heap accounting includes stack allocations. With a global heap,
+    /// the peak is an upper bound combining separately observed peaks and excludes
+    /// the platform allocator's metadata. Private-heap fields exclude stack
+    /// blocks, but do not include allocations from the global heap. System
+    /// free-byte fields are global snapshots, not network attribution; `u32::MAX`
+    /// means the platform cannot report a value in this ABI. A nonzero
+    /// `private_heap_reserve_uses` invalidates a private-heap peak measurement.
+    /// WebSocket receive counters cover buffer capacity across all broker
+    /// sockets, excluding allocator metadata, transport and TLS allocations.
+    pub fn memory(&self) -> Result<raw::ProcessMemory> {
+        let api: &raw::ProcessV3 = interface(self.base, CAP_PROCESS, 3)?;
+        let mut memory = raw::ProcessMemory::default();
+        checked(unsafe { (api.memory)(&mut memory) })?;
+        Ok(memory)
     }
 }
 
@@ -1675,6 +1947,8 @@ pub unsafe fn start(
         Ok(arguments) => arguments,
         Err(_) => return Error::INVALID.0,
     };
+    #[cfg(all(target_os = "none", target_arch = "riscv32"))]
+    PANIC_API.store(api.cast_mut(), Ordering::Release);
     match run(&app, arguments) {
         Ok(()) => 0,
         Err(error) => error.0,
@@ -1683,7 +1957,8 @@ pub unsafe fn start(
 
 /// Emit the ELF note, exported entry and RV32 panic-abort handler.
 /// The entry function takes `(&App, &str)` and returns `Result<()>`.
-/// Panics trap and may reset the device; use returned errors for recovery.
+/// Allocation panics terminate the process as out-of-memory when Process v4
+/// is available; other panics trap and may reset the device.
 #[macro_export]
 macro_rules! entry {
     ($run:path) => {
@@ -1704,12 +1979,51 @@ macro_rules! entry {
 
         #[cfg(all(target_os = "none", target_arch = "riscv32"))]
         #[panic_handler]
-        fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
-            unsafe {
-                core::arch::asm!("unimp", options(noreturn));
-            }
+        fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+            $crate::panic_abort(info)
         }
     };
+}
+
+#[cfg(all(target_os = "none", target_arch = "riscv32"))]
+#[doc(hidden)]
+pub fn panic_abort(info: &core::panic::PanicInfo<'_>) -> ! {
+    struct Prefix {
+        bytes: [u8; 64],
+        length: usize,
+    }
+    impl core::fmt::Write for Prefix {
+        fn write_str(&mut self, value: &str) -> core::fmt::Result {
+            let count = value.len().min(self.bytes.len() - self.length);
+            self.bytes[self.length..self.length + count].copy_from_slice(&value.as_bytes()[..count]);
+            self.length += count;
+            Ok(())
+        }
+    }
+
+    let mut message = Prefix { bytes: [0; 64], length: 0 };
+    let _ = core::fmt::write(&mut message, format_args!("{}", info.message()));
+    let text = &message.bytes[..message.length];
+    if text.starts_with(b"memory allocation of ") && text.ends_with(b" bytes failed") {
+        let api = PANIC_API.load(Ordering::Acquire);
+        if !api.is_null() && unsafe { (*api).struct_size } >= core::mem::size_of::<raw::DiscoveryExtension>() as u32 {
+            let discovery = unsafe { &*api.cast::<raw::DiscoveryExtension>() };
+            let mut pointer = core::ptr::null();
+            if unsafe { (discovery.get_interface)(CAP_PROCESS, 4, &mut pointer) } == 0
+                && !pointer.is_null()
+                && pointer.is_aligned()
+            {
+                let process = unsafe { &*pointer.cast::<raw::ProcessV4>() };
+                let header = core::ptr::from_ref(&process.base.base).cast::<u32>();
+                if unsafe { header.read() } == 4
+                    && unsafe { header.add(1).read() } >= core::mem::size_of::<raw::ProcessV4>() as u32
+                {
+                    unsafe { (process.terminate_out_of_memory)() }
+                }
+            }
+        }
+    }
+    unsafe { core::arch::asm!("unimp", options(noreturn)) }
 }
 
 #[cfg(test)]
@@ -2248,7 +2562,7 @@ mod tests {
 
     #[test]
     fn streaming_http_validates_status_shapes() {
-        let request = StreamingAuthenticatedGet { api: &STREAM_HTTP, handle: 1 };
+        let request = StreamingAuthenticatedGet { api: &STREAM_HTTP, handle: 1, max_chunk: 8192 };
         STREAM_MODE.store(0, Ordering::Release);
         assert_eq!(
             request.poll(),

@@ -79,6 +79,8 @@ pub mod native_device;
 pub mod native_sd_media;
 #[cfg(test)]
 mod native_temp_media;
+mod native_hati_cache;
+mod native_hati_export;
 pub mod native_image;
 mod native_ipc;
 pub use native_ipc::{

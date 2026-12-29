@@ -1,6 +1,7 @@
 //! Bounded admin Home Assistant settings operations for the Services app.
 
 use alloc::{string::String, vec::Vec};
+use sha2::{Digest, Sha256};
 use crate::document_wire::{self, RESPONSE_HEADER, VERSION};
 use crate::documents::Storage;
 use crate::ha::{self, MAX_CA_CERTIFICATE_BYTES};
@@ -43,6 +44,28 @@ pub struct ConnectionConfig {
     pub websocket_url: String,
     pub token: String,
     pub ca: Option<Vec<u8>>,
+}
+
+fn source_digest(base: &str, token: &str) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"HATi discovery cache source v1\0");
+    digest.update(base.as_bytes());
+    digest.update(b"\0");
+    digest.update(token.as_bytes());
+    digest.finalize().into()
+}
+
+/// Bind persisted discovery data to the configured endpoint and credentials.
+pub fn cache_source<S: Store>(store: &S) -> Result<Option<[u8; 32]>, Error<S::Error>> {
+    let Some((url, token)) = current(store)? else { return Ok(None) };
+    let base = settings::normalize_ha_base_url(&url).ok_or(Error::InvalidStored)?;
+    if !settings::valid_ha_token(&token) { return Err(Error::InvalidStored); }
+    Ok(Some(source_digest(&base, &token)))
+}
+
+pub fn connection_cache_source(config: &ConnectionConfig) -> Option<[u8; 32]> {
+    let base = config.websocket_url.strip_suffix("/api/websocket")?;
+    Some(source_digest(base, &config.token))
 }
 
 #[derive(Debug)]
@@ -138,6 +161,21 @@ mod tests {
     struct Certificate {
         contents: Option<Vec<u8>>,
         reads: Cell<usize>,
+    }
+
+    #[test]
+    fn discovery_cache_source_changes_with_endpoint_or_credentials() {
+        let store = Memory::default();
+        let storage = Certificate { contents: None, reads: Cell::new(0) };
+        assert_eq!(cache_source(&store).unwrap(), None);
+        *store.0.borrow_mut() = Some(br#"["http://ha.example/","first-token"]"#.to_vec());
+        let source = cache_source(&store).unwrap().unwrap();
+        let config = connection_config(&store, &storage).unwrap().unwrap();
+        assert_eq!(connection_cache_source(&config), Some(source));
+        *store.0.borrow_mut() = Some(br#"["http://ha.example","second-token"]"#.to_vec());
+        assert_ne!(cache_source(&store).unwrap(), Some(source));
+        *store.0.borrow_mut() = Some(br#"["http://other.example","first-token"]"#.to_vec());
+        assert_ne!(cache_source(&store).unwrap(), Some(source));
     }
 
     impl Storage for Certificate {

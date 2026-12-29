@@ -317,6 +317,12 @@ pub struct Heap {
     gefuellt: UnsafeCell<[u32; KLASSEN.div_ceil(32)]>,
     belegt: AtomicUsize,
     spitze: AtomicUsize,
+    #[cfg(feature = "hati-memory-stats")]
+    stapel_belegt: AtomicUsize,
+    #[cfg(feature = "hati-memory-stats")]
+    heap_belegt: AtomicUsize,
+    #[cfg(feature = "hati-memory-stats")]
+    heap_spitze: AtomicUsize,
     sperre: AtomicBool,
     /// Q3: verworfen (Zwangsbeenden, während die Sperre gesetzt war): Belegen
     /// liefert null, Freigeben tut nichts – der Bereich geht als Ganzes an
@@ -398,6 +404,12 @@ impl Heap {
                 gefuellt: UnsafeCell::new([0; KLASSEN.div_ceil(32)]),
                 belegt: AtomicUsize::new(0),
                 spitze: AtomicUsize::new(0),
+                #[cfg(feature = "hati-memory-stats")]
+                stapel_belegt: AtomicUsize::new(0),
+                #[cfg(feature = "hati-memory-stats")]
+                heap_belegt: AtomicUsize::new(0),
+                #[cfg(feature = "hati-memory-stats")]
+                heap_spitze: AtomicUsize::new(0),
                 sperre: AtomicBool::new(false),
                 verworfen: AtomicBool::new(false),
                 halter: AtomicUsize::new(0),
@@ -470,6 +482,14 @@ impl Heap {
 
     /// Belegt `groesse` Bytes mit Ausrichtung `align` (Zweierpotenz). Null, wenn voll.
     pub fn alloc(&self, groesse: usize, align: usize) -> *mut u8 {
+        self.alloc_art(groesse, align, false)
+    }
+
+    pub(crate) fn alloc_stapel(&self, groesse: usize, align: usize) -> *mut u8 {
+        self.alloc_art(groesse, align, true)
+    }
+
+    fn alloc_art(&self, groesse: usize, align: usize, stapel: bool) -> *mut u8 {
         let align = align.max(GRAN);
         let groesse = groesse.max(MIN_BLOCK - W);
         if !self.sperren() {
@@ -508,8 +528,29 @@ impl Heap {
             }
             p
         };
+        #[cfg(feature = "hati-memory-stats")]
+        if !p.is_null() {
+            if stapel {
+                // SAFETY: p is the live block just allocated under the heap lock.
+                let b = unsafe { Self::anfang(p as usize) };
+                let size = unsafe { *(b as *const usize) & !KENNUNG };
+                self.stapel_belegt.fetch_add(size, Ordering::Relaxed);
+            }
+            self.heap_spitze_aktualisieren();
+        }
+        #[cfg(not(feature = "hati-memory-stats"))]
+        let _ = stapel;
         self.entsperren();
         p
+    }
+
+    #[cfg(feature = "hati-memory-stats")]
+    fn heap_spitze_aktualisieren(&self) {
+        let belegung = self.belegt.load(Ordering::Relaxed);
+        let stapel = self.stapel_belegt.load(Ordering::Relaxed);
+        let heap = belegung.saturating_sub(stapel);
+        self.heap_spitze.fetch_max(heap, Ordering::Relaxed);
+        self.heap_belegt.store(heap, Ordering::Relaxed);
     }
 
     /// Kleiner freier Block ab `ab` Bytes, der knappste zuerst: Kleines, das
@@ -651,6 +692,8 @@ impl Heap {
                 let dazu = self.belegen(b, s + sn, ende) - s;
                 let neu = self.belegt.fetch_add(dazu, Ordering::Relaxed) + dazu;
                 self.spitze.fetch_max(neu, Ordering::Relaxed);
+                #[cfg(feature = "hati-memory-stats")]
+                self.heap_spitze_aktualisieren();
             }
             da
         };
@@ -683,6 +726,8 @@ impl Heap {
         if self.sperren() {
             // SAFETY: unter Sperre.
             q = unsafe { self.gross_suchen(groesse.max(MIN_BLOCK - W), if p as usize % 16 == 0 { 16 } else { GRAN }) };
+            #[cfg(feature = "hati-memory-stats")]
+            if !q.is_null() { self.heap_spitze_aktualisieren(); }
             self.entsperren();
         }
         if !q.is_null() {
@@ -706,6 +751,8 @@ impl Heap {
         // keiner Freiliste.
         let weg = unsafe { s - self.belegen(b, s, ende) };
         self.belegt.fetch_sub(weg, Ordering::Relaxed);
+        #[cfg(feature = "hati-memory-stats")]
+        self.heap_spitze_aktualisieren();
         self.entsperren();
         p
     }
@@ -810,6 +857,14 @@ impl Heap {
     /// # Safety
     /// `p` liegt in der Arena dieses Heaps.
     pub unsafe fn free(&self, p: *mut u8) -> bool {
+        unsafe { self.free_art(p, false) }
+    }
+
+    pub(crate) unsafe fn free_stapel(&self, p: *mut u8) -> bool {
+        unsafe { self.free_art(p, true) }
+    }
+
+    unsafe fn free_art(&self, p: *mut u8, stapel: bool) -> bool {
         // SAFETY: laut Vertrag in der Arena.
         let Some((b, s)) = (unsafe { self.kopf(p as usize) }) else {
             ABGELEHNT.fetch_add(1, Ordering::Relaxed);
@@ -829,6 +884,8 @@ impl Heap {
             // Vorgänger verschmilzt und sein Kopf nicht mehr geschrieben wird)
             *(b as *mut usize) = s;
             self.belegt.fetch_sub(s, Ordering::Relaxed);
+            #[cfg(feature = "hati-memory-stats")]
+            if stapel { self.stapel_belegt.fetch_sub(s, Ordering::Relaxed); }
             if s <= KLEIN_MAX {
                 self.klein_einfuegen(b, s);
                 self.zaehlen(0);
@@ -836,6 +893,10 @@ impl Heap {
                 self.gross_einfuegen(b, s);
             }
         }
+        #[cfg(feature = "hati-memory-stats")]
+        self.heap_spitze_aktualisieren();
+        #[cfg(not(feature = "hati-memory-stats"))]
+        let _ = stapel;
         self.entsperren();
         true
     }
@@ -866,6 +927,23 @@ impl Heap {
     /// Höchststand von `belegt`.
     pub fn spitze(&self) -> usize {
         self.spitze.load(Ordering::Relaxed)
+    }
+
+    /// Allocated non-stack blocks, including block headers and alignment.
+    #[cfg(feature = "hati-memory-stats")]
+    pub fn heap_belegt(&self) -> usize {
+        self.heap_belegt.load(Ordering::Relaxed)
+    }
+
+    /// Lifetime peak of non-stack allocated blocks.
+    #[cfg(feature = "hati-memory-stats")]
+    pub fn heap_spitze(&self) -> usize {
+        self.heap_spitze.load(Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "hati-memory-stats")]
+    pub(crate) fn verwaltungs_groesse(&self, basis: *const u8) -> usize {
+        self.arena_start.saturating_sub(basis as usize).saturating_add(W)
     }
 
     /// Ende des Bereichs, wie er jetzt ist.

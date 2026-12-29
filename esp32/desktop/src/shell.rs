@@ -914,7 +914,7 @@ pub fn start() {
     crate::konfig::GELADEN.store(false, R);
     #[cfg(feature = "hati")]
     crate::konfig::native_device_registrieren();
-    #[cfg(feature = "experimental-hati-eapps")]
+    #[cfg(all(feature = "experimental-hati-eapps", not(feature = "experimental-hati-eapps-no-autostart")))]
     if crate::apps::discover().is_ok_and(|apps| {
         apps.iter().any(|app| {
             ["hati-gallery.eapp", "hati-camera.eapp", "hati-desktop.eapp", "hati-admin.eapp"]
