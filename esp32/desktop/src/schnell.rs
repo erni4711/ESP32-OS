@@ -363,6 +363,7 @@ fn zeichnen(k: Option<&Kulisse>, dx: i32, liste: &mut Liste) {
 }
 
 /// Schnelleinstellungen.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn programm() {
     // schon offen: der zweite Tipp auf die Leiste schliesst sie
     let eigen = kern::eigene_pid().unwrap_or(0);

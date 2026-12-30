@@ -41,17 +41,29 @@ impl Stufe {
 
 /// Über so viele Bilder muss die Arbeit im Mittel in die Zeit passen.
 const FENSTER: u32 = 32;
-/// Ein Bild fällt aus, wenn der Rückstand diesen Anteil der Zeit bis zum
-/// nächsten Bild erreicht: So viel Vorsprung hält der dritte Bildspeicher.
-const VORSPRUNG: f32 = 0.5;
+/// Um so viel zu lang ist gleich zu lang. Darunter fällt höchstens jedes
+/// zwanzigste Bild aus: Das zeigt sich an den Ausfällen, und oft ist die volle
+/// Stelle vorher vorbei (K366: Vorspann mit 17,3 von 18,2 ms, kein Ausfall,
+/// trotzdem ging es auf die halbe Rate).
+const ZU_LANG: f32 = 1.05;
 /// So viele Ausfälle sind zu viel. Jedes Bild ohne Ausfall lässt einen
 /// Teil davon vergessen: Einer je hundert Bilder ist erlaubt.
 const ZU_VIEL: f32 = 3.5;
 const VERGESSEN: f32 = 0.01;
+/// … wenn es darunter nur seltener Bilder gibt: Das kostet jedes zweite Bild,
+/// und zwar sekundenlang, ein Ausfall nur eines. (Pudding PANIK am Waveshare:
+/// Eine Explosion mit 4 Ausfällen brachte 5 s mit 27 statt 55 Bildern, K366.)
+/// Fällt dauernd jedes zehnte Bild aus, geht es nach gut 4 s hinunter, und
+/// nach [`FENSTER`] Bildern, wenn die Arbeit [`ZU_LANG_TAKT`]-mal zu lang ist.
+const ZU_VIEL_TAKT: f32 = 12.0;
+const VERGESSEN_TAKT: f32 = 0.05;
+const ZU_LANG_TAKT: f32 = 1.2;
 /// Ein einzelnes Bild zählt höchstens als so viele Ausfälle.
 const HOECHSTENS: u32 = 2;
 /// Aufstieg nur, wenn dort höchstens dieser Anteil gebraucht wird.
 const RESERVE: f32 = 0.86;
+/// Dieselbe Szene, nur öfter: Die Zeit ist gemessen, nicht geschätzt.
+const RESERVE_GEMESSEN: f32 = 0.95;
 /// So lange (s) muss es dafür reichen, und höchstens so lange nach
 /// misslungenen Versuchen.
 const WARTEN: f32 = 4.0;
@@ -119,17 +131,22 @@ impl Taktwahl {
         self.bilder += 1;
         self.summe += arbeit.min(2.0 * frist);
         self.rueckstand = (self.rueckstand + arbeit - frist).max(0.0);
-        self.ausfaelle = (self.ausfaelle - VERGESSEN).max(0.0);
+        let nur_takt = self.stufen.get(self.jetzt + 1).is_some_and(|n| (n.szene, n.sicht) == (s.szene, s.sicht));
+        let (zu_viel, vergessen, zu_lang) =
+            if nur_takt { (ZU_VIEL_TAKT, VERGESSEN_TAKT, ZU_LANG_TAKT) } else { (ZU_VIEL, VERGESSEN, ZU_LANG) };
+        self.ausfaelle = (self.ausfaelle - vergessen).max(0.0);
         let mut weg = 0;
-        while self.rueckstand > frist * VORSPRUNG {
+        // Einen Bildwechsel Vorsprung hält der dritte Bildspeicher: Das vorige
+        // Bild steht schon bereit, wenn dieses beginnt.
+        while self.rueckstand > periode {
             // (der Bildschirm wartet nicht: Ein Ausfall holt den Rückstand auf)
             self.rueckstand = (self.rueckstand - frist).max(0.0);
             weg += 1;
         }
         self.ausfaelle += weg.min(HOECHSTENS) as f32;
-        let dauernd = self.bilder >= FENSTER && self.summe > frist * self.bilder as f32;
+        let dauernd = self.bilder >= FENSTER && self.summe > frist * zu_lang * self.bilder as f32;
         // Nach unten: sofort, wenn genug Bilder ausfielen.
-        if (dauernd || self.ausfaelle > ZU_VIEL) && self.jetzt + 1 < self.stufen.len() {
+        if (dauernd || self.ausfaelle > zu_viel) && self.jetzt + 1 < self.stufen.len() {
             // Eben erst aufgestiegen: Das war zu früh.
             self.warten = if self.oben_seit < 3.0 * WARTEN { (self.warten * 2.0).min(WARTEN_MAX) } else { WARTEN };
             return self.wechseln(self.jetzt + 1);
@@ -143,7 +160,8 @@ impl Taktwahl {
         // so lang bei 1,5-mal so vielen Punkten); mehr Sicht heisst mehr Welt (Fläche des Kreises) für alles Übrige.
         let sicht = besser.sicht as f32 / s.sicht as f32;
         let erwartet = szene * (0.5 + 0.5 * besser.flaeche() / s.flaeche()) + (arbeit - szene).max(0.0) * sicht * sicht;
-        if erwartet < periode * besser.teiler as f32 * RESERVE {
+        let gemessen = (besser.szene, besser.sicht) == (s.szene, s.sicht);
+        if erwartet < periode * besser.teiler as f32 * if gemessen { RESERVE_GEMESSEN } else { RESERVE } {
             self.luft += sekunden;
         } else {
             self.luft = (self.luft - 4.0 * sekunden).max(0.0);
@@ -214,7 +232,7 @@ mod tests {
         }
         // Fällt dauernd etwas aus, geht es hinunter, auch wenn das Mittel passt
         let n = (0..600).find(|i| t.bild(if i % 20 == 0 { 45.0 } else { 13.0 }, 9.6, P60)).unwrap();
-        assert!((20..80).contains(&n), "nach {n} Bildern");
+        assert!((20..100).contains(&n), "nach {n} Bildern");
         // Von der kleinen Szene mit gemessenen Werten wieder hinauf
         assert_eq!(t.nummer(), 1);
         assert!((0..60 * 20).any(|_| t.bild(11.5, 7.7, P60)));
@@ -224,10 +242,10 @@ mod tests {
     #[test]
     fn schweres_geht_schnell_hinunter_und_bleibt() {
         let mut t = leiter();
-        // 6 + 9,5 ms passt nicht in 15,14; 6 + 6,1 in 512×288 schon.
-        assert_eq!(lauf(&mut t, 6.0, 9.5, 40, 0.0), 1);
+        // 6 + 10,5 ms passt nicht in 15,14; 6 + 6,7 in 512×288 schon.
+        assert_eq!(lauf(&mut t, 6.0, 10.5, 40, 0.0), 1);
         assert_eq!(t.stufe(), Stufe::neu(512, 288, 1));
-        assert_eq!(lauf(&mut t, 6.0, 9.5, 20_000, 1.0), 0, "kein Hin und Her");
+        assert_eq!(lauf(&mut t, 6.0, 10.5, 20_000, 1.0), 0, "kein Hin und Her");
         // Noch schwerer: fester halber Takt.
         lauf(&mut t, 14.0, 9.5, 40, 0.0);
         assert_eq!(t.stufe().teiler, 2);
@@ -236,20 +254,68 @@ mod tests {
         assert_eq!(t.nummer(), 0);
     }
 
+    /// Eine kurze volle Stelle knapp über der Zeit kostet ein, zwei Bilder,
+    /// der halbe Takt dagegen jedes zweite, und das sekundenlang.
+    #[test]
+    fn knapp_zu_lang_zaehlt_erst_wenn_es_dauert() {
+        let mut t = leiter();
+        for _ in 0..20 {
+            assert_eq!(lauf(&mut t, 6.0, 9.4, 60, 0.0) + lauf(&mut t, 6.0, 8.0, 200, 0.0), 0);
+        }
+        let n = (0..1000).find(|_| t.bild(15.6, 9.6, P66)).unwrap();
+        assert!((60..400).contains(&n), "nach {n} Bildern");
+    }
+
+    /// Waveshare, 30.12.: zwei echte Ausfälle in einer Sekunde, danach wieder
+    /// Luft. Mit nur einem halben Bildwechsel Vorsprung gerechnet waren es
+    /// vier, und das Spiel lief fünf Sekunden im halben Takt.
+    #[test]
+    fn zwei_ausfaelle_sind_noch_kein_grund() {
+        const P55: f32 = 18.17;
+        let mut t = Taktwahl::neu(vec![Stufe::neu(640, 360, 1), Stufe::neu(640, 360, 2)]);
+        for i in 0..5000 {
+            let ms = if (1000..1016).contains(&i) { if i % 2 == 0 { 23.3 } else { 19.0 } } else { 15.6 };
+            assert!(!t.bild(ms, 11.0, P55), "Bild {i}");
+        }
+    }
+
     /// Nach dem Wechsel kommt noch ein Bild der alten Stufe an, das nächste
     /// läuft kalt: Beide dürfen die neue Stufe nicht belasten.
+    /// K366: Ein paar Ausfälle hintereinander (eine Explosion) sind besser als
+    /// Sekunden mit halb so vielen Bildern. Gibt es darunter eine kleinere
+    /// Szene mit demselben Takt, geht es wie bisher gleich dorthin.
+    #[test]
+    fn eine_volle_stelle_halbiert_den_takt_nicht() {
+        const P55: f32 = 1000.0 / 55.0;
+        let voll = |szene: (usize, usize)| {
+            let mut t = Taktwahl::neu(alloc::vec![Stufe::neu(640, 360, 1), Stufe::neu(szene.0, szene.1, if szene.0 == 640 { 2 } else { 1 })]);
+            (0..50).for_each(|_| assert!(!t.bild(15.8, 11.0, P55)));
+            (0..18).any(|_| t.bild(23.3, 13.0, P55))
+        };
+        assert!(!voll((640, 360)), "wegen einer vollen Stelle halb so viele Bilder");
+        assert!(voll((512, 288)));
+        // Dauert es an, geht es trotzdem hinunter
+        let mut t = Taktwahl::neu(alloc::vec![Stufe::neu(640, 360, 1), Stufe::neu(640, 360, 2)]);
+        let n = (1..400).find(|_| t.bild(23.0, 11.0, P55)).unwrap();
+        assert!(n < 70, "nach {n} Bildern");
+        // … bei jedem zehnten Bild erst nach einigen Sekunden
+        let mut t = Taktwahl::neu(alloc::vec![Stufe::neu(640, 360, 1), Stufe::neu(640, 360, 2)]);
+        let n = (1..1000).find(|_| t.bild(20.0, 11.0, P55)).unwrap();
+        assert!((200..300).contains(&n), "nach {n} Bildern");
+    }
+
     #[test]
     fn die_ersten_bilder_nach_einem_wechsel_zaehlen_nicht() {
         let mut t = leiter();
-        // (5 ms zu lang: nach acht Bildern fehlten vier)
+        // (5 ms zu lang: Vier Ausfälle sind nach dreizehn Bildern erreicht)
         let bis = |t: &mut Taktwahl, ms: f32| (1..100).find(|_| t.bild(ms, 9.5, P66)).unwrap();
-        assert_eq!(bis(&mut t, 20.0), 8);
+        assert_eq!(bis(&mut t, 20.0), 13);
         assert_eq!(t.nummer(), 1);
         // zwei lange Nachzügler zählen nicht
         for _ in 0..2 {
             assert!(!t.bild(90.0, 9.5, P66));
         }
-        assert_eq!(bis(&mut t, 20.0), 8, "ab dem dritten Bild zählt es wieder");
+        assert_eq!(bis(&mut t, 20.0), 13, "ab dem dritten Bild zählt es wieder");
         assert_eq!(t.nummer(), 2);
     }
 
@@ -274,7 +340,7 @@ mod tests {
     fn weniger_sicht_vor_weniger_takt() {
         let mut t = Taktwahl::neu(vec![Stufe::neu(640, 360, 2), Stufe::neu(640, 360, 2).sicht(80)]);
         for _ in 0..40 {
-            t.bild(31.0, 8.0, P66);
+            t.bild(32.0, 8.0, P66);
         }
         assert_eq!(t.stufe().sicht, 80);
         // 20 ms bei 80 % Sicht sind über 31 bei 100 %: bleibt.

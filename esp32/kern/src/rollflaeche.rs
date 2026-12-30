@@ -1623,6 +1623,9 @@ impl Plan {
         let mut zeile = Vec::new();
         let mut grund = ring.grund.leser(m.x, m.b);
         for v in 0..m.h {
+            if v % 8 == 0 {
+                ruhen(self.id);
+            }
             let mut q = px.get((m.y + v) as usize * gw + m.x as usize..)?.get(..m.b)?;
             if !l.leer() && (l.y0..l.y1).contains(&v) {
                 zeile.clear();
@@ -1733,6 +1736,9 @@ impl Streifenarbeit {
         let (r0, r1) = self.reihen();
         let mut grund = self.ring.grund.leser(self.masse.x, self.masse.b);
         for r in r0..r1 {
+            if r % 8 == 0 {
+                ruhen(self.id);
+            }
             let ab = self.im_puffer(&p, r);
             grund.legen(r, 0, &mut p.px[ab..ab + self.masse.b]);
         }
@@ -1767,6 +1773,9 @@ impl Streifenarbeit {
         let mut anders: Option<(i32, i32)> = None;
         let mut grund = self.ring.grund.leser(m.x, m.b);
         for (r, art) in (r0..r1).zip(art.chunks_mut(bloecke)) {
+            if r % 8 == 0 {
+                ruhen(self.id);
+            }
             let ab = self.im_puffer(&p, r);
             let (zeile, grund, r) = (&mut p.px[ab..ab + m.b], grund.reihe(r), inhalt(r));
             let drin = (gilt.0..gilt.1).contains(&r);
@@ -1859,8 +1868,27 @@ fn bereit_geht(s: &Sicht) -> bool {
 static NUMMER: AtomicU32 = AtomicU32::new(1);
 /// So viele Streifen haben Programme gezeichnet (Tests, Messung).
 pub static STREIFEN_ZAHL: AtomicU32 = AtomicU32::new(0);
+/// Für Tests: So viele Reihen kamen höchstens auf einmal zurück ins Fenster.
+#[cfg(not(target_os = "espidf"))]
+pub static AM_STUECK: AtomicU32 = AtomicU32::new(0);
 /// So oft setzte schon ein Finger auf.
 static FINGER: AtomicU32 = AtomicU32::new(0);
+
+/// K362: Solange irgendwo ein Finger liegt, zeichnet niemand auf Vorrat.
+/// Zieht er das Fenster am Titel, fehlte die Zeit dem Bild: am Waveshare 22
+/// Aussetzer in 24 Zügen von Programmen, die zeichneten, 0 in 18 von anderen.
+fn finger_liegt() -> bool {
+    crate::sys::eingabe::beruehrung().is_some()
+}
+
+/// … und wer schon angefangen hat, hält inne, solange jemand ein Fenster
+/// zieht: Neben ihm kam er kaum zum Rechnen, und ein Streifen von 30 ms zog
+/// sich über den ganzen Zug (Waveshare, News: jedes Bild 1 ms später).
+fn ruhen(id: u32) {
+    while finger_liegt() && fenster::mit_welt(|w| w.zieht_eines() && w.rolle.as_ref().is_some_and(|r| r.id == id && r.bereit)) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
 
 /// Der Inhalt, der gerade rollt (höchstens einer auf dem ganzen Schirm).
 pub(crate) struct Rolle {
@@ -2903,7 +2931,10 @@ impl Welt {
                 Err(std::sync::TryLockError::WouldBlock) => None,
             };
             if let Some(p) = &mut p {
-                r.ins_fenster(p, (r.festsetzen.unwrap_or(0), r.masse.l.3));
+                let rest = (r.festsetzen.unwrap_or(0), r.masse.l.3);
+                #[cfg(not(target_os = "espidf"))]
+                AM_STUECK.fetch_max((rest.1 - rest.0) as u32, Relaxed);
+                r.ins_fenster(p, rest);
             }
         }
         self.markiere(r.bereich());
@@ -2964,7 +2995,7 @@ impl Welt {
             fz.maus_ev = true;
             return None;
         }
-        if r.bereit && (fz.redraw || !fz.tasten.is_empty() || fz.maus_ev || crate::zeit::nanos().saturating_sub(fz.still_ab) < STILL_NS) {
+        if r.bereit && (finger_liegt() || fz.redraw || !fz.tasten.is_empty() || fz.maus_ev || crate::zeit::nanos().saturating_sub(fz.still_ab) < STILL_NS) {
             return None;
         }
         let (fx, fy) = (r.fenster.0, r.fenster.1);
@@ -3200,7 +3231,7 @@ impl Welt {
         let still = !fz.sichten.is_empty() && fz.maske & 32 != 0 && fz.neuzeichnen_seit.is_none() && jetzt.saturating_sub(fz.still_ab) >= STILL_NS && jetzt >= fz.bereit_ab;
         // (entsteht gerade das Bild des Startmenüs, ist sein Platz gleich frei)
         let menue = self.slots.iter().flatten().any(|f| f.name == "@menubild");
-        if !still || menue || fz.bereit_umsonst >= BEREIT_UMSONST || self.schau.is_some() || self.aktiv() != Some(s) || AUS.load(Relaxed) || BEREIT_AUS.load(Relaxed) {
+        if !still || finger_liegt() || menue || fz.bereit_umsonst >= BEREIT_UMSONST || self.schau.is_some() || self.aktiv() != Some(s) || AUS.load(Relaxed) || BEREIT_AUS.load(Relaxed) {
             return false;
         }
         let da = match self.rolle.as_ref() {
@@ -3264,9 +3295,26 @@ impl Welt {
     #[cfg_attr(target_os = "espidf", optimize(size))]
     pub fn rolle_fassen(&mut self, x: i32, y: i32, t: u64, vorab: bool) -> Griff {
         FINGER.fetch_add(vorab.into(), Relaxed);
-        let kopf = self.kopf_bei(x, y);
+        let titel = self.titel_bei(x, y);
+        let kopf = titel.filter(|t| !t.1).map(|t| t.0);
         if let Some(s) = kopf {
             self.rolle_festsetzen(s);
+        }
+        if let Some((s, true)) = titel {
+            // K362: Auf dem Kreuz (oder „Minimieren“): Gleich ist zu sehen, was
+            // dahinter liegt. Liegt es gepackt, fehlte dafür die Zeit (am
+            // Waveshare beim Schliessen der Nachrichten 17 statt 9 ms je
+            // Bild): Der Vorrat zum Rollen gibt ihm den Platz. Nicht beim
+            // Verschieben: Dort nähme das Auspacken jedem Bild 2 bis 4 ms.
+            // Gleich nach dem Verschieben liegt noch keiner da, und nach dem
+            // Rollen kommt die Liste erst in Stücken ins Fenster: Auch dann
+            // soll er auspacken (sonst fehlte in jedem achten Lauf ein Bild).
+            if crate::gepackt::gibt_es() {
+                if self.rolle.take_if(|r| r.slot == s && r.bereit).is_none() {
+                    self.rolle_festsetzen(s);
+                }
+                crate::ablegen::GLEICH_ZU_SEHEN.store(12, Relaxed);
+            }
         }
         let kopf = kopf.is_some();
         if let Some(r) = &self.rolle {
@@ -3291,6 +3339,14 @@ impl Welt {
             return Griff::Nichts;
         }
         let Some(g) = self.sicht_bei(s, x, y) else {
+            // Neben der Liste, etwa auf einem Reiter: Sie kommt in Stücken ins
+            // Fenster, bevor das Programm nach dem Loslassen zeichnet. (Am
+            // Stück stand die Anzeige am Waveshare 25 ms, und der Druck war
+            // erst nach 3 Bildwechseln zu sehen, K363)
+            self.rolle_festsetzen(s);
+            if self.rolle.as_ref().is_some_and(|r| r.slot == s && r.festsetzen.is_some()) {
+                return Griff::Nichts;
+            }
             if let Some(r) = &self.rolle {
                 self.rolle_abbrechen(r.slot);
                 self.rolle = None;
@@ -3312,7 +3368,17 @@ impl Welt {
                 }
                 return Griff::Da;
             }
-            self.rolle_abbrechen(r.slot);
+            // (auch die Reiter der Einstellungen sind eine Liste; bis aus dem
+            // Tippen ein Wischen wird, ist das Fenster so weit)
+            if vorab && r.slot == s && r.sicht != g.sicht {
+                self.rolle_festsetzen(s);
+                if self.rolle.as_ref().is_some_and(|r| r.festsetzen.is_some()) {
+                    return Griff::Nichts;
+                }
+            }
+            if let Some(r) = &self.rolle {
+                self.rolle_abbrechen(r.slot);
+            }
         }
         ANGELEGT[0].store(us(), Relaxed);
         self.rolle = Rolle::neu(self, s, &g, (x, y), t).map(Box::new);
@@ -3375,7 +3441,8 @@ impl Welt {
             return;
         }
         self.rolle_anhalten();
-        if let Some(r) = self.rolle.as_mut().filter(|r| r.ruht()) {
+        // (wischt er daneben weiter, geht es weiter, wo es war)
+        if let Some(r) = self.rolle.as_mut().filter(|r| r.ruht() && r.festsetzen.is_none()) {
             r.festsetzen = Some(0);
         }
     }

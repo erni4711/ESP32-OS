@@ -258,6 +258,10 @@ const NACHLEUCHTEN_NS: u64 = 180_000_000;
 /// berührten Fenster, etwa die Uhr. (Für die Messung, nach wie vielen Bildern
 /// eine Berührung zu sehen ist.)
 pub static ANDERES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Weckt die Bildausgabe, sobald [`ANDERES`] gilt. Ohne das sah sie nur alle
+/// ein bis zwei Millisekunden nach, und dem ersten Bild eines Wischs fehlte
+/// am Ende eine halbe (Waveshare, Kalender, K363).
+pub static WECKEN: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 /// Grössere Knöpfe (ganze Flächen) leuchten nicht.
 const LEUCHTEN_MAX: i32 = 60_000;
 
@@ -1363,8 +1367,66 @@ impl Drop for Malt {
     }
 }
 
+/// Die gesperrte Welt ([`welt`]).
+pub(crate) struct Weltsperre(Option<MutexGuard<'static, Option<Welt>>>);
+
+impl core::ops::Deref for Weltsperre {
+    type Target = Option<Welt>;
+    #[inline]
+    fn deref(&self) -> &Option<Welt> {
+        self.0.as_deref().unwrap_or(&None)
+    }
+}
+
+impl core::ops::DerefMut for Weltsperre {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Option<Welt> {
+        // (leer ist sie nur in `Drop` und `warten`)
+        self.0.as_deref_mut().expect("Weltsperre")
+    }
+}
+
+impl Drop for Weltsperre {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        vorrang_zurueck();
+    }
+}
+
+impl Weltsperre {
+    /// Bis zu `ms` warten, dass `auf` ruft, und sie so lange loslassen.
+    pub(crate) fn warten(mut self, auf: &Condvar, ms: u64) -> Weltsperre {
+        let g = self.0.take().map(|g| auf.wait_timeout(g, std::time::Duration::from_millis(ms)).unwrap_or_else(|e| e.into_inner()).0);
+        // (leer; `Drop` gäbe den Vorrang zurück, während `g` die Welt hält)
+        core::mem::forget(self);
+        Weltsperre(g)
+    }
+}
+
+/// K363: Wartet die Bildausgabe auf die Welt, leiht FreeRTOS dem Programm, das
+/// sie hält, seinen Vorrang und nimmt ihn erst zurück, wenn es gar keine Sperre
+/// mehr hält. Wer eben zu malen beginnt, hält aber schon sein Bild, 20 ms und
+/// länger: Am Waveshare wechselte sich der Kalender so jede ms mit der Ausgabe
+/// ab, und ein Bild brauchte 24 statt 13 ms. Dies gibt den Vorrang gleich
+/// zurück; true: Es war einer geliehen.
+pub static VORRANG_ZURUECK: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+/// Hat seither jemand auf die Welt gewartet?
+static GELIEHEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn vorrang_zurueck() {
+    use core::sync::atomic::Ordering::Relaxed;
+    if !GELIEHEN.load(Relaxed) {
+        return;
+    }
+    // (vorher: Wer eben zu warten beginnt, setzt es gleich wieder)
+    GELIEHEN.store(false, Relaxed);
+    if !VORRANG_ZURUECK.get().is_some_and(|zurueck| zurueck()) {
+        GELIEHEN.store(true, Relaxed);
+    }
+}
+
 #[track_caller]
-pub(crate) fn welt() -> MutexGuard<'static, Option<Welt>> {
+pub(crate) fn welt() -> Weltsperre {
     use core::sync::atomic::Ordering::Relaxed;
     let ort = core::panic::Location::caller();
     #[cfg(not(target_os = "espidf"))]
@@ -1374,13 +1436,14 @@ pub(crate) fn welt() -> MutexGuard<'static, Option<Welt>> {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             WARTENDE.fetch_add(1, Relaxed);
+            GELIEHEN.store(true, Relaxed);
             let g = WELT.lock().unwrap_or_else(|e| e.into_inner());
             WARTENDE.fetch_sub(1, Relaxed);
             g
         }
     };
     if !MESSEN.load(Relaxed) {
-        return sperren();
+        return Weltsperre(Some(sperren()));
     }
     let ich = crate::prozess::eigene_tid().unwrap_or(0);
     let (halter, dort, t0) = (HALTER.load(Relaxed), HALTER_ORT.load(Relaxed), crate::zeit::nanos());
@@ -1389,7 +1452,7 @@ pub(crate) fn welt() -> MutexGuard<'static, Option<Welt>> {
     HALTER.store(ich, Relaxed);
     HALTER_ORT.store(core::ptr::from_ref(ort).cast_mut(), Relaxed);
     warten_merken(ich, halter, dort, us);
-    g
+    Weltsperre(Some(g))
 }
 
 /// Wie [`welt`], aber ohne zu warten.
@@ -1426,13 +1489,40 @@ pub(crate) fn nach_dem_bild(bis: u64) {
 /// Folgt ein langes Bild gleich auf das nächste, nähme sie die Sperre sonst
 /// jedes Mal wieder, bevor ein Wartender an der Reihe war: Am Waveshare
 /// standen Programme so bis zu 0,7 s.
-pub fn vortritt() {
+///
+/// Nicht nach jedem langen Bild: Jede Pause geht von dem ab, was die Ausgabe
+/// voraus ist, und eine kurze Bewegung aus zehn etwas zu langen Bildern verlor
+/// so am Waveshare 6 von 15 ms und am Ende ein Bild (K362). Sondern wenn
+/// jemand lange wartet, oder wenn eben ein Bild ausfiel (`ausgefallen`): Bis
+/// zum nächsten Bildwechsel ist dann ohnehin Zeit. `lang`: Das Bild hat länger
+/// gedauert, als eines steht.
+pub fn vortritt(lang: bool, ausgefallen: bool) {
+    static SEIT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    let wartet = lang && WARTENDE.load(core::sync::atomic::Ordering::Relaxed) != 0;
+    if !vortreten(&SEIT, (crate::zeit::nanos() / 1_000_000) as u32, wartet, ausgefallen) {
+        return;
+    }
     for _ in 0..2 {
         if WARTENDE.load(core::sync::atomic::Ordering::Relaxed) == 0 {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+}
+
+/// Ist es nach diesem Bild so weit? `seit`: Millisekunde, seit der jemand
+/// wartet (0: niemand).
+fn vortreten(seit: &core::sync::atomic::AtomicU32, jetzt: u32, wartet: bool, ausgefallen: bool) -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    const GEDULD_MS: u32 = 100;
+    let jetzt = jetzt | 1;
+    let ab = match seit.load(Relaxed) {
+        0 => jetzt,
+        ab => ab,
+    };
+    let jetzt_gleich = wartet && (ausgefallen || jetzt.wrapping_sub(ab) >= GEDULD_MS);
+    seit.store(if wartet && !jetzt_gleich { ab } else { 0 }, Relaxed);
+    jetzt_gleich
 }
 
 fn warten_merken(ich: u32, halter: u32, ort: Ort, us: u32) {
@@ -1768,12 +1858,9 @@ pub fn wecken() {
 }
 
 /// Wartet bis zu `ms` auf eine Änderung (gibt die Sperre frei).
-pub(crate) fn schlafen(g: MutexGuard<'static, Option<Welt>>, ms: u64) -> MutexGuard<'static, Option<Welt>> {
+pub(crate) fn schlafen(g: Weltsperre, ms: u64) -> Weltsperre {
     crate::handuhr::legt_sich();
-    WECKER
-        .wait_timeout(g, std::time::Duration::from_millis(ms))
-        .unwrap_or_else(|e| e.into_inner())
-        .0
+    g.warten(&WECKER, ms)
 }
 
 /// Höhe des Bildschirms in logischen Punkten (360, am Guition 384).
@@ -1876,12 +1963,18 @@ impl Welt {
     /// Es gibt etwas Neues zu zeigen.
     pub(crate) fn geaendert(&mut self) {
         crate::glas::merk_geaendert(None);
-        self.geaendert_in();
+        self.geaendert_in(true);
     }
 
-    fn geaendert_in(&mut self) {
-        ANDERES.store(true, std::sync::atomic::Ordering::Relaxed);
+    /// `antwort`: siehe [`ANDERES`]
+    fn geaendert_in(&mut self, antwort: bool) {
         self.aenderungen = self.aenderungen.wrapping_add(1);
+        if antwort
+            && !ANDERES.swap(true, std::sync::atomic::Ordering::Relaxed)
+            && let Some(wecken) = WECKEN.get()
+        {
+            wecken();
+        }
     }
 
     /// Steht nichts an, was die Anzeige noch nicht gezeigt hat?
@@ -1904,11 +1997,7 @@ impl Welt {
             let r = self.fenster_huelle(s);
             !r.leer() && r.schnitt(c).leer()
         });
-        let vorher = ANDERES.load(std::sync::atomic::Ordering::Relaxed);
-        self.geaendert_in();
-        if daneben {
-            ANDERES.store(vorher, std::sync::atomic::Ordering::Relaxed);
-        }
+        self.geaendert_in(!daneben);
         if self.schmutz.iter().any(|s| s.schnitt(c) == c) {
             return;
         }
@@ -4262,6 +4351,11 @@ impl Welt {
     /// (x, y) liegt – nur Skin-Fenster der Ebene 0.
     /// Neben einem offenen Menü keiner: Der Finger schliesst nur das Menü.
     pub fn kopf_bei(&self, x: i32, y: i32) -> Option<usize> {
+        self.titel_bei(x, y).filter(|t| !t.1).map(|t| t.0)
+    }
+
+    /// Dasselbe samt den Knöpfen darin; true: auf einem davon.
+    pub(crate) fn titel_bei(&self, x: i32, y: i32) -> Option<(usize, bool)> {
         if self.neben_klappe(x, y).is_some() {
             return None;
         }
@@ -4270,7 +4364,7 @@ impl Welt {
         let (lx, ly) = (x - f.x, y - f.y);
         let im_kopf = matches!(f.stil, 3 | 4) && ly < self.skin.hoehe && f.ebene == 0;
         let auf_knopf = f.knoepfe.iter().any(|k| lx >= k.x && ly >= k.y && lx < k.x + k.w && ly < k.y + k.h);
-        (im_kopf && !auf_knopf).then_some(s)
+        im_kopf.then_some((s, auf_knopf))
     }
 
     /// Liegt (x, y) in der Zeichenfläche des obersten Fensters an dieser
@@ -5600,6 +5694,20 @@ mod direkt_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// K362: Die Bildausgabe lässt andere nicht nach jedem langen Bild vor,
+    /// sondern erst, wenn jemand lange wartet oder ein Bild ausfiel.
+    #[test]
+    fn vor_geht_wer_lange_wartet() {
+        let seit = core::sync::atomic::AtomicU32::new(0);
+        let v = |t, wartet, ausgefallen| vortreten(&seit, t, wartet, ausgefallen);
+        assert!((0..6).all(|i| !v(1000 + 16 * i, true, false)), "eine kurze Bewegung bleibt am Stück");
+        assert!(v(1101, true, false), "nach 100 ms");
+        assert!(!v(1120, true, false), "danach wartet er neu");
+        assert!(v(1136, true, true), "ein Bild fiel aus: gleich");
+        assert!(!v(1150, false, true), "es wartet niemand");
+        assert!(!v(1160, true, false) && !v(1200, false, false) && !v(1290, true, false), "dazwischen war er dran");
+    }
 
     /// Runde Ecken nur am Rand der Rundung gerechnet: dasselbe wie Punkt für
     /// Punkt, auch wenn sich die Ecken berühren und im Ausschnitt.

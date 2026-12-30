@@ -126,6 +126,9 @@ pub struct Gesten {
     /// Z75: Finger zeigt direkt auf die Stelle, auch im Touchpad-Modus
     /// (Fernbedienung: dort klickt man auf das Bild selbst)
     pub direkt: bool,
+    /// So lange liegt der ferne Finger nach der Uhr des Browsers
+    /// ([`crate::fern::finger`]); None = am Gerät
+    pub liegt: Option<u32>,
     /// Zeit des letzten Takts für Listen und Blätter (ms)
     takt: u64,
 }
@@ -146,6 +149,7 @@ impl Default for Gesten {
             bewegt_ab: 0,
             lauf: None,
             direkt: false,
+            liegt: None,
             takt: 0,
         }
     }
@@ -311,6 +315,11 @@ impl Gesten {
         } else {
             self.offen = Some((t + KLICK_MS, p));
         }
+    }
+
+    fn lang_druecken(&mut self, t: u64, p: (i32, i32)) {
+        eingabe::maus(p.0, p.1, 2);
+        self.offen = Some((t + KLICK_MS, p));
     }
 
     /// Was gerade läuft, beenden (das Touchpad übernimmt mitten darin).
@@ -526,7 +535,7 @@ impl Gesten {
                 }
             },
             (Unklar { start, t0 }, Some(q)) => {
-                let el = t.saturating_sub(t0);
+                let el = self.liegt.map_or(t.saturating_sub(t0), u64::from);
                 if abstand(start, q) > SCHWELLE {
                     let (dx, dy) = (q.0 - start.0, (q.1 - start.1).abs());
                     let quer = dx.abs() > dy;
@@ -557,15 +566,20 @@ impl Gesten {
                         Ziehen { start: None, letzt: q }
                     }
                 } else if el >= HALTEN_MS {
-                    eingabe::maus(start.0, start.1, 2);
-                    self.offen = Some((t + KLICK_MS, start));
+                    self.lang_druecken(t, start);
                     Gehalten(start)
                 } else {
                     Unklar { start, t0 }
                 }
             }
             (Unklar { start, .. }, None) => {
-                self.klick(t, start);
+                match self.liegt {
+                    // Die Verbindung riss ab: Was es werden sollte, ist offen
+                    Some(crate::fern::WEG) => {}
+                    // Das Halten kam erst mit dem Loslassen an
+                    Some(l) if u64::from(l) >= HALTEN_MS => self.lang_druecken(t, start),
+                    _ => self.klick(t, start),
+                }
                 Frei
             }
             // Z130: Der eine Finger ist weg, das war ein Tipp; der andere kann

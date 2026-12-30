@@ -93,6 +93,13 @@ pub const DSI_LANE_MBPS: u32 = 700;
 /// 800 Takten je Zeile bleiben Zeilenzeit und Bildrate dieselben.
 pub const DPI_CLOCK_MHZ: f32 = 480.0 / 7.0;
 pub const DPI_PLL_TEILER: Option<u32> = Some(7);
+/// Für Spiele, die jeden Bildwechsel treffen sollen: 480 MHz / 8 = 60 MHz bei
+/// 824 Takten je Zeile → 55,0 Hz, wie mit Waveshares Vorgabe bis 1.3. Allein
+/// das Vergrössern der Szene auf 720×1280 Punkte braucht 13 bis 14 ms, ein
+/// ganzes Bild 15 bis 17,6; bei 66 Hz (15,1 ms) blieben nur 33 Bilder/s, bei
+/// 57,8 Hz fiel das Spiel im Vorspann und in vollen Szenen darauf zurück
+/// (K366). Doom fehlten mit 66 Hz 15 von 3626 Bildern, so keines.
+pub const DPI_SPIEL: Option<(u32, u32)> = Some((8, 64));
 pub const HSYNC_PULSE: u32 = 20;
 pub const HSYNC_BACK: u32 = 20;
 pub const HSYNC_FRONT: u32 = 24;

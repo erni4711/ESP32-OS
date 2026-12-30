@@ -198,6 +198,14 @@ impl<'a> Strom<'a> {
         Some(b)
     }
 
+    /// Noch einmal ab dem ersten Byte lesen.
+    fn von_vorn(&mut self) {
+        self.pos = 0;
+        if self.quelle.is_some() {
+            (self.len, self.datei) = (0, 0);
+        }
+    }
+
     fn lesen_in(&mut self, ziel: &mut [u8]) -> Result<(), Fehler> {
         for z in ziel {
             *z = self.byte().ok_or(Fehler::Format)?;
@@ -251,9 +259,10 @@ pub struct Verkleinert {
 
 /// Arbeitsspeicher für ein JPEG, um `f` verkleinert, ohne das Ergebnis: zwei
 /// Blockreihen, Stützstellen, progressiv Masken und Werte.
+/// Ab 1/8 genügt der erste Koeffizient, ohne Maske.
 fn jpeg_bedarf(w: u32, h: u32, f: u32, progressiv: bool, bloecke: u64) -> u64 {
-    let n = u64::from(8 / f);
-    16 * 1024 + (u64::from(w) * 80 + u64::from(h) * 24).div_ceil(u64::from(f)) + if progressiv { bloecke * (8 + 2 * n * n) } else { 0 }
+    let n = u64::from(8 / f.min(8));
+    16 * 1024 + (u64::from(w) * 80 + u64::from(h) * 24).div_ceil(u64::from(f.min(8))) + if progressiv { bloecke * (if n > 1 { 8 } else { 0 } + 2 * n * n) } else { 0 }
 }
 
 /// Bytes für das fertige Bild (4 je Punkt).
@@ -319,7 +328,7 @@ fn verkleinert_strom(s: &mut Strom, max_px: u64, max_bytes: u64) -> Result<Verkl
     match (s.schauen(0), s.schauen(1)) {
         (Some(0xFF), Some(0xD8)) => {
             let wahl = |w: u32, h: u32, progressiv: bool, bloecke: u64| {
-                [1u32, 2, 4, 8].into_iter().filter(|&f| bild_bytes(w, h, f) / 4 <= max_px).find_map(|f| {
+                [1u32, 2, 4, 8, 16, 32].into_iter().filter(|&f| bild_bytes(w, h, f) / 4 <= max_px).find_map(|f| {
                     let bedarf = jpeg_bedarf(w, h, f, progressiv, bloecke) + bild_bytes(w, h, f) + 2 * puffer;
                     Some((f, max_bytes.checked_sub(bedarf)?))
                 })
@@ -362,6 +371,24 @@ fn verkleinert_strom(s: &mut Strom, max_px: u64, max_bytes: u64) -> Result<Verkl
             let (bild, original) = webp::dekodieren(d, max_px, frei)?;
             let teiler = original.0.div_ceil(bild.w.max(1));
             Ok(Verkleinert { bild, format: Format::Webp, original, teiler })
+        }
+        (Some(b'B'), Some(b'M')) => {
+            let wahl = |w: u32, h: u32| {
+                // Ergebnis, Zeile (roh und als Farben), Summen
+                (1u32..=64).find(|&f| bild_bytes(w, h, f) / 4 <= max_px && bild_bytes(w, h, f) + u64::from(w) * 28 + 4096 + puffer <= max_bytes)
+            };
+            let (bild, original) = bmp_strom(s, &wahl)?;
+            let teiler = original.0.div_ceil(bild.w.max(1));
+            Ok(Verkleinert { bild, format: Format::Bmp, original, teiler })
+        }
+        (Some(b'G'), Some(b'I')) => {
+            let mut g = Gif::neu(core::mem::replace(s, Strom::speicher(&[])), max_px, max_bytes)?;
+            let mut bild = g.leinwand();
+            if !g.naechstes()? {
+                return Err(Fehler::Format);
+            }
+            g.zeichnen(&mut bild)?;
+            Ok(Verkleinert { bild, format: Format::Gif, original: g.masse, teiler: g.teiler })
         }
         _ => Err(Fehler::NichtUnterstuetzt),
     }
@@ -508,18 +535,31 @@ fn argb(a: u32, r: u32, g: u32, b: u32) -> u32 {
 
 // =================================================================== BMP
 
-#[cfg_attr(target_os = "espidf", optimize(speed))]
 fn bmp(d: &[u8]) -> Result<Rgba, Fehler> {
-    let off = u32le(d, 10)? as usize;
+    bmp_strom(&mut Strom::speicher(d), &|_, _| Some(1)).map(|(b, _)| b)
+}
+
+/// BMP Zeile für Zeile, um `teiler(w, h)` verkleinert; dazu die Masse der
+/// Datei.
+fn bmp_strom(s: &mut Strom, teiler: &dyn Fn(u32, u32) -> Option<u32>) -> Result<(Rgba, (u32, u32)), Fehler> {
+    // Kopf (höchstens 124 Byte) und Palette
+    let mut d = Vec::with_capacity(1200);
+    while d.len() < 1200 {
+        let Some(b) = s.schauen(d.len()) else { break };
+        d.push(b);
+    }
+    let d = &d[..];
+    let off = u32le(d, 10)?;
     let kopf = u32le(d, 14)?;
     let w = u32le(d, 18)? as i32;
     let h_roh = u32le(d, 22)? as i32;
     let bpp = u16le(d, 28)?;
     let komp = if kopf >= 40 { u32le(d, 30)? } else { 0 };
-    let (w, oben_unten, h) = (w, h_roh < 0, h_roh.unsigned_abs() as i32);
-    if w <= 0 || h <= 0 || w > 16384 || h > 16384 || off.max(kopf as usize) > d.len() {
+    let (oben_unten, h) = (h_roh < 0, h_roh.unsigned_abs());
+    if w <= 0 || h == 0 || w > 16384 || h > 16384 || kopf > 1024 {
         return Err(Fehler::Format);
     }
+    let w = w as u32;
     let pal_off = 14 + kopf as usize;
     let pal_n = match u32le(d, 46).unwrap_or(0) {
         0 if bpp <= 8 => 1 << bpp,
@@ -540,90 +580,98 @@ fn bmp(d: &[u8]) -> Result<Rgba, Fehler> {
     } else {
         (0xFF_0000, 0xFF00, 0xFF, 0)
     };
-    let feld = |v: u32, m: u32| -> u32 {
-        if m == 0 {
-            return 255;
-        }
-        let s = m.trailing_zeros();
-        let bits = (m >> s).count_ones();
+    // Maske, Lage und Breite je Farbe
+    let [rm, gm, bm, am] = [rm, gm, bm, am].map(|m: u32| (m, m.trailing_zeros() & 31, m.count_ones()));
+    let feld = |v: u32, (m, s, bits): (u32, u32, u32)| -> u32 {
         let x = (v & m) >> s;
-        if bits >= 8 { x >> (bits - 8) } else { x * 255 / ((1 << bits) - 1) }
-    };
-    let mut px = vec![0xFF00_0000u32; (w * h) as usize];
-    let setze = |px: &mut Vec<u32>, x: i32, y: i32, c: u32| {
-        let zy = if oben_unten { y } else { h - 1 - y };
-        if x < w && zy >= 0 && zy < h {
-            px[(zy * w + x) as usize] = c;
+        match bits {
+            0 => 255,
+            8.. => x >> (bits - 8),
+            _ => x * 255 / ((1 << bits) - 1),
         }
     };
+    let farbe = |i: u8| pal.get(usize::from(i)).copied().unwrap_or(0);
+    s.ueberspringen(u64::from(off))?;
+    let f = teiler(w, h).ok_or(Fehler::ZuGross)?.max(1);
+    let (ow, oh) = (w.div_ceil(f), h.div_ceil(f));
+    let mut px = vec![0xFF00_0000u32; ow as usize * oh as usize];
+    // Meist kommt die unterste Zeile zuerst; dann ist ein Block bei seiner
+    // obersten fertig
+    let mut m = Mittel::neu(w, if oben_unten { h } else { u32::MAX }, f, false);
+    let mut ablegen = |y: u32, zeile: &[u32]| {
+        let (zy, takt) = if oben_unten { (y, y) } else { (h - 1 - y, f - 1 - (h - 1 - y) % f) };
+        m.zeile_in(&mut px[(zy / f * ow) as usize..][..ow as usize], takt, zeile);
+    };
+    let mut punkte = vec![0xFF00_0000u32; w as usize];
     match (bpp, komp) {
         (8, 1) | (4, 2) => {
             // RLE8 / RLE4
-            let (mut x, mut y, mut i) = (0i32, 0i32, off);
-            while i + 1 < d.len() {
-                let (n, v) = (d[i] as i32, d[i + 1]);
-                i += 2;
-                if n > 0 {
-                    for k in 0..n {
-                        let idx = if bpp == 8 { v } else if k % 2 == 0 { v >> 4 } else { v & 15 };
-                        setze(&mut px, x, y, pal.get(usize::from(idx)).copied().unwrap_or(0));
-                        x += 1;
+            let (mut x, mut y) = (0usize, 0u32);
+            let halb = |b: u8, k: usize| if bpp == 8 { b } else if k % 2 == 0 { b >> 4 } else { b & 15 };
+            while let (Some(n), Some(v)) = (s.byte(), s.byte()) {
+                let mut ab = 0;
+                match (n, v) {
+                    (0, 0) => (x, ab) = (0, 1),
+                    (0, 1) => break,
+                    (0, 2) => {
+                        x += usize::from(s.byte().ok_or(Fehler::Format)?);
+                        ab = u32::from(s.byte().ok_or(Fehler::Format)?);
                     }
-                } else {
-                    match v {
-                        0 => {
-                            x = 0;
-                            y += 1;
-                        }
-                        1 => break,
-                        2 => {
-                            x += i32::from(*d.get(i).ok_or(Fehler::Format)?);
-                            y += i32::from(*d.get(i + 1).ok_or(Fehler::Format)?);
-                            i += 2;
-                        }
-                        k => {
-                            let k = i32::from(k);
-                            for j in 0..k {
-                                let b = *d.get(i + if bpp == 8 { j } else { j / 2 } as usize).ok_or(Fehler::Format)?;
-                                let idx = if bpp == 8 { b } else if j % 2 == 0 { b >> 4 } else { b & 15 };
-                                setze(&mut px, x, y, pal.get(usize::from(idx)).copied().unwrap_or(0));
-                                x += 1;
+                    _ => {
+                        // `n` Punkte mit `v` oder `v` einzelne
+                        let (einzeln, k) = (n == 0, usize::from(n.max(if n == 0 { v } else { 0 })));
+                        let mut b = v;
+                        for j in 0..k {
+                            if einzeln && (bpp == 8 || j % 2 == 0) {
+                                b = s.byte().ok_or(Fehler::Format)?;
                             }
-                            let bytes = if bpp == 8 { k } else { (k + 1) / 2 };
-                            i += (bytes + (bytes & 1)) as usize;
+                            if let Some(p) = punkte.get_mut(x + j) {
+                                *p = farbe(halb(b, j));
+                            }
+                        }
+                        x += k;
+                        if einzeln && (if bpp == 8 { k } else { k.div_ceil(2) }) % 2 != 0 {
+                            s.byte();
                         }
                     }
                 }
+                for _ in 0..ab.min(h - y) {
+                    ablegen(y, &punkte);
+                    punkte.fill(0xFF00_0000);
+                    y += 1;
+                }
+                if y == h {
+                    break;
+                }
+            }
+            while y < h {
+                ablegen(y, &punkte);
+                punkte.fill(0xFF00_0000);
+                y += 1;
             }
         }
         (1 | 4 | 8 | 16 | 24 | 32, 0 | 3) => {
-            let zeile = ((w as usize * bpp as usize).div_ceil(32)) * 4;
+            let laenge = (w as usize * bpp as usize).div_ceil(32) * 4;
             for y in 0..h {
-                let z = d.get(off + y as usize * zeile..off + (y as usize + 1) * zeile).ok_or(Fehler::Format)?;
-                for x in 0..w {
-                    let xu = x as usize;
-                    let c = match bpp {
-                        1 => pal.get(usize::from(z[xu / 8] >> (7 - xu % 8) & 1)).copied().unwrap_or(0),
-                        4 => pal.get(usize::from(z[xu / 2] >> (4 - 4 * (xu % 2)) & 15)).copied().unwrap_or(0),
-                        8 => pal.get(usize::from(z[xu])).copied().unwrap_or(0),
-                        16 => {
-                            let v = u32::from(u16::from_le_bytes([z[2 * xu], z[2 * xu + 1]]));
-                            argb(255, feld(v, rm), feld(v, gm), feld(v, bm))
-                        }
-                        24 => argb(255, u32::from(z[3 * xu + 2]), u32::from(z[3 * xu + 1]), u32::from(z[3 * xu])),
-                        _ => {
-                            let v = u32::from_le_bytes([z[4 * xu], z[4 * xu + 1], z[4 * xu + 2], z[4 * xu + 3]]);
-                            let a = if am != 0 { feld(v, am) } else { 255 };
-                            argb(a, feld(v, rm), feld(v, gm), feld(v, bm))
-                        }
-                    };
-                    setze(&mut px, x, y, c);
+                if !s.bereit(laenge) {
+                    return Err(Fehler::Format);
                 }
+                let z = &s.daten()[s.pos..][..laenge];
+                for (x, p) in punkte.iter_mut().enumerate() {
+                    let v = z[x * bpp as usize / 8..].iter().take(4).rev().fold(0, |v, &b| v << 8 | u32::from(b));
+                    *p = match bpp {
+                        1 | 4 | 8 => farbe((v as u8) >> (8 - bpp - x as u32 * bpp % 8) & (0xFF >> (8 - bpp)) as u8),
+                        16 | 24 => argb(255, feld(v, rm), feld(v, gm), feld(v, bm)),
+                        _ => argb(feld(v, am), feld(v, rm), feld(v, gm), feld(v, bm)),
+                    };
+                }
+                s.vor(laenge);
+                ablegen(y, &punkte);
             }
         }
         _ => return Err(Fehler::NichtUnterstuetzt),
     }
-    Ok(Rgba { w: w as u32, h: h as u32, px, delay: 0 })
+    Ok((Rgba { w: ow, h: oh, px, delay: 0 }, (w, h)))
 }
 
 // =================================================================== Inflate
@@ -1240,127 +1288,264 @@ impl Eingabe for IdatEingabe<'_, '_> {
 
 // =================================================================== GIF
 
-#[cfg_attr(target_os = "espidf", optimize(speed))]
 fn gif(d: &[u8]) -> Result<Vec<Rgba>, Fehler> {
-    let w = u16le(d, 6)?;
-    let h = u16le(d, 8)?;
-    let fl = *d.get(10).ok_or(Fehler::Format)?;
-    if w == 0 || h == 0 {
-        return Err(Fehler::Format);
-    }
-    let mut o = 13;
-    let tabelle = |o: &mut usize, flags: u8| -> Result<Vec<u32>, Fehler> {
-        let n = 2usize << (flags & 7);
-        let t = d.get(*o..*o + 3 * n).ok_or(Fehler::Format)?;
-        *o += 3 * n;
-        Ok(t.chunks_exact(3).map(|c| argb(255, u32::from(c[0]), u32::from(c[1]), u32::from(c[2]))).collect())
-    };
-    let global = if fl & 0x80 != 0 { tabelle(&mut o, fl)? } else { Vec::new() };
-    let mut bild = vec![0u32; (w * h) as usize];
-    let mut frames = Vec::new();
     // Z21: Einzelbilder höchstens bis zu diesem Speicher (jedes ist eine
     // ganze Leinwand); danach bleibt es bei den bisherigen – ein gültiges
     // GIF mit hundert Bildern füllte sonst den Heap des Programms
     let budget = gif_budget();
-    let mut belegt = 0usize;
-    let (mut transparent, mut delay, mut entsorgung) = (None::<u8>, 0u32, 0u8);
-    while o < d.len() {
-        match d[o] {
-            0x21 => {
-                let art = *d.get(o + 1).ok_or(Fehler::Format)?;
-                o += 2;
-                if art == 0xF9 && d.get(o) == Some(&4) {
-                    // Z21: geprüft – die Datei kann hier enden (Download abgebrochen)
-                    let f = *d.get(o + 1).ok_or(Fehler::Format)?;
-                    delay = u16le(d, o + 2)?;
-                    let t = *d.get(o + 4).ok_or(Fehler::Format)?;
-                    transparent = (f & 1 != 0).then_some(t);
-                    entsorgung = (f >> 2) & 7;
-                }
-                while let Some(&n) = d.get(o) {
-                    o += 1 + n as usize;
-                    if n == 0 {
-                        break;
-                    }
-                }
-            }
-            0x2C => {
-                let (fx, fy, fw, fh) = (u16le(d, o + 1)?, u16le(d, o + 3)?, u16le(d, o + 5)?, u16le(d, o + 7)?);
-                let lf = *d.get(o + 9).ok_or(Fehler::Format)?;
-                o += 10;
-                let lokal = if lf & 0x80 != 0 { tabelle(&mut o, lf)? } else { Vec::new() };
-                let tab = if lokal.is_empty() { &global } else { &lokal };
-                let min_code = u32::from(*d.get(o).ok_or(Fehler::Format)?);
-                o += 1;
-                let mut daten = Vec::new();
-                while let Some(&n) = d.get(o) {
-                    o += 1;
-                    if n == 0 {
-                        break;
-                    }
-                    daten.extend_from_slice(d.get(o..o + n as usize).ok_or(Fehler::Format)?);
-                    o += n as usize;
-                }
-                // Z21: nur der Teil auf der Leinwand zählt (ein Einzelbild
-                // 65535×65535 in einer 1×1-Leinwand: Gigabytes und 10^9 Schritte)
-                let fw_sicht = fw.min(w.saturating_sub(fx));
-                let fh_sicht = fh.min(h.saturating_sub(fy));
-                let idx = lzw(&daten, min_code, fw as usize * fh_sicht as usize)?;
-                let vorher = if entsorgung == 3 { Some(bild.clone()) } else { None };
-                let zeilen: Vec<u32> = if lf & 0x40 != 0 {
-                    (0..fh).step_by(8).chain((4..fh).step_by(8)).chain((2..fh).step_by(4)).chain((1..fh).step_by(2)).collect()
-                } else {
-                    (0..fh).collect()
-                };
-                for (zi, &yy) in zeilen.iter().enumerate() {
-                    if yy >= fh_sicht {
-                        continue;
-                    }
-                    for xx in 0..fw_sicht {
-                        let Some(&i) = idx.get(zi * fw as usize + xx as usize) else { continue };
-                        if Some(i) == transparent {
-                            continue;
-                        }
-                        let (x, y) = (fx + xx, fy + yy);
-                        if x < w && y < h {
-                            bild[(y * w + x) as usize] = tab.get(usize::from(i)).copied().unwrap_or(0xFF00_0000);
-                        }
-                    }
-                }
-                frames.push(Rgba { w, h, px: bild.clone(), delay });
-                belegt += bild.len() * 4;
-                if belegt.saturating_add(bild.len() * 4) > budget {
-                    break;
-                }
-                match entsorgung {
-                    2 => {
-                        for yy in fy..(fy + fh).min(h) {
-                            for xx in fx..(fx + fw).min(w) {
-                                bild[(yy * w + xx) as usize] = 0;
-                            }
-                        }
-                    }
-                    3 => {
-                        if let Some(v) = vorher {
-                            bild = v;
-                        }
-                    }
-                    _ => {}
-                }
-                transparent = None;
-                delay = 0;
-                entsorgung = 0;
-            }
-            0x3B => break,
-            // Z21: Füllbytes am Ende: die schon gelesenen Bilder gelten
-            _ if !frames.is_empty() => break,
-            _ => return Err(Fehler::Format),
+    let mut g = Gif::neu(Strom::speicher(d), u64::MAX, u64::MAX)?;
+    let mut bild = g.leinwand();
+    let mut frames = Vec::new();
+    while g.naechstes()? {
+        g.zeichnen(&mut bild)?;
+        frames.push(bild.clone());
+        if (frames.len() + 1) * bild.px.len() * 4 > budget {
+            break;
         }
     }
-    if frames.is_empty() {
-        return Err(Fehler::Format);
+    if frames.is_empty() { Err(Fehler::Format) } else { Ok(frames) }
+}
+
+/// Die Daten eines Einzelbilds: Stücke mit ihrer Länge davor, 0 beendet sie.
+struct GifDaten<'s, 'a> {
+    s: &'s mut Strom<'a>,
+    rest: u8,
+    ende: bool,
+    /// Die Datei endet mitten in einem Stück
+    kaputt: bool,
+}
+
+impl GifDaten<'_, '_> {
+    #[inline]
+    fn byte(&mut self) -> Option<u8> {
+        if self.rest == 0 && !self.ende {
+            self.rest = self.s.byte().unwrap_or(0);
+            self.ende = self.rest == 0;
+        }
+        if self.ende {
+            return None;
+        }
+        self.rest -= 1;
+        let b = self.s.byte();
+        (self.ende, self.kaputt) = (b.is_none(), b.is_none());
+        b
     }
-    Ok(frames)
+}
+
+/// Ein GIF, Einzelbild für Einzelbild (K356, K358): Im Speicher liegt nur
+/// eine Leinwand, auf Wunsch verkleinert – Durchsichtiges nimmt seine Farbe
+/// von dort. So läuft auch eine Animation, deren Bilder zusammen nicht in
+/// den Speicher passen.
+pub struct Gif<'a> {
+    s: Strom<'a>,
+    /// Masse der Datei
+    pub masse: (u32, u32),
+    /// Verkleinerungsfaktor (1 = volle Grösse)
+    pub teiler: u32,
+    global: Vec<u32>,
+    m: Mittel,
+    /// Eine Zeile in voller Breite
+    voll: Vec<u32>,
+    /// Zum nächsten Einzelbild: durchsichtige Farbe, Dauer, Entsorgung
+    transparent: Option<u8>,
+    delay: u32,
+    entsorgung: u8,
+    /// Davor zu leeren (x0, y0, x1, y1 auf der Leinwand) bzw. ihr Stand
+    leeren: [u32; 4],
+    vorher: Vec<u32>,
+    /// Wo das letzte Einzelbild wieder verschwindet
+    weg: [u32; 4],
+    gezeigt: bool,
+}
+
+impl<'a> Gif<'a> {
+    /// So wenig verkleinert, dass die Leinwand höchstens `max_px` Punkte hat
+    /// und mit allem dazu in `max_bytes` passt.
+    pub fn neu(s: Strom<'a>, max_px: u64, max_bytes: u64) -> Result<Gif<'a>, Fehler> {
+        let puffer = if s.quelle.is_some() { STROM_PUFFER as u64 } else { 0 };
+        let mut g = Gif {
+            s,
+            masse: (0, 0),
+            teiler: 1,
+            global: Vec::new(),
+            m: Mittel::neu(0, 0, 1, false),
+            voll: Vec::new(),
+            transparent: None,
+            delay: 0,
+            entsorgung: 0,
+            leeren: [0; 4],
+            vorher: Vec::new(),
+            weg: [0; 4],
+            gezeigt: false,
+        };
+        g.kopf()?;
+        let (w, h) = g.masse;
+        // Leinwand, Zeilen, Summen und Tabellen
+        let rest = u64::from(w) * 28 + 32 * 1024 + puffer;
+        g.teiler = (1u32..=64).find(|&f| bild_bytes(w, h, f) / 4 <= max_px && bild_bytes(w, h, f).saturating_add(rest) <= max_bytes).ok_or(Fehler::ZuGross)?;
+        g.m = Mittel::neu(w, h, g.teiler, false);
+        g.voll = vec![0; w as usize];
+        Ok(g)
+    }
+
+    fn tabelle(&mut self, flags: u8) -> Result<Vec<u32>, Fehler> {
+        Ok(self.s.nehmen(6 << (flags & 7))?.chunks_exact(3).map(|c| argb(255, u32::from(c[0]), u32::from(c[1]), u32::from(c[2]))).collect())
+    }
+
+    fn kopf(&mut self) -> Result<(), Fehler> {
+        let kopf = self.s.nehmen(13)?;
+        self.masse = (u16le(&kopf, 6)?, u16le(&kopf, 8)?);
+        if self.masse.0 == 0 || self.masse.1 == 0 {
+            return Err(Fehler::Format);
+        }
+        if kopf[10] & 0x80 != 0 {
+            self.global = self.tabelle(kopf[10])?;
+        }
+        Ok(())
+    }
+
+    /// Eine leere Leinwand für [`Gif::zeichnen`].
+    pub fn leinwand(&self) -> Rgba {
+        let (w, h) = (self.masse.0.div_ceil(self.teiler), self.masse.1.div_ceil(self.teiler));
+        Rgba { w, h, px: vec![0; w as usize * h as usize], delay: 0 }
+    }
+
+    /// Noch einmal ab dem ersten Einzelbild.
+    pub fn von_vorn(&mut self) -> Result<(), Fehler> {
+        self.s.von_vorn();
+        self.vorher = Vec::new();
+        self.leeren = [0, 0, u32::MAX, u32::MAX];
+        self.weg = self.leeren;
+        self.kopf()
+    }
+
+    /// Weiter bis zum nächsten Einzelbild; false: Das war das letzte.
+    pub fn naechstes(&mut self) -> Result<bool, Fehler> {
+        (self.transparent, self.delay, self.entsorgung) = (None, 0, 0);
+        let s = &mut self.s;
+        while let Some(art) = s.byte() {
+            match art {
+                0x21 => {
+                    if s.byte().ok_or(Fehler::Format)? == 0xF9 && s.schauen(0) == Some(4) {
+                        // Z21: geprüft – die Datei kann hier enden (Download abgebrochen)
+                        let g = s.nehmen(5)?;
+                        self.delay = u16le(&g, 2)?;
+                        self.transparent = (g[1] & 1 != 0).then_some(g[4]);
+                        self.entsorgung = (g[1] >> 2) & 7;
+                    }
+                    while let Some(n) = s.byte() {
+                        if n == 0 || s.ueberspringen(u64::from(n)).is_err() {
+                            break;
+                        }
+                    }
+                }
+                0x2C => return Ok(true),
+                0x3B => break,
+                // Z21: Füllbytes am Ende: die schon gelesenen Bilder gelten
+                _ if self.gezeigt => break,
+                _ => return Err(Fehler::Format),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Das mit [`Gif::naechstes`] gefundene Einzelbild auf die Leinwand;
+    /// zurück kommt, wo sie sich höchstens ändert (x0, y0, x1, y1).
+    pub fn zeichnen(&mut self, bild: &mut Rgba) -> Result<[u32; 4], Fehler> {
+        let (h, f, ow) = (self.masse.1, self.teiler, bild.w);
+        // erst jetzt, damit das letzte stehen bleibt
+        if !self.vorher.is_empty() {
+            bild.px = core::mem::take(&mut self.vorher);
+        }
+        let [x0, y0, x1, y1] = core::mem::take(&mut self.leeren);
+        for z in bild.px.chunks_exact_mut(ow as usize).take(y1 as usize).skip(y0 as usize) {
+            z.get_mut(x0 as usize..x1.min(ow) as usize).unwrap_or_default().fill(0);
+        }
+        let k = self.s.nehmen(9)?;
+        let (fx, fy, fw, fh, lf) = (u16le(&k, 0)?, u16le(&k, 2)?, u16le(&k, 4)?, u16le(&k, 6)?, k[8]);
+        let lokal = if lf & 0x80 != 0 { self.tabelle(lf)? } else { Vec::new() };
+        let tab = if lokal.is_empty() { &self.global } else { &lokal };
+        let min_code = u32::from(self.s.byte().ok_or(Fehler::Format)?);
+        let hier = [fx / f, fy / f, (fx + fw).div_ceil(f), (fy + fh).div_ceil(f)];
+        let weg = core::mem::replace(&mut self.weg, if self.entsorgung > 1 { hier } else { [0; 4] });
+        let neu = if weg == [0; 4] { hier } else { [hier[0].min(weg[0]), hier[1].min(weg[1]), hier[2].max(weg[2]), hier[3].max(weg[3])] };
+        match self.entsorgung {
+            2 => self.leeren = hier,
+            // (ohne Platz dafür bleibt es stehen)
+            3 if kern::sys::programm_speicher_frei().is_none_or(|n| n as usize > 8 * bild.px.len()) => self.vorher.clone_from(&bild.px),
+            _ => {}
+        }
+        bild.delay = self.delay;
+        self.gezeigt = true;
+        // Z21: nur der Teil auf der Leinwand zählt (ein Einzelbild
+        // 65535×65535 in einer 1×1-Leinwand: Gigabytes und 10^9 Schritte)
+        let fh_sicht = fh.min(h.saturating_sub(fy));
+        // Zeilen in Schichten: Zum Mitteln fehlen die Nachbarn, dort gilt die
+        // mittlere Zeile jedes Blocks
+        let schichten = lf & 0x40 != 0;
+        let (px, m, voll, transparent) = (&mut bild.px, &mut self.m, &mut self.voll, self.transparent);
+        let mut ablegen = |y: u32, idx: &[u8]| {
+            if schichten && y % f != f / 2 && y + 1 != h {
+                return;
+            }
+            let klein = &mut px[(y / f * ow) as usize..][..ow as usize];
+            for (p, &c) in voll.chunks_mut(f as usize).zip(klein.iter()).take(if f > 1 { ow as usize } else { 0 }) {
+                p.fill(c);
+            }
+            // (in voller Grösse gleich auf die Leinwand)
+            let ziel = if f > 1 { &mut voll[..] } else { &mut *klein };
+            for (p, &i) in ziel.iter_mut().skip(fx as usize).zip(idx) {
+                if Some(i) != transparent {
+                    *p = tab.get(usize::from(i)).copied().unwrap_or(0xFF00_0000);
+                }
+            }
+            if f > 1 {
+                m.zeile_in(klein, if schichten { f - 1 } else { y }, voll);
+            }
+        };
+        // Ein Block beginnt vielleicht über dem Einzelbild und endet darunter
+        let bis = (fy + fh_sicht).div_ceil(f).saturating_mul(f).min(h);
+        if fh_sicht > 0 && !schichten {
+            (fy / f * f..fy).for_each(|y| ablegen(y, &[]));
+        }
+        let (mut y, mut gang) = (0, 0);
+        let mut zeile = Vec::with_capacity(fw as usize);
+        let mut fertig = |idx: &[u8]| {
+            if y < fh_sicht {
+                ablegen(fy + y, idx);
+            }
+            if !schichten {
+                y += 1;
+                return;
+            }
+            y += [8, 8, 4, 2][gang];
+            while y >= fh && gang < 3 {
+                gang += 1;
+                y = [0, 4, 2, 1][gang];
+            }
+        };
+        let mut daten = GifDaten { s: &mut self.s, rest: 0, ende: false, kaputt: false };
+        let r = lzw(&mut daten, min_code, fw as usize * fh_sicht as usize, |mut stueck| {
+            while !stueck.is_empty() {
+                let n = stueck.len().min(fw as usize - zeile.len());
+                zeile.extend_from_slice(&stueck[..n]);
+                stueck = &stueck[n..];
+                if zeile.len() == fw as usize {
+                    fertig(&zeile);
+                    zeile.clear();
+                }
+            }
+        });
+        if !zeile.is_empty() {
+            fertig(&zeile);
+        }
+        if fh_sicht > 0 && !schichten {
+            (fy + y..bis).for_each(|y| ablegen(y, &[]));
+        }
+        r?;
+        while daten.byte().is_some() {}
+        if daten.kaputt { Err(Fehler::Format) } else { Ok([neu[0], neu[1], neu[2].min(ow), neu[3].min(bild.h)]) }
+    }
 }
 
 /// Z21: Speicher für alle Einzelbilder eines GIF zusammen: ein Drittel des
@@ -1373,7 +1558,8 @@ fn gif_budget() -> usize {
 }
 
 #[cfg_attr(target_os = "espidf", optimize(speed))]
-fn lzw(d: &[u8], min: u32, max: usize) -> Result<Vec<u8>, Fehler> {
+#[inline(never)]
+fn lzw(d: &mut GifDaten, min: u32, max: usize, mut aus: impl FnMut(&[u8])) -> Result<(), Fehler> {
     if !(1..=11).contains(&min) {
         return Err(Fehler::Format);
     }
@@ -1387,16 +1573,14 @@ fn lzw(d: &[u8], min: u32, max: usize) -> Result<Vec<u8>, Fehler> {
         laenge[i as usize] = 1;
     }
     let (mut groesse, mut naechster, mut alt) = (min + 1, clear + 2, None::<u32>);
-    // Z21: nicht vorab nach dem Kopf reservieren (der kann lügen)
-    let mut out = Vec::with_capacity(max.min(d.len().saturating_mul(4)).min(1 << 20));
-    let (mut puffer, mut bits, mut pos) = (0u32, 0u32, 0usize);
+    let mut offen = max;
+    let (mut puffer, mut bits) = (0u32, 0u32);
     let mut tmp = Vec::new();
     loop {
         while bits < groesse {
-            let Some(&b) = d.get(pos) else { return Ok(out) };
+            let Some(b) = d.byte() else { return Ok(()) };
             puffer |= u32::from(b) << bits;
             bits += 8;
-            pos += 1;
         }
         let code = puffer & ((1 << groesse) - 1);
         puffer >>= groesse;
@@ -1408,7 +1592,7 @@ fn lzw(d: &[u8], min: u32, max: usize) -> Result<Vec<u8>, Fehler> {
             continue;
         }
         if code == ende {
-            return Ok(out);
+            return Ok(());
         }
         let ausgeben = |c: u32, tmp: &mut Vec<u8>| {
             tmp.clear();
@@ -1452,10 +1636,11 @@ fn lzw(d: &[u8], min: u32, max: usize) -> Result<Vec<u8>, Fehler> {
                 }
             }
         }
-        out.extend_from_slice(&tmp);
-        if out.len() >= max {
-            out.truncate(max);
-            return Ok(out);
+        tmp.truncate(offen);
+        aus(&tmp);
+        offen -= tmp.len();
+        if offen == 0 {
+            return Ok(());
         }
         alt = Some(code);
     }
@@ -1819,7 +2004,7 @@ impl Block<'_> {
     }
 }
 
-/// Ergebnis: Bild, Originalmasse, Faktor (1, 2, 4, 8).
+/// Ergebnis: Bild, Originalmasse, Faktor (1, 2, 4, 8, 16, 32).
 type JpegErgebnis = (Rgba, (u32, u32), u32);
 
 fn jpeg(d: &[u8]) -> Result<Rgba, Fehler> {
@@ -1829,7 +2014,7 @@ fn jpeg(d: &[u8]) -> Result<Rgba, Fehler> {
 }
 
 /// Wählt den Verkleinerungsfaktor: (Breite, Höhe, progressiv, Blöcke aller
-/// Komponenten) → 1, 2, 4, 8 und wie viele Bytes dann noch frei sind (für
+/// Komponenten) → 1, 2, 4, 8, 16, 32 und wie viele Bytes dann noch frei sind (für
 /// ein JPEG, das jede Farbe für sich speichert) oder None (zu gross).
 type TeilerWahl<'t> = &'t dyn Fn(u32, u32, bool, u64) -> Option<(u32, u64)>;
 
@@ -1846,12 +2031,20 @@ struct JpegAusgabe<'a> {
     o: u16,
     naechste: usize,
     zeile: Vec<u32>,
+    /// Über 1/8 hinaus: Mittel aus den Zeilen, seine Zeile und sein Faktor
+    m: Mittel,
+    klein: Vec<u32>,
+    grob: u32,
 }
 
 impl<'a> JpegAusgabe<'a> {
-    fn neu(komp: &[Komp], (w, h): (u32, u32), adobe: Option<u8>, o: u16, ziel: Option<Abnehmer<'a>>) -> JpegAusgabe<'a> {
-        let px = vec![0u32; if ziel.is_some() { 0 } else { (w * h) as usize }];
-        JpegAusgabe { u: Umrechnung::neu(komp, w, h, adobe), ziel, px, masse: (w, h), o, naechste: 0, zeile: vec![0; w as usize] }
+    fn neu(komp: &[Komp], (w, h): (u32, u32), f: u32, adobe: Option<u8>, o: u16, ziel: Option<Abnehmer<'a>>) -> JpegAusgabe<'a> {
+        let grob = f.div_ceil(8);
+        let (w, h) = (w.div_ceil(f.min(8)), h.div_ceil(f.min(8)));
+        let masse = (w.div_ceil(grob), h.div_ceil(grob));
+        let px = vec![0u32; if ziel.is_some() { 0 } else { (masse.0 * masse.1) as usize }];
+        let zeile = |b: u32| vec![0; b as usize];
+        JpegAusgabe { u: Umrechnung::neu(komp, w, h, adobe), ziel, px, masse, o, naechste: 0, zeile: zeile(w), m: Mittel::neu(w, h, grob, false), klein: zeile(masse.0), grob }
     }
 
     /// Alle Zeilen, deren Stützstellen da sind: Von jeder Komponente gibt es
@@ -1859,17 +2052,24 @@ impl<'a> JpegAusgabe<'a> {
     #[cfg_attr(target_os = "espidf", optimize(speed))]
     fn bis(&mut self, komp: &[Komp], reihen: u32, n: usize) {
         let (w, h) = (self.masse.0 as usize, self.masse.1 as usize);
-        while self.naechste < h && (0..komp.len()).all(|ki| self.u.braucht(ki, self.naechste) < (reihen * komp[ki].v) as usize * n) {
-            let y = self.naechste;
+        while self.naechste < self.m.h as usize && (0..komp.len()).all(|ki| self.u.braucht(ki, self.naechste) < (reihen * komp[ki].v) as usize * n) {
+            let mut y = self.naechste;
             self.naechste += 1;
             self.u.zeile(komp, y, &mut self.zeile);
+            let mut zeile = &self.zeile;
+            if self.grob > 1 {
+                if !self.m.zeile_in(&mut self.klein, y as u32, zeile) {
+                    continue;
+                }
+                (y, zeile) = (y / self.grob as usize, &self.klein);
+            }
             if let Some(ziel) = &mut self.ziel {
-                ziel(y as u32, &self.zeile);
+                ziel(y as u32, zeile);
             } else if self.o <= 1 {
-                self.px[y * w..][..w].copy_from_slice(&self.zeile);
+                self.px[y * w..][..w].copy_from_slice(zeile);
             } else {
                 let zw = if self.o >= 5 { h } else { w };
-                for (x, c) in self.zeile.iter().enumerate() {
+                for (x, c) in zeile.iter().enumerate() {
                     let (zx, zy) = gedreht(x, y, w, h, self.o);
                     self.px[zy * zw + zx] = *c;
                 }
@@ -1906,7 +2106,7 @@ pub fn jpeg_gerastert(d: &[u8], w: usize, ziel: &mut [u16]) -> Result<(), Fehler
 /// wächst nur mit dem verkleinerten Bild. `drehen`: EXIF-Ausrichtung
 /// anwenden (beim Umrechnen in RGB, ohne zweiten Puffer). Mit `ziel` gehen
 /// die Zeilen dorthin, und das Bild im Ergebnis ist leer.
-#[cfg_attr(target_os = "espidf", optimize(speed))]
+// (Was rechnet, sind eigene, schnelle Funktionen)
 fn jpeg_strom(s: &mut Strom, teiler: TeilerWahl, drehen: bool, mut ziel: Option<Abnehmer>) -> Result<JpegErgebnis, Fehler> {
     if s.byte() != Some(0xFF) || s.byte() != Some(0xD8) {
         return Err(Fehler::Format);
@@ -2019,10 +2219,10 @@ fn jpeg_strom(s: &mut Strom, teiler: TeilerWahl, drehen: bool, mut ziel: Option<
                 let (mx, my) = (u64::from(w.div_ceil(8 * hmax)), u64::from(h.div_ceil(8 * vmax)));
                 alle_bloecke = komp.iter().map(|k| mx * u64::from(k.h) * my * u64::from(k.v)).sum();
                 (f, frei) = teiler(w, h, progressiv, alle_bloecke).ok_or(Fehler::ZuGross)?;
-                if !matches!(f, 1 | 2 | 4 | 8) {
+                if !matches!(f, 1 | 2 | 4 | 8 | 16 | 32) {
                     return Err(Fehler::NichtUnterstuetzt);
                 }
-                n = 8 / f as usize;
+                n = 8 / f.min(8) as usize;
             }
             0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return Err(Fehler::NichtUnterstuetzt),
             0xC4 => {
@@ -2084,7 +2284,7 @@ fn jpeg_strom(s: &mut Strom, teiler: TeilerWahl, drehen: bool, mut ziel: Option<
                         for k in komp.iter_mut() {
                             k.bw_voll = (mx * k.h) as usize;
                             let reihen = (my * k.v) as usize;
-                            k.masken = vec![0u64; k.bw_voll * reihen];
+                            k.masken = vec![0u64; if n > 1 { k.bw_voll * reihen } else { 0 }];
                             k.werte = (0..reihen).map(|_| vec![0i16; k.bw_voll * n * n]).collect();
                         }
                         koeff_bereit = true;
@@ -2093,6 +2293,12 @@ fn jpeg_strom(s: &mut Strom, teiler: TeilerWahl, drehen: bool, mut ziel: Option<
                         k.pred = 0;
                     }
                     let mut b = JBits::neu(s);
+                    // Um 1/8 verkleinert zählt nur der erste Koeffizient
+                    if n == 1 && ss > 0 {
+                        b.zum_marker();
+                        continue;
+                    }
+                    let mut ohne = 0;
                     let mut eobrun = 0u32;
                     let scan = ScanProg { ss, se, ah, al };
                     if im_scan.len() == 1 {
@@ -2111,7 +2317,7 @@ fn jpeg_strom(s: &mut Strom, teiler: TeilerWahl, drehen: bool, mut ziel: Option<
                                 }
                                 zaehler += 1;
                                 let k = &mut komp[ki];
-                                let mut blk = Block { maske: &mut k.masken[by * k.bw_voll + bx], werte: &mut k.werte[by][bx * n * n..(bx + 1) * n * n], n };
+                                let mut blk = Block { maske: k.masken.get_mut(by * k.bw_voll + bx).unwrap_or(&mut ohne), werte: &mut k.werte[by][bx * n * n..(bx + 1) * n * n], n };
                                 prog_block(&mut b, &mut blk, &scan, &dc[k.dc], &ac[k.ac], &mut k.pred, &mut eobrun)?;
                             }
                         }
@@ -2132,7 +2338,7 @@ fn jpeg_strom(s: &mut Strom, teiler: TeilerWahl, drehen: bool, mut ziel: Option<
                                     for by in 0..k.v {
                                         for bx in 0..k.h {
                                             let (x, y) = ((mx_i * k.h + bx) as usize, (my_i * k.v + by) as usize);
-                                            let mut blk = Block { maske: &mut k.masken[y * k.bw_voll + x], werte: &mut k.werte[y][x * n * n..(x + 1) * n * n], n };
+                                            let mut blk = Block { maske: k.masken.get_mut(y * k.bw_voll + x).unwrap_or(&mut ohne), werte: &mut k.werte[y][x * n * n..(x + 1) * n * n], n };
                                             prog_block(&mut b, &mut blk, &scan, &dc[k.dc], &ac[0], &mut k.pred, &mut eobrun)?;
                                         }
                                     }
@@ -2152,7 +2358,7 @@ fn jpeg_strom(s: &mut Strom, teiler: TeilerWahl, drehen: bool, mut ziel: Option<
                 let ring = im_scan.len() == komp.len() && im_scan.len() > 1;
                 if !ebenen_bereit {
                     while !ring && alle_bloecke * (n * n) as u64 > frei {
-                        if f == 8 {
+                        if f >= 8 {
                             return Err(Fehler::ZuGross);
                         }
                         (f, n) = (f * 2, n / 2);
@@ -2189,7 +2395,7 @@ fn jpeg_strom(s: &mut Strom, teiler: TeilerWahl, drehen: bool, mut ziel: Option<
                         }
                     }
                 } else {
-                    let mut aus = ring.then(|| JpegAusgabe::neu(&komp, (w.div_ceil(f), h.div_ceil(f)), adobe, if drehen { ausrichtung } else { 1 }, ziel.take()));
+                    let mut aus = ring.then(|| JpegAusgabe::neu(&komp, (w, h), f, adobe, if drehen { ausrichtung } else { 1 }, ziel.take()));
                     for my_i in 0..my {
                         for mx_i in 0..mx {
                             if restart > 0 && zaehler > 0 && zaehler % restart == 0 {
@@ -2235,7 +2441,7 @@ fn jpeg_strom(s: &mut Strom, teiler: TeilerWahl, drehen: bool, mut ziel: Option<
     }
     let vmax = komp.iter().map(|k| k.v).max().unwrap_or(1);
     let my = h.div_ceil(8 * vmax);
-    let mut aus = JpegAusgabe::neu(&komp, (w.div_ceil(f), h.div_ceil(f)), adobe, if drehen { ausrichtung } else { 1 }, ziel.take());
+    let mut aus = JpegAusgabe::neu(&komp, (w, h), f, adobe, if drehen { ausrichtung } else { 1 }, ziel.take());
     if !progressiv {
         // (Z21: fehlen weitere Scans, zeigen, was da ist)
         aus.bis(&komp, my, n);
@@ -2247,29 +2453,36 @@ fn jpeg_strom(s: &mut Strom, teiler: TeilerWahl, drehen: bool, mut ziel: Option<
         k.breite = k.bw_voll * n;
         k.ebene = vec![0; k.breite * 2 * k.v as usize * n];
     }
-    let mut deq = [0i32; 64];
-    let mut blk = [0u8; 64];
     for my_i in 0..my {
         for k in komp.iter_mut() {
             for by in 0..k.v {
                 let werte = core::mem::take(&mut k.werte[(my_i * k.v + by) as usize]);
-                let y0 = (my_i % 2 * k.v + by) as usize * n;
-                for (bx, w) in werte.chunks_exact(n * n).enumerate() {
-                    for (r, w) in w.chunks_exact(n).enumerate() {
-                        for (c, &w) in w.iter().enumerate() {
-                            deq[r * 8 + c] = i32::from(w).wrapping_mul(q[k.q][r * 8 + c]);
-                        }
-                    }
-                    idct_n(&deq, n, &mut blk);
-                    for (yy, z) in blk.chunks_exact(n).take(n).enumerate() {
-                        k.ebene[(y0 + yy) * k.breite + bx * n..][..n].copy_from_slice(z);
-                    }
-                }
+                prog_reihe(k, &werte, &q[k.q], (my_i % 2 * k.v + by) as usize * n, n);
             }
         }
         aus.bis(&komp, my_i + 1, n);
     }
     Ok((aus.fertig(), (w, h), f))
+}
+
+/// Eine Blockreihe eines progressiven JPEG: dequantisieren, IDCT, in die
+/// Ebene ab Zeile `y0`.
+#[cfg_attr(target_os = "espidf", optimize(speed))]
+#[inline(never)]
+fn prog_reihe(k: &mut Komp, werte: &[i16], q: &[i32; 64], y0: usize, n: usize) {
+    let mut deq = [0i32; 64];
+    let mut blk = [0u8; 64];
+    for (bx, w) in werte.chunks_exact(n * n).enumerate() {
+        for (r, w) in w.chunks_exact(n).enumerate() {
+            for (c, &w) in w.iter().enumerate() {
+                deq[r * 8 + c] = i32::from(w).wrapping_mul(q[r * 8 + c]);
+            }
+        }
+        idct_n(&deq, n, &mut blk);
+        for (yy, z) in blk.chunks_exact(n).take(n).enumerate() {
+            k.ebene[(y0 + yy) * k.breite + bx * n..][..n].copy_from_slice(z);
+        }
+    }
 }
 
 /// Parameter eines progressiven Scans (Spektralauswahl Ss..Se,

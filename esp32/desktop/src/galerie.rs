@@ -36,10 +36,17 @@ pub const K_BILD: u32 = 100;
 fn punkte() -> usize {
     (kern::mass::punkte(KB) * kern::mass::punkte(KH)) as usize
 }
-/// So viele Vorschaubilder bleiben im Speicher (je 28 KB), und so viele,
-/// während ein Bild offen ist.
+/// So viele Vorschaubilder bleiben höchstens im Speicher (am Waveshare je
+/// 112 KB), und so viele, während ein Bild offen ist oder ein anderes Programm
+/// vorn liegt.
 const HALTEN: usize = 48;
 const HALTEN_KNAPP: usize = 16;
+/// Mehr als die wenigen nur, wenn daneben so viel frei bleibt (Datei und
+/// ausgepacktes Bild).
+const DANEBEN: usize = 3 << 20;
+/// So lange (1/100 s) liegt ein anderes Programm vorn, ehe die Galerie Platz
+/// hergibt.
+const HINTEN: u32 = 50;
 /// So viel bleibt dem Programm beim Laden frei.
 const RESERVE: u64 = 1536 * 1024;
 
@@ -63,8 +70,15 @@ struct Speicher {
 
 impl Speicher {
     /// So viele Plätze wie möglich, höchstens `n`; die Bilder bleiben.
+    /// (Fragt vorher: Scheitert eine grosse Belegung, endet das Programm.)
     fn wachsen(&mut self, n: usize) {
-        let mehr = n.saturating_sub(self.wem.len());
+        let (da, frei) = (self.wem.len(), sys::programm_speicher_frei().unwrap_or(usize::MAX));
+        let bytes = |m: usize| 2 * m * punkte();
+        let geht = |&m: &usize| {
+            let daneben = if da + m > HALTEN_KNAPP { DANEBEN } else { RESERVE as usize };
+            bytes(m) + daneben <= frei && sys::programm_passt_am_stueck(bytes(da + m))
+        };
+        let mehr = (1..=n.saturating_sub(da)).rev().find(geht).unwrap_or(0);
         let n = punkte();
         if mehr > 0 && self.px.try_reserve_exact(mehr * n).is_ok() {
             self.px.resize((self.wem.len() + mehr) * n, 0);
@@ -122,6 +136,11 @@ pub struct Galerie {
     pfade: Option<Arc<Vec<String>>>,
     klein: Vec<Klein>,
     speicher: Speicher,
+    /// Bilder, die zu sehen sind oder gleich kommen: Ihre Vorschau weicht
+    /// keiner anderen
+    nah: std::ops::Range<usize>,
+    /// seit wann (1/100 s) ein anderes Programm vorn liegt
+    hinten: Option<u32>,
     /// (Oberkante, Streifen)
     inhalt: Vec<(i32, Streifen)>,
     hoehe: i32,
@@ -170,9 +189,8 @@ fn suchen() -> Gefunden {
 
 impl Galerie {
     pub fn neu() -> Galerie {
-        let mut speicher = Speicher { px: Vec::new(), wem: Vec::new() };
-        speicher.wachsen(HALTEN);
-        let mut g = Galerie { pfade: None, klein: Vec::new(), speicher, inhalt: Vec::new(), hoehe: 0, lauf: Bildlauf::default(), g: Arc::default(), frisch: Default::default() };
+        let speicher = Speicher { px: Vec::new(), wem: Vec::new() };
+        let mut g = Galerie { pfade: None, klein: Vec::new(), speicher, nah: 0..0, hinten: None, inhalt: Vec::new(), hoehe: 0, lauf: Bildlauf::default(), g: Arc::default(), frisch: Default::default() };
         g.frisch.gelesen();
         let gem = g.g.clone();
         if sys::faden(96, Box::new(move || lader(&gem))) < 0 {
@@ -231,7 +249,34 @@ impl Galerie {
             }
         }
         self.lauf.setzen(self.lauf.oben, self.hoehe, Self::sicht().3);
+        self.platz_holen();
         true
+    }
+
+    /// Platz für die Vorschau aller Bilder, höchstens [`HALTEN`]. (Waveshare
+    /// 30.12.: Er war immer für 48 da, 5,5 MB für vier Bilder; daneben endete
+    /// jedes weitere Programm mit „Speicher voll“.)
+    fn platz_holen(&mut self) {
+        let n = if self.hinten.is_some() { HALTEN_KNAPP } else { HALTEN };
+        self.speicher.wachsen(self.klein.len().min(n));
+    }
+
+    /// Liegt ein anderes Programm länger vorn, bekommt es den Platz der
+    /// Bilder, die nicht zu sehen sind; danach kommen sie wieder.
+    fn platz_teilen(&mut self) {
+        if sys::vorn() {
+            if self.hinten.take().is_some() {
+                self.platz_holen();
+                self.wuenschen();
+            }
+            return;
+        }
+        let jetzt = kern::zeit::hundertstel();
+        let seit = *self.hinten.get_or_insert(jetzt);
+        if self.speicher.wem.len() > HALTEN_KNAPP && jetzt.wrapping_sub(seit) >= HINTEN {
+            self.schrumpfen();
+            self.wuenschen();
+        }
     }
 
     /// Bereich der Kacheln im Arbeitsbereich.
@@ -337,14 +382,23 @@ impl Galerie {
     fn wuenschen(&mut self) {
         let (oben, unten) = self.fenster();
         let mut w: Vec<usize> = Vec::new();
+        // (nie mehr, als Platz haben: Sonst verdrängten sie sich im Kreis)
+        let mut plaetze = self.speicher.wem.len();
+        let mut nah: Option<std::ops::Range<usize>> = None;
         for (y, s) in &self.inhalt {
             if let Streifen::Reihe(r) = s
                 && y + KH > oben
                 && *y < unten + 4 * (KH + L)
             {
+                if plaetze < r.len() {
+                    break;
+                }
+                plaetze -= r.len();
+                nah = Some(nah.map_or(r.start, |n| n.start)..r.end);
                 w.extend(r.clone().filter(|&i| self.klein[i] == Klein::Offen));
             }
         }
+        self.nah = nah.unwrap_or(0..0);
         sperre(&self.g).wunsch = w;
     }
 
@@ -380,13 +434,18 @@ impl Galerie {
     }
 
     /// Vorschau von Bild `i` ablegen: auf einen freien Platz, sonst dort, wo
-    /// das Bild liegt, das am weitesten von `mitte` weg ist.
+    /// das Bild liegt, das am weitesten von `mitte` weg ist, zuerst eines, das
+    /// nicht `nah` ist.
     fn ablegen(&mut self, i: usize, p: &[u16], mitte: usize) -> Klein {
         if let da @ Klein::Da(_) = self.klein[i] {
             return da;
         }
-        let weg = |w: &Option<usize>| w.map_or(usize::MAX, |w| w.abs_diff(mitte));
+        let weg = |w: &Option<usize>| w.map_or(usize::MAX, |w| w.abs_diff(mitte) + if self.nah.contains(&w) { 0 } else { usize::MAX / 2 });
         let Some(platz) = (0..self.speicher.wem.len()).max_by_key(|&k| weg(&self.speicher.wem[k])) else { return Klein::Ohne };
+        if !self.nah.contains(&i) && self.speicher.wem[platz].is_some_and(|w| self.nah.contains(&w)) {
+            // (kam an, als schon weitergerollt war)
+            return Klein::Offen;
+        }
         if let Some(alt) = self.speicher.wem[platz].replace(i) {
             self.klein[alt] = Klein::Offen;
         }
@@ -408,6 +467,11 @@ impl Galerie {
             sys::warten(1);
         }
         self.abholen();
+        self.schrumpfen();
+    }
+
+    /// Nur die Vorschau um das Sichtbare behalten ([`HALTEN_KNAPP`]).
+    fn schrumpfen(&mut self) {
         let sicht = self.zu_sehen();
         let mitte = sicht.get(sicht.len() / 2).copied().unwrap_or(0);
         let mut behalten: Vec<usize> = self.speicher.wem.iter().flatten().copied().collect();
@@ -460,7 +524,8 @@ impl Galerie {
     /// Bis ein Bild gewählt ist (`Err`: eine andere Datei) oder das Fenster
     /// zugeht (`None`).
     pub fn waehlen(&mut self) -> Option<Result<usize, String>> {
-        self.speicher.wachsen(HALTEN);
+        self.hinten = None;
+        self.platz_holen();
         sperre(&self.g).pause = false;
         sys::maske(0x27);
         sys::fenster_voraus(&Self::leeres_fenster);
@@ -473,7 +538,11 @@ impl Galerie {
         }
         self.zeichnen();
         loop {
-            match sys::warte_ereignis_max(if self.laedt() { 4 } else { 100 }) {
+            // (gleich gibt sie Platz her: nicht erst nach einer Sekunde)
+            let bald = self.hinten.is_some() && self.speicher.wem.len() > HALTEN_KNAPP;
+            let e = sys::warte_ereignis_max(if self.laedt() { 4 } else if bald { 10 } else { 100 });
+            self.platz_teilen();
+            match e {
                 1 => self.zeichnen(),
                 2 => {
                     let c = sys::taste();
@@ -533,7 +602,7 @@ impl Galerie {
                 // (das Bild auszupacken braucht Platz)
                 self.ruhen();
                 let r = crate::shell::hintergrund_waehlen(&pfad, &mut || {});
-                self.speicher.wachsen(HALTEN);
+                self.platz_holen();
                 sperre(&self.g).pause = false;
                 match r {
                     Ok(()) => return crate::notify::erledigt(t("Wallpaper changed", "Hintergrund geändert"), "einstellungen style"),

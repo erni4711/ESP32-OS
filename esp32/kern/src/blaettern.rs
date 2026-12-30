@@ -959,7 +959,12 @@ impl Blaetterer {
 
     /// Ist von der Seite `k` gerade etwas zu sehen?
     fn sichtbar(&self, k: i32) -> bool {
-        (k * self.weite - self.d).abs() < self.b
+        self.zu_sehen(k) > 0
+    }
+
+    /// So viele Spalten von ihr.
+    fn zu_sehen(&self, k: i32) -> i32 {
+        self.b - (k * self.weite - self.d).abs()
     }
 
     /// Gibt es die Seite `k`, soweit bekannt?
@@ -994,6 +999,28 @@ impl Blaetterer {
 
     fn bereich(&self) -> Clip {
         self.m.clip_logisch(self.auf_schirm())
+    }
+
+    /// Wo das alte Bild des Fensters stand, wenn es geht, obwohl die Seiten
+    /// schon richtig zu sehen sind: an ihren runden Ecken, im Titel (federte es
+    /// zurück, zeichnete ihn das Programm noch einmal) und in den Ecken des
+    /// Fensters (siehe `blatt_ruhig`).
+    #[cfg_attr(target_os = "espidf", optimize(size))]
+    fn saum(&self) -> Vec<Clip> {
+        let r = self.bereich();
+        let (oben, unten) = self.rund.ganze(self.h);
+        let y = |v: i32| self.m.logisch(v + self.auf_schirm().y0);
+        let (k, e) = self.ohne_rahmen();
+        let k = k.verschoben(self.lage.fenster.0, self.lage.fenster.1);
+        let mut aus = Vec::new();
+        if oben > 0 || unten < self.h {
+            aus.extend([Clip { y1: y(oben) + 1, ..r }, Clip { y0: y(unten), ..r }]);
+        }
+        aus.extend(self.kopf_bereich());
+        for (x0, x1) in [(k.x0, k.x0 + e), (k.x1 - e, k.x1)] {
+            aus.extend([Clip { x0, x1, y1: k.y0 + e, ..k }, Clip { x0, x1, y0: k.y1 - e, ..k }]);
+        }
+        aus
     }
 
     /// Das Fenster ohne seinen Rahmen (logisch), und wie weit die runden Ecken
@@ -1105,13 +1132,20 @@ impl Blaetterer {
 
     /// Steht im Rechteck `v` der Sicht mehr als Grund, wenn sie um `d`
     /// gewandert und die neue Seite so weit (`anteil`) erschienen ist?
-    fn etwas(&self, v: Clip, (d, anteil): (i32, i32), (alt, neu): (Option<&Inhalt>, Option<&Inhalt>)) -> bool {
-        let links = d.div_euclid(self.weite);
-        [links, links + 1].into_iter().any(|k| {
+    fn etwas(&self, v: Clip, lage: (i32, i32), seiten: (Option<&Inhalt>, Option<&Inhalt>)) -> bool {
+        self.baender(v, lage, seiten) != 0
+    }
+
+    /// Dasselbe für jedes Band zu [`REIHEN`] Reihen: Bit 0 ist das, in dem `v`
+    /// beginnt.
+    fn baender(&self, v: Clip, (d, anteil): (i32, i32), (alt, neu): (Option<&Inhalt>, Option<&Inhalt>)) -> u32 {
+        let (erstes, links) = (v.y0 / REIHEN, d.div_euclid(self.weite));
+        let mut aus = 0;
+        for k in [links, links + 1] {
             let ab = k * self.weite - d;
             let t = Clip { x0: v.x0.max(ab), x1: v.x1.min(ab + self.b), ..v };
             if t.leer() {
-                return false;
+                continue;
             }
             let t = t.verschoben(-ab, 0);
             let (inhalt, da) = match (alt, neu) {
@@ -1119,8 +1153,19 @@ impl Blaetterer {
                 (_, Some(i)) if k == self.neu && self.neu_da => (Some(i), anteil),
                 _ => (None, 0),
             };
-            inhalt.is_some_and(|i| !i.leer(t)) || da < 32 && self.erlaubt(k) && self.leer.is_some_and(|(wo, _)| !wo.schnitt(t).leer())
-        })
+            if let Some(i) = inhalt {
+                let spalten = felder(t.x0, t.x1);
+                let grob = &i.grob[erstes as usize..=((t.y1 - 1) / REIHEN) as usize];
+                aus |= grob.iter().enumerate().fold(0, |a, (b, g)| a | u32::from(g & spalten != 0) << b);
+            }
+            if let Some((wo, _)) = self.leer.filter(|_| da < 32 && self.erlaubt(k)) {
+                let r = wo.schnitt(t);
+                if !r.leer() {
+                    aus |= maske(r.y0 / REIHEN - erstes, (r.y1 - 1) / REIHEN - erstes + 1);
+                }
+            }
+        }
+        aus
     }
 
     /// Für [`Welt::schneiden`]: Wo endet, was bei `x` (logisch, Bildschirm) in
@@ -1494,27 +1539,17 @@ impl Welt {
                 for kx in c.x0.div_euclid(kw)..=(c.x1 - 1).div_euclid(kw) {
                     let k = Clip { x0: kx * kw, y0: ky * kh, x1: (kx + 1) * kw, y1: (ky + 1) * kh }.schnitt(c);
                     let v = b.m.clip(k).schnitt(s).verschoben(-s.x0, -s.y0);
-                    let etwas = |v: Clip| b.etwas(v, vorher, da) || b.etwas(v, jetzt, da);
-                    if v.leer() || !etwas(v) {
+                    if v.leer() {
                         continue;
                     }
                     // Nur so hoch, wie dort etwas steht (zwischen den Zeilen
                     // eines Kalenders ist viel Platz)
-                    let mut lauf = Clip { y1: v.y0, ..v };
-                    while lauf.y1 < v.y1 {
-                        let band = Clip { y0: lauf.y1, y1: (lauf.y1 / REIHEN + 1) * REIHEN, ..v }.schnitt(v);
-                        if etwas(band) {
-                            lauf.y1 = band.y1;
-                            continue;
-                        }
-                        if lauf.y0 < lauf.y1 {
-                            dazu(Clip { x0: k.x0, x1: k.x1, ..b.m.clip_logisch(lauf.verschoben(s.x0, s.y0)) }.schnitt(k));
-                        }
-                        (lauf.y0, lauf.y1) = (band.y1, band.y1);
-                    }
-                    if lauf.y0 < lauf.y1 {
+                    let baender = b.baender(v, vorher, da) | b.baender(v, jetzt, da);
+                    folgen(&[baender], &mut |von, n| {
+                        let y = |band: usize| (v.y0 / REIHEN + band as i32) * REIHEN;
+                        let lauf = Clip { y0: y(von).max(v.y0), y1: y(von + n).min(v.y1), ..v };
                         dazu(Clip { x0: k.x0, x1: k.x1, ..b.m.clip_logisch(lauf.verschoben(s.x0, s.y0)) }.schnitt(k));
-                    }
+                    });
                 }
             }
         } else {
@@ -1778,6 +1813,9 @@ impl Welt {
         if (ab - b.ist).abs() > weit {
             b.ist = ab - (ab - b.ist).signum() * weit;
         }
+        // (die Seite, die da steht, rückt gleich im nächsten Bild; bis das
+        // Programm die neue zeichnet, vergehen am Waveshare 4 ms)
+        self.geaendert();
         fenster::wecken();
         true
     }
@@ -1799,7 +1837,12 @@ impl Welt {
             // aus dem Finger ist etwas anderes geworden (Zoom)
             b.los(0.0);
         }
-        let dt = t.saturating_sub(core::mem::replace(&mut b.t, t)).min(50);
+        // (K362: Hat das Programm selbst geblättert, ist die Seite schon im
+        // ersten Bild einen Bildabstand weit; sonst zeigte es noch nichts)
+        let dt = match core::mem::replace(&mut b.t, t) {
+            u64::MAX => 16,
+            zuletzt => t.saturating_sub(zuletzt).min(50),
+        };
         let vorher = (b.d, b.neu_anteil, b.kopf_anteil);
         b.weiter(dt as f32);
         let zusammen = alt_da && b.neu_da;
@@ -1881,24 +1924,9 @@ impl Welt {
             let r = self.fenster_rechteck(b.slot);
             return self.markiere(r);
         }
-        // Zu sehen sind die Seiten schon so; nur an den runden Ecken und im
-        // Titel (federte es zurück, zeichnete ihn das Programm noch einmal)
-        // stand noch das alte Bild
+        // Zu sehen sind die Seiten schon so
         if alt_da {
-            let r = b.bereich();
-            let (oben, unten) = b.rund.ganze(b.h);
-            let y = |v: i32| b.m.logisch(v + b.auf_schirm().y0);
-            [Clip { y1: y(oben) + 1, ..r }, Clip { y0: y(unten), ..r }].into_iter().filter(|_| oben > 0 || unten < b.h).for_each(|c| self.markiere(c));
-            if let Some(k) = b.kopf_bereich() {
-                self.markiere(k);
-            }
-            // (und in den Ecken des Fensters, siehe `blatt_ruhig`)
-            let (k, e) = b.ohne_rahmen();
-            let k = k.verschoben(b.lage.fenster.0, b.lage.fenster.1);
-            for (x0, x1) in [(k.x0, k.x0 + e), (k.x1 - e, k.x1)] {
-                self.markiere(Clip { x0, x1, y1: k.y0 + e, ..k });
-                self.markiere(Clip { x0, x1, y0: k.y1 - e, ..k });
-            }
+            b.saum().into_iter().for_each(|c| self.markiere(c));
         }
     }
 
@@ -1918,9 +1946,17 @@ impl Welt {
             self.blatt_ende(false);
             return None;
         }
+        // (geht es gleich weiter, ist die vorige nun die alte. Zu sehen ist sie
+        // schon: Ging dafür das ganze Fenster über, brauchten am Waveshare drei
+        // Bilder nacheinander 20 statt 13 ms, K363)
+        let saum = (behalten && alt_da && !b.veraltet).then(|| b.saum());
         if behalten {
+            // (stand zuletzt nur diese Seite da, gilt noch, was gezeigt ist: Im
+            // ersten Bild ging sonst die ganze Sicht über, am Waveshare 14,5 ms,
+            // und der Monat kam nach drei statt zwei Bildern)
+            let nur_sie = b.alt == b.neu && !b.veraltet;
             (b.alt, b.inhalt) = (b.neu, inhalt);
-            b.kopf_anteil = 0;
+            (b.kopf_anteil, b.gezeigt) = (0, b.gezeigt.filter(|_| nur_sie));
         }
         // (zeichnet es nur dieselbe Seite neu, steht sie weiter da)
         if behalten || seite != b.neu {
@@ -1930,7 +1966,10 @@ impl Welt {
             (b.neu_da, b.neu_anteil, b.kopf, b.veraltet) = (false, 0, None, false);
         }
         b.neu = seite;
-        if behalten && alt_da {
+        if let Some(saum) = saum {
+            self.abgaenge.retain(|a| a.ueber != Some(s));
+            saum.into_iter().for_each(|c| self.markiere(c));
+        } else if behalten && alt_da {
             self.abgaenge_weg(s);
         }
         Some(behalten)
@@ -1973,9 +2012,13 @@ impl Welt {
             *ziel = b.grenzen.0.map_or(*ziel, |g| g.max(*ziel));
             *ziel = b.grenzen.1.map_or(*ziel, |g| g.min(*ziel));
         }
-        // (war sie schon länger zu sehen, erscheint sie weich)
-        if !b.sichtbar(b.neu) {
+        // (war sie schon länger zu sehen, erscheint sie weich. Ein schmaler
+        // Streifen, der eben erst kam, nicht: Das sähe niemand, kostete am
+        // Waveshare aber fünf Bilder lang 20 statt 13 ms, K363)
+        if b.zu_sehen(b.neu) <= b.b / 8 {
             b.neu_anteil = 32;
+        }
+        if !b.sichtbar(b.neu) {
             b.leer = bogen.and_then(Bogen::leer).filter(|_| b.weite > b.b);
         }
         // (stand sie dort schon, oder steht nun fest, dass keine mehr kommt?)
@@ -1990,9 +2033,7 @@ impl Welt {
 
     pub(crate) fn blatt_kopf(&mut self, s: usize, kopf: Option<Clip>) {
         if let Some(b) = self.blaetterer.as_mut().filter(|b| b.slot == s) {
-            // (in den Ecken ist nicht verglichen: Sie gehen mit ihren Reihen)
-            let (k, e) = b.ohne_rahmen();
-            b.kopf = kopf.map(|c| if c.y0 < k.y0 + e || c.y1 > k.y1 - e { Clip { x0: k.x0, x1: k.x1, ..c } } else { c });
+            b.kopf = kopf.map(|c| mit_ecken(c, b.ohne_rahmen()));
         }
     }
 
@@ -2042,9 +2083,33 @@ impl Welt {
     }
 }
 
+/// Was sich neben der Seite geändert hat (`c`), samt den runden Ecken `e` des
+/// Fensters `k`: Dort ist nicht verglichen, sie gehen mit ihren Reihen, aber
+/// nur auf ihrer Seite. (Steht der Monat oben links, ging im Kalender sonst das
+/// ganze Fenster mit, am Waveshare drei Bilder lang 20 statt 13 ms, K363.)
+fn mit_ecken(c: Clip, (k, e): (Clip, i32)) -> Clip {
+    let mitte = (k.x0 + k.x1) / 2;
+    match c.y0 < k.y0 + e || c.y1 > k.y1 - e {
+        true => Clip { x0: if c.x0 < mitte { k.x0 } else { c.x0 }, x1: if c.x1 > mitte { k.x1 } else { c.x1 }, ..c },
+        false => c,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ecken_gehen_nur_auf_ihrer_seite_mit() {
+        let c = |x0, y0, x1, y1| Clip { x0, y0, x1, y1 };
+        let k = (c(4, 24, 636, 356), 12);
+        // Monat oben links und die Wochen darunter
+        assert_eq!(mit_ecken(c(15, 30, 140, 300), k), c(4, 30, 140, 300));
+        // rechts, über beide Seiten, und weg von den Ecken
+        assert_eq!(mit_ecken(c(500, 100, 600, 350), k), c(500, 100, 636, 350));
+        assert_eq!(mit_ecken(c(100, 30, 600, 50), k), c(4, 30, 636, 50));
+        assert_eq!(mit_ecken(c(15, 60, 140, 300), k), c(15, 60, 140, 300));
+    }
     use std::time::{Duration, Instant};
 
     /// Liest jemand lange aus einem Fensterbild, zeigt es die Ausgabe trotzdem

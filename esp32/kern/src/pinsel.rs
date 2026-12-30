@@ -17,7 +17,6 @@ use crate::fenster::{self, Bild, Knopf, Welt};
 use crate::grafik::{Clip, Farbwelt, LEER, Puffer, Zeichner};
 use crate::rollflaeche::Arbeit;
 use core::cell::Cell;
-use std::sync::MutexGuard;
 
 /// Länger sammelt ein Pinsel nicht: Ein langsames Programm soll zeigen, wie
 /// weit es ist ([`fenster::NEUZEICHNEN_HALTEN_NS`]).
@@ -75,7 +74,7 @@ pub(crate) fn grund_steht((x, y, w, h): (i32, i32, i32, i32)) -> bool {
 /// gemalt, jeden so oft, wie er drankam.
 pub static GEMALT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-type Weltsperre = MutexGuard<'static, Option<Welt>>;
+use crate::fenster::Weltsperre;
 
 /// Die Welt sperren, wenn das Fensterbild des Fadens `tid` frei ist. Hält es
 /// jemand (beim Ablegen am Waveshare 23 ms), wird ohne die Welt gewartet:

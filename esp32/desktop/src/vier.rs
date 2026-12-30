@@ -524,6 +524,7 @@ fn auspacken(d: &[u8]) -> Option<(Spiel, [u32; 3])> {
 }
 
 /// Programm „vier“.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn programm() {
     let (mut stand, da) = Stand::laden("vier");
     // zaehler: Spiele, du, Computer

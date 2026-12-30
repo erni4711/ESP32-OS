@@ -382,7 +382,8 @@ impl Spiel for Wuerfelwelt {
             self.setzen(t);
         }
         // Höchstens zwei Abschnitte je Bild (gleichmässiger Takt beim Bauen).
-        self.netze_bauen(2);
+        // (einer je Bild: zwei brauchten am Waveshare bis zu 19 ms, K366)
+        self.netze_bauen(1);
         // Teilchen.
         for p in &mut self.partikel {
             p.vel.y -= 18.0 * dt;

@@ -573,6 +573,8 @@ pub struct Langsam {
     /// ab Beginn des Ablaufs, µs
     pub nach: u32,
     pub arbeit: u32,
+    /// Berührungen und Ereignisse an die Programme, davor
+    pub eingabe: u32,
     pub flaeche: u32,
     pub zeiten: Zeiten,
 }
@@ -583,10 +585,11 @@ impl core::fmt::Display for Langsam {
         let [schatten, rand, kopieren, holen, drehen, bringen, mischen, rollen, bild, kern, auspacken] = z.anteile.map(|a| ms(a / 360));
         write!(
             f,
-            "nach {:.0} ms: {:.1} ms (Bild {:.1}), {} Punkte in {} Stücken, Planen {:.1}, Vorlauf {:.1} (Cache {:.1}), Zeichnen {:.1}/{:.1}, Ausgeben {:.1}/{:.1}, beide: Schatten {schatten:.1}, Rand {rand:.1}, Kopieren {kopieren:.1}, Auspacken {auspacken:.1}, Mischen {mischen:.1}, Rollen {rollen:.1}, Holen {holen:.1}, Drehen {drehen:.1}, Bringen {bringen:.1}, Fensterbild {bild:.1}, anderer Kern {kern:.1}{}",
+            "nach {:.0} ms: {:.1} ms (Bild {:.1}, Eingabe {:.1}), {} Punkte in {} Stücken, Planen {:.1}, Vorlauf {:.1} (Cache {:.1}), Zeichnen {:.1}/{:.1}, Ausgeben {:.1}/{:.1}, beide: Schatten {schatten:.1}, Rand {rand:.1}, Kopieren {kopieren:.1}, Auspacken {auspacken:.1}, Mischen {mischen:.1}, Rollen {rollen:.1}, Holen {holen:.1}, Drehen {drehen:.1}, Bringen {bringen:.1}, Fensterbild {bild:.1}, anderer Kern {kern:.1}{}",
             ms(self.nach),
             ms(self.arbeit),
             ms(z.gesamt),
+            ms(self.eingabe),
             self.flaeche,
             z.stuecke,
             ms(z.planen),
@@ -619,6 +622,7 @@ impl Kacheln {
             log::error!("Kacheln: 2D-DMA {e}");
             return None;
         }
+        let _ = kern::fenster::WECKEN.set(crate::display::wecken);
         // (ein Bild reicht hier so weit wie sein Rechteck)
         let _ = kern::kopierer::HARDWARE.set(|b| {
             let [qx, qy, zx, zy, w, h] = [b.von.0, b.von.1, b.nach.0, b.nach.1, b.masse.0, b.masse.1].map(|n| n as i32);

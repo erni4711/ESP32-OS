@@ -91,6 +91,17 @@ unsafe extern "C" fn on_refresh_done(
     geweckt != 0
 }
 
+/// Wer auf den Bildwechsel wartet, soll gleich nachsehen (siehe
+/// [`Display::bildwechsel_abwarten_oder`]).
+pub fn wecken() {
+    let t = WARTET.swap(core::ptr::null_mut(), Ordering::AcqRel);
+    if !t.is_null() {
+        // SAFETY: gültiger Task-Handle; steht nur da, solange die Task wartet
+        // oder gleich danach noch einmal nachsieht, und sie endet nie.
+        unsafe { sys::xTaskGenericNotify(t, 0, 0, sys::eNotifyAction_eIncrement, core::ptr::null_mut()) };
+    }
+}
+
 /// Wartet, bis `fertig()` gilt – geweckt vom Bildwechsel-Interrupt.
 fn warte_auf_bildwechsel(mut fertig: impl FnMut() -> bool) {
     while !fertig() {
@@ -413,6 +424,13 @@ impl Display {
     }
 
     pub fn new(fill: u16) -> Result<Self, EspError> {
+        Self::mit_takt(fill, false)
+    }
+
+    /// `spiel`: der Pixeltakt für Spiele, die jeden Bildwechsel treffen
+    /// sollen (`DPI_SPIEL` in `board`: Teiler des Pixeltakts, Pause nach der
+    /// Zeile).
+    pub fn mit_takt(fill: u16, #[cfg_attr(feature = "waveshare-lcd-x", expect(unused_variables, reason = "fester Takt des Herstellers"))] spiel: bool) -> Result<Self, EspError> {
         // SAFETY: Reihenfolge und Werte wie im Board-Support-Paket von
         // Waveshare; Konfigurationen leben bis zum Ende der Aufrufe, Handles
         // bis zum Programmende.
@@ -455,7 +473,11 @@ impl Display {
                 dpi.virtual_channel = 0;
                 dpi.dpi_clk_src = sys::soc_periph_mipi_dsi_dpi_clk_src_t_MIPI_DSI_DPI_CLK_SRC_DEFAULT;
                 dpi.dpi_clock_freq_mhz = DPI_CLOCK_MHZ as _;
-                if let Some(t) = DPI_PLL_TEILER {
+                let spiel = DPI_SPIEL.filter(|_| spiel);
+                if let Some((t, _)) = spiel {
+                    dpi.dpi_clock_freq_mhz = 480.0 / t as f32;
+                    esp32os_dsi_takt(t);
+                } else if let Some(t) = DPI_PLL_TEILER {
                     esp32os_dsi_takt(t);
                 }
                 dpi.pixel_format = sys::lcd_color_rgb_pixel_format_t_LCD_COLOR_PIXEL_FORMAT_RGB565;
@@ -464,7 +486,7 @@ impl Display {
                 dpi.video_timing.v_size = LCD_H as u32;
                 dpi.video_timing.hsync_pulse_width = HSYNC_PULSE;
                 dpi.video_timing.hsync_back_porch = HSYNC_BACK;
-                dpi.video_timing.hsync_front_porch = HSYNC_FRONT;
+                dpi.video_timing.hsync_front_porch = spiel.map_or(HSYNC_FRONT, |s| s.1);
                 dpi.video_timing.vsync_pulse_width = VSYNC_PULSE;
                 dpi.video_timing.vsync_back_porch = VSYNC_BACK;
                 dpi.video_timing.vsync_front_porch = VSYNC_FRONT;
@@ -669,6 +691,24 @@ impl Display {
     pub fn bildwechsel_abwarten(&self) {
         let ab = refreshes();
         warte_auf_bildwechsel(|| refreshes() != ab);
+    }
+
+    /// Dasselbe, aber nur, solange `eher` nicht gilt.
+    pub fn bildwechsel_abwarten_oder(&self, eher: impl Fn() -> bool) {
+        let ab = refreshes();
+        warte_auf_bildwechsel(|| refreshes() != ab || eher());
+    }
+
+    /// K362: Welchen Bildspeicher liest die Anzeige in diesem Augenblick? Nicht
+    /// aus der eigenen Buchführung, sondern aus der Quelladresse der DMA, die
+    /// das Panel versorgt. None: gerade keinen (zwischen zwei Bildern).
+    pub fn wird_gelesen(&self) -> Option<usize> {
+        const SAR0: usize = 0x5008_1100;
+        (0..4).find_map(|kanal| {
+            // SAFETY: liest nur ein Register (Kanal 1 bis 4 der DW-GDMA).
+            let q = unsafe { core::ptr::read_volatile((SAR0 + kanal * 0x100) as *const u32) } as usize;
+            self.fbs.iter().position(|&fb| (fb as usize..fb as usize + FB_BYTES).contains(&q))
+        })
     }
 
     /// H5: Ist das letzte Bild zu sehen und nichts unterwegs? Dann der

@@ -55,5 +55,6 @@ fn erst_raeumen_dann_aufgeben() {
     assert_eq!(GERUFEN.load(Relaxed), 1);
     knapp();
     assert!(!lauf(), "nichts mehr zu räumen: das Programm endet");
-    assert_eq!(GERUFEN.load(Relaxed), 2);
+    // (dreimal nachgesehen: Ein rechnendes Programm könnte eben Platz lassen)
+    assert_eq!(GERUFEN.load(Relaxed), 1 + 3);
 }

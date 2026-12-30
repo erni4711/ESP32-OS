@@ -1,0 +1,14 @@
+Guition, 29.12.2026: 120 Paare von Tipps auf den Startknopf über die Fernbedienung, je 12 mit gleichem Abstand am PC.
+Die Messversion meldet auch jeden Tipp, den das System als Doppeltipp ignoriert (unter 350 ms).
+
+Abstand 0.10 s: beide gelten 0 von 12; am PC 0.1–0.101; am Gerät (ms) []
+Abstand 0.20 s: beide gelten 0 von 12; am PC 0.2–0.201; am Gerät (ms) []
+Abstand 0.25 s: beide gelten 0 von 12; am PC 0.25–0.251; am Gerät (ms) []
+Abstand 0.30 s: beide gelten 1 von 12; am PC 0.3–0.301; am Gerät (ms) [378]
+Abstand 0.35 s: beide gelten 5 von 12; am PC 0.35–0.351; am Gerät (ms) [379, 380, 386, 387, 390]
+Abstand 0.40 s: beide gelten 1 von 12; am PC 0.4–0.401; am Gerät (ms) [380]
+Abstand 0.45 s: beide gelten 5 von 12; am PC 0.45–0.451; am Gerät (ms) [352, 384, 389, 432, 433]
+Abstand 0.50 s: beide gelten 11 von 12; am PC 0.5–0.501; am Gerät (ms) [373, 374, 380, 390, 442, 454, 461, 472, 481, 490, 517]
+Abstand 0.60 s: beide gelten 12 von 12; am PC 0.6–0.617; am Gerät (ms) [380, 382, 389, 390, 408, 473, 524, 539, 564, 565, 579, 750]
+Abstand 0.80 s: beide gelten 12 von 12; am PC 0.8–0.821; am Gerät (ms) [553, 572, 664, 677, 695, 697, 740, 741, 742, 745, 754, 761]
+verschluckt, Abstand am Gerät (ms): {0.1: [123, 125, 127, 127, 129, 133, 136, 184, 186, 248, 254, 259], 0.2: [127, 129, 182, 193, 195, 246, 248, 250, 252, 254, 255, 256], 0.25: [191, 193, 195, 242, 246, 246, 248, 251, 251, 252, 253, 253], 0.3: [183, 246, 246, 255, 255, 256, 263, 321, 324, 329, 331], 0.35: [242, 244, 247, 248, 252, 252, 326], 0.4: [250, 252, 289, 291, 297, 311, 317, 321, 321, 325, 337], 0.45: [251, 254, 256, 288, 289, 308, 316], 0.5: [310]}

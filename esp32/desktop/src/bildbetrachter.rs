@@ -21,11 +21,11 @@ use crate::gesten::SCROLL_SCHRITT;
 use crate::shell::{LEISTE_H, bildschirm};
 use crate::ui::{self, Art, Lage, Schrift, Zeichen};
 use kern::sprache::t;
-use crate::filter::{Filter, Quelle};
+use crate::filter::{Filter, Quelle, vergroessern};
 use core::cell::Cell;
 use kern::grafik::zu565;
 use kern::{blaettern, datei, sys};
-use kolibri::dekoder::{self, Rgba};
+use kolibri::dekoder::{self, Gif, Rgba};
 
 /// Breite der Werkzeugspalte rechts.
 pub const SPALTE: i32 = 52;
@@ -91,6 +91,13 @@ struct Ansicht {
     fertig: Option<Vec<u16>>,
     /// Beim Laden verkleinert: Masse der Datei
     original: Option<Original>,
+    /// Animation: was jedes Einzelbild gegenüber dem davor ändert
+    teile: Vec<[u32; 4]>,
+    /// Eine Animation, deren Einzelbilder nicht alle Platz haben: Das eine
+    /// in `bilder` ist ihre Leinwand (K358)
+    lauf: Option<Gif<'static>>,
+    /// Zeitzähler, als das Einzelbild kam
+    seit: u32,
     /// Der Finger bewegt das Bild: schnell statt fein rechnen (H4)
     grob: bool,
     /// Was auf dem Schirm steht
@@ -184,7 +191,7 @@ fn fit(w: u32, h: u32) -> f32 {
 /// in Schirmgrösse (450 KB):
 /// 1 MB Reserve reicht, ein Handyfoto bleibt so doppelt so fein.
 pub fn laden(pfad: &str) -> Result<Vec<Rgba>, String> {
-    laden_mit(pfad, 1024 * 1024).map(|(v, _)| v)
+    laden_mit(pfad, 1024 * 1024).map(|g| g.bilder)
 }
 
 fn fehlertext(e: dekoder::Fehler) -> String {
@@ -199,12 +206,22 @@ fn fehlertext(e: dekoder::Fehler) -> String {
     }
 }
 
+/// Alle Einzelbilder oder, passen sie nicht alle, das erste und das GIF
+/// selbst; dazu die Masse der Datei, wenn verkleinert.
+struct Geladen {
+    bilder: Vec<Rgba>,
+    /// Animation: was jedes Einzelbild gegenüber dem davor ändert
+    teile: Vec<[u32; 4]>,
+    original: Option<Original>,
+    lauf: Option<Gif<'static>>,
+}
+
 /// Wie [`laden`]; bei grossen Bildern mit den Massen der Datei. Kleine
-/// Bilder: ganze Datei, JPEG über die Hardware. Grosse JPEG/PNG (über
-/// MAX_PIXEL oder zu wenig Speicher) und gedrehte JPEG (EXIF): stückweise
+/// Bilder: ganze Datei, JPEG über die Hardware. Grosse (über MAX_PIXEL oder
+/// zu wenig Speicher) und gedrehte JPEG (EXIF): stückweise
 /// gelesen und beim Dekodieren so weit verkleinert, wie der freie Speicher
 /// verlangt.
-pub fn laden_mit_original(pfad: &str) -> Result<(Vec<Rgba>, Option<Original>), String> {
+fn laden_mit_original(pfad: &str) -> Result<Geladen, String> {
     // H4: das eingepasste Bild (Waveshare 1,2 MB) muss danach noch Platz haben
     let (aw, ah) = bereich_geraet();
     let reserve = if kern::mass::display().eins() { 1536 * 1024 } else { 700 * 1024 + (aw * ah * 2) as u64 };
@@ -213,7 +230,7 @@ pub fn laden_mit_original(pfad: &str) -> Result<(Vec<Rgba>, Option<Original>), S
 
 /// Wie [`laden_mit_original`]; verkleinertes Dekodieren lässt `reserve` Bytes
 /// des Programmspeichers frei.
-fn laden_mit(pfad: &str, reserve: u64) -> Result<(Vec<Rgba>, Option<Original>), String> {
+fn laden_mit(pfad: &str, reserve: u64) -> Result<Geladen, String> {
     if datei::info(pfad, &mut [0; 40]) != datei::OK {
         return Err(t("File not found", "Datei nicht gefunden").to_string());
     }
@@ -237,20 +254,16 @@ fn laden_mit(pfad: &str, reserve: u64) -> Result<(Vec<Rgba>, Option<Original>), 
     let klein = dekoder::masse(&kopf)
         .is_some_and(|(w, h)| u64::from(w) * u64::from(h) <= MAX_PIXEL && passt_in_speicher(w, h, groesse))
         && groesse <= MAX_DATEI;
-    if klein && !gedreht {
+    if klein && !gedreht && format != dekoder::Format::Gif {
         let mut d = vec![0u8; groesse as usize];
         if lesen(0, &mut d) as u64 != groesse {
             return Err(t("The file can't be read", "Die Datei lässt sich nicht lesen").to_string());
         }
         return match dekoder::dekodieren(&d) {
-            Ok((_, v)) if !v.is_empty() => Ok((v, None)),
+            Ok((_, bilder)) if !bilder.is_empty() => Ok(Geladen { bilder, teile: Vec::new(), original: None, lauf: None }),
             Ok(_) => Err(fehlertext(dekoder::Fehler::Format)),
             Err(e) => Err(fehlertext(e)),
         };
-    }
-    if !matches!(format, dekoder::Format::Jpeg | dekoder::Format::Png | dekoder::Format::Webp) {
-        let (w, h) = dekoder::masse(&kopf).unwrap_or((0, 0));
-        return Err(format!("{w}×{h}: {}", fehlertext(dekoder::Fehler::ZuGross)));
     }
     // Verkleinert: Dekodieren darf den freien Speicher bis auf die Reserve
     // nutzen (die Ansicht braucht danach ihre geglättete Kopie). Ergebnis
@@ -260,13 +273,64 @@ fn laden_mit(pfad: &str, reserve: u64) -> Result<(Vec<Rgba>, Option<Original>), 
     let frei =
         frei.min(sys::programm_speicher_groesster_block().map_or(u64::MAX, |g| (g as u64).saturating_sub(64 * 1024)));
     let max_px = MAX_PIXEL.min(frei / 4);
+    if format == dekoder::Format::Gif {
+        return gif_laden(pfad, max_px, frei).map_err(fehlertext);
+    }
     let v = dekoder::verkleinert(lesen, max_px, frei).map_err(fehlertext)?;
     // Masse der Datei in Anzeigelage (EXIF-Drehung tauscht Breite/Höhe)
     let (ow, oh) = v.original;
     let quer = format == dekoder::Format::Jpeg && (5..=8).contains(&dekoder::jpeg_ausrichtung(&kopf));
     let (w, h) = if quer { (oh, ow) } else { (ow, oh) };
     let original = Original { w, h, teiler: v.teiler, lesen_ms: lesen_ns.get() / 1_000_000 };
-    Ok((vec![v.bild], Some(original)))
+    Ok(Geladen { bilder: vec![v.bild], teile: Vec::new(), original: Some(original), lauf: None })
+}
+
+/// GIF: Passen alle Einzelbilder in den Speicher, liegen sie dort bereit;
+/// sonst (oder dauert das über eine Sekunde) rechnet der Betrachter jedes,
+/// wenn es dran ist. Braucht schon eines über eine halbe Sekunde, steht das
+/// erste.
+fn gif_laden(pfad: &str, max_px: u64, frei: u64) -> Result<Geladen, dekoder::Fehler> {
+    let name = pfad.to_string();
+    let lesen = move |ab: u64, puf: &mut [u8]| {
+        let (c, n) = datei::lesen(&name, ab, puf);
+        if c == datei::OK || c == datei::EOF { n as usize } else { 0 }
+    };
+    let t0 = sys::zeit_ns();
+    let mut g = Gif::neu(dekoder::Strom::datei(lesen), max_px, frei)?;
+    let mut bild = g.leinwand();
+    if !g.naechstes()? {
+        return Err(dekoder::Fehler::Format);
+    }
+    g.zeichnen(&mut bild)?;
+    let ms = |t0: u64| (sys::zeit_ns() - t0) / 1_000_000;
+    let (erstes, groesse) = (ms(t0), bild.px.len() as u64 * 4);
+    let ((w, h), teiler) = (g.masse, g.teiler);
+    let mut teile = vec![[0, 0, bild.w, bild.h]];
+    let fertig = |bilder, teile, lauf| Ok(Geladen { bilder, teile, original: (teiler > 1).then_some(Original { w, h, teiler, lesen_ms: 0 }), lauf });
+    let mut bilder = Vec::new();
+    while g.naechstes().unwrap_or(false) {
+        if erstes > 500 {
+            break;
+        }
+        // (Leinwand, ihr Stand davor und das nächste)
+        if (bilder.len() as u64 + 3) * groesse + 400 * 1024 > frei || ms(t0) > 1000 {
+            if !bilder.is_empty() {
+                bilder.clear();
+                teile.truncate(1);
+                g.von_vorn()?;
+                g.naechstes()?;
+                g.zeichnen(&mut bild)?;
+            }
+            return fertig(vec![bild], teile, Some(g));
+        }
+        bilder.push(bild.clone());
+        match g.zeichnen(&mut bild) {
+            Ok(t) => teile.push(t),
+            Err(_) => return fertig(bilder, teile, None),
+        }
+    }
+    bilder.push(bild);
+    fertig(bilder, teile, None)
 }
 
 impl Zustand {
@@ -285,7 +349,7 @@ impl Zustand {
         self.groesse = groesse(&pfad);
         let t0 = sys::zeit_ns();
         match laden_mit_original(&pfad) {
-            Ok((bilder, original)) => {
+            Ok(Geladen { bilder, teile, original, lauf }) => {
                 let (w, h) = (bilder[0].w, bilder[0].h);
                 let ms = (sys::zeit_ns() - t0) / 1_000_000;
                 match original {
@@ -293,9 +357,9 @@ impl Zustand {
                         "BV: {pfad} {}x{} -> {w}x{h} (1/{}) in {ms} ms (Lesen {} ms)\n",
                         o.w, o.h, o.teiler, o.lesen_ms
                     )),
-                    None => sys::debug_text(&format!("BV: {pfad} {w}x{h} in {ms} ms\n")),
+                    None => sys::debug_text(&format!("BV: {pfad} {w}x{h} in {ms} ms, {} Einzelbilder{}\n", bilder.len(), if lauf.is_some() { ", weitere laufend" } else { "" })),
                 }
-                let mut a = Ansicht { bilder, bild: 0, s: 1.0, vx: 0.0, vy: 0.0, fertig: None, original, grob: false, gezeigt: Cell::new(None) };
+                let mut a = Ansicht { bilder, teile, bild: 0, s: 1.0, vx: 0.0, vy: 0.0, fertig: None, original, lauf, seit: sys::zeitzaehler(), grob: false, gezeigt: Cell::new(None) };
                 a.fit_setzen();
                 self.ansicht = Some(a);
             }
@@ -343,7 +407,7 @@ impl Ansicht {
         self.s = fit(w, h);
         self.begrenzen();
         self.grob = false;
-        if self.fertig.is_none() && self.bilder.len() == 1 {
+        if self.fertig.is_none() && self.bilder.len() == 1 && self.lauf.is_none() {
             let (x0, y0, x1, y1) = self.lage();
             let (b, n) = ((x1 - x0) as usize, ((x1 - x0) * (y1 - y0)) as usize);
             let mut px: Vec<u16> = Vec::new();
@@ -360,6 +424,56 @@ impl Ansicht {
             (y0..).zip(px.chunks_exact_mut(b)).for_each(|(y, z)| r.zeile(y, z));
             self.fertig = Some(px);
         }
+    }
+
+    /// Animation: Hundertstel bis zum nächsten Einzelbild
+    fn naechstes_in(&self) -> Option<u32> {
+        (self.bilder.len() > 1 || self.lauf.is_some()).then(|| self.bilder[self.bild].delay.max(2).saturating_sub(sys::zeitzaehler().wrapping_sub(self.seit)).max(1))
+    }
+
+    /// Das nächste Einzelbild; nach dem letzten kommt wieder das erste.
+    /// Zurück kommt fertig gerechnet, was sich auf dem Schirm ändert (Punkte
+    /// und Lage): Erst danach beginnt das Malen, sonst wären lange Teile von
+    /// zweien zu sehen. `None`: Das ganze Bild ist zu malen.
+    fn weiter(&mut self) -> Option<(Vec<u16>, Lage)> {
+        self.seit = sys::zeitzaehler();
+        let davor = self.bild;
+        if let Some(g) = &mut self.lauf {
+            let da = g.naechstes().unwrap_or(false) || g.von_vorn().and_then(|()| g.naechstes()).unwrap_or(false);
+            let teil = da.then(|| g.zeichnen(&mut self.bilder[0]).ok()).flatten();
+            if teil.is_none() {
+                // (Datei gelöscht oder beschädigt: Das letzte bleibt stehen)
+                self.lauf = None;
+            }
+            self.teile[0] = teil.unwrap_or([0, 0, self.bilder[0].w, self.bilder[0].h]);
+        } else {
+            self.bild = (self.bild + 1) % self.bilder.len();
+        }
+        let lage @ (x0, y0, x1, y1) = self.lage();
+        let da = self.gezeigt.get().filter(|g| (g.s, g.vx, g.vy, g.bild, g.lage) == (self.s, self.vx, self.vy, davor, lage))?;
+        // (gemittelt reicht ein Punkt etwas über seinen Platz hinaus)
+        let rand = self.s.max(1.0) + 1.0;
+        let t = self.teile.get(self.bild)?.map(|v| v as f32 * self.s);
+        let (l, o) = (t[0] - self.vx * self.s - rand, t[1] - self.vy * self.s - rand);
+        let (r, u) = (t[2] - self.vx * self.s + rand, t[3] - self.vy * self.s + rand);
+        let (l, o) = ((l.floor() as i32).clamp(x0, x1), (o.floor() as i32).clamp(y0, y1));
+        let (r, u) = ((r.ceil() as i32).clamp(l, x1), (u.ceil() as i32).clamp(o, y1));
+        let (b, n) = ((r - l) as usize, ((r - l) * (u - o)) as usize);
+        let mut px: Vec<u16> = Vec::new();
+        if !crate::pdf::speicher_reicht(2 * n as u64) || px.try_reserve_exact(n).is_err() {
+            return None;
+        }
+        px.resize(n, 0);
+        let bild = &self.bilder[self.bild];
+        if self.s >= 1.0 && !kern::mass::display().eins() && bild.px.iter().fold(!0, |u, p| u & p) >> 24 == 255 {
+            let k = |v: f32| (f64::from(v), 1.0 / f64::from(self.s));
+            vergroessern(&bild.px, (bild.w as usize, bild.h as usize), k(self.vx), k(self.vy), (l, o, b), &mut px);
+        } else if n > 0 {
+            let mut reihen = Reihen::neu(self, None, l, b);
+            (o..).zip(px.chunks_exact_mut(b)).for_each(|(y, z)| reihen.zeile(y, z));
+        }
+        self.gezeigt.set(Some(Gezeigt { bild: self.bild, ..da }));
+        Some((px, (l, o, r, u)))
     }
 
     /// Zoom um Faktor `z` mit festem Punkt (mx, my) im Bildbereich
@@ -987,7 +1101,8 @@ fn ansehen(dateien: Vec<String>, i: usize, galerie: bool, geloescht: &mut bool) 
     }
     loop {
         // GIF-Animation: nächstes Einzelbild nach seiner Anzeigedauer
-        let gif = z.ansicht.as_ref().filter(|a| a.bilder.len() > 1).map(|a| a.bilder[a.bild].delay.max(2));
+        // (rechnet es sie erst, hat der Finger Vorrang)
+        let gif = z.ansicht.as_ref().filter(|a| bewegt.is_none() || a.lauf.is_none()).and_then(Ansicht::naechstes_in);
         // Diashow: höchstens bis zum nächsten Bildwechsel warten
         let laeuft = z.dias.is_some() && crate::dateiserver::fenster_vorn();
         DIASHOW.store(if laeuft { sys::zeitzaehler().max(1) } else { 0 }, core::sync::atomic::Ordering::Relaxed);
@@ -1025,12 +1140,16 @@ fn ansehen(dateien: Vec<String>, i: usize, galerie: bool, geloescht: &mut bool) 
             }
             0 => {
                 if let Some(a) = z.ansicht.as_mut()
-                    && a.bilder.len() > 1
+                    && gif.is_some()
+                    && a.naechstes_in() == Some(1)
                     && !blaettern::wandert()
                 {
-                    a.bild = (a.bild + 1) % a.bilder.len();
+                    let teil = a.weiter();
                     sys::neuzeichnen(3);
-                    a.malen(false);
+                    match teil {
+                        Some((px, (x0, y0, x1, _))) => reihen_zeigen(&px, x0, y0, (x1 - x0) as usize),
+                        None => a.malen(false),
+                    }
                     auf_dem_bild(&z);
                     sys::neuzeichnen(2);
                 }

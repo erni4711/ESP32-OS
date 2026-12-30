@@ -616,17 +616,24 @@ pub fn vorzeichnen() {
     if kern::thema::oldschool() {
         return;
     }
-    // Ein Tipp geht vor: den Rest dann nicht mehr zeichnen
+    // Ein Tipp geht vor: den Rest dann nicht mehr zeichnen. Und ein Finger, der
+    // gerade etwas zieht (am Waveshare brauchten die ersten Bilder sonst 25 bis
+    // 32 statt 15 ms, K362)
     let tipps = kern::fenster::BERUEHRT.load(R);
-    let ruhig = || kern::fenster::BERUEHRT.load(R) == tipps;
+    let ruhig = || kern::fenster::BERUEHRT.load(R) == tipps && sys::eingabe::beruehrung().is_none();
     erste_seite(&ruhig);
     if ruhig() && !crate::leiste::programmfenster(kern::eigene_pid().unwrap_or(0)).is_empty() {
         crate::uebersicht::vorzeichnen(&ruhig);
     }
     if ruhig() {
         kern::ablegen::luft();
+    } else {
+        UNTERBROCHEN.store(true, R);
     }
 }
+
+/// Kam [`vorzeichnen`] ein Finger dazwischen? Dann steht es noch einmal an.
+static UNTERBROCHEN: AtomicBool = AtomicBool::new(false);
 
 fn erste_seite(ruhig: &dyn Fn() -> bool) {
     let t0 = sys::zeit_ns();
@@ -637,7 +644,7 @@ fn erste_seite(ruhig: &dyn Fn() -> bool) {
     if kern::glas::merkbild_steht(Fuer::Menue, umstand, stand) {
         return;
     }
-    let Some(b) = sys::untergrund(0, 0, FW, FH) else { return };
+    let Some(b) = sys::untergrund_solange(0, 0, FW, FH, ruhig) else { return };
     let zu = Merkmal { kennung: kern::glas::kennung(&b, &merkmale), umstand, stand, ..Merkmal::default() };
     if kern::glas::merkbild_gilt(zu) {
         return;
@@ -687,7 +694,10 @@ impl Ruhe {
             *self = Ruhe { stand: (unten, fenster.to_vec(), aussehen, tipps), seit: jetzt, ..Ruhe::default() };
             return;
         }
-        if !self.fertig && kern::blaettern::in_bewegung() {
+        if UNTERBROCHEN.swap(false, R) {
+            self.fertig = false;
+        }
+        if !self.fertig && (kern::blaettern::in_bewegung() || sys::eingabe::beruehrung().is_some()) {
             self.seit = jetzt;
         }
         let seit = jetzt.wrapping_sub(self.seit);

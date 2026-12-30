@@ -2,7 +2,7 @@
 
 [English](guide.md)
 
-Diese Anleitung führt dich vom leeren Board bis in den Alltag. Sie beschreibt die Version **1.4**, die noch nicht erschienen ist, in den Stilen *Liquid Glass* und *Schlicht*. Was im Stil *KolibriOS* anders ist, steht [weiter unten](#der-stil-kolibrios). Version 1.3 sieht aus wie dieser Stil und hat nicht alles, was hier steht; die Neuerungen von 1.4 stehen in der [README](../README.md#new-in-14) (englisch).
+Diese Anleitung führt dich vom leeren Board bis in den Alltag. Sie beschreibt die Version **1.4** in den Stilen *Liquid Glass* und *Schlicht*. Was im Stil *KolibriOS* anders ist, steht [weiter unten](#der-stil-kolibrios). Version 1.3 sieht aus wie dieser Stil und hat nicht alles, was hier steht; die Neuerungen von 1.4 stehen in der [README](../README.md#new-in-14) (englisch).
 
 [Installieren](#installieren) · [Erster Start](#erster-start) · [So findest du dich zurecht](#so-findest-du-dich-zurecht) · [Nach deinem Geschmack](#nach-deinem-geschmack) · [Programme](#programme) · [Dateien und microSD-Karte](#dateien-und-microsd-karte) · [Daten sichern](#daten-sichern) · [Sperre und Ruhezustand](#sperre-und-ruhezustand) · [Aktualisieren](#aktualisieren) · [Neu beginnen oder zurück](#neu-beginnen-oder-zurück) · [Wenn etwas nicht klappt](#wenn-etwas-nicht-klappt)
 

@@ -35,6 +35,7 @@ unsafe extern "C" {
     // nur_lesen.c
     fn DG_NurLesen(an: c_int);
     fn DG_Verhindert() -> c_int;
+    fn DG_BildPlatz(platz: *mut u8);
     /// 320×200 Farbindizes (CMAP256), nach jedem `DG_DrawFrame` aktuell.
     pub static mut DG_ScreenBuffer: *mut u8;
     /// Palette (je Eintrag b | g << 8 | r << 16).
@@ -58,6 +59,12 @@ pub(crate) static GEMEINSAM: Mutex<Gemeinsam> =
 
 pub(crate) fn gemeinsam() -> std::sync::MutexGuard<'static, Gemeinsam> {
     GEMEINSAM.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Vor dem Start: Hier entsteht Dooms Bild. (Sonst holt es sich den Platz.)
+pub fn bild_platz(platz: &'static mut [u8; BREITE * HOEHE]) {
+    // SAFETY: setzt nur den Zeiger; der Platz gehört ab jetzt Doom allein.
+    unsafe { DG_BildPlatz(platz.as_mut_ptr()) }
 }
 
 /// Messlauf: Doom schreibt, löscht und benennt keine Datei mehr um

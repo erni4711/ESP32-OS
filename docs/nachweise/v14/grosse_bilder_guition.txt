@@ -1,0 +1,148 @@
+Guition, 29.12.2026: sehr grosse Bilder und lange Animationen im Bildbetrachter (Meldungen des Geräts).
+
+Erster Lauf (progressives JPEG, GIF und BMP mit 12 MP)
+BV: a_48mp.jpg 8000x6000 -> 1000x750 (1/8) in 3258 ms (Lesen 198 ms)
+BV: b_12mp.gif 4000x3000 -> 1334x1000 (1/3) in 2592 ms (Lesen 128 ms)
+BV: c_12mp_rle.bmp 4000x3000 -> 1334x1000 (1/3) in 2344 ms (Lesen 111 ms)
+
+Zweiter Lauf (BMP mit 1 Bit, Animationen)
+BV: a_48mp.jpg 8000x6000 -> 1000x750 (1/8) in 3209 ms (Lesen 182 ms)
+BV: b_12mp.gif 4000x3000 -> 1334x1000 (1/3) in 2899 ms (Lesen 0 ms)
+BV: e_3mp_1bit.bmp 2000x1500 -> 1000x750 (1/2) in 1371 ms (Lesen 165 ms)
+BV: f_lang.gif 480x270 in 459 ms, 1 Einzelbilder, weitere laufend
+BV: g_gross_anim.gif 1000x600 in 649 ms, 1 Einzelbilder, weitere laufend
+
+Dritter Lauf: Animationen, nur der geänderte Teil, in einem Zug
+BV: a_48mp.jpg 8000x6000 -> 1000x750 (1/8) in 3184 ms (Lesen 201 ms)
+BV: Zeichnen 10 ms
+BV: f_lang.gif 480x270 in 505 ms, 1 Einzelbilder, weitere laufend
+BV: Zeichnen 88 ms
+BV: Bild entpackt 9 ms, gerechnet 5 ms, 15573 Punkte, bei 7153
+BV: Bild entpackt 10 ms, gerechnet 14 ms, 15573 Punkte, bei 7584
+BV: Bild entpackt 51 ms, gerechnet 66 ms, 221331 Punkte, bei 8011
+BV: Bild entpackt 8 ms, gerechnet 5 ms, 15573 Punkte, bei 8443
+BV: Bild entpackt 9 ms, gerechnet 5 ms, 15573 Punkte, bei 8877
+BV: Bild entpackt 12 ms, gerechnet 5 ms, 15573 Punkte, bei 9309
+BV: Bild entpackt 15 ms, gerechnet 13 ms, 15394 Punkte, bei 9732
+BV: Bild entpackt 8 ms, gerechnet 5 ms, 15394 Punkte, bei 10163
+BV: Bild entpackt 8 ms, gerechnet 5 ms, 15394 Punkte, bei 10592
+BV: g_gross_anim.gif 1000x600 in 682 ms, 1 Einzelbilder, weitere laufend
+BV: Zeichnen 348 ms
+BV: Bild entpackt 46 ms, gerechnet 18 ms, 17721 Punkte, bei 11494
+BV: Bild entpackt 58 ms, gerechnet 17 ms, 17363 Punkte, bei 11961
+BV: Bild entpackt 59 ms, gerechnet 21 ms, 17721 Punkte, bei 12464
+BV: Bild entpackt 48 ms, gerechnet 28 ms, 17721 Punkte, bei 12968
+BV: Bild entpackt 38 ms, gerechnet 18 ms, 17721 Punkte, bei 13467
+BV: Bild entpackt 45 ms, gerechnet 18 ms, 17363 Punkte, bei 13933
+BV: Bild entpackt 52 ms, gerechnet 24 ms, 17721 Punkte, bei 14432
+BV: Bild entpackt 70 ms, gerechnet 29 ms, 17721 Punkte, bei 14934
+BV: h_voll.gif 480x270 in 1203 ms, 1 Einzelbilder, weitere laufend
+BV: Zeichnen 68 ms
+BV: Bild entpackt 56 ms, gerechnet 116 ms, 221331 Punkte, bei 16279
+BV: Bild entpackt 55 ms, gerechnet 113 ms, 221331 Punkte, bei 17094
+BV: Bild entpackt 55 ms, gerechnet 117 ms, 221331 Punkte, bei 17911
+BV: Bild entpackt 75 ms, gerechnet 100 ms, 221331 Punkte, bei 18740
+
+Vierter Lauf: Entpacken gleich auf die Leinwand
+BV: a_48mp.jpg 8000x6000 -> 1000x750 (1/8) in 3184 ms (Lesen 179 ms)
+BV: Zeichnen 10 ms
+BV: f_lang.gif 480x270 in 408 ms, 1 Einzelbilder, weitere laufend
+BV: Zeichnen 76 ms
+BV: Bild entpackt 2 ms, gerechnet 5 ms, 15573 Punkte, bei 7149
+BV: Bild entpackt 2 ms, gerechnet 5 ms, 15573 Punkte, bei 7576
+BV: Bild entpackt 41 ms, gerechnet 68 ms, 221331 Punkte, bei 7999
+BV: Bild entpackt 2 ms, gerechnet 5 ms, 15573 Punkte, bei 8428
+BV: Bild entpackt 8 ms, gerechnet 14 ms, 15573 Punkte, bei 8857
+BV: Bild entpackt 2 ms, gerechnet 5 ms, 15573 Punkte, bei 9293
+BV: Bild entpackt 2 ms, gerechnet 5 ms, 15394 Punkte, bei 9716
+BV: Bild entpackt 2 ms, gerechnet 5 ms, 15394 Punkte, bei 10147
+BV: Bild entpackt 2 ms, gerechnet 5 ms, 15394 Punkte, bei 10580
+BV: g_gross_anim.gif 1000x600 in 439 ms, 1 Einzelbilder, weitere laufend
+BV: Zeichnen 250 ms
+BV: Bild entpackt 25 ms, gerechnet 18 ms, 17721 Punkte, bei 11435
+BV: Bild entpackt 10 ms, gerechnet 17 ms, 17721 Punkte, bei 11893
+BV: Bild entpackt 14 ms, gerechnet 18 ms, 17721 Punkte, bei 12384
+BV: Bild entpackt 10 ms, gerechnet 18 ms, 17721 Punkte, bei 12871
+BV: Bild entpackt 10 ms, gerechnet 22 ms, 17721 Punkte, bei 13354
+BV: Bild entpackt 9 ms, gerechnet 18 ms, 17721 Punkte, bei 13810
+BV: Bild entpackt 10 ms, gerechnet 19 ms, 17721 Punkte, bei 14291
+BV: Bild entpackt 10 ms, gerechnet 18 ms, 17721 Punkte, bei 14777
+BV: h_voll.gif 480x270 in 1141 ms, 1 Einzelbilder, weitere laufend
+BV: Zeichnen 70 ms
+BV: Bild entpackt 44 ms, gerechnet 129 ms, 221331 Punkte, bei 16027
+BV: Bild entpackt 46 ms, gerechnet 125 ms, 221331 Punkte, bei 16810
+BV: Bild entpackt 64 ms, gerechnet 136 ms, 221331 Punkte, bei 17596
+BV: Bild entpackt 91 ms, gerechnet 111 ms, 221331 Punkte, bei 18381
+BV: Bild entpackt 30 ms, gerechnet 68 ms, 221331 Punkte, bei 19143
+
+Fünfter Lauf: wie der vierte, ohne Fernbedienung
+BV: a_48mp.jpg 8000x6000 -> 1000x750 (1/8) in 2793 ms (Lesen 163 ms)
+BV: Zeichnen 9 ms
+BV: f_lang.gif 480x270 in 373 ms, 1 Einzelbilder, weitere laufend
+BV: Zeichnen 67 ms
+BV: Bild entpackt 2 ms, gerechnet 5 ms, 15573 Punkte, bei 7162
+BV: Bild entpackt 2 ms, gerechnet 4 ms, 15573 Punkte, bei 7586
+BV: Bild entpackt 40 ms, gerechnet 65 ms, 221331 Punkte, bei 8009
+BV: Bild entpackt 2 ms, gerechnet 4 ms, 15573 Punkte, bei 8435
+BV: Bild entpackt 2 ms, gerechnet 4 ms, 15573 Punkte, bei 8862
+BV: Bild entpackt 2 ms, gerechnet 4 ms, 15573 Punkte, bei 9288
+BV: Bild entpackt 2 ms, gerechnet 4 ms, 15394 Punkte, bei 9710
+BV: Bild entpackt 2 ms, gerechnet 4 ms, 15394 Punkte, bei 10136
+BV: Bild entpackt 2 ms, gerechnet 5 ms, 15394 Punkte, bei 10564
+BV: g_gross_anim.gif 1000x600 in 439 ms, 1 Einzelbilder, weitere laufend
+BV: Zeichnen 270 ms
+BV: Bild entpackt 145 ms, gerechnet 203 ms, 207917 Punkte, bei 11390
+BV: Bild entpackt 10 ms, gerechnet 18 ms, 17542 Punkte, bei 11864
+BV: Bild entpackt 10 ms, gerechnet 18 ms, 17900 Punkte, bei 12339
+BV: Bild entpackt 10 ms, gerechnet 18 ms, 17542 Punkte, bei 12814
+BV: Bild entpackt 144 ms, gerechnet 203 ms, 207917 Punkte, bei 13262
+BV: Bild entpackt 10 ms, gerechnet 18 ms, 17542 Punkte, bei 13737
+BV: Bild entpackt 10 ms, gerechnet 18 ms, 17900 Punkte, bei 14211
+BV: Bild entpackt 10 ms, gerechnet 18 ms, 17542 Punkte, bei 14685
+BV: h_voll.gif 480x270 in 787 ms, 1 Einzelbilder, weitere laufend
+BV: Zeichnen 67 ms
+BV: Bild entpackt 28 ms, gerechnet 67 ms, 221331 Punkte, bei 15814
+BV: Bild entpackt 63 ms, gerechnet 65 ms, 221331 Punkte, bei 16302
+BV: Bild entpackt 28 ms, gerechnet 66 ms, 221331 Punkte, bei 16793
+BV: Bild entpackt 28 ms, gerechnet 67 ms, 221331 Punkte, bei 17283
+BV: Bild entpackt 29 ms, gerechnet 65 ms, 221331 Punkte, bei 17772
+BV: Bild entpackt 63 ms, gerechnet 65 ms, 221331 Punkte, bei 18261
+BV: Bild entpackt 28 ms, gerechnet 67 ms, 221331 Punkte, bei 18750
+BV: Bild entpackt 29 ms, gerechnet 66 ms, 221331 Punkte, bei 19240
+
+Sechster Lauf: ohne Fernbedienung, Animationen mit dem schnellen Vergrössern
+BV: a_48mp.jpg 8000x6000 -> 1000x750 (1/8) in 2925 ms (Lesen 172 ms)
+BV: Zeichnen 10 ms
+BV: f_lang.gif 480x270 in 379 ms, 1 Einzelbilder, weitere laufend
+BV: Zeichnen 76 ms
+BV: Bild entpackt 2 ms, gerechnet 7 ms, 15573 Punkte, bei 7152
+BV: Bild entpackt 2 ms, gerechnet 7 ms, 15573 Punkte, bei 7577
+BV: Bild entpackt 40 ms, gerechnet 43 ms, 221331 Punkte, bei 8003
+BV: Bild entpackt 2 ms, gerechnet 7 ms, 15573 Punkte, bei 8424
+BV: Bild entpackt 2 ms, gerechnet 7 ms, 15573 Punkte, bei 8848
+BV: Bild entpackt 2 ms, gerechnet 7 ms, 15573 Punkte, bei 9271
+BV: Bild entpackt 2 ms, gerechnet 7 ms, 15394 Punkte, bei 9697
+BV: Bild entpackt 2 ms, gerechnet 7 ms, 15394 Punkte, bei 10124
+BV: Bild entpackt 2 ms, gerechnet 7 ms, 15394 Punkte, bei 10548
+BV: g_gross_anim.gif 1000x600 in 420 ms, 1 Einzelbilder, weitere laufend
+BV: Zeichnen 216 ms
+BV: Bild entpackt 9 ms, gerechnet 16 ms, 17363 Punkte, bei 11364
+BV: Bild entpackt 10 ms, gerechnet 17 ms, 17721 Punkte, bei 11837
+BV: Bild entpackt 9 ms, gerechnet 17 ms, 17721 Punkte, bei 12310
+BV: Bild entpackt 9 ms, gerechnet 17 ms, 17721 Punkte, bei 12782
+BV: Bild entpackt 9 ms, gerechnet 16 ms, 17363 Punkte, bei 13234
+BV: Bild entpackt 10 ms, gerechnet 17 ms, 17721 Punkte, bei 13710
+BV: Bild entpackt 9 ms, gerechnet 18 ms, 17721 Punkte, bei 14184
+BV: Bild entpackt 9 ms, gerechnet 17 ms, 17721 Punkte, bei 14659
+BV: h_voll.gif 480x270 in 816 ms, 1 Einzelbilder, weitere laufend
+BV: Zeichnen 71 ms
+BV: Bild entpackt 32 ms, gerechnet 46 ms, 221331 Punkte, bei 15737
+BV: Bild entpackt 32 ms, gerechnet 47 ms, 221331 Punkte, bei 16157
+BV: Bild entpackt 30 ms, gerechnet 48 ms, 221331 Punkte, bei 16580
+BV: Bild entpackt 31 ms, gerechnet 47 ms, 221331 Punkte, bei 17003
+BV: Bild entpackt 30 ms, gerechnet 49 ms, 221331 Punkte, bei 17430
+BV: Bild entpackt 32 ms, gerechnet 46 ms, 221331 Punkte, bei 17850
+BV: Bild entpackt 31 ms, gerechnet 47 ms, 221331 Punkte, bei 18274
+BV: Bild entpackt 32 ms, gerechnet 45 ms, 221331 Punkte, bei 18697
+BV: Bild entpackt 30 ms, gerechnet 49 ms, 221331 Punkte, bei 19120
+BV: Bild entpackt 32 ms, gerechnet 46 ms, 221331 Punkte, bei 19540

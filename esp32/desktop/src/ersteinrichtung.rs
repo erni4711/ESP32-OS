@@ -135,6 +135,7 @@ fn zeichnen(z: &Zustand) {
     zeichnen_mit(z, &z.wl);
 }
 
+#[cfg_attr(target_os = "espidf", optimize(size))]
 fn zeichnen_mit(z: &Zustand, wl: &crate::wlan::Liste) {
     let f = ui::farben();
     let titel = &format!("{} {}", t("Welcome to", "Willkommen bei"), crate::shell::name());

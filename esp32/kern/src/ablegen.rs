@@ -447,24 +447,36 @@ fn holen(tid: u32, mut g: Arc<Gepackt>, dringend: bool, alles: bool) {
     });
 }
 
+/// Der Aufräumer soll [`zurueck`] rufen, denn gleich ist zu sehen, was hinter
+/// dem vordersten Fenster liegt. So oft versucht er es (0: gar nicht), denn
+/// das Programm hält den Platz dafür manchmal noch einen Streifen lang.
+pub(crate) static GLEICH_ZU_SEHEN: AtomicU32 = AtomicU32::new(0);
+
 /// Ein Programm ist zu Ende, sein Speicher frei: Was zu sehen ist, wieder
 /// auspacken (daraus zu zeichnen ist schneller), solange viel übrig bleibt.
-pub(crate) fn zurueck() {
+/// false: Für eines fehlt noch der Platz.
+pub(crate) fn zurueck(gleich: bool) -> bool {
     if !crate::gepackt::gibt_es() {
-        return;
+        return true;
     }
     kern_abschnitt(|| {
         let da: Vec<(u32, Arc<Gepackt>)> = mit_welt(|w| {
             w.abgelegte_wecken();
-            w.stapel.iter().rev().filter(|&&s| !w.umsonst(s)).filter_map(|&s| w.slots[s].as_ref().and_then(|f| Some((f.tid, f.fenster.as_ref()?.gepackt.clone()?)))).collect()
+            let hat_bild = |&&s: &&usize| w.slots[s].as_ref().is_some_and(|f| (f.name == "@icon" || !f.name.starts_with('@')) && f.fenster.as_ref().is_some_and(|f| !f.minimiert));
+            let dahinter = w.stapel.iter().rev().filter(hat_bild).nth(1).filter(|_| gleich);
+            w.stapel.iter().rev().filter(|&s| !w.umsonst(*s) || dahinter == Some(s)).filter_map(|&s| w.slots[s].as_ref().and_then(|f| Some((f.tid, f.fenster.as_ref()?.gepackt.clone()?)))).collect()
         });
+        let mut alle = true;
         for (tid, g) in da {
             let bytes = 2 * g.mass.anzahl(g.w, g.h).unwrap_or(0);
             if crate::sys::system_platz_fuer(bytes + 1024, bytes + 2 * 1024 * 1024) {
                 holen(tid, g, false, false);
+            } else {
+                alle = false;
             }
         }
-    });
+        alle
+    })
 }
 
 /// So viel soll frei bleiben, wenn in Ruhe ein Bild ausgepackt wird.

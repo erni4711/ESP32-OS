@@ -287,7 +287,11 @@ void I_InitGraphics (void)
 
 
     /* Allocate screen to draw to */
+#if defined(CMAP256) && DOOMGENERIC_RESX == SCREENWIDTH && DOOMGENERIC_RESY == SCREENHEIGHT
+	I_VideoBuffer = DG_ScreenBuffer;  // same picture, no copy (ESP32-OS, K366)
+#else
 	I_VideoBuffer = (byte*)Z_Malloc (SCREENWIDTH * SCREENHEIGHT, PU_STATIC, NULL);  // For DOOM to draw on
+#endif
 
 	screenvisible = true;
 
@@ -297,7 +301,8 @@ void I_InitGraphics (void)
 
 void I_ShutdownGraphics (void)
 {
-	Z_Free (I_VideoBuffer);
+	if (I_VideoBuffer != (byte *) DG_ScreenBuffer)
+		Z_Free (I_VideoBuffer);
 }
 
 void I_StartFrame (void)
@@ -332,6 +337,12 @@ void I_FinishUpdate (void)
     x_offset     = (((s_Fb.xres - (SCREENWIDTH  * fb_scaling)) * s_Fb.bits_per_pixel/8)) / 2; // XXX: siglent FB hack: /4 instead of /2, since it seems to handle the resolution in a funny way
     //x_offset     = 0;
     x_offset_end = ((s_Fb.xres - (SCREENWIDTH  * fb_scaling)) * s_Fb.bits_per_pixel/8) - x_offset;
+
+    if (I_VideoBuffer == (byte *) DG_ScreenBuffer)
+    {
+        DG_DrawFrame();
+        return;
+    }
 
     /* DRAW SCREEN */
     line_in  = (unsigned char *) I_VideoBuffer;

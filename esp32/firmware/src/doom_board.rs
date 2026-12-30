@@ -4,6 +4,7 @@
 //! beim Start in den PSRAM geladen;
 //! Konfiguration und Spielstände liegen daneben unter `/daten/doom/`.
 
+use esp_idf_svc::sys;
 
 /// Ordner für Doom (Konfiguration, Spielstände), mit „/“ am Ende.
 pub const ORDNER: &str = "/daten/doom/";
@@ -12,6 +13,14 @@ pub const ORDNER: &str = "/daten/doom/";
 pub const WAD_DATEI: &str = "/daten/doom/DOOM1.WAD";
 /// Auf der SD-Karte (fehlt sie in /daten, wird sie von hier geladen).
 pub const WAD_SD: &str = "/sdcard/ESP32-OS/doom/DOOM1.WAD";
+
+/// Platz für Dooms Bild (`N` Byte, genullt) im internen RAM: Wände zeichnet
+/// Doom Spalte um Spalte, fast jeder Punkt liegt in einer anderen Cachezeile
+/// (K366). Zu holen, bevor die Bildstreifen ihn zerstückeln.
+pub fn bild_platz<const N: usize>() -> Option<&'static mut [u8; N]> {
+    // SAFETY: genullte Bytes sind ein gültiges Feld; niemand gibt sie frei.
+    unsafe { (sys::heap_caps_aligned_calloc(128, 1, N, sys::MALLOC_CAP_INTERNAL | sys::MALLOC_CAP_8BIT) as *mut [u8; N]).as_mut() }
+}
 
 /// DOOM1.WAD in den PSRAM laden: aus /daten, sonst von der SD-Karte.
 /// Prüft den WAD-Kopf.

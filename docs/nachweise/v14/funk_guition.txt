@@ -1,0 +1,24 @@
+Guition, 29.12.2026: Download vom PC (je 14 s) mit fünf Funkeinstellungen, vier Runden.
+Art 0 wie ausgeliefert (802.11ax, 20 MHz, 20 dBm, keine Pausen), 1 mit 40 MHz, 2 ohne 802.11ax, 3 volle Sendeleistung, 4 mit Funkpausen.
+Der Treiber behält auch bei Art 3 seine 20 dBm.
+
+Runde 0 Art 0: 28165 kbit/s, Signal -58 dBm, PHY 0x88, da nach 2513 ms
+Runde 0 Art 1: 28221 kbit/s, Signal -58 dBm, PHY 0x88, da nach 3011 ms
+Runde 0 Art 2: 27764 kbit/s, Signal -58 dBm, PHY 0x84, da nach 3011 ms
+Runde 0 Art 3: 27530 kbit/s, Signal -58 dBm, PHY 0x88, da nach 3011 ms
+Runde 0 Art 4: 28280 kbit/s, Signal -58 dBm, PHY 0x88, da nach 2517 ms
+Runde 1 Art 0: 28433 kbit/s, Signal -58 dBm, PHY 0x88, da nach 2511 ms
+Runde 1 Art 1: 27751 kbit/s, Signal -58 dBm, PHY 0x88, da nach 3012 ms
+Runde 1 Art 2: 28271 kbit/s, Signal -58 dBm, PHY 0x84, da nach 3014 ms
+Runde 1 Art 3: 28442 kbit/s, Signal -58 dBm, PHY 0x88, da nach 3012 ms
+Runde 1 Art 4: 27759 kbit/s, Signal -59 dBm, PHY 0x88, da nach 2511 ms
+Runde 2 Art 0: 27928 kbit/s, Signal -58 dBm, PHY 0x88, da nach 3012 ms
+Runde 2 Art 1: 28381 kbit/s, Signal -58 dBm, PHY 0x88, da nach 3011 ms
+Runde 2 Art 2: 28481 kbit/s, Signal -58 dBm, PHY 0x84, da nach 3010 ms
+Runde 2 Art 3: 27833 kbit/s, Signal -58 dBm, PHY 0x88, da nach 3012 ms
+Runde 2 Art 4: 28405 kbit/s, Signal -58 dBm, PHY 0x88, da nach 2510 ms
+Runde 3 Art 0: 28409 kbit/s, Signal -58 dBm, PHY 0x88, da nach 2510 ms
+Runde 3 Art 1: 27456 kbit/s, Signal -58 dBm, PHY 0x88, da nach 3011 ms
+Runde 3 Art 2: 28073 kbit/s, Signal -58 dBm, PHY 0x84, da nach 3011 ms
+Runde 3 Art 3: 28445 kbit/s, Signal -58 dBm, PHY 0x88, da nach 3011 ms
+Runde 3 Art 4: 28446 kbit/s, Signal -58 dBm, PHY 0x88, da nach 2513 ms

@@ -1,11 +1,12 @@
 # Changelog
 
-## 1.4 (not released yet)
+## 1.4 (2026-12-30)
 
 The default style *KolibriOS* keeps its look. Unless noted otherwise, what is new here needs the style *Liquid Glass* or *Plain* (Settings > Personalise); the full resolution, the speed-ups, the Wi-Fi map, the speed test, skipping within a track, Files over Wi-Fi, the time zone, hidden networks, the microSD card while running, snooze, changing appointments, double tap to zoom, WebP pictures, the browser, the room temperature and the fixes apply to every style.
 
 - **Sharp (new):** text, icons, wallpapers and windows use every pixel of the display: 1280×720 on the Waveshare, 800×480 on the Guition. Before, a picture of 640×360 was enlarged. The black bars on the Guition are gone; the 10.1-inch board should fill its 1280×800 pixels too (not checked on a board yet). The style *KolibriOS* keeps its pixel look. In the games the 3D scene is still enlarged, menus and text are sharp.
 - **Smoother (new):** the Waveshare display runs at 66 instead of 55 Hz. Opening, dragging and scrolling keep up with the display far better on both boards.
+- **Games (new):** on the Waveshare, Pudding Panic and Doom show a new picture at every refresh of the display, 55 per second. Quake and Cube World show 33 per second instead of 27. A level of Pudding Panic no longer starts with a short stutter.
 - **Under your finger (new):** calendar months, photos and PDF pages move with your finger, and the next page comes in beside them. Doom draws pictures between its 35 steps per second, so movement is even; the game itself is unchanged.
 - **Faster start:** the device no longer waits 3 seconds for a microSD card if there was none at the last start.
 - **New look, your choice:** Settings > Personalise has three styles. *KolibriOS* is the look you know, with the hummingbird, and stays the default. *Liquid Glass* is new: clear glass panels that bend and blur the wallpaper behind them, smooth fonts, round controls. *Plain* is the same layout without transparency. Light, dark or automatic in all three.
@@ -19,6 +20,8 @@ The default style *KolibriOS* keeps its look. Unless noted otherwise, what is ne
 - **Widgets (new):** the next appointment of today or tomorrow, and a month sheet with today and the days with appointments marked (off by default). Tap either to open the calendar. Two large ones show the start of your last note and a photo that changes every ten minutes (also off by default).
 - **Widget stacks (new):** widgets that do not fit lie behind one of the same size. Dots show how many; swipe up or down on it to see the next one. The one you chose is still on top after a restart.
 - **Pictures (new):** the program opens with a gallery: thumbnails of your photos, drawings and screenshots, newest first. Tap one, browse through all of them, and go back to where you were. The three dots on a picture set it as wallpaper or delete it.
+- **Very large pictures:** progressive JPEG, GIF and BMP files that used to end with “picture too large” now open, scaled down (48 megapixels in 3.2 s on the Guition). Long GIF animations play to the end, and every picture appears in one piece.
+- **Remote control:** a pause in the Wi-Fi no longer turns a swipe into a long press, and when the connection breaks, a touch that is still held counts for nothing. The picture on the PC keeps moving while a web page scrolls. Escape also closes the “Open file” window.
 - **Files (new):** select several files at once to copy, move or delete them. Copying shows how far it is and can be cancelled; nothing half-copied stays behind, and a moved file is deleted only after it has been copied completely. There is one recycle bin for the microSD card and the internal storage, and lists update by themselves.
 - **Copy and paste in Notes (new):** press and hold a word to select it, drag the handles, then cut, copy or paste.
 - **Small games go on where you left off (new):** close the window whenever you like, the game is still there next time. A tap on *New game* can be taken back or asks first. Cards in Solitaire can be dragged, Sudoku has pencil marks, and the level you chose stays.

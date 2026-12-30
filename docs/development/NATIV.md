@@ -20,6 +20,9 @@ Den Takt für das Waveshare liefert 480 MHz / 7 = 68,57 MHz
 Bildrate dieselben. Die APLL geht nicht: Sie rastet ein, der DSI-Teil des
 ESP32-P4 rev 1.3 bekommt von ihr aber keinen Takt, die Anzeige steht.
 
+Nur in Pudding PANIK läuft das Waveshare mit 55,0 Hz (`DPI_SPIEL`:
+480 MHz / 8 = 60 MHz, 824 Takte je Zeile), siehe „Spiele“.
+
 ## Was der Speicher hergibt
 
 Ein volles Bild (RGB565, native Auflösung) bei laufender Anzeige:
@@ -254,3 +257,59 @@ darum drei volle Bilder.
 - `desktop/tests/kacheln.rs` vergleicht nach jedem Bild, was aus Kacheln
   zusammengesetzt wurde, mit dem ganzen Bild am Stück, auch beim
   Schliessen, Minimieren, Wiederherstellen und beim Fokuswechsel.
+
+## Spiele (K365, K366)
+
+Text zeichnen die Spiele in den Punkten des Displays, die 3D-Szene in
+640 × 360 (Waveshare) oder 640 × 384 Punkten (Guition). Vergrössern und
+Drehen übernimmt der PPA, in Aufträgen von 32 Zeilen, sobald sie fertig sind.
+
+Wo die Zeit am Waveshare blieb (Zeitstrahl je Streifen, Auftrag und
+Textfenster): Der PPA ist nach 13 bis 14 ms durch, die CPU zeichnete aber bis
+21 ms Text und Knöpfe in den PSRAM. Zwei Drittel davon waren Knöpfe, Ringe und
+Balken. Was geholfen hat:
+
+* Text entsteht, während der PPA noch weiter unten arbeitet. Dafür darf der
+  Treiber nicht mehr ganze Fensterzeilen aus dem Cache werfen (`bild_cache.c`).
+* Über 600.000 Punkten gehören Knöpfe, Ringe und Kästen zur Szene, nur die
+  Schrift bleibt scharf (`nativ::GROSS`). Kleine Displays behalten alles scharf.
+* Grosse Buchstaben kosteten beim ersten Auftauchen je 15 bis 20 ms. Ein Faden
+  mit niedrigstem Vorrang malt sie vorab (`nativ::vorzeichnen`).
+* Würfelwelt baut je Bild höchstens einen Abschnitt neu.
+
+Pudding PANIK schafft damit jedes Bild in 15 bis 18 ms. Das passt nicht
+sicher in 15,1 ms (66 Hz), aber in 18,2 ms. Darum läuft das Display dort mit
+55 Hz und zeigt bei jedem Wechsel ein neues Bild, statt mit 66 Hz jedes
+zweite. Bei 57,8 Hz fiel es in vollen Szenen noch auf die halbe Rate.
+Schneller geht es nicht: Allein der PPA braucht 13 bis 14 ms.
+
+Fällt die nächste Stufe nur in der Bildrate ab (gleiche Szene, gleiche Sicht),
+wartet die Taktwahl länger, bevor sie herunterschaltet: Eine einzelne volle
+Stelle halbierte sonst für 5 s die Bildrate. Hinunter geht es erst, wenn
+einige Sekunden lang jedes zehnte Bild ausfällt oder die Arbeit 1,2-mal zu
+lang ist (`taktwahl::ZU_VIEL_TAKT`, `ZU_LANG_TAKT`).
+
+Doom (320 × 240) brauchte am Waveshare 17,2 ms je Bild und zeigte darum nur
+jedes zweite von 66. Drei Dinge brachten es auf 12 bis 13 ms:
+
+* Doom zeichnet Wände Spalte um Spalte, fast jeder Punkt liegt in einer anderen
+  Cachezeile. Sein Bild steht jetzt im internen RAM, geholt vor den
+  Bildstreifen, und wird nicht mehr umkopiert (`doom_board::bild_platz`).
+* Das Umrechnen der Palette hat für die gleiche Breite einen kurzen Weg
+  (`zeile_gleich`): 22 statt 49 Takte je Punkt. Das hilft auch Quake.
+* Kern 1, der fast alle Streifen ausgibt, bekommt dafür beide Puffer intern.
+
+| Doom am Waveshare | Bilder je Sekunde | ausgelassen |
+|---|---|---|
+| vorher, 66 Hz | 33 | 0 |
+| 55 Hz, ohne diese drei | 55 | 37 von 3000 |
+| 66 Hz, mit allen dreien | 66 | 15 von 3626 |
+| **55 Hz, mit allen dreien (Mittel 12,3 ms, längstes 19,5 ms)** | 55 | 0 von 3028 |
+
+Jeder der 35 Spielschritte je Sekunde kostet rund 5 ms mehr als ein
+Zwischenbild. Fallen zwei auf aufeinanderfolgende Bilder, reicht bei 66 Hz der
+Vorsprung manchmal nicht. Darum läuft auch Doom mit 55 Hz. Quake rechnet 18 ms
+je Bild und zeigt jedes zweite von 66, ohne Ausfall.
+
+Ein eigenes Programm für Videos gibt es nicht, und der Browser spielt keine ab
+(PLAN K264, K268). Bewegte Bilder sind GIF-Animationen (K358) und die Spiele.

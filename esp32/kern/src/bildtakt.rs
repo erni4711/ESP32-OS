@@ -11,8 +11,7 @@
 //! Bild (nichts geändert, Anzeige aus, Tests am PC), gilt [`OHNE_MS`].
 use crate::fenster::Welt;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::{Condvar, MutexGuard};
-use std::time::Duration;
+use std::sync::Condvar;
 
 /// So lange ohne neues Bild, bis ein Programm trotzdem weitermacht.
 pub(crate) const OHNE_MS: u64 = 16;
@@ -91,9 +90,9 @@ fn seit(z: &AtomicU32, jetzt: u64) -> u64 {
 }
 
 /// Bis zu `ms` auf ein Bild oder ein Ereignis warten (gibt die Welt frei).
-pub(crate) fn schlafen(g: MutexGuard<'static, Option<Welt>>, ms: u64) {
+pub(crate) fn schlafen(g: crate::fenster::Weltsperre, ms: u64) {
     crate::handuhr::legt_sich();
-    drop(WECKER.wait_timeout(g, Duration::from_millis(ms)).unwrap_or_else(|e| e.into_inner()));
+    drop(g.warten(&WECKER, ms));
 }
 
 /// Steht auf dem Schirm noch etwas aus? (Nur, wenn überhaupt jemand ausgibt.)

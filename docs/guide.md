@@ -2,7 +2,7 @@
 
 [Deutsch](anleitung.md)
 
-This guide takes you from an empty board to everyday use. It describes version **1.4**, which is not released yet, in the styles *Liquid Glass* and *Plain*. What is different in the style *KolibriOS* is listed [below](#the-style-kolibrios). Version 1.3 looks like that style and does not have everything described here; what is new in 1.4 is in the [README](../README.md#new-in-14).
+This guide takes you from an empty board to everyday use. It describes version **1.4** in the styles *Liquid Glass* and *Plain*. What is different in the style *KolibriOS* is listed [below](#the-style-kolibrios). Version 1.3 looks like that style and does not have everything described here; what is new in 1.4 is in the [README](../README.md#new-in-14).
 
 [Install](#install) · [First start](#first-start) · [Find your way around](#find-your-way-around) · [Make it yours](#make-it-yours) · [Programs](#programs) · [Files and the microSD card](#files-and-the-microsd-card) · [Back up your data](#back-up-your-data) · [Lock and sleep](#lock-and-sleep) · [Update](#update) · [Start over or go back](#start-over-or-go-back) · [If something goes wrong](#if-something-goes-wrong)
 

@@ -2350,7 +2350,7 @@ pub fn programm() {
             0 if !thema::oldschool() && k.veraltet(ui::farben().dunkel) => k.laden_erstes(ui::farben().dunkel),
             // … auch die Motive darin: Wer gleich nach dem Öffnen rollt, sah
             // sie eins nach dem andern erscheinen (K302)
-            0 if kern::zeit::nanos().saturating_sub(ruhig_seit) > 500_000_000 && !thema::oldschool() && k.unvollstaendig() => k.naechstes(ui::farben().dunkel),
+            0 if kern::zeit::nanos().saturating_sub(ruhig_seit) > 500_000_000 && !kern::blaettern::in_bewegung() && !thema::oldschool() && k.unvollstaendig() => k.naechstes(ui::farben().dunkel),
             0 if z.seite == Seite::Wlan => {
                 // Zustand (Verbindung, Signal) alle 0,5 s prüfen
                 let neu = kern::wlan::zustand();

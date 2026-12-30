@@ -56,10 +56,11 @@ const FLAECHEN: [([i32; 3], [i32; 3], [i32; 3], [i32; 3]); 6] = [
 /// kostet das Prüfen der Teile mehr, als es spart.)
 const TEIL: i32 = 8;
 
-const KANTE: usize = (ABSCHNITT + 1) as usize;
+const KANTE: usize = (TEIL + 1) as usize;
 
-/// Teilt Eckpunkte innerhalb eines Netzes (Gitter 17³). Statt die Tabelle
-/// je Abschnitt zu leeren, trägt jeder Eintrag die Nummer des Durchlaufs (einer je Teil).
+/// Teilt Eckpunkte innerhalb eines Teils (Gitter 9³; so passen alle Tabellen
+/// zusammen in den ersten Cache). Statt die Tabelle je Teil zu leeren, trägt
+/// jeder Eintrag die Nummer des Durchlaufs.
 struct Ecken {
     /// (Durchlauf << 16) | Eckpunkt-Index.
     index: Vec<u32>,
@@ -70,8 +71,9 @@ impl Ecken {
         Self { index: vec![0; KANTE * KANTE * KANTE] }
     }
 
-    fn ecke(&mut self, lauf: u32, m: &mut Mesh, basis: [i32; 3], p: [i32; 3]) -> u16 {
-        let l = [p[0] - basis[0], p[1] - basis[1], p[2] - basis[2]];
+    /// `von`: erste Ecke des Teils
+    fn ecke(&mut self, lauf: u32, m: &mut Mesh, von: [i32; 3], p: [i32; 3]) -> u16 {
+        let l = [p[0] - von[0], p[1] - von[1], p[2] - von[2]];
         let i = (l[1] as usize * KANTE + l[2] as usize) * KANTE + l[0] as usize;
         let e = self.index[i];
         if e >> 16 == lauf {
@@ -215,6 +217,7 @@ fn teil_in(w: &Welt, basis: [i32; 3], ab: [i32; 3], bauer: &mut Bauer, netze: &m
         bauer.lauf = 1;
     }
     let lauf = bauer.lauf;
+    let von = [basis[0] + ab[0], basis[1] + ab[1], basis[2] + ab[2]];
     let ecken = &mut bauer.ecken;
     for ly in ab[1]..ab[1] + TEIL {
         for lz in ab[2]..ab[2] + TEIL {
@@ -222,6 +225,12 @@ fn teil_in(w: &Welt, basis: [i32; 3], ab: [i32; 3], bauer: &mut Bauer, netze: &m
                 let (x, y, z) = (basis[0] + lx, basis[1] + ly, basis[2] + lz);
                 let b = w.block(x, y, z);
                 if b == Block::Luft {
+                    continue;
+                }
+                // Fast alles liegt unter der Erde: Wer nichts zeigt, ist hier
+                // schon fertig.
+                let nachbarn = w.nachbarn(x, y, z);
+                if !nachbarn.iter().any(|&nb| sichtbar(b, nb)) {
                     continue;
                 }
                 let ziel = match b {
@@ -233,8 +242,7 @@ fn teil_in(w: &Welt, basis: [i32; 3], ab: [i32; 3], bauer: &mut Bauer, netze: &m
                 // Laub kräftiger gestreut (wirkt wie Blätterwerk).
                 let streu = if b == Block::Laub { 0.76 + 0.42 * z0 } else { 0.93 + 0.14 * z0 };
                 for (richtung, &(n, u, v, o)) in FLAECHEN.iter().enumerate() {
-                    let nb = w.block(x + n[0], y + n[1], z + n[2]);
-                    if !sichtbar(b, nb) {
+                    if !sichtbar(b, nachbarn[richtung]) {
                         continue;
                     }
                     let seite = match n[1] {
@@ -267,7 +275,7 @@ fn teil_in(w: &Welt, basis: [i32; 3], ab: [i32; 3], bauer: &mut Bauer, netze: &m
                         1 => (&mut netze.durch, &mut ecken[6]),
                         _ => (&mut netze.licht, &mut ecken[7]),
                     };
-                    let i = [e.ecke(lauf, m, basis, pts[0]), e.ecke(lauf, m, basis, pts[1]), e.ecke(lauf, m, basis, pts[2]), e.ecke(lauf, m, basis, pts[3])];
+                    let i = [e.ecke(lauf, m, von, pts[0]), e.ecke(lauf, m, von, pts[1]), e.ecke(lauf, m, von, pts[2]), e.ecke(lauf, m, von, pts[3])];
                     let hell = |k: [usize; 3]| {
                         let s = (aos[k[0]] + aos[k[1]] + aos[k[2]]) as f32 / 3.0;
                         mal(farbe, licht * streu * (1.0 - 0.14 * s))

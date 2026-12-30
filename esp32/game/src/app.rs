@@ -151,7 +151,8 @@ pub struct FrameData {
 /// beim Zeichnen der Streifen, direkt in den (internen) Streifenspeicher –
 /// so trägt der zweite Kern die Arbeit, während der erste schon das nächste
 /// Bild des Spiels rechnet. Für die Breite 1,5-fach gibt es einen schnellen
-/// Weg (2 Quellpunkte → 3 Bildpunkte).
+/// Weg (2 Quellpunkte → 3 Bildpunkte), für die gleiche Breite einen noch
+/// kürzeren (Doom und Quake auf dem Board, K366: vorher 49 Takte je Punkt).
 struct PalBild {
     w: usize,
     h: usize,
@@ -171,6 +172,35 @@ struct PalBild {
 #[inline(always)]
 fn mitte565(a: u16, b: u16) -> u16 {
     ((a & 0xF7DE) >> 1) + ((b & 0xF7DE) >> 1)
+}
+
+/// Eine Zeile in gleicher Breite: Farben zu den Indizes `oben`, mit `unten`
+/// gemittelt mit der nächsten Zeile. Je zwei Punkte in einem Wort.
+fn zeile_gleich(pal: &[u16; 256], oben: &[u8], unten: Option<&[u8]>, out: &mut [u16]) {
+    let paar = |q: &[u8; 2]| pal[q[0] as usize] as u32 | (pal[q[1] as usize] as u32) << 16;
+    let n = out.len().min(oben.len());
+    let (ziel, rest) = out[..n].as_chunks_mut::<2>();
+    let (o2, o1) = oben[..n].as_chunks::<2>();
+    match unten {
+        Some(u) => {
+            let (u2, u1) = u[..n].as_chunks::<2>();
+            for ((z, a), b) in ziel.iter_mut().zip(o2).zip(u2) {
+                let v = ((paar(a) & 0xF7DE_F7DE) >> 1) + ((paar(b) & 0xF7DE_F7DE) >> 1);
+                *z = [v as u16, (v >> 16) as u16];
+            }
+            for ((z, &a), &b) in rest.iter_mut().zip(o1).zip(u1) {
+                *z = mitte565(pal[a as usize], pal[b as usize]);
+            }
+        }
+        None => {
+            for (z, a) in ziel.iter_mut().zip(o2) {
+                *z = [pal[a[0] as usize], pal[a[1] as usize]];
+            }
+            for (z, &a) in rest.iter_mut().zip(o1) {
+                *z = pal[a as usize];
+            }
+        }
+    }
 }
 
 impl PalBild {
@@ -231,6 +261,12 @@ impl PalBild {
             let m = self.zeilen[y - zy];
             let sy = (m >> 1) as usize;
             let out = &mut t.color[r * t.w + zx..r * t.w + x1];
+            if zw == self.w {
+                let quelle = |y: usize| &self.px[y * self.w..(y + 1) * self.w];
+                let unten = (m & 1 != 0).then(|| quelle((sy + 1).min(self.h - 1)));
+                zeile_gleich(&self.pal, quelle(sy), unten, out);
+                continue;
+            }
             self.zeile(sy, out);
             if m & 1 != 0 && n <= zweite.len() {
                 let b = &mut zweite[..n];
@@ -1448,6 +1484,7 @@ impl App {
 
     /// HUD bzw. Menü und FPS-Anzeige einmal aufzeichnen; jeder Streifen
     /// spielt davon nur ab, was ihn berührt.
+    #[cfg_attr(target_os = "espidf", optimize(size))]
     fn record_overlay(&mut self, w: usize, h: usize) {
         let (w, h, s) = if nativ::panel().is_some() {
             (logical_w() * gfx::MAX_SCALE, logical_h() * gfx::MAX_SCALE, gfx::MAX_SCALE)
@@ -1563,6 +1600,7 @@ impl App {
         }
     }
 
+    #[cfg_attr(target_os = "espidf", optimize(size))]
     fn draw_hud(&self, c: &mut Canvas) {
         let g = &self.game;
         let d = HudData {
@@ -1589,6 +1627,7 @@ impl App {
         hud::draw(c, &d, &g.messages);
     }
 
+    #[cfg_attr(target_os = "espidf", optimize(size))]
     fn draw_items(&self, c: &mut Canvas) {
         let (items, n) = self.items();
         let (top, zeile) = (self.menu_top(), self.zeile());
@@ -2062,6 +2101,46 @@ mod tests {
 
     /// Palettenbild (Doom): vergrössert ins Zielrechteck, Zwischenspalten
     /// gemittelt, ausserhalb bleibt der Hintergrund; in Streifen gezeichnet.
+    /// K366: Der kurze Weg für die gleiche Breite rechnet dasselbe wie der
+    /// allgemeine, auch bei ungerader Breite und am rechten Rand.
+    #[test]
+    fn palettenbild_gleich_breit() {
+        let mut pal = [0u16; 256];
+        for (i, p) in pal.iter_mut().enumerate() {
+            *p = (i as u16).wrapping_mul(0x9E37) ^ 0x5A5A;
+        }
+        for (w, breit) in [(320usize, 320usize), (33, 33), (33, 20)] {
+            let px: Vec<u8> = (0..w * 5).map(|i| (i * 37 % 251) as u8).collect();
+            let mut b = PalBild {
+                w,
+                h: 5,
+                ziel: (0, 0, w as i32, 6),
+                nummer: 0,
+                spalten: Vec::new(),
+                zeilen: Vec::new(),
+                anderthalb: false,
+                px,
+                pal,
+                aktiv: true,
+            };
+            PalBild::abbildung(w, w, &mut b.spalten);
+            PalBild::abbildung(5, 6, &mut b.zeilen);
+            assert!(b.zeilen.iter().any(|m| m & 1 != 0) && b.zeilen.iter().any(|m| m & 1 == 0));
+            let (mut farbe, mut tiefe) = (vec![0u16; breit * 6], vec![0u16; breit * 6]);
+            b.zeichne(&mut Target::new(&mut farbe, &mut tiefe, breit, 6));
+            let (mut soll, mut zweite) = (vec![0u16; w], vec![0u16; w]);
+            for y in 0..6 {
+                let m = b.zeilen[y];
+                b.zeile((m >> 1) as usize, &mut soll);
+                if m & 1 != 0 {
+                    b.zeile(((m >> 1) as usize + 1).min(4), &mut zweite);
+                    soll.iter_mut().zip(&zweite).for_each(|(o, &v)| *o = mitte565(*o, v));
+                }
+                assert_eq!(farbe[y * breit..(y + 1) * breit], soll[..breit], "Breite {w}, Zeile {y}");
+            }
+        }
+    }
+
     #[test]
     fn palettenbild_wird_vergroessert() {
         let (w, h) = (64, 24);

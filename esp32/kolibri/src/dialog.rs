@@ -419,6 +419,9 @@ fn dialog_lauf(modus: Modus, pfad: String, name: String, groesse: (u32, u32), la
             1 => zeichnen(&mut l, &mut feld),
             2 => {
                 let k = sys::taste();
+                if k & 0xFF == 0 && k >> 8 & 0xFF == 27 {
+                    return None;
+                }
                 if modus == Modus::Speichern {
                     edit_box_key(&mut feld, k);
                 }

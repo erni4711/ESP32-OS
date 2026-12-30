@@ -20,7 +20,7 @@
 
 ESP32-OS is a KolibriOS-compatible system that runs natively on the microcontroller, without an emulator. It turns a [5-inch Waveshare or a 4.3-inch Guition board](#supported-boards) into a small touch computer. It is free and open source, and stays that way ([support it](#support-esp32-os)).
 
-The picture shows the Liquid Glass style of version 1.4, which is **not released yet**. The version you can install now is 1.3. It looks like the KolibriOS style, the first one below.
+The picture shows the style *Liquid Glass*. A new device starts in the style *KolibriOS*, the first one below, unless you pick another one in the first-run setup. You can switch at any time under *Settings → Personalise*.
 
 ## Three styles
 
@@ -64,12 +64,12 @@ You need one of the two [supported boards](#supported-boards) with chip revision
 
 1. **Connect the board.** Waveshare: the port marked *USB TO UART* (on the computer it is called *USB-Enhanced-SERIAL CH343* or *USB Single Serial*). Guition: the port that shows up as *USB JTAG/serial debug unit*.
 2. **Open the [web flasher](https://theunkn0wnc0de.github.io/ESP32-OS/)**, choose your board, click *Connect*, pick the port and click *Install ESP32-OS*. Leave *Erase device* unticked unless you want to delete everything on the internal storage, click *Next*, then *Install*. It installs the latest release and takes a few minutes. Whatever was on the board before is overwritten; to keep the original firmware, [save it first](#go-back).
-3. **Press RESET.** The device asks for language, keyboard, Wi-Fi and time (from 1.4 also for the look and the time zone). Then the desktop opens. The [user guide](docs/guide.md) shows what to do next.
+3. **Press RESET.** The device asks for language, look, keyboard, Wi-Fi, time zone and time. Then the desktop opens. The [user guide](docs/guide.md) shows what to do next.
 
 <details>
 <summary><b>Optional: a microSD card</b> for games, music, photos and backups</summary>
 
-A card gives you room for games, music, photos and backups. It must be formatted as **FAT32**. Cards with 64 GB or more usually come as exFAT, which is not recognised; Windows often offers FAT32 only up to 32 GB, so a larger card may need a separate formatting tool. Insert the card before you switch the device on (from 1.4 it also works while running, see below). For Doom and Quake, copy the shareware files `DOOM1.WAD` (Doom 1.9) to `ESP32-OS/doom/` and `pak0.pak` (Quake 1.06) to `ESP32-OS/quake/` on the card, and leave the card in the device; the files are not included ([where to get them](docs/guide.md#files-and-the-microsd-card)).
+A card gives you room for games, music, photos and backups. It must be formatted as **FAT32**. Cards with 64 GB or more usually come as exFAT, which is not recognised; Windows often offers FAT32 only up to 32 GB, so a larger card may need a separate formatting tool. Insert the card before you switch the device on, or insert it later and open *Settings → Storage*. For Doom and Quake, copy the shareware files `DOOM1.WAD` (Doom 1.9) to `ESP32-OS/doom/` and `pak0.pak` (Quake 1.06) to `ESP32-OS/quake/` on the card, and leave the card in the device; the files are not included ([where to get them](docs/guide.md#files-and-the-microsd-card)).
 
 </details>
 
@@ -243,7 +243,7 @@ ESP32-OS re-implements the KolibriOS system functions in Rust instead of emulati
 | Wi-Fi 6 | Via the ESP32-C6 (2.4 GHz): scan and connect by touch, remembered networks, time via NTP |
 | Browser | NetSurf 3.11, HTTPS with certificate check, tabs, bookmarks, history, downloads, zoom, forms, JavaScript (QuickJS-ng: DOM, events, timers, fetch, cookies, localStorage), from 1.4 also SVG and WebP pictures |
 | All games | Pudding Panic and Cube World (in 1.3 still called Pudding-Panik and Würfelwelt), Doom, Quake, started from the desktop; Number Slide, Mine Field, Sudoku, Four in a Row, Snake, Pairs, Solitaire and Chess (in a window) |
-| Updates | Firmware update over Wi-Fi from GitHub releases with SHA-256 check and rollback; tested on the board, for example from 1.2 to 1.3 ([log](docs/nachweise/v13/update_guition_1.2_auf_1.3.txt)) |
+| Updates | Firmware update over Wi-Fi from GitHub releases with SHA-256 check and rollback; tested on the board, for example from 1.3 to 1.4 ([log](docs/nachweise/v14/update_guition_1.3_auf_1.4.txt), German) |
 
 </details>
 
@@ -260,7 +260,7 @@ and restart to restore the normal pool. The browser remains in the firmware.
 
 ### New in 1.4
 
-Not released yet; until then you can [build it from source](#building). Unless noted otherwise, this needs the style *Liquid Glass* or *Plain* (Settings > Personalise). All details are in the [changelog](CHANGELOG.md).
+Unless noted otherwise, this needs the style *Liquid Glass* or *Plain* (Settings > Personalise). All details are in the [changelog](CHANGELOG.md).
 
 <details>
 <summary>Changes in 1.4</summary>
@@ -329,18 +329,18 @@ Not released yet; until then you can [build it from source](#building). Unless n
 
 ## Measured
 
-On real boards. Unless noted otherwise: Waveshare, chip revision v1.x, 360 MHz, release 1.3 or earlier. Rows marked *1.4* come from the development version and are measured again for the release.
+On real boards. Unless noted otherwise: Waveshare, chip revision v1.x, 360 MHz, release 1.3 or earlier. Rows marked *1.4* were measured with the last builds before the release of 1.4.
 
 | | Value | Evidence |
 |---|---|---|
 | Power-on to desktop | 3.5 s with a microSD card, about 6.5 s without (the Waveshare waits 3 s for one); Guition 2.9 s | [o4_1_apps_log.txt](docs/nachweise/o4/o4_1_apps_log.txt), [starttest_release_v1.3.txt](docs/nachweise/v13/starttest_release_v1.3.txt) |
 | Power-on to desktop, *1.4* | 2.6 s (Waveshare) and 2.1 s (Guition). From the start screen to the desktop it takes 0.66 s and 0.52 s | [start_entwicklungsstand.txt](docs/nachweise/v14/start_entwicklungsstand.txt) |
 | Display, *1.4* | 1280×720 at 66.1 Hz (Waveshare), 800×480 at 60.5 Hz (Guition) | [h1/](docs/nachweise/h1/) |
-| Smooth movement, *1.4* | Dropped pictures while opening, dragging and scrolling, automatic run with about 150 movements: Guition 0 of 4,938, Waveshare 7 of 6,762 | [Guition](docs/nachweise/h3/guition_vergleich.md), [Waveshare](docs/nachweise/h3/waveshare_vergleich.md) (German, before and after) |
+| Smooth movement, *1.4* | Dropped pictures while opening, dragging and scrolling, automatic run with about 150 movements: Guition 0 of 5,026, Waveshare 2 of 6,848 | [Guition](docs/nachweise/h3/guition_vergleich.md), [Waveshare](docs/nachweise/h3/waveshare_vergleich.md) (German, before and after) |
 | Browser scrolling | 32 frames/s (Wikipedia article) | [o1_scroll_log.txt](docs/nachweise/o1/o1_scroll_log.txt) |
 | PDF page (A4 with photo, text, shapes) | 0.24 s | [z1_board_log.txt](docs/nachweise/z1/z1_board_log.txt) |
 | Games | Pudding Panic 55, Doom 55 (the limit of the display before 1.4), Cube World 27.6, Quake 27.5 frames/s | [o4/](docs/nachweise/o4/) |
-| Games, *1.4* | Guition: Pudding Panic 60, Cube World 30 frames/s, both at 640×384 | [PLAN.md](docs/development/PLAN.md) (German) |
+| Games, *1.4* | Waveshare: Pudding Panic 55, Doom 55, Cube World 33, Quake 33 frames/s. Guition: Pudding Panic 60, Cube World 30 frames/s. 3D scenes at 640×360 and 640×384, Doom and Quake in their own 320×200 and 320×240 | [spiele.txt](docs/nachweise/v14/spiele.txt) (German) |
 | Wi-Fi throughput (TCP) | 11.6 Mbit/s to the board, 9.8 Mbit/s from the board | [w8_durchsatz.txt](docs/nachweise/w8_durchsatz.txt) |
 | Endurance | 40 + 35 min with release 1.3 on the Guition (34 programs, menu, browser; 928 program starts): 0 crashes, 0 resets, internal RAM stable (197 → 204 KB) | [dauerlauf_guition_v1.3.txt](docs/nachweise/v13/dauerlauf_guition_v1.3.txt) |
 | Stress test, *1.4* | 30 min on both boards at the same time, programs opened, dragged and closed without a pause: 0 crashes, 0 resets, no memory lost | [Waveshare](docs/nachweise/v14/stress_waveshare.txt), [Guition](docs/nachweise/v14/stress_guition.txt) (German) |
@@ -351,7 +351,7 @@ On real boards. Unless noted otherwise: Waveshare, chip revision v1.x, 360 MHz, 
 - The browser has 10.5 MB of memory (12.5 MB on the Guition). Large web applications do not load; some web APIs are missing. Files cannot be uploaded to web pages.
 - The PDF viewer draws embedded TrueType, CFF and Type 1 fonts and CCITT fax images and opens files up to 2 GB (over 4 MB read in blocks); JBIG2 and JPEG 2000 images are shown as a grey placeholder.
 - The browser lays out grids in a simplified way: rows are as high as their content (no `grid-template-rows`). There are no animations (transitions jump to their end state), and a box shows only one of its shadows. SVG pictures appear without text, filters and masks. Very long pages are cut off.
-- The image viewer scales large JPEG and PNG photos down while decoding (JPEG by 1/2, 1/4 or 1/8). A 12-megapixel phone photo opens in 5.9 s, a 48-megapixel image in 11.4 s; 39 to 45 % of that is reading the microSD card ([p2g_messung.txt](docs/nachweise/p2_gross/p2g_messung.txt)). Progressive JPEGs need more memory: 12 megapixels open, 48 megapixels are refused. GIF and BMP open up to about 0.85 megapixels.
+- The image viewer scales large JPEG and PNG photos down while decoding (JPEG by 1/2, 1/4 or 1/8). A 12-megapixel phone photo opens in 5.9 s, a 48-megapixel image in 11.4 s; 39 to 45 % of that is reading the microSD card ([p2g_messung.txt](docs/nachweise/p2_gross/p2g_messung.txt)). Since 1.4 large progressive JPEG, GIF and BMP files are scaled down too: on the Guition a progressive JPEG with 48 megapixels opens in 3.2 s, a GIF or BMP with 12 megapixels in under 3 s ([measurement](docs/nachweise/v14/grosse_bilder_guition.txt)). Long GIF animations are decoded picture by picture; when the whole picture changes every time, the Guition manages about 10 pictures per second at 480 × 270.
 - All programs share one address space. A faulty program is stopped and reported, but can still disturb the system.
 - AAC in Radio and Music means AAC-LC in mono or stereo. Stations in HE-AAC play without their highest tones (only the AAC-LC core is decoded, SBR is skipped), HE-AAC v2 also in mono. AAC files show neither artist nor cover.
 - No battery gauge chip and no camera module on the boards. The Waveshare measures its battery voltage itself since 1.3 (the charging state is not visible to the software).

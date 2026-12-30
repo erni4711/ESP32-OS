@@ -52,6 +52,8 @@ pub const DSI_LANE_MBPS: u32 = 550;
 /// per second.
 pub const DPI_CLOCK_MHZ: f32 = 34.0;
 pub const DPI_PLL_TEILER: Option<u32> = None;
+/// (die Zeit reicht: 12,7 von 16,5 ms)
+pub const DPI_SPIEL: Option<(u32, u32)> = None;
 pub const HSYNC_PULSE: u32 = 12;
 pub const HSYNC_BACK: u32 = 42;
 pub const HSYNC_FRONT: u32 = 42;

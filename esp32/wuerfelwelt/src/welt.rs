@@ -155,7 +155,8 @@ pub struct Welt {
     pub saat: u32,
     aenderungen: BTreeMap<u32, u8>,
     /// Abschnitte, deren Netz neu gebaut werden muss.
-    schmutzig: Vec<bool>,
+    /// 0: aktuell, sonst neu zu bauen, das Höchste zuerst (siehe [`Welt::markieren`])
+    schmutzig: Vec<u8>,
 }
 
 fn idx(x: i32, y: i32, z: i32) -> usize {
@@ -230,7 +231,7 @@ impl Welt {
             b: vec![0u8; (GX * GY * GZ) as usize],
             saat,
             aenderungen: BTreeMap::new(),
-            schmutzig: vec![true; (NX * NY * NZ) as usize],
+            schmutzig: vec![1; (NX * NY * NZ) as usize],
         };
         for z in 0..GZ {
             for x in 0..GX {
@@ -330,6 +331,19 @@ impl Welt {
         Block::aus_u8(self.b[idx(x, y, z)])
     }
 
+    /// Die sechs Nachbarn in der Reihenfolge +x, −x, +y, −y, +z, −z, im
+    /// Inneren der Welt ohne die Prüfung der Grenzen bei jedem.
+    #[inline]
+    pub fn nachbarn(&self, x: i32, y: i32, z: i32) -> [Block; 6] {
+        if (1..GX - 1).contains(&x) && (1..GY - 1).contains(&y) && (1..GZ - 1).contains(&z) {
+            let i = idx(x, y, z);
+            let (dx, dy, dz) = (idx(1, 0, 0), idx(0, 1, 0), idx(0, 0, 1));
+            [i + dx, i - dx, i + dy, i - dy, i + dz, i - dz].map(|i| Block::aus_u8(self.b[i]))
+        } else {
+            [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)].map(|(dx, dy, dz)| self.block(x + dx, y + dy, z + dz))
+        }
+    }
+
     /// Block setzen (nur innerhalb der Welt, Urgestein bleibt).
     pub fn setzen(&mut self, x: i32, y: i32, z: i32, b: Block) -> bool {
         if !self.drin(x, y, z) || y == 0 {
@@ -341,19 +355,26 @@ impl Welt {
         }
         self.b[i] = b as u8;
         self.aenderungen.insert(i as u32, b as u8);
-        self.markieren(x, y, z);
+        self.markieren(x, y, z, b.durchsichtig());
         true
     }
 
     /// Abschnitt des Blocks (und Nachbarn an der Grenze) neu bauen lassen.
-    fn markieren(&mut self, x: i32, y: i32, z: i32) {
+    /// Je Bild kommt nur einer dran; die Reihenfolge sorgt dafür, dass dabei
+    /// nie ein Loch zu sehen ist: Geht ein Block `weg`, zuerst die Nachbarn,
+    /// deren Flächen dahinter frei werden, sonst zuerst der eigene. Ganz am
+    /// Schluss, wo sich nur der Schatten an den Ecken ändert.
+    fn markieren(&mut self, x: i32, y: i32, z: i32, weg: bool) {
+        let eigener = abschnitt_index(x / ABSCHNITT, y / ABSCHNITT, z / ABSCHNITT);
         for dz in -1..=1 {
             for dy in -1..=1 {
                 for dx in -1..=1 {
                     let (px, py, pz) = (x + dx, y + dy, z + dz);
                     if self.drin(px, py, pz) {
                         let a = abschnitt_index(px / ABSCHNITT, py / ABSCHNITT, pz / ABSCHNITT);
-                        self.schmutzig[a] = true;
+                        let daneben = dx * dx + dy * dy + dz * dz == 1;
+                        let eile = if a == eigener { 2 } else if weg && daneben { 3 } else { 1 };
+                        self.schmutzig[a] = self.schmutzig[a].max(eile);
                     }
                 }
             }
@@ -362,21 +383,23 @@ impl Welt {
 
     /// Nächster Abschnitt, der neu gebaut werden muss (und als erledigt markiert).
     pub fn schmutziger_abschnitt(&mut self, nahe: (i32, i32, i32)) -> Option<(i32, i32, i32)> {
-        let mut best: Option<(i32, (i32, i32, i32))> = None;
+        let mut best: Option<((u8, i32), (i32, i32, i32))> = None;
         for az in 0..NZ {
             for ay in 0..NY {
                 for ax in 0..NX {
-                    if self.schmutzig[abschnitt_index(ax, ay, az)] {
+                    let eile = self.schmutzig[abschnitt_index(ax, ay, az)];
+                    if eile > 0 {
                         let d = (ax - nahe.0).abs() + (ay - nahe.1).abs() + (az - nahe.2).abs();
-                        if best.is_none_or(|(bd, _)| d < bd) {
-                            best = Some((d, (ax, ay, az)));
+                        let rang = (u8::MAX - eile, d);
+                        if best.is_none_or(|(b, _)| rang < b) {
+                            best = Some((rang, (ax, ay, az)));
                         }
                     }
                 }
             }
         }
         let (_, a) = best?;
-        self.schmutzig[abschnitt_index(a.0, a.1, a.2)] = false;
+        self.schmutzig[abschnitt_index(a.0, a.1, a.2)] = 0;
         Some(a)
     }
 
@@ -527,5 +550,36 @@ mod tests {
             n += 1;
         }
         assert_eq!(n, 2, "Grenze bei x = 16: beide Abschnitte");
+    }
+
+    /// Je Bild wird ein Abschnitt neu gebaut: Dazwischen darf nie ein Loch zu
+    /// sehen sein (K366).
+    #[test]
+    fn reihenfolge_ohne_loch() {
+        let mut w = Welt::erzeugen(5);
+        while w.schmutziger_abschnitt((0, 0, 0)).is_some() {}
+        let (x, y, z) = (16, 5, 47); // unter der Erde, Nachbarn bei x = 15 und z = 48
+        let eigener = (x / ABSCHNITT, y / ABSCHNITT, z / ABSCHNITT);
+        let alle = |w: &mut Welt| core::iter::from_fn(|| w.schmutziger_abschnitt(eigener)).collect::<Vec<_>>();
+        w.setzen(x, y, z, Block::Ziegel);
+        assert_eq!(alle(&mut w)[0], eigener, "gesetzt: zuerst der eigene");
+        assert!(w.setzen(x, y, z, Block::Luft));
+        let weg = alle(&mut w);
+        assert_eq!(weg.len(), 4, "zwei daneben, der eigene, einer über Eck");
+        assert_eq!(weg[2], eigener, "abgebaut: erst die beiden, deren Flächen frei werden");
+        assert!(weg[..2].contains(&(0, 0, 2)) && weg[..2].contains(&(1, 0, 3)));
+    }
+
+    #[test]
+    fn nachbarn_wie_einzeln() {
+        let w = Welt::erzeugen(9);
+        for x in [0, 1, 40, GX - 2, GX - 1] {
+            for z in [0, 1, 77, GZ - 2, GZ - 1] {
+                for y in 0..GY {
+                    let einzeln = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)].map(|(a, b, c)| w.block(x + a, y + b, z + c));
+                    assert_eq!(w.nachbarn(x, y, z), einzeln, "{x} {y} {z}");
+                }
+            }
+        }
     }
 }

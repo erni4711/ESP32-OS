@@ -13,7 +13,7 @@ canvas{touch-action:none;outline:none;border-radius:8px;box-shadow:0 4px 24px #0
 <div id=b><canvas id=c tabindex=0></canvas><div id=a hidden><div id=m></div><button id=n>@NEU@</button></div></div><input id=t autocapitalize=off autocomplete=off autocorrect=off spellcheck=false>
 <script>
 const $=i=>document.getElementById(i),c=$('c'),x=c.getContext('2d',{alpha:false}),t=$('t');
-let w,B=0,H=0,unten=0,fid=0,rad=0,letzt=0,ab=0,rest=null,zahl=0,byte=0;
+let w,B=0,H=0,unten=0,fid=0,rad=0,letzt=0,ab=0,rest=null,da='',zahl=0,byte=0;
 const F=new Uint32Array(65536);
 for(let i=0;i<65536;i++){const r=i>>11,g=i>>5&63,b=i&31;F[i]=(255<<24|(b<<3|b>>2)<<16|(g<<2|g>>4)<<8|(r<<3|r>>2))>>>0}
 function passen(){if(!B)return;const f=Math.min((innerWidth-8)/B,(innerHeight-60)/H),d=devicePixelRatio||1,z=f*d>=2,g=z?Math.floor(f*d)/d:f;c.style.width=B*g+'px';c.style.height=H*g+'px';c.style.imageRendering=z?'pixelated':'auto'}
@@ -30,10 +30,13 @@ w.onclose=e=>{$('s').textContent='';$('m').textContent=e.code==4000?'@ANDERER@':
 setInterval(()=>{if(w&&w.readyState==1)$('s').textContent=zahl?zahl+' @BILDER@/s, '+Math.round(byte/1024)+' KB/s':'';zahl=byte=0},1000);
 function ort(e){const r=c.getBoundingClientRect(),g=(v,m)=>Math.max(0,Math.min(m-1,Math.floor(v*m)));return g((e.clientX-r.left)/r.width,B)+','+g((e.clientY-r.top)/r.height,H)}
 // die rechte Maustaste ist wie Halten: Sie lässt erst nach 700 ms los
-c.onpointerdown=e=>{if(e.button==1)return;e.preventDefault();if(e.pointerType=='mouse')t.focus({preventScroll:true});if(unten)return;c.setPointerCapture(e.pointerId);unten=1;ab=performance.now();fid=e.pointerId;s('d'+ort(e))};
-c.onpointermove=e=>{if(!unten||e.pointerId!=fid||!e.buttons)return;const j=performance.now();rest=null;if(j-letzt<25){rest=ort(e);return}letzt=j;s('m'+ort(e))};
-setInterval(()=>{if(unten)s('p')},500);
-c.onpointerup=c.onpointercancel=e=>{if(!unten||e.pointerId!=fid)return;const los=()=>{unten=0;if(rest)s('m'+rest);rest=null;s('u')};e.button==2?setTimeout(los,700-performance.now()+ab):los()};
+c.onpointerdown=e=>{if(e.button==1)return;e.preventDefault();if(e.pointerType=='mouse')t.focus({preventScroll:true});if(unten)return;c.setPointerCapture(e.pointerId);unten=1;ab=performance.now();fid=e.pointerId;s('d'+(da=ort(e)))};
+c.onpointermove=e=>{if(!unten||e.pointerId!=fid||!e.buttons)return;const j=performance.now();rest=null;if(j-letzt<25){rest=ort(e);return}letzt=j;da=ort(e);wo()};
+// immer mit der Zeit seit dem Aufsetzen: So wird aus einem Tipp auch bei
+// stockendem WLAN kein langes Drücken
+const seit=()=>Math.round(performance.now()-ab),wo=()=>s('m'+da+','+seit());
+setInterval(()=>{if(unten){da=rest||da;rest=null;wo()}},100);
+c.onpointerup=c.onpointercancel=e=>{if(!unten||e.pointerId!=fid)return;const los=()=>{unten=0;if(rest){da=rest;wo()}rest=null;s('u'+seit())};e.button==2?setTimeout(los,700-performance.now()+ab):los()};
 c.oncontextmenu=e=>e.preventDefault();
 c.addEventListener('wheel',e=>{e.preventDefault();rad+=e.deltaMode?e.deltaY*40:e.deltaY;for(let i=0;i<5&&Math.abs(rad)>=80;i++){s('w'+ort(e)+','+Math.sign(rad));rad-=80*Math.sign(rad)}if(Math.abs(rad)>=80)rad=0},{passive:false});
 const T={Enter:1,Backspace:1,Tab:1,Escape:1,ArrowLeft:1,ArrowRight:1,ArrowUp:1,ArrowDown:1,Home:1,End:1,Delete:1,PageUp:1,PageDown:1};

@@ -15,16 +15,34 @@ static A: KernAlloc = KernAlloc;
 /// Das Fenster [`WER`] malt eine Stelle neu (Nummer; danach wieder 0).
 static FLECK: AtomicU32 = AtomicU32::new(0);
 static WER: AtomicU32 = AtomicU32::new(1);
+/// Nummer für das Programm, das gerade startet; es nimmt sie sich (dann 0).
+static NUMMER: AtomicU32 = AtomicU32::new(0);
 
-fn malen_lassen(fleck: u32) {
-    FLECK.store(fleck, SeqCst);
-    while FLECK.load(SeqCst) != 0 {
+/// Warten, bis `null` 0 ist, aber nicht ewig.
+fn bis_null(null: &AtomicU32, was: &str) {
+    let t = Instant::now();
+    while null.load(SeqCst) != 0 {
+        assert!(t.elapsed() < Duration::from_secs(60), "Zeitüberschreitung: {was}");
         std::thread::sleep(Duration::from_micros(200));
     }
 }
 
+fn malen_lassen(fleck: u32) {
+    FLECK.store(fleck, SeqCst);
+    bis_null(&FLECK, "malen");
+}
+
+/// „bunt“ Nummer `n` starten. (Zählte es selbst, wie viele laufen, bekamen
+/// auf einem ausgelasteten PC zwei dieselbe Nummer.)
+fn starten(n: u32) -> u32 {
+    NUMMER.store(n, SeqCst);
+    let pid = kern::starte_name("bunt").unwrap();
+    bis_null(&NUMMER, "Start");
+    pid
+}
+
 fn prog() {
-    let n = kern::liste().iter().filter(|p| p.name == "bunt").count() as u32;
+    let n = NUMMER.swap(0, SeqCst);
     loop {
         // (wer malen soll, ist gleich da: Eine Stufe dauert nur Millisekunden)
         let ereignis = if n == WER.load(SeqCst) && n > 1 { sys::pruefe_ereignis() } else { sys::warte_ereignis_max(1) };
@@ -105,9 +123,14 @@ fn wandern_ohne_spuren() {
             w.hg_daten = (0..64 * 40 * 3).map(|i| (120 + i * 7 % 131) as u8).collect();
             w.hintergrund_rendern();
         });
-        let pids: Vec<_> = (0..2)
-            .map(|_| {
-                let pid = kern::starte_name("bunt").unwrap();
+        let pids: Vec<_> = (1..=2)
+            .map(|n| {
+                let pid = starten(n);
+                let t = Instant::now();
+                while sys::fenster_liste().len() < n as usize {
+                    assert!(t.elapsed() < Duration::from_secs(60), "{m:?}: Fenster {n} erscheint nicht");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 std::thread::sleep(Duration::from_millis(150));
                 pid
             })
@@ -135,7 +158,7 @@ fn wandern_ohne_spuren() {
         // Verschoben oder zu, während es erscheint (und noch etwas tiefer steht)
         for zu in [false, true] {
             fenster::BEWEGUNG.store(true, SeqCst);
-            let pid = kern::starte_name("bunt").unwrap();
+            let pid = starten(3);
             // die ersten Stufen, dort liegt es am tiefsten
             let (t, mut stufen) = (Instant::now(), 0);
             while stufen < 3 {

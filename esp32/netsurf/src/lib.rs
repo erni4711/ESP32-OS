@@ -9872,8 +9872,18 @@ document.getElementById('r').innerHTML = '<div style=\"width:200px;height:100px;
     #[test]
     fn bild_verkleinert_dekodiert_bei_knappem_speicher() {
         let ordner = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../desktop/tests/bilder");
-        for (datei, t) in [("foto.jpg", 2u32), ("progressiv.jpg", 2), ("foto.jpg", 3), ("transparent.png", 2), ("../../../kolibri/tests/webp_bilder/foto.webp", 2)] {
-            let d = std::fs::read(ordner.join(datei)).expect("Testbild");
+        let kolibri = |name: &str| format!("../../../kolibri/tests/{name}");
+        for (datei, t) in [
+            ("foto.jpg".to_string(), 2u32),
+            ("progressiv.jpg".to_string(), 2),
+            ("foto.jpg".to_string(), 3),
+            ("transparent.png".to_string(), 2),
+            (kolibri("webp_bilder/foto.webp"), 2),
+            // K356: vorher fehlten GIF und BMP dann ganz
+            (kolibri("bilder/gif_ein.gif"), 2),
+            (kolibri("bilder/bmp_24.bmp"), 3),
+        ] {
+            let d = std::fs::read(ordner.join(&datei)).expect("Testbild");
             let (w, h) = kolibri::dekoder::masse(&d).expect("Masse");
             let (bw, bh) = (w.div_ceil(t), h.div_ceil(t));
             let zeile = bw as usize * 4;

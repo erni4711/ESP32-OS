@@ -354,6 +354,7 @@ fn zeichnen(o: &Ordner, apps: &[Anwendung], l: Lage, k: Option<&Kulisse>) {
 }
 
 /// Ordner des Desktops öffnen; mit „name“ hinter der Nummer gleich umbenennen.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn programm() {
     let a = kern::argumente();
     let mut teil = a.split_whitespace();

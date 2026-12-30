@@ -98,6 +98,26 @@ fn starten(name: &str, stapel: usize, heap: &Heap, fd: usize) -> Option<usize> {
     Some(Box::into_raw(g) as usize)
 }
 
+/// Für [`kern::fenster::VORRANG_ZURUECK`]: Läuft gerade ein Programm mit
+/// geliehenem Vorrang, bekommt es wieder seinen eigenen.
+pub fn vorrang_zurueck() -> bool {
+    if kern::prozess::eigene_tid().is_none() {
+        return false;
+    }
+    // SAFETY: betrifft nur den laufenden Task.
+    unsafe {
+        let da = sys::uxTaskPriorityGet(core::ptr::null_mut());
+        if da <= PRIO {
+            return false;
+        }
+        // (solange der eigene ein anderer ist, bliebe der geliehene: erst
+        // gleichziehen, dann beide senken)
+        sys::vTaskPrioritySet(core::ptr::null_mut(), da);
+        sys::vTaskPrioritySet(core::ptr::null_mut(), PRIO);
+    }
+    true
+}
+
 fn ausfuehren(f: Box<dyn FnOnce() + Send>) -> Lauf {
     f();
     Lauf::Normal

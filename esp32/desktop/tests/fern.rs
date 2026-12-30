@@ -12,6 +12,7 @@ use pudding_core::input::Input;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -30,6 +31,24 @@ static NACHEINANDER: Mutex<()> = Mutex::new(());
 /// Höhe des Bildschirms in logischen Punkten.
 fn hoehe() -> i32 {
     if kern::mass::display() == kern::mass::Mass::FUENF_VIERTEL { 384 } else { 360 }
+}
+
+/// Zeichnet sein Fenster immer wieder neu und lässt dazwischen nur kurze
+/// Pausen, wie der Browser beim Rollen am Waveshare.
+static MALER: kern::ProgrammEintrag = kern::ProgrammEintrag { name: "maler", heap_kb: 256, bild_kb: 0, stapel_kb: 64, start: maler };
+static MALT: AtomicBool = AtomicBool::new(true);
+
+fn maler() {
+    sys::fenster(100 << 16 | 299, 40 << 16 | 259, 0x01_00_00_00, 0, None);
+    let mut n = 0;
+    while MALT.load(Relaxed) {
+        n = (n + 8) & 0xFF;
+        sys::neuzeichnen(3);
+        sys::rechteck(300, 260, n << 16 | n << 8 | n);
+        std::thread::sleep(Duration::from_millis(30));
+        sys::neuzeichnen(2);
+        std::thread::sleep(Duration::from_millis(12));
+    }
 }
 
 fn uhr() -> u64 {
@@ -484,12 +503,72 @@ fn fernbedienung() {
     assert!(laengster < Duration::from_millis(300), "aus dem Tipp wurde langes Drücken: {laengster:?}");
     d.bis(|| b2.wie_bildschirm(), "wieder gleiches Bild");
 
-    // Abriss mit gehaltenem Finger: Der Finger bleibt nicht liegen
-    b2.aufsetzen((300, 200));
+    // Stockt das WLAN gleich nach dem Aufsetzen, bleibt ein Wisch ein Wisch
+    // (29.12.: Er galt als langes Drücken und startete am Waveshare ein Spiel).
+    // Der Startknopf nähme beides an, Tipp und langes Drücken
+    let menue = |d: &mut Lauf| {
+        d.warten(700);
+        offen("ESP32-OS")
+    };
+    let startknopf = (40, hoehe() - 20);
+    let (x, y) = (kern::mass::punkte(200), kern::mass::punkte(60));
+    if menue(&mut d) {
+        b2.klick(startknopf);
+        d.bis(|| !offen("ESP32-OS"), "Menü zu");
+        d.warten(400);
+    }
+    b2.aufsetzen(startknopf);
+    d.warten(900);
+    b2.sende(&format!("m{x},{y},120"));
+    b2.sende("u140");
+    assert!(!menue(&mut d), "aus dem Wisch wurde ein Druck auf den Startknopf");
+    // Bleibt der Browser ganz weg, gilt der Finger als weg, nicht als Tipp,
+    // und was später doch noch kommt, setzt nicht neu auf
+    b2.aufsetzen(startknopf);
+    d.bis(|| sys::eingabe::beruehrung().is_some(), "ferner Finger liegt auf");
+    d.bis(|| sys::eingabe::beruehrung().is_none(), "ohne Lebenszeichen gilt er als weg");
+    b2.sende(&format!("m{x},{y},2600"));
+    b2.sende("u2700");
+    assert!(!menue(&mut d), "aus dem Abriss wurde ein Tipp");
+    // Rechte Maustaste und Halten: langes Drücken, auch wenn alles auf
+    // einmal ankommt
+    b2.aufsetzen(startknopf);
+    b2.sende("u700");
+    assert!(menue(&mut d), "langes Drücken am Stück");
+    b2.klick(startknopf);
+    d.bis(|| !offen("ESP32-OS"), "Menü zu");
+    d.warten(400);
+
+    // Zeichnet ein Programm fast ohne Pause, geht es trotzdem überall weiter:
+    // Wer nach jeder Unterbrechung wieder oben anfängt, kommt nie nach unten
+    // (29.12.: Beim Rollen im Browser stand das Bild am Waveshare 1,2 s)
+    let punkt = |y: i32| b2.bild.lock().unwrap()[kern::mass::punkte(y) as usize * kern::mass::punkte(640) as usize + kern::mass::punkte(250) as usize];
+    kern::starte(&MALER).unwrap();
+    d.bis(|| offen("maler"), "Maler");
+    sys::eingabe::aktivieren(sys::fenster_liste().iter().find(|w| w.titel == "maler").unwrap().slot);
+    d.warten(600);
+    fern::TEST_STREIFEN_MS.store(3, Relaxed);
+    let mut laengstes = Duration::ZERO;
+    for y in [60, 170, 280] {
+        for _ in 0..3 {
+            let (alt, t) = (punkt(y), Instant::now());
+            d.bis(|| punkt(y) != alt, "auch neben einem, der dauernd zeichnet, geht das Bild weiter");
+            laengstes = laengstes.max(t.elapsed());
+        }
+    }
+    println!("längstes Stehen: {laengstes:?}");
+    MALT.store(false, Relaxed);
+    fern::TEST_STREIFEN_MS.store(0, Relaxed);
+    d.bis(|| b2.wie_bildschirm(), "wieder gleiches Bild");
+
+    // Abriss mit gehaltenem Finger: Der Finger bleibt nicht liegen und hat
+    // auch nichts angetippt
+    b2.aufsetzen(startknopf);
     d.bis(|| sys::eingabe::beruehrung().is_some(), "ferner Finger liegt auf");
     b2.s.lock().unwrap().shutdown(std::net::Shutdown::Both).unwrap();
     d.bis(|| sys::eingabe::beruehrung().is_none() && !fern::aktiv(), "losgelassen");
     d.bis(|| fern::stand() == "wartet", "wieder frei");
+    assert!(!menue(&mut d), "aus dem Abriss wurde ein Tipp");
 
     #[cfg(feature = "hati")]
     {

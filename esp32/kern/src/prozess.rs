@@ -559,7 +559,8 @@ pub fn init(pl: &'static Plattform, programme: &'static [ProgrammEintrag]) {
     let da = hilfsfaden(c"aufraeumer", if cfg!(target_os = "espidf") { 12 * 1024 } else { 256 * 1024 }, || {
         loop {
             aufraeumen();
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            let eilt = crate::ablegen::GLEICH_ZU_SEHEN.load(Ordering::Relaxed) > 0;
+            std::thread::sleep(std::time::Duration::from_millis(if eilt { 10 } else { 50 }));
         }
     });
     assert!(da, "Aufräum-Thread");
@@ -828,6 +829,32 @@ pub(crate) fn endet_eines() -> bool {
         let l = sperre(&kern().prozesse);
         NOCH_BELEGT.load(Ordering::SeqCst) > 0 || l.iter().any(|p| p.soll_enden || p.geht || (p.faeden == 0 && !p.startet) || p.faeden_liste.iter().any(|f| f.beendet))
     })
+}
+
+/// Dann (1/100 s, 0 = nie) suchte zuletzt ein Fenster vergeblich nach Platz.
+/// (Eine Zeit statt eines Zählers: Wird das Programm beim Warten beendet,
+/// bleibt nichts stehen.)
+static PLATZ_GESUCHT: AtomicU32 = AtomicU32::new(0);
+
+/// Ein Fenster wartet auf Platz (`true`, alle 20 ms) oder hat ihn.
+pub(crate) fn platz_gesucht(noch: bool) {
+    PLATZ_GESUCHT.store(if noch { crate::zeit::hundertstel().max(1) } else { 0 }, Relaxed);
+}
+
+/// Wartet gerade eines?
+pub(crate) fn platz_wird_gesucht() -> bool {
+    let zuletzt = PLATZ_GESUCHT.load(Relaxed);
+    // (ein Versuch dauert mit Räumen bis 0,2 s)
+    zuletzt != 0 && crate::zeit::hundertstel().wrapping_sub(zuletzt) < 50
+}
+
+/// Rechnet ein anderes grosses Programm gerade mit seinem freien Platz
+/// ([`crate::sys::speicher_behalten`])? Zwischen zwei Bildern gibt es davon
+/// ab. (Waveshare 30.12.: „Bilder“ rechnete Vorschauen und hielt 8,4 MB;
+/// „News“ endete daneben mit „Speicher voll“.)
+pub(crate) fn rechnet_eines() -> bool {
+    let ich = eigene_pid();
+    kern_abschnitt(|| sperre(&kern().prozesse).iter().any(|p| Some(p.pid) != ich && p.heap().voll() >= ELASTISCH_AB_KB * 1024 && p.heap().gehalten()))
 }
 
 /// Das eigene Programm hat sein Fenster geschlossen, sichert noch und endet.
@@ -1852,8 +1879,11 @@ pub fn aufraeumen() {
         if wieder_platz {
             WIEDER_PLATZ.store(true, Ordering::Relaxed);
         }
-        if !start_laeuft() && WIEDER_PLATZ.swap(false, Ordering::Relaxed) {
-            crate::ablegen::zurueck();
+        if !start_laeuft() {
+            let gleich = crate::ablegen::GLEICH_ZU_SEHEN.swap(0, Ordering::Relaxed);
+            if (WIEDER_PLATZ.swap(false, Ordering::Relaxed) || gleich > 0) && !crate::ablegen::zurueck(gleich > 0) {
+                crate::ablegen::GLEICH_ZU_SEHEN.fetch_max(gleich.saturating_sub(1), Ordering::Relaxed);
+            }
         }
     });
 }

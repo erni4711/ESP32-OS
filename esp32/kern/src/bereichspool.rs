@@ -520,7 +520,7 @@ mod tests {
         const A: usize = 0x1000_0000;
         let mut g = Gemeinsam { pool: Pool::neu(A, 16 * MB), gross: Vec::new() };
         let dienst = g.pool.holen(MB).unwrap();
-        let mut belegen = |g: &mut Gemeinsam, n, ort| {
+        let belegen = |g: &mut Gemeinsam, n, ort| {
             let p = g.pool.holen_an(n, ort).unwrap();
             g.gross.push((p, n));
             p

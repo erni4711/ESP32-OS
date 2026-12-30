@@ -58,8 +58,10 @@ impl Achse {
 /// Mittel aus `a` und `b`, `f` von 256 Teilen `b`.
 #[inline]
 fn zwischen(a: u32, b: u32, f: u32) -> u32 {
-    let rb = ((a & 0xFF_00FF) * (256 - f) + (b & 0xFF_00FF) * f + 0x80_0080) >> 8 & 0xFF_00FF;
-    let ag = ((a >> 8 & 0xFF_00FF) * (256 - f) + (b >> 8 & 0xFF_00FF) * f + 0x80_0080) & 0xFF00_FF00;
+    // a · (256 − f) + b · f = 256 · a + (b − a) · f, auch zu zweit in einem Wort
+    let summe = |a: u32, b: u32| (a << 8).wrapping_add(b.wrapping_sub(a).wrapping_mul(f)).wrapping_add(0x80_0080);
+    let rb = summe(a & 0xFF_00FF, b & 0xFF_00FF) >> 8 & 0xFF_00FF;
+    let ag = summe(a >> 8 & 0xFF_00FF, b >> 8 & 0xFF_00FF) & 0xFF00_FF00;
     ag | rb
 }
 
@@ -188,6 +190,41 @@ impl<'a> Filter<'a> {
     }
 }
 
+/// Ein deckendes Bild nur vergrössert, gleich in RGB565 – für Animationen
+/// (K358): Alle drei Farben rechnen zusammen in einem Wort, höchstens zwei
+/// Stufen neben [`Filter`]. Masse wie bei [`Filter::neu`], ab Zeile `y0`.
+pub fn vergroessern(q: &[u32], (w, h): (usize, usize), x: (f64, f64), y: (f64, f64), (x0, y0, breite): (i32, i32, usize), aus: &mut [u16]) {
+    // Grün oben, dazwischen je fünf Bits Platz
+    const FARBEN: u32 = 0x07E0_F81F;
+    let misch = |a: u32, b: u32, f: u32| (a << 5).wrapping_add(b.wrapping_sub(a).wrapping_mul(f)).wrapping_add(0x0200_8010) >> 5 & FARBEN;
+    let (x, y) = (Achse::neu(w, x.1, x.0, false), Achse::neu(h, y.1, y.0, false));
+    let anteil = |s: u32| (s & 255) + 4 >> 3;
+    let spalten: Vec<(usize, u32)> = (x0..).take(breite).map(|i| x.stelle(i)).map(|s| ((s >> 8) as usize, anteil(s))).collect();
+    let (Some(&(von, _)), Some(&(bis, _))) = (spalten.first(), spalten.last()) else { return };
+    let mut roh = vec![0u32; w + 1];
+    let mut zeilen = [(0, vec![0u32; breite]), (0, vec![0u32; breite])];
+    for (z, i) in aus.chunks_exact_mut(breite).zip(y0..) {
+        let s = y.stelle(i);
+        let (j, f) = ((s >> 8) as usize, anteil(s));
+        for j in j..=(j + 1).min(h - 1) {
+            let (nr, ziel) = &mut zeilen[j & 1];
+            if *nr != j + 1 {
+                *nr = j + 1;
+                for (r, &p) in roh[von..].iter_mut().zip(&q[j * w..][von..(bis + 2).min(w)]) {
+                    *r = p << 11 & 0x07E0_0000 | p >> 8 & 0xF800 | p >> 3 & 0x1F;
+                }
+                for (z, &(i, f)) in ziel.iter_mut().zip(&spalten) {
+                    *z = misch(roh[i], roh[i + 1], f);
+                }
+            }
+        }
+        for ((z, &a), &b) in z.iter_mut().zip(&zeilen[j & 1].1).zip(&zeilen[!j & 1].1) {
+            let p = misch(a, b, f);
+            *z = (p | p >> 16) as u16;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,6 +274,32 @@ mod tests {
         // durchsichtiges Rot färbt den Rand nicht
         let z = bild(&[0x00FF_0000, 0xFF00_FF00], (2, 1), (8, 1), false);
         assert!(z.iter().all(|p| p >> 16 & 255 == 0), "{z:08X?}");
+    }
+
+    /// Der schnelle Weg für Animationen: ganzes Bild und Ausschnitt fast wie
+    /// der genaue, einfarbige Flächen genau gleich.
+    #[test]
+    fn schnell_vergroessert_wie_genau() {
+        let (w, h) = (64usize, 48usize);
+        let bunt: Vec<u32> = (0..w * h).map(|i| 0xFF00_0000 | (i as u32).wrapping_mul(0x9E37_79B1) >> 8).collect();
+        let verlauf: Vec<u32> = (0..w * h).map(|i| 0xFF00_0000 | (i % w * 4) as u32 * 0x01_0001 | ((i / w * 5) as u32) << 8).collect();
+        for (q, name, erlaubt) in [(&bunt, "bunt", 2), (&verlauf, "Verlauf", 1), (&vec![0xFF12_C8FE; w * h], "eine Farbe", 0)] {
+            for s in [1.0, 0.76, 0.4, 0.11] {
+                let (zw, zh) = ((w as f64 / s) as usize, (h as f64 / s) as usize);
+                let mut genau = Filter::neu(Quelle::Rgba(q), (w, h), (0.0, s), (0.0, s), (0, zw), false);
+                let mut soll = vec![0u32; zw * zh];
+                soll.chunks_exact_mut(zw).zip(0..).for_each(|(z, y)| genau.zeile(y, z));
+                for (l, o, b, n) in [(0, 0, zw, zh), (7, 9, zw - 12, zh - 11), (zw - 1, zh - 1, 1, 1)] {
+                    let mut ist = vec![0u16; b * n];
+                    vergroessern(q, (w, h), (0.0, s), (0.0, s), (l as i32, o as i32, b), &mut ist);
+                    for (i, &p) in ist.iter().enumerate() {
+                        let g = kern::grafik::zu565(soll[(o + i / b) * zw + l + i % b]);
+                        let weg = [(11, 31), (5, 63), (0, 31)].map(|(v, m)| (p >> v & m).abs_diff(g >> v & m) / if m == 63 { 2 } else { 1 });
+                        assert!(weg.iter().all(|&d| d <= erlaubt), "{name} bei {s}, Punkt {i}: {p:04X} statt {g:04X}");
+                    }
+                }
+            }
+        }
     }
 
     /// Ein Ausschnitt zeigt dasselbe wie das ganze Bild an dieser Stelle.

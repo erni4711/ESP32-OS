@@ -267,6 +267,11 @@ fn einstellungen_per_touch_und_nach_neustart() {
     let mitte = |f: &Foto| f.teil((84, 24, 472, 262));
     let anders = mitte(&nachgetragen).iter().zip(&mitte(&ganz)).filter(|(a, b)| a != b).count();
     assert_eq!(anders, 0, "nachgetragene Vorschaubilder");
+    // Escape schliesst ihn wie „Abbrechen“
+    sys::eingabe::taste(27 << 8);
+    bis(|| !sys::fenster_liste().iter().any(|f| f.titel == "Open file"), "Escape schliesst den Dateidialog");
+    f.knopf(es::BILD);
+    bis(|| sys::fenster_liste().iter().any(|f| f.titel == "Open file"), "Dateidialog wieder offen");
     // Einträge: animation, farben, foto …
     f.knopf(kolibri::dialog::KNOPF_EINTRAG + 2);
     bis(|| konfig::hintergrund() == Hintergrund::Bild("/sd0/1/foto.jpg".into()), "Bild als Hintergrund");

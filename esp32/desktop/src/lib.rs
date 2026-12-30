@@ -933,7 +933,8 @@ impl Spiel for Desktop {
         if am_geraet {
             fern::loslassen();
         }
-        let fern = fern::finger(ms);
+        let (fern, liegt) = fern::finger(ms);
+        self.gesten.liegt = liegt.filter(|_| !am_geraet);
         if am_geraet || fern.is_some() {
             self.gesten.direkt = !am_geraet;
             // Z81: Ausrollen nur für echte Finger – Autopilot-Abläufe

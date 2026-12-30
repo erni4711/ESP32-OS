@@ -29,9 +29,10 @@ use crate::board::{LCD_H, LCD_W};
 use crate::display::{FB_BYTES, FB_COUNT};
 use crate::hw::{alloc_pixels, now_us, spawn_pinned, zeroed};
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use esp_idf_svc::sys::{self, EspError, esp};
 use pudding_core::app::{App, FrameData, MAX_MESH_VERTICES};
+use pudding_core::nativ::Nativ;
 use pudding_core::present::{CHUNK_PX, Geaendert, Layout, STRIP_PX, drehen_verdoppelt, drehen_verdoppelt_glatt, upscale_nearest};
 use pudding_core::render::{Scratch, Target};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -44,7 +45,126 @@ const SLOTS: usize = 2 * (CHUNK_PX / (GRUPPE * STRIP_PX));
 /// PPA-Aufträge in Arbeit je Kern und Platz. Global, damit Kern 0 vor dem
 /// Anzeigen auch auf die Aufträge von Kern 1 warten kann
 /// ([`Pipeline::finish`]).
-static BUSY: [[AtomicBool; SLOTS]; 2] = [const { [const { AtomicBool::new(false) }; SLOTS] }; 2];
+static BUSY: [[Platz; SLOTS]; 2] = [const { [const { Platz { belegt: AtomicBool::new(false), block: AtomicU32::new(0) } }; SLOTS] }; 2];
+
+/// Ein Platz für einen PPA-Auftrag.
+struct Platz {
+    belegt: AtomicBool,
+    /// Sein Bit in [`Schrift::fertig`].
+    block: AtomicU32,
+}
+
+/// Schrift und Knöpfe entstehen, während der PPA noch andere Teile desselben
+/// Bilds vergrössert: Das Bild ist in Fenster geteilt, und eines wird frei,
+/// sobald alle Blöcke fertig sind, mit denen es sich eine Cachezeile teilt.
+/// Wer gerade auf den PPA wartet, zeichnet das nächste freie. (Vorher begann
+/// alles erst nach dem letzten Block: am Waveshare 5 bis 14 ms je Bild, in
+/// denen der PPA stand, und davor warteten beide Kerne auf ihn.)
+///
+/// Dafür darf der PPA-Treiber den Cache des Bildspeichers nicht vor jedem
+/// Auftrag verwerfen – die Punkte der CPU gingen verloren. Das geschieht
+/// einmal vor dem Bild ([`Pipeline::start`], `bild_cache.c`).
+struct Schrift {
+    /// null: Alles Scharfe kommt danach ([`Pipeline::anzeigen`]).
+    nativ: AtomicPtr<Nativ>,
+    /// Fertige Blöcke, je ein Bit.
+    fertig: AtomicU32,
+    /// Fenster, die noch keiner hat, je ein Bit: Spalten × [`REIHEN`].
+    offen: AtomicU32,
+    /// Diese Blöcke braucht eine Spalte aus Fenstern.
+    braucht: [AtomicU32; SPALTEN],
+    /// Breite einer Spalte in Punkten.
+    breite: AtomicUsize,
+}
+static SCHRIFT: Schrift = Schrift {
+    nativ: AtomicPtr::new(core::ptr::null_mut()),
+    fertig: AtomicU32::new(0),
+    offen: AtomicU32::new(0),
+    braucht: [const { AtomicU32::new(0) }; SPALTEN],
+    breite: AtomicUsize::new(0),
+};
+/// Höchstens so viele Spalten (je zwei Blöcke breit) und so viele Reihen
+/// Fenster.
+const SPALTEN: usize = 6;
+const REIHEN: usize = 5;
+const _: () = assert!(SPALTEN * REIHEN < 32 && LCD_H % REIHEN == 0);
+
+unsafe extern "C" {
+    /// In `von..von + bytes` verwirft kein Treiber mehr den Cache (0 = doch).
+    fn esp32os_bild_cache_selbst(von: *const c_void, bytes: usize);
+}
+
+impl Schrift {
+    /// Ein Bild mit `n` Blöcken beginnt.
+    fn beginnen(&self, nativ: Option<&Nativ>, f: &Frame, n: usize) {
+        let l = Layout::new(f.w, f.h, LCD_W, LCD_H, f.flip);
+        let spalten = n.div_ceil(2);
+        let nativ = nativ.filter(|n| f.smooth && f.geaendert.is_none() && n.fuellt() && spalten <= SPALTEN);
+        self.fertig.store(0, Ordering::Relaxed);
+        self.nativ.store(nativ.map_or(core::ptr::null_mut(), |n| (&raw const *n).cast_mut()), Ordering::Release);
+        if nativ.is_none() {
+            return;
+        }
+        // Spalten des Blocks `b` im Bildspeicher
+        let block = |b: usize| {
+            let (y0, y1) = (l.strip(b * GRUPPE).0, l.strip(((b + 1) * GRUPPE).min(l.strips()) - 1).1);
+            let x = l.block_offset(y0, y1).0;
+            (x, x + l.scaled_kurz(y1 - y0))
+        };
+        let breite = 2 * l.scaled_kurz(GRUPPE * l.strip_rows());
+        self.breite.store(breite, Ordering::Relaxed);
+        // Eine Cachezeile reicht höchstens 63 Punkte weiter – am Rand bis auf
+        // die andere Seite, dort beginnt die nächste Zeile des Bilds.
+        const NEBEN: usize = 63;
+        for (i, b) in self.braucht.iter().enumerate().take(spalten) {
+            let (x0, x1) = (i * breite, ((i + 1) * breite).min(LCD_W));
+            let beruehrt = |(a, e): (usize, usize)| {
+                (a < x1 + NEBEN && e + NEBEN > x0) || (x0 < NEBEN && e + NEBEN > LCD_W + x0) || (x1 + NEBEN > LCD_W && a < x1 + NEBEN - LCD_W)
+            };
+            b.store((0..n).filter(|&k| beruehrt(block(k))).fold(0, |m, k| m | 1 << k), Ordering::Relaxed);
+        }
+        self.offen.store((1 << (spalten * REIHEN)) - 1, Ordering::Release);
+    }
+
+    fn an(&self) -> bool {
+        !self.nativ.load(Ordering::Relaxed).is_null()
+    }
+
+    /// Fenster, die jetzt gezeichnet werden können.
+    fn frei(&self) -> u32 {
+        let (offen, fertig) = (self.offen.load(Ordering::Acquire), self.fertig.load(Ordering::Acquire));
+        self.braucht.iter().enumerate().fold(0, |m, (i, b)| {
+            let b = b.load(Ordering::Relaxed);
+            if b & fertig == b { m | (1 << REIHEN) - 1 << (i * REIHEN) } else { m }
+        }) & offen
+    }
+
+    /// Ein freies Fenster zeichnen; false: Es gibt gerade keines.
+    fn eines(&self, f: &Frame) -> bool {
+        let frei = self.frei();
+        if frei == 0 {
+            return false;
+        }
+        let i = frei.trailing_zeros() as usize;
+        if self.offen.fetch_and(!(1 << i), Ordering::AcqRel) >> i & 1 == 0 {
+            // (der andere Kern war schneller)
+            return true;
+        }
+        // SAFETY: gilt, bis das Bild fertig ist (`Pipeline::start`).
+        let Some(nativ) = (unsafe { self.nativ.load(Ordering::Acquire).as_ref() }) else { return false };
+        let (b, h) = (self.breite.load(Ordering::Relaxed), LCD_H / REIHEN);
+        let (x, y) = (i / REIHEN * b, i % REIHEN * h);
+        // SAFETY: Der Bildspeicher wird gerade nicht angezeigt, der PPA
+        // schreibt nicht mehr in diese Cachezeilen, und jedes Fenster hat nur
+        // ein Kern. Den Cache teilen sich beide.
+        unsafe {
+            if nativ.fenster(f.fb, (LCD_W, LCD_H), (x, (x + b).min(LCD_W)), (y, y + h), f.flip) {
+                sys::esp_cache_msync(f.fb.add(y * LCD_W).cast(), h * LCD_W * 2, (crate::hw::CACHE_MSYNC_DIR_C2M | crate::hw::CACHE_MSYNC_UNALIGNED) as _);
+            }
+        }
+        true
+    }
+}
 
 /// Nächster freier Streifen im verteilten Modus ([`Pipeline::start`]): Wer
 /// fertig ist, holt sich den nächsten.
@@ -59,7 +179,7 @@ pub static STRIPS_DONE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 /// Momentaufnahme für die Fehlersuche: Stufen, Streifenzähler, nächster
 /// Streifen, belegte PPA-Slots.
 pub fn debug_state() -> String {
-    let busy: Vec<u8> = BUSY.iter().flatten().map(|b| b.load(Ordering::Relaxed) as u8).collect();
+    let busy: Vec<u8> = BUSY.iter().flatten().map(|b| b.belegt.load(Ordering::Relaxed) as u8).collect();
     format!(
         "Stufe {}/{}, Streifen {}/{}, nächster {}, PPA belegt {:?}",
         STAGE[0].load(Ordering::Relaxed),
@@ -101,6 +221,10 @@ pub trait StripSource: Sync {
     fn direkt(&self, _y0: usize, _y1: usize, _w: usize) -> Option<&[u16]> {
         None
     }
+    /// Was in Displaypunkten über das vergrösserte Bild gehört.
+    fn schrift(&self) -> Option<&Nativ> {
+        None
+    }
 }
 
 impl StripSource for App {
@@ -115,6 +239,9 @@ impl StripSource for FrameData {
     }
     fn direkt(&self, y0: usize, y1: usize, w: usize) -> Option<&[u16]> {
         self.streifen_direkt(y0, y1, w)
+    }
+    fn schrift(&self) -> Option<&Nativ> {
+        Some(self.nativ())
     }
 }
 
@@ -175,7 +302,7 @@ struct CoreCtx {
     /// Quelle und Ziel der Mini-Aufträge (je 16×16, siehe [`STUCK_US`]).
     kick_buf: &'static mut [u16],
     /// PPA-Aufträge in Arbeit je Platz (weich: Farbstreifen, scharf: Block).
-    busy: &'static [AtomicBool; SLOTS],
+    busy: &'static [Platz; SLOTS],
     ppa: sys::ppa_client_handle_t,
     placement: Placement,
 }
@@ -185,10 +312,11 @@ unsafe extern "C" fn on_ppa_done(
     _edata: *mut sys::ppa_event_data_t,
     user_data: *mut c_void,
 ) -> bool {
-    // SAFETY: `user_data` zeigt auf ein `AtomicBool` aus `CoreCtx::busy`
-    // (für immer gültig).
-    if !user_data.is_null() {
-        unsafe { (*(user_data as *const AtomicBool)).store(false, Ordering::Release) };
+    // SAFETY: `user_data` zeigt auf einen `Platz` aus `CoreCtx::busy` (für
+    // immer gültig).
+    if let Some(p) = unsafe { (user_data as *const Platz).as_ref() } {
+        SCHRIFT.fertig.fetch_or(p.block.load(Ordering::Relaxed), Ordering::Release);
+        p.belegt.store(false, Ordering::Release);
     }
     // Wartende wecken (beide: `finish` wartet auf Kern 0 auch auf die
     // Aufträge von Kern 1; ein überflüssiges Wecken prüft nur erneut).
@@ -226,10 +354,16 @@ impl CoreCtx {
         let color = take(STRIP_PX);
         const { assert!(CHUNK_PX >= 2 * STRIP_PX) };
         let chunk = take(CHUNK_PX);
-        let chunk2 = (core == 1).then(|| take(CHUNK_PX));
+        // (auf Kern 0 nur, solange intern genug frei bleibt)
+        // SAFETY: reine Abfrage.
+        let frei = unsafe { sys::heap_caps_get_free_size(sys::MALLOC_CAP_INTERNAL) };
+        // In Doom steht dessen Bild im internen RAM, und Kern 0 gibt kaum
+        // Streifen aus: Dort gehört der Platz Kern 1 (K366).
+        let zweiter = core == 1 || !cfg!(feature = "doom") && frei >= 2 * CHUNK_PX + CHUNK_RESERVE;
+        let chunk2 = zweiter.then(|| take(CHUNK_PX));
         let kick_buf = take(2 * 256);
 
-        let busy: &'static [AtomicBool; SLOTS] = &BUSY[core.min(1)];
+        let busy: &'static [Platz; SLOTS] = &BUSY[core.min(1)];
 
         let mut cfg: sys::ppa_client_config_t = zeroed();
         cfg.oper_type = sys::ppa_operation_t_PPA_OPERATION_SRM;
@@ -265,8 +399,27 @@ impl CoreCtx {
 
     fn wait(&self, slot: usize) {
         let st = STAGE[self.core.min(1)].swap(2, Ordering::Relaxed);
-        self.wait_flag(&self.busy[slot]);
+        self.wait_flag(&self.busy[slot].belegt);
         STAGE[self.core.min(1)].store(st, Ordering::Relaxed);
+    }
+
+    /// Wie [`CoreCtx::wait`], zeichnet dabei aber freie Fenster.
+    fn warten_zeichnen(&self, slot: usize, f: &Frame) {
+        let belegt = &self.busy[slot].belegt;
+        while belegt.load(Ordering::Acquire) {
+            if !SCHRIFT.eines(f) {
+                self.warten(|| belegt.load(Ordering::Acquire) && SCHRIFT.frei() == 0);
+            }
+        }
+    }
+
+    /// Mitzeichnen, bis kein Fenster mehr zu vergeben ist.
+    fn rest_zeichnen(&self, f: &Frame) {
+        while SCHRIFT.offen.load(Ordering::Acquire) != 0 {
+            if !SCHRIFT.eines(f) {
+                self.warten(|| SCHRIFT.offen.load(Ordering::Acquire) != 0 && SCHRIFT.frei() == 0);
+            }
+        }
     }
 
     /// Wartet, bis `flag` frei ist; schubst den PPA an, falls ein Auftrag
@@ -276,18 +429,23 @@ impl CoreCtx {
     /// dann erneut prüfen und ggf. anschubsen) – die CPU ist währenddessen
     /// frei für Tasks jeder Priorität (siehe [`WARTENDE`]).
     fn wait_flag(&self, flag: &AtomicBool) {
+        self.warten(|| flag.load(Ordering::Acquire));
+    }
+
+    /// Wie [`CoreCtx::wait_flag`], solange `noch()` gilt.
+    fn warten(&self, noch: impl Fn() -> bool) {
         let mut since = now_us();
         let platz = &WARTENDE[self.core.min(1)];
         // SAFETY: Handle des laufenden Tasks.
         let ich = unsafe { sys::xTaskGetCurrentTaskHandle() };
-        while flag.load(Ordering::Acquire) {
+        while noch() {
             if now_us() - since > STUCK_US {
                 self.kick();
                 since = now_us();
             }
             platz.store(ich.cast(), Ordering::Release);
             // fertig geworden, bevor der Task als wartend eingetragen war?
-            if !flag.load(Ordering::Acquire) {
+            if !noch() {
                 break;
             }
             // SAFETY: wartet auf die eigene Benachrichtigung (Index 0).
@@ -331,6 +489,7 @@ impl CoreCtx {
     fn submit(
         &self,
         slot: usize,
+        block: u32,
         src: &[u16],
         bw: usize,
         bh: usize,
@@ -371,10 +530,12 @@ impl CoreCtx {
             op.scale_x = scale16.0 as f32 / 16.0;
             op.scale_y = scale16.1 as f32 / 16.0;
             op.mode = sys::ppa_trans_mode_t_PPA_TRANS_MODE_NON_BLOCKING;
-            op.user_data = (&self.busy[slot] as *const AtomicBool).cast_mut().cast();
-            self.busy[slot].store(true, Ordering::Release);
+            op.user_data = (&raw const self.busy[slot]).cast_mut().cast();
+            self.busy[slot].block.store(block, Ordering::Relaxed);
+            self.busy[slot].belegt.store(true, Ordering::Release);
             if let Err(e) = esp!(sys::ppa_do_scale_rotate_mirror(self.ppa, &op)) {
-                self.busy[slot].store(false, Ordering::Release);
+                SCHRIFT.fertig.fetch_or(block, Ordering::Release);
+                self.busy[slot].belegt.store(false, Ordering::Release);
                 log::error!("PPA: {e}");
             }
         }
@@ -395,9 +556,15 @@ impl CoreCtx {
         let n = einheiten(f);
         let claim = core::iter::from_fn(|| {
             let k = NEXT_STRIP.fetch_add(1, Ordering::Relaxed);
-            (k < n).then_some(k)
+            // Mit Schrift von beiden Rändern zur Mitte: Dort oben und unten
+            // steht am meisten, und das wird so zuerst frei.
+            (k < n).then_some(if !SCHRIFT.an() { k } else if k % 2 == 0 { k / 2 } else { n - 1 - k / 2 })
         });
-        self.run_strips(src, f, claim)
+        let st = self.run_strips(src, f, claim);
+        if SCHRIFT.an() {
+            self.rest_zeichnen(f);
+        }
+        st
     }
 
     /// Rendert die Einheiten `order` (weich: Gruppen aus [`GRUPPE`]
@@ -427,6 +594,9 @@ impl CoreCtx {
                 let ci = gruppen % slots;
                 gruppen += 1;
                 let t0 = now_us();
+                if SCHRIFT.an() {
+                    self.warten_zeichnen(ci, f);
+                }
                 self.wait(ci);
                 st.output_us += (now_us() - t0) as u32;
                 for k in k0..k1 {
@@ -455,7 +625,7 @@ impl CoreCtx {
                     _ => (self.chunk, ci),
                 };
                 let src = &blk[j * platz..j * platz + (y1 - y0) * f.w];
-                self.submit(ci, src, f.w, y1 - y0, (l.scale16, l.scale16_kurz), f.flip, f.fb, ox, oy);
+                self.submit(ci, 1 << u, src, f.w, y1 - y0, (l.scale16, l.scale16_kurz), f.flip, f.fb, ox, oy);
                 st.output_us += (now_us() - t2) as u32;
                 continue;
             }
@@ -531,7 +701,7 @@ impl CoreCtx {
                     (Some(b), true) => b,
                     _ => self.chunk,
                 };
-                self.submit(slot, &src[..bw * bh], bw, bh, l.ppa_scale16(), f.flip, f.fb, ox, oy);
+                self.submit(slot, 0, &src[..bw * bh], bw, bh, l.ppa_scale16(), f.flip, f.fb, ox, oy);
                 st.scale_us += (t5 - t4) as u32;
                 st.output_us += ((t4 - t3) + (now_us() - t5)) as u32;
                 r0 = r1;
@@ -544,11 +714,15 @@ impl CoreCtx {
     }
 }
 
-/// Weich: so viele Streifen gehen als ein PPA-Auftrag hinaus. 16 statt 8
-/// Quellzeilen: halb so viele Aufträge (Treiberaufwand), doppelt so lange
-/// Schreibstücke des gedrehten Bildes ins PSRAM, halb so viele Nähte der
-/// bilinearen Skalierung (sie interpoliert nur innerhalb eines Auftrags).
-const GRUPPE: usize = 2;
+/// So viel interner RAM bleibt neben dem zweiten Block von Kern 0 frei.
+const CHUNK_RESERVE: usize = 80 * 1024;
+
+/// Weich: so viele Streifen gehen als ein PPA-Auftrag hinaus. 32 statt 8
+/// Quellzeilen: ein Viertel der Aufträge (jeder kostet rund 0,18 ms, gleich
+/// wie gross er ist), viermal so lange Schreibstücke des gedrehten Bildes ins
+/// PSRAM, ein Viertel der Nähte der bilinearen Skalierung (sie interpoliert
+/// nur innerhalb eines Auftrags).
+const GRUPPE: usize = 4;
 
 /// Arbeitseinheiten eines Bildes: weich Gruppen, scharf Streifen.
 fn einheiten(f: &Frame) -> usize {
@@ -741,6 +915,15 @@ impl Pipeline {
     pub unsafe fn start<S: StripSource>(&mut self, src: &S, frame: Frame) {
         debug_assert!(self.active.is_none(), "start ohne join");
         NEXT_STRIP.store(0, Ordering::Relaxed);
+        SCHRIFT.beginnen(src.schrift(), &frame, einheiten(&frame));
+        if SCHRIFT.an() {
+            // SAFETY: Der Bildspeicher wird nicht angezeigt, und was darin im
+            // Cache steht, stammt von einem früheren Bild.
+            unsafe {
+                sys::esp_cache_msync(frame.fb.cast(), FB_BYTES, crate::hw::CACHE_MSYNC_DIR_M2C as _);
+                esp32os_bild_cache_selbst(frame.fb.cast(), FB_BYTES);
+            }
+        }
         let job = Job { src: (src as *const S).cast(), run: run_claim_erased::<S>, frame };
         let copy = Job { src: job.src, run: job.run, frame };
         if self.jobs.send(job).is_err() {
@@ -772,9 +955,11 @@ impl Pipeline {
     /// geschrieben hat; liefert die Wartezeit in µs.
     pub fn finish(&self) -> u32 {
         let start = now_us();
-        for flag in BUSY.iter().flatten() {
-            self.local.wait_flag(flag);
+        for p in BUSY.iter().flatten() {
+            self.local.wait_flag(&p.belegt);
         }
+        // SAFETY: nimmt nur die Ausnahme aus `start` zurück.
+        unsafe { esp32os_bild_cache_selbst(core::ptr::null(), 0) };
         (now_us() - start) as u32
     }
 
@@ -787,6 +972,11 @@ impl Pipeline {
     pub fn anzeigen(&mut self, bild: &FrameData) -> u32 {
         self.sauber = false;
         let Some(frame) = self.letztes.take().filter(|_| bild.nativ().an()) else { return 0 };
+        if !SCHRIFT.nativ.swap(core::ptr::null_mut(), Ordering::AcqRel).is_null() {
+            // (alles schon gezeichnet und zurückgeschrieben)
+            self.sauber = true;
+            return 0;
+        }
         let start = now_us();
         // Balken: Der PPA schreibt dort nie; steht in diesem Bildspeicher
         // schon dasselbe, bleibt es stehen.

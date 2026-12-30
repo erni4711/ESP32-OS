@@ -174,6 +174,9 @@ fn glaettet() -> bool {
 const SOFORT_GLATT: usize = 640 * 360 / 5;
 const GLAETTEN_NACH_US: i64 = 120_000;
 
+/// Entwicklung: Messfassung (`ESP32OS_DURCHSATZ=1`).
+const DURCHSATZ: bool = option_env!("ESP32OS_DURCHSATZ").is_some();
+
 /// Messlauf (Autopilot, Rundgang, eingespielte Tipper): Spielstände und
 /// Einstellungen werden nicht gespeichert – Messungen verändern nichts beim
 /// Nutzer. Doom und Quake sperren dazu jedes Schreiben (`nur_lesen`).
@@ -443,6 +446,7 @@ fn main() {
         unsafe { esp_idf_svc::sys::vTaskPrioritySet(core::ptr::null_mut(), 5) };
         kern::hilfsfaden_setzen(|name, stapel, f| pudding_fw::update::psram_faden(name, stapel, f));
         kern::init(&pudding_fw::kern_board::BOARD, desktop::PROGRAMME);
+        let _ = kern::fenster::VORRANG_ZURUECK.set(pudding_fw::kern_board::vorrang_zurueck);
         kern::fenster::bildschirm(desktop::BREITE as i32, LCD_W as i32 * desktop::BREITE as i32 / LCD_H as i32);
         // Entwicklungs-Build: Einstellungen setzen („schlüssel=wert;…“)
         if let Some(ini) = option_env!("ESP32OS_INI") {
@@ -789,7 +793,7 @@ fn main() {
 
     // --- Display und Ausgabe --------------------------------------------------
     let t0 = hw::now_us();
-    let mut disp = panel.map_or_else(|| Display::new(hex(pudding_fw::board::BOOT_COLOR)), |fertig| fertig()).expect("Display");
+    let mut disp = panel.map_or_else(|| Display::mit_takt(hex(pudding_fw::board::BOOT_COLOR), matches!(ziel, SpielId::Pudding | SpielId::Doom)), |fertig| fertig()).expect("Display");
     log::info!("Panel: hielt den Start {} ms auf", (hw::now_us() - t0) / 1000);
     if pudding_fw::display::COPY_BENCHMARK {
         disp.benchmark_copy();
@@ -802,6 +806,11 @@ fn main() {
     let mut kacheln = desktop_start.then(pudding_fw::kacheln::Kacheln::neu).flatten();
     assert!(!desktop_start || kacheln.is_some(), "Kein interner RAM für die Bildausgabe");
     assert!(kacheln.is_none() || pudding_fw::display::FB_COUNT >= 2, "Kachelausgabe benötigt mindestens zwei Bildspeicher");
+    #[cfg(feature = "doom")]
+    match doom_board::bild_platz() {
+        Some(p) => doom::bild_platz(p),
+        None => log::warn!("Doom: Bild im PSRAM"),
+    }
     let mut pipeline = (!desktop_start).then(|| Pipeline::new().expect("PPA"));
     let lvgl_scanout = if cfg!(lvgl_native_direct) && desktop_start {
         assert!(cfg!(feature = "waveshare-lcd-x") && kacheln.is_some()
@@ -832,6 +841,7 @@ fn main() {
     // nur die Szene wird vergrössert
     if !desktop_start && option_env!("ESP32OS_NATIV") != Some("0") {
         pudding_core::nativ::einschalten(LCD_H, LCD_W);
+        let _ = hw::spawn_pinned(c"zeichen", 1, 1, 6 * 1024, pudding_core::nativ::vorzeichnen);
     }
     if !desktop_start {
         let gleich = pudding_core::render::vektor_einsetzen();
@@ -1149,6 +1159,10 @@ fn main() {
     // … und die Antworten auf einen Finger, die zu spät kamen: wann (ms), nach
     // wie vielen Bildwechseln, Zeichenzeit (µs) und Punkte
     let mut spaete: Vec<([u32; 4], kern::grafik::Clip)> = Vec::with_capacity(6);
+    let mut unentschieden_alt = false;
+    // (Bildspeicher beim Zeichnen: ein anderer wird gelesen, derselbe, keiner;
+    // danach, wie oft jeder der drei: Die Adresse wandert mit den Bildern)
+    let mut zerrissen = [0u32; 6];
     let (mut fluss_seit, mut finger_alt, mut ap_alt) = (hw::now_us(), Input::default().touch, 0u32);
     let mut stempel = pudding_core::flussmesser::Stempel::default();
     let mut arbeit_vorher = 0u32;
@@ -1321,11 +1335,6 @@ fn main() {
             finger_alt = input.touch;
             beruehrung_ab = Some(if AUTOPILOT.is_none() { touch::ANGEKOMMEN.load(Ordering::Acquire) } else { pudding_fw::display::refreshes() });
         }
-        let ap = desktop::konfig::AP_BEWEGT.load(Ordering::Relaxed);
-        if ap != ap_alt {
-            ap_alt = ap;
-            beruehrung_ab = Some(pudding_fw::display::refreshes());
-        }
         if desktop::konfig::SPEICHER_WUNSCH.swap(false, Ordering::Relaxed) {
             log::info!("{}", pudding_fw::speicherwacht::zeile((start / 1_000_000) as u64));
         }
@@ -1351,6 +1360,9 @@ fn main() {
                     fluss.reaktion_max,
                     fluss.zu_spaet
                 );
+                if DURCHSATZ {
+                    log::info!("BILDSPEICHER {fluss_name}: {} mal ein anderer gelesen, {} mal derselbe, {} mal keiner; Speicher {:?}", zerrissen[0], zerrissen[1], zerrissen[2], &zerrissen[3..]);
+                }
                 for l in &langsam {
                     log::info!("LANGSAM {fluss_name} {l}");
                 }
@@ -1360,6 +1372,7 @@ fn main() {
             }
             langsam.clear();
             spaete.clear();
+            zerrissen = [0; 6];
             fluss.neu();
             fluss_seit = start;
             fluss_name = wunsch.unwrap_or_default();
@@ -1495,9 +1508,23 @@ fn main() {
             fluss.ohne_wirkung();
         }
         let wechsel = if steht { Wechsel::Bleiben } else { rahmen.update(&input, dt) };
+        // (K363: Der Autopilot tippt darin; schon dieses Bild zeigt es. Erst im
+        // nächsten Durchgang gezählt, galt das Aufleuchten eines Knopfs nicht
+        // als Antwort, sondern was danach kam.)
+        let ap = desktop::konfig::AP_BEWEGT.load(Ordering::Relaxed);
+        if ap != ap_alt {
+            ap_alt = ap;
+            beruehrung_ab = Some(beginn);
+        }
         // (auf den ersten Punkten eines Wischens steht noch nicht fest, ob es
         // ein Tipp wird: da ist nichts zu sehen, wie bei jedem Handy)
-        if let Some(ab) = beruehrung_ab.filter(|_| !desktop::gesten::UNENTSCHIEDEN.load(Ordering::Relaxed)) {
+        // K362: Wird aus dem Aufsetzen ein Wisch, zählt es ab da. (Bis dahin
+        // lag der Finger still; im PDF-Betrachter galt das als späte Antwort.)
+        let unentschieden = desktop::gesten::UNENTSCHIEDEN.load(Ordering::Relaxed);
+        if core::mem::replace(&mut unentschieden_alt, unentschieden) && !unentschieden && (fremd || input.touching()) {
+            fluss.ohne_wirkung();
+        }
+        if let Some(ab) = beruehrung_ab.filter(|_| !unentschieden) {
             fluss.beruehrung(ab, fremd || input.touch.iter().any(Option::is_some));
         }
         let wechsel = match rundgang {
@@ -1615,7 +1642,18 @@ fn main() {
         // H5: Desktop – gleich in den freien Bildspeicher, dann zeigen
         if let (Some(k), Some((ziel, fb))) = (kacheln.as_mut(), ziel_fb) {
             LOOP_STAGE.store(4, Ordering::Relaxed);
+            let vorher = DURCHSATZ.then(|| disp.wird_gelesen());
             let neu = k.bild(ziel, fb, (disp.gezeigt_nr(), disp.gezeigt()), flip);
+            // K362: Liest die Anzeige je den Bildspeicher, in den gerade
+            // gezeichnet wird, zerreisst das Bild
+            if let Some(vorher) = vorher.filter(|_| neu) {
+                for l in [vorher, disp.wird_gelesen()] {
+                    zerrissen[l.map_or(2, |l| usize::from(l == ziel))] += 1;
+                    if let Some(l) = l {
+                        zerrissen[3 + l] += 1;
+                    }
+                }
+            }
             LOOP_STAGE.store(5, Ordering::Relaxed);
             kern::fenster::bild_in_arbeit(false);
             desktop::kachel_bild(neu, k.flaeche(), k.zeiten.gesamt);
@@ -1635,18 +1673,20 @@ fn main() {
                 if fluss.zu_spaet > spaet && spaete.len() < spaete.capacity() {
                     spaete.push(([((start - fluss_seit) / 1000) as u32, ab.wrapping_sub(stempel.beruehrt.unwrap_or(ab)), arbeit, k.flaeche()], k.kasten()));
                 }
-                if fluss.ausgelassen > vorher && langsam.len() < langsam.capacity() {
-                    langsam.push(pudding_fw::kacheln::Langsam { nach: (start - fluss_seit) as u32, arbeit, flaeche: k.flaeche(), zeiten: k.zeiten });
+                if (fluss.ausgelassen > vorher || fluss.zu_spaet > spaet) && langsam.len() < langsam.capacity() {
+                    langsam.push(pudding_fw::kacheln::Langsam { nach: (start - fluss_seit) as u32, arbeit, eingabe: sim_us as u32, flaeche: k.flaeche(), zeiten: k.zeiten });
                 }
                 dt = pacer.frame(ab, hw::now_us());
                 zuletzt_neu = hw::now_us();
                 folge.gezeigt(arbeit, periode);
+                let ausgefallen = fluss.ausgelassen > vorher;
+                kern::fenster::vortritt(arbeit > periode, ausgefallen);
                 if arbeit > periode {
-                    kern::fenster::vortritt();
-                    // Vorsorge fürs Netz (niedrigere Priorität): nach vier zu
-                    // langen Bildern in Folge kommt es sicher einmal dran
+                    // Vorsorge fürs Netz (niedrigere Priorität): nach zwölf zu
+                    // langen Bildern in Folge kommt es sicher einmal dran, oder
+                    // wenn eben eines ausfiel (siehe `vortritt`)
                     lange_bilder += 1;
-                    if lange_bilder == 4 {
+                    if lange_bilder == 12 || ausgefallen {
                         lange_bilder = 0;
                         std::thread::sleep(std::time::Duration::from_millis(1));
                     }
@@ -1679,8 +1719,13 @@ fn main() {
                 continue;
             }
             if !zeigen && desktop::gesten::HAENGT_AM_FINGER.load(Ordering::Relaxed) {
-                // das nächste Bild soll mit dem Bildwechsel beginnen
-                disp.bildwechsel_abwarten();
+                // Das nächste Bild soll mit dem Bildwechsel beginnen. Hat ein
+                // Programm die Berührung bekommen und etwas gezeichnet, aber
+                // gleich: Der Kalender ist nach 4 ms so weit, und bis zum
+                // Bildwechsel gewartet kam der neue Monat manchmal erst nach
+                // drei Bildern (K363)
+                let schon = kern::fenster::ANDERES.load(Ordering::Relaxed);
+                disp.bildwechsel_abwarten_oder(|| !schon && kern::fenster::ANDERES.load(Ordering::Relaxed));
                 dt = pacer.period();
             } else if !zeigen {
                 // während etwas in Bewegung ist, öfter nachsehen

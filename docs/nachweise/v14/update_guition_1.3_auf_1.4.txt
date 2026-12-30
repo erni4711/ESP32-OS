@@ -1,37 +1,36 @@
-Update über WLAN am Guition: 1.3 → 1.4, mit der fertigen Datei der Endfassung (29.12.2026, 1.4 ist nicht veröffentlicht)
+Update über WLAN am Guition: 1.3 → 1.4, mit der Datei des Releases (30.12.2026)
 
 Ausgangslage: Quellstand des Releases 1.3 mit Autopilot, Update-Quelle auf diesen PC gestellt (update_testquelle.py --tag v1.4).
 Ablauf per Touch (Autopilot): Einstellungen → System → „Check for updates“ → „Install v1.4“.
-Danach Platz B ausgelesen: bitgleich mit guition-esp32os.bin (SHA-256 7fa026d075bf…).
-Danach kam in 1.4 nur noch K349 dazu (Tippen kurz nach einem Wisch im Browser); am Weg des Updates hat sich nichts geändert.
+Danach Platz B ausgelesen: bitgleich mit guition-esp32os.bin (6.088.704 Byte, SHA-256 68ac534a25e4…).
 
 === Lauf ===
 rst:0x17 (CHIP_USB_UART_RESET),boot:0x10c (SPI_FAST_FLASH_BOOT)
-I (1698) app_init: App version:      esp32os-guition
-I (1712) pudding_p4: Programm "esp32os_a", Startziel Konsole
-I (2845) pudding_p4: Einstellungen: Sprache en, Helligkeit 8, Bildschirm aus 120 s, Ruhe nach 300 s, Lautstärke 4, Touchpad false, Layout Ch, Hintergrund Verlauf(0)
-W (3721) pudding_p4: Ersteinrichtung als erledigt gemerkt: true
-I (3724) pudding_fw::slots: Programm "esp32os_a" als gültig markiert (schon gültig, Code 0)
-I (4386) pudding_p4: [debug] Ersteinrichtung: schon erledigt
-I (9116) pudding_fw::wlan: WLAN: verbunden, IP (lokal), Signal -68 dBm, Kanal 6, PHY 802.11ax (HE) (ausgehandelt)
-I (52049) pudding_fw::update: UPDATE: Abfrage http://(lokal):8765/releases/latest: HTTP 200, 398 Byte
-I (52050) pudding_p4: [debug] Update: New version available: v1.4
-I (67634) pudding_fw::update: UPDATE: v1.4  esp32os_b (laufend esp32os_a)
-I (124444) update: Abbild 6091872 Byte in esp32os_b geschrieben, geprüft, Startplatz gesetzt
-I (124445) pudding_fw::update: UPDATE: v1.4 geschrieben und geprüft, Neustart in den neuen Platz
-I (124445) pudding_p4: [debug] Update: Installed - restarting...
+I (1706) app_init: App version:      esp32os-guition
+I (1720) pudding_p4: Programm "esp32os_a", Startziel Konsole
+I (2899) pudding_p4: Einstellungen: Sprache en, Helligkeit 8, Bildschirm aus 120 s, Ruhe nach 300 s, Lautstärke 4, Touchpad false, Layout Ch, Hintergrund Verlauf(0)
+W (3867) pudding_p4: Ersteinrichtung als erledigt gemerkt: true
+I (3869) pudding_fw::slots: Programm "esp32os_a" als gültig markiert (schon gültig, Code 0)
+I (4535) pudding_p4: [debug] Ersteinrichtung: schon erledigt
+I (9170) pudding_fw::wlan: WLAN: verbunden, IP (lokal), Signal -62 dBm, Kanal 6, PHY 802.11ax (HE) (ausgehandelt)
+I (52236) pudding_fw::update: UPDATE: Abfrage http://(lokal):8765/releases/latest: HTTP 200, 398 Byte
+I (52236) pudding_p4: [debug] Update: New version available: v1.4
+I (67775) pudding_fw::update: UPDATE: v1.4  esp32os_b (laufend esp32os_a)
+I (124510) update: Abbild 6088704 Byte in esp32os_b geschrieben, geprüft, Startplatz gesetzt
+I (124511) pudding_fw::update: UPDATE: v1.4 geschrieben und geprüft, Neustart in den neuen Platz
+I (124511) pudding_p4: [debug] Update: Installed - restarting...
 rst:0x3 (SW_SYS_RESET),boot:0x10c (SPI_FAST_FLASH_BOOT)
-I (1450) pudding_fw: ESP32-OS 1.4, Abbild esp32os-guition, übersetzt Dec 29 2026, SHA256 e79e4ce9, ESP-IDF v5.5.5
-I (1457) pudding_p4: Programm "esp32os_b", Startziel Konsole
-I (2342) pudding_p4: Einstellungen: Sprache en, Helligkeit 8, Bildschirm aus 120 s, Ruhe nach 300 s, Lautstärke 4, Touchpad false, Layout Ch, Hintergrund Motiv(0)
-I (2430) pudding_fw::slots: Programm "esp32os_b" als gültig markiert (war in Prüfung, Code 0)
-I (2928) pudding_p4: [debug] Ersteinrichtung: schon erledigt
-I (7597) pudding_fw::wlan: WLAN: verbunden in 3745 ms, IP (lokal), Signal -68 dBm, Kanal 6, PHY 802.11ax (HE) (ausgehandelt)
+I (1442) pudding_fw: ESP32-OS 1.4, Abbild esp32os-guition, übersetzt Dec 29 2026, SHA256 0a90a5ad, ESP-IDF v5.5.5
+I (1448) pudding_p4: Programm "esp32os_b", Startziel Konsole
+I (2369) pudding_p4: Einstellungen: Sprache en, Helligkeit 8, Bildschirm aus 120 s, Ruhe nach 300 s, Lautstärke 4, Touchpad false, Layout Ch, Hintergrund Motiv(0)
+I (2450) pudding_fw::slots: Programm "esp32os_b" als gültig markiert (war in Prüfung, Code 0)
+I (2950) pudding_p4: [debug] Ersteinrichtung: schon erledigt
+I (7612) pudding_fw::wlan: WLAN: verbunden in 3745 ms, IP (lokal), Signal -66 dBm, Kanal 6, PHY 802.11ax (HE) (ausgehandelt)
 === danach ===
 rst:0x17 (CHIP_USB_UART_RESET),boot:0x10c (SPI_FAST_FLASH_BOOT)
-I (1421) pudding_fw: ESP32-OS 1.4, Abbild esp32os-guition, übersetzt Dec 29 2026, SHA256 e79e4ce9, ESP-IDF v5.5.5
-I (1427) pudding_p4: Programm "esp32os_b", Startziel Konsole
-I (1602) pudding_p4: Einstellungen: Sprache en, Helligkeit 8, Bildschirm aus 120 s, Ruhe nach 300 s, Lautstärke 4, Touchpad false, Layout Ch, Hintergrund Motiv(0)
-I (1753) pudding_fw::slots: Programm "esp32os_b" als gültig markiert (schon gültig, Code 0)
-I (2299) pudding_p4: [debug] Ersteinrichtung: schon erledigt
-I (5746) pudding_fw::wlan: WLAN: verbunden in 2634 ms, IP (lokal), Signal -68 dBm, Kanal 6, PHY 802.11ax (HE) (ausgehandelt)
+I (1413) pudding_fw: ESP32-OS 1.4, Abbild esp32os-guition, übersetzt Dec 29 2026, SHA256 0a90a5ad, ESP-IDF v5.5.5
+I (1419) pudding_p4: Programm "esp32os_b", Startziel Konsole
+I (1599) pudding_p4: Einstellungen: Sprache en, Helligkeit 8, Bildschirm aus 120 s, Ruhe nach 300 s, Lautstärke 4, Touchpad false, Layout Ch, Hintergrund Motiv(0)
+I (1746) pudding_fw::slots: Programm "esp32os_b" als gültig markiert (schon gültig, Code 0)
+I (2281) pudding_p4: [debug] Ersteinrichtung: schon erledigt
+I (5738) pudding_fw::wlan: WLAN: verbunden in 2635 ms, IP (lokal), Signal -62 dBm, Kanal 6, PHY 802.11ax (HE) (ausgehandelt)

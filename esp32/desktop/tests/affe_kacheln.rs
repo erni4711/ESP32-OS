@@ -235,7 +235,7 @@ fn schleife() {
             BILDER.fetch_add(1, Relaxed);
             RUHIG.store(0, Relaxed);
             if t0.elapsed() > Duration::from_millis(16) {
-                kern::fenster::vortritt();
+                kern::fenster::vortritt(true, false);
             }
             // (nicht im Takt des Displays: mal gleich, mal später)
             warten(u64::from(n % 5) * 3);

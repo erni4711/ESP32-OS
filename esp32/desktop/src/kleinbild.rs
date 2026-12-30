@@ -97,20 +97,12 @@ fn laden_innen(pfad: &str, (b, h): (i32, i32), reserve: u64, halt: &dyn Fn() -> 
     let masse = dekoder::masse(&kopf);
     let bild = if let Some(v) = eingebettet(&kopf, (b, h), frei(reserve)) {
         dekoder::drehen(ohne_balken(v, masse), dekoder::jpeg_ausrichtung(&kopf))
-    } else if matches!(format, dekoder::Format::Jpeg | dekoder::Format::Png | dekoder::Format::Webp) {
+    } else {
         drop(kopf);
         // möglichst stark verkleinern, das Ergebnis muss nur `b` × `h` füllen
         let (w0, h0) = masse.map_or((0, 0), |(w, h)| (u64::from(w), u64::from(h)));
         let max_px = (w0.div_ceil(8) * h0.div_ceil(8)).clamp(4 * (b * h) as u64, crate::bildbetrachter::MAX_PIXEL);
         dekoder::verkleinert(lesen, max_px, frei(reserve)).map_err(|e| e == dekoder::Fehler::ZuGross)?.bild
-    } else {
-        let (w0, h0) = masse.ok_or(false)?;
-        // Datei, Bild und das Zusammensetzen
-        if groesse.saturating_add((u64::from(w0) * u64::from(h0)).saturating_mul(8)) > frei(reserve) {
-            return Err(true);
-        }
-        drop(kopf);
-        crate::bildbetrachter::laden(pfad).ok().and_then(|b| b.into_iter().next()).ok_or(false)?
     };
     if bild.w == 0 || bild.h == 0 {
         return Err(false);

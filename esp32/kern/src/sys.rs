@@ -342,14 +342,30 @@ fn mit_faden_und_ziel<R>(f: impl FnOnce(&mut Welt, usize, Option<(&mut [u16], bo
 #[inline]
 #[track_caller]
 fn mit_faden<R>(f: impl FnOnce(&mut Welt, usize) -> R) -> Option<R> {
-    let (mut f, mut r) = (Some(f), None);
-    mit_faden_dyn(&mut |w, s| r = f.take().map(|f| f(w, s)));
-    r
+    let mut einmal = Einmal(Some(f), None);
+    mit_faden_dyn(&mut einmal);
+    einmal.1
+}
+
+/// Was [`mit_faden_dyn`] mit der Welt macht. Ein eigener Zug statt
+/// `dyn FnMut`: Zu dessen Tabelle gehört immer auch `FnOnce::call_once`, das
+/// hier niemand aufruft, und so stand jede der 88 Stellen zweimal im
+/// Programm (8 KB).
+trait Ruf {
+    fn ruf(&mut self, w: &mut Welt, slot: usize);
+}
+
+struct Einmal<F, R>(Option<F>, Option<R>);
+
+impl<R, F: FnOnce(&mut Welt, usize) -> R> Ruf for Einmal<F, R> {
+    fn ruf(&mut self, w: &mut Welt, slot: usize) {
+        self.1 = self.0.take().map(|f| f(w, slot));
+    }
 }
 
 #[inline(never)]
 #[track_caller]
-fn mit_faden_dyn(f: &mut dyn FnMut(&mut Welt, usize)) {
+fn mit_faden_dyn(f: &mut dyn Ruf) {
     pruefe_ende();
     let Some(tid) = eigene_tid() else { return };
     kern_abschnitt(|| {
@@ -357,7 +373,7 @@ fn mit_faden_dyn(f: &mut dyn FnMut(&mut Welt, usize)) {
         let mut g = fenster::welt();
         let w = g.get_or_insert_with(|| Welt::neu(640, fenster::hoehe()));
         if let Some(s) = w.slot_von(tid) {
-            f(w, s);
+            f.ruf(w, s);
         }
     });
 }
@@ -423,6 +439,9 @@ fn fenster_setzen(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>, m
     };
     let anfang = if prozess::geht_eines() { 300 } else { 50 };
     let mut geduld = anfang;
+    let mut geduld_rechnet = 250;
+    let mut noch = 3;
+    let mut platz_gesucht = false;
     let mut direkt_fehler = None;
     loop {
         let warten = kern_abschnitt(|| loop {
@@ -637,8 +656,11 @@ fn fenster_setzen(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>, m
                 crate::ablegen::platz_schaffen(n)
             };
             if platz { continue; }
-            if bald {
-                geduld -= 1;
+            geduld -= i32::from(bald);
+            noch = if prozess::rechnet_eines() { 3 } else { noch - 1 };
+            let rechnet = !bald && geduld_rechnet > 0 && noch > 0;
+            geduld_rechnet -= i32::from(rechnet);
+            if bald || rechnet {
                 return true;
             }
             // kein Fenster ohne Puffer: Programm endet mit „Speicher voll“ (bei
@@ -652,7 +674,12 @@ fn fenster_setzen(ebx: u32, ecx: u32, edx: u32, esi: u32, titel: Option<&str>, m
             prozess::speicher_voll_melden();
             return false;
         });
-        if !warten { return; }
+        if !warten {
+            if platz_gesucht { prozess::platz_gesucht(false); }
+            return;
+        }
+        prozess::platz_gesucht(true);
+        platz_gesucht = true;
         std::thread::sleep(std::time::Duration::from_millis(20));
         prozess::aufraeumen();
         pruefe_ende();
@@ -1354,8 +1381,13 @@ pub fn platz_fuer_glas(w: i32, h: i32) -> Option<Puffer> {
 }
 
 /// Nur das Bild dafür, noch nicht weichgezeichnet ([`crate::glas::Kulisse::neu`]).
-#[cfg_attr(target_os = "espidf", optimize(size))]
 pub fn untergrund(x: i32, y: i32, w: i32, h: i32) -> Option<Puffer> {
+    untergrund_solange(x, y, w, h, &|| true)
+}
+
+/// Dasselbe auf Vorrat: nur, `solange` nichts Wichtigeres ansteht (sonst None).
+#[cfg_attr(target_os = "espidf", optimize(size))]
+pub fn untergrund_solange(x: i32, y: i32, w: i32, h: i32, solange: &dyn Fn() -> bool) -> Option<Puffer> {
     pruefe_ende();
     let (w, h) = (w.max(1), h.max(1));
     let Some(mut p) = platz_fuer_glas(w, h) else {
@@ -1376,6 +1408,9 @@ pub fn untergrund(x: i32, y: i32, w: i32, h: i32) -> Option<Puffer> {
     let (mut y0, mut lage, mut versuche) = (0, None, 0);
     while y0 < h {
         fenster::nach_dem_bild(ab + VORLASSEN_NS);
+        if !solange() {
+            return None;
+        }
         let streifen = (y0, (y0 + STREIFEN).min(h));
         // (im Kern-Abschnitt: Wäre der eigene Heap mittendrin voll, endete das
         // Programm hier und wartete dabei auf die Sperre, die es selbst hält)
@@ -2977,6 +3012,16 @@ fn heap_halten(an: bool) -> bool {
     // SAFETY: eigener Kontext; er lebt, solange der Faden läuft.
     let Some(f) = (unsafe { prozess::faden().as_ref() }) else { return false };
     let vorher = f.haelt_heap.get();
+    if an && !vorher {
+        // Ein Fenster wartet auf Platz: ihm den Vortritt lassen, höchstens
+        // 300 ms (es sieht alle 20 ms nach)
+        for _ in 0..30 {
+            if !prozess::platz_wird_gesucht() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
     if vorher != an && prozess::eigener_heap().is_some_and(|h| h.halten(an)) {
         f.haelt_heap.set(an);
     }

@@ -50,10 +50,15 @@ impl Spiel for App {
     }
 
     /// 3D in voller Rate; wird es eng, zuerst kleiner (Menüs, HUD und Schrift
-    /// bleiben in Displaypunkten), dann fest jeder zweite Bildwechsel.
+    /// bleiben in Displaypunkten), dann fest jeder zweite Bildwechsel. Bei
+    /// 720×1280 Punkten bringt die kleinere Szene nichts (gemessen 18,5 statt
+    /// 18,2 ms): Dort zählt das Vergrössern.
     fn stufen(&self, panel: (usize, usize)) -> Vec<Stufe> {
         let [voll, klein] = nativ::szenen(panel);
         let s = |(w, h), teiler| Stufe::neu(w, h, teiler);
+        if nativ::gross(panel) {
+            return alloc::vec![s(voll, 1), s(voll, 2)];
+        }
         alloc::vec![s(voll, 1), s(klein, 1), s(voll, 2)]
     }
 
@@ -211,13 +216,13 @@ mod tests {
 
     #[test]
     fn stufen_fuer_beide_boards() {
-        for (panel, voll) in [((1280, 720), (640, 360)), ((800, 480), (640, 384))] {
+        for (panel, voll, zweite) in [((1280, 720), (640, 360), 2), ((800, 480), (640, 384), 1)] {
             let mut app = neu(None);
             let stufen = app.stufen(panel);
             assert_eq!((stufen[0].szene, stufen[0].teiler), (voll, 1));
             app.stufe(stufen[1]);
             assert_eq!(Spiel::render_size(&app), stufen[1].szene);
-            assert_eq!(app.bildrate_teiler(), 1);
+            assert_eq!(app.bildrate_teiler(), zweite);
         }
     }
 }

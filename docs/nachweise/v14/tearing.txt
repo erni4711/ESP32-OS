@@ -1,0 +1,34 @@
+Zerrissene Bilder (Tearing), am Gerät gemessen (K364)
+
+Ein Bild zerreisst, wenn die CPU, der PPA oder die 2D-DMA in den Bildspeicher
+schreibt, den das Display gerade ausliest. Der Desktop hat drei Bildspeicher.
+Bei jedem ausgegebenen Bild fragt die Messversion, bevor sie schreibt, die
+Quelladresse der DMA ab, die das Panel versorgt (`Display::wird_gelesen`,
+Hardware-Register, nicht die eigene Buchführung), und vergleicht sie mit dem
+Bildspeicher, in den gleich geschrieben wird.
+
+  „derselbe“ = das Bild würde zerreissen
+  „keiner“   = die Anzeige war gerade zwischen zwei Bildern
+
+Ablauf: automatische Bedienung aller Bereiche (Rollen, Wischen, Fenster ziehen,
+Startmenü, Kalender, News …) auf vollem Bildschirm in nativer Auflösung.
+
+Waveshare, 30.12.2026:
+Lauf br: 169 Abläufe, Prüfungen 18032, derselbe 0, keiner 1; Bildspeicher [5941, 6094, 5996]
+Lauf bs: 169 Abläufe, Prüfungen 18048, derselbe 0, keiner 1; Bildspeicher [5990, 6049, 6008]
+Lauf bt: 56 Abläufe, Prüfungen 7152, derselbe 0, keiner 2; Bildspeicher [2401, 2373, 2376]
+Lauf bu: 169 Abläufe, Prüfungen 18056, derselbe 0, keiner 0; Bildspeicher [6035, 5995, 6026]
+Lauf bv: 169 Abläufe, Prüfungen 18156, derselbe 0, keiner 2; Bildspeicher [6049, 6094, 6011]
+Lauf bw: 169 Abläufe, Prüfungen 18060, derselbe 0, keiner 1; Bildspeicher [5996, 5999, 6064]
+Summe: 97504 Prüfungen, 0 mal derselbe, 7 mal keiner; Bildspeicher [32412, 32604, 32481]
+
+Mit den Änderungen aus K362, K363 und K366:
+Lauf bx: 169 Abläufe, Prüfungen 18058, derselbe 0, keiner 1; Bildspeicher [6031, 6045, 5981]
+Lauf by: 169 Abläufe, Prüfungen 18060, derselbe 0, keiner 0; Bildspeicher [6004, 6015, 6041]
+Lauf bz: 169 Abläufe, Prüfungen 18162, derselbe 0, keiner 1; Bildspeicher [6031, 6085, 6045]
+Summe: 54280 Prüfungen, 0 mal derselbe, 2 mal keiner; Bildspeicher [18066, 18145, 18067]
+
+Guition, 30.12.2026:
+Lauf bz: 154 Abläufe, Prüfungen 12932, derselbe 0, keiner 0; Bildspeicher [4289, 4290, 4353]
+
+Davor am Waveshare vier Läufe (bn bis bq) mit derselben Prüfung in älterem Format: 62830 Prüfungen, 0 mal derselbe.

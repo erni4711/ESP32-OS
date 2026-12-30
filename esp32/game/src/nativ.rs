@@ -73,6 +73,23 @@ pub fn einschalten(w: usize, h: usize) {
     }
 }
 
+/// Alle übrigen Zeichen in den Grössen der Spiele malen, die grossen zuerst.
+/// Für einen Faden, der nur rechnet, wenn sonst nichts zu tun ist: Taucht eine
+/// grosse Zeile zum ersten Mal auf, stünde das Bild sonst über 0,1 s (K366).
+#[cfg_attr(target_os = "espidf", optimize(size))]
+pub fn vorzeichnen() {
+    let Some((w, _)) = panel() else { return };
+    let e = w as f32 / crate::gfx::W as f32;
+    for faktor in [3.0, 2.0, 1.0] {
+        for ch in ('A'..='Z').chain('0'..='9').chain("ÄÖÜ.,:-+!?%/()<>●*#".chars()) {
+            zeichen(ch, Satz::Gross, faktor * e);
+        }
+    }
+    for ch in "0123456789FPS".chars() {
+        zeichen(ch, Satz::Winzig, e);
+    }
+}
+
 /// Wieder über die Szene (Tests).
 pub fn ausschalten() {
     mit(|g| g.panel.store(0, Relaxed));
@@ -134,8 +151,14 @@ pub enum Lage {
 /// Alle Aufrufe nehmen Koordinaten quer; gerechnet wird gleich in der Lage
 /// des Speichers – so läuft jede Schleife an den Zeilen des PSRAM entlang.
 pub struct Flaeche<'a> {
-    px: &'a mut [u16],
+    /// Erster Punkt der Zeile `ab`; bis `bis` gehören die Spalten `von..nach`
+    /// jeder Zeile dieser Fläche. (Kein Schnitt: Neben einem
+    /// [`Nativ::fenster`] schreibt zugleich der andere Kern oder der PPA.)
+    px: *mut u16,
+    geliehen: core::marker::PhantomData<&'a mut [u16]>,
     zeile: usize,
+    von: i32,
+    nach: i32,
     /// Zeile im Bild, mit der `px` beginnt; gezeichnet wird bis `bis`.
     ab: i32,
     bis: i32,
@@ -205,7 +228,19 @@ impl<'a> Flaeche<'a> {
     /// Streifen der Szene: `px` = ganze Zeilen ab `ab`, `w` breit.
     pub fn streifen(px: &'a mut [u16], w: usize, ab: usize, ky: f32) -> Self {
         let n = px.len() / w.max(1);
-        Self { px, zeile: w, ab: ab as i32, bis: (ab + n) as i32, lage: Lage::Gerade, quer: (w as i32, i32::MAX), ky, auf: None }
+        Self {
+            px: px.as_mut_ptr(),
+            geliehen: core::marker::PhantomData,
+            zeile: w,
+            von: 0,
+            nach: w as i32,
+            ab: ab as i32,
+            bis: (ab + n) as i32,
+            lage: Lage::Gerade,
+            quer: (w as i32, i32::MAX),
+            ky,
+            auf: None,
+        }
     }
 
     /// Zeilen ab `ab` des hochkant liegenden Bildspeichers (`panel_w` breit,
@@ -213,7 +248,7 @@ impl<'a> Flaeche<'a> {
     pub fn hochkant(px: &'a mut [u16], panel_w: usize, panel_h: usize, ab: usize, gedreht: bool) -> Self {
         let n = px.len() / panel_w.max(1);
         let lage = if gedreht { Lage::Rechts } else { Lage::Links };
-        Self { px, zeile: panel_w, ab: ab as i32, bis: (ab + n) as i32, lage, quer: (panel_h as i32, panel_w as i32), ky: 1.0, auf: None }
+        Self { lage, quer: (panel_h as i32, panel_w as i32), ..Self::streifen(&mut px[..n * panel_w], panel_w, ab, 1.0) }
     }
 
     /// Gemerkte Formen gelten nur für dieselbe Zeilenlänge und Lage.
@@ -242,12 +277,14 @@ impl<'a> Flaeche<'a> {
     /// Punkte `x0..x1` der Zeile `y` (beschnitten).
     #[inline]
     fn stueck(&mut self, y: i32, x0: i32, x1: i32) -> &mut [u16] {
-        let (a, b) = (x0.max(0), x1.min(self.zeile as i32));
+        let (a, b) = (x0.max(self.von), x1.min(self.nach));
         if a >= b || y < self.ab || y >= self.bis {
             return &mut [];
         }
         let o = (y - self.ab) as usize * self.zeile;
-        &mut self.px[o + a as usize..o + b as usize]
+        // SAFETY: Zeile und Spalten gehören dieser Fläche (siehe `px`), und
+        // der Schnitt leiht sie sich ganz.
+        unsafe { core::slice::from_raw_parts_mut(self.px.add(o + a as usize), (b - a) as usize) }
     }
 
     /// Punkte einer Zeile mit Anteil `t` (0..=32) mischen, 32 = deckend.
@@ -269,10 +306,15 @@ impl<'a> Flaeche<'a> {
         let n = l[1] as i32;
         for y in self.ab.max(dy)..self.bis.min(dy + n) {
             let i = KOPF + if um.is_some() { dy + n - 1 - y } else { y - dy } as usize;
+            let (von, zeile) = (self.von, self.stueck(y, i32::MIN, i32::MAX));
             for &w in &l[l[i] as usize..l[i + 1] as usize] {
                 let (x, b) = ((w & 0x7FF) as i32, (w >> 11 & 0x7FF) as i32);
-                let x = dx + um.map_or(x, |breite| breite - x - b);
-                punkte(self.stueck(y, x, x + b), c, w >> 22);
+                let x = dx + um.map_or(x, |breite| breite - x - b) - von;
+                let bis = (x + b).clamp(0, zeile.len() as i32) as usize;
+                // (ganz daneben: Anfang hinter dem Ende)
+                if let Some(s) = zeile.get_mut(x.max(0) as usize..bis) {
+                    punkte(s, c, w >> 22);
+                }
             }
         }
     }
@@ -384,57 +426,83 @@ impl<'a> Flaeche<'a> {
             *z = self.punkt(x, y);
             k = [k[0].min(z.0), k[1].min(z.1), k[2].max(z.0), k[3].max(z.1)];
         }
-        let x0 = boden(k[0]).max(0);
-        let x1 = decke(k[2]).min(self.zeile as i32).min(x0 + ZEILE_MAX as i32);
+        let x0 = boden(k[0]).max(self.von);
+        let x1 = decke(k[2]).min(self.nach).min(x0 + ZEILE_MAX as i32);
         if x0 >= x1 {
             return;
         }
+        // Kanten von oben nach unten, einmal vorbereitet: Anfang, Ende, x am
+        // Anfang, Steigung. (In jeder Viertelzeile neu geteilt, kostete der
+        // Rahmen um einen Würfel 12 ms je Bild.)
+        let mut kanten = [(0f32, 0f32, 0f32, 0f32); ECKEN];
+        let mut zahl = 0;
+        for i in 0..n {
+            let (a, b) = (p[i], p[(i + 1) % n]);
+            let (a, b) = if a.1 <= b.1 { (a, b) } else { (b, a) };
+            if a.1 < b.1 {
+                kanten[zahl] = (a.1, b.1, a.0 - x0 as f32, (b.0 - a.0) / (b.1 - a.1));
+                zahl += 1;
+            }
+        }
+        let kanten = &kanten[..zahl];
         // Deckung der Zeile in 1/1024; angefasst wird je Zeile nur, was
         // zwischen dem ersten und dem letzten Schnitt liegt (schräge Linien
         // haben einen grossen Umriss und wenig Fläche)
         let mut deckung = [0u16; ZEILE_MAX];
         let breit = (x1 - x0) as usize;
+        // Schnitte in 1/256 Punkt, aufsteigend
+        let mut xs = [0u32; ECKEN];
         for y in boden(k[1]).max(self.ab)..decke(k[3]).min(self.bis) {
             let (mut von, mut bis) = (breit, 0);
             for teil in 0..4 {
                 let yc = y as f32 + 0.125 + 0.25 * teil as f32;
-                let mut xs = [0f32; ECKEN];
                 let mut m = 0;
-                for i in 0..n {
-                    let ((ax, ay), (bx, by)) = (p[i], p[(i + 1) % n]);
-                    if (ay <= yc) != (by <= yc) {
-                        xs[m] = ax + (yc - ay) * (bx - ax) / (by - ay) - x0 as f32;
+                for &(oben, unten, x, steigung) in kanten {
+                    if oben <= yc && yc < unten {
+                        let v = (((x + (yc - oben) * steigung) * 256.0) as i32).clamp(0, (breit as i32) << 8) as u32;
+                        let mut j = m;
+                        while j > 0 && xs[j - 1] > v {
+                            xs[j] = xs[j - 1];
+                            j -= 1;
+                        }
+                        xs[j] = v;
                         m += 1;
                     }
                 }
-                xs[..m].sort_unstable_by(|a, b| a.total_cmp(b));
                 for paar in xs[..m].chunks_exact(2) {
-                    let (a, b) = (paar[0].clamp(0.0, breit as f32), paar[1].clamp(0.0, breit as f32));
+                    let (a, b) = (paar[0], paar[1]);
                     if a >= b {
                         continue;
                     }
-                    let (ia, ib) = (a as usize, (b as usize).min(breit - 1));
+                    let (ia, ib) = ((a >> 8) as usize, ((b >> 8) as usize).min(breit - 1));
                     (von, bis) = (von.min(ia), bis.max(ib + 1));
                     if ia == ib {
-                        deckung[ia] += ((b - a) * 256.0) as u16;
+                        deckung[ia] += (b - a) as u16;
                     } else {
-                        deckung[ia] += ((1.0 - (a - ia as f32)) * 256.0) as u16;
-                        deckung[ib] += ((b - ib as f32) * 256.0) as u16;
+                        deckung[ia] += 256 - (a & 255) as u16;
+                        deckung[ib] += (b - ((ib as u32) << 8)) as u16;
                         for d in &mut deckung[ia + 1..ib] {
                             *d += 256;
                         }
                     }
                 }
             }
-            if von >= bis {
-                continue;
-            }
-            let mut x = x0 + von as i32;
-            for g in deckung[von..bis].chunk_by_mut(|a, b| a == b) {
-                let n = g.len() as i32;
-                self.lauf(y, x, x + n, c, (u32::from(g[0]) * t + 512) >> 10);
-                g.fill(0);
-                x += n;
+            let mut i = von;
+            while i < bis {
+                let d = deckung[i];
+                let mut j = i + 1;
+                while j < bis && deckung[j] == d {
+                    j += 1;
+                }
+                deckung[i..j].fill(0);
+                let anteil = (u32::from(d) * t + 512) >> 10;
+                let (a, b) = (x0 + i as i32, x0 + j as i32);
+                if self.auf.is_some() {
+                    self.lauf(y, a, b, c, anteil);
+                } else if anteil > 0 {
+                    punkte(self.stueck(y, a, b), c, anteil);
+                }
+                i = j;
             }
         }
     }
@@ -452,8 +520,18 @@ impl<'a> Flaeche<'a> {
 #[inline(always)]
 fn punkte(s: &mut [u16], c: u16, t: u32) {
     if s.len() < 12 {
-        // (für so wenige lohnt der Anlauf nicht)
-        s.iter_mut().for_each(|p| *p = mix(*p, c, t));
+        // Für so wenige lohnt der Anlauf nicht; dasselbe wie [`mix`], die
+        // Farbe ist aber nur einmal gespreizt und malgenommen.
+        if t >= 32 {
+            return s.iter_mut().for_each(|p| *p = c);
+        }
+        const FELDER: u32 = 0x07E0_F81F;
+        let spreizen = |v: u16| (u32::from(v) | u32::from(v) << 16) & FELDER;
+        let (farbe, rest) = (spreizen(c) * t, 32 - t);
+        for p in s {
+            let m = ((spreizen(*p) * rest + farbe) >> 5) & FELDER;
+            *p = (m | m >> 16) as u16;
+        }
     } else if t >= 32 {
         fuellen(s, c);
     } else {
@@ -598,6 +676,7 @@ fn kaestchen(ch: char, satz: Satz) -> ([u8; 9], i32) {
 /// Aus den Kästchen ein geglättetes Zeichen machen: Nachbarn werden mit einem
 /// runden Strich verbunden, schräge Knicke zu Bögen. So bleibt die Schrift des
 /// Spiels, nur ohne Treppen – und braucht keine Daten im Flash.
+#[cfg_attr(target_os = "espidf", optimize(size))]
 fn malen(ch: char, satz: Satz, e: f32, schluessel: u32) -> Zeichen {
     let (z, breite) = kaestchen(ch, satz);
     let an = |x: i32, y: i32| (0..breite).contains(&x) && (0..9).contains(&y) && z[y as usize] >> x & 1 != 0;
@@ -610,16 +689,26 @@ fn malen(ch: char, satz: Satz, e: f32, schluessel: u32) -> Zeichen {
     let mut strich = |a: (f32, f32), b_: (f32, f32), r: f32| {
         let (vx, vy) = (b_.0 - a.0, b_.1 - a.1);
         let l2 = vx * vx + vy * vy;
+        let je_l2 = if l2 > 0.0 { 1.0 / l2 } else { 0.0 };
+        // (Quadrate der Abstände, ab denen ein Punkt ganz draussen und ganz
+        // drin ist: Nur dazwischen braucht es die Wurzel)
+        let (aussen, innen) = ((r + 0.5) * (r + 0.5), if r > 0.5 { (r - 0.5) * (r - 0.5) } else { -1.0 });
         let (x0, x1) = (boden(a.0.min(b_.0) - r - 1.0).max(0), decke(a.0.max(b_.0) + r + 1.0).min(b));
         let (y0, y1) = (boden(a.1.min(b_.1) - r - 1.0).max(0), decke(a.1.max(b_.1) + r + 1.0).min(h));
         for y in y0..y1 {
-            for x in x0..x1 {
-                let (qx, qy) = (x as f32 + 0.5 - a.0, y as f32 + 0.5 - a.1);
-                let s = if l2 > 0.0 { ((qx * vx + qy * vy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+            let qy = y as f32 + 0.5 - a.1;
+            for (p, x) in d[(y * b + x0) as usize..(y * b + x1.max(x0)) as usize].iter_mut().zip(x0..) {
+                if *p >= 32 {
+                    continue;
+                }
+                let qx = x as f32 + 0.5 - a.0;
+                let s = ((qx * vx + qy * vy) * je_l2).clamp(0.0, 1.0);
                 let (ex, ey) = (qx - s * vx, qy - s * vy);
-                let k = ((r + 0.5 - sqrt(ex * ex + ey * ey)).clamp(0.0, 1.0) * 32.0 + 0.5) as u8;
-                let p = &mut d[(y * b + x) as usize];
-                *p = (*p).max(k);
+                let q = ex * ex + ey * ey;
+                if q < aussen {
+                    let k = if q <= innen { 32 } else { ((r + 0.5 - sqrt(q)).clamp(0.0, 1.0) * 32.0 + 0.5) as u8 };
+                    *p = (*p).max(k);
+                }
             }
         }
     };
@@ -805,6 +894,18 @@ pub enum Form<'a> {
 /// Bis zu so vielen Displaypunkten kommt eine durchscheinende Fläche gleich in
 /// den Bildspeicher (kleine Symbole und Knäufe bleiben so scharf).
 const KLEIN: f32 = 8000.0;
+/// Ab so vielen Punkten kommen alle Formen mit der Szene. Jede scharfe Form
+/// liest und schreibt den Bildspeicher noch einmal; bei 720×1280 Punkten
+/// kosteten Knöpfe, Ringe und Kästchen zwei Drittel der Anzeigen und damit die
+/// halbe Bildrate (K366). Die Schrift bleibt überall scharf.
+const GROSS: usize = 600_000;
+
+/// Kostet das Vergrössern der Szene auf dieses Display schon fast die Zeit
+/// eines Bildes?
+pub fn gross(panel: (usize, usize)) -> bool {
+    panel.0 * panel.1 > GROSS
+}
+
 /// So gross ist ein Knopf höchstens (Displaypunkte), und so lang ein Zeichen.
 const KNOPF: f32 = 40_000.0;
 const LANG: f32 = 64.0;
@@ -825,6 +926,9 @@ pub struct Masse {
     szene: [f32; 4],
     anzeigen: [f32; 4],
     panel: (f32, f32),
+    /// Nur die Schrift kommt scharf darüber, Knöpfe, Ringe und Symbole
+    /// kommen mit der Szene ([`GROSS`]).
+    sparsam: bool,
 }
 
 impl Masse {
@@ -848,6 +952,7 @@ impl Masse {
             szene: [rx, ry, rx + l.scaled(szene.0) as f32, ry + l.scaled_kurz(szene.1) as f32],
             anzeigen: [ox, oy, ox + f(einheiten.0) * m, oy + f(einheiten.1) * m],
             panel: (f(panel.0), f(panel.1)),
+            sparsam: gross(panel),
         }
     }
 
@@ -1050,7 +1155,7 @@ impl Nativ {
             };
             let linie = matches!(s.teil, Teil::Scheibe { innen: d, .. } | Teil::Rund { dicke: d, .. } if d > 0.0);
             let flaeche = (s.k[2] - s.k[0]) * (s.k[3] - s.k[1]);
-            let gross = flaeche > KLEIN;
+            let gross = flaeche > KLEIN && t < 32 && !linie || m.sparsam;
             // Liegt schon Scharfes halb darunter, gibt dessen Mitte den
             // Ausschlag (ein Zeichen am Rand einer Tafel: Der Unterschied ist
             // nicht zu sehen). Bei langen Linien und unter fast deckenden
@@ -1061,7 +1166,7 @@ impl Nativ {
             let ganz = |u: &Strich| !beruehrt(&u.k, &s.k) || deckt(&s, &u.k);
             let kurz = |u: &Strich| (u.k[2] - u.k[0]).max(u.k[3] - u.k[1]) <= LANG;
             let genau = |u: &Strich| ganz(u) || (t <= 26 && (flaeche > KNOPF || kurz(u)));
-            let weich = t < 32 && gross && drin && !linie && self.scharf.iter().all(genau);
+            let weich = gross && drin && self.scharf.iter().all(genau);
             if !weich {
                 self.scharf.push(s);
                 continue;
@@ -1075,7 +1180,7 @@ impl Nativ {
             // in die Punkte der Szene
             let (zx, zy) = (|x: f32| (x - m.rx) * m.sx, |y: f32| (y - m.ry) * m.sy);
             let teil = match s.teil {
-                Teil::Rund { k, r, dicke } => Teil::Rund { k: [zx(k[0]), zy(k[1]), zx(k[2]), zy(k[3])], r: r * m.sx, dicke },
+                Teil::Rund { k, r, dicke } => Teil::Rund { k: [zx(k[0]), zy(k[1]), zx(k[2]), zy(k[3])], r: r * m.sx, dicke: dicke * m.sx },
                 Teil::Scheibe { cx, cy, r, innen } => Teil::Scheibe { cx: zx(cx), cy: zy(cy), r: r * m.sx, innen: innen * m.sx },
                 Teil::Vieleck { ab, n } => {
                     for p in &mut self.ecken[ab as usize..(ab + n) as usize] {
@@ -1099,6 +1204,37 @@ impl Nativ {
         for s in self.weich.iter().filter(|s| s.k[1] < y1 && s.k[3] > y0) {
             s.zeichnen(&self.ecken, &mut f);
         }
+    }
+
+    /// Bedeckt die Szene das ganze Display? Dann genügt [`Nativ::fenster`].
+    pub fn fuellt(&self) -> bool {
+        self.an && self.balken == 0 && self.oben_unten == (0, 0)
+    }
+
+    /// Wie [`Nativ::scharf`], aber nur in den Spalten `x0..x1` der Zeilen
+    /// `y0..y1` des ganzen Bildspeichers `fb` (`panel_w` × `panel_h`,
+    /// hochkant), und ohne Balken ([`Nativ::fuellt`]). Alle Fenster zusammen
+    /// ergeben in jeder Reihenfolge dasselbe Bild. Liefert, ob etwas darin
+    /// liegt.
+    ///
+    /// # Safety
+    /// Das Fenster liegt in `fb`, und solange dieser Aufruf läuft, liest und
+    /// schreibt sonst niemand darin.
+    pub unsafe fn fenster(&self, fb: *mut u16, (panel_w, panel_h): (usize, usize), (x0, x1): (usize, usize), (y0, y1): (usize, usize), gedreht: bool) -> bool {
+        mit(|g| g.gedreht.store(gedreht, Relaxed));
+        let mut f = Flaeche::hochkant(&mut [], panel_w, panel_h, y0, gedreht);
+        // SAFETY: Das Fenster liegt laut Aufrufer in `fb` und gehört ihm.
+        f.px = unsafe { fb.add(y0 * panel_w) };
+        (f.von, f.nach, f.bis) = (x0 as i32, x1 as i32, y1 as i32);
+        // Fenster quer (die Zeilen des Speichers sind Spalten quer)
+        let quer = |a: usize, b: usize, ganz: usize, um: bool| if um { ((ganz - b) as f32, (ganz - a) as f32) } else { (a as f32, b as f32) };
+        let ((l, r), (o, u)) = (quer(y0, y1, panel_h, !gedreht), quer(x0, x1, panel_w, gedreht));
+        let mut etwas = false;
+        for s in self.scharf.iter().filter(|s| s.k[0] - 1.0 < r && s.k[2] + 1.0 > l && s.k[1] - 1.0 < u && s.k[3] + 1.0 > o) {
+            s.zeichnen(&self.ecken, &mut f);
+            etwas = true;
+        }
+        etwas
     }
 
     /// Alles Scharfe in die Zeilen ab `ab` des hochkant liegenden
@@ -1215,11 +1351,14 @@ mod tests {
 
     #[test]
     fn grosse_durchscheinende_flaechen_bleiben_im_schnellen_ram() {
-        for panel in [(1280, 720), (800, 480)] {
+        for (panel, weich) in [((1280, 720), 6), ((800, 480), 2)] {
             let fd = probe(Some(panel));
             let n = fd.nativ();
             assert!(n.an());
-            assert_eq!(n.anzahl().0, 2, "{panel:?}: Teller und Tafel gehen mit der Szene");
+            assert_eq!(n.anzahl().0, weich, "{panel:?}: Teller und Tafel gehen mit der Szene, am grossen Display alles ausser der Schrift");
+            let schrift = n.scharf.iter().filter(|s| matches!(s.teil, Teil::Zeichen { .. })).count();
+            assert_eq!(schrift, "SCHRIFTTAFEL".len(), "{panel:?}: Schrift ist immer scharf");
+            assert_eq!(n.anzahl().1, schrift + 6 - weich, "{panel:?}");
             assert!(n.flaeche() < 90_000.0, "{panel:?}: {} Punkte im langsamen PSRAM", n.flaeche());
         }
         assert!(!probe(None).nativ().an(), "ausgeschaltet: wie früher über die Szene");
@@ -1354,6 +1493,51 @@ mod tests {
         });
     }
 
+    /// Fenster für Fenster in beliebiger Reihenfolge gezeichnet ist dasselbe
+    /// wie über das ganze Bild, und kein Fenster fasst seine Nachbarn an.
+    #[test]
+    fn fenster_ergeben_dasselbe_bild() {
+        for (panel, breite) in [((1280, 720), 128), ((1280, 720), 200), ((800, 480), 80)] {
+            let mut app = crate::app::App::new(None);
+            app.touch_always = true;
+            for schritt in 0..5 {
+                einschalten(panel.0, panel.1);
+                for i in 0..40 {
+                    app.update(crate::input::Input::buttons(if i < 2 { crate::input::btn::JUMP } else { 0 }), 1.0 / 30.0);
+                }
+                let mut fd = FrameData::new();
+                app.prepare_scene(640, if panel.0 == 800 { 384 } else { 360 });
+                app.build_triangles();
+                app.swap_frame(&mut fd);
+                fd.abschliessen();
+                let (n, (pw, ph)) = (fd.nativ(), panel);
+                assert!(n.fuellt());
+                for gedreht in [false, true] {
+                    // (Grund: überall anders, damit nichts zufällig passt)
+                    let grund: Vec<u16> = (0..pw * ph).map(|i| (i as u32).wrapping_mul(0x9E37_79B1).rotate_right(11) as u16).collect();
+                    let (mut soll, mut ist) = (grund.clone(), grund.clone());
+                    n.scharf(&mut soll, ph, pw, 0, gedreht, false);
+                    let (nx, ny) = (ph.div_ceil(breite), 5);
+                    for i in 0..nx * ny {
+                        let i = i * 7 % (nx * ny);
+                        let (x, y) = (i / ny * breite, i % ny * (pw / ny));
+                        let (xs, ys) = ((x, (x + breite).min(ph)), (y, y + pw / ny));
+                        let vorher = ist.clone();
+                        // SAFETY: Das Fenster liegt im Bild, und sonst fasst es niemand an.
+                        let etwas = unsafe { n.fenster(ist.as_mut_ptr(), (ph, pw), xs, ys, gedreht) };
+                        let daneben = (0..pw * ph).filter(|&i| ist[i] != vorher[i]).any(|i| !(xs.0..xs.1).contains(&(i % ph)) || !(ys.0..ys.1).contains(&(i / ph)));
+                        assert!(!daneben, "nur im Fenster");
+                        assert!(etwas || ist == vorher);
+                    }
+                    let falsch = soll.iter().zip(&ist).filter(|(a, b)| a != b).count();
+                    assert_eq!(falsch, 0, "{panel:?} Schritt {schritt} gedreht {gedreht}");
+                    assert!(soll != grund, "da steht etwas");
+                }
+                ausschalten();
+            }
+        }
+    }
+
     /// 4:3 in der Mitte: Die Balken werden nur gezeichnet, wenn sich dort
     /// etwas ändert, und bleiben sonst unberührt.
     #[test]
@@ -1365,7 +1549,7 @@ mod tests {
                 fd.flach(320, 240, &|_| 0x4208, &mut |_| {});
                 fd.overlay_raster(640, 360, &mut |c: &mut Canvas| {
                     c.mix_disc(600.0, 100.0, 25.0, knopf, 20);
-                    c.fill_rect(300 + punkt, 100, 20, 20, 0xF800);
+                    c.text(300 + punkt, 100, "A", 0xF800, 2);
                 });
                 fd.balken(&|y| y as u16);
                 fd.abschliessen();
@@ -1432,9 +1616,9 @@ mod tests {
     #[test]
     fn verdecktes_nimmt_den_ton_der_flaeche_an() {
         let mut n = Nativ::default();
-        let m = Masse::neu((640, 360), (640, 360), (1280, 720));
+        let m = Masse::neu((640, 384), (640, 384), (800, 480));
         let kasten = |x, y, w, h| Form::Rund(x, y, w, h, 0.0, 0.0);
-        let formen = [(kasten(100.0, 100.0, 4.0, 4.0), 0xFFFF, 32), (kasten(0.0, 0.0, 640.0, 360.0), 0, 16)];
+        let formen = [(kasten(100.0, 100.0, 4.0, 4.0), 0xFFFF, 32), (kasten(0.0, 0.0, 640.0, 384.0), 0, 16)];
         n.planen(formen.into_iter(), &m);
         assert_eq!(n.anzahl(), (1, 1));
         assert_eq!(n.scharf[0].c, mix(0xFFFF, 0, 16));
@@ -1442,6 +1626,10 @@ mod tests {
         let formen = [(kasten(98.0, 100.0, 4.0, 4.0), 0xFFFF, 32), (kasten(100.0, 0.0, 300.0, 300.0), 0, 30)];
         n.planen(formen.into_iter(), &m);
         assert_eq!(n.anzahl(), (0, 2));
+        // Am grossen Display liegt beides in der Szene, in dieser Reihenfolge.
+        n.planen(formen.into_iter(), &Masse::neu((640, 360), (640, 360), (1280, 720)));
+        assert_eq!(n.anzahl(), (2, 0));
+        assert_eq!((n.weich[0].c, n.weich[1].c), (0xFFFF, 0));
     }
 
     /// Jedes Zeichen der Schrift bleibt in seiner Zelle und ist sichtbar.

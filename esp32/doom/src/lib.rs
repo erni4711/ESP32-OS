@@ -26,7 +26,7 @@ use pudding_core::taktwahl::Stufe;
 use std::sync::atomic::Ordering::Relaxed;
 use steuerung::{BILD, Modus, Steuerung, taste};
 
-pub use ffi::{nur_lesen, verhindert};
+pub use ffi::{BREITE as BILD_BREITE, HOEHE as BILD_HOEHE, bild_platz, nur_lesen, verhindert};
 pub use klang::DoomKlang;
 
 /// Raster der Konsole.

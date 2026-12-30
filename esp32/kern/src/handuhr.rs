@@ -69,7 +69,7 @@ pub fn ruhe() {
                 break;
             }
             assert!(ab.elapsed() < Duration::from_secs(60), "{wer:?} wartet nie (oder nicht auf die Uhr des Kerns)");
-            g = GELEGT.wait_timeout(g, Duration::from_millis(20)).unwrap_or_else(|e| e.into_inner()).0;
+            g = g.warten(&GELEGT, 20);
         }
         // Hatte in dieser Runde niemand etwas zu tun (und keiner endete),
         // konnte auch niemand einem anderen etwas auftragen
