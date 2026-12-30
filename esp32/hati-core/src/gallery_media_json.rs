@@ -579,7 +579,12 @@ pub fn media_players<I: Input>(input: &mut I, expected_id: u64) -> Result<Vec<En
 }
 
 pub fn other_entities<I: Input>(input: &mut I, expected_id: u64) -> Result<Vec<EntityChoice>, Error<I::Error, ()>> {
-    entity_ids(input, expected_id, &["scene.", "script.", "weather.", "cover.", "image.", "camera."], 512)
+    entity_ids(
+        input,
+        expected_id,
+        &["scene.", "script.", "weather.", "cover.", "image.", "camera.", "select.", "button."],
+        512,
+    )
 }
 
 fn entity_ids<I: Input>(
@@ -1054,6 +1059,17 @@ mod tests {
         assert_eq!(media_players(&mut input(alloc::format!("{data}]}}").as_bytes(), 7), 42).unwrap().len(), crate::gallery::MAX_MEDIA_PLAYERS);
         data.push_str(r#",{"entity_id":"media_player.extra"}]}"#);
         assert_eq!(media_players(&mut input(data.as_bytes(), 7), 42), Err(Error::TooLarge));
+    }
+
+    #[test]
+    fn other_entities_include_wled_preset_and_restart_companions() {
+        let data = br#"{"id":42,"type":"result","success":true,"result":[{"entity_id":"light.private"},{"entity_id":"select.desk_preset","attributes":{"friendly_name":"Desk Preset"}},{"entity_id":"button.desk_restart","attributes":{"friendly_name":"Desk Restart"}},{"entity_id":"scene.movie"}]}"#;
+        let entries = other_entities(&mut input(data, 11), 42).unwrap();
+        assert_eq!(
+            entries.iter().map(|entity| entity.id.as_str()).collect::<Vec<_>>(),
+            ["select.desk_preset", "button.desk_restart", "scene.movie"],
+        );
+        assert_eq!(entries[0].name, "Desk Preset");
     }
 
     #[test]

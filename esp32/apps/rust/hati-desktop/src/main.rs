@@ -5,7 +5,7 @@ extern crate alloc;
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use esp32os_app::{
     App, BUTTON_CLOSE, DeviceProperty, EVENT_BUTTON, EVENT_IPC_READY, EVENT_POINTER, EVENT_REDRAW, EVENT_TIMEOUT, Error, Event,
-    IpcMessage, ProcessState, Result, WAIT_FOREVER,
+    Ipc, IpcMessage, ProcessState, Result, WAIT_FOREVER,
 };
 use hati_core::layout::layout_tiles;
 use hati_core::{
@@ -44,6 +44,7 @@ mod gallery_preview;
 mod media;
 mod render;
 mod settings;
+mod wled;
 #[cfg(test)]
 mod tests;
 mod visual;
@@ -112,7 +113,7 @@ struct PendingEvents<'a> {
     preview_changed: bool,
     worker: Option<gallery_preview::Worker>,
     camera_worker: Option<gallery_preview::Worker>,
-    gallery_notice: Option<(u64, i32)>,
+    gallery_notice: Option<(u32, AppKind, u64, i32, bool)>,
     worker_exited: Option<u32>,
     selection: Option<(u32, u64, u32)>,
     fullscreen: Option<Fullscreen>,
@@ -236,11 +237,12 @@ impl Events for PendingEvents<'_> {
                             GalleryMessage::Ready => worker.ready = true,
                             GalleryMessage::Failure { generation, error }
                             | GalleryMessage::OpenFailure { generation, error } => {
-                                if matches!(message_body, GalleryMessage::OpenFailure { .. }) {
+                                let open = matches!(message_body, GalleryMessage::OpenFailure { .. });
+                                if open {
                                     worker.open_failed(generation);
                                 }
                                 if self.previews.fail(message.peer, generation, error).map_err(|_| Error::INVALID)? {
-                                    self.gallery_notice = Some((generation, error));
+                                    self.gallery_notice = Some((message.peer, worker.kind, generation, error, open));
                                     self.preview_changed = true;
                                 }
                             }
@@ -294,6 +296,9 @@ impl Events for PendingEvents<'_> {
 }
 
 trait DesktopTransport: Transport {
+    fn restore_cached_panel(&mut self, renderer: &mut render::Renderer, _: (u32, u32)) {
+        renderer.invalidate();
+    }
     fn draw_media(
         &mut self, app: &App<'_>, popup: &mut media::Popup, size: (u32, u32), fonts: &visual::Fonts<'_>,
         state: Option<&EntityState>, base: u32,
@@ -305,6 +310,15 @@ trait DesktopTransport: Transport {
         state: Option<&EntityState>, base: u32,
     ) -> Result<()> {
         popup.draw(app, fonts, size, state, base)
+    }
+    fn draw_wled(
+        &mut self, app: &App<'_>, popup: &mut wled::Popup, size: (u32, u32), fonts: &visual::Fonts<'_>,
+        light: Option<&EntityState>, preset: Option<&EntityState>, base: u32,
+    ) -> Result<()> {
+        if !popup.needs_draw(size, base, light, preset) { return Ok(()); }
+        popup.draw(app, fonts, size, base, light, preset)?;
+        popup.mark_drawn(size, base, light, preset);
+        Ok(())
     }
     fn preview_climate(&mut self, app: &App<'_>, _: u8, layout: climate::Layout, value: f64, _: i16) -> Result<()> {
         let (x, y) = layout.target();
@@ -402,14 +416,42 @@ fn render_popup_frame(
     scene: &LvglScene,
     draw: impl FnOnce(&mut DocumentTransport<'_, PendingEvents<'_>>, &LvglScene) -> Result<()>,
 ) -> Result<()> {
-    scene.begin_frame(transport).map_err(|error| error.cause)?;
-    let result = draw(transport, scene).and_then(|()| scene.present_frame(transport).map_err(|error| error.cause));
+    scene.begin_frame(transport).map_err(|error| {
+        let cause = error.cause;
+        let _ = app.log(&format!(
+            "HATi Panel: popup frame begin failed ({}: {})",
+            cause.0,
+            cause.description(),
+        ));
+        cause
+    })?;
+    let result = draw(transport, scene).map_err(|error| {
+        let _ = app.log(&format!(
+            "HATi Panel: popup frame draw failed ({}: {})",
+            error.0,
+            error.description(),
+        ));
+        error
+    }).and_then(|()| scene.present_frame(transport).map_err(|error| {
+        let cause = error.cause;
+        let _ = app.log(&format!(
+            "HATi Panel: popup frame present failed ({}: {})",
+            cause.0,
+            cause.description(),
+        ));
+        cause
+    }));
     if let Err(error) = result {
         if error == Error::CANCELLED && transport.events().close {
             return Ok(());
         }
         if let Err(cleanup) = scene.abort_frame(transport) {
-            app.log(&format!("HATi Panel: popup frame failed ({}), abort failed ({})", error.0, cleanup.cause.0))?;
+            app.log(&format!(
+                "HATi Panel: popup frame failed ({}), abort failed ({}: {})",
+                error.0,
+                cleanup.cause.0,
+                cleanup.cause.description(),
+            ))?;
             return Err(cleanup.cause);
         }
         return Err(error);
@@ -454,6 +496,9 @@ fn draw_loading_contents(
 }
 
 impl DesktopTransport for DocumentTransport<'_, PendingEvents<'_>> {
+    fn restore_cached_panel(&mut self, renderer: &mut render::Renderer, size: (u32, u32)) {
+        renderer.restore_cached_panel(size);
+    }
     fn draw_media(
         &mut self, app: &App<'_>, popup: &mut media::Popup, size: (u32, u32), fonts: &visual::Fonts<'_>,
         state: Option<&EntityState>, base: u32,
@@ -497,6 +542,25 @@ impl DesktopTransport for DocumentTransport<'_, PendingEvents<'_>> {
         if result.is_ok() {
             popup.mark_drawn(size, state, base);
         }
+        self.events_mut().popup_scene = Some((peer, scene));
+        match result {
+            Err(Error::CANCELLED) if self.events().close => Ok(()),
+            result => result,
+        }
+    }
+    fn draw_wled(
+        &mut self, app: &App<'_>, popup: &mut wled::Popup, size: (u32, u32), fonts: &visual::Fonts<'_>,
+        light: Option<&EntityState>, preset: Option<&EntityState>, base: u32,
+    ) -> Result<()> {
+        if self.events().popup_scene.is_some() && !popup.needs_draw(size, base, light, preset) {
+            return Ok(());
+        }
+        open_popup_scene(self, app, "WLED")?;
+        let (peer, scene) = self.events_mut().popup_scene.take().ok_or(Error::INVALID)?;
+        let result = render_popup_frame(app, self, &scene, |transport, scene| {
+            popup.draw_lvgl(app, transport, scene, size, fonts, base, light, preset)
+        });
+        if result.is_ok() { popup.mark_drawn(size, base, light, preset); }
         self.events_mut().popup_scene = Some((peer, scene));
         match result {
             Err(Error::CANCELLED) if self.events().close => Ok(()),
@@ -631,8 +695,13 @@ impl DesktopTransport for DocumentTransport<'_, PendingEvents<'_>> {
                 Err(error) => return Err(error),
             }
         }
-        if let Some((generation, error)) = self.events_mut().gallery_notice.take() {
-            app.log(&format!("HATi Panel: media preview {generation} failed ({error}); retrying"))?;
+        if let Some((worker_pid, kind, generation, error, open)) = self.events_mut().gallery_notice.take() {
+            let phase = if open { "open" } else { "fetch/decode/publish" };
+            app.log(&format!(
+                "HATi Panel: {:?} media preview failed at poll_previews: worker_pid={worker_pid} generation={generation} phase={phase}: {} ({error}); retrying",
+                kind,
+                Error(error).description(),
+            ))?;
         }
         if let Some(pid) = self.events_mut().worker_exited.take() {
             app.log(&format!("HATi Panel: media worker {pid} exited"))?;
@@ -1281,6 +1350,7 @@ where
     let mut energy_popup: Option<energy_popup::Popup> = None;
     let mut climate_popup: Option<climate::Popup> = None;
     let mut media_popup: Option<media::Popup> = None;
+    let mut wled_popup: Option<wled::Popup> = None;
     let mut inline_climate: Option<(usize, climate::Controls)> = None;
     let mut inline_media: Option<(usize, media::Controls)> = None;
     let mut climate_click = None;
@@ -1327,6 +1397,7 @@ where
         if close_requested(transport) { return Ok(()); }
         live_dirty |= transport.take_live_notification();
         let folder_pending = popup.is_none() && energy_popup.is_none() && climate_popup.is_none() && media_popup.is_none()
+            && wled_popup.is_none()
             && dart.is_none() && renderer.has_pending();
         let timeout = if transport.fullscreen_active() {
             250
@@ -1408,6 +1479,7 @@ where
             inline_media = None;
             if let Some(open) = climate_popup.as_mut() { open.controls.cancel(); }
             if let Some(open) = media_popup.as_mut() { open.controls.cancel(); open.invalidate(); }
+            if let Some(open) = wled_popup.as_mut() { open.controls.cancel(); open.invalidate(); }
             if let Some(open) = popup.as_mut() {
                 open.invalidate();
             }
@@ -1418,6 +1490,7 @@ where
             && energy_popup.is_none()
             && climate_popup.is_none()
             && media_popup.is_none()
+            && wled_popup.is_none()
             && grid.tiles().iter().any(|tile| tile.get("type").and_then(serde_json::Value::as_i64) == Some(TILE_CLOCK))
         {
             let minute = wall_clock
@@ -1435,6 +1508,7 @@ where
         let climate_ready = live_enabled && was_ready && disabled_epoch != live_epoch;
         let mut climate_action = None;
         let mut media_action = None;
+        let mut wled_action = None;
         if event.kind == EVENT_POINTER && dart.is_none() {
             if event.value == hati_ipc::PointerPhase::Press as u32 {
                 climate_click = None;
@@ -1446,6 +1520,14 @@ where
                 if let Some(action) = open.controls.pointer(event, media::Popup::layout((screen_width, screen_height)), state) {
                     media_action = Some((open.index, action));
                 }
+            } else if let Some(open) = wled_popup.as_mut() {
+                let light = climate_ready.then(|| grid.tiles().get(open.index)
+                    .and_then(|tile| live_driver.as_ref().and_then(|driver| tile_state(tile, driver)))).flatten();
+                let preset = climate_ready.then(|| grid.tiles().get(open.index)
+                    .and_then(|tile| live_driver.as_ref().and_then(|driver| tile_aux_state(tile, driver)))).flatten();
+                if let Some(action) = open.controls.pointer(event, wled::layout((screen_width, screen_height)), light, preset) {
+                    wled_action = Some((open.index, action));
+                }
             } else if let Some(open) = climate_popup.as_mut() {
                 let state = climate_ready.then(|| grid.tiles().get(open.index)
                     .and_then(|tile| live_driver.as_ref().and_then(|driver| tile_state(tile, driver)))).flatten();
@@ -1455,7 +1537,7 @@ where
                 {
                     climate_action = Some((open.index, action));
                 }
-            } else if popup.is_none() && energy_popup.is_none() {
+            } else if popup.is_none() && energy_popup.is_none() && wled_popup.is_none() {
                 let tiles = layout_tiles(&grid, screen_width as i32, screen_height as i32);
                 if event.value == hati_ipc::PointerPhase::Press as u32 {
                     inline_media = tiles.iter().find(|tile| {
@@ -1504,8 +1586,25 @@ where
                     media_popup = None;
                     generation = generation.checked_add(1).ok_or(Error::INVALID)?;
                     button_base(generation)?;
-                    renderer.invalidate();
+                    transport.restore_cached_panel(&mut renderer, (screen_width, screen_height));
                     redraw = true;
+                }
+            } else if let Some(open) = wled_popup.as_mut() {
+                if let Some(id) = event.value.checked_sub(button_base(generation)?) {
+                    if id == wled::CLOSE {
+                        transport.close_popup_scene(app)?;
+                        wled_popup = None;
+                        generation = generation.checked_add(1).ok_or(Error::INVALID)?;
+                        button_base(generation)?;
+                        transport.restore_cached_panel(&mut renderer, (screen_width, screen_height));
+                        redraw = true;
+                    } else if wled::valid_action_id(id) {
+                        let light = grid.tiles().get(open.index)
+                            .and_then(|tile| live_driver.as_ref().and_then(|driver| tile_state(tile, driver)));
+                        let preset = grid.tiles().get(open.index)
+                            .and_then(|tile| live_driver.as_ref().and_then(|driver| tile_aux_state(tile, driver)));
+                        wled_action = Some((open.index, open.action(id, light, preset)));
+                    }
                 }
             } else if let Some(open) = climate_popup.as_mut() {
                 if let Some(action) = event.value.checked_sub(button_base(generation)?)
@@ -1528,7 +1627,7 @@ where
                         energy_popup = None;
                         generation = generation.checked_add(1).ok_or(Error::INVALID)?;
                         button_base(generation)?;
-                        renderer.invalidate();
+                        transport.restore_cached_panel(&mut renderer, (screen_width, screen_height));
                     }
                     energy_popup::Action::Reload => {
                         generation = generation.checked_add(1).ok_or(Error::INVALID)?;
@@ -1550,6 +1649,7 @@ where
                             popup = None;
                             generation = generation.checked_add(1).ok_or(Error::INVALID)?;
                             button_base(generation)?;
+                            transport.restore_cached_panel(&mut renderer, (screen_width, screen_height));
                         }
                     }
                 }
@@ -1630,6 +1730,12 @@ where
                     inline_climate = None;
                     renderer.invalidate();
                     redraw = true;
+                } else if tile.get("type").and_then(serde_json::Value::as_i64) == Some(TILE_WLED) {
+                    generation = generation.checked_add(1).ok_or(Error::INVALID)?;
+                    button_base(generation)?;
+                    wled_popup = Some(wled::Popup::new(index, tile));
+                    renderer.invalidate();
+                    redraw = true;
                 } else if tile.get("type").and_then(serde_json::Value::as_i64) == Some(TILE_ENERGY) {
                     generation = generation.checked_add(1).ok_or(Error::INVALID)?;
                     let open = energy_popup::Popup::new(tile);
@@ -1649,7 +1755,7 @@ where
                     redraw = true;
                 } else if matches!(
                     tile.get("type").and_then(serde_json::Value::as_i64),
-                    Some(TILE_SCENE) | Some(TILE_SWITCH) | Some(TILE_WLED)
+                    Some(TILE_SCENE) | Some(TILE_SWITCH)
                 ) {
                     let state = live_driver.as_ref().and_then(|live| tile_state(tile, live));
                     let command = tile_command(tile, state);
@@ -1808,7 +1914,7 @@ where
                     climate_popup = None;
                     generation = generation.checked_add(1).ok_or(Error::INVALID)?;
                     button_base(generation)?;
-                    renderer.invalidate();
+                    transport.restore_cached_panel(&mut renderer, (screen_width, screen_height));
                     redraw = true;
                 }
                 climate::Action::Redraw => redraw = true,
@@ -1858,6 +1964,53 @@ where
             if event.value == hati_ipc::PointerPhase::Release as u32 && event.kind == EVENT_POINTER {
                 redraw = true;
                 renderer.invalidate_tile(index);
+            }
+        }
+
+        if let Some((index, action)) = wled_action {
+            let tile = grid.tiles().get(index);
+            let light_entity = tile.and_then(tile_entity);
+            let preset_entity = tile.and_then(wled_preset_entity);
+            let notice = match action {
+                wled::Action::Stay => None,
+                wled::Action::Message(message) => {
+                    app.log(&format!("HATi Panel: WLED control: {message}"))?;
+                    Some(message)
+                }
+                wled::Action::Command(command) => {
+                    let notice = climate_commands.send(
+                        app,
+                        transport,
+                        live_epoch.filter(|_| climate_ready),
+                        light_entity,
+                        &command,
+                        now(),
+                    )?;
+                    Some(notice)
+                }
+                wled::Action::Preset(option) => {
+                    let command = Command::SelectOption(option);
+                    Some(climate_commands.send(
+                        app,
+                        transport,
+                        live_epoch.filter(|_| climate_ready),
+                        preset_entity.as_deref(),
+                        &command,
+                        now(),
+                    )?)
+                }
+            };
+            if let Some(message) = notice {
+                if let Some(open) = wled_popup.as_mut() { open.message(message); }
+                status = message;
+                overlay.set(status, now());
+                redraw = true;
+            }
+            if event.kind == EVENT_POINTER
+                && (event.value == hati_ipc::PointerPhase::Release as u32
+                    || wled_popup.as_ref().is_some_and(|open| open.controls.dragging()))
+            {
+                redraw = true;
             }
         }
 
@@ -2207,6 +2360,39 @@ where
                         return Err(error);
                     }
                 }
+            } else if let Some(open) = wled_popup.as_mut() {
+                let light = (live_enabled && was_ready && disabled_epoch != live_epoch)
+                    .then(|| grid.tiles().get(open.index).and_then(|tile| live_driver.as_ref()
+                        .and_then(|driver| tile_state(tile, driver)))).flatten();
+                let preset = (live_enabled && was_ready && disabled_epoch != live_epoch)
+                    .then(|| grid.tiles().get(open.index).and_then(|tile| live_driver.as_ref()
+                        .and_then(|driver| tile_aux_state(tile, driver)))).flatten();
+                match transport.draw_wled(app, open, (screen_width, screen_height), &fonts, light, preset,
+                    button_base(generation)?) {
+                    Ok(()) => {}
+                    Err(Error::BUSY) => {
+                        pending_redraw = true;
+                        continue;
+                    }
+                    Err(error) => {
+                        app.log(&format!(
+                            "HATi Panel: WLED rendering failed ({}: {}); closing popup",
+                            error.0,
+                            error.description(),
+                        ))?;
+                        if let Err(cleanup) = transport.close_popup_scene(app) {
+                            app.log(&format!("HATi Panel: WLED render cleanup failed ({})", cleanup.0))?;
+                        }
+                        wled_popup = None;
+                        generation = generation.checked_add(1).ok_or(Error::INVALID)?;
+                        button_base(generation)?;
+                        status = "WLED controls unavailable; see log";
+                        overlay.set(status, now());
+                        transport.restore_cached_panel(&mut renderer, (screen_width, screen_height));
+                        pending_redraw = true;
+                        continue;
+                    }
+                }
             } else if let Some(open) = energy_popup.as_ref() {
                 match transport.draw_energy(app, open, (screen_width, screen_height), &fonts, button_base(generation)?) {
                     Ok(()) => {}
@@ -2321,6 +2507,48 @@ fn draw_native_splash(app: &App<'_>) -> Result<(u32, u32)> {
     Ok(size)
 }
 
+fn autostart_admin(app: &App<'_>, ipc: &Ipc<'_>) -> Result<()> {
+    let Ok(device) = app.device() else {
+        return Ok(());
+    };
+    match device.read(DeviceProperty::HatiAdminAutostart) {
+        Ok(0) | Err(Error::UNSUPPORTED) => return Ok(()),
+        Ok(1) => {}
+        Ok(_) => return Err(Error::INVALID),
+        Err(error) => {
+            app.log(&format!("HATi Panel: Admin autostart setting unavailable ({}); skipping", error.0))?;
+            return Ok(());
+        }
+    }
+    match ipc.discover("hati.admin.experimental", 1) {
+        Ok(_) => return Ok(()),
+        Err(Error::NO_PEER) => {}
+        Err(error) => {
+            app.log(&format!("HATi Panel: Admin status unavailable ({}); skipping autostart", error.0))?;
+            return Ok(());
+        }
+    }
+    let process = app.process()?;
+    for path in [
+        "/sys/apps/hati-admin.eapp",
+        "/sd0/1/ESP32-OS/apps/hati-admin.eapp",
+    ] {
+        match process.launch(path, "") {
+            Ok(pid) => {
+                app.log(&format!("HATi Panel: Admin autostart launched pid={pid}"))?;
+                return Ok(());
+            }
+            Err(Error::NOT_FOUND | Error::INVALID) => {}
+            Err(error) => {
+                app.log(&format!("HATi Panel: Admin autostart failed ({})", error.0))?;
+                return Ok(());
+            }
+        }
+    }
+    app.log("HATi Panel: Admin autostart enabled, but hati-admin.eapp was not found")?;
+    Ok(())
+}
+
 fn run(app: &App<'_>, arguments: &str) -> Result<()> {
     if !arguments.is_empty() {
         return Err(Error::INVALID);
@@ -2355,6 +2583,7 @@ fn run(app: &App<'_>, arguments: &str) -> Result<()> {
             return wait_for_close(app, None, "HATiServices unavailable");
         }
     };
+    autostart_admin(app, &ipc)?;
     let mut transport = match DocumentTransport::new(
         app,
         peer,
@@ -2435,9 +2664,19 @@ fn run(app: &App<'_>, arguments: &str) -> Result<()> {
             }
         }
     };
-    if live_enabled {
-        release_live_lease(app, &mut transport)?;
+    if live_enabled
+        && let Err(error) = release_live_lease(app, &mut transport)
+    {
+        app.log(&format!("HATi Panel preview: live session lease cleanup failed: {error:?}"))?;
     }
-    transport.close_popup_scene(app)?;
-    result
+    if let Err(error) = transport.close_popup_scene(app) {
+        app.log(&format!("HATi Panel: LVGL cleanup failed: {error:?}"))?;
+    }
+    match result {
+        Err(error @ (Error::NO_PEER | Error::PEER_GONE)) => {
+            app.log(&format!("HATi Panel: required service exited ({}); closing cleanly", error.0))?;
+            Ok(())
+        }
+        result => result,
+    }
 }

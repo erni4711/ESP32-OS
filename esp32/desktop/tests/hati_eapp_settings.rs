@@ -67,10 +67,10 @@ fn app() {
         let device = &*table.cast::<native::DeviceInterface>();
         let mut initial = -1;
         if cfg!(feature = "experimental-hati-eapps-no-autostart") {
-            check((device.read)(kern::native_device::HATI_ADMIN_AUTOSTART, &mut initial) == native::UNSUPPORTED,
-                "admin autostart unavailable in disabled build");
-            check((device.write)(kern::native_device::HATI_ADMIN_AUTOSTART, 1) == native::UNSUPPORTED,
-                "admin autostart cannot be enabled in disabled build");
+            check((device.read)(kern::native_device::HATI_ADMIN_AUTOSTART, &mut initial) == 0 && initial == 0,
+                "panel-owned admin autostart remains available in no-boot-autostart build");
+            check((device.write)(kern::native_device::HATI_ADMIN_AUTOSTART, 1) == 0,
+                "panel-owned admin autostart can be enabled in no-boot-autostart build");
         } else {
             check((device.read)(kern::native_device::HATI_ADMIN_AUTOSTART, &mut initial) == 0 && initial == 0,
                 "admin autostart defaults off");

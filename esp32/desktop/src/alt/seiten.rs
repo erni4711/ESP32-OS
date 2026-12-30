@@ -138,7 +138,28 @@ pub(crate) fn zeichnen(z: &Zustand) {
                 text(20, 172, t("Updates need Wi-Fi.", "Updates brauchen WLAN."), 0x808080);
             }
             text(20, 172, &z.update_text, 0x1A3A6A);
-            wahl(WERKSZUSTAND, (20, 194, 300, 44), false, t("Erase this device", "Gerät zurücksetzen"));
+            wahl(
+                BROWSER,
+                (20, 188, 190, 42),
+                konfig::BROWSER_NAECHSTER_START.load(Relaxed),
+                if konfig::BROWSER_NAECHSTER_START.load(Relaxed) {
+                    t("Browser: on", "Browser: an")
+                } else {
+                    t("Browser: off", "Browser: aus")
+                },
+            );
+            #[cfg(feature = "esphome-ota")]
+            wahl(
+                OTA_PASSWORD,
+                (220, 188, 190, 42),
+                konfig::ota_password().ok().flatten().is_some(),
+                if konfig::ota_password().ok().flatten().is_some() {
+                    t("OTA password: set", "OTA-Passwort: gesetzt")
+                } else {
+                    t("OTA password: off", "OTA-Passwort: aus")
+                },
+            );
+            wahl(WERKSZUSTAND, (420, 188, 200, 42), false, t("Erase this device", "Gerät zurücksetzen"));
         }
         Seite::Sprache => {
             for (i, (name, s)) in [("English", Sprache::Englisch), ("Deutsch", Sprache::Deutsch)].iter().enumerate() {
@@ -222,16 +243,27 @@ fn speicher(z: &Zustand) {
             None => text(20, y + 20, if i == 0 && !karte { t("none found (FAT32 only)", "keine gefunden (nur FAT32)") } else { t("not available", "nicht verfügbar") }, 0x808080),
         }
     }
+    let ftp = crate::ftp::ENABLED.load(Relaxed);
+    let ftp_address = crate::dateiserver::eigene_adresse()
+        .map_or_else(
+            || t("FTP: Wi-Fi needed", "FTP: WLAN nötig").to_string(),
+            |address| if ftp {
+                format!("FTP: {address}:21")
+            } else {
+                t("FTP: off", "FTP: aus").to_string()
+            },
+        );
+    wahl(FTP, (20, 142, 500, 34), ftp, &ftp_address);
     // Z78: Sicherung auf die SD-Karte
-    text(20, 154, t("Backup on the SD card (settings, appointments, notes, saved games)", "Sicherung auf der SD-Karte (Einstellungen, Termine, Notizen, Spielstände)"), DUNKEL);
+    text(20, 184, t("Backup on the SD card (settings, appointments, notes, saved games)", "Sicherung auf der SD-Karte (Einstellungen, Termine, Notizen, Spielstände)"), DUNKEL);
     let i = crate::sicherung::info();
     let s = match &i {
         _ if !karte => t("Insert an SD card (FAT32) and open this page again to back up.", "Zum Sichern eine SD-Karte (FAT32) einlegen und diese Seite neu öffnen.").to_string(),
         Some(i) => sicherung_text(i),
         None => t("No backup yet. Wi-Fi password and PIN are not included.", "Noch keine Sicherung. WLAN-Passwort und PIN sind nie dabei.").to_string(),
     };
-    text(20, 174, &s, 0x606060);
-    let l = |i: i32| (10 + i * 206, 200, 200, 40);
+    text(20, 204, &s, 0x606060);
+    let l = |i: i32| (10 + i * 206, 224, 200, 34);
     if karte {
         wahl(SICHERN, l(0), false, t("Back up now", "Jetzt sichern"));
     } else {

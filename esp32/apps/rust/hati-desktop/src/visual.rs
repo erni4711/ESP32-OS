@@ -1859,6 +1859,17 @@ pub fn tile_live(
                     .unwrap_or("--");
                 tile_line(app, fonts, rect, 8, 68, width, 18, &format!("Preset: {preset}"), 0xA7B2BD, false)?;
             }
+            let rgb = state.rgb.map(|[r, g, b]| (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b));
+            if rect.width >= 96 {
+                let x = rect.x + rect.width - 52;
+                let y = rect.y + 12;
+                circle(app, x, y, 30, rgb.unwrap_or(0x4A4A4A))?;
+                if rgb.is_none() {
+                    for i in 0..12 {
+                        app.rectangle(x + 9 + i, y + 14, 2, 2, 0xFFFFFF)?;
+                    }
+                }
+            }
             if rect.width >= 110 && rect.height >= 100 {
                 let height = (rect.height - 52) as u32;
                 let x = rect.x + rect.width - 24;

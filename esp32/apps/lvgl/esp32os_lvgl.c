@@ -25,6 +25,8 @@ typedef struct {
     const esp32os_api *api;
     const esp32os_font_metrics_v2 *metrics;
     void *handle;
+    bool icons;
+    bool warned_non_icon_text;
 } esp32os_lvgl_hati_font;
 
 struct esp32os_lvgl {
@@ -1156,7 +1158,17 @@ int32_t esp32os_lvgl_scene_group_abort(esp32os_lvgl *context, lv_obj_t *screen)
 static bool hati_glyph_info(const lv_font_t *font, lv_font_glyph_dsc_t *output, uint32_t code, uint32_t next)
 {
     (void) next;
-    const esp32os_lvgl_hati_font *source = (const esp32os_lvgl_hati_font *) font->dsc;
+    esp32os_lvgl_hati_font *source = (esp32os_lvgl_hati_font *) font->dsc;
+    if (source->icons && !(code >= 0xe000u && code <= 0xf8ffu) &&
+        !(code >= 0xf0000u && code <= 0xffffdu) && !(code >= 0x100000u && code <= 0x10fffdu))
+    {
+        if (!source->warned_non_icon_text) {
+            static const char message[] = "LVGL: non-icon text requested with Material Symbols; using fallback font";
+            source->api->log(message, sizeof(message) - 1u);
+            source->warned_non_icon_text = true;
+        }
+        return false;
+    }
     esp32os_font_glyph info;
     int32_t status = source->metrics->glyph(source->handle, code, &info, NULL, 0, 0);
     if (status != 0) {
@@ -1234,12 +1246,14 @@ static int32_t hati_font(esp32os_lvgl *context, uint32_t size, const lv_font_t *
         source->api = context->api;
         source->metrics = metrics;
         source->handle = handle;
+        source->icons = index == 3;
         source->font = (lv_font_t) {
             .get_glyph_dsc = hati_glyph_info,
             .get_glyph_bitmap = hati_glyph_bitmap,
             .line_height = (int32_t) info.height,
             .base_line = 0,
             .dsc = source,
+            .fallback = source->icons ? &lv_font_montserrat_28 : NULL,
         };
     }
     *output = &source->font;

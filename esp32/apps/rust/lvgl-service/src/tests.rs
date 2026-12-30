@@ -38,6 +38,7 @@ struct Mock {
     direct_creates: usize,
     native_creates: usize,
     expire_update_on_render: bool,
+    expire_close_on_render: bool,
     update_timed_out: bool,
     render_calls: usize,
     render_status: i32,
@@ -79,6 +80,7 @@ static MOCK: Mutex<Mock> = Mutex::new(Mock {
     direct_creates: 0,
     native_creates: 0,
     expire_update_on_render: false,
+    expire_close_on_render: false,
     update_timed_out: false,
     render_calls: 0,
     render_status: 0,
@@ -311,6 +313,12 @@ unsafe extern "C" fn esp32os_lvgl_run_once(_: *mut c_void, _: u32, output: *mut 
     {
         mock.messages.pop_front();
         mock.update_timed_out = true;
+    }
+    if mock.expire_close_on_render
+        && mock.messages.front().is_some_and(|(_, bytes)| matches!(wire::decode_request(bytes), Ok(Request::Close)))
+    {
+        mock.update_timed_out = true;
+        mock.render_status = Error::TIMEOUT.0;
     }
     let event = mock.ui_events.pop_front().unwrap_or_default();
     unsafe { output.write(event) };
@@ -650,7 +658,11 @@ fn nested_panel_uses_500ms_only_while_active() {
 #[test]
 fn dart_initial_update_is_acknowledged_before_a_slow_first_render() {
     let _guard = TEST_LOCK.lock().unwrap();
-    *MOCK.lock().unwrap() = Mock { expire_update_on_render: true, ..Mock::default() };
+    *MOCK.lock().unwrap() = Mock {
+        expire_update_on_render: true,
+        expire_close_on_render: true,
+        ..Mock::default()
+    };
     let app = unsafe { App::from_raw(&API.font.base) }.unwrap();
     let ipc = app.ipc_with_headless_wait().unwrap();
     let mut bytes = [0; 256];
@@ -667,8 +679,10 @@ fn dart_initial_update_is_acknowledged_before_a_slow_first_render() {
     let mock = MOCK.lock().unwrap();
     assert_eq!(mock.direct_creates, usize::from(!cfg!(feature = "strip-renderer") && !cfg!(lvgl_native_direct)));
     assert_eq!(mock.native_creates, usize::from(cfg!(lvgl_native_direct)));
-    assert!(!mock.update_timed_out, "initial update timed out during the first render");
+    assert!(!mock.update_timed_out, "initial update or close timed out during the first render");
     assert!(mock.replies.contains(&(1, 2, 0)));
+    assert!(mock.replies.contains(&(1, 3, 0)));
+    assert_eq!(mock.render_calls, 0, "queued IPC must be handled before a slow render");
     drop(mock);
 
     *MOCK.lock().unwrap() = Mock { expire_update_on_render: true, ..Mock::default() };

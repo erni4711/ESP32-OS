@@ -16,6 +16,7 @@ add_executable(hatidart_lvgl_test ui_test.c)
 target_link_libraries(hatidart_lvgl_test PRIVATE lvgl_host)
 target_compile_options(hatidart_lvgl_test PRIVATE -UNDEBUG)
 
-add_executable(hatidart_lvgl_bridge_test bridge_test.c "${APPS}/lvgl/esp32os_lvgl.c")
+add_executable(hatidart_lvgl_bridge_test bridge_test.c
+    "${APPS}/lvgl/esp32os_lvgl.c" "${APPS}/lvgl/esp32os_lvgl_native.c")
 target_link_libraries(hatidart_lvgl_bridge_test PRIVATE lvgl_host)
 target_compile_options(hatidart_lvgl_bridge_test PRIVATE -UNDEBUG)

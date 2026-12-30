@@ -764,12 +764,14 @@ the original negative host error code. File operations return byte counts,
 so handle short reads/writes. The raw C-compatible table is also available
 as `esp32os_app::raw::Api`.
 
-Kernel-generated native operation logs describe failures in words, without
-printing numeric error codes. For example, an oversized SD image or excessive
-folder entry count reports `Native app: SD media operation failed: media
-exceeds the supported file size or folder entry limit`. The API still returns
-the original error code; this changes diagnostics, not application behavior.
-Unknown codes are reported as an unrecognized native error.
+Kernel-generated native operation logs identify the EApp, failed operation,
+human-readable reason and original negative error code. For example, an
+oversized SD image or excessive folder entry count reports
+`hati-gallery.eapp: SD media operation failed: media exceeds the supported
+file size or folder entry limit (-44)`. IPC diagnostics include the operation
+and relevant peer/request IDs; font glyph diagnostics include the font handle,
+name and Unicode codepoint. The API still returns the original error code, so
+this changes diagnostics, not application behavior.
 
 `std` is not available. Apps may opt in to `alloc` collections with the
 process-heap allocator:
@@ -1000,8 +1002,10 @@ In experimental HATi eapp mode, the writable HATi Autostart property accepts
 0 or 1 and shares the existing `hati_autostart` setting; other firmware modes
 report it as unsupported. Builds using `-HatiEappsNoAutostart` also report it
 as unsupported and reject attempts to enable it.
-The separate HATi Admin Autostart property also accepts 0 or 1, defaults off,
-and observes the same build-time override. The Admin PIN property reads 0 or 1
+The separate HATi Admin Autostart property also accepts 0 or 1 and defaults off.
+It remains available under `-HatiEappsNoAutostart`. Panel owns this behavior: after it
+discovers Services, it starts Admin if the property is enabled and no Admin
+endpoint is already running. The Admin PIN property reads 0 or 1
 for absence or presence; write 0 to disable or `(digit_count << 27) | value`
 to set 4–8 decimal digits, preserving leading zeroes via the digit count.
 These operations are available to trusted native apps and do not return the
@@ -1124,14 +1128,18 @@ previously measured build, the default Services image loaded 128,208 bytes.
 The loader now allows 262,144 loaded bytes, but this does not establish a safe
 runtime memory budget or make either image production-ready. Older firmware
 still enforces the previous 128 KiB limit.
-The Services EApp package reserves 123 KiB for its private heap; the additional
-arena bookkeeping/growth space is included in the private-heap peak counter, so
-this reservation leaves headroom below the 128 KiB acceptance ceiling. It does
-not bound system-owned TLS/transport memory, and a nonzero spill/reserve-use
-counter still invalidates a device measurement. The package reserves a 64 KiB
+The Services EApp package reserves 256 KiB for its private heap. The previous
+123 KiB reservation could fragment near the 1/16 heap safety reserve during
+large discovery/cache and media operations even while live allocator usage was
+low. This reservation does not bound system-owned TLS/transport memory, and a
+nonzero spill/reserve-use counter still invalidates a device measurement. The package reserves a 64 KiB
 stack after a device run overflowed its previous 32 KiB native-app stack while
 resolving a filesystem path; this reservation change still needs device
-validation.
+validation. Gallery reserves a 768 KiB heap and Camera a 512 KiB heap for
+remote artwork decoding, with 64 KiB stacks each. Gallery's larger budget
+covers a full 524,288-byte image buffer plus the firmware JPEG fallback arena;
+the previous 512 KiB budget failed after progressive JPEG fallback on the
+device.
 
 The optional Services feature `experimental-gallery` provides an early
 owner-scoped Gallery lease sharing Desktop's serialized Home Assistant socket.
@@ -1479,10 +1487,24 @@ continues to follow Home Assistant. Both the tile and controls screen show
 album art from the player's `entity_picture` using the bounded Gallery worker;
 it refreshes every 10 seconds, and a failed fetch clears the old art. This
 requires HATi Gallery and HATi Services with `experimental-gallery` enabled.
+Complete baseline or progressive JPEG artwork is handed to the firmware image
+decoder before the bounded EApp JPEG parser; firmware falls back to its
+progressive decoder when the P4 JPEG unit rejects progressive input.
 The controls screen does not yet include a seek control. Install and restart both HATi Panel and HATi Services
 when updating these controls, because the new commands require the updated
-Services command decoder. Unknown volume displays `--%`. WLED shows brightness
-and its preset. Cover
+Services command decoder. Unknown volume displays `--%`.
+
+WLED tiles show live brightness, preset and RGB indicator. Tapping a WLED tile
+opens a controls screen with power, release-to-send brightness, a paged preset
+dropdown and eight quick RGB swatches. Preset names and order come from the
+Home Assistant `select.*` entity's `options`; selecting one uses Home
+Assistant's `select_option` service. Admin discovery matches WLED lights to
+their preset and restart companions by friendly name (`<base>`,
+`<base> Preset`, `<base> Restart`) and stores the selected entity IDs explicitly.
+The conventional `select.<light>_preset` ID remains a fallback for older tiles.
+Brightness and color commands target the light entity.
+
+Cover
 tiles subscribe to both current and legacy entity fields. Energy tiles request
 today's statistics through the shared Services cycle, serialize visible targets,
 and refresh every five minutes or on local-day rollover. They require a valid

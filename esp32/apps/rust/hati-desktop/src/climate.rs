@@ -548,7 +548,23 @@ pub fn preview_text(value: f64) -> String {
 
 #[derive(Default)]
 pub struct Commands {
-    pending: Option<(u64, u64, u64, bool)>,
+    pending: Option<(u64, u64, u64, u8)>,
+}
+
+fn command_kind(command: &Command) -> u8 {
+    if matches!(command, Command::MediaVolume(_) | Command::MediaPrevious | Command::MediaPlayPause
+        | Command::MediaNext | Command::MediaMute(_))
+    {
+        1
+    } else if matches!(command, Command::Light(_) | Command::SelectOption(_)) {
+        2
+    } else {
+        0
+    }
+}
+
+fn command_name(kind: u8) -> &'static str {
+    match kind { 1 => "media", 2 => "WLED", _ => "climate" }
 }
 
 impl Commands {
@@ -564,45 +580,54 @@ impl Commands {
     where
         T::Error: core::fmt::Debug,
     {
-        if let Some((_, _, _, volume)) = self.pending {
-            return Ok(if volume { "Waiting for the previous media command" } else { "Waiting for the previous climate command" });
+        if let Some((_, _, _, kind)) = self.pending {
+            return Ok(match kind {
+                1 => "Waiting for the previous media command",
+                2 => "Waiting for the previous WLED command",
+                _ => "Waiting for the previous climate command",
+            });
         }
-        let volume = matches!(command, Command::MediaVolume(_) | Command::MediaPrevious | Command::MediaPlayPause
-            | Command::MediaNext | Command::MediaMute(_));
+        let kind = command_kind(command);
         let (Some(epoch), Some(entity), Some(now)) = (epoch.filter(|epoch| *epoch != 0), entity, now) else {
-            app.log(if volume {
-                "HATi Panel: media command unavailable without a live Home Assistant session"
-            } else { "HATi Panel: climate command unavailable without a live Home Assistant session" })?;
-            return Ok(if volume { "Home Assistant or player unavailable" } else { "Home Assistant or thermostat unavailable" });
+            app.log(&format!("HATi Panel: {} command unavailable without a live Home Assistant session", command_name(kind)))?;
+            return Ok(match kind {
+                1 => "Home Assistant or player unavailable",
+                2 => "Home Assistant or WLED unavailable",
+                _ => "Home Assistant or thermostat unavailable",
+            });
         };
         match ha_commands::Client::new(transport).send(epoch, entity, command) {
             Ok(id) => {
-                self.pending = Some((id, epoch, now, volume));
-                Ok(if volume { "Media command queued; waiting for Home Assistant" }
-                    else { "Climate command queued; waiting for Home Assistant" })
+                self.pending = Some((id, epoch, now, kind));
+                Ok(match kind {
+                    1 => "Media command queued; waiting for Home Assistant",
+                    2 => "WLED command queued; waiting for Home Assistant",
+                    _ => "Climate command queued; waiting for Home Assistant",
+                })
             }
             Err(error) => {
-                app.log(&format!("HATi Panel: {} command failed: {error:?}; outcome may be uncertain",
-                    if volume { "media" } else { "climate" }))?;
-                Ok(if volume { "Media command failed; check live state before retrying" }
-                    else { "Climate command failed; check live state before retrying" })
+                app.log(&format!("HATi Panel: {} command failed: {error:?}; outcome may be uncertain", command_name(kind)))?;
+                Ok(match kind {
+                    1 => "Media command failed; check live state before retrying",
+                    2 => "WLED command failed; check live state before retrying",
+                    _ => "Climate command failed; check live state before retrying",
+                })
             }
         }
     }
 
     pub fn ingest(&mut self, data: &[u8]) -> Result<Option<&'static str>> {
-        let Some((expected, _, _, volume)) = self.pending else { return Ok(None) };
+        let Some((expected, _, _, kind)) = self.pending else { return Ok(None) };
         match ha::parse_message_header(data).map_err(|_| esp32os_app::Error::INVALID)? {
             Some(ha::MessageHeader::Result { id, success }) if id == expected => {
                 self.pending = None;
-                Ok(Some(if volume && success {
-                    "Media command accepted; live state confirms changes"
-                } else if volume {
-                    "Media command rejected by Home Assistant"
-                } else if success {
-                    "Climate command accepted; live state confirms changes"
-                } else {
-                    "Climate command rejected by Home Assistant"
+                Ok(Some(match (kind, success) {
+                    (1, true) => "Media command accepted; live state confirms changes",
+                    (1, false) => "Media command rejected by Home Assistant",
+                    (2, true) => "WLED command accepted; live state confirms changes",
+                    (2, false) => "WLED command rejected by Home Assistant",
+                    (_, true) => "Climate command accepted; live state confirms changes",
+                    _ => "Climate command rejected by Home Assistant",
                 }))
             }
             _ => Ok(None),
@@ -610,15 +635,21 @@ impl Commands {
     }
 
     pub fn tick(&mut self, epoch: Option<u64>, now: Option<u64>) -> Option<&'static str> {
-        let (_, expected_epoch, since, volume) = self.pending?;
+        let (_, expected_epoch, since, kind) = self.pending?;
         if epoch != Some(expected_epoch) {
             self.pending = None;
-            Some(if volume { "Home Assistant disconnected; media command outcome unknown" }
-                else { "Home Assistant disconnected; climate command outcome unknown" })
+            Some(match kind {
+                1 => "Home Assistant disconnected; media command outcome unknown",
+                2 => "Home Assistant disconnected; WLED command outcome unknown",
+                _ => "Home Assistant disconnected; climate command outcome unknown",
+            })
         } else if now.is_some_and(|now| now.saturating_sub(since) >= 30_000_000_000) {
             self.pending = None;
-            Some(if volume { "Media command timed out; check live state before retrying" }
-                else { "Climate command timed out; check live state before retrying" })
+            Some(match kind {
+                1 => "Media command timed out; check live state before retrying",
+                2 => "WLED command timed out; check live state before retrying",
+                _ => "Climate command timed out; check live state before retrying",
+            })
         } else {
             None
         }

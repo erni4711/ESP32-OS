@@ -906,16 +906,13 @@ fn symbol_farben(k: Option<&kern::glas::Kulisse>, (x, y, w, _): ui::Lage) -> &'s
 #[cfg(all(feature = "experimental-hati-eapps", not(feature = "experimental-hati-eapps-no-autostart")))]
 fn hati_autostarts(
     panel: Result<bool, i32>,
-    admin: Result<bool, i32>,
-    mut starten: impl FnMut(bool),
-    mut fehler: impl FnMut(bool, i32),
+    mut starten: impl FnMut(),
+    mut fehler: impl FnMut(i32),
 ) {
-    for (ist_admin, setting) in [(false, panel), (true, admin)] {
-        match setting {
-            Ok(true) => starten(ist_admin),
-            Ok(false) => {}
-            Err(error) => fehler(ist_admin, error),
-        }
+    match panel {
+        Ok(true) => starten(),
+        Ok(false) => {}
+        Err(error) => fehler(error),
     }
 }
 
@@ -994,23 +991,16 @@ pub fn start() {
         #[cfg(all(feature = "experimental-hati-eapps", not(feature = "experimental-hati-eapps-no-autostart")))]
         hati_autostarts(
             crate::konfig::hati_autostart_geprueft(),
-            crate::konfig::hati_admin_autostart_geprueft(),
-            |admin| {
-                if admin {
-                    let message = crate::einstellungen::hati_admin_starten(None);
-                    sys::debug_text(&format!("HATi Admin autostart: {message}"));
-                } else {
-                    sys::fenster_entfernen();
-                    if let Err((stage, error)) = hati_eapps_desktop_sicherstellen() {
-                        sys::debug_text(&format!("HATi autostart: {stage} failed ({error})"));
-                        melden("HATi autostart", &format!("{stage} failed ({error}); see log"));
-                    }
+            || {
+                sys::fenster_entfernen();
+                if let Err((stage, error)) = hati_eapps_desktop_sicherstellen() {
+                    sys::debug_text(&format!("HATi autostart: {stage} failed ({error})"));
+                    melden("HATi autostart", &format!("{stage} failed ({error}); see log"));
                 }
             },
-            |admin, error| {
-                let name = if admin { "HATi Admin autostart" } else { "HATi autostart" };
-                sys::debug_text(&format!("{name}: setting read failed ({error})"));
-                melden(name, "Could not read setting; see log");
+            |error| {
+                sys::debug_text(&format!("HATi autostart: setting read failed ({error})"));
+                melden("HATi autostart", "Could not read setting; see log");
             },
         );
     }
@@ -3127,17 +3117,15 @@ pub fn info() {
 mod tests {
     #[cfg(all(feature = "experimental-hati-eapps", not(feature = "experimental-hati-eapps-no-autostart")))]
     #[test]
-    fn hati_admin_autostart_is_independent_of_panel_and_read_failures() {
-        for (panel, admin, expected, errors) in [
-            (Ok(false), Ok(true), vec![true], vec![]),
-            (Ok(true), Ok(false), vec![false], vec![]),
-            (Ok(true), Ok(true), vec![false, true], vec![]),
-            (Err(-9), Ok(true), vec![true], vec![(false, -9)]),
-            (Ok(true), Err(-33), vec![false], vec![(true, -33)]),
+    fn hati_autostart_only_starts_panel() {
+        for (panel, expected, errors) in [
+            (Ok(false), 0, vec![]),
+            (Ok(true), 1, vec![]),
+            (Err(-9), 0, vec![-9]),
         ] {
-            let mut started = Vec::new();
+            let mut started = 0;
             let mut failed = Vec::new();
-            super::hati_autostarts(panel, admin, |which| started.push(which), |which, error| failed.push((which, error)));
+            super::hati_autostarts(panel, || started += 1, |error| failed.push(error));
             assert_eq!(started, expected);
             assert_eq!(failed, errors);
         }

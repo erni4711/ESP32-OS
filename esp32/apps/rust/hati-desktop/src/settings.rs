@@ -89,6 +89,8 @@ struct Snapshot {
     internal_total: Option<i32>,
     psram_free: Option<i32>,
     psram_total: Option<i32>,
+    pool_free: Option<i32>,
+    pool_total: Option<i32>,
     autostart: Option<i32>,
     admin_autostart: Option<i32>,
     admin_pin: Option<i32>,
@@ -105,7 +107,7 @@ pub struct Popup {
     snapshot: Snapshot,
     confirm_reboot: bool,
     message: Option<String>,
-    unsupported: [bool; 17],
+    unsupported: [bool; 19],
     drawn: Option<Drawn>,
     pin: Option<PinEntry>,
 }
@@ -119,7 +121,7 @@ struct PinEntry {
 pub(super) struct Drawn {
     size: (u32, u32),
     button_base: u32,
-    rows: [String; 7],
+    rows: [String; 8],
     brightness: String,
     timeout: String,
     message: Option<String>,
@@ -132,7 +134,7 @@ pub(super) struct Drawn {
 fn read(
     app: &App<'_>,
     device: Option<&Device<'_>>,
-    unsupported: &mut [bool; 17],
+    unsupported: &mut [bool; 19],
     property: DeviceProperty,
 ) -> Result<Option<i32>> {
     let Some(device) = device else { return Ok(None) };
@@ -157,7 +159,7 @@ impl Popup {
             snapshot: Snapshot::default(),
             confirm_reboot: false,
             message: None,
-            unsupported: [false; 17],
+            unsupported: [false; 19],
             drawn: None,
             pin: None,
         };
@@ -190,6 +192,8 @@ impl Popup {
             internal_total: read(app, device, &mut self.unsupported, DeviceProperty::InternalTotalKib)?,
             psram_free: read(app, device, &mut self.unsupported, DeviceProperty::PsramFreeKib)?,
             psram_total: read(app, device, &mut self.unsupported, DeviceProperty::PsramTotalKib)?,
+            pool_free: read(app, device, &mut self.unsupported, DeviceProperty::PoolFreeKib)?,
+            pool_total: read(app, device, &mut self.unsupported, DeviceProperty::PoolTotalKib)?,
             autostart: read(app, device, &mut self.unsupported, DeviceProperty::HatiAutostart)?,
             admin_autostart: read(app, device, &mut self.unsupported, DeviceProperty::HatiAdminAutostart)?,
             admin_pin: read(app, device, &mut self.unsupported, DeviceProperty::HatiAdminPin)?,
@@ -472,7 +476,7 @@ impl Popup {
         };
         for (index, row) in next.rows.iter().enumerate() {
             if full || previous.is_some_and(|old| old.rows[index] != *row) {
-                line(app, x + 8, layout.y(40, 32) + index as i32 * if layout.compact { 18 } else { 24 }, panel_width - 16, 0xDCE8EF, Some(row), !full)?;
+                line(app, x + 8, layout.y(40, 32) + index as i32 * if layout.compact { 18 } else { 21 }, panel_width - 16, 0xDCE8EF, Some(row), !full)?;
             }
         }
         if full || previous.is_some_and(|old| old.brightness != next.brightness) {
@@ -516,6 +520,7 @@ impl Popup {
             format!("Screen: {width} x {height}"),
             memory("Internal RAM", s.internal_free, s.internal_total),
             memory("PSRAM", s.psram_free, s.psram_total),
+            memory("Pool", s.pool_free, s.pool_total),
             match s.wifi {
                 Some(1) => String::from("Wi-Fi: connected"),
                 Some(0) => String::from("Wi-Fi: disconnected"),

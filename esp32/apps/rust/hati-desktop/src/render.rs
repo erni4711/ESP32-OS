@@ -79,6 +79,7 @@ pub struct Renderer {
     lvgl_staging: bool,
     lvgl_loading_needs_clear: bool,
     initial_panel_pending: bool,
+    atomic_restore: bool,
 }
 
 impl Renderer {
@@ -99,12 +100,23 @@ impl Renderer {
             lvgl_staging: false,
             lvgl_loading_needs_clear: false,
             initial_panel_pending: false,
+            atomic_restore: false,
         }
     }
 
     pub fn start_initial_panel(&mut self, size: (u32, u32)) {
         self.size = size;
         self.initial_panel_pending = true;
+    }
+
+    pub fn restore_cached_panel(&mut self, size: (u32, u32)) {
+        self.size = size;
+        self.invalidate();
+        self.dirty = [true; MAX_TILES];
+        self.versions = [None; MAX_TILES];
+        self.initial_panel_pending = true;
+        self.atomic_restore = true;
+        self.lvgl_loading_needs_clear = false;
     }
 
     pub fn with_size(size: (u32, u32)) -> Self {
@@ -227,10 +239,14 @@ impl Renderer {
                         Err(error) => return Err(error.cause),
                     }
                 }
+                let atomic_restore = self.atomic_restore;
                 self.initial_panel_pending = false;
-                transport.events_mut().ui.retain(|event| !matches!(
-                    event.kind, esp32os_app::EVENT_POINTER | esp32os_app::EVENT_BUTTON
-                ));
+                self.atomic_restore = false;
+                if !atomic_restore {
+                    transport.events_mut().ui.retain(|event| !matches!(
+                        event.kind, esp32os_app::EVENT_POINTER | esp32os_app::EVENT_BUTTON
+                    ));
+                }
             }
             Ok(())
         })();
@@ -375,7 +391,7 @@ impl Renderer {
             }
             self.versions[tile.index] = versions[tile.index];
             self.dirty[tile.index] = false;
-            if self.initial_panel_pending || !transport.events().ui.is_empty() {
+            if self.initial_panel_pending && !self.atomic_restore || !transport.events().ui.is_empty() {
                 return Ok(());
             }
         }

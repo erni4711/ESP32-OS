@@ -29,9 +29,9 @@ fn storage_toggle_enables_and_disables_ftp() {
     std::thread::sleep(Duration::from_millis(300));
     let mut g = Gesten::default();
     for (time, enabled) in [(1000, true), (2000, false)] {
-        g.schritt(time, [Some((125, 283)), None]);
+        g.schritt(time, [Some((410, 123)), None]);
         std::thread::sleep(Duration::from_millis(50));
-        g.schritt(time + 50, [Some((125, 283)), None]);
+        g.schritt(time + 50, [Some((410, 123)), None]);
         g.schritt(time + 100, [None, None]);
         std::thread::sleep(Duration::from_millis(100));
         g.schritt(time + 200, [None, None]);

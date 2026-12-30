@@ -18,6 +18,8 @@ pub const REBOOT: u32 = 13;
 pub const HATI_AUTOSTART: u32 = 14;
 pub const HATI_ADMIN_AUTOSTART: u32 = 15;
 pub const HATI_ADMIN_PIN: u32 = 16;
+pub const POOL_FREE_KIB: u32 = 17;
+pub const POOL_TOTAL_KIB: u32 = 18;
 
 pub struct Adapter {
     pub read: fn(u32) -> Result<i32, i32>,

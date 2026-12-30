@@ -32,6 +32,7 @@ fn typed_commands_round_trip_and_client_returns_assigned_id() {
         ("media_player.room", Command::MediaPlayPause),
         ("media_player.room", Command::MediaNext),
         ("media_player.room", Command::MediaMute(true)),
+        ("select.room_preset", Command::SelectOption("Relax".into())),
         ("media_player.room", Command::MediaMute(false)),
     ];
     for (entity, command) in commands {

@@ -274,6 +274,13 @@ pub fn angelegt() -> bool {
     BIS.load(Ordering::Acquire) != 0
 }
 
+/// Gesamte reservierte Poolgrösse in Byte.
+pub fn gesamt() -> Option<usize> {
+    let start = VON.load(Ordering::Acquire);
+    let end = BIS.load(Ordering::Acquire);
+    (end > start).then_some(end - start)
+}
+
 /// Hat der Pool mehr, als ein grosses Programm und die Bilder brauchen?
 /// (Guition 18,1 MB, Waveshare 15,4 MB)
 pub(crate) fn reichlich() -> bool {

@@ -617,6 +617,8 @@
           gallery_path: typeof tile.gallery_path === "string" ? tile.gallery_path : "",
           gallery_media_folder: typeof tile.gallery_media_folder === "string" ? tile.gallery_media_folder : "",
           gallery_interval: Number.isSafeInteger(tile.gallery_interval) ? tile.gallery_interval : 10,
+          wled_preset_entity: typeof tile.wled_preset_entity === "string" ? tile.wled_preset_entity : "",
+          wled_restart_entity: typeof tile.wled_restart_entity === "string" ? tile.wled_restart_entity : "",
           sensor_unit: typeof tile.sensor_unit === "string" ? tile.sensor_unit : "",
           sensor_decimals: clockNumber(tile.sensor_decimals, -1),
           sensor_display_mode: clockNumber(tile.sensor_display_mode, 0),
@@ -640,6 +642,8 @@
           "tile-time-align": "clock_time_alignment", "tile-date-align": "clock_date_alignment",
           "tile-time-font": "key_code", "tile-date-font": "key_modifier"
         })) setChoice(id, initialFields[key]);
+        byId("tile-wled-preset").value = initialFields.wled_preset_entity;
+        byId("tile-wled-restart").value = initialFields.wled_restart_entity;
         byId("tile-time").checked = initialFields.clock_show_time;
         byId("tile-date").checked = initialFields.clock_show_date;
         byId("tile-weekday").checked = initialFields.clock_show_weekday;
@@ -899,6 +903,16 @@
           fields.entity_id = byId("tile-entity").value.trim();
           if (fields.entity_id && (fields.entity_id.length > 255 || !/^[a-z0-9_]+\.[a-z0-9_]+$/.test(fields.entity_id)))
             throw new Error("Enter a valid Home Assistant entity ID.");
+        }
+        if (fields.type === 21) {
+          fields.wled_preset_entity = byId("tile-wled-preset").value.trim();
+          fields.wled_restart_entity = byId("tile-wled-restart").value.trim();
+          if (fields.wled_preset_entity && (fields.wled_preset_entity.length > 255 ||
+              !/^select\.[a-z0-9_]+$/.test(fields.wled_preset_entity)))
+            throw new Error("WLED presets require a select entity.");
+          if (fields.wled_restart_entity && (fields.wled_restart_entity.length > 255 ||
+              !/^button\.[a-z0-9_]+$/.test(fields.wled_restart_entity)))
+            throw new Error("WLED restart requires a button entity.");
         }
         if (fields.type === 1) {
           fields.sensor_unit = byId("tile-sensor-unit").value;

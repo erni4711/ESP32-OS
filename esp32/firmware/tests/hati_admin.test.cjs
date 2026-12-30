@@ -624,9 +624,13 @@ test("entity tiles show one picker and retain configured IDs until names load", 
     const page = await adminPage(false, {
       tiles: { 0: JSON.stringify([{ type, entity_id: id, gallery_source: 1 }]) },
       gallery: async request => {
-        assert.equal(request.source, source);
+        if (type === 21) assert.ok(["switches", "entities"].includes(request.source));
+        else assert.equal(request.source, source);
         if (request.action === "start") return { body: { token: 1 } };
         await pending;
+        if (type === 21 && request.source === "entities")
+          return { body: { pending: false, entities: ["select.strip_preset", "button.strip_restart"],
+            names: ["Friendly name Preset", "Friendly name Restart"] } };
         return { body: { pending: false, ...(source === "cameras" ? { cameras: [id] } : { entities: [id] }),
           names: ["Friendly name"] } };
       }
@@ -665,7 +669,12 @@ test("all entity pickers show names and save one canonical entity ID", async () 
     const { elements, requests } = await adminPage(false, {
       tiles: { 0: JSON.stringify([tile]).replace('"18446744073709551616"', "18446744073709551616") },
       gallery: async request => {
-        assert.equal(request.source, source);
+        if (type === 21) assert.ok(["switches", "entities"].includes(request.source));
+        else assert.equal(request.source, source);
+        if (type === 21 && request.source === "entities")
+          return { body: request.action === "start" ? { token: 8 } :
+            { pending: false, entities: ["select.new_preset", "button.new_restart"],
+              names: ["Friendly name Preset", "Friendly name Restart"] } };
         return { body: request.action === "start" ? { token: 7 }
           : { pending: false, [responseKey]: [newId], names: ["Friendly name"] } };
       }
@@ -788,9 +797,14 @@ test("WLED tiles offer discovered lights and save the selected entity ID", async
   const { elements, requests } = await adminPage(false, {
     tiles: { 0: '[{"type":21,"wled_entity":"light.missing","future":18446744073709551616}]' },
     gallery: async request => {
-      assert.equal(request.source, "switches");
-      return { body: request.action === "start" ? { token: 7 }
-        : { pending: false, entities: ["switch.fan", "light.strip", "input_boolean.mode"], names: ["Fan", "Strip", "Mode"] } };
+      assert.ok(["switches", "entities"].includes(request.source));
+      if (request.action === "start") return { body: { token: request.source === "switches" ? 7 : 8 } };
+      if (request.source === "entities")
+        return { body: { pending: false,
+          entities: ["select.strip_preset", "button.strip_restart"],
+          names: ["Strip Preset", "Strip Restart"] } };
+      return { body: { pending: false,
+        entities: ["switch.fan", "light.strip", "input_boolean.mode"], names: ["Fan", "Strip", "Mode"] } };
     }
   });
   const select = elements.get("tile-wled");
@@ -809,15 +823,47 @@ test("WLED tiles offer discovered lights and save the selected entity ID", async
   assert.match(saved.options.body, /"future":18446744073709551616/);
 });
 
+test("WLED discovery associates preset and restart entities by friendly name", async () => {
+  const { elements, requests } = await adminPage(false, {
+    tiles: { 0: '[{"type":21}]' },
+    gallery: async request => {
+      if (request.action === "start")
+        return { body: { token: request.source === "switches" ? 7 : 8 } };
+      if (request.source === "switches")
+        return { body: { pending: false,
+          entities: ["light.strip", "light.unconfigured"],
+          names: ["Desk Light", "Other Light"] } };
+      assert.equal(request.source, "entities");
+      return { body: { pending: false,
+        entities: ["select.desk_presets", "button.desk_restart"],
+        names: ["Desk Light Preset", "Desk Light Restart"] } };
+    }
+  });
+  await flushGallery();
+  const select = elements.get("tile-wled");
+  assert.deepEqual(select.options.filter(option => option.value).map(option => option.value), ["light.strip"]);
+  select.value = "light.strip";
+  select.events.change();
+  elements.get("apply-tile").events.click();
+  await elements.get("save-tiles").events.click();
+  const saved = requests.find(r => r.url === "/admin/tiles?folder=0" && r.options.method === "PUT");
+  const tile = JSON.parse(saved.options.body)[0];
+  assert.equal(tile.entity_id, "light.strip");
+  assert.equal(tile.wled_preset_entity, "select.desk_presets");
+  assert.equal(tile.wled_restart_entity, "button.desk_restart");
+});
+
 test("WLED discovery retries and preserves manually entered IDs", async () => {
   let valid = false;
   const { elements, requests } = await adminPage(false, {
     tiles: { 0: '[{"type":21,"entity_id":"light.old"}]' },
     gallery: async request => ({ body: request.action === "start" ? { token: 7 }
       : request.action === "close" ? { closed: true }
-      : { pending: false, entities: valid ? ["switch.fan"] : ["camera.wrong"] } })
+      : request.source === "entities"
+        ? { pending: false, entities: [], names: [] }
+        : { pending: false, entities: valid ? ["switch.fan"] : ["camera.wrong"] } })
   });
-  assert.equal(elements.get("wled-status").textContent, "Invalid light entity list");
+  assert.equal(elements.get("wled-status").textContent, "Invalid switches list");
   assert.ok(requests.some(r => r.url === "/admin/gallery/browse" &&
     JSON.parse(r.options.body).source === "switches" && JSON.parse(r.options.body).action === "close"));
   const input = elements.get("tile-entity"), select = elements.get("tile-wled");
@@ -827,7 +873,7 @@ test("WLED discovery retries and preserves manually entered IDs", async () => {
   valid = true;
   elements.get("refresh-wled").events.click();
   await flushGallery();
-  assert.equal(elements.get("wled-status").textContent, "No lights found.");
+  assert.equal(elements.get("wled-status").textContent, "No WLED lights found.");
   assert.equal(select.value, "light.manual");
   elements.get("apply-tile").events.click();
   assert.equal(JSON.parse(elements.get("tiles").value)[0].entity_id, "light.manual");

@@ -191,6 +191,31 @@ function hatiEntityPicker(byId, request, changed, message, source) {
   const field = byId(`tile-${config.id}`), status = byId(`${config.id}-status`);
   const refresh = byId(`refresh-${source}`);
   let choices = null, names = new Map(), loading = false, attempted = false;
+  let wledPresets = [], wledRestarts = [], wledCompanions = new Map();
+
+  function companionOptions(select, entries, selected) {
+    if (!select) return;
+    select.replaceChildren();
+    for (const id of ["", ...new Set([...entries.map(pair => pair[0]), ...(selected ? [selected] : [])])]) {
+      const option = document.createElement("option");
+      option.value = id;
+      option.textContent = id ? names.get(id) || id : "Automatic / none";
+      option.title = id;
+      select.append(option);
+    }
+    select.value = selected;
+  }
+
+  function applyWledCompanions() {
+    if (source !== "wled") return;
+    const selected = field.value || byId("tile-entity").value;
+    const match = wledCompanions.get(selected);
+    const preset = byId("tile-wled-preset"), restart = byId("tile-wled-restart");
+    if (match && !preset.value) preset.value = match.preset;
+    if (match && !restart.value) restart.value = match.restart;
+    companionOptions(preset, wledPresets, preset.value);
+    companionOptions(restart, wledRestarts, restart.value);
+  }
 
   function options() {
     const select = field, selected = byId("tile-entity").value;
@@ -207,6 +232,94 @@ function hatiEntityPicker(byId, request, changed, message, source) {
       select.append(option);
     }
     select.value = selected;
+    applyWledCompanions();
+  }
+
+  async function discoverWledCatalog(catalogSource, forceRefresh, valid) {
+    const start = await request({ source: catalogSource, action: "start", cache: !forceRefresh, refresh: forceRefresh });
+    if (!Number.isSafeInteger(start.token) || start.token <= 0)
+      throw new Error(`Invalid ${catalogSource} discovery session`);
+    const token = start.token;
+    const pairs = [];
+    let stale = false;
+    try {
+      const receive = entries => {
+        for (const pair of entries) {
+          if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" ||
+              pair[0].length > 255 || !valid.test(pair[0]) ||
+              typeof pair[1] !== "string" || pair[1].length > 255)
+            throw new Error(`Invalid ${catalogSource} list`);
+          pairs.push([pair[0], pair[1]]);
+        }
+      };
+      const deadline = Date.now() + 60000;
+      for (;;) {
+        const result = await request({ source: catalogSource, action: "status", token, stream: true }, receive);
+        if (result.streamed === true) {
+          stale = result.stale === true;
+          return { pairs, stale, token: null };
+        }
+        if (Array.isArray(result)) {
+          receive(result);
+          return { pairs, stale, token: null };
+        }
+        if (!result.pending) {
+          const entities = result.entities;
+          const resultNames = result.names;
+          if (!Array.isArray(entities) || entities.some(id => typeof id !== "string" || !valid.test(id)))
+            throw new Error(`Invalid ${catalogSource} list`);
+          if (resultNames !== undefined && (!Array.isArray(resultNames) || resultNames.length !== entities.length))
+            throw new Error(`Invalid ${catalogSource} names`);
+          entities.forEach((id, index) => pairs.push([id, resultNames?.[index] || id]));
+          return { pairs, stale, token: null };
+        }
+        if (Date.now() >= deadline) throw new Error(`${catalogSource} discovery timed out`);
+        await new Promise(resolve => setTimeout(resolve, result.phase === "cache-validating" ? 10 : 500));
+      }
+    } finally {
+      await request({ source: catalogSource, action: "close", token });
+    }
+  }
+
+  async function loadWled(forceRefresh) {
+    if (loading) return;
+    loading = attempted = true;
+    refresh.disabled = true;
+    status.textContent = "Loading Home Assistant WLED lights...";
+    try {
+      const lights = await discoverWledCatalog(
+        "switches", forceRefresh, /^(switch|light|input_boolean)\.[a-z0-9_]+$/);
+      const companions = await discoverWledCatalog(
+        "entities", forceRefresh, /^(select|button)\.[a-z0-9_]+$/);
+      const entries = new Map([...lights.pairs, ...companions.pairs]);
+      names = entries;
+      wledPresets = companions.pairs.filter(([id]) => id.startsWith("select."));
+      wledRestarts = companions.pairs.filter(([id]) => id.startsWith("button."));
+      const companionBase = (name, suffix) => {
+        const lower = name.toLocaleLowerCase(), end = suffix.toLocaleLowerCase();
+        return lower.endsWith(end) ? name.slice(0, -suffix.length).trim() : null;
+      };
+      const validBase = base => base && !base.toLocaleLowerCase().includes(" segment ") &&
+        !base.toLocaleLowerCase().endsWith(" main");
+      wledCompanions = new Map();
+      for (const [id, name] of lights.pairs) {
+        if (!id.startsWith("light.") || !validBase(name)) continue;
+        const preset = wledPresets.find(([, candidate]) => companionBase(candidate, " Preset") === name);
+        const restart = wledRestarts.find(([, candidate]) => companionBase(candidate, " Restart") === name);
+        if (preset && restart) wledCompanions.set(id, { preset: preset[0], restart: restart[0] });
+      }
+      choices = [...wledCompanions.keys()];
+      options();
+      const label = choices.length ? `${choices.length} WLED lights available.` : "No WLED lights found.";
+      status.textContent = lights.stale || companions.stale
+        ? `${label} Cached results may be stale; refresh to update.`
+        : label;
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      loading = false;
+      refresh.disabled = false;
+    }
   }
 
   async function resolveEnergyNames() {
@@ -246,6 +359,7 @@ function hatiEntityPicker(byId, request, changed, message, source) {
   }
 
   async function load(forceRefresh = false) {
+    if (source === "wled") return loadWled(forceRefresh);
     if (loading) return;
     loading = attempted = true;
     refresh.disabled = true;
@@ -268,7 +382,9 @@ function hatiEntityPicker(byId, request, changed, message, source) {
       const receive = pairs => {
         for (const pair of pairs) {
           if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" ||
-              pair[0].length > 255 || !(extra[source] ? /^(scene|script|weather|cover|image|camera)\.[a-z0-9_]+$/ : config.valid).test(pair[0]) ||
+              pair[0].length > 255 || !(extra[source]
+                ? /^(scene|script|weather|cover|image|camera|select|button)\.[a-z0-9_]+$/
+                : config.valid).test(pair[0]) ||
               typeof pair[1] !== "string" || pair[1].length > 255 || collected.length >= 4 * 1024 * 1024)
             throw new Error(`Invalid ${config.error} list`);
           collected.push(pair[0]);
@@ -301,7 +417,9 @@ function hatiEntityPicker(byId, request, changed, message, source) {
           const entities = result[config.key];
           if (!Array.isArray(entities) || collected.length + entities.length > config.limit ||
               entities.some(id => typeof id !== "string" || id.length > 255 ||
-                !(extra[source] ? /^(scene|script|weather|cover|image|camera)\.[a-z0-9_]+$/ : config.valid).test(id)))
+                !(extra[source]
+                  ? /^(scene|script|weather|cover|image|camera|select|button)\.[a-z0-9_]+$/
+                  : config.valid).test(id)))
             throw new Error(`Invalid ${config.error} list`);
           if (result.names !== undefined && (!Array.isArray(result.names) || result.names.length !== entities.length ||
               result.names.some(name => typeof name !== "string" || name.length > 255)))
@@ -345,8 +463,12 @@ function hatiEntityPicker(byId, request, changed, message, source) {
 
   field.addEventListener("change", () => {
     byId("tile-entity").value = field.value;
+    applyWledCompanions();
     changed();
   });
+  for (const id of ["tile-wled-preset", "tile-wled-restart"]) {
+    byId(id)?.addEventListener("change", changed);
+  }
   if (source === "sensors" || source === "media_players" || source === "wled") byId("tile-entity").addEventListener("input", () => {
     if (byId("tile-type").value === config.type) options();
   });

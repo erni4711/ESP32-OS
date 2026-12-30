@@ -565,12 +565,12 @@ pub(crate) fn hati_autostart_geprueft() -> Result<bool, i32> {
     hati_startwert_geprueft("hati_autostart")
 }
 
-#[cfg(all(feature = "experimental-hati-eapps", not(feature = "experimental-hati-eapps-no-autostart")))]
+#[cfg(feature = "experimental-hati-eapps")]
 pub(crate) fn hati_admin_autostart_geprueft() -> Result<bool, i32> {
     hati_startwert_geprueft("hati_admin_autostart")
 }
 
-#[cfg(all(feature = "experimental-hati-eapps", not(feature = "experimental-hati-eapps-no-autostart")))]
+#[cfg(feature = "experimental-hati-eapps")]
 fn hati_startwert_geprueft(name: &str) -> Result<bool, i32> {
     match libini::lesen_geprueft(DATEI, SEKTION, name).map_err(|_| -9)? {
         None => Ok(false),
@@ -1166,10 +1166,10 @@ fn native_device_read(key: u32) -> Result<i32, i32> {
         device::BRIGHTNESS => i32::from(HELLIGKEIT.load(Ordering::Relaxed)),
         device::SCREEN_TIMEOUT => i32::try_from(BILDSCHIRM_AUS.load(Ordering::Relaxed)).map_err(|_| -33)?,
         #[cfg(feature = "experimental-hati-eapps-no-autostart")]
-        device::HATI_AUTOSTART | device::HATI_ADMIN_AUTOSTART => return Err(kern::native::UNSUPPORTED),
+        device::HATI_AUTOSTART => return Err(kern::native::UNSUPPORTED),
         #[cfg(all(feature = "experimental-hati-eapps", not(feature = "experimental-hati-eapps-no-autostart")))]
         device::HATI_AUTOSTART => i32::from(hati_autostart_geprueft()?),
-        #[cfg(all(feature = "experimental-hati-eapps", not(feature = "experimental-hati-eapps-no-autostart")))]
+        #[cfg(feature = "experimental-hati-eapps")]
         device::HATI_ADMIN_AUTOSTART => i32::from(hati_admin_autostart_geprueft()?),
         #[cfg(feature = "experimental-hati-eapps")]
         device::HATI_ADMIN_PIN => i32::from(hati_admin_pin().map_err(|_| -9)?.is_some()),
@@ -1194,6 +1194,14 @@ fn native_device_read(key: u32) -> Result<i32, i32> {
             };
             i32::try_from(bytes / 1024).map_err(|_| -33)?
         }
+        device::POOL_FREE_KIB => {
+            let (free, _, _) = kern::bereichspool::stand().ok_or(-34)?;
+            i32::try_from(free / 1024).map_err(|_| -33)?
+        }
+        device::POOL_TOTAL_KIB => {
+            let total = kern::bereichspool::gesamt().ok_or(-34)?;
+            i32::try_from(total / 1024).map_err(|_| -33)?
+        }
         _ => return Err(-33),
     })
 }
@@ -1211,10 +1219,10 @@ fn native_device_write(key: u32, value: i32) -> Result<(), i32> {
             bildschirm_aus_setzen(value as u32)
         }
         #[cfg(feature = "experimental-hati-eapps-no-autostart")]
-        device::HATI_AUTOSTART | device::HATI_ADMIN_AUTOSTART => return Err(kern::native::UNSUPPORTED),
+        device::HATI_AUTOSTART => return Err(kern::native::UNSUPPORTED),
         #[cfg(all(feature = "experimental-hati-eapps", not(feature = "experimental-hati-eapps-no-autostart")))]
         device::HATI_AUTOSTART if matches!(value, 0 | 1) => hati_autostart_setzen(value == 1),
-        #[cfg(all(feature = "experimental-hati-eapps", not(feature = "experimental-hati-eapps-no-autostart")))]
+        #[cfg(feature = "experimental-hati-eapps")]
         device::HATI_ADMIN_AUTOSTART if matches!(value, 0 | 1) => {
             speichern("hati_admin_autostart", if value == 1 { "1" } else { "0" })
         }

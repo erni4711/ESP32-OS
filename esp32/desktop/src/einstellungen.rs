@@ -63,10 +63,11 @@ pub const WLAN_ZEILEN: usize = 4;
 pub const UPDATE_SUCHEN: u32 = 160;
 pub const UPDATE_INSTALLIEREN: u32 = 161;
 pub const BROWSER: u32 = 177;
+pub const FTP: u32 = 169;
 #[cfg(feature = "experimental-hati-eapps")]
 pub const HATI_ADMIN: u32 = 179;
 #[cfg(feature = "esphome-ota")]
-pub const OTA_PASSWORD: u32 = 181;
+pub const OTA_PASSWORD: u32 = 189;
 /// Z78: jetzt sichern, zurückholen, automatisch.
 pub const SICHERN: u32 = 165;
 pub const ZURUECKHOLEN: u32 = 166;
@@ -590,6 +591,21 @@ fn aufbau(z: &Zustand) -> Vec<Zeile> {
                     }
                 }
             }
+            let address = crate::dateiserver::eigene_adresse()
+                .map_or_else(|| t("Wi-Fi not connected", "WLAN nicht verbunden").to_string(),
+                    |address| format!("{address}:21"));
+            v.push(Zeile::Schalter {
+                id: FTP,
+                name: t("FTP server", "FTP-Server"),
+                an: crate::ftp::ENABLED.load(Relaxed),
+            });
+            v.push(Zeile::Text(match crate::ftp::STATUS.load(Relaxed) {
+                crate::ftp::READY => format!("{}: {address}", t("Anonymous FTP", "Anonymes FTP")),
+                crate::ftp::WAITING => t("Waiting for Wi-Fi", "Warte auf WLAN").into(),
+                crate::ftp::NO_STORAGE => t("Internal storage unavailable", "Interner Speicher nicht verfügbar").into(),
+                crate::ftp::ERROR => t("FTP server failed; see log", "FTP-Server fehlgeschlagen; siehe Log").into(),
+                _ => t("FTP is off", "FTP ist aus").into(),
+            }));
             // Z78: Sicherung auf die SD-Karte
             v.push(Zeile::Titel(t("Backup on the SD card", "Sicherung auf der SD-Karte")));
             if !karte {
@@ -2186,6 +2202,21 @@ fn einzeln(z: &mut Zustand, k: &mut Kleinbilder, id: u32, frage: Option<u32>) {
                 kern::datei::karte_suchen();
             }
         }
+        FTP => {
+            let enabled = !crate::ftp::ENABLED.load(Relaxed);
+            if konfig::ftp_aktiv_setzen(enabled) {
+                crate::ftp::ENABLED.store(enabled, Relaxed);
+                z.meldung = if enabled {
+                    t("FTP server enabled on port 21", "FTP-Server auf Port 21 eingeschaltet").into()
+                } else {
+                    t("FTP server disabled", "FTP-Server ausgeschaltet").into()
+                };
+                z.meldung_gut = true;
+            } else {
+                z.meldung = crate::dateimanager::ungespeichert().into();
+                z.meldung_gut = false;
+            }
+        }
         AUTO_SICHERN => z.meldung = gespeichert(konfig::sicherung_automatisch_setzen(!crate::sicherung::AUTOMATISCH.load(Relaxed))),
         _ => {}
     }
@@ -2403,6 +2434,12 @@ pub fn programm() {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "esphome-ota")]
+    #[test]
+    fn ota_password_and_factory_reset_use_distinct_actions() {
+        assert_ne!(OTA_PASSWORD, WERKSZUSTAND);
+    }
+
     #[test]
     fn neue_version_steht_da_wie_die_eigene() {
         assert_eq!((nummer("v1.5"), nummer("1.5")), ("1.5", "1.5"));
@@ -2507,6 +2544,7 @@ mod tests {
             PIN,
             PIN_AENDERN,
             WERKSZUSTAND,
+            FTP,
             KARTE_SUCHEN,
             JETZT_SPERREN,
             BILD,

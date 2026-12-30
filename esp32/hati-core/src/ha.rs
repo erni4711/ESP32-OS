@@ -38,6 +38,7 @@ pub enum EntityDetail {
     DailyForecast(Vec<ForecastDay>),
     HourlyForecast(Vec<ForecastHour>),
     Media { title: String, artist: String, volume: Option<f64>, muted: Option<bool> },
+    Select { options: Vec<String> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -398,6 +399,20 @@ pub(crate) fn entity_state_fields(
         } else {
             None
         }
+    } else if entity_id.starts_with("select.") {
+        attributes
+            .and_then(|attributes| attributes.get("options"))
+            .and_then(JsonRef::as_array)
+            .map(|options| {
+                let mut values = Vec::new();
+                for option in options.iter() {
+                    if let Some(value) = option.as_str() {
+                        try_push(&mut values, try_text_prefix(value, 96)?)?;
+                    }
+                }
+                Ok(EntityDetail::Select { options: values })
+            })
+            .transpose()?
     } else if entity_id.starts_with("media_player.") {
         let text = |name| attributes.and_then(|a| a.get(name)).and_then(JsonRef::as_str)
             .unwrap_or("");
@@ -413,12 +428,19 @@ pub(crate) fn entity_state_fields(
         None
     };
     Ok(EntityState {
-        entity_id: try_text(entity_id)?, state: try_text(state)?, unit, brightness, color_temperature, rgb, climate, detail,
+        entity_id: try_text(entity_id)?, state: try_text(state)?, unit, brightness, color_temperature, rgb,
+        climate, detail,
     })
 }
 
 pub(crate) fn valid_hvac_mode(mode: &str) -> bool {
     !mode.is_empty() && mode.len() <= 32 && mode.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+}
+
+fn valid_option(option: &str) -> bool {
+    !option.is_empty()
+        && option.len() <= 96
+        && option.chars().all(|character| !character.is_control() && !matches!(character, '"' | '\\'))
 }
 
 fn header(value: &Value) -> Result<Option<MessageHeader>, ProtocolError> {
@@ -567,6 +589,7 @@ pub enum Command {
     ClimateTemperature(f64),
     ClimateRange { low: f64, high: f64 },
     ClimateMode(String),
+    SelectOption(String),
     MediaVolume(u8),
     MediaPrevious,
     MediaPlayPause,
@@ -597,6 +620,7 @@ fn command_service(entity_id: &str, command: &Command) -> Result<&'static str, P
             "set_temperature"
         }
         Command::ClimateMode(mode) if domain == "climate" && valid_hvac_mode(mode) => "set_hvac_mode",
+        Command::SelectOption(option) if domain == "select" && valid_option(option) => "select_option",
         Command::MediaVolume(value) if domain == "media_player" && *value <= 100 => "volume_set",
         Command::MediaPrevious if domain == "media_player" => "media_previous_track",
         Command::MediaPlayPause if domain == "media_player" => "media_play_pause",
@@ -649,6 +673,7 @@ pub fn service_message(id: u64, entity_id: &str, command: impl Into<Command>) ->
                 low_buffer.format_finite(low), high_buffer.format_finite(high))
         }
         Command::ClimateMode(mode) => write!(output, r#","hvac_mode":"{mode}""#),
+        Command::SelectOption(option) => write!(output, r#","option":"{option}""#),
         _ => Ok(()),
     };
     extra.map_err(|_| ProtocolError::NoMemory)?;
@@ -876,6 +901,25 @@ mod tests {
         assert!(service_message(4, "light.room", LightCommand::Brightness(101)).is_err());
         assert!(service_message(4, "light.room", LightCommand::ColorTemperature(0)).is_err());
         assert!(service_message(4, "light.room/other", LightCommand::TurnOn).is_err());
+    }
+
+    #[test]
+    fn select_options_are_parsed_and_emit_bounded_service_commands() {
+        let state = parse_initial_state(
+            br#"{"entity_id":"select.strip_preset","state":"Relax","attributes":{"options":["Relax","Party","Night"]}}"#,
+            "select.strip_preset",
+        ).unwrap();
+        assert_eq!(
+            state.detail,
+            Some(EntityDetail::Select { options: vec!["Relax".into(), "Party".into(), "Night".into()] }),
+        );
+        let message: Value = serde_json::from_str(
+            &service_message(3, "select.strip_preset", Command::SelectOption("Party".into())).unwrap(),
+        ).unwrap();
+        assert_eq!(message["domain"], "select");
+        assert_eq!(message["service"], "select_option");
+        assert_eq!(message["service_data"]["option"], "Party");
+        assert!(service_message(3, "select.strip_preset", Command::SelectOption("bad\"option".into())).is_err());
     }
 
     #[test]

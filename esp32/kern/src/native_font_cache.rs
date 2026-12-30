@@ -215,6 +215,13 @@ pub(crate) fn with_font<R>(pid: u32, id: u32, f: impl FnOnce(&Font) -> Result<R,
     with_cache(|cache| cache.with_font(pid, id, crate::sys::zeit_ns(), &mut Storage, f))
 }
 
+pub(crate) fn name(pid: u32, id: u32) -> Option<String> {
+    with_cache(|cache| {
+        let index = cache.entry(pid, id).ok()?;
+        cache.entries[index].as_ref().map(|entry| entry.name().into())
+    })
+}
+
 pub(crate) fn close(pid: u32, id: u32) -> Result<(), i32> {
     with_cache(|cache| cache.close(pid, id))
 }

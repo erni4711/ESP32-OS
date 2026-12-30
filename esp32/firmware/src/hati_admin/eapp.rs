@@ -65,12 +65,19 @@ fn stop(listener: u32) -> Result<(), i32> {
 fn worker(
     listener: u32, names: Arc<Vec<String>>, ready: mpsc::SyncSender<Result<(), i32>>, stop: mpsc::Receiver<()>,
 ) {
-    let state = kern::wlan::zustand();
-    if !state.verbunden || state.ip == [0; 4] {
-        let _ = ready.send(Err(-9));
-        return;
-    }
-    let mut ip = state.ip;
+    let mut ip = loop {
+        match stop.recv_timeout(Duration::from_secs(1)) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = ready.send(Err(kern::native::UNSUPPORTED));
+                return;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        let state = kern::wlan::zustand();
+        if state.verbunden && state.ip != [0; 4] {
+            break state.ip;
+        }
+    };
     let remote = Arc::new(Mutex::new(desktop::fern_admin::AdminRemote::default()));
     let mut server = match create_server(ip, listener, &names, &remote) {
         Ok(server) => server,

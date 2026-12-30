@@ -15,6 +15,7 @@ static char last_log[256];
 static int32_t log_result;
 static uint16_t sampled_pixels[4];
 static unsigned font_loads, font_frees;
+static unsigned icon_font_non_icon_requests;
 
 static uint64_t monotonic(void) { return now_ns; }
 static int32_t draw(int32_t x, int32_t y, uint32_t w, uint32_t h,
@@ -61,7 +62,10 @@ static int32_t font_glyph(const void *font, uint32_t code, esp32os_font_glyph *o
                           uint8_t *alpha, uint32_t capacity, uint32_t stride)
 {
     assert(font == &font_loads);
-    if (code != 0xe8fd) return ESP32OS_NOT_FOUND;
+    if (code != 0xe8fd) {
+        ++icon_font_non_icon_requests;
+        return ESP32OS_NOT_FOUND;
+    }
     *output = (esp32os_font_glyph) {32, 2, 2, 0, 0};
     if (alpha != NULL) {
         assert(stride >= 2 && capacity >= stride * 2);
@@ -361,6 +365,11 @@ int main(void)
     now_ns += 50000000;
     assert(esp32os_lvgl_run_once(context, 0, &out) == 0);
     assert(sampled_pixels[0] == 0xffff && sampled_pixels[1] == untouched);
+    assert(esp32os_lvgl_scene_label_box(context, staged_screen, 0, 40, 80, 32,
+                                       0xffffff, 0x80 | 32, 0, 0, "Text", 4) == 0);
+    now_ns += 50000000;
+    assert(esp32os_lvgl_run_once(context, 0, &out) == 0);
+    assert(icon_font_non_icon_requests == 0);
     assert(esp32os_lvgl_screen_show(context, screen1) == 0);
     esp32os_lvgl_image_destroy(staged_image);
     esp32os_lvgl_screen_destroy(context, staged_screen);

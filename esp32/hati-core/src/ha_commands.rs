@@ -27,6 +27,7 @@ pub fn encode(epoch: u64, entity: &str, command: &Command, output: &mut [u8]) ->
         Command::MediaPlayPause => (11, 0),
         Command::MediaNext => (12, 0),
         Command::MediaMute(_) => (13, 1),
+        Command::SelectOption(option) => (14, option.len().checked_add(1)?),
     };
     let length = 12usize.checked_add(entity.len())?.checked_add(parameter_len)?;
     if length > MAX_FRAME {
@@ -49,6 +50,10 @@ pub fn encode(epoch: u64, entity: &str, command: &Command, output: &mut [u8]) ->
         Command::ClimateMode(mode) => parameters.copy_from_slice(mode.as_bytes()),
         Command::MediaVolume(value) => parameters[0] = *value,
         Command::MediaMute(value) => parameters[0] = u8::from(*value),
+        Command::SelectOption(option) => {
+            parameters[0] = u8::try_from(option.len()).ok()?;
+            parameters[1..].copy_from_slice(option.as_bytes());
+        }
         _ => {}
     }
     Some(length)
@@ -89,6 +94,13 @@ pub fn decode(frame: &[u8]) -> Result<(u64, &str, Command), DecodeError> {
         12 if parameter.is_empty() => Command::MediaNext,
         13 if parameter == [0] => Command::MediaMute(false),
         13 if parameter == [1] => Command::MediaMute(true),
+        14 if !parameter.is_empty() && parameter[0] as usize == parameter.len() - 1 => {
+            let option = core::str::from_utf8(&parameter[1..]).map_err(|_| DecodeError::Invalid)?;
+            let mut owned = String::new();
+            owned.try_reserve_exact(option.len()).map_err(|_| DecodeError::NoMemory)?;
+            owned.push_str(option);
+            Command::SelectOption(owned)
+        }
         6 if parameter.len() == 8 => Command::ClimateTemperature(f64::from_le_bytes(parameter.try_into().map_err(|_| DecodeError::Invalid)?)),
         7 if parameter.len() == 16 => Command::ClimateRange {
             low: f64::from_le_bytes(parameter[..8].try_into().map_err(|_| DecodeError::Invalid)?),

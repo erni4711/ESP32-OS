@@ -166,17 +166,17 @@ The desktop launcher and boot autostart share the Services readiness check:
 4. Panel discovers or launches `lvgl-service.eapp` and opens its screen.
 
 Autostart requires firmware with `experimental-hati-eapps` and the saved
-setting enabled. `experimental-hati-eapps-no-autostart` overrides that setting,
-disables boot launch, and makes the UI setting unavailable without erasing it.
+setting enabled. `experimental-hati-eapps-no-autostart` overrides the Panel
+setting, disables boot launch, and makes the Panel setting unavailable without
+erasing it. Panel-owned Admin autostart remains configurable.
 Disabling the setting affects the next boot, not already running apps.
 
-Return to OS closes Panel but leaves Services running. Admin is started
-separately and is not launched by Panel autostart. In Panel Settings, **Admin
-auto** independently enables Admin at the next boot. It defaults off and is
-also disabled by `experimental-hati-eapps-no-autostart`. Disabling it does
-not stop an already running Admin. Missing executables,
-readiness failures, and peer failures are reported; there is no built-in
-HATi fallback.
+Return to OS closes Panel but leaves Services and Admin running. In Panel
+Settings, **Admin auto** enables Admin when Panel starts; the generic EApp
+launcher no longer starts Admin independently at boot. It defaults off and is
+remains available with `experimental-hati-eapps-no-autostart`. Disabling it
+does not stop an already running Admin. Missing executables, readiness
+failures, and peer failures are reported; there is no built-in HATi fallback.
 
 ## Browser administration and trust
 
@@ -203,10 +203,12 @@ does not automatically install or migrate the others.
 
 ## Diagnostics
 
-Kernel-generated native operation logs explain failures without numeric codes.
-For example: `Native app: SD media operation failed: media exceeds the supported
-file size or folder entry limit`. This can mean an oversized image or too many
-entries, not necessarily exhausted memory. Native API return codes are unchanged.
+Kernel-generated native operation logs identify the running EApp, the failed
+operation and its original numeric return code. For example:
+`hati-gallery.eapp: SD media operation failed: media exceeds the supported file
+size or folder entry limit (-44)`. This can mean an oversized image or too many
+entries, not necessarily exhausted memory. IPC and font failures also identify
+their call context, including peer/request IDs or the font and glyph.
 
 ## Implementation references
 

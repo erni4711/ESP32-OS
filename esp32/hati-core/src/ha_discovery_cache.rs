@@ -92,7 +92,9 @@ impl Manifest {
             Category::Climates => domain == "climate",
             Category::Sensors => matches!(domain, "sensor" | "binary_sensor"),
             Category::MediaPlayers => domain == "media_player",
-            Category::OtherEntities => matches!(domain, "scene" | "script" | "weather" | "cover" | "image" | "camera"),
+            Category::OtherEntities => matches!(
+                domain, "scene" | "script" | "weather" | "cover" | "image" | "camera" | "select" | "button"
+            ),
         }
     }
 
@@ -333,7 +335,9 @@ fn entity_categories(id: &str) -> (Option<usize>, bool) {
         "media_player" => Some(4),
         _ => None,
     };
-    (primary, matches!(domain, "scene" | "script" | "weather" | "cover" | "image" | "camera"))
+    (primary, matches!(
+        domain, "scene" | "script" | "weather" | "cover" | "image" | "camera" | "select" | "button"
+    ))
 }
 
 impl Writer {
@@ -1447,6 +1451,14 @@ mod tests {
     use super::*;
     use alloc::{collections::BTreeMap, format, vec};
     use core::cell::{Cell, RefCell};
+
+    #[test]
+    fn wled_companions_are_other_entities() {
+        for entity in ["select.desk_preset", "button.desk_restart"] {
+            assert_eq!(entity_categories(entity), (None, true));
+            assert!(Manifest::matches_category(Category::OtherEntities, entity));
+        }
+    }
 
     #[derive(Default)]
     struct Memory {

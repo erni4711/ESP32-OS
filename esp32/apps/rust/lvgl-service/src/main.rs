@@ -383,7 +383,10 @@ fn serve_attached(
             }
             ready
         } else {
-            false
+            let active_dart = sessions
+                .active()
+                .is_some_and(|session| matches!(session.ui, Ui::Dart(_)));
+            active_dart && ipc.wait_ready(20)?
         };
         #[cfg(not(test))]
         let run_start = probe.clock.monotonic_ns();
@@ -829,6 +832,9 @@ fn serve_attached(
                 probe.words[15] = probe.words[11];
             }
             probe.words[16] = status as u32;
+        }
+        if status != 0 {
+            app.log("LVGL service: client request failed; diagnostic block contains opcode and status")?;
         }
         if reply_status(ipc, message.peer, message.request_id, status).is_err() {
             if priming_dart.is_some_and(|(peer, _)| peer == message.peer) {

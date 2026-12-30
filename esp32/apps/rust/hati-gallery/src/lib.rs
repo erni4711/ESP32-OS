@@ -245,6 +245,27 @@ struct Replay<'a, I> {
     input: I,
 }
 
+fn jpeg_dimensions(bytes: &[u8]) -> Option<(u16, u16)> {
+    if bytes.get(..2) != Some(b"\xff\xd8") { return None; }
+    let mut offset = 2usize;
+    while offset + 1 < bytes.len() {
+        while bytes.get(offset) == Some(&0xff) { offset += 1; }
+        let marker = *bytes.get(offset)?;
+        offset += 1;
+        if marker == 0xd9 || marker == 0xda { return None; }
+        if marker == 0x01 || (0xd0..=0xd7).contains(&marker) { continue; }
+        let length = u16::from_be_bytes(bytes.get(offset..offset + 2)?.try_into().ok()?) as usize;
+        if length < 2 || offset.checked_add(length)? > bytes.len() { return None; }
+        if matches!(marker, 0xc0..=0xc3) && length >= 7 {
+            let height = u16::from_be_bytes([bytes[offset + 3], bytes[offset + 4]]);
+            let width = u16::from_be_bytes([bytes[offset + 5], bytes[offset + 6]]);
+            return (width != 0 && height != 0).then_some((width, height));
+        }
+        offset += length;
+    }
+    None
+}
+
 impl<I: hati_jpeg::Input<Error = Error>> hati_jpeg::Input for Replay<'_, I> {
     type Error = Error;
 
@@ -295,18 +316,25 @@ fn decode_jpeg<'a, I: hati_jpeg::Input<Error = Error>>(
     }
     let prefix = &bytes[..used];
     let replay = Replay { prefix, offset: 0, input };
-    let mut decoder = hati_jpeg::Decoder::new::<CanvasError>(replay, limit, max_pixels).map_err(jpeg_error)?;
-    let dimensions = decoder.dimensions();
-    let size = canvas_size(dimensions, viewport)?;
-    let mut pixels = pixels(Some(app), usize::from(size.0) * usize::from(size.1))?;
     if complete && used <= limit && prefix.windows(2).any(|bytes| bytes == [0xff, 0xd9]) {
-        match hardware.decode(prefix, &mut pixels, u32::from(size.0), u32::from(size.1)) {
-            Ok(()) => return Ok(Still { size, pixels }),
-            Err(error) => app.log(&format!("HATi Gallery: hardware JPEG unavailable ({}); using software", error.0))?,
+        if let Some(dimensions) = jpeg_dimensions(prefix) {
+            let size = canvas_size(dimensions, viewport)?;
+            let mut pixels = pixels(Some(app), usize::from(size.0) * usize::from(size.1))?;
+            match hardware.decode(prefix, &mut pixels, u32::from(size.0), u32::from(size.1)) {
+                Ok(()) => return Ok(Still { size, pixels }),
+                Err(error) => app.log(&format!(
+                    "HATi Gallery: firmware JPEG fallback unavailable ({}); trying EApp software",
+                    error.0,
+                ))?,
+            }
         }
     } else if !complete {
         app.log("HATi Gallery: JPEG exceeds hardware input limit; using software")?;
     }
+    let mut decoder = hati_jpeg::Decoder::new::<CanvasError>(replay, limit, max_pixels).map_err(jpeg_error)?;
+    let dimensions = decoder.dimensions();
+    let size = canvas_size(dimensions, viewport)?;
+    let mut pixels = pixels(Some(app), usize::from(size.0) * usize::from(size.1))?;
     let mut canvas = ScaledCanvas::new(dimensions, size, &mut pixels, &mut []).ok_or(Error::INVALID)?;
     canvas.initialize(dimensions.0, dimensions.1, None).map_err(|error| jpeg_error(hati_jpeg::Error::Canvas(error)))?;
     decoder.decode_scaled(size, |x, y, row| canvas.write(x, y, row)).map_err(jpeg_error)?;

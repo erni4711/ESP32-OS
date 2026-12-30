@@ -302,9 +302,9 @@ switch still enables shared HATi configuration and HTTPS support; it does not
 provide an application by itself. Use `-HatiEapps` for native-app storage,
 launching and autostart, and the explicit transport switches as needed.
 Add `-HatiEappsNoAutostart` to keep EApps manually launchable while disabling
-boot autostart of HATi Panel, Admin and Services regardless of the stored
-settings; the Autostart settings are unavailable in that build and their
-persisted values are left unchanged.
+boot autostart of HATi Panel. The Panel Autostart property is unavailable in
+that build; Panel-owned Admin autostart remains available so manually starting
+Panel can still start Admin when configured.
 
 ```powershell
 .\esp32\firmware\bauen_flashen.ps1 -Board waveshare-lcd-x -Nur esp32os -HatiPreview -HatiLayout12M -NativeApps -HatiEapps -HatiEappsNoAutostart -HatiEappHttps -HatiEappWebSocket -HatiEappStreamHttp -NurBauen

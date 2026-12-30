@@ -1527,6 +1527,18 @@ pub fn argumente() -> String {
     }))
 }
 
+/// Display name of the current process, including an EApp's executable basename.
+pub(crate) fn eigener_anzeigename() -> Option<String> {
+    let pid = eigene_pid()?;
+    Some(ins_programm(kern_abschnitt(|| {
+        sperre(&kern().prozesse)
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.anzeige_name.as_deref().unwrap_or(p.name).to_owned())
+            .unwrap_or_else(|| format!("pid {pid}"))
+    })))
+}
+
 /// TID des laufenden Fadens (None = Kern/System).
 pub fn eigene_tid() -> Option<u32> {
     let fd = faden();

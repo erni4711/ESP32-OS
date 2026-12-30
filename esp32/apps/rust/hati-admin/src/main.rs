@@ -411,11 +411,11 @@ fn run<'a>(app: &'a App<'a>, arguments: &str) -> Result<()> {
     }
     let ipc = app.ipc()?;
     let clock = app.clock_with_sleep()?;
-    ipc.publish("hati.admin.experimental", 1)?;
     let names = [Header { name: "Authorization", value: "" }, Header { name: "X-HATi-Admin", value: "" }];
     let mut encoded = [0; 128];
     let length = http_wire::encode_response_headers(&names, &mut encoded).map_err(|_| Error::INVALID)?;
     let listener = app.response_streaming_https_listener(&encoded[..length])?;
+    ipc.publish("hati.admin.experimental", 1)?;
     let result = (|| -> Result<()> {
         app.log("HATi Admin ready (experimental)")?;
         let mut next_id = 1;

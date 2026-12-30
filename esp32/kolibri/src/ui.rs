@@ -607,8 +607,17 @@ impl Rollleiste<'_> {
         let glas = |teil: Lage| seitengrund(self.l, teil);
         let r = Rollbild::neu((x + 2, y + 4, w - 4, h - 8), n as i32 * SEITE_ZEILE + 2);
         // Rollt sie, endet die Auswahl vor dem Griff
-        let breit = w - if r.s.inhalt > h - 8 { 5 } else { 0 };
-        let r = r.nr(1, 0).zeilen(1, SEITE_ZEILE).leiste((x + w - 6, y + 8, 3, h - 16), 8).grund(&glas);
+        let rollbar = r.s.inhalt > h - 8;
+        let breit = w - if rollbar { 8 } else { 0 };
+        let r = r.nr(1, 0).zeilen(1, SEITE_ZEILE);
+        let r = if rollbar {
+            r.leiste((x + w - 8, y + 8, 5, h - 16), 8).leiste_alt(
+                (x + w - 8, y + 8, 5, h - 16),
+                thema::akzent(),
+            )
+        } else {
+            r
+        }.grund(&glas);
         f(&r, &mut |teil| {
             for (i, zy) in teil.zeilen_ab(1, n, SEITE_ZEILE) {
                 sys::malen(|z| z_seite(z, (x, zy, breit), &self.eintraege[i], i == self.gewaehlt));

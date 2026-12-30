@@ -22,7 +22,9 @@ try {
         'fb-timings' = 32
         'hatidart' = 32
         'hati-admin' = 256
-        'hati-services' = 123
+        'hati-gallery' = 768
+        'hati-camera' = 512
+        'hati-services' = 256
         'hati-desktop' = 500
     }
     $stack = @{
@@ -31,6 +33,8 @@ try {
         'hatidart' = 32
         'hati-services' = 64
         'hati-desktop' = 64
+        'hati-gallery' = 64
+        'hati-camera' = 64
     }
     $packer = Join-Path $PSScriptRoot '..\desktop_icon.py'
     $icon = Join-Path $PSScriptRoot '..\..\desktop\daten\hati-icon.png'

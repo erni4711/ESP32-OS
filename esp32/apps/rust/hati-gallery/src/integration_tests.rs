@@ -2657,6 +2657,27 @@ fn displays_baseline_jpeg_and_rejects_unsupported_or_truncated_images() {
 }
 
 #[test]
+fn progressive_jpeg_uses_firmware_fallback_before_eapp_decoder_rejects_it() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    *HARDWARE_JPEG.lock().unwrap() = Some((0, 0, (0, 0)));
+    *STATE.lock().unwrap() = Some(State {
+        events: VecDeque::from(vec![(button_event(CLOSE), 0)]),
+        images: vec![PROGRESSIVE_JPEG],
+        names: vec!["cover.jpg"],
+        texts: Vec::new(),
+        draws: 0,
+        closes: 0,
+        fail_next_read: false,
+        fail_next_count: false,
+        now_ms: 0,
+    });
+    assert_eq!(launch(), 0);
+    assert!(STATE.lock().unwrap().as_ref().unwrap().draws > 0);
+    assert_eq!(HARDWARE_JPEG.lock().unwrap().take().unwrap().1, 1);
+    assert!(IMAGE_BUFFERS.lock().unwrap().is_empty());
+}
+
+#[test]
 fn worker_only_publishes_successfully_decoded_jpeg() {
     use hati_core::{
         gallery_frame::{MemoryStage, Receiver},

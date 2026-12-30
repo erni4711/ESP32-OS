@@ -1072,13 +1072,25 @@ mod lvgl_settings {
             assert_eq!(requests.iter().filter(|request| matches!(request, wire::Request::OpenScene { .. })).count(), 1);
             assert!(requests.iter().any(|request| matches!(request, wire::Request::ScenePresentFrame)));
         }
+        let presents_before_restore = STATE.lock().unwrap().as_ref().unwrap().requests.iter()
+            .filter(|request| matches!(wire::decode_request(request).unwrap(), wire::Request::ScenePresentFrame))
+            .count();
         transport.close_popup_scene(&app).unwrap();
-        renderer.invalidate();
-        transport.draw_panel(&mut renderer, &app, Some(&grid), "", 2, None, &visual::fallback(), None, None, None).unwrap();
+        renderer.restore_cached_panel((1280, 800));
+        for _ in 0..4 {
+            transport.draw_panel(&mut renderer, &app, Some(&grid), "", 2, None, &visual::fallback(), None, None, None).unwrap();
+            if !renderer.has_pending() { break; }
+        }
+        assert!(!renderer.has_pending());
         let state = STATE.lock().unwrap();
         let requests: Vec<_> = state.as_ref().unwrap().requests.iter().map(|bytes| wire::decode_request(bytes).unwrap()).collect();
         assert_eq!(requests.iter().filter(|request| matches!(request, wire::Request::OpenScene { .. })).count(), 2);
         assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneButton { id, .. } if *id == button_base(2).unwrap())));
+        assert_eq!(
+            requests.iter().filter(|request| matches!(request, wire::Request::ScenePresentFrame)).count(),
+            presents_before_restore + 1,
+            "restoring cached panel state must use exactly one LVGL flush",
+        );
     }
 
     #[test]
@@ -1417,6 +1429,74 @@ mod lvgl_settings {
         ]);
         assert_eq!(requests.last(), Some(&wire::Request::Close));
         assert!(!state.watched);
+    }
+
+    #[test]
+    fn wled_popup_renders_in_shared_scene() {
+        let _guard = DRAW_TEST.lock().unwrap();
+        *DRAW.lock().unwrap() = DrawState::default();
+        *STATE.lock().unwrap() = Some(State::default());
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+            close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+            live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+            preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+            worker_exited: None, selection: None, fullscreen: None,
+        }).unwrap();
+        let mut popup = wled::Popup::new(0, &serde_json::json!({"title":"Desk light"}));
+        let preset = EntityState {
+            entity_id: "select.desk_preset".into(),
+            state: "Boot".into(),
+            detail: Some(hati_core::ha::EntityDetail::Select {
+                options: vec!["Boot".into(), "Relax".into(), "Party".into()],
+            }),
+            unit: None,
+            brightness: None,
+            color_temperature: None,
+            rgb: None,
+            climate: None,
+        };
+        transport.draw_wled(
+            &app,
+            &mut popup,
+            (1280, 800),
+            &visual::fallback(),
+            None,
+            Some(&preset),
+            TILE_BUTTON_BASE,
+        ).unwrap();
+        assert_eq!(popup.action(wled::PRESET, None, Some(&preset)), wled::Action::Stay);
+        transport.draw_wled(
+            &app,
+            &mut popup,
+            (1280, 800),
+            &visual::fallback(),
+            None,
+            Some(&preset),
+            TILE_BUTTON_BASE,
+        ).unwrap();
+        transport.close_popup_scene(&app).unwrap();
+
+        let state = STATE.lock().unwrap();
+        let requests: Vec<_> = state.as_ref().unwrap().requests.iter()
+            .map(|request| wire::decode_request(request).unwrap()).collect();
+        assert!(matches!(requests.first(), Some(wire::Request::OpenScene { title: "WLED" })));
+        assert!(requests.iter().any(|request| matches!(request, wire::Request::ScenePresentFrame)));
+        assert!(requests.iter().any(|request| matches!(
+            request,
+            wire::Request::SceneButton { id, .. } if *id == TILE_BUTTON_BASE + wled::POWER
+        )));
+        assert!(requests.iter().any(|request| matches!(request, wire::Request::SceneFeedback {
+            kind: hati_ipc::FEEDBACK_RECT, ..
+        })));
+        assert!(requests.iter().any(|request| matches!(
+            request,
+            wire::Request::SceneButton { id, .. }
+                if *id == TILE_BUTTON_BASE + wled::PRESET_OPTION_START + 2
+        )));
+        assert_eq!(requests.last(), Some(&wire::Request::Close));
     }
 }
 
@@ -1775,7 +1855,10 @@ fn desktop_authenticates_worker_control_and_displays_failures() {
     assert_eq!(events.previews.error(0), None);
     events.ipc(message(7, len), &bytes[..len]).unwrap();
     assert_eq!(events.previews.error(0), Some(Error::UNSUPPORTED.0));
-    assert_eq!(events.gallery_notice, Some((1, Error::UNSUPPORTED.0)));
+    assert_eq!(
+        events.gallery_notice,
+        Some((7, AppKind::Gallery, 1, Error::UNSUPPORTED.0, false)),
+    );
     assert!(events.preview_changed);
 }
 
@@ -1872,6 +1955,8 @@ unsafe extern "C" fn device_read(key: u32, output: *mut i32) -> i32 {
         14 => state.autostart,
         15 => state.admin_autostart,
         16 => i32::from(state.admin_pin != 0),
+        17 => 4096,
+        18 => 8192,
         _ => return -33,
     };
     unsafe {
@@ -1924,6 +2009,7 @@ fn settings_shows_autostart_and_return_to_os() {
         .filter(|label| !state.texts.iter().any(|text| text.starts_with(label)))
         .collect();
     assert!(missing.is_empty(), "missing settings controls: {missing:?}");
+    assert!(state.texts.iter().any(|text| text == "Pool: 50% used (4096 / 8192 KiB)"));
 }
 
 #[test]

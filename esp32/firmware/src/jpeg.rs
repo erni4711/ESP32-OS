@@ -283,16 +283,46 @@ mod tests {
     }
 }
 
-/// Decode baseline JPEG directly into the native app's scaled image buffer.
+fn native_jpeg_software(bytes: &[u8], pixels: &mut [u32], width: u32, height: u32) -> i32 {
+    let free = unsafe { esp_idf_svc::sys::heap_caps_get_free_size(esp_idf_svc::sys::MALLOC_CAP_SPIRAM) };
+    let budget = (free.saturating_sub(512 * 1024)).min(8 * 1024 * 1024) as u64;
+    match kolibri::dekoder::jpeg_klein(bytes, (width, height), budget) {
+        Ok(image) => {
+            let Some(expected) = (width as usize).checked_mul(height as usize) else {
+                return kern::native::UNSUPPORTED;
+            };
+            if pixels.len() != expected || image.w == 0 || image.h == 0
+                || (image.w as usize).checked_mul(image.h as usize) != Some(image.px.len())
+            {
+                return kern::native::UNSUPPORTED;
+            }
+            for y in 0..height as usize {
+                let source_y = y * image.h as usize / height as usize;
+                for x in 0..width as usize {
+                    let source_x = x * image.w as usize / width as usize;
+                    pixels[y * width as usize + x] = image.px[source_y * image.w as usize + source_x];
+                }
+            }
+            0
+        }
+        Err(error) => {
+            log::warn!("Native JPEG software fallback failed: {error:?}");
+            kern::native::UNSUPPORTED
+        }
+    }
+}
+
+/// Decode JPEG directly into the native app's scaled image buffer.
 pub fn native_dekodieren(bytes: &[u8], pixels: &mut [u32], width: u32, height: u32) -> i32 {
-    if kolibri::dekoder::format(bytes) != Some(kolibri::dekoder::Format::Jpeg)
-        || kolibri::dekoder::jpeg_ausrichtung(bytes) != 1
-    {
+    if kolibri::dekoder::format(bytes) != Some(kolibri::dekoder::Format::Jpeg) {
         return kern::native::UNSUPPORTED;
     }
     let Some((w, h)) = kolibri::dekoder::masse(bytes) else { return kern::native::UNSUPPORTED };
     if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 1920 * 1088 {
         return kern::native::UNSUPPORTED;
+    }
+    if kolibri::dekoder::jpeg_ausrichtung(bytes) != 1 {
+        return native_jpeg_software(bytes, pixels, width, height);
     }
     let padded_w = (w as usize + 15) & !15;
     let padded_h = (h as usize + 15) & !15;
@@ -304,8 +334,8 @@ pub fn native_dekodieren(bytes: &[u8], pixels: &mut [u32], width: u32, height: u
     // The driver allocates a DMA input copy and a padded RGB565 output in PSRAM.
     let free = unsafe { esp_idf_svc::sys::heap_caps_get_free_size(esp_idf_svc::sys::MALLOC_CAP_SPIRAM) };
     if free < required {
-        log::warn!("Native JPEG hardware decode: insufficient PSRAM reserve");
-        return -30;
+        log::warn!("Native JPEG hardware decode: insufficient PSRAM reserve; using software");
+        return native_jpeg_software(bytes, pixels, width, height);
     }
     let mut target = NativeZiel { pixels, width, height, source: (w, h), completed: false };
     // SAFETY: both buffers and target stay valid until the synchronous callback returns.
@@ -313,7 +343,9 @@ pub fn native_dekodieren(bytes: &[u8], pixels: &mut [u32], width: u32, height: u
         esp32os_jpeg_dekodieren_rgb565(bytes.as_ptr(), bytes.len() as u32, (&raw mut target).cast(), native_fertig)
     };
     if result == 0 && target.completed { 0 }
-    else if result == NICHT_GEFUNDEN || result == NICHT_UNTERSTUETZT { kern::native::UNSUPPORTED }
+    else if result == NICHT_GEFUNDEN || result == NICHT_UNTERSTUETZT {
+        native_jpeg_software(bytes, pixels, width, height)
+    }
     else {
         log::warn!("Native JPEG hardware decode failed: {result:#x}");
         -9

@@ -1378,7 +1378,7 @@ fn programm() {
 }
 
 fn invalid(message: &str) -> i32 {
-    sys::debug_text(&format!("Native app: {message}"));
+    sys::debug_text(&error_message(message, INVALID_APP));
     INVALID_APP
 }
 
@@ -1405,7 +1405,8 @@ fn error_message(operation: &str, code: i32) -> String {
         -44 => "media exceeds the supported file size or folder entry limit",
         _ => "unrecognized native error",
     };
-    format!("Native app: {operation}: {reason}")
+    let app = prozess::eigener_anzeigename();
+    format!("{}: {operation}: {reason} ({code})", app.as_deref().unwrap_or("Native app"))
 }
 
 unsafe fn utf8<'a>(pointer: *const u8, len: u32, max: usize) -> Result<&'a str, i32> {
@@ -2606,6 +2607,8 @@ unsafe extern "C" fn font_glyph(
     }
     let Some(character) = char::from_u32(character) else { return invalid("invalid font glyph character") };
     let (pid, id) = match font_key(font) { Ok(key) => key, Err(code) => return code };
+    let font_name = crate::native_font_cache::name(pid, id)
+        .map_or_else(|| format!("handle {id}"), |name| format!("\"{name}\" (handle {id})"));
     let output = if pixels.is_null() {
         None
     } else {
@@ -2619,7 +2622,10 @@ unsafe extern "C" fn font_glyph(
             0
         }
         Err(code) => {
-            sys::debug_text(&error_message("font glyph failed", code));
+            sys::debug_text(&error_message(
+                &format!("native::font_glyph U+{:04X} from {font_name} failed", character as u32),
+                code,
+            ));
             code
         }
     }
@@ -2735,12 +2741,12 @@ extern "C" fn https_abort_stream(handle: u32, id: u32) -> i32 {
     https_status(ipc_pid().and_then(|pid| crate::native_https::BROKER.abort_stream(pid, handle, id)))
 }
 
-fn ipc_status(result: Result<(), i32>) -> i32 {
+fn ipc_status(operation: &str, result: Result<(), i32>) -> i32 {
     match result {
         Ok(()) => 0,
         Err(code) => {
             if code != crate::native_ipc::EMPTY {
-                sys::debug_text(&error_message("IPC operation failed", code));
+                sys::debug_text(&error_message(operation, code));
             }
             code
         }
@@ -2760,14 +2766,18 @@ unsafe fn ipc_data<'a>(pointer: *const u8, len: u32) -> Result<&'a [u8], i32> {
 }
 
 unsafe extern "C" fn ipc_publish(name: *const u8, len: u32, version: u32) -> i32 {
-    ipc_status((|| {
+    let operation = unsafe { utf8(name, len, crate::native_ipc::MAX_NAME) }.map_or_else(
+        |_| format!("native::ipc_publish version={version}"),
+        |name| format!("native::ipc_publish service=\"{name}\" version={version}"),
+    );
+    ipc_status(&operation, (|| {
         let name = unsafe { utf8(name, len, crate::native_ipc::MAX_NAME) }?;
         crate::native_ipc::publish(ipc_pid()?, name, version)
     })())
 }
 
 extern "C" fn ipc_unpublish() -> i32 {
-    ipc_status((|| {
+    ipc_status("native::ipc_unpublish", (|| {
         crate::native_ipc::unpublish(ipc_pid()?)
     })())
 }
@@ -2775,7 +2785,11 @@ extern "C" fn ipc_unpublish() -> i32 {
 unsafe extern "C" fn ipc_discover(name: *const u8, len: u32, version: u32, output: *mut u32) -> i32 {
     if output.is_null() || !output.is_aligned() { return invalid("invalid IPC peer output"); }
     unsafe { output.write(0) };
-    ipc_status((|| {
+    let operation = unsafe { utf8(name, len, crate::native_ipc::MAX_NAME) }.map_or_else(
+        |_| format!("native::ipc_discover version={version}"),
+        |name| format!("native::ipc_discover service=\"{name}\" version={version}"),
+    );
+    ipc_status(&operation, (|| {
         let name = unsafe { utf8(name, len, crate::native_ipc::MAX_NAME) }?;
         let peer = crate::native_ipc::discover(name, version)?;
         unsafe { output.write(peer) };
@@ -2784,21 +2798,21 @@ unsafe extern "C" fn ipc_discover(name: *const u8, len: u32, version: u32, outpu
 }
 
 unsafe extern "C" fn ipc_request(peer: u32, id: u32, timeout_ms: u32, data: *const u8, len: u32) -> i32 {
-    ipc_status((|| {
+    ipc_status(&format!("native::ipc_request peer={peer} request={id} timeout_ms={timeout_ms} bytes={len}"), (|| {
         let data = unsafe { ipc_data(data, len) }?;
         crate::native_ipc::request(ipc_pid()?, peer, id, timeout_ms, sys::zeit_ns(), data)
     })())
 }
 
 unsafe extern "C" fn ipc_reply(peer: u32, id: u32, data: *const u8, len: u32) -> i32 {
-    ipc_status((|| {
+    ipc_status(&format!("native::ipc_reply peer={peer} request={id} bytes={len}"), (|| {
         let data = unsafe { ipc_data(data, len) }?;
         crate::native_ipc::reply(ipc_pid()?, peer, id, sys::zeit_ns(), data)
     })())
 }
 
 unsafe extern "C" fn ipc_event(peer: u32, data: *const u8, len: u32) -> i32 {
-    ipc_status((|| {
+    ipc_status(&format!("native::ipc_event peer={peer} bytes={len}"), (|| {
         let data = unsafe { ipc_data(data, len) }?;
         crate::native_ipc::event(ipc_pid()?, peer, data)
     })())
@@ -2812,7 +2826,7 @@ unsafe extern "C" fn ipc_receive(info: *mut crate::native_ipc::MessageInfo, data
     }
     unsafe { info.write(crate::native_ipc::MessageInfo::default()) };
     let data = if capacity == 0 { &mut [] } else { unsafe { core::slice::from_raw_parts_mut(data, capacity as usize) } };
-    ipc_status((|| {
+    ipc_status(&format!("native::ipc_receive capacity={capacity}"), (|| {
         let message = crate::native_ipc::receive(ipc_pid()?, sys::zeit_ns(), data)?;
         unsafe { info.write(message) };
         Ok(())
@@ -2820,19 +2834,19 @@ unsafe extern "C" fn ipc_receive(info: *mut crate::native_ipc::MessageInfo, data
 }
 
 extern "C" fn ipc_cancel(id: u32) -> i32 {
-    ipc_status(ipc_pid().and_then(|pid| crate::native_ipc::cancel(pid, id)))
+    ipc_status(&format!("native::ipc_cancel request={id}"), ipc_pid().and_then(|pid| crate::native_ipc::cancel(pid, id)))
 }
 
 extern "C" fn ipc_watch(peer: u32) -> i32 {
-    ipc_status(ipc_pid().and_then(|pid| crate::native_ipc::watch(pid, peer)))
+    ipc_status(&format!("native::ipc_watch peer={peer}"), ipc_pid().and_then(|pid| crate::native_ipc::watch(pid, peer)))
 }
 
 extern "C" fn ipc_unwatch(peer: u32) -> i32 {
-    ipc_status(ipc_pid().and_then(|pid| crate::native_ipc::unwatch(pid, peer)))
+    ipc_status(&format!("native::ipc_unwatch peer={peer}"), ipc_pid().and_then(|pid| crate::native_ipc::unwatch(pid, peer)))
 }
 
 extern "C" fn ipc_enable_event_wake() -> i32 {
-    ipc_status(ipc_pid().and_then(crate::native_ipc::enable_event_wake))
+    ipc_status("native::ipc_enable_event_wake", ipc_pid().and_then(crate::native_ipc::enable_event_wake))
 }
 
 extern "C" fn ipc_wait_ready(timeout_ms: u32) -> i32 {
@@ -2910,7 +2924,10 @@ unsafe extern "C" fn get_interface(id: u32, version: u32, output: *mut *const c_
         (CAP_HTTPS_LISTENER, 3) if crate::native_https::streaming_available() =>
             core::ptr::from_ref(&RESPONSE_STREAMING_HTTPS_LISTENER).cast(),
         _ => {
-            sys::debug_text(&format!("Native app: unsupported capability {id} version {version}"));
+            sys::debug_text(&error_message(
+                &format!("capability discovery id={id} version={version} failed"),
+                UNSUPPORTED,
+            ));
             return UNSUPPORTED;
         }
     };
@@ -2962,16 +2979,16 @@ mod tests {
     }
 
     #[test]
-    fn native_error_messages_explain_failures_without_codes() {
+    fn native_error_messages_explain_failures_with_codes() {
         for (operation, code, expected) in [
             ("SD media operation failed", -44,
-                "Native app: SD media operation failed: media exceeds the supported file size or folder entry limit"),
-            ("font glyph failed", -5, "Native app: font glyph failed: requested resource not found"),
-            ("device write failed", -34, "Native app: device write failed: operation not supported"),
-            ("storage claim failed", -30, "Native app: storage claim failed: not enough memory"),
+                "Native app: SD media operation failed: media exceeds the supported file size or folder entry limit (-44)"),
+            ("font glyph failed", -5, "Native app: font glyph failed: requested resource not found (-5)"),
+            ("device write failed", -34, "Native app: device write failed: operation not supported (-34)"),
+            ("storage claim failed", -30, "Native app: storage claim failed: not enough memory (-30)"),
             ("settings write failed", -41,
-                "Native app: settings write failed: data saved, but temporary-file cleanup failed"),
-            ("IPC operation failed", -999, "Native app: IPC operation failed: unrecognized native error"),
+                "Native app: settings write failed: data saved, but temporary-file cleanup failed (-41)"),
+            ("IPC operation failed", -999, "Native app: IPC operation failed: unrecognized native error (-999)"),
         ] {
             assert_eq!(super::error_message(operation, code), expected);
         }

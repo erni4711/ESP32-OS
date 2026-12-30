@@ -78,6 +78,33 @@ impl Error {
     pub const RECOVERY_FAILED: Self = Self(-42);
     pub const CANCELLED: Self = Self(-43);
     pub const MEDIA_TOO_LARGE: Self = Self(-44);
+
+    pub const fn description(self) -> &'static str {
+        match self.0 {
+            -5 => "requested resource not found",
+            -6 => "end of file reached",
+            -8 => "storage is full",
+            -9 => "input/output error",
+            -10 => "access denied",
+            -11 => "storage device unavailable",
+            -12 | -30 => "not enough memory",
+            -31 => "process start failed",
+            -32 => "too many processes",
+            -33 => "invalid argument or request",
+            -2 | -34 => "operation not supported",
+            -35 => "resource is busy",
+            -36 => "service or handle unavailable",
+            -37 => "buffer is too small",
+            -38 => "operation timed out",
+            -39 => "service exited or disconnected",
+            -40 => "no message available",
+            -41 => "data saved, but temporary-file cleanup failed",
+            -42 => "storage recovery failed",
+            -43 => "operation cancelled",
+            -44 => "media exceeds the supported size or entry limit",
+            _ => "unrecognized native error",
+        }
+    }
 }
 
 pub type Result<T> = core::result::Result<T, Error>;
@@ -1177,6 +1204,8 @@ pub enum DeviceProperty {
     HatiAutostart = 14,
     HatiAdminAutostart = 15,
     HatiAdminPin = 16,
+    PoolFreeKib = 17,
+    PoolTotalKib = 18,
 }
 
 pub struct Device<'a> {
