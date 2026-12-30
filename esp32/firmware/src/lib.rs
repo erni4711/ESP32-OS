@@ -33,6 +33,7 @@ pub mod ota_push;
 pub mod lora;
 pub mod serial;
 pub mod screenshot_http;
+mod hardware_jpeg;
 pub mod pipeline;
 pub mod ppa_mess;
 pub mod sht3x;

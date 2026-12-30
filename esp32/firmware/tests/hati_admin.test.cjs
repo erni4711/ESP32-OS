@@ -505,7 +505,8 @@ async function adminPage(pinRequired, fixtures = {}) {
       if (!authorized) return { ok: false, status: 401, text: async () => '{"error":"Incorrect admin PIN"}' };
       if (url === "/admin/screenshot" && fixtures.screenshot)
         return { ok: true, status: fixtures.screenshot === "unsupported" ? 204 : 200,
-          headers: new Headers({ "Content-Type": fixtures.screenshot === "unsupported" ? "text/plain" : "image/png" }),
+          headers: new Headers({ "Content-Type": fixtures.screenshot === "unsupported" ? "text/plain"
+            : fixtures.screenshot === "jpeg" ? "image/jpeg" : "image/png" }),
           blob: async () => ({}) };
       if (url === "/admin/gallery/browse" && fixtures.gallery) {
         const result = await fixtures.gallery(JSON.parse(options.body));
@@ -1829,8 +1830,9 @@ test("admin opens without a PIN and adds the anti-CSRF header on writes", async 
   assert.equal(write.options.headers.get("X-HATi-Admin"), "1");
 });
 
-test("screenshot button requests a PNG using the in-memory Admin PIN", async () => {
-  const { elements, requests } = await adminPage(true, { screenshot: true });
+test("screenshot button accepts PNG or hardware JPEG using the in-memory Admin PIN", async () => {
+  for (const screenshot of [true, "jpeg"]) {
+  const { elements, requests } = await adminPage(true, { screenshot });
   if (!elements.has("token")) elements.set("token", { value: "" });
   elements.get("token").value = "0123";
   await elements.get("login-form").events.submit({ preventDefault() {} });
@@ -1839,6 +1841,7 @@ test("screenshot button requests a PNG using the in-memory Admin PIN", async () 
   assert.equal(new Headers(request.options.headers).get("Authorization"), "Bearer 0123");
   assert.equal(elements.get("screenshot-preview").src, "blob:test-screenshot");
   assert.equal(elements.get("screenshot-preview").hidden, false);
+  }
 });
 
 test("screenshot reports firmware mismatch and returns to login when the PIN changes", async () => {

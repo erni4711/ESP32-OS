@@ -73,6 +73,14 @@ fn copy_benchmark(request: Request<&mut EspHttpConnection<'_>>) -> Result<(), St
 }
 
 pub(crate) fn screenshot(request: Request<&mut EspHttpConnection<'_>>) -> Result<(), String> {
+    let fallback = match crate::hardware_jpeg::scanout(65) {
+        Ok(Some(image)) => return image_response(request, image.bytes()),
+        Ok(None) => "direct-scanout-unavailable".to_string(),
+        Err(error) => {
+            log::warn!("Screenshot HTTP: hardware JPEG unavailable: {error}");
+            format!("hardware-jpeg-failed:{error}")
+        }
+    };
     let image = match desktop::bildschirmfoto::netz_aufnahme() {
         Ok(image) => image,
         Err(error) => return unavailable(request, &error),
@@ -86,6 +94,30 @@ pub(crate) fn screenshot(request: Request<&mut EspHttpConnection<'_>>) -> Result
     let configured = unsafe { esp_idf_svc::sys::esp_pthread_set_cfg(&config) };
     if configured != 0 {
         return unavailable(request, &format!("encoder thread configuration failed: {configured}"));
+    }
+
+    fn image_response(request: Request<&mut EspHttpConnection<'_>>, image: &[u8]) -> Result<(), String> {
+        let mut response = request
+            .into_response(
+                200,
+                Some("OK"),
+                &[
+                    ("Content-Type", "image/jpeg"),
+                    ("Cache-Control", "no-store"),
+                    ("X-Content-Type-Options", "nosniff"),
+                    ("X-ESP32OS-JPEG", "hardware"),
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        let mut remaining = image;
+        while !remaining.is_empty() {
+            let written = response.write(remaining).map_err(|error| error.to_string())?;
+            if written == 0 {
+                return Err("Screenshot HTTP: zero-byte JPEG write".into());
+            }
+            remaining = &remaining[written..];
+        }
+        Ok(())
     }
     let worker =
         std::thread::Builder::new().name("screenshot_png".into()).stack_size(config.stack_size).spawn(move || {
@@ -107,7 +139,12 @@ pub(crate) fn screenshot(request: Request<&mut EspHttpConnection<'_>>) -> Result
             .into_response(
                 200,
                 Some("OK"),
-                &[("Content-Type", "image/png"), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")],
+                &[
+                    ("Content-Type", "image/png"),
+                    ("Cache-Control", "no-store"),
+                    ("X-Content-Type-Options", "nosniff"),
+                    ("X-ESP32OS-JPEG", &fallback),
+                ],
             )
             .map_err(|error| error.to_string())?;
         for data in &receiver {

@@ -64,6 +64,19 @@
       ctx.putImageData(image, x, y);
     }
   }
+  async function drawFrame(response) {
+    const type = response.headers?.get?.("Content-Type")?.toLowerCase() || "";
+    if (type.startsWith("image/jpeg")) {
+      const blob = await response.blob();
+      const bitmap = await createImageBitmap(blob, { imageOrientation: "from-image" });
+      try { ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height); }
+      finally { bitmap.close?.(); }
+      return 1;
+    }
+    const buffer = await response.arrayBuffer();
+    draw(buffer);
+    return buffer.byteLength;
+  }
   async function loop() {
     while (running) {
       const messages = pending.splice(0, 64);
@@ -76,10 +89,9 @@
           await new Promise(resolve => setTimeout(resolve, 300));
           response = await request("/admin/remote/step", body);
         }
-        const buffer = await response.arrayBuffer();
-        draw(buffer);
+        const bytes = await drawFrame(response);
         sequence++;
-        if (buffer.byteLength === 1 && pending.length === 0) await new Promise(resolve => setTimeout(resolve, 40));
+        if (bytes === 1 && pending.length === 0) await new Promise(resolve => setTimeout(resolve, 40));
       } catch (error) {
         running = false; down = false; canvas.hidden = true; $("keyboard").hidden = true;
         status(error.message); $("reconnect").hidden = false;

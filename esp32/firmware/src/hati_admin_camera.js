@@ -88,7 +88,9 @@ function hatiScreenshot(byId, getToken, message, logout) {
       });
       if (response.status === 401) logout();
       if (!response.ok) throw new Error(`Screenshot request failed (${response.status})`);
-      if (response.status !== 200 || !response.headers.get("Content-Type")?.toLowerCase().startsWith("image/png"))
+      const type = response.headers.get("Content-Type")?.toLowerCase();
+      if (response.status !== 200 || !type?.startsWith("image/") ||
+          !["image/png", "image/jpeg"].some(value => type.startsWith(value)))
         throw new Error("Screenshot requires updated firmware.");
       const image = await response.blob();
       const next = URL.createObjectURL(image);

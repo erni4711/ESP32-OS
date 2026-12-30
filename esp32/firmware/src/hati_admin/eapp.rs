@@ -373,6 +373,18 @@ fn handle_remote(
     remote: &Mutex<desktop::fern_admin::AdminRemote>,
 ) -> Result<(), String> {
     use desktop::fern_admin::Error;
+    let step = request.uri() == "/admin/remote/step";
+    let jpeg = if step {
+        match crate::hardware_jpeg::scanout(55) {
+            Ok(image) => image,
+            Err(error) => {
+                log::warn!("Admin remote hardware JPEG unavailable: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut remote = remote.lock().expect("Admin remote lock");
     let result = match request.uri() {
         "/admin/remote/start" if body.is_empty() => {
@@ -390,6 +402,12 @@ fn handle_remote(
     };
     drop(remote);
     match result {
+        Ok((content_type, data)) if step => {
+            match jpeg {
+                Some(image) => super::respond(request, 200, "image/jpeg", image.bytes()),
+                None => super::respond(request, 200, content_type, &data),
+            }
+        }
         Ok((content_type, data)) => super::respond(request, 200, content_type, &data),
         Err(Error::Invalid) => super::respond(request, 400, "text/plain", b"Invalid remote request"),
         Err(Error::Ended | Error::OutOfOrder) => super::respond(request, 409, "text/plain", b"Remote session ended or was replaced"),

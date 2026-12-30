@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include "driver/jpeg_decode.h"
+#include "driver/jpeg_encode.h"
 #include "hal/efuse_hal.h"
 #include "esp_private/esp_cache_private.h"
 #include "esp_heap_caps.h"
@@ -132,4 +133,57 @@ int esp32os_jpeg_dekodieren(const uint8_t *daten, uint32_t laenge, bool dicht, v
 int esp32os_jpeg_dekodieren_rgb565(const uint8_t *daten, uint32_t laenge, void *ziel,
                                  void (*fertig)(void *, const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t)) {
     return dekodieren(daten, laenge, false, true, ziel, fertig);
+}
+
+void esp32os_jpeg_ausgabe_frei(void *p) {
+    if (p) heap_caps_free(p);
+}
+
+int esp32os_jpeg_kodieren_rgb565(const uint8_t *pixel, uint32_t breite, uint32_t hoehe,
+                                 uint8_t qualitaet, uint8_t **ausgabe, uint32_t *laenge) {
+    if (!pixel || !ausgabe || !laenge || breite == 0 || hoehe == 0 ||
+        qualitaet == 0 || qualitaet > 100) return ESP_ERR_INVALID_ARG;
+    *ausgabe = NULL;
+    *laenge = 0;
+    if (__atomic_load_n(&sperre, __ATOMIC_ACQUIRE) == NULL) {
+        SemaphoreHandle_t s = xSemaphoreCreateMutex();
+        if (s == NULL) return ESP_ERR_NO_MEM;
+        SemaphoreHandle_t leer = NULL;
+        if (!__atomic_compare_exchange_n(&sperre, &leer, s, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            vSemaphoreDelete(s);
+        }
+    }
+    xSemaphoreTake(sperre, portMAX_DELAY);
+    uint8_t *ziel = NULL;
+    jpeg_encoder_handle_t encoder = NULL;
+    int r = ESP_OK;
+    const size_t eingabe = (size_t)breite * hoehe * 2;
+    if (eingabe / 2 != (size_t)breite * hoehe) { r = ESP_ERR_INVALID_ARG; goto ende; }
+    jpeg_encode_memory_alloc_cfg_t speicher = {.buffer_direction = JPEG_ENC_ALLOC_OUTPUT_BUFFER};
+    size_t kapazitaet = 0;
+    size_t ausgabe_groesse = eingabe > 1024 * 1024 ? 1024 * 1024 : eingabe;
+    ziel = jpeg_alloc_encoder_mem(ausgabe_groesse, &speicher, &kapazitaet);
+    if (!ziel) { r = ESP_ERR_NO_MEM; goto ende; }
+    jpeg_encode_engine_cfg_t motor = {.intr_priority = 0, .timeout_ms = 2000};
+    r = jpeg_new_encoder_engine(&motor, &encoder);
+    if (r != ESP_OK) { r += 1000; goto ende; }
+    jpeg_encode_cfg_t cfg = {
+        .height = hoehe,
+        .width = breite,
+        .src_type = JPEG_ENCODE_IN_FORMAT_RGB565,
+        .sub_sample = JPEG_DOWN_SAMPLING_YUV420,
+        .image_quality = qualitaet,
+        .pixel_reverse = false,
+    };
+    uint32_t kodiert = 0;
+    r = jpeg_encoder_process(encoder, &cfg, pixel, eingabe, ziel, kapazitaet, &kodiert);
+    if (r != ESP_OK) { r += 2000; goto ende; }
+    *ausgabe = ziel;
+    *laenge = kodiert;
+    ziel = NULL;
+ende:
+    if (encoder) jpeg_del_encoder_engine(encoder);
+    if (ziel) heap_caps_free(ziel);
+    xSemaphoreGive(sperre);
+    return r;
 }

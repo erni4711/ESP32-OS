@@ -145,9 +145,12 @@ memory budgets; actual program-pool reservation depends on available contiguous
 PSRAM and the retained system reserves.
 
 The opt-in `LVGL_NATIVE_DIRECT=1` mode retains the normal 640 x 400 LCD-X
-desktop at 2x scaling while LVGL owns a 1280 x 800 scanout. HTTP screenshots
-use device-pixel dimensions for capture, PNG output, and memory checks in
-both native scanout and the scaled desktop, including compact low-memory capture.
+desktop at 2x scaling while LVGL owns a 1280 x 800 scanout. HTTP screenshots and
+Admin remote frames use the ESP32-P4 JPEG encoder directly on the pinned
+confirmed RGB565 scanout buffer when available. The JPEG carries EXIF
+orientation, so browser display remains 1280 x 800. The existing PNG/strip
+capture and RGB565 delta remote remain bounded fallbacks when direct scanout or
+the hardware encoder is unavailable.
 
 Native bitmap fonts use the kernel's shared font cache, bounded to 2 MiB.
 Roboto Mono, mapped Material Symbols, and optional native-size Inter files are

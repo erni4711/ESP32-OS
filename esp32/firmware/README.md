@@ -3,7 +3,11 @@
 ESP-IDF firmware for the boards below: display (MIPI-DSI, tiles through the 2D-DMA), touch, audio, Wi-Fi through the ESP32-C6 (`esp_hosted`), microSD, flash file systems, OTA slots and the hardware JPEG decoder. It hosts the ESP32-OS kernel (`../kern`) and desktop (`../desktop`); Doom and Quake are built as separate images (`doomapp`, `quakeapp`). This is its own Cargo workspace with a pinned toolchain (`rust-toolchain.toml`).
 
 With HATi Admin running, **Capture screenshot** in `https://<device-ip>/admin`
-requests `https://<device-ip>/admin/screenshot` as a PNG. If an Admin PIN is
+requests `https://<device-ip>/admin/screenshot`. In native LVGL scanout mode
+the ESP32-P4 JPEG encoder reads the pinned, confirmed RGB565 scanout buffer
+directly; it returns JPEG with EXIF orientation and no full-screen copy. If the
+hardware encoder or direct-scanout lease is unavailable, capture falls back to
+the bounded PNG path. If an Admin PIN is
 configured, the request uses the PIN held in the Admin page's memory. Direct
 navigation does not supply that PIN; use the button after signing in. The
 Admin landing page, static assets and status endpoint remain public so that
@@ -24,8 +28,11 @@ The remote login page is public, but screen data and input require Admin
 authorization. A newly connected controller replaces either the previous
 Admin remote or the separate HTTP remote-control app; physical touch and the
 desktop lock screen retain their existing priority. Disconnecting or timing
-out releases any held touch. This requires matching updated firmware and Admin
-EApp; the existing HTTP remote remains available separately.
+out releases any held touch. In native LVGL scanout mode, frames are encoded
+as direct-buffer hardware JPEG before queued input is injected. Unsupported or
+busy sessions transparently use the existing bounded RGB565 delta transport.
+This requires matching updated firmware and Admin EApp; the existing HTTP
+remote remains available separately.
 
 ### LCD-X framebuffer copy measurement
 
