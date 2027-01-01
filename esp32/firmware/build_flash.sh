@@ -13,16 +13,17 @@
 # release/guition/v<version>/. Waveshare releases: release_paket.ps1.
 #
 # Boards: guition (JC4880P443C_I_W), waveshare (ESP32-P4-WIFI6-Touch-LCD-5,
-# chip revision v1.x). Each board builds into its own target/<board>.
+# chip revision v1.x), waveshare-43 (ESP32-P4-WIFI6-Touch-LCD-4.3, v3.x).
+# Each board builds into its own target/<board>.
 #
 # Needs: rustup, `cargo install ldproxy espflash --locked`, LLVM (libclang),
 # Python 3 with Pillow, perl.
 set -euo pipefail
 
-port="" board="" release=""
+port="" board="" release="" revision=""
 while [ $# -gt 0 ]; do
     case "$1" in
-        --board) board="${2:?--board needs guition or waveshare}"; shift 2 ;;
+        --board) board="${2:?--board needs guition, waveshare or waveshare-43}"; shift 2 ;;
         --release) release="${2:?--release needs a version}"; shift 2 ;;
         --port) port="${2:?--port needs a device}"; shift 2 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -38,11 +39,16 @@ case "$board" in
         flash=16mb table=partitions_guition.csv doom_at=0xBC0000 quake_at=0xD80000 mass=5
         defaults="sdkconfig.defaults;sdkconfig.defaults.rev1_3;sdkconfig.defaults.guition"
         board_feature=guition ;;
+    waveshare-43)
+        flash=32mb table=partitions.csv doom_at=0xC00000 quake_at=0xE00000 mass=5
+        revision="3.0"
+        defaults="sdkconfig.defaults;sdkconfig.defaults.rev3_x;sdkconfig.defaults.waveshare-43"
+        board_feature=waveshare-43 ;;
     waveshare)
         flash=32mb table=partitions.csv doom_at=0xC00000 quake_at=0xE00000 mass=8
         defaults="sdkconfig.defaults;sdkconfig.defaults.rev1_3"
         board_feature="" ;;
-    *) echo "--board guition or --board waveshare is required" >&2; exit 2 ;;
+    *) echo "--board guition, waveshare or waveshare-43 is required" >&2; exit 2 ;;
 esac
 
 cd "$(dirname "$0")"
@@ -89,7 +95,7 @@ for program in esp32os:"" doomapp:doom quakeapp:quake; do
     CARGO_TARGET_DIR="$target" cargo build --release --bin pudding-p4 ${remap[@]+"${remap[@]}"} ${features:+--features "$features"}
     cp "$target/riscv32imafc-esp-espidf/release/pudding-p4" "$target/abbilder/$name.elf"
     # with the partition table espflash refuses an image that does not fit
-    espflash save-image --chip esp32p4 --flash-freq 80mhz --flash-size "$flash" \
+    espflash save-image --chip esp32p4 --flash-freq 80mhz --flash-size "$flash" ${revision:+--min-chip-rev "$revision"} \
         --partition-table "$table" --target-app-partition "$slot" "$target/abbilder/$name.elf" "$target/abbilder/$name.bin"
 done
 
@@ -100,7 +106,7 @@ if [ -n "$release" ]; then
 fi
 [ -n "$port" ] || exit 0
 # Erasing otadata makes the board start in esp32os_a.
-espflash flash --port "$port" --baud 921600 --flash-freq 80mhz --flash-size "$flash" --bootloader "$boot" \
+espflash flash --port "$port" --baud 921600 --flash-freq 80mhz --flash-size "$flash" ${revision:+--min-chip-rev "$revision"} --bootloader "$boot" \
     --partition-table "$table" --target-app-partition esp32os_a --erase-parts otadata \
     --non-interactive "$target/abbilder/esp32os.elf"
 espflash write-bin --port "$port" --baud 921600 --non-interactive "$doom_at" "$target/abbilder/doomapp.bin"

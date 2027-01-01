@@ -167,7 +167,7 @@ fn abbild_kennung() -> [u8; 8] {
 /// Z98: Glättet die Ausgabe schräge Kanten? Nur beim Verdoppeln (Waveshare),
 /// und nicht die Pixelschrift des Stils „KolibriOS“.
 fn glaettet() -> bool {
-    cfg!(not(feature = "guition")) && !kern::thema::oldschool()
+    cfg!(not(any(feature = "guition", feature = "waveshare-43"))) && !kern::thema::oldschool()
 }
 /// Bis zu dieser Fläche (ein Fünftel des Bilds) sofort, sonst erst, wenn sich
 /// so lange nichts mehr bewegt hat.
@@ -211,6 +211,9 @@ fn main() {
     }
     kern::zufall::saeen(rauschen);
     hw::log_einrichten();
+    // Active-low microSD supply switch. Allow settling before mounting slot 0.
+    #[cfg(feature = "waveshare-43")]
+    hw::output(45, false).expect("SD power");
     // Neustarts als System-Reset (SD-Host, Extremtest 6.12.) – als erster
     // Shutdown-Handler eingetragen, läuft er als letzter
     hw::neustart_als_system_reset();
@@ -384,7 +387,10 @@ fn main() {
         && !dateitest;
     // Q2.2: Panel beim Einschalten in der Farbe des Startbilds (Waveshare),
     // beim Guition schwarz wie die Ränder um das skalierte Bild
-    const _: () = assert!(cfg!(any(feature = "guition", feature = "waveshare-lcd-x")) || pudding_fw::board::BOOT_COLOR == desktop::shell::START_GRUND);
+    const _: () = assert!(
+        cfg!(any(feature = "guition", feature = "waveshare-43", feature = "waveshare-lcd-x"))
+            || pudding_fw::board::BOOT_COLOR == desktop::shell::START_GRUND
+    );
     // Das Panel wartet beim Start fast nur (am Waveshare 0,3 s): nebenher,
     // solange Laufwerke und Einstellungen laden. Auf Kern 0 wie dieser Faden:
     // Dort bleiben auch die Interrupts der Anzeige. (Der Hersteller-Code des

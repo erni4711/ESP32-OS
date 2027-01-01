@@ -40,6 +40,7 @@ The original copyright notices in the individual files are kept unchanged.
 | **TLSF 3.1** (LVGL built-in memory allocator) | `esp32/apps/third_party/lvgl/src/stdlib/builtin/` | Matthew Conte | BSD (`LICENSE_TLSF.txt`) |
 | **mpaland/printf** (LVGL built-in formatting implementation) | `esp32/apps/third_party/lvgl/src/stdlib/builtin/` | Marco Paland | MIT (`LICENSE_SPRINTF.txt`) |
 | **Montserrat Medium and Font Awesome 5 glyphs** (embedded in LVGL's Montserrat 14 font) | `esp32/apps/third_party/lvgl/src/font/lv_font_montserrat_14.c` | The Montserrat Project Authors; Fonticons, Inc. | SIL OFL 1.1 (`scripts/built_in_font/font_license/Montserrat/OFL.txt`, `.../FontAwesome5/LICENSE.txt`) |
+| **waveshare/waveshare_boards 0.3.9** (4.3-inch board timings and ST7701 register sequence adapted to Rust) | `esp32/firmware/src/board/waveshare_43.rs` | Waveshare | Apache-2.0 (`LICENSES/Apache-2.0.txt`) |
 
 KolibriOS: https://kolibrios.org, source https://git.kolibrios.org/KolibriOS/kolibrios.
 The ESP32-OS kernel (`esp32/kern`) re-implements the KolibriOS system

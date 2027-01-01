@@ -60,6 +60,7 @@ log = "0.4"
 # Programm mit dem jeweiligen C-Spiel. So belegt kein Spiel den internen
 # RAM eines anderen.
 [features]
+waveshare-43 = ["desktop/waveshare-43"]
 default = []
 native-global-heap = ["kern/native-global-heap"]
 hati-memory-stats = ["kern/hati-memory-stats"]

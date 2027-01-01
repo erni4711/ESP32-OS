@@ -53,7 +53,10 @@ pub mod update;
 pub mod werkszustand;
 pub mod wlan;
 
-#[cfg(all(feature = "guition", feature = "waveshare-lcd-x"))]
+#[cfg(any(
+    all(feature = "guition", feature = "waveshare-lcd-x"),
+    all(feature = "waveshare-43", any(feature = "guition", feature = "waveshare-lcd-x")),
+))]
 compile_error!("Select only one board feature");
 #[cfg(all(feature = "waveshare-lcd-x", not(esp_idf_bsp_lcd_type_800_1280_10_1_inch)))]
 compile_error!("--features waveshare-lcd-x needs sdkconfig.defaults.lcd-x and the LCD-X components");

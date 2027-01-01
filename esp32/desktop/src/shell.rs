@@ -2968,8 +2968,10 @@ pub fn absturztext(programm: &str, grund: &str) -> String {
 
 // ------------------------------------------------------------ info
 
-#[cfg(not(any(feature = "guition", feature = "waveshare-lcd-x")))]
+#[cfg(not(any(feature = "guition", feature = "waveshare-43", feature = "waveshare-lcd-x")))]
 const BOARD_NAME: &str = "Waveshare ESP32-P4-WIFI6-Touch-LCD-5";
+#[cfg(feature = "waveshare-43")]
+const BOARD_NAME: &str = "Waveshare ESP32-P4-WIFI6-Touch-LCD-4.3";
 #[cfg(feature = "guition")]
 const BOARD_NAME: &str = "Guition JC4880P443C_I_W";
 #[cfg(all(feature = "waveshare-lcd-x", not(feature = "guition")))]

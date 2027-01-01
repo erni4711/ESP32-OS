@@ -1,5 +1,5 @@
 //! GT911 touch through the ESP-IDF driver `espressif/esp_lcd_touch_gt911`
-//! (address 0x5D, else 0x14; reset not used; panel coordinates without
+//! (address 0x5D, else 0x14; reset on Waveshare 4.3 only; panel coordinates without
 //! swapping or mirroring).
 //!
 //! [`TouchReader`] fragt den Controller in einem eigenen Thread ab – alle
@@ -79,7 +79,7 @@ impl Touch {
         let mut cfg: sys::esp_lcd_touch_config_t = zeroed();
         cfg.x_max = LCD_W as u16;
         cfg.y_max = LCD_H as u16;
-        cfg.rst_gpio_num = sys::gpio_num_t_GPIO_NUM_NC;
+        cfg.rst_gpio_num = if cfg!(feature = "waveshare-43") { 23 } else { sys::gpio_num_t_GPIO_NUM_NC };
         // Pegel wie im BSP (`levels = { .reset = 0, .interrupt = 0 }`, also
         // die Nullwerte von `zeroed`).
         cfg.int_gpio_num = sys::gpio_num_t_GPIO_NUM_NC;

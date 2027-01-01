@@ -18,6 +18,7 @@ miniz_oxide = { version = "0.9", default-features = false, features = ["with-all
 cc = "1"
 
 [features]
+waveshare-43 = []
 # Guition JC4880P443C_I_W (board name in the About dialog)
 guition = []
 # Waveshare ESP32-P4-WIFI6-Touch-LCD-10.1 (board name in the About dialog)

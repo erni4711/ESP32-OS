@@ -571,6 +571,8 @@ impl Display {
         ch.channel = sys::ledc_channel_t_LEDC_CHANNEL_1;
         ch.timer_sel = sys::ledc_timer_t_LEDC_TIMER_1;
         ch.duty = 0;
+        #[cfg(feature = "waveshare-43")]
+        ch.flags.set_output_invert(1);
         // SAFETY: gültige Konfigurationen.
         unsafe {
             esp!(sys::ledc_timer_config(&timer))?;

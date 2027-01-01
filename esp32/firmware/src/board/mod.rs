@@ -2,15 +2,21 @@
 //! differences in one module per board:
 //!
 //! * `waveshare` (default): Waveshare ESP32-P4-WIFI6-Touch-LCD-5
+//! * with `waveshare-43`: Waveshare ESP32-P4-WIFI6-Touch-LCD-4.3, rev3.x
 //! * with the Cargo feature `guition`: Guition JC4880P443C_I_W
 //! * with `waveshare-lcd-x`: Waveshare ESP32-P4-WIFI6-Touch-LCD-10.1
 //!
 //! Optional buttons describe the Waveshare board's 40-pin header and are off.
 
-#[cfg(not(any(feature = "guition", feature = "waveshare-lcd-x")))]
+#[cfg(not(any(feature = "guition", feature = "waveshare-43", feature = "waveshare-lcd-x")))]
 mod waveshare;
-#[cfg(not(any(feature = "guition", feature = "waveshare-lcd-x")))]
+#[cfg(not(any(feature = "guition", feature = "waveshare-43", feature = "waveshare-lcd-x")))]
 pub use waveshare::*;
+
+#[cfg(feature = "waveshare-43")]
+mod waveshare_43;
+#[cfg(feature = "waveshare-43")]
+pub use waveshare_43::*;
 
 #[cfg(feature = "guition")]
 mod guition;

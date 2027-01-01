@@ -1144,7 +1144,7 @@ impl Spiel for Desktop {
         let mut g = pudding_core::present::Geaendert::nichts();
         // Z98: Das geglättete Verdoppeln (Waveshare) zieht den Rand mit: ein
         // geänderter Punkt wirkt auf seine Nachbarn
-        let rand = i32::from(!cfg!(feature = "guition"));
+        let rand = i32::from(!cfg!(any(feature = "guition", feature = "waveshare-43")));
         self.schirm.letzte_bereiche.iter().for_each(|r| g.dazu(r.x0 - rand, r.y0 - rand, r.x1 + rand, r.y1 + rand));
         Some(g)
     }
