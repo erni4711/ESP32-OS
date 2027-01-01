@@ -10,6 +10,7 @@
 #include "driver/jpeg_decode.h"
 #include "driver/jpeg_encode.h"
 #include "hal/efuse_hal.h"
+#include "esp_cache.h"
 #include "esp_private/esp_cache_private.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
@@ -164,6 +165,9 @@ int esp32os_jpeg_kodieren_rgb565(const uint8_t *pixel, uint32_t breite, uint32_t
     size_t ausgabe_groesse = eingabe > 1024 * 1024 ? 1024 * 1024 : eingabe;
     ziel = jpeg_alloc_encoder_mem(ausgabe_groesse, &speicher, &kapazitaet);
     if (!ziel) { r = ESP_ERR_NO_MEM; goto ende; }
+    // calloc hinterlässt ggf. schmutzige Cache-Zeilen, die DMA-Ausgabe überschreiben können.
+    r = esp_cache_msync(ziel, kapazitaet, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_INVALIDATE);
+    if (r != ESP_OK) goto ende;
     jpeg_encode_engine_cfg_t motor = {.intr_priority = 0, .timeout_ms = 2000};
     r = jpeg_new_encoder_engine(&motor, &encoder);
     if (r != ESP_OK) { r += 1000; goto ende; }
