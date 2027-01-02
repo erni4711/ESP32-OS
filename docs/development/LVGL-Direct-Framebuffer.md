@@ -7,12 +7,14 @@ Let `lvgl-service.eapp` render into an exclusively leased physical LCD
 backbuffer, then submit that same buffer for scanout. Remove the intermediate
 LVGL strip-to-window copy and OS window composition for the fullscreen service.
 
-The opt-in FULL-mode implementation is available for ESP32-OS on LCD-X.
+The opt-in physical framebuffer implementation is available for ESP32-OS on LCD-X.
 Host tests cover physical framebuffer rendering in both landscape orientations,
 ownership, and metadata-only windows. Revision 1.3 flag-off/on firmware and
 revision 3.x flag-on firmware build successfully. Hardware acceptance of the
 deployed FULL-mode implementation is user-confirmed. Matched performance
-measurements remain required for performance claims and incremental rendering.
+measurements remain required for general performance claims. The current
+service uses incremental rendering with exactly two framebuffers, with FULL
+mode as the fallback; score-entry responsiveness was confirmed on device `.73`.
 The user separately approved retiring the legacy display experiments.
 The separate MyESPhome implementation is unchanged.
 

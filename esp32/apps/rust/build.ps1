@@ -39,7 +39,8 @@ try {
     $packer = Join-Path $PSScriptRoot '..\desktop_icon.py'
     $icon = Join-Path $PSScriptRoot '..\..\desktop\daten\hati-icon.png'
     foreach ($name in $apps) {
-        $image = Join-Path $targetDir "$name.eapp"
+        $imageName = if ($name -eq 'hatidart') { 'HATi-Dart' } else { $name }
+        $image = Join-Path $targetDir "$imageName.eapp"
         $inputImage = Join-Path $targetDir "riscv32imac-unknown-none-elf\release\$name"
         $temporary = "$image.new"
         $packageArgs = @($inputImage, '--output', $temporary)
@@ -53,11 +54,6 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "EApp packaging failed for $name" }
         Move-Item -LiteralPath $temporary -Destination $image -Force
         Write-Output "Rust app: $image"
-        if ($name -eq 'hatidart') {
-            $sharedImage = Join-Path $targetDir 'hatidart-lvgl.eapp'
-            Copy-Item -LiteralPath $image -Destination $sharedImage -Force
-            Write-Output "Shared LVGL Dart app: $sharedImage"
-        }
     }
     if ($Lvgl) {
         cargo build --manifest-path (Join-Path $PSScriptRoot 'lvgl-service\Cargo.toml') --release --bin lvgl-service --target riscv32imac-unknown-none-elf --target-dir $targetDir

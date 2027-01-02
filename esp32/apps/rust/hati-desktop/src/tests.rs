@@ -1432,6 +1432,40 @@ mod lvgl_settings {
     }
 
     #[test]
+    fn settings_brightness_label_does_not_overlap_status_lines() {
+        let _guard = DRAW_TEST.lock().unwrap();
+        *DRAW.lock().unwrap() = DrawState::default();
+        *DEVICE_STATE.lock().unwrap() = DeviceState { brightness: 8, timeout: 120, ..DeviceState::default() };
+        let mut api = live_api();
+        api.get_interface = interface;
+        let app = unsafe { App::from_raw(core::ptr::from_ref(&api.font.base)) }.unwrap();
+        let device = app.device().unwrap();
+        for size in [(1280, 800), (640, 360)] {
+            *STATE.lock().unwrap() = Some(State::default());
+            let mut transport = DocumentTransport::new(&app, 9, 1, 5_000, PendingEvents {
+                close: false, ui: VecDeque::new(), service_peer: 9, lvgl_peer: None, popup_scene: None,
+                live_changed: false, wake_enabled: false, previews: gallery_preview::Previews::new(0),
+                preview_changed: false, worker: None, camera_worker: None, gallery_notice: None,
+                worker_exited: None, selection: None, fullscreen: None,
+            }).unwrap();
+            let mut popup = settings::Popup::new(&app, Some(&device)).unwrap();
+            transport.draw_settings(&app, &mut popup, size, "Home Assistant live state connected", 200).unwrap();
+            let state = STATE.lock().unwrap();
+            let requests = &state.as_ref().unwrap().requests;
+            let labels: Vec<_> = requests.iter().filter_map(|bytes| match wire::decode_request(bytes).unwrap() {
+                wire::Request::SceneLabel { x, y, text, .. } => Some((x, y, text)),
+                _ => None,
+            }).collect();
+            let &(x, y, _) = labels.iter().find(|(_, _, text)| text.starts_with("Brightness:"))
+                .expect("brightness label");
+            let overlaps: Vec<_> = labels.iter().filter(|(other_x, other_y, text)|
+                *other_x == x && !text.starts_with("Brightness:") && (i32::from(*other_y) - i32::from(y)).abs() < 16
+            ).collect();
+            assert!(overlaps.is_empty(), "{size:?}: brightness overlaps {overlaps:?}; labels: {labels:?}");
+        }
+    }
+
+    #[test]
     fn wled_popup_renders_in_shared_scene() {
         let _guard = DRAW_TEST.lock().unwrap();
         *DRAW.lock().unwrap() = DrawState::default();
@@ -2193,6 +2227,9 @@ fn settings_controls_fit_the_standard_resolution() {
         }
         assert!(state.texts.iter().any(|text| text == "Return to OS"));
         assert!(state.texts.iter().any(|text| text == "Brightness: 80%"));
+        let (_, ip_y, _) = state.text_positions.iter().find(|(_, _, text)| text.starts_with("IP:")).unwrap();
+        let (_, brightness_y, _) = state.text_positions.iter().find(|(_, _, text)| text.starts_with("Brightness:")).unwrap();
+        assert!(brightness_y - ip_y >= 16, "IP and brightness overlap");
     }
     popup.action(&app, Some(&device), settings::BRIGHTNESS_DOWN).unwrap();
     popup.draw(&app, "offline", base).unwrap();
@@ -5906,7 +5943,14 @@ fn event_driven_live_stops_idle_status_polling_and_processes_a_wake() {
     assert_eq!(transport.idle_statuses.len(), 3);
     assert!(transport.idle_statuses.windows(2).all(|pair| pair[0] == pair[1]));
     assert!(transport.statuses > transport.idle_statuses[2]);
-    assert!(DRAW.lock().unwrap().texts.iter().any(|text| text == "24"));
+    let state = DRAW.lock().unwrap();
+    assert!(state.texts.iter().any(|text| text == "24"));
+    if option_env!("ESP32OS_TOUCH_EVENTS").is_some() {
+        assert!(state.logs.iter().any(|log| log.contains("stage=panel-update") && log.contains("changed=true")));
+        assert!(state.logs.iter().filter(|log| log.contains("stage=panel-update")).all(|log| !log.contains("sensor.room")));
+    } else {
+        assert!(state.logs.iter().all(|log| !log.contains("stage=panel-update")));
+    }
 }
 
 #[test]
@@ -6986,7 +7030,7 @@ mod dart_handoff {
         browse(&app, &mut transport, grid, true, |_| false).unwrap();
         let state = STATE.lock().unwrap();
         let state = state.as_ref().unwrap();
-        assert_eq!(state.launches, ["/sys/apps/hatidart-lvgl.eapp", "/sys/apps/hatidart-lvgl.eapp"]);
+        assert_eq!(state.launches, ["/sys/apps/HATi-Dart.eapp", "/sys/apps/HATi-Dart.eapp"]);
         assert_eq!(state.layers, [0, 1, 0, 1]);
         assert!(state.background_exchanges > 0);
         let drawn = DRAW.lock().unwrap();

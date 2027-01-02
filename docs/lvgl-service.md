@@ -156,7 +156,8 @@ The default strip renderer uses normal desktop composition. The separate legacy
 LCD-X native-resolution strip compositor and its dependent experiments have
 been removed; they are not required for either supported LVGL mode.
 
-### Physical FULL mode (opt-in)
+<a id="physical-full-mode-opt-in"></a>
+### Physical native mode (opt-in)
 
 Set `LVGL_NATIVE_DIRECT=1` when building both the firmware and service.
 This selects capability 22, version 1, instead of a window pixel buffer.
@@ -164,12 +165,18 @@ The service fails explicitly before exclusive entry when the capability or
 geometry is incompatible; it does not silently fall back to strips.
 
 The kernel leases one non-scanning, non-queued, unpinned RGB565 framebuffer
-to the service PID. LVGL renders a complete 1280 x 800 landscape frame directly
-into the physical 800 x 1280 storage. A local rotation-aware blend backend
+to the service PID. LVGL renders the 1280 x 800 landscape scene directly into
+the physical 800 x 1280 storage. With exactly two framebuffers, it redraws the
+current damage and the previous frame's damage into the retired buffer; a
+bounded damage journal marks the full screen for the next buffer on overflow. The
+initial damage is full-screen, and other framebuffer counts use FULL mode.
+It never writes the scanning buffer. A local rotation-aware blend backend
 handles both landscape orientations without a full-frame rotation destination.
 It reuses the pinned RGB565 software blending, including masks and
 RGB565/XRGB8888 images. The framebuffer count, 256 KiB LVGL pool, and
 512/64 KiB service heap/stack reservations are unchanged.
+Masked color fills use LVGL's RGB565 mixing directly on the rotated
+framebuffer, avoiding a separate blend-function call for every pixel.
 
 Every native flush is acknowledged. The last flush synchronously publishes
 CPU writes, submits the leased address, and waits for two subsequent display
@@ -191,15 +198,17 @@ waits for verified task termination. Ambiguous driver failures quarantine
 ownership and require restart rather than exposing partial pixels.
 
 Native logs include `cache_us`, `submit_us`, and `confirmed_us`. The service
+reports `draw_us=unmeasured` in native mode to avoid a clock read around every
+blend operation; `timer_us` still measures the complete LVGL pass. The service
 also saves its first 32 successful rendered-frame samples in
 `native-timings.csv` in its application data directory, writing after samples
 1, 8, 16, 24, and 32. Columns are timer time excluding flush callbacks,
 acquisition, cache writeback, submission, confirmation, and total render time,
 in microseconds. Diagnostic file I/O is outside the measured render interval.
-These startup samples are not input-to-visible latency or a matched baseline.
-Physical acceptance is user-confirmed. Matched measurements and incremental
-evaluation remain open; no performance improvement is claimed from startup
-samples alone. The legacy display experiments have been retired separately.
+These startup samples can mix full and partial frames and are not
+input-to-visible latency or a matched baseline. Incremental score entry was
+tested on device `.73` and the user confirmed its responsiveness was
+acceptable. The legacy display experiments have been retired separately.
 
 ## Timing and responsiveness
 

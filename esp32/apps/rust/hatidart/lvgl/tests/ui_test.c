@@ -173,13 +173,17 @@ static void test_display(int32_t width, int32_t height, const char *image)
     }
 
     flush_count = flushed_pixels = 0;
+    tap(indev, lv_obj_get_child(ui->board, 0));
+    uint32_t id = 0;
+    assert(hatidart_ui_take_click(ui, &id) == 1 && id == 120);
     state.darts[0] = 20;
     state.dart_count = 1;
     state.notice = "Dart entered - x1 selected for next dart";
     assert(hatidart_ui_update(ui, &state) == 0);
     render();
     assert(flush_count > 0);
-    assert(flushed_pixels < (unsigned) (width * height / 2));
+    assert(flushed_pixels < (unsigned) (width * height / 8));
+    assert(ui->selected_number == 20 && ui->selected_multiplier == 1);
     assert(strcmp(lv_label_get_text(ui->dart_slots[0]), "1: 20") == 0);
     assert(strcmp(lv_label_get_text(ui->dart_slots[1]), "2: Empty") == 0);
     state.dart_count = 3;
@@ -206,7 +210,6 @@ static void test_display(int32_t width, int32_t height, const char *image)
     render();
     assert(strcmp(lv_label_get_text(ui->dart_slots[0]), "1: Empty") == 0);
 
-    uint32_t id = 0;
     const uint32_t values[] = {20, 1, 18, 4, 13, 6, 10, 15, 2, 17,
                                3, 19, 7, 16, 8, 11, 14, 9, 12, 5};
     for (int i = 0; i < 20; ++i) {

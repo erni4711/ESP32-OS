@@ -120,6 +120,7 @@ name = "hati-core"
 version = "0.1.0"
 dependencies = [
  "miniz_oxide 0.8.9",
+ "serde",
  "serde_json",
  "sha2",
  "zmij",
@@ -281,6 +282,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
+ "serde_derive",
 ]
 
 [[package]]

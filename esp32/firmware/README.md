@@ -34,6 +34,21 @@ busy sessions transparently use the existing bounded RGB565 delta transport.
 This requires matching updated firmware and Admin EApp; the existing HTTP
 remote remains available separately.
 
+For touch and live-update diagnostics, set `ESP32OS_TOUCH_EVENTS=1` when
+building the firmware, HATi Panel EApp and LVGL service. `[DEBUG-touch]` logs
+show changed GT911 touch states, WebSocket receive sizes and chunk boundaries,
+panel message handling, LVGL pointer processing and completed redraws with
+their start times and durations. WebSocket message logs include the recognized
+message type, event type, size and first valid entity ID (plus entity count);
+entity IDs are sensitive operational data. Other payload contents and credentials
+are not logged. Fragmented messages are buffered for diagnostics up to 32 KiB;
+messages above that limit or allocation failures report metadata as unavailable. Firmware
+timestamps are in microseconds since boot; EApp timestamps are since kernel
+start, so their origins differ. LVGL pointer events may also come from remote
+input. Touch coordinates are not logged. WebSocket logs include both clocks to
+aid comparison. Messages and redraws are not correlated by ID. Logs can affect
+timing; omit the variable for normal builds.
+
 ### LCD-X framebuffer copy measurement
 
 For a measurement-only build, set `ESP32OS_FRAME_COPY_BENCH=1` alongside the

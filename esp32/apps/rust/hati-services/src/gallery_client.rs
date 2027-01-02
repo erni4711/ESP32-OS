@@ -827,7 +827,10 @@ impl<'a> Gallery<'a> {
 
     /// Return unrelated traffic to the Desktop inbox; discard orphaned replies.
     pub fn route(&mut self, message: Vec<u8>) -> Result<Option<Vec<u8>>, i32> {
-        let header = ha::parse_message_header(&message).map_err(|_| Error::INVALID.0)?;
+        let header = ha::parse_message_header(&message).map_err(|error| match error {
+            ha::ProtocolError::NoMemory => -30,
+            _ => Error::INVALID.0,
+        })?;
         let Some(ha::MessageHeader::Result { id, .. }) = header else { return Ok(Some(message)) };
         if self.catalog_owns(id) {
             if let Some((_, catalog)) = self.catalog.as_mut().filter(|(_, catalog)| catalog.owns_reply(id) && catalog.is_energy_catalog()) {

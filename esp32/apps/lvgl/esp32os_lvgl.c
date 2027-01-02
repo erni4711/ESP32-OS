@@ -4,6 +4,7 @@
 #include "draw/lv_draw_private.h"
 #include "draw/sw/lv_draw_sw.h"
 #include "draw/sw/blend/lv_draw_sw_blend_private.h"
+#include "core/lv_refr_private.h"
 #include "misc/lv_area_private.h"
 
 #include <stddef.h>
@@ -13,6 +14,7 @@
 #define ESP32OS_LVGL_MAX_TEXT 4096u
 #define ESP32OS_LVGL_MAX_FLUSH_BYTES (64u * 1024u)
 #define ESP32OS_LVGL_CLICK_QUEUE_SIZE 8u
+#define ESP32OS_LVGL_DAMAGE_LIMIT 32u
 
 typedef struct {
     uint32_t version;
@@ -77,10 +79,40 @@ struct esp32os_lvgl {
     bool blend_handler_registered;
     bool scanout_entered;
     bool lease_live;
+    lv_area_t native_previous_damage[ESP32OS_LVGL_DAMAGE_LIMIT];
+    lv_area_t native_current_damage[ESP32OS_LVGL_DAMAGE_LIMIT];
+    uint8_t native_previous_count, native_current_count;
+    bool native_damage_pending, native_damage_replaying;
 };
 
 static esp32os_lvgl *active_context;
 static void native_blend(lv_draw_task_t *task, const lv_draw_sw_blend_dsc_t *input);
+
+static bool native_incremental(const esp32os_lvgl *context)
+{
+    return context->scanout != NULL && context->scanout_info.buffers == 2;
+}
+
+static void native_invalidate(lv_event_t *event)
+{
+    esp32os_lvgl *context = lv_event_get_user_data(event);
+    if (context->native_damage_replaying) return;
+    const lv_area_t area = *(const lv_area_t *)lv_event_get_param(event);
+    if (!context->native_damage_pending) {
+        context->native_damage_pending = true;
+        context->native_damage_replaying = true;
+        for (uint8_t i = 0; i < context->native_previous_count; ++i)
+            lv_inv_area(context->display, &context->native_previous_damage[i]);
+        context->native_damage_replaying = false;
+    }
+    if (context->native_current_count == ESP32OS_LVGL_DAMAGE_LIMIT) {
+        context->native_current_count = 1;
+        context->native_current_damage[0] = (lv_area_t){0, 0,
+            (int32_t)context->width - 1, (int32_t)context->height - 1};
+    } else {
+        context->native_current_damage[context->native_current_count++] = area;
+    }
+}
 
 static bool register_native_blend(void)
 {
@@ -107,10 +139,7 @@ static void native_blend(lv_draw_task_t *task, const lv_draw_sw_blend_dsc_t *inp
         else context->blend_handler_registered = true;
         return;
     }
-    const uint64_t start = context->clock->monotonic_ns();
     context->flush_error = esp32os_lvgl_native_blend(context->draw_buffer, &context->scanout_info, task, input);
-    const uint64_t end = context->clock->monotonic_ns();
-    context->draw_ns += end >= start ? end - start : 0;
     ++context->draw_count;
 }
 
@@ -136,7 +165,8 @@ static int32_t acquire_native(esp32os_lvgl *context)
     context->draw_buffer = (void *)lease.address;
     if (context->display != NULL) {
         lv_display_set_buffers(context->display, context->draw_buffer, NULL,
-                               context->draw_buffer_size, LV_DISPLAY_RENDER_MODE_FULL);
+                               context->draw_buffer_size, native_incremental(context) ?
+                               LV_DISPLAY_RENDER_MODE_DIRECT : LV_DISPLAY_RENDER_MODE_FULL);
     }
     return 0;
 }
@@ -506,7 +536,7 @@ static void flush_display(lv_display_t *display, const lv_area_t *area, uint8_t 
         lv_display_flush_ready(display);
         const uint64_t end = context->clock->monotonic_ns();
         context->flush_ns += end >= flush_start ? end - flush_start : 0;
-        context->flush_pixels += (uint64_t)context->width * context->height;
+        context->flush_pixels += (uint64_t)lv_area_get_width(area) * lv_area_get_height(area);
         return;
     }
     const int32_t width_signed = area->x2 - area->x1 + 1;
@@ -630,19 +660,40 @@ static int32_t render(esp32os_lvgl *context, bool invalidate, bool acknowledge, 
     int32_t log_status = 0;
     const uint32_t render_us = elapsed_us(begin_start, end_end);
     if (context->flush_count != 0 || render_us >= 100000u) {
+#ifdef ESP32OS_TOUCH_EVENTS
+        if (context->flush_count != 0) {
+            char trace[144];
+            const uint64_t start_us = begin_start / 1000u;
+            const int trace_length = lv_snprintf(trace, sizeof(trace),
+                "[DEBUG-touch] stage=lvgl-render kernel_s=%u.%06u duration_us=%u pixels=%u",
+                (unsigned)(start_us / 1000000u), (unsigned)(start_us % 1000000u),
+                (unsigned)render_us, (unsigned)bounded_u32(context->flush_pixels));
+            if (trace_length < 0 || (size_t)trace_length >= sizeof(trace)) return ESP32OS_LVGL_INVALID;
+            const int32_t trace_status = context->api->log(trace, (uint32_t)trace_length);
+            if (trace_status != 0) return trace_status < 0 ? trace_status : ESP32OS_LVGL_INVALID;
+        }
+#endif
         char message[384];
+        char draw_time_buffer[16];
+        const char *draw_time = "unmeasured";
+        if (context->scanout == NULL) {
+            const int count = lv_snprintf(draw_time_buffer, sizeof(draw_time_buffer), "%u",
+                                          (unsigned)bounded_u32(context->draw_ns / 1000u));
+            if (count < 0 || (size_t)count >= sizeof(draw_time_buffer)) return ESP32OS_LVGL_INVALID;
+            draw_time = draw_time_buffer;
+        }
         int length = lv_snprintf(
             message, sizeof(message),
-            "LVGL timing: timer_us=%u flush_us=%u flush_max_us=%u flushes=%u draw_us=%u draws=%u pixels=%u begin_us=%u present_us=%u",
+            "LVGL timing: timer_us=%u flush_us=%u flush_max_us=%u flushes=%u draw_us=%s draws=%u pixels=%u begin_us=%u present_us=%u",
             (unsigned) elapsed_us(timer_start, timer_end),
             (unsigned) bounded_u32(context->flush_ns / 1000u),
             (unsigned) bounded_u32(context->flush_max_ns / 1000u),
-            (unsigned) context->flush_count, (unsigned) bounded_u32(context->draw_ns / 1000u),
+            (unsigned) context->flush_count, draw_time,
             (unsigned) context->draw_count, (unsigned) bounded_u32(context->flush_pixels),
             (unsigned) elapsed_us(begin_start, begin_end), (unsigned) elapsed_us(timer_end, end_end));
         if (length >= 0 && (size_t)length < sizeof(message) && context->scanout != NULL) {
             const int added = lv_snprintf(message + length, sizeof(message) - (size_t)length,
-                " native_FULL cache_us=%u submit_us=%u confirmed_us=%u",
+                " native cache_us=%u submit_us=%u confirmed_us=%u",
                 (unsigned)context->scanout_metrics.cache_us,
                 (unsigned)context->scanout_metrics.submit_us,
                 (unsigned)context->scanout_metrics.confirmed_us);
@@ -667,6 +718,13 @@ static int32_t render(esp32os_lvgl *context, bool invalidate, bool acknowledge, 
     if (context->flush_error != 0) return context->flush_error;
     if (end_status != 0) return end_status < 0 ? end_status : ESP32OS_LVGL_INVALID;
     if (log_status != 0) return log_status < 0 ? log_status : ESP32OS_LVGL_INVALID;
+    if (native_incremental(context) && context->flush_count != 0) {
+        memcpy(context->native_previous_damage, context->native_current_damage,
+               context->native_current_count * sizeof(lv_area_t));
+        context->native_previous_count = context->native_current_count;
+        context->native_current_count = 0;
+        context->native_damage_pending = false;
+    }
 #ifdef LVGL_NATIVE_DIRECT
     if (context->flush_count != 0) {
         const uint64_t timer_ns = timer_end >= timer_start ? timer_end - timer_start : 0;
@@ -869,8 +927,17 @@ static int32_t create_lvgl(const esp32os_api *api, const char *title, uint32_t t
     lv_display_set_flush_wait_cb(context->display, flush_wait);
     lv_display_set_user_data(context->display, context);
     lv_display_set_buffers(context->display, context->draw_buffer, NULL,
-                           context->draw_buffer_size, native ? LV_DISPLAY_RENDER_MODE_FULL : LV_DISPLAY_RENDER_MODE_PARTIAL);
+                           context->draw_buffer_size, native ?
+                           (native_incremental(context) ? LV_DISPLAY_RENDER_MODE_DIRECT : LV_DISPLAY_RENDER_MODE_FULL) :
+                           LV_DISPLAY_RENDER_MODE_PARTIAL);
     if (native) {
+        if (native_incremental(context)) {
+            context->native_previous_damage[0] = (lv_area_t){0, 0,
+                (int32_t)context->width - 1, (int32_t)context->height - 1};
+            context->native_previous_count = 1;
+            lv_display_add_event_cb(context->display, native_invalidate, LV_EVENT_INVALIDATE_AREA, context);
+            lv_obj_invalidate(lv_display_get_screen_active(context->display));
+        }
         if (!register_native_blend()) {
             esp32os_lvgl_destroy(context);
             return ESP32OS_LVGL_NO_MEMORY;
@@ -998,8 +1065,21 @@ int32_t esp32os_lvgl_run_once(esp32os_lvgl *context, uint32_t max_wait_ms, esp32
         context->pointer_x = output->x;
         context->pointer_y = output->y;
         context->pointer_pressed = output->buttons != 0;
+#ifdef ESP32OS_TOUCH_EVENTS
+        const uint64_t touch_us = context->clock->monotonic_ns() / 1000u;
+#endif
         lv_indev_read(context->pointer);
         if (context->input_error != 0) return context->input_error;
+#ifdef ESP32OS_TOUCH_EVENTS
+        char message[160];
+        const int length = lv_snprintf(message, sizeof(message),
+            "[DEBUG-touch] stage=lvgl kernel_s=%u.%06u buttons=%u",
+            (unsigned)(touch_us / 1000000u), (unsigned)(touch_us % 1000000u),
+            (unsigned)output->buttons);
+        if (length < 0 || (size_t)length >= sizeof(message)) return ESP32OS_LVGL_INVALID;
+        const int32_t log_status = context->api->log(message, (uint32_t)length);
+        if (log_status != 0) return log_status < 0 ? log_status : ESP32OS_LVGL_INVALID;
+#endif
     }
     status = render(context, context->needs_full_redraw, context->needs_full_redraw, &next_delay);
     if (status == 0) context->needs_full_redraw = false;

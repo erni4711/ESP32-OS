@@ -362,7 +362,7 @@ pending; a successful upload alone does not establish those results.
 
 Historical result: this desktop/strip profile has since been removed. The flags
 below document that measurement, not a supported current build command.
-Use `LVGL_NATIVE_DIRECT=1` for the separate physical FULL-mode service.
+Use `LVGL_NATIVE_DIRECT=1` for the separate physical native-mode service.
 
 At the user's subsequent request, the same firmware profile was rebuilt with
 `ESP32OS_NATIVE_LCD_X=1` and `ESP32OS_DIRECT_LCD_X=1`, enabling the documented

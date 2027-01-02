@@ -26,6 +26,8 @@ fn run(command: &mut Command, name: &str) {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=LVGL_NATIVE_DIRECT");
+    println!("cargo:rerun-if-env-changed=ESP32OS_TOUCH_EVENTS");
+    let touch_events = if env::var_os("ESP32OS_TOUCH_EVENTS").is_some() { "ON" } else { "OFF" };
     let native = match env::var("LVGL_NATIVE_DIRECT").as_deref() {
         Ok("1") => "ON",
         Ok("0") | Err(env::VarError::NotPresent) => "OFF",
@@ -60,6 +62,7 @@ fn main() {
             .args(["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release"])
             .arg(format!("-DESP32OS_LVGL_COMPACT={compact}"))
             .arg(format!("-DLVGL_NATIVE_DIRECT={native}"))
+            .arg(format!("-DESP32OS_TOUCH_EVENTS={touch_events}"))
             .arg(format!("-DCMAKE_TOOLCHAIN_FILE={}", toolchain.display())),
         "LVGL CMake configure",
     );

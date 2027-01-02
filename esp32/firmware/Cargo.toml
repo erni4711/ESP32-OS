@@ -54,6 +54,7 @@ quake = { path = "../quake", optional = true }
 # liefert die C-Schnittstellen für MIPI-DSI, PPA, Touch, I²S, I²C, NVS).
 esp-idf-svc = "0.53"
 log = "0.4"
+hati-core = { path = "../hati-core", features = ["websocket-diagnostics"], optional = true }
 
 # Drei Programme aus derselben Quelle (siehe partitions.csv, src/slots.rs):
 # ohne Merkmal = Konsole, Pudding-Panik, Würfelwelt; „doom“ bzw. „quake“ =
@@ -69,7 +70,7 @@ hati-memory-stats = ["kern/hati-memory-stats"]
 guition = ["desktop/guition"]
 waveshare-lcd-x = ["desktop/waveshare-lcd-x"]
 # Shared HATi configuration and transports; no built-in panel.
-hati = ["desktop/hati"]
+hati = ["desktop/hati", "dep:hati-core"]
 # Opt in to native HATi app storage, launcher and autostart.
 experimental-hati-eapps = ["hati", "desktop/experimental-hati-eapps"]
 # Keep native HATi app support while disabling boot autostart.

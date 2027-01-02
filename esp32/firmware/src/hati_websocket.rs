@@ -28,6 +28,27 @@ unsafe extern "C" {
 struct NativeSocket {
     handle: *mut c_void,
     _ca: Option<CString>,
+    trace: hati_core::websocket_diagnostics::Fragments,
+}
+
+fn trace_receive(data: &[u8], start: bool, end: bool) {
+    let length = data.len();
+    if option_env!("ESP32OS_TOUCH_EVENTS").is_some() && length != 0 {
+        log::info!("[DEBUG-touch] stage=websocket boot_us={} kernel_us={} bytes={length} start={start} end={end}",
+            crate::hw::now_us(), kern::zeit::nanos() / 1000);
+        if start && end { trace_message(data, length); }
+    }
+}
+
+fn trace_message(data: &[u8], length: usize) {
+    if let Some(metadata) = hati_core::websocket_diagnostics::metadata(data) {
+        log::info!("[DEBUG-touch] stage=websocket-message boot_us={} kernel_us={} bytes={length} type={} event={} entity={} entities={}",
+            crate::hw::now_us(), kern::zeit::nanos() / 1000, metadata.kind, metadata.event,
+            metadata.entity.unwrap_or("none"), metadata.entities);
+    } else {
+        log::info!("[DEBUG-touch] stage=websocket-message boot_us={} kernel_us={} bytes={length} type=unavailable event=unavailable entity=unavailable entities=unavailable",
+            crate::hw::now_us(), kern::zeit::nanos() / 1000);
+    }
 }
 
 // The kernel serializes operations on each process-owned native socket.
@@ -50,7 +71,10 @@ impl kern::native_websocket::Socket for NativeSocket {
 
     fn receive(&mut self, output: &mut [u8]) -> Result<usize, i32> {
         let result = unsafe { hati_ws_receive(self.handle, output.as_mut_ptr().cast(), output.len() as c_int) };
-        if result < 0 { Err(-9) } else { Ok(result as usize) }
+        if result < 0 || result as usize > output.len() { Err(-9) } else {
+            trace_receive(&output[..result as usize], true, true);
+            Ok(result as usize)
+        }
     }
 
     fn send_controlled(&mut self, data: &[u8], mut active: &dyn Fn() -> bool) -> Result<(), i32> {
@@ -69,7 +93,10 @@ impl kern::native_websocket::Socket for NativeSocket {
             esp32os_ws_receive_controlled(self.handle, output.as_mut_ptr().cast(), output.len() as c_int,
                 websocket_active, (&mut active as *mut &dyn Fn() -> bool).cast())
         };
-        if result == -43 { Err(result) } else if result < 0 { Err(-9) } else { Ok(result as usize) }
+        if result == -43 { Err(result) } else if result < 0 || result as usize > output.len() { Err(-9) } else {
+            trace_receive(&output[..result as usize], true, true);
+            Ok(result as usize)
+        }
     }
 
     fn receive_chunk_controlled(
@@ -86,10 +113,25 @@ impl kern::native_websocket::Socket for NativeSocket {
         };
         match result {
             0 => Ok(None),
-            1 if length >= 0 && length as usize <= output.len() && flags & !3 == 0 =>
+            1 if length >= 0 && length as usize <= output.len() && flags & !3 == 0 => {
+                let data = &output[..length as usize];
+                let start = flags & 1 != 0;
+                let end = flags & 2 != 0;
+                trace_receive(data, start, end);
+                if start && end {
+                    self.trace = Default::default();
+                } else if option_env!("ESP32OS_TOUCH_EVENTS").is_some() {
+                    match self.trace.push(data, start, end) {
+                        Ok(Some((message, bytes))) => trace_message(message, bytes),
+                        Ok(None) => {}
+                        Err(()) => log::warn!("[DEBUG-touch] stage=websocket-message metadata unavailable: invalid chunk sequence"),
+                    }
+                    if end { self.trace = Default::default(); }
+                }
                 Ok(Some(kern::native_websocket::ReceiveChunk {
                     length: length as usize, start: flags & 1 != 0, end: flags & 2 != 0,
-                })),
+                }))
+            }
             -43 => Err(result),
             _ => Err(-9),
         }
@@ -121,7 +163,7 @@ fn native_connect_controlled(
     };
     if result != 0 { return Err(if result < 0 { result } else { -9 }); }
     if handle.is_null() { return Err(-9); }
-    Ok(Box::new(NativeSocket { handle, _ca: ca }))
+    Ok(Box::new(NativeSocket { handle, _ca: ca, trace: Default::default() }))
 }
 
 /// Enable only the experimental, controlled native-app WebSocket transport.

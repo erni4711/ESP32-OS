@@ -195,6 +195,13 @@ pub enum SessionError {
     DiscoveryQueueTimeout(u64),
 }
 
+fn header_error(error: ha::ProtocolError) -> SessionError {
+    match error {
+        ha::ProtocolError::NoMemory => SessionError::NoMemory,
+        _ => SessionError::Protocol,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum WorkKind {
     Command,
@@ -773,7 +780,7 @@ impl<S: Socket> Session<S> {
             return Err(SessionError::Protocol);
         }
         if self.handshake.ready() {
-            let message = ha::parse_message_header(&bytes).map_err(|_| SessionError::Protocol)?;
+            let message = ha::parse_message_header(&bytes).map_err(header_error)?;
             if let Some(ha::MessageHeader::Result { id, success }) = message {
                 #[cfg(feature = "experimental-gallery")]
                 if self.in_flight.is_some_and(|(pending, _, kind)| matches!(kind, WorkKind::Media) && pending != id) {
@@ -787,7 +794,7 @@ impl<S: Socket> Session<S> {
             }
             return Ok(Some(bytes));
         }
-        if let Some(message) = ha::parse_message_header(&bytes).map_err(|_| SessionError::Protocol)? {
+        if let Some(message) = ha::parse_message_header(&bytes).map_err(header_error)? {
             if let Some(reply) = self.handshake.accept(&message, &self.token).map_err(|error| match error {
                 HandshakeError::NoMemory => SessionError::NoMemory,
                 HandshakeError::Protocol(_) => SessionError::Protocol,

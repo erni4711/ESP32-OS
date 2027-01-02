@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../../rust/hatidart/lvgl/ui.c"
+
 #define WIDTH 1280u
 #define HEIGHT 800u
 #define CHECK(expression) do { if (!(expression)) { \
@@ -11,6 +13,7 @@
 } } while (0)
 
 static uint64_t now;
+static uint64_t clock_calls;
 static uint64_t flushed;
 static int32_t min_x, min_y, max_x, max_y;
 static uint16_t framebuffer[WIDTH * HEIGHT];
@@ -30,9 +33,14 @@ static uint16_t native_frames[2][WIDTH * HEIGHT];
 static uint32_t native_scanning, native_target, native_id, native_generation;
 static uint32_t native_presents, native_cancels, native_enters;
 static uint32_t native_busy_acquires;
+static uint32_t native_buffer_count = 2;
+static bool native_draw_time_unmeasured;
 static uint32_t native_orientation = ESP32OS_SCANOUT_LANDSCAPE_LEFT;
 static uint64_t native_scanning_hash;
 static bool native_bad_descriptor;
+#ifdef ESP32OS_TOUCH_EVENTS
+static uint32_t trace_presses, trace_releases, trace_renders;
+#endif
 
 static uint64_t frame_hash(const uint16_t *pixels)
 {
@@ -45,7 +53,7 @@ static int32_t scanout_query(esp32os_scanout_info *info)
 {
     *info = (esp32os_scanout_info) {
         WIDTH, HEIGHT, HEIGHT, WIDTH, HEIGHT * 2u, WIDTH * HEIGHT * 2u,
-        2, native_bad_descriptor ? 1u : 2u, ESP32OS_SCANOUT_RGB565, native_orientation,
+        2, native_bad_descriptor ? 1u : native_buffer_count, ESP32OS_SCANOUT_RGB565, native_orientation,
     };
     return 0;
 }
@@ -119,7 +127,7 @@ static const esp32os_scanout_v1 scanout_api = {
     scanout_present, scanout_cancel, scanout_leave, scanout_pointer,
 };
 
-static uint64_t clock_now(void) { return now; }
+static uint64_t clock_now(void) { ++clock_calls; return now; }
 static int32_t sleep_ms(uint32_t ms) { now += (uint64_t)ms * 1000000u; return 0; }
 static int32_t window(int32_t x, int32_t y, uint32_t w, uint32_t h, const char *title, uint32_t len)
 {
@@ -167,7 +175,30 @@ static int32_t release(void *pointer)
     return 0;
 }
 static void *allocate(uint32_t size) { return malloc(size); }
-static int32_t log_message(const char *text, uint32_t len) { (void)text; (void)len; return 0; }
+static int32_t log_message(const char *text, uint32_t len)
+{
+    if (support_native && len < 384) {
+        char message[384];
+        memcpy(message, text, len);
+        message[len] = '\0';
+        if (strstr(message, "draw_us=unmeasured") != NULL) native_draw_time_unmeasured = true;
+    }
+#ifdef ESP32OS_TOUCH_EVENTS
+    char copy[384];
+    if (len >= sizeof(copy)) return -33;
+    memcpy(copy, text, len);
+    copy[len] = '\0';
+    if (strstr(copy, "[DEBUG-touch] stage=lvgl kernel_s=") == copy) {
+        if (strstr(copy, "buttons=1") != NULL) ++trace_presses;
+        if (strstr(copy, "buttons=0") != NULL) ++trace_releases;
+    }
+    if (strstr(copy, "[DEBUG-touch] stage=lvgl-render kernel_s=") == copy)
+        ++trace_renders;
+#else
+    (void)text; (void)len;
+#endif
+    return 0;
+}
 static int32_t file_write(const char *name, uint32_t name_len, const void *data, uint32_t len)
 {
     (void)name; (void)name_len; (void)data;
@@ -282,6 +313,125 @@ static int settle(esp32os_lvgl *context)
     return 0;
 }
 
+static int compare_incremental_frames(void)
+{
+    uint64_t reference[9];
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        support_native = mode != 0;
+        support_direct = false;
+        native_buffer_count = mode == 3 ? 3 : 2;
+        native_orientation = mode == 2 ? ESP32OS_SCANOUT_LANDSCAPE_RIGHT :
+                                         ESP32OS_SCANOUT_LANDSCAPE_LEFT;
+        memset(framebuffer, 0, sizeof(framebuffer));
+        esp32os_lvgl *context = NULL;
+        lv_obj_t *screen = NULL;
+        CHECK((support_native ? esp32os_lvgl_create_native(&api, "Incremental", 11, &context) :
+               esp32os_lvgl_create(&api, "Incremental", 11, 0, &context)) == 0);
+        lv_display_add_event_cb(lv_display_get_default(), record_flush, LV_EVENT_FLUSH_START, NULL);
+        CHECK(esp32os_lvgl_screen_create(context, &screen) == 0);
+        CHECK(esp32os_lvgl_scene_clear(context, screen) == 0);
+        lv_obj_t *boxes[2];
+        for (int i = 0; i < 2; ++i) {
+            boxes[i] = lv_obj_create(screen);
+            CHECK(boxes[i] != NULL);
+            lv_obj_remove_style_all(boxes[i]);
+            lv_obj_set_pos(boxes[i], i ? 900 : 40, i ? 500 : 40);
+            lv_obj_set_size(boxes[i], 32, 24);
+            lv_obj_set_style_bg_opa(boxes[i], LV_OPA_COVER, 0);
+            lv_obj_set_style_bg_color(boxes[i], lv_color_hex(0x224466), 0);
+        }
+        CHECK(esp32os_lvgl_screen_show(context, screen) == 0);
+        CHECK(settle(context) == 0);
+        if (mode == 0) reference[0] = frame_hash(framebuffer);
+        else CHECK(frame_hash(framebuffer) == reference[0]);
+        for (unsigned step = 0; step < 6; ++step) {
+            lv_obj_set_style_bg_color(boxes[step % 2],
+                                      lv_color_hex(0x203040u + step * 0x152311u), 0);
+            flushed = 0;
+            CHECK(settle(context) == 0);
+            if (mode == 0) reference[step + 1] = frame_hash(framebuffer);
+            else {
+                CHECK(frame_hash(framebuffer) == reference[step + 1]);
+                if (step >= 2) {
+                    if (mode == 3) CHECK(flushed == WIDTH * HEIGHT);
+                    else CHECK(flushed > 0 && flushed < WIDTH * HEIGHT / 8u);
+                }
+            }
+        }
+        for (unsigned i = 0; i < 40; ++i)
+            lv_obj_set_style_bg_color(boxes[i % 2], lv_color_hex(0x432100u + i * 0x101u), 0);
+        CHECK(settle(context) == 0);
+        if (mode == 0) reference[7] = frame_hash(framebuffer);
+        else CHECK(frame_hash(framebuffer) == reference[7]);
+        lv_obj_set_style_bg_color(boxes[0], lv_color_hex(0x123456), 0);
+        CHECK(settle(context) == 0);
+        if (mode == 0) reference[8] = frame_hash(framebuffer);
+        else CHECK(frame_hash(framebuffer) == reference[8]);
+        esp32os_lvgl_screen_destroy(context, screen);
+        esp32os_lvgl_destroy(context);
+        CHECK(!native_entered && !native_live && !native_invalid_free);
+    }
+    native_buffer_count = 2;
+    return 0;
+}
+
+static int compare_dart_updates(void)
+{
+    uint64_t reference[10];
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        support_native = mode != 0;
+        support_direct = false;
+        native_orientation = mode == 2 ? ESP32OS_SCANOUT_LANDSCAPE_RIGHT :
+                                         ESP32OS_SCANOUT_LANDSCAPE_LEFT;
+        esp32os_lvgl *context = NULL;
+        lv_obj_t *screen = NULL;
+        CHECK((support_native ? esp32os_lvgl_create_native(&api, "Dart", 4, &context) :
+               esp32os_lvgl_create(&api, "Dart", 4, 0, &context)) == 0);
+        lv_display_add_event_cb(lv_display_get_default(), record_flush, LV_EVENT_FLUSH_START, NULL);
+        CHECK(esp32os_lvgl_screen_create(context, &screen) == 0);
+        CHECK(esp32os_lvgl_screen_show(context, screen) == 0);
+        void *raw = NULL;
+        CHECK(hatidart_ui_create(&raw) == 0);
+        dart_ui *ui = raw;
+        view_state state = {
+            .scores = {501, 501}, .players = 2, .multiplier = 1, .double_out = 1,
+            .notice = "Select a multiplier, then a board number", .warning = "",
+        };
+        CHECK(hatidart_ui_update(ui, &state) == 0);
+        CHECK(settle(context) == 0);
+        for (unsigned step = 0; step < 5; ++step) {
+            uint32_t id = 0;
+            lv_obj_t *button = lv_obj_get_child(ui->board, step);
+            lv_obj_add_state(button, LV_STATE_PRESSED);
+            flushed = 0;
+            CHECK(settle(context) == 0);
+            if (mode == 0) reference[2 * step] = frame_hash(framebuffer);
+            else {
+                CHECK(frame_hash(framebuffer) == reference[2 * step]);
+                if (step >= 2) CHECK(flushed > 0 && flushed < WIDTH * HEIGHT / 2u);
+            }
+            lv_obj_remove_state(button, LV_STATE_PRESSED);
+            CHECK(lv_obj_send_event(button, LV_EVENT_CLICKED, NULL) == LV_RESULT_OK);
+            CHECK(hatidart_ui_take_click(ui, &id) == 1);
+            state.dart_count = (uint8_t)(step % 3 + 1);
+            state.darts[state.dart_count - 1] = (uint8_t)(id - 100);
+            state.notice = "Dart entered - x1 selected for next dart";
+            CHECK(hatidart_ui_update(ui, &state) == 0);
+            flushed = 0;
+            CHECK(settle(context) == 0);
+            if (mode == 0) reference[2 * step + 1] = frame_hash(framebuffer);
+            else {
+                CHECK(frame_hash(framebuffer) == reference[2 * step + 1]);
+                if (step >= 2) CHECK(flushed > 0 && flushed < WIDTH * HEIGHT / 2u);
+            }
+        }
+        hatidart_ui_destroy(ui);
+        esp32os_lvgl_screen_destroy(context, screen);
+        esp32os_lvgl_destroy(context);
+    }
+    return 0;
+}
+
 static int compare_render_paths(bool physical)
 {
     uint16_t *reference = malloc(sizeof(framebuffer));
@@ -327,7 +477,10 @@ static int compare_render_paths(bool physical)
             lv_obj_set_style_image_opa(object, 123, 0);
         }
         CHECK(esp32os_lvgl_screen_show(context, screen) == 0);
+        uint64_t before_clock_calls = clock_calls;
         CHECK(settle(context) == 0);
+        CHECK(!support_native || clock_calls - before_clock_calls < 200);
+        CHECK(!support_native || native_draw_time_unmeasured);
         if (support_native) {
             CHECK(legacy_draws == before_legacy && blend_draws == before_blend);
             uint32_t presents = native_presents, cancels = native_cancels;
@@ -374,6 +527,8 @@ static int compare_render_paths(bool physical)
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "native") == 0) {
+        CHECK(compare_incremental_frames() == 0);
+        CHECK(compare_dart_updates() == 0);
         CHECK(compare_render_paths(true) == 0);
         support_native = true;
         esp32os_lvgl *native = NULL;
@@ -396,7 +551,7 @@ int main(int argc, char **argv)
         esp32os_lvgl_destroy(native);
         CHECK(!native_entered && !native_live && !native_invalid_free);
         CHECK(native_presents >= 2 && native_cancels > 0 && native_enters == enters + 2);
-        puts("Physical FULL rendering, both orientations, rebind/cancel and failure parity passed");
+        puts("Physical native rendering, both orientations, rebind/cancel and failure parity passed");
         return 0;
     }
     support_direct = argc > 1 && strcmp(argv[1], "direct") == 0;
@@ -450,10 +605,16 @@ int main(int argc, char **argv)
     CHECK(framebuffer[35 * WIDTH + 85] == 0x001f);
     pending = (esp32os_event){.kind = ESP32OS_EVENT_POINTER, .x = 85, .y = 35, .buttons = 1};
     CHECK(settle(context) == 0);
+#ifdef ESP32OS_TOUCH_EVENTS
+    CHECK(trace_presses == 1 && trace_renders > 0);
+#endif
     CHECK(framebuffer[35 * WIDTH + 85] != 0x001f);
     CHECK(esp32os_lvgl_take_click(context, &id) == 0);
     pending = (esp32os_event){.kind = ESP32OS_EVENT_POINTER, .x = 85, .y = 35, .buttons = 0};
     CHECK(settle(context) == 0);
+#ifdef ESP32OS_TOUCH_EVENTS
+    CHECK(trace_releases == 1);
+#endif
     CHECK(framebuffer[35 * WIDTH + 85] == 0x001f);
     CHECK(esp32os_lvgl_take_click(context, &id) == 1 && id == 42);
     pending = (esp32os_event){.kind = ESP32OS_EVENT_POINTER, .x = 85, .y = 35, .buttons = 1};

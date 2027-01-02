@@ -200,6 +200,10 @@ impl Parser<'_> {
     }
 
     fn string(&mut self) -> Result<String, Error> {
+        self.string_inner(true)
+    }
+
+    fn string_inner(&mut self, retain: bool) -> Result<String, Error> {
         self.consume(b'"')?;
         let mut output = String::new();
         loop {
@@ -251,8 +255,10 @@ impl Parser<'_> {
                     character
                 }
             };
-            output.try_reserve(character.len_utf8()).map_err(|_| Error::NoMemory)?;
-            output.push(character);
+            if retain {
+                output.try_reserve(character.len_utf8()).map_err(|_| Error::NoMemory)?;
+                output.push(character);
+            }
         }
     }
 
@@ -357,6 +363,100 @@ impl Parser<'_> {
         }
     }
 
+    fn skip(&mut self, depth: usize) -> Result<(), Error> {
+        self.whitespace();
+        match self.data.get(self.offset).copied() {
+            Some(b'"') => { self.string_inner(false)?; }
+            Some(open @ (b'{' | b'[')) => {
+                if depth >= MAX_DEPTH { return Err(Error::TooLarge); }
+                self.offset += 1;
+                let close = if open == b'{' { b'}' } else { b']' };
+                self.whitespace();
+                if self.data.get(self.offset) == Some(&close) {
+                    self.offset += 1;
+                    return Ok(());
+                }
+                loop {
+                    if open == b'{' {
+                        self.string_inner(false)?;
+                        self.whitespace();
+                        self.consume(b':')?;
+                    }
+                    self.skip(depth + 1)?;
+                    self.whitespace();
+                    if self.data.get(self.offset) == Some(&close) {
+                        self.offset += 1;
+                        break;
+                    }
+                    self.consume(b',')?;
+                    self.whitespace();
+                }
+            }
+            Some(b'n') => self.literal(b"null")?,
+            Some(b't') => self.literal(b"true")?,
+            Some(b'f') => self.literal(b"false")?,
+            Some(b'-' | b'0'..=b'9') => { self.number()?; }
+            _ => return Err(Error::Invalid),
+        }
+        Ok(())
+    }
+
+    fn header_object(&mut self, level: usize) -> Result<Value, Error> {
+        self.whitespace();
+        if self.data.get(self.offset) != Some(&b'{') {
+            let null = self.data.get(self.offset) == Some(&b'n');
+            self.skip(level)?;
+            return Ok(if null { Value::Null } else { Value::Bool(false) });
+        }
+        self.offset += 1;
+        let mut entries: Vec<(String, Value)> = Vec::new();
+        self.whitespace();
+        if self.data.get(self.offset) == Some(&b'}') {
+            self.offset += 1;
+            return Ok(Value::Object(entries));
+        }
+        loop {
+            let key = self.string()?;
+            self.whitespace();
+            self.consume(b':')?;
+            self.whitespace();
+            let nested = matches!((level, key.as_str()),
+                (0, "event") | (1, "data") | (2, "new_state"));
+            let scalar = matches!((level, key.as_str()),
+                (0, "type" | "id" | "success") | (1, "event_type")
+                | (2, "entity_id") | (3, "entity_id" | "state"));
+            let value = if nested {
+                Some(self.header_object(level + 1)?)
+            } else if scalar {
+                if matches!(self.data.get(self.offset), Some(b'{' | b'[')) {
+                    self.skip(level + 1)?;
+                    Some(Value::Null)
+                } else {
+                    Some(self.value(level + 1)?)
+                }
+            } else {
+                self.skip(level + 1)?;
+                None
+            };
+            if let Some(value) = value {
+                if let Some((_, previous)) = entries.iter_mut().find(|(name, _)| name == &key) {
+                    *previous = value;
+                } else {
+                    entries.try_reserve(1).map_err(|_| Error::NoMemory)?;
+                    entries.push((key, value));
+                }
+            }
+            self.whitespace();
+            if self.data.get(self.offset) == Some(&b'}') {
+                self.offset += 1;
+                entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                return Ok(Value::Object(entries));
+            }
+            self.consume(b',')?;
+            self.whitespace();
+        }
+    }
+
     fn literal(&mut self, literal: &[u8]) -> Result<(), Error> {
         if self.data.get(self.offset..self.offset + literal.len()) != Some(literal) {
             return Err(Error::Invalid);
@@ -443,6 +543,15 @@ pub(crate) fn from_slice(data: &[u8]) -> Result<Value, Error> {
     if parser.offset != data.len() {
         return Err(Error::Invalid);
     }
+    Ok(value)
+}
+
+pub(crate) fn header_from_slice(data: &[u8]) -> Result<Value, Error> {
+    if data.len() > crate::ha::MAX_MESSAGE_BYTES { return Err(Error::TooLarge); }
+    let mut parser = Parser { data, offset: 0 };
+    let value = parser.header_object(0)?;
+    parser.whitespace();
+    if parser.offset != data.len() { return Err(Error::Invalid); }
     Ok(value)
 }
 

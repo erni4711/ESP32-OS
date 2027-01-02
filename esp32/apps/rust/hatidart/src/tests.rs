@@ -219,7 +219,10 @@ unsafe extern "C" fn request(peer: u32, id: u32, _: u32, data: *const u8, len: u
     let mut guard = HOST.lock().unwrap();
     let host = guard.as_mut().unwrap();
     match request {
-        Request::OpenDart { .. } => host.opened = true,
+        Request::OpenDart { title } => {
+            assert_eq!(title, "HATi Dart - 501");
+            host.opened = true;
+        }
         Request::UpdateDart(state) => {
             host.updates.push((state.scores, state.current, state.choosing, state.warning.into()))
         }

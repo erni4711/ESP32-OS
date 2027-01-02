@@ -48,14 +48,14 @@ root in PowerShell:
 rustup target add riscv32imac-unknown-none-elf
 .\esp32\apps\rust\build.ps1
 cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\rust-counter.eapp
-cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\hatidart.eapp
+cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\HATi-Dart.eapp
 cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\hati-desktop.eapp
 cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\hati-camera.eapp
 cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\fb-timings.eapp
 ```
 
 The generated apps are `esp32\target\native-rust-apps\rust-counter.eapp`,
-`esp32\target\native-rust-apps\hatidart.eapp`,
+`esp32\target\native-rust-apps\HATi-Dart.eapp`,
 `esp32\target\native-rust-apps\hati-desktop.eapp`, and
 `esp32\target\native-rust-apps\hati-camera.eapp`. HATi Panel remains an
 experimental live preview and is not installed by the script. Its optional
@@ -234,11 +234,11 @@ with two corrections to the original implementation: leaving one is a bust
 only in double-out mode, and autosaving happens **after** a visit is cleared
 and the next player is selected, including single-player busts and checkouts.
 
-Install `hatidart.eapp` using the paths below, substituting it for
+Install `HATi-Dart.eapp` using the paths below, substituting it for
 `rust-counter.eapp`. Its versioned binary save is
-`hatidart.eapp.data/game.bin`; it does not import or overwrite the original
+`HATi-Dart.eapp.data/game.bin`; it does not import or overwrite the original
 SPIFFS JSON state. To launch from a HATi Dart tile, install it specifically at
-`/sys/apps/hatidart-lvgl.eapp` and build firmware with `-NativeApps`. HATi resumes
+`/sys/apps/HATi-Dart.eapp` and build firmware with `-NativeApps`. HATi resumes
 the same folder after Dart closes, keeping its Home Assistant connection running
 in the background. The tile handoff has not yet been verified on hardware.
 The native `hati-desktop.eapp` also launches this app from Darts tiles. It
@@ -290,12 +290,12 @@ shortcuts; their installed apps remain available through storage and their
 normal launch paths.
 
 `LVGL_NATIVE_DIRECT=1` opts the shared service and compatible LCD-X firmware
-into physical FULL-mode rendering. LVGL writes into a PID/generation-bound
+into physical native rendering. LVGL writes into a PID/generation-bound
 kernel framebuffer lease, with landscape destination mapping and no strip,
 window composition, seeding, or full-frame rotation copy. The final native
 flush waits for conservative scanout confirmation before acknowledgment.
 The default remains unchanged. Build and install the matching firmware/service
-together; see [the physical FULL-mode guide](../../docs/lvgl-service.md#physical-full-mode-opt-in)
+together; see [the physical native-mode guide](../../docs/lvgl-service.md#physical-native-mode-opt-in)
 for constraints, diagnostics, and pending hardware acceptance.
 
 Panel queries the shared service's scene dimensions before laying out its
@@ -511,14 +511,14 @@ cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\tar
 
 Build the service, its Rust demo client, and HATi Dart with
 `.\esp32\apps\rust\build.ps1 -Lvgl`. It writes `lvgl-service.eapp`,
-`lvgl-demo.eapp`, and `hatidart.eapp` to
+`lvgl-demo.eapp`, and `HATi-Dart.eapp` to
 `esp32\target\native-rust-apps`. Install `lvgl-service.eapp` and the client EApp in
 `/sys/apps`; the clients start the shared service as needed. Validate them with:
 
 ```powershell
 cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\lvgl-demo.eapp
 cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\lvgl-service.eapp
-cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\hatidart.eapp
+cargo run --manifest-path esp32\kern\Cargo.toml --example check_app -- esp32\target\native-rust-apps\HATi-Dart.eapp
 ```
 
 The Rust EApp demo shows a counter with Increment and Close buttons. Rendering
@@ -526,8 +526,12 @@ and touch run in the shared service; the client sends count updates and receives
 button events over IPC. Close tears down the LVGL session.
 
 HATi Dart preserves the existing scoring and `game.bin` format. Saves are
-associated with the installed EApp filename; install the shared-LVGL build
-as `hatidart.eapp` to retain an existing save. Its compact LVGL configuration uses
+associated with the installed EApp filename. To retain an existing save after
+renaming the executable, copy its `game.bin` from the old adjacent data directory
+to `HATi-Dart.eapp.data` on the same storage device. The old directory may be
+`hatidart.eapp.data`, `hatidart-lvgl.eapp.data`, or `HATi-Dart-lvgl.eapp.data`,
+depending on how the game was launched. Back up the old directory first and
+do not overwrite a newer save. Its compact LVGL configuration uses
 the RGB565 renderer, the simple theme, and Montserrat fonts. Normal scoring
 updates are applied by the shared renderer; full redraws remain necessary when
 the OS requests them or the new-game screen opens.
@@ -550,7 +554,7 @@ cmake --build esp32\target\hatidart-lvgl-tests --parallel 2
 ```
 
 The UI test covers a full render, a no-change update with no display flush,
-and bounded partial redraws for live score changes. Host timings do not replace
+and bounded sector redraws for dart highlights. Host timings do not replace
 measurements on the LCD-X.
 
 Both build paths require `riscv32-esp-elf-gcc` on `PATH`; the Rust path also
@@ -561,7 +565,7 @@ still required.
 ## Install and launch
 
 Copy the file to either location (create the directories if absent).
-Use `hatidart.eapp` for Dart or `counter.eapp` for the C example instead
+Use `HATi-Dart.eapp` for Dart or `counter.eapp` for the C example instead
 of `rust-counter.eapp`:
 
 | Medium | File Manager path | FTP path |
@@ -676,7 +680,7 @@ reservation before execution, rejecting replacement with different metadata.
 | --- | ---: | ---: | ---: |
 | Rust counter | 32 | 32 | 512 KiB |
 | Framebuffer timings | 32 | 32 | 512 KiB |
-| HATi Dart, including `hatidart-lvgl.eapp` | 32 | 32 | 512 KiB |
+| HATi Dart (`HATi-Dart.eapp`) | 32 | 32 | 512 KiB |
 | HATi Admin | 256 | 32 | 288 KiB |
 | HATi Services | 256 | 32 | 288 KiB |
 | HATi Panel | 500 | 64 | 12 KiB |
@@ -844,7 +848,7 @@ Add new output names to its copy list, or use the manual command above. The
 firmware does not need rebuilding for new apps.
 
 HATi Panel uses the normal compositor or the shared LVGL service's opt-in
-physical FULL mode. Single-framebuffer drawing has been retired; capability
+physical native mode. Single-framebuffer drawing has been retired; capability
 20 remains reserved for ABI compatibility but is unsupported by current firmware.
 
 ## Write a C app
@@ -1096,7 +1100,7 @@ The listener's lifecycle worker and HTTPS server task use PSRAM stacks to
 conserve internal RAM; the WebSocket internal-memory safety reserve remains
 unchanged. This server-task placement still requires device validation.
 
-For LCD-X physical FULL-mode LVGL and the HTTPS opt-in together:
+For LCD-X physical native-mode LVGL and the HTTPS opt-in together:
 
 ```powershell
 $env:LVGL_NATIVE_DIRECT = '1'
@@ -1306,6 +1310,11 @@ bound emergency fallback or firmware-owned allocations, so those counters and
 the measured private-heap peak remain required acceptance checks. When both
 instrumentation features are enabled, the peak also includes in-flight
 allocation requests.
+Services validates WebSocket headers with a fallible selective JSON parser:
+old state and optional attributes are validated but not materialized. Energy
+reply filtering checks that header before decoding a matching result. This
+avoids full forecast JSON allocations for unrelated traffic without increasing
+the 128 KiB allocator limit; allocation failures still report explicit errors.
 Admin and Services log sensor discovery phase changes, catalog counts, and
 error codes without logging entity details or Home Assistant credentials.
 WebSocket receives, snapshot reads, entity-metadata reads, Gallery fetch reads,
@@ -1354,12 +1363,10 @@ processes and acknowledges the Services inbox in order, and changes the
 subscription set when navigating folders. Tiles use configured or HATi-default
 background colors, rounded corners, text values and sensor units. Navigation
 tiles include a directional arrow; switches use capsule-shaped state indicators,
-and Dart tiles show bullseye artwork and launch `/sys/apps/hatidart-lvgl.eapp` on touch.
-The Rust build also packages this shared-service client under that filename.
-Keep only the desired Dart shortcut installed: an older separately bundled
-`hatidart.eapp` can be renamed to `hatidart.eapp.disabled` for reversible removal.
-Do not remove either app's `.data` directory or rename the retained app when
-preserving its saved game.
+and Dart tiles show bullseye artwork and launch `/sys/apps/HATi-Dart.eapp` on touch.
+The same packaged app can be launched directly. Older Dart executables can be
+disabled after their data is backed up and, if needed, copied to the new app's
+data directory as above.
 Touching a tile plays a short click mixed independently of the music stream
 and controlled by the system volume. Switch tiles use a distinct synthesized
 mechanical switch sound immediately on touch, not as confirmation that Home
@@ -2339,7 +2346,7 @@ shared PSRAM available to native apps; this option does not resize them.
 The shared-heap option does not itself change rendering. The legacy LCD-X
 bufferless/atomic/single-framebuffer variants are no longer available.
 Normal window composition and the shared service's
-[physical FULL mode](../../docs/lvgl-service.md#physical-full-mode-opt-in)
+[physical native mode](../../docs/lvgl-service.md#physical-native-mode-opt-in)
 are independent of shared-heap allocation.
 
 ## Executable contract
@@ -2400,12 +2407,13 @@ compiler (use `-DCMAKE_C_COMPILER=gcc` when GCC is not CMake's default):
 
 ```powershell
 cmake -S esp32\apps\lvgl\tests -B esp32\target\lvgl-native-tests -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build esp32\target\lvgl-native-tests --parallel 2 --target scene_test
+cmake --build esp32\target\lvgl-native-tests --parallel 2
 ctest --test-dir esp32\target\lvgl-native-tests --output-on-failure
 ```
 
 This runs the real bundled LVGL and C adapter with simulated legacy and v3
-display interfaces. It checks click delivery, overlapping group order, a
+display interfaces. It checks native masked-fill pixel parity in both
+orientations, click delivery, overlapping group order, a
 20,000-pixel flush limit when replacing a 100x100 group on a 1280x800 screen,
 and one flush-ready notification per nonempty refresh, including multi-strip
 and error cases.

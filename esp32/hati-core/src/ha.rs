@@ -151,6 +151,20 @@ enum JsonRef<'a> {
 }
 
 impl<'a> JsonRef<'a> {
+    fn is_object(self) -> bool {
+        match self {
+            Self::Serde(value) => value.is_object(),
+            Self::Bounded(value) => matches!(value, crate::ha_entity_json::Value::Object(_)),
+        }
+    }
+
+    fn is_null(self) -> bool {
+        match self {
+            Self::Serde(value) => value.is_null(),
+            Self::Bounded(value) => matches!(value, crate::ha_entity_json::Value::Null),
+        }
+    }
+
     fn as_str(self) -> Option<&'a str> {
         match self {
             Self::Serde(value) => value.as_str(),
@@ -265,8 +279,12 @@ fn weather_number(value: JsonRef<'_>) -> Option<f64> {
 }
 
 fn entity_fields(value: &Value) -> Result<(&str, &str), ProtocolError> {
-    let entity_id = value.get("entity_id").and_then(Value::as_str).ok_or(ProtocolError::InvalidMessage)?;
-    let state = value.get("state").and_then(Value::as_str).ok_or(ProtocolError::InvalidMessage)?;
+    entity_fields_ref(JsonRef::Serde(value))
+}
+
+fn entity_fields_ref(value: JsonRef<'_>) -> Result<(&str, &str), ProtocolError> {
+    let entity_id = value.get("entity_id").and_then(JsonRef::as_str).ok_or(ProtocolError::InvalidMessage)?;
+    let state = value.get("state").and_then(JsonRef::as_str).ok_or(ProtocolError::InvalidMessage)?;
     if !valid_entity_id(entity_id) {
         return Err(ProtocolError::InvalidEntity);
     }
@@ -443,9 +461,9 @@ fn valid_option(option: &str) -> bool {
         && option.chars().all(|character| !character.is_control() && !matches!(character, '"' | '\\'))
 }
 
-fn header(value: &Value) -> Result<Option<MessageHeader>, ProtocolError> {
-    let kind = value.get("type").and_then(Value::as_str).ok_or(ProtocolError::InvalidMessage)?;
-    let id = || value.get("id").and_then(Value::as_u64).filter(|id| *id != 0).ok_or(ProtocolError::InvalidMessage);
+fn header(value: JsonRef<'_>) -> Result<Option<MessageHeader>, ProtocolError> {
+    let kind = value.get("type").and_then(JsonRef::as_str).ok_or(ProtocolError::InvalidMessage)?;
+    let id = || value.get("id").and_then(JsonRef::as_u64).filter(|id| *id != 0).ok_or(ProtocolError::InvalidMessage);
     let message = match kind {
         "auth_required" => MessageHeader::AuthRequired,
         "auth_ok" => MessageHeader::AuthOk,
@@ -453,22 +471,22 @@ fn header(value: &Value) -> Result<Option<MessageHeader>, ProtocolError> {
         "pong" => MessageHeader::Pong { id: id()? },
         "result" => MessageHeader::Result {
             id: id()?,
-            success: value.get("success").and_then(Value::as_bool).ok_or(ProtocolError::InvalidMessage)?,
+            success: value.get("success").and_then(JsonRef::as_bool).ok_or(ProtocolError::InvalidMessage)?,
         },
         "event" => {
-            let event = value.get("event").and_then(Value::as_object).ok_or(ProtocolError::InvalidMessage)?;
-            if event.get("event_type").and_then(Value::as_str) != Some("state_changed") {
+            let event = value.get("event").filter(|value| value.is_object()).ok_or(ProtocolError::InvalidMessage)?;
+            if event.get("event_type").and_then(JsonRef::as_str) != Some("state_changed") {
                 return Ok(None);
             }
-            let data = event.get("data").and_then(Value::as_object).ok_or(ProtocolError::InvalidMessage)?;
-            let entity_id = data.get("entity_id").and_then(Value::as_str).ok_or(ProtocolError::InvalidMessage)?;
+            let data = event.get("data").filter(|value| value.is_object()).ok_or(ProtocolError::InvalidMessage)?;
+            let entity_id = data.get("entity_id").and_then(JsonRef::as_str).ok_or(ProtocolError::InvalidMessage)?;
             if !valid_entity_id(entity_id) {
                 return Err(ProtocolError::InvalidEntity);
             }
             match data.get("new_state") {
-                Some(Value::Null) => {}
+                Some(state) if state.is_null() => {}
                 Some(state) => {
-                    let (state_entity, _) = entity_fields(state)?;
+                    let (state_entity, _) = entity_fields_ref(state)?;
                     if state_entity != entity_id {
                         return Err(ProtocolError::InvalidMessage);
                     }
@@ -484,16 +502,19 @@ fn header(value: &Value) -> Result<Option<MessageHeader>, ProtocolError> {
 
 /// Validate a message without allocating decoded tile state.
 pub fn parse_message_header(data: &[u8]) -> Result<Option<MessageHeader>, ProtocolError> {
-    if data.len() > MAX_MESSAGE_BYTES { return Err(ProtocolError::TooLarge); }
-    let value: Value = serde_json::from_slice(data).map_err(|_| ProtocolError::InvalidJson)?;
-    header(&value)
+    let value = crate::ha_entity_json::header_from_slice(data).map_err(|error| match error {
+        crate::ha_entity_json::Error::Invalid => ProtocolError::InvalidJson,
+        crate::ha_entity_json::Error::TooLarge => ProtocolError::TooLarge,
+        crate::ha_entity_json::Error::NoMemory => ProtocolError::NoMemory,
+    })?;
+    header(JsonRef::Bounded(&value))
 }
 
 /// Parse one bounded WebSocket message; unrelated event types are ignored.
 pub fn parse_message(data: &[u8]) -> Result<Option<Message>, ProtocolError> {
     if data.len() > MAX_MESSAGE_BYTES { return Err(ProtocolError::TooLarge); }
     let value: Value = serde_json::from_slice(data).map_err(|_| ProtocolError::InvalidJson)?;
-    Ok(match header(&value)? {
+    Ok(match header(JsonRef::Serde(&value))? {
         None => None,
         Some(MessageHeader::AuthRequired) => Some(Message::AuthRequired),
         Some(MessageHeader::AuthOk) => Some(Message::AuthOk),
@@ -805,10 +826,17 @@ mod tests {
             br#"{"type":"result","id":2,"success":false}"#,
             br#"{"type":"event","id":1,"event":{"event_type":"state_changed","data":{"entity_id":"light.room","new_state":{"entity_id":"light.room","state":"on"}}}}"#,
             br#"{"type":"event","id":1,"event":{"event_type":"state_changed","data":{"entity_id":"light.room","new_state":null}}}"#,
+            br#"{"type":"event","id":1,"event":{"event_type":"state_changed","data":{"entity_id":"light.room","new_state":[]}}}"#,
+            br#"{"type":"event","id":1,"event":{"event_type":"state_changed","data":{"entity_id":"light.room","new_state":false}}}"#,
             br#"{"type":"event","id":1,"event":{"event_type":"state_changed","data":{"entity_id":"light.room","new_state":{"entity_id":"light.other","state":"on"}}}}"#,
             br#"{"type":"event","id":0,"event":{"event_type":"state_changed","data":{"entity_id":"light.room","new_state":null}}}"#,
             br#"{"type":"event","event":{"event_type":"other"}}"#,
             br#"{"type":"result","id":2}"#,
+            br#"{"type":"pong","id":2.0}"#,
+            br#"{"type":"event","event":{"a":{"sensor.room":{"s":"1"}}}}"#,
+            br#"{"type":"result","id":2,"success":true,"result":{"ignored":[1,]}}"#,
+            br#"{"type":"result","id":2,"success":true,"result":{"ignored":"\uD800"}}"#,
+            br#"{"type":"result","id":1,"id":2,"success":true,"result":[null,{"type":"secret"}]}"#,
             br#"{"type":"result""#,
         ] {
             assert_eq!(parse_message_header(data), parse_message(data).map(|message| message.map(|m| m.header())));

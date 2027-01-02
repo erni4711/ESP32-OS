@@ -32,6 +32,26 @@ static ALLOCATOR: Counted = Counted;
 
 #[test]
 fn small_delta_does_not_duplicate_a_large_retained_array() {
+    let hour = r#"{"dt":1800000000,"temp":5.0,"feels_like":4.5,"pressure":1010,"humidity":80,"dew_point":2.1,"uvi":0,"clouds":100,"visibility":10000,"wind_speed":3,"wind_deg":90,"weather":[{"id":800,"main":"Clear","description":"clear sky","icon":"01d"}],"pop":0}"#;
+    let hours = std::iter::repeat_n(hour, 48).collect::<Vec<_>>().join(",");
+    let state = format!(r#"{{"entity_id":"sensor.owm_onecall_hourly","state":"ok","attributes":{{"hourly":[{hours}]}}}}"#);
+    let mut forecast = format!(r#"{{"id":7,"type":"event","event":{{"event_type":"state_changed","data":{{"entity_id":"sensor.owm_onecall_hourly","old_state":{state},"new_state":{state}}}}}}}"#);
+    assert!(forecast.len() < 27_912);
+    forecast.extend(std::iter::repeat_n(' ', 27_912 - forecast.len()));
+    let baseline = CURRENT.load(Ordering::Relaxed);
+    PEAK.store(baseline, Ordering::Relaxed);
+    let header = hati_core::ha::parse_message_header(forecast.as_bytes());
+    let peak = PEAK.load(Ordering::Relaxed).saturating_sub(baseline);
+    assert_eq!(header, Ok(Some(hati_core::ha::MessageHeader::StateChanged { subscription: 7 })));
+    assert!(peak < 8_192, "forecast header allocated {peak} bytes");
+    println!("27,912-byte forecast header: peak additional {peak} bytes");
+    let baseline = CURRENT.load(Ordering::Relaxed);
+    PEAK.store(baseline, Ordering::Relaxed);
+    let result = hati_core::ha_energy::result(forecast.as_bytes(), 9);
+    let peak = PEAK.load(Ordering::Relaxed).saturating_sub(baseline);
+    assert_eq!(result, Ok(None));
+    assert!(peak < 8_192, "energy filter allocated {peak} bytes for a forecast event");
+
     let items = "0,".repeat(1_999) + "0";
     let initial =
         format!(r#"{{"id":2,"type":"event","event":{{"a":{{"sensor.room":{{"s":"1","a":{{"data":[{items}]}}}}}}}}}}"#);

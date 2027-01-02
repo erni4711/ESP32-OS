@@ -42,6 +42,10 @@ impl Layout {
         self.top + if self.compact { compact } else { normal }
     }
 
+    fn row_y(&self, index: usize) -> i32 {
+        self.y(40, 32) + index as i32 * if self.compact { 16 } else { 21 }
+    }
+
     fn half(&self) -> i32 {
         (self.width - 24) / 2
     }
@@ -364,7 +368,7 @@ impl Popup {
             exchange(scene.button(transport, coord(x + 8)?, coord(top + 56)?, 100, 40, button_base, BUTTON_COLOR, "Back"))?;
         } else {
             for (index, row) in next.rows.iter().enumerate() {
-                exchange(scene.label(transport, coord(x + 8)?, coord(layout.y(40, 32) + index as i32 * if layout.compact { 18 } else { 24 })?, 0xDCE8EF, row))?;
+                exchange(scene.label(transport, coord(x + 8)?, coord(layout.row_y(index))?, 0xDCE8EF, row))?;
             }
             for (tx, ty, text, color) in [
                 (x + 8, layout.y(208, 164), Some(next.brightness.as_str()), 0xFFFFFF),
@@ -476,7 +480,7 @@ impl Popup {
         };
         for (index, row) in next.rows.iter().enumerate() {
             if full || previous.is_some_and(|old| old.rows[index] != *row) {
-                line(app, x + 8, layout.y(40, 32) + index as i32 * if layout.compact { 18 } else { 21 }, panel_width - 16, 0xDCE8EF, Some(row), !full)?;
+                line(app, x + 8, layout.row_y(index), panel_width - 16, 0xDCE8EF, Some(row), !full)?;
             }
         }
         if full || previous.is_some_and(|old| old.brightness != next.brightness) {

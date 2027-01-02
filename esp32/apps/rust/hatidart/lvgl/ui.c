@@ -32,6 +32,13 @@ typedef struct {
     uint8_t dispatched_head, dispatched_count;
 } dart_ui;
 
+static const int16_t board_directions[20][3] = {
+    {20,0,-1000},{1,309,-951},{18,588,-809},{4,809,-588},{13,951,-309},
+    {6,1000,0},{10,951,309},{15,809,588},{2,588,809},{17,309,951},
+    {3,0,1000},{19,-309,951},{7,-588,809},{16,-809,588},{8,-951,309},
+    {11,-1000,0},{14,-951,-309},{9,-809,-588},{12,-588,-809},{5,-309,-951}
+};
+
 static int32_t min32(int32_t a, int32_t b) { return a < b ? a : b; }
 static int32_t max32(int32_t a, int32_t b) { return a > b ? a : b; }
 
@@ -146,9 +153,7 @@ static void draw_board(lv_event_t *event)
             ui->multiplier == 2 ? ring : dim);
         arc(layer, center, r * 47 / 100, max32(2, r * 8 / 100), start, end,
             ui->multiplier == 3 ? ring : dim);
-        uint32_t number_id = (uint32_t) (uintptr_t)
-            lv_obj_get_user_data(lv_obj_get_child(ui->board, i));
-        if (number_id == 100u + ui->selected_number) {
+        if (board_directions[i][0] == ui->selected_number) {
             int32_t ring_width = max32(2, r * 8 / 100);
             int32_t triple_radius = r * 47 / 100;
             if (ui->selected_multiplier == 1) {
@@ -167,12 +172,6 @@ static void draw_board(lv_event_t *event)
 
 static int make_board(dart_ui *ui, int32_t x, int32_t y, int32_t diameter)
 {
-    static const int16_t directions[20][3] = {
-        {20,0,-1000},{1,309,-951},{18,588,-809},{4,809,-588},{13,951,-309},
-        {6,1000,0},{10,951,309},{15,809,588},{2,588,809},{17,309,951},
-        {3,0,1000},{19,-309,951},{7,-588,809},{16,-809,588},{8,-951,309},
-        {11,-1000,0},{14,-951,-309},{9,-809,-588},{12,-588,-809},{5,-309,-951}
-    };
     ui->board = container(ui->root, x, y, diameter, diameter);
     if (ui->board == NULL ||
         lv_obj_add_event_cb(ui->board, draw_board, LV_EVENT_DRAW_MAIN, ui) == NULL) return NO_MEMORY;
@@ -181,11 +180,11 @@ static int make_board(dart_ui *ui, int32_t x, int32_t y, int32_t diameter)
     int32_t position_radius = r * 89 / 100;
     for (int i = 0; i < 20; ++i) {
         char text[4];
-        lv_snprintf(text, sizeof(text), "%d", directions[i][0]);
-        int32_t bx = r + directions[i][1] * position_radius / 1000 - button_size / 2;
-        int32_t by = r + directions[i][2] * position_radius / 1000 - button_size / 2;
+        lv_snprintf(text, sizeof(text), "%d", board_directions[i][0]);
+        int32_t bx = r + board_directions[i][1] * position_radius / 1000 - button_size / 2;
+        int32_t by = r + board_directions[i][2] * position_radius / 1000 - button_size / 2;
         if (button(ui, ui->board, bx, by, button_size, button_size,
-                   100u + (uint32_t) directions[i][0], 0x151A20, LV_RADIUS_CIRCLE,
+                   100u + (uint32_t) board_directions[i][0], 0x151A20, LV_RADIUS_CIRCLE,
                    button_size * 45 / 100, text) == NULL) return NO_MEMORY;
     }
     int32_t bull_size = max32(32, r * 22 / 100);
@@ -193,6 +192,36 @@ static int make_board(dart_ui *ui, int32_t x, int32_t y, int32_t diameter)
                       bull_size, bull_size, 125, 0x278057, LV_RADIUS_CIRCLE,
                       bull_size * 42 / 100, "25");
     return ui->bull == NULL ? NO_MEMORY : 0;
+}
+
+static void invalidate_board_sector(dart_ui *ui, uint8_t number)
+{
+    if (number < 1 || number > 20) return;
+    lv_area_t bounds;
+    lv_obj_get_coords(ui->board, &bounds);
+    int32_t radius = lv_area_get_width(&bounds) / 2;
+    int32_t outer = radius * 86 / 100 + 3;
+    int32_t center_x = bounds.x1 + radius;
+    int32_t center_y = bounds.y1 + radius;
+    const int64_t cos9 = 987688;
+    const int64_t sin9 = 156434;
+    for (int i = 0; i < 20; ++i) {
+        if (board_directions[i][0] != number) continue;
+        int64_t dx = board_directions[i][1];
+        int64_t dy = board_directions[i][2];
+        int32_t x1 = (int32_t) ((dx * cos9 - dy * sin9) * outer / 1000000000LL);
+        int32_t y1 = (int32_t) ((dx * sin9 + dy * cos9) * outer / 1000000000LL);
+        int32_t x2 = (int32_t) ((dx * cos9 + dy * sin9) * outer / 1000000000LL);
+        int32_t y2 = (int32_t) ((-dx * sin9 + dy * cos9) * outer / 1000000000LL);
+        lv_area_t area = {
+            .x1 = min32(center_x, min32(center_x + x1, center_x + x2)),
+            .y1 = min32(center_y, min32(center_y + y1, center_y + y2)),
+            .x2 = max32(center_x, max32(center_x + x1, center_x + x2)),
+            .y2 = max32(center_y, max32(center_y + y1, center_y + y2)),
+        };
+        lv_obj_invalidate_area(ui->board, &area);
+        return;
+    }
 }
 
 static int make_controls(dart_ui *ui, int32_t x, int32_t y, int32_t w, int32_t h, int32_t max_text_size)
@@ -362,6 +391,7 @@ int32_t hatidart_ui_update(void *pointer, const view_state *state)
     if (!ui || !state || !state->notice || !state->warning || state->players < 1 ||
         state->players > 6 || state->current >= state->players || state->multiplier > 3 ||
         state->dart_count > 3 || state->choosing > 1) return INVALID;
+    uint8_t previous_selected_number = ui->selected_number;
     uint8_t selected_number = ui->selected_number;
     uint8_t selected_multiplier = ui->selected_multiplier;
     uint32_t dispatched_id = 0;
@@ -389,7 +419,6 @@ int32_t hatidart_ui_update(void *pointer, const view_state *state)
     ui->selected_multiplier = selected_multiplier;
     ui->dart_count = state->dart_count;
     ui->current_player = state->current;
-    if (selection_changed) lv_obj_invalidate(ui->board);
     char text[96];
     lv_snprintf(text, sizeof(text), "PLAYER %u / %u", state->current + 1u, state->players);
     set_text(ui->player, text);
@@ -426,6 +455,11 @@ int32_t hatidart_ui_update(void *pointer, const view_state *state)
         set_text(lv_obj_get_child(ui->bull, 0), state->multiplier == 2 ? "50" :
                  state->multiplier == 1 ? "25" : "--");
         lv_obj_center(lv_obj_get_child(ui->bull, 0));
+    }
+    if (selection_changed && !multiplier_changed) {
+        invalidate_board_sector(ui, previous_selected_number);
+        if (selected_number != previous_selected_number)
+            invalidate_board_sector(ui, selected_number);
     }
     if (selection_changed || multiplier_changed) {
         lv_obj_set_style_bg_color(ui->bull, lv_color_hex(ui->selected_number == 25 ? GOLD :

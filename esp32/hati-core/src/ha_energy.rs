@@ -128,6 +128,10 @@ pub fn preferences_message(id: u64) -> Result<String, MessageError> {
 /// Extract only the matching result; unrelated inbox messages remain untouched.
 pub fn result(data: &[u8], expected: u64) -> Result<Option<(bool, Value)>, ()> {
     if data.len() > crate::ha::MAX_MESSAGE_BYTES || expected == 0 { return Err(()); }
+    if !matches!(crate::ha::parse_message_header(data).map_err(|_| ())?,
+        Some(crate::ha::MessageHeader::Result { id, .. }) if id == expected) {
+        return Ok(None);
+    }
     let mut value: Value = serde_json::from_slice(data).map_err(|_| ())?;
     if value.get("type").and_then(Value::as_str) != Some("result")
         || value.get("id").and_then(Value::as_u64) != Some(expected)

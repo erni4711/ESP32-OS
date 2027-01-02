@@ -1229,7 +1229,7 @@ fn restore_dart_panel_window(app: &App<'_>) -> Result<()> {
 fn launch_dart(app: &App<'_>) -> Result<u32> {
     let process = app.process()?;
     process.window_layer(false)?;
-    let result = process.launch("/sys/apps/hatidart-lvgl.eapp", "");
+    let result = process.launch("/sys/apps/HATi-Dart.eapp", "");
     if let Err(error) = result {
         app.log(&format!("HATi Panel: Dart launch failed ({})", error.0))?;
         restore_dart_panel_window(app)?;
@@ -2171,6 +2171,18 @@ where
                                     }
                                     match outcome {
                                         Ok(outcome) => {
+                                            if option_env!("ESP32OS_TOUCH_EVENTS").is_some()
+                                                && let Some(message) = outcome.message.as_ref()
+                                            {
+                                                if let Some(clock) = clock.as_ref() {
+                                                    app.log(&format!(
+                                                        "[DEBUG-touch] stage=panel-update kernel_us={} message={} changed={}",
+                                                        clock.monotonic_ns() / 1000, message.id, outcome.changed
+                                                    ))?;
+                                                } else {
+                                                    app.log("[DEBUG-touch] stage=panel-update clock unavailable")?;
+                                                }
+                                            }
                                             redraw |= outcome.changed;
                                             live_dirty |= outcome.message.is_some();
                                             if let Some(message) = outcome.message.as_ref() {

@@ -22,6 +22,8 @@ pub mod gallery_frame;
 pub mod gallery_gif;
 pub mod gallery_index;
 pub mod gallery_media_json;
+#[cfg(feature = "websocket-diagnostics")]
+pub mod websocket_diagnostics;
 #[cfg(feature = "gallery-png")]
 pub mod gallery_png;
 pub mod gallery_scan;

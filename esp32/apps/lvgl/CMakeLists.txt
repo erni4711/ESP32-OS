@@ -30,6 +30,9 @@ add_library(esp32os_lvgl STATIC esp32os_lvgl.c esp32os_lvgl_native.c)
 if(LVGL_NATIVE_DIRECT)
     target_compile_definitions(esp32os_lvgl PRIVATE LVGL_NATIVE_DIRECT=1)
 endif()
+if(ESP32OS_TOUCH_EVENTS)
+    target_compile_definitions(esp32os_lvgl PRIVATE ESP32OS_TOUCH_EVENTS=1)
+endif()
 target_include_directories(esp32os_lvgl PUBLIC
     "${CMAKE_CURRENT_LIST_DIR}"
     "${CMAKE_CURRENT_LIST_DIR}/../include")

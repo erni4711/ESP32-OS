@@ -96,6 +96,23 @@ unsafe impl GlobalAlloc for FailOnce {
 static ALLOCATOR: FailOnce = FailOnce;
 
 #[test]
+fn header_validation_reports_allocation_failure_without_panicking() {
+    let data = br#"{"id":7,"type":"event","event":{"event_type":"state_changed","data":{"entity_id":"sensor.room","new_state":{"entity_id":"sensor.room","state":"on","attributes":{"ignored":[1,2,3]}}}}}"#;
+    for fail_after in 0..64 {
+        FAIL_AFTER.with(|count| count.set(Some(fail_after)));
+        let result = ha::parse_message_header(data);
+        let not_triggered = FAIL_AFTER.with(|count| count.replace(None).is_some());
+        if not_triggered {
+            assert_eq!(result, Ok(Some(ha::MessageHeader::StateChanged { subscription: 7 })));
+            assert!(fail_after > 0);
+            return;
+        }
+        assert_eq!(result, Err(ha::ProtocolError::NoMemory), "allocation {fail_after}");
+    }
+    panic!("header validation exceeded the allocation test limit");
+}
+
+#[test]
 fn projection_reports_each_allocation_failure() {
     use serde_json::json;
     let states = [

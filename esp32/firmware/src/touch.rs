@@ -24,6 +24,7 @@ pub type Points = [Option<(u16, u16)>; MAX_TOUCH];
 /// Diagnose V1 (`ESP32OS_TOUCH_ROH=1` beim Bauen): Rohregister des GT911
 /// und das Ergebnis des Treibers bei jeder Änderung ins Log.
 const ROH: bool = option_env!("ESP32OS_TOUCH_ROH").is_some();
+const TOUCH_EVENTS: bool = option_env!("ESP32OS_TOUCH_EVENTS").is_some();
 
 /// Ohne GT911-Meldung so lange bei gesetztem Punkt → losgelassen (der GT911
 /// meldet bei liegendem Finger in jedem Messzyklus, ca. alle 10 ms).
@@ -272,7 +273,9 @@ impl TouchReader {
                 }
                 since_read = 0;
                 let pts = touch.read();
-                if pts != zuletzt {
+                let touch_changed = pts != zuletzt;
+                let touch_time = if TOUCH_EVENTS && touch_changed { hw::now_us() } else { 0 };
+                if touch_changed {
                     zuletzt = pts;
                     ANGEKOMMEN.store(crate::display::refreshes(), Ordering::Release);
                 }
@@ -286,6 +289,11 @@ impl TouchReader {
                 sh.reads = sh.reads.wrapping_add(1);
                 if changed == Some(true) {
                     sh.watch_changes = sh.watch_changes.wrapping_add(1);
+                }
+                drop(sh);
+                if TOUCH_EVENTS && touch_changed {
+                    let active = pts.iter().filter(|point| point.is_some()).count();
+                    log::info!("[DEBUG-touch] stage=physical boot_us={touch_time} active={active}");
                 }
             }
         });

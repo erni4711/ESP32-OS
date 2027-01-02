@@ -66,7 +66,7 @@ fn run(app: &App<'_>, _arguments: &str) -> Result<()> {
             Ok(request) => request,
             Err(_) => {
                 if reply_status(&ipc, message.peer, message.request_id, INVALID).is_err() {
-                    app.log("LVGL service: unable to reply to invalid request")?;
+                    app.log("LVGL: cannot reply to invalid request")?;
                 }
                 continue;
             }
@@ -77,7 +77,7 @@ fn run(app: &App<'_>, _arguments: &str) -> Result<()> {
             Request::OpenScene { title } => (scene_kind(title), title),
             _ => {
                 if reply_status(&ipc, message.peer, message.request_id, INVALID).is_err() {
-                    app.log("LVGL service: unable to reply to unopened client")?;
+                    app.log("LVGL: cannot reply to unopened client")?;
                 }
                 continue;
             }
@@ -308,7 +308,7 @@ fn serve_sessions(app: &App<'_>, ipc: &Ipc<'_>, first: IpcMessage, kind: UiKind,
         Ok(lvgl) => lvgl,
         Err(error) => {
             if process.close_window().is_err() {
-                app.log("LVGL service: unable to close window after initialization failed")?;
+                app.log("LVGL: init failed; window close failed")?;
             }
             reply_status(ipc, first.peer, first.request_id, error.0)?;
             return Ok(());
@@ -318,7 +318,7 @@ fn serve_sessions(app: &App<'_>, ipc: &Ipc<'_>, first: IpcMessage, kind: UiKind,
     match (outcome, process.close_window()) {
         (result, Ok(())) => result,
         (result, Err(error)) => {
-            app.log("LVGL service: unable to close its window")?;
+            app.log("LVGL: cannot close service window")?;
             Err(result.err().unwrap_or(error))
         }
     }
@@ -331,7 +331,7 @@ fn run_active(lvgl: &Lvgl<'_>, app: &App<'_>, timeout: Option<u32>, unsupported:
     match lvgl.set_redraw_timeout(timeout) {
         Ok(()) => {}
         Err(Error::UNSUPPORTED) => {
-            app.log("LVGL service: extended redraw timeout requires newer firmware")?;
+            app.log("LVGL: extended timeout requires newer firmware")?;
             *unsupported = true;
             return lvgl.run_once(20);
         }
@@ -339,7 +339,7 @@ fn run_active(lvgl: &Lvgl<'_>, app: &App<'_>, timeout: Option<u32>, unsupported:
     }
     let result = lvgl.run_once(20);
     if let Err(error) = lvgl.set_redraw_timeout(0) {
-        app.log("LVGL service: failed to restore the default redraw timeout")?;
+        app.log("LVGL: default redraw timeout restore failed")?;
         return Err(error);
     }
     result
@@ -356,7 +356,7 @@ fn serve_attached(
     let mut sessions = Sessions::new();
     let result = sessions.open(lvgl, ipc, process, first.peer, kind);
     if reply_status(ipc, first.peer, first.request_id, result.as_ref().err().map_or(0, |error| error.0)).is_err() {
-        app.log("LVGL service: failed to reply to opening client")?;
+        app.log("LVGL: opening client reply failed")?;
         if let Some(index) = sessions.find(first.peer) {
             sessions.remove(ipc, index, false)?;
         }
@@ -409,7 +409,7 @@ fn serve_attached(
         if event.kind == EVENT_BUTTON && event.value == BUTTON_CLOSE {
             let peer = sessions.active().ok_or(Error::INVALID)?.peer;
             if send_event(ipc, peer, ServiceEvent::Closed).is_err() {
-                app.log("LVGL service: failed to notify closing client")?;
+                app.log("LVGL: failed to notify closing client")?;
             }
             let active = sessions.len - 1;
             sessions.remove(ipc, active, false)?;
@@ -447,7 +447,7 @@ fn serve_attached(
             })
             .and_then(|()| if touch && active.touch { send_event(ipc, peer, ServiceEvent::Touch) } else { Ok(()) });
             if event_result.is_err() {
-                app.log("LVGL service: client event delivery failed; closing its session")?;
+                app.log("LVGL: client event failed; closing session")?;
                 if let Some(index) = sessions.find(peer) {
                     sessions.remove(ipc, index, false)?;
                 }
@@ -485,7 +485,7 @@ fn serve_attached(
             Ok(request) => request,
             Err(_) => {
                 if reply_status(ipc, message.peer, message.request_id, INVALID).is_err() {
-                    app.log("LVGL service: unable to reply to invalid request")?;
+                    app.log("LVGL: cannot reply to invalid request")?;
                 }
                 continue;
             }
@@ -812,7 +812,7 @@ fn serve_attached(
             },
             Request::Close if index.is_some() => {
                 if reply_status(ipc, message.peer, message.request_id, 0).is_err() {
-                    app.log("LVGL service: unable to acknowledge client close")?;
+                    app.log("LVGL: close reply failed")?;
                 }
                 sessions.remove(ipc, index.ok_or(Error::INVALID)?, false)?;
                 pointer_down = false;
@@ -834,13 +834,13 @@ fn serve_attached(
             probe.words[16] = status as u32;
         }
         if status != 0 {
-            app.log("LVGL service: client request failed; diagnostic block contains opcode and status")?;
+            app.log("LVGL: request failed; diagnostic block has opcode and status")?;
         }
         if reply_status(ipc, message.peer, message.request_id, status).is_err() {
             if priming_dart.is_some_and(|(peer, _)| peer == message.peer) {
                 priming_dart = None;
             }
-            app.log("LVGL service: client reply failed; closing its session")?;
+            app.log("LVGL: client reply failed; closing session")?;
             if let Some(index) = sessions.find(message.peer) {
                 sessions.remove(ipc, index, false)?;
                 pointer_down = false;
