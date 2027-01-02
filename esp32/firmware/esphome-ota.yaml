@@ -1,5 +1,5 @@
 # Client configuration for uploading a prebuilt ESP32-OS image only.
-# Put esp32os_ota_password in secrets.yaml in this directory.
+# Put esp32os_ota_password in %USERPROFILE%\secrets.yaml and use ota_upload.ps1.
 esphome:
   name: esp32os-ota
 

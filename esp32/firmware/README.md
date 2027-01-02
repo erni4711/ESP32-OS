@@ -628,9 +628,10 @@ trusted, isolated network. Screenshots can expose the password if its entry
 dialog's **Show** button is used.
 The listener temporarily blocks connections after five failed sessions.
 
-For an ESPHome installation supporting prebuilt uploads, create the ignored
-`esp32/firmware/secrets.yaml` locally with the same password configured on
-the panel:
+For an ESPHome installation supporting prebuilt uploads, put the same password
+configured on the panel into `secrets.yaml` in your user home
+(`%USERPROFILE%\secrets.yaml`). The tracked [`secrets.yaml`](secrets.yaml)
+in this directory only documents the options; never enter real values there.
 
 ```yaml
 esp32os_ota_password: "YOUR_PRIVATE_OTA_PASSWORD"
@@ -642,8 +643,12 @@ do not use it to build ESPHome firmware for the panel. Upload an ESP32-OS
 image built for this layout (replace the address):
 
 ```powershell
-python -m esphome upload esp32\firmware\esphome-ota.yaml --device 192.0.2.1 --file C:\eh12\esp32os.bin
+.\esp32\firmware\ota_upload.ps1 -Device 192.0.2.1 -File C:\eh12\esp32os.bin
 ```
+
+The script reads the file in your user home; `-SecretsFile` selects another
+one. Do not run `python -m esphome upload` directly: it ignores the home file
+and caches secrets in this directory.
 
 The client configuration and protocol have passed a host interoperability
 test with the installed ESPHome client. An LCD-X device accepted an

@@ -50,7 +50,7 @@ promo.local/
 .gitignore
 .gitignore
 secrets.yaml
-# Local password for the ESPHome-compatible OTA client.
-/esp32/firmware/secrets.yaml
+# Tracked documentation of the available options; never holds real values.
+!/esp32/firmware/secrets.yaml
 ESP32-OS.code-workspace
 esp32/firmware/.esphome/
